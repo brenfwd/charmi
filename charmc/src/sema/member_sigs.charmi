@@ -1,0 +1,691 @@
+// sema/member_sigs: interface members' signatures with `Self` bound to one
+// type, and `W.Item` of a constrained parameter (phase 8i rows
+// sema.Checker.member_sig .. default_type_member; spec 3.5, 6.2,
+// D-193, D-195, D-199).
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.constrained
+import sema.core
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.SigRec
+import sema.state.oom
+import sema.stub8s
+import sema.stub8s.MemberSig
+import sema.stub8s.SelfKind
+import sema.type_eval
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+const NO_LABELS: [0]diagnostics.Label = []
+const NO_NOTES: [0]Text = []
+
+fn key_of(m: u32, self_ty: TypeId) u64 { ((m as u64) << 32) | (self_ty as u64) }
+
+fn kind_code(k: SelfKind) u8 {
+    match k {
+        SelfKind.NoSelf => 0,
+        SelfKind.Value => 1,
+        SelfKind.Ref => 2,
+        SelfKind.Mut => 3,
+    }
+}
+
+fn kind_of(c: u8) SelfKind {
+    if c == 1 {
+        SelfKind.Value
+    } else if c == 2 {
+        SelfKind.Ref
+    } else if c == 3 {
+        SelfKind.Mut
+    } else {
+        SelfKind.NoSelf
+    }
+}
+
+/// A `MemberSig` of record `r` (a copy the caller owns).
+fn sig_of(ck: &Checker, r: SigRec) Abort!MemberSig {
+    var params = List(TypeId).init(ck.alloc)
+    var names = List(Text).init(ck.alloc)
+    var i: u32 = 0
+    var ok = true
+    while i < r.len and ok {
+        let t = match ck.sig_pool.get((r.start +% i) as usize) {
+            Some(x) => *x,
+            None => types.VOID,
+        }
+        let n = match ck.sig_names.get((r.start +% i) as usize) {
+            Some(x) => *x,
+            None => diagnostics.EMPTY,
+        }
+        if params.push(t).is_err() or names.push(n).is_err() { ok = false }
+        i = i +% 1
+    }
+    if not ok {
+        params.deinit()
+        names.deinit()
+        return Err(Abort.Internal)
+    }
+    Ok(MemberSig {
+        ty: r.ty,
+        self_kind: kind_of(r.self_kind),
+        params: params,
+        names: names,
+        ret: r.ret,
+        is_unsafe: r.is_unsafe,
+        is_const: r.is_const
+    })
+}
+
+fn memo_none(ck: &mut Checker, key: u64) Abort!void {
+    let idx = u32.try_from(ck.sig_recs.len()) ?? return Err(Abort.Internal)
+    oom(ck.sig_recs().push(SigRec {
+            ok: false,
+            is_const: false,
+            self_kind: 0,
+            start: 0,
+            len: 0,
+            ret: types.VOID,
+            ty: types.VOID,
+            is_unsafe: false
+        }))?
+    if ck.sig_memo().insert(key, idx).is_err() { return Err(Abort.Internal) }
+    Ok({})
+}
+
+/// The record of a computed signature (`params` / `names` in order).
+fn memo_sig(ck: &mut Checker, key: u64, sig: &MemberSig) Abort!void {
+    let start = u32.try_from(ck.sig_pool.len()) ?? return Err(Abort.Internal)
+    let n = u32.try_from(sig.params.len()) ?? return Err(Abort.Internal)
+    for t in sig.params.as_slice() { oom(ck.sig_pool().push(t))? }
+    for s in sig.names.as_slice() { oom(ck.sig_names().push(s))? }
+    let idx = u32.try_from(ck.sig_recs.len()) ?? return Err(Abort.Internal)
+    oom(ck.sig_recs().push(SigRec {
+            ok: true,
+            is_const: sig.is_const,
+            self_kind: kind_code(sig.self_kind),
+            start: start,
+            len: n,
+            ret: sig.ret,
+            ty: sig.ty,
+            is_unsafe: sig.is_unsafe
+        }))?
+    if ck.sig_memo().insert(key, idx).is_err() { return Err(Abort.Internal) }
+    Ok({})
+}
+
+/// The memo entry of `key`: None (absent), Some(None) (failed) or the
+/// signature.
+fn memo_get(ck: &Checker, key: u64) Abort!?(?MemberSig) {
+    let idx = ck.sig_memo.get(&key) ?? return Ok(None)
+    let r = *(ck.sig_recs.get(idx as usize) ?? return Err(Abort.Internal))
+    if not r.ok { return Ok(Some(None)) }
+    Ok(Some(Some(sig_of(ck, r)?)))
+}
+
+// port-partial: sema.Checker.member_sig
+/// The signature of the member `m` with `Self` bound to `self_ty` (spec
+/// 3.5 "Satisfaction"; D-193), evaluated in its interface's module and
+/// memoized per (member, type).  `quiet`: the errors of an evaluation for
+/// a satisfying type are not reported; None when it fails.
+/// TEMP(8j): `Self` is bound through `owner` (8g's LocalScope with
+/// `define_self` and the interface's `env` are not reachable from
+/// type_eval yet), and the default-`Item` constraint (`cv.constraint`)
+/// is not set.
+pub fn member_sig(ck: &mut Checker, m: u32, self_ty: TypeId, quiet: bool) Abort!?MemberSig {
+    let key = key_of(m, self_ty)
+    match memo_get(ck, key)? {
+        Some(s) => return Ok(s),
+        None => {},
+    }
+    memo_none(ck, key)?  // a signature naming itself fails once
+    let mb = *(ck.ts.members.get(m as usize) ?? return Err(Abort.Internal))
+    let iface = mb.iface
+    let imod = match ck.ts.iface_of(iface) {
+        Some(i) => i.module ?? ids.NONE,
+        None => ids.NONE,
+    }
+    let prev = state.enter(ck, imod)
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let opaque_self = ck.ts.param_of(self_ty).is_some()
+    if opaque_self {
+        // With an opaque `Self` a part may need a value known per type
+        // only (`[Self.N]u8`): an artefact, not an error (D-199).
+        interfaces.begin_precheck(ck)
+    }
+    let saved_on = ck.v.sig_params_on
+    var saved_sig = List((u32, TypeId)).init(ck.alloc)
+    var saved_spans = List((u32, Span)).init(ck.alloc)
+    let r = save_sig_params(ck, &mut saved_sig, &mut saved_spans)
+    let res = match r {
+        Ok(_) => {
+            ck.v().sig_params_on = true
+            sig_body(ck, ast.NodeId { i: mb.decl }, iface, mb.name, self_ty, quiet)
+        },
+        Err(e) => Err(e),
+    }
+    let rr = restore_sig_params(ck, saved_sig.as_slice(), saved_spans.as_slice())
+    ck.v().sig_params_on = saved_on
+    saved_sig.deinit()
+    saved_spans.deinit()
+    var sig = match res {
+        Ok(s) => s,
+        Err(e) => {
+            if opaque_self { interfaces.end_precheck(ck) }
+            state.leave(ck, prev)
+            return Err(e)
+        },
+    }
+    match rr {
+        Ok(_) => {},
+        Err(e) => {
+            drop_sig(sig)
+            return Err(e)
+        },
+    }
+    if opaque_self {
+        interfaces.end_precheck(ck)
+        var artefact = false
+        var k = first
+        while k < ck.ds.len() {
+            match ck.ds.get(ck.ds.item(k)) {
+                Some(d) => if d.artefact { artefact = true },
+                None => {},
+            }
+            k = k +% 1
+        }
+        if artefact {
+            // Known per satisfying type only: no signature here, and
+            // nothing reported (D-199).
+            diagnostics.drop_errors_since(ck.ds(), first)
+            let ins = ck.sig_unknown().insert(key)
+            drop_sig(sig)
+            if ins.is_err() { return Err(Abort.Internal) }
+            sig = None
+        } else {
+            k = first
+            while k < ck.ds.len() {
+                let id = ck.ds.item(k)
+                ck.ds().set_precheck(id, false)  // real errors of the signature
+                k = k +% 1
+            }
+        }
+    }
+    state.leave(ck, prev)
+    if ck.ds.error_count() > errors_before {
+        drop_sig(sig)
+        sig = None
+        if quiet { diagnostics.drop_errors_since(ck.ds(), first) }
+    }
+    // The memo's record replaces the placeholder (`sig_memo[key] = sig`).
+    match sig {
+        Some(s) => {
+            let r2 = memo_sig(ck, key, &s)
+            match r2 {
+                Ok(_) => Ok(Some(s)),
+                Err(e) => {
+                    s.deinit()
+                    Err(e)
+                },
+            }
+        },
+        None => {
+            memo_none(ck, key)?
+            Ok(None)
+        },
+    }
+}
+
+fn drop_sig(s: ?MemberSig) void {
+    match s {
+        Some(x) => x.deinit(),
+        None => {},
+    }
+}
+
+fn save_sig_params(
+    ck: &mut Checker,
+    ps: &mut List((u32, TypeId)),
+    sp: &mut List((u32, Span)),
+) Abort!void {
+    for e in ck.sig_params.iter() { oom(ps.push(e))? }
+    for e in ck.sig_param_spans.iter() { oom(sp.push(e))? }
+    ck.sig_params().clear()
+    ck.sig_param_spans().clear()
+    Ok({})
+}
+
+fn restore_sig_params(ck: &mut Checker, ps: [](u32, TypeId), sp: [](u32, Span)) Abort!void {
+    ck.sig_params().clear()
+    ck.sig_param_spans().clear()
+    for e in ps { if ck.sig_params().insert(e.0, e.1).is_err() { return Err(Abort.Internal) } }
+    for e in sp { if ck.sig_param_spans().insert(e.0, e.1).is_err() { return Err(Abort.Internal) } }
+    Ok({})
+}
+
+/// The `MemberSig` of the declaration `d` (`member_sig`'s middle).
+fn sig_body(
+    ck: &mut Checker,
+    d: ast.NodeId,
+    iface: TypeId,
+    mname: Text,
+    self_ty: TypeId,
+    quiet: bool,
+) Abort!?MemberSig {
+    let node = *(ck.ast.get(d) ?? return Ok(None))
+    let owner: ?TypeId = Some(self_ty)  // TEMP(8j): `Self` through `define_self`
+    match node.kind {
+        Kind.ConstDecl(c) => {
+            var ct = core.ERR
+            match c.ty {
+                Some(te) => { ct = type_eval.eval_type(ck, te, owner, None)? },
+                None => {},
+            }
+            if core.is_err(ct) { return Ok(None) }
+            Ok(Some(MemberSig {
+                ty: ct,
+                self_kind: SelfKind.NoSelf,
+                params: List(TypeId).init(ck.alloc),
+                names: List(Text).init(ck.alloc),
+                ret: types.VOID,
+                is_unsafe: false,
+                is_const: true
+            }))
+        },
+        Kind.FnDecl(f) => {
+            var params = List(TypeId).init(ck.alloc)
+            var names = List(Text).init(ck.alloc)
+            let r = fn_sig(ck, &f, iface, mname, self_ty, quiet, owner, &mut params, &mut names)
+            match r {
+                Ok(Some(sk)) => {
+                    var ret = types.VOID
+                    var bad = false
+                    match f.ret {
+                        Some(re) => {
+                            match type_eval.eval_type(ck, re, owner, None) {
+                                Ok(t) => {
+                                    ret = t
+                                    if core.is_err(t) { bad = true }
+                                },
+                                Err(e) => {
+                                    params.deinit()
+                                    names.deinit()
+                                    return Err(e)
+                                },
+                            }
+                        },
+                        None => {},
+                    }
+                    if bad {
+                        params.deinit()
+                        names.deinit()
+                        return Ok(None)
+                    }
+                    Ok(Some(MemberSig {
+                        ty: types.VOID,
+                        self_kind: sk,
+                        params: params,
+                        names: names,
+                        ret: ret,
+                        is_unsafe: f.is_unsafe,
+                        is_const: false
+                    }))
+                },
+                Ok(None) => {
+                    // The result is still evaluated (its errors report).
+                    match f.ret {
+                        Some(re) => {
+                            match type_eval.eval_type(ck, re, owner, None) {
+                                Ok(_) => {},
+                                Err(e) => {
+                                    params.deinit()
+                                    names.deinit()
+                                    return Err(e)
+                                },
+                            }
+                        },
+                        None => {},
+                    }
+                    params.deinit()
+                    names.deinit()
+                    Ok(None)
+                },
+                Err(e) => {
+                    params.deinit()
+                    names.deinit()
+                    Err(e)
+                },
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The parameters of a method signature: its receiver kind, or None when
+/// a parameter is bad (`bad = True`).
+fn fn_sig(
+    ck: &mut Checker,
+    f: &ast.FnDecl,
+    iface: TypeId,
+    mname: Text,
+    self_ty: TypeId,
+    quiet: bool,
+    owner: ?TypeId,
+    params: &mut List(TypeId),
+    names: &mut List(Text),
+) Abort!?SelfKind {
+    var bad = false
+    var self_kind = SelfKind.NoSelf
+    var i: usize = 0
+    var ps = List(ast.NodeId).init(ck.alloc)
+    errdefer ps.deinit()
+    for p in ck.ast.list(f.params) { oom(ps.push(p))? }
+    while i < ps.len() {
+        let pn = *(ps.get(i) ?? break)
+        let p = match ck.ast.get(pn) {
+            Some(n) => match n.kind {
+                Kind.Param(x) => x,
+                _ => {
+                    i = i +% 1
+                    continue
+                },
+            },
+            None => {
+                i = i +% 1
+                continue
+            },
+        }
+        if p.is_comptime {
+            bad = true
+            i = i +% 1
+            continue
+        }
+        let pt = type_eval.eval_type(ck, p.ty, owner, None)?
+        if core.is_err(pt) {
+            bad = true
+        } else if core.contains_comptime_only(&ck.ts, pt)? {
+            if not quiet {
+                let mk = ck.ds().mark()
+                ck.ds().push("the parameter `")?
+                state.push_sym(ck, p.name)?
+                ck.ds().push("` of `")?
+                state.push_type(ck, iface)?
+                ck.ds().push(".")?
+                state.push_types_text(ck, mname)?
+                ck.ds().push("` has the comptime-only type `")?
+                state.push_type(ck, pt)?
+                ck.ds().push("`")?
+                let msg = ck.ds().since(mk)
+                let lab = ck.ds().text("a comptime-only type")?
+                let help = ck.ds().text("interface methods take run-time values (spec 3.5)")?
+                let psp = type_eval.node_span(&ck.ast, p.ty)
+                state.error_full(
+                    ck,
+                    "C008",
+                    msg,
+                    Some(psp),
+                    lab,
+                    &NO_LABELS,
+                    &NO_NOTES,
+                    Some(help),
+                )?
+            }
+            bad = true
+        }
+        let is_self = mem.eql(u8, ck.ast.name(p.name), "self")
+        let is_us = mem.eql(u8, ck.ast.name(p.name), "_")
+        if i == 0 and is_self {
+            if pt == self_ty {
+                self_kind = SelfKind.Value
+            } else {
+                match ck.ts.kind(pt) {
+                    Ty.Ref(r) => if r.to == self_ty {
+                        self_kind = if r.mut_ { SelfKind.Mut } else { SelfKind.Ref }
+                    },
+                    _ => {},
+                }
+            }
+            if not stub8s.self_kind_eq(self_kind, SelfKind.NoSelf) {
+                i = i +% 1
+                continue
+            }
+        }
+        oom(params.push(pt))?
+        let nt = name_text(ck, p.name)?
+        oom(names.push(nt))?
+        if not ck.sig_params.contains(&p.name.i) and not is_us {
+            if ck.sig_params().insert(p.name.i, pt).is_err() { return Err(Abort.Internal) }
+            if ck.sig_param_spans().insert(p.name.i, p.name_span).is_err() {
+                return Err(Abort.Internal)
+            }
+        }
+        i = i +% 1
+    }
+    ps.deinit()
+    if bad { Ok(None) } else { Ok(Some(self_kind)) }
+}
+
+// port-partial: sema.Checker.sig_known_per_type
+/// `member_sig(m, self_ty)` with an opaque `Self` needs a value each
+/// satisfying type gives (`[Self.N]u8`; D-199).
+pub fn sig_known_per_type(ck: &Checker, m: u32, self_ty: TypeId) bool {
+    ck.sig_unknown.contains(&key_of(m, self_ty))
+}
+
+// port-partial: sema.Checker.same_member_sig
+pub fn same_member_sig(ck: &mut Checker, a: u32, b: u32, self_ty: TypeId) Abort!bool {
+    let sa = member_sig(ck, a, self_ty, true)?
+    let sb = match member_sig(ck, b, self_ty, true) {
+        Ok(x) => x,
+        Err(e) => {
+            drop_sig(sa)
+            return Err(e)
+        },
+    }
+    let r = match &sa {
+        Some(x) => match &sb {
+            Some(y) => same_as(x, y),
+            None => true,
+        },
+        None => true,  // reported where it is declared
+    }
+    drop_sig(sa)
+    drop_sig(sb)
+    Ok(r)
+}
+
+/// `MemberSig.same_as` (8q's stub8s).
+pub fn same_as(a: &MemberSig, b: &MemberSig) bool { stub8s.same_as(a, b) }
+
+// port-partial: sema.Checker.item_param
+/// `W.Item` for a constrained `W` whose interface declares `const Item:
+/// type`: an opaque type of its own with no members (D-195), one per
+/// (parameter, name).
+pub fn item_param(ck: &mut Checker, p: TypeId, name: Text) Abort!TypeId {
+    let key = ((p as u64) << 32) | (name.start as u64)
+    match ck.item_params.get(&key) {
+        Some(t) => return Ok(t),
+        None => {},
+    }
+    // Linear (unknown) unless the body begins with `comptime
+    // assert_free(W.Item)` (D-199).
+    var nm = List(u8).init(ck.alloc)
+    errdefer nm.deinit()
+    let pname = match ck.ts.param_of(p) {
+        Some(pi) => pi.name,
+        None => return Err(Abort.Internal),
+    }
+    oom(nm.extend_from_slice(ck.ts.text(pname)))?
+    oom(nm.push(b'.'))?
+    oom(nm.extend_from_slice(ck.ts.text(name)))?
+    let free = ck.free_items.contains(&key)
+    let t = ck.ts().new_param(nm.as_slice(), not free)?
+    nm.deinit()
+    match ck.ts().param_mut(t) {
+        Some(pi) => { pi.item_of = Some(types.ItemOf { param: p, member: name }) },
+        None => {},
+    }
+    if ck.item_params().insert(key, t).is_err() { return Err(Abort.Internal) }
+    Ok(t)
+}
+
+// port-partial: sema.Checker.param_assoc_type
+/// `W.Item` in a type position for a constrained `W`: the opaque item
+/// type when `W`'s interface declares `const Item: type`; C006 for any
+/// other name (None: not reported, the caller does).
+pub fn param_assoc_type(ck: &mut Checker, base: TypeId, name: []u8, span: Span) Abort!?TypeId {
+    let it = types.constraint_of(&ck.ts, base) ?? return Ok(None)
+    match ck.ts.member(it, name) {
+        Some(m) => {
+            let is_const = match ck.ts.members.get(m as usize) {
+                Some(mb) => match mb.kind {
+                    types.MemberKind.Const => true,
+                    _ => false,
+                },
+                None => false,
+            }
+            if is_const {
+                let sig = member_sig(ck, m, base, true)?
+                let is_type = match &sig {
+                    Some(s) => s.ty == types.TYPE,
+                    None => false,
+                }
+                drop_sig(sig)
+                if is_type {
+                    let mname = (ck.ts.members.get(m as usize) ?? return Err(Abort.Internal)).name
+                    return Ok(Some(item_param(ck, base, mname)?))
+                }
+            }
+        },
+        None => {},
+    }
+    let mk = ck.ds().mark()
+    ck.ds().push("`")?
+    ck.ds().push(name)?
+    ck.ds().push("` is not a type member of `")?
+    state.push_type(ck, it)?
+    ck.ds().push("`")?
+    let msg = ck.ds().since(mk)
+    let mk2 = ck.ds().mark()
+    ck.ds().push("`")?
+    state.push_type(ck, base)?
+    ck.ds().push("` is constrained by `")?
+    state.push_type(ck, it)?
+    ck.ds().push("`, so it has only `")?
+    state.push_type(ck, it)?
+    ck.ds().push("`'s members; declare `const ")?
+    ck.ds().push(name)?
+    ck.ds().push(": type` in `")?
+    state.push_type(ck, it)?
+    ck.ds().push("` to use `")?
+    state.push_type(ck, base)?
+    ck.ds().push(".")?
+    ck.ds().push(name)?
+    ck.ds().push("` as a type (spec 3.5, 6.2)")?
+    let help = ck.ds().since(mk2)
+    interfaces.report_c006(ck, msg, span, Some(it), Some(help), None)?
+    Ok(Some(core.ERR))
+}
+
+// port-partial: sema.Checker.constraint_requires
+/// An interface `t` must satisfy where `bc`'s scope is declares the member
+/// `name` (so its visibility was checked by satisfaction).
+pub fn constraint_requires(ck: &mut Checker, bc: &BodyChecker, t: TypeId, name: []u8) Abort!bool {
+    var its = List(TypeId).init(ck.alloc)
+    errdefer its.deinit()
+    constrained.constraints_for(ck, bc, t, &mut its)?
+    var found = false
+    for it in its.as_slice() { if ck.ts.member(it, name).is_some() { found = true } }
+    its.deinit()
+    Ok(found)
+}
+
+// port-partial: sema.Checker.default_type_member
+/// `W.Item` in an instance where `W`'s argument has no own `Item`: the
+/// default `const Item: type = ..` of its interface -- the interface of
+/// the parameter `W` names when it is one (two parameters bound to one
+/// type keep their own interfaces, D-199).  `base_constraint`: the
+/// constraint of the comptime `type` binding `base_e` names, when it is
+/// such a name (charmi0 reads it from `scope_entry`).
+pub fn default_type_member(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    t: TypeId,
+    name: []u8,
+    base_constraint: ?TypeId,
+) Abort!?TypeId {
+    match ck.ts.struct_of(t) {
+        Some(st) => for x in st.assoc.as_slice() {
+            if mem.eql(u8, ck.ts.text(x.name), name) { return Ok(None) }
+        },
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(en) => for x in en.assoc.as_slice() {
+            if mem.eql(u8, ck.ts.text(x.name), name) { return Ok(None) }
+        },
+        None => {},
+    }
+    var cons = List(TypeId).init(ck.alloc)
+    errdefer cons.deinit()
+    match base_constraint {
+        Some(c) => oom(cons.push(c))?,
+        None => constrained.constraints_for(ck, bc, t, &mut cons)?,
+    }
+    for it in cons.as_slice() {
+        let m = ck.ts.member(it, name) ?? continue
+        let mb = *(ck.ts.members.get(m as usize) ?? continue)
+        match mb.kind {
+            types.MemberKind.Const => {},
+            _ => continue,
+        }
+        match mb.default_value {
+            Some(cv) => match default_type_value(ck, cv) {
+                Some(tv) => {
+                    cons.deinit()
+                    return Ok(Some(tv))
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    cons.deinit()
+    Ok(None)
+}
+
+/// `m.default_value`'s `type_value` when `kind == "type"` (TEMP(8s):
+/// read as an id of `Checker.const_values`; 8s's default_const_value
+/// decides what it stores).
+fn default_type_value(ck: &Checker, cv: u32) ?TypeId {
+    let v = consts.const_value_of(ck, cv)
+    if v.kind != state.CV_TYPE { return None }
+    match v.value {
+        state.CtVal.Type(t) => Some(t),
+        _ => None,
+    }
+}
+
+import sema.consts
+
+/// `name` as a text of the diagnostics pool.
+fn name_text(ck: &mut Checker, name: ast.Sym) Abort!Text {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    oom(b.extend_from_slice(ck.ast.name(name)))?
+    let t = ck.ds().text(b.as_slice())?
+    b.deinit()
+    Ok(t)
+}

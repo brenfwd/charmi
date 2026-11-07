@@ -1,0 +1,361 @@
+// sema/static_paths: paths over data known when the code is checked
+// (`T.fields[0].name`, `FS[FS.len - 1]`) and indices known without
+// evaluation (phase 8i rows sema.Checker.static_path, static_rooted,
+// static_walk, static_index, const_int_of; spec 3.2, D-154, D-161).
+
+import ast
+import ast.Kind
+import ast.Op
+import diagnostics.Abort
+import diagnostics.Span
+import ids
+import ids.SymId
+import ids.TypeId
+import reflect
+import resolve.SymKind
+import sema.consts
+import sema.core
+import sema.macro_util.StaticVal
+import sema.pending
+import sema.soft_types
+import sema.state
+import sema.state.Checker
+import sema.temp8i
+import sema.temp8i.Entry
+import sema.temp8i.Scope
+import sema.type_eval
+import std.mem
+import support.bigint.Int
+import types
+
+fn is_member(name: []u8) bool {
+    for m in reflect.MEMBERS { if mem.eql(u8, m, name) { return true } }
+    false
+}
+
+// port-partial: sema.Checker.static_path (8i: done; slice open)
+/// The value of `e` when it is a path over data known when the code is
+/// checked (D-154): rooted at a constant whose type holds a comptime-only
+/// type or at a reflection member of a type, then fields, constant
+/// indices and further reflection members.  None when `e` is no such path
+/// (nothing reported); `failed` after an error (reported unless `quiet`).
+pub fn static_path(
+    ck: &mut Checker,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+    quiet: bool,
+    precheck: bool,
+) Abort!?StaticVal {
+    if not static_rooted(ck, e, scope)? {
+        return Ok(None)  // cheap rejection: `a.b.c` of a local is never such a path
+    }
+    static_walk(ck, e, owner, scope, quiet, precheck)
+}
+
+// port-partial: sema.Checker.static_rooted (8i: done; slice open)
+/// `e` may be a path `static_path` folds: its root is a constant holding a
+/// comptime-only value, or it takes a reflection member on the way.
+pub fn static_rooted(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!bool {
+    var cur = type_eval.unparen(&ck.ast, e)
+    var member = false
+    var guard: u32 = 0
+    while guard < 100000 {
+        guard = guard +% 1
+        let n = *(ck.ast.get(cur) ?? return Ok(false))
+        match n.kind {
+            Kind.Field(f) => {
+                if is_member(ck.ast.name(f.name)) { member = true }
+                cur = type_eval.unparen(&ck.ast, f.base)
+            },
+            Kind.Index(x) => { cur = type_eval.unparen(&ck.ast, x.base) },
+            _ => break,
+        }
+    }
+    if member { return Ok(true) }
+    let nm = match ck.ast.get(cur) {
+        Some(n) => match n.kind {
+            Kind.Name(x) => x,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    match scope {
+        Some(_) => match temp8i.scope_entry(ck, scope, nm.ident, nm.hygiene)? {
+            Entry.None => {},
+            // TEMP(8j): a comptime value entry's type (`entry.kind ==
+            // "value"` with a comptime-only type) is not in `Entry` yet.
+            _ => return Ok(false),
+        },
+        None => {},
+    }
+    let sym = temp8i.lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(false)
+    Ok(is_plain_const(ck, sym))
+}
+
+/// `isinstance(sym, R.ConstSymbol) and sym.struct is None and sym.enum is
+/// None`: a constant that does not declare a struct or enum.
+fn is_plain_const(ck: &Checker, sym: SymId) bool {
+    let s = match ck.res.sym(sym) {
+        Some(x) => *x,
+        None => return false,
+    }
+    match s.kind {
+        SymKind.Const(_) => {},
+        _ => return false,
+    }
+    match ck.ast.get(s.decl) {
+        Some(d) => match d.kind {
+            Kind.ConstDecl(c) => match c.value {
+                Some(v) => match ck.ast.get(v) {
+                    Some(vn) => match vn.kind {
+                        Kind.StructType(_) => false,
+                        Kind.EnumType(_) => false,
+                        _ => true,
+                    },
+                    None => true,
+                },
+                None => true,
+            },
+            _ => true,
+        },
+        None => true,
+    }
+}
+
+// port-partial: sema.Checker.static_walk (8i: static_root / static_reflect / static_field / compound_type_root are 8q's, through pending_static)
+@recursive(max_depth = 128)
+pub fn static_walk(
+    ck: &mut Checker,
+    e0: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+    quiet: bool,
+    precheck: bool,
+) Abort!?StaticVal {
+    let e = type_eval.unparen(&ck.ast, e0)
+    let n = *(ck.ast.get(e) ?? return Ok(None))
+    match n.kind {
+        Kind.Name(_) => pending.static_root(ck, e, scope),
+        Kind.Field(f) => {
+            let name = ck.ast.name(f.name)
+            if is_member(name) and not mem.eql(u8, name, "has") {
+                var tp = temp8i.type_path(ck, f.base, owner, scope)?
+                if tp.is_none() and not quiet {
+                    tp = pending.compound_type_root(ck, f.base, owner, scope)?  // `(?u8).variants` (D-161)
+                }
+                match tp {
+                    Some(t) => {
+                        if core.is_err(t) or
+                            soft_types.hides_reflection(ck, t, ck.ast.name(f.name)) {
+                            return Ok(None)
+                        }
+                        return pending.static_reflect(ck, f.name, t, e, quiet, precheck)
+                    },
+                    None => {},
+                }
+            }
+            let base = static_walk(ck, f.base, owner, scope, quiet, precheck)?
+            match base {
+                Some(b) => {
+                    if b.failed { return Ok(Some(b)) }
+                    pending.static_field(ck, b, e, quiet, precheck)
+                },
+                None => Ok(None),
+            }
+        },
+        Kind.Index(x) => {
+            let base = static_walk(ck, x.base, owner, scope, quiet, precheck)?
+            match base {
+                Some(b) => {
+                    if b.failed { return Ok(Some(b)) }
+                    static_index(ck, b, e, owner, scope, quiet)
+                },
+                None => Ok(None),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+// port-partial: sema.Checker.static_index (8i: the comptime values' lengths and elements are 8q's, through pending_static)
+pub fn static_index(
+    ck: &mut Checker,
+    base: StaticVal,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+    quiet: bool,
+) Abort!?StaticVal {
+    let x = match ck.ast.get(e) {
+        Some(n) => match n.kind {
+            Kind.Index(x) => x,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    let i = const_int_of(ck, x.index, scope, owner)? ?? return Ok(None)
+    let n = pending.static_len(ck, base) ?? return Ok(None)
+    if i < 0 or i >= (n as i128) {
+        if quiet { return Ok(None) }
+        let mk = ck.ds().mark()
+        ck.ds().push("index ")?
+        push_i128(ck, i)?
+        ck.ds().push(" is out of range for `")?
+        let bsp = type_eval.node_span(&ck.ast, x.base)
+        state.push_source(ck, bsp)?
+        ck.ds().push("` of length ")?
+        ck.ds().push_u64(n)?
+        let msg = ck.ds().since(mk)
+        let lab = state.txt(ck, "out of range")?
+        let isp = type_eval.node_span(&ck.ast, x.index)
+        state.error(ck, "P005", msg, Some(isp), lab)?
+        return Ok(Some(StaticVal { value: base.value, ty: core.ERR, failed: true }))
+    }
+    let k = u64.try_from(i) ?? return Ok(None)
+    pending.static_elem(ck, base, k)
+}
+
+fn push_i128(ck: &mut Checker, i: i128) Abort!void {
+    if i < 0 {
+        ck.ds().push("-")?
+        let m = u64.try_from(neg(i) ?? 0) ?? 0
+        ck.ds().push_u64(m)
+    } else {
+        let m = u64.try_from(i) ?? 0
+        ck.ds().push_u64(m)
+    }
+}
+
+/// An integer literal's digits (`0x`, `0o`, `0b`, `_`), None past i128.
+fn parse_int(s: []u8) ?i128 {
+    var base: i128 = 10
+    var i: usize = 0
+    if s.len > 2 and s[0] == b'0' {
+        if s[1] == b'x' or s[1] == b'X' {
+            base = 16
+            i = 2
+        } else if s[1] == b'o' or s[1] == b'O' {
+            base = 8
+            i = 2
+        } else if s[1] == b'b' or s[1] == b'B' {
+            base = 2
+            i = 2
+        }
+    }
+    var v: i128 = 0
+    while i < s.len {
+        let c = s[i]
+        i = i + 1
+        if c == b'_' { continue }
+        var d: i128 = 0
+        if c >= b'0' and c <= b'9' {
+            d = (c - b'0') as i128
+        } else if c >= b'a' and c <= b'f' {
+            d = (c - b'a') as i128 + 10
+        } else if c >= b'A' and c <= b'F' {
+            d = (c - b'A') as i128 + 10
+        } else {
+            return None
+        }
+        if d >= base { return None }
+        v = v.checked_mul(base) ?? return None
+        v = v.checked_add(d) ?? return None
+    }
+    Some(v)
+}
+
+// port-partial: sema.Checker.const_int_of (8i: Python's unbounded ints are i128 here, None past it)
+/// An index known without evaluation: an integer literal, a name bound to
+/// an integer constant, an integer a static path folds to, and `-`, `+`,
+/// `-`, `*`, `/`, `%` of those, computed exactly (D-161).
+@recursive(max_depth = 128)
+pub fn const_int_of(ck: &mut Checker, e0: ast.NodeId, scope: ?Scope, owner: ?TypeId) Abort!?i128 {
+    let e = type_eval.unparen(&ck.ast, e0)
+    let n = *(ck.ast.get(e) ?? return Ok(None))
+    match n.kind {
+        Kind.IntLit(l) => Ok(parse_int(ck.ast.bytes(l.value.digits))),
+        Kind.Unary(u) => {
+            match u.op {
+                Op.Neg => {},
+                _ => return Ok(None),
+            }
+            let v = const_int_of(ck, u.operand, scope, owner)? ?? return Ok(None)
+            Ok(neg(v))
+        },
+        Kind.Binary(b) => {
+            let op: u8 = match b.op {
+                Op.Add => 1,
+                Op.Sub => 2,
+                Op.Mul => 3,
+                Op.Div => 4,
+                Op.Rem => 5,
+                _ => return Ok(None),
+            }
+            let a = const_int_of(ck, b.lhs, scope, owner)? ?? return Ok(None)
+            let c = const_int_of(ck, b.rhs, scope, owner)? ?? return Ok(None)
+            if op == 1 { return Ok(a.checked_add(c)) }
+            if op == 2 { return Ok(a.checked_sub(c)) }
+            if op == 3 { return Ok(a.checked_mul(c)) }
+            if c == 0 { return Ok(None) }  // reported where it is checked (P002)
+            let aa = if a < 0 { neg(a) ?? return Ok(None) } else { a }
+            let cc = if c < 0 { neg(c) ?? return Ok(None) } else { c }
+            var q = aa.checked_div(cc) ?? return Ok(None)
+            if (a < 0) != (c < 0) { q = neg(q) ?? return Ok(None) }  // truncating division, like the run-time operators
+            if op == 4 { return Ok(Some(q)) }
+            let bq = c.checked_mul(q) ?? return Ok(None)
+            Ok(a.checked_sub(bq))
+        },
+        Kind.Field(_) => static_int(ck, e, scope, owner),
+        Kind.Index(_) => static_int(ck, e, scope, owner),
+        Kind.Name(nm) => {
+            match scope {
+                Some(_) => match temp8i.scope_entry(ck, scope, nm.ident, nm.hygiene)? {
+                    Entry.None => {},
+                    // TEMP(8j): an `int` ConstValue entry's value is not in `Entry` yet.
+                    _ => return Ok(None),
+                },
+                None => {},
+            }
+            let sym = temp8i.lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(None)
+            match ck.res.sym(sym) {
+                Some(s) => match s.kind {
+                    SymKind.Const(_) => {},
+                    _ => return Ok(None),
+                },
+                None => return Ok(None),
+            }
+            let cv = consts.eval_const(ck, sym, n.span)?
+            if cv.kind != state.CV_INT { return Ok(None) }
+            match cv.value {
+                state.CtVal.V(v) => Ok(value_int(v)),
+                _ => Ok(None),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+/// `-v`, None for i128's minimum.
+fn neg(v: i128) ?i128 { (0 as i128).checked_sub(v) }
+
+fn static_int(ck: &mut Checker, e: ast.NodeId, scope: ?Scope, owner: ?TypeId) Abort!?i128 {
+    if not static_rooted(ck, e, scope)? { return Ok(None) }
+    match static_walk(ck, e, owner, scope, true, false)? {
+        Some(sv) => if sv.failed { Ok(None) } else { Ok(value_int(sv.value)) },
+        None => Ok(None),
+    }
+}
+
+/// `is_int_value(v)`: a comptime integer (not a bool).
+fn value_int(v: ct.value.Value) ?i128 {
+    match v {
+        ct.value.Value.Int(i) => match i.to_i64() {
+            Some(x) => Some(x as i128),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+import ct.value

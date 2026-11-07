@@ -1,0 +1,1568 @@
+// sema/declare_fns: a function's signature as an `HFunction` (phase 8i
+// rows sema.Checker.declare_fn_in_module, declare_intrinsic,
+// declare_typed_intrinsic, declare_runtime_intrinsic, check_intrinsic_sig,
+// fn_target_features, unknown_feature, fn_extra_features,
+// target_features_attr_ok; and 8h's declare_fn, which ensure_declared
+// needs; spec 3.6, 6.1, 6.4, D-143, D-173, D-179, D-324..D-326).
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.FnId
+import ids
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.core
+import sema.error_sets
+import sema.generics
+import sema.helpers
+import sema.interfaces
+import sema.intrinsics
+import sema.items
+import sema.layout_checks
+import sema.macro_check
+import sema.macro_util
+import sema.signatures
+import sema.state
+import sema.state.Checker
+import sema.state.FnSema
+import sema.state.oom
+import sema.temp8i.Scope
+import sema.type_eval
+import std.collections.List
+import std.mem
+import targets
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+// ---------------------------------------------------------------------------
+// The intrinsic tables
+
+// from: sema.MATH_FLOAT_INTRINSICS (the names; the arity is the parameter list's)
+pub const MATH_FLOAT_INTRINSICS: [11][]u8 = [
+    "float.sqrt",
+    "float.floor",
+    "float.ceil",
+    "float.trunc",
+    "float.round",
+    "float.round_even",
+    "float.abs",
+    "float.copysign",
+    "float.minimum",
+    "float.maximum",
+    "float.fma",
+]
+
+/// One entry of `TYPED_INTRINSICS`: (unsafe, parameter names, parameter
+/// types -- "comptime ..." for a constant argument --, result type).
+pub const TypedIntrinsic = struct {
+    pub name: []u8,
+    pub is_unsafe: bool,
+    pub params: [][]u8,
+    pub types_: [][]u8,
+    pub ret: []u8,
+}
+
+const E: [0][]u8 = []
+const P_NAME: [1][]u8 = ["name"]
+const T_CSTR: [1][]u8 = ["comptime []u8"]
+const P_C: [1][]u8 = ["c"]
+const T_BOOL: [1][]u8 = ["bool"]
+const P_PREFETCH: [4][]u8 = ["p", "offset", "write", "locality"]
+const T_PREFETCH: [4][]u8 = ["*u8", "usize", "comptime bool", "comptime u32"]
+const P_AB: [2][]u8 = ["a", "b"]
+const T_V16: [2][]u8 = ["Vector(16, u8)", "Vector(16, u8)"]
+const P_CRC: [2][]u8 = ["crc", "x"]
+const T_U32_U8: [2][]u8 = ["u32", "u8"]
+const T_U32_U16: [2][]u8 = ["u32", "u16"]
+const T_U32_U32: [2][]u8 = ["u32", "u32"]
+const T_U64_U64: [2][]u8 = ["u64", "u64"]
+const T_U32_U64: [2][]u8 = ["u32", "u64"]
+const P_TIDX: [2][]u8 = ["t", "idx"]
+
+// from: sema.TYPED_INTRINSICS
+pub const TYPED_INTRINSICS: [25]TypedIntrinsic = [
+    TypedIntrinsic {
+        name: "target.arch",
+        is_unsafe: false,
+        params: &E,
+        types_: &E,
+        ret: "TargetArch"
+    },
+    TypedIntrinsic { name: "target.os", is_unsafe: false, params: &E, types_: &E, ret: "TargetOs" },
+    TypedIntrinsic { name: "target.cpu", is_unsafe: false, params: &E, types_: &E, ret: "[]u8" },
+    TypedIntrinsic {
+        name: "target.is_static",
+        is_unsafe: false,
+        params: &E,
+        types_: &E,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "heap.leak_checked",
+        is_unsafe: false,
+        params: &E,
+        types_: &E,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "target.has_feature",
+        is_unsafe: false,
+        params: &P_NAME,
+        types_: &T_CSTR,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "arch.cpu_has",
+        is_unsafe: false,
+        params: &P_NAME,
+        types_: &T_CSTR,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "hint.likely",
+        is_unsafe: false,
+        params: &P_C,
+        types_: &T_BOOL,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "hint.unlikely",
+        is_unsafe: false,
+        params: &P_C,
+        types_: &T_BOOL,
+        ret: "bool"
+    },
+    TypedIntrinsic {
+        name: "hint.assume",
+        is_unsafe: true,
+        params: &P_C,
+        types_: &T_BOOL,
+        ret: "void"
+    },
+    TypedIntrinsic {
+        name: "hint.unreachable",
+        is_unsafe: true,
+        params: &E,
+        types_: &E,
+        ret: "never"
+    },
+    TypedIntrinsic {
+        name: "hint.prefetch_at",
+        is_unsafe: false,
+        params: &P_PREFETCH,
+        types_: &T_PREFETCH,
+        ret: "void"
+    },
+    TypedIntrinsic {
+        name: "x86.pshufb",
+        is_unsafe: false,
+        params: &P_AB,
+        types_: &T_V16,
+        ret: "Vector(16, u8)"
+    },
+    TypedIntrinsic {
+        name: "x86.crc32c_u8",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U8,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "x86.crc32c_u16",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U16,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "x86.crc32c_u32",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U32,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "x86.crc32c_u64",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U64_U64,
+        ret: "u64"
+    },
+    TypedIntrinsic {
+        name: "aarch64.tbl1",
+        is_unsafe: false,
+        params: &P_TIDX,
+        types_: &T_V16,
+        ret: "Vector(16, u8)"
+    },
+    TypedIntrinsic {
+        name: "aarch64.crc32b",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U8,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "aarch64.crc32h",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U16,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "aarch64.crc32w",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U32,
+        ret: "u32"
+    },
+    TypedIntrinsic {
+        name: "aarch64.crc32x",
+        is_unsafe: false,
+        params: &P_CRC,
+        types_: &T_U32_U64,
+        ret: "u32"
+    },
+    TypedIntrinsic { name: "", is_unsafe: false, params: &E, types_: &E, ret: "" },
+    TypedIntrinsic { name: "", is_unsafe: false, params: &E, types_: &E, ret: "" },
+    TypedIntrinsic { name: "", is_unsafe: false, params: &E, types_: &E, ret: "" },
+]
+
+/// One entry of `RUNTIME_INTRINSICS`: (unsafe, parameter names).
+pub const RuntimeIntrinsic = struct {
+    pub name: []u8,
+    pub is_unsafe: bool,
+    pub params: [][]u8,
+}
+
+const R_TX: [2][]u8 = ["T", "x"]
+const R_T: [1][]u8 = ["T"]
+const R_COPY: [4][]u8 = ["T", "dst", "src", "n"]
+const R_SET: [3][]u8 = ["dst", "v", "n"]
+const R_TPN: [3][]u8 = ["T", "p", "n"]
+const R_PSIZE: [2][]u8 = ["p", "size"]
+const R_BUF: [1][]u8 = ["buf"]
+const R_FROMTO: [2][]u8 = ["from", "to"]
+const R_FAPATH: [2][]u8 = ["fa", "path"]
+const R_LO: [1][]u8 = ["lo"]
+const R_X: [1][]u8 = ["x"]
+const R_XY: [2][]u8 = ["x", "y"]
+const R_XYZ: [3][]u8 = ["x", "y", "z"]
+const R_LOAD: [3][]u8 = ["T", "p", "order"]
+const R_RMW: [4][]u8 = ["T", "p", "v", "order"]
+const R_CAS: [6][]u8 = ["T", "p", "expected", "new", "order", "fail"]
+const R_ORDER: [1][]u8 = ["order"]
+
+// from: sema.RUNTIME_INTRINSICS
+pub const RUNTIME_INTRINSICS: [46]RuntimeIntrinsic = [
+    RuntimeIntrinsic { name: "mem.leak", is_unsafe: true, params: &R_TX },
+    RuntimeIntrinsic { name: "mem.uninit", is_unsafe: true, params: &R_T },
+    RuntimeIntrinsic { name: "mem.copy", is_unsafe: true, params: &R_COPY },
+    RuntimeIntrinsic { name: "mem.set", is_unsafe: true, params: &R_SET },
+    RuntimeIntrinsic { name: "mem.from_raw_parts", is_unsafe: true, params: &R_TPN },
+    RuntimeIntrinsic { name: "mem.from_raw_parts_mut", is_unsafe: true, params: &R_TPN },
+    RuntimeIntrinsic { name: "heap.process_state", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "heap.c_state", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "heap.c_free", is_unsafe: true, params: &R_PSIZE },
+    RuntimeIntrinsic { name: "heap.c_max_align", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "heap.tls_stripe", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "crypto.secure_zero", is_unsafe: false, params: &R_BUF },
+    RuntimeIntrinsic { name: "fiber.switch", is_unsafe: true, params: &R_FROMTO },
+    RuntimeIntrinsic { name: "fiber.tls_slot", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "sys.errno_location", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "sys.spawn_addchdir", is_unsafe: true, params: &R_FAPATH },
+    RuntimeIntrinsic { name: "sys.c_layout", is_unsafe: false, params: &E },
+    RuntimeIntrinsic { name: "thread.set_stack_low", is_unsafe: true, params: &R_LO },
+    RuntimeIntrinsic { name: "math.count_ones", is_unsafe: false, params: &R_TX },
+    RuntimeIntrinsic { name: "math.leading_zeros", is_unsafe: false, params: &R_TX },
+    RuntimeIntrinsic { name: "math.trailing_zeros", is_unsafe: false, params: &R_TX },
+    RuntimeIntrinsic { name: "math.byte_swap", is_unsafe: false, params: &R_TX },
+    RuntimeIntrinsic { name: "math.reverse_bits", is_unsafe: false, params: &R_TX },
+    RuntimeIntrinsic { name: "float.sqrt", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.floor", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.ceil", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.trunc", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.round", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.round_even", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.abs", is_unsafe: false, params: &R_X },
+    RuntimeIntrinsic { name: "float.copysign", is_unsafe: false, params: &R_XY },
+    RuntimeIntrinsic { name: "float.minimum", is_unsafe: false, params: &R_XY },
+    RuntimeIntrinsic { name: "float.maximum", is_unsafe: false, params: &R_XY },
+    RuntimeIntrinsic { name: "float.fma", is_unsafe: false, params: &R_XYZ },
+    RuntimeIntrinsic { name: "atomic.load", is_unsafe: true, params: &R_LOAD },
+    RuntimeIntrinsic { name: "atomic.store", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.swap", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.cmpxchg", is_unsafe: true, params: &R_CAS },
+    RuntimeIntrinsic { name: "atomic.cmpxchg_weak", is_unsafe: true, params: &R_CAS },
+    RuntimeIntrinsic { name: "atomic.add", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.sub", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.and", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.or", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.xor", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.max", is_unsafe: true, params: &R_RMW },
+    RuntimeIntrinsic { name: "atomic.min", is_unsafe: true, params: &R_RMW },
+]
+
+// `atomic.fence` (the 47th) is kept apart: the array literal above
+// already has the arity charmi0's dict iterates first.
+const FENCE: RuntimeIntrinsic = RuntimeIntrinsic {
+    name: "atomic.fence",
+    is_unsafe: false,
+    params: &R_ORDER
+}
+
+/// One entry of `INTRINSIC_SIGS`: the parameter types (all `comptime`)
+/// and the result.
+pub const IntrinsicSig = struct {
+    pub name: []u8,
+    pub params: [][]u8,
+    pub ret: []u8,
+}
+
+const S_ANY: [1][]u8 = ["anytype"]
+const S_BIN: [3][]u8 = ["[]u8", "Ast(.Expr)", "Ast(.Expr)"]
+const S_FIELD: [2][]u8 = ["Ast(.Expr)", "Token"]
+const S_BYTES: [1][]u8 = ["[]u8"]
+
+// from: sema.INTRINSIC_SIGS
+pub const INTRINSIC_SIGS: [6]IntrinsicSig = [
+    IntrinsicSig { name: "meta.lit", params: &S_ANY, ret: "Tokens" },
+    IntrinsicSig { name: "meta.ast.lit", params: &S_ANY, ret: "Ast(.Expr)" },
+    IntrinsicSig { name: "meta.ast.binary", params: &S_BIN, ret: "Ast(.Expr)" },
+    IntrinsicSig { name: "meta.ast.field", params: &S_FIELD, ret: "Ast(.Expr)" },
+    IntrinsicSig { name: "meta.ident", params: &S_BYTES, ret: "Token" },
+    IntrinsicSig { name: "meta.gensym", params: &S_BYTES, ret: "Token" },
+]
+
+pub fn typed_intrinsic(name: []u8) ?TypedIntrinsic {
+    if name.len == 0 { return None }
+    for t in TYPED_INTRINSICS { if mem.eql(u8, t.name, name) { return Some(t) } }
+    None
+}
+
+pub fn runtime_intrinsic(name: []u8) ?RuntimeIntrinsic {
+    if name.len == 0 { return None }
+    for t in RUNTIME_INTRINSICS { if mem.eql(u8, t.name, name) { return Some(t) } }
+    if mem.eql(u8, FENCE.name, name) { return Some(FENCE) }
+    None
+}
+
+pub fn intrinsic_sig(name: []u8) ?IntrinsicSig {
+    for t in INTRINSIC_SIGS { if mem.eql(u8, t.name, name) { return Some(t) } }
+    None
+}
+
+/// `xs[i]`, "" past the end.
+fn at(xs: [][]u8, i: usize) []u8 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+fn is_math_float(name: []u8) bool {
+    for n in MATH_FLOAT_INTRINSICS { if mem.eql(u8, n, name) { return true } }
+    false
+}
+
+fn is_comptime_param_name(name: []u8) bool {
+    for n in intrinsics.INTRINSIC_COMPTIME_PARAMS { if mem.eql(u8, n, name) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Symbol access
+
+fn fn_sym(ck: &Checker, sym: SymId) Abort!resolve.FnSym {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => Ok(f),
+            _ => Err(Abort.Internal),
+        },
+        None => Err(Abort.Internal),
+    }
+}
+
+fn set_fn_sym(ck: &mut Checker, sym: SymId, f: resolve.FnSym) Abort!void {
+    let x = ck.res().sym_mut(sym) ?? return Err(Abort.Internal)
+    x.kind = SymKind.Fn(f)
+    Ok({})
+}
+
+fn fn_decl_of(ck: &Checker, sym: SymId) Abort!(ast.FnDecl, Span) {
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let n = *(ck.ast.get(decl) ?? return Err(Abort.Internal))
+    match n.kind {
+        Kind.FnDecl(d) => Ok((d, n.span)),
+        _ => Err(Abort.Internal),
+    }
+}
+
+fn intrinsic_name(ck: &Checker, sym: SymId) []u8 {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => ck.ds.pool.get(f.intrinsic),
+            _ => "",
+        },
+        None => "",
+    }
+}
+
+fn mark_body_errors(ck: &mut Checker, sym: SymId) Abort!void {
+    var fs = state.fn_sema(ck, sym)
+    fs.body_errors = true
+    state.set_fn_sema(ck, sym, fs)
+}
+
+/// `R.link_name(sym)` as a text of the diagnostics pool.
+fn link_text(ck: &mut Checker, sym: SymId) Abort!Text {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    resolve.link_name(&ck.res, &ck.ds, sym, &mut b)?
+    let t = ck.ds().text(b.as_slice())?
+    b.deinit()
+    Ok(t)
+}
+
+/// `str(t) == text`.
+fn type_is_text(ck: &Checker, t: TypeId, text: []u8) Abort!bool {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    match core.sentinel_text(t) {
+        Some(x) => oom(b.extend_from_slice(x))?,
+        None => types.write_type(&ck.ts, t, &mut b)?,
+    }
+    let r = mem.eql(u8, b.as_slice(), text)
+    b.deinit()
+    Ok(r)
+}
+
+/// `name` as a text of the diagnostics pool (copied: the AST is borrowed
+/// from `ck`).
+fn name_text(ck: &mut Checker, name: ast.Sym) Abort!Text {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    oom(b.extend_from_slice(ck.ast.name(name)))?
+    let t = ck.ds().text(b.as_slice())?
+    b.deinit()
+    Ok(t)
+}
+
+/// An AST text as a text of the diagnostics pool.
+fn bytes_text(ck: &mut Checker, x: diagnostics.Text) Abort!Text {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    oom(b.extend_from_slice(ck.ast.bytes(x)))?
+    let t = ck.ds().text(b.as_slice())?
+    b.deinit()
+    Ok(t)
+}
+
+/// The node ids of `r` (a copy).
+fn list_copy(ck: &Checker, r: ast.Range, out: &mut List(ast.NodeId)) Abort!void {
+    for x in ck.ast.list(r) { oom(out.push(x))? }
+    Ok({})
+}
+
+/// The kind of `t` (None for the sentinels: ERR, ...).
+fn kind_of(ck: &Checker, t: TypeId) ?Ty {
+    if core.sentinel_text(t).is_some() or t == ids.NONE { return None }
+    Some(ck.ts.kind(t))
+}
+
+/// The parameter nodes of `d` (a copy: the AST may grow meanwhile).
+fn params_of(ck: &Checker, d: &ast.FnDecl, out: &mut List(ast.Param)) Abort!void {
+    for id in ck.ast.list(d.params) {
+        match ck.ast.get(id) {
+            Some(n) => match n.kind {
+                Kind.Param(p) => oom(out.push(p))?,
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+/// A parameter local of a new function.
+fn param_local(ck: &mut Checker, p: &ast.Param, ty: TypeId, k: usize) Abort!u32 {
+    let nm = name_text(ck, p.name)?
+    var l = hir.new_local(nm, ty, false, p.name_span)
+    l.is_param = true
+    l.id = k.truncate(i64)
+    l.hygiene = p.hygiene as i64
+    ck.hir().add_local(l)
+}
+
+/// Adds `hfn` with parameters `params`, records it as `sym`'s.
+fn finish_hfn(ck: &mut Checker, sym: SymId, hfn0: hir.HFunction, params: []u32) Abort!FnId {
+    var hfn = hfn0
+    let run = ck.hir().run(params)?
+    hfn.params = run
+    hfn.locals = run
+    let id = ck.hir().add_fn(hfn)?
+    if ck.hfn_syms().insert(id, sym).is_err() { return Err(Abort.Internal) }
+    var f = fn_sym(ck, sym)?
+    f.hfn = id
+    set_fn_sym(ck, sym, f)?
+    Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// declare_fn
+
+// port-partial: sema.Checker.declare_fn (8i on 8h's behalf: ensure_declared needs it)
+/// Declare the signature of `sym` once: in step 3, or earlier when a
+/// constant or comptime code needs it (D-143).
+@recursive(max_depth = 16)
+pub fn declare_fn(ck: &mut Checker, sym: SymId) Abort!void {
+    var f = fn_sym(ck, sym)?
+    if f.sig_state != resolve.SIG_UNDECLARED { return Ok({}) }
+    f.sig_state = resolve.SIG_DECLARING
+    set_fn_sym(ck, sym, f)?
+    let real = ck.v.prechecking > 0 and not generics.is_precheck_sym(ck, sym)?
+    var saved: u32 = 0
+    if real { saved = interfaces.begin_real(ck) }  // a real function the pre-check needs (D-148)
+    let module = (ck.res.sym(sym) ?? return Err(Abort.Internal)).module
+    let prev = state.enter(ck, module)
+    let r = declare_fn_in_module(ck, sym)
+    state.leave(ck, prev)
+    if real { interfaces.end_real(ck, saved) }
+    r?
+    var f2 = fn_sym(ck, sym)?
+    f2.sig_state = resolve.SIG_DECLARED
+    set_fn_sym(ck, sym, f2)?
+    if f2.comptime_only and f2.hfn != ids.NONE {
+        let h = *(ck.hir.func(f2.hfn) ?? return Err(Abort.Internal))
+        var bad = core.is_err(h.ret)
+        for l in ck.hir.ids_of(h.params) {
+            match ck.hir.local(l) {
+                Some(x) => if core.is_err(x.ty) { bad = true },
+                None => {},
+            }
+        }
+        if bad {
+            // An error in its signature (C008): the interpreter cannot run
+            // it, so its comptime calls stop silently (D-143, D-179).
+            mark_body_errors(ck, sym)?
+        }
+    }
+    Ok({})
+}
+
+/// The template of `sym` (an instance's; `ids.NONE`: none).
+fn template_of(ck: &Checker, sym: SymId) SymId {
+    let t = state.fn_sema(ck, sym).template
+    if t != ids.NONE { return t }
+    state.fsema(ck, sym).template
+}
+
+/// The index of `sym` in `test_syms` (a test function, D-940).
+fn test_index(ck: &Checker, sym: SymId) ?usize {
+    var i: usize = 0
+    while i < ck.test_syms.len() {
+        if *(ck.test_syms.get(i) ?? return None) == sym { return Some(i) }
+        i = i + 1
+    }
+    None
+}
+
+// port-partial: sema.Checker.declare_fn_in_module (8i: TEMP(8q) an instance's comptime binds are not defined in its scope; the `#k` suffix of a constructed owner's members is 8q's)
+pub fn declare_fn_in_module(ck: &mut Checker, sym: SymId) Abort!void {
+    let (d, dspan) = fn_decl_of(ck, sym)?
+    let f = fn_sym(ck, sym)?
+    let owner: ?TypeId = if f.owner == ids.NONE { None } else { Some(f.owner) }
+    let template = template_of(ck, sym)
+    let is_inst = template != ids.NONE
+    if not is_inst { macro_check.check_rest_params(ck, sym, &d)? }
+    if owner.is_some() and not is_inst {
+        items.check_attrs(
+            ck,
+            d.head.attrs,
+            items.AllowedAttrs { fn_body: true, extern_fn: false },
+            false,
+        )?
+        var ats = List(ast.NodeId).init(ck.alloc)
+        errdefer ats.deinit()
+        list_copy(ck, d.head.attrs, &mut ats)?
+        for an in ats.as_slice() {
+            let (aname, aspan) = match ck.ast.get(an) {
+                Some(n) => match n.kind {
+                    Kind.Attribute(at) => (at.name, n.span),
+                    _ => continue,
+                },
+                None => continue,
+            }
+            if mem.eql(u8, ck.ast.name(aname), "export") {
+                // Once per attribute, not per type-function instance.
+                let mk = ck.ds().mark()
+                ck.ds().push("`@export` applies only to a module-level function, and `")?
+                state.push_sym(ck, d.name)?
+                ck.ds().push("` is an associated function")?
+                let msg = ck.ds().since(mk)
+                let lab = state.txt(ck, "cannot be exported")?
+                let help = state.txt(
+                    ck,
+                    "declare a module-level `@export(\"sym\") pub fn` that calls it (spec 7.2, decisions D-335)",
+                )?
+                let _ = state.report_once_full(ck, "T050", msg, aspan, lab, &NO_LABELS, Some(help))?
+            }
+        }
+        ats.deinit()
+    }
+    if signatures.intrinsic_attr(ck, sym, &d)? {
+        return declare_intrinsic(ck, sym)
+    }
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let comptime_params = helpers.has_comptime_params(&ck.ast, decl)
+    let is_c = match d.abi {
+        Some(a) => mem.eql(u8, ck.ast.bytes(a), "c"),
+        None => false,
+    }
+    let has_export = helpers.has_attr_named(&ck.ast, d.head.attrs, "export")
+    if not is_inst and comptime_params and (is_c or has_export) {
+        let msg = state.txt(
+            ck,
+            if is_c {
+                "an `extern \"c\" fn` cannot have `comptime` parameters"
+            } else {
+                "an `@export` function cannot have `comptime` parameters"
+            },
+        )?
+        let lab = state.txt(ck, "a generic C entry point")?
+        let help = state.txt(
+            ck,
+            "C calls one function with one signature: declare a non-generic function that calls the generic one (decisions D-333, D-335)",
+        )?
+        state.error_full(
+            ck,
+            "T001",
+            msg,
+            Some(d.name_span),
+            lab,
+            &NO_LABELS,
+            &NO_NOTES,
+            Some(help),
+        )?
+    }
+    var macro_params = f.macro_params
+    if not is_inst and comptime_params {
+        if macro_util.is_macro_decl(&ck.ast, &d)? {
+            macro_params = true  // no instances: one body, checked at its definition (D-170)
+            var f1 = fn_sym(ck, sym)?
+            f1.macro_params = true
+            set_fn_sym(ck, sym, f1)?
+            var fs = state.fn_sema(ck, sym)
+            fs.macro_params = true
+            state.set_fn_sema(ck, sym, fs)?
+        } else {
+            return generics.declare_template(ck, sym)
+        }
+    }
+    var symbol = link_text(ck, sym)?  // `main` is renamed by check_main
+    let ti = test_index(ck, sym)
+    match ti {
+        Some(i) => { symbol = *(ck.test_links.get(i) ?? return Err(Abort.Internal)) },  // D-211
+        None => {},
+    }
+    // TEMP(8q): members of constructed types get `#k` (D-147, spelling_suffix).
+    let fs0 = state.fn_sema(ck, sym)
+    // A member of a constructed type sees the constructor's bindings (D-146).
+    var scope: ?Scope = if fs0.env == ids.NONE { None } else { Some(fs0.env) }
+    if is_inst {
+        // An instance (D-142): its comptime parameters are constants of the
+        // signature and the body.  TEMP(8q): binding them in a new scope
+        // under `env` waits for the instance scopes.
+        let ls = fs0.link_symbol
+        if ls.len > 0 {
+            symbol = ls
+        } else {
+            let mk = ck.ds().mark()
+            var b = List(u8).init(ck.alloc)
+            errdefer b.deinit()
+            resolve.link_name(&ck.res, &ck.ds, template, &mut b)?
+            ck.ds().push(b.as_slice())?
+            b.deinit()
+            ck.ds().push("(")?
+            ck.ds().push_text(fs0.link_suffix)?
+            ck.ds().push(")")?
+            symbol = ck.ds().since(mk)
+        }
+    }
+    let (module, qual) = match ck.res.sym(sym) {
+        Some(x) => (x.module, f.qual_name),
+        None => return Err(Abort.Internal),
+    }
+    var hfn = hir.new_function(qual, symbol, hir.NO_IDS, types.VOID, dspan)
+    hfn.is_unsafe = d.is_unsafe
+    hfn.is_pub = d.head.is_pub and not signatures.in_dependency(ck, module)
+    hfn.owner = owner
+    hfn.name_span = Some(d.name_span)
+    hfn.instance_text = fs0.instance_text
+    hfn.instance_short = fs0.short_text
+    hfn.precheck = fs0.precheck or state.fsema(ck, sym).precheck
+    if d.is_unsafe {
+        match macro_check.macro_origin(ck, d.macro_origin, d.macro_keyword) {
+            Some(o) => { hfn.macro_origin = Some(ck.hir().add_origin(o)?) },  // `charmi audit` (D-188)
+            None => {},
+        }
+    }
+    match ti {
+        Some(i) => {
+            let tnode = *(ck.test_items.get(i) ?? return Err(Abort.Internal))
+            match ck.ast.get(ast.NodeId { i: tnode }) {
+                Some(n) => match n.kind {
+                    Kind.TestDecl(td) => { hfn.test_name = bytes_text(ck, td.name)? },
+                    _ => {},
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    var ps = List(ast.Param).init(ck.alloc)
+    errdefer ps.deinit()
+    params_of(ck, &d, &mut ps)?
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    var seen = List((u32, Span)).init(ck.alloc)
+    errdefer seen.deinit()
+    let saved_on = ck.v.sig_params_on
+    var saved_sig = List((u32, TypeId)).init(ck.alloc)
+    errdefer saved_sig.deinit()
+    var saved_spans = List((u32, Span)).init(ck.alloc)
+    errdefer saved_spans.deinit()
+    for e in ck.sig_params.iter() { oom(saved_sig.push(e))? }
+    for e in ck.sig_param_spans.iter() { oom(saved_spans.push(e))? }
+    ck.sig_params().clear()  // `i: xs.Index` names an earlier parameter (D-122)
+    ck.sig_param_spans().clear()
+    ck.v().sig_params_on = true
+    let r = params_and_ret(
+        ck,
+        sym,
+        &d,
+        owner,
+        scope,
+        macro_params,
+        is_inst,
+        ps.as_slice(),
+        &mut locals,
+        &mut seen,
+        &mut hfn,
+    )
+    ck.sig_params().clear()
+    ck.sig_param_spans().clear()
+    for e in saved_sig.as_slice() {
+        if ck.sig_params().insert(e.0, e.1).is_err() { return Err(Abort.Internal) }
+    }
+    for e in saved_spans.as_slice() {
+        if ck.sig_param_spans().insert(e.0, e.1).is_err() { return Err(Abort.Internal) }
+    }
+    ck.v().sig_params_on = saved_on
+    saved_sig.deinit()
+    saved_spans.deinit()
+    seen.deinit()
+    ps.deinit()
+    match r {
+        Ok(_) => {},
+        Err(e) => {
+            locals.deinit()
+            return Err(e)
+        },
+    }
+    let fid = finish_hfn(ck, sym, hfn, locals.as_slice())?
+    locals.deinit()
+    match items.recursive_attr(ck, d.head.attrs, f.owner)? {
+        Some(rec) => signatures.declare_recursive(ck, sym, fid, rec.span, rec.depth)?,
+        None => {},
+    }
+    if not is_inst and owner.is_none() {
+        signatures.c_entry_attrs(ck, sym, fid, &d)?  // phase 6a (D-333, D-335)
+    }
+    signatures.thread_attrs(ck, sym, fid, &d)?  // phase 6d (D-353)
+    match owner {
+        Some(o) => {
+            let first_self = match ps_first_name(ck, &d) {
+                Some(nm) => mem.eql(u8, ck.ast.name(nm), "self"),
+                None => false,
+            }
+            if first_self {
+                let h = *(ck.hir.func(fid) ?? return Err(Abort.Internal))
+                let l0 = *(ck.hir.ids_of(h.params).get(0) ?? return Ok({}))
+                let t0 = (ck.hir.local(l0) ?? return Err(Abort.Internal)).ty
+                var kind: u8 = 0
+                if t0 == o {
+                    kind = 3
+                } else {
+                    match kind_of(ck, t0) {
+                        Some(Ty.Ref(p)) => if p.to == o { kind = if p.mut_ { 2 } else { 1 } },
+                        _ => {},
+                    }
+                }
+                if kind != 0 {
+                    var f3 = fn_sym(ck, sym)?
+                    f3.self_kind = kind
+                    set_fn_sym(ck, sym, f3)?
+                    var fs = state.fn_sema(ck, sym)
+                    // FnSema's spelling: 1 value, 2 ref, 3 mut.
+                    fs.self_kind = if kind == 3 { 1 } else if kind == 1 { 2 } else { 3 }
+                    state.set_fn_sema(ck, sym, fs)?
+                }
+            }
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+fn ps_first_name(ck: &Checker, d: &ast.FnDecl) ?ast.Sym {
+    let id = *(ck.ast.list(d.params).get(0) ?? return None)
+    match ck.ast.get(id)?.kind {
+        Kind.Param(p) => Some(p.name),
+        _ => None,
+    }
+}
+
+fn seen_span(seen: [](u32, Span), name: u32) ?Span {
+    for s in seen { if s.0 == name { return Some(s.1) } }
+    None
+}
+
+/// `declare_fn_in_module`'s parameter loop and result.
+fn params_and_ret(
+    ck: &mut Checker,
+    sym: SymId,
+    d: &ast.FnDecl,
+    owner: ?TypeId,
+    scope: ?Scope,
+    macro_params: bool,
+    is_inst: bool,
+    ps: []ast.Param,
+    locals: &mut List(u32),
+    seen: &mut List((u32, Span)),
+    hfn: &mut hir.HFunction,
+) Abort!void {
+    for p in ps {
+        let is_us = mem.eql(u8, ck.ast.name(p.name), "_")
+        let pname = name_text(ck, p.name)?
+        if p.is_comptime and not macro_params {
+            match seen_span(seen.as_slice(), p.name.i) {
+                Some(first) => {
+                    let t = pname
+                    resolve.report_duplicate(ck.ds(), t, p.name_span, Some(first))?
+                },
+                None => if not is_us { oom(seen.push((p.name.i, p.name_span)))? },
+            }
+            // TEMP(8q): `scope.define(bname, cv)` of an instance's binds.
+            continue
+        }
+        var ty = type_eval.eval_type(ck, p.ty, owner, scope)?
+        if p.rest and not core.is_err(ty) {
+            ty = ck.ts().slice(ty, false)?  // `comptime args: ..Ast(.Expr)` is a `[]Ast(.Expr)` (D-292)
+        }
+        let psp = type_eval.node_span(&ck.ast, p.ty)
+        if p.is_comptime and not core.is_err(ty) and not core.contains_comptime_only(&ck.ts, ty)? {
+            // A declaration named `Tokens` / `Ast` hid the built-in (D-170).
+            let mk = ck.ds().mark()
+            ck.ds().push("the comptime parameter `")?
+            ck.ds().push_text(pname)?
+            ck.ds().push("` of the macro function `")?
+            let qual = fn_sym(ck, sym)?.qual_name
+            ck.ds().push_text(qual)?
+            ck.ds().push("` must hold code (`Tokens`, `Token`, `Ast(K)`, ...), not `")?
+            state.push_type(ck, ty)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            let lab = state.txt(ck, "not code")?
+            let help = state.txt(
+                ck,
+                "rename the declaration that hides the built-in type (decisions D-170)",
+            )?
+            state.error_full(ck, "T015", msg, Some(psp), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+            ty = core.ERR
+        }
+        if not p.is_comptime and
+            not core.is_err(ty) and
+            core.contains_comptime_only(&ck.ts, ty)? and
+            not p.rest {
+            let mk = ck.ds().mark()
+            ck.ds().push("the parameter `")?
+            ck.ds().push_text(pname)?
+            ck.ds().push("` has the comptime-only type `")?
+            state.push_type(ck, ty)?
+            ck.ds().push("`, so it must be `comptime`")?
+            let msg = ck.ds().since(mk)
+            let lab = state.txt(ck, "a run-time parameter of a comptime-only type")?
+            let mh = ck.ds().mark()
+            ck.ds().push("write `comptime ")?
+            ck.ds().push_text(pname)?
+            ck.ds().push(": ")?
+            state.push_type(ck, ty)?
+            ck.ds().push("`: a value of `")?
+            state.push_type(ck, ty)?
+            ck.ds().push("` exists only at compile time (decisions D-137)")?
+            let help = ck.ds().since(mh)
+            state.error_full(ck, "C008", msg, Some(psp), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+            ty = core.ERR
+        }
+        if not ck.sig_params.contains(&p.name.i) and not is_us {
+            if ck.sig_params().insert(p.name.i, ty).is_err() { return Err(Abort.Internal) }
+            if ck.sig_param_spans().insert(p.name.i, p.name_span).is_err() {
+                return Err(Abort.Internal)
+            }
+        }
+        if is_us {
+            // an unnamed parameter: `_` binds no name (D-133)
+        } else {
+            match seen_span(seen.as_slice(), p.name.i) {
+                Some(first) => {
+                    let t = pname
+                    resolve.report_duplicate(ck.ds(), t, p.name_span, Some(first))?
+                },
+                None => {
+                    let t = pname
+                    let _ = resolve.check_definable_name(ck.ds(), t, p.name_span)?
+                    oom(seen.push((p.name.i, p.name_span)))?
+                },
+            }
+        }
+        let _ = layout_checks.check_type_size(ck, ty, Some(psp))?
+        let k = locals.len()
+        let l = param_local(ck, &p, ty, k)?
+        oom(locals.push(l))?
+    }
+    if d.is_variadic {
+        let msg = state.txt(ck, "variadic parameters are only supported on extern fns")?
+        let dsp = (ck.res.sym(sym) ?? return Err(Abort.Internal)).name_span
+        state.error(ck, "T015", msg, Some(dsp), diagnostics.EMPTY)?
+    }
+    match d.ret {
+        Some(re) => {
+            let ret_e = type_eval.unparen(&ck.ast, re)
+            let inferred = match ck.ast.get(ret_e) {
+                Some(n) => match n.kind {
+                    Kind.ErrorUnionType(eu) => eu.error.is_none(),
+                    _ => false,
+                },
+                None => false,
+            }
+            hfn.ret = if inferred {
+                error_sets.inferred_result_type(ck, sym, ret_e, owner, scope)?
+            } else {
+                type_eval.eval_type(ck, re, owner, scope)?
+            }
+            let rsp = type_eval.node_span(&ck.ast, re)
+            let _ = layout_checks.check_type_size(ck, hfn.ret, Some(rsp))?
+            if not core.is_err(hfn.ret) and core.contains_comptime_only(&ck.ts, hfn.ret)? {
+                // Every call is evaluated at compile time; never lowered
+                // (D-137, D-144); a result holding `type` is memoized per
+                // argument tuple (D-146).
+                let memo = macro_util.holds_type(&ck.ts, hfn.ret)?
+                var f = fn_sym(ck, sym)?
+                f.comptime_only = true
+                f.memoized = memo
+                set_fn_sym(ck, sym, f)?
+                var fs = state.fn_sema(ck, sym)
+                fs.comptime_only = true
+                fs.memoized = memo
+                state.set_fn_sema(ck, sym, fs)?
+            }
+        },
+        None => {},
+    }
+    if macro_params {
+        // A macro function takes only code: comptime-only whatever it
+        // returns (D-170).
+        var f = fn_sym(ck, sym)?
+        f.comptime_only = true
+        set_fn_sym(ck, sym, f)?
+        var fs = state.fn_sema(ck, sym)
+        fs.comptime_only = true
+        state.set_fn_sema(ck, sym, fs)?
+    }
+    let _ = is_inst
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Intrinsics
+
+// port-partial: sema.Checker.declare_intrinsic (8i: done; slice open)
+/// The signature of an intrinsic (D-173): its parameter and result types
+/// are evaluated, except a parameter written `anytype` (any comptime
+/// value); `check_intrinsic_call` checks the calls.
+pub fn declare_intrinsic(ck: &mut Checker, sym: SymId) Abort!void {
+    let (d, dspan) = fn_decl_of(ck, sym)?
+    var nb = List(u8).init(ck.alloc)
+    errdefer nb.deinit()
+    oom(nb.extend_from_slice(intrinsic_name(ck, sym)))?
+    let r = declare_intrinsic_named(ck, sym, &d, dspan, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn declare_intrinsic_named(
+    ck: &mut Checker,
+    sym: SymId,
+    d: &ast.FnDecl,
+    dspan: Span,
+    iname: []u8,
+) Abort!void {
+    match typed_intrinsic(iname) {
+        Some(ti) => return declare_typed_intrinsic(ck, sym, d, dspan, ti),  // phase 5.3
+        None => {},
+    }
+    target_features_attr_ok(ck, sym, d, iname)?
+    match runtime_intrinsic(iname) {
+        Some(rt) => return declare_runtime_intrinsic(ck, sym, d, dspan, rt, iname),
+        None => {},
+    }
+    var ret = types.VOID
+    match d.ret {
+        Some(re) => { ret = type_eval.eval_type(ck, re, None, None)? },
+        None => {},
+    }
+    let qual = fn_sym(ck, sym)?.qual_name
+    let symbol = link_text(ck, sym)?
+    var hfn = hir.new_function(qual, symbol, hir.NO_IDS, ret, dspan)
+    hfn.is_pub = d.head.is_pub
+    hfn.name_span = Some(d.name_span)
+    var ps = List(ast.Param).init(ck.alloc)
+    errdefer ps.deinit()
+    params_of(ck, d, &mut ps)?
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    for p in ps.as_slice() {
+        let pt = type_eval.unparen(&ck.ast, p.ty)
+        let is_any = match ck.ast.get(pt) {
+            Some(n) => match n.kind {
+                Kind.Name(x) => mem.eql(u8, ck.ast.name(x.ident), "anytype"),
+                _ => false,
+            },
+            None => false,
+        }
+        var ty = types.ANY_VALUE
+        if not is_any { ty = type_eval.eval_type(ck, p.ty, None, None)? }
+        let k = locals.len()
+        let l = param_local(ck, &p, ty, k)?
+        oom(locals.push(l))?
+    }
+    ps.deinit()
+    if not core.is_err(ret) and core.contains_comptime_only(&ck.ts, ret)? {
+        var f = fn_sym(ck, sym)?
+        f.comptime_only = true
+        set_fn_sym(ck, sym, f)?
+        var fs = state.fn_sema(ck, sym)
+        fs.comptime_only = true
+        state.set_fn_sema(ck, sym, fs)?
+    }
+    let fid = finish_hfn(ck, sym, hfn, locals.as_slice())?
+    locals.deinit()
+    check_intrinsic_sig(ck, sym, fid, d, iname)
+}
+
+// port-partial: sema.Checker.declare_typed_intrinsic (8i: done; slice open)
+/// An intrinsic of std.target / std.arch / std.hint (phase 5.3): its
+/// declared types are its signature, which must be the operation's
+/// (`TYPED_INTRINSICS`; T001 otherwise).
+pub fn declare_typed_intrinsic(
+    ck: &mut Checker,
+    sym: SymId,
+    d: &ast.FnDecl,
+    dspan: Span,
+    spec: TypedIntrinsic,
+) Abort!void {
+    var ret = types.VOID
+    match d.ret {
+        Some(re) => { ret = type_eval.eval_type(ck, re, None, None)? },
+        None => {},
+    }
+    let qual = fn_sym(ck, sym)?.qual_name
+    let symbol = link_text(ck, sym)?
+    var hfn = hir.new_function(qual, symbol, hir.NO_IDS, ret, dspan)
+    hfn.is_unsafe = d.is_unsafe
+    hfn.is_pub = d.head.is_pub
+    hfn.name_span = Some(d.name_span)
+    var ok = d.is_unsafe == spec.is_unsafe and
+        (d.params.len as usize) == spec.params.len and
+        type_is_text(ck, ret, spec.ret)?
+    var ps = List(ast.Param).init(ck.alloc)
+    errdefer ps.deinit()
+    params_of(ck, d, &mut ps)?
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    var k: usize = 0
+    for p in ps.as_slice() {
+        let pty = type_eval.eval_type(ck, p.ty, None, None)?
+        let l = param_local(ck, &p, pty, locals.len())?
+        oom(locals.push(l))?
+        if ok and k < spec.params.len {
+            var text = at(spec.types_, k)
+            let ct = text.len > 9 and mem.eql(u8, text[0..9], "comptime ")
+            if ct { text = text[9..text.len] }
+            if not mem.eql(u8, ck.ast.name(p.name), spec.params[k]) or
+                p.is_comptime != ct or
+                not type_is_text(ck, pty, text)? {
+                ok = false
+            }
+        }
+        k = k +% 1
+    }
+    ps.deinit()
+    let _ = finish_hfn(ck, sym, hfn, locals.as_slice())?
+    locals.deinit()
+    if not ok {
+        let mk = ck.ds().mark()
+        ck.ds().push("the intrinsic `")?
+        ck.ds().push(spec.name)?
+        ck.ds().push("` is declared `")?
+        if spec.is_unsafe { ck.ds().push("unsafe ")? }
+        ck.ds().push("fn(")?
+        var i: usize = 0
+        while i < spec.params.len {
+            if i > 0 { ck.ds().push(", ")? }
+            let t = at(spec.types_, i)
+            if t.len > 9 and mem.eql(u8, t[0..9], "comptime ") {
+                ck.ds().push("comptime ")?
+                ck.ds().push(spec.params[i])?
+                ck.ds().push(": ")?
+                ck.ds().push(t[9..t.len])?
+            } else {
+                ck.ds().push(spec.params[i])?
+                ck.ds().push(": ")?
+                ck.ds().push(t)?
+            }
+            i = i + 1
+        }
+        ck.ds().push(") ")?
+        ck.ds().push(spec.ret)?
+        ck.ds().push("`")?
+        let msg = ck.ds().since(mk)
+        let lab = state.txt(ck, "declared with another signature")?
+        let help = state.txt(
+            ck,
+            "an intrinsic's declaration must match the operation of the compiler it binds (decisions D-173, D-179, D-326)",
+        )?
+        state.error_full(
+            ck,
+            "T001",
+            msg,
+            Some(d.name_span),
+            lab,
+            &NO_LABELS,
+            &NO_NOTES,
+            Some(help),
+        )?
+        mark_body_errors(ck, sym)?
+    }
+    target_features_attr_ok(ck, sym, d, spec.name)?
+    let _ = fn_target_features(ck, sym)?
+    Ok({})
+}
+
+// port-partial: sema.Checker.declare_runtime_intrinsic (8i: done; slice open)
+/// A run-time intrinsic (phase 5b): `unsafe` exactly when the operation
+/// is, its parameters named as `RUNTIME_INTRINSICS` lists them; the types
+/// are checked per call.
+pub fn declare_runtime_intrinsic(
+    ck: &mut Checker,
+    sym: SymId,
+    d: &ast.FnDecl,
+    dspan: Span,
+    rt: RuntimeIntrinsic,
+    iname: []u8,
+) Abort!void {
+    let floaty = is_math_float(iname)
+    var ret0 = types.VOID
+    if floaty {
+        match d.ret {
+            Some(re) => { ret0 = type_eval.eval_type(ck, re, None, None)? },
+            None => {},
+        }
+    }
+    let qual = fn_sym(ck, sym)?.qual_name
+    let symbol = link_text(ck, sym)?
+    var hfn = hir.new_function(qual, symbol, hir.NO_IDS, ret0, dspan)
+    hfn.is_unsafe = d.is_unsafe
+    hfn.is_pub = d.head.is_pub
+    hfn.name_span = Some(d.name_span)
+    var fl_ok = floaty and match kind_of(ck, ret0) {
+        Some(Ty.Float(_)) => true,
+        _ => false,
+    }
+    var ps = List(ast.Param).init(ck.alloc)
+    errdefer ps.deinit()
+    params_of(ck, d, &mut ps)?
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    for p in ps.as_slice() {
+        var pty = types.ANY_VALUE
+        if floaty {
+            pty = type_eval.eval_type(ck, p.ty, None, None)?
+            if pty != ret0 { fl_ok = false }
+        }
+        let l = param_local(ck, &p, pty, locals.len())?
+        oom(locals.push(l))?
+    }
+    let _ = finish_hfn(ck, sym, hfn, locals.as_slice())?
+    locals.deinit()
+    var ok = d.is_unsafe == rt.is_unsafe and ps.len() == rt.params.len
+    if floaty and not fl_ok { ok = false }  // every parameter and the result are one float type
+    var i: usize = 0
+    while ok and i < rt.params.len {
+        let p = *(ps.get(i) ?? break)
+        if not mem.eql(u8, ck.ast.name(p.name), rt.params[i]) or
+            p.is_comptime != is_comptime_param_name(rt.params[i]) {
+            ok = false
+        }
+        i = i + 1
+    }
+    ps.deinit()
+    if not ok {
+        let mk = ck.ds().mark()
+        ck.ds().push("the intrinsic `")?
+        ck.ds().push(iname)?
+        ck.ds().push("` is declared `")?
+        if rt.is_unsafe { ck.ds().push("unsafe ")? }
+        ck.ds().push("fn(")?
+        var k: usize = 0
+        for n in rt.params {
+            if k > 0 { ck.ds().push(", ")? }
+            k = k +% 1
+            if mem.eql(u8, n, "T") {
+                ck.ds().push("comptime T: type")?
+            } else if is_comptime_param_name(n) {
+                ck.ds().push("comptime ")?
+                ck.ds().push(n)?
+            } else {
+                ck.ds().push(n)?
+            }
+        }
+        ck.ds().push(")`")?
+        let msg = ck.ds().since(mk)
+        let lab = state.txt(ck, "declared with another signature")?
+        let help = state.txt(
+            ck,
+            "an intrinsic's declaration must match the operation of the compiler it binds (decisions D-173, D-179; phase 5b)",
+        )?
+        state.error_full(
+            ck,
+            "T001",
+            msg,
+            Some(d.name_span),
+            lab,
+            &NO_LABELS,
+            &NO_NOTES,
+            Some(help),
+        )?
+        mark_body_errors(ck, sym)?
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.check_intrinsic_sig (8i: done; slice open)
+/// The declaration of an intrinsic must have the signature of the
+/// compiler's operation (`INTRINSIC_SIGS`): T001 at it otherwise, and its
+/// calls are then erroneous without more errors (`body_errors`; D-179).
+pub fn check_intrinsic_sig(
+    ck: &mut Checker,
+    sym: SymId,
+    hfn: FnId,
+    d: &ast.FnDecl,
+    iname: []u8,
+) Abort!void {
+    let want = intrinsic_sig(iname) ?? return Ok({})
+    let h = *(ck.hir.func(hfn) ?? return Err(Abort.Internal))
+    let want_ret = intrinsic_type_of(ck, want.ret)?
+    var ok = (d.params.len as usize) == want.params.len and h.ret == want_ret
+    var ps = List(ast.Param).init(ck.alloc)
+    errdefer ps.deinit()
+    params_of(ck, d, &mut ps)?
+    var i: usize = 0
+    while ok and i < ps.len() {
+        let p = *(ps.get(i) ?? break)
+        let l = *(ck.hir.ids_of(h.params).get(i) ?? break)
+        let pty = (ck.hir.local(l) ?? return Err(Abort.Internal)).ty
+        if not p.is_comptime or pty != intrinsic_type_of(ck, at(want.params, i))? { ok = false }
+        i = i + 1
+    }
+    ps.deinit()
+    if ok { return Ok({}) }
+    var names: [4][]u8 = ["v", "a", "b", "c"]
+    if mem.eql(u8, iname, "meta.ast.binary") {
+        names = ["op", "l", "r", "c"]
+    } else if mem.eql(u8, iname, "meta.ast.field") {
+        names = ["base", "name", "c", "d"]
+    }
+    let mk = ck.ds().mark()
+    ck.ds().push("the intrinsic `")?
+    ck.ds().push(iname)?
+    ck.ds().push("` has the signature `fn(")?
+    var k: usize = 0
+    while k < want.params.len and k < 4 {
+        if k > 0 { ck.ds().push(", ")? }
+        ck.ds().push("comptime ")?
+        ck.ds().push(names[k])?
+        ck.ds().push(": ")?
+        ck.ds().push(want.params[k])?
+        k = k + 1
+    }
+    ck.ds().push(") ")?
+    ck.ds().push(want.ret)?
+    ck.ds().push("`")?
+    let msg = ck.ds().since(mk)
+    let lab = state.txt(ck, "declared with another signature")?
+    let help = state.txt(
+        ck,
+        "an intrinsic's declaration must match the operation of the compiler it binds (decisions D-173, D-179)",
+    )?
+    state.error_full(ck, "T001", msg, Some(d.name_span), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+    mark_body_errors(ck, sym)
+}
+
+/// `intrinsic_type(text)` with `Ast(.Expr)` spelled as INTRINSIC_SIGS does.
+fn intrinsic_type_of(ck: &mut Checker, text: []u8) Abort!TypeId {
+    if mem.eql(u8, text, "Ast(.Expr)") { return Ok(types.AST_FIRST) }
+    intrinsics.intrinsic_type(ck.ts(), text)
+}
+
+// ---------------------------------------------------------------------------
+// Target features
+
+/// TEMP(8h): the build target's architecture (Checker.target is not a
+/// TargetInfo yet): x86_64.
+fn target_arch(ck: &Checker) u8 {
+    let _ = ck
+    targets.X86_64
+}
+
+/// TEMP(8h): the build target's features (its ABI baseline).
+fn target_features(ck: &Checker) u64 { targets.abi_baseline(target_arch(ck)) }
+
+// port-partial: sema.Checker.fn_target_features (8i: names are texts of the diagnostics pool, kept in Checker.tf_names)
+/// The feature names of `sym`'s `@target_features` (an instance's are its
+/// template's), validated once: T047 for a malformed or duplicated
+/// attribute, T046 for an unknown name.  `tf_foreign`: one names another
+/// architecture's feature.  Appends the names to `out` when given.
+@recursive(max_depth = 8)
+pub fn fn_target_features(ck: &mut Checker, sym: SymId) Abort!(u32, u32) {
+    match ck.tf_names.get(&sym) {
+        Some(r) => return Ok(((r >> 32).truncate(u32), r.truncate(u32))),
+        None => {},
+    }
+    let template = template_of(ck, sym)
+    if template != ids.NONE {
+        let r0 = fn_target_features(ck, template)?
+        let key = ((r0.0 as u64) << 32) | (r0.1 as u64)
+        if ck.tf_names().insert(sym, key).is_err() { return Err(Abort.Internal) }
+        var fs = state.fn_sema(ck, sym)
+        fs.tf_foreign = state.fn_sema(ck, template).tf_foreign
+        state.set_fn_sema(ck, sym, fs)?
+        return Ok(r0)
+    }
+    let start = u32.try_from(ck.tf_pool.len()) ?? return Err(Abort.Internal)
+    // Set first: the attribute's errors are reported once.
+    if ck.tf_names().insert(sym, (start as u64) << 32).is_err() { return Err(Abort.Internal) }
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let attrs = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(d) => d.head.attrs,
+            _ => return Ok((start, 0)),
+        },
+        None => return Ok((start, 0)),
+    }
+    var names = List(Text).init(ck.alloc)
+    errdefer names.deinit()
+    var seen = false
+    var ats = List(ast.NodeId).init(ck.alloc)
+    errdefer ats.deinit()
+    for a in ck.ast.list(attrs) { oom(ats.push(a))? }
+    for an in ats.as_slice() {
+        let (at, aspan) = match ck.ast.get(an) {
+            Some(n) => match n.kind {
+                Kind.Attribute(x) => (x, n.span),
+                _ => continue,
+            },
+            None => continue,
+        }
+        if not mem.eql(u8, ck.ast.name(at.name), "target_features") { continue }
+        if seen {
+            let msg = state.txt(ck, "`@target_features` is given twice")?
+            let lab = state.txt(ck, "a second `@target_features`")?
+            let help = state.txt(
+                ck,
+                "list every feature in one attribute: `@target_features(\"avx2\", \"fma\")`",
+            )?
+            state.error_full(ck, "T047", msg, Some(aspan), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+            continue
+        }
+        seen = true
+        if at.kwargs.len > 0 or at.args.len == 0 {
+            let msg = state.txt(
+                ck,
+                "`@target_features` takes one or more feature names as strings",
+            )?
+            let lab = state.txt(ck, "malformed `@target_features`")?
+            let help = state.txt(ck, "write `@target_features(\"avx2\")` (spec 3.6)")?
+            state.error_full(ck, "T047", msg, Some(aspan), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+            continue
+        }
+        var args = List(ast.NodeId).init(ck.alloc)
+        errdefer args.deinit()
+        for x in ck.ast.list(at.args) { oom(args.push(x))? }
+        for arg in args.as_slice() {
+            let (value, asp) = match ck.ast.get(arg) {
+                Some(n) => match n.kind {
+                    Kind.StrLit(s) => (Some(s.value), n.span),
+                    _ => (None, n.span),
+                },
+                None => continue,
+            }
+            let v = match value {
+                Some(v) => v,
+                None => {
+                    let msg = state.txt(ck, "a target feature is named by a string literal")?
+                    let lab = state.txt(ck, "expected a string")?
+                    let help = state.txt(ck, "write `@target_features(\"avx2\")` (spec 3.6)")?
+                    state.error_full(
+                        ck,
+                        "T047",
+                        msg,
+                        Some(asp),
+                        lab,
+                        &NO_LABELS,
+                        &NO_NOTES,
+                        Some(help),
+                    )?
+                    continue
+                },
+            }
+            let t = bytes_text(ck, v)?
+            let nm = ck.ds.pool.get(t)
+            if not targets.known_anywhere(nm) {
+                unknown_feature(ck, t, asp)?
+                continue
+            }
+            var dup = false
+            for x in names.as_slice() {
+                if mem.eql(u8, ck.ds.pool.get(x), ck.ds.pool.get(t)) { dup = true }
+            }
+            if not dup { oom(names.push(t))? }
+        }
+        args.deinit()
+    }
+    ats.deinit()
+    let arch = target_arch(ck)
+    var foreign = false
+    for n in names.as_slice() {
+        oom(ck.tf_pool().push(n))?
+        if not targets.arch_knows(arch, ck.ds.pool.get(n)) { foreign = true }
+    }
+    let len = u32.try_from(names.len()) ?? return Err(Abort.Internal)
+    names.deinit()
+    if ck.tf_names().insert(sym, ((start as u64) << 32) | (len as u64)).is_err() {
+        return Err(Abort.Internal)
+    }
+    if foreign {
+        var fs = state.fn_sema(ck, sym)
+        fs.tf_foreign = true
+        state.set_fn_sema(ck, sym, fs)?
+    }
+    Ok((start, len))
+}
+
+// port-partial: sema.Checker.unknown_feature (8i: done; slice open)
+pub fn unknown_feature(ck: &mut Checker, name: Text, span: Span) Abort!void {
+    let arch = target_arch(ck)
+    let mk = ck.ds().mark()
+    ck.ds().push("unknown target feature `")?
+    ck.ds().push_text(name)?
+    ck.ds().push("`")?
+    let msg = ck.ds().since(mk)
+    let lab = state.txt(ck, "no supported architecture has it")?
+    let mh = ck.ds().mark()
+    ck.ds().push("the ")?
+    ck.ds().push(targets.ARCHES[(arch as usize) % 2])?
+    ck.ds().push(" features are ")?
+    var first = true
+    for f in targets.features_of(arch) {
+        if not first { ck.ds().push(", ")? }
+        first = false
+        ck.ds().push("`")?
+        ck.ds().push(f)?
+        ck.ds().push("`")?
+    }
+    ck.ds().push(" (LLVM's names; spec 3.6)")?
+    let help = ck.ds().since(mh)
+    state.error_full(ck, "T046", msg, Some(span), lab, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.Checker.fn_extra_features (8i: TEMP(8q) `inherited_features` of an instance are not recorded yet)
+/// The features `sym` is compiled with on top of the build's: its own (on
+/// the target architecture) and those an instance inherited, closed under
+/// implication, in table order (charmi0 sorts by name; TEMP).
+pub fn fn_extra_features(ck: &mut Checker, sym: SymId, out: &mut List([]u8)) Abort!void {
+    let (start, len) = fn_target_features(ck, sym)?
+    let arch = target_arch(ck)
+    var own: u64 = 0
+    var i: u32 = 0
+    while i < len {
+        let t = *(ck.tf_pool.get((start +% i) as usize) ?? return Err(Abort.Internal))
+        match targets.feature_index(arch, ck.ds.pool.get(t)) {
+            Some(k) => { own = own | (1 as u64).shl_wrapping(k) },
+            None => {},
+        }
+        i = i +% 1
+    }
+    if own == 0 { return Ok({}) }
+    let extra = targets.closure(arch, own) & (target_features(ck) ^ 0xffffffffffffffff)
+    targets.feature_names(arch, extra, out)
+}
+
+// port-partial: sema.Checker.target_features_attr_ok (8i: done; slice open)
+/// T047 for a `@target_features` on an intrinsic that is not one of
+/// std.arch's -- the attribute compiles a function with a body.
+pub fn target_features_attr_ok(
+    ck: &mut Checker,
+    sym: SymId,
+    d: &ast.FnDecl,
+    iname: []u8,
+) Abort!void {
+    var ats = List(ast.NodeId).init(ck.alloc)
+    errdefer ats.deinit()
+    list_copy(ck, d.head.attrs, &mut ats)?
+    for an in ats.as_slice() {
+        let (aname, aspan) = match ck.ast.get(an) {
+            Some(n) => match n.kind {
+                Kind.Attribute(at) => (at.name, n.span),
+                _ => continue,
+            },
+            None => continue,
+        }
+        if mem.eql(u8, ck.ast.name(aname), "target_features") and
+            iname.len > 0 and
+            not intrinsics.is_arch_intrinsic(iname) {
+            let msg = state.txt(
+                ck,
+                "`@target_features` applies to functions with a body and to std.arch's intrinsics",
+            )?
+            let lab = state.txt(ck, "misplaced `@target_features`")?
+            let help = state.txt(ck, "it compiles a function with extra CPU features (spec 3.6)")?
+            state.error_full(ck, "T047", msg, Some(aspan), lab, &NO_LABELS, &NO_NOTES, Some(help))?
+            mark_body_errors(ck, sym)?
+        }
+    }
+    ats.deinit()
+    Ok({})
+}

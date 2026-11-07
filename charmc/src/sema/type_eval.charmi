@@ -20,6 +20,8 @@ import sema.core
 import sema.error_sets
 import sema.ffi
 import sema.layout_checks
+import sema.member_sigs
+import sema.soft_types
 import sema.state
 import sema.state.Checker
 import sema.state.oom
@@ -281,7 +283,7 @@ pub fn is_type_like(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope)
             if is_range_ctor(ck, e, owner, scope)? or is_vector_ctor(ck, e, owner, scope)? {
                 return Ok(true)
             }
-            // TEMP(8r): is_ast_ctor
+            if soft_types.is_ast_ctor(ck, e, owner, scope)? { return Ok(true) }
             Ok(ctor_symbol(ck, e, owner, scope)?.is_some())
         },
         Kind.BuiltinCall(b) => Ok(mem.eql(u8, ck.ast.name(b.name), "This")),
@@ -384,7 +386,9 @@ pub fn eval_ctor_call(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope
     if is_vector_ctor(ck, e, owner, scope)? {
         return eval_vector_type(ck, e, owner, scope)
     }
-    // TEMP(8r): is_ast_ctor / eval_ast_type
+    if soft_types.is_ast_ctor(ck, e, owner, scope)? {
+        return soft_types.eval_ast_type(ck, e, owner, scope)
+    }
     match temp8i.comptime_eval_type(ck, e, owner, scope, "evaluating this type constructor call")? {
         Some(t) => Ok(t),
         None => Ok(core.ERR),
@@ -684,9 +688,8 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
             err_plain(ck, "N005", msg, Some(span), "not a type")
         },
         Kind.BuiltinCall(b) => {
-            // TEMP(8r): sema.Checker.this_type
             if mem.eql(u8, ck.ast.name(b.name), "This") {
-                return temp8i.stub_type(ck, "sema.Checker.this_type")
+                return soft_types.this_type(ck, e, owner)
             }
             if mem.eql(u8, ck.ast.name(b.name), "type_of") { return type_of_type(ck, e) }
             if mem.eql(u8, ck.ast.name(b.name), "compile_error") {
@@ -728,7 +731,13 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
             if is_vector_ctor(ck, e, owner, scope)? {
                 return eval_ctor_call(ck, e, owner, scope)
             }
-            // TEMP(8r): is_ast_ctor / code_callee / expand_type
+            if soft_types.is_ast_ctor(ck, e, owner, scope)? {
+                return eval_ctor_call(ck, e, owner, scope)  // `Ast(K)` (D-170)
+            }
+            match type_code_callee(ck, e, owner, scope)? {
+                Some(csym) => return macro_callee.expand_type(ck, e, csym, owner, scope),  // a macro (D-182)
+                None => {},
+            }
             eval_ctor_call(ck, e, owner, scope)
         },
         Kind.Index(_) => {
@@ -849,7 +858,19 @@ fn eval_field_named(
             if value_rooted(ck, f.base, scope)? {
                 return eval_type_value(ck, e, owner, scope)
             }
-            // TEMP(8q): static_path (`T.fields[0].ty`, D-154)
+            // `T.fields[0].ty`: through a reflection list (D-154).
+            match static_paths.static_path(ck, e, owner, scope, false, false)? {
+                Some(sv) => {
+                    if sv.failed { return Ok(core.ERR) }
+                    if sv.ty == types.TYPE {
+                        match sv.value {
+                            ct.value.Value.Type(t) => return Ok(t),
+                            _ => {},
+                        }
+                    }
+                },
+                None => {},
+            }
             var root = unparen(&ck.ast, f.base)
             loop {
                 match ck.ast.get(root) {
@@ -883,9 +904,9 @@ fn eval_field_named(
         // TEMP(8r): hides_reflection / reflect
         return temp8i.stub_type(ck, "sema.Checker.reflect")
     }
-    if types.constraint_of(&ck.ts, b).is_some() {
-        // TEMP(8s): param_assoc_type (`W.Item`, D-195)
-        return temp8i.stub_type(ck, "sema.Checker.param_assoc_type")
+    if ck.ts.param_of(b).is_some() and types.constraint_of(&ck.ts, b).is_some() {
+        // `W.Item` (phase 4g, D-195)
+        return Ok(member_sigs.param_assoc_type(ck, b, fname, f.name_span)? ?? core.ERR)
     }
     // TEMP(8s): default_type_member (D-197)
     if not is_nominal(ck, b) {
@@ -1730,7 +1751,7 @@ fn lookup_type_named(
         let msg = txt(ck, "`Self` is only available inside a struct or enum body")?
         return err_plain(ck, "N001", msg, Some(span), "not inside a struct or enum")
     }
-    match temp8i.soft_builtin_type(ck, name, span)? {
+    match soft_types.soft_builtin_type(ck, name, Some(span))? {
         Some(t) => return Ok(t),
         None => {},
     }
@@ -1857,3 +1878,22 @@ pub fn declared_constraint(ck: &mut Checker, e: NodeId, owner: ?TypeId, env: ?Sc
     }
     Ok(None)
 }
+
+/// `code_callee(e, owner, scope)` from a type position.  TEMP(8j): a
+/// fresh body checker stands for the scope's locals (they are not
+/// reachable from a type evaluation yet).
+fn type_code_callee(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!?SymId {
+    let o = owner ?? ids.NONE
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, o, 0)
+    let r = macro_callee.code_callee(ck, &bc, e, owner, ids.NONE)
+    bc.deinit()
+    let _ = scope
+    let s = r?
+    if s == ids.NONE { Ok(None) } else { Ok(Some(s)) }
+}
+
+import sema.body.BodyChecker
+import sema.macro_callee
+
+import ct.value
+import sema.static_paths
