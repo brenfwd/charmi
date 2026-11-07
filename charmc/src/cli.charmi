@@ -863,7 +863,7 @@ fn run_args(
         return run_tests(env, argv, a, short, ds, out)
     }
     if a.files.len() == 0 {
-        return run_package(env, a, short, ds, out)
+        return run_package(env, argv, a, short, ds, out)
     }
     if a.files.len() == 1 {
         let r = a.files.get(0) ?? return Err(Abort.Internal)
@@ -894,26 +894,81 @@ fn run_args(
     Ok(status)
 }
 
-// port-partial: __main__.find_package_entry (8f reads the manifest)
+// port-partial: __main__.find_package_entry (manifest read twice: the driver's project stage reads it again)
 // `build`/`run`/`check` without FILE: the package around the working
-// directory.
-fn run_package(env: &Env, a: &CliArgs, short: bool, ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
+// directory, built from its entry module.
+fn run_package(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
     var dir = List(u8).init(ds.alloc())
-    let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
+    errdefer dir.deinit()
+    let known = driver.abspath(".", &mut dir)
+    let found = if known { project.find_manifest(env, ds, dir.as_slice())? } else { None }
     dir.deinit()
-    if found {
-        driver.not_ported(ds, "project.read_manifest")?
-        ds.render(short, &mut out.stderr)?
-        return Ok(ds.exit_status())
+    let mpath = match found {
+        Some(t) => t,
+        None => {
+            diagnostics.add(&mut out.stderr, "error: `")?
+            diagnostics.add(&mut out.stderr, command(a))?
+            diagnostics.add(
+                &mut out.stderr,
+                "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n\n",
+            )?
+            diagnostics.add(&mut out.stderr, USAGE)?
+            return Ok(2)
+        },
     }
-    diagnostics.add(&mut out.stderr, "error: `")?
-    diagnostics.add(&mut out.stderr, command(a))?
-    diagnostics.add(
-        &mut out.stderr,
-        "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n\n",
-    )?
-    diagnostics.add(&mut out.stderr, USAGE)?
-    Ok(2)
+    // The entry is looked up with diagnostics of its own: the driver reads
+    // the manifest again and reports its notes once.
+    var pre = Diagnostics.init(ds.alloc())
+    errdefer pre.deinit()
+    var mp = List(u8).init(ds.alloc())
+    errdefer mp.deinit()
+    oom(mp.extend_from_slice(ds.get_text(mpath)))?
+    var std_dir = List(u8).init(ds.alloc())
+    errdefer std_dir.deinit()
+    match a.stdlib {
+        Some(t) => oom(std_dir.extend_from_slice(val(argv, t)))?,
+        None => driver.default_stdlib(env, &mut std_dir)?,
+    }
+    var sp = project.search_path_init(&mut pre, std_dir.as_slice())?
+    errdefer sp.deinit()
+    std_dir.deinit()
+    var entry = List(u8).init(ds.alloc())
+    errdefer entry.deinit()
+    var failed = true
+    match project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)? {
+        Some(mi) => if pre.error_count() == 0 {
+            let none: [0]Text = []
+            project.make_search_path(&mut pre, Some(mi), &mut sp, "", &none)?
+            let (ok, t) = project.entry_module_file(env, &mut pre, &sp)?
+            if ok {
+                oom(entry.extend_from_slice(pre.get_text(t)))?
+                failed = false
+            } else {
+                // TEMP(8x): project.entry_module_span / entry_module_help (8f).
+                let _ = pre.error("N009", t, None, diagnostics.EMPTY)?
+            }
+        },
+        None => {},
+    }
+    sp.deinit()
+    mp.deinit()
+    if failed {
+        pre.render(short, &mut out.stderr)?
+        pre.deinit()
+        entry.deinit()
+        return Ok(1)
+    }
+    pre.deinit()
+    let r = run_file(env, argv, a, entry.as_slice(), short, ds, out)
+    entry.deinit()
+    r
 }
 
 // The code-generation flags every compile shares (charmi0's `make_options`).
@@ -1245,4 +1300,8 @@ test "the usage errors of parse_args" {
     argv.deinit()
     ds.deinit()
     testing.expect(ok)?
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
 }
