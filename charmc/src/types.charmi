@@ -1,0 +1,2462 @@
+// types: semantic types shared by sema, lowering, the CIR checkers and
+// codegen (phase 8f; a port of charmi0/types.py).
+//
+// One `Types` arena per compile (charmc/CONVENTIONS.md): a type is a
+// `TypeId`, an index of `Types.kinds`.  Structural types (Int, Float,
+// Range, Ref, RawPtr, Tuple, Array, Vector, Slice, Fn, Dyn, LinearDyn,
+// Erased) are hash-consed: making one twice gives the same id, so `==` on
+// ids is charmi0's structural `==`.  Nominal types (Struct, Enum,
+// Interface, Param) are made fresh each time and compare by id, as
+// charmi0's identity equality; their mutable records live in `structs`,
+// `enums`, `ifaces` and `params`.  The singletons (the integer and float
+// types, `bool`, ..., `Tokens`, `Ast(.Expr)`) have fixed ids made by
+// `Types.init` (decisions D-661).
+//
+// Texts (names) live in the arena's own `Pool`; the objects types.py
+// points to outside it (a module, a symbol, an AST node) are `ids` ids.
+
+import diag
+import diag.Abort
+import diag.Pool
+import diag.Text
+import ids
+import ids.ModId
+import ids.NodeId
+import ids.SpanId
+import ids.SymId
+import ids.TypeId
+import std.collections.List
+import std.collections.Map
+import std.collections.Set
+import std.hash.fxhash.FxHasher
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+import std.testing
+
+// from: types.POINTER_BITS
+pub const POINTER_BITS: u32 = 64
+
+// The fixed ids of the singletons, in `Types.init`'s order.
+pub const I8: TypeId = 0
+pub const I16: TypeId = 1
+pub const I32: TypeId = 2
+pub const I64: TypeId = 3
+pub const I128: TypeId = 4
+pub const U8: TypeId = 5
+pub const U16: TypeId = 6
+pub const U32: TypeId = 7
+pub const U64: TypeId = 8
+pub const U128: TypeId = 9
+pub const ISIZE: TypeId = 10
+pub const USIZE: TypeId = 11
+pub const F32: TypeId = 12
+pub const F64: TypeId = 13
+pub const BOOL: TypeId = 14
+pub const VOID: TypeId = 15
+pub const NEVER: TypeId = 16
+pub const COMPTIME_INT: TypeId = 17
+pub const COMPTIME_FLOAT: TypeId = 18
+pub const TYPE: TypeId = 19
+pub const ANY_FREE: TypeId = 20
+pub const ANY_VALUE: TypeId = 21
+pub const TOKENS: TypeId = 22
+pub const TOKEN: TypeId = 23
+pub const GROUP: TypeId = 24
+pub const SPAN: TypeId = 25
+/// `Ast(.Expr)`; `Ast(K)` is `AST_FIRST + k` for `AST_KIND_NAMES[k]`.
+pub const AST_FIRST: TypeId = 26
+const SINGLETONS: u32 = 32
+
+// from: types.INT_TYPES
+/// The integer types' names, in id order (`I8` .. `USIZE`).
+pub const INT_NAMES: [12][]u8 = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "isize",
+    "usize",
+]
+const INT_BITS: [12]u32 = [8, 16, 32, 64, 128, 8, 16, 32, 64, 128, 64, 64]
+
+// from: types.PRIMITIVES
+/// The primitive type names in charmi0's `PRIMITIVES` order (their ids are
+/// 0..20 in the same order).
+pub const PRIMITIVE_NAMES: [20][]u8 = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "isize",
+    "usize",
+    "f32",
+    "f64",
+    "bool",
+    "void",
+    "never",
+    "comptime_int",
+    "comptime_float",
+    "type",
+]
+
+const META_NAMES: [4][]u8 = ["Tokens", "Token", "Group", "Span"]
+
+// from: types.AST_KIND_NAMES
+/// The variants of the comptime enum `AstKind` (spec 6.4), in order.
+pub const AST_KIND_NAMES: [6][]u8 = ["Expr", "Stmt", "Block", "Item", "Type", "Pattern"]
+
+// from: types.MAX_TYPE_PARTS
+/// The most parts a structural type may have, counted as a tree (D-153).
+pub const MAX_TYPE_PARTS: u32 = 4096
+
+// from: types.MAX_SHOWN_ERROR_NAMES
+/// Inferred error sets print at most this many variant names.
+pub const MAX_SHOWN_ERROR_NAMES: u32 = 8
+
+// from: types.MAX_SEND_DEPTH
+/// Deeper type nesting than this is answered conservatively ("not Send").
+pub const MAX_SEND_DEPTH: u32 = 512
+
+// from: types.MAX_TRACKED_ARRAY_LEN
+pub const MAX_TRACKED_ARRAY_LEN: u64 = 256
+
+// from: types.MAX_OBJECT_SIZE
+/// No value may be larger than 2^61 - 1 bytes (D-066, D-234).
+pub const MAX_OBJECT_SIZE: i128 = 2305843009213693951
+
+// from: types.SOME_VARIANT
+pub const SOME_VARIANT: u32 = 0
+// from: types.NONE_VARIANT
+pub const NONE_VARIANT: u32 = 1
+// from: types.OK_VARIANT
+pub const OK_VARIANT: u32 = 0
+// from: types.ERR_VARIANT
+pub const ERR_VARIANT: u32 = 1
+
+/// A `Range` bound as sign and magnitude: every bound of an integer type
+/// of at most 128 bits (and `hi - 1`) fits.
+// TEMP(8c): 8c's big integer replaces this (types.py's bounds are ints).
+pub const Bound = struct {
+    pub neg: bool,
+    pub mag: u128,
+}
+
+/// A run of `Types.lists` (a tuple's elements, a fn type's parameters).
+pub const Elems = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub const RangeTy = struct {
+    pub base: TypeId,
+    pub lo: Bound,
+    /// `hi - 1` (charmi0 stores `hi`; see `Bound`).
+    pub last: Bound,
+}
+
+/// `&T` / `&mut T`, `[]T` / `[]mut T`, `dyn I` / `dyn &I` (`to` is the
+/// pointee, element or interface).
+pub const PtrTy = struct {
+    pub to: TypeId,
+    pub mut_: bool,
+}
+
+pub const RawPtrTy = struct {
+    pub pointee: TypeId,
+    pub mut_: bool,
+    pub nullable: bool,
+}
+
+pub const ArrayTy = struct {
+    pub elem: TypeId,
+    pub length: u64,
+}
+
+pub const VectorTy = struct {
+    pub lanes: u32,
+    pub elem: TypeId,
+}
+
+pub const FnTy = struct {
+    pub params: Elems,
+    pub ret: TypeId,
+    pub variadic: bool,
+    pub c_abi: bool,
+}
+
+/// `linear dyn I`: `alloc` (std.mem's `Allocator`) is not part of the key.
+pub const LdynTy = struct {
+    pub iface: TypeId,
+    pub alloc: ?TypeId,
+}
+
+/// What a type is: one variant per class of types.py.  The nominal
+/// variants hold the index of their record (`Types.structs`, ...).
+pub const Ty = enum {
+    Int(u32),
+    Float(u32),
+    Bool,
+    Void,
+    Never,
+    ComptimeInt,
+    ComptimeFloat,
+    TypeT,
+    AnyFree,
+    AnyValue,
+    Meta(u32),
+    Ast(u32),
+    Range(RangeTy),
+    Ref(PtrTy),
+    RawPtr(RawPtrTy),
+    Tuple(Elems),
+    Array(ArrayTy),
+    Vector(VectorTy),
+    Slice(PtrTy),
+    Fn(FnTy),
+    Dyn(PtrTy),
+    LinearDyn(LdynTy),
+    Erased(TypeId),
+    Param(u32),
+    Interface(u32),
+    Struct(u32),
+    Enum(u32),
+}
+
+/// A std `@send(cond)` / `@sync(cond)` override (D-350): none, `true`,
+/// `false`, or not evaluated yet.
+pub const Attr = enum { None, True, False, Pending }
+
+/// A cached answer of a boolean kind query (`kind_cache`, D-284).
+pub const Tri = enum { Unknown, No, Yes }
+
+/// A cached `send_sync_problem` answer.
+pub const CachedText = struct {
+    pub known: bool,
+    pub text: Text,
+}
+
+const NO_TEXT: CachedText = CachedText { known: false, text: diag.EMPTY }
+
+/// The `kind_cache` of a struct or enum (D-284): the keys "linear",
+/// "ref", "mut_ref", "send" and "sync".
+pub const KindCache = struct {
+    pub linear_: Tri,
+    pub ref_: Tri,
+    pub mut_ref: Tri,
+    pub send: CachedText,
+    pub sync: CachedText,
+}
+
+const NO_KIND: KindCache = KindCache {
+    linear_: Tri.Unknown,
+    ref_: Tri.Unknown,
+    mut_ref: Tri.Unknown,
+    send: NO_TEXT,
+    sync: NO_TEXT,
+}
+
+// port: types.StructField
+/// `is_pub`: readable everywhere; `pub_package`: in the modules of the
+/// struct's package directory (`pub(package)`, D-104).
+pub const StructField = struct {
+    pub name: Text,
+    pub ty: TypeId,
+    pub span: ?SpanId,
+    pub is_pub: bool,
+    pub pub_package: bool,
+}
+
+// port: types.EnumVariant
+pub const EnumVariant = struct {
+    pub name: Text,
+    pub payload: ?TypeId,
+    pub span: ?SpanId,
+}
+
+/// An entry of `assoc`: an associated item's name and its symbol.
+// TEMP(8c): an insertion-ordered list searched linearly until 8c's
+// `OrderedMap` lands.
+pub const Assoc = struct {
+    pub name: Text,
+    pub sym: SymId,
+}
+
+/// How a closure's call takes the closure (`ClosureInfo.self_kind`).
+pub const SelfKind = enum { NoSelf, Ref, Mut, Value }
+
+/// A closure capture's mode (`ast.Capture`: "move", "ref", "mut").
+pub const CaptureMode = enum { Move, Ref, Mut }
+
+// port: types.ClosureInfo
+/// What makes a struct the type of a closure literal (D-091).  `modes` is
+/// a run of `Types.modes`; `call` the closure's `HFunction` (8h's id).
+pub const ClosureInfo = struct {
+    pub params: Elems,
+    pub ret: TypeId,
+    pub self_kind: SelfKind,
+    pub modes_start: u32,
+    pub modes_len: u32,
+    pub call: ?u32,
+    pub has_error: bool,
+}
+
+// port: types.StructLayoutInfo
+/// `order` (declaration indices in memory order) and `offsets` (by
+/// declaration index; empty without a layout) are runs of `Types.u32s` /
+/// `Types.offs`; `size` / `align` are -1 without a layout.
+pub const StructLayoutInfo = struct {
+    pub order: Elems,
+    pub offsets: Elems,
+    pub size: i128,
+    pub align: i128,
+}
+
+// port: types.EnumLayout
+/// The tag at offset 0, then `units` integers of `unit_bits` bits at
+/// `payload_offset` (spec 8.3, D-067); a niche enum is one pointer.
+pub const EnumLayout = struct {
+    pub tag: TypeId,
+    pub unit_bits: i128,
+    pub units: i128,
+    pub payload_offset: i128,
+    pub size: i128,
+    pub align: i128,
+}
+
+// port: types.SizeAlign
+/// A size and an alignment in bytes; both -1 without a layout.
+pub const SizeAlign = struct {
+    pub size: i128,
+    pub align: i128,
+}
+
+// from: types.NO_LAYOUT
+pub const NO_LAYOUT: SizeAlign = SizeAlign { size: -1, align: -1 }
+
+// port: types.StructType
+/// A nominal struct (types.py's `StructType`; every field kept, objects as
+/// ids).  `reflect_cache` is 8o's (comptime reflection), not kept here.
+pub const StructInfo = linear struct {
+    pub name: Text,
+    pub declared_linear: bool,
+    pub fields: List(StructField),
+    pub assoc: List(Assoc),
+    pub span: ?SpanId,
+    pub module: ?ModId,
+    pub repr_c: bool,
+    pub packed: bool,
+    pub is_union: bool,
+    pub pub_destructure: bool,
+    pub exported: bool,
+    /// An index of `Types.closures`.
+    pub closure: ?u32,
+    pub package_destructure: bool,
+    pub package_exported: bool,
+    /// An index of `Types.layouts` (cached by `struct_layout_info`).
+    pub layout_info: ?u32,
+    pub constructed: bool,
+    pub precheck_only: bool,
+    pub comptime_only: bool,
+    pub link_base: ?Text,
+    pub hygiene: u32,
+    pub owner: bool,
+    pub sealed_fields: bool,
+    pub interior: bool,
+    pub kind_complete: bool,
+    pub kind_cache: KindCache,
+    pub not_send: bool,
+    pub send_attr: Attr,
+    pub sync_attr: Attr,
+
+    pub fn deinit(self: Self) void {
+        let StructInfo {
+            name: _,
+            declared_linear: _,
+            fields,
+            assoc,
+            span: _,
+            module: _,
+            repr_c: _,
+            packed: _,
+            is_union: _,
+            pub_destructure: _,
+            exported: _,
+            closure: _,
+            package_destructure: _,
+            package_exported: _,
+            layout_info: _,
+            constructed: _,
+            precheck_only: _,
+            comptime_only: _,
+            link_base: _,
+            hygiene: _,
+            owner: _,
+            sealed_fields: _,
+            interior: _,
+            kind_complete: _,
+            kind_cache: _,
+            not_send: _,
+            send_attr: _,
+            sync_attr: _,
+        } = self
+        fields.deinit()
+        assoc.deinit()
+    }
+}
+
+/// The built-in enum an `EnumType` instance is (`builtin`).
+pub const Builtin = enum { NoBuiltin, Option, Result }
+
+// port: types.EnumType
+/// A nominal tagged union (D-067).  `args` (a run of `Types.lists`) are
+/// `(T,)` / `(T, E)` for the built-in Option / Result instances;
+/// `error_set` an index of `Types.error_sets`.
+pub const EnumInfo = linear struct {
+    pub name: Text,
+    pub declared_linear: bool,
+    pub variants: List(EnumVariant),
+    pub tag_type: ?TypeId,
+    pub assoc: List(Assoc),
+    pub span: ?SpanId,
+    pub module: ?ModId,
+    pub pub_destructure: bool,
+    pub exported: bool,
+    pub builtin: Builtin,
+    pub package_destructure: bool,
+    pub package_exported: bool,
+    pub args: Elems,
+    pub niche: bool,
+    pub layout_cache: ?EnumLayout,
+    pub layout_known: bool,
+    pub error_set: ?u32,
+    pub constructed: bool,
+    pub precheck_only: bool,
+    pub comptime_only: bool,
+    pub link_base: ?Text,
+    pub hygiene: u32,
+    pub kind_complete: bool,
+    pub kind_cache: KindCache,
+    pub not_send: bool,
+    pub send_attr: Attr,
+    pub sync_attr: Attr,
+
+    pub fn deinit(self: Self) void {
+        let EnumInfo {
+            name: _,
+            declared_linear: _,
+            variants,
+            tag_type: _,
+            assoc,
+            span: _,
+            module: _,
+            pub_destructure: _,
+            exported: _,
+            builtin: _,
+            package_destructure: _,
+            package_exported: _,
+            args: _,
+            niche: _,
+            layout_cache: _,
+            layout_known: _,
+            error_set: _,
+            constructed: _,
+            precheck_only: _,
+            comptime_only: _,
+            link_base: _,
+            hygiene: _,
+            kind_complete: _,
+            kind_cache: _,
+            not_send: _,
+            send_attr: _,
+            sync_attr: _,
+        } = self
+        variants.deinit()
+        assoc.deinit()
+    }
+}
+
+/// `ErrorSource.kind`: every variant of a user enum, of an inferred set, or
+/// the payload-less variant `name`.
+pub const SourceKind = enum { Enum, Set, Name }
+
+// port: types.ErrorSource
+pub const ErrorSource = struct {
+    pub kind: SourceKind,
+    pub ty: ?TypeId,
+    pub name: Text,
+    pub span: ?SpanId,
+}
+
+// port: types.ErrorSetInfo
+/// What makes an enum the inferred error set `fn_name.Error` (D-124).
+pub const ErrorSetInfo = linear struct {
+    pub owner: SymId,
+    pub fn_name: Text,
+    pub sources: List(ErrorSource),
+    pub resolved: bool,
+    pub has_error: bool,
+
+    pub fn deinit(self: Self) void {
+        let ErrorSetInfo { owner: _, fn_name: _, sources, resolved: _, has_error: _ } = self
+        sources.deinit()
+    }
+}
+
+/// `InterfaceMember.kind`: a method or an associated constant.
+pub const MemberKind = enum { Fn, Const }
+
+// port: types.InterfaceMember
+/// One entry of an interface's member table (D-192); `decl` /
+/// `default_decl` are AST nodes, `default_value` resolve's `ConstValue`
+/// (8g's id).
+pub const InterfaceMember = struct {
+    pub name: Text,
+    pub kind: MemberKind,
+    pub decl: NodeId,
+    pub iface: TypeId,
+    pub default_decl: ?NodeId,
+    pub default_iface: ?TypeId,
+    pub has_error: bool,
+    pub default_value: ?u32,
+    pub default_checked: bool,
+    pub text: Text,
+}
+
+/// A constant slot of a `ViewLayout`: the member name and the slot type.
+pub const ViewConst = struct {
+    pub name: Text,
+    pub ty: TypeId,
+}
+
+// port: types.ViewLayout
+/// The slots of every function table of one interface (D-202, D-235).
+pub const ViewLayout = linear struct {
+    pub methods: List(Text),
+    pub consts: List(ViewConst),
+    pub embeds: u32,
+    pub accepts_refs: bool,
+    pub ref_params: List(TypeId),
+    pub ref_returns: bool,
+    pub consumers: List(Text),
+
+    pub fn deinit(self: Self) void {
+        let ViewLayout {
+            methods,
+            consts,
+            embeds: _,
+            accepts_refs: _,
+            ref_params,
+            ref_returns: _,
+            consumers,
+        } = self
+        methods.deinit()
+        consts.deinit()
+        ref_params.deinit()
+        consumers.deinit()
+    }
+
+    // port: types.ViewLayout.consumer_field
+    /// The field index of consuming slot `k` (phase 5c).
+    pub fn consumer_field(self: &Self, k: u32) u32 {
+        self.base() +% self.embeds +% k
+    }
+
+    // port: types.ViewLayout.const_field
+    /// The field index of constant slot `k`.
+    pub fn const_field(self: &Self, k: u32) u32 {
+        (u32.try_from(self.methods.len()) ?? 0) +% k
+    }
+
+    // port: types.ViewLayout.embed_field
+    /// The field index of the pointer to embedded interface `j`'s table.
+    pub fn embed_field(self: &Self, j: u32) u32 { self.base() +% j }
+
+    fn base(self: &Self) u32 {
+        (u32.try_from(self.methods.len()) ?? 0) +% (u32.try_from(self.consts.len()) ?? 0)
+    }
+}
+
+// port: types.InterfaceType
+/// An interface (D-191, D-192).  `members` are indices of
+/// `Types.members` in canonical order; `module` / `node` / `env` where
+/// its signatures are evaluated (`env`: 8o's comptime bindings).
+pub const InterfaceInfo = linear struct {
+    pub name: Text,
+    pub span: ?SpanId,
+    pub module: ?ModId,
+    pub node: ?NodeId,
+    pub env: ?u32,
+    pub exported: bool,
+    pub package_exported: bool,
+    pub embeds: List(TypeId),
+    pub members: List(u32),
+    pub self_param: ?TypeId,
+    pub built: bool,
+    pub has_error: bool,
+    pub constructed: bool,
+    pub hygiene: u32,
+    pub precheck_only: bool,
+    /// An index of `Types.view_layouts`.
+    pub view_layout: ?u32,
+    pub view_types: List(TypeId),
+
+    pub fn deinit(self: Self) void {
+        let InterfaceInfo {
+            name: _,
+            span: _,
+            module: _,
+            node: _,
+            env: _,
+            exported: _,
+            package_exported: _,
+            embeds,
+            members,
+            self_param: _,
+            built: _,
+            has_error: _,
+            constructed: _,
+            hygiene: _,
+            precheck_only: _,
+            view_layout: _,
+            view_types,
+        } = self
+        embeds.deinit()
+        members.deinit()
+        view_types.deinit()
+    }
+}
+
+/// `ParamType.item_of`: the opaque `W.Item` of member `member` of `param`.
+pub const ItemOf = struct {
+    pub param: TypeId,
+    pub member: Text,
+}
+
+// port: types.ParamType
+/// A `comptime T: type` parameter as the generic pre-check sees it (D-148).
+pub const ParamInfo = struct {
+    pub name: Text,
+    pub linear_: bool,
+    pub constraint: ?TypeId,
+    pub item_of: ?ItemOf,
+}
+
+/// The compile's types (charmc/CONVENTIONS.md: one arena, `u32` ids).
+pub const Types = linear struct {
+    pub alloc: Allocator,
+    /// Every name and text of a type.
+    pub names: Pool,
+    kinds: List(Ty),
+    /// Tuple elements, fn and closure parameters, Option / Result args.
+    lists: List(TypeId),
+    /// Interning: a key's hash to the newest id with that hash; `chain[t]`
+    /// is the next older id with the same hash (`ids.NONE` ends it).
+    index: Map(u64, u32),
+    chain: List(u32),
+    pub structs: List(StructInfo),
+    pub enums: List(EnumInfo),
+    pub ifaces: List(InterfaceInfo),
+    pub params: List(ParamInfo),
+    pub error_sets: List(ErrorSetInfo),
+    pub members: List(InterfaceMember),
+    pub view_layouts: List(ViewLayout),
+    pub closures: List(ClosureInfo),
+    pub modes: List(CaptureMode),
+    pub layouts: List(StructLayoutInfo),
+    u32s: List(u32),
+    offs: List(i128),
+
+    /// The arena with the singletons (`I8` .. `Ast(.Pattern)`).
+    pub fn init(alloc: Allocator) Abort!Types {
+        var ts = Types {
+            alloc: alloc,
+            names: Pool.init(alloc),
+            kinds: List(Ty).init(alloc),
+            lists: List(TypeId).init(alloc),
+            index: Map(u64, u32).init(alloc),
+            chain: List(u32).init(alloc),
+            structs: List(StructInfo).init(alloc),
+            enums: List(EnumInfo).init(alloc),
+            ifaces: List(InterfaceInfo).init(alloc),
+            params: List(ParamInfo).init(alloc),
+            error_sets: List(ErrorSetInfo).init(alloc),
+            members: List(InterfaceMember).init(alloc),
+            view_layouts: List(ViewLayout).init(alloc),
+            closures: List(ClosureInfo).init(alloc),
+            modes: List(CaptureMode).init(alloc),
+            layouts: List(StructLayoutInfo).init(alloc),
+            u32s: List(u32).init(alloc),
+            offs: List(i128).init(alloc),
+        }
+        errdefer ts.deinit()
+        ts.add_singletons()?
+        Ok(ts)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Types {
+            alloc: _,
+            names,
+            kinds,
+            lists,
+            index,
+            chain,
+            structs,
+            enums,
+            ifaces,
+            params,
+            error_sets,
+            members,
+            view_layouts,
+            closures,
+            modes,
+            layouts,
+            u32s,
+            offs,
+        } = self
+        names.deinit()
+        kinds.deinit()
+        lists.deinit()
+        index.deinit()
+        chain.deinit()
+        structs.drain_each(drop_struct).free_empty()
+        enums.drain_each(drop_enum).free_empty()
+        ifaces.drain_each(drop_iface).free_empty()
+        params.deinit()
+        error_sets.drain_each(drop_error_set).free_empty()
+        members.deinit()
+        view_layouts.drain_each(drop_view_layout).free_empty()
+        closures.deinit()
+        modes.deinit()
+        layouts.deinit()
+        u32s.deinit()
+        offs.deinit()
+    }
+
+    fn add_singletons(self: &mut Self) Abort!void {
+        var i: u32 = 0
+        while i < 12 {
+            self.push_kind(Ty.Int(i))?
+            i = i +% 1
+        }
+        self.push_kind(Ty.Float(32))?
+        self.push_kind(Ty.Float(64))?
+        self.push_kind(Ty.Bool)?
+        self.push_kind(Ty.Void)?
+        self.push_kind(Ty.Never)?
+        self.push_kind(Ty.ComptimeInt)?
+        self.push_kind(Ty.ComptimeFloat)?
+        self.push_kind(Ty.TypeT)?
+        self.push_kind(Ty.AnyFree)?
+        self.push_kind(Ty.AnyValue)?
+        i = 0
+        while i < 4 {
+            self.push_kind(Ty.Meta(i))?
+            i = i +% 1
+        }
+        i = 0
+        while i < 6 {
+            self.push_kind(Ty.Ast(i))?
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    // A new id for `t` (not interned).
+    fn push_kind(self: &mut Self, t: Ty) Abort!TypeId {
+        let id = u32.try_from(self.kinds.len()) ?? return Err(Abort.Internal)
+        if id == ids.NONE { return Err(Abort.Internal) }
+        oom(self.kinds.push(t))?
+        oom(self.chain.push(ids.NONE))?
+        Ok(id)
+    }
+
+    /// The number of types made so far (ids are `0 .. count()`).
+    pub fn count(self: &Self) u32 { u32.try_from(self.kinds.len()) ?? 0 }
+
+    /// What type `t` is (`Void` for an id that is not a type).
+    pub fn kind(self: &Self, t: TypeId) Ty {
+        match self.kinds.get(t as usize) {
+            Some(k) => *k,
+            None => Ty.Void,
+        }
+    }
+
+    /// The bytes of the name text `t`.
+    pub fn text(self: &Self, t: Text) []u8 { self.names.get(t) }
+
+    /// `s` as a name text of the arena.
+    pub fn name(self: &mut Self, s: []u8) Abort!Text { self.names.text(s) }
+
+    /// The type ids of run `e` of `lists`.
+    pub fn elems(self: &Self, e: Elems) []TypeId {
+        let a = e.start as usize
+        self.lists.as_slice().slice(a, a +% (e.len as usize)) ?? &NO_IDS
+    }
+
+    /// Element `k` of run `e` (`VOID` past its end).
+    pub fn elem(self: &Self, e: Elems, k: u32) TypeId {
+        if k >= e.len { return VOID }
+        match self.lists.get((e.start +% k) as usize) {
+            Some(t) => *t,
+            None => VOID,
+        }
+    }
+
+    fn push_elems(self: &mut Self, xs: []TypeId) Abort!Elems {
+        let start = u32.try_from(self.lists.len()) ?? return Err(Abort.Internal)
+        let len = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        oom(self.lists.extend_from_slice(xs))?
+        Ok(Elems { start: start, len: len })
+    }
+
+    // -- interning ---------------------------------------------------------
+
+    // The id of the structural type `t`: the existing one with the same key,
+    // else a new one.  `elems` are a tuple's elements or a fn type's
+    // parameters (`t`'s own `Elems` is ignored then).
+    fn intern(self: &mut Self, t: Ty, xs: []TypeId) Abort!TypeId {
+        let h = key_hash(t, xs)
+        var cur = match self.index.get(&h) {
+            Some(i) => *i,
+            None => ids.NONE,
+        }
+        while cur != ids.NONE {
+            if self.same_key(cur, t, xs) {
+                return self.check_ldyn(cur, t)
+            }
+            cur = match self.chain.get(cur as usize) {
+                Some(n) => *n,
+                None => ids.NONE,
+            }
+        }
+        let k = match t {
+            Ty.Tuple(_) => Ty.Tuple(self.push_elems(xs)?),
+            Ty.Fn(f) => {
+                let ps = self.push_elems(xs)?
+                Ty.Fn(FnTy { params: ps, ret: f.ret, variadic: f.variadic, c_abi: f.c_abi })
+            },
+            _ => t,
+        }
+        let id = self.push_kind(k)?
+        let prev = match self.index.insert(h, id) {
+            Ok(Some(p)) => p,
+            Ok(None) => ids.NONE,
+            Err(_) => return Err(Abort.Internal),
+        }
+        match self.chain.get_mut(id as usize) {
+            Some(c) => { *c = prev },
+            None => {},
+        }
+        Ok(id)
+    }
+
+    // A `linear dyn I` interned again with another allocator type: charmi0
+    // keeps the first (`alloc` is not compared), and both of its sites
+    // pass sema's one `ldyn_alloc`, so a difference is a bug (I001,
+    // decisions D-662).
+    fn check_ldyn(self: &Self, id: TypeId, t: Ty) Abort!TypeId {
+        match (self.kind(id), t) {
+            (Ty.LinearDyn(a), Ty.LinearDyn(b)) => {
+                let same = match (a.alloc, b.alloc) {
+                    (Some(x), Some(y)) => x == y,
+                    (None, None) => true,
+                    _ => false,
+                }
+                if not same { return Err(Abort.Internal) }
+            },
+            _ => {},
+        }
+        Ok(id)
+    }
+
+    fn same_key(self: &Self, id: TypeId, t: Ty, xs: []TypeId) bool {
+        match (self.kind(id), t) {
+            (Ty.Range(a), Ty.Range(b)) => {
+                a.base == b.base and
+                    a.lo.neg == b.lo.neg and
+                    a.lo.mag == b.lo.mag and
+                    a.last.neg == b.last.neg and
+                    a.last.mag == b.last.mag
+            },
+            (Ty.Ref(a), Ty.Ref(b)) => a.to == b.to and a.mut_ == b.mut_,
+            (Ty.RawPtr(a), Ty.RawPtr(b)) => {
+                a.pointee == b.pointee and a.mut_ == b.mut_ and a.nullable == b.nullable
+            },
+            (Ty.Tuple(a), Ty.Tuple(_)) => mem.eql(u32, self.elems(a), xs),
+            (Ty.Array(a), Ty.Array(b)) => a.elem == b.elem and a.length == b.length,
+            (Ty.Vector(a), Ty.Vector(b)) => a.elem == b.elem and a.lanes == b.lanes,
+            (Ty.Slice(a), Ty.Slice(b)) => a.to == b.to and a.mut_ == b.mut_,
+            (Ty.Fn(a), Ty.Fn(b)) => {
+                a.ret == b.ret and
+                    a.variadic == b.variadic and
+                    a.c_abi == b.c_abi and
+                    mem.eql(u32, self.elems(a.params), xs)
+            },
+            (Ty.Dyn(a), Ty.Dyn(b)) => a.to == b.to and a.mut_ == b.mut_,
+            (Ty.LinearDyn(a), Ty.LinearDyn(b)) => a.iface == b.iface,
+            (Ty.Erased(a), Ty.Erased(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    // -- structural constructors (types.py's frozen dataclasses) ----------
+
+    // port: types.RangeType
+    /// `Range(base, lo, hi)` with `last = hi - 1`.
+    pub fn range(self: &mut Self, base: TypeId, lo: Bound, last: Bound) Abort!TypeId {
+        self.intern(Ty.Range(RangeTy { base: base, lo: lo, last: last }), &NO_IDS)
+    }
+
+    // port: types.RefType
+    pub fn ref_to(self: &mut Self, pointee: TypeId, mut_: bool) Abort!TypeId {
+        self.intern(Ty.Ref(PtrTy { to: pointee, mut_: mut_ }), &NO_IDS)
+    }
+
+    // port: types.RawPtrType
+    pub fn raw_ptr(self: &mut Self, pointee: TypeId, mut_: bool, nullable: bool) Abort!TypeId {
+        self.intern(
+            Ty.RawPtr(RawPtrTy { pointee: pointee, mut_: mut_, nullable: nullable }),
+            &NO_IDS,
+        )
+    }
+
+    // port: types.TupleType
+    pub fn tuple(self: &mut Self, elems: []TypeId) Abort!TypeId {
+        self.intern(Ty.Tuple(Elems { start: 0, len: 0 }), elems)
+    }
+
+    // port: types.ArrayType
+    pub fn array(self: &mut Self, elem: TypeId, length: u64) Abort!TypeId {
+        self.intern(Ty.Array(ArrayTy { elem: elem, length: length }), &NO_IDS)
+    }
+
+    // port: types.VectorType
+    pub fn vector(self: &mut Self, lanes: u32, elem: TypeId) Abort!TypeId {
+        self.intern(Ty.Vector(VectorTy { lanes: lanes, elem: elem }), &NO_IDS)
+    }
+
+    // port: types.SliceType
+    pub fn slice(self: &mut Self, elem: TypeId, mut_: bool) Abort!TypeId {
+        self.intern(Ty.Slice(PtrTy { to: elem, mut_: mut_ }), &NO_IDS)
+    }
+
+    // port: types.FnType
+    pub fn fn_type(
+        self: &mut Self,
+        params: []TypeId,
+        ret: TypeId,
+        variadic: bool,
+        c_abi: bool,
+    ) Abort!TypeId {
+        let f = FnTy {
+            params: Elems { start: 0, len: 0 },
+            ret: ret,
+            variadic: variadic,
+            c_abi: c_abi
+        }
+        self.intern(Ty.Fn(f), params)
+    }
+
+    // port: types.DynType
+    pub fn dyn_type(self: &mut Self, iface: TypeId, mut_: bool) Abort!TypeId {
+        self.intern(Ty.Dyn(PtrTy { to: iface, mut_: mut_ }), &NO_IDS)
+    }
+
+    // port: types.LinearDynType
+    pub fn linear_dyn(self: &mut Self, iface: TypeId, alloc: ?TypeId) Abort!TypeId {
+        self.intern(Ty.LinearDyn(LdynTy { iface: iface, alloc: alloc }), &NO_IDS)
+    }
+
+    // port: types.ErasedType
+    pub fn erased(self: &mut Self, iface: TypeId) Abort!TypeId {
+        self.intern(Ty.Erased(iface), &NO_IDS)
+    }
+
+    // -- nominal constructors ----------------------------------------------
+
+    // port: types.StructType.__init__
+    /// A new struct named `name`, with no fields yet.
+    pub fn new_struct(self: &mut Self, name: []u8) Abort!TypeId {
+        let n = self.name(name)?
+        let idx = u32.try_from(self.structs.len()) ?? return Err(Abort.Internal)
+        push_linear(StructInfo, &mut self.structs, StructInfo {
+            name: n,
+            declared_linear: false,
+            fields: List(StructField).init(self.alloc),
+            assoc: List(Assoc).init(self.alloc),
+            span: None,
+            module: None,
+            repr_c: false,
+            packed: false,
+            is_union: false,
+            pub_destructure: false,
+            exported: false,
+            closure: None,
+            package_destructure: false,
+            package_exported: false,
+            layout_info: None,
+            constructed: false,
+            precheck_only: false,
+            comptime_only: false,
+            link_base: None,
+            hygiene: 0,
+            owner: false,
+            sealed_fields: false,
+            interior: false,
+            kind_complete: false,
+            kind_cache: NO_KIND,
+            not_send: false,
+            send_attr: Attr.None,
+            sync_attr: Attr.None,
+        })?
+        self.push_kind(Ty.Struct(idx))
+    }
+
+    // port: types.EnumType.__init__
+    /// A new enum named `name`, with no variants yet.
+    pub fn new_enum(self: &mut Self, name: []u8) Abort!TypeId {
+        let n = self.name(name)?
+        self.new_enum_text(n)
+    }
+
+    fn new_enum_text(self: &mut Self, n: Text) Abort!TypeId {
+        let idx = u32.try_from(self.enums.len()) ?? return Err(Abort.Internal)
+        push_linear(EnumInfo, &mut self.enums, EnumInfo {
+            name: n,
+            declared_linear: false,
+            variants: List(EnumVariant).init(self.alloc),
+            tag_type: None,
+            assoc: List(Assoc).init(self.alloc),
+            span: None,
+            module: None,
+            pub_destructure: false,
+            exported: false,
+            builtin: Builtin.NoBuiltin,
+            package_destructure: false,
+            package_exported: false,
+            args: Elems { start: 0, len: 0 },
+            niche: false,
+            layout_cache: None,
+            layout_known: false,
+            error_set: None,
+            constructed: false,
+            precheck_only: false,
+            comptime_only: false,
+            link_base: None,
+            hygiene: 0,
+            kind_complete: false,
+            kind_cache: NO_KIND,
+            not_send: false,
+            send_attr: Attr.None,
+            sync_attr: Attr.None,
+        })?
+        self.push_kind(Ty.Enum(idx))
+    }
+
+    // port: types.InterfaceType.__init__
+    /// A new interface named `name`, with an empty member table.
+    pub fn new_interface(self: &mut Self, name: []u8) Abort!TypeId {
+        let n = self.name(name)?
+        let idx = u32.try_from(self.ifaces.len()) ?? return Err(Abort.Internal)
+        push_linear(InterfaceInfo, &mut self.ifaces, InterfaceInfo {
+            name: n,
+            span: None,
+            module: None,
+            node: None,
+            env: None,
+            exported: false,
+            package_exported: false,
+            embeds: List(TypeId).init(self.alloc),
+            members: List(u32).init(self.alloc),
+            self_param: None,
+            built: false,
+            has_error: false,
+            constructed: false,
+            hygiene: 0,
+            precheck_only: false,
+            view_layout: None,
+            view_types: List(TypeId).init(self.alloc),
+        })?
+        self.push_kind(Ty.Interface(idx))
+    }
+
+    // port: types.ParamType.__init__
+    /// A new type parameter `name` (`linear` unless `assert_free(T)`).
+    pub fn new_param(self: &mut Self, name: []u8, linear_: bool) Abort!TypeId {
+        let n = self.name(name)?
+        let idx = u32.try_from(self.params.len()) ?? return Err(Abort.Internal)
+        oom(self.params.push(ParamInfo {
+            name: n,
+            linear_: linear_,
+            constraint: None,
+            item_of: None
+        }))?
+        self.push_kind(Ty.Param(idx))
+    }
+
+    // port: types.ErrorSetInfo.__init__
+    /// Makes enum `t` the inferred error set of `owner` (named `fn_name`).
+    pub fn new_error_set(self: &mut Self, t: TypeId, owner: SymId, fn_name: []u8) Abort!void {
+        let n = self.name(fn_name)?
+        let idx = u32.try_from(self.error_sets.len()) ?? return Err(Abort.Internal)
+        push_linear(ErrorSetInfo, &mut self.error_sets, ErrorSetInfo {
+            owner: owner,
+            fn_name: n,
+            sources: List(ErrorSource).init(self.alloc),
+            resolved: false,
+            has_error: false,
+        })?
+        let e = self.enum_mut(t) ?? return Err(Abort.Internal)
+        e.error_set = Some(idx)
+        Ok({})
+    }
+
+    // port: types.InterfaceMember.__init__
+    /// A new member of interface `iface` (not yet in any table).
+    pub fn new_member(
+        self: &mut Self,
+        name: []u8,
+        kind: MemberKind,
+        decl: NodeId,
+        iface: TypeId,
+    ) Abort!u32 {
+        let n = self.name(name)?
+        let idx = u32.try_from(self.members.len()) ?? return Err(Abort.Internal)
+        oom(self.members.push(InterfaceMember {
+            name: n,
+            kind: kind,
+            decl: decl,
+            iface: iface,
+            default_decl: None,
+            default_iface: None,
+            has_error: false,
+            default_value: None,
+            default_checked: false,
+            text: diag.EMPTY,
+        }))?
+        Ok(idx)
+    }
+
+    // port: types.ViewLayout.__init__
+    /// A new empty view layout for interface `iface` (set as its layout).
+    pub fn new_view_layout(self: &mut Self, iface: TypeId) Abort!u32 {
+        let idx = u32.try_from(self.view_layouts.len()) ?? return Err(Abort.Internal)
+        push_linear(ViewLayout, &mut self.view_layouts, ViewLayout {
+            methods: List(Text).init(self.alloc),
+            consts: List(ViewConst).init(self.alloc),
+            embeds: 0,
+            accepts_refs: false,
+            ref_params: List(TypeId).init(self.alloc),
+            ref_returns: false,
+            consumers: List(Text).init(self.alloc),
+        })?
+        let it = self.iface_mut(iface) ?? return Err(Abort.Internal)
+        it.view_layout = Some(idx)
+        Ok(idx)
+    }
+
+    /// Makes struct `t` a closure type with call signature `params -> ret`.
+    pub fn set_closure(
+        self: &mut Self,
+        t: TypeId,
+        params: []TypeId,
+        ret: TypeId,
+        self_kind: SelfKind,
+        modes: []CaptureMode,
+    ) Abort!void {
+        let ps = self.push_elems(params)?
+        let ms = u32.try_from(self.modes.len()) ?? return Err(Abort.Internal)
+        let ml = u32.try_from(modes.len) ?? return Err(Abort.Internal)
+        oom(self.modes.extend_from_slice(modes))?
+        let idx = u32.try_from(self.closures.len()) ?? return Err(Abort.Internal)
+        oom(self.closures.push(ClosureInfo {
+            params: ps,
+            ret: ret,
+            self_kind: self_kind,
+            modes_start: ms,
+            modes_len: ml,
+            call: None,
+            has_error: false,
+        }))?
+        let st = self.struct_mut(t) ?? return Err(Abort.Internal)
+        st.closure = Some(idx)
+        Ok({})
+    }
+
+    // -- record access -----------------------------------------------------
+
+    /// The record of struct `t` (None: not a struct).
+    pub fn struct_of(self: &Self, t: TypeId) ?&StructInfo {
+        match self.kind(t) {
+            Ty.Struct(i) => self.structs.get(i as usize),
+            _ => None,
+        }
+    }
+
+    pub fn struct_mut(self: &mut Self, t: TypeId) ?&mut StructInfo {
+        match self.kind(t) {
+            Ty.Struct(i) => self.structs.get_mut(i as usize),
+            _ => None,
+        }
+    }
+
+    /// The record of enum `t` (None: not an enum).
+    pub fn enum_of(self: &Self, t: TypeId) ?&EnumInfo {
+        match self.kind(t) {
+            Ty.Enum(i) => self.enums.get(i as usize),
+            _ => None,
+        }
+    }
+
+    pub fn enum_mut(self: &mut Self, t: TypeId) ?&mut EnumInfo {
+        match self.kind(t) {
+            Ty.Enum(i) => self.enums.get_mut(i as usize),
+            _ => None,
+        }
+    }
+
+    /// The record of interface `t` (None: not an interface).
+    pub fn iface_of(self: &Self, t: TypeId) ?&InterfaceInfo {
+        match self.kind(t) {
+            Ty.Interface(i) => self.ifaces.get(i as usize),
+            _ => None,
+        }
+    }
+
+    pub fn iface_mut(self: &mut Self, t: TypeId) ?&mut InterfaceInfo {
+        match self.kind(t) {
+            Ty.Interface(i) => self.ifaces.get_mut(i as usize),
+            _ => None,
+        }
+    }
+
+    /// The record of type parameter `t` (None: not one).
+    pub fn param_of(self: &Self, t: TypeId) ?&ParamInfo {
+        match self.kind(t) {
+            Ty.Param(i) => self.params.get(i as usize),
+            _ => None,
+        }
+    }
+
+    pub fn param_mut(self: &mut Self, t: TypeId) ?&mut ParamInfo {
+        match self.kind(t) {
+            Ty.Param(i) => self.params.get_mut(i as usize),
+            _ => None,
+        }
+    }
+
+    /// The error-set record of enum `t` (None: not an inferred set).
+    pub fn error_set_of(self: &Self, t: TypeId) ?&ErrorSetInfo {
+        let e = self.enum_of(t) ?? return None
+        let i = e.error_set ?? return None
+        self.error_sets.get(i as usize)
+    }
+
+    pub fn error_set_mut(self: &mut Self, t: TypeId) ?&mut ErrorSetInfo {
+        let i = match self.enum_of(t) {
+            Some(e) => e.error_set ?? return None,
+            None => return None,
+        }
+        self.error_sets.get_mut(i as usize)
+    }
+
+    /// The closure record of struct `t` (types.closure_info).
+    pub fn closure_of(self: &Self, t: TypeId) ?&ClosureInfo {
+        let st = self.struct_of(t) ?? return None
+        let i = st.closure ?? return None
+        self.closures.get(i as usize)
+    }
+
+    /// The capture modes of closure `c`.
+    pub fn closure_modes(self: &Self, c: &ClosureInfo) []CaptureMode {
+        let a = c.modes_start as usize
+        self.modes.as_slice().slice(a, a +% (c.modes_len as usize)) ?? &NO_MODES
+    }
+
+    /// Appends field `f` to struct `t`.
+    pub fn add_field(
+        self: &mut Self,
+        t: TypeId,
+        name: []u8,
+        ty: TypeId,
+        span: ?SpanId,
+        is_pub: bool,
+        pub_package: bool,
+    ) Abort!void {
+        let n = self.name(name)?
+        let st = self.struct_mut(t) ?? return Err(Abort.Internal)
+        oom(st.fields.push(StructField {
+            name: n,
+            ty: ty,
+            span: span,
+            is_pub: is_pub,
+            pub_package: pub_package
+        }))
+    }
+
+    /// Appends variant `name(payload)` to enum `t`.
+    pub fn add_variant(
+        self: &mut Self,
+        t: TypeId,
+        name: []u8,
+        payload: ?TypeId,
+        span: ?SpanId,
+    ) Abort!void {
+        let n = self.name(name)?
+        let e = self.enum_mut(t) ?? return Err(Abort.Internal)
+        oom(e.variants.push(EnumVariant { name: n, payload: payload, span: span }))
+    }
+
+    /// The number of fields of struct `t` (0 for another type).
+    pub fn field_count(self: &Self, t: TypeId) u32 {
+        match self.struct_of(t) {
+            Some(st) => u32.try_from(st.fields.len()) ?? 0,
+            None => 0,
+        }
+    }
+
+    /// The type of field `k` of struct `t` (`VOID` if there is none).
+    pub fn field_ty(self: &Self, t: TypeId, k: u32) TypeId {
+        match self.struct_of(t) {
+            Some(st) => match st.fields.get(k as usize) {
+                Some(f) => f.ty,
+                None => VOID,
+            },
+            None => VOID,
+        }
+    }
+
+    /// The number of variants of enum `t` (0 for another type).
+    pub fn enum_variant_count(self: &Self, t: TypeId) u32 {
+        match self.enum_of(t) {
+            Some(e) => u32.try_from(e.variants.len()) ?? 0,
+            None => 0,
+        }
+    }
+
+    /// The payload of variant `k` of enum `t` (None: a unit variant).
+    pub fn enum_payload(self: &Self, t: TypeId, k: u32) ?TypeId {
+        let e = self.enum_of(t) ?? return None
+        let v = e.variants.get(k as usize) ?? return None
+        v.payload
+    }
+
+    /// The name of struct, enum, interface or parameter `t`.
+    pub fn nominal_name(self: &Self, t: TypeId) []u8 {
+        match self.kind(t) {
+            Ty.Struct(i) => match self.structs.get(i as usize) {
+                Some(s) => self.text(s.name),
+                None => "",
+            },
+            Ty.Enum(i) => match self.enums.get(i as usize) {
+                Some(e) => self.text(e.name),
+                None => "",
+            },
+            Ty.Interface(i) => match self.ifaces.get(i as usize) {
+                Some(it) => self.text(it.name),
+                None => "",
+            },
+            Ty.Param(i) => match self.params.get(i as usize) {
+                Some(p) => self.text(p.name),
+                None => "",
+            },
+            _ => "",
+        }
+    }
+
+    // port: types.StructType.field_index
+    /// The index of the field `name` of struct `t`.
+    pub fn field_index(self: &Self, t: TypeId, name: []u8) ?u32 {
+        let st = self.struct_of(t) ?? return None
+        var i: u32 = 0
+        for f in st.fields.as_slice() {
+            if mem.eql(u8, self.text(f.name), name) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    // port: types.EnumType.variant_index
+    /// The index of the variant `name` of enum `t`.
+    pub fn variant_index(self: &Self, t: TypeId, name: []u8) ?u32 {
+        let e = self.enum_of(t) ?? return None
+        var i: u32 = 0
+        for v in e.variants.as_slice() {
+            if mem.eql(u8, self.text(v.name), name) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    // port: types.InterfaceType.member
+    /// The member `name` of interface `t` (an index of `members`).
+    pub fn member(self: &Self, t: TypeId, name: []u8) ?u32 {
+        let it = self.iface_of(t) ?? return None
+        for m in it.members.as_slice() {
+            match self.members.get(m as usize) {
+                Some(mb) => if mem.eql(u8, self.text(mb.name), name) { return Some(m) },
+                None => {},
+            }
+        }
+        None
+    }
+
+    // port: types.InterfaceMember.has_default
+    /// Member `m` has a default (a body or a value).
+    pub fn has_default(self: &Self, m: u32) bool {
+        match self.members.get(m as usize) {
+            Some(mb) => mb.default_decl.is_some(),
+            None => false,
+        }
+    }
+
+    // port: types.ErrorSetInfo.add_source
+    /// Records a contribution to the error set of enum `t` once (the first
+    /// of each kind, type and name keeps its span).
+    pub fn add_source(
+        self: &mut Self,
+        t: TypeId,
+        kind: SourceKind,
+        ty: ?TypeId,
+        name: []u8,
+        span: ?SpanId,
+    ) Abort!void {
+        let found = match self.error_set_of(t) {
+            Some(es) => {
+                var hit = false
+                for s in es.sources.as_slice() {
+                    if same_source_kind(s.kind, kind) and
+                        same_opt(s.ty, ty) and
+                        mem.eql(u8, self.text(s.name), name) {
+                        hit = true
+                    }
+                }
+                hit
+            },
+            None => return Err(Abort.Internal),
+        }
+        if found { return Ok({}) }
+        let n = self.name(name)?
+        let es = self.error_set_mut(t) ?? return Err(Abort.Internal)
+        oom(es.sources.push(ErrorSource { kind: kind, ty: ty, name: n, span: span }))
+    }
+}
+
+const NO_IDS: [0]TypeId = []
+const NO_MODES: [0]CaptureMode = []
+
+// Appends the linear `x` to `xs`; out of memory frees it.
+fn push_linear(comptime T: type, xs: &mut List(T), x: T) Abort!void {
+    match xs.try_push(x) {
+        Ok(_) => Ok({}),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+fn drop_struct(s: StructInfo) void { s.deinit() }
+fn drop_enum(e: EnumInfo) void { e.deinit() }
+fn drop_iface(i: InterfaceInfo) void { i.deinit() }
+fn drop_error_set(e: ErrorSetInfo) void { e.deinit() }
+fn drop_view_layout(v: ViewLayout) void { v.deinit() }
+
+/// An allocation failure as `Abort.Internal` (charmc/CONVENTIONS.md).
+pub fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn same_source_kind(a: SourceKind, b: SourceKind) bool {
+    match (a, b) {
+        (SourceKind.Enum, SourceKind.Enum) => true,
+        (SourceKind.Set, SourceKind.Set) => true,
+        (SourceKind.Name, SourceKind.Name) => true,
+        _ => false,
+    }
+}
+
+fn same_opt(a: ?TypeId, b: ?TypeId) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// The interning hash of a structural type: its variant and fields.
+fn key_hash(t: Ty, xs: []TypeId) u64 {
+    var h = FxHasher.init()
+    match t {
+        Ty.Range(r) => {
+            h.update_u64(1)
+            h.update_u64(r.base as u64)
+            h.update_u64(r.lo.mag.truncate(u64))
+            h.update_u64(r.last.mag.truncate(u64))
+        },
+        Ty.Ref(p) => {
+            h.update_u64(2)
+            h.update_u64(p.to as u64)
+            h.update_u64(if p.mut_ { 1 } else { 0 })
+        },
+        Ty.RawPtr(p) => {
+            h.update_u64(3)
+            h.update_u64(p.pointee as u64)
+            h.update_u64((if p.mut_ { 1 } else { 0 }) +% (if p.nullable { 2 } else { 0 }))
+        },
+        Ty.Tuple(_) => {
+            h.update_u64(4)
+            for x in xs { h.update_u64(x as u64) }
+        },
+        Ty.Array(a) => {
+            h.update_u64(5)
+            h.update_u64(a.elem as u64)
+            h.update_u64(a.length)
+        },
+        Ty.Vector(v) => {
+            h.update_u64(6)
+            h.update_u64(v.elem as u64)
+            h.update_u64(v.lanes as u64)
+        },
+        Ty.Slice(p) => {
+            h.update_u64(7)
+            h.update_u64(p.to as u64)
+            h.update_u64(if p.mut_ { 1 } else { 0 })
+        },
+        Ty.Fn(f) => {
+            h.update_u64(8)
+            h.update_u64(f.ret as u64)
+            h.update_u64((if f.variadic { 1 } else { 0 }) +% (if f.c_abi { 2 } else { 0 }))
+            for x in xs { h.update_u64(x as u64) }
+        },
+        Ty.Dyn(p) => {
+            h.update_u64(9)
+            h.update_u64(p.to as u64)
+            h.update_u64(if p.mut_ { 1 } else { 0 })
+        },
+        Ty.LinearDyn(l) => {
+            h.update_u64(10)
+            h.update_u64(l.iface as u64)
+        },
+        Ty.Erased(i) => {
+            h.update_u64(11)
+            h.update_u64(i as u64)
+        },
+        _ => h.update_u64(0),
+    }
+    h.finish()
+}
+
+// -- predicates ---------------------------------------------------------------
+
+/// The `Ty` of `t` (a free function for the walks below).
+fn k(ts: &Types, t: TypeId) Ty { ts.kind(t) }
+
+/// types.Type.is_integer
+pub fn is_integer(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Int(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.Type.is_comptime_only
+pub fn is_comptime_only(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.ComptimeInt => true,
+        Ty.ComptimeFloat => true,
+        Ty.TypeT => true,
+        Ty.Meta(_) => true,
+        Ty.Ast(_) => true,
+        _ => false,
+    }
+}
+
+/// The bits and signedness of integer type `t` (None: not an integer).
+pub fn int_info(ts: &Types, t: TypeId) ?(u32, bool) {
+    match k(ts, t) {
+        Ty.Int(i) => {
+            if i >= 12 { return None }
+            Some((INT_BITS[i as usize], i < 5 or i == 10))
+        },
+        _ => None,
+    }
+}
+
+// port: types.int_base
+/// The integer type of an integer or `Range` type.
+pub fn int_base(ts: &Types, t: TypeId) ?TypeId {
+    match k(ts, t) {
+        Ty.Int(_) => Some(t),
+        Ty.Range(r) => Some(r.base),
+        _ => None,
+    }
+}
+
+/// The smallest value of integer type `t` (`IntType.min`).
+pub fn int_min(ts: &Types, t: TypeId) Bound {
+    match int_info(ts, t) {
+        Some((bits, true)) => Bound { neg: true, mag: (1 as u128).shl_wrapping(bits -% 1) },
+        _ => Bound { neg: false, mag: 0 },
+    }
+}
+
+/// The largest value of integer type `t` (`IntType.max`).
+pub fn int_max(ts: &Types, t: TypeId) Bound {
+    match int_info(ts, t) {
+        Some((bits, signed)) => {
+            let w = if signed { bits -% 1 } else { bits }
+            let all: u128 = 340282366920938463463374607431768211455
+            let mag = if w >= 128 { all } else { (1 as u128).shl_wrapping(w) -% 1 }
+            Bound { neg: false, mag: mag }
+        },
+        None => Bound { neg: false, mag: 0 },
+    }
+}
+
+/// `a == b` for bounds (-0 is 0).
+pub fn bound_eq(a: Bound, b: Bound) bool {
+    if a.mag == 0 and b.mag == 0 { return true }
+    a.neg == b.neg and a.mag == b.mag
+}
+
+/// `a <= b` for bounds.
+pub fn bound_le(a: Bound, b: Bound) bool {
+    if bound_eq(a, b) { return true }
+    if a.neg and not b.neg { return true }
+    if not a.neg and b.neg { return false }
+    if a.neg { a.mag > b.mag } else { a.mag < b.mag }
+}
+
+// port: types.IntType.contains
+/// `value` is a value of integer type `t`.
+pub fn int_contains(ts: &Types, t: TypeId, value: Bound) bool {
+    bound_le(int_min(ts, t), value) and bound_le(value, int_max(ts, t))
+}
+
+// port: types.RangeType.contains
+/// `value` lies in `Range` type `t` (`lo <= value < hi`).
+pub fn range_contains(ts: &Types, t: TypeId, value: Bound) bool {
+    match k(ts, t) {
+        Ty.Range(r) => bound_le(r.lo, value) and bound_le(value, r.last),
+        _ => false,
+    }
+}
+
+// port: types.RangeType.is_full
+/// Every value of the base type (`Range(u8, 0, 256)`).
+pub fn range_is_full(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Range(r) => bound_eq(r.lo, int_min(ts, r.base)) and
+            bound_eq(r.last, int_max(ts, r.base)),
+        _ => false,
+    }
+}
+
+// port: types.int_bounds
+/// The inclusive interval of an integer or `Range` type.
+pub fn int_bounds(ts: &Types, t: TypeId) ?(Bound, Bound) {
+    match k(ts, t) {
+        Ty.Int(_) => Some((int_min(ts, t), int_max(ts, t))),
+        Ty.Range(r) => Some((r.lo, r.last)),
+        _ => None,
+    }
+}
+
+/// `t` is a `bool`.
+pub fn is_bool(ts: &Types, t: TypeId) bool { t == BOOL }
+
+// port: types.is_float
+pub fn is_float(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Float(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.same_c_abi_type
+/// Two extern declarations' types at one position agree (T026, D-375).
+pub fn same_c_abi_type(ts: &Types, a: TypeId, b: TypeId) bool {
+    if a == b { return true }
+    match (k(ts, a), k(ts, b)) {
+        (Ty.RawPtr(_), Ty.RawPtr(_)) => true,
+        _ => false,
+    }
+}
+
+// port: types.is_vector
+pub fn is_vector(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Vector(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.VectorType.is_mask
+pub fn is_mask(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Vector(v) => v.elem == BOOL,
+        _ => false,
+    }
+}
+
+// port: types.lane_bits
+/// The width of one lane in bits (1 for a mask).
+pub fn lane_bits(ts: &Types, t: TypeId) u32 {
+    let e = match k(ts, t) {
+        Ty.Vector(v) => v.elem,
+        _ => return 1,
+    }
+    match k(ts, e) {
+        Ty.Int(_) => match int_info(ts, e) {
+            Some((b, _)) => b,
+            None => 1,
+        },
+        Ty.Float(b) => b,
+        _ => 1,
+    }
+}
+
+// port: types.vector_shape_error
+/// Why `Vector(lanes, elem)` is not a vector type (T040), appended to
+/// `out`; nothing when it is one.
+pub fn vector_shape_error(ts: &Types, lanes: u64, elem: TypeId, out: &mut List(u8)) Abort!void {
+    match k(ts, elem) {
+        Ty.Range(r) => {
+            put(out, "a `Range` lane type is not allowed: use its base type `")?
+            write_type(ts, r.base, out)?
+            return put(out, "`")
+        },
+        Ty.Int(_) => {
+            let bits = match int_info(ts, elem) {
+                Some((b, _)) => b,
+                None => 0,
+            }
+            if bits > 64 {
+                put(out, "`")?
+                write_type(ts, elem, out)?
+                return put(out, "` lanes are not allowed: integer lanes have 8 to 64 bits")
+            }
+        },
+        Ty.Float(_) => {},
+        Ty.Bool => {},
+        _ => {
+            put(out, "`")?
+            write_type(ts, elem, out)?
+            return put(
+                out,
+                "` is not a lane type: lanes are integers of 8 to 64 bits, `f32`, `f64` or `bool`",
+            )
+        },
+    }
+    if lanes < 2 or lanes > 64 or (lanes & (lanes -% 1)) != 0 {
+        put_u64(out, lanes)?
+        return put(out, " lanes are not allowed: the lane count is a power of two from 2 to 64")
+    }
+    var bits: u64 = 1
+    match k(ts, elem) {
+        Ty.Int(_) => match int_info(ts, elem) {
+            Some((b, _)) => { bits = b as u64 },
+            None => {},
+        },
+        Ty.Float(b) => { bits = b as u64 },
+        _ => {},
+    }
+    if lanes *% bits > 512 {
+        put(out, "`Vector(")?
+        put_u64(out, lanes)?
+        put(out, ", ")?
+        write_type(ts, elem, out)?
+        put(out, ")` has ")?
+        put_u64(out, lanes *% bits)?
+        return put(out, " bits: a vector holds at most 512 bits")
+    }
+    Ok({})
+}
+
+// port: types.is_c_fn
+/// `extern "c" fn(..)`: a C function pointer (D-333).
+pub fn is_c_fn(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Fn(f) => f.c_abi,
+        _ => false,
+    }
+}
+
+// port: types.is_c_fn_option
+/// `?extern "c" fn(..)`: null is `None` (D-333).
+pub fn is_c_fn_option(ts: &Types, t: TypeId) bool {
+    match ts.enum_of(t) {
+        Some(e) => e.niche and match variant_payload(ts, t, SOME_VARIANT) {
+            Some(p) => is_c_fn(ts, p),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+// port: types.is_interface
+pub fn is_interface(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Interface(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.is_linear_dyn
+pub fn is_linear_dyn(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.LinearDyn(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.is_dyn
+pub fn is_dyn(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.constraint_of
+/// The interface a constrained type parameter satisfies (D-195).
+pub fn constraint_of(ts: &Types, t: TypeId) ?TypeId {
+    let p = ts.param_of(t) ?? return None
+    let c = p.constraint ?? return None
+    if is_interface(ts, c) { Some(c) } else { None }
+}
+
+// port: types.is_closed_param
+/// A type parameter whose members are known exactly (D-196, D-199).
+pub fn is_closed_param(ts: &Types, t: TypeId) bool {
+    match ts.param_of(t) {
+        Some(p) => constraint_of(ts, t).is_some() or p.item_of.is_some(),
+        None => false,
+    }
+}
+
+// port: types.closure_info
+/// The closure record of a closure literal's struct type.
+pub fn closure_info(ts: &Types, t: TypeId) ?&ClosureInfo { ts.closure_of(t) }
+
+// port: types.is_meta
+/// `Tokens`, `Token`, `Group`, `Span` or an `Ast(K)`.
+pub fn is_meta(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Meta(_) => true,
+        Ty.Ast(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.is_code_type
+/// `Tokens` or an `Ast(K)`: what a macro returns.
+pub fn is_code_type(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Ast(_) => true,
+        _ => t == TOKENS,
+    }
+}
+
+// port: types.ast_type
+/// The one `Ast(K)` of the `AstKind` variant `kind` (None: no such kind).
+pub fn ast_type(kind: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &AST_KIND_NAMES {
+        if mem.eql(u8, n, kind) { return Some(AST_FIRST +% i) }
+        i = i +% 1
+    }
+    None
+}
+
+/// The primitive type named `name` (charmi0's `PRIMITIVES[name]`).
+pub fn primitive(name: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &PRIMITIVE_NAMES {
+        if mem.eql(u8, n, name) { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+/// The integer type named `name` (charmi0's `INT_TYPES[name]`).
+pub fn int_type(name: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &INT_NAMES {
+        if mem.eql(u8, n, name) { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+// port: types.is_error_set
+/// An inferred error set `f.Error` (resolved or not).
+pub fn is_error_set(ts: &Types, t: TypeId) bool { ts.error_set_of(t).is_some() }
+
+// port: types.is_unresolved_error_set
+pub fn is_unresolved_error_set(ts: &Types, t: TypeId) bool {
+    match ts.error_set_of(t) {
+        Some(es) => not es.resolved,
+        None => false,
+    }
+}
+
+fn builtin_of(ts: &Types, t: TypeId) Builtin {
+    match ts.enum_of(t) {
+        Some(e) => e.builtin,
+        None => Builtin.NoBuiltin,
+    }
+}
+
+fn is_builtin_option(ts: &Types, t: TypeId) bool {
+    match builtin_of(ts, t) {
+        Builtin.Option => true,
+        _ => false,
+    }
+}
+
+// port: types.is_option
+/// `?T`: a built-in Option, or the nullable raw pointer `?*T`.
+pub fn is_option(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => is_builtin_option(ts, t),
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}
+
+// port: types.is_result
+pub fn is_result(ts: &Types, t: TypeId) bool {
+    match builtin_of(ts, t) {
+        Builtin.Result => true,
+        _ => false,
+    }
+}
+
+// port: types.is_enum_like
+/// Types with variants: enums and `?*T` (= `Option(*T)`).
+pub fn is_enum_like(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => true,
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}
+
+// port: types.variant_count
+pub fn variant_count(ts: &Types, t: TypeId) u32 {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.enum_variant_count(t),
+        Ty.RawPtr(p) => if p.nullable { 2 } else { 0 },
+        _ => 0,
+    }
+}
+
+// port: types.variant_name
+/// The name of variant `k` of `t` (an enum, or `?*T`'s Some / None).
+pub fn variant_name(ts: &Types, t: TypeId, kk: u32) []u8 {
+    match ts.enum_of(t) {
+        Some(e) => match e.variants.get(kk as usize) {
+            Some(v) => ts.text(v.name),
+            None => "",
+        },
+        None => if kk == SOME_VARIANT { "Some" } else { "None" },
+    }
+}
+
+// port: types.variant_payload
+/// The payload of variant `k` of `t` (None for a unit variant); `?*T`'s
+/// `Some` holds the non-null `*T`.
+pub fn variant_payload(ts: &Types, t: TypeId, kk: u32) ?TypeId {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.enum_payload(t, kk),
+        _ => None,
+    }
+}
+
+/// `variant_payload` for `?*T` too (it makes the non-null `*T`).
+pub fn variant_payload_mk(ts: &mut Types, t: TypeId, kk: u32) Abort!?TypeId {
+    match k(ts, t) {
+        Ty.Enum(_) => Ok(ts.enum_payload(t, kk)),
+        Ty.RawPtr(p) => {
+            if p.nullable and kk == SOME_VARIANT {
+                return Ok(Some(ts.raw_ptr(p.pointee, p.mut_, false)?))
+            }
+            Ok(None)
+        },
+        _ => Ok(None),
+    }
+}
+
+// port: types.variant_index_of
+pub fn variant_index_of(ts: &Types, t: TypeId, name: []u8) ?u32 {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.variant_index(t, name),
+        Ty.RawPtr(p) => {
+            if not p.nullable { return None }
+            if mem.eql(u8, name, "Some") { return Some(SOME_VARIANT) }
+            if mem.eql(u8, name, "None") { return Some(NONE_VARIANT) }
+            None
+        },
+        _ => None,
+    }
+}
+
+// port: types.tag_type_of
+/// The integer type of `t`'s discriminant.
+pub fn tag_type_of(ts: &Types, t: TypeId) TypeId {
+    match ts.enum_of(t) {
+        Some(e) => e.tag_type ?? U8,
+        None => U8,
+    }
+}
+
+// port: types.is_niche
+/// Laid out as one pointer, null = the second variant (`None`).
+pub fn is_niche(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => e.niche,
+            None => false,
+        },
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}
+
+// port: types.default_tag_type
+pub fn default_tag_type(n_variants: u64) TypeId {
+    if n_variants <= 256 { return U8 }
+    if n_variants <= 65536 { return U16 }
+    U32
+}
+
+// port: types.make_option
+/// A new `Option(payload)` instance (sema memoizes them per program).
+pub fn make_option(ts: &mut Types, payload: TypeId) Abort!TypeId {
+    var name = List(u8).init(ts.alloc)
+    let r = option_name(ts, payload, &mut name)
+    let n = match r {
+        Ok(_) => ts.name(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let t = ts.new_enum_text(n?)?
+    let args = ts.push_elems(&[payload])?
+    let niche = match k(ts, payload) {
+        Ty.Ref(_) => true,
+        _ => is_c_fn(ts, payload),
+    }
+    let e = ts.enum_mut(t) ?? return Err(Abort.Internal)
+    e.builtin = Builtin.Option
+    e.args = args
+    e.tag_type = Some(U8)
+    e.niche = niche
+    e.kind_complete = true
+    ts.add_variant(t, "Some", Some(payload), None)?
+    ts.add_variant(t, "None", None, None)?
+    Ok(t)
+}
+
+// port: types.make_result
+/// A new `Result(ok, err)` instance (`err!ok`).
+pub fn make_result(ts: &mut Types, ok: TypeId, err: TypeId) Abort!TypeId {
+    var name = List(u8).init(ts.alloc)
+    let r = result_name(ts, ok, err, &mut name)
+    let n = match r {
+        Ok(_) => ts.name(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let t = ts.new_enum_text(n?)?
+    let args = ts.push_elems(&[ok, err])?
+    let e = ts.enum_mut(t) ?? return Err(Abort.Internal)
+    e.builtin = Builtin.Result
+    e.args = args
+    e.tag_type = Some(U8)
+    e.kind_complete = true
+    ts.add_variant(t, "Ok", Some(ok), None)?
+    ts.add_variant(t, "Err", Some(err), None)?
+    Ok(t)
+}
+
+// -- printing (types.py's `__str__`) ------------------------------------------
+
+/// Appends `s` to `out`.
+fn put(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn put_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    put(out, d)
+}
+
+/// Appends the decimal text of `b`.
+pub fn put_bound(out: &mut List(u8), b: Bound) Abort!void {
+    if b.neg and b.mag != 0 { put(out, "-")? }
+    put_u128(out, b.mag)
+}
+
+// `b + 1` (`hi` from `last`).
+fn put_bound_plus_one(out: &mut List(u8), b: Bound) Abort!void {
+    if b.neg and b.mag != 0 {
+        return put_bound(out, Bound { neg: true, mag: b.mag -% 1 })
+    }
+    let all: u128 = 340282366920938463463374607431768211455
+    if b.mag == all { return put(out, "340282366920938463463374607431768211456") }
+    put_u128(out, b.mag +% 1)
+}
+
+fn put_u128(out: &mut List(u8), n: u128) Abort!void {
+    var buf: [40]u8 = [0u8] ** 40
+    var i: usize = 40
+    var v = n
+    loop {
+        if i == 0 { break }
+        i = i -% 1
+        buf[i] = 48 +% (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let all: []u8 = &buf
+    put(out, all.slice(i, 40) ?? "")
+}
+
+/// A piece of the printer's work stack: a type, or literal text.
+// The literal texts of `Piece.S`.
+const LITS: [8][]u8 = [")", ", ", ",)", ") ", ", ...", "...", "!(", "!"]
+
+const Piece = enum { T(TypeId), S(u32), Name(Text), Num(u64), Lo(Bound), Hi(Bound) }
+
+// port: types.Type.__str__
+/// Appends `t` as Charmi source writes it (charmi0's `str(t)`, byte for
+/// byte).  An explicit work stack: a type is at most MAX_TYPE_PARTS
+/// parts (sema's C002), so it needs no recursion.
+pub fn write_type(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void {
+    var st = List(Piece).init(ts.alloc)
+    let r = write_pieces(ts, t, out, &mut st)
+    st.deinit()
+    r
+}
+
+fn spush(st: &mut List(Piece), p: Piece) Abort!void { oom(st.push(p)) }
+
+fn write_pieces(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    spush(st, Piece.T(t))?
+    loop {
+        let p = st.pop() ?? break
+        match p {
+            Piece.S(s) => put(out, at(LITS.get(s as usize)))?,
+            Piece.Name(n) => put(out, ts.text(n))?,
+            Piece.Num(n) => put_u64(out, n)?,
+            Piece.Lo(b) => put_bound(out, b)?,
+            Piece.Hi(b) => put_bound_plus_one(out, b)?,
+            Piece.T(id) => write_one(ts, id, out, st)?,
+        }
+    }
+    Ok({})
+}
+
+// Writes the head of `t` and pushes its parts (in reverse).
+fn write_one(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    match k(ts, t) {
+        Ty.Int(i) => put(out, at(INT_NAMES.get(i as usize)))?,
+        Ty.Float(b) => put(out, if b == 32 { "f32" } else { "f64" })?,
+        Ty.Bool => put(out, "bool")?,
+        Ty.Void => put(out, "void")?,
+        Ty.Never => put(out, "never")?,
+        Ty.ComptimeInt => put(out, "comptime_int")?,
+        Ty.ComptimeFloat => put(out, "comptime_float")?,
+        Ty.TypeT => put(out, "type")?,
+        Ty.AnyFree => put(out, "{unknown}")?,
+        Ty.AnyValue => put(out, "anytype")?,
+        Ty.Meta(i) => put(out, at(META_NAMES.get(i as usize)))?,
+        Ty.Ast(i) => {
+            put(out, "Ast(.")?
+            put(out, at(AST_KIND_NAMES.get(i as usize)))?
+            put(out, ")")?
+        },
+        Ty.Range(r) => {
+            put(out, "Range(")?
+            spush(st, Piece.S(0))?
+            spush(st, Piece.Hi(r.last))?
+            spush(st, Piece.S(1))?
+            spush(st, Piece.Lo(r.lo))?
+            spush(st, Piece.S(1))?
+            spush(st, Piece.T(r.base))?
+        },
+        Ty.Ref(p) => {
+            put(out, if p.mut_ { "&mut " } else { "&" })?
+            spush(st, Piece.T(p.to))?
+        },
+        Ty.RawPtr(p) => {
+            if p.nullable { put(out, "?")? }
+            put(out, if p.mut_ { "*mut " } else { "*" })?
+            spush(st, Piece.T(p.pointee))?
+        },
+        Ty.Tuple(e) => {
+            put(out, "(")?
+            if e.len == 1 {
+                // `(T)` would be a parenthesized `T` (D-059).
+                spush(st, Piece.S(2))?
+                spush(st, Piece.T(ts.elem(e, 0)))?
+            } else {
+                spush(st, Piece.S(0))?
+                push_list(ts, e, st)?
+            }
+        },
+        Ty.Array(a) => {
+            put(out, "[")?
+            put_u64(out, a.length)?
+            put(out, "]")?
+            spush(st, Piece.T(a.elem))?
+        },
+        Ty.Vector(v) => {
+            put(out, "Vector(")?
+            put_u64(out, v.lanes as u64)?
+            put(out, ", ")?
+            spush(st, Piece.S(0))?
+            spush(st, Piece.T(v.elem))?
+        },
+        Ty.Slice(p) => {
+            put(out, if p.mut_ { "[]mut " } else { "[]" })?
+            spush(st, Piece.T(p.to))?
+        },
+        Ty.Fn(f) => {
+            put(out, if f.c_abi { "extern \"c\" fn(" } else { "fn(" })?
+            spush(st, Piece.T(f.ret))?
+            spush(st, Piece.S(3))?
+            if f.variadic {
+                spush(st, Piece.S(if f.params.len > 0 { 4 } else { 5 }))?
+            }
+            push_list(ts, f.params, st)?
+        },
+        Ty.Dyn(p) => {
+            put(out, if p.mut_ { "dyn " } else { "dyn &" })?
+            put_view_name(ts, p.to, out)?
+        },
+        Ty.LinearDyn(l) => {
+            put(out, "linear dyn ")?
+            put_view_name(ts, l.iface, out)?
+        },
+        Ty.Erased(i) => {
+            put(out, "{erased ")?
+            put(out, ts.nominal_name(i))?
+            put(out, "}")?
+        },
+        Ty.Param(_) => put(out, ts.nominal_name(t))?,
+        Ty.Interface(_) => put(out, ts.nominal_name(t))?,
+        Ty.Struct(_) => put(out, ts.nominal_name(t))?,
+        Ty.Enum(_) => write_enum(ts, t, out, st)?,
+    }
+    Ok({})
+}
+
+fn at(n: ?&[]u8) []u8 {
+    match n {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+// Pushes the types of `e` joined by ", " (in reverse, for the stack).
+fn push_list(ts: &Types, e: Elems, st: &mut List(Piece)) Abort!void {
+    var i = e.len
+    while i > 0 {
+        i = i -% 1
+        spush(st, Piece.T(ts.elem(e, i)))?
+        if i > 0 { spush(st, Piece.S(1))? }
+    }
+    Ok({})
+}
+
+// An interface name after `dyn`: parenthesized when it has a `(` or a
+// space (`dyn (Iter(u8))`, as it is written).
+fn put_view_name(ts: &Types, iface: TypeId, out: &mut List(u8)) Abort!void {
+    let name = ts.nominal_name(iface)
+    let paren = mem.index_of(u8, name, 40).is_some() or mem.index_of(u8, name, 32).is_some()
+    if paren { put(out, "(")? }
+    put(out, name)?
+    if paren { put(out, ")")? }
+    Ok({})
+}
+
+// port: types.EnumType.__str__
+// The built-in instances print from their arguments, so that an inferred
+// error set inside one shows its variants once resolved.
+fn write_enum(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    let e = ts.enum_of(t) ?? return Ok({})
+    match e.builtin {
+        Builtin.Option => if e.args.len == 1 {
+            return push_option(ts, ts.elem(e.args, 0), out, st)
+        },
+        Builtin.Result => if e.args.len == 2 {
+            return push_result(ts, ts.elem(e.args, 0), ts.elem(e.args, 1), out, st)
+        },
+        Builtin.NoBuiltin => {},
+    }
+    match ts.error_set_of(t) {
+        Some(es) => if es.resolved { return error_set_text(ts, t, out) },
+        None => {},
+    }
+    put(out, ts.text(e.name))
+}
+
+// port: types.option_name
+// `?T`; a payload that is itself an error union is parenthesized.
+fn push_option(ts: &Types, payload: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    if is_result(ts, payload) {
+        put(out, "?(")?
+        spush(st, Piece.S(0))?
+    } else {
+        put(out, "?")?
+    }
+    spush(st, Piece.T(payload))
+}
+
+// port: types.result_name
+fn push_result(
+    ts: &Types,
+    ok: TypeId,
+    err: TypeId,
+    out: &mut List(u8),
+    st: &mut List(Piece),
+) Abort!void {
+    let ep = is_result(ts, err) or is_builtin_option(ts, err)
+    let op = is_result(ts, ok)
+    if op { spush(st, Piece.S(0))? }
+    spush(st, Piece.T(ok))?
+    spush(st, Piece.S(if op { 6 } else { 7 }))?
+    if ep {
+        put(out, "(")?
+        spush(st, Piece.S(0))?
+    }
+    spush(st, Piece.T(err))
+}
+
+/// `?T` as written (`option_name`), appended to `out`.
+pub fn option_name(ts: &Types, payload: TypeId, out: &mut List(u8)) Abort!void {
+    var st = List(Piece).init(ts.alloc)
+    let r = match push_option(ts, payload, out, &mut st) {
+        Ok(_) => write_rest(ts, out, &mut st),
+        Err(e) => Err(e),
+    }
+    st.deinit()
+    r
+}
+
+/// `E!T` as written (`result_name`), appended to `out`.
+pub fn result_name(ts: &Types, ok: TypeId, err: TypeId, out: &mut List(u8)) Abort!void {
+    var st = List(Piece).init(ts.alloc)
+    let r = match push_result(ts, ok, err, out, &mut st) {
+        Ok(_) => write_rest(ts, out, &mut st),
+        Err(e) => Err(e),
+    }
+    st.deinit()
+    r
+}
+
+fn write_rest(ts: &Types, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    loop {
+        let p = st.pop() ?? break
+        match p {
+            Piece.S(s) => put(out, at(LITS.get(s as usize)))?,
+            Piece.Name(n) => put(out, ts.text(n))?,
+            Piece.Num(n) => put_u64(out, n)?,
+            Piece.Lo(b) => put_bound(out, b)?,
+            Piece.Hi(b) => put_bound_plus_one(out, b)?,
+            Piece.T(id) => write_one(ts, id, out, st)?,
+        }
+    }
+    Ok({})
+}
+
+// port: types.error_set_text
+/// A resolved inferred error set as diagnostics show it: `parse.Error {
+/// BadDigit, TooLong }` (at most MAX_SHOWN_ERROR_NAMES names, then
+/// `...`), `parse.Error {}` when it is empty (D-124).
+pub fn error_set_text(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void {
+    let e = ts.enum_of(t) ?? return Ok({})
+    put(out, ts.text(e.name))?
+    if e.variants.len() == 0 { return put(out, " {}") }
+    put(out, " { ")?
+    var n: u32 = 0
+    for v in e.variants.as_slice() {
+        if n > 0 { put(out, ", ")? }
+        if n == MAX_SHOWN_ERROR_NAMES {
+            put(out, "...")?
+            break
+        }
+        put(out, ts.text(v.name))?
+        n = n +% 1
+    }
+    put(out, " }")
+}
+
+test "types print as charmi0 prints them" {
+    var ts = Types.init(heap.page())?
+    var out = List(u8).init(heap.page())
+    let r = print_cases(&mut ts, &mut out)
+    let ok = mem.eql(
+        u8,
+        out.as_slice(),
+        "i32|&mut [3]u8|(u8,)|?*mut bool|extern \"c\" fn(*u8, ...) i32|?(i32!u8)|(?u8)!(i32!u8)|S|Range(u8, 0, 256)",
+    )
+    out.deinit()
+    ts.deinit()
+    r?
+    testing.expect(ok)?
+}
+
+fn print_cases(ts: &mut Types, out: &mut List(u8)) Abort!void {
+    write_type(ts, I32, out)?
+    put(out, "|")?
+    let a = ts.array(U8, 3)?
+    let x1 = ts.ref_to(a, true)?
+    write_type(ts, x1, out)?
+    put(out, "|")?
+    let x2 = ts.tuple(&[U8])?
+    write_type(ts, x2, out)?
+    put(out, "|")?
+    let x3 = ts.raw_ptr(BOOL, true, true)?
+    write_type(ts, x3, out)?
+    put(out, "|")?
+    let pu8 = ts.raw_ptr(U8, false, false)?
+    let x4 = ts.fn_type(&[pu8], I32, true, true)?
+    write_type(ts, x4, out)?
+    put(out, "|")?
+    let res = make_result(ts, U8, I32)?
+    let x5 = make_option(ts, res)?
+    write_type(ts, x5, out)?
+    put(out, "|")?
+    let opt = make_option(ts, U8)?
+    let x6 = make_result(ts, res, opt)?
+    write_type(ts, x6, out)?
+    put(out, "|")?
+    let x7 = ts.new_struct("S")?
+    write_type(ts, x7, out)?
+    put(out, "|")?
+    let x8 = ts.range(U8, Bound { neg: false, mag: 0 }, Bound { neg: false, mag: 255 })?
+    write_type(ts, x8, out)?
+    if ts.tuple(&[U8])? != ts.tuple(&[U8])? { return Err(Abort.Internal) }
+    Ok({})
+}
