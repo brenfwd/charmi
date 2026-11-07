@@ -1,0 +1,640 @@
+// sema.closures: closure literals, captures and calls (phase 8j item 5;
+// charmi0/sema.py ~615-735, ~15086-15335), plus `check_block` and
+// `check_pattern` (8j's rows in port_map).  The closure struct is named
+// `{closure@FILE:LINE:COL}` (it appears in messages and LLVM names);
+// captures keep their written order; the receiver mode is `self` if linear,
+// `&mut Self` if a capture holds a `&mut`, else `&Self`, none without
+// captures (D-091..D-093).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids.NodeId
+import ids.TypeId
+import sema.coerce
+import sema.temp8j_closures as tk
+import sema.temp8j_closures.Entry
+import sema.temp8j_coerce as tc
+import sema.temp8j_coerce.ExprId
+import sema.temp8j_state.Body
+import sema.temp8j_state.error
+import sema.temp8j_state.say
+import sema.temp8j_state.say_text
+import sema.temp8j_state.say_ty
+import sema.temp8j_state.take
+import sema.temp8j_variants
+import sema.temp8j_variants.LocalId
+import sema.temp8j_variants.PatId
+import sema.temp8j_variants.StmtId
+import std.collections.List
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+fn no_labels() []Label { NO_LABELS[0..0] }
+
+fn no_notes() []Text { NO_NOTES[0..0] }
+
+fn label(b: &mut Body, s: []u8) Abort!Text {
+    say(b, s)?
+    take(b)
+}
+
+fn put_u32(b: &mut Body, n: u32) Abort!void {
+    var digits: [10]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i: usize = 10
+    var v = n
+    while i > 0 {
+        i = i - 1
+        digits[i] = 48 +% (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    say(b, digits.slice(i, 10) ?? return Ok({}))
+}
+
+// port-partial: sema.is_value_entry (8j in progress: callees are TEMP stubs)
+/// A local-scope entry that is a runtime value: a local binding, a closure
+/// capture, or an enclosing local a closure did not capture.
+pub fn is_value_entry(entry: Entry) bool {
+    match entry {
+        Entry.Local(_) => true,
+        Entry.Capture(_) => true,
+        Entry.Uncaptured(_) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.closure_type_name (8j in progress: callees are TEMP stubs)
+/// Appends `{closure@main.charmi:12:13}`: closure types are anonymous (spec
+/// 3.3); the name only appears in messages and in LLVM type names.
+pub fn say_closure_type_name(b: &mut Body, sp: Span) Abort!void {
+    say(b, "{closure@")?
+    say_span_place(b, sp)?
+    say(b, "}")
+}
+
+// port-partial: sema.span_place (8j in progress: callees are TEMP stubs)
+/// Appends `main.charmi:12:13`: a source position in a type's name (the
+/// file's base name, never a uid; D-146).
+pub fn say_span_place(b: &mut Body, sp: Span) Abort!void {
+    tk.say_span_file_base(b, sp)?
+    let (line, col) = tk.span_line_col(b, sp)
+    say(b, ":")?
+    put_u32(b, line)?
+    say(b, ":")?
+    put_u32(b, col)
+}
+
+// port-partial: sema.ast_children (8j in progress: callees are TEMP stubs)
+/// The sub-expressions of the common value and type expressions (for
+/// `mentions_local`; blocks, closures and control flow have none here).
+pub fn ast_children(b: &mut Body, e: NodeId, out: &mut List(NodeId)) Abort!void {
+    tk.ast_child_list(b, e, out)
+}
+
+// port-partial: sema.runtime_local_in (8j in progress: callees are TEMP stubs)
+/// A local that `h` (run-time code) reads, if any (an explicit work stack,
+/// popped last-in first-out as charmi0's list).
+pub fn runtime_local_in(b: &mut Body, h: ExprId) Abort!?LocalId {
+    var stack = List(ExprId).init(b.alloc)
+    errdefer stack.deinit()
+    types.oom(stack.push(h))?
+    while true {
+        let cur = match stack.pop() {
+            Some(c) => c,
+            None => break,
+        }
+        match tk.local_ref_of(b, cur) {
+            Some(l) => {
+                stack.deinit()
+                return Ok(Some(l))
+            },
+            None => {},
+        }
+        tk.hir_children(b, cur, &mut stack)?
+    }
+    stack.deinit()
+    Ok(None)
+}
+
+// port-partial: sema.capture_field_name (8j in progress: callees are TEMP stubs)
+/// The capture name if `h` is a closure capture's field `(*self).x`.
+pub fn capture_field_name(b: &mut Body, h: ExprId) ?Text {
+    let base = tc.path_base(b, h) ?? return None
+    let name = tc.field_name(b, h) ?? return None
+    var bt = tc.hty(b, base)
+    match tc.deref_base(b, base) {
+        Some(inner) => {
+            bt = tc.hty(b, inner)
+            match b.ts.kind(bt) {
+                Ty.Ref(r) => { bt = r.to },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    if b.ts.closure_of(bt).is_some() { return Some(name) }
+    None
+}
+
+// port-partial: sema.BodyChecker.call_closure (8j in progress: callees are TEMP stubs)
+/// `c(args)` / `c.call(args)` on a closure: a call of its call function
+/// with the closure as the receiver, borrowed or moved as the call's
+/// `self_kind` says (D-091, D-092).
+pub fn call_closure(
+    b: &mut Body,
+    e: NodeId,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    recv_span: Span,
+) Abort!ExprId {
+    let esp = tk.call_span(b, e)
+    let (params, ret, kind, call) = match b.ts.closure_of(st) {
+        Some(info) => (
+            info.params,
+            info.ret,
+            match info.self_kind {
+                types.SelfKind.NoSelf => 0 as u32,
+                types.SelfKind.Ref => 1,
+                types.SelfKind.Mut => 2,
+                types.SelfKind.Value => 3,
+            },
+            info.call,
+        ),
+        None => return Err(Abort.Internal),
+    }
+    let hfn = call ?? return Err(Abort.Internal)
+    var ps = List(TypeId).init(b.alloc)
+    errdefer ps.deinit()
+    var args = List(ExprId).init(b.alloc)
+    errdefer args.deinit()
+    if kind == 0 {
+        var k: u32 = 0
+        while k < params.len {
+            let p = b.ts.elem(params, k)
+            types.oom(ps.push(p))?
+            k = k + 1
+        }
+        let none: [0]ExprId = []
+        tk.check_args_call(b, e, ps.as_slice(), none[0..0], &mut args)?
+        let c = tk.mk_call_fn(b, ret, esp, hfn, args.as_slice())?
+        ps.deinit()
+        args.deinit()
+        if tc.is_empty_struct_lit(b, cur) {
+            return Ok(c)  // `(fn || () i32 { 7 })()`: nothing to evaluate
+        }
+        // A closure without captures has nothing to pass, but its expression
+        // is still evaluated first (D-091, D-096).
+        return tc.mk_block_then(b, ret, esp, cur, c)
+    }
+    let p0 = tk.fn_param0_ty(b, hfn)
+    types.oom(ps.push(p0))?
+    var k: u32 = 0
+    while k < params.len {
+        let p = b.ts.elem(params, k)
+        types.oom(ps.push(p))?
+        k = k + 1
+    }
+    let receiver = tk.adjust_receiver_call(b, recv, cur, st, kind, recv_span)?
+    let pre: [1]ExprId = [receiver]
+    tk.check_args_call(b, e, ps.as_slice(), pre[0..1], &mut args)?
+    let c = tk.mk_call_fn(b, ret, esp, hfn, args.as_slice())
+    ps.deinit()
+    args.deinit()
+    c
+}
+
+// port-partial: sema.BodyChecker.capture_expr (8j in progress: callees are TEMP stubs)
+/// The place a capture name denotes in a closure body (D-091).
+pub fn capture_expr(b: &mut Body, entry: u32, sp: Span) Abort!ExprId {
+    let ce = tk.capture_info(b, entry)
+    var base: ExprId = 0
+    match ce.local {
+        Some(l) => {
+            let lt = tk.local_ty(b, l)
+            base = sema.temp8j_variants.mk_local_ref(b, lt, sp, l)?
+        },
+        None => {
+            let sl = ce.self_local ?? return Err(Abort.Internal)
+            let slt = tk.local_ty(b, sl)
+            let pointee = match b.ts.kind(slt) {
+                Ty.Ref(r) => r.to,
+                _ => return Err(Abort.Internal),
+            }
+            let lr = sema.temp8j_variants.mk_local_ref(b, slt, sp, sl)?
+            let recv = tc.mk_deref(b, pointee, sp, lr)?
+            base = tk.mk_field(b, ce.ty, sp, recv, ce.index, ce.name)?
+        },
+    }
+    if ce.mode == 0 { return Ok(base) }
+    let pointee = match b.ts.kind(ce.ty) {
+        Ty.Ref(r) => r.to,
+        _ => return Err(Abort.Internal),
+    }
+    tc.mk_deref(b, pointee, sp, base)
+}
+
+// port-partial: sema.BodyChecker.report_uncaptured (8j in progress: callees are TEMP stubs)
+pub fn report_uncaptured(b: &mut Body, entry: u32, sp: Span) Abort!void {
+    let (name, decl) = tk.uncaptured_info(b, entry)
+    var sec: [1]Label = [Label { span: sp, message: EMPTY }]
+    var n: usize = 0
+    match decl {
+        Some(d) => {
+            say(b, "`")?
+            say_text(b, name)?
+            say(b, "` declared here, outside the closure")?
+            sec[0] = Label { span: d, message: take(b)? }
+            n = 1
+        },
+        None => {},
+    }
+    say(b, "`")?
+    say_text(b, name)?
+    say(b, "` is not captured by this closure")?
+    let m = take(b)?
+    let l = label(b, "not captured")?
+    say(b, "list it in the captures: `fn |")?
+    say_text(b, name)?
+    say(b, "|` (moved or copied), `fn |&")?
+    say_text(b, name)?
+    say(b, "|` or `fn |&mut ")?
+    say_text(b, name)?
+    say(
+        b,
+        "|` (borrowed); a closure body sees only its captures, its parameters, local constants and module items (decisions D-091)",
+    )?
+    let hp = take(b)?
+    error(b, "T027", m, sp, l, sec[0..n], no_notes(), Some(hp))
+}
+
+// port-partial: sema.BodyChecker.closure_scope (8j in progress: callees are TEMP stubs)
+/// The root scope of a closure body (D-091): the enclosing function's local
+/// constants, and every enclosing local as `Uncaptured`.
+pub fn closure_scope(b: &mut Body) Abort!u32 {
+    let root = tk.new_root_scope(b)?
+    var i = tk.scope_chain_len(b)
+    while i > 0 {
+        i = i - 1
+        let n = tk.scope_names(b, i)
+        var k: u32 = 0
+        while k < n {
+            let (name, entry) = tk.scope_name_at(b, i, k)
+            match entry {
+                Entry.ConstValue(_) => tk.define_entry(b, root, name, entry)?,
+                Entry.Uncaptured(_) => tk.define_entry(b, root, name, entry)?,
+                Entry.Local(l) => {
+                    let ls = tk.local_span(b, l)
+                    tk.define_uncaptured(b, root, name, Some(ls))?
+                },
+                Entry.Capture(c) => {
+                    let ds = tk.capture_decl_span(b, c)
+                    tk.define_uncaptured(b, root, name, ds)?
+                },
+                _ => {},
+            }
+            k = k + 1
+        }
+    }
+    Ok(root)
+}
+
+// port-partial: sema.BodyChecker.check_capture (8j in progress: callees are TEMP stubs)
+/// The value a capture stores in the closure: the variable itself (moved or
+/// copied), `&x` or `&mut x` (spec 3.3).
+pub fn check_capture(b: &mut Body, cap: tk.Capture, name_span: Span) Abort!ExprId {
+    if tk.text_is_underscore(b, cap.name) {
+        tk.report_topic_capture(b, name_span)?
+        return tc.err_expr(b, cap.span)
+    }
+    let entry = tk.scope_entry(b, cap.name, cap.hygiene)
+    if not is_value_entry(entry) {
+        let missing = match entry {
+            Entry.Other => tk.item_unbound(b, cap.name, cap.hygiene)?,
+            _ => false,
+        }
+        if missing {
+            say(b, "cannot find value `")?
+            say_text(b, cap.name)?
+            say(b, "` in this scope")?
+            let m = take(b)?
+            let l = label(b, "not found")?
+            error(b, "N001", m, name_span, l, no_labels(), no_notes(), None)?
+        } else {
+            say(b, "`")?
+            say_text(b, cap.name)?
+            say(b, "` is not a local variable, so it cannot be captured")?
+            let m = take(b)?
+            let l = label(b, "not a local variable")?
+            let hp = label(
+                b,
+                "a closure body can use constants, functions and other items directly; only local variables are captured (decisions D-091)",
+            )?
+            error(b, "T027", m, name_span, l, no_labels(), no_notes(), Some(hp))?
+        }
+        return tc.err_expr(b, cap.span)
+    }
+    if cap.mode == 0 {
+        let h = tk.check_name_at(b, cap.name, cap.hygiene, name_span)?
+        let ht = tc.hty(b, h)
+        if tc.is_err(b, ht) { return Ok(h) }
+        if ht == types.NEVER {
+            say(b, "`")?
+            say_text(b, cap.name)?
+            say(b, "` has type `never` and cannot be captured")?
+            let m = take(b)?
+            let l = label(b, "no value of type `never` exists")?
+            error(b, "T027", m, name_span, l, no_labels(), no_notes(), None)?
+            return tc.err_expr(b, cap.span)
+        }
+        return coerce.use_value(b, h)
+    }
+    tk.borrow_name(b, cap.name, cap.hygiene, name_span, cap.span, cap.mode == 2)
+}
+
+// port-partial: sema.BodyChecker.check_closure (8j in progress: callees are TEMP stubs)
+/// `fn |captures| (params) Ret { body }` (spec 3.3; D-091..D-093): the
+/// value is a struct of the captures, the body the struct's call function.
+/// The capture loop is ported here; the rest (types, the call function,
+/// the body in its own checker) is `finish_closure` until 8h's state lands.
+pub fn check_closure(b: &mut Body, e: NodeId) Abort!ExprId {
+    let esp = tc.node_span(b, e)
+    var keys = List(Text).init(b.alloc)
+    errdefer keys.deinit()
+    var key_spans = List(Span).init(b.alloc)
+    errdefer key_spans.deinit()
+    var tys = List(TypeId).init(b.alloc)
+    errdefer tys.deinit()
+    var spans = List(Span).init(b.alloc)
+    errdefer spans.deinit()
+    var values = List(ExprId).init(b.alloc)
+    errdefer values.deinit()
+    var modes = List(u32).init(b.alloc)
+    errdefer modes.deinit()
+    var failed = List(Text).init(b.alloc)
+    errdefer failed.deinit()
+    var cap_keys = List(Text).init(b.alloc)
+    errdefer cap_keys.deinit()
+    let caps = tk.closure_captures(b, e)
+    var i: u32 = 0
+    while i < caps.len {
+        let cap = tk.capture_at(b, caps, i)
+        i = i + 1
+        var name_span = cap.span
+        if cap.span.expansion == diagnostics.NONE {
+            let nlen = cap.name.len
+            let start = if cap.span.end >= nlen { cap.span.end - nlen } else { 0 }
+            name_span = Span {
+                file: cap.span.file,
+                start: start,
+                end: cap.span.end,
+                expansion: cap.span.expansion
+            }
+        }
+        let ckey = tk.hkey(b, cap.name, cap.hygiene)?  // hygienic (D-185)
+        var dup: ?Span = None
+        var j: usize = 0
+        while j < keys.len() {
+            let kj = match keys.get(j) {
+                Some(x) => *x,
+                None => EMPTY,
+            }
+            if tk.text_eq(b, kj, ckey) {
+                dup = match key_spans.get(j) {
+                    Some(s) => Some(*s),
+                    None => None,
+                }
+                break
+            }
+            j = j + 1
+        }
+        match dup {
+            Some(first) => {
+                tk.report_duplicate(b, cap.name, name_span, first)?
+                continue
+            },
+            None => {},
+        }
+        types.oom(keys.push(ckey))?
+        types.oom(key_spans.push(name_span))?
+        let h = check_capture(b, cap, name_span)?
+        let ht = tc.hty(b, h)
+        if not tc.is_err(b, ht) and tk.contains_comptime_only(b, ht) {
+            tk.runtime_type_capture(b, ht, name_span, cap.name)?
+            types.oom(failed.push(ckey))?
+            continue
+        }
+        if tc.is_err(b, ht) {
+            types.oom(failed.push(ckey))?
+            continue
+        }
+        types.oom(tys.push(ht))?  // `tmp#N` for a macro's (D-185)
+        types.oom(spans.push(name_span))?
+        types.oom(values.push(h))?
+        types.oom(modes.push(cap.mode))?
+        types.oom(cap_keys.push(ckey))?
+    }
+    let st = tk.finish_closure(
+        b,
+        e,
+        cap_keys.as_slice(),
+        tys.as_slice(),
+        spans.as_slice(),
+        modes.as_slice(),
+        failed.as_slice(),
+    )?
+    let r = match st {
+        Some(st) => tk.mk_struct_lit(b, st, esp, values.as_slice()),
+        None => tc.err_expr(b, esp),
+    }
+    keys.deinit()
+    key_spans.deinit()
+    tys.deinit()
+    spans.deinit()
+    values.deinit()
+    modes.deinit()
+    failed.deinit()
+    cap_keys.deinit()
+    r
+}
+
+// port-partial: sema.BodyChecker.check_block (8j in progress: callees are TEMP stubs)
+/// A block: its statements in a child scope, then its tail (`alt_opt`: the
+/// right-hand side of a `??`, D-111; `test_result`: a test's body, D-211).
+@recursive(max_depth = 1024)
+pub fn check_block(
+    b: &mut Body,
+    blk: NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!ExprId {
+    let bp = tk.block_parts(b, blk)
+    if bp.is_comptime and not tc.in_comptime(b) {
+        // TEMP(8r): an `HBlock` wrapper of a non-block result is the stub's.
+        return tk.check_comptime_block(b, blk, expected, alt_opt)
+    }
+    let saved = tk.enter_block(b, bp.is_unsafe)?
+    var stmts = List(StmtId).init(b.alloc)
+    errdefer stmts.deinit()
+    var div = false
+    var i: u32 = 0
+    while i < bp.stmts.len {
+        if tk.ct_stopped(b) {
+            break  // a `@compile_error` was evaluated: the rest is not checked (D-157)
+        }
+        let s = sema.temp8j_variants.arg(b, bp.stmts, i)
+        if tk.block_stmt(b, s, &mut stmts)? { div = true }
+        i = i + 1
+    }
+    // A macro call as the tail: its code is block contents spliced here,
+    // whose own tail is the block's (phase 4f, decisions D-182).
+    var tail_node = bp.tail
+    var tail_failed = false
+    while not tk.ct_stopped(b) {
+        let tn = match tail_node {
+            Some(t) => t,
+            None => break,
+        }
+        match tk.expand_tail(b, tn)? {
+            None => break,
+            Some(None) => {
+                tail_node = None
+                tail_failed = true
+                break
+            },
+            Some(Some(tblk)) => {
+                let inner = tk.block_parts(b, tblk)
+                var k: u32 = 0
+                while k < inner.stmts.len {
+                    if tk.ct_stopped(b) { break }
+                    let s2 = sema.temp8j_variants.arg(b, inner.stmts, k)
+                    if tk.block_stmt(b, s2, &mut stmts)? { div = true }
+                    k = k + 1
+                }
+                tail_node = inner.tail
+            },
+        }
+    }
+    var tail: ?ExprId = None
+    var ty = types.VOID
+    let void_expected = match expected {
+        Some(x) => x == types.VOID,
+        None => false,
+    }
+    if tk.ct_stopped(b) {
+        ty = types.NEVER  // reported (C011), or unavailable in the pre-check (D-159)
+    } else if test_result.is_some() and not tail_failed {
+        let tr = test_result ?? types.VOID
+        let (t2, ty2) = tk.test_tail(b, tail_node, tr, &mut stmts, div, blk)?
+        tail = t2
+        ty = ty2
+    } else if tail_failed {
+        tail = Some(tc.err_expr(b, bp.end_span)?)
+        ty = match expected {
+            Some(x) => x,
+            None => sema.temp8j_variants.err_type(b),
+        }
+    } else if tail_node.is_some() {
+        let tn = tail_node ?? return Err(Abort.Internal)
+        if void_expected {
+            // decisions D-024: a void-expected block discards its tail value.
+            var h: ExprId = 0
+            if tk.is_blocklike(b, tn) {
+                h = tc.check_expr(b, tn, Some(types.VOID))?
+            } else {
+                h = tc.check_expr(b, tn, None)?
+            }
+            h = coerce.use_value(b, h)?
+            h = coerce.materialize(b, h, None)?
+            let ht = tc.hty(b, h)
+            if ht == types.VOID or ht == types.NEVER {
+                tail = Some(h)
+                ty = ht
+            } else if tc.is_err(b, ht) {
+                tail = Some(h)
+                ty = types.VOID
+            } else {
+                tk.warn_unused_result(b, h)?
+                let tsp = tc.node_span(b, tn)
+                let s = tk.mk_expr_stmt(b, tsp, h)?
+                types.oom(stmts.push(s))?
+                ty = types.VOID
+            }
+        } else {
+            var h: ExprId = 0
+            match (alt_opt, expected) {
+                (Some(ao), Some(x)) => { h = tk.check_alt(b, tn, x, ao)? },
+                _ => { h = tc.check_expr(b, tn, expected)? },
+            }
+            h = coerce.use_value_as(b, h, expected)?
+            let ht = tc.hty(b, h)
+            let is_alt = match alt_opt {
+                Some(ao) => ht == ao,
+                None => false,
+            }
+            if ht == types.NEVER {
+                ty = types.NEVER
+            } else if is_alt {
+                ty = ht
+            } else if expected.is_some() {
+                h = coerce.coerce(b, h, expected)?
+                ty = expected ?? types.VOID
+            } else {
+                h = coerce.materialize(b, h, None)?
+                ty = tc.hty(b, h)
+            }
+            tail = Some(h)
+        }
+    } else {
+        if div or tk.ct_stopped(b) {
+            ty = types.NEVER
+        } else {
+            match expected {
+                Some(x) => if x != types.VOID and not tc.is_err(b, x) {
+                    say(b, "mismatched types: expected `")?
+                    say_ty(b, x)?
+                    say(b, "`, found `void`")?
+                    let m = take(b)?
+                    say(b, "block ends without a value of type `")?
+                    say_ty(b, x)?
+                    say(b, "`")?
+                    let l = take(b)?
+                    error(b, "T001", m, bp.end_span, l, no_labels(), no_notes(), None)?
+                    ty = x
+                },
+                None => {},
+            }
+        }
+    }
+    if tk.ct_stopped(b) { ty = types.NEVER }
+    tk.leave_block(b, saved, bp.is_unsafe)
+    let hb = tk.mk_block_full(
+        b,
+        ty,
+        bp.span,
+        stmts.as_slice(),
+        tail,
+        bp.end_span,
+        bp.is_unsafe,
+        blk,
+    )
+    stmts.deinit()
+    hb
+}
+
+// port-partial: sema.BodyChecker.check_pattern (8j in progress: callees are TEMP stubs)
+/// A by-value (`let`) pattern of type `ty`.
+pub fn check_pattern(b: &mut Body, p: NodeId, ty: TypeId) Abort!PatId {
+    let saved = tk.begin_pattern(b)?
+    let h = tk.check_pat_value(b, p, ty)
+    tk.end_pattern(b, saved)
+    h
+}
