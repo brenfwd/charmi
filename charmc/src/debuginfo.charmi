@@ -1,0 +1,1419 @@
+// debuginfo: DWARF debug information as metadata text (phase 8w, a port
+// of charmi0/debuginfo.py; spec 8.3, decisions D-098, D-099).  The model
+// is debuginfo.py's module docstring; the nodes are written through
+// llvmir's `md_raw` (llvmlite's `ir.DIValue` / `ir.MDValue` made directly)
+// and uniqued here by their operands with child nodes compared by
+// identity (their `!N` name), never by deep comparison.
+//
+// Port notes:
+// - `files` is keyed by 8d's file id (+1; 0 is "no file"), not
+//   `id(SourceFile)`.
+// - An operand list is built in a `NodeB`, whose operands are written
+//   sorted by name as `node` sorts `ops.keys()`.
+// - The producer is "charmc" (the `ir` normalizer maps "charmi0" to it).
+
+import cir
+import cir.Cir
+import cir.Function
+import cir.Local
+import cir.LocalKind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import driver
+import ids.TypeId
+import llvmir
+import llvmir.Val
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+import types
+import types.Ty
+import types.Types
+
+const NONE: u32 = 0xffff_ffff
+
+// from: debuginfo.MAX_BITS
+/// DWARF sizes and offsets are in bits, as unsigned 64-bit numbers.
+pub const MAX_BITS: i128 = 18446744073709551615
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn oom_m(r: mem.AllocError!?Val) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn oom_b(r: mem.AllocError!?bool) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand lists
+
+const OpK = enum { Null, True, False, Int, Str, Tok, Node }
+
+// One operand: its name bytes `na .. nb` of `NodeB.strs` (a `&mut NodeB`
+// holds no slice, CONVENTIONS.md); Str / Tok bytes `a .. b` of it;
+// Node the value `a`.
+const Op = struct {
+    na: u32,
+    nb: u32,
+    k: OpK,
+    n: i128,
+    a: u32,
+    b: u32,
+}
+
+/// The operands of a node being made (debuginfo.py's `ops` dict).
+pub const NodeB = linear struct {
+    ops: List(Op),
+    strs: List(u8),
+}
+
+pub fn nb(alloc: Allocator) NodeB {
+    NodeB { ops: List(Op).init(alloc), strs: List(u8).init(alloc) }
+}
+
+fn nb_free(b: NodeB) void {
+    let NodeB { ops, strs } = b
+    ops.deinit()
+    strs.deinit()
+}
+
+fn put_op(b: &mut NodeB, name: []u8, k: OpK, n: i128, a: u32, bb: u32) Abort!void {
+    let na = b.strs.len().truncate(u32)
+    oom(b.strs.extend_from_slice(name))?
+    let ne = b.strs.len().truncate(u32)
+    oom(b.ops.push(Op { na: na, nb: ne, k: k, n: n, a: a, b: bb }))
+}
+
+fn op_name(b: &NodeB, op: &Op) []u8 {
+    b.strs.as_slice().slice(op.na as usize, op.nb as usize) ?? ""
+}
+
+pub fn op_int(b: &mut NodeB, name: []u8, v: i128) Abort!void { put_op(b, name, OpK.Int, v, 0, 0) }
+
+pub fn op_bool(b: &mut NodeB, name: []u8, v: bool) Abort!void {
+    put_op(b, name, if v { OpK.True } else { OpK.False }, 0, 0, 0)
+}
+
+pub fn op_node(b: &mut NodeB, name: []u8, v: ?Val) Abort!void {
+    match v {
+        Some(x) => put_op(b, name, OpK.Node, 0, x, 0),
+        None => put_op(b, name, OpK.Null, 0, 0, 0),
+    }
+}
+
+fn op_bytes(b: &mut NodeB, name: []u8, k: OpK, s: []u8) Abort!void {
+    let a = b.strs.len().truncate(u32)
+    oom(b.strs.extend_from_slice(s))?
+    let e = b.strs.len().truncate(u32)
+    put_op(b, name, k, 0, a, e)
+}
+
+pub fn op_str(b: &mut NodeB, name: []u8, s: []u8) Abort!void { op_bytes(b, name, OpK.Str, s) }
+
+pub fn op_tok(b: &mut NodeB, name: []u8, s: []u8) Abort!void { op_bytes(b, name, OpK.Tok, s) }
+
+fn name_less(a: []u8, b: []u8) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i = i +% 1
+    }
+    a.len < b.len
+}
+
+fn push_i128(s: &mut List(u8), v: i128) Abort!void {
+    if v < 0 {
+        oom(s.push(45))?
+        let m = (0 -% v).truncate(u128)
+        return push_u128(s, m)
+    }
+    push_u128(s, v.truncate(u128))
+}
+
+fn push_u128(s: &mut List(u8), v: u128) Abort!void {
+    var buf: [40]u8 = [0u8] ** 40
+    var n: usize = 0
+    var x = v
+    while true {
+        if n < 40 { buf[n] = 48 +% (x % 10).truncate(u8) }
+        n = n +% 1
+        x = x / 10
+        if x == 0 { break }
+    }
+    while n > 0 {
+        n = n -% 1
+        if n < 40 { oom(s.push(buf[n]))? }
+    }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// The state
+
+// port-partial: debuginfo.DebugInfo (8w in progress)
+/// The program's debug information while codegen makes it.
+pub const DebugInfo = linear struct {
+    pub optimized: bool,
+    nodes: Map(u32, Val),
+    tuples: Map(u32, Val),
+    files: Map(u32, Val),
+    tys: Map(u32, Val),
+    in_progress: Map(u32, bool),
+    declare_fn: Val,
+    pub empty_expr: Val,
+    pub cu_file: Val,
+    pub cu: Val,
+}
+
+// port-partial: debuginfo.Subprogram (8w in progress)
+/// A function's `DISubprogram` and what its locations need: its file id
+/// (NONE: none; spans in other files get a `DILexicalBlockFile`), the
+/// `DIFile` and the location of the function itself.
+pub const Subprogram = struct {
+    pub node: Val,
+    pub file: u32,
+    pub file_node: Val,
+    pub entry_loc: Val,
+}
+
+// port-partial: debuginfo.Subprogram.__init__ (8w in progress)
+pub fn subprogram_of(node: Val, file: u32, file_node: Val, entry_loc: Val) Subprogram {
+    Subprogram { node: node, file: file, file_node: file_node, entry_loc: entry_loc }
+}
+
+pub fn deinit(di: DebugInfo) void {
+    let DebugInfo {
+        optimized: _,
+        nodes,
+        tuples,
+        files,
+        tys,
+        in_progress,
+        declare_fn: _,
+        empty_expr: _,
+        cu_file: _,
+        cu: _,
+    } = di
+    nodes.deinit()
+    tuples.deinit()
+    files.deinit()
+    tys.deinit()
+    in_progress.deinit()
+}
+
+/// The compile unit (`!llvm.dbg.cu`) of the program, whose file is the
+/// entry module's, and the module flags.
+/// The state (`new_debug_info`, then `setup` makes the compile unit).
+pub fn new_debug_info(alloc: Allocator, optimized: bool) DebugInfo {
+    DebugInfo {
+        optimized: optimized,
+        nodes: Map(u32, Val).init(alloc),
+        tuples: Map(u32, Val).init(alloc),
+        files: Map(u32, Val).init(alloc),
+        tys: Map(u32, Val).init(alloc),
+        in_progress: Map(u32, bool).init(alloc),
+        declare_fn: NONE,
+        empty_expr: NONE,
+        cu_file: NONE,
+        cu: NONE,
+    }
+}
+
+// port-partial: debuginfo.DebugInfo.__init__ (8w in progress)
+/// The compile unit, its file and the module flags (the state itself is
+/// `new_debug_info`).
+pub fn setup(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    c: &Cir,
+    prog: &cir.Program,
+    ds: &Diagnostics,
+) Abort!void {
+    let optimized = di.optimized
+    let e = nb(m.alloc)
+    di.empty_expr = node(di, m, "DIExpression", e, false)?
+    di.cu_file = file_node(di, m, ds, entry_file(c, prog))?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_tok(&mut b, "language", "DW_LANG_C99")?
+    op_node(&mut b, "file", Some(di.cu_file))?
+    op_str(&mut b, "producer", "charmc")?
+    op_bool(&mut b, "isOptimized", optimized)?
+    op_int(&mut b, "runtimeVersion", 0)?
+    op_tok(&mut b, "emissionKind", "FullDebug")?
+    // No `.debug_names` accelerator table (as clang on Linux, D-099).
+    op_tok(&mut b, "nameTableKind", "None")?
+    di.cu = node(di, m, "DICompileUnit", b, true)?
+    m.add_named_metadata("llvm.dbg.cu", di.cu)?
+    let i32t = m.int(32)?
+    let k7 = m.const_int(i32t, 7)?
+    let s1 = m.md_string("Dwarf Version")?
+    let k5 = m.const_int(i32t, 5)?
+    let f1: [3]Val = [k7, s1, k5]
+    let md1 = m.add_metadata(&f1)?
+    m.add_named_metadata("llvm.module.flags", md1)?
+    let k2 = m.const_int(i32t, 2)?
+    let s2 = m.md_string("Debug Info Version")?
+    let k3 = m.const_int(i32t, 3)?
+    let f2: [3]Val = [k2, s2, k3]
+    let md2 = m.add_metadata(&f2)?
+    m.add_named_metadata("llvm.module.flags", md2)?
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Metadata nodes
+
+// port-partial: debuginfo.DebugInfo.node (8w in progress)
+/// The (uniqued, unless `distinct`) node `!kind(ops)`; consumes `b`.
+pub fn node(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    kind: []u8,
+    b: NodeB,
+    distinct: bool,
+) Abort!Val {
+    var bb = b
+    let r = node_in(di, m, kind, &mut bb, distinct)
+    nb_free(bb)
+    r
+}
+
+fn node_in(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    kind: []u8,
+    b: &mut NodeB,
+    distinct: bool,
+) Abort!Val {
+    // Sort the operands by name (insertion sort: a handful).
+    let n = b.ops.len()
+    var i: usize = 1
+    while i < n {
+        var j = i
+        while j > 0 {
+            let x = *(b.ops.get(j -% 1) ?? return Err(Abort.Internal))
+            let y = *(b.ops.get(j) ?? return Err(Abort.Internal))
+            if not name_less(op_name(b, &y), op_name(b, &x)) { break }
+            let _ = b.ops.swap(j -% 1, j)
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+    var key = List(u8).init(m.alloc)
+    errdefer key.deinit()
+    var body = List(u8).init(m.alloc)
+    errdefer body.deinit()
+    oom(key.extend_from_slice(kind))?
+    oom(key.push(0))?
+    oom(key.push(if distinct { 49 } else { 48 }))?
+    if distinct { oom(body.extend_from_slice("distinct "))? }
+    oom(body.push(33))?
+    oom(body.extend_from_slice(kind))?
+    oom(body.push(40))?
+    var k: usize = 0
+    while k < n {
+        let op = *(b.ops.get(k) ?? return Err(Abort.Internal))
+        if k > 0 { oom(body.extend_from_slice(", "))? }
+        oom(body.extend_from_slice(op_name(b, &op)))?
+        oom(body.extend_from_slice(": "))?
+        oom(key.push(0))?
+        oom(key.extend_from_slice(op_name(b, &op)))?
+        oom(key.push(0))?
+        match op.k {
+            OpK.Null => {
+                oom(body.extend_from_slice("null"))?
+                oom(key.push(110))?
+            },
+            OpK.True => {
+                oom(body.extend_from_slice("true"))?
+                oom(key.extend_from_slice("bT"))?
+            },
+            OpK.False => {
+                oom(body.extend_from_slice("false"))?
+                oom(key.extend_from_slice("bF"))?
+            },
+            OpK.Int => {
+                push_i128(&mut body, op.n)?
+                oom(key.push(105))?
+                push_i128(&mut key, op.n)?
+            },
+            OpK.Str => {
+                let s = b.strs.as_slice().slice(op.a as usize, op.b as usize)
+                    ?? return Err(Abort.Internal)
+                oom(body.push(34))?
+                llvmir.escape_string(&mut body, s)?
+                oom(body.push(34))?
+                oom(key.push(115))?
+                oom(key.extend_from_slice(s))?
+            },
+            OpK.Tok => {
+                let s = b.strs.as_slice().slice(op.a as usize, op.b as usize)
+                    ?? return Err(Abort.Internal)
+                oom(body.extend_from_slice(s))?
+                oom(key.push(116))?
+                oom(key.extend_from_slice(s))?
+            },
+            OpK.Node => {
+                oom(body.extend_from_slice(m.reference(op.a)))?
+                oom(key.push(33))?
+                oom(key.extend_from_slice(m.reference(op.a)))?
+            },
+        }
+        k = k +% 1
+    }
+    oom(body.push(41))?
+    let kid = m.intern(key.as_slice())?
+    key.deinit()
+    if not distinct {
+        match di.nodes.get(&kid) {
+            Some(v) => {
+                body.deinit()
+                return Ok(*v)
+            },
+            None => {},
+        }
+    }
+    let v = m.md_raw(body.as_slice())?
+    body.deinit()
+    if not distinct { oom_m(di.nodes.insert(kid, v))? }
+    Ok(v)
+}
+
+// port-partial: debuginfo.DebugInfo.tuple (8w in progress)
+/// The (uniqued) metadata tuple `!{items}` (None is `null`).
+pub fn tuple(di: &mut DebugInfo, m: &mut llvmir.Module, items: []?Val) Abort!Val {
+    var body = List(u8).init(m.alloc)
+    errdefer body.deinit()
+    oom(body.extend_from_slice("!{ "))?
+    var k: usize = 0
+    for it in items {
+        if k > 0 { oom(body.extend_from_slice(", "))? }
+        match it {
+            Some(v) => oom(body.extend_from_slice(m.reference(v)))?,
+            None => oom(body.extend_from_slice("null"))?,
+        }
+        k = k +% 1
+    }
+    oom(body.extend_from_slice(" }"))?
+    // The body is the key: its operands are references (by identity).
+    let kid = m.intern(body.as_slice())?
+    match di.tuples.get(&kid) {
+        Some(v) => {
+            body.deinit()
+            return Ok(*v)
+        },
+        None => {},
+    }
+    let v = m.md_raw(body.as_slice())?
+    body.deinit()
+    oom_m(di.tuples.insert(kid, v))?
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Files and locations
+
+// port-partial: debuginfo.DebugInfo.file_node (8w in progress)
+/// The `DIFile` of file `src` (NONE: `<unknown>`): base name and absolute
+/// directory; a dependency's file is named by its place in its package
+/// (`<dep>/util`, D-424).
+pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &Diagnostics, src: u32) Abort!Val {
+    let key = if src == NONE { 0u32 } else { src +% 1 }
+    match di.files.get(&key) {
+        Some(v) => return Ok(*v),
+        None => {},
+    }
+    var full = List(u8).init(m.alloc)
+    errdefer full.deinit()
+    var directory = List(u8).init(m.alloc)
+    errdefer directory.deinit()
+    if src == NONE {
+        oom(full.extend_from_slice("<unknown>"))?
+    } else {
+        let path = ds.file_path(src)
+        if not driver.abspath(path, &mut full) {
+            full.clear()
+            oom(full.extend_from_slice(path))?
+        }
+    }
+    // os.path.dirname / basename: split at the last `/`.
+    var cut: usize = 0
+    var has = false
+    var i: usize = 0
+    for ch in full.as_slice() {
+        if ch == 47 {
+            cut = i
+            has = true
+        }
+        i = i +% 1
+    }
+    let fs = full.as_slice()
+    let base = if has { fs.slice(cut +% 1, fs.len) ?? fs } else { fs }
+    if has {
+        // dirname keeps the root `/` itself.
+        let d = fs.slice(0, if cut == 0 { 1 } else { cut }) ?? ""
+        oom(directory.extend_from_slice(d))?
+    }
+    if src != NONE {
+        let f = ds.file(src) ?? return Err(Abort.Internal)
+        let vp = ds.get_text(f.value_path)
+        let p = ds.get_text(f.path)
+        if not mem.eql(u8, vp, p) and not mem.starts_with(u8, vp, "<std>") {
+            directory.clear()
+            oom(directory.extend_from_slice("<dep>/"))?
+            var vc: usize = 0
+            var vh = false
+            var j: usize = 0
+            for ch in vp {
+                if ch == 47 {
+                    vc = j
+                    vh = true
+                }
+                j = j +% 1
+            }
+            if vh {
+                let d = vp.slice(0, if vc == 0 { 1 } else { vc }) ?? ""
+                oom(directory.extend_from_slice(d))?
+            }
+        }
+    }
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_str(&mut b, "filename", base)?
+    op_str(&mut b, "directory", directory.as_slice())?
+    full.deinit()
+    directory.deinit()
+    let n = node(di, m, "DIFile", b, false)?
+    oom_m(di.files.insert(key, n))?
+    Ok(n)
+}
+
+// port-partial: debuginfo.DebugInfo.location (8w in progress)
+/// The `DILocation` of `span` in `sub` (its own line for None).
+pub fn location(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ds: &Diagnostics,
+    sub: &Subprogram,
+    span: ?Span,
+) Abort!Val {
+    let sp = match span {
+        Some(s) => s,
+        None => return Ok(sub.entry_loc),
+    }
+    var scope = sub.node
+    if sub.file != NONE and sp.file != sub.file {
+        let fnode = file_node(di, m, ds, sp.file)?
+        var b = nb(m.alloc)
+        errdefer nb_free(b)
+        op_node(&mut b, "scope", Some(sub.node))?
+        op_node(&mut b, "file", Some(fnode))?
+        op_int(&mut b, "discriminator", 0)?
+        scope = node(di, m, "DILexicalBlockFile", b, false)?
+    }
+    let (line, col) = ds.line_col(sp.file, sp.start)
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_int(&mut b, "line", line as i128)?
+    op_int(&mut b, "column", col as i128)?
+    op_node(&mut b, "scope", Some(scope))?
+    node(di, m, "DILocation", b, false)
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+
+fn sp_flags(di: &DebugInfo, alloc: Allocator, b: &mut NodeB, internal: bool) Abort!void {
+    var s = List(u8).init(alloc)
+    errdefer s.deinit()
+    oom(s.extend_from_slice("DISPFlagDefinition"))?
+    if internal { oom(s.extend_from_slice(" | DISPFlagLocalToUnit"))? }
+    if di.optimized { oom(s.extend_from_slice(" | DISPFlagOptimized"))? }
+    op_tok(b, "spFlags", s.as_slice())?
+    s.deinit()
+    Ok({})
+}
+
+// port-partial: debuginfo.DebugInfo.subprogram (8w in progress)
+/// The `DISubprogram` of `f` (`!dbg` on `llfn`).
+pub fn subprogram(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &Diagnostics,
+    f: &Function,
+    llfn: Val,
+    internal: bool,
+) Abort!Subprogram {
+    var src = NONE
+    var line: u32 = 0
+    var col: u32 = 0
+    match f.span {
+        Some(sp) => {
+            src = sp.file
+            let (l, k) = ds.line_col(sp.file, sp.start)
+            line = l
+            col = k
+        },
+        None => {},
+    }
+    let file = if src != NONE { file_node(di, m, ds, src)? } else { di.cu_file }
+    var sig = List(?Val).init(m.alloc)
+    errdefer sig.deinit()
+    if f.ret == types.VOID or f.ret == types.NEVER {
+        oom(sig.push(None))?
+    } else {
+        let t = type_node(di, m, ts, f.ret)?
+        oom(sig.push(Some(t)))?
+    }
+    for lid in c.params(f) {
+        let loc = c.local(f, lid) ?? return Err(Abort.Internal)
+        let t = type_node(di, m, ts, loc.ty)?
+        oom(sig.push(Some(t)))?
+    }
+    let tup = tuple(di, m, sig.as_slice())?
+    sig.deinit()
+    var sb = nb(m.alloc)
+    errdefer nb_free(sb)
+    op_node(&mut sb, "types", Some(tup))?
+    let st = node(di, m, "DISubroutineType", sb, false)?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    // an instance: `max(i32)` (phase 4b, D-147)
+    let name = if c.bytes(f.debug_name).len > 0 { c.bytes(f.debug_name) } else { c.bytes(f.name) }
+    op_str(&mut b, "name", name)?
+    op_str(&mut b, "linkageName", m.name_of(llfn))?  // `charmi:main` for `main` (D-132)
+    op_node(&mut b, "scope", Some(file))?
+    op_node(&mut b, "file", Some(file))?
+    op_int(&mut b, "line", line as i128)?
+    op_node(&mut b, "type", Some(st))?
+    op_int(&mut b, "scopeLine", line as i128)?
+    op_tok(&mut b, "flags", "DIFlagPrototyped")?
+    sp_flags(di, m.alloc, &mut b, internal)?
+    op_node(&mut b, "unit", Some(di.cu))?
+    let n = node(di, m, "DISubprogram", b, true)?
+    m.set_global_metadata(llfn, "dbg", n)?
+    var lb = nb(m.alloc)
+    errdefer nb_free(lb)
+    op_int(&mut lb, "line", line as i128)?
+    op_int(&mut lb, "column", col as i128)?
+    op_node(&mut lb, "scope", Some(n))?
+    let entry_loc = node(di, m, "DILocation", lb, false)?
+    Ok(subprogram_of(n, src, file, entry_loc))
+}
+
+// port-partial: debuginfo.DebugInfo.startup_subprogram (8w in progress)
+/// An artificial `DISubprogram` for a function of the program's start-up
+/// (D-132), at the line of the Charmi `main`.
+pub fn startup_subprogram(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ds: &Diagnostics,
+    llfn: Val,
+    entry: &Function,
+    internal: bool,
+) Abort!Subprogram {
+    var src = NONE
+    var line: u32 = 0
+    var col: u32 = 0
+    match entry.span {
+        Some(sp) => {
+            src = sp.file
+            let (l, k) = ds.line_col(sp.file, sp.start)
+            line = l
+            col = k
+        },
+        None => {},
+    }
+    let file = if src != NONE { file_node(di, m, ds, src)? } else { di.cu_file }
+    let none: [1]?Val = [None]
+    let tup = tuple(di, m, &none)?
+    var sb = nb(m.alloc)
+    errdefer nb_free(sb)
+    op_node(&mut sb, "types", Some(tup))?
+    let st = node(di, m, "DISubroutineType", sb, false)?
+    var nm = List(u8).init(m.alloc)
+    errdefer nm.deinit()
+    oom(nm.extend_from_slice(m.name_of(llfn)))?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_str(&mut b, "name", nm.as_slice())?
+    op_str(&mut b, "linkageName", nm.as_slice())?
+    nm.deinit()
+    op_node(&mut b, "scope", Some(file))?
+    op_node(&mut b, "file", Some(file))?
+    op_int(&mut b, "line", line as i128)?
+    op_node(&mut b, "type", Some(st))?
+    op_int(&mut b, "scopeLine", line as i128)?
+    op_tok(&mut b, "flags", "DIFlagPrototyped | DIFlagArtificial")?
+    sp_flags(di, m.alloc, &mut b, internal)?
+    op_node(&mut b, "unit", Some(di.cu))?
+    let n = node(di, m, "DISubprogram", b, true)?
+    m.set_global_metadata(llfn, "dbg", n)?
+    var lb = nb(m.alloc)
+    errdefer nb_free(lb)
+    op_int(&mut lb, "line", line as i128)?
+    op_int(&mut lb, "column", col as i128)?
+    op_node(&mut lb, "scope", Some(n))?
+    let entry_loc = node(di, m, "DILocation", lb, false)?
+    Ok(subprogram_of(n, src, file, entry_loc))
+}
+
+// port-partial: debuginfo.DebugInfo.declare_fn_value (8w in progress)
+/// `llvm.dbg.declare(metadata, metadata, metadata)`, declared on first use.
+pub fn declare_fn_value(di: &mut DebugInfo, m: &mut llvmir.Module) Abort!Val {
+    if di.declare_fn == NONE {
+        let md = m.metadata()?
+        let vt = m.void_ty()?
+        let ps: [3]llvmir.Ty = [md, md, md]
+        let fty = m.func(vt, &ps, false)?
+        di.declare_fn = m.function(fty, "llvm.dbg.declare")?
+    }
+    Ok(di.declare_fn)
+}
+
+// port-partial: debuginfo.DebugInfo.declare_locals (8w in progress)
+/// `llvm.dbg.declare` for every parameter and named user local (at the
+/// builder's position: the entry block, after the allocas).
+pub fn declare_locals(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    b: &mut llvmir.Builder,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &Diagnostics,
+    f: &Function,
+    sub: &Subprogram,
+    allocas: []Val,
+) Abort!void {
+    var arg: u32 = 0
+    for lid in c.params(f) {
+        arg = arg +% 1
+        let loc = *(c.local(f, lid) ?? return Err(Abort.Internal))
+        let a = *(allocas.get(lid as usize) ?? return Err(Abort.Internal))
+        declare_local(di, m, b, c, ts, ds, &loc, sub, a, arg)?
+    }
+    // `seen`: (name, span start) pairs, membership only.
+    var seen = Map(u32, bool).init(m.alloc)
+    errdefer seen.deinit()
+    var lid: u32 = 0
+    while lid < f.locals.len {
+        let loc = *(c.local(f, lid) ?? return Err(Abort.Internal))
+        lid = lid +% 1
+        let is_user = match loc.kind {
+            LocalKind.User => true,
+            _ => false,
+        }
+        if not is_user or loc.note.is_some() { continue }
+        let nt = match loc.name {
+            Some(t) => t,
+            None => continue,
+        }
+        let name = c.bytes(nt)
+        if name.len > 0 and name[0] == 36 { continue }  // a desugaring local (hir.is_internal_local)
+        var kb = List(u8).init(m.alloc)
+        errdefer kb.deinit()
+        oom(kb.extend_from_slice(name))?
+        oom(kb.push(0))?
+        match loc.span {
+            Some(sp) => push_i128(&mut kb, sp.start as i128)?,
+            None => oom(kb.extend_from_slice("-1"))?,
+        }
+        let kid = m.intern(kb.as_slice())?
+        kb.deinit()
+        if seen.contains(&kid) { continue }  // a holder named after the local it holds (D-049)
+        oom_b(seen.insert(kid, true))?
+        let a = *(allocas.get(loc.id as usize) ?? return Err(Abort.Internal))
+        declare_local(di, m, b, c, ts, ds, &loc, sub, a, 0)?
+    }
+    seen.deinit()
+    Ok({})
+}
+
+// port-partial: debuginfo.DebugInfo.declare_local (8w in progress)
+pub fn declare_local(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    bld: &mut llvmir.Builder,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &Diagnostics,
+    loc: &Local,
+    sub: &Subprogram,
+    alloca: Val,
+    arg: u32,
+) Abort!void {
+    let nt = match loc.name {
+        Some(t) => t,
+        None => return Ok({}),
+    }
+    if loc.ty == types.NEVER { return Ok({}) }
+    var line: u32 = 0
+    var file = sub.file_node
+    match loc.span {
+        Some(sp) => {
+            let (l, _) = ds.line_col(sp.file, sp.start)
+            line = l
+            file = file_node(di, m, ds, sp.file)?
+        },
+        None => {},
+    }
+    let tn = type_node(di, m, ts, loc.ty)?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_str(&mut b, "name", c.bytes(nt))?
+    op_node(&mut b, "scope", Some(sub.node))?
+    op_node(&mut b, "file", Some(file))?
+    op_int(&mut b, "line", line as i128)?
+    op_node(&mut b, "type", Some(tn))?
+    if arg > 0 { op_int(&mut b, "arg", arg as i128)? }
+    // Distinct: shadowing `let`s on one line are different variables
+    // (D-098, D-099).
+    let var_ = node(di, m, "DILocalVariable", b, true)?
+    let saved = bld.dbg
+    bld.dbg = location(di, m, ds, sub, loc.span)?
+    let dfn = declare_fn_value(di, m)?
+    let fty = m.value_type(dfn)?
+    let args: [3]Val = [alloca, var_, di.empty_expr]
+    let raw: [0][]u8 = []
+    let _ = m.call(bld, fty, dfn, &args, &raw, "")?
+    bld.dbg = saved
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+// port-partial: debuginfo.DebugInfo.type_node (8w in progress)
+@recursive(max_depth = 2048)
+pub fn type_node(di: &mut DebugInfo, m: &mut llvmir.Module, ts: &mut Types, ty: TypeId) Abort!Val {
+    match di.tys.get(&ty) {
+        Some(v) => return Ok(*v),
+        None => {},
+    }
+    let n = make_type(di, m, ts, ty)?
+    oom_m(di.tys.insert(ty, n))?
+    Ok(n)
+}
+
+// port-partial: debuginfo.DebugInfo.basic (8w in progress)
+pub fn basic(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    name: []u8,
+    bits: i128,
+    encoding: []u8,
+) Abort!Val {
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_str(&mut b, "name", name)?
+    op_int(&mut b, "size", bits)?
+    op_tok(&mut b, "encoding", encoding)?
+    node(di, m, "DIBasicType", b, false)
+}
+
+// port-partial: debuginfo.DebugInfo.pointer (8w in progress)
+pub fn pointer(di: &mut DebugInfo, m: &mut llvmir.Module, name: []u8, base: ?Val) Abort!Val {
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_tok(&mut b, "tag", "DW_TAG_pointer_type")?
+    op_str(&mut b, "name", name)?
+    op_node(&mut b, "baseType", base)?
+    op_int(&mut b, "size", types.POINTER_BITS as i128)?
+    node(di, m, "DIDerivedType", b, false)
+}
+
+// port-partial: debuginfo.DebugInfo.member (8w in progress)
+pub fn member(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    name: []u8,
+    ty: TypeId,
+    offset_bytes: i128,
+) Abort!Val {
+    let base = type_node(di, m, ts, ty)?
+    let size = types.size_of(ts, ty)?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_tok(&mut b, "tag", "DW_TAG_member")?
+    op_str(&mut b, "name", name)?
+    op_node(&mut b, "baseType", Some(base))?
+    op_int(&mut b, "offset", offset_bytes *% 8)?
+    set_size(&mut b, size)?
+    node(di, m, "DIDerivedType", b, false)
+}
+
+// port-partial: debuginfo.DebugInfo.composite (8w in progress)
+pub fn composite(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    tag: []u8,
+    name: []u8,
+    ty: TypeId,
+    members: []?Val,
+) Abort!Val {
+    let align = types.align_of(ts, ty)?
+    let size = types.size_of(ts, ty)?
+    let els = tuple(di, m, members)?
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_tok(&mut b, "tag", tag)?
+    op_str(&mut b, "name", name)?
+    op_int(&mut b, "align", align *% 8)?
+    op_node(&mut b, "elements", Some(els))?
+    set_size(&mut b, size)?
+    node(di, m, "DICompositeType", b, false)
+}
+
+// port-partial: debuginfo.DebugInfo.record (8w in progress)
+/// A structure type whose fields `order` (memory order) are laid out one
+/// after another at their alignment; a member whose offset in bits does
+/// not fit DWARF's 64 bits is left out (D-099).  `names`: the field names
+/// joined by NUL bytes.
+pub fn record(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    name: []u8,
+    ty: TypeId,
+    names: []u8,
+    tys: []TypeId,
+    order: []u32,
+) Abort!Val {
+    var members = List(?Val).init(m.alloc)
+    errdefer members.deinit()
+    var offset: i128 = 0
+    for i in order {
+        let ft = *(tys.get(i as usize) ?? return Err(Abort.Internal))
+        let lay = types.layout_of(ts, ft)?
+        offset = round_up(offset, lay.align)
+        if offset *% 8 <= MAX_BITS {
+            let nm = nth_name(names, i)
+            let mm = member(di, m, ts, nm, ft, offset)?
+            oom(members.push(Some(mm)))?
+        }
+        offset = offset +% lay.size
+    }
+    let r = composite(di, m, ts, "DW_TAG_structure_type", name, ty, members.as_slice())
+    members.deinit()
+    r
+}
+
+// The `i`th of NUL-separated names.
+fn nth_name(names: []u8, i: u32) []u8 {
+    var k: u32 = 0
+    var start: usize = 0
+    var j: usize = 0
+    while j <= names.len {
+        let at_end = j == names.len
+        let sep = match names.get(j) {
+            Some(ch) => *ch == 0,
+            None => true,
+        }
+        if at_end or sep {
+            if k == i { return names.slice(start, j) ?? "" }
+            k = k +% 1
+            start = j +% 1
+        }
+        j = j +% 1
+    }
+    ""
+}
+
+// port-partial: debuginfo.DebugInfo.forward (8w in progress)
+pub fn forward(di: &mut DebugInfo, m: &mut llvmir.Module, name: []u8) Abort!Val {
+    var b = nb(m.alloc)
+    errdefer nb_free(b)
+    op_tok(&mut b, "tag", "DW_TAG_structure_type")?
+    op_str(&mut b, "name", name)?
+    op_tok(&mut b, "flags", "DIFlagFwdDecl")?
+    node(di, m, "DICompositeType", b, false)
+}
+
+fn type_text(ts: &Types, ty: TypeId, out: &mut List(u8)) Abort!void {
+    out.clear()
+    types.write_type(ts, ty, out)
+}
+
+// port-partial: debuginfo.DebugInfo.make_type (8w in progress)
+pub fn make_type(di: &mut DebugInfo, m: &mut llvmir.Module, ts: &mut Types, ty0: TypeId) Abort!Val {
+    var ty = ty0
+    match ts.kind(ty) {
+        Ty.Range(r) => { ty = r.base },  // described as its integer type (D-120)
+        _ => {},
+    }
+    var name = List(u8).init(m.alloc)
+    errdefer name.deinit()
+    type_text(ts, ty, &mut name)?
+    let r = make_type_in(di, m, ts, ty, &mut name)
+    name.deinit()
+    r
+}
+
+fn make_type_in(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    ty: TypeId,
+    name: &mut List(u8),
+) Abort!Val {
+    match ts.kind(ty) {
+        Ty.Int(_) => {
+            let (bits, signed) = types.int_info(ts, ty) ?? return Err(Abort.Internal)
+            return basic(
+                di,
+                m,
+                name.as_slice(),
+                bits as i128,
+                if signed { "DW_ATE_signed" } else { "DW_ATE_unsigned" },
+            )
+        },
+        Ty.Bool => return basic(di, m, "bool", 8, "DW_ATE_boolean"),
+        Ty.Float(bits) => return basic(di, m, name.as_slice(), bits as i128, "DW_ATE_float"),
+        Ty.Void => {
+            let none: [0]?Val = []
+            return composite(di, m, ts, "DW_TAG_structure_type", name.as_slice(), types.VOID, &none)
+        },
+        Ty.Never => {
+            let none: [0]?Val = []
+            return composite(di, m, ts, "DW_TAG_structure_type", name.as_slice(), types.VOID, &none)
+        },
+        Ty.Ref(p) => {
+            let base = pointee_node(di, m, ts, p.to)?
+            return pointer(di, m, name.as_slice(), Some(base))
+        },
+        Ty.RawPtr(p) => {
+            let base = pointee_node(di, m, ts, p.pointee)?
+            return pointer(di, m, name.as_slice(), Some(base))
+        },
+        Ty.Fn(f) => {
+            var sig = List(?Val).init(m.alloc)
+            errdefer sig.deinit()
+            if f.ret == types.VOID or f.ret == types.NEVER {
+                oom(sig.push(None))?
+            } else {
+                // A function value is a pointer: its signature may name a
+                // struct or enum whose members are being built, a forward
+                // declaration there.
+                let r = pointee_node(di, m, ts, f.ret)?
+                oom(sig.push(Some(r)))?
+            }
+            var k: u32 = 0
+            while k < f.params.len {
+                let p = ts.elem(f.params, k)
+                let pn = pointee_node(di, m, ts, p)?
+                oom(sig.push(Some(pn)))?
+                k = k +% 1
+            }
+            let tup = tuple(di, m, sig.as_slice())?
+            sig.deinit()
+            var b = nb(m.alloc)
+            errdefer nb_free(b)
+            op_node(&mut b, "types", Some(tup))?
+            let sub = node(di, m, "DISubroutineType", b, false)?
+            return pointer(di, m, name.as_slice(), Some(sub))
+        },
+        Ty.Slice(p) => {
+            let pt = ts.raw_ptr(p.to, p.mut_, false)?
+            let tys: [2]TypeId = [pt, types.USIZE]
+            let order: [2]u32 = [0, 1]
+            return record(di, m, ts, name.as_slice(), ty, "ptr\x00len", &tys, &order)
+        },
+        Ty.Dyn(p) => {
+            // A view (phase 4h, D-202): the erased reference and its
+            // function table, both `*void` pointers.
+            let a = ts.raw_ptr(types.VOID, p.mut_, false)?
+            let v = ts.raw_ptr(types.VOID, false, false)?
+            let tys: [2]TypeId = [a, v]
+            let order: [2]u32 = [0, 1]
+            return record(di, m, ts, name.as_slice(), ty, "data\x00vtable", &tys, &order)
+        },
+        Ty.LinearDyn(l) => {
+            match l.alloc {
+                Some(al) => {
+                    // The erased box's words and the table (phase 5c, D-237).
+                    let a = ts.raw_ptr(types.VOID, true, false)?
+                    let v = ts.raw_ptr(types.VOID, false, false)?
+                    let tys: [3]TypeId = [a, al, v]
+                    let order: [3]u32 = [0, 1, 2]
+                    return record(
+                        di,
+                        m,
+                        ts,
+                        name.as_slice(),
+                        ty,
+                        "data\x00alloc\x00vtable",
+                        &tys,
+                        &order,
+                    )
+                },
+                None => {},
+            }
+        },
+        Ty.Vector(v) => {
+            // A mask's lanes are bit-packed in memory: an unsigned integer
+            // of its bytes, lane 0 in bit 0 (D-329).
+            if v.elem == types.BOOL {
+                let size = types.size_of(ts, ty)?
+                return basic(di, m, name.as_slice(), size *% 8, "DW_ATE_unsigned")
+            }
+            var rb = nb(m.alloc)
+            errdefer nb_free(rb)
+            op_int(&mut rb, "count", v.lanes as i128)?
+            let vrange = node(di, m, "DISubrange", rb, false)?
+            let base = type_node(di, m, ts, v.elem)?
+            let align = types.align_of(ts, ty)?
+            let size = types.size_of(ts, ty)?
+            let one: [1]?Val = [Some(vrange)]
+            let els = tuple(di, m, &one)?
+            var b = nb(m.alloc)
+            errdefer nb_free(b)
+            op_tok(&mut b, "tag", "DW_TAG_array_type")?
+            op_node(&mut b, "baseType", Some(base))?
+            op_int(&mut b, "align", align *% 8)?
+            op_tok(&mut b, "flags", "DIFlagVector")?
+            op_node(&mut b, "elements", Some(els))?
+            set_size(&mut b, size)?
+            return node(di, m, "DICompositeType", b, false)
+        },
+        Ty.Array(a) => {
+            var rb = nb(m.alloc)
+            errdefer nb_free(rb)
+            op_int(&mut rb, "count", a.length as i128)?
+            let sr = node(di, m, "DISubrange", rb, false)?
+            let base = type_node(di, m, ts, a.elem)?
+            let align = types.align_of(ts, ty)?
+            let size = types.size_of(ts, ty)?
+            let one: [1]?Val = [Some(sr)]
+            let els = tuple(di, m, &one)?
+            var b = nb(m.alloc)
+            errdefer nb_free(b)
+            op_tok(&mut b, "tag", "DW_TAG_array_type")?
+            op_node(&mut b, "baseType", Some(base))?
+            op_int(&mut b, "align", align *% 8)?
+            op_node(&mut b, "elements", Some(els))?
+            set_size(&mut b, size)?
+            return node(di, m, "DICompositeType", b, false)
+        },
+        Ty.Tuple(e) => {
+            var names = List(u8).init(m.alloc)
+            errdefer names.deinit()
+            var tys = List(TypeId).init(m.alloc)
+            errdefer tys.deinit()
+            var order = List(u32).init(m.alloc)
+            errdefer order.deinit()
+            var k: u32 = 0
+            while k < e.len {
+                if k > 0 { oom(names.push(0))? }
+                var buf: [20]u8 = [0u8] ** 20
+                oom(names.extend_from_slice(fmt_u64(&mut buf, k as u64)))?
+                oom(tys.push(ts.elem(e, k)))?
+                oom(order.push(k))?
+                k = k +% 1
+            }
+            let r = record(
+                di,
+                m,
+                ts,
+                name.as_slice(),
+                ty,
+                names.as_slice(),
+                tys.as_slice(),
+                order.as_slice(),
+            )
+            names.deinit()
+            tys.deinit()
+            order.deinit()
+            return r
+        },
+        Ty.Struct(_) => return struct_node(di, m, ts, ty, name),
+        Ty.Enum(_) => {
+            let niche = (ts.enum_of(ty) ?? return Err(Abort.Internal)).niche
+            if niche {
+                let payload = types.variant_payload(ts, ty, types.SOME_VARIANT)
+                    ?? return Err(Abort.Internal)
+                match ts.kind(payload) {
+                    // `?extern "c" fn`: the pointer (phase 6a, D-333)
+                    Ty.Fn(_) => return type_node(di, m, ts, payload),
+                    Ty.Ref(p) => {
+                        let base = pointee_node(di, m, ts, p.to)?
+                        return pointer(di, m, name.as_slice(), Some(base))
+                    },
+                    _ => return Err(Abort.Internal),
+                }
+            }
+            oom_b(di.in_progress.insert(ty, true))?
+            let n = enum_node(di, m, ts, ty)?
+            let _ = di.in_progress.remove(&ty)
+            return Ok(n)
+        },
+        _ => {},
+    }
+    // "no debug type for {ty}"
+    Err(Abort.Internal)
+}
+
+fn struct_node(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    ty: TypeId,
+    name: &mut List(u8),
+) Abort!Val {
+    let (is_union, packed, nf) = match ts.struct_of(ty) {
+        Some(s) => (s.is_union, s.packed, s.fields.len().truncate(u32)),
+        None => return Err(Abort.Internal),
+    }
+    // The struct's own name (`ty.name`), not its display.
+    name.clear()
+    oom(name.extend_from_slice(ts.nominal_name(ty)))?
+    var fnames = List(u8).init(m.alloc)
+    errdefer fnames.deinit()
+    var ftys = List(TypeId).init(m.alloc)
+    errdefer ftys.deinit()
+    var k: u32 = 0
+    while k < nf {
+        let s = ts.struct_of(ty) ?? return Err(Abort.Internal)
+        let f = *(s.fields.get(k as usize) ?? return Err(Abort.Internal))
+        if k > 0 { oom(fnames.push(0))? }
+        oom(fnames.extend_from_slice(ts.text(f.name)))?
+        oom(ftys.push(f.ty))?
+        k = k +% 1
+    }
+    oom_b(di.in_progress.insert(ty, true))?
+    var out: Val = NONE
+    if is_union or packed {
+        // Phase 6a (D-331, D-332): members at their C offsets, a union's
+        // all at 0.
+        var members = List(?Val).init(m.alloc)
+        errdefer members.deinit()
+        k = 0
+        while k < nf {
+            let off = types.field_offset(ts, ty, k)?
+            if off >= 0 and off *% 8 <= MAX_BITS {
+                let ft = *(ftys.get(k as usize) ?? return Err(Abort.Internal))
+                let mm = member(di, m, ts, nth_name(fnames.as_slice(), k), ft, off)?
+                oom(members.push(Some(mm)))?
+            }
+            k = k +% 1
+        }
+        let tag: []u8 = if is_union { "DW_TAG_union_type" } else { "DW_TAG_structure_type" }
+        out = composite(di, m, ts, tag, name.as_slice(), ty, members.as_slice())?
+        members.deinit()
+    } else {
+        var order = List(u32).init(m.alloc)
+        errdefer order.deinit()
+        types.struct_field_order(ts, ty, &mut order)?
+        out = record(
+            di,
+            m,
+            ts,
+            name.as_slice(),
+            ty,
+            fnames.as_slice(),
+            ftys.as_slice(),
+            order.as_slice(),
+        )?
+        order.deinit()
+    }
+    let _ = di.in_progress.remove(&ty)
+    fnames.deinit()
+    ftys.deinit()
+    Ok(out)
+}
+
+// port-partial: debuginfo.DebugInfo.pointee_node (8w in progress)
+/// The type a pointer points to: a forward declaration for a struct or
+/// enum whose members are being built (a recursive type).
+pub fn pointee_node(
+    di: &mut DebugInfo,
+    m: &mut llvmir.Module,
+    ts: &mut Types,
+    ty: TypeId,
+) Abort!Val {
+    match ts.kind(ty) {
+        Ty.Struct(_) => if di.in_progress.contains(&ty) { return forward_of(di, m, ts, ty) },
+        Ty.Enum(_) => if di.in_progress.contains(&ty) { return forward_of(di, m, ts, ty) },
+        _ => {},
+    }
+    type_node(di, m, ts, ty)
+}
+
+fn forward_of(di: &mut DebugInfo, m: &mut llvmir.Module, ts: &Types, ty: TypeId) Abort!Val {
+    var nm = List(u8).init(m.alloc)
+    errdefer nm.deinit()
+    oom(nm.extend_from_slice(ts.nominal_name(ty)))?
+    let r = forward(di, m, nm.as_slice())
+    nm.deinit()
+    r
+}
+
+// port-partial: debuginfo.DebugInfo.enum_node (8w in progress)
+/// `{ tag: <enumeration of the variants>, payload: <union> }`.
+pub fn enum_node(di: &mut DebugInfo, m: &mut llvmir.Module, ts: &mut Types, ty: TypeId) Abort!Val {
+    let lay = types.enum_layout(ts, ty)? ?? return Err(Abort.Internal)
+    let tag_ty = lay.tag
+    let (tag_bits, tag_signed) = types.int_info(ts, tag_ty) ?? return Err(Abort.Internal)
+    var ename = List(u8).init(m.alloc)
+    errdefer ename.deinit()
+    oom(ename.extend_from_slice(ts.nominal_name(ty)))?
+    let nv = (ts.enum_of(ty) ?? return Err(Abort.Internal)).variants.len().truncate(u32)
+    var enumerators = List(?Val).init(m.alloc)
+    errdefer enumerators.deinit()
+    var vname = List(u8).init(m.alloc)
+    errdefer vname.deinit()
+    var k: u32 = 0
+    while k < nv {
+        vname.clear()
+        let e = ts.enum_of(ty) ?? return Err(Abort.Internal)
+        let v = *(e.variants.get(k as usize) ?? return Err(Abort.Internal))
+        oom(vname.extend_from_slice(ts.text(v.name)))?
+        var b = nb(m.alloc)
+        errdefer nb_free(b)
+        op_str(&mut b, "name", vname.as_slice())?
+        op_int(&mut b, "value", k as i128)?
+        op_bool(&mut b, "isUnsigned", not tag_signed)?
+        let en = node(di, m, "DIEnumerator", b, false)?
+        oom(enumerators.push(Some(en)))?
+        k = k +% 1
+    }
+    let tag_base = type_node(di, m, ts, tag_ty)?
+    let els = tuple(di, m, enumerators.as_slice())?
+    enumerators.deinit()
+    var tn = List(u8).init(m.alloc)
+    errdefer tn.deinit()
+    oom(tn.extend_from_slice(ename.as_slice()))?
+    oom(tn.extend_from_slice(".tag"))?
+    var tb = nb(m.alloc)
+    errdefer nb_free(tb)
+    op_tok(&mut tb, "tag", "DW_TAG_enumeration_type")?
+    op_str(&mut tb, "name", tn.as_slice())?
+    op_node(&mut tb, "baseType", Some(tag_base))?
+    op_int(&mut tb, "size", tag_bits as i128)?
+    op_node(&mut tb, "elements", Some(els))?
+    let tag_node = node(di, m, "DICompositeType", tb, false)?
+    var members = List(?Val).init(m.alloc)
+    errdefer members.deinit()
+    var mb = nb(m.alloc)
+    errdefer nb_free(mb)
+    op_tok(&mut mb, "tag", "DW_TAG_member")?
+    op_str(&mut mb, "name", "tag")?
+    op_node(&mut mb, "baseType", Some(tag_node))?
+    op_int(&mut mb, "size", tag_bits as i128)?
+    op_int(&mut mb, "offset", 0)?
+    let tm = node(di, m, "DIDerivedType", mb, false)?
+    oom(members.push(Some(tm)))?
+    if lay.units > 0 {
+        var cases = List(?Val).init(m.alloc)
+        errdefer cases.deinit()
+        k = 0
+        while k < nv {
+            let e = ts.enum_of(ty) ?? return Err(Abort.Internal)
+            let v = *(e.variants.get(k as usize) ?? return Err(Abort.Internal))
+            k = k +% 1
+            let p = match v.payload {
+                Some(p) => p,
+                None => continue,
+            }
+            if types.size_of(ts, p)? == 0 { continue }
+            vname.clear()
+            oom(vname.extend_from_slice(ts.text(v.name)))?
+            let mm = member(di, m, ts, vname.as_slice(), p, 0)?
+            oom(cases.push(Some(mm)))?
+        }
+        let area = lay.units *% lay.unit_bits / 8  // payload area in bytes
+        let ctup = tuple(di, m, cases.as_slice())?
+        cases.deinit()
+        tn.clear()
+        oom(tn.extend_from_slice(ename.as_slice()))?
+        oom(tn.extend_from_slice(".payload"))?
+        var ub = nb(m.alloc)
+        errdefer nb_free(ub)
+        op_tok(&mut ub, "tag", "DW_TAG_union_type")?
+        op_str(&mut ub, "name", tn.as_slice())?
+        op_int(&mut ub, "align", lay.unit_bits)?
+        op_node(&mut ub, "elements", Some(ctup))?
+        set_size(&mut ub, area)?
+        let un = node(di, m, "DICompositeType", ub, false)?
+        var pb = nb(m.alloc)
+        errdefer nb_free(pb)
+        op_tok(&mut pb, "tag", "DW_TAG_member")?
+        op_str(&mut pb, "name", "payload")?
+        op_node(&mut pb, "baseType", Some(un))?
+        op_int(&mut pb, "offset", lay.payload_offset *% 8)?
+        set_size(&mut pb, area)?
+        let pm = node(di, m, "DIDerivedType", pb, false)?
+        oom(members.push(Some(pm)))?
+    }
+    vname.deinit()
+    tn.deinit()
+    let r = composite(di, m, ts, "DW_TAG_structure_type", ename.as_slice(), ty, members.as_slice())
+    members.deinit()
+    ename.deinit()
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+// port-partial: debuginfo.operand_key (8w in progress)
+/// The key of one operand in `node`'s cache: a node by identity (its
+/// `!N`), a token by its text (tag `t`), a bool apart from an int; written
+/// by `node_in` into its key bytes (this returns the tag byte).
+pub fn operand_key(k: u8) u8 { k }
+
+// port-partial: debuginfo.entry_file (8w in progress)
+/// The entry module's source file: that of `main`, else of the first
+/// function with a span (NONE: none).
+pub fn entry_file(c: &Cir, prog: &cir.Program) u32 {
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid) ?? continue
+        match f.span {
+            Some(sp) => if c.eq(f.symbol, "main") { return sp.file },
+            None => {},
+        }
+    }
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid) ?? continue
+        match f.span {
+            Some(sp) => return sp.file,
+            None => {},
+        }
+    }
+    NONE
+}
+
+// port-partial: debuginfo.set_size (8w in progress)
+/// Set the `size` (in bits) of a type or member node, unless it does not
+/// fit in 64 bits: it is then left out (D-099).
+pub fn set_size(b: &mut NodeB, size_bytes: i128) Abort!void {
+    if size_bytes *% 8 <= MAX_BITS { op_int(b, "size", size_bytes *% 8)? }
+    Ok({})
+}
+
+// port-partial: debuginfo.round_up (8w in progress)
+pub fn round_up(n: i128, align: i128) i128 {
+    if align <= 1 { return n }
+    (n +% align -% 1) / align *% align
+}
