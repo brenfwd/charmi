@@ -1,0 +1,401 @@
+// sema.satisfies_attr: declared satisfaction, `@satisfies(I1, I2, ..)`
+// (phase 8s item 5; a port of charmi0/sema.py's `check_declared_satisfies`,
+// `check_declared_attr`, `self_in_satisfies`, `visibility_mismatches`;
+// spec 3.5 "Declared satisfaction", D-294, D-295).  The queue is drained in
+// append order; `satisfies_pending` is membership only.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.TypeId
+import sema.core
+import sema.iface_build
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.Mismatch
+import sema.state.MismatchRun
+import sema.state.SatisfiesItem
+import sema.state.oom
+import sema.stub8s
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+fn pair_key(a: u32, b: u32) u64 { ((a as u64) << 32) | (b as u64) }
+
+// port-partial: sema.Checker.check_declared_satisfies (8s in progress)
+/// One `@satisfies(I1, I2, ..)` of the type `t` (D-294), once per (type,
+/// attribute); real work, never a pre-check artefact.
+pub fn check_declared_satisfies(ck: &mut Checker, item: SatisfiesItem) Abort!void {
+    let key = pair_key(item.ty, item.attr)
+    if ck.satisfies_done.contains(&key) {
+        return Ok({})
+    }
+    match ck.satisfies_done().insert(key) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    let _ = ck.satisfies_pending().remove(&item.ty)
+    let saved = interfaces.begin_real(ck)
+    let r = check_declared_attr(ck, item)
+    interfaces.end_real(ck, saved)
+    r
+}
+
+// port-partial: sema.Checker.check_declared_attr (8s in progress: the
+// arguments are evaluated by 8i's `eval_constraint_type`, stubbed)
+/// Each argument an interface (N005 otherwise; T039 when listed twice),
+/// satisfied from the defining module (C005 at the argument), a failed pair
+/// recorded in `declared_failed`.
+pub fn check_declared_attr(ck: &mut Checker, item: SatisfiesItem) Abort!void {
+    let t = item.ty
+    let a = match ck.ast.get(ast.NodeId { i: item.attr }) {
+        Some(n) => match n.kind {
+            Kind.Attribute(x) => x,
+            _ => return Ok({}),
+        },
+        None => return Ok({}),
+    }
+    let prev = state.enter(ck, item.module)
+    let first = ck.ds.len()
+    let r = check_attr_args(ck, item, a)
+    if r.is_ok() {
+        match ck.made_at.get(&t) {
+            Some(at) => stub8s.note_made_at(ck, first, t, at)?,
+            None => {},
+        }
+    }
+    state.leave(ck, prev)
+    r
+}
+
+fn check_attr_args(ck: &mut Checker, item: SatisfiesItem, a: ast.Attribute) Abort!void {
+    let t = item.ty
+    var i: u32 = 0
+    while i < a.args.len {
+        let arg = match ck.ast.list(a.args).get(i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        i = i +% 1
+        let arg_span = match ck.ast.get(arg) {
+            Some(n) => n.span,
+            None => state.NO_SPAN,
+        }
+        if self_in_satisfies(ck, arg, t)? {
+            continue
+        }
+        let it = stub8s.eval_constraint_in_env(ck, arg, item.env)?
+        if core.is_err(it) {
+            continue
+        }
+        let is_iface = match ck.ts.kind(it) {
+            Ty.Interface(_) => true,
+            _ => false,
+        }
+        if not is_iface {
+            let hint = state.txt(
+                ck,
+                "`@satisfies(I1, I2, ..)` lists interfaces the type satisfies (spec 3.5)",
+            )?
+            iface_build.report_not_interface(ck, it, arg_span, "satisfies", Some(hint))?
+            continue
+        }
+        let pair = pair_key(t, it)
+        match ck.satisfies_listed.get(&pair) {
+            Some(first_sp) => {
+                // Twice in one attribute or across the type's attributes:
+                // one T039, the interface checked once.
+                let mk = ck.ds().mark()
+                ck.ds().push("`@satisfies` lists the interface `")?
+                state.push_type(ck, it)?
+                ck.ds().push("` twice")?
+                let msg = ck.ds().since(mk)
+                let label = state.txt(ck, "listed again")?
+                let fl = state.txt(ck, "first listed here")?
+                let help = state.txt(ck, "list each interface once (spec 3.5)")?
+                let sec: [1]Label = [Label { span: first_sp, message: fl }]
+                let none_n: [0]Text = []
+                state.error_full(ck, "T039", msg, Some(arg_span), label, &sec, &none_n, Some(help))?
+                continue
+            },
+            None => {},
+        }
+        match ck.satisfies_listed().insert(pair, arg_span) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        match ck.ts.iface_of(it) {
+            Some(info) => if info.has_error { continue },
+            None => continue,
+        }
+        let run = interfaces.satisfies(ck, t, it, Some(item.module))?
+        var mism = List(Mismatch).init(ck.alloc)
+        errdefer mism.deinit()
+        var k: u32 = 0
+        while k < run.len {
+            match ck.mismatches.get((run.start +% k) as usize) {
+                Some(x) => oom(mism.push(*x))?,
+                None => {},
+            }
+            k = k +% 1
+        }
+        visibility_mismatches(ck, t, it, &mut mism)?
+        if mism.len() == 0 {
+            mism.deinit()
+            continue
+        }
+        match ck.declared_failed().insert(pair) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        // the extended list as a run of `mismatches`
+        let start = u32.try_from(ck.mismatches.len()) ?? return Err(Abort.Internal)
+        oom(ck.mismatches().extend_from_slice(mism.as_slice()))?
+        let n = u32.try_from(mism.len()) ?? return Err(Abort.Internal)
+        mism.deinit()
+        var secondary = List(Label).init(ck.alloc)
+        errdefer secondary.deinit()
+        if item.outer.file != ids.NONE {
+            let mk = ck.ds().mark()
+            ck.ds().push("`")?
+            state.push_type(ck, t)?
+            ck.ds().push("` is made for this call")?
+            let msg = ck.ds().since(mk)
+            oom(secondary.push(Label { span: item.outer, message: msg }))?
+        }
+        let lk = ck.ds().mark()
+        ck.ds().push("`@satisfies` declares `")?
+        state.push_type(ck, t)?
+        ck.ds().push("` satisfies `")?
+        state.push_type(ck, it)?
+        ck.ds().push("`")?
+        let label = ck.ds().since(lk)
+        interfaces.report_unsatisfied(
+            ck,
+            t,
+            it,
+            MismatchRun { start: start, len: n },
+            arg_span,
+            label,
+            secondary.as_slice(),
+        )?
+        secondary.deinit()
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.self_in_satisfies (8s in progress: the child
+// walk is 8w's `ast_kids`, stubbed)
+/// N001 for `Self` / `@This()` in a `@satisfies` argument (D-294).  An
+/// explicit stack with a visited set.
+pub fn self_in_satisfies(ck: &mut Checker, e: ast.NodeId, t: TypeId) Abort!bool {
+    var stack = List(ast.NodeId).init(ck.alloc)
+    errdefer stack.deinit()
+    var seen = List(u32).init(ck.alloc)
+    errdefer seen.deinit()
+    oom(stack.push(e))?
+    while true {
+        let cur = match stack.pop() {
+            Some(x) => x,
+            None => break,
+        }
+        var dup = false
+        for s in seen.as_slice() {
+            if s == cur.i { dup = true }
+        }
+        if dup { continue }
+        oom(seen.push(cur.i))?
+        let (kind, span) = match ck.ast.get(cur) {
+            Some(n) => (n.kind, n.span),
+            None => continue,
+        }
+        let what: []u8 = match kind {
+            Kind.Name(n) => if mem.eql(u8, ck.ast.names.get(n.ident), "Self") {
+                "`Self`"
+            } else {
+                ""
+            },
+            Kind.BuiltinCall(b) => if mem.eql(u8, ck.ast.names.get(b.name), "This") {
+                "`@This()`"
+            } else {
+                ""
+            },
+            _ => "",
+        }
+        if what.len > 0 {
+            let mk = ck.ds().mark()
+            ck.ds().push(what)?
+            ck.ds().push(" does not name the type in its own `@satisfies`")?
+            let msg = ck.ds().since(mk)
+            let label = state.txt(ck, "not the type here")?
+            let hk = ck.ds().mark()
+            ck.ds().push("name the type by its constant: `")?
+            push_short_name(ck, t)?
+            ck.ds().push("` (spec 3.5 \"Declared satisfaction\")")?
+            let help = ck.ds().since(hk)
+            let none_l: [0]Label = []
+            let none_n: [0]Text = []
+            state.error_full(ck, "N001", msg, Some(span), label, &none_l, &none_n, Some(help))?
+            stack.deinit()
+            seen.deinit()
+            return Ok(true)
+        }
+        stub8s.ast_kids(ck, cur, &mut stack)?
+    }
+    stack.deinit()
+    seen.deinit()
+    Ok(false)
+}
+
+/// `t.name` after its last `.` unless it has a `(` (charmi0's `name[k+1:]`).
+fn push_short_name(ck: &mut Checker, t: TypeId) Abort!void {
+    let name = match ck.ts.kind(t) {
+        Ty.Struct(_) => match ck.ts.struct_of(t) {
+            Some(s) => s.name,
+            None => diagnostics.EMPTY,
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(t) {
+            Some(e) => e.name,
+            None => diagnostics.EMPTY,
+        },
+        _ => diagnostics.EMPTY,
+    }
+    let s = ck.ts.text(name)
+    var dot: ?usize = None
+    var paren = false
+    var i: usize = 0
+    while i < s.len {
+        let c = match s.get(i) {
+            Some(x) => *x,
+            None => 0,
+        }
+        if c == 46 { dot = Some(i) }
+        if c == 40 { paren = true }
+        i = i +% 1
+    }
+    match dot {
+        Some(k) => if not paren {
+            let start = u32.try_from(k +% 1) ?? 0
+            let sub = diagnostics.Text { start: name.start +% start, len: name.len -% start }
+            return state.push_types_text(ck, sub)
+        },
+        None => {},
+    }
+    state.push_types_text(ck, name)
+}
+
+fn exported_of(ck: &Checker, t: TypeId) (bool, bool) {
+    match ck.ts.kind(t) {
+        Ty.Struct(_) => match ck.ts.struct_of(t) {
+            Some(s) => (s.exported, s.package_exported),
+            None => (false, false),
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(t) {
+            Some(e) => (e.exported, e.package_exported),
+            None => (false, false),
+        },
+        Ty.Interface(_) => match ck.ts.iface_of(t) {
+            Some(i) => (i.exported, i.package_exported),
+            None => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+// port-partial: sema.Checker.visibility_mismatches (8s in progress)
+/// A member the type declares less visibly than both the type and the
+/// interface does not satisfy where they are both used (D-294).
+pub fn visibility_mismatches(
+    ck: &mut Checker,
+    t: TypeId,
+    it: TypeId,
+    out: &mut List(Mismatch),
+) Abort!void {
+    let (te, tp) = exported_of(ck, t)
+    let (ie, ip) = exported_of(ck, it)
+    var need = core.visibility_level(te, tp)
+    let ilevel = core.visibility_level(ie, ip)
+    if ilevel < need { need = ilevel }
+    if need == 0 {
+        return Ok({})
+    }
+    var ms = List(u32).init(ck.alloc)
+    errdefer ms.deinit()
+    match ck.ts.iface_of(it) {
+        Some(info) => oom(ms.extend_from_slice(info.members.as_slice()))?,
+        None => {},
+    }
+    for m in ms.as_slice() {
+        let mb = match ck.ts.members.get(m as usize) {
+            Some(x) => *x,
+            None => continue,
+        }
+        if mb.has_error { continue }
+        var already = false
+        for mm in out.as_slice() {
+            if mm.member == m { already = true }
+        }
+        if already { continue }
+        let got = match own_assoc(ck, t, ck.ts.text(mb.name)) {
+            Some(g) => g,
+            None => continue,
+        }
+        let s = match ck.res.syms.get(got as usize) {
+            Some(x) => *x,
+            None => continue,
+        }
+        let have = core.visibility_level(s.is_pub, s.pub_package)
+        if have >= need { continue }
+        let where_: []u8 = if s.pub_package { "its package" } else { "its module" }
+        let wide: []u8 = if need == 2 { "`pub`" } else { "`pub(package)`" }
+        let mk = ck.ds().mark()
+        ck.ds().push("`")?
+        state.push_type(ck, t)?
+        ck.ds().push(".")?
+        state.push_types_text(ck, mb.name)?
+        ck.ds().push("` is private to ")?
+        ck.ds().push(where_)?
+        ck.ds().push(", but `")?
+        state.push_type(ck, t)?
+        ck.ds().push("` and `")?
+        state.push_type(ck, it)?
+        ck.ds().push("` are ")?
+        ck.ds().push(wide)?
+        ck.ds().push(", so it cannot satisfy `")?
+        state.push_types_text(ck, mb.text)?
+        ck.ds().push("` wherever both are used")?
+        let note = ck.ds().since(mk)
+        oom(out.push(Mismatch { member: m, note: note, at: Some(s.name_span) }))?
+    }
+    ms.deinit()
+    Ok({})
+}
+
+fn own_assoc(ck: &Checker, t: TypeId, name: []u8) ?u32 {
+    let list = match ck.ts.kind(t) {
+        Ty.Struct(_) => match ck.ts.struct_of(t) {
+            Some(s) => s.assoc.as_slice(),
+            None => return None,
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(t) {
+            Some(e) => e.assoc.as_slice(),
+            None => return None,
+        },
+        _ => return None,
+    }
+    for a in list {
+        if mem.eql(u8, ck.ts.text(a.name), name) {
+            return Some(a.sym)
+        }
+    }
+    None
+}
