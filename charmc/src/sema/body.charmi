@@ -1,5 +1,282 @@
-// sema.body: `BodyChecker`'s state and core (phase 8h, item 3): the body
-// state struct, `error`, `err_expr`, `new_local`, the comptime-region
-// helpers and the `check_expr` dispatch (8j / 8l add the arms' code).
+// sema.body: `BodyChecker`'s state (phase 8h, item 3) and the plain
+// records it holds (`LoopCtx`, `TopicCtx`, `CaptureEntry`, `Uncaptured`).
+//
+// Convention (D-700): fields are charmi0's `__init__` attributes, same
+// names, ids instead of references.  Methods are free fns
+// `fn name(ck: &mut Checker, bc: &mut BodyChecker, ..)` in sema/*.charmi.
+// A linear struct's fields are read-only outside its module (D-086): read
+// `bc.x`; change scalars through `bc.v().x = ..` and containers through the
+// accessor of the same name, `bc.x()`.  8j..8l add fields in TEMP(<slice>)
+// blocks here.  HIR nodes are `NodeId`s (8g's arena), locals `LocalId`,
+// local scopes `ScopeId` (8g's `R.LocalScope`), types `TypeId`; `ids.NONE`
+// is charmi0's None.
 
-import sema.state.State
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.NodeId
+import ids.SymId
+import ids.TypeId
+import std.collections.List
+import std.mem.Allocator
+import support.omap.OrderedMap
+import support.omap.OrderedSet
+
+/// A HIR local (`hir.HLocal`).
+pub const LocalId = u32
+
+/// An interned name (`support.intern.Name.id`): map keys by name.
+pub const NameId = u32
+
+/// A local scope (8g's `R.LocalScope`).
+pub const ScopeId = u32
+
+// port-partial: sema.LoopCtx (8h in progress)
+/// A loop / labelled block being checked.
+pub const LoopCtx = struct {
+    pub node: NodeId,
+    pub is_loop: bool,
+    pub expected: TypeId,
+    pub block_base: u32,
+    pub break_ty: TypeId,
+    pub has_break: bool,
+    pub break_err: bool,
+}
+
+// port-partial: sema.LoopCtx.__init__ (8h in progress)
+pub fn loop_ctx(node: NodeId, is_loop: bool, expected: TypeId, block_base: u32) LoopCtx {
+    LoopCtx {
+        node: node,
+        is_loop: is_loop,
+        expected: expected,
+        block_base: block_base,
+        break_ty: ids.NONE,
+        has_break: false,
+        break_err: false,
+    }
+}
+
+// port-partial: sema.TopicCtx (8h in progress)
+/// A pipeline's topic `_` (D-134).
+pub const TopicCtx = struct {
+    pub op_span: Span,
+    pub lhs_text: Text,
+    pub hygiene: u32,
+    pub local: LocalId,
+    pub literal: NodeId,
+    pub used: bool,
+}
+
+// port-partial: sema.TopicCtx.__init__ (8h in progress)
+pub fn topic_ctx(op_span: Span, lhs_text: Text, hygiene: u32) TopicCtx {
+    TopicCtx { op_span: op_span, lhs_text: lhs_text, hygiene: hygiene, local: ids.NONE, literal: ids.NONE, used: false }
+}
+
+// port-partial: sema.CaptureEntry (8h in progress)
+/// A closure capture.  `mode`: 0 copy, 1 ref, 2 mut ref, 3 move.
+pub const CaptureEntry = struct {
+    pub name: Text,
+    pub mode: u8,
+    pub index: u32,
+    pub ty: TypeId,
+    pub local: LocalId,
+    pub span: Span,
+}
+
+// port-partial: sema.Uncaptured (8h in progress)
+/// A name a closure could not capture (`decl_span.file == ids.NONE`: none).
+pub const Uncaptured = struct {
+    pub name: Text,
+    pub decl_span: Span,
+}
+
+/// `BodyChecker`'s scalar attributes.
+pub const BodyVars = struct {
+    pub sym: SymId,
+    pub hfn: NodeId,
+    pub owner: TypeId,
+    pub scope: ScopeId,
+    pub ct_all: bool,
+    pub ct_floor: ScopeId,
+    pub ct_loop_base: u32,
+    pub ct_topic_base: u32,
+    /// `ct_param`: the label's span (`file == ids.NONE`: None) and text.
+    pub ct_param_span: Span,
+    pub ct_param_label: Text,
+    pub ct_param_in_ct: bool,
+    /// `ct_select`: 0 "", 1 "comptime", 2 "runtime".
+    pub ct_select: u8,
+    pub ct_select_outer: ScopeId,
+    pub unsafe_depth: u32,
+    pub union_write_target: NodeId,
+    pub mask_cond_reported: bool,
+    pub dead_foreign: u32,
+    pub defer_depth: u32,
+    pub defer_loop_base: u32,
+    /// `errdefer_kw` (`file == ids.NONE`: None).
+    pub errdefer_kw: Span,
+    pub errdefer_loop_base: u32,
+    pub while_cond_base: i64,
+    pub coalesce_rhs: NodeId,
+    pub pat_reuse_on: bool,
+    pub pat_readonly: TypeId,
+    pub closure_struct: TypeId,
+    /// Index into `topics` of the closure topic, `ids.NONE`: None.
+    pub closure_topic: u32,
+    pub pending_call: NodeId,
+    pub precheck: bool,
+    pub ct_stopped: bool,
+    pub ct_unknown: u32,
+    pub unavailable_linear: bool,
+    pub defn_check: bool,
+    pub defn_partial: bool,
+    pub record_key: u32,
+    pub lookup_key: u32,
+    pub count_receiver: bool,
+    pub late_ct: bool,
+    /// `raw_param` (name, text); `has_raw_param` false: None.
+    pub has_raw_param: bool,
+    pub raw_param_name: Text,
+    pub raw_param_text: Text,
+    pub unrolled: u32,
+    pub next_id: u32,
+}
+
+/// charmi0's `BodyChecker` (sema.py ~12257).
+pub const BodyChecker = linear struct {
+    pub v: BodyVars,
+    pub features: OrderedSet(NameId),
+    pub foreign_false: List(NodeId),
+    pub loops: List(LoopCtx),
+    pub defer_kws: List(Span),
+    pub block_defers: List(Span),
+    pub pat_reuse: OrderedMap(NameId, LocalId),
+    pub pat_bound: OrderedMap(NameId, LocalId),
+    pub capture_locals: OrderedSet(LocalId),
+    pub topics: List(TopicCtx),
+    pub topic_depth: OrderedMap(LocalId, u32),
+    pub type_expr_locals: OrderedMap(LocalId, NodeId),
+    pub narrowed: List((TypeId, TypeId)),
+    pub repeat_elems: OrderedSet(LocalId),
+
+    // port-partial: sema.BodyChecker.__init__ (8h in progress: `features` from the target, scope from 8g)
+    pub fn init(alloc: Allocator, sym: SymId, hfn: NodeId, owner: TypeId, next_id: u32) BodyChecker {
+        let none_span = Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE }
+        BodyChecker {
+            v: BodyVars {
+                sym: sym,
+                hfn: hfn,
+                owner: owner,
+                scope: ids.NONE,
+                ct_all: false,
+                ct_floor: ids.NONE,
+                ct_loop_base: 0,
+                ct_topic_base: 0,
+                ct_param_span: none_span,
+                ct_param_label: Text { start: 0, len: 0 },
+                ct_param_in_ct: false,
+                ct_select: 0,
+                ct_select_outer: ids.NONE,
+                unsafe_depth: 0,
+                union_write_target: ids.NONE,
+                mask_cond_reported: false,
+                dead_foreign: 0,
+                defer_depth: 0,
+                defer_loop_base: 0,
+                errdefer_kw: none_span,
+                errdefer_loop_base: 0,
+                while_cond_base: -1,
+                coalesce_rhs: ids.NONE,
+                pat_reuse_on: false,
+                pat_readonly: ids.NONE,
+                closure_struct: ids.NONE,
+                closure_topic: ids.NONE,
+                pending_call: ids.NONE,
+                precheck: false,
+                ct_stopped: false,
+                ct_unknown: 0,
+                unavailable_linear: false,
+                defn_check: false,
+                defn_partial: false,
+                record_key: ids.NONE,
+                lookup_key: ids.NONE,
+                count_receiver: false,
+                late_ct: false,
+                has_raw_param: false,
+                raw_param_name: Text { start: 0, len: 0 },
+                raw_param_text: Text { start: 0, len: 0 },
+                unrolled: 0,
+                next_id: next_id,
+            },
+            features: OrderedSet(NameId).init(alloc),
+            foreign_false: List(NodeId).init(alloc),
+            loops: List(LoopCtx).init(alloc),
+            defer_kws: List(Span).init(alloc),
+            block_defers: List(Span).init(alloc),
+            pat_reuse: OrderedMap(NameId, LocalId).init(alloc),
+            pat_bound: OrderedMap(NameId, LocalId).init(alloc),
+            capture_locals: OrderedSet(LocalId).init(alloc),
+            topics: List(TopicCtx).init(alloc),
+            topic_depth: OrderedMap(LocalId, u32).init(alloc),
+            type_expr_locals: OrderedMap(LocalId, NodeId).init(alloc),
+            narrowed: List((TypeId, TypeId)).init(alloc),
+            repeat_elems: OrderedSet(LocalId).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let BodyChecker {
+            v: _,
+            features,
+            foreign_false,
+            loops,
+            defer_kws,
+            block_defers,
+            pat_reuse,
+            pat_bound,
+            capture_locals,
+            topics,
+            topic_depth,
+            type_expr_locals,
+            narrowed,
+            repeat_elems,
+        } = self
+        features.deinit()
+        foreign_false.deinit()
+        loops.deinit()
+        defer_kws.deinit()
+        block_defers.deinit()
+        pat_reuse.deinit()
+        pat_bound.deinit()
+        capture_locals.deinit()
+        topics.deinit()
+        topic_depth.deinit()
+        type_expr_locals.deinit()
+        narrowed.deinit()
+        repeat_elems.deinit()
+    }
+
+    // Accessors (D-700).
+    pub fn v(self: &mut Self) &mut BodyVars { &mut self.v }
+    pub fn features(self: &mut Self) &mut OrderedSet(NameId) { &mut self.features }
+    pub fn foreign_false(self: &mut Self) &mut List(NodeId) { &mut self.foreign_false }
+    pub fn loops(self: &mut Self) &mut List(LoopCtx) { &mut self.loops }
+    pub fn defer_kws(self: &mut Self) &mut List(Span) { &mut self.defer_kws }
+    pub fn block_defers(self: &mut Self) &mut List(Span) { &mut self.block_defers }
+    pub fn pat_reuse(self: &mut Self) &mut OrderedMap(NameId, LocalId) { &mut self.pat_reuse }
+    pub fn pat_bound(self: &mut Self) &mut OrderedMap(NameId, LocalId) { &mut self.pat_bound }
+    pub fn capture_locals(self: &mut Self) &mut OrderedSet(LocalId) { &mut self.capture_locals }
+    pub fn topics(self: &mut Self) &mut List(TopicCtx) { &mut self.topics }
+    pub fn topic_depth(self: &mut Self) &mut OrderedMap(LocalId, u32) { &mut self.topic_depth }
+    pub fn type_expr_locals(self: &mut Self) &mut OrderedMap(LocalId, NodeId) { &mut self.type_expr_locals }
+    pub fn narrowed(self: &mut Self) &mut List((TypeId, TypeId)) { &mut self.narrowed }
+    pub fn repeat_elems(self: &mut Self) &mut OrderedSet(LocalId) { &mut self.repeat_elems }
+}
+
+// port-partial: sema.BodyChecker.new_local (8h in progress: the HIR local record lands with 8g)
+/// A new local id, in call order.
+pub fn new_local(bc: &mut BodyChecker) LocalId {
+    let id = bc.v.next_id
+    bc.v().next_id = bc.v.next_id +% 1
+    id
+}
