@@ -1,0 +1,456 @@
+// testrun: `charmc test` (charmi0/testrun.py; spec 7.5, 8.4; D-215, D-216):
+// choosing what to test, running each test in its own process and the
+// report.  Phase 8x.  The verdict pipe on fd 3 and the captured output use
+// a `/bin/sh` wrapper writing to files until std.process gets extra child
+// fds (TEMP(8x), phase8x checklist item 5).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import std.collections.List
+import std.heap
+import std.io.IoError
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.process.Waited
+import std.testing
+import std.time.Duration
+
+// port-partial: testrun.Target (manifest and files: with 8f's packages)
+/// One test executable to build.
+pub const TargetScope = enum { File, Package, Std }
+
+// port-partial: testrun.TestResult (8x in progress)
+/// What running one test gave: `verdict` and the output, in `text` of
+/// the caller (`[v_from, v_to)`, `[o_from, o_to)`, `[e_from, e_to)`).
+pub const TestResult = struct {
+    pub passed: bool,
+    pub v_from: usize,
+    pub v_to: usize,
+    pub o_from: usize,
+    pub o_to: usize,
+    pub e_from: usize,
+    pub e_to: usize,
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn add_dec(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    loop {
+        if k == 0 { break }
+        k -= 1
+        buf[k] = 48 + (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let s: []u8 = &buf
+    add(out, s.slice(k, 20) ?? "")
+}
+
+// port-partial: testrun.exit_status (8x in progress)
+/// As the CLI's: 2 for an internal error (I001), 1 for other errors.
+pub fn exit_status(ds: &Diagnostics) u8 { ds.exit_status() }
+
+// port-partial: testrun.file_stem (8x in progress)
+/// `os.path.splitext(os.path.basename(path))[0]`, `a.out` when empty.
+pub fn file_stem(path: []u8) []u8 {
+    let b = driver.basename(path)
+    var k = b.len
+    while k > 0 and *(b.get(k - 1) ?? &0) != 46 { k -= 1 }
+    var lead: usize = 0
+    while lead < b.len and *(b.get(lead) ?? &0) == 46 { lead += 1 }
+    let stem = if k > lead { b.slice(0, k - 1) ?? b } else { b }
+    if stem.len == 0 { "a.out" } else { stem }
+}
+
+// port-partial: testrun.selected (8x in progress)
+/// `--filter` / `--exact` (D-216): any filter selects; a filter is
+/// contained in `module: name` (`--exact`: equal to the name or to it).
+pub fn selected(module: []u8, name: []u8, filters: [][]u8, exact: bool) Abort!bool {
+    if filters.len == 0 { return Ok(true) }
+    var q = List(u8).init(heap.page())
+    errdefer q.deinit()
+    add(&mut q, module)?
+    add(&mut q, ": ")?
+    add(&mut q, name)?
+    var hit = false
+    for f in filters {
+        if exact {
+            if mem.eql(u8, f, name) or mem.eql(u8, f, q.as_slice()) { hit = true }
+        } else if driver.contains(q.as_slice(), f) {
+            hit = true
+        }
+    }
+    q.deinit()
+    Ok(hit)
+}
+
+// port-partial: testrun.text_of (8x in progress)
+/// The bytes as text (U+FFFD for invalid UTF-8: TEMP(8x) copies them as
+/// they are), ending in a newline.
+pub fn text_of(data: []u8, out: &mut List(u8)) Abort!void {
+    add(out, data)?
+    if not mem.ends_with(u8, data, "\n") { add(out, "\n")? }
+    Ok({})
+}
+
+// port-partial: testrun.write_summary (8x in progress)
+pub fn write_summary(
+    out: &mut List(u8),
+    any_run: bool,
+    passed: u64,
+    failed: u64,
+    filtered: u64,
+) Abort!void {
+    if any_run { add(out, "\n")? }
+    add(out, "test result: ")?
+    add(out, if failed > 0 { "FAILED" } else { "ok" })?
+    add(out, ". ")?
+    add_dec(out, passed)?
+    add(out, " passed; ")?
+    add_dec(out, failed)?
+    add(out, " failed; ")?
+    add_dec(out, filtered)?
+    add(out, " filtered out\n")
+}
+
+// port-partial: testrun.write_failures (8x in progress)
+/// One failure: its description, then the output it captured (`text`
+/// holds the slices `r` names).
+pub fn write_failure(out: &mut List(u8), label: []u8, r: &TestResult, text: []u8) Abort!void {
+    add(out, "\n---- ")?
+    add(out, label)?
+    add(out, " ----\n")?
+    add(out, text.slice(r.v_from, r.v_to) ?? "")?
+    add(out, "\n")?
+    if r.o_to > r.o_from {
+        add(out, "---- ")?
+        add(out, label)?
+        add(out, " stdout ----\n")?
+        text_of(text.slice(r.o_from, r.o_to) ?? "", out)?
+    }
+    if r.e_to > r.e_from {
+        add(out, "---- ")?
+        add(out, label)?
+        add(out, " stderr ----\n")?
+        text_of(text.slice(r.e_from, r.e_to) ?? "", out)?
+    }
+    Ok({})
+}
+
+// from: testrun.SIGNAL_NAMES (signal.Signals on Linux)
+const SIGNAL_NAMES: [32][]u8 = [
+    "",
+    "SIGHUP",
+    "SIGINT",
+    "SIGQUIT",
+    "SIGILL",
+    "SIGTRAP",
+    "SIGABRT",
+    "SIGBUS",
+    "SIGFPE",
+    "SIGKILL",
+    "SIGUSR1",
+    "SIGSEGV",
+    "SIGUSR2",
+    "SIGPIPE",
+    "SIGALRM",
+    "SIGTERM",
+    "SIGSTKFLT",
+    "SIGCHLD",
+    "SIGCONT",
+    "SIGSTOP",
+    "SIGTSTP",
+    "SIGTTIN",
+    "SIGTTOU",
+    "SIGURG",
+    "SIGXCPU",
+    "SIGXFSZ",
+    "SIGVTALRM",
+    "SIGPROF",
+    "SIGWINCH",
+    "SIGIO",
+    "SIGPWR",
+    "SIGSYS",
+]
+
+// port-partial: testrun.signal_name (8x in progress)
+/// `signal.Signals(n).name` on Linux, else `unknown signal`.
+pub fn signal_name(n: i64) []u8 {
+    if n == 34 { return "SIGRTMIN" }
+    if n == 64 { return "SIGRTMAX" }
+    if n >= 1 and n < 32 {
+        let s: [][]u8 = &SIGNAL_NAMES
+        let i = usize.try_from(n) ?? 0
+        return *(s.get(i) ?? return "unknown signal")
+    }
+    "unknown signal"
+}
+
+fn all_digits(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s { if c < 48 or c > 57 { return false } }
+    true
+}
+
+// port-partial: testrun.verdict_of (8x in progress)
+/// The verdict text of one test process (D-215) appended to `text`; true
+/// if it passed (exit 0 after an `ok` record).  `status` is negative for
+/// a signal.
+pub fn verdict_of(status: i64, record: []u8, text: &mut List(u8)) Abort!bool {
+    var rec = record
+    if mem.ends_with(u8, rec, "\n") { rec = rec.slice(0, rec.len -% 1) ?? rec }
+    if status < 0 {
+        add(text, "killed by signal ")?
+        add_dec(text, (0 -% status).truncate(u64))?
+        add(text, " (")?
+        add(text, signal_name(0 -% status))?
+        add(text, ")")?
+        return Ok(false)
+    }
+    let st = status.truncate(u64)
+    if mem.eql(u8, rec, "ok") {
+        if status == 0 {
+            add(text, "ok")?
+            return Ok(true)
+        }
+        add(text, "reported ok but exited with status ")?
+        add_dec(text, st)?
+        return Ok(false)
+    }
+    if mem.starts_with(u8, rec, "fail ") {
+        add(text, rec.slice(5, rec.len) ?? "")?
+        return Ok(false)
+    }
+    if mem.starts_with(u8, rec, "error ") {
+        add(text, rec)?
+        return Ok(false)
+    }
+    if mem.starts_with(u8, rec, "leak ") {
+        let rest = rec.slice(5, rec.len) ?? ""
+        match mem.index_of(u8, rest, 32) {
+            Some(sp) => {
+                let a = rest.slice(0, sp) ?? ""
+                let b = rest.slice(sp +% 1, rest.len) ?? ""
+                if all_digits(a) and all_digits(b) {
+                    add(text, "leaked ")?
+                    add(text, a)?
+                    add(text, " allocations (")?
+                    add(text, b)?
+                    add(text, " bytes)")?
+                    return Ok(false)
+                }
+            },
+            None => {},
+        }
+    }
+    if rec.len == 0 {
+        add(text, "exited with status ")?
+        add_dec(text, st)?
+        add(text, " before reporting a verdict")?
+        return Ok(false)
+    }
+    add(text, "unreadable verdict ")?
+    var m = List(u8).init(heap.page())
+    errdefer m.deinit()
+    py_str_repr(rec, &mut m)?
+    add(text, m.as_slice())?
+    m.deinit()
+    add(text, " (exit status ")?
+    add_dec(text, st)?
+    add(text, ")")?
+    Ok(false)
+}
+
+// Python's `repr(str)` for ASCII-ish text (TEMP(8x): 8c's pyrepr later).
+fn py_str_repr(s: []u8, out: &mut List(u8)) Abort!void {
+    let q: []u8 = if mem.index_of(u8, s, 39).is_some() and mem.index_of(u8, s, 34).is_none() {
+        "\""
+    } else {
+        "'"
+    }
+    add(out, q)?
+    for c in s {
+        if c == 92 {
+            add(out, "\\\\")?
+        } else if c == 10 {
+            add(out, "\\n")?
+        } else if c == 9 {
+            add(out, "\\t")?
+        } else if c == 13 {
+            add(out, "\\r")?
+        } else if c == 39 and mem.eql(u8, q, "'") {
+            add(out, "\\'")?
+        } else {
+            oom(out.push(c))?
+        }
+    }
+    add(out, q)
+}
+
+// from: testrun.VERDICT_FD
+/// The verdict pipe's descriptor in the test's process.
+pub const VERDICT_FD: i32 = 3
+
+const SH_WORDS: [3][]u8 = [
+    "/bin/sh",
+    "-c",
+    "exec \"$0\" \"$1\" 3>\"$2\" >\"$3\" 2>\"$4\" </dev/null",
+]
+
+// port-partial: testrun.run_one (TEMP(8x): /bin/sh wrapper with files for fd 3, stdout, stderr)
+/// Runs test `index` of `exe` in its own process (stdin empty, output
+/// captured, the verdict on fd 3), killed after `timeout` s (0: none).
+/// The verdict and output are appended to `text`.
+pub fn run_one(
+    env: &Env,
+    exe: []u8,
+    index: u64,
+    timeout: u32,
+    tmp: []u8,
+    text: &mut List(u8),
+) Abort!TestResult {
+    var words = List(u8).init(heap.page())
+    errdefer words.deinit()
+    var paths = List(u8).init(heap.page())
+    errdefer paths.deinit()
+    // Three files in `tmp`: v, o, e.
+    for n in &["/v", "/o", "/e"] {
+        add(&mut paths, tmp)?
+        add(&mut paths, n)?
+        oom(paths.push(0))?
+    }
+    var ps = List([]u8).init(heap.page())
+    errdefer ps.deinit()
+    driver.split_words(paths.as_slice(), &mut ps)?
+    let pv = *(ps.get(0) ?? return Err(Abort.Internal))
+    let po = *(ps.get(1) ?? return Err(Abort.Internal))
+    let pe = *(ps.get(2) ?? return Err(Abort.Internal))
+    for w in &SH_WORDS {
+        add(&mut words, w)?
+        oom(words.push(0))?
+    }
+    add(&mut words, exe)?
+    oom(words.push(0))?
+    add_dec(&mut words, index)?
+    oom(words.push(0))?
+    for p in &[pv, po, pe] {
+        add(&mut words, p)?
+        oom(words.push(0))?
+    }
+    var argv = List([]u8).init(heap.page())
+    errdefer argv.deinit()
+    driver.split_words(words.as_slice(), &mut argv)?
+    let c = Command.new(argv.as_slice())
+    var status: i64 = 0
+    var timed_out = false
+    var started = true
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(child) => {
+            let (st, to) = wait_limited(env, child, timeout)
+            status = st
+            timed_out = to
+        },
+        Err(_) => { started = false },
+    }
+    argv.deinit()
+    words.deinit()
+    var r = TestResult { passed: false, v_from: 0, v_to: 0, o_from: 0, o_to: 0, e_from: 0, e_to: 0 }
+    if not started {
+        r.v_from = text.len()
+        add(text, "cannot run the test executable")?
+        r.v_to = text.len()
+    } else {
+        r.o_from = text.len()
+        _ = env.fs().read_into(po, text)
+        r.o_to = text.len()
+        r.e_from = text.len()
+        _ = env.fs().read_into(pe, text)
+        r.e_to = text.len()
+        var rec = List(u8).init(heap.page())
+        errdefer rec.deinit()
+        _ = env.fs().read_into(pv, &mut rec)
+        r.v_from = text.len()
+        if timed_out {
+            add(text, "timed out: still running after ")?
+            add_dec(text, timeout as u64)?
+            add(text, " s (`--timeout SECS`)")?
+        } else {
+            r.passed = verdict_of(status, rec.as_slice(), text)?
+        }
+        r.v_to = text.len()
+        rec.deinit()
+    }
+    for p in &[pv, po, pe] { _ = env.fs().remove_file(p) }
+    ps.deinit()
+    paths.deinit()
+    Ok(r)
+}
+
+// Waits for `child`, killing it after `timeout` s (0: no limit): its
+// status (negative for a signal) and whether it timed out.
+fn wait_limited(env: &Env, child: process.Child, timeout: u32) (i64, bool) {
+    if timeout == 0 {
+        return (status_code(child.wait()), false)
+    }
+    let start = env.clock().now()
+    let limit = Duration.from_secs(timeout as u64)
+    var ch = child
+    loop {
+        match ch.try_wait() {
+            Ok(Waited.Exited(st)) => return (status_code(Ok(st)), false),
+            Ok(Waited.Running(c)) => { ch = c },
+            Err(_) => return (1, false),
+        }
+        let late = match env.clock().now().since(start) {
+            Some(d) => d.as_nanos() >= limit.as_nanos(),
+            None => false,
+        }
+        if late {
+            _ = ch.kill()
+            return (status_code(ch.wait()), true)
+        }
+        env.clock().sleep(Duration.from_millis(5))
+    }
+}
+
+fn status_code(s: IoError!ExitStatus) i64 {
+    match s {
+        Ok(ExitStatus.Exited(c)) => c as i64,
+        Ok(ExitStatus.Signaled(n)) => 0 - (n as i64),
+        Err(_) => 1,
+    }
+}
+
+test "verdicts" {
+    var t = List(u8).init(heap.page())
+    errdefer t.deinit()
+    testing.expect(verdict_of(0, "ok\n", &mut t)?)?
+    t.clear()
+    testing.expect(not verdict_of(-6, "", &mut t)?)?
+    testing.expect(mem.eql(u8, t.as_slice(), "killed by signal 6 (SIGABRT)"))?
+    t.clear()
+    _ = verdict_of(0, "leak 2 48", &mut t)?
+    testing.expect(mem.eql(u8, t.as_slice(), "leaked 2 allocations (48 bytes)"))?
+    t.clear()
+    _ = verdict_of(3, "", &mut t)?
+    testing.expect(mem.eql(u8, t.as_slice(), "exited with status 3 before reporting a verdict"))?
+    t.clear()
+    _ = verdict_of(1, "zz", &mut t)?
+    let ok = mem.eql(u8, t.as_slice(), "unreadable verdict 'zz' (exit status 1)")
+    t.deinit()
+    testing.expect(ok)?
+    testing.expect(mem.eql(u8, signal_name(29), "SIGIO"))?
+    testing.expect(mem.eql(u8, signal_name(40), "unknown signal"))?
+}
