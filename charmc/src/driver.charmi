@@ -22,6 +22,7 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Span
 import diagnostics.Text
+import embed
 import hir
 import ids.ModId
 import inputs
@@ -129,11 +130,122 @@ pub fn compile_file(
     var res = Result.init(ds.alloc())
     errdefer res.deinit()
     res.file = file
-    let ok = compile_file_stages(env, path, opts, &mut res, ds)
+    var ok = compile_file_stages(env, path, opts, &mut res, ds)
+    match ok {
+        Ok(true) => if not write_depfile(env, path, &res, opts, ds)? { ok = Ok(false) },
+        _ => {},
+    }
     let d = diagnostics.add(dump_out, res.dump.as_slice())
     res.deinit()
     d?
     ok
+}
+
+// port-partial: driver.build_inputs (no build cache's dep_files)
+/// Every file the compile read: each module of the program, the
+/// package's `charmi.toml` (and `charmi.lock`), each dependency's manifest
+/// and every file `@embed_file` embedded (depfile_text sorts and dedups).
+pub fn build_inputs(
+    env: &Env,
+    path: []u8,
+    res: &Result,
+    ds: &mut Diagnostics,
+    out: &mut List(Text),
+) Abort!void {
+    if res.resolved {
+        for ms in res.scope.mods.as_slice() { oom(out.push(ms.path))? }
+    } else {
+        let t = ds.text(path)?
+        oom(out.push(t))?
+    }
+    match &res.search {
+        Some(sp) => {
+            match sp.the_manifest() {
+                Some(m) => {
+                    oom(out.push(m.path))?
+                    var lock = List(u8).init(ds.alloc())
+                    errdefer lock.deinit()
+                    oom(lock.extend_from_slice(ds.get_text(m.dir)))?
+                    oom(lock.extend_from_slice("/charmi.lock"))?
+                    if is_file(env, lock.as_slice()) {
+                        let t = ds.text(lock.as_slice())?
+                        oom(out.push(t))?
+                    }
+                    lock.deinit()
+                },
+                None => {},
+            }
+            for pkg in sp.packages.as_slice() {
+                match pkg.manifest {
+                    Some(i) => match sp.manifests.get(i as usize) {
+                        Some(m) => oom(out.push(m.path))?,
+                        None => {},
+                    },
+                    None => {},
+                }
+            }
+        },
+        None => {},
+    }
+    match &res.sema {
+        Some(p) => for e in p.hir.embedded.as_slice() { oom(out.push(e.path))? },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: driver.write_depfile (8x in progress)
+/// Writes `--emit-deps PATH` (atomically) once the compile succeeded; D002
+/// when it cannot be written (D-166).
+pub fn write_depfile(
+    env: &Env,
+    path: []u8,
+    res: &Result,
+    opts: &Options,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let dp = opts.emit_deps_path ?? return Ok(true)
+    if not res.ok { return Ok(true) }
+    let target = opts.output ?? path
+    var deps = List(Text).init(ds.alloc())
+    errdefer deps.deinit()
+    build_inputs(env, path, res, ds, &mut deps)?
+    var text = List(u8).init(ds.alloc())
+    errdefer text.deinit()
+    let fine = embed.depfile_text(ds, target, deps.as_slice(), &mut text)?
+    deps.deinit()
+    var why = List(u8).init(ds.alloc())
+    errdefer why.deinit()
+    if fine {
+        match embed.write_atomic(env, dp, text.as_slice()) {
+            Ok(_) => {
+                text.deinit()
+                why.deinit()
+                return Ok(true)
+            },
+            Err(e) => {
+                let m = ds.mark()
+                push_io_error(ds, e)?
+                oom(why.extend_from_slice(ds.get_text(ds.since(m))))?
+            },
+        }
+    } else {
+        oom(why.extend_from_slice(text.as_slice()))?
+    }
+    text.deinit()
+    var shown = List(u8).init(ds.alloc())
+    errdefer shown.deinit()
+    embed.show(&mut shown, dp)?
+    let m = ds.mark()
+    ds.push("cannot write the dependency file `")?
+    ds.push(shown.as_slice())?
+    ds.push("`: ")?
+    ds.push(why.as_slice())?
+    let msg = ds.since(m)
+    shown.deinit()
+    why.deinit()
+    let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    Ok(false)
 }
 
 // port-partial: driver.modules_dump (8g; test-mode extra / implicit: 8x)

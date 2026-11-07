@@ -1,0 +1,4453 @@
+// deps: packages (phase 8x port of charmi0/deps.py; spec 7.3, 7.6;
+// decisions D-424..D-429): path and git dependencies, `charmi.lock` and the
+// package cache.  See charmi0/deps.py's docstring.
+//
+// charmc keeps the packages in `SearchPath.packages` (indices `u32`); a
+// `Graph` lists the dependency indices.  Every text is a `Text` of the
+// diagnostics pool.  A failed git operation returns `Git.Fail` (charmi0's
+// GitError), `Git.Cache` (CacheError) or `Git.Refused` (TreeRefused) with
+// its message in a `why` buffer.
+//
+// Divergences (D-1043): no `flock` on the mirror (TEMP(8x): std has no
+// flock); `make_tree` reads each blob with `git cat-file blob` instead of
+// one `--batch` process; no timeout on git; the per-process `hashed_dirs`
+// memo is not kept (every check rehashes); `inputs.taint` and the input
+// log are not ported (charmc has no build cache, D-625).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import inputs
+import project
+import project.DepSpec
+import project.Manifest
+import project.PackageInfo
+import project.PackageKind
+import project.RefKind
+import project.SearchPath
+import project.SourceRoot
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.testing
+import support.pyfmt
+import support.sort
+import toml
+
+// from: deps.LOCK_NAME
+pub const LOCK_NAME: []u8 = "charmi.lock"
+// from: deps.LOCK_VERSION
+pub const LOCK_VERSION: i128 = 1
+// from: deps.MARKER_NAME
+pub const MARKER_NAME: []u8 = ".charmi-pkg"
+// from: deps.MAX_NAME_BYTES
+const MAX_NAME_BYTES: usize = 255
+// from: deps.MAX_PATH_BYTES
+const MAX_PATH_BYTES: usize = 1024
+
+extern "c" {
+    @stack_hint(4096)
+    fn chmod(path: *u8, mode: u32) i32
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn sub(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    if mem.starts_with(u8, b, "/") or a.len == 0 { return put(out, b) }
+    put(out, a)?
+    if not mem.ends_with(u8, a, "/") { put(out, "/")? }
+    put(out, b)
+}
+
+fn dirname(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and byte(p, k -% 1) != 47 { k = k -% 1 }
+    var e = k
+    while e > 1 and byte(p, e -% 1) == 47 { e = e -% 1 }
+    sub(p, 0, e)
+}
+
+fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and byte(p, k -% 1) != 47 { k = k -% 1 }
+    sub(p, k, p.len)
+}
+
+fn chmod_path(path: []u8, mode: u32) bool {
+    var c: [4097]u8 = [0u8] ** 4097
+    if path.len > 4096 { return false }
+    var i: usize = 0
+    while i < path.len and i < 4096 {
+        c[i] = byte(path, i)
+        i = i +% 1
+    }
+    let v: []u8 = &c
+    // SAFETY: `c` is NUL-terminated.
+    unsafe { chmod(v.ptr, mode) } == 0
+}
+
+fn is_file(env: &Env, p: []u8) bool { inputs.isfile(env, p) }
+
+fn is_dir(env: &Env, p: []u8) bool { inputs.isdir(env, p) }
+
+fn realpath_into(p: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if not inputs.realpath(if p.len == 0 { "." } else { p }, out) {
+        out.clear()
+        put(out, p)?
+    }
+    Ok({})
+}
+
+fn real_of(ds: &mut Diagnostics, t: Text) Abort!Text {
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    put(&mut b, ds.get_text(t))?
+    let r = real_text(ds, b.as_slice())
+    b.deinit()
+    r
+}
+
+fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
+    var o = List(u8).init(ds.alloc())
+    errdefer o.deinit()
+    realpath_into(p, &mut o)?
+    let t = ds.text(o.as_slice())
+    o.deinit()
+    t
+}
+
+/// What a git operation gave.
+pub const Git = enum { Ok, Fail, Cache, Refused }
+
+fn is_ok(g: Git) bool { match g { Git.Ok => true, _ => false } }
+
+const NO_NOTES: [0]Text = []
+const NO_LABELS: [0]diagnostics.Label = []
+
+fn wget(xs: &List([]u8), i: usize) []u8 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+// -- cache location and git -----------------------------------------------------
+
+// port-partial: deps.package_cache_dir (8x in progress)
+/// `--package-cache DIR`, else `$XDG_CACHE_HOME/charmi0/pkg`.
+pub fn package_cache_dir(env: &Env, explicit: []u8, out: &mut List(u8)) Abort!void {
+    if explicit.len != 0 {
+        if not mem.starts_with(u8, explicit, "/") {
+            var cwd = List(u8).init(heap.page())
+            errdefer cwd.deinit()
+            let _ = inputs.realpath(".", &mut cwd)
+            var j = List(u8).init(heap.page())
+            errdefer j.deinit()
+            join(&mut j, cwd.as_slice(), explicit)?
+            project.normpath(j.as_slice(), out)?
+            j.deinit()
+            cwd.deinit()
+            return Ok({})
+        }
+        return project.normpath(explicit, out)
+    }
+    let base = env.vars().get("XDG_CACHE_HOME") ?? ""
+    if base.len == 0 or not mem.starts_with(u8, base, "/") {
+        join(out, env.vars().get("HOME") ?? "~", ".cache")?
+    } else {
+        put(out, base)?
+    }
+    put(out, "/charmi0/pkg")
+}
+
+// port-partial: deps.GitError (8x in progress)
+// (Git.Fail with the message in `why`.)
+
+// port-partial: deps.TreeRefused (8x in progress)
+// (Git.Refused.)
+
+// port-partial: deps.CacheError (8x in progress)
+// (Git.Cache.)
+
+// port-partial: deps.git_env (8x in progress)
+/// The environment git runs in, as `KEY=VALUE\0` words.
+pub fn git_env(env: &Env, out: &mut List(u8)) Abort!void {
+    var vs = env.vars()
+    loop {
+        let (k, v) = vs.next() ?? break
+        if mem.starts_with(u8, k, "GIT_") { continue }
+        put(out, k)?
+        put(out, "=")?
+        put(out, v)?
+        put(out, "\x00")?
+    }
+    put(out, "GIT_CONFIG_NOSYSTEM=1\x00GIT_CONFIG_GLOBAL=/dev/null\x00GIT_TERMINAL_PROMPT=0\x00")?
+    put(out, "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh\x00LC_ALL=C\x00")
+}
+
+fn words(buf: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < buf.len {
+        var j = i
+        while j < buf.len and byte(buf, j) != 0 { j = j +% 1 }
+        oom(out.push(sub(buf, i, j)))?
+        i = j +% 1
+    }
+    Ok({})
+}
+
+fn drain_out(r: &mut process.ChildStdout, out: &mut List(u8)) {
+    var buf: [8192]u8 = [0u8] ** 8192
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
+    var buf: [8192]u8 = [0u8] ** 8192
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+// port-partial: deps.run_git (8x in progress)
+/// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
+/// into `out`, or Git.Fail with the command's error text in `why`.
+pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
+    var cmdb = List(u8).init(heap.page())
+    errdefer cmdb.deinit()
+    put(&mut cmdb, "git\x00-c\x00gc.auto=0\x00-c\x00core.autocrlf=false\x00")?
+    put(&mut cmdb, args)?
+    var envb = List(u8).init(heap.page())
+    errdefer envb.deinit()
+    git_env(env, &mut envb)?
+    var argv = List([]u8).init(heap.page())
+    errdefer argv.deinit()
+    words(cmdb.as_slice(), &mut argv)?
+    var envv = List([]u8).init(heap.page())
+    errdefer envv.deinit()
+    words(envb.as_slice(), &mut envv)?
+    var c = Command.new(argv.as_slice())
+    c.env = Some(envv.as_slice())
+    if cwd.len != 0 { c.cwd = Some(cwd) }
+    c.stdin = Stdio.Null
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    var err = List(u8).init(heap.page())
+    errdefer err.deinit()
+    let first = sub(args, 0, mem.index_of(u8, args, 0) ?? args.len)
+    var result = Git.Ok
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(ch) => {
+            var child = ch
+            match child.take_stdout() {
+                Some(o) => {
+                    var so = o
+                    drain_out(&mut so, out)
+                    let _ = so.close()
+                },
+                None => {},
+            }
+            match child.take_stderr() {
+                Some(e) => {
+                    var se = e
+                    drain_err(&mut se, &mut err)
+                    let _ = se.close()
+                },
+                None => {},
+            }
+            let good = match child.wait() {
+                Ok(ExitStatus.Exited(n)) => n == 0,
+                _ => false,
+            }
+            if not good {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` failed: ")?
+                // The last six non-empty lines, stripped, joined with " / ".
+                let text = err.as_slice()
+                var lines = List([]u8).init(heap.page())
+                errdefer lines.deinit()
+                var i: usize = 0
+                while i <= text.len {
+                    var j = i
+                    while j < text.len and byte(text, j) != 10 { j = j +% 1 }
+                    oom(lines.push(sub(text, i, j)))?
+                    i = j +% 1
+                }
+                // `.strip()` of the whole text drops leading/trailing blank lines.
+                var lo: usize = 0
+                var hi = lines.len()
+                while lo < hi and strip(wget(&lines, lo)).len == 0 { lo = lo +% 1 }
+                while hi > lo and strip(wget(&lines, hi -% 1)).len == 0 { hi = hi -% 1 }
+                if hi -% lo > 6 { lo = hi -% 6 }
+                var firstw = true
+                var k = lo
+                while k < hi {
+                    let l = strip(wget(&lines, k))
+                    k = k +% 1
+                    if l.len == 0 { continue }
+                    if not firstw { put(why, " / ")? }
+                    firstw = false
+                    put(why, l)?
+                }
+                lines.deinit()
+                result = Git.Fail
+            }
+        },
+        Err(_) => {
+            put(why, "`git` was not found on PATH")?
+            result = Git.Fail
+        },
+    }
+    err.deinit()
+    envv.deinit()
+    argv.deinit()
+    envb.deinit()
+    cmdb.deinit()
+    Ok(result)
+}
+
+fn strip(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and is_space(byte(s, a)) { a = a +% 1 }
+    while b > a and is_space(byte(s, b -% 1)) { b = b -% 1 }
+    sub(s, a, b)
+}
+
+fn is_space(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+// port-partial: deps.url_id (8x in progress)
+pub fn url_id(url: []u8, out: &mut List(u8)) Abort!void { oom(pyfmt.sha256_hex(out, url, 16)) }
+
+// port-partial: deps.mirror_path (8x in progress)
+pub fn mirror_path(cache: []u8, url: []u8, out: &mut List(u8)) Abort!void {
+    join(out, cache, "git/db/")?
+    url_id(url, out)?
+    put(out, ".git")
+}
+
+// port-partial: deps.src_path (8x in progress)
+pub fn src_path(cache: []u8, name: []u8, commit: []u8, out: &mut List(u8)) Abort!void {
+    join(out, cache, "git/src/")?
+    put(out, name)?
+    put(out, "-")?
+    put(out, sub(commit, 0, if commit.len < 12 { commit.len } else { 12 }))
+}
+
+// port-partial: deps.MirrorLock (8x in progress)
+// port-partial: deps.MirrorLock.__init__ (8x in progress)
+// port-partial: deps.MirrorLock.__enter__ (8x in progress)
+// port-partial: deps.MirrorLock.__exit__ (8x in progress)
+// TEMP(8x): no flock (D-1043); `update_mirror` only creates the directory.
+
+fn makedirs(env: &Env, p: []u8) bool {
+    if p.len == 0 or is_dir(env, p) { return true }
+    var i: usize = 1
+    while i <= p.len {
+        if i == p.len or byte(p, i) == 47 {
+            let d = sub(p, 0, i)
+            if not is_dir(env, d) { let _ = env.fs().create_dir(d) }
+        }
+        i = i +% 1
+    }
+    is_dir(env, p)
+}
+
+// port-partial: deps.update_mirror (8x in progress)
+/// Creates (if needed) and fetches the bare mirror of `url` into `mirror`.
+pub fn update_mirror(
+    env: &Env,
+    cache: []u8,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(cache, url, mirror)?
+    if not makedirs(env, dirname(mirror.as_slice())) {
+        put(why, "cannot create the package cache `")?
+        put(why, cache)?
+        put(why, "`: Permission denied")?
+        return Ok(Git.Cache)
+    }
+    var head = List(u8).init(heap.page())
+    errdefer head.deinit()
+    join(&mut head, mirror.as_slice(), "HEAD")?
+    var created = false
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    var args = List(u8).init(heap.page())
+    errdefer args.deinit()
+    var g = Git.Ok
+    if not is_file(env, head.as_slice()) {
+        created = true
+        put(&mut args, "init\x00--bare\x00--quiet\x00")?
+        put(&mut args, mirror.as_slice())?
+        put(&mut args, "\x00")?
+        g = run_git(env, args.as_slice(), "", &mut out, why)?
+    }
+    if is_ok(g) {
+        args.clear()
+        put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
+        put(&mut args, url)?
+        put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
+        g = run_git(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
+        if not is_ok(g) and created { remove_tree(env, mirror.as_slice())? }
+    }
+    args.deinit()
+    out.deinit()
+    head.deinit()
+    Ok(g)
+}
+
+// port-partial: deps.existing_mirror (8x in progress)
+pub fn existing_mirror(
+    env: &Env,
+    cache: []u8,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(cache, url, mirror)?
+    var head = List(u8).init(heap.page())
+    errdefer head.deinit()
+    join(&mut head, mirror.as_slice(), "HEAD")?
+    let ok = is_file(env, head.as_slice())
+    head.deinit()
+    if not ok {
+        put(why, "`")?
+        put(why, url)?
+        put(why, "` has no mirror in the package cache `")?
+        put(why, cache)?
+        put(why, "`")?
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}
+
+fn git1(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    let g = run_git(env, args, cwd, out, &mut why)?
+    why.deinit()
+    Ok(is_ok(g))
+}
+
+// port-partial: deps.has_commit (8x in progress)
+pub fn has_commit(env: &Env, mirror: []u8, commit: []u8) Abort!bool {
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    var o = List(u8).init(heap.page())
+    errdefer o.deinit()
+    put(&mut a, "cat-file\x00-e\x00")?
+    put(&mut a, commit)?
+    put(&mut a, "^{commit}\x00")?
+    let ok = git1(env, a.as_slice(), mirror, &mut o)?
+    o.deinit()
+    a.deinit()
+    Ok(ok)
+}
+
+fn lower(s: []u8, out: &mut List(u8)) Abort!void {
+    for b in s { oom(out.push(if b >= 65 and b <= 90 { b +% 32 } else { b }))? }
+    Ok({})
+}
+
+// port-partial: deps.commit_with_prefix (8x in progress)
+/// The one commit whose hash starts with `rev` into `commit`, or why.
+pub fn commit_with_prefix(
+    env: &Env,
+    mirror: []u8,
+    rev: []u8,
+    commit: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var prefix = List(u8).init(heap.page())
+    errdefer prefix.deinit()
+    lower(rev, &mut prefix)?
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    put(&mut a, "rev-parse\x00--disambiguate=")?
+    put(&mut a, prefix.as_slice())?
+    put(&mut a, "\x00")?
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    if not git1(env, a.as_slice(), mirror, &mut out)? { out.clear() }
+    var found: u32 = 0
+    var o2 = List(u8).init(heap.page())
+    errdefer o2.deinit()
+    let text = out.as_slice()
+    var i: usize = 0
+    while i <= text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 10 { j = j +% 1 }
+        let cand = strip(sub(text, i, j))
+        i = j +% 1
+        if cand.len != 40 or not mem.starts_with(u8, cand, prefix.as_slice()) { continue }
+        a.clear()
+        put(&mut a, "cat-file\x00-t\x00")?
+        put(&mut a, cand)?
+        put(&mut a, "\x00")?
+        o2.clear()
+        if not git1(env, a.as_slice(), mirror, &mut o2)? { continue }
+        if eq(strip(o2.as_slice()), "commit") {
+            found = found +% 1
+            if found == 1 { put(commit, cand)? }
+        }
+    }
+    o2.deinit()
+    out.deinit()
+    a.deinit()
+    prefix.deinit()
+    if found == 0 {
+        put(why, "the rev `")?
+        put(why, rev)?
+        put(why, "` does not name a commit in the repository")?
+        commit.clear()
+        return Ok(Git.Fail)
+    }
+    if found > 1 {
+        put(why, "the rev `")?
+        put(why, rev)?
+        put(why, "` is ambiguous: ")?
+        oom(pyfmt.fmt_i64(why, found as i64, 10, false, 0, false))?
+        put(why, " commits start with it (write more digits)")?
+        commit.clear()
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}
+
+fn kind_name(k: RefKind) []u8 {
+    match k {
+        RefKind.Rev => "rev",
+        RefKind.Tag => "tag",
+        RefKind.Branch => "branch",
+        RefKind.NoRef => "",
+    }
+}
+
+fn is_rev(k: RefKind) bool { match k { RefKind.Rev => true, _ => false } }
+
+fn no_commit(why: &mut List(u8), kind: RefKind, value: []u8) Abort!Git {
+    put(why, "the ")?
+    put(why, kind_name(kind))?
+    put(why, " `")?
+    put(why, value)?
+    put(why, "` does not name a commit in the repository")?
+    Ok(Git.Fail)
+}
+
+// port-partial: deps.resolve_ref (8x in progress)
+/// The full commit hash of `kind` `value` in `mirror` into `commit`.
+pub fn resolve_ref(
+    env: &Env,
+    mirror: []u8,
+    kind: RefKind,
+    value: []u8,
+    commit: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    commit.clear()
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    var o = List(u8).init(heap.page())
+    errdefer o.deinit()
+    if is_rev(kind) {
+        let g = commit_with_prefix(env, mirror, value, commit, why)?
+        if not is_ok(g) {
+            o.deinit()
+            a.deinit()
+            return Ok(g)
+        }
+    } else {
+        put(&mut a, "rev-parse\x00--verify\x00--quiet\x00")?
+        put(&mut a, match kind { RefKind.Tag => "refs/tags/", _ => "refs/heads/" })?
+        put(&mut a, value)?
+        put(&mut a, "^{commit}\x00")?
+        if not git1(env, a.as_slice(), mirror, &mut o)? {
+            o.deinit()
+            a.deinit()
+            return no_commit(why, kind, value)
+        }
+        put(commit, strip(o.as_slice()))?
+    }
+    if commit.len() != 40 {
+        o.deinit()
+        a.deinit()
+        return no_commit(why, kind, value)
+    }
+    if is_rev(kind) {
+        a.clear()
+        o.clear()
+        put(&mut a, "for-each-ref\x00--count=1\x00--format=%(refname)\x00--contains\x00")?
+        put(&mut a, commit.as_slice())?
+        put(&mut a, "\x00refs/heads\x00refs/tags\x00")?
+        let g = run_git(env, a.as_slice(), mirror, &mut o, why)?
+        if not is_ok(g) {
+            o.deinit()
+            a.deinit()
+            return Ok(g)
+        }
+        if strip(o.as_slice()).len == 0 {
+            put(why, "the commit `")?
+            put(why, value)?
+            put(why, "` is not reachable from any branch or tag of the repository")?
+            o.deinit()
+            a.deinit()
+            return Ok(Git.Fail)
+        }
+    }
+    o.deinit()
+    a.deinit()
+    Ok(Git.Ok)
+}
+
+// -- hashing and extraction --------------------------------------------------------
+
+/// A file entry to hash: the path and data are ranges of `Entries.buf`.
+const Ent = struct {
+    p0: u32,
+    p1: u32,
+    exec: bool,
+    d0: u32,
+    d1: u32,
+}
+
+const Entries = linear struct {
+    buf: List(u8),
+    items: List(Ent),
+
+    fn init() Entries {
+        Entries { buf: List(u8).init(heap.page()), items: List(Ent).init(heap.page()) }
+    }
+
+    fn deinit(self: Self) void {
+        let Entries { buf, items } = self
+        buf.deinit()
+        items.deinit()
+    }
+}
+
+fn ent_path(buf: &List(u8), e: &Ent) []u8 { sub(buf.as_slice(), e.p0 as usize, e.p1 as usize) }
+
+fn ent_less(buf: &List(u8), a: &Ent, b: &Ent) bool {
+    sort.bytes_less(ent_path(buf, a), ent_path(buf, b))
+}
+
+fn be8(out: &mut List(u8), n: u64) Abort!void {
+    var k: u64 = 8
+    while k > 0 {
+        k = k -% 1
+        var v = n
+        var s: u64 = 0
+        while s < k {
+            v = v / 256
+            s = s +% 1
+        }
+        oom(out.push((v % 256).truncate(u8)))?
+    }
+    Ok({})
+}
+
+// port-partial: deps.add_entry (8x in progress)
+/// Appends one entry's bytes to the hashed stream `h` (charmc hashes the
+/// whole stream at once: std's sha256 has no incremental API here).
+pub fn add_entry(h: &mut List(u8), path: []u8, exec: bool, data: []u8) Abort!void {
+    be8(h, path.len as u64)?
+    put(h, path)?
+    put(h, if exec { "755" } else { "644" })?
+    be8(h, data.len as u64)?
+    put(h, data)
+}
+
+// port-partial: deps.hash_entries (8x in progress)
+/// `sha256:` over the sorted entries, into `out`.
+fn hash_entries(es: &mut Entries, out: &mut List(u8)) Abort!void {
+    oom(sort.sort_ctx(Ent, List(u8), &mut es.items, &es.buf, ent_less))?
+    var h = List(u8).init(heap.page())
+    errdefer h.deinit()
+    for e in es.items.as_slice() {
+        add_entry(
+            &mut h,
+            ent_path(&es.buf, &e),
+            e.exec,
+            sub(es.buf.as_slice(), e.d0 as usize, e.d1 as usize),
+        )?
+    }
+    put(out, "sha256:")?
+    oom(pyfmt.sha256_hex(out, h.as_slice(), 64))?
+    h.deinit()
+    Ok({})
+}
+
+// port-partial: deps.hash_directory (8x in progress)
+/// The hash of the files below `d` (not the marker) into `out`; Git.Fail
+/// for a symbolic link or another special file.
+pub fn hash_directory(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var es = Entries.init()
+    errdefer es.deinit()
+    let g = walk_files(env, ds, d, "", &mut es, why)?
+    if is_ok(g) { hash_entries(&mut es, out)? }
+    es.deinit()
+    Ok(g)
+}
+
+fn sorted_names(env: &Env, ds: &mut Diagnostics, d: []u8, out: &mut List(Text)) Abort!bool {
+    if not inputs.listdir(env, ds, d, out)? { return Ok(false) }
+    sort_texts(ds, out)?
+    Ok(true)
+}
+
+fn text_less(ds: &Diagnostics, a: &Text, b: &Text) bool {
+    sort.bytes_less(ds.get_text(*a), ds.get_text(*b))
+}
+
+fn sort_texts(ds: &mut Diagnostics, xs: &mut List(Text)) Abort!void {
+    let r = sort.sort_ctx(Text, Diagnostics, xs, ds, text_less)
+    oom(r)
+}
+
+// port-partial: deps.walk_files (8x in progress)
+/// Every regular file below `d` (relative name `rel`), recursively (an
+/// explicit stack of directories).
+pub fn walk_files(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    rel: []u8,
+    es: &mut Entries,
+    why: &mut List(u8),
+) Abort!Git {
+    // Work list: (full, rel) pairs of directories, as NUL word pairs.
+    var work = List(u8).init(heap.page())
+    errdefer work.deinit()
+    var starts = List(u32).init(heap.page())
+    errdefer starts.deinit()
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    var full = List(u8).init(heap.page())
+    errdefer full.deinit()
+    var r = List(u8).init(heap.page())
+    errdefer r.deinit()
+    var cur = List(u8).init(heap.page())
+    errdefer cur.deinit()
+    var crel = List(u8).init(heap.page())
+    errdefer crel.deinit()
+    // Sorted order matters only for the hash, which sorts; a stack is fine.
+    oom(starts.push(0))?
+    put(&mut work, d)?
+    put(&mut work, "\x00")?
+    put(&mut work, rel)?
+    put(&mut work, "\x00")?
+    var result = Git.Ok
+    while starts.len() > 0 {
+        let s = starts.pop() ?? break
+        let w = sub(work.as_slice(), s as usize, work.len())
+        let a = mem.index_of(u8, w, 0) ?? 0
+        cur.clear()
+        put(&mut cur, sub(w, 0, a))?
+        let w2 = sub(w, a +% 1, w.len)
+        crel.clear()
+        put(&mut crel, sub(w2, 0, mem.index_of(u8, w2, 0) ?? 0))?
+        work.truncate(s as usize)
+        names.clear()
+        if not sorted_names(env, ds, cur.as_slice(), &mut names)? {
+            put(why, "cannot list `")?
+            put(why, cur.as_slice())?
+            put(why, "`")?
+            result = Git.Fail
+            break
+        }
+        for nt in names.as_slice() {
+            let name = ds.get_text(nt)
+            if crel.len() == 0 and eq(name, MARKER_NAME) { continue }
+            full.clear()
+            join(&mut full, cur.as_slice(), name)?
+            r.clear()
+            if crel.len() != 0 {
+                put(&mut r, crel.as_slice())?
+                put(&mut r, "/")?
+            }
+            put(&mut r, name)?
+            if inputs.islink(full.as_slice()) {
+                result = Git.Fail
+            } else {
+                match env.fs().stat(full.as_slice()) {
+                    Ok(m) => {
+                        if m.kind().is(fs.FileKind.Dir) {
+                            oom(starts.push(u32.try_from(work.len()) ?? 0))?
+                            put(&mut work, full.as_slice())?
+                            put(&mut work, "\x00")?
+                            put(&mut work, r.as_slice())?
+                            put(&mut work, "\x00")?
+                        } else if m.kind().is(fs.FileKind.File) {
+                            let p0 = u32.try_from(es.buf.len()) ?? 0
+                            put(&mut es.buf, r.as_slice())?
+                            let p1 = u32.try_from(es.buf.len()) ?? 0
+                            match env.fs().read_into(full.as_slice(), &mut es.buf) {
+                                Ok(_) => {},
+                                Err(_) => {
+                                    put(why, "cannot read `")?
+                                    put(why, full.as_slice())?
+                                    put(why, "`")?
+                                    result = Git.Fail
+                                    break
+                                },
+                            }
+                            let d1 = u32.try_from(es.buf.len()) ?? 0
+                            oom(es.items.push(Ent {
+                                p0: p0,
+                                p1: p1,
+                                exec: (m.mode() & 73) != 0,
+                                d0: p1,
+                                d1: d1
+                            }))?
+                        } else {
+                            result = Git.Fail
+                        }
+                    },
+                    Err(_) => { result = Git.Fail },
+                }
+            }
+            match result {
+                Git.Ok => {},
+                _ => {
+                    if why.len() == 0 {
+                        put(why, "`")?
+                        put(why, full.as_slice())?
+                        put(why, "` is not a regular file or directory")?
+                    }
+                    break
+                },
+            }
+        }
+        if not is_ok(result) { break }
+    }
+    crel.deinit()
+    cur.deinit()
+    r.deinit()
+    full.deinit()
+    names.deinit()
+    starts.deinit()
+    work.deinit()
+    Ok(result)
+}
+
+fn lower_eq(s: []u8, w: []u8) bool {
+    if s.len != w.len { return false }
+    var i: usize = 0
+    while i < s.len {
+        var c = byte(s, i)
+        if c >= 65 and c <= 90 { c = c +% 32 }
+        if c != byte(w, i) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port-partial: deps.unsafe_tree_path (8x in progress)
+/// Why a tree entry path must not be written (nothing if it may).
+pub fn unsafe_tree_path(path: []u8, why: &mut List(u8)) Abort!void {
+    if path.len == 0 or
+        byte(path, 0) == 47 or
+        mem.index_of(u8, path, 92).is_some() or
+        mem.index_of(u8, path, 0).is_some() {
+        return put(why, "is not a safe file name")
+    }
+    if path.len > MAX_PATH_BYTES {
+        return put(why, "is not a safe file name (longer than 1024 bytes)")
+    }
+    var i: usize = 0
+    var first = true
+    while i <= path.len {
+        var j = i
+        while j < path.len and byte(path, j) != 47 { j = j +% 1 }
+        let part = sub(path, i, j)
+        i = j +% 1
+        if part.len == 0 or eq(part, ".") or eq(part, "..") or lower_eq(part, ".git") {
+            return put(why, "is not a safe file name")
+        }
+        if part.len > MAX_NAME_BYTES {
+            return put(why, "is not a safe file name (a name longer than 255 bytes)")
+        }
+        if first and lower_eq(part, MARKER_NAME) {
+            return put(
+                why,
+                "uses the name `.charmi-pkg`, which the package cache reserves for its marker",
+            )
+        }
+        first = false
+    }
+    Ok({})
+}
+
+fn utf8_ok(s: []u8) bool {
+    var i: usize = 0
+    while i < s.len {
+        let c = byte(s, i)
+        let n: usize = if c < 128 {
+            1
+        } else if c >= 194 and c < 224 {
+            2
+        } else if c >= 224 and c < 240 {
+            3
+        } else if c >= 240 and c < 245 {
+            4
+        } else {
+            0
+        }
+        if n == 0 or i +% n > s.len { return false }
+        var k: usize = 1
+        while k < n {
+            if (byte(s, i +% k) & 192) != 128 { return false }
+            k = k +% 1
+        }
+        i = i +% n
+    }
+    true
+}
+
+// port-partial: deps.make_tree (8x in progress)
+/// Writes the tree of `commit` below the new directory `dest`; its hash
+/// into `hash`, or the refused entry into `problem` (Git.Ok both ways), or
+/// Git.Fail / Git.Cache.
+pub fn make_tree(
+    env: &Env,
+    mirror: []u8,
+    commit: []u8,
+    dest: []u8,
+    hash: &mut List(u8),
+    problem: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    var raw = List(u8).init(heap.page())
+    errdefer raw.deinit()
+    put(&mut a, "ls-tree\x00-r\x00-z\x00--full-tree\x00")?
+    put(&mut a, commit)?
+    put(&mut a, "\x00")?
+    let g = run_git(env, a.as_slice(), mirror, &mut raw, why)?
+    if not is_ok(g) {
+        raw.deinit()
+        a.deinit()
+        return Ok(g)
+    }
+    // (path, exec, sha) into an Entries whose data range holds the sha.
+    var es = Entries.init()
+    errdefer es.deinit()
+    let text = raw.as_slice()
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 0 { j = j +% 1 }
+        let rec = sub(text, i, j)
+        i = j +% 1
+        if rec.len == 0 { continue }
+        let tab = match mem.index_of(u8, rec, 9) {
+            Some(t) => t,
+            None => {
+                put(problem, "unreadable tree listing")?
+                break
+            },
+        }
+        let head = sub(rec, 0, tab)
+        let path = sub(rec, tab +% 1, rec.len)
+        if not utf8_ok(path) {
+            put(problem, "a file name that is not UTF-8")?
+            break
+        }
+        let s1 = mem.index_of(u8, head, 32) ?? head.len
+        let rest = sub(head, s1 +% 1, head.len)
+        let s2 = mem.index_of(u8, rest, 32) ?? rest.len
+        let mode = sub(head, 0, s1)
+        let sha = sub(rest, s2 +% 1, rest.len)
+        if s1 >= head.len or s2 >= rest.len or mem.index_of(u8, sha, 32).is_some() {
+            put(problem, "unreadable tree listing")?
+            break
+        }
+        if eq(mode, "120000") {
+            put(problem, "`")?
+            put(problem, path)?
+            put(problem, "` is a symbolic link")?
+            break
+        }
+        if eq(mode, "160000") {
+            put(problem, "`")?
+            put(problem, path)?
+            put(problem, "` is a submodule (gitlink)")?
+            break
+        }
+        if not eq(mode, "100644") and not eq(mode, "100755") {
+            put(problem, "`")?
+            put(problem, path)?
+            put(problem, "` has the unsupported mode ")?
+            put(problem, mode)?
+            break
+        }
+        var w = List(u8).init(heap.page())
+        errdefer w.deinit()
+        unsafe_tree_path(path, &mut w)?
+        if w.len() != 0 {
+            put(problem, "`")?
+            // shown = path if len(path) <= 80 else path[:60] + "…" (code points)
+            if cp_len(path) <= 80 {
+                put(problem, path)?
+            } else {
+                put(problem, cp_prefix(path, 60))?
+                put(problem, "…")?
+            }
+            put(problem, "` ")?
+            put(problem, w.as_slice())?
+            w.deinit()
+            break
+        }
+        w.deinit()
+        let p0 = u32.try_from(es.buf.len()) ?? 0
+        put(&mut es.buf, path)?
+        let p1 = u32.try_from(es.buf.len()) ?? 0
+        put(&mut es.buf, sha)?
+        let d1 = u32.try_from(es.buf.len()) ?? 0
+        oom(es.items.push(Ent { p0: p0, p1: p1, exec: eq(mode, "100755"), d0: p1, d1: d1 }))?
+    }
+    var result = Git.Ok
+    if problem.len() == 0 {
+        oom(sort.sort_ctx(Ent, List(u8), &mut es.items, &es.buf, ent_less))?
+        var h = List(u8).init(heap.page())
+        errdefer h.deinit()
+        var data = List(u8).init(heap.page())
+        errdefer data.deinit()
+        var full = List(u8).init(heap.page())
+        errdefer full.deinit()
+        for e in es.items.as_slice() {
+            let path = ent_path(&es.buf, &e)
+            let sha = sub(es.buf.as_slice(), e.d0 as usize, e.d1 as usize)
+            a.clear()
+            put(&mut a, "cat-file\x00blob\x00")?
+            put(&mut a, sha)?
+            put(&mut a, "\x00")?
+            data.clear()
+            if not git1(env, a.as_slice(), mirror, &mut data)? {
+                put(why, "cannot read the object `")?
+                put(why, sha)?
+                put(why, "` of `")?
+                put(why, path)?
+                put(why, "`")?
+                result = Git.Fail
+                break
+            }
+            add_entry(&mut h, path, e.exec, data.as_slice())?
+            full.clear()
+            join(&mut full, dest, path)?
+            let ok = makedirs(env, dirname(full.as_slice())) and
+                env.fs().write_file(full.as_slice(), data.as_slice()).is_ok() and
+                chmod_path(full.as_slice(), if e.exec { 493 } else { 420 })
+            if not ok {
+                put(why, "cannot write the package into `")?
+                put(why, dirname(dest))?
+                put(why, "`: Permission denied")?
+                result = Git.Cache
+                break
+            }
+        }
+        if is_ok(result) {
+            put(hash, "sha256:")?
+            oom(pyfmt.sha256_hex(hash, h.as_slice(), 64))?
+        }
+        full.deinit()
+        data.deinit()
+        h.deinit()
+    }
+    es.deinit()
+    raw.deinit()
+    a.deinit()
+    Ok(result)
+}
+
+fn cp_len(s: []u8) usize {
+    var n: usize = 0
+    for b in s {
+        if (b & 192) != 128 { n = n +% 1 }
+    }
+    n
+}
+
+fn cp_prefix(s: []u8, n: usize) []u8 {
+    var k: usize = 0
+    var i: usize = 0
+    while i < s.len {
+        if (byte(s, i) & 192) != 128 {
+            if k == n { return sub(s, 0, i) }
+            k = k +% 1
+        }
+        i = i +% 1
+    }
+    s
+}
+
+// Every path below `d` (directories after their contents), NUL words.
+fn tree_paths(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    files: &mut List(u8),
+    dirs: &mut List(u8),
+) Abort!void {
+    var stack = List(u8).init(heap.page())
+    errdefer stack.deinit()
+    var starts = List(u32).init(heap.page())
+    errdefer starts.deinit()
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    var cur = List(u8).init(heap.page())
+    errdefer cur.deinit()
+    var full = List(u8).init(heap.page())
+    errdefer full.deinit()
+    oom(starts.push(0))?
+    put(&mut stack, d)?
+    while starts.len() > 0 {
+        let s = starts.pop() ?? break
+        cur.clear()
+        put(&mut cur, sub(stack.as_slice(), s as usize, stack.len()))?
+        stack.truncate(s as usize)
+        put(dirs, cur.as_slice())?
+        put(dirs, "\x00")?
+        names.clear()
+        if not inputs.listdir(env, ds, cur.as_slice(), &mut names)? { continue }
+        for nt in names.as_slice() {
+            full.clear()
+            join(&mut full, cur.as_slice(), ds.get_text(nt))?
+            if is_dir(env, full.as_slice()) and not inputs.islink(full.as_slice()) {
+                oom(starts.push(u32.try_from(stack.len()) ?? 0))?
+                put(&mut stack, full.as_slice())?
+            } else {
+                put(files, full.as_slice())?
+                put(files, "\x00")?
+            }
+        }
+    }
+    full.deinit()
+    cur.deinit()
+    names.deinit()
+    starts.deinit()
+    stack.deinit()
+    Ok({})
+}
+
+fn each_word(buf: []u8, k: usize) []u8 {
+    var i: usize = 0
+    var n: usize = 0
+    while i < buf.len {
+        var j = i
+        while j < buf.len and byte(buf, j) != 0 { j = j +% 1 }
+        if n == k { return sub(buf, i, j) }
+        n = n +% 1
+        i = j +% 1
+    }
+    ""
+}
+
+fn word_count(buf: []u8) usize {
+    var n: usize = 0
+    for b in buf {
+        if b == 0 { n = n +% 1 }
+    }
+    n
+}
+
+// port-partial: deps.make_read_only (8x in progress)
+pub fn make_read_only(env: &Env, ds: &mut Diagnostics, d: []u8) Abort!void {
+    var files = List(u8).init(heap.page())
+    errdefer files.deinit()
+    var dirs = List(u8).init(heap.page())
+    errdefer dirs.deinit()
+    tree_paths(env, ds, d, &mut files, &mut dirs)?
+    var k: usize = 0
+    while k < word_count(files.as_slice()) {
+        let f = each_word(files.as_slice(), k)
+        let mode = match env.fs().stat(f) { Ok(m) => m.mode(), Err(_) => 0 }
+        let _ = chmod_path(f, mode & 365)
+        k = k +% 1
+    }
+    k = 0
+    while k < word_count(dirs.as_slice()) {
+        let _ = chmod_path(each_word(dirs.as_slice(), k), 365)
+        k = k +% 1
+    }
+    dirs.deinit()
+    files.deinit()
+    Ok({})
+}
+
+// port-partial: deps.remove_tree (8x in progress)
+/// Deletes `d` even when its directories are read-only (errors ignored).
+pub fn remove_tree(env: &Env, d: []u8) Abort!void {
+    if not inputs.exists(env, d) and not inputs.islink(d) { return Ok({}) }
+    var ds = Diagnostics.init(heap.page())
+    let r = remove_tree_in(env, &mut ds, d)
+    ds.deinit()
+    r
+}
+
+fn remove_tree_in(env: &Env, ds: &mut Diagnostics, d: []u8) Abort!void {
+    if inputs.islink(d) or not is_dir(env, d) {
+        let _ = env.fs().remove_file(d)
+        return Ok({})
+    }
+    var files = List(u8).init(heap.page())
+    errdefer files.deinit()
+    var dirs = List(u8).init(heap.page())
+    errdefer dirs.deinit()
+    // Make every directory writable first, then list.
+    tree_paths(env, ds, d, &mut files, &mut dirs)?
+    var k: usize = 0
+    while k < word_count(dirs.as_slice()) {
+        let _ = chmod_path(each_word(dirs.as_slice(), k), 493)
+        k = k +% 1
+    }
+    files.clear()
+    dirs.clear()
+    tree_paths(env, ds, d, &mut files, &mut dirs)?
+    k = 0
+    while k < word_count(files.as_slice()) {
+        let _ = env.fs().remove_file(each_word(files.as_slice(), k))
+        k = k +% 1
+    }
+    // Deepest first: dirs are listed parents before children.
+    k = word_count(dirs.as_slice())
+    while k > 0 {
+        k = k -% 1
+        let _ = env.fs().remove_dir(each_word(dirs.as_slice(), k))
+    }
+    dirs.deinit()
+    files.deinit()
+    Ok({})
+}
+
+// port-partial: deps.stat_signature (8x in progress)
+// (No memo in charmc, D-1043: the signature only keyed charmi0's memo.)
+
+// port-partial: deps.content_matches (8x in progress)
+/// The files below the cached package `d` hash to `expected`.
+pub fn content_matches(env: &Env, ds: &mut Diagnostics, d: []u8, expected: []u8) Abort!bool {
+    var real = List(u8).init(heap.page())
+    errdefer real.deinit()
+    realpath_into(d, &mut real)?
+    let ok = content_matches_now(env, ds, real.as_slice(), expected)?
+    real.deinit()
+    Ok(ok)
+}
+
+// port-partial: deps.content_matches_now (8x in progress)
+pub fn content_matches_now(env: &Env, ds: &mut Diagnostics, real: []u8, expected: []u8) Abort!bool {
+    var h = List(u8).init(heap.page())
+    errdefer h.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    let g = hash_directory(env, ds, real, &mut h, &mut why)?
+    let ok = is_ok(g) and eq(h.as_slice(), expected)
+    why.deinit()
+    h.deinit()
+    Ok(ok)
+}
+
+// port-partial: deps.marker_text (8x in progress)
+pub fn marker_text(url: []u8, commit: []u8, hash: []u8, out: &mut List(u8)) Abort!void {
+    put(out, "charmi-pkg 1\nurl ")?
+    put(out, url)?
+    put(out, "\ncommit ")?
+    put(out, commit)?
+    put(out, "\nhash ")?
+    put(out, hash)?
+    put(out, "\n")
+}
+
+/// The fields of a marker (`read_marker`'s dict).
+pub const Marker = struct {
+    pub url: Text,
+    pub commit: Text,
+    pub hash: Text,
+}
+
+// port-partial: deps.read_marker (8x in progress)
+/// The fields of `d/.charmi-pkg`, or None when missing or unreadable.
+pub fn read_marker(env: &Env, ds: &mut Diagnostics, d: []u8) Abort!?Marker {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    join(&mut p, d, MARKER_NAME)?
+    let r = inputs.read_text(env, ds, p.as_slice())?
+    p.deinit()
+    let t = match r {
+        inputs.ReadResult.Text(t) => t,
+        inputs.ReadResult.Error(_) => return Ok(None),
+    }
+    let text = ds.get_text(t)
+    let nl = mem.index_of(u8, text, 10) ?? text.len
+    if not eq(sub(text, 0, nl), "charmi-pkg 1") { return Ok(None) }
+    var url: ?Text = None
+    var commit: ?Text = None
+    var hash: ?Text = None
+    var i = nl +% 1
+    while i <= text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 10 { j = j +% 1 }
+        let line = sub(text, i, j)
+        let li = i
+        i = j +% 1
+        let sp = mem.index_of(u8, line, 32) ?? continue
+        if sp == 0 { continue }
+        let key = sub(line, 0, sp)
+        let a = u32.try_from(li +% sp +% 1) ?? 0
+        let b = u32.try_from(li +% line.len) ?? 0
+        let v = ds.pool.sub(t, a, b)
+        if eq(key, "url") { url = Some(v) }
+        if eq(key, "commit") { commit = Some(v) }
+        if eq(key, "hash") { hash = Some(v) }
+    }
+    match (url, commit, hash) {
+        (Some(u), Some(c), Some(h)) => Ok(Some(Marker { url: u, commit: c, hash: h })),
+        _ => Ok(None),
+    }
+}
+
+fn marker_is(ds: &Diagnostics, m: ?Marker, commit: []u8, url: []u8) bool {
+    match m {
+        Some(k) => eq(ds.get_text(k.commit), commit) and eq(ds.get_text(k.url), url),
+        None => false,
+    }
+}
+
+// port-partial: deps.extract (8x in progress)
+/// Extracts `commit` to `git/src/<name>-<commit[:12]>` unless it is there
+/// already; the directory and hash into `dir` / `hash`.
+pub fn extract(
+    env: &Env,
+    ds: &mut Diagnostics,
+    cache: []u8,
+    mirror: []u8,
+    name: []u8,
+    url: []u8,
+    commit: []u8,
+    dir: &mut List(u8),
+    hash: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    dir.clear()
+    src_path(cache, name, commit, dir)?
+    let final = dir.as_slice()
+    let marker = read_marker(env, ds, final)?
+    if marker_is(ds, marker, commit, url) {
+        let mh = match marker { Some(m) => m.hash, None => diagnostics.EMPTY }
+        let mhs = ds.get_text(mh)
+        var copy = List(u8).init(heap.page())
+        errdefer copy.deinit()
+        put(&mut copy, mhs)?
+        if content_matches(env, ds, final, copy.as_slice())? {
+            put(hash, copy.as_slice())?
+            copy.deinit()
+            return Ok(Git.Ok)
+        }
+        copy.deinit()
+        remove_tree(env, final)?  // corrupted or edited: extracted again (D-429)
+    }
+    if inputs.exists(env, final) or inputs.islink(final) {
+        put(why, "`")?
+        put(why, final)?
+        put(
+            why,
+            "` exists in the package cache but is not this package's checkout (remove it and run `charmi0 fetch` again)",
+        )?
+        return Ok(Git.Fail)
+    }
+    let parent = dirname(final)
+    var tmp = List(u8).init(heap.page())
+    errdefer tmp.deinit()
+    var made = makedirs(env, parent)
+    if made {
+        made = false
+        var n: u64 = 0
+        while n < 1000 {
+            tmp.clear()
+            join(&mut tmp, parent, ".tmp-")?
+            put(&mut tmp, name)?
+            put(&mut tmp, "-")?
+            oom(pyfmt.fmt_i64(&mut tmp, process.id() as i64, 10, false, 0, false))?
+            put(&mut tmp, "-")?
+            oom(pyfmt.fmt_i64(&mut tmp, i64.try_from(n) ?? 0, 10, false, 0, false))?
+            if env.fs().create_dir(tmp.as_slice()).is_ok() {
+                made = true
+                break
+            }
+            n = n +% 1
+        }
+    }
+    if not made {
+        put(why, "cannot create the package cache `")?
+        put(why, cache)?
+        put(why, "`: Permission denied")?
+        tmp.deinit()
+        return Ok(Git.Cache)
+    }
+    var problem = List(u8).init(heap.page())
+    errdefer problem.deinit()
+    var h = List(u8).init(heap.page())
+    errdefer h.deinit()
+    var g = make_tree(env, mirror, commit, tmp.as_slice(), &mut h, &mut problem, why)?
+    if is_ok(g) and problem.len() != 0 {
+        put(why, "the package `")?
+        put(why, name)?
+        put(why, "` at ")?
+        put(why, sub(commit, 0, 12))?
+        put(why, " cannot be used: ")?
+        put(why, problem.as_slice())?
+        g = Git.Refused
+    }
+    if is_ok(g) {
+        var mk = List(u8).init(heap.page())
+        errdefer mk.deinit()
+        marker_text(url, commit, h.as_slice(), &mut mk)?
+        var mp = List(u8).init(heap.page())
+        errdefer mp.deinit()
+        join(&mut mp, tmp.as_slice(), MARKER_NAME)?
+        let _ = env.fs().write_file(mp.as_slice(), mk.as_slice())
+        mp.deinit()
+        mk.deinit()
+        make_read_only(env, ds, tmp.as_slice())?
+        if env.fs().rename(tmp.as_slice(), final).is_ok() {
+            put(hash, h.as_slice())?
+        } else {
+            let m2 = read_marker(env, ds, final)?
+            if marker_is(ds, m2, commit, url) {
+                remove_tree(env, tmp.as_slice())?
+                put(hash, ds.get_text(match m2 { Some(m) => m.hash, None => diagnostics.EMPTY }))?
+            } else {
+                put(why, "cannot move the package into `")?
+                put(why, final)?
+                put(why, "`")?
+                g = Git.Fail
+            }
+        }
+    }
+    if not is_ok(g) { remove_tree(env, tmp.as_slice())? }
+    h.deinit()
+    problem.deinit()
+    tmp.deinit()
+    Ok(g)
+}
+
+// -- charmi.lock -----------------------------------------------------------------
+
+// port-partial: deps.toml_string (8x in progress)
+/// `s` as a TOML basic string.
+pub fn toml_string(s: []u8, out: &mut List(u8)) Abort!void {
+    put(out, "\"")?
+    for c in s {
+        if c == 34 {
+            put(out, "\\\"")?
+        } else if c == 92 {
+            put(out, "\\\\")?
+        } else if c == 10 {
+            put(out, "\\n")?
+        } else if c == 9 {
+            put(out, "\\t")?
+        } else if c == 13 {
+            put(out, "\\r")?
+        } else if c < 32 or c == 127 {
+            put(out, "\\u00")?
+            let hex = "0123456789abcdef"
+            oom(out.push(byte(hex, (c / 16) as usize)))?
+            oom(out.push(byte(hex, (c % 16) as usize)))?
+        } else {
+            oom(out.push(c))?
+        }
+    }
+    put(out, "\"")
+}
+
+// port-partial: deps.LockedPackage (8x in progress)
+/// One `[[package]]` of `charmi.lock`: `deps` a range of `Lock.dep_names`.
+pub const LockedPackage = struct {
+    pub name: Text,
+    pub version: Text,
+    pub source: Text,
+    pub dep0: u32,
+    pub dep1: u32,
+    pub rev: Text,
+    pub tag: Text,
+    pub branch: Text,
+    pub commit: Text,
+    pub hash: Text,
+    pub subdir: Text,
+}
+
+// port-partial: deps.LockedPackage.__init__ (8x in progress)
+pub fn locked_package(name: Text) LockedPackage {
+    let e = diagnostics.EMPTY
+    LockedPackage {
+        name: name,
+        version: e,
+        source: e,
+        dep0: 0,
+        dep1: 0,
+        rev: e,
+        tag: e,
+        branch: e,
+        commit: e,
+        hash: e,
+        subdir: e,
+    }
+}
+
+// port-partial: deps.LockedPackage.ref (8x in progress)
+pub fn locked_ref(p: &LockedPackage) (RefKind, Text) {
+    if p.rev.len != 0 { return (RefKind.Rev, p.rev) }
+    if p.tag.len != 0 { return (RefKind.Tag, p.tag) }
+    if p.branch.len != 0 { return (RefKind.Branch, p.branch) }
+    (RefKind.NoRef, diagnostics.EMPTY)
+}
+
+// port-partial: deps.Lock (8x in progress)
+pub const Lock = linear struct {
+    pub packages: List(LockedPackage),
+    pub dep_names: List(Text),
+
+    // port-partial: deps.Lock.__init__ (8x in progress)
+    pub fn init() Lock {
+        Lock {
+            packages: List(LockedPackage).init(heap.page()),
+            dep_names: List(Text).init(heap.page())
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Lock { packages, dep_names } = self
+        packages.deinit()
+        dep_names.deinit()
+    }
+}
+
+// port-partial: deps.Lock.get (8x in progress)
+pub fn lock_get(ds: &Diagnostics, lock: &Lock, name: []u8) ?LockedPackage {
+    for p in lock.packages.as_slice() {
+        if eq(ds.get_text(p.name), name) { return Some(p) }
+    }
+    None
+}
+
+fn lp_less(ds: &Diagnostics, a: &LockedPackage, b: &LockedPackage) bool {
+    sort.bytes_less(ds.get_text(a.name), ds.get_text(b.name))
+}
+
+fn line_kv(out: &mut List(u8), ds: &Diagnostics, key: []u8, v: Text) Abort!void {
+    put(out, "\n")?
+    put(out, key)?
+    put(out, " = ")?
+    toml_string(ds.get_text(v), out)
+}
+
+// port-partial: deps.serialize_lock (8x in progress)
+/// The text of `charmi.lock` into `out`.
+pub fn serialize_lock(ds: &mut Diagnostics, lock: &Lock, out: &mut List(u8)) Abort!void {
+    put(
+        out,
+        "# This file is generated by `charmi0 fetch` and `charmi0 update`; do not edit it.\nversion = 1",
+    )?
+    var pkgs = List(LockedPackage).init(heap.page())
+    errdefer pkgs.deinit()
+    oom(pkgs.extend_from_slice(lock.packages.as_slice()))?
+    oom(sort.sort_ctx(LockedPackage, Diagnostics, &mut pkgs, ds, lp_less))?
+    var deps = List(Text).init(heap.page())
+    errdefer deps.deinit()
+    for p in pkgs.as_slice() {
+        put(out, "\n\n[[package]]")?
+        line_kv(out, ds, "name", p.name)?
+        line_kv(out, ds, "version", p.version)?
+        line_kv(out, ds, "source", p.source)?
+        deps.clear()
+        oom(deps.extend_from_slice(sub_texts(&lock.dep_names, p.dep0, p.dep1)))?
+        sort_texts(ds, &mut deps)?
+        put(out, "\ndependencies = [")?
+        var k: usize = 0
+        for d in deps.as_slice() {
+            if k > 0 { put(out, ", ")? }
+            toml_string(ds.get_text(d), out)?
+            k = k +% 1
+        }
+        put(out, "]")?
+        if p.rev.len != 0 { line_kv(out, ds, "rev", p.rev)? }
+        if p.tag.len != 0 { line_kv(out, ds, "tag", p.tag)? }
+        if p.branch.len != 0 { line_kv(out, ds, "branch", p.branch)? }
+        if p.commit.len != 0 { line_kv(out, ds, "commit", p.commit)? }
+        if p.hash.len != 0 { line_kv(out, ds, "hash", p.hash)? }
+        if p.subdir.len != 0 { line_kv(out, ds, "subdir", p.subdir)? }
+    }
+    put(out, "\n")?
+    deps.deinit()
+    pkgs.deinit()
+    Ok({})
+}
+
+fn sub_texts(xs: &List(Text), a: u32, b: u32) []Text {
+    let all = xs.as_slice()
+    match all.slice(a as usize, b as usize) {
+        Some(x) => x,
+        None => all.slice(0, 0) ?? all,
+    }
+}
+
+// port-partial: deps.lock_error (8x in progress)
+fn lock_error(ds: &mut Diagnostics, file: u32, message: Text, line: u64) Abort!void {
+    let sp = project.line_span(ds, file, line)
+    let label = ds.text("here")?
+    let help = ds.text("fix or delete the lockfile and run `charmi0 fetch` (decisions D-424)")?
+    let _ = ds.error_full("D009", message, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))?
+    Ok({})
+}
+
+fn lerr(ds: &mut Diagnostics, file: u32, path: []u8, a: []u8, mid: []u8, b: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push(a)?
+    ds.push(mid)?
+    ds.push(b)?
+    ds.push(path)?
+    ds.push("`")?
+    let t = ds.since(m)
+    lock_error(ds, file, t, 1)
+}
+
+// port-partial: deps.parse_lock (8x in progress)
+/// Reads `charmi.lock` text into `lock`; D009 and false when malformed.
+pub fn parse_lock(ds: &mut Diagnostics, path: []u8, text: Text, lock: &mut Lock) Abort!bool {
+    let pt = ds.text(path)?
+    let file = ds.add_file(pt, text)?
+    var doc = toml.Doc.init(ds.alloc())
+    let r = parse_lock_doc(ds, path, file, text, &mut doc, lock)
+    doc.deinit()
+    r
+}
+
+fn parse_lock_doc(
+    ds: &mut Diagnostics,
+    path: []u8,
+    file: u32,
+    text: Text,
+    doc: &mut toml.Doc,
+    lock: &mut Lock,
+) Abort!bool {
+    var src = List(u8).init(ds.alloc())
+    errdefer src.deinit()
+    put(&mut src, ds.get_text(text))?
+    let parsed = toml.loads(doc, ds.pool_mut(), src.as_slice())
+    src.deinit()
+    let root = match parsed {
+        Ok(r) => r,
+        Err(toml.TomlError.Decode) => {
+            let e = ds.text(doc.err.as_slice())?
+            let line = project.toml_error_line(ds.get_text(e))
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(path)?
+            ds.push("` is not valid TOML: ")?
+            ds.push_text(e)?
+            let t = ds.since(m)
+            lock_error(ds, file, t, line)?
+            return Ok(false)
+        },
+        Err(_) => return Err(Abort.Internal),
+    }
+    let ver_ok = match toml.lookup(doc, &ds.pool, root, "version") {
+        Some(v) => {
+            let n = doc.node(v)
+            matches_int(n.kind) and not n.big and n.int == LOCK_VERSION
+        },
+        None => false,
+    }
+    if not ver_ok {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(path)?
+        ds.push("` has an unsupported lock version (expected `version = 1`)")?
+        let t = ds.since(m)
+        lock_error(ds, file, t, 1)?
+        return Ok(false)
+    }
+    let pkgs = match toml.lookup(doc, &ds.pool, root, "package") {
+        Some(p) => p,
+        None => return Ok(true),
+    }
+    if not kind_is(doc.node(pkgs).kind, toml.Kind.Array) {
+        lerr(ds, file, path, "`package` in `", "", "")?
+        return Ok(false)
+    }
+    var e = doc.node(pkgs).first
+    while e != 4294967295 {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let x = en.val
+        if not kind_is(doc.node(x).kind, toml.Kind.Table) {
+            lerr(ds, file, path, "a `[[package]]` of `", "", "")?
+            return Ok(false)
+        }
+        let name = match toml.lookup(doc, &ds.pool, x, "name") {
+            Some(v) => if kind_is(doc.node(v).kind, toml.Kind.Str) and doc.node(v).text.len != 0 {
+                Some(doc.node(v).text)
+            } else {
+                None
+            },
+            None => None,
+        }
+        let nm = match name {
+            Some(n) => n,
+            None => {
+                let m = ds.mark()
+                ds.push("a `[[package]]` of `")?
+                ds.push(path)?
+                ds.push("` has no `name`")?
+                let t = ds.since(m)
+                lock_error(ds, file, t, 1)?
+                return Ok(false)
+            },
+        }
+        let nms = ds.get_text(nm)
+        if lock_get(ds, lock, nms).is_some() {
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(path)?
+            ds.push("` lists the package `")?
+            ds.push_text(nm)?
+            ds.push("` twice")?
+            let t = ds.since(m)
+            lock_error(ds, file, t, 1)?
+            return Ok(false)
+        }
+        var p = locked_package(nm)
+        p.dep0 = u32.try_from(lock.dep_names.len()) ?? 0
+        p.dep1 = p.dep0
+        var k = doc.node(x).first
+        while k != 4294967295 {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let kt = ke.key
+            let key = ds.get_text(kt)
+            let v = doc.node(ke.val)
+            if eq(key, "dependencies") {
+                var ok = kind_is(v.kind, toml.Kind.Array)
+                if ok {
+                    var d = v.first
+                    while d != 4294967295 {
+                        let de = doc.entry(d) ?? break
+                        d = de.next
+                        let dv = doc.node(de.val)
+                        if not kind_is(dv.kind, toml.Kind.Str) {
+                            ok = false
+                        } else {
+                            oom(lock.dep_names.push(dv.text))?
+                        }
+                    }
+                }
+                if not ok {
+                    let m = ds.mark()
+                    ds.push("`dependencies` of `")?
+                    ds.push_text(nm)?
+                    ds.push("` in `")?
+                    ds.push(path)?
+                    ds.push("` must be a list of strings")?
+                    let t = ds.since(m)
+                    lock_error(ds, file, t, 1)?
+                    return Ok(false)
+                }
+                p.dep1 = u32.try_from(lock.dep_names.len()) ?? 0
+            } else if eq(key, "version") or
+                eq(key, "source") or
+                eq(key, "rev") or
+                eq(key, "tag") or
+                eq(key, "branch") or
+                eq(key, "commit") or
+                eq(key, "hash") or
+                eq(key, "subdir") or
+                eq(key, "name") {
+                if not kind_is(v.kind, toml.Kind.Str) {
+                    let m = ds.mark()
+                    ds.push("`")?
+                    ds.push_text(kt)?
+                    ds.push("` of `")?
+                    ds.push_text(nm)?
+                    ds.push("` in `")?
+                    ds.push(path)?
+                    ds.push("` must be a string")?
+                    let t = ds.since(m)
+                    lock_error(ds, file, t, 1)?
+                    return Ok(false)
+                }
+                if eq(key, "version") { p.version = v.text }
+                if eq(key, "source") { p.source = v.text }
+                if eq(key, "rev") { p.rev = v.text }
+                if eq(key, "tag") { p.tag = v.text }
+                if eq(key, "branch") { p.branch = v.text }
+                if eq(key, "commit") { p.commit = v.text }
+                if eq(key, "hash") { p.hash = v.text }
+                if eq(key, "subdir") { p.subdir = v.text }
+            } else {
+                let m = ds.mark()
+                ds.push("unknown key `")?
+                ds.push_text(kt)?
+                ds.push("` for `")?
+                ds.push_text(nm)?
+                ds.push("` in `")?
+                ds.push(path)?
+                ds.push("`")?
+                let t = ds.since(m)
+                lock_error(ds, file, t, 1)?
+                return Ok(false)
+            }
+        }
+        if p.source.len == 0 {
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push_text(nm)?
+            ds.push("` in `")?
+            ds.push(path)?
+            ds.push("` has no `source`")?
+            let t = ds.since(m)
+            lock_error(ds, file, t, 1)?
+            return Ok(false)
+        }
+        let commit_s = ds.get_text(p.commit)
+        if mem.starts_with(u8, ds.get_text(p.source), "git+") and
+            (commit_s.len != 40 or not project.is_hex(commit_s) or p.hash.len == 0) {
+            let m = ds.mark()
+            ds.push("the git package `")?
+            ds.push_text(nm)?
+            ds.push("` in `")?
+            ds.push(path)?
+            ds.push("` needs a 40-digit `commit` and a `hash`")?
+            let t = ds.since(m)
+            lock_error(ds, file, t, 1)?
+            return Ok(false)
+        }
+        oom(lock.packages.push(p))?
+    }
+    Ok(true)
+}
+
+fn kind_is(a: toml.Kind, b: toml.Kind) bool { (a as u8) == (b as u8) }
+
+fn matches_int(k: toml.Kind) bool { kind_is(k, toml.Kind.Int) }
+
+/// What `read_lock` found.
+pub const LockRead = enum { Missing, Bad, Good }
+
+// port-partial: deps.read_lock (8x in progress)
+/// The lock at `path` into `lock`: Missing if the file does not exist (no
+/// error), Bad after D009.
+pub fn read_lock(env: &Env, ds: &mut Diagnostics, path: []u8, lock: &mut Lock) Abort!LockRead {
+    if not inputs.exists(env, path) { return Ok(LockRead.Missing) }
+    match inputs.read_text(env, ds, path)? {
+        inputs.ReadResult.Text(t) => {
+            if parse_lock(ds, path, t, lock)? { Ok(LockRead.Good) } else { Ok(LockRead.Bad) }
+        },
+        inputs.ReadResult.Error(e) => {
+            let m = ds.mark()
+            ds.push("cannot read `")?
+            ds.push(path)?
+            ds.push("`: ")?
+            ds.push_text(e)?
+            let t = ds.since(m)
+            let help = ds.text(
+                "fix or delete the lockfile and run `charmi0 fetch` (decisions D-424)",
+            )?
+            let _ = ds.error_full(
+                "D009",
+                t,
+                None,
+                diagnostics.EMPTY,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            Ok(LockRead.Bad)
+        },
+    }
+}
+
+// port-partial: deps.write_lock (8x in progress)
+/// Writes the lock atomically; false on an OS error (its text in `why`).
+pub fn write_lock(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    lock: &Lock,
+    why: &mut List(u8),
+) Abort!bool {
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    serialize_lock(ds, lock, &mut text)?
+    var d = dirname(path)
+    if d.len == 0 { d = "." }
+    var tmp = List(u8).init(heap.page())
+    errdefer tmp.deinit()
+    join(&mut tmp, d, ".charmi.lock-")?
+    oom(pyfmt.fmt_i64(&mut tmp, process.id() as i64, 10, false, 0, false))?
+    var ok = env.fs().write_file(tmp.as_slice(), text.as_slice()).is_ok()
+    if ok {
+        let _ = chmod_path(tmp.as_slice(), 420)
+        ok = env.fs().rename(tmp.as_slice(), path).is_ok()
+    }
+    if not ok {
+        let _ = env.fs().remove_file(tmp.as_slice())
+        put(why, "[Errno 13] Permission denied")?
+    }
+    tmp.deinit()
+    text.deinit()
+    Ok(ok)
+}
+
+// -- the dependency graph ----------------------------------------------------------
+
+// port-partial: deps.Graph (8x in progress)
+/// What resolving produced: `packages` (indices of `SearchPath.packages`,
+/// breadth first), the root's direct ones, `ok`, the failed names.
+pub const Graph = linear struct {
+    pub packages: List(u32),
+    pub root_deps: List(u32),
+    pub root_dev_deps: List(u32),
+    pub ok: bool,
+    pub failed: List(Text),
+
+    // port-partial: deps.Graph.__init__ (8x in progress)
+    pub fn init() Graph {
+        Graph {
+            packages: List(u32).init(heap.page()),
+            root_deps: List(u32).init(heap.page()),
+            root_dev_deps: List(u32).init(heap.page()),
+            ok: true,
+            failed: List(Text).init(heap.page()),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Graph { packages, root_deps, root_dev_deps, ok: _, failed } = self
+        packages.deinit()
+        root_deps.deinit()
+        root_dev_deps.deinit()
+        failed.deinit()
+    }
+}
+
+fn by_name(ds: &Diagnostics, sp: &SearchPath, g: &Graph, name: []u8) ?u32 {
+    for i in g.packages.as_slice() {
+        match sp.packages.get(i as usize) {
+            Some(p) => if eq(ds.get_text(p.name), name) { return Some(i) },
+            None => {},
+        }
+    }
+    None
+}
+
+// port-partial: deps.Graph.install (8x in progress)
+/// Adds the packages' roots to `sp` (after the `-I` roots, before std).
+pub fn install(ds: &mut Diagnostics, g: &Graph, sp: &mut SearchPath) Abort!void {
+    sp.deps_mut().clear()
+    oom(sp.deps_mut().extend_from_slice(g.packages.as_slice()))?
+    sp.failed_mut().clear()
+    oom(sp.failed_mut().extend_from_slice(g.failed.as_slice()))?
+    let rp = sp.root_pkg
+    match sp.pkg_mut(rp) {
+        Some(r) => {
+            r.deps_mut().clear()
+            oom(r.deps_mut().extend_from_slice(g.root_deps.as_slice()))?
+            r.dev_deps_mut().clear()
+            oom(r.dev_deps_mut().extend_from_slice(g.root_dev_deps.as_slice()))?
+        },
+        None => {},
+    }
+    var roots = List(SourceRoot).init(heap.page())
+    errdefer roots.deinit()
+    for i in g.packages.as_slice() {
+        let (name, n) = match sp.packages.get(i as usize) {
+            Some(p) => (p.name, p.roots.len()),
+            None => continue,
+        }
+        var k: usize = 0
+        while k < n {
+            let d = match sp.packages.get(i as usize) {
+                Some(p) => *(p.roots.get(k) ?? break),
+                None => break,
+            }
+            k = k +% 1
+            let real = real_of(ds, d)?
+            oom(roots.push(SourceRoot {
+                dir: d,
+                real: real,
+                prefix: name,
+                kind: project.RootKind.Dep,
+                pkg: Some(i)
+            }))?
+        }
+    }
+    oom(sp.source_roots_mut().extend_from_slice(roots.as_slice()))?
+    roots.deinit()
+    Ok({})
+}
+
+// port-partial: deps.Request (8x in progress)
+/// A dependency entry to resolve: `spec`, the package that wrote it (None:
+/// the root), the chain of names from the root (a range of
+/// `Resolver.chains`).
+const Request = struct {
+    spec: DepSpec,
+    requester: ?u32,
+    c0: u32,
+    c1: u32,
+}
+
+// port-partial: deps.Request.__init__ (8x in progress)
+// (A struct literal.)
+
+// port-partial: deps.chain_text (8x in progress)
+fn chain_text(ds: &mut Diagnostics, chain: []Text, name: Text) Abort!void {
+    for c in chain {
+        ds.push_text(c)?
+        ds.push(" -> ")?
+    }
+    ds.push_text(name)
+}
+
+// port-partial: deps.spec_source_text (8x in progress)
+fn spec_source_text(ds: &mut Diagnostics, spec: &DepSpec) Abort!void {
+    match spec.path {
+        Some(p) => {
+            ds.push("path `")?
+            ds.push_text(p)?
+            return ds.push("`")
+        },
+        None => {},
+    }
+    let (kind, value) = project.dep_ref(*spec)
+    ds.push("git `")?
+    ds.push_text(spec.git ?? diagnostics.EMPTY)?
+    ds.push("` (")?
+    ds.push(kind_name(kind))?
+    ds.push(" `")?
+    ds.push_text(value)?
+    ds.push("`)")
+}
+
+// port-partial: deps.Resolver (8x in progress)
+/// One run of the resolution (mode "build" or "fetch").
+pub const Resolver = linear struct {
+    pub manifest: u32,
+    pub fetch: bool,
+    pub cache: Text,
+    pub offline: bool,
+    pub update_all: bool,
+    pub update_names: List(Text),
+    pub lock: Lock,
+    pub has_lock: bool,
+    pub lock_read: bool,
+    pub lock_failed: bool,
+    pub graph: Graph,
+    pub fetched: List(Text),
+    pub cache_failed: bool,
+    pub root_real: Text,
+    chains: List(Text),
+
+    pub fn deinit(self: Self) Graph {
+        let Resolver {
+            manifest: _,
+            fetch: _,
+            cache: _,
+            offline: _,
+            update_all: _,
+            update_names,
+            lock,
+            has_lock: _,
+            lock_read: _,
+            lock_failed: _,
+            graph,
+            fetched,
+            cache_failed: _,
+            root_real: _,
+            chains,
+        } = self
+        update_names.deinit()
+        lock.deinit()
+        fetched.deinit()
+        chains.deinit()
+        graph
+    }
+}
+
+fn mdir(sp: &SearchPath, i: u32) Text {
+    match sp.manifests.get(i as usize) {
+        Some(m) => m.dir,
+        None => diagnostics.EMPTY,
+    }
+}
+
+fn mname(sp: &SearchPath, i: u32) ?Text {
+    match sp.manifests.get(i as usize) {
+        Some(m) => m.name,
+        None => None,
+    }
+}
+
+// port-partial: deps.Resolver.__init__ (8x in progress)
+pub fn new_resolver(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    manifest: u32,
+    fetch: bool,
+    cache: Text,
+) Abort!Resolver {
+    let d = ds.get_text(mdir(sp, manifest))
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    put(&mut b, if d.len == 0 { "." } else { d })?
+    let rr = real_text(ds, b.as_slice())?
+    b.deinit()
+    Ok(Resolver {
+        manifest: manifest,
+        fetch: fetch,
+        cache: cache,
+        offline: false,
+        update_all: false,
+        update_names: List(Text).init(heap.page()),
+        lock: Lock.init(),
+        has_lock: false,
+        lock_read: false,
+        lock_failed: false,
+        graph: Graph.init(),
+        fetched: List(Text).init(heap.page()),
+        cache_failed: false,
+        root_real: rr,
+        chains: List(Text).init(heap.page()),
+    })
+}
+
+// port-partial: deps.Resolver.fail (8x in progress)
+fn fail(
+    r: &mut Resolver,
+    ds: &mut Diagnostics,
+    code: []u8,
+    message: Text,
+    span: ?Span,
+    label: []u8,
+    notes: []Text,
+    help: []u8,
+) Abort!void {
+    r.graph.ok = false
+    let l = ds.text(label)?
+    let h: ?Text = if help.len == 0 { None } else { Some(ds.text(help)?) }
+    let _ = ds.error_full(code, message, span, l, &NO_LABELS, notes, h)?
+    Ok({})
+}
+
+// port-partial: deps.Resolver.lock_path (8x in progress)
+fn lock_path(ds: &Diagnostics, sp: &SearchPath, r: &Resolver, out: &mut List(u8)) Abort!void {
+    join(out, ds.get_text(mdir(sp, r.manifest)), LOCK_NAME)
+}
+
+// port-partial: deps.Resolver.get_lock (8x in progress)
+/// Reads the lock once; true if there is one (`r.lock`).
+fn get_lock(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, r: &mut Resolver) Abort!bool {
+    if not r.lock_read {
+        r.lock_read = true
+        var p = List(u8).init(heap.page())
+        errdefer p.deinit()
+        lock_path(ds, sp, r, &mut p)?
+        let before = ds.error_count()
+        let got = read_lock(env, ds, p.as_slice(), &mut r.lock)?
+        p.deinit()
+        r.has_lock = match got { LockRead.Good => true, _ => false }
+        if ds.error_count() > before {
+            r.graph.ok = false
+            r.lock_failed = true
+        }
+    }
+    Ok(r.has_lock)
+}
+
+fn push_chain(r: &mut Resolver, xs: []Text, more: ?Text) Abort!(u32, u32) {
+    let a = u32.try_from(r.chains.len()) ?? 0
+    for x in xs { oom(r.chains.push(x))? }
+    match more {
+        Some(m) => oom(r.chains.push(m))?,
+        None => {},
+    }
+    Ok((a, u32.try_from(r.chains.len()) ?? 0))
+}
+
+fn chain_of_req(r: &Resolver, req: &Request) []Text { sub_texts(&r.chains, req.c0, req.c1) }
+
+// port-partial: deps.Resolver.run (8x in progress)
+/// Resolves the graph breadth first.
+pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolver) Abort!void {
+    let root_name = match mname(sp, r.manifest) {
+        Some(n) => n,
+        None => ds.text("(root)")?,
+    }
+    var queue = List(Request).init(heap.page())
+    errdefer queue.deinit()
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    var specs = List(DepSpec).init(heap.page())
+    errdefer specs.deinit()
+    match sp.manifests.get(r.manifest as usize) {
+        Some(m) => oom(specs.extend_from_slice(m.dependencies.as_slice()))?,
+        None => {},
+    }
+    let ndeps = specs.len()
+    match sp.manifests.get(r.manifest as usize) {
+        Some(m) => oom(specs.extend_from_slice(m.dev_dependencies.as_slice()))?,
+        None => {},
+    }
+    var k: usize = 0
+    while k < specs.len() {
+        let spec = *(specs.get(k) ?? break)
+        k = k +% 1
+        if k > ndeps {
+            var dup = false
+            for n in names.as_slice() {
+                if ds.text_eq(n, spec.name) { dup = true }
+            }
+            if dup {
+                let m = ds.mark()
+                ds.push("the package `")?
+                ds.push_text(spec.name)?
+                ds.push("` is in both `[dependencies]` and `[dev-dependencies]`")?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "D008",
+                    t,
+                    spec.span,
+                    "second entry",
+                    &NO_NOTES,
+                    "a `[dependencies]` entry is visible to `tests/` too: remove this one (decisions D-429)",
+                )?
+                oom(r.graph.failed.push(spec.name))?
+                continue
+            }
+        } else {
+            oom(names.push(spec.name))?
+        }
+        let (c0, c1) = push_chain(r, &[root_name], None)?
+        oom(queue.push(Request { spec: spec, requester: None, c0: c0, c1: c1 }))?
+    }
+    var i: usize = 0
+    while i < queue.len() {
+        let req = *(queue.get(i) ?? break)
+        i = i +% 1
+        let errors = ds.error_count()
+        let pkg = resolve_request(env, ds, sp, r, &req)?
+        if ds.error_count() > errors { oom(r.graph.failed.push(req.spec.name))? }
+        let pi = pkg ?? continue
+        let (pname, pman) = match sp.packages.get(pi as usize) {
+            Some(p) => (p.name, p.manifest),
+            None => continue,
+        }
+        let mi = pman ?? continue
+        specs.clear()
+        match sp.manifests.get(mi as usize) {
+            Some(m) => oom(specs.extend_from_slice(m.dependencies.as_slice()))?,
+            None => {},
+        }
+        var chain = List(Text).init(heap.page())
+        errdefer chain.deinit()
+        match sp.packages.get(pi as usize) {
+            Some(p) => oom(chain.extend_from_slice(p.chain.as_slice()))?,
+            None => {},
+        }
+        for s in specs.as_slice() {
+            if ds.text_eq(s.name, pname) {
+                let m = ds.mark()
+                ds.push("the package `")?
+                ds.push_text(pname)?
+                ds.push("` depends on itself")?
+                let t = ds.since(m)
+                let m2 = ds.mark()
+                ds.push("`")?
+                ds.push_text(pname)?
+                ds.push("` is required by ")?
+                let cs = chain.as_slice()
+                chain_text(ds, cs.slice(0, cs.len.saturating_sub(1)) ?? cs, pname)?
+                let n = ds.since(m2)
+                fail(
+                    r,
+                    ds,
+                    "D008",
+                    t,
+                    s.span,
+                    "a cycle",
+                    &[n],
+                    "remove the entry (decisions D-424, D-429)",
+                )?
+                continue
+            }
+            let (c0, c1) = push_chain(r, chain.as_slice(), None)?
+            oom(queue.push(Request { spec: s, requester: Some(pi), c0: c0, c1: c1 }))?
+        }
+        chain.deinit()
+    }
+    find_cycles(ds, sp, r)?
+    mark_dev_only(sp, r)?
+    specs.deinit()
+    names.deinit()
+    queue.deinit()
+    Ok({})
+}
+
+fn push_unique(xs: &mut List(u32), v: u32) Abort!void {
+    if mem.index_of(u32, xs.as_slice(), v).is_none() { oom(xs.push(v))? }
+    Ok({})
+}
+
+// port-partial: deps.Resolver.add_edge (8x in progress)
+fn add_edge(sp: &mut SearchPath, r: &mut Resolver, req: &Request, pkg: u32) Abort!void {
+    match req.requester {
+        None => {
+            if req.spec.dev {
+                push_unique(&mut r.graph.root_dev_deps, pkg)
+            } else {
+                push_unique(&mut r.graph.root_deps, pkg)
+            }
+        },
+        Some(q) => match sp.pkg_mut(q) {
+            Some(p) => push_unique(p.deps_mut(), pkg),
+            None => Ok({}),
+        },
+    }
+}
+
+// port-partial: deps.Resolver.resolve_request (8x in progress)
+fn resolve_request(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+) Abort!?u32 {
+    match by_name(ds, sp, &r.graph, ds.get_text(req.spec.name)) {
+        Some(e) => return merge_with_existing(env, ds, sp, r, req, e),
+        None => {},
+    }
+    let pkg = load_package(env, ds, sp, r, req)? ?? return Ok(None)
+    oom(r.graph.packages.push(pkg))?
+    add_edge(sp, r, req, pkg)?
+    Ok(Some(pkg))
+}
+
+fn source_text(ds: &mut Diagnostics, p: &PackageInfo) Abort!void {
+    if p.url.len != 0 {
+        ds.push("git `")?
+        ds.push_text(p.url)?
+        ds.push("` at ")?
+        let c = ds.pool.sub(p.commit, 0, if p.commit.len < 12 { p.commit.len } else { 12 })
+        ds.push_text(c)
+    } else {
+        ds.push("path `")?
+        ds.push_text(p.dir)?
+        ds.push("`")
+    }
+}
+
+// port-partial: deps.source_text (8x in progress)
+// (source_text above, writing into the pool.)
+
+// port-partial: deps.Resolver.merge_with_existing (8x in progress)
+fn merge_with_existing(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    existing: u32,
+) Abort!?u32 {
+    let spec = req.spec
+    let same = same_source(env, ds, sp, r, req, existing)? ?? return Ok(None)
+    let (direct, ename, eversion) = match sp.packages.get(existing as usize) {
+        Some(p) => (p.spec.is_some() and p.chain.len() == 2, p.name, p.version),
+        None => return Ok(None),
+    }
+    if not same and not direct {
+        let m = ds.mark()
+        ds.push("the package `")?
+        ds.push_text(spec.name)?
+        ds.push("` is required from two different sources")?
+        let t = ds.since(m)
+        let m1 = ds.mark()
+        ds.push("first: ")?
+        match sp.packages.get(existing as usize) {
+            Some(p) => {
+                let cs = p.chain.as_slice()
+                chain_text(ds, cs.slice(0, cs.len.saturating_sub(1)) ?? cs, ename)?
+                ds.push(" (")?
+                source_text(ds, p)?
+                ds.push(")")?
+            },
+            None => {},
+        }
+        let n1 = ds.since(m1)
+        let m2 = ds.mark()
+        ds.push("second: ")?
+        chain_text(ds, chain_of_req(r, req), spec.name)?
+        ds.push(" (")?
+        spec_source_text(ds, &spec)?
+        ds.push(")")?
+        let n2 = ds.since(m2)
+        fail(
+            r,
+            ds,
+            "D008",
+            t,
+            spec.span,
+            "second source",
+            &[n1, n2],
+            "a package has one source in a build: make both entries name the same one, or name it in the root `[dependencies]` to override (decisions D-424)",
+        )?
+        return Ok(None)
+    }
+    if spec.version.is_some() and eversion.len != 0 {
+        let _ = check_version(ds, sp, r, &spec, existing)?
+    }
+    add_edge(sp, r, req, existing)?
+    Ok(None)  // its own dependencies were queued when it was loaded
+}
+
+// port-partial: deps.Resolver.same_source (8x in progress)
+fn same_source(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    existing: u32,
+) Abort!?bool {
+    let spec = req.spec
+    if spec.path.is_some() {
+        var d = List(u8).init(heap.page())
+        errdefer d.deinit()
+        if not path_dir(ds, sp, r, req, &mut d)? {
+            d.deinit()
+            return Ok(None)
+        }
+        let rt = real_text(ds, d.as_slice())?
+        d.deinit()
+        let same = match sp.packages.get(existing as usize) {
+            Some(p) => ds.text_eq(rt, p.real),
+            None => false,
+        }
+        return Ok(Some(same))
+    }
+    let git = spec.git ?? diagnostics.EMPTY
+    let (eurl, esub, espec, ecommit) = match sp.packages.get(existing as usize) {
+        Some(p) => (p.url, p.subdir, p.spec, p.commit),
+        None => return Ok(None),
+    }
+    if not ds.text_eq(eurl, git) or esub.len != 0 { return Ok(Some(false)) }
+    let (ekind, evalue) = match espec {
+        Some(s) => project.dep_ref(s),
+        None => (RefKind.NoRef, diagnostics.EMPTY),
+    }
+    let (kind, value) = project.dep_ref(spec)
+    if kind_name(kind).ptr == kind_name(ekind).ptr and
+        eq(kind_name(kind), kind_name(ekind)) and
+        ds.text_eq(value, evalue) {
+        return Ok(Some(true))
+    }
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    var mirror = List(u8).init(heap.page())
+    errdefer mirror.deinit()
+    var commit = List(u8).init(heap.page())
+    errdefer commit.deinit()
+    var cache = List(u8).init(heap.page())
+    errdefer cache.deinit()
+    put(&mut cache, ds.get_text(r.cache))?
+    var gs = List(u8).init(heap.page())
+    errdefer gs.deinit()
+    put(&mut gs, ds.get_text(git))?
+    var vs = List(u8).init(heap.page())
+    errdefer vs.deinit()
+    put(&mut vs, ds.get_text(value))?
+    var g = existing_mirror(env, cache.as_slice(), gs.as_slice(), &mut mirror, &mut why)?
+    if is_ok(g) {
+        g = resolve_ref(env, mirror.as_slice(), kind, vs.as_slice(), &mut commit, &mut why)?
+    }
+    let result = if is_ok(g) {
+        Some(eq(commit.as_slice(), ds.get_text(ecommit)))
+    } else {
+        let m = ds.mark()
+        ds.push("cannot compare the ")?
+        ds.push(kind_name(kind))?
+        ds.push(" `")?
+        ds.push_text(value)?
+        ds.push("` of `")?
+        ds.push_text(spec.name)?
+        ds.push("` with the locked commit: ")?
+        ds.push(why.as_slice())?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "D009",
+            t,
+            spec.span,
+            "here",
+            &NO_NOTES,
+            "run `charmi0 fetch` (decisions D-424)",
+        )?
+        None
+    }
+    vs.deinit()
+    gs.deinit()
+    cache.deinit()
+    commit.deinit()
+    mirror.deinit()
+    why.deinit()
+    Ok(result)
+}
+
+// port-partial: deps.Resolver.check_version (8x in progress)
+fn check_version(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    pkg: u32,
+) Abort!bool {
+    let sv = spec.version ?? return Ok(true)
+    let pv = match sp.packages.get(pkg as usize) {
+        Some(p) => p.version,
+        None => return Ok(true),
+    }
+    let req = project.parse_requirement(ds.get_text(sv)) ?? return Ok(true)
+    let have = project.parse_version(ds.get_text(pv)) ?? return Ok(true)
+    if not project.version_matches(req, have) {
+        let m = ds.mark()
+        ds.push("the package `")?
+        ds.push_text(spec.name)?
+        ds.push("` is version ")?
+        ds.push_text(pv)?
+        ds.push(", but `")?
+        ds.push_text(spec.manifest)?
+        ds.push("` requires `")?
+        ds.push_text(sv)?
+        ds.push("`")?
+        let t = ds.since(m)
+        let m2 = ds.mark()
+        ds.push("required by ")?
+        var ch = List(Text).init(heap.page())
+        errdefer ch.deinit()
+        chain_of(ds, sp, r, spec, &mut ch)?
+        chain_text(ds, ch.as_slice(), spec.name)?
+        ch.deinit()
+        let n = ds.since(m2)
+        fail(
+            r,
+            ds,
+            "D008",
+            t,
+            spec.span,
+            "version mismatch",
+            &[n],
+            "change the `version` requirement, or the dependency (decisions D-424)",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+// port-partial: deps.Resolver.chain_of (8x in progress)
+fn chain_of(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &Resolver,
+    spec: &DepSpec,
+    out: &mut List(Text),
+) Abort!void {
+    for i in r.graph.packages.as_slice() {
+        let p = sp.packages.get(i as usize) ?? continue
+        let mi = p.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        if ds.text_eq(m.path, spec.manifest) {
+            return oom(out.extend_from_slice(p.chain.as_slice()))
+        }
+    }
+    let n = match mname(sp, r.manifest) {
+        Some(n) => n,
+        None => ds.text("(root)")?,
+    }
+    oom(out.push(n))
+}
+
+fn starts_dir(real: []u8, dir: []u8) bool {
+    eq(real, dir) or (mem.starts_with(u8, real, dir) and byte(real, dir.len) == 47)
+}
+
+// port-partial: deps.Resolver.path_dir (8x in progress)
+/// The directory a `path` entry names into `out`; false after D008.
+fn path_dir(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    out: &mut List(u8),
+) Abort!bool {
+    let spec = req.spec
+    let sp_path = spec.path ?? diagnostics.EMPTY
+    var base = List(u8).init(heap.page())
+    errdefer base.deinit()
+    var checkout = diagnostics.EMPTY
+    var rname = diagnostics.EMPTY
+    match req.requester {
+        Some(q) => match sp.packages.get(q as usize) {
+            Some(p) => {
+                put(&mut base, ds.get_text(p.dir))?
+                checkout = p.checkout
+                rname = p.name
+            },
+            None => {},
+        },
+        None => put(&mut base, dirname(ds.get_text(spec.manifest)))?,
+    }
+    var rb = List(u8).init(heap.page())
+    errdefer rb.deinit()
+    realpath_into(if base.len() == 0 { "." } else { base.as_slice() }, &mut rb)?
+    var j = List(u8).init(heap.page())
+    errdefer j.deinit()
+    join(&mut j, rb.as_slice(), ds.get_text(sp_path))?
+    out.clear()
+    project.normpath(j.as_slice(), out)?
+    var ok = true
+    if req.requester.is_some() and checkout.len != 0 {
+        var real = List(u8).init(heap.page())
+        errdefer real.deinit()
+        realpath_into(out.as_slice(), &mut real)?
+        if not starts_dir(real.as_slice(), ds.get_text(checkout)) {
+            let m = ds.mark()
+            ds.push("the path dependency `")?
+            ds.push_text(spec.name)?
+            ds.push("` of the git package `")?
+            ds.push_text(rname)?
+            ds.push("` leaves its checkout")?
+            let t = ds.since(m)
+            let m2 = ds.mark()
+            ds.push("`")?
+            ds.push_text(sp_path)?
+            ds.push("` is `")?
+            ds.push(out.as_slice())?
+            ds.push("`")?
+            let n = ds.since(m2)
+            fail(
+                r,
+                ds,
+                "D008",
+                t,
+                spec.span,
+                "outside the checkout",
+                &[n],
+                "a git package's path dependencies must stay inside its repository (decisions D-424)",
+            )?
+            ok = false
+        }
+        real.deinit()
+    }
+    j.deinit()
+    rb.deinit()
+    base.deinit()
+    Ok(ok)
+}
+
+/// What a git package resolved to (`git_package`'s tuple).
+const GitPkg = struct {
+    dir: Text,
+    url: Text,
+    commit: Text,
+    hash: Text,
+}
+
+// `os.path.relpath(path, start)` for normalized absolute paths.
+fn relpath(path: []u8, start: []u8, out: &mut List(u8)) Abort!void {
+    var pc = List([]u8).init(heap.page())
+    errdefer pc.deinit()
+    var sc = List([]u8).init(heap.page())
+    errdefer sc.deinit()
+    comps(path, &mut pc)?
+    comps(start, &mut sc)?
+    var n: usize = 0
+    while n < pc.len() and n < sc.len() and eq(wget(&pc, n), wget(&sc, n)) { n = n +% 1 }
+    var first = true
+    var k = n
+    while k < sc.len() {
+        if not first { put(out, "/")? }
+        first = false
+        put(out, "..")?
+        k = k +% 1
+    }
+    k = n
+    while k < pc.len() {
+        if not first { put(out, "/")? }
+        first = false
+        put(out, wget(&pc, k))?
+        k = k +% 1
+    }
+    if first { put(out, ".")? }
+    sc.deinit()
+    pc.deinit()
+    Ok({})
+}
+
+fn comps(p: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i <= p.len {
+        var j = i
+        while j < p.len and byte(p, j) != 47 { j = j +% 1 }
+        if j > i { oom(out.push(sub(p, i, j)))? }
+        i = j +% 1
+    }
+    Ok({})
+}
+
+// port-partial: deps.Resolver.load_package (8x in progress)
+fn load_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+) Abort!?u32 {
+    let spec = req.spec
+    var pkg_dir = List(u8).init(heap.page())
+    errdefer pkg_dir.deinit()
+    var url = diagnostics.EMPTY
+    var commit = diagnostics.EMPTY
+    var hash = diagnostics.EMPTY
+    var checkout = diagnostics.EMPTY
+    var subdir = diagnostics.EMPTY
+    if spec.path.is_some() {
+        if not path_dir(ds, sp, r, req, &mut pkg_dir)? {
+            pkg_dir.deinit()
+            return Ok(None)
+        }
+        match req.requester {
+            Some(q) => {
+                let p = match sp.packages.get(q as usize) {
+                    Some(p) => (p.checkout, p.url, p.commit, p.hash),
+                    None => (
+                        diagnostics.EMPTY,
+                        diagnostics.EMPTY,
+                        diagnostics.EMPTY,
+                        diagnostics.EMPTY,
+                    ),
+                }
+                let (co, u, c, h) = p
+                if co.len != 0 {
+                    checkout = co
+                    url = u
+                    commit = c
+                    hash = h
+                    var real = List(u8).init(heap.page())
+                    errdefer real.deinit()
+                    realpath_into(pkg_dir.as_slice(), &mut real)?
+                    var rel = List(u8).init(heap.page())
+                    errdefer rel.deinit()
+                    var cos = List(u8).init(heap.page())
+                    errdefer cos.deinit()
+                    put(&mut cos, ds.get_text(co))?
+                    relpath(real.as_slice(), cos.as_slice(), &mut rel)?
+                    subdir = ds.text(rel.as_slice())?
+                    cos.deinit()
+                    rel.deinit()
+                    real.deinit()
+                }
+            },
+            None => {},
+        }
+    } else {
+        let got = git_package(env, ds, sp, r, &spec)? ?? {
+            pkg_dir.deinit()
+            return Ok(None)
+        }
+        put(&mut pkg_dir, ds.get_text(got.dir))?
+        url = got.url
+        commit = got.commit
+        hash = got.hash
+        checkout = real_text(ds, pkg_dir.as_slice())?
+    }
+    var mpath = List(u8).init(heap.page())
+    errdefer mpath.deinit()
+    join(&mut mpath, pkg_dir.as_slice(), project.MANIFEST_NAME)?
+    if not is_file(env, mpath.as_slice()) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` has no `charmi.toml` in `")?
+        ds.push(pkg_dir.as_slice())?
+        ds.push("`")?
+        let t = ds.since(m)
+        let m2 = ds.mark()
+        ds.push("required by ")?
+        chain_text(ds, chain_of_req(r, req), spec.name)?
+        let n = ds.since(m2)
+        fail(
+            r,
+            ds,
+            "D008",
+            t,
+            spec.span,
+            "not a package",
+            &[n],
+            "a dependency is a directory with a `charmi.toml` that names it (decisions D-424)",
+        )?
+        mpath.deinit()
+        pkg_dir.deinit()
+        return Ok(None)
+    }
+    let before = ds.error_count()
+    let mi = project.read_manifest(env, ds, sp, mpath.as_slice(), true)?
+    mpath.deinit()
+    let mi = match mi {
+        Some(m) => m,
+        None => {
+            r.graph.ok = false
+            pkg_dir.deinit()
+            return Ok(None)
+        },
+    }
+    if ds.error_count() > before {
+        r.graph.ok = false
+        pkg_dir.deinit()
+        return Ok(None)
+    }
+    let pd = ds.text(pkg_dir.as_slice())?
+    pkg_dir.deinit()
+    make_package(env, ds, sp, r, req, mi, pd, url, commit, hash, checkout, subdir)
+}
+
+// port-partial: deps.Resolver.make_package (8x in progress)
+fn make_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    mi: u32,
+    pkg_dir: Text,
+    url: Text,
+    commit: Text,
+    hash: Text,
+    checkout: Text,
+    subdir: Text,
+) Abort!?u32 {
+    let spec = req.spec
+    let m0 = ds.mark()
+    ds.push("required by ")?
+    chain_text(ds, chain_of_req(r, req), spec.name)?
+    let where_ = ds.since(m0)
+    let (name, version) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.name, m.version),
+        None => return Ok(None),
+    }
+    let (n, v) = match (name, version) {
+        (Some(n), Some(v)) => (n, v),
+        _ => {
+            let m = ds.mark()
+            ds.push("the dependency `")?
+            ds.push_text(spec.name)?
+            ds.push("` in `")?
+            ds.push_text(pkg_dir)?
+            ds.push("` has no `[package] ")?
+            ds.push(if name.is_none() { "name" } else { "version" })?
+            ds.push("`")?
+            let t = ds.since(m)
+            fail(
+                r,
+                ds,
+                "D008",
+                t,
+                spec.span,
+                "not a package",
+                &[where_],
+                "a dependency needs `name` and `version` in `[package]` (decisions D-424)",
+            )?
+            return Ok(None)
+        },
+    }
+    var norm = List(u8).init(heap.page())
+    errdefer norm.deinit()
+    for b in ds.get_text(n) { oom(norm.push(if b == 45 { 95 } else { b }))? }
+    if not eq(norm.as_slice(), ds.get_text(spec.name)) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is the package `")?
+        ds.push_text(n)?
+        ds.push("`")?
+        let t = ds.since(m)
+        var help = List(u8).init(heap.page())
+        errdefer help.deinit()
+        put(&mut help, "write the key as `")?
+        put(&mut help, norm.as_slice())?
+        put(&mut help, "`: it is the package's name with `-` as `_` (decisions D-424)")?
+        fail(r, ds, "D008", t, spec.span, "name mismatch", &[where_], help.as_slice())?
+        help.deinit()
+        norm.deinit()
+        return Ok(None)
+    }
+    norm.deinit()
+    if project.parse_version(ds.get_text(v)).is_none() {
+        let m = ds.mark()
+        ds.push("the package `")?
+        ds.push_text(n)?
+        ds.push("` has the version `")?
+        ds.push_text(v)?
+        ds.push("`, which is not a version number")?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "D008",
+            t,
+            spec.span,
+            "bad version",
+            &[where_],
+            "write `version = \"1.2.3\"` in its `[package]` (decisions D-424)",
+        )?
+        return Ok(None)
+    }
+    let real = real_of(ds, pkg_dir)?
+    let source = if url.len != 0 {
+        let m = ds.mark()
+        ds.push("git+")?
+        ds.push_text(url)?
+        ds.since(m)
+    } else {
+        var rel = List(u8).init(heap.page())
+        errdefer rel.deinit()
+        var rd = List(u8).init(heap.page())
+        errdefer rd.deinit()
+        put(&mut rd, ds.get_text(mdir(sp, r.manifest)))?
+        var pd = List(u8).init(heap.page())
+        errdefer pd.deinit()
+        put(&mut pd, ds.get_text(pkg_dir))?
+        relative_source(ds, rd.as_slice(), pd.as_slice(), &mut rel)?
+        let m = ds.mark()
+        ds.push("path+")?
+        ds.push(rel.as_slice())?
+        pd.deinit()
+        rd.deinit()
+        rel.deinit()
+        ds.since(m)
+    }
+    var info = PackageInfo.init(ds.alloc(), spec.name, pkg_dir, real, Some(mi), PackageKind.Dep)
+    for c in chain_of_req(r, req) { let _ = info.chain_mut().push(c) }
+    let _ = info.chain_mut().push(spec.name)
+    info.set_dep_fields(v, spec, source, url, commit, hash, subdir, checkout)
+    let pi = project.push_package(sp, info)?
+    if spec.version.is_some() and not check_version(ds, sp, r, &spec, pi)? { return Ok(None) }
+    if ds.text_eq(real, r.root_real) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is the root package itself")?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "D008",
+            t,
+            spec.span,
+            "a cycle",
+            &[where_],
+            "remove the entry (decisions D-424)",
+        )?
+        return Ok(None)
+    }
+    match mname(sp, r.manifest) {
+        Some(rn) => {
+            var rnorm = List(u8).init(heap.page())
+            errdefer rnorm.deinit()
+            for b in ds.get_text(rn) { oom(rnorm.push(if b == 45 { 95 } else { b }))? }
+            let same = eq(rnorm.as_slice(), ds.get_text(spec.name))
+            rnorm.deinit()
+            if same {
+                let m = ds.mark()
+                ds.push("the dependency `")?
+                ds.push_text(spec.name)?
+                ds.push("` has the root package's name")?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "D008",
+                    t,
+                    spec.span,
+                    "same name as the root",
+                    &[where_],
+                    "every package of a build has its own name: rename one of them (decisions D-429)",
+                )?
+                return Ok(None)
+            }
+        },
+        None => {},
+    }
+    if not check_roots_inside(ds, sp, r, pi, mi, req)? { return Ok(None) }
+    note_ignored(ds, sp, mi)?
+    Ok(Some(pi))
+}
+
+// port-partial: deps.Resolver.check_roots_inside (8x in progress)
+fn check_roots_inside(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    pi: u32,
+    mi: u32,
+    req: &Request,
+) Abort!bool {
+    let (pdir, pname) = match sp.packages.get(pi as usize) {
+        Some(p) => (p.dir, p.name),
+        None => return Ok(false),
+    }
+    let real = real_of(ds, pdir)?
+    var roots = List(Text).init(heap.page())
+    errdefer roots.deinit()
+    var pents = List(Text).init(heap.page())
+    errdefer pents.deinit()
+    let md = mdir(sp, mi)
+    match sp.manifests.get(mi as usize) {
+        Some(m) => {
+            oom(roots.extend_from_slice(m.roots.as_slice()))?
+            oom(pents.extend_from_slice(m.path_entries.as_slice()))?
+        },
+        None => {},
+    }
+    var ok = true
+    var got = List(Text).init(heap.page())
+    errdefer got.deinit()
+    var j = List(u8).init(heap.page())
+    errdefer j.deinit()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    for rt in roots.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(md), ds.get_text(rt))?
+        project.normpath(j.as_slice(), &mut d)?
+        let rr = real_text(ds, d.as_slice())?
+        if not starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            let m = ds.mark()
+            ds.push("the source root `")?
+            ds.push_text(rt)?
+            ds.push("` of the dependency `")?
+            ds.push_text(pname)?
+            ds.push("` is outside the package")?
+            let t = ds.since(m)
+            let m2 = ds.mark()
+            ds.push("it is `")?
+            ds.push(d.as_slice())?
+            ds.push("`")?
+            let n = ds.since(m2)
+            fail(
+                r,
+                ds,
+                "D008",
+                t,
+                req.spec.span,
+                "root outside the package",
+                &[n],
+                "a dependency's `[source] roots` must be inside its directory (decisions D-424)",
+            )?
+            ok = false
+        } else {
+            let dt = ds.text(d.as_slice())?
+            oom(got.push(dt))?
+        }
+    }
+    for rt in pents.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(md), ds.get_text(rt))?
+        project.normpath(j.as_slice(), &mut d)?
+        let rr = real_text(ds, d.as_slice())?
+        if starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            var dup = false
+            for g in got.as_slice() {
+                if eq(ds.get_text(g), d.as_slice()) { dup = true }
+            }
+            if not dup {
+                let dt = ds.text(d.as_slice())?
+                oom(got.push(dt))?
+            }
+        }
+    }
+    match sp.pkg_mut(pi) {
+        Some(p) => oom(p.roots_mut().extend_from_slice(got.as_slice()))?,
+        None => {},
+    }
+    d.deinit()
+    j.deinit()
+    got.deinit()
+    pents.deinit()
+    roots.deinit()
+    Ok(ok)
+}
+
+// port-partial: deps.Resolver.note_ignored (8x in progress)
+fn note_ignored(ds: &mut Diagnostics, sp: &SearchPath, mi: u32) Abort!void {
+    let m = sp.manifests.get(mi as usize) ?? return Ok({})
+    let (mpath, mdir_, main_span, main_stack, source) = (
+        m.path,
+        m.dir,
+        m.main_span,
+        m.main_stack,
+        m.source,
+    )
+    var pents = List(Text).init(heap.page())
+    errdefer pents.deinit()
+    oom(pents.extend_from_slice(m.path_entries.as_slice()))?
+    let real = real_of(ds, mdir_)?
+    match main_span {
+        Some(s) => {
+            let k = ds.mark()
+            ds.push("`package.main` in `")?
+            ds.push_text(mpath)?
+            ds.push("` is ignored: a dependency has no entry point")?
+            let t = ds.since(k)
+            let _ = ds.note(t, Some(s), None)?
+        },
+        None => {},
+    }
+    if main_stack.is_some() {
+        let span = project.key_span(ds, source, "package", "main-stack")
+        let k = ds.mark()
+        ds.push("`package.main-stack` in `")?
+        ds.push_text(mpath)?
+        ds.push("` is ignored: only the root package sets the stack")?
+        let t = ds.since(k)
+        let _ = ds.note(t, span, None)?
+    }
+    var j = List(u8).init(heap.page())
+    errdefer j.deinit()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    for rt in pents.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(mdir_), ds.get_text(rt))?
+        project.normpath(j.as_slice(), &mut d)?
+        let rr = real_text(ds, d.as_slice())?
+        if not starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            let span = project.key_span(ds, source, "source", "path")
+            let k = ds.mark()
+            ds.push("`source.path` entry `")?
+            ds.push_text(rt)?
+            ds.push("` in `")?
+            ds.push_text(mpath)?
+            ds.push("` leaves the package and is ignored")?
+            let t = ds.since(k)
+            let _ = ds.note(t, span, None)?
+        }
+    }
+    d.deinit()
+    j.deinit()
+    pents.deinit()
+    Ok({})
+}
+
+// port-partial: deps.Resolver.git_package (8x in progress)
+fn git_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    if not r.fetch { return git_locked(env, ds, sp, r, spec) }
+    git_fetch(env, ds, sp, r, spec)
+}
+
+// port-partial: deps.Resolver.lock_matches (8x in progress)
+fn lock_matches(ds: &mut Diagnostics, entry: &LockedPackage, spec: &DepSpec) Abort!bool {
+    let (kind, value) = project.dep_ref(*spec)
+    let (ekind, evalue) = locked_ref(entry)
+    let m = ds.mark()
+    ds.push("git+")?
+    ds.push_text(spec.git ?? diagnostics.EMPTY)?
+    let src = ds.since(m)
+    let same = ds.text_eq(entry.source, src)
+    ds.reset(m)
+    Ok(
+        same and
+            eq(kind_name(kind), kind_name(ekind)) and
+            ds.text_eq(value, evalue) and
+            entry.subdir.len == 0,
+    )
+}
+
+fn hash_mismatch(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    commit: Text,
+    a_label: []u8,
+    a: Text,
+    locked: Text,
+    help_a: []u8,
+) Abort!void {
+    let m = ds.mark()
+    ds.push("the package `")?
+    ds.push_text(spec.name)?
+    ds.push("` at ")?
+    ds.push_text(ds.pool.sub(commit, 0, if commit.len < 12 { commit.len } else { 12 }))?
+    ds.push(" has a different content hash than `charmi.lock` says")?
+    let t = ds.since(m)
+    let m1 = ds.mark()
+    ds.push(a_label)?
+    ds.push(" ")?
+    ds.push_text(a)?
+    let n1 = ds.since(m1)
+    let m2 = ds.mark()
+    ds.push("locked ")?
+    ds.push_text(locked)?
+    let n2 = ds.since(m2)
+    var help = List(u8).init(heap.page())
+    errdefer help.deinit()
+    put(&mut help, help_a)?
+    put(&mut help, ds.get_text(spec.name))?
+    put(&mut help, "` (decisions D-424")?
+    put(&mut help, if eq(a_label, "fetched") { ")" } else { ", D-429)" })?
+    fail(r, ds, "D009", t, spec.span, "hash mismatch", &[n1, n2], help.as_slice())?
+    help.deinit()
+    Ok({})
+}
+
+// port-partial: deps.Resolver.git_locked (8x in progress)
+fn git_locked(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    let git = spec.git ?? diagnostics.EMPTY
+    let has = get_lock(env, ds, sp, r)?
+    if r.lock_failed { return Ok(None) }
+    let help = "run `charmi0 fetch` to lock and fetch the dependencies (decisions D-424)"
+    if not has {
+        let m = ds.mark()
+        ds.push("the git dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is not locked: there is no `charmi.lock`")?
+        let t = ds.since(m)
+        fail(r, ds, "D009", t, spec.span, "not locked", &NO_NOTES, help)?
+        return Ok(None)
+    }
+    let entry = lock_get(ds, &r.lock, ds.get_text(spec.name))
+    let matches = match entry {
+        Some(e) => lock_matches(ds, &e, spec)?,
+        None => false,
+    }
+    let e = match entry {
+        Some(e) => if matches { e } else { locked_package(diagnostics.EMPTY) },
+        None => locked_package(diagnostics.EMPTY),
+    }
+    if not matches {
+        let m = ds.mark()
+        ds.push("`charmi.lock` is stale: it does not match the entry `")?
+        ds.push_text(spec.name)?
+        ds.push("` of `")?
+        ds.push_text(spec.manifest)?
+        ds.push("`")?
+        let t = ds.since(m)
+        fail(r, ds, "D009", t, spec.span, "stale lock", &NO_NOTES, help)?
+        return Ok(None)
+    }
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    var cache = List(u8).init(heap.page())
+    errdefer cache.deinit()
+    put(&mut cache, ds.get_text(r.cache))?
+    var nm = List(u8).init(heap.page())
+    errdefer nm.deinit()
+    put(&mut nm, ds.get_text(spec.name))?
+    var cm = List(u8).init(heap.page())
+    errdefer cm.deinit()
+    put(&mut cm, ds.get_text(e.commit))?
+    src_path(cache.as_slice(), nm.as_slice(), cm.as_slice(), &mut d)?
+    let marker = read_marker(env, ds, d.as_slice())?
+    let good = match marker {
+        Some(mk) => ds.text_eq(mk.commit, e.commit) and ds.text_eq(mk.url, git),
+        None => false,
+    }
+    let short = ds.pool.sub(e.commit, 0, if e.commit.len < 12 { e.commit.len } else { 12 })
+    var result: ?GitPkg = None
+    if not good {
+        let m = ds.mark()
+        ds.push("the git dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` (")?
+        ds.push_text(short)?
+        ds.push(") is not in the package cache `")?
+        ds.push_text(r.cache)?
+        ds.push("`")?
+        let t = ds.since(m)
+        fail(r, ds, "D009", t, spec.span, "not cached", &NO_NOTES, help)?
+    } else {
+        let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+        if not ds.text_eq(mh, e.hash) {
+            hash_mismatch(
+                ds,
+                r,
+                spec,
+                e.commit,
+                "cached",
+                mh,
+                e.hash,
+                "the lock was edited or the repository rewritten: run `charmi0 update ",
+            )?
+        } else {
+            var hs = List(u8).init(heap.page())
+            errdefer hs.deinit()
+            put(&mut hs, ds.get_text(e.hash))?
+            if not content_matches(env, ds, d.as_slice(), hs.as_slice())? {
+                let m = ds.mark()
+                ds.push("the cached package `")?
+                ds.push_text(spec.name)?
+                ds.push("` in `")?
+                ds.push(d.as_slice())?
+                ds.push("` does not match its hash")?
+                let t = ds.since(m)
+                let m2 = ds.mark()
+                ds.push("locked ")?
+                ds.push_text(e.hash)?
+                let n = ds.since(m2)
+                fail(
+                    r,
+                    ds,
+                    "D009",
+                    t,
+                    spec.span,
+                    "cache corrupted",
+                    &[n],
+                    "a file of the package cache was changed: run `charmi0 fetch`, which extracts it again (decisions D-429)",
+                )?
+            } else {
+                let dt = ds.text(d.as_slice())?
+                result = Some(GitPkg { dir: dt, url: git, commit: e.commit, hash: e.hash })
+            }
+            hs.deinit()
+        }
+    }
+    cm.deinit()
+    nm.deinit()
+    cache.deinit()
+    d.deinit()
+    Ok(result)
+}
+
+// port-partial: deps.Resolver.git_fetch (8x in progress)
+fn git_fetch(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    let urlt = spec.git ?? diagnostics.EMPTY
+    let _ = get_lock(env, ds, sp, r)?
+    if r.lock_failed { return Ok(None) }
+    let entry = if r.has_lock { lock_get(ds, &r.lock, ds.get_text(spec.name)) } else { None }
+    let (kind, value) = project.dep_ref(*spec)
+    var keep = match entry {
+        Some(e) => lock_matches(ds, &e, spec)?,
+        None => false,
+    }
+    if keep and not is_rev(kind) {
+        var named = false
+        for n in r.update_names.as_slice() {
+            if ds.text_eq(n, spec.name) { named = true }
+        }
+        if r.update_all or named { keep = false }
+    }
+    let e = entry ?? locked_package(diagnostics.EMPTY)
+    // Byte copies of the pool texts (the pool grows while we work).
+    var url = List(u8).init(heap.page())
+    errdefer url.deinit()
+    put(&mut url, ds.get_text(urlt))?
+    var cache = List(u8).init(heap.page())
+    errdefer cache.deinit()
+    put(&mut cache, ds.get_text(r.cache))?
+    var name = List(u8).init(heap.page())
+    errdefer name.deinit()
+    put(&mut name, ds.get_text(spec.name))?
+    var commit = List(u8).init(heap.page())
+    errdefer commit.deinit()
+    var mirror = List(u8).init(heap.page())
+    errdefer mirror.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    var hash = List(u8).init(heap.page())
+    errdefer hash.deinit()
+    var g = Git.Ok
+    var done: ?GitPkg = None
+    var stop = false
+    if keep {
+        put(&mut commit, ds.get_text(e.commit))?
+        src_path(cache.as_slice(), name.as_slice(), commit.as_slice(), &mut d)?
+        let marker = read_marker(env, ds, d.as_slice())?
+        if marker_is(ds, marker, commit.as_slice(), url.as_slice()) {
+            let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+            if not ds.text_eq(mh, e.hash) {
+                hash_mismatch(
+                    ds,
+                    r,
+                    spec,
+                    e.commit,
+                    "cached",
+                    mh,
+                    e.hash,
+                    "the lock was edited or the repository rewritten: run `charmi0 update ",
+                )?
+                stop = true
+            } else {
+                var hs = List(u8).init(heap.page())
+                errdefer hs.deinit()
+                put(&mut hs, ds.get_text(e.hash))?
+                if content_matches(env, ds, d.as_slice(), hs.as_slice())? {
+                    let dt = ds.text(d.as_slice())?
+                    done = Some(GitPkg { dir: dt, url: urlt, commit: e.commit, hash: e.hash })
+                }
+                hs.deinit()
+            }
+        }
+        if not stop and done.is_none() {
+            g = mirror_with(env, ds, r, url.as_slice(), commit.as_slice(), &mut mirror, &mut why)?
+        }
+    } else {
+        g = mirror_for(env, ds, r, url.as_slice(), &mut mirror, &mut why)?
+        if is_ok(g) {
+            var vs = List(u8).init(heap.page())
+            errdefer vs.deinit()
+            put(&mut vs, ds.get_text(value))?
+            g = resolve_ref(env, mirror.as_slice(), kind, vs.as_slice(), &mut commit, &mut why)?
+            vs.deinit()
+        }
+    }
+    if not stop and done.is_none() and is_ok(g) {
+        g = extract(
+            env,
+            ds,
+            cache.as_slice(),
+            mirror.as_slice(),
+            name.as_slice(),
+            url.as_slice(),
+            commit.as_slice(),
+            &mut d,
+            &mut hash,
+            &mut why,
+        )?
+        if is_ok(g) {
+            let ct = ds.text(commit.as_slice())?
+            let ht = ds.text(hash.as_slice())?
+            if keep and not ds.text_eq(ht, e.hash) {
+                hash_mismatch(
+                    ds,
+                    r,
+                    spec,
+                    ct,
+                    "fetched",
+                    ht,
+                    e.hash,
+                    "the repository was rewritten, or the lock edited: run `charmi0 update ",
+                )?
+            } else {
+                let dt = ds.text(d.as_slice())?
+                done = Some(GitPkg { dir: dt, url: urlt, commit: ct, hash: ht })
+            }
+        }
+    }
+    if not stop and done.is_none() {
+        match g {
+            Git.Cache => {
+                if not r.cache_failed {
+                    r.cache_failed = true
+                    let t = ds.text(why.as_slice())?
+                    fail(
+                        r,
+                        ds,
+                        "D009",
+                        t,
+                        spec.span,
+                        "package cache unusable",
+                        &NO_NOTES,
+                        "choose a writable directory with `--package-cache DIR` (decisions D-426, D-429)",
+                    )?
+                } else {
+                    r.graph.ok = false
+                }
+            },
+            Git.Refused => {
+                let m = ds.mark()
+                ds.push("cannot use the git dependency `")?
+                ds.push_text(spec.name)?
+                ds.push("` from `")?
+                ds.push(url.as_slice())?
+                ds.push("`: ")?
+                ds.push(why.as_slice())?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "D009",
+                    t,
+                    spec.span,
+                    "refused",
+                    &NO_NOTES,
+                    "a package's tree must hold only regular files with safe names; fix the repository or pin another commit (decisions D-426, D-429)",
+                )?
+            },
+            Git.Fail => {
+                let m = ds.mark()
+                ds.push("cannot fetch the git dependency `")?
+                ds.push_text(spec.name)?
+                ds.push("` from `")?
+                ds.push(url.as_slice())?
+                ds.push("`: ")?
+                ds.push(why.as_slice())?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "D009",
+                    t,
+                    spec.span,
+                    "fetch failed",
+                    &NO_NOTES,
+                    "check the URL and the ref; `--offline` uses only mirrors already in the package cache (decisions D-424)",
+                )?
+            },
+            Git.Ok => {},
+        }
+    }
+    hash.deinit()
+    d.deinit()
+    why.deinit()
+    mirror.deinit()
+    commit.deinit()
+    name.deinit()
+    cache.deinit()
+    url.deinit()
+    Ok(done)
+}
+
+// port-partial: deps.Resolver.mirror_for (8x in progress)
+fn mirror_for(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var cache = List(u8).init(heap.page())
+    errdefer cache.deinit()
+    put(&mut cache, ds.get_text(r.cache))?
+    var g = Git.Ok
+    if r.offline {
+        g = existing_mirror(env, cache.as_slice(), url, mirror, why)?
+    } else {
+        var seen = false
+        for f in r.fetched.as_slice() {
+            if eq(ds.get_text(f), url) { seen = true }
+        }
+        if not seen {
+            let t = ds.text(url)?
+            oom(r.fetched.push(t))?
+            g = update_mirror(env, cache.as_slice(), url, mirror, why)?
+        } else {
+            mirror.clear()
+            mirror_path(cache.as_slice(), url, mirror)?
+        }
+    }
+    cache.deinit()
+    Ok(g)
+}
+
+// port-partial: deps.Resolver.mirror_with (8x in progress)
+fn mirror_with(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: []u8,
+    commit: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(ds.get_text(r.cache), url, mirror)?
+    var head = List(u8).init(heap.page())
+    errdefer head.deinit()
+    join(&mut head, mirror.as_slice(), "HEAD")?
+    let have = is_file(env, head.as_slice())
+    head.deinit()
+    if have and has_commit(env, mirror.as_slice(), commit)? { return Ok(Git.Ok) }
+    let g = mirror_for(env, ds, r, url, mirror, why)?
+    if not is_ok(g) { return Ok(g) }
+    if not has_commit(env, mirror.as_slice(), commit)? {
+        put(why, "the locked commit ")?
+        put(why, sub(commit, 0, 12))?
+        put(why, " is no longer in the repository (run `charmi0 update NAME` to lock a new one)")?
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}
+
+// port-partial: deps.Resolver.find_cycles (8x in progress)
+/// D008 for a dependency cycle among the packages (iterative).
+fn find_cycles(ds: &mut Diagnostics, sp: &SearchPath, r: &mut Resolver) Abort!void {
+    // state per package index: 0 new, 1 on the path, 2 done.
+    let n = sp.packages.len()
+    var state = List(u8).init(heap.page())
+    errdefer state.deinit()
+    var k: usize = 0
+    while k < n {
+        oom(state.push(0))?
+        k = k +% 1
+    }
+    var reported = List(u8).init(heap.page())
+    errdefer reported.deinit()
+    var path = List(u32).init(heap.page())
+    errdefer path.deinit()
+    var frames = List(u64).init(heap.page())
+    errdefer frames.deinit()
+    var starts = List(u32).init(heap.page())
+    errdefer starts.deinit()
+    oom(starts.extend_from_slice(r.graph.packages.as_slice()))?
+    for start in starts.as_slice() {
+        if byte(state.as_slice(), start as usize) != 0 { continue }
+        match state.get_mut(start as usize) { Some(s) => { *s = 1 }, None => {} }
+        path.clear()
+        oom(path.push(start))?
+        frames.clear()
+        oom(frames.push((start as u64) * 4294967296))?
+        while frames.len() > 0 {
+            let f = frames.pop() ?? break
+            let p = (f / 4294967296).truncate(u32)
+            let idx = (f % 4294967296) as usize
+            let (pdeps_len, q) = match sp.packages.get(p as usize) {
+                Some(pi) => (pi.deps.len(), *(pi.deps.get(idx) ?? &0)),
+                None => (0, 0),
+            }
+            if idx < pdeps_len {
+                oom(frames.push(f +% 1))?
+                let qs = byte(state.as_slice(), q as usize)
+                if qs == 1 {
+                    let at_ = mem.index_of(u32, path.as_slice(), q) ?? 0
+                    var cyc = List(Text).init(heap.page())
+                    errdefer cyc.deinit()
+                    var kk = at_
+                    while kk < path.len() {
+                        let pk = *(path.get(kk) ?? break)
+                        match sp.packages.get(pk as usize) {
+                            Some(x) => oom(cyc.push(x.name))?,
+                            None => {},
+                        }
+                        kk = kk +% 1
+                    }
+                    let qname = match sp.packages.get(q as usize) {
+                        Some(x) => x.name,
+                        None => diagnostics.EMPTY,
+                    }
+                    oom(cyc.push(qname))?
+                    var sorted = List(Text).init(heap.page())
+                    errdefer sorted.deinit()
+                    oom(sorted.extend_from_slice(cyc.as_slice()))?
+                    sort_texts(ds, &mut sorted)?
+                    var key = List(u8).init(heap.page())
+                    errdefer key.deinit()
+                    var first = true
+                    for s in sorted.as_slice() {
+                        if not first { put(&mut key, " ")? }
+                        first = false
+                        put(&mut key, ds.get_text(s))?
+                    }
+                    put(&mut key, "\x01")?
+                    if not contains_key(reported.as_slice(), key.as_slice()) {
+                        put(&mut reported, key.as_slice())?
+                        let span = edge_span(sp, p, q)
+                        let m = ds.mark()
+                        ds.push("dependency cycle: ")?
+                        var fi = true
+                        for c in cyc.as_slice() {
+                            if not fi { ds.push(" -> ")? }
+                            fi = false
+                            ds.push_text(c)?
+                        }
+                        let t = ds.since(m)
+                        let m2 = ds.mark()
+                        ds.push("`")?
+                        ds.push_text(qname)?
+                        ds.push("` is first required by ")?
+                        match sp.packages.get(q as usize) {
+                            Some(x) => {
+                                let cs = x.chain.as_slice()
+                                chain_text(ds, cs.slice(0, cs.len.saturating_sub(1)) ?? cs, qname)?
+                            },
+                            None => {},
+                        }
+                        let nn = ds.since(m2)
+                        fail(
+                            r,
+                            ds,
+                            "D008",
+                            t,
+                            span,
+                            "part of a cycle",
+                            &[nn],
+                            "packages cannot depend on each other in a loop (decisions D-424)",
+                        )?
+                    }
+                    key.deinit()
+                    sorted.deinit()
+                    cyc.deinit()
+                } else if qs == 0 {
+                    match state.get_mut(q as usize) { Some(s) => { *s = 1 }, None => {} }
+                    oom(path.push(q))?
+                    oom(frames.push((q as u64) * 4294967296))?
+                }
+            } else {
+                match state.get_mut(p as usize) { Some(s) => { *s = 2 }, None => {} }
+                let _ = path.pop()
+            }
+        }
+    }
+    starts.deinit()
+    frames.deinit()
+    path.deinit()
+    reported.deinit()
+    state.deinit()
+    Ok({})
+}
+
+fn contains_key(buf: []u8, key: []u8) bool {
+    var i: usize = 0
+    while i < buf.len {
+        var j = i
+        while j < buf.len and byte(buf, j) != 1 { j = j +% 1 }
+        if eq(sub(buf, i, j +% 1), key) { return true }
+        i = j +% 1
+    }
+    false
+}
+
+// port-partial: deps.Resolver.mark_dev_only (8x in progress)
+fn mark_dev_only(sp: &mut SearchPath, r: &Resolver) Abort!void {
+    var reach = List(u32).init(heap.page())
+    errdefer reach.deinit()
+    var work = List(u32).init(heap.page())
+    errdefer work.deinit()
+    oom(work.extend_from_slice(r.graph.root_deps.as_slice()))?
+    while work.len() > 0 {
+        let p = work.pop() ?? break
+        if mem.index_of(u32, reach.as_slice(), p).is_some() { continue }
+        oom(reach.push(p))?
+        match sp.packages.get(p as usize) {
+            Some(pi) => oom(work.extend_from_slice(pi.deps.as_slice()))?,
+            None => {},
+        }
+    }
+    for i in r.graph.packages.as_slice() {
+        match sp.pkg_mut(i) {
+            Some(p) => p.set_dev_only(mem.index_of(u32, reach.as_slice(), i).is_none()),
+            None => {},
+        }
+    }
+    work.deinit()
+    reach.deinit()
+    Ok({})
+}
+
+// port-partial: deps.edge_span (8x in progress)
+fn edge_span(sp: &SearchPath, p: u32, q: u32) ?Span {
+    let qi = sp.packages.get(q as usize) ?? return None
+    match sp.packages.get(p as usize) {
+        Some(pi) => match pi.manifest {
+            Some(mi) => match sp.manifests.get(mi as usize) {
+                Some(m) => {
+                    for s in m.dependencies.as_slice() {
+                        if s.name.start == qi.name.start and s.name.len == qi.name.len {
+                            return s.span
+                        }
+                    }
+                },
+                None => {},
+            },
+            None => {},
+        },
+        None => {},
+    }
+    match qi.spec {
+        Some(s) => s.span,
+        None => None,
+    }
+}
+
+// port-partial: deps.relative_source (8x in progress)
+/// `pkg_dir` relative to the root manifest's directory, `/`-separated.
+fn relative_source(
+    ds: &mut Diagnostics,
+    root_dir: []u8,
+    pkg_dir: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let _ = ds
+    var base = List(u8).init(heap.page())
+    errdefer base.deinit()
+    realpath_into(if root_dir.len == 0 { "." } else { root_dir }, &mut base)?
+    var abs = List(u8).init(heap.page())
+    errdefer abs.deinit()
+    var j = List(u8).init(heap.page())
+    errdefer j.deinit()
+    if mem.starts_with(u8, pkg_dir, "/") {
+        put(&mut j, pkg_dir)?
+    } else {
+        var cwd = List(u8).init(heap.page())
+        errdefer cwd.deinit()
+        let _ = inputs.realpath(".", &mut cwd)
+        join(&mut j, cwd.as_slice(), pkg_dir)?
+        cwd.deinit()
+    }
+    project.normpath(j.as_slice(), &mut abs)?
+    relpath(abs.as_slice(), base.as_slice(), out)?
+    j.deinit()
+    abs.deinit()
+    base.deinit()
+    Ok({})
+}
+
+// -- entry points --------------------------------------------------------------------
+
+// port-partial: deps.load_for_build (8x in progress)
+/// The dependencies of manifest `mi` from `charmi.lock` and the cache.
+pub fn load_for_build(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    mi: u32,
+    package_cache: []u8,
+    out: &mut Graph,
+) Abort!void {
+    var c = List(u8).init(heap.page())
+    errdefer c.deinit()
+    package_cache_dir(env, package_cache, &mut c)?
+    let ct = ds.text(c.as_slice())?
+    c.deinit()
+    var r = new_resolver(ds, sp, mi, false, ct)?
+    let res = run(env, ds, sp, &mut r)
+    let g = r.deinit()
+    let mv = move_graph(&g, out)
+    g.deinit()
+    res?
+    mv
+}
+
+fn move_graph(g: &Graph, out: &mut Graph) Abort!void {
+    oom(out.packages.extend_from_slice(g.packages.as_slice()))?
+    oom(out.root_deps.extend_from_slice(g.root_deps.as_slice()))?
+    oom(out.root_dev_deps.extend_from_slice(g.root_dev_deps.as_slice()))?
+    oom(out.failed.extend_from_slice(g.failed.as_slice()))?
+    out.ok = g.ok
+    Ok({})
+}
+
+// port-partial: deps.lock_of (8x in progress)
+/// The lock for a resolved graph.
+pub fn lock_of(ds: &Diagnostics, sp: &SearchPath, g: &Graph, lock: &mut Lock) Abort!void {
+    for i in g.packages.as_slice() {
+        let p = sp.packages.get(i as usize) ?? continue
+        var e = locked_package(p.name)
+        e.version = p.version
+        e.source = p.source
+        e.dep0 = u32.try_from(lock.dep_names.len()) ?? 0
+        for d in p.deps.as_slice() {
+            match sp.packages.get(d as usize) {
+                Some(q) => oom(lock.dep_names.push(q.name))?,
+                None => {},
+            }
+        }
+        e.dep1 = u32.try_from(lock.dep_names.len()) ?? 0
+        if p.url.len != 0 {
+            e.commit = p.commit
+            e.hash = p.hash
+            e.subdir = p.subdir
+            if p.subdir.len == 0 {
+                match p.spec {
+                    Some(s) => {
+                        let (kind, value) = project.dep_ref(s)
+                        match kind {
+                            RefKind.Rev => { e.rev = value },
+                            RefKind.Tag => { e.tag = value },
+                            RefKind.Branch => { e.branch = value },
+                            RefKind.NoRef => {},
+                        }
+                    },
+                    None => {},
+                }
+            }
+        }
+        oom(lock.packages.push(e))?
+    }
+    let _ = ds
+    Ok({})
+}
+
+// port-partial: deps.fetch_graph (8x in progress)
+/// `charmi0 fetch` / `update`: resolve, fill the cache, write the lock.
+pub fn fetch_graph(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    mi: u32,
+    package_cache: []u8,
+    offline: bool,
+    verify: bool,
+    update_all: bool,
+    update_names: []Text,
+    out: &mut Graph,
+) Abort!void {
+    var c = List(u8).init(heap.page())
+    errdefer c.deinit()
+    package_cache_dir(env, package_cache, &mut c)?
+    let ct = ds.text(c.as_slice())?
+    c.deinit()
+    var r = new_resolver(ds, sp, mi, true, ct)?
+    r.offline = offline
+    r.update_all = update_all
+    let pr = oom(r.update_names.extend_from_slice(update_names))
+    let res = if pr.is_ok() { run(env, ds, sp, &mut r) } else { pr }
+    let g = r.deinit()
+    let mv = move_graph(&g, out)
+    g.deinit()
+    res?
+    mv?
+    fetch_rest(env, ds, sp, mi, out, verify, update_names)
+}
+
+fn fetch_rest(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    mi: u32,
+    g: &mut Graph,
+    verify: bool,
+    update_names: []Text,
+) Abort!void {
+    for name in update_names {
+        if by_name(ds, sp, g, ds.get_text(name)).is_none() and g.ok {
+            let m = ds.mark()
+            ds.push("`charmi0 update ")?
+            ds.push_text(name)?
+            ds.push("`: the package `")?
+            ds.push_text(name)?
+            ds.push("` is not in the dependency graph")?
+            let t = ds.since(m)
+            let help = ds.text("name a package of `charmi.toml`'s dependencies (decisions D-424)")?
+            let _ = ds.error_full(
+                "D008",
+                t,
+                None,
+                diagnostics.EMPTY,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            g.ok = false
+        }
+    }
+    if g.ok and verify {
+        var pkgs = List(u32).init(heap.page())
+        errdefer pkgs.deinit()
+        oom(pkgs.extend_from_slice(g.packages.as_slice()))?
+        for i in pkgs.as_slice() {
+            let (url, subdir, dir, hash, name, span) = match sp.packages.get(i as usize) {
+                Some(p) => (
+                    p.url,
+                    p.subdir,
+                    p.dir,
+                    p.hash,
+                    p.name,
+                    match p.spec { Some(s) => s.span, None => None },
+                ),
+                None => continue,
+            }
+            if url.len == 0 or subdir.len != 0 { continue }
+            var h = List(u8).init(heap.page())
+            errdefer h.deinit()
+            var why = List(u8).init(heap.page())
+            errdefer why.deinit()
+            var dd = List(u8).init(heap.page())
+            errdefer dd.deinit()
+            put(&mut dd, ds.get_text(dir))?
+            let gr = hash_directory(env, ds, dd.as_slice(), &mut h, &mut why)?
+            if not is_ok(gr) {
+                let m = ds.mark()
+                ds.push("cannot hash `")?
+                ds.push_text(dir)?
+                ds.push("`: ")?
+                ds.push(why.as_slice())?
+                let t = ds.since(m)
+                let _ = ds.error("D009", t, span, diagnostics.EMPTY)?
+                g.ok = false
+            } else if not eq(h.as_slice(), ds.get_text(hash)) {
+                let m = ds.mark()
+                ds.push("the cached package `")?
+                ds.push_text(name)?
+                ds.push("` in `")?
+                ds.push_text(dir)?
+                ds.push("` does not match its hash (")?
+                ds.push(h.as_slice())?
+                ds.push(" instead of ")?
+                ds.push_text(hash)?
+                ds.push(")")?
+                let t = ds.since(m)
+                let l = ds.text("cache corrupted")?
+                let help = ds.text(
+                    "run `charmi0 fetch` again, which extracts it again (decisions D-424, D-429)",
+                )?
+                let _ = ds.error_full("D009", t, span, l, &NO_LABELS, &NO_NOTES, Some(help))?
+                g.ok = false
+            }
+            dd.deinit()
+            why.deinit()
+            h.deinit()
+        }
+        pkgs.deinit()
+    }
+    if g.ok and ds.error_count() == 0 {
+        var path = List(u8).init(heap.page())
+        errdefer path.deinit()
+        join(&mut path, ds.get_text(mdir(sp, mi)), LOCK_NAME)?
+        var lock = Lock.init()
+        errdefer lock.deinit()
+        lock_of(ds, sp, g, &mut lock)?
+        if lock.packages.len() > 0 or inputs.exists(env, path.as_slice()) {
+            var why = List(u8).init(heap.page())
+            errdefer why.deinit()
+            if not write_lock(env, ds, path.as_slice(), &lock, &mut why)? {
+                let m = ds.mark()
+                ds.push("cannot write `")?
+                ds.push(path.as_slice())?
+                ds.push("`: ")?
+                ds.push(why.as_slice())?
+                let t = ds.since(m)
+                let _ = ds.error("D009", t, None, diagnostics.EMPTY)?
+                g.ok = false
+            }
+            why.deinit()
+        }
+        lock.deinit()
+        path.deinit()
+    }
+    Ok({})
+}
+
+// -- roots: collisions and overlaps ---------------------------------------------------
+
+// port-partial: deps.top_level_names (8x in progress)
+/// The module and package names directly below `dir`, into `out`.
+pub fn top_level_names(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: Text,
+    out: &mut List(Text),
+) Abort!void {
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    put(&mut d, ds.get_text(dir))?
+    if inputs.listdir(env, ds, d.as_slice(), &mut names)? {
+        var full = List(u8).init(heap.page())
+        errdefer full.deinit()
+        for nt in names.as_slice() {
+            let n = ds.get_text(nt)
+            full.clear()
+            join(&mut full, d.as_slice(), n)?
+            if mem.ends_with(u8, n, project.SOURCE_EXT) {
+                let stem_len = n.len -% project.SOURCE_EXT.len
+                if project.is_identifier(sub(n, 0, stem_len)) and is_file(env, full.as_slice()) {
+                    oom(out.push(ds.pool.sub(nt, 0, u32.try_from(stem_len) ?? 0)))?
+                }
+            } else if project.is_identifier(n) and is_dir(env, full.as_slice()) {
+                oom(out.push(nt))?
+            }
+        }
+        full.deinit()
+    }
+    d.deinit()
+    names.deinit()
+    Ok({})
+}
+
+// port-partial: deps.overlaps (8x in progress)
+pub fn overlaps(a: []u8, b: []u8) bool { starts_dir(a, b) or starts_dir(b, a) }
+
+// port-partial: deps.check_roots (8x in progress)
+/// D008 for package-name collisions and overlapping roots (D-109, D-424).
+pub fn check_roots(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!void {
+    var reported = List(u8).init(heap.page())
+    errdefer reported.deinit()
+    var tops = List(Text).init(heap.page())
+    errdefer tops.deinit()
+    var key = List(u8).init(heap.page())
+    errdefer key.deinit()
+    for pi in sp.deps.as_slice() {
+        let p = sp.packages.get(pi as usize) ?? continue
+        let span = match p.spec { Some(s) => s.span, None => None }
+        let pname = p.name
+        var mine = List(Text).init(heap.page())
+        errdefer mine.deinit()
+        var mine_real = List(Text).init(heap.page())
+        errdefer mine_real.deinit()
+        for d in p.roots.as_slice() {
+            oom(mine.push(d))?
+            let rt = real_of(ds, d)?
+            oom(mine_real.push(rt))?
+        }
+        for r in sp.roots.as_slice() {
+            if eq(project.root_kind_name(r.kind), "std") { continue }
+            match r.pkg { Some(x) => if x == pi { continue }, None => {} }
+            tops.clear()
+            top_level_names(env, ds, r.dir, &mut tops)?
+            let seen_unprefixed = not eq(project.root_kind_name(r.kind), "dep") or match r.pkg {
+                Some(x) => match sp.packages.get(x as usize) {
+                    Some(q) => mem.index_of(u32, q.deps.as_slice(), pi).is_some(),
+                    None => false,
+                },
+                None => false,
+            }
+            var has = false
+            for t in tops.as_slice() {
+                if ds.text_eq(t, pname) { has = true }
+            }
+            if seen_unprefixed and has {
+                key.clear()
+                put(&mut key, "name:")?
+                put(&mut key, ds.get_text(pname))?
+                put(&mut key, ":")?
+                put(&mut key, ds.get_text(r.real))?
+                put(&mut key, "\x01")?
+                if not contains_key(reported.as_slice(), key.as_slice()) {
+                    put(&mut reported, key.as_slice())?
+                    let m = ds.mark()
+                    ds.push("the package name `")?
+                    ds.push_text(pname)?
+                    ds.push("` is also a module or directory of the source root `")?
+                    ds.push_text(r.dir)?
+                    ds.push("`")?
+                    let t = ds.since(m)
+                    let m2 = ds.mark()
+                    ds.push("`import ")?
+                    ds.push_text(pname)?
+                    ds.push(".…` would be ambiguous")?
+                    let n = ds.since(m2)
+                    let l = ds.text("name collision")?
+                    let h = ds.text(
+                        "rename the module or directory (or the package): a package name must not equal a top-level name of another root (decisions D-424)",
+                    )?
+                    let _ = ds.error_full("D008", t, span, l, &NO_LABELS, &[n], Some(h))?
+                }
+            }
+            var k: usize = 0
+            while k < mine.len() {
+                let d = *(mine.get(k) ?? break)
+                let dr = *(mine_real.get(k) ?? break)
+                k = k +% 1
+                if not overlaps(ds.get_text(dr), ds.get_text(r.real)) { continue }
+                let (lo, hi) = if sort.bytes_less(ds.get_text(r.real), ds.get_text(dr)) {
+                    (r.real, dr)
+                } else {
+                    (dr, r.real)
+                }
+                key.clear()
+                put(&mut key, "overlap:")?
+                put(&mut key, ds.get_text(lo))?
+                put(&mut key, ":")?
+                put(&mut key, ds.get_text(hi))?
+                put(&mut key, "\x01")?
+                if contains_key(reported.as_slice(), key.as_slice()) { continue }
+                put(&mut reported, key.as_slice())?
+                let m = ds.mark()
+                ds.push("the source root `")?
+                ds.push_text(d)?
+                ds.push("` of the dependency `")?
+                ds.push_text(pname)?
+                ds.push("` overlaps the source root `")?
+                ds.push_text(r.dir)?
+                ds.push("`")?
+                let t = ds.since(m)
+                let l = ds.text("overlapping roots")?
+                let h = ds.text(
+                    "a module would have two paths; keep a dependency's directory apart from the other roots (decisions D-109, D-424)",
+                )?
+                let _ = ds.error_full("D008", t, span, l, &NO_LABELS, &NO_NOTES, Some(h))?
+            }
+        }
+        mine_real.deinit()
+        mine.deinit()
+    }
+    key.deinit()
+    tops.deinit()
+    reported.deinit()
+    Ok({})
+}
+
+// -- command line: charmi0 fetch / update -----------------------------------------------
+
+// from: deps.FETCH_USAGE
+pub const FETCH_USAGE: []u8 =
+    "usage:\n  charmi0 fetch [--offline] [--verify] [--package-cache DIR] [--error-format=human|short]\n  charmi0 update [NAME...] [--offline] [--package-cache DIR] [--error-format=human|short]\n"
+
+fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all(a)
+    let _ = e.write_all(b)
+    let _ = e.write_all(c)
+    let _ = e.write_all("\n\n")
+    let _ = e.write_all(FETCH_USAGE)
+    2
+}
+
+// port-partial: deps.main (8x in progress)
+/// `charmi0 fetch` and `charmi0 update` (D-424); the exit status.
+pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!u8 {
+    var offline = false
+    var verify = false
+    var cache: []u8 = ""
+    var short = false
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    let is_update = eq(command, "update")
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        if eq(a, "--offline") {
+            offline = true
+        } else if eq(a, "--verify") and eq(command, "fetch") {
+            verify = true
+        } else if eq(a, "--package-cache") or mem.starts_with(u8, a, "--package-cache=") {
+            if eq(a, "--package-cache") {
+                if i +% 1 >= argv.len {
+                    names.deinit()
+                    return Ok(usage_err(env, "error: `--package-cache` needs a directory", "", ""))
+                }
+                cache = match argv.get(i +% 1) { Some(x) => *x, None => "" }
+                i = i +% 1
+            } else {
+                cache = sub(a, 16, a.len)
+            }
+            if cache.len == 0 {
+                names.deinit()
+                return Ok(usage_err(env, "error: `--package-cache` needs a directory", "", ""))
+            }
+        } else if eq(a, "--error-format") or mem.starts_with(u8, a, "--error-format=") {
+            var fmt: []u8 = ""
+            if eq(a, "--error-format") {
+                if i +% 1 >= argv.len {
+                    names.deinit()
+                    return Ok(usage_err(env, "error: `--error-format` needs a value", "", ""))
+                }
+                fmt = match argv.get(i +% 1) { Some(x) => *x, None => "" }
+                i = i +% 1
+            } else {
+                fmt = sub(a, 15, a.len)
+            }
+            if not eq(fmt, "human") and not eq(fmt, "short") {
+                names.deinit()
+                return Ok(
+                    usage_err(
+                        env,
+                        "error: invalid --error-format `",
+                        fmt,
+                        "` (expected human or short)",
+                    ),
+                )
+            }
+            short = eq(fmt, "short")
+        } else if eq(a, "-h") or eq(a, "--help") {
+            var o = env.stdout()
+            let _ = o.write_all(FETCH_USAGE)
+            names.deinit()
+            return Ok(0)
+        } else if mem.starts_with(u8, a, "-") {
+            names.deinit()
+            return Ok(usage_err(env, "error: unknown option `", a, "`"))
+        } else if is_update {
+            let t = ds.text(a)?
+            oom(names.push(t))?
+        } else {
+            names.deinit()
+            return Ok(usage_err(env, "error: unexpected argument `", a, "`"))
+        }
+        i = i +% 1
+    }
+    let found = match project.find_manifest(env, ds, ".")? {
+        Some(f) => f,
+        None => {
+            var e = env.stderr()
+            let _ = e.write_all("error: `")
+            let _ = e.write_all(command)
+            let _ = e.write_all(
+                "` must run inside a package (a directory with `charmi.toml`, here or above)\n\n",
+            )
+            let _ = e.write_all(FETCH_USAGE)
+            names.deinit()
+            return Ok(2)
+        },
+    }
+    var fpath = List(u8).init(heap.page())
+    errdefer fpath.deinit()
+    put(&mut fpath, ds.get_text(found))?
+    let st = ds.text("")?
+    var sp = project.new_search_path(ds.alloc(), ds.pool_mut(), st, st)?
+    let mi = project.read_manifest(env, ds, &mut sp, fpath.as_slice(), false)
+    let mut_ok = match mi {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    var ok = false
+    var count: usize = 0
+    if mut_ok {
+        match mi {
+            Ok(Some(m)) => {
+                if not ds.has_errors() {
+                    var g = Graph.init()
+                    match fetch_graph(
+                        env,
+                        ds,
+                        &mut sp,
+                        m,
+                        cache,
+                        offline,
+                        verify,
+                        is_update,
+                        names.as_slice(),
+                        &mut g,
+                    ) {
+                        Ok(_) => {
+                            ok = g.ok and not ds.has_errors()
+                            count = g.packages.len()
+                            g.deinit()
+                        },
+                        Err(e) => {
+                            g.deinit()
+                            sp.deinit()
+                            fpath.deinit()
+                            names.deinit()
+                            return Err(e)
+                        },
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    sp.deinit()
+    if ds.len() > 0 {
+        var out = List(u8).init(heap.page())
+        errdefer out.deinit()
+        ds.render(short, &mut out)?
+        var e = env.stderr()
+        let _ = e.write_all(out.as_slice())
+        out.deinit()
+    }
+    names.deinit()
+    if not mut_ok {
+        fpath.deinit()
+        return Err(Abort.Internal)
+    }
+    if not ok {
+        fpath.deinit()
+        return Ok(1)
+    }
+    var o = env.stdout()
+    if count == 0 {
+        let _ = o.write_all("no dependencies\n")
+    } else {
+        var line = List(u8).init(heap.page())
+        errdefer line.deinit()
+        put(&mut line, "locked ")?
+        oom(pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false))?
+        put(&mut line, if count != 1 { " packages in " } else { " package in " })?
+        join(&mut line, dirname(fpath.as_slice()), LOCK_NAME)?
+        put(&mut line, "\n")?
+        let _ = o.write_all(line.as_slice())
+        line.deinit()
+    }
+    fpath.deinit()
+    Ok(0)
+}
+
+test "unsafe tree paths" {
+    var w = List(u8).init(heap.page())
+    errdefer w.deinit()
+    unsafe_tree_path("a/b.charmi", &mut w)?
+    testing.expect(w.len() == 0)?
+    unsafe_tree_path("a/../b", &mut w)?
+    testing.expect(w.len() > 0)?
+    w.deinit()
+}
+
+test "toml strings" {
+    var o = List(u8).init(heap.page())
+    errdefer o.deinit()
+    toml_string("a\"b\n\x01", &mut o)?
+    testing.expect(eq(o.as_slice(), "\"a\\\"b\\n\\u0001\""))?
+    o.deinit()
+}
