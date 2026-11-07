@@ -7,7 +7,9 @@
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Text
 import driver
+import inputs
 import std.collections.List
 import std.heap
 import std.io.IoError
@@ -19,6 +21,7 @@ import std.process.Stdio
 import std.process.Waited
 import std.testing
 import std.time.Duration
+import support.sort
 
 // port-partial: testrun.Target (manifest and files: with 8f's packages)
 /// One test executable to build.
@@ -453,4 +456,255 @@ test "verdicts" {
     testing.expect(ok)?
     testing.expect(mem.eql(u8, signal_name(29), "SIGIO"))?
     testing.expect(mem.eql(u8, signal_name(40), "unknown signal"))?
+}
+
+// -- choosing what to test ------------------------------------------------------------
+
+fn text_less(ds: &Diagnostics, a: &Text, b: &Text) bool {
+    sort.bytes_less(ds.get_text(*a), ds.get_text(*b))
+}
+
+// TEMP(8x): project.module_files_under (8f's row) until 8f ports it.
+/// Every `*.charmi` file below directory `d`, sorted by path (names in
+/// byte order, files before subdirectories, dot-directories skipped),
+/// appended to `out` as texts of `ds`.  An explicit stack, not recursion.
+pub fn module_files_under(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    out: &mut List(Text),
+) Abort!void {
+    var stack = List(Text).init(ds.alloc())
+    errdefer stack.deinit()
+    let t0 = ds.text(d)?
+    oom(stack.push(t0))?
+    var names = List(Text).init(ds.alloc())
+    errdefer names.deinit()
+    var subs = List(Text).init(ds.alloc())
+    errdefer subs.deinit()
+    var full = List(u8).init(ds.alloc())
+    errdefer full.deinit()
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? break
+        names.clear()
+        subs.clear()
+        var dbuf = List(u8).init(ds.alloc())
+        errdefer dbuf.deinit()
+        add(&mut dbuf, ds.get_text(dir))?
+        let listed = inputs.listdir(env, ds, dbuf.as_slice(), &mut names)?
+        if listed {
+            oom(sort.sort_ctx(Text, Diagnostics, &mut names, ds, text_less))?
+            for n in names.as_slice() {
+                full.clear()
+                add(&mut full, dbuf.as_slice())?
+                add(&mut full, "/")?
+                add(&mut full, ds.get_text(n))?
+                let nm = ds.get_text(n)
+                if driver.is_dir(env, full.as_slice()) {
+                    if not mem.starts_with(u8, nm, ".") {
+                        let t = ds.text(full.as_slice())?
+                        oom(subs.push(t))?
+                    }
+                } else if mem.ends_with(u8, nm, ".charmi") and
+                    driver.is_file(env, full.as_slice()) {
+                    let t = ds.text(full.as_slice())?
+                    oom(out.push(t))?
+                }
+            }
+            // Pushed in reverse so the first subdirectory is walked next.
+            var k = subs.len()
+            while k > 0 {
+                k -= 1
+                let s = *(subs.get(k) ?? break)
+                oom(stack.push(s))?
+            }
+        }
+        dbuf.deinit()
+    }
+    full.deinit()
+    subs.deinit()
+    names.deinit()
+    stack.deinit()
+    Ok({})
+}
+
+// port-partial: testrun.Target (manifest: with 8f's packages)
+/// One test executable to build: `path` its entry file, `header` the
+/// `==> FILE <==` name, `files` the extra module files (`[from, to)` of
+/// a texts list), `entry_main` its `main` is checked, `empty` nothing to build.
+pub const Target = struct {
+    pub path: Text,
+    pub header: Text,
+    pub scope: TargetScope,
+    pub files_from: usize,
+    pub files_to: usize,
+    pub entry_main: bool,
+    pub empty: bool,
+}
+
+/// What `select_targets` decided.
+pub const Selected = enum { Fine, Usage(Text), Stop }
+
+fn new_target(path: Text, scope: TargetScope) Target {
+    Target {
+        path: path,
+        header: path,
+        scope: scope,
+        files_from: 0,
+        files_to: 0,
+        entry_main: true,
+        empty: false
+    }
+}
+
+// port-partial: testrun.stdlib_dir (default_stdlib: driver's TEMP)
+/// `--stdlib`, else the default standard library.
+pub fn stdlib_dir(env: &Env, stdlib: ?[]u8, out: &mut List(u8)) Abort!void {
+    match stdlib {
+        Some(s) => add(out, s),
+        None => driver.default_stdlib(env, out),
+    }
+}
+
+// port-partial: testrun.select_targets (packages: project.read_manifest, 8f)
+/// The executables to build for `files` (the command line's FILE/DIR
+/// arguments), into `out`; `files_out` holds every target's extra files.
+pub fn select_targets(
+    env: &Env,
+    ds: &mut Diagnostics,
+    files: [][]u8,
+    stdlib: ?[]u8,
+    out: &mut List(Target),
+    files_out: &mut List(Text),
+) Abort!Selected {
+    var std_dir = List(u8).init(ds.alloc())
+    errdefer std_dir.deinit()
+    stdlib_dir(env, stdlib, &mut std_dir)?
+    let r = select_in(env, ds, files, std_dir.as_slice(), out, files_out)
+    std_dir.deinit()
+    r
+}
+
+fn select_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    files: [][]u8,
+    std_dir: []u8,
+    out: &mut List(Target),
+    files_out: &mut List(Text),
+) Abort!Selected {
+    if files.len == 0 {
+        var dir = List(u8).init(ds.alloc())
+        errdefer dir.deinit()
+        let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
+        dir.deinit()
+        if not found {
+            let t = ds.text(
+                "`test` needs a FILE or a DIR, or must run inside a package (a directory with `charmi.toml`, here or above)",
+            )?
+            return Ok(Selected.Usage(t))
+        }
+        driver.not_ported(ds, "testrun.package_target")?
+        return Ok(Selected.Stop)
+    }
+    let first = *(files.get(0) ?? return Err(Abort.Internal))
+    if files.len == 1 and driver.is_dir(env, first) {
+        var a = List(u8).init(ds.alloc())
+        errdefer a.deinit()
+        var b = List(u8).init(ds.alloc())
+        errdefer b.deinit()
+        let same = inputs.realpath(first, &mut a) and
+            inputs.realpath(std_dir, &mut b) and
+            mem.eql(u8, a.as_slice(), b.as_slice())
+        b.deinit()
+        a.deinit()
+        if same {
+            let t = std_target(env, ds, std_dir, files_out)?
+            oom(out.push(t))?
+            return Ok(Selected.Fine)
+        }
+        var mp = List(u8).init(ds.alloc())
+        errdefer mp.deinit()
+        add(&mut mp, first)?
+        add(&mut mp, "/")?
+        add(&mut mp, driver.MANIFEST_NAME)?
+        let is_pkg = driver.is_file(env, mp.as_slice())
+        mp.deinit()
+        if is_pkg {
+            driver.not_ported(ds, "testrun.package_target")?
+            return Ok(Selected.Stop)
+        }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(first)?
+        ds.push(
+            "` is neither a package (a directory with `charmi.toml`) nor the standard library (`",
+        )?
+        ds.push(std_dir)?
+        ds.push("`)")?
+        return Ok(Selected.Usage(ds.since(m)))
+    }
+    for f in files {
+        if driver.is_dir(env, f) {
+            out.clear()
+            let m = ds.mark()
+            ds.push("a DIR is tested alone: `")?
+            ds.push(f)?
+            ds.push("`")?
+            return Ok(Selected.Usage(ds.since(m)))
+        }
+        let t = ds.text(f)?
+        oom(out.push(new_target(t, TargetScope.File)))?
+    }
+    Ok(Selected.Fine)
+}
+
+// port-partial: testrun.std_target (tests_only always: `charmc test std`)
+/// Every std module but std.llvm and std.heap.cexport.
+pub fn std_target(
+    env: &Env,
+    ds: &mut Diagnostics,
+    std_dir: []u8,
+    files_out: &mut List(Text),
+) Abort!Target {
+    var all = List(Text).init(ds.alloc())
+    errdefer all.deinit()
+    module_files_under(env, ds, std_dir, &mut all)?
+    var top = List(u8).init(ds.alloc())
+    errdefer top.deinit()
+    add(&mut top, std_dir)?
+    add(&mut top, "/llvm.charmi")?
+    var sub = List(u8).init(ds.alloc())
+    errdefer sub.deinit()
+    add(&mut sub, std_dir)?
+    add(&mut sub, "/llvm/")?
+    var cex = List(u8).init(ds.alloc())
+    errdefer cex.deinit()
+    add(&mut cex, std_dir)?
+    add(&mut cex, "/heap/cexport.charmi")?
+    let from = files_out.len()
+    for f in all.as_slice() {
+        let s = ds.get_text(f)
+        // port-partial: testrun.without_std_llvm (inline)
+        if mem.eql(u8, s, top.as_slice()) or
+            mem.starts_with(u8, s, sub.as_slice()) or
+            mem.eql(u8, s, cex.as_slice()) {
+            continue
+        }
+        oom(files_out.push(f))?
+    }
+    cex.deinit()
+    sub.deinit()
+    top.deinit()
+    all.deinit()
+    let d = ds.text(std_dir)?
+    var t = new_target(d, TargetScope.Std)
+    t.files_from = from
+    t.files_to = files_out.len()
+    t.entry_main = false
+    match files_out.get(from) {
+        Some(p) => { t.path = *p },
+        None => { t.empty = true },
+    }
+    Ok(t)
 }
