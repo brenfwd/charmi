@@ -1,0 +1,503 @@
+// sema.spawn_dyn: spawn sites (D-353, D-392), `HDynCall` callees (D-153)
+// and function tables (D-202) (phase 8s item 4; a port of charmi0/sema.py's
+// `BodyChecker.spawn_attr`, `check_spawn_closure`, `check_fiber_closure`,
+// `Checker.dyn_callable`, `vtable_for`).
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.SymId
+import ids.TypeId
+import resolve
+import sema.body.BodyChecker
+import sema.core
+import sema.iface_build
+import sema.items
+import sema.signatures
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.stub8s
+import sema.stub8s.SpawnBind
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+// from: sema.FIBER_MIN_STACK
+pub const FIBER_MIN_STACK: i64 = 32 * 1024
+// from: sema.FIBER_MAX_STACK
+pub const FIBER_MAX_STACK: i64 = 1024 * 1024 * 1024
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+fn fail(ck: &mut Checker, msg: Text, at: Span, label: []u8, help: []u8) Abort!void {
+    let l = state.txt(ck, label)?
+    let h = state.txt(ck, help)?
+    state.error_full(ck, "C011", msg, Some(at), l, &NO_LABELS, &NO_NOTES, Some(h))
+}
+
+fn fn_decl_of(ck: &Checker, sym: SymId) ?(ast.NodeId, ast.FnDecl) {
+    let s = ck.res.syms.get(sym as usize) ?? return None
+    let n = ck.ast.get(s.decl) ?? return None
+    match n.kind {
+        Kind.FnDecl(f) => Some((s.decl, f)),
+        _ => None,
+    }
+}
+
+/// `spawn_attr_form` of the `@thread_spawn` attribute of `d`: (kind,
+/// stack parameter, closure parameter).
+fn spawn_form(ck: &Checker, d: ast.FnDecl) ?([]u8, []u8, []u8) {
+    var i: u32 = 0
+    while i < d.head.attrs.len {
+        let id = match ck.ast.list(d.head.attrs).get(i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        i = i +% 1
+        match ck.ast.get(id) {
+            Some(n) => match n.kind {
+                Kind.Attribute(a) => if mem.eql(u8, ck.ast.names.get(a.name), "thread_spawn") {
+                    match signatures.spawn_attr_form(&ck.ast, &a, &d) {
+                        Some(f) => return Some(f),
+                        None => {},
+                    }
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    None
+}
+
+// port-partial: sema.BodyChecker.spawn_attr (8s in progress)
+/// "thread" / "scoped" / "fiber" for a std function marked `@thread_spawn`
+/// (D-353, D-392), else "".
+pub fn spawn_attr(ck: &Checker, sym: SymId) []u8 {
+    let (_, d) = fn_decl_of(ck, sym) ?? return ""
+    let module = match ck.res.syms.get(sym as usize) {
+        Some(s) => s.module,
+        None => return "",
+    }
+    if not items.in_stdlib(ck, module) {
+        return ""
+    }
+    match spawn_form(ck, d) {
+        Some((kind, _, _)) => kind,
+        None => "",
+    }
+}
+
+// port-partial: sema.BodyChecker.check_spawn_closure (8s in progress: the
+// binds and the `Send` check are 8q's / 8i's)
+/// The closure a std spawn function starts a thread with (spec 7.4,
+/// D-353), checked at the call with the reason in a C011.  `argmap`: the
+/// argument node per parameter (`ids.NONE`: none).
+pub fn check_spawn_closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    kind: []u8,
+    d: ast.FnDecl,
+    binds: []SpawnBind,
+    argmap: []u32,
+    sym: SymId,
+) Abort!bool {
+    let (stack_name, closure_name): ([]u8, []u8) = match spawn_form(ck, d) {
+        Some((_, s, c)) => (s, c),
+        None => ("", ""),
+    }
+    var fidx: ?u32 = None
+    var tname: []u8 = ""
+    var k: u32 = 0
+    while k < d.params.len {
+        let pid = match ck.ast.list(d.params).get(k as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        match ck.ast.get(pid) {
+            Some(n) => match n.kind {
+                Kind.Param(q) => {
+                    let qt = iface_build.unparen(ck, q.ty)
+                    match ck.ast.get(qt) {
+                        Some(m) => match m.kind {
+                            Kind.Name(nm) => if not q.is_comptime and
+                                mem.eql(u8, ck.ast.names.get(q.name), closure_name) {
+                                fidx = Some(k)
+                                tname = ck.ast.names.get(nm.ident)
+                            },
+                            _ => {},
+                        },
+                        None => {},
+                    }
+                },
+                _ => {},
+            },
+            None => {},
+        }
+        k = k +% 1
+    }
+    let fi = fidx ?? return Ok(true)
+    if (fi as usize) >= argmap.len {
+        return Ok(true)
+    }
+    let arg = match argmap.get(fi as usize) {
+        Some(x) => *x,
+        None => ids.NONE,
+    }
+    let at = if arg != ids.NONE {
+        match ck.ast.get(ast.NodeId { i: arg }) {
+            Some(n) => n.span,
+            None => state.NO_SPAN,
+        }
+    } else {
+        match ck.res.syms.get(sym as usize) {
+            Some(s) => s.name_span,
+            None => state.NO_SPAN,
+        }
+    }
+    var ct: ?TypeId = None
+    var stack: i64 = -1
+    for b in binds {
+        let full = ck.ts.text(b.name)
+        let base = match mem.index_of(u8, full, 35) {
+            Some(h) => full.slice(0, h) ?? full,
+            None => full,
+        }
+        if mem.eql(u8, base, tname) and b.kind == 0 { ct = Some(b.ty) }
+        if mem.eql(u8, base, stack_name) and b.kind == 1 { stack = b.int_value }
+    }
+    let ct = ct ?? return Ok(true)
+    if core.is_err(ct) {
+        return Ok(true)
+    }
+    let owner_none = match ck.res.syms.get(sym as usize) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.owner == ids.NONE,
+            _ => true,
+        },
+        None => true,
+    }
+    let what: []u8 = if mem.eql(u8, kind, "scoped") {
+        "`Scope.spawn`"
+    } else if mem.eql(u8, kind, "fiber") {
+        if owner_none { "`fiber.spawn`" } else { "`Scheduler.spawn`" }
+    } else {
+        "`thread.spawn`"
+    }
+    let info = match types.closure_info(&ck.ts, ct) {
+        Some(i) => *i,
+        None => {
+            let mk = ck.ds().mark()
+            ck.ds().push(what)?
+            ck.ds().push(" takes a closure literal, found `")?
+            state.push_type(ck, ct)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            fail(
+                ck,
+                msg,
+                at,
+                "not a closure",
+                "write the thread's code as a closure: `fn |x| () R { .. }` (spec 7.4, decisions D-353)",
+            )?
+            return Ok(false)
+        },
+    }
+    if info.has_error {
+        return Ok(false)
+    }
+    if info.params.len > 0 {
+        let fiber = mem.eql(u8, kind, "fiber")
+        let who: []u8 = if fiber { "fiber" } else { "thread" }
+        let mk = ck.ds().mark()
+        ck.ds().push("a ")?
+        ck.ds().push(who)?
+        ck.ds().push("'s closure takes no parameters, but this one takes ")?
+        ck.ds().push_u64(info.params.len as u64)?
+        let msg = ck.ds().since(mk)
+        let help: []u8 = if fiber {
+            "capture what the fiber needs instead: `fn |x| () R { .. }` (decisions D-394)"
+        } else {
+            "capture what the thread needs instead: `fn |x| () R { .. }` (decisions D-353)"
+        }
+        fail(ck, msg, at, "has parameters", help)?
+        return Ok(false)
+    }
+    if mem.eql(u8, kind, "fiber") {
+        return check_fiber_closure(ck, info, stack, arg, at)
+    }
+    var ok = true
+    var fields = List(types.StructField).init(ck.alloc)
+    errdefer fields.deinit()
+    match ck.ts.struct_of(ct) {
+        Some(s) => oom(fields.extend_from_slice(s.fields.as_slice()))?,
+        None => {},
+    }
+    for f in fields.as_slice() {
+        let why = stub8s.send_problem(ck, f.ty)?
+        if why.len > 0 {
+            let mk = ck.ds().mark()
+            ck.ds().push(what)?
+            ck.ds().push(" needs a `Send` closure, but the capture `")?
+            state.push_types_text(ck, f.name)?
+            ck.ds().push("` is not `Send`: it holds ")?
+            ck.ds().push_text(why)?
+            let msg = ck.ds().since(mk)
+            fail(
+                ck,
+                msg,
+                at,
+                "this closure is not `Send`",
+                "only `Send` values may cross threads: no raw pointers, `dyn` views or `@not_send` types, and a shared borrow needs a `Sync` target (spec 7.4, decisions D-350)",
+            )?
+            ok = false
+        }
+    }
+    fields.deinit()
+    if ok {
+        let why = stub8s.send_problem(ck, info.ret)?
+        if why.len > 0 {
+            let mk = ck.ds().mark()
+            ck.ds().push("a thread's result must be `Send`, but `")?
+            state.push_type(ck, info.ret)?
+            ck.ds().push("` holds ")?
+            ck.ds().push_text(why)?
+            let msg = ck.ds().since(mk)
+            fail(
+                ck,
+                msg,
+                at,
+                "its result is not `Send`",
+                "`join` hands the result to another thread (spec 7.4, decisions D-350)",
+            )?
+            ok = false
+        } else if types.contains_ref(ck.ts(), info.ret)? {
+            let mk = ck.ds().mark()
+            ck.ds().push("a thread's result may not hold a reference, but `")?
+            state.push_type(ck, info.ret)?
+            ck.ds().push("` does")?
+            let msg = ck.ds().since(mk)
+            fail(
+                ck,
+                msg,
+                at,
+                "its result borrows",
+                "the thread's closure and its captures live on the thread's stack, which is gone when `join` returns: return an owned value (spec 7.4, decisions D-360)",
+            )?
+            ok = false
+        } else if info.ret == types.NEVER {
+            let msg = state.txt(ck, "a thread's closure cannot have the result type `never`")?
+            fail(
+                ck,
+                msg,
+                at,
+                "its result is `never`",
+                "`join` waits for a result: give a thread that never ends a result such as `void` and loop inside it (decisions D-360)",
+            )?
+            ok = false
+        }
+    }
+    if ok and stack >= 0 {
+        match info.call {
+            Some(call) => stub8s.add_thread_entry(ck, call, stack, at, kind)?,
+            None => {},
+        }
+    }
+    Ok(ok)
+}
+
+// port-partial: sema.BodyChecker.check_fiber_closure (8s in progress)
+/// The rest of a fiber spawn's check (spec 7.4, D-392): a result without
+/// references, not `never`, a stack size in [32 KiB, 1 GiB] (C011).
+pub fn check_fiber_closure(
+    ck: &mut Checker,
+    info: types.ClosureInfo,
+    stack: i64,
+    arg: u32,
+    at: Span,
+) Abort!bool {
+    if stack >= 0 and (stack < FIBER_MIN_STACK or stack > FIBER_MAX_STACK) {
+        let side: []u8 = if stack < FIBER_MIN_STACK {
+            "below the 32 KiB minimum"
+        } else {
+            "above the 1 GiB maximum"
+        }
+        let mk = ck.ds().mark()
+        ck.ds().push("a fiber's stack of ")?
+        ck.ds().push_u64(u64.try_from(stack) ?? 0)?
+        ck.ds().push(" bytes is ")?
+        ck.ds().push(side)?
+        let msg = ck.ds().since(mk)
+        fail(
+            ck,
+            msg,
+            at,
+            "this fiber's stack size",
+            "give `stack_size` between 32 KiB and 1 GiB (it is rounded up to whole pages; 16 KiB of it is the fiber's entry reserve, decisions D-393)",
+        )?
+        return Ok(false)
+    }
+    if types.contains_ref(ck.ts(), info.ret)? {
+        let mk = ck.ds().mark()
+        ck.ds().push("a fiber's result may not hold a reference, but `")?
+        state.push_type(ck, info.ret)?
+        ck.ds().push("` does")?
+        let msg = ck.ds().since(mk)
+        fail(
+            ck,
+            msg,
+            at,
+            "its result borrows",
+            "the closure and its captures live on the fiber's stack, which is reused once the fiber ends: return an owned value (spec 7.4, decisions D-360, D-392)",
+        )?
+        return Ok(false)
+    }
+    if info.ret == types.NEVER {
+        let msg = state.txt(ck, "a fiber's closure cannot have the result type `never`")?
+        fail(
+            ck,
+            msg,
+            at,
+            "its result is `never`",
+            "`join` waits for a result: give a fiber that never ends a result such as `void` and loop inside it (decisions D-360, D-392)",
+        )?
+        return Ok(false)
+    }
+    if stack >= 0 {
+        match info.call {
+            Some(call) => stub8s.add_thread_entry(ck, call, stack, at, "fiber")?,
+            None => {},
+        }
+    }
+    Ok(true)
+}
+
+// port-partial: sema.Checker.dyn_callable (8s in progress: the child walk
+// is 8w's `ast_kids`)
+/// A type constructor whose parameters are all comptime and whose
+/// parameters' types name no parameter: comptime code may call it with
+/// computed arguments (`HDynCall`, D-153).
+pub fn dyn_callable(ck: &mut Checker, sym: SymId) Abort!bool {
+    let (did, d) = fn_decl_of(ck, sym) ?? return Ok(false)
+    if not stub8s.returns_type(ck, did) or d.params.len == 0 {
+        return Ok(false)
+    }
+    var names = List(ast.Sym).init(ck.alloc)
+    errdefer names.deinit()
+    var tys = List(ast.NodeId).init(ck.alloc)
+    errdefer tys.deinit()
+    var all_comptime = true
+    var i: u32 = 0
+    while i < d.params.len {
+        let pid = match ck.ast.list(d.params).get(i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        i = i +% 1
+        match ck.ast.get(pid) {
+            Some(n) => match n.kind {
+                Kind.Param(p) => {
+                    oom(names.push(p.name))?
+                    oom(tys.push(p.ty))?
+                    if not p.is_comptime { all_comptime = false }
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    var ok = all_comptime
+    if ok {
+        var stack = List(ast.NodeId).init(ck.alloc)
+        errdefer stack.deinit()
+        for t in tys.as_slice() {
+            stack.clear()
+            oom(stack.push(t))?
+            while ok {
+                let cur = match stack.pop() {
+                    Some(x) => x,
+                    None => break,
+                }
+                match ck.ast.get(cur) {
+                    Some(n) => match n.kind {
+                        Kind.Name(nm) => for s in names.as_slice() {
+                            if s.i == nm.ident.i { ok = false }
+                        },
+                        _ => {},
+                    },
+                    None => {},
+                }
+                stub8s.ast_kids(ck, cur, &mut stack)?
+            }
+            if not ok { break }
+        }
+        stack.deinit()
+    }
+    names.deinit()
+    tys.deinit()
+    Ok(ok)
+}
+
+// port-partial: sema.Checker.vtable_for (8s in progress: the view layout,
+// slots and table record are 8t's)
+/// The function table of `t` for `it` (D-202), once per (interface, type),
+/// with the tables of every interface `it` embeds; None in a pre-check or
+/// after an error.  Keyed by (interface, type id): types are hash-consed,
+/// so the id stands for charmi0's `type_key`.
+@recursive(max_depth = 256)
+pub fn vtable_for(ck: &mut Checker, t: TypeId, it: TypeId, span: Span) Abort!?u32 {
+    if ck.v.prechecking > 0 or types.contains_param(&ck.ts, t)? {
+        return Ok(None)
+    }
+    match ck.ts.iface_of(it) {
+        Some(info) => if not info.built or info.has_error { return Ok(None) },
+        None => return Ok(None),
+    }
+    let key = ((it as u64) << 32) | (t as u64)
+    match ck.vtables.get(&key) {
+        Some(found) => return Ok(Some(found)),
+        None => {},
+    }
+    if ck.vtable_failed.contains(&key) {
+        return Ok(None)
+    }
+    let tbl = stub8s.vtable_new(ck, t, it)?
+    match ck.vtables().insert(key, tbl) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    var ok = stub8s.vtable_fill_slots(ck, tbl, t, it, span)?
+    var embeds = List(TypeId).init(ck.alloc)
+    errdefer embeds.deinit()
+    match ck.ts.iface_of(it) {
+        Some(info) => oom(embeds.extend_from_slice(info.embeds.as_slice()))?,
+        None => {},
+    }
+    for emb in embeds.as_slice() {
+        match vtable_for(ck, t, emb, span)? {
+            Some(sub) => stub8s.vtable_add_embed(ck, tbl, sub)?,
+            None => { ok = false },
+        }
+    }
+    embeds.deinit()
+    if not ok {
+        // Its error was reported (a default's definition check, D-196).
+        let _ = ck.vtables().remove(&key)
+        match ck.vtable_failed().insert(key) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        return Ok(None)
+    }
+    stub8s.vtable_complete(ck, tbl, t, it)?
+    oom(ck.vtable_list().push(tbl))?
+    Ok(Some(tbl))
+}
