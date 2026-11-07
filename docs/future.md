@@ -77,3 +77,23 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
   caller leaves (D-336), no allocation from inside itself;
 - follows CLAUDE.md's ergonomics gate (before/after: swapping in an arena-per-request or a bump allocator for a
   short-lived tool should be one line).
+
+## A WebAssembly bootstrap seed (user 2026-11-07: the eventual bootstrap goal; future work)
+
+Zig's approach (`zig1.wasm` + its own wasm2c): keep a wasm build of the previous working compiler in the repository
+and bootstrap from it, so building Charmi from source needs a C compiler (or a wasm runtime) and LLVM, not Python
+or an earlier Charmi binary.  Replaces charmi0 as the seed after Phase 8's bootstrap (8z) and freeze (8za).
+Pieces:
+- a `wasm32-wasi` target for std and the compiler (spec §11's unticked "WebAssembly target"); LLVM 22.1.0 and
+  llvmlite both have the WebAssembly backend (checked 2026-11-07).  Under WASI the seed has files, args and env but
+  no process spawn, sockets, mmap or (by default) threads, so a small driver links what it emits;
+- charmc buildable without std.llvm: front end, sema, CIR and 8v's LLVM IR text writer, emitting IR text that the
+  host toolchain compiles;
+- a seed runner: our own small wasm2c in C committed to the repo (only `cc` needed) or a wasm runtime (wasmtime;
+  a third-party binary);
+- stack bounds (P007) and frame-size-dependent sizes without LLVM in the seed: a trusted mode with fixed
+  conservative stacks (the native stage-2/3 rebuild produces the real compiler and the identity check), or two
+  passes through the host's `llc`;
+- a seed update process: a committed, compressed `charmc.wasm`, refreshed only when the language changes in ways
+  the old seed cannot compile; CI checks it rebuilds bit-for-bit from the commit it records.
+Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility".
