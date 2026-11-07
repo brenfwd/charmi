@@ -1,0 +1,378 @@
+// support.rational: Python `fractions.Fraction` primitives and exact
+// float conversions (phase 8c item 2).  charmi0 rounds decimal literals and
+// math folds exactly through Fraction (sema.py `decimal_to_f32`,
+// mathfold.py); 8h ports those on top of these.  A `Frac` is two `Int`s of
+// one `Ints` store, normalized as Python's: `den > 0`, `gcd(num, den) == 1`.
+
+import std.collections.List
+import std.heap
+import std.math
+import std.mem
+import std.mem.AllocError
+import std.testing
+import support.bigint
+import support.bigint.Int
+import support.bigint.Ints
+import support.fbits
+import support.golden
+
+/// A normalized fraction (`den > 0`, lowest terms).
+pub const Frac = struct {
+    pub num: Int,
+    pub den: Int,
+
+    /// The integer `n` as a fraction.
+    pub fn of_int(n: Int) Frac { Frac { num: n, den: Int.of(1) } }
+}
+
+/// `Fraction(n, d)`; None when `d == 0` (ZeroDivisionError).
+pub fn make(z: &mut Ints, n: Int, d: Int) AllocError!?Frac {
+    let sd = z.sign(d)
+    if sd == 0 { return Ok(None) }
+    var nn = n
+    var dd = d
+    if sd < 0 {
+        nn = z.neg(nn)?
+        dd = z.neg(dd)?
+    }
+    let g = z.gcd(nn, dd)?
+    if z.cmp(g, Int.of(1)) == 0 { return Ok(Some(Frac { num: nn, den: dd })) }
+    let q1 = z.floordiv(nn, g)? ?? return Ok(None)
+    let q2 = z.floordiv(dd, g)? ?? return Ok(None)
+    Ok(Some(Frac { num: q1, den: q2 }))
+}
+
+/// `Fraction(text)` for a decimal literal (`1.5`, `1.5e-400`, `3e8`,
+/// `_` separators, an optional sign); None if it is not one.
+pub fn from_decimal(z: &mut Ints, text: []u8) AllocError!?Frac {
+    var digits = List(u8).init(z.alloc)
+    let r = decimal_into(z, text, &mut digits)
+    digits.deinit()
+    r
+}
+
+fn decimal_into(z: &mut Ints, text: []u8, digits: &mut List(u8)) AllocError!?Frac {
+    var i: usize = 0
+    var neg = false
+    if i < text.len and (text[i] == 45 or text[i] == 43) {
+        neg = text[i] == 45
+        i = i +% 1
+    }
+    var frac_digits: i64 = 0
+    var seen_point = false
+    var any = false
+    while i < text.len {
+        let c = text[i]
+        if c >= 48 and c <= 57 {
+            digits.push(c)?
+            any = true
+            if seen_point { frac_digits = frac_digits +% 1 }
+        } else if c == 46 and not seen_point {
+            seen_point = true
+        } else if c == 95 {} else {
+            break
+        }
+        i = i +% 1
+    }
+    if not any { return Ok(None) }
+    var exp: i64 = 0
+    if i < text.len and (text[i] == 101 or text[i] == 69) {
+        i = i +% 1
+        var eneg = false
+        if i < text.len and (text[i] == 45 or text[i] == 43) {
+            eneg = text[i] == 45
+            i = i +% 1
+        }
+        var any_e = false
+        while i < text.len {
+            let c = text[i]
+            if c >= 48 and c <= 57 {
+                exp = exp.saturating_mul(10).saturating_add((c -% 48) as i64)
+                any_e = true
+            } else if c != 95 {
+                break
+            }
+            i = i +% 1
+        }
+        if not any_e { return Ok(None) }
+        if eneg { exp = 0 -% exp }
+    }
+    if i != text.len { return Ok(None) }
+    var n = z.parse(digits.as_slice(), 10)? ?? return Ok(None)
+    if neg { n = z.neg(n)? }
+    let e = exp.saturating_sub(frac_digits)
+    if e > 1_000_000 or e < -1_000_000 { return Err(AllocError.OutOfMemory) }
+    let p = z.pow(Int.of(10), u32.try_from(if e < 0 { 0 -% e } else { e }) ?? 0)?
+    if e >= 0 {
+        let v = z.mul(n, p)?
+        return Ok(Some(Frac.of_int(v)))
+    }
+    make(z, n, p)
+}
+
+/// `Fraction(v)` exactly; None for an infinity or NaN.
+pub fn from_f64(z: &mut Ints, v: f64) AllocError!?Frac {
+    if v != v or v - v != 0.0 { return Ok(None) }
+    let bits = v.bit_cast(u64)
+    let neg = (bits >> 63) == 1
+    let be = ((bits >> 52) & 0x7ff).truncate(u32)
+    var mant = bits & ((1u64 << 52) -% 1)
+    var e: i64 = 0
+    if be == 0 {
+        e = -1074
+    } else {
+        mant = mant | (1u64 << 52)
+        e = (be as i64) -% 1075
+    }
+    if mant == 0 { return Ok(Some(Frac.of_int(Int.of(0)))) }
+    // Strip trailing zero bits while the exponent is negative.
+    while e < 0 and (mant & 1) == 0 {
+        mant = mant >> 1
+        e = e +% 1
+    }
+    var n = Int.of(i64.try_from(mant) ?? 0)
+    if neg { n = z.neg(n)? }
+    if e >= 0 {
+        let v2 = z.shl(n, u64.try_from(e) ?? 0)?
+        return Ok(Some(Frac.of_int(v2)))
+    }
+    let d = z.pow2(u64.try_from(0 -% e) ?? 0)?
+    Ok(Some(Frac { num: n, den: d }))
+}
+
+/// `a + b`.
+pub fn add(z: &mut Ints, a: Frac, b: Frac) AllocError!Frac {
+    let x = z.mul(a.num, b.den)?
+    let y = z.mul(b.num, a.den)?
+    let n = z.add(x, y)?
+    let d = z.mul(a.den, b.den)?
+    Ok(make(z, n, d)? ?? a)
+}
+
+/// `-a`.
+pub fn neg(z: &mut Ints, a: Frac) AllocError!Frac {
+    let n = z.neg(a.num)?
+    Ok(Frac { num: n, den: a.den })
+}
+
+/// `a - b`.
+pub fn sub(z: &mut Ints, a: Frac, b: Frac) AllocError!Frac {
+    let nb = neg(z, b)?
+    add(z, a, nb)
+}
+
+/// `a * b`.
+pub fn mul(z: &mut Ints, a: Frac, b: Frac) AllocError!Frac {
+    let n = z.mul(a.num, b.num)?
+    let d = z.mul(a.den, b.den)?
+    Ok(make(z, n, d)? ?? a)
+}
+
+/// `a / b`; None when `b == 0`.
+pub fn div(z: &mut Ints, a: Frac, b: Frac) AllocError!?Frac {
+    let n = z.mul(a.num, b.den)?
+    let d = z.mul(a.den, b.num)?
+    make(z, n, d)
+}
+
+/// `abs(a)`.
+pub fn abs(z: &mut Ints, a: Frac) AllocError!Frac {
+    let n = z.abs(a.num)?
+    Ok(Frac { num: n, den: a.den })
+}
+
+/// -1, 0, 1 as `a` is below, equal to or above `b`.
+pub fn cmp(z: &mut Ints, a: Frac, b: Frac) AllocError!i32 {
+    let x = z.mul(a.num, b.den)?
+    let y = z.mul(b.num, a.den)?
+    Ok(z.cmp(x, y))
+}
+
+/// `Fraction(2) ** e` (any sign of `e`).
+pub fn pow2(z: &mut Ints, e: i64) AllocError!Frac {
+    if e >= 0 {
+        let v = z.pow2(u64.try_from(e) ?? 0)?
+        return Ok(Frac.of_int(v))
+    }
+    let d = z.pow2(u64.try_from(0 -% e) ?? 0)?
+    Ok(Frac { num: Int.of(1), den: d })
+}
+
+/// `float(q)`: `num / den` correctly rounded (half to even), as
+/// CPython's int true division; None on overflow (OverflowError).
+pub fn to_f64(z: &mut Ints, q: Frac) AllocError!?f64 {
+    let s = z.sign(q.num)
+    if s == 0 { return Ok(Some(0.0)) }
+    let n = z.abs(q.num)?
+    let d = q.den
+    let nb = z.bit_length(n).truncate(i64)
+    let db = z.bit_length(d).truncate(i64)
+    // Scale so the quotient has at least 55 bits: q = n * 2^-k / d.
+    let k = nb -% db -% 55
+    var num = n
+    var den = d
+    if k < 0 {
+        num = z.shl(n, u64.try_from(0 -% k) ?? 0)?
+    } else {
+        den = z.shl(d, u64.try_from(k) ?? 0)?
+    }
+    let (qi, r) = z.divmod(num, den)? ?? return Ok(None)
+    let sticky = z.sign(r) != 0
+    // qi * 2^k (+ sticky), qi has 55 or 56 bits.
+    let qb = z.bit_length(qi).truncate(i64)
+    let top = qb +% k -% 1  // exponent of the leading bit
+    if top > 1023 { return Ok(None) }
+    // Drop bits so the result has 53 bits, or fewer below 2^-1022.
+    var drop = qb -% 53
+    let low = k +% drop  // exponent of the kept least significant bit
+    if low < -1074 { drop = drop +% (-1074 -% low) }
+    let mant = round_shift(z, qi, drop, sticky)?
+    let e2 = k +% drop
+    // mant <= 2^53; mant * 2^e2.
+    let mbits = 64 -% (math.leading_zeros(u64, mant) as i64)
+    var m = mant
+    var ee = e2
+    if mbits > 53 {
+        m = m >> 1
+        ee = ee +% 1
+    }
+    let v = build_f64(m, ee) ?? return Ok(None)
+    Ok(Some(if s < 0 { 0.0 - v } else { v }))
+}
+
+// qi >> drop rounded half to even with the extra `sticky` bits below.
+fn round_shift(z: &mut Ints, qi: Int, drop: i64, sticky: bool) AllocError!u64 {
+    if drop <= 0 {
+        let v = z.shl(qi, u64.try_from(0 -% drop) ?? 0)?
+        return Ok(z.to_u64(v) ?? 0)
+    }
+    let kept = z.shr(qi, u64.try_from(drop) ?? 0)?
+    let back = z.shl(kept, u64.try_from(drop) ?? 0)?
+    let rem = z.sub(qi, back)?
+    let half = z.pow2(u64.try_from(drop -% 1) ?? 0)?
+    var m = z.to_u64(kept) ?? 0
+    let c = z.cmp(rem, half)
+    if c > 0 or (c == 0 and sticky) or (c == 0 and not sticky and (m & 1) == 1) { m = m +% 1 }
+    Ok(m)
+}
+
+// The f64 m * 2^e for m < 2^53, normal or subnormal; None on overflow.
+fn build_f64(m: u64, e: i64) ?f64 {
+    if m == 0 { return Some(0.0) }
+    // Below 2^52 the value is subnormal and e is -1074: the bits are m.
+    if m < (1u64 << 52) { return Some(m.bit_cast(f64)) }
+    let be = e +% 52 +% 1023
+    if be >= 2047 { return None }
+    if be <= 0 { return None }
+    let bits = ((u64.try_from(be) ?? 0) << 52) | (m & ((1u64 << 52) -% 1))
+    Some(bits.bit_cast(f64))
+}
+
+/// `a == v` for an int and a float, exactly (`f != v` in charmi0's
+/// `int_exact_in_float`): never equal to NaN or an infinity.
+pub fn int_eq_f64(z: &mut Ints, a: Int, v: f64) AllocError!bool {
+    let f = from_f64(z, v)? ?? return Ok(false)
+    if z.cmp(f.den, Int.of(1)) != 0 { return Ok(false) }
+    Ok(z.cmp(f.num, a) == 0)
+}
+
+const GOLDEN = @embed_file("../../testdata/support/fraction.txt")
+
+test "Fraction matches charmi0's Python (golden)" {
+    var z = Ints.init(heap.page())
+    var buf = List(u8).init(heap.page())
+    let r = check_golden(&mut z, &mut buf)
+    buf.deinit()
+    z.deinit()
+    testing.expect((r?) == 0)?
+}
+
+fn check_golden(z: &mut Ints, buf: &mut List(u8)) AllocError!usize {
+    var lines = golden.Lines.of(GOLDEN)
+    var ln: usize = 1
+    loop {
+        let line = lines.next() ?? break
+        ln = ln +% 1
+        if not golden_line(z, buf, line)? { return Ok(ln) }
+    }
+    Ok(0)
+}
+
+fn fld(line: []u8, k: usize) []u8 { golden.field(line, k) ?? "?" }
+
+fn hex_is(z: &mut Ints, v: Int, want: []u8, buf: &mut List(u8)) AllocError!bool {
+    buf.clear()
+    z.write_radix(buf, v, 16, false)?
+    Ok(mem.eql(u8, buf.as_slice(), want))
+}
+
+fn bits_of(z: &mut Ints, t: []u8) AllocError!?u64 {
+    let v = bigint.from_hex(z, t)? ?? return Ok(None)
+    Ok(z.to_u64(v))
+}
+
+fn float_is(z: &mut Ints, r: ?f64, want: []u8) AllocError!bool {
+    match r {
+        Some(v) => {
+            let b = bits_of(z, want)? ?? return Ok(false)
+            Ok(v.bit_cast(u64) == b)
+        },
+        None => Ok(mem.eql(u8, want, "ovf")),
+    }
+}
+
+fn golden_line(z: &mut Ints, buf: &mut List(u8), line: []u8) AllocError!bool {
+    let tag = *(fld(line, 0).get(0) ?? return Ok(false))
+    if tag == 116 {  // t TEXT NUM DEN FLOAT
+        let q = from_decimal(z, fld(line, 1))? ?? return Ok(false)
+        if not hex_is(z, q.num, fld(line, 2), buf)? { return Ok(false) }
+        if not hex_is(z, q.den, fld(line, 3), buf)? { return Ok(false) }
+        let f = to_f64(z, q)?
+        return float_is(z, f, fld(line, 4))
+    }
+    if tag == 118 {  // v BITS NUM DEN
+        let b = bits_of(z, fld(line, 1))? ?? return Ok(false)
+        let q = from_f64(z, b.bit_cast(f64))? ?? return Ok(false)
+        if not hex_is(z, q.num, fld(line, 2), buf)? { return Ok(false) }
+        return hex_is(z, q.den, fld(line, 3), buf)
+    }
+    if tag == 99 {  // c A BITS EQ
+        let a = bigint.from_hex(z, fld(line, 1))? ?? return Ok(false)
+        let b = bits_of(z, fld(line, 2))? ?? return Ok(false)
+        let eq = int_eq_f64(z, a, b.bit_cast(f64))?
+        return Ok(eq == mem.eql(u8, fld(line, 3), "1"))
+    }
+    if tag == 97 {  // a N1 D1 N2 D2 sumN sumD prodN prodD cmp
+        let n1 = bigint.from_hex(z, fld(line, 1))? ?? return Ok(false)
+        let d1 = bigint.from_hex(z, fld(line, 2))? ?? return Ok(false)
+        let n2 = bigint.from_hex(z, fld(line, 3))? ?? return Ok(false)
+        let d2 = bigint.from_hex(z, fld(line, 4))? ?? return Ok(false)
+        let a = make(z, n1, d1)? ?? return Ok(false)
+        let b = make(z, n2, d2)? ?? return Ok(false)
+        let s = add(z, a, b)?
+        if not hex_is(z, s.num, fld(line, 5), buf)? { return Ok(false) }
+        if not hex_is(z, s.den, fld(line, 6), buf)? { return Ok(false) }
+        let p = mul(z, a, b)?
+        if not hex_is(z, p.num, fld(line, 7), buf)? { return Ok(false) }
+        if not hex_is(z, p.den, fld(line, 8), buf)? { return Ok(false) }
+        let c = cmp(z, a, b)?
+        let want: i32 = if mem.eql(u8, fld(line, 9), "-1") {
+            -1
+        } else if mem.eql(u8, fld(line, 9), "1") {
+            1
+        } else {
+            0
+        }
+        return Ok(c == want)
+    }
+    if tag == 107 {  // k BITS keep quiet (support.fbits)
+        let b = bits_of(z, fld(line, 1))? ?? return Ok(false)
+        let v = b.bit_cast(f64)
+        let keep = bits_of(z, fld(line, 2))? ?? return Ok(false)
+        let quiet = bits_of(z, fld(line, 3))? ?? return Ok(false)
+        let k1 = fbits.f32_round(v, fbits.NanPolicy.Keep).bit_cast(u64)
+        let k2 = fbits.f32_round(v, fbits.NanPolicy.Quiet).bit_cast(u64)
+        return Ok(k1 == keep and k2 == quiet)
+    }
+    Ok(false)
+}

@@ -1,0 +1,1345 @@
+// support.bigint: integers with Python `int` semantics (phase 8c item 1;
+// charmi0 folds `comptime_int` exactly, decisions D-025).  Any size,
+// linear in memory.
+//
+// Layout (decisions D-600): an `Int` is a copyable value: either a small
+// `i64` inline (`big == 0`), or a handle into its `Ints` store, which holds
+// sign-magnitude little-endian `u32` limbs (u64 products) in one append-only
+// limb arena per compilation.  The form is canonical: a value that fits
+// `i64` is always small, so `==` of two small values is `eq`.  Values are
+// immutable; every operation appends its result.  Multiplication is
+// schoolbook, division Knuth's algorithm D, `str()` repeated division by
+// 10^9 (charmi0's CPython uses Karatsuba for large products: the measured
+// slowdown is in the 8c checklist).
+//
+// Python semantics: `//` and `%` floor (`floordiv`, `floormod`), `tdiv` /
+// `trem` truncate; `>>` floors for negatives; `& | ^ ~` act on infinite
+// two's complement.  Division by zero is `None` (Python's
+// ZeroDivisionError), out of memory an `AllocError`.
+
+import std.collections.List
+import std.heap
+import std.math
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+import support.golden
+
+/// An integer of any size; small values inline, big ones in an `Ints`.
+pub const Int = struct {
+    pub small: i64,
+    pub big: u32,
+
+    /// The small value `v`.
+    pub fn of(v: i64) Int { Int { small: v, big: 0 } }
+
+    /// The value, if it fits `i64` (canonical: every such value is small).
+    pub fn to_i64(self: Int) ?i64 {
+        if self.big == 0 { Some(self.small) } else { None }
+    }
+
+    pub fn is_small(self: Int) bool { self.big == 0 }
+}
+
+const Head = struct {
+    start: u32,
+    len: u32,
+    neg: bool,
+}
+
+const Store = struct {
+    limbs: List(u32),
+    heads: List(Head),
+}
+
+/// The limb arena of one compilation.  Linear: `deinit` frees every big
+/// value at once.
+pub const Ints = linear struct {
+    limbs: List(u32),
+    heads: List(Head),
+    ta: List(u32),
+    tb: List(u32),
+    tc: List(u32),
+    td: List(u32),
+    te: List(u32),
+    pub alloc: Allocator,
+
+    const Self = @This()
+
+    pub fn init(alloc: Allocator) Ints {
+        Ints {
+            limbs: List(u32).init(alloc),
+            heads: List(Head).init(alloc),
+            ta: List(u32).init(alloc),
+            tb: List(u32).init(alloc),
+            tc: List(u32).init(alloc),
+            td: List(u32).init(alloc),
+            te: List(u32).init(alloc),
+            alloc: alloc,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Ints { limbs, heads, ta, tb, tc, td, te, alloc: _ } = self
+        limbs.deinit()
+        heads.deinit()
+        ta.deinit()
+        tb.deinit()
+        tc.deinit()
+        td.deinit()
+        te.deinit()
+    }
+
+    /// The limbs held (a measure of the arena's size).
+    pub fn limb_count(self: &Self) usize { self.limbs.len() }
+
+    // -- construction --------------------------------------------------------------
+
+    /// `v` (any i128).
+    pub fn from_i128(self: &mut Self, v: i128) AllocError!Int {
+        match i64.try_from(v) {
+            Some(s) => return Ok(Int.of(s)),
+            None => {},
+        }
+        let neg = v < 0
+        var m: u128 = 0
+        if neg { m = (u128.try_from(0 - (v + 1)) ?? 0) +% 1 } else { m = u128.try_from(v) ?? 0 }
+        self.from_u128_signed(neg, m)
+    }
+
+    /// `v` (any u128).
+    pub fn from_u128(self: &mut Self, v: u128) AllocError!Int { self.from_u128_signed(false, v) }
+
+    fn from_u128_signed(self: &mut Self, neg: bool, m: u128) AllocError!Int {
+        self.tc.clear()
+        var x = m
+        while x != 0 {
+            self.tc.push(x.truncate(u32))?
+            x = x >> 32
+        }
+        self.commit_tc(neg)
+    }
+
+    /// The value, if it fits `i128`.
+    pub fn to_i128(self: &Self, a: Int) ?i128 {
+        if a.big == 0 { return Some(a.small as i128) }
+        let h = *(self.heads.get(a.big as usize) ?? return None)
+        if h.len > 4 { return None }
+        var m: u128 = 0
+        var i = h.len
+        while i > 0 {
+            i = i - 1
+            let l = *(self.limbs.get((h.start as usize) +% (i as usize)) ?? return None)
+            m = (m << 32) | (l as u128)
+        }
+        if h.neg {
+            if m > (1u128 << 127) { return None }
+            if m == (1u128 << 127) { return Some(i128.MIN) }
+            Some(0 - (i128.try_from(m) ?? return None))
+        } else {
+            i128.try_from(m)
+        }
+    }
+
+    /// The value, if it fits `u64`.
+    pub fn to_u64(self: &Self, a: Int) ?u64 {
+        let v = self.to_i128(a) ?? return None
+        u64.try_from(v)
+    }
+
+    // Copies `a`'s magnitude into `out`; returns its sign.
+    fn load(self: &Self, a: Int, out: &mut List(u32)) AllocError!bool {
+        out.clear()
+        if a.big == 0 {
+            var m: u64 = 0
+            if a.small < 0 {
+                m = (u64.try_from(0 - (a.small + 1)) ?? 0) +% 1
+            } else {
+                m = u64.try_from(a.small) ?? 0
+            }
+            if m != 0 { out.push(m.truncate(u32))? }
+            if (m >> 32) != 0 { out.push((m >> 32).truncate(u32))? }
+            return Ok(a.small < 0)
+        }
+        let h = *(self.heads.get(a.big as usize) ?? return Ok(false))
+        let all = self.limbs.as_slice()
+        let part = all.slice(h.start as usize, (h.start as usize) +% (h.len as usize))
+            ?? return Ok(false)
+        out.extend_from_slice(part)?
+        Ok(h.neg)
+    }
+
+    fn head(self: &Self, a: Int) ?Head {
+        if a.big == 0 { return None }
+        Some(*(self.heads.get(a.big as usize) ?? return None))
+    }
+
+    // The canonical Int of sign `neg` and magnitude `tc` (normalized here).
+    fn commit_tc(self: &mut Self, neg: bool) AllocError!Int {
+        trim(&mut self.tc)
+        let n = self.tc.len()
+        if n <= 2 {
+            let lo = *(self.tc.get(0) ?? &0u32)
+            let hi = *(self.tc.get(1) ?? &0u32)
+            let m: u64 = ((hi as u64) << 32) | (lo as u64)
+            if not neg and m <= (i64.MAX as u64) {
+                return Ok(Int.of(i64.try_from(m) ?? 0))
+            }
+            if neg and m <= (1u64 << 63) {
+                if m == (1u64 << 63) { return Ok(Int.of(i64.MIN)) }
+                return Ok(Int.of(0 - (i64.try_from(m) ?? 0)))
+            }
+        }
+        if self.heads.len() == 0 { self.heads.push(Head { start: 0, len: 0, neg: false })? }
+        let start = self.limbs.len()
+        let id = self.heads.len()
+        if start.saturating_add(n) > 0xffff_ffff or id >= 0xffff_ffff {
+            return Err(AllocError.OutOfMemory)
+        }
+        self.limbs.extend_from_slice(self.tc.as_slice())?
+        self.heads.push(Head { start: start.truncate(u32), len: n.truncate(u32), neg: neg })?
+        Ok(Int { small: 0, big: id.truncate(u32) })
+    }
+
+    // -- queries -----------------------------------------------------------------------
+
+    /// -1, 0 or 1.
+    pub fn sign(self: &Self, a: Int) i32 {
+        match self.head(a) {
+            Some(h) => if h.neg { -1 } else { 1 },
+            None => if a.small < 0 { -1 } else if a.small > 0 { 1 } else { 0 },
+        }
+    }
+
+    /// `a < b` as -1, `a == b` as 0, `a > b` as 1.
+    pub fn cmp(self: &Self, a: Int, b: Int) i32 {
+        if a.big == 0 and b.big == 0 {
+            return if a.small < b.small { -1 } else if a.small > b.small { 1 } else { 0 }
+        }
+        let sa = self.sign(a)
+        let sb = self.sign(b)
+        if sa != sb { return if sa < sb { -1 } else { 1 } }
+        // Same sign, at least one big: a big magnitude exceeds any small one.
+        let ha = self.head(a)
+        let hb = self.head(b)
+        let c = match (ha, hb) {
+            (Some(x), Some(y)) => self.mag_cmp_heads(x, y),
+            (Some(_), None) => 1,
+            (None, Some(_)) => -1,
+            (None, None) => 0,
+        }
+        if sa < 0 { 0 -% c } else { c }
+    }
+
+    fn mag_cmp_heads(self: &Self, x: Head, y: Head) i32 {
+        let all = self.limbs.as_slice()
+        let a = all.slice(x.start as usize, (x.start as usize) +% (x.len as usize)) ?? return 0
+        let b = all.slice(y.start as usize, (y.start as usize) +% (y.len as usize)) ?? return 0
+        mag_cmp(a, b)
+    }
+
+    pub fn eq(self: &Self, a: Int, b: Int) bool { self.cmp(a, b) == 0 }
+
+    /// `a.bit_length()`.
+    pub fn bit_length(self: &Self, a: Int) u64 {
+        match self.head(a) {
+            Some(h) => {
+                if h.len == 0 { return 0 }
+                let top = *(self.limbs.get((h.start as usize) +% ((h.len - 1) as usize))
+                    ?? return 0)
+                let lz = math.leading_zeros(u32, top) as u64
+                ((h.len as u64) - 1) *% 32 +% (32 - lz)
+            },
+            None => {
+                var m: u64 = 0
+                if a.small < 0 {
+                    m = (u64.try_from(0 - (a.small + 1)) ?? 0) +% 1
+                } else {
+                    m = u64.try_from(a.small) ?? 0
+                }
+                64 - (math.leading_zeros(u64, m) as u64)
+            },
+        }
+    }
+
+    // -- arithmetic --------------------------------------------------------------------
+
+    /// `-a`.
+    pub fn neg(self: &mut Self, a: Int) AllocError!Int {
+        match self.head(a) {
+            Some(h) => {
+                if self.heads.len() >= 0xffff_ffff { return Err(AllocError.OutOfMemory) }
+                let id = self.heads.len()
+                self.heads.push(Head { start: h.start, len: h.len, neg: not h.neg })?
+                // -(2^63) is small: re-canonicalize through commit.
+                if h.len <= 2 { return self.recommit(Int { small: 0, big: id.truncate(u32) }) }
+                Ok(Int { small: 0, big: id.truncate(u32) })
+            },
+            None => {
+                if a.small == i64.MIN { return self.from_i128(0 - (a.small as i128)) }
+                Ok(Int.of(0 - a.small))
+            },
+        }
+    }
+
+    fn recommit(self: &mut Self, a: Int) AllocError!Int {
+        let mut_tc = self.load_into_tc(a)?
+        self.commit_tc(mut_tc)
+    }
+
+    fn load_into_tc(self: &mut Self, a: Int) AllocError!bool {
+        var t = List(u32).init(self.alloc)
+        let r = self.load(a, &mut t)
+        self.tc.clear()
+        let r2 = self.tc.extend_from_slice(t.as_slice())
+        t.deinit()
+        r2?
+        r
+    }
+
+    /// `abs(a)`.
+    pub fn abs(self: &mut Self, a: Int) AllocError!Int {
+        if self.sign(a) < 0 { self.neg(a) } else { Ok(a) }
+    }
+
+    /// `a + b`.
+    pub fn add(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 {
+            match a.small.checked_add(b.small) {
+                Some(s) => return Ok(Int.of(s)),
+                None => return self.from_i128((a.small as i128) + (b.small as i128)),
+            }
+        }
+        let sa = self.load_a(a)?
+        let sb = self.load_b(b)?
+        self.signed_add(sa, sb)
+    }
+
+    /// `a - b`.
+    pub fn sub(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 {
+            match a.small.checked_sub(b.small) {
+                Some(s) => return Ok(Int.of(s)),
+                None => return self.from_i128((a.small as i128) - (b.small as i128)),
+            }
+        }
+        let sa = self.load_a(a)?
+        let sb = self.load_b(b)?
+        self.signed_add(sa, not sb)
+    }
+
+    fn load_a(self: &mut Self, a: Int) AllocError!bool {
+        load_from(&self.limbs, &self.heads, a, &mut self.ta)
+    }
+
+    fn load_b(self: &mut Self, b: Int) AllocError!bool {
+        load_from(&self.limbs, &self.heads, b, &mut self.tb)
+    }
+
+    // ta (sign sa) + tb (sign sb) -> committed.
+    fn signed_add(self: &mut Self, sa: bool, sb: bool) AllocError!Int {
+        if sa == sb {
+            mag_add(self.ta.as_slice(), self.tb.as_slice(), &mut self.tc)?
+            return self.commit_tc(sa)
+        }
+        let c = mag_cmp(self.ta.as_slice(), self.tb.as_slice())
+        if c >= 0 {
+            mag_sub(self.ta.as_slice(), self.tb.as_slice(), &mut self.tc)?
+            self.commit_tc(sa)
+        } else {
+            mag_sub(self.tb.as_slice(), self.ta.as_slice(), &mut self.tc)?
+            self.commit_tc(sb)
+        }
+    }
+
+    /// `a * b`.
+    pub fn mul(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 {
+            match a.small.checked_mul(b.small) {
+                Some(s) => return Ok(Int.of(s)),
+                None => {
+                    // |a|, |b| <= 2^63: the product fits i128 unless both are -2^63.
+                    let p = (a.small as i128).checked_mul(b.small as i128)
+                    match p {
+                        Some(v) => return self.from_i128(v),
+                        None => {},
+                    }
+                },
+            }
+        }
+        let sa = self.load_a(a)?
+        let sb = self.load_b(b)?
+        mag_mul(self.ta.as_slice(), self.tb.as_slice(), &mut self.tc)?
+        self.commit_tc(sa != sb)
+    }
+
+    // Truncating divmod of ta by tb into tc (quotient) and td (remainder);
+    // false when the divisor is zero.
+    fn mag_divmod_tt(self: &mut Self) AllocError!bool {
+        if self.tb.len() == 0 { return Ok(false) }
+        mag_divmod(
+            self.ta.as_slice(),
+            self.tb.as_slice(),
+            &mut self.tc,
+            &mut self.td,
+            &mut self.te,
+        )?
+        Ok(true)
+    }
+
+    /// `(q, r)` truncating toward zero (C's `/`, `%`); None if `b == 0`.
+    pub fn tdivmod(self: &mut Self, a: Int, b: Int) AllocError!?(Int, Int) {
+        if a.big == 0 and b.big == 0 {
+            if b.small == 0 { return Ok(None) }
+            if not (a.small == i64.MIN and b.small == -1) {
+                let q = a.small.checked_div(b.small) ?? 0
+                let r = a.small.checked_rem(b.small) ?? 0
+                return Ok(Some((Int.of(q), Int.of(r))))
+            }
+        }
+        let sa = self.load_a(a)?
+        let sb = self.load_b(b)?
+        if not self.mag_divmod_tt()? { return Ok(None) }
+        let q = self.commit_tc(sa != sb)?
+        // move td to tc for the remainder
+        self.tc.clear()
+        self.tc.extend_from_slice(self.td.as_slice())?
+        let r = self.commit_tc(sa)?
+        Ok(Some((q, r)))
+    }
+
+    /// Python `divmod(a, b)`: floor quotient, remainder with `b`'s sign.
+    pub fn divmod(self: &mut Self, a: Int, b: Int) AllocError!?(Int, Int) {
+        if a.big == 0 and
+            b.big == 0 and
+            b.small != 0 and
+            not (a.small == i64.MIN and b.small == -1) {
+            var q = a.small.checked_div(b.small) ?? 0
+            var r = a.small.checked_rem(b.small) ?? 0
+            if r != 0 and ((r < 0) != (b.small < 0)) {
+                q = q -% 1  // |q| < 2^63 - 1 here
+                r = r +% b.small
+            }
+            return Ok(Some((Int.of(q), Int.of(r))))
+        }
+        let (q, r) = self.tdivmod(a, b)? ?? return Ok(None)
+        let sr = self.sign(r)
+        if sr != 0 and ((sr < 0) != (self.sign(b) < 0)) {
+            let q2 = self.sub(q, Int.of(1))?
+            let r2 = self.add(r, b)?
+            return Ok(Some((q2, r2)))
+        }
+        Ok(Some((q, r)))
+    }
+
+    /// `a // b` (floor); None if `b == 0`.
+    pub fn floordiv(self: &mut Self, a: Int, b: Int) AllocError!?Int {
+        let (q, _) = self.divmod(a, b)? ?? return Ok(None)
+        Ok(Some(q))
+    }
+
+    /// `a % b` (the sign of `b`); None if `b == 0`.
+    pub fn floormod(self: &mut Self, a: Int, b: Int) AllocError!?Int {
+        let (_, r) = self.divmod(a, b)? ?? return Ok(None)
+        Ok(Some(r))
+    }
+
+    /// Truncating `a / b`; None if `b == 0`.
+    pub fn tdiv(self: &mut Self, a: Int, b: Int) AllocError!?Int {
+        let (q, _) = self.tdivmod(a, b)? ?? return Ok(None)
+        Ok(Some(q))
+    }
+
+    /// Truncating remainder (the sign of `a`); None if `b == 0`.
+    pub fn trem(self: &mut Self, a: Int, b: Int) AllocError!?Int {
+        let (_, r) = self.tdivmod(a, b)? ?? return Ok(None)
+        Ok(Some(r))
+    }
+
+    /// `a ** e`.
+    pub fn pow(self: &mut Self, a: Int, e: u32) AllocError!Int {
+        var result = Int.of(1)
+        var base = a
+        var k = e
+        while k != 0 {
+            if (k & 1) == 1 { result = self.mul(result, base)? }
+            k = k >> 1
+            if k != 0 { base = self.mul(base, base)? }
+        }
+        Ok(result)
+    }
+
+    /// `1 << k`.
+    pub fn pow2(self: &mut Self, k: u64) AllocError!Int { self.shl(Int.of(1), k) }
+
+    /// `a << k`.
+    pub fn shl(self: &mut Self, a: Int, k: u64) AllocError!Int {
+        if a.big == 0 {
+            if a.small == 0 or k == 0 { return Ok(a) }
+            if k < 63 {
+                let w = (a.small as i128) << (k as i128)
+                match i64.try_from(w) {
+                    Some(s) => return Ok(Int.of(s)),
+                    None => {},
+                }
+            }
+        }
+        let sa = self.load_a(a)?
+        mag_shl(self.ta.as_slice(), k, &mut self.tc)?
+        self.commit_tc(sa)
+    }
+
+    /// `a >> k` (floor for negatives).
+    pub fn shr(self: &mut Self, a: Int, k: u64) AllocError!Int {
+        if a.big == 0 {
+            if k >= 63 { return Ok(Int.of(if a.small < 0 { -1 } else { 0 })) }
+            return Ok(Int.of(a.small >> k.truncate(i64)))
+        }
+        let sa = self.load_a(a)?
+        if not sa {
+            mag_shr(self.ta.as_slice(), k, &mut self.tc)?
+            return self.commit_tc(false)
+        }
+        // -(((|a| - 1) >> k) + 1)
+        mag_sub(self.ta.as_slice(), ONE, &mut self.tb)?
+        mag_shr(self.tb.as_slice(), k, &mut self.tc)?
+        mag_add_small(&mut self.tc, 1)?
+        self.commit_tc(true)
+    }
+
+    /// `~a` = `-a - 1`.
+    pub fn invert(self: &mut Self, a: Int) AllocError!Int {
+        let n = self.neg(a)?
+        self.sub(n, Int.of(1))
+    }
+
+    /// `a & b`.
+    pub fn bit_and(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 { return Ok(Int.of(a.small & b.small)) }
+        self.bitop(a, b, 0)
+    }
+
+    /// `a | b`.
+    pub fn bit_or(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 { return Ok(Int.of(a.small | b.small)) }
+        self.bitop(a, b, 1)
+    }
+
+    /// `a ^ b`.
+    pub fn bit_xor(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        if a.big == 0 and b.big == 0 { return Ok(Int.of(a.small ^ b.small)) }
+        self.bitop(a, b, 2)
+    }
+
+    fn bitop(self: &mut Self, a: Int, b: Int, op: u32) AllocError!Int {
+        let sa = self.load_a(a)?
+        let sb = self.load_b(b)?
+        let n = max_us(self.ta.len(), self.tb.len()) +% 1
+        twos(&mut self.ta, sa, n)?
+        twos(&mut self.tb, sb, n)?
+        self.tc.clear()
+        for i in 0..n {
+            let x = *(self.ta.get(i) ?? &0u32)
+            let y = *(self.tb.get(i) ?? &0u32)
+            let z = if op == 0 { x & y } else if op == 1 { x | y } else { x ^ y }
+            self.tc.push(z)?
+        }
+        let top = *(self.tc.get(n -% 1) ?? &0u32)
+        let neg = (top >> 31) == 1
+        if neg { twos(&mut self.tc, true, n)? }  // back to magnitude
+        self.commit_tc(neg)
+    }
+
+    /// `math.isqrt(a)` for `a >= 0` (None for negative).
+    pub fn isqrt(self: &mut Self, a: Int) AllocError!?Int {
+        let s = self.sign(a)
+        if s < 0 { return Ok(None) }
+        if s == 0 { return Ok(Some(a)) }
+        // Newton from above: x0 = 2^ceil(bits/2).
+        let bl = self.bit_length(a)
+        var x = self.pow2((bl +% 1) / 2)?
+        loop {
+            let q = self.floordiv(a, x)? ?? return Ok(None)
+            let s2 = self.add(x, q)?
+            let y = self.shr(s2, 1)?
+            if self.cmp(y, x) >= 0 { return Ok(Some(x)) }
+            x = y
+        }
+    }
+
+    /// `math.gcd(a, b)` (non-negative).
+    pub fn gcd(self: &mut Self, a: Int, b: Int) AllocError!Int {
+        var x = self.abs(a)?
+        var y = self.abs(b)?
+        while self.sign(y) != 0 {
+            let r = self.floormod(x, y)? ?? return Ok(x)
+            x = y
+            y = r
+        }
+        Ok(x)
+    }
+
+    // -- text --------------------------------------------------------------------------
+
+    /// `int(text, base)` for base 2, 8, 10 or 16 (no prefix, no sign;
+    /// `_` between digits skipped); None if a character is not a digit.
+    pub fn parse(self: &mut Self, text: []u8, base: u32) AllocError!?Int {
+        if text.len == 0 { return Ok(None) }
+        // Small fast path.
+        var acc: u64 = 0
+        var fits = true
+        var any = false
+        for i in 0..text.len {
+            let c = text[i]
+            if c == 95 { continue }
+            let d = digit(c) ?? return Ok(None)
+            if d >= base { return Ok(None) }
+            any = true
+            if fits {
+                match acc.checked_mul(base as u64) {
+                    Some(m) => match m.checked_add(d as u64) {
+                        Some(s) => { acc = s },
+                        None => { fits = false },
+                    },
+                    None => { fits = false },
+                }
+            }
+        }
+        if not any { return Ok(None) }
+        if fits { return Ok(Some(self.from_u128(acc as u128)?)) }
+        // Chunks of digits: base^k fits u32.
+        let per: u32 = if base == 10 {
+            9
+        } else if base == 16 {
+            7
+        } else if base == 8 {
+            10
+        } else {
+            31
+        }
+        self.tc.clear()
+        var chunk: u32 = 0
+        var mult: u32 = 1
+        var cnt: u32 = 0
+        for i in 0..text.len {
+            let c = text[i]
+            if c == 95 { continue }
+            let d = digit(c) ?? 0
+            chunk = chunk *% base +% d
+            mult = mult *% base
+            cnt = cnt +% 1
+            if cnt == per {
+                mag_mul_add_small(&mut self.tc, mult, chunk)?
+                chunk = 0
+                mult = 1
+                cnt = 0
+            }
+        }
+        if cnt != 0 { mag_mul_add_small(&mut self.tc, mult, chunk)? }
+        Ok(Some(self.commit_tc(false)?))
+    }
+
+    /// `int(text, 0)`-style literal: `0x` / `0o` / `0b` prefixes (either
+    /// case), `_` separators, an optional leading `-`.
+    pub fn parse_literal(self: &mut Self, text: []u8) AllocError!?Int {
+        var t = text
+        var neg = false
+        if t.len > 0 and t[0] == 45 {
+            neg = true
+            t = t.slice(1, t.len) ?? return Ok(None)
+        }
+        var base: u32 = 10
+        if t.len >= 2 and t[0] == 48 {
+            let p = t[1] | 32
+            if p == 120 { base = 16 } else if p == 111 { base = 8 } else if p == 98 { base = 2 }
+            if base != 10 { t = t.slice(2, t.len) ?? return Ok(None) }
+        }
+        let v = self.parse(t, base)? ?? return Ok(None)
+        if neg { return Ok(Some(self.neg(v)?)) }
+        Ok(Some(v))
+    }
+
+    /// `str(a)` appended to `out` (no digit limit).
+    pub fn write_dec(self: &mut Self, out: &mut List(u8), a: Int) AllocError!void {
+        if a.big == 0 {
+            return write_i64(out, a.small)
+        }
+        let neg = self.load_a(a)?
+        if neg { out.push(45)? }
+        // Chunks of 9 digits, least significant first.
+        self.td.clear()
+        while self.ta.len() != 0 {
+            let r = mag_div_small(&mut self.ta, 1_000_000_000)
+            self.td.push(r)?
+        }
+        var i = self.td.len()
+        var first = true
+        while i > 0 {
+            i = i - 1
+            let c = *(self.td.get(i) ?? &0u32)
+            var buf: [9]u8 = [48u8] ** 9
+            var x = c
+            var j: usize = 9
+            while j > 0 {
+                j = j - 1
+                buf[j] = 48 + (x % 10).truncate(u8)
+                x = x / 10
+            }
+            var s: usize = 0
+            if first {
+                while s < 8 and buf[s] == 48 { s = s + 1 }
+                first = false
+            }
+            let view: []u8 = &buf
+            out.extend_from_slice(view.slice(s, 9) ?? view)?
+        }
+        Ok({})
+    }
+
+    /// `format(a, "x")` / `"X"` / `"o"` / `"b"` (base 16, 8, 2) appended
+    /// to `out`: sign and magnitude, no prefix.
+    pub fn write_radix(
+        self: &mut Self,
+        out: &mut List(u8),
+        a: Int,
+        base: u32,
+        upper: bool,
+    ) AllocError!void {
+        let neg = self.load_a(a)?
+        if neg { out.push(45)? }
+        let bits: u64 = if base == 16 { 4 } else if base == 8 { 3 } else { 1 }
+        let bl = mag_bits(self.ta.as_slice())
+        if bl == 0 { return out.push(48) }
+        var nd = (bl +% bits -% 1) / bits
+        let table: []u8 = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+        while nd > 0 {
+            nd = nd - 1
+            let pos = nd *% bits
+            let d = extract_bits(self.ta.as_slice(), pos, bits)
+            let ch = *(table.get(d as usize) ?? &48u8)
+            out.push(ch)?
+        }
+        Ok({})
+    }
+
+    // -- floats ------------------------------------------------------------------------
+
+    /// `float(a)` correctly rounded (half to even); None on overflow
+    /// (Python's OverflowError "int too large to convert to float").
+    pub fn to_f64(self: &mut Self, a: Int) AllocError!?f64 {
+        let neg = self.load_a(a)?
+        let r = mag_to_f64(self.ta.as_slice()) ?? return Ok(None)
+        Ok(Some(if neg { 0.0 - r } else { r }))
+    }
+
+    /// The magnitude of `a` as limbs (a copy into `out`); its sign.
+    pub fn limbs_of(self: &Self, a: Int, out: &mut List(u32)) AllocError!bool { self.load(a, out) }
+
+    /// The Int of sign `neg` and magnitude `m` (little-endian u32 limbs).
+    pub fn from_limbs(self: &mut Self, neg: bool, m: []u32) AllocError!Int {
+        self.tc.clear()
+        self.tc.extend_from_slice(m)?
+        self.commit_tc(neg)
+    }
+}
+
+fn load_from(limbs: &List(u32), heads: &List(Head), a: Int, out: &mut List(u32)) AllocError!bool {
+    out.clear()
+    if a.big == 0 {
+        var m: u64 = 0
+        if a.small < 0 {
+            m = (u64.try_from(0 - (a.small + 1)) ?? 0) +% 1
+        } else {
+            m = u64.try_from(a.small) ?? 0
+        }
+        if m != 0 { out.push(m.truncate(u32))? }
+        if (m >> 32) != 0 { out.push((m >> 32).truncate(u32))? }
+        return Ok(a.small < 0)
+    }
+    let h = *(heads.get(a.big as usize) ?? return Ok(false))
+    let all = limbs.as_slice()
+    let part = all.slice(h.start as usize, (h.start as usize) +% (h.len as usize))
+        ?? return Ok(false)
+    out.extend_from_slice(part)?
+    Ok(h.neg)
+}
+
+const ONE: []u32 = &[1u32]
+
+fn max_us(a: usize, b: usize) usize { if a > b { a } else { b } }
+
+fn digit(c: u8) ?u32 {
+    if c >= 48 and c <= 57 { return Some((c - 48) as u32) }
+    let l = c | 32
+    if l >= 97 and l <= 122 { return Some(((l - 97) as u32) + 10) }
+    None
+}
+
+fn write_i64(out: &mut List(u8), v: i64) AllocError!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var m: u64 = 0
+    if v < 0 {
+        out.push(45)?
+        m = (u64.try_from(0 - (v + 1)) ?? 0) +% 1
+    } else {
+        m = u64.try_from(v) ?? 0
+    }
+    var i: usize = 20
+    loop {
+        i = i - 1
+        buf[i] = 48 + (m % 10).truncate(u8)
+        m = m / 10
+        if m == 0 or i == 0 { break }
+    }
+    let view: []u8 = &buf
+    out.extend_from_slice(view.slice(i, 20) ?? view)
+}
+
+// -- magnitudes: little-endian u32 limbs, normalized (no top zero) -------------
+
+fn at(xs: []u32, i: usize) u32 {
+    if i < xs.len { xs[i] } else { 0 }
+}
+
+fn trim(xs: &mut List(u32)) void {
+    loop {
+        let top = *(xs.last() ?? return)
+        if top != 0 { return }
+        let _ = xs.pop()
+    }
+}
+
+fn mag_cmp(a: []u32, b: []u32) i32 {
+    if a.len != b.len { return if a.len < b.len { -1 } else { 1 } }
+    var i = a.len
+    while i > 0 {
+        i = i - 1
+        let x = at(a, i)
+        let y = at(b, i)
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    0
+}
+
+fn mag_bits(a: []u32) u64 {
+    if a.len == 0 { return 0 }
+    let top = at(a, a.len - 1)
+    ((a.len as u64) - 1) *% 32 +% (32 - (math.leading_zeros(u32, top) as u64))
+}
+
+// `bits` (<= 32) bits of `a` starting at bit `pos`.
+fn extract_bits(a: []u32, pos: u64, bits: u64) u32 {
+    let li = (pos / 32) as usize
+    let off = pos % 32
+    let w: u64 = (at(a, li) as u64) | ((at(a, li +% 1) as u64) << 32)
+    let mask: u64 = 1u64.shl_wrapping(bits.truncate(u32)) -% 1
+    (w.shr_wrapping(off.truncate(u32)) & mask).truncate(u32)
+}
+
+fn mag_add(a: []u32, b: []u32, out: &mut List(u32)) AllocError!void {
+    out.clear()
+    let n = max_us(a.len, b.len)
+    out.reserve(n +% 1)?
+    var carry: u64 = 0
+    for i in 0..n {
+        let s = (at(a, i) as u64) +% (at(b, i) as u64) +% carry
+        out.push(s.truncate(u32))?
+        carry = s >> 32
+    }
+    if carry != 0 { out.push(carry.truncate(u32))? }
+    Ok({})
+}
+
+// a - b with a >= b.
+fn mag_sub(a: []u32, b: []u32, out: &mut List(u32)) AllocError!void {
+    out.clear()
+    out.reserve(a.len)?
+    var borrow: u64 = 0
+    for i in 0..a.len {
+        let x = at(a, i) as u64
+        let y = (at(b, i) as u64) +% borrow
+        if x >= y {
+            out.push((x - y).truncate(u32))?
+            borrow = 0
+        } else {
+            out.push((x +% (1u64 << 32) -% y).truncate(u32))?
+            borrow = 1
+        }
+    }
+    trim(out)
+    Ok({})
+}
+
+fn mag_add_small(a: &mut List(u32), v: u32) AllocError!void {
+    var carry: u64 = v as u64
+    var i: usize = 0
+    while carry != 0 {
+        match a.get_mut(i) {
+            Some(p) => {
+                let s = (*p as u64) +% carry
+                *p = s.truncate(u32)
+                carry = s >> 32
+            },
+            None => {
+                a.push(carry.truncate(u32))?
+                carry = 0
+            },
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// a = a * m + add, in place.
+fn mag_mul_add_small(a: &mut List(u32), m: u32, add: u32) AllocError!void {
+    var carry: u64 = add as u64
+    let s = a.as_mut_slice()
+    for i in 0..s.len {
+        let p = (s[i] as u64) *% (m as u64) +% carry
+        s[i] = p.truncate(u32)
+        carry = p >> 32
+    }
+    if carry != 0 { a.push(carry.truncate(u32))? }
+    Ok({})
+}
+
+// a = a / d in place (normalized); returns the remainder.
+fn mag_div_small(a: &mut List(u32), d: u32) u32 {
+    var rem: u64 = 0
+    let s = a.as_mut_slice()
+    var i = s.len
+    while i > 0 {
+        i = i - 1
+        if i < s.len {
+            let cur = (rem << 32) | (s[i] as u64)
+            let dd = d as u64
+            if dd > 0 {
+                s[i] = (cur / dd).truncate(u32)
+                rem = cur % dd
+            }
+        }
+    }
+    trim(a)
+    rem.truncate(u32)
+}
+
+fn mag_mul(a: []u32, b: []u32, out: &mut List(u32)) AllocError!void {
+    out.clear()
+    if a.len == 0 or b.len == 0 { return Ok({}) }
+    let n = a.len.saturating_add(b.len)
+    out.reserve(n)?
+    for _ in 0..n { out.push(0)? }
+    let o = out.as_mut_slice()
+    for i in 0..a.len {
+        let x = a[i] as u64
+        if x == 0 { continue }
+        var carry: u64 = 0
+        for j in 0..b.len {
+            let k = i +% j
+            if k < o.len {
+                let t = x *% (b[j] as u64) +% (o[k] as u64) +% carry
+                o[k] = t.truncate(u32)
+                carry = t >> 32
+            }
+        }
+        let k = i +% b.len
+        if k < o.len { o[k] = carry.truncate(u32) }
+    }
+    trim(out)
+    Ok({})
+}
+
+fn mag_shl(a: []u32, k: u64, out: &mut List(u32)) AllocError!void {
+    out.clear()
+    if a.len == 0 { return Ok({}) }
+    let words = usize.try_from(k / 32) ?? return Err(AllocError.OutOfMemory)
+    let bits = (k % 32).truncate(u32)
+    out.reserve(words.saturating_add(a.len).saturating_add(1))?
+    for _ in 0..words { out.push(0)? }
+    var carry: u32 = 0
+    for i in 0..a.len {
+        let w = (a[i] as u64) << (bits as u64)
+        out.push(w.truncate(u32) | carry)?
+        carry = (w >> 32).truncate(u32)
+    }
+    if carry != 0 { out.push(carry)? }
+    Ok({})
+}
+
+fn mag_shr(a: []u32, k: u64, out: &mut List(u32)) AllocError!void {
+    out.clear()
+    let words = usize.try_from(k / 32) ?? return Ok({})
+    if words >= a.len { return Ok({}) }
+    let bits = (k % 32) as u64
+    for i in words..a.len {
+        let w = (at(a, i) as u64) | ((at(a, i +% 1) as u64) << 32)
+        out.push((w >> bits).truncate(u32))?
+    }
+    trim(out)
+    Ok({})
+}
+
+// Two's complement of width n limbs, in place: magnitude -> (neg ? 2^(32n) - m : m).
+fn twos(a: &mut List(u32), neg: bool, n: usize) AllocError!void {
+    while a.len() < n { a.push(0)? }
+    while a.len() > n { let _ = a.pop() }
+    if not neg { return Ok({}) }
+    let s = a.as_mut_slice()
+    var carry: u64 = 1
+    for i in 0..s.len {
+        let t = ((~s[i]) as u64) +% carry
+        s[i] = t.truncate(u32)
+        carry = t >> 32
+    }
+    Ok({})
+}
+
+// Knuth D: q = a / b, r = a % b (b nonzero, normalized).  `vn` is scratch.
+fn mag_divmod(
+    a: []u32,
+    b: []u32,
+    q: &mut List(u32),
+    r: &mut List(u32),
+    vn: &mut List(u32),
+) AllocError!void {
+    q.clear()
+    r.clear()
+    if mag_cmp(a, b) < 0 {
+        r.extend_from_slice(a)?
+        return Ok({})
+    }
+    if b.len == 1 {
+        q.extend_from_slice(a)?
+        let rem = mag_div_small(q, at(b, 0))
+        if rem != 0 { r.push(rem)? }
+        return Ok({})
+    }
+    let n = b.len
+    let m = a.len
+    let s = math.leading_zeros(u32, at(b, n -% 1)) as u64
+    // Normalize: vn = b << s, un (in r) = a << s with one extra limb.
+    vn.clear()
+    for i in 0..n {
+        let lo: u64 = if i > 0 { at(b, i - 1) as u64 } else { 0 }
+        let w = (((at(b, i) as u64) << 32) | lo) << s
+        vn.push((w >> 32).truncate(u32))?
+    }
+    for i in 0..(m +% 1) {
+        let lo: u64 = if i > 0 { at(a, i - 1) as u64 } else { 0 }
+        let w = (((at(a, i) as u64) << 32) | lo) << s
+        r.push((w >> 32).truncate(u32))?
+    }
+    for _ in 0..(m -% n +% 1) { q.push(0)? }
+    let un = r.as_mut_slice()
+    let v = vn.as_slice()
+    let qs = q.as_mut_slice()
+    let vtop = at(v, n -% 1) as u64
+    if vtop == 0 { return Ok({}) }
+    let vnext = at(v, n -% 2) as u64
+    let base: u64 = 1u64 << 32
+    var j = m -% n +% 1
+    while j > 0 {
+        j = j - 1
+        let num = ((at(un, j +% n) as u64) << 32) | (at(un, j +% n -% 1) as u64)
+        var qhat = num / vtop
+        var rhat = num -% qhat *% vtop
+        while rhat < base and
+            (qhat >= base or qhat *% vnext > ((rhat << 32) | (at(un, j +% n -% 2) as u64))) {
+            qhat = qhat -% 1
+            rhat = rhat +% vtop
+        }
+        // Multiply and subtract.
+        var k: i64 = 0
+        for i in 0..n {
+            let p = qhat *% (at(v, i) as u64)
+            let idx = i +% j
+            let t: i64 = (at(un, idx) as i64) -% k -% ((p & 0xffff_ffff).bit_cast(i64))
+            if idx < un.len { un[idx] = t.bit_cast(u64).truncate(u32) }
+            k = (p >> 32).bit_cast(i64) -% (t >> 32)
+        }
+        let t: i64 = (at(un, j +% n) as i64) -% k
+        let jn = j +% n
+        if jn < un.len { un[jn] = t.bit_cast(u64).truncate(u32) }
+        if j < qs.len { qs[j] = qhat.truncate(u32) }
+        if t < 0 {
+            if j < qs.len { qs[j] = qs[j] -% 1 }
+            var c: u64 = 0
+            for i in 0..n {
+                let idx = i +% j
+                let t2 = (at(un, idx) as u64) +% (at(v, i) as u64) +% c
+                if idx < un.len { un[idx] = t2.truncate(u32) }
+                c = t2 >> 32
+            }
+            if jn < un.len { un[jn] = un[jn] +% c.truncate(u32) }
+        }
+    }
+    // Unnormalize the remainder: r = un >> s.
+    for i in 0..n {
+        let w = ((at(un, i +% 1) as u64) << 32) | (at(un, i) as u64)
+        if i < un.len { un[i] = (w >> s).truncate(u32) }
+    }
+    while r.len() > n { let _ = r.pop() }
+    trim(r)
+    trim(q)
+    Ok({})
+}
+
+// float(m) correctly rounded, None when it overflows.
+fn mag_to_f64(a: []u32) ?f64 {
+    let bl = mag_bits(a)
+    if bl == 0 { return Some(0.0) }
+    if bl <= 64 {
+        let w = (at(a, 0) as u64) | ((at(a, 1) as u64) << 32)
+        if bl <= 53 {
+            return Some((w.truncate(u32) as f64) + ((w >> 32).truncate(u32) as f64) * 4294967296.0)
+        }
+    }
+    // Top 54 bits plus sticky.
+    let shift = bl - 54
+    var top: u64 = 0
+    var i: u64 = 54
+    while i > 0 {
+        i = i - 1
+        top = (top << 1) | (extract_bits(a, shift +% i, 1) as u64)
+    }
+    var sticky = false
+    let full = (shift / 32) as usize
+    for li in 0..full {
+        if at(a, li) != 0 { sticky = true }
+    }
+    let rb = shift % 32
+    if rb != 0 and (at(a, full) & ((1u32 << rb.truncate(u32)) -% 1)) != 0 { sticky = true }
+    // Round 54 -> 53 bits, half to even.
+    var mant = top >> 1
+    let half = (top & 1) == 1
+    if half and (sticky or (mant & 1) == 1) { mant = mant +% 1 }
+    var e = bl - 1  // exponent of the leading bit
+    if mant == (1u64 << 53) {
+        mant = mant >> 1
+        e = e +% 1
+    }
+    if e > 1023 { return None }
+    let bits = ((e +% 1023) << 52) | (mant & ((1u64 << 52) -% 1))
+    Some(bits.bit_cast(f64))
+}
+
+// -- tests ---------------------------------------------------------------------------
+
+test "small and big arithmetic agree with Python" {
+    var z = Ints.init(heap.page())
+    let r = arith(&mut z)
+    z.deinit()
+    testing.expect(r?)?
+}
+
+fn dec(z: &mut Ints, a: Int) AllocError!List(u8) {
+    var out = List(u8).init(z.alloc)
+    match z.write_dec(&mut out, a) {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn dec_is(z: &mut Ints, a: Int, want: []u8) AllocError!bool {
+    let out = dec(z, a)?
+    let ok = mem.eql(u8, out.as_slice(), want)
+    out.deinit()
+    Ok(ok)
+}
+
+fn arith(z: &mut Ints) AllocError!bool {
+    let big = z.parse_literal("123456789012345678901234567890")? ?? return Ok(false)
+    let sq = z.mul(big, big)?
+    if not dec_is(z, sq, "15241578753238836750495351562536198787501905199875019052100")? {
+        return Ok(false)
+    }
+    let (q, r) = z.divmod(sq, Int.of(-7))? ?? return Ok(false)
+    if not dec_is(z, q, "-2177368393319833821499335937505171255357415028553574150300")? {
+        return Ok(false)
+    }
+    if not dec_is(z, r, "0")? { return Ok(false) }
+    let m = z.neg(big)?
+    let (q2, r2) = z.divmod(m, Int.of(1000))? ?? return Ok(false)
+    if not dec_is(z, q2, "-123456789012345678901234568")? { return Ok(false) }
+    if not dec_is(z, r2, "110")? { return Ok(false) }
+    let s = z.shr(m, 70)?
+    if not dec_is(z, s, "-104571968")? { return Ok(false) }
+    let x = z.bit_and(m, Int.of(0xffff))?
+    if not dec_is(z, x, "62766")? { return Ok(false) }
+    let mn = z.sub(Int.of(i64.MIN), Int.of(1))?
+    if not dec_is(z, mn, "-9223372036854775809")? { return Ok(false) }
+    let back = z.add(mn, Int.of(1))?
+    Ok(back.is_small() and back.small == i64.MIN)
+}
+
+const GOLDEN = @embed_file("../../testdata/support/bigint.txt")
+
+/// Test helper: the Int of `format(v, "x")` text (`-` sign allowed).
+pub fn from_hex(z: &mut Ints, text: []u8) AllocError!?Int {
+    if text.len > 0 and text[0] == 45 {
+        let v = z.parse(text.slice(1, text.len) ?? return Ok(None), 16)? ?? return Ok(None)
+        return Ok(Some(z.neg(v)?))
+    }
+    z.parse(text, 16)
+}
+
+fn is_hex(z: &mut Ints, v: Int, want: []u8, buf: &mut List(u8)) AllocError!bool {
+    buf.clear()
+    z.write_radix(buf, v, 16, false)?
+    Ok(mem.eql(u8, buf.as_slice(), want))
+}
+
+fn opt_is(z: &mut Ints, v: ?Int, want: []u8, buf: &mut List(u8)) AllocError!bool {
+    match v {
+        Some(x) => is_hex(z, x, want, buf),
+        None => Ok(mem.eql(u8, want, "z")),
+    }
+}
+
+fn parse_u64(t: []u8) ?u64 {
+    var v: u64 = 0
+    if t.len == 0 { return None }
+    for i in 0..t.len {
+        let c = t[i]
+        if c < 48 or c > 57 { return None }
+        v = v.checked_mul(10)?.checked_add((c - 48) as u64)?
+    }
+    Some(v)
+}
+
+test "bigint matches charmi0's Python int (golden)" {
+    var z = Ints.init(heap.page())
+    var buf = List(u8).init(heap.page())
+    let r = check_golden(&mut z, &mut buf)
+    buf.deinit()
+    z.deinit()
+    testing.expect((r?) == 0)?
+}
+
+// The 1-based line of the first mismatch, or 0.
+fn check_golden(z: &mut Ints, buf: &mut List(u8)) AllocError!usize {
+    var lines = golden.Lines.of(GOLDEN)
+    var ln: usize = 1
+    loop {
+        let line = lines.next() ?? break
+        ln = ln +% 1
+        if not golden_line(z, buf, line)? { return Ok(ln) }
+    }
+    Ok(0)
+}
+
+fn fld(line: []u8, k: usize) []u8 { golden.field(line, k) ?? "?" }
+
+fn golden_line(z: &mut Ints, buf: &mut List(u8), line: []u8) AllocError!bool {
+    let kind = fld(line, 0)
+    let tag = *(kind.get(0) ?? return Ok(false))
+    if tag == 108 {  // l TEXT A
+        let v = z.parse_literal(fld(line, 1))? ?? return Ok(false)
+        return is_hex(z, v, fld(line, 2), buf)
+    }
+    let a = from_hex(z, fld(line, 1))? ?? return Ok(false)
+    if tag == 98 {  // b A B add sub mul fdiv fmod tdiv trem and or xor
+        let b = from_hex(z, fld(line, 2))? ?? return Ok(false)
+        let r1 = z.add(a, b)?
+        if not is_hex(z, r1, fld(line, 3), buf)? { return Ok(false) }
+        let r2 = z.sub(a, b)?
+        if not is_hex(z, r2, fld(line, 4), buf)? { return Ok(false) }
+        let r3 = z.mul(a, b)?
+        if not is_hex(z, r3, fld(line, 5), buf)? { return Ok(false) }
+        let fd = z.floordiv(a, b)?
+        if not opt_is(z, fd, fld(line, 6), buf)? { return Ok(false) }
+        let fm = z.floormod(a, b)?
+        if not opt_is(z, fm, fld(line, 7), buf)? { return Ok(false) }
+        let td = z.tdiv(a, b)?
+        if not opt_is(z, td, fld(line, 8), buf)? { return Ok(false) }
+        let tr = z.trem(a, b)?
+        if not opt_is(z, tr, fld(line, 9), buf)? { return Ok(false) }
+        let r4 = z.bit_and(a, b)?
+        if not is_hex(z, r4, fld(line, 10), buf)? { return Ok(false) }
+        let r5 = z.bit_or(a, b)?
+        if not is_hex(z, r5, fld(line, 11), buf)? { return Ok(false) }
+        let r6 = z.bit_xor(a, b)?
+        return is_hex(z, r6, fld(line, 12), buf)
+    }
+    if tag == 117 {  // u A K shl shr invert bit_length abs
+        let k = parse_u64(fld(line, 2)) ?? return Ok(false)
+        let r1 = z.shl(a, k)?
+        if not is_hex(z, r1, fld(line, 3), buf)? { return Ok(false) }
+        let r2 = z.shr(a, k)?
+        if not is_hex(z, r2, fld(line, 4), buf)? { return Ok(false) }
+        let r3 = z.invert(a)?
+        if not is_hex(z, r3, fld(line, 5), buf)? { return Ok(false) }
+        if z.bit_length(a) != (parse_u64(fld(line, 6)) ?? return Ok(false)) { return Ok(false) }
+        let r4 = z.abs(a)?
+        return is_hex(z, r4, fld(line, 7), buf)
+    }
+    if tag == 103 {  // g A B gcd
+        let b = from_hex(z, fld(line, 2))? ?? return Ok(false)
+        let g = z.gcd(a, b)?
+        return is_hex(z, g, fld(line, 3), buf)
+    }
+    if tag == 112 {  // p A E pow
+        let e = u32.try_from(parse_u64(fld(line, 2)) ?? return Ok(false)) ?? return Ok(false)
+        let r = z.pow(a, e)?
+        return is_hex(z, r, fld(line, 3), buf)
+    }
+    if tag == 113 {  // q A isqrt
+        let r = z.isqrt(a)?
+        return opt_is(z, r, fld(line, 2), buf)
+    }
+    if tag == 100 {  // d A str
+        buf.clear()
+        z.write_dec(buf, a)?
+        return Ok(mem.eql(u8, buf.as_slice(), fld(line, 2)))
+    }
+    if tag == 120 {  // x A X o b
+        buf.clear()
+        z.write_radix(buf, a, 16, true)?
+        if not mem.eql(u8, buf.as_slice(), fld(line, 2)) { return Ok(false) }
+        if mem.eql(u8, fld(line, 3), "-") { return Ok(true) }
+        buf.clear()
+        z.write_radix(buf, a, 8, false)?
+        if not mem.eql(u8, buf.as_slice(), fld(line, 3)) { return Ok(false) }
+        buf.clear()
+        z.write_radix(buf, a, 2, false)?
+        return Ok(mem.eql(u8, buf.as_slice(), fld(line, 4)))
+    }
+    if tag == 102 {  // f A bits|ovf
+        let r = z.to_f64(a)?
+        match r {
+            Some(v) => {
+                let w = from_hex(z, fld(line, 2))? ?? return Ok(false)
+                let wb = z.to_u64(w) ?? return Ok(false)
+                return Ok(v.bit_cast(u64) == wb)
+            },
+            None => return Ok(mem.eql(u8, fld(line, 2), "ovf")),
+        }
+    }
+    Ok(false)
+}
+
+test "1M-bit values multiply and shift (no size limit)" {
+    var z = Ints.init(heap.page())
+    let r = million_bits(&mut z)
+    z.deinit()
+    testing.expect(r?)?
+}
+
+// (2^1000000 - 1)^2 = 2^2000000 - 2^1000001 + 1: bit length 2000000, and
+// shifting it right by 1000001 then left by 1000001 clears the low bits.
+fn million_bits(z: &mut Ints) AllocError!bool {
+    let p = z.pow2(1_000_000)?
+    let a = z.sub(p, Int.of(1))?
+    let sq = z.mul(a, a)?
+    if z.bit_length(sq) != 2_000_000 { return Ok(false) }
+    let lo = z.bit_and(sq, Int.of(0xffff))?
+    if lo.small != 1 { return Ok(false) }
+    let hi = z.shr(sq, 1_000_001)?
+    let back = z.shl(hi, 1_000_001)?
+    let diff = z.sub(sq, back)?
+    Ok(z.cmp(diff, Int.of(1)) == 0)
+}
