@@ -40,3 +40,10 @@ source (packages are source, 7a; 7c caches the work), which several guarantees r
 - **Exact compiler version only at first** (like Rust's rlib metadata); a stable format is a separate, later decision.
 - **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmi0 audit` as unverified surface.
 - Best written after Phase 8: charmc is where these structures are serialized.
+
+## Live reload for `@embed_dir` (user 2026-11-07: future work)
+
+rust-embed-style development mode: in a debug build, `@embed_dir`'s `Dir` reads the files from disk at run time
+so assets (CSS, HTML) can be edited without rebuilding.  Needs a filesystem capability (`env.fs()`), so the
+`Dir` API would gain a capability-taking variant, and debug and release would behave differently (a missing file
+is a compile error in release, a run-time `None` in live mode).  Revisit after phase 9a ships.
