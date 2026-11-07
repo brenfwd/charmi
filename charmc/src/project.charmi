@@ -23,6 +23,7 @@ import std.heap
 import std.mem
 import std.mem.Allocator
 import std.testing
+import sys
 import toml
 import toml.Doc
 import toml.Kind
@@ -2059,4 +2060,524 @@ fn read_dependency_table(
         }
     }
     Ok({})
+}
+
+// -- building the search path -------------------------------------------------
+
+/// `os.path.normpath` (POSIX) of `p` into `out` (cleared): relative paths
+/// keep their leading `..`.
+pub fn normpath(p: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var lead: usize = 0
+    while lead < p.len and byte(p, lead) == 47 { lead = lead +% 1 }
+    let abs = lead > 0
+    put(out, if lead == 2 { "//" } else if lead > 0 { "/" } else { "" })?
+    let base = out.len()
+    var i = lead
+    while i <= p.len {
+        var j = i
+        while j < p.len and byte(p, j) != 47 { j = j +% 1 }
+        let seg = p.slice(i, j) ?? ""
+        if seg.len == 0 or eq(seg, ".") {} else if eq(seg, "..") {
+            // The last segment, if any and not `..`.
+            let cur = out.as_slice().slice(base, out.len()) ?? ""
+            var k = cur.len
+            while k > 0 and byte(cur, k -% 1) != 47 { k = k -% 1 }
+            let last = cur.slice(k, cur.len) ?? ""
+            if cur.len > 0 and not eq(last, "..") {
+                let cut = if k > 0 { base +% k -% 1 } else { base }
+                out.truncate(cut)
+            } else if not abs {
+                if out.len() > base { put(out, "/")? }
+                put(out, "..")?
+            }
+        } else {
+            if out.len() > base { put(out, "/")? }
+            put(out, seg)?
+        }
+        i = j +% 1
+    }
+    if out.len() == 0 { put(out, ".")? }
+    Ok({})
+}
+
+/// `os.path.join(a, b)` then `normpath`, as a text.
+fn norm_join(ds: &mut Diagnostics, a: []u8, b: []u8) Abort!Text {
+    var j = List(u8).init(ds.alloc())
+    var o = List(u8).init(ds.alloc())
+    var r: Abort!void = Ok({})
+    if mem.starts_with(u8, b, "/") or a.len == 0 {
+        r = put(&mut j, b)
+    } else {
+        r = put(&mut j, a)
+        if r.is_ok() and not mem.ends_with(u8, a, "/") { r = put(&mut j, "/") }
+        if r.is_ok() { r = put(&mut j, b) }
+    }
+    if r.is_ok() { r = normpath(j.as_slice(), &mut o) }
+    let t = match r {
+        Ok(_) => ds.text(o.as_slice()),
+        Err(e) => Err(e),
+    }
+    j.deinit()
+    o.deinit()
+    t
+}
+
+fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
+    var o = List(u8).init(ds.alloc())
+    let ok = inputs.realpath(if p.len == 0 { "." } else { p }, &mut o)
+    let t = if ok { ds.text(o.as_slice()) } else { ds.text(p) }
+    o.deinit()
+    t
+}
+
+fn add_root(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    dir: Text,
+    prefix: Text,
+    kind: RootKind,
+    pkg: ?u32,
+) Abort!void {
+    var buf = List(u8).init(ds.alloc())
+    let ok = buf.extend_from_slice(ds.get_text(dir)).is_ok()
+    let real = if ok { real_text(ds, buf.as_slice()) } else { Err(Abort.Internal) }
+    buf.deinit()
+    oom(sp.roots.push(SourceRoot { dir: dir, real: real?, prefix: prefix, kind: kind, pkg: pkg }))
+}
+
+// port: project.find_manifest
+/// The `charmi.toml` in `start_dir` or above, as a text: relative to the
+/// working directory when below it and `start_dir` is relative, else
+/// absolute.
+pub fn find_manifest(env: &Env, ds: &mut Diagnostics, start_dir: []u8) Abort!?Text {
+    let sd: []u8 = if start_dir.len == 0 { "." } else { start_dir }
+    var cur = List(u8).init(ds.alloc())
+    var cand = List(u8).init(ds.alloc())
+    var cwd = List(u8).init(ds.alloc())
+    let r = find_in(env, ds, sd, &mut cur, &mut cand, &mut cwd)
+    cur.deinit()
+    cand.deinit()
+    cwd.deinit()
+    r
+}
+
+fn find_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sd: []u8,
+    cur: &mut List(u8),
+    cand: &mut List(u8),
+    cwd: &mut List(u8),
+) Abort!?Text {
+    if not sys.cwd_into(cwd) { return Ok(None) }
+    if mem.starts_with(u8, sd, "/") {
+        normpath(sd, cur)?
+    } else {
+        var j = List(u8).init(ds.alloc())
+        let r = put(&mut j, cwd.as_slice())
+        let r2 = if r.is_ok() { put(&mut j, "/") } else { r }
+        let r3 = if r2.is_ok() { put(&mut j, sd) } else { r2 }
+        let r4 = if r3.is_ok() { normpath(j.as_slice(), cur) } else { r3 }
+        j.deinit()
+        r4?
+    }
+    loop {
+        cand.clear()
+        put(cand, cur.as_slice())?
+        if not mem.ends_with(u8, cur.as_slice(), "/") { put(cand, "/")? }
+        put(cand, MANIFEST_NAME)?
+        if inputs.isfile(env, cand.as_slice()) {
+            if mem.starts_with(u8, sd, "/") { return Ok(Some(ds.text(cand.as_slice())?)) }
+            let c = cwd.as_slice()
+            let s = cand.as_slice()
+            if eq(c, "/") { return Ok(Some(ds.text(s.slice(1, s.len) ?? s)?)) }
+            if mem.starts_with(u8, s, c) and byte(s, c.len) == 47 {
+                return Ok(Some(ds.text(s.slice(c.len +% 1, s.len) ?? s)?))
+            }
+            return Ok(Some(ds.text(s)?))
+        }
+        let before = cur.len()
+        // dirname
+        var k = cur.len()
+        while k > 0 and byte(cur.as_slice(), k -% 1) != 47 { k = k -% 1 }
+        var e = k
+        while e > 1 and byte(cur.as_slice(), e -% 1) == 47 { e = e -% 1 }
+        cur.truncate(e)
+        if cur.len() == before or cur.len() == 0 { return Ok(None) }
+    }
+}
+
+// port: project.make_search_path
+/// The search path: the package's roots and `[source] path` (relative to
+/// charmi.toml) with a manifest, else `entry_dir`; then `cli_paths`; then
+/// std (D-100).  Dependencies (`graph`) are 8x's (deps.py).
+pub fn make_search_path(
+    ds: &mut Diagnostics,
+    manifest: ?u32,
+    sp: &mut SearchPath,
+    entry_dir: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    sp.manifest = manifest
+    let root_pkg = sp.root_pkg
+    match manifest {
+        Some(mi) => {
+            let (mdir, name, version) = match sp.manifests.get(mi as usize) {
+                Some(m) => (m.dir, m.name, m.version),
+                None => return Err(Abort.Internal),
+            }
+            let mreal = {
+                var b = List(u8).init(ds.alloc())
+                let ok = b.extend_from_slice(ds.get_text(mdir)).is_ok()
+                let t = if ok { real_text(ds, b.as_slice()) } else { Err(Abort.Internal) }
+                b.deinit()
+                t?
+            }
+            match sp.packages.get_mut(root_pkg as usize) {
+                Some(p) => {
+                    p.dir = mdir
+                    p.real = mreal
+                    p.manifest = Some(mi)
+                    match name {
+                        Some(n) => { p.name = n },
+                        None => {},
+                    }
+                    match version {
+                        Some(v) => { p.version = v },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+            var dirs = List(Text).init(ds.alloc())
+            var kinds = List(bool).init(ds.alloc())
+            match sp.manifests.get(mi as usize) {
+                Some(m) => {
+                    for r in m.roots.as_slice() {
+                        let _ = dirs.push(r)
+                        let _ = kinds.push(true)
+                    }
+                    for r in m.path_entries.as_slice() {
+                        let _ = dirs.push(r)
+                        let _ = kinds.push(false)
+                    }
+                },
+                None => {},
+            }
+            var i: usize = 0
+            var res: Abort!void = Ok({})
+            while i < dirs.len() and res.is_ok() {
+                let d = *(dirs.get(i) ?? break)
+                let own = *(kinds.get(i) ?? break)
+                var a = List(u8).init(ds.alloc())
+                var b = List(u8).init(ds.alloc())
+                let ok = a.extend_from_slice(ds.get_text(mdir)).is_ok() and
+                    b.extend_from_slice(ds.get_text(d)).is_ok()
+                let t = if ok {
+                    norm_join(ds, a.as_slice(), b.as_slice())
+                } else {
+                    Err(Abort.Internal)
+                }
+                a.deinit()
+                b.deinit()
+                res = match t {
+                    Ok(tt) => add_root(
+                        ds,
+                        sp,
+                        tt,
+                        diagnostics.EMPTY,
+                        if own { RootKind.Package } else { RootKind.Path },
+                        Some(root_pkg),
+                    ),
+                    Err(e) => Err(e),
+                }
+                i = i +% 1
+            }
+            dirs.deinit()
+            kinds.deinit()
+            res?
+        },
+        None => {
+            let d = ds.text(if entry_dir.len == 0 { "." } else { entry_dir })?
+            add_root(ds, sp, d, diagnostics.EMPTY, RootKind.File, Some(root_pkg))?
+        },
+    }
+    for p in cli_paths {
+        var b = List(u8).init(ds.alloc())
+        let ok = b.extend_from_slice(ds.get_text(p)).is_ok()
+        let t = if ok { norm_join(ds, "", b.as_slice()) } else { Err(Abort.Internal) }
+        b.deinit()
+        add_root(ds, sp, t?, diagnostics.EMPTY, RootKind.Cli, Some(root_pkg))?
+    }
+    let std_name = ds.text("std")?
+    let stdlib = sp.stdlib
+    let sp_std = sp.std_pkg
+    add_root(ds, sp, stdlib, std_name, RootKind.Std, Some(sp_std))
+}
+
+// port: project.search_path_for_file
+/// Fills `sp` (from `search_path_init`) for a program whose entry is the
+/// file `path`: the charmi.toml found above it, if any (D004 / notes).
+pub fn search_path_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    fill_for_file(env, ds, sp, path, cli_paths)
+}
+
+/// A new search path over the standard library `stdlib` (no roots yet).
+pub fn search_path_init(ds: &mut Diagnostics, stdlib: []u8) Abort!SearchPath {
+    let std_t = ds.text(stdlib)?
+    let std_real = real_text(ds, stdlib)?
+    let alloc = ds.alloc()
+    new_search_path(alloc, ds.pool_mut(), std_t, std_real)
+}
+
+fn fill_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    var k = path.len
+    while k > 0 and byte(path, k -% 1) != 47 { k = k -% 1 }
+    var e = k
+    var all = true
+    for c in path.slice(0, k) ?? "" {
+        if c != 47 { all = false }
+    }
+    if not all {
+        while e > 0 and byte(path, e -% 1) == 47 { e = e -% 1 }
+    }
+    let d = path.slice(0, e) ?? ""
+    let found = find_manifest(env, ds, d)?
+    var manifest: ?u32 = None
+    match found {
+        Some(f) => {
+            var b = List(u8).init(ds.alloc())
+            let ok = b.extend_from_slice(ds.get_text(f)).is_ok()
+            let r = if ok {
+                read_manifest(env, ds, sp, b.as_slice(), false)
+            } else {
+                Err(Abort.Internal)
+            }
+            b.deinit()
+            manifest = r?
+        },
+        None => {},
+    }
+    make_search_path(ds, manifest, sp, d, cli_paths)
+}
+
+// port: project.add_tests_root
+/// Adds the package's `tests/` directory (if it is one) as a root of kind
+/// `tests` after the own roots and `[source] path` entries.
+pub fn add_tests_root(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath) Abort!?u32 {
+    let mi = sp.manifest ?? return Ok(None)
+    let mdir = match sp.manifests.get(mi as usize) {
+        Some(m) => m.dir,
+        None => return Ok(None),
+    }
+    var a = List(u8).init(ds.alloc())
+    let ok = a.extend_from_slice(ds.get_text(mdir)).is_ok()
+    let d = if ok { norm_join(ds, a.as_slice(), TESTS_DIR) } else { Err(Abort.Internal) }
+    a.deinit()
+    let d = d?
+    var b = List(u8).init(ds.alloc())
+    let _ = b.extend_from_slice(ds.get_text(d))
+    let isdir = inputs.isdir(env, b.as_slice())
+    let real = real_text(ds, b.as_slice())
+    b.deinit()
+    if not isdir { return Ok(None) }
+    let real = real?
+    for r in sp.roots.as_slice() {
+        if is_kind(r.kind, RootKind.Tests) or eq(ds.get_text(r.real), ds.get_text(real)) {
+            return Ok(None)
+        }
+    }
+    var k: usize = 0
+    while k < sp.roots.len() {
+        let r = sp.roots.get(k) ?? break
+        if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.Path)) { break }
+        k = k +% 1
+    }
+    let root = SourceRoot {
+        dir: d,
+        real: real,
+        prefix: diagnostics.EMPTY,
+        kind: RootKind.Tests,
+        pkg: Some(sp.root_pkg)
+    }
+    match sp.roots.insert(k, root) {
+        Ok(_) => Ok(Some(k.truncate(u32))),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port: project.entry_module_file
+/// For `build` without FILE: the file of the package's entry module in
+/// its own roots (a text), or the error message (`Err` side of the pair).
+pub fn entry_module_file(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!(bool, Text) {
+    let mi = match sp.manifest {
+        Some(m) => m,
+        None => return Ok((false, ds.text("no `charmi.toml` here")?)),
+    }
+    let (main, mpath) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.main, m.path),
+        None => return Err(Abort.Internal),
+    }
+    var rel = List(u8).init(ds.alloc())
+    for c in ds.get_text(main) {
+        let _ = rel.push(if c == 46 { 47 } else { c })
+    }
+    var tried = List(Text).init(ds.alloc())
+    var dirs = List(Text).init(ds.alloc())
+    let r = entry_in(env, ds, sp, rel.as_slice(), &mut tried, &mut dirs)
+    rel.deinit()
+    let out: Abort!(bool, Text) = match r {
+        Ok(Some(t)) => Ok((true, t)),
+        Ok(None) => entry_msg(ds, main, mpath, tried.as_slice(), dirs.as_slice()),
+        Err(e) => Err(e),
+    }
+    tried.deinit()
+    dirs.deinit()
+    out
+}
+
+fn entry_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    rel: []u8,
+    tried: &mut List(Text),
+    dirs: &mut List(Text),
+) Abort!?Text {
+    for r in sp.roots.as_slice() {
+        if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File)) { continue }
+        var p = List(u8).init(ds.alloc())
+        let _ = p.extend_from_slice(ds.get_text(r.dir))
+        let _ = p.extend_from_slice("/")
+        let _ = p.extend_from_slice(rel)
+        let dlen = p.len()
+        let _ = p.extend_from_slice(SOURCE_EXT)
+        let found = inputs.isfile(env, p.as_slice())
+        let t = ds.text(p.as_slice())
+        let isd = inputs.isdir(env, p.as_slice().slice(0, dlen) ?? "")
+        let dt = ds.text(p.as_slice().slice(0, dlen) ?? "")
+        p.deinit()
+        let t = t?
+        if found { return Ok(Some(t)) }
+        oom(tried.push(t))?
+        if isd { oom(dirs.push(dt?))? }
+    }
+    Ok(None)
+}
+
+fn entry_msg(ds: &mut Diagnostics, main: Text, mpath: Text, tried: []Text, dirs: []Text) Abort!(
+    bool,
+    Text,
+) {
+    let m = ds.mark()
+    ds.push("cannot find the entry module `")?
+    ds.push_text(main)?
+    ds.push("` of `")?
+    ds.push_text(mpath)?
+    ds.push("`: ")?
+    let n = tried.len
+    if n == 1 {
+        q(ds, tried, 0)?
+        ds.push(" does not exist")?
+    } else if n == 2 {
+        ds.push("neither ")?
+        q(ds, tried, 0)?
+        ds.push(" nor ")?
+        q(ds, tried, 1)?
+        ds.push(" exists")?
+    } else {
+        ds.push("none of ")?
+        var i: usize = 0
+        while i +% 1 < n {
+            if i > 0 { ds.push(", ")? }
+            q(ds, tried, i)?
+            i = i +% 1
+        }
+        ds.push(" or ")?
+        q(ds, tried, n -% 1)?
+        ds.push(" exists")?
+    }
+    if dirs.len > 0 {
+        ds.push(" (")?
+        q(ds, dirs, 0)?
+        ds.push(" is a directory: a package, not a module)")?
+    }
+    Ok((false, ds.since(m)))
+}
+
+fn q(ds: &mut Diagnostics, xs: []Text, i: usize) Abort!void {
+    ds.push("`")?
+    ds.push_text(*(xs.get(i) ?? return Ok({})))?
+    ds.push("`")
+}
+
+// port: project.default_stdlib
+/// The standard library: the first directory above charmc's executable
+/// (`/proc/self/exe`) holding `std/mem.charmi`, plus `/std` (D-669;
+/// `--stdlib` wins; the harness always passes it).  "std" if none.
+pub fn default_stdlib(env: &Env, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var exe = List(u8).init(heap.page())
+    let ok = inputs.readlink("/proc/self/exe", &mut exe)
+    var dir = List(u8).init(heap.page())
+    var probe = List(u8).init(heap.page())
+    var found = false
+    if ok {
+        let _ = dir.extend_from_slice(exe.as_slice())
+        loop {
+            var k = dir.len()
+            while k > 0 and byte(dir.as_slice(), k -% 1) != 47 { k = k -% 1 }
+            if k <= 1 { break }
+            dir.truncate(k -% 1)
+            probe.clear()
+            let _ = probe.extend_from_slice(dir.as_slice())
+            let _ = probe.extend_from_slice("/std/mem.charmi")
+            if inputs.isfile(env, probe.as_slice()) {
+                found = true
+                break
+            }
+        }
+    }
+    let r = if found {
+        let a = put(out, dir.as_slice())
+        if a.is_ok() { put(out, "/std") } else { a }
+    } else {
+        put(out, "std")
+    }
+    exe.deinit()
+    dir.deinit()
+    probe.deinit()
+    r
+}
+
+/// The `project` stage of a compile of `path` (driver.do_stage): the
+/// search path, its D004s and notes; false if it reported an error.
+pub fn project_stage(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!bool {
+    var std_dir = List(u8).init(ds.alloc())
+    let r0 = default_stdlib(env, &mut std_dir)
+    let spr = match r0 {
+        Ok(_) => search_path_init(ds, std_dir.as_slice()),
+        Err(e) => Err(e),
+    }
+    std_dir.deinit()
+    var sp = spr?
+    let before = ds.error_count()
+    let no_paths: [0]Text = []
+    let r = search_path_for_file(env, ds, &mut sp, path, &no_paths)
+    sp.deinit()
+    r?
+    Ok(ds.error_count() == before)
 }
