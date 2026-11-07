@@ -445,7 +445,7 @@ class Emitter:
 
     def value(self, kind: str, v: object) -> str:
         if kind == "expr":
-            return f"ExprId {{ i: {self.reserve('expr', v)} }}"
+            return f"{self.reserve('expr', v)}"
         if kind in ("opt_expr", "opt_pat", "opt_local", "opt_type", "opt_span", "opt_vtable", "opt_origin"):
             if v is None:
                 return "None"
@@ -455,7 +455,7 @@ class Emitter:
         if kind == "ref_expr":
             return self.value("expr", v)
         if kind == "pat":
-            return f"PatId {{ i: {self.reserve('pat', v)} }}"
+            return f"{self.reserve('pat', v)}"
         if kind == "pats":
             return self.run([self.reserve("pat", p) for p in v])
         if kind == "arms":
@@ -465,27 +465,27 @@ class Emitter:
         if kind == "qparts":
             return self.run([self.reserve("qpart", q) for q in v])
         if kind == "local":
-            return f"LocalId {{ i: {self.reserve('local', v)} }}"
+            return f"{self.reserve('local', v)}"
         if kind in ("locals", "locals_full"):
             return self.run([self.reserve("local", x) for x in v])
         if kind == "fn":
-            return f"FnId {{ i: {self.reserve('fn', v)} }}"
+            return f"{self.reserve('fn', v)}"
         if kind == "fns":
             return self.run([self.reserve("fn", f) for f in v])
         if kind == "extern":
-            return f"ExternId {{ i: {self.reserve('extern', v)} }}"
+            return f"{self.reserve('extern', v)}"
         if kind == "callee":
             if isinstance(v, hir.HExtern):
                 return f"Callee.Extern({self.value('extern', v)})"
             return f"Callee.Fn({self.value('fn', v)})"
         if kind == "vtable":
-            return f"VTableId {{ i: {self.reserve('vtable', v)} }}"
+            return f"{self.reserve('vtable', v)}"
         if kind == "vtables":
             return self.run([self.reserve("vtable", t) for t in v])
         if kind == "origin":
-            return f"OriginId {{ i: {self.reserve('origin', v)} }}"
+            return f"{self.reserve('origin', v)}"
         if kind == "type":
-            return f"TypeId {{ i: {self.type_id(v)} }}"
+            return f"{self.type_id(v)}"
         if kind == "types":
             return self.run([self.type_id(t) for t in v])
         if kind == "span":
@@ -516,7 +516,7 @@ class Emitter:
             ids = []
             for sp, ty in v:
                 ids.append(self.let(f"h.add_span_type(SpanType {{ span: {self.span(sp)}, ty: "
-                                    f"TypeId {{ i: {self.type_id(ty)} }} }})?"))
+                                    f"{self.type_id(ty)} }})?"))
             return self.run(ids)
         if kind == "thread_entries":
             ids = []
@@ -599,7 +599,7 @@ def emit_program(prog: "hir.HProgram") -> Emitter:
     for l in em.objs["local"]:
         body.append(f"let _ = h.add_local(HLocal {{ {em.fields(hir.HLocal, l, ())} }})?")
     for e in em.objs["expr"]:
-        body.append(f"let _ = h.add_expr(TypeId {{ i: {em.type_id(e.ty)} }}, {em.span(e.span)}, HExprKind.VoidLit)?")
+        body.append(f"let _ = h.add_expr({em.type_id(e.ty)}, {em.span(e.span)}, HExprKind.VoidLit)?")
     for o in order:
         if isinstance(o, hir.MacroOrigin):
             em.reserve("origin", o)
@@ -635,7 +635,7 @@ def emit_program(prog: "hir.HProgram") -> Emitter:
             v = type(o).__name__[4:]
             f = em.fields(type(o), o, ("span", "ty"))
             kind = f"HPatKind.{v}" if f == "" else f"HPatKind.{v}({type(o).__name__} {{ {f} }})"
-            body.append(f"let _ = h.add_pat({em.span(o.span)}, TypeId {{ i: {em.type_id(o.ty)} }}, {kind})?")
+            body.append(f"let _ = h.add_pat({em.span(o.span)}, {em.type_id(o.ty)}, {kind})?")
         elif isinstance(o, (hir.HQuoteTok, hir.HQuoteGroup, hir.HQuoteSplice, hir.HQuoteRepeat)):
             em.reserve("qpart", o)
             v = type(o).__name__[6:]
@@ -688,7 +688,7 @@ def emit_program(prog: "hir.HProgram") -> Emitter:
         elif n in ("structs", "enums", "constructed"):
             fields.append(f"{n}: {em.run([em.type_id(t) for t in val])}")
         elif n in ("main", "test_main"):
-            fields.append(f"{n}: " + ("None" if val is None else f"Some(FnId {{ i: {em.ids['fn'][id(val)]} }})"))
+            fields.append(f"{n}: " + ("None" if val is None else f"Some({em.ids['fn'][id(val)]})"))
         elif n == "link_libs":
             fields.append(f"{n}: {em.text_run(val)}")
         elif n == "lowerable":
@@ -734,7 +734,7 @@ def golden_test() -> tuple[str, str]:
     w("import diag.Abort\nimport diag.Pool\nimport hir\nimport hir.*\n\n")
     w(f"const WANT: []u8 = @embed_file(\"goldens/hir.txt\")\n\n")
     w("fn set_kind(h: &mut Hir, i: u32, k: HExprKind) Abort!void {\n")
-    w("    let e = h.expr_mut(ExprId { i: i }) ?? return Err(Abort.Internal)\n")
+    w("    let e = h.expr_mut(i) ?? return Err(Abort.Internal)\n")
     w("    e.kind = k\n    Ok({})\n}\n\n")
     w("fn ok(r: mem.AllocError!void) Abort!void {\n")
     w("    match r {\n        Ok(_) => Ok({}),\n        Err(_) => Err(Abort.Internal),\n    }\n}\n\n")
