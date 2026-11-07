@@ -2,4 +2,676 @@
 // `check_item_kind`, `check_attrs`, `link_attr`, the `@send` / `@sync`
 // forms, `@satisfies`, `attr_int`, `recursive_attr`, `stack_hint_attr`.
 
+import ast
+import ast.Attribute
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.TypeId
+import sema.expr.NO_LABELS
+import sema.expr.NO_NOTES
+import sema.expr.node_span
+import sema.state
 import sema.state.Checker
+import sema.state.LinkUse
+import sema.state.SendOverride
+import sema.state.oom
+import sema.state.say
+import sema.state.take
+import sema.state.txt
+import sema.stub.not_ported
+import std.mem
+import support.bigint.Int
+
+// from: sema.MAX_RECURSION_DEPTH
+pub const MAX_RECURSION_DEPTH: i64 = 4294967295
+
+// from: sema.MAX_STACK_HINT
+pub const MAX_STACK_HINT: i64 = 1099511627776
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+/// The attribute node `r[i]`: (its node, the attribute, its span).
+pub fn attr_at(ck: &Checker, r: ast.Range, i: u32) ?(ast.NodeId, Attribute, Span) {
+    let id = *(ck.ast.list(r).get(i as usize) ?? return None)
+    let n = ck.ast.get(id) ?? return None
+    match n.kind {
+        Kind.Attribute(a) => Some((id, a, n.span)),
+        _ => None,
+    }
+}
+
+fn err(ck: &mut Checker, code: []u8, msg: Text, sp: Span, label: []u8, help: []u8) Abort!void {
+    let l = txt(ck, label)?
+    if help.len == 0 {
+        return state.error_full(ck, code, msg, Some(sp), l, &NO_LABELS, &NO_NOTES, None)
+    }
+    let h = txt(ck, help)?
+    state.error_full(ck, code, msg, Some(sp), l, &NO_LABELS, &NO_NOTES, Some(h))
+}
+
+/// Appends the AST name `s` to the message being built.
+pub fn say_sym(ck: &mut Checker, s: ast.Sym) Abort!void {
+    let n = ck.ast.name(s).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ast.name(s).get(i) ?? &0)
+        oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// Appends the AST text `t` to the message being built.
+pub fn say_ast_text(ck: &mut Checker, t: Text) Abort!void {
+    let n = ck.ast.bytes(t).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ast.bytes(t).get(i) ?? &0)
+        oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.check_item_kind (8h in progress)
+/// T015 for an unsupported extern ABI.
+pub fn check_item_kind(ck: &mut Checker, item: ast.NodeId) Abort!void {
+    let n = ck.ast.get(item) ?? return Ok({})
+    let sp = n.span
+    let abi = match n.kind {
+        Kind.FnDecl(f) => {
+            if f.is_extern or f.body.is_none() { return Ok({}) }
+            f.abi ?? return Ok({})
+        },
+        Kind.ExternBlock(b) => b.abi,
+        _ => return Ok({}),
+    }
+    if eq(ck.ast.bytes(abi), "c") { return Ok({}) }
+    say(ck, "extern ABI \"")?
+    say_ast_text(ck, abi)?
+    say(ck, "\" is not supported; only \"c\"")?
+    let msg = take(ck)?
+    state.error_full(ck, "T015", msg, Some(sp), EMPTY, &NO_LABELS, &NO_NOTES, None)
+}
+
+/// Which attribute names an item allows (`item_attr_kinds`).
+pub const AllowedAttrs = struct {
+    pub fn_body: bool,
+    pub extern_fn: bool,
+}
+
+pub const NO_ALLOWED: AllowedAttrs = AllowedAttrs { fn_body: false, extern_fn: false }
+
+fn allowed(al: AllowedAttrs, name: []u8) bool {
+    if al.extern_fn { return eq(name, "stack_hint") }
+    if al.fn_body {
+        return eq(name, "recursive") or
+            eq(name, "intrinsic") or
+            eq(name, "target_features") or
+            eq(name, "export") or
+            eq(name, "thread_spawn") or
+            eq(name, "thread_start")
+    }
+    false
+}
+
+// port-partial: sema.item_attr_kinds (8h in progress)
+/// The attributes besides `@link` that `item` may carry (D-128, D-130).
+pub fn item_attr_kinds(ck: &Checker, item: ast.NodeId) AllowedAttrs {
+    let n = ck.ast.get(item) ?? return NO_ALLOWED
+    match n.kind {
+        Kind.FnDecl(f) => AllowedAttrs { fn_body: not f.is_extern, extern_fn: f.is_extern },
+        _ => NO_ALLOWED,
+    }
+}
+
+// port-partial: sema.Checker.check_attrs (8h in progress)
+/// `@link` anywhere; the attributes `al` allows are checked with the item;
+/// `@satisfies` / `@send` / `@sync` / `@not_send` / `@repr` belong to a
+/// type expression (`type_expr`).
+pub fn check_attrs(
+    ck: &mut Checker,
+    attrs: ast.Range,
+    al: AllowedAttrs,
+    type_expr: bool,
+) Abort!void {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = attr_at(ck, attrs, i) ?? return Ok({})
+        i = i +% 1
+        check_attr(ck, a, sp, al, type_expr)?
+    }
+    Ok({})
+}
+
+fn check_attr(
+    ck: &mut Checker,
+    a: Attribute,
+    sp: Span,
+    al: AllowedAttrs,
+    type_expr: bool,
+) Abort!void {
+    let nm = ck.ast.name(a.name)
+    if eq(nm, "satisfies") {
+        _ = satisfies_attr_form(ck, a, sp, type_expr)?
+        return Ok({})
+    }
+    if eq(nm, "link") {
+        var ok = a.args.len == 1 and a.kwargs.len == 0
+        var lit_span = sp
+        var lit_text = EMPTY
+        if ok {
+            let arg = *(ck.ast.list(a.args).get(0) ?? return Err(Abort.Internal))
+            let an = ck.ast.get(arg) ?? return Err(Abort.Internal)
+            match an.kind {
+                Kind.StrLit(s) => {
+                    lit_span = an.span
+                    lit_text = s.value
+                },
+                _ => { ok = false },
+            }
+        }
+        if ok { return link_attr(ck, lit_text, lit_span) }
+        let msg = txt(ck, "`@link` expects one string argument: `@link(\"z\")`")?
+        return state.error_full(ck, "T001", msg, Some(sp), EMPTY, &NO_LABELS, &NO_NOTES, None)
+    }
+    if allowed(al, nm) { return Ok({}) }
+    if eq(nm, "not_send") and type_expr {
+        if a.args.len != 0 or a.kwargs.len != 0 {
+            let msg = txt(ck, "`@not_send` takes no arguments")?
+            return err(
+                ck,
+                "T015",
+                msg,
+                sp,
+                "malformed `@not_send`",
+                "write `@not_send` before the type: `const H = @not_send struct { .. }` (spec 7.4, decisions D-350)",
+            )
+        }
+        return Ok({})
+    }
+    if eq(nm, "send") or eq(nm, "sync") { return send_attr_form(ck, a, sp, type_expr) }
+    if eq(nm, "not_send") {
+        let msg = txt(
+            ck,
+            "`@not_send` applies only to a `struct`, `enum` or `union` type expression",
+        )?
+        return err(
+            ck,
+            "T015",
+            msg,
+            sp,
+            "misplaced `@not_send`",
+            "write it before the type: `const H = @not_send struct { .. }` or before the `const` that binds it (spec 7.4, decisions D-350)",
+        )
+    }
+    if eq(nm, "thread_spawn") or eq(nm, "thread_start") {
+        say(ck, "`@")?
+        say_sym(ck, a.name)?
+        say(ck, "` applies only to functions of the standard library")?
+        let msg = take(ck)?
+        say(ck, "misplaced `@")?
+        say_sym(ck, a.name)?
+        say(ck, "`")?
+        let label = take(ck)?
+        let help = txt(
+            ck,
+            "std.thread marks its spawn functions and its thread entry with it (decisions D-353)",
+        )?
+        return state.error_full(ck, "T015", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    if eq(nm, "repr") and type_expr { return Ok({}) }
+    if eq(nm, "repr") {
+        let msg = txt(ck, "`@repr` applies only to a `struct` or `union` type expression")?
+        return err(
+            ck,
+            "T050",
+            msg,
+            sp,
+            "misplaced `@repr`",
+            "write it before the type: `const S = @repr(c) struct { .. }` or before the `const` that binds it: `@repr(c) const S = struct { .. }` (decisions D-041, D-330)",
+        )
+    }
+    if eq(nm, "export") {
+        let msg = txt(ck, "`@export` applies only to a module-level `pub fn` with a body")?
+        return err(
+            ck,
+            "T050",
+            msg,
+            sp,
+            "misplaced `@export`",
+            "write `@export(\"symbol\") pub fn name(..) R { .. }` at module level (spec 7.2, decisions D-335)",
+        )
+    }
+    if eq(nm, "recursive") {
+        let msg = txt(ck, "`@recursive` applies only to functions with a body")?
+        return err(
+            ck,
+            "T015",
+            msg,
+            sp,
+            "not a function",
+            "write `@recursive(max_depth = N)` before a `fn` declaration (decisions D-128)",
+        )
+    }
+    if eq(nm, "target_features") {
+        let msg = txt(ck, "`@target_features` applies only to functions with a body")?
+        return err(
+            ck,
+            "T047",
+            msg,
+            sp,
+            "misplaced `@target_features`",
+            "write it before an `fn` with a body (not an `extern` one): it compiles that function with extra CPU features (spec 3.6)",
+        )
+    }
+    if eq(nm, "stack_hint") {
+        let msg = txt(ck, "`@stack_hint` applies only to extern functions")?
+        return err(
+            ck,
+            "T015",
+            msg,
+            sp,
+            "not an extern function",
+            "write `@stack_hint(N)` before an `fn` inside an `extern \"c\" { ... }` block (decisions D-130)",
+        )
+    }
+    say(ck, "attribute `@")?
+    say_sym(ck, a.name)?
+    say(ck, "` is not supported yet")?
+    let msg = take(ck)?
+    let help = txt(
+        ck,
+        "supported: `@link(\"lib\")`, `@recursive(max_depth = N)` on functions, `@stack_hint(N)` on extern functions, `@export(\"sym\")` on `pub fn`s, `@repr(c)` on structs and unions",
+    )?
+    state.error_full(ck, "T015", msg, Some(sp), EMPTY, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.Checker.in_stdlib (8h in progress: the realpath fallback under another root is not ported)
+/// The module `ms` is a file of the standard library.
+pub fn in_stdlib(ck: &Checker, ms: ModId) bool {
+    match ck.res.module(ms) {
+        Some(m) => m.is_std,
+        None => false,
+    }
+}
+
+// port-partial: sema.Checker.send_attr_form (8h in progress)
+/// `@send(cond)` / `@sync(cond)`: std only, at the start of a type
+/// expression, one argument (D-350).
+pub fn send_attr_form(ck: &mut Checker, a: Attribute, sp: Span, type_expr: bool) Abort!void {
+    let scope = ck.v.scope
+    if not in_stdlib(ck, scope) {
+        say(ck, "`@")?
+        say_sym(ck, a.name)?
+        say(ck, "` is reserved for the standard library")?
+        let msg = take(ck)?
+        return err(
+            ck,
+            "T015",
+            msg,
+            sp,
+            "not in the standard library",
+            "`Send` and `Sync` are computed from a type's fields (spec 7.4); std overrides them for its containers and sync types; mark a type `@not_send` to opt out (decisions D-350)",
+        )
+    }
+    if not type_expr {
+        say(ck, "`@")?
+        say_sym(ck, a.name)?
+        say(ck, "` applies only to a `struct`, `enum` or `union` type expression")?
+        let msg = take(ck)?
+        say(ck, "misplaced `@")?
+        say_sym(ck, a.name)?
+        say(ck, "`")?
+        let label = take(ck)?
+        let help = txt(ck, "decisions D-350")?
+        return state.error_full(ck, "T015", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    if a.args.len != 1 or a.kwargs.len != 0 {
+        say(ck, "`@")?
+        say_sym(ck, a.name)?
+        say(ck, "` takes one comptime `bool` argument")?
+        let msg = take(ck)?
+        say(ck, "malformed `@")?
+        say_sym(ck, a.name)?
+        say(ck, "`")?
+        let label = take(ck)?
+        say(ck, "write `@")?
+        say_sym(ck, a.name)?
+        say(ck, "(T.send)` (decisions D-350)")?
+        let help = take(ck)?
+        return state.error_full(ck, "T015", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.note_send_override (8h in progress: the condition's source text needs inputs' files)
+/// Records a std `@send(cond)` / `@sync(cond)` for the audit (D-431),
+/// once per attribute.
+pub fn note_send_override(ck: &mut Checker, a: Attribute, sp: Span) Abort!void {
+    let key = ((sp.file as u64) << 32) | (sp.start as u64)
+    let fresh = match ck.send_override_seen().insert(key) {
+        Ok(b) => b,
+        Err(_) => return Err(Abort.Internal),
+    }
+    if not fresh { return Ok({}) }
+    say_sym(ck, a.name)?
+    let name = take(ck)?
+    oom(ck.send_overrides().push(SendOverride { span: sp, name: name, cond: EMPTY }))
+}
+
+// port-partial: sema.Checker.link_attr (8h in progress)
+/// `@link("name")` (D-337): collected once in first-seen order; a bad
+/// name is T001.
+pub fn link_attr(ck: &mut Checker, name: Text, sp: Span) Abort!void {
+    let bytes_len = ck.ast.bytes(name).len
+    var bad: []u8 = ""
+    if bytes_len == 0 {
+        bad = "is empty"
+    } else if *(ck.ast.bytes(name).get(0) ?? &0) == 45 {
+        bad = "starts with `-`, so the linker would read it as an option"
+    } else {
+        var i: usize = 0
+        while i < bytes_len {
+            let ch = *(ck.ast.bytes(name).get(i) ?? &0)
+            if ch == 47 or ch == 92 {
+                bad = "contains a path separator"
+                break
+            }
+            // TEMP(8h): Python's `isspace` also holds for Unicode spaces.
+            if ch < 33 or ch == 127 {
+                bad = "contains whitespace or a control character"
+                break
+            }
+            i = i +% 1
+        }
+    }
+    if bad.len != 0 {
+        say(ck, "invalid `@link` library name: it ")?
+        say(ck, bad)?
+        let msg = take(ck)?
+        return err(
+            ck,
+            "T001",
+            msg,
+            sp,
+            "not a library name",
+            "`@link(\"z\")` passes `-lz` to the linker; give a library file or a linker option with `--link-arg FLAG` or `[build] link_args` in charmi.toml (decisions D-337)",
+        )
+    }
+    say_ast_text(ck, name)?
+    let lib = take(ck)?
+    oom(ck.link_uses().push(LinkUse { span: sp, lib: lib }))?
+    var k: usize = 0
+    let n = ck.link_libs.len()
+    while k < n {
+        let t = *(ck.link_libs.get(k) ?? return Err(Abort.Internal))
+        if eq(ck.ds.pool.get(t), ck.ds.pool.get(lib)) { return Ok({}) }
+        k = k +% 1
+    }
+    oom(ck.link_libs().push(lib))
+}
+
+// port-partial: sema.Checker.satisfies_attr_form (8h in progress)
+/// T039 for a misplaced or malformed `@satisfies` (D-294).
+pub fn satisfies_attr_form(ck: &mut Checker, a: Attribute, sp: Span, type_expr: bool) Abort!bool {
+    if not type_expr {
+        let msg = txt(ck, "`@satisfies` applies only to a `struct` or `enum` type expression")?
+        err(
+            ck,
+            "T039",
+            msg,
+            sp,
+            "misplaced `@satisfies`",
+            "write it at the start of a `struct` or `enum` type expression: `const S = @satisfies(I) struct { .. }` (or `@satisfies(I) const S = struct { .. }`; spec 3.5)",
+        )?
+        return Ok(false)
+    }
+    if a.kwargs.len > 0 {
+        let kw = *(ck.ast.list(a.kwargs).get(0) ?? return Err(Abort.Internal))
+        let ksp = match ck.ast.get(kw) {
+            Some(n) => match n.kind {
+                Kind.KwArg(k) => node_span(ck, k.value),
+                _ => n.span,
+            },
+            None => sp,
+        }
+        let msg = txt(ck, "`@satisfies` takes interfaces, not keyword arguments")?
+        err(
+            ck,
+            "T039",
+            msg,
+            ksp,
+            "a keyword argument",
+            "list the interfaces: `@satisfies(io.Reader, io.Closer)`",
+        )?
+        return Ok(false)
+    }
+    if a.args.len == 0 {
+        let msg = txt(ck, "`@satisfies` needs at least one interface")?
+        err(
+            ck,
+            "T039",
+            msg,
+            sp,
+            "no interface listed",
+            "list the interfaces the type satisfies: `@satisfies(io.Reader, io.Closer)` (spec 3.5)",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// `attr_int`'s answer.
+pub const AttrInt = enum { Int(Int), Error, Other }
+
+// port-partial: sema.Checker.attr_int (8h in progress: a non-literal argument goes through comptime_eval, whose callees are 8q's)
+/// An integer constant argument of an attribute.
+pub fn attr_int(ck: &mut Checker, e: ast.NodeId, owner: TypeId) Abort!AttrInt {
+    var x = e
+    var guard: u32 = 0
+    while guard < 4096 {
+        let n = ck.ast.get(x) ?? return Ok(AttrInt.Other)
+        match n.kind {
+            Kind.Paren(p) => { x = p.inner },
+            Kind.StrLit(_) => return Ok(AttrInt.Other),
+            Kind.IntLit(l) => {
+                if l.suffix.is_none() {
+                    say_ast_text(ck, l.value.digits)?
+                    match state.parse_buf_int(ck)? {
+                        Some(v) => return Ok(AttrInt.Int(v)),
+                        None => return Ok(AttrInt.Other),
+                    }
+                }
+                break
+            },
+            _ => break,
+        }
+        guard = guard +% 1
+    }
+    _ = owner
+    not_ported(ck, "sema.Checker.comptime_eval")?
+    Ok(AttrInt.Error)
+}
+
+/// `recursive_attr`'s answer: the attribute's span and N (0 after an error).
+pub const RecursiveAttr = struct {
+    pub span: Span,
+    pub depth: i64,
+}
+
+// port-partial: sema.Checker.recursive_attr (8h in progress)
+/// The `@recursive(max_depth = N)` of the fn `attrs` belong to (D-128).
+pub fn recursive_attr(ck: &mut Checker, attrs: ast.Range, owner: TypeId) Abort!?RecursiveAttr {
+    var found: ?Span = None
+    var depth: i64 = 0
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = attr_at(ck, attrs, i) ?? break
+        i = i +% 1
+        if not eq(ck.ast.name(a.name), "recursive") { continue }
+        match found {
+            Some(f) => {
+                let msg = txt(ck, "`@recursive` is given twice")?
+                let label = txt(ck, "second `@recursive`")?
+                let first = txt(ck, "first given here")?
+                let sec = [Label { span: f, message: first }]
+                state.error_full(ck, "T032", msg, Some(sp), label, &sec, &NO_NOTES, None)?
+                continue
+            },
+            None => {},
+        }
+        found = Some(sp)
+        var kw_ok = false
+        var value = ast.NodeId { i: ids.NONE }
+        if a.args.len == 0 and a.kwargs.len == 1 {
+            let kw = *(ck.ast.list(a.kwargs).get(0) ?? return Err(Abort.Internal))
+            match ck.ast.get(kw) {
+                Some(n) => match n.kind {
+                    Kind.KwArg(k) => {
+                        kw_ok = eq(ck.ast.name(k.name), "max_depth")
+                        value = k.value
+                    },
+                    _ => {},
+                },
+                None => {},
+            }
+        }
+        if not kw_ok {
+            let msg = txt(
+                ck,
+                "`@recursive` expects one argument `max_depth = N`: `@recursive(max_depth = 64)`",
+            )?
+            err(
+                ck,
+                "T001",
+                msg,
+                sp,
+                "expected `max_depth = N`",
+                "N is the most activations of the function that may be live at once on a thread (decisions D-128)",
+            )?
+            continue
+        }
+        let vsp = node_span(ck, value)
+        match attr_int(ck, value, owner)? {
+            AttrInt.Error => { depth = 1 },
+            AttrInt.Other => {
+                let msg = txt(ck, "`max_depth` must be an integer constant")?
+                err(ck, "T001", msg, vsp, "expected an integer constant", "")?
+            },
+            AttrInt.Int(v) => {
+                let small = v.to_i64()
+                let in_range = match small {
+                    Some(n) => n >= 1 and n <= MAX_RECURSION_DEPTH,
+                    None => false,
+                }
+                if in_range {
+                    depth = small ?? 0
+                } else {
+                    say(ck, "`max_depth` must be between 1 and 4294967295, found ")?
+                    state.say_int(ck, v)?
+                    let msg = take(ck)?
+                    err(ck, "T032", msg, vsp, "out of range", "")?
+                }
+            },
+        }
+    }
+    match found {
+        Some(f) => Ok(Some(RecursiveAttr { span: f, depth: depth })),
+        None => Ok(None),
+    }
+}
+
+// port-partial: sema.Checker.stack_hint_attr (8h in progress)
+/// The `@stack_hint(N)` of an extern fn: N bytes, or -1 when absent or
+/// invalid (D-130).
+pub fn stack_hint_attr(ck: &mut Checker, attrs: ast.Range) Abort!i64 {
+    var found: ?Span = None
+    var hint: i64 = -1
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = attr_at(ck, attrs, i) ?? break
+        i = i +% 1
+        if not eq(ck.ast.name(a.name), "stack_hint") { continue }
+        match found {
+            Some(f) => {
+                let msg = txt(ck, "`@stack_hint` is given twice")?
+                let label = txt(ck, "second `@stack_hint`")?
+                let first = txt(ck, "first given here")?
+                let sec = [Label { span: f, message: first }]
+                state.error_full(ck, "T001", msg, Some(sp), label, &sec, &NO_NOTES, None)?
+                continue
+            },
+            None => {},
+        }
+        found = Some(sp)
+        if a.args.len != 1 or a.kwargs.len != 0 {
+            let msg = txt(
+                ck,
+                "`@stack_hint` expects one integer constant, the stack size in bytes: `@stack_hint(4096)`",
+            )?
+            err(ck, "T001", msg, sp, "expected one integer constant", "")?
+            continue
+        }
+        let arg = *(ck.ast.list(a.args).get(0) ?? return Err(Abort.Internal))
+        let asp = node_span(ck, arg)
+        match attr_int(ck, arg, ids.NONE)? {
+            AttrInt.Error => {},
+            AttrInt.Other => {
+                let msg = txt(
+                    ck,
+                    "`@stack_hint` expects one integer constant, the stack size in bytes: `@stack_hint(4096)`",
+                )?
+                err(ck, "T001", msg, asp, "expected an integer constant", "")?
+            },
+            AttrInt.Int(v) => {
+                let small = v.to_i64()
+                let ok = match small {
+                    Some(n) => n >= 0 and n <= MAX_STACK_HINT,
+                    None => false,
+                }
+                if ok {
+                    hint = small ?? -1
+                } else {
+                    say(ck, "`@stack_hint` must be between 0 and 1099511627776 bytes, found ")?
+                    state.say_int(ck, v)?
+                    let msg = take(ck)?
+                    err(ck, "T001", msg, asp, "out of range", "")?
+                }
+            },
+        }
+    }
+    Ok(hint)
+}
+
+// port-partial: sema.Checker.queue_satisfies (8h in progress: the queue's env / outer span are 8s's)
+/// Queues the `@satisfies` checks of the type `t` just made (D-294).
+pub fn queue_satisfies(
+    ck: &mut Checker,
+    t: TypeId,
+    attrs: ast.Range,
+    precheck_only: bool,
+) Abort!void {
+    if precheck_only { return Ok({}) }
+    // TEMP(8h): `T.contains_param(t)` (8f) also returns here.
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = attr_at(ck, attrs, i) ?? break
+        i = i +% 1
+        if eq(ck.ast.name(a.name), "satisfies") and a.args.len > 0 and a.kwargs.len == 0 {
+            let item = state.SatisfiesItem { ty: t, iface: ids.NONE, span: sp, declared: true }
+            oom(ck.satisfies_queue().push(item))?
+            match ck.satisfies_pending().insert(t) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        }
+    }
+    Ok({})
+}
