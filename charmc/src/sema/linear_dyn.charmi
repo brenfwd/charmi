@@ -1,0 +1,1771 @@
+// sema.linear_dyn: `linear dyn I` (phase 5c; spec 3.5; decisions D-235..
+// D-240, D-281) and the view tables it shares with `dyn I` (phase 4h,
+// D-200..D-205): charmi0's `Checker.view_layout`, `ldyn_has_consumer`,
+// `std_mem`, `hides_ref`, `box_elem`, `ldyn_table`, `ldyn_entry`,
+// `table_method`, `table_const` and `BodyChecker.check_dyn_convert`,
+// `check_linear_convert`, `ldyn_view_convert` (phase 8t item 2), and the
+// module-level helpers next to them in sema.py.
+//
+// Callees owned by other slices go through 8l's `(ck, bc, ..)` shims in
+// sema/pending.charmi or 8s's stub8s.charmi.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.Callee
+import hir.ExprId
+import hir.FnId
+import hir.HExprKind
+import hir.HPatKind
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.core
+import sema.defaults
+import sema.iface_build
+import sema.interfaces
+import sema.pending
+import sema.state
+import sema.state.Checker
+import sema.state.Reason
+import sema.state.ViewInfo
+import sema.state.ViewMember
+import sema.state.oom
+import sema.state.say
+import sema.state.say_ty
+import sema.state.take
+import sema.stub
+import sema.stub8s
+import std.collections.List
+import std.heap
+import std.mem
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+const NO_IDS: [0]u32 = []
+
+// ---------------------------------------------------------------------------
+// Module-level helpers
+
+// port-partial: sema.view_scalar (8t in progress)
+/// A constant of type `t` is stored in its table slot by value (else the
+/// slot points to read-only static data holding it; D-202).
+pub fn view_scalar(ts: &types.Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Int(_) => true,
+        Ty.Range(_) => true,
+        Ty.Bool => true,
+        Ty.Float(_) => true,
+        Ty.RawPtr(_) => true,
+        Ty.Fn(_) => true,
+        Ty.Ref(_) => true,
+        _ => false,
+    }
+}
+
+/// `source_text(span)` of the AST's file (empty when unknown).
+fn span_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!void {
+    let f = ck.ds.file(sp.file) ?? return Ok({})
+    let all = ck.ds.get_text(f.text)
+    let s = all.slice(sp.start as usize, sp.end as usize) ?? return Ok({})
+    oom(out.extend_from_slice(s))
+}
+
+fn short_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!bool {
+    span_text(ck, sp, out)?
+    Ok(not (mem.index_of(u8, out.as_slice(), 10).is_some() or out.len() > 30))
+}
+
+// port-partial: sema.view_borrow_text (8t in progress)
+/// What a `dyn` conversion's view borrows, for tools (D-204).
+pub fn view_borrow_text(ck: &Checker, arg: ast.NodeId, mut_: bool, out: &mut List(u8)) Abort!void {
+    let a = iface_build.unparen(ck, arg)
+    let n = *(ck.ast.get(a) ?? return Err(Abort.Internal))
+    var t = List(u8).init(heap.page())
+    let r = borrow_text_in(ck, arg, n, mut_, out, &mut t)
+    t.deinit()
+    r
+}
+
+fn borrow_text_in(
+    ck: &Checker,
+    arg: ast.NodeId,
+    n: ast.Node,
+    mut_: bool,
+    out: &mut List(u8),
+    t: &mut List(u8),
+) Abort!void {
+    match n.kind {
+        Kind.Unary(u) => {
+            let is_ref = match u.op {
+                ast.Op.Ref => Some(false),
+                ast.Op.RefMut => Some(true),
+                _ => None,
+            }
+            match is_ref {
+                Some(m) => {
+                    let osp = ck.ast.span(u.operand) ?? n.span
+                    let short = short_text(ck, osp, t)?
+                    diagnostics.add(out, "borrows ")?
+                    if short {
+                        diagnostics.add(out, "`")?
+                        diagnostics.add(out, t.as_slice())?
+                        diagnostics.add(out, "`")?
+                    } else {
+                        diagnostics.add(out, "the value")?
+                    }
+                    if m { return diagnostics.add(out, " mutably while the view lives") }
+                    return diagnostics.add(out, " (shared) while the view lives")
+                },
+                None => {},
+            }
+        },
+        _ => {},
+    }
+    let asp = ck.ast.span(arg) ?? n.span
+    let short = short_text(ck, asp, t)?
+    diagnostics.add(out, if mut_ { "reborrows " } else { "borrows what " })?
+    if short {
+        diagnostics.add(out, "`")?
+        diagnostics.add(out, t.as_slice())?
+        diagnostics.add(out, "`")?
+    } else {
+        diagnostics.add(out, "the reference")?
+    }
+    diagnostics.add(out, if mut_ { " while the view lives" } else { " borrows" })
+}
+
+// port-partial: sema.arm_matches (8t in progress)
+/// Some alternative of an arm matches the payload-free variant `k`.
+pub fn arm_matches(h: &hir.Hir, pats: hir.IdRun, k: i64) bool {
+    for p in h.ids_of(pats) {
+        match h.pat(p) {
+            Some(x) => match &x.kind {
+                HPatKind.Wild => return true,
+                HPatKind.Bind(_) => return true,
+                HPatKind.Variant(v) => { if v.variant == k { return true } },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+/// What `literal_bytes` finds: the literal's bytes (a pool text) and the
+/// part used.
+pub const LitBytes = struct {
+    pub text: Text,
+    pub start: u32,
+    pub len: u32,
+}
+
+// port-partial: sema.literal_bytes (8t in progress)
+/// The bytes of a string literal used as a `[]u8` / `&[N]u8`.
+pub fn literal_bytes(h: &hir.Hir, e: ExprId) ?LitBytes {
+    let x = h.expr(e) ?? return None
+    match &x.kind {
+        HExprKind.StrLit(s) => Some(LitBytes { text: s.value, start: 0, len: s.value.len }),
+        HExprKind.MakeSlice(m) => {
+            let p = h.expr(m.ptr) ?? return None
+            match &p.kind {
+                HExprKind.StrLit(s) => {
+                    let st = u32.try_from(m.start) ?? return None
+                    let ln = u32.try_from(m.length) ?? return None
+                    Some(LitBytes { text: s.value, start: st, len: ln })
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+// port-partial: sema.has_opaque (8t in progress)
+/// `e` holds a value the generic pre-check cannot know (`HOpaque`).
+pub fn has_opaque(h: &hir.Hir, e: ExprId) Abort!bool {
+    var stack = List(u32).init(heap.page())
+    let r = has_opaque_in(h, e, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn has_opaque_in(h: &hir.Hir, e: ExprId, stack: &mut List(u32)) Abort!bool {
+    oom(stack.push(e))?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        let x = h.expr(cur) ?? return Err(Abort.Internal)
+        match &x.kind {
+            HExprKind.Opaque(_) => return Ok(true),
+            _ => {},
+        }
+        hir.expr_children(h, cur, stack)?
+    }
+    Ok(false)
+}
+
+// port-partial: sema.binding_key (8t in progress)
+/// The key of the generic (or default template) whose definition check and
+/// instances share `Checker.member_bindings`.
+pub fn binding_key(ck: &Checker, sym: SymId) SymId {
+    match ck.fn_sema8s.get(&sym) {
+        Some(fs) => if fs.template != ids.NONE { fs.template } else { sym },
+        None => sym,
+    }
+}
+
+// port-partial: sema.closed_part (8t in progress)
+/// The first closed type parameter `t` mentions (`types.is_closed_param`).
+pub fn closed_part(ts: &types.Types, t: TypeId) Abort!?TypeId {
+    var stack = List(TypeId).init(heap.page())
+    let r = closed_part_in(ts, t, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn closed_part_in(ts: &types.Types, t: TypeId, stack: &mut List(TypeId)) Abort!?TypeId {
+    oom(stack.push(t))?
+    var seen: u32 = 0
+    while stack.len() > 0 and seen < 256 {
+        let cur = stack.pop() ?? break
+        seen += 1
+        if types.is_closed_param(ts, cur) { return Ok(Some(cur)) }
+        match ts.kind(cur) {
+            Ty.Ref(p) => oom(stack.push(p.to))?,
+            Ty.RawPtr(p) => oom(stack.push(p.pointee))?,
+            Ty.Slice(p) => oom(stack.push(p.to))?,
+            Ty.Array(a) => oom(stack.push(a.elem))?,
+            Ty.Tuple(es) => {
+                for x in ts.elems(es) { oom(stack.push(x))? }
+            },
+            Ty.Fn(f) => {
+                for x in ts.elems(f.params) { oom(stack.push(x))? }
+                oom(stack.push(f.ret))?
+            },
+            Ty.Enum(_) => {
+                match ts.enum_of(cur) {
+                    Some(e) => {
+                        let builtin = match e.builtin {
+                            types.Builtin.NoBuiltin => false,
+                            _ => true,
+                        }
+                        if builtin {
+                            for x in ts.elems(e.args) { oom(stack.push(x))? }
+                        }
+                    },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(None)
+}
+
+// port-partial: sema.find_self_name (8t in progress)
+/// A `Self` written in the expression `e` (a default constant may not use
+/// it, C006; D-197); `@This()` stops the search.
+pub fn find_self_name(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!?ast.NodeId {
+    var stack = List(ast.NodeId).init(heap.page())
+    let r = find_self_in(ck, bc, e, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn find_self_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    stack: &mut List(ast.NodeId),
+) Abort!?ast.NodeId {
+    oom(stack.push(e))?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        let n = *(ck.ast.get(cur) ?? continue)
+        match n.kind {
+            Kind.Name(x) => {
+                if mem.eql(u8, ck.ast.name(x.ident), "Self") { return Ok(Some(cur)) }
+            },
+            Kind.BuiltinCall(b) => {
+                if mem.eql(u8, ck.ast.name(b.name), "This") { return Ok(None) }
+            },
+            _ => {},
+        }
+        pending.push_ast_children(ck, bc, cur, stack)?
+    }
+    Ok(None)
+}
+
+// port-partial: sema.define_self (8t in progress: 8g's LocalScope.define is not ported; resolve's scopes bind `Self` through `pending.define_self_in`)
+/// Bind `Self` for an interface's member signatures and default methods:
+/// also under the hygiene context of the expansion that wrote the
+/// interface (spec 6.4; D-199).
+pub fn define_self(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    scope: u32,
+    cv: u32,
+    it: TypeId,
+) Abort!void {
+    let hyg = match ck.ts.iface_of(it) {
+        Some(i) => i.hygiene,
+        None => 0,
+    }
+    pending.define_self_in(ck, bc, scope, cv, 0)?
+    if hyg != 0 { pending.define_self_in(ck, bc, scope, cv, hyg)? }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// The view layout of an interface
+
+fn member_count(ck: &Checker, it: TypeId) usize {
+    match ck.ts.iface_of(it) {
+        Some(i) => i.members.len(),
+        None => 0,
+    }
+}
+
+fn member_at(ck: &Checker, it: TypeId, k: usize) ?u32 {
+    let i = ck.ts.iface_of(it) ?? return None
+    let m = i.members.get(k) ?? return None
+    Some(*m)
+}
+
+/// The `ViewMember` of member `name` of `it`'s view info (`by_name`).
+pub fn view_member(ck: &Checker, info: ViewInfo, name: []u8) ?ViewMember {
+    var k: u32 = 0
+    while k < info.len {
+        let vm = *(ck.view_members.get((info.start +% k) as usize) ?? return None)
+        k += 1
+        let m = ck.ts.members.get(vm.member as usize) ?? continue
+        if mem.eql(u8, ck.ts.text(m.name), name) { return Some(vm) }
+    }
+    None
+}
+
+// port-partial: sema.Checker.view_layout (8t in progress: member_sig / sig_known_per_type are 8i's TEMP stubs)
+/// The slots of `it`'s function tables (D-202), once per interface: one
+/// method slot per member callable through a view, in member-table order;
+/// one constant slot per constant readable through one; one pointer per
+/// directly embedded interface.  `self: Self` methods get a consuming slot
+/// (phase 5c).
+pub fn view_layout(ck: &mut Checker, it: TypeId) Abort!ViewInfo {
+    match ck.view_infos.get(&it) {
+        Some(i) => return Ok(*(ck.view_info_list.get(i as usize) ?? return Err(Abort.Internal))),
+        None => {},
+    }
+    let start = u32.try_from(ck.view_members.len()) ?? return Err(Abort.Internal)
+    let sp = match ck.ts.iface_of(it) {
+        Some(i) => i.self_param,
+        None => return Err(Abort.Internal),
+    }
+    let n = member_count(ck, it)
+    var nmethods: u32 = 0
+    var nconsts: u32 = 0
+    var nconsumers: u32 = 0
+    var k: usize = 0
+    while k < n {
+        let m = member_at(ck, it, k) ?? return Err(Abort.Internal)
+        k += 1
+        let is_fn = match ck.ts.members.get(m as usize) {
+            Some(x) => match x.kind {
+                types.MemberKind.Fn => true,
+                types.MemberKind.Const => false,
+            },
+            None => return Err(Abort.Internal),
+        }
+        var vm = ViewMember {
+            member: m,
+            has_sig: false,
+            is_fn: is_fn,
+            self_kind: types.SelfKind.NoSelf,
+            params: ids.NONE,
+            ret: ids.NONE,
+            ty: ids.NONE,
+            is_unsafe: false,
+            reason: Reason.Error,
+            slot: ids.NONE,
+            cslot: ids.NONE,
+            static_: false,
+        }
+        let sig = match sp {
+            Some(s) => stub8s.member_sig(ck, m, s, true)?,
+            None => None,
+        }
+        match sig {
+            None => {
+                vm.reason = Reason.Error
+                match sp {
+                    Some(s) => {
+                        if stub8s.sig_known_per_type(ck, m, s)? { vm.reason = Reason.SelfType }
+                    },
+                    None => {},
+                }
+            },
+            Some(sg) => {
+                vm.has_sig = true
+                vm.ty = sg.ty
+                vm.ret = sg.ret
+                vm.is_unsafe = sg.is_unsafe
+                vm.self_kind = sk(sg.self_kind)
+                let pr = ck.ts().tuple(sg.params.as_slice())
+                let reason = sig_reason(ck, &sg, is_fn)
+                sg.deinit()
+                vm.params = pr?
+                vm.reason = reason?
+            },
+        }
+        if matches(vm.reason, Reason.Consuming) and vm.has_sig {
+            vm.cslot = nconsumers
+            nconsumers = nconsumers +% 1
+        }
+        if vm.has_sig and matches(vm.reason, Reason.Slot) {
+            if is_fn {
+                vm.slot = nmethods
+                nmethods = nmethods +% 1
+            } else {
+                vm.slot = nconsts
+                nconsts = nconsts +% 1
+                vm.static_ = not view_scalar(&ck.ts, vm.ty)
+            }
+        }
+        oom(ck.view_members().push(vm))?
+    }
+    let len = u32.try_from(n) ?? return Err(Abort.Internal)
+    let built = match ck.ts.iface_of(it) {
+        Some(i) => i.built,
+        None => false,
+    }
+    var info = ViewInfo { start: start, len: len, layout: None }
+    if not built {
+        // Asked while the table is still being built: not kept.
+        return Ok(info)
+    }
+    let lay = ck.ts().new_view_layout(it)?
+    fill_layout(ck, it, info, lay)?
+    info.layout = Some(lay)
+    let idx = u32.try_from(ck.view_info_list.len()) ?? return Err(Abort.Internal)
+    oom(ck.view_info_list().push(info))?
+    match ck.view_infos().insert(it, idx) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    Ok(info)
+}
+
+fn matches(a: Reason, b: Reason) bool { (a as usize) == (b as usize) }
+
+fn sk(k: stub8s.SelfKind) types.SelfKind {
+    match k {
+        stub8s.SelfKind.Value => types.SelfKind.Value,
+        stub8s.SelfKind.Ref => types.SelfKind.Ref,
+        stub8s.SelfKind.Mut => types.SelfKind.Mut,
+        _ => types.SelfKind.NoSelf,
+    }
+}
+
+fn sig_reason(ck: &mut Checker, sg: &stub8s.MemberSig, is_fn: bool) Abort!Reason {
+    if is_fn {
+        match sk(sg.self_kind) {
+            types.SelfKind.Value => {
+                for p in sg.params.iter() {
+                    if types.contains_param(&ck.ts, *p)? { return Ok(Reason.ConsumingSelf) }
+                }
+                if types.contains_param(&ck.ts, sg.ret)? { return Ok(Reason.ConsumingSelf) }
+                return Ok(Reason.Consuming)
+            },
+            types.SelfKind.NoSelf => return Ok(Reason.Error),  // no receiver: C005 at the interface
+            _ => {},
+        }
+        for p in sg.params.iter() {
+            if types.contains_param(&ck.ts, *p)? { return Ok(Reason.SelfType) }
+        }
+        if types.contains_param(&ck.ts, sg.ret)? { return Ok(Reason.SelfType) }
+        return Ok(Reason.Slot)
+    }
+    let cto = match core.contains_comptime_only(&ck.ts, sg.ty) {
+        Ok(b) => b,
+        Err(_) => return Err(Abort.StackExhausted),
+    }
+    if cto { return Ok(Reason.Comptime) }
+    if types.contains_param(&ck.ts, sg.ty)? { return Ok(Reason.SelfType) }
+    Ok(Reason.Slot)
+}
+
+fn fill_layout(ck: &mut Checker, it: TypeId, info: ViewInfo, lay: u32) Abort!void {
+    var k: u32 = 0
+    while k < info.len {
+        let vm = *(ck.view_members.get((info.start +% k) as usize) ?? return Err(Abort.Internal))
+        k += 1
+        let name = match ck.ts.members.get(vm.member as usize) {
+            Some(m) => m.name,
+            None => return Err(Abort.Internal),
+        }
+        if vm.cslot != ids.NONE {
+            let l = ck.ts().view_layout_mut(lay) ?? return Err(Abort.Internal)
+            l.push_consumer(name)?
+        }
+        if vm.slot == ids.NONE { continue }
+        if vm.is_fn {
+            var refs = List(TypeId).init(heap.page())
+            let r = slot_refs(ck, vm, &mut refs)
+            let ret_ref = match r {
+                Ok(b) => b,
+                Err(e) => {
+                    refs.deinit()
+                    return Err(e)
+                },
+            }
+            let l = match ck.ts().view_layout_mut(lay) {
+                Some(l) => l,
+                None => {
+                    refs.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+            var r2 = l.push_method(name)
+            for t in refs.iter() {
+                if r2.is_ok() { r2 = l.add_ref_param(*t) }
+            }
+            if ret_ref { l.set_ref_returns() }
+            refs.deinit()
+            r2?
+        } else {
+            let slot_ty = if vm.static_ { ck.ts().ref_to(vm.ty, false)? } else { vm.ty }
+            let l = ck.ts().view_layout_mut(lay) ?? return Err(Abort.Internal)
+            l.push_const(types.ViewConst { name: name, ty: slot_ty })?
+        }
+    }
+    let ne = match ck.ts.iface_of(it) {
+        Some(i) => u32.try_from(i.embeds.len()) ?? 0,
+        None => 0,
+    }
+    let l = ck.ts().view_layout_mut(lay) ?? return Err(Abort.Internal)
+    l.set_embeds(ne)
+    Ok({})
+}
+
+/// The parameter types of a method slot that hold or expose a reference
+/// (appended), and whether its result does.
+fn slot_refs(ck: &mut Checker, vm: ViewMember, out: &mut List(TypeId)) Abort!bool {
+    let ps = match ck.ts.kind(vm.params) {
+        Ty.Tuple(es) => es,
+        _ => return Ok(false),
+    }
+    var i: u32 = 0
+    loop {
+        let n = u32.try_from(ck.ts.elems(ps).len) ?? 0
+        if i >= n { break }
+        let p = ck.ts.elem(ps, i)
+        i += 1
+        if types.contains_ref(ck.ts(), p)? or types.exposes_ref_memory(&ck.ts, p)? {
+            oom(out.push(p))?
+        }
+    }
+    Ok(types.contains_ref(ck.ts(), vm.ret)? or types.exposes_ref_memory(&ck.ts, vm.ret)?)
+}
+
+/// Every consuming member of `info`, in slot order.
+fn consumers(ck: &Checker, info: ViewInfo, out: &mut List(ViewMember)) Abort!void {
+    var k: u32 = 0
+    while k < info.len {
+        let vm = *(ck.view_members.get((info.start +% k) as usize) ?? return Err(Abort.Internal))
+        k += 1
+        if vm.cslot != ids.NONE { oom(out.push(vm))? }
+    }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// linear dyn
+
+// port-partial: sema.Checker.ldyn_has_consumer (8t in progress)
+/// C007 (spec 3.5's third case) once per span when `it` has no `self:
+/// Self` member a `linear dyn` can call: such a value could never be
+/// consumed.
+pub fn ldyn_has_consumer(ck: &mut Checker, it: TypeId, span: Span) Abort!bool {
+    let info = view_layout(ck, it)?
+    var bad = EMPTY
+    var k: u32 = 0
+    while k < info.len {
+        let vm = *(ck.view_members.get((info.start +% k) as usize) ?? return Err(Abort.Internal))
+        k += 1
+        if vm.cslot != ids.NONE { return Ok(true) }
+        if matches(vm.reason, Reason.ConsumingSelf) {
+            match ck.ts.members.get(vm.member as usize) {
+                Some(m) => { bad = m.name },
+                None => {},
+            }
+        }
+    }
+    var badb = List(u8).init(heap.page())
+    if badb.extend_from_slice(ck.ts.text(bad)).is_err() {
+        badb.deinit()
+        return Err(Abort.Internal)
+    }
+    let r = no_consumer(ck, it, span, badb.as_slice())
+    badb.deinit()
+    r?
+    Ok(false)
+}
+
+fn no_consumer(ck: &mut Checker, it: TypeId, span: Span, bad: []u8) Abort!void {
+    if bad.len > 0 {
+        say(ck, "`")?
+        say(ck, bad)?
+        say(
+            ck,
+            "` takes `self: Self` but mentions `Self` elsewhere too, so it cannot be called through a `linear dyn ",
+        )?
+        say_ty(ck, it)?
+        say(ck, "`; ")?
+    }
+    say(ck, "give `")?
+    say_ty(ck, it)?
+    say(ck, "` a consuming member, e.g. `fn close(self: Self) void`, or use a view `dyn ")?
+    say_ty(ck, it)?
+    say(ck, "` (spec 3.5, decisions D-235)")?
+    let help = take(ck)?
+    say(ck, "`linear dyn ")?
+    say_ty(ck, it)?
+    say(ck, "` could never be consumed: `")?
+    say_ty(ck, it)?
+    if bad.len > 0 {
+        say(ck, "` has no consuming member callable through a `linear dyn`")?
+    } else {
+        say(ck, "` has no `self: Self` member")?
+    }
+    let msg = take(ck)?
+    let label = ck.ds().text("no consuming member")?
+    _ = state.report_once_full(ck, "C007", msg, span, label, &NO_LABELS, Some(help))?
+    Ok({})
+}
+
+// port-partial: sema.Checker.std_mem (8t in progress: the by_real_path fallback waits for 8g's graph accessors)
+/// std.mem when the program has loaded it (the home of `Box` and
+/// `Allocator`, the lang items of `linear dyn`; D-236).
+pub fn std_mem(ck: &Checker) ?ModId {
+    for ms in ck.res.mods.as_slice() {
+        if ms.is_std and mem.eql(u8, ck.ds.get_text(ms.module_path), "std.mem") {
+            return Some(ms.index)
+        }
+    }
+    None
+}
+
+// port-partial: sema.Checker.ldyn_alloc (8t in progress: eval_const is 8i's TEMP stub)
+/// std.mem's `Allocator`, which every `linear dyn` holds, or N009 once per
+/// span when std.mem is missing.
+pub fn ldyn_alloc(ck: &mut Checker, span: Span) Abort!?TypeId {
+    if ck.v.ldyn_alloc_type != ids.NONE { return Ok(Some(ck.v.ldyn_alloc_type)) }
+    match std_mem(ck) {
+        Some(ms) => {
+            var key = List(u8).init(heap.page())
+            let kr = resolve.hkey("Allocator", 0, &mut key)
+            let sym = match kr {
+                Ok(_) => ck.res.lookup(ms, key.as_slice()),
+                Err(_) => None,
+            }
+            key.deinit()
+            match sym {
+                Some(s) => {
+                    let is_const = match ck.res.sym(s) {
+                        Some(x) => match &x.kind {
+                            SymKind.Const(_) => true,
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                    if is_const {
+                        let v = stub8s.eval_const(ck, s, span)?
+                        match pending.const_struct_type(ck, v) {
+                            Some(t) => {
+                                ck.v().ldyn_alloc_type = t
+                                return Ok(Some(t))
+                            },
+                            None => {},
+                        }
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    let msg = ck.ds().text("a `linear dyn` needs `std.mem`, which is not in the program")?
+    let label = ck.ds().text("needs std.mem's `Box` and `Allocator`")?
+    // TEMP(8x): the stdlib directory (`graph.stdlib`).
+    let help = ck
+        .ds()
+        .text(
+            "a `linear dyn I` holds a `std.mem.Box(T)`: `import std.mem` (the standard library `std` must have `mem.charmi` with `Box` and `Allocator`) (decisions D-236)",
+        )?
+    _ = state.report_once_full(ck, "N009", msg, span, label, &NO_LABELS, Some(help))?
+    Ok(None)
+}
+
+// port-partial: sema.Checker.box_elem (8t in progress)
+/// `T` when `t` is std.mem's `Box(T)`, else None (the lang-item lookup of
+/// D-236: the struct named `Box(..)` made in std.mem).
+pub fn box_elem(ck: &Checker, t: TypeId) ?TypeId {
+    let st = ck.ts.struct_of(t) ?? return None
+    let name = ck.ts.text(st.name)
+    if not (mem.starts_with(u8, name, "Box(") or contains(name, ".Box(")) { return None }
+    let ms = std_mem(ck) ?? return None
+    match st.module {
+        Some(m) => { if m != ms { return None } },
+        None => return None,
+    }
+    let k = ck.ts.field_index(t, "ptr") ?? return None
+    let f = st.fields.get(k as usize) ?? return None
+    match ck.ts.kind(f.ty) {
+        Ty.RawPtr(p) => Some(p.pointee),
+        _ => None,
+    }
+}
+
+fn contains(s: []u8, sub: []u8) bool {
+    var i: usize = 0
+    while i < s.len {
+        let w = s.slice(i, i +% sub.len) ?? return false
+        if mem.eql(u8, w, sub) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+// port-partial: sema.Checker.hides_ref (8t in progress)
+/// True if a value of `t` holds a reference other than through std.mem's
+/// `Allocator`, a `Box(U)` (its element is checked instead) or a `linear
+/// dyn` (D-240).  An explicit work stack (fields, payloads, elements) with
+/// a visited set of nominal types; bounded by `types.MAX_TYPE_PARTS`.
+pub fn hides_ref(ck: &mut Checker, t: TypeId) Abort!bool {
+    var stack = List(TypeId).init(heap.page())
+    var visiting = List(TypeId).init(heap.page())
+    let r = hides_ref_in(ck, t, &mut stack, &mut visiting)
+    stack.deinit()
+    visiting.deinit()
+    r
+}
+
+fn seen(xs: &List(TypeId), t: TypeId) bool {
+    for x in xs.iter() {
+        if *x == t { return true }
+    }
+    false
+}
+
+fn hides_ref_in(
+    ck: &mut Checker,
+    t: TypeId,
+    stack: &mut List(TypeId),
+    visiting: &mut List(TypeId),
+) Abort!bool {
+    oom(stack.push(t))?
+    var steps: u32 = 0
+    while stack.len() > 0 {
+        steps += 1
+        if steps > 4096 { return Err(Abort.StackExhausted) }
+        let cur = stack.pop() ?? break
+        match ck.ts.kind(cur) {
+            Ty.LinearDyn(_) => continue,
+            _ => {},
+        }
+        if ck.v.ldyn_alloc_type != ids.NONE and cur == ck.v.ldyn_alloc_type { continue }
+        match box_elem(ck, cur) {
+            Some(be) => {
+                oom(stack.push(be))?
+                continue
+            },
+            None => {},
+        }
+        match ck.ts.kind(cur) {
+            Ty.Struct(_) => {
+                if seen(visiting, cur) { continue }
+                oom(visiting.push(cur))?
+                let n = match ck.ts.struct_of(cur) {
+                    Some(s) => s.fields.len(),
+                    None => 0,
+                }
+                var i: usize = 0
+                while i < n {
+                    let ft = match ck.ts.struct_of(cur) {
+                        Some(s) => match s.fields.get(i) {
+                            Some(f) => f.ty,
+                            None => break,
+                        },
+                        None => break,
+                    }
+                    oom(stack.push(ft))?
+                    i += 1
+                }
+            },
+            Ty.Enum(_) => {
+                if seen(visiting, cur) { continue }
+                oom(visiting.push(cur))?
+                let n = match ck.ts.enum_of(cur) {
+                    Some(e) => e.variants.len(),
+                    None => 0,
+                }
+                var i: usize = 0
+                while i < n {
+                    let p = match ck.ts.enum_of(cur) {
+                        Some(e) => match e.variants.get(i) {
+                            Some(v) => v.payload,
+                            None => None,
+                        },
+                        None => None,
+                    }
+                    match p {
+                        Some(pt) => oom(stack.push(pt))?,
+                        None => {},
+                    }
+                    i += 1
+                }
+            },
+            Ty.Tuple(es) => {
+                let n = u32.try_from(ck.ts.elems(es).len) ?? 0
+                var i: u32 = 0
+                while i < n {
+                    oom(stack.push(ck.ts.elem(es, i)))?
+                    i += 1
+                }
+            },
+            Ty.Array(a) => oom(stack.push(a.elem))?,
+            _ => {
+                if types.contains_ref(ck.ts(), cur)? { return Ok(true) }
+            },
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: sema.Checker.table_method (8t in progress: ensure_declared / use_fn / is_template are 8i/8s TEMP stubs)
+/// The function a table of `t` holds for the method `m`: `t`'s own method,
+/// else the default instantiated for `t`.
+pub fn table_method(ck: &mut Checker, t: TypeId, m: u32, span: Span) Abort!?FnId {
+    let name = match ck.ts.members.get(m as usize) {
+        Some(x) => x.name,
+        None => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(heap.page())
+    if nb.extend_from_slice(ck.ts.text(name)).is_err() {
+        nb.deinit()
+        return Err(Abort.Internal)
+    }
+    let own = assoc_fn(ck, t, nb.as_slice())
+    nb.deinit()
+    match own {
+        Some(sym) => {
+            if not stub8s.ensure_declared(ck, sym, span)? { return Ok(None) }
+            match ck.fn_sema8s.get(&sym) {
+                Some(fs) => { if fs.is_template { return Ok(None) } },
+                None => {},
+            }
+            pending.use_fn_ck(ck, sym, span)?
+            return Ok(stub8s.hfn_of(ck, sym))
+        },
+        None => {},
+    }
+    let has_default = match ck.ts.members.get(m as usize) {
+        Some(x) => x.default_decl.is_some(),
+        None => false,
+    }
+    if not has_default { return Ok(None) }
+    let inst = defaults.default_instance(ck, m, t, span)? ?? return Ok(None)
+    Ok(stub8s.hfn_of(ck, inst))
+}
+
+/// `t.assoc.get(name)` when it is a function symbol.
+fn assoc_fn(ck: &Checker, t: TypeId, name: []u8) ?SymId {
+    let s = assoc_sym(ck, t, name) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(_) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn assoc_sym(ck: &Checker, t: TypeId, name: []u8) ?SymId {
+    match ck.ts.struct_of(t) {
+        Some(st) => {
+            for a in st.assoc.iter() {
+                if mem.eql(u8, ck.ts.text(a.name), name) { return Some(a.sym) }
+            }
+            return None
+        },
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(et) => {
+            for a in et.assoc.iter() {
+                if mem.eql(u8, ck.ts.text(a.name), name) { return Some(a.sym) }
+            }
+            None
+        },
+        None => None,
+    }
+}
+
+// port-partial: sema.Checker.table_const (8t in progress: the constant's value -> HIR is 8o's, through pending.table_const_value)
+/// The value a table of `t` holds for the constant `vm`: `t`'s own
+/// constant coerced to the member's type, else the default; a slice or
+/// aggregate as `HDeref(HStatic)`.
+pub fn table_const(ck: &mut Checker, t: TypeId, vm: ViewMember, span: Span) Abort!?ExprId {
+    let (name, default_value) = match ck.ts.members.get(vm.member as usize) {
+        Some(x) => (x.name, x.default_value),
+        None => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(heap.page())
+    if nb.extend_from_slice(ck.ts.text(name)).is_err() {
+        nb.deinit()
+        return Err(Abort.Internal)
+    }
+    let own = assoc_sym(ck, t, nb.as_slice())
+    nb.deinit()
+    var cv: ?u32 = None
+    match own {
+        Some(s) => {
+            let is_const = match ck.res.sym(s) {
+                Some(x) => match &x.kind {
+                    SymKind.Const(_) => true,
+                    _ => false,
+                },
+                None => false,
+            }
+            if is_const {
+                let v = stub8s.eval_const(ck, s, span)?
+                if v != ids.NONE { cv = Some(v) }
+            }
+        },
+        None => {},
+    }
+    if cv.is_none() { cv = default_value }
+    let v = cv ?? return Ok(None)
+    pending.table_const_value(ck, t, vm.member, v, vm.ty, vm.static_, span)
+}
+
+// port-partial: sema.Checker.ldyn_table (8t in progress: vtable_for is 8s's, through pending.vtable_for_ck)
+/// The table of `elem` for `it` with its consuming slots filled (D-237):
+/// one generated entry per consuming member, made once per (type,
+/// interface).
+pub fn ldyn_table(
+    ck: &mut Checker,
+    box_: TypeId,
+    elem: TypeId,
+    it: TypeId,
+    span: Span,
+) Abort!?hir.VTableId {
+    let tbl = pending.vtable_for_ck(ck, elem, it, span)? ?? return Ok(None)
+    let has = match ck.hir.vtable(tbl) {
+        Some(v) => v.has_consumers,
+        None => return Err(Abort.Internal),
+    }
+    if has { return Ok(Some(tbl)) }
+    let info = view_layout(ck, it)?
+    var cons = List(ViewMember).init(heap.page())
+    var fns = List(u32).init(heap.page())
+    var names = List(Text).init(heap.page())
+    let r = ldyn_table_in(ck, box_, elem, it, span, info, tbl, &mut cons, &mut fns, &mut names)
+    cons.deinit()
+    fns.deinit()
+    names.deinit()
+    r
+}
+
+fn ldyn_table_in(
+    ck: &mut Checker,
+    box_: TypeId,
+    elem: TypeId,
+    it: TypeId,
+    span: Span,
+    info: ViewInfo,
+    tbl: hir.VTableId,
+    cons: &mut List(ViewMember),
+    fns: &mut List(u32),
+    names: &mut List(Text),
+) Abort!?hir.VTableId {
+    consumers(ck, info, cons)?
+    for vm in cons.iter() {
+        let f = ldyn_entry(ck, box_, elem, it, *vm, span)? ?? return Ok(None)
+        oom(fns.push(f))?
+        let nm = match ck.ts.members.get(vm.member as usize) {
+            Some(m) => ck.ts.text(m.name),
+            None => return Err(Abort.Internal),
+        }
+        var b = List(u8).init(heap.page())
+        let ok = b.extend_from_slice(nm).is_ok()
+        let t = if ok { ck.ds().text(b.as_slice()) } else { Err(Abort.Internal) }
+        b.deinit()
+        oom(names.push(t?))?
+    }
+    let fr = ck.hir().run(fns.as_slice())?
+    let nr = ck.hir().text_run(names.as_slice())?
+    let v = ck.hir().vtable_mut(tbl) ?? return Err(Abort.Internal)
+    v.consumers = fr
+    v.consumer_names = nr
+    v.has_consumers = true
+    Ok(Some(tbl))
+}
+
+// port-partial: sema.Checker.ldyn_entry (8t in progress: member_sig / ensure_declared / use_fn are TEMP stubs)
+/// The consuming entry `ldyn.<T>.<I>.<member>(p: *mut T, alloc: Allocator,
+/// args..)` (D-237): rebuilds the box from the erased words in an `unsafe`
+/// block (`Box(T).from_raw`), unboxes it through its own allocator, then
+/// calls `T`'s member with the value and the arguments.
+pub fn ldyn_entry(
+    ck: &mut Checker,
+    box_: TypeId,
+    elem: TypeId,
+    it: TypeId,
+    vm: ViewMember,
+    span: Span,
+) Abort!?FnId {
+    let own = table_method(ck, elem, vm.member, span)? ?? return Ok(None)
+    let sig = stub8s.member_sig(ck, vm.member, elem, true)? ?? return Ok(None)
+    var sparams = List(TypeId).init(heap.page())
+    let cp = sparams.extend_from_slice(sig.params.as_slice())
+    let sret = sig.ret
+    sig.deinit()
+    if cp.is_err() {
+        sparams.deinit()
+        return Err(Abort.Internal)
+    }
+    var buf = List(u8).init(heap.page())
+    let r = entry_in(ck, box_, elem, it, vm, span, own, sparams.as_slice(), sret, &mut buf)
+    sparams.deinit()
+    buf.deinit()
+    r
+}
+
+fn entry_in(
+    ck: &mut Checker,
+    box_: TypeId,
+    elem: TypeId,
+    it: TypeId,
+    vm: ViewMember,
+    span: Span,
+    own: FnId,
+    sparams: []TypeId,
+    sret: TypeId,
+    buf: &mut List(u8),
+) Abort!?FnId {
+    let from_raw = assoc_fn(ck, box_, "from_raw")
+    let unbox = assoc_fn(ck, box_, "unbox")
+    let (fr_sym, ub_sym) = match (from_raw, unbox) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            let msg = ck
+                .ds()
+                .text("std.mem's `Box` has no `from_raw` / `unbox`, which a `linear dyn` needs")?
+            let label = ck.ds().text("std.mem is incomplete")?
+            let help = ck
+                .ds()
+                .text("the standard library's mem.charmi is damaged (decisions D-236)")?
+            _ = state.report_once_full(ck, "N009", msg, span, label, &NO_LABELS, Some(help))?
+            return Ok(None)
+        },
+    }
+    for s in [fr_sym, ub_sym] {
+        if not stub8s.ensure_declared(ck, s, span)? { return Ok(None) }
+        if stub8s.hfn_of(ck, s).is_none() { return Ok(None) }
+        pending.use_fn_ck(ck, s, span)?
+    }
+    let fr = stub8s.hfn_of(ck, fr_sym) ?? return Ok(None)
+    let ub = stub8s.hfn_of(ck, ub_sym) ?? return Ok(None)
+    let fr_params = match ck.hir.func(fr) {
+        Some(h) => h.params,
+        None => return Err(Abort.Internal),
+    }
+    if ck.hir.ids_of(fr_params).len != 2 { return Ok(None) }
+    let p_ty = match ck.hir.local(
+        *(ck.hir.ids_of(fr_params).get(0) ?? return Err(Abort.Internal)),
+    ) {
+        Some(l) => l.ty,
+        None => return Err(Abort.Internal),
+    }
+    let a_ty = match ck.hir.local(
+        *(ck.hir.ids_of(fr_params).get(1) ?? return Err(Abort.Internal)),
+    ) {
+        Some(l) => l.ty,
+        None => return Err(Abort.Internal),
+    }
+    // name = "ldyn." + type_link_text(elem) + "." + link_spelling(str(it)) + "." + m.name
+    buf.clear()
+    diagnostics.add(buf, "ldyn.")?
+    pending.type_link_text_ck(ck, elem, buf)?
+    diagnostics.add(buf, ".")?
+    pending.link_spelling_ty(ck, it, buf)?
+    diagnostics.add(buf, ".")?
+    let mname = match ck.ts.members.get(vm.member as usize) {
+        Some(m) => m.name,
+        None => return Err(Abort.Internal),
+    }
+    diagnostics.add(buf, ck.ts.text(mname))?
+    let name = ck.ds().text(buf.as_slice())?
+    var k: u64 = 0
+    var symbol = EMPTY
+    loop {
+        buf.clear()
+        diagnostics.add(buf, "charmi:")?
+        diagnostics.add(buf, ck.ds.get_text(name))?
+        if k > 0 {
+            diagnostics.add(buf, "#")?
+            diagnostics.add_u64(buf, k)?
+        }
+        if not symbol_taken(ck, buf.as_slice()) {
+            symbol = ck.ds().text(buf.as_slice())?
+            break
+        }
+        k = k +% 1
+    }
+    let pn = ck.ds().text("p")?
+    let an = ck.ds().text("alloc")?
+    var lp = hir.new_local(pn, p_ty, false, span)
+    lp.is_param = true
+    lp.id = 0
+    var la = hir.new_local(an, a_ty, false, span)
+    la.is_param = true
+    la.id = 1
+    let p = ck.hir().add_local(lp)?
+    let a = ck.hir().add_local(la)?
+    var params = List(u32).init(heap.page())
+    var args = List(u32).init(heap.page())
+    let r = entry_body(
+        ck,
+        box_,
+        elem,
+        span,
+        own,
+        fr,
+        ub,
+        sparams,
+        sret,
+        p,
+        a,
+        p_ty,
+        a_ty,
+        name,
+        symbol,
+        &mut params,
+        &mut args,
+    )
+    params.deinit()
+    args.deinit()
+    r
+}
+
+fn symbol_taken(ck: &Checker, s: []u8) bool {
+    for f in ck.ldyn_fns.iter() {
+        match ck.hir.func(*f) {
+            Some(h) => { if mem.eql(u8, ck.ds.get_text(h.symbol), s) { return true } },
+            None => {},
+        }
+    }
+    false
+}
+
+fn call(ck: &mut Checker, ty: TypeId, span: Span, f: FnId, args: []u32) Abort!ExprId {
+    let run = ck.hir().run(args)?
+    ck.hir().add_expr(ty, span, HExprKind.Call(hir.HCall { func: Callee.Fn(f), args: run }))
+}
+
+fn local_ref(ck: &mut Checker, ty: TypeId, span: Span, l: hir.LocalId) Abort!ExprId {
+    ck.hir().add_expr(ty, span, HExprKind.LocalRef(hir.HLocalRef { local: l }))
+}
+
+fn block(ck: &mut Checker, ty: TypeId, span: Span, tail: ExprId, is_unsafe: bool) Abort!ExprId {
+    let empty = ck.hir().run(&NO_IDS)?
+    ck.hir().add_expr(ty, span, HExprKind.Block(hir.HBlock {
+            stmts: empty,
+            tail: Some(tail),
+            end_span: span,
+            is_unsafe: is_unsafe,
+            macro_origin: None,
+        }))
+}
+
+fn entry_body(
+    ck: &mut Checker,
+    box_: TypeId,
+    elem: TypeId,
+    span: Span,
+    own: FnId,
+    fr: FnId,
+    ub: FnId,
+    sparams: []TypeId,
+    sret: TypeId,
+    p: hir.LocalId,
+    a: hir.LocalId,
+    p_ty: TypeId,
+    a_ty: TypeId,
+    name: Text,
+    symbol: Text,
+    params: &mut List(u32),
+    args: &mut List(u32),
+) Abort!?FnId {
+    oom(params.push(p))?
+    oom(params.push(a))?
+    let rp = local_ref(ck, p_ty, span, p)?
+    let ra = local_ref(ck, a_ty, span, a)?
+    let raw = call(ck, box_, span, fr, &[rp, ra])?
+    let rebuilt = block(ck, box_, span, raw, true)?
+    let value = call(ck, elem, span, ub, &[rebuilt])?
+    oom(args.push(value))?
+    var i: usize = 0
+    while i < sparams.len {
+        let pt = sparams[i]
+        let pname = param_name(i)
+        let nm = ck.ds().text(pname)?
+        var l = hir.new_local(nm, pt, false, span)
+        l.is_param = true
+        l.id = params.len().truncate(i64)
+        let loc = ck.hir().add_local(l)?
+        oom(params.push(loc))?
+        oom(args.push(local_ref(ck, pt, span, loc)?))?
+        i += 1
+    }
+    let c = call(ck, sret, span, own, args.as_slice())?
+    let body = block(ck, sret, span, c, false)?
+    let prun = ck.hir().run(params.as_slice())?
+    var hfn = hir.new_function(name, symbol, prun, sret, span)
+    hfn.name_span = Some(span)
+    hfn.locals = prun
+    hfn.body = Some(body)
+    let id = ck.hir().add_fn(hfn)?
+    oom(ck.ldyn_fns().push(id))?
+    Ok(Some(id))
+}
+
+/// `sig.names[i]`.  TEMP(8i): `MemberSig` keeps no parameter names yet,
+/// so the entry's parameters are `a0`, `a1`, ...
+fn param_name(i: usize) []u8 {
+    if i == 0 {
+        "a0"
+    } else if i == 1 {
+        "a1"
+    } else if i == 2 {
+        "a2"
+    } else if i == 3 {
+        "a3"
+    } else {
+        "an"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BodyChecker: the conversions
+
+// port-partial: sema.BodyChecker.check_dyn_convert (8t in progress: the view cases are 8s's, through pending)
+/// `dyn I(e)` (spec 3.5): a view of the reference `e` whose pointee
+/// satisfies `I`, or the upcast of the view `e`; `linear dyn I(b)` moves a
+/// box (`check_linear_convert`).  Never at compile time (C008, D-201).
+pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    let n = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let dc = match n.kind {
+        Kind.DynConvert(d) => d,
+        _ => return Err(Abort.Internal),
+    }
+    let it = pending.dyn_iface(ck, bc, dc.iface, dc.linear_, n.span)? ?? {
+        pending.infer_unused_args(ck, bc, e)?
+        return pending.err_expr(ck, bc, n.span)
+    }
+    if dc.linear_ { return check_linear_convert(ck, bc, e, it) }
+    let arg_span = ck.ast.span(dc.arg) ?? n.span
+    if pending.in_comptime(ck, bc) {
+        pending.infer_unused_args(ck, bc, e)?
+        say(ck, "a `dyn ")?
+        say_ty(ck, it)?
+        say(ck, "` view cannot be made at compile time")?
+        let msg = take(ck)?
+        let label = ck.ds().text("not evaluable at compile time")?
+        let help = ck
+            .ds()
+            .text(
+                "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
+            )?
+        state.error_full(ck, "C008", msg, Some(n.span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return pending.err_expr(ck, bc, n.span)
+    }
+    let h = pending.check_expr(ck, bc, dc.arg, None)?
+    let hty = pending.ty(ck, bc, h)
+    if core.is_err(hty) { return pending.err_expr(ck, bc, n.span) }
+    if core.is_never(hty) {
+        let dt = ck.ts().dyn_type(it, true)?
+        let never_t = ck.ds().text("never")?
+        return ck
+            .hir()
+            .add_expr(dt, n.span, HExprKind.Coerce(hir.HCoerce {
+                expr: h,
+                kind: never_t,
+                checked: false
+            }))
+    }
+    let src = hty
+    match ck.ts.kind(src) {
+        Ty.Dyn(_) => return pending.check_upcast(ck, bc, e, it, h, src),
+        Ty.Ref(r) => {
+            match ck.ts.kind(r.to) {
+                Ty.LinearDyn(_) => return ldyn_view_convert(ck, bc, e, it, h, src),
+                Ty.Dyn(_) => {
+                    let built = match ck.ts.iface_of(it) {
+                        Some(i) => i.built and not i.has_error,
+                        None => false,
+                    }
+                    if built {
+                        let run = interfaces.satisfies(ck, r.to, it, None)?
+                        if run.len == 0 { return pending.make_view(ck, bc, e, it, h, src) }
+                    }
+                },
+                _ => return pending.make_view(ck, bc, e, it, h, src),
+            }
+        },
+        Ty.LinearDyn(_) => {
+            var t = List(u8).init(heap.page())
+            let short = short_text(ck, arg_span, &mut t)
+            let r = match short {
+                Ok(s) => owned_ldyn_error(
+                    ck,
+                    it,
+                    src,
+                    arg_span,
+                    if s { t.as_slice() } else { "ld" },
+                ),
+                Err(x) => Err(x),
+            }
+            t.deinit()
+            r?
+            return pending.err_expr(ck, bc, n.span)
+        },
+        _ => {},
+    }
+    pending.report_dyn_arg(ck, bc, e, it, h)?
+    pending.err_expr(ck, bc, n.span)
+}
+
+fn owned_ldyn_error(ck: &mut Checker, it: TypeId, src: TypeId, sp: Span, text: []u8) Abort!void {
+    say(ck, "`dyn ")?
+    say_ty(ck, it)?
+    say(ck, "(..)` takes a reference, found the `")?
+    say_ty(ck, src)?
+    say(ck, "` itself")?
+    let msg = take(ck)?
+    say(ck, "borrow it: `dyn ")?
+    say_ty(ck, it)?
+    say(ck, "(&mut ")?
+    say(ck, text)?
+    say(ck, ")` or `dyn ")?
+    say_ty(ck, it)?
+    say(ck, "(&")?
+    say(ck, text)?
+    say(ck, ")` makes a view of the value it owns (decisions D-238)")?
+    let help = take(ck)?
+    let label = ck.ds().text("an owned `linear dyn`, not a reference")?
+    state.error_full(ck, "T001", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.BodyChecker.check_linear_convert (8t in progress: use_value / require_satisfies / table_features_ok are TEMP shims)
+/// `linear dyn I(b)` (spec 3.5; D-235, D-236): moves the by-value
+/// `std.mem.Box(T)` `b`, `T` satisfying `I` (C005) and holding no
+/// reference (T001); C001 in comptime code.
+pub fn check_linear_convert(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    it: TypeId,
+) Abort!ExprId {
+    let n = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let dc = match n.kind {
+        Kind.DynConvert(d) => d,
+        _ => return Err(Abort.Internal),
+    }
+    if pending.in_comptime(ck, bc) {
+        pending.infer_unused_args(ck, bc, e)?
+        say(ck, "a `linear dyn ")?
+        say_ty(ck, it)?
+        say(ck, "` cannot be made at compile time")?
+        let msg = take(ck)?
+        let label = ck.ds().text("creates a linear value")?
+        let help = ck
+            .ds()
+            .text(
+                "compile-time values are never linear (spec 6.1): convert the box in run-time code (decisions D-236)",
+            )?
+        state.error_full(ck, "C001", msg, Some(n.span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return pending.err_expr(ck, bc, n.span)
+    }
+    let alloc = ldyn_alloc(ck, n.span)?
+    let h = pending.check_expr(ck, bc, dc.arg, None)?
+    let hty = pending.ty(ck, bc, h)
+    let al = alloc ?? return pending.err_expr(ck, bc, n.span)
+    if core.is_err(hty) { return pending.err_expr(ck, bc, n.span) }
+    let ldt = ck.ts().linear_dyn(it, Some(al))?
+    if core.is_never(hty) {
+        let never_t = ck.ds().text("never")?
+        return ck
+            .hir()
+            .add_expr(ldt, n.span, HExprKind.Coerce(hir.HCoerce {
+                expr: h,
+                kind: never_t,
+                checked: false
+            }))
+    }
+    let src = hty
+    let arg_span = ck.ast.span(dc.arg) ?? n.span
+    var t = List(u8).init(heap.page())
+    let short = short_text(ck, arg_span, &mut t)
+    let r = match short {
+        Ok(s) => linear_convert_in(
+            ck,
+            bc,
+            n.span,
+            arg_span,
+            it,
+            h,
+            src,
+            ldt,
+            if s { t.as_slice() } else { "x" },
+        ),
+        Err(x) => Err(x),
+    }
+    t.deinit()
+    r
+}
+
+fn linear_convert_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    span: Span,
+    arg_span: Span,
+    it: TypeId,
+    h: ExprId,
+    src: TypeId,
+    ldt: TypeId,
+    text: []u8,
+) Abort!ExprId {
+    match ck.ts.kind(src) {
+        Ty.LinearDyn(l) => {
+            if l.iface == it {
+                say(ck, "`")?
+                say(ck, text)?
+                say(ck, "` is already a `")?
+                say_ty(ck, src)?
+                say(ck, "`")?
+                let msg = take(ck)?
+                say(ck, "use the value directly; `linear dyn ")?
+                say_ty(ck, it)?
+                say(ck, "(..)` takes a `std.mem.Box(T)` by value (spec 3.5, decisions D-240)")?
+                let help = take(ck)?
+                let label = ck.ds().text("already erased")?
+                state.error_full(
+                    ck,
+                    "T001",
+                    msg,
+                    Some(arg_span),
+                    label,
+                    &NO_LABELS,
+                    &NO_NOTES,
+                    Some(help),
+                )?
+                return pending.err_expr(ck, bc, span)
+            }
+            say(ck, "a `")?
+            say_ty(ck, src)?
+            say(ck, "` cannot be converted to `linear dyn ")?
+            say_ty(ck, it)?
+            say(ck, "` in v1")?
+            let msg = take(ck)?
+            say(ck, "call the members of `")?
+            say_ty(ck, l.iface)?
+            say(ck, "` on it directly, or borrow a view of it: `dyn ")?
+            say_ty(ck, it)?
+            say(ck, "(&mut ")?
+            say(ck, text)?
+            say(ck, ")` (decisions D-238)")?
+            let help = take(ck)?
+            let label = ck.ds().text("a linear upcast")?
+            state.error_full(
+                ck,
+                "T015",
+                msg,
+                Some(arg_span),
+                label,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            return pending.err_expr(ck, bc, span)
+        },
+        _ => {},
+    }
+    let elem = match box_elem(ck, src) {
+        Some(x) => x,
+        None => {
+            let ref_box = match ck.ts.kind(src) {
+                Ty.Ref(r) => box_elem(ck, r.to).is_some(),
+                _ => false,
+            }
+            let is_dyn = match ck.ts.kind(src) {
+                Ty.Dyn(_) => true,
+                _ => false,
+            }
+            if ref_box {
+                say(ck, "a `linear dyn` owns its box: pass the box itself by value, `linear dyn ")?
+                say_ty(ck, it)?
+                say(ck, "(b)`, or make a view of the boxed value instead (decisions D-236)")?
+            } else if is_dyn {
+                say(
+                    ck,
+                    "a view only borrows its value, and a `linear dyn` must own one: box the value with `mem.Box(T).try_new(alloc, x)` and convert the box (decisions D-236)",
+                )?
+            } else {
+                say(ck, "box the value first: `let b = mem.Box(")?
+                say_ty(ck, src)?
+                say(ck, ").try_new(alloc, ")?
+                say(ck, text)?
+                say(ck, ")` (or `new` for a disposable type), then `linear dyn ")?
+                say_ty(ck, it)?
+                say(ck, "(b)` (spec 3.5, decisions D-236)")?
+            }
+            let help = take(ck)?
+            say(ck, "`linear dyn ")?
+            say_ty(ck, it)?
+            say(ck, "(..)` takes a `std.mem.Box(T)` by value, found `")?
+            say_ty(ck, src)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            let label = ck.ds().text("expected a `Box(T)`")?
+            state.error_full(
+                ck,
+                "T001",
+                msg,
+                Some(arg_span),
+                label,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            return pending.err_expr(ck, bc, span)
+        },
+    }
+    if hides_ref(ck, elem)? {
+        say(ck, "a `linear dyn` cannot hide a borrow: `")?
+        say_ty(ck, elem)?
+        say(ck, "` holds a reference")?
+        let msg = take(ck)?
+        say(ck, "`")?
+        say_ty(ck, elem)?
+        say(ck, "` holds a reference")?
+        let label = take(ck)?
+        say(ck, "erasing `")?
+        say_ty(ck, elem)?
+        say(ck, "` would hide its loans from the borrow checker; use a view, `dyn ")?
+        say_ty(ck, it)?
+        say(ck, "(&mut x)`, which keeps them visible (decisions D-236)")?
+        let help = take(ck)?
+        state.error_full(ck, "T001", msg, Some(arg_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return pending.err_expr(ck, bc, span)
+    }
+    let opaque = pending.is_opaque(ck, bc, elem)
+    let unconstrained = opaque and
+        types.constraint_of(&ck.ts, elem).is_none() and
+        not types.is_closed_param(&ck.ts, elem)
+    if not unconstrained {
+        var what = List(u8).init(heap.page())
+        let wr = what_boxed(ck, elem, &mut what)
+        let ok = match wr {
+            Ok(_) => interfaces.require_satisfies(ck, elem, it, arg_span, what.as_slice()),
+            Err(x) => Err(x),
+        }
+        what.deinit()
+        if not ok? { return pending.err_expr(ck, bc, span) }
+    }
+    var table: ?hir.VTableId = None
+    let is_struct = match ck.ts.kind(src) {
+        Ty.Struct(_) => true,
+        _ => false,
+    }
+    if not types.contains_param(&ck.ts, elem)? and not opaque and is_struct {
+        table = ldyn_table(ck, src, elem, it, span)?
+        match table {
+            Some(tb) => {
+                if not pending.table_features_ok(ck, bc, tb, it, elem, span)? {
+                    return pending.err_expr(ck, bc, span)
+                }
+            },
+            None => {},
+        }
+    }
+    let r = pending.use_value(ck, bc, h)?
+    let empty = EMPTY
+    oom(ck.ldyn_uses().push(state.SpanType2Text { span: span, ty: ldt, ty2: src, text: empty }))?
+    ck
+        .hir()
+        .add_expr(ldt, span, HExprKind.MakeView(hir.HMakeView {
+            ref_: r,
+            table: table,
+            view_kind: hir.ViewKind.LinearDyn
+        }))
+}
+
+fn what_boxed(ck: &mut Checker, elem: TypeId, out: &mut List(u8)) Abort!void {
+    diagnostics.add(out, "the boxed type (`")?
+    var t = List(u8).init(heap.page())
+    let r = types.write_type(&ck.ts, elem, &mut t)
+    let r2 = match r {
+        Ok(_) => diagnostics.add(out, t.as_slice()),
+        Err(x) => Err(x),
+    }
+    t.deinit()
+    r2?
+    diagnostics.add(out, "`)")
+}
+
+// port-partial: sema.BodyChecker.ldyn_view_convert (8t in progress: unique_reason / mutability_help / use_value are TEMP shims)
+/// `dyn J(&ld)` / `dyn J(&mut ld)` for a `linear dyn I` `ld` (phase 5c): a
+/// view of the boxed value through `ld`'s own table, upcast to `J` (`I` or
+/// an interface it embeds; C005 otherwise).  It borrows `ld`.
+pub fn ldyn_view_convert(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    it: TypeId,
+    h: ExprId,
+    src: TypeId,
+) Abort!ExprId {
+    let n = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let arg = match n.kind {
+        Kind.DynConvert(d) => d.arg,
+        _ => return Err(Abort.Internal),
+    }
+    let (ld, smut) = match ck.ts.kind(src) {
+        Ty.Ref(r) => (r.to, r.mut_),
+        _ => return Err(Abort.Internal),
+    }
+    let liface = match ck.ts.kind(ld) {
+        Ty.LinearDyn(l) => l.iface,
+        _ => return Err(Abort.Internal),
+    }
+    var path = List(u32).init(heap.page())
+    let r = view_convert_in(ck, bc, n.span, arg, it, h, src, ld, smut, liface, &mut path)
+    path.deinit()
+    r
+}
+
+fn view_convert_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    span: Span,
+    arg: ast.NodeId,
+    it: TypeId,
+    h: ExprId,
+    src: TypeId,
+    ld: TypeId,
+    smut: bool,
+    liface: TypeId,
+    path: &mut List(u32),
+) Abort!ExprId {
+    if not iface_build.embed_path(ck, liface, it, path)? {
+        say(ck, "`")?
+        say_ty(ck, liface)?
+        say(ck, "` does not embed `")?
+        say_ty(ck, it)?
+        say(ck, "`")?
+        let label = take(ck)?
+        say(ck, "`")?
+        say_ty(ck, liface)?
+        say(ck, "` does not embed `")?
+        say_ty(ck, it)?
+        say(ck, "`")?
+        let note = take(ck)?
+        say(ck, "`")?
+        say_ty(ck, ld)?
+        say(ck, "` cannot be viewed as `dyn ")?
+        say_ty(ck, it)?
+        say(ck, "`: `")?
+        say_ty(ck, liface)?
+        say(ck, "` does not embed `")?
+        say_ty(ck, it)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "a view of a `linear dyn ")?
+        say_ty(ck, liface)?
+        say(ck, "` goes through its own table: name `")?
+        say_ty(ck, liface)?
+        say(ck, "` or an interface it embeds (spec 3.5 \"Upcasts\", decisions D-238)")?
+        let help = take(ck)?
+        let notes: [1]Text = [note]
+        state.error_full(ck, "C005", msg, Some(span), label, &NO_LABELS, &notes, Some(help))?
+        return pending.err_expr(ck, bc, span)
+    }
+    var cur = liface
+    for k in path.iter() {
+        _ = view_layout(ck, cur)?
+        cur = match ck.ts.iface_of(cur) {
+            Some(i) => *(i.embeds.get(*k as usize) ?? return Err(Abort.Internal)),
+            None => return Err(Abort.Internal),
+        }
+    }
+    _ = view_layout(ck, cur)?
+    var r = h
+    if pending.is_place(ck, bc, h) and smut {
+        match pending.unique_reason(ck, bc, h)? {
+            Some(reason) => {
+                say(ck, "cannot reborrow `")?
+                pending.path_str(ck, bc, h)?
+                say(ck, "` for this view")?
+                let msg = take(ck)?
+                let help = pending.mutability_help(ck, bc, h)?
+                let hspan = pending.hspan(ck, bc, h)
+                state.error_full(
+                    ck,
+                    "T006",
+                    msg,
+                    Some(hspan),
+                    reason,
+                    &NO_LABELS,
+                    &NO_NOTES,
+                    Some(help),
+                )?
+            },
+            None => {},
+        }
+    } else {
+        r = pending.use_value(ck, bc, h)?
+    }
+    let own = ck.ts().dyn_type(liface, smut)?
+    let view = ck
+        .hir()
+        .add_expr(own, span, HExprKind.MakeView(hir.HMakeView {
+            ref_: r,
+            table: None,
+            view_kind: hir.ViewKind.LinearDynView
+        }))?
+    let vt = ck.ts().dyn_type(it, smut)?
+    var bt = List(u8).init(heap.page())
+    let br = view_borrow_text(ck, arg, smut, &mut bt)
+    let tt = match br {
+        Ok(_) => ck.ds().text(bt.as_slice()),
+        Err(x) => Err(x),
+    }
+    bt.deinit()
+    oom(ck.view_uses().push(state.SpanType2Text { span: span, ty: vt, ty2: ids.NONE, text: tt? }))?
+    if path.len() == 0 { return Ok(view) }
+    let pr = ck.hir().run(path.as_slice())?
+    ck.hir().add_expr(vt, span, HExprKind.Upcast(hir.HUpcast { view: view, path: pr }))
+}
