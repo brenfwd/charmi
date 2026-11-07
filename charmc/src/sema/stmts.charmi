@@ -1,0 +1,1037 @@
+// sema/stmts: statements, `let` / `var`, `defer` / `errdefer`, divergence
+// (slice 8l; charmi0 sema.py `always_diverges`, `block_stmt`,
+// `check_stmt` .. `check_var`, `check_defer` .. `report_dropped_mentions`,
+// `test_tail` / `test_value`; spec 4.6, 5.1, D-024, D-027, D-063, D-068,
+// D-077, D-081, D-082, D-120, D-133, D-145, D-182, D-211, D-290).
+
+import ast
+import ast.Kind
+import ast.Op
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import ids.TypeId
+import sema.stub8l
+import sema.stub8l.Body
+import sema.stub8l.HId
+import sema.stub8l.HKind
+import sema.stub8l.HStmtId
+import sema.stub8l.TypeRef
+import sema.vectors
+import std.collections.List
+
+const MAX_DEPTH: u32 = 512
+
+fn push_stmt(out: &mut List(HStmtId), st: HStmtId) Abort!void {
+    match out.push(st) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn push_h(out: &mut List(HId), h: HId) Abort!void {
+    match out.push(h) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.always_diverges (8l: against TEMP(8l) stubs)
+/// True if evaluating `h` never completes: it has type `never`, or an
+/// operand that is always evaluated diverges (`f(return 1)`, `(1, break)`,
+/// `x +% return`; decisions D-063).  Short-circuit right operands and `if`
+/// branches are not always evaluated.  (An explicit work list: the HIR
+/// nests deeper than the parser's limit.)
+pub fn always_diverges(bc: &mut Body, h: HId) Abort!bool {
+    var work = List(HId).init(bc.alloc())
+    let r = diverges_walk(bc, h, &mut work)
+    work.deinit()
+    r
+}
+
+fn diverges_walk(bc: &mut Body, h: HId, work: &mut List(HId)) Abort!bool {
+    push_h(work, h)?
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        if bc.diverges(cur) { return Ok(true) }
+        // `subs` in hir.py's order; pushed reversed so they pop in order.
+        // Only membership matters for the answer.
+        if hk(bc, cur, HKind.Block) {
+            let n = bc.block_stmt_count(cur)
+            var i: u32 = 0
+            while i < n {
+                let st = bc.block_stmt_at(cur, i)
+                if stmt_always_diverges(bc, st)? { return Ok(true) }
+                i += 1
+            }
+        }
+        let k = bc.diverge_sub_count(cur)
+        var j: u32 = 0
+        while j < k {
+            push_h(work, bc.diverge_sub(cur, j))?
+            j += 1
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: sema.stmt_always_diverges (8l: against TEMP(8l) stubs)
+pub fn stmt_always_diverges(bc: &mut Body, s: HStmtId) Abort!bool {
+    match bc.stmt_diverge_parts(s) {
+        Some((a, b)) => {
+            if always_diverges(bc, a)? { return Ok(true) }
+            match b {
+                Some(p) => always_diverges(bc, p),
+                None => Ok(false),
+            }
+        },
+        None => Ok(false),
+    }
+}
+
+// port-partial: sema.by_value_structs (8l: against TEMP(8l) stubs)
+/// Struct and enum types stored inline in a value of `ty` (not behind a
+/// pointer).  An array's element type counts even for `[0]T`: its layout
+/// (the alignment) needs `T`'s, so `[0]N` inside `N` is a self-containment
+/// too (T019, decisions D-153).
+@recursive(max_depth = 512)
+pub fn by_value_structs(bc: &Body, ty: TypeId, out: &mut List(TypeId)) Abort!void {
+    match bc.type_ref(ty) {
+        TypeRef.Nominal => {
+            match out.push(ty) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        },
+        TypeRef.Tuple(n) => {
+            var i: u32 = 0
+            while i < n {
+                by_value_structs(bc, bc.tuple_elem(ty, i), out)?
+                i += 1
+            }
+        },
+        TypeRef.Array(e) => by_value_structs(bc, e, out)?,
+        TypeRef.Other => {},
+    }
+    Ok({})
+}
+
+// port-partial: sema.Member (8l: against TEMP(8l) stubs)
+/// A by-value part of a nominal type for the recursion check (T019): a
+/// struct field or an enum variant payload.
+pub const Member = struct {
+    pub name: Text,
+    pub ty: TypeId,
+    pub span: ?Span,
+}
+
+// port-partial: sema.Member.__init__ (8l: against TEMP(8l) stubs)
+pub fn member(name: Text, ty: TypeId, span: ?Span) Member {
+    Member { name: name, ty: ty, span: span }
+}
+
+// port-partial: sema.nominal_members (8l: against TEMP(8l) stubs)
+pub fn nominal_members(bc: &Body, t: TypeId, out: &mut List(Member)) Abort!void {
+    let n = bc.member_count(t)
+    var i: u32 = 0
+    while i < n {
+        match bc.member_at(t, i) {
+            Some((name, ty, sp)) => {
+                match out.push(member(name, ty, sp)) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            },
+            None => {},  // an enum variant without a payload
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.is_nominal (8l: against TEMP(8l) stubs)
+pub fn is_nominal(bc: &Body, t: ?TypeId) bool {
+    match t {
+        Some(x) => match bc.type_ref(x) {
+            TypeRef.Nominal => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// port-partial: sema.is_user_nominal (8l: against TEMP(8l) stubs)
+/// A struct (not a closure's type) or an enum (not the built-in `?T` /
+/// `E!T`): the only types that can be view types (`types.is_view`).
+pub fn is_user_nominal(bc: &Body, t: TypeId) bool {
+    if bc.is_struct(t) { return not bc.is_closure(t) }
+    bc.is_enum(t) and not bc.is_builtin_enum(t)
+}
+
+// port-partial: sema.BodyChecker.block_stmt (8l: against TEMP(8l) stubs)
+/// Check one statement of a block, appending its HIR; a macro call in
+/// statement position is expanded into block contents spliced in place,
+/// without a new scope (decisions D-182).  True if it diverges.
+@recursive(max_depth = 512)
+pub fn block_stmt(bc: &mut Body, s: ast.NodeId, stmts: &mut List(HStmtId)) Abort!bool {
+    match bc.node_kind(s) {
+        Some(Kind.ExprStmt(es)) => {
+            match bc.macro_call(es.expr) {
+                Some(call) => {
+                    let node = bc.expand_here(call, "Stmts")?
+                    let blk = match bc.node_kind(node) {
+                        Some(Kind.Block(b)) => b,
+                        _ => {
+                            bc.scope_macro_failed()  // what it would declare is missing (D-208)
+                            return Ok(false)
+                        },
+                    }
+                    var div = false
+                    var i: u32 = 0
+                    while i < blk.stmts.len {
+                        if bc.ct_stopped { break }
+                        let sn = bc.range_at(blk.stmts, i)
+                        if block_stmt(bc, sn, stmts)? { div = true }
+                        i += 1
+                    }
+                    match blk.tail {
+                        Some(t) => {
+                            if not bc.ct_stopped {
+                                let es2 = bc.mk_ast_expr_stmt(t)?
+                                if block_stmt(bc, es2, stmts)? { div = true }
+                            }
+                        },
+                        None => {},
+                    }
+                    return Ok(div)
+                },
+                None => {},
+            }
+        },
+        _ => {},
+    }
+    var hs = List(HStmtId).init(bc.alloc())
+    let r = block_stmt_rest(bc, s, stmts, &mut hs)
+    hs.deinit()
+    r
+}
+
+fn block_stmt_rest(
+    bc: &mut Body,
+    s: ast.NodeId,
+    stmts: &mut List(HStmtId),
+    hs: &mut List(HStmtId),
+) Abort!bool {
+    var div = false
+    check_stmt(bc, s, hs)?
+    var i: usize = 0
+    while i < hs.len() {
+        let h = *(hs.get(i) ?? break)
+        push_stmt(stmts, h)?
+        if stmt_diverges(bc, h)? { div = true }
+        i += 1
+    }
+    Ok(div)
+}
+
+// port-partial: sema.BodyChecker.is_blocklike (8l: against TEMP(8l) stubs)
+pub fn is_blocklike(bc: &Body, e: ast.NodeId) bool {
+    match bc.node_kind(bc.unparen(e)) {
+        Some(Kind.Block(_)) => true,
+        Some(Kind.If(_)) => true,
+        Some(Kind.Loop(_)) => true,
+        Some(Kind.While(_)) => true,
+        Some(Kind.For(_)) => true,
+        Some(Kind.Match(_)) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.BodyChecker.test_tail (8l: against TEMP(8l) stubs)
+/// The value of a test's body (`check_block`'s `test_result`; phase 5a,
+/// decisions D-211): `Ok({})` after a missing tail, else `test_value` of
+/// the tail.  Returns (value or None, type).
+pub fn test_tail(
+    bc: &mut Body,
+    tail_node: ?ast.NodeId,
+    result: TypeId,
+    div: bool,
+    b: ast.NodeId,
+) Abort!(?HId, TypeId) {
+    match tail_node {
+        Some(t) => {
+            let h = test_value(bc, t, result)?
+            if bc.is_never(bc.ty(h)) { return Ok((Some(h), bc.never_t())) }
+            return Ok((Some(h), result))
+        },
+        None => {},
+    }
+    if div { return Ok((None, bc.never_t())) }
+    let end = bc.block_end_span(b)
+    let v = bc.mk_void_lit(end)?
+    let ok = bc.mk_ok(result, end, v)?
+    Ok((Some(ok), result))
+}
+
+// port-partial: sema.BodyChecker.test_value (8l: against TEMP(8l) stubs)
+/// A test's tail, or a branch of a tail `if` / `match` / block, as a value
+/// of the test's result (phase 5a, decisions D-211, D-219).
+pub fn test_value(bc: &mut Body, node: ast.NodeId, result: TypeId) Abort!HId {
+    let inner = bc.unparen(node)
+    match bc.node_kind(inner) {
+        Some(Kind.Block(b)) => {
+            if not (b.is_comptime and not bc.in_comptime()) {
+                return bc.check_block(inner, None, None, Some(result))
+            }
+        },
+        Some(Kind.If(i)) => {
+            if i.else_.is_some() and not (i.is_comptime and not bc.plain_select(i.cond)) {
+                return bc.check_if(inner, None, None, Some(result))
+            }
+        },
+        Some(Kind.Match(_)) => return bc.check_match(inner, None, None, Some(result)),
+        _ => {},
+    }
+    var hint: ?TypeId = Some(result)
+    if is_blocklike(bc, node) {
+        hint = None  // a loop, an `if` without `else`: a statement
+    }
+    var h = bc.check_expr(node, hint)?
+    h = bc.use_value_as(h, hint)?
+    let hty = bc.ty(h)
+    if bc.is_never(hty) or bc.is_err(hty) { return Ok(h) }
+    let sp = bc.hspan(h)
+    if not bc.is_void(hty) {
+        if bc.coerces_to(h, result) { return bc.coerce(h, result) }
+        let mk = bc.m()
+        bc.s("mismatched types: a test ends with `Ok({})`, an `E!void` value or nothing, found `")?
+        bc.t(hty)?
+        bc.s("`")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("not the test's result")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("add `?` to propagate an error (`testing.expect_eq(u32, 1, x)?`), end the test with ")?
+        bc.s("`Ok({})`, or make this value a statement (decisions D-211)")?
+        let help = bc.end(mk3)
+        bc.error("T001", msg, sp, label, help)?
+        return Ok(h)
+    }
+    let v = bc.mk_void_lit(sp)?
+    let ok = bc.mk_ok(result, sp, v)?
+    let st = bc.mk_expr_stmt(sp, h)?
+    bc.mk_block1(result, sp, st, ok)
+}
+
+// port-partial: sema.BodyChecker.stmt_diverges (8l: against TEMP(8l) stubs)
+pub fn stmt_diverges(bc: &mut Body, s: HStmtId) Abort!bool { stmt_always_diverges(bc, s) }
+
+// port-partial: sema.BodyChecker.check_defer (8l: against TEMP(8l) stubs)
+/// `defer { ... }`: a void block checked where it is written; it may not
+/// jump out of itself (T024) nor mention a linear value (L010, spec 4.6).
+pub fn check_defer(bc: &mut Body, s: ast.NodeId, d: ast.Defer) Abort!HStmtId {
+    let s_span = bc.span_of(s)
+    let saved_base = bc.defer_loop_base
+    let kw = stub8l.kw_span(s_span, 5)
+    bc.defer_depth = bc.defer_depth +% 1
+    bc.defer_loop_base = bc.loops_len()
+    bc.push_defer_kw(kw)?
+    let body = bc.check_block(d.body, Some(bc.void_t()), None, None)?
+    bc.pop_defer_kw()
+    bc.defer_depth = bc.defer_depth -% 1
+    bc.defer_loop_base = saved_base
+    var seen = stub8l.SpanSet.init(bc.alloc())
+    let dd = bc.defer_depth +% 1
+    let r = report_linear_mentions(bc, body, kw, &mut seen, dd)
+    seen.deinit()
+    match r {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.StackExhausted),
+    }
+    // The enclosing block now has a pending defer: a jump out of it inside
+    // a `defer` body is T025 (decisions D-082).
+    bc.set_last_block_defer(kw)
+    bc.mk_defer(s_span, body)
+}
+
+// port-partial: sema.BodyChecker.check_errdefer (8l: against TEMP(8l) stubs)
+/// `errdefer <call>`: a call checked where it is written, run only at the
+/// error exits of the enclosing block after it (lowering).  T038 for an
+/// operand that is not a call, a jump out of it, an `errdefer` in a
+/// `defer` body or in another `errdefer`, and one in a function that has
+/// no error exit (it returns neither `E!T` nor `?T`).
+pub fn check_errdefer(
+    bc: &mut Body,
+    s: ast.NodeId,
+    d: ast.ErrDefer,
+    out: &mut List(HStmtId),
+) Abort!void {
+    let s_span = bc.span_of(s)
+    let kw = stub8l.kw_span(s_span, 8)
+    let inner = bc.unparen(d.call)
+    if bc.defer_depth > 0 or bc.errdefer_kw.is_some() {
+        let mk = bc.m()
+        bc.s("`errdefer` inside ")?
+        bc.s(if bc.defer_depth == 0 { "another `errdefer`" } else { "a `defer` block" })?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("not allowed here")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("a deferred block or call runs while its scope is being left and has no error exit ")?
+        bc.s("of its own; write the cleanup call directly (decisions D-290)")?
+        let help = bc.end(mk3)
+        bc.error("T038", msg, kw, label, help)?
+        bc.expr_infer(d.call)?
+        return Ok({})
+    }
+    if bc.ct_floor.is_some() or not bc.has_hfn() {
+        let mk = bc.m()
+        bc.s("`errdefer` in a `comptime` block")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("no error exit here")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("a `comptime` block cannot return an error (decisions D-137), so an `errdefer` ")?
+        bc.s("in it would never run (decisions D-290)")?
+        let help = bc.end(mk3)
+        bc.error("T038", msg, kw, label, help)?
+        bc.expr_infer(d.call)?
+        return Ok({})
+    }
+    let ret = bc.hfn_ret()
+    if not bc.is_err(ret) and not bc.is_result(ret) and not bc.is_option(ret) {
+        let mk = bc.m()
+        bc.s("`errdefer` in a function that returns `")?
+        bc.t(ret)?
+        bc.s("`")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("no error exit here")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("an `errdefer` runs only when ")?
+        if bc.hfn_is_closure() {
+            bc.s("this closure")?
+        } else {
+            bc.s("`")?
+            bc.hfn_name()?
+            bc.s("`")?
+        }
+        bc.s(" returns an error (`E!T`) or `None` (`?T`); ")?
+        bc.s("use `defer` for cleanup on every path, or consume the value explicitly ")?
+        bc.s("(decisions D-290)")?
+        let help = bc.end(mk3)
+        bc.error("T038", msg, kw, label, help)?
+        bc.expr_infer(d.call)?
+        return Ok({})
+    }
+    var is_try = false
+    var is_call = false
+    var is_block = false
+    match bc.node_kind(inner) {
+        Some(Kind.Try(_)) => { is_try = true },
+        Some(Kind.Unary(u)) => {
+            match u.op {
+                Op.TryOp => { is_try = true },
+                _ => {},
+            }
+        },
+        Some(Kind.Call(_)) => { is_call = true },
+        Some(Kind.Block(_)) => { is_block = true },
+        _ => {},
+    }
+    if not is_call and not is_try {
+        let mk = bc.m()
+        bc.s("`errdefer` takes one call, not ")?
+        bc.s(if is_block { "a block" } else { "an expression" })?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("not a call")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("write `errdefer f(x)` or `errdefer x.close()`; unlike `defer`, an `errdefer` ")?
+        bc.s("takes no block (decisions D-290)")?
+        let help = bc.end(mk3)
+        bc.error("T038", msg, bc.span_of(d.call), label, help)?
+        bc.expr_infer(d.call)?
+        return Ok({})
+    }
+    let saved_base = bc.errdefer_loop_base
+    bc.errdefer_kw = Some(kw)
+    bc.errdefer_loop_base = bc.loops_len()
+    var h = bc.check_expr(d.call, None)?
+    h = bc.use_value(h)?
+    h = bc.materialize(h, None)?
+    bc.errdefer_kw = None
+    bc.errdefer_loop_base = saved_base
+    let hty = bc.ty(h)
+    if bc.is_err(hty) or is_try {
+        return Ok({})  // `errdefer f()?` was reported by the `?` (T038)
+    }
+    if bc.is_linear(hty) {
+        let mk = bc.m()
+        bc.s("the linear result of type `")?
+        bc.t(hty)?
+        bc.s("` of this `errdefer` call is discarded")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("value discarded here")?
+        let label = bc.end(mk2)
+        let mk4 = bc.m()
+        bc.s("in this `errdefer`")?
+        let sec = bc.end(mk4)
+        let mk3 = bc.m()
+        bc.s("an `errdefer` discards its call's result; call a cleanup function that consumes ")?
+        bc.s("everything it is given (decisions D-290)")?
+        let help = bc.end(mk3)
+        bc.error2("L006", msg, bc.span_of(d.call), label, kw, sec, help)?
+    }
+    let st = bc.mk_errdefer(s_span, h, kw)?
+    push_stmt(out, st)
+}
+
+// port-partial: sema.BodyChecker.report_linear_mentions (8l: against TEMP(8l) stubs)
+/// L010 at every outermost expression of a linear type in a `defer` body
+/// (decisions D-082, D-133, D-134); each span reported once (`seen`).
+@recursive(max_depth = 512)
+pub fn report_linear_mentions(
+    bc: &mut Body,
+    h: HId,
+    defer_kw: Span,
+    seen: &mut stub8l.SpanSet,
+    depth: u32,
+) Abort!void {
+    let hty = bc.ty(h)
+    if bc.is_err(hty) { return Ok({}) }
+    if bc.is_linear(hty) {
+        if hk(bc, h, HKind.LocalRef) and bc.local_is_topic(h) and bc.topic_depth_of(h) >= depth {
+            return Ok({})  // a pipeline in the body: its linear left operand was reported (D-133)
+        }
+        if bc.through_reference(h) {
+            report_mentions_in_place(bc, h, defer_kw, seen, depth)?
+            return Ok({})
+        }
+        let sp = bc.hspan_opt(h)
+        let key: (i64, i64) = match sp {
+            Some(x) => (x.start as i64, x.end as i64),
+            None => (-1, -1),
+        }
+        if seen.contains(key) { return Ok({}) }
+        seen.add(key)?
+        report_linear_mention(bc, h, defer_kw)?
+        return Ok({})
+    }
+    if hk(bc, h, HKind.Block) {
+        let n = bc.block_stmt_count(h)
+        var i: u32 = 0
+        while i < n {
+            let st = bc.block_stmt_at(h, i)
+            if not bc.stmt_is_defer(st) {
+                let k = bc.stmt_child_count(st)
+                var j: u32 = 0
+                while j < k {
+                    let c = bc.stmt_child(st, j)
+                    report_linear_mentions(bc, c, defer_kw, seen, depth)?
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        match bc.block_tail(h) {
+            Some(t) => report_linear_mentions(bc, t, defer_kw, seen, depth)?,
+            None => {},
+        }
+        return Ok({})
+    }
+    let k = bc.expr_child_count(h)
+    var j: u32 = 0
+    while j < k {
+        let c = bc.expr_child(h, j)
+        report_linear_mentions(bc, c, defer_kw, seen, depth)?
+        j += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.report_mentions_in_place (8l: against TEMP(8l) stubs)
+/// The parts of a place behind a reference that are evaluated as values:
+/// the reference expression itself and any index.
+@recursive(max_depth = 512)
+pub fn report_mentions_in_place(
+    bc: &mut Body,
+    h: HId,
+    defer_kw: Span,
+    seen: &mut stub8l.SpanSet,
+    depth: u32,
+) Abort!void {
+    var cur = h
+    loop {
+        match bc.place_step(cur) {
+            stub8l.PlaceStep.Deref(base) => {
+                report_linear_mentions(bc, base, defer_kw, seen, depth)?
+                return Ok({})
+            },
+            stub8l.PlaceStep.Index(base, index) => {
+                report_linear_mentions(bc, index, defer_kw, seen, depth)?
+                cur = base
+            },
+            stub8l.PlaceStep.Field(base) => { cur = base },
+            stub8l.PlaceStep.Other => {
+                report_linear_mentions(bc, cur, defer_kw, seen, depth)?
+                return Ok({})
+            },
+        }
+    }
+}
+
+// port-partial: sema.BodyChecker.report_linear_mention (8l: against TEMP(8l) stubs)
+pub fn report_linear_mention(bc: &mut Body, h: HId, defer_kw: Span) Abort!void {
+    let mk = bc.m()
+    bc.s("`defer` block mentions ")?
+    if hk(bc, h, HKind.LocalRef) {
+        bc.s("the linear value `")?
+        bc.local_name(h)?
+        bc.s("`")?
+    } else if bc.is_place(h) and not bc.place_root_value(h) {
+        bc.s("the linear value `")?
+        bc.path_str(h)?  // `h.inner`, `(*p).t`
+        bc.s("`")?
+    } else {
+        bc.s("a linear value of type `")?
+        bc.t(bc.ty(h))?
+        bc.s("`")?
+    }
+    let msg = bc.end(mk)
+    let mk2 = bc.m()
+    bc.s("linear value used in a deferred block")?
+    let label = bc.end(mk2)
+    let mk4 = bc.m()
+    bc.s("in this `defer`")?
+    let sec = bc.end(mk4)
+    let mk3 = bc.m()
+    bc.s("a `defer` block may only mention free values (spec 4.6); consume linear values ")?
+    bc.s("explicitly on every path instead (decisions D-081)")?
+    let help = bc.end(mk3)
+    bc.error2("L010", msg, bc.hspan(h), label, defer_kw, sec, help)
+}
+
+// port-partial: sema.BodyChecker.report_dropped_mentions (8l: against TEMP(8l) stubs)
+/// L010 for an expression a constant fold drops from the HIR inside a
+/// `defer` body (`ts.len` of a linear array names `ts`, D-082).
+pub fn report_dropped_mentions(bc: &mut Body, h: HId) Abort!void {
+    if bc.defer_depth > 0 {
+        match bc.last_defer_kw() {
+            Some(kw) => {
+                var seen = stub8l.SpanSet.init(bc.alloc())
+                let dd = bc.defer_depth
+                let r = report_linear_mentions(bc, h, kw, &mut seen, dd)
+                seen.deinit()
+                match r {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.StackExhausted),
+                }
+            },
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.check_stmt (8l: against TEMP(8l) stubs)
+@recursive(max_depth = 512)
+pub fn check_stmt(bc: &mut Body, s: ast.NodeId, out: &mut List(HStmtId)) Abort!void {
+    let s_span = bc.span_of(s)
+    match bc.node_kind(s) {
+        Some(Kind.Let(l)) => {
+            let st = check_let(bc, s, l)?
+            return push_stmt(out, st)
+        },
+        Some(Kind.Var(v)) => {
+            let st = check_var(bc, s, v)?
+            return push_stmt(out, st)
+        },
+        Some(Kind.Assign(_)) => return vectors.check_assign(bc, s, out),
+        Some(Kind.ExprStmt(es)) => {
+            var h: HId = 0
+            if is_blocklike(bc, es.expr) {
+                h = bc.check_expr(es.expr, Some(bc.void_t()))?
+            } else {
+                h = bc.check_expr(es.expr, None)?
+            }
+            h = bc.use_value(h)?
+            h = bc.materialize(h, None)?
+            bc.warn_unused_result(h)?
+            let st = bc.mk_expr_stmt(s_span, h)?
+            return push_stmt(out, st)
+        },
+        Some(Kind.ConstStmt(cs)) => {
+            let decl = bc.const_decl(cs.decl) ?? return Err(Abort.Internal)
+            let value = decl.value ?? return Ok({})  // parser recovery only
+            let init = bc.unparen(value)
+            let is_type_ctor = match bc.node_kind(init) {
+                Some(Kind.StructType(_)) => true,
+                Some(Kind.EnumType(_)) => true,
+                Some(Kind.InterfaceType(_)) => true,
+                _ => false,
+            }
+            if is_type_ctor and bc.in_comptime() {
+                // In comptime code (a type constructor's body) a local
+                // `const X = struct { .. }` is an immutable comptime local
+                // like `let X = struct { .. }`: a new type each evaluation
+                // (decisions D-145, D-146, D-153).
+                if not bc.check_item_name(decl.name, decl.name_span)? { return Ok({}) }
+                let let_ = bc.mk_ast_let(
+                    s_span,
+                    decl.name_span,
+                    decl.name,
+                    decl.hygiene,
+                    decl.ty,
+                    value,
+                )?
+                match bc.node_kind(let_) {
+                    Some(Kind.Let(l)) => {
+                        let st = check_let(bc, let_, l)?
+                        return push_stmt(out, st)
+                    },
+                    _ => return Err(Abort.Internal),
+                }
+            }
+            check_local_const(bc, cs.decl, decl)?
+            return Ok({})
+        },
+        Some(Kind.Defer(d)) => {
+            let st = check_defer(bc, s, d)?
+            return push_stmt(out, st)
+        },
+        Some(Kind.ErrDefer(d)) => return check_errdefer(bc, s, d, out),
+        _ => {},
+    }
+    let mk = bc.m()
+    bc.s("`")?
+    bc.node_class_name(s)?
+    bc.s("` statements are not supported yet")?
+    let msg = bc.end(mk)
+    bc.error("T015", msg, s_span, EMPTY, EMPTY)?
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.check_local_const (8l: against TEMP(8l) stubs)
+pub fn check_local_const(bc: &mut Body, d: ast.NodeId, decl: ast.ConstDecl) Abort!void {
+    if not bc.check_item_name(decl.name, decl.name_span)? { return Ok({}) }
+    // hygienic like a binding (D-185)
+    let value = decl.value ?? return Err(Abort.Internal)
+    let init = bc.unparen(value)
+    var what: []u8 = ""
+    match bc.node_kind(init) {
+        Some(Kind.StructType(_)) => { what = "struct" },
+        Some(Kind.EnumType(_)) => { what = "enum" },
+        Some(Kind.InterfaceType(_)) => { what = "interface" },
+        _ => {},
+    }
+    if what.len > 0 {
+        let mk = bc.m()
+        bc.s(what)?
+        bc.s(" types in run-time code must be declared at module level (or in a struct body)")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("in run-time code")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("declare it with a module-level `const`, or make it in comptime code: a type ")?
+        bc.s("constructor's body (`fn F(comptime T: type) type { const X = ")?
+        bc.s(what)?
+        bc.s(" { .. } .. }`) or a `comptime` block (decisions D-145, D-153)")?
+        let help = bc.end(mk3)
+        bc.error("T015", msg, bc.span_of(init), label, help)?
+        bc.define_const_error(decl.name, decl.hygiene)?
+        return Ok({})
+    }
+    if bc.is_type_like(init) {
+        let t = bc.eval_type_inner(init)?  // an interface too (phase 4g)
+        if bc.is_err(t) {
+            bc.define_const_error(decl.name, decl.hygiene)?
+        } else {
+            bc.define_const_type(decl.name, decl.hygiene, t)?
+        }
+        return Ok({})
+    }
+    bc.define_const_value(d, decl.name, decl.hygiene)
+}
+
+// port-partial: sema.BodyChecker.let_init (8l: against TEMP(8l) stubs)
+pub fn let_init(bc: &mut Body, value: ast.NodeId, ann: ?TypeId, hint: ?TypeId) Abort!HId {
+    match ann {
+        Some(a) => return bc.expr_to(value, a),
+        None => {},
+    }
+    var init = bc.check_expr(value, hint)?
+    init = bc.use_value_as(init, hint)?
+    match hint {
+        Some(t) => return bc.coerce(init, t),
+        None => {},
+    }
+    init = bc.materialize(init, None)?
+    if bc.is_never(bc.ty(init)) {
+        // decisions D-027: a diverging initializer binds a void local.
+        init = bc.mk_coerce(bc.void_t(), bc.hspan(init), init, "never")?
+    }
+    Ok(init)
+}
+
+// port-partial: sema.BodyChecker.check_let (8l: against TEMP(8l) stubs)
+pub fn check_let(bc: &mut Body, s: ast.NodeId, l: ast.Let) Abort!HStmtId {
+    let s_span = bc.span_of(s)
+    let p_span = bc.span_of(l.pattern)
+    if bc.has_or_pattern(l.pattern) {
+        let mk = bc.m()
+        bc.s("`|` patterns in `let` are not supported yet")?
+        let msg = bc.end(mk)
+        let mk2 = bc.m()
+        bc.s("not supported yet")?
+        let label = bc.end(mk2)
+        let mk3 = bc.m()
+        bc.s("use `match` (decisions D-068)")?
+        let help = bc.end(mk3)
+        bc.error("T015", msg, p_span, label, help)?
+        bc.expr_infer(l.value)?
+        bc.bind_error_names(l.pattern)?
+        let e = bc.err_expr(bc.span_of(l.value))?
+        return bc.mk_let_wild_err(s_span, p_span, e)
+    }
+    var ann: ?TypeId = None
+    match l.ty {
+        Some(t) => {
+            let et = bc.eval_type(t)?
+            ann = Some(bc.runtime_type(et, bc.span_of(t), "a `let` binding")?)
+        },
+        None => {},
+    }
+    var hint: ?TypeId = None
+    match bc.node_kind(l.pattern) {
+        Some(Kind.StructPat(sp)) => {
+            if ann.is_none() {
+                let pt = bc.eval_type(sp.path)?
+                if bc.is_struct(pt) {
+                    hint = Some(pt)
+                } else {
+                    if not bc.is_err(pt) {
+                        let mk = bc.m()
+                        bc.s("`")?
+                        bc.t(pt)?
+                        bc.s("` is not a struct type")?
+                        let msg = bc.end(mk)
+                        let mk2 = bc.m()
+                        bc.s("not a struct")?
+                        let label = bc.end(mk2)
+                        bc.error("T009", msg, bc.span_of(sp.path), label, EMPTY)?
+                    }
+                    let init = bc.expr_infer_h(l.value)?
+                    bc.bind_error_names(l.pattern)?
+                    return bc.mk_let_wild_err(s_span, p_span, init)
+                }
+            }
+        },
+        _ => {},
+    }
+    let shaped = match bc.node_kind(l.pattern) {
+        Some(Kind.TuplePat(_)) => true,
+        Some(Kind.EnumPat(_)) => true,
+        _ => bc.is_variant_name_pat(l.pattern),
+    }
+    var init: HId = 0
+    if ann.is_none() and hint.is_none() and shaped {
+        init = bc.check_expr(l.value, None)?
+        init = bc.use_value(init)?
+        if bc.is_never(bc.ty(init)) {
+            // `let (a, b) = return 1`: `never` coerces to a tuple of the
+            // pattern's shape whose bindings are `never` (spec 3, D-063);
+            // `let E.V(x) = return 1` to the enum (D-077).
+            let pty = never_pattern_type(bc, l.pattern)?
+            let pat = bc.check_pattern(l.pattern, pty)?
+            check_irrefutable(bc, l.pattern, pat, pty, "`let`")?
+            let c = bc.mk_coerce(pty, bc.hspan(init), init, "never")?
+            return bc.mk_let(s_span, pat, c)
+        }
+        init = bc.materialize(init, None)?
+    } else {
+        init = let_init(bc, l.value, ann, hint)?
+    }
+    var ty = bc.ty(init)
+    match ann {
+        Some(a) => { ty = a },
+        None => { ty = bc.runtime_type(ty, bc.span_of(l.value), "a `let` binding")? },
+    }
+    let pat = bc.check_pattern(l.pattern, ty)?
+    check_irrefutable(bc, l.pattern, pat, ty, "`let`")?
+    bc.note_type_expr_local(pat, init)  // a constructor may return it (D-146)
+    bc.mk_let(s_span, pat, init)
+}
+
+// port-partial: sema.BodyChecker.sets_checkable (8l: against TEMP(8l) stubs)
+/// The inferred error sets in `ty` are known, so patterns over it can be
+/// checked (D-124): False after T031 for one still being inferred, and --
+/// silently -- for one whose function had errors.
+pub fn sets_checkable(bc: &mut Body, ty: TypeId, span: Span) Abort!bool {
+    var sets = List(TypeId).init(bc.alloc())
+    let r = sets_checkable_in(bc, ty, span, &mut sets)
+    sets.deinit()
+    r
+}
+
+fn sets_checkable_in(bc: &mut Body, ty: TypeId, span: Span, sets: &mut List(TypeId)) Abort!bool {
+    bc.collect_error_sets(ty, sets)?
+    var ok = true
+    var i: usize = 0
+    while i < sets.len() {
+        let s = *(sets.get(i) ?? break)
+        if not bc.ensure_error_set(s, span, false)? {
+            ok = false
+        } else if bc.error_set_has_error(s) {
+            ok = false
+        }
+        i += 1
+    }
+    Ok(ok)
+}
+
+// port-partial: sema.BodyChecker.check_irrefutable (8l: against TEMP(8l) stubs)
+/// T016 if the `let` (or `for`) pattern `pat` misses a value of `ty` (D-068).
+pub fn check_irrefutable(
+    bc: &mut Body,
+    p: ast.NodeId,
+    pat: stub8l.HPatId,
+    ty: TypeId,
+    what_: []u8,
+) Abort!void {
+    let p_span = bc.span_of(p)
+    if not bc.is_err(ty) and
+        not bc.pattern_has_error(pat) and
+        not bc.pat_is_bind(pat) and
+        sets_checkable(bc, ty, p_span)? {
+        let mk0 = bc.m()
+        if bc.missing_pattern(pat, ty)? {
+            let missing = bc.end(mk0)
+            let mk = bc.m()
+            bc.s("refutable pattern in ")?
+            bc.s(what_)?
+            bc.s(": `")?
+            bc.push_text(missing)?
+            bc.s("` is not covered")?
+            let msg = bc.end(mk)
+            let mk2 = bc.m()
+            bc.s(what_)?
+            bc.s(" patterns must match every value")?
+            let label = bc.end(mk2)
+            let mk3 = bc.m()
+            bc.s("use `match` to handle the other cases (decisions D-068)")?
+            let help = bc.end(mk3)
+            bc.error("T016", msg, p_span, label, help)?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.never_pattern_type (8l: against TEMP(8l) stubs)
+/// The type a diverging initializer takes for the pattern `p` (D-077).
+@recursive(max_depth = 512)
+pub fn never_pattern_type(bc: &mut Body, p: ast.NodeId) Abort!TypeId {
+    match bc.node_kind(p) {
+        Some(Kind.TuplePat(tp)) => {
+            var elems = List(TypeId).init(bc.alloc())
+            let r = never_tuple(bc, tp, &mut elems)
+            elems.deinit()
+            return r
+        },
+        Some(Kind.StructPat(sp)) => {
+            let st = bc.type_path(sp.path)?  // reports nothing; check_pattern does
+            if bc.is_struct(st) { return Ok(st) }
+            return Ok(bc.err_type())
+        },
+        _ => {},
+    }
+    if bc.is_variant_name_pat(p) {
+        let ep = bc.mk_ast_enum_pat_of_name(p)?
+        return never_pattern_type(bc, ep)
+    }
+    match bc.node_kind(p) {
+        Some(Kind.EnumPat(ep)) => {
+            let path = bc.unparen(ep.path)
+            match bc.node_kind(path) {
+                Some(Kind.Field(f)) => {
+                    let et = bc.type_path(f.base)?  // reports nothing; check_pattern does
+                    if bc.is_enum(et) { return Ok(et) }
+                    return Ok(bc.err_type())
+                },
+                Some(Kind.Name(n)) => {
+                    match bc.builtin_variant(n.ident) {
+                        Some((is_option, is_ok)) => {
+                            var inner = bc.void_t()
+                            match ep.sub {
+                                Some(sub) => { inner = never_pattern_type(bc, sub)? },
+                                None => {},
+                            }
+                            if is_option { return Ok(bc.option_of(inner)?) }
+                            if is_ok { return Ok(bc.result_of(inner, bc.void_t())?) }
+                            return Ok(bc.result_of(bc.void_t(), inner)?)
+                        },
+                        None => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    Ok(bc.never_t())
+}
+
+// port-partial: sema.BodyChecker.check_var (8l: against TEMP(8l) stubs)
+pub fn check_var(bc: &mut Body, s: ast.NodeId, v: ast.Var) Abort!HStmtId {
+    var ann: ?TypeId = None
+    match v.ty {
+        Some(t) => {
+            let et = bc.eval_type(t)?
+            ann = Some(bc.runtime_type(et, bc.span_of(t), "a `var` binding")?)
+        },
+        None => {},
+    }
+    var init = let_init(bc, v.value, ann, None)?
+    if ann.is_none() {
+        // A `var` changes: without an annotation it holds the integer of
+        // a `Range` initializer, not the `Range` (decisions D-120).
+        init = bc.decay(init)?
+    }
+    var ty = bc.ty(init)
+    match ann {
+        Some(a) => { ty = a },
+        None => { ty = bc.runtime_type(ty, bc.span_of(v.value), "a `var` binding")? },
+    }
+    bc.check_definable_name(v.name, v.name_span)?
+    let local = bc.new_local_sym(v.name, ty, true, v.name_span)?
+    if not bc.is_discard_sym(v.name) {  // `var _ = e` binds no name (D-133)
+        bc.define_local(local, v.name, v.hygiene)?
+    }
+    bc.mk_let_bind(bc.span_of(s), ty, local, init)
+}
+
+@recursive(max_depth = 512)
+fn never_tuple(bc: &mut Body, tp: ast.TuplePat, elems: &mut List(TypeId)) Abort!TypeId {
+    var i: u32 = 0
+    while i < tp.elems.len {
+        let sub = bc.range_at(tp.elems, i)
+        let t = never_pattern_type(bc, sub)?
+        match elems.push(t) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        i += 1
+    }
+    Ok(bc.tuple_type(elems.as_slice())?)
+}
+
+// `isinstance(h, hir.<kind>)`.
+fn hk(bc: &Body, h: HId, k: HKind) bool { (bc.kind(h) as u32) == (k as u32) }
