@@ -1,0 +1,544 @@
+// sema.pattern: pattern checking (phase 8k item 1; charmi0/sema.py
+// `BodyChecker.begin_pattern` .. `bind_error_names`, ~22530-23050).
+//
+// `pat_bound` / `pat_reuse` are ordered maps kept as ranges of
+// `pat_entries` (insertion order, never hashed).  Recursion on pattern
+// nesting is S009-bounded at 256: `@recursive(max_depth = 512)`.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import ids.TypeId
+import sema.core.ERR
+import sema.core.is_err
+import sema.temp8k_state.BodyChecker
+import sema.temp8k_state.EntryRange
+import sema.temp8k_state.HPatKind
+import sema.temp8k_state.HPatVariant
+import sema.temp8k_state.LocalId
+import sema.temp8k_state.PatEntry
+import sema.temp8k_state.PatId
+import sema.temp8k_state as st
+import sema.temp8k_state.say
+import sema.temp8k_state.say_ty
+import sema.temp8k_state.say_u64
+import sema.temp8k_state.take
+import std.collections.List
+import types
+import types.Bound
+import types.Ty
+
+const PAT_DEPTH: u32 = 512
+
+/// How a pattern binds (charmi0's `mode` strings "value", "ref", "mut").
+pub const Mode = enum { Value, Ref, Mut }
+
+/// What `begin_pattern` saves.
+pub const SavedPattern = struct {
+    pub reuse: ?EntryRange,
+    pub bound: u32,
+}
+
+fn node_kind(a: &Ast, p: NodeId) ?Kind {
+    match a.get(p) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn node_span(a: &Ast, p: NodeId) Abort!Span {
+    Ok(a.span(p) ?? return Err(Abort.Internal))
+}
+
+fn none_text() ?Text { None }
+
+// port-partial: sema.BodyChecker.begin_pattern (8k in progress)
+/// Starts checking one or-free pattern; `reuse` holds the names the first
+/// alternative of the same arm bound (a later alternative must bind
+/// exactly those, with the same types).
+pub fn begin_pattern(bc: &mut BodyChecker, reuse: ?EntryRange) Abort!SavedPattern {
+    let saved = SavedPattern { reuse: bc.pat_reuse, bound: bc.pat_bound }
+    st.set_pat_reuse(bc, reuse)
+    let nb = u32.try_from(bc.pat_entries.len()) ?? return Err(Abort.Internal)
+    st.set_pat_bound(bc, nb)
+    Ok(saved)
+}
+
+// port-partial: sema.BodyChecker.end_pattern (8k in progress)
+/// The names the pattern bound (a range of `pat_entries`).
+pub fn end_pattern(bc: &mut BodyChecker, saved: SavedPattern) Abort!EntryRange {
+    let end = u32.try_from(bc.pat_entries.len()) ?? return Err(Abort.Internal)
+    let bound = EntryRange { start: bc.pat_bound, len: end -% bc.pat_bound }
+    st.set_pat_reuse(bc, saved.reuse)
+    st.set_pat_bound(bc, saved.bound)
+    Ok(bound)
+}
+
+fn find_entry(bc: &BodyChecker, r: EntryRange, name: Text, hyg: u32) ?LocalId {
+    var i = r.start
+    while i < r.start +% r.len {
+        match bc.pat_entries.get(i as usize) {
+            Some(e) => if e.hygiene == hyg and bc.diags.text_eq(e.name, name) { return Some(e.local) },
+            None => {},
+        }
+        i = i +% 1
+    }
+    None
+}
+
+// port-partial: sema.BodyChecker.pattern_local (8k in progress; R.check_definable_name is 8g's)
+pub fn pattern_local(bc: &mut BodyChecker, name: Text, ty: TypeId, sp: Span, hyg: u32) Abort!LocalId {
+    let end = u32.try_from(bc.pat_entries.len()) ?? return Err(Abort.Internal)
+    let bound = EntryRange { start: bc.pat_bound, len: end -% bc.pat_bound }
+    if find_entry(bc, bound, name, hyg).is_some() {
+        say(bc, "`")?
+        say_text(bc, name)?
+        say(bc, "` is bound more than once in the same pattern")?
+        let m = take(bc)?
+        let l = st.dsm(bc).text("bound again here")?
+        st.error(bc, "T016", m, sp, l, None)?
+        return st.new_local(bc, name, ERR, false, sp)
+    }
+    var local: ?LocalId = None
+    match bc.pat_reuse {
+        Some(r) => match find_entry(bc, r, name, hyg) {
+            None => {
+                say(bc, "`")?
+                say_text(bc, name)?
+                say(bc, "` is not bound in the first alternative of this `|` pattern")?
+                let m = take(bc)?
+                let l = st.dsm(bc).text("not in every alternative")?
+                let h = st.dsm(bc).text("every alternative of a `|` pattern must bind the same names (decisions D-068)")?
+                st.error(bc, "T016", m, sp, l, Some(h))?
+            },
+            Some(prev) => {
+                let pty = st.local_ty(bc, prev)
+                if not is_err(pty) and not is_err(ty) and pty != ty {
+                    say(bc, "`")?
+                    say_text(bc, name)?
+                    say(bc, "` has type `")?
+                    say_ty(bc, ty)?
+                    say(bc, "` here but `")?
+                    say_ty(bc, pty)?
+                    say(bc, "` in the first alternative")?
+                    let m = take(bc)?
+                    say(bc, "`")?
+                    say_ty(bc, ty)?
+                    say(bc, "` here")?
+                    let l = take(bc)?
+                    st.error(bc, "T016", m, sp, l, None)?
+                }
+                local = Some(prev)
+            },
+        },
+        None => {},
+    }
+    let id = match local {
+        Some(x) => x,
+        None => {
+            let x = st.new_local(bc, name, ty, false, sp)?
+            st.set_local_hygiene(bc, x, hyg)
+            st.scope_define(bc, name, hyg, x)?
+            x
+        },
+    }
+    types.oom(st.entries_m(bc).push(PatEntry { name: name, hygiene: hyg, local: id }))?
+    Ok(id)
+}
+
+fn say_text(bc: &mut BodyChecker, t: Text) Abort!void { st.say_text(bc, t) }
+
+// port-partial: sema.BodyChecker.binding_type (8k in progress)
+/// The type of a binding of a part of type `ty`: the part itself by value,
+/// a reference to it in a by-reference match (D-069).
+pub fn binding_type(bc: &mut BodyChecker, ty: TypeId, mode: Mode) Abort!TypeId {
+    if is_err(ty) { return Ok(ERR) }
+    match mode {
+        Mode.Ref => st.tsm(bc).ref_to(ty, false),
+        Mode.Mut => st.tsm(bc).ref_to(ty, true),
+        Mode.Value => Ok(ty),
+    }
+}
+
+// port-partial: sema.BodyChecker.check_pat (8k in progress; constrained_misuse, struct and enum patterns stop with I002)
+/// Pattern `p` against values of `ty`.
+@recursive(max_depth = PAT_DEPTH)
+pub fn check_pat(bc: &mut BodyChecker, a: &Ast, p: NodeId, ty: TypeId, mode: Mode) Abort!PatId {
+    let sp = node_span(a, p)?
+    let kind = node_kind(a, p) ?? return Err(Abort.Internal)
+    match kind {
+        Kind.WildPat => return st.wild(bc, sp, ty),
+        Kind.BindPat(b) => return check_bind_pat(bc, a, b, sp, ty, mode),
+        Kind.TuplePat(_) => return check_tuple_pattern(bc, a, p, ty, mode),
+        Kind.LitPat(l) => return check_lit_pat(bc, a, l, sp, ty),
+        Kind.StructPat(_) => return Err(Abort.Internal),  // TEMP(8k): check_struct_pattern needs eval_type (8i)
+        Kind.EnumPat(_) => return Err(Abort.Internal),  // TEMP(8k): check_enum_pat needs type_path (8i)
+        _ => {},
+    }
+    let what: []u8 = match kind {
+        Kind.OrPat(_) => "`|` patterns here",
+        _ => "this pattern",
+    }
+    say(bc, "feature not supported yet: ")?
+    say(bc, what)?
+    let m = take(bc)?
+    st.error(bc, "T015", m, sp, diagnostics_empty(), None)?
+    bind_error_names(bc, a, p)?
+    st.wild(bc, sp, ERR)
+}
+
+fn diagnostics_empty() Text { Text { start: 0, len: 0 } }
+
+// port-partial: sema.BodyChecker.check_bind_pat (8k in progress; constant / builtin-variant names need 8g's lookup)
+/// A bare name binds a new local (constants and built-in variants in
+/// scope become their pattern once 8g's lookup lands).
+pub fn check_bind_pat(bc: &mut BodyChecker, a: &Ast, b: ast.BindPat, sp: Span, ty: TypeId, mode: Mode) Abort!PatId {
+    let name = st.dsm(bc).text(a.name(b.name))?
+    let is_user_enum = match bc.ts.enum_of(ty) {
+        Some(e) => match e.builtin {
+            types.Builtin.NoBuiltin => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if is_user_enum and types.variant_index_of(&bc.ts, ty, a.name(b.name)).is_some() {
+        say(bc, "`")?
+        say_text(bc, name)?
+        say(bc, "` would bind a new name, but `")?
+        say_ty(bc, ty)?
+        say(bc, "` has a variant `")?
+        say_text(bc, name)?
+        say(bc, "`")?
+        let m = take(bc)?
+        let l = st.dsm(bc).text("binds a new name")?
+        say(bc, "write `.")?
+        say_text(bc, name)?
+        say(bc, "` or `")?
+        say_ty(bc, ty)?
+        say(bc, ".")?
+        say_text(bc, name)?
+        say(bc, "` to match the variant, or choose another name for the binding (decisions D-068)")?
+        let h = take(bc)?
+        st.error(bc, "T016", m, sp, l, Some(h))?
+        let local = pattern_local(bc, name, ERR, sp, b.hygiene)?
+        return st.add_pat(bc, sp, ERR, HPatKind.Bind(local))
+    }
+    match (mode, bc.pat_readonly) {
+        (Mode.Mut, Some(owner)) => {
+            say(bc, "cannot bind `")?
+            say_text(bc, name)?
+            say(bc, "` as `&mut`: it is part of a field of the linear type `")?
+            say_ty(bc, owner)?
+            say(bc, "`, read-only outside its module")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("would borrow the field mutably")?
+            say(bc, "match through a shared reference (`match &x`) to read it; only the module that defines `")?
+            say_ty(bc, owner)?
+            say(bc, "` can change its fields, so call one of its `&mut self` methods instead (decisions D-086)")?
+            let h = take(bc)?
+            st.error(bc, "T006", m, sp, l, Some(h))?
+        },
+        _ => {},
+    }
+    let bt = binding_type(bc, ty, mode)?
+    let local = pattern_local(bc, name, bt, sp, b.hygiene)?
+    st.add_pat(bc, sp, ty, HPatKind.Bind(local))
+}
+
+fn put_bound(bc: &mut BodyChecker, v: Bound) Abort!void { types.put_bound(st.bufm(bc), v) }
+
+// from: sema.range_text
+fn say_range_text(bc: &mut BodyChecker, ty: TypeId) Abort!void {
+    let lo = types.int_min(&bc.ts, ty)
+    let hi = types.int_max(&bc.ts, ty)
+    put_bound(bc, lo)?
+    say(bc, "..=")?
+    put_bound(bc, hi)
+}
+
+fn mismatch_found(bc: &mut BodyChecker, sp: Span, ty: TypeId, found: []u8, found_ty: ?TypeId, help: ?Text) Abort!PatId {
+    say(bc, "mismatched types: expected `")?
+    say_ty(bc, ty)?
+    say(bc, "`, found ")?
+    match found_ty {
+        Some(f) => {
+            say(bc, "`")?
+            say_ty(bc, f)?
+            say(bc, "`")?
+        },
+        None => say(bc, found)?,
+    }
+    let m = take(bc)?
+    say(bc, "expected `")?
+    say_ty(bc, ty)?
+    say(bc, "`")?
+    let l = take(bc)?
+    st.error(bc, "T001", m, sp, l, help)?
+    st.wild(bc, sp, ERR)
+}
+
+// port-partial: sema.BodyChecker.int_pattern (8k in progress; char_lit_help is 8j's)
+pub fn int_pattern(bc: &mut BodyChecker, value: Bound, lit_ty: TypeId, sp: Span, ty: TypeId) Abort!PatId {
+    if is_err(ty) { return st.wild(bc, sp, ERR) }
+    match bc.ts.kind(ty) {
+        Ty.Range(r) => {
+            // A `Range(T, lo, hi)` matches the literals of `T` in its bounds (D-120).
+            if lit_ty != types.COMPTIME_INT and lit_ty != r.base {
+                return mismatch_found(bc, sp, ty, "", Some(lit_ty), None)
+            }
+            if not types.range_contains(&bc.ts, ty, value) {
+                say(bc, "integer ")?
+                put_bound(bc, value)?
+                say(bc, " does not fit in `")?
+                say_ty(bc, ty)?
+                say(bc, "`")?
+                let m = take(bc)?
+                say(bc, "out of range for `")?
+                say_ty(bc, ty)?
+                say(bc, "` ([")?
+                put_bound(bc, r.lo)?
+                say(bc, ", ")?
+                put_bound(bc, next_bound(r.last))?
+                say(bc, "))")?
+                let l = take(bc)?
+                st.error(bc, "T004", m, sp, l, None)?
+                return st.wild(bc, sp, ERR)
+            }
+            return st.add_pat(bc, sp, ty, HPatKind.Lit(value))
+        },
+        Ty.Int(_) => {},
+        _ => return mismatch_found(bc, sp, ty, "an integer pattern", None, None),
+    }
+    if lit_ty != types.COMPTIME_INT and lit_ty != ty {
+        return mismatch_found(bc, sp, ty, "", Some(lit_ty), None)
+    }
+    if not types.int_contains(&bc.ts, ty, value) {
+        say(bc, "integer ")?
+        put_bound(bc, value)?
+        say(bc, " does not fit in `")?
+        say_ty(bc, ty)?
+        say(bc, "`")?
+        let m = take(bc)?
+        say(bc, "out of range for `")?
+        say_ty(bc, ty)?
+        say(bc, "` (")?
+        say_range_text(bc, ty)?
+        say(bc, ")")?
+        let l = take(bc)?
+        st.error(bc, "T004", m, sp, l, None)?
+        return st.wild(bc, sp, ERR)
+    }
+    st.add_pat(bc, sp, ty, HPatKind.Lit(value))
+}
+
+fn next_bound(b: Bound) Bound {
+    if b.neg and b.mag > 1 { return Bound { neg: true, mag: b.mag -% 1 } }
+    if b.neg { return Bound { neg: false, mag: 0 } }
+    Bound { neg: false, mag: b.mag +% 1 }
+}
+
+// port-partial: sema.BodyChecker.bool_pattern (8k in progress)
+pub fn bool_pattern(bc: &mut BodyChecker, value: bool, sp: Span, ty: TypeId) Abort!PatId {
+    if is_err(ty) { return st.wild(bc, sp, ERR) }
+    if ty != types.BOOL { return mismatch_found(bc, sp, ty, "a `bool` pattern", None, None) }
+    let v: u128 = if value { 1 } else { 0 }
+    st.add_pat(bc, sp, ty, HPatKind.Lit(Bound { neg: false, mag: v }))
+}
+
+// TEMP(8c): the decimal digits of an `IntLit` as a bound.
+fn parse_digits(s: []u8) ?Bound {
+    var v: u128 = 0
+    for c in s {
+        if c == b'_' { continue }
+        if c < b'0' or c > b'9' { return None }
+        v = v.checked_mul(10) ?? return None
+        v = v.checked_add((c - b'0') as u128) ?? return None
+    }
+    Some(Bound { neg: false, mag: v })
+}
+
+// port-partial: sema.BodyChecker.check_lit_pat (8k in progress; char_lit_help is 8j's)
+pub fn check_lit_pat(bc: &mut BodyChecker, a: &Ast, l: ast.LitPat, sp: Span, ty: TypeId) Abort!PatId {
+    let kind = node_kind(a, l.value) ?? return Err(Abort.Internal)
+    match kind {
+        Kind.IntLit(v) => {
+            var lit_ty = types.COMPTIME_INT
+            match v.suffix {
+                Some(sfx) => {
+                    match types.int_type(a.name(sfx)) {
+                        Some(t) => { lit_ty = t },
+                        None => {
+                            say(bc, "`")?
+                            say(bc, a.name(sfx))?
+                            say(bc, "` literals cannot be patterns")?
+                            let m = take(bc)?
+                            let lb = st.dsm(bc).text("not an integer pattern")?
+                            st.error(bc, "T016", m, sp, lb, None)?
+                            return st.wild(bc, sp, ERR)
+                        },
+                    }
+                },
+                None => {},
+            }
+            let value = parse_digits(a.bytes(v.value.digits)) ?? return Err(Abort.Internal)
+            int_pattern(bc, value, lit_ty, sp, ty)
+        },
+        Kind.CharLit(c) => {
+            let cty = if c.is_byte { types.U8 } else { types.U32 }
+            int_pattern(bc, Bound { neg: false, mag: c.value as u128 }, cty, sp, ty)
+        },
+        Kind.BoolLit(b) => bool_pattern(bc, b.value, sp, ty),
+        Kind.NullLit => {
+            match bc.ts.kind(ty) {
+                Ty.RawPtr(p) => if p.nullable {
+                    let k = HPatKind.Variant(HPatVariant { variant: types.NONE_VARIANT, sub: None })
+                    return st.add_pat(bc, sp, ty, k)
+                },
+                _ => {},
+            }
+            if not is_err(ty) {
+                say(bc, "mismatched types: expected `")?
+                say_ty(bc, ty)?
+                say(bc, "`, found `null`")?
+                let m = take(bc)?
+                say(bc, "expected `")?
+                say_ty(bc, ty)?
+                say(bc, "`")?
+                let lb = take(bc)?
+                st.error(bc, "T001", m, sp, lb, None)?
+            }
+            st.wild(bc, sp, ERR)
+        },
+        Kind.FloatLit(_) => {
+            let m = st.dsm(bc).text("float literals cannot be patterns")?
+            let lb = st.dsm(bc).text("not a pattern")?
+            let h = st.dsm(bc).text("compare floats with `==` / `<` in an `if` (decisions D-068)")?
+            st.error(bc, "T016", m, sp, lb, Some(h))?
+            st.wild(bc, sp, ERR)
+        },
+        _ => {
+            let m = st.dsm(bc).text("string literal patterns are not supported yet")?
+            let lb = st.dsm(bc).text("not supported yet")?
+            st.error(bc, "T015", m, sp, lb, None)?
+            st.wild(bc, sp, ERR)
+        },
+    }
+}
+
+// port-partial: sema.BodyChecker.check_tuple_pattern (8k in progress)
+/// `let (a, b) = t` (D-059): the arity must match (T016).
+pub fn check_tuple_pattern(bc: &mut BodyChecker, a: &Ast, p: NodeId, ty: TypeId, mode: Mode) Abort!PatId {
+    let sp = node_span(a, p)?
+    let elems = match node_kind(a, p) {
+        Some(Kind.TuplePat(t)) => t.elems,
+        _ => return Err(Abort.Internal),
+    }
+    if is_err(ty) {
+        bind_error_names(bc, a, p)?
+        return st.wild(bc, sp, ERR)
+    }
+    let tys = match bc.ts.kind(ty) {
+        Ty.Tuple(e) => e,
+        _ => {
+            say(bc, "mismatched types: expected `")?
+            say_ty(bc, ty)?
+            say(bc, "`, found a tuple pattern")?
+            let m = take(bc)?
+            say(bc, "expected `")?
+            say_ty(bc, ty)?
+            say(bc, "`")?
+            let lb = take(bc)?
+            st.error(bc, "T001", m, sp, lb, None)?
+            bind_error_names(bc, a, p)?
+            return st.wild(bc, sp, ERR)
+        },
+    }
+    let n = elems.len
+    let m = tys.len
+    if n != m {
+        say(bc, "tuple pattern has ")?
+        say_u64(bc, n as u64)?
+        say(bc, if n == 1 { " element" } else { " elements" })?
+        say(bc, ", but the value of type `")?
+        say_ty(bc, ty)?
+        say(bc, "` has ")?
+        say_u64(bc, m as u64)?
+        let msg = take(bc)?
+        say(bc, "expected ")?
+        say_u64(bc, m as u64)?
+        say(bc, if m == 1 { " element" } else { " elements" })?
+        let lb = take(bc)?
+        st.error(bc, "T016", msg, sp, lb, None)?
+        bind_error_names(bc, a, p)?
+        return st.wild(bc, sp, ERR)
+    }
+    var subs = List(PatId).init(bc.alloc)
+    let r = tuple_subs(bc, a, elems, tys, mode, &mut subs)
+    let out = match r {
+        Ok(_) => st.add_pat_run(bc, subs.as_slice()),
+        Err(e) => Err(e),
+    }
+    subs.deinit()
+    let run = out?
+    st.add_pat(bc, sp, ty, HPatKind.Tuple(run))
+}
+
+fn tuple_subs(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    elems: ast.Range,
+    tys: types.Elems,
+    mode: Mode,
+    subs: &mut List(PatId),
+) Abort!void {
+    var i: u32 = 0
+    while i < elems.len {
+        let sp = *(a.list(elems).get(i as usize) ?? return Err(Abort.Internal))
+        let et = bc.ts.elem(tys, i)
+        let h = check_pat(bc, a, sp, et, mode)?
+        types.oom(subs.push(h))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.bind_error_names (8k in progress; the constant / builtin-variant / import checks need 8g's lookup)
+/// Binds the names of a rejected pattern with type ERR so that later uses
+/// do not cascade into N001.
+@recursive(max_depth = PAT_DEPTH)
+pub fn bind_error_names(bc: &mut BodyChecker, a: &Ast, p: NodeId) Abort!void {
+    match node_kind(a, p) {
+        Some(Kind.BindPat(b)) => {
+            let name = st.dsm(bc).text(a.name(b.name))?
+            let sp = node_span(a, p)?
+            let l = st.new_local(bc, name, ERR, false, sp)?
+            st.scope_define(bc, name, b.hygiene, l)
+        },
+        Some(Kind.StructPat(s)) => {
+            for fp in a.list(s.fields) {
+                match node_kind(a, fp) {
+                    Some(Kind.FieldPat(f)) => bind_error_names(bc, a, f.pattern)?,
+                    _ => {},
+                }
+            }
+            Ok({})
+        },
+        Some(Kind.TuplePat(t)) => {
+            for sub in a.list(t.elems) { bind_error_names(bc, a, sub)? }
+            Ok({})
+        },
+        Some(Kind.EnumPat(e)) => match e.sub {
+            Some(s) => bind_error_names(bc, a, s),
+            None => Ok({}),
+        },
+        Some(Kind.OrPat(o)) => match a.list(o.alts).get(0) {
+            Some(first) => bind_error_names(bc, a, *first),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
