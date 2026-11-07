@@ -24,7 +24,11 @@ import sema.state.Checker
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.LocalId
+import sema.literals
+import sema.soft_types
+import sema.temp8i
 import std.collections.List
+import std.mem
 import types
 
 fn z() Span { Span { file: 0, start: 0, end: 0, expansion: 0 } }
@@ -53,9 +57,23 @@ pub const FnInfo = struct {
     pub self_kind: ?u32,
 }
 
-pub fn sym_kind(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) SymKind { SymKind.Other }
+// port-partial: resolve.Symbol subclasses (the kind of a symbol)
+pub fn sym_kind(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) SymKind {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => SymKind.Fn,
+            resolve.SymKind.ExternFn(_) => SymKind.ExternFn,
+            resolve.SymKind.Const(_) => SymKind.Const,
+            resolve.SymKind.Import(_) => SymKind.Import,
+            _ => SymKind.Other,
+        },
+        None => SymKind.Other,
+    }
+}
+
+// port-partial: resolve.FnSymbol (the fields sema reads, flattened)
 pub fn fn_info(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) FnInfo {
-    FnInfo {
+    let none = FnInfo {
         qual_name: Text { start: 0, len: 0 },
         is_template: false,
         comptime_only: false,
@@ -71,6 +89,58 @@ pub fn fn_info(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) FnInfo {
         nparams: 0,
         self_kind: None,
     }
+    let x = match ck.res.sym(sym) {
+        Some(x) => *x,
+        None => return none,
+    }
+    let f = match x.kind {
+        resolve.SymKind.Fn(f) => f,
+        _ => return none,
+    }
+    let fs = state.fn_sema(ck, sym)
+    var fi = none
+    fi.qual_name = f.qual_name
+    fi.is_template = fs.is_template
+    fi.comptime_only = fs.comptime_only or f.comptime_only
+    fi.macro_params = fs.macro_params or f.macro_params
+    fi.intrinsic = f.intrinsic.len != 0 or fs.intrinsic.len != 0
+    fi.rest_error = fs.rest_error
+    if f.self_kind == 3 { fi.self_kind = Some(0) }
+    if f.self_kind == 1 { fi.self_kind = Some(1) }
+    if f.self_kind == 2 { fi.self_kind = Some(2) }
+    match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => {
+                fi.decl_unsafe = d.is_unsafe
+                var i: u32 = 0
+                for pid in ck.ast.list(d.params) {
+                    match ck.ast.get(pid) {
+                        Some(pn) => match pn.kind {
+                            ast.Kind.Param(p) => if p.rest and fi.rest.is_none() { fi.rest = Some(i) },
+                            _ => {},
+                        },
+                        None => {},
+                    }
+                    i = i +% 1
+                }
+            },
+            _ => {},
+        },
+        None => {},
+    }
+    if f.hfn != ids.NONE {
+        match ck.hir.func(f.hfn) {
+            Some(h) => {
+                fi.hfn = Some(f.hfn)
+                fi.ret = h.ret
+                fi.c_abi = h.c_abi
+                fi.nparams = h.params.len
+                fi.is_main = ck.v.main == f.hfn
+            },
+            None => {},
+        }
+    }
+    fi
 }
 
 /// TEMP(8g): parameter `k` of HIR function `hfn`: its type and name.
@@ -500,13 +570,72 @@ pub fn const_entry_expr(
     stub.not_ported(ck, "temp8j_calls.const_entry_expr")?
     Err(Abort.CompileError)
 }
+// port-partial: sema.BodyChecker.check_name (`Self`, a primitive or soft built-in type as a value)
 pub fn name_type_value(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     name: Text,
     sp: Span,
     hygiene: u32,
-) Abort!?ExprId { Ok(None) }
+) Abort!?ExprId {
+    var nb = List(u8).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => name_type_value_in(ck, bc, nb.as_slice(), sp, hygiene),
+        Err(_) => Err(Abort.Internal),
+    }
+    nb.deinit()
+    r
+}
+
+fn name_type_value_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    sp: Span,
+    hygiene: u32,
+) Abort!?ExprId {
+    var wb = List(u8).init(ck.alloc)
+    let r = match wb.push(96) {
+        Ok(_) => name_type_value_with(ck, bc, name, sp, hygiene, &mut wb),
+        Err(_) => Err(Abort.Internal),
+    }
+    wb.deinit()
+    r
+}
+
+fn name_type_value_with(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    sp: Span,
+    hygiene: u32,
+    wb: &mut List(u8),
+) Abort!?ExprId {
+    match wb.extend_from_slice(name) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    if mem.eql(u8, name, "Self") {
+        let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+        match temp8i.self_owner(ck, owner, hygiene)? {
+            Some(so) => return Ok(Some(literals.type_value(ck, bc, so, sp, "`Self`")?)),
+            None => {},
+        }
+    }
+    match types.primitive(name) {
+        Some(t) => return Ok(Some(literals.type_value(ck, bc, t, sp, wb.as_slice())?)),
+        None => {},
+    }
+    match soft_types.soft_builtin_type(ck, name, Some(sp))? {
+        Some(t) => return Ok(Some(literals.type_value(ck, bc, t, sp, wb.as_slice())?)),  // `TypeKind`, `Field`, ... (D-154)
+        None => {},
+    }
+    Ok(None)
+}
 pub fn sig_param_span(ck: &mut Checker, bc: &mut BodyChecker, name: Text) ?Span { None }
 
 /// TEMP(8s): `self.constrained_misuse(st, what, span)`.
