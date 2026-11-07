@@ -53,6 +53,7 @@ import sema.reflect_check
 import sema.signatures
 import sema.spawn_dyn
 import sema.declare_fns
+import sema.entry
 import sema.state
 import sema.state.Checker
 import sema.stmts
@@ -1197,8 +1198,10 @@ pub fn struct_macro_call(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
     Ok(None)
 }
 
-// TEMP(8l): scope_macro_failed (8l's stand-in; the owning slice replaces it)
-pub fn scope_macro_failed(ck: &mut Checker, bc: &mut BodyChecker) void {}
+// `self.scope.macro_failed = True`.
+pub fn scope_macro_failed(ck: &mut Checker, bc: &mut BodyChecker) void {
+    if bc.v.scope != ids.NONE { let _ = ck.failed_scopes().push(bc.v.scope) }
+}
 
 // TEMP(8l): mk_ast_expr_stmt (8l's stand-in; the owning slice replaces it)
 pub fn mk_ast_expr_stmt(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ast.NodeId {
@@ -1772,11 +1775,8 @@ pub fn text_chars(ck: &mut Checker, bc: &mut BodyChecker, t: Text) u32 {
     n
 }
 
-// TEMP(8l): sym (8l's stand-in; the owning slice replaces it)
-pub fn sym(ck: &mut Checker, bc: &mut BodyChecker, x: ast.Sym) Abort!void {
-    stub.not_ported(ck, "pending.sym")?
-    Err(Abort.CompileError)
-}
+// sym: appends the name `x` to the message being built.
+pub fn sym(ck: &mut Checker, bc: &mut BodyChecker, x: ast.Sym) Abort!void { state.say_sym(ck, x) }
 
 // sym_is (implemented: an AST read)
 pub fn sym_is(ck: &mut Checker, bc: &mut BodyChecker, x: ast.Sym, s: []u8) bool {
@@ -2872,13 +2872,52 @@ pub fn is_error_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId, ret: TypeI
     paths.is_error_value(ck, h, ret)
 }
 
-// TEMP(8l): scope_entry (8l's stand-in; the owning slice replaces it)
-pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, hyg: u32) ?Entry { None }
+// `scope_entry(self.bc.scope, name, hyg)`: a local or comptime entry of
+// the enclosing body (TEMP: captures are not told apart).
+pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, hyg: u32) ?Entry {
+    let bytes = ck.ast.names.get(name)
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        let key = ((sc as u64) << 32) | (name.i as u64)
+        match ck.scope_locals.get(&key) {
+            Some(l) => return Some(Entry.Local(l)),
+            None => {},
+        }
+        var i = ck.env_entries.len()
+        while i > 0 {
+            i = i -% 1
+            let en = ck.env_entries.get(i) ?? break
+            if en.scope == sc and en.hygiene == (hyg as i64) and mem.eql(u8, ck.ds.get_text(en.name), bytes) {
+                return Some(Entry.Const(i.truncate(u32)))
+            }
+        }
+        sc = state.env_parent(ck, sc)
+        guard = guard +% 1
+    }
+    None
+}
 
-// TEMP(8l): entry_decl_span (8l's stand-in; the owning slice replaces it)
-pub fn entry_decl_span(ck: &mut Checker, bc: &mut BodyChecker, e: Entry) ?Span { None }
+// The declaration span of a local entry (`use_local`'s `def_span`).
+pub fn entry_decl_span(ck: &mut Checker, bc: &mut BodyChecker, e: Entry) ?Span {
+    match e {
+        Entry.Untaken(sp) => Some(sp),
+        Entry.UntakenL(_, sp) => Some(sp),
+        Entry.Local(l) => match ck.hir.local(l) {
+            Some(x) => Some(x.span),
+            None => None,
+        },
+        Entry.Const(c) => match ck.env_entries.get(c as usize) {
+            Some(x) => Some(x.span),
+            None => None,
+        },
+        Entry.Symbol(s) => sym_name_span(ck, bc, s),
+        _ => None,
+    }
+}
 
-// TEMP(8l): untaken_use (8l's stand-in; the owning slice replaces it)
+// `Checker.untaken_use`: a name an untaken branch resolved (for the
+// language server; TEMP: the target object is not kept).
 pub fn untaken_use(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -2887,15 +2926,34 @@ pub fn untaken_use(
     def_span: ?Span,
     branch: Span,
 ) Abort!void {
-    stub.not_ported(ck, "pending.untaken_use")?
-    Err(Abort.CompileError)
+    for k in ck.untaken_use_keys.as_slice() { if span_place_eq(k, sp) { return Ok({}) } }
+    types.oom(ck.untaken_use_keys().push(sp))?
+    types.oom(ck.untaken_uses().push(state.UntakenUse { span: sp, obj: 0, branch: branch }))?
+    types.oom(ck.untaken_use_branch().push(state.SpanPair { key: sp, value: branch }))
 }
 
-// TEMP(8l): sym_kind (8l's stand-in; the owning slice replaces it)
-pub fn sym_kind(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) SymKind { SymKind.Other }
+// The resolve.py symbol class of `s`.
+pub fn sym_kind(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) SymKind {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Import(_) => SymKind.Import,
+            resolve.SymKind.Fn(_) => SymKind.Fn,
+            resolve.SymKind.ExternFn(_) => SymKind.ExternFn,
+            resolve.SymKind.Const(_) => SymKind.Const,
+            resolve.SymKind.Error => SymKind.Error,
+            _ => SymKind.Other,
+        },
+        None => SymKind.Other,
+    }
+}
 
-// TEMP(8l): sym_name_span (8l's stand-in; the owning slice replaces it)
-pub fn sym_name_span(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?Span { None }
+// `sym.name_span`.
+pub fn sym_name_span(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?Span {
+    match ck.res.sym(s) {
+        Some(x) => Some(x.name_span),
+        None => None,
+    }
+}
 
 // TEMP(8l): self_owner (8l's stand-in; the owning slice replaces it)
 pub fn self_owner(ck: &mut Checker, bc: &mut BodyChecker, hyg: u32) ?TypeId {
@@ -2956,31 +3014,94 @@ pub fn report_once(
     Ok({})
 }
 
-// TEMP(8l): untaken_builtin_name (8l's stand-in; the owning slice replaces it)
-pub fn untaken_builtin_name(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool { false }
+// `untaken_builtin_name(name)`: a name sema gives a meaning without a
+// declaration.
+pub fn untaken_builtin_name(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool {
+    let n = ck.ast.names.get(name)
+    if types.primitive(n).is_some() { return true }
+    for x in resolve.BUILTIN_VARIANT_NAMES { if mem.eql(u8, x, n) { return true } }
+    for x in rf_mod.BUILTIN_TYPE_NAMES { if mem.eql(u8, x, n) { return true } }
+    for x in macros.META_TYPE_NAMES { if mem.eql(u8, x, n) { return true } }
+    mem.eql(u8, n, "Range") or mem.eql(u8, n, "Vector") or mem.eql(u8, n, "assert_free") or
+        mem.eql(u8, n, sema.entry.ENV_TYPE_NAME)
+}
 
-// TEMP(8l): scope_after_failed_macro (8l's stand-in; the owning slice replaces it)
-pub fn scope_after_failed_macro(ck: &mut Checker, bc: &mut BodyChecker) bool { false }
+// `self.bc.scope.after_failed_macro()`.
+pub fn scope_after_failed_macro(ck: &mut Checker, bc: &mut BodyChecker) bool {
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        for f in ck.failed_scopes.as_slice() { if f == sc { return true } }
+        sc = state.env_parent(ck, sc)
+        guard = guard +% 1
+    }
+    false
+}
 
-// TEMP(8l): scalar_const (8l's stand-in; the owning slice replaces it)
-pub fn scalar_const(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool { false }
+// `scalar_const_kind(entry.kind)` of comptime entry `c`.
+pub fn scalar_const(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool {
+    match ck.env_entries.get(c as usize) {
+        Some(x) => scalar_kind(x.cv.kind),
+        None => false,
+    }
+}
 
-// TEMP(8l): sym_scalar_const (8l's stand-in; the owning slice replaces it)
-pub fn sym_scalar_const(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+fn scalar_kind(k: u8) bool {
+    k == state.CV_INT or k == state.CV_FLOAT or k == state.CV_BOOL or k == state.CV_VALUE or k == state.CV_OPAQUE
+}
 
-// TEMP(8l): import_by_path (8l's stand-in; the owning slice replaces it)
-pub fn import_by_path(ck: &mut Checker, bc: &mut BodyChecker, segs: []ast.Sym) ?SymRef { None }
+// `isinstance(sym, ConstSymbol) and sym.value is not None and
+// scalar_const_kind(sym.value.kind)`.
+pub fn sym_scalar_const(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Const(c) => {
+                if c.value == ids.NONE { return false }
+                scalar_kind(consts.const_value_of(ck, c.value).kind)
+            },
+            _ => false,
+        },
+        None => false,
+    }
+}
 
-// TEMP(8l): import_target (8l's stand-in; the owning slice replaces it)
-pub fn import_target(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?u32 { None }
+// `R.import_by_path(self.c.scope, segs)`.
+pub fn import_by_path(ck: &mut Checker, bc: &mut BodyChecker, segs: []ast.Sym) ?SymRef {
+    var b = List(u8).init(ck.alloc)
+    var i: usize = 0
+    while i < segs.len {
+        if i > 0 { let _ = b.push(46) }
+        let _ = b.extend_from_slice(ck.ast.names.get(segs[i]))
+        i = i +% 1
+    }
+    let r = resolve.import_by_path(&ck.res, &ck.ds, ck.v.scope, b.as_slice())
+    b.deinit()
+    r
+}
 
-// TEMP(8l): module_lookup (8l's stand-in; the owning slice replaces it)
-pub fn module_lookup(ck: &mut Checker, bc: &mut BodyChecker, m: u32, name: ast.Sym) ?SymRef { None }
+// `isym.target` (None: the import failed).
+pub fn import_target(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?u32 {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Import(i) => if i.target == ids.NONE { None } else { Some(i.target) },
+            _ => None,
+        },
+        None => None,
+    }
+}
 
-// TEMP(8l): module_path_text (8l's stand-in; the owning slice replaces it)
+// `target.lookup(name)`.
+pub fn module_lookup(ck: &mut Checker, bc: &mut BodyChecker, m: u32, name: ast.Sym) ?SymRef {
+    ck.res.lookup(m, ck.ast.names.get(name))
+}
+
+// Appends `target.module_path`.
 pub fn module_path_text(ck: &mut Checker, bc: &mut BodyChecker, m: u32) Abort!void {
-    stub.not_ported(ck, "pending.module_path_text")?
-    Err(Abort.CompileError)
+    let t = match ck.res.module(m) {
+        Some(x) => x.module_path,
+        None => EMPTY,
+    }
+    state.say_text(ck, t)
 }
 
 // TEMP(8l): check_visible (8l's stand-in; the owning slice replaces it)
@@ -2992,14 +3113,40 @@ pub fn check_visible(
     sp: Span,
 ) Abort!void { visibility.check_visible(ck, s, via, sp) }
 
-// TEMP(8l): sym_is_fn_decl (8l's stand-in; the owning slice replaces it)
-pub fn sym_is_fn_decl(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+// `isinstance(sym, R.FnSymbol) and isinstance(sym.decl, ast.FnDecl)`.
+pub fn sym_is_fn_decl(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool {
+    sym_fn_decl(ck, s).is_some()
+}
 
-// TEMP(8l): const_is_type (8l's stand-in; the owning slice replaces it)
-pub fn const_is_type(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool { false }
+fn sym_fn_decl(ck: &Checker, s: SymRef) ?ast.FnDecl {
+    let x = ck.res.sym(s)?
+    match x.kind {
+        resolve.SymKind.Fn(_) => match ck.ast.get(x.decl)?.kind {
+            ast.Kind.FnDecl(d) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
-// TEMP(8l): const_type_value (8l's stand-in; the owning slice replaces it)
-pub fn const_type_value(ck: &mut Checker, bc: &mut BodyChecker, c: u32) ?TypeId { None }
+// Comptime entry `c` is a `ConstValue` of kind "type".
+pub fn const_is_type(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool {
+    match ck.env_entries.get(c as usize) {
+        Some(x) => x.cv.kind == state.CV_TYPE,
+        None => false,
+    }
+}
+
+// `entry.type_value` of comptime entry `c`.
+pub fn const_type_value(ck: &mut Checker, bc: &mut BodyChecker, c: u32) ?TypeId {
+    match ck.env_entries.get(c as usize) {
+        Some(x) => match x.cv.value {
+            state.CtVal.Type(t) => Some(t),
+            _ => None,
+        },
+        None => None,
+    }
+}
 
 // TEMP(8l): contains_param (delegates to the real code)
 pub fn contains_param(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
@@ -3009,48 +3156,157 @@ pub fn contains_param(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
     }
 }
 
-// TEMP(8l): local_is_type (8l's stand-in; the owning slice replaces it)
-pub fn local_is_type(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) bool { false }
-
-// TEMP(8l): const_sym_nominal (8l's stand-in; the owning slice replaces it)
-pub fn const_sym_nominal(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?TypeId { None }
-
-// TEMP(8l): is_constructed (8l's stand-in; the owning slice replaces it)
-pub fn is_constructed(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
-
-// TEMP(8l): assoc_sym (8l's stand-in; the owning slice replaces it)
-pub fn assoc_sym(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, name: ast.Sym) ?SymRef { None }
-
-// TEMP(8l): fn_param_is_raw_comptime (8l's stand-in; the owning slice replaces it)
-pub fn fn_param_is_raw_comptime(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef, i: u32) bool {
-    false
+// `isinstance(local.ty, T.TypeType)`.
+pub fn local_is_type(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) bool {
+    match ck.hir.local(l) {
+        Some(x) => x.ty == types.TYPE,
+        None => false,
+    }
 }
 
-// TEMP(8l): fn_is_intrinsic (8l's stand-in; the owning slice replaces it)
-pub fn fn_is_intrinsic(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+// `sym.struct or sym.enum`.
+pub fn const_sym_nominal(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?TypeId {
+    ck.sym_nominal.get(&s)
+}
 
-// TEMP(8l): intrinsic_returns_code (8l's stand-in; the owning slice replaces it)
-pub fn intrinsic_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+// `ty.constructed` of a struct or enum.
+pub fn is_constructed(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    match ck.ts.struct_of(t) {
+        Some(x) => x.constructed,
+        None => match ck.ts.enum_of(t) {
+            Some(x) => x.constructed,
+            None => false,
+        },
+    }
+}
 
-// TEMP(8l): fn_returns_code (8l's stand-in; the owning slice replaces it)
-pub fn fn_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+// `ty.assoc.get(name)`.
+pub fn assoc_sym(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, name: ast.Sym) ?SymRef {
+    let n = ck.ast.names.get(name)
+    match ck.ts.struct_of(t) {
+        Some(x) => {
+            for a in x.assoc.as_slice() { if mem.eql(u8, ck.ts.text(a.name), n) { return Some(a.sym) } }
+            None
+        },
+        None => match ck.ts.enum_of(t) {
+            Some(x) => {
+                for a in x.assoc.as_slice() { if mem.eql(u8, ck.ts.text(a.name), n) { return Some(a.sym) } }
+                None
+            },
+            None => None,
+        },
+    }
+}
 
-// TEMP(8l): is_type_expr_node (8l's stand-in; the owning slice replaces it)
-pub fn is_type_expr_node(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+// `prm = d.params[index]; prm.is_comptime and is_raw_param_type(prm.ty)`.
+pub fn fn_param_is_raw_comptime(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef, i: u32) bool {
+    let d = sym_fn_decl(ck, s) ?? return false
+    if i >= d.params.len { return false }
+    let pn = *(ck.ast.list(d.params).get(i as usize) ?? return false)
+    match ck.ast.get(pn) {
+        Some(n) => match n.kind {
+            ast.Kind.Param(p) => p.is_comptime and macro_util.is_raw_param_type(&ck.ast, p.ty),
+            _ => false,
+        },
+        None => false,
+    }
+}
 
-// TEMP(8l): satisfies_args (8l's stand-in; the owning slice replaces it)
+// `sym.intrinsic != ""`.
+pub fn fn_is_intrinsic(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic.len != 0,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// The intrinsic's `INTRINSIC_SIGS` result is `Tokens` or `Ast(..)`.
+pub fn intrinsic_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool {
+    let it = match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic,
+            _ => return false,
+        },
+        None => return false,
+    }
+    macro_callee.code_intrinsic(ck.ds.get_text(it))
+}
+
+// `returns_code(sym.decl.ret)`.
+pub fn fn_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool {
+    let d = sym_fn_decl(ck, s) ?? return false
+    macro_util.returns_code(&ck.ast, d.ret)
+}
+
+// `isinstance(e, TYPE_EXPR_NODES)`.
+pub fn is_type_expr_node(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool {
+    match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(_) => true,
+            ast.Kind.EnumType(_) => true,
+            ast.Kind.UnionType(_) => true,
+            ast.Kind.PtrType(_) => true,
+            ast.Kind.ArrayType(_) => true,
+            ast.Kind.SliceType(_) => true,
+            ast.Kind.OptionalType(_) => true,
+            ast.Kind.ErrorUnionType(_) => true,
+            ast.Kind.FnTypeExpr(_) => true,
+            ast.Kind.InterfaceType(_) => true,
+            ast.Kind.DynType(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// The arguments of the `@satisfies` attributes of a struct / enum.
 pub fn satisfies_args(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     n: ast.NodeId,
     out: &mut List(ast.NodeId),
 ) Abort!void {
-    stub.not_ported(ck, "pending.satisfies_args")?
-    Err(Abort.CompileError)
+    let attrs = match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(st) => st.attrs,
+            ast.Kind.EnumType(et) => et.attrs,
+            _ => return Ok({}),
+        },
+        None => return Ok({}),
+    }
+    var i: u32 = 0
+    while i < attrs.len {
+        let an = *(ck.ast.list(attrs).get(i as usize) ?? break)
+        i = i +% 1
+        let a = match ck.ast.get(an) {
+            Some(x) => match x.kind {
+                ast.Kind.Attribute(a) => a,
+                _ => continue,
+            },
+            None => continue,
+        }
+        if not mem.eql(u8, ck.ast.names.get(a.name), "satisfies") { continue }
+        for x in ck.ast.list(a.args) { types.oom(out.push(x))? }
+    }
+    Ok({})
 }
 
-// TEMP(8l): type_decls (8l's stand-in; the owning slice replaces it)
-pub fn type_decls(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ast.Range { ast.NONE }
+// `e.decls` of a struct / enum / union / interface expression.
+pub fn type_decls(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ast.Range {
+    match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(st) => st.decls,
+            ast.Kind.EnumType(et) => et.decls,
+            ast.Kind.UnionType(ut) => ut.decls,
+            ast.Kind.InterfaceType(it) => it.decls,
+            _ => ast.NONE,
+        },
+        None => ast.NONE,
+    }
+}
 
 // TEMP(8l): untaken_builtin (delegates to 8r's UntakenResolver row)
 pub fn untaken_builtin(
