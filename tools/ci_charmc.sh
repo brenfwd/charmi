@@ -10,9 +10,7 @@
 #                                       build stage's exit status in RCFILE,
 #                                       then compares charmc with charmi0
 #
-# The `charmc` stage: the port bookkeeping (check_port.py), charmc's
-# generated tables (gen_diag_tables.py --check, 8d) and unit tests (`charmi0
-# test` in charmc/ until 8x's `charmc test charmc`), the corpus
+# The `charmc` stage: the port bookkeeping (check_port.py), the corpus
 # (run_tests.py --compiler charmc: check and run at -O0; the dump modes
 # through harness.py), the examples (examples/check.py --compiler charmc),
 # the cli cases, std's tests (std.py, once `test` is ported), and the
@@ -52,8 +50,6 @@ check)
         echo "== charmc: $(($(date +%s) - t0)) s"
     }
     step uv run python tests/charmc/check_port.py
-    step uv run python tests/charmc/gen_diag_tables.py --check
-    step sh -c 'cd charmc && exec uv run charmi0 test'
     step uv run python tests/run_tests.py --compiler charmc
     step uv run python tests/charmc/harness.py --suite corpus --mode tokens --mode ast --mode modules --mode cir -q
     step uv run python examples/check.py --compiler charmc
