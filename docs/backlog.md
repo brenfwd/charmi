@@ -135,6 +135,13 @@ design decision before work starts (the study's section 6 lists the open questio
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
   `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
 
+### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
+
+- An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today).
+- `Ok(..)` as a match arm's value needs a type annotation.
+- `==` does not work on `?T`.
+- A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group visibility.
+
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
   Homebrew OpenSSL discovery, libclang.dylib (Xcode CLT libclang vs the bindings 18.1.1), the SDK zlib.h and the
