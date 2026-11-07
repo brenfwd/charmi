@@ -24,6 +24,8 @@ import sema.sig_state.span_of
 import sema.state.Checker
 import sema.state.oom
 import sema.stub.not_ported
+import sema.temp8i
+import sema.type_eval
 import std.collections.CollectionError
 import std.collections.List
 import std.collections.Set
@@ -831,4 +833,139 @@ fn mark_resolved(ss: &mut SigState, g: TypeId, has_error: bool) Abort!void {
     let _ = g
     let _ = has_error
     Err(Abort.Internal)
+}
+
+// port-partial: sema.Checker.get_error_set (8i: the set's span / module / export flags wait for 8f setters, D-086)
+/// The inferred error set `f.Error` of `sym` (which returns `!T`), made on
+/// first use (D-124).
+pub fn get_error_set(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) Abort!TypeId {
+    match ss.fn_sets.get(&sym) {
+        Some(t) => return Ok(t),
+        None => {},
+    }
+    let _ = a
+    let qual = match ss.res.sym(sym) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(f) => f.qual_name,
+            _ => x.name,
+        },
+        None => return Err(Abort.Internal),
+    }
+    // TEMP(8s): an instance's set is `max(i32).Error` (`sym.short_text`)
+    var name = List(u8).init(ck.alloc)
+    let r = set_name(ck, qual, &mut name)
+    let made = match r {
+        Ok(_) => ss.ts().new_enum(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let et = made?
+    // TEMP(8f): span (d.ret.span), module, pub_destructure, exported,
+    // package_exported, tag_type U8 -- EnumInfo setters (D-086)
+    let fname = ck.ds.pool.get(qual)
+    ss.ts().new_error_set(et, sym, fname)?
+    match ss.fn_sets().insert(sym, et) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    oom(ss.error_sets().push(et))?
+    oom(ck.enums().push(et))?
+    Ok(et)
+}
+
+fn set_name(ck: &Checker, qual: Text, out: &mut List(u8)) Abort!void {
+    oom(out.extend_from_slice(ck.ds.pool.get(qual)))?
+    oom(out.extend_from_slice(".Error"))
+}
+
+// port-partial: sema.Checker.inferred_result_type (8i in progress)
+/// The return type `!T` of `sym`: `Result(T, f.Error)`.
+pub fn inferred_result_type(
+    ck: &mut Checker,
+    ss: &mut SigState,
+    a: &ast.Ast,
+    sym: SymId,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?temp8i.Scope,
+) Abort!TypeId {
+    let n = a.get(e) ?? return Err(Abort.Internal)
+    let span = n.span
+    let ok_node = match &n.kind {
+        ast.Kind.ErrorUnionType(eu) => eu.ok,
+        _ => return Err(Abort.Internal),
+    }
+    let ok = type_eval.eval_type(ck, ss, a, ok_node, owner, scope)?
+    if core.is_err(ok) { return Ok(core.ERR) }
+    if ok == types.NEVER {
+        let msg = ck.ds().text("`never` cannot be the success type of an error union")?
+        let label = ck.ds().text("no value of type `never` exists")?
+        let _ = ck.ds().error("T015", msg, Some(span), label)?
+        return Ok(core.ERR)
+    }
+    let es = get_error_set(ck, ss, a, sym)?
+    layout_checks.result_of(ck, ss, ok, es)
+}
+
+// port-partial: sema.Checker.path_fn_symbol (8i: local scopes / sig_params wait for 8j, check_assoc_visible for 8h)
+/// The function a path names (`parse`, `util.parse`, `Parser.next`), or
+/// None: the base of an `f.Error` type (D-124).
+pub fn path_fn_symbol(
+    ck: &mut Checker,
+    ss: &mut SigState,
+    a: &ast.Ast,
+    e0: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?temp8i.Scope,
+) Abort!?SymId {
+    let e = unparen(a, e0)
+    let n = a.get(e) ?? return Ok(None)
+    let sym = match &n.kind {
+        ast.Kind.Name(x) => {
+            match temp8i.scope_entry(ck, scope, x.ident, x.hygiene)? {
+                temp8i.Entry.None => {},
+                _ => return Ok(None),
+            }
+            temp8i.lookup_name(ck, ss, a.name(x.ident), None, x.hygiene)?
+        },
+        ast.Kind.Field(f) => {
+            match temp8i.import_of(ck, ss, a, f.base, scope)? {
+                Some(isym) => temp8i.module_member(ck, ss, isym, a.name(f.name), f.name_span)?,
+                None => {
+                    let base = temp8i.type_path(ck, ss, a, f.base, owner, scope)? ?? return Ok(None)
+                    assoc_fn(ss, base, a.name(f.name))
+                },
+            }
+        },
+        _ => None,
+    }
+    let s = sym ?? return Ok(None)
+    match ss.res.sym(s) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(_) => Ok(Some(s)),
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn assoc_fn(ss: &SigState, base: TypeId, name: []u8) ?SymId {
+    match ss.ts.struct_of(base) {
+        Some(st) => {
+            for x in st.assoc.as_slice() {
+                if mem.eql(u8, ss.ts.text(x.name), name) { return Some(x.sym) }
+            }
+            return None
+        },
+        None => {},
+    }
+    match ss.ts.enum_of(base) {
+        Some(en) => {
+            for x in en.assoc.as_slice() {
+                if mem.eql(u8, ss.ts.text(x.name), name) { return Some(x.sym) }
+            }
+            None
+        },
+        None => None,
+    }
 }
