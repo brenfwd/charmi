@@ -28,6 +28,7 @@ import sema.temp8k_state.say_ty
 import sema.temp8k_state.say_u64
 import sema.temp8k_state.take
 import std.collections.List
+import std.mem
 import types
 import types.Bound
 import types.Ty
@@ -176,7 +177,7 @@ pub fn binding_type(bc: &mut BodyChecker, ty: TypeId, mode: Mode) Abort!TypeId {
     }
 }
 
-// port-partial: sema.BodyChecker.check_pat (8k in progress; constrained_misuse, struct and enum patterns stop with I002)
+// port-partial: sema.BodyChecker.check_pat (8k in progress; constrained_misuse is not checked yet)
 /// Pattern `p` against values of `ty`.
 @recursive(max_depth = PAT_DEPTH)
 pub fn check_pat(bc: &mut BodyChecker, a: &Ast, p: NodeId, ty: TypeId, mode: Mode) Abort!PatId {
@@ -187,8 +188,8 @@ pub fn check_pat(bc: &mut BodyChecker, a: &Ast, p: NodeId, ty: TypeId, mode: Mod
         Kind.BindPat(b) => return check_bind_pat(bc, a, b, sp, ty, mode),
         Kind.TuplePat(_) => return check_tuple_pattern(bc, a, p, ty, mode),
         Kind.LitPat(l) => return check_lit_pat(bc, a, l, sp, ty),
-        Kind.StructPat(_) => return Err(Abort.Internal),  // TEMP(8k): check_struct_pattern needs eval_type (8i)
-        Kind.EnumPat(_) => return Err(Abort.Internal),  // TEMP(8k): check_enum_pat needs type_path (8i)
+        Kind.StructPat(_) => return check_struct_pattern(bc, a, p, ty, mode),
+        Kind.EnumPat(e) => return check_enum_pat(bc, a, p, e, ty, mode),
         _ => {},
     }
     let what: []u8 = match kind {
@@ -598,4 +599,507 @@ pub fn bind_error_names(bc: &mut BodyChecker, a: &Ast, p: NodeId) Abort!void {
         },
         _ => Ok({}),
     }
+}
+
+fn unparen(a: &Ast, e: NodeId) NodeId {
+    var cur = e
+    loop {
+        let n = a.get(cur) ?? return cur
+        match n.kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+}
+
+fn simple_error(
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: []u8,
+    sp: Span,
+    label: []u8,
+    help: []u8,
+) Abort!void {
+    let m = st.dsm(bc).text(msg)?
+    let l = st.dsm(bc).text(label)?
+    let h = if help.len > 0 { Some(st.dsm(bc).text(help)?) } else { None }
+    st.error(bc, code, m, sp, l, h)
+}
+
+fn say_label_expected(bc: &mut BodyChecker, ty: TypeId) Abort!Text {
+    say(bc, "expected `")?
+    say_ty(bc, ty)?
+    say(bc, "`")?
+    take(bc)
+}
+
+// port-partial: sema.BodyChecker.check_enum_pat (8k in progress; error-name paths (8j) and module constants need 8g/8j lookups)
+/// `Some(x)`, `Color.Red`, `.Red`, `Shape.Circle(r)`.
+pub fn check_enum_pat(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    p: NodeId,
+    e: ast.EnumPat,
+    ty: TypeId,
+    mode: Mode,
+) Abort!PatId {
+    let sp = node_span(a, p)?
+    let path = unparen(a, e.path)
+    let path_span = node_span(a, path)?
+    match node_kind(a, path) {
+        Some(Kind.DotName(d)) => match d.ident {
+            Some(id) => return check_variant_pat(
+                bc,
+                a,
+                sp,
+                None,
+                VariantHow.Dot,
+                a.name(id),
+                e.sub,
+                ty,
+                mode,
+                path_span,
+            ),
+            None => {},
+        },
+        Some(Kind.Name(n)) => {
+            if st.is_builtin_variant(bc, a.name(n.ident)) {
+                return check_variant_pat(
+                    bc,
+                    a,
+                    sp,
+                    None,
+                    VariantHow.Builtin,
+                    a.name(n.ident),
+                    e.sub,
+                    ty,
+                    mode,
+                    path_span,
+                )
+            }
+            say(bc, "`")?
+            say(bc, a.name(n.ident))?
+            say(bc, "` is not an enum variant")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("not a variant")?
+            let h = st
+                .dsm(bc)
+                .text("write `Type.Variant(...)` or `.Variant(...)` (decisions D-068)")?
+            st.error(bc, "T016", m, path_span, l, Some(h))?
+            bind_error_names(bc, a, p)?
+            return st.wild(bc, sp, ERR)
+        },
+        Some(Kind.Field(f)) => {
+            // TEMP(8k): `is_error_name(path)` -> `check_error_name_pat` (8j) and
+            // `c.import_of(path.base)` -> `check_module_const_pat` (8g).
+            let base_span = node_span(a, f.base)?
+            let et = st.type_path(bc, f.base)?
+            let et2 = match et {
+                Some(t) => t,
+                None => {
+                    let _ = st.eval_type(bc, f.base)?  // reports N001 / N005
+                    ERR
+                },
+            }
+            if is_err(et2) {
+                bind_error_names(bc, a, p)?
+                return st.wild(bc, sp, ERR)
+            }
+            let is_enum = match bc.ts.kind(et2) {
+                Ty.Enum(_) => true,
+                _ => false,
+            }
+            if not is_enum {
+                say(bc, "`")?
+                say_ty(bc, et2)?
+                say(bc, "` is not an enum type")?
+                let m = take(bc)?
+                let l = st.dsm(bc).text("not an enum")?
+                st.error(bc, "T016", m, base_span, l, None)?
+                bind_error_names(bc, a, p)?
+                return st.wild(bc, sp, ERR)
+            }
+            return check_variant_pat(
+                bc,
+                a,
+                sp,
+                Some(et2),
+                VariantHow.Path,
+                a.name(f.name),
+                e.sub,
+                ty,
+                mode,
+                f.name_span,
+            )
+        },
+        _ => {},
+    }
+    let psp = node_span(a, e.path)?
+    simple_error(bc, "T016", "expected an enum variant", psp, "not a variant", "")?
+    bind_error_names(bc, a, p)?
+    st.wild(bc, sp, ERR)
+}
+
+/// How a variant pattern names its variant (charmi0's `how`).
+pub const VariantHow = enum { Builtin, Dot, Path }
+
+// `variant_display` (8j's row) through the state.
+fn variant_display(bc: &mut BodyChecker, et: TypeId, k: u32) Abort!void {
+    st.say_variant_display(bc, et, k)
+}
+
+fn bind_sub(bc: &mut BodyChecker, a: &Ast, sub: ?NodeId) Abort!void {
+    match sub {
+        Some(s) => bind_error_names(bc, a, s),
+        None => Ok({}),
+    }
+}
+
+// port-partial: sema.BodyChecker.check_variant_pat (8k in progress; set_unknown, visibility, linearity and owner help are TEMP hooks)
+/// The pattern of variant `name` (`how`: Builtin Some/None/Ok/Err, Dot
+/// `.Name` of `ty`, Path `et.Name`) against `ty`.
+pub fn check_variant_pat(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    sp: Span,
+    et: ?TypeId,
+    how: VariantHow,
+    name: []u8,
+    sub: ?NodeId,
+    ty: TypeId,
+    mode: Mode,
+    name_span: Span,
+) Abort!PatId {
+    if is_err(ty) or st.set_unknown(bc, ty, sp)? {
+        bind_sub(bc, a, sub)?
+        return st.wild(bc, sp, ERR)
+    }
+    var k: ?u32 = None
+    match how {
+        VariantHow.Builtin => {
+            let is_opt = mem.eql(u8, name, "Some") or mem.eql(u8, name, "None")
+            let fits = if is_opt {
+                types.is_option(&bc.ts, ty)
+            } else {
+                types.is_result(&bc.ts, ty)
+            }
+            if not fits {
+                say(bc, "mismatched types: expected `")?
+                say_ty(bc, ty)?
+                say(bc, "`, found the `")?
+                say(bc, name)?
+                say(bc, "` pattern of `")?
+                say(bc, if is_opt { "?T" } else { "E!T" })?
+                say(bc, "`")?
+                let m = take(bc)?
+                let l = say_label_expected(bc, ty)?
+                st.error(bc, "T001", m, sp, l, None)?
+                bind_sub(bc, a, sub)?
+                return st.wild(bc, sp, ERR)
+            }
+            k = Some(
+                if mem.eql(u8, name, "Some") {
+                    types.SOME_VARIANT
+                } else if mem.eql(u8, name, "None") {
+                    types.NONE_VARIANT
+                } else if mem.eql(u8, name, "Ok") {
+                    types.OK_VARIANT
+                } else {
+                    types.ERR_VARIANT
+                },
+            )
+        },
+        VariantHow.Dot => {
+            if not types.is_enum_like(&bc.ts, ty) {
+                say(bc, "mismatched types: expected `")?
+                say_ty(bc, ty)?
+                say(bc, "`, found the variant pattern `.")?
+                say(bc, name)?
+                say(bc, "`")?
+                let m = take(bc)?
+                let l = say_label_expected(bc, ty)?
+                st.error(bc, "T001", m, sp, l, None)?
+                bind_sub(bc, a, sub)?
+                return st.wild(bc, sp, ERR)
+            }
+            k = types.variant_index_of(&bc.ts, ty, name)
+            if k.is_some() { st.check_variant_visible(bc, ty, name, name_span)? }
+        },
+        VariantHow.Path => {
+            let e = et ?? return Err(Abort.Internal)
+            if e != ty {
+                say(bc, "mismatched types: expected `")?
+                say_ty(bc, ty)?
+                say(bc, "`, found a pattern of `")?
+                say_ty(bc, e)?
+                say(bc, "`")?
+                let m = take(bc)?
+                let l = say_label_expected(bc, ty)?
+                st.error(bc, "T001", m, sp, l, None)?
+                bind_sub(bc, a, sub)?
+                return st.wild(bc, sp, ERR)
+            }
+            k = types.variant_index_of(&bc.ts, e, name)
+        },
+    }
+    let kk = match k {
+        Some(x) => x,
+        None => {
+            let has_error = match bc.ts.error_set_of(ty) {
+                Some(es) => es.has_error,
+                None => false,
+            }
+            if not has_error {
+                say(bc, "no variant named `")?
+                say(bc, name)?
+                say(bc, "` in `")?
+                say_ty(bc, ty)?
+                say(bc, "`")?
+                let m = take(bc)?
+                let l = st.dsm(bc).text("unknown variant")?
+                let h = if types.is_error_set(&bc.ts, ty) {
+                    Some(
+                        st
+                            .dsm(bc)
+                            .text(
+                                "the variants of an inferred error set are the errors its function can return (decisions D-124)",
+                            )?,
+                    )
+                } else {
+                    None
+                }
+                st.error(bc, "N004", m, name_span, l, h)?
+            }
+            bind_sub(bc, a, sub)?
+            return st.wild(bc, sp, ERR)
+        },
+    }
+    let payload = types.variant_payload_mk(st.tsm(bc), ty, kk)?
+    match (payload, sub) {
+        (None, Some(s)) => {
+            let ssp = node_span(a, s)?
+            say(bc, "variant `")?
+            variant_display(bc, ty, kk)?
+            say(bc, "` has no payload")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("no payload to match")?
+            say(bc, "write `")?
+            variant_display(bc, ty, kk)?
+            say(bc, "` without parentheses")?
+            let h = take(bc)?
+            st.error(bc, "T016", m, ssp, l, Some(h))?
+            bind_error_names(bc, a, s)?
+            return st.wild(bc, sp, ERR)
+        },
+        _ => {},
+    }
+    // TEMP(8k): L007 "cannot destructure linear enum" needs `owner_where` /
+    // `defining_module_help` (8h); `is_linear` / `owns` are hooks.
+    var sub_h: ?PatId = None
+    match payload {
+        Some(pt) => match sub {
+            None => {
+                say(bc, "variant `")?
+                variant_display(bc, ty, kk)?
+                say(bc, "` has a payload")?
+                let m = take(bc)?
+                let l = st.dsm(bc).text("payload pattern missing")?
+                say(bc, "write `")?
+                variant_display(bc, ty, kk)?
+                say(bc, "(_)` to ignore it")?
+                let h = take(bc)?
+                st.error(bc, "T016", m, sp, l, Some(h))?
+                sub_h = Some(st.wild(bc, sp, ERR)?)
+            },
+            Some(s) => { sub_h = Some(check_pat(bc, a, s, pt, mode)?) },
+        },
+        None => {},
+    }
+    let kind = HPatKind.Variant(hir.HPatVariant { variant: kk as i64, sub: sub_h })
+    st.add_pat(bc, sp, ty, kind)
+}
+
+// port-partial: sema.BodyChecker.check_struct_pattern (8k in progress; L007 owner help, private-field report and foreign_linear_struct are TEMP hooks)
+pub fn check_struct_pattern(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    p: NodeId,
+    ty: TypeId,
+    mode: Mode,
+) Abort!PatId {
+    let sp = node_span(a, p)?
+    let sp_node = match node_kind(a, p) {
+        Some(Kind.StructPat(s)) => s,
+        _ => return Err(Abort.Internal),
+    }
+    let path_span = node_span(a, sp_node.path)?
+    let stt = st.eval_type(bc, sp_node.path)?
+    if is_err(stt) {
+        bind_error_names(bc, a, p)?
+        return st.wild(bc, sp, ERR)
+    }
+    let is_union = match bc.ts.struct_of(stt) {
+        Some(s) => s.is_union,
+        None => {
+            say(bc, "`")?
+            say_ty(bc, stt)?
+            say(bc, "` is not a struct type")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("not a struct")?
+            st.error(bc, "T009", m, path_span, l, None)?
+            bind_error_names(bc, a, p)?
+            return st.wild(bc, sp, ERR)
+        },
+    }
+    match bc.ts.kind(ty) {
+        Ty.LinearDyn(ld) => {
+            say(bc, "a `")?
+            say_ty(bc, ty)?
+            say(bc, "` cannot be destructured: it erases its value")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("an erased value has no fields")?
+            say(bc, "consume it with one of `")?
+            say_ty(bc, ld.iface)?
+            say(bc, "`'s `self: Self` methods (decisions D-235)")?
+            let h = take(bc)?
+            st.error(bc, "T016", m, sp, l, Some(h))?
+            bind_error_names(bc, a, p)?
+            return st.wild(bc, sp, ERR)
+        },
+        _ => {},
+    }
+    if is_union {
+        say(bc, "the union `")?
+        say_ty(bc, stt)?
+        say(bc, "` cannot be destructured: nothing records which member it holds")?
+        let m = take(bc)?
+        let l = st.dsm(bc).text("a union pattern")?
+        let h = st
+            .dsm(bc)
+            .text(
+                "read the member you know it holds inside `unsafe`: `unsafe { u.m }` (spec 7.1, decisions D-332)",
+            )?
+        st.error(bc, "T016", m, sp, l, Some(h))?
+        bind_error_names(bc, a, p)?
+        return st.wild(bc, sp, ERR)
+    }
+    if not is_err(ty) and ty != stt {
+        say(bc, "mismatched types: expected `")?
+        say_ty(bc, ty)?
+        say(bc, "`, found struct pattern `")?
+        say_ty(bc, stt)?
+        say(bc, "`")?
+        let m = take(bc)?
+        let l = say_label_expected(bc, ty)?
+        st.error(bc, "T001", m, sp, l, None)?
+        bind_error_names(bc, a, p)?
+        return st.wild(bc, sp, ERR)
+    }
+    // TEMP(8k): L007 for a linear struct destructured outside its module.
+    let n = bc.ts.field_count(stt)
+    var fields = List(?PatId).init(bc.alloc)
+    var i: u32 = 0
+    var r: Abort!void = Ok({})
+    while i < n {
+        r = types.oom(fields.push(None))
+        if r.is_err() { break }
+        i = i +% 1
+    }
+    let saved_readonly = bc.pat_readonly
+    if r.is_ok() {
+        match mode {
+            Mode.Mut => if st.foreign_linear_struct(bc, stt) { st.set_pat_readonly(bc, Some(stt)) },
+            _ => {},
+        }
+        r = struct_fields(bc, a, sp_node.fields, stt, mode, &mut fields)
+        st.set_pat_readonly(bc, saved_readonly)
+    }
+    var out = List(PatId).init(bc.alloc)
+    if r.is_ok() { r = struct_out(bc, sp, stt, fields.as_slice(), &mut out) }
+    let run = if r.is_ok() { st.add_pat_run(bc, out.as_slice()) } else { Err(Abort.Internal) }
+    out.deinit()
+    fields.deinit()
+    r?
+    let kind = HPatKind.Struct(hir.HPatStruct { struct_: stt, fields: run? })
+    st.add_pat(bc, sp, stt, kind)
+}
+
+fn struct_out(
+    bc: &mut BodyChecker,
+    sp: Span,
+    stt: TypeId,
+    fields: []?PatId,
+    out: &mut List(PatId),
+) Abort!void {
+    var i: u32 = 0
+    for f in fields {
+        let fp = match f {
+            Some(x) => x,
+            None => {
+                let fty = bc.ts.field_ty(stt, i)
+                st.wild(bc, sp, fty)?  // omitted field = `_` (D-015)
+            },
+        }
+        types.oom(out.push(fp))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn struct_fields(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    fps: ast.Range,
+    stt: TypeId,
+    mode: Mode,
+    fields: &mut List(?PatId),
+) Abort!void {
+    var j: u32 = 0
+    while j < fps.len {
+        let fp_node = *(a.list(fps).get(j as usize) ?? return Err(Abort.Internal))
+        j = j +% 1
+        let fp = match node_kind(a, fp_node) {
+            Some(Kind.FieldPat(f)) => f,
+            _ => return Err(Abort.Internal),
+        }
+        let fname = a.name(fp.name)
+        let idx = match bc.ts.field_index(stt, fname) {
+            Some(x) => x,
+            None => {
+                say(bc, "no field `")?
+                say(bc, fname)?
+                say(bc, "` on type `")?
+                say_ty(bc, stt)?
+                say(bc, "`")?
+                let m = take(bc)?
+                let l = st.dsm(bc).text("unknown field")?
+                st.error(bc, "N003", m, fp.name_span, l, None)?
+                bind_error_names(bc, a, fp.pattern)?
+                continue
+            },
+        }
+        // TEMP(8k): `report_private_field` (N008, 8s) when not visible.
+        let _ = st.field_visible(bc, stt, idx)
+        let taken = match fields.get(idx as usize) {
+            Some(x) => x.is_some(),
+            None => return Err(Abort.Internal),
+        }
+        if taken {
+            say(bc, "field `")?
+            say(bc, fname)?
+            say(bc, "` appears more than once in the pattern")?
+            let m = take(bc)?
+            let l = st.dsm(bc).text("duplicate field")?
+            st.error(bc, "T016", m, fp.name_span, l, None)?
+            bind_error_names(bc, a, fp.pattern)?
+            continue
+        }
+        let fty = bc.ts.field_ty(stt, idx)
+        let h = check_pat(bc, a, fp.pattern, fty, mode)?
+        match fields.get_mut(idx as usize) {
+            Some(slot) => { *slot = Some(h) },
+            None => {},
+        }
+    }
+    Ok({})
 }
