@@ -29,6 +29,9 @@ import ids.TypeId
 import std.collections.List
 import std.mem
 import std.mem.Allocator
+import sema.body.NameId
+import sema.body.TopicCtx
+import support.omap.OrderedMap
 import support.omap.OrderedSet
 
 /// A `report_once` key: (code, file, start, end, prechecking).
@@ -62,99 +65,629 @@ pub const TestMode = struct {
     pub runner: bool,
 }
 
-/// `Checker`'s scalar fields: a plain struct, so any sema module can set
-/// them through `ck.v()` (a linear struct's own fields are read-only
-/// outside its module, D-086; D-700).
+/// (span, text) entries: `export_uses`, `instance_calls`, `compile_errors` ...
+pub const SpanText = struct {
+    pub span: Span,
+    pub text: Text,
+}
+
+/// (span, text, text): `soft_shadows`.
+pub const SpanText2 = struct {
+    pub span: Span,
+    pub a: Text,
+    pub b: Text,
+}
+
+/// (span, HIR node or object id): `literal_topics`, `member_uses`.
+pub const SpanNode = struct {
+    pub span: Span,
+    pub node: NodeId,
+}
+
+/// (span, type): `type_calls`, `this_uses`.
+pub const SpanType = struct {
+    pub span: Span,
+    pub ty: TypeId,
+}
+
+/// (span, type, text): `type_uses`, `iface_uses`.
+pub const SpanTypeText = struct {
+    pub span: Span,
+    pub ty: TypeId,
+    pub text: Text,
+}
+
+/// (span, type, text, text): `reflect_uses`, `embed_uses`.
+pub const SpanTypeText2 = struct {
+    pub span: Span,
+    pub ty: TypeId,
+    pub a: Text,
+    pub b: Text,
+}
+
+/// (span, type, type | None, text): `ldyn_uses`, `view_uses`.
+pub const SpanType2Text = struct {
+    pub span: Span,
+    pub ty: TypeId,
+    pub ty2: TypeId,
+    pub text: Text,
+}
+
+/// (symbol, node): `recursive_results` (fn, attribute).
+pub const SymNode = struct {
+    pub sym: SymId,
+    pub node: NodeId,
+}
+
+/// `export_list`: (C symbol, its span, the function).
+pub const ExportEntry = struct {
+    pub name: Text,
+    pub span: Span,
+    pub sym: SymId,
+}
+
+/// `set_errors_reported`: (set, file, start).
+pub const SetErrorKey = struct {
+    pub set: TypeId,
+    pub file: u32,
+    pub start: u32,
+}
+
+/// `arg_texts`' value: (display, link spelling, signature part, value
+/// type, parameter type).
+pub const ArgTexts = struct {
+    pub display: Text,
+    pub link: Text,
+    pub sig: Text,
+    pub value_ty: TypeId,
+    pub param_ty: TypeId,
+}
+
+/// `expansion_uses`: (call span, definition span, name, text).
+pub const ExpansionUse = struct {
+    pub span: Span,
+    pub def: Span,
+    pub name: Text,
+    pub text: Text,
+}
+
+/// `satisfies_queue` (TEMP(8h): charmi0's tuple is (type, iface, span,
+/// declared); 8s refines).
+pub const SatisfiesItem = struct {
+    pub ty: TypeId,
+    pub iface: TypeId,
+    pub span: Span,
+    pub declared: bool,
+}
+
+/// `pending_send` (TEMP(8h): (type, attribute node, name); 8h items refines).
+pub const PendingSend = struct {
+    pub ty: TypeId,
+    pub attr: NodeId,
+    pub name: Text,
+}
+
+/// `untaken_uses`: (span, object, branch span | None).
+pub const UntakenUse = struct {
+    pub span: Span,
+    pub obj: u32,
+    pub branch: Span,
+}
+
+/// `untaken_use_branch` entry: use place -> branch place.
+pub const SpanPair = struct {
+    pub key: Span,
+    pub value: Span,
+}
+
+/// `struct_assoc_order` flattened: (owner type, symbol), in declaration
+/// order (filter by owner).
+pub const AssocEntry = struct {
+    pub owner: TypeId,
+    pub sym: SymId,
+}
+
+/// `link_owners` / `type_owners` flattened: (name, key), in creation order.
+pub const OwnerEntry = struct {
+    pub name: NameId,
+    pub key: NameId,
+}
+
+/// No span (charmi0's None).
+pub const NO_SPAN: Span = Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE }
+
+const NO_TOPIC: TopicCtx = TopicCtx {
+    op_span: NO_SPAN,
+    lhs_text: Text { start: 0, len: 0 },
+    hygiene: 0,
+    local: ids.NONE,
+    literal: ids.NONE,
+    used: false,
+}
+
+/// `Checker`'s scalar attributes (D-700: set through `ck.v().x = ..`).
 pub const Vars = struct {
-    // from: sema.Checker.module / scope (R.ModuleScope -> ModId)
+    // from: sema.Checker.module (current module's AST: by module id)
     pub module: ModId,
+    // from: sema.Checker.scope (R.ModuleScope)
+    pub scope: ModId,
     // from: sema.Checker.entry
     pub entry: ModId,
-    // from: sema.Checker.prechecking
-    pub prechecking: u32,
+    // from: sema.Checker.graph (TEMP(8h): 8g's ModuleGraph id)
+    pub graph: u32,
+    // from: sema.Checker.sig_params is not None
+    pub sig_params_on: bool,
+    // from: sema.Checker.main (HFunction)
+    pub main: NodeId,
+    // from: sema.Checker.env_main
+    pub env_main: NodeId,
+    // from: sema.Checker.env_start
+    pub env_start: NodeId,
+    // from: sema.Checker.leak_check (0 False, 1 True, 2 "all")
+    pub leak_check: u8,
+    // from: sema.Checker.target (TEMP(8h): a targets.charmi TargetInfo id)
+    pub target: u32,
+    // from: sema.Checker.layout_ready
+    pub layout_ready: bool,
+    // from: sema.Checker.has_recursive_struct
+    pub has_recursive_struct: bool,
     // from: sema.Checker.lowerable
     pub lowerable: bool,
-    // from: sema.Checker.sigs_declared / in_extern_sig / const_inits
+    // from: sema.Checker.type_of_body (a BodyChecker lent: a depth marker)
+    pub type_of_body: u32,
+    // from: sema.Checker.type_closure_topic is not None
+    pub type_closure_topic_on: bool,
+    // from: sema.Checker.type_closure_topic
+    pub type_closure_topic: TopicCtx,
+    // from: sema.Checker.closure_count
+    pub closure_count: u32,
+    // from: sema.Checker.body_serial
+    pub body_serial: u32,
+    // from: sema.Checker.resolve_need
+    pub resolve_need: TypeId,
+    // from: sema.Checker.resolve_at
+    pub resolve_at: Span,
+    // from: sema.Checker.sigs_declared
     pub sigs_declared: bool,
+    // from: sema.Checker.in_extern_sig
     pub in_extern_sig: bool,
+    // from: sema.Checker.const_inits
     pub const_inits: u32,
-    // from: sema.Checker.leak_check (0 off, 1 on, 2 "all")
-    pub leak_check: u8,
-    // from: sema.Checker.tests (`tests_on` false: None)
+    // from: sema.Checker.type_keys (TEMP(8q): CT.TypeKeys)
+    pub type_keys: u32,
+    // from: sema.Checker.memo_depth
+    pub memo_depth: u32,
+    // from: sema.Checker.sizes_checked
+    pub sizes_checked: bool,
+    // from: sema.Checker.prechecking
+    pub prechecking: u32,
+    // from: sema.Checker.reflect_b (TEMP(8q))
+    pub reflect_b: u32,
+    // from: sema.Checker.meta_b (TEMP(8r))
+    pub meta_b: u32,
+    // from: sema.Checker.defn_checks
+    pub defn_checks: u32,
+    // from: sema.Checker.embeds (TEMP(8p): EmbedSession)
+    pub embeds: u32,
+    // from: sema.Checker.quota_state (TEMP(8r))
+    pub quota_state: u32,
+    // from: sema.Checker.resolving_send
+    pub resolving_send: bool,
+    // from: sema.Checker.send_cond_depth
+    pub send_cond_depth: u32,
+    // from: sema.Checker.send_taint
+    pub send_taint: bool,
+    // from: sema.Checker.satisfies_next
+    pub satisfies_next: u32,
+    // from: sema.Checker.draining_satisfies
+    pub draining_satisfies: bool,
+    // from: sema.Checker.ct_runs
+    pub ct_runs: u32,
+    // from: sema.Checker.macro_item_failed
+    pub macro_item_failed: bool,
+    // from: sema.Checker.iface_defaults_next
+    pub iface_defaults_next: u32,
+    // from: sema.Checker.satisfy_hits
+    pub satisfy_hits: u32,
+    // from: sema.Checker.ldyn_alloc_type
+    pub ldyn_alloc_type: TypeId,
+    // from: sema.Checker.tests is not None
     pub tests_on: bool,
+    // from: sema.Checker.tests.runner
     pub test_runner: bool,
-    // I002 was reported (stub.not_ported).
+    // from: sema.Checker.test_main
+    pub test_main: NodeId,
+    // from: charmc: I002 was reported (stub.not_ported)
     pub stubbed: bool,
 }
 
-/// `Checker`'s fields.  Linear: owns its lists, the diagnostics and (once
-/// 8f builds) the types while sema runs (`run.check`).
-///
-/// Convention (D-700): read a field as `ck.name`; change it through the
-/// method of the same name, `ck.name()` (`&mut` to the field), or, for a
-/// scalar, `ck.v().name = ..`.  A slice adding a field adds its accessor.
+/// charmi0's `Checker` (sema.py:2714): its `__init__` attributes, same names,
+/// ids for references.  Read `ck.x`; change through `ck.x()` / `ck.v().x`.
 pub const Checker = linear struct {
     pub alloc: Allocator,
     pub v: Vars,
     pub ds: Diagnostics,
     // TEMP(8h): `ts: types.Types` joins once types.charmi (8f) builds.
-    // TEMP(8h): the module graph is 8g's (`R.ModuleGraph`); until it lands
-    // the modules of the program in graph order.
+    // from: TEMP(8h): graph.modules until 8g lands
     pub modules: List(ModId),
     // from: sema.Checker.reported_once
     pub reported_once: List(OnceKey),
+    // from: sema.Checker.sig_params
+    pub sig_params: OrderedMap(NameId, TypeId),
+    // from: sema.Checker.sig_param_spans
+    pub sig_param_spans: OrderedMap(NameId, Span),
+    // from: sema.Checker.structs
+    pub structs: List(TypeId),
+    // from: sema.Checker.enums
+    pub enums: List(TypeId),
+    // from: sema.Checker.nominals
+    pub nominals: List(TypeId),
+    // from: sema.Checker.option_memo
+    pub option_memo: OrderedMap(TypeId, TypeId),
+    // from: sema.Checker.result_memo (key: ok << 32 | err)
+    pub result_memo: OrderedMap(u64, TypeId),
+    // from: sema.Checker.struct_assoc_order (by type id)
+    pub struct_assoc_order: List(AssocEntry),
+    // from: sema.Checker.fn_order
+    pub fn_order: List(SymId),
+    // from: sema.Checker.extern_order
+    pub extern_order: List(SymId),
     // from: sema.Checker.link_libs
     pub link_libs: List(Text),
     // from: sema.Checker.link_uses
     pub link_uses: List(LinkUse),
-    // from: sema.Checker.send_overrides / send_override_seen
+    // from: sema.Checker.send_overrides
     pub send_overrides: List(SendOverride),
+    // from: sema.Checker.send_override_seen (file << 32 | start)
     pub send_override_seen: OrderedSet(u64),
+    // from: sema.Checker.ffi_memo (1: FFI-safe, else a problem text id)
+    pub ffi_memo: OrderedMap(TypeId, u32),
+    // from: sema.Checker.export_list
+    pub export_list: List(ExportEntry),
+    // from: sema.Checker.export_uses
+    pub export_uses: List(SpanText),
     // from: sema.Checker.top_items
     pub top_items: OrderedSet(NodeId),
-    // from: sema.Checker.structs / enums / nominals (creation order)
-    pub structs: List(TypeId),
-    pub enums: List(TypeId),
-    pub nominals: List(TypeId),
-    // from: sema.Checker.fn_order / extern_order
-    pub fn_order: List(SymId),
-    pub extern_order: List(SymId),
-    // from: sema.Checker.satisfies_pending (drained by 8s)
-    pub satisfies_pending: List(TypeId),
-    // from: sema.Checker.pending_send (resolve_pending_send)
-    pub pending_send: List(TypeId),
+    // from: sema.Checker.too_large_reported (by type, not its text)
+    pub too_large_reported: OrderedSet(TypeId),
+    // from: sema.Checker.literal_topics
+    pub literal_topics: List(SpanNode),
+    // from: sema.Checker.type_topics
+    pub type_topics: List(TopicCtx),
+    // from: sema.Checker.cycle_reported
+    pub cycle_reported: OrderedSet(SymId),
+    // from: sema.Checker.closure_fns
+    pub closure_fns: List(NodeId),
+    // from: sema.Checker.error_sets
+    pub error_sets: List(TypeId),
+    // from: sema.Checker.recursive_results (fn, attribute)
+    pub recursive_results: List(SymNode),
+    // from: sema.Checker.set_errors_reported
+    pub set_errors_reported: List(SetErrorKey),
+    // from: sema.Checker.t031_reported (set << 32 | serial)
+    pub t031_reported: OrderedSet(u64),
+    // from: sema.Checker.checking_fns
+    pub checking_fns: List(SymId),
+    // from: sema.Checker.checking_serials
+    pub checking_serials: List(u32),
+    // from: sema.Checker.checking_needs (ids.NONE: None)
+    pub checking_needs: List(TypeId),
+    // from: sema.Checker.checking_needed_at (file NONE: None)
+    pub checking_needed_at: List(Span),
+    // from: sema.Checker.block_chain
+    pub block_chain: List(TypeId),
+    // from: sema.Checker.block_via
+    pub block_via: List(Span),
+    // from: sema.Checker.instances (key text interned)
+    pub instances: OrderedMap(NameId, SymId),
+    // from: sema.Checker.instance_order
+    pub instance_order: List(SymId),
+    // from: sema.Checker.instantiating (key, span)
+    pub instantiating: List(SpanText),
+    // from: sema.Checker.hfn_syms
+    pub hfn_syms: OrderedMap(NodeId, SymId),
+    // from: sema.Checker.evaluations
+    pub evaluations: List(Span),
+    // from: sema.Checker.instance_calls
+    pub instance_calls: List(SpanText),
+    // from: sema.Checker.arg_texts (key: interned canonical text + types)
+    pub arg_texts: OrderedMap(NameId, ArgTexts),
+    // from: sema.Checker.sig_cycles
+    pub sig_cycles: OrderedSet(SymId),
+    // from: sema.Checker.memo (TEMP(8q): CT.MemoEntry ids)
+    pub memo: OrderedMap(NameId, u32),
+    // from: sema.Checker.pending_types
+    pub pending_types: List(TypeId),
+    // from: sema.Checker.link_owners
+    pub link_owners: List(OwnerEntry),
+    // from: sema.Checker.type_owners
+    pub type_owners: List(OwnerEntry),
+    // from: sema.Checker.lazy_fns
+    pub lazy_fns: List(SymId),
+    // from: sema.Checker.constructed
+    pub constructed: List(TypeId),
+    // from: sema.Checker.made_at
+    pub made_at: OrderedMap(TypeId, Span),
+    // from: sema.Checker.made_arg_spans (type << 32 | name)
+    pub made_arg_spans: OrderedMap(u64, Span),
+    // from: sema.Checker.param_types_evaluating (template << 32 | index)
+    pub param_types_evaluating: OrderedSet(u64),
+    // from: sema.Checker.ctor_cache (TEMP(8q): entry ids)
+    pub ctor_cache: OrderedMap(NodeId, u32),
+    // from: sema.Checker.prechecks
+    pub prechecks: List(NodeId),
+    // from: sema.Checker.const_unsafe
+    pub const_unsafe: List(NodeId),
+    // from: sema.Checker.type_calls
+    pub type_calls: List(SpanType),
+    // from: sema.Checker.member_uses
+    pub member_uses: List(SpanNode),
+    // from: sema.Checker.soft_shadows
+    pub soft_shadows: List(SpanText2),
+    // from: sema.Checker.defining
+    pub defining: OrderedSet(SymId),
+    // from: sema.Checker.reflect_uses
+    pub reflect_uses: List(SpanTypeText2),
+    // from: sema.Checker.compile_errors
+    pub compile_errors: List(SpanText),
+    // from: sema.Checker.this_uses
+    pub this_uses: List(SpanType),
+    // from: sema.Checker.embedded
+    pub embedded: OrderedMap(u64, u32),
+    // from: sema.Checker.embed_uses
+    pub embed_uses: List(SpanTypeText2),
+    // from: sema.Checker.embed_reported
+    pub embed_reported: List(OnceKey),
+    // from: sema.Checker.expansions (TEMP(8r): MC.Expansion ids)
+    pub expansions: List(u32),
+    // from: sema.Checker.expanding (TEMP(8r))
+    pub expanding: List(u32),
+    // from: sema.Checker.type_expansions (TEMP(8r))
+    pub type_expansions: OrderedMap(NodeId, u32),
+    // from: sema.Checker.expansion_uses
+    pub expansion_uses: List(ExpansionUse),
+    // from: sema.Checker.type_uses
+    pub type_uses: List(SpanTypeText),
+    // from: sema.Checker.raw_token_args
+    pub raw_token_args: List(Span),
+    // from: sema.Checker.relexed (TEMP(8r): file -> token list id)
+    pub relexed: OrderedMap(u32, u32),
+    // from: sema.Checker.satisfies_queue
+    pub satisfies_queue: List(SatisfiesItem),
+    // from: sema.Checker.pending_send
+    pub pending_send: List(PendingSend),
+    // from: sema.Checker.satisfies_pending
+    pub satisfies_pending: OrderedSet(TypeId),
+    // from: sema.Checker.satisfies_done (type << 32 | iface)
+    pub satisfies_done: OrderedSet(u64),
+    // from: sema.Checker.declared_failed
+    pub declared_failed: OrderedSet(u64),
+    // from: sema.Checker.satisfies_listed
+    pub satisfies_listed: OrderedMap(u64, Span),
+    // from: sema.Checker.interfaces
+    pub interfaces: List(TypeId),
+    // from: sema.Checker.sig_memo (TEMP(8t): MemberSig ids)
+    pub sig_memo: OrderedMap(u64, u32),
+    // from: sema.Checker.satisfy_memo (TEMP(8t))
+    pub satisfy_memo: OrderedMap(u64, u32),
+    // from: sema.Checker.default_instances
+    pub default_instances: OrderedMap(NameId, SymId),
+    // from: sema.Checker.default_templates
+    pub default_templates: OrderedMap(u64, SymId),
+    // from: sema.Checker.item_params (item << 32 | name)
+    pub item_params: OrderedMap(u64, TypeId),
+    // from: sema.Checker.member_stubs
+    pub member_stubs: OrderedMap(u64, NodeId),
+    // from: sema.Checker.iface_uses
+    pub iface_uses: List(SpanTypeText),
+    // from: sema.Checker.free_items
+    pub free_items: OrderedSet(u64),
+    // from: sema.Checker.sig_unknown
+    pub sig_unknown: OrderedSet(u64),
+    // from: sema.Checker.defaults_checked
+    pub defaults_checked: OrderedSet(u64),
+    // from: sema.Checker.member_bindings (TEMP(8t))
+    pub member_bindings: OrderedMap(u64, u32),
+    // from: sema.Checker.binding_owner
+    pub binding_owner: List(u32),
+    // from: sema.Checker.view_infos (TEMP(8t))
+    pub view_infos: OrderedMap(TypeId, u32),
+    // from: sema.Checker.vtables
+    pub vtables: OrderedMap(u64, NodeId),
+    // from: sema.Checker.vtable_list
+    pub vtable_list: List(NodeId),
+    // from: sema.Checker.vtable_failed
+    pub vtable_failed: OrderedSet(u64),
+    // from: sema.Checker.ldyn_fns
+    pub ldyn_fns: List(NodeId),
+    // from: sema.Checker.ldyn_symbols
+    pub ldyn_symbols: OrderedSet(NameId),
+    // from: sema.Checker.ldyn_uses
+    pub ldyn_uses: List(SpanType2Text),
+    // from: sema.Checker.view_uses
+    pub view_uses: List(SpanType2Text),
+    // from: sema.Checker.untaken_errors (TEMP(8l): diagnostic ids)
+    pub untaken_errors: List(u32),
+    // from: sema.Checker.untaken_keys
+    pub untaken_keys: OrderedSet(u64),
+    // from: sema.Checker.untaken_uses
+    pub untaken_uses: List(UntakenUse),
+    // from: sema.Checker.untaken_use_keys (TEMP: linear lookup)
+    pub untaken_use_keys: List(Span),
+    // from: sema.Checker.untaken_use_branch
+    pub untaken_use_branch: List(SpanPair),
+    // from: sema.Checker.checked_branches
+    pub checked_branches: List(Span),
+    // from: sema.Checker.tests.roots
+    pub test_roots: List(ModId),
+    // from: sema.Checker.test_syms
+    pub test_syms: List(SymId),
+    // from: sema.Checker.test_items
+    pub test_items: List(NodeId),
+    // from: sema.Checker.test_list
+    pub test_list: List(NodeId),
 
     pub fn init(alloc: Allocator, ds: Diagnostics, entry: ModId) Checker {
         Checker {
             alloc: alloc,
             v: Vars {
                 module: entry,
+                scope: entry,
                 entry: entry,
-                prechecking: 0,
+                graph: ids.NONE,
+                sig_params_on: false,
+                main: ids.NONE,
+                env_main: ids.NONE,
+                env_start: ids.NONE,
+                leak_check: 0,
+                target: 0,
+                layout_ready: false,
+                has_recursive_struct: false,
                 lowerable: true,
+                type_of_body: ids.NONE,
+                type_closure_topic_on: false,
+                type_closure_topic: NO_TOPIC,
+                closure_count: 0,
+                body_serial: 0,
+                resolve_need: ids.NONE,
+                resolve_at: NO_SPAN,
                 sigs_declared: false,
                 in_extern_sig: false,
                 const_inits: 0,
-                leak_check: 0,
+                type_keys: 0,
+                memo_depth: 0,
+                sizes_checked: false,
+                prechecking: 0,
+                reflect_b: ids.NONE,
+                meta_b: ids.NONE,
+                defn_checks: 0,
+                embeds: ids.NONE,
+                quota_state: ids.NONE,
+                resolving_send: false,
+                send_cond_depth: 0,
+                send_taint: false,
+                satisfies_next: 0,
+                draining_satisfies: false,
+                ct_runs: 0,
+                macro_item_failed: false,
+                iface_defaults_next: 0,
+                satisfy_hits: 0,
+                ldyn_alloc_type: ids.NONE,
                 tests_on: false,
                 test_runner: false,
+                test_main: ids.NONE,
                 stubbed: false,
             },
             ds: ds,
             modules: List(ModId).init(alloc),
             reported_once: List(OnceKey).init(alloc),
+            sig_params: OrderedMap(NameId, TypeId).init(alloc),
+            sig_param_spans: OrderedMap(NameId, Span).init(alloc),
+            structs: List(TypeId).init(alloc),
+            enums: List(TypeId).init(alloc),
+            nominals: List(TypeId).init(alloc),
+            option_memo: OrderedMap(TypeId, TypeId).init(alloc),
+            result_memo: OrderedMap(u64, TypeId).init(alloc),
+            struct_assoc_order: List(AssocEntry).init(alloc),
+            fn_order: List(SymId).init(alloc),
+            extern_order: List(SymId).init(alloc),
             link_libs: List(Text).init(alloc),
             link_uses: List(LinkUse).init(alloc),
             send_overrides: List(SendOverride).init(alloc),
             send_override_seen: OrderedSet(u64).init(alloc),
+            ffi_memo: OrderedMap(TypeId, u32).init(alloc),
+            export_list: List(ExportEntry).init(alloc),
+            export_uses: List(SpanText).init(alloc),
             top_items: OrderedSet(NodeId).init(alloc),
-            structs: List(TypeId).init(alloc),
-            enums: List(TypeId).init(alloc),
-            nominals: List(TypeId).init(alloc),
-            fn_order: List(SymId).init(alloc),
-            extern_order: List(SymId).init(alloc),
-            satisfies_pending: List(TypeId).init(alloc),
-            pending_send: List(TypeId).init(alloc),
+            too_large_reported: OrderedSet(TypeId).init(alloc),
+            literal_topics: List(SpanNode).init(alloc),
+            type_topics: List(TopicCtx).init(alloc),
+            cycle_reported: OrderedSet(SymId).init(alloc),
+            closure_fns: List(NodeId).init(alloc),
+            error_sets: List(TypeId).init(alloc),
+            recursive_results: List(SymNode).init(alloc),
+            set_errors_reported: List(SetErrorKey).init(alloc),
+            t031_reported: OrderedSet(u64).init(alloc),
+            checking_fns: List(SymId).init(alloc),
+            checking_serials: List(u32).init(alloc),
+            checking_needs: List(TypeId).init(alloc),
+            checking_needed_at: List(Span).init(alloc),
+            block_chain: List(TypeId).init(alloc),
+            block_via: List(Span).init(alloc),
+            instances: OrderedMap(NameId, SymId).init(alloc),
+            instance_order: List(SymId).init(alloc),
+            instantiating: List(SpanText).init(alloc),
+            hfn_syms: OrderedMap(NodeId, SymId).init(alloc),
+            evaluations: List(Span).init(alloc),
+            instance_calls: List(SpanText).init(alloc),
+            arg_texts: OrderedMap(NameId, ArgTexts).init(alloc),
+            sig_cycles: OrderedSet(SymId).init(alloc),
+            memo: OrderedMap(NameId, u32).init(alloc),
+            pending_types: List(TypeId).init(alloc),
+            link_owners: List(OwnerEntry).init(alloc),
+            type_owners: List(OwnerEntry).init(alloc),
+            lazy_fns: List(SymId).init(alloc),
+            constructed: List(TypeId).init(alloc),
+            made_at: OrderedMap(TypeId, Span).init(alloc),
+            made_arg_spans: OrderedMap(u64, Span).init(alloc),
+            param_types_evaluating: OrderedSet(u64).init(alloc),
+            ctor_cache: OrderedMap(NodeId, u32).init(alloc),
+            prechecks: List(NodeId).init(alloc),
+            const_unsafe: List(NodeId).init(alloc),
+            type_calls: List(SpanType).init(alloc),
+            member_uses: List(SpanNode).init(alloc),
+            soft_shadows: List(SpanText2).init(alloc),
+            defining: OrderedSet(SymId).init(alloc),
+            reflect_uses: List(SpanTypeText2).init(alloc),
+            compile_errors: List(SpanText).init(alloc),
+            this_uses: List(SpanType).init(alloc),
+            embedded: OrderedMap(u64, u32).init(alloc),
+            embed_uses: List(SpanTypeText2).init(alloc),
+            embed_reported: List(OnceKey).init(alloc),
+            expansions: List(u32).init(alloc),
+            expanding: List(u32).init(alloc),
+            type_expansions: OrderedMap(NodeId, u32).init(alloc),
+            expansion_uses: List(ExpansionUse).init(alloc),
+            type_uses: List(SpanTypeText).init(alloc),
+            raw_token_args: List(Span).init(alloc),
+            relexed: OrderedMap(u32, u32).init(alloc),
+            satisfies_queue: List(SatisfiesItem).init(alloc),
+            pending_send: List(PendingSend).init(alloc),
+            satisfies_pending: OrderedSet(TypeId).init(alloc),
+            satisfies_done: OrderedSet(u64).init(alloc),
+            declared_failed: OrderedSet(u64).init(alloc),
+            satisfies_listed: OrderedMap(u64, Span).init(alloc),
+            interfaces: List(TypeId).init(alloc),
+            sig_memo: OrderedMap(u64, u32).init(alloc),
+            satisfy_memo: OrderedMap(u64, u32).init(alloc),
+            default_instances: OrderedMap(NameId, SymId).init(alloc),
+            default_templates: OrderedMap(u64, SymId).init(alloc),
+            item_params: OrderedMap(u64, TypeId).init(alloc),
+            member_stubs: OrderedMap(u64, NodeId).init(alloc),
+            iface_uses: List(SpanTypeText).init(alloc),
+            free_items: OrderedSet(u64).init(alloc),
+            sig_unknown: OrderedSet(u64).init(alloc),
+            defaults_checked: OrderedSet(u64).init(alloc),
+            member_bindings: OrderedMap(u64, u32).init(alloc),
+            binding_owner: List(u32).init(alloc),
+            view_infos: OrderedMap(TypeId, u32).init(alloc),
+            vtables: OrderedMap(u64, NodeId).init(alloc),
+            vtable_list: List(NodeId).init(alloc),
+            vtable_failed: OrderedSet(u64).init(alloc),
+            ldyn_fns: List(NodeId).init(alloc),
+            ldyn_symbols: OrderedSet(NameId).init(alloc),
+            ldyn_uses: List(SpanType2Text).init(alloc),
+            view_uses: List(SpanType2Text).init(alloc),
+            untaken_errors: List(u32).init(alloc),
+            untaken_keys: OrderedSet(u64).init(alloc),
+            untaken_uses: List(UntakenUse).init(alloc),
+            untaken_use_keys: List(Span).init(alloc),
+            untaken_use_branch: List(SpanPair).init(alloc),
+            checked_branches: List(Span).init(alloc),
+            test_roots: List(ModId).init(alloc),
+            test_syms: List(SymId).init(alloc),
+            test_items: List(NodeId).init(alloc),
+            test_list: List(NodeId).init(alloc),
         }
     }
 
@@ -166,33 +699,223 @@ pub const Checker = linear struct {
             ds,
             modules,
             reported_once,
+            sig_params,
+            sig_param_spans,
+            structs,
+            enums,
+            nominals,
+            option_memo,
+            result_memo,
+            struct_assoc_order,
+            fn_order,
+            extern_order,
             link_libs,
             link_uses,
             send_overrides,
             send_override_seen,
+            ffi_memo,
+            export_list,
+            export_uses,
             top_items,
-            structs,
-            enums,
-            nominals,
-            fn_order,
-            extern_order,
-            satisfies_pending,
+            too_large_reported,
+            literal_topics,
+            type_topics,
+            cycle_reported,
+            closure_fns,
+            error_sets,
+            recursive_results,
+            set_errors_reported,
+            t031_reported,
+            checking_fns,
+            checking_serials,
+            checking_needs,
+            checking_needed_at,
+            block_chain,
+            block_via,
+            instances,
+            instance_order,
+            instantiating,
+            hfn_syms,
+            evaluations,
+            instance_calls,
+            arg_texts,
+            sig_cycles,
+            memo,
+            pending_types,
+            link_owners,
+            type_owners,
+            lazy_fns,
+            constructed,
+            made_at,
+            made_arg_spans,
+            param_types_evaluating,
+            ctor_cache,
+            prechecks,
+            const_unsafe,
+            type_calls,
+            member_uses,
+            soft_shadows,
+            defining,
+            reflect_uses,
+            compile_errors,
+            this_uses,
+            embedded,
+            embed_uses,
+            embed_reported,
+            expansions,
+            expanding,
+            type_expansions,
+            expansion_uses,
+            type_uses,
+            raw_token_args,
+            relexed,
+            satisfies_queue,
             pending_send,
+            satisfies_pending,
+            satisfies_done,
+            declared_failed,
+            satisfies_listed,
+            interfaces,
+            sig_memo,
+            satisfy_memo,
+            default_instances,
+            default_templates,
+            item_params,
+            member_stubs,
+            iface_uses,
+            free_items,
+            sig_unknown,
+            defaults_checked,
+            member_bindings,
+            binding_owner,
+            view_infos,
+            vtables,
+            vtable_list,
+            vtable_failed,
+            ldyn_fns,
+            ldyn_symbols,
+            ldyn_uses,
+            view_uses,
+            untaken_errors,
+            untaken_keys,
+            untaken_uses,
+            untaken_use_keys,
+            untaken_use_branch,
+            checked_branches,
+            test_roots,
+            test_syms,
+            test_items,
+            test_list,
         } = self
         modules.deinit()
         reported_once.deinit()
+        sig_params.deinit()
+        sig_param_spans.deinit()
+        structs.deinit()
+        enums.deinit()
+        nominals.deinit()
+        option_memo.deinit()
+        result_memo.deinit()
+        struct_assoc_order.deinit()
+        fn_order.deinit()
+        extern_order.deinit()
         link_libs.deinit()
         link_uses.deinit()
         send_overrides.deinit()
         send_override_seen.deinit()
+        ffi_memo.deinit()
+        export_list.deinit()
+        export_uses.deinit()
         top_items.deinit()
-        structs.deinit()
-        enums.deinit()
-        nominals.deinit()
-        fn_order.deinit()
-        extern_order.deinit()
-        satisfies_pending.deinit()
+        too_large_reported.deinit()
+        literal_topics.deinit()
+        type_topics.deinit()
+        cycle_reported.deinit()
+        closure_fns.deinit()
+        error_sets.deinit()
+        recursive_results.deinit()
+        set_errors_reported.deinit()
+        t031_reported.deinit()
+        checking_fns.deinit()
+        checking_serials.deinit()
+        checking_needs.deinit()
+        checking_needed_at.deinit()
+        block_chain.deinit()
+        block_via.deinit()
+        instances.deinit()
+        instance_order.deinit()
+        instantiating.deinit()
+        hfn_syms.deinit()
+        evaluations.deinit()
+        instance_calls.deinit()
+        arg_texts.deinit()
+        sig_cycles.deinit()
+        memo.deinit()
+        pending_types.deinit()
+        link_owners.deinit()
+        type_owners.deinit()
+        lazy_fns.deinit()
+        constructed.deinit()
+        made_at.deinit()
+        made_arg_spans.deinit()
+        param_types_evaluating.deinit()
+        ctor_cache.deinit()
+        prechecks.deinit()
+        const_unsafe.deinit()
+        type_calls.deinit()
+        member_uses.deinit()
+        soft_shadows.deinit()
+        defining.deinit()
+        reflect_uses.deinit()
+        compile_errors.deinit()
+        this_uses.deinit()
+        embedded.deinit()
+        embed_uses.deinit()
+        embed_reported.deinit()
+        expansions.deinit()
+        expanding.deinit()
+        type_expansions.deinit()
+        expansion_uses.deinit()
+        type_uses.deinit()
+        raw_token_args.deinit()
+        relexed.deinit()
+        satisfies_queue.deinit()
         pending_send.deinit()
+        satisfies_pending.deinit()
+        satisfies_done.deinit()
+        declared_failed.deinit()
+        satisfies_listed.deinit()
+        interfaces.deinit()
+        sig_memo.deinit()
+        satisfy_memo.deinit()
+        default_instances.deinit()
+        default_templates.deinit()
+        item_params.deinit()
+        member_stubs.deinit()
+        iface_uses.deinit()
+        free_items.deinit()
+        sig_unknown.deinit()
+        defaults_checked.deinit()
+        member_bindings.deinit()
+        binding_owner.deinit()
+        view_infos.deinit()
+        vtables.deinit()
+        vtable_list.deinit()
+        vtable_failed.deinit()
+        ldyn_fns.deinit()
+        ldyn_symbols.deinit()
+        ldyn_uses.deinit()
+        view_uses.deinit()
+        untaken_errors.deinit()
+        untaken_keys.deinit()
+        untaken_uses.deinit()
+        untaken_use_keys.deinit()
+        untaken_use_branch.deinit()
+        checked_branches.deinit()
+        test_roots.deinit()
+        test_syms.deinit()
+        test_items.deinit()
+        test_list.deinit()
         ds
     }
 
@@ -201,19 +924,115 @@ pub const Checker = linear struct {
     pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
     pub fn modules(self: &mut Self) &mut List(ModId) { &mut self.modules }
     pub fn reported_once(self: &mut Self) &mut List(OnceKey) { &mut self.reported_once }
+    pub fn sig_params(self: &mut Self) &mut OrderedMap(NameId, TypeId) { &mut self.sig_params }
+    pub fn sig_param_spans(self: &mut Self) &mut OrderedMap(NameId, Span) { &mut self.sig_param_spans }
+    pub fn structs(self: &mut Self) &mut List(TypeId) { &mut self.structs }
+    pub fn enums(self: &mut Self) &mut List(TypeId) { &mut self.enums }
+    pub fn nominals(self: &mut Self) &mut List(TypeId) { &mut self.nominals }
+    pub fn option_memo(self: &mut Self) &mut OrderedMap(TypeId, TypeId) { &mut self.option_memo }
+    pub fn result_memo(self: &mut Self) &mut OrderedMap(u64, TypeId) { &mut self.result_memo }
+    pub fn struct_assoc_order(self: &mut Self) &mut List(AssocEntry) { &mut self.struct_assoc_order }
+    pub fn fn_order(self: &mut Self) &mut List(SymId) { &mut self.fn_order }
+    pub fn extern_order(self: &mut Self) &mut List(SymId) { &mut self.extern_order }
     pub fn link_libs(self: &mut Self) &mut List(Text) { &mut self.link_libs }
     pub fn link_uses(self: &mut Self) &mut List(LinkUse) { &mut self.link_uses }
     pub fn send_overrides(self: &mut Self) &mut List(SendOverride) { &mut self.send_overrides }
     pub fn send_override_seen(self: &mut Self) &mut OrderedSet(u64) { &mut self.send_override_seen }
+    pub fn ffi_memo(self: &mut Self) &mut OrderedMap(TypeId, u32) { &mut self.ffi_memo }
+    pub fn export_list(self: &mut Self) &mut List(ExportEntry) { &mut self.export_list }
+    pub fn export_uses(self: &mut Self) &mut List(SpanText) { &mut self.export_uses }
     pub fn top_items(self: &mut Self) &mut OrderedSet(NodeId) { &mut self.top_items }
-    pub fn structs(self: &mut Self) &mut List(TypeId) { &mut self.structs }
-    pub fn enums(self: &mut Self) &mut List(TypeId) { &mut self.enums }
-    pub fn nominals(self: &mut Self) &mut List(TypeId) { &mut self.nominals }
-    pub fn fn_order(self: &mut Self) &mut List(SymId) { &mut self.fn_order }
-    pub fn extern_order(self: &mut Self) &mut List(SymId) { &mut self.extern_order }
-    pub fn satisfies_pending(self: &mut Self) &mut List(TypeId) { &mut self.satisfies_pending }
-    pub fn pending_send(self: &mut Self) &mut List(TypeId) { &mut self.pending_send }
+    pub fn too_large_reported(self: &mut Self) &mut OrderedSet(TypeId) { &mut self.too_large_reported }
+    pub fn literal_topics(self: &mut Self) &mut List(SpanNode) { &mut self.literal_topics }
+    pub fn type_topics(self: &mut Self) &mut List(TopicCtx) { &mut self.type_topics }
+    pub fn cycle_reported(self: &mut Self) &mut OrderedSet(SymId) { &mut self.cycle_reported }
+    pub fn closure_fns(self: &mut Self) &mut List(NodeId) { &mut self.closure_fns }
+    pub fn error_sets(self: &mut Self) &mut List(TypeId) { &mut self.error_sets }
+    pub fn recursive_results(self: &mut Self) &mut List(SymNode) { &mut self.recursive_results }
+    pub fn set_errors_reported(self: &mut Self) &mut List(SetErrorKey) { &mut self.set_errors_reported }
+    pub fn t031_reported(self: &mut Self) &mut OrderedSet(u64) { &mut self.t031_reported }
+    pub fn checking_fns(self: &mut Self) &mut List(SymId) { &mut self.checking_fns }
+    pub fn checking_serials(self: &mut Self) &mut List(u32) { &mut self.checking_serials }
+    pub fn checking_needs(self: &mut Self) &mut List(TypeId) { &mut self.checking_needs }
+    pub fn checking_needed_at(self: &mut Self) &mut List(Span) { &mut self.checking_needed_at }
+    pub fn block_chain(self: &mut Self) &mut List(TypeId) { &mut self.block_chain }
+    pub fn block_via(self: &mut Self) &mut List(Span) { &mut self.block_via }
+    pub fn instances(self: &mut Self) &mut OrderedMap(NameId, SymId) { &mut self.instances }
+    pub fn instance_order(self: &mut Self) &mut List(SymId) { &mut self.instance_order }
+    pub fn instantiating(self: &mut Self) &mut List(SpanText) { &mut self.instantiating }
+    pub fn hfn_syms(self: &mut Self) &mut OrderedMap(NodeId, SymId) { &mut self.hfn_syms }
+    pub fn evaluations(self: &mut Self) &mut List(Span) { &mut self.evaluations }
+    pub fn instance_calls(self: &mut Self) &mut List(SpanText) { &mut self.instance_calls }
+    pub fn arg_texts(self: &mut Self) &mut OrderedMap(NameId, ArgTexts) { &mut self.arg_texts }
+    pub fn sig_cycles(self: &mut Self) &mut OrderedSet(SymId) { &mut self.sig_cycles }
+    pub fn memo(self: &mut Self) &mut OrderedMap(NameId, u32) { &mut self.memo }
+    pub fn pending_types(self: &mut Self) &mut List(TypeId) { &mut self.pending_types }
+    pub fn link_owners(self: &mut Self) &mut List(OwnerEntry) { &mut self.link_owners }
+    pub fn type_owners(self: &mut Self) &mut List(OwnerEntry) { &mut self.type_owners }
+    pub fn lazy_fns(self: &mut Self) &mut List(SymId) { &mut self.lazy_fns }
+    pub fn constructed(self: &mut Self) &mut List(TypeId) { &mut self.constructed }
+    pub fn made_at(self: &mut Self) &mut OrderedMap(TypeId, Span) { &mut self.made_at }
+    pub fn made_arg_spans(self: &mut Self) &mut OrderedMap(u64, Span) { &mut self.made_arg_spans }
+    pub fn param_types_evaluating(self: &mut Self) &mut OrderedSet(u64) { &mut self.param_types_evaluating }
+    pub fn ctor_cache(self: &mut Self) &mut OrderedMap(NodeId, u32) { &mut self.ctor_cache }
+    pub fn prechecks(self: &mut Self) &mut List(NodeId) { &mut self.prechecks }
+    pub fn const_unsafe(self: &mut Self) &mut List(NodeId) { &mut self.const_unsafe }
+    pub fn type_calls(self: &mut Self) &mut List(SpanType) { &mut self.type_calls }
+    pub fn member_uses(self: &mut Self) &mut List(SpanNode) { &mut self.member_uses }
+    pub fn soft_shadows(self: &mut Self) &mut List(SpanText2) { &mut self.soft_shadows }
+    pub fn defining(self: &mut Self) &mut OrderedSet(SymId) { &mut self.defining }
+    pub fn reflect_uses(self: &mut Self) &mut List(SpanTypeText2) { &mut self.reflect_uses }
+    pub fn compile_errors(self: &mut Self) &mut List(SpanText) { &mut self.compile_errors }
+    pub fn this_uses(self: &mut Self) &mut List(SpanType) { &mut self.this_uses }
+    pub fn embedded(self: &mut Self) &mut OrderedMap(u64, u32) { &mut self.embedded }
+    pub fn embed_uses(self: &mut Self) &mut List(SpanTypeText2) { &mut self.embed_uses }
+    pub fn embed_reported(self: &mut Self) &mut List(OnceKey) { &mut self.embed_reported }
+    pub fn expansions(self: &mut Self) &mut List(u32) { &mut self.expansions }
+    pub fn expanding(self: &mut Self) &mut List(u32) { &mut self.expanding }
+    pub fn type_expansions(self: &mut Self) &mut OrderedMap(NodeId, u32) { &mut self.type_expansions }
+    pub fn expansion_uses(self: &mut Self) &mut List(ExpansionUse) { &mut self.expansion_uses }
+    pub fn type_uses(self: &mut Self) &mut List(SpanTypeText) { &mut self.type_uses }
+    pub fn raw_token_args(self: &mut Self) &mut List(Span) { &mut self.raw_token_args }
+    pub fn relexed(self: &mut Self) &mut OrderedMap(u32, u32) { &mut self.relexed }
+    pub fn satisfies_queue(self: &mut Self) &mut List(SatisfiesItem) { &mut self.satisfies_queue }
+    pub fn pending_send(self: &mut Self) &mut List(PendingSend) { &mut self.pending_send }
+    pub fn satisfies_pending(self: &mut Self) &mut OrderedSet(TypeId) { &mut self.satisfies_pending }
+    pub fn satisfies_done(self: &mut Self) &mut OrderedSet(u64) { &mut self.satisfies_done }
+    pub fn declared_failed(self: &mut Self) &mut OrderedSet(u64) { &mut self.declared_failed }
+    pub fn satisfies_listed(self: &mut Self) &mut OrderedMap(u64, Span) { &mut self.satisfies_listed }
+    pub fn interfaces(self: &mut Self) &mut List(TypeId) { &mut self.interfaces }
+    pub fn sig_memo(self: &mut Self) &mut OrderedMap(u64, u32) { &mut self.sig_memo }
+    pub fn satisfy_memo(self: &mut Self) &mut OrderedMap(u64, u32) { &mut self.satisfy_memo }
+    pub fn default_instances(self: &mut Self) &mut OrderedMap(NameId, SymId) { &mut self.default_instances }
+    pub fn default_templates(self: &mut Self) &mut OrderedMap(u64, SymId) { &mut self.default_templates }
+    pub fn item_params(self: &mut Self) &mut OrderedMap(u64, TypeId) { &mut self.item_params }
+    pub fn member_stubs(self: &mut Self) &mut OrderedMap(u64, NodeId) { &mut self.member_stubs }
+    pub fn iface_uses(self: &mut Self) &mut List(SpanTypeText) { &mut self.iface_uses }
+    pub fn free_items(self: &mut Self) &mut OrderedSet(u64) { &mut self.free_items }
+    pub fn sig_unknown(self: &mut Self) &mut OrderedSet(u64) { &mut self.sig_unknown }
+    pub fn defaults_checked(self: &mut Self) &mut OrderedSet(u64) { &mut self.defaults_checked }
+    pub fn member_bindings(self: &mut Self) &mut OrderedMap(u64, u32) { &mut self.member_bindings }
+    pub fn binding_owner(self: &mut Self) &mut List(u32) { &mut self.binding_owner }
+    pub fn view_infos(self: &mut Self) &mut OrderedMap(TypeId, u32) { &mut self.view_infos }
+    pub fn vtables(self: &mut Self) &mut OrderedMap(u64, NodeId) { &mut self.vtables }
+    pub fn vtable_list(self: &mut Self) &mut List(NodeId) { &mut self.vtable_list }
+    pub fn vtable_failed(self: &mut Self) &mut OrderedSet(u64) { &mut self.vtable_failed }
+    pub fn ldyn_fns(self: &mut Self) &mut List(NodeId) { &mut self.ldyn_fns }
+    pub fn ldyn_symbols(self: &mut Self) &mut OrderedSet(NameId) { &mut self.ldyn_symbols }
+    pub fn ldyn_uses(self: &mut Self) &mut List(SpanType2Text) { &mut self.ldyn_uses }
+    pub fn view_uses(self: &mut Self) &mut List(SpanType2Text) { &mut self.view_uses }
+    pub fn untaken_errors(self: &mut Self) &mut List(u32) { &mut self.untaken_errors }
+    pub fn untaken_keys(self: &mut Self) &mut OrderedSet(u64) { &mut self.untaken_keys }
+    pub fn untaken_uses(self: &mut Self) &mut List(UntakenUse) { &mut self.untaken_uses }
+    pub fn untaken_use_keys(self: &mut Self) &mut List(Span) { &mut self.untaken_use_keys }
+    pub fn untaken_use_branch(self: &mut Self) &mut List(SpanPair) { &mut self.untaken_use_branch }
+    pub fn checked_branches(self: &mut Self) &mut List(Span) { &mut self.checked_branches }
+    pub fn test_roots(self: &mut Self) &mut List(ModId) { &mut self.test_roots }
+    pub fn test_syms(self: &mut Self) &mut List(SymId) { &mut self.test_syms }
+    pub fn test_items(self: &mut Self) &mut List(NodeId) { &mut self.test_items }
+    pub fn test_list(self: &mut Self) &mut List(NodeId) { &mut self.test_list }
 }
+
 
 /// Out of memory at a push: `Abort.Internal` (CONVENTIONS "Errors").
 pub fn oom(r: mem.AllocError!void) Abort!void {
@@ -268,10 +1087,16 @@ pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label:
 /// Makes `ms` the current module (`ids.NONE` keeps it); returns the
 /// previous one for `leave`.
 pub fn enter(ck: &mut Checker, ms: ModId) ModId {
-    let prev = ck.v.module
-    if ms != ids.NONE { ck.v().module = ms }
+    let prev = ck.v.scope
+    if ms != ids.NONE {
+        ck.v().scope = ms
+        ck.v().module = ms
+    }
     prev
 }
 
 /// `Checker.leave`.
-pub fn leave(ck: &mut Checker, prev: ModId) void { ck.v().module = prev }
+pub fn leave(ck: &mut Checker, prev: ModId) void {
+    ck.v().scope = prev
+    ck.v().module = prev
+}
