@@ -60,3 +60,20 @@ likely/unlikely, forced inlining and `noinline` on slow paths if absent (each a 
 (mimalloc's tests as a reference).  Not chosen: a full port of mimalloc (about 8-10k lines of almost entirely
 `unsafe` code, upstream fixes and tuning lost, our own security hardening to maintain).  Also a useful large
 `unsafe`-heavy program for testing charmc.  Revisit after 8z (bootstrap).
+
+**User-provided process allocators (user 2026-11-07: "would want to easily allow the user to provide their own").**
+Today a user can already write a `mem.RawAllocator` and pass it explicitly (tests/run/std_user_allocator.charmi),
+but cannot replace the process allocator that `env.allocator()` returns, nor what C libraries get.  Make that a
+one-liner, designed with the same mechanism the built-in choices use (platform malloc, the correctness allocator,
+the future mimalloc-style one), so they are just three pre-made instances of it:
+- the root package names it, e.g. `[build] allocator = "app.alloc.Mine"` in charmi.toml (or a `pub const
+  process_allocator = ...` declaration in the main module, as Rust's `#[global_allocator]`): any type satisfying
+  `mem.RawAllocator` plus a zero-state requirement (usable before `main`, from any thread, never freed);
+- `--c-malloc=process` (or `program`) routes the C malloc family to that same allocator in static builds, reusing
+  7g's export machinery (std/heap/cexport.charmi), so one allocator serves Charmi and C;
+- `--leak-check` wraps whatever allocator is chosen (counting layer) instead of replacing it, so a user allocator
+  still gets leak reports;
+- checked like the built-ins: thread-safety required (`Sync`), stack bound (P007) of its methods within what a C
+  caller leaves (D-336), no allocation from inside itself;
+- follows CLAUDE.md's ergonomics gate (before/after: swapping in an arena-per-request or a bump allocator for a
+  short-lived tool should be one line).
