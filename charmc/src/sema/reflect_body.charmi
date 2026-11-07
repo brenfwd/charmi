@@ -1,0 +1,1378 @@
+// sema/reflect_body: the BodyChecker's reflection and intrinsic rows (slice
+// 8r; charmi0 sema.py `reflect_hir` .. `check_reflect_has`,
+// `check_view_const` .. `check_is_numeric`, `check_runtime_intrinsic`,
+// `check_typed_intrinsic`; spec 3.2, 3.5, 3.6, 9.4; decisions D-154,
+// D-198, D-201, D-270, D-326, D-354).  Free functions over
+// `ck: &mut Checker, bc: &mut BodyChecker` (D-700); AST nodes are 8j's
+// `ids.NodeId` (u32), as coerce / variants take them.
+//
+// The comptime evaluations these rows call (`static_hir`, `comptime_bytes`,
+// `comptime_u8`, `comptime_arg_value`) are 8q's and the build target
+// (`Checker.target`, `BodyChecker.features`) 8h's: TEMP(8r) shims in
+// sema/pending.charmi until they land.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.HPatKind
+import ids
+import ids.NodeId
+import ids.SymId
+import ids.TypeId
+import reflect as rf
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.builtins
+import sema.calls
+import sema.coerce
+import sema.core
+import sema.expr
+import sema.iface_build
+import sema.interfaces
+import sema.intrinsics
+import sema.linear_dyn
+import sema.macro_util.ReflectStatus
+import sema.paths
+import sema.pending
+import sema.reflect_check
+import sema.state
+import sema.state.Checker
+import sema.temp8j_calls as tk
+import sema.temp8j_variants.Args
+import sema.temp8j_views as tw
+import sema.type_eval
+import sema.variants
+import sema.views
+import std.collections.List
+import std.heap
+import std.mem
+import targets as tg
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+/// `hir.Opaque.kind` of a `ModuleScope` (hir.OPAQUE_CLASSES).
+const OPAQUE_MODULE_SCOPE: u8 = 5
+
+// ---- tables ----
+
+/// One entry of `RUNTIME_INTRINSICS`: (unsafe, parameter names).
+const RtSpec = struct {
+    name: []u8,
+    is_unsafe: bool,
+    params: [6][]u8,
+    n: u32,
+}
+
+// from: sema.RUNTIME_INTRINSICS
+/// The intrinsics called in run-time code (phase 5b): each is checked by
+/// `check_runtime_intrinsic` against its fixed signature and lowered to
+/// `cir.Intrinsic` (`hir.HIntrinsicCall`).
+const RUNTIME_INTRINSICS: [47]RtSpec = [
+    RtSpec { name: "mem.leak", is_unsafe: true, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "mem.uninit", is_unsafe: true, params: ["T", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "mem.copy", is_unsafe: true, params: ["T", "dst", "src", "n", "", ""], n: 4 },
+    RtSpec { name: "mem.set", is_unsafe: true, params: ["dst", "v", "n", "", "", ""], n: 3 },
+    RtSpec { name: "mem.from_raw_parts", is_unsafe: true, params: ["T", "p", "n", "", "", ""], n: 3 },
+    RtSpec { name: "mem.from_raw_parts_mut", is_unsafe: true, params: ["T", "p", "n", "", "", ""], n: 3 },
+    RtSpec { name: "heap.process_state", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "heap.c_state", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "heap.c_free", is_unsafe: true, params: ["p", "size", "", "", "", ""], n: 2 },
+    RtSpec { name: "heap.c_max_align", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "heap.tls_stripe", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "crypto.secure_zero", is_unsafe: false, params: ["buf", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "fiber.switch", is_unsafe: true, params: ["from", "to", "", "", "", ""], n: 2 },
+    RtSpec { name: "fiber.tls_slot", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "sys.errno_location", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "sys.spawn_addchdir", is_unsafe: true, params: ["fa", "path", "", "", "", ""], n: 2 },
+    RtSpec { name: "sys.c_layout", is_unsafe: false, params: ["", "", "", "", "", ""], n: 0 },
+    RtSpec { name: "thread.set_stack_low", is_unsafe: true, params: ["lo", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "math.count_ones", is_unsafe: false, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "math.leading_zeros", is_unsafe: false, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "math.trailing_zeros", is_unsafe: false, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "math.byte_swap", is_unsafe: false, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "math.reverse_bits", is_unsafe: false, params: ["T", "x", "", "", "", ""], n: 2 },
+    RtSpec { name: "float.sqrt", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.floor", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.ceil", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.trunc", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.round", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.round_even", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.abs", is_unsafe: false, params: ["x", "", "", "", "", ""], n: 1 },
+    RtSpec { name: "float.copysign", is_unsafe: false, params: ["x", "y", "", "", "", ""], n: 2 },
+    RtSpec { name: "float.minimum", is_unsafe: false, params: ["x", "y", "", "", "", ""], n: 2 },
+    RtSpec { name: "float.maximum", is_unsafe: false, params: ["x", "y", "", "", "", ""], n: 2 },
+    RtSpec { name: "float.fma", is_unsafe: false, params: ["x", "y", "z", "", "", ""], n: 3 },
+    RtSpec { name: "atomic.load", is_unsafe: true, params: ["T", "p", "order", "", "", ""], n: 3 },
+    RtSpec { name: "atomic.store", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.swap", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.cmpxchg", is_unsafe: true, params: ["T", "p", "expected", "new", "order", "fail"], n: 6 },
+    RtSpec { name: "atomic.cmpxchg_weak", is_unsafe: true, params: ["T", "p", "expected", "new", "order", "fail"], n: 6 },
+    RtSpec { name: "atomic.add", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.sub", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.and", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.or", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.xor", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.max", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.min", is_unsafe: true, params: ["T", "p", "v", "order", "", ""], n: 4 },
+    RtSpec { name: "atomic.fence", is_unsafe: false, params: ["order", "", "", "", "", ""], n: 1 },
+]
+
+// from: sema.MATH_INT_INTRINSICS
+/// The integer bit operations (phase 5g, D-270): `fn _(comptime T: type,
+/// x: T)`; the first three return `u32`, the last two `T`.
+const MATH_INT_INTRINSICS: [5][]u8 = [
+    "math.count_ones",
+    "math.leading_zeros",
+    "math.trailing_zeros",
+    "math.byte_swap",
+    "math.reverse_bits",
+]
+
+// from: sema.MATH_FLOAT_INTRINSICS
+/// The IEEE-exact float operations (phase 5g, D-270) and their arity; the
+/// types are read from the declaration.
+const MathFloat = struct { name: []u8, arity: u32 }
+const MATH_FLOAT_INTRINSICS: [11]MathFloat = [
+    MathFloat { name: "float.sqrt", arity: 1 },
+    MathFloat { name: "float.floor", arity: 1 },
+    MathFloat { name: "float.ceil", arity: 1 },
+    MathFloat { name: "float.trunc", arity: 1 },
+    MathFloat { name: "float.round", arity: 1 },
+    MathFloat { name: "float.round_even", arity: 1 },
+    MathFloat { name: "float.abs", arity: 1 },
+    MathFloat { name: "float.copysign", arity: 2 },
+    MathFloat { name: "float.minimum", arity: 2 },
+    MathFloat { name: "float.maximum", arity: 2 },
+    MathFloat { name: "float.fma", arity: 3 },
+]
+
+/// One entry of `TYPED_INTRINSICS`: (unsafe, parameter names, parameter
+/// types -- "comptime ..." for a constant argument --, result type), as
+/// the declaration's types print.
+const TypedSpec = struct {
+    name: []u8,
+    is_unsafe: bool,
+    params: [4][]u8,
+    types: [4][]u8,
+    n: u32,
+    ret: []u8,
+}
+
+const NO4: [4][]u8 = ["", "", "", ""]
+
+// from: sema.TYPED_INTRINSICS
+/// The intrinsics of std.target, std.arch (and std.arch.x86 /
+/// std.arch.aarch64) and std.hint (phase 5.3, spec 3.6, D-326).
+const TYPED_INTRINSICS: [22]TypedSpec = [
+    TypedSpec { name: "target.arch", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "TargetArch" },
+    TypedSpec { name: "target.os", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "TargetOs" },
+    TypedSpec { name: "target.cpu", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "[]u8" },
+    TypedSpec { name: "target.is_static", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "bool" },
+    TypedSpec { name: "heap.leak_checked", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "bool" },
+    TypedSpec {
+        name: "target.has_feature",
+        is_unsafe: false,
+        params: ["name", "", "", ""],
+        types: ["comptime []u8", "", "", ""],
+        n: 1,
+        ret: "bool",
+    },
+    TypedSpec {
+        name: "arch.cpu_has",
+        is_unsafe: false,
+        params: ["name", "", "", ""],
+        types: ["comptime []u8", "", "", ""],
+        n: 1,
+        ret: "bool",
+    },
+    TypedSpec { name: "hint.likely", is_unsafe: false, params: ["c", "", "", ""], types: ["bool", "", "", ""], n: 1, ret: "bool" },
+    TypedSpec { name: "hint.unlikely", is_unsafe: false, params: ["c", "", "", ""], types: ["bool", "", "", ""], n: 1, ret: "bool" },
+    TypedSpec { name: "hint.assume", is_unsafe: true, params: ["c", "", "", ""], types: ["bool", "", "", ""], n: 1, ret: "void" },
+    TypedSpec { name: "hint.unreachable", is_unsafe: true, params: NO4, types: NO4, n: 0, ret: "never" },
+    TypedSpec {
+        name: "hint.prefetch_at",
+        is_unsafe: false,
+        params: ["p", "offset", "write", "locality"],
+        types: ["*u8", "usize", "comptime bool", "comptime u32"],
+        n: 4,
+        ret: "void",
+    },
+    TypedSpec {
+        name: "x86.pshufb",
+        is_unsafe: false,
+        params: ["a", "b", "", ""],
+        types: ["Vector(16, u8)", "Vector(16, u8)", "", ""],
+        n: 2,
+        ret: "Vector(16, u8)",
+    },
+    TypedSpec { name: "x86.crc32c_u8", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u8", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "x86.crc32c_u16", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u16", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "x86.crc32c_u32", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u32", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "x86.crc32c_u64", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u64", "u64", "", ""], n: 2, ret: "u64" },
+    TypedSpec {
+        name: "aarch64.tbl1",
+        is_unsafe: false,
+        params: ["t", "idx", "", ""],
+        types: ["Vector(16, u8)", "Vector(16, u8)", "", ""],
+        n: 2,
+        ret: "Vector(16, u8)",
+    },
+    TypedSpec { name: "aarch64.crc32b", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u8", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "aarch64.crc32h", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u16", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "aarch64.crc32w", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u32", "", ""], n: 2, ret: "u32" },
+    TypedSpec { name: "aarch64.crc32x", is_unsafe: false, params: ["crc", "x", "", ""], types: ["u32", "u64", "", ""], n: 2, ret: "u32" },
+]
+
+/// The reflection members a constrained parameter answers per instance
+/// (D-199).
+const PER_INSTANCE: [7][]u8 = ["size", "align", "linear", "view", "has", "name", "kind_of"]
+
+/// `RUNTIME_INTRINSICS[name]`.
+fn runtime_spec(name: []u8) ?RtSpec {
+    var i: usize = 0
+    while i < RUNTIME_INTRINSICS.len {
+        let s = RUNTIME_INTRINSICS.get(i) ?? return None
+        if eq(s.name, name) { return Some(*s) }
+        i += 1
+    }
+    None
+}
+
+/// `name in RUNTIME_INTRINSICS`.
+pub fn is_runtime_intrinsic(name: []u8) bool { runtime_spec(name).is_some() }
+
+/// `TYPED_INTRINSICS[name]`.
+fn typed_spec(name: []u8) ?TypedSpec {
+    var i: usize = 0
+    while i < TYPED_INTRINSICS.len {
+        let s = TYPED_INTRINSICS.get(i) ?? return None
+        if eq(s.name, name) { return Some(*s) }
+        i += 1
+    }
+    None
+}
+
+/// `name in TYPED_INTRINSICS`.
+pub fn is_typed_intrinsic(name: []u8) bool { typed_spec(name).is_some() }
+
+fn is_math_float(name: []u8) bool {
+    var i: usize = 0
+    while i < MATH_FLOAT_INTRINSICS.len {
+        let s = MATH_FLOAT_INTRINSICS.get(i) ?? return false
+        if eq(s.name, name) { return true }
+        i += 1
+    }
+    false
+}
+
+// ---- helpers ----
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn say(ck: &mut Checker, s: []u8) Abort!void { state.say(ck, s) }
+
+fn say_text(ck: &mut Checker, t: Text) Abort!void { state.say_text(ck, t) }
+
+fn say_ty(ck: &mut Checker, t: TypeId) Abort!void { state.say_ty(ck, t) }
+
+fn take(ck: &mut Checker) Abort!Text { state.take(ck) }
+
+fn txt(ck: &mut Checker, s: []u8) Abort!Text { state.txt(ck, s) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn in_names(names: [][]u8, s: []u8) bool {
+    for n in names { if eq(n, s) { return true } }
+    false
+}
+
+fn report(ck: &mut Checker, code: []u8, m: Text, sp: Span, l: Text, help: ?Text) Abort!void {
+    state.error_full(ck, code, m, Some(sp), l, &NO_LABELS, &NO_NOTES, help)
+}
+
+fn err_expr(ck: &mut Checker, sp: Span) Abort!ExprId { expr.err_expr(ck, sp) }
+
+fn hty(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+fn hspan(ck: &Checker, h: ExprId) Span {
+    match ck.hir.expr(h) {
+        Some(x) => x.span,
+        None => diagnostics.span(0, 0, 0),
+    }
+}
+
+fn node_span(ck: &Checker, n: NodeId) Span { expr.node_span(ck, ast.NodeId { i: n }) }
+
+/// The `ast.Field` `e` and its span.
+fn field_of(ck: &Checker, e: NodeId) ?(ast.Field, Span) {
+    let n = ck.ast.get(ast.NodeId { i: e }) ?? return None
+    match n.kind {
+        Kind.Field(f) => Some((f, n.span)),
+        _ => None,
+    }
+}
+
+/// The `ast.Call` `e` and its span.
+fn call_of(ck: &Checker, e: NodeId) ?(ast.Call, Span) {
+    let n = ck.ast.get(ast.NodeId { i: e }) ?? return None
+    match n.kind {
+        Kind.Call(c) => Some((c, n.span)),
+        _ => None,
+    }
+}
+
+fn args_of(c: ast.Call) Args { Args { start: c.args.start, len: c.args.len } }
+
+/// `args[1:]`.
+fn tail_args(a: Args) Args {
+    if a.len == 0 { return a }
+    Args { start: a.start +% 1, len: a.len - 1 }
+}
+
+/// `e.args[k]`.
+fn arg_at(ck: &Checker, c: ast.Call, k: u32) Abort!NodeId {
+    match ck.ast.list(c.args).get(k as usize) {
+        Some(n) => Ok(n.i),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// The `FnSym` of symbol `s`.
+fn fn_sym(ck: &Checker, s: SymId) ?resolve.FnSym {
+    match ck.res.sym(s)?.kind {
+        SymKind.Fn(f) => Some(f),
+        _ => None,
+    }
+}
+
+fn opaque(ck: &mut Checker, ty: TypeId, sp: Span) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, HExprKind.Opaque(hir.HOpaque { reads: hir.NO_IDS, moves: hir.NO_IDS, forget: None }))
+}
+
+fn bool_lit(ck: &mut Checker, sp: Span, v: bool) Abort!ExprId {
+    ck.hir().add_expr(types.BOOL, sp, HExprKind.BoolLit(hir.HBoolLit { value: v }))
+}
+
+fn int_lit(ck: &mut Checker, ty: TypeId, sp: Span, v: u128) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, HExprKind.IntLit(hir.HIntLit { value: hir.IntVal { neg: false, mag: v }, is_char: false }))
+}
+
+fn type_value(ck: &mut Checker, sp: Span, t: TypeId) Abort!ExprId {
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeValue(hir.HTypeValue { value: t }))
+}
+
+/// `hir.HReflect(ty, span, member, operand, arg, self.c.scope)`.
+fn mk_reflect(
+    ck: &mut Checker,
+    ty: TypeId,
+    sp: Span,
+    member: Text,
+    operand: ExprId,
+    arg: ?ExprId,
+) Abort!ExprId {
+    let module = hir.Opaque { kind: OPAQUE_MODULE_SCOPE, i: ck.v.scope }
+    ck.hir().add_expr(ty, sp, HExprKind.Reflect(hir.HReflect { member: member, operand: operand, arg: arg, module: module }))
+}
+
+/// `hir.HIntrinsicCall(ret, span, name, args, targ)`.
+fn mk_intrinsic(
+    ck: &mut Checker,
+    ret: TypeId,
+    sp: Span,
+    name: Text,
+    args: []u32,
+    targ: ?TypeId,
+) Abort!ExprId {
+    let run = ck.hir().run(args)?
+    ck.hir().add_expr(ret, sp, HExprKind.IntrinsicCall(hir.HIntrinsicCall { name: name, args: run, type_arg: targ }))
+}
+
+/// `h` is `hir.HTypeValue`: its type.
+fn type_value_of(ck: &Checker, h: ExprId) ?TypeId {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.TypeValue(v) => Some(v.value),
+        _ => None,
+    }
+}
+
+/// `h` is an `HMakeEnum` without payload: its variant.
+fn unit_variant(ck: &Checker, h: ExprId) ?i64 {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.MakeEnum(m) => if m.payload.is_none() { Some(m.variant) } else { None },
+        _ => None,
+    }
+}
+
+/// `isinstance(h, hir.HIntLit) and h.value >= n`.
+fn int_lit_at_least(ck: &Checker, h: ExprId, n: u128) bool {
+    let x = ck.hir.expr(h) ?? return false
+    match x.kind {
+        HExprKind.IntLit(v) => not v.value.neg and v.value.mag >= n,
+        _ => false,
+    }
+}
+
+/// The bytes of the string literal `h` (`literal_bytes`) into `out`.
+fn lit_bytes(ck: &Checker, h: ExprId, out: &mut List(u8)) Abort!bool {
+    let lb = linear_dyn.literal_bytes(&ck.hir, h) ?? return Ok(false)
+    let all = ck.ds.get_text(lb.text)
+    let s = all.slice(lb.start as usize, (lb.start as usize) +% (lb.len as usize)) ?? return Err(Abort.Internal)
+    oom(out.extend_from_slice(s))?
+    Ok(true)
+}
+
+/// "`" + source_text(sp) + "`".
+fn quoted_source(ck: &mut Checker, sp: Span) Abort!Text {
+    say(ck, "`")?
+    state.say_source(ck, sp)?
+    say(ck, "`")?
+    take(ck)
+}
+
+/// T002 of an intrinsic call: "`Q` takes N argument(s) but M was/were
+/// given" (`was` when the call has one argument).
+fn t002(ck: &mut Checker, q: Text, want: u32, given: u64, nargs: u32, sp: Span) Abort!void {
+    let plural: []u8 = if want == 1 { "" } else { "s" }
+    say(ck, "`")?
+    say_text(ck, q)?
+    say(ck, "` takes ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    say(ck, " but ")?
+    state.say_u64(ck, given)?
+    say(ck, if nargs == 1 { " was given" } else { " were given" })?
+    let m = take(ck)?
+    say(ck, "expected ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    let l = take(ck)?
+    report(ck, "T002", m, sp, l, None)
+}
+
+/// "`name` takes one argument (`what`) but N was/were given" (`has`,
+/// `satisfies`).
+fn t002_one(ck: &mut Checker, name: []u8, what: []u8, n: u32, sp: Span, label: []u8) Abort!void {
+    say(ck, "`")?
+    say(ck, name)?
+    say(ck, "` takes one argument (")?
+    say(ck, what)?
+    say(ck, ") but ")?
+    state.say_u64(ck, n as u64)?
+    say(ck, if n == 1 { " was" } else { " were" })?
+    say(ck, " given")?
+    let m = take(ck)?
+    let l = txt(ck, label)?
+    report(ck, "T002", m, sp, l, None)
+}
+
+/// `self.require_unsafe(f"call to unsafe function `{q}`", span)`.
+fn require_unsafe_call(ck: &mut Checker, bc: &mut BodyChecker, q: Text, sp: Span) Abort!void {
+    say(ck, "call to unsafe function `")?
+    say_text(ck, q)?
+    say(ck, "`")?
+    let what = take(ck)?
+    calls.require_unsafe(ck, bc, what, sp)
+}
+
+/// T001 "`Q` takes an integer type, found `T`" at `sp`.
+fn t001_int(ck: &mut Checker, q: Text, t: TypeId, sp: Span) Abort!void {
+    say(ck, "`")?
+    say_text(ck, q)?
+    say(ck, "` takes an integer type, found `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = txt(ck, "expected an integer type")?
+    report(ck, "T001", m, sp, l, None)
+}
+
+/// `h = self.expr_to(a, ty)`; `ok = False` on an error; `args.append(h)`.
+fn take_arg(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    k: u32,
+    ty: TypeId,
+    ok: &mut bool,
+    args: &mut List(ExprId),
+) Abort!void {
+    let a = arg_at(ck, c, k)?
+    let h = coerce.expr_to(ck, bc, a, ty)?
+    if core.is_err(hty(ck, h)) { *ok = false }
+    oom(args.push(h))
+}
+
+// ---- reflection members ----
+
+// port-partial: sema.BodyChecker.reflect_hir (8r in progress: static_hir is 8q's, a TEMP(8r) shim)
+/// `T.member` (or `T.has(name)`) of a type known now, as HIR.
+pub fn reflect_hir(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    member: []u8,
+    t: TypeId,
+    arg: ?[]u8,
+    span: Span,
+    name_span: Span,
+) Abort!ExprId {
+    let out = reflect_check.reflect(ck, member, t, arg, span, name_span, false, bc.v.precheck, ids.NONE)?
+    match out.status {
+        ReflectStatus.Unknown => {
+            var per_instance = false
+            if types.contains_closed_param(&ck.ts, t)? {
+                if not types.contains_open_param(&ck.ts, t)? {
+                    per_instance = in_names(&PER_INSTANCE, member)
+                }
+            }
+            if per_instance {
+                // Of a constrained parameter: a value of the member's type,
+                // known per instance (decisions D-199).
+                let mt = reflect_check.member_type(ck, member)?
+                return opaque(ck, mt, span)
+            }
+            return opaque(ck, types.ANY_FREE, span)  // the generic pre-check (D-159)
+        },
+        ReflectStatus.Error => return err_expr(ck, span),
+        ReflectStatus.Ok => {},
+    }
+    if out.ty == ids.NONE { return err_expr(ck, span) }
+    let what = quoted_source(ck, span)?
+    pending.static_hir(ck, bc, out.value, out.ty, span, what)
+}
+
+// port-partial: sema.BodyChecker.reflect_member (8r in progress)
+/// `T.member` of a type known now (`e.name` in `reflect.MEMBERS`, not
+/// hidden by an associated item or variant).
+pub fn reflect_member(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, e: NodeId) Abort!ExprId {
+    let (f, sp) = field_of(ck, e) ?? return Err(Abort.Internal)
+    var nb = List(u8).init(heap.page())
+    let r = reflect_member_in(ck, bc, t, f, sp, &mut nb)
+    nb.deinit()
+    r
+}
+
+fn reflect_member_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    f: ast.Field,
+    sp: Span,
+    nb: &mut List(u8),
+) Abort!ExprId {
+    oom(nb.extend_from_slice(ck.ast.names.get(f.name)))?
+    if eq(nb.as_slice(), "has") {
+        say(ck, "`")?
+        state.say_source(ck, sp)?
+        say(ck, "` is the reflection function `has`: call it with a name")?
+        let m = take(ck)?
+        let l = txt(ck, "not called")?
+        say(ck, "write `")?
+        state.say_source(ck, sp)?
+        say(ck, "(\"name\")` (spec 3.2, decisions D-154)")?
+        let hp = take(ck)?
+        report(ck, "N004", m, f.name_span, l, Some(hp))?
+        return err_expr(ck, sp)
+    }
+    reflect_hir(ck, bc, nb.as_slice(), t, None, sp, f.name_span)
+}
+
+// port-partial: sema.BodyChecker.reflect_value_member (8r in progress)
+/// `t.member` of a `type` value comptime code computes (`var t: type`,
+/// `f.ty` of a comptime local): `hir.HReflect`, evaluated when the code
+/// runs (D-154).
+pub fn reflect_value_member(ck: &mut Checker, bc: &mut BodyChecker, th: ExprId, e: NodeId) Abort!ExprId {
+    match type_value_of(ck, th) {
+        Some(t) => return variants.check_assoc_value(ck, bc, t, e),
+        None => {},
+    }
+    let (f, sp) = field_of(ck, e) ?? return Err(Abort.Internal)
+    var nb = List(u8).init(heap.page())
+    let r = reflect_value_member_in(ck, bc, th, f, sp, &mut nb)
+    nb.deinit()
+    r
+}
+
+fn reflect_value_member_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    th: ExprId,
+    f: ast.Field,
+    sp: Span,
+    nb: &mut List(u8),
+) Abort!ExprId {
+    oom(nb.extend_from_slice(ck.ast.names.get(f.name)))?
+    let name = nb.as_slice()
+    if not in_names(&rf.MEMBERS, name) or eq(name, "has") {
+        if eq(name, "has") {
+            say(ck, "the reflection function `has` must be called")?
+        } else {
+            say(ck, "no reflection member named `")?
+            say(ck, name)?
+            say(ck, "`")?
+        }
+        say(ck, " on a type computed at compile time")?
+        let m = take(ck)?
+        let l = txt(ck, "not found")?
+        say(ck, "a type known only while comptime code runs has the reflection members ")?
+        var first = true
+        for mb in &rf.MEMBERS {
+            if not first { say(ck, ", ")? }
+            first = false
+            say(ck, "`")?
+            say(ck, mb)?
+            say(ck, "`")?
+        }
+        say(ck, " (decisions D-154)")?
+        let hp = take(ck)?
+        report(ck, "N004", m, f.name_span, l, Some(hp))?
+        return err_expr(ck, sp)
+    }
+    if not expr.in_comptime(bc) {
+        let bsp = expr.node_span(ck, f.base)
+        let what = quoted_source(ck, bsp)?
+        return builtins.runtime_type_expr(ck, bc, bsp, what)
+    }
+    let mt = reflect_check.member_type(ck, name)?
+    let mtext = txt(ck, name)?
+    mk_reflect(ck, mt, sp, mtext, th, None)
+}
+
+// port-partial: sema.BodyChecker.check_reflect_has (8r in progress: comptime_bytes is 8q's, a TEMP(8r) shim)
+/// `T.has(name)` (spec 3.2): true exactly when `T.name` or `x.name`
+/// resolves where it is written (D-154).  `name` is a comptime-known
+/// `[]u8`; in comptime code it may be a value that code computes
+/// (`hir.HReflect`).
+pub fn check_reflect_has(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    callee: NodeId,
+    t: ?TypeId,
+    operand: ?ExprId,
+) Abort!ExprId {
+    var nb = List(u8).init(heap.page())
+    let r = reflect_has_in(ck, bc, e, callee, t, operand, &mut nb)
+    nb.deinit()
+    r
+}
+
+fn reflect_has_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    callee: NodeId,
+    t: ?TypeId,
+    operand: ?ExprId,
+    nb: &mut List(u8),
+) Abort!ExprId {
+    let (c, sp) = call_of(ck, e) ?? return Err(Abort.Internal)
+    let (cf, _) = field_of(ck, callee) ?? return Err(Abort.Internal)
+    if c.args.len != 1 {
+        t002_one(ck, "has", "a name", c.args.len, sp, "expected `T.has(name)`")?
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    let a0 = arg_at(ck, c, 0)?
+    if expr.in_comptime(bc) {
+        let st = ck.ts().slice(types.U8, false)?
+        let arg = coerce.expr_to(ck, bc, a0, st)?
+        if core.is_err(hty(ck, arg)) { return err_expr(ck, sp) }
+        let lit = lit_bytes(ck, arg, nb)?
+        match t {
+            Some(tt) => {
+                if lit { return reflect_hir(ck, bc, "has", tt, Some(nb.as_slice()), sp, cf.name_span) }
+                if bc.v.precheck and types.contains_param(&ck.ts, tt)? {
+                    return opaque(ck, types.ANY_FREE, sp)
+                }
+            },
+            None => {},
+        }
+        let op = match operand {
+            Some(o) => o,
+            None => {
+                let tt = t ?? return Err(Abort.Internal)
+                let bsp = expr.node_span(ck, cf.base)
+                type_value(ck, bsp, tt)?
+            },
+        }
+        let mtext = txt(ck, "has")?
+        return mk_reflect(ck, types.BOOL, sp, mtext, op, Some(arg))
+    }
+    let tt = match t {
+        Some(x) => x,
+        None => return err_expr(ck, sp),
+    }
+    if not pending.comptime_bytes(ck, bc, a0, "evaluating this name", nb)? { return err_expr(ck, sp) }
+    reflect_hir(ck, bc, "has", tt, Some(nb.as_slice()), sp, cf.name_span)
+}
+
+// ---- views, satisfies, TypeKind ----
+
+// port-partial: sema.BodyChecker.check_view_const (8r in progress: `m.text` is the member's types-pool text)
+/// `v.NAME`: an associated constant read through the view's table (spec
+/// 3.5: "Associated constants are stored in the table").
+pub fn check_view_const(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cur: ExprId,
+    dt: TypeId,
+) Abort!ExprId {
+    let (f, sp) = field_of(ck, e) ?? return Err(Abort.Internal)
+    let it = match ck.ts.kind(dt) {
+        Ty.Dyn(d) => d.to,
+        _ => return Err(Abort.Internal),
+    }
+    let info = linear_dyn.view_layout(ck, it)?
+    var nb = List(u8).init(heap.page())
+    let found = match nb.extend_from_slice(ck.ast.names.get(f.name)) {
+        Ok(_) => linear_dyn.view_member(ck, info, nb.as_slice()),
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    nb.deinit()
+    let name = state.sym_text(ck, f.name)?
+    let vm = match found {
+        Some(v) => v,
+        None => {
+            say(ck, "no constant `")?
+            say_text(ck, name)?
+            say(ck, "` in the interface `")?
+            say_ty(ck, it)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = txt(ck, "unknown member")?
+            say(ck, "a `")?
+            say_ty(ck, dt)?
+            say(ck, "` has the methods and constants of `")?
+            say_ty(ck, it)?
+            say(ck, "` only (spec 3.5)")?
+            let hint = take(ck)?
+            let hp = paths.line_start_help(ck, f, Some(hint))?
+            report(ck, "N003", m, f.name_span, l, hp)?
+            return err_expr(ck, sp)
+        },
+    }
+    if vm.is_fn {
+        say(ck, "the method `")?
+        say_ty(ck, it)?
+        say(ck, ".")?
+        say_text(ck, name)?
+        say(ck, "` cannot be used as a value")?
+        let m = take(ck)?
+        let l = txt(ck, "a method, used as a value")?
+        say(ck, "call it: `v.")?
+        say_text(ck, name)?
+        say(ck, "(...)`")?
+        let hp = take(ck)?
+        report(ck, "T003", m, f.name_span, l, Some(hp))?
+        return err_expr(ck, sp)
+    }
+    let reason_ok = match vm.reason {
+        state.Reason.Slot => true,
+        _ => false,
+    }
+    let reason_err = match vm.reason {
+        state.Reason.Error => true,
+        _ => false,
+    }
+    if reason_err or not vm.has_sig { return err_expr(ck, sp) }
+    if not reason_ok {
+        let tvm = tw.view_member(ck, bc, it, name)? ?? return Err(Abort.Internal)
+        views_report_c007(ck, bc, name, f.name_span, dt, tvm)?
+        return err_expr(ck, sp)
+    }
+    if expr.in_comptime(bc) {
+        say(ck, "a constant read through `")?
+        say_ty(ck, dt)?
+        say(ck, "` cannot be evaluated at compile time")?
+        let m = take(ck)?
+        let l = txt(ck, "not evaluable at compile time")?
+        say(ck, "read it on the concrete type, `T.")?
+        say_text(ck, name)?
+        say(ck, "` (decisions D-201)")?
+        let hp = take(ck)?
+        report(ck, "C008", m, sp, l, Some(hp))?
+        return err_expr(ck, sp)
+    }
+    let (miface, mtext) = match ck.ts.members.get(vm.member as usize) {
+        Some(m) => (m.iface, m.text),
+        None => return Err(Abort.Internal),
+    }
+    tw.note_iface_use(ck, bc, f.name_span, miface, name)?
+    let mt = state.ttext_to_ds(ck, mtext)?
+    tw.note_view_use(ck, bc, f.name_span, dt, None, mt)?
+    let ty = vm.ty
+    let index: i64 = if vm.slot == ids.NONE { -1 } else { vm.slot as i64 }
+    if vm.static_ {
+        let rt_ = ck.ts().ref_to(ty, false)?
+        let ptr = ck.hir().add_expr(rt_, sp, HExprKind.ViewConst(hir.HViewConst { view: cur, index: index, name: name }))?
+        return ck.hir().add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: ptr, raw_owned: false }))
+    }
+    ck.hir().add_expr(ty, sp, HExprKind.ViewConst(hir.HViewConst { view: cur, index: index, name: name }))
+}
+
+/// `self.report_c007(e.name, e.name_span, dt, vm, "")`.
+fn views_report_c007(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    at: Span,
+    dt: TypeId,
+    vm: tw.ViewMember,
+) Abort!void {
+    views.report_c007(ck, bc, name, at, dt, vm, false)
+}
+
+// port-partial: sema.BodyChecker.check_reflect_satisfies (8r in progress)
+/// `T.satisfies(I) bool` (spec 3.2, 3.5; D-198): comptime-known for every
+/// type, from the memoized `satisfies`; `I` must be an interface (N005).
+/// On a constrained type parameter in a definition check it is true when
+/// the opaque rule proves it, else known per instance (an opaque value);
+/// in comptime code over a type that code computes it is evaluated when
+/// the code runs.
+pub fn check_reflect_satisfies(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    callee: NodeId,
+    t: ?TypeId,
+    operand: ?ExprId,
+) Abort!ExprId {
+    let (c, sp) = call_of(ck, e) ?? return Err(Abort.Internal)
+    let (cf, _) = field_of(ck, callee) ?? return Err(Abort.Internal)
+    if c.args.len != 1 {
+        t002_one(ck, "satisfies", "an interface", c.args.len, sp, "expected `T.satisfies(I)`")?
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    let a = arg_at(ck, c, 0)?
+    let asp = node_span(ck, a)
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let it_t = type_eval.eval_constraint_type(ck, ast.NodeId { i: a }, owner, Some(bc.v.scope))?
+    if core.is_err(it_t) { return err_expr(ck, sp) }
+    if not types.is_interface(&ck.ts, it_t) {
+        iface_build.report_not_interface(ck, it_t, asp, "satisfies", None)?
+        return err_expr(ck, sp)
+    }
+    let tt = match t {
+        Some(x) => x,
+        None => {
+            let op = match operand {
+                Some(o) => o,
+                None => return err_expr(ck, sp),
+            }
+            let arg = type_value(ck, asp, it_t)?
+            let mtext = txt(ck, "satisfies")?
+            return mk_reflect(ck, types.BOOL, sp, mtext, op, Some(arg))
+        },
+    }
+    if core.is_err(tt) { return err_expr(ck, sp) }
+    let cons = types.constraint_of(&ck.ts, tt)
+    if cons.is_none() and core.is_opaque(&ck.ts, tt) {
+        return opaque(ck, types.BOOL, sp)  // the pre-check: each instance knows (D-148)
+    }
+    if types.contains_param(&ck.ts, tt)? and cons.is_none() { return opaque(ck, types.BOOL, sp) }
+    let mism = interfaces.satisfies(ck, tt, it_t, None)?
+    match cons {
+        Some(cn) => {
+            if mism.len == 0 and interfaces.opaque_proves(ck, tt, cn, it_t)? {
+                return bool_lit(ck, sp, true)
+            }
+            return opaque(ck, types.BOOL, sp)  // decided per instance (D-198)
+        },
+        None => {},
+    }
+    let answer = mism.len == 0
+    let mt = txt(ck, "satisfies")?
+    let at = txt(ck, if answer { "true" } else { "false" })?
+    oom(ck.reflect_uses().push(state.SpanTypeText2 { span: cf.name_span, ty: tt, a: mt, b: at }))?
+    bool_lit(ck, sp, answer)
+}
+
+// port-partial: sema.BodyChecker.check_is_numeric (8r in progress)
+/// `kind.is_numeric()` on a `TypeKind` (spec 9.4; D-154): true for `Int`,
+/// `Float`, `ComptimeInt`, `ComptimeFloat` and `Range`; folded for a known
+/// kind, else a by-reference `match`, so it also works on a run-time value.
+pub fn check_is_numeric(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    callee: NodeId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let (c, sp) = call_of(ck, e) ?? return Err(Abort.Internal)
+    let (cf, _) = field_of(ck, callee) ?? return Err(Abort.Internal)
+    if c.args.len != 0 {
+        let m = txt(ck, "`is_numeric` takes no arguments")?
+        let l = txt(ck, "expected no arguments")?
+        report(ck, "T002", m, sp, l, None)?
+        variants.infer_args(ck, bc, Some(args_of(c)))?
+        return err_expr(ck, sp)
+    }
+    match unit_variant(ck, cur) {
+        Some(v) => return bool_lit(ck, sp, rf.is_numeric_kind(v)),
+        None => {},
+    }
+    var place = cur
+    if not hir.is_place(&ck.hir, cur) {
+        let csp = hspan(ck, cur)
+        let rt_ = ck.ts().ref_to(st, false)?
+        let addr = ck.hir().add_expr(rt_, csp, HExprKind.AddrOf(hir.HAddrOf { place: cur, mut_: false }))?
+        place = ck.hir().add_expr(st, csp, HExprKind.Deref(hir.HDeref { base: addr, raw_owned: false }))?
+    }
+    var pats = List(u32).init(heap.page())
+    let r = numeric_match(ck, sp, cf.name_span, place, st, &mut pats)
+    pats.deinit()
+    r
+}
+
+fn numeric_match(
+    ck: &mut Checker,
+    sp: Span,
+    name_span: Span,
+    place: ExprId,
+    st: TypeId,
+    pats: &mut List(u32),
+) Abort!ExprId {
+    var k: u32 = 0
+    while (k as usize) < rf.TYPE_KIND_NAMES.len {
+        if rf.is_numeric_kind(k as i64) {
+            let p = ck.hir().add_pat(name_span, st, HPatKind.Variant(hir.HPatVariant { variant: k as i64, sub: None }))?
+            oom(pats.push(p))?
+        }
+        k = k +% 1
+    }
+    let yes = bool_lit(ck, sp, true)?
+    let prun = ck.hir().run(pats.as_slice())?
+    let arm1 = ck.hir().add_arm(hir.HMatchArm { pats: prun, body: yes, span: sp })?
+    let wild = ck.hir().add_pat(name_span, st, HPatKind.Wild)?
+    let no = bool_lit(ck, sp, false)?
+    let wrun = ck.hir().run(&[wild])?
+    let arm2 = ck.hir().add_arm(hir.HMatchArm { pats: wrun, body: no, span: sp })?
+    let arms = ck.hir().run(&[arm1, arm2])?
+    let mode = txt(ck, "ref")?
+    ck.hir().add_expr(types.BOOL, sp, HExprKind.Match(hir.HMatch { scrutinee: place, arms: arms, match_span: name_span, ref_mode: mode }))
+}
+
+// ---- intrinsics ----
+
+// port-partial: sema.BodyChecker.check_runtime_intrinsic (8r in progress: comptime_u8 is 8q's, a TEMP(8r) shim)
+/// A call of a run-time std intrinsic (phase 5b): the arguments are
+/// checked against the operation's signature (`RUNTIME_INTRINSICS`),
+/// `unsafe` ones need an `unsafe` context (U001), and the call is an
+/// `hir.HIntrinsicCall`.  At compile time it has no value (C008 from the
+/// interpreter).
+pub fn check_runtime_intrinsic(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!ExprId {
+    let f = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    var nb = List(u8).init(heap.page())
+    var args = List(ExprId).init(heap.page())
+    let r = match nb.extend_from_slice(ck.ds.get_text(f.intrinsic)) {
+        Ok(_) => runtime_in(ck, bc, e, f, pre, nb.as_slice(), &mut args),
+        Err(_) => Err(Abort.Internal),
+    }
+    args.deinit()
+    nb.deinit()
+    r
+}
+
+fn runtime_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    f: resolve.FnSym,
+    pre: []ExprId,
+    name: []u8,
+    args: &mut List(ExprId),
+) Abort!ExprId {
+    let (c, sp) = call_of(ck, e) ?? return Err(Abort.Internal)
+    let spec = runtime_spec(name) ?? return Err(Abort.Internal)
+    let q = f.qual_name
+    let want = spec.n
+    let nargs = c.args.len
+    let cargs = args_of(c)
+    if pre.len != 0 or nargs != want {
+        t002(ck, q, want, (pre.len.truncate(u32) as u64) +% (nargs as u64), nargs, sp)?
+        variants.infer_unused_args(ck, bc, cargs)?
+        return err_expr(ck, sp)
+    }
+    if spec.is_unsafe { require_unsafe_call(ck, bc, q, sp)? }
+    var targ: ?TypeId = None
+    var k: u32 = 0
+    if want > 0 and eq(spec.params[0], "T") {
+        let a0 = arg_at(ck, c, 0)?
+        let t = pending.eval_type(ck, bc, ast.NodeId { i: a0 })?
+        if core.is_err(t) {
+            variants.infer_unused_args(ck, bc, tail_args(cargs))?
+            return err_expr(ck, sp)
+        }
+        targ = Some(t)
+        k = 1
+    }
+    var ok = true
+    var ret: TypeId = types.VOID
+    if eq(name, "mem.leak") {
+        let tt = targ ?? return Err(Abort.Internal)
+        take_arg(ck, bc, c, 1, tt, &mut ok, args)?
+    } else if eq(name, "mem.uninit") {
+        ret = targ ?? return Err(Abort.Internal)
+    } else if eq(name, "mem.copy") {
+        let tt = targ ?? return Err(Abort.Internal)
+        let tys: [3]TypeId = [ck.ts().raw_ptr(tt, true, false)?, ck.ts().raw_ptr(tt, false, false)?, types.USIZE]
+        while k < 4 {
+            let ty = *(tys.get((k -% 1) as usize) ?? return Err(Abort.Internal))
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+    } else if eq(name, "mem.set") {
+        let tys2: [3]TypeId = [ck.ts().raw_ptr(types.U8, true, false)?, types.U8, types.USIZE]
+        while k < 3 {
+            let ty = *(tys2.get(k as usize) ?? return Err(Abort.Internal))
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+    } else if eq(name, "mem.from_raw_parts") or eq(name, "mem.from_raw_parts_mut") {
+        let tt = targ ?? return Err(Abort.Internal)
+        let mut_ = eq(name, "mem.from_raw_parts_mut")
+        let tys3: [2]TypeId = [ck.ts().raw_ptr(tt, mut_, false)?, types.USIZE]
+        while k < 3 {
+            let ty = *(tys3.get((k -% 1) as usize) ?? return Err(Abort.Internal))
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+        ret = ck.ts().slice(tt, mut_)?
+    } else if eq(name, "heap.process_state") or eq(name, "heap.c_state") {
+        ret = ck.ts().raw_ptr(types.U8, true, false)?
+    } else if eq(name, "fiber.tls_slot") or eq(name, "heap.tls_stripe") {
+        ret = ck.ts().raw_ptr(types.USIZE, true, false)?
+    } else if eq(name, "sys.errno_location") {
+        ret = ck.ts().raw_ptr(types.I32, true, false)?
+    } else if eq(name, "sys.c_layout") {
+        ret = ck.ts().raw_ptr(types.USIZE, false, false)?
+    } else if eq(name, "thread.set_stack_low") {
+        take_arg(ck, bc, c, 0, types.USIZE, &mut ok, args)?
+    } else if eq(name, "heap.c_free") {
+        let tys5: [2]TypeId = [ck.ts().raw_ptr(types.U8, true, false)?, types.USIZE]
+        while k < 2 {
+            let ty = *(tys5.get(k as usize) ?? return Err(Abort.Internal))
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+        ret = types.VOID
+    } else if eq(name, "heap.c_max_align") {
+        ret = types.USIZE
+    } else if eq(name, "sys.spawn_addchdir") {
+        let tys4: [2]TypeId = [ck.ts().raw_ptr(types.U8, true, false)?, ck.ts().raw_ptr(types.U8, false, false)?]
+        while k < 2 {
+            let ty = *(tys4.get(k as usize) ?? return Err(Abort.Internal))
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+        ret = types.I32
+    } else if eq(name, "fiber.switch") {
+        while k < 2 {
+            let ty = ck.ts().raw_ptr(types.U8, true, false)?
+            take_arg(ck, bc, c, k, ty, &mut ok, args)?
+            k += 1
+        }
+    } else if eq(name, "crypto.secure_zero") {
+        let ty = ck.ts().slice(types.U8, true)?
+        take_arg(ck, bc, c, 0, ty, &mut ok, args)?
+    } else if in_names(&MATH_INT_INTRINSICS, name) {
+        let tt = targ ?? return Err(Abort.Internal)
+        if not types.is_integer(&ck.ts, tt) {
+            let a0 = arg_at(ck, c, 0)?
+            let argsp = node_span(ck, a0)
+            t001_int(ck, q, tt, argsp)?
+            variants.infer_unused_args(ck, bc, tail_args(cargs))?
+            return err_expr(ck, sp)
+        }
+        take_arg(ck, bc, c, 1, tt, &mut ok, args)?
+        ret = types.U32
+        if eq(name, "math.byte_swap") or eq(name, "math.reverse_bits") { ret = tt }
+    } else if mem.starts_with(u8, name, "atomic.") {
+        // Phase 6d (D-354): `p: *mut T`, values of `T`, comptime orders.
+        match targ {
+            Some(tt) => if not intrinsics.atomic_type_ok(&ck.ts, tt) {
+                say(ck, "`")?
+                say_text(ck, q)?
+                say(ck, "` takes an integer of up to 64 bits, `bool` or a raw pointer, found `")?
+                say_ty(ck, tt)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "no atomic operation for this type")?
+                let a0 = arg_at(ck, c, 0)?
+                let argsp = node_span(ck, a0)
+                report(ck, "T001", m, argsp, l, None)?
+                variants.infer_unused_args(ck, bc, tail_args(cargs))?
+                return err_expr(ck, sp)
+            },
+            None => {},
+        }
+        while k < nargs {
+            let pname = *(spec.params.get(k as usize) ?? return Err(Abort.Internal))
+            let a = arg_at(ck, c, k)?
+            var h: ExprId = 0
+            if eq(pname, "order") or eq(pname, "fail") {
+                say(ck, "evaluating the `")?
+                say(ck, pname)?
+                say(ck, "` of `")?
+                say_text(ck, q)?
+                say(ck, "`")?
+                let what = take(ck)?
+                h = pending.comptime_u8(ck, bc, a, what)?
+                if not core.is_err(hty(ck, h)) and int_lit_at_least(ck, h, intrinsics.ATOMIC_ORDERS.len as u128) {
+                    say(ck, "`")?
+                    say(ck, pname)?
+                    say(ck, "` is an ordering from 0 to 4")?
+                    let m = take(ck)?
+                    let l = txt(ck, "no such ordering")?
+                    let argsp = hspan(ck, h)
+                    report(ck, "T001", m, argsp, l, None)?
+                    ok = false
+                }
+            } else if eq(pname, "p") {
+                let tt = targ ?? return Err(Abort.Internal)
+                let pt = ck.ts().raw_ptr(tt, true, false)?
+                h = coerce.expr_to(ck, bc, a, pt)?
+            } else {
+                let tt = targ ?? return Err(Abort.Internal)
+                h = coerce.expr_to(ck, bc, a, tt)?
+            }
+            if core.is_err(hty(ck, h)) { ok = false }
+            oom(args.push(h))?
+            k += 1
+        }
+        match targ {
+            Some(tt) => {
+                if not eq(name, "atomic.store") { ret = tt }
+                let int_op = eq(name, "atomic.add") or
+                    eq(name, "atomic.sub") or
+                    eq(name, "atomic.max") or
+                    eq(name, "atomic.min")
+                if int_op and not types.is_integer(&ck.ts, tt) {
+                    let a0 = arg_at(ck, c, 0)?
+                    let argsp = node_span(ck, a0)
+                    t001_int(ck, q, tt, argsp)?
+                    ok = false
+                }
+            },
+            None => {},
+        }
+    } else if is_math_float(name) {
+        let hf = f.hfn
+        if hf == ids.NONE { return Err(Abort.Internal) }
+        ret = match ck.hir.func(hf) {
+            Some(fh) => fh.ret,
+            None => return Err(Abort.Internal),
+        }
+        while k < nargs {
+            let (pt, _) = tk.hfn_param(ck, bc, hf, k)
+            take_arg(ck, bc, c, k, pt, &mut ok, args)?
+            k += 1
+        }
+    }
+    if not ok { return err_expr(ck, sp) }
+    mk_intrinsic(ck, ret, sp, f.intrinsic, args.as_slice(), targ)
+}
+
+// port-partial: sema.BodyChecker.check_typed_intrinsic (8r in progress: the target, `self.features` and comptime_arg_value are TEMP(8r) shims)
+/// A call of std.target / std.arch / std.hint's intrinsics (phase 5.3,
+/// `TYPED_INTRINSICS`): the target facts fold to constants;
+/// `arch.cpu_has` is a constant for a feature of another architecture
+/// (and for one the build has) and a run-time test otherwise; an
+/// architecture intrinsic needs its features (T045).
+pub fn check_typed_intrinsic(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!ExprId {
+    let f = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    var nb = List(u8).init(heap.page())
+    var args = List(ExprId).init(heap.page())
+    var fb = List(u8).init(heap.page())
+    let r = match nb.extend_from_slice(ck.ds.get_text(f.intrinsic)) {
+        Ok(_) => typed_in(ck, bc, e, sym, f, pre, nb.as_slice(), &mut args, &mut fb),
+        Err(_) => Err(Abort.Internal),
+    }
+    fb.deinit()
+    args.deinit()
+    nb.deinit()
+    r
+}
+
+fn typed_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    f: resolve.FnSym,
+    pre: []ExprId,
+    name: []u8,
+    args: &mut List(ExprId),
+    fb: &mut List(u8),
+) Abort!ExprId {
+    let (c, sp) = call_of(ck, e) ?? return Err(Abort.Internal)
+    let q = f.qual_name
+    let hf = f.hfn
+    if hf == ids.NONE { return Err(Abort.Internal) }
+    let (want, hret) = match ck.hir.func(hf) {
+        Some(fh) => (fh.params.len, fh.ret),
+        None => return Err(Abort.Internal),
+    }
+    let nargs = c.args.len
+    if pre.len != 0 or nargs != want {
+        t002(ck, q, want, (pre.len.truncate(u32) as u64) +% (nargs as u64), nargs, sp)?
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    let spec = typed_spec(name) ?? return Err(Abort.Internal)
+    if spec.is_unsafe { require_unsafe_call(ck, bc, q, sp)? }
+    // `tgt = self.c.target` is read where a branch needs it (TEMP(8r)).
+    reflect_check.builtins(ck)?
+    if eq(name, "target.arch") {
+        let tgt = pending.target_info(ck, bc)?
+        let k = tg.arch_variant(tgt.arch)
+        if k < 0 {
+            say(ck, "std.target does not support the target `")?
+            say_text(ck, tgt.triple)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = txt(ck, "no `TargetArch` for it")?
+            let hp = txt(ck, "the architectures are x86_64 and aarch64 (spec 3.6)")?
+            report(ck, "D005", m, sp, l, Some(hp))?
+            return err_expr(ck, sp)
+        }
+        let ta = ck.rb.target_arch
+        return ck.hir().add_expr(ta, sp, HExprKind.MakeEnum(hir.HMakeEnum { variant: k as i64, payload: None }))
+    }
+    if eq(name, "target.os") {
+        let tgt = pending.target_info(ck, bc)?
+        if (tgt.os as usize) >= tg.OSES.len {
+            say(ck, "std.target does not support the target `")?
+            say_text(ck, tgt.triple)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = txt(ck, "no `TargetOs` for it")?
+            let hp = txt(ck, "the operating systems are linux, macos and windows (decisions D-383)")?
+            report(ck, "D005", m, sp, l, Some(hp))?
+            return err_expr(ck, sp)
+        }
+        let to = ck.rb.target_os
+        return ck.hir().add_expr(to, sp, HExprKind.MakeEnum(hir.HMakeEnum { variant: tgt.os as i64, payload: None }))
+    }
+    if eq(name, "target.is_static") {
+        let tgt = pending.target_info(ck, bc)?
+        return bool_lit(ck, sp, tgt.static)  // phase 7d, D-447
+    }
+    if eq(name, "heap.leak_checked") {
+        let lc = ck.v.leak_check != 0
+        return bool_lit(ck, sp, lc)  // phase 7h, D-519
+    }
+    if eq(name, "target.cpu") {
+        let tgt = pending.target_info(ck, bc)?
+        let n = u64.try_from(ck.ds.get_text(tgt.cpu).len) ?? 0
+        let lt = core.str_lit_type(ck.ts(), n)?
+        let lit = ck.hir().add_expr(lt, sp, HExprKind.StrLit(hir.HStrLit { value: tgt.cpu, origin: EMPTY, shared: hir.NO_TEXTS }))?
+        let st = ck.ts().slice(types.U8, false)?
+        return coerce.coerce(ck, bc, lit, Some(st))
+    }
+    if eq(name, "target.has_feature") or eq(name, "arch.cpu_has") {
+        let a0 = arg_at(ck, c, 0)?
+        let st = ck.ts().slice(types.U8, false)?
+        let what = txt(ck, "feature name")?
+        let h = pending.comptime_arg_value(ck, bc, a0, st, what)?
+        if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+        if not lit_bytes(ck, h, fb)? { return Err(Abort.Internal) }
+        let fname = fb.as_slice()
+        if not tg.known_anywhere(fname) {
+            let tgt = pending.target_info(ck, bc)?
+            let argsp = hspan(ck, h)
+            pending.unknown_feature(ck, bc, tgt.arch, fname, argsp)?
+            return err_expr(ck, sp)
+        }
+        if eq(name, "target.has_feature") {
+            let tgt = pending.target_info(ck, bc)?
+            return bool_lit(ck, sp, tg.has(tgt, fname))
+        }
+        if expr.in_comptime(bc) {
+            // Run-time only: the interpreter reports C008 (spec 3.6).
+            let z = int_lit(ck, types.U32, sp, 0)?
+            return mk_intrinsic(ck, types.BOOL, sp, f.intrinsic, &[z], None)
+        }
+        let tgt = pending.target_info(ck, bc)?
+        if not tg.arch_knows(tgt.arch, fname) {
+            let out = bool_lit(ck, sp, false)?
+            oom(bc.foreign_false().push(out))?  // `if` emits only its `else` (D-325)
+            return Ok(out)
+        }
+        if pending.has_feature(ck, bc, fname) {
+            return bool_lit(ck, sp, true)  // the whole build (or function) assumes it
+        }
+        let idx = tg.feature_index(tgt.arch, fname) ?? return Err(Abort.Internal)
+        let il = int_lit(ck, types.U32, sp, idx as u128)?
+        return mk_intrinsic(ck, types.BOOL, sp, f.intrinsic, &[il], None)
+    }
+    if intrinsics.is_arch_intrinsic(name) and not calls.callee_features_ok(ck, bc, sym, sp, true, false)? {
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    var ok = true
+    var k: u32 = 0
+    while k < want {
+        let (pt, pname) = tk.hfn_param(ck, bc, hf, k)
+        let text = *(spec.types.get(k as usize) ?? return Err(Abort.Internal))
+        let a = arg_at(ck, c, k)?
+        var h2: ExprId = 0
+        if mem.starts_with(u8, text, "comptime ") {
+            say(ck, "argument `")?
+            say_text(ck, pname)?
+            say(ck, "` of `")?
+            say_text(ck, q)?
+            say(ck, "`")?
+            let what = take(ck)?
+            h2 = pending.comptime_arg_value(ck, bc, a, pt, what)?
+        } else {
+            h2 = coerce.arg_to(ck, bc, a, pt)?
+        }
+        if core.is_err(hty(ck, h2)) { ok = false }
+        oom(args.push(h2))?
+        k += 1
+    }
+    if not ok { return err_expr(ck, sp) }
+    mk_intrinsic(ck, hret, sp, f.intrinsic, args.as_slice(), None)
+}
