@@ -2140,7 +2140,7 @@ pub fn lower_operand(
         HExprKind.MakeEnum(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.ErrorName(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.ErrWiden(_) => todo("lower.FunctionLowerer.widen_match"),
-        HExprKind.Match(_) => todo("lower.FunctionLowerer.lower_match"),
+        HExprKind.Match(_) => lower_match(fl, h, hp, ts, c, e),
         HExprKind.IndexGet(_) => todo("lower.FunctionLowerer.lower_index_get"),
         HExprKind.SliceGet(_) => todo("lower.FunctionLowerer.lower_slice_get"),
         HExprKind.Subslice(_) => todo("lower.FunctionLowerer.lower_subslice"),
@@ -2983,7 +2983,7 @@ pub fn lower_stmt(
     }
 }
 
-// port-partial: lower.FunctionLowerer.lower_let (8m: destructuring waits for bind_pattern)
+// port-partial: lower.FunctionLowerer.lower_let (8m: slice in progress, lowering not ported yet)
 @recursive(max_depth = 4096)
 pub fn lower_let(
     fl: &mut Fl,
@@ -3016,8 +3016,18 @@ pub fn lower_let(
         },
         _ => {
             let _ = span
-            let _ = todo("lower.FunctionLowerer.bind_pattern")?
-            Ok({})
+            var p = cir.local_place(0)
+            if hir.is_place(h, l.init) and not has_dyn_index(h, ts, l.init) {
+                p = lower_place(fl, h, hp, ts, c, l.init, false)?
+            } else {
+                let op = lower_operand(fl, h, hp, ts, c, l.init)?
+                if op_ty(fl, c, ts, op)? == types.NEVER {
+                    p = cir.local_place(new_temp(fl, c, pat.ty, None)?)
+                } else {
+                    p = cir.local_place(operand_to_temp_local(fl, c, ts, op, Some(ix.span))?)
+                }
+            }
+            bind_pattern(fl, h, hp, ts, c, l.pattern, p, Mode.Value, true, None)
         },
     }
 }
@@ -3783,19 +3793,12 @@ pub fn lower_make_view(
     }
     let kind = match mv.view_kind {
         hir.ViewKind.LinearDynView => {
-            let vop = rvalue_to_temp(
-                fl,
-                c,
-                ts,
-                Rvalue.MakeView(cir.MakeView {
+            let vop = rvalue_to_temp(fl, c, ts, Rvalue.MakeView(cir.MakeView {
                     kind: cir.ViewKind.LinearDynView,
                     ref_: r,
                     table: None,
                     ty: x.ty
-                }),
-                x.ty,
-                Some(x.span),
-            )?
+                }), x.ty, Some(x.span))?
             finish_pending(fl, &mut pending, Some(x.span))?
             pending.deinit()
             return Ok(vop)
@@ -4018,21 +4021,14 @@ pub fn lower_intrinsic(
         let p0 = *(ops.get(0) ?? return Err(LOWER_ERROR))
         let p1 = *(ops.get(1) ?? return Err(LOWER_ERROR))
         let zero = c.int_op(0, types.USIZE)?
-        let out = rvalue_to_temp(
-            fl,
-            c,
-            ts,
-            Rvalue.MakeSlice(cir.MakeSlice {
+        let out = rvalue_to_temp(fl, c, ts, Rvalue.MakeSlice(cir.MakeSlice {
                 ty: x.ty,
                 ptr: p0,
                 start: zero,
                 len: p1,
                 end: None,
                 site: None
-            }),
-            x.ty,
-            Some(x.span),
-        )?
+            }), x.ty, Some(x.span))?
         finish_pending(fl, &mut pending, Some(x.span))?
         pending.deinit()
         ops.deinit()
@@ -4094,6 +4090,528 @@ pub fn lower_upcast(
     finish_pending(fl, &mut pending, Some(x.span))?
     pending.deinit()
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Patterns and match
+
+/// How a pattern binds (charmi0's `mode`: "value" / "ref" / "mut").
+pub const Mode = enum { Value, Ref, Mut }
+
+fn mode_of(hp: &Pool, t: Text) Mode {
+    if heq(hp, t, "ref") { return Mode.Ref }
+    if heq(hp, t, "mut") { return Mode.Mut }
+    Mode.Value
+}
+
+fn is_value(m: Mode) bool {
+    match m {
+        Mode.Value => true,
+        _ => false,
+    }
+}
+
+fn pat_of(h: &Hir, p: hir.PatId) Abort!hir.HPattern { Ok(*(h.pat(p) ?? return Err(LOWER_ERROR))) }
+
+// port-partial: lower.FunctionLowerer.sub_patterns (8m: slice in progress, lowering not ported yet)
+/// The sub-patterns of a struct / tuple pattern (`subs`) and their field
+/// names (CIR texts, `names`).
+pub fn sub_patterns(
+    h: &Hir,
+    ts: &Types,
+    c: &mut Cir,
+    pat: &hir.HPattern,
+    subs: &mut List(hir.PatId),
+    names: &mut List(Text),
+) Abort!void {
+    subs.clear()
+    names.clear()
+    match pat.kind {
+        hir.HPatKind.Struct(sp) => {
+            let fs = h.ids_of(sp.fields)
+            var i: usize = 0
+            while i < fs.len {
+                oom(subs.push(fs[i]))?
+                var name = diagnostics.EMPTY
+                match ts.struct_of(sp.struct_) {
+                    Some(st) => match st.fields.get(i) {
+                        Some(f) => { name = c.add_text(ts.text(f.name))? },
+                        None => {},
+                    },
+                    None => {},
+                }
+                oom(names.push(name))?
+                i = i + 1
+            }
+        },
+        hir.HPatKind.Tuple(tp) => {
+            let es = h.ids_of(tp.elems)
+            var i: usize = 0
+            while i < es.len {
+                oom(subs.push(es[i]))?
+                var buf: [20]u8 = [0u8] ** 20
+                oom(names.push(c.add_text(fmt_u64(&mut buf, i as u64))?))?
+                i = i + 1
+            }
+        },
+        _ => return Err(LOWER_ERROR),
+    }
+    Ok({})
+}
+
+fn pre_bound_has(fl: &Fl, hl: hir.LocalId) bool {
+    for x in fl.pre_bound.as_slice() {
+        if x == hl { return true }
+    }
+    false
+}
+
+// port-partial: lower.FunctionLowerer.bind_to (8m: slice in progress, lowering not ported yet)
+/// Initialize the binding `hl` (pre-bound by a match arm, or fresh).
+pub fn bind_to(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    hl: hir.LocalId,
+    rv: Rvalue,
+    span: ?Span,
+) Abort!void {
+    if pre_bound_has(fl, hl) {
+        let lid = local_id(fl, hl)?
+        emit(fl, cir.Inst.StorageLive(cir.StorageLive { local: lid, span: span }))?
+        return assign(fl, cir.local_place(lid), rv, span)
+    }
+    bind_local(fl, h, hp, ts, c, hl, rv, span, span)
+}
+
+fn variant_name_text(ts: &Types, c: &mut Cir, ty: TypeId, k: u32) Abort!Text {
+    c.add_text(types.variant_name(ts, ty, k))
+}
+
+// port-partial: lower.FunctionLowerer.bind_pattern (8m: slice in progress, lowering not ported yet)
+/// Bind the names of `pat` (which matches `place`) and consume what a
+/// by-value pattern takes apart (D-069, D-070).
+@recursive(max_depth = 4096)
+pub fn bind_pattern(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    pid: hir.PatId,
+    place: Place,
+    mode: Mode,
+    top: bool,
+    access: ?Span,
+) Abort!void {
+    let pat = pat_of(h, pid)?
+    match pat.kind {
+        hir.HPatKind.Bind(b) => {
+            let rv = match mode {
+                Mode.Value => use_of(use_place(fl, c, ts, place)?),
+                Mode.Ref => Rvalue.Ref(cir.Ref { place: place, mut_: false, two_phase: false }),
+                Mode.Mut => Rvalue.Ref(cir.Ref { place: place, mut_: true, two_phase: false }),
+            }
+            let span = if access.is_some() { access } else { Some(pat.span) }
+            return bind_to(fl, h, hp, ts, c, b.local, rv, span)
+        },
+        _ => {},
+    }
+    let ty = place_ty(fl, c, ts, place)?
+    let span = if access.is_some() { access } else { Some(pat.span) }
+    match pat.kind {
+        hir.HPatKind.Wild => {
+            if is_value(mode) and top and types.is_linear(ts, ty)? {
+                emit(fl, cir.Inst.Discard(cir.Discard {
+                    operand: Operand.Move(place),
+                    span: Some(pat.span),
+                    errdefer_: false
+                }))?
+            }
+            Ok({})
+        },
+        hir.HPatKind.Lit(_) => Ok({}),
+        hir.HPatKind.Struct(_) => bind_aggregate(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            &pat,
+            place,
+            ty,
+            mode,
+            span,
+            access,
+            false,
+        ),
+        hir.HPatKind.Tuple(tp) => bind_aggregate(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            &pat,
+            place,
+            ty,
+            mode,
+            span,
+            access,
+            tp.drain_item,
+        ),
+        hir.HPatKind.Variant(v) => {
+            let k = u32.try_from(v.variant) ?? return Err(LOWER_ERROR)
+            let pt = types.variant_payload_mk(ts, ty, k)?
+            let tracked = not types.is_copyable(ts, ty)?
+            let destructure = cir.Inst.Destructure(cir.Destructure {
+                place: place,
+                span: span,
+                variant: i32.try_from(k) ?? -1,
+                wild_spans: cir.EMPTY,
+                drain_item: false
+            })
+            let (pty, sub) = match (pt, v.sub) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    if is_value(mode) and tracked { emit(fl, destructure)? }
+                    return Ok({})
+                },
+            }
+            let vn = variant_name_text(ts, c, ty, k)?
+            let pplace = c.variant(place, k, vn)?
+            if not is_value(mode) {
+                return bind_pattern(fl, h, hp, ts, c, sub, pplace, mode, false, access)
+            }
+            if types.is_copyable(ts, pty)? {
+                bind_pattern(fl, h, hp, ts, c, sub, pplace, Mode.Value, false, access)?
+                if tracked { emit(fl, destructure)? }
+                return Ok({})
+            }
+            let sp = pat_of(h, sub)?
+            let move_span = if access.is_some() { access } else { Some(sp.span) }
+            match sp.kind {
+                hir.HPatKind.Bind(b) => return bind_to(
+                    fl,
+                    h,
+                    hp,
+                    ts,
+                    c,
+                    b.local,
+                    use_of(Operand.Move(pplace)),
+                    move_span,
+                ),
+                _ => {},
+            }
+            let t = new_temp(fl, c, pty, Some(sp.span))?
+            assign(fl, cir.local_place(t), use_of(Operand.Move(pplace)), move_span)?
+            match sp.kind {
+                hir.HPatKind.Wild => return emit(fl, cir.Inst.Discard(cir.Discard {
+                    operand: Operand.Move(cir.local_place(t)),
+                    span: Some(sp.span),
+                    errdefer_: false
+                })),
+                _ => {},
+            }
+            bind_pattern(fl, h, hp, ts, c, sub, cir.local_place(t), Mode.Value, false, None)
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+/// The struct / tuple arm of `bind_pattern`.
+@recursive(max_depth = 4096)
+fn bind_aggregate(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    pat: &hir.HPattern,
+    place: Place,
+    ty: TypeId,
+    mode: Mode,
+    span: ?Span,
+    access: ?Span,
+    drain_item: bool,
+) Abort!void {
+    var subs = List(hir.PatId).init(heap.page())
+    errdefer subs.deinit()
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    sub_patterns(h, ts, c, pat, &mut subs, &mut names)?
+    var wilds = List(cir.WildSpan).init(heap.page())
+    errdefer wilds.deinit()
+    var i: usize = 0
+    while i < subs.len() {
+        let fpid = *(subs.get(i) ?? return Err(Abort.Internal))
+        let fp = pat_of(h, fpid)?
+        match fp.kind {
+            hir.HPatKind.Wild => oom(wilds.push(cir.WildSpan {
+                field: i.truncate(u32),
+                span: fp.span
+            }))?,
+            hir.HPatKind.Lit(_) => {},
+            _ => {
+                let nm = *(names.get(i) ?? return Err(Abort.Internal))
+                let fpl = c.field(place, u32.try_from(i) ?? return Err(Abort.Internal), nm)?
+                bind_pattern(fl, h, hp, ts, c, fpid, fpl, mode, false, access)?
+            },
+        }
+        i = i + 1
+    }
+    if is_value(mode) and not (types.is_copyable(ts, ty)? and has_variant_proj(c, place)) {
+        let ws = c.add_wilds(wilds.as_slice())?
+        emit(fl, cir.Inst.Destructure(cir.Destructure {
+            place: place,
+            span: span,
+            variant: -1,
+            wild_spans: ws,
+            drain_item: drain_item
+        }))?
+    }
+    subs.deinit()
+    names.deinit()
+    wilds.deinit()
+    Ok({})
+}
+
+// port-partial: lower.FunctionLowerer.branch_on (8m: slice in progress, lowering not ported yet)
+pub fn branch_on(fl: &mut Fl, cond: Operand, fail: cir.BlockId, span: ?Span) Abort!void {
+    let ok = fl.b.new_block()?
+    branch(fl, cond, ok, fail, span)?
+    fl.b.switch_to(ok)
+    Ok({})
+}
+
+// port-partial: lower.FunctionLowerer.test_pattern (8m: slice in progress, lowering not ported yet)
+/// Branch to `fail` unless the value at `place` matches `pat`.
+@recursive(max_depth = 4096)
+pub fn test_pattern(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    pid: ?hir.PatId,
+    place: Place,
+    fail: cir.BlockId,
+    access: ?Span,
+) Abort!void {
+    let id = pid ?? return Ok({})
+    let pat = pat_of(h, id)?
+    match pat.kind {
+        hir.HPatKind.Wild => return Ok({}),
+        hir.HPatKind.Bind(_) => return Ok({}),
+        _ => {},
+    }
+    var ty = place_ty(fl, c, ts, place)?
+    let span = if access.is_some() { access } else { Some(pat.span) }
+    let eq = c.add_text("eq")?
+    match pat.kind {
+        hir.HPatKind.Lit(l) => {
+            match ts.kind(ty) {
+                Ty.Range(r) => { ty = r.base },
+                _ => {},
+            }
+            let k = c.const_op(cir.ConstValue.Int(int_value(l.value)), ty)?
+            let cond = rvalue_to_temp(
+                fl,
+                c,
+                ts,
+                Rvalue.BinOp(cir.BinOp {
+                    op: eq,
+                    lhs: Operand.Copy(place),
+                    rhs: k,
+                    ty: ty,
+                    site: None
+                }),
+                types.BOOL,
+                span,
+            )?
+            branch_on(fl, cond, fail, Some(pat.span))
+        },
+        hir.HPatKind.Struct(_) => test_aggregate(fl, h, hp, ts, c, &pat, place, fail, access),
+        hir.HPatKind.Tuple(_) => test_aggregate(fl, h, hp, ts, c, &pat, place, fail, access),
+        hir.HPatKind.Variant(v) => {
+            let k = u32.try_from(v.variant) ?? return Err(LOWER_ERROR)
+            if types.variant_count(ts, ty) > 1 {
+                let tag_ty = types.tag_type_of(ts, ty)
+                let d = rvalue_to_temp(
+                    fl,
+                    c,
+                    ts,
+                    Rvalue.Discriminant(cir.Discriminant { place: place }),
+                    tag_ty,
+                    span,
+                )?
+                let kc = c.int_op(k as i128, tag_ty)?
+                let cond = rvalue_to_temp(
+                    fl,
+                    c,
+                    ts,
+                    Rvalue.BinOp(cir.BinOp { op: eq, lhs: d, rhs: kc, ty: tag_ty, site: None }),
+                    types.BOOL,
+                    span,
+                )?
+                branch_on(fl, cond, fail, Some(pat.span))?
+            }
+            match v.sub {
+                Some(s) => if types.variant_payload_mk(ts, ty, k)?.is_some() {
+                    let vn = variant_name_text(ts, c, ty, k)?
+                    let pp = c.variant(place, k, vn)?
+                    test_pattern(fl, h, hp, ts, c, Some(s), pp, fail, access)?
+                },
+                None => {},
+            }
+            Ok({})
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+@recursive(max_depth = 4096)
+fn test_aggregate(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    pat: &hir.HPattern,
+    place: Place,
+    fail: cir.BlockId,
+    access: ?Span,
+) Abort!void {
+    var subs = List(hir.PatId).init(heap.page())
+    errdefer subs.deinit()
+    var names = List(Text).init(heap.page())
+    errdefer names.deinit()
+    sub_patterns(h, ts, c, pat, &mut subs, &mut names)?
+    var i: usize = 0
+    while i < subs.len() {
+        let s = *(subs.get(i) ?? return Err(Abort.Internal))
+        let nm = *(names.get(i) ?? return Err(Abort.Internal))
+        let fpl = c.field(place, u32.try_from(i) ?? return Err(Abort.Internal), nm)?
+        test_pattern(fl, h, hp, ts, c, Some(s), fpl, fail, access)?
+        i = i + 1
+    }
+    subs.deinit()
+    names.deinit()
+    Ok({})
+}
+
+// port-partial: lower.FunctionLowerer.lower_match (8m: slice in progress, lowering not ported yet)
+@recursive(max_depth = 4096)
+pub fn lower_match(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let m = match x.kind {
+        HExprKind.Match(m) => m,
+        _ => return Err(LOWER_ERROR),
+    }
+    let mode = mode_of(hp, m.ref_mode)
+    let scrut = m.scrutinee
+    let sx = hx(h, scrut)?
+    var base = cir.local_place(0)
+    if not is_value(mode) or (hir.is_place(h, scrut) and not has_dyn_index(h, ts, scrut)) {
+        base = lower_place(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            scrut,
+            match mode {
+                Mode.Mut => true,
+                _ => false,
+            },
+        )?
+    } else {
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, scrut)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        base = cir.local_place(operand_to_temp_local(fl, c, ts, op, Some(sx.span))?)
+    }
+    let arms = h.ids_of(m.arms)
+    if arms.len == 0 {
+        let spin = fl.b.new_block()?
+        goto(fl, spin, Some(m.match_span))?
+        fl.b.switch_to(spin)
+        goto(fl, spin, Some(m.match_span))?
+        start_dead_block(fl)?
+        return nothing(c, types.NEVER)
+    }
+    var result = NONE
+    if not no_value(ts, x.ty) { result = new_temp(fl, c, x.ty, Some(x.span))? }
+    let join = fl.b.new_block()?
+    set_merge(fl, join, Some(m.match_span))
+    var names = List(hir.LocalId).init(heap.page())
+    errdefer names.deinit()
+    let n = arms.len
+    var ai: usize = 0
+    while ai < n {
+        let arm = *(h.arm(arms[ai]) ?? return Err(LOWER_ERROR))
+        let body_bb = fl.b.new_block()?
+        set_merge(fl, body_bb, Some(m.match_span))
+        fl.scope_count = fl.scope_count +% 1
+        let lvl = fl.scope_count -% 1
+        names.clear()
+        let pats = h.ids_of(arm.pats)
+        if pats.len > 0 { pattern_locals(h, Some(pats[0]), &mut names)? }
+        for hl in names.as_slice() {
+            let lid = declare_local(fl, h, hp, ts, c, hl)?
+            oom(fl.scopes.push(scope_entry(lid, NONE, 0, NONE, lvl)))?
+            oom(fl.pre_bound.push(hl))?
+        }
+        var pi: usize = 0
+        while pi < pats.len {
+            let pid = pats[pi]
+            let pat = pat_of(h, pid)?
+            let last = ai + 1 == n and pi + 1 == pats.len
+            var fail = NONE
+            if not last {
+                fail = fl.b.new_block()?
+                test_pattern(fl, h, hp, ts, c, Some(pid), base, fail, Some(sx.span))?
+            }
+            bind_pattern(fl, h, hp, ts, c, pid, base, mode, true, Some(sx.span))?
+            goto(fl, body_bb, Some(pat.span))?
+            if fail != NONE { fl.b.switch_to(fail) } else { start_dead_block(fl)? }
+            pi = pi + 1
+        }
+        let next_tests = fl.b.current
+        fl.b.switch_to(body_bb)
+        let v = lower_operand(fl, h, hp, ts, c, arm.body)?
+        let bx = hx(h, arm.body)?
+        branch_result(fl, c, ts, v, result, Some(bx.span))?
+        let end = match bx.kind {
+            HExprKind.Block(bl) => bl.end_span,
+            _ => bx.span,
+        }
+        exit_scopes(fl, h, hp, ts, c, lvl, Some(end), false)?
+        pop_scope(fl)
+        for hl in names.as_slice() {
+            var k = fl.pre_bound.len()
+            while k > 0 {
+                k = k - 1
+                if *(fl.pre_bound.get(k) ?? break) == hl {
+                    let _ = fl.pre_bound.remove(k)
+                    break
+                }
+            }
+        }
+        goto(fl, join, Some(end))?
+        fl.b.switch_to(next_tests)
+        ai = ai + 1
+    }
+    names.deinit()
+    fl.b.switch_to(join)
+    result_operand(fl, c, ts, x.ty, result)
 }
 
 // ---------------------------------------------------------------------------
