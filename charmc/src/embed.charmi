@@ -1,0 +1,1084 @@
+// embed: `@embed_file("path")`, where a path leads and how the file is read
+// (charmi0's embed.py, phase 8t; spec 6.1, 7.6; decisions D-162..D-166,
+// D-169, D-206).  Nothing here reports a diagnostic: the results carry the
+// code (C004, or D003 for a file over `EMBED_LIMIT`), the message and a
+// note as texts of the pool, and sema reports them at the path literal.
+//
+// Paths are byte strings (Python's `str` of a POSIX path); every string
+// result is appended to an `out: &mut List(u8)` or kept as a `Text` of the
+// diagnostics pool.  `FileCache` / `CachedFile` (the language server's) are
+// not ported (D-940); `EmbedSession.unsaved` is always empty in charmc.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import driver
+import inputs
+import std.collections.List
+import std.fs
+import std.fs.File
+import std.heap
+import std.io.IoError
+import std.mem
+import std.testing
+import support.sort
+
+// from: embed.EMBED_LIMIT
+/// The largest file charmc embeds (an implementation limit, D003; D-164).
+pub const EMBED_LIMIT: u64 = 16 * 1024 * 1024
+// from: embed.READ_CHUNK
+const READ_CHUNK: usize = 65536
+
+// from: embed.MANIFEST_NAME
+const MANIFEST_NAME: []u8 = "charmi.toml"
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { diagnostics.add(out, s) }
+
+fn add_byte(out: &mut List(u8), b: u8) Abort!void {
+    match out.push(b) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// Byte `i` of `p` (0 past its end).
+fn at(p: []u8, i: usize) u8 {
+    if i < p.len { p[i] } else { 0 }
+}
+
+// port-partial: embed.size_text (8t in progress)
+/// `16 MiB (16777216 bytes)` for messages.
+pub fn size_text(out: &mut List(u8), n: u64) Abort!void {
+    let mib: u64 = 1024 * 1024
+    if n % mib == 0 {
+        diagnostics.add_u64(out, n / mib)?
+        add(out, " MiB (")?
+        diagnostics.add_u64(out, n)?
+        return add(out, " bytes)")
+    }
+    diagnostics.add_u64(out, n)?
+    add(out, " bytes")
+}
+
+// port-partial: embed.inside (8t in progress)
+/// `path` is `root` or below it (both normalized, absolute).
+pub fn inside(path: []u8, root: []u8) bool {
+    if mem.eql(u8, path, root) { return true }
+    if not mem.starts_with(u8, path, root) { return false }
+    if mem.ends_with(u8, root, "/") { return true }
+    at(path, root.len) == 47
+}
+
+// port-partial: embed.nested_manifest (8t in progress)
+/// A `charmi.toml` lies in `where` or a directory above it below `pkg`
+/// (both normalized, absolute; `where` inside `pkg`): a source root there
+/// belongs to that nested package, not to `pkg` (D-206).
+pub fn nested_manifest(env: &Env, where: []u8, pkg: []u8) bool {
+    var cur = List(u8).init(heap.page())
+    var cand = List(u8).init(heap.page())
+    let r = nested_manifest_in(env, where, pkg, &mut cur, &mut cand)
+    cur.deinit()
+    cand.deinit()
+    r
+}
+
+fn nested_manifest_in(env: &Env, where: []u8, pkg: []u8, cur: &mut List(u8), cand: &mut List(u8)) bool {
+    if cur.extend_from_slice(where).is_err() { return false }
+    while not mem.eql(u8, cur.as_slice(), pkg) and inside(cur.as_slice(), pkg) {
+        cand.clear()
+        if cand.extend_from_slice(cur.as_slice()).is_err() { return false }
+        if not inputs.path_join(cand, MANIFEST_NAME) { return false }
+        if inputs.isfile(env, cand.as_slice()) { return true }
+        let before = cur.len()
+        driver.dirname(cur)
+        if cur.len() == before { return false }
+    }
+    false
+}
+
+fn hex_digit(d: u8) u8 { if d < 10 { 48 +% d } else { 87 +% d } }
+
+fn add_hex2(out: &mut List(u8), c: u8) Abort!void {
+    add(out, "\\x")?
+    add_byte(out, hex_digit(c / 16))?
+    add_byte(out, hex_digit(c % 16))
+}
+
+// port-partial: embed.show (8t in progress)
+/// `text` (a path) for a message: control characters escaped (`\n`, `\t`,
+/// `\r`, `\xHH`), so a diagnostic stays one line and never sends terminal
+/// control sequences (D-169).  U+0080..U+009F (UTF-8 `C2 80`..`C2 9F`) are
+/// escaped as Python's code-point loop does.
+pub fn show(out: &mut List(u8), text: []u8) Abort!void {
+    var i: usize = 0
+    while i < text.len {
+        let c = text[i]
+        if c == 10 {
+            add(out, "\\n")?
+        } else if c == 9 {
+            add(out, "\\t")?
+        } else if c == 13 {
+            add(out, "\\r")?
+        } else if c < 32 or c == 127 {
+            add_hex2(out, c)?
+        } else if c == 194 and at(text, i + 1) >= 128 and at(text, i + 1) < 160 {
+            add_hex2(out, at(text, i + 1))?
+            i += 1
+        } else {
+            add_byte(out, c)?
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+/// `` `shown` `` of `text`.
+fn add_shown(out: &mut List(u8), text: []u8) Abort!void {
+    add(out, "`")?
+    show(out, text)?
+    add(out, "`")
+}
+
+/// Whether `s` is valid UTF-8 (Python's strict decoder: no surrogates, no
+/// overlong forms, at most U+10FFFF).
+fn valid_utf8(s: []u8) bool {
+    var i: usize = 0
+    while i < s.len {
+        let c = s[i]
+        var n: usize = 0
+        var lo: u8 = 128
+        var hi: u8 = 191
+        if c < 128 {
+            i += 1
+            continue
+        } else if c >= 194 and c <= 223 {
+            n = 1
+        } else if c >= 224 and c <= 239 {
+            n = 2
+            if c == 224 { lo = 160 }
+            if c == 237 { hi = 159 }
+        } else if c >= 240 and c <= 244 {
+            n = 3
+            if c == 240 { lo = 144 }
+            if c == 244 { hi = 143 }
+        } else {
+            return false
+        }
+        let b1 = at(s, i + 1)
+        if i + 1 >= s.len or b1 < lo or b1 > hi { return false }
+        var k: usize = 2
+        while k <= n {
+            let b = at(s, i + k)
+            if i + k >= s.len or b < 128 or b > 191 { return false }
+            k += 1
+        }
+        i += n + 1
+    }
+    true
+}
+
+// port-partial: embed.path_problem (8t in progress)
+/// Why the literal path `raw` is refused before the file system is asked,
+/// appended to `out`; false (nothing appended) when it is acceptable
+/// (D-163, D-169).
+pub fn path_problem(out: &mut List(u8), raw: []u8) Abort!bool {
+    if raw.len == 0 {
+        add(out, "the `@embed_file` path is empty")?
+        return Ok(true)
+    }
+    if mem.index_of(u8, raw, 0).is_some() {
+        add(out, "the `@embed_file` path contains a NUL byte")?
+        return Ok(true)
+    }
+    if not valid_utf8(raw) {
+        add(out, "the `@embed_file` path is not valid UTF-8")?
+        return Ok(true)
+    }
+    if mem.index_of(u8, raw, 92).is_some() {
+        add(out, "the `@embed_file` path ")?
+        add_shown(out, raw)?
+        add(out, " contains `\\`: the only path separator is `/`")?
+        return Ok(true)
+    }
+    if mem.starts_with(u8, raw, "/") {
+        add(out, "the `@embed_file` path ")?
+        add_shown(out, raw)?
+        add(out, " is absolute: it must be relative to the calling file's directory")?
+        return Ok(true)
+    }
+    if mem.ends_with(u8, raw, "/") {
+        add(out, "the `@embed_file` path ")?
+        add_shown(out, raw)?
+        add(out, " ends in `/`: it must name a file")?
+        return Ok(true)
+    }
+    var k = raw.len
+    while k > 0 and at(raw, k - 1) != 47 { k -= 1 }
+    let last = raw.slice(k, raw.len) ?? ""
+    if mem.eql(u8, last, ".") or mem.eql(u8, last, "..") {
+        add(out, "the `@embed_file` path ")?
+        add_shown(out, raw)?
+        if k == 0 {
+            add(out, " names a directory: it must name a file")?
+        } else {
+            add(out, " ends in `/")?
+            add(out, last)?
+            add(out, "`: it must name a file")?
+        }
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// port-partial: embed.Boundary (8t in progress)
+// port-partial: embed.Boundary.__init__ (8t in progress)
+/// Where the `@embed_file` paths of one module may lead (D-163, D-206).
+/// `package`: the module belongs to the package whose `charmi.toml` lies in
+/// `dir` (as printed; `real` its real path), so a path may lead anywhere in
+/// the package directory, or in the module's own source root `root_dir` /
+/// `root_real`.  Otherwise (charmi0's kind "root") the source root alone:
+/// `dir` / `real` equal `root_dir` / `root_real`.
+pub const Boundary = struct {
+    pub is_package: bool,
+    pub dir: Text,
+    pub real: Text,
+    pub root_dir: Text,
+    pub root_real: Text,
+
+    // port-partial: embed.Boundary.contains (8t in progress)
+    /// The absolute normalized `path` is inside the boundary.
+    pub fn contains(self: &Self, ds: &Diagnostics, path: []u8) bool {
+        inside(path, ds.get_text(self.real)) or inside(path, ds.get_text(self.root_real))
+    }
+
+    // port-partial: embed.Boundary.printed (8t in progress)
+    /// `path` (absolute, normalized) as printed (D-169): below the source
+    /// root as printed when inside the root, else below the package
+    /// directory as printed.
+    pub fn printed(self: &Self, ds: &Diagnostics, path: []u8, out: &mut List(u8)) Abort!void {
+        if inside(path, ds.get_text(self.root_real)) or not self.is_package {
+            return printed_below(path, ds.get_text(self.root_dir), ds.get_text(self.root_real), out)
+        }
+        printed_below(path, ds.get_text(self.dir), ds.get_text(self.real), out)
+    }
+
+    // port-partial: embed.Boundary.what (8t in progress)
+    /// ``the package `p` `` / ``the source root `src` ``, for messages.
+    pub fn what(self: &Self, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+        if self.is_package { add(out, "the package ")? } else { add(out, "the source root ")? }
+        add_shown(out, ds.get_text(self.dir))
+    }
+
+    // port-partial: embed.Boundary.own (8t in progress)
+    /// `its package` / `its source root`.
+    pub fn own(self: &Self) []u8 {
+        if self.is_package { "its package" } else { "its source root" }
+    }
+}
+
+// port-partial: embed.root_boundary (8t in progress)
+/// The boundary of a module of no package: its source root alone.
+pub fn root_boundary(root_dir: Text, root_real: Text) Boundary {
+    Boundary { is_package: false, dir: root_dir, real: root_real, root_dir: root_dir, root_real: root_real }
+}
+
+// port-partial: embed.package_boundary (8t in progress)
+/// The boundary of a module of the package in `pkg_dir` whose source root
+/// is `root_dir` (D-206); an empty `pkg_dir` becomes `.`.
+pub fn package_boundary(
+    ds: &mut Diagnostics,
+    pkg_dir: Text,
+    pkg_real: Text,
+    root_dir: Text,
+    root_real: Text,
+) Abort!Boundary {
+    let d = if pkg_dir.len == 0 { ds.text(".")? } else { pkg_dir }
+    Ok(Boundary { is_package: true, dir: d, real: pkg_real, root_dir: root_dir, root_real: root_real })
+}
+
+// port-partial: embed.Resolved (8t in progress)
+// port-partial: embed.Resolved.__init__ (8t in progress)
+/// Where an `@embed_file` path leads (texts of the pool, empty when unset).
+/// `problem`: empty when it may be read, else the C004 message (`note` says
+/// why); `text`: the path as written; `printed`: the file as the driver
+/// prints paths (D-169); `lexical`: the module's real directory joined
+/// with `text`, normalized; `real`: its realpath; `from_dir`: the module's
+/// real directory as printed; `module_shown`: the module's real path as
+/// printed.
+pub const Resolved = struct {
+    pub problem: Text,
+    pub note: Text,
+    pub text: Text,
+    pub printed: Text,
+    pub lexical: Text,
+    pub real: Text,
+    pub boundary: Boundary,
+    pub root_dir: Text,
+    pub root_real: Text,
+    pub from_dir: Text,
+    pub module_shown: Text,
+}
+
+fn empty_text() Text { Text { start: 0, len: 0 } }
+
+fn new_resolved(boundary: Boundary) Resolved {
+    Resolved {
+        problem: empty_text(),
+        note: empty_text(),
+        text: empty_text(),
+        printed: empty_text(),
+        lexical: empty_text(),
+        real: empty_text(),
+        boundary: boundary,
+        root_dir: boundary.dir,
+        root_real: boundary.real,
+        from_dir: empty_text(),
+        module_shown: empty_text(),
+    }
+}
+
+// port-partial: embed.root_note (8t in progress)
+pub fn root_note(ds: &Diagnostics, res: &Resolved, out: &mut List(u8)) Abort!void {
+    let b = &res.boundary
+    if b.is_package {
+        add(out, "`@embed_file` paths are relative to the calling file's directory and must stay inside its package ")?
+        add_shown(out, ds.get_text(b.dir))?
+        return add(out, ", the directory holding `charmi.toml` (decisions D-163, D-206)")
+    }
+    add(out, "`@embed_file` paths are relative to the calling file's directory and must stay inside its source root ")?
+    add_shown(out, ds.get_text(b.dir))?
+    add(out, " (decisions D-163)")
+}
+
+/// `os.path.normpath` of a path that may be relative (keeps leading `..`
+/// of a relative path), appended to `out`.
+fn normpath_any(p: []u8, out: &mut List(u8)) Abort!void {
+    if mem.starts_with(u8, p, "/") {
+        var tmp = List(u8).init(heap.page())
+        let ok = driver.normpath(p, &mut tmp)
+        let r = if ok { add(out, tmp.as_slice()) } else { Err(Abort.Internal) }
+        tmp.deinit()
+        return r
+    }
+    let base = out.len()
+    var i: usize = 0
+    while i <= p.len {
+        var j = i
+        while j < p.len and at(p, j) != 47 { j += 1 }
+        let seg = p.slice(i, j) ?? ""
+        if seg.len == 0 or mem.eql(u8, seg, ".") {} else if mem.eql(u8, seg, "..") {
+            // Drop the last segment unless it is itself `..` (or none).
+            var k = out.len()
+            while k > base and at(out.as_slice(), k - 1) != 47 { k -= 1 }
+            let last = out.as_slice().slice(k, out.len()) ?? ""
+            if out.len() == base or mem.eql(u8, last, "..") {
+                if out.len() > base { add(out, "/")? }
+                add(out, "..")?
+            } else {
+                if k > base { k -= 1 }
+                out.truncate(k)
+            }
+        } else {
+            if out.len() > base { add(out, "/")? }
+            add(out, seg)?
+        }
+        i = j + 1
+    }
+    if out.len() == base { add(out, ".")? }
+    Ok({})
+}
+
+/// `os.path.relpath(real, root)` of two absolute normalized paths.
+fn relpath(real: []u8, root: []u8, out: &mut List(u8)) Abort!void {
+    // The longest common prefix of whole components.
+    var common: usize = 0
+    var i: usize = 0
+    let n = if real.len < root.len { real.len } else { root.len }
+    while i < n and i < real.len and i < root.len and real[i] == root[i] {
+        i += 1
+        if at(real, i) == 47 or i == real.len {
+            if at(root, i) == 47 or i == root.len { common = i }
+        }
+    }
+    if mem.eql(u8, root, "/") { common = 0 }
+    let base = out.len()
+    // `..` for each component of `root` after `common`.
+    var k = common
+    while k < root.len {
+        if at(root, k) != 47 {
+            if out.len() > base { add(out, "/")? }
+            add(out, "..")?
+            while k < root.len and at(root, k) != 47 { k += 1 }
+        } else {
+            k += 1
+        }
+    }
+    var j = common
+    while j < real.len and at(real, j) == 47 { j += 1 }
+    let rest = real.slice(j, real.len) ?? ""
+    if rest.len > 0 {
+        if out.len() > base { add(out, "/")? }
+        add(out, rest)?
+    }
+    if out.len() == base { add(out, ".")? }
+    Ok({})
+}
+
+// port-partial: embed.printed_below (8t in progress)
+/// The absolute normalized path `real` as printed: `root_dir` (the root as
+/// printed, whose real path is `root_real`) joined with `real`'s path
+/// relative to `root_real` (D-169).
+pub fn printed_below(real: []u8, root_dir: []u8, root_real: []u8, out: &mut List(u8)) Abort!void {
+    var rel = List(u8).init(heap.page())
+    var joined = List(u8).init(heap.page())
+    let r = printed_below_in(real, root_dir, root_real, out, &mut rel, &mut joined)
+    rel.deinit()
+    joined.deinit()
+    r
+}
+
+fn printed_below_in(
+    real: []u8,
+    root_dir: []u8,
+    root_real: []u8,
+    out: &mut List(u8),
+    rel: &mut List(u8),
+    joined: &mut List(u8),
+) Abort!void {
+    relpath(real, root_real, rel)?
+    if mem.eql(u8, rel.as_slice(), ".") { return normpath_any(root_dir, out) }
+    add(joined, root_dir)?
+    if not inputs.path_join(joined, rel.as_slice()) { return Err(Abort.Internal) }
+    normpath_any(joined.as_slice(), out)
+}
+
+/// Appends `f(out)`'s bytes as a text of the pool.
+fn to_text(ds: &mut Diagnostics, s: []u8) Abort!Text { ds.text(s) }
+
+// port-partial: embed.resolve_path (8t in progress)
+/// Resolve the literal path `raw` of a call in the module printed as
+/// `module_path` (real path `module_real`) whose paths must stay inside
+/// `boundary` (its package directory or source root, D-206).
+pub fn resolve_path(
+    ds: &mut Diagnostics,
+    raw: []u8,
+    module_path: []u8,
+    module_real: []u8,
+    boundary: Boundary,
+) Abort!Resolved {
+    var a = List(u8).init(heap.page())
+    var b = List(u8).init(heap.page())
+    let r = resolve_in(ds, raw, module_path, module_real, boundary, &mut a, &mut b)
+    a.deinit()
+    b.deinit()
+    r
+}
+
+fn resolve_in(
+    ds: &mut Diagnostics,
+    raw: []u8,
+    module_path: []u8,
+    module_real: []u8,
+    boundary: Boundary,
+    a: &mut List(u8),
+    b: &mut List(u8),
+) Abort!Resolved {
+    var res = new_resolved(boundary)
+    if path_problem(a, raw)? {
+        res.problem = ds.text(a.as_slice())?
+        a.clear()
+        root_note(ds, &res, a)?
+        res.note = ds.text(a.as_slice())?
+        return Ok(res)
+    }
+    res.text = ds.text(raw)?
+    // real_dir = dirname(module_real)
+    var real_dir = List(u8).init(heap.page())
+    errdefer real_dir.deinit()
+    if real_dir.extend_from_slice(module_real).is_err() { return Err(Abort.Internal) }
+    driver.dirname(&mut real_dir)
+    let rd = ds.text(real_dir.as_slice())?
+    real_dir.deinit()
+    if not boundary.contains(ds, ds.get_text(rd)) {
+        // The module file is a symbolic link out of its boundary (D-169).
+        a.clear()
+        add(a, "`@embed_file` cannot be used in ")?
+        add_shown(a, module_path)?
+        add(a, ": its real path ")?
+        add_shown(a, module_real)?
+        add(a, " lies outside ")?
+        add(a, boundary.own())?
+        add(a, " ")?
+        add_shown(a, ds.get_text(boundary.dir))?
+        res.problem = ds.text(a.as_slice())?
+        a.clear()
+        add_shown(a, module_path)?
+        add(a, " is reached through a symbolic link; `@embed_file` paths are relative to the directory of the file's real path, and every file there is outside ")?
+        add(a, boundary.own())?
+        add(a, " (decisions D-163, D-169, D-206)")?
+        res.note = ds.text(a.as_slice())?
+        return Ok(res)
+    }
+    a.clear()
+    boundary.printed(ds, ds.get_text(rd), a)?
+    res.from_dir = ds.text(a.as_slice())?
+    a.clear()
+    boundary.printed(ds, module_real, a)?
+    res.module_shown = ds.text(a.as_slice())?
+    // lexical = normpath(join(real_dir, *parts))
+    b.clear()
+    add(b, ds.get_text(rd))?
+    if not inputs.path_join(b, raw) { return Err(Abort.Internal) }
+    a.clear()
+    normpath_any(b.as_slice(), a)?
+    res.lexical = ds.text(a.as_slice())?
+    a.clear()
+    boundary.printed(ds, ds.get_text(res.lexical), a)?
+    res.printed = ds.text(a.as_slice())?
+    if not boundary.contains(ds, ds.get_text(res.lexical)) {
+        a.clear()
+        add(a, "the `@embed_file` path ")?
+        add_shown(a, raw)?
+        add(a, " leaves ")?
+        boundary.what(ds, a)?
+        res.problem = ds.text(a.as_slice())?
+        a.clear()
+        add_shown(a, raw)?
+        add(a, " from ")?
+        add_shown(a, ds.get_text(res.from_dir))?
+        add(a, " is ")?
+        add_shown(a, ds.get_text(res.printed))?
+        add(a, ", outside ")?
+        boundary.what(ds, a)?
+        add(a, "; `..` may not leave it (decisions D-163, D-206)")?
+        res.note = ds.text(a.as_slice())?
+        return Ok(res)
+    }
+    a.clear()
+    if not inputs.realpath(ds.get_text(res.lexical), a) { return Err(Abort.Internal) }
+    res.real = ds.text(a.as_slice())?
+    if not boundary.contains(ds, ds.get_text(res.real)) {
+        a.clear()
+        add(a, "the `@embed_file` path ")?
+        add_shown(a, raw)?
+        add(a, " leads outside ")?
+        boundary.what(ds, a)?
+        add(a, " through a symbolic link")?
+        res.problem = ds.text(a.as_slice())?
+        a.clear()
+        add_shown(a, ds.get_text(res.printed))?
+        add(a, " leads to ")?
+        add_shown(a, ds.get_text(res.real))?
+        add(a, ", outside ")?
+        boundary.what(ds, a)?
+        add(a, " (decisions D-163, D-206)")?
+        res.note = ds.text(a.as_slice())?
+    }
+    Ok(res)
+}
+
+// port-partial: embed.EmbedRead (8t in progress)
+// port-partial: embed.EmbedRead.__init__ (8t in progress)
+/// The result of reading one file: `ok` with `data`, or `code` (C004 /
+/// D003) with `what` and `note`.  `missing`: the file does not exist
+/// (`ENOENT` / `ENOTDIR`).
+pub const EmbedRead = struct {
+    pub ok: bool,
+    pub data: Text,
+    pub code: [4]u8,
+    pub what: Text,
+    pub note: Text,
+    pub missing: bool,
+}
+
+// port-partial: embed.failure_message (8t in progress)
+/// The message of a failed read for the call that resolved to `res`:
+/// ``cannot embed `PRINTED`: WHAT``.
+pub fn failure_message(ds: &Diagnostics, res: &Resolved, rd: &EmbedRead, out: &mut List(u8)) Abort!void {
+    add(out, "cannot embed ")?
+    add_shown(out, ds.get_text(res.printed))?
+    add(out, ": ")?
+    let lexical = ds.get_text(res.lexical)
+    if rd.missing and inputs.islink(lexical) {
+        var target = List(u8).init(heap.page())
+        if not inputs.readlink(lexical, &mut target) {
+            target.clear()
+            _ = target.extend_from_slice("?")
+        }
+        let r = failure_link(out, target.as_slice())
+        target.deinit()
+        return r
+    }
+    add(out, ds.get_text(rd.what))
+}
+
+fn failure_link(out: &mut List(u8), target: []u8) Abort!void {
+    add(out, "it is a symbolic link to ")?
+    add_shown(out, target)?
+    add(out, ", which does not exist")
+}
+
+// port-partial: embed.failed (8t in progress)
+pub fn failed(ds: &mut Diagnostics, code: [4]u8, what: []u8, note: []u8) Abort!EmbedRead {
+    Ok(EmbedRead {
+        ok: false,
+        data: empty_text(),
+        code: code,
+        what: ds.text(what)?,
+        note: ds.text(note)?,
+        missing: false,
+    })
+}
+
+const C004: [4]u8 = [67u8, 48u8, 48u8, 52u8]
+const D003: [4]u8 = [68u8, 48u8, 48u8, 51u8]
+
+// port-partial: embed.file_kind (8t in progress)
+/// What a file that is not a regular file is.  TEMP(8t): std's `Metadata`
+/// tells only file / directory / symlink / other, so a FIFO, socket or
+/// device is "not a regular file" until std.fs exposes the type bits.
+pub fn file_kind(kind: fs.FileKind) []u8 {
+    if kind.is(fs.FileKind.Dir) { return "a directory" }
+    "not a regular file"
+}
+
+// port-partial: embed.not_regular (8t in progress)
+pub fn not_regular(ds: &mut Diagnostics, kind: fs.FileKind) Abort!EmbedRead {
+    let k = file_kind(kind)
+    if mem.eql(u8, k, "not a regular file") { return failed(ds, C004, "it is not a regular file", "") }
+    var out = List(u8).init(heap.page())
+    let r = not_regular_in(ds, k, &mut out)
+    out.deinit()
+    r
+}
+
+fn not_regular_in(ds: &mut Diagnostics, k: []u8, out: &mut List(u8)) Abort!EmbedRead {
+    add(out, "it is ")?
+    add(out, k)?
+    add(out, ", not a regular file")?
+    failed(
+        ds,
+        C004,
+        out.as_slice(),
+        "only regular files are embedded; the compiler never opens anything else (decisions D-164)",
+    )
+}
+
+// glibc's strerror texts for errnos a read can give ("" for another).
+fn strerror(code: i32) []u8 {
+    if code == 5 { return "Input/output error" }
+    if code == 6 { return "No such device or address" }
+    if code == 11 { return "Resource temporarily unavailable" }
+    if code == 19 { return "No such device" }
+    if code == 21 { return "Is a directory" }
+    if code == 23 { return "Too many open files in system" }
+    if code == 24 { return "Too many open files" }
+    if code == 36 { return "File name too long" }
+    ""
+}
+
+// port-partial: embed.os_failure (8t in progress)
+/// The C004 for a failed `stat` / `open` / `read`.
+pub fn os_failure(ds: &mut Diagnostics, e: IoError) Abort!EmbedRead {
+    let code: i32 = match e {
+        IoError.Os(c) => c,
+        IoError.WouldBlock => 11,
+        IoError.Interrupted => 4,
+        _ => 5,
+    }
+    if code == 2 or code == 20 {
+        var rd = failed(ds, C004, "no such file", "")?
+        rd.missing = true
+        return Ok(rd)
+    }
+    if code == 13 or code == 1 { return failed(ds, C004, "permission denied", "") }
+    if code == 40 { return failed(ds, C004, "too many levels of symbolic links (a symbolic link loop?)", "") }
+    var out = List(u8).init(heap.page())
+    let r = os_failure_in(ds, code, &mut out)
+    out.deinit()
+    r
+}
+
+fn os_failure_in(ds: &mut Diagnostics, code: i32, out: &mut List(u8)) Abort!EmbedRead {
+    add(out, "an I/O error: ")?
+    let s = strerror(code)
+    if s.len > 0 {
+        add(out, s)?
+    } else {
+        add(out, "[Errno ")?
+        diagnostics.add_u64(out, u64.try_from(code) ?? 0)?
+        add(out, "]")?
+    }
+    failed(ds, C004, out.as_slice(), "")
+}
+
+// port-partial: embed.too_large (8t in progress)
+pub fn too_large(ds: &mut Diagnostics, n: u64, limit: u64, exact: bool) Abort!EmbedRead {
+    var out = List(u8).init(heap.page())
+    let r = too_large_in(ds, n, limit, exact, &mut out)
+    out.deinit()
+    r
+}
+
+fn too_large_in(ds: &mut Diagnostics, n: u64, limit: u64, exact: bool, out: &mut List(u8)) Abort!EmbedRead {
+    add(out, "it is ")?
+    if exact {
+        diagnostics.add_u64(out, n)?
+        add(out, " bytes")?
+    } else {
+        add(out, "more than ")?
+        diagnostics.add_u64(out, limit)?
+        add(out, " bytes")?
+    }
+    // D003's "charmi0" becomes "charmc" (D-940).
+    add(out, ", more than charmc embeds (at most ")?
+    size_text(out, limit)?
+    add(out, ")")?
+    failed(ds, D003, out.as_slice(), "this is an implementation limit of charmc (decisions D-164)")
+}
+
+// port-partial: embed.CachedFile (8t in progress)
+// port-partial: embed.CachedFile.__init__ (8t in progress)
+// port-partial: embed.CachedFile.matches (8t in progress)
+// port-partial: embed.FileCache (8t in progress)
+// port-partial: embed.FileCache.__init__ (8t in progress)
+// port-partial: embed.FileCache.lookup (8t in progress)
+// port-partial: embed.FileCache.store (8t in progress)
+// (The language server's cache across compilations: only lsp/ uses it,
+// so charmc does not port it, D-940.)
+
+// port-partial: embed.read_file (8t in progress)
+/// Read the regular file `real` (D-164): `stat` first, then open and
+/// `fstat` again, and read to end of file, never more than `limit` + 1
+/// bytes.  TEMP(8t): std's `OpenOptions` has no `O_NONBLOCK` /
+/// `O_NOFOLLOW` yet (std is outside the charmc-only lane), so the open is a
+/// plain read-only open; the `stat` before it refuses FIFOs.
+pub fn read_file(env: &Env, ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRead {
+    let st = match env.fs().stat(real) {
+        Ok(m) => m,
+        Err(e) => return os_failure(ds, e),
+    }
+    if not st.kind().is(fs.FileKind.File) { return not_regular(ds, st.kind()) }
+    if st.size() > limit { return too_large(ds, st.size(), limit, true) }
+    var f = match File.open(env.fs(), real) {
+        Ok(f) => f,
+        Err(e) => return os_failure(ds, e),
+    }
+    let r = read_open(ds, &mut f, limit)
+    let _ = f.close()
+    r
+}
+
+fn read_open(ds: &mut Diagnostics, f: &mut File, limit: u64) Abort!EmbedRead {
+    let fst = match f.stat() {
+        Ok(m) => m,
+        Err(e) => return os_failure(ds, e),
+    }
+    if not fst.kind().is(fs.FileKind.File) { return not_regular(ds, fst.kind()) }
+    if fst.size() > limit { return too_large(ds, fst.size(), limit, true) }
+    let m = ds.mark()
+    var chunk: [65536]u8 = [0u8] ** 65536
+    var total: u64 = 0
+    loop {
+        let view: []mut u8 = &mut chunk
+        let n = match f.read(view) {
+            Ok(n) => n,
+            Err(IoError.Interrupted) => continue,
+            Err(e) => {
+                ds.reset(m)
+                return os_failure(ds, e)
+            },
+        }
+        if n == 0 { break }
+        let all: []u8 = &chunk
+        ds.push(all.slice(0, n) ?? "")?
+        total = total +% (u64.try_from(n) ?? 0)
+        if total > limit {
+            ds.reset(m)
+            return too_large(ds, total, limit, false)
+        }
+    }
+    let data = ds.since(m)
+    Ok(EmbedRead { ok: true, data: data, code: [0u8] ** 4, what: empty_text(), note: empty_text(), missing: false })
+}
+
+// port-partial: embed.embed_read_answer (8t in progress)
+// (The build cache's input log: charmc has no build cache, D-625.)
+
+/// One memoized read: the real path and its result.
+const SessionEntry = struct {
+    real: Text,
+    read: EmbedRead,
+}
+
+// port-partial: embed.EmbedSession (8t in progress)
+// port-partial: embed.EmbedSession.__init__ (8t in progress)
+/// The embedded files of one compilation (D-165): each real path is read
+/// at most once, and every later request gets the same result.
+/// `attempted`: every real path asked for, in order.  (charmi0's `unsaved`
+/// is always empty outside the language server.)
+pub const EmbedSession = linear struct {
+    pub limit: u64,
+    results: List(SessionEntry),
+    pub attempted: List(Text),
+
+    pub fn init(alloc: mem.Allocator) EmbedSession {
+        EmbedSession { limit: EMBED_LIMIT, results: List(SessionEntry).init(alloc), attempted: List(Text).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let EmbedSession { limit: _, results, attempted } = self
+        results.deinit()
+        attempted.deinit()
+    }
+
+    fn find(self: &Self, ds: &Diagnostics, real: []u8) ?EmbedRead {
+        for e in self.results.iter() {
+            if mem.eql(u8, ds.get_text(e.real), real) { return Some(e.read) }
+        }
+        None
+    }
+
+    fn was_attempted(self: &Self, ds: &Diagnostics, real: []u8) bool {
+        for t in self.attempted.iter() {
+            if mem.eql(u8, ds.get_text(*t), real) { return true }
+        }
+        false
+    }
+
+    // port-partial: embed.EmbedSession.read (8t in progress)
+    pub fn read(self: &mut Self, env: &Env, ds: &mut Diagnostics, res: &Resolved) Abort!EmbedRead {
+        match self.find(ds, ds.get_text(res.real)) {
+            Some(got) => return Ok(got),
+            None => {},
+        }
+        if self.attempted.push(res.real).is_err() { return Err(Abort.Internal) }
+        var path = List(u8).init(heap.page())
+        if path.extend_from_slice(ds.get_text(res.real)).is_err() {
+            path.deinit()
+            return Err(Abort.Internal)
+        }
+        let r = read_file(env, ds, path.as_slice(), self.limit)
+        path.deinit()
+        let got = r?
+        if self.results.push(SessionEntry { real: res.real, read: got }).is_err() { return Err(Abort.Internal) }
+        Ok(got)
+    }
+
+    // port-partial: embed.EmbedSession.note_attempt (8t in progress)
+    /// A path that was refused before reading (it escapes the root): still
+    /// a file whose appearance matters to the language server.
+    pub fn note_attempt(self: &mut Self, ds: &Diagnostics, real: Text) Abort!void {
+        let s = ds.get_text(real)
+        if s.len == 0 or self.find(ds, s).is_some() or self.was_attempted(ds, s) { return Ok({}) }
+        if self.attempted.push(real).is_err() { return Err(Abort.Internal) }
+        Ok({})
+    }
+}
+
+// port-partial: embed.depfile_problem (8t in progress)
+/// Why `path` cannot be written in a Make rule, appended to `out`; false
+/// when it can (D-166, D-169).
+pub fn depfile_problem(out: &mut List(u8), path: []u8) Abort!bool {
+    if mem.index_of(u8, path, 10).is_some() {
+        add(out, "the path ")?
+        add_shown(out, path)?
+        add(out, " contains a newline, which a Make rule cannot express")?
+        return Ok(true)
+    }
+    if mem.index_of(u8, path, 13).is_some() {
+        add(out, "the path ")?
+        add_shown(out, path)?
+        add(out, " contains a carriage return, which a Make rule cannot express")?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+fn add_slashes(out: &mut List(u8), n: usize) Abort!void {
+    var i: usize = 0
+    while i < n {
+        add(out, "\\")?
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: embed.make_escape (8t in progress)
+/// A path as one word of a Make rule (D-166, D-169), as GCC's `-MD`
+/// writes it plus `:`.
+pub fn make_escape(out: &mut List(u8), path: []u8) Abort!void {
+    var slashes: usize = 0
+    for ch in path {
+        if ch == 92 {
+            slashes = slashes +% 1
+            add_byte(out, ch)?
+            continue
+        }
+        if ch == 32 or ch == 9 {
+            add_slashes(out, slashes)?
+            add(out, "\\")?
+            add_byte(out, ch)?
+        } else if ch == 35 or ch == 58 {
+            add(out, "\\")?
+            add_byte(out, ch)?
+        } else if ch == 36 {
+            add(out, "$$")?
+        } else {
+            add_byte(out, ch)?
+        }
+        slashes = 0
+    }
+    add_slashes(out, slashes)
+}
+
+fn text_less(ds: &Diagnostics, a: &Text, b: &Text) bool {
+    sort.bytes_less(ds.get_text(*a), ds.get_text(*b))
+}
+
+// port-partial: embed.depfile_text (8t in progress)
+/// `TARGET: DEP...` with the dependencies sorted and deduplicated, one per
+/// continuation line, appended to `out`.  Returns false with the message
+/// in `out` (cleared first) for a path `depfile_problem` refuses.
+pub fn depfile_text(ds: &Diagnostics, target: []u8, deps: []Text, out: &mut List(u8)) Abort!bool {
+    var uniq = List(Text).init(heap.page())
+    let r = depfile_text_in(ds, target, deps, out, &mut uniq)
+    uniq.deinit()
+    r
+}
+
+fn depfile_text_in(ds: &Diagnostics, target: []u8, deps: []Text, out: &mut List(u8), uniq: &mut List(Text)) Abort!bool {
+    for d in deps {
+        var seen = false
+        for u in uniq.iter() {
+            if ds.text_eq(*u, d) {
+                seen = true
+                break
+            }
+        }
+        if not seen and uniq.push(d).is_err() { return Err(Abort.Internal) }
+    }
+    if sort.sort_ctx(Text, Diagnostics, uniq, ds, text_less).is_err() { return Err(Abort.Internal) }
+    out.clear()
+    if depfile_problem(out, target)? { return Ok(false) }
+    for u in uniq.iter() {
+        if depfile_problem(out, ds.get_text(*u))? { return Ok(false) }
+    }
+    make_escape(out, target)?
+    add(out, ":")?
+    for u in uniq.iter() {
+        add(out, " \\\n ")?
+        make_escape(out, ds.get_text(*u))?
+    }
+    add(out, "\n")?
+    Ok(true)
+}
+
+extern "c" {
+    @stack_hint(1024)
+    fn getpid() i32
+}
+
+// port-partial: embed.write_atomic (8t in progress)
+/// Write `text` to `path` through a temporary file in the same directory,
+/// renamed over it (a reader never sees half a file); the temporary file
+/// never stays behind.
+pub fn write_atomic(env: &Env, path: []u8, text: []u8) IoError!void {
+    var tmp = List(u8).init(heap.page())
+    let r = write_atomic_in(env, path, text, &mut tmp)
+    tmp.deinit()
+    r
+}
+
+fn write_atomic_in(env: &Env, path: []u8, text: []u8, tmp: &mut List(u8)) IoError!void {
+    var k = path.len
+    while k > 0 and at(path, k - 1) != 47 { k -= 1 }
+    let base = path.slice(k, path.len) ?? ""
+    let d0 = path.slice(0, k) ?? ""
+    var e = d0.len
+    while e > 1 and at(d0, e - 1) == 47 { e -= 1 }
+    let dot: []u8 = "."
+    let d = if e == 0 { dot } else { d0.slice(0, e) ?? dot }
+    // SAFETY: getpid has no preconditions and cannot fail.
+    let pid = unsafe { getpid() }
+    var ok = tmp.extend_from_slice(d).is_ok() and tmp.extend_from_slice("/.").is_ok()
+    ok = ok and tmp.extend_from_slice(base).is_ok() and tmp.extend_from_slice(".tmp").is_ok()
+    ok = ok and diagnostics.add_u64(tmp, u64.try_from(pid) ?? 0).is_ok()
+    if not ok { return Err(IoError.Os(12)) }
+    match env.fs().write_file(tmp.as_slice(), text) {
+        Ok(_) => {},
+        Err(err) => {
+            let _ = env.fs().remove_file(tmp.as_slice())
+            return Err(err)
+        },
+    }
+    match env.fs().rename(tmp.as_slice(), path) {
+        Ok(_) => Ok({}),
+        Err(err) => {
+            let _ = env.fs().remove_file(tmp.as_slice())
+            Err(err)
+        },
+    }
+}
+
+fn yes(r: Abort!bool) bool {
+    match r {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+fn expect_bytes(got: &List(u8), want: []u8) bool { mem.eql(u8, got.as_slice(), want) }
+
+test "embed path refusals and show" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    testing.expect(yes(path_problem(&mut out, "")))?
+    testing.expect(expect_bytes(&out, "the `@embed_file` path is empty"))?
+    out.clear()
+    testing.expect(not yes(path_problem(&mut out, "data/x.bin")))?
+    testing.expect(yes(path_problem(&mut out, "a\\b")))?
+    testing.expect(expect_bytes(&out, "the `@embed_file` path `a\\b` contains `\\`: the only path separator is `/`"))?
+    out.clear()
+    testing.expect(yes(path_problem(&mut out, "d/..")))?
+    testing.expect(expect_bytes(&out, "the `@embed_file` path `d/..` ends in `/..`: it must name a file"))?
+    out.clear()
+    testing.expect(yes(path_problem(&mut out, "..")))?
+    testing.expect(expect_bytes(&out, "the `@embed_file` path `..` names a directory: it must name a file"))?
+    out.clear()
+    let bad: [1]u8 = [255u8]
+    testing.expect(yes(path_problem(&mut out, &bad)))?
+    out.clear()
+    let _ = show(&mut out, "a\nb\x01\u{85}")
+    testing.expect(expect_bytes(&out, "a\\nb\\x01\\x85"))?
+    out.clear()
+    let _ = size_text(&mut out, 16777216)
+    testing.expect(expect_bytes(&out, "16 MiB (16777216 bytes)"))?
+    out.deinit()
+}
+
+test "make_escape follows GCC" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    let _ = make_escape(&mut out, "a b\\ c#d:e$f\\")
+    testing.expect(expect_bytes(&out, "a\\ b\\\\\\ c\\#d\\:e$$f\\\\"))?
+    out.clear()
+    testing.expect(yes(depfile_problem(&mut out, "x\ny")))?
+    out.deinit()
+}
+
+test "printed_below and relpath" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    let _ = printed_below("/r/src/data/x", "src", "/r/src", &mut out)
+    testing.expect(expect_bytes(&out, "src/data/x"))?
+    out.clear()
+    let _ = printed_below("/r/data/x", "../pkg/src", "/r/src", &mut out)
+    testing.expect(expect_bytes(&out, "../pkg/data/x"))?
+    out.clear()
+    let _ = printed_below("/r/src", "src", "/r/src", &mut out)
+    testing.expect(expect_bytes(&out, "src"))?
+    testing.expect(inside("/a/b", "/a") and not inside("/ab", "/a") and inside("/x", "/"))?
+    out.deinit()
+}
