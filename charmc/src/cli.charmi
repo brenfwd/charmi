@@ -94,6 +94,9 @@ pub const CliArgs = linear struct {
     program_args_from: u32,
     emit_obj: ?Arg,
     no_cache: bool,
+    /// The `--filter` texts and `--variants` sets, in order (the test command's).
+    pub filter_list: List(Arg),
+    pub variant_list: List(Arg),
 
     pub fn init(alloc: mem.Allocator) CliArgs {
         CliArgs {
@@ -135,11 +138,15 @@ pub const CliArgs = linear struct {
             program_args_from: 0,
             emit_obj: None,
             no_cache: false,
+            filter_list: List(Arg).init(alloc),
+            variant_list: List(Arg).init(alloc),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let CliArgs { files, search_paths, link_arg_list, .. } = self
+        let CliArgs { files, search_paths, link_arg_list, filter_list, variant_list, .. } = self
+        filter_list.deinit()
+        variant_list.deinit()
         files.deinit()
         link_arg_list.deinit()
         search_paths.deinit()
@@ -381,6 +388,7 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
                 Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
             }
             a.variants = true
+            match a.variant_list.push(r) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
         } else if eq(x, "--link-arg") or (starts(x, "--link-arg=") and x.len > 11) {
             var la = tail(argv, i, 11)
             if eq(x, "--link-arg") {
@@ -500,10 +508,12 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         } else if starts(x, "--path=") {
             push_arg(&mut a.search_paths, tail(argv, i, 7))?
         } else if is(a, "test") and eq(x, "--filter") {
-            _ = take_value(argv, i) ?? return needs_value(ds, x)
+            let fr = take_value(argv, i) ?? return needs_value(ds, x)
+            match a.filter_list.push(fr) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
             a.filters = a.filters +% 1
             i = i +% 1
         } else if is(a, "test") and starts(x, "--filter=") {
+            match a.filter_list.push(tail(argv, i, 9)) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
             a.filters = a.filters +% 1
         } else if is(a, "test") and eq(x, "--exact") {
             a.exact = true
@@ -863,7 +873,7 @@ fn run_args(
     }
     let short = eq(error_format(argv, a), "short")
     if is(a, "test") {
-        return run_tests(env, argv, a, short, ds, out)
+        return cmd_test(env, argv, a, short, ds, out)
     }
     if a.files.len() == 0 {
         return run_package(env, argv, a, short, ds, out)
@@ -1105,9 +1115,10 @@ fn file_stem(path: []u8) []u8 {
     if stem.len == 0 { "a.out" } else { stem }
 }
 
-// port-partial: testrun.run_tests (variants: 8x later)
-// `test`: the targets, each built and its tests run; the exit status.
-fn run_tests(
+// port: __main__.cmd_test
+// `test [FILE...|DIR] [--filter TEXT]... [--exact] [build flags]` (phase 5a, D-216):
+// see `testrun.run_tests`.
+fn cmd_test(
     env: &Env,
     argv: &List([]u8),
     a: &CliArgs,
@@ -1117,62 +1128,19 @@ fn run_tests(
 ) Abort!u8 {
     var files = List([]u8).init(ds.alloc())
     errdefer files.deinit()
-    for r in a.files.as_slice() {
-        match files.push(val(argv, r)) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
-    }
-    var targets = List(testrun.Target).init(ds.alloc())
-    errdefer targets.deinit()
-    var extra = List(Text).init(ds.alloc())
-    errdefer extra.deinit()
-    let stdlib: ?[]u8 = match a.stdlib { Some(t) => Some(val(argv, t)), None => None }
-    let sel = testrun.select_targets(env, ds, files.as_slice(), stdlib, &mut targets, &mut extra)?
-    files.deinit()
-    var status: u8 = 0
-    match sel {
-        testrun.Selected.Usage(m) => { status = usage_error(ds, m, out)? },
-        testrun.Selected.Stop => {
-            ds.render(short, &mut out.stderr)?
-            status = ds.exit_status()
-            if status == 0 { status = 1 }
-        },
-        testrun.Selected.Fine => {
-            let many = targets.len() > 1
-            for t in targets.as_slice() {
-                if many {
-                    diagnostics.add(&mut out.stdout, "==> ")?
-                    diagnostics.add(&mut out.stdout, ds.get_text(t.header))?
-                    diagnostics.add(&mut out.stdout, " <==\n")?
-                }
-                var tds = Diagnostics.init(ds.alloc())
-                let p = ds.get_text(t.path)
-                let got = test_target(env, argv, a, &t, p, short, &mut tds, out)
-                tds.deinit()
-                let st = got?
-                if status == 0 { status = st }
-            }
-        },
-    }
-    extra.deinit()
-    targets.deinit()
-    Ok(status)
-}
-
-// port-partial: testrun.test_target (run_built needs sema's test list: TEMP(8x))
-// One target: build its test executable and run its tests.
-fn test_target(
-    env: &Env,
-    argv: &List([]u8),
-    a: &CliArgs,
-    t: &testrun.Target,
-    path: []u8,
-    short: bool,
-    ds: &mut Diagnostics,
-    out: &mut Out,
-) Abort!u8 {
-    if t.empty {
-        testrun.write_summary(&mut out.stdout, false, 0, 0, 0)?
-        return Ok(0)
-    }
+    for r in a.files.as_slice() { push_word(&mut files, val(argv, r))? }
+    var filters = List([]u8).init(ds.alloc())
+    errdefer filters.deinit()
+    for r in a.filter_list.as_slice() { push_word(&mut filters, val(argv, r))? }
+    var specs = List(testrun.VariantSpec).init(ds.alloc())
+    errdefer specs.deinit()
+    var vlinks = List([]u8).init(ds.alloc())
+    errdefer vlinks.deinit()
+    for r in a.variant_list.as_slice() { testrun.variant_specs(val(argv, r), &mut specs)? }
+    for r in a.variant_list.as_slice() { testrun.variant_links(val(argv, r), &mut vlinks)? }
+    var las = List([]u8).init(ds.alloc())
+    errdefer las.deinit()
+    for la in a.link_arg_list.as_slice() { push_word(&mut las, val(argv, la))? }
     var opts = driver.default_options()
     opts.check_only = false
     opts.debug = a.debug
@@ -1180,39 +1148,34 @@ fn test_target(
     flags_to_options(argv, a, &mut opts)
     match a.target { Some(x) => { opts.target = Some(val(argv, x)) }, None => {} }
     match a.stdlib { Some(x) => { opts.stdlib = Some(val(argv, x)) }, None => {} }
-    var tmp = List(u8).init(ds.alloc())
-    errdefer tmp.deinit()
-    if not driver.make_temp_dir(env, "charmc-test-", &mut tmp) { return Err(Abort.Internal) }
-    var exe = List(u8).init(ds.alloc())
-    errdefer exe.deinit()
-    add_or(&mut exe, tmp.as_slice())?
-    add_or(&mut exe, "/tests")?
-    opts.output = Some(exe.as_slice())
-    var dumped = List(u8).init(ds.alloc())
-    errdefer dumped.deinit()
-    let r = driver.compile_file(env, path, a.dump, &opts, ds, &mut dumped)
-    dumped.deinit()
-    var built = false
-    match r {
-        Ok(ok) => { built = ok },
-        Err(Abort.TooManyErrors) => {},
-        Err(e) => return Err(e),
+    opts.link_args = las.as_slice()
+    let stdlib: ?[]u8 = match a.stdlib { Some(t) => Some(val(argv, t)), None => None }
+    let ta = testrun.TestArgs {
+        base: opts,
+        filters: filters.as_slice(),
+        exact: a.exact,
+        no_run: a.no_run,
+        timeout: a.timeout,
+        short: short,
+        emit_llvm: a.emit_llvm,
+        emit_llvm_path: match a.emit_llvm_path { Some(x) => Some(val(argv, x)), None => None },
+        dump: a.dump,
+        output: match a.output { Some(x) => Some(val(argv, x)), None => None },
+        variants: specs.as_slice(),
+        variant_links: vlinks.as_slice(),
+        live: true,
     }
-    ds.render(short, &mut out.stderr)?
-    var status = ds.exit_status()
-    if status == 0 and built {
-        // TEMP(8x): testrun.run_built walks sema's `HProgram.tests`.
-        driver.not_ported(ds, "testrun.run_built")?
-        ds.render(short, &mut out.stderr)?
-        status = 2
-    } else if status == 0 {
-        status = 2
-    }
-    _ = env.fs().remove_file(exe.as_slice())
-    _ = env.fs().remove_dir(tmp.as_slice())
-    exe.deinit()
-    tmp.deinit()
-    Ok(status)
+    let r = testrun.run_tests(env, &ta, files.as_slice(), stdlib, USAGE, ds, &mut out.stdout, &mut out.stderr)
+    las.deinit()
+    vlinks.deinit()
+    specs.deinit()
+    filters.deinit()
+    files.deinit()
+    r
+}
+
+fn push_word(l: &mut List([]u8), w: []u8) Abort!void {
+    match l.push(w) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
 }
 
 // port: __main__.main
