@@ -19,3 +19,7 @@ slice ports: tests/charmc/port_map.txt.
 | parser | 8e | 7h | d3912c30f9b876f6b85dde31f4902d95d11b9e36 | charmc/src/parser.charmi, charmc/src/astprint.charmi |
 | resolve | 8g | ec247b2 | 571d3f082a465c4958b33d0e62b24761dab5f0be | charmc/src/resolve.charmi |
 | hir | 8g | ec247b2 | 6d6fdd4b1e4e901ad319571e6f5fcb769050bc9b | charmc/src/hir.charmi |
+| types | 8f | 566233a | 73009585e4750e2978d11ff78c908829d5a0e47b | charmc/src/types.charmi, charmc/src/ids.charmi |
+| targets | 8f | 566233a | c87a636c8e77258ec38fd0b13b0293ec5d50d428 | charmc/src/targets.charmi |
+| project | 8f | 566233a | 20c5a4e8b67866059bfb796400a01468180f07a2 | charmc/src/project.charmi, charmc/src/toml.charmi |
+| csyms | 8f | 566233a | 3c902e593fabad5ff585fb6de2dafddda42011a2 | charmc/src/csyms.charmi |
