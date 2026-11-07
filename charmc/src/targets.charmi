@@ -1,0 +1,883 @@
+// targets: the build target -- architecture, OS, CPU and CPU features
+// (spec 3.6, 8.3; a port of charmi0/targets.py, phase 8f).
+//
+// The driver resolves one `TargetInfo` from `--target`, `--cpu` and
+// `--target-features` before resolve / sema run (`resolve_target`).  A
+// feature set is a bit set over the architecture's `FEATURES` table (at
+// most 27 names); `feature_names` lists one in byte order, which is
+// Python's `sorted` order for these ASCII names.  Texts (the triple, the
+// CPU, LLVM's feature string) live in the caller's `Pool`.
+
+import diag
+import diag.Abort
+import diag.Pool
+import diag.Text
+import std.collections.List
+import std.heap
+import std.mem
+import std.target
+import std.testing
+
+// from: targets.ARCHES
+pub const ARCHES: [2][]u8 = ["x86_64", "aarch64"]
+// from: targets.OSES
+pub const OSES: [3][]u8 = ["linux", "macos", "windows"]
+// from: targets.ARCH_VARIANTS
+pub const ARCH_VARIANTS: [2][]u8 = ["X86_64", "Aarch64"]
+// from: targets.OS_VARIANTS
+pub const OS_VARIANTS: [3][]u8 = ["Linux", "Macos", "Windows"]
+
+/// An architecture or OS index ("": `NO_ARCH` / `NO_OS`).
+pub const X86_64: u8 = 0
+pub const AARCH64: u8 = 1
+pub const NO_ARCH: u8 = 2
+pub const LINUX: u8 = 0
+pub const MACOS: u8 = 1
+pub const WINDOWS: u8 = 2
+pub const NO_OS: u8 = 3
+
+// from: targets.FEATURES
+const X86_FEATURES: [27][]u8 = [
+    "sse",
+    "sse2",
+    "sse3",
+    "ssse3",
+    "sse4.1",
+    "sse4.2",
+    "popcnt",
+    "crc32",
+    "cx16",
+    "sahf",
+    "avx",
+    "avx2",
+    "fma",
+    "f16c",
+    "bmi",
+    "bmi2",
+    "lzcnt",
+    "movbe",
+    "xsave",
+    "aes",
+    "pclmul",
+    "sha",
+    "avx512f",
+    "avx512bw",
+    "avx512cd",
+    "avx512dq",
+    "avx512vl",
+]
+const ARM_FEATURES: [10][]u8 = [
+    "neon",
+    "fp-armv8",
+    "crc",
+    "aes",
+    "sha2",
+    "sha3",
+    "lse",
+    "dotprod",
+    "fullfp16",
+    "rdm",
+]
+
+/// The feature table of `arch` (empty for an unknown one).
+pub fn features_of(arch: u8) [][]u8 {
+    if arch == X86_64 { return &X86_FEATURES }
+    if arch == AARCH64 { return &ARM_FEATURES }
+    &NO_NAMES
+}
+
+const NO_NAMES: [0][]u8 = []
+
+/// An entry of `IMPLIES`: `name` implies `what`.
+const Implies = struct { name: []u8, what: [3][]u8, n: u32 }
+
+// from: targets.IMPLIES
+const X86_IMPLIES: [17]Implies = [
+    Implies { name: "sse2", what: ["sse", "", ""], n: 1 },
+    Implies { name: "sse3", what: ["sse2", "", ""], n: 1 },
+    Implies { name: "ssse3", what: ["sse3", "", ""], n: 1 },
+    Implies { name: "sse4.1", what: ["ssse3", "", ""], n: 1 },
+    Implies { name: "sse4.2", what: ["sse4.1", "crc32", ""], n: 2 },
+    Implies { name: "avx", what: ["sse4.2", "", ""], n: 1 },
+    Implies { name: "avx2", what: ["avx", "", ""], n: 1 },
+    Implies { name: "fma", what: ["avx", "", ""], n: 1 },
+    Implies { name: "f16c", what: ["avx", "", ""], n: 1 },
+    Implies { name: "aes", what: ["sse2", "", ""], n: 1 },
+    Implies { name: "pclmul", what: ["sse2", "", ""], n: 1 },
+    Implies { name: "sha", what: ["sse2", "", ""], n: 1 },
+    Implies { name: "avx512f", what: ["avx2", "fma", "f16c"], n: 3 },
+    Implies { name: "avx512bw", what: ["avx512f", "", ""], n: 1 },
+    Implies { name: "avx512cd", what: ["avx512f", "", ""], n: 1 },
+    Implies { name: "avx512dq", what: ["avx512f", "", ""], n: 1 },
+    Implies { name: "avx512vl", what: ["avx512f", "", ""], n: 1 },
+]
+const ARM_IMPLIES: [7]Implies = [
+    Implies { name: "neon", what: ["fp-armv8", "", ""], n: 1 },
+    Implies { name: "aes", what: ["neon", "", ""], n: 1 },
+    Implies { name: "sha2", what: ["neon", "", ""], n: 1 },
+    Implies { name: "sha3", what: ["sha2", "", ""], n: 1 },
+    Implies { name: "dotprod", what: ["neon", "", ""], n: 1 },
+    Implies { name: "fullfp16", what: ["fp-armv8", "", ""], n: 1 },
+    Implies { name: "rdm", what: ["neon", "", ""], n: 1 },
+]
+
+fn implies_of(arch: u8) []Implies {
+    if arch == X86_64 { return &X86_IMPLIES }
+    if arch == AARCH64 { return &ARM_IMPLIES }
+    &NO_IMPLIES
+}
+
+const NO_IMPLIES: [0]Implies = []
+
+/// A CPU of the `CPUS` table: its name and its features as a mask.
+const Cpu = struct { name: []u8, mask: u64 }
+
+// Feature masks (bit k: FEATURES[arch][k]).
+const X86_BASE: u64 = 0x3
+const X86_V2: u64 = 0x3ff
+const X86_V3: u64 = 0x7ffff
+const X86_V4: u64 = 0x7c7ffff
+const X86_AES_PCLMUL: u64 = 0x180000
+const X86_SHA: u64 = 0x200000
+const ARM_BASE: u64 = 0x3
+const ARM_CRC_AES_SHA2: u64 = 0x1c
+const ARM_N1: u64 = 0x3df
+const ARM_M1: u64 = 0x3ff
+
+// from: targets.CPUS
+const X86_CPUS: [10]Cpu = [
+    Cpu { name: "generic", mask: X86_BASE },
+    Cpu { name: "x86-64", mask: X86_BASE },
+    Cpu { name: "x86-64-v2", mask: X86_V2 },
+    Cpu { name: "x86-64-v3", mask: X86_V3 },
+    Cpu { name: "x86-64-v4", mask: X86_V4 },
+    Cpu { name: "haswell", mask: X86_V3 | X86_AES_PCLMUL },
+    Cpu { name: "skylake", mask: X86_V3 | X86_AES_PCLMUL },
+    Cpu { name: "skylake-avx512", mask: X86_V4 | X86_AES_PCLMUL },
+    Cpu { name: "znver2", mask: X86_V3 | X86_AES_PCLMUL | X86_SHA },
+    Cpu { name: "znver3", mask: X86_V3 | X86_AES_PCLMUL | X86_SHA },
+]
+const ARM_CPUS: [5]Cpu = [
+    Cpu { name: "generic", mask: ARM_BASE },
+    Cpu { name: "cortex-a53", mask: ARM_BASE | ARM_CRC_AES_SHA2 },
+    Cpu { name: "cortex-a72", mask: ARM_BASE | ARM_CRC_AES_SHA2 },
+    Cpu { name: "neoverse-n1", mask: ARM_N1 },
+    Cpu { name: "apple-m1", mask: ARM_M1 },
+]
+
+fn cpus_of(arch: u8) []Cpu {
+    if arch == X86_64 { return &X86_CPUS }
+    if arch == AARCH64 { return &ARM_CPUS }
+    &NO_CPUS
+}
+
+const NO_CPUS: [0]Cpu = []
+
+// from: targets.ABI_BASELINE
+/// The features the architecture's C calling convention needs (D-329).
+pub fn abi_baseline(arch: u8) u64 {
+    if arch == X86_64 { return X86_BASE }
+    if arch == AARCH64 { return ARM_BASE }
+    0
+}
+
+// from: targets.STATIC_ENV
+pub const STATIC_ENV: []u8 = "llvm"
+// from: targets.MACOS_MIN
+pub const MACOS_MIN: []u8 = "11.0"
+// from: targets.MACOS_MIN_MAJOR
+pub const MACOS_MIN_MAJOR: u32 = 11
+// from: targets.SUPPORTED_TRIPLES
+pub const SUPPORTED_TRIPLES: [5][]u8 = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-llvm",
+    "aarch64-unknown-linux-llvm",
+]
+
+// port: targets.TargetInfo
+/// The resolved build target: `arch` / `os` indices of ARCHES / OSES
+/// (`NO_ARCH` / `NO_OS` for ""); `cpu` as given (`native` resolved);
+/// `features` every feature the build may use, a mask over
+/// `features_of(arch)`; `llvm_cpu` / `llvm_features` what the target
+/// machine gets; `static` a static LLVM-libc executable (D-447).
+pub const TargetInfo = struct {
+    pub triple: Text,
+    pub arch: u8,
+    pub os: u8,
+    pub cpu: Text,
+    pub features: u64,
+    pub llvm_cpu: Text,
+    pub llvm_features: Text,
+    pub static: bool,
+}
+
+// port: targets.TargetInfo.has
+/// `name` is one of `t`'s features.
+pub fn has(t: TargetInfo, name: []u8) bool {
+    match feature_index(t.arch, name) {
+        Some(k) => (t.features.shr_wrapping(k) & 1) != 0,
+        None => false,
+    }
+}
+
+// port: targets.Triple
+/// A triple split into its parts: `arch` / `os` indices, `vendor` / `env`
+/// as written (runs of the text; empty when absent).
+pub const Triple = struct {
+    pub arch: u8,
+    pub os: u8,
+    pub vendor_from: usize,
+    pub vendor_to: usize,
+    pub env_from: usize,
+    pub env_to: usize,
+}
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn starts(a: []u8, p: []u8) bool { mem.starts_with(u8, a, p) }
+
+// port: targets.arch_name
+fn arch_name(part: []u8) u8 {
+    if eq(part, "x86_64") or eq(part, "amd64") or eq(part, "x86-64") { return X86_64 }
+    if eq(part, "aarch64") or eq(part, "arm64") { return AARCH64 }
+    NO_ARCH
+}
+
+// port: targets.os_name_of
+/// The OS a triple component names (`NO_OS` for none).
+fn os_name_of(part: []u8) u8 {
+    if eq(part, "linux") { return LINUX }
+    if starts(part, "darwin") or starts(part, "macos") { return MACOS }
+    if eq(part, "windows") or eq(part, "win32") or starts(part, "mingw") or starts(part, "cygwin") {
+        return WINDOWS
+    }
+    NO_OS
+}
+
+// Python's `str.strip()` for ASCII whitespace (the other Unicode spaces
+// cannot start a triple anyone writes; recorded in D-663).
+fn strip(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and is_space(s, lo) { lo = lo +% 1 }
+    while hi > lo and is_space(s, hi -% 1) { hi = hi -% 1 }
+    s.slice(lo, hi) ?? ""
+}
+
+fn is_space(s: []u8, i: usize) bool {
+    let c = *(s.get(i) ?? return false)
+    c == 32 or (c >= 9 and c <= 13) or (c >= 28 and c <= 31)
+}
+
+// The `n`-th `-`-separated part of `s` (start, end), or None.
+fn part_at(s: []u8, n: usize) ?(usize, usize) {
+    var start: usize = 0
+    var k: usize = 0
+    var i: usize = 0
+    while i <= s.len {
+        let dash = i < s.len and *(s.get(i) ?? return None) == 45
+        if dash or i == s.len {
+            if k == n { return Some((start, i)) }
+            k = k +% 1
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    None
+}
+
+fn part_count(s: []u8) usize {
+    var n: usize = 1
+    for c in s {
+        if c == 45 { n = n +% 1 }
+    }
+    n
+}
+
+// port: targets.parse_triple
+/// Splits `arch-vendor-os[-env]` (also `arch-os[-env]`); never fails:
+/// unknown parts are none (D-383).  The runs are of `strip(text)`.
+pub fn parse_triple(text: []u8) Triple {
+    let s = strip(text)
+    let n = part_count(s)
+    var t = Triple {
+        arch: NO_ARCH,
+        os: NO_OS,
+        vendor_from: 0,
+        vendor_to: 0,
+        env_from: 0,
+        env_to: 0
+    }
+    match part_at(s, 0) {
+        Some((a, b)) => { t.arch = arch_name(s.slice(a, b) ?? "") },
+        None => {},
+    }
+    var k: usize = 1
+    while k < n {
+        let (a, b) = part_at(s, k) ?? break
+        let o = os_name_of(s.slice(a, b) ?? "")
+        if o != NO_OS and t.os == NO_OS {
+            t.os = o
+            if k == 1 {
+                t.vendor_from = 0
+                t.vendor_to = 0
+            }
+            if k +% 1 < n {
+                t.env_from = b +% 1
+                t.env_to = s.len
+            }
+            break
+        }
+        if k == 1 {
+            t.vendor_from = a
+            t.vendor_to = b
+        }
+        k = k +% 1
+    }
+    if t.os == NO_OS and eq(s.slice(t.vendor_from, t.vendor_to) ?? "", "apple") and n == 2 {
+        // `arch-apple` alone means macOS; an explicit OS it does not know
+        // (`ios`) is an unknown OS, so D005.
+        t.os = MACOS
+    }
+    t
+}
+
+/// The environment of `text`'s triple (`gnu`, `llvm`, ""), as written.
+pub fn triple_env(text: []u8, t: Triple) []u8 { strip(text).slice(t.env_from, t.env_to) ?? "" }
+
+/// The vendor of `text`'s triple, as written.
+pub fn triple_vendor(text: []u8, t: Triple) []u8 {
+    strip(text).slice(t.vendor_from, t.vendor_to) ?? ""
+}
+
+// port: targets.arch_of_triple
+pub fn arch_of_triple(triple: []u8) u8 { parse_triple(triple).arch }
+
+// port: targets.os_of_triple
+pub fn os_of_triple(triple: []u8) u8 { parse_triple(triple).os }
+
+// port: targets.target_supported
+/// `triple` is one of the supported (arch, OS) pairs (D-383).
+pub fn target_supported(triple: []u8) bool {
+    let t = parse_triple(triple)
+    let env = triple_env(triple, t)
+    if env.len > 0 and not eq(env, "gnu") and not (eq(env, STATIC_ENV) and t.os == LINUX) {
+        return false
+    }
+    (t.arch == X86_64 and t.os == LINUX) or
+        (t.arch == AARCH64 and t.os == LINUX) or
+        (t.arch == AARCH64 and t.os == MACOS)
+}
+
+// port: targets.is_static_triple
+pub fn is_static_triple(triple: []u8) bool {
+    let t = parse_triple(triple)
+    eq(triple_env(triple, t), STATIC_ENV)
+}
+
+// port: targets.static_triple
+/// The triple of the static build for `triple`'s architecture (false:
+/// none, macOS, Windows, unknown); appended to `out`.
+pub fn static_triple(triple: []u8, out: &mut List(u8)) Abort!bool {
+    let t = parse_triple(triple)
+    if t.arch == NO_ARCH or t.os != LINUX { return Ok(false) }
+    put(out, name_at(&ARCHES, t.arch))?
+    put(out, "-unknown-linux-llvm")?
+    Ok(true)
+}
+
+// port: targets.make_static
+/// `t` as a static build (None: no static executables for it).
+pub fn make_static(pool: &mut Pool, t: TargetInfo) Abort!?TargetInfo {
+    var out = List(u8).init(pool.alloc)
+    let r = static_triple(pool.get(t.triple), &mut out)
+    let txt = match r {
+        Ok(true) => pool.text(out.as_slice()),
+        Ok(false) => {
+            out.deinit()
+            return Ok(None)
+        },
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    var s = t
+    s.triple = txt?
+    s.static = true
+    Ok(Some(s))
+}
+
+// port: targets.llvm_triple
+/// The triple LLVM gets: a macOS one becomes `arm64-apple-macosx11.0.0`
+/// whatever version it named (D-383); every other as written.
+pub fn llvm_triple(triple: []u8, out: &mut List(u8)) Abort!void {
+    let t = parse_triple(triple)
+    if t.os == MACOS and t.arch != NO_ARCH {
+        put(out, if t.arch == AARCH64 { "arm64" } else { "x86_64" })?
+        put(out, "-apple-macosx")?
+        put(out, MACOS_MIN)?
+        return put(out, ".0")
+    }
+    put(out, triple)
+}
+
+// port: targets.host_triple_guess
+/// The host triple, from the target charmc was built for (D-385).
+pub fn host_triple_guess() []u8 {
+    let arm = target.is_aarch64()
+    if target.is_macos() { return if arm { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" } }
+    if target.is_windows() {
+        return if arm { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+    }
+    if arm { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+}
+
+// port: targets.known_anywhere
+/// A feature name some supported architecture knows.
+pub fn known_anywhere(name: []u8) bool {
+    feature_index(X86_64, name).is_some() or feature_index(AARCH64, name).is_some()
+}
+
+// port: targets.arch_knows
+pub fn arch_knows(arch: u8, name: []u8) bool { feature_index(arch, name).is_some() }
+
+// port: targets.arch_variant
+/// The `TargetArch` variant of `arch` (-1: unsupported).
+pub fn arch_variant(arch: u8) i32 {
+    if arch == X86_64 { return 0 }
+    if arch == AARCH64 { return 1 }
+    -1
+}
+
+// port: targets.feature_index
+/// The bit of `name` in the run-time CPU feature set of `arch` (its
+/// position in the table); None if it knows no such feature.
+pub fn feature_index(arch: u8, name: []u8) ?u32 {
+    var k: u32 = 0
+    for f in features_of(arch) {
+        if eq(f, name) { return Some(k) }
+        k = k +% 1
+    }
+    None
+}
+
+fn bit(arch: u8, name: []u8) u64 {
+    match feature_index(arch, name) {
+        Some(k) => (1 as u64).shl_wrapping(k),
+        None => 0,
+    }
+}
+
+// port: targets.closure
+/// `names` and every feature they imply on `arch` (transitively).
+pub fn closure(arch: u8, names: u64) u64 {
+    var out = names
+    loop {
+        var more = out
+        for im in implies_of(arch) {
+            if (out & bit(arch, im.name)) != 0 {
+                var j: u32 = 0
+                for w in &im.what {
+                    if j < im.n { more = more | bit(arch, w) }
+                    j = j +% 1
+                }
+            }
+        }
+        if more == out { break }
+        out = more
+    }
+    out
+}
+
+// port: targets.minimal
+/// The names of `names` no other one implies (`avx2` for `avx, avx2,
+/// sse4.2`), as a mask (`feature_names` sorts it).
+pub fn minimal(arch: u8, names: u64) u64 {
+    var out: u64 = 0
+    var n: u32 = 0
+    while n < 64 {
+        let nb = (1 as u64).shl_wrapping(n)
+        if (names & nb) != 0 {
+            var implied = false
+            var m: u32 = 0
+            while m < 64 {
+                let mb = (1 as u64).shl_wrapping(m)
+                if m != n and
+                    (names & mb) != 0 and
+                    (closure(arch, mb) & nb) != 0 and
+                    (closure(arch, nb) & mb) == 0 {
+                    implied = true
+                }
+                m = m +% 1
+            }
+            if not implied { out = out | nb }
+        }
+        n = n +% 1
+    }
+    out
+}
+
+// port: targets.implied_by
+/// The features that imply `removed` (so `-avx` also drops `avx2`).
+pub fn implied_by(arch: u8, removed: []u8) u64 {
+    let rb = bit(arch, removed)
+    var out: u64 = 0
+    var k: u32 = 0
+    for f in features_of(arch) {
+        let fb = (1 as u64).shl_wrapping(k)
+        if (closure(arch, fb) & rb) != 0 { out = out | fb }
+        k = k +% 1
+    }
+    out
+}
+
+/// The names of mask `m` of `arch` in byte order (Python's `sorted`).
+pub fn feature_names(arch: u8, m: u64, out: &mut List([]u8)) Abort!void {
+    let table = features_of(arch)
+    var last: []u8 = ""
+    var first = true
+    loop {
+        // The smallest name greater than `last`.
+        var best: ?[]u8 = None
+        var k: u32 = 0
+        for f in table {
+            if (m.shr_wrapping(k) & 1) != 0 and (first or less(last, f)) {
+                match best {
+                    Some(b) => if less(f, b) { best = Some(f) },
+                    None => { best = Some(f) },
+                }
+            }
+            k = k +% 1
+        }
+        let b = best ?? break
+        oom(out.push(b))?
+        last = b
+        first = false
+    }
+    Ok({})
+}
+
+fn less(a: []u8, b: []u8) bool {
+    match mem.compare(u8, a, b) {
+        mem.Order.Less => true,
+        _ => false,
+    }
+}
+
+/// The outcome of `resolve_target` / `parse_feature_list`: the error is
+/// charmi0's `TargetError` text (a usage error).
+pub const FeatureItem = struct {
+    pub add: bool,
+    pub from: usize,
+    pub to: usize,
+}
+
+// port: targets.parse_feature_list
+/// `+a,-b` -> (true, "a"), (false, "b") as runs of `text`; false with the
+/// TargetError text in `err` for a malformed item.
+pub fn parse_feature_list(text: []u8, out: &mut List(FeatureItem), err: &mut List(u8)) Abort!bool {
+    if strip(text).len == 0 { return Ok(true) }
+    var start: usize = 0
+    var i: usize = 0
+    while i <= text.len {
+        let comma = i < text.len and *(text.get(i) ?? return Ok(false)) == 44
+        if comma or i == text.len {
+            let raw = text.slice(start, i) ?? ""
+            let p = strip(raw)
+            // The offset of `p` in `text`.
+            var lead: usize = 0
+            while lead < raw.len and is_space(raw, lead) { lead = lead +% 1 }
+            let c0 = match p.get(0) {
+                Some(c) => *c,
+                None => 0,
+            }
+            if p.len < 2 or (c0 != 43 and c0 != 45) {
+                put(err, "`--target-features` items are `+name` or `-name`, found `")?
+                put(err, p)?
+                put(err, "`")?
+                return Ok(false)
+            }
+            let from = start +% lead +% 1
+            oom(out.push(FeatureItem { add: c0 == 43, from: from, to: start +% lead +% p.len }))?
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    Ok(true)
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn name_at(names: [][]u8, i: u8) []u8 {
+    match names.get(i as usize) {
+        Some(n) => *n,
+        None => "",
+    }
+}
+
+/// The name of architecture `arch` ("" for none).
+pub fn arch_text(arch: u8) []u8 { name_at(&ARCHES, arch) }
+
+/// The name of OS `os` ("" for none).
+pub fn os_text(os: u8) []u8 { name_at(&OSES, os) }
+
+// port: targets.native_cpu
+/// The build host's CPU name and features, from LLVM: not available in
+/// charmc yet (8w links std.llvm), so `--cpu native` is a TargetError
+/// naming that (tests/charmc/divergences.txt, D-664).
+// TEMP(8w): std.llvm.target.host_cpu once charmc links LLVM.
+fn native_cpu(err: &mut List(u8)) Abort!bool {
+    put(err, "`--cpu native` is not supported by charmc yet (it needs std.llvm, phase 8w)")?
+    Ok(false)
+}
+
+// port: targets.resolve_target
+/// The `TargetInfo` of a build: None with the TargetError text in `err`
+/// for a bad name.  An empty `cpu` / `feature_text` counts as not given
+/// (charmi0's `if cpu or feature_text`), as does an empty `triple`.
+pub fn resolve_target(
+    pool: &mut Pool,
+    triple: []u8,
+    cpu: []u8,
+    feature_text: []u8,
+    err: &mut List(u8),
+) Abort!?TargetInfo {
+    let t = if triple.len > 0 { triple } else { host_triple_guess() }
+    let tt = parse_triple(t)
+    let arch = tt.arch
+    let os = tt.os
+    let static = is_static_triple(t)
+    if arch == NO_ARCH {
+        // Not a supported architecture: codegen reports it (D002).
+        if cpu.len > 0 or feature_text.len > 0 {
+            put(err, "charmi0 supports the architectures x86_64 and aarch64, not the target `")?
+            put(err, t)?
+            put(err, "`")?
+            return Ok(None)
+        }
+        return Ok(Some(TargetInfo {
+            triple: pool.text(t)?,
+            arch: NO_ARCH,
+            os: os,
+            cpu: pool.text("generic")?,
+            features: 0,
+            llvm_cpu: diag.EMPTY,
+            llvm_features: diag.EMPTY,
+            static: static,
+        }))
+    }
+    let cpu_name = if cpu.len > 0 { cpu } else { "generic" }
+    var base: u64 = 0
+    var llvm_cpu: []u8 = ""
+    if eq(cpu_name, "native") {
+        if arch_of_triple(host_triple_guess()) != arch {
+            put(err, "`--cpu native` names the build host's CPU, which is not a `")?
+            put(err, arch_text(arch))?
+            put(err, "` CPU")?
+            return Ok(None)
+        }
+        if not native_cpu(err)? { return Ok(None) }
+    } else {
+        var found = false
+        for c in cpus_of(arch) {
+            if eq(c.name, cpu_name) {
+                base = c.mask
+                found = true
+            }
+        }
+        if not found {
+            put(err, "unknown CPU `")?
+            put(err, cpu_name)?
+            put(err, "` for ")?
+            put(err, arch_text(arch))?
+            put(err, ": charmi0 knows ")?
+            var first = true
+            for c in cpus_of(arch) {
+                if not first { put(err, ", ")? }
+                put(err, "`")?
+                put(err, c.name)?
+                put(err, "`")?
+                first = false
+            }
+            put(err, " and `native`")?
+            return Ok(None)
+        }
+        if not eq(cpu_name, "generic") { llvm_cpu = cpu_name }
+    }
+    var features = closure(arch, base)
+    var extra = List(u8).init(pool.alloc)
+    var items = List(FeatureItem).init(pool.alloc)
+    let r = apply_features(arch, feature_text, &mut features, &mut extra, &mut items, err)
+    items.deinit()
+    let fx = match r {
+        Ok(true) => pool.text(extra.as_slice()),
+        Ok(false) => {
+            extra.deinit()
+            return Ok(None)
+        },
+        Err(e) => Err(e),
+    }
+    extra.deinit()
+    let lf = fx?
+    Ok(Some(TargetInfo {
+        triple: pool.text(t)?,
+        arch: arch,
+        os: os,
+        cpu: pool.text(cpu_name)?,
+        features: features,
+        llvm_cpu: pool.text(llvm_cpu)?,
+        llvm_features: lf,
+        static: static,
+    }))
+}
+
+fn apply_features(
+    arch: u8,
+    text: []u8,
+    features: &mut u64,
+    extra: &mut List(u8),
+    items: &mut List(FeatureItem),
+    err: &mut List(u8),
+) Abort!bool {
+    if text.len == 0 { return Ok(true) }
+    if not parse_feature_list(text, items, err)? { return Ok(false) }
+    for it in items.as_slice() {
+        let name = text.slice(it.from, it.to) ?? ""
+        if not known_anywhere(name) {
+            put(err, "unknown target feature `")?
+            put(err, name)?
+            put(err, "` (known for ")?
+            put(err, arch_text(arch))?
+            put(err, ": ")?
+            var first = true
+            for f in features_of(arch) {
+                if not first { put(err, ", ")? }
+                put(err, f)?
+                first = false
+            }
+            put(err, ")")?
+            return Ok(false)
+        }
+        if not arch_knows(arch, name) {
+            put(err, "the target feature `")?
+            put(err, name)?
+            put(err, "` belongs to another architecture than `")?
+            put(err, arch_text(arch))?
+            put(err, "`")?
+            return Ok(false)
+        }
+        if extra.len() > 0 { put(extra, ",")? }
+        if it.add {
+            *features = *features | closure(arch, bit(arch, name))
+            put(extra, "+")?
+        } else {
+            if (abi_baseline(arch) & bit(arch, name)) != 0 {
+                put(err, "the target feature `")?
+                put(err, name)?
+                put(err, "` cannot be removed: the ")?
+                put(err, arch_text(arch))?
+                put(
+                    err,
+                    " calling convention passes floats and vectors in its registers (decisions D-329)",
+                )?
+                return Ok(false)
+            }
+            *features = *features & ~implied_by(arch, name)
+            put(extra, "-")?
+        }
+        put(extra, name)?
+    }
+    Ok(true)
+}
+
+// port: targets.default_target
+/// The build default: the host triple, the generic CPU.
+pub fn default_target(pool: &mut Pool) Abort!TargetInfo {
+    var err = List(u8).init(pool.alloc)
+    let r = resolve_target(pool, "", "", "", &mut err)
+    err.deinit()
+    match r? {
+        Some(t) => Ok(t),
+        None => Err(Abort.Internal),
+    }
+}
+
+// port: targets.fn_features_attr
+/// The `"target-features"` attribute of a function compiled with the
+/// features `extra` on top of the build's: `+a,+b,...` sorted.
+pub fn fn_features_attr(t: TargetInfo, extra: u64, out: &mut List(u8)) Abort!void {
+    let all = closure(t.arch, t.features | extra)
+    var names = List([]u8).init(heap.page())
+    let r = feature_names(t.arch, all, &mut names)
+    var first = true
+    var w: Abort!void = Ok({})
+    for n in names.as_slice() {
+        if not first {
+            w = put(out, ",")
+        }
+        match w {
+            Ok(_) => { w = put(out, "+") },
+            Err(_) => {},
+        }
+        match w {
+            Ok(_) => { w = put(out, n) },
+            Err(_) => {},
+        }
+        first = false
+    }
+    names.deinit()
+    r?
+    w
+}
+
+test "resolve_target" {
+    var pool = Pool.init(heap.page())
+    var err = List(u8).init(heap.page())
+    var attr = List(u8).init(heap.page())
+    let r = resolve_target(&mut pool, "x86_64-unknown-linux-gnu", "haswell", "+sha,-avx2", &mut err)
+    var ok = false
+    match r {
+        Ok(Some(t)) => {
+            ok = mem.eql(u8, pool.get(t.llvm_features), "+sha,-avx2") and
+                has(t, "avx") and
+                not has(t, "avx2") and
+                has(t, "sha")
+            match fn_features_attr(t, 0, &mut attr) {
+                Ok(_) => {},
+                Err(_) => { ok = false },
+            }
+        },
+        _ => {},
+    }
+    let r2 = resolve_target(&mut pool, "aarch64-apple-darwin", "bogus", "", &mut err)
+    let bad = match r2 {
+        Ok(None) => mem.eql(
+            u8,
+            err.as_slice(),
+            "unknown CPU `bogus` for aarch64: charmi0 knows `generic`, `cortex-a53`, `cortex-a72`, `neoverse-n1`, `apple-m1` and `native`",
+        ),
+        _ => false,
+    }
+    let attr_ok = mem.eql(
+        u8,
+        attr.as_slice(),
+        "+aes,+avx,+bmi,+bmi2,+crc32,+cx16,+f16c,+fma,+lzcnt,+movbe,+pclmul,+popcnt,+sahf,+sha,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+xsave",
+    )
+    attr.deinit()
+    err.deinit()
+    pool.deinit()
+    testing.expect(ok and bad and attr_ok)?
+}
