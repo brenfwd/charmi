@@ -47,3 +47,26 @@ kills any charmi process above 8 GiB and logs to `~/.local/state/charmi-rss-guar
 without printing its summary. So never wait for a summary line with an open-ended
 `until grep ...; do sleep N; done`: give every wait loop a timeout, and treat a missing summary
 as a crash to investigate (check that log), not as "still running".
+
+## Language features must be ergonomic (user, 2026-11-07)
+
+Every new language feature, and every std API that users write against, must be pleasant to use in real code,
+not only correct.  A slice that adds or changes one is not done until:
+
+- **Before/after on real code.**  Its checklist shows the feature applied to existing code (examples/minecraft,
+  std, tests/run, charmc), side by side with what it replaces, and the "after" is clearly shorter or clearer.  If
+  it is not, change the design, not the example.
+- **Common case first.**  The common case needs no ceremony: sensible defaults, inference where it is unambiguous,
+  no mandatory annotations that the compiler can work out, no boilerplate a user must repeat at each use.  Safety
+  guarantees stay, but their cost is paid by the compiler, not the user (see docs/ergonomics-minecraft.md for the
+  patterns to avoid: release ceremony, error re-wrapping, empty match arms, never-taken fallbacks).
+- **Diagnostics are part of the feature.**  Each new error says what is wrong in the user's terms (types printed
+  as written, e.g. `f64 in m/s`, not internal encodings), points at the right span, and gives a `help` with the
+  fix.  Tests check the message text of the main errors.
+- **Compared with other languages.**  The design note says how Rust, Swift, Zig, F#/Ada (whichever are
+  relevant) spell the same thing, and why Charmi's spelling is at least as easy.
+- **Taught.**  docs/llm.md and the spec get a short idiomatic example; the formatter and language server handle
+  the new syntax (hover, completion) in the same slice.
+- **Reviewed for ergonomics.**  Slice reviews include an ergonomics reviewer who writes a small program with the
+  feature from the docs alone and reports friction; friction findings are fixed or recorded in docs/backlog.md
+  with a reason.

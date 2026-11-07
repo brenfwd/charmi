@@ -172,5 +172,7 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 - **std units:** SI base and derived units (N J W Pa Hz C V ...), SI prefixes, `rad`/`deg`, time units up to days,
   and information units (bit/byte with SI and IEC prefixes).  Everything else is user-defined
   (`unit.base("..")`, `unit.derived(..)`) or a later package.
+- Both slices follow CLAUDE.md's "Language features must be ergonomic" gate (before/after on real code,
+  common case first, readable diagnostics, comparison with F#/Boost.Units/mp-units/uom, an ergonomics reviewer).
 - Still to design: diagnostics that print `m/s^2`-style units (the main usability risk; Rust's `uom` is the
   cautionary example), generic code over a comptime unit parameter, `sr` and Hz vs rad/s, formatter/LSP support.
