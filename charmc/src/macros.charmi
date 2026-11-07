@@ -22,6 +22,7 @@ import diagnostics.EMPTY
 import diagnostics.NONE
 import diagnostics.Span
 import diagnostics.Text
+import driver
 import lexer
 import lexer.Kind
 import lexer.LexError
@@ -2956,4 +2957,235 @@ pub fn as_field(ar: &Ast, c: &Code, a: &MAst) Abort!?(MAst, u32) {
     let f = c.frags.get(a.frag as usize) ?? return Err(Abort.Internal)
     let name = slot_tok(c, f, fl.name_span.start) ?? return Ok(None)
     Ok(Some((child(ar, c, a, AK_EXPR, fl.base)?, name)))
+}
+
+/// A code value as the interpreter holds one (charmi0's `object` of
+/// `canonical` / `display` / `value_size`).
+pub const CodeVal = enum {
+    Tokens(u32),
+    Tok(u32),
+    Group(u32),
+    Ast(MAst),
+    Span(Span),
+}
+
+// port-partial: macros.ast_group (8r in progress)
+/// The invisible group an `Ast(K)` splice inserts (D-174).
+pub fn ast_group(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    a: &mut MAst,
+    fallback: Span,
+) Abort!u32 {
+    let toks = ast_to_tokens(c, a)?
+    var first = fallback
+    var last = fallback
+    let n = c.length(toks)
+    if n > 0 {
+        first = tree_first_span(tk, c, c.tree(toks, 0) ?? return Err(Abort.Internal))
+        last = tree_last_span(tk, c, c.tree(toks, n -% 1) ?? return Err(Abort.Internal))
+    }
+    let kind = ds.text(ast_kind_name(a.kind))?
+    new_group(c, 3, toks, NONE, NONE, first, last, false, kind)
+}
+
+// port-partial: macros.value_size (8r in progress)
+/// `tokens_size` of a code value (a token: 1).
+pub fn value_size(c: &mut Code, v: &mut CodeVal) Abort!i64 {
+    match v {
+        CodeVal.Tokens(t) => tokens_size(c, *t),
+        CodeVal.Ast(a) => {
+            let t = ast_to_tokens(c, a)?
+            tokens_size(c, t)
+        },
+        CodeVal.Group(g) => tree_size(c, group_tree(*g)),
+        _ => Ok(1),
+    }
+}
+
+// port-partial: macros.ast_key (8r in progress)
+/// The memoized key of an `Ast(K)`: the parsed value, kind, class, slots.
+pub fn ast_key(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    ar: &Ast,
+    c: &mut Code,
+    a: &mut MAst,
+) Abort!Text {
+    if a.has_key { return Ok(a.key) }
+    let f = *(c.frags.get(a.frag as usize) ?? return Err(Abort.Internal))
+    let src = tokens_key(ds, tk, c, f.source)?
+    var b = List(u8).init(ds.alloc())
+    var out = List(u8).init(ds.alloc())
+    let r = ast_key_text(ds, ar, a, src, &mut b, &mut out)
+    b.deinit()
+    let t = match r { Ok(_) => ds.text(out.as_slice()), Err(e) => Err(e) }
+    out.deinit()
+    a.key = t?
+    a.has_key = true
+    Ok(a.key)
+}
+
+fn ast_key_text(
+    ds: &Diagnostics,
+    ar: &Ast,
+    a: &MAst,
+    src: Text,
+    b: &mut List(u8),
+    out: &mut List(u8),
+) Abort!void {
+    put(b, "a")?
+    put(b, ast_kind_name(a.kind))?
+    put(b, ":")?
+    put(b, node_kind_name(ar, a.node))?
+    put(b, ":")?
+    put_u64(b, a.lo as u64)?
+    put(b, "-")?
+    put_u64(b, a.hi as u64)?
+    put(b, "<")?
+    put(b, ds.get_text(src))?
+    put(b, ">")?
+    compact(b.as_slice(), out)
+}
+
+// port-partial: macros.canonical (8r in progress)
+/// The canonical key text of a code value (D-177, D-179) into `out`.
+pub fn canonical(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    ar: &Ast,
+    c: &mut Code,
+    v: &mut CodeVal,
+    out: &mut List(u8),
+) Abort!void {
+    match v {
+        CodeVal.Tokens(t) => {
+            let k = tokens_key(ds, tk, c, *t)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Tok(m) => tok_key(ds, tk, c, *m, out),
+        CodeVal.Group(g) => {
+            let k = group_key(ds, tk, c, *g)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Ast(a) => {
+            let k = ast_key(ds, tk, ar, c, a)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Span(s) => {
+            put(out, "s")?
+            span_key(ds, *s, out)
+        },
+    }
+}
+
+// port-partial: macros.display (8r in progress)
+/// A code value as messages and hovers show it, cut to `limit` characters.
+pub fn display(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    v: &mut CodeVal,
+    limit: i64,
+    out: &mut List(u8),
+) Abort!void {
+    var b = List(u8).init(heap.page())
+    let r = display_text(ds, tk, c, v, limit, &mut b)
+    let r2 = match r { Ok(_) => cut(b.as_slice(), limit, out), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+fn display_text(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    v: &mut CodeVal,
+    limit: i64,
+    b: &mut List(u8),
+) Abort!void {
+    match v {
+        CodeVal.Tokens(t) => {
+            put(b, "quote { ")?
+            text_prefix(ds, tk, c, *t, limit, b)?
+            put(b, " }")
+        },
+        CodeVal.Tok(m) => {
+            put(b, "`")?
+            put(b, tok_text(ds, tk, c, *m))?
+            put(b, "`")
+        },
+        CodeVal.Group(g) => {
+            let l = c.new_list()?
+            c.list_push(l, group_tree(*g))?
+            let t = c.add_val(mtokens(l, 0, 1, false, NO_SPAN))?
+            text_prefix(ds, tk, c, t, limit, b)
+        },
+        CodeVal.Ast(a) => {
+            put(b, "Ast(.")?
+            put(b, ast_kind_name(a.kind))?
+            put(b, ") { ")?
+            let t = ast_to_tokens(c, a)?
+            text_prefix(ds, tk, c, t, limit, b)?
+            put(b, " }")
+        },
+        CodeVal.Span(s) => {
+            put(b, file_name(ds, s.file))?
+            put(b, ":")?
+            put_u64(b, ds.line(s) as u64)?
+            put(b, ":")?
+            put_u64(b, ds.col(s) as u64)
+        },
+    }
+}
+
+/// `text` cut to `limit` characters (code points) with `...`.
+fn cut(text: []u8, limit: i64, out: &mut List(u8)) Abort!void {
+    var n: i64 = 0
+    var i: usize = 0
+    while i < text.len {
+        if (text[i] & 0xC0) != 0x80 { n = n +% 1 }
+        i = i +% 1
+    }
+    if n <= limit { return put(out, text) }
+    let keep = limit -% 3
+    var seen: i64 = 0
+    i = 0
+    while i < text.len {
+        if (text[i] & 0xC0) != 0x80 {
+            if seen == keep { break }
+            seen = seen +% 1
+        }
+        i = i +% 1
+    }
+    put(out, text.slice(0, i) ?? "")?
+    put(out, "...")
+}
+
+/// The result of `parse_tokens`: the `Ast(K)` or the first failure.
+pub const Parsed = enum {
+    Ok(MAst),
+    Fail(ParseFailure),
+}
+
+// port-partial: macros.parse_tokens (8r: TEMP(8r) until 8e's parser lands on master; fragment built, parse I002)
+/// `t.parse(K)`: exactly one `kind` from all of `t`'s tokens (D-175, D-295).
+/// TEMP(8r): builds the fragment, then stops with I002 until the parser
+/// (`parser.init` over a moved `Diagnostics` / `TokenArena` / `Ast`, then
+/// `parse_fragment`) is on master.
+pub fn parse_tokens(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    t: u32,
+    kind: u8,
+    fallback: Span,
+    has_end: bool,
+    end: Span,
+) Abort!Parsed {
+    let _ = build_fragment(ds, tk, c, t)?
+    let _ = (kind, fallback, has_end, end)
+    driver.not_ported(ds, "parser.parse_fragment")?
+    Err(Abort.CompileError)
 }
