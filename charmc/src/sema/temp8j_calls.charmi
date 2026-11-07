@@ -2,17 +2,24 @@
 // checker queries, 8o / 8q / 8r's comptime and macro callees.  Each is the
 // narrowest interface the charmi0 code implies.
 
+import ast
 import diagnostics.Abort
+import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
+import hir
+import hir.HExprKind
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.core
+import sema.state
 import sema.state.Checker
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.LocalId
 import std.collections.List
+import types
 
 fn z() Span { Span { file: 0, start: 0, end: 0, expansion: 0 } }
 
@@ -62,7 +69,18 @@ pub fn fn_info(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) FnInfo {
 
 /// TEMP(8g): parameter `k` of HIR function `hfn`: its type and name.
 pub fn hfn_param(ck: &mut Checker, bc: &mut BodyChecker, hfn: u32, k: u32) (TypeId, Text) {
-    (0, Text { start: 0, len: 0 })
+    let ps = match ck.hir.func(hfn) {
+        Some(f) => f.params,
+        None => return (core.ERR, EMPTY),
+    }
+    let l = match ck.hir.ids_of(ps).get(k as usize) {
+        Some(x) => *x,
+        None => return (core.ERR, EMPTY),
+    }
+    match ck.hir.local(l) {
+        Some(lo) => (lo.ty, lo.name),
+        None => (core.ERR, EMPTY),
+    }
 }
 
 /// TEMP(8i): `self.c.ensure_declared(sym, span)`.
@@ -135,7 +153,9 @@ pub fn mk_fn_ref(
     ty: TypeId,
     sp: Span,
     hfn: u32,
-) Abort!ExprId { Err(Abort.Internal) }
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, HExprKind.FnRef(hir.HFnRef { func: hfn }))
+}
 pub fn mk_extern_ref(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -143,7 +163,7 @@ pub fn mk_extern_ref(
     sp: Span,
     hext: u32,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    ck.hir().add_expr(ty, sp, HExprKind.ExternRef(hir.HExternRef { ext: hext }))
 }
 pub fn mk_call(
     ck: &mut Checker,
@@ -153,7 +173,8 @@ pub fn mk_call(
     hfn: u32,
     args: []ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let r = ck.hir().run(args)?
+    ck.hir().add_expr(ty, sp, HExprKind.Call(hir.HCall { func: hir.Callee.Fn(hfn), args: r }))
 }
 pub fn mk_call_extern(
     ck: &mut Checker,
@@ -163,7 +184,8 @@ pub fn mk_call_extern(
     hext: u32,
     args: []ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let r = ck.hir().run(args)?
+    ck.hir().add_expr(ty, sp, HExprKind.Call(hir.HCall { func: hir.Callee.Extern(hext), args: r }))
 }
 pub fn mk_call_indirect(
     ck: &mut Checker,
@@ -173,7 +195,8 @@ pub fn mk_call_indirect(
     f: ExprId,
     args: []ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let r = ck.hir().run(args)?
+    ck.hir().add_expr(ty, sp, HExprKind.CallIndirect(hir.HCallIndirect { callee: f, args: r }))
 }
 pub fn mk_raw_addr(
     ck: &mut Checker,
@@ -182,10 +205,11 @@ pub fn mk_raw_addr(
     sp: Span,
     place: ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    ck.hir().add_expr(ty, sp, HExprKind.RawAddr(hir.HRawAddr { place: place }))
 }
 pub fn mk_usize_lit(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, v: u64) Abort!ExprId {
-    Err(Abort.Internal)
+    let iv = hir.IntVal { neg: false, mag: v as u128 }
+    ck.hir().add_expr(types.USIZE, sp, HExprKind.IntLit(hir.HIntLit { value: iv, is_char: false }))
 }
 pub fn mk_keep_then(
     ck: &mut Checker,
@@ -195,7 +219,21 @@ pub fn mk_keep_then(
     root: ExprId,
     tail: ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let rsp = match ck.hir.expr(root) {
+        Some(h) => h.span,
+        None => sp,
+    }
+    let s = ck.hir().add_stmt(rsp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: root }))?
+    let one: [1]u32 = [s]
+    let r = ck.hir().run(one[0..1])?
+    let blk = hir.HBlock {
+        stmts: r,
+        tail: Some(tail),
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    ck.hir().add_expr(ty, sp, HExprKind.Block(blk))
 }
 
 /// TEMP(8l): `place_root_value(h)` / `is_literal(h)` /
@@ -207,15 +245,27 @@ pub fn report_dropped_mentions(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId
 }
 
 /// TEMP(8h): `self.unsafe_depth`.
-pub fn unsafe_depth(ck: &mut Checker, bc: &mut BodyChecker) u32 { 1 }
+pub fn unsafe_depth(ck: &mut Checker, bc: &mut BodyChecker) u32 { bc.v.unsafe_depth }
 
 /// TEMP(8h): `self.count_receiver` (read and cleared), `self.raw_param`.
-pub fn take_count_receiver(ck: &mut Checker, bc: &mut BodyChecker) bool { false }
+pub fn take_count_receiver(ck: &mut Checker, bc: &mut BodyChecker) bool {
+    let c = bc.v.count_receiver
+    bc.v().count_receiver = false
+    c
+}
 pub fn set_raw_param(ck: &mut Checker, bc: &mut BodyChecker, name: Text, pname: ?Text) void {}
 pub fn clear_raw_param(ck: &mut Checker, bc: &mut BodyChecker) void {}
 
 /// TEMP(8e): `a` is an `ast.RawGroup`.
-pub fn is_raw_group(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) bool { false }
+pub fn is_raw_group(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) bool {
+    match ck.ast.get(ast.NodeId { i: a }) {
+        Some(n) => match n.kind {
+            ast.Kind.RawGroup(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
 
 /// TEMP(8e): an `ast.Call`'s parts: span, args, callee, callee span,
 /// trailing brace group.
@@ -229,7 +279,7 @@ pub const CallInfo = struct {
 }
 
 pub fn call_info(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) CallInfo {
-    CallInfo {
+    let none = CallInfo {
         span: z(),
         args: Args { start: 0, len: 0 },
         callee: 0,
@@ -237,12 +287,57 @@ pub fn call_info(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) CallInfo {
         trailing_group: false,
         paren_callee: false
     }
+    let n = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => *n,
+        None => return none,
+    }
+    match n.kind {
+        ast.Kind.Call(c) => {
+            let csp = ck.ast.span(c.callee) ?? z()
+            let paren = match ck.ast.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    ast.Kind.Paren(_) => true,
+                    _ => false,
+                },
+                None => false,
+            }
+            CallInfo {
+                span: n.span,
+                args: Args { start: c.args.start, len: c.args.len },
+                callee: c.callee.i,
+                callee_span: csp,
+                trailing_group: c.trailing_group,
+                paren_callee: paren,
+            }
+        },
+        _ => none,
+    }
 }
 
 /// TEMP(8e): the shape of an (unparenthesized) callee.
 pub const Callee = enum { DotName(Text), Field, Name(Text, u32), Other }
 
-pub fn callee_kind(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Callee { Callee.Other }
+pub fn callee_kind(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Callee {
+    let node = match ck.ast.get(ast.NodeId { i: n }) {
+        Some(x) => *x,
+        None => return Callee.Other,
+    }
+    match node.kind {
+        ast.Kind.DotName(d) => match d.ident {
+            Some(s) => match state.sym_text(ck, s) {
+                Ok(t) => Callee.DotName(t),
+                Err(_) => Callee.Other,
+            },
+            None => Callee.Other,
+        },
+        ast.Kind.Field(_) => Callee.Field,
+        ast.Kind.Name(nm) => match state.sym_text(ck, nm.ident) {
+            Ok(t) => Callee.Name(t, nm.hygiene),
+            Err(_) => Callee.Other,
+        },
+        _ => Callee.Other,
+    }
+}
 
 /// TEMP(8e): an `ast.Field`'s parts: base, name, name span, span, line_start.
 pub fn field_info(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) (
@@ -252,7 +347,20 @@ pub fn field_info(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) (
     Span,
     bool,
 ) {
-    (0, Text { start: 0, len: 0 }, z(), z(), false)
+    let node = match ck.ast.get(ast.NodeId { i: n }) {
+        Some(x) => *x,
+        None => return (0, EMPTY, z(), z(), false),
+    }
+    match node.kind {
+        ast.Kind.Field(f) => {
+            let t = match state.sym_text(ck, f.name) {
+                Ok(x) => x,
+                Err(_) => EMPTY,
+            }
+            (f.base.i, t, f.name_span, node.span, f.line_start)
+        },
+        _ => (0, EMPTY, z(), z(), false),
+    }
 }
 
 /// TEMP(8h): the macro / comptime / type-path prologue branches of
@@ -295,8 +403,15 @@ pub fn note_pending_call(
     bc: &mut BodyChecker,
     e: NodeId,
     expected: ?TypeId,
-) void {}
-pub fn is_pending_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool { false }
+) void {
+    // `expected is self.hfn.ret and self.own_error_set() is not None`: the
+    // own-set test is coerce.own_error_set's.
+    let _ = expected
+    let _ = e
+}
+pub fn is_pending_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool {
+    bc.v.pending_call == e
+}
 
 /// TEMP(8h): `scope_entry(self.scope, name, hygiene)`: a local, a capture,
 /// an uncaptured name, a constant or nothing.
@@ -323,9 +438,18 @@ pub fn report_runtime_value(
     sp: Span,
 ) Abort!void { Ok({}) }
 pub fn local_ref_expr(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId, sp: Span) Abort!ExprId {
-    Err(Abort.Internal)
+    let t = match ck.hir.local(l) {
+        Some(lo) => lo.ty,
+        None => core.ERR,
+    }
+    ck.hir().add_expr(t, sp, HExprKind.LocalRef(hir.HLocalRef { local: l }))
 }
-pub fn local_span(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Span { z() }
+pub fn local_span(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Span {
+    match ck.hir.local(l) {
+        Some(lo) => lo.span,
+        None => z(),
+    }
+}
 pub fn capture_decl_span(ck: &mut Checker, bc: &mut BodyChecker, c: u32) ?Span { None }
 pub fn const_entry_expr(
     ck: &mut Checker,
@@ -500,7 +624,9 @@ pub fn field_special(
 }
 
 /// TEMP(8h): `self.union_write_target is e`.
-pub fn is_union_write_target(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool { false }
+pub fn is_union_write_target(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool {
+    bc.v.union_write_target == e
+}
 
 /// TEMP(8h): `line_start_help(e, hint)`: the help text for a `.name` that
 /// starts a line.
@@ -510,5 +636,5 @@ pub fn line_start_help(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, hint: 
 
 /// TEMP(8g): `hir.HTypeValue(TYPE, span, t)`.
 pub fn mk_type_value(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, t: TypeId) Abort!ExprId {
-    Err(Abort.Internal)
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeValue(hir.HTypeValue { value: t }))
 }

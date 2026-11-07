@@ -3,22 +3,39 @@
 // other 8j groups' fns.  Each is the narrowest interface the charmi0 code
 // implies.
 
+import ast
 import diagnostics.Abort
+import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
+import hir
+import hir.HExprKind
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.core
+import sema.expr
+import sema.helpers
+import sema.state
 import sema.state.Checker
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.LocalId
 import std.collections.List
+import types
 
 // ---- HIR reads (8g) ----
 
 /// TEMP(8g): `h` is an `HLocalRef`: its local.
-pub fn local_ref(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?LocalId { None }
+pub fn local_ref(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?LocalId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.LocalRef(r) => Some(r.local),
+            _ => None,
+        },
+        None => None,
+    }
+}
 
 /// TEMP(8g): an `HLocal`'s name, `mutable`, `is_param`, `topic`, type.
 pub const LocalInfo = struct {
@@ -30,20 +47,40 @@ pub const LocalInfo = struct {
 }
 
 pub fn local_info(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) LocalInfo {
-    LocalInfo {
-        name: Text { start: 0, len: 0 },
-        mutable: false,
-        is_param: false,
-        topic: false,
-        ty: 0
+    match ck.hir.local(l) {
+        Some(lo) => LocalInfo {
+            name: lo.name,
+            mutable: lo.mutable,
+            is_param: lo.is_param,
+            topic: lo.topic,
+            ty: lo.ty
+        },
+        None => LocalInfo {
+            name: EMPTY,
+            mutable: false,
+            is_param: false,
+            topic: false,
+            ty: core.ERR
+        },
     }
 }
 
 /// TEMP(8h): `local in self.capture_locals`.
-pub fn is_capture_local(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) bool { false }
+pub fn is_capture_local(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) bool {
+    bc.capture_locals.contains(&l)
+}
 
 /// TEMP(8g): `h` is an `HStatic` or an `HViewConst`.
-pub fn is_static(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) bool { false }
+pub fn is_static(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) bool {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.Static(_) => true,
+            HExprKind.ViewConst(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
 
 /// TEMP(8g): `hir.HBinary(ty, span, op, lhs, rhs, op_span)`.
 pub fn mk_binary(
@@ -56,7 +93,16 @@ pub fn mk_binary(
     r: ExprId,
     op_span: Span,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let opt = state.txt(ck, op)?
+    let b = hir.HBinary {
+        op: opt,
+        lhs: l,
+        rhs: r,
+        op_span: Some(op_span),
+        compound: EMPTY,
+        help: EMPTY
+    }
+    ck.hir().add_expr(ty, sp, HExprKind.Binary(b))
 }
 
 /// TEMP(8g): `hir.HDeref(ty, span, e, raw_owned=True)` (a `p.read()`).
@@ -67,7 +113,7 @@ pub fn mk_deref_owned(
     sp: Span,
     e: ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    ck.hir().add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: true }))
 }
 
 /// TEMP(8g): `HBlock(VOID, span, [HAssign(span, place, value, False,
@@ -79,7 +125,18 @@ pub fn mk_raw_write(
     place: ExprId,
     value: ExprId,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    let a = hir.HAssign { place: place, value: value, compound: false, raw_owned: true }
+    let s = ck.hir().add_stmt(sp, hir.HStmtKind.Assign(a))?
+    let one: [1]u32 = [s]
+    let r = ck.hir().run(one[0..1])?
+    let blk = hir.HBlock {
+        stmts: r,
+        tail: None,
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    ck.hir().add_expr(types.VOID, sp, HExprKind.Block(blk))
 }
 
 /// TEMP(8g): `hir.HField(ty, span, base, k, name)` of a tuple element or a
@@ -93,11 +150,21 @@ pub fn mk_field_k(
     k: u32,
     name: Text,
 ) Abort!ExprId {
-    Err(Abort.Internal)
+    ck
+        .hir()
+        .add_expr(ty, sp, HExprKind.Field(hir.HField { base: base, index: k as i64, name: name }))
 }
 
 /// TEMP(8g): `h` is an `HTypeValue`: its type.
-pub fn type_value(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?TypeId { None }
+pub fn type_value(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.TypeValue(t) => Some(t.value),
+            _ => None,
+        },
+        None => None,
+    }
+}
 
 // ---- 8h / 8i state ----
 
@@ -276,23 +343,76 @@ pub const MCall = struct {
 
 pub fn mcall(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) MCall {
     let z = Span { file: 0, start: 0, end: 0, expansion: 0 }
-    MCall {
+    let none = MCall {
         span: z,
         args: Args { start: 0, len: 0 },
         callee: 0,
         base: 0,
-        name: Text { start: 0, len: 0 },
+        name: EMPTY,
         name_span: z,
         callee_span: z,
         base_span: z
     }
+    let n = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => *n,
+        None => return none,
+    }
+    let c = match n.kind {
+        ast.Kind.Call(c) => c,
+        _ => return none,
+    }
+    let callee = helpers.unparen(&ck.ast, c.callee)
+    let cn = match ck.ast.get(callee) {
+        Some(x) => *x,
+        None => return none,
+    }
+    match cn.kind {
+        ast.Kind.Field(f) => {
+            let name = match state.sym_text(ck, f.name) {
+                Ok(t) => t,
+                Err(_) => EMPTY,
+            }
+            let bsp = ck.ast.span(f.base) ?? z
+            MCall {
+                span: n.span,
+                args: Args { start: c.args.start, len: c.args.len },
+                callee: callee.i,
+                base: f.base.i,
+                name: name,
+                name_span: f.name_span,
+                callee_span: cn.span,
+                base_span: bsp,
+            }
+        },
+        _ => none,
+    }
 }
 
 /// TEMP(8j): pool text `t` equals `s`.
-pub fn text_is(ck: &mut Checker, bc: &mut BodyChecker, t: Text, s: []u8) bool { false }
+pub fn text_is(ck: &mut Checker, bc: &mut BodyChecker, t: Text, s: []u8) bool {
+    let b = ck.ds.pool.get(t)
+    if b.len != s.len { return false }
+    var i: usize = 0
+    while i < s.len {
+        let x = b.get(i) ?? return false
+        let y = s.get(i) ?? return false
+        if *x != *y { return false }
+        i = i + 1
+    }
+    true
+}
 
 /// TEMP(8j): pool text `t` is all ASCII digits: its value.
-pub fn text_digits(ck: &mut Checker, bc: &mut BodyChecker, t: Text) ?u64 { None }
+pub fn text_digits(ck: &mut Checker, bc: &mut BodyChecker, t: Text) ?u64 {
+    let b = ck.ds.pool.get(t)
+    if b.len == 0 or b.len > 18 { return None }
+    var v: u64 = 0
+    for c in b {
+        if c < 48 or c > 57 { return None }
+        v = v *% 10 +% ((c - 48) as u64)
+    }
+    Some(v)
+}
 
 // ---- int / cast methods (8k's helpers, 8o folding) ----
 
