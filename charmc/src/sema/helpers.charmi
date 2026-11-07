@@ -1,0 +1,663 @@
+// sema.helpers: sema.py's module-level helpers over HIR and AST nodes
+// (phase 8h, item 1): `diverges`, `is_literal`, `copy_literal`,
+// `is_literal_topic`, `hir_has_error`, `calls_precheck_instance`,
+// `literal_value`, `has_attr_named`, `returns_type`, `has_comptime_params`,
+// `leading_assert_free`, `assert_free_arg`, `tracked_root`, `all_read`,
+// `collect_splice_roots`, `char_lit_help`, `CtResult`, `result_const`,
+// `is_int_value`; and `Checker.comptime_eval` / `finish_comptime`.
+// charmi0's recursive walks are explicit work stacks here.
+
+import ast
+import ast.Kind
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.Callee
+import hir.ExprId
+import hir.HExprKind
+import hir.Hir
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.body.ScopeId
+import sema.core
+import sema.core.ERR
+import sema.expr
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.state.say
+import sema.state.say_ty
+import sema.state.take
+import sema.stub.not_ported
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import support.bigint.Int
+import types
+import types.Ty
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn kind_of(h: &Hir, e: ExprId) ?HExprKind {
+    match h.expr(e) {
+        Some(x) => Some(x.kind),
+        None => None,
+    }
+}
+
+fn ty_of(h: &Hir, e: ExprId) TypeId {
+    match h.expr(e) {
+        Some(x) => x.ty,
+        None => ERR,
+    }
+}
+
+// port-partial: sema.diverges (8h in progress)
+/// `h` has type `never`, or is a `never` coercion.
+pub fn diverges(ck: &Checker, e: ExprId) bool {
+    if core.is_never(ty_of(&ck.hir, e)) { return true }
+    match kind_of(&ck.hir, e) {
+        Some(HExprKind.Coerce(c)) => eq(ck.ds.get_text(c.kind), "never"),
+        _ => false,
+    }
+}
+
+// port-partial: sema.is_literal (8h in progress)
+pub fn is_literal(h: &Hir, e: ExprId) bool {
+    match kind_of(h, e) {
+        Some(HExprKind.IntLit(_)) => true,
+        Some(HExprKind.BoolLit(_)) => true,
+        Some(HExprKind.StrLit(_)) => true,
+        Some(HExprKind.VoidLit) => true,
+        Some(HExprKind.FloatLit(_)) => true,
+        Some(HExprKind.NullLit) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.is_literal_topic (8h in progress)
+/// A pipeline's left operand that needs no hidden local (D-133).
+pub fn is_literal_topic(h: &Hir, e: ExprId) bool {
+    match kind_of(h, e) {
+        Some(HExprKind.IntLit(_)) => true,
+        Some(HExprKind.FloatLit(_)) => true,
+        Some(HExprKind.BoolLit(_)) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.copy_literal (8h in progress)
+/// A fresh copy of the literal `e` at `span` (D-133).
+pub fn copy_literal(h: &mut Hir, e: ExprId, span: Span) Abort!ExprId {
+    let x = *(h.expr(e) ?? return Err(Abort.Internal))
+    h.add_expr(x.ty, span, x.kind)
+}
+
+// port-partial: sema.hir_has_error (8h in progress)
+/// `e` holds an expression of the error type (a part failed, reported).
+pub fn hir_has_error(h: &Hir, e: ExprId) Abort!bool {
+    var stack = List(u32).init(h.alloc)
+    let r = has_error_walk(h, e, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn has_error_walk(h: &Hir, e: ExprId, stack: &mut List(u32)) Abort!bool {
+    oom(stack.push(e))?
+    while true {
+        let cur = stack.pop() ?? break
+        if core.is_err(ty_of(h, cur)) { return Ok(true) }
+        hir.expr_children(h, cur, stack)?
+    }
+    Ok(false)
+}
+
+// port-partial: sema.calls_precheck_instance (8h in progress)
+/// `e` calls an instance made with the pre-check's opaque type arguments
+/// (D-279).
+pub fn calls_precheck_instance(h: &Hir, e: ExprId) Abort!bool {
+    var stack = List(u32).init(h.alloc)
+    let r = precheck_walk(h, e, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn precheck_walk(h: &Hir, e: ExprId, stack: &mut List(u32)) Abort!bool {
+    oom(stack.push(e))?
+    while true {
+        let cur = stack.pop() ?? break
+        match kind_of(h, cur) {
+            Some(HExprKind.Call(c)) => match c.func {
+                Callee.Fn(f) => match h.func(f) {
+                    Some(fx) => if fx.precheck { return Ok(true) },
+                    None => {},
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+        hir.expr_children(h, cur, stack)?
+    }
+    Ok(false)
+}
+
+// port-partial: sema.tracked_root (8h in progress)
+/// `e` is a local or a field path of one, not through a reference (D-148).
+pub fn tracked_root(h: &Hir, e: ExprId) bool {
+    var x = e
+    var guard: u32 = 0
+    while guard < 1000000 {
+        match kind_of(h, x) {
+            Some(HExprKind.Field(f)) => { x = f.base },
+            Some(HExprKind.LocalRef(_)) => return true,
+            _ => return false,
+        }
+        guard = guard +% 1
+    }
+    false
+}
+
+/// A comptime result's value: `literal_value`'s and `CtResult`'s.
+pub const CtVal = enum {
+    None,
+    V(Value),
+    /// A type (`CT.VType`).
+    Type(TypeId),
+}
+
+// port-partial: sema.CtResult (8h in progress)
+/// The outcome of a top-level comptime evaluation (D-044).
+pub const CtResult = struct {
+    pub ok: bool,
+    pub ty: TypeId,
+    pub value: CtVal,
+    pub placeholder: bool,
+}
+
+// port-partial: sema.CtResult.__init__ (8h in progress)
+pub fn ct_result(ok: bool, ty: TypeId, value: CtVal, placeholder: bool) CtResult {
+    CtResult { ok: ok, ty: ty, value: value, placeholder: placeholder }
+}
+
+pub const CT_FAILED: CtResult = CtResult {
+    ok: false,
+    ty: ERR,
+    value: CtVal.None,
+    placeholder: false
+}
+
+fn int_of(ck: &mut Checker, v: hir.IntVal) Abort!Int {
+    let r = if v.neg {
+        let m = match ck.ints().from_u128(v.mag) {
+            Ok(m) => m,
+            Err(_) => return Err(Abort.Internal),
+        }
+        ck.ints().neg(m)
+    } else {
+        ck.ints().from_u128(v.mag)
+    }
+    match r {
+        Ok(i) => Ok(i),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.literal_value (8h in progress)
+/// The comptime value of a literal (no interpreter needed).
+pub fn literal_value(ck: &mut Checker, e: ExprId) Abort!CtVal {
+    let x = *(ck.hir.expr(e) ?? return Ok(CtVal.None))
+    match x.kind {
+        HExprKind.IntLit(l) => Ok(CtVal.V(Value.Int(int_of(ck, l.value)?))),
+        HExprKind.FloatLit(f) => Ok(CtVal.V(Value.Float(f.value))),
+        HExprKind.BoolLit(b) => Ok(CtVal.V(Value.Bool(b.value))),
+        HExprKind.VoidLit => if core.is_void(x.ty) {
+            Ok(CtVal.V(Value.Void))
+        } else {
+            Ok(CtVal.None)
+        },
+        HExprKind.Coerce(c) => {
+            if not eq(ck.ds.get_text(c.kind), "range") { return Ok(CtVal.None) }
+            match kind_of(&ck.hir, c.expr) {
+                Some(HExprKind.IntLit(l)) => Ok(CtVal.V(Value.Int(int_of(ck, l.value)?))),
+                _ => Ok(CtVal.None),
+            }
+        },
+        HExprKind.TypeValue(t) => Ok(CtVal.Type(t.value)),
+        _ => Ok(CtVal.None),
+    }
+}
+
+// port-partial: sema.is_int_value (8h in progress)
+pub fn is_int_value(v: CtVal) bool {
+    match v {
+        CtVal.V(Value.Int(_)) => true,
+        _ => false,
+    }
+}
+
+/// A constant's value (`R.ConstValue`): what `result_const` makes.
+pub const ConstValue = struct {
+    /// "error", "type", "bool", "int", "float" or "value".
+    pub kind: u8,
+    pub ty: TypeId,
+    pub value: CtVal,
+}
+
+pub const CV_ERROR: u8 = 0
+pub const CV_TYPE: u8 = 1
+pub const CV_BOOL: u8 = 2
+pub const CV_INT: u8 = 3
+pub const CV_FLOAT: u8 = 4
+pub const CV_VALUE: u8 = 5
+
+// port-partial: sema.result_const (8h in progress: R.ConstValue is resolve's ConstSym.value id; 8i stores it)
+/// The `ConstValue` of an evaluated constant (D-143).
+pub fn result_const(ck: &Checker, res: CtResult) ConstValue {
+    if not res.ok { return ConstValue { kind: CV_ERROR, ty: ERR, value: CtVal.None } }
+    let ty = res.ty
+    match res.value {
+        CtVal.Type(t) => return ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) },
+        _ => {},
+    }
+    if ty == types.BOOL { return ConstValue { kind: CV_BOOL, ty: types.BOOL, value: res.value } }
+    let k = ck.ts.kind(ty)
+    let intish = match k {
+        Ty.Int(_) => true,
+        Ty.Range(_) => true,
+        Ty.ComptimeInt => true,
+        _ => false,
+    }
+    if is_int_value(res.value) and intish {
+        return ConstValue { kind: CV_INT, ty: ty, value: res.value }
+    }
+    let floatish = match k {
+        Ty.Float(_) => true,
+        Ty.ComptimeFloat => true,
+        _ => false,
+    }
+    match res.value {
+        CtVal.V(Value.Float(_)) => if floatish {
+            return ConstValue { kind: CV_FLOAT, ty: ty, value: res.value }
+        },
+        _ => {},
+    }
+    ConstValue { kind: CV_VALUE, ty: ty, value: res.value }
+}
+
+// port-partial: sema.has_attr_named (8h in progress)
+/// `attrs` holds an attribute named `name`.
+pub fn has_attr_named(a: &ast.Ast, attrs: ast.Range, name: []u8) bool {
+    for id in a.list(attrs) {
+        match a.get(id) {
+            Some(n) => match n.kind {
+                Kind.Attribute(at) => if eq(a.name(at.name), name) { return true },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+/// `ast.unparen`.
+pub fn unparen(a: &ast.Ast, e: ast.NodeId) ast.NodeId {
+    var x = e
+    var guard: u32 = 0
+    while guard < 1000000 {
+        match a.get(x) {
+            Some(n) => match n.kind {
+                Kind.Paren(p) => { x = p.inner },
+                _ => return x,
+            },
+            None => return x,
+        }
+        guard = guard +% 1
+    }
+    x
+}
+
+// port-partial: sema.returns_type (8h in progress)
+/// `fn F(...) type`: a type constructor (D-146).
+pub fn returns_type(a: &ast.Ast, d: ast.NodeId) bool {
+    let ret = match a.get(d) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(f) => f.ret ?? return false,
+            _ => return false,
+        },
+        None => return false,
+    }
+    match a.get(unparen(a, ret)) {
+        Some(n) => match n.kind {
+            Kind.Name(nm) => eq(a.name(nm.ident), "type"),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// port-partial: sema.has_comptime_params (8h in progress)
+pub fn has_comptime_params(a: &ast.Ast, d: ast.NodeId) bool {
+    let params = match a.get(d) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(f) => f.params,
+            _ => return false,
+        },
+        None => return false,
+    }
+    for id in a.list(params) {
+        match a.get(id) {
+            Some(n) => match n.kind {
+                Kind.Param(p) => if p.is_comptime { return true },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+// port-partial: sema.assert_free_arg (8h in progress)
+/// `comptime assert_free(T)` / `comptime { assert_free(T) }`: `T` (or
+/// `S.Item`) appended to `out`; false (nothing appended) otherwise.
+pub fn assert_free_arg(a: &ast.Ast, e: ast.NodeId, out: &mut List(u8)) Abort!bool {
+    let blk = match a.get(unparen(a, e)) {
+        Some(n) => match n.kind {
+            Kind.Block(b) => b,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    if not blk.is_comptime { return Ok(false) }
+    var call = ast.NodeId { i: ids.NONE }
+    if blk.stmts.len == 0 and blk.tail.is_some() {
+        call = blk.tail ?? return Ok(false)
+    } else if blk.stmts.len == 1 and blk.tail.is_none() {
+        let st = *(a.list(blk.stmts).get(0) ?? return Ok(false))
+        match a.get(st) {
+            Some(n) => match n.kind {
+                Kind.ExprStmt(es) => { call = es.expr },
+                _ => return Ok(false),
+            },
+            None => return Ok(false),
+        }
+    } else {
+        return Ok(false)
+    }
+    let c = match a.get(unparen(a, call)) {
+        Some(n) => match n.kind {
+            Kind.Call(c) => c,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    if c.args.len != 1 { return Ok(false) }
+    let callee_ok = match a.get(unparen(a, c.callee)) {
+        Some(n) => match n.kind {
+            Kind.Name(nm) => eq(a.name(nm.ident), "assert_free"),
+            _ => false,
+        },
+        None => false,
+    }
+    if not callee_ok { return Ok(false) }
+    let arg0 = *(a.list(c.args).get(0) ?? return Ok(false))
+    let arg = unparen(a, arg0)
+    match a.get(arg) {
+        Some(n) => match n.kind {
+            Kind.Name(nm) => {
+                oom(out.extend_from_slice(a.name(nm.ident)))?
+                return Ok(true)
+            },
+            Kind.Field(f) => match a.get(unparen(a, f.base)) {
+                Some(bn) => match bn.kind {
+                    Kind.Name(bnm) => {
+                        oom(out.extend_from_slice(a.name(bnm.ident)))?
+                        oom(out.push(46))?
+                        oom(out.extend_from_slice(a.name(f.name)))?
+                        return Ok(true)
+                    },
+                    _ => {},
+                },
+                None => {},
+            },
+            _ => {},
+        },
+        None => {},
+    }
+    Ok(false)
+}
+
+// port-partial: sema.leading_assert_free (8h in progress)
+/// The type parameters a generic body exempts from the C003 pre-check with
+/// leading `comptime assert_free(T)` statements (D-040, D-149): each name
+/// appended to `out` followed by a 0 byte.
+pub fn leading_assert_free(a: &ast.Ast, d: ast.NodeId, out: &mut List(u8)) Abort!void {
+    let body = match a.get(d) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(f) => f.body ?? return Ok({}),
+            _ => return Ok({}),
+        },
+        None => return Ok({}),
+    }
+    let blk = match a.get(body) {
+        Some(n) => match n.kind {
+            Kind.Block(b) => b,
+            _ => return Ok({}),
+        },
+        None => return Ok({}),
+    }
+    for st in a.list(blk.stmts) {
+        let e = match a.get(st) {
+            Some(n) => match n.kind {
+                Kind.ExprStmt(es) => es.expr,
+                _ => return Ok({}),
+            },
+            None => return Ok({}),
+        }
+        if not assert_free_arg(a, e, out)? { return Ok({}) }
+        oom(out.push(0))?
+    }
+    match blk.tail {
+        Some(t) => if assert_free_arg(a, t, out)? { oom(out.push(0))? },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: sema.all_read (8h in progress: RawGroup.read is 8r's)
+/// Every raw group of `groups` was read by sema (`check_unread_groups`).
+pub fn all_read(a: &ast.Ast, groups: ast.Range) bool {
+    // TEMP(8h): ast.RawGroup has no `read` flag yet (8r adds it).
+    let _ = a
+    let _ = groups
+    true
+}
+
+// port-partial: sema.char_lit_help (8h in progress)
+/// Help for a char / byte literal used at another integer type (D-062),
+/// into the message buffer.
+pub fn char_lit_help(ck: &mut Checker, lit_ty: TypeId, value: u32, target: TypeId) Abort!void {
+    if lit_ty == types.U8 {
+        say(ck, "byte literals are `u8` (spec 2): convert it with `as ")?
+        say_ty(ck, target)?
+        return say(ck, "` (decisions D-062)")
+    }
+    if target == types.U8 and value >= 0x20 and value < 0x7f {
+        say(ck, "char literals are `u32` (spec 2): write the byte literal `b")?
+        var tmp = List(u8).init(ck.alloc)
+        let r = core.char_text(value, &mut tmp)
+        let s = if r.is_ok() { say(ck, tmp.as_slice()) } else { Err(Abort.Internal) }
+        tmp.deinit()
+        s?
+        return say(ck, "`, or convert with `as u8` (decisions D-062)")
+    }
+    say(ck, "char literals are `u32` (spec 2): convert it with `as ")?
+    say_ty(ck, target)?
+    say(ck, "` (decisions D-062)")
+}
+
+// port-partial: sema.collect_splice_roots (8h in progress: walks ast.Quote parts)
+/// The root names of a `quote` template's splices, each once, in order.
+pub fn collect_splice_roots(
+    alloc: Allocator,
+    a: &ast.Ast,
+    parts: ast.Range,
+    out: &mut List(ast.Sym),
+) Abort!void {
+    var stack = List(ast.Range).init(alloc)
+    let r = splice_walk(a, parts, out, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn splice_walk(
+    a: &ast.Ast,
+    parts: ast.Range,
+    out: &mut List(ast.Sym),
+    stack: &mut List(ast.Range),
+) Abort!void {
+    // Pre-order: a group's parts come right after it; a work stack of
+    // (range, next index) would be exact; ranges are processed in order by
+    // pushing a group's rest first.
+    oom(stack.push(parts))?
+    while true {
+        let r = stack.pop() ?? break
+        var i: u32 = 0
+        while i < r.len {
+            let p = *(a.list(r).get(i as usize) ?? break)
+            i = i +% 1
+            let n = *(a.get(p) ?? continue)
+            match n.kind {
+                Kind.QuoteSplice(s) => {
+                    var x = s.expr
+                    var g: u32 = 0
+                    while g < 100000 {
+                        match a.get(x) {
+                            Some(xn) => match xn.kind {
+                                Kind.Field(f) => { x = f.base },
+                                _ => break,
+                            },
+                            None => break,
+                        }
+                        g = g +% 1
+                    }
+                    match a.get(x) {
+                        Some(xn) => match xn.kind {
+                            Kind.Name(nm) => {
+                                var dup = false
+                                for o in out.as_slice() {
+                                    if o.i == nm.ident.i { dup = true }
+                                }
+                                if not dup { oom(out.push(nm.ident))? }
+                            },
+                            _ => {},
+                        },
+                        None => {},
+                    }
+                },
+                Kind.QuoteGroup(qg) => {
+                    // the rest of this range after the group's parts
+                    oom(stack.push(ast.Range { start: r.start +% i, len: r.len -% i }))?
+                    oom(stack.push(qg.parts))?
+                    i = r.len
+                },
+                Kind.QuoteRepeat(qr) => {
+                    oom(stack.push(ast.Range { start: r.start +% i, len: r.len -% i }))?
+                    oom(stack.push(qr.parts))?
+                    i = r.len
+                },
+                _ => {},
+            }
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.comptime_eval (8h in progress: expr_to / operand_value are 8j's)
+/// The one entry point of a comptime-required position (D-143): `e` is
+/// checked in a comptime context, coerced to `expected` (`ids.NONE`: none;
+/// else checked with `hint`), then evaluated.
+pub fn comptime_eval(
+    ck: &mut Checker,
+    e: ast.NodeId,
+    expected: TypeId,
+    owner: TypeId,
+    scope: ScopeId,
+    site: Span,
+    label: Text,
+    hint: TypeId,
+    see_topics: bool,
+) Abort!CtResult {
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, owner, 0)
+    let r = comptime_eval_in(ck, &mut bc, e, expected, scope, site, label, hint, see_topics)
+    bc.deinit()
+    r
+}
+
+fn comptime_eval_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    expected: TypeId,
+    scope: ScopeId,
+    site: Span,
+    label: Text,
+    hint: TypeId,
+    see_topics: bool,
+) Abort!CtResult {
+    let sc = expr.new_scope(bc, scope)?
+    bc.v().scope = sc
+    if see_topics { not_ported(ck, "sema.BodyChecker.see_type_topics")? }
+    bc.v().ct_floor = sc
+    bc.v().ct_topic_base = u32.try_from(bc.topics.len()) ?? 0
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    // TEMP(8h): `bc.expr_to(e, expected)` / `bc.operand_value(e, hint)` are
+    // 8j's; check_expr is the closest ported entry.
+    let _ = hint
+    let h = expr.check_expr(ck, bc, e, expected)?
+    finish_comptime(ck, h, first, errors_before, site, label)
+}
+
+// port-partial: sema.Checker.finish_comptime (8h in progress: memo_hit / run_comptime / comptime_failed are 8q's; the Freezer is 8p's)
+/// Evaluates the checked comptime expression `h` unless checking it
+/// reported errors (D-044, D-140, D-143).
+pub fn finish_comptime(
+    ck: &mut Checker,
+    h: ExprId,
+    first: u32,
+    errors_before: u32,
+    site: Span,
+    label: Text,
+) Abort!CtResult {
+    if ck.v.defn_checks > 0 { return Ok(CT_FAILED) }
+    oom(ck.evaluations().push(site))?
+    let ty = ty_of(&ck.hir, h)
+    if core.is_err(ty) {
+        not_ported(ck, "sema.Checker.comptime_failed")?
+        return Ok(CT_FAILED)
+    }
+    if hir_has_error(&ck.hir, h)? { return Ok(CT_FAILED) }
+    if ck.ds.error_count() > errors_before {
+        let intish = core.is_int(&ck.ts, ty) or core.is_comptime_int(ty) or match ck.ts.kind(ty) {
+            Ty.Range(_) => true,
+            _ => false,
+        }
+        if expr.obligations_only(ck, first) and intish {
+            return Ok(ct_result(true, ty, CtVal.V(Value.Int(Int.of(0))), true))
+        }
+        not_ported(ck, "sema.Checker.comptime_failed")?
+        return Ok(CT_FAILED)
+    }
+    match literal_value(ck, h)? {
+        CtVal.None => {},
+        v => return Ok(ct_result(true, ty, v, false)),
+    }
+    let _ = label
+    // memo_hit (8q), the C001 linear check, borrow_free_comptime /
+    // check_comptime_code (8n), run_comptime (8q) and the Freezer (8p).
+    not_ported(ck, "sema.Checker.memo_hit")?
+    Ok(CT_FAILED)
+}
