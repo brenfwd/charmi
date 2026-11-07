@@ -47,3 +47,16 @@ rust-embed-style development mode: in a debug build, `@embed_dir`'s `Dir` reads 
 so assets (CSS, HTML) can be edited without rebuilding.  Needs a filesystem capability (`env.fs()`), so the
 `Dir` API would gain a capability-taking variant, and debug and release would behave differently (a missing file
 is a compile error in release, a run-time `None` in live mode).  Revisit after phase 9a ships.
+
+## A mimalloc-style correctness allocator (user 2026-11-07: future, after the bootstrap; no full port)
+
+Evolve std's correctness allocator (the Gpa behind `--leak-check` and `--c-malloc=charmi`, D-228, 7h's D-519..D-523)
+toward mimalloc's design rather than porting mimalloc: free lists sharded per page, a separate free list for blocks
+freed by other threads (returned to the owning heap later), pages per size class inside larger segments, empty pages
+returned to the OS (`madvise`), a cache of large mappings, and branch hints / inlining control on the fast path.
+Exact leak accounting stays available as a mode.  Goal: one allocator with the same behaviour in static, dynamic
+and macOS builds, competitive with Scudo / glibc, so it could later become a default.  Needs: language hooks for
+likely/unlikely, forced inlining and `noinline` on slow paths if absent (each a small slice); a ported stress suite
+(mimalloc's tests as a reference).  Not chosen: a full port of mimalloc (about 8-10k lines of almost entirely
+`unsafe` code, upstream fixes and tuning lost, our own security hardening to maintain).  Also a useful large
+`unsafe`-heavy program for testing charmc.  Revisit after 8z (bootstrap).
