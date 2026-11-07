@@ -547,11 +547,12 @@ pub const Module = linear struct {
     pub fn void_ty(self: &mut Self) Abort!Ty { self.simple(T_VOID, "void", 0) }
     pub fn float(self: &mut Self) Abort!Ty { self.simple(T_FLOAT, "float", 0) }
     pub fn double(self: &mut Self) Abort!Ty { self.simple(T_DOUBLE, "double", 0) }
-    pub fn ptr(self: &mut Self) Abort!Ty { self.simple(T_PTR, "ptr", 0) }
+    pub fn ptr(self: &mut Self) Abort!Ty { self.simple(T_PTR, "ptr", NONE) }
     /// `pointee.as_pointer()`: llvmlite's typed pointer, spelled `T*` (typed
-    /// IR-layer pointers are llvmlite 0.50's default); equal to `ptr` for
-    /// casts (`_TypedPointerType.__eq__`).
+    /// IR-layer pointers are llvmlite 0.50's default), except that a
+    /// pointer to the opaque `ptr` is `ptr` itself.
     pub fn ptr_to(self: &mut Self, pointee: Ty) Abort!Ty {
+        if self.is_opaque(pointee) { return Ok(pointee) }
         var s = List(u8).init(self.alloc)
         errdefer s.deinit()
         self.put_ty(&mut s, pointee)?
@@ -570,9 +571,60 @@ pub const Module = linear struct {
         })
     }
 
-    /// Type equality as llvmlite's `==` (all pointers are equal).
+    /// The opaque `ptr`.
+    pub fn is_opaque(self: &Self, t: Ty) bool {
+        match self.tys.get(t as usize) {
+            Some(r) => r.kind == T_PTR and r.a == NONE,
+            None => false,
+        }
+    }
+
+    /// A typed pointer's pointee (NONE for `ptr`).
+    pub fn pointee(self: &Self, t: Ty) Ty {
+        match self.tys.get(t as usize) {
+            Some(r) => if r.kind == T_PTR { r.a } else { NONE },
+            None => NONE,
+        }
+    }
+
+    /// Type equality as llvmlite's `==`: an opaque pointer equals every
+    /// pointer, typed pointers compare pointees, literal structs, arrays,
+    /// vectors and function types compare structurally.
+    @recursive(max_depth = 64)
+    pub fn ty_eq(self: &Self, a: Ty, b: Ty) Abort!bool {
+        if a == b { return Ok(true) }
+        let ra = self.ty_rec(a)?
+        let rb = self.ty_rec(b)?
+        if ra.kind != rb.kind { return Ok(false) }
+        if ra.kind == T_PTR {
+            if ra.a == NONE or rb.a == NONE { return Ok(true) }
+            return self.ty_eq(ra.a, rb.a)
+        }
+        if ra.kind == T_ARRAY or ra.kind == T_VECTOR {
+            if ra.n != rb.n { return Ok(false) }
+            return self.ty_eq(ra.a, rb.a)
+        }
+        if ra.kind == T_STRUCT or ra.kind == T_FUNC {
+            if ra.len != rb.len or ra.packed != rb.packed or ra.var_arg != rb.var_arg {
+                return Ok(false)
+            }
+            if ra.kind == T_FUNC and not self.ty_eq(ra.a, rb.a)? { return Ok(false) }
+            for i in 0u32..ra.len {
+                let x = *(self.tyl.get((ra.first +% i) as usize) ?? return Err(Abort.Internal))
+                let y = *(self.tyl.get((rb.first +% i) as usize) ?? return Err(Abort.Internal))
+                if not self.ty_eq(x, y)? { return Ok(false) }
+            }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    /// llvmlite's `==` (see `ty_eq`); false on a broken id.
     pub fn same_type(self: &Self, a: Ty, b: Ty) bool {
-        a == b or (self.kind(a) == T_PTR and self.kind(b) == T_PTR)
+        match self.ty_eq(a, b) {
+            Ok(x) => x,
+            Err(_) => false,
+        }
     }
 
     pub fn label(self: &mut Self) Abort!Ty { self.simple(T_LABEL, "label", 0) }
@@ -1457,6 +1509,18 @@ pub const Module = linear struct {
         Ok(v)
     }
 
+    /// `len(f.blocks)`.
+    pub fn block_count(self: &Self, f: Val) Abort!u32 {
+        let g = self.g_rec(self.gidx(f)?)?
+        var n: u32 = 0
+        var b = g.first_block
+        while b != NONE {
+            n = n +% 1
+            b = self.b_rec(b)?.next
+        }
+        Ok(n)
+    }
+
     fn bidx(self: &Self, blk: Val) Abort!u32 {
         let r = self.val_rec(blk)?
         if r.kind != V_BLOCK { return Err(Abort.Internal) }
@@ -1998,6 +2062,72 @@ pub const Module = linear struct {
         }
         oom(s.push(32))?
         self.insert(b, self.type_of(p), I_PLAIN, s, name)
+    }
+
+    /// `builder.gep(ptr, indices, inbounds)` on a typed pointer (no
+    /// `source_etype`): the source type is the pointee and the result the
+    /// typed pointer to the indexed element (`GEPInstr.__init__`).
+    pub fn gep_typed(
+        self: &mut Self,
+        b: &mut Builder,
+        p: Val,
+        idx: []Val,
+        inbounds: bool,
+        name: []u8,
+    ) Abort!Val {
+        let pt = self.type_of(p)
+        let ety = self.pointee(pt)
+        if ety == NONE { return Err(Abort.Internal) }
+        var typ = pt
+        var last = NONE
+        for x in idx {
+            last = typ
+            let r = self.ty_rec(typ)?
+            typ = match r.kind {
+                T_PTR => r.a,
+                T_ARRAY => r.a,
+                T_VECTOR => r.a,
+                T_STRUCT => self.elem_at(typ, self.const_u32(x)?)?,
+                T_IDENT => self.elem_at(typ, self.const_u32(x)?)?,
+                _ => return Err(Abort.Internal),
+            }
+            if typ == NONE { return Err(Abort.Internal) }
+        }
+        let rt = if self.kind(typ) != T_PTR and last != NONE and self.kind(last) == T_PTR {
+            last
+        } else {
+            self.ptr_to(typ)?
+        }
+        var s = List(u8).init(self.alloc)
+        errdefer s.deinit()
+        oom(
+            s.extend_from_slice(
+                if inbounds { "getelementptr inbounds " } else { "getelementptr " },
+            ),
+        )?
+        self.put_ty(&mut s, ety)?
+        oom(s.extend_from_slice(", "))?
+        self.put_typed(&mut s, p)?
+        oom(s.extend_from_slice(", "))?
+        var i: usize = 0
+        for x in idx {
+            if i > 0 { oom(s.extend_from_slice(", "))? }
+            self.put_typed(&mut s, x)?
+            i = i +% 1
+        }
+        oom(s.push(32))?
+        self.insert(b, rt, I_PLAIN, s, name)
+    }
+
+    // The value of an integer constant (its decimal spelling).
+    fn const_u32(self: &Self, v: Val) Abort!u32 {
+        let t = self.text(self.val_rec(v)?.reff)
+        var n: u32 = 0
+        for ch in t {
+            if ch < 48 or ch > 57 { return Err(Abort.Internal) }
+            n = n *% 10 +% (ch -% 48) as u32
+        }
+        Ok(n)
     }
 
     fn agg_path(self: &Self, s: &mut List(u8), agg: Ty, idx: []u32) Abort!Ty {

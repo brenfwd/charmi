@@ -1833,11 +1833,7 @@ pub fn run(g: &mut Gen, c: &Cir, ts: &mut types.Types, out: &mut List(u8)) Abort
     g.m.write(out)
 }
 
-// TEMP(8v): FunctionGen, CEntryGen and StartupGen are the next groups.
-fn function_gen(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: u32, llfn: llvmir.Val) Abort!void {
-    Err(todo(g, "codegen.FunctionGen.run"))
-}
-
+// TEMP(8v): CEntryGen and StartupGen are the next groups.
 fn c_entry_gen(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: u32, w: llvmir.Val) Abort!void {
     Err(todo(g, "codegen.CEntryGen.run"))
 }
@@ -1857,4 +1853,2274 @@ fn startup_gen(
 fn bound_i128(b: types.Bound) ?i128 {
     let bits = if b.neg { 0u128 -% b.mag } else { b.mag }
     Some(bits.bit_cast(i128))
+}
+
+// ---------------------------------------------------------------------------
+// Function bodies
+
+/// charmi0's `FunctionGen` state (`AlignBuilder` included: `low` holds the
+/// values that address a packed field, D-331; lookup only, D-982).
+/// Linear: `deinit`.
+pub const Fg = linear struct {
+    pub fid: u32,
+    pub f: cir.Function,
+    pub llfn: llvmir.Val,
+    pub is_main: bool,
+    pub allocas: List(llvmir.Val),
+    pub blocks: Map(u32, llvmir.Val),
+    pub b: llvmir.Builder,
+    pub sret: bool,
+    pub entry: llvmir.Val,
+    low: Set(u32),
+
+    pub fn deinit(self: Self) void {
+        let Fg {
+            fid: _,
+            f: _,
+            llfn: _,
+            is_main: _,
+            allocas,
+            blocks,
+            b: _,
+            sret: _,
+            entry: _,
+            low,
+        } = self
+        allocas.deinit()
+        blocks.deinit()
+        low.deinit()
+    }
+}
+
+fn const_i(g: &mut Gen, bits: u32, v: i64) Abort!llvmir.Val {
+    let t = g.m.int(bits)?
+    g.m.const_int(t, v)
+}
+
+fn ops_of(c: &Cir, r: cir.Range) []cir.Operand { c.op_list(r) }
+
+fn op_at(c: &Cir, r: cir.Range, k: usize) Abort!cir.Operand {
+    Ok(*(c.op_list(r).get(k) ?? return Err(Abort.Internal)))
+}
+
+fn place_ty(c: &Cir, ts: &mut types.Types, fg: &Fg, p: cir.Place) Abort!TypeId {
+    c.place_type(ts, &fg.f, p)
+}
+
+fn operand_ty(c: &Cir, ts: &mut types.Types, fg: &Fg, op: cir.Operand) Abort!TypeId {
+    c.operand_type(ts, &fg.f, op)
+}
+
+fn str_is(c: &Cir, t: Text, s: []u8) bool { c.eq(t, s) }
+
+fn is_low(fg: &Fg, v: llvmir.Val) bool { fg.low.contains(&v) }
+
+fn mark_low(fg: &mut Fg, v: llvmir.Val) Abort!void {
+    match fg.low.insert(v) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// AlignBuilder.load
+fn load(g: &mut Gen, fg: &mut Fg, ty: llvmir.Ty, p: llvmir.Val, align: ?u32) Abort!llvmir.Val {
+    var a = align
+    if a.is_none() and is_low(fg, p) { a = Some(1) }
+    g.m.load(&mut fg.b, ty, p, a, "")
+}
+
+fn load_ptr(g: &mut Gen, fg: &mut Fg, p: llvmir.Val) Abort!llvmir.Val {
+    let pty = g.ptr_type
+    load(g, fg, pty, p, None)
+}
+
+// AlignBuilder.store
+fn store(g: &mut Gen, fg: &mut Fg, v: llvmir.Val, p: llvmir.Val, align: ?u32) Abort!void {
+    var a = align
+    if a.is_none() and is_low(fg, p) { a = Some(1) }
+    let _ = g.m.store(&mut fg.b, v, p, a)?
+    Ok({})
+}
+
+// AlignBuilder.bitcast
+fn bitcast(g: &mut Gen, fg: &mut Fg, v: llvmir.Val, t: llvmir.Ty) Abort!llvmir.Val {
+    let r = g.m.cast(&mut fg.b, "bitcast", v, t, "")?
+    if is_low(fg, v) { mark_low(fg, r)? }
+    Ok(r)
+}
+
+// AlignBuilder.gep (source_etype given)
+fn gep(
+    g: &mut Gen,
+    fg: &mut Fg,
+    ety: llvmir.Ty,
+    p: llvmir.Val,
+    idx: []llvmir.Val,
+    inbounds: bool,
+) Abort!llvmir.Val {
+    let r = g.m.gep(&mut fg.b, ety, p, idx, inbounds, "")?
+    if is_low(fg, p) { mark_low(fg, r)? }
+    Ok(r)
+}
+
+// AlignBuilder.gep on a typed pointer
+fn gep_t(
+    g: &mut Gen,
+    fg: &mut Fg,
+    p: llvmir.Val,
+    idx: []llvmir.Val,
+    inbounds: bool,
+) Abort!llvmir.Val {
+    let r = g.m.gep_typed(&mut fg.b, p, idx, inbounds, "")?
+    if is_low(fg, p) { mark_low(fg, r)? }
+    Ok(r)
+}
+
+fn call_v(g: &mut Gen, fg: &mut Fg, callee: llvmir.Val, args: []llvmir.Val) Abort!llvmir.Val {
+    let fty = g.m.value_type(callee)?
+    let noraw: [0][]u8 = []
+    g.m.call(&mut fg.b, fty, callee, args, &noraw, "")
+}
+
+// port-partial: codegen.FunctionGen.__init__ (8v in progress)
+pub fn new_fg(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: u32, llfn: llvmir.Val) Abort!Fg {
+    let f = func_of(c, fid)?
+    let sret = by_pointer(ts, f.ret)?
+    Ok(Fg {
+        fid: fid,
+        f: f,
+        llfn: llfn,
+        is_main: c.eq(f.symbol, "main"),
+        allocas: List(llvmir.Val).init(ts.alloc),
+        blocks: Map(u32, llvmir.Val).init(ts.alloc),
+        b: llvmir.builder(),
+        sret: sret,
+        entry: llvmir.NONE,
+        low: Set(u32).init(ts.alloc),
+    })
+}
+
+fn function_gen(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: u32, llfn: llvmir.Val) Abort!void {
+    var fg = new_fg(g, c, ts, fid, llfn)?
+    let r = fg_run(g, c, ts, &mut fg)
+    fg.deinit()
+    r
+}
+
+// port-partial: codegen.FunctionGen.run (8v in progress)
+pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!void {
+    let f = fg.f
+    let entry = g.m.append_block(fg.llfn, "entry")?
+    fg.entry = entry
+    var reach = List(u32).init(ts.alloc)
+    errdefer reach.deinit()
+    c.reachable_blocks(&f, &mut reach)?
+    var nm = List(u8).init(ts.alloc)
+    errdefer nm.deinit()
+    var buf: [20]u8 = [0u8] ** 20
+    for bid in reach.as_slice() {
+        nm.clear()
+        oom(nm.extend_from_slice("bb"))?
+        let bb = *(c.block(&f, bid) ?? return Err(Abort.Internal))
+        oom(nm.extend_from_slice(fmt_u64(&mut buf, bb.id as u64)))?
+        let blk = g.m.append_block(fg.llfn, nm.as_slice())?
+        oom_v(fg.blocks.insert(bb.id, blk))?
+    }
+    g.m.position_at_end(&mut fg.b, entry)?
+    for k in 0u32..f.locals.len {
+        let loc = local_of(c, &f, k)?
+        let t = mem_type(g, ts, loc.ty)?
+        nm.clear()
+        local_name(&mut nm, c, &loc)?
+        let a = g.m.alloca(&mut fg.b, t, None, nm.as_slice())?
+        oom(fg.allocas.push(a))?
+    }
+    nm.deinit()
+    var k: u32 = if fg.sret { 1 } else { 0 }
+    for lid in c.params(&f) {
+        let loc = local_of(c, &f, lid)?
+        if is_novalue(loc.ty) { continue }
+        let arg = g.m.arg(fg.llfn, k)?
+        let slot = *(fg.allocas.get(lid as usize) ?? return Err(Abort.Internal))
+        if by_pointer(ts, loc.ty)? {
+            copy_memory(g, ts, fg, slot, arg, loc.ty, false)?
+        } else {
+            store(g, fg, arg, slot, None)?
+        }
+        k = k +% 1
+    }
+    let eb = *(c.entry(&f) ?? return Err(Abort.Internal))
+    let target = *(fg.blocks.get(&eb.id) ?? return Err(Abort.Internal))
+    let _ = g.m.branch(&mut fg.b, target)?
+    for bid in reach.as_slice() {
+        let bb = *(c.block(&f, bid) ?? return Err(Abort.Internal))
+        let blk = *(fg.blocks.get(&bb.id) ?? return Err(Abort.Internal))
+        g.m.position_at_end(&mut fg.b, blk)?
+        for ins in c.inst_list(&bb) { inst(g, c, ts, fg, ins)? }
+        term(g, c, ts, fg, &bb)?
+    }
+    reach.deinit()
+    Ok({})
+}
+
+// --- `@recursive` (D-129) ---------------------------------------------
+
+// port-partial: codegen.FunctionGen.stack_pointer (8v in progress)
+fn stack_pointer(g: &mut Gen, fg: &mut Fg) Abort!llvmir.Val {
+    let ss = stacksave(g)?
+    let none: [0]llvmir.Val = []
+    let sp = call_v(g, fg, ss, &none)?
+    let i64t = g.m.int(64)?
+    g.m.cast(&mut fg.b, "ptrtoint", sp, i64t, "")
+}
+
+// port-partial: codegen.FunctionGen.enter_recursion (8v in progress)
+fn enter_recursion(g: &mut Gen, c: &Cir, fg: &mut Fg, max_depth: u64) Abort!llvmir.Val {
+    let depth = depth_global(g, c, fg.fid)?
+    let i64t = g.m.int(64)?
+    let d = load(g, fg, i64t, depth, None)?
+    let one = g.m.const_int(i64t, 1)?
+    let d1 = g.m.binop(&mut fg.b, "add", d, one, "", "")?
+    store(g, fg, d1, depth, None)?
+    let md = g.m.const_int(i64t, max_depth.bit_cast(i64))?
+    let deep_ok = g.m.icmp_unsigned(&mut fg.b, "<", d, md, "")?
+    let sl = stack_limit(g)?
+    let limit = load(g, fg, i64t, sl, None)?
+    let sp = stack_pointer(g, fg)?
+    let sp_ok = g.m.icmp_unsigned(&mut fg.b, ">=", sp, limit, "")?
+    g.m.binop(&mut fg.b, "and", deep_ok, sp_ok, "", "")
+}
+
+// port-partial: codegen.FunctionGen.leave_recursion (8v in progress)
+fn leave_recursion(g: &mut Gen, c: &Cir, fg: &mut Fg) Abort!void {
+    let depth = depth_global(g, c, fg.fid)?
+    let i64t = g.m.int(64)?
+    let d = load(g, fg, i64t, depth, None)?
+    let one = g.m.const_int(i64t, 1)?
+    let d1 = g.m.binop(&mut fg.b, "sub", d, one, "", "")?
+    store(g, fg, d1, depth, None)
+}
+
+// --- places and operands ----------------------------------------------
+
+// port-partial: codegen.FunctionGen.place_address (8v in progress)
+/// Pointer to `place`, following projections.
+pub fn place_address(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    place: cir.Place,
+) Abort!llvmir.Val {
+    var ptr = *(fg.allocas.get(place.local as usize) ?? return Err(Abort.Internal))
+    var ty = local_of(c, &fg.f, place.local)?.ty
+    for p in c.proj_list(place) {
+        match p {
+            cir.Proj.Deref => {
+                let pointee = match ts.kind(ty) {
+                    Ty.Ref(r) => r.to,
+                    Ty.RawPtr(r) => r.pointee,
+                    _ => return Err(Abort.Internal),
+                }
+                ptr = load_ptr(g, fg, ptr)?
+                ty = pointee
+            },
+            cir.Proj.Field(pf) => {
+                let (is_struct, is_union, packed) = match ts.struct_of(ty) {
+                    Some(s) => (true, s.is_union, s.packed),
+                    None => (false, false, false),
+                }
+                if is_struct and is_union {
+                    ty = cir.projected_type(ts, ty, p)?
+                    let lt = mem_type(g, ts, ty)?
+                    ptr = typed_ptr(g, fg, ptr, lt)?
+                } else {
+                    let llty = mem_type(g, ts, ty)?
+                    let idx = field_index(g, ts, ty, pf.index)?
+                    let z = const_i(g, 32, 0)?
+                    let ix = const_i(g, 32, idx as i64)?
+                    let indices: [2]llvmir.Val = [z, ix]
+                    ptr = elem_gep(g, fg, ptr, llty, &indices, false)?
+                    if is_struct and packed { mark_low(fg, ptr)? }
+                    ty = cir.projected_type(ts, ty, p)?
+                }
+            },
+            cir.Proj.Index(pi) => {
+                let (elem, length) = match ts.kind(ty) {
+                    Ty.Array(a) => (a.elem, a.length),
+                    _ => return Err(Abort.Internal),
+                }
+                let llty = mem_type(g, ts, ty)?
+                let z = const_i(g, 64, 0)?
+                let ix = const_i(g, 64, pi.index as i64)?
+                let indices: [2]llvmir.Val = [z, ix]
+                ptr = elem_gep(g, fg, ptr, llty, &indices, (pi.index as u64) < length)?
+                ty = elem
+            },
+            cir.Proj.Variant(_) => {
+                ptr = payload_address(g, ts, fg, ptr, ty)?
+                ty = cir.projected_type(ts, ty, p)?
+            },
+        }
+    }
+    Ok(ptr)
+}
+
+// port-partial: codegen.FunctionGen.payload_address (8v in progress)
+fn payload_address(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    ptr: llvmir.Val,
+    ty: TypeId,
+) Abort!llvmir.Val {
+    if types.is_niche(ts, ty) { return Ok(ptr) }
+    match ts.kind(ty) {
+        Ty.Enum(_) => {},
+        _ => return Err(Abort.Internal),
+    }
+    match types.enum_layout(ts, ty)? {
+        Some(l) => if l.units == 0 { return Ok(ptr) },
+        None => return Ok(ptr),
+    }
+    let z = const_i(g, 32, 0)?
+    let one = const_i(g, 32, 1)?
+    let indices: [2]llvmir.Val = [z, one]
+    let et = mem_type(g, ts, ty)?
+    elem_gep(g, fg, ptr, et, &indices, false)
+}
+
+// port-partial: codegen.FunctionGen.tag_address (8v in progress)
+fn tag_address(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    ptr: llvmir.Val,
+    ty: TypeId,
+) Abort!llvmir.Val {
+    let z = const_i(g, 32, 0)?
+    let z2 = const_i(g, 32, 0)?
+    let indices: [2]llvmir.Val = [z, z2]
+    let et = mem_type(g, ts, ty)?
+    elem_gep(g, fg, ptr, et, &indices, false)
+}
+
+// port-partial: codegen.FunctionGen.discriminant (8v in progress)
+fn discriminant(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    place: cir.Place,
+) Abort!llvmir.Val {
+    let ty = place_ty(c, ts, fg, place)?
+    let tag = types.tag_type_of(ts, ty)
+    let tag_ll = g.m.int(int_bits(ts, tag)?)?
+    let addr = place_address(g, c, ts, fg, place)?
+    if types.is_niche(ts, ty) {
+        let p = load_ptr(g, fg, addr)?
+        let nul = g.m.const_null(g.ptr_type)?
+        let is_null = g.m.icmp_unsigned(&mut fg.b, "==", p, nul, "")?
+        return g.m.cast(&mut fg.b, "zext", is_null, tag_ll, "")
+    }
+    match ts.kind(ty) {
+        Ty.Enum(_) => {},
+        _ => return Err(Abort.Internal),
+    }
+    let ta = tag_address(g, ts, fg, addr, ty)?
+    let tp = typed_ptr(g, fg, ta, tag_ll)?
+    load(g, fg, tag_ll, tp, None)
+}
+
+fn has_deref(c: &Cir, p: cir.Place) bool {
+    for x in c.proj_list(p) {
+        match x {
+            cir.Proj.Deref => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+// port-partial: codegen.FunctionGen.make_enum (8v in progress)
+fn make_enum(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.MakeEnum,
+    dest: cir.Place,
+) Abort!void {
+    let ty = rv.ty
+    if types.is_niche(ts, ty) {
+        let addr = place_address(g, c, ts, fg, dest)?
+        match rv.payload {
+            None => {
+                let nul = g.m.const_null(g.ptr_type)?
+                let pty = g.ptr_type
+                let tp = typed_ptr(g, fg, addr, pty)?
+                store(g, fg, nul, tp, None)?
+            },
+            Some(op) => store_operand(g, c, ts, fg, addr, op)?,
+        }
+        return Ok({})
+    }
+    match ts.kind(ty) {
+        Ty.Enum(_) => {},
+        _ => return Err(Abort.Internal),
+    }
+    var direct = not has_deref(c, dest)
+    match rv.payload {
+        Some(cir.Operand.Copy(pl)) => if pl.local == dest.local or has_deref(c, pl) {
+            direct = false
+        },
+        Some(cir.Operand.Move(pl)) => if pl.local == dest.local or has_deref(c, pl) {
+            direct = false
+        },
+        _ => {},
+    }
+    let base = if direct {
+        place_address(g, c, ts, fg, dest)?
+    } else {
+        entry_alloca(g, ts, fg, ty, "enum")?
+    }
+    let tag = types.tag_type_of(ts, ty)
+    let tag_ll = g.m.int(int_bits(ts, tag)?)?
+    let tv = g.m.const_int(tag_ll, rv.variant as i64)?
+    let ta = tag_address(g, ts, fg, base, ty)?
+    let tp = typed_ptr(g, fg, ta, tag_ll)?
+    store(g, fg, tv, tp, None)?
+    match rv.payload {
+        Some(op) => {
+            let pt = operand_ty(c, ts, fg, op)?
+            if types.size_of(ts, pt)? > 0 {
+                let pa = payload_address(g, ts, fg, base, ty)?
+                store_operand(g, c, ts, fg, pa, op)?
+            }
+        },
+        None => {},
+    }
+    if not direct {
+        let d = place_address(g, c, ts, fg, dest)?
+        copy_memory(g, ts, fg, d, base, ty, false)?
+    }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.index_ref (8v in progress)
+fn index_ref(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.IndexRef,
+    proven: bool,
+) Abort!llvmir.Val {
+    let pty = operand_ty(c, ts, fg, rv.ptr)?
+    let idx = operand(g, c, ts, fg, rv.index)?
+    match ts.kind(pty) {
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(_) => {
+                let base = operand(g, c, ts, fg, rv.ptr)?
+                let z = const_i(g, 64, 0)?
+                let at = mem_type(g, ts, r.to)?
+                let indices: [2]llvmir.Val = [z, idx]
+                return elem_gep(g, fg, base, at, &indices, proven)
+            },
+            _ => {},
+        },
+        Ty.Slice(s) => {
+            let sv = operand(g, c, ts, fg, rv.ptr)?
+            let i0: [1]u32 = [0]
+            let data = g.m.extract_value(&mut fg.b, sv, &i0, "")?
+            let et = mem_type(g, ts, s.to)?
+            let indices: [1]llvmir.Val = [idx]
+            return elem_gep(g, fg, data, et, &indices, proven)
+        },
+        _ => {},
+    }
+    Err(Abort.Internal)
+}
+
+// port-partial: codegen.FunctionGen.take_elem (8v in progress)
+fn take_elem(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.TakeElem,
+    dest: cir.Place,
+    proven: bool,
+) Abort!void {
+    let aty = place_ty(c, ts, fg, rv.place)?
+    let ety = match ts.kind(aty) {
+        Ty.Array(a) => a.elem,
+        _ => return Err(Abort.Internal),
+    }
+    let idx = operand(g, c, ts, fg, rv.index)?
+    let z = const_i(g, 64, 0)?
+    let pa = place_address(g, c, ts, fg, rv.place)?
+    let at = mem_type(g, ts, aty)?
+    let indices: [2]llvmir.Val = [z, idx]
+    let src = elem_gep(g, fg, pa, at, &indices, proven)?
+    if is_indirect(ts, ety)? {
+        let d = place_address(g, c, ts, fg, dest)?
+        return copy_memory(g, ts, fg, d, src, ety, true)
+    }
+    let llty = mem_type(g, ts, ety)?
+    let sp = typed_ptr(g, fg, src, llty)?
+    let value = load(g, fg, llty, sp, None)?
+    let d = place_address(g, c, ts, fg, dest)?
+    let dp = typed_ptr(g, fg, d, llty)?
+    store(g, fg, value, dp, None)
+}
+
+// port-partial: codegen.FunctionGen.overflow_op (8v in progress)
+fn overflow_op(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.OverflowOp,
+) Abort!llvmir.Val {
+    let f = overflow_intrinsic(g, ts, c.bytes(rv.op), rv.ty)?
+    let a = operand(g, c, ts, fg, rv.lhs)?
+    let b2 = operand(g, c, ts, fg, rv.rhs)?
+    let args: [2]llvmir.Val = [a, b2]
+    call_v(g, fg, f, &args)
+}
+
+// port-partial: codegen.FunctionGen.typed_ptr (8v in progress)
+/// `ptr` usable as a pointer to `llty` (llvmlite's typed pointers).
+pub fn typed_ptr(g: &mut Gen, fg: &mut Fg, ptr: llvmir.Val, llty: llvmir.Ty) Abort!llvmir.Val {
+    let pt = g.m.type_of(ptr)
+    if g.m.is_opaque(pt) { return Ok(ptr) }
+    if g.m.same_type(g.m.pointee(pt), llty) { return Ok(ptr) }
+    if g.m.kind(llty) == llvmir.T_PTR {
+        let i8t = g.m.int(8)?
+        let p8 = g.m.ptr_to(i8t)?
+        let slot = g.m.ptr_to(p8)?
+        return bitcast(g, fg, ptr, slot)
+    }
+    let t = g.m.ptr_to(llty)?
+    bitcast(g, fg, ptr, t)
+}
+
+// port-partial: codegen.FunctionGen.elem_gep (8v in progress)
+fn elem_gep(
+    g: &mut Gen,
+    fg: &mut Fg,
+    ptr: llvmir.Val,
+    llty: llvmir.Ty,
+    idx: []llvmir.Val,
+    inbounds: bool,
+) Abort!llvmir.Val {
+    if g.m.is_opaque(g.m.type_of(ptr)) { return gep(g, fg, llty, ptr, idx, inbounds) }
+    let tp = typed_ptr(g, fg, ptr, llty)?
+    gep_t(g, fg, tp, idx, inbounds)
+}
+
+// port-partial: codegen.FunctionGen.load_place (8v in progress)
+fn load_place(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    place: cir.Place,
+) Abort!llvmir.Val {
+    let ty = place_ty(c, ts, fg, place)?
+    match ts.kind(ty) {
+        Ty.Vector(_) => {
+            let a = place_address(g, c, ts, fg, place)?
+            let mt = mem_type(g, ts, ty)?
+            let al = types.align_of(ts, ty)?
+            return load(g, fg, mt, a, Some(al.truncate(u32)))
+        },
+        _ => {},
+    }
+    let a = place_address(g, c, ts, fg, place)?
+    let mt = mem_type(g, ts, ty)?
+    let v = load(g, fg, mt, a, None)?
+    let is_range = match ts.kind(ty) {
+        Ty.Range(_) => true,
+        _ => false,
+    }
+    if is_range and not types.range_is_full(ts, ty) {
+        let md = range_metadata(g, ts, ty)?
+        g.m.set_metadata(v, "range", md)?
+    }
+    Ok(v)
+}
+
+// port-partial: codegen.FunctionGen.operand (8v in progress)
+pub fn operand(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+) Abort!llvmir.Val {
+    match op {
+        cir.Operand.Copy(p) => {
+            let pt = place_ty(c, ts, fg, p)?
+            if is_indirect(ts, pt)? { return Err(Abort.Internal) }
+            load_place(g, c, ts, fg, p)
+        },
+        cir.Operand.Move(p) => {
+            let pt = place_ty(c, ts, fg, p)?
+            if is_indirect(ts, pt)? { return Err(Abort.Internal) }
+            load_place(g, c, ts, fg, p)
+        },
+        cir.Operand.Const(k) => {
+            let kc = *(c.konst(k) ?? return Err(Abort.Internal))
+            fg_const(g, c, ts, kc)
+        },
+    }
+}
+
+// port-partial: codegen.FunctionGen.opaque (8v in progress)
+fn opaque(g: &mut Gen, fg: &mut Fg, ptr: llvmir.Val) Abort!llvmir.Val {
+    if g.m.is_opaque(g.m.type_of(ptr)) { return Ok(ptr) }
+    let pty = g.ptr_type
+    bitcast(g, fg, ptr, pty)
+}
+
+// port-partial: codegen.FunctionGen.copy_memory (8v in progress)
+/// memmove when `src` and `dest` may be the same memory, else memcpy (D-065).
+fn copy_memory(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    dest: llvmir.Val,
+    src: llvmir.Val,
+    ty: TypeId,
+    may_overlap: bool,
+) Abort!void {
+    let size = types.size_of(ts, ty)?
+    if size <= 0 { return Ok({}) }
+    let f = mem_intrinsic(g, not may_overlap)?
+    let d = opaque(g, fg, dest)?
+    let s = opaque(g, fg, src)?
+    let n = const_i(g, 64, size.truncate(i64))?
+    let z = const_i(g, 1, 0)?
+    let args: [4]llvmir.Val = [d, s, n, z]
+    let _ = call_v(g, fg, f, &args)?
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.arg_address (8v in progress)
+fn arg_address(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+) Abort!llvmir.Val {
+    let ty = operand_ty(c, ts, fg, op)?
+    if is_indirect(ts, ty)? { return operand_address(g, c, ts, fg, op) }
+    let slot = entry_alloca(g, ts, fg, ty, "arg")?
+    let v = operand(g, c, ts, fg, op)?
+    let mt = mem_type(g, ts, ty)?
+    let tp = typed_ptr(g, fg, slot, mt)?
+    store(g, fg, v, tp, None)?
+    Ok(slot)
+}
+
+// port-partial: codegen.FunctionGen.operand_address (8v in progress)
+fn operand_address(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+) Abort!llvmir.Val {
+    match op {
+        cir.Operand.Copy(p) => place_address(g, c, ts, fg, p),
+        cir.Operand.Move(p) => place_address(g, c, ts, fg, p),
+        cir.Operand.Const(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: codegen.FunctionGen.store_operand (8v in progress)
+fn store_operand(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    addr: llvmir.Val,
+    op: cir.Operand,
+) Abort!void {
+    let ty = operand_ty(c, ts, fg, op)?
+    if is_indirect(ts, ty)? {
+        let src = operand_address(g, c, ts, fg, op)?
+        return copy_memory(g, ts, fg, addr, src, ty, true)
+    }
+    let v = operand(g, c, ts, fg, op)?
+    let mt = mem_type(g, ts, ty)?
+    let tp = typed_ptr(g, fg, addr, mt)?
+    store(g, fg, v, tp, None)
+}
+
+// port-partial: codegen.FunctionGen.entry_alloca (8v in progress)
+/// A scratch slot at the start of the entry block.
+fn entry_alloca(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    ty: TypeId,
+    name: []u8,
+) Abort!llvmir.Val {
+    if fg.entry == llvmir.NONE { return Err(Abort.Internal) }
+    var eb = llvmir.builder()
+    g.m.position_at_start(&mut eb, fg.entry)?
+    let mt = mem_type(g, ts, ty)?
+    g.m.alloca(&mut eb, mt, None, name)
+}
+
+// port-partial: codegen.FunctionGen.aggregate_in_place (8v in progress)
+/// A large tuple, array or struct literal stored element by element (D-065).
+fn aggregate_in_place(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    dest: cir.Place,
+    fields: cir.Range,
+    union_member: i32,
+    ty: TypeId,
+) Abort!void {
+    var direct = not has_deref(c, dest)
+    for f in ops_of(c, fields) {
+        match f {
+            cir.Operand.Copy(p) => if p.local == dest.local or has_deref(c, p) { direct = false },
+            cir.Operand.Move(p) => if p.local == dest.local or has_deref(c, p) { direct = false },
+            _ => {},
+        }
+    }
+    let base = if direct {
+        place_address(g, c, ts, fg, dest)?
+    } else {
+        entry_alloca(g, ts, fg, ty, "agg")?
+    }
+    if union_member >= 0 {
+        union_into(g, c, ts, fg, base, ty, fields)?
+        if not direct {
+            let d = place_address(g, c, ts, fg, dest)?
+            copy_memory(g, ts, fg, d, base, ty, false)?
+        }
+        return Ok({})
+    }
+    let llty = mem_type(g, ts, ty)?
+    let is_array = match ts.kind(ty) {
+        Ty.Array(_) => true,
+        _ => false,
+    }
+    var i: u32 = 0
+    while i < fields.len {
+        let (z, ix) = if is_array {
+            (const_i(g, 64, 0)?, const_i(g, 64, i as i64)?)
+        } else {
+            let fi = field_index(g, ts, ty, i)?
+            (const_i(g, 32, 0)?, const_i(g, 32, fi as i64)?)
+        }
+        let idx: [2]llvmir.Val = [z, ix]
+        let p = elem_gep(g, fg, base, llty, &idx, false)?
+        let op = op_at(c, fields, i as usize)?
+        store_operand(g, c, ts, fg, p, op)?
+        i = i +% 1
+    }
+    if not direct {
+        let d = place_address(g, c, ts, fg, dest)?
+        copy_memory(g, ts, fg, d, base, ty, false)?
+    }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.const (8v in progress)
+fn fg_const(g: &mut Gen, c: &Cir, ts: &mut types.Types, k: cir.Const) Abort!llvmir.Val {
+    match k.value {
+        cir.ConstValue.Bytes(t) => return string_global(g, c.bytes(t)),
+        cir.ConstValue.Static(_) => return const_value(g, c, ts, k),
+        cir.ConstValue.Vector(r) => return vector_constant(g, c, ts, k.ty, r),
+        cir.ConstValue.Fn(fid) => {
+            let ca = match ts.kind(k.ty) {
+                Ty.Fn(ft) => ft.c_abi,
+                _ => false,
+            }
+            let f = if ca { c_entry(g, c, ts, fid)? } else { callee_fn(g, fid)? }
+            return g.m.const_ref(g.ptr_type, f)
+        },
+        _ => {},
+    }
+    const_value(g, c, ts, k)
+}
+
+// --- rvalues ----------------------------------------------------------
+
+// port-partial: codegen.FunctionGen.rvalue (8v in progress)
+fn rvalue(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Rvalue,
+    proven: bool,
+) Abort!llvmir.Val {
+    match rv {
+        cir.Rvalue.Use(u) => operand(g, c, ts, fg, u.operand),
+        cir.Rvalue.Ref(r) => {
+            match view_of_deref(c, ts, fg, r.place)? {
+                Some(view) => load_place(g, c, ts, fg, view),
+                None => place_address(g, c, ts, fg, r.place),
+            }
+        },
+        cir.Rvalue.MakeView(mv) => make_view(g, c, ts, fg, mv),
+        cir.Rvalue.ViewConst(vc) => view_const(g, c, ts, fg, vc),
+        cir.Rvalue.Upcast(u) => upcast(g, c, ts, fg, u),
+        cir.Rvalue.BinOp(bo) => binop(g, c, ts, fg, bo, proven),
+        cir.Rvalue.UnOp(uo) => unop(g, c, ts, fg, uo, proven),
+        cir.Rvalue.Cast(ca) => cast(g, c, ts, fg, ca),
+        cir.Rvalue.MakeStruct(ms) => make_struct(g, c, ts, fg, ms),
+        cir.Rvalue.MakeAggregate(ma) => make_aggregate(g, c, ts, fg, ma),
+        cir.Rvalue.MakeSlice(sl) => make_slice(g, c, ts, fg, sl, proven),
+        cir.Rvalue.RawAddr(ra) => place_address(g, c, ts, fg, ra.place),
+        cir.Rvalue.Discriminant(d) => discriminant(g, c, ts, fg, d.place),
+        cir.Rvalue.IndexRef(ir) => index_ref(g, c, ts, fg, ir, proven),
+        cir.Rvalue.OverflowOp(oo) => overflow_op(g, c, ts, fg, oo),
+        cir.Rvalue.EnterRecursion(er) => enter_recursion(g, c, fg, er.max_depth),
+        _ => Err(Abort.Internal),
+    }
+}
+
+// --- run-time std intrinsics (phase 5b) -------------------------------
+
+// port-partial: codegen.FunctionGen.intrinsic (8v in progress)
+fn intrinsic(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Intrinsic,
+    dest: cir.Place,
+) Abort!void {
+    let name = c.bytes(rv.name)
+    if mem.eql(u8, name, "mem.leak") or mem.eql(u8, name, "mem.uninit") { return Ok({}) }
+    if mem.eql(u8, name, "mem.copy") {
+        let ta = rv.type_arg ?? return Err(Abort.Internal)
+        if rv.args.len != 3 { return Err(Abort.Internal) }
+        let dst = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let src = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let n = operand(g, c, ts, fg, op_at(c, rv.args, 2)?)?
+        let size = types.size_of(ts, ta)?
+        let sz = const_i(g, 64, size.truncate(i64))?
+        let nbytes = g.m.binop(&mut fg.b, "mul", n, sz, "", "")?
+        let f = mem_intrinsic(g, true)?
+        let z = const_i(g, 1, 0)?
+        let args: [4]llvmir.Val = [dst, src, nbytes, z]
+        let _ = call_v(g, fg, f, &args)?
+        return Ok({})
+    }
+    if mem.eql(u8, name, "mem.set") {
+        let dst = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let v = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let n = operand(g, c, ts, fg, op_at(c, rv.args, 2)?)?
+        let f = memset_intrinsic(g)?
+        let z = const_i(g, 1, 0)?
+        let args: [4]llvmir.Val = [dst, v, n, z]
+        let _ = call_v(g, fg, f, &args)?
+        return Ok({})
+    }
+    if mem.eql(u8, name, "heap.process_state") {
+        let gv = process_state_global(g)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, gv, d, None)
+    }
+    if mem.eql(u8, name, "heap.c_state") {
+        let gv = c_state_global(g)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, gv, d, None)
+    }
+    if mem.eql(u8, name, "heap.tls_stripe") {
+        let gv = heap_stripe_slot(g)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, gv, d, None)
+    }
+    if mem.eql(u8, name, "heap.c_max_align") {
+        let a = const_i(g, 64, 16)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, a, d, None)
+    }
+    if mem.eql(u8, name, "thread.set_stack_low") {
+        let lo = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        if g.has_recursive {
+            let r = const_i(g, 64, STACK_RESERVE)?
+            let v = g.m.binop(&mut fg.b, "add", lo, r, "", "")?
+            let sl = stack_limit(g)?
+            store(g, fg, v, sl, None)?
+        }
+        return Ok({})
+    }
+    if mem.eql(u8, name, "crypto.secure_zero") {
+        let sv = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let i0: [1]u32 = [0]
+        let i1: [1]u32 = [1]
+        let dst = g.m.extract_value(&mut fg.b, sv, &i0, "")?
+        let n = g.m.extract_value(&mut fg.b, sv, &i1, "")?
+        let f = memset_intrinsic(g)?
+        let z8 = const_i(g, 8, 0)?
+        let t = const_i(g, 1, 1)?
+        let args: [4]llvmir.Val = [dst, z8, n, t]
+        let _ = call_v(g, fg, f, &args)?
+        return Ok({})
+    }
+    // fiber.*, sys.*, heap.c_free, math.*, float.*, atomic.*, hint.*,
+    // x86.*, aarch64.*, arch.cpu_has: the next groups (8v).
+    Err(todo(g, "codegen.FunctionGen.intrinsic"))
+}
+
+// --- views (phase 4h, D-202) ------------------------------------------
+
+// port-partial: codegen.FunctionGen.view_of_deref (8v in progress)
+fn view_of_deref(c: &Cir, ts: &mut types.Types, fg: &Fg, place: cir.Place) Abort!?cir.Place {
+    let ps = c.proj_list(place)
+    if ps.len == 0 { return Ok(None) }
+    let last = *(ps.get(ps.len -% 1) ?? return Ok(None))
+    match last {
+        cir.Proj.Deref => {},
+        _ => return Ok(None),
+    }
+    let base = cir.Place {
+        local: place.local,
+        proj: cir.Range { start: place.proj.start, len: place.proj.len -% 1 }
+    }
+    let bt = place_ty(c, ts, fg, base)?
+    match ts.kind(bt) {
+        Ty.Dyn(_) => Ok(Some(base)),
+        Ty.Slice(_) => Ok(Some(base)),
+        _ => Ok(None),
+    }
+}
+
+// port-partial: codegen.FunctionGen.make_view (8v in progress)
+fn make_view(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.MakeView,
+) Abort!llvmir.Val {
+    match rv.kind {
+        cir.ViewKind.LinearDynView => {
+            let ldt = operand_ty(c, ts, fg, rv.ref_)?
+            let pointee = match ts.kind(ldt) {
+                Ty.Ref(r) => r.to,
+                _ => return Err(Abort.Internal),
+            }
+            let ldty = mem_type(g, ts, pointee)?
+            let base = operand(g, c, ts, fg, rv.ref_)?
+            let z = const_i(g, 32, 0)?
+            let z2 = const_i(g, 32, 0)?
+            let i0: [2]llvmir.Val = [z, z2]
+            let d_addr = gep(g, fg, ldty, base, &i0, true)?
+            let z3 = const_i(g, 32, 0)?
+            let two = const_i(g, 32, 2)?
+            let i2: [2]llvmir.Val = [z3, two]
+            let t_addr = gep(g, fg, ldty, base, &i2, true)?
+            let vty = mem_type(g, ts, rv.ty)?
+            let u = g.m.const_null(vty)?
+            let dv = load_ptr(g, fg, d_addr)?
+            let k0: [1]u32 = [0]
+            let v0 = g.m.insert_value(&mut fg.b, u, dv, &k0, "")?
+            let tv = load_ptr(g, fg, t_addr)?
+            let k1: [1]u32 = [1]
+            return g.m.insert_value(&mut fg.b, v0, tv, &k1, "")
+        },
+        cir.ViewKind.LinearDyn => {
+            let table = rv.table ?? return Err(Abort.Internal)
+            let bt = operand_ty(c, ts, fg, rv.ref_)?
+            let lay = struct_layout(g, ts, bt)?
+            let pi = ts.field_index(bt, "ptr") ?? return Err(Abort.Internal)
+            let ai = ts.field_index(bt, "alloc") ?? return Err(Abort.Internal)
+            let box = operand(g, c, ts, fg, rv.ref_)?
+            let lty = mem_type(g, ts, rv.ty)?
+            let u = g.m.const_null(lty)?
+            let lp = *(g.idx.get((lay.first +% pi) as usize) ?? return Err(Abort.Internal))
+            let la = *(g.idx.get((lay.first +% ai) as usize) ?? return Err(Abort.Internal))
+            let kp: [1]u32 = [lp]
+            let ev = g.m.extract_value(&mut fg.b, box, &kp, "")?
+            let k0: [1]u32 = [0]
+            var w = g.m.insert_value(&mut fg.b, u, ev, &k0, "")?
+            let ka: [1]u32 = [la]
+            let ea = g.m.extract_value(&mut fg.b, box, &ka, "")?
+            let k1: [1]u32 = [1]
+            w = g.m.insert_value(&mut fg.b, w, ea, &k1, "")?
+            let vr = vtable_ref(g, table)?
+            let k2: [1]u32 = [2]
+            return g.m.insert_value(&mut fg.b, w, vr, &k2, "")
+        },
+        cir.ViewKind.View => {
+            let table = rv.table ?? return Err(Abort.Internal)
+            let llty = mem_type(g, ts, rv.ty)?
+            let u = g.m.const_null(llty)?
+            let r = operand(g, c, ts, fg, rv.ref_)?
+            let k0: [1]u32 = [0]
+            let v = g.m.insert_value(&mut fg.b, u, r, &k0, "")?
+            let vr = vtable_ref(g, table)?
+            let k1: [1]u32 = [1]
+            return g.m.insert_value(&mut fg.b, v, vr, &k1, "")
+        },
+    }
+}
+
+fn layout_field(ts: &types.Types, it: TypeId, which: u8, k: u32) Abort!u32 {
+    let li = view_layout_of(ts, it)?
+    let l = ts.view_layouts.get(li as usize) ?? return Err(Abort.Internal)
+    Ok(
+        match which {
+            0 => l.const_field(k),
+            1 => l.embed_field(k),
+            _ => l.consumer_field(k),
+        },
+    )
+}
+
+// port-partial: codegen.FunctionGen.table_slot (8v in progress)
+fn table_slot(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    table: llvmir.Val,
+    it: TypeId,
+    field: u32,
+) Abort!llvmir.Val {
+    let llty = vtable_type(g, ts, it, false)?
+    let z = const_i(g, 32, 0)?
+    let fi = const_i(g, 32, field as i64)?
+    let idx: [2]llvmir.Val = [z, fi]
+    gep(g, fg, llty, table, &idx, true)
+}
+
+// port-partial: codegen.FunctionGen.view_const (8v in progress)
+fn view_const(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.ViewConst,
+) Abort!llvmir.Val {
+    let dt = place_ty(c, ts, fg, rv.place)?
+    let it = match ts.kind(dt) {
+        Ty.Dyn(d) => d.to,
+        _ => return Err(Abort.Internal),
+    }
+    let view = load_place(g, c, ts, fg, rv.place)?
+    let k1: [1]u32 = [1]
+    let table = g.m.extract_value(&mut fg.b, view, &k1, "")?
+    let field = layout_field(ts, it, 0, rv.index)?
+    let addr = table_slot(g, ts, fg, table, it, field)?
+    let mt = mem_type(g, ts, rv.ty)?
+    load(g, fg, mt, addr, None)
+}
+
+// port-partial: codegen.FunctionGen.upcast (8v in progress)
+fn upcast(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Upcast,
+) Abort!llvmir.Val {
+    let dt = operand_ty(c, ts, fg, rv.operand)?
+    var cur = match ts.kind(dt) {
+        Ty.Dyn(d) => d.to,
+        _ => return Err(Abort.Internal),
+    }
+    let view = operand(g, c, ts, fg, rv.operand)?
+    let k1: [1]u32 = [1]
+    var table = g.m.extract_value(&mut fg.b, view, &k1, "")?
+    for k in c.u32_list(rv.path) {
+        let field = layout_field(ts, cur, 1, k)?
+        let addr = table_slot(g, ts, fg, table, cur, field)?
+        table = load_ptr(g, fg, addr)?
+        cur = match ts.iface_of(cur) {
+            Some(i) => *(i.embeds.get(k as usize) ?? return Err(Abort.Internal)),
+            None => return Err(Abort.Internal),
+        }
+    }
+    g.m.insert_value(&mut fg.b, view, table, &k1, "")
+}
+
+// port-partial: codegen.FunctionGen.view_callee (8v in progress)
+/// The function in the call's slot of the view's table, with its type.
+fn view_callee(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    sl: cir.ViewSlot,
+    view: llvmir.Val,
+) Abort!(llvmir.Val, llvmir.Ty) {
+    let k1: [1]u32 = [1]
+    let table = g.m.extract_value(&mut fg.b, view, &k1, "")?
+    let addr = table_slot(g, ts, fg, table, sl.iface, sl.slot)?
+    var params = List(TypeId).init(ts.alloc)
+    errdefer params.deinit()
+    let er = ts.erased(sl.iface)?
+    oom(params.push(ts.ref_to(er, sl.mut_)?))?
+    oom(params.extend_from_slice(c.ty_list(sl.params)))?
+    let fnty = charmi_fn_type(g, ts, params.as_slice(), sl.ret, false)?
+    params.deinit()
+    let pt = g.m.ptr_to(fnty)?
+    let f = load(g, fg, pt, addr, None)?
+    Ok((f, fnty))
+}
+
+// port-partial: codegen.FunctionGen.consumer_callee (8v in progress)
+fn consumer_callee(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    sl: cir.ViewSlot,
+    ldt: TypeId,
+    ld: llvmir.Val,
+) Abort!(llvmir.Val, llvmir.Ty) {
+    let alloc = match ts.kind(ldt) {
+        Ty.LinearDyn(l) => l.alloc ?? return Err(Abort.Internal),
+        _ => return Err(Abort.Internal),
+    }
+    let k2: [1]u32 = [2]
+    let table = g.m.extract_value(&mut fg.b, ld, &k2, "")?
+    let field = layout_field(ts, sl.iface, 2, sl.slot)?
+    let z = const_i(g, 32, 0)?
+    let fi = const_i(g, 32, field as i64)?
+    let idx: [2]llvmir.Val = [z, fi]
+    let lt = ldyn_table_type(g, ts, sl.iface)?
+    let addr = gep(g, fg, lt, table, &idx, true)?
+    var params = List(TypeId).init(ts.alloc)
+    errdefer params.deinit()
+    oom(params.push(ts.raw_ptr(types.U8, true, false)?))?
+    oom(params.push(alloc))?
+    oom(params.extend_from_slice(c.ty_list(sl.params)))?
+    let fnty = charmi_fn_type(g, ts, params.as_slice(), sl.ret, false)?
+    params.deinit()
+    let pt = g.m.ptr_to(fnty)?
+    let f = load(g, fg, pt, addr, None)?
+    Ok((f, fnty))
+}
+
+// port-partial: codegen.FunctionGen.make_aggregate (8v in progress)
+fn make_aggregate(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.MakeAggregate,
+) Abort!llvmir.Val {
+    let llty = mem_type(g, ts, rv.ty)?
+    let n: u64 = match ts.kind(rv.ty) {
+        Ty.Tuple(e) => e.len as u64,
+        Ty.Array(a) => a.length,
+        _ => 0,
+    }
+    if (rv.fields.len as u64) != n { return Err(Abort.Internal) }
+    var value = g.m.const_null(llty)?
+    for i in 0u32..rv.fields.len {
+        let v = operand(g, c, ts, fg, op_at(c, rv.fields, i as usize)?)?
+        let k: [1]u32 = [i]
+        value = g.m.insert_value(&mut fg.b, value, v, &k, "")?
+    }
+    Ok(value)
+}
+
+fn is_zero_const(c: &Cir, op: cir.Operand) bool {
+    match op {
+        cir.Operand.Const(k) => match c.konst(k) {
+            Some(kc) => match kc.value {
+                cir.ConstValue.Int(b) => bound_is_zero(b),
+                _ => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// port-partial: codegen.FunctionGen.make_slice (8v in progress)
+fn make_slice(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.MakeSlice,
+    proven: bool,
+) Abort!llvmir.Val {
+    let elem = match ts.kind(rv.ty) {
+        Ty.Slice(s) => s.to,
+        _ => return Err(Abort.Internal),
+    }
+    var ptr = operand(g, c, ts, fg, rv.ptr)?
+    let ot = operand_ty(c, ts, fg, rv.ptr)?
+    match ts.kind(ot) {
+        Ty.Slice(_) => {
+            let k0: [1]u32 = [0]
+            ptr = g.m.extract_value(&mut fg.b, ptr, &k0, "")?
+        },
+        _ => {},
+    }
+    if not is_zero_const(c, rv.start) {
+        let et = mem_type(g, ts, elem)?
+        let st = operand(g, c, ts, fg, rv.start)?
+        let idx: [1]llvmir.Val = [st]
+        ptr = elem_gep(g, fg, ptr, et, &idx, proven)?
+    }
+    let st = mem_type(g, ts, rv.ty)?
+    var value = g.m.const_null(st)?
+    let k0: [1]u32 = [0]
+    value = g.m.insert_value(&mut fg.b, value, ptr, &k0, "")?
+    let n = operand(g, c, ts, fg, rv.len)?
+    let k1: [1]u32 = [1]
+    g.m.insert_value(&mut fg.b, value, n, &k1, "")
+}
+
+// port-partial: codegen.FunctionGen.bit_cast (8v in progress)
+/// The operand's bits into `dest` (D-061).
+fn bit_cast(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.BitCast,
+    dest: llvmir.Val,
+) Abort!void {
+    let src_ty = operand_ty(c, ts, fg, rv.operand)?
+    let is_arr = match ts.kind(src_ty) {
+        Ty.Array(_) => true,
+        _ => false,
+    }
+    match rv.operand {
+        cir.Operand.Const(_) => {},
+        cir.Operand.Copy(p) => if is_arr {
+            let s = place_address(g, c, ts, fg, p)?
+            return copy_memory(g, ts, fg, dest, s, src_ty, true)
+        },
+        cir.Operand.Move(p) => if is_arr {
+            let s = place_address(g, c, ts, fg, p)?
+            return copy_memory(g, ts, fg, dest, s, src_ty, true)
+        },
+    }
+    var value = operand(g, c, ts, fg, rv.operand)?
+    if g.m.kind(g.m.type_of(value)) == llvmir.T_PTR {
+        match ts.kind(rv.to_ty) {
+            Ty.RawPtr(_) => return store(g, fg, value, dest, None),
+            _ => {},
+        }
+        let it = g.m.int(types.POINTER_BITS)?
+        value = g.m.cast(&mut fg.b, "ptrtoint", value, it, "")?
+    }
+    let vt = g.m.type_of(value)
+    let tp = typed_ptr(g, fg, dest, vt)?
+    let al = type_align(ts, rv.to_ty)?
+    store(g, fg, value, tp, Some(al.truncate(u32)))
+}
+
+// port-partial: codegen.FunctionGen.repeat_array (8v in progress)
+fn repeat_array(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.RepeatArray,
+    dest: llvmir.Val,
+) Abort!void {
+    match ts.kind(rv.ty) {
+        Ty.Array(_) => {},
+        _ => return Err(Abort.Internal),
+    }
+    let chunk_ty = operand_ty(c, ts, fg, rv.operand)?
+    if rv.count == 0 or types.size_of(ts, chunk_ty)? == 0 { return Ok({}) }
+    let big = is_indirect(ts, chunk_ty)?
+    let chunk = if big {
+        operand_address(g, c, ts, fg, rv.operand)?
+    } else {
+        operand(g, c, ts, fg, rv.operand)?
+    }
+    let chunk_llty = mem_type(g, ts, chunk_ty)?
+    let i64t = g.m.int(64)?
+    if rv.count == 1 {
+        if big { return copy_memory(g, ts, fg, dest, chunk, chunk_ty, true) }
+        let tp = typed_ptr(g, fg, dest, chunk_llty)?
+        return store(g, fg, chunk, tp, None)
+    }
+    let pre = g.m.current_block(&fg.b)?
+    var nm = List(u8).init(ts.alloc)
+    errdefer nm.deinit()
+    var buf: [20]u8 = [0u8] ** 20
+    oom(nm.extend_from_slice("repeat."))?
+    oom(nm.extend_from_slice(fmt_u64(&mut buf, g.m.block_count(fg.llfn)? as u64)))?
+    let lp = g.m.append_block(fg.llfn, nm.as_slice())?
+    nm.clear()
+    oom(nm.extend_from_slice("repeat.end."))?
+    oom(nm.extend_from_slice(fmt_u64(&mut buf, g.m.block_count(fg.llfn)? as u64)))?
+    let done = g.m.append_block(fg.llfn, nm.as_slice())?
+    nm.deinit()
+    let _ = g.m.branch(&mut fg.b, lp)?
+    g.m.position_at_end(&mut fg.b, lp)?
+    let i = g.m.phi(&mut fg.b, i64t, "")?
+    let z = g.m.const_int(i64t, 0)?
+    g.m.add_incoming(i, z, pre)?
+    let idx: [1]llvmir.Val = [i]
+    if big {
+        let p = elem_gep(g, fg, dest, chunk_llty, &idx, false)?
+        copy_memory(g, ts, fg, p, chunk, chunk_ty, false)?
+    } else {
+        let p = elem_gep(g, fg, dest, chunk_llty, &idx, false)?
+        store(g, fg, chunk, p, None)?
+    }
+    let one = g.m.const_int(i64t, 1)?
+    let nxt = g.m.binop(&mut fg.b, "add", i, one, "", "")?
+    g.m.add_incoming(i, nxt, lp)?
+    let cnt = g.m.const_int(i64t, rv.count.bit_cast(i64))?
+    let cond = g.m.icmp_unsigned(&mut fg.b, "<", nxt, cnt, "")?
+    let _ = g.m.cbranch(&mut fg.b, cond, lp, done)?
+    g.m.position_at_end(&mut fg.b, done)
+}
+
+// port-partial: codegen.FunctionGen.binop (8v in progress)
+fn binop(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.BinOp,
+    proven: bool,
+) Abort!llvmir.Val {
+    let lhs = operand(g, c, ts, fg, rv.lhs)?
+    let rhs = operand(g, c, ts, fg, rv.rhs)?
+    let op = c.bytes(rv.op)
+    var ty = rv.ty
+    match ts.kind(ty) {
+        Ty.Range(r) => { ty = r.base },
+        _ => {},
+    }
+    match ts.kind(ty) {
+        Ty.Float(_) => return float_binop(g, fg, op, lhs, rhs),
+        _ => {},
+    }
+    var flags: []u8 = ""
+    if proven and (mem.eql(u8, op, "add") or mem.eql(u8, op, "sub") or mem.eql(u8, op, "mul")) {
+        flags = if is_signed(ts, ty) { "nsw" } else { "nuw" }
+    }
+    let b = &mut fg.b
+    if mem.eql(u8, op, "ptr_add") or mem.eql(u8, op, "ptr_sub") {
+        let pointee = match ts.kind(ty) {
+            Ty.RawPtr(r) => r.pointee,
+            _ => return Err(Abort.Internal),
+        }
+        var count = rhs
+        if mem.eql(u8, op, "ptr_sub") {
+            let z = g.m.const_int(g.m.type_of(rhs), 0)?
+            count = g.m.binop(&mut fg.b, "sub", z, rhs, "", "")?
+        }
+        let pt = mem_type(g, ts, pointee)?
+        let idx: [1]llvmir.Val = [count]
+        return elem_gep(g, fg, lhs, pt, &idx, false)
+    }
+    if mem.eql(u8, op, "add") or mem.eql(u8, op, "add_wrap") {
+        return g.m.binop(&mut fg.b, "add", lhs, rhs, flags, "")
+    }
+    if mem.eql(u8, op, "sub") or mem.eql(u8, op, "sub_wrap") {
+        return g.m.binop(&mut fg.b, "sub", lhs, rhs, flags, "")
+    }
+    if mem.eql(u8, op, "mul") or mem.eql(u8, op, "mul_wrap") {
+        return g.m.binop(&mut fg.b, "mul", lhs, rhs, flags, "")
+    }
+    let sg = is_signed(ts, ty)
+    if mem.eql(u8, op, "div") {
+        return g.m.binop(&mut fg.b, if sg { "sdiv" } else { "udiv" }, lhs, rhs, "", "")
+    }
+    if mem.eql(u8, op, "rem") {
+        return g.m.binop(&mut fg.b, if sg { "srem" } else { "urem" }, lhs, rhs, "", "")
+    }
+    if mem.eql(u8, op, "shl") or mem.eql(u8, op, "shr") {
+        let bits = int_bits(ts, ty)?
+        var amount = rhs
+        let rt = operand_ty(c, ts, fg, rv.rhs)?
+        let abits = int_bits(ts, rt)?
+        let lt = g.m.type_of(lhs)
+        if abits > bits {
+            amount = g.m.cast(&mut fg.b, "trunc", amount, lt, "")?
+        } else if abits < bits {
+            amount = g.m.cast(&mut fg.b, "zext", amount, lt, "")?
+        }
+        if not proven {
+            let m1 = g.m.const_int(lt, (bits -% 1) as i64)?
+            amount = g.m.binop(&mut fg.b, "and", amount, m1, "", "")?
+        }
+        if mem.eql(u8, op, "shl") { return g.m.binop(&mut fg.b, "shl", lhs, amount, "", "") }
+        return g.m.binop(&mut fg.b, if sg { "ashr" } else { "lshr" }, lhs, amount, "", "")
+    }
+    if mem.eql(u8, op, "and") { return g.m.binop(&mut fg.b, "and", lhs, rhs, "", "") }
+    if mem.eql(u8, op, "or") { return g.m.binop(&mut fg.b, "or", lhs, rhs, "", "") }
+    if mem.eql(u8, op, "xor") { return g.m.binop(&mut fg.b, "xor", lhs, rhs, "", "") }
+    if mem.eql(u8, op, "eq") { return g.m.icmp_unsigned(&mut fg.b, "==", lhs, rhs, "") }
+    if mem.eql(u8, op, "ne") { return g.m.icmp_unsigned(&mut fg.b, "!=", lhs, rhs, "") }
+    let pred: []u8 = if mem.eql(u8, op, "lt") {
+        "<"
+    } else if mem.eql(u8, op, "le") {
+        "<="
+    } else if mem.eql(u8, op, "gt") {
+        ">"
+    } else if mem.eql(u8, op, "ge") {
+        ">="
+    } else {
+        ""
+    }
+    if pred.len == 0 { return Err(Abort.Internal) }
+    if sg { return g.m.icmp_signed(&mut fg.b, pred, lhs, rhs, "") }
+    g.m.icmp_unsigned(&mut fg.b, pred, lhs, rhs, "")
+}
+
+// port-partial: codegen.FunctionGen.float_binop (8v in progress)
+/// IEEE arithmetic, ordered comparisons (`!=` unordered), no fast-math (D-056).
+fn float_binop(
+    g: &mut Gen,
+    fg: &mut Fg,
+    op: []u8,
+    lhs: llvmir.Val,
+    rhs: llvmir.Val,
+) Abort!llvmir.Val {
+    if mem.eql(u8, op, "fadd") or
+        mem.eql(u8, op, "fsub") or
+        mem.eql(u8, op, "fmul") or
+        mem.eql(u8, op, "fdiv") {
+        return g.m.binop(&mut fg.b, op, lhs, rhs, "", "")
+    }
+    if mem.eql(u8, op, "eq") { return g.m.fcmp_ordered(&mut fg.b, "==", lhs, rhs, "") }
+    if mem.eql(u8, op, "ne") { return g.m.fcmp_unordered(&mut fg.b, "!=", lhs, rhs, "") }
+    if mem.eql(u8, op, "lt") { return g.m.fcmp_ordered(&mut fg.b, "<", lhs, rhs, "") }
+    if mem.eql(u8, op, "le") { return g.m.fcmp_ordered(&mut fg.b, "<=", lhs, rhs, "") }
+    if mem.eql(u8, op, "gt") { return g.m.fcmp_ordered(&mut fg.b, ">", lhs, rhs, "") }
+    if mem.eql(u8, op, "ge") { return g.m.fcmp_ordered(&mut fg.b, ">=", lhs, rhs, "") }
+    Err(Abort.Internal)
+}
+
+// port-partial: codegen.FunctionGen.unop (8v in progress)
+fn unop(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.UnOp,
+    proven: bool,
+) Abort!llvmir.Val {
+    let v = operand(g, c, ts, fg, rv.operand)?
+    let vt = g.m.type_of(v)
+    let op = c.bytes(rv.op)
+    if mem.eql(u8, op, "fneg") { return g.m.fneg(&mut fg.b, v, "") }
+    if mem.eql(u8, op, "not") {
+        let one = g.m.const_int(vt, 1)?
+        return g.m.binop(&mut fg.b, "xor", v, one, "", "")
+    }
+    if mem.eql(u8, op, "bitnot") {
+        let bits = int_bits(ts, rv.ty)?
+        let m1 = int_const_i128(g, vt, normalize_int(-1, bits))?
+        return g.m.binop(&mut fg.b, "xor", v, m1, "", "")
+    }
+    if mem.eql(u8, op, "neg") {
+        var flags: []u8 = ""
+        if proven { flags = if is_signed(ts, rv.ty) { "nsw" } else { "nuw" } }
+        let z = g.m.const_int(vt, 0)?
+        return g.m.binop(&mut fg.b, "sub", z, v, flags, "")
+    }
+    Err(Abort.Internal)
+}
+
+fn int_like(ts: &types.Types, t: TypeId) bool {
+    if t == types.BOOL { return true }
+    match ts.kind(t) {
+        Ty.Int(_) => true,
+        _ => false,
+    }
+}
+
+fn ptr_like(ts: &types.Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Ref(_) => true,
+        Ty.RawPtr(_) => true,
+        _ => false,
+    }
+}
+
+fn float_bits(ts: &types.Types, t: TypeId) u32 {
+    match ts.kind(t) {
+        Ty.Float(b) => b,
+        _ => 0,
+    }
+}
+
+// port-partial: codegen.FunctionGen.cast (8v in progress)
+fn cast(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, rv: cir.Cast) Abort!llvmir.Val {
+    let v = operand(g, c, ts, fg, rv.operand)?
+    var src = rv.from_ty
+    var dst = rv.to_ty
+    match ts.kind(src) {
+        Ty.Range(r) => { src = r.base },
+        _ => {},
+    }
+    match ts.kind(dst) {
+        Ty.Range(r) => { dst = r.base },
+        _ => {},
+    }
+    let src_int = int_like(ts, src)
+    let src_ptr = ptr_like(ts, src)
+    let dst_ptr = ptr_like(ts, dst)
+    let dst_int = dst != types.BOOL and int_like(ts, dst)
+    if src_int and dst_int {
+        let sb = int_bits(ts, src)?
+        let db = int_bits(ts, dst)?
+        let target = g.m.int(db)?
+        if db > sb {
+            return g.m.cast(
+                &mut fg.b,
+                if is_signed(ts, src) { "sext" } else { "zext" },
+                v,
+                target,
+                "",
+            )
+        }
+        if db < sb { return g.m.cast(&mut fg.b, "trunc", v, target, "") }
+        return Ok(v)
+    }
+    if src_ptr and dst_ptr { return Ok(v) }
+    match (ts.kind(src), ts.kind(dst)) {
+        (Ty.Dyn(_), Ty.Dyn(_)) => return Ok(v),
+        (Ty.Slice(_), Ty.Slice(_)) => return Ok(v),
+        _ => {},
+    }
+    if src_ptr and dst_int {
+        let t = g.m.int(int_bits(ts, dst)?)?
+        return g.m.cast(&mut fg.b, "ptrtoint", v, t, "")
+    }
+    if src_int and dst_ptr { return g.m.cast(&mut fg.b, "inttoptr", v, g.ptr_type, "") }
+    let sf = float_bits(ts, src)
+    let df = float_bits(ts, dst)
+    if sf > 0 and dst_int {
+        let t = g.m.int(int_bits(ts, dst)?)?
+        return g.m.cast(&mut fg.b, if is_signed(ts, dst) { "fptosi" } else { "fptoui" }, v, t, "")
+    }
+    if src_int and df > 0 {
+        let t = mem_type(g, ts, dst)?
+        return g.m.cast(&mut fg.b, if is_signed(ts, src) { "sitofp" } else { "uitofp" }, v, t, "")
+    }
+    if sf > 0 and df > 0 {
+        let t = mem_type(g, ts, dst)?
+        if df > sf { return g.m.cast(&mut fg.b, "fpext", v, t, "") }
+        if df < sf { return g.m.cast(&mut fg.b, "fptrunc", v, t, "") }
+        return Ok(v)
+    }
+    Err(Abort.Internal)
+}
+
+// port-partial: codegen.FunctionGen.union_into (8v in progress)
+/// A union value (D-332): zero bytes, then the member.
+fn union_into(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    dest: llvmir.Val,
+    st: TypeId,
+    fields: cir.Range,
+) Abort!void {
+    let size = types.size_of(ts, st)?
+    if size > 0 {
+        let f = memset_intrinsic(g)?
+        let d = opaque(g, fg, dest)?
+        let z8 = const_i(g, 8, 0)?
+        let n = const_i(g, 64, size.truncate(i64))?
+        let z1 = const_i(g, 1, 0)?
+        let args: [4]llvmir.Val = [d, z8, n, z1]
+        let _ = call_v(g, fg, f, &args)?
+    }
+    let op = op_at(c, fields, 0)?
+    if not is_novalue(operand_ty(c, ts, fg, op)?) { store_operand(g, c, ts, fg, dest, op)? }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.make_struct (8v in progress)
+fn make_struct(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.MakeStruct,
+) Abort!llvmir.Val {
+    if rv.union_member >= 0 {
+        let slot = entry_alloca(g, ts, fg, rv.struct_, "union")?
+        union_into(g, c, ts, fg, slot, rv.struct_, rv.fields)?
+        let mt = mem_type(g, ts, rv.struct_)?
+        return load(g, fg, mt, slot, None)
+    }
+    let layout = struct_layout(g, ts, rv.struct_)?
+    if rv.fields.len != ts.field_count(rv.struct_) { return Err(Abort.Internal) }
+    var value = g.m.const_null(layout.llvm_type)?
+    for i in 0u32..rv.fields.len {
+        let v = operand(g, c, ts, fg, op_at(c, rv.fields, i as usize)?)?
+        let li = *(g.idx.get((layout.first +% i) as usize) ?? return Err(Abort.Internal))
+        let k: [1]u32 = [li]
+        value = g.m.insert_value(&mut fg.b, value, v, &k, "")?
+    }
+    Ok(value)
+}
+
+// --- instructions -----------------------------------------------------
+
+// port-partial: codegen.FunctionGen.inst (8v in progress)
+fn inst(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, ins: cir.Inst) Abort!void {
+    match ins {
+        cir.Inst.Assign(a) => {
+            match a.value {
+                cir.Rvalue.RepeatArray(r) => {
+                    let d = place_address(g, c, ts, fg, a.dest)?
+                    return repeat_array(g, c, ts, fg, r, d)
+                },
+                cir.Rvalue.BitCast(bc) => {
+                    let d = place_address(g, c, ts, fg, a.dest)?
+                    return bit_cast(g, c, ts, fg, bc, d)
+                },
+                cir.Rvalue.MakeEnum(me) => return make_enum(g, c, ts, fg, me, a.dest),
+                cir.Rvalue.TakeElem(te) => return take_elem(g, c, ts, fg, te, a.dest, a.proven),
+                cir.Rvalue.Intrinsic(it) => return intrinsic(g, c, ts, fg, it, a.dest),
+                cir.Rvalue.VectorOp(_) => return Err(todo(g, "codegen.FunctionGen.vector_op")),
+                _ => {},
+            }
+            let dest_ty = place_ty(c, ts, fg, a.dest)?
+            if is_indirect(ts, dest_ty)? {
+                match a.value {
+                    cir.Rvalue.Use(u) => {
+                        let src = operand_address(g, c, ts, fg, u.operand)?
+                        let d = place_address(g, c, ts, fg, a.dest)?
+                        return copy_memory(g, ts, fg, d, src, dest_ty, true)
+                    },
+                    cir.Rvalue.MakeAggregate(ma) => return aggregate_in_place(
+                        g,
+                        c,
+                        ts,
+                        fg,
+                        a.dest,
+                        ma.fields,
+                        -1,
+                        dest_ty,
+                    ),
+                    cir.Rvalue.MakeStruct(ms) => return aggregate_in_place(
+                        g,
+                        c,
+                        ts,
+                        fg,
+                        a.dest,
+                        ms.fields,
+                        ms.union_member,
+                        dest_ty,
+                    ),
+                    _ => return Err(Abort.Internal),
+                }
+            }
+            let value = rvalue(g, c, ts, fg, a.value, a.proven)?
+            let d = place_address(g, c, ts, fg, a.dest)?
+            store(g, fg, value, d, None)
+        },
+        cir.Inst.Call(call) => fg_call(g, c, ts, fg, &call),
+        _ => Ok({}),
+    }
+}
+
+// port-partial: codegen.FunctionGen.indirect_callee (8v in progress)
+/// The function a `fn` value names, with its LLVM type (D-090).
+fn indirect_callee(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+    ft: types.FnTy,
+) Abort!(llvmir.Val, llvmir.Ty) {
+    match op {
+        cir.Operand.Const(k) => {
+            let kc = *(c.konst(k) ?? return Err(Abort.Internal))
+            match kc.value {
+                cir.ConstValue.Fn(fid) => {
+                    let f = callee_fn(g, fid)?
+                    return Ok((f, g.m.value_type(f)?))
+                },
+                _ => return Err(Abort.Internal),
+            }
+        },
+        cir.Operand.Copy(p) => return load_fn_ptr(g, c, ts, fg, p, ft),
+        cir.Operand.Move(p) => return load_fn_ptr(g, c, ts, fg, p, ft),
+    }
+}
+
+fn load_fn_ptr(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    p: cir.Place,
+    ft: types.FnTy,
+) Abort!(llvmir.Val, llvmir.Ty) {
+    var params = List(TypeId).init(ts.alloc)
+    errdefer params.deinit()
+    for k in 0u32..ft.params.len { oom(params.push(ts.elem(ft.params, k)))? }
+    let fnty = charmi_fn_type(g, ts, params.as_slice(), ft.ret, false)?
+    params.deinit()
+    let a = place_address(g, c, ts, fg, p)?
+    let pt = g.m.ptr_to(fnty)?
+    let f = load(g, fg, pt, a, None)?
+    Ok((f, fnty))
+}
+
+fn noreturn_call(g: &mut Gen, v: llvmir.Val, ret: TypeId) Abort!void {
+    if is_never(ret) { g.m.add_call_attr(v, "noreturn")? }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.call (8v in progress)
+fn fg_call(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, call: &cir.Call) Abort!void {
+    var param_types = List(TypeId).init(ts.alloc)
+    errdefer param_types.deinit()
+    var llfn = llvmir.NONE
+    var fnty = llvmir.NONE
+    var ret = types.VOID
+    match call.callee {
+        cir.Callee.Slot(sl) => {
+            param_types.deinit()
+            return view_call(g, c, ts, fg, call, sl)
+        },
+        cir.Callee.Indirect(op) => {
+            let ftid = operand_ty(c, ts, fg, op)?
+            let ft = match ts.kind(ftid) {
+                Ty.Fn(x) => x,
+                _ => return Err(Abort.Internal),
+            }
+            for k in 0u32..ft.params.len { oom(param_types.push(ts.elem(ft.params, k)))? }
+            if ft.c_abi {
+                let sig = c_sig(g, ts, param_types.as_slice(), ft.ret, ft.variadic)?
+                let target = match op {
+                    cir.Operand.Const(k) => match (*(c.konst(k)
+                        ?? return Err(Abort.Internal))).value {
+                        cir.ConstValue.Fn(fid) => c_entry(g, c, ts, fid)?,
+                        _ => return Err(todo(g, "codegen.FunctionGen.call")),
+                    },
+                    cir.Operand.Copy(p) => {
+                        let a = place_address(g, c, ts, fg, p)?
+                        let pt = g.m.ptr_to(sig.fnty)?
+                        load(g, fg, pt, a, None)?
+                    },
+                    cir.Operand.Move(p) => {
+                        let a = place_address(g, c, ts, fg, p)?
+                        let pt = g.m.ptr_to(sig.fnty)?
+                        load(g, fg, pt, a, None)?
+                    },
+                }
+                let r = c_call(g, c, ts, fg, target, &sig, param_types.as_slice(), ft.ret, call)
+                param_types.deinit()
+                return r
+            }
+            let (f, t) = indirect_callee(g, c, ts, fg, op, ft)?
+            llfn = f
+            fnty = t
+            ret = ft.ret
+        },
+        cir.Callee.Extern(eid) => {
+            let f = declare_extern(g, c, ts, eid)?
+            let ext = *(c.extern_fn(eid) ?? return Err(Abort.Internal))
+            let sig = c_sig(g, ts, c.ty_list(ext.params), ext.ret, ext.variadic)?
+            param_types.deinit()
+            return c_call(g, c, ts, fg, f, &sig, c.ty_list(ext.params), ext.ret, call)
+        },
+        cir.Callee.Fn(fid) => {
+            llfn = callee_fn(g, fid)?
+            fnty = g.m.value_type(llfn)?
+            let cf = func_of(c, fid)?
+            for lid in c.params(&cf) { oom(param_types.push(local_of(c, &cf, lid)?.ty))? }
+            ret = cf.ret
+        },
+    }
+    let nargs = call.args.len as usize
+    if nargs != param_types.len() { return Err(Abort.Internal) }
+    var args = List(llvmir.Val).init(ts.alloc)
+    errdefer args.deinit()
+    let sret = by_pointer(ts, ret)?
+    var sret_slot = llvmir.NONE
+    var sret_direct = false
+    if sret {
+        match call.dest {
+            Some(d) => { sret_direct = not has_deref(c, d) },
+            None => {},
+        }
+        sret_slot = match call.dest {
+            Some(d) => if sret_direct {
+                place_address(g, c, ts, fg, d)?
+            } else {
+                entry_alloca(g, ts, fg, ret, "ret")?
+            },
+            None => entry_alloca(g, ts, fg, ret, "ret")?,
+        }
+        oom(args.push(opaque(g, fg, sret_slot)?))?
+    }
+    for i in 0usize..nargs {
+        let op = op_at(c, call.args, i)?
+        let pt = *(param_types.get(i) ?? return Err(Abort.Internal))
+        if is_novalue(pt) { continue }
+        if by_pointer(ts, pt)? {
+            let a = arg_address(g, c, ts, fg, op)?
+            oom(args.push(opaque(g, fg, a)?))?
+            continue
+        }
+        oom(args.push(operand(g, c, ts, fg, op)?))?
+    }
+    param_types.deinit()
+    let noraw: [0][]u8 = []
+    let result = g.m.call(&mut fg.b, fnty, llfn, args.as_slice(), &noraw, "")?
+    args.deinit()
+    noreturn_call(g, result, ret)?
+    if sret {
+        match call.dest {
+            Some(d) => if not sret_direct {
+                let dp = place_address(g, c, ts, fg, d)?
+                copy_memory(g, ts, fg, dp, sret_slot, ret, false)?
+            },
+            None => {},
+        }
+        return Ok({})
+    }
+    match call.dest {
+        Some(d) => if not is_novalue(ret) {
+            let dp = place_address(g, c, ts, fg, d)?
+            store(g, fg, result, dp, None)?
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.view_call (8v in progress)
+/// A call through a view (D-202).
+fn view_call(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    call: &cir.Call,
+    sl: cir.ViewSlot,
+) Abort!void {
+    if call.args.len != sl.params.len +% 1 { return Err(Abort.Internal) }
+    let a0 = op_at(c, call.args, 0)?
+    let view = operand(g, c, ts, fg, a0)?
+    let ret = sl.ret
+    var args = List(llvmir.Val).init(ts.alloc)
+    errdefer args.deinit()
+    let sret = by_pointer(ts, ret)?
+    var sret_slot = llvmir.NONE
+    let (llfn, fnty) = if sl.consumes {
+        let ldt = operand_ty(c, ts, fg, a0)?
+        consumer_callee(g, c, ts, fg, sl, ldt, view)?
+    } else {
+        view_callee(g, c, ts, fg, sl, view)?
+    }
+    if sret {
+        sret_slot = entry_alloca(g, ts, fg, ret, "ret")?
+        oom(args.push(opaque(g, fg, sret_slot)?))?
+    }
+    let k0: [1]u32 = [0]
+    if sl.consumes {
+        let ldt = operand_ty(c, ts, fg, a0)?
+        let alloc = match ts.kind(ldt) {
+            Ty.LinearDyn(l) => l.alloc ?? return Err(Abort.Internal),
+            _ => return Err(Abort.Internal),
+        }
+        oom(args.push(g.m.extract_value(&mut fg.b, view, &k0, "")?))?
+        let k1: [1]u32 = [1]
+        let av = g.m.extract_value(&mut fg.b, view, &k1, "")?
+        if is_indirect(ts, alloc)? {
+            let slot_a = entry_alloca(g, ts, fg, alloc, "alloc")?
+            store(g, fg, av, slot_a, None)?
+            oom(args.push(opaque(g, fg, slot_a)?))?
+        } else if not is_novalue(alloc) {
+            oom(args.push(av))?
+        }
+    } else {
+        oom(args.push(g.m.extract_value(&mut fg.b, view, &k0, "")?))?
+    }
+    var i: usize = 0
+    for pt in c.ty_list(sl.params) {
+        let op = op_at(c, call.args, i +% 1)?
+        i = i +% 1
+        if is_novalue(pt) { continue }
+        if by_pointer(ts, pt)? {
+            let a = arg_address(g, c, ts, fg, op)?
+            oom(args.push(opaque(g, fg, a)?))?
+            continue
+        }
+        oom(args.push(operand(g, c, ts, fg, op)?))?
+    }
+    let noraw: [0][]u8 = []
+    let result = g.m.call(&mut fg.b, fnty, llfn, args.as_slice(), &noraw, "")?
+    args.deinit()
+    noreturn_call(g, result, ret)?
+    if sret {
+        match call.dest {
+            Some(d) => {
+                let dp = place_address(g, c, ts, fg, d)?
+                copy_memory(g, ts, fg, dp, sret_slot, ret, false)?
+            },
+            None => {},
+        }
+        return Ok({})
+    }
+    match call.dest {
+        Some(d) => if not is_novalue(ret) {
+            let dp = place_address(g, c, ts, fg, d)?
+            store(g, fg, result, dp, None)?
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+// --- C calls (phase 6a, D-334) ----------------------------------------
+
+// port-partial: codegen.FunctionGen.bytes_slot (8v in progress)
+fn bytes_slot(g: &mut Gen, fg: &mut Fg, n: i128, align: i128) Abort!llvmir.Val {
+    if fg.entry == llvmir.NONE { return Err(Abort.Internal) }
+    var eb = llvmir.builder()
+    g.m.position_at_start(&mut eb, fg.entry)?
+    let sz: i128 = if n < 1 { 1 } else { n }
+    let i8t = g.m.int(8)?
+    let at = g.m.array(i8t, sz.truncate(u64))?
+    let a = g.m.alloca(&mut eb, at, None, "c")?
+    g.m.set_inst_align(a, align.truncate(u32))?
+    Ok(a)
+}
+
+// port-partial: codegen.FunctionGen.value_address (8v in progress)
+fn value_address(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+    ty: TypeId,
+) Abort!llvmir.Val {
+    match op {
+        cir.Operand.Const(_) => {
+            let slot = entry_alloca(g, ts, fg, ty, "arg")?
+            let v = operand(g, c, ts, fg, op)?
+            let mt = mem_type(g, ts, ty)?
+            let tp = typed_ptr(g, fg, slot, mt)?
+            store(g, fg, v, tp, None)?
+            Ok(slot)
+        },
+        cir.Operand.Copy(p) => place_address(g, c, ts, fg, p),
+        cir.Operand.Move(p) => place_address(g, c, ts, fg, p),
+    }
+}
+
+fn max3(a: i128, b: i128, c: i128) i128 {
+    var m = a
+    if b > m { m = b }
+    if c > m { m = c }
+    m
+}
+
+// port-partial: codegen.FunctionGen.c_call (8v in progress)
+/// A call with the C convention `sig` (aggregates through scratch slots).
+fn c_call(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    callee: llvmir.Val,
+    sig: &CSig,
+    params: []TypeId,
+    ret: TypeId,
+    call: &cir.Call,
+) Abort!void {
+    var args = List(llvmir.Val).init(ts.alloc)
+    errdefer args.deinit()
+    var ret_slot = llvmir.NONE
+    if sig.ret.kind == cabi.A_SRET {
+        let sz = types.size_of(ts, ret)?
+        ret_slot = bytes_slot(g, fg, sz, if sig.ret.align > 8 { sig.ret.align } else { 8 })?
+        oom(args.push(opaque(g, fg, ret_slot)?))?
+    }
+    let nargs = call.args.len as usize
+    for i in 0usize..nargs {
+        let op = op_at(c, call.args, i)?
+        if i >= params.len {
+            oom(args.push(variadic_arg(g, c, ts, fg, op)?))?
+            continue
+        }
+        let p = params[i]
+        let a = sig_abi(g, sig, i.truncate(u32))?
+        if a.kind == cabi.A_IGNORE { continue }
+        if a.kind == cabi.A_DIRECT and a.parts[0].kind == cabi.C_MEM {
+            oom(args.push(operand(g, c, ts, fg, op)?))?
+            continue
+        }
+        let src = value_address(g, c, ts, fg, op, p)?
+        let size = types.size_of(ts, p)?
+        if a.kind == cabi.A_BYVAL or a.kind == cabi.A_REF {
+            let tmp = bytes_slot(g, fg, size, max3(types.align_of(ts, p)?, a.align, 8))?
+            copy_memory(g, ts, fg, tmp, src, p, false)?
+            oom(args.push(opaque(g, fg, tmp)?))?
+            continue
+        }
+        let slot = bytes_slot(g, fg, coerce_bytes(size, &a), 16)?
+        copy_memory(g, ts, fg, slot, src, p, false)?
+        for k in 0u32..a.nparts {
+            let llty = c_type(g, if k == 0 { a.parts[0] } else { a.parts[1] })?
+            let bo = byte_offset(g, fg, slot, (8 *% k) as i64, llty)?
+            oom(args.push(load(g, fg, llty, bo, None)?))?
+        }
+    }
+    // arg attributes (`CArgAttributes`) per LLVM argument, as text
+    var buf = List(u8).init(ts.alloc)
+    var ends = List(usize).init(ts.alloc)
+    var xs = List(u32).init(ts.alloc)
+    let r = c_call_emit(
+        g,
+        c,
+        ts,
+        fg,
+        callee,
+        sig,
+        ret,
+        call,
+        args.as_slice(),
+        ret_slot,
+        &mut buf,
+        &mut ends,
+        &mut xs,
+    )
+    xs.deinit()
+    ends.deinit()
+    buf.deinit()
+    args.deinit()
+    r
+}
+
+fn c_call_emit(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    callee: llvmir.Val,
+    sig: &CSig,
+    ret: TypeId,
+    call: &cir.Call,
+    args: []llvmir.Val,
+    ret_slot: llvmir.Val,
+    buf: &mut List(u8),
+    ends: &mut List(usize),
+    xs: &mut List(u32),
+) Abort!void {
+    var k: u32 = 0
+    while k < sig.nparams and (k as usize) < args.len {
+        xs.clear()
+        sig_attrs(g, sig, k, xs)?
+        var first = true
+        for x in xs.as_slice() {
+            if not first { oom(buf.push(32))? }
+            oom(buf.extend_from_slice(g.m.text(x)))?
+            first = false
+        }
+        oom(ends.push(buf.len()))?
+        k = k +% 1
+    }
+    var views = List([]u8).init(ts.alloc)
+    errdefer views.deinit()
+    var start: usize = 0
+    for e in ends.as_slice() {
+        oom(views.push(buf.as_slice().slice(start, e) ?? return Err(Abort.Internal)))?
+        start = e
+    }
+    let fnty = sig.fnty
+    let result = g.m.call(&mut fg.b, fnty, callee, args, views.as_slice(), "")?
+    views.deinit()
+    noreturn_call(g, result, ret)?
+    let dest = match call.dest {
+        Some(d) => d,
+        None => return Ok({}),
+    }
+    if is_novalue(ret) { return Ok({}) }
+    let r = sig.ret
+    if r.kind == cabi.A_SRET {
+        let dp = place_address(g, c, ts, fg, dest)?
+        return copy_memory(g, ts, fg, dp, ret_slot, ret, false)
+    }
+    if r.kind == cabi.A_DIRECT and r.parts[0].kind == cabi.C_MEM {
+        let dp = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, result, dp, None)
+    }
+    let sz = types.size_of(ts, ret)?
+    let slot = bytes_slot(g, fg, coerce_bytes(sz, &r), 16)?
+    if r.kind == cabi.A_PAIR {
+        let lo = c_type(g, r.parts[0])?
+        let hi = c_type(g, r.parts[1])?
+        let k0: [1]u32 = [0]
+        let e0 = g.m.extract_value(&mut fg.b, result, &k0, "")?
+        let p0 = byte_offset(g, fg, slot, 0, lo)?
+        store(g, fg, e0, p0, None)?
+        let k1: [1]u32 = [1]
+        let e1 = g.m.extract_value(&mut fg.b, result, &k1, "")?
+        let p1 = byte_offset(g, fg, slot, 8, hi)?
+        store(g, fg, e1, p1, None)?
+    } else {
+        let rt = g.m.type_of(result)
+        let p0 = byte_offset(g, fg, slot, 0, rt)?
+        store(g, fg, result, p0, None)?
+    }
+    let dp = place_address(g, c, ts, fg, dest)?
+    copy_memory(g, ts, fg, dp, slot, ret, false)
+}
+
+// port-partial: codegen.FunctionGen.byte_offset (8v in progress)
+fn byte_offset(
+    g: &mut Gen,
+    fg: &mut Fg,
+    base: llvmir.Val,
+    off: i64,
+    llty: llvmir.Ty,
+) Abort!llvmir.Val {
+    let i8t = g.m.int(8)?
+    var p = typed_ptr(g, fg, base, i8t)?
+    if off != 0 {
+        let o = const_i(g, 64, off)?
+        let idx: [1]llvmir.Val = [o]
+        p = gep_t(g, fg, p, &idx, false)?
+    }
+    typed_ptr(g, fg, p, llty)
+}
+
+// port-partial: codegen.FunctionGen.variadic_arg (8v in progress)
+/// C default argument promotions (D-009).
+fn variadic_arg(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: cir.Operand,
+) Abort!llvmir.Val {
+    var ty = operand_ty(c, ts, fg, op)?
+    if is_novalue(ty) { return Err(Abort.Internal) }
+    let v = operand(g, c, ts, fg, op)?
+    match ts.kind(ty) {
+        Ty.Range(r) => { ty = r.base },
+        _ => {},
+    }
+    let i32t = g.m.int(32)?
+    if ty == types.BOOL { return g.m.cast(&mut fg.b, "zext", v, i32t, "") }
+    match ts.kind(ty) {
+        Ty.Int(_) => {
+            if int_bits(ts, ty)? < 32 {
+                return g.m.cast(
+                    &mut fg.b,
+                    if is_signed(ts, ty) { "sext" } else { "zext" },
+                    v,
+                    i32t,
+                    "",
+                )
+            }
+        },
+        Ty.Float(bits) => if bits == 32 {
+            let d = g.m.double()?
+            return g.m.cast(&mut fg.b, "fpext", v, d, "")
+        },
+        _ => {},
+    }
+    Ok(v)
+}
+
+// --- terminators ------------------------------------------------------
+
+fn block_calls_never(
+    c: &Cir,
+    ts: &mut types.Types,
+    f: &cir.Function,
+    bb: &cir.BasicBlock,
+) Abort!bool {
+    for ins in c.inst_list(bb) {
+        match ins {
+            cir.Inst.Call(call) => if is_never(cir.call_ret(c, ts, f, &call)?) { return Ok(true) },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: codegen.FunctionGen.term (8v in progress)
+fn term(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, bb: &cir.BasicBlock) Abort!void {
+    let t = bb.term ?? return Err(Abort.Internal)
+    match t {
+        cir.Terminator.Goto(gt) => {
+            let tb = *(fg.blocks.get(&gt.target) ?? return Err(Abort.Internal))
+            let _ = g.m.branch(&mut fg.b, tb)?
+        },
+        cir.Terminator.Branch(br) => {
+            let cond = operand(g, c, ts, fg, br.cond)?
+            let tb = *(fg.blocks.get(&br.then) ?? return Err(Abort.Internal))
+            let eb = *(fg.blocks.get(&br.else_) ?? return Err(Abort.Internal))
+            let _ = g.m.cbranch(&mut fg.b, cond, tb, eb)?
+        },
+        cir.Terminator.Return(r) => fg_ret(g, c, ts, fg, r)?,
+        cir.Terminator.Unreachable(u) => {
+            if u.hint {
+                let ins = g.m.unreachable(&mut fg.b)?
+                let none: [0]llvmir.Val = []
+                let md = g.m.add_metadata(&none)?
+                g.m.set_metadata(ins, "charmi.hint", md)?
+                return Ok({})
+            }
+            let f = fg.f
+            if not block_calls_never(c, ts, &f, bb)? { return Err(Abort.Internal) }
+            let _ = g.m.unreachable(&mut fg.b)?
+        },
+    }
+    Ok({})
+}
+
+// port-partial: codegen.FunctionGen.ret (8v in progress)
+fn fg_ret(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, t: cir.Return) Abort!void {
+    let ret = fg.f.ret
+    if fg.f.max_depth > 0 { leave_recursion(g, c, fg)? }
+    if is_never(ret) { return Err(Abort.Internal) }
+    if ret == types.VOID {
+        if fg.is_main {
+            let z = const_i(g, 32, 0)?
+            let _ = g.m.ret(&mut fg.b, z)?
+        } else {
+            let _ = g.m.ret_void(&mut fg.b)?
+        }
+        return Ok({})
+    }
+    let v = t.value ?? return Err(Abort.Internal)
+    if fg.sret {
+        let a0 = g.m.arg(fg.llfn, 0)?
+        if is_indirect(ts, ret)? {
+            let src = operand_address(g, c, ts, fg, v)?
+            copy_memory(g, ts, fg, a0, src, ret, true)?
+        } else {
+            let val = operand(g, c, ts, fg, v)?
+            let mt = mem_type(g, ts, ret)?
+            let tp = typed_ptr(g, fg, a0, mt)?
+            store(g, fg, val, tp, None)?
+        }
+        let _ = g.m.ret_void(&mut fg.b)?
+        return Ok({})
+    }
+    let val = operand(g, c, ts, fg, v)?
+    let _ = g.m.ret(&mut fg.b, val)?
+    Ok({})
 }
