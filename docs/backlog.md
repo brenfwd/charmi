@@ -73,6 +73,17 @@ design decision before work starts (the study's section 6 lists the open questio
   `xs[i]` on a `List`, `x >= 0` proves `x as usize`, `enumerate` / `indices` yield proven indices.  Evidence: 47
   never-taken fallbacks, 18 `?? &0`, 265 wrapping operators, dead guards (`if n < 36 { out[n] = .. }`),
   `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.
+- ergonomics #6a (docs/minecraft-writeup.md proposal 1, D-420; high), **`@noescape` parameters** (spec 4.4): *"A
+  reference or slice parameter may be declared `@noescape` (a function's body is checked to store no loan of it in
+  another argument, a result or a global); a call then passes no loan from that argument anywhere."*  std marks the
+  copying methods (`List.extend_from_slice`, `List.from_slice`, `String.push_str`, `io.Writer.write` and those built
+  on them).  Today a call is judged by its signature alone, so a method that only copies from a slice is assumed to
+  keep it: one `[]u8` field makes every `&mut self` method's argument storable (the B001 cascade), a writer over
+  `&mut List(u8)` keeps every written slice borrowed (`Writer.string` L008), and `fn of(doc: &Document, alloc)
+  Owner` that copies from `doc` is B004, which forces owner / worker splits and long loose parameter lists
+  (server.charmi's 6-parameter handlers, §3.9).  Sound because the body is checked; inferring it for read-only
+  parameters is a later, interprocedural step.  Checker (callee body rule + call-site loan rule) + std annotations;
+  medium cost.
 - ergonomics #7 (§3.7, medium), **disjoint-field method receivers / partial `self` borrows**
   (`self: &mut Self.{out, stats}`), so a method can hold `&mut self.players[i]` while calling one that touches only
   `self.out`.  Evidence: tick.charmi re-looks players up 26 times, 5 copy-a-tuple-to-end-the-borrow blocks,
@@ -85,6 +96,11 @@ design decision before work starts (the study's section 6 lists the open questio
   fully qualified enum arms to `.Variant` where the scrutinee type is known (175 sites).
 - ergonomics #8d (§3.9), check that `[SAMPLE_MAX]T` works as an array length (server.charmi `Roster` repeats `12`
   five times beside `SAMPLE_MAX = 12`); a bug if it does not, an llm.md line if it does.
+- ergonomics #8e (2026-11-07 discussion; keeps spec 3's "no global allocator", D-224), **allocate like an existing
+  value**: sugar for the common `List(u8).init(self.alloc)` inside methods, e.g. `List(u8).init_in(self)` /
+  `xs.new_like()`, taking the allocator from a value that stores one.  The allocator source stays visible; no
+  default or implicit allocator (rejected: failure injection, `@export` C threads, `FixedBuffer`/`Arena`
+  semantics, capability discipline).  Only 32 of the example's 484 functions take an allocator, so low priority.
 - ergonomics std #1 (§4), **linear-aware Option/Result helpers**: `as_ref` / `as_mut`, `opt.consume(|x| ..)` /
   `mem.dispose_opt`, lazy `opt.ok_or(e)`, `r.or_dispose()` / `r.or_else_back(f)` for hand-backs (43
   `Err((_, back)) => back.deinit()` arms), a generic `mem.dispose(T, x)` covering `?T`.
