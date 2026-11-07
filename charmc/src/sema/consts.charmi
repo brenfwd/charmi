@@ -1,0 +1,343 @@
+// sema.consts: constants (phase 8h at the integrator's request; port_map
+// lists these under 8i): `eval_const`, `alias_under_construction`,
+// `precheck_only_const`, `compute_const`, `type_annotation_ok`, and
+// `BodyChecker.const_value`.  A constant's value is an entry of
+// `Checker.const_values`; `ConstSym.value` indexes it.
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.core.ERR
+import sema.expr
+import sema.helpers
+import sema.items
+import sema.state
+import sema.state.CV_ERROR
+import sema.state.CV_TYPE
+import sema.state.Checker
+import sema.state.ConstValue
+import sema.state.CtVal
+import sema.state.oom
+import sema.state.say
+import sema.state.say_text
+import sema.state.take
+import sema.state.txt
+import sema.stub.not_ported
+import std.collections.List
+import support.omap.OrderedSet
+
+const CONST_ERROR: ConstValue = ConstValue { kind: CV_ERROR, ty: ERR, value: CtVal.None }
+
+/// The value with id `id` of `Checker.const_values`.
+pub fn const_value_of(ck: &Checker, id: u32) ConstValue {
+    match ck.const_values.get(id as usize) {
+        Some(v) => *v,
+        None => CONST_ERROR,
+    }
+}
+
+fn const_sym(ck: &Checker, s: SymId) ?resolve.ConstSym {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            SymKind.Const(c) => Some(c),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn set_const(ck: &mut Checker, s: SymId, state_: u8, value: u32) Abort!void {
+    let x = ck.res().sym_mut(s) ?? return Err(Abort.Internal)
+    match x.kind {
+        SymKind.Const(c) => {
+            var c2 = c
+            c2.state = state_
+            c2.value = value
+            x.kind = SymKind.Const(c2)
+        },
+        _ => return Err(Abort.Internal),
+    }
+    Ok({})
+}
+
+fn store(ck: &mut Checker, v: ConstValue) Abort!u32 {
+    let id = u32.try_from(ck.const_values.len()) ?? return Err(Abort.Internal)
+    oom(ck.const_values().push(v))?
+    Ok(id)
+}
+
+// port-partial: sema.Checker.eval_const (8h: note_instance_errors of a constructed owner is 8s's)
+/// The value of the constant `sym`, evaluated once (T018 for a cycle).
+@recursive(max_depth = 1024)
+pub fn eval_const(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue {
+    let c = const_sym(ck, sym) ?? return Ok(CONST_ERROR)
+    if c.state == resolve.CONST_DONE and c.value != ids.NONE {
+        return Ok(const_value_of(ck, c.value))
+    }
+    if ck.v.defn_checks > 0 {
+        let saved = ck.v.defn_checks
+        ck.v().defn_checks = 0  // a real constant, evaluated for real (D-170)
+        let v = eval_const(ck, sym, use_span)
+        ck.v().defn_checks = saved
+        return v
+    }
+    if c.state == resolve.CONST_EVALUATING {
+        if c.value != ids.NONE { return Ok(const_value_of(ck, c.value)) }
+        match alias_under_construction(ck, sym)? {
+            Some(v) => return Ok(v),
+            None => {},
+        }
+        let fresh = match ck.cycle_reported().insert(sym) {
+            Ok(b) => b,
+            Err(_) => return Err(Abort.Internal),
+        }
+        if fresh {
+            let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+            say(ck, "the value of `")?
+            say_text(ck, c.qual_name)?
+            say(ck, "` depends on itself")?
+            let msg = take(ck)?
+            let label = txt(ck, "cyclic reference")?
+            let def = txt(ck, "defined here")?
+            let sec = [Label { span: x.name_span, message: def }]
+            state.error_full(ck, "T018", msg, Some(use_span), label, &sec, &expr.NO_NOTES, None)?
+        }
+        return Ok(CONST_ERROR)
+    }
+    if ck.v.prechecking > 0 and not precheck_only_const(ck, sym) {
+        // A real constant the generic pre-check needs (D-148).
+        let saved = ck.v.prechecking
+        ck.v().prechecking = 0
+        ck.ds().set_precheck_depth(0)
+        let v0 = eval_const(ck, sym, use_span)
+        ck.v().prechecking = saved
+        ck.ds().set_precheck_depth(saved)
+        return v0
+    }
+    set_const(ck, sym, resolve.CONST_EVALUATING, ids.NONE)?
+    let module = match ck.res.sym(sym) {
+        Some(x) => x.module,
+        None => ids.NONE,
+    }
+    let prev = state.enter(ck, module)
+    ck.v().const_inits = ck.v.const_inits +% 1
+    let v = compute_const(ck, sym)
+    ck.v().const_inits = ck.v.const_inits -% 1
+    state.leave(ck, prev)
+    let val = v?
+    let id = store(ck, val)?
+    set_const(ck, sym, resolve.CONST_DONE, id)?
+    Ok(val)
+}
+
+// port-partial: sema.Checker.alias_under_construction (8h: the `env` check waits for constructed types' scopes)
+/// `const A = B` while `B` (a struct or enum) is under construction: its
+/// type (D-342); None otherwise (a T018 cycle).
+pub fn alias_under_construction(ck: &mut Checker, sym: SymId) Abort!?ConstValue {
+    var seen = OrderedSet(SymId).init(ck.alloc)
+    let r = alias_walk(ck, sym, &mut seen)
+    seen.deinit()
+    r
+}
+
+fn alias_walk(ck: &mut Checker, sym: SymId, seen: &mut OrderedSet(SymId)) Abort!?ConstValue {
+    var cur = sym
+    while true {
+        let fresh = match seen.insert(cur) {
+            Ok(b) => b,
+            Err(_) => return Err(Abort.Internal),
+        }
+        if not fresh { break }
+        let x = *(ck.res.sym(cur) ?? return Ok(None))
+        let c = match x.kind {
+            SymKind.Const(c) => c,
+            _ => return Ok(None),
+        }
+        if c.owner != ids.NONE or x.module == ids.NONE { return Ok(None) }
+        let d = match ck.ast.get(x.decl) {
+            Some(n) => match n.kind {
+                Kind.ConstDecl(d) => d,
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        }
+        if d.ty.is_some() or d.head.attrs.len != 0 { return Ok(None) }
+        let init = helpers.unparen(&ck.ast, d.value ?? return Ok(None))
+        let nm = match ck.ast.get(init) {
+            Some(n) => match n.kind {
+                Kind.Name(nm) => nm,
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        }
+        if nm.hygiene != 0 { return Ok(None) }
+        var cands = List(SymId).init(ck.alloc)
+        let lr = resolve.lookup_unqualified(
+            &ck.res,
+            &ck.ds,
+            x.module,
+            ck.ast.name(nm.ident),
+            &mut cands,
+        )
+        let one = if cands.len() == 1 { *(cands.get(0) ?? &ids.NONE) } else { ids.NONE }
+        cands.deinit()
+        lr?
+        if one == ids.NONE { return Ok(None) }
+        let tc = const_sym(ck, one) ?? return Ok(None)
+        if tc.state != resolve.CONST_EVALUATING { return Ok(None) }
+        if tc.value != ids.NONE {
+            let v = const_value_of(ck, tc.value)
+            if v.kind == CV_TYPE { return Ok(Some(v)) }
+            return Ok(None)
+        }
+        cur = one
+    }
+    Ok(None)
+}
+
+// port-partial: sema.Checker.precheck_only_const (8h: scope_holds_param(env) is 8s's)
+/// An associated constant of a pre-check-only type (D-148).
+pub fn precheck_only_const(ck: &Checker, sym: SymId) bool {
+    let c = const_sym(ck, sym) ?? return false
+    if c.owner == ids.NONE { return false }
+    match ck.ts.struct_of(c.owner) {
+        Some(s) => return s.precheck_only,
+        None => {},
+    }
+    match ck.ts.enum_of(c.owner) {
+        Some(e) => e.precheck_only,
+        None => false,
+    }
+}
+
+// port-partial: sema.Checker.compute_const (8h: macro initializers (8r), struct / interface / enum / type-like initializers (8i) stop with I002)
+/// The value of a constant's initializer.
+pub fn compute_const(ck: &mut Checker, sym: SymId) Abort!ConstValue {
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let c = const_sym(ck, sym) ?? return Err(Abort.Internal)
+    let d = match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            Kind.ConstDecl(d) => d,
+            _ => return Ok(CONST_ERROR),
+        },
+        None => return Ok(CONST_ERROR),
+    }
+    if c.owner != ids.NONE { items.check_attrs(ck, d.head.attrs, items.NO_ALLOWED, false)? }
+    let value = d.value ?? return Ok(CONST_ERROR)
+    let init = helpers.unparen(&ck.ast, value)
+    let k = match ck.ast.get(init) {
+        Some(n) => n.kind,
+        None => return Err(Abort.Internal),
+    }
+    match k {
+        Kind.StructLit(_) => {
+            // `const_macro_call`: a struct literal with a raw brace (8r).
+        },
+        Kind.Call(_) => {},
+        _ => {},
+    }
+    match k {
+        Kind.UnionType(_) => {
+            not_ported(ck, "sema.Checker.create_struct")?
+            return Ok(CONST_ERROR)
+        },
+        Kind.StructType(_) => {
+            not_ported(ck, "sema.Checker.create_struct")?
+            return Ok(CONST_ERROR)
+        },
+        Kind.InterfaceType(_) => {
+            not_ported(ck, "sema.Checker.create_interface")?
+            return Ok(CONST_ERROR)
+        },
+        Kind.EnumType(_) => {
+            not_ported(ck, "sema.Checker.create_enum")?
+            return Ok(CONST_ERROR)
+        },
+        _ => {},
+    }
+    if type_like_syntax(ck, init) {
+        // TEMP(8h): `is_type_like` / `eval_type_inner` are 8i's (on its
+        // SigState); a name or path may be a type or a value.
+        not_ported(ck, "sema.Checker.is_type_like")?
+        return Ok(CONST_ERROR)
+    }
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, c.owner, 0)
+    let r = const_value_in(ck, &mut bc, d, c.qual_name)
+    bc.deinit()
+    r
+}
+
+// What could be a type expression (`is_type_like`'s syntactic cases): a
+// name, a path, a pointer / array / slice / optional / error-union / fn
+// type, a builtin call.
+fn type_like_syntax(ck: &Checker, e: ast.NodeId) bool {
+    match ck.ast.get(e) {
+        Some(n) => match n.kind {
+            Kind.Name(_) => true,
+            Kind.Field(_) => true,
+            Kind.PtrType(_) => true,
+            Kind.ArrayType(_) => true,
+            Kind.SliceType(_) => true,
+            Kind.OptionalType(_) => true,
+            Kind.ErrorUnionType(_) => true,
+            Kind.FnTypeExpr(_) => true,
+            Kind.DynType(_) => true,
+            Kind.Call(_) => true,
+            Kind.BuiltinCall(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn const_value_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: ast.ConstDecl,
+    name: Text,
+) Abort!ConstValue {
+    let sc = expr.new_scope(bc, ids.NONE)?
+    bc.v().scope = sc
+    bc.v().ct_floor = sc
+    const_value(ck, bc, d, name)
+}
+
+// port-partial: sema.BodyChecker.const_value (8h: eval_type / expr_to / operand_value are 8i's / 8j's)
+/// The value of a const initializer: one top-level comptime evaluation
+/// (D-143).
+pub fn const_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: ast.ConstDecl,
+    name: Text,
+) Abort!ConstValue {
+    let saved = expr.enter_ct_region(bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let value = d.value ?? return Ok(CONST_ERROR)
+    if d.ty.is_some() {
+        expr.leave_ct_region(bc, saved)
+        not_ported(ck, "sema.Checker.eval_type")?
+        return Ok(CONST_ERROR)
+    }
+    // TEMP(8h): `operand_value(decl.value, None)` (8j).
+    let h = expr.check_expr(ck, bc, value, ids.NONE)?
+    expr.leave_ct_region(bc, saved)
+    let vspan = expr.node_span(ck, value)
+    say(ck, "evaluating the constant `")?
+    say_text(ck, name)?
+    say(ck, "`")?
+    let label = take(ck)?
+    let res = helpers.finish_comptime(ck, h, first, errors_before, vspan, label)?
+    Ok(helpers.result_const(ck, res))
+}

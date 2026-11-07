@@ -9,18 +9,30 @@ import ast
 import ast.Ast
 import ast.Kind
 import ct.eval.Host
+import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Text
+import hir
+import hir.HProgram
 import hir.Hir
+import ids
 import ids.ModId
+import ids.SymId
+import resolve
 import resolve.Resolve
+import sema.consts
+import sema.core
 import sema.items
 import sema.state
 import sema.state.Checker
+import sema.state.oom
 import sema.stub.not_ported
 import sema.visibility
+import std.collections.List
 import std.mem
 import std.mem.Allocator
+import types
 import types.Types
 
 // port-partial: sema.Checker.run_phases (phases 0-1 only; phases 2.. stubbed until 8i..8u)
@@ -42,8 +54,29 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
         m = m +% 1
     }
     if ck.v.sema_stop_items { return Ok({}) }
-    // 2. constants: creates struct types, folds integer constants (8i)
-    not_ported(ck, "sema.Checker.eval_const")?
+    // 2. constants: creates struct types, folds integer constants
+    m = 0
+    while m < n {
+        eval_module_consts(ck, m)?
+        m = m +% 1
+    }
+    // associated constants of the nominal types, in creation order
+    var i: usize = 0
+    while i < ck.nominals.len() {
+        let nt = *(ck.nominals.get(i) ?? return Err(Abort.Internal))
+        var j: usize = 0
+        while j < ck.struct_assoc_order.len() {
+            let ae = *(ck.struct_assoc_order.get(j) ?? return Err(Abort.Internal))
+            if ae.owner == nt and is_const(ck, ae.sym) {
+                let sp = name_span(ck, ae.sym)
+                _ = consts.eval_const(ck, ae.sym, sp)?
+            }
+            j = j +% 1
+        }
+        i = i +% 1
+    }
+    // module-level `comptime { .. }` items (8s: eval_comptime_item)
+    not_ported(ck, "sema.Checker.check_recursive_structs")?
     // 2b. module-level `comptime { .. }` items (8s: eval_comptime_item);
     // check_recursive_structs, check_struct_sizes (8i)
     // 3. signatures: collect_module_fns, collect_tests, declare_fn,
@@ -54,7 +87,144 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
     // resolve_all_error_sets, check_recursive_results, check_test_sets,
     // check_test_params, build_test_runner, build_env_start
     // 6. check_unread_groups (8r); 7. emit_untaken_errors (8l)
-    // then the HProgram lists, note_soft_shadows, resolve_pending_send(True)
+    // then the HProgram lists (build_hprogram), note_soft_shadows,
+    // resolve_pending_send(True)
+    Ok({})
+}
+
+fn push_hfn(ck: &Checker, s: SymId, out: &mut List(u32)) Abort!void {
+    let x = ck.res.sym(s) ?? return Ok({})
+    let hfn = match x.kind {
+        resolve.SymKind.Fn(f) => f.hfn,
+        _ => return Ok({}),
+    }
+    if hfn == ids.NONE { return Ok({}) }
+    let fs = state.fn_sema(ck, s)
+    // run-time intrinsics have no function of their own (phase 5b)
+    if fs.intrinsic.len != 0 { return Ok({}) }
+    if fs.comptime_only or fs.is_template or fs.precheck or fs.body_deferred { return Ok({}) }
+    oom(out.push(hfn))
+}
+
+// port-partial: sema.Checker.run_phases (8h: the HProgram tail; comptime_fns, prechecks, tools' lists stay empty until their slices fill them)
+/// The `HProgram` of the checked program (the end of `run_phases`).
+pub fn build_hprogram(ck: &mut Checker) Abort!HProgram {
+    var fns = List(u32).init(ck.alloc)
+    errdefer fns.deinit()
+    for s in ck.fn_order.as_slice() { push_hfn(ck, s, &mut fns)? }
+    for s in ck.instance_order.as_slice() { push_hfn(ck, s, &mut fns)? }
+    for s in ck.lazy_fns.as_slice() { push_hfn(ck, s, &mut fns)? }
+    for f in ck.closure_fns.as_slice() {
+        let pre = match ck.hir.func(f) {
+            Some(fx) => fx.precheck,
+            None => true,
+        }
+        if not pre { oom(fns.push(f))? }
+    }
+    for f in ck.ldyn_fns.as_slice() { oom(fns.push(f))? }
+    if ck.v.test_main != ids.NONE { oom(fns.push(ck.v.test_main))? }
+    if ck.v.env_start != ids.NONE { oom(fns.push(ck.v.env_start))? }
+    let functions = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for s in ck.extern_order.as_slice() {
+        match ck.res.sym(s) {
+            Some(x) => match x.kind {
+                resolve.SymKind.ExternFn(e) => if e.hext != ids.NONE { oom(fns.push(e.hext))? },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    let externs = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for t in ck.structs.as_slice() {
+        if not types.contains_param(&ck.ts, t)? and not core.contains_comptime_only(&ck.ts, t)? {
+            oom(fns.push(t))?
+        }
+    }
+    let structs = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for t in ck.enums.as_slice() {
+        if not types.contains_param(&ck.ts, t)? and not core.contains_comptime_only(&ck.ts, t)? {
+            oom(fns.push(t))?
+        }
+    }
+    let enums = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for f in ck.vtable_list.as_slice() { oom(fns.push(f))? }
+    let vtables = ck.hir().run(fns.as_slice())?
+    fns.deinit()
+    var libs = List(Text).init(ck.alloc)
+    for t in ck.link_libs.as_slice() {
+        match libs.push(t) {
+            Ok(_) => {},
+            Err(_) => {
+                libs.deinit()
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    let lr = ck.hir().text_run(libs.as_slice())
+    libs.deinit()
+    let link_libs = lr?
+    let main = if ck.v.main != ids.NONE { Some(ck.v.main) } else { None }
+    let test_main = if ck.v.test_main != ids.NONE { Some(ck.v.test_main) } else { None }
+    Ok(HProgram {
+        functions: functions,
+        externs: externs,
+        structs: structs,
+        main: main,
+        link_libs: link_libs,
+        enums: enums,
+        lowerable: ck.v.lowerable,
+        prechecks: hir.NO_IDS,
+        constructed: hir.NO_IDS,
+        embedded_files: hir.NO_IDS,
+        comptime_fns: hir.NO_IDS,
+        const_unsafe_blocks: hir.NO_IDS,
+        vtables: vtables,
+        pub_const_fns: hir.NO_IDS,
+        tests: hir.NO_IDS,
+        test_main: test_main,
+        link_uses: hir.NO_IDS,
+        send_overrides: hir.NO_IDS,
+        exports: hir.NO_IDS,
+    })
+}
+
+fn is_const(ck: &Checker, s: SymId) bool {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Const(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn name_span(ck: &Checker, s: SymId) diagnostics.Span {
+    match ck.res.sym(s) {
+        Some(x) => x.name_span,
+        None => state.NO_SPAN,
+    }
+}
+
+// Phase 2 for module `m`: its constants in declaration order.
+fn eval_module_consts(ck: &mut Checker, m: ModId) Abort!void {
+    var order = List(SymId).init(ck.alloc)
+    let r = consts_in_order(ck, m, &mut order)
+    order.deinit()
+    r
+}
+
+fn consts_in_order(ck: &mut Checker, m: ModId, order: &mut List(SymId)) Abort!void {
+    ck.res.order_of(m, order)?
+    for s in order.as_slice() {
+        if is_const(ck, s) {
+            let sp = name_span(ck, s)
+            _ = consts.eval_const(ck, s, sp)?
+        }
+    }
     Ok({})
 }
 
@@ -117,9 +287,11 @@ pub fn check(alloc: Allocator, ds: Diagnostics, ts: Types, a: Ast, res: Resolve,
 pub const Program = linear struct {
     pub ts: Types,
     pub hir: Hir,
+    /// The checked program (None until every phase ran without errors).
+    pub hprog: ?HProgram,
 
     pub fn init(alloc: Allocator) Abort!Program {
-        Ok(Program { ts: Types.init(alloc)?, hir: Hir.init(alloc) })
+        Ok(Program { ts: Types.init(alloc)?, hir: Hir.init(alloc), hprog: None })
     }
 
     /// The HIR and the types, both writable (lowering, 8m).
@@ -129,7 +301,7 @@ pub const Program = linear struct {
     pub fn types_mut(self: &mut Self) &mut Types { &mut self.ts }
 
     pub fn deinit(self: Self) void {
-        let Program { ts, hir } = self
+        let Program { ts, hir, hprog: _ } = self
         ts.deinit()
         hir.deinit()
     }
@@ -154,7 +326,14 @@ pub fn check_program(
     let my_a = mem.replace(Ast, a, Ast.init(alloc))
     let my_res = mem.replace(Resolve, res, Resolve.init(alloc))
     var ck = Checker.init(alloc, my_ds, ts, my_a, my_res, entry)
-    let r = run(&mut ck)
+    var r = run(&mut ck)
+    match r {
+        Ok(_) => match build_hprogram(&mut ck) {
+            Ok(p) => { out.hprog = Some(p) },
+            Err(e) => { r = Err(e) },
+        },
+        Err(_) => {},
+    }
     let (d2, ts2, a2, res2, hir2) = ck.finish()
     mem.replace(Diagnostics, ds, d2).deinit()
     mem.replace(Ast, a, a2).deinit()
