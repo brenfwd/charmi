@@ -1793,3 +1793,272 @@ test "ctx_id reads #N" {
         is_definition_ctx("m.f") and not is_definition_ctx("#3") and not is_definition_ctx(""),
     )?
 }
+
+// port-partial: macros.lit_token (8r in progress)
+/// A token `MTok` of `kind` with `text` (a pool text) at `sp`.
+pub fn lit_token(
+    tk: &mut TokenArena,
+    c: &mut Code,
+    kind: Kind,
+    sym: u8,
+    text: Text,
+    value: lexer.Value,
+    sp: Span,
+    ctx: Text,
+    suffix: Text,
+) Abort!u32 {
+    var t = lexer.token(kind, sym, text, sp, value, false)
+    t.suffix = suffix
+    let id = tk.add(t)?
+    new_tok(c, id, ctx)
+}
+
+// port-partial: macros.negated (8r in progress)
+/// `( - x )`: a negative literal as one atomic operand.
+pub fn negated(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    inner: u32,
+    sp: Span,
+    ctx: Text,
+) Abort!u32 {
+    let minus_text = ds.text("-")?
+    let minus = lit_token(
+        tk,
+        c,
+        Kind.Punct,
+        lexer.punct_sym("-"),
+        minus_text,
+        lexer.Value.None,
+        sp,
+        ctx,
+        EMPTY,
+    )?
+    let o = ds.text("(")?
+    let cl = ds.text(")")?
+    let open_tok = tk.add(
+        lexer.token(Kind.Punct, lexer.punct_sym("("), o, sp, lexer.Value.None, false),
+    )?
+    let close_tok = tk.add(
+        lexer.token(Kind.Punct, lexer.punct_sym(")"), cl, sp, lexer.Value.None, false),
+    )?
+    let l = c.new_list()?
+    c.list_push(l, tok_tree(minus))?
+    c.list_push(l, tok_tree(inner))?
+    let v = c.add_val(mtokens(l, 0, 2, false, NO_SPAN))?
+    new_group(c, 1, v, open_tok, close_tok, sp, sp, false, EMPTY)
+}
+
+// port-partial: macros.lit_int (8r in progress)
+/// The literal of `v` (decimal digits `mag` of |v|, `neg` its sign).
+pub fn lit_int(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    mag: []u8,
+    neg: bool,
+    suffix: []u8,
+    sp: Span,
+    ctx: Text,
+) Abort!Tree {
+    let m = ds.mark()
+    ds.push(mag)?
+    let digits = ds.since(m)
+    let m2 = ds.mark()
+    ds.push(mag)?
+    ds.push(suffix)?
+    let text = ds.since(m2)
+    let suf = if suffix.len > 0 { ds.text(suffix)? } else { EMPTY }
+    let tok = lit_token(tk, c, Kind.Int, 0, text, lexer.Value.Int(digits), sp, ctx, suf)?
+    if neg { return Ok(group_tree(negated(ds, tk, c, tok, sp, ctx)?)) }
+    Ok(tok_tree(tok))
+}
+
+// port-partial: macros.lit_float (8r in progress)
+/// The literal of `v` at `bits`; None for a NaN or an infinity.
+pub fn lit_float(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    v: f64,
+    bits: u32,
+    suffix: []u8,
+    sp: Span,
+    ctx: Text,
+) Abort!?Tree {
+    if v != v or v == v * 2.0 and v != 0.0 { return Ok(None) }
+    let neg = (fbits.f64_bits(v) >> 63) == 1
+    let mag = if neg { 0.0 - v } else { v }
+    var b = List(u8).init(ds.alloc())
+    let r = float_text(mag, bits, &mut b)
+    let r2 = match r { Ok(_) => put(&mut b, suffix), Err(e) => Err(e) }
+    let t = match r2 { Ok(_) => ds.text(b.as_slice()), Err(e) => Err(e) }
+    b.deinit()
+    let text = t?
+    let suf = if suffix.len > 0 { ds.text(suffix)? } else { EMPTY }
+    let tok = lit_token(tk, c, Kind.Float, 0, text, lexer.Value.Float(mag), sp, ctx, suf)?
+    if neg { return Ok(Some(group_tree(negated(ds, tk, c, tok, sp, ctx)?))) }
+    Ok(Some(tok_tree(tok)))
+}
+
+// port-partial: macros.lit_bool (8r in progress)
+pub fn lit_bool(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    v: bool,
+    sp: Span,
+    ctx: Text,
+) Abort!u32 {
+    let w: []u8 = if v { "true" } else { "false" }
+    let text = ds.text(w)?
+    lit_token(tk, c, Kind.Kw, lexer.kw_sym(w), text, lexer.Value.None, sp, ctx, EMPTY)
+}
+
+// port-partial: macros.lit_str (8r in progress)
+/// A string literal of `data`; None if it is not UTF-8.
+pub fn lit_str(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    data: []u8,
+    sp: Span,
+    ctx: Text,
+) Abort!?u32 {
+    var b = List(u8).init(ds.alloc())
+    let r = lit_str_text(data, &mut b)
+    let t: Abort!?Text = match r {
+        Ok(true) => match ds.text(b.as_slice()) { Ok(x) => Ok(Some(x)), Err(e) => Err(e) },
+        Ok(false) => Ok(None),
+        Err(e) => Err(e),
+    }
+    b.deinit()
+    let text = t? ?? return Ok(None)
+    let bytes = ds.text(data)?
+    Ok(Some(lit_token(tk, c, Kind.Str, 0, text, lexer.Value.Bytes(bytes), sp, ctx, EMPTY)?))
+}
+
+fn lit_str_text(data: []u8, b: &mut List(u8)) Abort!bool {
+    put(b, "\"")?
+    if not escape_str(data, b)? { return Ok(false) }
+    put(b, "\"")?
+    Ok(true)
+}
+
+// port-partial: macros.QuotaState (8r in progress)
+/// The eval quota all nested expansions of one top-level expansion share
+/// (D-186).
+pub const QuotaState = struct {
+    pub quota: u64,
+    pub branches: u64,
+}
+
+// port-partial: macros.QuotaState.__init__ (8r in progress)
+pub fn quota_state(quota: u64) QuotaState { QuotaState { quota: quota, branches: 0 } }
+
+// port-partial: macros.Expansion (8r in progress)
+/// One expansion of a macro call (or a gensym context, `gensym`), whose
+/// id is the hygiene context of what its quotes made (D-185).  Ids index
+/// `Expansions.all`; `parent` / `root` NONE / self; `quota` an index of
+/// `Expansions.quotas` (NONE none); `def_owner` a type id (NONE none);
+/// `def_module` a module id.
+pub const Expansion = struct {
+    pub id: u32,
+    pub gensym: bool,
+    pub macro: Text,
+    pub has_def_span: bool,
+    pub def_span: Span,
+    pub def_module: u32,
+    pub call: Span,
+    pub parent: u32,
+    pub caller_ctx: Text,
+    pub name: Text,
+    pub depth: u32,
+    pub root: u32,
+    pub stopped: bool,
+    pub quota: u32,
+    pub def_owner: u32,
+}
+
+/// The expansions and quotas of a compile.
+pub const Expansions = linear struct {
+    pub all: List(Expansion),
+    pub quotas: List(QuotaState),
+
+    pub fn init(alloc: Allocator) Expansions {
+        Expansions { all: List(Expansion).init(alloc), quotas: List(QuotaState).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Expansions { all, quotas } = self
+        all.deinit()
+        quotas.deinit()
+    }
+
+    pub fn get(self: &Self, id: u32) ?&Expansion { self.all.get(id as usize) }
+
+    pub fn get_mut(self: &mut Self, id: u32) ?&mut Expansion { self.all.get_mut(id as usize) }
+
+    /// A new quota; its index.
+    pub fn add_quota(self: &mut Self, q: QuotaState) Abort!u32 {
+        let id = u32.try_from(self.quotas.len()) ?? return Err(Abort.Internal)
+        match self.quotas.push(q) { Ok(_) => Ok(id), Err(_) => Err(Abort.Internal) }
+    }
+
+    // port-partial: macros.Expansion.__init__ (8r in progress)
+    /// A new expansion with id `id` (charmi0's ids start at 1: the caller
+    /// passes it; the arena index is its position).  Its index.
+    pub fn add(
+        self: &mut Self,
+        id: u32,
+        gensym: bool,
+        macro: Text,
+        has_def_span: bool,
+        def_span: Span,
+        def_module: u32,
+        call: Span,
+        parent: u32,
+        caller_ctx: Text,
+        name: Text,
+    ) Abort!u32 {
+        let me = u32.try_from(self.all.len()) ?? return Err(Abort.Internal)
+        var depth: u32 = 1
+        var root = me
+        var quota = NONE
+        if parent != NONE {
+            let p = *(self.get(parent) ?? return Err(Abort.Internal))
+            depth = p.depth +% 1
+            root = p.root
+            quota = (self.get(p.root) ?? return Err(Abort.Internal)).quota
+        }
+        let e = Expansion {
+            id: id,
+            gensym: gensym,
+            macro: macro,
+            has_def_span: has_def_span,
+            def_span: def_span,
+            def_module: def_module,
+            call: call,
+            parent: parent,
+            caller_ctx: caller_ctx,
+            name: name,
+            depth: depth,
+            root: root,
+            stopped: false,
+            quota: quota,
+            def_owner: NONE,
+        }
+        match self.all.push(e) { Ok(_) => Ok(me), Err(_) => Err(Abort.Internal) }
+    }
+}
+
+// port-partial: macros.Expansion.__repr__ (8r in progress)
+/// `<expansion #ID of MACRO>`.
+pub fn expansion_repr(ds: &Diagnostics, e: &Expansion, out: &mut List(u8)) Abort!void {
+    put(out, "<expansion #")?
+    put_u64(out, e.id as u64)?
+    put(out, " of ")?
+    put(out, ds.get_text(e.macro))?
+    put(out, ">")
+}
