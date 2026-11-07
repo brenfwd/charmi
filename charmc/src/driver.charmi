@@ -9,10 +9,14 @@ import ast
 import ast.Ast
 import ast.NodeId
 import astprint
+import backend
 import borrow_fn
 import callgraph
+import cheaders
 import cir
 import cir.Cir
+import codegen
+import ct.value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -32,19 +36,23 @@ import ranges_fn
 import resolve
 import resolve.Resolve
 import sema.run
+import stack
 import std.collections.List
 import std.fs
 import std.fs.File
 import std.heap
 import std.io.IoError
+import std.llvm.target
 import std.mem
 import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.str.String
 import std.str.utf8
 import std.testing
 import sys
+import targets
 
 // from: project.MANIFEST_NAME
 /// The package manifest's file name.
@@ -477,6 +485,12 @@ pub const Options = struct {
     pub test_scope: TestScope,
     /// `--emit-deps PATH`.
     pub emit_deps_path: ?[]u8,
+    /// `--cpu NAME`.
+    pub cpu: ?[]u8,
+    /// Hidden (8v, D-982): `--emit-llvm-raw=PATH`, generate()'s text.
+    pub emit_llvm_raw_path: ?[]u8,
+    /// Hidden: 1 `--stop-after=irbuild`, 2 `verify`, 0 none.
+    pub stop_after: u8,
 }
 
 /// `driver.test_roots`' `how`: "file", "package" or "std".
@@ -503,6 +517,9 @@ pub fn default_options() Options {
         tests: false,
         test_scope: TestScope.File,
         emit_deps_path: None,
+        cpu: None,
+        emit_llvm_raw_path: None,
+        stop_after: 0,
     }
 }
 
@@ -723,6 +740,10 @@ pub const Result = linear struct {
     /// The main thread's stack and why (`choose_main_stack`).
     pub main_stack: u64,
     pub main_stack_how: Text,
+    /// The verified, unoptimized module text (`--emit-llvm`).
+    pub ir_out: List(u8),
+    /// The frame sizes LLVM reported (8w's `stack` stage).
+    pub frames: stack.Frames,
 
     pub fn init(alloc: mem.Allocator) Result {
         Result {
@@ -741,6 +762,8 @@ pub const Result = linear struct {
             dump: List(u8).init(alloc),
             main_stack: DEFAULT_MAIN_STACK,
             main_stack_how: diagnostics.EMPTY,
+            ir_out: List(u8).init(alloc),
+            frames: stack.frames_init(alloc),
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -762,8 +785,12 @@ pub const Result = linear struct {
             cir,
             dump,
             callgraph: cg,
+            ir_out,
+            frames,
             ..
         } = self
+        ir_out.deinit()
+        stack.frames_free(frames)
         cg.deinit()
         match sp2 { Some(p) => p.deinit(), None => {} }
         cir.deinit()
@@ -825,6 +852,7 @@ pub fn compile_file_stages(
     var checkers_failed = false
     for name in &PIPELINE {
         if opts.check_only and mem.eql(u8, name, "codegen") { break }
+        if opts.stop_after == 1 and mem.eql(u8, name, "stack") { break }
         if mem.eql(u8, name, "link") and opts.output.is_none() { break }
         if checkers_failed and not is_checker(name) {
             res.ok = false
@@ -973,11 +1001,7 @@ pub fn do_stage(
         return Ok(true)
     }
     if mem.eql(u8, name, "codegen") {
-        // TEMP(8x): codegen.generate (8v) fills res.ir; until 8w's emit
-        // through std.llvm lands, the object comes from `clang -c` on it.
-        not_ported(ds, "codegen.generate")?
-        if res.ir.len() == 0 { return Ok(false) }
-        return emit_via_clang(env, res, ds)
+        return stage_codegen(env, opts, res, ds)
     }
     if mem.eql(u8, name, "stack") {
         // TEMP(8x): callgraph.check_main_stack (8w); choose_main_stack here.
@@ -1009,60 +1033,251 @@ pub fn do_stage(
     Ok(false)
 }
 
-// TEMP(8x): writes res.ir to a temporary `.ll`, runs `$CC -c -x ir` on it
-// and reads the object into res.object (8w replaces this with std.llvm).
-fn emit_via_clang(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
-    var tmp = List(u8).init(ds.alloc())
-    errdefer tmp.deinit()
-    if not make_temp_dir(env, "charmc-", &mut tmp) {
-        tmp.deinit()
-        return Err(Abort.Internal)
+// A D002 `PREFIX TEXT` with no span; false.
+fn d002(ds: &mut Diagnostics, prefix: []u8, text: []u8) Abort!bool {
+    let m = ds.mark()
+    ds.push(prefix)?
+    ds.push(text)?
+    let msg = ds.since(m)
+    let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    Ok(false)
+}
+
+// The LLVM triple (`--target`, else the host's) and its data layout.
+fn target_layout(
+    alloc: mem.Allocator,
+    given: []u8,
+    triple: &mut List(u8),
+    layout: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    backend.init_llvm(false)
+    if given.len > 0 {
+        targets.llvm_triple(given, triple)?
+    } else {
+        backend.host_triple(alloc, triple)?
     }
-    var ll = List(u8).init(ds.alloc())
-    errdefer ll.deinit()
-    var obj = List(u8).init(ds.alloc())
-    errdefer obj.deinit()
-    var ok = add(&mut ll, tmp.as_slice(), "/main.ll")? and add(&mut obj, tmp.as_slice(), "/main.o")?
-    if ok { ok = write_object(env, res.ir.as_slice(), ll.as_slice(), ds)? }
-    if ok {
-        var words = List(u8).init(ds.alloc())
-        errdefer words.deinit()
-        var cc = List([]u8).init(heap.page())
-        errdefer cc.deinit()
-        linker_command(env, &mut cc)?
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    let tm = match target.TargetMachine.create(
+        alloc,
+        triple.as_slice(),
+        "",
+        "",
+        target.OptLevel.O0,
+        &mut msg,
+    ) {
+        Ok(t) => t,
+        Err(_) => {
+            oom(err.extend_from_slice("unknown target triple `"))?
+            oom(err.extend_from_slice(triple.as_slice()))?
+            oom(err.extend_from_slice("`: "))?
+            oom(err.extend_from_slice(msg.as_bytes()))?
+            msg.deinit()
+            return Ok(false)
+        },
+    }
+    msg.deinit()
+    let dl = match tm.data_layout() {
+        Ok(d) => d,
+        Err(_) => {
+            tm.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = layout.extend_from_slice(dl.as_bytes())
+    dl.deinit()
+    tm.deinit()
+    oom(r)?
+    Ok(true)
+}
+
+// port-partial: driver.c_fact_for (8x: eager, no D013 yet; static builds use no libc dir)
+// The C facts codegen's options carry (D-457, D-458): from the link's C
+// compiler's headers; the unresolved values when a probe fails.
+// TEMP(8x): charmi0 asks lazily and reports D013 for a fact the program uses.
+fn c_facts(env: &Env, c: &mut Cir, triple: []u8, cg: &mut codegen.Options) Abort!void {
+    var words = List([]u8).init(heap.page())
+    errdefer words.deinit()
+    linker_command(env, &mut words)?
+    var cc = List(u8).init(heap.page())
+    errdefer cc.deinit()
+    for w in words.as_slice() { oom(cheaders.add_word(&mut cc, w))? }
+    words.deinit()
+    var name = List(u8).init(heap.page())
+    errdefer name.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    let cmd = cc.as_slice()
+    if oom_b(cheaders.errno_function(env, triple, cmd, "", "", &mut name, &mut why))? {
+        cg.errno_name = c.add_text(name.as_slice())?
+    } else {
+        cg.errno_name = c.add_text("charmi.errno.unresolved")?
+    }
+    name.clear()
+    why.clear()
+    if oom_b(cheaders.spawn_chdir_function(env, triple, cmd, "", "", &mut name, &mut why))? {
+        cg.spawn_chdir = c.add_text(name.as_slice())?
+    } else {
+        cg.spawn_chdir = c.add_text("charmi.spawn_chdir.unresolved")?
+    }
+    var vals = List(u64).init(heap.page())
+    errdefer vals.deinit()
+    why.clear()
+    if oom_b(cheaders.c_layout(env, triple, cmd, "", "", &mut vals, &mut why))? {
         var k: usize = 0
-        while k < cc.len() {
-            let w = *(cc.get(k) ?? break)
-            word(&mut words, w)?
+        while k < 6 {
+            let v = *(vals.get(k) ?? break)
+            cg.c_layout[k] = v.truncate(i64)
             k += 1
         }
-        cc.deinit()
-        word(&mut words, "-c")?
-        word(&mut words, "-x")?
-        word(&mut words, "ir")?
-        word(&mut words, ll.as_slice())?
-        word(&mut words, "-o")?
-        word(&mut words, obj.as_slice())?
-        var cmd = List([]u8).init(ds.alloc())
-        errdefer cmd.deinit()
-        ok = link_run(env, words.as_slice(), &mut cmd, ds)?
-        cmd.deinit()
-        words.deinit()
     }
-    if ok {
-        res.object.clear()
-        ok = match env.fs().read_into(obj.as_slice(), &mut res.object) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+    vals.clear()
+    why.clear()
+    if oom_b(cheaders.malloc_facts(env, triple, cmd, "", "", &mut vals, &mut why))? {
+        cg.free_sized = match vals.get(1) { Some(v) => *v != 0, None => false }
     }
-    _ = env.fs().remove_file(ll.as_slice())
-    _ = env.fs().remove_file(obj.as_slice())
-    _ = env.fs().remove_dir(tmp.as_slice())
-    obj.deinit()
-    ll.deinit()
-    tmp.deinit()
-    Ok(ok)
+    vals.deinit()
+    why.deinit()
+    name.deinit()
+    cc.deinit()
+    Ok({})
+}
+
+fn oom_b(r: mem.AllocError!bool) Abort!bool {
+    match r { Ok(b) => Ok(b), Err(_) => Err(Abort.Internal) }
+}
+
+// port-partial: driver.do_stage (the codegen arm: 8v's generate, 8w's emit)
+// `generate` into res.ir (`--emit-llvm-raw`, `--stop-after=irbuild`), then
+// the object, the module text and the frame sizes.
+fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
+    choose_main_stack(res, opts, ds)?
+    let alloc = ds.alloc()
+    let tg = opts.target ?? ""
+    let cpu = opts.cpu ?? ""
+    var err = List(u8).init(alloc)
+    errdefer err.deinit()
+    let ti = match targets.resolve_target(ds.pool_mut(), tg, cpu, "", &mut err)? {
+        Some(t) => t,
+        None => {
+            let r = d002(ds, "unsupported target: ", err.as_slice())
+            err.deinit()
+            return r
+        },
+    }
+    var triple = List(u8).init(alloc)
+    errdefer triple.deinit()
+    var layout = List(u8).init(alloc)
+    errdefer layout.deinit()
+    if not target_layout(alloc, tg, &mut triple, &mut layout, &mut err)? {
+        let r = d002(ds, "LLVM failure: ", err.as_slice())
+        err.deinit()
+        triple.deinit()
+        layout.deinit()
+        return r
+    }
+    err.deinit()
+    let level: u8 = opts.opt_level
+    var cg = codegen.Options {
+        target: ti,
+        size_opt: level == 4 or level == 5,
+        debug: opts.debug,
+        main_stack: res.main_stack.truncate(i64),
+        errno_name: diagnostics.EMPTY,
+        spawn_chdir: diagnostics.EMPTY,
+        free_sized: false,
+        c_layout: [0i64] ** 6,
+    }
+    c_facts(env, &mut res.cir, triple.as_slice(), &mut cg)?
+    // TEMP(8x): sema keeps no comptime Values for codegen yet (static images).
+    var vs = value.Values.init(alloc)
+    var missing = List(u8).init(alloc)
+    errdefer missing.deinit()
+    res.ir.clear()
+    let r = match &mut res.sema {
+        Some(sp) => codegen.generate(
+            &mut res.cir,
+            sp.types_mut(),
+            &mut vs,
+            p,
+            cg,
+            triple.as_slice(),
+            layout.as_slice(),
+            &mut res.ir,
+            &mut missing,
+        ),
+        None => Err(Abort.Internal),
+    }
+    vs.deinit()
+    triple.deinit()
+    layout.deinit()
+    match r {
+        Ok(_) => {},
+        Err(Abort.Internal) => if missing.len() > 0 {
+            not_ported(ds, missing.as_slice())?
+            missing.deinit()
+            return Ok(false)
+        } else {
+            missing.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(e) => {
+            missing.deinit()
+            return Err(e)
+        },
+    }
+    missing.deinit()
+    match opts.emit_llvm_raw_path {
+        Some(rp) => match env.fs().write_file(rp, res.ir.as_slice()) {
+            Ok(_) => {},
+            Err(e) => {
+                let m = ds.mark()
+                ds.push("cannot write `")?
+                ds.push(rp)?
+                ds.push("`: ")?
+                push_io_error(ds, e)?
+                let msg = ds.since(m)
+                let _ = ds.error("D001", msg, None, diagnostics.EMPTY)?
+                return Ok(false)
+            },
+        },
+        None => {},
+    }
+    if opts.stop_after == 1 { return Ok(true) }
+    let lv: []u8 = match level { 0 => "0", 1 => "1", 2 => "2", 3 => "3", _ => "s" }
+    let inp = backend.EmitIn {
+        triple: tg,
+        cpu: ds.get_text(ti.llvm_cpu),
+        features: ds.get_text(ti.llvm_features),
+        level: backend.opt_level(lv) ?? target.OptLevel.O0,
+        debug: opts.debug,
+        want_ir: opts.emit_llvm_path.is_some(),
+        ir_only: false,
+        no_passes: false,
+    }
+    var out = backend.emit_out(alloc)
+    let er = backend.emit_object(alloc, res.ir.as_slice(), inp, &mut out)
+    let ok = match er {
+        Ok(b) => b,
+        Err(e) => {
+            backend.emit_out_free(out)
+            return Err(e)
+        },
+    }
+    if not ok {
+        let r = d002(ds, "LLVM failure: ", out.err_text.as_slice())
+        backend.emit_out_free(out)
+        return r
+    }
+    let backend.EmitOut { object, ir, frames, leftover, err_text } = out
+    mem.replace(List(u8), &mut res.object, object).deinit()
+    mem.replace(List(u8), &mut res.ir_out, ir).deinit()
+    stack.frames_free(mem.replace(stack.Frames, &mut res.frames, frames))
+    leftover.deinit()
+    err_text.deinit()
+    Ok(true)
 }
 
 fn add(l: &mut List(u8), a: []u8, b: []u8) Abort!bool {
@@ -1073,7 +1288,7 @@ fn add(l: &mut List(u8), a: []u8, b: []u8) Abort!bool {
 // `--emit-llvm PATH` and `--emit-obj PATH` once code was generated.
 fn stage_object(env: &Env, opts: &Options, res: &Result, ds: &mut Diagnostics) Abort!bool {
     match opts.emit_llvm_path {
-        Some(p) => if not write_object(env, res.ir.as_slice(), p, ds)? { return Ok(false) },
+        Some(p) => if not write_object(env, res.ir_out.as_slice(), p, ds)? { return Ok(false) },
         None => {},
     }
     match opts.emit_obj_path {
