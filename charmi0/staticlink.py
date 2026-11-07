@@ -594,6 +594,95 @@ def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: lis
     return out
 
 
+# -- `--c-malloc=charmi` (phase 7g, decisions D-510, D-511) ---------------------
+
+# What std.heap.cexport defines: every function of LLVM-libc's malloc family.
+C_MALLOC_FAMILY = ("malloc", "free", "calloc", "realloc", "reallocarray", "aligned_alloc", "posix_memalign",
+                   "memalign", "valloc", "pvalloc", "malloc_usable_size", "free_sized", "free_aligned_sized",
+                   "mallopt", "mallinfo", "mallinfo2", "malloc_info", "malloc_iterate", "malloc_disable",
+                   "malloc_enable", "malloc_disable_memory_tagging", "malloc_set_track_allocation_stacks",
+                   "malloc_set_zero_contents", "malloc_set_pattern_fill_contents",
+                   "malloc_set_add_large_allocation_slack")
+# The member of LLVM-libc's libc.a that holds Scudo's malloc family (all weak).
+MALLOC_MEMBER = "wrappers_c.cpp.o"
+
+_family_cache: dict[tuple[str, float, int], set[str]] = {}
+
+
+def weak_definitions(data: bytes) -> set[str]:
+    """The weak symbols an ELF64 little-endian object defines (empty for
+    anything else)."""
+    out: set[str] = set()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return out
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    if shentsize < 64 or shoff == 0 or shoff + shnum * shentsize > len(data):
+        return out
+    for i in range(shnum):
+        base = shoff + i * shentsize
+        if struct.unpack_from("<I", data, base + 4)[0] != SHT_SYMTAB:
+            continue
+        off = struct.unpack_from("<Q", data, base + 0x18)[0]
+        size = struct.unpack_from("<Q", data, base + 0x20)[0]
+        link = struct.unpack_from("<I", data, base + 0x28)[0]
+        entsize = struct.unpack_from("<Q", data, base + 0x38)[0]
+        if link >= shnum or entsize < 24 or off + size > len(data):
+            return out
+        sbase = shoff + link * shentsize
+        stroff = struct.unpack_from("<Q", data, sbase + 0x18)[0]
+        strsize = struct.unpack_from("<Q", data, sbase + 0x20)[0]
+        if stroff + strsize > len(data):
+            return out
+        for k in range(1, size // entsize):
+            e = off + k * entsize
+            st_name = struct.unpack_from("<I", data, e)[0]
+            shndx = struct.unpack_from("<H", data, e + 6)[0]
+            if data[e + 4] >> 4 != STB_WEAK or shndx == 0 or st_name == 0 or st_name >= strsize:
+                continue
+            end = data.find(b"\x00", stroff + st_name, stroff + strsize)
+            if end >= 0:
+                out.add(data[stroff + st_name:end].decode("utf-8", errors="replace"))
+        break
+    return out
+
+
+def libc_malloc_family(libc_dir: str) -> set[str]:
+    """The weak C functions ``libc.a``'s ``MALLOC_MEMBER`` (Scudo's malloc
+    family) defines (its C++ template instances, `_Z...`, are left out:
+    nothing outside Scudo names them), cached by path, mtime and size; empty
+    when the member is absent (a libc without Scudo)."""
+    path = os.path.join(libc_dir, "lib", "libc.a")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return set()
+    key = (path, st.st_mtime, st.st_size)
+    got = _family_cache.get(key)
+    if got is None:
+        got = set()
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            data = b""
+        for name, body in ar_members(data):
+            if name == MALLOC_MEMBER:
+                got |= {n for n in weak_definitions(body) if not n.startswith("_Z")}
+        _family_cache[key] = got
+    return got
+
+
+def c_malloc_missing(object_code: bytes, libc_dir: str) -> list[str]:
+    """The malloc-family functions LLVM-libc's Scudo member defines that
+    the program's object does not (sorted): with `--c-malloc=charmi` any of
+    them would make the linker extract Scudo beside Charmi's allocator, and
+    a block from one would be freed by the other (D-511)."""
+    defined, _ = elf_symbols(object_code)
+    return sorted(n for n in libc_malloc_family(libc_dir) if n not in defined)
+
+
 # Symbols the linker itself defines.
 LINKER_SYMBOLS = frozenset((
     "_GLOBAL_OFFSET_TABLE_", "__ehdr_start", "__bss_start", "_edata", "_end", "etext", "_etext", "edata", "end",

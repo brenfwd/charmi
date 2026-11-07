@@ -99,7 +99,8 @@ class Manifest:
     * ``main_stack``: ``[package] main-stack`` in bytes, the main thread's
       stack bound (None: not given; ``--main-stack`` wins; D-131);
     * ``leak_check``: ``[build] leak_check`` (None: not given;
-      ``--leak-check`` wins; phase 5f, D-255);
+      ``--leak-check`` wins; phase 5f, D-255; "all", phase 7g, D-512);
+    * ``c_malloc``: ``[build] c-malloc`` (None: not given; phase 7g, D-507);
     * ``link_args``: ``[build] link_args``, linker flags (phase 6a, D-337);
     * ``static`` / ``llvm_libc`` / ``openssl``: ``[build] static``, ``llvm-libc`` and
       ``openssl`` (phase 7d, D-447; phase 7e, D-459);
@@ -117,7 +118,10 @@ class Manifest:
         self.roots: list[str] = list(DEFAULT_ROOTS)
         self.path_entries: list[str] = []
         self.main_stack: int | None = None
-        self.leak_check: bool | None = None
+        self.leak_check: bool | str | None = None  # True, False or "all" (phase 7g, D-512)
+        # ``[build] c-malloc = "scudo"|"charmi"`` (phase 7g, D-507): None is
+        # not given (`--c-malloc` wins; default "scudo").
+        self.c_malloc: str | None = None
         # ``[build] static = true|false`` and ``llvm-libc = "DIR"`` (phase 7d,
         # D-447): a static build against LLVM-libc; the directory is made
         # absolute (relative to this file's directory).
@@ -416,7 +420,8 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
     """``[build]`` (phase 5f, D-255): ``leak_check = true|false``;
     ``link_args = ["-L/opt/lib", ...]`` (phase 6a, D-337); ``static =
     true|false``, ``llvm-libc = "DIR"`` (phase 7d, D-447) and ``openssl =
-    "DIR"`` (phase 7e, D-459)."""
+    "DIR"`` (phase 7e, D-459); ``c-malloc = "scudo"|"charmi"`` and
+    ``leak_check = "all"`` (phase 7g, D-507, D-512)."""
     for key in table:
         value = table[key]
         if key == "link_args":
@@ -442,12 +447,20 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
             for v in value:
                 m.link_args.append(v)
         elif key == "leak_check":
-            if not isinstance(value, bool):
-                diags.error("D004", f"`build.leak_check` in `{m.path}` must be `true` or `false`",
-                            key_span(m.source, "build", key), label="not a boolean",
-                            help="write `leak_check = true` (decisions D-255)")
+            if not isinstance(value, bool) and value != "all":
+                diags.error("D004", f"`build.leak_check` in `{m.path}` must be `true`, `false` or `\"all\"`",
+                            key_span(m.source, "build", key), label="not a boolean or \"all\"",
+                            help="write `leak_check = true`, or `leak_check = \"all\"` to check the C allocator "
+                                 "of `c-malloc = \"charmi\"` too (decisions D-255, D-512)")
                 continue
             m.leak_check = value
+        elif key == "c-malloc":
+            if value != "scudo" and value != "charmi":
+                diags.error("D004", f"`build.c-malloc` in `{m.path}` must be `\"scudo\"` or `\"charmi\"`",
+                            key_span(m.source, "build", key), label="not \"scudo\" or \"charmi\"",
+                            help='write `c-malloc = "scudo"` or `c-malloc = "charmi"` (decisions D-507)')
+                continue
+            m.c_malloc = value
         elif key == "static":
             if not isinstance(value, bool):
                 diags.error("D004", f"`build.static` in `{m.path}` must be `true` or `false`",

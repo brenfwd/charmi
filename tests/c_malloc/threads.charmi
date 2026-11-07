@@ -1,0 +1,185 @@
+// The C allocator from many threads at once (phase 7g, decisions D-510):
+// 8 std.thread threads and one thread C started (`pthread_create`) each run
+// ITERS rounds of mixed-size `malloc` / `realloc` / `free` through the C
+// names, every block filled with a pattern of its own thread and checked
+// before it is resized or freed (a wrong byte means two threads got
+// overlapping memory: a data race in the allocator).  Prints the bad-byte
+// count and the C allocator's live blocks left (`env.c_alloc_stats`, 0 with
+// Scudo, which keeps no count).  An argument sets ITERS (default 200), for the
+// timing comparison of the decision.
+import std.collections.List
+import std.io
+import std.str.fmt
+import std.str
+import std.thread
+
+extern "c" {
+    @stack_hint(512)
+    fn malloc(n: usize) ?*mut u8
+    @stack_hint(512)
+    fn realloc(p: ?*mut u8, n: usize) ?*mut u8
+    @stack_hint(512)
+    fn free(p: ?*mut u8) void
+    @stack_hint(8192)
+    fn pthread_create(t: *mut u64, attr: ?*u8, f: extern "c" fn(?*mut u8) ?*mut u8, arg: ?*mut u8) i32
+    @stack_hint(8192)
+    fn pthread_join(t: u64, ret: ?*mut u8) i32
+}
+
+const SLOTS: usize = 16
+
+fn next(s: u64) u64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn size_of_draw(r: u64) usize {
+    let k = r % 100
+    if k < 70 { return ((r >> 8) % 256 + 1) as usize }
+    if k < 95 { return ((r >> 8) % 4096 + 1) as usize }
+    ((r >> 8) % 200000 + 1) as usize
+}
+
+fn fill(p: *mut u8, n: usize, v: u8) void {
+    var i: usize = 0
+    while i < n {
+        unsafe { p.add(i).write(v) }
+        i = i +% 16
+    }
+    if n > 0 { unsafe { p.add(n - 1).write(v) } }
+}
+
+fn bad_bytes(p: *mut u8, n: usize, v: u8, last: bool) u64 {
+    var bad: u64 = 0
+    var i: usize = 0
+    while i < n {
+        if unsafe { p.add(i).read() } != v { bad = bad +% 1 }
+        i = i +% 16
+    }
+    if last and n > 0 and unsafe { p.add(n - 1).read() } != v { bad = bad +% 1 }
+    bad
+}
+
+// ITERS rounds for the thread `id`; the number of wrong bytes seen.
+fn work(id: u64, iters: u64) u64 {
+    var ptrs: [16]?*mut u8 = [None] ** 16
+    var sizes: [16]usize = [0usize] ** 16
+    let v = id.truncate(u8) +% 1
+    var s: u64 = 0x9e3779b97f4a7c15 ^ (id +% 1)
+    var bad: u64 = 0
+    var i: u64 = 0
+    while i < iters {
+        s = next(s)
+        let k = (s % 16) as usize
+        let r = next(s ^ 0x5555)
+        match ptrs[k] {
+            None => {
+                let n = size_of_draw(r)
+                match unsafe { malloc(n) } {
+                    Some(p) => {
+                        fill(p, n, v)
+                        ptrs[k] = Some(p)
+                        sizes[k] = n
+                    },
+                    None => { bad = bad +% 1 },
+                }
+            },
+            Some(p) => {
+                bad = bad +% bad_bytes(p, sizes[k], v, true)
+                if r % 2 == 0 {
+                    unsafe { free(Some(p)) }
+                    ptrs[k] = None
+                } else {
+                    let n = size_of_draw(next(r))
+                    match unsafe { realloc(Some(p), n) } {
+                        Some(q) => {
+                            var keep = sizes[k]
+                            if n < keep { keep = n }
+                            bad = bad +% bad_bytes(q, keep, v, keep == sizes[k])
+                            fill(q, n, v)
+                            ptrs[k] = Some(q)
+                            sizes[k] = n
+                        },
+                        None => { bad = bad +% 1 },
+                    }
+                }
+            },
+        }
+        i += 1
+    }
+    var j: usize = 0
+    while j < SLOTS {
+        match ptrs[j] {
+            Some(p) => {
+                bad = bad +% bad_bytes(p, sizes[j], v, true)
+                unsafe { free(Some(p)) }
+            },
+            None => {},
+        }
+        j += 1
+    }
+    bad
+}
+
+// The C-started thread: `arg` points to [iters, result].
+extern "c" fn c_thread(arg: ?*mut u8) ?*mut u8 {
+    match arg {
+        Some(a) => {
+            let w = unsafe { @bit_cast(*mut u64, a) }
+            let iters = unsafe { w.read() }
+            let bad = work(99, iters)
+            unsafe { w.add(1).write(bad) }
+        },
+        None => {},
+    }
+    None
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let alloc = env.allocator()
+    var iters: u64 = 200
+    match env.args().get(1) {
+        Some(a) => match str.parse_uint(a, 10) { Some(n) => { iters = n }, None => {} },
+        None => {},
+    }
+    let before = env.c_alloc_stats().live_allocations
+    var cargs: [2]u64 = [iters, 0]
+    let cs: []mut u64 = &mut cargs
+    let cp = cs.ptr
+    var tid: [1]u64 = [0u64]
+    let ts: []mut u64 = &mut tid
+    let tp = ts.ptr
+    let started = unsafe { pthread_create(tp, None, c_thread, Some(@bit_cast(*mut u8, cp))) } == 0
+    var bad: u64 = 0
+    var hs = List(thread.JoinHandle(u64)).init(alloc)
+    var id: u64 = 0
+    while id < 8 {
+        let me = id
+        match thread.spawn(alloc, 256 * 1024, fn |me, iters| () u64 { work(me, iters) }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => { bad = bad +% back.join() },
+            },
+            Err((_, f)) => { bad = bad +% f() },
+        }
+        id += 1
+    }
+    let he = for h in hs.drain() { bad = bad +% h.join() }
+    he.free_empty()
+    if started {
+        unsafe { pthread_join(tp.read(), None) }
+        bad = bad +% unsafe { cp.add(1).read() }
+    } else {
+        bad = bad +% 1000000
+    }
+    let live = env.c_alloc_stats().live_allocations -% before
+    fmt("bad {} live {}\n", bad, live).write_to(w)?
+    env.finish()
+    Ok({})
+}

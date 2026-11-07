@@ -35,6 +35,12 @@ class StdTestPolicyTests(unittest.TestCase):
             if rel == "llvm.charmi" or rel.startswith("llvm" + os.sep):
                 self.assertEqual(count, 0, rel)
                 continue
+            # std.heap.cexport only exports std.heap.cmalloc's functions under the
+            # C names; its tests are cmalloc's and tests/unit/test_c_malloc.py
+            # (phase 7g, D-510), since a test executable would export `malloc`.
+            if rel == os.path.join("heap", "cexport.charmi"):
+                self.assertEqual(count, 0, rel)
+                continue
             if count == 0:
                 missing.append(rel)
         self.assertEqual(missing, [], "std modules without `test` blocks (decisions D-217): " + ", ".join(missing))

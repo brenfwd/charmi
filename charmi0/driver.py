@@ -134,7 +134,13 @@ class Options:
         self.test_files: list[str] = list(test_files or [])
         # `--leak-check` (phase 5f, D-255): None takes `[build] leak_check`
         # of charmi.toml (off without it).
-        self.leak_check: bool | None = None
+        # Phase 7g (D-512): "all" (`--leak-check=all`) also checks the C
+        # allocator of `--c-malloc=charmi`.
+        self.leak_check: bool | str | None = None
+        # `--c-malloc=scudo|charmi` (phase 7g, decisions D-507, D-508): the
+        # allocator of C code in a static build; None takes `[build]
+        # c-malloc`, else "scudo".  ``settle_static`` settles it.
+        self.c_malloc: str | None = None
         # Phase 6a (D-337, D-338): `--link-arg FLAG`s (after `[build]
         # link_args` of charmi.toml), and `--emit-obj PATH`: write the
         # object there instead of linking.
@@ -413,6 +419,38 @@ def manifest_for(path: str, opts: Options) -> object:
 
 
 def settle_static(path: str, opts: Options, diags: Diagnostics) -> bool:
+    """``settle_target`` (static or not), then `--c-malloc` (phase 7g):
+    ``opts.c_malloc`` becomes "scudo" or "charmi" (the flag, else ``[build]
+    c-malloc``, else "scudo"); "charmi" in a dynamic build is D014, and so is
+    `--leak-check=all` without it (decisions D-508, D-512)."""
+    if not settle_target(path, opts, diags):
+        return False
+    manifest = None
+    if getattr(opts, "c_malloc", None) is None or opts.leak_check is None:
+        manifest = manifest_for(path, opts)
+    if opts.c_malloc is None and manifest is not None:
+        opts.c_malloc = getattr(manifest, "c_malloc", None)
+    if opts.c_malloc is None:
+        opts.c_malloc = "scudo"
+    if opts.c_malloc == "charmi" and not opts.static:
+        diags.error("D014", "the Charmi allocator for C code (`--c-malloc=charmi`) needs a static build", None,
+                    notes=["a dynamic executable's C code uses the platform's own `malloc` (glibc, libSystem): "
+                           "it serves the dynamic loader and every shared library too, and is not replaced"],
+                    help="build with `--static`, or drop `--c-malloc=charmi` (decisions D-508)")
+        return False
+    leak = opts.leak_check
+    if leak is None and manifest is not None:
+        leak = getattr(manifest, "leak_check", None)
+    if leak == "all" and opts.c_malloc != "charmi":
+        diags.error("D014", "`--leak-check=all` needs `--c-malloc=charmi`", None,
+                    notes=["it also checks the blocks of the allocator `--c-malloc=charmi` gives C code; "
+                           "C's own `malloc` (Scudo, glibc) keeps no count"],
+                    help="build with `--static --c-malloc=charmi`, or use `--leak-check` (decisions D-512)")
+        return False
+    return True
+
+
+def settle_target(path: str, opts: Options, diags: Diagnostics) -> bool:
     """Phase 7d (decisions D-447): decides whether this is a static build
     (``--static`` / ``--no-static``, else ``[build] static`` of charmi.toml,
     else whether ``--target`` names the ``-llvm`` environment) and makes
@@ -638,6 +676,25 @@ def check_static_symbols(res: Result, opts: Options, libc: str, libs: list[str],
     return False
 
 
+def check_c_malloc_family(res: Result, libc: str, diags: Diagnostics) -> bool:
+    """`--c-malloc=charmi` (phase 7g, D-511): the program's object defines
+    every malloc-family function of LLVM-libc's Scudo member, else D002
+    naming the missing ones -- never a link that mixes the two
+    allocators."""
+    from . import staticlink
+    assert res.object_code is not None
+    missing = staticlink.c_malloc_missing(res.object_code, libc)
+    if len(missing) == 0:
+        return True
+    diags.error("D002", "`--c-malloc=charmi` does not define " + ", ".join("`" + n + "`" for n in missing)
+                + " of LLVM-libc's malloc family", None,
+                notes=["`" + os.path.join(libc, "lib", "libc.a") + "`'s `" + staticlink.MALLOC_MEMBER + "` (Scudo) "
+                       "defines it: the link would mix Scudo's blocks with Charmi's (decisions D-511)"],
+                help="this LLVM-libc is newer than std.heap.cexport: add the function there, or build with "
+                     "`--c-malloc=scudo`")
+    return False
+
+
 def libcrypto_names(arch: str, libc: str) -> set[str]:
     """What the OpenSSL entry for ``libc`` defines (empty when there is
     none): the D012 of a libcrypto function the program does not
@@ -681,6 +738,8 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         implicit: list[list[str]] = []
         if opts.test_runner:
             implicit.append(["std", "testing"])  # runs the tests (phase 5a, D-215)
+        if uses_c_malloc(opts):
+            implicit.append(["std", "heap", "cexport"])  # `--c-malloc=charmi` (phase 7g, D-510)
         res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main,
                                     extra=opts.test_files, implicit=implicit)
         check_std_target(res.scope, opts.target_triple, diags)
@@ -776,6 +835,8 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
                 return
             if not check_static_symbols(res, opts, libc, libs, largs, diags, ossl):
                 return
+            if uses_c_malloc(opts) and not check_c_malloc_family(res, libc, diags):
+                return
         if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc, ossl,
                 opts.pie is not False):
             res.exe_path = opts.output
@@ -840,9 +901,22 @@ def write_object(object_code: bytes | None, path: str | None, diags: Diagnostics
         diags.error("D002", f"cannot write the object file `{path}`: {exc.strerror}", None)
 
 
-def choose_leak_check(res: Result, opts: Options) -> bool:
+def uses_c_malloc(opts: Options) -> bool:
+    """A static build with `--c-malloc=charmi` (phase 7g, D-510): the
+    program defines C's malloc family (std.heap.cexport)."""
+    if getattr(opts, "c_malloc", None) != "charmi":
+        return False
+    from . import targets
+    try:
+        return opts.target().static
+    except targets.TargetError:
+        return False
+
+
+def choose_leak_check(res: Result, opts: Options) -> bool | str:
     """`--leak-check` (phase 5f, D-255): the flag, else ``[build]
-    leak_check`` of the program's charmi.toml, else off."""
+    leak_check`` of the program's charmi.toml, else off; "all" (phase 7g,
+    D-512) checks the C allocator too."""
     if opts.leak_check is not None:
         return opts.leak_check
     manifest = None
@@ -1738,6 +1812,10 @@ def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], trip
         if pie and ("-fPIE" in proc.stdout or "-fPIC" in proc.stdout or "PIE object" in proc.stdout):
             help_text = ("this input is not position-independent; rebuild it with `-fPIE` or build with "
                          "`--no-pie` (decisions D-504)")
+        dup = duplicate_malloc(proc.stdout)
+        if dup != "" and dup in staticlink.file_symbols(obj_path)[0]:
+            help_text = ("`--c-malloc=charmi` already defines the malloc family (`" + dup + "`); drop the C "
+                         "definition or use `--c-malloc=scudo` (decisions D-511)")
         diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes, help=help_text)
         return False
     if pie:
@@ -1757,6 +1835,20 @@ def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], trip
             diags.error("D012", msg, None, notes=notes, help="build with `--no-pie`")
             return False
     return True
+
+
+def duplicate_malloc(linker_output: str) -> str:
+    """The malloc-family function a link reports defined twice ("" when
+    none): with `--c-malloc=charmi`, a C input defining it collides with
+    std.heap.cexport (phase 7g, D-511).  GNU ld says "multiple definition of
+    `malloc'", ld.lld "duplicate symbol: malloc"."""
+    from . import staticlink
+    for line in linker_output.splitlines():
+        for name in staticlink.C_MALLOC_FAMILY:
+            if ("multiple definition of `" + name + "'" in line or "multiple definition of '" + name + "'" in line
+                    or line.rstrip().endswith("duplicate symbol: " + name)):
+                return name
+    return ""
 
 
 def cross_link_hint(triple: str | None) -> str:

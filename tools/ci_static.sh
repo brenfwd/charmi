@@ -15,8 +15,11 @@
 # tests/unit/test_static_pie.py's RealPieTests (ASLR, RELRO, RELA and RELR links,
 # the refused inputs), tests/unit/test_openssl.py's RealOpensslTests (every std.crypto
 # program, the exit/thread/fiber programs, the undefined-symbol audit, the
-# static-PIE link), the header probes against the install, the AArch64 std tests
-# under qemu, `charmi0 test std --static` natively (the crypto modules included)
+# static-PIE link), tests/unit/test_c_malloc.py's RealCMallocTests (`--c-malloc=charmi`, phase 7g,
+# D-513: the malloc contract, threads, `--leak-check=all`, some of the programs above and the
+# std.crypto programs with Charmi's allocator for C, both architectures), the header probes
+# against the install, the AArch64 std tests under qemu, `charmi0 test std --static` natively
+# (the crypto modules included; again with `--c-malloc=charmi`)
 # and examples/minecraft's server and bots built `--static`.  Without the caches
 # it prints why it skipped and passes -- unless CHARMI_CI=1 (CI mode), where it
 # builds them (or fails: a missing tarball or perl is a failing stage), and
@@ -83,10 +86,13 @@ CHARMI_STATIC= timeout 3000 uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
     tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_openssl.RealOpensslTests \
+    tests.unit.test_c_malloc.RealCMallocTests \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1
 echo "static: charmi0 test std --static (x86-64, native)"
 timeout 3000 uv run charmi0 test std --static || status=1
+echo "static: charmi0 test std --static --c-malloc=charmi (x86-64, native; std.heap.cmalloc serves C)"
+timeout 3000 uv run charmi0 test std --static --c-malloc=charmi || status=1
 echo "static: examples/minecraft --static (server and bots; tests/minecraft)"
 CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py' || status=1
 CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p test_load.py || status=1

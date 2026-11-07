@@ -192,10 +192,15 @@ def std_target(stdlib: str, tests_only: bool = False) -> Target:
     """Every std module, `std.crypto` included, also in a static build
     (phase 7e, D-459: against the OpenSSL entry); ``tests_only`` (`charmi0
     test std`) leaves out std.llvm (``without_std_llvm``), which `audit std`
-    still lists."""
+    still lists, and std.heap.cexport (phase 7g)."""
     files = project.module_files_under(stdlib)
     if tests_only:
         files = without_std_llvm(stdlib, files)
+        # std.heap.cexport defines C's malloc family: only a `--static
+        # --c-malloc=charmi` run has it, which the driver loads (phase 7g,
+        # D-510).
+        cexport = os.path.join(stdlib, "heap", "cexport.charmi")
+        files = [f for f in files if f != cexport]
     t = Target(stdlib, "std")
     t.files = files
     t.entry_main = False
@@ -346,6 +351,7 @@ def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str 
     )
     opts.link_args = list(args.link_args)  # `--link-arg` (phase 6a, D-337)
     opts.static = args.static  # `--static` (phase 7d, D-447)
+    opts.c_malloc = getattr(args, "c_malloc", None)  # `--c-malloc` (phase 7g, D-507)
     opts.llvm_libc = args.llvm_libc
     opts.openssl = args.openssl
     opts.package_cache = args.package_cache  # `--package-cache` (phase 7a, D-424)

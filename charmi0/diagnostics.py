@@ -346,6 +346,9 @@ ERROR_CODES: dict[str, str] = {
     # The facts of the target's C headers (decisions D-457, D-458): the
     # headers could not be read, or say something std cannot use.
     "D013": "a fact of the target's C headers (`errno`, the `addchdir` file action, `struct stat`) cannot be determined",
+    # `--c-malloc=charmi` (phase 7g, decisions D-508, D-512) in a dynamic
+    # build, and `--leak-check=all` without it.
+    "D014": "the Charmi allocator for C code (`--c-malloc=charmi`) is not available",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

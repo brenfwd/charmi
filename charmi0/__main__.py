@@ -103,7 +103,7 @@ usage: python -m charmi0 <command> FILE [options]
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
-             [--leak-check] [--static|--no-static] [--pie|--no-pie] [--llvm-libc DIR] [--openssl DIR] [--error-format=human|short] [--dump-cir]
+             [--leak-check[=all]] [--static|--no-static] [--pie|--no-pie] [--c-malloc=scudo|charmi] [--llvm-libc DIR] [--openssl DIR] [--error-format=human|short] [--dump-cir]
              [--stdlib DIR] [-I DIR]... [--package-cache DIR] [--no-cache]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
@@ -116,7 +116,9 @@ commands:
       main-stack, else 8M); --leak-check (also `[build] leak_check = true`
       in charmi.toml) makes a `main(env: Env)` program check, once `main`
       returned `Ok`, that the process allocator has no live allocation
-      (else `error: N allocations (B bytes) still live at exit`, status 1)
+      (else `error: N allocations (B bytes) still live at exit`, status 1);
+      --leak-check=all (also `[build] leak_check = "all"`) also checks the C
+      allocator of --c-malloc=charmi (`error: N C allocations ...`)
   run [FILE...] [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
@@ -168,6 +170,14 @@ commands:
   a non-PIE static executable at a fixed address.  A dynamic Linux build is
   PIE either way unless --no-pie; macOS executables are always PIE (--no-pie
   is a usage error there)
+  --c-malloc=scudo|charmi (build, run, test; also --c-malloc V and `[build]
+  c-malloc = "charmi"` in charmi.toml; the flag wins; default scudo): the
+  allocator behind C's malloc/free/... in a static build -- LLVM-libc's own
+  internals and every C library linked (libcrypto, @link, --link-arg).
+  scudo: LLVM-libc's Scudo; charmi: Charmi's allocator (std.heap.cmalloc),
+  counted by `env.c_alloc_stats()`.  Charmi code's own allocations are the
+  same either way.  charmi needs --static (error D014); in a dynamic build
+  scudo means the platform's malloc
   --link-arg FLAG (build, run, test; repeatable; also --link-arg=FLAG):
   passed to the C compiler that links, after the program's objects and
   before the @link libraries (after charmi.toml's [build] link_args)
@@ -275,7 +285,10 @@ class CliArgs:
         self.program_args: list[str] = []
         self.main_stack: int | None = None  # --main-stack SIZE (decisions D-131)
         # --leak-check (phase 5f, D-255): None takes `[build] leak_check`.
-        self.leak_check: bool | None = None
+        # `--leak-check=all` (phase 7g, D-512) is "all".
+        self.leak_check: bool | str | None = None
+        # --c-malloc=scudo|charmi (phase 7g, D-507): None takes `[build] c-malloc`.
+        self.c_malloc: str | None = None
         # --static / --no-static (phase 7d, D-447): None takes `[build] static`;
         # --llvm-libc DIR: the LLVM-libc install of a static build.
         self.static: bool | None = None
@@ -462,6 +475,20 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.main_stack = parse_main_stack(text)
         elif a == "--leak-check":
             args.leak_check = True
+        elif a.startswith("--leak-check="):
+            v = a[len("--leak-check="):]
+            if v != "all":
+                raise UsageError(f"invalid `--leak-check={v}` (expected `--leak-check` or `--leak-check=all`)")
+            args.leak_check = "all"
+        elif a == "--c-malloc" or a.startswith("--c-malloc="):
+            if a == "--c-malloc":
+                v = take_value(argv, i, a)
+                i += 1
+            else:
+                v = a[len("--c-malloc="):]
+            if v != "scudo" and v != "charmi":
+                raise UsageError(f"invalid `--c-malloc` value `{v}` (expected `scudo` or `charmi`)")
+            args.c_malloc = v
         elif a == "--static":
             args.static = True
         elif a == "--no-static":
@@ -712,6 +739,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.target_info = args.target_info
     opts.leak_check = args.leak_check
     opts.static = args.static
+    opts.c_malloc = args.c_malloc
     opts.pie = args.pie
     opts.llvm_libc = args.llvm_libc
     opts.openssl = args.openssl
@@ -791,6 +819,7 @@ def front_options(args: CliArgs) -> driver.Options:
     opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.static = args.static
+    opts.c_malloc = args.c_malloc
     opts.pie = args.pie
     opts.llvm_libc = args.llvm_libc
     opts.openssl = args.openssl

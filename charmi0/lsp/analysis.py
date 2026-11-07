@@ -227,6 +227,17 @@ def static_build(a: "Analysis", search: object) -> bool:
     return manifest is not None and manifest.static is True
 
 
+def c_malloc_charmi(search: object) -> bool:
+    """The package's `[build] c-malloc = "charmi"` (phase 7g, D-507): a
+    static build's document is checked with std.heap.cexport loaded, as
+    `charmi0 build` does."""
+    from .. import project
+    if not isinstance(search, project.SearchPath):
+        return False
+    manifest = search.manifest
+    return manifest is not None and getattr(manifest, "c_malloc", None) == "charmi"
+
+
 def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
     _inject_fault(stage)
     if stage == "parse":
@@ -236,8 +247,12 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         from .. import resolve
         search, in_workspace = analysis_search_path(a.path, diags)
         a.entry_main = False if in_workspace else is_entry_module(a.path)
-        a.scope = resolve.resolve(a.module, diags, search=search, entry_main=a.entry_main, overlay=a.overlay)
         a.static = static_build(a, search)
+        implicit: list[list[str]] = []
+        if a.static and c_malloc_charmi(search):
+            implicit.append(["std", "heap", "cexport"])  # `c-malloc = "charmi"` (phase 7g, D-510)
+        a.scope = resolve.resolve(a.module, diags, search=search, entry_main=a.entry_main, overlay=a.overlay,
+                                  implicit=implicit)
     elif stage == "sema":
         from .. import embed
         from .. import sema

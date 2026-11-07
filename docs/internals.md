@@ -3144,6 +3144,22 @@ its `malloc`, then the compiler-rt builtins against the libc's headers; zig's ll
 `--source DIR` builds a developer's tree incrementally into `<version>-<arch>-dev`); tools/ci_static.sh is ci.sh's `static` stage; tests/unit/test_static.py (fake libc directories made with clang,
 a `$CC` script that records its arguments) and the cache-gated RealLibcTests are the tests.
 
+### `--c-malloc=charmi` (phase 7g, D-507..D-513)
+
+`Options.c_malloc` / `Manifest.c_malloc` ("scudo" | "charmi", settled in `driver.settle_static` after
+`settle_target`; D014 for `charmi` without a static target and for `--leak-check=all` without `charmi`).
+`driver.uses_c_malloc` adds `std.heap.cexport` to the `resolve` stage's implicit modules (the language server's
+`lsp/analysis.c_malloc_charmi` likewise); `testrun.std_target(tests_only=True)` leaves the file out.  cexport's
+`@export`s are exempt from N002's extern and C-library checks (`sema.is_c_malloc_export`, `check_c_malloc_extern`:
+T026 for an `extern` of a family name with another C signature), and `ModuleGen.declare_extern` returns the export's
+C entry (`exports_by_symbol`) for such an extern.  std.heap.cmalloc's state is the intrinsic `heap.c_state`
+(`ModuleGen.c_state_global`, `C_STATE_SIZE` = 1024 bytes, `.charmi.c_state`, emitted on first use): a `GpaState`
+and, at byte 1016, the lock.  Scudo stays in the one LLVM-libc entry; the link is unchanged (the object precedes
+`libc.a`); `driver.check_c_malloc_family` runs `staticlink.c_malloc_missing` (the WEAK C names of `libc.a`'s
+`MALLOC_MEMBER`, `wrappers_c.cpp.o`, read by `libc_malloc_family` / `weak_definitions`) before the link, and
+`driver.duplicate_malloc` turns the linker's duplicate-definition message into the D002 help.  `--leak-check=all`
+makes sema's `build_env_start` call std.env's `start_ok_all` (`env_start_all`) instead of `start_ok(true)`.
+
 ### `charmi0 bindgen` (phase 6b, D-340, D-341)
 
 `charmi0/bindgen/` turns a C header into a Charmi module through libclang; it shares no stage with the compiler

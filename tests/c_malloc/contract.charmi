@@ -1,0 +1,156 @@
+// The malloc family's contract (phase 7g, decisions D-509): every function
+// called through its C name, in a static build with `--c-malloc=scudo`
+// (LLVM-libc's Scudo) and with `--c-malloc=charmi` (std.heap.cmalloc).
+// tests/unit/test_c_malloc.py runs it both ways on x86-64 and AArch64 (qemu);
+// the lines Scudo and Charmi's allocator answer differently are marked there.
+// Each block is filled and checked, then the C library's own users of
+// `malloc` (strdup, fopen, opendir, asprintf) run on top.
+
+extern "c" {
+    @stack_hint(512)
+    fn malloc(n: usize) ?*mut u8
+    @stack_hint(512)
+    fn free(p: ?*mut u8) void
+    @stack_hint(512)
+    fn calloc(n: usize, m: usize) ?*mut u8
+    @stack_hint(512)
+    fn realloc(p: ?*mut u8, n: usize) ?*mut u8
+    @stack_hint(512)
+    fn reallocarray(p: ?*mut u8, n: usize, m: usize) ?*mut u8
+    @stack_hint(512)
+    fn aligned_alloc(a: usize, n: usize) ?*mut u8
+    @stack_hint(512)
+    fn posix_memalign(out: *mut ?*mut u8, a: usize, n: usize) i32
+    @stack_hint(512)
+    fn memalign(a: usize, n: usize) ?*mut u8
+    @stack_hint(512)
+    fn valloc(n: usize) ?*mut u8
+    @stack_hint(512)
+    fn malloc_usable_size(p: ?*mut u8) usize
+    @stack_hint(512)
+    fn free_sized(p: ?*mut u8, n: usize) void
+    @stack_hint(512)
+    fn __llvm_libc_errno() *mut i32
+    @stack_hint(16384)
+    fn printf(fmt: *u8, ...) i32
+    @stack_hint(16384)
+    fn strdup(s: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn fopen(path: *u8, mode: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn fclose(f: *mut u8) i32
+    @stack_hint(16384)
+    fn opendir(path: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn closedir(d: *mut u8) i32
+    @stack_hint(16384)
+    fn asprintf(out: *mut ?*mut u8, fmt: *u8, ...) i32
+}
+
+fn errno() i32 { unsafe { __llvm_libc_errno().read() } }
+
+fn clear_errno() void { unsafe { __llvm_libc_errno().write(0) } }
+
+fn addr(p: ?*mut u8) usize {
+    match p { Some(q) => unsafe { @bit_cast(usize, q) }, None => 0 }
+}
+
+fn isnull(p: ?*mut u8) i32 { if addr(p) == 0 { 1 } else { 0 } }
+
+fn fill(p: ?*mut u8, n: usize, v: u8) void {
+    let q = match p { Some(q) => q, None => return }
+    var i: usize = 0
+    while i < n {
+        unsafe { q.add(i).write(v) }
+        i += 1
+    }
+}
+
+fn all(p: ?*mut u8, n: usize, v: u8) i32 {
+    let q = match p { Some(q) => q, None => return 0 }
+    var i: usize = 0
+    while i < n {
+        if unsafe { q.add(i).read() } != v { return 0 }
+        i += 1
+    }
+    1
+}
+
+pub fn main() void {
+    unsafe {
+        let a = malloc(0)
+        let b = malloc(0)
+        printf("malloc(0): null=%d distinct=%d\n".ptr, isnull(a) +% isnull(b), (addr(a) != addr(b)) as i32)
+        free(a)
+        free(b)
+        let c = malloc(100)
+        fill(c, 100, 0x5a)
+        printf("malloc(100): aligned16=%d usable>=100=%d kept=%d\n".ptr, (addr(c) % 16 == 0) as i32,
+               (malloc_usable_size(c) >= 100) as i32, all(c, 100, 0x5a))
+        printf("usable(NULL)=%zu\n".ptr, malloc_usable_size(None))
+        free(None)
+        let r = realloc(None, 40)
+        fill(r, 40, 3)
+        let r2 = realloc(r, 4000)
+        printf("realloc grow: kept=%d\n".ptr, all(r2, 40, 3))
+        clear_errno()
+        let r3 = realloc(r2, 18446744073709551615)
+        printf("realloc(p, SIZE_MAX): null=%d errno=%d old intact=%d\n".ptr, isnull(r3), errno(), all(r2, 40, 3))
+        let r4 = realloc(r2, 8)
+        printf("realloc shrink: kept=%d\n".ptr, all(r4, 8, 3))
+        printf("realloc(p, 0): null=%d\n".ptr, isnull(realloc(r4, 0)))
+        clear_errno()
+        printf("calloc overflow: null=%d errno=%d\n".ptr, isnull(calloc(4611686018427387904, 8)), errno())
+        fill(c, 100, 0x77)
+        free(c)
+        let z = calloc(25, 4)
+        printf("calloc(25, 4): zero=%d\n".ptr, all(z, 100, 0))
+        free(z)
+        clear_errno()
+        printf("malloc(SIZE_MAX): null=%d errno=%d\n".ptr, isnull(malloc(18446744073709551615)), errno())
+        clear_errno()
+        printf("malloc(64 TiB): null=%d errno=%d\n".ptr, isnull(malloc(70368744177664)), errno())
+        clear_errno()
+        printf("reallocarray overflow: null=%d errno=%d\n".ptr, isnull(reallocarray(None, 4611686018427387904, 8)),
+               errno())
+        clear_errno()
+        printf("aligned_alloc(3, 64): null=%d errno=%d\n".ptr, isnull(aligned_alloc(3, 64)), errno())
+        let al = aligned_alloc(64, 128)
+        printf("aligned_alloc(64, 128): aligned=%d\n".ptr, (addr(al) != 0 and addr(al) % 64 == 0) as i32)
+        free(al)
+        let odd = aligned_alloc(64, 100)
+        printf("aligned_alloc(64, 100): null=%d\n".ptr, isnull(odd))
+        free(odd)
+        var out: [1]?*mut u8 = [None]
+        let os: []mut ?*mut u8 = &mut out
+        let op = os.ptr
+        printf("posix_memalign(3): %d untouched=%d\n".ptr, posix_memalign(op, 3, 64), isnull(op.read()))
+        let pm = posix_memalign(op, 4096, 100)
+        printf("posix_memalign(4096, 100): %d aligned=%d\n".ptr, pm, (addr(op.read()) % 4096 == 0) as i32)
+        free(op.read())
+        let ma = memalign(256, 10)
+        let va = valloc(10)
+        printf("memalign/valloc: aligned=%d %d\n".ptr, (addr(ma) % 256 == 0) as i32, (addr(va) % 4096 == 0) as i32)
+        free(ma)
+        free_sized(va, 10)
+        let big = malloc(3000000)
+        fill(big, 3000000, 9)
+        printf("large: kept=%d\n".ptr, all(big, 3000000, 9))
+        free(big)
+        let s = strdup("hello".ptr)
+        printf("strdup: %s\n".ptr, s)
+        free(s)
+        var msg: [1]?*mut u8 = [None]
+        let ms: []mut ?*mut u8 = &mut msg
+        let mp = ms.ptr
+        let n = asprintf(mp, "%s-%d".ptr, "as".ptr, 42 as i32)
+        printf("asprintf: %d %s\n".ptr, n, mp.read())
+        free(mp.read())
+        let f = fopen("/proc/self/status".ptr, "r".ptr)
+        printf("fopen: %d\n".ptr, 1 -% isnull(f))
+        match f { Some(ff) => { fclose(ff) }, None => {} }
+        let d = opendir("/".ptr)
+        printf("opendir: %d\n".ptr, 1 -% isnull(d))
+        match d { Some(dd) => { closedir(dd) }, None => {} }
+    }
+}

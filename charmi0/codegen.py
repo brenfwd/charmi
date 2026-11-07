@@ -108,6 +108,9 @@ from .diagnostics import CodegenError, Span
 # process Gpa state (std/heap.charmi checks it fits, `ProcessState`), from
 # byte 1024 std.sys.park's buckets (D-458).
 PROCESS_STATE_SIZE = 16384
+# The size of ``heap.c_state``'s global (phase 7g, D-509): std.heap.cmalloc's
+# Gpa state and, at byte 1016, its lock.
+C_STATE_SIZE = 1024
 
 # The words of ``sys.c_layout`` (decisions D-458), in order: std/sys.charmi
 # reads them by index.
@@ -683,6 +686,13 @@ class ModuleGen:
         self.externs_by_name: dict[str, ir.Function] = {}
         # C name -> the first declaration with that name (D-030, D-089).
         self.extern_decls_by_name: dict[str, cir.ExternFn] = {}
+        # `@export("sym")` functions by symbol: an extern of the same name
+        # calls the export (only std.heap.cexport's may share one, phase 7g,
+        # D-510).
+        self.exports_by_symbol: dict[str, cir.Function] = {}
+        for f in prog.functions:
+            if f.is_export and f.c_symbol != "":
+                self.exports_by_symbol[f.c_symbol] = f
         self.strings: dict[bytes, ir.GlobalVariable] = {}
         # Static data computed at compile time (phase 4a, D-140): one global
         # per frozen `comptime.MemObject` (looked up by identity, named in
@@ -997,6 +1007,21 @@ class ModuleGen:
             gv.initializer = ir.Constant(arr, None)
         return gv
 
+    def c_state_global(self) -> ir.Value:
+        """The zero-initialized private global behind ``heap.c_state``
+        (phase 7g, D-509): ``C_STATE_SIZE`` bytes aligned to 16, the state of
+        std.heap.cmalloc, the allocator `--c-malloc=charmi` gives C code.
+        Emitted only when a function uses it, so other programs are
+        unchanged."""
+        gv = self.module.globals.get(".charmi.c_state")
+        if gv is None:
+            arr = ir.ArrayType(ir.IntType(8), C_STATE_SIZE)
+            gv = ir.GlobalVariable(self.module, arr, name=".charmi.c_state")
+            gv.linkage = "internal"
+            gv.align = 16
+            gv.initializer = ir.Constant(arr, None)
+        return gv
+
     def ret_type(self, ret: T.Type, is_main: bool) -> ir.Type:
         if is_novalue(ret):
             if is_main:
@@ -1012,6 +1037,16 @@ class ModuleGen:
             return existing
         sig = self.c_sig(ext.params, ext.ret, ext.variadic)
         fnty = sig.fnty
+        own = self.exports_by_symbol.get(ext.name)
+        if own is not None:
+            # The program defines the symbol (`--c-malloc=charmi`'s malloc
+            # family, D-510; sema checked the C signatures agree): the
+            # extern is a call of that definition.
+            w = self.c_entry(own)
+            if w.function_type != fnty:
+                raise CodegenInternalError(f"the extern `{ext.name}` does not match its `@export`")
+            self.externs[ext] = w
+            return w
         same = self.externs_by_name.get(ext.name)
         if same is not None:
             # Sema accepts several declarations of one C function only with
@@ -2846,7 +2881,8 @@ class FunctionGen:
         ``[]mut T`` and a ``[]T`` cannot overlap in safe code); "mem.set" is
         ``llvm.memset``; "crypto.secure_zero" a volatile ``llvm.memset`` of
         its slice to 0; "heap.process_state" stores the address of the
-        module's zero-initialized private state global."""
+        module's zero-initialized private state global ("heap.c_state" of
+        the C allocator's, phase 7g)."""
         name = rv.name
         if name == "mem.leak" or name == "mem.uninit":
             return
@@ -2868,6 +2904,9 @@ class FunctionGen:
             return
         if name == "heap.process_state":
             self.builder.store(self.m.process_state_global(), self.place_address(dest))
+            return
+        if name == "heap.c_state":
+            self.builder.store(self.m.c_state_global(), self.place_address(dest))
             return
         if name == "fiber.tls_slot":
             self.builder.store(self.m.fiber_slot(), self.place_address(dest))

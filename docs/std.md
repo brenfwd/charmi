@@ -26,6 +26,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator` |
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released) |
+| `env.c_alloc_stats()` | the same for the allocator `--c-malloc=charmi` gives C code (`malloc` from LLVM-libc and the C libraries of a static build); all zero in any other build |
 | `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
 | `env.finish()` | consumes the `Env`; no I/O |
 
@@ -591,3 +592,68 @@ limit is exact everywhere.  So files, pipes, sockets,
   `std.crypto.aes` or `rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
   entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
   D012 naming it (D-460).
+
+### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
+
+Charmi code never calls the C library's `malloc`: std's allocators map pages
+themselves (`heap.page()`, the process Gpa behind `env.allocator()`).  C code does:
+LLVM-libc's own internals (stdio's buffers, `opendir`, `strdup`, `getaddrinfo`,
+`posix_spawn` file actions, `atexit`, the scanf and asprintf families) and every C
+library linked in (`libcrypto` for `std.crypto`, `@link`, `--link-arg` objects,
+bindgen'd libraries).  `--c-malloc` chooses what serves them:
+
+* `scudo` (the default; also `[build] c-malloc = "scudo"`): LLVM-libc's Scudo, which
+  `libc.a` contains (its malloc family is one member, `wrappers_c.cpp.o`, all weak).  A
+  build with this value is byte-for-byte the build without the option.
+* `charmi`: std.heap.cexport, which the compiler adds to the program, defines the whole
+  family in the program's object -- `malloc free calloc realloc reallocarray
+  aligned_alloc posix_memalign memalign valloc pvalloc malloc_usable_size free_sized
+  free_aligned_sized`, and `mallopt` (0), `mallinfo` / `mallinfo2` (zero), `malloc_info` /
+  `malloc_iterate` (-1), `malloc_disable` / `malloc_enable` (hold / release the lock) and
+  Scudo's `malloc_set_*` (no-ops) -- so the linker never takes Scudo (a static hello is
+  75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std.heap's Gpa (16 B..2
+  KiB classes in 64 KiB slabs, larger or over-aligned blocks mapped alone, a 64-byte
+  header with a magic) over its own zero-initialised state, so C blocks are counted apart
+  (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  Static builds
+  only: a dynamic build keeps the platform's `malloc`, and `charmi` there is D014.
+
+What the functions do (as Scudo, except where marked):
+
+| Call | Result |
+| --- | --- |
+| `malloc(n)` | a 16-aligned block (64-aligned in fact); `malloc(0)` a distinct non-NULL block |
+| `malloc(SIZE_MAX)`, no memory | NULL, `errno = ENOMEM` (never a trap, abort or message) |
+| `calloc(n, m)` | `n * m` zero bytes; NULL / `ENOMEM` when the product overflows |
+| `realloc(NULL, n)` / `realloc(p, 0)` | `malloc(n)` / frees `p`, NULL |
+| `realloc(p, n)` | in place while the size class has room, else moves (copies the smaller size); NULL / `ENOMEM` leaves `p` intact |
+| `reallocarray(p, n, m)` | `realloc(p, n * m)`, `ENOMEM` on overflow |
+| `aligned_alloc(a, n)`, `memalign` | `a` a power of two, else NULL / `EINVAL`; **any size** (Scudo wants a multiple of `a`; glibc does not) |
+| `posix_memalign(&r, a, n)` | 0; `EINVAL` (not a power of two or of `sizeof(void *)`) or `ENOMEM` returned, `r` untouched, `errno` unchanged |
+| `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
+| `malloc_usable_size(p)` | the size asked (0 for NULL) |
+| `free(NULL)` | nothing |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
+
+**Threads.** Every call takes one lock (a futex word in the state; a waiter parks
+through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
+nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
+at thread exit -- are safe, and the first call from any thread at any time works (no
+set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
+Under contention the single lock is much slower than Scudo's per-thread caches (about
+50 times on the 8-thread mixed stress test; docs/backlog.md).  **Not
+async-signal-safe**: a signal handler that calls `malloc` while the interrupted code
+holds the lock deadlocks (true of `malloc` in every C library).  **fork**: no atfork
+handler; a child of a multi-threaded process that calls `malloc` before `exec` can
+deadlock (call `malloc_disable()` before and `malloc_enable()` after the `fork`, in
+both processes).
+
+**Leaks.** `--leak-check` checks the process Gpa only; `--leak-check=all` (`[build]
+leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)
+still live at exit` when C blocks are live once `main` returned.  C libraries keep
+process-lifetime state on purpose: OpenSSL's tables are live at that point (7,353
+blocks, 485 KB in examples/40_crypto), so `=all` is for programs whose C code frees
+everything.
+
+A C input that defines `malloc` itself collides with the export: the link fails (D002,
+help: drop the C definition or use `--c-malloc=scudo`).  With `scudo` such a definition
+wins over Scudo's weak one, as before.

@@ -625,7 +625,7 @@ def cache_main(argv: list[str]) -> int:
 OPTION_KEYED = (
     "opt_level", "debug", "target_triple", "check_only", "stdlib", "search_paths", "manifest", "entry_main",
     "main_stack", "tests", "test_runner", "test_scope", "test_files", "leak_check", "target_info",
-    "package_cache", "front_only", "static",
+    "package_cache", "front_only", "static", "c_malloc",
 )
 # ``llvm_libc`` (phase 7d) and ``openssl`` (phase 7e) name the directories the
 # link reads LLVM-libc and OpenSSL from: a hit repeats the link, so they are not
@@ -686,6 +686,7 @@ def front_parts(path: str, opts: object) -> list[str] | None:
     parts.append(repr(opts.target_triple))  # type: ignore[attr-defined]
     parts.append(repr(opts.leak_check))  # type: ignore[attr-defined]
     parts.append(repr(opts.static))  # type: ignore[attr-defined]
+    parts.append("c_malloc=" + repr(getattr(opts, "c_malloc", None)))  # phase 7g: std.heap.cexport or not
     parts.append(repr(opts.main_stack))  # type: ignore[attr-defined]
     parts.append(repr((opts.tests, opts.test_runner, opts.test_scope, opts.entry_main, opts.check_only,  # type: ignore[attr-defined]
                        opts.front_only)))  # type: ignore[attr-defined]
