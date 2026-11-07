@@ -4,6 +4,7 @@
 // callers switch to the real module).  Nothing here is a port.
 
 import ast
+import ct.freeze
 import ct.keys
 import ct.type_keys
 import ct.value
@@ -3788,8 +3789,33 @@ pub fn define_self_in(
     stub.not_ported(ck, "sema.define_self")
 }
 
-// TEMP(8t): 8k's `Checker.use_fn(sym, span)`.
-pub fn use_fn_ck(ck: &mut Checker, sym: u32, span: Span) Abort!void { Ok({}) }
+// 8k's `Checker.use_fn(sym, span)` without a body checker: a lazy member
+// of a constructed type is queued for checking (D-146).
+pub fn use_fn_ck(ck: &mut Checker, sym: u32, span: Span) Abort!void {
+    var fs = state.fn_sema(ck, sym)
+    if not fs.lazy or fs.lazy_queued or fs.is_template { return Ok({}) }
+    let owner = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.owner,
+            _ => ids.NONE,
+        },
+        None => ids.NONE,
+    }
+    if owner != ids.NONE {
+        match ck.ts.struct_of(owner) {
+            Some(st) => if st.precheck_only { return Ok({}) },
+            None => match ck.ts.enum_of(owner) {
+                Some(en) => if en.precheck_only { return Ok({}) },
+                None => {},
+            },
+        }
+    }
+    if ck.v.prechecking > 0 { return Ok({}) }
+    fs.lazy_queued = true
+    fs.first_use = span
+    state.set_fn_sema(ck, sym, fs)?
+    types.oom(ck.lazy_fns().push(sym))
+}
 
 // TEMP(8t): 8o's constant value -> table slot HIR (`table_const`'s value
 // branches: int / float / bool / static / `CT.to_hir`).
@@ -3802,8 +3828,53 @@ pub fn table_const_value(
     static_: bool,
     span: Span,
 ) Abort!?u32 {
-    stub.not_ported(ck, "sema.Checker.table_const")?
-    Ok(None)
+    let cv = consts.const_value_of(ck, value)
+    let v = match cv.value {
+        state.CtVal.V(x) => x,
+        _ => return Ok(None),
+    }
+    if cv.kind == state.CV_INT {
+        match ck.ts.kind(ty) {
+            Ty.Range(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            Ty.Int(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            _ => return Ok(None),
+        }
+    }
+    if cv.kind == state.CV_FLOAT {
+        match ck.ts.kind(ty) {
+            Ty.Float(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            _ => return Ok(None),
+        }
+    }
+    if cv.kind == state.CV_BOOL { return Ok(Some(state.ct_to_hir(ck, v, types.BOOL, span, false)?)) }
+    if cv.kind != state.CV_VALUE { return Ok(None) }
+    if ct.freeze.fn_in_static(&ck.cvals, v)? {
+        let (mname, miface) = match ck.ts.members.get(member as usize) {
+            Some(m) => (m.name, m.iface),
+            None => return Err(Abort.Internal),
+        }
+        state.say(ck, "the constant `")?
+        state.say_ty(ck, miface)?
+        state.say(ck, ".")?
+        state.say_ts_text(ck, mname)?
+        state.say(ck, "` of `")?
+        state.say_ty(ck, t)?
+        state.say(ck, "` points to data that holds a function value, which a function table cannot hold yet")?
+        let msg = state.take(ck)?
+        let lab = state.txt(ck, "function values in static data")?
+        let _ = state.report_once(ck, "T015", msg, span, lab)?
+        return Ok(None)
+    }
+    if static_ {
+        let obj = state.static_object(ck, ty, v)?
+        let rt = ck.ts().ref_to(ty, false)?
+        let st = ck.hir().add_expr(rt, span, hir.HExprKind.Static(hir.HStatic {
+            obj: hir.Opaque { kind: ct.freeze.OPAQUE_MEMOBJECT, i: obj },
+        }))?
+        return Ok(Some(ck.hir().add_expr(ty, span, hir.HExprKind.Deref(hir.HDeref { base: st, raw_owned: false }))?))
+    }
+    if not templates.foreign_value_ok(ck, v, ty, span)? { return Ok(None) }
+    Ok(Some(state.ct_to_hir(ck, v, ty, span, true)?))
 }
 
 // TEMP(8t): 8s's `Checker.vtable_for(t, it, span)`.
@@ -4099,7 +4170,45 @@ pub fn check_definition_body(
     scope: u32,
     body: ast.NodeId,
 ) Abort!void {
-    stub.not_ported(ck, "sema.BodyChecker.check_fn_body")
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let (qual, owner) = match x.kind {
+        resolve.SymKind.Fn(f) => (f.qual_name, f.owner),
+        _ => return Err(Abort.Internal),
+    }
+    let (dspan, is_unsafe) = match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => (n.span, d.is_unsafe),
+            _ => (n.span, false),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let pr = ck.hir().run(params)?
+    var hf = hir.new_function(qual, EMPTY, pr, ret, dspan)
+    hf.is_unsafe = is_unsafe
+    hf.owner = if owner == ids.NONE { None } else { Some(owner) }
+    hf.name_span = Some(x.name_span)
+    let hfn = ck.hir().add_fn(hf)?
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, hfn, owner, 0)
+    let r = definition_body_in(ck, &mut bc, sym, ret, scope, body, is_unsafe)
+    bc.deinit()
+    r
+}
+
+fn definition_body_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: ids.SymId,
+    ret: TypeId,
+    scope: u32,
+    body: ast.NodeId,
+    is_unsafe: bool,
+) Abort!void {
+    let sc = expr.new_scope(ck, bc, scope)?
+    bc.v().scope = sc
+    bc.v().ct_all = core.contains_comptime_only(&ck.ts, ret)?
+    if is_unsafe { bc.v().unsafe_depth = 1 }
+    let _ = fnbody.check_body(ck, bc, sym, body)?
+    Ok({})
 }
 
 // TEMP(8q): 8j's `arg_to(a, ty)` (a call argument for a parameter of `ty`).
