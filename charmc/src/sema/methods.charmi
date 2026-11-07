@@ -9,12 +9,17 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import fold
+import hir
+import hir.HExprKind
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.closures
 import sema.coerce
+import sema.state
 import sema.state.Checker
+import sema.temp8j_calls
 import sema.temp8j_coerce as tc
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_methods as tm
@@ -31,6 +36,7 @@ import sema.variants
 import sema.views
 import std.collections.List
 import std.mem
+import support.bigint.Int
 import types
 import types.Ty
 
@@ -1210,7 +1216,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
     label(ck, bc, "only `var` bindings and places behind `&mut` can be changed (decisions D-014)")
 }
 
-// port-partial: sema.BodyChecker.check_try_from (8j in progress: the body is the TEMP stub `int_method_body`)
+// port-partial: sema.BodyChecker.check_try_from (8j in progress: callees are TEMP stubs)
 /// `U.try_from(x)` / `F.round_from(x)` (spec 5.2; D-072, D-269).
 pub fn check_try_from(
     ck: &mut Checker,
@@ -1219,10 +1225,144 @@ pub fn check_try_from(
     tp: TypeId,
     round: bool,
 ) Abort!ExprId {
-    tm.int_method_body(ck, bc, if round { 1 } else { 0 }, e, 0, tp, types.VOID)
+    let c = tm.mcall(ck, bc, e)
+    let name: []u8 = if round { "round_from" } else { "try_from" }
+    if c.args.len != 1 {
+        say(ck, "`")?
+        say_ty(ck, tp)?
+        say(ck, ".")?
+        say(ck, name)?
+        say(ck, "` takes 1 argument but ")?
+        put_u32(ck, bc, c.args.len)?
+        say(ck, " were given")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected 1 argument")?
+        report(ck, bc, "T002", m, c.span, l, None)?
+        variants.infer_args(ck, bc, Some(c.args))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let is_float_t = types.is_float(&ck.ts, tp)
+    if round and not is_float_t {
+        say(ck, "`round_from` rounds into a float type, found `")?
+        say_ty(ck, tp)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected `f32` or `f64`")?
+        say(ck, "`")?
+        say_ty(ck, tp)?
+        say(ck, ".round_from(x)` does not exist; for an integer target use `")?
+        say_ty(ck, tp)?
+        say(ck, ".try_from(x)` or `x.truncate(U)` (decisions D-269)")?
+        let hp = take(ck)?
+        report(ck, bc, "T001", m, c.span, l, Some(hp))?
+        variants.infer_args(ck, bc, Some(c.args))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    if not is_int_t(ck, bc, tp) and not is_float_t {
+        say(ck, "`")?
+        say_ty(ck, tp)?
+        say(ck, ".try_from` converts into an integer or float type")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected a numeric type")?
+        let hp = label(
+            ck,
+            bc,
+            "`try_from` exists for the integer and float types (decisions D-269)",
+        )?
+        report(ck, bc, "T001", m, c.span, l, Some(hp))?
+        variants.infer_args(ck, bc, Some(c.args))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let a0 = tv.arg(ck, bc, c.args, 0)
+    var h = coerce.operand_value(ck, bc, a0, None)?
+    var ht = tc.hty(ck, bc, h)
+    if tc.is_err(ck, bc, ht) { return tc.err_expr(ck, bc, c.span) }
+    if ht == types.NEVER { return Ok(h) }
+    if is_float_t or types.is_float(&ck.ts, ht) or ht == types.COMPTIME_FLOAT {
+        let tbits = float_bits(ck, tp)
+        if ht == types.COMPTIME_INT and is_float_t {
+            match tc.int_lit(ck, bc, h) {
+                Some((v, _)) => {
+                    let iv = iv_int(ck, v)?
+                    if round {
+                        let f = of_(fold.int_to_float(ck.ints(), iv, tbits))?
+                        return tc.mk_float_lit(ck, bc, tp, c.span, f)
+                    }
+                    // A constant: exactly representable or not, known now.
+                    let opt0 = tv.option_of(ck, bc, tp)?
+                    let src = fold.NumTy { float: false, bits: 128, signed: true }
+                    let dst = fold.NumTy { float: true, bits: tbits, signed: true }
+                    match on_(fold.num_try_from(ck.ints(), fold.Num.I(iv), src, dst))? {
+                        Some(fold.Num.F(r0)) => {
+                            let fl = tc.mk_float_lit(ck, bc, tp, c.span, r0)?
+                            return tc.mk_make_enum(
+                                ck,
+                                bc,
+                                opt0,
+                                c.span,
+                                types.SOME_VARIANT,
+                                Some(fl),
+                            )
+                        },
+                        _ => return tc.mk_make_enum(ck, bc, opt0, c.span, types.NONE_VARIANT, None),
+                    }
+                },
+                None => {},
+            }
+        }
+        if ht == types.COMPTIME_FLOAT {
+            h = coerce.materialize(ck, bc, h, Some(types.F64))?
+            ht = tc.hty(ck, bc, h)
+            if tc.is_err(ck, bc, ht) { return tc.err_expr(ck, bc, c.span) }
+        } else if ht == types.COMPTIME_INT {
+            h = coerce.materialize(ck, bc, h, None)?
+            ht = tc.hty(ck, bc, h)
+        }
+        if not (is_int_t(ck, bc, ht) or types.is_float(&ck.ts, ht)) {
+            let hsp = tc.hspan(ck, bc, h)
+            say(ck, "`")?
+            say_ty(ck, tp)?
+            say(ck, ".")?
+            say(ck, name)?
+            say(ck, "` converts a number, found `")?
+            say_ty(ck, ht)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, bc, "expected an integer or a float")?
+            report(ck, bc, "T001", m, hsp, l, None)?
+            return tc.err_expr(ck, bc, c.span)
+        }
+        if round { return mk_num_convert(ck, tp, c.span, "round_from", h) }
+        let opt = tv.option_of(ck, bc, tp)?
+        return mk_num_convert(ck, opt, c.span, "try_from", h)
+    }
+    let opt = tv.option_of(ck, bc, tp)?
+    match tc.int_lit(ck, bc, h) {
+        Some((v, _)) => if ht == types.COMPTIME_INT or is_int_t(ck, bc, ht) {
+            if types.int_contains(&ck.ts, tp, types.Bound { neg: v.neg, mag: v.mag }) {
+                let lit = tc.mk_int_lit(ck, bc, tp, c.span, v, false)?
+                return tc.mk_make_enum(ck, bc, opt, c.span, types.SOME_VARIANT, Some(lit))
+            }
+            return tc.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
+        },
+        None => {},
+    }
+    if not is_int_t(ck, bc, ht) {
+        let hsp = tc.hspan(ck, bc, h)
+        say(ck, "`")?
+        say_ty(ck, tp)?
+        say(ck, ".try_from` converts an integer, found `")?
+        say_ty(ck, ht)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected an integer")?
+        report(ck, bc, "T001", m, hsp, l, None)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    mk_int_convert(ck, opt, c.span, "try_from", h)
 }
 
-// port-partial: sema.BodyChecker.check_bit_cast_method (8j in progress: the body is the TEMP stub `int_method_body`)
+// port-partial: sema.BodyChecker.check_bit_cast_method (8j in progress: callees are TEMP stubs)
 /// `x.bit_cast(U)` (spec 9.6; D-268).
 pub fn check_bit_cast_method(
     ck: &mut Checker,
@@ -1232,10 +1372,131 @@ pub fn check_bit_cast_method(
     st: TypeId,
     recv_ty: TypeId,
 ) Abort!ExprId {
-    tm.int_method_body(ck, bc, 2, e, cur, st, recv_ty)
+    let c = tm.mcall(ck, bc, e)
+    if c.args.len != 1 {
+        say(ck, "`bit_cast` takes 1 argument (a type) but ")?
+        put_u32(ck, bc, c.args.len)?
+        say(ck, " were given")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected 1 argument")?
+        report(ck, bc, "T002", m, c.span, l, None)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let a0 = tv.arg(ck, bc, c.args, 0)
+    let target = sema.temp8j_calls.eval_type(ck, bc, a0)?
+    if tc.is_err(ck, bc, target) { return tc.err_expr(ck, bc, c.span) }
+    var h = coerce.use_value(ck, bc, cur)?
+    var ht = tc.hty(ck, bc, h)
+    if tc.is_err(ck, bc, ht) { return tc.err_expr(ck, bc, c.span) }
+    if ht == types.NEVER { return tc.mk_coerce(ck, bc, target, c.span, h, "never", false) }
+    let numeric = is_int_t(ck, bc, target) or types.is_float(&ck.ts, target)
+    if numeric and (ht == types.COMPTIME_INT or ht == types.COMPTIME_FLOAT) {
+        let size = types.size_of(ck.ts(), target)?
+        var ct: ?TypeId = None
+        if ht == types.COMPTIME_INT {
+            ct = unsigned_of_size(size)
+        } else if size == 4 {
+            ct = Some(types.F32)
+        } else if size == 8 {
+            ct = Some(types.F64)
+        }
+        let cty = match ct {
+            Some(x) => x,
+            None => {
+                let hsp = tc.hspan(ck, bc, h)
+                say(ck, "`bit_cast` from a constant to `")?
+                say_ty(ck, target)?
+                say(ck, "`: no float of that size")?
+                let m = take(ck)?
+                let l = label(ck, bc, "sizes differ")?
+                report(ck, bc, "T012", m, hsp, l, None)?
+                return tc.err_expr(ck, bc, c.span)
+            },
+        }
+        h = coerce.coerce(ck, bc, h, Some(cty))?
+        ht = tc.hty(ck, bc, h)
+        if tc.is_err(ck, bc, ht) { return tc.err_expr(ck, bc, c.span) }
+    }
+    var rt = recv_ty
+    while true {
+        match ck.ts.kind(rt) {
+            Ty.Ref(r) => { rt = r.to },
+            _ => break,
+        }
+    }
+    match ck.ts.kind(rt) {
+        Ty.Range(_) => {
+            say(ck, "`bit_cast` cannot convert `")?
+            say_ty(ck, rt)?
+            say(ck, "` to `")?
+            say_ty(ck, target)?
+            say(ck, "`")?
+            let m = take(ck)?
+            say(ck, "`")?
+            say_ty(ck, rt)?
+            say(ck, "` is a Range type")?
+            let l = take(ck)?
+            let hp = label(
+                ck,
+                bc,
+                "a `Range` holds only some bit patterns of its integer type: convert it first (`x as T` widens it), or use `unsafe { @bit_cast(U, x) }` (decisions D-268)",
+            )?
+            report(ck, bc, "T012", m, c.span, l, Some(hp))?
+            return tc.err_expr(ck, bc, c.span)
+        },
+        _ => {},
+    }
+    h = coerce.materialize(ck, bc, h, None)?
+    let src = tc.hty(ck, bc, h)
+    if tc.is_err(ck, bc, src) { return tc.err_expr(ck, bc, c.span) }
+    let src_num = is_int_t(ck, bc, src) or types.is_float(&ck.ts, src)
+    if not numeric or not src_num {
+        let bad = if src_num { target } else { src }
+        say(ck, "`bit_cast` cannot convert `")?
+        say_ty(ck, src)?
+        say(ck, "` to `")?
+        say_ty(ck, target)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "`")?
+        say_ty(ck, bad)?
+        say(ck, "` is not an integer or float type")?
+        let l = take(ck)?
+        let hp = label(
+            ck,
+            bc,
+            "`x.bit_cast(U)` converts between integer and float types of equal size; other plain data needs `unsafe { @bit_cast(U, x) }` (decisions D-268)",
+        )?
+        report(ck, bc, "T012", m, c.span, l, Some(hp))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let a = types.size_of(ck.ts(), src)?
+    let bsz = types.size_of(ck.ts(), target)?
+    if a != bsz {
+        say(ck, "`bit_cast` from `")?
+        say_ty(ck, src)?
+        say(ck, "` (")?
+        put_u32(ck, bc, a.truncate(u32))?
+        say(ck, " bytes) to `")?
+        say_ty(ck, target)?
+        say(ck, "` (")?
+        put_u32(ck, bc, bsz.truncate(u32))?
+        say(ck, " bytes): the sizes differ")?
+        let m = take(ck)?
+        let l = label(ck, bc, "sizes differ")?
+        let hp = label(
+            ck,
+            bc,
+            "both types must have the same size; for other layouts use `unsafe { @bit_cast(U, x) }` (decisions D-268)",
+        )?
+        report(ck, bc, "T012", m, c.span, l, Some(hp))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    if src == target { return Ok(h) }
+    ck.hir().add_expr(target, c.span, HExprKind.BitCast(hir.HBitCast { expr: h }))
 }
 
-// port-partial: sema.BodyChecker.check_int_method (8j in progress: the body is the TEMP stub `int_method_body`)
+// port-partial: sema.BodyChecker.check_int_method (8j in progress: callees are TEMP stubs)
 /// `x.truncate(U)` and `a.checked_add(ck, bc)` (spec 5.2; D-072).
 pub fn check_int_method(
     ck: &mut Checker,
@@ -1243,47 +1504,381 @@ pub fn check_int_method(
     e: NodeId,
     cur: ExprId,
 ) Abort!ExprId {
-    tm.int_method_body(ck, bc, 3, e, cur, types.VOID, types.VOID)
+    let c = tm.mcall(ck, bc, e)
+    let is_trunc = tm.text_is(ck, bc, c.name, "truncate")
+    if c.args.len != 1 {
+        say(ck, "`")?
+        say_text(ck, c.name)?
+        say(ck, "` takes 1 argument but ")?
+        put_u32(ck, bc, c.args.len)?
+        say(ck, " were given")?
+        let m = take(ck)?
+        let l = label(ck, bc, "expected 1 argument")?
+        report(ck, bc, "T002", m, c.span, l, None)?
+        if not is_trunc { variants.infer_args(ck, bc, Some(c.args))? }
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let a0 = tv.arg(ck, bc, c.args, 0)
+    if is_trunc {
+        let target = sema.temp8j_calls.eval_type(ck, bc, a0)?
+        if tc.is_err(ck, bc, target) { return tc.err_expr(ck, bc, c.span) }
+        if not is_int_t(ck, bc, target) {
+            let asp = tv.node_span(ck, bc, a0)
+            say(ck, "`truncate` takes an integer type, found `")?
+            say_ty(ck, target)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, bc, "expected an integer type")?
+            let hp = label(ck, bc, "write `x.truncate(u8)`")?
+            report(ck, bc, "T001", m, asp, l, Some(hp))?
+            return tc.err_expr(ck, bc, c.span)
+        }
+        let recv = coerce.use_value(ck, bc, cur)?
+        match tc.int_lit(ck, bc, recv) {
+            Some((v, _)) => {
+                let (bits, signed) = types.int_info(&ck.ts, target) ?? (32, true)
+                let iv = iv_int(ck, v)?
+                let w = oi(fold.wrap_int(ck.ints(), iv, bits, signed))?
+                let wv = int_iv(ck, w)? ?? return Err(Abort.Internal)
+                return tc.mk_int_lit(ck, bc, target, c.span, wv, false)
+            },
+            None => {},
+        }
+        if tc.hty(ck, bc, recv) == target { return Ok(recv) }
+        return mk_int_convert(ck, target, c.span, "truncate", recv)
+    }
+    let op: []u8 = if tm.text_is(ck, bc, c.name, "checked_add") {
+        "add"
+    } else if tm.text_is(ck, bc, c.name, "checked_sub") {
+        "sub"
+    } else if tm.text_is(ck, bc, c.name, "checked_mul") {
+        "mul"
+    } else if tm.text_is(ck, bc, c.name, "checked_div") {
+        "div"
+    } else {
+        "rem"
+    }
+    var lhs = coerce.use_value(ck, bc, cur)?
+    var rhs: ExprId = 0
+    if tc.hty(ck, bc, lhs) == types.COMPTIME_INT {
+        rhs = coerce.operand_value(ck, bc, a0, None)?
+        let rt = tc.hty(ck, bc, rhs)
+        if tc.is_err(ck, bc, rt) { return tc.err_expr(ck, bc, c.span) }
+        if is_int_t(ck, bc, rt) {
+            lhs = coerce.coerce(ck, bc, lhs, Some(rt))?
+        } else {
+            lhs = coerce.materialize(ck, bc, lhs, None)?
+            let lt = tc.hty(ck, bc, lhs)
+            let r2 = coerce.materialize(ck, bc, rhs, Some(lt))?
+            rhs = coerce.coerce(ck, bc, r2, Some(lt))?
+        }
+    } else {
+        let lt = tc.hty(ck, bc, lhs)
+        rhs = coerce.expr_to(ck, bc, a0, lt)?
+    }
+    let lt = tc.hty(ck, bc, lhs)
+    let rt = tc.hty(ck, bc, rhs)
+    if tc.is_err(ck, bc, lt) or tc.is_err(ck, bc, rt) { return tc.err_expr(ck, bc, c.span) }
+    if not is_int_t(ck, bc, lt) {
+        say(ck, "`")?
+        say_text(ck, c.name)?
+        say(ck, "` needs integer operands, found `")?
+        say_ty(ck, lt)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, bc, "not an integer")?
+        report(ck, bc, "T007", m, c.name_span, l, None)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let opt = tv.option_of(ck, bc, lt)?
+    match (tc.int_lit(ck, bc, lhs), tc.int_lit(ck, bc, rhs)) {
+        (Some((av, _)), Some((bv, _))) => {
+            let a = iv_int(ck, av)?
+            let b = iv_int(ck, bv)?
+            let (bits, signed) = types.int_info(&ck.ts, lt) ?? (32, true)
+            var v: ?Int = None
+            if mem.eql(u8, op, "add") {
+                v = Some(oi(ck.ints().add(a, b))?)
+            } else if mem.eql(u8, op, "sub") {
+                v = Some(oi(ck.ints().sub(a, b))?)
+            } else if mem.eql(u8, op, "mul") {
+                v = Some(oi(ck.ints().mul(a, b))?)
+            } else if mem.eql(u8, op, "div") {
+                v = ooi(fold.trunc_div(ck.ints(), a, b))?
+            } else {
+                v = ooi(fold.trunc_rem(ck.ints(), a, b))?
+            }
+            match v {
+                Some(x) => {
+                    let mn = oi(fold.int_min(ck.ints(), bits, signed))?
+                    let mx = oi(fold.int_max(ck.ints(), bits, signed))?
+                    let in_range = ck.ints.cmp(x, mn) >= 0 and ck.ints.cmp(x, mx) <= 0
+                    let minus_one = oi(ck.ints().from_i128(-1))?
+                    let rem_ovf = mem.eql(u8, op, "rem") and
+                        signed and
+                        ck.ints.eq(a, mn) and
+                        ck.ints.eq(b, minus_one)
+                    if in_range and not rem_ovf {
+                        let xv = int_iv(ck, x)? ?? return Err(Abort.Internal)
+                        let lit = tc.mk_int_lit(ck, bc, lt, c.span, xv, false)?
+                        return tc.mk_make_enum(ck, bc, opt, c.span, types.SOME_VARIANT, Some(lit))
+                    }
+                },
+                None => {},
+            }
+            return tc.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
+        },
+        _ => {},
+    }
+    let opt_t = state.txt(ck, op)?
+    ck.hir().add_expr(opt, c.span, HExprKind.CheckedArith(hir.HCheckedArith {
+            op: opt_t,
+            lhs: lhs,
+            rhs: rhs
+        }))
 }
 
-// port-partial: sema.BodyChecker.check_int_op (8j in progress: the body is the TEMP stub `int_method_body`)
+// port-partial: sema.BodyChecker.check_int_op (8j in progress: callees are TEMP stubs)
 /// `a.saturating_add(ck, bc)`, `min` / `max` / `clamp`, the wrapping shifts
 /// (spec 5.2; D-116).
 pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: ExprId) Abort!ExprId {
-    tm.int_method_body(ck, bc, 4, e, cur, types.VOID, types.VOID)
+    let c = tm.mcall(ck, bc, e)
+    let want: u32 = if tm.text_is(ck, bc, c.name, "clamp") { 2 } else { 1 }
+    if c.args.len != want {
+        let plural: []u8 = if want == 1 { "argument" } else { "arguments" }
+        say(ck, "`")?
+        say_text(ck, c.name)?
+        say(ck, "` takes ")?
+        put_u32(ck, bc, want)?
+        say(ck, " ")?
+        say(ck, plural)?
+        say(ck, " but ")?
+        put_u32(ck, bc, c.args.len)?
+        say(ck, if c.args.len == 1 { " was given" } else { " were given" })?
+        let m = take(ck)?
+        say(ck, "expected ")?
+        put_u32(ck, bc, want)?
+        say(ck, " ")?
+        say(ck, plural)?
+        let l = take(ck)?
+        report(ck, bc, "T002", m, c.span, l, None)?
+        variants.infer_args(ck, bc, Some(c.args))?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let lhs = coerce.use_value(ck, bc, cur)?
+    if tm.text_is(ck, bc, c.name, "shl_wrapping") or tm.text_is(ck, bc, c.name, "shr_wrapping") {
+        return check_wrapping_shift(ck, bc, e, lhs)
+    }
+    var args = List(ExprId).init(ck.alloc)
+    errdefer args.deinit()
+    types.oom(args.push(lhs))?
+    var k: u32 = 0
+    while k < c.args.len {
+        let a = tv.arg(ck, bc, c.args, k)
+        let lt = tc.hty(ck, bc, lhs)
+        let hint: ?TypeId = if is_int_t(ck, bc, lt) { Some(lt) } else { None }
+        let h = coerce.operand_value(ck, bc, a, hint)?
+        let ht = tc.hty(ck, bc, h)
+        if tc.is_err(ck, bc, ht) {
+            args.deinit()
+            return tc.err_expr(ck, bc, c.span)
+        }
+        types.oom(args.push(h))?
+        k = k + 1
+    }
+    var ty = types.I32
+    for h in args.as_slice() {
+        let ht = tc.hty(ck, bc, h)
+        if is_int_t(ck, bc, ht) {
+            ty = ht
+            break
+        }
+    }
+    for h in args.as_slice() {
+        if tc.hty(ck, bc, h) == types.NEVER {
+            let r = int_op_never(ck, bc, args.as_slice(), c.span)
+            args.deinit()
+            return r
+        }
+    }
+    var out = List(ExprId).init(ck.alloc)
+    errdefer out.deinit()
+    for h0 in args.as_slice() {
+        var h = h0
+        let ht = tc.hty(ck, bc, h)
+        if ht == types.COMPTIME_INT {
+            h = coerce.coerce(ck, bc, h, Some(ty))?
+        } else if ht != ty {
+            let hsp = tc.hspan(ck, bc, h)
+            say(ck, "mismatched operand types for `")?
+            say_text(ck, c.name)?
+            say(ck, "`: `")?
+            say_ty(ck, ty)?
+            say(ck, "` and `")?
+            say_ty(ck, ht)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, bc, "operand types differ")?
+            let hp = label(
+                ck,
+                bc,
+                "there are no implicit integer conversions; widen with `as` (decisions D-020)",
+            )?
+            report(ck, bc, "T007", m, hsp, l, Some(hp))?
+            args.deinit()
+            out.deinit()
+            return tc.err_expr(ck, bc, c.span)
+        }
+        let h_t = tc.hty(ck, bc, h)
+        if tc.is_err(ck, bc, h_t) {
+            args.deinit()
+            out.deinit()
+            return tc.err_expr(ck, bc, c.span)
+        }
+        types.oom(out.push(h))?
+    }
+    args.deinit()
+    var consts = List(Int).init(ck.alloc)
+    errdefer consts.deinit()
+    for h in out.as_slice() {
+        match tc.int_lit(ck, bc, h) {
+            Some((v, _)) => {
+                let i = iv_int(ck, v)?
+                types.oom(consts.push(i))?
+            },
+            None => {},
+        }
+    }
+    say_text(ck, c.name)?
+    let nm = take(ck)?
+    if consts.len() == out.len() {
+        let (bits, signed) = types.int_info(&ck.ts, ty) ?? (32, true)
+        let mut_name = copy_name_t(ck, nm)
+        let nb = mut_name.0
+        let nlen = mut_name.1
+        let ns = nb.slice(0, nlen) ?? return Err(Abort.Internal)
+        let r = oi(fold.fold_int_op(ck.ints(), ns, consts.as_slice(), bits, signed))?
+        let rv = int_iv(ck, r)? ?? return Err(Abort.Internal)
+        consts.deinit()
+        out.deinit()
+        return tc.mk_int_lit(ck, bc, ty, c.span, rv, false)
+    }
+    consts.deinit()
+    let run = ck.hir().run(out.as_slice())?
+    out.deinit()
+    ck.hir().add_expr(ty, c.span, HExprKind.IntOp(hir.HIntOp { op: nm, args: run }))
 }
 
 // port-partial: sema.BodyChecker.int_op_never (8j in progress: callees are TEMP stubs)
 /// An integer method with a diverging operand: evaluate the operands up to
 /// the first diverging one; the call is `never` (D-063).
 pub fn int_op_never(ck: &mut Checker, bc: &mut BodyChecker, args: []ExprId, sp: Span) Abort!ExprId {
-    var before = List(ExprId).init(ck.alloc)
-    errdefer before.deinit()
+    var stmts = List(u32).init(ck.alloc)
+    errdefer stmts.deinit()
     for h in args {
-        let ht = tc.hty(ck, bc, h)
-        if ht == types.NEVER {
-            let r = tm.diverging_after(ck, bc, before.as_slice(), h, sp)
-            before.deinit()
-            return r
+        if tc.hty(ck, bc, h) == types.NEVER {
+            let r = ck.hir().run(stmts.as_slice())?
+            stmts.deinit()
+            let blk = hir.HBlock {
+                stmts: r,
+                tail: Some(h),
+                end_span: sp,
+                is_unsafe: false,
+                macro_origin: None
+            }
+            return ck.hir().add_expr(types.NEVER, sp, HExprKind.Block(blk))
         }
         if tc.int_lit(ck, bc, h).is_none() {
+            let hsp = tc.hspan(ck, bc, h)
             let m = coerce.materialize(ck, bc, h, None)?
-            types.oom(before.push(m))?
+            let s = ck.hir().add_stmt(hsp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: m }))?
+            types.oom(stmts.push(s))?
         }
     }
-    before.deinit()
+    stmts.deinit()
     tc.err_expr(ck, bc, sp)
 }
 
-// port-partial: sema.BodyChecker.check_wrapping_shift (8j in progress: the body is the TEMP stub `int_method_body`)
+// port-partial: sema.BodyChecker.check_wrapping_shift (8j in progress: callees are TEMP stubs)
 /// `a.shl_wrapping(n)` / `a.shr_wrapping(n)` (spec 5.2; D-116).
 pub fn check_wrapping_shift(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
-    lhs: ExprId,
+    lhs0: ExprId,
 ) Abort!ExprId {
-    tm.int_method_body(ck, bc, 5, e, lhs, types.VOID, types.VOID)
+    let c = tm.mcall(ck, bc, e)
+    let a0 = tv.arg(ck, bc, c.args, 0)
+    var amount = coerce.operand_value(ck, bc, a0, None)?
+    var lhs = lhs0
+    let l_t = tc.hty(ck, bc, lhs)
+    let a_t = tc.hty(ck, bc, amount)
+    if tc.is_err(ck, bc, l_t) or tc.is_err(ck, bc, a_t) {
+        return tc.err_expr(ck, bc, c.span)
+    }
+    if tc.hty(ck, bc, lhs) == types.COMPTIME_INT {
+        // The amount's type says nothing about the shifted value's (D-115):
+        // a constant receiver is an `i32`, like `1 << n` (D-003).
+        lhs = coerce.materialize(ck, bc, lhs, None)?
+    }
+    let lt = tc.hty(ck, bc, lhs)
+    if lt == types.NEVER { return Ok(lhs) }
+    if not is_int_t(ck, bc, lt) {
+        say(ck, "`")?
+        say_text(ck, c.name)?
+        say(ck, "` needs an integer, found `")?
+        say_ty(ck, lt)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, bc, "not an integer")?
+        report(ck, bc, "T007", m, c.name_span, l, None)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let at = tc.hty(ck, bc, amount)
+    if at == types.NEVER {
+        let lsp = tc.hspan(ck, bc, lhs)
+        let _ = lsp
+        return tc.mk_block_then(ck, bc, types.NEVER, c.span, lhs, amount)
+    }
+    if not (is_int_t(ck, bc, at) or at == types.COMPTIME_INT) {
+        let asp = tc.hspan(ck, bc, amount)
+        say(ck, "shift amount must be an integer, found `")?
+        say_ty(ck, at)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, bc, "not an integer")?
+        report(ck, bc, "T007", m, asp, l, None)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let (bits, signed) = types.int_info(&ck.ts, lt) ?? (32, true)
+    let is_shl = tm.text_is(ck, bc, c.name, "shl_wrapping")
+    match tc.int_lit(ck, bc, amount) {
+        Some((av, _)) => {
+            let mask = (bits as u128) -% 1
+            let kk: u128 = if av.neg { (0 -% av.mag) & mask } else { av.mag & mask }
+            let k = kk.truncate(u64)
+            match tc.int_lit(ck, bc, lhs) {
+                Some((lv, _)) => {
+                    let li = iv_int(ck, lv)?
+                    let r = if is_shl {
+                        let s = oi(ck.ints().shl(li, k))?
+                        oi(fold.wrap_int(ck.ints(), s, bits, signed))?
+                    } else {
+                        oi(ck.ints().shr(li, k))?
+                    }
+                    let rv = int_iv(ck, r)? ?? return Err(Abort.Internal)
+                    return tc.mk_int_lit(ck, bc, lt, c.span, rv, false)
+                },
+                None => {},
+            }
+            let asp = tc.hspan(ck, bc, amount)
+            amount = tc.mk_int_lit(ck, bc, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
+        },
+        None => {},
+    }
+    let two: [2]u32 = [lhs, amount]
+    let run = ck.hir().run(two[0..2])?
+    ck.hir().add_expr(lt, c.span, HExprKind.IntOp(hir.HIntOp { op: c.name, args: run }))
 }
 
 // port-partial: sema.BodyChecker.check_vector_method (8j in progress: the body is the TEMP stub `vector_method_body`)
@@ -1318,4 +1913,92 @@ fn copy_bytes(src: []u8, out: &mut [8]u8) usize {
         i = i + 1
     }
     i
+}
+
+fn oi(r: mem.AllocError!Int) Abort!Int {
+    match r {
+        Ok(x) => Ok(x),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn ooi(r: mem.AllocError!?Int) Abort!?Int {
+    match r {
+        Ok(x) => Ok(x),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn of_(r: mem.AllocError!f64) Abort!f64 {
+    match r {
+        Ok(x) => Ok(x),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn on_(r: mem.AllocError!?fold.Num) Abort!?fold.Num {
+    match r {
+        Ok(x) => Ok(x),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// A HIR integer value as an 8c integer.
+fn iv_int(ck: &mut Checker, v: hir.IntVal) Abort!Int {
+    let m = oi(ck.ints().from_u128(v.mag))?
+    if not v.neg { return Ok(m) }
+    oi(ck.ints().neg(m))
+}
+
+/// An 8c integer as a HIR integer value (None past 128 bits).
+fn int_iv(ck: &mut Checker, v: Int) Abort!?hir.IntVal {
+    let neg = ck.ints.sign(v) < 0
+    let m = if neg { oi(ck.ints().neg(v))? } else { v }
+    if ck.ints.bit_length(m) > 128 { return Ok(None) }
+    let hi = oi(ck.ints().shr(m, 64))?
+    let mask = oi(ck.ints().from_u128(18446744073709551615))?
+    let lo = oi(ck.ints().bit_and(m, mask))?
+    let h = ck.ints.to_u64(hi) ?? return Err(Abort.Internal)
+    let l = ck.ints.to_u64(lo) ?? return Err(Abort.Internal)
+    Ok(Some(hir.IntVal { neg: neg, mag: ((h as u128) << 64) | (l as u128) }))
+}
+
+fn float_bits(ck: &mut Checker, t: TypeId) u32 {
+    match ck.ts.kind(t) {
+        Ty.Float(b) => b,
+        _ => 64,
+    }
+}
+
+// from: sema.unsigned_of_size
+fn unsigned_of_size(size: i128) ?TypeId {
+    if size == 1 { return Some(types.U8) }
+    if size == 2 { return Some(types.U16) }
+    if size == 4 { return Some(types.U32) }
+    if size == 8 { return Some(types.U64) }
+    if size == 16 { return Some(types.U128) }
+    None
+}
+
+fn mk_num_convert(ck: &mut Checker, ty: TypeId, sp: Span, kind: []u8, h: ExprId) Abort!ExprId {
+    let k = state.txt(ck, kind)?
+    ck.hir().add_expr(ty, sp, HExprKind.NumConvert(hir.HNumConvert { kind: k, expr: h }))
+}
+
+fn mk_int_convert(ck: &mut Checker, ty: TypeId, sp: Span, kind: []u8, h: ExprId) Abort!ExprId {
+    let k = state.txt(ck, kind)?
+    ck.hir().add_expr(ty, sp, HExprKind.IntConvert(hir.HIntConvert { kind: k, expr: h }))
+}
+
+/// A pool text copied out (at most 32 bytes): the bytes and length.
+fn copy_name_t(ck: &mut Checker, t: Text) ([32]u8, usize) {
+    var out: [32]u8 = [0u8] ** 32
+    let src = ck.ds.pool.get(t)
+    var i: usize = 0
+    while i < 32 {
+        let c = src.get(i) ?? break
+        out[i] = *c
+        i = i + 1
+    }
+    (out, i)
 }
