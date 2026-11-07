@@ -1,0 +1,251 @@
+// sema/ffi: FFI-safety of extern / `@export` signatures (phase 8i item 4):
+// check_ffi_type / ffi_problem / struct_ffi_problem (T001, T049, D-330),
+// check_c_signature.  The extern-name passes (check_extern_names,
+// check_export_names, declare_extern_in_module, check_c_malloc_extern)
+// need resolve's extern symbols: TEMP, see scratch/HANDOFF-8i.md.
+
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids.TypeId
+import sema.core
+import sema.sig_state.SigState
+import sema.state.Checker
+import sema.state.oom
+import std.collections.List
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+/// charmi0's `(code, message, help)`: `t049` picks T049 over T001.
+pub const Problem = struct {
+    pub t049: bool,
+    pub msg: Text,
+    pub help: Text,
+}
+
+/// `ffi_memo`'s answer for a struct: 1 (safe) or the problem.
+pub const FfiMemo = enum { Safe, Bad(Problem) }
+
+fn push(ck: &mut Checker, s: []u8) Abort!void { ck.ds().push(s) }
+
+fn push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
+    var buf = List(u8).init(ck.alloc)
+    let r = types.write_type(&ss.ts, t, &mut buf)
+    let r2 = match r {
+        Ok(_) => ck.ds().push(buf.as_slice()),
+        Err(e) => Err(e),
+    }
+    buf.deinit()
+    r2
+}
+
+/// "type `T` is not FFI-safe"
+fn not_safe(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!Text {
+    let mk = ck.ds.mark()
+    push(ck, "type `")?
+    push_ty(ck, ss, t)?
+    push(ck, "` is not FFI-safe")?
+    Ok(ck.ds.since(mk))
+}
+
+// port-partial: sema.Checker.check_ffi_type (8i in progress)
+/// `ty` may cross the C ABI (spec 7.2; D-028, D-330, D-333).  Reports T001
+/// (T049 for a vector) at `span` and returns false otherwise.
+pub fn check_ffi_type(ck: &mut Checker, ss: &mut SigState, ty: TypeId, span: ?Span, is_ret: bool) Abort!bool {
+    if core.is_err(ty) { return Ok(true) }
+    if is_ret and (ty == types.VOID or ty == types.NEVER) { return Ok(true) }
+    var visiting = List(TypeId).init(ck.alloc)
+    let r = ffi_problem(ck, ss, ty, false, &mut visiting)
+    visiting.deinit()
+    let prob = r? ?? return Ok(true)
+    let code: []u8 = if prob.t049 { "T049" } else { "T001" }
+    let label = ck.ds().text("not FFI-safe")?
+    let _ = ck.ds().error_full(code, prob.msg, span, label, NO_LABELS[..], NO_NOTES[..], Some(prob.help))?
+    Ok(false)
+}
+
+// port-partial: sema.Checker.ffi_problem (8i in progress)
+/// Why `ty` is not FFI-safe, or None.  `as_field`: the type of a field
+/// (where `[N]T` is allowed).  Structs are memoized (`ffi_memo`).
+@recursive(max_depth = 4096)
+pub fn ffi_problem(ck: &mut Checker, ss: &mut SigState, ty: TypeId, as_field: bool,
+                   visiting: &mut List(TypeId)) Abort!?Problem {
+    if core.is_err(ty) { return Ok(None) }
+    match ss.ts.kind(ty) {
+        Ty.Range(r) => {
+            let msg = not_safe(ck, ss, ty)?
+            let mk = ck.ds.mark()
+            push(ck, "C code cannot promise the bounds of `")?
+            push_ty(ck, ss, ty)?
+            push(ck, "`: use `")?
+            push_ty(ck, ss, r.base)?
+            push(ck, "` (decisions D-120)")?
+            return Ok(Some(Problem { t049: false, msg: msg, help: ck.ds.since(mk) }))
+        },
+        Ty.Int(_) => return Ok(None),
+        Ty.Bool => return Ok(None),
+        Ty.RawPtr(_) => return Ok(None),
+        Ty.Float(_) => return Ok(None),
+        _ => {},
+    }
+    if types.is_c_fn(&ss.ts, ty) { return Ok(None) }
+    // `?extern "c" fn`: null is `None` (D-333)
+    if types.is_c_fn_option(&ss.ts, ty) { return Ok(None) }
+    match ss.ts.kind(ty) {
+        Ty.Vector(_) => {
+            let mk = ck.ds.mark()
+            push(ck, "the vector `")?
+            push_ty(ck, ss, ty)?
+            push(ck, "` cannot cross the C ABI")?
+            let msg = ck.ds.since(mk)
+            let help = ck.ds().text("vectors have no C ABI: pass `v.to_array()` through a pointer, or the lanes one by one (spec 3.6)")?
+            return Ok(Some(Problem { t049: true, msg: msg, help: help }))
+        },
+        Ty.Array(a) => {
+            if as_field and a.length > 0 {
+                let inner = ffi_problem(ck, ss, a.elem, true, visiting)? ?? return Ok(None)
+                let mk = ck.ds.mark()
+                push(ck, "type `")?
+                push_ty(ck, ss, ty)?
+                push(ck, "` is not FFI-safe: its element type `")?
+                push_ty(ck, ss, a.elem)?
+                push(ck, "` is not")?
+                return Ok(Some(Problem { t049: inner.t049, msg: ck.ds.since(mk), help: inner.help }))
+            }
+            let msg = not_safe(ck, ss, ty)?
+            let help = ck.ds().text("C passes arrays as pointers: pass the data pointer (`xs.ptr`, a `*T`) and the length separately, or put the array in a `@repr(c)` struct (decisions D-055, D-330)")?
+            return Ok(Some(Problem { t049: false, msg: msg, help: help }))
+        },
+        Ty.Struct(_) => return struct_problem(ck, ss, ty, visiting),
+        _ => {},
+    }
+    var help: []u8 = "extern signatures may use integers, floats, `bool`, raw pointers, `extern \"c\" fn` pointers and `@repr(c)` structs and unions of those (decisions D-028, D-330)"
+    match ss.ts.kind(ty) {
+        Ty.Fn(_) => {
+            help = "a Charmi `fn` value cannot be passed to C: declare the function as `extern \"c\" fn name(..) R { .. }` and use its `extern \"c\" fn(..) R` type (decisions D-090, D-333)"
+        },
+        Ty.Slice(_) => {
+            help = "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)"
+        },
+        Ty.Ref(p) => {
+            help = match ss.ts.kind(p.to) {
+                Ty.Array(_) => "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)",
+                _ => "C cannot uphold the borrow rules: pass a raw pointer (`&x as *T`) instead (decisions D-028)",
+            }
+        },
+        _ => {
+            if types.is_dyn(&ss.ts, ty) or types.is_linear_dyn(&ss.ts, ty) {
+                help = "a `dyn` view is a Charmi value (a reference and a table): pass a raw pointer and a C callback instead (decisions D-330)"
+            }
+        },
+    }
+    let msg = not_safe(ck, ss, ty)?
+    let h = ck.ds().text(help)?
+    Ok(Some(Problem { t049: false, msg: msg, help: h }))
+}
+
+/// The struct branch of `ffi_problem` (closure, memo, visiting guard).
+fn struct_problem(ck: &mut Checker, ss: &mut SigState, ty: TypeId, visiting: &mut List(TypeId)) Abort!?Problem {
+    let s = ss.ts.struct_of(ty) ?? return Err(Abort.Internal)
+    if s.closure.is_some() {
+        let mk = ck.ds.mark()
+        push(ck, "the closure type `")?
+        push_ty(ck, ss, ty)?
+        push(ck, "` is not FFI-safe")?
+        let msg = ck.ds.since(mk)
+        let help = ck.ds().text("a closure is a Charmi value; pass an item-level `extern \"c\" fn` instead (decisions D-333)")?
+        return Ok(Some(Problem { t049: false, msg: msg, help: help }))
+    }
+    match ss.ffi_memo.get(&ty) {
+        Some(FfiMemo.Safe) => return Ok(None),
+        Some(FfiMemo.Bad(p)) => return Ok(Some(p)),
+        None => {},
+    }
+    for v in visiting.as_slice() {
+        if v == ty { return Ok(None) }
+    }
+    oom(visiting.push(ty))?
+    let prob = struct_ffi_problem(ck, ss, ty, visiting)?
+    let _ = visiting.pop()
+    let complete = match ss.ts.struct_of(ty) {
+        Some(s2) => s2.kind_complete,
+        None => false,
+    }
+    if not ss.v.layout_ready or not complete { return Ok(prob) }
+    let m = match prob {
+        None => FfiMemo.Safe,
+        Some(p) => FfiMemo.Bad(p),
+    }
+    match ss.ffi_memo().insert(ty, m) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    Ok(prob)
+}
+
+// port-partial: sema.Checker.struct_ffi_problem (8i in progress)
+pub fn struct_ffi_problem(ck: &mut Checker, ss: &mut SigState, ty: TypeId,
+                          visiting: &mut List(TypeId)) Abort!?Problem {
+    let s = ss.ts.struct_of(ty) ?? return Err(Abort.Internal)
+    let what: []u8 = if s.is_union { "union" } else { "struct" }
+    let repr_c = s.repr_c
+    let complete = s.kind_complete
+    let sname = s.name
+    let nfields = s.fields.len()
+    if not repr_c {
+        let mk = ck.ds.mark()
+        push(ck, "struct `")?
+        push_ty(ck, ss, ty)?
+        push(ck, "` is not FFI-safe: its layout is Charmi's")?
+        let msg = ck.ds.since(mk)
+        let m2 = ck.ds.mark()
+        push(ck, "declare it `@repr(c)` to give it C layout (`const ")?
+        push(ck, ss.ts.text(sname))?
+        push(ck, " = @repr(c) struct { .. }`; spec 7.2, decisions D-330)")?
+        return Ok(Some(Problem { t049: false, msg: msg, help: ck.ds.since(m2) }))
+    }
+    if types.is_linear(ss.ts(), ty)? {
+        let mk = ck.ds.mark()
+        push(ck, what)?
+        push(ck, " `")?
+        push_ty(ck, ss, ty)?
+        push(ck, "` is not FFI-safe: it is linear")?
+        let msg = ck.ds.since(mk)
+        let help = ck.ds().text("C code could copy or drop it: only free structs cross the C ABI; pass a raw pointer to it instead (decisions D-330)")?
+        return Ok(Some(Problem { t049: false, msg: msg, help: help }))
+    }
+    if ss.v.layout_ready and complete and types.size_of(ss.ts(), ty)? <= 0 {
+        let mk = ck.ds.mark()
+        push(ck, what)?
+        push(ck, " `")?
+        push_ty(ck, ss, ty)?
+        push(ck, "` is not FFI-safe: it has no data")?
+        let msg = ck.ds.since(mk)
+        let help = ck.ds().text("C has no empty structs; leave the parameter out (decisions D-330)")?
+        return Ok(Some(Problem { t049: false, msg: msg, help: help }))
+    }
+    var i: usize = 0
+    while i < nfields {
+        let f = match ss.ts.struct_of(ty) {
+            Some(s2) => *(s2.fields.get(i) ?? return Err(Abort.Internal)),
+            None => return Err(Abort.Internal),
+        }
+        i += 1
+        let inner = ffi_problem(ck, ss, f.ty, true, visiting)? ?? continue
+        let mk = ck.ds.mark()
+        push(ck, what)?
+        push(ck, " `")?
+        push_ty(ck, ss, ty)?
+        push(ck, "` is not FFI-safe: its field `")?
+        push(ck, ss.ts.text(f.name))?
+        push(ck, "` has the type `")?
+        push_ty(ck, ss, f.ty)?
+        push(ck, "`")?
+        return Ok(Some(Problem { t049: inner.t049, msg: ck.ds.since(mk), help: inner.help }))
+    }
+    Ok(None)
+}
