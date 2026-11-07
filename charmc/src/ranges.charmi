@@ -1,0 +1,1076 @@
+// ranges: range analysis on CIR and the no-panic arithmetic obligations
+// (P001-P005, P008; spec 5.2, 8.1 step 6; phase 8u, a port of
+// charmi0/ranges.py; decisions D-113, D-114, D-118, D-960..).
+//
+// Ported so far: the interval domain, the place keys and the fact helpers
+// that need no CIR.  The fixpoint (`FunctionRanges`), liveness and the
+// reports wait for 8m's CIR (charmc/src/cir.charmi); see
+// scratch/HANDOFF-8u.md.
+//
+// Numbers (D-960): charmi0's intervals hold Python ints.  A `Num` is an
+// inline i128, falling back to 8c's bigint `Int` when a result leaves i128
+// (a product of u128 bounds reaches 2^256); the form is canonical (a value
+// that fits i128 is always inline), so equality is field equality.
+//
+// Keys (D-961): a place key (charmi0's tuple of ints) is a `Key`, an
+// interned id of its i32 codes (little-endian bytes in an 8c `Interner`):
+// equal tuples get equal ids, and `()` is interned first (id 0).
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+import support.bigint
+import support.bigint.Int
+import support.bigint.Ints
+import support.intern
+import support.intern.Interner
+import support.intern.Name
+
+// from: ranges.WIDEN_DELAY
+pub const WIDEN_DELAY: u32 = 2
+// from: ranges.NARROW_SWEEPS
+pub const NARROW_SWEEPS: u32 = 2
+// from: ranges.MAX_ELEMS_HULL
+pub const MAX_ELEMS_HULL: u32 = 64
+// from: ranges.MAX_CHAIN
+pub const MAX_CHAIN: u32 = 4
+// from: ranges.MAX_PRED_FACTS
+pub const MAX_PRED_FACTS: usize = 64
+// from: ranges.REBASE
+pub const REBASE: u32 = 32
+// from: ranges.MAX_LIVENESS_ROUNDS
+pub const MAX_LIVENESS_ROUNDS: u32 = 10000
+
+// ---------------------------------------------------------------------------
+// Numbers (Python ints)
+
+/// A Python int: inline i128, or a bigint when it does not fit (D-960).
+pub const Num = struct {
+    pub v: i128,
+    pub big: Int,
+    pub wide: bool,
+
+    pub fn of(v: i128) Num { Num { v: v, big: Int.of(0), wide: false } }
+}
+
+fn norm(z: &Ints, r: Int) Num {
+    match z.to_i128(r) {
+        Some(v) => Num.of(v),
+        None => Num { v: 0, big: r, wide: true },
+    }
+}
+
+fn to_big(z: &mut Ints, a: Num) AllocError!Int {
+    if a.wide { Ok(a.big) } else { z.from_i128(a.v) }
+}
+
+/// `a < b` as -1, `a == b` as 0, `a > b` as 1.
+pub fn ncmp(z: &Ints, a: Num, b: Num) i32 {
+    if not a.wide and not b.wide {
+        return if a.v < b.v { -1 } else if a.v > b.v { 1 } else { 0 }
+    }
+    if a.wide and b.wide { return z.cmp(a.big, b.big) }
+    // A wide value lies beyond every inline one.
+    if a.wide { z.sign(a.big) } else { 0 -% z.sign(b.big) }
+}
+
+pub fn neq(z: &Ints, a: Num, b: Num) bool { ncmp(z, a, b) == 0 }
+pub fn nlt(z: &Ints, a: Num, b: Num) bool { ncmp(z, a, b) < 0 }
+pub fn nle(z: &Ints, a: Num, b: Num) bool { ncmp(z, a, b) <= 0 }
+
+/// The sign of `a` (-1, 0, 1).
+pub fn nsign(z: &Ints, a: Num) i32 {
+    if a.wide { z.sign(a.big) } else if a.v < 0 { -1 } else if a.v > 0 { 1 } else { 0 }
+}
+
+pub fn nadd(z: &mut Ints, a: Num, b: Num) AllocError!Num {
+    if not a.wide and not b.wide {
+        match a.v.checked_add(b.v) {
+            Some(r) => return Ok(Num.of(r)),
+            None => {},
+        }
+    }
+    let x = to_big(z, a)?
+    let y = to_big(z, b)?
+    let r = z.add(x, y)?
+    Ok(norm(z, r))
+}
+
+pub fn nsub(z: &mut Ints, a: Num, b: Num) AllocError!Num {
+    if not a.wide and not b.wide {
+        match a.v.checked_sub(b.v) {
+            Some(r) => return Ok(Num.of(r)),
+            None => {},
+        }
+    }
+    let x = to_big(z, a)?
+    let y = to_big(z, b)?
+    let r = z.sub(x, y)?
+    Ok(norm(z, r))
+}
+
+pub fn nmul(z: &mut Ints, a: Num, b: Num) AllocError!Num {
+    if not a.wide and not b.wide {
+        match a.v.checked_mul(b.v) {
+            Some(r) => return Ok(Num.of(r)),
+            None => {},
+        }
+    }
+    let x = to_big(z, a)?
+    let y = to_big(z, b)?
+    let r = z.mul(x, y)?
+    Ok(norm(z, r))
+}
+
+pub fn nneg(z: &mut Ints, a: Num) AllocError!Num { nsub(z, Num.of(0), a) }
+
+pub fn nabs(z: &mut Ints, a: Num) AllocError!Num {
+    if nsign(z, a) < 0 { nneg(z, a) } else { Ok(a) }
+}
+
+/// `a + k` for a small `k`.
+pub fn nplus(z: &mut Ints, a: Num, k: i128) AllocError!Num { nadd(z, a, Num.of(k)) }
+
+/// Python's `a // b` (floor); None when `b` is 0.
+pub fn nfloordiv(z: &mut Ints, a: Num, b: Num) AllocError!?Num {
+    let x = to_big(z, a)?
+    let y = to_big(z, b)?
+    match z.floordiv(x, y)? {
+        Some(r) => Ok(Some(norm(z, r))),
+        None => Ok(None),
+    }
+}
+
+/// `a << k` (Python: exact).
+pub fn nshl(z: &mut Ints, a: Num, k: u64) AllocError!Num {
+    let x = to_big(z, a)?
+    let r = z.shl(x, k)?
+    Ok(norm(z, r))
+}
+
+/// `a >> k` (Python: floors).
+pub fn nshr(z: &mut Ints, a: Num, k: u64) AllocError!Num {
+    let x = to_big(z, a)?
+    let r = z.shr(x, k)?
+    Ok(norm(z, r))
+}
+
+/// The value as a shift amount, if it is in [0, 2^32).
+fn shift_amount(a: Num) ?u64 {
+    if a.wide { return None }
+    let s = u32.try_from(a.v) ?? return None
+    Some(s as u64)
+}
+
+/// `str(a)` appended to `out`.
+pub fn write_num(z: &mut Ints, out: &mut List(u8), a: Num) AllocError!void {
+    let x = to_big(z, a)?
+    z.write_dec(out, x)
+}
+
+// ---------------------------------------------------------------------------
+// Intervals
+
+/// `(lo, hi)`, both inclusive; `lo > hi` is EMPTY.
+pub const Iv = struct {
+    pub lo: Num,
+    pub hi: Num,
+
+    pub fn of(lo: i128, hi: i128) Iv { Iv { lo: Num.of(lo), hi: Num.of(hi) } }
+}
+
+// from: ranges.EMPTY
+pub const EMPTY: Iv = Iv {
+    lo: Num { v: 1, big: Int { small: 0, big: 0 }, wide: false },
+    hi: Num { v: 0, big: Int { small: 0, big: 0 }, wide: false }
+}
+
+/// `a == b` (Python tuple equality).
+pub fn iv_eq(z: &Ints, a: Iv, b: Iv) bool { neq(z, a.lo, b.lo) and neq(z, a.hi, b.hi) }
+
+// port-partial: ranges.is_empty (8u in progress)
+pub fn is_empty(z: &Ints, iv: Iv) bool { nlt(z, iv.hi, iv.lo) }
+
+// port-partial: ranges.join_iv (8u in progress)
+/// The interval hull (an empty side is ignored).
+pub fn join_iv(z: &Ints, a: Iv, b: Iv) Iv {
+    if is_empty(z, a) { return b }
+    if is_empty(z, b) { return a }
+    var lo = a.lo
+    if nlt(z, b.lo, lo) { lo = b.lo }
+    var hi = a.hi
+    if nlt(z, hi, b.hi) { hi = b.hi }
+    Iv { lo: lo, hi: hi }
+}
+
+// port-partial: ranges.meet_iv (8u in progress)
+/// The intersection (EMPTY if disjoint).
+pub fn meet_iv(z: &Ints, a: Iv, b: Iv) Iv {
+    var lo = a.lo
+    if nlt(z, lo, b.lo) { lo = b.lo }
+    var hi = a.hi
+    if nlt(z, b.hi, hi) { hi = b.hi }
+    if nlt(z, hi, lo) { return EMPTY }
+    Iv { lo: lo, hi: hi }
+}
+
+// port-partial: ranges.subset_iv (8u in progress)
+pub fn subset_iv(z: &Ints, a: Iv, b: Iv) bool {
+    if is_empty(z, a) { return true }
+    nle(z, b.lo, a.lo) and nle(z, a.hi, b.hi)
+}
+
+// port-partial: ranges.widen_iv (8u in progress)
+/// Standard widening to the type bounds: a bound of `new` beyond `old`'s
+/// jumps to `bound`'s.
+pub fn widen_iv(z: &Ints, old: Iv, new: Iv, bound: Iv) Iv {
+    if is_empty(z, old) { return new }
+    if is_empty(z, new) { return old }
+    var lo = old.lo
+    if nlt(z, new.lo, old.lo) { lo = bound.lo }
+    var hi = old.hi
+    if nlt(z, old.hi, new.hi) { hi = bound.hi }
+    Iv { lo: lo, hi: hi }
+}
+
+// port-partial: ranges.narrow_iv (8u in progress)
+/// Standard narrowing: a bound of `old` still at the type bound (it was
+/// widened) takes `new`'s.
+pub fn narrow_iv(z: &Ints, old: Iv, new: Iv, bound: Iv) Iv {
+    if is_empty(z, old) or is_empty(z, new) { return new }
+    var lo = old.lo
+    if neq(z, old.lo, bound.lo) { lo = new.lo }
+    var hi = old.hi
+    if neq(z, old.hi, bound.hi) { hi = new.hi }
+    if nlt(z, hi, lo) { return EMPTY }
+    Iv { lo: lo, hi: hi }
+}
+
+// port-partial: ranges.add_iv (8u in progress)
+pub fn add_iv(z: &mut Ints, a: Iv, b: Iv) AllocError!Iv {
+    Ok(Iv { lo: nadd(z, a.lo, b.lo)?, hi: nadd(z, a.hi, b.hi)? })
+}
+
+// port-partial: ranges.sub_iv (8u in progress)
+pub fn sub_iv(z: &mut Ints, a: Iv, b: Iv) AllocError!Iv {
+    Ok(Iv { lo: nsub(z, a.lo, b.hi)?, hi: nsub(z, a.hi, b.lo)? })
+}
+
+// port-partial: ranges.hull4 (8u in progress)
+pub fn hull4(z: &Ints, p: Num, q: Num, r: Num, s: Num) Iv {
+    var lo = p
+    var hi = p
+    for v in [q, r, s] {
+        if nlt(z, v, lo) { lo = v }
+        if nlt(z, hi, v) { hi = v }
+    }
+    Iv { lo: lo, hi: hi }
+}
+
+// port-partial: ranges.mul_iv (8u in progress)
+pub fn mul_iv(z: &mut Ints, a: Iv, b: Iv) AllocError!Iv {
+    let p = nmul(z, a.lo, b.lo)?
+    let q = nmul(z, a.lo, b.hi)?
+    let r = nmul(z, a.hi, b.lo)?
+    let s = nmul(z, a.hi, b.hi)?
+    Ok(hull4(z, p, q, r, s))
+}
+
+// port-partial: ranges.neg_iv (8u in progress)
+pub fn neg_iv(z: &mut Ints, a: Iv) AllocError!Iv {
+    Ok(Iv { lo: nneg(z, a.hi)?, hi: nneg(z, a.lo)? })
+}
+
+// port-partial: ranges.trunc_div (8u in progress)
+/// Truncating division; `b` is not 0 (0 when it is).
+pub fn trunc_div(z: &mut Ints, a: Num, b: Num) AllocError!Num {
+    let x = nabs(z, a)?
+    let y = nabs(z, b)?
+    let q = nfloordiv(z, x, y)? ?? Num.of(0)
+    if (nsign(z, a) < 0) != (nsign(z, b) < 0) { return nneg(z, q) }
+    Ok(q)
+}
+
+// port-partial: ranges.div_iv (8u in progress)
+/// Truncating division by a divisor interval that excludes 0: the
+/// quotient's extremes are at the corners.
+pub fn div_iv(z: &mut Ints, a: Iv, b: Iv) AllocError!Iv {
+    let p = trunc_div(z, a.lo, b.lo)?
+    let q = trunc_div(z, a.lo, b.hi)?
+    let r = trunc_div(z, a.hi, b.lo)?
+    let s = trunc_div(z, a.hi, b.hi)?
+    Ok(hull4(z, p, q, r, s))
+}
+
+// port-partial: ranges.rem_iv (8u in progress)
+/// Truncating remainder by a divisor interval that excludes 0: its sign is
+/// the dividend's and its magnitude is below the divisor's largest.
+pub fn rem_iv(z: &mut Ints, a: Iv, b: Iv) AllocError!Iv {
+    let al = nabs(z, b.lo)?
+    let ah = nabs(z, b.hi)?
+    var big = al
+    if nlt(z, big, ah) { big = ah }
+    var small = al
+    if nlt(z, ah, small) { small = ah }
+    if nsign(z, a.lo) >= 0 and nlt(z, a.hi, small) { return Ok(a) }
+    let nlo = nneg(z, a.lo)?
+    if nsign(z, a.hi) <= 0 and nlt(z, nlo, small) { return Ok(a) }
+    let bm1 = nplus(z, big, -1)?
+    var lo = Num.of(0)
+    if nsign(z, a.lo) < 0 {
+        lo = a.lo
+        let m = nneg(z, bm1)?
+        if nlt(z, lo, m) { lo = m }
+    }
+    var hi = Num.of(0)
+    if nsign(z, a.hi) > 0 {
+        hi = a.hi
+        if nlt(z, bm1, hi) { hi = bm1 }
+    }
+    Ok(Iv { lo: lo, hi: hi })
+}
+
+// port-partial: ranges.bit_width (8u in progress)
+/// Number of bits of a non-negative int (0 for 0).
+pub fn bit_width(z: &Ints, v: Num) u64 {
+    if nsign(z, v) <= 0 { return 0 }
+    if v.wide { return z.bit_length(v.big) }
+    var x = v.v
+    var n: u64 = 0
+    while x > 0 {
+        x = x >> 1
+        n = n +% 1
+    }
+    n
+}
+
+// port-partial: ranges.and_iv (8u in progress)
+/// `a & b`: a non-negative operand bounds the result (a mask).
+pub fn and_iv(z: &Ints, a: Iv, b: Iv, bound: Iv) Iv {
+    let zero = Num.of(0)
+    if nsign(z, a.lo) >= 0 and nsign(z, b.lo) >= 0 {
+        var hi = a.hi
+        if nlt(z, b.hi, hi) { hi = b.hi }
+        return Iv { lo: zero, hi: hi }
+    }
+    if nsign(z, a.lo) >= 0 { return Iv { lo: zero, hi: a.hi } }
+    if nsign(z, b.lo) >= 0 { return Iv { lo: zero, hi: b.hi } }
+    if nsign(z, a.hi) < 0 and nsign(z, b.hi) < 0 {
+        var hi = a.hi
+        if nlt(z, b.hi, hi) { hi = b.hi }
+        return Iv { lo: bound.lo, hi: hi }
+    }
+    bound
+}
+
+// port-partial: ranges.or_xor_iv (8u in progress)
+pub fn or_xor_iv(z: &mut Ints, a: Iv, b: Iv, is_or: bool, bound: Iv) AllocError!Iv {
+    if nsign(z, a.lo) < 0 or nsign(z, b.lo) < 0 { return Ok(bound) }
+    var top = a.hi
+    if nlt(z, top, b.hi) { top = b.hi }
+    let bw = bit_width(z, top)
+    let p = nshl(z, Num.of(1), bw)?
+    let hi = nplus(z, p, -1)?
+    var lo = Num.of(0)
+    if is_or {
+        lo = a.lo
+        if nlt(z, lo, b.lo) { lo = b.lo }
+    }
+    Ok(Iv { lo: lo, hi: hi })
+}
+
+// port-partial: ranges.shl_iv (8u in progress)
+/// `a << s` with `s` in `[0, bits)`: exact when it fits the type, else the
+/// type bounds.
+pub fn shl_iv(z: &mut Ints, a: Iv, s: Iv, bound: Iv) AllocError!Iv {
+    let s0 = shift_amount(s.lo) ?? return Ok(bound)
+    let s1 = shift_amount(s.hi) ?? return Ok(bound)
+    let p = nshl(z, a.lo, s0)?
+    let q = nshl(z, a.lo, s1)?
+    let r = nshl(z, a.hi, s0)?
+    let t = nshl(z, a.hi, s1)?
+    let h = hull4(z, p, q, r, t)
+    if subset_iv(z, h, bound) { return Ok(h) }
+    Ok(bound)
+}
+
+// port-partial: ranges.shr_iv (8u in progress)
+/// `a >> s` with `s` in `[0, bits)`: floor division by `2^s` (Python's
+/// `>>`), monotone in both operands.
+pub fn shr_iv(z: &mut Ints, a: Iv, s: Iv) AllocError!Iv {
+    // An amount beyond u32 shifts every value to 0 or -1 (as Python does).
+    let s0 = shift_amount(s.lo) ?? 0xffff_ffff
+    let s1 = shift_amount(s.hi) ?? 0xffff_ffff
+    let p = nshr(z, a.lo, s0)?
+    let q = nshr(z, a.lo, s1)?
+    let r = nshr(z, a.hi, s0)?
+    let t = nshr(z, a.hi, s1)?
+    Ok(hull4(z, p, q, r, t))
+}
+
+// port-partial: ranges.fmt_iv (8u in progress)
+/// `[lo, hi]`, or `(no value)`.
+pub fn fmt_iv(z: &mut Ints, out: &mut List(u8), iv: Iv) AllocError!void {
+    if is_empty(z, iv) { return out.extend_from_slice("(no value)") }
+    out.push(b'[')?
+    write_num(z, out, iv.lo)?
+    out.extend_from_slice(", ")?
+    write_num(z, out, iv.hi)?
+    out.push(b']')
+}
+
+// port-partial: ranges.exclude (8u in progress)
+/// `x` without the single value of `y` (only at an end of `x`).
+pub fn exclude(z: &mut Ints, x: Iv, y: Iv) AllocError!Iv {
+    if is_empty(z, x) or not neq(z, y.lo, y.hi) { return Ok(x) }
+    let c = y.lo
+    if neq(z, x.lo, c) and neq(z, x.hi, c) { return Ok(EMPTY) }
+    if neq(z, x.lo, c) { return Ok(Iv { lo: nplus(z, c, 1)?, hi: x.hi }) }
+    if neq(z, x.hi, c) { return Ok(Iv { lo: x.lo, hi: nplus(z, c, -1)? }) }
+    Ok(x)
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+// from: ranges.DEREF_CODE
+pub const DEREF_CODE: i32 = 3
+// from: ranges.SLICE_LEN_CODE
+pub const SLICE_LEN_CODE: i32 = 4
+// from: ranges.REL_MARK
+pub const REL_MARK: i32 = -1
+
+// port-partial: ranges.field_code (8u in progress)
+pub fn field_code(i: u32) i32 { ((i as i64) *% 4).truncate(i32) }
+
+// port-partial: ranges.elem_code (8u in progress)
+pub fn elem_code(i: u32) i32 { ((i as i64) *% 4 +% 1).truncate(i32) }
+
+// port-partial: ranges.variant_code (8u in progress)
+pub fn variant_code(i: u32) i32 { ((i as i64) *% 4 +% 2).truncate(i32) }
+
+/// Python's `c % 4` (floors: -1 % 4 == 3).
+pub fn code_mod4(c: i32) i32 { ((c % 4) +% 4) % 4 }
+
+/// Python's `c // 4` (floors: -1 // 4 == -1).
+pub fn code_div4(c: i32) i32 { (c -% code_mod4(c)) / 4 }
+
+/// A place key: an interned tuple of codes (D-961).
+pub const Key = struct {
+    pub id: u32,
+}
+
+/// The key interner of one compilation.  Linear: `deinit`.
+pub const Keys = linear struct {
+    names: Interner,
+    buf: List(u8),
+
+    const Self = @This()
+
+    /// The interner, with `()` as `Key { id: 0 }`.
+    pub fn init(alloc: Allocator) AllocError!Keys {
+        var ks = Keys { names: Interner.init(alloc), buf: List(u8).init(alloc) }
+        match ks.names.intern("") {
+            Ok(_) => Ok(ks),
+            Err(e) => {
+                ks.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Keys { names, buf } = self
+        names.deinit()
+        buf.deinit()
+    }
+
+    /// `len(key)`.
+    pub fn len(self: &Self, k: Key) usize { self.names.text(Name { id: k.id }).len / 4 }
+
+    /// `key[i]` (0 when out of range).
+    pub fn at(self: &Self, k: Key, i: usize) i32 {
+        let t = self.names.text(Name { id: k.id })
+        let b = t.slice(i *% 4, i *% 4 +% 4) ?? return 0
+        if b.len < 4 { return 0 }
+        let u = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)
+        u.bit_cast(i32)
+    }
+
+    fn put(self: &mut Self, c: i32) AllocError!void {
+        let u = c.bit_cast(u32)
+        self.buf.push(u.truncate(u8))?
+        self.buf.push((u >> 8).truncate(u8))?
+        self.buf.push((u >> 16).truncate(u8))?
+        self.buf.push((u >> 24).truncate(u8))
+    }
+
+    fn put_key(self: &mut Self, k: Key, from: usize, to: usize) AllocError!void {
+        var i = from
+        while i < to {
+            let c = self.at(k, i)
+            self.put(c)?
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    fn commit(self: &mut Self) AllocError!Key {
+        let n = self.names.intern(self.buf.as_slice())?
+        Ok(Key { id: n.id })
+    }
+
+    /// `key[from:to]`.
+    pub fn slice(self: &mut Self, k: Key, from: usize, to: usize) AllocError!Key {
+        self.buf.clear()
+        self.put_key(k, from, to)?
+        self.commit()
+    }
+
+    /// `key + (c,)`.
+    pub fn push(self: &mut Self, k: Key, c: i32) AllocError!Key {
+        self.buf.clear()
+        self.put_key(k, 0, self.len(k))?
+        self.put(c)?
+        self.commit()
+    }
+
+    /// `a + b`.
+    pub fn concat(self: &mut Self, a: Key, b: Key) AllocError!Key {
+        self.buf.clear()
+        self.put_key(a, 0, self.len(a))?
+        self.put_key(b, 0, self.len(b))?
+        self.commit()
+    }
+
+    /// The tuple order of Python (`a < b` as -1, `==` 0, `>` 1).
+    pub fn cmp(self: &Self, a: Key, b: Key) i32 {
+        let n = self.len(a)
+        let m = self.len(b)
+        var i: usize = 0
+        while i < n and i < m {
+            let x = self.at(a, i)
+            let y = self.at(b, i)
+            if x < y { return -1 }
+            if x > y { return 1 }
+            i = i +% 1
+        }
+        if n < m { -1 } else if n > m { 1 } else { 0 }
+    }
+}
+
+// from: ranges.EMPTY_KEY (`()`)
+pub const ROOT: Key = Key { id: 0 }
+
+/// A tracked place `(local, key)`; a relational fact's place too (D-121).
+pub const Place = struct {
+    pub local: u32,
+    pub key: Key,
+}
+
+pub fn place_eq(a: Place, b: Place) bool { a.local == b.local and a.key.id == b.key.id }
+
+// port-partial: ranges.has_prefix (8u in progress)
+pub fn has_prefix(ks: &Keys, key: Key, prefix: Key) bool {
+    let n = ks.len(prefix)
+    if ks.len(key) < n { return false }
+    var i: usize = 0
+    while i < n {
+        if ks.at(key, i) != ks.at(prefix, i) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port-partial: ranges.rel_split (8u in progress)
+/// The position of `REL_MARK` in `key`, or -1 for a plain place.
+pub fn rel_split(ks: &Keys, key: Key) i64 {
+    let n = ks.len(key)
+    var i: usize = 0
+    while i < n {
+        if ks.at(key, i) == REL_MARK { return i64.try_from(i) ?? -1 }
+        i = i +% 1
+    }
+    -1
+}
+
+// port-partial: ranges.rel_key (8u in progress)
+/// The key, under the owner's local, of `target - owner`.
+pub fn rel_key(ks: &mut Keys, okey: Key, target: Place) AllocError!Key {
+    let a = ks.push(okey, REL_MARK)?
+    let b = ks.push(a, i32.try_from(target.local) ?? 0)?
+    ks.concat(b, target.key)
+}
+
+// port-partial: ranges.rel_target (8u in progress)
+/// The target place of a relational key, or None.
+pub fn rel_target(ks: &mut Keys, key: Key) AllocError!?Place {
+    let i = rel_split(ks, key)
+    if i < 0 { return Ok(None) }
+    let at = usize.try_from(i) ?? return Ok(None)
+    let local = u32.try_from(ks.at(key, at +% 1)) ?? 0
+    let rest = ks.slice(key, at +% 2, ks.len(key))?
+    Ok(Some(Place { local: local, key: rest }))
+}
+
+// port-partial: ranges.rel_into (8u in progress)
+/// `key` is a relational fact about `(local, prefix)` or a part of it.
+pub fn rel_into(ks: &mut Keys, key: Key, local: u32, prefix: Key) AllocError!bool {
+    match rel_target(ks, key)? {
+        Some(t) => Ok(t.local == local and has_prefix(ks, t.key, prefix)),
+        None => Ok(false),
+    }
+}
+
+// port-partial: ranges.in_payload (8u in progress)
+/// The place is (inside) a variant's payload: EMPTY is a value there (for
+/// a relational fact: its owner is).
+pub fn in_payload(ks: &Keys, key: Key) bool {
+    let n = ks.len(key)
+    var i: usize = 0
+    while i < n {
+        let code = ks.at(key, i)
+        if code == REL_MARK { return false }
+        if code_mod4(code) == 2 { return true }
+        i = i +% 1
+    }
+    false
+}
+
+// port-partial: ranges.fact_live (8u in progress)
+/// The place of a fact (both places of a relational one) is live.
+pub fn fact_live(ks: &mut Keys, place: Place, live: &List(u64)) AllocError!bool {
+    if not bit_in(live, place.local) { return Ok(false) }
+    match rel_target(ks, place.key)? {
+        None => Ok(true),
+        Some(t) => Ok(bit_in(live, t.local)),
+    }
+}
+
+// port-partial: ranges.fact_on (8u in progress)
+/// The fact on `place` is about `(local, key)` or a part of it (either side
+/// of a relational fact).
+pub fn fact_on(ks: &mut Keys, place: Place, local: u32, key: Key) AllocError!bool {
+    if place.local == local and has_prefix(ks, place.key, key) { return Ok(true) }
+    rel_into(ks, place.key, local, key)
+}
+
+// port-partial: ranges.same_gone (8u in progress)
+pub fn same_gone(ks: &Keys, place: Place, local: i64, key: Key, live: &List(u64)) bool {
+    if local >= 0 {
+        return (place.local as i64) == local and has_prefix(ks, place.key, key)
+    }
+    not bit_in(live, place.local)
+}
+
+// ---------------------------------------------------------------------------
+// Bit sets (charmi0's int bit sets as u64 words)
+
+/// `(v >> i) & 1`.
+pub fn bit_in(v: &List(u64), i: u32) bool {
+    let w = *(v.get((i >> 6) as usize) ?? return false)
+    (w >> ((i & 63) as u64)) & 1 == 1
+}
+
+/// `v |= 1 << i`.
+pub fn bit_set(v: &mut List(u64), i: u32) AllocError!void {
+    let wi = (i >> 6) as usize
+    while v.len() <= wi { v.push(0)? }
+    match v.get_mut(wi) {
+        Some(w) => { *w = *w | ((1 as u64) << ((i & 63) as u64)) },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: ranges.bits_of (8u in progress)
+/// The members of a bit set, lowest first.
+pub fn bits_of(v: &List(u64), out: &mut List(u32)) AllocError!void {
+    var wi: usize = 0
+    for w0 in v.iter() {
+        var w = *w0
+        var b: u32 = 0
+        while w != 0 {
+            if w & 1 == 1 { out.push(((wi *% 64) +% (b as usize)).truncate(u32))? }
+            w = w >> 1
+            b = b +% 1
+        }
+        wi = wi +% 1
+    }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Facts and preds (D-962): a facts dict of charmi0 (`{(local, key): iv}` or
+// None) is an immutable run of a `FactPool`, in dict order.  Runs are
+// built at the pool's tail (`fact_put` moves a run there first), so a dict
+// built by `add_fact` / `meet_facts` keeps Python's insertion order; a pred
+// side holds at most `MAX_PRED_FACTS`, so lookups scan.
+
+/// One entry of a facts dict.
+pub const Fact = struct {
+    pub place: Place,
+    pub iv: Iv,
+}
+
+/// A facts dict: `start .. start + len` of `FactPool.items`; `none` is
+/// charmi0's None (that value of the bool is impossible).
+pub const Facts = struct {
+    pub start: u32,
+    pub len: u32,
+    pub none: bool,
+}
+
+pub const NO_FACTS: Facts = Facts { start: 0, len: 0, none: true }
+pub const EMPTY_FACTS: Facts = Facts { start: 0, len: 0, none: false }
+
+/// The fact runs of one compilation.  Linear: `deinit`.
+pub const FactPool = linear struct {
+    pub items: List(Fact),
+
+    const Self = @This()
+
+    pub fn init(alloc: Allocator) FactPool { FactPool { items: List(Fact).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let FactPool { items } = self
+        items.deinit()
+    }
+
+    /// The `i`th entry of `f`.
+    pub fn at(self: &Self, f: Facts, i: u32) ?Fact {
+        if i >= f.len { return None }
+        let e = self.items.get((f.start as usize) +% (i as usize)) ?? return None
+        Some(*e)
+    }
+
+    /// `f.get(place)`.
+    pub fn get(self: &Self, f: Facts, place: Place) ?Iv {
+        var i: u32 = 0
+        while i < f.len {
+            let e = self.at(f, i) ?? return None
+            if place_eq(e.place, place) { return Some(e.iv) }
+            i = i +% 1
+        }
+        None
+    }
+
+    fn at_tail(self: &Self, f: Facts) bool {
+        (f.start as usize) +% (f.len as usize) == self.items.len()
+    }
+
+    /// A new empty dict at the tail.
+    pub fn fresh(self: &Self) Facts {
+        Facts { start: self.items.len().truncate(u32), len: 0, none: false }
+    }
+
+    /// `f[place] = iv` (a new key goes last); `f` is moved to the tail first
+    /// when another run follows it.
+    pub fn put(self: &mut Self, f: &mut Facts, place: Place, iv: Iv) AllocError!void {
+        var i: u32 = 0
+        while i < f.len {
+            let j = (f.start as usize) +% (i as usize)
+            match self.items.get_mut(j) {
+                Some(e) => if place_eq(e.place, place) {
+                    e.iv = iv
+                    return Ok({})
+                },
+                None => {},
+            }
+            i = i +% 1
+        }
+        if not self.at_tail(*f) {
+            let start = self.items.len()
+            var k: u32 = 0
+            while k < f.len {
+                let e = self.at(*f, k) ?? break
+                self.items.push(e)?
+                k = k +% 1
+            }
+            f.start = start.truncate(u32)
+        }
+        self.items.push(Fact { place: place, iv: iv })?
+        f.len = f.len +% 1
+        f.none = false
+        Ok({})
+    }
+
+    /// Python `==` of two dicts (order-insensitive), None included.
+    pub fn equal(self: &Self, z: &Ints, a: Facts, b: Facts) bool {
+        if a.none or b.none { return a.none and b.none }
+        if a.len != b.len { return false }
+        var i: u32 = 0
+        while i < a.len {
+            let e = self.at(a, i) ?? return false
+            let o = self.get(b, e.place) ?? return false
+            if not iv_eq(z, o, e.iv) { return false }
+            i = i +% 1
+        }
+        true
+    }
+}
+
+// port-partial: ranges.cap_facts (8u in progress)
+/// At most `MAX_PRED_FACTS` facts (the first ones; D-118).
+pub fn cap_facts(f: Facts) Facts {
+    if f.none or (f.len as usize) <= MAX_PRED_FACTS { return f }
+    Facts { start: f.start, len: MAX_PRED_FACTS.truncate(u32), none: false }
+}
+
+// port-partial: ranges.Pred (8u in progress)
+/// What a `bool` value implies: facts that hold when it is true / false
+/// (`none`: that value is impossible).  Immutable: states share them.
+pub const Pred = struct {
+    pub when_true: Facts,
+    pub when_false: Facts,
+
+    // port-partial: ranges.Pred.__init__ (8u in progress)
+    pub fn new(when_true: Facts, when_false: Facts) Pred {
+        Pred { when_true: cap_facts(when_true), when_false: cap_facts(when_false) }
+    }
+}
+
+// port-partial: ranges.preds_equal (8u in progress)
+pub fn preds_equal(fp: &FactPool, z: &Ints, a: Pred, b: Pred) bool {
+    fp.equal(z, a.when_true, b.when_true) and fp.equal(z, a.when_false, b.when_false)
+}
+
+// port-partial: ranges.add_fact (8u in progress)
+pub fn add_fact(
+    fp: &mut FactPool,
+    z: &Ints,
+    facts: &mut Facts,
+    k: ?Place,
+    cur: Iv,
+    narrowed0: Iv,
+) AllocError!void {
+    let place = k ?? return Ok({})
+    if iv_eq(z, narrowed0, cur) { return Ok({}) }
+    var narrowed = narrowed0
+    match fp.get(*facts, place) {
+        Some(old) => { narrowed = meet_iv(z, old, narrowed) },
+        None => {},
+    }
+    fp.put(facts, place, narrowed)
+}
+
+// port-partial: ranges.meet_facts (8u in progress)
+/// Facts that hold if both `ca` and `cb` hold.
+pub fn meet_facts(fp: &mut FactPool, z: &Ints, ca: Facts, cb: Facts) AllocError!Facts {
+    if ca.none or cb.none { return Ok(NO_FACTS) }
+    var res = fp.fresh()
+    var i: u32 = 0
+    while i < ca.len {
+        let e = fp.at(ca, i) ?? break
+        fp.put(&mut res, e.place, e.iv)?
+        i = i +% 1
+    }
+    i = 0
+    while i < cb.len {
+        let e = fp.at(cb, i) ?? break
+        match fp.get(res, e.place) {
+            None => fp.put(&mut res, e.place, e.iv)?,
+            Some(old) => fp.put(&mut res, e.place, meet_iv(z, old, e.iv))?,
+        }
+        i = i +% 1
+    }
+    Ok(res)
+}
+
+// port-partial: ranges.prune_facts (8u in progress)
+/// `facts` without those on dead locals (the same run if none).
+pub fn prune_facts(
+    fp: &mut FactPool,
+    ks: &mut Keys,
+    facts: Facts,
+    live: &List(u64),
+) AllocError!Facts {
+    if facts.none { return Ok(facts) }
+    var hit = false
+    var i: u32 = 0
+    while i < facts.len {
+        let e = fp.at(facts, i) ?? break
+        if not fact_live(ks, e.place, live)? {
+            hit = true
+            break
+        }
+        i = i +% 1
+    }
+    if not hit { return Ok(facts) }
+    var res = fp.fresh()
+    i = 0
+    while i < facts.len {
+        let e = fp.at(facts, i) ?? break
+        if fact_live(ks, e.place, live)? { fp.put(&mut res, e.place, e.iv)? }
+        i = i +% 1
+    }
+    Ok(res)
+}
+
+// port-partial: ranges.kill_facts (8u in progress)
+/// `facts` without those on `(local, key)` and its parts (the same run
+/// when nothing is removed).
+pub fn kill_facts(
+    fp: &mut FactPool,
+    ks: &mut Keys,
+    facts: Facts,
+    local: u32,
+    key: Key,
+) AllocError!Facts {
+    if facts.none { return Ok(facts) }
+    var hit = false
+    var i: u32 = 0
+    while i < facts.len {
+        let e = fp.at(facts, i) ?? break
+        if fact_on(ks, e.place, local, key)? {
+            hit = true
+            break
+        }
+        i = i +% 1
+    }
+    if not hit { return Ok(facts) }
+    var res = fp.fresh()
+    i = 0
+    while i < facts.len {
+        let e = fp.at(facts, i) ?? break
+        if not fact_on(ks, e.place, local, key)? { fp.put(&mut res, e.place, e.iv)? }
+        i = i +% 1
+    }
+    Ok(res)
+}
+
+// port-partial: ranges.rename_facts (8u in progress)
+/// Facts of a pred copied from `src`'s parts to `dst`'s: facts on `src`
+/// parts move to the matching `dst` parts, facts on other parts of `dst`
+/// (overwritten by the copy) are dropped.
+pub fn rename_facts(
+    fp: &mut FactPool,
+    ks: &mut Keys,
+    facts: Facts,
+    src: u32,
+    skey: Key,
+    dst: u32,
+    dprefix: Key,
+    dkey: Key,
+) AllocError!Facts {
+    if facts.none { return Ok(facts) }
+    var res = fp.fresh()
+    let n = ks.len(skey)
+    var i: u32 = 0
+    while i < facts.len {
+        let e = fp.at(facts, i) ?? break
+        i = i +% 1
+        if rel_into(ks, e.place.key, dst, dkey)? { continue }
+        if e.place.local == src and has_prefix(ks, e.place.key, skey) {
+            let tail = ks.slice(e.place.key, n, ks.len(e.place.key))?
+            let nk = ks.concat(dprefix, tail)?
+            fp.put(&mut res, Place { local: dst, key: nk }, e.iv)?
+        } else if e.place.local == dst and has_prefix(ks, e.place.key, dkey) {
+            continue
+        } else {
+            fp.put(&mut res, e.place, e.iv)?
+        }
+    }
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "python floor ops on codes" {
+    testing.expect(code_mod4(REL_MARK) == 3)?
+    testing.expect(code_div4(REL_MARK) == -1)?
+    testing.expect(code_mod4(6) == 2 and code_div4(6) == 1)?
+    testing.expect(code_mod4(-6) == 2 and code_div4(-6) == -2)?
+}
+
+test "interval ops" {
+    var z = Ints.init(heap.page())
+    let r = iv_cases(&mut z)
+    z.deinit()
+    testing.expect(r?)?
+}
+
+fn iv_cases(z: &mut Ints) AllocError!bool {
+    var ok = true
+    ok = ok and iv_eq(z, join_iv(z, Iv.of(1, 3), Iv.of(-2, 2)), Iv.of(-2, 3))
+    ok = ok and is_empty(z, meet_iv(z, Iv.of(1, 3), Iv.of(4, 5)))
+    let t_div_iv = div_iv(z, Iv.of(-7, 7), Iv.of(2, 3))?
+    ok = ok and iv_eq(z, t_div_iv, Iv.of(-3, 3))
+    let t_rem_iv = rem_iv(z, Iv.of(-7, 7), Iv.of(2, 3))?
+    ok = ok and iv_eq(z, t_rem_iv, Iv.of(-2, 2))
+    let t_trunc_div = trunc_div(z, Num.of(-7), Num.of(2))?
+    ok = ok and neq(z, t_trunc_div, Num.of(-3))
+    // u128 * u128 leaves i128 and comes back.
+    let m = Num.of(170141183460469231731687303715884105727)
+    let p = mul_iv(z, Iv { lo: m, hi: m }, Iv.of(4, 4))?
+    ok = ok and p.lo.wide
+    let back = nsub(z, p.lo, p.lo)?
+    ok = ok and not back.wide and back.v == 0
+    var out = List(u8).init(heap.page())
+    let w = fmt_iv(z, &mut out, Iv.of(-3, 1 << 100))
+    let shown = mem.eql(u8, out.as_slice(), "[-3, 1267650600228229401496703205376]")
+    out.deinit()
+    w?
+    ok = ok and shown
+    let t_or_xor_iv = or_xor_iv(z, Iv.of(1, 5), Iv.of(2, 9), true, Iv.of(0, 255))?
+    ok = ok and iv_eq(z, t_or_xor_iv, Iv.of(2, 15))
+    Ok(ok)
+}
+
+test "keys" {
+    var ks = Keys.init(heap.page())?
+    let r = key_cases(&mut ks)
+    ks.deinit()
+    testing.expect(r?)?
+}
+
+fn key_cases(ks: &mut Keys) AllocError!bool {
+    let a = ks.push(ROOT, field_code(1))?
+    let b = ks.push(a, variant_code(0))?
+    let r = rel_key(ks, b, Place { local: 7, key: a })?
+    let t = rel_target(ks, r)? ?? return Ok(false)
+    Ok(
+        has_prefix(ks, b, a) and
+            not has_prefix(ks, a, b) and
+            in_payload(ks, b) and
+            not in_payload(ks, a) and
+            t.local == 7 and
+            t.key.id == a.id and
+            rel_split(ks, r) == 2 and
+            rel_into(ks, r, 7, ROOT)? and
+            ks.cmp(a, b) < 0,
+    )
+}
+
+test "facts keep dict order" {
+    var z = Ints.init(heap.page())
+    var fp = FactPool.init(heap.page())
+    let r = fact_cases(&mut fp, &z)
+    fp.deinit()
+    z.deinit()
+    testing.expect(r?)?
+}
+
+fn fact_cases(fp: &mut FactPool, z: &Ints) AllocError!bool {
+    let p = Place { local: 1, key: ROOT }
+    let q = Place { local: 2, key: ROOT }
+    var a = fp.fresh()
+    add_fact(fp, z, &mut a, Some(p), Iv.of(0, 9), Iv.of(0, 3))?
+    var b = fp.fresh()
+    add_fact(fp, z, &mut b, Some(q), Iv.of(0, 9), Iv.of(5, 9))?
+    add_fact(fp, z, &mut b, Some(p), Iv.of(0, 9), Iv.of(2, 9))?
+    let m = meet_facts(fp, z, a, b)?
+    let e0 = fp.at(m, 0) ?? return Ok(false)
+    let e1 = fp.at(m, 1) ?? return Ok(false)
+    Ok(
+        m.len == 2 and
+            e0.place.local == 1 and
+            iv_eq(z, e0.iv, Iv.of(2, 3)) and
+            e1.place.local == 2 and
+            meet_facts(fp, z, a, NO_FACTS)?.none,
+    )
+}
