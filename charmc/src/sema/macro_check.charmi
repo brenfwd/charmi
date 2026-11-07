@@ -1,0 +1,528 @@
+// sema/macro_check: the Checker's macro rows (slice 8r; charmi0 sema.py
+// `soft_shadow_use` .. `report_splice_later`; spec 6.4; decisions
+// D-170..D-190, D-292).  Free functions over `ck: &mut Checker` (D-700).
+//
+// Messages are built in the checker's buffer (`state.say` / `state.take`)
+// and reported through `state.error_full`, as the rest of sema.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import lexer
+import lexer.TokList
+import macros
+import resolve
+import resolve.SymKind
+import sema.macro_util
+import sema.state
+import sema.state.Checker
+import std.collections.List
+import std.heap
+import std.mem
+import types
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn say(ck: &mut Checker, s: []u8) Abort!void { state.say(ck, s) }
+
+fn say_text(ck: &mut Checker, t: Text) Abort!void { state.say_text(ck, t) }
+
+fn take(ck: &mut Checker) Abort!Text { state.take(ck) }
+
+fn txt(ck: &mut Checker, s: []u8) Abort!Text { state.txt(ck, s) }
+
+fn say_sym(ck: &mut Checker, s: ast.Sym) Abort!void {
+    var b = List(u8).init(heap.page())
+    let r = oom(b.extend_from_slice(ck.ast.name(s)))
+    let r2 = match r { Ok(_) => say(ck, b.as_slice()), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+fn say_source(ck: &mut Checker, sp: Span) Abort!void {
+    var b = List(u8).init(heap.page())
+    let r = oom(b.extend_from_slice(source_text(&ck.ds, sp)))
+    let r2 = match r { Ok(_) => say(ck, b.as_slice()), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+/// The source text of `sp` (charmi0's `source_text`).
+pub fn source_text(ds: &diagnostics.Diagnostics, sp: Span) []u8 {
+    let t = ds.file_text(sp.file)
+    t.slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+fn unparen(ar: &ast.Ast, n: NodeId) NodeId {
+    var cur = n
+    while true {
+        match ar.get(cur) {
+            Some(x) => match x.kind {
+                Kind.Paren(p) => { cur = p.inner },
+                _ => break,
+            },
+            None => break,
+        }
+    }
+    cur
+}
+
+/// The `FnSym` of symbol `s`.
+fn fn_sym(ck: &Checker, s: SymId) ?resolve.FnSym {
+    match ck.res.sym(s)?.kind {
+        SymKind.Fn(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// The expansion index of hygiene id `hyg` (charmi0's `Checker.expansion`).
+pub fn expansion(ck: &Checker, hyg: u32) ?u32 {
+    if hyg == 0 or (hyg as usize) > ck.expansions.all.len() { return None }
+    Some(hyg - 1)
+}
+
+// port-partial: sema.Checker.soft_shadow_use (8r in progress)
+/// Records a use of the built-in `name` in a module one of whose on-demand
+/// imports has an item `name` (D-109, D-179).
+pub fn soft_shadow_use(ck: &mut Checker, name: []u8, span: Span) Abort!void {
+    let ms = ck.v.scope
+    let n = ck.res.stars.len()
+    var i: usize = 0
+    while i < n {
+        let st = *(ck.res.stars.get(i) ?? return Err(Abort.Internal))
+        i += 1
+        if st.owner != ms or st.target == ids.NONE { continue }
+        match st.kind { resolve.StarKind.Module => {}, _ => continue }
+        let s = ck.res.lookup(st.target, name) ?? continue
+        if not resolve.visible_from(&ck.res, &ck.ds, s, ms) { continue }
+        var b = List(u8).init(heap.page())
+        let r = resolve.star_text(&ck.ast, &st, &mut b)
+        let imp = match r { Ok(_) => ck.ds().text(b.as_slice()), Err(e) => Err(e) }
+        b.deinit()
+        let nt = txt(ck, name)?
+        return oom(ck.soft_shadows().push(state.SpanText2 { span: span, a: nt, b: imp? }))
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.note_soft_shadows (8r in progress)
+/// Adds the D-109 note to every error at a recorded soft-shadow use.
+pub fn note_soft_shadows(ck: &mut Checker) Abort!void {
+    var notes = List(Text).init(heap.page())
+    let r = note_soft_in(ck, &mut notes)
+    notes.deinit()
+    r
+}
+
+fn note_soft_in(ck: &mut Checker, notes: &mut List(Text)) Abort!void {
+    let n = ck.soft_shadows.len()
+    var i: usize = 0
+    while i < n {
+        let sh = *(ck.soft_shadows.get(i) ?? return Err(Abort.Internal))
+        i += 1
+        var path = List(u8).init(heap.page())
+        let imp_len = ck.ds.get_text(sh.b).len
+        let pr = oom(path.extend_from_slice(ck.ds.get_text(sh.b)))
+        if pr.is_ok() and imp_len >= 2 {
+            let ends = mem.eql(u8, path.as_slice().slice(imp_len - 2, imp_len) ?? "", ".*")
+            if ends { path.truncate(imp_len - 2) }
+        }
+        let p2 = match pr { Ok(_) => ck.ds().text(path.as_slice()), Err(e) => Err(e) }
+        path.deinit()
+        let ptext = p2?
+        say(ck, "`")?
+        say_text(ck, sh.a)?
+        say(ck, "` here is the built-in type of macros (spec 6.4): `import ")?
+        say_text(ck, sh.b)?
+        say(ck, "` has an item `")?
+        say_text(ck, sh.a)?
+        say(
+            ck,
+            "` too, but an on-demand import never supplies a built-in name (decisions D-109, D-170); import it by name, `import ",
+        )?
+        say_text(ck, ptext)?
+        say(ck, ".")?
+        say_text(ck, sh.a)?
+        say(ck, "`, to use it")?
+        let note = take(ck)?
+        let items = ck.ds.len()
+        var k: u32 = 0
+        while k < items {
+            let id = ck.ds.item(k)
+            k += 1
+            let d = *(ck.ds.get(id) ?? continue)
+            match d.severity { diagnostics.Severity.Error => {}, _ => continue }
+            if not d.has_span or d.span.file != sh.span.file or d.span.start != sh.span.start {
+                continue
+            }
+            ck.ds.notes_of(id, notes)?
+            var dup = false
+            for t in notes.as_slice() { if ck.ds.text_eq(t, note) { dup = true } }
+            if not dup { ck.ds().add_note(id, note)? }
+        }
+    }
+    Ok({})
+}
+
+/// The hygiene id of nominal type `t` (0: none).
+fn type_hygiene(ck: &Checker, t: TypeId) u32 {
+    match ck.ts.struct_of(t) {
+        Some(st) => st.hygiene,
+        None => match ck.ts.enum_of(t) { Some(e) => e.hygiene, None => 0 },
+    }
+}
+
+// port-partial: sema.Checker.self_owner (8r in progress)
+/// The type a `Self` written in hygiene context `hyg` names (D-185).
+pub fn self_owner(ck: &Checker, owner: TypeId, hyg: u32) TypeId {
+    if hyg == 0 { return owner }
+    if owner != ids.NONE and type_hygiene(ck, owner) == hyg { return owner }
+    match expansion(ck, hyg) {
+        Some(e) => {
+            let d = (ck.expansions.get(e) ?? return owner).def_owner
+            if d != ids.NONE { return d }
+        },
+        None => {},
+    }
+    owner
+}
+
+// port-partial: sema.Checker.check_rest_params (8r in progress)
+/// M006 for a misdeclared variadic parameter (D-292).
+pub fn check_rest_params(ck: &mut Checker, sym: SymId, d: &ast.FnDecl) Abort!void {
+    var params = List(NodeId).init(heap.page())
+    var pr: Abort!void = Ok({})
+    for p in ck.ast.list(d.params) { if pr.is_ok() { pr = oom(params.push(p)) } }
+    let r = if pr.is_ok() { rest_params_in(ck, sym, d, params.as_slice()) } else { pr }
+    params.deinit()
+    r
+}
+
+fn param_of(ck: &Checker, n: NodeId) ?ast.Param {
+    match ck.ast.get(n)?.kind {
+        Kind.Param(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn set_rest_error(ck: &mut Checker, sym: SymId) Abort!void {
+    var f = state.fn_sema(ck, sym)
+    f.rest_error = true
+    state.set_fn_sema(ck, sym, f)
+}
+
+fn rest_params_in(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, params: []NodeId) Abort!void {
+    var total: u32 = 0
+    for q in params {
+        match param_of(ck, q) { Some(p) => { if p.rest { total = total +% 1 } }, None => {} }
+    }
+    var count: u32 = 0
+    var i: usize = 0
+    while i < params.len {
+        let pn = params[i]
+        i += 1
+        let p = param_of(ck, pn) ?? continue
+        if not p.rest { continue }
+        count = count +% 1
+        if total > 1 and count == 1 {
+            set_rest_error(ck, sym)?
+            continue  // one M006 for the pair, at the second
+        }
+        let pspan = ck.ast.span(pn) ?? return Err(Abort.Internal)
+        let tspan = ck.ast.span(p.ty) ?? return Err(Abort.Internal)
+        var help = txt(
+            ck,
+            "write `comptime args: ..Ast(.Expr)` (or `..Tokens`) as the last parameter of a macro, a function returning `Tokens` or `Ast(K)` (spec 6.4)",
+        )?
+        var why = false
+        if count > 1 {
+            say(ck, "a macro takes at most one variadic parameter")?
+            why = true
+        } else if i != params.len {
+            say(ck, "the variadic parameter `")?
+            say_sym(ck, p.name)?
+            say(ck, "` must be the last parameter")?
+            why = true
+        } else if not p.is_comptime {
+            say(ck, "the variadic parameter `")?
+            say_sym(ck, p.name)?
+            say(ck, "` must be `comptime`")?
+            let msg = take(ck)?
+            say(ck, "write `comptime ")?
+            say_sym(ck, p.name)?
+            say(ck, ": ..")?
+            say_source(ck, tspan)?
+            say(ck, "`: its arguments are code (spec 6.4)")?
+            help = take(ck)?
+            say_text(ck, msg)?
+            why = true
+        } else if not macro_util.rest_elem_ok(&ck.ast, p.ty) {
+            say(ck, "a variadic parameter takes `..Ast(.Expr)` or `..Tokens`, not `..")?
+            say_source(ck, tspan)?
+            say(ck, "`")?
+            why = true
+        } else if not macro_util.returns_code(&ck.ast, d.ret) {
+            say(ck, "only a macro may take a variadic parameter, and `")?
+            let q = (fn_sym(ck, sym) ?? return Err(Abort.Internal)).qual_name
+            say_text(ck, q)?
+            say(ck, "` returns no code")?
+            help = txt(
+                ck,
+                "a macro is a comptime function returning `Tokens` or `Ast(K)`; a run-time function takes a slice instead (spec 6.4)",
+            )?
+            why = true
+        }
+        if why {
+            let msg = take(ck)?
+            let label = txt(ck, "invalid variadic parameter")?
+            state.error_full(
+                ck,
+                "M006",
+                msg,
+                Some(pspan),
+                label,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            set_rest_error(ck, sym)?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.file_tokens (8r in progress)
+/// The lexer tokens of `file`, lexed again once per file; the lexer's
+/// diagnostics (reported by the parse already) are dropped (D-292).
+pub fn file_tokens(ck: &mut Checker, file: u32) Abort!TokList {
+    match ck.relexed.get(&file) {
+        Some(l) => return Ok(l),
+        None => {},
+    }
+    let before = ck.ds.len()
+    let (ds, tk, _, _) = ck.code_parts()
+    let toks = lexer.lex(ds, tk, file)?
+    ds.truncate_items(before)
+    match ck.relexed().insert(file, toks) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    Ok(toks)
+}
+
+// port-partial: sema.Checker.arg_code (8r in progress)
+/// The code of argument `k` of `call` as a `Tokens` value (D-292): for a
+/// call in an expansion its original trees, else the tokens of its span in
+/// its file with the caller's context `ctx`.
+pub fn arg_code(ck: &mut Checker, call_n: NodeId, k: u32, ctx: Text) Abort!u32 {
+    let call = match ck.ast.get(call_n) {
+        Some(n) => match n.kind { Kind.Call(c) => c, _ => return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let a = *(ck.ast.list(call.args).get(k as usize) ?? return Err(Abort.Internal))
+    let asp = ck.ast.span(a) ?? return Err(Abort.Internal)
+    match call.arg_slots {
+        Some(slots) => {
+            if call.code_frag != 0 and (k as usize) < ck.ast.range_list(slots).len {
+                let s = *(ck.ast.range_list(slots).get(k as usize) ?? return Err(Abort.Internal))
+                let f = *(ck.code.frags.get((call.code_frag - 1) as usize)
+                    ?? return Err(Abort.Internal))
+                let t = macros.trees_between(ck.code(), &f, s.start, s.len)?
+                ck.code().default_span(t, macros.strip_link(asp))
+                return Ok(t)
+            }
+        },
+        None => {},
+    }
+    let ft = file_tokens(ck, asp.file)?
+    var within = List(u32).init(heap.page())
+    var laid = List(u32).init(heap.page())
+    let r = arg_code_in(ck, ft, asp, ctx, &mut within, &mut laid)
+    within.deinit()
+    laid.deinit()
+    r
+}
+
+fn arg_code_in(
+    ck: &mut Checker,
+    ft: TokList,
+    asp: Span,
+    ctx: Text,
+    within: &mut List(u32),
+    laid: &mut List(u32),
+) Abort!u32 {
+    macro_util.tokens_within(&ck.tk, ft, asp.start, asp.end, within)?
+    let (ds, tk, code, _) = ck.code_parts()
+    macro_util.paren_level_layout(ds, tk, within.as_slice(), laid)?
+    let l = tk.new_list(laid.as_slice())?
+    macros.raw_trees(ds, tk, code, l, ctx, true, asp)
+}
+
+// port-partial: sema.Checker.macro_signature (8r in progress)
+/// The macro's signature as one line (the source up to its body).
+pub fn macro_signature(ck: &mut Checker, sym: SymId) Abort!Text {
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let dsp = ck.ast.span(decl) ?? return Err(Abort.Internal)
+    var end = dsp.end
+    match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(d) => match d.body {
+                Some(b) => { end = (ck.ast.span(b) ?? dsp).start },
+                None => {},
+            },
+            _ => {},
+        },
+        None => {},
+    }
+    var out = List(u8).init(heap.page())
+    let r = signature_text(
+        ck,
+        Span { file: dsp.file, start: dsp.start, end: end, expansion: ids.NONE },
+        &mut out,
+    )
+    let t = match r { Ok(_) => ck.ds().text(out.as_slice()), Err(e) => Err(e) }
+    out.deinit()
+    t
+}
+
+fn is_ws(c: u8) bool { c == 32 or c == 9 or c == 10 or c == 13 or c == 11 or c == 12 }
+
+fn signature_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!void {
+    let text = source_text(&ck.ds, sp)
+    // `text.strip().split("\n")`, each line stripped, joined with spaces.
+    var a: usize = 0
+    var b = text.len
+    while a < b and is_ws(text[a]) { a += 1 }
+    while b > a and is_ws(text[b - 1]) { b -= 1 }
+    let body = text.slice(a, b) ?? ""
+    var first = true
+    var i: usize = 0
+    while i <= body.len {
+        var j = i
+        while j < body.len and body[j] != 10 { j += 1 }
+        var x = i
+        var y = j
+        while x < y and is_ws(*(body.get(x) ?? &0u8)) { x += 1 }
+        while y > x and is_ws(*(body.get(y -% 1) ?? &0u8)) { y -= 1 }
+        if not first { oom(out.push(32))? }
+        first = false
+        oom(out.extend_from_slice(body.slice(x, y) ?? ""))?
+        i = j + 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.macro_origin (8r in progress)
+/// The audit attribution of code expansion `exp` made (D-188; `exp` an
+/// index + 1, 0 none); `keyword` the `unsafe` token's span (D-430).
+pub fn macro_origin(ck: &Checker, exp: u32, keyword: ?Span) ?hir.MacroOrigin {
+    if exp == 0 { return None }
+    let e = ck.expansions.get(exp - 1)?
+    var sp = e.call
+    if e.has_def_span { sp = e.def_span }
+    Some(hir.MacroOrigin { macro: e.macro, def_span: sp, call: e.call, keyword: keyword })
+}
+
+// from: sema.MAX_EXPANSION_DEPTH
+pub const MAX_EXPANSION_DEPTH: u32 = 128
+// from: sema.SPLICE_UNITS
+pub const SPLICE_UNITS: u64 = 100
+// from: sema.SPLICE_TOKEN_UNITS
+pub const SPLICE_TOKEN_UNITS: u64 = 4
+
+// port-partial: sema.Checker.report_depth (8r in progress)
+/// M003 (D-187): the 129th nested expansion, once, at the outermost
+/// caller-written call, naming the chain.
+pub fn report_depth(ck: &mut Checker, parent: u32, sym: SymId) Abort!void {
+    let root = (ck.expansions.get(parent) ?? return Err(Abort.Internal)).root
+    match ck.expansions().get_mut(root) { Some(r) => { r.stopped = true }, None => {} }
+    var names = List(Text).init(heap.page())
+    let r = report_depth_in(ck, parent, root, sym, &mut names)
+    names.deinit()
+    r
+}
+
+fn report_depth_in(
+    ck: &mut Checker,
+    parent: u32,
+    root: u32,
+    sym: SymId,
+    names: &mut List(Text),
+) Abort!void {
+    var e = parent
+    while e != ids.NONE {
+        let x = *(ck.expansions.get(e) ?? break)
+        oom(names.push(x.macro))?
+        e = x.parent
+    }
+    let nn = names.len()
+    var lo: usize = 0
+    while lo < nn / 2 {
+        let a = *(names.get(lo) ?? break)
+        let b = *(names.get(nn -% 1 -% lo) ?? break)
+        match names.get_mut(lo) { Some(x) => { *x = b }, None => {} }
+        match names.get_mut(nn -% 1 -% lo) { Some(x) => { *x = a }, None => {} }
+        lo += 1
+    }
+    oom(names.push((fn_sym(ck, sym) ?? return Err(Abort.Internal)).qual_name))?
+    let n = names.len()
+    say(ck, "the expansions: ")?
+    var k: usize = 0
+    var first = true
+    while k < n {
+        if n > 8 and k == 4 {
+            say(ck, " -> ... (")?
+            state.say_u64(ck, (n - 8) as u64)?
+            say(ck, " more)")?
+            k = n - 4
+            continue
+        }
+        if not first { say(ck, " -> ")? }
+        first = false
+        say(ck, "`")?
+        say_text(ck, *(names.get(k) ?? return Err(Abort.Internal)))?
+        say(ck, "`")?
+        k += 1
+    }
+    let note = take(ck)?
+    say(ck, "macro expansion exceeds the depth limit of ")?
+    state.say_u64(ck, MAX_EXPANSION_DEPTH as u64)?
+    say(ck, " nested expansions")?
+    let msg = take(ck)?
+    let label = txt(ck, "expanding this call nests too deep")?
+    let help = txt(
+        ck,
+        "a macro whose expansion calls a macro (itself, or one that calls it back) must stop recursing; nothing more is expanded here (spec 6.4, decisions D-187)",
+    )?
+    let call = (ck.expansions.get(root) ?? return Err(Abort.Internal)).call
+    state.error_full(ck, "M003", msg, Some(call), label, &NO_LABELS, &[note], Some(help))
+}
+
+// port-partial: sema.Checker.report_splice_later (8r in progress)
+/// T015 (D-182): code is spliced only for a direct call of the macro.
+pub fn report_splice_later(ck: &mut Checker, sym: SymId, span: Span) Abort!void {
+    say(ck, "the code `")?
+    let q = (fn_sym(ck, sym) ?? return Err(Abort.Internal)).qual_name
+    say_text(ck, q)?
+    say(ck, "` returns is spliced only by a direct call of the macro")?
+    let msg = take(ck)?
+    let label = txt(ck, "code used as a run-time value")?
+    let help = txt(
+        ck,
+        "call the macro as `m(..)`, `module.m(..)` or `Type.m(..)`, or call it from comptime code and inspect the code there: `.to_text()`, `.len()`, `.parse(K)` (decisions D-182)",
+    )?
+    state.error_full(ck, "T015", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
