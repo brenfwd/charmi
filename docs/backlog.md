@@ -44,3 +44,65 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 - **tools/llvm_libc_probe.py counts std.llvm's LLVM-C API as C-library symbols** (found 2026-11-07, D-500): since
   8a, `extern "c"` blocks under std/llvm/ are read as libc needs, so `--archive` reports ~830 "missing" names
   (`LLVMBuildAdd` ...) under `<unistd.h>`.  Exclude std/llvm/ (as std/sys/macos.charmi's names are) and list it apart.
+
+### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
+
+Ranked as in the study's section 1.  Language-level first, then std, then docs.  None is scheduled; each needs a
+design decision before work starts (the study's section 6 lists the open questions).
+
+- ergonomics #1 (§3.1, highest), **`defer <call>` for linear values**: `defer x.deinit()` runs on every exit with
+  `errdefer`'s named-value / disarm rule (skipped when the value was consumed, L012 when only some paths consume it);
+  no implicit drop.  Evidence: 299 bare release statements, 143 `errdefer`s mostly paired with a tail `x.deinit()`,
+  duplicated cleanup cascades (server.charmi:244-279, tick.charmi:1192-1199).  Checker; reuses the errdefer machinery.
+- ergonomics #2 (§3.2, very high), **automatic error lifting on `?`** into the variant of the target error set that
+  wraps the source error (`Io(IoError)`; opt-in per variant), plus `AllocError` -> `OutOfMemory`.  Errors that hand a
+  linear value back stay explicit.  Evidence: 19 `Err(e) => return Err(X.Wrap(e))` arms, 33 `map_err`, 14 adapter fns
+  (`oom`, `oom_box`, `oom_chunk`, `proto`, `ior`, `nbt_error`, ...) used 64+ times.  Checker (typing of `?`).
+- ergonomics #3 (§3.3, very high), **pattern tests**: `let PAT = e else { <diverges> }`, `if PAT = e { }` and
+  `while PAT = e { }`, desugared to `match`; the `else` must bind the non-matching value unless every other variant
+  is a free value (linearity).  Evidence: 62 `None => {}`, 55 `Ok(_) => {}`, 15 `Err(_) => {}`, 8 `_ => return Err`
+  arms; Option matches nested 3-4 deep (tick.charmi:726-736).  Parser + desugar.
+- ergonomics #4 (§3.4, high), **`==` on payload-free enums and on slices** (`[]u8` with `mem.eql` semantics, or at
+  least a lint pointing at `mem.eql`).  Evidence: `(a as usize) == (b as usize)`, `WIRE: u32` magic tags instead of an
+  enum (types.charmi:43-54), 3 hand-written `mem_eq`/`eq`.  Also a lint for numeric ASCII where `b'x'` would do.
+- ergonomics #5 (§3.5, high), **comptime toolkit in `std.meta`**: comptime string concat / format / eq, matching on
+  type kind (`T.is(.Struct)`), a reflective struct constructor (so `gen_decode` need not be a macro), and user field
+  annotations.  codec.charmi and std/json/derive.charmi each re-implement `is`, `same`, `eq`, `cat`, `drop`; the
+  write-up's two `unsafe` comptime string joins go away.  New comptime builtins + std; medium cost.
+- ergonomics #6 (§3.6, high), **flow facts that survive conversions and container lengths**: `if i < xs.len()` proves
+  `xs[i]` on a `List`, `x >= 0` proves `x as usize`, `enumerate` / `indices` yield proven indices.  Evidence: 47
+  never-taken fallbacks, 18 `?? &0`, 265 wrapping operators, dead guards (`if n < 36 { out[n] = .. }`),
+  `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.
+- ergonomics #7 (§3.7, medium), **disjoint-field method receivers / partial `self` borrows**
+  (`self: &mut Self.{out, stats}`), so a method can hold `&mut self.players[i]` while calling one that touches only
+  `self.out`.  Evidence: tick.charmi re-looks players up 26 times, 5 copy-a-tuple-to-end-the-borrow blocks,
+  `to_viewers` allocates a temporary list per broadcast.  Borrow checker + signature syntax; high cost (splitting
+  the struct is the interim workaround).
+- ergonomics #8a (§3.9), **`Ok()` for `E!void`** (67 `Ok({})` sites).  Parser only.
+- ergonomics #8b (§3.8), **calling a linear closure value directly** (`f()` consumes `f`; today `var g = f; g()`,
+  server.charmi:303-314).  Checker fix.
+- ergonomics #8c (§3.9), **`for (i, x) in xs.enumerate()`** (19 manual index loops) and the formatter normalising
+  fully qualified enum arms to `.Variant` where the scrutinee type is known (175 sites).
+- ergonomics #8d (§3.9), check that `[SAMPLE_MAX]T` works as an array length (server.charmi `Roster` repeats `12`
+  five times beside `SAMPLE_MAX = 12`); a bug if it does not, an llm.md line if it does.
+- ergonomics std #1 (§4), **linear-aware Option/Result helpers**: `as_ref` / `as_mut`, `opt.consume(|x| ..)` /
+  `mem.dispose_opt`, lazy `opt.ok_or(e)`, `r.or_dispose()` / `r.or_else_back(f)` for hand-backs (43
+  `Err((_, back)) => back.deinit()` arms), a generic `mem.dispose(T, x)` covering `?T`.
+- ergonomics std #2 (§4), **scoped locking**: `mutex.with(|g| ..)` / `fiber.with_lock(m, |x| ..)` returning the
+  closure's value (17 manual `unlock`s; no holding across a park).
+- ergonomics std #3 (§4), **`std.meta` comptime helpers** shared by std.json and user derives (moves codec/json's
+  private `is`, `same`, `eq`, `cat`); the library half of #5.
+- ergonomics std #4 (§4), **byte / ASCII helpers**: `ascii.is_alpha/is_digit/is_alnum`, `str.trim_bytes` where it is
+  found, `List.resize(n, v)` / `push_n`, `List.put_be(at, x)` / `Writer.put_be32`.
+- ergonomics std #5 (§4), **a small CLI argument parser** (`std.cli`; a reflective `args.parse(Config)` once field
+  annotations exist).  main.charmi:85-150 is an 11-way `if mem_eq(a, "--x")` chain with a separate `takes_value` list.
+- ergonomics std #6 (§4; also 6.1c write-up, D-415), **a shared immutable buffer** for broadcasts (an `Arc`-like
+  `Shared(List(u8))` or a refcounted slab entry): 168 million per-player copies in the soak.
+- ergonomics std #7 (§4), **packet metadata helper** (`pub const META = proto.packet(ids.X, .Login, .In)` instead of
+  three consts; ids generated from the same table).
+- ergonomics std #8 (§4), **`List.find` / `position(|x| ..)`** and `iter().enumerate()` (`Game.find`,
+  tick.charmi:352).
+- ergonomics docs (§4 item 9), **discoverability**: a "Charmi for Rust developers" table in docs/llm.md mapping
+  `if let`, `?` with `From`, `Drop`, `==` to today's idioms (`match`, `map_err`, `errdefer`, `mem.eql`, `b'x'`);
+  the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
+  `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
