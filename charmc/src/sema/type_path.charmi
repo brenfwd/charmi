@@ -1,0 +1,267 @@
+// sema.type_path: `Checker.type_path` (phase 8h): the type a Name / Field
+// path denotes, or None when it is not a type.  Written against 8i's
+// `temp8i` interface (`Scope`, `scope_entry`, `import_of`, ...), which
+// forwards to the real callee as each lands.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Span
+import ids
+import ids.SymId
+import ids.TypeId
+import reflect
+import resolve.SymKind
+import sema.consts
+import sema.core
+import sema.error_sets
+import sema.state
+import sema.state.CV_ERROR
+import sema.state.CV_TYPE
+import sema.state.Checker
+import sema.state.CtVal
+import sema.state.SpanType
+import sema.state.oom
+import sema.stub.not_ported
+import sema.temp8i
+import sema.temp8i.Entry
+import sema.temp8i.Scope
+import sema.type_eval
+import sema.visibility
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+/// The type of a `const` symbol's value: Some(type) for a type, Some(ERR)
+/// for an error, None for any other value.
+pub fn const_type(ck: &mut Checker, sym: SymId, span: Span) Abort!?TypeId {
+    let v = consts.eval_const(ck, sym, span)?
+    if v.kind == CV_TYPE {
+        return match v.value {
+            CtVal.Type(t) => Ok(Some(t)),
+            _ => Ok(Some(core.ERR)),
+        }
+    }
+    if v.kind == CV_ERROR { return Ok(Some(core.ERR)) }
+    Ok(None)
+}
+
+fn is_const(ck: &Checker, sym: SymId) bool {
+    match ck.res.sym(sym) {
+        Some(s) => match &s.kind {
+            SymKind.Const(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn assoc_get(ck: &Checker, base: TypeId, name: []u8) ?SymId {
+    match ck.ts.struct_of(base) {
+        Some(st) => {
+            for x in st.assoc.as_slice() {
+                if mem.eql(u8, ck.ts.text(x.name), name) { return Some(x.sym) }
+            }
+            return None
+        },
+        None => {},
+    }
+    match ck.ts.enum_of(base) {
+        Some(en) => {
+            for x in en.assoc.as_slice() {
+                if mem.eql(u8, ck.ts.text(x.name), name) { return Some(x.sym) }
+            }
+            None
+        },
+        None => None,
+    }
+}
+
+fn is_nominal(ck: &Checker, t: TypeId) bool {
+    if t == core.ERR or t == core.NULL_T or t == ids.NONE { return false }
+    match ck.ts.kind(t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.Checker.type_path (8h: static_path (8q), hides_reflection (8r), a constrained parameter's `W.Item` (8s), default_type_member (8s) and is_ast_ctor (8r) are TEMP)
+/// The type denoted by a Name / Field path, or None if it is not a type.
+/// Reports nothing except errors inside const definitions it evaluates.
+@recursive(max_depth = 256)
+pub fn type_path(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope) Abort!?TypeId {
+    let e = type_eval.unparen(&ck.ast, e0)
+    let n = *(ck.ast.get(e) ?? return Ok(None))
+    match n.kind {
+        Kind.Name(x) => {
+            var name = List(u8).init(ck.alloc)
+            let r = match oom(name.extend_from_slice(ck.ast.name(x.ident))) {
+                Ok(_) => name_path(ck, name.as_slice(), x, n.span, owner, scope),
+                Err(err) => Err(err),
+            }
+            name.deinit()
+            r
+        },
+        Kind.BuiltinCall(b) => {
+            if mem.eql(u8, ck.ast.name(b.name), "This") and b.args.len == 0 and b.kwargs.len == 0 {
+                match owner {
+                    // `@This()` (phase 4c, D-158); recorded for tools
+                    Some(o) => oom(ck.this_uses().push(SpanType { span: n.span, ty: o }))?,
+                    None => {},
+                }
+                return Ok(owner)
+            }
+            Ok(None)
+        },
+        Kind.Call(_) => {
+            // `List(u8).init()`, `Pair(i32, u8) { .. }`: a type constructor
+            // call (phase 4b, D-146), also `Range(T, lo, hi)`.
+            // TEMP(8r): is_ast_ctor
+            if type_eval.is_range_ctor(ck, e, owner, scope)? or type_eval.is_vector_ctor(ck, e, owner, scope)?
+                or type_eval.ctor_symbol(ck, e, owner, scope)?.is_some() {
+                return Ok(Some(type_eval.eval_ctor_call(ck, e, owner, scope)?))
+            }
+            Ok(None)
+        },
+        Kind.Field(f) => {
+            var name = List(u8).init(ck.alloc)
+            let r = match oom(name.extend_from_slice(ck.ast.name(f.name))) {
+                Ok(_) => field_path(ck, name.as_slice(), f, owner, scope),
+                Err(err) => Err(err),
+            }
+            name.deinit()
+            r
+        },
+        _ => Ok(None),
+    }
+}
+
+fn name_path(
+    ck: &mut Checker,
+    name: []u8,
+    x: ast.Name,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!?TypeId {
+    if scope.is_some() {
+        match temp8i.scope_entry(ck, scope, x.ident, x.hygiene)? {
+            Entry.None => {},
+            Entry.Value(_) => return Ok(None),
+            Entry.TypeConst(t) => return Ok(Some(t)),
+            Entry.ErrorConst => return Ok(Some(core.ERR)),
+            Entry.OtherConst(_) => return Ok(None),
+        }
+    }
+    if mem.eql(u8, name, "Self") {
+        match temp8i.self_owner(ck, owner, x.hygiene)? {
+            Some(so) => return Ok(Some(so)),
+            None => {},
+        }
+    }
+    match temp8i.lookup_name(ck, name, Some(span), x.hygiene)? {
+        Some(sym) => {
+            if is_const(ck, sym) { return const_type(ck, sym, span) }
+            return Ok(None)  // also an import: a module is not a type
+        },
+        None => {},
+    }
+    match types.primitive(name) {
+        Some(t) => return Ok(Some(t)),
+        None => {},
+    }
+    temp8i.soft_builtin_type(ck, name, span)  // `TypeKind`, `Field`, ... (D-154)
+}
+
+fn field_path(
+    ck: &mut Checker,
+    fname: []u8,
+    f: ast.Field,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!?TypeId {
+    match temp8i.import_of(ck, f.base, scope)? {
+        Some(isym) => {
+            let msym = temp8i.module_member(ck, isym, fname, f.name_span)? ?? return Ok(Some(core.ERR))
+            if is_const(ck, msym) { return const_type(ck, msym, f.name_span) }
+            return Ok(None)
+        },
+        None => {},
+    }
+    if mem.eql(u8, fname, "Error") {
+        match error_sets.path_fn_symbol(ck, f.base, owner, scope)? {
+            Some(fsym) => {
+                if error_sets.has_inferred_set(ck, fsym) {
+                    let qual = match ck.res.sym(fsym) {
+                        Some(s) => match &s.kind {
+                            SymKind.Fn(fs) => fs.qual_name,
+                            _ => s.name,
+                        },
+                        None => return Err(Abort.Internal),
+                    }
+                    let sp = type_eval.node_span(&ck.ast, f.base)
+                    let whole = Span { file: sp.file, start: sp.start, end: f.name_span.end, expansion: sp.expansion }
+                    if not type_eval.error_set_nameable(ck, qual, whole, scope)? { return Ok(Some(core.ERR)) }
+                    return Ok(Some(error_sets.get_error_set(ck, fsym)?))  // `f.Error` (D-124)
+                }
+                return Ok(None)
+            },
+            None => {},
+        }
+    }
+    let base = match type_path(ck, f.base, owner, scope)? {
+        Some(b) => b,
+        None => {
+            // `f.ty`, `v.payload`, `T.fields[0].ty`: a type held by data
+            // known when the code is checked (phase 4c, D-154).
+            // TEMP(8q): static_path
+            return Ok(None)
+        },
+    }
+    if core.is_err(base) { return Ok(Some(core.ERR)) }
+    match ck.ts.kind(base) {
+        Ty.Array(a) => {
+            if mem.eql(u8, fname, "Index") and a.length > 0 {
+                // D-122
+                let lo = types.Bound { neg: false, mag: 0 }
+                let last = types.Bound { neg: false, mag: (a.length - 1) as u128 }
+                return Ok(Some(ck.ts().range(types.USIZE, lo, last)?))
+            }
+        },
+        _ => {},
+    }
+    if mem.eql(u8, fname, "child") and not types.contains_param(&ck.ts, base)? {
+        // TEMP(8r): hides_reflection(base, "child")
+        return Ok(reflect.child_type(&ck.ts, base))  // `T.child` (phase 5a, D-214)
+    }
+    if types.constraint_of(&ck.ts, base).is_some() {
+        // `W.Item` for a constrained `W` (phase 4g, D-195).
+        // TEMP(8s): cons.member / member_sig / item_param
+        not_ported(ck, "sema.Checker.item_param")?
+        return Ok(None)
+    }
+    if is_nominal(ck, base) {
+        match assoc_get(ck, base, fname) {
+            Some(asym) => {
+                if is_const(ck, asym) {
+                    let v = consts.eval_const(ck, asym, f.name_span)?
+                    if v.kind == CV_TYPE {
+                        // TEMP(8s): constraint_requires(base, name, scope)
+                        visibility.check_assoc_visible(ck, base, asym, f.name_span)?
+                        return match v.value {
+                            CtVal.Type(t) => Ok(Some(t)),
+                            _ => Ok(Some(core.ERR)),
+                        }
+                    }
+                    if v.kind == CV_ERROR { return Ok(Some(core.ERR)) }
+                }
+            },
+            None => {},
+        }
+    }
+    // TEMP(8s): default_type_member(base, name, scope, e.base) (D-197)
+    Ok(None)
+}

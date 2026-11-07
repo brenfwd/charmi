@@ -22,15 +22,27 @@ import ids.SymId
 import project
 import resolve
 import resolve.Resolve
+import sema.body.BodyChecker
+import sema.calls
 import sema.consts
 import sema.core
+import sema.defaults
 import sema.embed_check
+import sema.entry
+import sema.error_sets
+import sema.ffi
+import sema.fnbody
 import sema.items
 import sema.layout_checks
+import sema.macro_check
+import sema.send
+import sema.signatures
 import sema.state
 import sema.state.Checker
 import sema.state.oom
 import sema.stub.not_ported
+import sema.tests
+import sema.untaken
 import sema.visibility
 import std.collections.List
 import std.mem
@@ -38,7 +50,7 @@ import std.mem.Allocator
 import types
 import types.Types
 
-// port-partial: sema.Checker.run_phases (phases 0-1 only; phases 2.. stubbed until 8i..8u)
+// port-partial: sema.Checker.run_phases (8h: the T013 imported-`main` check (8g item_imports) and check_unread_groups (8r) are TEMP)
 /// The phases of a program check.
 pub fn run_phases(ck: &mut Checker) Abort!void {
     let n = u32.try_from(ck.res.mods.len()) ?? return Err(Abort.Internal)
@@ -78,20 +90,111 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
         }
         i = i +% 1
     }
-    // module-level `comptime { .. }` items (8s: eval_comptime_item)
+    // Module-level `comptime { ... }` items: once each, in module order
+    // then source order (phase 4a, D-137).
+    m = 0
+    while m < n {
+        comptime_items(ck, m)?
+        m = m +% 1
+    }
     layout_checks.check_recursive_structs(ck)?
-    // 2b. module-level `comptime { .. }` items (8s: eval_comptime_item);
-    // check_recursive_structs, check_struct_sizes (8i)
-    // 3. signatures: collect_module_fns, collect_tests, declare_fn,
-    // declare_extern (8i), drain_satisfies (8s), check_main,
-    // check_extern_names (8i)
-    // 4. run_prechecks (8s)
-    // 5. bodies: check_fn_body (8j), check_lazy_fns, check_interface_defaults,
-    // resolve_all_error_sets, check_recursive_results, check_test_sets,
-    // check_test_params, build_test_runner, build_env_start
-    // 6. check_unread_groups (8r); 7. emit_untaken_errors (8l)
-    // then the HProgram lists (build_hprogram), note_soft_shadows,
-    // resolve_pending_send(True)
+    layout_checks.check_struct_sizes(ck)?
+    // 3. signatures, module by module in source order (associated fns
+    // after their struct)
+    m = 0
+    while m < n {
+        signatures.collect_module_fns(ck, m)?
+        m = m +% 1
+    }
+    tests.collect_tests(ck)?  // phase 5a: the tests of the test-root modules (D-211)
+    var k: usize = 0
+    while k < ck.fn_order.len() {
+        let f = *(ck.fn_order.get(k) ?? return Err(Abort.Internal))
+        fnbody.declare_fn(ck, f)?
+        k = k +% 1
+    }
+    k = 0
+    while k < ck.extern_order.len() {
+        let e = *(ck.extern_order.get(k) ?? return Err(Abort.Internal))
+        fnbody.declare_extern(ck, e)?
+        k = k +% 1
+    }
+    ck.v().sigs_declared = true
+    fnbody.drain_satisfies(ck)?  // declared satisfaction, before any body (D-294)
+    // Only the entry module's `main` is the program's entry point.
+    match ck.res.lookup(ck.v.entry, "main") {
+        Some(main_sym) => if ck.res.entry_main { entry.check_main(ck, main_sym)? },
+        // TEMP(8g): T013 for an `import util.main` in the entry module
+        // (`entry.item_imports`)
+        None => {},
+    }
+    ffi.check_extern_names(ck)?
+    // 4. the generic linear pre-check of the `pub` generics (D-148)
+    fnbody.run_prechecks(ck)?
+    // 5. bodies, the members of constructed types that were used, then
+    // the error sets left unresolved
+    k = 0
+    while k < ck.fn_order.len() {
+        let f = *(ck.fn_order.get(k) ?? return Err(Abort.Internal))
+        fnbody.check_fn_body(ck, f, ids.NONE, None)?
+        k = k +% 1
+    }
+    lazy_fns(ck)?
+    defaults.check_interface_defaults(ck)?  // interfaces type constructors made since (phase 4g)
+    lazy_fns(ck)?
+    fnbody.drain_satisfies(ck)?  // types the bodies made outside an evaluation (D-294)
+    error_sets.resolve_all_error_sets(ck)?
+    signatures.check_recursive_results(ck)?
+    tests.check_test_sets(ck)?  // T036 (phase 5a, D-212)
+    tests.check_test_params(ck)?  // T037 (phase 5f, D-262)
+    tests.build_test_runner(ck)?  // `charmi0 test` only (D-215)
+    entry.build_env_start(ck)?  // a `main(env: Env)` program (phase 5f, D-255)
+    // 6. TEMP(8r): check_unread_groups (phase 4f, D-190)
+    // 7. what name resolution of untaken branches found (phase 4i, D-208)
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, ids.NONE, 0)
+    let r = untaken.emit_untaken_errors(ck, &mut bc)
+    bc.deinit()
+    r?
+    // the HProgram lists are build_hprogram's
+    macro_check.note_soft_shadows(ck)?
+    send.resolve_pending_send(ck, true)?  // every `@send` / `@sync` has a value now (D-350)
+    Ok({})
+}
+
+fn lazy_fns(ck: &mut Checker) Abort!void {
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, ids.NONE, 0)
+    let r = calls.check_lazy_fns(ck, &mut bc)
+    bc.deinit()
+    r
+}
+
+fn comptime_items(ck: &mut Checker, m: ModId) Abort!void {
+    let ms = *(ck.res.module(m) ?? return Err(Abort.Internal))
+    let md = match ck.ast.get(ms.module) {
+        Some(node) => match node.kind {
+            Kind.Module(md) => md,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var i: u32 = 0
+    while i < md.items.len {
+        let item = *(ck.ast.list(md.items).get(i as usize) ?? return Err(Abort.Internal))
+        let is_ct = match ck.ast.get(item) {
+            Some(node) => match node.kind {
+                Kind.ComptimeItem(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if is_ct {
+            let prev = state.enter(ck, m)
+            let r = fnbody.eval_comptime_item(ck, item)
+            state.leave(ck, prev)
+            r?
+        }
+        i = i +% 1
+    }
     Ok({})
 }
 
