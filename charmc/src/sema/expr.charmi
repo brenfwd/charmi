@@ -118,30 +118,33 @@ pub fn new_local(
 // --- local scopes (TEMP(8h): 8g's `R.LocalScope` as a body arena) ---
 
 /// A new scope whose parent is `parent` (`ids.NONE`: none).
-pub fn new_scope(bc: &mut BodyChecker, parent: ScopeId) Abort!ScopeId {
-    let id = u32.try_from(bc.scope_parents.len()) ?? return Err(Abort.Internal)
-    oom(bc.scope_parents().push(parent))?
-    Ok(id)
+pub fn new_scope(ck: &mut Checker, bc: &mut BodyChecker, parent: ScopeId) Abort!ScopeId {
+    // One scope arena for the whole check (the Checker's), so a scope id
+    // means the same to type_eval as to the body (8h's note; D-185).
+    let _ = bc
+    state.env_new(ck, parent)
 }
 
 /// The parent of scope `s` (`ids.NONE`: none).
-pub fn scope_parent(bc: &BodyChecker, s: ScopeId) ScopeId {
-    match bc.scope_parents.get(s as usize) {
-        Some(p) => *p,
-        None => ids.NONE,
-    }
-}
+pub fn scope_parent(ck: &Checker, s: ScopeId) ScopeId { state.env_parent(ck, s) }
 
-/// `name in s.names`.
-pub fn scope_has(bc: &BodyChecker, s: ScopeId, name: NameId) bool {
+/// `name in s.names` (a local of the scope).
+pub fn scope_has(ck: &Checker, s: ScopeId, name: NameId) bool {
     let key = ((s as u64) << 32) | (name as u64)
-    bc.scope_names.get(&key).is_some()
+    ck.scope_locals.get(&key).is_some()
 }
 
 /// Declares `name` as `local` in scope `s`.
-pub fn scope_define(bc: &mut BodyChecker, s: ScopeId, name: NameId, local: LocalId) Abort!void {
+pub fn scope_define(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s: ScopeId,
+    name: NameId,
+    local: LocalId,
+) Abort!void {
+    let _ = bc
     let key = ((s as u64) << 32) | (name as u64)
-    match bc.scope_names().insert(key, local) {
+    match ck.scope_locals().insert(key, local) {
         Ok(_) => Ok({}),
         Err(_) => Err(Abort.Internal),
     }
@@ -169,7 +172,7 @@ pub const CtSaved = struct {
 // port-partial: sema.BodyChecker.enter_ct_region (8h in progress)
 /// Starts checking a comptime region: the locals declared so far are
 /// run-time values in it.
-pub fn enter_ct_region(bc: &mut BodyChecker) Abort!CtSaved {
+pub fn enter_ct_region(ck: &mut Checker, bc: &mut BodyChecker) Abort!CtSaved {
     let n_locals = u32.try_from(bc.fn_locals.len()) ?? 0
     let saved = CtSaved {
         ct_all: bc.v.ct_all,
@@ -186,7 +189,7 @@ pub fn enter_ct_region(bc: &mut BodyChecker) Abort!CtSaved {
     }
     bc.v().ct_select = 0
     let cur = bc.v.scope
-    let floor = new_scope(bc, cur)?
+    let floor = new_scope(ck, bc, cur)?
     bc.v().scope = floor
     bc.v().ct_all = false
     bc.v().ct_floor = floor
@@ -209,14 +212,14 @@ pub fn select_region(bc: &mut BodyChecker, saved: CtSaved, what: u8) void {
 // port-partial: sema.BodyChecker.comptime_local (8h in progress)
 /// The local `name` used in a `comptime if` condition / `comptime for`
 /// iterable is one of the comptime code around it.
-pub fn comptime_local(bc: &BodyChecker, name: NameId) bool {
+pub fn comptime_local(ck: &Checker, bc: &BodyChecker, name: NameId) bool {
     if bc.v.ct_select == 0 or bc.v.ct_floor == ids.NONE { return false }
-    var sc = scope_parent(bc, bc.v.ct_floor)
+    var sc = scope_parent(ck, bc.v.ct_floor)
     var guard: usize = 0
-    while sc != ids.NONE and guard <= bc.scope_parents.len() {
-        if scope_has(bc, sc, name) { return true }
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        if scope_has(ck, sc, name) { return true }
         if sc == bc.v.ct_select_outer { return false }
-        sc = scope_parent(bc, sc)
+        sc = scope_parent(ck, sc)
         guard = guard +% 1
     }
     bc.v.ct_select_outer == ids.NONE
@@ -242,14 +245,14 @@ pub fn leave_ct_region(bc: &mut BodyChecker, saved: CtSaved) void {
 // port-partial: sema.BodyChecker.runtime_local (8h in progress)
 /// The local `name` (found in the current scope) is declared outside the
 /// comptime region being checked.
-pub fn runtime_local(bc: &BodyChecker, name: NameId) bool {
+pub fn runtime_local(ck: &Checker, bc: &BodyChecker, name: NameId) bool {
     if bc.v.ct_floor == ids.NONE { return false }
     var sc = bc.v.scope
     var guard: usize = 0
-    while sc != ids.NONE and guard <= bc.scope_parents.len() {
-        if scope_has(bc, sc, name) { return false }
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        if scope_has(ck, sc, name) { return false }
         if sc == bc.v.ct_floor { return true }
-        sc = scope_parent(bc, sc)
+        sc = scope_parent(ck, sc)
         guard = guard +% 1
     }
     true
@@ -283,7 +286,7 @@ pub fn report_runtime_value(
         },
         None => {},
     }
-    if name != ids.NONE and comptime_local(bc, name) {
+    if name != ids.NONE and comptime_local(ck, bc, name) {
         let sel = select_word(bc.v.ct_select)
         say(ck, what)?
         say(ck, " is not known when this ")?
@@ -515,7 +518,12 @@ pub fn check_expr(
         },
         Kind.Match(_) => matching.check_match(ck, bc, e, opt_ty(expected), None, None),
         Kind.Try(t) => {
-            var q_span = Span { file: span.file, start: span.end -% 1, end: span.end, expansion: ids.NONE }
+            var q_span = Span {
+                file: span.file,
+                start: span.end -% 1,
+                end: span.end,
+                expansion: ids.NONE
+            }
             if span.expansion != ids.NONE { q_span = span }  // a macro-made `?`: the call (D-184)
             trycoalesce.check_try(ck, bc, t.operand, q_span, span)
         },
