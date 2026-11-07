@@ -2412,6 +2412,1636 @@ pub fn error_set_text(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void {
     put(out, " }")
 }
 
+// -- walks --------------------------------------------------------------------
+
+// The depth limit of the recursive type walks (charmc/CONVENTIONS.md:
+// `@recursive`, StackExhausted -> D003).
+const WALK_DEPTH: u32 = 4096
+
+fn mark(seen: &mut Set(u32), id: u32) Abort!bool {
+    if seen.contains(&id) { return Ok(false) }
+    match seen.insert(id) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port: types.contains_dyn
+/// A value of `t` holds a view (itself, a field, element or payload).
+pub fn contains_dyn(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = contains_dyn_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+// port: types._contains_dyn
+@recursive(max_depth = WALK_DEPTH)
+fn contains_dyn_in(ts: &Types, t: TypeId, seen: &mut Set(u32)) Abort!bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => return Ok(true),
+        Ty.LinearDyn(_) => return Ok(true),
+        Ty.Struct(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if contains_dyn_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+        },
+        Ty.Enum(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if contains_dyn_in(ts, p, seen)? { return Ok(true) },
+                    None => {},
+                }
+            }
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if contains_dyn_in(ts, x, seen)? { return Ok(true) }
+            }
+        },
+        Ty.Array(a) => return contains_dyn_in(ts, a.elem, seen),
+        _ => {},
+    }
+    Ok(false)
+}
+
+// Pushes the parts `contains_closed_param` / `contains_open_param` walk
+// into (`builtin_args`: an Option / Result's arguments).
+fn push_parts(ts: &Types, cur: TypeId, stack: &mut List(TypeId), builtin_args: bool) Abort!void {
+    match k(ts, cur) {
+        Ty.Ref(p) => oom(stack.push(p.to))?,
+        Ty.RawPtr(p) => oom(stack.push(p.pointee))?,
+        Ty.Slice(p) => oom(stack.push(p.to))?,
+        Ty.Array(a) => oom(stack.push(a.elem))?,
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) { oom(stack.push(x))? }
+        },
+        Ty.Fn(f) => {
+            for x in ts.elems(f.params) { oom(stack.push(x))? }
+            oom(stack.push(f.ret))?
+        },
+        Ty.Enum(_) => if builtin_args {
+            match ts.enum_of(cur) {
+                Some(e) => match e.builtin {
+                    Builtin.NoBuiltin => {},
+                    _ => {
+                        for x in ts.elems(e.args) { oom(stack.push(x))? }
+                    },
+                },
+                None => {},
+            }
+        },
+        _ => {},
+    }
+    Ok({})
+}
+
+// port: types.contains_closed_param
+/// `t` mentions a closed type parameter (`W`, `&W`, `[]W.Item`, `?W`).
+pub fn contains_closed_param(ts: &Types, t: TypeId) Abort!bool {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = closed_walk(ts, t, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn closed_walk(ts: &Types, t: TypeId, stack: &mut List(TypeId)) Abort!bool {
+    oom(stack.push(t))?
+    var seen: u32 = 0
+    while stack.len() > 0 and seen < 256 {
+        let cur = stack.pop() ?? break
+        seen = seen +% 1
+        if is_closed_param(ts, cur) { return Ok(true) }
+        push_parts(ts, cur, stack, true)?
+    }
+    Ok(false)
+}
+
+// port: types.contains_open_param
+/// `t` mentions an unconstrained type parameter or its untyped value.
+pub fn contains_open_param(ts: &Types, t: TypeId) Abort!bool {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = open_walk(ts, t, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn open_walk(ts: &Types, t: TypeId, stack: &mut List(TypeId)) Abort!bool {
+    oom(stack.push(t))?
+    var seen: u32 = 0
+    while stack.len() > 0 and seen < 256 {
+        let cur = stack.pop() ?? break
+        seen = seen +% 1
+        match k(ts, cur) {
+            Ty.AnyFree => return Ok(true),
+            Ty.Param(_) => {
+                if not is_closed_param(ts, cur) { return Ok(true) }
+                continue
+            },
+            Ty.Struct(_) => {
+                match ts.struct_of(cur) {
+                    Some(s) => if s.precheck_only { return Ok(true) },
+                    None => {},
+                }
+            },
+            Ty.Enum(_) => {
+                match ts.enum_of(cur) {
+                    Some(e) => if e.precheck_only { return Ok(true) },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+        push_parts(ts, cur, stack, true)?
+    }
+    Ok(false)
+}
+
+// port: types.type_parts
+/// The parts of `t` as a tree (D-153); the walk stops at `limit + 1`.
+pub fn type_parts(ts: &Types, t: TypeId, limit: u32) Abort!u32 {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = parts_walk(ts, t, limit, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn parts_walk(ts: &Types, t: TypeId, limit: u32, stack: &mut List(TypeId)) Abort!u32 {
+    var count: u32 = 0
+    oom(stack.push(t))?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        count = count +% 1
+        if count > limit { return Ok(count) }
+        match k(ts, cur) {
+            Ty.Tuple(e) => {
+                for x in ts.elems(e) { oom(stack.push(x))? }
+            },
+            Ty.Array(a) => oom(stack.push(a.elem))?,
+            Ty.Slice(p) => oom(stack.push(p.to))?,
+            Ty.Ref(p) => oom(stack.push(p.to))?,
+            Ty.RawPtr(p) => oom(stack.push(p.pointee))?,
+            Ty.Fn(f) => {
+                for x in ts.elems(f.params) { oom(stack.push(x))? }
+                oom(stack.push(f.ret))?
+            },
+            Ty.Enum(_) => match ts.enum_of(cur) {
+                Some(e) => match e.builtin {
+                    Builtin.NoBuiltin => {},
+                    _ => {
+                        for x in ts.elems(e.args) { oom(stack.push(x))? }
+                    },
+                },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+    Ok(count)
+}
+
+// port: types.contains_param
+/// `t` mentions a `ParamType` (or the pre-check's untyped value, D-148).
+pub fn contains_param(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = contains_param_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+fn iface_precheck(ts: &Types, i: TypeId) bool {
+    match ts.iface_of(i) {
+        Some(it) => it.precheck_only,
+        None => false,
+    }
+}
+
+// port: types._contains_param
+@recursive(max_depth = WALK_DEPTH)
+fn contains_param_in(ts: &Types, t: TypeId, seen: &mut Set(u32)) Abort!bool {
+    match k(ts, t) {
+        Ty.Param(_) => Ok(true),
+        Ty.AnyFree => Ok(true),
+        Ty.Ref(p) => contains_param_in(ts, p.to, seen),
+        Ty.RawPtr(p) => contains_param_in(ts, p.pointee, seen),
+        Ty.Slice(p) => contains_param_in(ts, p.to, seen),
+        Ty.Array(a) => contains_param_in(ts, a.elem, seen),
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Fn(f) => {
+            for x in ts.elems(f.params) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            contains_param_in(ts, f.ret, seen)
+        },
+        Ty.Dyn(p) => Ok(iface_precheck(ts, p.to)),
+        Ty.LinearDyn(l) => Ok(iface_precheck(ts, l.iface)),
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            if st.precheck_only { return Ok(true) }
+            if not mark(seen, t)? { return Ok(false) }
+            for f in st.fields.as_slice() {
+                if contains_param_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(false)
+            if e.precheck_only { return Ok(true) }
+            if not mark(seen, t)? { return Ok(false) }
+            for x in ts.elems(e.args) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if contains_param_in(ts, p, seen)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: types.collect_error_sets
+/// Appends to `out` every inferred error set a value of `t` may hold or
+/// mention, each once (D-124).  A work stack in the recursive walk's
+/// order (children pushed in reverse).
+pub fn collect_error_sets(
+    ts: &Types,
+    t: TypeId,
+    out: &mut List(TypeId),
+    seen: &mut Set(u32),
+) Abort!void {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = collect_walk(ts, t, out, seen, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn push_rev(stack: &mut List(TypeId), xs: []TypeId) Abort!void {
+    var i = xs.len
+    while i > 0 {
+        i = i -% 1
+        match xs.get(i) {
+            Some(x) => oom(stack.push(*x))?,
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+fn collect_walk(
+    ts: &Types,
+    t: TypeId,
+    out: &mut List(TypeId),
+    seen: &mut Set(u32),
+    stack: &mut List(TypeId),
+) Abort!void {
+    oom(stack.push(t))?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        match k(ts, cur) {
+            Ty.Enum(_) => {
+                if not mark(seen, cur)? { continue }
+                let e = ts.enum_of(cur) ?? continue
+                if e.error_set.is_some() {
+                    oom(out.push(cur))?
+                    continue
+                }
+                push_rev(stack, ts.elems(e.args))?
+            },
+            Ty.Ref(p) => oom(stack.push(p.to))?,
+            Ty.RawPtr(p) => oom(stack.push(p.pointee))?,
+            Ty.Slice(p) => oom(stack.push(p.to))?,
+            Ty.Array(a) => oom(stack.push(a.elem))?,
+            Ty.Tuple(e) => push_rev(stack, ts.elems(e))?,
+            Ty.Fn(f) => {
+                oom(stack.push(f.ret))?
+                push_rev(stack, ts.elems(f.params))?
+            },
+            Ty.Struct(_) => {
+                let c = ts.closure_of(cur) ?? continue
+                if not mark(seen, cur)? { continue }
+                oom(stack.push(c.ret))?
+                push_rev(stack, ts.elems(c.params))?
+                let st = ts.struct_of(cur) ?? continue
+                var i = st.fields.len()
+                while i > 0 {
+                    i = i -% 1
+                    match st.fields.get(i) {
+                        Some(f) => oom(stack.push(f.ty))?,
+                        None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+// -- kind (spec 3, 4.5; D-284 caches) -----------------------------------------
+
+/// What a walk saw that may still change (`taint`, D-284, D-359): `any`
+/// a nominal not final, a parameter or an erased type; `pending` a
+/// pending `@send` / `@sync`.
+pub const Taint = struct {
+    pub any: bool,
+    pub pending: bool,
+}
+
+pub const NO_TAINT: Taint = Taint { any: false, pending: false }
+
+fn tri(b: bool) Tri { if b { Tri.Yes } else { Tri.No } }
+
+fn tri_hit(t: Tri) ?bool {
+    match t {
+        Tri.Yes => Some(true),
+        Tri.No => Some(false),
+        Tri.Unknown => None,
+    }
+}
+
+/// Which `kind_cache` entry a boolean query uses.
+const KindKey = enum { Linear, Ref, MutRef }
+
+fn cache_get(c: &KindCache, key: KindKey) ?bool {
+    match key {
+        KindKey.Linear => tri_hit(c.linear_),
+        KindKey.Ref => tri_hit(c.ref_),
+        KindKey.MutRef => tri_hit(c.mut_ref),
+    }
+}
+
+fn cache_set(c: &mut KindCache, key: KindKey, v: bool) void {
+    match key {
+        KindKey.Linear => { c.linear_ = tri(v) },
+        KindKey.Ref => { c.ref_ = tri(v) },
+        KindKey.MutRef => { c.mut_ref = tri(v) },
+    }
+}
+
+// The cached answer of nominal `t` (None: not complete or not cached), and
+// whether it is complete (`kind_complete`).
+fn nominal_hit(ts: &Types, t: TypeId, key: KindKey) (bool, ?bool) {
+    match k(ts, t) {
+        Ty.Struct(_) => match ts.struct_of(t) {
+            Some(s) => if s.kind_complete {
+                (true, cache_get(&s.kind_cache, key))
+            } else {
+                (false, None)
+            },
+            None => (false, None),
+        },
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => if e.kind_complete {
+                (true, cache_get(&e.kind_cache, key))
+            } else {
+                (false, None)
+            },
+            None => (false, None),
+        },
+        _ => (false, None),
+    }
+}
+
+fn store_hit(ts: &mut Types, t: TypeId, key: KindKey, v: bool) void {
+    match k(ts, t) {
+        Ty.Struct(_) => match ts.struct_mut(t) {
+            Some(s) => cache_set(&mut s.kind_cache, key, v),
+            None => {},
+        },
+        Ty.Enum(_) => match ts.enum_mut(t) {
+            Some(e) => cache_set(&mut e.kind_cache, key, v),
+            None => {},
+        },
+        _ => {},
+    }
+}
+
+fn is_aggregate(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        Ty.Tuple(_) => true,
+        Ty.Array(_) => true,
+        _ => false,
+    }
+}
+
+// port: types.is_linear
+/// Values of `t` must be consumed exactly once (spec 3, 4.5); cached per
+/// complete nominal when the walk saw only final things (D-284).
+pub fn is_linear(ts: &mut Types, t: TypeId) Abort!bool {
+    if not is_aggregate(ts, t) {
+        return Ok(
+            match k(ts, t) {
+                Ty.LinearDyn(_) => true,
+                Ty.Param(_) => match ts.param_of(t) {
+                    Some(p) => p.linear_,
+                    None => false,
+                },
+                _ => false,
+            },
+        )
+    }
+    let (nominal, hit) = nominal_hit(ts, t, KindKey.Linear)
+    match hit {
+        Some(v) => return Ok(v),
+        None => {},
+    }
+    var taint = NO_TAINT
+    let r = linear_q(ts, t, &mut taint)?
+    if nominal and not taint.any { store_hit(ts, t, KindKey.Linear, r) }
+    Ok(r)
+}
+
+/// `is_linear` without storing in the caches (for walks over `&Types`).
+pub fn linear_q(ts: &Types, t: TypeId, taint: &mut Taint) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = is_linear_in(ts, t, &mut seen, taint)
+    seen.deinit()
+    r
+}
+
+// Reads nominal `t`'s cache for a walk: the hit, or None after tainting
+// the walk when `t` is not complete.
+fn walk_hit(ts: &Types, t: TypeId, key: KindKey, taint: &mut Taint) ?bool {
+    let (complete, hit) = nominal_hit(ts, t, key)
+    if not complete { taint.any = true }
+    hit
+}
+
+// port: types._is_linear
+@recursive(max_depth = WALK_DEPTH)
+fn is_linear_in(ts: &Types, t: TypeId, seen: &mut Set(u32), taint: &mut Taint) Abort!bool {
+    match k(ts, t) {
+        Ty.LinearDyn(_) => Ok(true),
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            if st.declared_linear { return Ok(true) }
+            match walk_hit(ts, t, KindKey.Linear, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            for f in st.fields.as_slice() {
+                if is_linear_in(ts, f.ty, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(false)
+            if e.declared_linear { return Ok(true) }
+            match walk_hit(ts, t, KindKey.Linear, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if is_linear_in(ts, p, seen, taint)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if is_linear_in(ts, x, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => {
+            if a.length == 0 { return Ok(false) }
+            is_linear_in(ts, a.elem, seen, taint)
+        },
+        Ty.Param(_) => {
+            taint.any = true
+            Ok(
+                match ts.param_of(t) {
+                    Some(p) => p.linear_,
+                    None => false,
+                },
+            )
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: types.is_copyable
+/// A by-value use copies rather than moves (not linear, no `&mut`).
+pub fn is_copyable(ts: &mut Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Int(_) => return Ok(true),
+        Ty.Bool => return Ok(true),
+        Ty.Range(_) => return Ok(true),
+        Ty.Float(_) => return Ok(true),
+        Ty.Ref(p) => return Ok(not p.mut_),
+        _ => {},
+    }
+    if is_linear(ts, t)? { return Ok(false) }
+    Ok(not contains_mut_ref(ts, t)?)
+}
+
+// port: types.is_affine
+/// Free but not copyable (`&mut T` or an aggregate holding one).
+pub fn is_affine(ts: &mut Types, t: TypeId) Abort!bool {
+    if is_linear(ts, t)? { return Ok(false) }
+    contains_mut_ref(ts, t)
+}
+
+// port: types.contains_mut_ref
+/// A value of `t` holds a `&mut` (a `[]mut` slice, a view made from
+/// `&mut`); cached as for `is_linear` (D-284).
+pub fn contains_mut_ref(ts: &mut Types, t: TypeId) Abort!bool {
+    if not is_aggregate(ts, t) {
+        return Ok(
+            match k(ts, t) {
+                Ty.Ref(p) => p.mut_,
+                Ty.Dyn(p) => p.mut_,
+                Ty.Slice(p) => p.mut_,
+                _ => false,
+            },
+        )
+    }
+    let (nominal, hit) = nominal_hit(ts, t, KindKey.MutRef)
+    match hit {
+        Some(v) => return Ok(v),
+        None => {},
+    }
+    var taint = NO_TAINT
+    var seen = Set(u32).init(ts.alloc)
+    let r = mut_ref_in(ts, t, &mut seen, &mut taint)
+    seen.deinit()
+    let v = r?
+    if nominal and not taint.any { store_hit(ts, t, KindKey.MutRef, v) }
+    Ok(v)
+}
+
+// port: types._contains_mut_ref
+@recursive(max_depth = WALK_DEPTH)
+fn mut_ref_in(ts: &Types, t: TypeId, seen: &mut Set(u32), taint: &mut Taint) Abort!bool {
+    match k(ts, t) {
+        Ty.Ref(p) => Ok(p.mut_),
+        Ty.Dyn(p) => Ok(p.mut_),
+        Ty.Slice(p) => Ok(p.mut_),
+        Ty.Struct(_) => {
+            match walk_hit(ts, t, KindKey.MutRef, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if mut_ref_in(ts, f.ty, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            match walk_hit(ts, t, KindKey.MutRef, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if mut_ref_in(ts, p, seen, taint)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if mut_ref_in(ts, x, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => mut_ref_in(ts, a.elem, seen, taint),
+        Ty.Param(_) => {
+            taint.any = true
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: types.contains_ref
+/// A value of `t` holds a reference (`&T`, `&mut T`, a slice, a view);
+/// cached as for `is_linear` (D-284).
+pub fn contains_ref(ts: &mut Types, t: TypeId) Abort!bool {
+    let (nominal, hit) = nominal_hit(ts, t, KindKey.Ref)
+    match hit {
+        Some(v) => return Ok(v),
+        None => {},
+    }
+    var taint = NO_TAINT
+    let r = ref_q(ts, t, &mut taint)?
+    if nominal and not taint.any { store_hit(ts, t, KindKey.Ref, r) }
+    Ok(r)
+}
+
+/// `contains_ref` without storing in the caches.
+pub fn ref_q(ts: &Types, t: TypeId, taint: &mut Taint) Abort!bool {
+    match k(ts, t) {
+        Ty.Struct(_) => {},
+        Ty.Enum(_) => {},
+        Ty.Tuple(_) => {},
+        Ty.Array(_) => {},
+        Ty.Erased(_) => {},
+        Ty.Ref(_) => return Ok(true),
+        Ty.Slice(_) => return Ok(true),
+        Ty.Dyn(_) => return Ok(true),
+        Ty.LinearDyn(_) => return Ok(true),
+        _ => return Ok(false),
+    }
+    var seen = Set(u32).init(ts.alloc)
+    let r = ref_in(ts, t, &mut seen, taint)
+    seen.deinit()
+    r
+}
+
+// port: types._contains_ref
+@recursive(max_depth = WALK_DEPTH)
+fn ref_in(ts: &Types, t: TypeId, seen: &mut Set(u32), taint: &mut Taint) Abort!bool {
+    match k(ts, t) {
+        Ty.Ref(_) => Ok(true),
+        Ty.Slice(_) => Ok(true),
+        Ty.Dyn(_) => Ok(true),
+        Ty.LinearDyn(_) => Ok(true),
+        Ty.Erased(i) => {
+            // One of the types with a table for its interface (D-203); that
+            // list grows: never cached.
+            taint.any = true
+            if not mark(seen, i)? { return Ok(false) }
+            let it = ts.iface_of(i) ?? return Ok(false)
+            for vt in it.view_types.as_slice() {
+                if ref_in(ts, vt, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Struct(_) => {
+            match walk_hit(ts, t, KindKey.Ref, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if ref_in(ts, f.ty, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            match walk_hit(ts, t, KindKey.Ref, taint) {
+                Some(v) => return Ok(v),
+                None => {},
+            }
+            if not mark(seen, t)? { return Ok(false) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if ref_in(ts, p, seen, taint)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if ref_in(ts, x, seen, taint)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => ref_in(ts, a.elem, seen, taint),
+        Ty.Param(_) => {
+            taint.any = true
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: types.exposes_ref_memory
+/// A value of `t` holds a pointer to memory that can hold a reference
+/// (D-232); a `dyn` view counts always.
+pub fn exposes_ref_memory(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = exposes_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+fn plain_ref(ts: &Types, t: TypeId) Abort!bool {
+    var taint = NO_TAINT
+    ref_q(ts, t, &mut taint)
+}
+
+// port: types._exposes_ref_memory
+@recursive(max_depth = WALK_DEPTH)
+fn exposes_in(ts: &Types, t: TypeId, seen: &mut Set(u32)) Abort!bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => Ok(true),
+        Ty.LinearDyn(_) => Ok(true),
+        Ty.Ref(p) => Ok(plain_ref(ts, p.to)? or exposes_in(ts, p.to, seen)?),
+        Ty.RawPtr(p) => Ok(plain_ref(ts, p.pointee)? or exposes_in(ts, p.pointee, seen)?),
+        Ty.Slice(p) => Ok(plain_ref(ts, p.to)? or exposes_in(ts, p.to, seen)?),
+        Ty.Struct(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if exposes_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if exposes_in(ts, p, seen)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if exposes_in(ts, x, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => exposes_in(ts, a.elem, seen),
+        _ => Ok(false),
+    }
+}
+
+// port: types.is_view
+/// A view type (spec 4.4, D-097): a user struct or enum (not a closure,
+/// not `?T` / `E!T`) holding a reference, or a `dyn` view.
+pub fn is_view(ts: &Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => Ok(true),
+        Ty.LinearDyn(_) => Ok(true),
+        Ty.Struct(_) => {
+            if ts.closure_of(t).is_some() { return Ok(false) }
+            plain_ref(ts, t)
+        },
+        Ty.Enum(_) => match builtin_of(ts, t) {
+            Builtin.NoBuiltin => plain_ref(ts, t),
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: types.contains_view
+/// A value of `t` holds a view type anywhere (itself, a part, or behind a
+/// reference in it).
+pub fn contains_view(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = view_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+// port: types._contains_view
+@recursive(max_depth = WALK_DEPTH)
+fn view_in(ts: &Types, t: TypeId, seen: &mut Set(u32)) Abort!bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => Ok(true),
+        Ty.LinearDyn(_) => Ok(true),
+        Ty.Ref(p) => view_in(ts, p.to, seen),
+        Ty.Slice(p) => view_in(ts, p.to, seen),
+        Ty.Struct(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            if is_view(ts, t)? { return Ok(true) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if view_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            if is_view(ts, t)? { return Ok(true) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                match v.payload {
+                    Some(p) => if view_in(ts, p, seen)? { return Ok(true) },
+                    None => {},
+                }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if view_in(ts, x, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => view_in(ts, a.elem, seen),
+        _ => Ok(false),
+    }
+}
+
+// -- Send and Sync (spec 7.4, D-350) ------------------------------------------
+
+/// The two thread-safety queries.
+pub const Query = enum { Send, Sync }
+
+fn is_sync_q(q: Query) bool {
+    match q {
+        Query.Sync => true,
+        Query.Send => false,
+    }
+}
+
+// port: types.is_send
+/// `T.send` (spec 7.4).
+pub fn is_send(ts: &mut Types, t: TypeId) Abort!bool { no_problem(ts, t, Query.Send) }
+
+// port: types.is_sync
+/// `T.sync` (spec 7.4).
+pub fn is_sync(ts: &mut Types, t: TypeId) Abort!bool { no_problem(ts, t, Query.Sync) }
+
+fn no_problem(ts: &mut Types, t: TypeId, q: Query) Abort!bool {
+    var out = List(u8).init(ts.alloc)
+    var taint = NO_TAINT
+    let r = send_sync_problem(ts, t, q, &mut out, &mut taint, false)
+    out.deinit()
+    Ok(not r?)
+}
+
+fn cached_text(ts: &Types, t: TypeId, q: Query) (bool, CachedText) {
+    let c = match k(ts, t) {
+        Ty.Struct(_) => match ts.struct_of(t) {
+            Some(s) => if s.kind_complete { s.kind_cache } else { return (false, NO_TEXT) },
+            None => return (false, NO_TEXT),
+        },
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => if e.kind_complete { e.kind_cache } else { return (false, NO_TEXT) },
+            None => return (false, NO_TEXT),
+        },
+        _ => return (false, NO_TEXT),
+    }
+    (true, if is_sync_q(q) { c.sync } else { c.send })
+}
+
+// port: types.send_sync_problem
+/// Why `t` is not `Send` / not `Sync`, appended to `out`: true then, false
+/// (nothing appended) when it is.  Cached per complete nominal and query
+/// when the walk saw only final types (D-284); `taint` gets what the
+/// answer rested on (D-359).  `strict`: the borrow checker's walk (D-353).
+pub fn send_sync_problem(
+    ts: &mut Types,
+    t: TypeId,
+    q: Query,
+    out: &mut List(u8),
+    taint: &mut Taint,
+    strict: bool,
+) Abort!bool {
+    if strict {
+        var tt = NO_TAINT
+        return problem_q(ts, t, q, out, &mut tt, true)
+    }
+    let (nominal, hit) = cached_text(ts, t, q)
+    if hit.known {
+        put(out, ts.text(hit.text))?
+        return Ok(hit.text.len > 0)
+    }
+    var tt = NO_TAINT
+    let m = out.len()
+    let r = problem_q(ts, t, q, out, &mut tt, false)?
+    if nominal and not tt.any {
+        let start = out.as_slice().slice(m, out.len()) ?? ""
+        let txt = ts.name(start)?
+        let c = CachedText { known: true, text: txt }
+        match k(ts, t) {
+            Ty.Struct(_) => match ts.struct_mut(t) {
+                Some(s) => if is_sync_q(q) { s.kind_cache.sync = c } else { s.kind_cache.send = c },
+                None => {},
+            },
+            Ty.Enum(_) => match ts.enum_mut(t) {
+                Some(e) => if is_sync_q(q) { e.kind_cache.sync = c } else { e.kind_cache.send = c },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+    if tt.any { taint.any = true }
+    if tt.pending { taint.pending = true }
+    Ok(r)
+}
+
+/// `send_sync_problem` over `&Types` (no caches stored).
+pub fn problem_q(
+    ts: &Types,
+    t: TypeId,
+    q: Query,
+    out: &mut List(u8),
+    taint: &mut Taint,
+    strict: bool,
+) Abort!bool {
+    var seen = Set(u32).init(ts.alloc)
+    let r = send_sync_in(ts, t, q, &mut seen, taint, 0, strict, out)
+    seen.deinit()
+    r
+}
+
+// port: types._query_word
+fn query_word(q: Query) []u8 { if is_sync_q(q) { "`Sync`" } else { "`Send`" } }
+
+fn put_quoted(ts: &Types, out: &mut List(u8), t: TypeId) Abort!void {
+    put(out, "`")?
+    write_type(ts, t, out)?
+    put(out, "`")
+}
+
+// port: types._send_sync
+@recursive(max_depth = WALK_DEPTH)
+fn send_sync_in(
+    ts: &Types,
+    t: TypeId,
+    q: Query,
+    seen: &mut Set(u32),
+    taint: &mut Taint,
+    depth: u32,
+    strict: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    if depth > MAX_SEND_DEPTH {
+        put_quoted(ts, out, t)?
+        put(out, " is nested too deeply to be checked")?
+        return Ok(true)
+    }
+    match k(ts, t) {
+        Ty.RawPtr(_) => {
+            put(out, "the raw pointer ")?
+            put_quoted(ts, out, t)?
+            Ok(true)
+        },
+        Ty.Dyn(_) => view_problem(ts, t, out),
+        Ty.LinearDyn(_) => view_problem(ts, t, out),
+        Ty.Erased(_) => view_problem(ts, t, out),
+        Ty.Param(_) => {
+            taint.any = true
+            put(out, "the opaque type parameter ")?
+            put_quoted(ts, out, t)?
+            Ok(true)
+        },
+        Ty.Ref(p) => wrapped(
+            ts,
+            t,
+            p.to,
+            p.mut_,
+            q,
+            seen,
+            taint,
+            depth,
+            strict,
+            out,
+            ", whose target is not ",
+        ),
+        Ty.Slice(p) => wrapped(
+            ts,
+            t,
+            p.to,
+            p.mut_,
+            q,
+            seen,
+            taint,
+            depth,
+            strict,
+            out,
+            ", whose elements are not ",
+        ),
+        Ty.Array(a) => send_sync_in(ts, a.elem, q, seen, taint, depth +% 1, strict, out),
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if send_sync_in(ts, x, q, seen, taint, depth +% 1, strict, out)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Struct(_) => nominal_send_sync(ts, t, q, seen, taint, depth, strict, out),
+        Ty.Enum(_) => nominal_send_sync(ts, t, q, seen, taint, depth, strict, out),
+        _ => Ok(false),
+    }
+}
+
+fn view_problem(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!bool {
+    put(out, "the view ")?
+    put_quoted(ts, out, t)?
+    Ok(true)
+}
+
+// `&T` / `[]T`: the target must be `Sync` (`Send` for `&mut` / `[]mut`
+// under "send").  The prefix is written first and dropped if the target
+// passes.
+fn wrapped(
+    ts: &Types,
+    t: TypeId,
+    inner_t: TypeId,
+    mut_: bool,
+    q: Query,
+    seen: &mut Set(u32),
+    taint: &mut Taint,
+    depth: u32,
+    strict: bool,
+    out: &mut List(u8),
+    what: []u8,
+) Abort!bool {
+    let inner = if mut_ and not is_sync_q(q) { Query.Send } else { Query.Sync }
+    let m = out.len()
+    put_quoted(ts, out, t)?
+    put(out, what)?
+    put(out, query_word(inner))?
+    put(out, " (")?
+    if send_sync_in(ts, inner_t, inner, seen, taint, depth +% 1, strict, out)? {
+        put(out, ")")?
+        return Ok(true)
+    }
+    out.truncate(m)
+    Ok(false)
+}
+
+fn nominal_send_sync(
+    ts: &Types,
+    t: TypeId,
+    q: Query,
+    seen: &mut Set(u32),
+    taint: &mut Taint,
+    depth: u32,
+    strict: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    let (not_send, send_attr, sync_attr, complete) = match k(ts, t) {
+        Ty.Struct(_) => match ts.struct_of(t) {
+            Some(s) => (s.not_send, s.send_attr, s.sync_attr, s.kind_complete),
+            None => return Ok(false),
+        },
+        _ => match ts.enum_of(t) {
+            Some(e) => (e.not_send, e.send_attr, e.sync_attr, e.kind_complete),
+            None => return Ok(false),
+        },
+    }
+    if not_send {
+        put_quoted(ts, out, t)?
+        put(out, ", which is `@not_send`")?
+        return Ok(true)
+    }
+    var attr = if is_sync_q(q) { sync_attr } else { send_attr }
+    match attr {
+        Attr.True => if strict and plain_ref(ts, t)? { attr = Attr.None },
+        _ => {},
+    }
+    match attr {
+        Attr.True => return Ok(false),
+        Attr.False => {
+            put_quoted(ts, out, t)?
+            put(out, ", which is not ")?
+            put(out, query_word(q))?
+            return Ok(true)
+        },
+        Attr.Pending => {
+            taint.any = true
+            taint.pending = true
+            return Ok(false)
+        },
+        Attr.None => {},
+    }
+    if complete and not strict {
+        let (_, hit) = cached_text(ts, t, q)
+        if hit.known {
+            put(out, ts.text(hit.text))?
+            return Ok(hit.text.len > 0)
+        }
+    } else if not complete {
+        taint.any = true
+    }
+    let key = t *% 2 +% (if is_sync_q(q) { 1 } else { 0 })
+    if not mark(seen, key)? { return Ok(false) }
+    if is_sync_q(q) {
+        var lt = NO_TAINT
+        if linear_q(ts, t, &mut lt)? {
+            put_quoted(ts, out, t)?
+            put(out, ", which is linear (only free types and the std sync types are `Sync`)")?
+            return Ok(true)
+        }
+    }
+    match ts.struct_of(t) {
+        Some(st) => {
+            for f in st.fields.as_slice() {
+                if send_sync_in(ts, f.ty, q, seen, taint, depth +% 1, strict, out)? {
+                    return Ok(true)
+                }
+            }
+            return Ok(false)
+        },
+        None => {},
+    }
+    let e = ts.enum_of(t) ?? return Ok(false)
+    for v in e.variants.as_slice() {
+        match v.payload {
+            Some(p) => if send_sync_in(ts, p, q, seen, taint, depth +% 1, strict, out)? {
+                return Ok(true)
+            },
+            None => {},
+        }
+    }
+    Ok(false)
+}
+
+// port: types.is_zero_sized
+@recursive(max_depth = WALK_DEPTH)
+pub fn is_zero_sized(ts: &Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Void => Ok(true),
+        Ty.Never => Ok(true),
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(true)
+            for f in st.fields.as_slice() {
+                if not is_zero_sized(ts, f.ty)? { return Ok(false) }
+            }
+            Ok(true)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if not is_zero_sized(ts, x)? { return Ok(false) }
+            }
+            Ok(true)
+        },
+        Ty.Array(a) => Ok(a.length == 0 or is_zero_sized(ts, a.elem)?),
+        _ => Ok(false),
+    }
+}
+
+// -- layout (D-010; 64-bit targets only) --------------------------------------
+
+// The most a size may be here: a bigger one saturates (charmi0's sizes are
+// unbounded ints, but sema rejects any above MAX_OBJECT_SIZE, T021).
+// TEMP(8c): 8c's big integer gives T021's exact size for a type above it.
+const SIZE_CAP: i128 = 85070591730234615865843651857942052863
+
+fn add_sat(a: i128, b: i128) i128 { a.checked_add(b) ?? SIZE_CAP }
+
+fn mul_sat(a: i128, b: i128) i128 { a.checked_mul(b) ?? SIZE_CAP }
+
+// port: types._round_up
+fn round_up(n: i128, align: i128) i128 {
+    if align <= 1 { return n }
+    let q = add_sat(n, align -% 1).checked_div(align) ?? 0
+    mul_sat(q, align)
+}
+
+// port: types._int_align
+fn int_align(bits: u32) i128 {
+    if bits <= 8 { return 1 }
+    if bits <= 16 { return 2 }
+    if bits <= 32 { return 4 }
+    if bits <= 64 { return 8 }
+    16
+}
+
+const PTR_BYTES: i128 = 8
+
+fn sa(size: i128, align: i128) SizeAlign { SizeAlign { size: size, align: align } }
+
+// port: types.align_of
+/// ABI alignment in bytes, or -1 without a runtime layout yet.
+pub fn align_of(ts: &mut Types, t: TypeId) Abort!i128 { Ok(layout_of(ts, t)?.align) }
+
+// port: types.size_of
+/// Size in bytes, or -1 without a runtime layout yet.
+pub fn size_of(ts: &mut Types, t: TypeId) Abort!i128 { Ok(layout_of(ts, t)?.size) }
+
+// port: types.layout_of
+/// Size and alignment of `t`; structs and enums cache theirs.
+@recursive(max_depth = WALK_DEPTH)
+pub fn layout_of(ts: &mut Types, t: TypeId) Abort!SizeAlign {
+    match k(ts, t) {
+        Ty.Int(_) => {
+            let bits = match int_info(ts, t) {
+                Some((b, _)) => b,
+                None => 8,
+            }
+            let a = int_align(bits)
+            Ok(sa(round_up(((bits +% 7) / 8) as i128, a), a))
+        },
+        Ty.Range(r) => layout_of(ts, r.base),
+        Ty.Bool => Ok(sa(1, 1)),
+        Ty.Float(b) => Ok(sa((b / 8) as i128, (b / 8) as i128)),
+        Ty.Ref(_) => Ok(sa(PTR_BYTES, PTR_BYTES)),
+        Ty.RawPtr(_) => Ok(sa(PTR_BYTES, PTR_BYTES)),
+        Ty.Fn(_) => Ok(sa(PTR_BYTES, PTR_BYTES)),
+        Ty.Slice(_) => Ok(sa(2 * PTR_BYTES, PTR_BYTES)),
+        Ty.Dyn(_) => Ok(sa(2 * PTR_BYTES, PTR_BYTES)),
+        Ty.Void => Ok(sa(0, 1)),
+        Ty.Never => Ok(sa(0, 1)),
+        Ty.Vector(v) => {
+            if v.elem == BOOL {
+                let n = ((v.lanes +% 7) / 8) as i128
+                return Ok(sa(n, n))
+            }
+            let n = (v.lanes as i128) *% ((lane_bits(ts, t) / 8) as i128)
+            Ok(sa(n, n))
+        },
+        Ty.LinearDyn(l) => {
+            let a = l.alloc ?? return Ok(NO_LAYOUT)
+            let al = layout_of(ts, a)?
+            let ptr = sa(PTR_BYTES, PTR_BYTES)
+            Ok(record_layout(&[ptr, al, ptr]))
+        },
+        Ty.Struct(_) => {
+            let info = struct_layout_info(ts, t)?
+            Ok(sa(info.size, info.align))
+        },
+        Ty.Tuple(e) => {
+            var parts = List(SizeAlign).init(ts.alloc)
+            let r = tuple_parts(ts, e, &mut parts)
+            let whole = record_layout(parts.as_slice())
+            parts.deinit()
+            r?
+            Ok(whole)
+        },
+        Ty.Array(a) => {
+            let el = layout_of(ts, a.elem)?
+            if el.size < 0 or el.align < 0 { return Ok(NO_LAYOUT) }
+            Ok(sa(mul_sat(a.length as i128, el.size), el.align))
+        },
+        Ty.Enum(_) => match enum_layout(ts, t)? {
+            Some(lay) => Ok(sa(lay.size, lay.align)),
+            None => Ok(NO_LAYOUT),
+        },
+        _ => Ok(NO_LAYOUT),
+    }
+}
+
+fn tuple_parts(ts: &mut Types, e: Elems, parts: &mut List(SizeAlign)) Abort!void {
+    var i: u32 = 0
+    while i < e.len {
+        let x = ts.elem(e, i)
+        let l = layout_of(ts, x)?
+        oom(parts.push(l))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port: types._record_layout
+// Fields laid out in the given order, each at its alignment.
+fn record_layout(parts: []SizeAlign) SizeAlign {
+    var offset: i128 = 0
+    var best: i128 = 1
+    for p in parts {
+        if p.size < 0 or p.align < 0 { return NO_LAYOUT }
+        offset = add_sat(round_up(offset, p.align), p.size)
+        if p.align > best { best = p.align }
+    }
+    sa(round_up(offset, best), best)
+}
+
+// port: types.enum_layout
+/// The layout of enum `t`, or None if a payload has no layout yet (cached;
+/// None never is: an unresolved error set has none, D-124).
+pub fn enum_layout(ts: &mut Types, t: TypeId) Abort!?EnumLayout {
+    match ts.enum_of(t) {
+        Some(e) => if e.layout_known { return Ok(e.layout_cache) },
+        None => return Ok(None),
+    }
+    if is_unresolved_error_set(ts, t) { return Ok(None) }
+    let lay = compute_enum_layout(ts, t)? ?? return Ok(None)
+    let e = ts.enum_mut(t) ?? return Ok(None)
+    e.layout_cache = Some(lay)
+    e.layout_known = true
+    Ok(Some(lay))
+}
+
+// port: types._compute_enum_layout
+fn compute_enum_layout(ts: &mut Types, t: TypeId) Abort!?EnumLayout {
+    let tag = tag_type_of(ts, t)
+    let tag_lay = layout_of(ts, tag)?
+    let (niche, n) = match ts.enum_of(t) {
+        Some(e) => (e.niche, u32.try_from(e.variants.len()) ?? 0),
+        None => return Ok(None),
+    }
+    if niche {
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: PTR_BYTES,
+            align: PTR_BYTES
+        }))
+    }
+    var payload_align: i128 = 1
+    var payload_size: i128 = 0
+    var i: u32 = 0
+    while i < n {
+        let p = ts.enum_payload(t, i)
+        i = i +% 1
+        let pt = p ?? continue
+        let pl = layout_of(ts, pt)?
+        if pl.align < 0 or pl.size < 0 { return Ok(None) }
+        if pl.align > payload_align { payload_align = pl.align }
+        if pl.size > payload_size { payload_size = pl.size }
+    }
+    if payload_size == 0 {
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: tag_lay.size,
+            align: tag_lay.align
+        }))
+    }
+    let units = add_sat(payload_size, payload_align -% 1).checked_div(payload_align) ?? 0
+    let offset = round_up(tag_lay.size, payload_align)
+    var align = tag_lay.align
+    if payload_align > align { align = payload_align }
+    let size = round_up(add_sat(offset, mul_sat(units, payload_align)), align)
+    Ok(Some(EnumLayout {
+        tag: tag,
+        unit_bits: mul_sat(payload_align, 8),
+        units: units,
+        payload_offset: offset,
+        size: size,
+        align: align,
+    }))
+}
+
+/// The memory order of struct layout `info` (declaration indices).
+pub fn layout_order(ts: &Types, info: &StructLayoutInfo) []u32 {
+    let a = info.order.start as usize
+    ts.u32s.as_slice().slice(a, a +% (info.order.len as usize)) ?? &NO_IDS
+}
+
+/// The offsets of struct layout `info` by declaration index (empty
+/// without a layout).
+pub fn layout_offsets(ts: &Types, info: &StructLayoutInfo) []i128 {
+    let a = info.offsets.start as usize
+    ts.offs.as_slice().slice(a, a +% (info.offsets.len as usize)) ?? &NO_OFFS
+}
+
+const NO_OFFS: [0]i128 = []
+
+// port: types.struct_layout_info
+/// The memory order, offsets, size and alignment of struct `st` (cached
+/// once computed): descending alignment, stable (D-010); declaration
+/// order for `@repr(c)`; packed and union layouts (D-331, D-332).
+pub fn struct_layout_info(ts: &mut Types, st: TypeId) Abort!StructLayoutInfo {
+    match ts.struct_of(st) {
+        Some(s) => match s.layout_info {
+            Some(i) => match ts.layouts.get(i as usize) {
+                Some(info) => return Ok(*info),
+                None => {},
+            },
+            None => {},
+        },
+        None => return Err(Abort.Internal),
+    }
+    var fields = List(SizeAlign).init(ts.alloc)
+    let r = compute_struct_layout(ts, st, &mut fields)
+    fields.deinit()
+    r
+}
+
+fn compute_struct_layout(
+    ts: &mut Types,
+    st: TypeId,
+    fields: &mut List(SizeAlign),
+) Abort!StructLayoutInfo {
+    let n = ts.field_count(st)
+    var i: u32 = 0
+    while i < n {
+        let f = ts.field_ty(st, i)
+        let l = layout_of(ts, f)?
+        oom(fields.push(l))?
+        i = i +% 1
+    }
+    let (is_union, packed, repr_c) = match ts.struct_of(st) {
+        Some(s) => (s.is_union, s.packed, s.repr_c),
+        None => return Err(Abort.Internal),
+    }
+    let fl = fields.as_slice()
+    let order_start = u32.try_from(ts.u32s.len()) ?? return Err(Abort.Internal)
+    let offs_start = u32.try_from(ts.offs.len()) ?? return Err(Abort.Internal)
+    if is_union {
+        var size: i128 = 0
+        var best: i128 = 1
+        var bad = false
+        for f in fl {
+            if f.size < 0 or f.align < 0 { bad = true }
+            if f.size > size { size = f.size }
+            if f.align > best { best = f.align }
+        }
+        push_iota(ts, n)?
+        let order = Elems { start: order_start, len: n }
+        if bad {
+            // Not cached (charmi0 returns it without storing it).
+            return Ok(StructLayoutInfo {
+                order: order,
+                offsets: Elems { start: 0, len: 0 },
+                size: -1,
+                align: -1
+            })
+        }
+        i = 0
+        while i < n {
+            oom(ts.offs.push(0))?
+            i = i +% 1
+        }
+        let info = StructLayoutInfo {
+            order: order,
+            offsets: Elems { start: offs_start, len: n },
+            size: round_up(size, best),
+            align: best
+        }
+        return store_layout(ts, st, info)
+    }
+    if packed {
+        var offset: i128 = 0
+        for f in fl {
+            if f.size < 0 or f.align < 0 {
+                ts.offs.truncate(offs_start as usize)
+                push_iota(ts, n)?
+                return Ok(StructLayoutInfo {
+                    order: Elems { start: order_start, len: n },
+                    offsets: Elems { start: 0, len: 0 },
+                    size: -1,
+                    align: -1
+                })
+            }
+            oom(ts.offs.push(offset))?
+            offset = add_sat(offset, f.size)
+        }
+        push_iota(ts, n)?
+        let info = StructLayoutInfo {
+            order: Elems { start: order_start, len: n },
+            offsets: Elems { start: offs_start, len: n },
+            size: offset,
+            align: 1
+        }
+        return store_layout(ts, st, info)
+    }
+    if repr_c {
+        push_iota(ts, n)?
+    } else {
+        // Each distinct alignment, largest first; fields of equal
+        // alignment in declaration order.
+        var done: i128 = SIZE_CAP
+        loop {
+            var next: i128 = -2
+            for f in fl {
+                if f.align < done and f.align > next { next = f.align }
+            }
+            if next == -2 { break }
+            var j: u32 = 0
+            for f in fl {
+                if f.align == next { oom(ts.u32s.push(j))? }
+                j = j +% 1
+            }
+            done = next
+        }
+    }
+    let order = Elems { start: order_start, len: n }
+    var parts = List(SizeAlign).init(ts.alloc)
+    let r = ordered_parts(ts, order, fl, &mut parts)
+    let whole = record_layout(parts.as_slice())
+    parts.deinit()
+    r?
+    var info = StructLayoutInfo {
+        order: order,
+        offsets: Elems { start: 0, len: 0 },
+        size: whole.size,
+        align: whole.align
+    }
+    if whole.size >= 0 {
+        i = 0
+        while i < n {
+            oom(ts.offs.push(0))?
+            i = i +% 1
+        }
+        var offset: i128 = 0
+        i = 0
+        while i < n {
+            let d = match ts.u32s.get((order_start +% i) as usize) {
+                Some(x) => *x,
+                None => 0,
+            }
+            let f = fl.get(d as usize) ?? return Err(Abort.Internal)
+            offset = round_up(offset, f.align)
+            match ts.offs.get_mut((offs_start +% d) as usize) {
+                Some(o) => { *o = offset },
+                None => {},
+            }
+            offset = add_sat(offset, f.size)
+            i = i +% 1
+        }
+        info.offsets = Elems { start: offs_start, len: n }
+    }
+    store_layout(ts, st, info)
+}
+
+fn ordered_parts(
+    ts: &Types,
+    order: Elems,
+    fl: []SizeAlign,
+    parts: &mut List(SizeAlign),
+) Abort!void {
+    var i: u32 = 0
+    while i < order.len {
+        let d = match ts.u32s.get((order.start +% i) as usize) {
+            Some(x) => *x,
+            None => 0,
+        }
+        let f = fl.get(d as usize) ?? return Err(Abort.Internal)
+        oom(parts.push(*f))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn push_iota(ts: &mut Types, n: u32) Abort!void {
+    var i: u32 = 0
+    while i < n {
+        oom(ts.u32s.push(i))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn store_layout(ts: &mut Types, st: TypeId, info: StructLayoutInfo) Abort!StructLayoutInfo {
+    let idx = u32.try_from(ts.layouts.len()) ?? return Err(Abort.Internal)
+    oom(ts.layouts.push(info))?
+    match ts.struct_mut(st) {
+        Some(s) => { s.layout_info = Some(idx) },
+        None => {},
+    }
+    Ok(info)
+}
+
+// port: types.field_offset
+/// The byte offset of declaration field `index` (-1 without a layout).
+pub fn field_offset(ts: &mut Types, st: TypeId, index: u32) Abort!i128 {
+    let info = struct_layout_info(ts, st)?
+    match layout_offsets(ts, &info).get(index as usize) {
+        Some(o) => Ok(*o),
+        None => Ok(-1),
+    }
+}
+
+// port: types.misaligned_field
+/// A field of a `@repr(c, packed)` struct whose type needs alignment
+/// above 1 (D-331).
+pub fn misaligned_field(ts: &mut Types, st: TypeId, index: u32) Abort!bool {
+    let packed = match ts.struct_of(st) {
+        Some(s) => s.packed,
+        None => false,
+    }
+    if not packed { return Ok(false) }
+    let f = ts.field_ty(st, index)
+    Ok(align_of(ts, f)? > 1)
+}
+
+// port: types.struct_field_order
+/// Declaration indices in memory order, appended to `out`.
+pub fn struct_field_order(ts: &mut Types, st: TypeId, out: &mut List(u32)) Abort!void {
+    let info = struct_layout_info(ts, st)?
+    oom(out.extend_from_slice(layout_order(ts, &info)))
+}
+
+// port: types.is_plain_data
+/// Types `@bit_cast` accepts (D-061, D-339).
+@recursive(max_depth = WALK_DEPTH)
+pub fn is_plain_data(ts: &Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Int(_) => return Ok(true),
+        Ty.Float(_) => return Ok(true),
+        Ty.RawPtr(_) => return Ok(true),
+        _ => {},
+    }
+    if is_c_fn(ts, t) or is_c_fn_option(ts, t) { return Ok(true) }
+    match k(ts, t) {
+        Ty.Array(a) => is_plain_data(ts, a.elem),
+        _ => Ok(false),
+    }
+}
+
 test "types print as charmi0 prints them" {
     var ts = Types.init(heap.page())?
     var out = List(u8).init(heap.page())
@@ -2459,4 +4089,52 @@ fn print_cases(ts: &mut Types, out: &mut List(u8)) Abort!void {
     write_type(ts, x8, out)?
     if ts.tuple(&[U8])? != ts.tuple(&[U8])? { return Err(Abort.Internal) }
     Ok({})
+}
+
+test "kind queries" {
+    var ts = Types.init(heap.page())?
+    let r = kind_cases(&mut ts)
+    ts.deinit()
+    testing.expect(r?)?
+}
+
+fn kind_cases(ts: &mut Types) Abort!bool {
+    let s = ts.new_struct("S")?
+    let rm = ts.ref_to(U8, true)?
+    ts.add_field(s, "a", rm, None, false, false)?
+    let p = ts.raw_ptr(U8, false, false)?
+    let tup = ts.tuple(&[s, p])?
+    var out = List(u8).init(ts.alloc)
+    var taint = NO_TAINT
+    let bad = send_sync_problem(ts, tup, Query.Send, &mut out, &mut taint, false)
+    let ok = mem.eql(u8, out.as_slice(), "the raw pointer `*u8`")
+    out.deinit()
+    Ok(
+        bad? and
+            ok and
+            is_affine(ts, s)? and
+            not is_copyable(ts, tup)? and
+            not is_linear(ts, tup)? and
+            contains_ref(ts, s)? and
+            is_view(ts, s)?,
+    )
+}
+
+test "layouts" {
+    var ts = Types.init(heap.page())?
+    let r = layout_cases(&mut ts)
+    ts.deinit()
+    testing.expect(r?)?
+}
+
+fn layout_cases(ts: &mut Types) Abort!bool {
+    let s = ts.new_struct("S")?
+    ts.add_field(s, "a", U8, None, false, false)?
+    ts.add_field(s, "b", U64, None, false, false)?
+    ts.add_field(s, "c", U16, None, false, false)?
+    let l = layout_of(ts, s)?
+    let o = field_offset(ts, s, 2)?
+    let opt = make_option(ts, s)?
+    let lo = layout_of(ts, opt)?
+    Ok(l.size == 16 and l.align == 8 and o == 8 and lo.size == 24)
 }
