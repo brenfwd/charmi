@@ -14,11 +14,15 @@ import ids.NodeId
 import ids.TypeId
 import resolve
 import sema.body.BodyChecker
+import sema.calls
 import sema.consts
+import sema.declare_fns
+import sema.expr
 import sema.core
 import sema.fnbody
 import sema.hir_util
 import sema.literals
+import sema.pending
 import sema.reflect_body
 import sema.soft_types
 import sema.state
@@ -31,6 +35,7 @@ import sema.temp8j_variants.LocalId
 import sema.visibility
 import std.collections.List
 import std.mem
+import targets
 import types
 
 fn z() Span { Span { file: 0, start: 0, end: 0, expansion: 0 } }
@@ -669,9 +674,15 @@ fn name_type_value_with(
 }
 pub fn sig_param_span(ck: &mut Checker, bc: &mut BodyChecker, name: Text) ?Span { None }
 
-/// TEMP(8s): `self.constrained_misuse(st, what, span)`.
-pub fn constrained_misuse(ck: &mut Checker, bc: &mut BodyChecker, st: TypeId, sp: Span) Abort!bool {
-    Ok(false)
+/// `self.constrained_misuse(st, what, span)` (8s's, over a text).
+pub fn constrained_misuse(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    st: TypeId,
+    what: Text,
+    sp: Span,
+) Abort!bool {
+    pending.constrained_misuse_text(ck, bc, st, what, sp)
 }
 
 /// TEMP(8s): `self.c.check_assoc_visible(st, asym, span)`.
@@ -808,8 +819,11 @@ pub fn warn(
     help: ?Text,
 ) Abort!void { Ok({}) }
 
-/// TEMP(8w): the target-feature callee check (`fn_target_features`,
-/// `TG.closure` / `minimal` / `arch_knows`) of `callee_features_ok`.
+// port: sema.BodyChecker.callee_features_ok
+/// The target-feature part of `callee_features_ok`: a callee with features
+/// this code lacks needs `unsafe` (spec 3.6), an intrinsic needs them (T045),
+/// and a callee of another architecture is T045 outside a constant-false
+/// `cpu_has` branch (D-325, D-329).  False after T045.
 pub fn callee_features_body(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -817,7 +831,117 @@ pub fn callee_features_body(
     sp: Span,
     is_intrinsic: bool,
     value: bool,
-) Abort!bool { Ok(true) }
+) Abort!bool {
+    let need = pending.fn_target_features(ck, sym)?
+    if need == 0 { return Ok(true) }
+    let arch = ck.v.target.arch
+    let fs = state.fn_sema(ck, sym)
+    let foreign = fs.tf_foreign or (fs.template != ids.NONE and state.fn_sema(ck, fs.template).tf_foreign)
+    let qual = fn_qual(ck, sym)
+    if foreign {
+        if bc.v.dead_foreign > 0 { return Ok(true) }  // in an `if cpu_has(..)` of that architecture: never lowered
+        if not value and sema.expr.in_comptime(bc) { return Ok(true) }  // the interpreter has no CPU
+        if sema.calls.in_foreign_code(ck, bc) { return Ok(true) }
+        let fbits = need >> (pending.FOREIGN_BIT as u64)
+        var fk: u32 = 0
+        while fk < 32 and ((fbits >> (fk as u64)) & 1) == 0 { fk = fk +% 1 }
+        let fname = pending.feature_name(ck, need, pending.FOREIGN_BIT +% fk)?
+        state.say(ck, "`")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` needs the target feature `")?
+        state.say_text(ck, fname)?
+        state.say(ck, "`, which the ")?
+        state.say(ck, targets.arch_text(arch))?
+        state.say(ck, " target does not have")?
+        let msg = state.take(ck)?
+        state.say(ck, "`")?
+        state.say_text(ck, fname)?
+        state.say(ck, "` belongs to another architecture")?
+        let lab = state.take(ck)?
+        state.say(ck, if value { "make the fn value" } else { "call it" })?
+        state.say(ck, " under `comptime if target.has_feature(\"")?
+        state.say_text(ck, fname)?
+        state.say(ck, "\")`, or under `if arch.cpu_has(\"")?
+        state.say_text(ck, fname)?
+        state.say(ck, "\")`, whose body is not compiled for this architecture (spec 3.6)")?
+        let help = state.take(ck)?
+        state.error_full(ck, "T045", msg, Some(sp), lab, &sema.expr.NO_LABELS, &sema.expr.NO_NOTES, Some(help))?
+        return Ok(false)
+    }
+    let all = targets.closure(arch, need & 0xffffffff)
+    if value {
+        // Unconditional (spec 3.6; D-329): the value can reach code without
+        // the features, also from a body that has them.
+        var shown = List([]u8).init(ck.alloc)
+        errdefer shown.deinit()
+        targets.feature_names(arch, targets.minimal(arch, all), &mut shown)?
+        let first = *(shown.get(0) ?? return Err(Abort.Internal))
+        state.say(ck, "turning `")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` (compiled with the target feature `")?
+        state.say(ck, first)?
+        state.say(ck, "`) into a fn value")?
+        shown.deinit()
+        let what = state.take(ck)?
+        sema.calls.require_unsafe(ck, bc, what, sp)?
+        return Ok(true)
+    }
+    var have = ck.v.target.features
+    if bc.v.sym != ids.NONE { have = have | declare_fns.fn_extra_mask(ck, bc.v.sym)? }
+    let missing = all & (have ^ 0xffffffffffffffff)
+    if missing == 0 or sema.expr.in_comptime(bc) { return Ok(true) }
+    var names = List([]u8).init(ck.alloc)
+    errdefer names.deinit()
+    targets.feature_names(arch, targets.minimal(arch, missing), &mut names)?  // `ssse3`, not `sse3, ssse3`
+    let first = *(names.get(0) ?? return Err(Abort.Internal))
+    if is_intrinsic {
+        state.say(ck, "`")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` needs the target feature")?
+        if names.len() > 1 { state.say(ck, "s")? }
+        state.say(ck, " `")?
+        var i: usize = 0
+        while i < names.len() {
+            if i > 0 { state.say(ck, "`, `")? }
+            state.say(ck, *(names.get(i) ?? return Err(Abort.Internal)))?
+            i = i + 1
+        }
+        state.say(ck, "`, which this code is not compiled with")?
+        let msg = state.take(ck)?
+        let lab = state.txt(ck, "missing target feature")?
+        state.say(ck, "compile the calling function with `@target_features(\"")?
+        state.say(ck, first)?
+        state.say(ck, "\")` (and call it after `arch.cpu_has(\"")?
+        state.say(ck, first)?
+        state.say(ck, "\")`), or build with `--cpu` / `--target-features +")?
+        state.say(ck, first)?
+        state.say(ck, "` (spec 3.6)")?
+        let help = state.take(ck)?
+        names.deinit()
+        state.error_full(ck, "T045", msg, Some(sp), lab, &sema.expr.NO_LABELS, &sema.expr.NO_NOTES, Some(help))?
+        return Ok(false)
+    }
+    state.say(ck, "calling `")?
+    state.say_text(ck, qual)?
+    state.say(ck, "`, compiled with the target feature `")?
+    state.say(ck, first)?
+    state.say(ck, "`, from code without it")?
+    names.deinit()
+    let what = state.take(ck)?
+    sema.calls.require_unsafe(ck, bc, what, sp)?
+    Ok(true)
+}
+
+// The qualified name of fn symbol `sym`.
+fn fn_qual(ck: &Checker, sym: u32) Text {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.qual_name,
+            _ => x.name,
+        },
+        None => EMPTY,
+    }
+}
 
 /// TEMP(8h): `self.hfn.foreign_target`; `self.sym` has foreign target
 /// features.

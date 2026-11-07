@@ -51,6 +51,7 @@ import sema.pattern_or
 import sema.reflect_check
 import sema.signatures
 import sema.spawn_dyn
+import sema.declare_fns
 import sema.state
 import sema.state.Checker
 import sema.stmts
@@ -2565,7 +2566,7 @@ pub fn i32_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.I32 }
 // TEMP(8l): usize_t (delegates to the real code)
 pub fn usize_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.USIZE }
 
-// TEMP(8l): range_type (8l's stand-in; the owning slice replaces it)
+// `T.RangeType(t, lo, hi)` (a `for` over constant bounds): `last = hi - 1`.
 pub fn range_type(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -3595,7 +3596,7 @@ pub fn create_nominal(
 
 // TEMP(8q): `self.target.arch`, appended.
 pub fn put_target_arch(ck: &mut Checker, out: &mut List(u8)) Abort!void {
-    match out.extend_from_slice("x86_64") {
+    match out.extend_from_slice(targets.arch_text(ck.v.target.arch)) {
         Ok(_) => Ok({}),
         Err(_) => Err(Abort.Internal),
     }
@@ -3706,19 +3707,74 @@ pub fn is_reflect_record(ck: &mut Checker, ty: TypeId) bool { false }
 // TEMP(8q): `concrete.assoc.get(name)` when it is a fn symbol.
 pub fn assoc_fn_sym(ck: &mut Checker, concrete: TypeId, name: Text) ?ids.SymId { None }
 
-// TEMP(8q): `self.target.arch` (targets.X86_64 / AARCH64).
-pub fn target_arch(ck: &mut Checker) u8 { 0 }
+// `self.target.arch` (targets.X86_64 / AARCH64).
+pub fn target_arch(ck: &mut Checker) u8 { ck.v.target.arch }
 
-// TEMP(8q): `self.fn_target_features(sym)` as a feature bit set of the
-// target's architecture.
-pub fn fn_target_features(ck: &mut Checker, sym: ids.SymId) u64 { 0 }
+/// Bit `FOREIGN_BIT + k` of a `fn_target_features` set: feature `k` of the
+/// other architecture's table (a name the target does not know).
+pub const FOREIGN_BIT: u32 = 32
 
-// TEMP(8q): `self.hfn.target_features` as a feature bit set.
-pub fn hfn_target_features(ck: &mut Checker, bc: &mut BodyChecker) u64 { 0 }
+// `self.fn_target_features(sym)` as a feature bit set: bit k < 32 is
+// feature k of the target's architecture, bit 32 + k feature k of the other
+// architecture's table (charmi0 keeps names; 27 and 10 features fit).
+pub fn fn_target_features(ck: &mut Checker, sym: ids.SymId) Abort!u64 {
+    let (start, len) = declare_fns.fn_target_features(ck, sym)?
+    let arch = ck.v.target.arch
+    let other: u8 = if arch == targets.X86_64 { targets.AARCH64 } else { targets.X86_64 }
+    var m: u64 = 0
+    var i: u32 = 0
+    while i < len {
+        let t = *(ck.tf_pool.get((start +% i) as usize) ?? return Err(Abort.Internal))
+        let nm = ck.ds.pool.get(t)
+        match targets.feature_index(arch, nm) {
+            Some(k) => { m = m | (1 as u64).shl_wrapping(k) },
+            None => match targets.feature_index(other, nm) {
+                Some(k) => { m = m | (1 as u64).shl_wrapping(FOREIGN_BIT +% k) },
+                None => {},
+            },
+        }
+        i = i +% 1
+    }
+    Ok(m)
+}
 
-// TEMP(8q): the name of feature bit `k` of the target's architecture
-// (`ids.NONE`: the lowest bit of `set`), as a diagnostics text.
-pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Text { EMPTY }
+// `self.hfn.target_features` as a feature bit set of the target's architecture.
+pub fn hfn_target_features(ck: &mut Checker, bc: &mut BodyChecker) u64 {
+    let f = match ck.hir.func(bc.v.hfn) {
+        Some(f) => *f,
+        None => return 0,
+    }
+    var m: u64 = 0
+    for t in ck.hir.texts_of(f.target_features) {
+        match targets.feature_index(ck.v.target.arch, ck.ds.get_text(t)) {
+            Some(k) => { m = m | (1 as u64).shl_wrapping(k) },
+            None => {},
+        }
+    }
+    m
+}
+
+// The name of feature bit `k` of a `fn_target_features` set (`ids.NONE`:
+// the lowest bit of `set`), as a diagnostics text.
+pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Abort!Text {
+    var b = k
+    if b == ids.NONE {
+        b = 0
+        while b < 64 and ((set >> (b as u64)) & 1) == 0 { b = b +% 1 }
+    }
+    let arch = ck.v.target.arch
+    let other: u8 = if arch == targets.X86_64 { targets.AARCH64 } else { targets.X86_64 }
+    let t_other = targets.features_of(other)
+    let t_arch = targets.features_of(arch)
+    let io = (b -% FOREIGN_BIT) as usize
+    let ia = b as usize
+    let name: []u8 = if b >= FOREIGN_BIT {
+        if io < t_other.len { t_other[io] } else { "" }
+    } else {
+        if ia < t_arch.len { t_arch[ia] } else { "" }
+    }
+    state.txt(ck, name)
+}
 
 // TEMP(8q): 8j's `require_unsafe(what, span)`.
 pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, span: Span) Abort!void {
@@ -3782,16 +3838,24 @@ pub fn comptime_arg_value(
     r
 }
 
-// TEMP(8r): target_info (8r's stand-in; the owning slice replaces it): 8h's
-// `Checker.target` (`ck.v.target` is not a TargetInfo yet).
+// `Checker.target`.
 pub fn target_info(ck: &mut Checker, bc: &mut BodyChecker) Abort!targets.TargetInfo {
-    stub.not_ported(ck, "sema.Checker.target")?
-    Err(Abort.Internal)
+    Ok(ck.v.target)
 }
 
-// TEMP(8r): has_feature (8r's stand-in; the owning slice replaces it): 8h's
-// `name in self.features` (`BodyChecker.features` holds interned names).
-pub fn has_feature(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) bool { false }
+// `name in self.features`: the build's features and the extra ones of the
+// function being checked (`target.features` plus `fn_extra_features(sym)`).
+pub fn has_feature(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
+    let k = match targets.feature_index(ck.v.target.arch, name) {
+        Some(k) => k,
+        None => return Ok(false),
+    }
+    let bit = (1 as u64).shl_wrapping(k)
+    if (ck.v.target.features & bit) != 0 { return Ok(true) }
+    if bc.v.sym == ids.NONE { return Ok(false) }
+    let extra = declare_fns.fn_extra_mask(ck, bc.v.sym)?
+    Ok((extra & bit) != 0)
+}
 
 // TEMP(8r): unknown_feature (8r's stand-in; the owning slice replaces it):
 // 8i's `Checker.unknown_feature(name, span)`, with the target's `arch`.
