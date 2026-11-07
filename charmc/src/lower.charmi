@@ -2230,7 +2230,7 @@ pub fn lower_operand(
         HExprKind.ViewConst(_) => lower_view_const(fl, h, hp, ts, c, e),
         HExprKind.Upcast(_) => lower_upcast(fl, h, hp, ts, c, e),
         HExprKind.IntrinsicCall(_) => lower_intrinsic(fl, h, hp, ts, c, e),
-        HExprKind.VectorOp(_) => todo("lower.FunctionLowerer.lower_vector"),
+        HExprKind.VectorOp(_) => lower_vector(fl, h, hp, ts, c, e),
         HExprKind.ComptimeBuiltin(_) => todo("lower.FunctionLowerer.lower_comptime_builtin"),
         HExprKind.TypeValue(_) => {
             if not fl.ctx.check_only { return Err(LOWER_ERROR) }
@@ -6260,6 +6260,285 @@ pub fn widen_all(
         i = i +% 1
     }
     Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Vectors (phase 5.3)
+
+fn vop(c: &mut Cir, op: []u8, ty: TypeId, args: []Operand, extra: cir.VectorExtra) Abort!Rvalue {
+    Ok(Rvalue.VectorOp(cir.VectorOp {
+        op: c.add_text(op)?,
+        ty: ty,
+        args: c.add_ops(args)?,
+        extra: extra,
+        site: cir.VectorSite.Nothing
+    }))
+}
+
+fn not_temp(fl: &mut Fl, c: &mut Cir, ts: &mut Types, x: Operand, sp: ?Span) Abort!Operand {
+    let nt = c.add_text("not")?
+    rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.UnOp(cir.UnOp { op: nt, operand: x, ty: types.BOOL, site: None }),
+        types.BOOL,
+        sp,
+    )
+}
+
+fn vector_lanes(ts: &Types, t: TypeId) ?(u32, TypeId) {
+    match ts.kind(t) {
+        Ty.Vector(v) => Some((v.lanes, v.elem)),
+        _ => None,
+    }
+}
+
+// port-partial: lower.FunctionLowerer.lower_vector (8m: a "const" vector waits for comptime's VVector, 8p)
+@recursive(max_depth = 4096)
+pub fn lower_vector(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let v = match x.kind {
+        HExprKind.VectorOp(v) => v,
+        _ => return Err(LOWER_ERROR),
+    }
+    let op = hp.get(v.op)
+    if mem.eql(u8, op, "const") {
+        // TEMP(8m): the lanes of the frozen `comptime.VVector` (8p's object).
+        return Err(LOWER_ERROR)
+    }
+    let args = h.ids_of(v.args)
+    var ptys = List(TypeId).init(heap.page())
+    errdefer ptys.deinit()
+    var has = false
+    if mem.eql(u8, op, "load") or mem.eql(u8, op, "load_unchecked") {
+        oom(ptys.push(hty(h, *(args.get(0) ?? return Err(LOWER_ERROR)))?))?
+        oom(ptys.push(types.USIZE))?
+        has = true
+    } else if mem.eql(u8, op, "store") or mem.eql(u8, op, "store_unchecked") {
+        oom(ptys.push(hty(h, *(args.get(0) ?? return Err(LOWER_ERROR)))?))?
+        oom(ptys.push(hty(h, *(args.get(1) ?? return Err(LOWER_ERROR)))?))?
+        oom(ptys.push(types.USIZE))?
+        has = true
+    }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var raw = List(Operand).init(heap.page())
+    errdefer raw.deinit()
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        args,
+        opt_list(has, &ptys),
+        &NO_EXPRS,
+        true,
+        &mut pending,
+        false,
+        &mut raw,
+    )?
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    var i: usize = 0
+    while i < raw.len() {
+        let r = *(raw.get(i) ?? return Err(Abort.Internal))
+        let asp = (hx(h, *(args.get(i) ?? return Err(Abort.Internal)))?).span
+        oom(ops.push(stabilize(fl, c, ts, r, Some(asp))?))?
+        i = i + 1
+    }
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    raw.deinit()
+    ptys.deinit()
+    var dead = false
+    for o in ops.as_slice() {
+        if op_ty(fl, c, ts, o)? == types.NEVER { dead = true }
+    }
+    if dead {
+        ops.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    var site = cir.VectorSite.Nothing
+    match v.site {
+        Some(s) => if mem.eql(u8, op, "shl") or mem.eql(u8, op, "shr") {
+            let t = c.add_text(if mem.eql(u8, op, "shl") { "<<" } else { ">>" })?
+            site = cir.VectorSite.Op(cir.OpSite { span: s, text: t, help: diagnostics.EMPTY })
+        } else {
+            let t = c.add_text("a vector lane")?
+            site = cir.VectorSite.Bounds(cir.BoundsSite {
+                span: s,
+                text: t,
+                lo_span: None,
+                hi_span: None
+            })
+        },
+        None => {},
+    }
+    var checked = false
+    for k in VECTOR_CHECKED_OPS {
+        if mem.eql(u8, op, k) { checked = true }
+    }
+    if checked {
+        let out = vector_checked(fl, c, ts, op, x.ty, ops.as_slice(), Some(x.span))?
+        ops.deinit()
+        return Ok(out)
+    }
+    let extra = match v.extra {
+        hir.VectorExtra.Lanes(r) => cir.VectorExtra.Lanes(c.add_u32s(h.ids_of(r))?),
+        _ => cir.VectorExtra.Nothing,
+    }
+    let opt = copy_text(c, hp, v.op)?
+    let r = c.add_ops(ops.as_slice())?
+    ops.deinit()
+    let out = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.VectorOp(cir.VectorOp { op: opt, ty: x.ty, args: r, extra: extra, site: site }),
+        x.ty,
+        Some(x.span),
+    )?
+    if no_value(ts, x.ty) { return nothing(c, x.ty) }
+    Ok(out)
+}
+
+// port-partial: lower.FunctionLowerer.vector_checked (8m: slice in progress, lowering not ported yet)
+/// The vector operations with a `?V` or `bool` result (D-319).
+pub fn vector_checked(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    op: []u8,
+    ety: TypeId,
+    ops: []Operand,
+    sp: ?Span,
+) Abort!Operand {
+    let o0 = *(ops.get(0) ?? return Err(LOWER_ERROR))
+    let nothing_x = cir.VectorExtra.Nothing
+    if mem.eql(u8, op, "checked_add") or
+        mem.eql(u8, op, "checked_sub") or
+        mem.eql(u8, op, "checked_mul") {
+        let stem = op.slice(8, op.len) ?? return Err(LOWER_ERROR)
+        let o1 = *(ops.get(1) ?? return Err(LOWER_ERROR))
+        let vt = op_ty(fl, c, ts, o0)?
+        var nm = List(u8).init(heap.page())
+        errdefer nm.deinit()
+        oom(nm.extend_from_slice("overflows_"))?
+        oom(nm.extend_from_slice(stem))?
+        let pair = [o0, o1]
+        let rv = vop(c, nm.as_slice(), types.BOOL, &pair, nothing_x)?
+        let ovf = rvalue_to_temp(fl, c, ts, rv, types.BOOL, sp)?
+        let st = option_begin(fl, c, ety, ovf, sp)?
+        nm.clear()
+        oom(nm.extend_from_slice(stem))?
+        oom(nm.extend_from_slice("_wrap"))?
+        let rv2 = vop(c, nm.as_slice(), vt, &pair, cir.VectorExtra.Nothing)?
+        nm.deinit()
+        let w = rvalue_to_temp(fl, c, ts, rv2, vt, sp)?
+        return option_end(fl, ety, st, w, sp)
+    }
+    if mem.eql(u8, op, "checked_div") or mem.eql(u8, op, "checked_rem") {
+        let o1 = *(ops.get(1) ?? return Err(LOWER_ERROR))
+        let vt = op_ty(fl, c, ts, o0)?
+        let pair = [o0, o1]
+        let rv = vop(c, "div_ok", types.BOOL, &pair, nothing_x)?
+        let ok = rvalue_to_temp(fl, c, ts, rv, types.BOOL, sp)?
+        let bad = not_temp(fl, c, ts, ok, sp)?
+        let st = option_begin(fl, c, ety, bad, sp)?
+        let name = op.slice(8, op.len) ?? return Err(LOWER_ERROR)
+        let rv2 = vop(c, name, vt, &pair, cir.VectorExtra.Nothing)?
+        let q = rvalue_to_temp(fl, c, ts, rv2, vt, sp)?
+        return option_end(fl, ety, st, q, sp)
+    }
+    if mem.eql(u8, op, "try_from") {
+        let dst = types.variant_payload_mk(ts, ety, types.SOME_VARIANT)? ?? return Err(LOWER_ERROR)
+        let (_, delem) = vector_lanes(ts, dst) ?? return Err(LOWER_ERROR)
+        let one = [o0]
+        let rv = vop(c, "convert_ok", types.BOOL, &one, cir.VectorExtra.Ty(delem))?
+        let ok = rvalue_to_temp(fl, c, ts, rv, types.BOOL, sp)?
+        let bad = not_temp(fl, c, ts, ok, sp)?
+        let st = option_begin(fl, c, ety, bad, sp)?
+        let rv2 = vop(c, "convert", dst, &one, cir.VectorExtra.Nothing)?
+        let cv = rvalue_to_temp(fl, c, ts, rv2, dst, sp)?
+        return option_end(fl, ety, st, cv, sp)
+    }
+    if mem.eql(u8, op, "get") {
+        let o1 = *(ops.get(1) ?? return Err(LOWER_ERROR))
+        let vt = op_ty(fl, c, ts, o0)?
+        let (lanes, elem) = vector_lanes(ts, vt) ?? return Err(LOWER_ERROR)
+        let lk = c.int_op(lanes as i128, types.USIZE)?
+        let bad = bin_temp(fl, c, ts, "ge", o1, lk, types.USIZE, types.BOOL, sp)?
+        let st = option_begin(fl, c, ety, bad, sp)?
+        let pair = [o0, o1]
+        let rv2 = vop(c, "extract", elem, &pair, cir.VectorExtra.Nothing)?
+        let l = rvalue_to_temp(fl, c, ts, rv2, elem, sp)?
+        return option_end(fl, ety, st, l, sp)
+    }
+    let is_store = mem.eql(u8, op, "store")
+    var vt4 = ety
+    var sl = o0
+    var at = *(ops.get(1) ?? return Err(LOWER_ERROR))
+    if is_store {
+        vt4 = op_ty(fl, c, ts, o0)?
+        sl = *(ops.get(1) ?? return Err(LOWER_ERROR))
+        at = *(ops.get(2) ?? return Err(LOWER_ERROR))
+    }
+    let lanes = match vector_lanes(ts, vt4) {
+        Some((n, _)) => n,
+        None => {
+            let pl = types.variant_payload_mk(ts, vt4, types.SOME_VARIANT)?
+                ?? return Err(LOWER_ERROR)
+            let (n, _) = vector_lanes(ts, pl) ?? return Err(LOWER_ERROR)
+            n
+        },
+    }
+    let sl_local = operand_to_temp_local(fl, c, ts, sl, sp)?
+    let ln = c.add_text("len")?
+    let length = Operand.Copy(c.field(cir.local_place(sl_local), 1, ln)?)
+    let lk = c.int_op(lanes as i128, types.USIZE)?
+    let short = bin_temp(fl, c, ts, "lt", length, lk, types.USIZE, types.BOOL, sp)?
+    let lk2 = c.int_op(lanes as i128, types.USIZE)?
+    let room = bin_temp(fl, c, ts, "sub", length, lk2, types.USIZE, types.USIZE, sp)?
+    let past = bin_temp(fl, c, ts, "gt", at, room, types.USIZE, types.BOOL, sp)?
+    let bad = bin_temp(fl, c, ts, "or", short, past, types.BOOL, types.BOOL, sp)?
+    let slice_op = use_place(fl, c, ts, cir.local_place(sl_local))?
+    if mem.eql(u8, op, "load") {
+        let pv = types.variant_payload_mk(ts, ety, types.SOME_VARIANT)? ?? return Err(LOWER_ERROR)
+        let st = option_begin(fl, c, ety, bad, sp)?
+        let pair = [slice_op, at]
+        let rv = vop(c, "load_unchecked", pv, &pair, cir.VectorExtra.Nothing)?
+        let l = rvalue_to_temp(fl, c, ts, rv, pv, sp)?
+        return option_end(fl, ety, st, l, sp)
+    }
+    let result = new_temp(fl, c, types.BOOL, sp)?
+    let ok_bb = fl.b.new_block()?
+    let bad_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    branch(fl, bad, bad_bb, ok_bb, sp)?
+    fl.b.switch_to(ok_bb)
+    let vtmp = new_temp(fl, c, types.VOID, sp)?
+    let three = [o0, slice_op, at]
+    let rv = vop(c, "store_unchecked", types.VOID, &three, cir.VectorExtra.Nothing)?
+    assign(fl, cir.local_place(vtmp), rv, sp)?
+    let t1 = c.int_op(1, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(t1), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(bad_bb)
+    let t0 = c.int_op(0, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(t0), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
 }
 
 // ---------------------------------------------------------------------------
