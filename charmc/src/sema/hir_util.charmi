@@ -1,0 +1,235 @@
+// sema/hir_util: module-level helpers of charmi0/sema.py over HIR (phase
+// 8i): range_source, simple_index / simple_place, clone_index /
+// clone_place, the extern-signature helpers, byte_slice and
+// literal_index_list.  Recursive Python walks are loops here (the paths
+// they follow are chains of fields / indexes / derefs).
+
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.Hir
+import hir.IntVal
+import ids.TypeId
+import sema.state.oom
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+import types.Types
+
+fn is_range_coerce(pool: &Pool, k: Text) bool { mem.eql(u8, pool.get(k), "range") }
+
+// port-partial: sema.range_source (8i in progress)
+/// The `Range` type of a value decayed to its integer (`decay`).
+pub fn range_source(h: &Hir, ts: &Types, pool: &Pool, e: ExprId) ?TypeId {
+    let x = h.expr(e) ?? return None
+    match &x.kind {
+        HExprKind.Coerce(c) => {
+            if not is_range_coerce(pool, c.kind) { return None }
+            let inner = h.expr(c.expr) ?? return None
+            match ts.kind(inner.ty) {
+                Ty.Range(_) => Some(inner.ty),
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+// port-partial: sema.simple_index (8i in progress)
+/// An index that reads nothing but a local (or is a constant), so
+/// evaluating it twice gives the same value (`xs[i] += 1`, D-119).
+pub fn simple_index(h: &Hir, pool: &Pool, e: ExprId) bool {
+    var cur = e
+    loop {
+        let x = h.expr(cur) ?? return false
+        match &x.kind {
+            HExprKind.IntLit(_) => return true,
+            HExprKind.LocalRef(_) => return true,
+            HExprKind.Coerce(c) => {
+                if not is_range_coerce(pool, c.kind) { return false }
+                cur = c.expr
+            },
+            _ => return false,
+        }
+    }
+}
+
+// port-partial: sema.simple_place (8i in progress)
+/// A place rooted at a local through fields/derefs and constant or local
+/// indexes (no calls).
+pub fn simple_place(h: &Hir, pool: &Pool, e: ExprId) bool {
+    var cur = e
+    loop {
+        let x = h.expr(cur) ?? return false
+        match &x.kind {
+            HExprKind.LocalRef(_) => return true,
+            HExprKind.Field(f) => { cur = f.base },
+            HExprKind.Index(ix) => {
+                if not simple_index(h, pool, ix.index) { return false }
+                cur = ix.base
+            },
+            HExprKind.Deref(d) => { cur = d.base },
+            _ => return false,
+        }
+    }
+}
+
+// port-partial: sema.clone_index (8i in progress)
+/// A copy of a `simple_index` expression (literal, local, range decay).
+@recursive(max_depth = 64)
+pub fn clone_index(h: &mut Hir, e: ExprId) Abort!ExprId {
+    let x = h.expr(e) ?? return Err(Abort.Internal)
+    let ty = x.ty
+    let span = x.span
+    let kind = x.kind
+    match kind {
+        HExprKind.IntLit(_) => h.add_expr(ty, span, kind),
+        HExprKind.LocalRef(_) => h.add_expr(ty, span, kind),
+        HExprKind.Coerce(c) => {
+            let inner = clone_index(h, c.expr)?
+            h.add_expr(ty, span, HExprKind.Coerce(hir.HCoerce {
+                expr: inner,
+                kind: c.kind,
+                checked: c.checked
+            }))
+        },
+        // charmi0: ValueError("clone_index on a computed index")
+        _ => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.clone_place (8i in progress)
+/// A copy of a `simple_place` expression.
+@recursive(max_depth = 4096)
+pub fn clone_place(h: &mut Hir, e: ExprId) Abort!ExprId {
+    let x = h.expr(e) ?? return Err(Abort.Internal)
+    let ty = x.ty
+    let span = x.span
+    let kind = x.kind
+    match kind {
+        HExprKind.LocalRef(_) => h.add_expr(ty, span, kind),
+        HExprKind.Field(f) => {
+            let b = clone_place(h, f.base)?
+            h.add_expr(ty, span, HExprKind.Field(hir.HField {
+                base: b,
+                index: f.index,
+                name: f.name
+            }))
+        },
+        HExprKind.Index(ix) => {
+            let b = clone_place(h, ix.base)?
+            let i = clone_index(h, ix.index)?
+            h.add_expr(ty, span, HExprKind.Index(hir.HIndex {
+                base: b,
+                index: i,
+                reported: ix.reported
+            }))
+        },
+        HExprKind.Deref(d) => {
+            let b = clone_place(h, d.base)?
+            h.add_expr(ty, span, HExprKind.Deref(hir.HDeref { base: b, raw_owned: false }))
+        },
+        // charmi0: ValueError("clone_place on a non-place")
+        _ => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.extern_signature_error (8i in progress)
+/// True if a type of the extern's signature failed to check.
+pub fn extern_signature_error(h: &Hir, x: &hir.HExtern) bool {
+    for p in h.ids_of(x.params) {
+        if sema_is_err(p) { return true }
+    }
+    sema_is_err(x.ret)
+}
+
+// TEMP(8i): sema.core.is_err (8h) once core is on master.
+fn sema_is_err(t: TypeId) bool { t == 4294967294 }
+
+// port-partial: sema.same_extern_signature (8i in progress)
+/// The same parameter and result types (raw pointers of any pointee agree,
+/// D-375) and variadic-ness (D-089).
+pub fn same_extern_signature(h: &Hir, ts: &Types, a: &hir.HExtern, b: &hir.HExtern) bool {
+    let ap = h.ids_of(a.params)
+    let bp = h.ids_of(b.params)
+    if ap.len != bp.len or a.variadic != b.variadic or not types.same_c_abi_type(ts, a.ret, b.ret) {
+        return false
+    }
+    var i: usize = 0
+    while i < ap.len and i < bp.len {
+        if not types.same_c_abi_type(ts, ap[i], bp[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+// port-partial: sema.extern_signature_text (8i in progress)
+/// `fn(i32, *u8, ...) i32`
+pub fn extern_signature_text(h: &Hir, ts: &Types, x: &hir.HExtern, out: &mut List(u8)) Abort!void {
+    oom(out.extend_from_slice("fn("))?
+    var first = true
+    for p in h.ids_of(x.params) {
+        if not first { oom(out.extend_from_slice(", "))? }
+        first = false
+        types.write_type(ts, p, out)?
+    }
+    if x.variadic {
+        if not first { oom(out.extend_from_slice(", "))? }
+        oom(out.extend_from_slice("..."))?
+    }
+    oom(out.extend_from_slice(") "))?
+    types.write_type(ts, x.ret, out)
+}
+
+// port-partial: sema.literal_index_list (8i in progress)
+/// The integers of an array literal, or of a repeated one (`[0] ** 4`), of
+/// integer literals; None for anything else or past 64 elements.
+pub fn literal_index_list(h: &Hir, e: ExprId, out: &mut List(IntVal)) Abort!bool {
+    var count: i64 = 1
+    var cur = e
+    loop {
+        let x = h.expr(cur) ?? return Ok(false)
+        match &x.kind {
+            HExprKind.ArrayRepeat(r) => {
+                count = count.saturating_mul(r.count)
+                if count > 64 or count < 0 { return Ok(false) }
+                cur = r.base
+            },
+            _ => break,
+        }
+    }
+    let x = h.expr(cur) ?? return Ok(false)
+    let elems = match &x.kind {
+        HExprKind.ArrayLit(a) => h.ids_of(a.elems),
+        _ => return Ok(false),
+    }
+    if elems.len > 64 or elems.len.truncate(i64) * count > 64 { return Ok(false) }
+    let mark = out.len()
+    for el in elems {
+        let y = h.expr(el) ?? return Ok(false)
+        match &y.kind {
+            HExprKind.IntLit(lit) => oom(out.push(lit.value))?,
+            _ => {
+                out.truncate(mark)
+                return Ok(false)
+            },
+        }
+    }
+    var k: i64 = 1
+    while k < count {
+        var j: usize = 0
+        while j < elems.len {
+            let v = out.get(mark.saturating_add(j)) ?? return Err(Abort.Internal)
+            let copy = *v
+            oom(out.push(copy))?
+            j += 1
+        }
+        k += 1
+    }
+    Ok(true)
+}
