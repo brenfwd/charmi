@@ -17,11 +17,14 @@ import ids.TypeId
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.core
 import sema.core.ERR
 import sema.expr
 import sema.helpers
 import sema.interface_create
 import sema.items
+import sema.nominal
+import sema.sigb
 import sema.state
 import sema.state.CV_ERROR
 import sema.state.CV_TYPE
@@ -58,7 +61,7 @@ fn const_sym(ck: &Checker, s: SymId) ?resolve.ConstSym {
     }
 }
 
-fn set_const(ck: &mut Checker, s: SymId, state_: u8, value: u32) Abort!void {
+pub fn set_const(ck: &mut Checker, s: SymId, state_: u8, value: u32) Abort!void {
     let x = ck.res().sym_mut(s) ?? return Err(Abort.Internal)
     match x.kind {
         SymKind.Const(c) => {
@@ -83,7 +86,7 @@ pub fn set_type_value(ck: &mut Checker, sym: SymId, t: TypeId) Abort!void {
     set_const(ck, sym, st, v)
 }
 
-fn store(ck: &mut Checker, v: ConstValue) Abort!u32 {
+pub fn store(ck: &mut Checker, v: ConstValue) Abort!u32 {
     let id = u32.try_from(ck.const_values.len()) ?? return Err(Abort.Internal)
     oom(ck.const_values().push(v))?
     Ok(id)
@@ -285,14 +288,8 @@ pub fn compute_const(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         _ => {},
     }
     match k {
-        Kind.UnionType(_) => {
-            not_ported(ck, "sema.Checker.create_struct")?
-            return Ok(CONST_ERROR)
-        },
-        Kind.StructType(_) => {
-            not_ported(ck, "sema.Checker.create_struct")?
-            return Ok(CONST_ERROR)
-        },
+        Kind.UnionType(_) => return made_type(ck, sym, d, init, false),
+        Kind.StructType(_) => return made_type(ck, sym, d, init, false),
         Kind.InterfaceType(_) => {
             // TEMP(8h): type_annotation_ok(decl, owner, env)
             let o = interface_create.IfaceOrigin {
@@ -306,10 +303,7 @@ pub fn compute_const(ck: &mut Checker, sym: SymId) Abort!ConstValue {
             let it = interface_create.create_interface(ck, init, c.qual_name, o)?
             return Ok(ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(it) })
         },
-        Kind.EnumType(_) => {
-            not_ported(ck, "sema.Checker.create_enum")?
-            return Ok(CONST_ERROR)
-        },
+        Kind.EnumType(_) => return made_type(ck, sym, d, init, true),
         _ => {},
     }
     if type_like_syntax(ck, init) {
@@ -322,6 +316,64 @@ pub fn compute_const(ck: &mut Checker, sym: SymId) Abort!ConstValue {
     let r = const_value_in(ck, &mut bc, d, c.qual_name)
     bc.deinit()
     r
+}
+
+// `create_struct` / `create_enum` for a `const X = struct / union / enum`.
+fn made_type(
+    ck: &mut Checker,
+    sym: SymId,
+    d: ast.ConstDecl,
+    init: ast.NodeId,
+    is_enum: bool,
+) Abort!ConstValue {
+    if not type_annotation_ok(ck, d)? { return Ok(CONST_ERROR) }
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let c = const_sym(ck, sym) ?? return Err(Abort.Internal)
+    let m = nominal.Made {
+        name: c.qual_name,
+        module: ck.v.scope,
+        env: ids.NONE,
+        exported: nominal.exports(ck, sym),
+        package_exported: nominal.package_exports(ck, sym),
+        span: Some(x.name_span),
+        precheck_only: false,
+        sym: sym,
+    }
+    let t = if is_enum {
+        nominal.create_enum(ck, init, m)?
+    } else {
+        nominal.create_struct(ck, init, m)?
+    }
+    Ok(ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) })
+}
+
+// port-partial: sema.Checker.type_annotation_ok (8h in progress)
+/// A type constant may be annotated `type` (D-145); another annotation is
+/// T001.
+pub fn type_annotation_ok(ck: &mut Checker, d: ast.ConstDecl) Abort!bool {
+    let tyn = d.ty ?? return Ok(true)
+    let at = sigb.eval_type(ck, tyn, ids.NONE)?
+    if core.is_err(at) { return Ok(false) }
+    if at == types.TYPE { return Ok(true) }
+    say(ck, "type mismatch: the constant `")?
+    items.say_sym(ck, d.name)?
+    say(ck, "` is annotated `")?
+    state.say_ty(ck, at)?
+    say(ck, "` but its value is a type")?
+    let msg = take(ck)?
+    say(ck, "expected `")?
+    state.say_ty(ck, at)?
+    say(ck, "`")?
+    let sl = take(ck)?
+    let label = txt(ck, "a type, not a value")?
+    let help = txt(
+        ck,
+        "annotate a type constant with `type` (`const X: type = u8`), or leave it out (decisions D-145)",
+    )?
+    let vsp = expr.node_span(ck, d.value ?? tyn)
+    let sec = [Label { span: expr.node_span(ck, tyn), message: sl }]
+    state.error_full(ck, "T001", msg, Some(vsp), label, &sec, &expr.NO_NOTES, Some(help))?
+    Ok(false)
 }
 
 // What could be a type expression (`is_type_like`'s syntactic cases): a
@@ -374,7 +426,11 @@ pub fn const_value(
     let value = d.value ?? return Ok(CONST_ERROR)
     if d.ty.is_some() {
         expr.leave_ct_region(bc, saved)
-        not_ported(ck, "sema.Checker.eval_type")?
+        // TEMP(8h): `expr_to(decl.value, ty)` (8j); the type is evaluated
+        // (its errors reported), the value checked as an operand.
+        let ty = sigb.eval_type(ck, d.ty ?? return Ok(CONST_ERROR), ids.NONE)?
+        if core.is_err(ty) { return Ok(CONST_ERROR) }
+        not_ported(ck, "sema.BodyChecker.expr_to")?
         return Ok(CONST_ERROR)
     }
     // TEMP(8h): `operand_value(decl.value, None)` (8j).

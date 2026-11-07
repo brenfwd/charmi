@@ -1,0 +1,946 @@
+// sema.nominal: struct, union and enum types (phase 8h at the integrator's
+// request; port_map lists these under 8i): `create_struct`,
+// `collect_assoc`, `create_enum`, `exports`, `package_exports`,
+// `mark_exported`, `mark_package_exported`, `repr_attr`, `union_member_ok`.
+// Field and payload types go through 8i's evaluator (`sigb.eval_type`).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.consts
+import sema.core
+import sema.core.ERR
+import sema.expr
+import sema.helpers
+import sema.items
+import sema.send
+import sema.sigb
+import sema.state
+import sema.state.AssocEntry
+import sema.state.CV_TYPE
+import sema.state.Checker
+import sema.state.ConstValue
+import sema.state.CtVal
+import sema.state.oom
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.take
+import sema.state.txt
+import std.collections.List
+import std.mem
+import types
+import types.NominalFlag
+import types.Ty
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn err(ck: &mut Checker, code: []u8, msg: Text, sp: Span, label: []u8, help: []u8) Abort!void {
+    let l = txt(ck, label)?
+    let h: ?Text = if help.len == 0 { None } else { Some(txt(ck, help)?) }
+    state.error_full(ck, code, msg, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, h)
+}
+
+fn flags_of(ck: &Checker, t: TypeId) (bool, bool, bool, bool) {
+    // (constructed, precheck_only, exported, package_exported)
+    match ck.ts.struct_of(t) {
+        Some(s) => return (s.constructed, s.precheck_only, s.exported, s.package_exported),
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(e) => (e.constructed, e.precheck_only, e.exported, e.package_exported),
+        None => (false, false, false, false),
+    }
+}
+
+fn type_module(ck: &Checker, t: TypeId) ModId {
+    match ck.ts.struct_of(t) {
+        Some(s) => return s.module ?? ids.NONE,
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(e) => e.module ?? ids.NONE,
+        None => ids.NONE,
+    }
+}
+
+fn is_nominal(ck: &Checker, t: TypeId) bool {
+    if t == ERR or t == ids.NONE { return false }
+    match ck.ts.kind(t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+// `sym.owner` is a constructed struct / enum.
+fn owner_constructed(ck: &Checker, sym: SymId) bool {
+    let owner = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Const(c) => c.owner,
+            _ => ids.NONE,
+        },
+        None => ids.NONE,
+    }
+    if not is_nominal(ck, owner) { return false }
+    let (c, _, _, _) = flags_of(ck, owner)
+    c
+}
+
+fn has_assoc(ck: &Checker, t: TypeId, name: []u8) bool {
+    for e in ck.struct_assoc_order.as_slice() {
+        if e.owner == t {
+            match ck.res.sym(e.sym) {
+                Some(x) => if eq(ck.ds.get_text(x.name), name) { return true },
+                None => {},
+            }
+        }
+    }
+    false
+}
+
+/// What `create_struct` / `create_enum` are told about the type.
+pub const Made = struct {
+    pub name: Text,
+    pub module: ModId,
+    /// The constructor's environment (a scope id; `ids.NONE`: None).
+    pub env: u32,
+    pub exported: bool,
+    pub package_exported: bool,
+    pub span: ?Span,
+    pub precheck_only: bool,
+    /// The `const` it is bound to (`ids.NONE`: an evaluated expression).
+    pub sym: SymId,
+}
+
+// port-partial: sema.Checker.create_struct (8h: `entry.partial` (8q) and gensym link bases are not set)
+/// A nominal struct type (spec 3; D-146).
+pub fn create_struct(ck: &mut Checker, node: ast.NodeId, m: Made) Abort!TypeId {
+    let st_node = match ck.ast.get(node) {
+        Some(n) => match n.kind {
+            Kind.StructType(s) => s,
+            Kind.UnionType(u) => ast.StructType {
+                fields: u.fields,
+                decls: u.decls,
+                is_linear: false,
+                attrs: u.attrs,
+                pub_destructure: false,
+                package_destructure: false,
+                hygiene: 0,
+                is_union: true,
+            },
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let name = ck.ds.get_text(m.name)
+    var nb = List(u8).init(ck.alloc)
+    let r0 = nb.extend_from_slice(name)
+    let st = match r0 {
+        Ok(_) => ck.ts().new_struct(nb.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    nb.deinit()
+    let st = st?
+    let sid = match m.span {
+        Some(sp) => Some(state.span_id(ck, sp)?),
+        None => None,
+    }
+    let module: ?ModId = if m.module == ids.NONE { None } else { Some(m.module) }
+    ck.ts().set_nominal_meta(st, sid, module, st_node.hygiene, None)
+    ck.ts().set_flag(st, NominalFlag.DeclaredLinear, st_node.is_linear)
+    ck.ts().set_flag(st, NominalFlag.PubDestructure, st_node.pub_destructure)
+    ck.ts().set_flag(st, NominalFlag.Exported, m.exported)
+    ck.ts().set_flag(st, NominalFlag.PackageDestructure, st_node.package_destructure)
+    ck.ts().set_flag(st, NominalFlag.PackageExported, m.package_exported)
+    let constructed = m.sym == ids.NONE or owner_constructed(ck, m.sym)
+    ck.ts().set_flag(st, NominalFlag.Constructed, constructed)
+    ck.ts().set_flag(st, NominalFlag.PrecheckOnly, m.precheck_only)
+    if m.sym != ids.NONE {
+        let id = consts.store(ck, ConstValue {
+            kind: CV_TYPE,
+            ty: types.TYPE,
+            value: CtVal.Type(st)
+        })?
+        consts.set_const(ck, m.sym, resolve.CONST_EVALUATING, id)?
+    }
+    oom(ck.structs().push(st))?
+    if m.sym != ids.NONE { oom(ck.nominals().push(st))? }
+    items.check_attrs(ck, st_node.attrs, items.NO_ALLOWED, true)?
+    if st_node.is_union {
+        ck.ts().set_flag(st, NominalFlag.IsUnion, true)
+        ck.ts().set_flag(st, NominalFlag.ReprC, true)
+    }
+    repr_attr(ck, st, st_node.attrs)?
+    var first_span = List(SymId).init(ck.alloc)
+    let r = struct_body(ck, st, st_node, m, &mut first_span)
+    first_span.deinit()
+    r?
+    Ok(st)
+}
+
+fn struct_body(
+    ck: &mut Checker,
+    st: TypeId,
+    st_node: ast.StructType,
+    m: Made,
+    seen: &mut List(SymId),
+) Abort!void {
+    collect_assoc(ck, st, st_node.decls, "struct", m.env)?
+    let std_ = items.in_stdlib(ck, m.module)
+    if st_node.is_linear and has_assoc(ck, st, "OWNS_POINTEE") and std_ {
+        ck.ts().set_flag(st, NominalFlag.Owner, true)
+    }
+    if has_assoc(ck, st, "SEALED_FIELDS") and std_ {
+        ck.ts().set_flag(st, NominalFlag.SealedFields, true)
+    }
+    if has_assoc(ck, st, "INTERIOR_MUT") and std_ {
+        ck.ts().set_flag(st, NominalFlag.Interior, true)
+    }
+    let _ = seen
+    match ck.defining().insert(st) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    var names = List(Text).init(ck.alloc)
+    var spans = List(Span).init(ck.alloc)
+    let r = fields(ck, st, st_node, &mut names, &mut spans)
+    names.deinit()
+    spans.deinit()
+    _ = ck.defining().remove(&st)
+    r?
+    send.send_sync_attrs(ck, st, st_node.attrs, m.module, m.env)?
+    let (_, pre, _, _) = flags_of(ck, st)
+    ck.ts().set_flag(st, NominalFlag.KindComplete, not pre)
+    items.queue_satisfies(ck, st, st_node.attrs, m.precheck_only)
+}
+
+fn fields(
+    ck: &mut Checker,
+    st: TypeId,
+    st_node: ast.StructType,
+    names: &mut List(Text),
+    spans: &mut List(Span),
+) Abort!void {
+    let is_union = st_node.is_union
+    var i: u32 = 0
+    while i < st_node.fields.len {
+        let fid = *(ck.ast.list(st_node.fields).get(i as usize) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let f = match ck.ast.get(fid) {
+            Some(n) => match n.kind {
+                Kind.FieldDecl(f) => f,
+                _ => continue,
+            },
+            None => continue,
+        }
+        var fty = sigb.eval_type(ck, f.ty, st)?
+        let fname = state.sym_text(ck, f.name)?
+        var dup: ?Span = None
+        var k: usize = 0
+        while k < names.len() {
+            let t = *(names.get(k) ?? break)
+            if eq(ck.ds.get_text(t), ck.ds.get_text(fname)) { dup = Some(*(spans.get(k) ?? break)) }
+            k = k +% 1
+        }
+        match dup {
+            Some(first) => {
+                resolve.report_duplicate(ck.ds(), fname, f.name_span, Some(first))?
+                continue
+            },
+            None => {},
+        }
+        oom(names.push(fname))?
+        oom(spans.push(f.name_span))?
+        let tsp = expr.node_span(ck, f.ty)
+        if core.is_never(fty) {
+            say(ck, "field `")?
+            say_text(ck, fname)?
+            say(ck, "` cannot have type `never`")?
+            let msg = take(ck)?
+            state.error_full(
+                ck,
+                "T020",
+                msg,
+                Some(tsp),
+                diagnostics_empty(),
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                None,
+            )?
+            fty = ERR
+        }
+        if not core.is_err(fty) and
+            core.contains_comptime_only(&ck.ts, fty)? and
+            not core.holds_only_types(&ck.ts, fty)? {
+            say(ck, "field `")?
+            say_text(ck, fname)?
+            say(ck, "` cannot have the comptime-only type `")?
+            say_ty(ck, fty)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            err(
+                ck,
+                "C008",
+                msg,
+                tsp,
+                "a comptime-only type",
+                "struct values may exist at run time; give the field a run-time type such as `i64` (decisions D-137)",
+            )?
+            fty = ERR
+        }
+        if not core.is_err(fty) and core.contains_comptime_only(&ck.ts, fty)? {
+            ck.ts().set_flag(st, NominalFlag.ComptimeOnly, true)
+        }
+        if is_union and not core.is_err(fty) and not union_member_ok(ck, fname, fty, tsp)? {
+            fty = ERR
+        }
+        let sid = state.span_id(ck, f.name_span)?
+        var nb = List(u8).init(ck.alloc)
+        let r0 = nb.extend_from_slice(ck.ast.name(f.name))
+        let r = match r0 {
+            Ok(_) => ck.ts().add_field(st, nb.as_slice(), fty, Some(sid), f.is_pub, f.pub_package),
+            Err(_) => Err(Abort.Internal),
+        }
+        nb.deinit()
+        r?
+    }
+    Ok({})
+}
+
+fn diagnostics_empty() Text { Text { start: 0, len: 0 } }
+
+// port-partial: sema.Checker.collect_assoc (8h: `env`, `lazy` and gensym `link_qual` wait for 8s / 8r)
+/// The associated fns and consts of a struct or enum body.
+pub fn collect_assoc(
+    ck: &mut Checker,
+    owner: TypeId,
+    decls: ast.Range,
+    what: []u8,
+    env: u32,
+) Abort!void {
+    let _ = env
+    let owner_name = match ck.ts.struct_of(owner) {
+        Some(s) => s.name,
+        None => match ck.ts.enum_of(owner) {
+            Some(e) => e.name,
+            None => return Err(Abort.Internal),
+        },
+    }
+    var i: u32 = 0
+    while i < decls.len {
+        let d = *(ck.ast.list(decls).get(i as usize) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let n = *(ck.ast.get(d) ?? return Err(Abort.Internal))
+        let (name_sym, name_span, head, is_fn, is_extern) = match n.kind {
+            Kind.FnDecl(f) => (f.name, f.name_span, f.head, true, f.is_extern),
+            Kind.ConstDecl(c) => (c.name, c.name_span, c.head, false, false),
+            _ => {
+                say(ck, "only `fn` and `const` declarations are supported inside a ")?
+                say(ck, what)?
+                say(ck, " body")?
+                let msg = take(ck)?
+                state.error_full(
+                    ck,
+                    "T015",
+                    msg,
+                    Some(n.span),
+                    diagnostics_empty(),
+                    &expr.NO_LABELS,
+                    &expr.NO_NOTES,
+                    None,
+                )?
+                continue
+            },
+        }
+        if is_fn and is_extern {
+            say(ck, "extern fns inside ")?
+            say(ck, what)?
+            say(ck, " bodies are not supported")?
+            let msg = take(ck)?
+            state.error_full(
+                ck,
+                "T015",
+                msg,
+                Some(n.span),
+                diagnostics_empty(),
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                None,
+            )?
+            continue
+        }
+        let name = state.sym_text(ck, name_sym)?
+        // qual name: Owner.name
+        state.say_ts_text(ck, owner_name)?
+        say(ck, ".")?
+        say_text(ck, name)?
+        let qual = take(ck)?
+        if not resolve.check_item_name(ck.ds(), name, name_span)? { continue }
+        // N002 on a name already used by a variant or another member
+        var dup: ?Span = None
+        for e in ck.struct_assoc_order.as_slice() {
+            if e.owner == owner {
+                match ck.res.sym(e.sym) {
+                    Some(x) => if eq(ck.ds.get_text(x.name), ck.ds.get_text(name)) {
+                        dup = Some(x.name_span)
+                    },
+                    None => {},
+                }
+            }
+        }
+        match ck.ts.variant_index(owner, ck.ds.get_text(name)) {
+            Some(k) => match ck.ts.enum_of(owner) {
+                Some(e) => match e.variants.get(k as usize) {
+                    Some(v) => match state.span_of(ck, v.span) {
+                        Some(sp) => { dup = Some(sp) },
+                        None => {},
+                    },
+                    None => {},
+                },
+                None => {},
+            },
+            None => {},
+        }
+        match dup {
+            Some(first) => {
+                resolve.report_duplicate(ck.ds(), name, name_span, Some(first))?
+                continue
+            },
+            None => {},
+        }
+        let kind = if is_fn {
+            SymKind.Fn(resolve.FnSym {
+                owner: owner,
+                qual_name: qual,
+                hfn: ids.NONE,
+                body_state: resolve.BODY_UNCHECKED,
+                sig_state: resolve.SIG_UNDECLARED,
+            })
+        } else {
+            SymKind.Const(resolve.ConstSym {
+                owner: owner,
+                qual_name: qual,
+                state: resolve.CONST_UNEVALUATED,
+                value: ids.NONE
+            })
+        }
+        var sym = resolve.new_symbol(name, name_span, d, Some(head), kind)
+        sym.module = ck.v.scope
+        let sid = ck.res().add_sym(sym)?
+        if is_fn {
+            let (constructed, _, _, _) = flags_of(ck, owner)
+            var fs = state.fn_sema(ck, sid)
+            fs.lazy = constructed
+            state.set_fn_sema(ck, sid, fs)?
+        }
+        oom(ck.struct_assoc_order().push(AssocEntry { owner: owner, sym: sid }))?
+        var nb = List(u8).init(ck.alloc)
+        let r0 = nb.extend_from_slice(ck.ds.get_text(name))
+        let r = match r0 {
+            Ok(_) => ck.ts().add_assoc(owner, nb.as_slice(), sid),
+            Err(_) => Err(Abort.Internal),
+        }
+        nb.deinit()
+        r?
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.create_enum (8h: `entry.partial` (8q) and gensym link bases are not set)
+/// `const E = [linear] enum [(Tag)] { A, B(T), fn ... }` (D-067).
+pub fn create_enum(ck: &mut Checker, node: ast.NodeId, m: Made) Abort!TypeId {
+    let en = match ck.ast.get(node) {
+        Some(n) => match n.kind {
+            Kind.EnumType(e) => e,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(ck.alloc)
+    let r0 = nb.extend_from_slice(ck.ds.get_text(m.name))
+    let et = match r0 {
+        Ok(_) => ck.ts().new_enum(nb.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    nb.deinit()
+    let et = et?
+    let sid = match m.span {
+        Some(sp) => Some(state.span_id(ck, sp)?),
+        None => None,
+    }
+    let module: ?ModId = if m.module == ids.NONE { None } else { Some(m.module) }
+    ck.ts().set_nominal_meta(et, sid, module, en.hygiene, None)
+    ck.ts().set_flag(et, NominalFlag.DeclaredLinear, en.is_linear)
+    ck.ts().set_flag(et, NominalFlag.PubDestructure, en.pub_destructure)
+    ck.ts().set_flag(et, NominalFlag.Exported, m.exported)
+    ck.ts().set_flag(et, NominalFlag.PackageDestructure, en.package_destructure)
+    ck.ts().set_flag(et, NominalFlag.PackageExported, m.package_exported)
+    let constructed = m.sym == ids.NONE or owner_constructed(ck, m.sym)
+    ck.ts().set_flag(et, NominalFlag.Constructed, constructed)
+    ck.ts().set_flag(et, NominalFlag.PrecheckOnly, m.precheck_only)
+    if m.sym != ids.NONE {
+        let id = consts.store(ck, ConstValue {
+            kind: CV_TYPE,
+            ty: types.TYPE,
+            value: CtVal.Type(et)
+        })?
+        consts.set_const(ck, m.sym, resolve.CONST_EVALUATING, id)?
+    }
+    oom(ck.enums().push(et))?
+    if m.sym != ids.NONE { oom(ck.nominals().push(et))? }
+    items.check_attrs(ck, en.attrs, items.NO_ALLOWED, true)?
+    var i: u32 = 0
+    while i < en.attrs.len {
+        let (_, a, sp) = items.attr_at(ck, en.attrs, i) ?? break
+        i = i +% 1
+        if eq(ck.ast.name(a.name), "repr") {
+            let msg = txt(ck, "`@repr` is not supported on an `enum`")?
+            err(
+                ck,
+                "T015",
+                msg,
+                sp,
+                "an enum has no C layout",
+                "a C value outside the variants would be undefined behaviour in a `match`: declare the C values as integer constants (`const RED: i32 = 0`) and pass the integer (decisions D-330)",
+            )?
+        }
+    }
+    // variants (N002 on duplicates); `kept[k]`: the variant node of variant k
+    var kept = List(ast.NodeId).init(ck.alloc)
+    let r = enum_body(ck, et, en, m, &mut kept)
+    kept.deinit()
+    r?
+    Ok(et)
+}
+
+fn enum_body(
+    ck: &mut Checker,
+    et: TypeId,
+    en: ast.EnumType,
+    m: Made,
+    kept: &mut List(ast.NodeId),
+) Abort!void {
+    var names = List(Text).init(ck.alloc)
+    var spans = List(Span).init(ck.alloc)
+    let r = variants(ck, et, en, kept, &mut names, &mut spans)
+    names.deinit()
+    spans.deinit()
+    r?
+    collect_assoc(ck, et, en.decls, "enum", m.env)?
+    let n = u32.try_from(kept.len()) ?? return Err(Abort.Internal)
+    var tag = types.default_tag_type(n as u64)
+    match en.tag_ty {
+        Some(tt_node) => {
+            let tt = sigb.eval_type(ck, tt_node, et)?
+            let tsp = expr.node_span(ck, tt_node)
+            match types.int_info(&ck.ts, tt) {
+                Some(_) => {
+                    let fits = n == 0 or
+                        types.int_contains(&ck.ts, tt, types.Bound {
+                            neg: false,
+                            mag: (n - 1) as u128
+                        })
+                    if not fits {
+                        say(ck, "tag type `")?
+                        say_ty(ck, tt)?
+                        say(ck, "` cannot hold the ")?
+                        state.say_u64(ck, n as u64)?
+                        say(ck, " variants of `")?
+                        say_ty(ck, et)?
+                        say(ck, "`")?
+                        let msg = take(ck)?
+                        say(ck, "needs the values 0..=")?
+                        state.say_u64(ck, (n - 1) as u64)?
+                        let label = take(ck)?
+                        let help = txt(
+                            ck,
+                            "variant tags are 0, 1, 2, ... in declaration order (decisions D-067)",
+                        )?
+                        state.error_full(
+                            ck,
+                            "T004",
+                            msg,
+                            Some(tsp),
+                            label,
+                            &expr.NO_LABELS,
+                            &expr.NO_NOTES,
+                            Some(help),
+                        )?
+                    } else {
+                        tag = tt
+                    }
+                },
+                None => if not core.is_err(tt) {
+                    say(ck, "the tag type of an enum must be an integer type, found `")?
+                    say_ty(ck, tt)?
+                    say(ck, "`")?
+                    let msg = take(ck)?
+                    err(ck, "T001", msg, tsp, "expected an integer type", "")?
+                },
+            }
+        },
+        None => {},
+    }
+    ck.ts().set_tag_type(et, tag)?
+    match ck.defining().insert(et) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    let r2 = payloads(ck, et, kept)
+    _ = ck.defining().remove(&et)
+    r2?
+    send.send_sync_attrs(ck, et, en.attrs, m.module, m.env)?
+    let (_, pre, _, _) = flags_of(ck, et)
+    ck.ts().set_flag(et, NominalFlag.KindComplete, not pre)
+    items.queue_satisfies(ck, et, en.attrs, m.precheck_only)
+}
+
+fn variants(
+    ck: &mut Checker,
+    et: TypeId,
+    en: ast.EnumType,
+    kept: &mut List(ast.NodeId),
+    names: &mut List(Text),
+    spans: &mut List(Span),
+) Abort!void {
+    var i: u32 = 0
+    while i < en.variants.len {
+        let vid = *(ck.ast.list(en.variants).get(i as usize) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let v = match ck.ast.get(vid) {
+            Some(n) => match n.kind {
+                Kind.VariantDecl(v) => v,
+                _ => continue,
+            },
+            None => continue,
+        }
+        let vname = state.sym_text(ck, v.name)?
+        var dup: ?Span = None
+        var k: usize = 0
+        while k < names.len() {
+            let t = *(names.get(k) ?? break)
+            if eq(ck.ds.get_text(t), ck.ds.get_text(vname)) { dup = Some(*(spans.get(k) ?? break)) }
+            k = k +% 1
+        }
+        match dup {
+            Some(first) => {
+                resolve.report_duplicate(ck.ds(), vname, v.name_span, Some(first))?
+                continue
+            },
+            None => {},
+        }
+        if not resolve.check_item_name(ck.ds(), vname, v.name_span)? { continue }
+        oom(names.push(vname))?
+        oom(spans.push(v.name_span))?
+        oom(kept.push(vid))?
+        let sid = state.span_id(ck, v.name_span)?
+        var nb = List(u8).init(ck.alloc)
+        let r0 = nb.extend_from_slice(ck.ast.name(v.name))
+        let r = match r0 {
+            Ok(_) => ck.ts().add_variant(et, nb.as_slice(), None, Some(sid)),
+            Err(_) => Err(Abort.Internal),
+        }
+        nb.deinit()
+        r?
+    }
+    Ok({})
+}
+
+fn payloads(ck: &mut Checker, et: TypeId, kept: &List(ast.NodeId)) Abort!void {
+    var k: usize = 0
+    while k < kept.len() {
+        let vid = *(kept.get(k) ?? break)
+        let v = match ck.ast.get(vid) {
+            Some(n) => match n.kind {
+                Kind.VariantDecl(v) => v,
+                _ => return Err(Abort.Internal),
+            },
+            None => return Err(Abort.Internal),
+        }
+        match v.payload {
+            Some(p) => {
+                var pty = sigb.eval_type(ck, p, et)?
+                let psp = expr.node_span(ck, p)
+                if not core.is_err(pty) and
+                    core.contains_comptime_only(&ck.ts, pty)? and
+                    not core.holds_only_types(&ck.ts, pty)? {
+                    say(ck, "variant `")?
+                    items.say_sym(ck, v.name)?
+                    say(ck, "` cannot have the comptime-only payload type `")?
+                    say_ty(ck, pty)?
+                    say(ck, "`")?
+                    let msg = take(ck)?
+                    err(
+                        ck,
+                        "C008",
+                        msg,
+                        psp,
+                        "a comptime-only type",
+                        "enum values may exist at run time; give the payload a run-time type (decisions D-137)",
+                    )?
+                    pty = ERR
+                }
+                if not core.is_err(pty) and core.contains_comptime_only(&ck.ts, pty)? {
+                    ck.ts().set_flag(et, NominalFlag.ComptimeOnly, true)
+                }
+                let kk = u32.try_from(k) ?? return Err(Abort.Internal)
+                ck.ts().set_variant_payload(et, kk, Some(pty))?
+            },
+            None => {},
+        }
+        k = k +% 1
+    }
+    Ok({})
+}
+
+fn const_owner(ck: &Checker, sym: SymId) (bool, bool, TypeId) {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Const(c) => (x.is_pub, x.pub_package, c.owner),
+            _ => (x.is_pub, x.pub_package, ids.NONE),
+        },
+        None => (false, false, ids.NONE),
+    }
+}
+
+// port-partial: sema.Checker.exports (8h in progress)
+/// Other modules can name the const `sym` (D-089).
+pub fn exports(ck: &Checker, sym: SymId) bool {
+    let (p, _, owner) = const_owner(ck, sym)
+    if not p { return false }
+    if is_nominal(ck, owner) {
+        let (_, _, ex, _) = flags_of(ck, owner)
+        return ex
+    }
+    true
+}
+
+// port-partial: sema.Checker.package_exports (8h in progress)
+/// The modules of its package can name the const `sym` (D-104).
+pub fn package_exports(ck: &Checker, sym: SymId) bool {
+    let (p, pp, owner) = const_owner(ck, sym)
+    if not p and not pp { return false }
+    if is_nominal(ck, owner) {
+        let (_, _, _, pex) = flags_of(ck, owner)
+        return pex
+    }
+    true
+}
+
+// The type a `pub` associated const of `t` names, if it is a struct or
+// enum of `t`'s module (`mark_*`'s walk).
+fn inner_type(ck: &Checker, asym: SymId, pkg: bool, module: ModId) TypeId {
+    let x = ck.res.sym(asym) ?? return ids.NONE
+    let c = match x.kind {
+        SymKind.Const(c) => c,
+        _ => return ids.NONE,
+    }
+    let vis = if pkg { x.is_pub or x.pub_package } else { x.is_pub }
+    if not vis or c.value == ids.NONE { return ids.NONE }
+    let v = consts.const_value_of(ck, c.value)
+    if v.kind != CV_TYPE { return ids.NONE }
+    let inner = match v.value {
+        CtVal.Type(t) => t,
+        _ => return ids.NONE,
+    }
+    if not is_nominal(ck, inner) or type_module(ck, inner) != module { return ids.NONE }
+    inner
+}
+
+// port-partial: sema.Checker.mark_exported (8h in progress)
+/// `t` can be named outside its module, and so can the types its `pub`
+/// associated consts name (D-089).  A work stack (the walk may be deep).
+pub fn mark_exported(ck: &mut Checker, t: TypeId) Abort!void {
+    var stack = List(TypeId).init(ck.alloc)
+    let r = mark_walk(ck, t, false, &mut stack)
+    stack.deinit()
+    r
+}
+
+// port-partial: sema.Checker.mark_package_exported (8h in progress)
+/// `t` can be named in its package, and so can the types its `pub` /
+/// `pub(package)` associated consts name (D-104).
+pub fn mark_package_exported(ck: &mut Checker, t: TypeId) Abort!void {
+    var stack = List(TypeId).init(ck.alloc)
+    let r = mark_walk(ck, t, true, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn mark_walk(ck: &mut Checker, t0: TypeId, pkg_only: bool, stack: &mut List(TypeId)) Abort!void {
+    oom(stack.push(t0))?
+    while true {
+        let t = stack.pop() ?? break
+        if not is_nominal(ck, t) { continue }
+        let (_, _, ex, pex) = flags_of(ck, t)
+        if pkg_only {
+            if pex { continue }
+        } else {
+            if ex { continue }
+            ck.ts().set_flag(t, NominalFlag.Exported, true)
+            // mark_package_exported(t) first (its own walk)
+            mark_package_exported(ck, t)?
+        }
+        if pkg_only { ck.ts().set_flag(t, NominalFlag.PackageExported, true) }
+        let module = type_module(ck, t)
+        // children in reverse so they pop in declaration order
+        var kids = List(TypeId).init(ck.alloc)
+        for e in ck.struct_assoc_order.as_slice() {
+            if e.owner == t {
+                let inner = inner_type(ck, e.sym, pkg_only, module)
+                if inner != ids.NONE {
+                    match kids.push(inner) {
+                        Ok(_) => {},
+                        Err(_) => {
+                            kids.deinit()
+                            return Err(Abort.Internal)
+                        },
+                    }
+                }
+            }
+        }
+        var k = kids.len()
+        while k > 0 {
+            k = k - 1
+            let x = *(kids.get(k) ?? break)
+            match stack.push(x) {
+                Ok(_) => {},
+                Err(_) => {
+                    kids.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+        }
+        kids.deinit()
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.repr_attr (8h in progress)
+/// `@repr(c)` / `@repr(c, packed)` on a struct or union (D-330, D-331).
+pub fn repr_attr(ck: &mut Checker, st: TypeId, attrs: ast.Range) Abort!void {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = items.attr_at(ck, attrs, i) ?? break
+        i = i +% 1
+        if not eq(ck.ast.name(a.name), "repr") { continue }
+        var has_c = false
+        var has_packed = false
+        var first_c = false
+        var n_words: u32 = 0
+        var ok = a.kwargs.len == 0 and a.args.len > 0
+        var j: u32 = 0
+        while j < a.args.len {
+            let arg = *(ck.ast.list(a.args).get(j as usize) ?? break)
+            j = j +% 1
+            let x = helpers.unparen(&ck.ast, arg)
+            let word = match ck.ast.get(x) {
+                Some(n) => match n.kind {
+                    Kind.Name(nm) => ck.ast.name(nm.ident),
+                    _ => "",
+                },
+                None => "",
+            }
+            if eq(word, "c") and not has_c {
+                if n_words == 0 { first_c = true }
+                has_c = true
+                n_words = n_words +% 1
+            } else if eq(word, "packed") and not has_packed {
+                has_packed = true
+                n_words = n_words +% 1
+            } else {
+                ok = false
+            }
+        }
+        if not ok or n_words == 0 or not first_c {
+            let msg = txt(ck, "malformed `@repr`: expected `@repr(c)` or `@repr(c, packed)`")?
+            err(
+                ck,
+                "T050",
+                msg,
+                sp,
+                "unknown layout",
+                "`@repr(c)` lays the fields out in declaration order with C padding; `@repr(c, packed)` without padding, at alignment 1 (decisions D-330, D-331)",
+            )?
+            continue
+        }
+        ck.ts().set_flag(st, NominalFlag.ReprC, true)
+        if has_packed {
+            let is_union = match ck.ts.struct_of(st) {
+                Some(s) => s.is_union,
+                None => false,
+            }
+            if is_union {
+                let msg = txt(
+                    ck,
+                    "a `union` cannot be `packed`: its members all start at offset 0",
+                )?
+                err(
+                    ck,
+                    "T050",
+                    msg,
+                    sp,
+                    "`packed` on a union",
+                    "write `@repr(c)` (redundant on a union: every union has C layout; decisions D-332)",
+                )?
+            } else {
+                ck.ts().set_flag(st, NominalFlag.Packed, true)
+            }
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.union_member_ok (8h in progress)
+/// A union member is free: not linear and holding no reference or view
+/// (D-332).  T020 otherwise.
+pub fn union_member_ok(ck: &mut Checker, name: Text, ty: TypeId, span: Span) Abort!bool {
+    if types.is_linear(ck.ts(), ty)? {
+        say(ck, "union member `")?
+        say_text(ck, name)?
+        say(ck, "` has the linear type `")?
+        say_ty(ck, ty)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        err(
+            ck,
+            "T020",
+            msg,
+            span,
+            "a linear member",
+            "union members must be free: nothing records which member a union holds, so a linear value in it could never be consumed (spec 3, decisions D-332)",
+        )?
+        return Ok(false)
+    }
+    let holds = types.contains_ref(ck.ts(), ty)? or
+        types.contains_view(&ck.ts, ty)? or
+        types.contains_dyn(&ck.ts, ty)?
+    if holds {
+        say(ck, "union member `")?
+        say_text(ck, name)?
+        say(ck, "` has the type `")?
+        say_ty(ck, ty)?
+        say(ck, "`, which holds a reference")?
+        let msg = take(ck)?
+        err(
+            ck,
+            "T020",
+            msg,
+            span,
+            "a view member",
+            "union members cannot hold references, slices or views: the borrow checker could not know whether the union holds one; store a raw pointer `*T` instead (decisions D-332)",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
