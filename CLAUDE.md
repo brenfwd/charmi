@@ -7,8 +7,13 @@ Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_te
 test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
 
 ```
-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- <command>
+systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- <command>
 ```
+
+`--slice=charmi.slice` puts every scope under one shared cap (~/.config/systemd/user/charmi.slice: MemoryMax=24G on
+this 30 GiB host). Per-scope caps alone are not enough: on 2026-11-07 about 20 parallel agents each ran a 4-5 GB build
+inside its own 8G scope, the host ran out of memory, and the kernel's global OOM killer took out dbus, ssh-agent and
+the rss-guard and ended the session. With the shared slice, overcommit kills a build inside the slice instead.
 
 `CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
 unrelated builds on the same host, so time budgets in the tests are not failed by them.

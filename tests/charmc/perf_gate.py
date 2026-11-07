@@ -36,7 +36,7 @@ GB = 1024.0 ** 3
 LIMIT_RSS = 6 * GB
 LIMIT_SECONDS = 8 * 60
 TARGETS = (100000, 110000)
-SCOPE = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G", "-p",
+SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G", "-p",
          "CPUWeight=1000", "--"]
 
 
