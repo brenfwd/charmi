@@ -51,7 +51,8 @@ check)
     }
     step uv run python tests/charmc/check_port.py
     # charmc's own test blocks (8c's support goldens among them), -O0.
-    step timeout 900 uv run charmi0 test --leak-check charmc
+    # with the LLVM link words charmc-build uses (std.llvm, phase 8w)
+    step timeout 900 uv run charmi0 test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
     step uv run python tests/run_tests.py --compiler charmc
     step uv run python tests/charmc/harness.py --suite corpus --mode tokens --mode ast --mode modules --mode cir -q
     step uv run python examples/check.py --compiler charmc
