@@ -22,7 +22,12 @@ import sema.body.BodyChecker
 import sema.body.PatEntry
 import sema.core.ERR
 import sema.core.is_err
+import ct.value
+import resolve
+import sema.consts
 import sema.expr
+import sema.fnbody
+import sema.visibility
 import sema.pat_support as ps
 import sema.pending as pd
 import sema.pending.ForMode
@@ -248,6 +253,52 @@ pub fn check_pat(
 
 fn diagnostics_empty() Text { Text { start: 0, len: 0 } }
 
+/// A bare pattern name that is a module constant or a built-in variant
+/// (None: it binds a new name).  `nb`: the name's bytes.
+fn bare_name_item(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hyg: u32,
+    sp: Span,
+    ty: TypeId,
+    mode: Mode,
+    nb: []u8,
+) Abort!?PatId {
+    let ntext = state.k8_sym_text(ck, name)?
+    if fnbody.local_of(ck, bc, ntext, hyg).is_some() { return Ok(None) }
+    if pattern_name_is_error(ck, bc, nb, Some(sp))? { return Ok(Some(ps.wild(ck, sp, ERR)?)) }
+    let sym = visibility.lookup_name(ck, nb, None, hyg)?
+    if sym != ids.NONE and sym != resolve.ERROR_SYM {
+        let is_const = match ck.res.sym(sym) {
+            Some(x) => match x.kind {
+                resolve.SymKind.Const(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if is_const {
+            let cv = consts.eval_const(ck, sym, sp)?
+            let v = const_val_of(ck, cv)?
+            return Ok(Some(const_pattern(ck, bc, v, nb, sp, ty)?))
+        }
+    } else if sym == ids.NONE and pd.is_builtin_variant(ck, bc, name) {
+        return Ok(Some(check_variant_pat(
+            ck,
+            bc,
+            sp,
+            None,
+            VariantHow.Builtin,
+            name,
+            None,
+            ty,
+            mode,
+            sp,
+        )?))
+    }
+    Ok(None)
+}
+
 // port-partial: sema.BodyChecker.check_bind_pat (8k in progress; constant / builtin-variant names need 8g's lookup)
 /// A bare name binds a new local (constants and built-in variants in
 /// scope become their pattern once 8g's lookup lands).
@@ -260,6 +311,19 @@ pub fn check_bind_pat(
     mode: Mode,
 ) Abort!PatId {
     let name = b.name
+    // A constant or a built-in variant in scope is that constant / variant
+    // pattern (`MAX`, `None`; D-040); anything else binds a new name.
+    // TEMP(8k): a comptime constant of the fn's `env` (`scope_entry` hit on a
+    // `ConstValue`) is not consulted; locals shadow items.
+    var nb = List(u8).init(ck.alloc)
+    errdefer nb.deinit()
+    types.oom(nb.extend_from_slice(ck.ast.name(name)))?
+    let found = bare_name_item(ck, bc, name, b.hygiene, sp, ty, mode, nb.as_slice())
+    nb.deinit()
+    match found? {
+        Some(p) => return Ok(p),
+        None => {},
+    }
     let is_user_enum = match ck.ts.enum_of(ty) {
         Some(e) => match e.builtin {
             types.Builtin.NoBuiltin => true,
@@ -1188,15 +1252,77 @@ pub fn pattern_name_is_error(
     name: []u8,
     sp: ?Span,
 ) Abort!bool {
-    // TEMP(8k): `R.lookup_unqualified(c.scope, name)` (8g).
-    let (n, single_error, has_const): (u32, bool, bool) = (0, false, false)
-    if n == 1 { return Ok(single_error) }
-    if n < 2 { return Ok(false) }
+    var cands = List(ids.SymId).init(ck.alloc)
+    let r = name_is_error_in(ck, name, sp, &mut cands)
+    cands.deinit()
+    r
+}
+
+fn name_is_error_in(
+    ck: &mut Checker,
+    name: []u8,
+    sp: ?Span,
+    cands: &mut List(ids.SymId),
+) Abort!bool {
+    resolve.lookup_unqualified(&ck.res, &ck.ds, ck.v.scope, name, cands)?
+    if cands.len() == 1 {
+        let c = *(cands.get(0) ?? return Err(Abort.Internal))
+        if c == resolve.ERROR_SYM { return Ok(true) }
+        return Ok(match ck.res.sym(c) {
+            Some(x) => match x.kind {
+                resolve.SymKind.Error => true,
+                _ => false,
+            },
+            None => false,
+        })
+    }
+    if cands.len() < 2 { return Ok(false) }
+    var has_const = false
+    for c in cands.as_slice() {
+        match ck.res.sym(c) {
+            Some(x) => match x.kind {
+                resolve.SymKind.Const(_) => { has_const = true },
+                _ => {},
+            },
+            None => {},
+        }
+    }
     match sp {
-        Some(s) => if has_const { let _ = s },  // TEMP(8k): `c.report_ambiguous` (N012, 8g)
+        Some(s) => if has_const { visibility.report_ambiguous(ck, name, cands.as_slice(), s)? },
         None => {},
     }
     Ok(has_const)
+}
+
+/// A `ConstValue` as `const_pattern` reads it.
+fn const_val_of(ck: &mut Checker, cv: state.ConstValue) Abort!ps.ConstVal {
+    if cv.kind == state.CV_ERROR { return Ok(ps.ConstVal.Error) }
+    if cv.kind == state.CV_TYPE { return Ok(ps.ConstVal.Type) }
+    if cv.kind == state.CV_BOOL {
+        return Ok(match cv.value {
+            state.CtVal.V(ct.value.Value.Bool(b)) => ps.ConstVal.Bool(b),
+            _ => ps.ConstVal.Other,
+        })
+    }
+    if cv.kind == state.CV_INT {
+        match cv.value {
+            state.CtVal.V(ct.value.Value.Int(i)) => {
+                match ck.ints().to_i128(i) {
+                    Some(x) => {
+                        let bd = if x < 0 {
+                            Bound { neg: true, mag: (0 -% x).truncate(u128) }
+                        } else {
+                            Bound { neg: false, mag: x.truncate(u128) }
+                        }
+                        return Ok(ps.ConstVal.Int(bd, cv.ty))
+                    },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(ps.ConstVal.Other)
 }
 
 // port-partial: sema.BodyChecker.const_pattern (8k in progress; values are a TEMP `ConstVal`)
