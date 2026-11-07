@@ -1,0 +1,563 @@
+// fold: constant folding shared by sema and the comptime interpreter
+// (phase 8h, item 1): comptime.py 123-316's integer and float helpers and
+// all of mathfold.py (decisions D-116, D-056, D-269, D-270).
+//
+// Integers are arbitrary width (`bigint.Int` in the compile's `Ints`
+// arena; `comptime_int` holds up to MAX_INT_BITS bits); an integer type is
+// given as (bits, signed) so this module does not depend on types.charmi.
+// Floats are f64; an f32 value is the f64 of its value (D-056).
+// comptime.py's and mathfold.py's `round_f32` are `ct_round_f32` and
+// `mf_round_f32` here (8c item 4; both keep NaN and inf).
+
+import std.collections.List
+import std.math.float
+import std.mem
+import std.mem.AllocError
+import std.testing
+import support.bigint
+import support.bigint.Int
+import support.bigint.Ints
+import support.fbits
+import support.fbits.NanPolicy
+import support.rational
+import support.rational.Frac
+
+/// Python's `math.nan` (a positive quiet NaN).
+pub const NAN_BITS: u64 = 0x7ff8000000000000
+
+pub fn nan() f64 { fbits.f64_from_bits(NAN_BITS) }
+
+pub fn inf(neg: bool) f64 {
+    if neg { fbits.f64_from_bits(0xfff0000000000000) } else { fbits.f64_from_bits(0x7ff0000000000000) }
+}
+
+fn neg_zero() f64 { fbits.f64_from_bits(0x8000000000000000) }
+
+fn is_nan(v: f64) bool { v != v }
+
+fn is_inf(v: f64) bool { float.is_inf(v) }
+
+fn sign_neg(v: f64) bool { (fbits.f64_bits(v) >> 63) == 1 }
+
+fn neg_f(v: f64) f64 { fbits.f64_from_bits(fbits.f64_bits(v) ^ 0x8000000000000000) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+/// The smallest value of the integer type (bits, signed).
+pub fn int_min(z: &mut Ints, bits: u32, signed: bool) AllocError!Int {
+    if not signed { return Ok(Int.of(0)) }
+    let p = z.pow2((bits as u64) -% 1)?
+    z.neg(p)
+}
+
+/// The largest value of the integer type (bits, signed).
+pub fn int_max(z: &mut Ints, bits: u32, signed: bool) AllocError!Int {
+    let k = if signed { (bits as u64) -% 1 } else { bits as u64 }
+    let p = z.pow2(k)?
+    z.sub(p, Int.of(1))
+}
+
+// port-partial: comptime.wrap_int (8h in progress)
+/// `value` modulo 2^bits, as a value of the type (two's complement).
+pub fn wrap_int(z: &mut Ints, value: Int, bits: u32, signed: bool) AllocError!Int {
+    let m = mf_mask(z, bits)?
+    var v = z.bit_and(value, m)?
+    if signed {
+        let half = z.pow2((bits as u64) -% 1)?
+        if z.cmp(v, half) >= 0 {
+            let full = z.pow2(bits as u64)?
+            v = z.sub(v, full)?
+        }
+    }
+    Ok(v)
+}
+
+// port-partial: comptime.trunc_div (8h in progress)
+/// Division truncating toward zero (LLVM sdiv / udiv); None when b == 0.
+pub fn trunc_div(z: &mut Ints, a: Int, b: Int) AllocError!?Int { z.tdiv(a, b) }
+
+// port-partial: comptime.trunc_rem (8h in progress)
+/// `a - b * trunc_div(a, b)`; None when b == 0.
+pub fn trunc_rem(z: &mut Ints, a: Int, b: Int) AllocError!?Int { z.trem(a, b) }
+
+// port-partial: comptime.fold_int_op (8h in progress)
+/// The constant value of an `HIntOp` (saturating, min / max / clamp) on
+/// constants of the integer type (bits, signed) (D-116).
+pub fn fold_int_op(z: &mut Ints, name: []u8, vals: []Int, bits: u32, signed: bool) AllocError!Int {
+    if vals.len < 2 { return Ok(if vals.len == 1 { vals[0] } else { Int.of(0) }) }
+    let a = vals[0]
+    let b = vals[1]
+    if eq(name, "min") { return Ok(if z.cmp(a, b) <= 0 { a } else { b }) }
+    if eq(name, "max") { return Ok(if z.cmp(a, b) >= 0 { a } else { b }) }
+    if eq(name, "clamp") {
+        let lo = if z.cmp(a, b) >= 0 { a } else { b }
+        if vals.len < 3 { return Ok(lo) }
+        let c = vals[2]
+        return Ok(if z.cmp(lo, c) <= 0 { lo } else { c })
+    }
+    var v = Int.of(0)
+    if eq(name, "saturating_add") {
+        v = z.add(a, b)?
+    } else if eq(name, "saturating_sub") {
+        v = z.sub(a, b)?
+    } else {
+        v = z.mul(a, b)?
+    }
+    let lo = int_min(z, bits, signed)?
+    if z.cmp(v, lo) < 0 { return Ok(lo) }
+    let hi = int_max(z, bits, signed)?
+    if z.cmp(v, hi) > 0 { return Ok(hi) }
+    Ok(v)
+}
+
+// port-partial: comptime.round_f32 (8h in progress)
+/// `v` rounded to the nearest f32 (ties to even); +-inf when too large;
+/// NaN and inf unchanged.
+pub fn ct_round_f32(v: f64) f64 { fbits.f32_round(v, NanPolicy.Keep) }
+
+// port-partial: comptime.f32_from_bits (8h in progress)
+/// The f32 with bit pattern `bits` as an f64 (NaN payload kept, D-135).
+pub fn f32_from_bits(bits: u32) f64 { fbits.f32_from_bits(bits) }
+
+/// `comptime.f32_bits`.
+pub fn f32_bits(v: f64) u32 { fbits.f32_bits(v) }
+
+// port-partial: comptime.quiet_nan (8h in progress)
+/// `v` with a NaN quieted, as `fpext` does.
+pub fn quiet_nan(v: f64) f64 { fbits.quiet_nan(v) }
+
+// from: comptime.CT_ARCH_NAMES
+/// The std.arch / std.hint intrinsics the interpreter evaluates (D-326).
+pub const CT_ARCH_NAMES: [15][]u8 = [
+    "hint.likely",
+    "hint.unlikely",
+    "hint.assume",
+    "hint.unreachable",
+    "hint.prefetch_at",
+    "x86.pshufb",
+    "aarch64.tbl1",
+    "x86.crc32c_u8",
+    "x86.crc32c_u16",
+    "x86.crc32c_u32",
+    "x86.crc32c_u64",
+    "aarch64.crc32b",
+    "aarch64.crc32h",
+    "aarch64.crc32w",
+    "aarch64.crc32x",
+]
+
+// from: comptime.CT_CRC_BYTES
+/// The bytes each CRC instruction folds; 0 for another name.
+pub fn ct_crc_bytes(name: []u8) u32 {
+    if eq(name, "x86.crc32c_u8") or eq(name, "aarch64.crc32b") { return 1 }
+    if eq(name, "x86.crc32c_u16") or eq(name, "aarch64.crc32h") { return 2 }
+    if eq(name, "x86.crc32c_u32") or eq(name, "aarch64.crc32w") { return 4 }
+    if eq(name, "x86.crc32c_u64") or eq(name, "aarch64.crc32x") { return 8 }
+    0
+}
+
+// from: comptime.MF_INT_NAMES
+pub const MF_INT_NAMES: [5][]u8 = [
+    "math.count_ones",
+    "math.leading_zeros",
+    "math.trailing_zeros",
+    "math.byte_swap",
+    "math.reverse_bits",
+]
+
+// from: comptime.MF_FLOAT_NAMES
+pub const MF_FLOAT_NAMES: [11][]u8 = [
+    "float.sqrt",
+    "float.floor",
+    "float.ceil",
+    "float.trunc",
+    "float.round",
+    "float.round_even",
+    "float.abs",
+    "float.copysign",
+    "float.minimum",
+    "float.maximum",
+    "float.fma",
+]
+
+// port-partial: comptime.round_float (8h in progress)
+/// `v` rounded to the float type of `bits` bits (32 or 64).
+pub fn round_float(v: f64, bits: u32) f64 {
+    if bits == 32 { return ct_round_f32(v) }
+    v
+}
+
+// port-partial: comptime.int_to_float (8h in progress)
+/// `F.round_from(v)` (D-269): the float of `bits` bits nearest to `v`,
+/// ties to even, rounded once; infinity on overflow.
+pub fn int_to_float(z: &mut Ints, v: Int, bits: u32) AllocError!f64 {
+    let neg = z.sign(v) < 0
+    var m = z.abs(v)?
+    let n = z.bit_length(m)
+    if bits == 32 and n > 24 {
+        let shift = n -% 24
+        var q = z.shr(m, shift)?
+        let low = mf_mask(z, shift.truncate(u32))?
+        let rem = z.bit_and(m, low)?
+        let half = z.pow2(shift -% 1)?
+        let c = z.cmp(rem, half)
+        let odd = z.bit_and(q, Int.of(1))?
+        if c > 0 or (c == 0 and z.cmp(odd, Int.of(1)) == 0) { q = z.add(q, Int.of(1))? }
+        m = z.shl(q, shift)?
+    }
+    var f = z.to_f64(m)? ?? inf(false)
+    if neg { f = neg_f(f) }
+    Ok(round_float(f, bits))
+}
+
+/// A numeric constant: an integer or a float (charmi0's `int | float`).
+pub const Num = enum {
+    I(Int),
+    F(f64),
+}
+
+/// A numeric type of `num_try_from`: integer (bits, signed) or float.
+pub const NumTy = struct {
+    pub float: bool,
+    pub bits: u32,
+    pub signed: bool,
+}
+
+// port-partial: comptime.num_try_from (8h in progress)
+/// `U.try_from(x)` where one type is a float (D-269): the converted value,
+/// or None unless `v` is exactly representable.
+pub fn num_try_from(z: &mut Ints, v: Num, src: NumTy, dst: NumTy) AllocError!?Num {
+    if dst.float {
+        match v {
+            Num.F(x) => {
+                if dst.bits >= src.bits or is_nan(x) or is_inf(x) { return Ok(Some(Num.F(x))) }
+                let g = ct_round_f32(x)
+                if is_inf(g) or g != x { return Ok(None) }
+                return Ok(Some(Num.F(g)))
+            },
+            Num.I(i) => {
+                let f = int_to_float(z, i, dst.bits)?
+                if is_inf(f) { return Ok(None) }
+                if not rational.int_eq_f64(z, i, f)? { return Ok(None) }
+                return Ok(Some(Num.F(f)))
+            },
+        }
+    }
+    let x = match v {
+        Num.F(x) => x,
+        Num.I(i) => return Ok(Some(Num.I(i))),
+    }
+    if is_nan(x) or is_inf(x) or x != float.floor(x) { return Ok(None) }
+    let fr = rational.from_f64(z, x)? ?? return Ok(None)
+    let i = fr.num
+    let lo = int_min(z, dst.bits, dst.signed)?
+    let hi = int_max(z, dst.bits, dst.signed)?
+    if z.cmp(i, lo) < 0 or z.cmp(i, hi) > 0 { return Ok(None) }
+    Ok(Some(Num.I(i)))
+}
+
+// port-partial: comptime.fold_float (8h in progress)
+/// IEEE arithmetic in f64 for `+ - * /` (division by zero gives an
+/// infinity or NaN).
+pub fn fold_float(op: []u8, a: f64, b: f64) f64 {
+    if eq(op, "+") { return a + b }
+    if eq(op, "-") { return a - b }
+    if eq(op, "*") { return a * b }
+    if b == 0.0 {
+        if a == 0.0 or is_nan(a) { return nan() }
+        return inf(sign_neg(a) != sign_neg(b))
+    }
+    a / b
+}
+
+// ---------------------------------------------------------------------------
+// mathfold.py (D-270)
+
+// port-partial: mathfold.mask (8h in progress)
+/// `(1 << bits) - 1`.
+pub fn mf_mask(z: &mut Ints, bits: u32) AllocError!Int {
+    let p = z.pow2(bits as u64)?
+    z.sub(p, Int.of(1))
+}
+
+// port-partial: mathfold.fold_int (8h in progress)
+/// `math.count_ones` .. `math.reverse_bits` of `x`, a value of the integer
+/// type (bits, signed); a negative `x` is its two's complement.  None for
+/// another name (charmi0's ValueError).
+pub fn mf_fold_int(z: &mut Ints, name: []u8, x: Int, bits: u32, signed: bool) AllocError!?Int {
+    let m = mf_mask(z, bits)?
+    let u = z.bit_and(x, m)?
+    if eq(name, "math.count_ones") {
+        var n: i64 = 0
+        var k: u64 = 0
+        while k < (bits as u64) {
+            let s = z.shr(u, k)?
+            let b = z.bit_and(s, Int.of(1))?
+            if z.sign(b) != 0 { n = n +% 1 }
+            k = k +% 1
+        }
+        return Ok(Some(Int.of(n)))
+    }
+    if eq(name, "math.leading_zeros") {
+        let bl = z.bit_length(u).truncate(i64)
+        return Ok(Some(Int.of((bits as i64) -% bl)))
+    }
+    if eq(name, "math.trailing_zeros") {
+        if z.sign(u) == 0 { return Ok(Some(Int.of(bits as i64))) }
+        let nu = z.neg(u)?
+        let low = z.bit_and(u, nu)?
+        let bl = z.bit_length(low).truncate(i64)
+        return Ok(Some(Int.of(bl -% 1)))
+    }
+    var out = Int.of(0)
+    if eq(name, "math.byte_swap") {
+        var k: u64 = 0
+        while k < ((bits / 8) as u64) {
+            let s = z.shr(u, 8 *% k)?
+            let byte = z.bit_and(s, Int.of(255))?
+            let sh = z.shl(out, 8)?
+            out = z.bit_or(sh, byte)?
+            k = k +% 1
+        }
+    } else if eq(name, "math.reverse_bits") {
+        var k: u64 = 0
+        while k < (bits as u64) {
+            let s = z.shr(u, k)?
+            let bit = z.bit_and(s, Int.of(1))?
+            let sh = z.shl(out, 1)?
+            out = z.bit_or(sh, bit)?
+            k = k +% 1
+        }
+    } else {
+        return Ok(None)
+    }
+    if signed {
+        let half = z.pow2((bits as u64) -% 1)?
+        if z.cmp(out, half) >= 0 {
+            let full = z.pow2(bits as u64)?
+            out = z.sub(out, full)?
+        }
+    }
+    Ok(Some(out))
+}
+
+// port-partial: mathfold.round_f32 (8h in progress)
+/// mathfold's `round_f32` (the same as comptime's; NaN and inf kept).
+pub fn mf_round_f32(v: f64) f64 { fbits.f32_round(v, NanPolicy.Keep) }
+
+// port-partial: mathfold.fraction_to_float (8h in progress)
+/// `fr` rounded once to the nearest float of `bits` (32 or 64) bits, ties
+/// to even; infinity on overflow.  Never through a wider float.
+pub fn fraction_to_float(z: &mut Ints, fr: Frac, bits: u32) AllocError!f64 {
+    if z.sign(fr.num) == 0 { return Ok(0.0) }
+    let neg = z.sign(fr.num) < 0
+    let a = if neg { rational.neg(z, fr)? } else { fr }
+    let mbits: i64 = if bits == 32 { 24 } else { 53 }
+    let emin: i64 = if bits == 32 { -126 } else { -1022 }
+    let emax: i64 = if bits == 32 { 127 } else { 1023 }
+    var e = (z.bit_length(a.num).truncate(i64)) -% (z.bit_length(a.den).truncate(i64))
+    let pe = rational.pow2(z, e)?
+    if rational.cmp(z, pe, a)? > 0 {
+        e = e -% 1
+    } else {
+        let pe1 = rational.pow2(z, e +% 1)?
+        if rational.cmp(z, pe1, a)? <= 0 { e = e +% 1 }
+    }
+    if e < emin { e = emin }
+    var quantum = rational.pow2(z, e -% mbits +% 1)?
+    let q = rational.div(z, a, quantum)? ?? return Ok(0.0)
+    var n = z.floordiv(q.num, q.den)? ?? return Ok(0.0)
+    let nf = Frac.of_int(n)
+    let rem = rational.sub(z, q, nf)?
+    let halff = rational.make(z, Int.of(1), Int.of(2))? ?? return Ok(0.0)
+    let c = rational.cmp(z, rem, halff)?
+    let odd = z.bit_and(n, Int.of(1))?
+    if c > 0 or (c == 0 and z.sign(odd) != 0) { n = z.add(n, Int.of(1))? }
+    let lim = z.pow2(u64.try_from(mbits) ?? 0)?
+    if z.cmp(n, lim) >= 0 {
+        n = z.shr(n, 1)?
+        e = e +% 1
+        let two = Frac.of_int(Int.of(2))
+        quantum = rational.mul(z, quantum, two)?
+        if e > emax { return Ok(inf(neg)) }
+    }
+    if e > emax { return Ok(inf(neg)) }
+    let out = rational.mul(z, Frac.of_int(n), quantum)?
+    let f = rational.to_f64(z, out)? ?? inf(false)
+    Ok(if neg { neg_f(f) } else { f })
+}
+
+// port-partial: mathfold.float_round_half_away (8h in progress)
+pub fn float_round_half_away(x: f64) f64 {
+    if is_nan(x) or is_inf(x) or x == 0.0 { return x }
+    let a = float.abs(x)
+    if a >= 4503599627370496.0 { return x }
+    var f = float.floor(a)
+    if a - f >= 0.5 { f = f + 1.0 }
+    float.copysign(f, x)
+}
+
+// port-partial: mathfold.float_round_even (8h in progress)
+pub fn float_round_even(x: f64) f64 {
+    if is_nan(x) or is_inf(x) or x == 0.0 { return x }
+    float.copysign(float.round_even(float.abs(x)), x)
+}
+
+// port-partial: mathfold.float_trunc (8h in progress)
+pub fn float_trunc(x: f64) f64 {
+    if is_nan(x) or is_inf(x) or x == 0.0 { return x }
+    float.copysign(float.trunc(x), x)
+}
+
+// port-partial: mathfold.float_floor (8h in progress)
+pub fn float_floor(x: f64) f64 {
+    if is_nan(x) or is_inf(x) or x == 0.0 { return x }
+    let r = float.floor(x)
+    if r == 0.0 { return float.copysign(0.0, x) }
+    r
+}
+
+// port-partial: mathfold.float_ceil (8h in progress)
+pub fn float_ceil(x: f64) f64 {
+    if is_nan(x) or is_inf(x) or x == 0.0 { return x }
+    let r = float.ceil(x)
+    if r == 0.0 { return float.copysign(0.0, x) }
+    r
+}
+
+// port-partial: mathfold.float_sqrt (8h in progress)
+/// Exact: the integer square root with a sticky bit, rounded once.
+pub fn float_sqrt(z: &mut Ints, x: f64, bits: u32) AllocError!f64 {
+    if is_nan(x) { return Ok(x) }
+    if x < 0.0 { return Ok(nan()) }
+    if x == 0.0 or is_inf(x) { return Ok(x) }
+    let fr = rational.from_f64(z, x)? ?? return Ok(nan())
+    let n = fr.num
+    let d = fr.den
+    let shift = 2 *% (64 +% z.bit_length(d))
+    let scaled = z.shl(n, 2 *% shift)?
+    let num = z.floordiv(scaled, d)? ?? return Ok(nan())
+    let r = z.isqrt(num)? ?? return Ok(nan())
+    let rr = z.mul(r, r)?
+    let m = z.floormod(scaled, d)? ?? return Ok(nan())
+    let exact = z.cmp(rr, num) == 0 and z.sign(m) == 0
+    let den = z.pow2(shift)?
+    var approx = rational.make(z, r, den)? ?? return Ok(nan())
+    if not exact {
+        let r2 = z.shl(r, 1)?
+        let r21 = z.add(r2, Int.of(1))?
+        let den1 = z.pow2(shift +% 1)?
+        approx = rational.make(z, r21, den1)? ?? return Ok(nan())
+    }
+    fraction_to_float(z, approx, bits)
+}
+
+// port-partial: mathfold.float_fma (8h in progress)
+pub fn float_fma(z: &mut Ints, a: f64, b: f64, c: f64, bits: u32) AllocError!f64 {
+    if is_nan(a) or is_nan(b) or is_nan(c) { return Ok(nan()) }
+    if is_inf(a) or is_inf(b) or is_inf(c) { return Ok(a * b + c) }
+    let fa = rational.from_f64(z, a)? ?? return Ok(nan())
+    let fb = rational.from_f64(z, b)? ?? return Ok(nan())
+    let fc = rational.from_f64(z, c)? ?? return Ok(nan())
+    let p = rational.mul(z, fa, fb)?
+    let exact = rational.add(z, p, fc)?
+    if z.sign(exact.num) == 0 {
+        let pneg = sign_neg(a) != sign_neg(b)
+        let cneg = sign_neg(c)
+        if a * b == 0.0 and c == 0.0 { return Ok(if pneg and cneg { neg_zero() } else { 0.0 }) }
+        return Ok(0.0)
+    }
+    fraction_to_float(z, exact, bits)
+}
+
+// port-partial: mathfold.float_minimum (8h in progress)
+pub fn float_minimum(a: f64, b: f64) f64 {
+    if is_nan(a) or is_nan(b) { return nan() }
+    if a == 0.0 and b == 0.0 {
+        if sign_neg(a) or sign_neg(b) { return neg_zero() }
+        return 0.0
+    }
+    if a < b { a } else { b }
+}
+
+// port-partial: mathfold.float_maximum (8h in progress)
+pub fn float_maximum(a: f64, b: f64) f64 {
+    if is_nan(a) or is_nan(b) { return nan() }
+    if a == 0.0 and b == 0.0 {
+        if not sign_neg(a) or not sign_neg(b) { return 0.0 }
+        return neg_zero()
+    }
+    if a > b { a } else { b }
+}
+
+// port-partial: mathfold.fold_float (8h in progress)
+/// The float intrinsic `name` over f32 / f64 values, rounded to `bits`;
+/// None for another name (charmi0's ValueError).
+pub fn mf_fold_float(z: &mut Ints, name: []u8, args: []f64, bits: u32) AllocError!?f64 {
+    if args.len == 0 { return Ok(None) }
+    let x = args[0]
+    let y = if args.len > 1 { args[1] } else { 0.0 }
+    var r = 0.0
+    if eq(name, "float.sqrt") {
+        r = float_sqrt(z, x, bits)?
+    } else if eq(name, "float.floor") {
+        r = float_floor(x)
+    } else if eq(name, "float.ceil") {
+        r = float_ceil(x)
+    } else if eq(name, "float.trunc") {
+        r = float_trunc(x)
+    } else if eq(name, "float.round") {
+        r = float_round_half_away(x)
+    } else if eq(name, "float.round_even") {
+        r = float_round_even(x)
+    } else if eq(name, "float.abs") {
+        r = float.abs(x)
+    } else if eq(name, "float.copysign") {
+        r = float.copysign(x, y)
+    } else if eq(name, "float.minimum") {
+        r = float_minimum(x, y)
+    } else if eq(name, "float.maximum") {
+        r = float_maximum(x, y)
+    } else if eq(name, "float.fma") {
+        let w = if args.len > 2 { args[2] } else { 0.0 }
+        r = float_fma(z, x, y, w, bits)?
+    } else {
+        return Ok(None)
+    }
+    if bits == 32 { return Ok(Some(mf_round_f32(r))) }
+    Ok(Some(r))
+}
+
+test "fold: wrap_int, fold_int_op, int_to_float" {
+    var z = Ints.init(testing.allocator)
+    let r = fold_tests(&mut z)
+    z.deinit()
+    r
+}
+
+fn fold_tests(z: &mut Ints) !void {
+    let w = wrap_int(z, Int.of(200), 8, true)?
+    testing.expect(z.cmp(w, Int.of(-56)) == 0)?
+    let w2 = wrap_int(z, Int.of(-1), 16, false)?
+    testing.expect(z.cmp(w2, Int.of(65535)) == 0)?
+    let vals = [Int.of(250), Int.of(10)]
+    let s = fold_int_op(z, "saturating_add", &vals, 8, false)?
+    testing.expect(z.cmp(s, Int.of(255)) == 0)?
+    let d = trunc_div(z, Int.of(-7), Int.of(2))? ?? Int.of(0)
+    testing.expect(z.cmp(d, Int.of(-3)) == 0)?
+    let rm = trunc_rem(z, Int.of(-7), Int.of(2))? ?? Int.of(0)
+    testing.expect(z.cmp(rm, Int.of(-1)) == 0)?
+    // 2^24 + 1 rounds to 2^24 in f32 (ties to even).
+    let f = int_to_float(z, Int.of(16777217), 32)?
+    testing.expect(f == 16777216.0)?
+    let g = mf_fold_float(z, "float.sqrt", &[2.0], 64)? ?? 0.0
+    testing.expect(g == 1.4142135623730951)?
+    let h = mf_fold_float(z, "float.fma", &[0.1, 10.0, -1.0], 64)? ?? 0.0
+    testing.expect(h == 5.551115123125783e-17)?
+    let c = mf_fold_int(z, "math.count_ones", Int.of(-1), 32, true)? ?? Int.of(0)
+    testing.expect(z.cmp(c, Int.of(32)) == 0)?
+    let bs = mf_fold_int(z, "math.byte_swap", Int.of(0x1234), 16, false)? ?? Int.of(0)
+    testing.expect(z.cmp(bs, Int.of(0x3412)) == 0)?
+    testing.expect(fold_float("/", 1.0, 0.0) == inf(false))?
+    Ok({})
+}
