@@ -5,10 +5,13 @@
 // gives), then I002 for the first stage not ported yet (the lexer, 8d; the
 // parser, 8e).  8x replaces this module with the whole driver.
 
-import diag
-import diag.Abort
-import diag.Diagnostics
-import diag.Text
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import inputs
+import lexer
+import lexer.TokenArena
 import std.collections.List
 import std.fs
 import std.fs.File
@@ -33,11 +36,18 @@ pub fn not_ported(ds: &mut Diagnostics, qualname: []u8) Abort!void {
     ds.push("not ported yet: ")?
     ds.push(qualname)?
     let msg = ds.since(m)
-    ds.error("I002", msg, None, None)
+    let _ = ds.error("I002", msg, None, diagnostics.EMPTY)?
+    Ok({})
 }
 
 /// Compiles `path` as far as charmc can: false once an error was reported.
-pub fn compile_file(env: &Env, path: []u8, dump: Dump, ds: &mut Diagnostics) Abort!bool {
+pub fn compile_file(
+    env: &Env,
+    path: []u8,
+    dump: Dump,
+    ds: &mut Diagnostics,
+    dump_out: &mut List(u8),
+) Abort!bool {
     // driver.settle_static / manifest_for: the charmi.toml above the file
     // decides the build before anything is read.
     var dir = List(u8).init(ds.alloc())
@@ -54,14 +64,24 @@ pub fn compile_file(env: &Env, path: []u8, dump: Dump, ds: &mut Diagnostics) Abo
         not_ported(ds, "project.read_manifest")?
         return Ok(false)
     }
-    var text = List(u8).init(ds.alloc())
-    let read = read_source(env, path, ds, &mut text)
-    text.deinit()
-    if not read? { return Ok(false) }
+    let file = match read_source(env, path, ds)? {
+        Some(f) => f,
+        None => return Ok(false),
+    }
     match dump {
         Dump.Tokens => {
             ds.set_stage("lex")
-            not_ported(ds, "lexer.lex")?
+            var tk = TokenArena.init(ds.alloc())
+            errdefer tk.deinit()
+            let before = ds.error_count()
+            let toks = lexer.lex(ds, &mut tk, file)
+            match toks {
+                Ok(l) => lexer.format_tokens(ds, &tk, l, dump_out)?,
+                Err(_) => {},
+            }
+            tk.deinit()
+            let _ = toks?
+            return Ok(ds.error_count() == before)
         },
         _ => {
             ds.set_stage("parse_user")
@@ -71,114 +91,26 @@ pub fn compile_file(env: &Env, path: []u8, dump: Dump, ds: &mut Diagnostics) Abo
     Ok(false)
 }
 
-// port-partial: driver.read_source (8d's read_text gives the decode errors)
-/// Reads `path` into `out`: false after D001 (or I002 for a failure 8b
-/// has no text for: another errno, or a file that is not UTF-8).
-fn read_source(env: &Env, path: []u8, ds: &mut Diagnostics, out: &mut List(u8)) Abort!bool {
-    var f = match File.open(env.fs(), path) {
-        Ok(f) => f,
-        Err(e) => return read_error(ds, path, e),
-    }
-    var buf: [65536]u8 = [0u8] ** 65536
-    loop {
-        match f.read(&mut buf) {
-            Ok(n) => {
-                if n == 0 { break }
-                let part: []u8 = &buf
-                let got = part.slice(0, n) ?? break
-                match out.extend_from_slice(got) {
-                    Ok(_) => {},
-                    Err(_) => {
-                        let _ = f.close()
-                        return Err(Abort.Internal)
-                    },
-                }
-            },
-            Err(IoError.Interrupted) => {},
-            Err(e) => {
-                let _ = f.close()
-                return read_error(ds, path, e)
-            },
-        }
-    }
-    let _ = f.close()
-    match utf8.validate(out.as_slice()) {
-        Ok(_) => Ok(true),
-        Err(_) => {
-            not_ported(ds, "inputs.read_text")?
-            Ok(false)
+// port-partial: driver.read_source (8x ports the driver)
+/// Reads `path` (`inputs.read_text`) into a new source file; None after
+/// D001 `cannot read input file`.
+pub fn read_source(env: &Env, path: []u8, ds: &mut Diagnostics) Abort!?u32 {
+    match inputs.read_text(env, ds, path)? {
+        inputs.ReadResult.Text(t) => {
+            let p = ds.text(path)?
+            Ok(Some(ds.add_file(p, t)?))
+        },
+        inputs.ReadResult.Error(e) => {
+            let m = ds.mark()
+            ds.push("cannot read input file `")?
+            ds.push(path)?
+            ds.push("`: ")?
+            ds.push_text(e)?
+            let msg = ds.since(m)
+            let _ = ds.error("D001", msg, None, diagnostics.EMPTY)?
+            Ok(None)
         },
     }
-}
-
-// The D001 of a failed open or read: `cannot read input file `PATH`:
-// [Errno N] TEXT: 'PATH'`, Python's OSError text for the errnos 8b knows.
-fn read_error(ds: &mut Diagnostics, path: []u8, e: IoError) Abort!bool {
-    let code: i32 = match e {
-        IoError.Os(n) => n,
-        _ => 0,
-    }
-    let what: []u8 = if code == 2 {
-        "No such file or directory"
-    } else if code == 13 {
-        "Permission denied"
-    } else if code == 21 {
-        "Is a directory"
-    } else {
-        ""
-    }
-    if what.len == 0 {
-        not_ported(ds, "inputs.read_text")?
-        return Ok(false)
-    }
-    let m = ds.mark()
-    ds.push("cannot read input file `")?
-    ds.push(path)?
-    ds.push("`: [Errno ")?
-    ds.push_u64(u64.try_from(code) ?? 0)?
-    ds.push("] ")?
-    ds.push(what)?
-    ds.push(": ")?
-    push_py_repr(ds, path)?
-    let msg = ds.since(m)
-    ds.error("D001", msg, None, None)?
-    Ok(false)
-}
-
-// Python's `repr` of a str, for the ASCII paths 8b's cases use: single
-// quotes unless the text has `'` and no `"`; `\\`, the quote, `\n`, `\r`,
-// `\t` and other control bytes escaped (8c ports the whole rule).
-fn push_py_repr(ds: &mut Diagnostics, s: []u8) Abort!void {
-    let has_single = mem.index_of(u8, s, 39).is_some()
-    let has_double = mem.index_of(u8, s, 34).is_some()
-    let q: u8 = if has_single and not has_double { 34 } else { 39 }
-    let qs: []u8 = if q == 34 { "\"" } else { "'" }
-    ds.push(qs)?
-    for b in s {
-        let c = b
-        if c == 92 {
-            ds.push("\\\\")?
-        } else if c == q {
-            ds.push(if q == 34 { "\\\"" } else { "\\'" })?
-        } else if c == 10 {
-            ds.push("\\n")?
-        } else if c == 13 {
-            ds.push("\\r")?
-        } else if c == 9 {
-            ds.push("\\t")?
-        } else if c < 32 or c == 127 {
-            let hex: []u8 = "0123456789abcdef"
-            ds.push("\\x")?
-            let hi = hex.slice((c >> 4) as usize, ((c >> 4) as usize) + 1) ?? "0"
-            let lo = hex.slice((c & 15) as usize, ((c & 15) as usize) + 1) ?? "0"
-            ds.push(hi)?
-            ds.push(lo)?
-        } else {
-            let one: [1]u8 = [c]
-            ds.push(&one)?
-        }
-    }
-    ds.push(qs)
 }
 
 // -- paths (os.path's rules for POSIX) ---------------------------------------------

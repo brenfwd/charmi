@@ -1,0 +1,1924 @@
+// diagnostics: coded diagnostics with rustc-style rendering (charmi0's
+// diagnostics.py, phase 8d; spec 8.5).
+//
+// Conventions (charmc/CONVENTIONS.md): every string a compile makes lives in
+// one `Pool` (a byte arena addressed by `Text` ids); source files, spans,
+// diagnostics, their labels and notes live in arenas of the `Diagnostics`
+// sink addressed by u32 ids.  Offsets are byte offsets into a file's UTF-8
+// text (charmi0 counts characters): `line_col` returns code-point columns,
+// so what is printed is the same (decisions D-621).
+
+import codes
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+import std.str.utf8
+import std.testing
+import unicode_width
+
+/// Why a stage stopped (charmc/CONVENTIONS.md): the 50-error limit
+/// (`TooManyErrors`, charmi0's exception of that name), errors already
+/// reported (`CompileError`), a `@recursive` function out of stack
+/// (`StackExhausted`, reported as D003) or a bug or failure of charmc itself
+/// (`Internal`, reported as I001; out of memory is one).
+pub const Abort = enum { TooManyErrors, CompileError, StackExhausted, Internal }
+
+// from: diagnostics.MAX_ERRORS
+/// The errors after which a compile stops (spec 8.5).
+pub const MAX_ERRORS: u32 = 50
+
+/// No id (an absent file, link, label or note).
+pub const NONE: u32 = 4294967295
+
+/// A run of bytes of the `Pool`: `len` bytes from `start`.
+pub const Text = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty text.
+pub const EMPTY: Text = Text { start: 0, len: 0 }
+
+/// The bytes every compile's strings live in (charmc/CONVENTIONS.md: an
+/// arena with u32 ids).  Its allocator is the compile's `heap.Arena`.
+pub const Pool = linear struct {
+    pub alloc: Allocator,
+    bytes: List(u8),
+
+    pub fn init(alloc: Allocator) Pool { Pool { alloc: alloc, bytes: List(u8).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let Pool { alloc: _, bytes } = self
+        bytes.deinit()
+    }
+
+    /// Where the next pushed byte goes (`since(m)` is the text from there).
+    pub fn mark(self: &Self) u32 { u32.try_from(self.bytes.len()) ?? 0 }
+
+    /// The text from mark `m` to the end.
+    pub fn since(self: &Self, m: u32) Text {
+        let end = self.mark()
+        if end < m { return EMPTY }
+        Text { start: m, len: end - m }
+    }
+
+    /// Drops the bytes from mark `m` on (a text being built that is not
+    /// wanted after all).
+    pub fn reset(self: &mut Self, m: u32) void {
+        if (m as usize) < self.bytes.len() { self.bytes.truncate(m as usize) }
+    }
+
+    /// Appends `s`; `Internal` when out of memory or past 4 GiB of text.
+    pub fn push(self: &mut Self, s: []u8) Abort!void {
+        if self.bytes.len() > 4294967295 or s.len > 4294967295 -% self.bytes.len() {
+            return Err(Abort.Internal)
+        }
+        match self.bytes.extend_from_slice(s) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Appends one byte.
+    pub fn push_byte(self: &mut Self, b: u8) Abort!void {
+        let one: [1]u8 = [b]
+        self.push(&one)
+    }
+
+    /// Appends a copy of text `t` of this pool.
+    pub fn push_text(self: &mut Self, t: Text) Abort!void {
+        if self.bytes.len() > 4294967295 -% (t.len as usize) { return Err(Abort.Internal) }
+        var i: usize = t.start as usize
+        let end = i + (t.len as usize)
+        while i < end {
+            let b = *(self.bytes.get(i) ?? return Err(Abort.Internal))
+            match self.bytes.push(b) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            i += 1
+        }
+        Ok({})
+    }
+
+    /// Appends the decimal digits of `n`.
+    pub fn push_u64(self: &mut Self, n: u64) Abort!void {
+        var buf: [20]u8 = [0u8] ** 20
+        let d = fmt_u64(&mut buf, n)
+        self.push(d)
+    }
+
+    /// The bytes of `t` ("" for a text that is not in the pool).
+    pub fn get(self: &Self, t: Text) []u8 {
+        let a = t.start as usize
+        self.bytes.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    /// `s` as a new text.
+    pub fn text(self: &mut Self, s: []u8) Abort!Text {
+        let m = self.mark()
+        self.push(s)?
+        Ok(self.since(m))
+    }
+
+    /// The bytes `[from, to)` of text `t` as a text (clamped to `t`).
+    pub fn sub(self: &Self, t: Text, from: u32, to: u32) Text {
+        let a = if from > t.len { t.len } else { from }
+        let b = if to > t.len { t.len } else if to < a { a } else { to }
+        Text { start: t.start +% a, len: b -% a }
+    }
+}
+
+// port: diagnostics.SourceFile
+/// A source file (charmi0's `SourceFile`): its path, its text (UTF-8, in the
+/// pool; newlines already translated by `inputs.read_text`) and the byte
+/// offsets its lines start at (`line_starts` of the sink, `ls_len` of them
+/// from `ls_start`).  `value_path` (D-179): what comptime code values show
+/// (`<std>/...` for a file of std; set by resolve).  `volatile`: an editor
+/// buffer (never set by charmc).  Each `add_file` makes a new id, so two
+/// files of one path are different files (charmi0 compares files by
+/// identity).
+pub const SourceFile = struct {
+    pub path: Text,
+    pub value_path: Text,
+    pub text: Text,
+    pub volatile: bool,
+    ls_start: u32,
+    ls_len: u32,
+}
+
+// port: diagnostics.ExpansionLink
+/// Where a token a macro made came from (phase 4f, D-184): the macro's
+/// qualified name and `origin`, the token's own span.  `Span.expansion`
+/// is the id of one (`Diagnostics.add_link`).
+pub const ExpansionLink = struct {
+    pub macro: Text,
+    pub origin: Span,
+}
+
+// port: diagnostics.ExpansionLink.__init__
+/// An expansion link.
+pub fn expansion_link(macro: Text, origin: Span) ExpansionLink {
+    ExpansionLink { macro: macro, origin: origin }
+}
+
+// port: diagnostics.Span
+/// The half-open byte range [start, end) of file `file`; `expansion` the
+/// id of its `ExpansionLink` (NONE: written by the user).  Equality
+/// (`same`) ignores `expansion`, as charmi0's.
+pub const Span = struct {
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub expansion: u32,
+
+    // port: diagnostics.Span.to
+    /// The span covering `self` through `other` (same file).
+    pub fn to(self: &Self, other: &Span) Span {
+        let s = if other.start < self.start { other.start } else { self.start }
+        let e = if other.end > self.end { other.end } else { self.end }
+        Span { file: self.file, start: s, end: e, expansion: NONE }
+    }
+
+    // port: diagnostics.Span.__eq__
+    /// Same file (by identity) and offsets.
+    pub fn same(self: &Self, other: &Span) bool {
+        self.file == other.file and self.start == other.start and self.end == other.end
+    }
+}
+
+// port: diagnostics.Span.__hash__
+/// What spans hash by: (file id, start, end).
+pub fn span_key(s: &Span) (u32, u32, u32) { (s.file, s.start, s.end) }
+
+/// The span [start, end) of `file`, written by the user.
+pub fn span(file: u32, start: u32, end: u32) Span {
+    Span { file: file, start: start, end: end, expansion: NONE }
+}
+
+// port: diagnostics.Label
+/// A secondary span and its label text.
+pub const Label = struct {
+    pub span: Span,
+    pub message: Text,
+}
+
+// An entry of a diagnostic's chain of labels or notes.
+const LabelNode = struct {
+    label: Label,
+    next: u32,
+}
+
+const NoteNode = struct {
+    text: Text,
+    next: u32,
+}
+
+/// How a diagnostic renders: `error[CODE]`, `warning[CODE]` or `note`.
+pub const Severity = enum { Error, Warning, Note }
+
+// port: diagnostics.Diagnostic
+/// One diagnostic.  It holds no reference (charmc/CONVENTIONS.md): the code
+/// is its four bytes (all zero for a code-less note), the texts are ids of
+/// the pool, the secondary labels and notes chains of the sink's arenas
+/// (read with `Diagnostics.labels_of` / `notes_of`).  `stage` (never
+/// rendered) is the stage that reported it, an index of `STAGES`.
+pub const Diagnostic = struct {
+    pub code: [4]u8,
+    pub severity: Severity,
+    pub message: Text,
+    pub has_span: bool,
+    pub span: Span,
+    pub label: Text,
+    sec_first: u32,
+    sec_last: u32,
+    notes_first: u32,
+    notes_last: u32,
+    pub has_help: bool,
+    pub help: Text,
+    pub precheck: bool,
+    pub artefact: bool,
+    pub stage: u8,
+}
+
+/// The pipeline stages a diagnostic is tagged with (tests/charmc/stages.txt;
+/// charmi0's `phases` names, normalized: `stage_sema` is `sema`).
+pub const STAGES: [21][]u8 = [
+    "",
+    "cli",
+    "project.file",
+    "lex",
+    "parse_user",
+    "parse_std",
+    "project",
+    "resolve",
+    "sema",
+    "lower",
+    "linearity",
+    "borrow",
+    "comptime",
+    "macros",
+    "ranges",
+    "callgraph",
+    "cg_irbuild",
+    "cg_emit",
+    "stack",
+    "object",
+    "link",
+]
+
+/// The index of stage `name` in STAGES (0, "", for an unknown one).
+pub fn stage_id(name: []u8) u8 {
+    var i: u8 = 0
+    for s in &STAGES {
+        if mem.eql(u8, s, name) { return i }
+        i = i +% 1
+    }
+    0
+}
+
+/// The name of stage index `id`.
+pub fn stage_name(id: u8) []u8 {
+    let s: [][]u8 = &STAGES
+    *(s.get(id as usize) ?? return "")
+}
+
+/// `code` (four bytes, `D001`) as a diagnostic's code.
+pub fn code_of(code: []u8) [4]u8 {
+    var c: [4]u8 = [0u8] ** 4
+    var i: usize = 0
+    for b in code {
+        if i < 4 { c[i] = b }
+        i = i +% 1
+    }
+    c
+}
+
+/// True if `code` is a key of ERROR_CODES (or charmc's I002).
+pub fn is_registered(code: []u8) bool {
+    for e in &codes.ERROR_CODES {
+        let (k, _) = e
+        if mem.eql(u8, k, code) { return true }
+    }
+    false
+}
+
+/// True if `code` is one of WARNING_CODES.
+pub fn is_warning_code(code: []u8) bool {
+    for k in &codes.WARNING_CODES {
+        if mem.eql(u8, k, code) { return true }
+    }
+    false
+}
+
+// port: diagnostics.TooManyErrors
+// (Abort.TooManyErrors.)
+
+// port: diagnostics.CompileError
+// (Abort.CompileError.)
+
+// port: diagnostics.CodegenError
+// (8w: Abort.Internal with codegen's text; nothing to hold here.)
+
+// An entry of `instance_seen` (charmi0's dict from `instance_key` to
+// `[diagnostic, count]`): only looked up, never iterated (D-622).
+const Seen = struct {
+    has_span: bool,
+    path: Text,
+    start: u32,
+    end: u32,
+    code: [4]u8,
+    message: Text,
+    diag: u32,
+    count: u32,
+}
+
+// port: diagnostics.Diagnostics
+/// Every diagnostic of a compile and the arenas they refer to: the text
+/// pool, the source files and their line starts, expansion links, labels
+/// and notes.  `all` holds every diagnostic made (ids are stable), `items`
+/// the ids of the live ones in report order; the error and warning counts
+/// are kept by the only mutators of `items` (`push_item`, `remove_at`,
+/// `truncate_items`, `replace_items`).  `limit_suspended`, `precheck_depth`,
+/// `artefact_depth`: as charmi0's.  `stage` is what `phases` says is the
+/// innermost open stage.
+pub const Diagnostics = linear struct {
+    pub pool: Pool,
+    files: List(SourceFile),
+    line_starts: List(u32),
+    links: List(ExpansionLink),
+    all: List(Diagnostic),
+    items: List(u32),
+    labels: List(LabelNode),
+    notes: List(NoteNode),
+    seen: List(Seen),
+    errors: u32,
+    warnings: u32,
+    pub limit_suspended: u32,
+    pub precheck_depth: u32,
+    pub artefact_depth: u32,
+    /// The stage diagnostics are tagged with (`phases.current()`).
+    pub stage: u8,
+
+    // port: diagnostics.Diagnostics.__init__
+    pub fn init(alloc: Allocator) Diagnostics {
+        Diagnostics {
+            pool: Pool.init(alloc),
+            files: List(SourceFile).init(alloc),
+            line_starts: List(u32).init(alloc),
+            links: List(ExpansionLink).init(alloc),
+            all: List(Diagnostic).init(alloc),
+            items: List(u32).init(alloc),
+            labels: List(LabelNode).init(alloc),
+            notes: List(NoteNode).init(alloc),
+            seen: List(Seen).init(alloc),
+            errors: 0,
+            warnings: 0,
+            limit_suspended: 0,
+            precheck_depth: 0,
+            artefact_depth: 0,
+            stage: 0,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Diagnostics {
+            pool,
+            files,
+            line_starts,
+            links,
+            all,
+            items,
+            labels,
+            notes,
+            seen,
+            errors: _,
+            warnings: _,
+            limit_suspended: _,
+            precheck_depth: _,
+            artefact_depth: _,
+            stage: _,
+        } = self
+        files.deinit()
+        line_starts.deinit()
+        links.deinit()
+        all.deinit()
+        items.deinit()
+        labels.deinit()
+        notes.deinit()
+        seen.deinit()
+        pool.deinit()
+    }
+
+    /// The allocator of the compile (the pool's).
+    pub fn alloc(self: &Self) Allocator { self.pool.alloc }
+
+    /// Tags the diagnostics reported from now on with `stage`.
+    pub fn set_stage(self: &mut Self, stage: []u8) void { self.stage = stage_id(stage) }
+
+    // -- the pool ----------------------------------------------------------
+
+    /// `Pool.mark` of the pool.
+    pub fn mark(self: &Self) u32 { self.pool.mark() }
+
+    /// `Pool.since` of the pool.
+    pub fn since(self: &Self, m: u32) Text { self.pool.since(m) }
+
+    /// `Pool.push` to the pool.
+    pub fn push(self: &mut Self, s: []u8) Abort!void { self.pool.push(s) }
+
+    /// `Pool.push_text` to the pool.
+    pub fn push_text(self: &mut Self, t: Text) Abort!void { self.pool.push_text(t) }
+
+    /// `Pool.push_byte` to the pool.
+    pub fn push_byte(self: &mut Self, b: u8) Abort!void { self.pool.push_byte(b) }
+
+    /// `Pool.reset` of the pool.
+    pub fn reset(self: &mut Self, m: u32) void { self.pool.reset(m) }
+
+    /// `Pool.push_u64` to the pool.
+    pub fn push_u64(self: &mut Self, n: u64) Abort!void { self.pool.push_u64(n) }
+
+    /// `Pool.text` of the pool.
+    pub fn text(self: &mut Self, s: []u8) Abort!Text { self.pool.text(s) }
+
+    /// The bytes of a text of the pool.
+    pub fn get_text(self: &Self, t: Text) []u8 { self.pool.get(t) }
+
+    /// True if texts `a` and `b` hold the same bytes.
+    pub fn text_eq(self: &Self, a: Text, b: Text) bool {
+        mem.eql(u8, self.pool.get(a), self.pool.get(b))
+    }
+
+    // -- source files ------------------------------------------------------
+
+    // port: diagnostics.SourceFile.__init__
+    /// A new source file `path` with `text` (texts of the pool); its id.
+    pub fn add_file(self: &mut Self, path: Text, text: Text) Abort!u32 {
+        let id = u32.try_from(self.files.len()) ?? return Err(Abort.Internal)
+        let ls_start = u32.try_from(self.line_starts.len()) ?? return Err(Abort.Internal)
+        self.add_line_start(0)?
+        var i: u32 = 0
+        while i < text.len {
+            let b = *(self.pool.bytes.get((text.start +% i) as usize) ?? return Err(Abort.Internal))
+            if b == 10 { self.add_line_start(i + 1)? }
+            i += 1
+        }
+        let n = u32.try_from(self.line_starts.len()) ?? return Err(Abort.Internal)
+        let f = SourceFile {
+            path: path,
+            value_path: path,
+            text: text,
+            volatile: false,
+            ls_start: ls_start,
+            ls_len: n -% ls_start,
+        }
+        match self.files.push(f) {
+            Ok(_) => Ok(id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// `add_file` of bytes not in the pool yet (an in-memory file).
+    pub fn add_file_bytes(self: &mut Self, path: []u8, text: []u8) Abort!u32 {
+        let p = self.pool.text(path)?
+        let t = self.pool.text(text)?
+        self.add_file(p, t)
+    }
+
+    fn add_line_start(self: &mut Self, at: u32) Abort!void {
+        match self.line_starts.push(at) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Source file `id` (None for an unknown id).
+    pub fn file(self: &Self, id: u32) ?&SourceFile { self.files.get(id as usize) }
+
+    /// The number of source files.
+    pub fn file_count(self: &Self) u32 { u32.try_from(self.files.len()) ?? 0 }
+
+    /// Sets the `value_path` of file `id` (resolve, D-179).
+    pub fn set_value_path(self: &mut Self, id: u32, p: Text) void {
+        match self.files.get_mut(id as usize) {
+            Some(f) => { f.value_path = p },
+            None => {},
+        }
+    }
+
+    /// The text of file `id`.
+    pub fn file_text(self: &Self, id: u32) []u8 {
+        match self.files.get(id as usize) {
+            Some(f) => self.pool.get(f.text),
+            None => "",
+        }
+    }
+
+    /// The path of file `id`.
+    pub fn file_path(self: &Self, id: u32) []u8 {
+        match self.files.get(id as usize) {
+            Some(f) => self.pool.get(f.path),
+            None => "",
+        }
+    }
+
+    /// The length in bytes of file `id`'s text.
+    pub fn file_len(self: &Self, id: u32) u32 {
+        match self.files.get(id as usize) {
+            Some(f) => f.text.len,
+            None => 0,
+        }
+    }
+
+    // The byte offset line `k` (0-based) of `f` starts at.
+    fn line_start_of(self: &Self, f: &SourceFile, k: u32) u32 {
+        *(self.line_starts.get((f.ls_start +% k) as usize) ?? return 0)
+    }
+
+    // port: diagnostics.SourceFile.line_col
+    /// The 1-based line and column (in code points) of byte `offset` of
+    /// file `id`.
+    pub fn line_col(self: &Self, id: u32, offset: u32) (u32, u32) {
+        let f = self.files.get(id as usize) ?? return (1, 1)
+        var lo: u32 = 0
+        var hi: u32 = if f.ls_len > 0 { f.ls_len - 1 } else { 0 }
+        while lo < hi {
+            let mid = lo +% (hi -% lo +% 1) / 2
+            if self.line_start_of(f, mid) <= offset { lo = mid } else { hi = mid -% 1 }
+        }
+        let ls = self.line_start_of(f, lo)
+        let text = self.pool.get(f.text)
+        (lo +% 1, code_points(text, ls, offset) +% 1)
+    }
+
+    // port: diagnostics.SourceFile.line_text
+    /// The text of 1-based line `line` of file `id`, without its newline,
+    /// as a text of the pool.
+    pub fn line_text(self: &Self, id: u32, line: u32) Text {
+        let f = self.files.get(id as usize) ?? return EMPTY
+        if line == 0 or line > f.ls_len { return EMPTY }
+        let start = self.line_start_of(f, line - 1)
+        let end = if line < f.ls_len { self.line_start_of(f, line) -% 1 } else { f.text.len }
+        self.pool.sub(f.text, start, end)
+    }
+
+    // port: diagnostics.Span.line
+    /// The 1-based line `s` starts on.
+    pub fn line(self: &Self, s: &Span) u32 {
+        let (l, _) = self.line_col(s.file, s.start)
+        l
+    }
+
+    // port: diagnostics.Span.col
+    /// The 1-based column `s` starts at.
+    pub fn col(self: &Self, s: &Span) u32 {
+        let (_, c) = self.line_col(s.file, s.start)
+        c
+    }
+
+    // port: diagnostics.Span.__repr__
+    /// `Span(PATH:LINE:COL)` (for debugging dumps) into `out`.
+    pub fn span_repr(self: &Self, s: &Span, out: &mut List(u8)) Abort!void {
+        add(out, "Span(")?
+        add(out, self.file_path(s.file))?
+        add(out, ":")?
+        add_u64(out, self.line(s) as u64)?
+        add(out, ":")?
+        add_u64(out, self.col(s) as u64)?
+        add(out, ")")
+    }
+
+    /// A new expansion link; its id (for `Span.expansion`).
+    pub fn add_link(self: &mut Self, link: ExpansionLink) Abort!u32 {
+        let id = u32.try_from(self.links.len()) ?? return Err(Abort.Internal)
+        match self.links.push(link) {
+            Ok(_) => Ok(id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Expansion link `id`.
+    pub fn link(self: &Self, id: u32) ?&ExpansionLink { self.links.get(id as usize) }
+
+    // port: diagnostics.ExpansionLink.__repr__
+    /// `<expansion of M>` into `out`.
+    pub fn link_repr(self: &Self, id: u32, out: &mut List(u8)) Abort!void {
+        add(out, "<expansion of ")?
+        match self.links.get(id as usize) {
+            Some(l) => add(out, self.pool.get(l.macro))?,
+            None => {},
+        }
+        add(out, ">")
+    }
+
+    // -- diagnostics -------------------------------------------------------
+
+    /// The number of live diagnostics (charmi0's `len(diags.items)`).
+    pub fn len(self: &Self) u32 { u32.try_from(self.items.len()) ?? 0 }
+
+    /// The id of live diagnostic `i` (report order).
+    pub fn item(self: &Self, i: u32) u32 { *(self.items.get(i as usize) ?? return NONE) }
+
+    /// Diagnostic `id` (an id of `item`).
+    pub fn get(self: &Self, id: u32) ?&Diagnostic { self.all.get(id as usize) }
+
+    fn get_mut(self: &mut Self, id: u32) ?&mut Diagnostic { self.all.get_mut(id as usize) }
+
+    fn count_in(self: &mut Self, id: u32) void {
+        match self.all.get(id as usize) {
+            Some(d) => match d.severity {
+                Severity.Error => { self.errors = self.errors +% 1 },
+                Severity.Warning => { self.warnings = self.warnings +% 1 },
+                Severity.Note => {},
+            },
+            None => {},
+        }
+    }
+
+    fn count_out(self: &mut Self, id: u32) void {
+        match self.all.get(id as usize) {
+            Some(d) => match d.severity {
+                Severity.Error => { self.errors = self.errors -% 1 },
+                Severity.Warning => { self.warnings = self.warnings -% 1 },
+                Severity.Note => {},
+            },
+            None => {},
+        }
+    }
+
+    /// Appends diagnostic `id` to the live ones (charmi0's
+    /// `diags.items.append`).
+    pub fn push_item(self: &mut Self, id: u32) Abort!void {
+        match self.items.push(id) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        self.count_in(id)
+        Ok({})
+    }
+
+    /// Removes live diagnostic `i` (charmi0's `del diags.items[i]`).
+    pub fn remove_at(self: &mut Self, i: u32) void {
+        match self.items.remove(i as usize) {
+            Some(id) => self.count_out(id),
+            None => {},
+        }
+    }
+
+    /// Keeps the first `n` live diagnostics (`del diags.items[n:]`).
+    pub fn truncate_items(self: &mut Self, n: u32) void {
+        while self.items.len() > (n as usize) {
+            match self.items.pop() {
+                Some(id) => self.count_out(id),
+                None => break,
+            }
+        }
+    }
+
+    /// Makes `ids` the live diagnostics (`diags.items = ...`).
+    pub fn replace_items(self: &mut Self, ids: []u32) Abort!void {
+        self.truncate_items(0)
+        for id in ids { self.push_item(id)? }
+        Ok({})
+    }
+
+    // A new diagnostic, not live yet; its id.
+    fn make(
+        self: &mut Self,
+        code: []u8,
+        sev: Severity,
+        message: Text,
+        sp: ?Span,
+        label: Text,
+        help: ?Text,
+    ) Abort!u32 {
+        let id = u32.try_from(self.all.len()) ?? return Err(Abort.Internal)
+        let d = Diagnostic {
+            code: code_of(code),
+            severity: sev,
+            message: message,
+            has_span: sp.is_some(),
+            span: sp ?? span(NONE, 0, 0),
+            label: label,
+            sec_first: NONE,
+            sec_last: NONE,
+            notes_first: NONE,
+            notes_last: NONE,
+            has_help: help.is_some(),
+            help: help ?? EMPTY,
+            precheck: false,
+            artefact: false,
+            stage: self.stage,
+        }
+        match self.all.push(d) {
+            Ok(_) => Ok(id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Adds secondary label `msg` at `sp` to diagnostic `id`.
+    pub fn add_secondary(self: &mut Self, id: u32, sp: Span, msg: Text) Abort!void {
+        let n = u32.try_from(self.labels.len()) ?? return Err(Abort.Internal)
+        match self.labels.push(LabelNode { label: Label { span: sp, message: msg }, next: NONE }) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        let last = match self.all.get(id as usize) {
+            Some(d) => d.sec_last,
+            None => return Err(Abort.Internal),
+        }
+        if last == NONE {
+            match self.all.get_mut(id as usize) {
+                Some(d) => {
+                    d.sec_first = n
+                    d.sec_last = n
+                },
+                None => {},
+            }
+        } else {
+            match self.labels.get_mut(last as usize) {
+                Some(l) => { l.next = n },
+                None => {},
+            }
+            match self.all.get_mut(id as usize) {
+                Some(d) => { d.sec_last = n },
+                None => {},
+            }
+        }
+        Ok({})
+    }
+
+    /// Adds note `t` to diagnostic `id` (charmi0's `d.notes.append`).
+    pub fn add_note(self: &mut Self, id: u32, t: Text) Abort!void {
+        let n = u32.try_from(self.notes.len()) ?? return Err(Abort.Internal)
+        match self.notes.push(NoteNode { text: t, next: NONE }) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        let last = match self.all.get(id as usize) {
+            Some(d) => d.notes_last,
+            None => return Err(Abort.Internal),
+        }
+        if last == NONE {
+            match self.all.get_mut(id as usize) {
+                Some(d) => {
+                    d.notes_first = n
+                    d.notes_last = n
+                },
+                None => {},
+            }
+        } else {
+            match self.notes.get_mut(last as usize) {
+                Some(l) => { l.next = n },
+                None => {},
+            }
+            match self.all.get_mut(id as usize) {
+                Some(d) => { d.notes_last = n },
+                None => {},
+            }
+        }
+        Ok({})
+    }
+
+    /// Sets the help line of diagnostic `id`.
+    pub fn set_help(self: &mut Self, id: u32, t: Text) void {
+        match self.all.get_mut(id as usize) {
+            Some(d) => {
+                d.has_help = true
+                d.help = t
+            },
+            None => {},
+        }
+    }
+
+    /// The notes of diagnostic `id`, in order, into `out` (cleared first).
+    pub fn notes_of(self: &Self, id: u32, out: &mut List(Text)) Abort!void {
+        out.clear()
+        var k = match self.all.get(id as usize) {
+            Some(d) => d.notes_first,
+            None => NONE,
+        }
+        while k != NONE {
+            let node = self.notes.get(k as usize) ?? break
+            match out.push(node.text) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            k = node.next
+        }
+        Ok({})
+    }
+
+    /// The secondary labels of diagnostic `id`, in order, into `out`.
+    pub fn labels_of(self: &Self, id: u32, out: &mut List(Label)) Abort!void {
+        out.clear()
+        var k = match self.all.get(id as usize) {
+            Some(d) => d.sec_first,
+            None => NONE,
+        }
+        while k != NONE {
+            let node = self.labels.get(k as usize) ?? break
+            match out.push(node.label) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            k = node.next
+        }
+        Ok({})
+    }
+
+    // Drops every note of `id` that starts with `prefix`.
+    fn drop_notes_with(self: &mut Self, id: u32, prefix: []u8) void {
+        var prev: u32 = NONE
+        var k = match self.all.get(id as usize) {
+            Some(d) => d.notes_first,
+            None => NONE,
+        }
+        while k != NONE {
+            let (t, next) = match self.notes.get(k as usize) {
+                Some(n) => (n.text, n.next),
+                None => break,
+            }
+            if mem.starts_with(u8, self.pool.get(t), prefix) {
+                if prev == NONE {
+                    match self.all.get_mut(id as usize) {
+                        Some(d) => { d.notes_first = next },
+                        None => {},
+                    }
+                } else {
+                    match self.notes.get_mut(prev as usize) {
+                        Some(n) => { n.next = next },
+                        None => {},
+                    }
+                }
+                if next == NONE {
+                    match self.all.get_mut(id as usize) {
+                        Some(d) => { d.notes_last = prev },
+                        None => {},
+                    }
+                }
+            } else {
+                prev = k
+            }
+            k = next
+        }
+    }
+
+    // A diagnostic about charmc itself instead of a ValueError of charmi0
+    // (an unregistered or misfiled code, D-622): I001, made without the
+    // check.
+    fn bad_code(self: &mut Self, code: []u8, warning: bool) Abort!u32 {
+        let m = self.mark()
+        if warning {
+            self.push("'")?
+            self.push(code)?
+            self.push("' is not a registered warning code; add it to WARNING_CODES")?
+        } else if is_warning_code(code) {
+            self.push(code)?
+            self.push(" is a warning code; report it with Diagnostics.warning")?
+        } else {
+            self.push("unregistered error code '")?
+            self.push(code)?
+            self.push("'; add it to ERROR_CODES")?
+        }
+        let msg = self.since(m)
+        let id = self.make("I001", Severity.Error, msg, None, EMPTY, None)?
+        self.push_item(id)?
+        Ok(id)
+    }
+
+    // port: diagnostics.Diagnostics.error
+    /// Reports error `code` with `message` at `sp` (primary label
+    /// `label`), then secondary labels, notes and help, then `close`.  An
+    /// unregistered code or a warning code reports I001 instead.
+    pub fn open_error(
+        self: &mut Self,
+        code: []u8,
+        message: Text,
+        sp: ?Span,
+        label: Text,
+    ) Abort!u32 {
+        if not is_registered(code) or is_warning_code(code) { return self.bad_code(code, false) }
+        let id = self.make(code, Severity.Error, message, sp, label, None)?
+        let pre = self.precheck_depth > 0
+        let art = pre and self.artefact_depth > 0
+        match self.all.get_mut(id as usize) {
+            Some(d) => {
+                d.precheck = pre
+                d.artefact = art
+            },
+            None => {},
+        }
+        self.push_item(id)?
+        Ok(id)
+    }
+
+    /// Finishes diagnostic `id` (`link_expansion`); for an error,
+    /// `TooManyErrors` once that makes MAX_ERRORS errors outside a
+    /// `limit_suspended` region.
+    pub fn close(self: &mut Self, id: u32) Abort!void {
+        link_expansion(self, id)?
+        let is_error = match self.all.get(id as usize) {
+            Some(d) => match d.severity {
+                Severity.Error => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if is_error and self.limit_suspended == 0 and self.errors >= MAX_ERRORS {
+            return Err(Abort.TooManyErrors)
+        }
+        Ok({})
+    }
+
+    /// `open_error` and `close`: an error without secondary labels, notes
+    /// or help.
+    pub fn error(self: &mut Self, code: []u8, message: Text, sp: ?Span, label: Text) Abort!u32 {
+        let id = self.open_error(code, message, sp, label)?
+        self.close(id)?
+        Ok(id)
+    }
+
+    /// An error with everything charmi0's `error` takes.
+    pub fn error_full(
+        self: &mut Self,
+        code: []u8,
+        message: Text,
+        sp: ?Span,
+        label: Text,
+        secondary: []Label,
+        notes: []Text,
+        help: ?Text,
+    ) Abort!u32 {
+        let id = self.open_error(code, message, sp, label)?
+        for l in secondary { self.add_secondary(id, l.span, l.message)? }
+        for n in notes { self.add_note(id, n)? }
+        match help {
+            Some(h) => self.set_help(id, h),
+            None => {},
+        }
+        self.close(id)?
+        Ok(id)
+    }
+
+    // port: diagnostics.Diagnostics.resume_limit
+    /// Ends one `limit_suspended` region; `TooManyErrors` if the errors
+    /// that stayed reached MAX_ERRORS.
+    pub fn resume_limit(self: &mut Self) Abort!void {
+        self.limit_suspended = self.limit_suspended -% 1
+        if self.limit_suspended == 0 and self.errors >= MAX_ERRORS {
+            return Err(Abort.TooManyErrors)
+        }
+        Ok({})
+    }
+
+    // port: diagnostics.Diagnostics.warning
+    /// Reports warning `code` (one of WARNING_CODES); add labels, notes and
+    /// help, then `close`.  It never fails a build (D-106).
+    pub fn open_warning(
+        self: &mut Self,
+        code: []u8,
+        message: Text,
+        sp: ?Span,
+        label: Text,
+    ) Abort!u32 {
+        if not is_warning_code(code) { return self.bad_code(code, true) }
+        let id = self.make(code, Severity.Warning, message, sp, label, None)?
+        let pre = self.precheck_depth > 0
+        match self.all.get_mut(id as usize) {
+            Some(d) => { d.precheck = pre },
+            None => {},
+        }
+        self.push_item(id)?
+        Ok(id)
+    }
+
+    /// `open_warning` and `close`.
+    pub fn warning(self: &mut Self, code: []u8, message: Text, sp: ?Span, label: Text) Abort!u32 {
+        let id = self.open_warning(code, message, sp, label)?
+        self.close(id)?
+        Ok(id)
+    }
+
+    // port: diagnostics.Diagnostics.note
+    /// An informational note without a code (`note: ...`).
+    pub fn note(self: &mut Self, message: Text, sp: ?Span, help: ?Text) Abort!u32 {
+        let id = self.make("", Severity.Note, message, sp, EMPTY, help)?
+        self.push_item(id)?
+        Ok(id)
+    }
+
+    // port: diagnostics.Diagnostics.error_count
+    /// The live errors.
+    pub fn error_count(self: &Self) u32 { self.errors }
+
+    // port: diagnostics.Diagnostics.warning_count
+    /// The live warnings.
+    pub fn warning_count(self: &Self) u32 { self.warnings }
+
+    // port: diagnostics.Diagnostics.has_errors
+    /// True once an error is live.
+    pub fn has_errors(self: &Self) bool { self.errors > 0 }
+
+    // port: diagnostics.Diagnostics.codes
+    /// The code and line (0 without a span) of live diagnostic `i`.
+    pub fn code_line(self: &Self, i: u32) ([4]u8, u32) {
+        let d = self.all.get(self.item(i) as usize) ?? return ([0u8] ** 4, 0)
+        if not d.has_span { return (d.code, 0) }
+        (d.code, self.line(&d.span))
+    }
+
+    // port: diagnostics.Diagnostics.sorted
+    /// The ids of the live diagnostics by (path, start), report order
+    /// otherwise (a stable sort; without a span first).  Into `out`.
+    pub fn sorted(self: &Self, out: &mut List(u32)) Abort!void {
+        out.clear()
+        for id in self.items.iter() {
+            match out.push(*id) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        }
+        // TEMP(8c): 8c's stable sort; an insertion sort (stable) until then.
+        var i: usize = 1
+        while i < out.len() {
+            var j = i
+            while j > 0 {
+                let a = *(out.get(j - 1) ?? break)
+                let b = *(out.get(j) ?? break)
+                if not self.sorts_before(b, a) { break }
+                let _ = out.swap(j - 1, j)
+                j -= 1
+            }
+            i += 1
+        }
+        Ok({})
+    }
+
+    // charmi0's sort key: ("", 0) without a span, else (path, start).
+    fn sorts_before(self: &Self, a: u32, b: u32) bool {
+        let da = self.all.get(a as usize) ?? return false
+        let db = self.all.get(b as usize) ?? return false
+        let pa = if da.has_span { self.file_path(da.span.file) } else { "" }
+        let pb = if db.has_span { self.file_path(db.span.file) } else { "" }
+        let sa: u32 = if da.has_span { da.span.start } else { 0 }
+        let sb: u32 = if db.has_span { db.span.start } else { 0 }
+        let c = compare_bytes(pa, pb)
+        if c != 0 { return c < 0 }
+        sa < sb
+    }
+
+    // port: diagnostics.Diagnostics.render
+    /// Renders every live diagnostic in `sorted` order (`short`: one line
+    /// each, else rustc's layout and the closing `error: aborting ...`
+    /// line) to `out`.
+    pub fn render(self: &Self, short: bool, out: &mut List(u8)) Abort!void {
+        var ordered = List(u32).init(self.alloc())
+        errdefer ordered.deinit()
+        self.sorted(&mut ordered)?
+        for id in ordered.iter() {
+            if short { render_short(self, *id, out)? } else { render_human(self, *id, out)? }
+        }
+        ordered.deinit()
+        if short or self.items.len() == 0 { return Ok({}) }
+        let n = self.errors
+        let w = self.warnings
+        if n > 0 {
+            add(out, "error: aborting due to ")?
+            add_u64(out, n as u64)?
+            add(out, if n != 1 { " previous errors" } else { " previous error" })?
+            if w > 0 {
+                add(out, "; ")?
+                warned(w, out)?
+            }
+            add(out, "\n")?
+        } else if w > 0 {
+            add(out, "warning: ")?
+            warned(w, out)?
+            add(out, "\n")?
+        }
+        Ok({})
+    }
+
+    // port: __main__.exit_status
+    /// 2 after an internal error (I001, or I002: not ported yet), 1 after
+    /// other errors, else 0.
+    pub fn exit_status(self: &Self) u8 {
+        for id in self.items.iter() {
+            match self.all.get(*id as usize) {
+                Some(d) => {
+                    if mem.eql(u8, &d.code, "I001") or mem.eql(u8, &d.code, "I002") { return 2 }
+                },
+                None => {},
+            }
+        }
+        if self.errors > 0 { return 1 }
+        0
+    }
+}
+
+fn warned(w: u32, out: &mut List(u8)) Abort!void {
+    add_u64(out, w as u64)?
+    add(out, if w != 1 { " warnings emitted" } else { " warning emitted" })
+}
+
+/// -1, 0 or 1 as `a` sorts before, with or after `b` (bytes; for UTF-8 the
+/// order of Python's str comparison).
+pub fn compare_bytes(a: []u8, b: []u8) i32 {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        let x = a[i]
+        let y = b[i]
+        if x != y { return if x < y { -1 } else { 1 } }
+        i += 1
+    }
+    if a.len == b.len { return 0 }
+    if a.len < b.len { -1 } else { 1 }
+}
+
+/// The code points of `text[from, to)` (the bytes that are not
+/// continuation bytes); 0 when `to <= from`.
+pub fn code_points(text: []u8, from: u32, to: u32) u32 {
+    var n: u32 = 0
+    var i = from as usize
+    let end = if (to as usize) > text.len { text.len } else { to as usize }
+    while i < end {
+        let b = *(text.get(i) ?? break)
+        if not utf8.is_continuation(b) { n = n +% 1 }
+        i += 1
+    }
+    n
+}
+
+/// The offset of the code point after the one at byte `at` of `text`.
+pub fn next_char(text: []u8, at: u32) u32 {
+    var i = (at as usize) + 1
+    while i < text.len and utf8.is_continuation(text[i]) { i += 1 }
+    u32.try_from(i) ?? at
+}
+
+/// The offset of the code point before byte `at` of `text` (`at` itself at 0).
+pub fn prev_char(text: []u8, at: u32) u32 {
+    if at == 0 { return 0 }
+    var i = (at as usize) - 1
+    while i > 0 and i < text.len and utf8.is_continuation(text[i]) { i -= 1 }
+    u32.try_from(i) ?? 0
+}
+
+// port: diagnostics.link_expansion
+/// A diagnostic at code a macro made (its primary span has an expansion
+/// link, D-184): a secondary label at the token's origin and the note
+/// naming the macro, once.
+pub fn link_expansion(ds: &mut Diagnostics, id: u32) Abort!void {
+    let (has, sp) = match ds.all.get(id as usize) {
+        Some(d) => (d.has_span, d.span),
+        None => return Ok({}),
+    }
+    if not has or sp.expansion == NONE { return Ok({}) }
+    let (macro, origin) = match ds.links.get(sp.expansion as usize) {
+        Some(l) => (l.macro, l.origin),
+        None => return Ok({}),
+    }
+    let m = ds.mark()
+    ds.push("in this expansion of `")?
+    ds.push_text(macro)?
+    ds.push("`")?
+    let note = ds.since(m)
+    var k = match ds.all.get(id as usize) {
+        Some(d) => d.notes_first,
+        None => NONE,
+    }
+    while k != NONE {
+        let node = ds.notes.get(k as usize) ?? break
+        if ds.text_eq(node.text, note) { return Ok({}) }
+        k = node.next
+    }
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(macro)?
+    ds.push("` made this code")?
+    let lab = ds.since(m2)
+    ds.add_secondary(id, origin, lab)?
+    ds.add_note(id, note)
+}
+
+// -- phase 4b (D-148, D-150): the instance notes and the pre-check's C003 --
+
+// from: diagnostics.MAX_INSTANCE_NOTES
+/// An error reported in nested instances names at most this many of them.
+pub const MAX_INSTANCE_NOTES: u32 = 8
+// from: diagnostics.INSTANCE_NOTE_PREFIX
+pub const INSTANCE_NOTE_PREFIX: []u8 = "in the instance `"
+// from: diagnostics.MORE_INSTANCES_PREFIX
+pub const MORE_INSTANCES_PREFIX: []u8 = "also reported for "
+// from: diagnostics.LINEARITY_CODES
+/// The codes the generic pre-check turns into C003 (spec 6.2).
+pub const LINEARITY_CODES: [12][]u8 = [
+    "L001",
+    "L002",
+    "L003",
+    "L004",
+    "L005",
+    "L006",
+    "L007",
+    "L008",
+    "L009",
+    "L010",
+    "L011",
+    "L012",
+]
+
+fn is_linearity_code(code: []u8) bool {
+    for c in &LINEARITY_CODES {
+        if mem.eql(u8, c, code) { return true }
+    }
+    false
+}
+
+// The used bytes of a code (`""` for a code-less note).
+fn code_text(c: &[4]u8) []u8 {
+    let s: []u8 = c
+    if c[0] == 0 { return "" }
+    s
+}
+
+// port: diagnostics.instance_note_count
+/// The instance notes of diagnostic `id`.
+pub fn instance_note_count(ds: &Diagnostics, id: u32) u32 {
+    var n: u32 = 0
+    var k = match ds.all.get(id as usize) {
+        Some(d) => d.notes_first,
+        None => NONE,
+    }
+    while k != NONE {
+        let node = ds.notes.get(k as usize) ?? break
+        let t = ds.pool.get(node.text)
+        if mem.starts_with(u8, t, INSTANCE_NOTE_PREFIX) or mem.starts_with(u8, t, "... in ") {
+            n = n +% 1
+        }
+        k = node.next
+    }
+    n
+}
+
+// port: diagnostics.instance_key
+/// The `instance_seen` entry of diagnostic `id` (what makes two errors of
+/// different instances the same error), with count 0.
+pub fn instance_key(ds: &Diagnostics, id: u32) Seen {
+    let d = ds.all.get(id as usize)
+        ?? return Seen {
+            has_span: false,
+            path: EMPTY,
+            start: 0,
+            end: 0,
+            code: [0u8] ** 4,
+            message: EMPTY,
+            diag: NONE,
+            count: 0,
+        }
+    let path = if d.has_span {
+        match ds.files.get(d.span.file as usize) {
+            Some(f) => f.path,
+            None => EMPTY,
+        }
+    } else {
+        EMPTY
+    }
+    Seen {
+        has_span: d.has_span,
+        path: path,
+        start: d.span.start,
+        end: d.span.end,
+        code: d.code,
+        message: d.message,
+        diag: id,
+        count: 0,
+    }
+}
+
+// The index in `ds.seen` of the entry with `key`'s key.
+fn find_seen(ds: &Diagnostics, key: &Seen) ?usize {
+    var i: usize = 0
+    for s in ds.seen.iter() {
+        if s.has_span == key.has_span and
+            mem.eql(u8, &s.code, &key.code) and
+            (not s.has_span or
+                (s.start == key.start and s.end == key.end and ds.text_eq(s.path, key.path))) and
+            ds.text_eq(s.message, key.message) {
+            return Some(i)
+        }
+        i = i +% 1
+    }
+    None
+}
+
+// `del diags.instance_seen[instance_key(d)]` when the entry is `d`'s.
+fn forget_seen(ds: &mut Diagnostics, id: u32) void {
+    let key = instance_key(ds, id)
+    match find_seen(ds, &key) {
+        Some(i) => {
+            let mine = match ds.seen.get(i) {
+                Some(s) => s.diag == id,
+                None => false,
+            }
+            if mine { let _ = ds.seen.swap_remove(i) }
+        },
+        None => {},
+    }
+}
+
+fn is_error(ds: &Diagnostics, id: u32) bool {
+    match ds.all.get(id as usize) {
+        Some(d) => match d.severity {
+            Severity.Error => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// port: diagnostics.note_instance_errors
+/// The errors reported since live diagnostic `first` were found in an
+/// instance (D-150): each gets `notes`, at most MAX_INSTANCE_NOTES in all,
+/// and one with the same code, span and message as an error of another
+/// instance is dropped, counted in a note of the first.
+pub fn note_instance_errors(ds: &mut Diagnostics, first: u32, notes: []Text) Abort!void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        if not is_error(ds, id) {
+            i += 1
+            continue
+        }
+        let is_c003 = match ds.all.get(id as usize) {
+            Some(d) => mem.eql(u8, &d.code, "C003"),
+            None => false,
+        }
+        if not is_c003 {
+            for note in notes {
+                let c = instance_note_count(ds, id)
+                if c < MAX_INSTANCE_NOTES {
+                    ds.add_note(id, note)?
+                } else if c == MAX_INSTANCE_NOTES {
+                    let t = ds.text("... in more instances")?
+                    ds.add_note(id, t)?
+                }
+            }
+        }
+        let key = instance_key(ds, id)
+        match find_seen(ds, &key) {
+            Some(k) => {
+                let (fid, cnt) = match ds.seen.get(k) {
+                    Some(s) => (s.diag, s.count),
+                    None => return Err(Abort.Internal),
+                }
+                if fid != id {
+                    let cnt2 = cnt +% 1
+                    match ds.seen.get_mut(k) {
+                        Some(s) => { s.count = cnt2 },
+                        None => {},
+                    }
+                    ds.drop_notes_with(fid, MORE_INSTANCES_PREFIX)
+                    let m = ds.mark()
+                    ds.push(MORE_INSTANCES_PREFIX)?
+                    ds.push_u64(cnt2 as u64)?
+                    ds.push(if cnt2 == 1 { " more instance" } else { " more instances" })?
+                    let t = ds.since(m)
+                    ds.add_note(fid, t)?
+                    ds.remove_at(i)
+                    continue
+                }
+            },
+            None => match ds.seen.push(key) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            },
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+// port: diagnostics.precheck_errors
+/// The diagnostics reported since live diagnostic `first` while
+/// pre-checking the generic `fn_name` (spec 6.2, D-148): each linearity
+/// error becomes one C003, every other pre-check error is dropped (kept
+/// and unmarked under `full`, unless an artefact).  True if anything was
+/// reported or dropped.
+pub fn precheck_errors(
+    ds: &mut Diagnostics,
+    first: u32,
+    fn_name: Text,
+    name_span: ?Span,
+    params: []Text,
+    full: bool,
+) Abort!bool {
+    var kept = List(u32).init(ds.alloc())
+    errdefer kept.deinit()
+    var labs = List(Label).init(ds.alloc())
+    errdefer labs.deinit()
+    var dropped = false
+    let m = ds.mark()
+    var k: usize = 0
+    for p in params {
+        if k > 0 { ds.push(", ")? }
+        ds.push("`")?
+        ds.push_text(p)?
+        ds.push("`")?
+        k = k +% 1
+    }
+    let names = ds.since(m)
+    let first_param = match params.get(0) {
+        Some(p) => *p,
+        None => ds.text("T")?,
+    }
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let d = *(ds.all.get(id as usize) ?? return Err(Abort.Internal))
+        let err = match d.severity {
+            Severity.Error => true,
+            _ => false,
+        }
+        if not err or not d.precheck {
+            push_u32(&mut kept, id)?
+        } else if is_linearity_code(&d.code) {
+            let code = code_text(&d.code)
+            let mm = ds.mark()
+            ds.push("`")?
+            ds.push_text(fn_name)?
+            ds.push("` fails the linear pre-check (")?
+            ds.push(code)?
+            ds.push("): ")?
+            let msg = ds.pool.get(d.message)
+            let first_b = *(msg.get(0) ?? &0u8)
+            let lower_first = first_b >= 65 and first_b <= 90
+            push_lowered(ds, d.message, lower_first)?
+            let message = ds.since(mm)
+            let c = ds.make(
+                "C003",
+                Severity.Error,
+                message,
+                if d.has_span { Some(d.span) } else { None },
+                d.label,
+                None,
+            )?
+            ds.labels_of(id, &mut labs)?
+            for lab in labs.iter() { ds.add_secondary(c, lab.span, lab.message)? }
+            match name_span {
+                Some(ns) => {
+                    let lm = ds.mark()
+                    ds.push("pre-checked with ")?
+                    ds.push_text(names)?
+                    ds.push(" linear")?
+                    let lt = ds.since(lm)
+                    ds.add_secondary(c, ns, lt)?
+                },
+                None => {},
+            }
+            let nm = ds.mark()
+            ds.push("a `pub` or constrained generic is checked once with ")?
+            ds.push_text(names)?
+            ds.push(
+                " treated as an unknown linear type, so that it works for every type argument (the rule broken is ",
+            )?
+            ds.push(code)?
+            ds.push(")")?
+            let nt = ds.since(nm)
+            ds.add_note(c, nt)?
+            let hm = ds.mark()
+            ds.push(
+                "consume the value on every path, or begin the body with `comptime assert_free(",
+            )?
+            ds.push_text(first_param)?
+            ds.push(")` if the function only works for free types (spec 6.2, decisions D-148)")?
+            let ht = ds.since(hm)
+            ds.set_help(c, ht)
+            match ds.all.get_mut(c as usize) {
+                Some(cd) => { cd.stage = d.stage },
+                None => {},
+            }
+            push_u32(&mut kept, c)?
+            dropped = true
+        } else if full and not d.artefact {
+            match ds.all.get_mut(id as usize) {
+                Some(dd) => { dd.precheck = false },
+                None => {},
+            }
+            push_u32(&mut kept, id)?
+            dropped = true
+        } else {
+            dropped = true
+        }
+        i += 1
+    }
+    labs.deinit()
+    i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let pre = match ds.all.get(id as usize) {
+            Some(d) => d.precheck,
+            None => false,
+        }
+        if is_error(ds, id) and pre { forget_seen(ds, id) }
+        i += 1
+    }
+    ds.truncate_items(first)
+    for id in kept.iter() { ds.push_item(*id)? }
+    kept.deinit()
+    Ok(dropped)
+}
+
+fn push_u32(l: &mut List(u32), x: u32) Abort!void {
+    match l.push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// Appends text `t`, its first byte lowered (ASCII) when `lower`.
+fn push_lowered(ds: &mut Diagnostics, t: Text, lower: bool) Abort!void {
+    if t.len == 0 { return Ok({}) }
+    if lower {
+        let b = *(ds.pool.get(t).get(0) ?? return Ok({}))
+        ds.pool.push_byte(b +% 32)?
+        return ds.push_text(Text { start: t.start +% 1, len: t.len -% 1 })
+    }
+    ds.push_text(t)
+}
+
+/// A key of `iteration_notes`'s `seen` set (one set per checked function).
+pub const IterKey = struct {
+    pub code: [4]u8,
+    pub has_span: bool,
+    pub path: Text,
+    pub start: u32,
+    pub end: u32,
+    pub message: Text,
+}
+
+// port: diagnostics.iteration_notes
+/// An error a CIR checker found in a block of unrolled `comptime for`
+/// iterations (D-156, D-161): false if the same (code, span, message) was
+/// already reported for this function (drop it), else true with its notes
+/// in `out` -- "in the `comptime for` iteration `f = x`", one per label.
+pub fn iteration_notes(
+    ds: &mut Diagnostics,
+    seen: &mut List(IterKey),
+    iterations: []Text,
+    code: []u8,
+    sp: ?Span,
+    message: Text,
+    out: &mut List(Text),
+) Abort!bool {
+    out.clear()
+    if iterations.len == 0 { return Ok(true) }
+    let key = match sp {
+        Some(s) => IterKey {
+            code: code_of(code),
+            has_span: true,
+            path: match ds.files.get(s.file as usize) {
+                Some(f) => f.path,
+                None => EMPTY,
+            },
+            start: s.start,
+            end: s.end,
+            message: message,
+        },
+        None => IterKey {
+            code: code_of(code),
+            has_span: false,
+            path: EMPTY,
+            start: 0,
+            end: 0,
+            message: message
+        },
+    }
+    for k in seen.iter() {
+        if mem.eql(u8, &k.code, &key.code) and
+            k.has_span == key.has_span and
+            k.start == key.start and
+            k.end == key.end and
+            ds.text_eq(k.path, key.path) and
+            ds.text_eq(k.message, key.message) {
+            return Ok(false)
+        }
+    }
+    match seen.push(key) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    for label in iterations {
+        let m = ds.mark()
+        ds.push("in the `comptime for` iteration `")?
+        ds.push_text(label)?
+        ds.push("`")?
+        let t = ds.since(m)
+        match out.push(t) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    Ok(true)
+}
+
+// port: diagnostics.drop_precheck_errors
+/// Drops the errors reported since live diagnostic `first` while the
+/// generic pre-check ran; the others stay (D-153, D-161).
+pub fn drop_precheck_errors(ds: &mut Diagnostics, first: u32) void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let pre = match ds.all.get(id as usize) {
+            Some(d) => d.precheck,
+            None => false,
+        }
+        if pre and is_error(ds, id) {
+            forget_seen(ds, id)
+            ds.remove_at(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+// port: diagnostics.drop_errors_since
+/// Drops every error reported since live diagnostic `first` (D-193).
+pub fn drop_errors_since(ds: &mut Diagnostics, first: u32) void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        if is_error(ds, id) {
+            forget_seen(ds, id)
+            ds.remove_at(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+// -- rendering ------------------------------------------------------------
+
+// port: diagnostics.severity_tag
+/// `error[L001]`, `warning[N013]`, or `note` for a code-less note.
+pub fn severity_tag(d: &Diagnostic, out: &mut List(u8)) Abort!void {
+    match d.severity {
+        Severity.Error => add(out, "error")?,
+        Severity.Warning => add(out, "warning")?,
+        Severity.Note => add(out, "note")?,
+    }
+    let c = code_text(&d.code)
+    if c.len == 0 { return Ok({}) }
+    add(out, "[")?
+    add(out, c)?
+    add(out, "]")
+}
+
+// port: diagnostics.render_short
+/// `PATH:LINE:COL: TAG: MESSAGE` (`<unknown>:0:0` without a span).
+pub fn render_short(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
+    let d = ds.get(id) ?? return Err(Abort.Internal)
+    if d.has_span {
+        add(out, ds.file_path(d.span.file))?
+        add(out, ":")?
+        let (l, c) = ds.line_col(d.span.file, d.span.start)
+        add_u64(out, l as u64)?
+        add(out, ":")?
+        add_u64(out, c as u64)?
+        add(out, ": ")?
+    } else {
+        add(out, "<unknown>:0:0: ")?
+    }
+    severity_tag(d, out)?
+    add(out, ": ")?
+    add(out, ds.get_text(d.message))?
+    add(out, "\n")
+}
+
+// from: diagnostics.TAB_WIDTH
+pub const TAB_WIDTH: u32 = 4
+
+// port: diagnostics.char_width
+/// Terminal columns of code point `c` in an excerpt: a tab TAB_WIDTH,
+/// combining marks 0, East Asian wide or fullwidth 2, else 1 (the table
+/// tests/charmc/gen_diag_tables.py evaluates charmi0's function into).
+pub fn char_width(c: u32) u32 {
+    let t: [](u32, u32, u8) = &unicode_width.WIDTHS
+    var lo: usize = 0
+    var hi: usize = t.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (a, b, w) = *(t.get(mid) ?? return 1)
+        if c < a {
+            hi = mid
+        } else if c > b {
+            lo = mid + 1
+        } else {
+            return w as u32
+        }
+    }
+    1
+}
+
+// port: diagnostics.display_width
+/// The display width of UTF-8 text `s` (an invalid byte counts 1).
+pub fn display_width(s: []u8) u32 {
+    var w: u32 = 0
+    var i: usize = 0
+    while i < s.len {
+        match utf8.decode(s, i) {
+            Some((c, n)) => {
+                w = w +% char_width(c)
+                i = i +% n
+            },
+            None => {
+                w = w +% 1
+                i += 1
+            },
+        }
+    }
+    w
+}
+
+// port: diagnostics.expand_tabs
+/// `s` with each tab as TAB_WIDTH spaces, into `out`.
+pub fn expand_tabs(s: []u8, out: &mut List(u8)) Abort!void {
+    for b in s {
+        if b == 9 {
+            add(out, "    ")?
+        } else {
+            let one: [1]u8 = [b]
+            add(out, &one)?
+        }
+    }
+    Ok({})
+}
+
+fn spaces(n: u32, out: &mut List(u8)) Abort!void {
+    var i: u32 = 0
+    while i < n {
+        add(out, " ")?
+        i += 1
+    }
+    Ok({})
+}
+
+fn digits(n: u32) u32 {
+    var d: u32 = 1
+    var x = n
+    while x >= 10 {
+        x = x / 10
+        d = d +% 1
+    }
+    d
+}
+
+// port: diagnostics._excerpt
+// The `|` lines of the excerpt of `sp`: the line, then `mark` under the
+// span (in display columns, so the carets line up under tabs and wide
+// characters) and `label`.  The span's last character starts at the code
+// point before `end` (never `end - 1` bytes; D-621).
+fn excerpt(
+    ds: &Diagnostics,
+    sp: &Span,
+    label: Text,
+    mark: []u8,
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    let ftext = ds.file_text(sp.file)
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    let last = if sp.end > sp.start { prev_char(ftext, sp.end) } else { sp.start }
+    let last2 = if last < sp.start { sp.start } else { last }
+    let (end_line, _) = ds.line_col(sp.file, last2)
+    let lt = ds.line_text(sp.file, line)
+    let text = ds.get_text(lt)
+    // Byte offsets within the line, clamped to it (Python's slices clamp).
+    let ls = lt.start -%
+        (match ds.file(sp.file) {
+            Some(f) => f.text.start,
+            None => 0,
+        })
+    let a = clamp(sp.start, ls, lt.len)
+    let before = display_width(text.slice(0, a as usize) ?? "")
+    let width = if end_line == line {
+        let b0 = clamp(next_char(ftext, last2), ls, lt.len)
+        let b = if b0 < a { a } else { b0 }
+        display_width(text.slice(a as usize, b as usize) ?? "")
+    } else {
+        display_width(text.slice(a as usize, text.len) ?? "")
+    }
+    spaces(gutter, out)?
+    add(out, " |\n")?
+    let ln = digits(line)
+    if ln < gutter { spaces(gutter - ln, out)? }
+    add_u64(out, line as u64)?
+    add(out, " | ")?
+    expand_tabs(text, out)?
+    add(out, "\n")?
+    spaces(gutter, out)?
+    add(out, " | ")?
+    spaces(before, out)?
+    var k: u32 = 0
+    let marks = if width < 1 { 1u32 } else { width }
+    while k < marks {
+        add(out, mark)?
+        k += 1
+    }
+    if label.len > 0 {
+        add(out, " ")?
+        add(out, ds.get_text(label))?
+    }
+    add(out, "\n")
+}
+
+// File offset `off` as an offset into the line starting at `ls` of length
+// `len`, clamped to [0, len].
+fn clamp(off: u32, ls: u32, len: u32) u32 {
+    if off < ls { return 0 }
+    if off - ls > len { return len }
+    off - ls
+}
+
+// port: diagnostics.render_human
+/// rustc's layout of diagnostic `id`: the tag and message, the `-->` line
+/// and excerpt of the span, a `:::` line and excerpt per label, the notes,
+/// the help and a blank line.
+pub fn render_human(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
+    let d = ds.get(id) ?? return Err(Abort.Internal)
+    severity_tag(d, out)?
+    add(out, ": ")?
+    add(out, ds.get_text(d.message))?
+    add(out, "\n")?
+    var labs = List(Label).init(ds.alloc())
+    errdefer labs.deinit()
+    ds.labels_of(id, &mut labs)?
+    var gutter: u32 = 1
+    if d.has_span {
+        let g = digits(ds.line(&d.span))
+        if g > gutter { gutter = g }
+    }
+    for lab in labs.iter() {
+        let g = digits(ds.line(&lab.span))
+        if g > gutter { gutter = g }
+    }
+    if d.has_span {
+        spaces(gutter, out)?
+        add(out, "--> ")?
+        add(out, ds.file_path(d.span.file))?
+        add(out, ":")?
+        let (l, c) = ds.line_col(d.span.file, d.span.start)
+        add_u64(out, l as u64)?
+        add(out, ":")?
+        add_u64(out, c as u64)?
+        add(out, "\n")?
+        excerpt(ds, &d.span, d.label, "^", gutter, out)?
+    }
+    for lab in labs.iter() {
+        spaces(gutter, out)?
+        add(out, "::: ")?
+        add(out, ds.file_path(lab.span.file))?
+        add(out, ":")?
+        let (l, c) = ds.line_col(lab.span.file, lab.span.start)
+        add_u64(out, l as u64)?
+        add(out, ":")?
+        add_u64(out, c as u64)?
+        add(out, "\n")?
+        excerpt(ds, &lab.span, lab.message, "-", gutter, out)?
+    }
+    labs.deinit()
+    var k = d.notes_first
+    while k != NONE {
+        let node = ds.notes.get(k as usize) ?? break
+        spaces(gutter, out)?
+        add(out, " = note: ")?
+        add(out, ds.get_text(node.text))?
+        add(out, "\n")?
+        k = node.next
+    }
+    if d.has_help and d.help.len > 0 {
+        spaces(gutter, out)?
+        add(out, " = help: ")?
+        add(out, ds.get_text(d.help))?
+        add(out, "\n")?
+    }
+    add(out, "\n")
+}
+
+/// Appends `s` to `out`; `Internal` when out of memory.
+pub fn add(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// Appends the decimal digits of `n` to `out`.
+pub fn add_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    add(out, d)
+}

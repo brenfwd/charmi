@@ -1,0 +1,574 @@
+// inputs: the file-system questions a compile asks (charmi0's inputs.py,
+// phase 8d).  charmi0 records them for its build cache; charmc has no build
+// cache (its flags are accepted and ignored, phase 8 plan), so only the
+// plain questions are ported (D-625): `read_text` (shared by the driver's
+// D001, resolve's D001 and project's D004), `isfile`, `isdir`, `exists`,
+// `islink`, `readlink`, `realpath`, `listdir`, `exact_case`.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import driver
+import std.collections.List
+import std.fs
+import std.fs.Dir
+import std.fs.File
+import std.heap
+import std.io.IoError
+import std.mem
+import std.testing
+import sys
+
+// port: inputs.Log
+// port: inputs.Log.__init__
+// port: inputs.Log.note
+// port: inputs.Log.items
+// port: inputs.Log.usable
+// port: inputs.start
+// port: inputs.resume
+// port: inputs.stop
+// port: inputs.taint
+// port: inputs.note
+// port: inputs.names_digest
+// port: inputs.file_answer
+// port: inputs.embed_answer
+// port: inputs.tree_answer
+// port: inputs.symbols_digest
+// port: inputs.csyms_answer
+// port: inputs.answer_now
+// port: inputs.replay
+// (The recording and replay of the build cache: charmc has no build cache,
+// D-625.  Every question below is the plain call charmi0 makes outside a
+// recording.)
+
+// port: inputs.bool_answer
+/// `"1"` or `"0"` (the answers charmi0 records).
+pub fn bool_answer(b: bool) []u8 { if b { "1" } else { "0" } }
+
+// port: inputs.isfile
+/// `os.path.isfile`: a regular file after symbolic links.
+pub fn isfile(env: &Env, path: []u8) bool { driver.is_file(env, path) }
+
+// port: inputs.isdir
+/// `os.path.isdir`.
+pub fn isdir(env: &Env, path: []u8) bool { driver.is_dir(env, path) }
+
+// port: inputs.exists
+/// `os.path.exists`: `stat` succeeds.
+pub fn exists(env: &Env, path: []u8) bool { env.fs().stat(path).is_ok() }
+
+// port: inputs.islink
+/// `os.path.islink`: a symbolic link (one `readlink` can read).
+pub fn islink(path: []u8) bool {
+    var out = List(u8).init(heap.page())
+    let ok = sys.readlink_into(path, &mut out)
+    out.deinit()
+    ok
+}
+
+// port: inputs.readlink
+/// `os.readlink(path)` appended to `out`; false where charmi0 raises.
+pub fn readlink(path: []u8, out: &mut List(u8)) bool { sys.readlink_into(path, out) }
+
+// port: inputs.listdir
+/// The names of directory `path` (`os.listdir`, in directory order) as
+/// texts of the pool appended to `out`; false where charmi0 raises.
+pub fn listdir(env: &Env, ds: &mut Diagnostics, path: []u8, out: &mut List(Text)) Abort!bool {
+    var d = match Dir.open(env.fs(), path) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    }
+    loop {
+        let name = match d.next() {
+            Ok(Some(e)) => e.name(),
+            Ok(None) => break,
+            Err(_) => {
+                let _ = d.close()
+                return Ok(false)
+            },
+        }
+        let t = match ds.text(name) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = d.close()
+                return Err(e)
+            },
+        }
+        match out.push(t) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = d.close()
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    let _ = d.close()
+    Ok(true)
+}
+
+// port: inputs.exact_case
+/// Whether `base/parts[0]/.../parts[-1]` names its entries with exactly
+/// this case: each part is an entry of its parent's `listdir` (D-514).
+pub fn exact_case(env: &Env, ds: &mut Diagnostics, base: []u8, parts: []Text) Abort!bool {
+    var d = List(u8).init(ds.alloc())
+    errdefer d.deinit()
+    var names = List(Text).init(ds.alloc())
+    errdefer names.deinit()
+    if d.extend_from_slice(base).is_err() { return Err(Abort.Internal) }
+    var ok = true
+    for part in parts {
+        names.clear()
+        let m = ds.mark()
+        if not listdir(env, ds, d.as_slice(), &mut names)? {
+            ok = false
+            break
+        }
+        var found = false
+        for n in names.iter() {
+            if ds.text_eq(*n, part) {
+                found = true
+                break
+            }
+        }
+        ds.reset(m)
+        if not found {
+            ok = false
+            break
+        }
+        if not path_join(&mut d, ds.get_text(part)) { return Err(Abort.Internal) }
+    }
+    names.deinit()
+    d.deinit()
+    Ok(ok)
+}
+
+/// `os.path.join(a, b)` in place: `b` if absolute, else `a` and `b` with
+/// one `/` between unless `a` is empty or ends in `/`.
+pub fn path_join(a: &mut List(u8), b: []u8) bool {
+    if mem.starts_with(u8, b, "/") {
+        a.clear()
+    } else if a.len() > 0 and not mem.ends_with(u8, a.as_slice(), "/") {
+        if a.extend_from_slice("/").is_err() { return false }
+    }
+    not a.extend_from_slice(b).is_err()
+}
+
+// port: inputs.errno_name
+/// `ENOENT`, `ENOTDIR`, `EACCES` or `E<n>` for errno `code`.
+pub fn errno_name(code: i32, out: &mut List(u8)) Abort!void {
+    if code == 2 { return diagnostics.add(out, "ENOENT") }
+    if code == 20 { return diagnostics.add(out, "ENOTDIR") }
+    if code == 13 { return diagnostics.add(out, "EACCES") }
+    diagnostics.add(out, "E")?
+    if code < 0 { diagnostics.add(out, "-")? }
+    diagnostics.add_u64(out, u64.try_from(if code < 0 { 0 -% code } else { code }) ?? 0)
+}
+
+// The text of `strerror(code)` for the errnos a source file read can give
+// (glibc's, which Python prints); "" for another (a divergence,
+// tests/charmc/divergences.txt).
+fn strerror(code: i32) []u8 {
+    if code == 1 { return "Operation not permitted" }
+    if code == 2 { return "No such file or directory" }
+    if code == 5 { return "Input/output error" }
+    if code == 6 { return "No such device or address" }
+    if code == 13 { return "Permission denied" }
+    if code == 20 { return "Not a directory" }
+    if code == 21 { return "Is a directory" }
+    if code == 23 { return "Too many open files in system" }
+    if code == 24 { return "Too many open files" }
+    if code == 36 { return "File name too long" }
+    if code == 40 { return "Too many levels of symbolic links" }
+    ""
+}
+
+/// What `read_text` gives: the text (a text of the pool), or the text of
+/// the exception charmi0 raises (`[Errno 2] No such file or directory:
+/// 'x.charmi'`, `'utf-8' codec can't decode byte 0xff in position 3:
+/// invalid start byte`).
+pub const ReadResult = enum { Text(Text), Error(Text) }
+
+// port: inputs.read_text
+/// The text of the UTF-8 file `path` as Python's text mode reads it:
+/// universal newlines (`\r\n` and a lone `\r` become `\n`; offsets refer to
+/// the translated text), a BOM kept.  Its errors are Python's OSError and
+/// UnicodeDecodeError texts.  The callers: driver.read_source (D001
+/// `cannot read input file`), resolve's module load (D001 `cannot read
+/// module file`, label "imported here", 8g) and project.read_manifest
+/// (D004, 8f).
+pub fn read_text(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!ReadResult {
+    var data = List(u8).init(ds.alloc())
+    errdefer data.deinit()
+    let errno = read_bytes(env, path, &mut data)?
+    if errno != 0 {
+        data.deinit()
+        let m = ds.mark()
+        ds.push("[Errno ")?
+        ds.push_u64(u64.try_from(errno) ?? 0)?
+        ds.push("] ")?
+        let what = strerror(errno)
+        if what.len == 0 {
+            ds.push("Unknown error ")?
+            ds.push_u64(u64.try_from(errno) ?? 0)?
+        } else {
+            ds.push(what)?
+        }
+        ds.push(": ")?
+        push_py_repr(ds, path)?
+        return Ok(ReadResult.Error(ds.since(m)))
+    }
+    match decode_error(ds, data.as_slice())? {
+        Some(t) => {
+            data.deinit()
+            return Ok(ReadResult.Error(t))
+        },
+        None => {},
+    }
+    // Universal newlines.
+    let m = ds.mark()
+    let bytes = data.as_slice()
+    var i: usize = 0
+    var run: usize = 0
+    while i < bytes.len {
+        if bytes[i] == 13 {
+            ds.push(bytes.slice(run, i) ?? "")?
+            ds.push("\n")?
+            if *(bytes.get(i +% 1) ?? &0u8) == 10 { i += 1 }
+            run = i +% 1
+        }
+        i += 1
+    }
+    ds.push(bytes.slice(run, bytes.len) ?? "")?
+    data.deinit()
+    Ok(ReadResult.Text(ds.since(m)))
+}
+
+// Reads the bytes of `path` into `out`: 0, or the errno of the failure.
+fn read_bytes(env: &Env, path: []u8, out: &mut List(u8)) Abort!i32 {
+    var f = match File.open(env.fs(), path) {
+        Ok(f) => f,
+        Err(e) => return Ok(errno_of(e)),
+    }
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        match f.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 { break }
+                let part: []u8 = &buf
+                let got = part.slice(0, n) ?? break
+                if out.len() +% n > 4294967295 or out.extend_from_slice(got).is_err() {
+                    let _ = f.close()
+                    return Err(Abort.Internal)
+                }
+            },
+            Err(IoError.Interrupted) => {},
+            Err(e) => {
+                let _ = f.close()
+                return Ok(errno_of(e))
+            },
+        }
+    }
+    let _ = f.close()
+    Ok(0)
+}
+
+fn errno_of(e: IoError) i32 {
+    match e {
+        IoError.Os(n) => n,
+        _ => 5,
+    }
+}
+
+// The UnicodeDecodeError text of the first invalid UTF-8 sequence of `b`
+// (CPython's decoder: its offsets are absolute byte positions), or None.
+fn decode_error(ds: &mut Diagnostics, b: []u8) Abort!?Text {
+    var p: usize = 0
+    while p < b.len {
+        let c = b[p]
+        if c < 0x80 {
+            p += 1
+            continue
+        }
+        var n: usize = 0
+        if c >= 0xC2 and c <= 0xDF {
+            n = 2
+        } else if c >= 0xE0 and c <= 0xEF {
+            n = 3
+        } else if c >= 0xF0 and c <= 0xF4 {
+            n = 4
+        } else {
+            return Ok(Some(utf8_error(ds, c, p, p, "invalid start byte")?))
+        }
+        var k: usize = 1
+        while k < n {
+            let q = p +% k
+            if q >= b.len {
+                return Ok(Some(utf8_error(ds, c, p, b.len -% 1, "unexpected end of data")?))
+            }
+            let x = b[q]
+            var lo: u8 = 0x80
+            var hi: u8 = 0xBF
+            if k == 1 {
+                if c == 0xE0 { lo = 0xA0 }
+                if c == 0xED { hi = 0x9F }
+                if c == 0xF0 { lo = 0x90 }
+                if c == 0xF4 { hi = 0x8F }
+            }
+            if x < lo or x > hi {
+                return Ok(Some(utf8_error(ds, c, p, q -% 1, "invalid continuation byte")?))
+            }
+            k += 1
+        }
+        p = p +% n
+    }
+    Ok(None)
+}
+
+fn utf8_error(ds: &mut Diagnostics, c: u8, a: usize, b: usize, why: []u8) Abort!Text {
+    let m = ds.mark()
+    let hex: []u8 = "0123456789abcdef"
+    if a == b {
+        ds.push("'utf-8' codec can't decode byte 0x")?
+        ds.push(hex.slice((c >> 4) as usize, ((c >> 4) as usize) +% 1) ?? "0")?
+        ds.push(hex.slice((c & 15) as usize, ((c & 15) as usize) +% 1) ?? "0")?
+        ds.push(" in position ")?
+        ds.push_u64(a as u64)?
+    } else {
+        ds.push("'utf-8' codec can't decode bytes in position ")?
+        ds.push_u64(a as u64)?
+        ds.push("-")?
+        ds.push_u64(b as u64)?
+    }
+    ds.push(": ")?
+    ds.push(why)?
+    Ok(ds.since(m))
+}
+
+// TEMP(8c): 8c's Python str repr.  Python's `repr` of a str for the paths
+// a command line gives: single quotes unless the text has `'` and no `"`;
+// `\\`, the quote, `\n`, `\r`, `\t` and other ASCII control bytes escaped;
+// other bytes as they are.
+/// Python's `repr(s)` appended to the pool.
+pub fn push_py_repr(ds: &mut Diagnostics, s: []u8) Abort!void {
+    let has_single = mem.index_of(u8, s, 39).is_some()
+    let has_double = mem.index_of(u8, s, 34).is_some()
+    let q: u8 = if has_single and not has_double { 34 } else { 39 }
+    let qs: []u8 = if q == 34 { "\"" } else { "'" }
+    ds.push(qs)?
+    for c in s {
+        if c == 92 {
+            ds.push("\\\\")?
+        } else if c == q {
+            ds.push(if q == 34 { "\\\"" } else { "\\'" })?
+        } else if c == 10 {
+            ds.push("\\n")?
+        } else if c == 13 {
+            ds.push("\\r")?
+        } else if c == 9 {
+            ds.push("\\t")?
+        } else if c < 32 or c == 127 {
+            let hex: []u8 = "0123456789abcdef"
+            ds.push("\\x")?
+            ds.push(hex.slice((c >> 4) as usize, ((c >> 4) as usize) +% 1) ?? "0")?
+            ds.push(hex.slice((c & 15) as usize, ((c & 15) as usize) +% 1) ?? "0")?
+        } else {
+            ds.push_byte(c)?
+        }
+    }
+    ds.push(qs)
+}
+
+// -- realpath ------------------------------------------------------------------
+
+// A step of `realpath`'s work stack: a path component (bytes of `store`),
+// or the end of the components of symbolic link `link` (its resolution is
+// then the current path).
+const Step = struct {
+    end_of_link: bool,
+    start: u32,
+    len: u32,
+    link: u32,
+}
+
+// A symbolic link met by `realpath`: its path (bytes of `store`), and its
+// resolution once known.
+const SeenLink = struct {
+    start: u32,
+    len: u32,
+    done: bool,
+    rstart: u32,
+    rlen: u32,
+}
+
+// port: inputs.realpath
+/// `os.path.realpath(path)` (non-strict: a missing component is kept as
+/// written; posixpath's `_joinrealpath` with an explicit work stack instead
+/// of its recursion) into `out`; false if the working directory is unknown.
+pub fn realpath(path: []u8, out: &mut List(u8)) bool {
+    var store = List(u8).init(heap.page())
+    var steps = List(Step).init(heap.page())
+    var seen = List(SeenLink).init(heap.page())
+    var cur = List(u8).init(heap.page())
+    let ok = realpath_in(path, out, &mut store, &mut steps, &mut seen, &mut cur)
+    store.deinit()
+    steps.deinit()
+    seen.deinit()
+    cur.deinit()
+    ok
+}
+
+// Pushes the components of `rest` (bytes `[a, b)` of `store`) onto `steps`
+// so that the first is on top.
+fn push_components(store: &List(u8), a: usize, b: usize, steps: &mut List(Step)) bool {
+    var j = b
+    while j > a {
+        var i = j
+        while i > a and *(store.get(i -% 1) ?? return false) != 47 { i -= 1 }
+        if i < j {
+            let s = Step {
+                end_of_link: false,
+                start: u32.try_from(i) ?? 0,
+                len: u32.try_from(j -% i) ?? 0,
+                link: 0
+            }
+            if steps.push(s).is_err() { return false }
+        }
+        if i == a { break }
+        j = i -% 1
+    }
+    true
+}
+
+fn realpath_in(
+    path: []u8,
+    out: &mut List(u8),
+    store: &mut List(u8),
+    steps: &mut List(Step),
+    seen: &mut List(SeenLink),
+    cur: &mut List(u8),
+) bool {
+    if store.extend_from_slice(path).is_err() { return false }
+    if mem.starts_with(u8, path, "/") and cur.extend_from_slice("/").is_err() { return false }
+    if not push_components(store, 0, path.len, steps) { return false }
+    var cand = List(u8).init(heap.page())
+    var target = List(u8).init(heap.page())
+    let ok = realpath_steps(store, steps, seen, cur, &mut cand, &mut target)
+    cand.deinit()
+    target.deinit()
+    if not ok { return false }
+    driver.abspath(cur.as_slice(), out)
+}
+
+fn realpath_steps(
+    store: &mut List(u8),
+    steps: &mut List(Step),
+    seen: &mut List(SeenLink),
+    cur: &mut List(u8),
+    cand: &mut List(u8),
+    target: &mut List(u8),
+) bool {
+    loop {
+        let st = steps.pop() ?? break
+        if st.end_of_link {
+            let rstart = u32.try_from(store.len()) ?? return false
+            if store.extend_from_slice(cur.as_slice()).is_err() { return false }
+            match seen.get_mut(st.link as usize) {
+                Some(s) => {
+                    s.done = true
+                    s.rstart = rstart
+                    s.rlen = u32.try_from(cur.len()) ?? 0
+                },
+                None => {},
+            }
+            continue
+        }
+        let name = store.as_slice().slice(st.start as usize, (st.start +% st.len) as usize)
+            ?? return false
+        if name.len == 0 or mem.eql(u8, name, ".") { continue }
+        if mem.eql(u8, name, "..") {
+            if cur.len() > 0 {
+                // posixpath.split: the head (trailing slashes stripped
+                // unless all slashes) and the tail.
+                let s = cur.as_slice()
+                var i = s.len
+                while i > 0 and *(s.get(i -% 1) ?? &0u8) != 47 { i -= 1 }
+                let tail_is_pardir = mem.eql(u8, s.slice(i, s.len) ?? "", "..")
+                var h = i
+                while h > 0 and *(s.get(h -% 1) ?? &0u8) == 47 { h -= 1 }
+                if h == 0 { h = i }
+                cur.truncate(h)
+                if tail_is_pardir {
+                    if not path_join(cur, "..") or not path_join(cur, "..") { return false }
+                }
+            } else {
+                if cur.extend_from_slice("..").is_err() { return false }
+            }
+            continue
+        }
+        cand.clear()
+        if cand.extend_from_slice(cur.as_slice()).is_err() or not path_join(cand, name) {
+            return false
+        }
+        target.clear()
+        if not sys.readlink_into(cand.as_slice(), target) {
+            cur.clear()
+            if cur.extend_from_slice(cand.as_slice()).is_err() { return false }
+            continue
+        }
+        // A symbolic link: seen before?
+        var found: u32 = diagnostics.NONE
+        var k: u32 = 0
+        for s in seen.iter() {
+            let sp = store.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+            if mem.eql(u8, sp, cand.as_slice()) {
+                found = k
+                break
+            }
+            k = k +% 1
+        }
+        if found != diagnostics.NONE {
+            let s = *(seen.get(found as usize) ?? return false)
+            if s.done {
+                let r = store.as_slice().slice(s.rstart as usize, (s.rstart +% s.rlen) as usize)
+                    ?? return false
+                cur.clear()
+                if cur.extend_from_slice(r).is_err() { return false }
+                continue
+            }
+            // A loop: the link's path and every component left, as written.
+            cur.clear()
+            if cur.extend_from_slice(cand.as_slice()).is_err() { return false }
+            loop {
+                let rs = steps.pop() ?? break
+                if rs.end_of_link { continue }
+                let nm = store.as_slice().slice(rs.start as usize, (rs.start +% rs.len) as usize)
+                    ?? ""
+                if not path_join(cur, nm) { return false }
+            }
+            return true
+        }
+        let cs = u32.try_from(store.len()) ?? return false
+        if store.extend_from_slice(cand.as_slice()).is_err() { return false }
+        let link_id = u32.try_from(seen.len()) ?? return false
+        let sl = SeenLink {
+            start: cs,
+            len: u32.try_from(cand.len()) ?? 0,
+            done: false,
+            rstart: 0,
+            rlen: 0
+        }
+        if seen.push(sl).is_err() { return false }
+        if steps.push(Step { end_of_link: true, start: 0, len: 0, link: link_id }).is_err() {
+            return false
+        }
+        let ts = store.len()
+        if store.extend_from_slice(target.as_slice()).is_err() { return false }
+        if mem.starts_with(u8, target.as_slice(), "/") {
+            cur.clear()
+            if cur.extend_from_slice("/").is_err() { return false }
+        }
+        if not push_components(store, ts, store.len(), steps) { return false }
+    }
+    true
+}
