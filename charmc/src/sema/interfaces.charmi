@@ -4,6 +4,8 @@
 // `satisfies` answers a run of `State.mismatches` in member-table order
 // (D-193), memoized per (interface, type, module) in insertion order.
 
+import ast
+import ct.value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Label
@@ -13,6 +15,11 @@ import driver
 import ids.ModId
 import ids.TypeId
 import sema.member_sigs
+import sema.core
+import sema.iface_build
+import sema.templates
+import sema.signatures
+import sema.consts
 import sema.satisfies_attr
 import sema.state
 import sema.state.Checker
@@ -457,43 +464,280 @@ pub fn member_mismatch(ck: &mut Checker, t: TypeId, it: TypeId, m: u32) Abort!?M
             return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
         },
     }
+    let r = match member_kind(&ck.ts, m) {
+        MemberKind.Const => const_mismatch(ck, t, it, m, asym, at, name_t, &want),
+        MemberKind.Fn => fn_mismatch(ck, t, it, m, asym, at, name_t, &want),
+    }
     want.deinit()
-    match member_kind(&ck.ts, m) {
-        MemberKind.Const => {
-            if not stub8s.sym_is_const(ck, asym) {
-                let mk = ck.ds().mark()
-                ck.ds().push("`")?
-                push_type(ck, t)?
-                ck.ds().push(".")?
-                push_ttext(ck, name_t)?
-                ck.ds().push("` is a function, `")?
-                push_type(ck, it)?
-                ck.ds().push("` requires `")?
-                push_mtext(ck, m)?
-                ck.ds().push("`")?
-                return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
-            }
-            stub.not_ported(ck, "sema.Checker.eval_const")?
-            Ok(None)
+    r
+}
+
+/// `` `T.name` `` into the diagnostics' pool.
+fn push_tname(ck: &mut Checker, t: TypeId, name_t: Text) Abort!void {
+    ck.ds().push("`")?
+    push_type(ck, t)?
+    ck.ds().push(".")?
+    push_ttext(ck, name_t)?
+    ck.ds().push("`")
+}
+
+// The constant half of `member_mismatch`.
+fn const_mismatch(
+    ck: &mut Checker,
+    t: TypeId,
+    it: TypeId,
+    m: u32,
+    asym: u32,
+    at: ?Span,
+    name_t: Text,
+    want: &stub8s.MemberSig,
+) Abort!?Mismatch {
+    if not stub8s.sym_is_const(ck, asym) {
+        let mk = ck.ds().mark()
+        push_tname(ck, t, name_t)?
+        ck.ds().push(" is a function, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        push_mtext(ck, m)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    let cv = consts.eval_const(ck, asym, at ?? state.NO_SPAN)?
+    if cv.kind == state.CV_ERROR { return Ok(None) }  // reported where it is declared
+    let have = if cv.kind == state.CV_TYPE { types.TYPE } else { cv.ty }
+    if have == want.ty { return Ok(None) }
+    let iv: ?i64 = match cv.value {
+        state.CtVal.V(ct.value.Value.Int(n)) => n.to_i64(),
+        _ => None,
+    }
+    let is_int = cv.kind == state.CV_INT and have == types.COMPTIME_INT
+    match iv {
+        Some(n) => {
+            let bd = types.Bound { neg: n < 0, mag: mag_of(n) }
+            if is_int and iface_build.const_coerces(ck, true, bd, want.ty) { return Ok(None) }
         },
-        MemberKind.Fn => {
-            if not stub8s.sym_is_fn(ck, asym) {
-                let mk = ck.ds().mark()
-                ck.ds().push("`")?
-                push_type(ck, t)?
-                ck.ds().push(".")?
-                push_ttext(ck, name_t)?
-                ck.ds().push("` is a constant, `")?
-                push_type(ck, it)?
-                ck.ds().push("` requires the method `")?
-                push_mtext(ck, m)?
-                ck.ds().push("`")?
-                return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+        None => {},
+    }
+    let mk = ck.ds().mark()
+    push_tname(ck, t, name_t)?
+    let float_want = match ck.ts.kind(want.ty) {
+        Ty.Float(_) => true,
+        _ => false,
+    }
+    match (is_int, iv) {
+        (true, Some(n)) => {
+            var b = List(u8).init(ck.alloc)
+            errdefer b.deinit()
+            types.put_bound(&mut b, types.Bound { neg: n < 0, mag: mag_of(n) })?
+            ck.ds().push(" is the integer constant ")?
+            ck.ds().push(b.as_slice())?
+            if float_want {
+                ck.ds().push(", which is no float (write `")?
+                ck.ds().push(b.as_slice())?
+                ck.ds().push(".0`); `")?
+            } else {
+                ck.ds().push(", which `")?
+                push_type(ck, want.ty)?
+                ck.ds().push("` cannot hold; `")?
             }
-            stub.not_ported(ck, "sema.Checker.ensure_declared")?
-            Ok(None)
+            b.deinit()
+        },
+        _ => {
+            ck.ds().push(" has type `")?
+            push_type(ck, have)?
+            ck.ds().push("`, `")?
         },
     }
+    push_type(ck, it)?
+    ck.ds().push("` requires `")?
+    push_mtext(ck, m)?
+    ck.ds().push("`")?
+    Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+}
+
+// The method half of `member_mismatch`.
+fn fn_mismatch(
+    ck: &mut Checker,
+    t: TypeId,
+    it: TypeId,
+    m: u32,
+    asym: u32,
+    at: ?Span,
+    name_t: Text,
+    want: &stub8s.MemberSig,
+) Abort!?Mismatch {
+    if not stub8s.sym_is_fn(ck, asym) {
+        let mk = ck.ds().mark()
+        push_tname(ck, t, name_t)?
+        ck.ds().push(" is a constant, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires the method `")?
+        push_mtext(ck, m)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    if not signatures.ensure_declared(ck, asym, at)? { return Ok(None) }
+    let hfn = templates.hfn_of(ck, asym)
+    if state.fn_sema(ck, asym).is_template or hfn.is_none() {
+        let mk = ck.ds().mark()
+        push_tname(ck, t, name_t)?
+        ck.ds().push(" takes comptime parameters, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        push_mtext(ck, m)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    let f = hfn ?? return Err(Abort.Internal)
+    let fx = *(ck.hir.func(f) ?? return Err(Abort.Internal))
+    let have_kind = stub8s.fn_self_kind(ck, asym) ?? SelfKind.NoSelf
+    var params = List(TypeId).init(ck.alloc)
+    errdefer params.deinit()
+    var k: usize = match have_kind {
+        SelfKind.NoSelf => 0,
+        _ => 1,
+    }
+    let pids = ck.hir.ids_of(fx.params)
+    var bad = false
+    while k < pids.len {
+        let l = pids[k]
+        let pt = match ck.hir.local(l) {
+            Some(lx) => lx.ty,
+            None => core.ERR,
+        }
+        if core.is_err(pt) { bad = true }
+        oom(params.push(pt))?
+        k = k +% 1
+    }
+    let r = fn_compare(ck, t, it, m, asym, at, name_t, want, have_kind, params.as_slice(), fx.ret, bad)
+    params.deinit()
+    r
+}
+
+fn same_kind(a: SelfKind, b: SelfKind) bool {
+    match (a, b) {
+        (SelfKind.Value, SelfKind.Value) => true,
+        (SelfKind.Ref, SelfKind.Ref) => true,
+        (SelfKind.Mut, SelfKind.Mut) => true,
+        (SelfKind.NoSelf, SelfKind.NoSelf) => true,
+        _ => false,
+    }
+}
+
+fn fn_compare(
+    ck: &mut Checker,
+    t: TypeId,
+    it: TypeId,
+    m: u32,
+    asym: u32,
+    at: ?Span,
+    name_t: Text,
+    want: &stub8s.MemberSig,
+    have_kind: SelfKind,
+    params: []TypeId,
+    ret: TypeId,
+    bad: bool,
+) Abort!?Mismatch {
+    if bad or core.is_err(ret) { return Ok(None) }
+    let ref_for_mut = match (have_kind, want.self_kind) {
+        (SelfKind.Ref, SelfKind.Mut) => true,
+        _ => false,
+    }
+    let mk = ck.ds().mark()
+    if not same_kind(have_kind, want.self_kind) and not ref_for_mut {
+        // A `&Self` method also satisfies a `&mut Self` member (D-257).
+        ck.ds().push("`")?
+        push_ttext(ck, name_t)?
+        ck.ds().push("` takes `")?
+        receiver_text(ck, have_kind, Some(t))?
+        ck.ds().push("`, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        receiver_text(ck, want.self_kind, None)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    if params.len != want.params.len() {
+        let decl = match ck.res.sym(asym) {
+            Some(x) => x.decl,
+            None => return Err(Abort.Internal),
+        }
+        let have_text = iface_build.fn_sig_text(ck, decl, name_t)?
+        let mk2 = ck.ds().mark()
+        ck.ds().push("`")?
+        push_ttext(ck, have_text)?
+        ck.ds().push("` takes ")?
+        var b = List(u8).init(ck.alloc)
+        errdefer b.deinit()
+        types.put_bound(&mut b, types.Bound { neg: false, mag: params.len as u128 })?
+        ck.ds().push(b.as_slice())?
+        b.deinit()
+        ck.ds().push(if params.len == 1 { " parameter" } else { " parameters" })?
+        ck.ds().push(" after the receiver, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        push_mtext(ck, m)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk2), at: at }))
+    }
+    var i: usize = 0
+    while i < params.len {
+        let w = *(want.params.get(i) ?? return Err(Abort.Internal))
+        if params[i] != w {
+            ck.ds().push("parameter ")?
+            var b = List(u8).init(ck.alloc)
+            errdefer b.deinit()
+            types.put_bound(&mut b, types.Bound { neg: false, mag: (i +% 1) as u128 })?
+            ck.ds().push(b.as_slice())?
+            b.deinit()
+            ck.ds().push(" of ")?
+            push_tname(ck, t, name_t)?
+            ck.ds().push(" has type `")?
+            push_type(ck, params[i])?
+            ck.ds().push("`, `")?
+            push_type(ck, it)?
+            ck.ds().push("` requires `")?
+            push_type(ck, w)?
+            ck.ds().push("` (`")?
+            push_mtext(ck, m)?
+            ck.ds().push("`)")?
+            return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+        }
+        i = i +% 1
+    }
+    if ret != want.ret {
+        push_tname(ck, t, name_t)?
+        ck.ds().push(" returns `")?
+        push_type(ck, ret)?
+        ck.ds().push("`, `")?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        push_type(ck, want.ret)?
+        ck.ds().push("` (`")?
+        push_mtext(ck, m)?
+        ck.ds().push("`)")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    let is_unsafe = match ck.res.sym(asym) {
+        Some(x) => match ck.ast.get(x.decl) {
+            Some(n) => match n.kind {
+                ast.Kind.FnDecl(fd) => fd.is_unsafe,
+                _ => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+    if is_unsafe != want.is_unsafe {
+        push_tname(ck, t, name_t)?
+        ck.ds().push(if is_unsafe { " is `unsafe`, `" } else { " is not `unsafe`, `" })?
+        push_type(ck, it)?
+        ck.ds().push("` requires `")?
+        push_mtext(ck, m)?
+        ck.ds().push("`")?
+        return Ok(Some(Mismatch { member: m, note: ck.ds().since(mk), at: at }))
+    }
+    Ok(None)
 }
 
 // port-partial: sema.Checker.require_satisfies (8s in progress)
@@ -713,4 +957,10 @@ pub fn begin_real(ck: &mut Checker) u32 {
 pub fn end_real(ck: &mut Checker, saved: u32) void {
     ck.v().prechecking = (saved)
     ck.ds().set_precheck_depth(saved)
+}
+
+/// `|n|` as a `u128`.
+fn mag_of(n: i64) u128 {
+    let w = n as i128
+    (if w < 0 { 0 - w } else { w }).truncate(u128)
 }
