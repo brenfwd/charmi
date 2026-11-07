@@ -1,0 +1,1546 @@
+// cir: Charmi IR, a CFG of basic blocks per function (spec 8.2; phase 8m,
+// a port of charmi0/cir.py).  Produced by `lower` from HIR; consumed by
+// linearity, borrow, ranges, callgraph (8n, 8u) and codegen (8v, 8w).
+//
+// The protocol the checkers rely on is cir.py's module docstring (lines
+// 1-144); it is not repeated here.
+//
+// Data model (charmc/CONVENTIONS.md: arenas with u32 ids; decisions D-800):
+//
+// * One `Cir` arena per compile holds every function, extern, table, local,
+//   block, instruction, projection list, operand list and constant of the
+//   program.  A function is a `FnId` (an index of `Cir.functions`), an
+//   extern an `ExternId`, a function table a `VTableId`.  Objects charmi0
+//   compares by identity (`Function`, `ExternFn`, `VTable`) compare by id.
+// * A function's locals and blocks are contiguous `Range`s of `Cir.locals`
+//   and `Cir.blocks`; a block's instructions a `Range` of `Cir.insts`.  A
+//   function is built by a `FunctionBuilder`, which owns its own lists (so
+//   a stub or a `lower_for_checks` function can be built while another
+//   function is open, as charmi0 does) and copies them into the arena at
+//   `finish`.  `Cir.declare` makes the function's header first (calls name
+//   it before its body is lowered, as `lower_program` does).
+// * A local id (`Place.local`, `StorageLive.local`) and a block id
+//   (`Goto.target`) are function-local, as in charmi0 (the dump prints
+//   them): local `i` of function `f` is `Cir.locals[f.locals.start + i]`.
+// * A `Place` is a local plus a `Range` of `Cir.projs`; `place_field` and
+//   friends append a new projection list (places are values, as charmi0's
+//   frozen dataclasses).  Operand lists (`Call.args`, `MakeStruct.fields`)
+//   are `Range`s of `Cir.ops`; constants are `ConstId`s of `Cir.consts`
+//   (an `Operand` stays small).
+// * Strings (names, operator spellings, notes) are `Text`s of `Cir.text`;
+//   `Cir.eq(t, "add")` compares one with a literal.  Types are `TypeId`s of
+//   the compile's `types.Types` (an interface, charmi0's `iface: object`,
+//   is its `TypeId`).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.TypeId
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+import types
+import types.Ty
+import types.Types
+
+// ---------------------------------------------------------------------------
+// Ids
+
+/// A local of a function (function-local: `Local.id`).
+pub const LocalId = u32
+/// A block of a function (function-local: `BasicBlock.id`).
+pub const BlockId = u32
+/// A function of `Cir.functions`.
+pub const FnId = u32
+/// An extern of `Cir.externs`.
+pub const ExternId = u32
+/// A function table of `Cir.vtables`.
+pub const VTableId = u32
+/// A constant of `Cir.consts`.
+pub const ConstId = u32
+/// A static object of comptime's static-object table (8m item 7, 8o).
+// TEMP(8m): ctref.StaticRef once comptime's MemObject table lands (8o).
+pub const StaticRef = u32
+
+/// "No id".
+pub const NONE: u32 = 4294967295
+
+/// `len` entries of one of the `Cir`'s vectors from `start`.
+pub const Range = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty range.
+pub const EMPTY: Range = Range { start: 0, len: 0 }
+
+// ---------------------------------------------------------------------------
+// Locals and places
+
+/// `Local.kind`: "param" | "user" | "temp".
+pub const LocalKind = enum { Param, User, Temp }
+
+// port: cir.Local
+/// A slot of a function.  `name` is the source name of a param or user
+/// local (None: none); `note`, `referent`, `topic`, `held` as charmi0's.
+pub const Local = struct {
+    pub id: LocalId,
+    pub ty: TypeId,
+    pub kind: LocalKind,
+    pub name: ?Text,
+    pub span: ?Span,
+    pub mutable: bool,
+    pub note: ?Text,
+    pub referent: ?Text,
+    pub topic: bool,
+    pub held: bool,
+}
+
+// port: cir.ProjField
+/// Field `index` (named `name`, EMPTY: unnamed) of a struct, tuple or slice.
+pub const ProjField = struct {
+    pub index: u32,
+    pub name: Text,
+}
+
+// port: cir.ProjIndex
+/// Element `index` (a constant) of an array (D-057).
+pub const ProjIndex = struct {
+    pub index: u32,
+}
+
+// port: cir.ProjVariant
+/// The payload of variant `index` of an enum (or `?*T`) place (D-070).
+pub const ProjVariant = struct {
+    pub index: u32,
+    pub name: Text,
+}
+
+// port: cir.ProjDeref
+/// One projection of a place (`ProjDeref` is `Proj.Deref`).
+pub const Proj = enum {
+    Field(ProjField),
+    Index(ProjIndex),
+    Variant(ProjVariant),
+    Deref,
+}
+
+// port: cir.Place
+/// A local plus a projection list (`Range` of `Cir.projs`).
+pub const Place = struct {
+    pub local: LocalId,
+    pub proj: Range,
+}
+
+/// The place of local `id` itself.
+pub fn local_place(id: LocalId) Place { Place { local: id, proj: EMPTY } }
+
+/// Projections are equal as charmi0's frozen dataclasses (names included).
+pub fn proj_eq(c: &Cir, a: &Proj, b: &Proj) bool {
+    match (*a, *b) {
+        (Proj.Field(x), Proj.Field(y)) => x.index == y.index and c.text_eq(x.name, y.name),
+        (Proj.Index(x), Proj.Index(y)) => x.index == y.index,
+        (Proj.Variant(x), Proj.Variant(y)) => x.index == y.index and c.text_eq(x.name, y.name),
+        (Proj.Deref, Proj.Deref) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operands and rvalues
+
+/// The value of a `Const` (cir.Const's `value: object`).
+pub const ConstValue = enum {
+    /// An integer (bool as 0/1), sign and magnitude.
+    Int(types.Bound),
+    /// An f32 / f64 (an f32 value already rounded), as f64 bits.
+    Float(u64),
+    /// A string literal's bytes (`&[N]u8`).
+    Bytes(Text),
+    /// void, never, `null` of a `?*T` (charmi0's None).
+    Nothing,
+    /// A function's address (D-090).
+    Fn(FnId),
+    /// A frozen comptime object (D-140).
+    Static(StaticRef),
+    /// A constant vector: its lanes, a range of `Cir.consts` (phase 5.3).
+    Vector(Range),
+}
+
+// port: cir.Const
+/// A constant operand; `span` takes no part in equality.
+pub const Const = struct {
+    pub value: ConstValue,
+    pub ty: TypeId,
+    pub span: ?Span,
+}
+
+// port: cir.Copy
+// port: cir.Move
+/// `Copy(place)`, `Move(place)` or `Const`.
+pub const Operand = enum {
+    Copy(Place),
+    Move(Place),
+    Const(ConstId),
+}
+
+// port: cir.Use
+pub const Use = struct { pub operand: Operand }
+
+// port: cir.Ref
+/// `&place` / `&mut place`; `two_phase` D-048.
+pub const Ref = struct {
+    pub place: Place,
+    pub mut_: bool,
+    pub two_phase: bool,
+}
+
+// port: cir.RawAddr
+/// The address of `place` as a raw pointer of type `ty` (no loan).
+pub const RawAddr = struct {
+    pub place: Place,
+    pub ty: TypeId,
+}
+
+// port: cir.OpSite
+/// Where an arithmetic operation with a no-panic obligation was written
+/// (D-114); `help` EMPTY: the range analysis' default.
+pub const OpSite = struct {
+    pub span: Span,
+    pub text: Text,
+    pub help: Text,
+}
+
+// port: cir.BoundsSite
+/// Where an operation with a bounds obligation was written (D-119, D-120).
+pub const BoundsSite = struct {
+    pub span: Span,
+    pub text: Text,
+    pub lo_span: ?Span,
+    pub hi_span: ?Span,
+}
+
+// port: cir.BinOp
+/// `op`: hir.BINOPS minus "land" / "lor"; `ty` the type of `lhs`.
+pub const BinOp = struct {
+    pub op: Text,
+    pub lhs: Operand,
+    pub rhs: Operand,
+    pub ty: TypeId,
+    pub site: ?OpSite,
+}
+
+// port: cir.UnOp
+/// `op` in {"not", "bitnot", "neg"}.
+pub const UnOp = struct {
+    pub op: Text,
+    pub operand: Operand,
+    pub ty: TypeId,
+    pub site: ?OpSite,
+}
+
+// port: cir.Cast
+pub const Cast = struct {
+    pub operand: Operand,
+    pub from_ty: TypeId,
+    pub to_ty: TypeId,
+    pub site: ?BoundsSite,
+}
+
+// port: cir.BitCast
+pub const BitCast = struct {
+    pub operand: Operand,
+    pub from_ty: TypeId,
+    pub to_ty: TypeId,
+}
+
+// port: cir.MakeStruct
+/// A struct value from its fields (a range of `Cir.ops`, declaration
+/// order); a union value has `union_member` >= 0 (D-332), else -1.
+pub const MakeStruct = struct {
+    pub struct_: TypeId,
+    pub fields: Range,
+    pub union_member: i32,
+}
+
+// port: cir.MakeAggregate
+/// A tuple or array value from its elements (`Cir.ops`).
+pub const MakeAggregate = struct {
+    pub ty: TypeId,
+    pub fields: Range,
+}
+
+// port: cir.RepeatArray
+pub const RepeatArray = struct {
+    pub ty: TypeId,
+    pub operand: Operand,
+    pub count: u64,
+}
+
+// port: cir.MakeSlice
+pub const MakeSlice = struct {
+    pub ty: TypeId,
+    pub ptr: Operand,
+    pub start: Operand,
+    pub len: Operand,
+    pub end: ?Operand,
+    pub site: ?BoundsSite,
+}
+
+// port: cir.MakeEnum
+pub const MakeEnum = struct {
+    pub ty: TypeId,
+    pub variant: u32,
+    pub payload: ?Operand,
+}
+
+// port: cir.Discriminant
+pub const Discriminant = struct { pub place: Place }
+
+// port: cir.IndexRef
+pub const IndexRef = struct {
+    pub ty: TypeId,
+    pub ptr: Operand,
+    pub index: Operand,
+    pub site: ?BoundsSite,
+}
+
+// port: cir.OverflowOp
+/// `op` in {"add", "sub", "mul"}.
+pub const OverflowOp = struct {
+    pub op: Text,
+    pub lhs: Operand,
+    pub rhs: Operand,
+    pub ty: TypeId,
+}
+
+// port: cir.TakeElem
+pub const TakeElem = struct {
+    pub place: Place,
+    pub index: Operand,
+}
+
+// port: cir.EnterRecursion
+pub const EnterRecursion = struct { pub max_depth: u64 }
+
+// port: cir.VTable
+/// The static function table of `concrete` for `iface` (D-202): the lists
+/// are ranges of `Cir.fn_ids` (methods, consumers), `Cir.consts` (consts),
+/// `Cir.names` (the names) and `Cir.vt_ids` (embeds).
+pub const VTable = struct {
+    pub name: Text,
+    pub concrete: TypeId,
+    pub iface: TypeId,
+    pub methods: Range,
+    pub method_names: Range,
+    pub consts: Range,
+    pub const_names: Range,
+    pub embeds: Range,
+    pub consumers: Range,
+    pub consumer_names: Range,
+    pub reachable: bool,
+}
+
+/// `MakeView`'s three classes (`MakeLinearDyn`, `LinearDynView` subclass
+/// `MakeView` in charmi0; every checker treats them as one).
+pub const ViewKind = enum { View, LinearDyn, LinearDynView }
+
+// port: cir.MakeView
+// port: cir.MakeLinearDyn
+// port: cir.LinearDynView
+/// `dyn I(&x)` (D-202), `linear dyn I(b)` (D-237) or the view of a
+/// `linear dyn` behind a reference (`kind`).
+pub const MakeView = struct {
+    pub kind: ViewKind,
+    pub ref_: Operand,
+    pub table: ?VTableId,
+    pub ty: TypeId,
+}
+
+// port: cir.ViewConst
+pub const ViewConst = struct {
+    pub place: Place,
+    pub index: u32,
+    pub ty: TypeId,
+    pub name: Text,
+}
+
+// port: cir.Upcast
+/// `path`: a range of `Cir.u32s` (indices into each table's embeds).
+pub const Upcast = struct {
+    pub operand: Operand,
+    pub path: Range,
+    pub ty: TypeId,
+}
+
+// port: cir.Intrinsic
+pub const Intrinsic = struct {
+    pub name: Text,
+    pub ty: TypeId,
+    pub args: Range,
+    pub type_arg: ?TypeId,
+}
+
+/// `VectorOp.extra`: none, the lane indices of "shuffle" (`Cir.u32s`), or
+/// the target type of "convert_ok".
+pub const VectorExtra = enum {
+    Nothing,
+    Lanes(Range),
+    Ty(TypeId),
+}
+
+/// `VectorOp.site`.
+pub const VectorSite = enum {
+    Nothing,
+    Bounds(BoundsSite),
+    Op(OpSite),
+}
+
+// port: cir.VectorOp
+pub const VectorOp = struct {
+    pub op: Text,
+    pub ty: TypeId,
+    pub args: Range,
+    pub extra: VectorExtra,
+    pub site: VectorSite,
+}
+
+// port: cir.ViewSlot
+/// What a view call calls; `params` a range of `Cir.tys`.
+pub const ViewSlot = struct {
+    pub iface: TypeId,
+    pub name: Text,
+    pub slot: u32,
+    pub params: Range,
+    pub ret: TypeId,
+    pub mut_: bool,
+    pub consumes: bool,
+}
+
+/// cir.Rvalue.
+pub const Rvalue = enum {
+    Use(Use),
+    Ref(Ref),
+    RawAddr(RawAddr),
+    BinOp(BinOp),
+    UnOp(UnOp),
+    Cast(Cast),
+    BitCast(BitCast),
+    MakeStruct(MakeStruct),
+    MakeAggregate(MakeAggregate),
+    RepeatArray(RepeatArray),
+    MakeSlice(MakeSlice),
+    MakeEnum(MakeEnum),
+    Discriminant(Discriminant),
+    IndexRef(IndexRef),
+    OverflowOp(OverflowOp),
+    TakeElem(TakeElem),
+    EnterRecursion(EnterRecursion),
+    MakeView(MakeView),
+    ViewConst(ViewConst),
+    Upcast(Upcast),
+    Intrinsic(Intrinsic),
+    VectorOp(VectorOp),
+}
+
+// ---------------------------------------------------------------------------
+// Instructions and terminators
+
+// port: cir.Assign
+pub const Assign = struct {
+    pub dest: Place,
+    pub value: Rvalue,
+    pub span: ?Span,
+    pub proven: bool,
+    pub raw: bool,
+}
+
+/// What a `Call` calls (charmi0's `func` / `callee` / `slot`).
+pub const Callee = enum {
+    Fn(FnId),
+    Extern(ExternId),
+    /// An indirect call through a function value (D-090).
+    Indirect(Operand),
+    /// A view call (D-202).
+    Slot(ViewSlot),
+}
+
+// port: cir.Call
+/// `args` a range of `Cir.ops`; `dest` None for void / never results.
+pub const Call = struct {
+    pub dest: ?Place,
+    pub callee: Callee,
+    pub args: Range,
+    pub span: ?Span,
+    pub in_unsafe: bool,
+}
+
+// port: cir.StorageLive
+pub const StorageLive = struct {
+    pub local: LocalId,
+    pub span: ?Span,
+}
+
+// port: cir.StorageDead
+pub const StorageDead = struct {
+    pub local: LocalId,
+    pub span: ?Span,
+    pub error_exit: bool,
+}
+
+// port: cir.Discard
+pub const Discard = struct {
+    pub operand: Operand,
+    pub span: ?Span,
+    pub errdefer_: bool,
+}
+
+// port: cir.Destructure
+/// `wild_spans`: a range of `Cir.wilds` (field index -> span, in insertion
+/// order); `variant` -1 for a non-enum place.
+pub const Destructure = struct {
+    pub place: Place,
+    pub span: ?Span,
+    pub variant: i32,
+    pub wild_spans: Range,
+    pub drain_item: bool,
+}
+
+/// One entry of `Destructure.wild_spans`.
+pub const WildSpan = struct {
+    pub field: u32,
+    pub span: Span,
+}
+
+// port: cir.IterEnd
+pub const IterEnd = struct {
+    pub place: Place,
+    pub span: ?Span,
+}
+
+// port: cir.Forget
+pub const Forget = struct {
+    pub place: Place,
+    pub span: ?Span,
+}
+
+// port: cir.ErrDeferBegin
+/// `places` a range of `Cir.places`; `region` / `after` block ids (NONE:
+/// not set).
+pub const ErrDeferBegin = struct {
+    pub id: u32,
+    pub places: Range,
+    pub span: ?Span,
+    pub exit_span: ?Span,
+    pub region: BlockId,
+    pub after: BlockId,
+}
+
+// port: cir.ErrDeferEnd
+pub const ErrDeferEnd = struct {
+    pub id: u32,
+    pub span: ?Span,
+}
+
+/// cir.Inst.
+pub const Inst = enum {
+    Assign(Assign),
+    Call(Call),
+    StorageLive(StorageLive),
+    StorageDead(StorageDead),
+    Discard(Discard),
+    Destructure(Destructure),
+    IterEnd(IterEnd),
+    Forget(Forget),
+    ErrDeferBegin(ErrDeferBegin),
+    ErrDeferEnd(ErrDeferEnd),
+}
+
+// port: cir.Goto
+pub const Goto = struct {
+    pub target: BlockId,
+    pub span: ?Span,
+}
+
+// port: cir.Branch
+pub const Branch = struct {
+    pub cond: Operand,
+    pub then: BlockId,
+    pub else_: BlockId,
+    pub span: ?Span,
+}
+
+// port: cir.Return
+pub const Return = struct {
+    pub value: ?Operand,
+    pub span: ?Span,
+}
+
+// port: cir.Unreachable
+pub const Unreachable = struct {
+    pub span: ?Span,
+    pub compile_error: bool,
+    pub hint: bool,
+}
+
+/// cir.Terminator.
+pub const Terminator = enum {
+    Goto(Goto),
+    Branch(Branch),
+    Return(Return),
+    Unreachable(Unreachable),
+}
+
+// port: cir.BasicBlock
+/// `insts` a range of `Cir.insts` (in a `FunctionBuilder`: unused, the
+/// builder chains them); `iterations` a range of `Cir.names`.
+pub const BasicBlock = struct {
+    pub id: BlockId,
+    pub insts: Range,
+    pub term: ?Terminator,
+    pub merge_span: ?Span,
+    pub loop_span: ?Span,
+    pub iterations: Range,
+}
+
+// port: cir.BasicBlock.successors
+/// The successors of a terminator: (count, first, second).
+pub fn successors(term: &?Terminator) (u32, BlockId, BlockId) {
+    match *term {
+        Some(Terminator.Goto(g)) => (1, g.target, 0),
+        Some(Terminator.Branch(b)) => (2, b.then, b.else_),
+        _ => (0, 0, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Functions and program
+
+// port: cir.ExternFn
+/// `params` a range of `Cir.tys`; `abi` "c" by default.
+pub const ExternFn = struct {
+    pub name: Text,
+    pub params: Range,
+    pub ret: TypeId,
+    pub variadic: bool,
+    pub abi: Text,
+    pub stack_hint: i64,
+    pub span: ?Span,
+}
+
+// port: cir.Function
+/// A function: its header, then (after `FunctionBuilder.finish`) its
+/// locals and blocks.  `params`: the local ids of the parameters (a range
+/// of `Cir.u32s`).  String lists (`target_features`, `precheck_params`,
+/// `instance_notes`) are ranges of `Cir.names`; `frozen_locals` a range of
+/// `Cir.u32s` (sorted); `thread_entries` a range of `Cir.u32s` (HIR
+/// function ids; TEMP(8m): their meaning is 8g's `HFunction.thread_entries`).
+pub const Function = struct {
+    pub name: Text,
+    pub symbol: Text,
+    pub params: Range,
+    pub ret: TypeId,
+    pub locals: Range,
+    pub blocks: Range,
+    pub span: ?Span,
+    pub end_span: ?Span,
+    pub is_unsafe: bool,
+    pub is_export: bool,
+    pub c_abi: bool,
+    pub c_symbol: Text,
+    pub is_pub: bool,
+    pub reachable: bool,
+    pub target_features: Range,
+    pub foreign_target: bool,
+    pub callable_once: bool,
+    pub max_depth: u64,
+    pub recursive_span: ?Span,
+    pub name_span: ?Span,
+    pub frozen_result: bool,
+    pub frozen_locals: Range,
+    pub precheck_params: Range,
+    pub instance_notes: Range,
+    pub debug_name: Text,
+    pub test_name: Text,
+    pub thread_spawn: Text,
+    pub thread_start: bool,
+    pub thread_entries: Range,
+}
+
+/// A function header with charmi0's defaults.
+pub fn new_function(name: Text, symbol: Text, ret: TypeId, span: ?Span) Function {
+    Function {
+        name: name,
+        symbol: symbol,
+        params: EMPTY,
+        ret: ret,
+        locals: EMPTY,
+        blocks: EMPTY,
+        span: span,
+        end_span: None,
+        is_unsafe: false,
+        is_export: false,
+        c_abi: false,
+        c_symbol: diagnostics.EMPTY,
+        is_pub: false,
+        reachable: true,
+        target_features: EMPTY,
+        foreign_target: false,
+        callable_once: false,
+        max_depth: 0,
+        recursive_span: None,
+        name_span: None,
+        frozen_result: false,
+        frozen_locals: EMPTY,
+        precheck_params: EMPTY,
+        instance_notes: EMPTY,
+        debug_name: diagnostics.EMPTY,
+        test_name: diagnostics.EMPTY,
+        thread_spawn: diagnostics.EMPTY,
+        thread_start: false,
+        thread_entries: EMPTY,
+    }
+}
+
+// port: cir.Program
+/// The program's lists (ranges of `Cir.fn_ids`, ...); `test_main` NONE
+/// when there is none.  `structs` / `enums` ranges of `Cir.tys`;
+/// `link_libs` of `Cir.names`.
+pub const Program = struct {
+    pub functions: Range,
+    pub externs: Range,
+    pub structs: Range,
+    pub link_libs: Range,
+    pub enums: Range,
+    pub prechecks: Range,
+    pub vtables: Range,
+    pub pub_const_fns: Range,
+    pub test_main: FnId,
+    pub test_count: u32,
+}
+
+// ---------------------------------------------------------------------------
+// The arena
+
+/// Every CIR object of a compile.
+pub const Cir = linear struct {
+    pub functions: List(Function),
+    pub externs: List(ExternFn),
+    pub vtables: List(VTable),
+    pub locals: List(Local),
+    pub blocks: List(BasicBlock),
+    pub insts: List(Inst),
+    pub projs: List(Proj),
+    pub ops: List(Operand),
+    pub consts: List(Const),
+    pub places: List(Place),
+    pub tys: List(TypeId),
+    pub u32s: List(u32),
+    pub fn_ids: List(FnId),
+    pub vt_ids: List(VTableId),
+    pub names: List(Text),
+    pub wilds: List(WildSpan),
+    pub text: Pool,
+
+    pub fn init(alloc: Allocator) Cir {
+        Cir {
+            functions: List(Function).init(alloc),
+            externs: List(ExternFn).init(alloc),
+            vtables: List(VTable).init(alloc),
+            locals: List(Local).init(alloc),
+            blocks: List(BasicBlock).init(alloc),
+            insts: List(Inst).init(alloc),
+            projs: List(Proj).init(alloc),
+            ops: List(Operand).init(alloc),
+            consts: List(Const).init(alloc),
+            places: List(Place).init(alloc),
+            tys: List(TypeId).init(alloc),
+            u32s: List(u32).init(alloc),
+            fn_ids: List(FnId).init(alloc),
+            vt_ids: List(VTableId).init(alloc),
+            names: List(Text).init(alloc),
+            wilds: List(WildSpan).init(alloc),
+            text: Pool.init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Cir {
+            functions, externs, vtables, locals, blocks, insts, projs, ops, consts, places, tys,
+            u32s, fn_ids, vt_ids, names, wilds, text,
+        } = self
+        functions.deinit()
+        externs.deinit()
+        vtables.deinit()
+        locals.deinit()
+        blocks.deinit()
+        insts.deinit()
+        projs.deinit()
+        ops.deinit()
+        consts.deinit()
+        places.deinit()
+        tys.deinit()
+        u32s.deinit()
+        fn_ids.deinit()
+        vt_ids.deinit()
+        names.deinit()
+        wilds.deinit()
+        text.deinit()
+    }
+
+    // -- strings
+
+    /// `s` as a new text.
+    pub fn add_text(self: &mut Self, s: []u8) Abort!Text { self.text.text(s) }
+
+    /// The bytes of `t`.
+    pub fn bytes(self: &Self, t: Text) []u8 { self.text.get(t) }
+
+    /// Text `t` spells `s`.
+    pub fn eq(self: &Self, t: Text, s: []u8) bool { mem.eql(u8, self.text.get(t), s) }
+
+    /// Texts `a` and `b` spell alike.
+    pub fn text_eq(self: &Self, a: Text, b: Text) bool {
+        mem.eql(u8, self.text.get(a), self.text.get(b))
+    }
+
+    // -- objects
+
+    /// Function `f` (None: no such function).
+    pub fn func(self: &Self, f: FnId) ?&Function { self.functions.get(f as usize) }
+
+    /// Function `f`, to set its fields.
+    pub fn func_mut(self: &mut Self, f: FnId) ?&mut Function { self.functions.get_mut(f as usize) }
+
+    /// Extern `e`.
+    pub fn extern_fn(self: &Self, e: ExternId) ?&ExternFn { self.externs.get(e as usize) }
+
+    /// Table `t`.
+    pub fn vtable(self: &Self, t: VTableId) ?&VTable { self.vtables.get(t as usize) }
+
+    /// Table `t`, to set its fields.
+    pub fn vtable_mut(self: &mut Self, t: VTableId) ?&mut VTable { self.vtables.get_mut(t as usize) }
+
+    /// Constant `c`.
+    pub fn konst(self: &Self, c: ConstId) ?&Const { self.consts.get(c as usize) }
+
+    /// Declares a function (header only; `FunctionBuilder.finish` fills its
+    /// locals and blocks).
+    pub fn declare(self: &mut Self, f: Function) Abort!FnId {
+        let i = u32.try_from(self.functions.len()) ?? return Err(Abort.Internal)
+        types.oom(self.functions.push(f))?
+        Ok(i)
+    }
+
+    /// Adds an extern.
+    pub fn add_extern(self: &mut Self, e: ExternFn) Abort!ExternId {
+        let i = u32.try_from(self.externs.len()) ?? return Err(Abort.Internal)
+        types.oom(self.externs.push(e))?
+        Ok(i)
+    }
+
+    /// Adds a function table.
+    pub fn add_vtable(self: &mut Self, t: VTable) Abort!VTableId {
+        let i = u32.try_from(self.vtables.len()) ?? return Err(Abort.Internal)
+        types.oom(self.vtables.push(t))?
+        Ok(i)
+    }
+
+    /// Adds a constant.
+    pub fn add_const(self: &mut Self, value: ConstValue, ty: TypeId, span: ?Span) Abort!ConstId {
+        let i = u32.try_from(self.consts.len()) ?? return Err(Abort.Internal)
+        types.oom(self.consts.push(Const { value: value, ty: ty, span: span }))?
+        Ok(i)
+    }
+
+    /// `Const(value, ty)` as an operand.
+    pub fn const_op(self: &mut Self, value: ConstValue, ty: TypeId) Abort!Operand {
+        Ok(Operand.Const(self.add_const(value, ty, None)?))
+    }
+
+    /// The integer constant `v` of type `ty`.
+    pub fn int_op(self: &mut Self, v: i128, ty: TypeId) Abort!Operand {
+        let b = if v < 0 {
+            types.Bound { neg: true, mag: 0 -% v.truncate(u128) }
+        } else {
+            types.Bound { neg: false, mag: v.truncate(u128) }
+        }
+        self.const_op(ConstValue.Int(b), ty)
+    }
+
+    // -- lists
+
+    /// `xs` as an operand list.
+    pub fn add_ops(self: &mut Self, xs: []Operand) Abort!Range {
+        let start = u32.try_from(self.ops.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.ops.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The operands of `r`.
+    pub fn op_list(self: &Self, r: Range) []Operand {
+        let a = r.start as usize
+        let xs = self.ops.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a type list.
+    pub fn add_tys(self: &mut Self, xs: []TypeId) Abort!Range {
+        let start = u32.try_from(self.tys.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.tys.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The types of `r`.
+    pub fn ty_list(self: &Self, r: Range) []TypeId {
+        let a = r.start as usize
+        let xs = self.tys.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a u32 list.
+    pub fn add_u32s(self: &mut Self, xs: []u32) Abort!Range {
+        let start = u32.try_from(self.u32s.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.u32s.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The u32s of `r`.
+    pub fn u32_list(self: &Self, r: Range) []u32 {
+        let a = r.start as usize
+        let xs = self.u32s.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a function list.
+    pub fn add_fn_ids(self: &mut Self, xs: []FnId) Abort!Range {
+        let start = u32.try_from(self.fn_ids.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.fn_ids.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The functions of `r`.
+    pub fn fn_list(self: &Self, r: Range) []FnId {
+        let a = r.start as usize
+        let xs = self.fn_ids.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a table list.
+    pub fn add_vt_ids(self: &mut Self, xs: []VTableId) Abort!Range {
+        let start = u32.try_from(self.vt_ids.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.vt_ids.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The tables of `r`.
+    pub fn vt_list(self: &Self, r: Range) []VTableId {
+        let a = r.start as usize
+        let xs = self.vt_ids.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a name list.
+    pub fn add_names(self: &mut Self, xs: []Text) Abort!Range {
+        let start = u32.try_from(self.names.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.names.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The names of `r`.
+    pub fn name_list(self: &Self, r: Range) []Text {
+        let a = r.start as usize
+        let xs = self.names.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a place list.
+    pub fn add_places(self: &mut Self, xs: []Place) Abort!Range {
+        let start = u32.try_from(self.places.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.places.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The places of `r`.
+    pub fn place_list(self: &Self, r: Range) []Place {
+        let a = r.start as usize
+        let xs = self.places.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// `xs` as a wild-span list.
+    pub fn add_wilds(self: &mut Self, xs: []WildSpan) Abort!Range {
+        let start = u32.try_from(self.wilds.len()) ?? return Err(Abort.Internal)
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        types.oom(self.wilds.extend_from_slice(xs))?
+        Ok(Range { start: start, len: n })
+    }
+
+    /// The wild spans of `r`.
+    pub fn wild_list(self: &Self, r: Range) []WildSpan {
+        let a = r.start as usize
+        let xs = self.wilds.as_slice()
+        xs.slice(a, a + (r.len as usize)) ?? xs[0..0]
+    }
+
+    /// The projections of `p`.
+    pub fn proj_list(self: &Self, p: Place) []Proj {
+        let a = p.proj.start as usize
+        let xs = self.projs.as_slice()
+        xs.slice(a, a + (p.proj.len as usize)) ?? xs[0..0]
+    }
+
+    /// The instructions of block `b`.
+    pub fn inst_list(self: &Self, b: &BasicBlock) []Inst {
+        let a = b.insts.start as usize
+        let xs = self.insts.as_slice()
+        xs.slice(a, a + (b.insts.len as usize)) ?? xs[0..0]
+    }
+
+    // -- places
+
+    /// `p` followed by `pr` (a new projection list).
+    fn extend(self: &mut Self, p: Place, pr: Proj) Abort!Place {
+        let start = u32.try_from(self.projs.len()) ?? return Err(Abort.Internal)
+        var k = p.proj.start
+        while k < p.proj.start +% p.proj.len {
+            let x = *(self.projs.get(k as usize) ?? return Err(Abort.Internal))
+            types.oom(self.projs.push(x))?
+            k = k + 1
+        }
+        types.oom(self.projs.push(pr))?
+        Ok(Place { local: p.local, proj: Range { start: start, len: p.proj.len +% 1 } })
+    }
+
+    // port: cir.Place.field
+    pub fn field(self: &mut Self, p: Place, index: u32, name: Text) Abort!Place {
+        self.extend(p, Proj.Field(ProjField { index: index, name: name }))
+    }
+
+    // port: cir.Place.deref
+    pub fn deref(self: &mut Self, p: Place) Abort!Place { self.extend(p, Proj.Deref) }
+
+    // port: cir.Place.index
+    pub fn index(self: &mut Self, p: Place, index: u32) Abort!Place {
+        self.extend(p, Proj.Index(ProjIndex { index: index }))
+    }
+
+    // port: cir.Place.variant
+    pub fn variant(self: &mut Self, p: Place, index: u32, name: Text) Abort!Place {
+        self.extend(p, Proj.Variant(ProjVariant { index: index, name: name }))
+    }
+
+    // port: cir.Place.has_deref
+    pub fn has_deref(self: &Self, p: Place) bool {
+        for pr in self.proj_list(p) {
+            match pr {
+                Proj.Deref => return true,
+                _ => {},
+            }
+        }
+        false
+    }
+
+    // port: cir.Place.is_prefix_of
+    pub fn is_prefix_of(self: &Self, a: Place, b: Place) bool {
+        if a.local != b.local or a.proj.len > b.proj.len { return false }
+        let xs = self.proj_list(a)
+        let ys = self.proj_list(b)
+        var i: usize = 0
+        while i < xs.len {
+            let x = xs.get(i) ?? return false
+            let y = ys.get(i) ?? return false
+            if not proj_eq(self, x, y) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    // port: cir.Place.overlaps
+    pub fn overlaps(self: &Self, a: Place, b: Place) bool {
+        self.is_prefix_of(a, b) or self.is_prefix_of(b, a)
+    }
+
+    /// Places equal as charmi0's (local and projections).
+    pub fn place_eq(self: &Self, a: Place, b: Place) bool {
+        a.proj.len == b.proj.len and self.is_prefix_of(a, b)
+    }
+
+    // -- functions
+
+    // port: cir.Function.entry
+    /// The entry block of `f` (its block 0).
+    pub fn entry(self: &Self, f: &Function) ?&BasicBlock { self.block(f, 0) }
+
+    /// Block `b` of `f`.
+    pub fn block(self: &Self, f: &Function, b: BlockId) ?&BasicBlock {
+        if b >= f.blocks.len { return None }
+        self.blocks.get((f.blocks.start +% b) as usize)
+    }
+
+    // port: cir.Function.local
+    /// Local `i` of `f`.
+    pub fn local(self: &Self, f: &Function, i: LocalId) ?&Local {
+        if i >= f.locals.len { return None }
+        self.locals.get((f.locals.start +% i) as usize)
+    }
+
+    /// The local ids of `f`'s parameters.
+    pub fn params(self: &Self, f: &Function) []u32 { self.u32_list(f.params) }
+
+    // port: cir.Function.place_type
+    /// The type of `p` in `f`, following projections.
+    pub fn place_type(self: &Self, ts: &mut Types, f: &Function, p: Place) Abort!TypeId {
+        let loc = self.local(f, p.local) ?? return Err(Abort.Internal)
+        self.proj_type(ts, loc.ty, p)
+    }
+
+    /// The type of `p`'s projections applied to `ty`.
+    pub fn proj_type(self: &Self, ts: &mut Types, ty: TypeId, p: Place) Abort!TypeId {
+        var t = ty
+        var k = p.proj.start
+        while k < p.proj.start +% p.proj.len {
+            let pr = *(self.projs.get(k as usize) ?? return Err(Abort.Internal))
+            t = projected_type(ts, t, pr)?
+            k = k + 1
+        }
+        Ok(t)
+    }
+
+    // port: cir.Function.operand_type
+    pub fn operand_type(self: &Self, ts: &mut Types, f: &Function, op: Operand) Abort!TypeId {
+        match op {
+            Operand.Const(c) => Ok((self.konst(c) ?? return Err(Abort.Internal)).ty),
+            Operand.Copy(p) => self.place_type(ts, f, p),
+            Operand.Move(p) => self.place_type(ts, f, p),
+        }
+    }
+
+    // port: cir.Function.reachable_blocks
+    /// The block ids reachable from the entry, in depth-first preorder
+    /// (successors in order), into `out`.
+    pub fn reachable_blocks(self: &Self, f: &Function, out: &mut List(BlockId)) Abort!void {
+        out.clear()
+        let n = f.blocks.len as usize
+        var seen = List(bool).init(heap.page())
+        errdefer seen.deinit()
+        var stack = List(BlockId).init(heap.page())
+        errdefer stack.deinit()
+        var i: usize = 0
+        while i < n {
+            types.oom(seen.push(false))?
+            i = i + 1
+        }
+        if n > 0 { types.oom(stack.push(0))? }
+        while true {
+            let b = stack.pop() ?? break
+            let s = seen.get_mut(b as usize) ?? continue
+            if *s { continue }
+            *s = true
+            types.oom(out.push(b))?
+            let bb = self.block(f, b) ?? continue
+            let (cnt, x, y) = successors(&bb.term)
+            if cnt == 2 { types.oom(stack.push(y))? }
+            if cnt >= 1 { types.oom(stack.push(x))? }
+        }
+        seen.deinit()
+        stack.deinit()
+        Ok({})
+    }
+
+    /// The program's functions.
+    pub fn program_fns(self: &Self, p: &Program) []FnId { self.fn_list(p.functions) }
+}
+
+// port: cir.Function.predecessors
+/// The predecessors of each block of `f` (reachable ones only), as
+/// (block, predecessor) pairs in charmi0's order: for each reachable block
+/// in order, each successor.
+pub fn predecessors(c: &Cir, f: &Function, out: &mut List((BlockId, BlockId))) Abort!void {
+    out.clear()
+    var order = List(BlockId).init(heap.page())
+    errdefer order.deinit()
+    c.reachable_blocks(f, &mut order)?
+    for b in order.as_slice() {
+        let bb = c.block(f, b) ?? continue
+        let (cnt, x, y) = successors(&bb.term)
+        if cnt >= 1 { types.oom(out.push((x, b)))? }
+        if cnt == 2 { types.oom(out.push((y, b)))? }
+    }
+    order.deinit()
+    Ok({})
+}
+
+// port: cir.call_ret
+/// The result type of `call` (an instruction of `f`).
+pub fn call_ret(c: &Cir, ts: &mut Types, f: &Function, call: &Call) Abort!TypeId {
+    match call.callee {
+        Callee.Fn(g) => Ok((c.func(g) ?? return Err(Abort.Internal)).ret),
+        Callee.Extern(e) => Ok((c.extern_fn(e) ?? return Err(Abort.Internal)).ret),
+        Callee.Slot(s) => Ok(s.ret),
+        Callee.Indirect(op) => {
+            let ft = c.operand_type(ts, f, op)?
+            match ts.kind(ft) {
+                Ty.Fn(x) => Ok(x.ret),
+                _ => Err(Abort.Internal),
+            }
+        },
+    }
+}
+
+// port: cir.call_param_types
+/// The parameter types of the callee of `call` (fixed parameters only for
+/// a variadic extern), into `out`.
+pub fn call_param_types(c: &Cir, ts: &mut Types, f: &Function, call: &Call, out: &mut List(TypeId)) Abort!void {
+    out.clear()
+    match call.callee {
+        Callee.Fn(g) => {
+            let gf = c.func(g) ?? return Err(Abort.Internal)
+            for lid in c.params(gf) {
+                let loc = c.local(gf, lid) ?? return Err(Abort.Internal)
+                types.oom(out.push(loc.ty))?
+            }
+        },
+        Callee.Extern(e) => {
+            let ef = c.extern_fn(e) ?? return Err(Abort.Internal)
+            types.oom(out.extend_from_slice(c.ty_list(ef.params)))?
+        },
+        Callee.Slot(s) => {
+            let view = *(c.op_list(call.args).get(0) ?? return Err(Abort.Internal))
+            types.oom(out.push(c.operand_type(ts, f, view)?))?
+            types.oom(out.extend_from_slice(c.ty_list(s.params)))?
+        },
+        Callee.Indirect(op) => {
+            let ft = c.operand_type(ts, f, op)?
+            match ts.kind(ft) {
+                Ty.Fn(x) => {
+                    var k: u32 = 0
+                    while k < x.params.len {
+                        types.oom(out.push(ts.elem(x.params, k)))?
+                        k = k + 1
+                    }
+                },
+                _ => return Err(Abort.Internal),
+            }
+        },
+    }
+    Ok({})
+}
+
+// port: cir.Call.view
+/// The view of a view call, else None.
+pub fn call_view(c: &Cir, call: &Call) ?Operand {
+    match call.callee {
+        Callee.Slot(_) => match c.op_list(call.args).get(0) {
+            Some(op) => Some(*op),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// port: cir.projected_type
+/// The type of projection `p` applied to a place of type `ty`; `Internal`
+/// where charmi0 raises TypeError.
+pub fn projected_type(ts: &mut Types, ty: TypeId, p: Proj) Abort!TypeId {
+    match p {
+        Proj.Deref => match ts.kind(ty) {
+            Ty.Ref(r) => Ok(r.to),
+            Ty.RawPtr(r) => Ok(r.pointee),
+            Ty.Dyn(d) => ts.erased(d.to),
+            Ty.Slice(s) => Ok(s.to),
+            _ => Err(Abort.Internal),
+        },
+        Proj.Index(_) => match ts.kind(ty) {
+            Ty.Array(a) => Ok(a.elem),
+            _ => Err(Abort.Internal),
+        },
+        Proj.Variant(v) => {
+            if types.is_enum_like(ts, ty) and v.index < types.variant_count(ts, ty) {
+                match types.variant_payload_mk(ts, ty, v.index)? {
+                    Some(pt) => return Ok(pt),
+                    None => {},
+                }
+            }
+            Err(Abort.Internal)
+        },
+        Proj.Field(fl) => match ts.kind(ty) {
+            Ty.Struct(_) => Ok(ts.field_ty(ty, fl.index)),
+            Ty.Tuple(el) => Ok(ts.elem(el, fl.index)),
+            Ty.Slice(s) => if fl.index == 0 { ts.raw_ptr(s.to, s.mut_, false) } else { Ok(types.USIZE) },
+            _ => Err(Abort.Internal),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+
+/// A block under construction: its instructions are a chain through
+/// `FunctionBuilder.chain` (`first` / `last`: NONE when empty).
+pub const BlockBuild = struct {
+    pub first: u32,
+    pub last: u32,
+    pub count: u32,
+    pub term: ?Terminator,
+    pub merge_span: ?Span,
+    pub loop_span: ?Span,
+    pub iterations: Range,
+}
+
+/// One instruction of a block under construction.
+pub const InstLink = struct {
+    pub inst: Inst,
+    pub next: u32,
+}
+
+// port: cir.FunctionBuilder
+/// Builds the body of function `fn_id` (declared in the `Cir`); `finish`
+/// copies it into the arena.
+pub const FunctionBuilder = linear struct {
+    pub fn_id: FnId,
+    pub locals: List(Local),
+    pub params: List(u32),
+    pub blocks: List(BlockBuild),
+    chain: List(InstLink),
+    /// The block instructions are emitted into.
+    pub current: BlockId,
+
+    // port: cir.FunctionBuilder.__init__
+    /// A builder for the declared function `fn_id`, with its entry block.
+    pub fn init(alloc: Allocator, fn_id: FnId) Abort!FunctionBuilder {
+        var b = FunctionBuilder {
+            fn_id: fn_id,
+            locals: List(Local).init(alloc),
+            params: List(u32).init(alloc),
+            blocks: List(BlockBuild).init(alloc),
+            chain: List(InstLink).init(alloc),
+            current: 0,
+        }
+        errdefer b.deinit()
+        let e = b.new_block()?
+        b.current = e
+        Ok(b)
+    }
+
+    pub fn deinit(self: Self) void {
+        let FunctionBuilder { fn_id: _, locals, params, blocks, chain, current: _ } = self
+        locals.deinit()
+        params.deinit()
+        blocks.deinit()
+        chain.deinit()
+    }
+
+    // port: cir.FunctionBuilder.new_local
+    pub fn new_local(self: &mut Self, ty: TypeId, kind: LocalKind, name: ?Text, span: ?Span, mutable: bool) Abort!LocalId {
+        let id = u32.try_from(self.locals.len()) ?? return Err(Abort.Internal)
+        types.oom(self.locals.push(Local {
+            id: id,
+            ty: ty,
+            kind: kind,
+            name: name,
+            span: span,
+            mutable: mutable,
+            note: None,
+            referent: None,
+            topic: false,
+            held: false,
+        }))?
+        match kind {
+            LocalKind.Param => types.oom(self.params.push(id))?,
+            _ => {},
+        }
+        Ok(id)
+    }
+
+    /// Local `i`.
+    pub fn local(self: &Self, i: LocalId) ?&Local { self.locals.get(i as usize) }
+
+    /// Local `i`, to set its fields.
+    pub fn local_mut(self: &mut Self, i: LocalId) ?&mut Local { self.locals.get_mut(i as usize) }
+
+    /// The type of `p` in the function being built.
+    pub fn place_type(self: &Self, c: &Cir, ts: &mut Types, p: Place) Abort!TypeId {
+        let loc = self.local(p.local) ?? return Err(Abort.Internal)
+        c.proj_type(ts, loc.ty, p)
+    }
+
+    /// The type of `op` in the function being built.
+    pub fn operand_type(self: &Self, c: &Cir, ts: &mut Types, op: Operand) Abort!TypeId {
+        match op {
+            Operand.Const(k) => Ok((c.konst(k) ?? return Err(Abort.Internal)).ty),
+            Operand.Copy(p) => self.place_type(c, ts, p),
+            Operand.Move(p) => self.place_type(c, ts, p),
+        }
+    }
+
+    // port: cir.FunctionBuilder.new_block
+    pub fn new_block(self: &mut Self) Abort!BlockId {
+        let id = u32.try_from(self.blocks.len()) ?? return Err(Abort.Internal)
+        types.oom(self.blocks.push(BlockBuild {
+            first: NONE,
+            last: NONE,
+            count: 0,
+            term: None,
+            merge_span: None,
+            loop_span: None,
+            iterations: EMPTY,
+        }))?
+        Ok(id)
+    }
+
+    /// Block `b` under construction.
+    pub fn block_mut(self: &mut Self, b: BlockId) ?&mut BlockBuild { self.blocks.get_mut(b as usize) }
+
+    /// Block `b` under construction.
+    pub fn block(self: &Self, b: BlockId) ?&BlockBuild { self.blocks.get(b as usize) }
+
+    // port: cir.FunctionBuilder.switch_to
+    pub fn switch_to(self: &mut Self, b: BlockId) void { self.current = b }
+
+    // port: cir.FunctionBuilder.emit
+    /// Appends `inst` to the current block (`Internal` if it is terminated).
+    pub fn emit(self: &mut Self, inst: Inst) Abort!void {
+        let i = u32.try_from(self.chain.len()) ?? return Err(Abort.Internal)
+        let cur = self.current
+        let last = {
+            let b = self.blocks.get(cur as usize) ?? return Err(Abort.Internal)
+            if b.term.is_some() { return Err(Abort.Internal) }
+            b.last
+        }
+        types.oom(self.chain.push(InstLink { inst: inst, next: NONE }))?
+        if last != NONE {
+            let l = self.chain.get_mut(last as usize) ?? return Err(Abort.Internal)
+            l.next = i
+        }
+        let b = self.blocks.get_mut(cur as usize) ?? return Err(Abort.Internal)
+        if b.first == NONE { b.first = i }
+        b.last = i
+        b.count = b.count +% 1
+        Ok({})
+    }
+
+    // port: cir.FunctionBuilder.terminate
+    pub fn terminate(self: &mut Self, term: Terminator) Abort!void {
+        let b = self.blocks.get_mut(self.current as usize) ?? return Err(Abort.Internal)
+        if b.term.is_some() { return Err(Abort.Internal) }
+        b.term = Some(term)
+        Ok({})
+    }
+
+    // port: cir.FunctionBuilder.terminated
+    pub fn terminated(self: &Self) bool {
+        match self.blocks.get(self.current as usize) {
+            Some(b) => b.term.is_some(),
+            None => true,
+        }
+    }
+
+    /// Copies the body into `c` (function `fn_id`'s locals, params and
+    /// blocks) and frees the builder.
+    pub fn finish(self: Self, c: &mut Cir) Abort!FnId {
+        var me = self
+        errdefer me.deinit()
+        let fid = me.fn_id
+        let lstart = u32.try_from(c.locals.len()) ?? return Err(Abort.Internal)
+        let nl = u32.try_from(me.locals.len()) ?? return Err(Abort.Internal)
+        types.oom(c.locals.extend_from_slice(me.locals.as_slice()))?
+        let params = c.add_u32s(me.params.as_slice())?
+        let bstart = u32.try_from(c.blocks.len()) ?? return Err(Abort.Internal)
+        let nb = u32.try_from(me.blocks.len()) ?? return Err(Abort.Internal)
+        var k: u32 = 0
+        while k < nb {
+            let bb = *(me.blocks.get(k as usize) ?? return Err(Abort.Internal))
+            let istart = u32.try_from(c.insts.len()) ?? return Err(Abort.Internal)
+            var i = bb.first
+            while i != NONE {
+                let link = *(me.chain.get(i as usize) ?? return Err(Abort.Internal))
+                types.oom(c.insts.push(link.inst))?
+                i = link.next
+            }
+            types.oom(c.blocks.push(BasicBlock {
+                id: k,
+                insts: Range { start: istart, len: bb.count },
+                term: bb.term,
+                merge_span: bb.merge_span,
+                loop_span: bb.loop_span,
+                iterations: bb.iterations,
+            }))?
+            k = k + 1
+        }
+        let f = c.func_mut(fid) ?? return Err(Abort.Internal)
+        f.locals = Range { start: lstart, len: nl }
+        f.params = params
+        f.blocks = Range { start: bstart, len: nb }
+        me.deinit()
+        Ok(fid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "a builder's blocks and places land in the arena" {
+    var ts = Types.init(heap.page())?
+    errdefer ts.deinit()
+    var c = Cir.init(heap.page())
+    errdefer c.deinit()
+    let nm = c.add_text("f")?
+    let fid = c.declare(new_function(nm, nm, types.I32, None))?
+    var b = FunctionBuilder.init(heap.page(), fid)?
+    errdefer b.deinit()
+    let x = b.new_local(types.I32, LocalKind.Param, None, None, false)?
+    let t = b.new_local(types.I32, LocalKind.Temp, None, None, false)?
+    let bb1 = b.new_block()?
+    let one = c.int_op(1, types.I32)?
+    let add = c.add_text("add")?
+    b.emit(Inst.Assign(Assign {
+        dest: local_place(t),
+        value: Rvalue.BinOp(BinOp { op: add, lhs: Operand.Copy(local_place(x)), rhs: one, ty: types.I32, site: None }),
+        span: None,
+        proven: false,
+        raw: false,
+    }))?
+    b.terminate(Terminator.Goto(Goto { target: bb1, span: None }))?
+    b.switch_to(bb1)
+    b.terminate(Terminator.Return(Return { value: Some(Operand.Move(local_place(t))), span: None }))?
+    let _ = b.finish(&mut c)?
+    let f = *(c.func(fid) ?? return Err(error.Missing))
+    var order = List(BlockId).init(heap.page())
+    errdefer order.deinit()
+    c.reachable_blocks(&f, &mut order)?
+    let shape = f.locals.len == 2 and f.blocks.len == 2 and order.len() == 2
+    let e = *(c.entry(&f) ?? return Err(error.Missing))
+    let one_inst = c.inst_list(&e).len == 1
+    let ty = c.place_type(&mut ts, &f, local_place(x))?
+    order.deinit()
+    c.deinit()
+    ts.deinit()
+    testing.expect(shape and one_inst and ty == types.I32)?
+}
+
+test "places compare by projections" {
+    var c = Cir.init(heap.page())
+    errdefer c.deinit()
+    let p = local_place(3)
+    let a = c.field(p, 1, diagnostics.EMPTY)?
+    let d = c.deref(a)?
+    let a2 = c.field(p, 1, diagnostics.EMPTY)?
+    let other = c.index(p, 1)?
+    let ok = c.is_prefix_of(a, d) and c.place_eq(a, a2) and not c.overlaps(a, other)
+        and c.has_deref(d) and not c.has_deref(a)
+    c.deinit()
+    testing.expect(ok)?
+}
