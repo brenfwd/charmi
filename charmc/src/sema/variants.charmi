@@ -1,0 +1,1307 @@
+// sema.variants: enum values -- built-in and `.V` constructors, `error.Name`,
+// `T.name` values, `is_*` / `get` queries and the `map` / `map_err`
+// desugaring (phase 8j items 4 and 6; charmi0/sema.py ~14784, ~15436,
+// ~17190-17480, ~17782-17876).  `V(a, b)` builds `V((a, b))` (D-040); the
+// `map` desugaring's locals `$map_value`, `$map_fn`, `$map_in`,
+// `$map_other` take `new_local` ids in charmi0's call order (D-095).
+
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids.NodeId
+import ids.TypeId
+import sema.coerce
+import sema.temp8j_coerce as tc
+import sema.temp8j_coerce.ExprId
+import sema.temp8j_state.Body
+import sema.temp8j_state.add_name_source
+import sema.temp8j_state.error
+import sema.temp8j_state.say
+import sema.temp8j_state.say_nominal
+import sema.temp8j_state.say_text
+import sema.temp8j_state.say_ty
+import sema.temp8j_state.say_variant_name
+import sema.temp8j_state.take
+import sema.temp8j_state.tsm
+import sema.temp8j_variants as tv
+import sema.temp8j_variants.Args
+import sema.temp8j_variants.ArmId
+import sema.temp8j_variants.StmtId
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+fn no_labels() []Label { NO_LABELS[0..0] }
+
+fn no_notes() []Text { NO_NOTES[0..0] }
+
+fn report(b: &mut Body, code: []u8, m: Text, sp: Span, l: Text, help: ?Text) Abort!void {
+    error(b, code, m, sp, l, no_labels(), no_notes(), help)
+}
+
+fn label(b: &mut Body, s: []u8) Abort!Text {
+    say(b, s)?
+    take(b)
+}
+
+/// `t.args[k]` of a builtin enum.
+fn targ(b: &mut Body, t: TypeId, k: u32) TypeId {
+    match b.ts.enum_of(t) {
+        Some(e) => {
+            let a = e.args
+            b.ts.elem(a, k)
+        },
+        None => types.VOID,
+    }
+}
+
+fn is_builtin_option(b: &mut Body, t: TypeId) bool {
+    match b.ts.enum_of(t) {
+        Some(e) => match e.builtin {
+            types.Builtin.Option => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn error_set_info(b: &mut Body, t: TypeId) ?(bool, Text) {
+    match b.ts.error_set_of(t) {
+        Some(es) => Some((es.has_error, es.fn_name)),
+        None => None,
+    }
+}
+
+// from: sema.BUILTIN_VARIANTS
+/// `(is_result, variant)` of a built-in variant name.
+pub fn builtin_variant(name: []u8) ?(bool, u32) {
+    if mem.eql(u8, name, "Some") { return Some((false, types.SOME_VARIANT)) }
+    if mem.eql(u8, name, "None") { return Some((false, types.NONE_VARIANT)) }
+    if mem.eql(u8, name, "Ok") { return Some((true, types.OK_VARIANT)) }
+    if mem.eql(u8, name, "Err") { return Some((true, types.ERR_VARIANT)) }
+    None
+}
+
+// port-partial: sema.BodyChecker.is_variant_name_pat (8j in progress: callees are TEMP stubs)
+/// A bare `None` (or `Some`/`Ok`/`Err`) pattern naming the built-in variant
+/// (D-040).
+pub fn is_variant_name_pat(b: &mut Body, p: NodeId) Abort!bool {
+    match tv.bind_pat_name(b, p) {
+        Some(t) => {
+            var k: u32 = 0
+            let names: [4][]u8 = ["Some", "None", "Ok", "Err"]
+            for n in names {
+                if tv.text_is(b, t, n) { return is_builtin_variant(b, n) }
+            }
+            Ok(false)
+        },
+        None => Ok(false),
+    }
+}
+
+// port-partial: sema.BodyChecker.is_builtin_variant (8j in progress: callees are TEMP stubs)
+/// `Some`/`None`/`Ok`/`Err` not shadowed by a local or item.
+pub fn is_builtin_variant(b: &mut Body, name: []u8) Abort!bool {
+    if builtin_variant(name).is_none() { return Ok(false) }
+    tv.name_unbound(b, name)
+}
+
+// port-partial: sema.BodyChecker.variant_display (8j in progress: callees are TEMP stubs)
+/// Appends the variant's display: `parse.Error.TooLong` for a declared
+/// enum, the bare name otherwise.
+pub fn say_variant_display(b: &mut Body, et: TypeId, k: u32) Abort!void {
+    let plain = match b.ts.enum_of(et) {
+        Some(e) => match e.builtin {
+            types.Builtin.NoBuiltin => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if plain {
+        say_nominal(b, et)?
+        say(b, ".")?
+    }
+    say_variant_name(b, et, k)
+}
+
+// port-partial: sema.BodyChecker.infer_unused_args (8j in progress: callees are TEMP stubs)
+/// Check the arguments of a call that is an error for their own errors; a
+/// type argument or one typed only by the parameter is skipped (D-062,
+/// D-199, D-349).
+@recursive(max_depth = 1024)
+pub fn infer_unused_args(b: &mut Body, args: Args) Abort!void {
+    var i: u32 = 0
+    while i < args.len {
+        let a = tv.arg(b, args, i)
+        i = i + 1
+        if tv.is_type_arg(b, a)? { continue }
+        if tv.needs_expected_type(b, a) {
+            match tv.call_args(b, a) {
+                Some(inner) => infer_unused_args(b, inner)?,
+                None => {},
+            }
+            continue
+        }
+        let _ = coerce.expr_infer(b, a)?
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.infer_args (8j in progress: callees are TEMP stubs)
+pub fn infer_args(b: &mut Body, args: ?Args) Abort!void {
+    let a = match args {
+        Some(a) => a,
+        None => return Ok({}),
+    }
+    var i: u32 = 0
+    while i < a.len {
+        let n = tv.arg(b, a, i)
+        let _ = coerce.expr_infer(b, n)?
+        i = i + 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.args_span (8j in progress: callees are TEMP stubs)
+pub fn args_span(b: &mut Body, args: Args, sp: Span) Span {
+    if args.len == 0 { return sp }
+    let first = tv.arg(b, args, 0)
+    let last = tv.arg(b, args, args.len -% 1)
+    let fs = tv.node_span(b, first)
+    let ls = tv.node_span(b, last)
+    fs.to(&ls)
+}
+
+// port-partial: sema.BodyChecker.make_variant (8j in progress: callees are TEMP stubs)
+/// Variant `k` of the enum-like `et` with the payload written as `args`
+/// (None: no parentheses).  `V(a, b)` builds `V((a, b))` (D-040).
+pub fn make_variant(
+    b: &mut Body,
+    et: TypeId,
+    k: u32,
+    args: ?Args,
+    sp: Span,
+    name_span: Span,
+) Abort!ExprId {
+    let payload = types.variant_payload(&b.ts, et, k)
+    let a = match args {
+        Some(a) => a,
+        None => {
+            match payload {
+                Some(p) => {
+                    say(b, "`")?
+                    say_variant_display(b, et, k)?
+                    say(b, "` takes a payload of type `")?
+                    say_ty(b, p)?
+                    say(b, "`")?
+                    let m = take(b)?
+                    let l = label(b, "payload missing")?
+                    say(b, "write `")?
+                    say_variant_display(b, et, k)?
+                    say(b, "(...)`")?
+                    let hp = take(b)?
+                    report(b, "T002", m, name_span, l, Some(hp))?
+                    return tc.err_expr(b, sp)
+                },
+                None => return variant_value(b, et, k, None, sp),
+            }
+        },
+    }
+    let p = match payload {
+        Some(p) => p,
+        None => {
+            say(b, "`")?
+            say_variant_display(b, et, k)?
+            say(b, "` has no payload and cannot be called")?
+            let m = take(b)?
+            let l = label(b, "unit variant")?
+            say(b, "write `")?
+            say_variant_display(b, et, k)?
+            say(b, "` without parentheses")?
+            let hp = take(b)?
+            report(b, "T003", m, name_span, l, Some(hp))?
+            infer_args(b, args)?
+            return tc.err_expr(b, sp)
+        },
+    }
+    if a.len == 0 {
+        say(b, "`")?
+        say_variant_display(b, et, k)?
+        say(b, "` takes a payload of type `")?
+        say_ty(b, p)?
+        say(b, "`")?
+        let m = take(b)?
+        let l = label(b, "payload missing")?
+        report(b, "T002", m, sp, l, None)?
+        return tc.err_expr(b, sp)
+    }
+    var h: ExprId = 0
+    if a.len == 1 {
+        let a0 = tv.arg(b, a, 0)
+        h = coerce.expr_to(b, a0, p)?
+    } else {
+        let elems_run = match b.ts.kind(p) {
+            Ty.Tuple(el) => if el.len == a.len { Some(el) } else { None },
+            _ => None,
+        }
+        let run = match elems_run {
+            Some(r) => r,
+            None => {
+                say(b, "`")?
+                say_variant_display(b, et, k)?
+                say(b, "` takes one payload of type `")?
+                say_ty(b, p)?
+                say(b, "`, but ")?
+                put_u32(b, a.len)?
+                say(b, " values were given")?
+                let m = take(b)?
+                let l = label(b, "wrong payload")?
+                report(b, "T002", m, sp, l, None)?
+                infer_args(b, args)?
+                return tc.err_expr(b, sp)
+            },
+        }
+        var elems = List(ExprId).init(b.alloc)
+        errdefer elems.deinit()
+        var bad = false
+        var i: u32 = 0
+        while i < a.len {
+            let ai = tv.arg(b, a, i)
+            let et_i = b.ts.elem(run, i)
+            let el = coerce.expr_to(b, ai, et_i)?
+            let elt = tc.hty(b, el)
+            if tc.is_err(b, elt) { bad = true }
+            types.oom(elems.push(el))?
+            i = i + 1
+        }
+        if bad {
+            elems.deinit()
+            return tc.err_expr(b, sp)
+        }
+        let asp = args_span(b, a, sp)
+        h = tv.mk_tuple_lit(b, p, asp, elems.as_slice())?
+        elems.deinit()
+    }
+    let hty = tc.hty(b, h)
+    if tc.is_err(b, hty) { return tc.err_expr(b, sp) }
+    variant_value(b, et, k, Some(h), sp)
+}
+
+fn put_u32(b: &mut Body, n: u32) Abort!void {
+    var digits: [10]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i: usize = 10
+    var v = n
+    while true {
+        i = i -% 1
+        if i < 10 { digits[i] = 48 +% (v % 10).truncate(u8) }
+        v = v / 10
+        if v == 0 or i == 0 { break }
+    }
+    say(b, digits.slice(i, 10) ?? return Ok({}))
+}
+
+// port-partial: sema.BodyChecker.variant_value (8j in progress: callees are TEMP stubs)
+/// The HIR value of a variant; `?*T` values are pointers (D-067).
+pub fn variant_value(b: &mut Body, et: TypeId, k: u32, payload: ?ExprId, sp: Span) Abort!ExprId {
+    match b.ts.kind(et) {
+        Ty.RawPtr(_) => return match payload {
+            None => tc.mk_null_lit(b, et, sp),
+            Some(p) => tc.mk_coerce(b, et, sp, p, "ptr", false),
+        },
+        _ => {},
+    }
+    tc.mk_make_enum(b, et, sp, k, payload)
+}
+
+// port-partial: sema.BodyChecker.ctor_target (8j in progress: callees are TEMP stubs)
+/// The type a built-in variant builds from the expected type: the expected
+/// `?T` / `E!T` itself, or the payload of an expected `?(E!T)`.
+pub fn ctor_target(b: &mut Body, is_result: bool, expected: ?TypeId) ?TypeId {
+    let x = match expected {
+        Some(x) => x,
+        None => return None,
+    }
+    if tc.is_err(b, x) { return None }
+    if not is_result and types.is_option(&b.ts, x) { return Some(x) }
+    if is_result and types.is_result(&b.ts, x) { return Some(x) }
+    if is_builtin_option(b, x) {
+        let inner = targ(b, x, 0)
+        if not is_result and types.is_option(&b.ts, inner) { return Some(inner) }
+        if is_result and types.is_result(&b.ts, inner) { return Some(inner) }
+    }
+    None
+}
+
+// port-partial: sema.BodyChecker.check_builtin_ctor (8j in progress: callees are TEMP stubs)
+/// `Some(x)`, `None`, `Ok(v)`, `Err(e)` typed from the expected type
+/// (D-067); `Some(x)` alone infers `?T` from `x`.
+pub fn check_builtin_ctor(
+    b: &mut Body,
+    name: []u8,
+    args: ?Args,
+    sp: Span,
+    name_span: Span,
+    expected: ?TypeId,
+) Abort!ExprId {
+    let (is_result, k) = builtin_variant(name) ?? return Err(Abort.Internal)
+    match expected {
+        Some(x) => if tc.is_err(b, x) {
+            infer_args(b, args)?
+            return tc.err_expr(b, sp)
+        },
+        None => {},
+    }
+    match ctor_target(b, is_result, expected) {
+        Some(target) => return make_variant(b, target, k, args, sp, name_span),
+        None => {},
+    }
+    match args {
+        Some(a) => if mem.eql(u8, name, "Some") and a.len > 0 {
+            var h: ExprId = 0
+            if a.len == 1 {
+                let a0 = tv.arg(b, a, 0)
+                h = coerce.expr_infer(b, a0)?
+            } else {
+                var elems = List(ExprId).init(b.alloc)
+                errdefer elems.deinit()
+                var tys = List(TypeId).init(b.alloc)
+                errdefer tys.deinit()
+                var i: u32 = 0
+                while i < a.len {
+                    let ai = tv.arg(b, a, i)
+                    let el = coerce.expr_infer(b, ai)?
+                    types.oom(elems.push(el))?
+                    let t = tc.hty(b, el)
+                    types.oom(tys.push(t))?
+                    i = i + 1
+                }
+                var bad = false
+                for t in tys.as_slice() {
+                    if tc.is_err(b, t) { bad = true }
+                }
+                if bad {
+                    elems.deinit()
+                    tys.deinit()
+                    return tc.err_expr(b, sp)
+                }
+                let tt = tsm(b).tuple(tys.as_slice())?
+                let asp = args_span(b, a, sp)
+                h = tv.mk_tuple_lit(b, tt, asp, elems.as_slice())?
+                elems.deinit()
+                tys.deinit()
+            }
+            let hty = tc.hty(b, h)
+            if tc.is_err(b, hty) { return tc.err_expr(b, sp) }
+            if hty == types.NEVER {
+                return Ok(h)  // `Some(return 1)` diverges (D-063)
+            }
+            let opt = tv.option_of(b, hty)?
+            if tc.is_err(b, opt) { return tc.err_expr(b, sp) }
+            return variant_value(b, opt, k, Some(h), sp)
+        },
+        None => {},
+    }
+    infer_args(b, args)?
+    let dots = args.is_some() or not mem.eql(u8, name, "None")
+    match expected {
+        Some(x) => if x != types.VOID and x != types.NEVER {
+            say(b, "mismatched types: expected `")?
+            say_ty(b, x)?
+            say(b, "`, found `")?
+            say(b, name)?
+            if dots { say(b, "(...)")? }
+            say(b, if is_result { "` (a value of `E!T`)" } else { "` (a value of `?T`)" })?
+            let m = take(b)?
+            say(b, "expected `")?
+            say_ty(b, x)?
+            say(b, "`")?
+            let l = take(b)?
+            report(b, "T001", m, sp, l, None)?
+            return tc.err_expr(b, sp)
+        },
+        None => {},
+    }
+    say(b, "cannot infer the type of `")?
+    say(b, name)?
+    if dots { say(b, "(...)")? }
+    say(b, "`")?
+    let m = take(b)?
+    let l = label(b, "type unknown")?
+    let hp = label(
+        b,
+        if is_result {
+            "give it a type, e.g. `let r: MyError!u32 = Ok(1)` (decisions D-067)"
+        } else {
+            "give it a type, e.g. `let x: ?i32 = None` (decisions D-067)"
+        },
+    )?
+    report(b, "T018", m, sp, l, Some(hp))?
+    tc.err_expr(b, sp)
+}
+
+// port-partial: sema.BodyChecker.is_error_name (8j in progress: callees are TEMP stubs)
+/// `error.Name` (spec 5.5, 6.4; D-124): `error` names no local or item here.
+pub fn is_error_name(b: &mut Body, base: NodeId) Abort!bool {
+    let inner = tc.unparen(b, base)
+    if not tv.is_name(b, inner, "error") { return Ok(false) }
+    tv.name_unbound(b, "error")
+}
+
+// port-partial: sema.BodyChecker.check_error_name (8j in progress: callees are TEMP stubs)
+/// `error.Name` (D-124): a payload-less member of an inferred error set.
+pub fn check_error_name(b: &mut Body, e: NodeId, expected: ?TypeId) Abort!ExprId {
+    let (name, sp, name_span) = tv.field_parts(b, e)
+    let x = match expected {
+        Some(x) => x,
+        None => types.VOID,
+    }
+    if expected.is_some() and tc.is_err(b, x) { return tc.err_expr(b, sp) }
+    match error_set_info(b, x) {
+        Some((has_error, fn_name)) => if expected.is_some() and b.ts.enum_of(x).is_some() {
+            if is_own(b, x) {
+                // TEMP(8j): the source's span (SpanId) is 8h's mapping.
+                add_name_source(b, x, name)?
+                return mk_error_name_t(b, x, sp, name)
+            }
+            if coerce.set_unknown(b, expected, sp)? { return tc.err_expr(b, sp) }
+            say_text(b, name)?
+            let nm = take(b)?
+            let ki = types.variant_index_of(&b.ts, x, b.ds.pool.get(nm))
+            let k = match ki {
+                Some(k) => k,
+                None => {
+                    if not has_error {
+                        say(b, "no variant named `")?
+                        say_text(b, name)?
+                        say(b, "` in `")?
+                        say_ty(b, x)?
+                        say(b, "`")?
+                        let m = take(b)?
+                        let l = label(b, "unknown variant")?
+                        say(
+                            b,
+                            "`error.Name` adds a variant only to the error set of the `!T` function it is written in; `",
+                        )?
+                        say_nominal(b, x)?
+                        say(b, "` is inferred from `")?
+                        say_text(b, fn_name)?
+                        say(b, "` (decisions D-124)")?
+                        let hp = take(b)?
+                        report(b, "N004", m, name_span, l, Some(hp))?
+                    }
+                    return tc.err_expr(b, sp)
+                },
+            }
+            match types.variant_payload(&b.ts, x, k) {
+                Some(p) => {
+                    say(b, "`")?
+                    say_nominal(b, x)?
+                    say(b, ".")?
+                    say_text(b, name)?
+                    say(b, "` takes a payload of type `")?
+                    say_ty(b, p)?
+                    say(b, "`")?
+                    let m = take(b)?
+                    let l = label(b, "payload missing")?
+                    say(b, "write `")?
+                    say_nominal(b, x)?
+                    say(b, ".")?
+                    say_text(b, name)?
+                    say(b, "(...)`")?
+                    let hp = take(b)?
+                    report(b, "T002", m, sp, l, Some(hp))?
+                    return tc.err_expr(b, sp)
+                },
+                None => {},
+            }
+            return tc.mk_make_enum(b, x, sp, k, None)
+        },
+        None => {},
+    }
+    if expected.is_some() and tc.is_error_enum(b, x) {
+        say(b, "mismatched types: expected `")?
+        say_ty(b, x)?
+        say(b, "`, found the error name `error.")?
+        say_text(b, name)?
+        say(b, "`")?
+        let m = take(b)?
+        say(b, "expected `")?
+        say_ty(b, x)?
+        say(b, "`")?
+        let l = take(b)?
+        say(
+            b,
+            "`error.Name` is a member of an inferred error set (a function returning `!T`); for `",
+        )?
+        say_ty(b, x)?
+        say(b, "` write `")?
+        say_nominal(b, x)?
+        say(b, ".")?
+        say_text(b, name)?
+        say(b, "` or `.")?
+        say_text(b, name)?
+        say(b, "` (decisions D-124)")?
+        let hp = take(b)?
+        report(b, "T001", m, sp, l, Some(hp))?
+        return tc.err_expr(b, sp)
+    }
+    if expected.is_some() and types.is_result(&b.ts, x) and is_set_arg1(b, x) {
+        say(b, "mismatched types: expected `")?
+        say_ty(b, x)?
+        say(b, "`, found the error name `error.")?
+        say_text(b, name)?
+        say(b, "`")?
+        let m = take(b)?
+        say(b, "expected `")?
+        say_ty(b, x)?
+        say(b, "`")?
+        let l = take(b)?
+        say(b, "an error is returned as `Err(error.")?
+        say_text(b, name)?
+        say(b, ")`")?
+        let hp = take(b)?
+        report(b, "T001", m, sp, l, Some(hp))?
+        return tc.err_expr(b, sp)
+    }
+    say(b, "cannot infer the error set of `error.")?
+    say_text(b, name)?
+    say(b, "`")?
+    let m = take(b)?
+    let l = label(b, "error set unknown")?
+    say(
+        b,
+        "`error.Name` is a member of the error set inferred for a function returning `!T`: write `return Err(error.",
+    )?
+    say_text(b, name)?
+    say(b, "))` in such a function (decisions D-124)")?
+    let hp = take(b)?
+    report(b, "T018", m, sp, l, Some(hp))?
+    tc.err_expr(b, sp)
+}
+
+fn mk_error_name_t(b: &mut Body, t: TypeId, sp: Span, name: Text) Abort!ExprId {
+    say_text(b, name)?
+    let nm = take(b)?
+    tv.mk_error_name(b, t, sp, nm)
+}
+
+// port-partial: sema.BodyChecker.check_error_name_pat (8j in progress: callees are TEMP stubs)
+/// The pattern `error.Name`: variant `Name` of the inferred error set being
+/// matched (D-124).
+pub fn check_error_name_pat(b: &mut Body, p: NodeId, ty: TypeId, mode: []u8) Abort!tv.PatId {
+    let (name, psp) = tv.enum_pat_parts(b, p)
+    if tc.is_err(b, ty) {
+        tv.bind_error_names_of(b, p)?
+        let et = tv.err_type(b)
+        return tv.mk_pat_wild(b, psp, et)
+    }
+    if not types.is_error_set(&b.ts, ty) {
+        say(b, "mismatched types: expected `")?
+        say_ty(b, ty)?
+        say(b, "`, found the error-set pattern `error.")?
+        say_text(b, name)?
+        say(b, "`")?
+        let m = take(b)?
+        say(b, "expected `")?
+        say_ty(b, ty)?
+        say(b, "`")?
+        let l = take(b)?
+        say(b, "`error.Name` patterns match the variants of an inferred error set; write `.")?
+        say_text(b, name)?
+        say(b, "` for a variant of an enum (decisions D-124)")?
+        let hp = take(b)?
+        report(b, "T001", m, psp, l, Some(hp))?
+        tv.bind_error_names_of(b, p)?
+        let et = tv.err_type(b)
+        return tv.mk_pat_wild(b, psp, et)
+    }
+    tv.check_variant_pat_dot(b, p, ty, mode)
+}
+
+// port-partial: sema.BodyChecker.check_dot_variant (8j in progress: callees are TEMP stubs)
+/// `.Red` / `.Circle(r)`: a variant of the expected enum type (or of the
+/// payload of an expected `?E`); `.Name` where this function's own error
+/// set is expected is `error.Name` (D-124).
+pub fn check_dot_variant(
+    b: &mut Body,
+    name: Text,
+    args: ?Args,
+    sp: Span,
+    name_span: Span,
+    expected: ?TypeId,
+) Abort!ExprId {
+    match coerce.own_error_set(b) {
+        Some(own) => if is_some_eq(expected, own) and types.is_error_set(&b.ts, own) {
+            if args.is_none() {
+                add_name_source(b, own, name)?
+                return mk_error_name_t(b, own, sp, name)
+            }
+            infer_args(b, args)?
+            say(b, "`.")?
+            say_text(b, name)?
+            say(b, "(...)` cannot name a variant of `")?
+            say_nominal(b, own)?
+            say(b, "`: its variants are still being inferred")?
+            let m = take(b)?
+            let l = label(b, "variant unknown")?
+            say(b, "build the variant of its error enum, `Err(MyError.")?
+            say_text(b, name)?
+            say(b, "(..))`; a payload-less `.")?
+            say_text(b, name)?
+            say(b, "` or `error.")?
+            say_text(b, name)?
+            say(b, "` adds a new name (decisions D-124)")?
+            let hp = take(b)?
+            report(b, "T018", m, sp, l, Some(hp))?
+            return tc.err_expr(b, sp)
+        },
+        None => {},
+    }
+    var unknown = coerce.set_unknown(b, expected, sp)?
+    if not unknown {
+        match expected {
+            Some(x) => if is_builtin_option(b, x) {
+                let inner = targ(b, x, 0)
+                unknown = coerce.set_unknown(b, Some(inner), sp)?
+            },
+            None => {},
+        }
+    }
+    if unknown {
+        infer_args(b, args)?  // T031 (once per set and body): nothing more (D-124)
+        return tc.err_expr(b, sp)
+    }
+    say_text(b, name)?
+    let nm = take(b)?
+    var target: ?TypeId = None
+    match expected {
+        Some(x) => {
+            if types.is_enum_like(&b.ts, x) and
+                types.variant_index_of(&b.ts, x, b.ds.pool.get(nm)).is_some() {
+                target = Some(x)
+            } else if is_builtin_option(b, x) {
+                let inner = targ(b, x, 0)
+                if types.is_enum_like(&b.ts, inner) and
+                    types.variant_index_of(&b.ts, inner, b.ds.pool.get(nm)).is_some() {
+                    target = Some(inner)
+                }
+            }
+        },
+        None => {},
+    }
+    let t = match target {
+        Some(t) => t,
+        None => {
+            infer_args(b, args)?
+            match expected {
+                Some(x) => {
+                    if tc.is_err(b, x) { return tc.err_expr(b, sp) }
+                    match error_set_info(b, x) {
+                        Some((has_error, _)) => if has_error {
+                            return tc.err_expr(b, sp)  // the set may miss it (no cascade)
+                        },
+                        None => {},
+                    }
+                    if types.is_enum_like(&b.ts, x) {
+                        say(b, "no variant named `")?
+                        say_text(b, name)?
+                        say(b, "` in `")?
+                        say_ty(b, x)?
+                        say(b, "`")?
+                        let m = take(b)?
+                        let l = label(b, "unknown variant")?
+                        report(b, "N004", m, name_span, l, None)?
+                        return tc.err_expr(b, sp)
+                    }
+                },
+                None => {},
+            }
+            say(b, "cannot infer the enum type of `.")?
+            say_text(b, name)?
+            say(b, "`")?
+            let m = take(b)?
+            let l = label(b, "type unknown")?
+            say(b, "write `Type.")?
+            say_text(b, name)?
+            say(b, "`, or use it where an enum value is expected (decisions D-067)")?
+            let hp = take(b)?
+            report(b, "T018", m, sp, l, Some(hp))?
+            return tc.err_expr(b, sp)
+        },
+    }
+    let k = types.variant_index_of(&b.ts, t, b.ds.pool.get(nm)) ?? return Err(Abort.Internal)
+    tv.check_variant_visible(b, t, nm, name_span)?
+    make_variant(b, t, k, args, sp, name_span)
+}
+
+// port-partial: sema.BodyChecker.check_assoc_value (8j in progress: callees are TEMP stubs)
+/// `T.name` for a type `T`: a variant, then an associated item, then a
+/// reflection member (spec 3.2; D-154).
+pub fn check_assoc_value(b: &mut Body, tp: TypeId, e: NodeId) Abort!ExprId {
+    let (name, sp, name_span) = tv.field_parts(b, e)
+    if tc.is_err(b, tp) { return tc.err_expr(b, sp) }
+    match tv.bound_assoc_value(b, e, tp)? {
+        Some(h) => return Ok(h),  // what the definition check bound (D-199)
+        None => {},
+    }
+    if b.ts.enum_of(tp).is_some() {
+        say_text(b, name)?
+        let nm = take(b)?
+        match b.ts.variant_index(tp, b.ds.pool.get(nm)) {
+            Some(k) => return make_variant(b, tp, k, None, sp, name_span),
+            None => {},
+        }
+    }
+    // TEMP(8s/8o): the constrained, interface, reflection and associated
+    // item branches (sema.py ~14800-14855) are in one stub until their
+    // callees land; an associated fn comes back as its symbol.
+    let (h, fsym) = tv.assoc_value_rest(b, tp, e)?
+    match h {
+        Some(h) => Ok(h),
+        None => match fsym {
+            Some(s) => tv.fn_value(b, s, sp, tp, e),
+            None => tc.err_expr(b, sp),
+        },
+    }
+}
+
+// port-partial: sema.BodyChecker.check_variant_query (8j in progress: callees are TEMP stubs)
+/// `o.is_some()` / `is_none()` on `?T`, `r.is_ok()` / `is_err()` on `E!T`:
+/// a by-reference `match` (nothing is consumed).
+pub fn check_variant_query(
+    b: &mut Body,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    name_span: Span,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    var k: i64 = -1
+    if mem.eql(u8, name, "is_some") or mem.eql(u8, name, "is_none") {
+        if types.is_option(&b.ts, st) {
+            k = if mem.eql(u8, name, "is_none") {
+                types.NONE_VARIANT as i64
+            } else {
+                types.SOME_VARIANT as i64
+            }
+        }
+    } else if types.is_result(&b.ts, st) {
+        k = if mem.eql(u8, name, "is_err") {
+            types.ERR_VARIANT as i64
+        } else {
+            types.OK_VARIANT as i64
+        }
+    }
+    if k < 0 {
+        say(b, "no method named `")?
+        say(b, name)?
+        say(b, "` on type `")?
+        say_ty(b, st)?
+        say(b, "`")?
+        let m = take(b)?
+        let l = label(b, "method not found")?
+        let st_res = types.is_result(&b.ts, st)
+        let hp = label(
+            b,
+            if st_res {
+                "`E!T` values have `is_ok()` and `is_err()`"
+            } else {
+                "`?T` values have `is_some()` and `is_none()`"
+            },
+        )?
+        report(b, "N004", m, name_span, l, Some(hp))?
+        infer_args(b, Some(args))?
+        return tc.err_expr(b, esp)
+    }
+    let kk = k.truncate(u32)
+    if args.len != 0 {
+        say(b, "`")?
+        say(b, name)?
+        say(b, "` takes no arguments")?
+        let m = take(b)?
+        let l = label(b, "expected no arguments")?
+        report(b, "T002", m, esp, l, None)?
+        infer_args(b, Some(args))?
+        return tc.err_expr(b, esp)
+    }
+    var place = cur
+    if not tc.is_place(b, cur) {
+        if types.is_linear(tsm(b), st)? {
+            tc.report_linear_temp_borrow(b, cur)?
+            return tc.err_expr(b, esp)
+        }
+        let csp = tc.hspan(b, cur)
+        let rt = tsm(b).ref_to(st, false)?
+        let a = tc.mk_addr_of(b, rt, csp, cur, false)?
+        place = tc.mk_deref(b, st, csp, a)?
+    }
+    var sub: ?tv.PatId = None
+    match types.variant_payload(&b.ts, st, kk) {
+        Some(pt) => { sub = Some(tv.mk_pat_wild(b, name_span, pt)?) },
+        None => {},
+    }
+    let p1 = tv.mk_pat_variant(b, name_span, st, kk, sub)?
+    let t1 = tv.mk_bool_lit(b, esp, true)?
+    let a1 = tv.mk_arm(b, p1, t1, esp)?
+    let p2 = tv.mk_pat_wild(b, name_span, st)?
+    let f2 = tv.mk_bool_lit(b, esp, false)?
+    let a2 = tv.mk_arm(b, p2, f2, esp)?
+    let arms: [2]ArmId = [a1, a2]
+    tv.mk_match(b, types.BOOL, esp, place, arms[0..2], name_span, "ref")
+}
+
+fn t002_count(b: &mut Body, name: []u8, want: u32, given: u32, sp: Span) Abort!void {
+    let plural: []u8 = if want == 1 { "" } else { "s" }
+    say(b, "`")?
+    say(b, name)?
+    say(b, "` takes ")?
+    put_u32(b, want)?
+    say(b, " argument")?
+    say(b, plural)?
+    say(b, " but ")?
+    put_u32(b, given)?
+    say(b, if given == 1 { " was given" } else { " were given" })?
+    let m = take(b)?
+    say(b, "expected ")?
+    put_u32(b, want)?
+    say(b, " argument")?
+    say(b, plural)?
+    let l = take(b)?
+    report(b, "T002", m, sp, l, None)
+}
+
+// port-partial: sema.BodyChecker.check_get (8j in progress: callees are TEMP stubs)
+/// `xs.get(i)`: `?&T`, None when `i >= xs.len`; `xs.slice(a, b)`: `?[]T`,
+/// None unless `a <= b <= xs.len` (spec 5.3).
+pub fn check_get(
+    b: &mut Body,
+    esp: Span,
+    args: Args,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!ExprId {
+    let is_slice = mem.eql(u8, name, "slice") or mem.eql(u8, name, "slice_mut")
+    let want: u32 = if is_slice { 2 } else { 1 }
+    let is_mut = mem.eql(u8, name, "get_mut") or mem.eql(u8, name, "slice_mut")
+    if args.len != want {
+        t002_count(b, name, want, args.len, esp)?
+        infer_args(b, Some(args))?
+        return tc.err_expr(b, esp)
+    }
+    var idxs: [2]ExprId = [0, 0]
+    var i: u32 = 0
+    while i < want {
+        let a = tv.arg(b, args, i)
+        let ix = coerce.index_operand(b, a)?
+        if i < 2 { idxs[i as usize] = ix }
+        i = i + 1
+    }
+    i = 0
+    while i < want {
+        if i < 2 {
+            let t = tc.hty(b, idxs[i as usize])
+            if tc.is_err(b, t) { return tc.err_expr(b, esp) }
+        }
+        i = i + 1
+    }
+    let idx = idxs[0]
+    var base = cur
+    var elem = types.VOID
+    let csp = tc.hspan(b, cur)
+    match b.ts.kind(st) {
+        Ty.Slice(s) => {
+            if not (s.mut_ and tc.is_place(b, cur)) {
+                base = coerce.use_value(b, cur)?  // a `[]mut T` place is reborrowed (phase 5b)
+            }
+            elem = s.to
+        },
+        Ty.Array(a) => {
+            elem = a.elem
+            let rty = tc.hty(b, recv)
+            let shared_ref = match b.ts.kind(rty) {
+                Ty.Ref(r) => not r.mut_ and r.to == st,
+                _ => false,
+            }
+            if shared_ref {
+                base = recv
+            } else {
+                if not tc.is_place(b, cur) and types.is_linear(tsm(b), st)? {
+                    tc.report_linear_temp_borrow(b, cur)?
+                    return tc.err_expr(b, esp)
+                }
+                let rt = tsm(b).ref_to(st, false)?
+                base = tc.mk_addr_of(b, rt, csp, cur, false)?
+            }
+        },
+        _ => return Err(Abort.Internal),
+    }
+    if is_slice {
+        let slt = tsm(b).slice(elem, is_mut)?
+        let sty = tv.option_of(b, slt)?
+        if tv.always_diverges(b, idxs[0]) {
+            let before: [1]ExprId = [base]
+            return tv.diverging_after(b, before[0..1], idxs[0], esp)
+        }
+        if tv.always_diverges(b, idxs[1]) {
+            let before: [2]ExprId = [base, idxs[0]]
+            return tv.diverging_after(b, before[0..2], idxs[1], esp)
+        }
+        return tv.mk_slice_get(b, sty, esp, base, idxs[0], idxs[1])
+    }
+    let rt = tsm(b).ref_to(elem, is_mut)?
+    let ty = tv.option_of(b, rt)?
+    if tc.is_err(b, ty) { return tc.err_expr(b, esp) }
+    if tv.always_diverges(b, idx) {
+        let before: [1]ExprId = [base]
+        return tv.diverging_after(b, before[0..1], idx, esp)
+    }
+    tv.mk_index_get(b, ty, esp, base, idx)
+}
+
+// port-partial: sema.BodyChecker.check_map (8j in progress: callees are TEMP stubs)
+/// `o.map(f)` on `?T`, `r.map(f)` / `r.map_err(f)` on `E!T` (D-095),
+/// desugared into `{ let $map_value = r; var $map_fn = f; match
+/// $map_value { .. } }`.  `f` must not be linear (L009).
+pub fn check_map(
+    b: &mut Body,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    name_span: Span,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    if args.len != 1 {
+        t002_count(b, name, 1, args.len, esp)?
+        infer_unused_args(b, args)?
+        return tc.err_expr(b, esp)
+    }
+    let csp = tc.hspan(b, cur)
+    var v = cur
+    if tc.is_place(b, v) and not types.is_copyable(tsm(b), st)? {
+        if not coerce.check_move_out(b, v, true)? {
+            infer_unused_args(b, args)?
+            return tc.err_expr(b, esp)
+        }
+    } else if not tc.is_place(b, v) {
+        v = coerce.use_value(b, v)?
+    }
+    let a0 = tv.arg(b, args, 0)
+    var fh = tc.check_expr(b, a0, None)?
+    let fty0 = tc.hty(b, fh)
+    if tc.is_err(b, fty0) { return tc.err_expr(b, esp) }
+    if fty0 == types.NEVER {
+        // The receiver is evaluated first (D-095), then `f` diverges.
+        if tc.is_place(b, v) {
+            let before: [1]ExprId = [v]
+            return tv.diverging_after(b, before[0..1], fh, esp)
+        }
+        let held = tv.new_local(b, "$map_value", st, false, csp)?
+        let pb = tv.mk_pat_bind(b, csp, st, held)?
+        let s = tv.mk_let(b, csp, pb, v)?
+        let stmts: [1]StmtId = [s]
+        return tv.mk_block(b, types.NEVER, esp, stmts[0..1], fh)
+    }
+    fh = coerce.materialize(b, fh, None)?
+    let fsp = tc.hspan(b, fh)
+    let fty = tc.hty(b, fh)
+    let (params, out_t) = match tv.callable_sig(b, fh)? {
+        Some(s) => s,
+        None => {
+            say(b, "`")?
+            say(b, name)?
+            say(b, "` needs a function or closure, found `")?
+            say_ty(b, fty)?
+            say(b, "`")?
+            let m = take(b)?
+            let l = label(b, "not callable")?
+            report(b, "T001", m, fsp, l, None)?
+            return tc.err_expr(b, esp)
+        },
+    }
+    // TEMP(8j calls): `callable_sig`'s parameter list is a tuple type here.
+    let nparams = match b.ts.kind(params) {
+        Ty.Tuple(el) => el.len,
+        _ => 0,
+    }
+    let prun = match b.ts.kind(params) {
+        Ty.Tuple(el) => el,
+        _ => types.Elems { start: 0, len: 0 },
+    }
+    var i: u32 = 0
+    while i < nparams {
+        let pt = b.ts.elem(prun, i)
+        if tc.is_err(b, pt) {
+            return tc.err_expr(b, esp)  // reported where the callable was written
+        }
+        i = i + 1
+    }
+    if tc.is_err(b, out_t) { return tc.err_expr(b, esp) }
+    if map_receiver_error(b, fh, name)? { return tc.err_expr(b, esp) }
+    var hit_k = types.SOME_VARIANT
+    if types.is_result(&b.ts, st) {
+        hit_k = if mem.eql(u8, name, "map_err") { types.ERR_VARIANT } else { types.OK_VARIANT }
+    }
+    let in_t = types.variant_payload(&b.ts, st, hit_k) ?? return Err(Abort.Internal)
+    if nparams != 1 {
+        say(b, "the function passed to `")?
+        say(b, name)?
+        say(b, "` must take 1 argument, but it takes ")?
+        put_u32(b, nparams)?
+        let m = take(b)?
+        say(b, "called with the `")?
+        say_variant_name(b, st, hit_k)?
+        say(b, "` payload")?
+        let l = take(b)?
+        report(b, "T002", m, fsp, l, None)?
+        return tc.err_expr(b, esp)
+    }
+    let p0 = b.ts.elem(prun, 0)
+    let probe_local = tv.raw_local(b, "$probe", in_t, false, fsp)?
+    let probe = tv.mk_local_ref(b, in_t, fsp, probe_local)?
+    if not coerce.coerces_to(b, probe, p0)? {
+        say(b, "the function passed to `")?
+        say(b, name)?
+        say(b, "` takes `")?
+        say_ty(b, p0)?
+        say(b, "`, but the `")?
+        say_variant_name(b, st, hit_k)?
+        say(b, "` payload of `")?
+        say_ty(b, st)?
+        say(b, "` is `")?
+        say_ty(b, in_t)?
+        say(b, "`")?
+        let m = take(b)?
+        say(b, "expected a function taking `")?
+        say_ty(b, in_t)?
+        say(b, "`")?
+        let l = take(b)?
+        report(b, "T001", m, fsp, l, None)?
+        return tc.err_expr(b, esp)
+    }
+    if types.is_linear(tsm(b), fty)? {
+        say(b, "linear closure passed to `")?
+        say(b, name)?
+        say(b, "`, which calls it only if the value is `")?
+        say_variant_name(b, st, hit_k)?
+        say(b, "`")?
+        let m = take(b)?
+        let l = label(b, "a linear closure must be called exactly once")?
+        say(b, "`")?
+        say(b, name)?
+        say(
+            b,
+            "` may not call it (no implicit drops), so it needs a non-linear closure or `fn`; `match` on the value and call the closure in every arm instead (decisions D-092, D-095)",
+        )?
+        let hp = take(b)?
+        report(b, "L009", m, fsp, l, Some(hp))?
+        return tc.err_expr(b, esp)
+    }
+    if out_t == types.NEVER {
+        say(b, "the function passed to `")?
+        say(b, name)?
+        say(b, "` returns `never`")?
+        let m = take(b)?
+        let l = label(b, "returns `never`")?
+        let hp = label(b, "`match` on the value instead")?
+        report(b, "T015", m, fsp, l, Some(hp))?
+        return tc.err_expr(b, esp)
+    }
+    var new_ty = types.VOID
+    if types.is_option(&b.ts, st) {
+        new_ty = tv.option_of(b, out_t)?
+    } else if mem.eql(u8, name, "map") {
+        let e1 = targ(b, st, 1)
+        new_ty = tv.result_of(b, out_t, e1)?
+    } else {
+        let o0 = targ(b, st, 0)
+        new_ty = tv.result_of(b, o0, out_t)?
+    }
+    let span = esp
+    var stmts = List(StmtId).init(b.alloc)
+    errdefer stmts.deinit()
+    let recv_local = tv.new_local(b, "$map_value", st, false, csp)?
+    let rpb = tv.mk_pat_bind(b, csp, st, recv_local)?
+    let s0 = tv.mk_let(b, csp, rpb, v)?
+    types.oom(stmts.push(s0))?
+    var target = fh
+    if not tv.is_fn_ref(b, fh) {
+        // `var`: a closure whose call takes `&mut self` is borrowed mutably.
+        let f_local = tv.new_local(b, "$map_fn", fty, true, fsp)?
+        let fpb = tv.mk_pat_bind(b, fsp, fty, f_local)?
+        let fv = coerce.use_value(b, fh)?
+        let s1 = tv.mk_let(b, fsp, fpb, fv)?
+        types.oom(stmts.push(s1))?
+        target = tv.mk_local_ref(b, fty, fsp, f_local)?
+    }
+    let hit_local = tv.new_local(b, "$map_in", in_t, false, span)?
+    let hit_ref = tv.mk_local_ref(b, in_t, span, hit_local)?
+    let called = tv.call_hir1(b, target, hit_ref, span, fsp)?
+    let hpb = tv.mk_pat_bind(b, span, in_t, hit_local)?
+    let hit_pat = tv.mk_pat_variant(b, span, st, hit_k, Some(hpb))?
+    let hv = variant_value(b, new_ty, hit_k, Some(called), span)?
+    let arm1 = tv.mk_arm(b, hit_pat, hv, span)?
+    let other_k = 1 -% hit_k
+    var other_pat: tv.PatId = 0
+    var other_val: ExprId = 0
+    match types.variant_payload(&b.ts, st, other_k) {
+        Some(other_t) => {
+            let other_local = tv.new_local(b, "$map_other", other_t, false, span)?
+            let opb = tv.mk_pat_bind(b, span, other_t, other_local)?
+            other_pat = tv.mk_pat_variant(b, span, st, other_k, Some(opb))?
+            let oref = tv.mk_local_ref(b, other_t, span, other_local)?
+            other_val = variant_value(b, new_ty, other_k, Some(oref), span)?
+        },
+        None => {
+            other_pat = tv.mk_pat_variant(b, span, st, other_k, None)?
+            other_val = variant_value(b, new_ty, other_k, None, span)?
+        },
+    }
+    let arm2 = tv.mk_arm(b, other_pat, other_val, span)?
+    let arms: [2]ArmId = [arm1, arm2]
+    let scrut = tv.mk_local_ref(b, st, span, recv_local)?
+    let m = tv.mk_match(b, new_ty, span, scrut, arms[0..2], name_span, "")?
+    let r = tv.mk_block(b, new_ty, span, stmts.as_slice(), m)
+    stmts.deinit()
+    r
+}
+
+// port-partial: sema.BodyChecker.map_receiver_error (8j in progress: callees are TEMP stubs)
+/// The receiver adjustment the desugared call of `fh` needs, checked up
+/// front: through a reference, a by-value call cannot move a non-copyable
+/// callable out (L011); a `&mut self` call needs no shared reference on the
+/// way (T006).  True if reported.
+pub fn map_receiver_error(b: &mut Body, fh: ExprId, name: []u8) Abort!bool {
+    var t = tc.hty(b, fh)
+    let fsp = tc.hspan(b, fh)
+    var depth: u32 = 0
+    var shared = false
+    while true {
+        match b.ts.kind(t) {
+            Ty.Ref(r) => {
+                if not r.mut_ { shared = true }
+                t = r.to
+                depth = depth +% 1
+            },
+            _ => break,
+        }
+    }
+    if depth == 0 {
+        return Ok(false)  // by value: `$map_fn` owns it and is a `var`
+    }
+    // kind: 0 none, 1 value, 2 mut
+    var kind: u32 = 0
+    let is_closure = b.ts.closure_of(t).is_some()
+    match b.ts.closure_of(t) {
+        Some(info) => {
+            kind = match info.self_kind {
+                types.SelfKind.Value => 1,
+                types.SelfKind.Mut => 2,
+                _ => 0,
+            }
+        },
+        None => {},
+    }
+    if not is_closure {
+        match tv.call_method_self_kind(b, t)? {
+            Some(k) => {
+                if mem.eql(u8, k, "value") { kind = 1 }
+                if mem.eql(u8, k, "mut") { kind = 2 }
+            },
+            None => {},
+        }
+    }
+    let what: []u8 = if is_closure { "closure" } else { "value" }
+    let long = tc.source_text_long(b, fsp)  // TEMP(8j): charmi0's limit here is 40, not 30
+    if kind == 1 and not types.is_copyable(tsm(b), t)? {
+        let lin = types.is_linear(tsm(b), t)?
+        let lin_word: []u8 = if lin { "linear " } else { "" }
+        if lin {
+            say(b, "a linear ")?
+            say(b, what)?
+            say(b, " is consumed by its call, so `")?
+            say(b, name)?
+            say(
+                b,
+                "` would need it by value, which is L009 (it may not call it); `match` on the value and call it in every arm instead (decisions D-092, D-095)",
+            )?
+        } else {
+            say(b, "a ")?
+            say(b, what)?
+            say(
+                b,
+                " whose call takes it by value can only be called through a value it owns (decisions D-013)",
+            )?
+        }
+        let hp = take(b)?
+        say(b, "`")?
+        say(b, name)?
+        say(b, "` cannot call the ")?
+        say(b, lin_word)?
+        say(b, what)?
+        say(b, " behind ")?
+        say_ref_text(b, fsp, long)?
+        say(b, ": its call takes `")?
+        say_ty(b, t)?
+        say(b, "` by value, which cannot be moved out from behind a reference")?
+        let m = take(b)?
+        let l = label(b, "a reference to a callable that is consumed by its call")?
+        report(b, "L011", m, fsp, l, Some(hp))?
+        return Ok(true)
+    }
+    if kind == 2 and shared {
+        say(b, "`")?
+        say(b, name)?
+        say(b, "` cannot call the ")?
+        say(b, what)?
+        say(b, " behind ")?
+        say_ref_text(b, fsp, long)?
+        say(b, ": its call takes `&mut self`, but ")?
+        say_ref_text(b, fsp, long)?
+        say(b, " only gives shared access")?
+        let m = take(b)?
+        let l = label(b, "behind a `&` reference")?
+        say(b, "pass a `&mut` reference to it, or the ")?
+        say(b, what)?
+        say(b, " itself (decisions D-014, D-095)")?
+        let hp = take(b)?
+        report(b, "T006", m, fsp, l, Some(hp))?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+fn say_ref_text(b: &mut Body, sp: Span, long: bool) Abort!void {
+    if long { return say(b, "this reference") }
+    say(b, "`")?
+    tc.say_source(b, sp)?
+    say(b, "`")
+}
+
+fn is_own(b: &mut Body, x: TypeId) bool {
+    match coerce.own_error_set(b) {
+        Some(o) => o == x,
+        None => false,
+    }
+}
+
+fn is_some_eq(x: ?TypeId, t: TypeId) bool {
+    match x {
+        Some(v) => v == t,
+        None => false,
+    }
+}
+
+fn is_set_arg1(b: &mut Body, x: TypeId) bool {
+    let a = targ(b, x, 1)
+    types.is_error_set(&b.ts, a)
+}
