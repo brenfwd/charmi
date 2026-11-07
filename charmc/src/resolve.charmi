@@ -321,6 +321,9 @@ pub const Resolve = linear struct {
     pub plan_mods: List(PlanModule),
     /// `ModuleScope.clash_reported`: (module, import start) pairs.
     clash_reported: List(u64),
+    /// `ModuleGraph.shadow_reported` / `case_reported` (membership only).
+    shadow_reported: List(u64),
+    case_reported: List(u64),
     /// `StarImport.modules`: (star index, key) -> `Import` symbol.
     star_modules: OrderedMap(u64, SymId),
     /// `ModuleGraph.by_real_path` / `by_module_path`: text -> module.
@@ -343,6 +346,8 @@ pub const Resolve = linear struct {
             plans: List(ImportPlan).init(alloc),
             plan_mods: List(PlanModule).init(alloc),
             clash_reported: List(u64).init(alloc),
+            shadow_reported: List(u64).init(alloc),
+            case_reported: List(u64).init(alloc),
             star_modules: OrderedMap(u64, SymId).init(alloc),
             by_real_path: OrderedMap(u32, ModId).init(alloc),
             by_module_path: OrderedMap(u32, ModId).init(alloc),
@@ -365,6 +370,8 @@ pub const Resolve = linear struct {
             plans,
             plan_mods,
             clash_reported,
+            shadow_reported,
+            case_reported,
             star_modules,
             by_real_path,
             by_module_path,
@@ -382,6 +389,8 @@ pub const Resolve = linear struct {
         plans.deinit()
         plan_mods.deinit()
         clash_reported.deinit()
+        shadow_reported.deinit()
+        case_reported.deinit()
         star_modules.deinit()
         by_real_path.deinit()
         by_module_path.deinit()
@@ -1604,7 +1613,13 @@ pub fn find_module(
         Some(f) => Some(*f),
         None => None,
     }
+    let shadow = warn_shadowed(r, ds, sp, segs, &found, span)
     found.deinit()
+    shadow?
+    match first {
+        Some(f) => case_clash(env, r, ds, f.path, span)?,
+        None => {},
+    }
     match first {
         Some(f) => {
             let m = load_module(env, r, ds, a, sp, f.root, f.path, segs, span)?
@@ -2318,6 +2333,7 @@ pub fn resolve(
             let _ = find_module(env, r, ds, a, sp, segs.as_slice(), None)?
             segs.deinit()
         }
+        check_package_decl(r, a, ds, i)?
         var decls = List(NodeId).init(ds.alloc())
         errdefer decls.deinit()
         for it in a.list(items) {
@@ -2587,6 +2603,356 @@ pub fn format_modules(
         oom(out.extend_from_slice("]\n"))?
     }
     view.deinit()
+    Ok({})
+}
+
+// port-partial: resolve.link_name (8g in progress)
+/// The link name of a Charmi function: `charmi.` + its module's link
+/// prefix + the qualified name, link-safe (D-085, D-147, D-185).
+pub fn link_name(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)) Abort!void {
+    let x = r.sym(s) ?? return Err(Abort.Internal)
+    oom(out.extend_from_slice("charmi."))?
+    if x.module != NONE {
+        let ms = r.module(x.module) ?? return Err(Abort.Internal)
+        oom(out.extend_from_slice(ds.get_text(ms.link_prefix)))?
+    }
+    var qual = x.name
+    match x.kind {
+        SymKind.Fn(f) => { qual = f.qual_name },
+        _ => {},
+    }
+    if x.has_link_qual { qual = x.link_qual }
+    link_safe(ds.get_text(qual), out)
+}
+
+// port-partial: resolve.import_by_path (8g in progress)
+/// The module import of `m` whose module's path is `path` (`a.b`): the
+/// target of a fully qualified path `a.b.x` (D-178).
+pub fn import_by_path(r: &Resolve, ds: &Diagnostics, m: ModId, path: []u8) ?SymId {
+    for x in r.imports.as_slice() {
+        if (x >> 32).truncate(u32) != m { continue }
+        let s = x.truncate(u32)
+        let sy = r.sym(s) ?? continue
+        match sy.kind {
+            SymKind.Import(i) => {
+                if i.target != NONE {
+                    let t = r.module(i.target) ?? continue
+                    if mem.eql(u8, ds.get_text(t.module_path), path) { return Some(s) }
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+// port-partial: resolve.symbol_origin (8g in progress)
+/// `fn `f` of module `a.b`` -- for messages naming a candidate.
+pub fn symbol_origin(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)) Abort!void {
+    let x = r.sym(s) ?? return Err(Abort.Internal)
+    let what: []u8 = match x.kind {
+        SymKind.Fn(_) => "fn",
+        SymKind.ExternFn(_) => "extern fn",
+        SymKind.Const(_) => "const",
+        SymKind.Import(i) => {
+            if i.target != NONE {
+                let t = r.module(i.target) ?? return Err(Abort.Internal)
+                oom(out.extend_from_slice("module `"))?
+                oom(out.extend_from_slice(ds.get_text(t.module_path)))?
+                return oom(out.extend_from_slice("`"))
+            }
+            return oom(out.extend_from_slice("a module"))
+        },
+        _ => "item",
+    }
+    oom(out.extend_from_slice(what))?
+    oom(out.extend_from_slice(" `"))?
+    oom(out.extend_from_slice(ds.get_text(x.name)))?
+    oom(out.extend_from_slice("`"))?
+    if x.module != NONE {
+        let ms = r.module(x.module) ?? return Err(Abort.Internal)
+        oom(out.extend_from_slice(" of module `"))?
+        oom(out.extend_from_slice(ds.get_text(ms.module_path)))?
+        oom(out.extend_from_slice("`"))?
+    }
+    Ok({})
+}
+
+// port-partial: resolve.star_source (8g in progress)
+/// Which on-demand import of `m` supplies `s` (N012's message):
+/// `` `import a.b.*` ``, else "an on-demand import".
+pub fn star_source(
+    r: &Resolve,
+    a: &Ast,
+    ds: &Diagnostics,
+    m: ModId,
+    s: SymId,
+    out: &mut List(u8),
+) Abort!void {
+    let x = r.sym(s) ?? return Err(Abort.Internal)
+    let name = ds.get_text(x.name)
+    var idx: u32 = 0
+    for st in r.stars.as_slice() {
+        let si = idx
+        idx = idx +% 1
+        if st.owner != m { continue }
+        let hit = match st.kind {
+            StarKind.Module => st.target != NONE and (r.lookup(st.target, name) ?? NONE) == s,
+            StarKind.Package => match r.star_module(si, name) {
+                Some(s2) => symbol_identity(r, s2) == symbol_identity(r, s),
+                None => false,
+            },
+        }
+        if hit {
+            let (d, _) = import_decl(a, st.decl)?
+            oom(out.extend_from_slice("`import "))?
+            import_text(a, &d, out)?
+            return oom(out.extend_from_slice("`"))
+        }
+    }
+    oom(out.extend_from_slice("an on-demand import"))
+}
+
+// port-partial: resolve.warn_shadowed (the entry-file form: TODO)
+/// N013 (once per module path) when a later root also has the module
+/// (spec 7.6 "Search path"; D-106).
+fn warn_shadowed(
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    found: &List(Found),
+    span: ?Span,
+) Abort!void {
+    if found.len() < 2 { return Ok({}) }
+    var b = List(u8).init(ds.alloc())
+    errdefer b.deinit()
+    join_segs(ds, segs, ".", &mut b)?
+    let mp = ds.text(b.as_slice())?
+    b.deinit()
+    let key = mkey(NONE, r.intern(ds.get_text(mp))?)
+    for k in r.shadow_reported.as_slice() {
+        if k == key { return Ok({}) }
+    }
+    let first = *(found.get(0) ?? return Err(Abort.Internal))
+    let first_real = real_text(ds, first.path)?
+    var i: usize = 1
+    while i < found.len() {
+        let f = *(found.get(i) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let real = real_text(ds, f.path)?
+        if mem.eql(u8, ds.get_text(real), ds.get_text(first_real)) { continue }
+        oom(r.shadow_reported.push(key))?
+        var d1 = List(u8).init(ds.alloc())
+        errdefer d1.deinit()
+        let r1 = sp.roots.get(first.root as usize) ?? return Err(Abort.Internal)
+        project.describe_root(sp, &ds.pool, r1, &mut d1)?
+        let first_desc = ds.text(d1.as_slice())?
+        d1.clear()
+        let r2 = sp.roots.get(f.root as usize) ?? return Err(Abort.Internal)
+        project.describe_root(sp, &ds.pool, r2, &mut d1)?
+        let later_desc = ds.text(d1.as_slice())?
+        d1.deinit()
+        let mk = ds.mark()
+        ds.push("module `")?
+        ds.push_text(mp)?
+        ds.push("` in `")?
+        ds.push_text(f.path)?
+        ds.push("` is shadowed by `")?
+        ds.push_text(first.path)?
+        ds.push("`")?
+        let msg = ds.since(mk)
+        let label = ds.text("resolved to the first")?
+        let id = ds.warning("N013", msg, span, label)?
+        let mn = ds.mark()
+        ds.push("the first source root containing a module wins: ")?
+        ds.push_text(first_desc)?
+        ds.push(" comes before ")?
+        ds.push_text(later_desc)?
+        ds.push(" on the search path, and `")?
+        ds.push_text(f.path)?
+        ds.push("` is not compiled")?
+        let note = ds.since(mn)
+        ds.add_note(id, note)?
+        let help = ds.text(
+            "rename one of the modules, or remove the root that should not provide it (decisions D-106)",
+        )?
+        ds.set_help(id, help)
+        return Ok({})
+    }
+    Ok({})
+}
+
+/// ASCII case folding of one byte (TEMP(8c): Python's `str.casefold`).
+fn fold(c: u8) u8 { if c >= 65 and c <= 90 { c + 32 } else { c } }
+
+fn same_folded(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    for c in a {
+        let d = *(b.get(i) ?? return false)
+        if fold(c) != fold(d) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port-partial: resolve.case_clash (8g in progress)
+/// N016 (once per directory entry) when module file `path` has a sibling
+/// module file or package directory differing only in case (D-514).
+fn case_clash(
+    env: &Env,
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    path: Text,
+    span: ?Span,
+) Abort!void {
+    let dir = dirname_text(ds, path)
+    let p = ds.get_text(path)
+    let base_start: u32 = if dir.len == 0 { 0 } else { dir.len +% 1 }
+    let ext = project.SOURCE_EXT.len.truncate(u32)
+    let stem = Text {
+        start: path.start +% base_start,
+        len: (p.len.truncate(u32)) -% base_start -% ext
+    }
+    var names = List(Text).init(ds.alloc())
+    errdefer names.deinit()
+    var db = List(u8).init(ds.alloc())
+    errdefer db.deinit()
+    oom(db.extend_from_slice(ds.get_text(dir)))?
+    let listed = inputs.listdir(env, ds, db.as_slice(), &mut names)?
+    if not listed {
+        names.deinit()
+        db.deinit()
+        return Ok({})
+    }
+    sort_texts(ds, &mut names)
+    var other: ?Text = None
+    for n in names.as_slice() {
+        if other.is_some() { break }
+        let nb = ds.get_text(n)
+        let is_mod = ends_with(nb, project.SOURCE_EXT)
+        let o = if is_mod { Text { start: n.start, len: n.len -% ext } } else { n }
+        if mem.eql(u8, ds.get_text(o), ds.get_text(stem)) or
+            not same_folded(ds.get_text(o), ds.get_text(stem)) {
+            continue
+        }
+        var full = List(u8).init(ds.alloc())
+        errdefer full.deinit()
+        oom(full.extend_from_slice(db.as_slice()))?
+        oom(full.push(47))?
+        oom(full.extend_from_slice(nb))?
+        if is_mod or inputs.isdir(env, full.as_slice()) { other = Some(ds.text(full.as_slice())?) }
+        full.deinit()
+    }
+    names.deinit()
+    // The key: directory + folded stem.
+    oom(db.push(47))?
+    for c in ds.get_text(stem) { oom(db.push(fold(c)))? }
+    let key = mkey(NONE -% 1, r.intern(db.as_slice())?)
+    db.deinit()
+    let o = match other {
+        Some(t) => t,
+        None => return Ok({}),
+    }
+    for k in r.case_reported.as_slice() {
+        if k == key { return Ok({}) }
+    }
+    oom(r.case_reported.push(key))?
+    let mk = ds.mark()
+    ds.push("module file `")?
+    ds.push_text(path)?
+    ds.push("` and `")?
+    ds.push_text(o)?
+    ds.push("` differ only in case")?
+    let msg = ds.since(mk)
+    let label = ds.text("case-only clash")?
+    let id = ds.error("N016", msg, span, label)?
+    let note = ds.text(
+        "a case-insensitive file system (macOS, Windows) cannot hold both, so the package cannot be checked out there",
+    )?
+    ds.add_note(id, note)?
+    let help = ds.text("rename one of them (decisions D-514)")?
+    ds.set_help(id, help)
+    Ok({})
+}
+
+// port-partial: resolve.check_package_decl (no_module_path_reason: 8f)
+/// N010 when the file's `package a.b` line does not name its directory
+/// (D-102).
+fn check_package_decl(r: &Resolve, a: &Ast, ds: &mut Diagnostics, m: ModId) Abort!void {
+    let ms = *(r.module(m) ?? return Err(Abort.Internal))
+    let (pkg, span) = match &(a.get(ms.module) ?? return Err(Abort.Internal)).kind {
+        Kind.Module(md) => (md.package_, md.package_span),
+        _ => return Err(Abort.Internal),
+    }
+    let pr = match pkg {
+        Some(x) => x,
+        None => return Ok({}),
+    }
+    let mk = ds.mark()
+    var i: usize = 0
+    for s in a.sym_list(pr) {
+        if i > 0 { ds.push(".")? }
+        ds.push(a.name(s))?
+        i = i +% 1
+    }
+    let written = ds.since(mk)
+    if mem.eql(u8, ds.get_text(written), ds.get_text(ms.local_package_path)) and ms.root != NONE {
+        return Ok({})
+    }
+    let label_wrong = "wrong package"
+    if ms.root == NONE {
+        let m1 = ds.mark()
+        ds.push("`package ")?
+        ds.push_text(written)?
+        ds.push("` in a file outside every source root")?
+        let msg = ds.since(m1)
+        let label = ds.text("no package here")?
+        let id = ds.error("N010", msg, span, label)?
+        let help = ds.text(
+            "remove the `package` line: only files under a source root belong to a package (spec 7.6; decisions D-102)",
+        )?
+        ds.set_help(id, help)
+        return Ok({})
+    }
+    if ms.local_package_path.len == 0 {
+        let m1 = ds.mark()
+        ds.push("`package ")?
+        ds.push_text(written)?
+        ds.push("` does not match the directory of `")?
+        ds.push_text(ms.path)?
+        ds.push("`: it is directly under the source root `")?
+        ds.push_text(ms.root_dir)?
+        ds.push("`")?
+        let msg = ds.since(m1)
+        let label = ds.text(label_wrong)?
+        let id = ds.error("N010", msg, span, label)?
+        let help = ds.text(
+            "remove the `package` line: files directly under a source root have no package (spec 7.6; decisions D-102)",
+        )?
+        ds.set_help(id, help)
+        return Ok({})
+    }
+    let m1 = ds.mark()
+    ds.push("`package ")?
+    ds.push_text(written)?
+    ds.push("` does not match the directory of `")?
+    ds.push_text(ms.path)?
+    ds.push("`: it is in package `")?
+    ds.push_text(ms.local_package_path)?
+    ds.push("`")?
+    let msg = ds.since(m1)
+    let label = ds.text(label_wrong)?
+    let id = ds.error("N010", msg, span, label)?
+    let m2 = ds.mark()
+    ds.push("write `package ")?
+    ds.push_text(ms.local_package_path)?
+    ds.push("`, or move the file to the directory of package `")?
+    ds.push_text(written)?
+    ds.push("` (spec 7.6; decisions D-102)")?
+    let help = ds.since(m2)
+    ds.set_help(id, help)
     Ok({})
 }
 
