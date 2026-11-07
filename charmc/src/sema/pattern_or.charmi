@@ -1,0 +1,257 @@
+// sema.pattern_or: or-pattern expansion (phase 8k item 1; charmi0/sema.py
+// `MAX_ALTERNATIVES`, `expand_or`, `has_or_pattern`, ~765-893).
+//
+// The alternatives are new AST nodes in the compile's `Ast` (charmi0 makes
+// new `EnumPat` / `TuplePat` / `StructPat` / `FieldPat` objects); an
+// unchanged sub-pattern is the same id (charmi0's `is`).  Recursion on
+// pattern nesting is S009-bounded at 256 (`@recursive(max_depth = 512)`).
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import ast.Range
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import std.collections.List
+import std.mem.Allocator
+import types
+
+// from: sema.MAX_ALTERNATIVES
+/// A `match` arm expands into at most this many or-free alternatives
+/// (`(A | B, C | D)` is 4); more is T015.
+pub const MAX_ALTERNATIVES: usize = 1024
+
+const PAT_DEPTH: u32 = 512
+
+fn kind_of(a: &Ast, p: NodeId) ?Kind {
+    match a.get(p) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn span_of(a: &Ast, p: NodeId) Span {
+    match a.get(p) {
+        Some(n) => n.span,
+        None => Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE },
+    }
+}
+
+fn push(out: &mut List(NodeId), x: NodeId) Abort!void { types.oom(out.push(x)) }
+
+// port-partial: sema.expand_or (8k in progress)
+/// The or-free alternatives of `p` appended to `out`, in order
+/// (`Some(1 | 2)` -> `Some(1)`, `Some(2)`); stops growing past `limit` (the
+/// caller reports T015 when the result is longer than its limit).
+@recursive(max_depth = PAT_DEPTH)
+pub fn expand_or(a: &mut Ast, p: NodeId, limit: usize, out: &mut List(NodeId), alloc: Allocator) Abort!void {
+    let kind = kind_of(a, p) ?? return push(out, p)
+    match kind {
+        Kind.OrPat(o) => {
+            let base = out.len()
+            var tmp = List(NodeId).init(alloc)
+            let r = expand_alts(a, o.alts, limit, base, out, &mut tmp, alloc)
+            tmp.deinit()
+            r
+        },
+        Kind.EnumPat(e) => {
+            let sub = e.sub ?? return push(out, p)
+            var subs = List(NodeId).init(alloc)
+            let r = expand_enum(a, p, e, sub, limit, out, &mut subs, alloc)
+            subs.deinit()
+            r
+        },
+        Kind.TuplePat(t) => {
+            var combos = List(NodeId).init(alloc)
+            var nxt = List(NodeId).init(alloc)
+            var alts = List(NodeId).init(alloc)
+            let r = expand_tuple(a, p, t.elems, limit, out, &mut combos, &mut nxt, &mut alts, alloc, false)
+            alts.deinit()
+            nxt.deinit()
+            combos.deinit()
+            r
+        },
+        Kind.StructPat(s) => {
+            var combos = List(NodeId).init(alloc)
+            var nxt = List(NodeId).init(alloc)
+            var alts = List(NodeId).init(alloc)
+            let r = expand_tuple(a, p, s.fields, limit, out, &mut combos, &mut nxt, &mut alts, alloc, true)
+            alts.deinit()
+            nxt.deinit()
+            combos.deinit()
+            r
+        },
+        _ => push(out, p),
+    }
+}
+
+fn expand_alts(
+    a: &mut Ast,
+    alts: Range,
+    limit: usize,
+    base: usize,
+    out: &mut List(NodeId),
+    tmp: &mut List(NodeId),
+    alloc: Allocator,
+) Abort!void {
+    var i: u32 = 0
+    while i < alts.len {
+        let alt = *(a.list(alts).get(i as usize) ?? return Err(Abort.Internal))
+        tmp.clear()
+        expand_or(a, alt, limit, tmp, alloc)?
+        for x in tmp.as_slice() {
+            if out.len() -% base <= limit { push(out, x)? }
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn expand_enum(
+    a: &mut Ast,
+    p: NodeId,
+    e: ast.EnumPat,
+    sub: NodeId,
+    limit: usize,
+    out: &mut List(NodeId),
+    subs: &mut List(NodeId),
+    alloc: Allocator,
+) Abort!void {
+    expand_or(a, sub, limit, subs, alloc)?
+    if subs.len() == 1 and (*(subs.get(0) ?? return Err(Abort.Internal))).eq(sub) { return push(out, p) }
+    let sp = span_of(a, p)
+    for s in subs.as_slice() {
+        let n = a.add(sp, Kind.EnumPat(ast.EnumPat { path: e.path, sub: Some(s) }))?
+        push(out, n)?
+    }
+    Ok({})
+}
+
+// The tuple and struct cases (`fields`: the elements are `FieldPat` nodes
+// whose `pattern` is expanded).  `combos` holds the rows of the partial
+// products, `k` entries each.
+fn expand_tuple(
+    a: &mut Ast,
+    p: NodeId,
+    elems: Range,
+    limit: usize,
+    out: &mut List(NodeId),
+    combos: &mut List(NodeId),
+    nxt: &mut List(NodeId),
+    alts: &mut List(NodeId),
+    alloc: Allocator,
+    fields: bool,
+) Abort!void {
+    var nrows: usize = 1
+    var k: usize = 0
+    var changed = false
+    let n = elems.len
+    var i: u32 = 0
+    while i < n {
+        let el = *(a.list(elems).get(i as usize) ?? return Err(Abort.Internal))
+        var inner = el
+        var fp: ?ast.FieldPat = None
+        if fields {
+            match kind_of(a, el) {
+                Some(Kind.FieldPat(f)) => {
+                    inner = f.pattern
+                    fp = Some(f)
+                },
+                _ => return Err(Abort.Internal),
+            }
+        }
+        alts.clear()
+        expand_or(a, inner, limit, alts, alloc)?
+        if alts.len() != 1 or not (*(alts.get(0) ?? return Err(Abort.Internal))).eq(inner) { changed = true }
+        // A field alternative is a new `FieldPat` around it.
+        if fields and changed {
+            let f = fp ?? return Err(Abort.Internal)
+            let fsp = span_of(a, el)
+            var j: usize = 0
+            while j < alts.len() {
+                let x = *(alts.get(j) ?? return Err(Abort.Internal))
+                let w = a.add(fsp, Kind.FieldPat(ast.FieldPat { name: f.name, name_span: f.name_span, pattern: x }))?
+                match alts.get_mut(j) {
+                    Some(slot) => { *slot = w },
+                    None => {},
+                }
+                j = j +% 1
+            }
+        } else if fields {
+            match alts.get_mut(0) {
+                Some(slot) => { *slot = el },
+                None => {},
+            }
+        }
+        nxt.clear()
+        var rows: usize = 0
+        var r: usize = 0
+        while r < nrows {
+            let row = combos.as_slice().slice(r *% k, (r +% 1) *% k) ?? return Err(Abort.Internal)
+            for x in alts.as_slice() {
+                if rows <= limit {
+                    types.oom(nxt.extend_from_slice(row))?
+                    push(nxt, x)?
+                    rows = rows +% 1
+                }
+            }
+            r = r +% 1
+        }
+        combos.clear()
+        types.oom(combos.extend_from_slice(nxt.as_slice()))?
+        nrows = rows
+        k = k +% 1
+        i = i +% 1
+    }
+    if not changed { return push(out, p) }
+    let sp = span_of(a, p)
+    let orig = kind_of(a, p) ?? return Err(Abort.Internal)
+    var r: usize = 0
+    while r < nrows {
+        let mark = a.begin()
+        var c: usize = 0
+        while c < k {
+            let x = *(combos.get(r *% k +% c) ?? return Err(Abort.Internal))
+            a.push_id(x)?
+            c = c +% 1
+        }
+        let run = a.finish(mark)?
+        let node = match orig {
+            Kind.StructPat(s) => Kind.StructPat(ast.StructPat { path: s.path, fields: run, has_rest: s.has_rest }),
+            _ => Kind.TuplePat(ast.TuplePat { elems: run }),
+        }
+        push(out, a.add(sp, node)?)?
+        r = r +% 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.has_or_pattern (8k in progress)
+@recursive(max_depth = PAT_DEPTH)
+pub fn has_or_pattern(a: &Ast, p: NodeId) Abort!bool {
+    match kind_of(a, p) {
+        Some(Kind.OrPat(_)) => Ok(true),
+        Some(Kind.EnumPat(e)) => match e.sub {
+            Some(s) => has_or_pattern(a, s),
+            None => Ok(false),
+        },
+        Some(Kind.TuplePat(t)) => {
+            for el in a.list(t.elems) {
+                if has_or_pattern(a, el)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Some(Kind.StructPat(s)) => {
+            for fp in a.list(s.fields) {
+                match kind_of(a, fp) {
+                    Some(Kind.FieldPat(f)) => if has_or_pattern(a, f.pattern)? { return Ok(true) },
+                    _ => {},
+                }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
