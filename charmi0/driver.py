@@ -187,6 +187,9 @@ class Options:
         # through resolve), `--dump-hir` ("hir": through sema, phase 8g) stop
         # there and leave the dump in `Result.dump`.
         self.dump = ""
+        # Phase 8m (D-802): `--dump-cir=lowered` appends the CIR as lowered
+        # (before the checkers change it) to `Result.dump`.
+        self.dump_cir_lowered = False
 
     def target(self) -> "targets.TargetInfo":
         """The resolved build target (the default one -- host triple or
@@ -1343,6 +1346,9 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
             return res  # an error was left to one of its P005s (D-119)
     if not run_stage("lower", res, opts, diags):
         return res
+    if opts.dump_cir_lowered and res.program is not None:
+        from . import cir
+        res.dump += cir.format_program(res.program)
     return check_and_finish(res, opts, diags, sema_ok)
 
 

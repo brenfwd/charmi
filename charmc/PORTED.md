@@ -11,7 +11,7 @@ slice ports: tests/charmc/port_map.txt.
 
 | module | slice | port-from commit | git blob | charmc files |
 |---|---|---|---|---|
-| __main__ | 8b | 7h (+8g --dump-hir, +8v --emit-llvm-raw --stop-after) | 0e9ec5f654f9d959985b4d28a66464394bc4700b | charmc/src/main.charmi, charmc/src/cli.charmi, charmc/src/usage.charmi, charmc/src/driver.charmi, charmc/src/sys.charmi |
+| __main__ | 8b | 7h (+8g --dump-hir, +8v --emit-llvm-raw --stop-after, +8m --dump-cir=lowered) | 78d5d717cf79b57d8bf2f5b1997874a177b2b01f | charmc/src/main.charmi, charmc/src/cli.charmi, charmc/src/usage.charmi, charmc/src/driver.charmi, charmc/src/sys.charmi |
 | diagnostics | 8d | 7h | 67a737cf1e0cfda160fb336d6cf9e09869eda0b6 | charmc/src/diagnostics.charmi, charmc/src/codes.charmi, charmc/src/unicode_width.charmi |
 | lexer | 8d | 7h | b4952f4db547c18d5927b80ff361feb744f6ea93 | charmc/src/lexer.charmi |
 | inputs | 8d | 7h | a2afacf154a7b86782a16776003c3683d2dbcf36 | charmc/src/inputs.charmi, charmc/src/sys.charmi |

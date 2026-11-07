@@ -333,7 +333,9 @@ class Case:
         if mode == "check":
             return ["check"] + f
         if mode == "cir":
-            return ["check", "--dump-cir"] + f
+            # The CIR as lowered (phase 8m, D-802): before the checkers
+            # change it; the checked dump is a later mode (8u).
+            return ["check", "--dump-cir=lowered"] + f
         if mode == "run":
             return ["run"] + f
         if mode == "cli":

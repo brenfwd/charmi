@@ -9,14 +9,20 @@ import ast
 import ast.Ast
 import ast.NodeId
 import astprint
+import borrow_fn
+import cir
+import cir.Cir
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
+import hir
 import ids.ModId
 import inputs
 import lexer
 import lexer.TokenArena
+import linearity
+import lower
 import parser
 import project
 import project.SearchPath
@@ -117,7 +123,9 @@ pub fn compile_file(
     errdefer res.deinit()
     res.file = file
     let ok = compile_file_stages(env, path, opts, &mut res, ds)
+    let d = diagnostics.add(dump_out, res.dump.as_slice())
     res.deinit()
+    d?
     ok
 }
 
@@ -464,6 +472,8 @@ pub const Options = struct {
     pub stdlib: ?[]u8,
     /// `test`: build the test runner (charmi0's tests/test_runner).
     pub test_runner: bool,
+    /// `--dump-cir=lowered` (D-802): the CIR as lowered, into the dump.
+    pub dump_cir_lowered: bool,
 }
 
 /// Options for `check FILE` with everything else at its default.
@@ -482,6 +492,7 @@ pub fn default_options() Options {
         link_args: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
         stdlib: None,
         test_runner: false,
+        dump_cir_lowered: false,
     }
 }
 
@@ -518,6 +529,15 @@ pub const Result = linear struct {
     pub entry: ?ModId,
     /// The types and HIR (`sema`).
     pub sema: ?sema.run.Program,
+    /// Sema's HIR program.
+    // TEMP(8m): sema.run.Program has no `HProgram` yet (8h); lowering waits
+    // for it here.
+    pub hprog: ?hir.HProgram,
+    /// The CIR (`lower`) and its program.
+    pub cir: Cir,
+    pub cprog: ?cir.Program,
+    /// Dump text the stages leave (`--dump-cir=lowered`).
+    pub dump: List(u8),
 
     pub fn init(alloc: mem.Allocator) Result {
         Result {
@@ -529,6 +549,10 @@ pub const Result = linear struct {
             resolved: false,
             entry: None,
             sema: None,
+            hprog: None,
+            cir: Cir.init(alloc),
+            cprog: None,
+            dump: List(u8).init(alloc),
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -538,8 +562,10 @@ pub const Result = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Result { ir, object, libs, ast, tk, search, scope, sema: sp2, .. } = self
+        let Result { ir, object, libs, ast, tk, search, scope, sema: sp2, cir, dump, .. } = self
         match sp2 { Some(p) => p.deinit(), None => {} }
+        cir.deinit()
+        dump.deinit()
         ast.deinit()
         tk.deinit()
         match search { Some(sp) => sp.deinit(), None => {} }
@@ -639,6 +665,26 @@ pub fn run_stage(
     Ok(done and ds.error_count() == before)
 }
 
+/// The `lower` stage: `lower.lower_program` on sema's HIR program, and the
+/// `--dump-cir=lowered` text.
+// TEMP(8m): charmi0 lowers after sema errors that are only obligations
+// (`only_obligation_errors`, D-044); the stage table stops at any error.
+fn stage_lower(opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let hp = match &res.hprog {
+        Some(p) => *p,
+        None => {
+            not_ported(ds, "sema.Checker.check_program (the HIR program)")?
+            return Ok(false)
+        },
+    }
+    let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
+    let (hm, ts) = sp.split()
+    let p = lower.lower_program(hm, &hp, ts, &mut res.cir, ds)?
+    res.cprog = Some(p)
+    if opts.dump_cir_lowered { cir.format_program(&res.cir, ts, &p, &mut res.dump)? }
+    Ok(true)
+}
+
 // port-partial: driver.do_stage (each TEMP(8x) arm is a stage not ported yet)
 /// The body of stage `name`; false when it cannot go on.
 pub fn do_stage(
@@ -687,20 +733,18 @@ pub fn do_stage(
         r?
         return Ok(true)
     }
-    if mem.eql(u8, name, "lower") {
-        // TEMP(8x): lower.lower_program (8m), unless only obligation errors.
-        not_ported(ds, "lower.lower_program")?
-        return Ok(false)
-    }
+    if mem.eql(u8, name, "lower") { return stage_lower(opts, res, ds) }
     if mem.eql(u8, name, "linearity") {
-        // TEMP(8x): linearity.check_program (8n).
-        not_ported(ds, "linearity.check_program")?
-        return Ok(false)
+        let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
+        let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
+        linearity.check_program(&mut res.cir, sp.types_mut(), ds, &p)?
+        return Ok(true)
     }
     if mem.eql(u8, name, "borrow") {
-        // TEMP(8x): borrow.check_program (8n).
-        not_ported(ds, "borrow.check_program")?
-        return Ok(false)
+        let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
+        let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
+        borrow_fn.check_program(&res.cir, sp.types_mut(), ds, &p)?
+        return Ok(true)
     }
     if mem.eql(u8, name, "ranges") {
         // TEMP(8x): ranges.check_program (8u).

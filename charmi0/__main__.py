@@ -283,6 +283,7 @@ class CliArgs:
         self.target_info: object = None  # targets.TargetInfo, resolved once the flags are read
         self.error_format = "human"
         self.dump_cir = False
+        self.dump_cir_lowered = False  # `--dump-cir=lowered` (phase 8m, D-802)
         # Phase 8b (D-482): "tokens" (`--emit-tokens`), "ast" (`--emit-ast`)
         # or "modules" (`--dump-modules`); "" for none.
         self.dump = ""
@@ -488,6 +489,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.no_cache = True
         elif a == "--dump-cir":
             args.dump_cir = True
+        elif a == "--dump-cir=lowered":
+            args.dump_cir_lowered = True
         elif a == "--emit-tokens" or a == "--emit-ast" or a == "--dump-modules" or a == "--dump-hir":
             kind = DUMP_FLAGS[a]
             if args.dump != "" and args.dump != kind:
@@ -801,7 +804,8 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.openssl = args.openssl
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
-    opts.use_cache = not args.dump_cir and args.dump == ""  # --dump-cir needs the CIR itself
+    opts.use_cache = not args.dump_cir and not args.dump_cir_lowered and args.dump == ""  # --dump-cir needs the CIR itself
+    opts.dump_cir_lowered = args.dump_cir_lowered
     opts.emit_llvm_raw_path = args.emit_llvm_raw_path
     opts.stop_after = args.stop_after
     if args.emit_llvm_raw_path is not None or args.stop_after is not None:
