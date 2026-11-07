@@ -1,0 +1,484 @@
+// phases: per-process stage timings and the reached stages (phase 8x port
+// of charmi0/phases.py; decisions D-282, D-484).  charmi0 keeps module
+// globals; charmc keeps one `Phases` per compile, owned by the driver.
+//
+// Divergence (D-1040): charmi0 times stages with `time.process_time()` (CPU
+// time); charmc uses the monotonic clock of `env.clock()` (std has no CPU
+// clock), and `imports` is 0.0 (there is no interpreter start-up to time).
+// Timings are never compared by the harness; `reached` and `codes` are.
+
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+import std.time
+import support.pyfloat
+import support.pyfmt
+import support.pyrepr
+import support.sort
+
+// A name stored in `Phases.buf`.
+const Name = struct {
+    start: u32,
+    len: u32,
+}
+
+// A timer of `Phases.times` / a counter of `Phases.counters`.
+const Slot = struct {
+    name: Name,
+    secs: f64,
+    n: i64,
+}
+
+// An open timer of `Phases.stack`: its name and the clock (ns since
+// `Phases.t0`) it (re)started at.
+const Open = struct {
+    name: Name,
+    at: u64,
+}
+
+// A rendered code: four bytes and the stage name.
+const Code = struct {
+    code: [4]u8,
+    stage: Name,
+}
+
+// from: phases.NOT_STAGES
+const NOT_STAGES: [1][]u8 = ["check_store"]
+
+// from: phases.ENABLED
+/// Every module-level variable of charmi0's phases.py, as one struct.
+pub const Phases = linear struct {
+    buf: List(u8),
+    pub enabled: bool,
+    path: Name,
+    reached_path: Name,
+    reached: List(Name),
+    codes: List(Code),
+    names: List(Name),
+    base: u32,
+    argv: List(Name),
+    times: List(Slot),
+    counters: List(Slot),
+    stack: List(Open),
+    t0: time.Instant,
+
+    pub fn init(alloc: Allocator, now: time.Instant) Phases {
+        Phases {
+            buf: List(u8).init(alloc),
+            enabled: false,
+            path: Name { start: 0, len: 0 },
+            reached_path: Name { start: 0, len: 0 },
+            reached: List(Name).init(alloc),
+            codes: List(Code).init(alloc),
+            names: List(Name).init(alloc),
+            base: 0,
+            argv: List(Name).init(alloc),
+            times: List(Slot).init(alloc),
+            counters: List(Slot).init(alloc),
+            stack: List(Open).init(alloc),
+            t0: now,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Phases {
+            buf,
+            enabled: _,
+            path: _,
+            reached_path: _,
+            reached,
+            codes,
+            names,
+            base: _,
+            argv,
+            times,
+            counters,
+            stack,
+            t0: _,
+        } = self
+        buf.deinit()
+        reached.deinit()
+        codes.deinit()
+        names.deinit()
+        argv.deinit()
+        times.deinit()
+        counters.deinit()
+        stack.deinit()
+    }
+
+    /// The text of `n`.
+    fn text(self: &Self, n: Name) []u8 {
+        self.buf.as_slice().slice(n.start as usize, (n.start +% n.len) as usize) ?? ""
+    }
+
+    fn intern(self: &mut Self, s: []u8) Abort!Name {
+        // Reuse an equal name already stored (names repeat at every begin).
+        for r in self.reached.as_slice() {
+            if mem.eql(u8, self.text(r), s) { return Ok(r) }
+        }
+        let start = u32.try_from(self.buf.len()) ?? return Err(Abort.Internal)
+        let len = u32.try_from(s.len) ?? return Err(Abort.Internal)
+        match self.buf.extend_from_slice(s) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        Ok(Name { start: start, len: len })
+    }
+
+    fn is_reached(self: &Self, s: []u8) bool {
+        for r in self.reached.as_slice() {
+            if mem.eql(u8, self.text(r), s) { return true }
+        }
+        false
+    }
+
+    fn now_ns(self: &Self, env: &Env) u64 {
+        let d = env.clock().now().saturating_since(self.t0)
+        u64.try_from(d.as_nanos()) ?? 18446744073709551615
+    }
+
+    fn add_time(self: &mut Self, name: Name, secs: f64) Abort!void {
+        var i: usize = 0
+        while i < self.times.len() {
+            let same = match self.times.get(i) {
+                Some(s) => mem.eql(u8, self.text(s.name), self.text(name)),
+                None => false,
+            }
+            if same {
+                match self.times.get_mut(i) {
+                    Some(s) => { s.secs = s.secs + secs },
+                    None => {},
+                }
+                return Ok({})
+            }
+            i += 1
+        }
+        match self.times.push(Slot { name: name, secs: secs, n: 0 }) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+}
+
+// port-partial: phases.stage_name (8x in progress)
+/// The reached-stage name of a timer name: `stage_sema` -> `sema`.
+pub fn stage_name(name: []u8) []u8 {
+    if mem.starts_with(u8, name, "stage_") {
+        return name.slice(6, name.len) ?? name
+    }
+    name
+}
+
+// port-partial: phases.current (8x in progress)
+/// The innermost open stage (`cli` outside every other one, "" before
+/// `init`).
+pub fn current(ph: &Phases) []u8 {
+    let n = ph.names.len()
+    if n == 0 { return "" }
+    match ph.names.get(n - 1) {
+        Some(x) => ph.text(*x),
+        None => "",
+    }
+}
+
+// port-partial: phases.note_codes (8x in progress)
+/// Record the code of a diagnostic being rendered, with its stage (charmi0
+/// takes the list; the renderer calls this once per item).
+pub fn note_code(ph: &mut Phases, code: [4]u8, stage: []u8) Abort!void {
+    if ph.reached_path.len == 0 { return Ok({}) }
+    let s = ph.intern(stage)?
+    match ph.codes.push(Code { code: code, stage: s }) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: phases.init (8x in progress)
+/// Read `CHARMI0_PHASE_TIMES` and `CHARMI0_PHASES_REACHED` (once per
+/// command); record `imports`; begin `cli`.
+pub fn init(ph: &mut Phases, env: &Env, argv: [][]u8) Abort!void {
+    ph.reached.clear()
+    ph.codes.clear()
+    ph.names.clear()
+    ph.argv.clear()
+    let vars = env.vars()
+    let rp = vars.get("CHARMI0_PHASES_REACHED") ?? ""
+    ph.reached_path = ph.intern(rp)?
+    for a in argv {
+        let n = ph.intern(a)?
+        match ph.argv.push(n) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    let path = vars.get("CHARMI0_PHASE_TIMES") ?? ""
+    reach(ph, "cli")?
+    let cli = ph.intern("cli")?
+    match ph.names.push(cli) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    ph.base = 1
+    if path.len == 0 {
+        ph.enabled = false
+        return Ok({})
+    }
+    ph.enabled = true
+    ph.path = ph.intern(path)?
+    ph.times.clear()
+    ph.counters.clear()
+    ph.stack.clear()
+    ph.t0 = env.clock().now()
+    let imp = ph.intern("imports")?
+    ph.add_time(imp, 0.0)
+}
+
+// port-partial: phases.reach (8x in progress)
+pub fn reach(ph: &mut Phases, name: []u8) Abort!void {
+    if not ph.is_reached(name) {
+        let n = ph.intern(name)?
+        match ph.reached.push(n) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    Ok({})
+}
+
+fn is_not_stage(name: []u8) bool {
+    for s in &NOT_STAGES {
+        if mem.eql(u8, s, name) { return true }
+    }
+    false
+}
+
+// port-partial: phases.begin (8x in progress)
+pub fn begin(ph: &mut Phases, env: &Env, name: []u8) Abort!void {
+    if not is_not_stage(name) {
+        let n = stage_name(name)
+        reach(ph, n)?
+        let id = ph.intern(n)?
+        match ph.names.push(id) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    } else {
+        let k = ph.names.len()
+        let cur = if k == 0 {
+            ph.intern("")?
+        } else {
+            *(ph.names.get(k - 1) ?? return Err(Abort.Internal))
+        }
+        match ph.names.push(cur) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    if not ph.enabled { return Ok({}) }
+    let now = ph.now_ns(env)
+    let k = ph.stack.len()
+    if k > 0 {
+        let top = *(ph.stack.get(k - 1) ?? return Err(Abort.Internal))
+        ph.add_time(top.name, secs_of(if now > top.at { now - top.at } else { 0 }))?
+    }
+    let nm = ph.intern(name)?
+    match ph.stack.push(Open { name: nm, at: now }) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn secs_of(ns: u64) f64 {
+    let us = u32.try_from(ns / 1000) ?? 4294967295
+    (us as f64) / 1000000.0
+}
+
+// port-partial: phases.end (8x in progress)
+pub fn end(ph: &mut Phases, env: &Env) Abort!void {
+    if ph.names.len() > (ph.base as usize) {
+        let _ = ph.names.pop()  // `cli` stays open until `flush`
+    }
+    if not ph.enabled or ph.stack.len() == 0 { return Ok({}) }
+    let now = ph.now_ns(env)
+    let top = ph.stack.pop() ?? return Err(Abort.Internal)
+    ph.add_time(top.name, secs_of(if now > top.at { now - top.at } else { 0 }))?
+    let k = ph.stack.len()
+    if k > 0 {
+        match ph.stack.get_mut(k - 1) {
+            Some(t) => { t.at = now },
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: phases.count (8x in progress)
+pub fn count(ph: &mut Phases, name: []u8, n: i64) Abort!void {
+    if not ph.enabled { return Ok({}) }
+    var i: usize = 0
+    while i < ph.counters.len() {
+        let same = match ph.counters.get(i) {
+            Some(s) => mem.eql(u8, ph.text(s.name), name),
+            None => false,
+        }
+        if same {
+            match ph.counters.get_mut(i) {
+                Some(s) => { s.n = s.n +% n },
+                None => {},
+            }
+            return Ok({})
+        }
+        i += 1
+    }
+    let nm = ph.intern(name)?
+    match ph.counters.push(Slot { name: nm, secs: 0.0, n: n }) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn json_argv(ph: &Phases, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("[")?
+    var first = true
+    for a in ph.argv.as_slice() {
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        pyrepr.json_str(out, ph.text(a))?
+    }
+    out.extend_from_slice("]")
+}
+
+// The reached line: {"argv": [...], "reached": [...], "codes": [[c, s], ...]}.
+fn reached_line(ph: &Phases, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("{\"argv\": ")?
+    json_argv(ph, out)?
+    out.extend_from_slice(", \"reached\": [")?
+    var first = true
+    for r in ph.reached.as_slice() {
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        pyrepr.json_str(out, ph.text(r))?
+    }
+    out.extend_from_slice("], \"codes\": [")?
+    first = true
+    for c in ph.codes.as_slice() {
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        out.extend_from_slice("[")?
+        let cs: []u8 = &c.code
+        pyrepr.json_str(out, cs)?
+        out.extend_from_slice(", ")?
+        pyrepr.json_str(out, ph.text(c.stage))?
+        out.extend_from_slice("]")?
+    }
+    out.extend_from_slice("]}\n")
+}
+
+// Indices of `xs` sorted by name (json.dumps(sort_keys=True)).
+fn sorted_by_name(ph: &Phases, xs: &List(Slot), idx: &mut List(u32)) AllocError!void {
+    var i: u32 = 0
+    while (i as usize) < xs.len() {
+        // Insertion sort: a handful of timers.
+        idx.push(i)?
+        var j = idx.len() -% 1
+        while j > 0 {
+            let a = match idx.get(j - 1) { Some(x) => *x, None => 0 }
+            let b = match idx.get(j) { Some(x) => *x, None => 0 }
+            let an = match xs.get(a as usize) { Some(s) => ph.text(s.name), None => "" }
+            let bn = match xs.get(b as usize) { Some(s) => ph.text(s.name), None => "" }
+            if not sort.bytes_less(bn, an) { break }
+            idx.swap(j - 1, j)
+            j -= 1
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// The timing line, keys sorted.
+fn times_line(ph: &Phases, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("{\"argv\": ")?
+    json_argv(ph, out)?
+    out.extend_from_slice(", \"counters\": {")?
+    var idx = List(u32).init(heap.page())
+    errdefer idx.deinit()
+    sorted_by_name(ph, &ph.counters, &mut idx)?
+    var first = true
+    for k in idx.as_slice() {
+        let s = ph.counters.get(k as usize) ?? continue
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        pyrepr.json_str(out, ph.text(s.name))?
+        out.extend_from_slice(": ")?
+        pyfmt.fmt_i64(out, s.n, 10, false, 0, false)?
+    }
+    out.extend_from_slice("}, \"stages\": {")?
+    idx.clear()
+    sorted_by_name(ph, &ph.times, &mut idx)?
+    first = true
+    for k in idx.as_slice() {
+        let s = ph.times.get(k as usize) ?? continue
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        pyrepr.json_str(out, ph.text(s.name))?
+        out.extend_from_slice(": ")?
+        pyfloat.repr(out, s.secs)?
+    }
+    idx.deinit()
+    out.extend_from_slice("}}\n")
+}
+
+// Append `line` to file `path`; errors are ignored (charmi0's `except
+// OSError: pass`).
+fn append_to(env: &Env, path: []u8, line: []u8) void {
+    var opts = fs.OpenOptions.new()
+    opts.append = true
+    opts.create = true
+    match fs.File.open_with(env.fs(), path, opts) {
+        Ok(f) => {
+            var f = f
+            let _ = f.write_all(line)
+            let _ = f.close()
+        },
+        Err(_) => {},
+    }
+}
+
+// port-partial: phases.flush (8x in progress)
+/// Append this command's lines (and stop recording).
+pub fn flush(ph: &mut Phases, env: &Env) Abort!void {
+    if ph.reached_path.len != 0 {
+        var line = List(u8).init(heap.page())
+        errdefer line.deinit()
+        match reached_line(ph, &mut line) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        append_to(env, ph.text(ph.reached_path), line.as_slice())
+        line.deinit()
+        ph.reached_path = Name { start: 0, len: 0 }
+    }
+    if not ph.enabled { return Ok({}) }
+    while ph.stack.len() > 0 { end(ph, env)? }
+    ph.enabled = false
+    var line = List(u8).init(heap.page())
+    errdefer line.deinit()
+    match times_line(ph, &mut line) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    append_to(env, ph.text(ph.path), line.as_slice())
+    line.deinit()
+    Ok({})
+}
+
+test "stage names drop the stage_ prefix" {
+    testing.expect(mem.eql(u8, stage_name("stage_sema"), "sema"))?
+    testing.expect(mem.eql(u8, stage_name("lex"), "lex"))?
+}
