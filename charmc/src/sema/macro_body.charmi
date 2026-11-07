@@ -1,0 +1,1333 @@
+// sema/macro_body: the BodyChecker's macro rows (slice 8r; charmi0 sema.py
+// `raw_ctx` .. `parse_kind_arg`: raw brace arguments, `quote`, splices and
+// the members of code values; spec 6.4, decisions D-170..D-188).  Free
+// functions over `ck: &mut Checker, bc: &mut BodyChecker` (D-700).
+//
+// Code values in the HIR are `hir.Opaque`s read back by ct/eval.charmi:
+// `OPQ_TOKENS` / `OPQ_AST` ids of `ck.code` (an `HMetaValue`), `OPQ_TOK`
+// (an `MTok` of a quote), a lexer token id (a quote group's delimiters).
+
+import ast
+import ast.Kind
+import ast.NodeId
+import ct.eval
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.LocalId
+import ids
+import ids.TypeId
+import lexer.TokList
+import macros
+import parser
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.calls
+import sema.coerce
+import sema.consts
+import sema.core
+import sema.expr
+import sema.helpers
+import sema.macro_callee
+import sema.macro_check
+import sema.methods
+import sema.paths
+import sema.pending
+import sema.state
+import sema.state.Checker
+import sema.state.CtVal
+import sema.temp8j_calls as tk
+import sema.temp8j_calls.NameEntry
+import sema.temp8j_variants.Args
+import sema.variants
+import sema.visibility
+import std.collections.List
+import std.heap
+import std.mem
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+/// The `Opaque` kind of a lexer token (hir.OPAQUE_CLASSES' "Token").
+const OPQ_LEX_TOKEN: u8 = 8
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn say(ck: &mut Checker, s: []u8) Abort!void { state.say(ck, s) }
+
+fn say_text(ck: &mut Checker, t: Text) Abort!void { state.say_text(ck, t) }
+
+fn say_ty(ck: &mut Checker, t: TypeId) Abort!void { state.say_ty(ck, t) }
+
+fn take(ck: &mut Checker) Abort!Text { state.take(ck) }
+
+fn txt(ck: &mut Checker, s: []u8) Abort!Text { state.txt(ck, s) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn say_sym(ck: &mut Checker, s: ast.Sym) Abort!void {
+    var b = List(u8).init(heap.page())
+    let r = oom(b.extend_from_slice(ck.ast.name(s)))
+    let r2 = match r { Ok(_) => say(ck, b.as_slice()), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+fn say_source(ck: &mut Checker, sp: Span) Abort!void {
+    var b = List(u8).init(heap.page())
+    let r = oom(b.extend_from_slice(macro_check.source_text(&ck.ds, sp)))
+    let r2 = match r { Ok(_) => say(ck, b.as_slice()), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+fn say_usize(ck: &mut Checker, n: u32) Abort!void { state.say_u64(ck, n as u64) }
+
+/// `ast.Sym` `s` is `x`.
+fn sym_is(ck: &Checker, s: ast.Sym, x: []u8) bool { eq(ck.ast.name(s), x) }
+
+fn node_span(ck: &Checker, n: NodeId) Span { expr.node_span(ck, n) }
+
+fn hty(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+fn err_expr(ck: &mut Checker, sp: Span) Abort!ExprId { expr.err_expr(ck, sp) }
+
+fn opt_ty(t: TypeId) ?TypeId { if t == ids.NONE { None } else { Some(t) } }
+
+fn owner_of(bc: &BodyChecker) ?TypeId { opt_ty(bc.v.owner) }
+
+/// `hir.HMeta(ty, sp, op, args, kind)`.
+fn mk_meta(
+    ck: &mut Checker,
+    ty: TypeId,
+    sp: Span,
+    op: []u8,
+    args: []ExprId,
+    kind: Text,
+) Abort!ExprId {
+    let opt = txt(ck, op)?
+    let run = ck.hir().run(args)?
+    ck.hir().add_expr(ty, sp, HExprKind.Meta(hir.HMeta { op: opt, args: run, kind: kind, ctx: EMPTY }))
+}
+
+fn bytes_t(ck: &mut Checker) Abort!TypeId { ck.ts().slice(types.U8, false) }
+
+/// charmi0's `Checker.meta()` (8i's row): the built-in types of macros of
+/// this program, made on first use; the free enums join the program's enums.
+pub fn meta(ck: &mut Checker) Abort!macros.MetaBuiltins {
+    if ck.v.meta_b == 0 {
+        let b = macros.meta_builtins(ck.ts())?
+        let _ = mem.replace(macros.MetaBuiltins, ck.mb(), b)
+        ck.v().meta_b = 1
+        for et in macros.free_enums(&b) { oom(ck.enums().push(et))? }
+    }
+    Ok(ck.mb)
+}
+
+// -- raw brace arguments and splicing (phase 4f, spec 6.4, D-180..D-188) --
+
+// port-partial: sema.BodyChecker.raw_ctx (8r in progress)
+/// The hygiene context of the tokens of a raw group written here: the
+/// caller's (EMPTY for code the user wrote), or -- in the body of a
+/// comptime-only function, a macro's -- its definition context (D-185).
+pub fn raw_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
+    if expr.in_comptime(bc) and bc.v.sym != ids.NONE {
+        let only = match ck.res.sym(bc.v.sym) {
+            Some(s) => match s.kind {
+                SymKind.Fn(f) => f.comptime_only,
+                _ => false,
+            },
+            None => false,
+        }
+        if only { return hygiene_ctx(ck, bc) }
+    }
+    EMPTY
+}
+
+// port-partial: sema.BodyChecker.check_raw_group (8r in progress)
+/// A raw `{ ... }` argument (spec 6.4; D-181): a `comptime Tokens`
+/// parameter takes the token tree between the braces, a `comptime Ast(K)`
+/// one its parse as `K` (M001), anything else the ordinary block.
+/// `expected`: `ids.NONE` for None.
+pub fn check_raw_group(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: TypeId,
+) Abort!ExprId {
+    let g = raw_group_of(ck, e) ?? return Err(Abort.Internal)
+    let sp = node_span(ck, e)
+    set_read(ck, e)
+    let ast_kind: ?u32 = match ck.ts.kind(expected) {
+        Ty.Ast(i) => Some(i),
+        _ => None,
+    }
+    if expected != types.TOKENS and ast_kind.is_none() { return raw_block(ck, bc, e, expected) }
+    var toks: u32 = 0
+    if g.trees != 0 {
+        toks = g.trees -% 1
+    } else {
+        let ctx = raw_ctx(ck, bc)
+        let tl = TokList { start: g.tokens.start, len: g.tokens.len }
+        let (ds, tkn, code, _) = ck.code_parts()
+        toks = macros.raw_trees(ds, tkn, code, tl, ctx, true, sp)?
+        if expected == types.TOKENS { oom(ck.raw_token_args().push(sp))? }
+    }
+    if expected == types.TOKENS {
+        let v = hir.Opaque { kind: eval.OPQ_TOKENS, i: toks }
+        return ck.hir().add_expr(types.TOKENS, sp, HExprKind.MetaValue(hir.HMetaValue { value: v }))
+    }
+    let ki = ast_kind ?? return Err(Abort.Internal)
+    let kind = u8.try_from(ki) ?? return Err(Abort.Internal)
+    let kname = macros.ast_kind_name(kind)
+    say(ck, "parsed as `")?
+    say(ck, kname)?
+    say(ck, "`")?
+    if bc.v.has_raw_param {
+        say(ck, " for parameter `")?
+        say_text(ck, bc.v.raw_param_text)?
+        say(ck, "` of `")?
+        say_text(ck, bc.v.raw_param_name)?
+        say(ck, "`")?
+    }
+    let what = take(ck)?
+    if g.trees == 0 {
+        let tl = TokList { start: g.tokens.start, len: g.tokens.len }
+        match macros.first_lex_error(&ck.tk, tl)? {
+            Some(le) => {
+                say(ck, "invalid `")?
+                say(ck, kname)?
+                say(ck, "` argument: ")?
+                say_text(ck, le.message)?
+                let msg = take(ck)?
+                let label = txt(ck, "not valid code here")?
+                say(ck, "a `comptime ")?
+                say_ty(ck, expected)?
+                say(ck, "` parameter takes its `{ ... }` argument as Charmi code (spec 6.4, decisions D-181)")?
+                let help = take(ck)?
+                let sec = Label { span: sp, message: what }
+                state.error_full(ck, "M001", msg, Some(le.span), label, &[sec], &NO_NOTES, Some(help))?
+                return err_expr(ck, sp)
+            },
+            None => {},
+        }
+    }
+    var has_end = false
+    var end = sp
+    match g.close_tok {
+        Some(t) => {
+            has_end = true  // an early end: at the group's `}` (D-181)
+            end = (ck.tk.get(t.i) ?? return Err(Abort.Internal)).span
+        },
+        None => {},
+    }
+    let (ds, tkn, code, _) = ck.code_parts()
+    match macros.parse_tokens(ds, tkn, code, toks, kind, sp, has_end, end)? {
+        macros.Parsed.Fail(f) => {
+            say(ck, "invalid `")?
+            say(ck, kname)?
+            say(ck, "` argument: ")?
+            say_text(ck, f.message)?
+            let msg = take(ck)?
+            let label = txt(ck, "here")?
+            say(ck, "a `comptime ")?
+            say_ty(ck, expected)?
+            say(ck, "` parameter takes its `{ ... }` argument parsed as one `")?
+            say(ck, kname)?
+            say(ck, "` (spec 6.4, decisions D-181)")?
+            let help = take(ck)?
+            let sec = Label { span: sp, message: what }
+            state.error_full(ck, "M001", msg, Some(f.span), label, &[sec], &NO_NOTES, Some(help))?
+            err_expr(ck, sp)
+        },
+        macros.Parsed.Ok(a) => {
+            let id = ck.code().add_ast(a)?
+            let v = hir.Opaque { kind: eval.OPQ_AST, i: id }
+            ck.hir().add_expr(expected, sp, HExprKind.MetaValue(hir.HMetaValue { value: v }))
+        },
+    }
+}
+
+fn raw_group_of(ck: &Checker, n: NodeId) ?ast.RawGroup {
+    match ck.ast.get(n)?.kind {
+        Kind.RawGroup(g) => Some(g),
+        _ => None,
+    }
+}
+
+fn set_read(ck: &mut Checker, n: NodeId) void {
+    let (_, _, _, ar) = ck.code_parts()
+    match ar.get_mut(n) {
+        Some(x) => match x.kind {
+            Kind.RawGroup(g) => {
+                var g2 = g
+                g2.read = true
+                x.kind = Kind.RawGroup(g2)
+            },
+            _ => {},
+        },
+        None => {},
+    }
+}
+
+fn report_saved(ck: &mut Checker, errs: ast.Range) Abort!void {
+    let (ds, _, _, ar) = ck.code_parts()
+    parser.report_saved(ar, ds, errs)
+}
+
+// port-partial: sema.BodyChecker.raw_block (8r in progress)
+/// The block reading of a raw group, exactly as if no macro feature
+/// existed (spec 6.4): the errors its parse found are reported now (D-181).
+pub fn raw_block(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, expected: TypeId) Abort!ExprId {
+    let g = raw_group_of(ck, e) ?? return Err(Abort.Internal)
+    let sp = node_span(ck, e)
+    set_read(ck, e)
+    if g.struct_errors.len > 0 {
+        report_saved(ck, g.struct_errors)?
+        return err_expr(ck, sp)
+    }
+    if g.errors.len > 0 { report_saved(ck, g.errors)? }
+    match g.block {
+        Some(b) => expr.check_expr(ck, bc, b, expected),
+        None => err_expr(ck, sp),
+    }
+}
+
+// port-partial: sema.BodyChecker.raw_struct_errors (8r in progress)
+/// A trailing or paren-less group with the struct-literal shape that is no
+/// struct-literal body, of a call that does not take it as code: the struct
+/// literal's errors, as before macros (D-181).
+pub fn raw_struct_errors(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!bool {
+    let c = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Call(c) => c,
+        _ => return Ok(false),
+    }
+    if not c.trailing_group or c.args.len == 0 { return Ok(false) }
+    let last = *(ck.ast.list(c.args).get((c.args.len -% 1) as usize) ?? return Err(Abort.Internal))
+    let g = match raw_group_of(ck, last) {
+        Some(g) => g,
+        None => return Ok(false),
+    }
+    if g.struct_errors.len == 0 { return Ok(false) }
+    let idx = (c.args.len as i64) - 1
+    if macro_callee.takes_raw_code(ck, bc, c.callee, idx, owner_of(bc), bc.v.scope)? {
+        return Ok(false)
+    }
+    set_read(ck, last)
+    report_saved(ck, g.struct_errors)?
+    Ok(true)
+}
+
+// port-partial: sema.BodyChecker.macro_call (8r in progress)
+/// `e` is a macro call whose code run-time code splices here: a call of a
+/// function returning `Tokens` / `Ast(K)`, or a struct literal `m { ... }`
+/// naming a macro that takes the group (D-181, D-182); None in comptime
+/// code, where a macro call is an ordinary value.
+pub fn macro_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?NodeId {
+    if expr.in_comptime(bc) { return Ok(None) }
+    let kind = match ck.ast.get(e) {
+        Some(n) => n.kind,
+        None => return Ok(None),
+    }
+    match kind {
+        Kind.StructLit(s) => {
+            if s.raw.is_some() {
+                // `tokens { a: b }` naming a function that takes the group
+                // but returns no code is an ordinary call, checked as an
+                // expression (it was taken for a macro whose expansion
+                // failed silently).
+                match pending.struct_macro_call(ck, bc, e)? {
+                    Some(call) => {
+                        if pending.code_callee(ck, bc, call)?.is_some() { return Ok(Some(call)) }
+                    },
+                    None => {},
+                }
+                return Ok(None)
+            }
+            Ok(None)
+        },
+        Kind.Call(_) => {
+            if pending.code_callee(ck, bc, e)?.is_some() { return Ok(Some(e)) }
+            Ok(None)
+        },
+        _ => Ok(None),
+    }
+}
+
+// port-partial: sema.BodyChecker.expand_here (8r in progress)
+/// The macro call `call` expanded for splice position `pos`; None if it
+/// names no macro or the expansion failed (reported).
+pub fn expand_here(ck: &mut Checker, bc: &mut BodyChecker, call: NodeId, pos: []u8) Abort!?NodeId {
+    let sym = match pending.code_callee(ck, bc, call)? {
+        Some(s) => s,
+        None => return Ok(None),
+    }
+    macro_check.expand_call(ck, call, sym, pos, bc.v.owner, bc.v.scope)
+}
+
+// -- code as comptime values (phase 4e, spec 6.4, D-170..D-178) --
+
+// port-partial: sema.BodyChecker.hygiene_ctx (8r in progress)
+/// The hygiene context `quote` stamps its tokens with (spec 6.4
+/// "Hygiene"): the defining function's qualified name, EMPTY outside one.
+pub fn hygiene_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
+    if bc.v.sym != ids.NONE {
+        match ck.res.sym(bc.v.sym) {
+            Some(s) => match s.kind {
+                SymKind.Fn(f) => return f.qual_name,
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    if bc.v.hfn != ids.NONE {
+        match ck.hir.func(bc.v.hfn) {
+            Some(f) => return f.name,
+            None => {},
+        }
+    }
+    EMPTY
+}
+
+// port-partial: sema.BodyChecker.check_quote (8r in progress)
+/// `quote { ... }` (spec 6.4; D-172): a `Tokens` value made from the
+/// template when comptime code runs; C008 in run-time code.
+pub fn check_quote(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
+    let q = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Quote(q) => q,
+        _ => return Err(Abort.Internal),
+    }
+    let sp = node_span(ck, e)
+    if not expr.in_comptime(bc) {
+        let msg = txt(ck, "`quote` is used in run-time code")?
+        let label = txt(ck, "a `quote` makes code, which exists only at compile time")?
+        let help = txt(
+            ck,
+            "build code in comptime code -- a comptime-only function returning `Tokens`, a `comptime { }` block or a constant -- and inspect it there; splicing it into the program arrives in phase 4f (decisions D-172)",
+        )?
+        state.error_full(ck, "C008", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return err_expr(ck, sp)
+    }
+    var bad = false
+    let ctx = hygiene_ctx(ck, bc)
+    let parts = quote_parts(ck, bc, q.parts, ctx, &mut bad)?
+    if bad { return err_expr(ck, sp) }
+    ck.hir().add_expr(types.TOKENS, sp, HExprKind.Quote(hir.HQuote { parts: parts }))
+}
+
+fn delim_text(d: ast.Delim) []u8 {
+    match d {
+        ast.Delim.Paren => "Paren",
+        ast.Delim.Bracket => "Bracket",
+        ast.Delim.Brace => "Brace",
+    }
+}
+
+// port-partial: sema.BodyChecker.quote_parts (8r in progress)
+/// The HIR parts of the template parts `parts` (an `IdRun` of quote parts);
+/// `bad` is set when a splice failed.
+@recursive(max_depth = 4096)
+pub fn quote_parts(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    parts: ast.Range,
+    ctx: Text,
+    bad: &mut bool,
+) Abort!hir.IdRun {
+    var out = List(u32).init(heap.page())
+    let r = quote_parts_in(ck, bc, parts, ctx, bad, &mut out)
+    let r2 = match r {
+        Ok(_) => ck.hir().run(out.as_slice()),
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    r2
+}
+
+@recursive(max_depth = 4096)
+fn quote_parts_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    parts: ast.Range,
+    ctx: Text,
+    bad: &mut bool,
+    out: &mut List(u32),
+) Abort!void {
+    var i: u32 = 0
+    while i < parts.len {
+        let p = *(ck.ast.list(parts).get(i as usize) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let kind = (ck.ast.get(p) ?? return Err(Abort.Internal)).kind
+        match kind {
+            Kind.QuoteTok(t) => {
+                let m = macros.new_tok(ck.code(), t.tok.i, ctx)?
+                let o = hir.Opaque { kind: eval.OPQ_TOK, i: m }
+                let id = ck.hir().add_qpart(hir.HQuotePart.Tok(hir.HQuoteTok { tok: o }))?
+                oom(out.push(id))?
+            },
+            Kind.QuoteGroup(g) => {
+                let inner = quote_parts(ck, bc, g.parts, ctx, bad)?
+                let d = txt(ck, delim_text(g.delim))?
+                let hg = hir.HQuoteGroup {
+                    delim: d,
+                    parts: inner,
+                    open_tok: hir.Opaque { kind: OPQ_LEX_TOKEN, i: g.open_tok.i },
+                    close_tok: hir.Opaque { kind: OPQ_LEX_TOKEN, i: g.close_tok.i },
+                }
+                let id = ck.hir().add_qpart(hir.HQuotePart.Group(hg))?
+                oom(out.push(id))?
+            },
+            Kind.QuoteSplice(_) => {
+                match quote_splice(ck, bc, p)? {
+                    Some(s) => {
+                        let id = ck.hir().add_qpart(hir.HQuotePart.Splice(s))?
+                        oom(out.push(id))?
+                    },
+                    None => { *bad = true },
+                }
+            },
+            Kind.QuoteRepeat(_) => {
+                match quote_repeat(ck, bc, p, ctx, bad)? {
+                    Some(r) => {
+                        let id = ck.hir().add_qpart(hir.HQuotePart.Repeat(r))?
+                        oom(out.push(id))?
+                    },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.splice_kind (8r in progress)
+/// How a value of `t` is spliced (an index of SPLICE_KINDS; 0 if it is
+/// not code).
+pub fn splice_kind(ck: &Checker, t: TypeId) u8 {
+    if t == types.TOKENS { return 1 }
+    if t == types.TOKEN { return 2 }
+    if t == types.GROUP { return 3 }
+    match ck.ts.kind(t) {
+        Ty.Ast(_) => return 4,
+        _ => {},
+    }
+    if ck.v.meta_b != 0 and t == ck.mb.token_tree { return 5 }
+    0
+}
+
+/// The names of `splice_kind`'s answers (0: not code).
+const SPLICE_KINDS: [6][]u8 = ["", "tokens", "token", "group", "ast", "tree"]
+
+fn ref_pointee(ck: &Checker, t: TypeId) ?TypeId {
+    match ck.ts.kind(t) {
+        Ty.Ref(r) => Some(r.to),
+        _ => None,
+    }
+}
+
+// port-partial: sema.BodyChecker.quote_splice (8r in progress)
+/// `$path` (the `QuoteSplice` node `p`): a `Tokens` / `Token` / `Group` /
+/// `TokenTree` / `Ast(K)` value; anything else is M004 at the splice.
+pub fn quote_splice(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!?hir.HQuoteSplice {
+    let s = match (ck.ast.get(p) ?? return Err(Abort.Internal)).kind {
+        Kind.QuoteSplice(s) => s,
+        _ => return Err(Abort.Internal),
+    }
+    var h = expr.check_expr(ck, bc, s.expr, ids.NONE)?
+    let ty0 = hty(ck, h)
+    if core.is_err(ty0) { return Ok(None) }
+    match ref_pointee(ck, ty0) {
+        Some(pt) => {
+            if splice_kind(ck, pt) != 0 { h = calls.auto_deref(ck, bc, h)? }
+        },
+        None => {},
+    }
+    let ki = splice_kind(ck, hty(ck, h))
+    if ki != 0 {
+        let kt = txt(ck, *(SPLICE_KINDS.get(ki as usize) ?? return Err(Abort.Internal)))?
+        let v = coerce.use_value(ck, bc, h)?
+        return Ok(Some(hir.HQuoteSplice { expr: v, kind: kt, span: node_span(ck, p), nl_before: s.nl_before }))
+    }
+    report_bad_splice(ck, bc, ty0, p)?
+    Ok(None)
+}
+
+/// The root `ast.Name` node of the splice path `e` (fields looked through).
+fn path_root(ck: &Checker, e: NodeId) ?(NodeId, ast.Name) {
+    var root = e
+    var guard: u32 = 0
+    while guard < 100000 {
+        match ck.ast.get(root)?.kind {
+            Kind.Field(f) => { root = f.base },
+            Kind.Name(nm) => return Some((root, nm)),
+            _ => return None,
+        }
+        guard = guard +% 1
+    }
+    None
+}
+
+// port-partial: sema.BodyChecker.repeat_root (8r in progress: `scope_entry` is TEMP(8h) tk.name_entry)
+/// The root of the splice path of `p` when it denotes the current element
+/// of an enclosing repetition's slice, else None.
+pub fn repeat_root(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!?ast.Sym {
+    let s = match (ck.ast.get(p) ?? return Err(Abort.Internal)).kind {
+        Kind.QuoteSplice(s) => s,
+        _ => return Err(Abort.Internal),
+    }
+    let (_, nm) = path_root(ck, s.expr) ?? return Ok(None)
+    let name = state.sym_text(ck, nm.ident)?
+    match tk.name_entry(ck, bc, name, nm.hygiene) {
+        NameEntry.Local(l) => {
+            if bc.repeat_elems.contains(&l) { return Ok(Some(nm.ident)) }
+        },
+        _ => {},
+    }
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.report_bad_splice (8r in progress)
+/// M004 for the splice `p` of a `t` that is no code.
+pub fn report_bad_splice(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, p: NodeId) Abort!void {
+    let s = match (ck.ast.get(p) ?? return Err(Abort.Internal)).kind {
+        Kind.QuoteSplice(s) => s,
+        _ => return Err(Abort.Internal),
+    }
+    let psp = node_span(ck, p)
+    let esp = node_span(ck, s.expr)
+    let is_range = match ck.ts.kind(t) {
+        Ty.Range(_) => true,
+        _ => false,
+    }
+    if core.is_int(&ck.ts, t) or
+        core.is_comptime_int(t) or
+        core.is_float(&ck.ts, t) or
+        core.is_comptime_float(t) or
+        t == types.BOOL or
+        is_range or
+        core.is_byte_string(&ck.ts, t) {
+        var help = EMPTY
+        match repeat_root(ck, bc, p)? {
+            Some(root) => {
+                // Inside `$( ... )*` the root is each element of the slice
+                // (D-172, D-179): `lit` belongs to each element.
+                say(ck, "in this repetition `")?
+                say_sym(ck, root)?
+                say(ck, "` is each element of the slice, so each `")?
+                say_ty(ck, t)?
+                say(ck, "` needs its own literal: build a `[]Tokens` of `std.meta.lit(..)` values from `")?
+                say_sym(ck, root)?
+                say(ck, "` first and repeat over that (decisions D-172)")?
+                help = take(ck)?
+            },
+            None => {
+                say(ck, "make a literal token from it with `std.meta.lit(")?
+                say_source(ck, esp)?
+                say(ck, ")` and splice that (decisions D-172)")?
+                help = take(ck)?
+            },
+        }
+        say(ck, "cannot splice `$")?
+        say_source(ck, esp)?
+        say(ck, "` of type `")?
+        say_ty(ck, t)?
+        say(ck, "`: it is a value, not code")?
+        let msg = take(ck)?
+        let label = txt(ck, "not `Tokens`, a token or an `Ast`")?
+        return state.error_full(ck, "M004", msg, Some(psp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    if t == types.TYPE {
+        say(ck, "cannot splice the type `$")?
+        say_source(ck, esp)?
+        say(ck, "`: types are not spliceable in v1")?
+        let msg = take(ck)?
+        let label = txt(ck, "a `type` value")?
+        let help = txt(
+            ck,
+            "splice the tokens that name the type instead (`quote { u8 }`, or a `Tokens` the macro received) (decisions D-172)",
+        )?
+        return state.error_full(ck, "M004", msg, Some(psp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    if core.slice_elem_type(&ck.ts, t) != ids.NONE {
+        say(ck, "cannot splice the slice `$")?
+        say_source(ck, esp)?
+        say(ck, "` of type `")?
+        say_ty(ck, t)?
+        say(ck, "` outside `$( ... )*`")?
+        let msg = take(ck)?
+        let label = txt(ck, "a slice is spliced element by element")?
+        say(ck, "repeat over its elements: `$( $")?
+        say_source(ck, esp)?
+        say(ck, " )*` (decisions D-172)")?
+        let help = take(ck)?
+        return state.error_full(ck, "M004", msg, Some(psp), label, &NO_LABELS, &NO_NOTES, Some(help))
+    }
+    say(ck, "cannot splice `$")?
+    say_source(ck, esp)?
+    say(ck, "` of type `")?
+    say_ty(ck, t)?
+    say(ck, "`: it is not code")?
+    let msg = take(ck)?
+    let label = txt(ck, "not `Tokens`, a token or an `Ast`")?
+    let help = txt(
+        ck,
+        "only `Tokens`, `Token`, `Group`, `TokenTree` and `Ast(K)` values can be spliced (decisions D-172)",
+    )?
+    state.error_full(ck, "M004", msg, Some(psp), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.BodyChecker.quote_repeat (8r in progress: the element locals live in TEMP(8h) body scopes)
+/// `$( ... )*` (D-172, Rust `macro_rules` semantics): every splice root
+/// that is a comptime slice drives the repetition and denotes its current
+/// element inside it; a body that names no slice is M004.
+@recursive(max_depth = 4096)
+pub fn quote_repeat(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: NodeId,
+    ctx: Text,
+    bad: &mut bool,
+) Abort!?hir.HQuoteRepeat {
+    var roots = List(NodeId).init(heap.page())
+    var drivers = List(u32).init(heap.page())
+    var elems = List(u32).init(heap.page())
+    let r = quote_repeat_in(ck, bc, p, ctx, bad, &mut roots, &mut drivers, &mut elems)
+    roots.deinit()
+    drivers.deinit()
+    elems.deinit()
+    r
+}
+
+@recursive(max_depth = 4096)
+fn quote_repeat_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: NodeId,
+    ctx: Text,
+    bad: &mut bool,
+    roots: &mut List(NodeId),
+    drivers: &mut List(u32),
+    elems: &mut List(u32),
+) Abort!?hir.HQuoteRepeat {
+    let q = match (ck.ast.get(p) ?? return Err(Abort.Internal)).kind {
+        Kind.QuoteRepeat(q) => q,
+        _ => return Err(Abort.Internal),
+    }
+    helpers.collect_splice_roots(heap.page(), &ck.ast, q.parts, roots)?
+    let outer = bc.v.scope
+    let inner = expr.new_scope(bc, outer)?
+    var failed = false
+    let n = roots.len()
+    var k: usize = 0
+    while k < n {
+        let rn = *(roots.get(k) ?? return Err(Abort.Internal))
+        k = k +% 1
+        let root = match (ck.ast.get(rn) ?? return Err(Abort.Internal)).kind {
+            Kind.Name(nm) => nm,
+            _ => continue,
+        }
+        let rsp = node_span(ck, rn)
+        if quiet_slice_elem(ck, bc, root.ident, root.hygiene, rsp)? == ids.NONE { continue }
+        let name = state.sym_text(ck, root.ident)?
+        var hd = calls.check_name(ck, bc, name, root.hygiene, rsp)?
+        if core.is_err(hty(ck, hd)) {
+            failed = true
+            continue
+        }
+        hd = calls.auto_deref(ck, bc, hd)?
+        let et = core.slice_elem_type(&ck.ts, hty(ck, hd))
+        if et == ids.NONE { continue }
+        match ck.ts.kind(hty(ck, hd)) {
+            Ty.Array(_) => { hd = coerce.use_value(ck, bc, hd)? },
+            _ => {},
+        }
+        let local = expr.new_local(ck, bc, name, et, false, rsp)?
+        match ck.hir().local_mut(local) {
+            Some(x) => { x.hygiene = root.hygiene as i64 },
+            None => {},
+        }
+        expr.scope_define(bc, inner, root.ident.i, local)?
+        oom(drivers.push(hd))?
+        oom(elems.push(local))?
+        match bc.repeat_elems().insert(local) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    if failed {
+        *bad = true
+        return Ok(None)
+    }
+    if drivers.len() == 0 {
+        let msg = txt(ck, "this repetition names no comptime slice to repeat over")?
+        let label = txt(ck, "`$( ... )*` without a slice")?
+        let help = txt(
+            ck,
+            "a repetition emits its body once per element of the slices its splices name: `$( $xs, )*` with `xs: []Tokens`; `Tokens` values never drive one (decisions D-172)",
+        )?
+        state.error_full(ck, "M004", msg, Some(q.open_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        *bad = true
+        return Ok(None)
+    }
+    let saved = bc.v.scope
+    bc.v().scope = inner
+    let parts = quote_parts(ck, bc, q.parts, ctx, bad)
+    bc.v().scope = saved
+    let pr = parts?
+    let dr = ck.hir().run(drivers.as_slice())?
+    let er = ck.hir().run(elems.as_slice())?
+    Ok(Some(hir.HQuoteRepeat {
+        parts: pr,
+        drivers: dr,
+        elems: er,
+        open_span: q.open_span,
+        close_span: q.close_span,
+    }))
+}
+
+// port-partial: sema.BodyChecker.quiet_slice_elem (8r in progress: `scope_entry` is TEMP(8h) tk.name_entry; a scope constant's type is 8q's; `eval_const` takes `span` for charmi0's None)
+/// The element type of the comptime slice `name` denotes (a local, a
+/// comptime parameter, a constant), `ids.NONE` if it is no slice --
+/// without reporting anything (the splice reports its own errors).
+pub fn quiet_slice_elem(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hyg: u32,
+    span: Span,
+) Abort!TypeId {
+    let nt = state.sym_text(ck, name)?
+    var ty = ids.NONE
+    match tk.name_entry(ck, bc, nt, hyg) {
+        NameEntry.Local(l) => {
+            ty = match ck.hir.local(l) {
+                Some(x) => x.ty,
+                None => ids.NONE,
+            }
+        },
+        NameEntry.None => {
+            var nb = List(u8).init(heap.page())
+            let r = oom(nb.extend_from_slice(ck.ast.name(name)))
+            let sym = match r {
+                Ok(_) => visibility.lookup_name(ck, nb.as_slice(), None, hyg),
+                Err(e) => Err(e),
+            }
+            nb.deinit()
+            let s = sym?
+            if s != ids.NONE {
+                let is_const = match ck.res.sym(s) {
+                    Some(x) => match x.kind {
+                        SymKind.Const(_) => true,
+                        _ => false,
+                    },
+                    None => false,
+                }
+                if is_const { ty = consts.eval_const(ck, s, span)?.ty }
+            }
+        },
+        _ => {},
+    }
+    if ty == ids.NONE or core.is_err(ty) { return Ok(ids.NONE) }
+    var guard: u32 = 0
+    while guard < 1024 {
+        match ck.ts.kind(ty) {
+            Ty.Ref(r) => match ck.ts.kind(r.to) {
+                Ty.Array(_) => break,
+                _ => { ty = r.to },
+            },
+            _ => break,
+        }
+        guard = guard +% 1
+    }
+    Ok(core.slice_elem_type(&ck.ts, ty))
+}
+
+fn say_names(ck: &mut Checker, names: []([]u8, []u8)) Abort!void {
+    var first = true
+    for m in names {
+        let (n, _) = m
+        if not first { say(ck, ", ")? }
+        first = false
+        say(ck, "`")?
+        say(ck, n)?
+        say(ck, "`")?
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.meta_api_help (8r in progress)
+/// The members of the code type `t`, for a help.
+pub fn meta_api_help(ck: &mut Checker, t: TypeId) Abort!Text {
+    if t == types.TOKENS {
+        say(ck, "`Tokens` has the methods ")?
+        say_names(ck, &macros.TOKENS_METHODS)?
+        return take(ck)
+    }
+    if t == types.TOKEN {
+        say(ck, "a `Token` has the fields ")?
+        say_names(ck, &macros.TOKEN_FIELDS)?
+        say(ck, " and the method `to_text()`")?
+        return take(ck)
+    }
+    if t == types.GROUP {
+        say(ck, "a `Group` has the fields ")?
+        say_names(ck, &macros.GROUP_FIELDS)?
+        say(ck, " and the method `to_text()`")?
+        return take(ck)
+    }
+    if t == types.SPAN {
+        say(ck, "a `Span` has the fields ")?
+        say_names(ck, &macros.SPAN_FIELDS)?
+        return take(ck)
+    }
+    say(ck, "an `Ast(K)` has the fields ")?
+    say_names(ck, &macros.AST_FIELDS)?
+    say(ck, " and the methods ")?
+    say_names(ck, &macros.AST_METHODS)?
+    take(ck)
+}
+
+fn is_ast_t(ck: &Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        Ty.Ast(_) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.BodyChecker.check_meta_field (8r in progress)
+/// The field-like members of code values (D-173, D-176): `tok.kind` /
+/// `text` / `span` / `escaped`, `g.delim` / `tokens` / `span`,
+/// `node.kind_of` / `children` / `span`, `sp.line` / `col` / `file`.
+/// `e` is the `ast.Field` node.
+pub fn check_meta_field(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let f = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Field(f) => f,
+        _ => return Err(Abort.Internal),
+    }
+    let sp = node_span(ck, e)
+    let mb = meta(ck)?
+    let name = f.name
+    var ty = ids.NONE
+    var prefix: []u8 = ""
+    if st == types.TOKEN {
+        prefix = "token."
+        if sym_is(ck, name, "kind") {
+            ty = mb.token_kind
+        } else if sym_is(ck, name, "text") {
+            ty = bytes_t(ck)?
+        } else if sym_is(ck, name, "span") {
+            ty = types.SPAN
+        } else if sym_is(ck, name, "escaped") {
+            ty = types.BOOL
+        }
+    } else if st == types.GROUP {
+        prefix = "group."
+        if sym_is(ck, name, "delim") {
+            ty = mb.delimiter
+        } else if sym_is(ck, name, "tokens") {
+            ty = types.TOKENS
+        } else if sym_is(ck, name, "span") {
+            ty = types.SPAN
+        }
+    } else if st == types.SPAN {
+        prefix = "span."
+        if sym_is(ck, name, "line") or sym_is(ck, name, "col") {
+            ty = types.U32
+        } else if sym_is(ck, name, "file") {
+            ty = bytes_t(ck)?
+        }
+    } else if is_ast_t(ck, st) {
+        prefix = "ast."
+        if sym_is(ck, name, "kind_of") {
+            ty = mb.node_kind
+        } else if sym_is(ck, name, "children") {
+            ty = ck.ts().slice(mb.ast_child, false)?
+        } else if sym_is(ck, name, "span") {
+            ty = types.SPAN
+        }
+    }
+    if ty == ids.NONE {
+        var help = meta_api_help(ck, st)?
+        var nb = List(u8).init(heap.page())
+        let r = oom(nb.extend_from_slice(ck.ast.name(name)))
+        let is_method = meta_method_type(st, is_ast_t(ck, st), nb.as_slice()).is_some()
+        nb.deinit()
+        r?
+        if is_method {
+            say(ck, "`")?
+            say_sym(ck, name)?
+            say(ck, "` is a method: call it with `.")?
+            say_sym(ck, name)?
+            say(ck, "()` (decisions D-173)")?
+            help = take(ck)?
+        }
+        say(ck, "no field `")?
+        say_sym(ck, name)?
+        say(ck, "` on type `")?
+        say_ty(ck, st)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        let label = txt(ck, "unknown field")?
+        state.error_full(ck, "N003", msg, Some(f.name_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return err_expr(ck, sp)
+    }
+    say(ck, prefix)?
+    say_sym(ck, name)?
+    let op = take(ck)?
+    let v = coerce.use_value(ck, bc, cur)?
+    let args = [v]
+    let run = ck.hir().run(&args)?
+    ck.hir().add_expr(ty, sp, HExprKind.Meta(hir.HMeta { op: op, args: run, kind: EMPTY, ctx: EMPTY }))
+}
+
+// port-partial: sema.BodyChecker.code_readonly_reason (8r in progress)
+/// Why the code value `h` (no place) cannot be borrowed mutably (D-173,
+/// D-179).
+pub fn code_readonly_reason(ck: &mut Checker, h: ExprId) Abort!Text {
+    let kind = match ck.hir.expr(h) {
+        Some(x) => x.kind,
+        None => return Err(Abort.Internal),
+    }
+    match kind {
+        HExprKind.MetaValue(_) => return txt(ck, "a constant or comptime parameter: its value is fixed"),
+        HExprKind.Opaque(_) => return txt(ck, "a constant or comptime parameter: its value is fixed"),
+        HExprKind.Meta(m) => {
+            if paths.is_meta_field_op(ck.ds.get_text(m.op)) {
+                return txt(ck, "a read-only field of a code value")
+            }
+        },
+        _ => {},
+    }
+    txt(ck, "a temporary value: what is pushed would be lost with it")
+}
+
+// port-partial: sema.BodyChecker.meta_method_type (8r in progress)
+/// The signature of the built-in method `name` of the code type `st`.
+pub fn meta_method_type(st: TypeId, is_ast: bool, name: []u8) ?[]u8 {
+    if st == types.TOKENS {
+        for m in &macros.TOKENS_METHODS {
+            let (n, sig) = m
+            if eq(n, name) { return Some(sig) }
+        }
+        return None
+    }
+    if st == types.TOKEN or st == types.GROUP {
+        if eq(name, "to_text") { return Some("fn to_text(self: &Self) []u8") }
+        return None
+    }
+    if is_ast {
+        for m in &macros.AST_METHODS {
+            let (n, sig) = m
+            if eq(n, name) { return Some(sig) }
+        }
+    }
+    None
+}
+
+const FIELD_NAMES: [11][]u8 = [
+    "kind",
+    "text",
+    "span",
+    "escaped",
+    "delim",
+    "tokens",
+    "kind_of",
+    "children",
+    "line",
+    "col",
+    "file",
+]
+
+fn arg_at(ck: &Checker, args: ast.Range, i: u32) NodeId {
+    match ck.ast.list(args).get(i as usize) {
+        Some(n) => *n,
+        None => NodeId { i: ids.NONE },
+    }
+}
+
+fn give_up(ck: &mut Checker, bc: &mut BodyChecker, args: ast.Range, sp: Span) Abort!ExprId {
+    variants.infer_unused_args(ck, bc, Args { start: args.start, len: args.len })?
+    err_expr(ck, sp)
+}
+
+// port-partial: sema.BodyChecker.check_meta_method (8r in progress)
+/// The built-in methods of code values (spec 6.4; D-173, D-176):
+/// `hir.HMeta` evaluated by the interpreter.  `e` is the `ast.Call`,
+/// `callee` its `ast.Field` callee.
+pub fn check_meta_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    callee: NodeId,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let c = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Call(c) => c,
+        _ => return Err(Abort.Internal),
+    }
+    let f = match (ck.ast.get(callee) ?? return Err(Abort.Internal)).kind {
+        Kind.Field(f) => f,
+        _ => return Err(Abort.Internal),
+    }
+    let sp = node_span(ck, e)
+    let mb = meta(ck)?
+    var nb = List(u8).init(heap.page())
+    let r = oom(nb.extend_from_slice(ck.ast.name(f.name)))
+    let out = match r {
+        Ok(_) => meta_method_in(ck, bc, c, f, nb.as_slice(), sp, mb, recv, cur, st),
+        Err(x) => Err(x),
+    }
+    nb.deinit()
+    out
+}
+
+fn meta_method_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    f: ast.Field,
+    name: []u8,
+    sp: Span,
+    mb: macros.MetaBuiltins,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let sig = match meta_method_type(st, is_ast_t(ck, st), name) {
+        Some(s) => s,
+        None => {
+            var help = meta_api_help(ck, st)?
+            let fieldish = st == types.TOKEN or st == types.GROUP or st == types.SPAN or is_ast_t(ck, st)
+            var is_field = false
+            for x in &FIELD_NAMES { if eq(x, name) { is_field = true } }
+            if fieldish and is_field {
+                say(ck, "`")?
+                say(ck, name)?
+                say(ck, "` is a field: write `.")?
+                say(ck, name)?
+                say(ck, "` without parentheses (decisions D-173)")?
+                help = take(ck)?
+            }
+            say(ck, "no method named `")?
+            say(ck, name)?
+            say(ck, "` on type `")?
+            say_ty(ck, st)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            let label = txt(ck, "method not found")?
+            state.error_full(ck, "N004", msg, Some(f.name_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+            return give_up(ck, bc, c.args, sp)
+        },
+    }
+    var want: u32 = 0
+    if eq(name, "get") or eq(name, "concat") or eq(name, "push") or eq(name, "parse") {
+        want = 1
+    } else if eq(name, "slice") {
+        want = 2
+    }
+    let n = c.args.len
+    if n != want {
+        if want == 0 {
+            say(ck, "no arguments")?
+        } else if want == 1 {
+            say(ck, "1 argument")?
+        } else {
+            say_usize(ck, want)?
+            say(ck, " arguments")?
+        }
+        let what = take(ck)?
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "` takes ")?
+        say_text(ck, what)?
+        say(ck, " but ")?
+        say_usize(ck, n)?
+        say(ck, if n == 1 { " was" } else { " were" })?
+        say(ck, " given")?
+        let msg = take(ck)?
+        say(ck, "expected ")?
+        say_text(ck, what)?
+        let label = take(ck)?
+        say(ck, "`")?
+        say(ck, sig)?
+        say(ck, "` (decisions D-173)")?
+        let help = take(ck)?
+        state.error_full(ck, "T002", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return give_up(ck, bc, c.args, sp)
+    }
+    let base_span = node_span(ck, f.base)
+    if st == types.TOKENS {
+        if eq(name, "push") {
+            let rt = hty(ck, recv)
+            let mut_ref = match ck.ts.kind(rt) {
+                Ty.Ref(r) => r.mut_ and r.to == st,
+                _ => false,
+            }
+            if not mut_ref and not hir.is_place(&ck.hir, cur) {
+                // `push` changes the `Tokens` it is called on: on a
+                // constant, a read-only field or a temporary the token
+                // would go to a copy and be lost (D-173, D-179).
+                say(ck, "cannot borrow `")?
+                say_source(ck, base_span)?
+                say(ck, "` as mutable for method `push`")?
+                let msg = take(ck)?
+                let label = code_readonly_reason(ck, cur)?
+                let help = txt(
+                    ck,
+                    "push to a `var` holding the tokens -- `var t = ...  t.push(x)` -- or through a `&mut Tokens` (decisions D-173)",
+                )?
+                state.error_full(ck, "T006", msg, Some(base_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+                return give_up(ck, bc, c.args, sp)
+            }
+            let mname = txt(ck, name)?
+            let receiver = methods.adjust_receiver(ck, bc, recv, cur, st, "mut", base_span, mname)?
+            let a0 = arg_at(ck, c.args, 0)
+            let arg = coerce.expr_to(ck, bc, a0.i, mb.token_tree)?
+            if core.is_err(hty(ck, arg)) { return err_expr(ck, sp) }
+            let args = [receiver, arg]
+            return mk_meta(ck, types.VOID, sp, "tokens.push", &args, EMPTY)
+        }
+        let r = coerce.use_value(ck, bc, cur)?
+        if eq(name, "parse") {
+            let a0 = arg_at(ck, c.args, 0)
+            let kind = parse_kind_arg(ck, bc, a0, f.name_span)?
+            let k = kind ?? return err_expr(ck, sp)
+            let kname = macros.ast_kind_name(k)
+            let at = types.ast_type(kname) ?? return Err(Abort.Internal)
+            let ty = ck.result_of(at, mb.parse_error)?
+            let kt = txt(ck, kname)?
+            let args = [r]
+            return mk_meta(ck, ty, sp, "tokens.parse", &args, kt)
+        }
+        var args = List(u32).init(heap.page())
+        let res = tokens_method(ck, bc, c, name, sp, mb, r, &mut args)
+        args.deinit()
+        return res
+    }
+    let r2 = coerce.use_value(ck, bc, cur)?
+    let one = [r2]
+    if st == types.TOKEN {
+        let bt = bytes_t(ck)?
+        return mk_meta(ck, bt, sp, "token.to_text", &one, EMPTY)
+    }
+    if st == types.GROUP {
+        let bt = bytes_t(ck)?
+        return mk_meta(ck, bt, sp, "group.to_text", &one, EMPTY)
+    }
+    var ty3 = ids.NONE
+    if eq(name, "as_ident") or eq(name, "as_lit") {
+        ty3 = ck.option_of(types.TOKEN)?
+    } else if eq(name, "as_call") {
+        ty3 = ck.option_of(mb.call_node)?
+    } else if eq(name, "as_binary") {
+        ty3 = ck.option_of(mb.binary_node)?
+    } else if eq(name, "as_field") {
+        ty3 = ck.option_of(mb.field_node)?
+    } else if eq(name, "to_tokens") {
+        ty3 = types.TOKENS
+    } else {
+        ty3 = bytes_t(ck)?
+    }
+    say(ck, "ast.")?
+    say(ck, name)?
+    let op = take(ck)?
+    let run = ck.hir().run(&one)?
+    ck.hir().add_expr(ty3, sp, HExprKind.Meta(hir.HMeta { op: op, args: run, kind: EMPTY, ctx: EMPTY }))
+}
+
+/// The `Tokens` methods but `push` and `parse` (`check_meta_method`).
+fn tokens_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    name: []u8,
+    sp: Span,
+    mb: macros.MetaBuiltins,
+    r: ExprId,
+    args: &mut List(u32),
+) Abort!ExprId {
+    oom(args.push(r))?
+    let a0 = arg_at(ck, c.args, 0)
+    let a1 = arg_at(ck, c.args, 1)
+    var ty2 = types.VOID
+    if eq(name, "len") {
+        ty2 = types.USIZE
+    } else if eq(name, "get") {
+        oom(args.push(coerce.expr_to(ck, bc, a0.i, types.USIZE)?))?
+        ty2 = ck.option_of(mb.token_tree)?
+    } else if eq(name, "slice") {
+        oom(args.push(coerce.expr_to(ck, bc, a0.i, types.USIZE)?))?
+        oom(args.push(coerce.expr_to(ck, bc, a1.i, types.USIZE)?))?
+        ty2 = ck.option_of(types.TOKENS)?
+    } else if eq(name, "concat") {
+        oom(args.push(coerce.expr_to(ck, bc, a0.i, types.TOKENS)?))?
+        ty2 = types.TOKENS
+    } else if eq(name, "span") {
+        ty2 = types.SPAN
+    } else if eq(name, "to_text") {
+        ty2 = bytes_t(ck)?
+    }
+    var k: usize = 0
+    while k < args.len() {
+        let a = *(args.get(k) ?? return Err(Abort.Internal))
+        if core.is_err(hty(ck, a)) { return err_expr(ck, sp) }
+        k = k +% 1
+    }
+    say(ck, "tokens.")?
+    say(ck, name)?
+    let op = take(ck)?
+    let run = ck.hir().run(args.as_slice())?
+    ck.hir().add_expr(ty2, sp, HExprKind.Meta(hir.HMeta { op: op, args: run, kind: EMPTY, ctx: EMPTY }))
+}
+
+// port-partial: sema.BodyChecker.parse_kind_arg (8r in progress)
+/// The `AstKind` argument of `toks.parse(K)` (an index of
+/// `types.AST_KIND_NAMES`): a comptime argument known when the call is
+/// checked (C008 for a run-time value; D-175).  None after an error.
+pub fn parse_kind_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, name_span: Span) Abort!?u8 {
+    let mb = meta(ck)?
+    let outer_ct = expr.in_comptime(bc)
+    let saved = expr.enter_ct_region(bc)?
+    bc.v().ct_param_span = name_span
+    bc.v().ct_param_label = txt(ck, "the comptime parameter `K` of `parse`")?
+    bc.v().ct_param_in_ct = outer_ct
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let h = coerce.expr_to(ck, bc, a.i, mb.ast_kind)
+    expr.leave_ct_region(bc, saved)
+    let hh = h?
+    let label = txt(ck, "evaluating the `AstKind` of `parse`")?
+    let asp = node_span(ck, a)
+    let res = helpers.finish_comptime(ck, hh, first, errors_before, asp, label)?
+    if not res.ok { return Ok(None) }
+    let k = match res.value {
+        CtVal.V(Value.Enum(en)) => ck.cvals.enum_of(en).variant,
+        _ => return Ok(None),
+    }
+    if k < 0 or k >= (i64.try_from(types.AST_KIND_NAMES.len) ?? 0) { return Ok(None) }
+    Ok(u8.try_from(k))
+}
