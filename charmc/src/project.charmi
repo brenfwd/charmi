@@ -1,0 +1,1122 @@
+// project: packages, source roots and the search path (spec 7.6; D-100,
+// D-101; a port of charmi0/project.py, phase 8f).
+//
+// Every text (a path, a name, a module path segment) is a `Text` of the
+// compile's pool (diag.charmi), so the records here are plain data except
+// the lists they own.  A `SearchPath` holds its packages and manifests in
+// arenas: `PackageInfo` and `Manifest` are addressed by `u32` index
+// (charmc/CONVENTIONS.md), charmi0's object identity (`r.pkg is pkg`)
+// by index equality.  A source root's `prefix` is at most one segment
+// (`std` or a dependency's name; empty for the others), as in charmi0.
+
+import diag
+import diag.Abort
+import diag.Pool
+import diag.Text
+import ids
+import ids.SpanId
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+// from: project.MANIFEST_NAME
+pub const MANIFEST_NAME: []u8 = "charmi.toml"
+// from: project.DEFAULT_MAIN
+pub const DEFAULT_MAIN: []u8 = "main"
+// from: project.SOURCE_EXT
+pub const SOURCE_EXT: []u8 = ".charmi"
+// from: project.TESTS_DIR
+pub const TESTS_DIR: []u8 = "tests"
+// from: project.MAX_STACK_SIZE
+/// The largest stack size `--main-stack` / `[package] main-stack` accept.
+pub const MAX_STACK_SIZE: u64 = 1099511627776
+
+// from: lexer.KEYWORDS
+// TEMP(8d): lexer.KEYWORDS once 8d's lexer lands.
+const KEYWORDS: [39][]u8 = [
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "type",
+    "const",
+    "let",
+    "var",
+    "mut",
+    "if",
+    "else",
+    "while",
+    "for",
+    "in",
+    "loop",
+    "break",
+    "continue",
+    "return",
+    "match",
+    "comptime",
+    "pub",
+    "import",
+    "package",
+    "extern",
+    "unsafe",
+    "linear",
+    "and",
+    "or",
+    "not",
+    "true",
+    "false",
+    "null",
+    "defer",
+    "try",
+    "as",
+    "quote",
+    "interface",
+    "dyn",
+    "errdefer",
+]
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+/// `s` is a keyword of the language.
+pub fn is_keyword(s: []u8) bool {
+    for kw in &KEYWORDS {
+        if eq(kw, s) { return true }
+    }
+    false
+}
+
+// port-partial: project.is_identifier (8f in progress)
+/// `[A-Za-z_][A-Za-z0-9_]*` and not a keyword (spec 2; D-109).
+pub fn is_identifier(s: []u8) bool {
+    if s.len == 0 or is_keyword(s) { return false }
+    var i: usize = 0
+    for c in s {
+        let letter = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+        let digit = c >= 48 and c <= 57
+        if not letter and not (i > 0 and digit) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port-partial: project.is_file_name (8f in progress)
+/// `[package] name` is one plain file name (D-107, D-109).  `s` is UTF-8;
+/// Python's `ord(c) < 32 or ord(c) == 127` tests code points, which for
+/// UTF-8 are exactly those bytes.
+pub fn is_file_name(s: []u8) bool {
+    if s.len == 0 or eq(s, ".") or eq(s, "..") { return false }
+    match s.get(0) {
+        Some(c) => if *c == 45 { return false },
+        None => {},
+    }
+    for c in s {
+        if c == 47 or c == 92 or c < 32 or c == 127 { return false }
+    }
+    true
+}
+
+// port-partial: project.split_module_path (8f in progress)
+/// `"app.cli"` -> its segments, appended to `out` as runs of `text`;
+/// false unless every segment is an identifier.
+pub fn split_module_path(text: []u8, out: &mut List(Seg)) Abort!bool {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= text.len {
+        let dot = i < text.len and *(text.get(i) ?? return Ok(false)) == 46
+        if dot or i == text.len {
+            let seg = text.slice(start, i) ?? ""
+            if not is_identifier(seg) { return Ok(false) }
+            oom(out.push(Seg { from: start, to: i }))?
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    Ok(true)
+}
+
+/// A run of a text (a module path segment).
+pub const Seg = struct {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// `split_module_path` without the segments.
+pub fn is_module_path(text: []u8) bool {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= text.len {
+        let dot = i < text.len and match text.get(i) {
+            Some(c) => *c == 46,
+            None => false,
+        }
+        if dot or i == text.len {
+            if not is_identifier(text.slice(start, i) ?? "") { return false }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    true
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// `[build] leak_check`: not given, `false`, `true` or `"all"` (D-255,
+/// D-512).
+pub const LeakCheck = enum { Unset, Off, On, All }
+
+/// `[build] c-malloc` (D-507): not given, `"scudo"` or `"charmi"`.
+pub const CMalloc = enum { Unset, Scudo, Charmi }
+
+/// A three-way `bool | None` of the manifest (`static`, `pie`).
+pub const Flag = enum { Unset, No, Yes }
+
+// port-partial: project.DepSpec (8f in progress)
+/// One `[dependencies]` / `[dev-dependencies]` entry (D-424): `table` is
+/// `dev` for `[dev-dependencies]`.
+pub const DepSpec = struct {
+    pub name: Text,
+    pub dev: bool,
+    pub manifest: Text,
+    pub span: ?SpanId,
+    pub path: ?Text,
+    pub git: ?Text,
+    pub rev: ?Text,
+    pub tag: ?Text,
+    pub branch: ?Text,
+    pub version: ?Text,
+}
+
+/// The kind of a git ref (`DepSpec.ref`): none (a path dependency), `rev`,
+/// `tag` or `branch`.
+pub const RefKind = enum { NoRef, Rev, Tag, Branch }
+
+// port-partial: project.DepSpec.ref (8f in progress)
+/// The requested git ref and its value.
+pub fn dep_ref(d: DepSpec) (RefKind, Text) {
+    match d.rev {
+        Some(r) => return (RefKind.Rev, r),
+        None => {},
+    }
+    match d.tag {
+        Some(r) => return (RefKind.Tag, r),
+        None => {},
+    }
+    match d.branch {
+        Some(r) => return (RefKind.Branch, r),
+        None => {},
+    }
+    (RefKind.NoRef, diag.EMPTY)
+}
+
+// port-partial: project.Manifest (8f in progress)
+/// What `charmi.toml` says (D-101); charmi0's fields, objects as ids.
+/// `source` is the file's 8d `SourceFile` (an id of its file table).
+pub const Manifest = linear struct {
+    pub path: Text,
+    pub dir: Text,
+    pub source: u32,
+    pub name: ?Text,
+    pub version: ?Text,
+    pub main: Text,
+    pub main_span: ?SpanId,
+    pub roots: List(Text),
+    pub path_entries: List(Text),
+    pub main_stack: ?u64,
+    pub leak_check: LeakCheck,
+    pub c_malloc: CMalloc,
+    pub static: Flag,
+    pub pie: Flag,
+    pub llvm_libc: ?Text,
+    pub openssl: ?Text,
+    pub link_args: List(Text),
+    pub dependencies: List(DepSpec),
+    pub dev_dependencies: List(DepSpec),
+    pub unknown_tables: List(Text),
+    pub has_audit_allow: bool,
+    pub audit_allow: List(Text),
+
+    // port-partial: project.Manifest.__init__ (8f in progress)
+    /// The defaults for the manifest at `path` (directory `dir`); `main` is
+    /// the text `main` of the pool.
+    pub fn init(
+        alloc: Allocator,
+        path: Text,
+        dir: Text,
+        source: u32,
+        main: Text,
+        src_root: Text,
+    ) Abort!Manifest {
+        var m = Manifest {
+            path: path,
+            dir: dir,
+            source: source,
+            name: None,
+            version: None,
+            main: main,
+            main_span: None,
+            roots: List(Text).init(alloc),
+            path_entries: List(Text).init(alloc),
+            main_stack: None,
+            leak_check: LeakCheck.Unset,
+            c_malloc: CMalloc.Unset,
+            static: Flag.Unset,
+            pie: Flag.Unset,
+            llvm_libc: None,
+            openssl: None,
+            link_args: List(Text).init(alloc),
+            dependencies: List(DepSpec).init(alloc),
+            dev_dependencies: List(DepSpec).init(alloc),
+            unknown_tables: List(Text).init(alloc),
+            has_audit_allow: false,
+            audit_allow: List(Text).init(alloc),
+        }
+        match m.roots.push(src_root) {
+            Ok(_) => Ok(m),
+            Err(_) => {
+                m.deinit()
+                Err(Abort.Internal)
+            },
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Manifest {
+            path: _,
+            dir: _,
+            source: _,
+            name: _,
+            version: _,
+            main: _,
+            main_span: _,
+            roots,
+            path_entries,
+            main_stack: _,
+            leak_check: _,
+            c_malloc: _,
+            static: _,
+            pie: _,
+            llvm_libc: _,
+            openssl: _,
+            link_args,
+            dependencies,
+            dev_dependencies,
+            unknown_tables,
+            has_audit_allow: _,
+            audit_allow,
+        } = self
+        roots.deinit()
+        path_entries.deinit()
+        link_args.deinit()
+        dependencies.deinit()
+        dev_dependencies.deinit()
+        unknown_tables.deinit()
+        audit_allow.deinit()
+    }
+}
+
+// port-partial: project.parse_size (8f in progress)
+/// A stack size (D-131): digits, single `_` between two of them, then an
+/// optional suffix `K`/`KiB`, `M`/`MiB`, `G`/`GiB` (any case) or `B`; None
+/// if `text` is not one.  Python lowers the text first, so `K` (U+212A
+/// KELVIN SIGN, which `lower()` maps to `k`) counts as a `k` (D-665).
+/// A value above u64 is `MAX_STACK_SIZE + 1` (too big either way).
+pub fn parse_size(text: []u8) ?u64 {
+    // The lowered text, with the Kelvin sign as `k`.
+    var buf: [64]u8 = [0u8] ** 64
+    var n: usize = 0
+    var i: usize = 0
+    while i < text.len {
+        let c = *(text.get(i) ?? return None)
+        if c == 226 and
+            i +% 2 < text.len and
+            *(text.get(i +% 1) ?? return None) == 132 and
+            *(text.get(i +% 2) ?? return None) == 170 {
+            if n >= 64 { return too_long(text) }
+            buf[n] = 107
+            n = n +% 1
+            i = i +% 3
+            continue
+        }
+        if n >= 64 { return too_long(text) }
+        buf[n] = if c >= 65 and c <= 90 { c +% 32 } else { c }
+        n = n +% 1
+        i = i +% 1
+    }
+    let all: []u8 = &buf
+    var lower = all.slice(0, n) ?? return None
+    var mult: u64 = 1
+    let sufs: [7][]u8 = ["kib", "mib", "gib", "k", "m", "g", "b"]
+    let facts: [7]u64 = [1024, 1048576, 1073741824, 1024, 1048576, 1073741824, 1]
+    var k: usize = 0
+    while k < 7 {
+        let suf = sufs[k]
+        if mem.ends_with(u8, lower, suf) {
+            lower = lower.slice(0, lower.len -% suf.len) ?? return None
+            mult = facts[k]
+            break
+        }
+        k = k +% 1
+    }
+    if lower.len == 0 { return None }
+    var value: u64 = 0
+    var big = false
+    var prev: u8 = 0
+    for c in lower {
+        if c == 95 {
+            if prev == 0 or prev == 95 { return None }
+        } else if c < 48 or c > 57 {
+            return None
+        } else {
+            match value.checked_mul(10) {
+                Some(v) => match v.checked_add((c -% 48) as u64) {
+                    Some(w) => { value = w },
+                    None => { big = true },
+                },
+                None => { big = true },
+            }
+        }
+        prev = c
+    }
+    if prev == 95 { return None }
+    if big { return Some(MAX_STACK_SIZE +% 1) }
+    match value.checked_mul(mult) {
+        Some(v) => Some(v),
+        None => Some(MAX_STACK_SIZE +% 1),
+    }
+}
+
+// A text longer than the buffer: only a valid size if it is digits and
+// `_` with a suffix, which is far above MAX_STACK_SIZE anyway; checked
+// without the buffer.
+fn too_long(text: []u8) ?u64 {
+    var prev: u8 = 0
+    var digits = 0
+    for c in text {
+        if c == 95 {
+            if prev == 0 or prev == 95 { return None }
+        } else if c >= 48 and c <= 57 {
+            digits = digits +% 1
+        } else {
+            return None
+        }
+        prev = c
+    }
+    if prev == 95 or digits == 0 { return None }
+    Some(MAX_STACK_SIZE +% 1)
+}
+
+// port-partial: project.toml_error_line (8f in progress)
+/// The line number in a TOML error message (`... (at line 3, column
+/// 8)`), else 1.
+pub fn toml_error_line(message: []u8) u64 {
+    let pat = "at line "
+    var pos: usize = 0
+    var found = false
+    while pos +% pat.len <= message.len {
+        if eq(message.slice(pos, pos +% pat.len) ?? "", pat) {
+            found = true
+            break
+        }
+        pos = pos +% 1
+    }
+    if not found { return 1 }
+    var j = pos +% pat.len
+    var v: u64 = 0
+    var any = false
+    while j < message.len {
+        let c = *(message.get(j) ?? break)
+        if c < 48 or c > 57 { break }
+        v = v *% 10 +% ((c -% 48) as u64)
+        any = true
+        j = j +% 1
+    }
+    if not any { return 1 }
+    v
+}
+
+// port-partial: project.audit_pattern_problem (8f in progress)
+/// Why `text` is no `allow_unsafe` entry ("" when it is one).
+pub fn audit_pattern_problem(text: []u8) []u8 {
+    var body = text
+    if mem.ends_with(u8, body, ".*") { body = body.slice(0, body.len -% 2) ?? "" }
+    if not is_module_path(body) {
+        return "which is not a module path (identifiers separated by `.`, optionally ending in `.*`)"
+    }
+    ""
+}
+
+// from: project.REF_CHARS
+const REF_CHARS: []u8 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/+@#=-"
+
+fn contains(s: []u8, part: []u8) bool {
+    var i: usize = 0
+    while i +% part.len <= s.len {
+        if eq(s.slice(i, i +% part.len) ?? "", part) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+// port-partial: project.ref_name_problem (8f in progress)
+/// Why `text` cannot be a git tag or branch name, appended to `out`;
+/// false when it can be.
+pub fn ref_name_problem(text: []u8, out: &mut List(u8)) Abort!bool {
+    if text.len == 0 {
+        put(out, "is empty")?
+        return Ok(true)
+    }
+    var i: usize = 0
+    while i < text.len {
+        let c = *(text.get(i) ?? break)
+        if mem.index_of(u8, REF_CHARS, c).is_none() {
+            // The whole code point (Python iterates characters).
+            put(out, "contains `")?
+            put(out, text.slice(i, i +% utf8_len(c)) ?? text.slice(i, text.len) ?? "")?
+            put(out, "`")?
+            return Ok(true)
+        }
+        i = i +% 1
+    }
+    let first = *(text.get(0) ?? return Ok(false))
+    let last = *(text.get(text.len -% 1) ?? return Ok(false))
+    if first == 45 or first == 47 or last == 47 or first == 46 {
+        put(out, "starts or ends in `-`, `.` or `/`")?
+        return Ok(true)
+    }
+    if contains(text, "..") or contains(text, "//") or mem.ends_with(u8, text, ".lock") {
+        put(out, "is not a valid ref name")?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// The length of the UTF-8 sequence starting with byte `c`.
+fn utf8_len(c: u8) usize {
+    if c < 128 { return 1 }
+    if c >= 240 { return 4 }
+    if c >= 224 { return 3 }
+    if c >= 192 { return 2 }
+    1
+}
+
+// port-partial: project.url_problem (8f in progress)
+/// Why `text` cannot be a git URL ("" when it can be; D-424).
+pub fn url_problem(text: []u8) []u8 {
+    if text.len == 0 { return "is empty" }
+    match text.get(0) {
+        Some(c) => if *c == 45 { return "starts with `-`" },
+        None => {},
+    }
+    var cut: usize = 0
+    var found = false
+    while cut +% 1 < text.len {
+        if eq(text.slice(cut, cut +% 2) ?? "", "::") {
+            found = true
+            break
+        }
+        cut = cut +% 1
+    }
+    if found and cut > 0 {
+        var helper = true
+        for c in text.slice(0, cut) ?? "" {
+            let ok = (c >= 97 and c <= 122) or
+                (c >= 65 and c <= 90) or
+                (c >= 48 and c <= 57) or
+                c == 43 or
+                c == 45 or
+                c == 46
+            if not ok { helper = false }
+        }
+        if helper { return "uses a helper transport (`ext::...`)" }
+    } else if found {
+        return "uses a helper transport (`::`)"
+    }
+    for c in text {
+        if c <= 32 or c == 127 { return "contains a blank or control character" }
+    }
+    // Python's `ord(c) <= 32` on code points: U+0080..U+009F are > 32, as
+    // their UTF-8 bytes (0xC2 0x80..) are.
+    ""
+}
+
+// port-partial: project.is_hex (8f in progress)
+pub fn is_hex(text: []u8) bool {
+    if text.len == 0 { return false }
+    for c in text {
+        let ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not ok { return false }
+    }
+    true
+}
+
+/// A version: up to three components (`parse_version`).
+pub const Version = struct {
+    pub parts: [3]u64,
+    pub n: u32,
+}
+
+// Python's `str.strip()` for ASCII whitespace.
+fn strip(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and is_space(s, lo) { lo = lo +% 1 }
+    while hi > lo and is_space(s, hi -% 1) { hi = hi -% 1 }
+    s.slice(lo, hi) ?? ""
+}
+
+fn is_space(s: []u8, i: usize) bool {
+    let c = *(s.get(i) ?? return false)
+    c == 32 or (c >= 9 and c <= 13) or (c >= 28 and c <= 31)
+}
+
+// port-partial: project.parse_version (8f in progress)
+/// `"1.2.3"` -> [1, 2, 3] (one to three numeric components of at most 9
+/// digits; a `-pre` or `+build` suffix is dropped), else None.
+pub fn parse_version(text: []u8) ?Version {
+    let t0 = strip(text)
+    var cut = t0.len
+    var i: usize = 0
+    for c in t0 {
+        if c == 45 or c == 43 {
+            cut = i
+            break
+        }
+        i = i +% 1
+    }
+    let t = t0.slice(0, cut) ?? return None
+    if t.len == 0 { return None }
+    var v = Version { parts: [0u64] ** 3, n: 0 }
+    var start: usize = 0
+    var j: usize = 0
+    while j <= t.len {
+        let dot = j < t.len and *(t.get(j) ?? return None) == 46
+        if dot or j == t.len {
+            let part = t.slice(start, j) ?? return None
+            if part.len == 0 or part.len > 9 { return None }
+            var x: u64 = 0
+            for c in part {
+                if c < 48 or c > 57 { return None }
+                x = x *% 10 +% ((c -% 48) as u64)
+            }
+            if v.n >= 3 { return None }
+            v.parts[v.n as usize] = x
+            v.n = v.n +% 1
+            start = j +% 1
+        }
+        j = j +% 1
+    }
+    Some(v)
+}
+
+// port-partial: project.parse_requirement (8f in progress)
+/// A caret requirement `"1.2"` / `"^1.2.3"` as its components.
+pub fn parse_requirement(text: []u8) ?Version {
+    var t = strip(text)
+    if mem.starts_with(u8, t, "^") { t = t.slice(1, t.len) ?? "" }
+    parse_version(t)
+}
+
+// port-partial: project.version_matches (8f in progress)
+/// Caret semantics: at least `req`, below the next bump of its first
+/// non-zero component.
+pub fn version_matches(req: Version, version: Version) bool {
+    let r = req.parts
+    let v = version.parts
+    if less3(v, r) { return false }
+    var pivot: u32 = if req.n > 0 { req.n -% 1 } else { 0 }
+    var i: u32 = 0
+    while i < req.n and i < 3 {
+        if r[i as usize] != 0 {
+            pivot = i
+            break
+        }
+        i = i +% 1
+    }
+    var upper: [3]u64 = [0u64] ** 3
+    var k: u32 = 0
+    while k < 3 {
+        if k < pivot {
+            upper[k as usize] = r[k as usize]
+        } else if k == pivot {
+            upper[k as usize] = r[k as usize] +% 1
+        }
+        k = k +% 1
+    }
+    less3(v, upper)
+}
+
+fn less3(a: [3]u64, b: [3]u64) bool {
+    var i: usize = 0
+    while i < 3 {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+        i = i +% 1
+    }
+    false
+}
+
+// -- source roots and the search path -----------------------------------------
+
+/// What a package of the build is (`PackageInfo.kind`).
+pub const PackageKind = enum { Root, Dep, Std }
+
+// port-partial: project.PackageInfo (8f in progress)
+/// A package of the build (D-424): `deps` / `dev_deps` are indices of
+/// `SearchPath.packages`; `manifest` one of `SearchPath.manifests`; `spec`
+/// the entry that first required it.  The `charmi.lock` fields (`source`,
+/// `url`, `commit`, `hash`, `subdir`, `checkout`) are 8x's (deps.py).
+pub const PackageInfo = linear struct {
+    pub name: Text,
+    pub dir: Text,
+    pub real: Text,
+    pub manifest: ?u32,
+    pub kind: PackageKind,
+    pub version: Text,
+    pub deps: List(u32),
+    pub dev_deps: List(u32),
+    pub dev_only: bool,
+    pub spec: ?DepSpec,
+    pub chain: List(Text),
+    pub source: Text,
+    pub url: Text,
+    pub commit: Text,
+    pub hash: Text,
+    pub subdir: Text,
+    pub checkout: Text,
+    pub roots: List(Text),
+
+    // port-partial: project.PackageInfo.__init__ (8f in progress)
+    pub fn init(
+        alloc: Allocator,
+        name: Text,
+        dir: Text,
+        real: Text,
+        manifest: ?u32,
+        kind: PackageKind,
+    ) PackageInfo {
+        PackageInfo {
+            name: name,
+            dir: dir,
+            real: real,
+            manifest: manifest,
+            kind: kind,
+            version: diag.EMPTY,
+            deps: List(u32).init(alloc),
+            dev_deps: List(u32).init(alloc),
+            dev_only: false,
+            spec: None,
+            chain: List(Text).init(alloc),
+            source: diag.EMPTY,
+            url: diag.EMPTY,
+            commit: diag.EMPTY,
+            hash: diag.EMPTY,
+            subdir: diag.EMPTY,
+            checkout: diag.EMPTY,
+            roots: List(Text).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let PackageInfo {
+            name: _,
+            dir: _,
+            real: _,
+            manifest: _,
+            kind: _,
+            version: _,
+            deps,
+            dev_deps,
+            dev_only: _,
+            spec: _,
+            chain,
+            source: _,
+            url: _,
+            commit: _,
+            hash: _,
+            subdir: _,
+            checkout: _,
+            roots,
+        } = self
+        deps.deinit()
+        dev_deps.deinit()
+        chain.deinit()
+        roots.deinit()
+    }
+}
+
+// port-partial: project.PackageInfo.label (8f in progress)
+/// `util` / `http 1.2.0`, for messages.
+pub fn package_label(pool: &Pool, p: &PackageInfo, out: &mut List(u8)) Abort!void {
+    put(out, pool.get(p.name))?
+    if p.version.len > 0 {
+        put(out, " ")?
+        put(out, pool.get(p.version))?
+    }
+    Ok({})
+}
+
+/// What a source root is (`SourceRoot.kind`).
+pub const RootKind = enum { Package, File, Path, Cli, Dep, Std, Tests }
+
+/// `kind`'s name as charmi0 spells it (`"package"`, ...).
+pub fn root_kind_name(kind: RootKind) []u8 {
+    match kind {
+        RootKind.Package => "package",
+        RootKind.File => "file",
+        RootKind.Path => "path",
+        RootKind.Cli => "cli",
+        RootKind.Dep => "dep",
+        RootKind.Std => "std",
+        RootKind.Tests => "tests",
+    }
+}
+
+fn is_kind(a: RootKind, b: RootKind) bool { root_kind_name(a).ptr == root_kind_name(b).ptr }
+
+// port-partial: project.SourceRoot (8f in progress)
+/// One directory of the search path: `dir` as printed, `real` its real
+/// path, `prefix` the one segment its modules start with (empty: none),
+/// `package` an index of `SearchPath.packages` (None: built by hand).
+pub const SourceRoot = struct {
+    pub dir: Text,
+    pub real: Text,
+    pub prefix: Text,
+    pub kind: RootKind,
+    pub pkg: ?u32,
+}
+
+// port-partial: project.SearchPath (8f in progress)
+/// The source roots imports search, in order (spec 7.6).  `manifest` is
+/// the package's `charmi.toml` (an index of `manifests`); `root_pkg` /
+/// `std_pkg` indices of `packages`, whose dependencies follow them in
+/// graph order (`deps` is the list charmi0 calls `packages`).
+/// charmi0's `views` memo is not kept: a view is a short walk over the
+/// roots, recomputed (D-666).
+pub const SearchPath = linear struct {
+    pub manifest: ?u32,
+    pub stdlib: Text,
+    pub roots: List(SourceRoot),
+    pub root_pkg: u32,
+    pub std_pkg: u32,
+    pub packages: List(PackageInfo),
+    pub deps: List(u32),
+    pub failed_packages: List(Text),
+    pub manifests: List(Manifest),
+
+    pub fn deinit(self: Self) void {
+        let SearchPath {
+            manifest: _,
+            stdlib: _,
+            roots,
+            root_pkg: _,
+            std_pkg: _,
+            packages,
+            deps,
+            failed_packages,
+            manifests,
+        } = self
+        roots.deinit()
+        packages.drain_each(drop_package).free_empty()
+        deps.deinit()
+        failed_packages.deinit()
+        manifests.drain_each(drop_manifest).free_empty()
+    }
+
+    /// The package `i` (its record).
+    pub fn pkg_info(self: &Self, i: u32) ?&PackageInfo { self.packages.get(i as usize) }
+
+    /// The package's manifest, if any.
+    pub fn the_manifest(self: &Self) ?&Manifest {
+        let i = self.manifest ?? return None
+        self.manifests.get(i as usize)
+    }
+
+    // port-partial: project.SearchPath.own_roots (8f in progress)
+    /// The package's own roots (kind `package` or `file`), as indices of
+    /// `roots`.
+    pub fn own_roots(self: &Self, out: &mut List(u32)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            if is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File) {
+                oom(out.push(i))?
+            }
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    // port-partial: project.SearchPath.view_for (8f in progress)
+    /// The roots a module of package `pkg` imports from, each with the
+    /// prefix an import spells for it (D-424); None and std see the root
+    /// package's view.
+    pub fn view_for(self: &Self, pkg: ?u32, tests: bool, out: &mut List(ViewEntry)) Abort!void {
+        var p = pkg ?? self.root_pkg
+        var t = tests
+        match self.pkg_info(p) {
+            Some(info) => match info.kind {
+                PackageKind.Std => {
+                    p = self.root_pkg
+                    t = false
+                },
+                _ => {},
+            },
+            None => {
+                p = self.root_pkg
+                t = false
+            },
+        }
+        let info = self.pkg_info(p) ?? return Err(Abort.Internal)
+        let is_root = match info.kind {
+            PackageKind.Root => true,
+            _ => false,
+        }
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            let own = match r.pkg {
+                Some(q) => q == p,
+                None => false,
+            }
+            if is_kind(r.kind, RootKind.Std) or r.pkg.is_none() or own {
+                let prefix = if own and not is_kind(r.kind, RootKind.Std) {
+                    diag.EMPTY
+                } else {
+                    r.prefix
+                }
+                oom(out.push(ViewEntry { root: i, prefix: prefix }))?
+            } else {
+                let q = r.pkg ?? 0
+                var visible = mem.index_of(u32, info.deps.as_slice(), q).is_some()
+                if not visible and is_root and t {
+                    visible = mem.index_of(u32, info.dev_deps.as_slice(), q).is_some()
+                }
+                if visible { oom(out.push(ViewEntry { root: i, prefix: r.prefix }))? }
+            }
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    // port-partial: project.SearchPath.global_view (8f in progress)
+    /// Every root under its global prefix.
+    pub fn global_view(self: &Self, out: &mut List(ViewEntry)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            oom(out.push(ViewEntry { root: i, prefix: r.prefix }))?
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    // port-partial: project.SearchPath.describe (8f in progress)
+    /// The roots, for messages: `` `src`, `vendor` and `std` `` (`view`:
+    /// those of a view; None: all).
+    pub fn describe(
+        self: &Self,
+        pool: &Pool,
+        view: ?&List(ViewEntry),
+        out: &mut List(u8),
+    ) Abort!void {
+        var idx = List(u32).init(heap.page())
+        let r = describe_into(self, pool, view, out, &mut idx)
+        idx.deinit()
+        r
+    }
+}
+
+fn describe_into(
+    sp: &SearchPath,
+    pool: &Pool,
+    view: ?&List(ViewEntry),
+    out: &mut List(u8),
+    idx: &mut List(u32),
+) Abort!void {
+    match view {
+        Some(v) => {
+            for e in v.as_slice() { oom(idx.push(e.root))? }
+        },
+        None => {
+            var i: u32 = 0
+            for _ in sp.roots.as_slice() {
+                oom(idx.push(i))?
+                i = i +% 1
+            }
+        },
+    }
+    let n = idx.len()
+    if n == 0 { return put(out, "(no source roots)") }
+    var k: usize = 0
+    for ri in idx.as_slice() {
+        if k > 0 { put(out, if k +% 1 == n { " and " } else { ", " })? }
+        match sp.roots.get(ri as usize) {
+            Some(r) => describe_root(sp, pool, r, out)?,
+            None => {},
+        }
+        k = k +% 1
+    }
+    Ok({})
+}
+
+/// An entry of a package view: a root (index of `SearchPath.roots`) and
+/// the prefix an import spells for it.
+pub const ViewEntry = struct {
+    pub root: u32,
+    pub prefix: Text,
+}
+
+fn drop_package(p: PackageInfo) void { p.deinit() }
+fn drop_manifest(m: Manifest) void { m.deinit() }
+
+// port-partial: project.SourceRoot.describe (8f in progress)
+/// `` `dir` ``, with the standard library or a dependency named.
+pub fn describe_root(sp: &SearchPath, pool: &Pool, r: &SourceRoot, out: &mut List(u8)) Abort!void {
+    put(out, "`")?
+    put(out, pool.get(r.dir))?
+    if is_kind(r.kind, RootKind.Std) { return put(out, "` (standard library, `std.*`)") }
+    if is_kind(r.kind, RootKind.Dep) {
+        match r.pkg {
+            Some(p) => match sp.pkg_info(p) {
+                Some(info) => {
+                    put(out, "` (package `")?
+                    put(out, pool.get(info.name))?
+                    return put(out, "`)")
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    put(out, "`")
+}
+
+// port-partial: project.SearchPath.rest_in (8f in progress)
+/// The segments of `segs` after `prefix` (a run start), or None if `segs`
+/// does not start with it.  `segs` are texts of the pool.
+pub fn rest_in(pool: &Pool, segs: []Text, prefix: Text) ?usize {
+    if prefix.len == 0 { return Some(0) }
+    let first = segs.get(0) ?? return None
+    if eq(pool.get(*first), pool.get(prefix)) { Some(1) } else { None }
+}
+
+/// A new search path over `stdlib` with the root and std packages and no
+/// roots (`SearchPath.__init__`).
+// port-partial: project.SearchPath.__init__ (8f in progress)
+pub fn new_search_path(
+    alloc: Allocator,
+    pool: &mut Pool,
+    stdlib: Text,
+    std_real: Text,
+) Abort!SearchPath {
+    var sp = SearchPath {
+        manifest: None,
+        stdlib: stdlib,
+        roots: List(SourceRoot).init(alloc),
+        root_pkg: 0,
+        std_pkg: 1,
+        packages: List(PackageInfo).init(alloc),
+        deps: List(u32).init(alloc),
+        failed_packages: List(Text).init(alloc),
+        manifests: List(Manifest).init(alloc),
+    }
+    let std_name = match pool.text("std") {
+        Ok(t) => t,
+        Err(e) => {
+            sp.deinit()
+            return Err(e)
+        },
+    }
+    match push_package(
+        &mut sp,
+        PackageInfo.init(alloc, diag.EMPTY, diag.EMPTY, diag.EMPTY, None, PackageKind.Root),
+    ) {
+        Ok(_) => {},
+        Err(e) => {
+            sp.deinit()
+            return Err(e)
+        },
+    }
+    match push_package(
+        &mut sp,
+        PackageInfo.init(alloc, std_name, stdlib, std_real, None, PackageKind.Std),
+    ) {
+        Ok(_) => Ok(sp),
+        Err(e) => {
+            sp.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// Appends package `p`; its index.
+pub fn push_package(sp: &mut SearchPath, p: PackageInfo) Abort!u32 {
+    let i = sp.packages.len().truncate(u32)
+    match sp.packages.try_push(p) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Appends manifest `m`; its index.
+pub fn push_manifest(sp: &mut SearchPath, m: Manifest) Abort!u32 {
+    let i = sp.manifests.len().truncate(u32)
+    match sp.manifests.try_push(m) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+// port-partial: project.drop_file_root (8f in progress)
+/// Removes the input file's directory (`charmi0 test` of std).
+pub fn drop_file_root(sp: &mut SearchPath) void {
+    var i: usize = 0
+    while i < sp.roots.len() {
+        let file = match sp.roots.get(i) {
+            Some(r) => is_kind(r.kind, RootKind.File),
+            None => false,
+        }
+        if file {
+            let _ = sp.roots.remove(i)
+        } else {
+            i = i +% 1
+        }
+    }
+}
+
+test "project helpers" {
+    testing.expect(is_identifier("app") and not is_identifier("match") and not is_identifier("1a"))?
+    testing.expect(is_file_name("my-tool") and not is_file_name("-x") and not is_file_name("a/b"))?
+    testing.expect((parse_size("8M") ?? 0) == 8388608)?
+    testing.expect((parse_size("1_024KiB") ?? 0) == 1048576)?
+    testing.expect((parse_size("64\u{212a}") ?? 0) == 65536)?
+    testing.expect(
+        parse_size("1__0").is_none() and parse_size("K").is_none() and parse_size("_1").is_none(),
+    )?
+    testing.expect(toml_error_line("Invalid value (at line 3, column 8)") == 3)?
+    testing.expect(toml_error_line("x (at end of document)") == 1)?
+    let req = parse_requirement("^0.2") ?? return Err(error.Bad)
+    let v1 = parse_version("0.2.9") ?? return Err(error.Bad)
+    let v2 = parse_version("0.3") ?? return Err(error.Bad)
+    testing.expect(version_matches(req, v1) and not version_matches(req, v2))?
+    testing.expect(parse_version("1.2.3.4").is_none() and parse_version("1.2-pre").is_some())?
+    testing.expect(mem.eql(u8, url_problem("ext::sh"), "uses a helper transport (`ext::...`)"))?
+    testing.expect(url_problem("http://[::1]/x.git").len == 0)?
+}
