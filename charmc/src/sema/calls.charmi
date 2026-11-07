@@ -10,13 +10,17 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import ids
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.closures
 import sema.coerce
+import sema.expr
 import sema.macro_body
+import sema.macro_check
 import sema.methods
+import sema.pending
 import sema.state.Checker
 import sema.temp8j_calls as tk
 import sema.temp8j_calls.CallInfo
@@ -34,6 +38,7 @@ import sema.temp8j_state.take
 import sema.temp8j_state.tsm
 import sema.temp8j_variants as tv
 import sema.temp8j_variants.Args
+import sema.untaken
 import sema.variants
 import sema.views
 import std.collections.List
@@ -1715,9 +1720,10 @@ pub fn finish_fn_call(
 /// `sym`'s variadic code parameter, for `check_args` (D-292).
 pub fn rest_of(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) ?u32 { rest_index(ck, bc, sym) }
 
-// port-partial: sema.BodyChecker.comptime_only_call (8j in progress: the body is the TEMP(8q) stub)
-/// A call of a comptime-only function in run-time code (D-137): one
-/// top-level evaluation whose value replaces it.
+// port: sema.BodyChecker.comptime_only_call
+/// A call of a comptime-only function in run-time code (D-137): its
+/// arguments are a comptime region (C008 if not known at compile time),
+/// the call is one top-level evaluation, and its value replaces it.
 pub fn comptime_only_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1725,7 +1731,90 @@ pub fn comptime_only_call(
     sym: u32,
     pre: []ExprId,
 ) Abort!ExprId {
-    tk.comptime_only_call_body(ck, bc, e, sym, pre)
+    let c = tk.call_info(ck, bc, e)
+    let fi = tk.fn_info(ck, bc, sym)
+    let hfn = fi.hfn ?? return tc.err_expr(ck, bc, c.span)
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    for h in pre {
+        match closures.runtime_local_in(ck, bc, h)? {
+            Some(l) => {
+                let lo = *(ck.hir.local(l) ?? return Err(Abort.Internal))
+                let hsp = (ck.hir.expr(h) ?? return Err(Abort.Internal)).span
+                if lo.hygiene != 0 {
+                    // A local a macro made (`fmt`'s `args`; D-254).
+                    expr.report_runtime_value(
+                        ck,
+                        bc,
+                        "this macro expansion's value",
+                        None,
+                        hsp,
+                        ids.NONE,
+                    )?
+                } else {
+                    var w = List(u8).init(ck.alloc)
+                    errdefer w.deinit()
+                    types.oom(w.extend_from_slice("`"))?
+                    types.oom(w.extend_from_slice(ck.ds.get_text(lo.name)))?
+                    types.oom(w.extend_from_slice("`"))?
+                    expr.report_runtime_value(ck, bc, w.as_slice(), Some(lo.span), hsp, ids.NONE)?
+                    w.deinit()
+                }
+            },
+            None => {},
+        }
+    }
+    var params = List(TypeId).init(ck.alloc)
+    errdefer params.deinit()
+    var k: u32 = 0
+    while k < fi.nparams {
+        let (pt, _) = tk.hfn_param(ck, bc, hfn, k)
+        types.oom(params.push(pt))?
+        k = k + 1
+    }
+    let rest = rest_of(ck, bc, sym)
+    if rest.is_some() and not rest_call_ok(ck, bc, e, sym)? {
+        expr.leave_ct_region(bc, saved)
+        params.deinit()
+        return tc.err_expr(ck, bc, c.span)
+    }
+    var args = List(ExprId).init(ck.alloc)
+    errdefer args.deinit()
+    if rest.is_some() {
+        check_rest_args(ck, bc, e, fi.qual_name, params.as_slice(), pre, sym, &mut args)?
+    } else {
+        check_args(ck, bc, e, fi.qual_name, params.as_slice(), false, pre, &mut args)?
+    }
+    params.deinit()
+    expr.leave_ct_region(bc, saved)
+    if types.is_code_type(&ck.ts, fi.ret) {
+        // A macro reached through method-call syntax: only `m(..)`,
+        // `module.m(..)` and `Type.m(..)` calls are spliced (D-182).
+        args.deinit()
+        macro_check.report_splice_later(ck, sym, c.span)?
+        return tc.err_expr(ck, bc, c.span)
+    }
+    let call = tk.mk_call(ck, bc, fi.ret, c.span, hfn, args.as_slice())
+    args.deinit()
+    let call = call?
+    var what = List(u8).init(ck.alloc)
+    errdefer what.deinit()
+    types.oom(what.extend_from_slice("evaluating this call of the comptime-only `"))?
+    types.oom(what.extend_from_slice(ck.ds.get_text(fi.qual_name)))?
+    types.oom(what.extend_from_slice("`"))?
+    let res = pending.finish_comptime(ck, bc, call, first, errors_before, c.span, what.as_slice())?
+    what.clear()
+    if not res.ok {
+        what.deinit()
+        return tc.err_expr(ck, bc, c.span)
+    }
+    types.oom(what.extend_from_slice("the result of `"))?
+    types.oom(what.extend_from_slice(ck.ds.get_text(fi.qual_name)))?
+    types.oom(what.extend_from_slice("`"))?
+    let r = untaken.runtime_value_hir(ck, bc, res, c.span, what.as_slice())
+    what.deinit()
+    r
 }
 
 // port-partial: sema.BodyChecker.finish_extern_call (8j in progress: callees are TEMP stubs)
