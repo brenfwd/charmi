@@ -441,7 +441,7 @@ class Emitter:
         return self.let("h.text_run(&[" + ", ".join(names) + "])?")
 
     def span(self, s: object) -> str:
-        return f"hir.Span {{ file: 0, start: {s.start}, end: {s.end} }}"
+        return f"Span {{ file: 0, start: {s.start}, end: {s.end}, expansion: NONE }}"
 
     def value(self, kind: str, v: object) -> str:
         if kind == "expr":
@@ -731,7 +731,7 @@ def golden_test() -> tuple[str, str]:
     w("// same HIR built here and printed by charmc must equal\n")
     w("// charmc/tests/goldens/hir.txt, charmi0's hir.format_program of it.\n\n")
     w("import std.collections.List\nimport std.heap\nimport std.mem\nimport std.testing\n\n")
-    w("import diag.Abort\nimport diag.Pool\nimport hir\nimport hir.*\n\n")
+    w("import diagnostics.Abort\nimport diagnostics.Pool\nimport diagnostics.Span\nimport hir.*\nimport ids.NONE\n\n")
     w(f"const WANT: []u8 = @embed_file(\"goldens/hir.txt\")\n\n")
     w("fn set_kind(h: &mut Hir, i: u32, k: HExprKind) Abort!void {\n")
     w("    let e = h.expr_mut(i) ?? return Err(Abort.Internal)\n")
