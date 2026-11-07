@@ -1,0 +1,5511 @@
+// parser: tokens to the untyped AST (phase 8e; charmi0/parser.py, spec 2;
+// docs/internals.md "Parser").  Decisions D-640..D-643.
+//
+// Recursive descent for items, statements and patterns; Pratt parsing for
+// binary operators; the same structure and method names as parser.py (each
+// method a free function over `p: &mut Parser`).  charmi0's `ParseError`
+// exception is the `Syntax` variant of `PErr`, which joins it with
+// `Abort`'s: a recovery point (module item, block statement, member, match
+// arm, extern fn, silent parse) catches only `Syntax`; every other error
+// propagates.  The parser nests at most MAX_NESTING levels (S009, D-642);
+// the recursive functions carry `@recursive(max_depth = 272)`
+// (MAX_NESTING + 16), so the limit is reached first.
+//
+// The parser owns the compile's AST arena, diagnostics and token arena
+// while it runs (`Parser.init` takes them, `Parser.done` gives them back):
+// a struct that `&mut` functions receive holds no references.
+
+import ast
+import ast.Ast
+import ast.ExprId
+import ast.Kept
+import ast.Kind
+import ast.NodeId
+import ast.Op
+import ast.Range
+import ast.Sym
+import ast.TokId
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import lexer
+import lexer.LexError
+import lexer.Token
+import lexer.TokenArena
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+
+/// The lexer's token kinds.
+const TokKind = lexer.Kind
+
+// port: parser.ParseError
+/// charmi0's `ParseError` (`Syntax`: a syntax error was reported; caught at
+/// recovery points) joined with `Abort`'s variants.
+pub const PErr = enum { Syntax, TooManyErrors, CompileError, StackExhausted, Internal }
+
+/// An `Abort` as a `PErr`.
+pub fn up(e: Abort) PErr {
+    match e {
+        Abort.TooManyErrors => PErr.TooManyErrors,
+        Abort.CompileError => PErr.CompileError,
+        Abort.StackExhausted => PErr.StackExhausted,
+        Abort.Internal => PErr.Internal,
+    }
+}
+
+/// A `PErr` that left the parser as an `Abort` (`Syntax`: errors were
+/// reported).
+pub fn down(e: PErr) Abort {
+    match e {
+        PErr.Syntax => Abort.CompileError,
+        PErr.TooManyErrors => Abort.TooManyErrors,
+        PErr.CompileError => Abort.CompileError,
+        PErr.StackExhausted => Abort.StackExhausted,
+        PErr.Internal => Abort.Internal,
+    }
+}
+
+fn ab(comptime T: type, r: Abort!T) PErr!T {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(up(e)),
+    }
+}
+
+fn is_syntax(e: PErr) bool {
+    match e {
+        PErr.Syntax => true,
+        _ => false,
+    }
+}
+
+// from: parser.MAX_NESTING
+/// The deepest nesting the parser accepts (S009; spec 2, D-642): blocks,
+/// expressions, types, patterns, prefix operators, operator and postfix
+/// chains, bracket prefixes, `fn` / `dyn` types, `else if` and `$( )*`.
+/// `CHARMI_MAX_NESTING` overrides it (docs/internals.md).
+pub const MAX_NESTING: u32 = 256
+
+// from: parser.RANGE_BP
+const RANGE_BP: u8 = 1
+// from: parser.COMPARE_BP
+const COMPARE_BP: u8 = 6
+// from: parser.CAST_BP
+const CAST_BP: u8 = 13
+
+// from: parser.BINARY_BP
+/// The binding power of binary operator `op` (0: not one).
+fn binary_bp(op: []u8) u8 {
+    if mem.eql(u8, op, "..") { return 1 }
+    if mem.eql(u8, op, "|>") { return 2 }
+    if mem.eql(u8, op, "??") { return 3 }
+    if mem.eql(u8, op, "or") { return 4 }
+    if mem.eql(u8, op, "and") { return 5 }
+    if mem.eql(u8, op, "==") or
+        mem.eql(u8, op, "!=") or
+        mem.eql(u8, op, "<") or
+        mem.eql(u8, op, "<=") {
+        return 6
+    }
+    if mem.eql(u8, op, ">") or mem.eql(u8, op, ">=") { return 6 }
+    if mem.eql(u8, op, "|") { return 7 }
+    if mem.eql(u8, op, "^") { return 8 }
+    if mem.eql(u8, op, "&") { return 9 }
+    if mem.eql(u8, op, "<<") or mem.eql(u8, op, ">>") { return 10 }
+    if mem.eql(u8, op, "+") or
+        mem.eql(u8, op, "-") or
+        mem.eql(u8, op, "+%") or
+        mem.eql(u8, op, "-%") {
+        return 11
+    }
+    if mem.eql(u8, op, "*") or
+        mem.eql(u8, op, "/") or
+        mem.eql(u8, op, "%") or
+        mem.eql(u8, op, "*%") {
+        return 12
+    }
+    if mem.eql(u8, op, "**") { return 12 }
+    0
+}
+
+// from: parser.NEWLINE_BREAKING_OPS
+fn newline_breaking(op: []u8) bool {
+    mem.eql(u8, op, "-") or mem.eql(u8, op, "*") or mem.eql(u8, op, "**") or mem.eql(u8, op, "&")
+}
+
+fn one_of(s: []u8, xs: [][]u8) bool {
+    for x in xs {
+        if mem.eql(u8, x, s) { return true }
+    }
+    false
+}
+
+// from: parser.ITEM_KEYWORDS
+const ITEM_KEYWORDS: [8][]u8 = [
+    "fn",
+    "pub",
+    "const",
+    "import",
+    "package",
+    "extern",
+    "unsafe",
+    "comptime",
+]
+
+// from: parser.STATEMENT_KEYWORDS
+const STATEMENT_KEYWORDS: [12][]u8 = [
+    "let",
+    "var",
+    "defer",
+    "errdefer",
+    "return",
+    "break",
+    "continue",
+    "if",
+    "while",
+    "for",
+    "loop",
+    "match",
+]
+
+const EXPR_KEYWORDS: [25][]u8 = [
+    "true",
+    "false",
+    "null",
+    "not",
+    "try",
+    "if",
+    "match",
+    "while",
+    "for",
+    "loop",
+    "break",
+    "continue",
+    "return",
+    "comptime",
+    "unsafe",
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "linear",
+    "quote",
+    "type",
+    "extern",
+    "interface",
+    "dyn",
+]
+
+const EXPR_PUNCT: [12][]u8 = ["-", "*", "**", "&", "~", "?", "??", "!", "(", "[", "{", "."]
+
+const TYPE_KEYWORDS: [9][]u8 = [
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "linear",
+    "type",
+    "extern",
+    "interface",
+    "dyn",
+]
+
+const TYPE_PUNCT: [6][]u8 = ["*", "&", "?", "??", "[", "("]
+
+const ASSIGN_TEXTS: [7][]u8 = ["=", "+=", "-=", "*=", "&=", "|=", "^="]
+
+/// What a recovery skips to (parser.py's `mode` strings).
+pub const Mode = enum { Item, Stmt, Member, Arm }
+
+/// The construct whose head is being parsed (`head_kw`).
+const Head = enum { None, If, While, Match, For }
+
+fn head_text(h: Head) []u8 {
+    match h {
+        Head.None => "",
+        Head.If => "if",
+        Head.While => "while",
+        Head.Match => "match",
+        Head.For => "for",
+    }
+}
+
+/// A flat index with no group (`group_end`).
+const NONE: u32 = 4294967295
+const NO_GROUP: u32 = 4294967295
+/// The `group_end` of an unterminated group (charmi0's -1).
+const UNTERMINATED: u32 = 4294967294
+
+/// What `silent_begin` saves (parser.py's tuple).
+const Silent = struct {
+    pos: u32,
+    prev_end: u32,
+    open_len: u32,
+    open_save: u32,
+    sink_lex: u32,
+    sink_diag: u32,
+    silent: u32,
+    nl_sensitive: bool,
+    head_kw: Head,
+    eof_reported: bool,
+    quote_base: u32,
+    depth: u32,
+}
+
+/// What a parse hands back to its caller.
+pub const Parts = pub destructure linear struct {
+    pub ast: Ast,
+    pub ds: Diagnostics,
+    pub tk: TokenArena,
+
+    pub fn deinit(self: Self) void {
+        let Parts { ast, ds, tk } = self
+        ast.deinit()
+        ds.deinit()
+        tk.deinit()
+    }
+}
+
+// port: parser.Parser
+/// The parser's state (parser.py's `Parser`).
+pub const Parser = linear struct {
+    pub ast: Ast,
+    pub ds: Diagnostics,
+    pub tk: TokenArena,
+    /// The file's id (its text: `ds.file_text`).
+    file: u32,
+    path: Text,
+    /// The flat tokens (`flatten_groups`) and, per flat index, its group's
+    /// end (NO_GROUP, UNTERMINATED or the `}`'s index), its `group`
+    /// token and the deferred lexical errors to report when read.
+    tokens: List(u32),
+    group_end: List(u32),
+    group_tok: List(u32),
+    deferred_at: List(lexer.ErrList),
+    has_deferred: bool,
+    raw_groups: List(NodeId),
+    parenless: List(NodeId),
+    last_fail_set: bool,
+    last_fail_code: [4]u8,
+    last_fail_msg: List(u8),
+    last_fail_start: u32,
+    last_fail_end: u32,
+    last_fail_file: u32,
+    pos: u32,
+    prev_end: u32,
+    /// Flat indices of the opening delimiters not yet closed.
+    open_stack: List(u32),
+    /// Copies of `open_stack` saved by `silent_begin`.
+    open_saves: List(u32),
+    eof_reported: bool,
+    nl_sensitive: bool,
+    module_attrs: List(NodeId),
+    quote_base: u32,
+    head_kw: Head,
+    /// >0 while a silent parse runs: diagnostics go to the sinks.
+    silent: u32,
+    sink_lex: List(Kept),
+    sink_diag: List(Kept),
+    /// The nesting level (S009).
+    pub depth: u32,
+    pub max_nesting: u32,
+    /// Message, label, help, secondary label and note being built.
+    mb: List(u8),
+    lb: List(u8),
+    hb: List(u8),
+    sb: List(u8),
+    nb: List(u8),
+    scratch_spans: List(Span),
+    scratch_syms: List(Sym),
+    scratch_ranges: List(Range),
+    scratch_toks: List(u32),
+
+    /// The arena, diagnostics and tokens back (the parser's own state freed).
+    pub fn done(self: Self) Parts {
+        let Parser {
+            ast,
+            ds,
+            tk,
+            file: _,
+            path: _,
+            tokens,
+            group_end,
+            group_tok,
+            deferred_at,
+            has_deferred: _,
+            raw_groups,
+            parenless,
+            last_fail_set: _,
+            last_fail_code: _,
+            last_fail_msg,
+            last_fail_start: _,
+            last_fail_end: _,
+            last_fail_file: _,
+            pos: _,
+            prev_end: _,
+            open_stack,
+            open_saves,
+            eof_reported: _,
+            nl_sensitive: _,
+            module_attrs,
+            quote_base: _,
+            head_kw: _,
+            silent: _,
+            sink_lex,
+            sink_diag,
+            depth: _,
+            max_nesting: _,
+            mb,
+            lb,
+            hb,
+            sb,
+            nb,
+            scratch_spans,
+            scratch_syms,
+            scratch_ranges,
+            scratch_toks,
+        } = self
+        tokens.deinit()
+        group_end.deinit()
+        group_tok.deinit()
+        deferred_at.deinit()
+        raw_groups.deinit()
+        parenless.deinit()
+        last_fail_msg.deinit()
+        open_stack.deinit()
+        open_saves.deinit()
+        module_attrs.deinit()
+        sink_lex.deinit()
+        sink_diag.deinit()
+        mb.deinit()
+        lb.deinit()
+        hb.deinit()
+        sb.deinit()
+        nb.deinit()
+        scratch_spans.deinit()
+        scratch_syms.deinit()
+        scratch_ranges.deinit()
+        scratch_toks.deinit()
+        Parts { ast: ast, ds: ds, tk: tk }
+    }
+}
+
+fn push_u32(xs: &mut List(u32), x: u32) PErr!void {
+    match xs.push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+fn push_tok(xs: &mut List(u32), x: u32) PErr!void {
+    match xs.push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+fn push_node(xs: &mut List(NodeId), x: NodeId) PErr!void {
+    match xs.push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+fn add_bytes(xs: &mut List(u8), s: []u8) PErr!void {
+    match xs.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+/// `CHARMI_MAX_NESTING`, if set to a number (D-642).
+pub fn nesting_limit(env_value: ?[]u8) u32 {
+    let s = env_value ?? return MAX_NESTING
+    if s.len == 0 or s.len > 9 { return MAX_NESTING }
+    var n: u32 = 0
+    for c in s {
+        if c < 48 or c > 57 { return MAX_NESTING }
+        n = n *% 10 +% ((c -% 48) as u32)
+    }
+    n
+}
+
+// port: parser.Parser.__init__
+/// A parser of `tokens` (a list of `tk`, an `eof` last) of file `file` of
+/// `ds`; `max_nesting` is `nesting_limit`'s.
+pub fn init(
+    a: Ast,
+    ds: Diagnostics,
+    tk: TokenArena,
+    file: u32,
+    tokens: lexer.TokList,
+    max_nesting: u32,
+) Abort!Parser {
+    let alloc = ds.alloc()
+    var p = Parser {
+        ast: a,
+        ds: ds,
+        tk: tk,
+        file: file,
+        path: diagnostics.EMPTY,
+        tokens: List(u32).init(alloc),
+        group_end: List(u32).init(alloc),
+        group_tok: List(u32).init(alloc),
+        deferred_at: List(lexer.ErrList).init(alloc),
+        has_deferred: false,
+        raw_groups: List(NodeId).init(alloc),
+        parenless: List(NodeId).init(alloc),
+        last_fail_set: false,
+        last_fail_code: [0u8] ** 4,
+        last_fail_msg: List(u8).init(alloc),
+        last_fail_start: 0,
+        last_fail_end: 0,
+        last_fail_file: 0,
+        pos: 0,
+        prev_end: 0,
+        open_stack: List(u32).init(alloc),
+        open_saves: List(u32).init(alloc),
+        eof_reported: false,
+        nl_sensitive: true,
+        module_attrs: List(NodeId).init(alloc),
+        quote_base: 0,
+        head_kw: Head.None,
+        silent: 0,
+        sink_lex: List(Kept).init(alloc),
+        sink_diag: List(Kept).init(alloc),
+        depth: 0,
+        max_nesting: max_nesting,
+        mb: List(u8).init(alloc),
+        lb: List(u8).init(alloc),
+        hb: List(u8).init(alloc),
+        sb: List(u8).init(alloc),
+        nb: List(u8).init(alloc),
+        scratch_spans: List(Span).init(alloc),
+        scratch_syms: List(Sym).init(alloc),
+        scratch_ranges: List(Range).init(alloc),
+        scratch_toks: List(u32).init(alloc),
+    }
+    match setup(&mut p, tokens) {
+        Ok(_) => Ok(p),
+        Err(e) => {
+            p.done().deinit()
+            Err(down(e))
+        },
+    }
+}
+
+fn setup(p: &mut Parser, tokens: lexer.TokList) PErr!void {
+    let path = p.ds.file_path(p.file)
+    p.path = ab(Text, p.ast.add_text(path))?
+    let unterminated = flatten_groups(p, tokens)?
+    p.eof_reported = unterminated
+    if p.tokens.len() == 0 { return Err(PErr.Internal) }
+    Ok({})
+}
+
+/// One list `flatten_groups` walks, its next index and its group token
+/// (NONE: the file's list).
+const Frame = struct {
+    list: lexer.TokList,
+    k: u32,
+    open_i: u32,
+    g: u32,
+}
+
+fn push_flat(p: &mut Parser, t: u32, deferred: ?lexer.ErrList) PErr!u32 {
+    let i = u32.try_from(p.tokens.len()) ?? return Err(PErr.Internal)
+    push_tok(&mut p.tokens, t)?
+    push_u32(&mut p.group_end, NO_GROUP)?
+    push_tok(&mut p.group_tok, NONE)?
+    let d = deferred ?? lexer.ErrList { start: 0, len: 0 }
+    match p.deferred_at.push(d) {
+        Ok(_) => {},
+        Err(_) => return Err(PErr.Internal),
+    }
+    if d.len > 0 { p.has_deferred = true }
+    Ok(i)
+}
+
+fn set_u32(xs: &mut List(u32), i: u32, v: u32) PErr!void {
+    let slot = xs.get_mut(i as usize) ?? return Err(PErr.Internal)
+    *slot = v
+    Ok({})
+}
+
+/// The pending lexical errors as a kept list (None when there are none).
+fn take_pending(p: &mut Parser, pending: &mut List(LexError)) PErr!?lexer.ErrList {
+    if pending.len() == 0 { return Ok(None) }
+    let l = ab(lexer.ErrList, p.tk.new_errs(pending.as_slice()))?
+    pending.clear()
+    Ok(Some(l))
+}
+
+fn add_errs(p: &Parser, pending: &mut List(LexError), errs: lexer.ErrList) PErr!void {
+    for e in p.tk.errs(errs) {
+        match pending.push(e) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+    }
+    Ok({})
+}
+
+// port: parser.flatten_groups
+/// The tokens with every `group` token replaced by its braces and inner
+/// tokens (iteratively), into `p.tokens` and the side tables; true if some
+/// group is unterminated.
+fn flatten_groups(p: &mut Parser, tokens: lexer.TokList) PErr!bool {
+    var pending = List(LexError).init(p.ds.alloc())
+    errdefer pending.deinit()
+    var stack = List(Frame).init(p.ds.alloc())
+    errdefer stack.deinit()
+    let r = flatten_in(p, tokens, &mut pending, &mut stack)
+    pending.deinit()
+    stack.deinit()
+    r
+}
+
+fn flatten_in(
+    p: &mut Parser,
+    tokens: lexer.TokList,
+    pending: &mut List(LexError),
+    stack: &mut List(Frame),
+) PErr!bool {
+    var unterminated = false
+    match stack.push(Frame { list: tokens, k: 0, open_i: 0, g: NONE }) {
+        Ok(_) => {},
+        Err(_) => return Err(PErr.Internal),
+    }
+    loop {
+        let f = stack.pop() ?? break
+        if f.k >= f.list.len {
+            if f.g != NONE {
+                let g = *(p.tk.get(f.g) ?? return Err(PErr.Internal))
+                if g.close_tok != NONE {
+                    let d = take_pending(p, pending)?
+                    let at = push_flat(p, g.close_tok, d)?
+                    set_u32(&mut p.group_end, f.open_i, at)?
+                } else {
+                    set_u32(&mut p.group_end, f.open_i, UNTERMINATED)?
+                    unterminated = true
+                }
+            }
+            continue
+        }
+        let tid = *(p.tk.list(f.list).get(f.k as usize) ?? return Err(PErr.Internal))
+        let t = *(p.tk.get(tid) ?? return Err(PErr.Internal))
+        var next = f
+        next.k = f.k +% 1
+        match stack.push(next) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        if lexer.kis(t.kind, TokKind.Group) and t.open_tok != NONE {
+            let d = take_pending(p, pending)?
+            let i = push_flat(p, t.open_tok, d)?
+            set_u32(&mut p.group_tok, i, tid)?
+            set_u32(&mut p.group_end, i, UNTERMINATED)?
+            var inner = lexer.tok_list(&p.tk, &t)
+            if t.relex {
+                match ab(?lexer.TokList, lexer.relex_group(&mut p.ds, &mut p.tk, tid))? {
+                    Some(again) => { inner = again },
+                    None => {},
+                }
+            }
+            match stack.push(Frame { list: inner, k: 0, open_i: i, g: tid }) {
+                Ok(_) => {},
+                Err(_) => return Err(PErr.Internal),
+            }
+            continue
+        }
+        if t.invalid {
+            if t.has_deferred { add_errs(p, pending, t.deferred)? }
+            continue
+        }
+        var d: ?lexer.ErrList = None
+        if t.has_deferred or pending.len() > 0 {
+            if t.has_deferred { add_errs(p, pending, t.deferred)? }
+            if lexer.kis(t.kind, TokKind.Eof) {
+                pending.clear()
+            } else {
+                d = take_pending(p, pending)?
+            }
+        }
+        _ = push_flat(p, tid, d)?
+    }
+    Ok(unterminated)
+}
+
+// ---------------------------------------------------------------------------
+// Token helpers
+
+fn last_index(p: &Parser) u32 {
+    let n = u32.try_from(p.tokens.len()) ?? 1
+    if n == 0 { 0 } else { n - 1 }
+}
+
+/// The token at flat index `i` (the last, `eof`, past the end).
+fn tok_at(p: &Parser, i: u32) Token {
+    let id = match p.tokens.get(i as usize) {
+        Some(x) => *x,
+        None => *(p.tokens.last() ?? return eof_token()),
+    }
+    match p.tk.get(id) {
+        Some(t) => *t,
+        None => eof_token(),
+    }
+}
+
+// port: parser.bytes_value
+/// A string token's bytes, a builtin's name (empty otherwise).
+fn tok_bytes(t: &Token) Text {
+    match t.value {
+        lexer.Value.Bytes(b) => b,
+        lexer.Value.Name(n) => n,
+        _ => diagnostics.EMPTY,
+    }
+}
+
+// port: parser.int_value
+/// An int token's decimal digits.
+fn tok_int(t: &Token) Text {
+    match t.value {
+        lexer.Value.Int(d) => d,
+        _ => diagnostics.EMPTY,
+    }
+}
+
+// port: parser.float_value
+fn tok_float(t: &Token) f64 {
+    match t.value {
+        lexer.Value.Float(f) => f,
+        _ => 0.0,
+    }
+}
+
+fn tok_char(t: &Token) u32 {
+    match t.value {
+        lexer.Value.Char(c) => c,
+        _ => 0,
+    }
+}
+
+fn eof_token() Token {
+    var t = lexer.token(
+        TokKind.Eof,
+        0,
+        diagnostics.EMPTY,
+        diagnostics.span(0, 0, 0),
+        lexer.Value.None,
+        true,
+    )
+    t.nl_before = true
+    t
+}
+
+/// The spelling of `t`.
+fn text(p: &Parser, t: &Token) []u8 { p.ds.get_text(t.text) }
+
+fn is_kind(t: &Token, k: TokKind) bool {
+    match t.kind {
+        TokKind.Ident => match k {
+            TokKind.Ident => true,
+            _ => false,
+        },
+        TokKind.Kw => match k {
+            TokKind.Kw => true,
+            _ => false,
+        },
+        TokKind.Punct => match k {
+            TokKind.Punct => true,
+            _ => false,
+        },
+        TokKind.Int => match k {
+            TokKind.Int => true,
+            _ => false,
+        },
+        TokKind.Float => match k {
+            TokKind.Float => true,
+            _ => false,
+        },
+        TokKind.Str => match k {
+            TokKind.Str => true,
+            _ => false,
+        },
+        TokKind.Char => match k {
+            TokKind.Char => true,
+            _ => false,
+        },
+        TokKind.Builtin => match k {
+            TokKind.Builtin => true,
+            _ => false,
+        },
+        TokKind.Group => match k {
+            TokKind.Group => true,
+            _ => false,
+        },
+        TokKind.Eof => match k {
+            TokKind.Eof => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_ident(t: &Token) bool { is_kind(t, TokKind.Ident) }
+
+fn is_eof(t: &Token) bool { is_kind(t, TokKind.Eof) }
+
+// port: parser.tok_is
+/// True if `t` is the punctuation or keyword `s`.
+fn tok_is(p: &Parser, t: &Token, s: []u8) bool {
+    (is_kind(t, TokKind.Punct) or is_kind(t, TokKind.Kw)) and mem.eql(u8, text(p, t), s)
+}
+
+/// `t` is the identifier `s`.
+fn ident_is(p: &Parser, t: &Token, s: []u8) bool { is_ident(t) and mem.eql(u8, text(p, t), s) }
+
+// port: parser.Parser.cur
+fn cur(p: &Parser) Token { tok_at(p, p.pos) }
+
+// port: parser.Parser.peek
+fn peek(p: &Parser, k: u32) Token {
+    var j = p.pos +% k
+    let last = last_index(p)
+    if j > last or j < p.pos { j = last }
+    tok_at(p, j)
+}
+
+// port: parser.Parser.at
+fn at(p: &Parser, s: []u8) bool {
+    let t = cur(p)
+    tok_is(p, &t, s)
+}
+
+// port: parser.Parser.at_eof
+fn at_eof(p: &Parser) bool {
+    let t = cur(p)
+    is_eof(&t)
+}
+
+// port: parser.Parser.at_newline
+fn at_newline(p: &Parser) bool { p.nl_sensitive and cur(p).nl_before }
+
+// port: parser.opener_of
+fn opener_of(closer: []u8) []u8 {
+    if mem.eql(u8, closer, ")") { return "(" }
+    if mem.eql(u8, closer, "]") { return "[" }
+    "{"
+}
+
+// port: parser.closer_of
+fn closer_of(opener: []u8) []u8 {
+    if mem.eql(u8, opener, "(") { return ")" }
+    if mem.eql(u8, opener, "[") { return "]" }
+    "}"
+}
+
+/// The closer of a delimiter kind.
+fn delim_closer(d: ast.Delim) []u8 {
+    match d {
+        ast.Delim.Paren => ")",
+        ast.Delim.Bracket => "]",
+        ast.Delim.Brace => "}",
+    }
+}
+
+// port: parser.delim_name
+fn delim_name(opener: []u8) ast.Delim {
+    if mem.eql(u8, opener, "(") { return ast.Delim.Paren }
+    if mem.eql(u8, opener, "[") { return ast.Delim.Bracket }
+    ast.Delim.Brace
+}
+
+fn is_opener(s: []u8) bool { mem.eql(u8, s, "(") or mem.eql(u8, s, "[") or mem.eql(u8, s, "{") }
+
+fn is_closer(s: []u8) bool { mem.eql(u8, s, ")") or mem.eql(u8, s, "]") or mem.eql(u8, s, "}") }
+
+/// The text of the open delimiter at `open_stack[k]`.
+fn open_text(p: &Parser, k: usize) []u8 {
+    let i = *(p.open_stack.get(k) ?? return "")
+    let t = tok_at(p, i)
+    p.ds.get_text(t.text)
+}
+
+// port: parser.Parser.advance
+fn advance(p: &mut Parser) PErr!Token {
+    let t = cur(p)
+    let i = p.pos
+    if not is_eof(&t) {
+        if p.has_deferred {
+            let errs = *(p.deferred_at.get(i as usize) ?? return Err(PErr.Internal))
+            if errs.len > 0 { report_deferred(p, errs)? }
+        }
+        p.pos = p.pos +% 1
+        p.prev_end = t.span.end
+    }
+    if is_kind(&t, TokKind.Punct) {
+        let s = text(p, &t)
+        if is_opener(s) {
+            push_u32(&mut p.open_stack, i)?
+        } else if is_closer(s) {
+            let want = opener_of(s)
+            var k = p.open_stack.len()
+            while k > 0 and not mem.eql(u8, open_text(p, k - 1), want) { k = k - 1 }
+            if k > 0 { p.open_stack.truncate(k - 1) }
+        }
+    }
+    Ok(t)
+}
+
+// port: parser.Parser.accept
+fn accept(p: &mut Parser, s: []u8) PErr!bool {
+    if at(p, s) {
+        _ = advance(p)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// port: parser.Parser.span_from
+fn span_from(p: &Parser, start: u32) Span {
+    var end = p.prev_end
+    if end < start { end = start }
+    Span { file: p.file, start: start, end: end, expansion: 0 }
+}
+
+fn mk_span(p: &Parser, start: u32, end: u32) Span {
+    Span { file: p.file, start: start, end: end, expansion: 0 }
+}
+
+// port: parser.Parser.start_offset
+fn start_offset(p: &Parser) u32 { cur(p).span.start }
+
+// port: parser.can_start_expr
+fn can_start_expr(p: &Parser, t: &Token) bool {
+    match t.kind {
+        TokKind.Int => true,
+        TokKind.Float => true,
+        TokKind.Str => true,
+        TokKind.Char => true,
+        TokKind.Ident => true,
+        TokKind.Builtin => true,
+        TokKind.Kw => one_of(text(p, t), &EXPR_KEYWORDS),
+        TokKind.Punct => one_of(text(p, t), &EXPR_PUNCT),
+        _ => false,
+    }
+}
+
+// port: parser.starts_type
+/// Tokens that can begin the element type in `[N]T` / `[]T`.
+fn starts_type(p: &Parser, t: &Token) bool {
+    match t.kind {
+        TokKind.Ident => true,
+        TokKind.Builtin => true,
+        TokKind.Kw => one_of(text(p, t), &TYPE_KEYWORDS),
+        TokKind.Punct => one_of(text(p, t), &TYPE_PUNCT),
+        _ => false,
+    }
+}
+
+// port: parser.is_type_decl_start
+fn is_type_decl_start(p: &Parser, t: &Token) bool {
+    tok_is(p, t, "struct") or
+        tok_is(p, t, "enum") or
+        tok_is(p, t, "union") or
+        tok_is(p, t, "linear") or
+        tok_is(p, t, "interface")
+}
+
+// port: parser.pub_destructure_len
+/// The tokens of a `pub destructure` (2) or `pub(package) destructure` (5)
+/// prefix at flat index `j`, else 0 (D-087, D-104).
+fn pub_destructure_len(p: &Parser, j: u32) u32 {
+    let n = u32.try_from(p.tokens.len()) ?? 0
+    if j >= n { return 0 }
+    let t0 = tok_at(p, j)
+    if not tok_is(p, &t0, "pub") { return 0 }
+    var k = j +% 1
+    if k +% 2 < n {
+        let a = tok_at(p, k)
+        let b = tok_at(p, k +% 1)
+        let c = tok_at(p, k +% 2)
+        if tok_is(p, &a, "(") and tok_is(p, &b, "package") and tok_is(p, &c, ")") { k = k +% 3 }
+    }
+    if k < n {
+        let d = tok_at(p, k)
+        if ident_is(p, &d, "destructure") { return k -% j +% 1 }
+    }
+    0
+}
+
+// port: parser.all_digits
+fn all_digits(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s {
+        if c < 48 or c > 57 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+//
+// A message is built in `p.mb` (its label in `lb`, help `hb`, secondary
+// label `sb`, note `nb`; `clear` empties all five), then reported.
+// TEMP(8d): 8b's `Diagnostics.error` has no spans, labels or secondary
+// labels yet; they are dropped until 8d's diagnostics land (silent parses
+// keep them all).
+
+fn clear(p: &mut Parser) void {
+    p.mb.clear()
+    p.lb.clear()
+    p.hb.clear()
+    p.sb.clear()
+    p.nb.clear()
+}
+
+fn m(p: &mut Parser, s: []u8) PErr!void { add_bytes(&mut p.mb, s) }
+
+fn lab(p: &mut Parser, s: []u8) PErr!void { add_bytes(&mut p.lb, s) }
+
+fn hlp(p: &mut Parser, s: []u8) PErr!void { add_bytes(&mut p.hb, s) }
+
+/// Appends the spelling of `t` to buffer `which` (0 message, 1 label, 2
+/// help, 3 secondary label, 4 note).
+fn mt(p: &mut Parser, which: u8, t: &Token) PErr!void {
+    let s = p.ds.get_text(t.text)
+    let r = match which {
+        0 => p.mb.extend_from_slice(s),
+        1 => p.lb.extend_from_slice(s),
+        2 => p.hb.extend_from_slice(s),
+        3 => p.sb.extend_from_slice(s),
+        _ => p.nb.extend_from_slice(s),
+    }
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+/// Appends source bytes [a, b) to buffer `which` (as `mt`).
+fn msrc(p: &mut Parser, which: u8, a: u32, b: u32) PErr!void {
+    let s = p.ds.file_text(p.file).slice(a as usize, b as usize) ?? ""
+    let r = match which {
+        0 => p.mb.extend_from_slice(s),
+        1 => p.lb.extend_from_slice(s),
+        2 => p.hb.extend_from_slice(s),
+        3 => p.sb.extend_from_slice(s),
+        _ => p.nb.extend_from_slice(s),
+    }
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+fn mnum(p: &mut Parser, which: u8, n: u64) PErr!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    let r = match which {
+        0 => p.mb.extend_from_slice(d),
+        1 => p.lb.extend_from_slice(d),
+        2 => p.hb.extend_from_slice(d),
+        3 => p.sb.extend_from_slice(d),
+        _ => p.nb.extend_from_slice(d),
+    }
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+// port: parser.describe
+/// Appends the description of `t` to the message.
+fn describe(p: &mut Parser, t: &Token) PErr!void {
+    match t.kind {
+        TokKind.Eof => return m(p, "end of file"),
+        _ => {},
+    }
+    if t.invisible {
+        // The made-up parenthesis of an `Ast(K)` splice (phase 4e, D-174).
+        if tok_is(p, t, "(") { return m(p, "spliced code") }
+        return m(p, "the end of spliced code")
+    }
+    match t.kind {
+        TokKind.Ident => {
+            m(p, "identifier `")?
+            mt(p, 0, t)?
+            m(p, "`")
+        },
+        TokKind.Kw => {
+            m(p, "keyword `")?
+            mt(p, 0, t)?
+            m(p, "`")
+        },
+        TokKind.Int => {
+            m(p, "number `")?
+            mt(p, 0, t)?
+            m(p, "`")
+        },
+        TokKind.Float => {
+            m(p, "number `")?
+            mt(p, 0, t)?
+            m(p, "`")
+        },
+        TokKind.Str => m(p, "string literal"),
+        TokKind.Char => m(p, "character literal"),
+        _ => {
+            m(p, "`")?
+            mt(p, 0, t)?
+            m(p, "`")
+        },
+    }
+}
+
+fn code_of(code: []u8) [4]u8 {
+    var c: [4]u8 = [0u8] ** 4
+    var i: usize = 0
+    for b in code {
+        if i < 4 { c[i] = b }
+        i = i +% 1
+    }
+    c
+}
+
+fn kept_text(p: &mut Parser, which: u8) PErr!?Text {
+    let s = match which {
+        1 => p.lb.as_slice(),
+        2 => p.hb.as_slice(),
+        3 => p.sb.as_slice(),
+        _ => p.nb.as_slice(),
+    }
+    if s.len == 0 { return Ok(None) }
+    let t = ab(Text, p.ast.add_text(s))?
+    Ok(Some(t))
+}
+
+fn ds_text(p: &mut Parser, which: u8) PErr!?Text {
+    let s = match which {
+        0 => p.mb.as_slice(),
+        1 => p.lb.as_slice(),
+        2 => p.hb.as_slice(),
+        3 => p.sb.as_slice(),
+        _ => p.nb.as_slice(),
+    }
+    if s.len == 0 and which != 0 { return Ok(None) }
+    let t = ab(Text, p.ds.text(s))?
+    Ok(Some(t))
+}
+
+/// Reports the built diagnostic (`diags.error`): to the sink while a
+/// silent parse runs.
+fn emit(p: &mut Parser, code: []u8, span: Span, sec: ?Span) PErr!void {
+    if p.silent > 0 {
+        let message = ab(Text, p.ast.add_text(p.mb.as_slice()))?
+        let k = Kept {
+            code: code_of(code),
+            message: message,
+            span: span,
+            label: kept_text(p, 1)?,
+            sec_span: sec,
+            sec_label: kept_text(p, 3)?,
+            note: kept_text(p, 4)?,
+            help: kept_text(p, 2)?,
+            lex: false,
+        }
+        return match p.sink_diag.push(k) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(PErr.Internal),
+        }
+    }
+    let message = ds_text(p, 0)? ?? diagnostics.EMPTY
+    let label = ds_text(p, 1)? ?? diagnostics.EMPTY
+    let note = ds_text(p, 4)?
+    let help = ds_text(p, 2)?
+    let sec_label = ds_text(p, 3)? ?? diagnostics.EMPTY
+    full_error(&mut p.ds, code, message, span, label, sec, sec_label, note, help)
+}
+
+fn full_error(
+    ds: &mut Diagnostics,
+    code: []u8,
+    message: Text,
+    span: Span,
+    label: Text,
+    sec: ?Span,
+    sec_label: Text,
+    note: ?Text,
+    help: ?Text,
+) PErr!void {
+    let r = match sec {
+        Some(ss) => {
+            let ls = [Label { span: ss, message: sec_label }]
+            match note {
+                Some(n) => ds.error_full(code, message, Some(span), label, &ls, &[n], help),
+                None => {
+                    let nn: [0]Text = []
+                    ds.error_full(code, message, Some(span), label, &ls, &nn, help)
+                },
+            }
+        },
+        None => {
+            let none: [0]Label = []
+            match note {
+                Some(n) => ds.error_full(code, message, Some(span), label, &none, &[n], help),
+                None => {
+                    let nn: [0]Text = []
+                    ds.error_full(code, message, Some(span), label, &none, &nn, help)
+                },
+            }
+        },
+    }
+    match r {
+        Ok(_) => Ok({}),
+        Err(e) => Err(up(e)),
+    }
+}
+
+// port: parser.Parser.report
+/// Reports without aborting the current construct.
+fn report(p: &mut Parser, code: []u8, span: Span) PErr!void { emit(p, code, span, None) }
+
+// port: parser.Parser.fail
+/// Reports a syntax error at the current token (or `span`); returns the
+/// `Syntax` error to raise.
+fn fail(p: &mut Parser, code: []u8, span: ?Span) PErr {
+    let sp = match span {
+        Some(s) => s,
+        None => {
+            let t = cur(p)
+            if is_eof(&t) {
+                // The message becomes the S005 note.
+                p.nb.clear()
+                match p.nb.extend_from_slice(p.mb.as_slice()) {
+                    Ok(_) => {},
+                    Err(_) => return PErr.Internal,
+                }
+                return fail_eof(p)
+            }
+            t.span
+        },
+    }
+    let c = code_of(code)
+    let same = p.last_fail_set and
+        mem.eql(u8, &c, &p.last_fail_code) and
+        mem.eql(u8, p.mb.as_slice(), p.last_fail_msg.as_slice()) and
+        sp.start == p.last_fail_start and
+        sp.end == p.last_fail_end and
+        sp.file == p.last_fail_file
+    if not same {
+        p.last_fail_set = true
+        p.last_fail_code = c
+        p.last_fail_msg.clear()
+        match p.last_fail_msg.extend_from_slice(p.mb.as_slice()) {
+            Ok(_) => {},
+            Err(_) => return PErr.Internal,
+        }
+        p.last_fail_start = sp.start
+        p.last_fail_end = sp.end
+        p.last_fail_file = sp.file
+        match emit(p, code, sp, None) {
+            Ok(_) => {},
+            Err(e) => return e,
+        }
+    }
+    PErr.Syntax
+}
+
+// port: parser.Parser.fail_expected
+fn fail_expected(p: &mut Parser, what: []u8) PErr {
+    clear(p)
+    match fail_expected_msg(p, what) {
+        Ok(_) => fail(p, "S001", None),
+        Err(e) => e,
+    }
+}
+
+fn fail_expected_msg(p: &mut Parser, what: []u8) PErr!void {
+    m(p, "expected ")?
+    m(p, what)?
+    m(p, ", found ")?
+    let t = cur(p)
+    describe(p, &t)
+}
+
+// port: parser.Parser.fail_eof
+/// Unexpected end of file: S005 at the innermost unclosed delimiter (D-042);
+/// the context is the note being built (`nb`).
+fn fail_eof(p: &mut Parser) PErr {
+    if not p.eof_reported {
+        p.eof_reported = true
+        match fail_eof_report(p) {
+            Ok(_) => {},
+            Err(e) => return e,
+        }
+    }
+    PErr.Syntax
+}
+
+fn fail_eof_report(p: &mut Parser) PErr!void {
+    let eof = cur(p)
+    p.mb.clear()
+    p.lb.clear()
+    p.hb.clear()
+    p.sb.clear()
+    let n = p.open_stack.len()
+    if n > 0 {
+        let oi = *(p.open_stack.get(n - 1) ?? return Err(PErr.Internal))
+        let o = tok_at(p, oi)
+        m(p, "unclosed delimiter `")?
+        mt(p, 0, &o)?
+        m(p, "`")?
+        lab(p, "this delimiter is never closed")?
+        add_bytes(&mut p.sb, "end of file reached here")?
+        return emit(p, "S005", o.span, Some(eof.span))
+    }
+    m(p, "unexpected end of file")?
+    emit(p, "S005", eof.span, None)
+}
+
+// port: parser.Parser.expect
+fn expect(p: &mut Parser, s: []u8) PErr!Token {
+    if at(p, s) { return advance(p) }
+    clear(p)
+    m(p, "expected `")?
+    m(p, s)?
+    m(p, "`, found ")?
+    let t = cur(p)
+    describe(p, &t)?
+    Err(fail(p, "S001", None))
+}
+
+// port: parser.Parser.expect_close
+fn expect_close(p: &mut Parser, s: []u8, what: []u8) PErr!Token {
+    if at(p, s) { return advance(p) }
+    if what.len == 0 {
+        clear(p)
+        m(p, "expected `")?
+        m(p, s)?
+        m(p, "`, found ")?
+        let t = cur(p)
+        describe(p, &t)?
+        return Err(fail(p, "S001", None))
+    }
+    Err(fail_expected(p, what))
+}
+
+// port: parser.Parser.expect_ident
+fn expect_ident(p: &mut Parser, what: []u8) PErr!Token {
+    let t = cur(p)
+    if is_ident(&t) { return advance(p) }
+    Err(fail_expected(p, what))
+}
+
+/// Enters one nesting level (D-642): S009 at the current token past the
+/// limit.
+fn enter(p: &mut Parser) PErr!void {
+    if p.depth >= p.max_nesting {
+        clear(p)
+        m(p, "the code nests too deeply: more than ")?
+        let mx = p.max_nesting as u64
+        mnum(p, 0, mx)?
+        m(p, " levels")?
+        lab(p, "level ")?
+        mnum(p, 1, mx +% 1)?
+        lab(p, " starts here")?
+        hlp(p, "split the expression or block: bind parts with `let`, or move them into functions")?
+        return Err(fail(p, "S009", None))
+    }
+    p.depth = p.depth +% 1
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Raw brace groups (spec 6.4; phase 4f, decisions D-180, D-181)
+
+// port: parser.Parser.report_deferred
+/// The lexical errors of a token inside a raw group, now read as code:
+/// reported, or kept by the silent parse that reads it.  TEMP(8d): the
+/// stub lexer defers none; 8d's `LexError`s are reported here.
+fn report_deferred(p: &mut Parser, errs: lexer.ErrList) PErr!void {
+    var k: u32 = 0
+    while k < errs.len {
+        let le = *(p.tk.errs(errs).get(k as usize) ?? break)
+        k = k +% 1
+        if p.silent > 0 {
+            let msg = ab(Text, p.ast.add_text(p.ds.get_text(le.message)))?
+            let lb = ab(Text, p.ast.add_text(p.ds.get_text(le.label)))?
+            let kp = Kept {
+                code: le.code,
+                message: msg,
+                span: le.span,
+                label: Some(lb),
+                sec_span: None,
+                sec_label: None,
+                note: None,
+                help: None,
+                lex: true,
+            }
+            match p.sink_lex.push(kp) {
+                Ok(_) => {},
+                Err(_) => return Err(PErr.Internal),
+            }
+        } else {
+            _ = ab(u32, p.ds.error(&le.code, le.message, Some(le.span), le.label))?
+        }
+    }
+    Ok({})
+}
+
+// port: parser.report_saved
+/// Reports the diagnostics a silent parse kept (`RawGroup.errors`), in
+/// order.
+pub fn report_saved(a: &Ast, ds: &mut Diagnostics, errs: Range) Abort!void {
+    for k in a.kept_list(errs) {
+        let message = ds.text(a.bytes(k.message))?
+        let label = match k.label {
+            Some(t) => ds.text(a.bytes(t))?,
+            None => diagnostics.EMPTY,
+        }
+        let sec_label = match k.sec_label {
+            Some(t) => ds.text(a.bytes(t))?,
+            None => diagnostics.EMPTY,
+        }
+        let note = match k.note {
+            Some(t) => Some(ds.text(a.bytes(t))?),
+            None => None,
+        }
+        let help = match k.help {
+            Some(t) => Some(ds.text(a.bytes(t))?),
+            None => None,
+        }
+        match full_error(ds, &k.code, message, k.span, label, k.sec_span, sec_label, note, help) {
+            Ok(_) => {},
+            Err(e) => return Err(down(e)),
+        }
+    }
+    Ok({})
+}
+
+// port: parser.has_syntax_error
+fn has_syntax_error(a: &Ast, errs: Range) bool {
+    for k in a.kept_list(errs) {
+        if not k.lex { return true }
+    }
+    false
+}
+
+// port: parser.Parser.at_group
+/// The current token is the `{` of a raw group.
+fn at_group(p: &Parser) bool {
+    match p.group_end.get(p.pos as usize) {
+        Some(e) => *e != NO_GROUP,
+        None => false,
+    }
+}
+
+fn group_end_of(p: &Parser, i: u32) u32 {
+    match p.group_end.get(i as usize) {
+        Some(e) => *e,
+        None => NO_GROUP,
+    }
+}
+
+// port: parser.Parser.after_group
+/// The token after the current raw group's `}`.
+fn after_group(p: &Parser) Token {
+    let end = group_end_of(p, p.pos)
+    if end >= UNTERMINATED { return tok_at(p, last_index(p)) }
+    tok_at(p, end +% 1)
+}
+
+// port: parser.Parser.whole_arg_group
+/// At a raw group that is a whole call argument (`,` or `)` follows).
+fn whole_arg_group(p: &Parser) bool {
+    if not at_group(p) { return false }
+    let n = after_group(p)
+    is_eof(&n) or tok_is(p, &n, ",") or tok_is(p, &n, ")")
+}
+
+// port: parser.Parser.silent_begin
+/// Starts a silent parse: diagnostics and deferred lexical errors go to
+/// the sinks (`silent_end` returns them).
+fn silent_begin(p: &mut Parser) PErr!Silent {
+    let save = u32.try_from(p.open_saves.len()) ?? return Err(PErr.Internal)
+    var k: usize = 0
+    while k < p.open_stack.len() {
+        let x = *(p.open_stack.get(k) ?? return Err(PErr.Internal))
+        push_u32(&mut p.open_saves, x)?
+        k = k + 1
+    }
+    let s = Silent {
+        pos: p.pos,
+        prev_end: p.prev_end,
+        open_len: u32.try_from(p.open_stack.len()) ?? return Err(PErr.Internal),
+        open_save: save,
+        sink_lex: u32.try_from(p.sink_lex.len()) ?? return Err(PErr.Internal),
+        sink_diag: u32.try_from(p.sink_diag.len()) ?? return Err(PErr.Internal),
+        silent: p.silent,
+        nl_sensitive: p.nl_sensitive,
+        head_kw: p.head_kw,
+        eof_reported: p.eof_reported,
+        quote_base: p.quote_base,
+        depth: p.depth,
+    }
+    p.silent = p.silent +% 1
+    p.eof_reported = false
+    Ok(s)
+}
+
+// port: parser.Parser.silent_end
+/// Ends a silent parse: the state is restored and its diagnostics (lexical
+/// errors, then syntax errors) returned as a range of `Ast.kept`.
+fn silent_end(p: &mut Parser, s: Silent) PErr!Range {
+    let start = u32.try_from(p.ast.kept.len()) ?? return Err(PErr.Internal)
+    var k = s.sink_lex as usize
+    while k < p.sink_lex.len() {
+        let x = *(p.sink_lex.get(k) ?? return Err(PErr.Internal))
+        match p.ast.add_kept(x) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        k = k + 1
+    }
+    k = s.sink_diag as usize
+    while k < p.sink_diag.len() {
+        let x = *(p.sink_diag.get(k) ?? return Err(PErr.Internal))
+        match p.ast.add_kept(x) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        k = k + 1
+    }
+    p.sink_lex.truncate(s.sink_lex as usize)
+    p.sink_diag.truncate(s.sink_diag as usize)
+    let end = u32.try_from(p.ast.kept.len()) ?? return Err(PErr.Internal)
+    p.open_stack.clear()
+    k = s.open_save as usize
+    let stop = (s.open_save as usize) +% (s.open_len as usize)
+    while k < stop {
+        let x = *(p.open_saves.get(k) ?? return Err(PErr.Internal))
+        push_u32(&mut p.open_stack, x)?
+        k = k + 1
+    }
+    p.open_saves.truncate(s.open_save as usize)
+    p.pos = s.pos
+    p.prev_end = s.prev_end
+    p.silent = s.silent
+    p.nl_sensitive = s.nl_sensitive
+    p.head_kw = s.head_kw
+    p.eof_reported = s.eof_reported
+    p.quote_base = s.quote_base
+    p.depth = s.depth
+    Ok(Range { start: start, len: end -% start })
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+fn node(p: &mut Parser, span: Span, kind: Kind) PErr!NodeId { ab(NodeId, p.ast.add(span, kind)) }
+
+fn node_from(p: &mut Parser, start: u32, kind: Kind) PErr!NodeId {
+    let sp = span_from(p, start)
+    node(p, sp, kind)
+}
+
+fn node_at(p: &mut Parser, start: u32, end: u32, kind: Kind) PErr!NodeId {
+    let sp = mk_span(p, start, end)
+    node(p, sp, kind)
+}
+
+fn begin(p: &Parser) u32 { p.ast.begin() }
+
+fn push(p: &mut Parser, id: NodeId) PErr!void { ab(void, p.ast.push_id(id)) }
+
+fn finish(p: &mut Parser, mark: u32) PErr!Range { ab(Range, p.ast.finish(mark)) }
+
+fn intern_tok(p: &mut Parser, t: &Token) PErr!Sym {
+    let s = p.ds.get_text(t.text)
+    ab(Sym, p.ast.intern(s))
+}
+
+fn intern(p: &mut Parser, s: []u8) PErr!Sym { ab(Sym, p.ast.intern(s)) }
+
+/// The kind of node `id` (a copy; `set_kind` writes one back).
+fn kind_of(p: &Parser, id: NodeId) Kind {
+    match p.ast.get(id) {
+        Some(n) => n.kind,
+        None => Kind.NullLit,
+    }
+}
+
+fn set_kind(p: &mut Parser, id: NodeId, k: Kind) PErr!void {
+    let n = p.ast.get_mut(id) ?? return Err(PErr.Internal)
+    n.kind = k
+    Ok({})
+}
+
+fn span_of(p: &Parser, id: NodeId) Span {
+    match p.ast.get(id) {
+        Some(n) => n.span,
+        None => mk_span(p, 0, 0),
+    }
+}
+
+fn name_node(p: &mut Parser, t: &Token) PErr!NodeId {
+    let s = intern_tok(p, t)?
+    node(p, t.span, Kind.Name(ast.Name { ident: s, hygiene: 0 }))
+}
+
+// ---------------------------------------------------------------------------
+// Raw brace groups, continued
+
+// port: parser.Parser.skip_group
+/// Moves past the raw group whose `{` is at `i`.
+fn skip_group(p: &mut Parser, i: u32) void {
+    let end = group_end_of(p, i)
+    if end >= UNTERMINATED {
+        p.pos = last_index(p)
+        p.prev_end = tok_at(p, p.pos).span.start
+        return
+    }
+    p.pos = end +% 1
+    p.prev_end = tok_at(p, end).span.end
+}
+
+fn raw_group_kind(
+    tokens: Range,
+    open_tok: ?TokId,
+    close_tok: ?TokId,
+    block: ?ExprId,
+    errors: Range,
+) Kind {
+    Kind.RawGroup(ast.RawGroup {
+        tokens: tokens,
+        open_tok: open_tok,
+        close_tok: close_tok,
+        block: block,
+        errors: errors,
+        struct_errors: ast.NONE,
+        trees: 0,
+        read: false,
+    })
+}
+
+// port: parser.Parser.make_raw_group
+fn make_raw_group(p: &mut Parser, i: u32, block: ?ExprId, errors: Range) PErr!NodeId {
+    let gid = *(p.group_tok.get(i as usize) ?? return Err(PErr.Internal))
+    let g = *(p.tk.get(gid) ?? return Err(PErr.Internal))
+    let inner = lexer.tok_list(&p.tk, &g)
+    let ot: ?TokId = if g.open_tok == NONE { None } else { Some(TokId { i: g.open_tok }) }
+    let ct: ?TokId = if g.close_tok == NONE { None } else { Some(TokId { i: g.close_tok }) }
+    let raw = node(
+        p,
+        g.span,
+        raw_group_kind(Range { start: inner.start, len: inner.len }, ot, ct, block, errors),
+    )?
+    push_node(&mut p.raw_groups, raw)?
+    Ok(raw)
+}
+
+/// Runs a silent parse of a block at the current `{`: the block, or None
+/// after a syntax error (which the kept range then holds).
+fn silent_block(p: &mut Parser) PErr!?ExprId {
+    let mark = begin(p)
+    match parse_block(p, false, false, None) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) => {
+            if not is_syntax(e) { return Err(e) }
+            p.ast.abandon(mark)
+            Ok(None)
+        },
+    }
+}
+
+// port: parser.Parser.take_raw_group
+/// The raw group at the current `{`, with its silent parse as an ordinary
+/// block.
+fn take_raw_group(p: &mut Parser) PErr!NodeId {
+    let i = p.pos
+    let saved = silent_begin(p)?
+    var block = silent_block(p)?
+    let errs = silent_end(p, saved)?
+    if has_syntax_error(&p.ast, errs) { block = None }
+    let raw = make_raw_group(p, i, block, errs)?
+    skip_group(p, i)
+    Ok(raw)
+}
+
+fn set_struct_errors(p: &mut Parser, raw: NodeId, errs: Range) PErr!void {
+    match kind_of(p, raw) {
+        Kind.RawGroup(g) => {
+            var g2 = g
+            g2.struct_errors = errs
+            set_kind(p, raw, Kind.RawGroup(g2))
+        },
+        _ => Err(PErr.Internal),
+    }
+}
+
+// port: parser.Parser.report_struct_fallbacks
+/// The file has syntax errors, so sema does not run: report the errors of
+/// each `P { .. }` whose `P` this file declares as a `const` (D-190).
+fn report_struct_fallbacks(p: &mut Parser, module: NodeId) PErr!void {
+    let items = match kind_of(p, module) {
+        Kind.Module(mo) => mo.items,
+        _ => return Ok({}),
+    }
+    var consts = List(Sym).init(p.ds.alloc())
+    errdefer consts.deinit()
+    for it in p.ast.list(items) {
+        match kind_of(p, it) {
+            Kind.ConstDecl(c) => {
+                match consts.push(c.name) {
+                    Ok(_) => {},
+                    Err(_) => return Err(PErr.Internal),
+                }
+            },
+            _ => {},
+        }
+    }
+    var k: usize = 0
+    while k < p.parenless.len() {
+        let call = *(p.parenless.get(k) ?? break)
+        k = k + 1
+        let c = match kind_of(p, call) {
+            Kind.Call(c) => c,
+            _ => continue,
+        }
+        let callee = match kind_of(p, c.callee) {
+            Kind.Name(n) => n.ident,
+            _ => continue,
+        }
+        var known = false
+        for s in consts.iter() {
+            if s.eq(callee) { known = true }
+        }
+        if not known or c.args.len != 1 { continue }
+        let raw = *(p.ast.list(c.args).get(0) ?? continue)
+        match kind_of(p, raw) {
+            Kind.RawGroup(g) => {
+                if not g.read {
+                    var g2 = g
+                    g2.read = true
+                    set_kind(p, raw, Kind.RawGroup(g2))?
+                    match report_saved(&p.ast, &mut p.ds, g.struct_errors) {
+                        Ok(_) => {},
+                        Err(e) => {
+                            consts.deinit()
+                            return Err(up(e))
+                        },
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    consts.deinit()
+    Ok({})
+}
+
+// port: parser.Parser.report_saved_lex
+/// The deferred lexical errors a silent parse that succeeded kept:
+/// reported now.  TEMP(8d): through 8d's `LexError`s.
+fn report_saved_lex(p: &mut Parser, errs: Range) PErr!void {
+    for k in p.ast.kept_list(errs) {
+        if k.lex { return Err(PErr.Internal) }
+    }
+    Ok({})
+}
+
+/// Runs a silent parse of a struct literal of type `e` at the current `{`.
+fn silent_struct_lit(p: &mut Parser, e: ExprId) PErr!?ExprId {
+    let mark = begin(p)
+    match parse_struct_lit(p, e) {
+        Ok(n) => Ok(Some(n)),
+        Err(err) => {
+            if not is_syntax(err) { return Err(err) }
+            p.ast.abandon(mark)
+            Ok(None)
+        },
+    }
+}
+
+fn set_struct_raw(p: &mut Parser, lit: NodeId, raw: NodeId) PErr!void {
+    match kind_of(p, lit) {
+        Kind.StructLit(s) => {
+            var s2 = s
+            s2.raw = Some(raw)
+            set_kind(p, lit, Kind.StructLit(s2))
+        },
+        _ => Err(PErr.Internal),
+    }
+}
+
+fn call_kind(callee: ExprId, args: Range, trailing: bool, paren_less: bool) Kind {
+    Kind.Call(ast.Call {
+        callee: callee,
+        args: args,
+        trailing_group: trailing,
+        paren_less: paren_less,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    })
+}
+
+// port: parser.Parser.parse_group_after
+/// A same-line raw group after a name, path or call (D-181): a struct
+/// literal when it has the D-039 shape and parses as one, else the call
+/// `e({ ... })`.
+fn parse_group_after(p: &mut Parser, e: ExprId) PErr!ExprId {
+    let i = p.pos
+    var struct_errs = ast.NONE
+    if struct_lit_ahead(p) {
+        let saved = silent_begin(p)?
+        let lit = silent_struct_lit(p, e)?
+        let errs = silent_end(p, saved)?
+        match lit {
+            Some(n) => {
+                if not has_syntax_error(&p.ast, errs) {
+                    let raw = make_raw_group(p, i, None, errs)?
+                    set_struct_raw(p, n, raw)?
+                    skip_group(p, i)
+                    return Ok(n)
+                }
+            },
+            None => {},
+        }
+        struct_errs = errs
+    }
+    var raw = NodeId { i: 0 }
+    if struct_errs.len > 0 {
+        // Only a macro takes it (its block reading reports these, D-181).
+        raw = make_raw_group(p, i, None, ast.NONE)?
+        skip_group(p, i)
+    } else {
+        raw = take_raw_group(p)?
+    }
+    set_struct_errors(p, raw, struct_errs)?
+    let span = mk_span(p, span_of(p, e).start, span_of(p, raw).end)
+    match kind_of(p, e) {
+        Kind.Call(c) => {
+            let mark = begin(p)
+            let old = c.args
+            var k: u32 = 0
+            while k < old.len {
+                let a = *(p.ast.list(old).get(k as usize) ?? return Err(PErr.Internal))
+                push(p, a)?
+                k = k +% 1
+            }
+            push(p, raw)?
+            let args = finish(p, mark)?
+            node(p, span, call_kind(c.callee, args, true, false))
+        },
+        _ => {
+            let mark = begin(p)
+            push(p, raw)?
+            let args = finish(p, mark)?
+            node(p, span, call_kind(e, args, true, true))
+        },
+    }
+}
+
+// port: parser.Parser.flat_raw_group
+/// The ordinary tokens from the `{` at `i` to its `}` as a raw group (a
+/// paren-less `name { .. }`, D-190) and the index of that `}` (NO_GROUP:
+/// the file ends first).
+fn flat_raw_group(p: &mut Parser, i: u32) PErr!(NodeId, u32) {
+    let open_tok = tok_at(p, i)
+    let open_id = *(p.tokens.get(i as usize) ?? return Err(PErr.Internal))
+    let inner_start = p.scratch_toks.len()
+    var depth: u32 = 1
+    var j = i +% 1
+    var close = NO_GROUP
+    let n = u32.try_from(p.tokens.len()) ?? return Err(PErr.Internal)
+    while j < n {
+        let t = tok_at(p, j)
+        if is_eof(&t) { break }
+        let end = group_end_of(p, j)
+        if end != NO_GROUP {
+            let g = *(p.group_tok.get(j as usize) ?? return Err(PErr.Internal))
+            push_tok(&mut p.scratch_toks, g)?
+            if end == UNTERMINATED { break }
+            j = end +% 1
+            continue
+        }
+        if tok_is(p, &t, "{") {
+            depth = depth +% 1
+        } else if tok_is(p, &t, "}") {
+            depth = depth -% 1
+            if depth == 0 {
+                close = j
+                break
+            }
+        }
+        let id = *(p.tokens.get(j as usize) ?? return Err(PErr.Internal))
+        push_tok(&mut p.scratch_toks, id)?
+        j = j +% 1
+    }
+    let all = p.scratch_toks.as_slice()
+    let inner_ids = all.slice(inner_start, all.len) ?? all[0..0]
+    let tl = ab(lexer.TokList, p.tk.new_list(inner_ids))?
+    p.scratch_toks.truncate(inner_start)
+    var close_tok: ?TokId = None
+    var end_off = tok_at(p, last_index(p)).span.start
+    if close != NO_GROUP {
+        close_tok = Some(TokId { i: *(p.tokens.get(close as usize) ?? return Err(PErr.Internal)) })
+        end_off = tok_at(p, close).span.end
+    }
+    let span = mk_span(p, open_tok.span.start, end_off)
+    let tokens = Range { start: tl.start, len: tl.len }
+    let raw = node(
+        p,
+        span,
+        raw_group_kind(tokens, Some(TokId { i: open_id }), close_tok, None, ast.NONE),
+    )?
+    push_node(&mut p.raw_groups, raw)?
+    Ok((raw, close))
+}
+
+// port: parser.Parser.parse_parenless
+/// `name { .. }` / `a.b { .. }` with the struct-literal shape on one line
+/// (D-190): a struct literal when it parses as one (`raw` set), else the
+/// paren-less call `e({ .. })`.
+fn parse_parenless(p: &mut Parser, e: ExprId) PErr!ExprId {
+    let i = p.pos
+    let (raw, close) = flat_raw_group(p, i)?
+    let saved = silent_begin(p)?
+    let lit = silent_struct_lit(p, e)?
+    let after_pos = p.pos
+    let after_end = p.prev_end
+    let errs = silent_end(p, saved)?
+    match lit {
+        Some(n) => {
+            if not has_syntax_error(&p.ast, errs) {
+                p.pos = after_pos
+                p.prev_end = after_end
+                set_struct_raw(p, n, raw)?
+                report_saved_lex(p, errs)?
+                return Ok(n)
+            }
+        },
+        None => {},
+    }
+    // No struct-literal body: the paren-less call (D-181).
+    set_struct_errors(p, raw, errs)?
+    if close == NO_GROUP {
+        p.pos = last_index(p)
+        p.prev_end = tok_at(p, p.pos).span.start
+    } else {
+        p.pos = close +% 1
+        p.prev_end = tok_at(p, close).span.end
+    }
+    let span = mk_span(p, span_of(p, e).start, span_of(p, raw).end)
+    let mark = begin(p)
+    push(p, raw)?
+    let args = finish(p, mark)?
+    let call = node(p, span, call_kind(e, args, true, true))?
+    if p.silent == 0 { push_node(&mut p.parenless, call)? }
+    Ok(call)
+}
+
+// port: parser.Parser.at_item_start
+fn at_item_start(p: &Parser) bool {
+    let t = cur(p)
+    match t.kind {
+        TokKind.Builtin => return true,
+        TokKind.Kw => return one_of(text(p, &t), &ITEM_KEYWORDS),
+        _ => {},
+    }
+    if ident_is(p, &t, "test") {
+        let n = peek(p, 1)
+        return is_kind(&n, TokKind.Str)
+    }
+    false
+}
+
+/// Column 1: the token starts its line (charmi0's `span.col == 1`).
+fn at_col1(p: &Parser, t: &Token) bool {
+    let s = t.span.start
+    if s == 0 { return true }
+    match p.ds.file_text(p.file).get((s as usize) -% 1) {
+        Some(c) => *c == 10,
+        None => false,
+    }
+}
+
+// port: parser.Parser.recover
+/// Skips tokens after a syntax error (`mode`: see `Mode`); delimiters the
+/// failed construct opened (`open_stack[mark:]`) are skipped as balanced
+/// groups.
+fn recover(p: &mut Parser, start_pos: u32, mark: u32, mode: Mode) PErr!void {
+    p.nl_sensitive = true
+    let is_item = match mode {
+        Mode.Item => true,
+        _ => false,
+    }
+    let after_comma = match mode {
+        Mode.Arm => true,
+        Mode.Member => true,
+        _ => false,
+    }
+    // The texts of the local open delimiters: their flat indices.
+    var local = List(u32).init(p.ds.alloc())
+    errdefer local.deinit()
+    var k = mark as usize
+    while k < p.open_stack.len() {
+        let x = *(p.open_stack.get(k) ?? break)
+        match local.push(x) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        k = k + 1
+    }
+    loop {
+        let t = cur(p)
+        if is_eof(&t) { break }
+        let progressed = p.pos > start_pos
+        if local.len() == 0 and progressed and t.nl_before {
+            if not is_item or at_item_start(p) { break }
+        }
+        if is_item and progressed and t.nl_before and at_col1(p, &t) and at_item_start(p) {
+            // An item keyword in column 1 ends recovery even if the failed
+            // item left a delimiter open (`fn b( {}`).
+            break
+        }
+        let is_punct = is_kind(&t, TokKind.Punct)
+        let s = text(p, &t)
+        if is_punct and is_opener(s) {
+            match local.push(p.pos) {
+                Ok(_) => {},
+                Err(_) => return Err(PErr.Internal),
+            }
+        } else if is_punct and is_closer(s) {
+            let want = opener_of(s)
+            var j = local.len()
+            while j > 0 {
+                let oi = *(local.get(j - 1) ?? break)
+                let o = tok_at(p, oi)
+                if mem.eql(u8, text(p, &o), want) { break }
+                j = j - 1
+            }
+            if j > 0 {
+                local.truncate(j - 1)
+            } else if mem.eql(u8, s, "}") and not is_item {
+                // Closes the enclosing block / body: stop before it.
+                break
+            }
+        }
+        let comma = is_punct and mem.eql(u8, s, ",")
+        match advance(p) {
+            Ok(_) => {},
+            Err(e) => {
+                local.deinit()
+                return Err(e)
+            },
+        }
+        if after_comma and comma and local.len() == 0 { break }
+    }
+    local.deinit()
+    p.open_stack.truncate(mark as usize)
+    Ok({})
+}
+
+/// The state a recovery point saves (parser.py's `start_pos` and `mark`,
+/// plus the scratch list and nesting level the failed construct left).
+const Point = struct {
+    pos: u32,
+    mark: u32,
+    list: u32,
+    depth: u32,
+}
+
+fn point(p: &Parser) Point {
+    Point {
+        pos: p.pos,
+        mark: u32.try_from(p.open_stack.len()) ?? 0,
+        list: p.ast.begin(),
+        depth: p.depth,
+    }
+}
+
+/// After a construct at recovery point `pt` failed with `e`: recovers for
+/// `Syntax`, else returns `e`.
+fn caught(p: &mut Parser, pt: Point, e: PErr, mode: Mode) PErr!void {
+    if not is_syntax(e) { return Err(e) }
+    p.ast.abandon(pt.list)
+    p.depth = pt.depth
+    recover(p, pt.pos, pt.mark, mode)
+}
+
+// ---------------------------------------------------------------------------
+// Module and items
+
+fn doc_of(p: &mut Parser, t: &Token) PErr!?Text {
+    if not t.has_doc { return Ok(None) }
+    let d = t.doc
+    let s = p.ds.get_text(d)
+    Ok(Some(ab(Text, p.ast.add_text(s))?))
+}
+
+// port: parser.bytes_to_str
+// TODO(8e): `errors="replace"` for invalid UTF-8; the bytes as they are.
+/// A string token's value as text of the arena.
+fn str_value(p: &mut Parser, t: &Token) PErr!Text {
+    let s = p.ds.get_text(tok_bytes(t))
+    ab(Text, p.ast.add_text(s))
+}
+
+fn head(is_pub: bool, attrs: Range, doc: ?Text) ast.ItemHead {
+    ast.ItemHead { is_pub: is_pub, attrs: attrs, doc: doc, pub_package: false }
+}
+
+/// Sets `pub_package` of item `id`'s head.
+fn set_pub_package(p: &mut Parser, id: NodeId, v: bool) PErr!void {
+    let k = match kind_of(p, id) {
+        Kind.FnDecl(x) => {
+            var y = x
+            y.head.pub_package = v
+            Kind.FnDecl(y)
+        },
+        Kind.ConstDecl(x) => {
+            var y = x
+            y.head.pub_package = v
+            Kind.ConstDecl(y)
+        },
+        Kind.ImportDecl(x) => {
+            var y = x
+            y.head.pub_package = v
+            Kind.ImportDecl(y)
+        },
+        Kind.ExternBlock(x) => {
+            var y = x
+            y.head.pub_package = v
+            Kind.ExternBlock(y)
+        },
+        _ => return Err(PErr.Internal),
+    }
+    set_kind(p, id, k)
+}
+
+/// What `parse_module` makes besides the items.
+const ModuleHead = struct {
+    package_: ?Range,
+    package_span: ?Span,
+    package_seg_spans: Range,
+}
+
+// port: parser.Parser.parse_module
+pub fn parse_module(p: &mut Parser) PErr!NodeId {
+    var mh = ModuleHead { package_: None, package_span: None, package_seg_spans: ast.NONE }
+    if at(p, "package") {
+        let pt = point(p)
+        match parse_package_decl(p) {
+            Ok(x) => { mh = x },
+            Err(e) => caught(p, pt, e, Mode.Item)?,
+        }
+    }
+    let items_mark = begin(p)
+    let groups_mark = p.scratch_ranges.len()
+    while not at_eof(p) {
+        let pt = point(p)
+        let before = p.raw_groups.len()
+        match parse_item(p) {
+            Ok(it) => {
+                match it {
+                    Some(item) => {
+                        push(p, item)?
+                        // The item's raw groups, as a list of `ids`.
+                        let gmark = begin(p)
+                        var k = before
+                        while k < p.raw_groups.len() {
+                            let g = *(p.raw_groups.get(k) ?? break)
+                            push(p, g)?
+                            k = k + 1
+                        }
+                        let groups = finish(p, gmark)?
+                        match p.scratch_ranges.push(groups) {
+                            Ok(_) => {},
+                            Err(_) => return Err(PErr.Internal),
+                        }
+                    },
+                    None => {},
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Item)?,
+        }
+    }
+    let items = finish(p, items_mark)?
+    let item_groups_all = p.scratch_ranges.as_slice()
+    let item_groups_tail = item_groups_all.slice(groups_mark, item_groups_all.len)
+        ?? item_groups_all[0..0]
+    let item_groups = ab(Range, p.ast.add_ranges(item_groups_tail))?
+    p.scratch_ranges.truncate(groups_mark)
+    let amark = begin(p)
+    var k: usize = 0
+    while k < p.module_attrs.len() {
+        let a = *(p.module_attrs.get(k) ?? break)
+        push(p, a)?
+        k = k + 1
+    }
+    let attrs = finish(p, amark)?
+    let n = p.ds.file_len(p.file)
+    let path = p.path
+    node_at(p, 0, n, Kind.Module(ast.Module {
+        path: path,
+        items: items,
+        attrs: attrs,
+        package_: mh.package_,
+        package_span: mh.package_span,
+        package_seg_spans: mh.package_seg_spans,
+        names_env: false,
+        item_groups: Some(item_groups),
+    }))
+}
+
+// port: parser.Parser.misplaced_package
+/// S008 for a `package` line that is not the plain first item (D-102); the
+/// line is skipped.
+fn misplaced_package(p: &mut Parser, message: []u8) PErr!void {
+    clear(p)
+    m(p, message)?
+    let sp = cur(p).span
+    report(p, "S008", sp)?
+    _ = parse_package_decl(p)?
+    Ok({})
+}
+
+// port: parser.Parser.parse_package_decl
+/// `package a.b` (spec 7.6): only as the first item of a file (D-102).
+fn parse_package_decl(p: &mut Parser) PErr!ModuleHead {
+    let start = expect(p, "package")?.span.start
+    let smark = p.scratch_syms.len()
+    let pmark = p.scratch_spans.len()
+    let t = expect_ident(p, "package name")?
+    let s = intern_tok(p, &t)?
+    match p.scratch_syms.push(s) {
+        Ok(_) => {},
+        Err(_) => return Err(PErr.Internal),
+    }
+    match p.scratch_spans.push(t.span) {
+        Ok(_) => {},
+        Err(_) => return Err(PErr.Internal),
+    }
+    while at(p, ".") and not cur(p).nl_before {
+        _ = advance(p)?
+        let t2 = expect_ident(p, "package name")?
+        let s2 = intern_tok(p, &t2)?
+        match p.scratch_syms.push(s2) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        match p.scratch_spans.push(t2.span) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+    }
+    let syms_all = p.scratch_syms.as_slice()
+    let syms_tail = syms_all.slice(smark, syms_all.len) ?? syms_all[0..0]
+    let syms = ab(Range, p.ast.add_syms(syms_tail))?
+    let spans_all = p.scratch_spans.as_slice()
+    let spans_tail = spans_all.slice(pmark, spans_all.len) ?? spans_all[0..0]
+    let spans = ab(Range, p.ast.add_spans(spans_tail))?
+    p.scratch_syms.truncate(smark)
+    p.scratch_spans.truncate(pmark)
+    Ok(ModuleHead {
+        package_: Some(syms),
+        package_span: Some(span_from(p, start)),
+        package_seg_spans: spans
+    })
+}
+
+// port: parser.Parser.parse_visibility
+/// `pub` -> (true, false); `pub(package)` -> (false, true); else both
+/// false (spec 7.6; D-104).
+fn parse_visibility(p: &mut Parser) PErr!(bool, bool) {
+    if not at(p, "pub") { return Ok((false, false)) }
+    _ = advance(p)?
+    if not at(p, "(") { return Ok((true, false)) }
+    _ = advance(p)?
+    if not at(p, "package") {
+        return Err(
+            fail_expected(
+                p,
+                "`package` in `pub(...)` (the only restricted visibility is `pub(package)`)",
+            ),
+        )
+    }
+    _ = advance(p)?
+    _ = expect_close(p, ")", "")?
+    Ok((false, true))
+}
+
+// port: parser.Parser.parse_attributes
+fn parse_attributes(p: &mut Parser) PErr!Range {
+    let mark = begin(p)
+    while is_kind(&cur(p), TokKind.Builtin) {
+        let a = parse_attribute(p)?
+        push(p, a)?
+    }
+    finish(p, mark)
+}
+
+// port: parser.Parser.parse_attribute
+fn parse_attribute(p: &mut Parser) PErr!NodeId {
+    let t = advance(p)?
+    var args = ast.NONE
+    var kwargs = ast.NONE
+    if at(p, "(") {
+        let (a, k) = parse_builtin_args(p)?
+        args = a
+        kwargs = k
+    }
+    let name = ab(Sym, p.ast.intern(p.ds.get_text(tok_bytes(&t))))?
+    node_from(p, t.span.start, Kind.Attribute(ast.Attribute {
+        name: name,
+        args: args,
+        kwargs: kwargs
+    }))
+}
+
+// port: parser.Parser.parse_builtin_args
+/// `( [arg {, arg} [,]] )` where `arg` is `expr` or `name = expr`: the
+/// positional arguments and the `KwArg` nodes.
+fn parse_builtin_args(p: &mut Parser) PErr!(Range, Range) {
+    _ = expect(p, "(")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    var kws = List(NodeId).init(p.ds.alloc())
+    errdefer kws.deinit()
+    let mark = begin(p)
+    match builtin_args_loop(p, &mut kws) {
+        Ok(_) => {},
+        Err(e) => {
+            kws.deinit()
+            return Err(e)
+        },
+    }
+    let args = match finish(p, mark) {
+        Ok(r) => r,
+        Err(e) => {
+            kws.deinit()
+            return Err(e)
+        },
+    }
+    let kmark = begin(p)
+    for k in kws.iter() {
+        match push(p, *k) {
+            Ok(_) => {},
+            Err(e) => {
+                kws.deinit()
+                return Err(e)
+            },
+        }
+    }
+    kws.deinit()
+    let kwargs = finish(p, kmark)?
+    p.nl_sensitive = saved
+    Ok((args, kwargs))
+}
+
+fn builtin_args_loop(p: &mut Parser, kws: &mut List(NodeId)) PErr!void {
+    while not at(p, ")") {
+        let t = cur(p)
+        let n = peek(p, 1)
+        if is_ident(&t) and tok_is(p, &n, "=") {
+            _ = advance(p)?
+            _ = advance(p)?
+            let name = intern_tok(p, &t)?
+            let v = parse_expr(p, 0, false)?
+            let kw = node(p, t.span, Kind.KwArg(ast.KwArg { name: name, value: v }))?
+            push_node(kws, kw)?
+        } else {
+            if kws.len() > 0 {
+                clear(p)
+                m(p, "positional argument after keyword argument")?
+                return Err(fail(p, "S001", None))
+            }
+            let v = parse_expr(p, 0, false)?
+            push(p, v)?
+        }
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, ")", "`,` or `)`")?
+    Ok({})
+}
+
+// port: parser.Parser.parse_item
+@recursive(max_depth = 272)
+fn parse_item(p: &mut Parser) PErr!?NodeId {
+    let first = cur(p)
+    let start = first.span.start
+    let doc = doc_of(p, &first)?
+    let attrs = parse_attributes(p)?
+    if at_eof(p) {
+        // Module-level directives with no item after them (D-041).
+        for a in p.ast.list(attrs) {
+            match p.module_attrs.push(a) {
+                Ok(_) => {},
+                Err(_) => return Err(PErr.Internal),
+            }
+        }
+        return Ok(None)
+    }
+    if at(p, "package") and attrs.len == 0 {
+        misplaced_package(p, "the `package` declaration must be the first item of the file")?
+        return Ok(None)
+    }
+    let pub_tok = cur(p)
+    let (is_pub, pub_package) = parse_visibility(p)?
+    let t = cur(p)
+    if at(p, "package") {
+        misplaced_package(p, "a `package` declaration takes no attributes or visibility")?
+        return Ok(None)
+    }
+    match parse_visible_item(p, start, is_pub, attrs, doc)? {
+        Some(item) => {
+            set_pub_package(p, item, pub_package)?
+            return Ok(Some(item))
+        },
+        None => {},
+    }
+    let n1 = peek(p, 1)
+    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+        return Ok(Some(parse_test_decl(p, start, &pub_tok, is_pub, pub_package, attrs, doc)?))
+    }
+    if at(p, "comptime") and tok_is(p, &n1, "{") {
+        _ = advance(p)?
+        let body = parse_block(p, false, true, None)?
+        let h = head(is_pub, attrs, doc)
+        return Ok(
+            Some(node_from(p, start, Kind.ComptimeItem(ast.ComptimeItem { head: h, body: body }))?),
+        )
+    }
+    if is_ident(&t) {
+        let expr = parse_expr(p, 0, false)?
+        let ok = match kind_of(p, expr) {
+            Kind.Call(_) => true,
+            Kind.StructLit(s) => s.raw.is_some(),
+            _ => false,
+        }
+        if not ok {
+            clear(p)
+            m(p, "expected an item; only macro calls may appear as expressions at module level")?
+            let sp = span_of(p, expr)
+            return Err(fail(p, "S008", Some(sp)))
+        }
+        if is_pub or pub_package {
+            // The items a macro generates carry their own visibility (D-183).
+            clear(p)
+            m(p, "`pub` cannot be applied to a module-level macro call")?
+            lab(p, "the generated items carry their own visibility")?
+            report(p, "S008", pub_tok.span)?
+        }
+        let h = head(is_pub, attrs, doc)
+        let mi = ast.MacroItem { head: h, expr: expr, expanded: ast.NONE }
+        return Ok(Some(node_from(p, start, Kind.MacroItem(mi))?))
+    }
+    if is_kind(&t, TokKind.Kw) and one_of(text(p, &t), &STATEMENT_KEYWORDS) {
+        clear(p)
+        m(p, "`")?
+        mt(p, 0, &t)?
+        m(p, "` is not allowed at module level; expected an item")?
+        return Err(fail(p, "S008", None))
+    }
+    Err(fail_expected(p, "an item (`fn`, `const`, `import`, `extern`, `test`, `comptime`)"))
+}
+
+// port: parser.Parser.parse_test_decl
+/// `test "name" { ... }` (phase 5a, spec 7.5; D-037, D-210): no visibility,
+/// no attributes, a single-line non-empty name without control characters;
+/// each violation is S008 and the test is still parsed.
+fn parse_test_decl(
+    p: &mut Parser,
+    start: u32,
+    pub_tok: &Token,
+    is_pub: bool,
+    pub_package: bool,
+    attrs: Range,
+    doc: ?Text,
+) PErr!NodeId {
+    if is_pub or pub_package {
+        clear(p)
+        m(p, "a `test` block cannot be `")?
+        m(p, if pub_package { "pub(package)" } else { "pub" })?
+        m(p, "`")?
+        lab(p, "tests are never visible outside their module")?
+        let sp = span_from(p, pub_tok.span.start)
+        report(p, "S008", sp)?
+    }
+    var ai: u32 = 0
+    while ai < attrs.len {
+        let a = *(p.ast.list(attrs).get(ai as usize) ?? break)
+        ai = ai +% 1
+        let (sp, name) = match p.ast.get(a) {
+            Some(nd) => match nd.kind {
+                Kind.Attribute(at) => (nd.span, at.name),
+                _ => continue,
+            },
+            None => continue,
+        }
+        clear(p)
+        m(p, "a `test` block takes no attributes (`@")?
+        add_bytes(&mut p.mb, p.ast.names.get(name))?
+        m(p, "`)")?
+        lab(p, "not allowed on a test")?
+        report(p, "S008", sp)?
+    }
+    _ = advance(p)?  // `test`
+    let name_tok = advance(p)?
+    let data_len = p.ds.get_text(tok_bytes(&name_tok)).len
+    if name_tok.is_raw {
+        clear(p)
+        m(p, "a test name must be a single-line string literal, not a `\\\\` raw string")?
+        lab(p, "raw string")?
+        report(p, "S008", name_tok.span)?
+    } else if data_len == 0 and name_tok.span.end -% name_tok.span.start <= 2 {
+        // Only a literal written `""`.
+        clear(p)
+        m(p, "a test name must not be empty")?
+        lab(p, "empty name")?
+        report(p, "S008", name_tok.span)?
+    } else {
+        var bad = false
+        for b in p.ds.get_text(tok_bytes(&name_tok)) {
+            if b < 32 or b == 127 { bad = true }
+        }
+        if bad {
+            clear(p)
+            m(p, "a test name must not contain control characters (`\\n`, `\\t`, ...)")?
+            lab(p, "control character in the name")?
+            report(p, "S008", name_tok.span)?
+        }
+    }
+    let name = str_value(p, &name_tok)?
+    var params = ast.NONE
+    if at(p, "(") {
+        // `test "x" (env: Env, alloc: Allocator) { ... }` (phase 5f, D-262).
+        let (ps, _) = parse_params(p, false)?
+        params = ps
+    }
+    let body = parse_block(p, false, false, None)?
+    let h = head(false, ast.NONE, doc)
+    node_from(p, start, Kind.TestDecl(ast.TestDecl {
+        head: h,
+        name: name,
+        body: body,
+        name_span: Some(name_tok.span),
+        params: params,
+    }))
+}
+
+// port: parser.Parser.parse_visible_item
+/// The items that take a visibility: fn, const, import, extern block (None
+/// if the current token starts none of them).
+fn parse_visible_item(
+    p: &mut Parser,
+    start: u32,
+    is_pub: bool,
+    attrs: Range,
+    doc: ?Text,
+) PErr!?NodeId {
+    let n1 = peek(p, 1)
+    if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
+        return Ok(Some(parse_fn_decl(p, start, is_pub, attrs, doc, false, None)?))
+    }
+    if at(p, "const") { return Ok(Some(parse_const_decl(p, start, is_pub, attrs, doc)?)) }
+    if at(p, "import") { return Ok(Some(parse_import(p, start, is_pub, attrs, doc)?)) }
+    if at(p, "extern") {
+        let n2 = peek(p, 2)
+        if is_kind(&n1, TokKind.Str) and tok_is(p, &n2, "fn") {
+            return Ok(Some(parse_c_fn(p, start, is_pub, attrs, doc)?))
+        }
+        return Ok(Some(parse_extern_block(p, start, is_pub, attrs, doc)?))
+    }
+    Ok(None)
+}
+
+// port: parser.Parser.parse_c_fn
+/// `extern "c" fn name(params) R { body }` (phase 6a, D-333): `abi` set,
+/// `is_extern` not.
+fn parse_c_fn(p: &mut Parser, start: u32, is_pub: bool, attrs: Range, doc: ?Text) PErr!NodeId {
+    _ = expect(p, "extern")?
+    let abi_tok = advance(p)?
+    let abi = str_value(p, &abi_tok)?
+    let f = parse_fn_decl(p, start, is_pub, attrs, doc, false, None)?
+    match kind_of(p, f) {
+        Kind.FnDecl(x) => {
+            var y = x
+            y.abi = Some(abi)
+            set_kind(p, f, Kind.FnDecl(y))?
+        },
+        _ => return Err(PErr.Internal),
+    }
+    Ok(f)
+}
+
+// port: parser.has_attr
+fn has_attr(p: &Parser, attrs: Range, name: []u8) bool {
+    for a in p.ast.list(attrs) {
+        match kind_of(p, a) {
+            Kind.Attribute(at) => {
+                if mem.eql(u8, p.ast.names.get(at.name), name) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+// port: parser.Parser.parse_fn_decl
+fn parse_fn_decl(
+    p: &mut Parser,
+    start: u32,
+    is_pub: bool,
+    attrs: Range,
+    doc: ?Text,
+    in_extern: bool,
+    abi: ?Text,
+) PErr!NodeId {
+    var is_unsafe = false
+    var unsafe_span: ?Span = None
+    if at(p, "unsafe") {
+        unsafe_span = Some(advance(p)?.span)
+        is_unsafe = true
+    }
+    _ = expect(p, "fn")?
+    let name_tok = expect_ident(p, "function name")?
+    let (params, variadic) = parse_params(p, in_extern)?
+    var ret: ?ExprId = None
+    var body: ?ExprId = None
+    if in_extern {
+        if extern_ret_follows(p) { ret = Some(parse_type(p)?) }
+    } else {
+        if not at(p, "{") { ret = Some(parse_type(p)?) }
+        if not at(p, "{") and has_attr(p, attrs, "intrinsic") {
+            body = None  // `@intrinsic("...")`: the compiler implements it (std only, D-173)
+        } else if not at(p, "{") {
+            // Only an interface's method signatures (spec 3.5) and extern
+            // fns are declared without a body (phase 4g, D-191).
+            clear(p)
+            m(p, "`")?
+            mt(p, 0, &name_tok)?
+            m(p, "` has no body: expected `{`, found ")?
+            let c = cur(p)
+            describe(p, &c)?
+            lab(p, "no body")?
+            hlp(
+                p,
+                "every function needs a body; a signature without one is only allowed for an `interface` method or inside `extern \"c\" { ... }` (spec 3.5, 7.2)",
+            )?
+            return Err(fail(p, "S001", Some(name_tok.span)))
+        } else {
+            body = Some(parse_block(p, false, false, None)?)
+        }
+    }
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.FnDecl(ast.FnDecl {
+        head: head(is_pub, attrs, doc),
+        name: name,
+        name_span: name_tok.span,
+        params: params,
+        ret: ret,
+        body: body,
+        is_unsafe: is_unsafe,
+        is_extern: in_extern,
+        is_variadic: variadic,
+        abi: abi,
+        unsafe_span: unsafe_span,
+        macro_origin: 0,
+        macro_keyword: None,
+        hygiene: 0,
+    }))
+}
+
+// port: parser.Parser.extern_ret_follows
+/// An extern fn has a return type iff a type starts on the same line.
+fn extern_ret_follows(p: &Parser) bool {
+    let t = cur(p)
+    if not can_start_expr(p, &t) { return false }
+    if t.nl_before { return false }
+    let n = peek(p, 1)
+    if tok_is(p, &t, "fn") and is_ident(&n) { return false }
+    true
+}
+
+// port: parser.Parser.parse_params
+fn parse_params(p: &mut Parser, allow_variadic: bool) PErr!(Range, bool) {
+    _ = expect(p, "(")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let mark = begin(p)
+    var variadic = false
+    while not at(p, ")") {
+        if at(p, "...") {
+            let t = advance(p)?
+            if not allow_variadic {
+                clear(p)
+                m(p, "variadic `...` parameters are only allowed in extern functions")?
+                report(p, "S001", t.span)?
+            }
+            variadic = true
+            _ = accept(p, ",")?
+            if not at(p, ")") { return Err(fail_expected(p, "`)` after `...`")) }
+            break
+        }
+        let prm = parse_param(p)?
+        push(p, prm)?
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, ")", "`,` or `)`")?
+    let params = finish(p, mark)?
+    p.nl_sensitive = saved
+    Ok((params, variadic))
+}
+
+// port: parser.Parser.parse_param
+fn parse_param(p: &mut Parser) PErr!NodeId {
+    let start = start_offset(p)
+    let is_comptime = accept(p, "comptime")?
+    let name_tok = expect_ident(p, "parameter name")?
+    _ = expect(p, ":")?
+    var rest = false
+    if at(p, "..") {
+        // `comptime args: ..Ast(.Expr)`: a macro's variadic parameter (D-292).
+        _ = advance(p)?
+        rest = true
+    }
+    let ty = parse_type(p)?
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.Param(ast.Param {
+        name: name,
+        name_span: name_tok.span,
+        ty: ty,
+        is_comptime: is_comptime,
+        hygiene: 0,
+        rest: rest,
+    }))
+}
+
+// port: parser.Parser.parse_type
+/// A type expression: any expression, without struct literals.
+@recursive(max_depth = 272)
+fn parse_type(p: &mut Parser) PErr!ExprId { parse_expr(p, 0, true) }
+
+const MOVED_ATTRS: [5][]u8 = ["satisfies", "repr", "not_send", "send", "sync"]
+
+fn attr_name_in(p: &Parser, a: NodeId, names: [][]u8) bool {
+    match kind_of(p, a) {
+        Kind.Attribute(at) => one_of(p.ast.names.get(at.name), names),
+        _ => false,
+    }
+}
+
+// port: parser.Parser.parse_const_decl
+fn parse_const_decl(
+    p: &mut Parser,
+    start: u32,
+    is_pub: bool,
+    attrs: Range,
+    doc: ?Text,
+) PErr!NodeId {
+    _ = expect(p, "const")?
+    let name_tok = expect_ident(p, "constant name")?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    _ = expect(p, "=")?
+    let value = parse_expr(p, 0, false)?
+    var own_attrs = attrs
+    let type_attrs = match kind_of(p, value) {
+        Kind.StructType(s) => Some(s.attrs),
+        Kind.EnumType(s) => Some(s.attrs),
+        Kind.UnionType(s) => Some(s.attrs),
+        _ => None,
+    }
+    match type_attrs {
+        Some(old) => {
+            // `@satisfies(I) const S = struct { .. }`: the attribute belongs
+            // to the type expression (D-294), so do `@repr(..)` and
+            // `@not_send` (D-041; D-330).
+            var moved = 0
+            for a in p.ast.list(attrs) {
+                if attr_name_in(p, a, &MOVED_ATTRS) { moved = moved +% 1 }
+            }
+            if moved > 0 {
+                let kmark = begin(p)
+                var k: u32 = 0
+                while k < attrs.len {
+                    let a = *(p.ast.list(attrs).get(k as usize) ?? break)
+                    if not attr_name_in(p, a, &MOVED_ATTRS) { push(p, a)? }
+                    k = k +% 1
+                }
+                own_attrs = finish(p, kmark)?
+                let mmark = begin(p)
+                k = 0
+                while k < attrs.len {
+                    let a = *(p.ast.list(attrs).get(k as usize) ?? break)
+                    if attr_name_in(p, a, &MOVED_ATTRS) { push(p, a)? }
+                    k = k +% 1
+                }
+                k = 0
+                while k < old.len {
+                    let a = *(p.ast.list(old).get(k as usize) ?? break)
+                    push(p, a)?
+                    k = k +% 1
+                }
+                let new_attrs = finish(p, mmark)?
+                let nk = match kind_of(p, value) {
+                    Kind.StructType(s) => {
+                        var s2 = s
+                        s2.attrs = new_attrs
+                        Kind.StructType(s2)
+                    },
+                    Kind.EnumType(s) => {
+                        var s2 = s
+                        s2.attrs = new_attrs
+                        Kind.EnumType(s2)
+                    },
+                    Kind.UnionType(s) => {
+                        var s2 = s
+                        s2.attrs = new_attrs
+                        Kind.UnionType(s2)
+                    },
+                    _ => return Err(PErr.Internal),
+                }
+                set_kind(p, value, nk)?
+            }
+        },
+        None => {},
+    }
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.ConstDecl(ast.ConstDecl {
+        head: head(is_pub, own_attrs, doc),
+        name: name,
+        name_span: name_tok.span,
+        ty: ty,
+        value: Some(value),
+        hygiene: 0,
+    }))
+}
+
+fn push_sym(p: &mut Parser, s: Sym) PErr!void {
+    match p.scratch_syms.push(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+fn push_span(p: &mut Parser, s: Span) PErr!void {
+    match p.scratch_spans.push(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(PErr.Internal),
+    }
+}
+
+// port: parser.Parser.parse_import
+fn parse_import(p: &mut Parser, start: u32, is_pub: bool, attrs: Range, doc: ?Text) PErr!NodeId {
+    _ = expect(p, "import")?
+    let smark = p.scratch_syms.len()
+    let pmark = p.scratch_spans.len()
+    var relative = false
+    let n1 = peek(p, 1)
+    if at(p, ".") and tok_is(p, &n1, "/") {
+        _ = advance(p)?
+        _ = advance(p)?
+        relative = true
+    } else if at(p, "..") and tok_is(p, &n1, "/") {
+        relative = true
+    }
+    if relative {
+        while at(p, "..") and tok_is(p, &peek(p, 1), "/") {
+            _ = advance(p)?
+            _ = advance(p)?
+            let dd = intern(p, "..")?
+            push_sym(p, dd)?
+        }
+        let t = expect_ident(p, "module name")?
+        let s = intern_tok(p, &t)?
+        push_sym(p, s)?
+        while accept(p, "/")? {
+            let t2 = expect_ident(p, "module name")?
+            let s2 = intern_tok(p, &t2)?
+            push_sym(p, s2)?
+        }
+    }
+    var star = false
+    if not relative {
+        let t = expect_ident(p, "module path")?
+        let s = intern_tok(p, &t)?
+        push_sym(p, s)?
+        push_span(p, t.span)?
+        while accept(p, ".")? {
+            if at(p, "*") {
+                _ = advance(p)?
+                star = true
+                break
+            }
+            let t2 = expect_ident(p, "module name, item name or `*`")?
+            let s2 = intern_tok(p, &t2)?
+            push_sym(p, s2)?
+            push_span(p, t2.span)?
+        }
+    }
+    var alias: ?Sym = None
+    var alias_span: ?Span = None
+    if at(p, "as") {
+        let as_tok = advance(p)?
+        if star {
+            clear(p)
+            m(p, "an on-demand import (`.*`) cannot have an alias")?
+            return Err(fail(p, "S001", Some(as_tok.span)))
+        }
+        let a = expect_ident(p, "import alias")?
+        alias = Some(intern_tok(p, &a)?)
+        alias_span = Some(a.span)
+    }
+    let path_all = p.scratch_syms.as_slice()
+    let path_tail = path_all.slice(smark, path_all.len) ?? path_all[0..0]
+    let path = ab(Range, p.ast.add_syms(path_tail))?
+    let segs_all = p.scratch_spans.as_slice()
+    let segs_tail = segs_all.slice(pmark, segs_all.len) ?? segs_all[0..0]
+    let segs = ab(Range, p.ast.add_spans(segs_tail))?
+    p.scratch_syms.truncate(smark)
+    p.scratch_spans.truncate(pmark)
+    node_from(p, start, Kind.ImportDecl(ast.ImportDecl {
+        head: head(is_pub, attrs, doc),
+        path: path,
+        relative: relative,
+        alias: alias,
+        star: star,
+        seg_spans: segs,
+        alias_span: alias_span,
+    }))
+}
+
+// port: parser.Parser.parse_extern_block
+fn parse_extern_block(
+    p: &mut Parser,
+    start: u32,
+    is_pub: bool,
+    attrs: Range,
+    doc: ?Text,
+) PErr!NodeId {
+    _ = expect(p, "extern")?
+    let abi_tok = cur(p)
+    if not is_kind(&abi_tok, TokKind.Str) {
+        return Err(fail_expected(p, "an ABI string such as `\"c\"`"))
+    }
+    _ = advance(p)?
+    let abi = str_value(p, &abi_tok)?
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") and not at_eof(p) {
+        let pt = point(p)
+        match extern_fn(p, abi) {
+            Ok(f) => push(p, f)?,
+            Err(e) => caught(p, pt, e, Mode.Stmt)?,
+        }
+    }
+    _ = expect_close(p, "}", "")?
+    let fns = finish(p, mark)?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.ExternBlock(ast.ExternBlock {
+        head: head(is_pub, attrs, doc),
+        abi: abi,
+        fns: fns
+    }))
+}
+
+fn extern_fn(p: &mut Parser, abi: Text) PErr!NodeId {
+    let first = cur(p)
+    let fstart = first.span.start
+    let fdoc = doc_of(p, &first)?
+    let fattrs = parse_attributes(p)?
+    let (fpub, fpkg) = parse_visibility(p)?
+    if not at(p, "fn") { return Err(fail_expected(p, "`fn` declaration in extern block")) }
+    let f = parse_fn_decl(p, fstart, fpub, fattrs, fdoc, true, Some(abi))?
+    set_pub_package(p, f, fpkg)?
+    Ok(f)
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and statements
+
+// port: parser.Parser.parse_block
+@recursive(max_depth = 272)
+fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) PErr!ExprId {
+    enter(p)?
+    let depth = p.depth
+    let open_tok = expect(p, "{")?
+    let st = start ?? open_tok.span.start
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let saved_head = p.head_kw
+    p.head_kw = Head.None
+    let mark = begin(p)
+    var count: u32 = 0
+    while not at(p, "}") and not at_eof(p) {
+        let pt = point(p)
+        match parse_stmt(p) {
+            Ok(s) => {
+                match s {
+                    Some(stmt) => {
+                        push(p, stmt)?
+                        count = count +% 1
+                    },
+                    None => {},
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Stmt)?,
+        }
+    }
+    let close = expect_close(p, "}", "")?
+    p.nl_sensitive = saved
+    p.head_kw = saved_head
+    var tail: ?ExprId = None
+    if count > 0 {
+        let ids = p.ast.list_scratch(mark)
+        let last = *(ids.get((count - 1) as usize) ?? return Err(PErr.Internal))
+        match kind_of(p, last) {
+            Kind.ExprStmt(es) => {
+                p.ast.abandon(mark +% count -% 1)
+                tail = Some(es.expr)
+            },
+            _ => {},
+        }
+    }
+    let stmts = finish(p, mark)?
+    p.depth = depth -% 1
+    node_from(p, st, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: tail,
+        end_span: close.span,
+        is_unsafe: is_unsafe,
+        is_comptime: is_comptime,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+// port: parser.Parser.parse_stmt
+fn parse_stmt(p: &mut Parser) PErr!?NodeId {
+    let t = cur(p)
+    let start = t.span.start
+    if at(p, ";") {
+        _ = advance(p)?
+        clear(p)
+        m(p, "unexpected `;` (Charmi does not use semicolons)")?
+        report(p, "S001", t.span)?
+        return Ok(None)
+    }
+    if at(p, "let") { return Ok(Some(parse_let(p)?)) }
+    if at(p, "var") { return Ok(Some(parse_var(p)?)) }
+    if at(p, "const") {
+        let doc = doc_of(p, &t)?
+        let decl = parse_const_decl(p, start, false, ast.NONE, doc)?
+        let sp = span_of(p, decl)
+        return Ok(Some(node(p, sp, Kind.ConstStmt(ast.ConstStmt { decl: decl }))?))
+    }
+    if at(p, "defer") {
+        _ = advance(p)?
+        if not at(p, "{") { return Err(fail_expected(p, "`{` after `defer`")) }
+        let body = parse_block(p, false, false, None)?
+        return Ok(Some(node_from(p, start, Kind.Defer(ast.Defer { body: body }))?))
+    }
+    if at(p, "errdefer") {
+        // `errdefer <call>` (phase 5.1, D-290): sema checks it is a call.
+        _ = advance(p)?
+        let call = parse_expr(p, 0, false)?
+        return Ok(Some(node_from(p, start, Kind.ErrDefer(ast.ErrDefer { call: call }))?))
+    }
+    let n1 = peek(p, 1)
+    let n2 = peek(p, 2)
+    let n3 = peek(p, 3)
+    let c_fn_type = at(p, "extern") and
+        is_kind(&n1, TokKind.Str) and
+        tok_is(p, &n2, "fn") and
+        tok_is(p, &n3, "(")
+    if at(p, "pub") or at(p, "import") or (at(p, "extern") and not c_fn_type) or at(p, "package") {
+        clear(p)
+        m(p, "`")?
+        mt(p, 0, &t)?
+        m(p, "` is only allowed at module level")?
+        return Err(fail(p, "S008", None))
+    }
+    if at(p, "fn") and is_ident(&n1) {
+        clear(p)
+        m(p, "nested function declarations are not supported; use a closure or a module-level fn")?
+        return Err(fail(p, "S008", None))
+    }
+    if at(p, "unsafe") and tok_is(p, &n1, "fn") {
+        clear(p)
+        m(p, "nested function declarations are not supported")?
+        return Err(fail(p, "S008", None))
+    }
+    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+        clear(p)
+        m(p, "`test` blocks are only allowed at module level")?
+        return Err(fail(p, "S008", None))
+    }
+    let expr = parse_expr(p, 0, false)?
+    let op = cur(p)
+    if is_kind(&op, TokKind.Punct) and one_of(text(p, &op), &ASSIGN_TEXTS) {
+        _ = advance(p)?
+        let value = parse_expr(p, 0, false)?
+        let o = ast.assign_op(text(p, &op)) ?? return Err(PErr.Internal)
+        return Ok(Some(node_from(p, start, Kind.Assign(ast.Assign {
+                    target: expr,
+                    op: o,
+                    value: value,
+                    op_span: Some(op.span),
+                }))?))
+    }
+    let sp = span_of(p, expr)
+    Ok(Some(node(p, sp, Kind.ExprStmt(ast.ExprStmt { expr: expr }))?))
+}
+
+// port: parser.Parser.parse_let
+fn parse_let(p: &mut Parser) PErr!NodeId {
+    let start = advance(p)?.span.start
+    let pattern = parse_pattern(p)?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    _ = expect(p, "=")?
+    let value = parse_expr(p, 0, false)?
+    node_from(p, start, Kind.Let(ast.Let { pattern: pattern, ty: ty, value: value }))
+}
+
+// port: parser.Parser.parse_var
+fn parse_var(p: &mut Parser) PErr!NodeId {
+    let start = advance(p)?.span.start
+    let name_tok = expect_ident(p, "variable name")?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    _ = expect(p, "=")?
+    let value = parse_expr(p, 0, false)?
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.Var(ast.Var {
+        name: name,
+        name_span: name_tok.span,
+        ty: ty,
+        value: value,
+        hygiene: 0,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+/// S009 if one more level would pass the limit, at the current token (a
+/// fold, postfix operator or bracket prefix about to start one, D-642).
+fn level_check(p: &mut Parser) PErr!void {
+    if p.depth >= p.max_nesting {
+        enter(p)?
+        p.depth = p.depth -% 1
+    }
+    Ok({})
+}
+
+fn binary_kind(p: &Parser, op: Op, lhs: ExprId, rhs: ExprId, op_span: Span) Kind {
+    _ = p
+    Kind.Binary(ast.Binary { op: op, lhs: lhs, rhs: rhs, op_span: Some(op_span), hygiene: 0 })
+}
+
+// port: parser.Parser.parse_expr
+/// Pratt loop.  `no_struct` forbids `T { ... }` struct literals outside
+/// parentheses (if/while/match/for heads, return types).
+@recursive(max_depth = 272)
+fn parse_expr(p: &mut Parser, min_bp: u8, no_struct: bool) PErr!ExprId {
+    enter(p)?
+    let depth = p.depth
+    var lhs = parse_unary(p, no_struct)?
+    var nonassoc_level: u8 = 255
+    // One error per chain: `a < b < c < d` is one mistake (D-042).
+    var chain_reported = false
+    loop {
+        let t = cur(p)
+        if tok_is(p, &t, "as") {
+            if CAST_BP < min_bp { break }
+            level_check(p)?
+            _ = advance(p)?
+            let ty = parse_unary(p, no_struct)?
+            let sp = span_from(p, span_of(p, lhs).start)
+            lhs = node(p, sp, Kind.Cast(ast.Cast { expr: lhs, ty: ty }))?
+            p.depth = p.depth +% 1
+            nonassoc_level = 255
+            continue
+        }
+        var found: ?Op = None
+        if is_kind(&t, TokKind.Punct) or is_kind(&t, TokKind.Kw) {
+            found = ast.binary_op(text(p, &t))
+        }
+        let is_kw_op = match found {
+            Some(o) => mem.eql(u8, ast.op_text(o), "and") or mem.eql(u8, ast.op_text(o), "or"),
+            None => false,
+        }
+        if is_kind(&t, TokKind.Kw) and not is_kw_op { found = None }
+        if is_kind(&t, TokKind.Punct) and is_kw_op { found = None }
+        var op: []u8 = match found {
+            Some(o) => ast.op_text(o),
+            None => "",
+        }
+        if op.len == 0 { break }
+        if t.nl_before and p.nl_sensitive and newline_breaking(op) { break }
+        // C-style `&&` / `||` (two adjacent tokens, D-037): report once and
+        // continue as `and` / `or`.
+        var c_style = false
+        let n = peek(p, 1)
+        if (mem.eql(u8, op, "&") or mem.eql(u8, op, "|")) and
+            tok_is(p, &n, op) and
+            n.span.start == t.span.end {
+            c_style = true
+            op = if mem.eql(u8, op, "&") { "and" } else { "or" }
+        }
+        let bp = binary_bp(op)
+        if bp < min_bp { break }
+        level_check(p)?
+        _ = advance(p)?
+        if c_style {
+            let second = advance(p)?
+            clear(p)
+            m(p, "`")?
+            m(p, if mem.eql(u8, op, "and") { "&&" } else { "||" })?
+            m(p, "` is not a Charmi operator; use `")?
+            m(p, op)?
+            m(p, "`")?
+            lab(p, "write `")?
+            lab(p, op)?
+            lab(p, "`")?
+            report(p, "S001", Span {
+                file: t.span.file,
+                start: t.span.start,
+                end: second.span.end,
+                expansion: 0
+            })?
+        }
+        if bp == nonassoc_level and not chain_reported {
+            chain_reported = true
+            clear(p)
+            if bp == COMPARE_BP {
+                m(p, "comparison operators cannot be chained")?
+                lab(p, "second comparison here")?
+                report(p, "S007", t.span)?
+            } else {
+                m(p, "range operator `..` cannot be chained")?
+                report(p, "S001", t.span)?
+            }
+        }
+        var rhs_bp = bp +% 1
+        if mem.eql(u8, op, "??") {
+            // Right-associative: `a ?? b ?? c` is `a ?? (b ?? c)` (spec 2).
+            rhs_bp = bp
+            check_coalesce_rhs(p, &t)?
+        }
+        let o = ast.binary_op(op) ?? return Err(PErr.Internal)
+        let rhs = parse_expr(p, rhs_bp, no_struct)?
+        let sp = span_from(p, span_of(p, lhs).start)
+        let bk = binary_kind(p, o, lhs, rhs, t.span)
+        lhs = node(p, sp, bk)?
+        p.depth = p.depth +% 1
+        if bp == COMPARE_BP or bp == RANGE_BP {
+            nonassoc_level = bp
+        } else {
+            nonassoc_level = 255
+            chain_reported = false
+        }
+    }
+    p.depth = depth -% 1
+    Ok(lhs)
+}
+
+// port: parser.Parser.check_coalesce_rhs
+/// After a binary `??`: its right-hand side must follow (D-111).
+fn check_coalesce_rhs(p: &mut Parser, op_tok: &Token) PErr!void {
+    let t = cur(p)
+    if can_start_expr(p, &t) or is_eof(&t) { return Ok({}) }
+    clear(p)
+    m(p, "expected the right-hand side of `??`, found ")?
+    describe(p, &t)?
+    lab(p, "`opt ?? alt` needs an alternative")?
+    hlp(
+        p,
+        "`??` is one token, the option-default operator (spec 5.1); to apply `?` twice, write `(x?)?` (decisions D-111)",
+    )?
+    emit(p, "S001", op_tok.span, None)?
+    Err(PErr.Syntax)
+}
+
+/// A prefix operator's operand, one level deeper (D-642).
+fn prefix_operand(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let r = parse_unary(p, no_struct)
+    p.depth = p.depth -% 1
+    r
+}
+
+// port: parser.Parser.parse_unary
+@recursive(max_depth = 272)
+fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let t = cur(p)
+    let start = t.span.start
+    if tok_is(p, &t, "-") or tok_is(p, &t, "~") or tok_is(p, &t, "not") or tok_is(p, &t, "try") {
+        enter(p)?
+        _ = advance(p)?
+        let operand = prefix_operand(p, no_struct)?
+        let op = ast.unary_op(text(p, &t)) ?? return Err(PErr.Internal)
+        return node_from(p, start, Kind.Unary(ast.Unary { op: op, operand: operand }))
+    }
+    if tok_is(p, &t, "&") {
+        enter(p)?
+        _ = advance(p)?
+        var op = Op.Ref
+        if accept(p, "mut")? { op = Op.RefMut }
+        let operand = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.Unary(ast.Unary { op: op, operand: operand }))
+    }
+    if tok_is(p, &t, "*") {
+        enter(p)?
+        _ = advance(p)?
+        if accept(p, "mut")? {
+            let pointee = prefix_operand(p, no_struct)?
+            return node_from(p, start, Kind.PtrType(ast.PtrType { pointee: pointee, mut_: true }))
+        }
+        let operand = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.Unary(ast.Unary { op: Op.Deref, operand: operand }))
+    }
+    if tok_is(p, &t, "**") {
+        // `**p` / `**T` / `**mut T`: two pointer prefixes lexed as one token.
+        enter(p)?
+        enter(p)?
+        _ = advance(p)?
+        var inner = NodeId { i: 0 }
+        if accept(p, "mut")? {
+            let pointee = parse_unary(p, no_struct)?
+            inner = node_from(p, start +% 1, Kind.PtrType(ast.PtrType {
+                pointee: pointee,
+                mut_: true
+            }))?
+        } else {
+            let operand = parse_unary(p, no_struct)?
+            inner = node_from(p, start +% 1, Kind.Unary(ast.Unary {
+                op: Op.Deref,
+                operand: operand
+            }))?
+        }
+        p.depth = p.depth -% 2
+        return node_from(p, start, Kind.Unary(ast.Unary { op: Op.Deref, operand: inner }))
+    }
+    if tok_is(p, &t, "?") {
+        enter(p)?
+        _ = advance(p)?
+        let inner_ty = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.OptionalType(ast.OptionalType { inner: inner_ty }))
+    }
+    if tok_is(p, &t, "??") {
+        // `??T`: two option prefixes lexed as one token (D-111).
+        enter(p)?
+        enter(p)?
+        _ = advance(p)?
+        let inner_ty = parse_unary(p, no_struct)?
+        p.depth = p.depth -% 2
+        let inner_opt = node_from(p, start +% 1, Kind.OptionalType(ast.OptionalType {
+            inner: inner_ty
+        }))?
+        return node_from(p, start, Kind.OptionalType(ast.OptionalType { inner: inner_opt }))
+    }
+    if tok_is(p, &t, "!") {
+        enter(p)?
+        _ = advance(p)?
+        let ok = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.ErrorUnionType(ast.ErrorUnionType { error: None, ok: ok }))
+    }
+    let depth = p.depth
+    var e = NodeId { i: 0 }
+    if tok_is(p, &t, "[") {
+        let nd = parse_bracket_prefix(p, no_struct)?
+        let is_lit = match kind_of(p, nd) {
+            Kind.ArrayLit(_) => true,
+            _ => false,
+        }
+        if not is_lit { return Ok(nd) }
+        e = parse_postfix(p, nd, no_struct)?
+    } else {
+        let prim = parse_primary(p, no_struct)?
+        e = parse_postfix(p, prim, no_struct)?
+    }
+    if at(p, "!") {
+        level_check(p)?
+        _ = advance(p)?
+        p.depth = p.depth +% 1
+        let ok_ty = parse_unary(p, no_struct)?
+        let sp = span_from(p, span_of(p, e).start)
+        e = node(p, sp, Kind.ErrorUnionType(ast.ErrorUnionType { error: Some(e), ok: ok_ty }))?
+    }
+    p.depth = depth
+    Ok(e)
+}
+
+// port: parser.Parser.parse_bracket_prefix
+/// `[N]T`, `[]T`, `[]mut T` (types) or `[a, b]` (array literal).
+fn parse_bracket_prefix(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    level_check(p)?
+    let open_tok = advance(p)?
+    let start = open_tok.span.start
+    if at(p, "]") {
+        _ = advance(p)?
+        let nxt = cur(p)
+        let same_line = not (nxt.nl_before and p.nl_sensitive)
+        if tok_is(p, &nxt, "mut") and same_line {
+            _ = advance(p)?
+            p.depth = p.depth +% 1
+            let elem = prefix_operand(p, no_struct)?
+            return node_from(p, start, Kind.SliceType(ast.SliceType { elem: elem, mut_: true }))
+        }
+        if starts_type(p, &nxt) and same_line {
+            p.depth = p.depth +% 1
+            let elem = prefix_operand(p, no_struct)?
+            return node_from(p, start, Kind.SliceType(ast.SliceType { elem: elem, mut_: false }))
+        }
+        return node_from(p, start, Kind.ArrayLit(ast.ArrayLit { elems: ast.NONE }))
+    }
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let mark = begin(p)
+    let first = parse_expr(p, 0, false)?
+    push(p, first)?
+    var count: u32 = 1
+    var trailing_comma = false
+    while accept(p, ",")? {
+        if at(p, "]") {
+            trailing_comma = true
+            break
+        }
+        let el = parse_expr(p, 0, false)?
+        push(p, el)?
+        count = count +% 1
+    }
+    _ = expect_close(p, "]", "`,` or `]`")?
+    p.nl_sensitive = saved
+    if count == 1 and not trailing_comma {
+        let nxt = cur(p)
+        if starts_type(p, &nxt) and not (nxt.nl_before and p.nl_sensitive) {
+            p.ast.abandon(mark)
+            p.depth = p.depth +% 1
+            let elem = prefix_operand(p, no_struct)?
+            return node_from(p, start, Kind.ArrayType(ast.ArrayType { length: first, elem: elem }))
+        }
+    }
+    let elems = finish(p, mark)?
+    node_from(p, start, Kind.ArrayLit(ast.ArrayLit { elems: elems }))
+}
+
+// port: parser.is_struct_lit_type
+/// Expressions that may be followed by `{ ... }` as a struct literal (D-039).
+fn is_struct_lit_type(p: &Parser, e: ExprId) bool {
+    var x = e
+    loop {
+        match kind_of(p, x) {
+            Kind.Name(_) => return true,
+            Kind.Field(_) => return true,
+            Kind.Call(_) => return true,
+            Kind.BuiltinCall(_) => return true,
+            Kind.Paren(pa) => {
+                // `$P { x: 1 }` with an `Ast(.Type)` splice `P` (D-179).
+                if not pa.invisible { return false }
+                x = pa.inner
+            },
+            _ => return false,
+        }
+    }
+}
+
+// port: parser.is_block_like
+/// Expressions ending in a `}`: a match arm with such a body needs no comma.
+fn is_block_like(p: &Parser, e: ExprId) bool {
+    match kind_of(p, e) {
+        Kind.Block(_) => true,
+        Kind.If(_) => true,
+        Kind.Match(_) => true,
+        Kind.While(_) => true,
+        Kind.For(_) => true,
+        Kind.Loop(_) => true,
+        _ => false,
+    }
+}
+
+// port: parser.Parser.parse_postfix
+fn parse_postfix(p: &mut Parser, e0: ExprId, no_struct: bool) PErr!ExprId {
+    var e = e0
+    loop {
+        let t = cur(p)
+        let line_start = t.nl_before and p.nl_sensitive
+        let estart = span_of(p, e).start
+        if tok_is(p, &t, "(") and not line_start and not t.invisible {
+            // The invisible parenthesis of an `Ast(K)` splice is one operand,
+            // never call parentheses (D-174, D-179).
+            level_check(p)?
+            let args = parse_call_args(p)?
+            e = node_from(p, estart, call_kind(e, args, false, false))?
+            p.depth = p.depth +% 1
+        } else if tok_is(p, &t, "[") and not line_start {
+            level_check(p)?
+            e = parse_index(p, e)?
+            p.depth = p.depth +% 1
+        } else if tok_is(p, &t, ".") {
+            let n = peek(p, 1)
+            if is_ident(&n) or is_kind(&n, TokKind.Kw) {
+                level_check(p)?
+                _ = advance(p)?
+                _ = advance(p)?
+                let name = intern_tok(p, &n)?
+                e = node_from(p, estart, Kind.Field(ast.Field {
+                    base: e,
+                    name: name,
+                    name_span: n.span,
+                    line_start: line_start,
+                }))?
+                p.depth = p.depth +% 1
+            } else if is_kind(&n, TokKind.Int) {
+                level_check(p)?
+                _ = advance(p)?
+                _ = advance(p)?
+                if not all_digits(text(p, &n)) {
+                    clear(p)
+                    m(p, "tuple field index must be a plain decimal number")?
+                    report(p, "S001", n.span)?
+                }
+                let name = intern_tok(p, &n)?
+                e = node_from(p, estart, Kind.Field(ast.Field {
+                    base: e,
+                    name: name,
+                    name_span: n.span,
+                    line_start: false,
+                }))?
+                p.depth = p.depth +% 1
+            } else if tok_is(p, &n, "{") {
+                break
+            } else {
+                _ = advance(p)?
+                return Err(fail_expected(p, "field name after `.`"))
+            }
+        } else if tok_is(p, &t, "?") {
+            level_check(p)?
+            _ = advance(p)?
+            e = node_from(p, estart, Kind.Try(ast.Try { operand: e }))?
+            p.depth = p.depth +% 1
+        } else if at_group(p) and not no_struct and not line_start and is_call(p, e) {
+            // A trailing raw group, or a struct literal that may be a
+            // macro's argument (phase 4f, D-181).
+            level_check(p)?
+            e = parse_group_after(p, e)?
+            p.depth = p.depth +% 1
+        } else if tok_is(p, &t, "{") and
+            not no_struct and
+            not line_start and
+            is_struct_lit_type(p, e) and
+            struct_lit_ahead(p) {
+            level_check(p)?
+            let named = match kind_of(p, e) {
+                Kind.Name(_) => true,
+                Kind.Field(_) => true,
+                _ => false,
+            }
+            if named and not at_group(p) {
+                // `P { x: 1 }`, or the paren-less macro call `packet { .. }`
+                // in its shape (D-181, D-190).
+                e = parse_parenless(p, e)?
+            } else {
+                e = parse_struct_lit(p, e)?
+            }
+            p.depth = p.depth +% 1
+        } else if tok_is(p, &t, "{") and
+            no_struct and
+            head_text(p.head_kw).len > 0 and
+            not line_start and
+            is_struct_lit_type(p, e) and
+            struct_lit_in_head_ahead(p) {
+            // `if p == P { x: 1 } {`: a struct literal the head rule
+            // forbids; reported with the fix, then parsed as if
+            // parenthesized.
+            level_check(p)?
+            let es = span_of(p, e)
+            clear(p)
+            m(p, "struct literals are not allowed in `")?
+            let hk = p.head_kw
+            m(p, head_text(hk))?
+            m(p, "` heads unless parenthesized")?
+            lab(p, "struct literal")?
+            hlp(p, "wrap it in parentheses: `(")?
+            msrc(p, 2, es.start, es.end)?
+            hlp(p, " { ... })` (spec 2; decisions D-039)")?
+            let esp = mk_span(p, es.start, t.span.end)
+            emit(p, "S001", esp, None)?
+            e = parse_struct_lit(p, e)?
+            p.depth = p.depth +% 1
+        } else {
+            break
+        }
+    }
+    Ok(e)
+}
+
+fn is_call(p: &Parser, e: ExprId) bool {
+    match kind_of(p, e) {
+        Kind.Call(_) => true,
+        _ => false,
+    }
+}
+
+// port: parser.Parser.struct_lit_in_head_ahead
+/// At `{` in a head: `a:` or `a,` follows, which cannot start a block.
+fn struct_lit_in_head_ahead(p: &Parser) bool {
+    let a = peek(p, 1)
+    if not is_ident(&a) { return false }
+    let b = peek(p, 2)
+    tok_is(p, &b, ":") or tok_is(p, &b, ",")
+}
+
+// port: parser.Parser.struct_lit_ahead
+/// At `{`: does a struct-literal body follow (`}`, `a:`, `a,`, `a}`)?
+fn struct_lit_ahead(p: &Parser) bool {
+    let a = peek(p, 1)
+    if tok_is(p, &a, "}") { return true }
+    if is_ident(&a) {
+        let b = peek(p, 2)
+        return tok_is(p, &b, ":") or tok_is(p, &b, ",") or tok_is(p, &b, "}")
+    }
+    false
+}
+
+// port: parser.Parser.parse_call_args
+fn parse_call_args(p: &mut Parser) PErr!Range {
+    _ = expect(p, "(")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let mark = begin(p)
+    while not at(p, ")") {
+        if whole_arg_group(p) {
+            let g = take_raw_group(p)?  // `f({ ... })`: a raw group (D-181)
+            push(p, g)?
+        } else {
+            let a = parse_expr(p, 0, false)?
+            push(p, a)?
+        }
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, ")", "`,` or `)`")?
+    let args = finish(p, mark)?
+    p.nl_sensitive = saved
+    Ok(args)
+}
+
+// port: parser.Parser.parse_index
+fn parse_index(p: &mut Parser, base: ExprId) PErr!ExprId {
+    _ = advance(p)?  // [
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let bstart = span_of(p, base).start
+    var result = NodeId { i: 0 }
+    if at(p, "..") {
+        _ = advance(p)?
+        var hi: ?ExprId = None
+        if not at(p, "]") { hi = Some(parse_expr(p, RANGE_BP + 1, false)?) }
+        _ = expect_close(p, "]", "")?
+        result = node_from(p, bstart, Kind.SliceExpr(ast.SliceExpr {
+            base: base,
+            lo: None,
+            hi: hi
+        }))?
+    } else {
+        let lo = parse_expr(p, RANGE_BP + 1, false)?
+        if accept(p, "..")? {
+            var hi2: ?ExprId = None
+            if not at(p, "]") { hi2 = Some(parse_expr(p, RANGE_BP + 1, false)?) }
+            _ = expect_close(p, "]", "")?
+            result = node_from(p, bstart, Kind.SliceExpr(ast.SliceExpr {
+                base: base,
+                lo: Some(lo),
+                hi: hi2
+            }))?
+        } else {
+            _ = expect_close(p, "]", "")?
+            result = node_from(p, bstart, Kind.Index(ast.Index { base: base, index: lo }))?
+        }
+    }
+    p.nl_sensitive = saved
+    Ok(result)
+}
+
+// port: parser.Parser.parse_struct_lit
+fn parse_struct_lit(p: &mut Parser, ty: ExprId) PErr!ExprId {
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") {
+        let name_tok = expect_ident(p, "field name")?
+        let name = intern_tok(p, &name_tok)?
+        var value = NodeId { i: 0 }
+        if accept(p, ":")? {
+            value = parse_expr(p, 0, false)?
+        } else {
+            value = node(p, name_tok.span, Kind.Name(ast.Name { ident: name, hygiene: 0 }))?
+        }
+        let fi = node_from(p, name_tok.span.start, Kind.FieldInit(ast.FieldInit {
+            name: name,
+            name_span: name_tok.span,
+            value: value,
+        }))?
+        push(p, fi)?
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, "}", "`,` or `}`")?
+    let fields = finish(p, mark)?
+    p.nl_sensitive = saved
+    let sp = span_from(p, span_of(p, ty).start)
+    node(p, sp, Kind.StructLit(ast.StructLit { ty: ty, fields: fields, raw: None, expansion: 0 }))
+}
+
+// port: parser.Parser.parse_value_opt
+/// Operand of `return`/`break`: only if it starts on the same line (D-038);
+/// in a head (`no_struct`) a `{` after them is the body (D-112).
+fn parse_value_opt(p: &mut Parser, no_struct: bool) PErr!?ExprId {
+    let t = cur(p)
+    if not can_start_expr(p, &t) and pub_destructure_len(p, p.pos) == 0 { return Ok(None) }
+    if t.nl_before and p.nl_sensitive { return Ok(None) }
+    if no_struct and tok_is(p, &t, "{") { return Ok(None) }
+    Ok(Some(parse_expr(p, 0, no_struct)?))
+}
+
+// port: parser.Parser.parse_primary
+@recursive(max_depth = 272)
+fn parse_primary(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let t = cur(p)
+    let start = t.span.start
+    match t.kind {
+        TokKind.Int => {
+            _ = advance(p)?
+            // TEMP(8c): the value as 8c's big integer; the stub's u64 digits.
+            var buf: [20]u8 = [0u8] ** 20
+            let digits = ab(Text, p.ast.add_text(p.ds.get_text(tok_int(&t))))?
+            let suffix = suffix_of(p, &t)?
+            return node(p, t.span, Kind.IntLit(ast.IntLit {
+                value: ast.IntValue { digits: digits },
+                suffix: suffix
+            }))
+        },
+        TokKind.Float => {
+            _ = advance(p)?
+            let suffix = suffix_of(p, &t)?
+            let ftext = float_text(p, &t, false)?
+            return node(p, t.span, Kind.FloatLit(ast.FloatLit {
+                value: tok_float(&t),
+                suffix: suffix,
+                text: ftext
+            }))
+        },
+        TokKind.Str => {
+            _ = advance(p)?
+            let v = str_value(p, &t)?
+            return node(p, t.span, Kind.StrLit(ast.StrLit { value: v, is_raw: t.is_raw }))
+        },
+        TokKind.Char => {
+            _ = advance(p)?
+            let v = tok_char(&t)
+            return node(p, t.span, Kind.CharLit(ast.CharLit { value: v, is_byte: t.is_byte }))
+        },
+        TokKind.Ident => {
+            let n1 = peek(p, 1)
+            if ident_is(p, &t, "inline") and tok_is(p, &n1, "for") {
+                _ = advance(p)?
+                return parse_for(p, start, true)
+            }
+            _ = advance(p)?
+            return name_node(p, &t)
+        },
+        TokKind.Builtin => return parse_builtin_expr(p),
+        TokKind.Kw => return parse_keyword_expr(p, &t, no_struct),
+        TokKind.Punct => {
+            if tok_is(p, &t, "(") { return parse_paren(p) }
+            if tok_is(p, &t, "{") { return parse_block(p, false, false, None) }
+            if tok_is(p, &t, ".") { return parse_dot_name(p) }
+        },
+        _ => {},
+    }
+    Err(fail_expected(p, "expression"))
+}
+
+fn suffix_of(p: &mut Parser, t: &Token) PErr!?Sym {
+    if t.suffix.len == 0 { return Ok(None) }
+    let s = t.suffix
+    let b = p.ds.get_text(s)
+    Ok(Some(ab(Sym, p.ast.intern(b))?))
+}
+
+// port: parser.float_text
+/// The digits of a float literal token: its text without the suffix and
+/// without `_` separators (`neg`: with a leading `-`).
+fn float_text(p: &mut Parser, t: &Token, neg: bool) PErr!Text {
+    let mark = p.ast.text_mark()
+    if neg { ab(void, p.ast.text_push("-"))? }
+    var s = p.ds.get_text(t.text)
+    match (if t.suffix.len > 0 { Some(t.suffix) } else { None }) {
+        Some(sx) => {
+            let suf = p.ds.get_text(sx)
+            if s.len >= suf.len {
+                let tail = s.slice(s.len - suf.len, s.len) ?? ""
+                if mem.eql(u8, tail, suf) { s = s.slice(0, s.len - suf.len) ?? s }
+            }
+        },
+        None => {},
+    }
+    for c in s {
+        if c != 95 {
+            match p.ast.text_push(&[c]) {
+                Ok(_) => {},
+                Err(e) => return Err(up(e)),
+            }
+        }
+    }
+    Ok(p.ast.text_since(mark))
+}
+
+/// The keyword cases of `parse_primary`.
+fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
+    let start = t.span.start
+    let w = text(p, t)
+    if mem.eql(u8, w, "true") or mem.eql(u8, w, "false") {
+        let v = mem.eql(u8, w, "true")
+        _ = advance(p)?
+        return node(p, t.span, Kind.BoolLit(ast.BoolLit { value: v }))
+    }
+    if mem.eql(u8, w, "null") {
+        _ = advance(p)?
+        return node(p, t.span, Kind.NullLit)
+    }
+    if mem.eql(u8, w, "type") {
+        _ = advance(p)?
+        let s = intern(p, "type")?
+        return node(p, t.span, Kind.Name(ast.Name { ident: s, hygiene: 0 }))
+    }
+    if mem.eql(u8, w, "if") { return parse_if(p, start, false) }
+    if mem.eql(u8, w, "match") { return parse_match(p) }
+    if mem.eql(u8, w, "while") {
+        _ = advance(p)?
+        let (cond, body) = parse_head_and_block(p, Head.While)?
+        return node_from(p, start, Kind.While(ast.While { cond: cond, body: body }))
+    }
+    if mem.eql(u8, w, "for") { return parse_for(p, start, false) }
+    if mem.eql(u8, w, "loop") {
+        _ = advance(p)?
+        let body = parse_block(p, false, false, None)?
+        return node_from(p, start, Kind.Loop(ast.Loop { body: body }))
+    }
+    if mem.eql(u8, w, "break") {
+        _ = advance(p)?
+        let value = parse_value_opt(p, no_struct)?
+        return node_from(p, start, Kind.Break(ast.Break { value: value }))
+    }
+    if mem.eql(u8, w, "continue") {
+        _ = advance(p)?
+        return node(p, t.span, Kind.Continue)
+    }
+    if mem.eql(u8, w, "return") {
+        _ = advance(p)?
+        let nxt = cur(p)
+        let rvalue = parse_value_opt(p, no_struct)?
+        let next_line = rvalue.is_none() and
+            can_start_expr(p, &nxt) and
+            nxt.nl_before and
+            not tok_is(p, &nxt, "}")
+        return node_from(p, start, Kind.Return(ast.Return {
+            value: rvalue,
+            value_on_next_line: next_line
+        }))
+    }
+    if mem.eql(u8, w, "comptime") { return parse_comptime(p, no_struct) }
+    if mem.eql(u8, w, "unsafe") {
+        _ = advance(p)?
+        if not at(p, "{") { return Err(fail_expected(p, "`{` after `unsafe`")) }
+        return parse_block(p, true, false, Some(start))
+    }
+    if mem.eql(u8, w, "fn") {
+        let n = peek(p, 1)
+        if tok_is(p, &n, "|") { return parse_closure(p) }
+        if tok_is(p, &n, "(") { return parse_fn_type(p, start, false) }
+        _ = advance(p)?
+        return Err(fail_expected(p, "`(` (function type) or `|` (closure) after `fn`"))
+    }
+    if mem.eql(u8, w, "dyn") { return parse_dyn(p, start, false) }
+    let n1 = peek(p, 1)
+    if mem.eql(u8, w, "linear") and tok_is(p, &n1, "dyn") {
+        _ = advance(p)?
+        return parse_dyn(p, start, true)
+    }
+    if mem.eql(u8, w, "struct") or
+        mem.eql(u8, w, "enum") or
+        mem.eql(u8, w, "union") or
+        mem.eql(u8, w, "linear") {
+        return parse_type_decl_expr(p, start, ast.NONE)
+    }
+    if mem.eql(u8, w, "interface") { return parse_interface_type(p, start, ast.NONE) }
+    if pub_destructure_len(p, p.pos) > 0 { return parse_type_decl_expr(p, start, ast.NONE) }
+    if mem.eql(u8, w, "quote") { return parse_quote(p) }
+    if mem.eql(u8, w, "extern") {
+        _ = advance(p)?
+        let abi_tok = cur(p)
+        if not is_kind(&abi_tok, TokKind.Str) {
+            return Err(fail_expected(p, "an ABI string such as `\"c\"`"))
+        }
+        _ = advance(p)?
+        if not mem.eql(u8, p.ds.get_text(tok_bytes(&abi_tok)), "c") {
+            clear(p)
+            m(p, "only the `\"c\"` ABI is supported for function types")?
+            report(p, "S001", abi_tok.span)?
+        }
+        if not at(p, "fn") { return Err(fail_expected(p, "`fn` after `extern \"c\"`")) }
+        return parse_fn_type(p, start, true)
+    }
+    Err(fail_expected(p, "expression"))
+}
+
+// port: parser.Parser.parse_dyn
+/// `"dyn" [ "&" ] ( path | "(" expr ")" ) [ "(" expr ")" ]` (spec 3.5;
+/// D-200): `DynType` without an argument, `DynConvert` with one.
+fn parse_dyn(p: &mut Parser, start: u32, lin: bool) PErr!ExprId {
+    enter(p)?
+    let r = parse_dyn_in(p, start, lin)
+    p.depth = p.depth -% 1
+    r
+}
+
+fn parse_dyn_in(p: &mut Parser, start: u32, lin: bool) PErr!ExprId {
+    let dyn_tok = advance(p)?  // dyn
+    var shared = false
+    var amp: ?Token = None
+    if at(p, "&") {
+        let a = advance(p)?
+        amp = Some(a)
+        shared = true
+        if lin {
+            // Phase 5c (D-235): an owning value has no shared form.
+            clear(p)
+            m(p, "`linear dyn` has no shared form: `linear dyn &I` is not a type")?
+            lab(p, "`&` after `linear dyn`")?
+            hlp(
+                p,
+                "a `linear dyn I` owns its box; borrow it instead -- `&ld`, or the view `dyn &I(&ld)` -- or write `dyn &I` for a shared view (decisions D-235)",
+            )?
+            let esp = mk_span(p, start, a.span.end)
+            emit(p, "S001", esp, None)?
+            return Err(PErr.Syntax)
+        }
+    }
+    let t = cur(p)
+    var iface = NodeId { i: 0 }
+    if is_ident(&t) {
+        _ = advance(p)?
+        iface = name_node(p, &t)?
+        while at(p, ".") and is_ident(&peek(p, 1)) {
+            _ = advance(p)?
+            let n = advance(p)?
+            let name = intern_tok(p, &n)?
+            iface = node_from(p, t.span.start, Kind.Field(ast.Field {
+                base: iface,
+                name: name,
+                name_span: n.span,
+                line_start: false,
+            }))?
+        }
+    } else if tok_is(p, &t, "(") and not t.invisible {
+        iface = parse_paren(p)?
+    } else if is_kind(&t, TokKind.Builtin) or (tok_is(p, &t, "(") and t.invisible) {
+        // `dyn @This()` is no interface either, but sema says why (N005).
+        iface = parse_primary(p, false)?
+    } else {
+        clear(p)
+        if tok_is(p, &t, "mut") {
+            hlp(
+                p,
+                "a `dyn I` is the view made from `&mut x` and `dyn &I` the one made from `&x`: write `dyn I` (decisions D-200)",
+            )?
+        } else {
+            hlp(
+                p,
+                "write the interface's name, `dyn Writer`; a generic one in parentheses, `dyn (Iter(u8))`",
+            )?
+        }
+        var at_sp = t.span
+        if t.nl_before or is_eof(&t) {
+            at_sp = dyn_tok.span  // nothing follows on its line: the `dyn` itself
+            match amp {
+                Some(a) => { at_sp = mk_span(p, dyn_tok.span.start, a.span.end) },
+                None => {},
+            }
+        }
+        m(p, "expected an interface after `")?
+        m(p, if shared { "dyn &" } else { "dyn" })?
+        m(p, "`, found ")?
+        describe(p, &t)?
+        lab(p, "expected an interface")?
+        emit(p, "S001", at_sp, None)?
+        return Err(PErr.Syntax)
+    }
+    let nxt = cur(p)
+    if not tok_is(p, &nxt, "(") or nxt.invisible or (nxt.nl_before and p.nl_sensitive) {
+        return node_from(p, start, Kind.DynType(ast.DynType {
+            iface: iface,
+            shared: shared,
+            linear_: lin
+        }))
+    }
+    let open_tok = nxt
+    let args = parse_call_args(p)?
+    let whole = span_from(p, start)
+    match amp {
+        Some(a) => {
+            if shared {
+                let isp = span_of(p, iface)
+                clear(p)
+                m(p, "a conversion is written `dyn I(&x)`, not `dyn &I(x)`")?
+                lab(p, "`&` before the interface")?
+                hlp(p, "borrow the argument instead: `dyn ")?
+                msrc(p, 2, isp.start, isp.end)?
+                hlp(p, "(&x)` makes the view of `&x`, whose type is `dyn &")?
+                msrc(p, 2, isp.start, isp.end)?
+                hlp(p, "` (decisions D-200)")?
+                let esp = mk_span(p, a.span.start, whole.end)
+                emit(p, "S001", esp, None)?
+            }
+        },
+        None => {},
+    }
+    if args.len != 1 {
+        clear(p)
+        m(
+            p,
+            if lin {
+                "`linear dyn` conversion takes exactly one argument, found "
+            } else {
+                "`dyn` conversion takes exactly one argument, found "
+            },
+        )?
+        if args.len == 0 {
+            m(p, "no argument")?
+        } else {
+            mnum(p, 0, args.len as u64)?
+            m(p, " arguments")?
+        }
+        lab(p, "expected one argument")?
+        if lin {
+            hlp(
+                p,
+                "write `linear dyn I(b)` for a `std.mem.Box(T)` `b`: the box keeps its own allocator, which frees it when a consuming method runs (decisions D-236)",
+            )?
+        } else {
+            hlp(
+                p,
+                "write `dyn I(&x)` or `dyn I(&mut x)` (one reference), or `dyn I` alone for the type (decisions D-200)",
+            )?
+        }
+        let esp = mk_span(p, open_tok.span.start, whole.end)
+        emit(p, "S001", esp, None)?
+    }
+    if args.len == 0 or (shared and amp.is_some()) {
+        return node(p, whole, Kind.DynType(ast.DynType {
+            iface: iface,
+            shared: shared,
+            linear_: lin
+        }))
+    }
+    let arg = *(p.ast.list(args).get(0) ?? return Err(PErr.Internal))
+    node(p, whole, Kind.DynConvert(ast.DynConvert { iface: iface, arg: arg, linear_: lin }))
+}
+
+// port: parser.Parser.parse_paren
+fn parse_paren(p: &mut Parser) PErr!ExprId {
+    let open_tok = advance(p)?
+    let start = open_tok.span.start
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    if at(p, ")") {
+        clear(p)
+        m(p, "`()` is not a value; write `{}` for the void value")?
+        return Err(fail(p, "S001", None))
+    }
+    let first = parse_expr(p, 0, false)?
+    if at(p, ",") {
+        let mark = begin(p)
+        push(p, first)?
+        while accept(p, ",")? {
+            if at(p, ")") { break }
+            let el = parse_expr(p, 0, false)?
+            push(p, el)?
+        }
+        _ = expect_close(p, ")", "`,` or `)`")?
+        let elems = finish(p, mark)?
+        p.nl_sensitive = saved
+        return node_from(p, start, Kind.Tuple(ast.Tuple { elems: elems }))
+    }
+    _ = expect_close(p, ")", "")?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.Paren(ast.Paren { inner: first, invisible: open_tok.invisible }))
+}
+
+// port: parser.Parser.parse_dot_name
+fn parse_dot_name(p: &mut Parser) PErr!ExprId {
+    let dot = advance(p)?
+    let start = dot.span.start
+    if at(p, "{") {
+        // Phase 5e's anonymous tuples were removed (5.1c, D-293).
+        clear(p)
+        m(p, "anonymous tuples `.{..}` were removed")?
+        lab(p, "`.{` is no longer an expression")?
+        hlp(
+            p,
+            "write `(a, b)` / `(a,)` / `{}`, or pass the arguments to `fmt` directly: `fmt(\"{} {}\", a, b)` (decisions D-293)",
+        )?
+        let sp = mk_span(p, start, cur(p).span.end)
+        return Err(fail(p, "S001", Some(sp)))
+    }
+    let n = cur(p)
+    if is_ident(&n) or is_kind(&n, TokKind.Kw) {
+        _ = advance(p)?
+        let s = intern_tok(p, &n)?
+        return node_from(p, start, Kind.DotName(ast.DotName { ident: Some(s) }))
+    }
+    Err(fail_expected(p, "a name after `.`"))
+}
+
+/// The flat index after the attribute run at `pos` (None at the end of
+/// the file inside one).
+fn skip_attr_run(p: &Parser) ?u32 {
+    var j = p.pos
+    while is_kind(&tok_at(p, j), TokKind.Builtin) {
+        j = j +% 1
+        if tok_is(p, &tok_at(p, j), "(") {
+            var depth: u32 = 0
+            loop {
+                let tj = tok_at(p, j)
+                if is_eof(&tj) { return None }
+                if tok_is(p, &tj, "(") or tok_is(p, &tj, "[") or tok_is(p, &tj, "{") {
+                    depth = depth +% 1
+                } else if tok_is(p, &tj, ")") or tok_is(p, &tj, "]") or tok_is(p, &tj, "}") {
+                    depth = depth -% 1
+                    if depth == 0 {
+                        j = j +% 1
+                        break
+                    }
+                }
+                j = j +% 1
+            }
+        }
+    }
+    Some(j)
+}
+
+// port: parser.Parser.attrs_before_type_ahead
+/// At a builtin token: is this a run of attributes before `struct`/`enum`/`union`?
+fn attrs_before_type_ahead(p: &Parser) bool {
+    let j = skip_attr_run(p) ?? return false
+    if pub_destructure_len(p, j) > 0 { return true }
+    is_type_decl_start(p, &tok_at(p, j))
+}
+
+// port: parser.Parser.parse_builtin_expr
+fn parse_builtin_expr(p: &mut Parser) PErr!ExprId {
+    let start = start_offset(p)
+    if attrs_before_type_ahead(p) {
+        let attrs = parse_attributes(p)?
+        return parse_type_decl_expr(p, start, attrs)
+    }
+    let t = advance(p)?
+    if not at(p, "(") or at_newline(p) {
+        clear(p)
+        m(p, "expected `(` after builtin `")?
+        mt(p, 0, &t)?
+        m(p, "`")?
+        return Err(fail(p, "S001", Some(t.span)))
+    }
+    let (args, kwargs) = parse_builtin_args(p)?
+    let name = ab(Sym, p.ast.intern(p.ds.get_text(tok_bytes(&t))))?
+    node_from(p, start, Kind.BuiltinCall(ast.BuiltinCall {
+        name: name,
+        args: args,
+        kwargs: kwargs
+    }))
+}
+
+// port: parser.Parser.parse_head
+/// The head of `if`/`while`/`match`/`for`: no struct literals unless
+/// parenthesized (spec 2, D-039).
+fn parse_head(p: &mut Parser, kw: Head) PErr!ExprId {
+    let saved = p.head_kw
+    p.head_kw = kw
+    let r = parse_expr(p, 0, true)
+    p.head_kw = saved
+    r
+}
+
+// port: parser.Parser.parse_head_and_block
+/// The head of `if`/`while`/`for` and the block after it; a head ending in
+/// `.. { ... }` with no `{` after it is S001 at the `..` (D-083).
+fn parse_head_and_block(p: &mut Parser, kw: Head) PErr!(ExprId, ExprId) {
+    let h = parse_head(p, kw)?
+    if not at(p, "{") {
+        match kind_of(p, h) {
+            Kind.Binary(b) => {
+                let rhs_block = match kind_of(p, b.rhs) {
+                    Kind.Block(_) => true,
+                    _ => false,
+                }
+                if mem.eql(u8, ast.op_text(b.op), "..") and rhs_block {
+                    let at_sp = b.op_span ?? span_of(p, h)
+                    clear(p)
+                    m(
+                        p,
+                        match kw {
+                            Head.For => "a `for` range needs an upper bound",
+                            _ => "a range needs an upper bound",
+                        },
+                    )?
+                    lab(p, "the block after `..` was read as the upper bound, so no body follows")?
+                    hlp(
+                        p,
+                        "write both bounds, `a..b` (open ranges `a..` are not supported; decisions D-079, D-083); a block bound is followed by the body: `a..{ n } { ... }`",
+                    )?
+                    emit(p, "S001", at_sp, None)?
+                    return Ok((b.lhs, b.rhs))
+                }
+            },
+            _ => {},
+        }
+    }
+    let body = parse_block(p, false, false, None)?
+    Ok((h, body))
+}
+
+/// One `if` of an `else if` chain (`parse_if` builds them innermost first).
+const IfPart = struct {
+    start: u32,
+    cond: ExprId,
+    then: ExprId,
+    is_comptime: bool,
+}
+
+// port: parser.Parser.parse_if
+/// `if` and its `else if` chain, as a loop (D-642: each `else if` is one
+/// level deeper).
+fn parse_if(p: &mut Parser, start0: u32, is_comptime0: bool) PErr!ExprId {
+    let depth = p.depth
+    var parts = List(IfPart).init(p.ds.alloc())
+    errdefer parts.deinit()
+    match parse_if_chain(p, start0, is_comptime0, &mut parts) {
+        Ok(else_) => {
+            p.depth = depth
+            var e = else_
+            var k = parts.len()
+            while k > 0 {
+                k = k - 1
+                let pt = *(parts.get(k) ?? break)
+                let sp = span_from(p, pt.start)
+                let r = node(p, sp, Kind.If(ast.If {
+                    cond: pt.cond,
+                    then: pt.then,
+                    else_: e,
+                    is_comptime: pt.is_comptime
+                }))
+                match r {
+                    Ok(id) => { e = Some(id) },
+                    Err(err) => {
+                        parts.deinit()
+                        return Err(err)
+                    },
+                }
+            }
+            parts.deinit()
+            match e {
+                Some(id) => Ok(id),
+                None => Err(PErr.Internal),
+            }
+        },
+        Err(e) => {
+            parts.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn parse_if_chain(
+    p: &mut Parser,
+    start0: u32,
+    is_comptime0: bool,
+    parts: &mut List(IfPart),
+) PErr!?ExprId {
+    var start = start0
+    var is_comptime = is_comptime0
+    loop {
+        _ = expect(p, "if")?
+        let (cond, then) = parse_head_and_block(p, Head.If)?
+        match parts.push(IfPart {
+            start: start,
+            cond: cond,
+            then: then,
+            is_comptime: is_comptime
+        }) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.Internal),
+        }
+        if not accept(p, "else")? { return Ok(None) }
+        if at(p, "if") {
+            enter(p)?
+            start = start_offset(p)
+            continue
+        }
+        if at(p, "comptime") and tok_is(p, &peek(p, 1), "if") {
+            enter(p)?
+            start = advance(p)?.span.start
+            is_comptime = true
+            continue
+        }
+        if not at(p, "{") { return Err(fail_expected(p, "`{` or `if` after `else`")) }
+        return Ok(Some(parse_block(p, false, false, None)?))
+    }
+}
+
+// port: parser.Parser.parse_match
+fn parse_match(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // match
+    let scrutinee = parse_head(p, Head.Match)?
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") and not at_eof(p) {
+        let pt = point(p)
+        match parse_arm(p) {
+            Ok(arm) => {
+                // charmi0 appends the arm before checking its separator.
+                push(p, arm.0)?
+                var pt2 = pt
+                pt2.list = begin(p)
+                match arm_separator(p, arm.1) {
+                    Ok(_) => {},
+                    Err(e) => caught(p, pt2, e, Mode.Arm)?,
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Arm)?,
+        }
+    }
+    _ = expect_close(p, "}", "")?
+    let arms = finish(p, mark)?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms }))
+}
+
+fn parse_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
+    let arm_start = start_offset(p)
+    let pattern = parse_pattern(p)?
+    _ = expect(p, "=>")?
+    let body = parse_expr(p, 0, false)?
+    let arm = node_from(p, arm_start, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))?
+    Ok((arm, body))
+}
+
+fn arm_separator(p: &mut Parser, body: ExprId) PErr!void {
+    if accept(p, ",")? { return Ok({}) }
+    if at(p, "}") { return Ok({}) }
+    if is_block_like(p, body) { return Ok({}) }
+    Err(fail_expected(p, "`,` or `}` after match arm"))
+}
+
+// port: parser.Parser.parse_for
+fn parse_for(p: &mut Parser, start: u32, is_comptime: bool) PErr!ExprId {
+    _ = expect(p, "for")?
+    let pattern = parse_pattern(p)?
+    _ = expect(p, "in")?
+    let (it, body) = parse_head_and_block(p, Head.For)?
+    node_from(p, start, Kind.For(ast.For {
+        pattern: pattern,
+        iter: it,
+        body: body,
+        is_comptime: is_comptime
+    }))
+}
+
+// port: parser.Parser.parse_comptime
+fn parse_comptime(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let t = advance(p)?  // comptime
+    let start = t.span.start
+    if at(p, "{") { return parse_block(p, false, true, Some(start)) }
+    if at(p, "if") { return parse_if(p, start, true) }
+    if at(p, "for") { return parse_for(p, start, true) }
+    // `comptime expr` is `comptime { expr }` (D-040).
+    let e = parse_expr(p, 0, no_struct)?
+    let ee = span_of(p, e).end
+    let end = mk_span(p, ee, ee)
+    node_from(p, start, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: Some(e),
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: true,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+// port: parser.Parser.parse_closure
+fn parse_closure(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // fn
+    _ = expect(p, "|")?
+    let mark = begin(p)
+    while not at(p, "|") {
+        let cstart = start_offset(p)
+        var mode = ast.CaptureMode.Move
+        if accept(p, "&")? {
+            mode = ast.CaptureMode.Ref
+            if accept(p, "mut")? { mode = ast.CaptureMode.Mut }
+        }
+        let name_tok = expect_ident(p, "capture name")?
+        let name = intern_tok(p, &name_tok)?
+        let c = node_from(p, cstart, Kind.Capture(ast.Capture {
+            name: name,
+            mode: mode,
+            hygiene: 0
+        }))?
+        push(p, c)?
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, "|", "`,` or `|`")?
+    let captures = finish(p, mark)?
+    let (params, _) = parse_params(p, false)?
+    var ret: ?ExprId = None
+    if not at(p, "{") { ret = Some(parse_type(p)?) }
+    let body = parse_block(p, false, false, None)?
+    node_from(p, start, Kind.Closure(ast.Closure {
+        captures: captures,
+        params: params,
+        ret: ret,
+        body: body
+    }))
+}
+
+// port: parser.Parser.parse_fn_type
+fn parse_fn_type(p: &mut Parser, start: u32, is_extern_c: bool) PErr!ExprId {
+    enter(p)?
+    let r = parse_fn_type_in(p, start, is_extern_c)
+    p.depth = p.depth -% 1
+    r
+}
+
+fn parse_fn_type_in(p: &mut Parser, start: u32, is_extern_c: bool) PErr!ExprId {
+    _ = expect(p, "fn")?
+    _ = expect(p, "(")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let mark = begin(p)
+    var variadic = false
+    while not at(p, ")") {
+        if at(p, "...") {
+            _ = advance(p)?
+            variadic = true
+            _ = accept(p, ",")?
+            break
+        }
+        let prm = parse_expr(p, 0, true)?
+        push(p, prm)?
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, ")", "`,` or `)`")?
+    let params = finish(p, mark)?
+    p.nl_sensitive = saved
+    var ret: ?ExprId = None
+    let t = cur(p)
+    if (starts_type(p, &t) or tok_is(p, &t, "!")) and not (t.nl_before and p.nl_sensitive) {
+        ret = Some(parse_unary(p, true)?)
+    }
+    node_from(p, start, Kind.FnTypeExpr(ast.FnTypeExpr {
+        params: params,
+        ret: ret,
+        is_extern_c: is_extern_c,
+        variadic: variadic,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// quote (spec 6.4; phase 4e, D-172)
+
+// port: parser.Parser.parse_quote
+/// `quote { ... }`: a template of literal tokens, balanced groups, `$path`
+/// splices and `$( ... )*` repetitions; `$$` is one literal `$`.
+fn parse_quote(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // quote
+    let open_tok = expect(p, "{")?
+    let open_i = p.pos -% 1
+    let saved_base = p.quote_base
+    let n = u32.try_from(p.open_stack.len()) ?? return Err(PErr.Internal)
+    p.quote_base = n -% 1
+    let mark = begin(p)
+    let r = parse_quote_parts(p, "}", open_i)
+    p.quote_base = saved_base
+    let close = r?
+    let parts = finish(p, mark)?
+    node_from(p, start, Kind.Quote(ast.Quote {
+        parts: parts,
+        open_span: open_tok.span,
+        close_span: close.span
+    }))
+}
+
+// port: parser.Parser.parse_quote_parts
+/// The parts (pushed to the open list) up to the `closer` matching the
+/// opener at flat index `opener` (consumed and returned).
+@recursive(max_depth = 272)
+fn parse_quote_parts(p: &mut Parser, closer: []u8, opener: u32) PErr!Token {
+    loop {
+        let c = cur(p)
+        if is_eof(&c) {
+            p.nb.clear()
+            add_bytes(&mut p.nb, "in `quote { ... }`")?
+            return Err(fail_eof(p))
+        }
+        let s = text(p, &c)
+        if is_kind(&c, TokKind.Punct) and is_closer(s) {
+            if mem.eql(u8, s, closer) { return advance(p) }
+            if closes_enclosing(p, s) {
+                let o = tok_at(p, opener)
+                clear(p)
+                m(p, "unclosed delimiter `")?
+                mt(p, 0, &o)?
+                m(p, "`")?
+                lab(p, "this delimiter is never closed")?
+                add_bytes(&mut p.sb, "`")?
+                mt(p, 3, &c)?
+                add_bytes(&mut p.sb, "` closes an enclosing delimiter here")?
+                add_bytes(&mut p.nb, "in `quote { ... }`")?
+                emit(p, "S005", o.span, Some(c.span))?
+                return Err(PErr.Syntax)
+            }
+            clear(p)
+            m(p, "unexpected closing delimiter `")?
+            mt(p, 0, &c)?
+            m(p, "` in `quote { ... }`")?
+            lab(p, "no matching opening delimiter")?
+            return Err(fail(p, "S001", None))
+        }
+        if is_kind(&c, TokKind.Punct) and is_opener(s) {
+            let oi = p.pos
+            let o = advance(p)?
+            let mark = begin(p)
+            let dl = delim_name(text(p, &o))
+            let closer_s = delim_closer(dl)
+            let cl = parse_quote_parts(p, closer_s, oi)?
+            let inner = finish(p, mark)?
+            let open_id = *(p.tokens.get(oi as usize) ?? return Err(PErr.Internal))
+            let close_id = *(p.tokens.get((p.pos -% 1) as usize) ?? return Err(PErr.Internal))
+            let g = node_at(p, o.span.start, cl.span.end, Kind.QuoteGroup(ast.QuoteGroup {
+                delim: dl,
+                parts: inner,
+                open_tok: TokId { i: open_id },
+                close_tok: TokId { i: close_id },
+            }))?
+            push(p, g)?
+            continue
+        }
+        if tok_is(p, &c, "$") {
+            let d = parse_quote_dollar(p)?
+            push(p, d)?
+            continue
+        }
+        let id = *(p.tokens.get(p.pos as usize) ?? return Err(PErr.Internal))
+        _ = advance(p)?
+        let qt = node(p, c.span, Kind.QuoteTok(ast.QuoteTok { tok: TokId { i: id } }))?
+        push(p, qt)?
+    }
+}
+
+// port: parser.Parser.closes_enclosing
+/// `s` closes a delimiter of the quote opened before the innermost one.
+fn closes_enclosing(p: &Parser, s: []u8) bool {
+    let want = opener_of(s)
+    var k = p.open_stack.len()
+    if k < 2 { return false }
+    k = k - 2
+    loop {
+        if k < (p.quote_base as usize) { return false }
+        if mem.eql(u8, open_text(p, k), want) { return true }
+        if k == 0 { return false }
+        k = k - 1
+    }
+}
+
+// port: parser.Parser.parse_quote_dollar
+/// `$$` (a literal `$`), `$( ... )*` or `$path` (D-172).
+fn parse_quote_dollar(p: &mut Parser) PErr!NodeId {
+    let dollar = advance(p)?
+    let n = cur(p)
+    if tok_is(p, &n, "$") {
+        let second = advance(p)?
+        let sp = mk_span(p, dollar.span.start, second.span.end)
+        var tk = dollar
+        tk.span = sp
+        let id = ab(u32, p.tk.add(tk))?
+        return node(p, sp, Kind.QuoteTok(ast.QuoteTok { tok: TokId { i: id } }))
+    }
+    if tok_is(p, &n, "(") {
+        enter(p)?
+        let oi = p.pos
+        let o = advance(p)?
+        let mark = begin(p)
+        let cl = parse_quote_parts(p, ")", oi)?
+        let inner = finish(p, mark)?
+        if not at(p, "*") {
+            clear(p)
+            m(p, "`$( ... )` must be followed by `*`")?
+            lab(p, "a repetition is written `$( ... )*`")?
+            hlp(
+                p,
+                "write `$( ... )*` to repeat over a comptime slice, or `$$( ... )` for a literal `$` before a group (decisions D-172)",
+            )?
+            return Err(fail(p, "S001", Some(dollar.span)))
+        }
+        let star = advance(p)?
+        p.depth = p.depth -% 1
+        let osp = mk_span(p, dollar.span.start, o.span.end)
+        let csp = mk_span(p, cl.span.start, star.span.end)
+        return node_at(p, dollar.span.start, star.span.end, Kind.QuoteRepeat(ast.QuoteRepeat {
+            parts: inner,
+            open_span: osp,
+            close_span: csp,
+        }))
+    }
+    if is_ident(&n) {
+        let t = advance(p)?
+        var path = name_node(p, &t)?
+        loop {
+            let n1 = peek(p, 1)
+            if not (at(p, ".") and (is_ident(&n1) or is_kind(&n1, TokKind.Int))) { break }
+            _ = advance(p)?
+            let nt = advance(p)?
+            let name = intern_tok(p, &nt)?
+            path = node_at(p, t.span.start, nt.span.end, Kind.Field(ast.Field {
+                base: path,
+                name: name,
+                name_span: nt.span,
+                line_start: false,
+            }))?
+        }
+        let pe = span_of(p, path).end
+        return node_at(p, dollar.span.start, pe, Kind.QuoteSplice(ast.QuoteSplice {
+            expr: path,
+            nl_before: dollar.nl_before,
+        }))
+    }
+    clear(p)
+    m(p, "expected a name, `(` or `$` after `$` in `quote`, found ")?
+    if not is_eof(&n) and not tok_is(p, &n, "}") {
+        describe(p, &n)?
+    } else {
+        m(p, "the end of the quote")?
+    }
+    lab(p, "`$` starts a splice here")?
+    hlp(
+        p,
+        "`$x` / `$x.field` splices a comptime value, `$( ... )*` repeats over a comptime slice, and `$$` is a literal `$` (decisions D-172)",
+    )?
+    Err(fail(p, "S001", Some(dollar.span)))
+}
+
+// ---------------------------------------------------------------------------
+// Splice positions of macro expansions (phase 4f, D-182)
+
+// port: parser.Parser.parse_fragment_stmts
+/// Block contents up to the end: statements and an optional tail, stopping
+/// at the first error (`before`: the diagnostics before the fragment).
+fn parse_fragment_stmts(p: &mut Parser, before: usize) PErr!NodeId {
+    let mark = begin(p)
+    var count: u32 = 0
+    while not at_eof(p) {
+        let st = parse_stmt(p)?
+        if (p.ds.len() as usize) > before { return Err(PErr.Syntax) }
+        match st {
+            Some(s) => {
+                push(p, s)?
+                count = count +% 1
+            },
+            None => {},
+        }
+    }
+    var tail: ?ExprId = None
+    if count > 0 {
+        let last = *(p.ast.list_scratch(mark).get((count - 1) as usize)
+            ?? return Err(PErr.Internal))
+        match kind_of(p, last) {
+            Kind.ExprStmt(es) => {
+                p.ast.abandon(mark +% count -% 1)
+                tail = Some(es.expr)
+            },
+            _ => {},
+        }
+    }
+    let stmts = finish(p, mark)?
+    let end = cur(p).span
+    node_at(p, 0, end.end, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: tail,
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+// port: parser.Parser.parse_fragment_items
+/// Zero or more items up to the end, stopping at the first error.
+fn parse_fragment_items(p: &mut Parser, before: usize) PErr!NodeId {
+    let mark = begin(p)
+    while not at_eof(p) {
+        let it = parse_item(p)?
+        if (p.ds.len() as usize) > before { return Err(PErr.Syntax) }
+        match it {
+            Some(i) => push(p, i)?,
+            None => {},
+        }
+    }
+    let items = finish(p, mark)?
+    let amark = begin(p)
+    var k: usize = 0
+    while k < p.module_attrs.len() {
+        let a = *(p.module_attrs.get(k) ?? break)
+        push(p, a)?
+        k = k + 1
+    }
+    let attrs = finish(p, amark)?
+    let end = cur(p).span.end
+    let path = p.path
+    node_at(p, 0, end, Kind.Module(ast.Module {
+        path: path,
+        items: items,
+        attrs: attrs,
+        package_: None,
+        package_span: None,
+        package_seg_spans: ast.NONE,
+        names_env: false,
+        item_groups: None,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Type declarations: struct / enum / union / interface
+
+// port: parser.Parser.parse_type_decl_expr
+/// `[attrs] [pub destructure | pub(package) destructure] [linear]
+/// struct|enum|union { ... }`, or `[attrs] interface { ... }`.
+fn parse_type_decl_expr(p: &mut Parser, start: u32, attrs: Range) PErr!ExprId {
+    if at(p, "interface") { return parse_interface_type(p, start, attrs) }
+    var pub_destructure = false
+    var package_destructure = false
+    let n = pub_destructure_len(p, p.pos)
+    if n > 0 {
+        var k: u32 = 0
+        while k < n {
+            _ = advance(p)?
+            k = k +% 1
+        }
+        if n == 2 { pub_destructure = true } else { package_destructure = true }
+        if not (at(p, "linear") or at(p, "struct") or at(p, "enum")) {
+            return Err(
+                fail_expected(
+                    p,
+                    if n == 2 {
+                        "`struct` or `enum` after `pub destructure`"
+                    } else {
+                        "`struct` or `enum` after `pub(package) destructure`"
+                    },
+                ),
+            )
+        }
+    }
+    let is_linear = accept(p, "linear")?
+    if accept(p, "struct")? {
+        let (fields, _, decls) = parse_members(p, MemberKind.Struct)?
+        return node_from(p, start, Kind.StructType(ast.StructType {
+            fields: fields,
+            decls: decls,
+            is_linear: is_linear,
+            attrs: attrs,
+            pub_destructure: pub_destructure,
+            package_destructure: package_destructure,
+            hygiene: 0,
+            is_union: false,
+        }))
+    }
+    if accept(p, "enum")? {
+        var tag_ty: ?ExprId = None
+        if at(p, "(") {
+            _ = advance(p)?
+            let saved = p.nl_sensitive
+            p.nl_sensitive = false
+            tag_ty = Some(parse_type(p)?)
+            _ = expect_close(p, ")", "")?
+            p.nl_sensitive = saved
+        }
+        let (_, variants, decls) = parse_members(p, MemberKind.Enum)?
+        return node_from(p, start, Kind.EnumType(ast.EnumType {
+            tag_ty: tag_ty,
+            variants: variants,
+            decls: decls,
+            is_linear: is_linear,
+            attrs: attrs,
+            pub_destructure: pub_destructure,
+            package_destructure: package_destructure,
+            hygiene: 0,
+        }))
+    }
+    if at(p, "union") {
+        if is_linear {
+            clear(p)
+            m(p, "a union cannot be `linear`: union fields must be free")?
+            return Err(fail(p, "S001", None))
+        }
+        _ = advance(p)?
+        let (fields, _, decls) = parse_members(p, MemberKind.Union)?
+        return node_from(p, start, Kind.UnionType(ast.UnionType {
+            fields: fields,
+            decls: decls,
+            attrs: attrs,
+            as_struct: None,
+        }))
+    }
+    Err(fail_expected(p, "`struct` or `enum` after `linear`"))
+}
+
+// port: parser.Parser.parse_interface_type
+/// `[attrs] interface { member* }` (spec 3.5; D-191).
+fn parse_interface_type(p: &mut Parser, start: u32, attrs: Range) PErr!ExprId {
+    _ = expect(p, "interface")?
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    var embeds = List(NodeId).init(p.ds.alloc())
+    errdefer embeds.deinit()
+    var decls = List(NodeId).init(p.ds.alloc())
+    errdefer decls.deinit()
+    match interface_members(p, &mut embeds, &mut decls) {
+        Ok(_) => {},
+        Err(e) => {
+            embeds.deinit()
+            decls.deinit()
+            return Err(e)
+        },
+    }
+    let r = interface_node(p, start, attrs, &embeds, &decls)
+    embeds.deinit()
+    decls.deinit()
+    p.nl_sensitive = saved
+    r
+}
+
+fn interface_members(
+    p: &mut Parser,
+    embeds: &mut List(NodeId),
+    decls: &mut List(NodeId),
+) PErr!void {
+    while not at(p, "}") and not at_eof(p) {
+        let pt = point(p)
+        match parse_interface_member(p, embeds, decls) {
+            Ok(_) => {},
+            Err(e) => caught(p, pt, e, Mode.Member)?,
+        }
+    }
+    _ = expect_close(p, "}", "")?
+    Ok({})
+}
+
+fn list_range(p: &mut Parser, xs: &List(NodeId)) PErr!Range {
+    let mark = begin(p)
+    for x in xs.iter() { push(p, *x)? }
+    finish(p, mark)
+}
+
+fn interface_node(
+    p: &mut Parser,
+    start: u32,
+    attrs: Range,
+    embeds: &List(NodeId),
+    decls: &List(NodeId),
+) PErr!ExprId {
+    let e = list_range(p, embeds)?
+    let d = list_range(p, decls)?
+    node_from(p, start, Kind.InterfaceType(ast.InterfaceType {
+        embeds: e,
+        decls: d,
+        attrs: attrs,
+        hygiene: 0
+    }))
+}
+
+// port: parser.Parser.parse_interface_member
+fn parse_interface_member(
+    p: &mut Parser,
+    embeds: &mut List(NodeId),
+    decls: &mut List(NodeId),
+) PErr!void {
+    let first = cur(p)
+    let mstart = first.span.start
+    let doc = doc_of(p, &first)?
+    if is_kind(&first, TokKind.Builtin) and attrs_before_member_ahead(p) {
+        let attrs = parse_attributes(p)?
+        let a0 = *(p.ast.list(attrs).get(0) ?? return Err(PErr.Internal))
+        clear(p)
+        m(p, "attributes are not allowed on interface members")?
+        lab(p, "not allowed here")?
+        let sp = span_of(p, a0)
+        return Err(fail(p, "S001", Some(sp)))
+    }
+    if at(p, "pub") {
+        let pub_tok = cur(p)
+        _ = parse_visibility(p)?
+        clear(p)
+        m(p, "interface members cannot be `pub`: they take the interface's visibility")?
+        lab(p, "remove this")?
+        hlp(
+            p,
+            "make the interface itself `pub` (`pub const Writer = interface { ... }`; spec 3.5, decisions D-191)",
+        )?
+        return Err(fail(p, "S001", Some(pub_tok.span)))
+    }
+    let t = cur(p)
+    let n1 = peek(p, 1)
+    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+        clear(p)
+        m(p, "`test` blocks are only allowed at module level")?
+        return Err(fail(p, "S008", None))  // D-210
+    }
+    if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
+        let f = parse_interface_fn(p, mstart, doc)?
+        push_node(decls, f)?
+    } else if at(p, "const") {
+        let c = parse_interface_const(p, mstart, doc)?
+        push_node(decls, c)?
+    } else if is_ident(&t) and tok_is(p, &n1, ":") {
+        clear(p)
+        m(p, "an interface has no fields")?
+        lab(p, "a field")?
+        hlp(
+            p,
+            "declare a method (`fn name(self: &Self) T`) or an associated constant (`const NAME: T`) instead (spec 3.5)",
+        )?
+        return Err(fail(p, "S001", Some(t.span)))
+    } else if can_start_expr(p, &t) and not tok_is(p, &t, "{") {
+        let e = parse_expr(p, 0, true)?  // an embedded interface
+        push_node(embeds, e)?
+    } else {
+        return Err(fail_expected(p, "an interface member (`fn`, `const` or an embedded interface)"))
+    }
+    interface_separator(p)
+}
+
+// port: parser.Parser.attrs_before_member_ahead
+/// At a builtin token in an interface body: an attribute run followed by a
+/// member keyword, not a builtin call starting an embedded entry.
+fn attrs_before_member_ahead(p: &Parser) bool {
+    let j = skip_attr_run(p) ?? return false
+    let t = tok_at(p, j)
+    tok_is(p, &t, "fn") or tok_is(p, &t, "const") or tok_is(p, &t, "unsafe") or tok_is(p, &t, "pub")
+}
+
+// port: parser.Parser.interface_separator
+/// Interface members are separated by `,` or a newline (spec 3.5).
+fn interface_separator(p: &mut Parser) PErr!void {
+    if accept(p, ",")? { return Ok({}) }
+    if at(p, "}") or at_eof(p) { return Ok({}) }
+    if cur(p).nl_before { return Ok({}) }
+    Err(fail_expected(p, "`,` or a new line after an interface member"))
+}
+
+// port: parser.Parser.parse_interface_fn
+/// A method signature, or a default method when a body follows.
+fn parse_interface_fn(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
+    var is_unsafe = false
+    var unsafe_span: ?Span = None
+    if at(p, "unsafe") {
+        unsafe_span = Some(advance(p)?.span)
+        is_unsafe = true
+    }
+    _ = expect(p, "fn")?
+    let name_tok = expect_ident(p, "method name")?
+    let (params, _) = parse_params(p, false)?
+    var ret: ?ExprId = None
+    if not at(p, "{") and extern_ret_follows(p) { ret = Some(parse_type(p)?) }
+    var body: ?ExprId = None
+    if at(p, "{") { body = Some(parse_block(p, false, false, None)?) }
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.FnDecl(ast.FnDecl {
+        head: head(false, ast.NONE, doc),
+        name: name,
+        name_span: name_tok.span,
+        params: params,
+        ret: ret,
+        body: body,
+        is_unsafe: is_unsafe,
+        is_extern: false,
+        is_variadic: false,
+        abi: None,
+        unsafe_span: unsafe_span,
+        macro_origin: 0,
+        macro_keyword: None,
+        hygiene: 0,
+    }))
+}
+
+// port: parser.Parser.parse_interface_const
+/// `const NAME [: T] [= value]`.
+fn parse_interface_const(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
+    _ = expect(p, "const")?
+    let name_tok = expect_ident(p, "constant name")?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    var value: ?ExprId = None
+    if accept(p, "=")? { value = Some(parse_expr(p, 0, false)?) }
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.ConstDecl(ast.ConstDecl {
+        head: head(false, ast.NONE, doc),
+        name: name,
+        name_span: name_tok.span,
+        ty: ty,
+        value: value,
+        hygiene: 0,
+    }))
+}
+
+/// `parse_members`' `kind` string.
+const MemberKind = enum { Struct, Enum, Union }
+
+fn member_is_enum(k: MemberKind) bool {
+    match k {
+        MemberKind.Enum => true,
+        _ => false,
+    }
+}
+
+// port: parser.Parser.parse_members
+/// The body of a struct/union (fields + decls) or enum (variants + decls):
+/// (fields, variants, decls).
+fn parse_members(p: &mut Parser, kind: MemberKind) PErr!(Range, Range, Range) {
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    var fields = List(NodeId).init(p.ds.alloc())
+    errdefer fields.deinit()
+    var decls = List(NodeId).init(p.ds.alloc())
+    errdefer decls.deinit()
+    match members_loop(p, kind, &mut fields, &mut decls) {
+        Ok(_) => {},
+        Err(e) => {
+            fields.deinit()
+            decls.deinit()
+            return Err(e)
+        },
+    }
+    let f = list_range(p, &fields)
+    let d = list_range(p, &decls)
+    fields.deinit()
+    decls.deinit()
+    p.nl_sensitive = saved
+    let fr = f?
+    let dr = d?
+    // Variants are `VariantDecl`s in `fields` for an enum.
+    if member_is_enum(kind) { return Ok((ast.NONE, fr, dr)) }
+    Ok((fr, ast.NONE, dr))
+}
+
+fn members_loop(
+    p: &mut Parser,
+    kind: MemberKind,
+    fields: &mut List(NodeId),
+    decls: &mut List(NodeId),
+) PErr!void {
+    while not at(p, "}") and not at_eof(p) {
+        let pt = point(p)
+        match parse_member(p, kind, fields, decls) {
+            Ok(_) => {},
+            Err(e) => caught(p, pt, e, Mode.Member)?,
+        }
+    }
+    _ = expect_close(p, "}", "")?
+    Ok({})
+}
+
+fn parse_member(
+    p: &mut Parser,
+    kind: MemberKind,
+    fields: &mut List(NodeId),
+    decls: &mut List(NodeId),
+) PErr!void {
+    let first = cur(p)
+    let mstart = first.span.start
+    let doc = doc_of(p, &first)?
+    let attrs = parse_attributes(p)?
+    let (is_pub, pub_package) = parse_visibility(p)?
+    let t = cur(p)
+    let n1 = peek(p, 1)
+    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+        clear(p)
+        m(p, "`test` blocks are only allowed at module level")?
+        return Err(fail(p, "S008", None))  // D-210
+    }
+    let is_enum = member_is_enum(kind)
+    if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
+        let f = parse_fn_decl(p, mstart, is_pub, attrs, doc, false, None)?
+        set_pub_package(p, f, pub_package)?
+        push_node(decls, f)?
+    } else if at(p, "const") {
+        let c = parse_const_decl(p, mstart, is_pub, attrs, doc)?
+        set_pub_package(p, c, pub_package)?
+        push_node(decls, c)?
+    } else if not is_enum and is_ident(&t) and tok_is(p, &n1, ":") {
+        if attrs.len > 0 {
+            let a0 = *(p.ast.list(attrs).get(0) ?? return Err(PErr.Internal))
+            clear(p)
+            m(p, "attributes are not allowed on fields")?
+            let sp = span_of(p, a0)
+            report(p, "S001", sp)?
+        }
+        _ = advance(p)?
+        _ = advance(p)?
+        let ty = parse_type(p)?
+        let name = intern_tok(p, &t)?
+        let fd = node_from(p, mstart, Kind.FieldDecl(ast.FieldDecl {
+            name: name,
+            name_span: t.span,
+            ty: ty,
+            is_pub: is_pub,
+            pub_package: pub_package,
+        }))?
+        push_node(fields, fd)?
+        member_separator(p, "`,` or `}` after field")?
+    } else if is_enum and is_ident(&t) {
+        if attrs.len > 0 {
+            let a0 = *(p.ast.list(attrs).get(0) ?? return Err(PErr.Internal))
+            clear(p)
+            m(p, "attributes are not allowed on enum variants")?
+            let sp = span_of(p, a0)
+            report(p, "S001", sp)?
+        }
+        if is_pub or pub_package {
+            clear(p)
+            m(p, "enum variants cannot be `pub`")?
+            report(p, "S001", first.span)?
+        }
+        _ = advance(p)?
+        var payload: ?ExprId = None
+        if at(p, "(") { payload = Some(parse_variant_payload(p)?) }
+        let name = intern_tok(p, &t)?
+        let vd = node_from(p, t.span.start, Kind.VariantDecl(ast.VariantDecl {
+            name: name,
+            name_span: t.span,
+            payload: payload,
+        }))?
+        push_node(fields, vd)?
+        member_separator(p, "`,` or `}` after variant")?
+    } else if is_enum {
+        return Err(fail_expected(p, "an enum variant or declaration"))
+    } else {
+        return Err(fail_expected(p, "a field `name: Type` or a declaration"))
+    }
+    Ok({})
+}
+
+// port: parser.Parser.parse_variant_payload
+/// `(T)`; `(A, B)` is shorthand for `((A, B))` (D-040).
+fn parse_variant_payload(p: &mut Parser) PErr!ExprId {
+    _ = advance(p)?  // (
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    let estart = start_offset(p)
+    let first = parse_type(p)?
+    var payload = first
+    if at(p, ",") {
+        let mark = begin(p)
+        push(p, first)?
+        while accept(p, ",")? {
+            if at(p, ")") { break }
+            let el = parse_type(p)?
+            push(p, el)?
+        }
+        let elems = finish(p, mark)?
+        payload = node_from(p, estart, Kind.Tuple(ast.Tuple { elems: elems }))?
+    }
+    _ = expect_close(p, ")", "`,` or `)`")?
+    p.nl_sensitive = saved
+    Ok(payload)
+}
+
+// port: parser.Parser.member_separator
+fn member_separator(p: &mut Parser, what: []u8) PErr!void {
+    if accept(p, ",")? { return Ok({}) }
+    if at(p, "}") { return Ok({}) }
+    Err(fail_expected(p, what))
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+
+// port: parser.Parser.parse_pattern
+@recursive(max_depth = 272)
+fn parse_pattern(p: &mut Parser) PErr!NodeId {
+    enter(p)?
+    let depth = p.depth
+    let start = start_offset(p)
+    let first = parse_pattern_single(p)?
+    if not at(p, "|") {
+        p.depth = depth -% 1
+        return Ok(first)
+    }
+    let mark = begin(p)
+    push(p, first)?
+    while accept(p, "|")? {
+        let alt = parse_pattern_single(p)?
+        push(p, alt)?
+    }
+    let alts = finish(p, mark)?
+    p.depth = depth -% 1
+    node_from(p, start, Kind.OrPat(ast.OrPat { alts: alts }))
+}
+
+fn lit_pat_primary(p: &mut Parser) PErr!NodeId {
+    let lit = parse_primary(p, false)?
+    lit_pat(p, lit)
+}
+
+fn lit_pat(p: &mut Parser, lit: ExprId) PErr!NodeId {
+    let sp = span_of(p, lit)
+    node(p, sp, Kind.LitPat(ast.LitPat { value: lit }))
+}
+
+// port: parser.Parser.parse_pattern_single
+fn parse_pattern_single(p: &mut Parser) PErr!NodeId {
+    let t = cur(p)
+    let start = t.span.start
+    if is_ident(&t) {
+        _ = advance(p)?
+        if mem.eql(u8, text(p, &t), "_") { return node(p, t.span, Kind.WildPat) }
+        var path = name_node(p, &t)?
+        var is_path = false
+        loop {
+            let n1 = peek(p, 1)
+            if not (at(p, ".") and (is_ident(&n1) or is_kind(&n1, TokKind.Kw))) { break }
+            _ = advance(p)?
+            let n = advance(p)?
+            let name = intern_tok(p, &n)?
+            path = node_from(p, start, Kind.Field(ast.Field {
+                base: path,
+                name: name,
+                name_span: n.span,
+                line_start: false,
+            }))?
+            is_path = true
+        }
+        let ident = intern_tok(p, &t)?
+        return parse_pattern_after_path(p, start, path, is_path, Some(ident))
+    }
+    if tok_is(p, &t, ".") {
+        let n = peek(p, 1)
+        if is_ident(&n) or is_kind(&n, TokKind.Kw) {
+            _ = advance(p)?
+            _ = advance(p)?
+            let s = intern_tok(p, &n)?
+            let dpath = node_from(p, start, Kind.DotName(ast.DotName { ident: Some(s) }))?
+            return parse_pattern_after_path(p, start, dpath, true, None)
+        }
+        _ = advance(p)?
+        return Err(fail_expected(p, "a variant name after `.`"))
+    }
+    match t.kind {
+        TokKind.Int => return lit_pat_primary(p),
+        TokKind.Float => return lit_pat_primary(p),
+        TokKind.Str => return lit_pat_primary(p),
+        TokKind.Char => return lit_pat_primary(p),
+        _ => {},
+    }
+    if tok_is(p, &t, "true") or tok_is(p, &t, "false") or tok_is(p, &t, "null") {
+        return lit_pat_primary(p)
+    }
+    if tok_is(p, &t, "-") {
+        let n2 = peek(p, 1)
+        if is_kind(&n2, TokKind.Int) {
+            _ = advance(p)?
+            _ = advance(p)?
+            let sp = span_from(p, start)
+            // TEMP(8c): the negative value as 8c's big integer.
+            let mk = p.ast.text_mark()
+            ab(void, p.ast.text_push("-"))?
+            var buf: [20]u8 = [0u8] ** 20
+            ab(void, p.ast.text_push(p.ds.get_text(tok_int(&n2))))?
+            let digits = p.ast.text_since(mk)
+            let suffix = suffix_of(p, &n2)?
+            let lit = node(p, sp, Kind.IntLit(ast.IntLit {
+                value: ast.IntValue { digits: digits },
+                suffix: suffix
+            }))?
+            return node(p, sp, Kind.LitPat(ast.LitPat { value: lit }))
+        }
+        if is_kind(&n2, TokKind.Float) {
+            _ = advance(p)?
+            _ = advance(p)?
+            let sp2 = span_from(p, start)
+            let suffix = suffix_of(p, &n2)?
+            let ftext = float_text(p, &n2, true)?
+            let lit = node(p, sp2, Kind.FloatLit(ast.FloatLit {
+                value: 0.0 - tok_float(&n2),
+                suffix: suffix,
+                text: ftext
+            }))?
+            return node(p, sp2, Kind.LitPat(ast.LitPat { value: lit }))
+        }
+        _ = advance(p)?
+        return Err(fail_expected(p, "a number after `-` in a pattern"))
+    }
+    if tok_is(p, &t, "(") {
+        _ = advance(p)?
+        let saved = p.nl_sensitive
+        p.nl_sensitive = false
+        if at(p, ")") {
+            clear(p)
+            m(p, "empty tuple pattern `()` is not allowed")?
+            return Err(fail(p, "S001", None))
+        }
+        let first = parse_pattern(p)?
+        if at(p, ",") {
+            let mark = begin(p)
+            push(p, first)?
+            while accept(p, ",")? {
+                if at(p, ")") { break }
+                let el = parse_pattern(p)?
+                push(p, el)?
+            }
+            _ = expect_close(p, ")", "`,` or `)`")?
+            let elems = finish(p, mark)?
+            p.nl_sensitive = saved
+            return node_from(p, start, Kind.TuplePat(ast.TuplePat { elems: elems }))
+        }
+        _ = expect_close(p, ")", "")?
+        p.nl_sensitive = saved
+        return Ok(first)
+    }
+    Err(fail_expected(p, "pattern"))
+}
+
+// port: parser.Parser.parse_pattern_after_path
+fn parse_pattern_after_path(
+    p: &mut Parser,
+    start: u32,
+    path: ExprId,
+    is_path: bool,
+    ident: ?Sym,
+) PErr!NodeId {
+    if at(p, "(") {
+        _ = advance(p)?
+        let saved = p.nl_sensitive
+        p.nl_sensitive = false
+        if at(p, ")") {
+            clear(p)
+            m(p, "empty payload pattern `()`; omit the parentheses")?
+            return Err(fail(p, "S001", None))
+        }
+        let sstart = start_offset(p)
+        var sub = parse_pattern(p)?
+        if at(p, ",") {
+            let mark = begin(p)
+            push(p, sub)?
+            while accept(p, ",")? {
+                if at(p, ")") { break }
+                let el = parse_pattern(p)?
+                push(p, el)?
+            }
+            let elems = finish(p, mark)?
+            sub = node_from(p, sstart, Kind.TuplePat(ast.TuplePat { elems: elems }))?
+        }
+        _ = expect_close(p, ")", "`,` or `)`")?
+        p.nl_sensitive = saved
+        return node_from(p, start, Kind.EnumPat(ast.EnumPat { path: path, sub: Some(sub) }))
+    }
+    if at(p, "{") and not at_newline(p) { return parse_struct_pat(p, start, path) }
+    if is_path { return node_from(p, start, Kind.EnumPat(ast.EnumPat { path: path, sub: None })) }
+    let sp = span_of(p, path)
+    let name = ident ?? return Err(PErr.Internal)
+    node(p, sp, Kind.BindPat(ast.BindPat { name: name, hygiene: 0 }))
+}
+
+// port: parser.Parser.parse_struct_pat
+fn parse_struct_pat(p: &mut Parser, start: u32, path: ExprId) PErr!NodeId {
+    _ = advance(p)?  // {
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    var has_rest = false
+    while not at(p, "}") {
+        if accept(p, "..")? {
+            has_rest = true
+            break
+        }
+        let name_tok = expect_ident(p, "field name")?
+        let name = intern_tok(p, &name_tok)?
+        var pat = NodeId { i: 0 }
+        if accept(p, ":")? {
+            pat = parse_pattern(p)?
+        } else {
+            pat = node(p, name_tok.span, Kind.BindPat(ast.BindPat { name: name, hygiene: 0 }))?
+        }
+        let fp = node_from(p, name_tok.span.start, Kind.FieldPat(ast.FieldPat {
+            name: name,
+            name_span: name_tok.span,
+            pattern: pat,
+        }))?
+        push(p, fp)?
+        if not accept(p, ",")? { break }
+    }
+    _ = expect_close(p, "}", "`,` or `}`")?
+    let fields = finish(p, mark)?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.StructPat(ast.StructPat {
+        path: path,
+        fields: fields,
+        has_rest: has_rest
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+// from: parser.ENV_NAME
+/// The soft built-in name of std.env's capability bundle (phase 5f, D-255).
+const ENV_NAME: []u8 = "Env"
+
+// port: parser.parse
+/// Parses the tokens of a file into a `Module` (errors go to `p.ds`);
+/// `Syntax` never leaves it.
+/// `before`: the error count before the file was lexed.
+pub fn parse(p: &mut Parser, before: u32) Abort!NodeId {
+    let module = match parse_module(p) {
+        Ok(mo) => mo,
+        Err(e) => return Err(down(e)),
+    }
+    var k: usize = 0
+    var names_env = false
+    while k < p.tokens.len() {
+        let t = tok_at(p, u32.try_from(k) ?? 0)
+        if ident_is(p, &t, ENV_NAME) {
+            names_env = true  // resolve loads std.env (phase 5f, D-255)
+            break
+        }
+        k = k + 1
+    }
+    if names_env {
+        match kind_of(p, module) {
+            Kind.Module(mo) => {
+                var m2 = mo
+                m2.names_env = true
+                match set_kind(p, module, Kind.Module(m2)) {
+                    Ok(_) => {},
+                    Err(e) => return Err(down(e)),
+                }
+            },
+            _ => {},
+        }
+    }
+    if p.ds.error_count() > before {
+        match report_struct_fallbacks(p, module) {
+            Ok(_) => {},
+            Err(e) => return Err(down(e)),
+        }
+    }
+    Ok(module)
+}
+
+/// `parse_fragment`'s kinds (an `AstKind` name, phase 4e/4f).
+pub const FragKind = enum { Expr, Type, Pattern, Block, Stmt, Item, Stmts, Items }
+
+// port: parser.kind_noun
+fn kind_noun(kind: FragKind) []u8 {
+    match kind {
+        FragKind.Stmts => "statements",
+        FragKind.Items => "items",
+        FragKind.Expr => "expression",
+        FragKind.Stmt => "statement",
+        FragKind.Block => "block",
+        FragKind.Item => "item",
+        FragKind.Type => "type",
+        FragKind.Pattern => "pattern",
+    }
+}
+
+// port: parser.parse_fragment
+/// Parses exactly one `kind` from the parser's tokens (D-175, D-182): None
+/// after an error (reported to `p.ds`).
+pub fn parse_fragment(p: &mut Parser, kind: FragKind) Abort!?NodeId {
+    let before = p.ds.len() as usize
+    match fragment(p, kind, before) {
+        Ok(n) => {
+            if (p.ds.len() as usize) > before { return Ok(None) }
+            Ok(n)
+        },
+        Err(e) => {
+            if is_syntax(e) { return Ok(None) }
+            Err(down(e))
+        },
+    }
+}
+
+fn fragment(p: &mut Parser, kind: FragKind, before: usize) PErr!?NodeId {
+    var nd: ?NodeId = None
+    match kind {
+        FragKind.Expr => { nd = Some(parse_expr(p, 0, false)?) },
+        FragKind.Type => { nd = Some(parse_type(p)?) },
+        FragKind.Pattern => { nd = Some(parse_pattern(p)?) },
+        FragKind.Block => {
+            if not at(p, "{") { return Err(fail_expected(p, "a block `{ ... }`")) }
+            nd = Some(parse_block(p, false, false, None)?)
+        },
+        FragKind.Stmt => {
+            if at_eof(p) { return Err(fail_expected(p, "a statement")) }
+            nd = parse_stmt(p)?
+            if nd.is_none() and (p.ds.len() as usize) == before {
+                return Err(fail_expected(p, "a statement"))
+            }
+        },
+        FragKind.Item => {
+            if at_eof(p) { return Err(fail_expected(p, "an item")) }
+            nd = parse_item(p)?
+            if nd.is_none() and (p.ds.len() as usize) == before {
+                return Err(fail_expected(p, "an item"))
+            }
+        },
+        FragKind.Stmts => { nd = Some(parse_fragment_stmts(p, before)?) },
+        FragKind.Items => { nd = Some(parse_fragment_items(p, before)?) },
+    }
+    if (p.ds.len() as usize) == before and not at_eof(p) {
+        var extra = cur(p)
+        if extra.invisible and tok_is(p, &extra, "(") {
+            extra = peek(p, 1)  // a spliced operand reads as its first token (D-179)
+        }
+        clear(p)
+        m(p, "unexpected ")?
+        describe(p, &extra)?
+        m(p, " after the ")?
+        m(p, kind_noun(kind))?
+        lab(p, "expected the end here")?
+        return Err(fail(p, "S001", None))
+    }
+    Ok(nd)
+}

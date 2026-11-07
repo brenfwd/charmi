@@ -15,3 +15,5 @@ slice ports: tests/charmc/port_map.txt.
 | diagnostics | 8d | 7h | 67a737cf1e0cfda160fb336d6cf9e09869eda0b6 | charmc/src/diagnostics.charmi, charmc/src/codes.charmi, charmc/src/unicode_width.charmi |
 | lexer | 8d | 7h | b4952f4db547c18d5927b80ff361feb744f6ea93 | charmc/src/lexer.charmi |
 | inputs | 8d | 7h | a2afacf154a7b86782a16776003c3683d2dbcf36 | charmc/src/inputs.charmi, charmc/src/sys.charmi |
+| ast | 8e | 7h | af23a8286d0bc8853de62d7c89541bb4a35079e5 | charmc/src/ast.charmi |
+| parser | 8e | 7h | d3912c30f9b876f6b85dde31f4902d95d11b9e36 | charmc/src/parser.charmi, charmc/src/astprint.charmi |
