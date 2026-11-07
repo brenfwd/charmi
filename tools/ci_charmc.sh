@@ -13,7 +13,7 @@
 # The `charmc` stage: the port bookkeeping (check_port.py), the corpus
 # (run_tests.py --compiler charmc: check and run at -O0; the dump modes
 # through harness.py), the examples (examples/check.py --compiler charmc),
-# the cli cases, std's tests (std.py, once `test` is ported), and the
+# the cli cases, charmc's test blocks (`charmi0 test charmc`, 8c), std's tests (std.py, once `test` is ported), and the
 # PYTHONHASHSEED sample (hashseed.py; every case with --charmc-full, which
 # sets CHARMC_FULL=1).  Each step prints its seconds; the stage fails if any
 # step fails.
@@ -50,6 +50,8 @@ check)
         echo "== charmc: $(($(date +%s) - t0)) s"
     }
     step uv run python tests/charmc/check_port.py
+    # charmc's own test blocks (8c's support goldens among them), -O0.
+    step timeout 900 uv run charmi0 test --leak-check charmc
     step uv run python tests/run_tests.py --compiler charmc
     step uv run python tests/charmc/harness.py --suite corpus --mode tokens --mode ast --mode modules --mode cir -q
     step uv run python examples/check.py --compiler charmc

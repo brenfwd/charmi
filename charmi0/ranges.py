@@ -1398,7 +1398,7 @@ class FunctionRanges:
         self.containing: dict[int, list[int]] = {}
         for b in self.rpo:
             self.containing[b.id] = []
-        for h in self.headers:
+        for h in sorted(self.headers):  # an int set: hash order is not insertion order (D-605)
             seen: set[int] = {h}
             stack: list[cir.BasicBlock] = []
             for lb in latches[h]:
