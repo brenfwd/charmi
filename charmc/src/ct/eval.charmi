@@ -19,6 +19,7 @@ import std.mem.Allocator
 
 import ast.Ast
 import ct.canon
+import ct.keys
 import ct.memory
 import ct.value
 import ct.value.AggId
@@ -50,6 +51,7 @@ import hir.HExprKind
 import hir.Hir
 import hir.IdRun
 import hir.LocalId
+import hir.Opaque
 import hir.StmtId
 import ids.NONE
 import ids.TypeId
@@ -93,6 +95,7 @@ pub const FLOW_RETURN: u8 = 3
 pub const FLOW_ABORT: u8 = 4
 
 // port-partial: comptime.Frame (8p in progress: done when PORTED.md lists 8p)
+// port-partial: comptime.Frame.__init__ (8o in progress: a struct literal, as `TOP` below)
 /// One comptime call (`func` NONE: the top-level evaluation).  Its locals,
 /// objects and defers are the entries of the evaluator's stacks from its
 /// bases on.
@@ -110,6 +113,12 @@ pub const Frame = struct {
 pub const Binding = struct {
     pub local: LocalId,
     pub obj: ObjId,
+}
+
+/// A comptime local and its current value (`ev_type_expr`'s binds).
+pub const LocalValue = struct {
+    pub local: LocalId,
+    pub value: Value,
 }
 
 /// A pending `defer` body (`is_err` false) or `errdefer` statement.
@@ -141,6 +150,7 @@ pub const Evaluator = linear struct {
     pub flow_error: bool,
     pub scratch: List(u8),
 
+    // port-partial: comptime.Evaluator.__init__ (8o in progress)
     pub fn init(alloc: Allocator, site: Span, site_label: Text) Evaluator {
         Evaluator {
             site: site,
@@ -229,6 +239,40 @@ pub const Host = interface {
     fn memo_start(self: &mut Self, entry: u32) Abort!void
     /// `Checker.memo_finish` (`v` None: the call failed).
     fn memo_finish(self: &mut Self, entry: u32, v: ?Value, ret: TypeId) Abort!bool
+    /// `Checker.option_of`: `?t`.
+    fn option_of(self: &mut Self, t: TypeId) Abort!TypeId
+    /// `Checker.result_of`: `err!ok`.
+    fn result_of(self: &mut Self, ok: TypeId, err: TypeId) Abort!TypeId
+    /// `Checker.dyn_instance` (D-153): the instance of type constructor
+    /// `template` for the comptime `args` (NONE: reported).
+    fn dyn_instance(
+        self: &mut Self,
+        vals: &mut Values,
+        template: Opaque,
+        args: []Value,
+        param_types: IdRun,
+        span: Span,
+    ) Abort!FnId
+    /// `Checker.reflect_dynamic` (D-154): reflection member `member` of `ty`
+    /// (None: reported).
+    fn reflect_dynamic(
+        self: &mut Self,
+        vals: &mut Values,
+        member: Text,
+        ty: TypeId,
+        arg: ?Value,
+        module: Opaque,
+        span: Span,
+    ) Abort!?Value
+    /// `Checker.make_nominal` (D-145, D-146): a new nominal type for the
+    /// `HTypeExpr` `e`, its body seeing `binds` (None: reported).
+    fn make_nominal(
+        self: &mut Self,
+        vals: &mut Values,
+        e: ExprId,
+        binds: []LocalValue,
+        memo: u32,
+    ) Abort!?TypeId
     /// `Checker.ident_ctx` (8q): the hygiene context of the expansion.
     fn ident_ctx(self: &mut Self) Abort!Text
     /// `Checker.gensym_ctx` (8q): a fresh context for `text`.
@@ -1223,9 +1267,9 @@ fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
         HExprKind.ComptimeBuiltin(b) => ev_builtin(cx, x, b),
         // port-partial: comptime.Evaluator.ev_type_value (8p in progress: done when PORTED.md lists 8p)
         HExprKind.TypeValue(t) => Ok(Value.Type(t.value)),
-        HExprKind.TypeExpr(_) => later(cx, "comptime.Evaluator.ev_type_expr"),
-        HExprKind.TypeOp(_) => later(cx, "comptime.Evaluator.ev_type_op"),
-        HExprKind.DynCall(_) => later(cx, "comptime.Evaluator.ev_dyn_call"),
+        HExprKind.TypeExpr(t) => ev_type_expr(cx, e, t),
+        HExprKind.TypeOp(t) => ev_type_op(cx, x, t),
+        HExprKind.DynCall(d) => ev_dyn_call(cx, x, d),
         // port-partial: comptime.Evaluator.ev_opaque (8p in progress: done when PORTED.md lists 8p)
         HExprKind.Opaque(_) => not_evaluable(
             cx,
@@ -1237,7 +1281,7 @@ fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
         HExprKind.CallView(_) => ev_view(cx, sp),
         HExprKind.ViewConst(_) => ev_view(cx, sp),
         HExprKind.Upcast(_) => ev_view(cx, sp),
-        HExprKind.Reflect(_) => later(cx, "comptime.Evaluator.ev_reflect"),
+        HExprKind.Reflect(r) => ev_reflect(cx, x, r),
         HExprKind.Unrolled(u) => ev_unrolled(cx, e, u),
         HExprKind.Quote(q) => ev_quote(cx, x, q),
         HExprKind.Meta(m) => ev_meta(cx, x, m),
@@ -1253,6 +1297,215 @@ fn ev_int_lit(cx: &mut Cx, v: hir.IntVal) Abort!Value {
     let m = zi(cx.ev.vals.z().from_u128(v.mag))?
     if not v.neg { return Ok(Value.Int(m)) }
     Ok(Value.Int(zi(cx.ev.vals.z().neg(m))?))
+}
+
+// port-partial: comptime.Evaluator.ev_type_op (8p in progress: done when PORTED.md lists 8p)
+/// A type expression naming a comptime local, built now (decisions D-153):
+/// `[n]t`, `[]t`, `?t`, `E!t`, `*mut t`, `fn(A) R`; no bigger than
+/// `types.MAX_TYPE_PARTS`.
+fn ev_type_op(cx: &mut Cx, x: &HExpr, o: hir.HTypeOp) Abort!Value {
+    var parts = List(TypeId).init(cx.ds.alloc())
+    let r = type_op_parts(cx, x, o, &mut parts)
+    parts.deinit()
+    r
+}
+
+/// `HTypeOp.op` as a number: array 0, slice 1, ptr 2, fn 3, option 4,
+/// result 5 (else 6).
+fn type_op_kind(op: []u8) u8 {
+    if eq(op, "array") { return 0 }
+    if eq(op, "slice") { return 1 }
+    if eq(op, "ptr") { return 2 }
+    if eq(op, "fn") { return 3 }
+    if eq(op, "option") { return 4 }
+    if eq(op, "result") { return 5 }
+    6
+}
+
+fn type_op_parts(cx: &mut Cx, x: &HExpr, o: hir.HTypeOp, parts: &mut List(TypeId)) Abort!Value {
+    var k: u32 = 0
+    while k < o.operands.len {
+        let oe = run_id(cx, o.operands, k)
+        let v = eval(cx, oe)?
+        if flowing(cx) { return Ok(Value.Void) }
+        match v {
+            Value.Type(t) => oom(parts.push(t))?,
+            _ => return Err(Abort.Internal),
+        }
+        k = k +% 1
+    }
+    let ps = parts.as_slice()
+    let first = *(ps.get(0) ?? return Err(Abort.Internal))
+    let opk = type_op_kind(cx.ds.get_text(o.op))
+    var t: TypeId = NONE
+    if opk == 0 {
+        let le = o.length ?? return Err(Abort.Internal)
+        let n = eval(cx, le)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let len = match n {
+            Value.Int(i) => u64.try_from(i.to_i64() ?? return Err(Abort.Internal))
+                ?? return Err(Abort.Internal),
+            _ => return Err(Abort.Internal),
+        }
+        t = cx.ts.array(first, len)?
+    } else if opk == 1 {
+        t = cx.ts.slice(first, false)?
+    } else if opk == 2 {
+        t = cx.ts.raw_ptr(first, o.mut_, false)?
+    } else if opk == 3 {
+        let np = ps.len -% 1
+        let params = ps.slice(0, np) ?? return Err(Abort.Internal)
+        let ret = *(ps.get(np) ?? return Err(Abort.Internal))
+        t = cx.ts.fn_type(params, ret, false, false)?
+    } else if opk == 4 or opk == 5 {
+        for p in ps {
+            if p == types.NEVER {
+                let m = cx.ds.mark()
+                cx.ds.push(
+                    if opk == 4 {
+                        "cannot make `?never`"
+                    } else {
+                        "cannot make `an error union of never`"
+                    },
+                )?
+                let message = cx.ds.since(m)
+                return fail1(
+                    cx,
+                    "C009",
+                    message,
+                    Some(x.span),
+                    "no value of type `never` exists",
+                    None,
+                )
+            }
+        }
+        if opk == 4 {
+            t = cx.host.option_of(first)?
+        } else {
+            let second = *(ps.get(1) ?? return Err(Abort.Internal))
+            t = cx.host.result_of(first, second)?
+        }
+    }
+    if t == NONE { return Err(Abort.Internal) }
+    if types.type_parts(cx.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+        cx.ev.scratch.clear()
+        types.write_type(cx.ts, t, &mut cx.ev.scratch)?
+        var clipped = List(u8).init(cx.ds.alloc())
+        let cr = keys.clip_text(&mut clipped, cx.ev.scratch.as_slice(), keys.MAX_ARG_TEXT)
+        let m = cx.ds.mark()
+        let pr = cx.ds.push("the type `")
+        let pr2 = cx.ds.push(clipped.as_slice())
+        clipped.deinit()
+        match cr {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        pr?
+        pr2?
+        cx.ds.push("` has more than ")?
+        cx.ds.push_u64(types.MAX_TYPE_PARTS as u64)?
+        cx.ds.push(" parts")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "a type may have at most that many parts counted as a tree, so that compile time stays bounded (decisions D-153)",
+        )?
+        return fail1(cx, "C002", message, Some(x.span), "too large a type", Some(help))
+    }
+    Ok(Value.Type(t))
+}
+
+// port-partial: comptime.Evaluator.ev_dyn_call (8p in progress: done when PORTED.md lists 8p)
+/// A type constructor called with comptime arguments this code computed
+/// (decisions D-153): the host makes (or finds) the instance for their
+/// values, then it is called like any memoized call.
+fn ev_dyn_call(cx: &mut Cx, x: &HExpr, d: hir.HDynCall) Abort!Value {
+    var args = List(Value).init(cx.ds.alloc())
+    let ok = match eval_list(cx, d.args, &mut args) {
+        Ok(b) => b,
+        Err(e) => {
+            args.deinit()
+            return Err(e)
+        },
+    }
+    if not ok {
+        args.deinit()
+        return Ok(Value.Void)
+    }
+    let r = cx.host.dyn_instance(
+        &mut cx.ev.vals,
+        d.template,
+        args.as_slice(),
+        d.param_types,
+        x.span,
+    )
+    args.deinit()
+    let f = r?
+    if f == NONE { return Ok(abort(cx)) }  // reported
+    let none_a: [0]Value = []
+    call_function(cx, f, &none_a, x.span)
+}
+
+// port-partial: comptime.Evaluator.ev_reflect (8p in progress: done when PORTED.md lists 8p)
+/// A reflection member of a type this code computed (phase 4c, decisions
+/// D-154): sema answers it (`Checker.reflect_dynamic`).
+fn ev_reflect(cx: &mut Cx, x: &HExpr, r: hir.HReflect) Abort!Value {
+    let t = eval(cx, r.operand)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let ty = match t {
+        Value.Type(ty) => ty,
+        _ => return Err(Abort.Internal),
+    }
+    var arg: ?Value = None
+    match r.arg {
+        Some(a) => {
+            let v = eval(cx, a)?
+            if flowing(cx) { return Ok(Value.Void) }
+            arg = Some(v)
+        },
+        None => {},
+    }
+    match cx.host.reflect_dynamic(&mut cx.ev.vals, r.member, ty, arg, r.module, x.span)? {
+        Some(v) => Ok(v),
+        None => Ok(abort(cx)),  // reported
+    }
+}
+
+// port-partial: comptime.Evaluator.ev_type_expr (8p in progress: done when PORTED.md lists 8p)
+/// A `struct` / `enum` expression (decisions D-145, D-146): each evaluation
+/// makes a new nominal type (sema's `make_nominal`), its body seeing the
+/// values the visible comptime locals have now; in a memoized call (a type
+/// constructor), named like the call.
+fn ev_type_expr(cx: &mut Cx, e: ExprId, t: hir.HTypeExpr) Abort!Value {
+    var binds = List(LocalValue).init(cx.ds.alloc())
+    let r = type_expr_binds(cx, e, t, &mut binds)
+    binds.deinit()
+    r
+}
+
+fn type_expr_binds(
+    cx: &mut Cx,
+    e: ExprId,
+    t: hir.HTypeExpr,
+    binds: &mut List(LocalValue),
+) Abort!Value {
+    var k: u32 = 0
+    while k < t.locals.len {
+        let l = run_id(cx, t.locals, k)
+        k = k +% 1
+        let o = get_local(cx, l) ?? continue
+        if not cx.ev.vals.obj(o).alive { continue }
+        let v = memory.peek_quiet(&mut cx.ev.vals, o, ROOT)?
+        match v {
+            Value.Uninit => continue,
+            _ => {},
+        }
+        oom(binds.push(LocalValue { local: l, value: v }))?
+    }
+    let entry = top_frame(cx).memo
+    match cx.host.make_nominal(&mut cx.ev.vals, e, binds.as_slice(), entry)? {
+        Some(ty) => Ok(Value.Type(ty)),
+        None => Ok(abort(cx)),
+    }
 }
 
 // port-partial: comptime.Evaluator.ev_static (8p in progress: done when PORTED.md lists 8p)
@@ -1672,6 +1925,22 @@ fn ev_lit_agg(cx: &mut Cx, x: &HExpr, elems: IdRun, what: []u8) Abort!Value {
     list_agg(cx, x.ty, elems)
 }
 
+// port-partial: comptime.Evaluator.is_flat (8p in progress: done when PORTED.md lists 8p)
+/// Elements of `ty` (an array) are immutable scalars or handles (charmi0's
+/// `flat_memo` is a cache only: the answer is one kind lookup here).
+fn is_flat(cx: &Cx, ty: TypeId) bool {
+    match cx.ts.kind(ty) {
+        Ty.Array(a) => match cx.ts.kind(a.elem) {
+            Ty.Array(_) => false,
+            Ty.Struct(_) => false,
+            Ty.Tuple(_) => false,
+            Ty.Enum(_) => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 // port-partial: comptime.Evaluator.ev_array_repeat (8p in progress: done when PORTED.md lists 8p)
 fn ev_array_repeat(cx: &mut Cx, x: &HExpr, r: hir.HArrayRepeat) Abort!Value {
     let c = cells_of(cx, x.ty)?
@@ -1692,14 +1961,15 @@ fn ev_array_repeat(cx: &mut Cx, x: &HExpr, r: hir.HArrayRepeat) Abort!Value {
         Value.Agg(a) => a,
         _ => return Err(Abort.Internal),
     }
-    // is_flat: scalars are shared; aggregates copied (copy_value).
+    // Flat elements are shared; aggregates copied (copy_value).
+    let flat = is_flat(cx, x.ty)
     var k: u32 = 0
     var j: u32 = 0
     while k < count {
         var i: u32 = 0
         while i < bl {
             let v = cx.ev.vals.elem(ba, i as i64)
-            let c2 = copy_value(cx, v)?
+            let c2 = if flat { v } else { copy_value(cx, v)? }
             cx.ev.vals.set_elem(oa, j as i64, c2)
             j = j +% 1
             i = i +% 1
