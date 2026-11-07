@@ -112,6 +112,27 @@
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
 
+# `--charmc-only` (Phase 8 lanes, 2026-11-07): for a change that touches only
+# charmc/, tests/charmc/, docs/ and the charmc unit tests, every charmi0 stage
+# would re-prove unchanged Python.  This tier runs the charmc stages, the
+# charmc unit tests and fmt --check, and refuses (exit 2) when the branch or
+# the working tree changes anything else: those changes need the full tier.
+# master still gets a full run after each charmc push (the coordinator's).
+charmc_only=""
+if [ "${1:-}" = "--charmc-only" ]; then
+    charmc_only=1
+    shift
+    base=$(git merge-base HEAD origin/master 2>/dev/null) || { echo "ci.sh --charmc-only: no origin/master to diff against" >&2; exit 2; }
+    outside=$( { git diff --name-only "$base"; git diff --name-only HEAD; git ls-files --others --exclude-standard; } \
+        | sort -u | grep -v -E '^(charmc/|tests/charmc/|docs/|tests/unit/test_charmc_harness\.py$|tests/unit/test_dumps\.py$)' )
+    if [ -n "$outside" ]; then
+        echo "ci.sh --charmc-only: these changes are outside charmc/, tests/charmc/ and docs/; run the full ./ci.sh:" >&2
+        echo "$outside" | sed 's/^/  /' >&2
+        exit 2
+    fi
+    echo "ci.sh: CHARMC-ONLY TIER: charmc-build, charmc (vs charmi0), charmc unit tests, fmt --check"
+fi
+
 quick=""
 if [ "${1:-}" = "--quick" ]; then
     quick=1
@@ -134,7 +155,9 @@ fi
 # only with CHARMI_CI_CHARMC=1.  Their added wall time must stay within the
 # `corpus` stage's (a WARN at the end otherwise).
 charmc_stages=""
-if [ -n "$quick" ]; then
+if [ -n "$charmc_only" ]; then
+    charmc_stages=1
+elif [ -n "$quick" ]; then
     [ "${CHARMI_CI_CHARMC:-}" = "1" ] && charmc_stages=1
 else
     [ "${CHARMI_CI_CHARMC:-}" = "0" ] || charmc_stages=1
@@ -266,7 +289,10 @@ if [ -n "$charmc_stages" ]; then
     start charmc_build "charmc-build" sh tools/ci_charmc.sh build
     start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
 fi
-if [ -n "$quick" ]; then
+if [ -n "$charmc_only" ]; then
+    start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_harness tests.unit.test_dumps
+    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt charmc
+elif [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     start std "std -O0" uv run charmi0 test std
     # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
@@ -320,7 +346,7 @@ else
     start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
 fi
 
-if [ -n "$quick" ]; then
+if [ -n "$quick" ] || [ -n "$charmc_only" ]; then
     :
 elif [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
     echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
@@ -349,7 +375,7 @@ for name in $stages; do
     report "$name"
 done
 
-if [ -z "$quick" ]; then
+if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     # Serial, after everything above: nothing else competes for the CPU
     # the performance tests time.
     start performance "performance (serial)" uv run --group bindgen python tests/run_tests.py --perf

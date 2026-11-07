@@ -19,6 +19,12 @@ it too. Lower `CHARMI_CI_JOBS` rather than raising the cap on a smaller machine.
 
 ## Test tiers
 
+Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/`
+(plus tests/unit/test_charmc_harness.py and test_dumps.py) runs `./ci.sh --charmc-only` instead of the full tier:
+the charmc stages, the charmc unit tests and `fmt --check`, a few minutes instead of ~22.  The script refuses
+(exit 2, listing the files) when anything else changed (charmi0, std, the corpus, tools): those commits run the
+full `./ci.sh`.  master gets a full run after charmc pushes, so interactions are still caught.
+
 Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide and
 performance tests, std at -O0; about a minute) or targeted tests
 (`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). Full `./ci.sh`
