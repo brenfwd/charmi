@@ -12,6 +12,11 @@
 // shared byte buffer `buf`.
 
 import diagnostics.Abort
+import hir
+import hir.HPatKind
+import hir.Hir
+import hir.IntVal
+import hir.PatId
 import ids.TypeId
 import std.collections.List
 import std.collections.Map
@@ -21,76 +26,19 @@ import types.Bound
 import types.Ty
 import types.Types
 
-// -- TEMP(8k): HIR patterns ---------------------------------------------------
-// TEMP(8k): 8g's hir.HPattern replaces this narrow arena (the patterns
-// patterns.py reads: `HPatWild`, `HPatBind`, `HPatLit.value`,
-// `HPatVariant.variant` / `.sub`, `HPatTuple.elems`, `HPatStruct.fields`).
+// The HIR patterns are 8g's arena (`hir.Hir`): `Pats` is its name here.
+pub const Pats = Hir
 
-/// A pattern of a `Pats` arena.
-pub const PatId = u32
-
-/// A run of `Pats.subs`.
-pub const PatRun = struct {
-    pub start: u32,
-    pub len: u32,
-}
-
-pub const VariantPat = struct {
-    pub variant: u32,
-    /// None: no sub-pattern (a wildcard if the variant has a payload).
-    pub sub: ?PatId,
-}
-
-pub const HPat = enum {
-    Wild,
-    Bind,
-    Lit(Bound),
-    Variant(VariantPat),
-    Tuple(PatRun),
-    Struct(PatRun),
-}
-
-pub const Pats = linear struct {
-    pub pats: List(HPat),
-    pub subs: List(?PatId),
-
-    pub fn init(alloc: Allocator) Pats {
-        Pats { pats: List(HPat).init(alloc), subs: List(?PatId).init(alloc) }
-    }
-
-    pub fn deinit(self: Self) void {
-        let Pats { pats, subs } = self
-        pats.deinit()
-        subs.deinit()
-    }
-
-    pub fn add(self: &mut Self, p: HPat) Abort!PatId {
-        let id = u32.try_from(self.pats.len()) ?? return Err(Abort.Internal)
-        types.oom(self.pats.push(p))?
-        Ok(id)
-    }
-
-    pub fn run(self: &mut Self, xs: []?PatId) Abort!PatRun {
-        let start = u32.try_from(self.subs.len()) ?? return Err(Abort.Internal)
-        let len = u32.try_from(xs.len) ?? return Err(Abort.Internal)
-        types.oom(self.subs.extend_from_slice(xs))?
-        Ok(PatRun { start: start, len: len })
-    }
-
-    pub fn get(self: &Self, p: PatId) HPat {
-        match self.pats.get(p as usize) {
-            Some(x) => *x,
-            None => HPat.Wild,
-        }
-    }
-
-    pub fn subs_of(self: &Self, r: PatRun) []?PatId {
-        let a = r.start as usize
-        self.subs.as_slice().slice(a, a +% (r.len as usize)) ?? &NO_PATS
+fn pat_kind(ps: &Pats, p: PatId) ?HPatKind {
+    match ps.pat(p) {
+        Some(x) => Some(x.kind),
+        None => None,
     }
 }
 
 const NO_PATS: [0]?PatId = []
+
+fn lit_bound(v: IntVal) Bound { Bound { neg: v.neg, mag: v.mag } }
 
 // -- constructors ---------------------------------------------------------------
 
@@ -128,43 +76,50 @@ fn key_in(k: Key, xs: []Key) bool {
 fn wild_p(ps: &Pats, p: ?PatId) bool {
     match p {
         None => true,
-        Some(id) => match ps.get(id) {
-            HPat.Wild => true,
-            HPat.Bind => true,
+        Some(id) => match pat_kind(ps, id) {
+            Some(HPatKind.Wild) => true,
+            Some(HPatKind.Bind(_)) => true,
+            None => true,
             _ => false,
         },
     }
 }
 
-// port-partial: patterns.is_wild (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.is_wild (8k in progress)
 pub fn is_wild(ps: &Pats, p: ?PatId) bool { wild_p(ps, p) }
 
-// port-partial: patterns.head_ctor (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.head_ctor (8k in progress)
 /// The constructor at the root of the non-wildcard pattern `p`.
 pub fn head_ctor(ps: &Pats, p: ?PatId) Abort!Key {
     let id = p ?? return Err(Abort.Internal)
-    match ps.get(id) {
-        HPat.Lit(v) => Ok(Key.Lit(v)),
-        HPat.Variant(v) => Ok(Key.Variant(v.variant)),
-        HPat.Tuple(_) => Ok(Key.Tuple),
-        HPat.Struct(_) => Ok(Key.Struct),
+    match pat_kind(ps, id) {
+        Some(HPatKind.Lit(v)) => Ok(Key.Lit(lit_bound(v.value))),
+        Some(HPatKind.Variant(v)) => Ok(
+            Key.Variant(u32.try_from(v.variant) ?? return Err(Abort.Internal)),
+        ),
+        Some(HPatKind.Tuple(_)) => Ok(Key.Tuple),
+        Some(HPatKind.Struct(_)) => Ok(Key.Struct),
         _ => Err(Abort.Internal),
     }
 }
 
-// port-partial: patterns.sub_patterns (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.sub_patterns (8k in progress)
 fn sub_patterns(ps: &Pats, p: ?PatId, arity: u32, out: &mut List(?PatId)) Abort!void {
     let id = p ?? return Ok({})
-    match ps.get(id) {
-        HPat.Variant(v) => if arity != 0 { types.oom(out.push(v.sub))? },
-        HPat.Tuple(r) => types.oom(out.extend_from_slice(ps.subs_of(r)))?,
-        HPat.Struct(r) => types.oom(out.extend_from_slice(ps.subs_of(r)))?,
+    match pat_kind(ps, id) {
+        Some(HPatKind.Variant(v)) => if arity != 0 { types.oom(out.push(v.sub))? },
+        Some(HPatKind.Tuple(t)) => {
+            for x in ps.ids_of(t.elems) { types.oom(out.push(Some(x)))? }
+        },
+        Some(HPatKind.Struct(t)) => {
+            for x in ps.ids_of(t.fields) { types.oom(out.push(Some(x)))? }
+        },
         _ => {},
     }
     Ok({})
 }
 
-// port-partial: patterns.Ctor (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.Ctor (8k in progress)
 /// A constructor with the types of its sub-columns (a run of
 /// `Ctors.tys`).
 pub const Ctor = struct {
@@ -173,7 +128,7 @@ pub const Ctor = struct {
     pub len: u32,
 }
 
-// port-partial: patterns.Ctor.__init__ (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.Ctor.__init__ (8k in progress)
 fn ctor(key: Key, start: usize, len: usize) Ctor {
     Ctor { key: key, start: start.truncate(u32), len: len.truncate(u32) }
 }
@@ -207,7 +162,7 @@ pub const Ctors = linear struct {
 
 const NO_TYS: [0]TypeId = []
 
-// port-partial: patterns.Ctor.arity (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.Ctor.arity (8k in progress)
 fn arity(c: Ctor) u32 { c.len }
 
 fn next_bound(b: Bound) Bound {
@@ -250,7 +205,7 @@ pub fn new_ctors(alloc: Allocator) Ctors {
     Ctors { known: true, list: List(Ctor).init(alloc), tys: List(TypeId).init(alloc) }
 }
 
-// port-partial: patterns.all_ctors (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.all_ctors (8k in progress)
 /// Every constructor of `ty` into the empty `c` (`known` false: too many
 /// to list, only a wildcard covers it).
 pub fn fill_ctors(ts: &mut Types, ty: TypeId, c: &mut Ctors) Abort!void {
@@ -304,7 +259,7 @@ pub fn fill_ctors(ts: &mut Types, ty: TypeId, c: &mut Ctors) Abort!void {
     Ok({})
 }
 
-// port-partial: patterns.column_ctors (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.column_ctors (8k in progress)
 /// Distinct constructors at the head of the rows, in order.
 fn column_ctors(ps: &Pats, cells: []?PatId, w: usize, out: &mut List(Key)) Abort!void {
     var i: usize = 0
@@ -319,10 +274,10 @@ fn column_ctors(ps: &Pats, cells: []?PatId, w: usize, out: &mut List(Key)) Abort
     Ok({})
 }
 
-// port-partial: patterns.is_complete (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.is_complete (8k in progress)
 fn is_complete(present: []Key, ctors: &Ctors) bool { ctors.keys_complete(present) }
 
-// port-partial: patterns.specialize (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.specialize (8k in progress)
 fn specialize(
     ps: &Pats,
     cells: []?PatId,
@@ -351,7 +306,7 @@ fn specialize(
     Ok(n)
 }
 
-// port-partial: patterns.wild_row (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.wild_row (8k in progress)
 fn wild_row(n: u32, out: &mut List(?PatId)) Abort!void {
     var i: u32 = 0
     while i < n {
@@ -361,7 +316,7 @@ fn wild_row(n: u32, out: &mut List(?PatId)) Abort!void {
     Ok({})
 }
 
-// port-partial: patterns.default_rows (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.default_rows (8k in progress)
 fn default_rows(ps: &Pats, cells: []?PatId, w: usize, out: &mut List(?PatId)) Abort!usize {
     var n: usize = 0
     var i: usize = 0
@@ -377,7 +332,7 @@ fn default_rows(ps: &Pats, cells: []?PatId, w: usize, out: &mut List(?PatId)) Ab
     Ok(n)
 }
 
-// port-partial: patterns.all_wild (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.all_wild (8k in progress)
 fn all_wild(ps: &Pats, row: []?PatId) bool {
     for p in row {
         if not is_wild(ps, p) { return false }
@@ -387,7 +342,7 @@ fn all_wild(ps: &Pats, row: []?PatId) bool {
 
 // -- inhabitedness (D-073) --------------------------------------------------------
 
-// port-partial: patterns.inhabited (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.inhabited (8k in progress)
 /// False if no value of `ty` can exist: `never`, an enum without variants,
 /// an enum whose every variant has an uninhabited payload, a tuple or
 /// struct with an uninhabited field, a non-empty array of an uninhabited
@@ -406,7 +361,7 @@ fn memo_put(memo: &mut Map(u32, bool), k: u32, v: bool) Abort!void {
     }
 }
 
-// port-partial: patterns._inhabited (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns._inhabited (8k in progress)
 /// `memo`: type id -> answer for the nominal types of this query (a type
 /// still being explored counts as inhabited).
 @recursive(max_depth = 4096)
@@ -475,7 +430,7 @@ fn inhabited_in(ts: &mut Types, ty: TypeId, memo: &mut Map(u32, bool)) Abort!boo
     }
 }
 
-// port-partial: patterns.ctor_inhabited (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.ctor_inhabited (8k in progress)
 fn ctor_inhabited(ts: &mut Types, ctors: &Ctors, c: Ctor, alloc: Allocator) Abort!bool {
     var i: u32 = 0
     while i < c.len {
@@ -491,14 +446,14 @@ fn ctor_inhabited(ts: &mut Types, ctors: &Ctors, c: Ctor, alloc: Allocator) Abor
 // Reachability counts the values of uninhabited types as if they existed
 // (D-073): an empty enum is an opaque type here (only a wildcard covers it).
 
-// port-partial: patterns.useful_ctors (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.useful_ctors (8k in progress)
 fn useful_ctors(ts: &mut Types, ty: TypeId, c: &mut Ctors) Abort!void {
     fill_ctors(ts, ty, c)?
     if c.known and c.list.len() == 0 { c.known = false }
     Ok({})
 }
 
-// port-partial: patterns.Item (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.Item (8k in progress)
 /// The items of a sequential usefulness problem: `cells` (rows of
 /// `tys.len` entries) with one `query` flag per row.
 pub const Items = linear struct {
@@ -516,7 +471,7 @@ pub const Items = linear struct {
     }
 }
 
-// port-partial: patterns.Item.__init__ (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.Item.__init__ (8k in progress)
 fn add_item(it: &mut Items, row: []?PatId, query: bool) Abort!void {
     types.oom(it.cells.extend_from_slice(row))?
     types.oom(it.query.push(query))
@@ -544,7 +499,7 @@ fn merge(res: &mut List(bool), base: usize, origin: []usize, sub: []bool) void {
 
 fn flag(xs: []bool, i: usize) bool { *(xs.get(i) ?? return false) }
 
-// port-partial: patterns.seq_useful (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.seq_useful (8k in progress)
 /// For each item `j`: true if `query[j]` and some value its row matches is
 /// matched by no earlier row.  Run for all items at once (D-074): at each
 /// column the items are grouped by their head constructor.  `res` gets one
@@ -818,7 +773,7 @@ fn default_items(
     seq_useful(ts, ps, sub.cells.as_slice(), sub.query.as_slice(), rest_tys, subres, alloc)
 }
 
-// port-partial: patterns.useful (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.useful (8k in progress)
 /// True if some value matched by the row `v` is matched by no row of
 /// `rows` (flattened, `tys.len` wide).
 pub fn useful(
@@ -861,7 +816,7 @@ fn useful_in(
     Ok(flag(res.as_slice(), nrows))
 }
 
-// port-partial: patterns.ctor_subtypes (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.ctor_subtypes (8k in progress)
 fn ctor_subtypes(ts: &mut Types, ty: TypeId, key: Key, out: &mut List(TypeId)) Abort!void {
     match key {
         Key.Variant(kk) => {
@@ -916,7 +871,7 @@ fn put_piece(buf: &mut List(u8), s: []u8) Abort!Piece {
     Ok(Piece { start: start, len: len })
 }
 
-// port-partial: patterns.witness (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.witness (8k in progress)
 /// Pattern texts (one per column, pushed to `out`) of values no row
 /// matches: true, or false if the rows are exhaustive.  Only inhabited
 /// values count (D-073).  `n` is the number of rows (`cells` holds
@@ -1032,7 +987,7 @@ fn witness_in(
     Ok(true)
 }
 
-// port-partial: patterns.covers_inhabited (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.covers_inhabited (8k in progress)
 /// Every constructor of the column that can hold a value is present.
 fn covers_inhabited(ts: &mut Types, present: []Key, ctors: &Ctors, alloc: Allocator) Abort!bool {
     if not ctors.known { return Ok(false) }
@@ -1042,7 +997,7 @@ fn covers_inhabited(ts: &mut Types, present: []Key, ctors: &Ctors, alloc: Alloca
     Ok(true)
 }
 
-// port-partial: patterns.missing_text (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.missing_text (8k in progress)
 /// A constructor of `ty` not in `present`, with wildcard sub-patterns; for
 /// a wide integer column a value not listed.
 fn missing_text(
@@ -1106,7 +1061,7 @@ fn bound_piece(buf: &mut List(u8), v: Bound, alloc: Allocator) Abort!Piece {
     p
 }
 
-// port-partial: patterns.ctor_text (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.ctor_text (8k in progress)
 fn ctor_text(
     ts: &mut Types,
     ty: TypeId,
@@ -1239,7 +1194,7 @@ fn ctor_text_in(
 
 // -- entry points -----------------------------------------------------------------
 
-// port-partial: patterns.missing_pattern (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.missing_pattern (8k in progress)
 /// A pattern text (appended to `out`) for values of `ty` that none of
 /// `alternatives` matches: true, or false if they are exhaustive.
 pub fn missing_pattern(
@@ -1268,7 +1223,7 @@ pub fn missing_pattern(
     Ok(found)
 }
 
-// port-partial: patterns.unreachable_alternatives (8k in progress; HIR patterns are a TEMP arena until 8g)
+// port-partial: patterns.unreachable_alternatives (8k in progress)
 /// Indices (pushed to `out`) of the alternatives that match no value the
 /// alternatives before them leave unmatched.
 pub fn unreachable_alternatives(
@@ -1312,6 +1267,8 @@ fn unreachable_in(
 
 // -- tests (tests/unit/test_phase2b.py `PatternMatrixTests`) ----------------------
 
+import diagnostics
+import diagnostics.Span
 import std.heap
 import std.mem
 import std.testing
@@ -1334,15 +1291,27 @@ fn expect_text(out: &mut List(u8), want: []u8) Abort!void {
     Ok({})
 }
 
+fn sp0() Span { Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE } }
+
+fn tadd(ps: &mut Pats, k: HPatKind) Abort!PatId { ps.add_pat(sp0(), types.VOID, k) }
+
+fn tlit(ps: &mut Pats, v: u128) Abort!PatId {
+    tadd(ps, HPatKind.Lit(hir.HPatLit { value: IntVal { neg: false, mag: v } }))
+}
+
+fn tvar(ps: &mut Pats, k: u32, sub: ?PatId) Abort!PatId {
+    tadd(ps, HPatKind.Variant(hir.HPatVariant { variant: k as i64, sub: sub }))
+}
+
 fn matrix_cases(ts: &mut Types, ps: &mut Pats, out: &mut List(u8)) Abort!void {
     let ob = types.make_option(ts, types.BOOL)?
-    let t1 = ps.add(HPat.Lit(b(1)))?
-    let f0 = ps.add(HPat.Lit(b(0)))?
-    let wb = ps.add(HPat.Wild)?
-    let some_t = ps.add(HPat.Variant(VariantPat { variant: types.SOME_VARIANT, sub: Some(t1) }))?
-    let some_f = ps.add(HPat.Variant(VariantPat { variant: types.SOME_VARIANT, sub: Some(f0) }))?
-    let some_w = ps.add(HPat.Variant(VariantPat { variant: types.SOME_VARIANT, sub: Some(wb) }))?
-    let none = ps.add(HPat.Variant(VariantPat { variant: types.NONE_VARIANT, sub: None }))?
+    let t1 = tlit(ps, 1)?
+    let f0 = tlit(ps, 0)?
+    let wb = tadd(ps, HPatKind.Wild)?
+    let some_t = tvar(ps, types.SOME_VARIANT, Some(t1))?
+    let some_f = tvar(ps, types.SOME_VARIANT, Some(f0))?
+    let some_w = tvar(ps, types.SOME_VARIANT, Some(wb))?
+    let none = tvar(ps, types.NONE_VARIANT, None)?
     miss(ts, ps, &[Some(some_t), Some(none)], ob, out)?
     expect_text(out, "Some(false)")?
     miss(ts, ps, &[Some(some_w)], ob, out)?
@@ -1354,16 +1323,16 @@ fn matrix_cases(ts: &mut Types, ps: &mut Pats, out: &mut List(u8)) Abort!void {
     miss(ts, ps, &NO_PATS, ob, out)?
     expect_text(out, "_")?
     // integers need a wildcard unless 8-bit and complete
-    let i0 = ps.add(HPat.Lit(b(0)))?
-    let i1 = ps.add(HPat.Lit(b(1)))?
-    let i3 = ps.add(HPat.Lit(b(3)))?
+    let i0 = tlit(ps, 0)?
+    let i1 = tlit(ps, 1)?
+    let i3 = tlit(ps, 3)?
     miss(ts, ps, &[Some(i0), Some(i1), Some(i3)], types.I32, out)?
     expect_text(out, "2")?
     var all_u8 = List(?PatId).init(heap.page())
     var v: u128 = 0
     var r: Abort!void = Ok({})
     while v < 256 {
-        match ps.add(HPat.Lit(b(v))) {
+        match tlit(ps, v) {
             Ok(p) => { r = types.oom(all_u8.push(Some(p))) },
             Err(e) => { r = Err(e) },
         }
@@ -1378,17 +1347,17 @@ fn matrix_cases(ts: &mut Types, ps: &mut Pats, out: &mut List(u8)) Abort!void {
     r?
     // tuples and structs
     let tt = ts.tuple(&[types.BOOL, types.BOOL])?
-    let r1 = ps.run(&[Some(t1), Some(wb)])?
-    let r2 = ps.run(&[Some(wb), Some(t1)])?
-    let p1 = ps.add(HPat.Tuple(r1))?
-    let p2 = ps.add(HPat.Tuple(r2))?
+    let r1 = ps.run(&[t1, wb])?
+    let r2 = ps.run(&[wb, t1])?
+    let p1 = tadd(ps, HPatKind.Tuple(hir.HPatTuple { elems: r1, drain_item: false }))?
+    let p2 = tadd(ps, HPatKind.Tuple(hir.HPatTuple { elems: r2, drain_item: false }))?
     miss(ts, ps, &[Some(p1), Some(p2)], tt, out)?
     expect_text(out, "(false, false)")?
     let st = ts.new_struct("P")?
     ts.add_field(st, "a", types.BOOL, None, false, false)?
     ts.add_field(st, "b", types.U8, None, false, false)?
-    let rs = ps.run(&[Some(t1), Some(wb)])?
-    let sp = ps.add(HPat.Struct(rs))?
+    let rs = ps.run(&[t1, wb])?
+    let sp = tadd(ps, HPatKind.Struct(hir.HPatStruct { struct_: st, fields: rs }))?
     miss(ts, ps, &[Some(sp)], st, out)?
     expect_text(out, "P { a: false, b: _ }")?
     // unreachable alternatives
@@ -1424,7 +1393,7 @@ fn matrix_cases(ts: &mut Types, ps: &mut Pats, out: &mut List(u8)) Abort!void {
 
 test "pattern matrices (PatternMatrixTests)" {
     var ts = Types.init(heap.page())?
-    var ps = Pats.init(heap.page())
+    var ps = Hir.init(heap.page())
     var out = List(u8).init(heap.page())
     let r = matrix_cases(&mut ts, &mut ps, &mut out)
     let ok = r.is_ok()
