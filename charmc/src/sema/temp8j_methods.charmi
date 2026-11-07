@@ -10,6 +10,7 @@ import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
+import diagnostics
 import hir
 import hir.HExprKind
 import ids.NodeId
@@ -17,7 +18,23 @@ import ids.TypeId
 import sema.body.BodyChecker
 import sema.core
 import sema.expr
+import ids
+import reflect as rf
+import resolve
+import sema.calls
+import sema.constrained
+import sema.coerce
+import sema.ct_for
+import sema.defaults
 import sema.helpers
+import sema.macro_check
+import sema.reflect_body
+import sema.reflect_check
+import sema.signatures
+import sema.temp8j_variants as tv
+import sema.variants
+import sema.vecops
+import std.mem
 import sema.state
 import sema.state.Checker
 import sema.temp8j_coerce.ExprId
@@ -173,9 +190,9 @@ pub fn type_value(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?TypeId {
 /// TEMP(8h): `self.c.foreign(t)`.
 pub fn foreign(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool { Ok(visibility.foreign(ck, t)) }
 
-/// TEMP(8h): `self.require_unsafe(what, span)` (8j calls).
+/// `self.require_unsafe(what, span)` (8j calls).
 pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, sp: Span) Abort!void {
-    Ok({})
+    calls.require_unsafe(ck, bc, what, sp)
 }
 
 /// TEMP(8i): an associated symbol of a struct or enum: `st.assoc.get(name)`.
@@ -184,7 +201,16 @@ pub const AssocSym = struct {
     pub is_fn: bool,
 }
 
-pub fn assoc_get(ck: &mut Checker, bc: &mut BodyChecker, st: TypeId, name: Text) ?AssocSym { None }
+pub fn assoc_get(ck: &mut Checker, bc: &mut BodyChecker, st: TypeId, name: Text) ?AssocSym {
+    let s = macro_check.assoc_lookup(ck, st, ck.ds.get_text(name)) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => Some(AssocSym { sym: s, is_fn: true }),
+            _ => Some(AssocSym { sym: s, is_fn: false }),
+        },
+        None => None,
+    }
+}
 
 /// TEMP(8i): `asym.self_kind` after `self.c.ensure_declared(asym, span)`:
 /// None if not declared; Some(None) for no receiver; else "value" / "ref"
@@ -194,7 +220,20 @@ pub fn ensure_declared_self_kind(
     bc: &mut BodyChecker,
     sym: u32,
     sp: Span,
-) Abort!??[]u8 { Ok(None) }
+) Abort!??[]u8 {
+    if not signatures.ensure_declared(ck, sym, Some(sp))? { return Ok(None) }
+    let sk = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.self_kind,
+            _ => 0,
+        },
+        None => 0,
+    }
+    if sk == 1 { return Ok(Some(Some("ref"))) }
+    if sk == 2 { return Ok(Some(Some("mut"))) }
+    if sk == 3 { return Ok(Some(Some("value"))) }
+    Ok(Some(None))
+}
 
 /// TEMP(8i): `self.check_assoc_visibility(st, asym, name, span)`.
 pub fn check_assoc_visibility(
@@ -205,7 +244,17 @@ pub fn check_assoc_visibility(
     name: Text,
     sp: Span,
 ) Abort!void {
-    Ok({})
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = constrained.check_assoc_visibility(ck, bc, st, sym, nb.as_slice(), sp)
+    nb.deinit()
+    r
 }
 
 /// TEMP(8i): `asym.qual_name`, the declaration's `self` parameter position
@@ -216,7 +265,53 @@ pub fn self_param_info(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) (
     ?TypeId,
     bool,
 ) {
-    (Text { start: 0, len: 0 }, None, None, false)
+    let none: (Text, ?u32, ?TypeId, bool) = (Text { start: 0, len: 0 }, None, None, false)
+    let x = match ck.res.sym(sym) {
+        Some(x) => *x,
+        None => return none,
+    }
+    let f = match x.kind {
+        resolve.SymKind.Fn(f) => f,
+        _ => return none,
+    }
+    var pos: ?u32 = None
+    match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => {
+                var i: u32 = 0
+                for pid in ck.ast.list(d.params) {
+                    match ck.ast.get(pid) {
+                        Some(pn) => match pn.kind {
+                            ast.Kind.Param(p) => {
+                                if pos.is_none() and mem.eql(u8, ck.ast.name(p.name), "self") {
+                                    pos = Some(i)
+                                }
+                            },
+                            _ => {},
+                        },
+                        None => {},
+                    }
+                    i = i +% 1
+                }
+            },
+            _ => return none,
+        },
+        None => return none,
+    }
+    var ty: ?TypeId = None
+    if f.hfn != ids.NONE {
+        match ck.hir.func(f.hfn) {
+            Some(h) => match ck.hir.ids_of(h.params).get(0) {
+                Some(l0) => match ck.hir.local(*l0) {
+                    Some(lo) => { ty = Some(lo.ty) },
+                    None => {},
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    (f.qual_name, pos, ty, true)
 }
 
 /// TEMP(8j calls): `self.finish_fn_call(e, sym, pre)`.
@@ -227,25 +322,27 @@ pub fn finish_fn_call(
     sym: u32,
     pre: []ExprId,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_methods.finish_fn_call")?
-    Err(Abort.CompileError)
+    calls.finish_fn_call(ck, bc, e, sym, pre)
 }
 
-/// TEMP(8j calls): `self.call_value(e, fh)`.
+/// `self.call_value(e, fh)`.
 pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, fh: ExprId) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_methods.call_value")?
-    Err(Abort.CompileError)
+    calls.call_value(ck, bc, e, fh)
 }
 
 /// TEMP(8j calls): `self.is_callable_type(t)`.
-pub fn is_callable_type(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool { Ok(false) }
+pub fn is_callable_type(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool {
+    calls.is_callable_type(ck, bc, t)
+}
 
-/// TEMP(8j calls): `self.auto_deref(recv)`.
-pub fn auto_deref(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!ExprId { Ok(h) }
+/// `self.auto_deref(recv)`.
+pub fn auto_deref(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!ExprId {
+    calls.auto_deref(ck, bc, h)
+}
 
-/// TEMP(8j calls): `self.warn_unexpanded_macro(callee)`.
+/// `self.warn_unexpanded_macro(callee)`.
 pub fn warn_unexpanded_macro(ck: &mut Checker, bc: &mut BodyChecker, callee: NodeId) Abort!void {
-    Ok({})
+    calls.warn_unexpanded_macro(ck, bc, callee)
 }
 
 /// TEMP(8h): `self.c.field_visible(st, k)` / `report_private_field`.
@@ -262,29 +359,198 @@ pub fn report_private_field(
 
 // ---- 8o / 8r / 8s callees: reflection, meta, constrained generics ----
 
-/// TEMP(8s): the reflection, binding and constrained-generic branches at
-/// the start of `check_assoc_call` (sema.py ~16618-16637: `satisfies`,
-/// `find_binding` / `bound_assoc_call`, `constrained_assoc_call`,
-/// `constrained_misuse`, `check_vector_assoc`); Some if one applied.
+fn in_names(names: [][]u8, s: []u8) bool {
+    for x in names {
+        if mem.eql(u8, x, s) { return true }
+    }
+    false
+}
+
+/// The `ast.Field` of the callee of the call `e`: its node, parts and a
+/// copy of its name.
+fn callee_field(ck: &Checker, e: NodeId) ?(ast.NodeId, ast.Field) {
+    let n = ck.ast.get(ast.NodeId { i: e }) ?? return None
+    let c = match n.kind {
+        ast.Kind.Call(c) => c,
+        _ => return None,
+    }
+    let callee = helpers.unparen(&ck.ast, c.callee)
+    let cn = ck.ast.get(callee) ?? return None
+    match cn.kind {
+        ast.Kind.Field(f) => Some((callee, f)),
+        _ => None,
+    }
+}
+
+fn name_list(ck: &mut Checker, f: ast.Field) Abort!List(u8) {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ast.names.get(f.name)) {
+        Ok(_) => Ok(nb),
+        Err(_) => {
+            nb.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// `` `name` ``.
+fn quoted(ck: &mut Checker, name: []u8) Abort!List(u8) {
+    var wb = List(u8).init(ck.alloc)
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match wb.extend_from_slice(name) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    Ok(wb)
+}
+
+// port-partial: sema.BodyChecker.check_assoc_call (the reflection, binding and constrained-generic branches before the built-in `try_from`)
+/// Some if one applied (sema.py ~16618-16637).
 pub fn assoc_call_special(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
     tp: TypeId,
-) Abort!?ExprId { Ok(None) }
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = assoc_special_in(ck, bc, e, cnode, f, tp, nb.as_slice())
+    nb.deinit()
+    r
+}
 
-/// TEMP(8o): the reflection-member branch of `check_assoc_call` (`has`, or
-/// T003 "is a reflection member"): Some if the name is a reflection member
-/// not hidden by the type.
+fn assoc_special_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    f: ast.Field,
+    tp: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let node = ast.NodeId { i: e }
+    if mem.eql(u8, name, "satisfies") and not reflect_check.hides_reflection(ck, tp, "satisfies") {
+        return Ok(Some(reflect_body.check_reflect_satisfies(ck, bc, e, cnode.i, Some(tp), None)?))  // spec 3.2 (D-198)
+    }
+    match constrained.find_binding(ck, bc, node) {
+        Some(b) => match constrained.bound_assoc_call(ck, bc, node, f, tp, b)? {
+            Some(h) => return Ok(Some(h)),  // what the definition check bound (D-199)
+            None => {},
+        },
+        None => {},
+    }
+    let cons = types.constraint_of(&ck.ts, tp)
+    match cons {
+        Some(it) => {
+            let spec = in_names(&rf.SPEC_MEMBERS, name)
+            if not (spec and constrained.param_member(ck, bc, tp, name)?.is_none()) {
+                return Ok(Some(constrained.constrained_assoc_call(ck, bc, node, f, tp, it)?))  // `W.m(x)` (D-196)
+            }
+        },
+        None => {},
+    }
+    if types.is_closed_param(&ck.ts, tp) and cons.is_none() and not in_names(&rf.MEMBERS, name) {
+        var wb = quoted(ck, name)?
+        let rr = constrained.constrained_misuse(ck, tp, wb.as_slice(), f.name_span)  // `S.Item.m(x)` (D-199)
+        wb.deinit()
+        let _ = rr?
+        let c = mcall(ck, bc, e)
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    match ck.ts.kind(tp) {
+        types.Ty.Vector(_) => if not in_names(&rf.MEMBERS, name) {
+            let call = match ck.ast.get(node) {
+                Some(n) => match n.kind {
+                    ast.Kind.Call(c) => c,
+                    _ => return Err(Abort.Internal),
+                },
+                None => return Err(Abort.Internal),
+            }
+            return Ok(Some(vecops.check_vector_assoc(ck, bc, node, call, f, tp)?))  // `V.splat(x)`, ... (spec 3.6)
+        },
+        _ => {},
+    }
+    Ok(None)
+}
+
+/// The reflection-member branch of `check_assoc_call` (`has`, or T003 "is a
+/// reflection member"): Some if the name is a reflection member not hidden
+/// by the type.
 pub fn assoc_call_reflect(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
     tp: TypeId,
-) Abort!?ExprId { Ok(None) }
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = assoc_reflect_in(ck, bc, e, cnode, tp, nb.as_slice())
+    nb.deinit()
+    r
+}
 
-/// TEMP(8s): `self.constrained_member(tp, name)` is a fn with a default:
-/// the default instance (`self.c.default_instance`), Some(None) if that
+fn assoc_reflect_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    tp: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    if not in_names(&rf.MEMBERS, name) or reflect_check.hides_reflection(ck, tp, name) {
+        return Ok(None)
+    }
+    if mem.eql(u8, name, "has") {
+        return Ok(Some(reflect_body.check_reflect_has(ck, bc, e, cnode.i, Some(tp), None)?))  // phase 4c (D-154)
+    }
+    let c = mcall(ck, bc, e)
+    var k: usize = 0
+    var mty: []u8 = ""
+    for m in rf.MEMBERS {
+        match rf.MEMBER_TYPES.get(k) {
+            Some(t) => if mem.eql(u8, m, name) { mty = *t },
+            None => {},
+        }
+        k = k +% 1
+    }
+    state.say(ck, "`")?
+    state.say_source(ck, c.callee_span)?
+    state.say(ck, "` is a reflection member of type `")?
+    state.say(ck, mty)?
+    state.say(ck, "`, not a function")?
+    let m = state.take(ck)?
+    state.say(ck, "remove the parentheses: `")?
+    state.say_source(ck, c.callee_span)?
+    state.say(ck, "` (spec 3.2, decisions D-154)")?
+    let hp = state.take(ck)?
+    let l = state.txt(ck, "not a function")?
+    state.error_full(ck, "T003", m, Some(c.callee_span), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+    variants.infer_unused_args(ck, bc, c.args)?
+    Ok(Some(expr.err_expr(ck, c.span)?))
+}
+
+const NO_LABELS: [0]diagnostics.Label = []
+const NO_NOTES: [0]Text = []
+
+// port-partial: sema.BodyChecker.check_assoc_call (`constrained_member(tp, name)` is a fn with a default)
+/// The default instance (`self.c.default_instance`), Some(None) if that
 /// failed, None without one.
 pub fn default_instance(
     ck: &mut Checker,
@@ -292,11 +558,41 @@ pub fn default_instance(
     tp: TypeId,
     name: Text,
     sp: Span,
-) Abort!??u32 { Ok(None) }
+) Abort!??u32 {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = default_instance_in(ck, bc, tp, nb.as_slice(), sp)
+    nb.deinit()
+    r
+}
 
-/// TEMP(8s): the binding / reflection / view / constrained / opaque / meta
-/// branches of `check_method_call` before the built-in methods (sema.py
-/// ~16704-16765); Some if one applied.
+fn default_instance_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tp: TypeId,
+    name: []u8,
+    sp: Span,
+) Abort!??u32 {
+    let m = constrained.constrained_member(ck, bc, tp, name)? ?? return Ok(None)
+    let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
+    let is_fn = match mb.kind {
+        types.MemberKind.Fn => true,
+        _ => false,
+    }
+    if not is_fn or mb.default_decl.is_none() { return Ok(None) }
+    let inst = defaults.default_instance(ck, m, tp, sp)?
+    if inst.is_some() { constrained.note_iface_use(ck, sp, m)? }
+    Ok(Some(inst))
+}
+
+// port-partial: sema.BodyChecker.check_method_call (the binding / reflection / constrained / opaque branches before the built-in methods)
+/// Some if one applied (sema.py ~16704-16765).
 pub fn method_call_special(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -305,11 +601,115 @@ pub fn method_call_special(
     cur: ExprId,
     st: TypeId,
 ) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = method_special_in(ck, bc, e, cnode, f, recv, cur, st, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn method_special_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    f: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let node = ast.NodeId { i: e }
+    let c = mcall(ck, bc, e)
+    if ck.rb.type_kind != ids.NONE and mem.eql(u8, name, "is_numeric") and st == ck.rb.type_kind {
+        return Ok(Some(reflect_body.check_is_numeric(ck, bc, e, cnode.i, cur, st)?))  // spec 9.4 (D-154)
+    }
+    if st == types.TYPE {
+        // `t.has(name)` for a type comptime code computes (D-154).
+        var t0: ?TypeId = None
+        match ck.hir.expr(cur) {
+            Some(x) => match x.kind {
+                HExprKind.TypeValue(tv) => { t0 = Some(tv.value) },
+                _ => {},
+            },
+            None => {},
+        }
+        if mem.eql(u8, name, "has") {
+            return Ok(Some(reflect_body.check_reflect_has(ck, bc, e, cnode.i, t0, Some(cur))?))
+        }
+        if mem.eql(u8, name, "satisfies") {
+            return Ok(Some(reflect_body.check_reflect_satisfies(ck, bc, e, cnode.i, t0, Some(cur))?))  // phase 4g (D-198)
+        }
+        state.say(ck, "no method named `")?
+        state.say(ck, name)?
+        state.say(ck, "` on a type value")?
+        let m = state.take(ck)?
+        let l = state.txt(ck, "method not found")?
+        state.say(ck, "a type value has the reflection members ")?
+        var first = true
+        for mname in rf.MEMBERS {
+            if not first { state.say(ck, ", ")? }
+            first = false
+            state.say(ck, "`")?
+            state.say(ck, mname)?
+            state.say(ck, "`")?
+        }
+        state.say(ck, "; `has(name)` and `satisfies(I)` are the ones that are called (decisions D-154)")?
+        let hp = state.take(ck)?
+        state.error_full(ck, "N004", m, Some(c.name_span), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    let cons = types.constraint_of(&ck.ts, st)
+    match cons {
+        Some(it) => {
+            // exactly its interface's members (phase 4g, D-196)
+            return Ok(Some(constrained.constrained_method_call(ck, bc, node, f, recv, cur, st, it)?))
+        },
+        None => {},
+    }
+    if types.is_closed_param(&ck.ts, st) {
+        var wb = quoted(ck, name)?
+        let rr = constrained.constrained_misuse(ck, st, wb.as_slice(), f.name_span)  // `W.Item` has no members (D-199)
+        wb.deinit()
+        let _ = rr?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    if core.is_opaque(&ck.ts, st) {
+        // A method of a type parameter's value in the generic pre-check
+        // (D-148): arguments are moved, the result is untyped.
+        var moves = List(ExprId).init(ck.alloc)
+        var i: u32 = 0
+        while i < c.args.len {
+            let a = tv.arg(ck, bc, c.args, i)
+            let h = match ct_for.opaque_operand(ck, bc, ast.NodeId { i: a }) {
+                Ok(x) => x,
+                Err(er) => {
+                    moves.deinit()
+                    return Err(er)
+                },
+            }
+            match moves.push(h) {
+                Ok(_) => {},
+                Err(_) => {
+                    moves.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+            i = i +% 1
+        }
+        var forget: ?ExprId = None
+        if helpers.tracked_root(&ck.hir, cur) { forget = Some(cur) }
+        let one: [1]ExprId = [cur]
+        let r = ct_for.opaque_op(ck, bc, c.span, one[0..1], moves.as_slice(), forget)
+        moves.deinit()
+        return Ok(Some(r?))
+    }
     Ok(None)
 }
 
-/// TEMP(8s): `self.default_method_call(e, callee, recv, cur, st, cm)` when
-/// `constrained_member(st, name)` is a fn with a default.
+// port-partial: sema.BodyChecker.default_method_call (the dispatch: `constrained_member(st, name)` is a fn with a default)
 pub fn default_method_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -318,10 +718,34 @@ pub fn default_method_call(
     cur: ExprId,
     st: TypeId,
 ) Abort!?ExprId {
-    Ok(None)
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = default_call_in(ck, bc, e, f, recv, cur, st, nb.as_slice())
+    nb.deinit()
+    r
 }
 
-/// TEMP(8s): `self.default_method_help(st, name, span, ty)`.
+fn default_call_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    f: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let m = constrained.constrained_member(ck, bc, st, name)? ?? return Ok(None)
+    let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
+    let is_fn = match mb.kind {
+        types.MemberKind.Fn => true,
+        _ => false,
+    }
+    if not is_fn or mb.default_decl.is_none() { return Ok(None) }
+    Ok(Some(constrained.default_method_call(ck, bc, ast.NodeId { i: e }, f, recv, cur, st, m)?))
+}
+
+/// `self.default_method_help(st, name, span, ty)`.
 pub fn default_method_help(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -330,7 +754,17 @@ pub fn default_method_help(
     sp: Span,
     ty: TypeId,
 ) Abort!?Text {
-    Ok(None)
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = constrained.default_method_help(ck, st, nb.as_slice(), sp, Some(ty))
+    nb.deinit()
+    r
 }
 
 /// TEMP(8e): an `ast.Call` with an `ast.Field` callee: its parts.
