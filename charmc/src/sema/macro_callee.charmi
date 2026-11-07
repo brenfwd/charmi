@@ -1,0 +1,189 @@
+// sema/macro_callee: the function a call names, and whether it is a macro
+// (phase 8i rows sema.Checker.callee_fn / code_callee / takes_raw_code;
+// spec 6.4, D-181, D-182).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import ids
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.body.ScopeId
+import sema.macro_util
+import sema.state.Checker
+import sema.type_eval
+import sema.visibility
+import std.mem
+
+// from: sema.INTRINSIC_SIGS (the result types; the code-returning ones)
+const CODE_INTRINSICS: [4][]u8 = ["meta.lit", "meta.ast.lit", "meta.ast.binary", "meta.ast.field"]
+
+// port-partial: sema.Checker.callee_fn (8i: `type_path` is 8h's, reached through temp8i)
+/// The function a call's callee names directly -- `f`, `util.f`,
+/// `Outer.f` -- else `ids.NONE` (a probe: reports nothing).
+pub fn callee_fn(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    callee_e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ScopeId,
+) Abort!SymId {
+    let callee = type_eval.unparen(&ck.ast, callee_e)
+    let n = *(ck.ast.get(callee) ?? return Ok(ids.NONE))
+    var sym: SymId = ids.NONE
+    match n.kind {
+        Kind.Name(x) => {
+            if scope != ids.NONE and visibility.scope_entry(bc, scope, x.ident.i) {
+                return Ok(ids.NONE)
+            }
+            sym = visibility.lookup_sym(ck, x.ident, None, x.hygiene)?
+        },
+        Kind.Field(f) => {
+            let isym = visibility.import_of(ck, bc, f.base, scope)?
+            if isym != ids.NONE {
+                let target = match ck.res.sym(isym) {
+                    Some(s) => match s.kind {
+                        SymKind.Import(i) => i.target,
+                        _ => ids.NONE,
+                    },
+                    None => ids.NONE,
+                }
+                if target != ids.NONE {
+                    match ck.res.lookup(target, ck.ast.name(f.name)) {
+                        Some(s) => { sym = s },
+                        None => {},
+                    }
+                }
+            } else {
+                let sc: ?u32 = if scope == ids.NONE { None } else { Some(scope) }
+                match type_eval_type_path(ck, f.base, owner, sc)? {
+                    Some(base) => { sym = assoc(ck, base, f.name) },
+                    None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if sym == ids.NONE or sym == resolve.ERROR_SYM { return Ok(ids.NONE) }
+    match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            SymKind.Fn(_) => match ck.ast.get(s.decl) {
+                Some(d) => match d.kind {
+                    Kind.FnDecl(_) => Ok(sym),
+                    _ => Ok(ids.NONE),
+                },
+                None => Ok(ids.NONE),
+            },
+            _ => Ok(ids.NONE),
+        },
+        None => Ok(ids.NONE),
+    }
+}
+
+import sema.temp8i
+fn type_eval_type_path(ck: &mut Checker, e: ast.NodeId, owner: ?TypeId, scope: ?u32) Abort!?TypeId {
+    temp8i.type_path(ck, e, owner, scope)
+}
+
+fn assoc(ck: &Checker, base: TypeId, name: ast.Sym) SymId {
+    let nm = ck.ast.name(name)
+    match ck.ts.struct_of(base) {
+        Some(st) => {
+            for x in st.assoc.as_slice() { if mem.eql(u8, ck.ts.text(x.name), nm) { return x.sym } }
+            return ids.NONE
+        },
+        None => {},
+    }
+    match ck.ts.enum_of(base) {
+        Some(en) => {
+            for x in en.assoc.as_slice() { if mem.eql(u8, ck.ts.text(x.name), nm) { return x.sym } }
+            ids.NONE
+        },
+        None => ids.NONE,
+    }
+}
+
+// port-partial: sema.Checker.code_callee (8i in progress)
+/// The function `e` calls when it returns `Tokens` or an `Ast(K)` -- a
+/// macro (spec 6.4) -- else `ids.NONE`.
+pub fn code_callee(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ScopeId,
+) Abort!SymId {
+    let callee = match ck.ast.get(e) {
+        Some(n) => match n.kind {
+            Kind.Call(c) => c.callee,
+            _ => return Ok(ids.NONE),
+        },
+        None => return Ok(ids.NONE),
+    }
+    let sym = callee_fn(ck, bc, callee, owner, scope)?
+    if sym == ids.NONE { return Ok(ids.NONE) }
+    let (intrinsic, decl) = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            SymKind.Fn(f) => (f.intrinsic, s.decl),
+            _ => return Ok(ids.NONE),
+        },
+        None => return Ok(ids.NONE),
+    }
+    let iname = ck.ds.pool.get(intrinsic)
+    if iname.len > 0 {
+        for k in CODE_INTRINSICS { if mem.eql(u8, k, iname) { return Ok(sym) } }
+        return Ok(ids.NONE)
+    }
+    let ret = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(d) => d.ret,
+            _ => return Ok(ids.NONE),
+        },
+        None => return Ok(ids.NONE),
+    }
+    if macro_util.returns_code(&ck.ast, ret) { Ok(sym) } else { Ok(ids.NONE) }
+}
+
+// port-partial: sema.Checker.takes_raw_code (8i in progress)
+/// The function `callee_e` names takes its argument `index` as a `comptime
+/// Tokens` / `comptime Ast(K)` parameter (D-181).
+pub fn takes_raw_code(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    callee_e: ast.NodeId,
+    index: i64,
+    owner: ?TypeId,
+    scope: ScopeId,
+) Abort!bool {
+    let sym = callee_fn(ck, bc, callee_e, owner, scope)?
+    if sym == ids.NONE { return Ok(false) }
+    let decl = match ck.res.sym(sym) {
+        Some(s) => s.decl,
+        None => return Ok(false),
+    }
+    let params = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(d) => d.params,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    if index < 0 or index >= (params.len as i64) { return Ok(false) }
+    let ix = usize.try_from(index) ?? return Ok(false)
+    let p = match ck.ast.list(params).get(ix) {
+        Some(x) => *x,
+        None => return Ok(false),
+    }
+    match ck.ast.get(p) {
+        Some(n) => match n.kind {
+            Kind.Param(prm) => Ok(
+                prm.is_comptime and macro_util.is_raw_param_type(&ck.ast, prm.ty),
+            ),
+            _ => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
