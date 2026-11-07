@@ -18,9 +18,7 @@ import sema.core
 import sema.intrinsics
 import sema.layout_checks
 import sema.layout_checks.Member
-import sema.sig_state.SetKey
-import sema.sig_state.SigState
-import sema.sig_state.span_of
+import sema.state
 import sema.state.Checker
 import sema.state.oom
 import sema.stub.not_ported
@@ -39,20 +37,11 @@ import types.SourceKind
 const NO_LABELS: [0]Label = []
 const NO_VARIANTS: [0]EnumVariant = []
 
-fn push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
-    var buf = List(u8).init(ck.alloc)
-    let r = types.write_type(&ss.ts, t, &mut buf)
-    let r2 = match r {
-        Ok(_) => ck.ds().push(buf.as_slice()),
-        Err(e) => Err(e),
-    }
-    buf.deinit()
-    r2
-}
+fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { state.push_type(ck, t) }
 
-fn enum_name(ss: &SigState, t: TypeId) []u8 {
-    match ss.ts.enum_of(t) {
-        Some(e) => ss.ts.text(e.name),
+fn enum_name(ck: &Checker, t: TypeId) []u8 {
+    match ck.ts.enum_of(t) {
+        Some(e) => ck.ts.text(e.name),
         None => "",
     }
 }
@@ -60,13 +49,13 @@ fn enum_name(ss: &SigState, t: TypeId) []u8 {
 // port-partial: sema.Checker.check_pending_types (8i in progress)
 /// T019 and T021 for the types constructed after step 2, once no type
 /// constructor runs (D-146 (d)).
-pub fn check_pending_types(ck: &mut Checker, ss: &mut SigState) Abort!void {
+pub fn check_pending_types(ck: &mut Checker) Abort!void {
     var pending = List(TypeId).init(ck.alloc)
-    let copied = oom(pending.extend_from_slice(ss.pending_types.as_slice()))
-    ss.pending_types().clear()
+    let copied = oom(pending.extend_from_slice(ck.pending_types.as_slice()))
+    ck.pending_types().clear()
     var path = List(Member).init(ck.alloc)
     let r = match copied {
-        Ok(_) => check_pending_in(ck, ss, &pending, &mut path),
+        Ok(_) => check_pending_in(ck, &pending, &mut path),
         Err(e) => Err(e),
     }
     pending.deinit()
@@ -74,45 +63,39 @@ pub fn check_pending_types(ck: &mut Checker, ss: &mut SigState) Abort!void {
     r
 }
 
-fn check_pending_in(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    pending: &List(TypeId),
-    path: &mut List(Member),
-) Abort!void {
+fn check_pending_in(ck: &mut Checker, pending: &List(TypeId), path: &mut List(Member)) Abort!void {
     for t in pending.as_slice() {
         path.clear()
         var visited = OrderedSet(TypeId).init(ck.alloc)
-        let found = layout_checks.find_cycle(&ss.ts, t, t, &mut visited, path)
+        let found = layout_checks.find_cycle(ck, t, t, &mut visited, path)
         visited.deinit()
         var tspan: ?Span = None
         var what: []u8 = "struct"
-        match ss.ts.struct_of(t) {
-            Some(s) => { tspan = span_of(s.span) },
+        match ck.ts.struct_of(t) {
+            Some(s) => { tspan = state.span_of(ck, s.span) },
             None => {},
         }
-        match ss.ts.enum_of(t) {
+        match ck.ts.enum_of(t) {
             Some(e) => {
-                tspan = span_of(e.span)
+                tspan = state.span_of(ck, e.span)
                 what = "enum"
             },
             None => {},
         }
         if found? {
             var notes = List(Text).init(ck.alloc)
-            let r = pending_t019(ck, ss, t, what, tspan, path, &mut notes)
+            let r = pending_t019(ck, t, what, tspan, path, &mut notes)
             notes.deinit()
             r?
             continue
         }
-        if ss.v.layout_ready { let _ = layout_checks.check_type_size(ck, ss, t, tspan)? }
+        if ck.v.layout_ready { let _ = layout_checks.check_type_size(ck, t, tspan)? }
     }
     Ok({})
 }
 
 fn pending_t019(
     ck: &mut Checker,
-    ss: &mut SigState,
     t: TypeId,
     what: []u8,
     tspan: ?Span,
@@ -122,23 +105,23 @@ fn pending_t019(
     for m in path.as_slice() {
         let mk = ck.ds.mark()
         ck.ds().push("`")?
-        push_ty(ck, ss, m.owner)?
+        push_ty(ck, m.owner)?
         ck.ds().push(".")?
-        ck.ds().push(ss.ts.text(m.name))?
+        state.push_types_text(ck, m.name)?
         ck.ds().push("` stores `")?
-        push_ty(ck, ss, m.ty)?
+        push_ty(ck, m.ty)?
         ck.ds().push("` by value")?
         oom(notes.push(ck.ds.since(mk)))?
     }
     let first = *(path.get(0) ?? return Err(Abort.Internal))
     let span = if first.span.is_some() { first.span } else { tspan }
-    ss.v().has_recursive_struct = true
-    ss.v().layout_ready = false
+    ck.v().has_recursive_struct = true
+    ck.v().layout_ready = false
     let mk = ck.ds.mark()
     ck.ds().push("recursive ")?
     ck.ds().push(what)?
     ck.ds().push(" `")?
-    push_ty(ck, ss, t)?
+    push_ty(ck, t)?
     ck.ds().push("` has infinite size")?
     let msg = ck.ds.since(mk)
     let label = ck.ds().text("recursive without indirection")?
@@ -151,8 +134,9 @@ fn pending_t019(
 
 // port-partial: sema.Checker.has_inferred_set (8i in progress)
 /// `sym` is declared with a return type `!T`.
-pub fn has_inferred_set(a: &ast.Ast, ss: &SigState, sym: SymId) bool {
-    let s = ss.res.sym(sym) ?? return false
+pub fn has_inferred_set(ck: &Checker, sym: SymId) bool {
+    let a = &ck.ast
+    let s = ck.res.sym(sym) ?? return false
     let node = a.get(s.decl) ?? return false
     let ret = match &node.kind {
         ast.Kind.FnDecl(d) => d.ret ?? return false,
@@ -182,8 +166,8 @@ fn unparen(a: &ast.Ast, e: ast.NodeId) ast.NodeId {
 
 /// The body state of the owner of set `s` (`BODY_CHECKED` when the owner
 /// is no function).
-fn owner_body_state(ss: &SigState, owner: SymId) u8 {
-    match ss.res.sym(owner) {
+fn owner_body_state(ck: &Checker, owner: SymId) u8 {
+    match ck.res.sym(owner) {
         Some(sym) => match &sym.kind {
             SymKind.Fn(f) => f.body_state,
             _ => resolve.BODY_CHECKED,
@@ -192,8 +176,8 @@ fn owner_body_state(ss: &SigState, owner: SymId) u8 {
     }
 }
 
-fn set_resolved(ss: &SigState, s: TypeId) bool {
-    match ss.ts.error_set_of(s) {
+fn set_resolved(ck: &Checker, s: TypeId) bool {
+    match ck.ts.error_set_of(s) {
         Some(i) => i.resolved,
         None => true,
     }
@@ -204,63 +188,45 @@ fn set_resolved(ss: &SigState, s: TypeId) bool {
 /// value or type of it (D-124); T031 where it cannot be (D-126).
 pub fn ensure_error_sets(
     ck: &mut Checker,
-    ss: &mut SigState,
     ty: TypeId,
     span: ?Span,
     allow_pending: bool,
 ) Abort!bool {
     if core.is_err(ty) { return Ok(true) }
     var sets = List(TypeId).init(ck.alloc)
-    let r = collect_sets(ck, ss, ty, &mut sets)
+    let r = collect_sets(ck, ty, &mut sets)
     let r2 = match r {
-        Ok(_) => ensure_each(ck, ss, &sets, span, allow_pending),
+        Ok(_) => ensure_each(ck, &sets, span, allow_pending),
         Err(e) => Err(e),
     }
     sets.deinit()
     r2
 }
 
-fn collect_sets(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    ty: TypeId,
-    sets: &mut List(TypeId),
-) Abort!void {
+fn collect_sets(ck: &mut Checker, ty: TypeId, sets: &mut List(TypeId)) Abort!void {
     var seen = Set(u32).init(ck.alloc)
-    let r = types.collect_error_sets(&ss.ts, ty, sets, &mut seen)
+    let r = types.collect_error_sets(&ck.ts, ty, sets, &mut seen)
     seen.deinit()
     r
 }
 
-fn ensure_each(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    sets: &List(TypeId),
-    span: ?Span,
-    allow_pending: bool,
-) Abort!bool {
+fn ensure_each(ck: &mut Checker, sets: &List(TypeId), span: ?Span, allow_pending: bool) Abort!bool {
     var ok = true
     for s in sets.as_slice() {
-        if not ensure_error_set(ck, ss, s, span, allow_pending)? { ok = false }
+        if not ensure_error_set(ck, s, span, allow_pending)? { ok = false }
     }
     Ok(ok)
 }
 
 // port-partial: sema.Checker.ensure_error_set (8i in progress)
 /// `ensure_error_sets` for the one set `s`.
-pub fn ensure_error_set(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    s: TypeId,
-    span: ?Span,
-    allow_pending: bool,
-) Abort!bool {
-    if set_resolved(ss, s) { return Ok(true) }
+pub fn ensure_error_set(ck: &mut Checker, s: TypeId, span: ?Span, allow_pending: bool) Abort!bool {
+    if set_resolved(ck, s) { return Ok(true) }
     // TEMP(8j): resolve_at / resolve_need are the body checker's fields.
-    let blocker = try_resolve(ck, ss, s)?
-    if set_resolved(ss, s) or allow_pending { return Ok(true) }
+    let blocker = try_resolve(ck, s)?
+    if set_resolved(ck, s) or allow_pending { return Ok(true) }
     match (span, blocker) {
-        (Some(sp), Some(b)) => report_t031(ck, ss, s, sp, b)?,
+        (Some(sp), Some(b)) => report_t031(ck, s, sp, b)?,
         _ => {},
     }
     Ok(false)
@@ -269,28 +235,22 @@ pub fn ensure_error_set(
 // port-partial: sema.Checker.report_t031 (8i: the checking_fns chain notes wait for 8j's body-checker stack)
 /// T031 at `span`: a use needs the variants of `s`, which cannot be
 /// resolved while the body of `blocker` is being checked.
-pub fn report_t031(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    s: TypeId,
-    span: Span,
-    blocker: SymId,
-) Abort!void {
-    let key = SetKey { set: s, file: span.file, start: span.start }
-    for k in ss.set_errors_reported.as_slice() {
+pub fn report_t031(ck: &mut Checker, s: TypeId, span: Span, blocker: SymId) Abort!void {
+    let key = state.SetErrorKey { set: s, file: span.file, start: span.start }
+    for k in ck.set_errors_reported.as_slice() {
         if k.set == key.set and k.file == key.file and k.start == key.start { return Ok({}) }
     }
-    oom(ss.set_errors_reported().push(key))?
+    oom(ck.set_errors_reported().push(key))?
     var notes = List(Text).init(ck.alloc)
     var secondary = List(Label).init(ck.alloc)
-    let r = t031_in(ck, ss, s, span, blocker, &mut notes, &mut secondary)
+    let r = t031_in(ck, s, span, blocker, &mut notes, &mut secondary)
     notes.deinit()
     secondary.deinit()
     r
 }
 
-fn qual_name(ss: &SigState, sym: SymId) ?Text {
-    match ss.res.sym(sym) {
+fn qual_name(ck: &Checker, sym: SymId) ?Text {
+    match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => Some(f.qual_name),
             _ => Some(x.name),
@@ -301,45 +261,44 @@ fn qual_name(ss: &SigState, sym: SymId) ?Text {
 
 fn t031_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     s: TypeId,
     span: Span,
     blocker: SymId,
     notes: &mut List(Text),
     secondary: &mut List(Label),
 ) Abort!void {
-    let nchain = ss.block_chain.len()
+    let nchain = ck.block_chain.len()
     if nchain > 1 {
         let mk = ck.ds.mark()
-        let c0 = *(ss.block_chain.get(0) ?? return Err(Abort.Internal))
-        let c1 = *(ss.block_chain.get(1) ?? return Err(Abort.Internal))
+        let c0 = *(ck.block_chain.get(0) ?? return Err(Abort.Internal))
+        let c1 = *(ck.block_chain.get(1) ?? return Err(Abort.Internal))
         ck.ds().push("`")?
-        ck.ds().push(enum_name(ss, c0))?
+        push_ename(ck, c0)?
         ck.ds().push("` takes errors from `")?
-        ck.ds().push(enum_name(ss, c1))?
+        push_ename(ck, c1)?
         ck.ds().push("`")?
         var i: usize = 1
         while i < nchain - 1 {
-            let c = *(ss.block_chain.get(i +% 1) ?? return Err(Abort.Internal))
+            let c = *(ck.block_chain.get(i +% 1) ?? return Err(Abort.Internal))
             ck.ds().push(", which takes errors from `")?
-            ck.ds().push(enum_name(ss, c))?
+            push_ename(ck, c)?
             ck.ds().push("`")?
             i = i +% 1
         }
         oom(notes.push(ck.ds.since(mk)))?
         var j: usize = 0
-        while j < ss.block_via.len() {
-            let at = *(ss.block_via.get(j) ?? return Err(Abort.Internal))
+        while j < ck.block_via.len() {
+            let at = *(ck.block_via.get(j) ?? return Err(Abort.Internal))
             match at {
                 Some(sp) => {
                     if j + 1 < nchain {
-                        let a = *(ss.block_chain.get(j) ?? return Err(Abort.Internal))
-                        let b = *(ss.block_chain.get(j + 1) ?? return Err(Abort.Internal))
+                        let a = *(ck.block_chain.get(j) ?? return Err(Abort.Internal))
+                        let b = *(ck.block_chain.get(j + 1) ?? return Err(Abort.Internal))
                         let mk2 = ck.ds.mark()
                         ck.ds().push("`")?
-                        ck.ds().push(enum_name(ss, a))?
+                        push_ename(ck, a)?
                         ck.ds().push("` takes errors from `")?
-                        ck.ds().push(enum_name(ss, b))?
+                        push_ename(ck, b)?
                         ck.ds().push("` here")?
                         oom(secondary.push(Label { span: sp, message: ck.ds.since(mk2) }))?
                     }
@@ -349,10 +308,13 @@ fn t031_in(
             j += 1
         }
     }
-    let sname = enum_name(ss, s)
-    let bq = qual_name(ss, blocker) ?? return Err(Abort.Internal)
-    let fn_name: ?[]u8 = match ss.ts.error_set_of(s) {
-        Some(info) => Some(ss.ts.text(info.fn_name)),
+    let sname = match ck.ts.enum_of(s) {
+        Some(e) => e.name,
+        None => return Err(Abort.Internal),
+    }
+    let bq = qual_name(ck, blocker) ?? return Err(Abort.Internal)
+    let fn_name: ?Text = match ck.ts.error_set_of(s) {
+        Some(info) => Some(info.fn_name),
         None => None,
     }
     // TEMP(8j): `here` is the innermost function whose body is being
@@ -366,29 +328,29 @@ fn t031_in(
     oom(notes.push(ck.ds.since(mk)))?
     let mh = ck.ds.mark()
     ck.ds().push("`")?
-    ck.ds().push(sname)?
+    state.push_types_text(ck, sname)?
     ck.ds().push("` can be inspected only once the body of `")?
     ck.ds().push_text(bq)?
     ck.ds().push("` is checked: here, only propagate its errors (`")?
     match fn_name {
-        Some(f) => ck.ds().push(f)?,
+        Some(f) => state.push_types_text(ck, f)?,
         None => ck.ds().push_text(bq)?,
     }
     ck.ds().push("(..)?`, or return the call itself), or give `")?
     match fn_name {
-        Some(f) => ck.ds().push(f)?,
+        Some(f) => state.push_types_text(ck, f)?,
         None => ck.ds().push_text(bq)?,
     }
     ck.ds().push("` an error enum instead of `!T` (decisions D-124)")?
     let help = ck.ds.since(mh)
     let mm = ck.ds.mark()
     ck.ds().push("the inferred error set `")?
-    ck.ds().push(sname)?
+    state.push_types_text(ck, sname)?
     ck.ds().push("` is not known yet here")?
     let msg = ck.ds.since(mm)
     let ml = ck.ds.mark()
     ck.ds().push("needs the variants of `")?
-    ck.ds().push(sname)?
+    state.push_types_text(ck, sname)?
     ck.ds().push("`")?
     let label = ck.ds.since(ml)
     let _ = ck
@@ -413,10 +375,15 @@ const Src = struct {
     span: ?Span,
 }
 
-fn sources_of(ss: &SigState, s: TypeId, out: &mut List(Src)) Abort!void {
-    let info = ss.ts.error_set_of(s) ?? return Err(Abort.Internal)
+fn sources_of(ck: &Checker, s: TypeId, out: &mut List(Src)) Abort!void {
+    let info = ck.ts.error_set_of(s) ?? return Err(Abort.Internal)
     for src in info.sources.as_slice() {
-        oom(out.push(Src { kind: src.kind, ty: src.ty, name: src.name, span: span_of(src.span) }))?
+        oom(out.push(Src {
+            kind: src.kind,
+            ty: src.ty,
+            name: src.name,
+            span: state.span_of(ck, src.span)
+        }))?
     }
     Ok({})
 }
@@ -432,13 +399,13 @@ const Parent = struct {
 /// their bodies is being checked (least fixpoint, D-124).  Returns the
 /// function whose body being checked prevents it (then `block_chain` /
 /// `block_via` lead to it), else None.
-pub fn try_resolve(ck: &mut Checker, ss: &mut SigState, s: TypeId) Abort!?SymId {
+pub fn try_resolve(ck: &mut Checker, s: TypeId) Abort!?SymId {
     var group = List(TypeId).init(ck.alloc)
     var seen = OrderedSet(TypeId).init(ck.alloc)
     var stack = List(TypeId).init(ck.alloc)
     var parent = OrderedMap(TypeId, Parent).init(ck.alloc)
     var srcs = List(Src).init(ck.alloc)
-    let r = try_resolve_in(ck, ss, s, &mut group, &mut seen, &mut stack, &mut parent, &mut srcs)
+    let r = try_resolve_in(ck, s, &mut group, &mut seen, &mut stack, &mut parent, &mut srcs)
     group.deinit()
     seen.deinit()
     stack.deinit()
@@ -449,7 +416,6 @@ pub fn try_resolve(ck: &mut Checker, ss: &mut SigState, s: TypeId) Abort!?SymId 
 
 fn try_resolve_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     s: TypeId,
     group: &mut List(TypeId),
     seen: &mut OrderedSet(TypeId),
@@ -460,45 +426,45 @@ fn try_resolve_in(
     oom(stack.push(s))?
     loop {
         let cur = stack.pop() ?? break
-        if seen.contains(&cur) or set_resolved(ss, cur) { continue }
+        if seen.contains(&cur) or set_resolved(ck, cur) { continue }
         match seen.insert(cur) {
             Ok(_) => {},
             Err(_) => return Err(Abort.Internal),
         }
         oom(group.push(cur))?
-        let owner = match ss.ts.error_set_of(cur) {
+        let owner = match ck.ts.error_set_of(cur) {
             Some(i) => i.owner,
             None => return Err(Abort.Internal),
         }
         if owner != ids.NONE {
-            if owner_body_state(ss, owner) == resolve.BODY_UNCHECKED {
+            if owner_body_state(ck, owner) == resolve.BODY_UNCHECKED {
                 // TEMP(8j): self.check_fn_body(owner, self.resolve_need, self.resolve_at)
                 not_ported(ck, "sema.Checker.check_fn_body")?
             }
-            if owner_body_state(ss, owner) == resolve.BODY_CHECKING {
-                ss.block_chain().clear()
-                ss.block_via().clear()
-                oom(ss.block_chain().push(cur))?
+            if owner_body_state(ck, owner) == resolve.BODY_CHECKING {
+                ck.block_chain().clear()
+                ck.block_via().clear()
+                oom(ck.block_chain().push(cur))?
                 var head = cur
                 loop {
                     let up = parent.get(&head) ?? break
-                    coll(ss.block_chain().insert(0, up.set))?
-                    coll(ss.block_via().insert(0, up.via))?
+                    coll(ck.block_chain().insert(0, up.set))?
+                    coll(ck.block_via().insert(0, up.via))?
                     head = up.set
                 }
                 return Ok(Some(owner))
             }
         }
-        if set_resolved(ss, cur) { continue }
+        if set_resolved(ck, cur) { continue }
         srcs.clear()
-        sources_of(ss, cur, srcs)?
+        sources_of(ck, cur, srcs)?
         for src in srcs.as_slice() {
             match src.kind {
                 SourceKind.Set => {},
                 _ => continue,
             }
             let t = src.ty ?? continue
-            if ss.ts.enum_of(t).is_none() { continue }
+            if ck.ts.enum_of(t).is_none() { continue }
             if not seen.contains(&t) and not parent.contains(&t) {
                 match parent.insert(t, Parent { set: cur, via: src.span }) {
                     Ok(_) => {},
@@ -512,9 +478,9 @@ fn try_resolve_in(
     var results = List(EnumVariant).init(ck.alloc)
     var bounds = List(u32).init(ck.alloc)
     var lins = List(bool).init(ck.alloc)
-    let r = flatten_group(ck, ss, group, &mut results, &mut bounds, &mut lins)
+    let r = flatten_group(ck, group, &mut results, &mut bounds, &mut lins)
     let r2 = match r {
-        Ok(_) => commit_group(ck, ss, group, &results, &bounds, &lins, srcs),
+        Ok(_) => commit_group(ck, group, &results, &bounds, &lins, srcs),
         Err(e) => Err(e),
     }
     results.deinit()
@@ -526,15 +492,14 @@ fn try_resolve_in(
 
 fn flatten_group(
     ck: &mut Checker,
-    ss: &mut SigState,
     group: &List(TypeId),
     results: &mut List(EnumVariant),
     bounds: &mut List(u32),
     lins: &mut List(bool),
 ) Abort!void {
     for g in group.as_slice() {
-        if set_resolved(ss, g) {
-            let e = ss.ts.enum_of(g) ?? return Err(Abort.Internal)
+        if set_resolved(ck, g) {
+            let e = ck.ts.enum_of(g) ?? return Err(Abort.Internal)
             oom(results.extend_from_slice(e.variants.as_slice()))?
             oom(lins.push(e.declared_linear))?
         } else {
@@ -542,7 +507,7 @@ fn flatten_group(
             var visited = OrderedSet(TypeId).init(ck.alloc)
             var lin = false
             let r = match visited.insert(g) {
-                Ok(_) => flatten_error_set(ck, ss, g, g, None, &mut out, &mut visited, &mut lin),
+                Ok(_) => flatten_error_set(ck, g, g, None, &mut out, &mut visited, &mut lin),
                 Err(_) => Err(Abort.Internal),
             }
             let r2 = match r {
@@ -561,7 +526,6 @@ fn flatten_group(
 
 fn commit_group(
     ck: &mut Checker,
-    ss: &mut SigState,
     group: &List(TypeId),
     results: &List(EnumVariant),
     bounds: &List(u32),
@@ -575,20 +539,20 @@ fn commit_group(
         let end = (*(bounds.get(i) ?? return Err(Abort.Internal))) as usize
         let lin = *(lins.get(i) ?? return Err(Abort.Internal))
         i += 1
-        if not set_resolved(ss, g) {
+        if not set_resolved(ck, g) {
             let vs = results.as_slice().slice(start, end) ?? return Err(Abort.Internal)
-            set_variants(ss, g, vs, lin)?
+            set_variants(ck, g, vs, lin)?
             srcs.clear()
-            sources_of(ss, g, srcs)?
+            sources_of(ck, g, srcs)?
             var has_error = false
             for src in srcs.as_slice() {
                 let t = src.ty ?? continue
-                match ss.ts.error_set_of(t) {
+                match ck.ts.error_set_of(t) {
                     Some(si) => { if si.has_error { has_error = true } },
                     None => {},
                 }
             }
-            mark_resolved(ss, g, has_error)?
+            mark_resolved(ck, g, has_error)?
         }
         start = end
     }
@@ -602,7 +566,6 @@ fn commit_group(
 @recursive(max_depth = 4096)
 pub fn flatten_error_set(
     ck: &mut Checker,
-    ss: &mut SigState,
     root: TypeId,
     cur: TypeId,
     via: ?Span,
@@ -611,8 +574,8 @@ pub fn flatten_error_set(
     lins: &mut bool,
 ) Abort!void {
     var srcs = List(Src).init(ck.alloc)
-    let r = match sources_of(ss, cur, &mut srcs) {
-        Ok(_) => flatten_in(ck, ss, root, via, &srcs, out, visited, lins),
+    let r = match sources_of(ck, cur, &mut srcs) {
+        Ok(_) => flatten_in(ck, root, via, &srcs, out, visited, lins),
         Err(e) => Err(e),
     }
     srcs.deinit()
@@ -621,7 +584,6 @@ pub fn flatten_error_set(
 
 fn flatten_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     root: TypeId,
     via: ?Span,
     srcs: &List(Src),
@@ -635,54 +597,54 @@ fn flatten_in(
             SourceKind.Name => {
                 let mk = ck.ds.mark()
                 ck.ds().push("`error.")?
-                ck.ds().push(ss.ts.text(src.name))?
+                state.push_types_text(ck, src.name)?
                 ck.ds().push("`")?
                 let origin = ck.ds.since(mk)
-                add_set_variant(ck, ss, root, out, src.name, None, at, origin, None)?
+                add_set_variant(ck, root, out, src.name, None, at, origin, None)?
             },
             SourceKind.Enum => {
                 let t = src.ty ?? continue
-                let (lin, n) = match ss.ts.enum_of(t) {
+                let (lin, n) = match ck.ts.enum_of(t) {
                     Some(e) => (e.declared_linear, e.variants.len()),
                     None => continue,
                 }
                 if lin { *lins = true }
-                let origin = quoted_name(ck, ss, t)?
+                let origin = quoted_name(ck, t)?
                 var k: usize = 0
                 while k < n {
-                    let v = match ss.ts.enum_of(t) {
+                    let v = match ck.ts.enum_of(t) {
                         Some(e) => *(e.variants.get(k) ?? return Err(Abort.Internal)),
                         None => return Err(Abort.Internal),
                     }
                     k += 1
-                    add_set_variant(ck, ss, root, out, v.name, v.payload, at, origin, v.span)?
+                    add_set_variant(ck, root, out, v.name, v.payload, at, origin, v.span)?
                 }
             },
             SourceKind.Set => {
                 let sub = src.ty ?? continue
-                if ss.ts.enum_of(sub).is_none() { continue }
-                if set_resolved(ss, sub) {
-                    let (lin, n) = match ss.ts.enum_of(sub) {
+                if ck.ts.enum_of(sub).is_none() { continue }
+                if set_resolved(ck, sub) {
+                    let (lin, n) = match ck.ts.enum_of(sub) {
                         Some(e) => (e.declared_linear, e.variants.len()),
                         None => continue,
                     }
                     if lin { *lins = true }
-                    let origin = quoted_name(ck, ss, sub)?
+                    let origin = quoted_name(ck, sub)?
                     var k: usize = 0
                     while k < n {
-                        let v = match ss.ts.enum_of(sub) {
+                        let v = match ck.ts.enum_of(sub) {
                             Some(e) => *(e.variants.get(k) ?? return Err(Abort.Internal)),
                             None => return Err(Abort.Internal),
                         }
                         k += 1
-                        add_set_variant(ck, ss, root, out, v.name, v.payload, at, origin, v.span)?
+                        add_set_variant(ck, root, out, v.name, v.payload, at, origin, v.span)?
                     }
                 } else if not visited.contains(&sub) {
                     match visited.insert(sub) {
                         Ok(_) => {},
                         Err(_) => return Err(Abort.Internal),
                     }
-                    flatten_error_set(ck, ss, root, sub, at, out, visited, lins)?
+                    flatten_error_set(ck, root, sub, at, out, visited, lins)?
                 }
             },
         }
@@ -690,10 +652,10 @@ fn flatten_in(
     Ok({})
 }
 
-fn quoted_name(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!Text {
+fn quoted_name(ck: &mut Checker, t: TypeId) Abort!Text {
     let mk = ck.ds.mark()
     ck.ds().push("`")?
-    ck.ds().push(enum_name(ss, t))?
+    push_ename(ck, t)?
     ck.ds().push("`")?
     Ok(ck.ds.since(mk))
 }
@@ -704,7 +666,6 @@ fn quoted_name(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!Text {
 /// (root, file, start).
 pub fn add_set_variant(
     ck: &mut Checker,
-    ss: &mut SigState,
     root: TypeId,
     out: &mut List(EnumVariant),
     name: Text,
@@ -717,29 +678,28 @@ pub fn add_set_variant(
     while k < out.len() {
         let v = *(out.get(k) ?? return Err(Abort.Internal))
         k += 1
-        if not mem.eql(u8, ss.ts.text(v.name), ss.ts.text(name)) { continue }
+        if not mem.eql(u8, ck.ts.text(v.name), ck.ts.text(name)) { continue }
         let same = match (v.payload, payload) {
             (None, None) => true,
-            (Some(a), Some(b)) => a == b,
+            (Some(x), Some(b)) => x == b,
             _ => false,
         }
         if same { return Ok({}) }
         let sp = at ?? return Ok({})
-        let key = SetKey { set: root, file: sp.file, start: sp.start }
-        for x in ss.set_errors_reported.as_slice() {
+        let key = state.SetErrorKey { set: root, file: sp.file, start: sp.start }
+        for x in ck.set_errors_reported.as_slice() {
             if x.set == key.set and x.file == key.file and x.start == key.start { return Ok({}) }
         }
-        oom(ss.set_errors_reported().push(key))?
-        let nm = ss.ts.text(name)
+        oom(ck.set_errors_reported().push(key))?
         let mm = ck.ds.mark()
         ck.ds().push("conflicting variants `")?
-        ck.ds().push(nm)?
+        state.push_types_text(ck, name)?
         ck.ds().push("` in the inferred error set `")?
-        ck.ds().push(enum_name(ss, root))?
+        push_ename(ck, root)?
         ck.ds().push("`")?
         let msg = ck.ds.since(mm)
         var buf = List(u8).init(ck.alloc)
-        let r = label_t030(ck, ss, nm, payload, origin, v.payload, &mut buf)
+        let r = label_t030(ck, name, payload, origin, v.payload, &mut buf)
         buf.deinit()
         let (label, note) = r?
         let help = ck
@@ -757,14 +717,13 @@ pub fn add_set_variant(
 
 fn label_t030(
     ck: &mut Checker,
-    ss: &SigState,
-    nm: []u8,
+    nm: Text,
     payload: ?TypeId,
     origin: Text,
     prev: ?TypeId,
     buf: &mut List(u8),
 ) Abort!(Text, Text) {
-    crate_shape(ss, nm, payload, buf)?
+    crate_shape(ck, nm, payload, buf)?
     let ml = ck.ds.mark()
     ck.ds().push("brings ")?
     ck.ds().push(buf.as_slice())?
@@ -772,36 +731,36 @@ fn label_t030(
     ck.ds().push_text(origin)?
     let label = ck.ds.since(ml)
     buf.clear()
-    crate_shape(ss, nm, prev, buf)?
+    crate_shape(ck, nm, prev, buf)?
     let mn = ck.ds.mark()
     ck.ds().push("the set already has ")?
     ck.ds().push(buf.as_slice())?
     Ok((label, ck.ds.since(mn)))
 }
 
-fn crate_shape(ss: &SigState, nm: []u8, payload: ?TypeId, buf: &mut List(u8)) Abort!void {
-    intrinsics.variant_shape(&ss.ts, nm, payload, buf)
+fn crate_shape(ck: &Checker, nm: Text, payload: ?TypeId, buf: &mut List(u8)) Abort!void {
+    intrinsics.variant_shape(&ck.ts, ck.ts.text(nm), payload, buf)
 }
 
 // port-partial: sema.Checker.resolve_all_error_sets (8i in progress)
 /// After every body: resolve the sets left (mutually recursive functions),
 /// then T021 for the signatures that mention them.
-pub fn resolve_all_error_sets(ck: &mut Checker, ss: &mut SigState) Abort!void {
+pub fn resolve_all_error_sets(ck: &mut Checker) Abort!void {
     var i: usize = 0
-    while i < ss.error_sets.len() {
-        let s = *(ss.error_sets.get(i) ?? return Err(Abort.Internal))
+    while i < ck.error_sets.len() {
+        let s = *(ck.error_sets.get(i) ?? return Err(Abort.Internal))
         i += 1
-        if set_resolved(ss, s) { continue }
+        if set_resolved(ck, s) { continue }
         // TEMP(8s): `owner.body_deferred` instances are skipped (D-161).
-        let _ = try_resolve(ck, ss, s)?
+        let _ = try_resolve(ck, s)?
     }
     i = 0
-    while i < ss.error_sets.len() {
-        let s = *(ss.error_sets.get(i) ?? return Err(Abort.Internal))
+    while i < ck.error_sets.len() {
+        let s = *(ck.error_sets.get(i) ?? return Err(Abort.Internal))
         i += 1
-        if set_resolved(ss, s) { continue }
-        set_variants(ss, s, NO_VARIANTS[..], false)?
-        mark_resolved(ss, s, false)?
+        if set_resolved(ck, s) { continue }
+        set_variants(ck, s, NO_VARIANTS[..], false)?
+        mark_resolved(ck, s, false)?
     }
     // TEMP(8i): the T021 pass over fn_order needs each symbol's HFunction
     // and declaration span (signatures.charmi).
@@ -818,8 +777,7 @@ fn coll(r: CollectionError!void) Abort!void {
 /// TEMP(8f): `g.variants = vs; g.declared_linear = lin; g.tag_type =
 /// default_tag_type(len)`: EnumInfo's fields are read-only outside types
 /// (D-086); needs a `Types` method (e.g. `set_set_variants`).
-fn set_variants(ss: &mut SigState, g: TypeId, vs: []EnumVariant, lin: bool) Abort!void {
-    let _ = ss
+fn set_variants(ck: &mut Checker, g: TypeId, vs: []EnumVariant, lin: bool) Abort!void {
     let _ = g
     let _ = vs
     let _ = lin
@@ -828,8 +786,7 @@ fn set_variants(ss: &mut SigState, g: TypeId, vs: []EnumVariant, lin: bool) Abor
 
 /// TEMP(8f): `info.resolved = True` (and `has_error`): needs a `Types`
 /// method (e.g. `resolve_error_set`).
-fn mark_resolved(ss: &mut SigState, g: TypeId, has_error: bool) Abort!void {
-    let _ = ss
+fn mark_resolved(ck: &mut Checker, g: TypeId, has_error: bool) Abort!void {
     let _ = g
     let _ = has_error
     Err(Abort.Internal)
@@ -838,13 +795,15 @@ fn mark_resolved(ss: &mut SigState, g: TypeId, has_error: bool) Abort!void {
 // port-partial: sema.Checker.get_error_set (8i: the set's span / module / export flags wait for 8f setters, D-086)
 /// The inferred error set `f.Error` of `sym` (which returns `!T`), made on
 /// first use (D-124).
-pub fn get_error_set(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) Abort!TypeId {
-    match ss.fn_sets.get(&sym) {
-        Some(t) => return Ok(t),
+pub fn get_error_set(ck: &mut Checker, sym: SymId) Abort!TypeId {
+    match ck.res.sym(sym) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(f) => { if f.error_set != ids.NONE { return Ok(f.error_set) } },
+            _ => {},
+        },
         None => {},
     }
-    let _ = a
-    let qual = match ss.res.sym(sym) {
+    let qual = match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => f.qual_name,
             _ => x.name,
@@ -855,20 +814,29 @@ pub fn get_error_set(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymI
     var name = List(u8).init(ck.alloc)
     let r = set_name(ck, qual, &mut name)
     let made = match r {
-        Ok(_) => ss.ts().new_enum(name.as_slice()),
+        Ok(_) => ck.ts().new_enum(name.as_slice()),
         Err(e) => Err(e),
     }
     name.deinit()
     let et = made?
     // TEMP(8f): span (d.ret.span), module, pub_destructure, exported,
     // package_exported, tag_type U8 -- EnumInfo setters (D-086)
-    let fname = ck.ds.pool.get(qual)
-    ss.ts().new_error_set(et, sym, fname)?
-    match ss.fn_sets().insert(sym, et) {
-        Ok(_) => {},
-        Err(_) => return Err(Abort.Internal),
+    var fname = List(u8).init(ck.alloc)
+    let fr = oom(fname.extend_from_slice(ck.ds.pool.get(qual)))
+    let made_set = match fr {
+        Ok(_) => ck.ts().new_error_set(et, sym, fname.as_slice()),
+        Err(e) => Err(e),
     }
-    oom(ss.error_sets().push(et))?
+    fname.deinit()
+    made_set?
+    match ck.res().sym_mut(sym) {
+        Some(x) => match &mut x.kind {
+            SymKind.Fn(f) => { f.error_set = et },
+            _ => {},
+        },
+        None => return Err(Abort.Internal),
+    }
+    oom(ck.error_sets().push(et))?
     oom(ck.enums().push(et))?
     Ok(et)
 }
@@ -882,20 +850,18 @@ fn set_name(ck: &Checker, qual: Text, out: &mut List(u8)) Abort!void {
 /// The return type `!T` of `sym`: `Result(T, f.Error)`.
 pub fn inferred_result_type(
     ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
     sym: SymId,
     e: ast.NodeId,
     owner: ?TypeId,
     scope: ?temp8i.Scope,
 ) Abort!TypeId {
-    let n = a.get(e) ?? return Err(Abort.Internal)
+    let n = *(ck.ast.get(e) ?? return Err(Abort.Internal))
     let span = n.span
     let ok_node = match &n.kind {
         ast.Kind.ErrorUnionType(eu) => eu.ok,
         _ => return Err(Abort.Internal),
     }
-    let ok = type_eval.eval_type(ck, ss, a, ok_node, owner, scope)?
+    let ok = type_eval.eval_type(ck, ok_node, owner, scope)?
     if core.is_err(ok) { return Ok(core.ERR) }
     if ok == types.NEVER {
         let msg = ck.ds().text("`never` cannot be the success type of an error union")?
@@ -903,8 +869,8 @@ pub fn inferred_result_type(
         let _ = ck.ds().error("T015", msg, Some(span), label)?
         return Ok(core.ERR)
     }
-    let es = get_error_set(ck, ss, a, sym)?
-    layout_checks.result_of(ck, ss, ok, es)
+    let es = get_error_set(ck, sym)?
+    layout_checks.result_of(ck, ok, es)
 }
 
 // port-partial: sema.Checker.path_fn_symbol (8i: local scopes / sig_params wait for 8j, check_assoc_visible for 8h)
@@ -912,35 +878,33 @@ pub fn inferred_result_type(
 /// None: the base of an `f.Error` type (D-124).
 pub fn path_fn_symbol(
     ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
     e0: ast.NodeId,
     owner: ?TypeId,
     scope: ?temp8i.Scope,
 ) Abort!?SymId {
-    let e = unparen(a, e0)
-    let n = a.get(e) ?? return Ok(None)
+    let e = unparen(&ck.ast, e0)
+    let n = *(ck.ast.get(e) ?? return Ok(None))
     let sym = match &n.kind {
         ast.Kind.Name(x) => {
             match temp8i.scope_entry(ck, scope, x.ident, x.hygiene)? {
                 temp8i.Entry.None => {},
                 _ => return Ok(None),
             }
-            temp8i.lookup_name(ck, ss, a.name(x.ident), None, x.hygiene)?
+            temp8i.lookup_sym(ck, x.ident, None, x.hygiene)?
         },
         ast.Kind.Field(f) => {
-            match temp8i.import_of(ck, ss, a, f.base, scope)? {
-                Some(isym) => temp8i.module_member(ck, ss, isym, a.name(f.name), f.name_span)?,
+            match temp8i.import_of(ck, f.base, scope)? {
+                Some(isym) => temp8i.module_member_sym(ck, isym, f.name, f.name_span)?,
                 None => {
-                    let base = temp8i.type_path(ck, ss, a, f.base, owner, scope)? ?? return Ok(None)
-                    assoc_fn(ss, base, a.name(f.name))
+                    let base = temp8i.type_path(ck, f.base, owner, scope)? ?? return Ok(None)
+                    assoc_fn(ck, base, ck.ast.name(f.name))
                 },
             }
         },
         _ => None,
     }
     let s = sym ?? return Ok(None)
-    match ss.res.sym(s) {
+    match ck.res.sym(s) {
         Some(x) => match &x.kind {
             SymKind.Fn(_) => Ok(Some(s)),
             _ => Ok(None),
@@ -949,23 +913,33 @@ pub fn path_fn_symbol(
     }
 }
 
-fn assoc_fn(ss: &SigState, base: TypeId, name: []u8) ?SymId {
-    match ss.ts.struct_of(base) {
+fn assoc_fn(ck: &Checker, base: TypeId, name: []u8) ?SymId {
+    match ck.ts.struct_of(base) {
         Some(st) => {
             for x in st.assoc.as_slice() {
-                if mem.eql(u8, ss.ts.text(x.name), name) { return Some(x.sym) }
+                if mem.eql(u8, ck.ts.text(x.name), name) { return Some(x.sym) }
             }
             return None
         },
         None => {},
     }
-    match ss.ts.enum_of(base) {
+    match ck.ts.enum_of(base) {
         Some(en) => {
             for x in en.assoc.as_slice() {
-                if mem.eql(u8, ss.ts.text(x.name), name) { return Some(x.sym) }
+                if mem.eql(u8, ck.ts.text(x.name), name) { return Some(x.sym) }
             }
             None
         },
         None => None,
+    }
+}
+
+fn push_ename(ck: &mut Checker, t: TypeId) Abort!void {
+    match ck.ts.enum_of(t) {
+        Some(e) => {
+            let n = e.name
+            state.push_types_text(ck, n)
+        },
+        None => Ok({}),
     }
 }

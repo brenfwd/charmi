@@ -22,7 +22,6 @@ import resolve
 import resolve.SymKind
 import sema.core
 import sema.ffi
-import sema.sig_state.SigState
 import sema.state
 import sema.state.Checker
 import sema.state.oom
@@ -140,8 +139,8 @@ fn fn_decl(a: &ast.Ast, n: NodeId) ?ast.FnDecl {
     }
 }
 
-fn sym_decl(ss: &SigState, sym: SymId) ?NodeId {
-    match ss.res.sym(sym) {
+fn sym_decl(ck: &Checker, sym: SymId) ?NodeId {
+    match ck.res.sym(sym) {
         Some(s) => Some(s.decl),
         None => None,
     }
@@ -162,19 +161,19 @@ pub fn collect_fn(ck: &mut Checker, sym: SymId) Abort!void { oom(ck.fn_order().p
 // port-partial: sema.Checker.collect_extern (8i in progress)
 pub fn collect_extern(ck: &mut Checker, sym: SymId) Abort!void { oom(ck.extern_order().push(sym)) }
 
-fn lookup_key(ck: &Checker, ss: &SigState, m: ModId, name: []u8, hyg: u32) Abort!?SymId {
+fn lookup_key(ck: &Checker, m: ModId, name: []u8, hyg: u32) Abort!?SymId {
     var key = List(u8).init(ck.alloc)
     let r = item_key(name, hyg, &mut key)
     let out: Abort!?SymId = match r {
-        Ok(_) => Ok(ss.res.lookup(m, key.as_slice())),
+        Ok(_) => Ok(ck.res.lookup(m, key.as_slice())),
         Err(e) => Err(e),
     }
     key.deinit()
     out
 }
 
-fn sym_is(ss: &SigState, s: SymId, decl: NodeId, want: u8) bool {
-    match ss.res.sym(s) {
+fn sym_is(ck: &Checker, s: SymId, decl: NodeId, want: u8) bool {
+    match ck.res.sym(s) {
         Some(x) => {
             if not x.decl.eq(decl) { return false }
             match &x.kind {
@@ -190,45 +189,59 @@ fn sym_is(ss: &SigState, s: SymId, decl: NodeId, want: u8) bool {
 
 // port-partial: sema.Checker.collect_module_fns (8i: a const's `struct` / `enum` comes from 8h's create_struct)
 /// The fns and externs of module `m`, in source order.
-pub fn collect_module_fns(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, m: ModId) Abort!void {
-    let mnode = match ss.res.module(m) {
+pub fn collect_module_fns(ck: &mut Checker, m: ModId) Abort!void {
+    let mnode = match ck.res.module(m) {
         Some(ms) => ms.module,
         None => return Err(Abort.Internal),
     }
-    let items = match a.get(mnode) {
+    let items = match ck.ast.get(mnode) {
         Some(n) => match &n.kind {
             Kind.Module(md) => md.items,
             _ => return Err(Abort.Internal),
         },
         None => return Err(Abort.Internal),
     }
-    for item in a.list(items) {
-        let n = a.get(item) ?? continue
+    let item_run = items
+    var item_i: u32 = 0
+    while item_i < item_run.len {
+        let item = match ck.ast.list(item_run).get(item_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        item_i = item_i +% 1
+        let n = *(ck.ast.get(item) ?? continue)
         match &n.kind {
             Kind.FnDecl(d) => {
-                let s = lookup_key(ck, ss, m, a.name(d.name), d.hygiene)? ?? continue
-                if sym_is(ss, s, item, 1) {
+                let s = lookup_key(ck, m, ck.ast.name(d.name), d.hygiene)? ?? continue
+                if sym_is(ck, s, item, 1) {
                     collect_fn(ck, s)?
-                } else if sym_is(ss, s, item, 2) {
+                } else if sym_is(ck, s, item, 2) {
                     collect_extern(ck, s)?
                 }
             },
             Kind.ConstDecl(c) => {
-                let s = lookup_key(ck, ss, m, a.name(c.name), c.hygiene)? ?? continue
-                if sym_is(ss, s, item, 3) {
+                let s = lookup_key(ck, m, ck.ast.name(c.name), c.hygiene)? ?? continue
+                if sym_is(ck, s, item, 3) {
                     // TEMP(8h): `sym.struct` / `sym.enum` (the type a const
                     // declares) -> collect_struct_fns
-                    match const_nominal(ss, s) {
-                        Some(t) => collect_struct_fns(ck, ss, t)?,
+                    match const_nominal(ck, s) {
+                        Some(t) => collect_struct_fns(ck, t)?,
                         None => {},
                     }
                 }
             },
             Kind.ExternBlock(eb) => {
-                for f in a.list(eb.fns) {
-                    let d = fn_decl(a, f) ?? continue
-                    let s = lookup_key(ck, ss, m, a.name(d.name), 0)? ?? continue
-                    if sym_is(ss, s, f, 2) { collect_extern(ck, s)? }
+                let f_run = eb.fns
+                var f_i: u32 = 0
+                while f_i < f_run.len {
+                    let f = match ck.ast.list(f_run).get(f_i as usize) {
+                        Some(x) => *x,
+                        None => break,
+                    }
+                    f_i = f_i +% 1
+                    let d = fn_decl(&ck.ast, f) ?? continue
+                    let s = lookup_key(ck, m, ck.ast.name(d.name), 0)? ?? continue
+                    if sym_is(ck, s, f, 2) { collect_extern(ck, s)? }
                 }
             },
             _ => {},
@@ -238,8 +251,7 @@ pub fn collect_module_fns(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, m: M
 }
 
 /// TEMP(8h): the struct or enum a `const` symbol declares.
-fn const_nominal(ss: &SigState, s: SymId) ?TypeId {
-    let _ = ss
+fn const_nominal(ck: &Checker, s: SymId) ?TypeId {
     let _ = s
     None
 }
@@ -247,10 +259,10 @@ fn const_nominal(ss: &SigState, s: SymId) ?TypeId {
 // port-partial: sema.Checker.collect_struct_fns (8i: `struct_assoc_order` is the Assoc list order of 8f)
 /// The associated fns of a struct or enum (and of the types nested in its
 /// body), in declaration order.  Explicit stack (nesting is unbounded).
-pub fn collect_struct_fns(ck: &mut Checker, ss: &mut SigState, st: TypeId) Abort!void {
+pub fn collect_struct_fns(ck: &mut Checker, st: TypeId) Abort!void {
     var work = List(TypeId).init(ck.alloc)
     var syms = List(SymId).init(ck.alloc)
-    let r = collect_struct_in(ck, ss, st, &mut work, &mut syms)
+    let r = collect_struct_in(ck, st, &mut work, &mut syms)
     work.deinit()
     syms.deinit()
     r
@@ -258,7 +270,6 @@ pub fn collect_struct_fns(ck: &mut Checker, ss: &mut SigState, st: TypeId) Abort
 
 fn collect_struct_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     st: TypeId,
     work: &mut List(TypeId),
     syms: &mut List(SymId),
@@ -267,16 +278,16 @@ fn collect_struct_in(
     // stack of (type, next index) keeps that order.
     oom(work.push(st))?
     var idx = List(usize).init(ck.alloc)
-    let r = collect_loop(ck, ss, work, syms, &mut idx)
+    let r = collect_loop(ck, work, syms, &mut idx)
     idx.deinit()
     r
 }
 
-fn assoc_syms(ss: &SigState, t: TypeId, out: &mut List(SymId)) Abort!void {
+fn assoc_syms(ck: &Checker, t: TypeId, out: &mut List(SymId)) Abort!void {
     out.clear()
-    match ss.ts.struct_of(t) {
+    match ck.ts.struct_of(t) {
         Some(s) => { for x in s.assoc.as_slice() { oom(out.push(x.sym))? } },
-        None => match ss.ts.enum_of(t) {
+        None => match ck.ts.enum_of(t) {
             Some(e) => { for x in e.assoc.as_slice() { oom(out.push(x.sym))? } },
             None => {},
         },
@@ -286,7 +297,6 @@ fn assoc_syms(ss: &SigState, t: TypeId, out: &mut List(SymId)) Abort!void {
 
 fn collect_loop(
     ck: &mut Checker,
-    ss: &mut SigState,
     work: &mut List(TypeId),
     syms: &mut List(SymId),
     idx: &mut List(usize),
@@ -297,7 +307,7 @@ fn collect_loop(
         if depth == 0 { break }
         let t = *(work.get(depth - 1) ?? return Err(Abort.Internal))
         let i = *(idx.get(depth - 1) ?? return Err(Abort.Internal))
-        assoc_syms(ss, t, syms)?
+        assoc_syms(ck, t, syms)?
         if i >= syms.len() {
             let _ = work.pop()
             let _ = idx.pop()
@@ -308,7 +318,7 @@ fn collect_loop(
             None => return Err(Abort.Internal),
         }
         let s = *(syms.get(i) ?? return Err(Abort.Internal))
-        let is_fn = match ss.res.sym(s) {
+        let is_fn = match ck.res.sym(s) {
             Some(x) => match &x.kind {
                 SymKind.Fn(_) => true,
                 _ => false,
@@ -318,7 +328,7 @@ fn collect_loop(
         if is_fn {
             collect_fn(ck, s)?
         } else {
-            match const_nominal(ss, s) {
+            match const_nominal(ck, s) {
                 Some(inner) => {
                     oom(work.push(inner))?
                     oom(idx.push(0))?
@@ -333,8 +343,8 @@ fn collect_loop(
 // port-partial: sema.Checker.ensure_declared (8i: declare_fn is 8h's row, stubbed)
 /// The signature of `sym` exists (declared on demand, D-143); false after
 /// T018 when evaluating it needs itself.
-pub fn ensure_declared(ck: &mut Checker, ss: &mut SigState, sym: SymId, span: ?Span) Abort!bool {
-    let (state_, qual, name_span) = match ss.res.sym(sym) {
+pub fn ensure_declared(ck: &mut Checker, sym: SymId, span: ?Span) Abort!bool {
+    let (state_, qual, name_span) = match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => (f.sig_state, f.qual_name, x.name_span),
             _ => return Err(Abort.Internal),
@@ -344,10 +354,11 @@ pub fn ensure_declared(ck: &mut Checker, ss: &mut SigState, sym: SymId, span: ?S
     if state_ == resolve.SIG_DECLARED { return Ok(true) }
     if state_ == resolve.SIG_DECLARING {
         let sp = span ?? return Ok(false)
-        for q in ss.sig_cycles.as_slice() {
-            if mem.eql(u8, ck.ds.pool.get(q), ck.ds.pool.get(qual)) { return Ok(false) }
+        if ck.sig_cycles.contains(&sym) { return Ok(false) }
+        match ck.sig_cycles().insert(sym) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
         }
-        oom(ss.sig_cycles().push(qual))?
         let mk = ck.ds.mark()
         ck.ds().push("the signature of `")?
         ck.ds().push_text(qual)?
@@ -414,8 +425,8 @@ pub fn spawn_attr_form(a: &ast.Ast, at: &ast.Attribute, d: &ast.FnDecl) ?([]u8, 
 
 /// TEMP(8h): sema.Checker.in_stdlib (the root kind; the real-path fallback
 /// waits for 8g's search path).
-fn in_stdlib(ss: &SigState, m: ModId) bool {
-    match ss.res.module(m) {
+fn in_stdlib(ck: &Checker, m: ModId) bool {
+    match ck.res.module(m) {
         Some(ms) => ms.is_std,
         None => false,
     }
@@ -424,8 +435,8 @@ fn in_stdlib(ss: &SigState, m: ModId) bool {
 // port-partial: sema.Checker.in_dependency (8i in progress)
 /// The module `m` is a file of a dependency package (D-424); the entry
 /// module never is (D-429).
-pub fn in_dependency(ck: &Checker, ss: &SigState, m: ModId) bool {
-    match ss.res.module(m) {
+pub fn in_dependency(ck: &Checker, m: ModId) bool {
+    match ck.res.module(m) {
         Some(ms) => ms.in_dep and m != ck.v.entry,
         None => false,
     }
@@ -434,42 +445,54 @@ pub fn in_dependency(ck: &Checker, ss: &SigState, m: ModId) bool {
 // port-partial: sema.Checker.thread_attrs (8i in progress)
 /// std's `@thread_spawn(kind, stack, closure)` and `@thread_start`
 /// (D-353, D-392): std-only (T015 elsewhere); a malformed one is T001.
-pub fn thread_attrs(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    sym: SymId,
-    hfn: FnId,
-    d: &ast.FnDecl,
-) Abort!void {
-    let module = match ss.res.sym(sym) {
+pub fn thread_attrs(ck: &mut Checker, sym: SymId, hfn: FnId, d: &ast.FnDecl) Abort!void {
+    let module = match ck.res.sym(sym) {
         Some(x) => x.module,
         None => return Err(Abort.Internal),
     }
-    for an in a.list(d.head.attrs) {
-        let (at, aspan) = attr_of(a, an) ?? continue
-        let aname = a.name(at.name)
-        if not mem.eql(u8, aname, "thread_spawn") and not mem.eql(u8, aname, "thread_start") {
+    let an_run = d.head.attrs
+    var an_i: u32 = 0
+    while an_i < an_run.len {
+        let an = match ck.ast.list(an_run).get(an_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        an_i = an_i +% 1
+        let (at, aspan) = attr_of(&ck.ast, an) ?? continue
+        let is_start = mem.eql(u8, ck.ast.name(at.name), "thread_start")
+        if not mem.eql(u8, ck.ast.name(at.name), "thread_spawn") and not is_start {
             continue
         }
-        if not in_stdlib(ss, module) {
+        if not in_stdlib(ck, module) {
             let mk = ck.ds.mark()
             ck.ds().push("`@")?
-            ck.ds().push(aname)?
+            state.push_sym(ck, at.name)?
             ck.ds().push("` is reserved for the standard library")?
             let msg = ck.ds.since(mk)
             let label = txt(ck, "not in the standard library")?
             let _ = state.report_once(ck, "T015", msg, aspan, label)?
             continue
         }
-        if mem.eql(u8, aname, "thread_start") {
-            match ss.hir().func_mut(hfn) {
+        if is_start {
+            match ck.hir().func_mut(hfn) {
                 Some(h) => { h.thread_start = true },
                 None => return Err(Abort.Internal),
             }
             continue
         }
-        match spawn_attr_form(a, &at, d) {
+        let form: ?u8 = match spawn_attr_form(&ck.ast, &at, d) {
+            Some((kind, _, _)) => Some(
+                if mem.eql(u8, kind, "thread") {
+                    0
+                } else if mem.eql(u8, kind, "scoped") {
+                    1
+                } else {
+                    2
+                },
+            ),
+            None => None,
+        }
+        match form {
             None => {
                 let msg = txt(
                     ck,
@@ -478,9 +501,10 @@ pub fn thread_attrs(
                 let label = txt(ck, "malformed")?
                 let _ = state.report_once(ck, "T001", msg, aspan, label)?
             },
-            Some((kind, _, _)) => {
-                let k = txt(ck, kind)?
-                match ss.hir().func_mut(hfn) {
+            Some(kc) => {
+                let kinds: [3][]u8 = ["thread", "scoped", "fiber"]
+                let k = txt(ck, kinds[kc as usize])?
+                match ck.hir().func_mut(hfn) {
                     Some(h) => { h.thread_spawn = k },
                     None => return Err(Abort.Internal),
                 }
@@ -492,28 +516,22 @@ pub fn thread_attrs(
 
 // port-partial: sema.is_c_malloc_export (8i in progress)
 /// `sym` is an `@export` of std.heap.cexport.
-pub fn is_c_malloc_export(ck: &Checker, ss: &SigState, sym: SymId) bool {
-    let m = match ss.res.sym(sym) {
+pub fn is_c_malloc_export(ck: &Checker, sym: SymId) bool {
+    let m = match ck.res.sym(sym) {
         Some(x) => x.module,
         None => return false,
     }
-    match ss.res.module(m) {
+    match ck.res.module(m) {
         Some(ms) => mem.eql(u8, ck.ds.pool.get(ms.display_name), "std.heap.cexport"),
         None => false,
     }
 }
 
-// port-partial: sema.Checker.intrinsic_attr (8i: `sym.intrinsic` is kept in SigState.intrinsics)
+// port-partial: sema.Checker.intrinsic_attr (8i: `sym.intrinsic` is kept in Checker.intrinsics)
 /// `@intrinsic("name")` before a function (D-173): std only, a known
 /// operation, no body.  True when `sym` is a valid intrinsic.
-pub fn intrinsic_attr(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    sym: SymId,
-    d: &ast.FnDecl,
-) Abort!bool {
-    let (module, owner) = match ss.res.sym(sym) {
+pub fn intrinsic_attr(ck: &mut Checker, sym: SymId, d: &ast.FnDecl) Abort!bool {
+    let (module, owner) = match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => (x.module, f.owner),
             _ => return Err(Abort.Internal),
@@ -521,11 +539,18 @@ pub fn intrinsic_attr(
         None => return Err(Abort.Internal),
     }
     var found = false
-    for an in a.list(d.head.attrs) {
-        let (at, aspan) = attr_of(a, an) ?? continue
-        if not mem.eql(u8, a.name(at.name), "intrinsic") { continue }
+    let an_run = d.head.attrs
+    var an_i: u32 = 0
+    while an_i < an_run.len {
+        let an = match ck.ast.list(an_run).get(an_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        an_i = an_i +% 1
+        let (at, aspan) = attr_of(&ck.ast, an) ?? continue
+        if not mem.eql(u8, ck.ast.name(at.name), "intrinsic") { continue }
         found = true
-        if not in_stdlib(ss, module) {
+        if not in_stdlib(ck, module) {
             let msg = txt(ck, "`@intrinsic` is reserved for the standard library")?
             let label = txt(ck, "not in the standard library")?
             let help = txt(
@@ -545,9 +570,9 @@ pub fn intrinsic_attr(
                 )?
             return Ok(false)
         }
-        let args = a.list(at.args)
+        let args = ck.ast.list(at.args)
         let lit = if args.len == 1 and at.kwargs.len == 0 {
-            match a.get(args[0]) {
+            match ck.ast.get(args[0]) {
                 Some(n) => match &n.kind {
                     Kind.StrLit(s) => Some((s.value, n.span)),
                     _ => None,
@@ -568,13 +593,12 @@ pub fn intrinsic_attr(
                 return Ok(false)
             },
         }
-        let name = a.bytes(value)
         var known = false
-        for k in INTRINSICS { if mem.eql(u8, k, name) { known = true } }
+        for k in INTRINSICS { if mem.eql(u8, k, ck.ast.bytes(value)) { known = true } }
         if not known {
             let mk = ck.ds.mark()
             ck.ds().push("unknown intrinsic `")?
-            ck.ds().push(name)?
+            state.push_ast_text(ck, value)?
             ck.ds().push("`")?
             let msg = ck.ds.since(mk)
             let mh = ck.ds.mark()
@@ -623,13 +647,17 @@ pub fn intrinsic_attr(
                 )?
             return Ok(false)
         }
-        let t = txt(ck, name)?
-        match ss.intrinsics().insert(sym, t) {
-            Ok(_) => {},
-            Err(_) => return Err(Abort.Internal),
+        let t = state.ast_text_to_ds(ck, value)?
+        match ck.res().sym_mut(sym) {
+            Some(x) => match &mut x.kind {
+                SymKind.Fn(f) => { f.intrinsic = t },
+                _ => {},
+            },
+            None => return Err(Abort.Internal),
         }
+        return Ok(true)
     }
-    Ok(found and ss.intrinsics.contains(&sym))
+    Ok(false)
 }
 
 fn is_c_identifier(name: []u8) bool {
@@ -647,18 +675,12 @@ fn is_c_identifier(name: []u8) bool {
 // port-partial: sema.Checker.check_c_signature (8i in progress)
 /// The parameters and result of a function C calls (D-333, D-335) are
 /// FFI-safe.
-pub fn check_c_signature(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    hfn: FnId,
-    d: &ast.FnDecl,
-) Abort!bool {
+pub fn check_c_signature(ck: &mut Checker, hfn: FnId, d: &ast.FnDecl) Abort!bool {
     var ok = true
     var ptys = List(TypeId).init(ck.alloc)
-    let r = param_tys(ss, hfn, &mut ptys)
+    let r = param_tys(ck, hfn, &mut ptys)
     let out = match r {
-        Ok(_) => c_sig_in(ck, ss, a, hfn, d, ptys.as_slice(), &mut ok),
+        Ok(_) => c_sig_in(ck, hfn, d, ptys.as_slice(), &mut ok),
         Err(e) => Err(e),
     }
     ptys.deinit()
@@ -666,30 +688,26 @@ pub fn check_c_signature(
     Ok(ok)
 }
 
-fn param_tys(ss: &SigState, hfn: FnId, out: &mut List(TypeId)) Abort!void {
-    let h = ss.hir.func(hfn) ?? return Err(Abort.Internal)
-    for l in ss.hir.ids_of(h.params) {
-        let loc = ss.hir.local(l) ?? return Err(Abort.Internal)
+fn param_tys(ck: &Checker, hfn: FnId, out: &mut List(TypeId)) Abort!void {
+    let h = ck.hir.func(hfn) ?? return Err(Abort.Internal)
+    for l in ck.hir.ids_of(h.params) {
+        let loc = ck.hir.local(l) ?? return Err(Abort.Internal)
         oom(out.push(loc.ty))?
     }
     Ok({})
 }
 
-fn c_sig_in(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    hfn: FnId,
-    d: &ast.FnDecl,
-    ptys: []TypeId,
-    ok: &mut bool,
-) Abort!void {
-    let pnodes = a.list(d.params)
+fn c_sig_in(ck: &mut Checker, hfn: FnId, d: &ast.FnDecl, ptys: []TypeId, ok: &mut bool) Abort!void {
+    let np = d.params.len as usize
     var k: usize = 0
-    while k < ptys.len and k < pnodes.len {
-        let tspan = match a.get(pnodes[k]) {
+    while k < ptys.len and k < np {
+        let pn = match ck.ast.list(d.params).get(k) {
+            Some(x) => *x,
+            None => break,
+        }
+        let tspan = match ck.ast.get(pn) {
             Some(n) => match &n.kind {
-                Kind.Param(p) => match a.span(p.ty) {
+                Kind.Param(p) => match ck.ast.span(p.ty) {
                     Some(s) => Some(s),
                     None => None,
                 },
@@ -697,36 +715,30 @@ fn c_sig_in(
             },
             None => None,
         }
-        if not ffi.check_ffi_type(ck, ss, ptys[k], tspan, false)? { *ok = false }
+        let pk = ptys[k]
+        if not ffi.check_ffi_type(ck, pk, tspan, false)? { *ok = false }
         k += 1
     }
     var span = d.name_span
     match d.ret {
-        Some(r) => { span = a.span(r) ?? span },
+        Some(r) => { span = ck.ast.span(r) ?? span },
         None => {},
     }
-    let ret = match ss.hir.func(hfn) {
+    let ret = match ck.hir.func(hfn) {
         Some(h) => h.ret,
         None => return Err(Abort.Internal),
     }
-    if not ffi.check_ffi_type(ck, ss, ret, Some(span), true)? { *ok = false }
+    if not ffi.check_ffi_type(ck, ret, Some(span), true)? { *ok = false }
     Ok({})
 }
 
-// port-partial: sema.Checker.c_entry_attrs (8i: export_list / export_uses are SigState lists)
+// port-partial: sema.Checker.c_entry_attrs (8i: export_list / export_uses are Checker lists)
 /// An item-level `extern "c" fn f(..) R { .. }` and an `@export("sym") pub
 /// fn` (D-333, D-335): an FFI-safe signature, then `c_abi` (and for an
 /// export `c_symbol` and `is_export`).
-pub fn c_entry_attrs(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    sym: SymId,
-    hfn: FnId,
-    d: &ast.FnDecl,
-) Abort!void {
+pub fn c_entry_attrs(ck: &mut Checker, sym: SymId, hfn: FnId, d: &ast.FnDecl) Abort!void {
     let is_c = match d.abi {
-        Some(t) => mem.eql(u8, a.bytes(t), "c"),
+        Some(t) => mem.eql(u8, ck.ast.bytes(t), "c"),
         None => false,
     }
     if is_c and not d.is_extern {
@@ -749,12 +761,19 @@ pub fn c_entry_attrs(
                     Some(help),
                 )?
         }
-        if check_c_signature(ck, ss, a, hfn, d)? { set_c_abi(ss, hfn)? }
+        if check_c_signature(ck, hfn, d)? { set_c_abi(ck, hfn)? }
     }
     var export: ?(ast.Attribute, Span) = None
-    for an in a.list(d.head.attrs) {
-        let (at, aspan) = attr_of(a, an) ?? continue
-        if not mem.eql(u8, a.name(at.name), "export") { continue }
+    let an_run = d.head.attrs
+    var an_i: u32 = 0
+    while an_i < an_run.len {
+        let an = match ck.ast.list(an_run).get(an_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        an_i = an_i +% 1
+        let (at, aspan) = attr_of(&ck.ast, an) ?? continue
+        if not mem.eql(u8, ck.ast.name(at.name), "export") { continue }
         if export.is_some() {
             let msg = txt(ck, "a function has at most one `@export`")?
             let label = txt(ck, "a second `@export`")?
@@ -764,9 +783,9 @@ pub fn c_entry_attrs(
         export = Some((at, aspan))
     }
     let (ex, exspan) = export ?? return Ok({})
-    let args = a.list(ex.args)
+    let args = ck.ast.list(ex.args)
     let lit = if args.len == 1 and ex.kwargs.len == 0 {
-        match a.get(args[0]) {
+        match ck.ast.get(args[0]) {
             Some(n) => match &n.kind {
                 Kind.StrLit(s) => Some((s.value, n.span)),
                 _ => None,
@@ -785,18 +804,18 @@ pub fn c_entry_attrs(
             return Ok({})
         },
     }
-    let name = a.bytes(value)
-    if not is_c_identifier(name) {
-        let mk = ck.ds.mark()
-        ck.ds().push("`@export(\"")?
+    if not is_c_identifier(ck.ast.bytes(value)) {
         var clipped = List(u8).init(ck.alloc)
-        let r = type_eval_clip(name, &mut clipped)
+        let r = type_eval_clip(ck.ast.bytes(value), &mut clipped)
         let r2 = match r {
-            Ok(_) => ck.ds().push(clipped.as_slice()),
+            Ok(_) => ck.ds().text(clipped.as_slice()),
             Err(e) => Err(e),
         }
         clipped.deinit()
-        r2?
+        let ctext = r2?
+        let mk = ck.ds.mark()
+        ck.ds().push("`@export(\"")?
+        ck.ds().push_text(ctext)?
         ck.ds().push("\")`: the symbol must be a C identifier")?
         let msg = ck.ds.since(mk)
         let label = txt(ck, "not a C identifier")?
@@ -807,13 +826,13 @@ pub fn c_entry_attrs(
         return Ok({})
     }
     var problems = List(u8).init(ck.alloc)
-    let r = export_problems(ck, ss, a, sym, hfn, d, &mut problems)
+    let r = export_problems(ck, sym, hfn, d, &mut problems)
     let out = match r {
         Ok(_) => {
             if problems.len() > 0 {
-                export_error(ck, ss, sym, d, problems.as_slice())
+                export_error(ck, sym, d, problems.as_slice())
             } else {
-                finish_export(ck, ss, a, sym, hfn, d, name, lspan)
+                finish_export(ck, sym, hfn, d, value, lspan)
             }
         },
         Err(e) => Err(e),
@@ -825,8 +844,8 @@ pub fn c_entry_attrs(
 import sema.type_eval
 fn type_eval_clip(name: []u8, out: &mut List(u8)) Abort!void { type_eval.clip_text(name, 40, out) }
 
-fn set_c_abi(ss: &mut SigState, hfn: FnId) Abort!void {
-    match ss.hir().func_mut(hfn) {
+fn set_c_abi(ck: &mut Checker, hfn: FnId) Abort!void {
+    match ck.hir().func_mut(hfn) {
         Some(h) => {
             h.c_abi = true
             Ok({})
@@ -837,8 +856,6 @@ fn set_c_abi(ss: &mut SigState, hfn: FnId) Abort!void {
 
 fn export_problems(
     ck: &mut Checker,
-    ss: &SigState,
-    a: &ast.Ast,
     sym: SymId,
     hfn: FnId,
     d: &ast.FnDecl,
@@ -849,13 +866,10 @@ fn export_problems(
     let _ = mut_first
     if not d.head.is_pub { add_problem(out, "it is not `pub`")? }
     if d.is_unsafe { add_problem(out, "it is `unsafe`")? }
-    let is_main = match ss.v.main {
-        Some(m) => m == hfn,
-        None => false,
-    }
-    let entry_main = mem.eql(u8, a.name(d.name), "main") and
+    let is_main = ck.v.main == hfn
+    let entry_main = mem.eql(u8, ck.ast.name(d.name), "main") and
         ck.v.module == ck.v.entry and
-        ss.res.entry_main
+        ck.res.entry_main
     if is_main or entry_main { add_problem(out, "it is the program's `main`")? }
     Ok({})
 }
@@ -865,14 +879,8 @@ fn add_problem(out: &mut List(u8), p: []u8) Abort!void {
     oom(out.extend_from_slice(p))
 }
 
-fn export_error(
-    ck: &mut Checker,
-    ss: &SigState,
-    sym: SymId,
-    d: &ast.FnDecl,
-    problems: []u8,
-) Abort!void {
-    let qual = match ss.res.sym(sym) {
+fn export_error(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, problems: []u8) Abort!void {
+    let qual = match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => f.qual_name,
             _ => x.name,
@@ -898,21 +906,19 @@ fn export_error(
 
 fn finish_export(
     ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
     sym: SymId,
     hfn: FnId,
     d: &ast.FnDecl,
-    name: []u8,
+    name: Text,
     lspan: Span,
 ) Abort!void {
-    let c_abi = match ss.hir.func(hfn) {
+    let c_abi = match ck.hir.func(hfn) {
         Some(h) => h.c_abi,
         None => return Err(Abort.Internal),
     }
-    if not c_abi and not check_c_signature(ck, ss, a, hfn, d)? { return Ok({}) }
-    let t = txt(ck, name)?
-    match ss.hir().func_mut(hfn) {
+    if not c_abi and not check_c_signature(ck, hfn, d)? { return Ok({}) }
+    let t = state.ast_text_to_ds(ck, name)?
+    match ck.hir().func_mut(hfn) {
         Some(h) => {
             h.c_abi = true
             h.c_symbol = t
@@ -920,21 +926,7 @@ fn finish_export(
         },
         None => return Err(Abort.Internal),
     }
-    oom(ss.export_list().push(ExportEntry { name: t, span: lspan, sym: sym }))
-}
-
-/// An entry of charmi0's `export_list`: (symbol, its span, the function).
-pub const ExportEntry = struct {
-    pub name: Text,
-    pub span: Span,
-    pub sym: SymId,
-}
-
-/// A `recursive_results` entry: a `@recursive` function with an explicit
-/// `E!T` result, checked once sets are resolved.
-pub const RecResult = struct {
-    pub sym: SymId,
-    pub attr_span: Span,
+    oom(ck.export_list().push(state.ExportEntry { name: t, span: lspan, sym: sym }))
 }
 
 // from: sema.STACK_EXHAUSTED
@@ -947,33 +939,31 @@ fn rec_note(ck: &mut Checker, s: []u8) Abort!Text { txt(ck, s) }
 /// be an error union that can hold `StackExhausted`; no linear parameter.
 pub fn declare_recursive(
     ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
     sym: SymId,
     hfn: FnId,
     attr_span: Span,
     depth: i64,
 ) Abort!void {
-    match ss.hir().func_mut(hfn) {
+    match ck.hir().func_mut(hfn) {
         Some(h) => { h.recursive_span = Some(attr_span) },
         None => return Err(Abort.Internal),
     }
-    let decl = sym_decl(ss, sym) ?? return Err(Abort.Internal)
-    let d = fn_decl(a, decl) ?? return Err(Abort.Internal)
+    let decl = sym_decl(ck, sym) ?? return Err(Abort.Internal)
+    let d = fn_decl(&ck.ast, decl) ?? return Err(Abort.Internal)
     var bad = false
-    let params = match ss.hir.func(hfn) {
+    let params = match ck.hir.func(hfn) {
         Some(h) => h.params,
         None => return Err(Abort.Internal),
     }
     var i: u32 = 0
     while i < params.len {
-        let lid = match ss.hir.ids_of(params).get(i as usize) {
+        let lid = match ck.hir.ids_of(params).get(i as usize) {
             Some(x) => *x,
             None => return Err(Abort.Internal),
         }
         i += 1
-        let p = *(ss.hir.local(lid) ?? return Err(Abort.Internal))
-        if core.is_err(p.ty) or not types_is_linear(ss, p.ty)? { continue }
+        let p = *(ck.hir.local(lid) ?? return Err(Abort.Internal))
+        if core.is_err(p.ty) or not types_is_linear(ck, p.ty)? { continue }
         bad = true
         let mk = ck.ds.mark()
         ck.ds().push("a `@recursive` function cannot take the linear parameter `")?
@@ -982,7 +972,7 @@ pub fn declare_recursive(
         let msg = ck.ds.since(mk)
         let ml = ck.ds.mark()
         ck.ds().push("linear `")?
-        sema_push_ty(ck, ss, p.ty)?
+        sema_push_ty(ck, p.ty)?
         ck.ds().push("`")?
         let label = ck.ds.since(ml)
         let here = txt(ck, "`@recursive` here")?
@@ -1000,23 +990,23 @@ pub fn declare_recursive(
             .ds()
             .error_full("T032", msg, Some(p.span), label, sec[..], notes[..], Some(help))?
     }
-    let ret = match ss.hir.func(hfn) {
+    let ret = match ck.hir.func(hfn) {
         Some(h) => h.ret,
         None => return Err(Abort.Internal),
     }
     if core.is_err(ret) { return Ok({}) }
-    if error_sets.has_inferred_set(a, ss, sym) {
-        let _ = error_sets.get_error_set(ck, ss, a, sym)?
+    if error_sets.has_inferred_set(ck, sym) {
+        let _ = error_sets.get_error_set(ck, sym)?
         // TEMP(8f): es.error_set.add_source("name", None, STACK_EXHAUSTED, attr.span)
-    } else if not types.is_result(&ss.ts, ret) {
+    } else if not types.is_result(&ck.ts, ret) {
         bad = true
         let where_ = match d.ret {
-            Some(r) => a.span(r) ?? d.name_span,
+            Some(r) => ck.ast.span(r) ?? d.name_span,
             None => d.name_span,
         }
         let mk = ck.ds.mark()
         ck.ds().push("a `@recursive` function must return an error union, not `")?
-        sema_push_ty(ck, ss, ret)?
+        sema_push_ty(ck, ret)?
         ck.ds().push("`")?
         let msg = ck.ds.since(mk)
         let label = txt(ck, "not an error union")?
@@ -1035,10 +1025,10 @@ pub fn declare_recursive(
             .ds()
             .error_full("T032", msg, Some(where_), label, sec[..], notes[..], Some(help))?
     } else {
-        oom(ss.recursive_results().push(RecResult { sym: sym, attr_span: attr_span }))?
+        oom(ck.recursive_results().push(state.RecResult { sym: sym, attr_span: attr_span }))?
     }
     if not bad and depth > 0 {
-        match ss.hir().func_mut(hfn) {
+        match ck.hir().func_mut(hfn) {
             Some(h) => { h.max_depth = depth },
             None => return Err(Abort.Internal),
         }
@@ -1048,25 +1038,24 @@ pub fn declare_recursive(
 
 import sema.error_sets
 import sema.intrinsics
-import sema.sig_state
 import types
 
-fn types_is_linear(ss: &mut SigState, t: TypeId) Abort!bool { types.is_linear(ss.ts(), t) }
+fn types_is_linear(ck: &mut Checker, t: TypeId) Abort!bool { types.is_linear(ck.ts(), t) }
 
-fn sema_push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
-    sig_state.push_ty(ck.ds(), &ss.ts, t)
+fn sema_push_ty(ck: &mut Checker, t: TypeId) Abort!void {
+    state.push_type(ck, t)
 }
 
 // port-partial: sema.Checker.check_recursive_results (8i in progress)
 /// Once every inferred error set is resolved: the error type of each
 /// `@recursive` function with an explicit `E!T` result has a payload-less
 /// variant `StackExhausted` (D-128).
-pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast) Abort!void {
+pub fn check_recursive_results(ck: &mut Checker) Abort!void {
     var i: usize = 0
-    while i < ss.recursive_results.len() {
-        let rr = *(ss.recursive_results.get(i) ?? return Err(Abort.Internal))
+    while i < ck.recursive_results.len() {
+        let rr = *(ck.recursive_results.get(i) ?? return Err(Abort.Internal))
         i += 1
-        let hfn = match ss.res.sym(rr.sym) {
+        let hfn = match ck.res.sym(rr.sym) {
             Some(x) => match &x.kind {
                 SymKind.Fn(f) => f.hfn,
                 _ => continue,
@@ -1074,28 +1063,28 @@ pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast)
             None => continue,
         }
         if hfn == ids.NONE { continue }
-        let ret = match ss.hir.func(hfn) {
+        let ret = match ck.hir.func(hfn) {
             Some(h) => h.ret,
             None => continue,
         }
-        let err = match ss.ts.enum_of(ret) {
+        let err = match ck.ts.enum_of(ret) {
             Some(e) => {
                 if e.args.len != 2 { continue }
-                ss.ts.elem(e.args, 1)
+                ck.ts.elem(e.args, 1)
             },
             None => continue,
         }
         if core.is_err(err) { continue }
-        let decl = sym_decl(ss, rr.sym) ?? continue
-        let d = fn_decl(a, decl) ?? continue
+        let decl = sym_decl(ck, rr.sym) ?? continue
+        let d = fn_decl(&ck.ast, decl) ?? continue
         let where_ = match d.ret {
-            Some(r) => a.span(r) ?? d.name_span,
+            Some(r) => ck.ast.span(r) ?? d.name_span,
             None => d.name_span,
         }
         let mk = ck.ds.mark()
         var label: []u8 = "cannot hold `error.StackExhausted`"
-        if ss.ts.enum_of(err).is_some() {
-            match ss.ts.error_set_of(err) {
+        if ck.ts.enum_of(err).is_some() {
+            match ck.ts.error_set_of(err) {
                 Some(info) => {
                     if info.has_error {
                         ck.ds().reset(mk)
@@ -1106,10 +1095,10 @@ pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast)
             }
             var found = false
             var payload = false
-            match ss.ts.enum_of(err) {
+            match ck.ts.enum_of(err) {
                 Some(e) => {
                     for v in e.variants.as_slice() {
-                        if not found and mem.eql(u8, ss.ts.text(v.name), STACK_EXHAUSTED) {
+                        if not found and mem.eql(u8, ck.ts.text(v.name), STACK_EXHAUSTED) {
                             found = true
                             payload = v.payload.is_some()
                         }
@@ -1119,7 +1108,7 @@ pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast)
             }
             if found and not payload { continue }
             var short = List(u8).init(ck.alloc)
-            let r = intrinsics.short_type_name(&ss.ts, err, &mut short)
+            let r = intrinsics.short_type_name(&ck.ts, err, &mut short)
             let r2 = match r {
                 Ok(_) => ck.ds().push("the error type `"),
                 Err(e) => Err(e),
@@ -1143,11 +1132,11 @@ pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast)
             }
         } else {
             ck.ds().push("the error type `")?
-            sema_push_ty(ck, ss, err)?
+            sema_push_ty(ck, err)?
             ck.ds().push("` of a `@recursive` function is not an enum")?
         }
         let msg = ck.ds.since(mk)
-        match ss.hir().func_mut(hfn) {
+        match ck.hir().func_mut(hfn) {
             Some(h) => { h.max_depth = 0 },
             None => return Err(Abort.Internal),
         }

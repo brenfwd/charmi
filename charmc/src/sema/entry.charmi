@@ -22,7 +22,7 @@ import resolve
 import resolve.SymKind
 import sema.core
 import sema.intrinsics
-import sema.sig_state.SigState
+import sema.state
 import sema.state.Checker
 import sema.state.oom
 import sema.temp8i
@@ -51,23 +51,14 @@ pub const ENV_START_NAME: []u8 = "charmi:env_start"
 const FORMS_HELP: []u8 =
     "use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: Env) !void` (also `void` or `E!void` with an `Env`) (decisions D-016, D-255)"
 
-fn push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
-    var buf = List(u8).init(ck.alloc)
-    let r = types.write_type(&ss.ts, t, &mut buf)
-    let r2 = match r {
-        Ok(_) => ck.ds().push(buf.as_slice()),
-        Err(e) => Err(e),
-    }
-    buf.deinit()
-    r2
-}
+fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { state.push_type(ck, t) }
 
 /// The symbol `name` (hygiene 0) of module `m`.
-fn lookup_in(ck: &Checker, ss: &SigState, m: ModId, name: []u8) Abort!?SymId {
+fn lookup_in(ck: &Checker, m: ModId, name: []u8) Abort!?SymId {
     var key = List(u8).init(ck.alloc)
     let r = resolve.hkey(name, 0, &mut key)
     let out: Abort!?SymId = match r {
-        Ok(_) => Ok(ss.res.lookup(m, key.as_slice())),
+        Ok(_) => Ok(ck.res.lookup(m, key.as_slice())),
         Err(e) => Err(e),
     }
     key.deinit()
@@ -77,8 +68,8 @@ fn lookup_in(ck: &Checker, ss: &SigState, m: ModId, name: []u8) Abort!?SymId {
 // port-partial: sema.Checker.env_module (8i: the by_real_path fallback waits for 8g's graph accessors)
 /// std.env -- the standard library's `env.charmi` -- when the program has
 /// it.
-pub fn env_module(ck: &Checker, ss: &SigState) ?ModId {
-    for ms in ss.res.mods.as_slice() {
+pub fn env_module(ck: &Checker) ?ModId {
+    for ms in ck.res.mods.as_slice() {
         if ms.is_std and mem.eql(u8, ck.ds.pool.get(ms.module_path), resolve.ENV_MODULE) {
             return Some(ms.index)
         }
@@ -90,12 +81,12 @@ pub fn env_module(ck: &Checker, ss: &SigState) ?ModId {
 // port-partial: sema.Checker.env_type (8i in progress)
 /// The soft built-in `Env` (D-255): std.env's `Env`; N009 at `span` (ERR)
 /// when the standard library has none.
-pub fn env_type(ck: &mut Checker, ss: &mut SigState, span: ?Span) Abort!?TypeId {
-    match env_module(ck, ss) {
+pub fn env_type(ck: &mut Checker, span: ?Span) Abort!?TypeId {
+    match env_module(ck) {
         Some(ems) => {
-            match lookup_in(ck, ss, ems, ENV_TYPE_NAME)? {
+            match lookup_in(ck, ems, ENV_TYPE_NAME)? {
                 Some(sym) => {
-                    let is_const = match ss.res.sym(sym) {
+                    let is_const = match ck.res.sym(sym) {
                         Some(x) => match &x.kind {
                             SymKind.Const(_) => true,
                             _ => false,
@@ -103,11 +94,11 @@ pub fn env_type(ck: &mut Checker, ss: &mut SigState, span: ?Span) Abort!?TypeId 
                         None => false,
                     }
                     if is_const {
-                        let nspan = match ss.res.sym(sym) {
+                        let nspan = match ck.res.sym(sym) {
                             Some(x) => Some(x.name_span),
                             None => None,
                         }
-                        match temp8i.const_type_value(ck, ss, sym, nspan)? {
+                        match temp8i.const_type_value(ck, sym, nspan)? {
                             Some(t) => return Ok(Some(t)),
                             None => {},
                         }
@@ -133,18 +124,18 @@ pub fn env_type(ck: &mut Checker, ss: &mut SigState, span: ?Span) Abort!?TypeId 
     Ok(Some(core.ERR))
 }
 
-fn fn_of(ss: &SigState, sym: SymId) ?resolve.FnSym {
-    let s = ss.res.sym(sym) ?? return None
+fn fn_of(ck: &Checker, sym: SymId) ?resolve.FnSym {
+    let s = ck.res.sym(sym) ?? return None
     match &s.kind {
         SymKind.Fn(f) => Some(*f),
         _ => None,
     }
 }
 
-fn param_types(ss: &SigState, f: FnId, out: &mut List(TypeId)) Abort!void {
-    let h = ss.hir.func(f) ?? return Err(Abort.Internal)
-    for l in ss.hir.ids_of(h.params) {
-        let loc = ss.hir.local(l) ?? return Err(Abort.Internal)
+fn param_types(ck: &Checker, f: FnId, out: &mut List(TypeId)) Abort!void {
+    let h = ck.hir.func(f) ?? return Err(Abort.Internal)
+    for l in ck.hir.ids_of(h.params) {
+        let loc = ck.hir.local(l) ?? return Err(Abort.Internal)
         oom(out.push(loc.ty))?
     }
     Ok({})
@@ -154,11 +145,11 @@ fn param_types(ss: &SigState, f: FnId, out: &mut List(TypeId)) Abort!void {
 /// The entry module's `main` (D-016, D-255): `pub fn main() i32`, `pub fn
 /// main() void`, or `pub fn main(env: Env) R` with `R` one of `void`,
 /// `!void`, `E!void`.  Anything else is T013.
-pub fn check_main(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) Abort!void {
-    let s = ss.res.sym(sym) ?? return Err(Abort.Internal)
+pub fn check_main(ck: &mut Checker, sym: SymId) Abort!void {
+    let s = ck.res.sym(sym) ?? return Err(Abort.Internal)
     let name_span = s.name_span
     let decl = s.decl
-    let f = match fn_of(ss, sym) {
+    let f = match fn_of(ck, sym) {
         Some(f) => f,
         None => {
             let msg = ck
@@ -170,14 +161,21 @@ pub fn check_main(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) 
             return Ok({})
         },
     }
-    let node = a.get(decl) ?? return Err(Abort.Internal)
+    let node = *(ck.ast.get(decl) ?? return Err(Abort.Internal))
     let d = match &node.kind {
         ast.Kind.FnDecl(d) => *d,
         _ => return Err(Abort.Internal),
     }
     // TEMP(8s): `sym.is_template` (comptime parameters) -> T013 here.
-    for p in a.list(d.params) {
-        match a.get(p) {
+    let p_run = d.params
+    var p_i: u32 = 0
+    while p_i < p_run.len {
+        let p = match ck.ast.list(p_run).get(p_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        p_i = p_i +% 1
+        match ck.ast.get(p) {
             Some(pn) => match &pn.kind {
                 ast.Kind.Param(pp) => {
                     if pp.is_comptime {
@@ -212,11 +210,18 @@ pub fn check_main(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) 
     }
     if f.hfn == ids.NONE { return Ok({}) }
     let hfn: FnId = f.hfn
-    for at in a.list(d.head.attrs) {
-        let an = a.get(at) ?? continue
+    let at_run = d.head.attrs
+    var at_i: u32 = 0
+    while at_i < at_run.len {
+        let at = match ck.ast.list(at_run).get(at_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        at_i = at_i +% 1
+        let an = *(ck.ast.get(at) ?? continue)
         match &an.kind {
             ast.Kind.Attribute(attr) => {
-                if mem.eql(u8, a.name(attr.name), "target_features") {
+                if mem.eql(u8, ck.ast.name(attr.name), "target_features") {
                     let msg = ck.ds().text("`@target_features` cannot be put on `main`")?
                     let label = ck.ds().text("misplaced `@target_features`")?
                     let help = ck
@@ -241,17 +246,17 @@ pub fn check_main(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast, sym: SymId) 
             _ => {},
         }
     }
-    ss.v().main = Some(hfn)
+    ck.v().main = hfn
     var problems = List(Text).init(ck.alloc)
     var params = List(TypeId).init(ck.alloc)
-    let r = match param_types(ss, hfn, &mut params) {
-        Ok(_) => main_problems(ck, ss, &d, hfn, params.as_slice(), &mut problems),
+    let r = match param_types(ck, hfn, &mut params) {
+        Ok(_) => main_problems(ck, &d, hfn, params.as_slice(), &mut problems),
         Err(e) => Err(e),
     }
     let r2 = match r {
         Ok(_) => {
             if problems.len() > 0 {
-                ss.v().env_main = None
+                ck.v().env_main = ids.NONE
                 report_main(ck, d.name_span, problems.as_slice())
             } else {
                 Ok({})
@@ -278,7 +283,6 @@ fn report_main(ck: &mut Checker, sp: Span, problems: []Text) Abort!void {
 
 fn main_problems(
     ck: &mut Checker,
-    ss: &mut SigState,
     d: &ast.FnDecl,
     hfn: FnId,
     params: []TypeId,
@@ -286,13 +290,13 @@ fn main_problems(
 ) Abort!void {
     if not d.head.is_pub { oom(problems.push(ck.ds().text("`main` must be `pub`")?))? }
     if d.is_unsafe { oom(problems.push(ck.ds().text("`main` cannot be `unsafe`")?))? }
-    let ret = match ss.hir.func(hfn) {
+    let ret = match ck.hir.func(hfn) {
         Some(h) => h.ret,
         None => return Err(Abort.Internal),
     }
     if params.len == 0 {
         let main_text = ck.ds().text("main")?
-        match ss.hir().func_mut(hfn) {
+        match ck.hir().func_mut(hfn) {
             Some(h) => {
                 h.symbol = main_text
                 h.is_export = true
@@ -303,13 +307,13 @@ fn main_problems(
         if not ret_ok {
             let mk = ck.ds.mark()
             ck.ds().push("`main` without parameters must return `i32` or `void`, not `")?
-            push_ty(ck, ss, ret)?
+            push_ty(ck, ret)?
             ck.ds().push("` (take `env: Env` to return `!void`)")?
             oom(problems.push(ck.ds.since(mk)))?
         }
         return Ok({})
     }
-    let env_ty = env_type(ck, ss, None)?
+    let env_ty = env_type(ck, None)?
     let p0 = params[0]
     if params.len > 1 {
         let mk = ck.ds.mark()
@@ -322,14 +326,14 @@ fn main_problems(
         not same(Some(p0), env_ty) {
         let mk = ck.ds.mark()
         ck.ds().push("`main`'s parameter must be std.env's `Env`, not `")?
-        push_ty(ck, ss, p0)?
+        push_ty(ck, p0)?
         ck.ds().push("`")?
-        let is_env_ref = match ss.ts.kind(p0) {
+        let is_env_ref = match ck.ts.kind(p0) {
             Ty.Ref(r) => same(Some(r.to), env_ty) and env_ty.is_some(),
             _ => false,
         }
-        let own_env = match ss.ts.struct_of(p0) {
-            Some(st) => mem.ends_with(u8, ss.ts.text(st.name), "Env"),
+        let own_env = match ck.ts.struct_of(p0) {
+            Some(st) => mem.ends_with(u8, ck.ts.text(st.name), "Env"),
             None => false,
         }
         if is_env_ref {
@@ -350,35 +354,35 @@ fn main_problems(
         )?
     } else if not (ret == types.VOID or
         core.is_err(ret) or
-        intrinsics.env_main_result(&ss.ts, ret)) {
+        intrinsics.env_main_result(&ck.ts, ret)) {
         let mk = ck.ds.mark()
         ck.ds().push("`main(env: Env)` must return `void`, `!void` or `E!void`, not `")?
-        push_ty(ck, ss, ret)?
+        push_ty(ck, ret)?
         ck.ds().push("`")?
         oom(problems.push(ck.ds.since(mk)))?
-    } else if intrinsics.env_main_result(&ss.ts, ret) and not err_arg_ok(ss, ret) {
-        let e = err_arg(ss, ret)
+    } else if intrinsics.env_main_result(&ck.ts, ret) and not err_arg_ok(ck, ret) {
+        let e = err_arg(ck, ret)
         let mk = ck.ds.mark()
         ck.ds().push("`main`'s error type must be an error enum, not `")?
-        push_ty(ck, ss, e)?
+        push_ty(ck, e)?
         ck.ds().push("` (the start-up prints the failing variant's name)")?
         oom(problems.push(ck.ds.since(mk)))?
     } else {
-        ss.v().env_main = Some(hfn)
+        ck.v().env_main = hfn
     }
     Ok({})
 }
 
-fn err_arg(ss: &SigState, res: TypeId) TypeId {
-    match ss.ts.enum_of(res) {
-        Some(e) => ss.ts.elem(e.args, 1),
+fn err_arg(ck: &Checker, res: TypeId) TypeId {
+    match ck.ts.enum_of(res) {
+        Some(e) => ck.ts.elem(e.args, 1),
         None => core.ERR,
     }
 }
 
-fn err_arg_ok(ss: &SigState, res: TypeId) bool {
-    let e = err_arg(ss, res)
-    core.is_err(e) or ss.ts.enum_of(e).is_some()
+fn err_arg_ok(ck: &Checker, res: TypeId) bool {
+    let e = err_arg(ck, res)
+    core.is_err(e) or ck.ts.enum_of(e).is_some()
 }
 
 /// std.env's start-up functions (from_os, start_ok, start_err).
@@ -391,15 +395,15 @@ pub const StartFns = struct {
 // port-partial: sema.Checker.env_start_fns (8i in progress)
 /// std.env's private start-up functions with their signatures checked;
 /// N009 at `span` when the standard library's env.charmi lacks one.
-pub fn env_start_fns(ck: &mut Checker, ss: &mut SigState, ems: ModId, span: Span) Abort!?StartFns {
+pub fn env_start_fns(ck: &mut Checker, ems: ModId, span: Span) Abort!?StartFns {
     let names: [3][]u8 = ["from_os", "start_ok", "start_err"]
     let sigs: [3][]u8 = [
         "unsafe fn from_os(argc: i32, argv: usize, envp: usize) Env",
         "fn start_ok(check: bool) i32",
         "fn start_err(variant: []u8) i32",
     ]
-    let env_ty = env_type(ck, ss, None)?
-    let bytes_ty = ss.ts().slice(types.U8, false)?
+    let env_ty = env_type(ck, None)?
+    let bytes_ty = ck.ts().slice(types.U8, false)?
     var out: [3]FnId = [0, 0, 0]
     var k: usize = 0
     while k < 3 {
@@ -412,11 +416,11 @@ pub fn env_start_fns(ck: &mut Checker, ss: &mut SigState, ems: ModId, span: Span
         }
         let ret_want: ?TypeId = if k == 0 { env_ty } else { Some(types.I32) }
         var good = false
-        match lookup_in(ck, ss, ems, names[k])? {
-            Some(sym) => match fn_of(ss, sym) {
+        match lookup_in(ck, ems, names[k])? {
+            Some(sym) => match fn_of(ck, sym) {
                 Some(f) => {
                     if f.hfn != ids.NONE {
-                        good = start_sig_ok(ck, ss, f.hfn, want, ret_want)?
+                        good = start_sig_ok(ck, f.hfn, want, ret_want)?
                         if good { out[k] = f.hfn }
                     }
                 },
@@ -452,20 +456,14 @@ pub fn env_start_fns(ck: &mut Checker, ss: &mut SigState, ems: ModId, span: Span
     Ok(Some(StartFns { from_os: out[0], start_ok: out[1], start_err: out[2] }))
 }
 
-fn start_sig_ok(
-    ck: &Checker,
-    ss: &SigState,
-    f: FnId,
-    want: []TypeId,
-    ret_want: ?TypeId,
-) Abort!bool {
-    let h = ss.hir.func(f) ?? return Err(Abort.Internal)
+fn start_sig_ok(ck: &Checker, f: FnId, want: []TypeId, ret_want: ?TypeId) Abort!bool {
+    let h = ck.hir.func(f) ?? return Err(Abort.Internal)
     if not same(Some(h.ret), ret_want) { return Ok(false) }
-    let ps = ss.hir.ids_of(h.params)
+    let ps = ck.hir.ids_of(h.params)
     if ps.len != want.len { return Ok(false) }
     var j: usize = 0
     while j < ps.len and j < want.len {
-        let loc = ss.hir.local(ps[j]) ?? return Err(Abort.Internal)
+        let loc = ck.hir.local(ps[j]) ?? return Err(Abort.Internal)
         if loc.ty != want[j] { return Ok(false) }
         j += 1
     }
@@ -476,63 +474,48 @@ fn start_sig_ok(
 // port-partial: sema.Checker.env_start_all (8t in progress)
 /// std.env's `fn start_ok_all() i32` (`--leak-check=all`, phase 7g,
 /// D-512); N009 at `span` when it is missing.
-fn env_start_all(ck: &mut Checker, ss: &mut SigState, ems: ModId, span: Span) Abort!?FnId {
-    match lookup_in(ck, ss, ems, "start_ok_all")? {
-        Some(sym) => {
-            match fn_of(ss, sym) {
-                Some(f) => {
-                    if f.hfn != ids.NONE {
-                        match ss.hir.func(f.hfn) {
-                            Some(h) => {
-                                if ss.hir.ids_of(h.params).len == 0 and h.ret == types.I32 {
-                                    return Ok(Some(f.hfn))
-                                }
-                            },
-                            None => {},
-                        }
+fn env_start_all(ck: &mut Checker, ems: ModId, span: Span) Abort!?FnId {
+    match lookup_in(ck, ems, "start_ok_all")? {
+        Some(sym) => match fn_of(ck, sym) {
+            Some(f) => {
+                if f.hfn != ids.NONE {
+                    match ck.hir.func(f.hfn) {
+                        Some(h) => {
+                            if ck.hir.ids_of(h.params).len == 0 and h.ret == types.I32 { return Ok(Some(f.hfn)) }
+                        },
+                        None => {},
                     }
-                },
-                None => {},
-            }
+                }
+            },
+            None => {},
         },
         None => {},
     }
     let msg = ck.ds().text("`std.env` has no start-up function `fn start_ok_all() i32`")?
     let label = ck.ds().text("cannot start a `main(env: Env)` program")?
-    let help = ck
-        .ds()
-        .text("the standard library's env.charmi is incomplete (decisions D-255, D-512)")?
-    let _ = ck
-        .ds()
-        .error_full("N009", msg, Some(span), label, NO_LABELS[..], NO_NOTES[..], Some(help))?
+    let help = ck.ds().text("the standard library's env.charmi is incomplete (decisions D-255, D-512)")?
+    let _ = ck.ds().error_full("N009", msg, Some(span), label, NO_LABELS[..], NO_NOTES[..], Some(help))?
     Ok(None)
 }
 
 import sema.stub
 fn sema_stub(ck: &mut Checker, q: []u8) Abort!void { stub.not_ported(ck, q) }
 
-fn new_param(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    name: []u8,
-    ty: TypeId,
-    span: Span,
-    id: i64,
-) Abort!hir.LocalId {
+fn new_param(ck: &mut Checker, name: []u8, ty: TypeId, span: Span, id: i64) Abort!hir.LocalId {
     let n = ck.ds().text(name)?
     var l = hir.new_local(n, ty, false, span)
     l.is_param = true
     l.id = id
-    ss.hir().add_local(l)
+    ck.hir().add_local(l)
 }
 
-fn local_ref(ss: &mut SigState, ty: TypeId, span: Span, l: hir.LocalId) Abort!ExprId {
-    ss.hir().add_expr(ty, span, HExprKind.LocalRef(hir.HLocalRef { local: l }))
+fn local_ref(ck: &mut Checker, ty: TypeId, span: Span, l: hir.LocalId) Abort!ExprId {
+    ck.hir().add_expr(ty, span, HExprKind.LocalRef(hir.HLocalRef { local: l }))
 }
 
-fn call(ss: &mut SigState, ty: TypeId, span: Span, f: FnId, args: []u32) Abort!ExprId {
-    let run = ss.hir().run(args)?
-    ss.hir().add_expr(ty, span, HExprKind.Call(hir.HCall { func: Callee.Fn(f), args: run }))
+fn call(ck: &mut Checker, ty: TypeId, span: Span, f: FnId, args: []u32) Abort!ExprId {
+    let run = ck.hir().run(args)?
+    ck.hir().add_expr(ty, span, HExprKind.Call(hir.HCall { func: Callee.Fn(f), args: run }))
 }
 
 // port-partial: sema.Checker.build_env_start (8i in progress)
@@ -540,80 +523,82 @@ fn call(ss: &mut SigState, ty: TypeId, span: Span, f: FnId, args: []u32) Abort!E
 /// `main(argc: i32, argv: usize, envp: usize) i32` that builds the `Env`
 /// with std.env's `from_os` and calls the user's `main`; `Ok` gives
 /// `start_ok(leak_check)`, each `Err` variant `start_err("Variant")`.
-pub fn build_env_start(ck: &mut Checker, ss: &mut SigState) Abort!void {
-    let um = ss.v.env_main ?? return Ok({})
+pub fn build_env_start(ck: &mut Checker) Abort!void {
+    let um = ck.v.env_main
+    if um == ids.NONE { return Ok({}) }
     if ck.v.tests_on and ck.v.test_runner { return Ok({}) }
-    let ems = env_module(ck, ss) ?? return Ok({})
-    let (res, span) = match ss.hir.func(um) {
+    let ems = env_module(ck) ?? return Ok({})
+    let (res, span) = match ck.hir.func(um) {
         Some(h) => (h.ret, h.name_span ?? h.span),
         None => return Err(Abort.Internal),
     }
-    let fns = env_start_fns(ck, ss, ems, span)? ?? return Ok({})
+    let fns = env_start_fns(ck, ems, span)? ?? return Ok({})
     var es: ?TypeId = None
     if res != types.VOID {
-        if not types.is_result(&ss.ts, res) { return Ok({}) }
-        let e = err_arg(ss, res)
-        let n = match ss.ts.enum_of(e) {
+        if not types.is_result(&ck.ts, res) { return Ok({}) }
+        let e = err_arg(ck, res)
+        let n = match ck.ts.enum_of(e) {
             Some(info) => info.variants.len(),
             None => return Ok({}),
         }
-        match ss.ts.error_set_of(e) {
+        match ck.ts.error_set_of(e) {
             Some(info) => { if info.has_error { return Ok({}) } },
             None => {},
         }
         es = Some(e)
         var vi: usize = 0
         while vi < n {
-            let v = match ss.ts.enum_of(e) {
+            let v = match ck.ts.enum_of(e) {
                 Some(info) => *(info.variants.get(vi) ?? return Err(Abort.Internal)),
                 None => return Err(Abort.Internal),
             }
             vi += 1
             let p = v.payload ?? continue
-            if not types.is_linear(ss.ts(), p)? { continue }
+            if not types.is_linear(ck.ts(), p)? { continue }
             var shape = List(u8).init(ck.alloc)
-            let r = intrinsics.variant_shape(&ss.ts, ss.ts.text(v.name), Some(p), &mut shape)
+            let r = intrinsics.variant_shape(&ck.ts, ck.ts.text(v.name), Some(p), &mut shape)
             let r2 = match r {
-                Ok(_) => linear_payload_error(ck, ss, shape.as_slice(), e, span),
+                Ok(_) => linear_payload_error(ck, shape.as_slice(), e, span),
                 Err(x) => Err(x),
             }
             shape.deinit()
             return r2
         }
     }
-    let argc = new_param(ck, ss, "argc", types.I32, span, 0)?
-    let argv = new_param(ck, ss, "argv", types.USIZE, span, 1)?
-    let envp = new_param(ck, ss, "envp", types.USIZE, span, 2)?
-    let params = ss.hir().run(&[argc, argv, envp])?
+    let argc = new_param(ck, "argc", types.I32, span, 0)?
+    let argv = new_param(ck, "argv", types.USIZE, span, 1)?
+    let envp = new_param(ck, "envp", types.USIZE, span, 2)?
+    let params = ck.hir().run(&[argc, argv, envp])?
     let name = ck.ds().text(ENV_START_NAME)?
     let sym_main = ck.ds().text("main")?
     var start = hir.new_function(name, sym_main, params, types.I32, span)
     start.name_span = Some(span)
     start.is_export = true
     start.locals = params
-    let from_ret = match ss.hir.func(fns.from_os) {
+    let from_ret = match ck.hir.func(fns.from_os) {
         Some(h) => h.ret,
         None => return Err(Abort.Internal),
     }
-    let a0 = local_ref(ss, types.I32, span, argc)?
-    let a1 = local_ref(ss, types.USIZE, span, argv)?
-    let a2 = local_ref(ss, types.USIZE, span, envp)?
-    let env_val = call(ss, from_ret, span, fns.from_os, &[a0, a1, a2])?
-    let user_call = call(ss, res, span, um, &[env_val])?
-    let lc = ss.hir().add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit {
-            value: ck.v.leak_check == 1
-        }))?
-    var ok_call = call(ss, types.I32, span, fns.start_ok, &[lc])?
+    let a0 = local_ref(ck, types.I32, span, argc)?
+    let a1 = local_ref(ck, types.USIZE, span, argv)?
+    let a2 = local_ref(ck, types.USIZE, span, envp)?
+    let env_val = call(ck, from_ret, span, fns.from_os, &[a0, a1, a2])?
+    let user_call = call(ck, res, span, um, &[env_val])?
+    let leak_on = ck.v.leak_check == 1
+    let lc = ck
+        .hir()
+        .add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: leak_on }))?
+    var ok_call = call(ck, types.I32, span, fns.start_ok, &[lc])?
     if ck.v.leak_check == 2 {
         // `--leak-check=all` (phase 7g, D-512): the C allocator's blocks too.
-        let all_fn = env_start_all(ck, ss, ems, span)? ?? return Ok({})
-        ok_call = call(ss, types.I32, span, all_fn, NO_IDS[..])?
+        let all_fn = env_start_all(ck, ems, span)? ?? return Ok({})
+        ok_call = call(ck, types.I32, span, all_fn, NO_IDS[..])?
     }
     let body = match es {
         None => {
-            let st = ss.hir().add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: user_call }))?
-            let stmts = ss.hir().run(&[st])?
-            ss.hir().add_expr(types.I32, span, HExprKind.Block(hir.HBlock {
+            let st = ck.hir().add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: user_call }))?
+            let stmts = ck.hir().run(&[st])?
+            ck.hir().add_expr(types.I32, span, HExprKind.Block(hir.HBlock {
                     stmts: stmts,
                     tail: Some(ok_call),
                     end_span: span,
@@ -621,26 +606,20 @@ pub fn build_env_start(ck: &mut Checker, ss: &mut SigState) Abort!void {
                     macro_origin: None
                 }))?
         },
-        Some(e) => start_match(ck, ss, res, e, span, user_call, ok_call, fns.start_err)?,
+        Some(e) => start_match(ck, res, e, span, user_call, ok_call, fns.start_err)?,
     }
     start.body = Some(body)
-    let id = ss.hir().add_fn(start)?
-    ss.v().env_start = Some(id)
+    let id = ck.hir().add_fn(start)?
+    ck.v().env_start = id
     Ok({})
 }
 
-fn linear_payload_error(
-    ck: &mut Checker,
-    ss: &SigState,
-    shape: []u8,
-    es: TypeId,
-    span: Span,
-) Abort!void {
+fn linear_payload_error(ck: &mut Checker, shape: []u8, es: TypeId, span: Span) Abort!void {
     let mk = ck.ds.mark()
     ck.ds().push("`main`'s error carries a linear value: ")?
     ck.ds().push(shape)?
     ck.ds().push(" in `")?
-    push_ty(ck, ss, es)?
+    push_ty(ck, es)?
     ck.ds().push("`")?
     let msg = ck.ds.since(mk)
     let label = ck.ds().text("`main` could fail with a linear value")?
@@ -658,7 +637,6 @@ fn linear_payload_error(
 /// The `match main(env) { Ok(_) => start_ok(..), Err(V) => start_err("V"), .. }` body.
 fn start_match(
     ck: &mut Checker,
-    ss: &mut SigState,
     res: TypeId,
     es: TypeId,
     span: Span,
@@ -667,22 +645,22 @@ fn start_match(
     start_err: FnId,
 ) Abort!ExprId {
     var arms = List(u32).init(ck.alloc)
-    let r = start_arms(ck, ss, res, es, span, ok_call, start_err, &mut arms)
+    let r = start_arms(ck, res, es, span, ok_call, start_err, &mut arms)
     let out = match r {
-        Ok(_) => match ss.hir().run(arms.as_slice()) {
+        Ok(_) => match ck.hir().run(arms.as_slice()) {
             Ok(run) => {
                 let mode = ck.ds().text("")
                 match mode {
                     Ok(m) => {
-                        let mexpr = ss.hir().add_expr(types.I32, span, HExprKind.Match(hir.HMatch {
+                        let mexpr = ck.hir().add_expr(types.I32, span, HExprKind.Match(hir.HMatch {
                                 scrutinee: user_call,
                                 arms: run,
                                 match_span: span,
                                 ref_mode: m
                             }))
                         match mexpr {
-                            Ok(mx) => match ss.hir().run(NO_IDS[..]) {
-                                Ok(empty) => ss
+                            Ok(mx) => match ck.hir().run(NO_IDS[..]) {
+                                Ok(empty) => ck
                                     .hir()
                                     .add_expr(types.I32, span, HExprKind.Block(hir.HBlock {
                                         stmts: empty,
@@ -709,7 +687,6 @@ fn start_match(
 
 fn start_arms(
     ck: &mut Checker,
-    ss: &mut SigState,
     res: TypeId,
     es: TypeId,
     span: Span,
@@ -717,41 +694,41 @@ fn start_arms(
     start_err: FnId,
     arms: &mut List(u32),
 ) Abort!void {
-    let wild = ss.hir().add_pat(span, types.VOID, HPatKind.Wild)?
-    let ok_pat = ss.hir().add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
+    let wild = ck.hir().add_pat(span, types.VOID, HPatKind.Wild)?
+    let ok_pat = ck.hir().add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
             variant: types.OK_VARIANT as i64,
             sub: Some(wild)
         }))?
-    let pats = ss.hir().run(&[ok_pat])?
-    oom(arms.push(ss.hir().add_arm(hir.HMatchArm { pats: pats, body: ok_call, span: span })?))?
-    let n = match ss.ts.enum_of(es) {
+    let pats = ck.hir().run(&[ok_pat])?
+    oom(arms.push(ck.hir().add_arm(hir.HMatchArm { pats: pats, body: ok_call, span: span })?))?
+    let n = match ck.ts.enum_of(es) {
         Some(e) => e.variants.len(),
         None => return Err(Abort.Internal),
     }
     var vi: usize = 0
     while vi < n {
-        let v = match ss.ts.enum_of(es) {
+        let v = match ck.ts.enum_of(es) {
             Some(e) => *(e.variants.get(vi) ?? return Err(Abort.Internal)),
             None => return Err(Abort.Internal),
         }
         let sub: ?u32 = match v.payload {
-            Some(p) => Some(ss.hir().add_pat(span, p, HPatKind.Wild)?),
+            Some(p) => Some(ck.hir().add_pat(span, p, HPatKind.Wild)?),
             None => None,
         }
-        let vlen = ss.ts.text(v.name).len
-        let vname = ck.ds().text(ss.ts.text(v.name))?
-        let lit = byte_slice_of(ck, ss, vname, vlen, span)?
-        let body = call(ss, types.I32, span, start_err, &[lit])?
-        let inner = ss.hir().add_pat(span, es, HPatKind.Variant(hir.HPatVariant {
+        let vlen = ck.ts.text(v.name).len
+        let vname = state.ttext_to_ds(ck, v.name)?
+        let lit = byte_slice_of(ck, vname, vlen, span)?
+        let body = call(ck, types.I32, span, start_err, &[lit])?
+        let inner = ck.hir().add_pat(span, es, HPatKind.Variant(hir.HPatVariant {
                 variant: vi.truncate(i64),
                 sub: sub
             }))?
-        let outer = ss.hir().add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
+        let outer = ck.hir().add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
                 variant: types.ERR_VARIANT as i64,
                 sub: Some(inner)
             }))?
-        let ps = ss.hir().run(&[outer])?
-        oom(arms.push(ss.hir().add_arm(hir.HMatchArm { pats: ps, body: body, span: span })?))?
+        let ps = ck.hir().run(&[outer])?
+        oom(arms.push(ck.hir().add_arm(hir.HMatchArm { pats: ps, body: body, span: span })?))?
         vi += 1
     }
     Ok({})
@@ -760,25 +737,19 @@ fn start_arms(
 // port-partial: sema.byte_slice (8i in progress)
 /// The string literal `data` as a `[]u8` (the `&[N]u8 -> []u8` coercion,
 /// D-058).
-pub fn byte_slice_of(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    value: Text,
-    len: usize,
-    span: Span,
-) Abort!ExprId {
+pub fn byte_slice_of(ck: &mut Checker, value: Text, len: usize, span: Span) Abort!ExprId {
     let n = len as u64
-    let arr = ss.ts().array(types.U8, n)?
-    let lit_ty = ss.ts().ref_to(arr, false)?
+    let arr = ck.ts().array(types.U8, n)?
+    let lit_ty = ck.ts().ref_to(arr, false)?
     let empty = ck.ds().text("")?
-    let lit = ss.hir().add_expr(lit_ty, span, HExprKind.StrLit(hir.HStrLit {
+    let lit = ck.hir().add_expr(lit_ty, span, HExprKind.StrLit(hir.HStrLit {
             value: value,
             origin: empty,
             shared: hir.NO_TEXTS
         }))?
-    let sl = ss.ts().slice(types.U8, false)?
+    let sl = ck.ts().slice(types.U8, false)?
     let len = i64.try_from(n) ?? return Err(Abort.Internal)
-    ss
+    ck
         .hir()
         .add_expr(sl, span, HExprKind.MakeSlice(hir.HMakeSlice { ptr: lit, start: 0, length: len }))
 }

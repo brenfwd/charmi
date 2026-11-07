@@ -10,8 +10,10 @@ import diagnostics.Span
 import diagnostics.Text
 import ids.TypeId
 import sema.core
-import sema.sig_state.SigState
+import sema.state
 import sema.state.Checker
+import sema.state.FfiMemo
+import sema.state.Problem
 import sema.state.oom
 import std.collections.List
 import types
@@ -20,34 +22,15 @@ import types.Ty
 const NO_LABELS: [0]Label = []
 const NO_NOTES: [0]Text = []
 
-/// charmi0's `(code, message, help)`: `t049` picks T049 over T001.
-pub const Problem = struct {
-    pub t049: bool,
-    pub msg: Text,
-    pub help: Text,
-}
-
-/// `ffi_memo`'s answer for a struct: 1 (safe) or the problem.
-pub const FfiMemo = enum { Safe, Bad(Problem) }
-
 fn push(ck: &mut Checker, s: []u8) Abort!void { ck.ds().push(s) }
 
-fn push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
-    var buf = List(u8).init(ck.alloc)
-    let r = types.write_type(&ss.ts, t, &mut buf)
-    let r2 = match r {
-        Ok(_) => ck.ds().push(buf.as_slice()),
-        Err(e) => Err(e),
-    }
-    buf.deinit()
-    r2
-}
+fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { state.push_type(ck, t) }
 
 /// "type `T` is not FFI-safe"
-fn not_safe(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!Text {
+fn not_safe(ck: &mut Checker, t: TypeId) Abort!Text {
     let mk = ck.ds.mark()
     push(ck, "type `")?
-    push_ty(ck, ss, t)?
+    push_ty(ck, t)?
     push(ck, "` is not FFI-safe")?
     Ok(ck.ds.since(mk))
 }
@@ -55,17 +38,11 @@ fn not_safe(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!Text {
 // port-partial: sema.Checker.check_ffi_type (8i in progress)
 /// `ty` may cross the C ABI (spec 7.2; D-028, D-330, D-333).  Reports T001
 /// (T049 for a vector) at `span` and returns false otherwise.
-pub fn check_ffi_type(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    ty: TypeId,
-    span: ?Span,
-    is_ret: bool,
-) Abort!bool {
+pub fn check_ffi_type(ck: &mut Checker, ty: TypeId, span: ?Span, is_ret: bool) Abort!bool {
     if core.is_err(ty) { return Ok(true) }
     if is_ret and (ty == types.VOID or ty == types.NEVER) { return Ok(true) }
     var visiting = List(TypeId).init(ck.alloc)
-    let r = ffi_problem(ck, ss, ty, false, &mut visiting)
+    let r = ffi_problem(ck, ty, false, &mut visiting)
     visiting.deinit()
     let prob = r? ?? return Ok(true)
     let code: []u8 = if prob.t049 { "T049" } else { "T001" }
@@ -82,20 +59,19 @@ pub fn check_ffi_type(
 @recursive(max_depth = 4096)
 pub fn ffi_problem(
     ck: &mut Checker,
-    ss: &mut SigState,
     ty: TypeId,
     as_field: bool,
     visiting: &mut List(TypeId),
 ) Abort!?Problem {
     if core.is_err(ty) { return Ok(None) }
-    match ss.ts.kind(ty) {
+    match ck.ts.kind(ty) {
         Ty.Range(r) => {
-            let msg = not_safe(ck, ss, ty)?
+            let msg = not_safe(ck, ty)?
             let mk = ck.ds.mark()
             push(ck, "C code cannot promise the bounds of `")?
-            push_ty(ck, ss, ty)?
+            push_ty(ck, ty)?
             push(ck, "`: use `")?
-            push_ty(ck, ss, r.base)?
+            push_ty(ck, r.base)?
             push(ck, "` (decisions D-120)")?
             return Ok(Some(Problem { t049: false, msg: msg, help: ck.ds.since(mk) }))
         },
@@ -105,14 +81,14 @@ pub fn ffi_problem(
         Ty.Float(_) => return Ok(None),
         _ => {},
     }
-    if types.is_c_fn(&ss.ts, ty) { return Ok(None) }
+    if types.is_c_fn(&ck.ts, ty) { return Ok(None) }
     // `?extern "c" fn`: null is `None` (D-333)
-    if types.is_c_fn_option(&ss.ts, ty) { return Ok(None) }
-    match ss.ts.kind(ty) {
+    if types.is_c_fn_option(&ck.ts, ty) { return Ok(None) }
+    match ck.ts.kind(ty) {
         Ty.Vector(_) => {
             let mk = ck.ds.mark()
             push(ck, "the vector `")?
-            push_ty(ck, ss, ty)?
+            push_ty(ck, ty)?
             push(ck, "` cannot cross the C ABI")?
             let msg = ck.ds.since(mk)
             let help = ck
@@ -124,12 +100,12 @@ pub fn ffi_problem(
         },
         Ty.Array(a) => {
             if as_field and a.length > 0 {
-                let inner = ffi_problem(ck, ss, a.elem, true, visiting)? ?? return Ok(None)
+                let inner = ffi_problem(ck, a.elem, true, visiting)? ?? return Ok(None)
                 let mk = ck.ds.mark()
                 push(ck, "type `")?
-                push_ty(ck, ss, ty)?
+                push_ty(ck, ty)?
                 push(ck, "` is not FFI-safe: its element type `")?
-                push_ty(ck, ss, a.elem)?
+                push_ty(ck, a.elem)?
                 push(ck, "` is not")?
                 return Ok(Some(Problem {
                     t049: inner.t049,
@@ -137,7 +113,7 @@ pub fn ffi_problem(
                     help: inner.help
                 }))
             }
-            let msg = not_safe(ck, ss, ty)?
+            let msg = not_safe(ck, ty)?
             let help = ck
                 .ds()
                 .text(
@@ -145,12 +121,12 @@ pub fn ffi_problem(
                 )?
             return Ok(Some(Problem { t049: false, msg: msg, help: help }))
         },
-        Ty.Struct(_) => return struct_problem(ck, ss, ty, visiting),
+        Ty.Struct(_) => return struct_problem(ck, ty, visiting),
         _ => {},
     }
     var help: []u8 =
         "extern signatures may use integers, floats, `bool`, raw pointers, `extern \"c\" fn` pointers and `@repr(c)` structs and unions of those (decisions D-028, D-330)"
-    match ss.ts.kind(ty) {
+    match ck.ts.kind(ty) {
         Ty.Fn(_) => {
             help =
                 "a Charmi `fn` value cannot be passed to C: declare the function as `extern \"c\" fn name(..) R { .. }` and use its `extern \"c\" fn(..) R` type (decisions D-090, D-333)"
@@ -160,7 +136,7 @@ pub fn ffi_problem(
                 "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)"
         },
         Ty.Ref(p) => {
-            help = match ss.ts.kind(p.to) {
+            help = match ck.ts.kind(p.to) {
                 Ty.Array(
                     _
                 ) => "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)",
@@ -168,29 +144,24 @@ pub fn ffi_problem(
             }
         },
         _ => {
-            if types.is_dyn(&ss.ts, ty) or types.is_linear_dyn(&ss.ts, ty) {
+            if types.is_dyn(&ck.ts, ty) or types.is_linear_dyn(&ck.ts, ty) {
                 help =
                     "a `dyn` view is a Charmi value (a reference and a table): pass a raw pointer and a C callback instead (decisions D-330)"
             }
         },
     }
-    let msg = not_safe(ck, ss, ty)?
+    let msg = not_safe(ck, ty)?
     let h = ck.ds().text(help)?
     Ok(Some(Problem { t049: false, msg: msg, help: h }))
 }
 
 /// The struct branch of `ffi_problem` (closure, memo, visiting guard).
-fn struct_problem(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    ty: TypeId,
-    visiting: &mut List(TypeId),
-) Abort!?Problem {
-    let s = ss.ts.struct_of(ty) ?? return Err(Abort.Internal)
+fn struct_problem(ck: &mut Checker, ty: TypeId, visiting: &mut List(TypeId)) Abort!?Problem {
+    let s = ck.ts.struct_of(ty) ?? return Err(Abort.Internal)
     if s.closure.is_some() {
         let mk = ck.ds.mark()
         push(ck, "the closure type `")?
-        push_ty(ck, ss, ty)?
+        push_ty(ck, ty)?
         push(ck, "` is not FFI-safe")?
         let msg = ck.ds.since(mk)
         let help = ck
@@ -200,7 +171,7 @@ fn struct_problem(
             )?
         return Ok(Some(Problem { t049: false, msg: msg, help: help }))
     }
-    match ss.ffi_memo.get(&ty) {
+    match ck.ffi_memo.get(&ty) {
         Some(FfiMemo.Safe) => return Ok(None),
         Some(FfiMemo.Bad(p)) => return Ok(Some(p)),
         None => {},
@@ -209,18 +180,18 @@ fn struct_problem(
         if v == ty { return Ok(None) }
     }
     oom(visiting.push(ty))?
-    let prob = struct_ffi_problem(ck, ss, ty, visiting)?
+    let prob = struct_ffi_problem(ck, ty, visiting)?
     let _ = visiting.pop()
-    let complete = match ss.ts.struct_of(ty) {
+    let complete = match ck.ts.struct_of(ty) {
         Some(s2) => s2.kind_complete,
         None => false,
     }
-    if not ss.v.layout_ready or not complete { return Ok(prob) }
+    if not ck.v.layout_ready or not complete { return Ok(prob) }
     let m = match prob {
         None => FfiMemo.Safe,
         Some(p) => FfiMemo.Bad(p),
     }
-    match ss.ffi_memo().insert(ty, m) {
+    match ck.ffi_memo().insert(ty, m) {
         Ok(_) => {},
         Err(_) => return Err(Abort.Internal),
     }
@@ -230,11 +201,10 @@ fn struct_problem(
 // port-partial: sema.Checker.struct_ffi_problem (8i in progress)
 pub fn struct_ffi_problem(
     ck: &mut Checker,
-    ss: &mut SigState,
     ty: TypeId,
     visiting: &mut List(TypeId),
 ) Abort!?Problem {
-    let s = ss.ts.struct_of(ty) ?? return Err(Abort.Internal)
+    let s = ck.ts.struct_of(ty) ?? return Err(Abort.Internal)
     let what: []u8 = if s.is_union { "union" } else { "struct" }
     let repr_c = s.repr_c
     let complete = s.kind_complete
@@ -243,20 +213,20 @@ pub fn struct_ffi_problem(
     if not repr_c {
         let mk = ck.ds.mark()
         push(ck, "struct `")?
-        push_ty(ck, ss, ty)?
+        push_ty(ck, ty)?
         push(ck, "` is not FFI-safe: its layout is Charmi's")?
         let msg = ck.ds.since(mk)
         let m2 = ck.ds.mark()
         push(ck, "declare it `@repr(c)` to give it C layout (`const ")?
-        push(ck, ss.ts.text(sname))?
+        state.push_types_text(ck, sname)?
         push(ck, " = @repr(c) struct { .. }`; spec 7.2, decisions D-330)")?
         return Ok(Some(Problem { t049: false, msg: msg, help: ck.ds.since(m2) }))
     }
-    if types.is_linear(ss.ts(), ty)? {
+    if types.is_linear(ck.ts(), ty)? {
         let mk = ck.ds.mark()
         push(ck, what)?
         push(ck, " `")?
-        push_ty(ck, ss, ty)?
+        push_ty(ck, ty)?
         push(ck, "` is not FFI-safe: it is linear")?
         let msg = ck.ds.since(mk)
         let help = ck
@@ -266,11 +236,11 @@ pub fn struct_ffi_problem(
             )?
         return Ok(Some(Problem { t049: false, msg: msg, help: help }))
     }
-    if ss.v.layout_ready and complete and types.size_of(ss.ts(), ty)? <= 0 {
+    if ck.v.layout_ready and complete and types.size_of(ck.ts(), ty)? <= 0 {
         let mk = ck.ds.mark()
         push(ck, what)?
         push(ck, " `")?
-        push_ty(ck, ss, ty)?
+        push_ty(ck, ty)?
         push(ck, "` is not FFI-safe: it has no data")?
         let msg = ck.ds.since(mk)
         let help = ck
@@ -280,20 +250,20 @@ pub fn struct_ffi_problem(
     }
     var i: usize = 0
     while i < nfields {
-        let f = match ss.ts.struct_of(ty) {
+        let f = match ck.ts.struct_of(ty) {
             Some(s2) => *(s2.fields.get(i) ?? return Err(Abort.Internal)),
             None => return Err(Abort.Internal),
         }
         i += 1
-        let inner = ffi_problem(ck, ss, f.ty, true, visiting)? ?? continue
+        let inner = ffi_problem(ck, f.ty, true, visiting)? ?? continue
         let mk = ck.ds.mark()
         push(ck, what)?
         push(ck, " `")?
-        push_ty(ck, ss, ty)?
+        push_ty(ck, ty)?
         push(ck, "` is not FFI-safe: its field `")?
-        push(ck, ss.ts.text(f.name))?
+        state.push_types_text(ck, f.name)?
         push(ck, "` has the type `")?
-        push_ty(ck, ss, f.ty)?
+        push_ty(ck, f.ty)?
         push(ck, "`")?
         return Ok(Some(Problem { t049: inner.t049, msg: ck.ds.since(mk), help: inner.help }))
     }
@@ -316,8 +286,8 @@ import sema.temp8i
 import sema.type_eval
 import std.mem
 
-fn ext_of(ss: &SigState, s: SymId) ?ExternId {
-    match ss.res.sym(s) {
+fn ext_of(ck: &Checker, s: SymId) ?ExternId {
+    match ck.res.sym(s) {
         Some(x) => match &x.kind {
             SymKind.ExternFn(e) => if e.hext == ids.NONE { None } else { Some(e.hext) },
             _ => None,
@@ -326,25 +296,20 @@ fn ext_of(ss: &SigState, s: SymId) ?ExternId {
     }
 }
 
-fn sym_name(ck: &Checker, ss: &SigState, s: SymId) []u8 {
-    match ss.res.sym(s) {
+fn sym_name(ck: &Checker, s: SymId) []u8 {
+    match ck.res.sym(s) {
         Some(x) => ck.ds.pool.get(x.name),
         None => "",
     }
 }
 
-// port-partial: sema.Checker.declare_extern_in_module (8i: check_attrs / stack_hint_attr are 8h's; the HExtern is kept in SigState until resolve's ExternFnSym.hext is set by 8h)
-pub fn declare_extern_in_module(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    sym: SymId,
-) Abort!?ExternId {
-    let decl = match ss.res.sym(sym) {
+// port-partial: sema.Checker.declare_extern_in_module (8i: check_attrs / stack_hint_attr are 8h's; the HExtern is kept in Checker until resolve's ExternFnSym.hext is set by 8h)
+pub fn declare_extern_in_module(ck: &mut Checker, sym: SymId) Abort!?ExternId {
+    let decl = match ck.res.sym(sym) {
         Some(x) => x.decl,
         None => return Err(Abort.Internal),
     }
-    let n = a.get(decl) ?? return Err(Abort.Internal)
+    let n = *(ck.ast.get(decl) ?? return Err(Abort.Internal))
     let dspan = n.span
     let d = match &n.kind {
         ast.Kind.FnDecl(d) => *d,
@@ -354,9 +319,9 @@ pub fn declare_extern_in_module(
     let hint: i64 = 0
     var params = List(TypeId).init(ck.alloc)
     ck.v().in_extern_sig = true
-    let r = extern_params(ck, ss, a, &d, &mut params)
+    let r = extern_params(ck, &d, &mut params)
     let r2 = match r {
-        Ok(_) => extern_finish(ck, ss, a, &d, dspan, hint, params.as_slice()),
+        Ok(_) => extern_finish(ck, &d, dspan, hint, params.as_slice()),
         Err(e) => Err(e),
     }
     ck.v().in_extern_sig = false
@@ -364,15 +329,16 @@ pub fn declare_extern_in_module(
     Ok(Some(r2?))
 }
 
-fn extern_params(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
-    d: &ast.FnDecl,
-    params: &mut List(TypeId),
-) Abort!void {
-    for p in a.list(d.params) {
-        let pn = a.get(p) ?? continue
+fn extern_params(ck: &mut Checker, d: &ast.FnDecl, params: &mut List(TypeId)) Abort!void {
+    let p_run = d.params
+    var p_i: u32 = 0
+    while p_i < p_run.len {
+        let p = match ck.ast.list(p_run).get(p_i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        p_i = p_i +% 1
+        let pn = *(ck.ast.get(p) ?? continue)
         let pp = match &pn.kind {
             ast.Kind.Param(pp) => *pp,
             _ => continue,
@@ -381,8 +347,9 @@ fn extern_params(
             let msg = ck.ds().text("`comptime` parameters are not allowed on extern fns")?
             let _ = ck.ds().error("T015", msg, Some(pn.span), diagnostics_empty())?
         }
-        let ty = type_eval.eval_type(ck, ss, a, pp.ty, None, None)?
-        let _ = check_ffi_type(ck, ss, ty, a.span(pp.ty), false)?
+        let ty = type_eval.eval_type(ck, pp.ty, None, None)?
+        let tsp = ck.ast.span(pp.ty)
+        let _ = check_ffi_type(ck, ty, tsp, false)?
         oom(params.push(ty))?
     }
     Ok({})
@@ -393,8 +360,6 @@ fn diagnostics_empty() Text { diagnostics.EMPTY }
 
 fn extern_finish(
     ck: &mut Checker,
-    ss: &mut SigState,
-    a: &ast.Ast,
     d: &ast.FnDecl,
     dspan: Span,
     hint: i64,
@@ -403,15 +368,16 @@ fn extern_finish(
     var ret = types.VOID
     match d.ret {
         Some(r) => {
-            ret = type_eval.eval_type(ck, ss, a, r, None, None)?
-            let _ = check_ffi_type(ck, ss, ret, a.span(r), true)?
+            ret = type_eval.eval_type(ck, r, None, None)?
+            let rsp = ck.ast.span(r)
+            let _ = check_ffi_type(ck, ret, rsp, true)?
         },
         None => {},
     }
-    let run = ss.hir().run(params)?
-    let name = ck.ds().text(a.name(d.name))?
+    let run = ck.hir().run(params)?
+    let name = state.sym_text(ck, d.name)?
     let abi = ck.ds().text("c")?
-    ss.hir().add_extern(hir.HExtern {
+    ck.hir().add_extern(hir.HExtern {
             name: name,
             params: run,
             ret: ret,
@@ -426,31 +392,31 @@ fn extern_finish(
 /// Externs of different modules naming the same C function declare the
 /// same signature (T026, D-089); none may be `main` while the program
 /// defines `main` (N002).
-pub fn check_extern_names(ck: &mut Checker, ss: &mut SigState) Abort!void {
-    check_export_names(ck, ss)?
+pub fn check_extern_names(ck: &mut Checker) Abort!void {
+    check_export_names(ck)?
     var firsts = List(SymId).init(ck.alloc)
-    let r = extern_names_in(ck, ss, &mut firsts)
+    let r = extern_names_in(ck, &mut firsts)
     firsts.deinit()
     r
 }
 
-fn extern_names_in(ck: &mut Checker, ss: &mut SigState, firsts: &mut List(SymId)) Abort!void {
+fn extern_names_in(ck: &mut Checker, firsts: &mut List(SymId)) Abort!void {
     var i: usize = 0
     while i < ck.extern_order.len() {
         let esym = *(ck.extern_order.get(i) ?? return Err(Abort.Internal))
         i += 1
-        let ext = ext_of(ss, esym) ?? continue
-        let name_span = match ss.res.sym(esym) {
+        let ext = ext_of(ck, esym) ?? continue
+        let name_span = match ck.res.sym(esym) {
             Some(x) => x.name_span,
             None => continue,
         }
-        if mem.eql(u8, sym_name(ck, ss, esym), "main") and ss.v.main.is_some() {
-            extern_main(ck, ss, name_span)?
+        if mem.eql(u8, sym_name(ck, esym), "main") and ck.v.main != ids.NONE {
+            extern_main(ck, name_span)?
             continue
         }
         var prev: ?SymId = None
         for f in firsts.as_slice() {
-            if mem.eql(u8, sym_name(ck, ss, f), sym_name(ck, ss, esym)) { prev = Some(f) }
+            if mem.eql(u8, sym_name(ck, f), sym_name(ck, esym)) { prev = Some(f) }
         }
         let p = match prev {
             Some(p) => p,
@@ -459,43 +425,38 @@ fn extern_names_in(ck: &mut Checker, ss: &mut SigState, firsts: &mut List(SymId)
                 continue
             },
         }
-        let pext = ext_of(ss, p) ?? return Err(Abort.Internal)
-        let (pe, ee) = match (ss.hir.ext(pext), ss.hir.ext(ext)) {
+        let pext = ext_of(ck, p) ?? return Err(Abort.Internal)
+        let (pe, ee) = match (ck.hir.ext(pext), ck.hir.ext(ext)) {
             (Some(x), Some(y)) => (*x, *y),
             _ => return Err(Abort.Internal),
         }
-        if hir_util.extern_signature_error(&ss.hir, &pe) or
-            hir_util.extern_signature_error(&ss.hir, &ee) {
+        if hir_util.extern_signature_error(&ck.hir, &pe) or
+            hir_util.extern_signature_error(&ck.hir, &ee) {
             continue
         }
-        if hir_util.same_extern_signature(&ss.hir, &ss.ts, &pe, &ee) { continue }
-        t026(ck, ss, esym, p, &ee, &pe, name_span)?
+        if hir_util.same_extern_signature(&ck.hir, &ck.ts, &pe, &ee) { continue }
+        t026(ck, esym, p, &ee, &pe, name_span)?
     }
     Ok({})
 }
 
-fn extern_main(ck: &mut Checker, ss: &mut SigState, name_span: Span) Abort!void {
+fn extern_main(ck: &mut Checker, name_span: Span) Abort!void {
     var labels = List(Label).init(ck.alloc)
-    let r = extern_main_in(ck, ss, name_span, &mut labels)
+    let r = extern_main_in(ck, name_span, &mut labels)
     labels.deinit()
     r
 }
 
-fn extern_main_in(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    name_span: Span,
-    labels: &mut List(Label),
-) Abort!void {
+fn extern_main_in(ck: &mut Checker, name_span: Span, labels: &mut List(Label)) Abort!void {
     var key = List(u8).init(ck.alloc)
     let kr = resolve.hkey("main", 0, &mut key)
     let found = match kr {
-        Ok(_) => ss.res.lookup(ck.v.entry, key.as_slice()),
+        Ok(_) => ck.res.lookup(ck.v.entry, key.as_slice()),
         Err(_) => None,
     }
     key.deinit()
     match found {
-        Some(m) => match ss.res.sym(m) {
+        Some(m) => match ck.res.sym(m) {
             Some(x) => {
                 let sp = x.name_span
                 let t = ck.ds().text("the program's `main` is defined here")?
@@ -530,9 +491,9 @@ fn extern_main_in(
     Ok({})
 }
 
-fn push_sig(ck: &mut Checker, ss: &SigState, x: &hir.HExtern) Abort!void {
+fn push_sig(ck: &mut Checker, x: &hir.HExtern) Abort!void {
     var buf = List(u8).init(ck.alloc)
-    let r = hir_util.extern_signature_text(&ss.hir, &ss.ts, x, &mut buf)
+    let r = hir_util.extern_signature_text(&ck.hir, &ck.ts, x, &mut buf)
     let r2 = match r {
         Ok(_) => ck.ds().push(buf.as_slice()),
         Err(e) => Err(e),
@@ -543,18 +504,17 @@ fn push_sig(ck: &mut Checker, ss: &SigState, x: &hir.HExtern) Abort!void {
 
 fn t026(
     ck: &mut Checker,
-    ss: &mut SigState,
     esym: SymId,
     prev: SymId,
     ext: &hir.HExtern,
     pext: &hir.HExtern,
     name_span: Span,
 ) Abort!void {
-    let (pmod, pspan) = match ss.res.sym(prev) {
+    let (pmod, pspan) = match ck.res.sym(prev) {
         Some(x) => (x.module, x.name_span),
         None => return Err(Abort.Internal),
     }
-    let ntext = match ss.res.sym(esym) {
+    let ntext = match ck.res.sym(esym) {
         Some(x) => x.name,
         None => return Err(Abort.Internal),
     }
@@ -562,11 +522,11 @@ fn t026(
     ck.ds().push("conflicting declarations of extern fn `")?
     ck.ds().push_text(ntext)?
     ck.ds().push("`: `")?
-    push_sig(ck, ss, ext)?
+    push_sig(ck, ext)?
     ck.ds().push("` here, `")?
-    push_sig(ck, ss, pext)?
+    push_sig(ck, pext)?
     ck.ds().push("` in ")?
-    match ss.res.module(pmod) {
+    match ck.res.module(pmod) {
         Some(ms) => {
             let p = ms.path
             ck.ds().push("`")?
@@ -597,20 +557,20 @@ fn t026(
 // port-partial: sema.Checker.check_export_names (8i: csyms.reserved_reason is 8v's; until then no D-339 check)
 /// Every `@export` symbol names one C symbol (D-335): N002 for two exports
 /// alike, an export named like an extern, and `main`.
-pub fn check_export_names(ck: &mut Checker, ss: &mut SigState) Abort!void {
+pub fn check_export_names(ck: &mut Checker) Abort!void {
     var i: usize = 0
-    while i < ss.export_list.len() {
-        let ex = *(ss.export_list.get(i) ?? return Err(Abort.Internal))
+    while i < ck.export_list.len() {
+        let ex = *(ck.export_list.get(i) ?? return Err(Abort.Internal))
         let name = ck.ds.pool.get(ex.name)
-        if signatures.is_c_malloc_export(ck, ss, ex.sym) {
-            check_c_malloc_extern(ck, ss, ex.name, ex.sym)?
+        if signatures.is_c_malloc_export(ck, ex.sym) {
+            check_c_malloc_extern(ck, ex.name, ex.sym)?
             i += 1
             continue
         }
         var other: ?Span = None
         var j: usize = 0
         while j < i {
-            let e2 = *(ss.export_list.get(j) ?? return Err(Abort.Internal))
+            let e2 = *(ck.export_list.get(j) ?? return Err(Abort.Internal))
             if mem.eql(u8, ck.ds.pool.get(e2.name), name) and other.is_none() {
                 other = Some(e2.span)
             }
@@ -645,8 +605,8 @@ pub fn check_export_names(ck: &mut Checker, ss: &mut SigState) Abort!void {
         }
         var ext_span: ?Span = None
         for esym in ck.extern_order.as_slice() {
-            if ext_span.is_none() and mem.eql(u8, sym_name(ck, ss, esym), ck.ds.pool.get(ex.name)) {
-                match ss.res.sym(esym) {
+            if ext_span.is_none() and mem.eql(u8, sym_name(ck, esym), ck.ds.pool.get(ex.name)) {
+                match ck.res.sym(esym) {
                     Some(x) => { ext_span = Some(x.name_span) },
                     None => {},
                 }
@@ -713,13 +673,8 @@ pub fn check_export_names(ck: &mut Checker, ss: &mut SigState) Abort!void {
 // port-partial: sema.Checker.check_c_malloc_extern (8i in progress)
 /// T026 for an `extern "c"` of the malloc-family function `name` whose C
 /// signature differs from std.heap.cexport's definition (D-510).
-pub fn check_c_malloc_extern(
-    ck: &mut Checker,
-    ss: &mut SigState,
-    name: Text,
-    sym: SymId,
-) Abort!void {
-    let hfn = match ss.res.sym(sym) {
+pub fn check_c_malloc_extern(ck: &mut Checker, name: Text, sym: SymId) Abort!void {
+    let hfn = match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Fn(f) => f.hfn,
             _ => return Ok({}),
@@ -728,26 +683,26 @@ pub fn check_c_malloc_extern(
     }
     if hfn == ids.NONE { return Ok({}) }
     var ptys = List(TypeId).init(ck.alloc)
-    let r = hfn_params(ss, hfn, &mut ptys)
+    let r = hfn_params(ck, hfn, &mut ptys)
     let r2 = match r {
-        Ok(_) => malloc_in(ck, ss, name, hfn, ptys.as_slice()),
+        Ok(_) => malloc_in(ck, name, hfn, ptys.as_slice()),
         Err(e) => Err(e),
     }
     ptys.deinit()
     r2
 }
 
-fn hfn_params(ss: &SigState, hfn: u32, out: &mut List(TypeId)) Abort!void {
-    let h = ss.hir.func(hfn) ?? return Err(Abort.Internal)
-    for l in ss.hir.ids_of(h.params) {
-        let loc = ss.hir.local(l) ?? return Err(Abort.Internal)
+fn hfn_params(ck: &Checker, hfn: u32, out: &mut List(TypeId)) Abort!void {
+    let h = ck.hir.func(hfn) ?? return Err(Abort.Internal)
+    for l in ck.hir.ids_of(h.params) {
+        let loc = ck.hir.local(l) ?? return Err(Abort.Internal)
         oom(out.push(loc.ty))?
     }
     Ok({})
 }
 
-fn malloc_in(ck: &mut Checker, ss: &mut SigState, name: Text, hfn: u32, ptys: []TypeId) Abort!void {
-    let hret = match ss.hir.func(hfn) {
+fn malloc_in(ck: &mut Checker, name: Text, hfn: u32, ptys: []TypeId) Abort!void {
+    let hret = match ck.hir.func(hfn) {
         Some(h) => h.ret,
         None => return Err(Abort.Internal),
     }
@@ -755,21 +710,21 @@ fn malloc_in(ck: &mut Checker, ss: &mut SigState, name: Text, hfn: u32, ptys: []
     while i < ck.extern_order.len() {
         let esym = *(ck.extern_order.get(i) ?? return Err(Abort.Internal))
         i += 1
-        if not mem.eql(u8, sym_name(ck, ss, esym), ck.ds.pool.get(name)) { continue }
-        let xid = ext_of(ss, esym) ?? continue
-        let ext = *(ss.hir.ext(xid) ?? return Err(Abort.Internal))
-        if hir_util.extern_signature_error(&ss.hir, &ext) { continue }
-        let eps = ss.hir.ids_of(ext.params)
+        if not mem.eql(u8, sym_name(ck, esym), ck.ds.pool.get(name)) { continue }
+        let xid = ext_of(ck, esym) ?? continue
+        let ext = *(ck.hir.ext(xid) ?? return Err(Abort.Internal))
+        if hir_util.extern_signature_error(&ck.hir, &ext) { continue }
+        let eps = ck.hir.ids_of(ext.params)
         var same = eps.len == ptys.len and
             not ext.variadic and
-            types.same_c_abi_type(&ss.ts, ext.ret, hret)
+            types.same_c_abi_type(&ck.ts, ext.ret, hret)
         var k: usize = 0
         while same and k < eps.len and k < ptys.len {
-            same = types.same_c_abi_type(&ss.ts, eps[k], ptys[k])
+            same = types.same_c_abi_type(&ck.ts, eps[k], ptys[k])
             k += 1
         }
         if same { continue }
-        let name_span = match ss.res.sym(esym) {
+        let name_span = match ck.res.sym(esym) {
             Some(x) => x.name_span,
             None => continue,
         }
@@ -779,16 +734,16 @@ fn malloc_in(ck: &mut Checker, ss: &mut SigState, name: Text, hfn: u32, ptys: []
         for p in ptys {
             if not first { ck.ds().push(", ")? }
             first = false
-            push_ty(ck, ss, p)?
+            push_ty(ck, p)?
         }
         ck.ds().push(") ")?
-        push_ty(ck, ss, hret)?
+        push_ty(ck, hret)?
         let want = ck.ds.since(mw)
         let mk = ck.ds.mark()
         ck.ds().push("conflicting declarations of extern fn `")?
         ck.ds().push_text(name)?
         ck.ds().push("`: `")?
-        push_sig(ck, ss, &ext)?
+        push_sig(ck, &ext)?
         ck.ds().push("` here, `")?
         ck.ds().push_text(want)?
         ck.ds().push("` in `--c-malloc=charmi`'s std.heap.cexport")?

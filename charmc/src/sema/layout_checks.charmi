@@ -9,9 +9,6 @@ import diagnostics.Span
 import diagnostics.Text
 import ids.TypeId
 import sema.core
-import sema.sig_state.SigState
-import sema.sig_state.put_memo
-import sema.sig_state.span_of
 import sema.state
 import sema.state.Checker
 import sema.state.oom
@@ -28,35 +25,38 @@ const NO_NOTES: [0]Text = []
 // port-partial: sema.Checker.option_of (8i in progress)
 /// `?payload`: the nullable pointer `?*T` for a raw pointer payload
 /// (D-060), else the memoized `Option(payload)` enum.
-pub fn option_of(ck: &mut Checker, ss: &mut SigState, payload: TypeId) Abort!TypeId {
+pub fn option_of(ck: &mut Checker, payload: TypeId) Abort!TypeId {
     if core.is_err(payload) { return Ok(core.ERR) }
-    match ss.ts.kind(payload) {
+    match ck.ts.kind(payload) {
         Ty.RawPtr(p) => {
-            if not p.nullable { return ss.ts().raw_ptr(p.pointee, p.mut_, true) }
+            if not p.nullable { return ck.ts().raw_ptr(p.pointee, p.mut_, true) }
         },
         _ => {},
     }
-    match ss.option_memo.get(&payload) {
+    match ck.option_memo.get(&payload) {
         Some(et) => return Ok(et),
         None => {},
     }
-    let et = types.make_option(ss.ts(), payload)?
-    put_memo(ss.option_memo(), payload, et)?
+    let et = types.make_option(ck.ts(), payload)?
+    match ck.option_memo().insert(payload, et) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
     oom(ck.enums().push(et))?
     Ok(et)
 }
 
 // port-partial: sema.Checker.result_of (8i in progress)
 /// `err!ok`: the memoized `Result(ok, err)` enum.
-pub fn result_of(ck: &mut Checker, ss: &mut SigState, ok: TypeId, err: TypeId) Abort!TypeId {
+pub fn result_of(ck: &mut Checker, ok: TypeId, err: TypeId) Abort!TypeId {
     if core.is_err(ok) or core.is_err(err) { return Ok(core.ERR) }
     let key = ((ok as u64) << 32) | (err as u64)
-    match ss.result_memo.get(&key) {
+    match ck.result_memo.get(&key) {
         Some(et) => return Ok(et),
         None => {},
     }
-    let et = types.make_result(ss.ts(), ok, err)?
-    match ss.result_memo().insert(key, et) {
+    let et = types.make_result(ck.ts(), ok, err)?
+    match ck.result_memo().insert(key, et) {
         Ok(_) => {},
         Err(_) => return Err(Abort.Internal),
     }
@@ -74,11 +74,17 @@ pub const Member = struct {
 }
 
 /// TEMP(8l): sema.nominal_members.
-fn nominal_members(ts: &Types, t: TypeId, out: &mut List(Member)) Abort!void {
+fn nominal_members(ck: &Checker, t: TypeId, out: &mut List(Member)) Abort!void {
+    let ts = &ck.ts
     match ts.struct_of(t) {
         Some(s) => {
             for f in s.fields.as_slice() {
-                oom(out.push(Member { owner: t, name: f.name, ty: f.ty, span: span_of(f.span) }))?
+                oom(out.push(Member {
+                    owner: t,
+                    name: f.name,
+                    ty: f.ty,
+                    span: state.span_of(ck, f.span)
+                }))?
             }
             return Ok({})
         },
@@ -92,7 +98,7 @@ fn nominal_members(ts: &Types, t: TypeId, out: &mut List(Member)) Abort!void {
                         owner: t,
                         name: v.name,
                         ty: p,
-                        span: span_of(v.span)
+                        span: state.span_of(ck, v.span)
                     }))?,
                     None => {},
                 }
@@ -154,7 +160,7 @@ const Frame = struct {
 /// The path (owner, member) from `start` back to `target`, by value; an
 /// explicit stack replaces charmi0's recursion (same visiting order).
 pub fn find_cycle(
-    ts: &Types,
+    ck: &Checker,
     start: TypeId,
     target: TypeId,
     visited: &mut OrderedSet(TypeId),
@@ -164,7 +170,7 @@ pub fn find_cycle(
     var members = List(Member).init(alloc)
     var inners = List(TypeId).init(alloc)
     var frames = List(Frame).init(alloc)
-    let r = find_cycle_in(ts, start, target, visited, path, &mut members, &mut inners, &mut frames)
+    let r = find_cycle_in(ck, start, target, visited, path, &mut members, &mut inners, &mut frames)
     members.deinit()
     inners.deinit()
     frames.deinit()
@@ -172,13 +178,13 @@ pub fn find_cycle(
 }
 
 fn push_frame(
-    ts: &Types,
+    ck: &Checker,
     cur: TypeId,
     members: &mut List(Member),
     frames: &mut List(Frame),
 ) Abort!void {
     let ms = members.len().truncate(u32)
-    nominal_members(ts, cur, members)?
+    nominal_members(ck, cur, members)?
     oom(frames.push(Frame {
         mem_start: ms,
         mem_end: members.len().truncate(u32),
@@ -190,7 +196,7 @@ fn push_frame(
 }
 
 fn find_cycle_in(
-    ts: &Types,
+    ck: &Checker,
     start: TypeId,
     target: TypeId,
     visited: &mut OrderedSet(TypeId),
@@ -199,7 +205,7 @@ fn find_cycle_in(
     inners: &mut List(TypeId),
     frames: &mut List(Frame),
 ) Abort!bool {
-    push_frame(ts, start, members, frames)?
+    push_frame(ck, start, members, frames)?
     loop {
         let n = frames.len()
         if n == 0 { return Ok(false) }
@@ -219,7 +225,7 @@ fn find_cycle_in(
                 Err(_) => return Err(Abort.Internal),
             }
             if fresh {
-                push_frame(ts, inner, members, frames)?
+                push_frame(ck, inner, members, frames)?
                 continue
             }
             let _ = path.pop()
@@ -245,7 +251,7 @@ fn find_cycle_in(
         }
         let m = *(members.get(fr.mi as usize) ?? return Err(Abort.Internal))
         let is_ = inners.len().truncate(u32)
-        by_value_structs(ts, m.ty, inners)?
+        by_value_structs(&ck.ts, m.ty, inners)?
         let ie = inners.len().truncate(u32)
         match frames.get_mut(n - 1) {
             Some(f) => {
@@ -264,12 +270,12 @@ fn find_cycle_in(
 // port-partial: sema.Checker.check_recursive_structs (8i in progress)
 /// T019 for structs and enums (also built-in Option/Result instances such
 /// as `?Node` inside `Node`) that contain themselves by value.
-pub fn check_recursive_structs(ck: &mut Checker, ss: &mut SigState) Abort!void {
+pub fn check_recursive_structs(ck: &mut Checker) Abort!void {
     let alloc = ck.alloc
     var all = List(TypeId).init(alloc)
     var reported = OrderedSet(TypeId).init(alloc)
     var path = List(Member).init(alloc)
-    let r = check_recursive_in(ck, ss, &mut all, &mut reported, &mut path)
+    let r = check_recursive_in(ck, &mut all, &mut reported, &mut path)
     all.deinit()
     reported.deinit()
     path.deinit()
@@ -278,7 +284,6 @@ pub fn check_recursive_structs(ck: &mut Checker, ss: &mut SigState) Abort!void {
 
 fn check_recursive_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     all: &mut List(TypeId),
     reported: &mut OrderedSet(TypeId),
     path: &mut List(Member),
@@ -292,41 +297,30 @@ fn check_recursive_in(
         if reported.contains(&nt) { continue }
         path.clear()
         var visited = OrderedSet(TypeId).init(ck.alloc)
-        let found = find_cycle(&ss.ts, nt, nt, &mut visited, path)
+        let found = find_cycle(ck, nt, nt, &mut visited, path)
         visited.deinit()
         if not found? { continue }
-        report_t019(ck, ss, nt, path, reported)?
+        report_t019(ck, nt, path, reported)?
     }
     Ok({})
 }
 
 fn report_t019(
     ck: &mut Checker,
-    ss: &mut SigState,
     nt: TypeId,
     path: &List(Member),
     reported: &mut OrderedSet(TypeId),
 ) Abort!void {
     var notes = List(Text).init(ck.alloc)
-    let r = report_t019_in(ck, ss, nt, path, reported, &mut notes)
+    let r = report_t019_in(ck, nt, path, reported, &mut notes)
     notes.deinit()
     r
 }
 
-fn push_type(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
-    var buf = List(u8).init(ck.alloc)
-    let r = types.write_type(&ss.ts, t, &mut buf)
-    let r2 = match r {
-        Ok(_) => ck.ds().push(buf.as_slice()),
-        Err(e) => Err(e),
-    }
-    buf.deinit()
-    r2
-}
+fn push_type(ck: &mut Checker, t: TypeId) Abort!void { state.push_type(ck, t) }
 
 fn report_t019_in(
     ck: &mut Checker,
-    ss: &mut SigState,
     nt: TypeId,
     path: &List(Member),
     reported: &mut OrderedSet(TypeId),
@@ -335,11 +329,11 @@ fn report_t019_in(
     for m in path.as_slice() {
         let mk = ck.ds.mark()
         ck.ds().push("`")?
-        push_type(ck, ss, m.owner)?
+        push_type(ck, m.owner)?
         ck.ds().push(".")?
-        ck.ds().push(ss.ts.text(m.name))?
+        state.push_types_text(ck, m.name)?
         ck.ds().push("` stores `")?
-        push_type(ck, ss, m.ty)?
+        push_type(ck, m.ty)?
         ck.ds().push("` by value")?
         oom(notes.push(ck.ds.since(mk)))?
         match reported.insert(m.owner) {
@@ -348,17 +342,17 @@ fn report_t019_in(
         }
     }
     let first = *(path.get(0) ?? return Err(Abort.Internal))
-    ss.v().has_recursive_struct = true
+    ck.v().has_recursive_struct = true
     var what: []u8 = "struct"
     var span: ?Span = None
-    match ss.ts.struct_of(nt) {
-        Some(s) => { span = span_of(s.span) },
+    match ck.ts.struct_of(nt) {
+        Some(s) => { span = state.span_of(ck, s.span) },
         None => {},
     }
-    match ss.ts.enum_of(nt) {
+    match ck.ts.enum_of(nt) {
         Some(e) => {
             what = "enum"
-            span = span_of(e.span)
+            span = state.span_of(ck, e.span)
         },
         None => {},
     }
@@ -372,7 +366,7 @@ fn report_t019_in(
     ck.ds().push("recursive ")?
     ck.ds().push(what)?
     ck.ds().push(" `")?
-    push_type(ck, ss, nt)?
+    push_type(ck, nt)?
     ck.ds().push("` has infinite size")?
     let msg = ck.ds.since(mk)
     let label = ck.ds().text("recursive without indirection")?
@@ -386,28 +380,28 @@ fn report_t019_in(
 // port-partial: sema.Checker.check_struct_sizes (8i in progress)
 /// T021 for a struct or enum larger than `types.MAX_OBJECT_SIZE` (D-066).
 /// Layouts exist only once no type is recursive (T019).
-pub fn check_struct_sizes(ck: &mut Checker, ss: &mut SigState) Abort!void {
-    ss.v().layout_ready = not ss.v.has_recursive_struct
-    ss.v().sizes_checked = true
-    if not ss.v.layout_ready { return Ok({}) }
+pub fn check_struct_sizes(ck: &mut Checker) Abort!void {
+    ck.v().layout_ready = not ck.v.has_recursive_struct
+    ck.v().sizes_checked = true
+    if not ck.v.layout_ready { return Ok({}) }
     var i: usize = 0
     while i < ck.structs.len() {
         let t = *(ck.structs.get(i) ?? return Err(Abort.Internal))
         i += 1
-        let s = ss.ts.struct_of(t) ?? continue
+        let s = ck.ts.struct_of(t) ?? continue
         if s.precheck_only { continue }
-        let sp = span_of(s.span)
-        let _ = check_type_size(ck, ss, t, sp)?
+        let sp = state.span_of(ck, s.span)
+        let _ = check_type_size(ck, t, sp)?
     }
     i = 0
     while i < ck.enums.len() {
         let t = *(ck.enums.get(i) ?? return Err(Abort.Internal))
         i += 1
-        let e = ss.ts.enum_of(t) ?? continue
+        let e = ck.ts.enum_of(t) ?? continue
         if e.span.is_none() { continue }
-        let sp = span_of(e.span)
-        if types.contains_param(&ss.ts, t)? { continue }
-        let _ = check_type_size(ck, ss, t, sp)?
+        let sp = state.span_of(ck, e.span)
+        if types.contains_param(&ck.ts, t)? { continue }
+        let _ = check_type_size(ck, t, sp)?
     }
     Ok({})
 }
@@ -415,24 +409,25 @@ pub fn check_struct_sizes(ck: &mut Checker, ss: &mut SigState) Abort!void {
 // port-partial: sema.Checker.check_type_size (8i in progress)
 /// False (after T021) if a value of `ty` would be larger than
 /// `types.MAX_OBJECT_SIZE` bytes (D-066).  Reported once per type.
-pub fn check_type_size(ck: &mut Checker, ss: &mut SigState, ty: TypeId, span: ?Span) Abort!bool {
-    if not ss.v.layout_ready or core.is_err(ty) { return Ok(true) }
-    match ss.ts.kind(ty) {
+pub fn check_type_size(ck: &mut Checker, ty: TypeId, span: ?Span) Abort!bool {
+    if not ck.v.layout_ready or core.is_err(ty) { return Ok(true) }
+    match ck.ts.kind(ty) {
         Ty.Array(_) => {},
         Ty.Tuple(_) => {},
         Ty.Struct(_) => {},
         Ty.Enum(_) => {},
         _ => return Ok(true),
     }
-    let size = types.size_of(ss.ts(), ty)?
+    let size = types.size_of(ck.ts(), ty)?
     if size <= types.MAX_OBJECT_SIZE { return Ok(true) }
-    let mk = ck.ds.mark()
-    push_type(ck, ss, ty)?
-    let key = ck.ds.since(mk)
-    for t in ss.too_large_reported.as_slice() {
-        if mem.eql(u8, ck.ds.pool.get(t), ck.ds.pool.get(key)) { return Ok(false) }
+    if ck.too_large_reported.contains(&ty) { return Ok(false) }
+    match ck.too_large_reported().insert(ty) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
     }
-    oom(ss.too_large_reported().push(key))?
+    let mk = ck.ds.mark()
+    push_type(ck, ty)?
+    let key = ck.ds.since(mk)
     let m2 = ck.ds.mark()
     ck.ds().push("type `")?
     ck.ds().push_text(key)?
