@@ -10,6 +10,7 @@ import diagnostics.Diagnostics
 import diagnostics.Text
 import driver
 import inputs
+import project
 import std.collections.List
 import std.heap
 import std.io.IoError
@@ -604,8 +605,24 @@ fn select_in(
             )?
             return Ok(Selected.Usage(t))
         }
-        driver.not_ported(ds, "testrun.package_target")?
-        return Ok(Selected.Stop)
+        var here = List(u8).init(ds.alloc())
+        errdefer here.deinit()
+        let _ = driver.abspath(".", &mut here)
+        let mt = project.find_manifest(env, ds, here.as_slice())?
+        here.deinit()
+        let mpath = mt ?? return Err(Abort.Internal)
+        var mp = List(u8).init(ds.alloc())
+        errdefer mp.deinit()
+        add(&mut mp, ds.get_text(mpath))?
+        let r = package_target(env, ds, mp.as_slice(), std_dir, files_out)?
+        mp.deinit()
+        return match r {
+            Some(t) => {
+                oom(out.push(t))?
+                Ok(Selected.Fine)
+            },
+            None => Ok(Selected.Stop),
+        }
     }
     let first = *(files.get(0) ?? return Err(Abort.Internal))
     if files.len == 1 and driver.is_dir(env, first) {
@@ -629,11 +646,18 @@ fn select_in(
         add(&mut mp, "/")?
         add(&mut mp, driver.MANIFEST_NAME)?
         let is_pkg = driver.is_file(env, mp.as_slice())
-        mp.deinit()
         if is_pkg {
-            driver.not_ported(ds, "testrun.package_target")?
-            return Ok(Selected.Stop)
+            let r = package_target(env, ds, mp.as_slice(), std_dir, files_out)?
+            mp.deinit()
+            return match r {
+                Some(t) => {
+                    oom(out.push(t))?
+                    Ok(Selected.Fine)
+                },
+                None => Ok(Selected.Stop),
+            }
         }
+        mp.deinit()
         let m = ds.mark()
         ds.push("`")?
         ds.push(first)?
@@ -657,6 +681,81 @@ fn select_in(
         oom(out.push(new_target(t, TargetScope.File)))?
     }
     Ok(Selected.Fine)
+}
+
+// port-partial: testrun.package_target (the driver reads the manifest again)
+/// The whole package: every module of its own roots and of `tests/`; the
+/// entry is its entry module when it has one (its `main` is then checked),
+/// else the first file.  None after the manifest's errors.
+pub fn package_target(
+    env: &Env,
+    ds: &mut Diagnostics,
+    manifest_path: []u8,
+    std_dir: []u8,
+    files_out: &mut List(Text),
+) Abort!?Target {
+    var sp = project.search_path_init(ds, std_dir)?
+    errdefer sp.deinit()
+    let before = ds.error_count()
+    let mi = match project.read_manifest(env, ds, &mut sp, manifest_path, false)? {
+        Some(i) => i,
+        None => {
+            sp.deinit()
+            return Ok(None)
+        },
+    }
+    if ds.error_count() != before {
+        sp.deinit()
+        return Ok(None)
+    }
+    let none: [0]Text = []
+    project.make_search_path(ds, Some(mi), &mut sp, "", &none)?
+    let _ = project.add_tests_root(env, ds, &mut sp)?
+    let from = files_out.len()
+    var found = List(Text).init(ds.alloc())
+    errdefer found.deinit()
+    for root in sp.roots.as_slice() {
+        let take = match root.kind {
+            project.RootKind.Package => true,
+            project.RootKind.Tests => true,
+            _ => false,
+        }
+        if not take { continue }
+        found.clear()
+        var d = List(u8).init(ds.alloc())
+        errdefer d.deinit()
+        add(&mut d, ds.get_text(root.dir))?
+        module_files_under(env, ds, d.as_slice(), &mut found)?
+        d.deinit()
+        for f in found.as_slice() {
+            var dup = false
+            var k = from
+            while k < files_out.len() {
+                let g = *(files_out.get(k) ?? break)
+                if mem.eql(u8, ds.get_text(g), ds.get_text(f)) { dup = true }
+                k += 1
+            }
+            if not dup { oom(files_out.push(f))? }
+        }
+    }
+    found.deinit()
+    let (has_entry, entry) = project.entry_module_file(env, ds, &sp)?
+    let dir = match sp.the_manifest() { Some(m) => m.dir, None => diagnostics.EMPTY }
+    sp.deinit()
+    var t = new_target(entry, TargetScope.Package)
+    t.files_from = from
+    t.files_to = files_out.len()
+    t.header = dir
+    if not has_entry {
+        t.entry_main = false
+        if t.files_to == from {
+            t.empty = true
+            t.path = ds.text(manifest_path)?
+        } else {
+            t.path = *(files_out.get(from) ?? return Err(Abort.Internal))
+        }
+    }
+    Ok(Some(t))
 }
 
 // port-partial: testrun.std_target (tests_only always: `charmc test std`)
