@@ -16,23 +16,30 @@
 // modules `ModId`; sets and dicts keyed by identity are `OrderedSet` /
 // `OrderedMap` over those ids (insertion order, D-701).
 
+import ast.Ast
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir.Hir
 import ids
 import ids.ModId
 import ids.NodeId
 import ids.SymId
 import ids.TypeId
+import resolve.Resolve
 import sema.body.NameId
 import sema.body.TopicCtx
+import sema.core
 import std.collections.List
 import std.mem
 import std.mem.Allocator
 import support.omap.OrderedMap
 import support.omap.OrderedSet
+import types
+import types.Types
 
 /// A `report_once` key: (code, file, start, end, prechecking).
 pub const OnceKey = struct {
@@ -307,7 +314,14 @@ pub const Checker = linear struct {
     pub alloc: Allocator,
     pub v: Vars,
     pub ds: Diagnostics,
-    // TEMP(8h): `ts: types.Types` joins once types.charmi (8f) builds.
+    /// The compile's types (8f), the AST (8e), resolve's symbols and module
+    /// scopes (8g) and the HIR being built (8g): owned while sema runs.
+    pub ts: Types,
+    pub ast: Ast,
+    pub res: Resolve,
+    pub hir: Hir,
+    /// The message being built (`say*`, then `take`).
+    pub buf: List(u8),
     // from: TEMP(8h): graph.modules until 8g lands
     pub modules: List(ModId),
     // from: sema.Checker.reported_once
@@ -527,7 +541,14 @@ pub const Checker = linear struct {
     // from: sema.Checker.test_list
     pub test_list: List(NodeId),
 
-    pub fn init(alloc: Allocator, ds: Diagnostics, entry: ModId) Checker {
+    pub fn init(
+        alloc: Allocator,
+        ds: Diagnostics,
+        ts: Types,
+        ast: Ast,
+        res: Resolve,
+        entry: ModId,
+    ) Checker {
         Checker {
             alloc: alloc,
             v: Vars {
@@ -579,6 +600,11 @@ pub const Checker = linear struct {
                 stubbed: false,
             },
             ds: ds,
+            ts: ts,
+            ast: ast,
+            res: res,
+            hir: Hir.init(alloc),
+            buf: List(u8).init(alloc),
             modules: List(ModId).init(alloc),
             reported_once: List(OnceKey).init(alloc),
             sig_params: OrderedMap(NameId, TypeId).init(alloc),
@@ -691,12 +717,18 @@ pub const Checker = linear struct {
         }
     }
 
-    /// Frees the state and hands back the diagnostics.
-    pub fn finish(self: Self) Diagnostics {
+    /// Frees the state; hands back the diagnostics, types, AST, resolve
+    /// arena and the HIR.
+    pub fn finish(self: Self) (Diagnostics, Types, Ast, Resolve, Hir) {
         let Checker {
             alloc: _,
             v: _,
             ds,
+            ts,
+            ast,
+            res,
+            hir,
+            buf,
             modules,
             reported_once,
             sig_params,
@@ -916,12 +948,18 @@ pub const Checker = linear struct {
         test_syms.deinit()
         test_items.deinit()
         test_list.deinit()
-        ds
+        buf.deinit()
+        (ds, ts, ast, res, hir)
     }
 
     // Accessors (D-700): `&mut` to each field.
     pub fn v(self: &mut Self) &mut Vars { &mut self.v }
     pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
+    pub fn ts(self: &mut Self) &mut Types { &mut self.ts }
+    pub fn ast(self: &mut Self) &mut Ast { &mut self.ast }
+    pub fn res(self: &mut Self) &mut Resolve { &mut self.res }
+    pub fn hir(self: &mut Self) &mut Hir { &mut self.hir }
+    pub fn buf(self: &mut Self) &mut List(u8) { &mut self.buf }
     pub fn modules(self: &mut Self) &mut List(ModId) { &mut self.modules }
     pub fn reported_once(self: &mut Self) &mut List(OnceKey) { &mut self.reported_once }
     pub fn sig_params(self: &mut Self) &mut OrderedMap(NameId, TypeId) { &mut self.sig_params }
@@ -1069,6 +1107,63 @@ fn code4(code: []u8) [4]u8 {
         i = i + 1
     }
     out
+}
+
+/// Appends `s` to the message being built.
+pub fn say(ck: &mut Checker, s: []u8) Abort!void { oom(ck.buf().extend_from_slice(s)) }
+
+/// Appends the type `t` as charmi0's `str(t)`.
+pub fn say_ty(ck: &mut Checker, t: TypeId) Abort!void {
+    match sema.core.sentinel_text(t) {
+        Some(x) => return say(ck, x),
+        None => {},
+    }
+    types.write_type(&ck.ts, t, &mut ck.buf)
+}
+
+/// Appends the decimal `n`.
+pub fn say_u64(ck: &mut Checker, n: u64) Abort!void {
+    var tmp: [20]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i: usize = 20
+    var x = n
+    while true {
+        if i == 0 { break }
+        i = i - 1
+        tmp[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    var j = i
+    while j < 20 {
+        oom(ck.buf().push(tmp[j]))?
+        j = j + 1
+    }
+    Ok({})
+}
+
+/// The message built so far as a diagnostics text; the buffer is emptied.
+pub fn take(ck: &mut Checker) Abort!Text {
+    let t = ck.ds.text(ck.buf.as_slice())?
+    ck.buf().clear()
+    Ok(t)
+}
+
+/// A text of the diagnostics pool for `s`.
+pub fn txt(ck: &mut Checker, s: []u8) Abort!Text { ck.ds().text(s) }
+
+/// charmi0's `error(code, msg, span, label=, help=, secondary=, notes=)`.
+pub fn error_full(
+    ck: &mut Checker,
+    code: []u8,
+    message: Text,
+    sp: ?Span,
+    label: Text,
+    secondary: []Label,
+    notes: []Text,
+    help: ?Text,
+) Abort!void {
+    _ = ck.ds().error_full(code, message, sp, label, secondary, notes, help)?
+    Ok({})
 }
 
 // port-partial: sema.Checker.error (8h in progress)
