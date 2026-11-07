@@ -3,16 +3,24 @@
 // `vtable_for`, ...), 8g's HIR and 8e's AST.  Each is the narrowest
 // interface the charmi0 code implies.
 
+import ast
 import diagnostics.Abort
 import diagnostics.Span
 import diagnostics.Text
+import ids
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.linear_dyn
+import sema.pending
+import sema.state
 import sema.state.Checker
+import sema.stub8s
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_variants.Args
 import std.collections.List
+import std.heap
+import types
 
 /// TEMP(8t): `ViewMember.reason` (sema.py `ViewMember`): "" .. "comptime".
 pub const Reason = enum { Ok, Error, Consuming, ConsumingSelf, SelfType, Comptime, Other }
@@ -43,16 +51,65 @@ pub const ViewMember = struct {
     pub const_ty: ?TypeId,
 }
 
-/// TEMP(8t): `self.c.view_layout(it).by_name.get(name)`.
+/// `self.c.view_layout(it).by_name.get(name)` (8t's sema.linear_dyn),
+/// in 8j's flattened shape.
 pub fn view_member(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     it: TypeId,
     name: Text,
-) Abort!?ViewMember { Ok(None) }
+) Abort!?ViewMember {
+    let info = linear_dyn.view_layout(ck, it)?
+    var nb = List(u8).init(heap.page())
+    if nb.extend_from_slice(ck.ds.get_text(name)).is_err() {
+        nb.deinit()
+        return Err(Abort.Internal)
+    }
+    let found = linear_dyn.view_member(ck, info, nb.as_slice())
+    nb.deinit()
+    let vm = found ?? return Ok(None)
+    let reason = match vm.reason {
+        state.Reason.Slot => Reason.Ok,
+        state.Reason.Consuming => Reason.Consuming,
+        state.Reason.ConsumingSelf => Reason.ConsumingSelf,
+        state.Reason.SelfType => Reason.SelfType,
+        state.Reason.Comptime => Reason.Comptime,
+        state.Reason.Error => Reason.Error,
+    }
+    let sk = match vm.self_kind {
+        types.SelfKind.Value => SelfKind.Value,
+        types.SelfKind.Ref => SelfKind.Ref,
+        types.SelfKind.Mut => SelfKind.Mut,
+        types.SelfKind.NoSelf => SelfKind.NoSelf,
+    }
+    let (iface, ns) = match ck.ts.members.get(vm.member as usize) {
+        Some(m) => (m.iface, stub8s.member_name_span(ck, vm.member)),
+        None => return Err(Abort.Internal),
+    }
+    let const_ty: ?TypeId = if vm.is_fn or not vm.has_sig { None } else { Some(vm.ty) }
+    Ok(Some(ViewMember {
+        is_fn: vm.is_fn,
+        reason: reason,
+        has_sig: vm.has_sig,
+        self_kind: sk,
+        is_unsafe: vm.is_unsafe,
+        ret: vm.ret,
+        params: vm.params,
+        slot: vm.slot,
+        cslot: vm.cslot,
+        iface: iface,
+        name: name,
+        recv_span: ns,
+        name_span: ns,
+        const_ty: const_ty,
+    }))
+}
 
-/// TEMP(8t): `self.c.view_layout(t)` for its side effect (D-202).
-pub fn lay_out(ck: &mut Checker, bc: &mut BodyChecker, it: TypeId) Abort!void { Ok({}) }
+/// `self.c.view_layout(t)` for its side effect (D-202).
+pub fn lay_out(ck: &mut Checker, bc: &mut BodyChecker, it: TypeId) Abort!void {
+    _ = linear_dyn.view_layout(ck, it)?
+    Ok({})
+}
 
 /// TEMP(8s): `self.c.embed_path(src, it)`: the embed indices, or None.
 pub fn embed_path(
@@ -91,7 +148,7 @@ pub fn vtable_for(
     t: TypeId,
     it: TypeId,
     sp: Span,
-) Abort!?u32 { Ok(None) }
+) Abort!?u32 { pending.vtable_for_ck(ck, t, it, sp) }
 pub fn table_features_ok(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -112,7 +169,8 @@ pub fn note_view_use(
     pointee: ?TypeId,
     text: Text,
 ) Abort!void {
-    Ok({})
+    let p = pointee ?? ids.NONE
+    state.oom(ck.view_uses().push(state.SpanType2Text { span: sp, ty: dt, ty2: p, text: text }))
 }
 pub fn note_iface_use(
     ck: &mut Checker,
@@ -120,14 +178,20 @@ pub fn note_iface_use(
     sp: Span,
     iface: TypeId,
     name: Text,
-) Abort!void { Ok({}) }
+) Abort!void {
+    state.oom(ck.iface_uses().push(state.SpanTypeText { span: sp, ty: iface, text: name }))
+}
 pub fn note_ldyn_use(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     sp: Span,
     ldt: TypeId,
     name: Text,
-) Abort!void { Ok({}) }
+) Abort!void {
+    state.oom(ck
+        .ldyn_uses()
+        .push(state.SpanType2Text { span: sp, ty: ldt, ty2: ids.NONE, text: name }))
+}
 
 /// TEMP(8t): `view_borrow_text(arg, mut)` as a pool text.
 pub fn view_borrow_text(
@@ -136,7 +200,14 @@ pub fn view_borrow_text(
     arg: NodeId,
     mut_: bool,
 ) Abort!Text {
-    Ok(Text { start: 0, len: 0 })
+    var out = List(u8).init(heap.page())
+    let r = linear_dyn.view_borrow_text(ck, ast.NodeId { i: arg }, mut_, &mut out)
+    let t = match r {
+        Ok(_) => ck.ds().text(out.as_slice()),
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    t
 }
 
 /// TEMP(8j methods): `self.shared_deref_of(h)`: the shared deref on the
