@@ -1,0 +1,371 @@
+// sema.type_expr: type expressions used as values (charmi0
+// `BodyChecker.check_type_expr`, `names_ct_local`, `type_operand`,
+// `dynamic_type`, `runtime_type_expr`, `type_expr_value`; phase 4b/4c,
+// D-145, D-146, D-153).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import ids
+import ids.TypeId
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.builtins
+import sema.coerce
+import sema.core
+import sema.ct_for
+import sema.expr
+import sema.fnbody
+import sema.pending
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.state.say
+import sema.state.say_ty
+import sema.state.take
+import std.collections.List
+import types
+
+// hir.OPAQUE_CLASSES kinds.
+const OPQ_STRUCT_TYPE: u8 = 2
+const OPQ_ENUM_TYPE: u8 = 3
+const OPQ_SCOPE: u8 = 4
+const OPQ_MODULE_SCOPE: u8 = 5
+
+fn kind_of(ck: &Checker, e: ast.NodeId) ?Kind {
+    match ck.ast.get(e) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn hty(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+fn type_value(ck: &mut Checker, sp: Span, t: TypeId) Abort!ExprId {
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeValue(hir.HTypeValue { value: t }))
+}
+
+fn type_op(
+    ck: &mut Checker,
+    sp: Span,
+    op: []u8,
+    parts: []ExprId,
+    length: ?ExprId,
+    mut_: bool,
+) Abort!ExprId {
+    let opt = ck.ds().text(op)?
+    let run = ck.hir().run(parts)?
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeOp(hir.HTypeOp {
+        op: opt,
+        operands: run,
+        length: length,
+        mut_: mut_,
+    }))
+}
+
+// port: sema.BodyChecker.check_type_expr
+/// A type expression used as a value (phase 4b, D-145): in comptime code a
+/// `type` value -- a `struct` / `enum` expression an `HTypeExpr` that makes
+/// a new type each time it is evaluated (D-146) -- and C008 in run-time
+/// code.
+pub fn check_type_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    let sp = expr.node_span(ck, e)
+    if not expr.in_comptime(bc) { return runtime_type_expr(ck, bc, e) }
+    match kind_of(ck, e) {
+        Some(Kind.StructType(_)) => return type_expr_value(ck, bc, e, OPQ_STRUCT_TYPE),
+        Some(Kind.UnionType(_)) => return type_expr_value(ck, bc, e, OPQ_STRUCT_TYPE),  // D-332
+        Some(Kind.EnumType(_)) => return type_expr_value(ck, bc, e, OPQ_ENUM_TYPE),
+        Some(Kind.InterfaceType(_)) => return type_expr_value(ck, bc, e, OPQ_STRUCT_TYPE),
+        _ => {},
+    }
+    match dynamic_type(ck, bc, e)? {
+        Some(h) => return Ok(h),
+        None => {},
+    }
+    let t = fnbody.eval_type(ck, bc, e)?
+    if core.is_err(t) { return pending.err_expr(ck, bc, sp) }
+    type_value(ck, sp, t)
+}
+
+// port: sema.BodyChecker.runtime_type_expr
+/// C008: the type `e` used as a run-time value; its source quoted unless
+/// it has a newline or is longer than 40 bytes ("expression").
+pub fn runtime_type_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    let sp = expr.node_span(ck, e)
+    let text = ck.ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    var plain = src.len +% 2 <= 42
+    for c in src {
+        if c == 10 { plain = false }
+    }
+    if plain {
+        say(ck, "`")?
+        state.say_source(ck, sp)?
+        say(ck, "`")?
+    } else {
+        say(ck, "expression")?
+    }
+    let what = take(ck)?
+    builtins.runtime_type_expr(ck, bc, sp, what)
+}
+
+// port: sema.BodyChecker.names_ct_local
+/// The type expression `e` (in comptime code) names a local of that code
+/// -- a `type` value or an array length --, so its type is only known when
+/// the code runs (D-153).
+@recursive(max_depth = 1024)
+pub fn names_ct_local(ck: &mut Checker, bc: &mut BodyChecker, e0: ast.NodeId) Abort!bool {
+    let e = visibility.unparen(ck, e0)
+    match kind_of(ck, e) {
+        Some(Kind.Name(x)) => Ok(
+            bc.v.scope != ids.NONE and visibility.scope_entry(ck, bc, bc.v.scope, x.ident.i),
+        ),
+        Some(Kind.ArrayType(a)) => {
+            // The length is an expression: `[n]u8`, `[t.size]u8` (D-161).
+            if ct_for.mentions_local(ck, bc, a.length)? { return Ok(true) }
+            names_ct_local(ck, bc, a.elem)
+        },
+        Some(Kind.SliceType(s)) => names_ct_local(ck, bc, s.elem),
+        Some(Kind.OptionalType(o)) => names_ct_local(ck, bc, o.inner),
+        Some(Kind.ErrorUnionType(u)) => {
+            if names_ct_local(ck, bc, u.ok)? { return Ok(true) }
+            match u.error {
+                Some(er) => names_ct_local(ck, bc, er),
+                None => Ok(false),
+            }
+        },
+        Some(Kind.PtrType(p)) => names_ct_local(ck, bc, p.pointee),
+        Some(Kind.FnTypeExpr(f)) => {
+            var ps = List(ast.NodeId).init(ck.alloc)
+            errdefer ps.deinit()
+            oom(ps.extend_from_slice(ck.ast.list(f.params)))?
+            var r = false
+            for pe in ps.as_slice() {
+                if names_ct_local(ck, bc, pe)? {
+                    r = true
+                    break
+                }
+            }
+            ps.deinit()
+            if r { return Ok(true) }
+            match f.ret {
+                Some(rt) => names_ct_local(ck, bc, rt),
+                None => Ok(false),
+            }
+        },
+        _ => Ok(false),
+    }
+}
+
+// port: sema.BodyChecker.type_operand
+/// A part of a type expression built when comptime code runs: a `type`
+/// value (D-153).
+@recursive(max_depth = 1024)
+pub fn type_operand(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    let inner = visibility.unparen(ck, e)
+    let sp = expr.node_span(ck, e)
+    if not names_ct_local(ck, bc, inner)? {
+        let t = fnbody.eval_type(ck, bc, inner)?
+        if core.is_err(t) { return pending.err_expr(ck, bc, sp) }
+        return type_value(ck, sp, t)
+    }
+    match kind_of(ck, inner) {
+        Some(Kind.Name(x)) => {
+            let h = expr.check_expr(ck, bc, inner, ids.NONE)?
+            let ht = hty(ck, h)
+            if core.is_err(ht) { return Ok(h) }
+            if ht != types.TYPE {
+                say(ck, "expected a type, found `")?
+                let nt = state.sym_text(ck, x.ident)?
+                state.say_text(ck, nt)?
+                say(ck, "` of type `")?
+                say_ty(ck, ht)?
+                say(ck, "`")?
+                let msg = take(ck)?
+                let label = ck.ds().text("expected a type")?
+                state.error_full(ck, "T001", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, None)?
+                return pending.err_expr(ck, bc, sp)
+            }
+            return Ok(h)
+        },
+        _ => {},
+    }
+    match dynamic_type(ck, bc, inner)? {
+        Some(h) => Ok(h),
+        None => {
+            let msg = ck.ds().text("expected a type, found an expression")?
+            let label = ck.ds().text("not a type")?
+            state.error_full(ck, "N005", msg, Some(sp), label, &NO_LABELS, &NO_NOTES, None)?
+            pending.err_expr(ck, bc, sp)
+        },
+    }
+}
+
+// port: sema.BodyChecker.dynamic_type
+/// A type expression in comptime code that names a comptime local
+/// (`[2]t`, `?t`, `[n]u8`): built when the code runs (`hir.HTypeOp`,
+/// D-153); None when it names none (`eval_type` makes it now).
+@recursive(max_depth = 1024)
+pub fn dynamic_type(ck: &mut Checker, bc: &mut BodyChecker, e0: ast.NodeId) Abort!?ExprId {
+    let e = visibility.unparen(ck, e0)
+    if not names_ct_local(ck, bc, e)? { return Ok(None) }
+    let sp = expr.node_span(ck, e)
+    match kind_of(ck, e) {
+        Some(Kind.ArrayType(a)) => {
+            let n = coerce.expr_to(ck, bc, a.length.i, types.USIZE)?
+            let elem = type_operand(ck, bc, a.elem)?
+            if core.is_err(hty(ck, n)) or core.is_err(hty(ck, elem)) {
+                return Ok(Some(pending.err_expr(ck, bc, sp)?))
+            }
+            Ok(Some(type_op(ck, sp, "array", &[elem], Some(n), false)?))
+        },
+        Some(Kind.SliceType(s)) => {
+            if s.mut_ { return Ok(None) }  // T015 from `eval_type`
+            unary_op(ck, bc, sp, s.elem, "slice", false)
+        },
+        Some(Kind.OptionalType(o)) => unary_op(ck, bc, sp, o.inner, "option", false),
+        Some(Kind.PtrType(p)) => unary_op(ck, bc, sp, p.pointee, "ptr", p.mut_),
+        Some(Kind.ErrorUnionType(u)) => {
+            let er = match u.error {
+                Some(x) => x,
+                None => return Ok(None),  // `!T` outside a signature: T015 from `eval_type`
+            }
+            let ok = type_operand(ck, bc, u.ok)?
+            let eh = type_operand(ck, bc, er)?
+            if core.is_err(hty(ck, ok)) or core.is_err(hty(ck, eh)) {
+                return Ok(Some(pending.err_expr(ck, bc, sp)?))
+            }
+            Ok(Some(type_op(ck, sp, "result", &[ok, eh], None, false)?))
+        },
+        Some(Kind.FnTypeExpr(f)) => {
+            if f.is_extern_c or f.variadic { return Ok(None) }
+            var ps = List(ast.NodeId).init(ck.alloc)
+            errdefer ps.deinit()
+            oom(ps.extend_from_slice(ck.ast.list(f.params)))?
+            var parts = List(ExprId).init(ck.alloc)
+            errdefer parts.deinit()
+            var bad = false
+            for pe in ps.as_slice() {
+                let h = type_operand(ck, bc, pe)?
+                if core.is_err(hty(ck, h)) {
+                    bad = true
+                    break
+                }
+                oom(parts.push(h))?
+            }
+            ps.deinit()
+            if not bad {
+                let rh = match f.ret {
+                    Some(rt) => type_operand(ck, bc, rt)?,
+                    None => type_value(ck, sp, types.VOID)?,
+                }
+                if core.is_err(hty(ck, rh)) { bad = true } else { oom(parts.push(rh))? }
+            }
+            if bad {
+                parts.deinit()
+                return Ok(Some(pending.err_expr(ck, bc, sp)?))
+            }
+            let r = type_op(ck, sp, "fn", parts.as_slice(), None, false)
+            parts.deinit()
+            Ok(Some(r?))
+        },
+        _ => Ok(None),
+    }
+}
+
+fn unary_op(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    sub: ast.NodeId,
+    op: []u8,
+    mut_: bool,
+) Abort!?ExprId {
+    let h = type_operand(ck, bc, sub)?
+    if core.is_err(hty(ck, h)) { return Ok(Some(pending.err_expr(ck, bc, sp)?)) }
+    Ok(Some(type_op(ck, sp, op, &[h], None, mut_)?))
+}
+
+// port: sema.BodyChecker.type_expr_value
+/// `struct { .. }` / `enum { .. }` in comptime code (D-146): evaluated
+/// later, each time a new type whose body sees this scope and the comptime
+/// locals visible here.
+fn type_expr_value(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, kind: u8) Abort!ExprId {
+    let sp = expr.node_span(ck, e)
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    var seen = List(u32).init(ck.alloc)
+    errdefer seen.deinit()
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        var k: usize = 0
+        while k < ck.scope_locals.slot_count() {
+            match ck.scope_locals.slot(k) {
+                Some((key, l)) => {
+                    if (key >> 32) == (sc as u64) {
+                        let name = (key & 0xffffffff).truncate(u32)
+                        var dup = false
+                        for s in seen.as_slice() {
+                            if s == name { dup = true }
+                        }
+                        if not dup {
+                            oom(seen.push(name))?
+                            oom(locals.push(l))?
+                        }
+                    }
+                },
+                None => {},
+            }
+            k = k +% 1
+        }
+        sc = expr.scope_parent(ck, sc)
+        guard = guard +% 1
+    }
+    seen.deinit()
+    var exported = false
+    var package_exported = false
+    var fsym = bc.v.sym
+    if fsym != ids.NONE {
+        let t = state.fn_sema(ck, fsym).template
+        if t != ids.NONE { fsym = t }
+        match ck.res.sym(fsym) {
+            Some(x) => {
+                // Exported iff the constructor is `pub` (D-146 (c)).
+                exported = x.is_pub
+                package_exported = x.is_pub or x.pub_package
+            },
+            None => {},
+        }
+    }
+    let run = ck.hir().run(locals.as_slice())?
+    locals.deinit()
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let te = hir.HTypeExpr {
+        node: hir.Opaque { kind: kind, i: e.i },
+        scope: hir.Opaque { kind: if bc.v.scope == ids.NONE { 0 } else { OPQ_SCOPE }, i: bc.v.scope },
+        module: hir.Opaque { kind: OPQ_MODULE_SCOPE, i: ck.v.scope },
+        owner: owner,
+        locals: run,
+        exported: exported,
+        package_exported: package_exported,
+        result: false,
+    }
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeExpr(te))
+}
+
+const NO_LABELS: [0]diagnostics.Label = []
+const NO_NOTES: [0]Text = []
+
+import diagnostics
+import sema.visibility
