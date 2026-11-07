@@ -77,7 +77,7 @@ COMPILE_TIMEOUT = 120.0
 BATCH_TIMEOUT = 30.0
 BATCH_SIZE = 50
 
-MODES = ("tokens", "ast", "modules", "hir", "check", "cir", "run", "cli", "ir")
+MODES = ("tokens", "ast", "modules", "hir", "check", "cir", "run", "cli", "ir", "ir-raw")
 # The dump modes from the shallowest to the deepest.
 DUMP_ORDER = ("tokens", "ast", "modules", "hir", "cir")
 # The stages every case of a mode reaches: a mode none of whose cases can
@@ -92,6 +92,9 @@ MODE_MIN_STAGES = {
     "cir": ["parse_user", "resolve", "sema", "lower"],
     "run": ["parse_user", "resolve", "sema", "lower", "cg_irbuild", "link"],
     "ir": ["parse_user", "resolve", "sema", "lower", "cg_irbuild"],
+    # `generate()`'s raw text (phase 8v, D-982): the hidden flags both
+    # compilers take; the IR goes to standard output.
+    "ir-raw": ["parse_user", "resolve", "sema", "lower", "cg_irbuild"],
     "cli": [],
 }
 # Environment variables that change what charmi0 prints (part of a
@@ -335,6 +338,8 @@ class Case:
             return ["run"] + f
         if mode == "cli":
             return list(self.cli_args)
+        if mode == "ir-raw":
+            return ["build", "--emit-llvm-raw=/dev/stdout", "--stop-after=irbuild"] + f
         return ["build", "--emit-llvm=" + os.devnull, "--stop-after=llvm-ir"] + f
 
     def dep_files(self) -> list[str]:
@@ -1016,7 +1021,7 @@ def main(argv: list[str]) -> int:
     if args.compiler == "charmc" and not os.path.isfile(compiler[0]):
         print(f"harness: {compiler[0]} is not built (tests/charmc/build.py)", file=sys.stderr)
         return 2
-    wanted = args.mode if len(args.mode) > 0 else [m for m in MODES if m != "ir"]
+    wanted = args.mode if len(args.mode) > 0 else [m for m in MODES if m != "ir" and m != "ir-raw"]
     jobs = args.jobs if args.jobs > 0 else charmc_procs()
     suites = args.suite if len(args.suite) > 0 else list(SUITES)
     return run(compiler, wanted, args.filters, jobs, args.update_parity, not args.no_ref_cache, args.quiet, suites)
