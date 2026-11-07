@@ -1,0 +1,565 @@
+// sema.expr: `BodyChecker`'s core (phase 8h, item 3): `error`, `err_expr`,
+// `new_local`, the comptime-region helpers, `runtime_type`, and the
+// `check_expr` dispatch every expression slice plugs into.
+//
+// `check_expr` mirrors charmi0's `isinstance` chain arm for arm.  An arm
+// whose checker is not ported yet calls `stub.not_ported` with the charmi0
+// qualname; the owning slice (8j, 8k, 8l, 8r, 8t) replaces that call with
+// its `fn check_x(ck: &mut Checker, bc: &mut BodyChecker, ..)`.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Severity
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.HLocal
+import ids
+import ids.TypeId
+import sema.body
+import sema.body.BodyChecker
+import sema.body.LocalId
+import sema.body.NameId
+import sema.body.ScopeId
+import sema.core
+import sema.core.ERR
+import sema.core.NULL_T
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.state.say
+import sema.state.say_ty
+import sema.state.take
+import sema.state.txt
+import sema.stub.not_ported
+import types
+
+/// No secondary labels / notes (an empty `/// `check_expr`'s recursion limit[]` has no element type).
+pub const NO_LABELS: [0]Label = []
+pub const NO_NOTES: [0]Text = []
+
+/// `check_expr`'s recursion limit (8j's value: headroom past the parser's
+/// nesting limit 256; D-704).  Running out is `StackExhausted` (D003).
+pub const CHECK_EXPR_DEPTH: u32 = 1024
+
+// port-partial: sema.BodyChecker.error (8h in progress)
+/// charmi0's `BodyChecker.error` (the same as `Checker.error`).
+pub fn error(
+    ck: &mut Checker,
+    code: []u8,
+    message: Text,
+    sp: ?Span,
+    label: Text,
+    secondary: []Label,
+    notes: []Text,
+    help: ?Text,
+) Abort!void {
+    state.error_full(ck, code, message, sp, label, secondary, notes, help)
+}
+
+// port-partial: sema.BodyChecker.err_expr (8h in progress)
+/// `hir.HVoidLit(ERR, span)`: the value of an expression already reported.
+pub fn err_expr(ck: &mut Checker, span: Span) Abort!ExprId {
+    ck.hir().add_expr(ERR, span, HExprKind.VoidLit)
+}
+
+// port-partial: sema.BodyChecker.new_local (8h in progress: check_type_size is 8i's)
+/// A new local of the body, numbered in call order.
+pub fn new_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    ty: TypeId,
+    mutable: bool,
+    span: Span,
+) Abort!LocalId {
+    // TEMP(8h): `self.c.check_type_size(ty, span)` (8i) runs here.
+    let n = body.new_local(bc)
+    let l = HLocal {
+        name: name,
+        ty: ty,
+        mutable: mutable,
+        span: span,
+        is_param: false,
+        id: n as i64,
+        topic: false,
+        hygiene: 0,
+    }
+    let id = ck.hir().add_local(l)?
+    oom(bc.fn_locals().push(id))?
+    Ok(id)
+}
+
+// --- local scopes (TEMP(8h): 8g's `R.LocalScope` as a body arena) ---
+
+/// A new scope whose parent is `parent` (`ids.NONE`: none).
+pub fn new_scope(bc: &mut BodyChecker, parent: ScopeId) Abort!ScopeId {
+    let id = u32.try_from(bc.scope_parents.len()) ?? return Err(Abort.Internal)
+    oom(bc.scope_parents().push(parent))?
+    Ok(id)
+}
+
+/// The parent of scope `s` (`ids.NONE`: none).
+pub fn scope_parent(bc: &BodyChecker, s: ScopeId) ScopeId {
+    match bc.scope_parents.get(s as usize) {
+        Some(p) => *p,
+        None => ids.NONE,
+    }
+}
+
+/// `name in s.names`.
+pub fn scope_has(bc: &BodyChecker, s: ScopeId, name: NameId) bool {
+    let key = ((s as u64) << 32) | (name as u64)
+    bc.scope_names.get(&key).is_some()
+}
+
+/// Declares `name` as `local` in scope `s`.
+pub fn scope_define(bc: &mut BodyChecker, s: ScopeId, name: NameId, local: LocalId) Abort!void {
+    let key = ((s as u64) << 32) | (name as u64)
+    match bc.scope_names().insert(key, local) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.BodyChecker.in_comptime (8h in progress)
+/// The code being checked runs at compile time.
+pub fn in_comptime(bc: &BodyChecker) bool { bc.v.ct_all or bc.v.ct_floor != ids.NONE }
+
+/// What `enter_ct_region` saves for `leave_ct_region`.
+pub const CtSaved = struct {
+    pub ct_all: bool,
+    pub ct_floor: ScopeId,
+    pub ct_loop_base: u32,
+    pub ct_topic_base: u32,
+    pub scope: ScopeId,
+    pub n_locals: u32,
+    pub ct_param_span: Span,
+    pub ct_param_label: Text,
+    pub ct_param_in_ct: bool,
+    pub ct_select: u8,
+    pub ct_select_outer: ScopeId,
+}
+
+// port-partial: sema.BodyChecker.enter_ct_region (8h in progress)
+/// Starts checking a comptime region: the locals declared so far are
+/// run-time values in it.
+pub fn enter_ct_region(bc: &mut BodyChecker) Abort!CtSaved {
+    let n_locals = u32.try_from(bc.fn_locals.len()) ?? 0
+    let saved = CtSaved {
+        ct_all: bc.v.ct_all,
+        ct_floor: bc.v.ct_floor,
+        ct_loop_base: bc.v.ct_loop_base,
+        ct_topic_base: bc.v.ct_topic_base,
+        scope: bc.v.scope,
+        n_locals: n_locals,
+        ct_param_span: bc.v.ct_param_span,
+        ct_param_label: bc.v.ct_param_label,
+        ct_param_in_ct: bc.v.ct_param_in_ct,
+        ct_select: bc.v.ct_select,
+        ct_select_outer: bc.v.ct_select_outer,
+    }
+    bc.v().ct_select = 0
+    let cur = bc.v.scope
+    let floor = new_scope(bc, cur)?
+    bc.v().scope = floor
+    bc.v().ct_all = false
+    bc.v().ct_floor = floor
+    bc.v().ct_loop_base = u32.try_from(bc.loops.len()) ?? 0
+    bc.v().ct_topic_base = u32.try_from(bc.topics.len()) ?? 0
+    Ok(saved)
+}
+
+// port-partial: sema.BodyChecker.select_region (8h in progress)
+/// The region just entered is `what` (1 a `comptime if` condition, 2 a
+/// `comptime for` iterable).
+pub fn select_region(bc: &mut BodyChecker, saved: CtSaved, what: u8) void {
+    if saved.ct_all or saved.ct_floor != ids.NONE {
+        bc.v().ct_select = what
+        bc.v().ct_select_outer = ids.NONE
+        if not saved.ct_all { bc.v().ct_select_outer = saved.ct_floor }
+    }
+}
+
+// port-partial: sema.BodyChecker.comptime_local (8h in progress)
+/// The local `name` used in a `comptime if` condition / `comptime for`
+/// iterable is one of the comptime code around it.
+pub fn comptime_local(bc: &BodyChecker, name: NameId) bool {
+    if bc.v.ct_select == 0 or bc.v.ct_floor == ids.NONE { return false }
+    var sc = scope_parent(bc, bc.v.ct_floor)
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= bc.scope_parents.len() {
+        if scope_has(bc, sc, name) { return true }
+        if sc == bc.v.ct_select_outer { return false }
+        sc = scope_parent(bc, sc)
+        guard = guard +% 1
+    }
+    bc.v.ct_select_outer == ids.NONE
+}
+
+// port-partial: sema.BodyChecker.leave_ct_region (8h in progress)
+/// Restores what `enter_ct_region` saved; the region's locals are not the
+/// function's.
+pub fn leave_ct_region(bc: &mut BodyChecker, saved: CtSaved) void {
+    bc.v().ct_all = saved.ct_all
+    bc.v().ct_floor = saved.ct_floor
+    bc.v().ct_loop_base = saved.ct_loop_base
+    bc.v().ct_topic_base = saved.ct_topic_base
+    bc.v().scope = saved.scope
+    bc.v().ct_param_span = saved.ct_param_span
+    bc.v().ct_param_label = saved.ct_param_label
+    bc.v().ct_param_in_ct = saved.ct_param_in_ct
+    bc.v().ct_select = saved.ct_select
+    bc.v().ct_select_outer = saved.ct_select_outer
+    bc.fn_locals().truncate(saved.n_locals as usize)
+}
+
+// port-partial: sema.BodyChecker.runtime_local (8h in progress)
+/// The local `name` (found in the current scope) is declared outside the
+/// comptime region being checked.
+pub fn runtime_local(bc: &BodyChecker, name: NameId) bool {
+    if bc.v.ct_floor == ids.NONE { return false }
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= bc.scope_parents.len() {
+        if scope_has(bc, sc, name) { return false }
+        if sc == bc.v.ct_floor { return true }
+        sc = scope_parent(bc, sc)
+        guard = guard +% 1
+    }
+    true
+}
+
+fn select_word(k: u8) []u8 {
+    if k == 1 { return "`comptime if` condition" }
+    if k == 2 { return "`comptime for` iterable" }
+    ""
+}
+
+// port-partial: sema.BodyChecker.report_runtime_value (8h in progress)
+/// C008: a run-time value read in a comptime region (D-139).  `name`:
+/// the local (`ids.NONE`: none), for D-161's message.
+pub fn report_runtime_value(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    what: []u8,
+    decl: ?Span,
+    span: Span,
+    name: NameId,
+) Abort!void {
+    var sec: [2]Label = [Label { span: span, message: EMPTY }, Label { span: span, message: EMPTY }]
+    var n_sec: usize = 0
+    match decl {
+        Some(d) => {
+            say(ck, what)?
+            say(ck, " declared here")?
+            sec[0] = Label { span: d, message: take(ck)? }
+            n_sec = 1
+        },
+        None => {},
+    }
+    if name != ids.NONE and comptime_local(bc, name) {
+        let sel = select_word(bc.v.ct_select)
+        say(ck, what)?
+        say(ck, " is not known when this ")?
+        say(ck, sel)?
+        say(ck, " is checked")?
+        let msg = take(ck)?
+        say(ck, "a ")?
+        say(ck, sel)?
+        say(
+            ck,
+            " is evaluated when the code is checked, to choose what is checked, before the comptime code that contains it runs; so it cannot be a value that code computes",
+        )?
+        let note = take(ck)?
+        let label = txt(ck, "known only while the compile-time code around it runs")?
+        let help = txt(
+            ck,
+            "use a plain `if` / `for` here: inside comptime code it runs at compile time as well (decisions D-155, D-156, D-161)",
+        )?
+        return error(ck, "C008", msg, Some(span), label, sec[0..n_sec], &[note], Some(help))
+    }
+    let has_param = bc.v.ct_param_span.file != ids.NONE
+    if has_param {
+        sec[n_sec] = Label { span: bc.v.ct_param_span, message: bc.v.ct_param_label }
+        n_sec = n_sec + 1
+    }
+    if has_param and bc.v.ct_param_in_ct {
+        say(ck, what)?
+        say(ck, " is not known when this call is checked")?
+        let msg = take(ck)?
+        let label = txt(ck, "known only while the compile-time code around it runs")?
+        let note = txt(
+            ck,
+            "a comptime argument is evaluated when the call is checked, before the comptime code that contains the call runs, so it cannot be a value that code computes",
+        )?
+        let help = txt(
+            ck,
+            "pass a constant, a literal or a comptime parameter, or make the parameter a run-time one (decisions D-142, D-144)",
+        )?
+        return error(ck, "C008", msg, Some(span), label, sec[0..n_sec], &[note], Some(help))
+    }
+    say(ck, what)?
+    say(ck, " is a run-time value; it is not known at compile time")?
+    let msg = take(ck)?
+    let label = txt(ck, "not known at compile time")?
+    let help = txt(
+        ck,
+        "compile-time code can use constants, comptime parameters and its own locals; pass the value as an argument at run time instead (decisions D-139)",
+    )?
+    error(ck, "C008", msg, Some(span), label, sec[0..n_sec], &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.BodyChecker.comptime_exit_error (8h in progress)
+/// T024: `what` would leave the comptime region being checked.
+pub fn comptime_exit_error(ck: &mut Checker, what: []u8, span: Span) Abort!void {
+    say(ck, what)?
+    say(ck, " cannot leave a `comptime` block")?
+    let msg = take(ck)?
+    let label = txt(ck, "jumps out of the compile-time evaluation")?
+    let help = txt(
+        ck,
+        "a `comptime` block (and a constant's initializer) is evaluated on its own at compile time, so control flow must stay inside it (decisions D-137)",
+    )?
+    error(ck, "T024", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port-partial: sema.BodyChecker.runtime_type (8h in progress)
+/// `ty` in a run-time position: C008 for a comptime-only type outside
+/// comptime code (`always`: also inside it).
+pub fn runtime_type(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    ty: TypeId,
+    span: Span,
+    what: []u8,
+    always: bool,
+) Abort!TypeId {
+    if core.is_err(ty) or (in_comptime(bc) and not always) { return Ok(ty) }
+    let cto = match core.contains_comptime_only(&ck.ts, ty) {
+        Ok(b) => b,
+        Err(_) => return Err(Abort.StackExhausted),
+    }
+    if not cto { return Ok(ty) }
+    say(ck, what)?
+    say(ck, " cannot have the comptime-only type `")?
+    say_ty(ck, ty)?
+    say(ck, "`")?
+    if always {
+        say(ck, " (a closure's call function is compiled for run time)")?
+    } else {
+        say(ck, " in run-time code")?
+    }
+    let msg = take(ck)?
+    let label = txt(ck, "a comptime-only type")?
+    let help = txt(
+        ck,
+        "a value of this type exists only at compile time; give it a run-time type such as `i64`, or compute it in a `comptime` block (decisions D-137)",
+    )?
+    error(ck, "C008", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+    Ok(ERR)
+}
+
+// port-partial: sema.obligations_only (8h in progress)
+/// At least one error since diagnostic `first` and all of them are the
+/// no-panic obligations P001-P004 (D-044).
+pub fn obligations_only(ck: &Checker, first: u32) bool {
+    var found = false
+    var i = first
+    let n = ck.ds.len()
+    while i < n {
+        let id = ck.ds.item(i)
+        match ck.ds.get(id) {
+            Some(d) => match d.severity {
+                Severity.Error => {
+                    if d.code[0] != 80 or
+                        d.code[1] != 48 or
+                        d.code[2] != 48 or
+                        d.code[3] < 49 or
+                        d.code[3] > 52 {
+                        return false
+                    }
+                    found = true
+                },
+                _ => {},
+            },
+            None => {},
+        }
+        i = i +% 1
+    }
+    found
+}
+
+// port-partial: sema.BodyChecker.only_obligations_since (8h in progress)
+pub fn only_obligations_since(ck: &Checker, first: u32) bool { obligations_only(ck, first) }
+
+/// `Some(span)` of an AST node (an unknown id: a zero span).
+pub fn node_span(ck: &Checker, e: ast.NodeId) Span {
+    match ck.ast.span(e) {
+        Some(s) => s,
+        None => Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE },
+    }
+}
+
+// port-partial: sema.BodyChecker.check_expr (8h in progress: arms call each slice's checker as it lands)
+/// Checks the expression `e` with the expected type `expected`
+/// (`ids.NONE`: none) and returns its HIR.
+@recursive(max_depth = 1024)
+pub fn check_expr(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    expected: TypeId,
+) Abort!ExprId {
+    let span = node_span(ck, e)
+    if bc.v.ct_stopped {
+        // after a `@compile_error` nothing more is checked (D-157)
+        return err_expr(ck, span)
+    }
+    let kind = match ck.ast.get(e) {
+        Some(n) => n.kind,
+        None => return Err(Abort.Internal),
+    }
+    match kind {
+        Kind.IntLit(_) => {
+            not_ported(ck, "sema.BodyChecker.check_int_lit")?
+            err_expr(ck, span)
+        },
+        Kind.FloatLit(_) => {
+            not_ported(ck, "sema.BodyChecker.check_float_lit")?
+            err_expr(ck, span)
+        },
+        Kind.BoolLit(b) => ck
+            .hir()
+            .add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: b.value })),
+        Kind.StrLit(s) => {
+            let bytes_len = ck.ast.text.get(s.value).len
+            let t = core.str_lit_type(ck.ts(), bytes_len as u64)?
+            // The HIR's texts live in the diagnostics pool.
+            let v = copy_ast_text(ck, s.value)?
+            ck
+                .hir()
+                .add_expr(t, span, HExprKind.StrLit(hir.HStrLit {
+                    value: v,
+                    origin: EMPTY,
+                    shared: hir.NO_TEXTS
+                }))
+        },
+        Kind.CharLit(c) => {
+            let t = if c.is_byte { types.U8 } else { types.U32 }
+            let v = hir.IntVal { neg: false, mag: c.value as u128 }
+            ck.hir().add_expr(t, span, HExprKind.IntLit(hir.HIntLit { value: v, is_char: true }))
+        },
+        Kind.NullLit => ck.hir().add_expr(NULL_T, span, HExprKind.NullLit),
+        Kind.Tuple(_) => stub_arm(ck, span, "sema.BodyChecker.check_tuple"),
+        Kind.ArrayLit(_) => stub_arm(ck, span, "sema.BodyChecker.check_array_lit"),
+        Kind.Index(_) => stub_arm(ck, span, "sema.BodyChecker.check_index"),
+        Kind.SliceExpr(_) => stub_arm(ck, span, "sema.BodyChecker.check_slice"),
+        Kind.BuiltinCall(_) => stub_arm(ck, span, "sema.BodyChecker.check_builtin_call"),
+        // `Name` that is a built-in variant: check_builtin_ctor (8j); else check_name.
+        Kind.Name(_) => stub_arm(ck, span, "sema.BodyChecker.check_name"),
+        Kind.DotName(d) => match d.ident {
+            Some(_) => stub_arm(ck, span, "sema.BodyChecker.check_dot_variant"),
+            None => unsupported(ck, span),
+        },
+        Kind.Paren(p) => check_expr(ck, bc, p.inner, expected),
+        // `Field` that is an error name: check_error_name (8j); else check_field.
+        Kind.Field(_) => stub_arm(ck, span, "sema.BodyChecker.check_field"),
+        Kind.Call(_) => stub_arm(ck, span, "sema.BodyChecker.check_call"),
+        Kind.Match(_) => stub_arm(ck, span, "sema.BodyChecker.check_match"),
+        Kind.Try(_) => {
+            // q_span: the `?` (a macro-made `?`: the call, D-184), for check_try (8l).
+            stub_arm(ck, span, "sema.BodyChecker.check_try")
+        },
+        Kind.Unary(_) => stub_arm(ck, span, "sema.BodyChecker.check_unary"),
+        Kind.Binary(_) => stub_arm(ck, span, "sema.BodyChecker.check_binary"),
+        Kind.Cast(_) => stub_arm(ck, span, "sema.BodyChecker.check_cast"),
+        Kind.StructLit(_) => stub_arm(ck, span, "sema.BodyChecker.check_struct_lit"),
+        Kind.RawGroup(_) => stub_arm(ck, span, "sema.BodyChecker.check_raw_group"),
+        Kind.Block(b) => {
+            if b.stmts.len == 0 and b.tail.is_none() and not b.is_unsafe and not b.is_comptime {
+                return ck.hir().add_expr(types.VOID, span, HExprKind.VoidLit)
+            }
+            if b.is_comptime and not in_comptime(bc) {
+                return stub_arm(ck, span, "sema.BodyChecker.check_comptime_block")
+            }
+            stub_arm(ck, span, "sema.BodyChecker.check_block")
+        },
+        Kind.If(_) => stub_arm(ck, span, "sema.BodyChecker.check_if"),
+        Kind.While(_) => stub_arm(ck, span, "sema.BodyChecker.check_while"),
+        Kind.For(_) => stub_arm(ck, span, "sema.BodyChecker.check_for"),
+        Kind.Loop(_) => stub_arm(ck, span, "sema.BodyChecker.check_loop"),
+        Kind.Break(_) => stub_arm(ck, span, "sema.BodyChecker.check_break"),
+        Kind.Continue => stub_arm(ck, span, "sema.BodyChecker.check_continue"),
+        Kind.Return(_) => stub_arm(ck, span, "sema.BodyChecker.check_return"),
+        Kind.Closure(_) => stub_arm(ck, span, "sema.BodyChecker.check_closure"),
+        Kind.ErrorUnionType(u) => match u.error {
+            None => bang_not(ck, u.ok, span),
+            Some(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        },
+        Kind.StructType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.EnumType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.UnionType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.PtrType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.ArrayType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.SliceType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.OptionalType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.FnTypeExpr(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.InterfaceType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.DynType(_) => stub_arm(ck, span, "sema.BodyChecker.check_type_expr"),
+        Kind.Quote(_) => stub_arm(ck, span, "sema.BodyChecker.check_quote"),
+        Kind.DynConvert(_) => stub_arm(ck, span, "sema.BodyChecker.check_dyn_convert"),
+        _ => unsupported(ck, span),
+    }
+}
+
+fn stub_arm(ck: &mut Checker, span: Span, qualname: []u8) Abort!ExprId {
+    not_ported(ck, qualname)?
+    err_expr(ck, span)
+}
+
+// The ast text `t` copied into the diagnostics pool (the HIR's texts).
+fn copy_ast_text(ck: &mut Checker, t: Text) Abort!Text {
+    let m = ck.ds.mark()
+    let n = ck.ast.text.get(t).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ast.text.get(t).get(i) ?? &0)
+        ck.ds().push_byte(b)?
+        i = i +% 1
+    }
+    Ok(ck.ds.since(m))
+}
+
+// C-style `!x`: `!T` parses as an error-union type (spec 3).
+fn bang_not(ck: &mut Checker, ok: ast.NodeId, span: Span) Abort!ExprId {
+    // TEMP(8h): `source_text(e.ok.span)` is 8k's; the inner text is "x".
+    let inner = "x"
+    say(ck, "expected a value, found the error-union type `!")?
+    say(ck, inner)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    let label = txt(ck, "`!T` is a type, not negation")?
+    say(ck, "Charmi has no `!` operator: to negate a `bool`, write `not ")?
+    say(ck, inner)?
+    say(ck, "` (the boolean operators are `and`, `or`, `not`)")?
+    let help = take(ck)?
+    error(ck, "N006", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+    let _ = ok
+    err_expr(ck, span)
+}
+
+// T015 for an expression kind sema does not support
+// (`unsupported_reason` is 8r's: TEMP(8h) the generic message).
+fn unsupported(ck: &mut Checker, span: Span) Abort!ExprId {
+    let msg = txt(ck, "feature not supported yet: this expression is not supported yet")?
+    let label = txt(ck, "not supported yet")?
+    error(ck, "T015", msg, Some(span), label, &NO_LABELS, &NO_NOTES, None)?
+    err_expr(ck, span)
+}
