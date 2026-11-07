@@ -1,0 +1,1605 @@
+// sema/untaken: untaken `comptime if` branches (slice 8l; charmi0 sema.py
+// `UntakenLocal` .. `UntakenResolver.type_body` without 8r's rows,
+// `Checker.resolve_untaken` .. `emit_untaken_errors`,
+// `check_comptime_if` .. `check_unknown_if`, `check_comptime_block`,
+// `runtime_value_hir`; spec 6.1, D-133, D-155, D-159, D-161, D-178,
+// D-181, D-185, D-199, D-207, D-208, D-209).
+//
+// The resolver's scopes live in one arena (`UntakenScope.parent` is an
+// index); its locals in another (`UntakenLocal` by index).  Charmi0's
+// dicts keyed by `hkey(name, hyg)` are linear searches over `(Sym, hyg)`
+// (insertion order; membership only, so no output depends on it).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.TypeId
+import sema.control
+import sema.stub8l
+import sema.stub8l.Body
+import sema.stub8l.Entry
+import sema.stub8l.HId
+import sema.stub8l.HKind
+import sema.stub8l.SymKind
+import sema.stub8l.SymRef
+import sema.trycoalesce
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+
+fn txt(bc: &mut Body, s: []u8) Abort!Text {
+    let mk = bc.m()
+    bc.s(s)?
+    Ok(bc.end(mk))
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// from: sema.UNTAKEN_NOTE
+const UNTAKEN_NOTE: []u8 =
+    "this code is not type-checked here (an untaken `comptime if` branch, or a `comptime for` body with no iteration), but its names are resolved (spec 6.1; decisions D-208)"
+
+/// What an untaken binding is (`UntakenLocal.kind`).
+pub const LocalKind = enum { Let, Var, Const, Binding, Loop, Param, Pending }
+
+// port-partial: sema.UntakenLocal (8l: against TEMP(8l) stubs)
+/// A name an untaken branch binds, resolved, never typed.  `span`: its
+/// declaration.
+pub const UntakenLocal = struct {
+    pub name: ast.Sym,
+    pub hygiene: u32,
+    pub span: Span,
+    pub kind: LocalKind,
+}
+
+// port-partial: sema.UntakenLocal.__init__ (8l: against TEMP(8l) stubs)
+pub fn untaken_local(name: ast.Sym, hygiene: u32, span: Span, kind: LocalKind) UntakenLocal {
+    UntakenLocal { name: name, hygiene: hygiene, span: span, kind: kind }
+}
+
+// port-partial: sema.UntakenScope (8l: against TEMP(8l) stubs)
+/// A block of an untaken branch: its own bindings (`first` .. the end of
+/// `UntakenResolver.binds` while it is the innermost scope; a scope's
+/// names are the runs `binds` records with its index).
+pub const UntakenScope = struct {
+    pub parent: ?u32,
+    // An earlier statement of this block may be a macro call, which is not
+    // expanded here: its code may declare names the rest of the block uses
+    // (spec 6.4 "a `let` the caller then uses"; D-208).
+    pub macro_made: bool,
+}
+
+// port-partial: sema.UntakenScope.__init__ (8l: against TEMP(8l) stubs)
+pub fn untaken_scope(parent: ?u32) UntakenScope {
+    UntakenScope { parent: parent, macro_made: false }
+}
+
+// port-partial: sema.UntakenResolver (8l: against TEMP(8l) stubs)
+/// Name-resolves an untaken `comptime if` branch (or the body of a
+/// `comptime for` with no iteration) without checking it (spec 6.1;
+/// decisions D-208, D-209).  Errors are reported through the checker into
+/// the scratch sink `Checker.resolve_untaken` set up.
+pub const UntakenResolver = linear struct {
+    scopes: List(UntakenScope),
+    /// (scope index, local) per binding, in binding order.
+    binds: List((u32, UntakenLocal)),
+    pub scope: ?u32,
+    // The innermost `comptime if` branch or `comptime for` body being
+    // walked, by its span (`Checker.untaken_use`).
+    pub branch: Span,
+    // Inside a `struct` / `enum` / `union` / `interface` expression of the
+    // branch: `Self` and `@This()` name it.
+    pub types: u32,
+
+    pub fn deinit(self: Self) void {
+        let UntakenResolver { scopes, binds, scope: _, branch: _, types: _ } = self
+        scopes.deinit()
+        binds.deinit()
+    }
+}
+
+// port-partial: sema.UntakenResolver.__init__ (8l: against TEMP(8l) stubs)
+pub fn resolver(alloc: Allocator, branch: Span) UntakenResolver {
+    UntakenResolver {
+        scopes: List(UntakenScope).init(alloc),
+        binds: List((u32, UntakenLocal)).init(alloc),
+        scope: None,
+        branch: branch,
+        types: 0,
+    }
+}
+
+// port-partial: sema.UntakenScope.lookup (8l: against TEMP(8l) stubs)
+/// The innermost binding of `(name, hyg)` visible from scope `from`.
+pub fn scope_lookup(r: &UntakenResolver, from: u32, name: ast.Sym, hyg: u32) ?UntakenLocal {
+    var s: ?u32 = Some(from)
+    while s.is_some() {
+        let si = s ?? break
+        // The latest binding of the name in this scope wins (a dict entry
+        // is overwritten).
+        var k = r.binds.len()
+        while k > 0 {
+            k -= 1
+            let b = r.binds.get(k) ?? break
+            if b.0 == si and b.1.name.eq(name) and b.1.hygiene == hyg { return Some(b.1) }
+        }
+        let sc = r.scopes.get(si as usize) ?? break
+        s = sc.parent
+    }
+    None
+}
+
+// port-partial: sema.UntakenScope.after_macro (8l: against TEMP(8l) stubs)
+/// This block, or one it is nested in, ran past a possible macro statement.
+pub fn scope_after_macro(r: &UntakenResolver, from: u32) bool {
+    var s: ?u32 = Some(from)
+    while s.is_some() {
+        let si = s ?? break
+        let sc = r.scopes.get(si as usize) ?? break
+        if sc.macro_made { return true }
+        s = sc.parent
+    }
+    false
+}
+
+// port-partial: sema.UntakenResolver.push (8l: against TEMP(8l) stubs)
+pub fn push(r: &mut UntakenResolver) Abort!void {
+    let id = u32.try_from(r.scopes.len()) ?? return Err(Abort.Internal)
+    oom(r.scopes.push(untaken_scope(r.scope)))?
+    r.scope = Some(id)
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.pop (8l: against TEMP(8l) stubs)
+pub fn pop(r: &mut UntakenResolver) Abort!void {
+    let s = r.scope ?? return Err(Abort.Internal)
+    let sc = r.scopes.get(s as usize) ?? return Err(Abort.Internal)
+    r.scope = sc.parent
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.bind (8l: against TEMP(8l) stubs)
+pub fn bind(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    name: ast.Sym,
+    hyg: u32,
+    span: Span,
+    kind: LocalKind,
+) Abort!?UntakenLocal {
+    if bc.sym_is(name, "_") { return Ok(None) }
+    if r.scope.is_none() { push(r)? }
+    let s = r.scope ?? return Err(Abort.Internal)
+    let ul = untaken_local(name, hyg, span, kind)
+    oom(r.binds.push((s, ul)))?
+    bc.untaken_use(span, Entry.Untaken(ul.span), Some(span), r.branch)?  // its declaration
+    Ok(Some(ul))
+}
+
+// port-partial: sema.UntakenResolver.local (8l: against TEMP(8l) stubs)
+/// The local entry `name` denotes: one of the branch's own, else one of
+/// the enclosing body (`scope_entry`).
+pub fn local(bc: &Body, r: &UntakenResolver, name: ast.Sym, hyg: u32) ?Entry {
+    match r.scope {
+        Some(s) => {
+            match scope_lookup(r, s, name, hyg) {
+                Some(ul) => return Some(Entry.UntakenL(ul.kind as u32, ul.span)),
+                None => {},
+            }
+        },
+        None => {},
+    }
+    bc.scope_entry(name, hyg)
+}
+
+// port-partial: sema.UntakenResolver.use_local (8l: against TEMP(8l) stubs)
+pub fn use_local(bc: &mut Body, r: &UntakenResolver, span: Span, entry: Entry) Abort!void {
+    let def_span = bc.entry_decl_span(entry)
+    bc.untaken_use(span, entry, def_span, r.branch)
+}
+
+// port-partial: sema.UntakenResolver.use_symbol (8l: against TEMP(8l) stubs)
+pub fn use_symbol(bc: &mut Body, r: &UntakenResolver, span: Span, sym: SymRef) Abort!void {
+    match bc.sym_kind(sym) {
+        SymKind.Error => return Ok({}),
+        _ => {},
+    }
+    let ns = bc.sym_name_span(sym)
+    bc.untaken_use(span, Entry.Symbol(sym), ns, r.branch)
+}
+
+// port-partial: sema.UntakenResolver.has_self (8l: against TEMP(8l) stubs)
+pub fn has_self(bc: &Body, r: &UntakenResolver, hyg: u32) bool {
+    r.types > 0 or bc.self_owner(hyg).is_some()
+}
+
+fn not_found(bc: &mut Body, what_: []u8, name: ast.Sym, span: Span) Abort!void {
+    let mk = bc.m()
+    bc.s("cannot find ")?
+    bc.s(what_)?
+    bc.s(" `")?
+    bc.sym(name)?
+    bc.s("` in this scope")?
+    let msg = bc.end(mk)
+    let label = txt(bc, "not found")?
+    let note = txt(bc, UNTAKEN_NOTE)?
+    bc.c_error_note("N001", msg, span, label, note)
+}
+
+fn no_self(bc: &mut Body, span: Span) Abort!void {
+    let msg = txt(bc, "`Self` is only available inside a struct or enum body")?
+    let label = txt(bc, "not inside a struct or enum")?
+    bc.c_error("N001", msg, span, label, EMPTY)
+}
+
+fn expected_type_found(bc: &mut Body, what_: []u8, name: ast.Sym, span: Span) Abort!void {
+    let mk = bc.m()
+    bc.s("expected a type, found ")?
+    bc.s(what_)?
+    bc.s(" `")?
+    bc.sym(name)?
+    bc.s("`")?
+    let msg = bc.end(mk)
+    let label = txt(bc, "not a type")?
+    bc.c_error("N005", msg, span, label, EMPTY)
+}
+
+// port-partial: sema.UntakenResolver.value_name (8l: against TEMP(8l) stubs)
+pub fn value_name(bc: &mut Body, r: &mut UntakenResolver, e: ast.NodeId, n: ast.Name) Abort!void {
+    let name = n.ident
+    let span = bc.span_of(e)
+    if bc.sym_is(name, "_") {
+        return Ok({})  // a pipeline topic or a discard, never a name (D-133)
+    }
+    match local(bc, r, name, n.hygiene) {
+        Some(entry) => return use_local(bc, r, span, entry),
+        None => {},
+    }
+    let is_self = bc.sym_is(name, "Self")
+    if is_self and has_self(bc, r, n.hygiene) { return Ok({}) }
+    match bc.lookup_name(name, Some(span), n.hygiene)? {
+        Some(sym) => {
+            match bc.sym_kind(sym) {
+                SymKind.Import => {
+                    let mk = bc.m()
+                    bc.s("expected a value, found module `")?
+                    bc.sym(name)?
+                    bc.s("`")?
+                    let msg = bc.end(mk)
+                    let label = txt(bc, "a module")?
+                    let mk3 = bc.m()
+                    bc.s("name an item of the module: `")?
+                    bc.sym(name)?
+                    bc.s(".name` (decisions D-086)")?
+                    let help = bc.end(mk3)
+                    return bc.c_error("N014", msg, span, label, help)
+                },
+                _ => {},
+            }
+            return use_symbol(bc, r, span, sym)
+        },
+        None => {},
+    }
+    if bc.untaken_builtin_name(name) and not is_self { return Ok({}) }
+    if is_self { return no_self(bc, span) }
+    if after_macro(bc, r) {
+        return Ok({})  // a macro statement before it may declare it
+    }
+    not_found(bc, "value", name, span)
+}
+
+// port-partial: sema.UntakenResolver.after_macro (8l: against TEMP(8l) stubs)
+/// A name the branch cannot find after a statement that may be a macro
+/// call, or in a block where one failed to expand: not N001 (D-208).
+pub fn after_macro(bc: &Body, r: &UntakenResolver) bool {
+    match r.scope {
+        Some(s) => {
+            if scope_after_macro(r, s) { return true }
+        },
+        None => {},
+    }
+    bc.scope_after_failed_macro()
+}
+
+// port-partial: sema.UntakenResolver.type_name (8l: against TEMP(8l) stubs)
+pub fn type_name(bc: &mut Body, r: &mut UntakenResolver, e: ast.NodeId, n: ast.Name) Abort!void {
+    let name = n.ident
+    let span = bc.span_of(e)
+    if bc.sym_is(name, "_") { return Ok({}) }
+    match local(bc, r, name, n.hygiene) {
+        Some(entry) => {
+            let ct = bc.in_comptime()
+            match entry {
+                Entry.Local(_) => {
+                    if not ct { return expected_type_found(bc, "local variable", name, span) }
+                },
+                Entry.Capture(_) => {
+                    if not ct { return expected_type_found(bc, "local variable", name, span) }
+                },
+                Entry.Uncaptured(_) => {
+                    if not ct { return expected_type_found(bc, "local variable", name, span) }
+                },
+                Entry.UntakenL(k, _) => {
+                    if k == (LocalKind.Pending as u32) and ct {
+                        // Named in its own `struct` / `enum` initializer: a
+                        // comptime local still being made, as in a taken
+                        // branch.
+                        return expected_type_found(bc, "local variable", name, span)
+                    }
+                },
+                Entry.Const(c) => {
+                    if bc.scalar_const(c) { return expected_type_found(bc, "constant", name, span) }
+                },
+                _ => {},
+            }
+            return use_local(bc, r, span, entry)
+        },
+        None => {},
+    }
+    let is_self = bc.sym_is(name, "Self")
+    if is_self and has_self(bc, r, n.hygiene) { return Ok({}) }
+    match bc.lookup_name(name, Some(span), n.hygiene)? {
+        Some(sym) => {
+            match bc.sym_kind(sym) {
+                SymKind.Fn => return expected_type_found(bc, "function", name, span),
+                SymKind.ExternFn => return expected_type_found(bc, "function", name, span),
+                SymKind.Const => {
+                    // A module-level constant (evaluated before any body: its
+                    // value is only read here, never evaluated).
+                    if bc.sym_scalar_const(sym) {
+                        return expected_type_found(bc, "constant", name, span)
+                    }
+                },
+                SymKind.Import => {
+                    let mk = bc.m()
+                    bc.s("expected a type, found module `")?
+                    bc.sym(name)?
+                    bc.s("`")?
+                    let msg = bc.end(mk)
+                    let label = txt(bc, "a module")?
+                    let mk3 = bc.m()
+                    bc.s("name a type of the module: `")?
+                    bc.sym(name)?
+                    bc.s(".Name` (decisions D-086)")?
+                    let help = bc.end(mk3)
+                    return bc.c_error("N014", msg, span, label, help)
+                },
+                _ => {},
+            }
+            return use_symbol(bc, r, span, sym)
+        },
+        None => {},
+    }
+    if bc.untaken_builtin_name(name) and not is_self { return Ok({}) }
+    if is_self { return no_self(bc, span) }
+    if after_macro(bc, r) { return Ok({}) }
+    not_found(bc, "type", name, span)
+}
+
+// port-partial: sema.UntakenResolver.field_chain (8l: against TEMP(8l) stubs)
+/// `a.b.c`: the root `a`; the fields from the innermost out go to `chain`.
+pub fn field_chain(bc: &Body, e: ast.NodeId, chain: &mut List(ast.NodeId)) Abort!ast.NodeId {
+    var cur = e
+    loop {
+        match bc.node_kind(cur) {
+            Some(Kind.Field(f)) => {
+                stub8l.push_node(chain, cur)?
+                cur = bc.unparen(f.base)
+            },
+            _ => break,
+        }
+    }
+    // reverse
+    var i: usize = 0
+    var j = chain.len()
+    while i +% 1 < j {
+        j -= 1
+        let a = *(chain.get(i) ?? break)
+        let b = *(chain.get(j) ?? break)
+        match chain.get_mut(i) {
+            Some(x) => { *x = b },
+            None => {},
+        }
+        match chain.get_mut(j) {
+            Some(x) => { *x = a },
+            None => {},
+        }
+        i = i +% 1
+    }
+    Ok(cur)
+}
+
+fn field_of(bc: &Body, n: ast.NodeId) ?ast.Field {
+    match bc.node_kind(n) {
+        Some(Kind.Field(f)) => Some(f),
+        _ => None,
+    }
+}
+
+fn chain_at(bc: &Body, chain: &List(ast.NodeId), k: usize) ?ast.Field {
+    let n = *(chain.get(k) ?? return None)
+    field_of(bc, n)
+}
+
+// port-partial: sema.UntakenResolver.path (8l: against TEMP(8l) stubs)
+/// `a.b.c` in a value or type position (`is_type`): a module path and the
+/// item at its end are resolved (D-178); a member after a value or a type
+/// is not.
+pub fn path(bc: &mut Body, r: &mut UntakenResolver, e: ast.NodeId, is_type: bool) Abort!void {
+    var chain = List(ast.NodeId).init(bc.alloc())
+    let res = path_in(bc, r, e, is_type, &mut chain)
+    chain.deinit()
+    res
+}
+
+fn path_in(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    e: ast.NodeId,
+    is_type: bool,
+    chain: &mut List(ast.NodeId),
+) Abort!void {
+    let root = field_chain(bc, e, chain)?
+    let rn = match bc.node_kind(root) {
+        Some(Kind.Name(n)) => n,
+        _ => {
+            return expr(bc, r, Some(root))  // `f().x`, `[1, 2].len`: the base is a value
+        },
+    }
+    let rspan = bc.span_of(root)
+    if bc.sym_is(rn.ident, "_") {
+        return Ok({})  // `_.w`: a member of the pipeline topic (D-133)
+    }
+    if bc.sym_is(rn.ident, "error") and
+        local(bc, r, rn.ident, rn.hygiene).is_none() and
+        bc.lookup_name(rn.ident, None, rn.hygiene)?.is_none() {
+        return Ok({})  // `error.Name` of an inferred error set (D-124)
+    }
+    match local(bc, r, rn.ident, rn.hygiene) {
+        Some(entry) => return use_local(bc, r, rspan, entry),
+        None => {},
+    }
+    let is_self = bc.sym_is(rn.ident, "Self")
+    if is_self and has_self(bc, r, rn.hygiene) { return Ok({}) }
+    match bc.lookup_name(rn.ident, Some(rspan), rn.hygiene)? {
+        Some(sym) => {
+            use_symbol(bc, r, rspan, sym)?
+            match bc.sym_kind(sym) {
+                SymKind.Import => return module_path(bc, r, sym, chain, 0),
+                _ => {},
+            }
+            return Ok({})  // `Point.new`, `T.fields`: members are not resolved
+        },
+        None => {},
+    }
+    var segs = List(ast.Sym).init(bc.alloc())
+    let found = path_segs(bc, r, rn.ident, chain, &mut segs)
+    segs.deinit()
+    if found? { return Ok({}) }
+    if bc.untaken_builtin_name(rn.ident) and not is_self {
+        return Ok({})  // `u8.size`, `Field.name`
+    }
+    if is_self { return no_self(bc, rspan) }
+    if after_macro(bc, r) { return Ok({}) }
+    not_found(bc, if is_type { "type" } else { "value" }, rn.ident, rspan)
+}
+
+fn path_segs(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    root: ast.Sym,
+    chain: &List(ast.NodeId),
+    segs: &mut List(ast.Sym),
+) Abort!bool {
+    oom(segs.push(root))?
+    var k: usize = 0
+    while k < chain.len() {
+        let f = chain_at(bc, chain, k) ?? return Err(Abort.Internal)
+        oom(segs.push(f.name))?
+        match bc.import_by_path(segs.as_slice()) {
+            Some(isym) => {
+                module_path(bc, r, isym, chain, k + 1)?
+                return Ok(true)
+            },
+            None => {},
+        }
+        k += 1
+    }
+    Ok(false)
+}
+
+// port-partial: sema.UntakenResolver.module_path (8l: against TEMP(8l) stubs)
+/// The names after a module (`rest` = `chain[from..]`): submodules a `pub
+/// import` makes, then the item (N001 if the module has none, N007 if it
+/// is private).
+pub fn module_path(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    isym: SymRef,
+    chain: &List(ast.NodeId),
+    from: usize,
+) Abort!void {
+    var cur = isym
+    var k = from
+    while k < chain.len() {
+        let f = chain_at(bc, chain, k) ?? return Err(Abort.Internal)
+        let target = match bc.import_target(cur) {
+            Some(t) => t,
+            None => return Ok({}),  // an import that failed: reported at the import
+        }
+        let sym = match bc.module_lookup(target, f.name) {
+            Some(s) => s,
+            None => {
+                let mk = bc.m()
+                bc.s("cannot find `")?
+                bc.sym(f.name)?
+                bc.s("` in module `")?
+                bc.module_path_text(target)?
+                bc.s("`")?
+                let msg = bc.end(mk)
+                let label = txt(bc, "not found in this module")?
+                return bc.report_once("N001", msg, f.name_span, label)
+            },
+        }
+        bc.check_visible(sym, cur, f.name_span)?
+        use_symbol(bc, r, f.name_span, sym)?
+        match bc.sym_kind(sym) {
+            SymKind.Import => {},
+            _ => return Ok({}),  // the item; what follows is a member
+        }
+        cur = sym
+        k += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.fn_target (8l: against TEMP(8l) stubs)
+/// `UntakenResolver.callee_target` of a symbol a callee names.
+pub fn fn_target(bc: &Body, sym: ?SymRef) stub8l.Target {
+    match sym {
+        Some(s) => {
+            if bc.sym_is_fn_decl(s) { return stub8l.Target.Fn(s) }
+        },
+        None => {},
+    }
+    stub8l.Target.No
+}
+
+// port-partial: sema.local_kind (8l: against TEMP(8l) stubs)
+/// What a local entry of an untaken branch holds, for a call of one of its
+/// members: "type", "value" or "unknown".
+pub fn local_kind(bc: &Body, entry: Entry, comptime_: bool) stub8l.HowKind {
+    match entry {
+        Entry.Const(c) => {
+            if bc.const_is_type(c) {
+                match bc.const_type_value(c) {
+                    Some(t) => {
+                        if bc.contains_param(t) { return stub8l.HowKind.Unknown }
+                        return stub8l.HowKind.Type
+                    },
+                    None => return stub8l.HowKind.Unknown,
+                }
+            }
+            stub8l.HowKind.Value
+        },
+        Entry.Local(l) => {
+            if bc.local_is_type(l) { return stub8l.HowKind.Unknown }
+            stub8l.HowKind.Value
+        },
+        Entry.UntakenL(k, _) => {
+            if comptime_ or
+                k == (LocalKind.Const as u32) or
+                k == (LocalKind.Loop as u32) or
+                k == (LocalKind.Pending as u32) {
+                return stub8l.HowKind.Unknown
+            }
+            stub8l.HowKind.Value
+        },
+        _ => stub8l.HowKind.Value,
+    }
+}
+
+// port-partial: sema.UntakenResolver.callee_target (8l: against TEMP(8l) stubs)
+/// What a callee names, without reporting anything: Fn when it names one
+/// directly, Unknown for a member of a type the branch cannot know, No
+/// for anything else (never a macro).
+pub fn callee_target(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    callee0: ast.NodeId,
+) Abort!stub8l.Target {
+    let callee = bc.unparen(callee0)
+    match bc.node_kind(callee) {
+        Some(Kind.Name(n)) => {
+            if local(bc, r, n.ident, n.hygiene).is_some() { return Ok(stub8l.Target.No) }
+            let s = bc.lookup_name(n.ident, None, n.hygiene)?
+            return Ok(fn_target(bc, s))
+        },
+        Some(Kind.Field(_)) => {},
+        _ => return Ok(stub8l.Target.No),
+    }
+    var chain = List(ast.NodeId).init(bc.alloc())
+    let res = callee_target_in(bc, r, callee, &mut chain)
+    chain.deinit()
+    res
+}
+
+fn callee_target_in(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    callee: ast.NodeId,
+    chain: &mut List(ast.NodeId),
+) Abort!stub8l.Target {
+    let root = field_chain(bc, callee, chain)?
+    let rn = match bc.node_kind(root) {
+        Some(Kind.Name(n)) => n,
+        _ => return Ok(stub8l.Target.No),  // a member of a value
+    }
+    if bc.sym_is(rn.ident, "_") { return Ok(stub8l.Target.No) }
+    match local(bc, r, rn.ident, rn.hygiene) {
+        Some(entry) => {
+            let how = local_kind(bc, entry, bc.in_comptime())
+            match how {
+                stub8l.HowKind.Type => {
+                    match entry {
+                        Entry.Const(c) => {
+                            match bc.const_type_value(c) {
+                                Some(t) => return member_target(bc, Some(t), chain, 0),
+                                None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                stub8l.HowKind.Value => return Ok(stub8l.Target.No),  // a method of a value
+                _ => {},
+            }
+            return Ok(stub8l.Target.Unknown)
+        },
+        None => {},
+    }
+    if bc.sym_is(rn.ident, "Self") and has_self(bc, r, rn.hygiene) {
+        if r.types > 0 {
+            return Ok(stub8l.Target.Unknown)  // a type the branch writes
+        }
+        let so = bc.self_owner(rn.hygiene)
+        return member_target(bc, so, chain, 0)
+    }
+    var cur = bc.lookup_name(rn.ident, None, rn.hygiene)?
+    var k: usize = 0
+    if cur.is_none() {
+        var segs = List(ast.Sym).init(bc.alloc())
+        let res = callee_segs(bc, rn.ident, chain, &mut segs, &mut k)
+        segs.deinit()
+        cur = res?
+        if cur.is_none() { return Ok(stub8l.Target.No) }
+    }
+    loop {
+        if k >= chain.len() { break }
+        let c = cur ?? break
+        match bc.sym_kind(c) {
+            SymKind.Import => {},
+            _ => break,
+        }
+        let t = match bc.import_target(c) {
+            Some(t) => t,
+            None => return Ok(stub8l.Target.No),
+        }
+        let f = chain_at(bc, chain, k) ?? return Err(Abort.Internal)
+        cur = bc.module_lookup(t, f.name)
+        k += 1
+    }
+    if k == chain.len() { return Ok(fn_target(bc, cur)) }
+    match cur {
+        Some(c) => {
+            match bc.sym_kind(c) {
+                SymKind.Const => {
+                    let ty = match bc.const_sym_nominal(c) {
+                        Some(t) => t,
+                        None => return Ok(stub8l.Target.Unknown),  // a type alias, a constructed type
+                    }
+                    return member_target(bc, Some(ty), chain, k)
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    Ok(stub8l.Target.No)
+}
+
+fn callee_segs(
+    bc: &mut Body,
+    root: ast.Sym,
+    chain: &List(ast.NodeId),
+    segs: &mut List(ast.Sym),
+    k: &mut usize,
+) Abort!?SymRef {
+    oom(segs.push(root))?
+    var cur: ?SymRef = None
+    while *k < chain.len() and cur.is_none() {
+        let f = chain_at(bc, chain, *k) ?? return Err(Abort.Internal)
+        oom(segs.push(f.name))?
+        cur = bc.import_by_path(segs.as_slice())
+        *k = *k + 1
+    }
+    Ok(cur)
+}
+
+// port-partial: sema.UntakenResolver.member_target (8l: against TEMP(8l) stubs)
+/// `Type.m`: the associated function `m` of `ty` (Unknown where the walk
+/// cannot know it without types).  `rest` = `chain[from..]`.
+pub fn member_target(
+    bc: &Body,
+    ty: ?TypeId,
+    chain: &List(ast.NodeId),
+    from: usize,
+) Abort!stub8l.Target {
+    let t = ty ?? return Ok(stub8l.Target.Unknown)
+    if chain.len() != from +% 1 {
+        return Ok(stub8l.Target.Unknown)  // `Outer.Inner.m`: a member of a member
+    }
+    if bc.is_struct(t) or bc.is_enum(t) {
+        if bc.contains_param(t) or bc.is_constructed(t) { return Ok(stub8l.Target.Unknown) }
+        let f = chain_at(bc, chain, from) ?? return Err(Abort.Internal)
+        return match bc.assoc_sym(t, f.name) {
+            Some(a) => Ok(fn_target(bc, Some(a))),
+            None => Ok(stub8l.Target.Unknown),  // a default method, a member made later
+        }
+    }
+    Ok(stub8l.Target.Unknown)
+}
+
+// port-partial: sema.UntakenResolver.macro_struct_lit (8l: against TEMP(8l) stubs)
+/// `m { ... }` / `f(x) { ... }` lexed as a raw group that names a macro:
+/// its group stays tokens (D-181).
+pub fn macro_struct_lit(bc: &mut Body, r: &mut UntakenResolver, sl: ast.StructLit) Abort!bool {
+    if sl.raw.is_none() { return Ok(false) }
+    let ty = bc.unparen(sl.ty)
+    var index: u32 = 0
+    var callee = ty
+    match bc.node_kind(ty) {
+        Some(Kind.Call(c)) => {
+            callee = c.callee
+            index = c.args.len
+        },
+        _ => {},
+    }
+    match callee_target(bc, r, callee)? {
+        stub8l.Target.Unknown => Ok(true),
+        stub8l.Target.No => Ok(false),
+        stub8l.Target.Fn(sym) => Ok(bc.fn_param_is_raw_comptime(sym, index)),
+    }
+}
+
+// port-partial: sema.UntakenResolver.may_declare (8l: against TEMP(8l) stubs)
+/// An expression statement that may be a macro call (spec 6.4), not
+/// expanded here: the code it splices may declare names (D-208).
+pub fn may_declare(bc: &mut Body, r: &mut UntakenResolver, e0: ast.NodeId) Abort!bool {
+    if bc.in_comptime() {
+        return Ok(false)  // a macro call is an ordinary value there (`macro_call`)
+    }
+    let e = bc.unparen(e0)
+    var callee: ?ast.NodeId = None
+    match bc.node_kind(e) {
+        Some(Kind.Call(c)) => { callee = Some(c.callee) },
+        Some(Kind.StructLit(sl)) => {
+            if sl.raw.is_some() {
+                let ty = bc.unparen(sl.ty)
+                callee = Some(ty)
+                match bc.node_kind(ty) {
+                    Some(Kind.Call(c)) => { callee = Some(c.callee) },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let c = callee ?? return Ok(false)
+    match callee_target(bc, r, c)? {
+        stub8l.Target.Unknown => Ok(true),
+        stub8l.Target.No => Ok(false),
+        stub8l.Target.Fn(sym) => {
+            if bc.fn_is_intrinsic(sym) { return Ok(bc.intrinsic_returns_code(sym)) }
+            Ok(bc.fn_returns_code(sym))
+        },
+    }
+}
+
+fn exprs(bc: &mut Body, r: &mut UntakenResolver, rg: ast.Range) Abort!void {
+    var i: u32 = 0
+    while i < rg.len {
+        let x = bc.range_at(rg, i)
+        expr(bc, r, Some(x))?
+        i += 1
+    }
+    Ok({})
+}
+
+fn type_exprs(bc: &mut Body, r: &mut UntakenResolver, rg: ast.Range) Abort!void {
+    var i: u32 = 0
+    while i < rg.len {
+        let x = bc.range_at(rg, i)
+        type_expr(bc, r, Some(x))?
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.expr (8l: against TEMP(8l) stubs)
+@recursive(max_depth = 512)
+pub fn expr(bc: &mut Body, r: &mut UntakenResolver, e0: ?ast.NodeId) Abort!void {
+    let e = e0 ?? return Ok({})
+    let k = bc.node_kind(e) ?? return Ok({})
+    match k {
+        Kind.Name(n) => value_name(bc, r, e, n)?,
+        Kind.Field(_) => path(bc, r, e, false)?,
+        Kind.DotName(_) => {},
+        Kind.Index(x) => {
+            expr(bc, r, Some(x.base))?
+            expr(bc, r, Some(x.index))?
+        },
+        Kind.SliceExpr(x) => {
+            expr(bc, r, Some(x.base))?
+            expr(bc, r, x.lo)?
+            expr(bc, r, x.hi)?
+        },
+        Kind.RawGroup(_) => {
+            return Ok({})  // a raw `{ ... }` argument stays tokens
+        },
+        Kind.Call(c) => {
+            expr(bc, r, Some(c.callee))?
+            exprs(bc, r, c.args)?
+        },
+        Kind.BuiltinCall(_) => bc.untaken_builtin(r, e)?,  // TEMP(8l): 8r's `builtin`
+        Kind.Unary(u) => expr(bc, r, Some(u.operand))?,
+        Kind.Try(t) => expr(bc, r, Some(t.operand))?,
+        Kind.Binary(b) => {
+            expr(bc, r, Some(b.lhs))?
+            expr(bc, r, Some(b.rhs))?
+        },
+        Kind.Cast(c) => {
+            expr(bc, r, Some(c.expr))?
+            type_expr(bc, r, Some(c.ty))?
+        },
+        Kind.StructLit(sl) => {
+            if macro_struct_lit(bc, r, sl)? {
+                let ty = bc.unparen(sl.ty)
+                expr(bc, r, Some(ty))?  // the macro's name (and its parenthesized arguments)
+                return Ok({})
+            }
+            type_expr(bc, r, Some(sl.ty))?
+            var i: u32 = 0
+            while i < sl.fields.len {
+                let fi = bc.range_at(sl.fields, i)
+                match bc.node_kind(fi) {
+                    Some(Kind.FieldInit(f)) => expr(bc, r, Some(f.value))?,  // the field names depend on the type
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        Kind.ArrayLit(a) => exprs(bc, r, a.elems)?,
+        Kind.Tuple(t) => exprs(bc, r, t.elems)?,
+        Kind.Paren(p) => expr(bc, r, Some(p.inner))?,
+        Kind.Block(_) => bc.untaken_block(r, e)?,  // TEMP(8l): 8r's `block`
+        Kind.If(i) => {
+            expr(bc, r, Some(i.cond))?
+            if i.is_comptime {
+                in_branch(bc, r, i.then)?
+                match i.else_ {
+                    Some(x) => in_branch(bc, r, x)?,
+                    None => {},
+                }
+            } else {
+                bc.untaken_block(r, i.then)?
+                expr(bc, r, i.else_)?
+            }
+        },
+        Kind.Match(m) => {
+            expr(bc, r, Some(m.scrutinee))?
+            var i: u32 = 0
+            while i < m.arms.len {
+                let arm = bc.range_at(m.arms, i)
+                match bc.node_kind(arm) {
+                    Some(Kind.MatchArm(a)) => {
+                        push(r)?
+                        bc.untaken_pattern(r, a.pattern, LocalKind.Binding)?  // TEMP(8l): 8r's `pattern`
+                        expr(bc, r, Some(a.body))?
+                        pop(r)?
+                    },
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        Kind.While(w) => {
+            expr(bc, r, Some(w.cond))?
+            bc.untaken_block(r, w.body)?
+        },
+        Kind.For(f) => {
+            expr(bc, r, Some(f.iter))?
+            push(r)?
+            bc.untaken_pattern(r, f.pattern, LocalKind.Binding)?
+            if f.is_comptime {
+                in_branch(bc, r, f.body)?
+            } else {
+                bc.untaken_block(r, f.body)?
+            }
+            pop(r)?
+        },
+        Kind.Loop(l) => bc.untaken_block(r, l.body)?,
+        Kind.Break(b) => expr(bc, r, b.value)?,
+        Kind.Return(x) => expr(bc, r, x.value)?,
+        Kind.Closure(_) => bc.untaken_closure(r, e)?,  // TEMP(8l): 8r's `closure`
+        Kind.Quote(_) => bc.untaken_quote(r, e)?,  // TEMP(8l): 8r's `quote_parts`
+        Kind.DynConvert(d) => {
+            type_expr(bc, r, Some(d.iface))?
+            expr(bc, r, Some(d.arg))?
+        },
+        Kind.ErrorUnionType(eu) => {
+            match eu.error {
+                None => {
+                    // C-style `!x` in a value position: N006, as in a taken
+                    // branch (`check_expr`); `x` is not resolved there either.
+                    let ok_span = bc.span_of(eu.ok)
+                    let inner = bc.source_text_of(ok_span)?
+                    let short = not bc.text_has_newline(inner) and bc.text_chars(inner) <= 40
+                    let mk = bc.m()
+                    bc.s("expected a value, found the error-union type `!")?
+                    if short { bc.push_text(inner)? } else { bc.s("x")? }
+                    bc.s("`")?
+                    let msg = bc.end(mk)
+                    let label = txt(bc, "`!T` is a type, not negation")?
+                    let mk3 = bc.m()
+                    bc.s("Charmi has no `!` operator: to negate a `bool`, write `not ")?
+                    if short { bc.push_text(inner)? } else { bc.s("x")? }
+                    bc.s("` ")?
+                    bc.s("(the boolean operators are `and`, `or`, `not`)")?
+                    let help = bc.end(mk3)
+                    bc.c_error("N006", msg, bc.span_of(e), label, help)?
+                },
+                Some(_) => type_expr(bc, r, Some(e))?,
+            }
+        },
+        _ => {
+            if bc.is_type_expr_node(e) { type_expr(bc, r, Some(e))? }
+            // Literals, `continue`, `null`: no names.
+        },
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.in_branch (8l: against TEMP(8l) stubs)
+/// A branch of a `comptime if` (or a `comptime for` body) inside the branch
+/// being walked: the innermost branch of the uses in it.
+@recursive(max_depth = 512)
+pub fn in_branch(bc: &mut Body, r: &mut UntakenResolver, node: ast.NodeId) Abort!void {
+    let saved = r.branch
+    r.branch = bc.span_of(node)
+    let res = expr(bc, r, Some(node))
+    r.branch = saved
+    res
+}
+
+// port-partial: sema.UntakenResolver.type_expr (8l: against TEMP(8l) stubs)
+@recursive(max_depth = 512)
+pub fn type_expr(bc: &mut Body, r: &mut UntakenResolver, e0: ?ast.NodeId) Abort!void {
+    let e = e0 ?? return Ok({})
+    let k = bc.node_kind(e) ?? return Ok({})
+    match k {
+        Kind.Name(n) => type_name(bc, r, e, n)?,
+        Kind.Field(_) => path(bc, r, e, true)?,
+        Kind.Paren(p) => type_expr(bc, r, Some(p.inner))?,
+        Kind.Unary(u) => type_expr(bc, r, Some(u.operand))?,  // `&T`, `*T`
+        Kind.PtrType(p) => type_expr(bc, r, Some(p.pointee))?,
+        Kind.ArrayType(a) => {
+            expr(bc, r, Some(a.length))?
+            type_expr(bc, r, Some(a.elem))?
+        },
+        Kind.SliceType(s) => type_expr(bc, r, Some(s.elem))?,
+        Kind.OptionalType(o) => type_expr(bc, r, Some(o.inner))?,
+        Kind.ErrorUnionType(eu) => {
+            type_expr(bc, r, eu.error)?
+            type_expr(bc, r, Some(eu.ok))?
+        },
+        Kind.FnTypeExpr(f) => {
+            type_exprs(bc, r, f.params)?
+            type_expr(bc, r, f.ret)?
+        },
+        Kind.Tuple(t) => type_exprs(bc, r, t.elems)?,
+        Kind.DynType(d) => type_expr(bc, r, Some(d.iface))?,
+        Kind.StructType(_) => type_body(bc, r, e)?,
+        Kind.EnumType(_) => type_body(bc, r, e)?,
+        Kind.UnionType(_) => type_body(bc, r, e)?,
+        Kind.InterfaceType(_) => type_body(bc, r, e)?,
+        _ => expr(bc, r, Some(e))?,  // a type constructor's call, `@This()`, a `comptime if`, `TS[0]`
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.type_body (8l: against TEMP(8l) stubs)
+/// A `struct` / `enum` / `union` / `interface` expression in the branch:
+/// its field and payload types, functions and constants, with `Self`
+/// naming it.  The arguments of its `@satisfies` resolve outside (D-294).
+@recursive(max_depth = 512)
+pub fn type_body(bc: &mut Body, r: &mut UntakenResolver, e: ast.NodeId) Abort!void {
+    let k = bc.node_kind(e) ?? return Ok({})
+    // `@satisfies(..)` arguments of a struct / enum.
+    var sat = List(ast.NodeId).init(bc.alloc())
+    let got = bc.satisfies_args(e, &mut sat)
+    let res = match got {
+        Ok(_) => type_list(bc, r, &sat),
+        Err(x) => Err(x),
+    }
+    sat.deinit()
+    res?
+    r.types = r.types +% 1
+    push(r)?
+    match k {
+        Kind.StructType(st) => field_types(bc, r, st.fields)?,
+        Kind.UnionType(ut) => field_types(bc, r, ut.fields)?,
+        Kind.EnumType(et) => {
+            type_expr(bc, r, et.tag_ty)?
+            var i: u32 = 0
+            while i < et.variants.len {
+                let v = bc.range_at(et.variants, i)
+                match bc.node_kind(v) {
+                    Some(Kind.VariantDecl(vd)) => type_expr(bc, r, vd.payload)?,
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        Kind.InterfaceType(it) => type_exprs(bc, r, it.embeds)?,
+        _ => {},
+    }
+    let decls = bc.type_decls(e)
+    var i: u32 = 0
+    while i < decls.len {
+        let d = bc.range_at(decls, i)
+        match bc.node_kind(d) {
+            Some(Kind.FnDecl(_)) => bc.untaken_fn_decl(r, d)?,  // TEMP(8l): 8r's `fn_decl`
+            Some(Kind.ConstDecl(cd)) => {
+                type_expr(bc, r, cd.ty)?
+                expr(bc, r, cd.value)?
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    pop(r)?
+    r.types = r.types -% 1
+    Ok({})
+}
+
+fn type_list(bc: &mut Body, r: &mut UntakenResolver, xs: &List(ast.NodeId)) Abort!void {
+    var i: usize = 0
+    while i < xs.len() {
+        let x = *(xs.get(i) ?? break)
+        type_expr(bc, r, Some(x))?
+        i += 1
+    }
+    Ok({})
+}
+
+fn field_types(bc: &mut Body, r: &mut UntakenResolver, fields: ast.Range) Abort!void {
+    var i: u32 = 0
+    while i < fields.len {
+        let f = bc.range_at(fields, i)
+        match bc.node_kind(f) {
+            Some(Kind.FieldDecl(fd)) => type_expr(bc, r, Some(fd.ty))?,
+            _ => {},
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.untaken_builtin_name (8l: against TEMP(8l) stubs)
+/// A name sema gives a meaning without a declaration (a primitive type, a
+/// built-in variant, a reflection or macro type, `Range`, `Vector`,
+/// `assert_free`, `Env`).
+pub fn untaken_builtin_name(bc: &Body, name: ast.Sym) bool { bc.untaken_builtin_name(name) }
+
+// port-partial: sema.const_fns (8l: CT values are 8o's; stubbed)
+/// The functions a frozen comptime value holds, in order, each once.
+pub fn const_fns(bc: &mut Body, v: u32, out: &mut List(u32), seen: &mut List(u32)) Abort!void {
+    bc.const_fns_walk(v, out, seen)
+}
+
+// port-partial: sema.diag_place (8l: against TEMP(8l) stubs)
+/// Where a diagnostic is, for deduplicating the errors of untaken branches
+/// (D-208): its span and, in code a macro made, the token's origin.
+pub fn diag_place(bc: &Body, d: u32) stub8l.Place { bc.diag_place(d) }
+
+// port-partial: sema.is_type_body (8l: against TEMP(8l) stubs)
+/// A `struct` / `enum` / `union` / `interface` expression.
+pub fn is_type_body(bc: &Body, e0: ?ast.NodeId) bool {
+    let e = e0 ?? return false
+    match bc.node_kind(bc.unparen(e)) {
+        Some(Kind.StructType(_)) => true,
+        Some(Kind.EnumType(_)) => true,
+        Some(Kind.UnionType(_)) => true,
+        Some(Kind.InterfaceType(_)) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.scalar_const_kind (8l: against TEMP(8l) stubs)
+/// A constant of this kind is a value, not a type: N005 in a type position.
+pub fn scalar_const_kind(kind: stub8l.ConstKind) bool {
+    match kind {
+        stub8l.ConstKind.Int => true,
+        stub8l.ConstKind.Float => true,
+        stub8l.ConstKind.Bool => true,
+        stub8l.ConstKind.Value => true,
+        stub8l.ConstKind.Opaque => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checker side
+
+// port-partial: sema.Checker.leave (8l: against TEMP(8l) stubs)
+pub fn leave(bc: &mut Body, prev: u32) void { bc.c_leave(prev) }
+
+// port-partial: sema.Checker.resolve_untaken (8l: against TEMP(8l) stubs)
+/// Name-resolve `node` in the scopes of the body `bc` is checking; errors
+/// go to a scratch sink (`limit_suspended`) and are kept once per (code,
+/// place), reported when sema ends (`emit_untaken_errors`).
+pub fn checker_resolve_untaken(
+    bc: &mut Body,
+    node: ast.NodeId,
+    pattern: ?ast.NodeId,
+    as_type: bool,
+) Abort!void {
+    let saved = bc.begin_scratch_sink()?
+    var r = resolver(bc.alloc(), bc.span_of(node))
+    let res = resolve_in(bc, &mut r, node, pattern, as_type)
+    r.deinit()
+    bc.end_scratch_sink(saved)?
+    res?
+    let n = bc.scratch_count()
+    var i: u32 = 0
+    while i < n {
+        let d = bc.scratch_at(i)
+        if bc.diag_is_error(d) {
+            let key = bc.diag_code_place(d)
+            if not bc.untaken_keys_contains(key) {
+                bc.untaken_keys_add(key)?
+                bc.untaken_errors_push(d)?
+            }
+        }
+        i += 1
+    }
+    bc.drop_scratch()
+    Ok({})
+}
+
+fn resolve_in(
+    bc: &mut Body,
+    r: &mut UntakenResolver,
+    node: ast.NodeId,
+    pattern: ?ast.NodeId,
+    as_type: bool,
+) Abort!void {
+    push(r)?
+    match pattern {
+        Some(p) => bc.untaken_pattern(r, p, LocalKind.Loop)?,
+        None => {},
+    }
+    if as_type {
+        bc.untaken_type_branch(r, node)?  // TEMP(8l): 8r's `type_branch`
+    } else {
+        match bc.node_kind(node) {
+            Some(Kind.Block(_)) => bc.untaken_block(r, node)?,
+            _ => { if bc.is_expr_node(node) { expr(bc, r, Some(node))? } },
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.untaken_use (8l: against TEMP(8l) stubs)
+/// A name an untaken branch resolved (`HProgram.untaken_uses`); `branch`:
+/// the innermost branch holding it.
+pub fn untaken_use(
+    bc: &mut Body,
+    span: Span,
+    target: Entry,
+    def_span: ?Span,
+    branch: Span,
+) Abort!void {
+    bc.untaken_use(span, target, def_span, branch)
+}
+
+// port-partial: sema.Checker.pub_const_fns (8l: against TEMP(8l) stubs)
+/// `HProgram.pub_const_fns` (D-207): the functions whose addresses the
+/// values of `pub` constants hold.
+pub fn pub_const_fns(bc: &mut Body, out: &mut List(u32)) Abort!void {
+    var seen = List(u32).init(bc.alloc())
+    let res = pub_const_fns_in(bc, out, &mut seen)
+    seen.deinit()
+    res
+}
+
+fn pub_const_fns_in(bc: &mut Body, out: &mut List(u32), seen: &mut List(u32)) Abort!void {
+    var vals = List(u32).init(bc.alloc())
+    let got = bc.pub_const_values(&mut vals)
+    let res = match got {
+        Ok(_) => walk_values(bc, &vals, out, seen),
+        Err(x) => Err(x),
+    }
+    vals.deinit()
+    res
+}
+
+fn walk_values(
+    bc: &mut Body,
+    vals: &List(u32),
+    out: &mut List(u32),
+    seen: &mut List(u32),
+) Abort!void {
+    var i: usize = 0
+    while i < vals.len() {
+        let v = *(vals.get(i) ?? break)
+        const_fns(bc, v, out, seen)?
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.checked_branch (8l: against TEMP(8l) stubs)
+/// A `comptime if` branch or `comptime for` body a checking pass checks.
+pub fn checked_branch(bc: &mut Body, node: ast.NodeId) Abort!void {
+    bc.checked_branches_add(bc.span_of(node))
+}
+
+// port-partial: sema.Checker.untaken_checked (8l: against TEMP(8l) stubs)
+/// `HProgram.untaken_checked`: the uses whose branch a pass checked.
+pub fn untaken_checked(bc: &mut Body, out: &mut List(Span)) Abort!void {
+    let n = bc.untaken_uses_len()
+    var i: u32 = 0
+    while i < n {
+        let span = bc.untaken_use_span(i)
+        match bc.untaken_use_branch(span) {
+            Some(b) => {
+                if bc.checked_branches_contains(b) { oom(out.push(span))? }
+            },
+            None => {},
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.emit_untaken_errors (8l: against TEMP(8l) stubs)
+/// Report the errors of untaken branches, each once, unless a checked
+/// branch already reported an error at the same place (D-208).
+pub fn emit_untaken_errors(bc: &mut Body) Abort!void {
+    var checked = List(stub8l.Place).init(bc.alloc())
+    let res = emit_in(bc, &mut checked)
+    checked.deinit()
+    res
+}
+
+fn emit_in(bc: &mut Body, checked: &mut List(stub8l.Place)) Abort!void {
+    let n = bc.diag_items_len()
+    var i: u32 = 0
+    while i < n {
+        let d = bc.diag_item(i)
+        if bc.diag_is_error(d) and bc.diag_has_span(d) { oom(checked.push(bc.diag_place(d)))? }
+        i += 1
+    }
+    let m = bc.untaken_errors_len()
+    var j: u32 = 0
+    while j < m {
+        let d = bc.untaken_error_at(j)
+        var skip = false
+        if bc.diag_has_span(d) {
+            let p = bc.diag_place(d)
+            var k: usize = 0
+            while k < checked.len() {
+                let q = checked.get(k) ?? break
+                if stub8l.place_eq(q, &p) {
+                    skip = true
+                    break
+                }
+                k += 1
+            }
+        }
+        if not skip { bc.reemit(d)? }
+        j += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.has_brace_arg (8l: against TEMP(8l) stubs)
+pub fn has_brace_arg(bc: &Body, c: ast.Call) bool {
+    if c.trailing_group { return true }
+    var i: u32 = 0
+    while i < c.args.len {
+        match bc.node_kind(bc.range_at(c.args, i)) {
+            Some(Kind.RawGroup(_)) => return true,
+            _ => {},
+        }
+        i += 1
+    }
+    false
+}
+
+// port-partial: sema.Checker.expansion (8l: against TEMP(8l) stubs)
+/// The expansion (or gensym context) whose id is `hyg`.
+pub fn expansion(bc: &Body, hyg: u32) ?u32 {
+    if hyg == 0 or hyg > bc.expansions_len() { return None }
+    Some(hyg - 1)
+}
+
+// port-partial: sema.Checker.new_expansion (8l: against TEMP(8l) stubs)
+pub fn new_expansion(bc: &mut Body, x: stub8l.ExpansionInfo) Abort!u32 {
+    let id = bc.expansions_len() +% 1
+    bc.expansions_push(id, x)?
+    Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// BodyChecker side
+
+// port-partial: sema.BodyChecker.check_comptime_if (8l: against TEMP(8l) stubs)
+/// `comptime if c { .. } else { .. }`: only the branch taken is checked,
+/// and it is the result; an untaken branch is only name-resolved (D-155,
+/// D-159, D-208).
+pub fn check_comptime_if(
+    bc: &mut Body,
+    e: ast.NodeId,
+    i: ast.If,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let e_span = bc.span_of(e)
+    let cond = comptime_cond(bc, i.cond)?
+    match cond {
+        stub8l.CondValue.Error => return bc.err_expr(e_span),
+        stub8l.CondValue.Unknown => {
+            // A condition the pre-check cannot know checks both branches;
+            // in the branch where `P.satisfies(J)` holds, `P` has `J`'s
+            // members too (phase 4g, decisions D-199).
+            let nar = bc.narrowings(i.cond)?
+            return check_unknown_if(bc, e, i, expected, alt_opt, nar)
+        },
+        _ => {},
+    }
+    var branch: ?ast.NodeId = Some(i.then)
+    var untaken: ?ast.NodeId = i.else_
+    match cond {
+        stub8l.CondValue.False => {
+            branch = i.else_
+            untaken = Some(i.then)
+        },
+        _ => {},
+    }
+    match untaken {
+        Some(u) => {
+            // Not type-checked, but name-resolved (phase 4i, D-208); in a
+            // type position (D-161) its value is a type.
+            let as_type = match expected {
+                Some(x) => bc.is_type_type(x),
+                None => false,
+            }
+            resolve_untaken(bc, u, None, as_type)?
+        },
+        None => {},
+    }
+    let b = match branch {
+        Some(b) => b,
+        None => {
+            let end = bc.block_end_span(i.then)
+            return bc.mk_block(bc.void_t(), e_span, None, None, end)
+        },
+    }
+    checked_branch(bc, b)?
+    match bc.node_kind(b) {
+        Some(Kind.If(bi)) => {
+            return control.check_if(bc, b, bi, expected, alt_opt, None)  // `else if` of a comptime chain (D-040)
+        },
+        _ => {},
+    }
+    bc.check_block(b, expected, alt_opt, None)
+}
+
+// port-partial: sema.BodyChecker.resolve_untaken (8l: against TEMP(8l) stubs)
+pub fn resolve_untaken(
+    bc: &mut Body,
+    node: ast.NodeId,
+    pattern: ?ast.NodeId,
+    as_type: bool,
+) Abort!void {
+    checker_resolve_untaken(bc, node, pattern, as_type)
+}
+
+// port-partial: sema.BodyChecker.comptime_cond (8l: 8h's finish_comptime literal path only, via stubs)
+/// The value of a `comptime if` condition: true, false, unknown (the
+/// pre-check cannot know it) or error.
+pub fn comptime_cond(bc: &mut Body, cond: ast.NodeId) Abort!stub8l.CondValue {
+    let saved = bc.enter_ct_region()?
+    bc.select_region(saved, "`comptime if` condition")?
+    let first = bc.diag_items_len()
+    let errors_before = bc.error_count()
+    let h = bc.expr_to(cond, bc.bool_t())?
+    bc.leave_ct_region(saved)?
+    if bc.precheck and bc.error_count() == errors_before and bc.has_opaque(h) {
+        return Ok(stub8l.CondValue.Unknown)
+    }
+    if bc.precheck and bc.error_count() == errors_before and bc.calls_precheck_instance(h) {
+        // `comptime if mem.disposable(T)`: a call of a generic with the
+        // pre-check's opaque `T` cannot run (D-159, D-279).
+        return Ok(stub8l.CondValue.Unknown)
+    }
+    let res = bc.finish_comptime(
+        h,
+        first,
+        errors_before,
+        bc.span_of(cond),
+        "evaluating this `comptime if` condition",
+    )?
+    if not res.ok { return Ok(stub8l.CondValue.Error) }
+    if res.is_true { return Ok(stub8l.CondValue.True) }
+    Ok(stub8l.CondValue.False)
+}
+
+// port-partial: sema.BodyChecker.check_unknown_if (8l: against TEMP(8l) stubs)
+/// The generic pre-check of a `comptime if` whose condition it cannot
+/// know: both branches are checked, an `HIf` on an opaque condition
+/// (D-159); `narrow`: the run of narrowings for the then-branch (D-199).
+pub fn check_unknown_if(
+    bc: &mut Body,
+    e: ast.NodeId,
+    i: ast.If,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    narrow: ?stub8l.Narrow,
+) Abort!HId {
+    if bc.prechecking > 0 {
+        // The names of both branches are real errors, not pre-check ones to
+        // drop (phase 4i, D-208).
+        resolve_untaken(bc, i.then, None, false)?
+        match i.else_ {
+            Some(x) => resolve_untaken(bc, x, None, false)?,
+            None => {},
+        }
+    }
+    checked_branch(bc, i.then)?  // both are checked, for linearity
+    match i.else_ {
+        Some(x) => checked_branch(bc, x)?,
+        None => {},
+    }
+    bc.ct_unknown = bc.ct_unknown +% 1
+    let n_before = bc.narrowed_len()
+    match narrow {
+        Some(nw) => bc.narrowed_extend(nw)?,
+        None => {},
+    }
+    var then: HId = 0
+    match i.else_ {
+        None => {
+            let vt = bc.void_t()
+            then = bc.check_block(i.then, Some(vt), None, None)?
+        },
+        Some(_) => { then = bc.check_block(i.then, expected, alt_opt, None)? },
+    }
+    bc.narrowed_truncate(n_before)
+    var els: ?HId = None
+    match i.else_ {
+        Some(x) => { els = Some(control.check_else(bc, x, expected, alt_opt, None)?) },
+        None => {},
+    }
+    bc.ct_unknown = bc.ct_unknown -% 1
+    var ty = bc.void_t()
+    match els {
+        Some(el0) => {
+            var el = el0
+            let tt = bc.ty(then)
+            let et = bc.ty(el)
+            let any_opt = match alt_opt {
+                Some(ao) => tt == ao or et == ao,
+                None => false,
+            }
+            if bc.is_never(tt) and bc.is_never(et) {
+                ty = bc.never_t()
+            } else if any_opt {
+                let ao = alt_opt ?? return Err(Abort.Internal)
+                then = trycoalesce.alt_some_block(bc, then, ao)?  // a `?T` tail of a `??` alternative (D-111)
+                el = trycoalesce.alt_some(bc, el, ao)?
+                ty = ao
+            } else if expected.is_some() {
+                ty = expected ?? ty
+            } else if bc.is_never(tt) {
+                ty = et
+            } else if bc.is_never(et) or tt == et {
+                ty = tt
+            } else {
+                ty = bc.any_free_t()
+            }
+            if not (bc.kind(el) as u32 == HKind.Block as u32) and
+                not (bc.kind(el) as u32 == HKind.If as u32) {
+                let esp = bc.hspan(el)
+                el = bc.mk_block(bc.ty(el), esp, None, Some(el), esp)?
+            }
+            els = Some(el)
+        },
+        None => {},
+    }
+    let csp = bc.span_of(i.cond)
+    let c = bc.mk_opaque(bc.bool_t(), csp, None)?
+    let e_span = bc.span_of(e)
+    bc.mk_if(ty, e_span, c, then, els, stub8l.kw_span(e_span, 8))
+}
+
+// port-partial: sema.BodyChecker.check_comptime_for (8q: the unrolling is 8q's checklist item 4)
+pub fn check_comptime_for(bc: &mut Body, e: ast.NodeId) Abort!HId {
+    bc.not_ported("sema.BodyChecker.check_comptime_for")?
+    bc.err_expr(bc.span_of(e))
+}
+
+// port-partial: sema.BodyChecker.check_comptime_block (8l: against TEMP(8l) stubs)
+/// `comptime { ... }` in run-time code (spec 6.1, D-040, D-137, D-144):
+/// checked as a comptime region, evaluated once and replaced by its value.
+pub fn check_comptime_block(
+    bc: &mut Body,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let saved = bc.enter_ct_region()?
+    let first = bc.diag_items_len()
+    let errors_before = bc.error_count()
+    let h = bc.check_block(b, expected, alt_opt, None)?
+    bc.leave_ct_region(saved)?
+    let b_span = bc.span_of(b)
+    let end = bc.block_end_span(b)
+    let res = bc.finish_comptime(
+        h,
+        first,
+        errors_before,
+        b_span,
+        "evaluating this `comptime` block",
+    )?
+    if not res.ok { return bc.mk_block(bc.err_type(), b_span, None, None, end) }
+    let value_hir = runtime_value_hir(bc, res, b_span, "the value of this `comptime` block")?
+    let vt = bc.ty(value_hir)
+    if bc.bare_comptime_scalar(vt) { return Ok(value_hir) }
+    bc.mk_block(vt, b_span, None, Some(value_hir), end)
+}
+
+// port-partial: sema.BodyChecker.runtime_value_hir (8l: against TEMP(8l) stubs)
+/// The frozen value of a top-level evaluation made in run-time code as
+/// run-time HIR; C008 for a comptime-only type other than a bare
+/// `comptime_int` / `comptime_float` (D-144).
+pub fn runtime_value_hir(bc: &mut Body, res: stub8l.CtResult, span: Span, what_: []u8) Abort!HId {
+    if not bc.bare_comptime_scalar(res.ty) and bc.contains_comptime_only(res.ty) {
+        let mk = bc.m()
+        bc.s(what_)?
+        bc.s(" has the comptime-only type `")?
+        bc.t(res.ty)?
+        bc.s("`, so it cannot be used at run time")?
+        let msg = bc.end(mk)
+        let label = txt(bc, "a value that exists only at compile time")?
+        let mk3 = bc.m()
+        bc.s("use it in comptime code (a `const` initializer, a `comptime` block) and pass a ")?
+        bc.s("run-time value out of it, such as one of its integers (decisions D-137, D-144)")?
+        let help = bc.end(mk3)
+        bc.error("C008", msg, span, label, help)?
+        return bc.err_expr(span)
+    }
+    bc.value_hir(res, span)
+}
