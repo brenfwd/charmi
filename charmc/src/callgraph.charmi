@@ -1,0 +1,1561 @@
+// callgraph: the call graph, run-time reachability and recursion (P006)
+// (spec 5.5, 7.1, 8.1 step 6; phase 8u, a port of charmi0/callgraph.py
+// lines 1-697 without `fmt_bytes`; decisions D-127..D-131, D-203, D-207).
+// The stack bounds (P007, callgraph.py 698-1298) are 8w's and read
+// `CallGraph` (`res.callgraph`) and the constants below.
+//
+// charmi0's `Function`- and `VTable`-keyed dicts are id-indexed vectors
+// (CONVENTIONS.md); the C functions charmi0 makes as `ExternFn` objects
+// (`C_POINTER`, `ERRNO_FN`, ...) are `Callee.Special` (D-965).
+
+import cir
+import cir.Cir
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids.TypeId
+import ranges.al
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import types
+import types.Ty
+import types.Types
+
+// -- callgraph_consts (shared with 8w's stack bounds) --------------------------
+
+// from: callgraph.DEFAULT_EXTERN_STACK
+/// The stack an extern function is assumed to use without `@stack_hint(N)`.
+pub const DEFAULT_EXTERN_STACK: u64 = 64 * 1024
+// from: callgraph.FOREIGN_STACK
+/// The stack a C caller must leave for a C entry (D-336).
+pub const FOREIGN_STACK: u64 = 64 * 1024
+// from: callgraph.C_ENTRY_FRAME
+pub const C_ENTRY_FRAME: u64 = 512
+// from: callgraph.ERRNO_STACK
+pub const ERRNO_STACK: u64 = 2048
+// from: callgraph.SPAWN_CHDIR_STACK
+pub const SPAWN_CHDIR_STACK: u64 = 16384
+// from: callgraph.C_FREE_STACK
+pub const C_FREE_STACK: u64 = 4096
+// from: callgraph.DEFAULT_MAIN_STACK
+/// The main thread's stack bound without `--main-stack`.
+pub const DEFAULT_MAIN_STACK: u64 = 8 * 1024 * 1024
+// from: callgraph.FRAME_OVERHEAD
+pub const FRAME_OVERHEAD: u64 = 16
+// from: callgraph.LEAF_RESERVE
+pub const LEAF_RESERVE: u64 = 4096
+// from: callgraph.FIBER_SWITCH_FRAME
+pub const FIBER_SWITCH_FRAME: u64 = 256
+
+/// charmi0's synthetic `ExternFn`s.
+// from: callgraph.C_POINTER
+pub const C_POINTER: u8 = 0
+// from: callgraph.ERRNO_FN
+pub const ERRNO_FN: u8 = 1
+// from: callgraph.SPAWN_CHDIR_FN
+pub const SPAWN_CHDIR_FN: u8 = 2
+// from: callgraph.C_FREE_FN
+pub const C_FREE_FN: u8 = 3
+
+/// The name of a synthetic callee.
+pub fn special_name(k: u8) []u8 {
+    if k == C_POINTER { return "(a C function pointer)" }
+    if k == ERRNO_FN { return "(the C library's errno function)" }
+    if k == SPAWN_CHDIR_FN { return "(the C library's addchdir file action)" }
+    "(the C library's free)"
+}
+
+/// The `stack_hint` of a synthetic callee (-1: none).
+pub fn special_stack_hint(k: u8) i64 {
+    if k == ERRNO_FN { return 2048 }
+    if k == SPAWN_CHDIR_FN { return 16384 }
+    if k == C_FREE_FN { return 4096 }
+    -1
+}
+
+// from: callgraph.C_CALL_INTRINSICS
+/// The intrinsics that are calls of a C function, and that function.
+fn c_call_intrinsic(c: &Cir, name: Text) ?u8 {
+    if c.eq(name, "sys.errno_location") { return Some(ERRNO_FN) }
+    if c.eq(name, "sys.spawn_addchdir") { return Some(SPAWN_CHDIR_FN) }
+    if c.eq(name, "heap.c_free") { return Some(C_FREE_FN) }
+    None
+}
+
+// port-partial: callgraph.fmt_bytes (8u in progress; P007's, 8w)
+/// `n` bytes, with KiB / MiB for large sizes (`8388608 bytes (8 MiB)`).
+pub fn fmt_bytes(ds: &mut Diagnostics, n: u64) Abort!void {
+    let mib: u64 = 1024 * 1024
+    put_u64(ds, n)?
+    ds.push(" bytes")?
+    if n >= mib {
+        if n % mib == 0 {
+            ds.push(" (")?
+            put_u64(ds, n / mib)?
+            return ds.push(" MiB)")
+        }
+        ds.push(" (about ")?
+        put_u64(ds, n.saturating_add(mib / 2) / mib)?
+        return ds.push(" MiB)")
+    }
+    if n >= 1024 {
+        if n % 1024 == 0 {
+            ds.push(" (")?
+            put_u64(ds, n / 1024)?
+            return ds.push(" KiB)")
+        }
+        ds.push(" (about ")?
+        put_u64(ds, n.saturating_add(512) / 1024)?
+        return ds.push(" KiB)")
+    }
+    Ok({})
+}
+
+// port-partial: callgraph.where (8u in progress)
+/// `FILE:LINE:COL` of a span (`<unknown>` for None), appended to `ds`'s
+/// pool.
+pub fn where(ds: &mut Diagnostics, span: ?Span) Abort!void {
+    let s = span ?? return ds.push("<unknown>")
+    let (line, col) = ds.line_col(s.file, s.start)
+    var path = List(u8).init(heap.page())
+    errdefer path.deinit()
+    al(void, path.extend_from_slice(ds.file_path(s.file)))?
+    let r = ds.push(path.as_slice())
+    path.deinit()
+    r?
+    ds.push(":")?
+    put_u64(ds, line as u64)?
+    ds.push(":")?
+    put_u64(ds, col as u64)
+}
+
+fn put_u64(ds: &mut Diagnostics, n: u64) Abort!void {
+    var buf: [20]u8 = [48u8] ** 20
+    var x = n
+    var i: usize = 20
+    while i > 0 {
+        i = i -% 1
+        buf[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    let view: []u8 = &buf
+    ds.push(view.slice(i, 20) ?? view)
+}
+
+// ---------------------------------------------------------------------------
+// The graph
+
+/// What an edge calls: a Charmi function, an extern, or a synthetic C
+/// function (`C_POINTER`, ...).
+pub const Callee = enum {
+    Fn(cir.FnId),
+    Extern(cir.ExternId),
+    Special(u8),
+}
+
+pub fn callee_eq(a: Callee, b: Callee) bool {
+    match (a, b) {
+        (Callee.Fn(x), Callee.Fn(y)) => x == y,
+        (Callee.Extern(x), Callee.Extern(y)) => x == y,
+        (Callee.Special(x), Callee.Special(y)) => x == y,
+        _ => false,
+    }
+}
+
+// port-partial: callgraph.CallSite (8u in progress)
+/// One call: `span`; `indirect` when it is through a `fn` value of type
+/// `via`, the callee's address being taken at `taken_at`, or through a view
+/// (`view_iface`.`view_name` the member, `table` the type whose table holds
+/// the callee); `in_unsafe` when it is written inside an `unsafe` block.
+pub const CallSite = struct {
+    pub span: ?Span,
+    pub indirect: bool,
+    pub via: ?TypeId,
+    pub taken_at: ?Span,
+    pub in_unsafe: bool,
+    pub is_view: bool,
+    pub view_iface: TypeId,
+    pub view_name: Text,
+    pub table: TypeId,
+
+    // port-partial: callgraph.CallSite.__init__ (8u in progress)
+    pub fn new(
+        span: ?Span,
+        indirect: bool,
+        via: ?TypeId,
+        taken_at: ?Span,
+        in_unsafe: bool,
+    ) CallSite {
+        CallSite {
+            span: span,
+            indirect: indirect,
+            via: via,
+            taken_at: taken_at,
+            in_unsafe: in_unsafe,
+            is_view: false,
+            view_iface: types.VOID,
+            view_name: diagnostics.EMPTY,
+            table: types.VOID,
+        }
+    }
+}
+
+// port-partial: callgraph.Edge (8u in progress)
+/// The calls of one function to one callee: `first` the first one (a
+/// direct call before an indirect one), `first_safe` the first one outside
+/// `unsafe` blocks, `has_unsafe` whether one of them is in one.
+pub const Edge = struct {
+    pub callee: Callee,
+    pub first: CallSite,
+    pub first_safe: ?CallSite,
+    pub has_unsafe: bool,
+
+    // port-partial: callgraph.Edge.__init__ (8u in progress)
+    pub fn new(callee: Callee, site: CallSite) Edge {
+        Edge {
+            callee: callee,
+            first: site,
+            first_safe: if site.in_unsafe { None } else { Some(site) },
+            has_unsafe: site.in_unsafe,
+        }
+    }
+
+    // port-partial: callgraph.Edge.add (8u in progress)
+    pub fn add(self: &mut Self, site: CallSite) void {
+        if self.first.indirect and not site.indirect { self.first = site }
+        if site.in_unsafe {
+            self.has_unsafe = true
+        } else {
+            match self.first_safe {
+                None => { self.first_safe = Some(site) },
+                Some(fs) => if fs.indirect and not site.indirect { self.first_safe = Some(site) },
+            }
+        }
+    }
+}
+
+// port-partial: callgraph.AddressTaken (8u in progress)
+// port-partial: callgraph.AddressTaken.__init__ (8u in progress)
+pub const AddressTaken = struct {
+    pub fn_id: cir.FnId,
+    pub ty: TypeId,
+    pub span: ?Span,
+}
+
+// port-partial: callgraph.CallGraph (8u in progress)
+/// `functions`: the functions reachable at run time (D-207), in program
+/// order (`index` maps a `FnId` back, NONE for the others); the edges of
+/// `functions[i]` are `edges[e_start[i] .. e_start[i + 1]]` in order of
+/// their first call; `taken` every function whose address is taken, with
+/// the `fn` type and where.  Linear: `deinit`.
+pub const CallGraph = linear struct {
+    pub functions: List(cir.FnId),
+    pub index: List(u32),
+    pub edges: List(Edge),
+    pub e_start: List(u32),
+    pub taken: List(AddressTaken),
+    pub switches: List(bool),
+
+    const Self = @This()
+
+    // port-partial: callgraph.CallGraph.__init__ (8u in progress)
+    pub fn init(alloc: Allocator) CallGraph {
+        CallGraph {
+            functions: List(cir.FnId).init(alloc),
+            index: List(u32).init(alloc),
+            edges: List(Edge).init(alloc),
+            e_start: List(u32).init(alloc),
+            taken: List(AddressTaken).init(alloc),
+            switches: List(bool).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let CallGraph { functions, index, edges, e_start, taken, switches } = self
+        functions.deinit()
+        index.deinit()
+        edges.deinit()
+        e_start.deinit()
+        taken.deinit()
+        switches.deinit()
+    }
+
+    /// The number of functions.
+    pub fn len(self: &Self) u32 { self.functions.len().truncate(u32) }
+
+    /// The index of `f`, if reachable.
+    pub fn index_of(self: &Self, f: cir.FnId) ?u32 {
+        let i = *(self.index.get(f as usize) ?? return None)
+        if i == cir.NONE { None } else { Some(i) }
+    }
+
+    /// The edges of function `i`.
+    pub fn edges_of(self: &Self, i: u32) []Edge {
+        let a = *(self.e_start.get(i as usize) ?? &0u32)
+        let e = *(self.e_start.get((i as usize) +% 1) ?? &0u32)
+        let xs = self.edges.as_slice()
+        xs.slice(a as usize, e as usize) ?? xs[0..0]
+    }
+
+    // port-partial: callgraph.CallGraph.note_taken (8u in progress)
+    pub fn note_taken(self: &mut Self, f: cir.FnId, ty: TypeId, span: ?Span) Abort!void {
+        for a in self.taken.iter() { if a.fn_id == f and a.ty == ty { return Ok({}) } }
+        al(void, self.taken.push(AddressTaken { fn_id: f, ty: ty, span: span }))
+    }
+
+    // port-partial: callgraph.CallGraph.callees (8u in progress)
+    /// The Charmi functions `functions[i]` calls, by index.
+    pub fn callees(self: &Self, i: u32, out: &mut List(u32)) Abort!void {
+        out.clear()
+        for e in self.edges_of(i) {
+            match e.callee {
+                Callee.Fn(f) => match self.index_of(f) {
+                    Some(j) => al(void, out.push(j))?,
+                    None => {},
+                },
+                _ => {},
+            }
+        }
+        Ok({})
+    }
+}
+
+// port-partial: callgraph.ordered_blocks (8u in progress)
+/// The reachable blocks of `f` in id order (roughly source order).
+pub fn ordered_blocks(c: &Cir, f: &cir.Function, alloc: Allocator, out: &mut List(u32)) Abort!void {
+    var reach = List(u32).init(alloc)
+    errdefer reach.deinit()
+    c.reachable_blocks(f, &mut reach)?
+    var seen = List(bool).init(alloc)
+    errdefer seen.deinit()
+    var i: u32 = 0
+    while i < f.blocks.len {
+        al(void, seen.push(false))?
+        i = i +% 1
+    }
+    for b in reach.iter() {
+        match seen.get_mut(*b as usize) {
+            Some(x) => { *x = true },
+            None => {},
+        }
+    }
+    out.clear()
+    i = 0
+    while i < f.blocks.len {
+        if *(seen.get(i as usize) ?? &false) { al(void, out.push(i))? }
+        i = i +% 1
+    }
+    reach.deinit()
+    seen.deinit()
+    Ok({})
+}
+
+fn push_ops(c: &Cir, r: cir.Range, out: &mut List(cir.Operand)) Abort!void {
+    for o in c.op_list(r) { al(void, out.push(o))? }
+    Ok({})
+}
+
+// port-partial: callgraph.rvalue_operands (8u in progress)
+pub fn rvalue_operands(c: &Cir, rv: &cir.Rvalue, out: &mut List(cir.Operand)) Abort!void {
+    match *rv {
+        cir.Rvalue.Use(u) => al(void, out.push(u.operand)),
+        cir.Rvalue.BinOp(r) => {
+            al(void, out.push(r.lhs))?
+            al(void, out.push(r.rhs))
+        },
+        cir.Rvalue.OverflowOp(r) => {
+            al(void, out.push(r.lhs))?
+            al(void, out.push(r.rhs))
+        },
+        cir.Rvalue.UnOp(r) => al(void, out.push(r.operand)),
+        cir.Rvalue.Cast(r) => al(void, out.push(r.operand)),
+        cir.Rvalue.BitCast(r) => al(void, out.push(r.operand)),
+        cir.Rvalue.RepeatArray(r) => al(void, out.push(r.operand)),
+        cir.Rvalue.MakeStruct(r) => push_ops(c, r.fields, out),
+        cir.Rvalue.MakeAggregate(r) => push_ops(c, r.fields, out),
+        cir.Rvalue.MakeSlice(r) => {
+            al(void, out.push(r.ptr))?
+            al(void, out.push(r.start))?
+            al(void, out.push(r.len))?
+            match r.end {
+                Some(e) => al(void, out.push(e)),
+                None => Ok({}),
+            }
+        },
+        cir.Rvalue.MakeEnum(r) => match r.payload {
+            Some(p) => al(void, out.push(p)),
+            None => Ok({}),
+        },
+        cir.Rvalue.IndexRef(r) => {
+            al(void, out.push(r.ptr))?
+            al(void, out.push(r.index))
+        },
+        cir.Rvalue.TakeElem(r) => al(void, out.push(r.index)),
+        cir.Rvalue.MakeView(r) => al(void, out.push(r.ref_)),
+        cir.Rvalue.Upcast(r) => al(void, out.push(r.operand)),
+        cir.Rvalue.Intrinsic(r) => push_ops(c, r.args, out),
+        cir.Rvalue.VectorOp(r) => push_ops(c, r.args, out),
+        _ => Ok({}),  // Ref, RawAddr, Discriminant, EnterRecursion, ViewConst: places only
+    }
+}
+
+// port-partial: callgraph.inst_operands (8u in progress)
+pub fn inst_operands(c: &Cir, inst: &cir.Inst, out: &mut List(cir.Operand)) Abort!void {
+    out.clear()
+    match *inst {
+        cir.Inst.Assign(a) => rvalue_operands(c, &a.value, out),
+        cir.Inst.Call(call) => {
+            push_ops(c, call.args, out)?
+            match call.callee {
+                cir.Callee.Indirect(op) => al(void, out.push(op)),
+                _ => Ok({}),
+            }
+        },
+        cir.Inst.Discard(d) => al(void, out.push(d.operand)),
+        _ => Ok({}),
+    }
+}
+
+// port-partial: callgraph.term_operands (8u in progress)
+pub fn term_operands(t: &?cir.Terminator, out: &mut List(cir.Operand)) Abort!void {
+    out.clear()
+    match *t {
+        Some(cir.Terminator.Branch(b)) => al(void, out.push(b.cond)),
+        Some(cir.Terminator.Return(r)) => match r.value {
+            Some(v) => al(void, out.push(v)),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
+
+// port-partial: callgraph.function_const (8u in progress)
+pub fn function_const(c: &Cir, op: cir.Operand) ?cir.FnId {
+    match op {
+        cir.Operand.Const(id) => match c.konst(id) {
+            Some(k) => match k.value {
+                cir.ConstValue.Fn(f) => Some(f),
+                _ => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn const_of(c: &Cir, op: cir.Operand) ?cir.Const {
+    match op {
+        cir.Operand.Const(id) => match c.konst(id) {
+            Some(k) => Some(*k),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// port-partial: callgraph.taken_span (8u in progress)
+/// Where a function's address is taken: the constant's span, else the
+/// instruction's.
+pub fn taken_span(k: cir.Const, fallback: ?Span) ?Span {
+    match k.span {
+        Some(s) => Some(s),
+        None => fallback,
+    }
+}
+
+fn is_fn_type(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Fn(_) => true,
+        _ => false,
+    }
+}
+
+fn inst_span(inst: &cir.Inst) ?Span {
+    match *inst {
+        cir.Inst.Assign(a) => a.span,
+        cir.Inst.Call(x) => x.span,
+        cir.Inst.StorageLive(x) => x.span,
+        cir.Inst.StorageDead(x) => x.span,
+        cir.Inst.Discard(x) => x.span,
+        cir.Inst.Destructure(x) => x.span,
+        cir.Inst.IterEnd(x) => x.span,
+        cir.Inst.Forget(x) => x.span,
+        cir.Inst.ErrDeferBegin(x) => x.span,
+        cir.Inst.ErrDeferEnd(x) => x.span,
+    }
+}
+
+fn term_span(t: &?cir.Terminator) ?Span {
+    match *t {
+        Some(cir.Terminator.Goto(x)) => x.span,
+        Some(cir.Terminator.Branch(x)) => x.span,
+        Some(cir.Terminator.Return(x)) => x.span,
+        Some(cir.Terminator.Unreachable(x)) => x.span,
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run-time roots and reachability (D-207)
+
+// port-partial: callgraph.run_time_roots (8u in progress)
+/// The functions run time starts from (spec 5.5, D-207), in program order.
+pub fn run_time_roots(c: &Cir, prog: &cir.Program, out: &mut List(cir.FnId)) Abort!void {
+    out.clear()
+    var has_main = false
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid) ?? return Err(Abort.Internal)
+        if c.eq(f.symbol, "main") { has_main = true }
+    }
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid) ?? return Err(Abort.Internal)
+        if c.eq(f.symbol, "main") or f.is_export or f.test_name.len > 0 or fid == prog.test_main {
+            al(void, out.push(fid))?
+        } else if f.thread_entries.len > 0 {
+            al(void, out.push(fid))?  // a thread's closure (D-353)
+        } else if not has_main and f.is_pub {
+            al(void, out.push(fid))?
+        }
+    }
+    if not has_main {
+        for fid in c.fn_list(prog.pub_const_fns) {
+            var dup = false
+            for x in out.iter() { if *x == fid { dup = true } }
+            if not dup { al(void, out.push(fid))? }
+        }
+    }
+    Ok({})
+}
+
+// port-partial: callgraph.reach_table (8u in progress)
+/// A function table reachable code converts to: its methods and the
+/// functions its constants hold are reachable (D-202, D-207).
+fn reach_table(
+    c: &Cir,
+    vt: cir.VTableId,
+    tables: &mut List(bool),
+    work: &mut List(cir.FnId),
+    alloc: Allocator,
+) Abort!void {
+    var stack = List(cir.VTableId).init(alloc)
+    errdefer stack.deinit()
+    al(void, stack.push(vt))?
+    while true {
+        let t = stack.pop() ?? break
+        let seen = tables.get_mut(t as usize) ?? return Err(Abort.Internal)
+        if *seen { continue }
+        *seen = true
+        let tab = c.vtable(t) ?? return Err(Abort.Internal)
+        for m in c.fn_list(tab.methods) { al(void, work.push(m))? }
+        for m in c.fn_list(tab.consumers) { al(void, work.push(m))? }  // consuming entries (D-237)
+        var i: u32 = 0
+        while i < tab.consts.len {
+            let k = *(c.consts.get((tab.consts.start +% i) as usize) ?? return Err(Abort.Internal))
+            match k.value {
+                cir.ConstValue.Fn(f) => al(void, work.push(f))?,
+                _ => {},
+            }
+            i = i +% 1
+        }
+        for e in c.vt_list(tab.embeds) { al(void, stack.push(e))? }
+    }
+    stack.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.mark_reachable (8u in progress)
+/// Set `Function.reachable` / `VTable.reachable`: the closure of `roots`
+/// over CIR (D-207).
+pub fn mark_reachable(
+    c: &mut Cir,
+    prog: &cir.Program,
+    roots: []cir.FnId,
+    alloc: Allocator,
+) Abort!void {
+    var reached = List(bool).init(alloc)
+    errdefer reached.deinit()
+    var tables = List(bool).init(alloc)
+    errdefer tables.deinit()
+    var work = List(cir.FnId).init(alloc)
+    errdefer work.deinit()
+    var blocks = List(u32).init(alloc)
+    errdefer blocks.deinit()
+    var ops = List(cir.Operand).init(alloc)
+    errdefer ops.deinit()
+    var i: usize = 0
+    while i < c.functions.len() {
+        al(void, reached.push(false))?
+        i = i +% 1
+    }
+    i = 0
+    while i < c.vtables.len() {
+        al(void, tables.push(false))?
+        i = i +% 1
+    }
+    var r = roots.len
+    while r > 0 {
+        r = r -% 1
+        al(void, work.push(*(roots.get(r) ?? return Err(Abort.Internal))))?
+    }
+    while true {
+        let fid = work.pop() ?? break
+        let seen = reached.get_mut(fid as usize) ?? return Err(Abort.Internal)
+        if *seen { continue }
+        *seen = true
+        let f = *(c.func(fid) ?? return Err(Abort.Internal))
+        ordered_blocks(c, &f, alloc, &mut blocks)?
+        for bid in blocks.iter() {
+            let b = *(c.block(&f, *bid) ?? return Err(Abort.Internal))
+            for inst in c.inst_list(&b) {
+                match inst {
+                    cir.Inst.Call(call) => match call.callee {
+                        cir.Callee.Fn(g) => al(void, work.push(g))?,
+                        _ => {},
+                    },
+                    cir.Inst.Assign(a) => match a.value {
+                        cir.Rvalue.MakeView(v) => match v.table {
+                            Some(t) => reach_table(c, t, &mut tables, &mut work, alloc)?,
+                            None => {},
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+                inst_operands(c, &inst, &mut ops)?
+                for op in ops.iter() {
+                    match function_const(c, *op) {
+                        Some(g) => al(void, work.push(g))?,
+                        None => {},
+                    }
+                }
+            }
+            term_operands(&b.term, &mut ops)?
+            for op in ops.iter() {
+                match function_const(c, *op) {
+                    Some(g) => al(void, work.push(g))?,
+                    None => {},
+                }
+            }
+        }
+    }
+    var k: usize = 0
+    while k < (prog.functions.len as usize) {
+        let fid = *(c.fn_list(prog.functions).get(k) ?? break)
+        k = k +% 1
+        let rv = *(reached.get(fid as usize) ?? &false)
+        match c.func_mut(fid) {
+            Some(f) => { f.reachable = rv },
+            None => {},
+        }
+    }
+    k = 0
+    while k < (prog.vtables.len as usize) {
+        let t = *(c.vt_list(prog.vtables).get(k) ?? break)
+        k = k +% 1
+        let rv = *(tables.get(t as usize) ?? &false)
+        match c.vtable_mut(t) {
+            Some(v) => { v.reachable = rv },
+            None => {},
+        }
+    }
+    reached.deinit()
+    tables.deinit()
+    work.deinit()
+    blocks.deinit()
+    ops.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.build (8u in progress)
+/// The call graph of `prog`: its functions reachable from the run-time
+/// roots (D-207).  Marks `Function.reachable` and `VTable.reachable`.
+pub fn build(
+    c: &mut Cir,
+    ts: &mut Types,
+    prog: &cir.Program,
+    alloc: Allocator,
+    g: &mut CallGraph,
+) Abort!void {
+    var roots = List(cir.FnId).init(alloc)
+    errdefer roots.deinit()
+    run_time_roots(c, prog, &mut roots)?
+    mark_reachable(c, prog, roots.as_slice(), alloc)?
+    roots.deinit()
+    build_in(c, ts, prog, alloc, g)
+}
+
+fn build_in(
+    c: &Cir,
+    ts: &mut Types,
+    prog: &cir.Program,
+    alloc: Allocator,
+    g: &mut CallGraph,
+) Abort!void {
+    var i: usize = 0
+    while i < c.functions.len() {
+        al(void, g.index.push(cir.NONE))?
+        i = i +% 1
+    }
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid) ?? return Err(Abort.Internal)
+        if f.reachable {
+            match g.index.get_mut(fid as usize) {
+                Some(x) => { *x = g.functions.len().truncate(u32) },
+                None => {},
+            }
+            al(void, g.functions.push(fid))?  // the reachable subgraph (D-207)
+            al(void, g.switches.push(false))?
+        }
+    }
+    for t in c.vt_list(prog.vtables) {
+        let vt = c.vtable(t) ?? return Err(Abort.Internal)
+        if not vt.reachable { continue }
+        // A function value stored as a table's constant is taken too.
+        var k: u32 = 0
+        while k < vt.consts.len {
+            let kc = *(c.consts.get((vt.consts.start +% k) as usize) ?? return Err(Abort.Internal))
+            k = k +% 1
+            match kc.value {
+                cir.ConstValue.Fn(f0) => if is_fn_type(ts, kc.ty) {
+                    g.note_taken(f0, kc.ty, kc.span)?
+                },
+                _ => {},
+            }
+        }
+    }
+    var blocks = List(u32).init(alloc)
+    errdefer blocks.deinit()
+    var ops = List(cir.Operand).init(alloc)
+    errdefer ops.deinit()
+    var gi: usize = 0
+    while gi < g.functions.len() {
+        let fid = *(g.functions.get(gi) ?? break)
+        let f = *(c.func(fid) ?? return Err(Abort.Internal))
+        ordered_blocks(c, &f, alloc, &mut blocks)?
+        for bid in blocks.iter() {
+            let b = *(c.block(&f, *bid) ?? return Err(Abort.Internal))
+            for inst in c.inst_list(&b) {
+                match inst {
+                    cir.Inst.Assign(a) => match a.value {
+                        cir.Rvalue.Intrinsic(x) => if c.eq(x.name, "fiber.switch") {
+                            match g.switches.get_mut(gi) {
+                                Some(s) => { *s = true },
+                                None => {},
+                            }
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+                inst_operands(c, &inst, &mut ops)?
+                for op in ops.iter() {
+                    match (function_const(c, *op), const_of(c, *op)) {
+                        (Some(fc), Some(kc)) => if is_fn_type(ts, kc.ty) {
+                            g.note_taken(fc, kc.ty, taken_span(kc, inst_span(&inst)))?
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            term_operands(&b.term, &mut ops)?
+            for op in ops.iter() {
+                match (function_const(c, *op), const_of(c, *op)) {
+                    (Some(fc), Some(kc)) => if is_fn_type(ts, kc.ty) {
+                        g.note_taken(fc, kc.ty, taken_span(kc, term_span(&b.term)))?
+                    },
+                    _ => {},
+                }
+            }
+        }
+        gi = gi +% 1
+    }
+    var targets = List((Callee, CallSite)).init(alloc)
+    errdefer targets.deinit()
+    gi = 0
+    while gi < g.functions.len() {
+        let fid = *(g.functions.get(gi) ?? break)
+        gi = gi +% 1
+        let f = *(c.func(fid) ?? return Err(Abort.Internal))
+        let estart = g.edges.len()
+        al(void, g.e_start.push(estart.truncate(u32)))?
+        ordered_blocks(c, &f, alloc, &mut blocks)?
+        for bid in blocks.iter() {
+            let b = *(c.block(&f, *bid) ?? return Err(Abort.Internal))
+            for inst in c.inst_list(&b) {
+                targets.clear()
+                match inst {
+                    cir.Inst.Assign(a) => match a.value {
+                        cir.Rvalue.Intrinsic(x) => match c_call_intrinsic(c, x.name) {
+                            Some(k) => {
+                                // a call of a C library function (D-457, D-458)
+                                let site = CallSite.new(a.span, false, None, None, true)
+                                al(void, targets.push((Callee.Special(k), site)))?
+                            },
+                            None => {},
+                        },
+                        _ => {},
+                    },
+                    cir.Inst.Call(call) => call_targets(c, ts, prog, g, &f, call, &mut targets)?,
+                    _ => {},
+                }
+                for t in targets.iter() {
+                    let (callee, site) = *t
+                    var found = false
+                    var k = estart
+                    while k < g.edges.len() {
+                        match g.edges.get_mut(k) {
+                            Some(e) => if callee_eq(e.callee, callee) {
+                                e.add(site)
+                                found = true
+                                break
+                            },
+                            None => {},
+                        }
+                        k = k +% 1
+                    }
+                    if not found { al(void, g.edges.push(Edge.new(callee, site)))? }
+                }
+            }
+        }
+    }
+    al(void, g.e_start.push(g.edges.len().truncate(u32)))?
+    blocks.deinit()
+    ops.deinit()
+    targets.deinit()
+    Ok({})
+}
+
+fn call_targets(
+    c: &Cir,
+    ts: &mut Types,
+    prog: &cir.Program,
+    g: &CallGraph,
+    f: &cir.Function,
+    call: cir.Call,
+    targets: &mut List((Callee, CallSite)),
+) Abort!void {
+    match call.callee {
+        cir.Callee.Fn(d) => {
+            al(
+                void,
+                targets.push(
+                    (Callee.Fn(d), CallSite.new(call.span, false, None, None, call.in_unsafe)),
+                ),
+            )
+        },
+        cir.Callee.Extern(e) => {
+            al(
+                void,
+                targets.push(
+                    (Callee.Extern(e), CallSite.new(call.span, false, None, None, call.in_unsafe)),
+                ),
+            )
+        },
+        cir.Callee.Indirect(op) => {
+            match function_const(c, op) {
+                Some(d) => {
+                    return al(
+                        void,
+                        targets.push(
+                            (
+                                Callee.Fn(d),
+                                CallSite.new(call.span, false, None, None, call.in_unsafe),
+                            ),
+                        ),
+                    )
+                },
+                None => {},
+            }
+            let ft = c.operand_type(ts, f, op)?
+            match ts.kind(ft) {
+                Ty.Fn(fty) => {
+                    for a in g.taken.iter() {
+                        if a.ty == ft {
+                            al(
+                                void,
+                                targets.push(
+                                    (
+                                        Callee.Fn(a.fn_id),
+                                        CallSite.new(
+                                            call.span,
+                                            true,
+                                            Some(ft),
+                                            a.span,
+                                            call.in_unsafe,
+                                        ),
+                                    ),
+                                ),
+                            )?
+                        }
+                    }
+                    if fty.c_abi {
+                        // It may hold a C function's address (D-336).
+                        al(
+                            void,
+                            targets.push(
+                                (
+                                    Callee.Special(C_POINTER),
+                                    CallSite.new(call.span, true, Some(ft), None, call.in_unsafe),
+                                ),
+                            ),
+                        )?
+                    }
+                },
+                _ => {},
+            }
+            Ok({})
+        },
+        cir.Callee.Slot(sl) => {
+            // A call through a view (D-203): that slot of every reachable
+            // table of the interface.
+            for t in c.vt_list(prog.vtables) {
+                let vt = c.vtable(t) ?? return Err(Abort.Internal)
+                if not vt.reachable or vt.iface != sl.iface { continue }
+                let list = if sl.consumes { vt.consumers } else { vt.methods }
+                if sl.slot >= list.len { continue }
+                let m = *(c.fn_list(list).get(sl.slot as usize) ?? return Err(Abort.Internal))
+                var site = CallSite.new(call.span, true, None, None, call.in_unsafe)
+                site.is_view = true
+                site.view_iface = sl.iface
+                site.view_name = sl.name
+                site.table = vt.concrete
+                al(void, targets.push((Callee.Fn(m), site)))?
+            }
+            Ok({})
+        },
+    }
+}
+
+// port-partial: callgraph.sccs (8u in progress)
+/// The strongly connected components of `0..n-1` / `succ` (Tarjan,
+/// iterative), each sorted, in reverse topological order.  `succ[v]` is
+/// `s_list[s_start[v] .. s_start[v + 1]]`; components go to `comps` as
+/// runs `c_start[k] .. c_start[k + 1]` of `c_list`.
+pub fn sccs(
+    alloc: Allocator,
+    n: u32,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    c_start: &mut List(u32),
+    c_list: &mut List(u32),
+) Abort!void {
+    var index = List(i64).init(alloc)
+    errdefer index.deinit()
+    var low = List(i64).init(alloc)
+    errdefer low.deinit()
+    var on_stack = List(bool).init(alloc)
+    errdefer on_stack.deinit()
+    var stack = List(u32).init(alloc)
+    errdefer stack.deinit()
+    var work = List((u32, u32)).init(alloc)
+    errdefer work.deinit()
+    c_start.clear()
+    c_list.clear()
+    var i: u32 = 0
+    while i < n {
+        al(void, index.push(-1))?
+        al(void, low.push(0))?
+        al(void, on_stack.push(false))?
+        i = i +% 1
+    }
+    var counter: i64 = 0
+    var root: u32 = 0
+    while root < n {
+        if gi(&index, root) >= 0 {
+            root = root +% 1
+            continue
+        }
+        si(&mut index, root, counter)
+        si(&mut low, root, counter)
+        counter = counter +% 1
+        al(void, stack.push(root))?
+        sb(&mut on_stack, root, true)
+        al(void, work.push((root, 0)))?
+        while work.len() > 0 {
+            let top = work.len() -% 1
+            let (v, pos) = *(work.get(top) ?? break)
+            let a = *(s_start.get(v as usize) ?? &0u32)
+            let e = *(s_start.get((v as usize) +% 1) ?? &0u32)
+            if a +% pos < e {
+                let w = *(s_list.get((a +% pos) as usize) ?? &0u32)
+                match work.get_mut(top) {
+                    Some(x) => { *x = (v, pos +% 1) },
+                    None => {},
+                }
+                if gi(&index, w) < 0 {
+                    si(&mut index, w, counter)
+                    si(&mut low, w, counter)
+                    counter = counter +% 1
+                    al(void, stack.push(w))?
+                    sb(&mut on_stack, w, true)
+                    al(void, work.push((w, 0)))?
+                } else if *(on_stack.get(w as usize) ?? &false) and gi(&index, w) < gi(&low, v) {
+                    let iw = gi(&index, w)
+                    si(&mut low, v, iw)
+                }
+                continue
+            }
+            let _ = work.pop()
+            if work.len() > 0 {
+                let (u, _) = *(work.get(work.len() -% 1) ?? break)
+                let lv = gi(&low, v)
+                if lv < gi(&low, u) { si(&mut low, u, lv) }
+            }
+            if gi(&low, v) == gi(&index, v) {
+                let start = c_list.len()
+                al(void, c_start.push(start.truncate(u32)))?
+                while true {
+                    let w = stack.pop() ?? break
+                    sb(&mut on_stack, w, false)
+                    al(void, c_list.push(w))?
+                    if w == v { break }
+                }
+                // sort the component (insertion sort)
+                var x = start +% 1
+                while x < c_list.len() {
+                    let val = *(c_list.get(x) ?? break)
+                    var y = x
+                    while y > start {
+                        let prev = *(c_list.get(y -% 1) ?? break)
+                        if prev <= val { break }
+                        match c_list.get_mut(y) {
+                            Some(s) => { *s = prev },
+                            None => {},
+                        }
+                        y = y -% 1
+                    }
+                    match c_list.get_mut(y) {
+                        Some(s) => { *s = val },
+                        None => {},
+                    }
+                    x = x +% 1
+                }
+            }
+        }
+        root = root +% 1
+    }
+    al(void, c_start.push(c_list.len().truncate(u32)))?
+    index.deinit()
+    low.deinit()
+    on_stack.deinit()
+    stack.deinit()
+    work.deinit()
+    Ok({})
+}
+
+fn gi(xs: &List(i64), i: u32) i64 { *(xs.get(i as usize) ?? &-1i64) }
+
+fn si(xs: &mut List(i64), i: u32, v: i64) void {
+    match xs.get_mut(i as usize) {
+        Some(x) => { *x = v },
+        None => {},
+    }
+}
+
+fn sb(xs: &mut List(bool), i: u32, v: bool) void {
+    match xs.get_mut(i as usize) {
+        Some(x) => { *x = v },
+        None => {},
+    }
+}
+
+fn succ_has(s_start: &List(u32), s_list: &List(u32), v: u32, w: u32) bool {
+    let a = *(s_start.get(v as usize) ?? &0u32)
+    let e = *(s_start.get((v as usize) +% 1) ?? &0u32)
+    var k = a
+    while k < e {
+        if *(s_list.get(k as usize) ?? &cir.NONE) == w { return true }
+        k = k +% 1
+    }
+    false
+}
+
+// port-partial: callgraph.is_cyclic (8u in progress)
+pub fn is_cyclic(comp: []u32, s_start: &List(u32), s_list: &List(u32)) bool {
+    if comp.len > 1 { return true }
+    let v = *(comp.get(0) ?? return false)
+    succ_has(s_start, s_list, v, v)
+}
+
+// ---------------------------------------------------------------------------
+// P006: recursion in safe code
+
+// port-partial: callgraph.is_breaker (8u in progress)
+/// A cycle through this function is allowed (spec 5.5, 7.1).
+pub fn is_breaker(f: &cir.Function) bool { f.is_unsafe or f.max_depth > 0 }
+
+// port-partial: callgraph.check_program (8u in progress)
+/// Build the call graph into `g` (empty) and report P006.
+pub fn check_program(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    alloc: Allocator,
+    g: &mut CallGraph,
+) Abort!void {
+    build(c, ts, prog, alloc, g)?
+    check_recursion(c, ts, ds, g, alloc)
+}
+
+// port-partial: callgraph.check_recursion (8u in progress)
+pub fn check_recursion(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    g: &CallGraph,
+    alloc: Allocator,
+) Abort!void {
+    let n = g.len()
+    var s_start = List(u32).init(alloc)
+    errdefer s_start.deinit()
+    var s_list = List(u32).init(alloc)
+    errdefer s_list.deinit()
+    // safe_edge[v][w]: the index of the edge in g.edges, parallel to s_list.
+    var s_edge = List(u32).init(alloc)
+    errdefer s_edge.deinit()
+    var i: u32 = 0
+    while i < n {
+        al(void, s_start.push(s_list.len().truncate(u32)))?
+        let fid = *(g.functions.get(i as usize) ?? return Err(Abort.Internal))
+        let f = c.func(fid) ?? return Err(Abort.Internal)
+        if not is_breaker(f) {
+            let a = *(g.e_start.get(i as usize) ?? &0u32)
+            let e = *(g.e_start.get((i as usize) +% 1) ?? &0u32)
+            var k = a
+            while k < e {
+                let ed = *(g.edges.get(k as usize) ?? return Err(Abort.Internal))
+                k = k +% 1
+                let callee = match ed.callee {
+                    Callee.Fn(x) => x,
+                    _ => continue,
+                }
+                if ed.first_safe.is_none() { continue }
+                let cf = c.func(callee) ?? return Err(Abort.Internal)
+                if is_breaker(cf) { continue }
+                let j = g.index_of(callee) ?? continue
+                // Each callee has one edge (`build`), so `j` is new here.
+                al(void, s_list.push(j))?
+                al(void, s_edge.push(k -% 1))?
+            }
+        }
+        i = i +% 1
+    }
+    al(void, s_start.push(s_list.len().truncate(u32)))?
+    var c_start = List(u32).init(alloc)
+    errdefer c_start.deinit()
+    var c_list = List(u32).init(alloc)
+    errdefer c_list.deinit()
+    sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    // The cyclic components, sorted by first member (stable).
+    var cyc = List(u32).init(alloc)
+    errdefer cyc.deinit()
+    var k: usize = 0
+    while (k +% 1) < c_start.len() {
+        let a = *(c_start.get(k) ?? break) as usize
+        let e = *(c_start.get(k +% 1) ?? break) as usize
+        let comp = c_list.as_slice().slice(a, e) ?? return Err(Abort.Internal)
+        if is_cyclic(comp, &s_start, &s_list) { al(void, cyc.push(k.truncate(u32)))? }
+        k = k +% 1
+    }
+    var x: usize = 1
+    while x < cyc.len() {
+        let val = *(cyc.get(x) ?? break)
+        let vf = first_of(&c_start, &c_list, val)
+        var y = x
+        while y > 0 {
+            let prev = *(cyc.get(y -% 1) ?? break)
+            if first_of(&c_start, &c_list, prev) <= vf { break }
+            match cyc.get_mut(y) {
+                Some(s) => { *s = prev },
+                None => {},
+            }
+            y = y -% 1
+        }
+        match cyc.get_mut(y) {
+            Some(s) => { *s = val },
+            None => {},
+        }
+        x = x +% 1
+    }
+    for ci in cyc.iter() {
+        let a = *(c_start.get(*ci as usize) ?? &0u32) as usize
+        let e = *(c_start.get((*ci as usize) +% 1) ?? &0u32) as usize
+        let comp = c_list.as_slice().slice(a, e) ?? return Err(Abort.Internal)
+        report_cycle(c, ts, ds, g, comp, &s_start, &s_list, &s_edge, alloc)?
+    }
+    s_start.deinit()
+    s_list.deinit()
+    s_edge.deinit()
+    c_start.deinit()
+    c_list.deinit()
+    cyc.deinit()
+    Ok({})
+}
+
+fn first_of(c_start: &List(u32), c_list: &List(u32), k: u32) u32 {
+    let a = *(c_start.get(k as usize) ?? &0u32)
+    *(c_list.get(a as usize) ?? &0u32)
+}
+
+// port-partial: callgraph.find_cycle (8u in progress)
+/// The shortest cycle through `start` inside `comp`: the functions in call
+/// order, starting with `start` (its last one calls `start`).
+pub fn find_cycle(
+    alloc: Allocator,
+    n: u32,
+    start: u32,
+    comp: []u32,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    path: &mut List(u32),
+) Abort!void {
+    var parent = List(i64).init(alloc)
+    errdefer parent.deinit()
+    var in_comp = List(bool).init(alloc)
+    errdefer in_comp.deinit()
+    var queue = List(u32).init(alloc)
+    errdefer queue.deinit()
+    var i: u32 = 0
+    while i < n {
+        al(void, parent.push(-2))?  // -2: not in `parent`
+        al(void, in_comp.push(false))?
+        i = i +% 1
+    }
+    for v in comp { sb(&mut in_comp, v, true) }
+    si(&mut parent, start, -1)
+    al(void, queue.push(start))?
+    var qi: usize = 0
+    var last: i64 = -1
+    while qi < queue.len() and last < 0 {
+        let v = *(queue.get(qi) ?? break)
+        qi = qi +% 1
+        let a = *(s_start.get(v as usize) ?? &0u32)
+        let e = *(s_start.get((v as usize) +% 1) ?? &0u32)
+        var k = a
+        while k < e {
+            let w = *(s_list.get(k as usize) ?? &0u32)
+            k = k +% 1
+            if w == start {
+                last = v as i64
+                break
+            }
+            if *(in_comp.get(w as usize) ?? &false) and gi(&parent, w) == -2 {
+                si(&mut parent, w, v as i64)
+                al(void, queue.push(w))?
+            }
+        }
+    }
+    if last < 0 { return Err(Abort.Internal) }  // a component without a cycle
+    path.clear()
+    var v = last
+    while v >= 0 {
+        let u = u32.try_from(v) ?? break
+        al(void, path.push(u))?
+        v = gi(&parent, u)
+    }
+    let m = path.len()
+    var a: usize = 0
+    while a < m / 2 {
+        let _ = path.swap(a, m -% 1 -% a)
+        a = a +% 1
+    }
+    parent.deinit()
+    in_comp.deinit()
+    queue.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.fn_label (8u in progress)
+/// `` `name` `` appended to `ds`'s pool.
+fn fn_label(c: &Cir, ds: &mut Diagnostics, f: cir.FnId) Abort!void {
+    ds.push("`")?
+    put_fn_name(c, ds, f)?
+    ds.push("`")
+}
+
+fn put_fn_name(c: &Cir, ds: &mut Diagnostics, f: cir.FnId) Abort!void {
+    match c.func(f) {
+        Some(x) => ds.push(c.bytes(x.name)),
+        None => Ok({}),
+    }
+}
+
+fn put_type(ts: &Types, ds: &mut Diagnostics, t: TypeId, sb: &mut List(u8)) Abort!void {
+    sb.clear()
+    types.write_type(ts, t, sb)?
+    ds.push(sb.as_slice())
+}
+
+fn put_view(
+    c: &Cir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    site: CallSite,
+    sb: &mut List(u8),
+) Abort!void {
+    put_type(ts, ds, site.view_iface, sb)?
+    ds.push(".")?
+    ds.push(c.bytes(site.view_name))
+}
+
+// port-partial: callgraph.call_text (8u in progress)
+/// `` `f` calls `g` at FILE:LINE:COL `` (through a `fn` value: where).
+fn call_text(
+    c: &Cir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    caller: cir.FnId,
+    callee: cir.FnId,
+    site: CallSite,
+    sb: &mut List(u8),
+) Abort!Text {
+    let m = ds.mark()
+    fn_label(c, ds, caller)?
+    if site.is_view {
+        ds.push(" calls `")?
+        put_view(c, ts, ds, site, sb)?
+        ds.push("` through a view at ")?
+        where(ds, site.span)?
+        ds.push(", which may be `")?
+        put_fn_name(c, ds, callee)?
+        ds.push("` (in the function table of `")?
+        put_type(ts, ds, site.table, sb)?
+        ds.push("`)")?
+    } else if site.indirect {
+        ds.push(" calls a `")?
+        match site.via {
+            Some(v) => put_type(ts, ds, v, sb)?,
+            None => ds.push("None")?,
+        }
+        ds.push("` value at ")?
+        where(ds, site.span)?
+        ds.push(", which may be `")?
+        put_fn_name(c, ds, callee)?
+        ds.push("` (its address is taken at ")?
+        where(ds, site.taken_at)?
+        ds.push(")")?
+    } else {
+        ds.push(" calls `")?
+        put_fn_name(c, ds, callee)?
+        ds.push("` at ")?
+        where(ds, site.span)?
+    }
+    Ok(ds.since(m))
+}
+
+const MAX_PATH_STEPS: usize = 16
+const PATH_TAIL_STEPS: usize = 3
+
+/// `callgraph.shown_steps` (8w's row; used here by the cycle report): the
+/// steps of a path of `n` steps the notes show, with -1 for the ones left
+/// out.
+fn shown_steps(n: usize, out: &mut List(i64)) Abort!void {
+    out.clear()
+    if n <= MAX_PATH_STEPS {
+        var k: usize = 0
+        while k < n {
+            al(void, out.push(i64.try_from(k) ?? 0))?
+            k = k +% 1
+        }
+        return Ok({})
+    }
+    let head = MAX_PATH_STEPS -% PATH_TAIL_STEPS -% 1
+    var k: usize = 0
+    while k < head {
+        al(void, out.push(i64.try_from(k) ?? 0))?
+        k = k +% 1
+    }
+    al(void, out.push(-1))?
+    k = n -% PATH_TAIL_STEPS
+    while k < n {
+        al(void, out.push(i64.try_from(k) ?? 0))?
+        k = k +% 1
+    }
+    Ok({})
+}
+
+/// The edge `v -> w` of `check_recursion`'s safe graph (the last one).
+fn safe_edge(s_start: &List(u32), s_list: &List(u32), s_edge: &List(u32), v: u32, w: u32) ?u32 {
+    let a = *(s_start.get(v as usize) ?? &0u32)
+    let e = *(s_start.get((v as usize) +% 1) ?? &0u32)
+    var found: ?u32 = None
+    var k = a
+    while k < e {
+        if *(s_list.get(k as usize) ?? &cir.NONE) == w {
+            found = Some(*(s_edge.get(k as usize) ?? &0u32))
+        }
+        k = k +% 1
+    }
+    found
+}
+
+fn fnat(g: &CallGraph, k: u32) cir.FnId { *(g.functions.get(k as usize) ?? &0u32) }
+
+// port-partial: callgraph.report_cycle (8u in progress)
+fn report_cycle(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    g: &CallGraph,
+    comp: []u32,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    s_edge: &List(u32),
+    alloc: Allocator,
+) Abort!void {
+    let start = *(comp.get(0) ?? return Err(Abort.Internal))
+    var path = List(u32).init(alloc)
+    errdefer path.deinit()
+    find_cycle(alloc, g.len(), start, comp, s_start, s_list, &mut path)?
+    var shown = List(i64).init(alloc)
+    errdefer shown.deinit()
+    shown_steps(path.len(), &mut shown)?
+    var sb = List(u8).init(alloc)
+    errdefer sb.deinit()
+    var notes = List(Text).init(alloc)
+    errdefer notes.deinit()
+    var secondary = List(Label).init(alloc)
+    errdefer secondary.deinit()
+    let more = path.len() -% MAX_PATH_STEPS +% 1
+    let mc = ds.mark()
+    for k in shown.iter() {
+        if *k < 0 {
+            ds.push("... (")?
+            put_u64(ds, more as u64)?
+            ds.push(" more)")?
+        } else {
+            let pv = *(path.get(usize.try_from(*k) ?? 0) ?? return Err(Abort.Internal))
+            fn_label(c, ds, fnat(g, pv))?
+        }
+        ds.push(" -> ")?
+    }
+    fn_label(c, ds, fnat(g, start))?
+    let chain = ds.since(mc)
+    let m0 = ds.mark()
+    ds.push("the cycle: ")?
+    ds.push_text(chain)?
+    al(void, notes.push(ds.since(m0)))?
+    var closing: ?CallSite = None
+    for k in shown.iter() {
+        if *k < 0 {
+            let m = ds.mark()
+            ds.push("... ")?
+            put_u64(ds, more as u64)?
+            ds.push(" more calls in the cycle ...")?
+            al(void, notes.push(ds.since(m)))?
+            continue
+        }
+        let ku = usize.try_from(*k) ?? 0
+        let v = *(path.get(ku) ?? return Err(Abort.Internal))
+        var w = start
+        if ku +% 1 < path.len() { w = *(path.get(ku +% 1) ?? return Err(Abort.Internal)) }
+        let ei = safe_edge(s_start, s_list, s_edge, v, w) ?? return Err(Abort.Internal)
+        let e = *(g.edges.get(ei as usize) ?? return Err(Abort.Internal))
+        let site = e.first_safe ?? return Err(Abort.Internal)
+        let t = call_text(c, ts, ds, fnat(g, v), fnat(g, w), site, &mut sb)?
+        al(void, notes.push(t))?
+        if ku +% 1 == path.len() {
+            closing = Some(site)
+        } else {
+            match site.span {
+                Some(sp) => {
+                    let m = ds.mark()
+                    if site.is_view {
+                        ds.push("calls `")?
+                        put_view(c, ts, ds, site, &mut sb)?
+                        ds.push("` through a view, which may be `")?
+                        put_fn_name(c, ds, fnat(g, w))?
+                        ds.push("`")?
+                    } else if site.indirect {
+                        ds.push("calls a `")?
+                        match site.via {
+                            Some(vt) => put_type(ts, ds, vt, &mut sb)?,
+                            None => ds.push("None")?,
+                        }
+                        ds.push("` value, which may be `")?
+                        put_fn_name(c, ds, fnat(g, w))?
+                        ds.push("`")?
+                    } else {
+                        ds.push("`")?
+                        put_fn_name(c, ds, fnat(g, v))?
+                        ds.push("` calls `")?
+                        put_fn_name(c, ds, fnat(g, w))?
+                        ds.push("`")?
+                    }
+                    al(void, secondary.push(Label { span: sp, message: ds.since(m) }))?
+                },
+                None => {},
+            }
+        }
+    }
+    let cl = closing ?? return Err(Abort.Internal)
+    let mm = ds.mark()
+    ds.push("recursion in safe code: ")?
+    if path.len() == 1 {
+        fn_label(c, ds, fnat(g, start))?
+        ds.push(" calls itself")?
+    } else {
+        ds.push_text(chain)?
+    }
+    let msg = ds.since(mm)
+    let ml = ds.mark()
+    if cl.is_view {
+        ds.push("calls `")?
+        put_view(c, ts, ds, cl, &mut sb)?
+        ds.push("` through a view, which may be `")?
+        put_fn_name(c, ds, fnat(g, start))?
+        ds.push("`")?
+    } else if cl.indirect {
+        ds.push("calls a `")?
+        match cl.via {
+            Some(vt) => put_type(ts, ds, vt, &mut sb)?,
+            None => ds.push("None")?,
+        }
+        ds.push("` value, which may be `")?
+        put_fn_name(c, ds, fnat(g, start))?
+        ds.push("`")?
+    } else {
+        ds.push("calls `")?
+        put_fn_name(c, ds, fnat(g, start))?
+        ds.push("` again")?
+    }
+    let label = ds.since(ml)
+    if not cl.is_view and cl.indirect {
+        match cl.taken_at {
+            Some(ta) => {
+                let m = ds.mark()
+                ds.push("the address of `")?
+                put_fn_name(c, ds, fnat(g, start))?
+                ds.push("` is taken here")?
+                al(void, secondary.push(Label { span: ta, message: ds.since(m) }))?
+            },
+            None => {},
+        }
+    }
+    let help = ds.text(
+        "safe code may not recurse (spec 5.5): mark a function of the cycle `@recursive(max_depth = N)` (it must return `!T`; a call deeper than N returns `error.StackExhausted`), make one an `unsafe fn` or write the call in an `unsafe` block (the depth is then yours to bound), or use a loop (decisions D-127)",
+    )?
+    let r = ds.error_full(
+        "P006",
+        msg,
+        cl.span,
+        label,
+        secondary.as_slice(),
+        notes.as_slice(),
+        Some(help),
+    )
+    path.deinit()
+    shown.deinit()
+    sb.deinit()
+    notes.deinit()
+    secondary.deinit()
+    let _ = r?
+    Ok({})
+}
