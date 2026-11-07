@@ -103,7 +103,7 @@ class Formats(unittest.TestCase):
         cases = [
             (["build", "--emit-ast", f], "error: `--emit-ast` is not valid with `build` (use `check --emit-ast`)"),
             (["check", "--emit-tokens", "--emit-ast", f],
-             "error: only one of `--emit-tokens`, `--emit-ast` and `--dump-modules` can be given"),
+             "error: only one of `--emit-tokens`, `--emit-ast`, `--dump-modules` and `--dump-hir` can be given"),
             (["check", "--dump-modules", "--dump-cir", f], "error: `--dump-modules` cannot be combined with `--dump-cir`"),
             (["test", "--emit-tokens", f], "error: `--emit-tokens` is not valid with `test` (use `check --emit-tokens`)"),
         ]

@@ -13,10 +13,11 @@ charmc/PORTED.md the slices done), and charmc did not stop at I002 ("not
 ported yet").  charmi0's I001 and charmc's I001 / I002 are never a pass.
 
 Modes: ``tokens`` (``check --emit-tokens``), ``ast`` (``check --emit-ast``),
-``modules`` (``check --dump-modules``), ``check``, ``cir`` (``check
+``modules`` (``check --dump-modules``), ``hir`` (``check --dump-hir``,
+8g's dump; compared from 8i), ``check``, ``cir`` (``check
 --dump-cir``), ``run`` (``run`` at -O0), ``cli`` (tests/charmc/cli/*.txt);
 ``ir`` (``build --emit-llvm=PATH --stop-after=llvm-ir``) arrives with 8v,
-``hir`` / ``layouts`` with 8g / 8i.  Per corpus case the harness compares
+``layouts`` with 8i.  Per corpus case the harness compares
 ``check``, the deepest eligible dump mode and, for a run test, ``run``.
 
 tests/charmc/parity.txt is a ratchet: each listed ``MODE CASE`` must pass
@@ -76,9 +77,9 @@ COMPILE_TIMEOUT = 120.0
 BATCH_TIMEOUT = 30.0
 BATCH_SIZE = 50
 
-MODES = ("tokens", "ast", "modules", "check", "cir", "run", "cli", "ir")
+MODES = ("tokens", "ast", "modules", "hir", "check", "cir", "run", "cli", "ir")
 # The dump modes from the shallowest to the deepest.
-DUMP_ORDER = ("tokens", "ast", "modules", "cir")
+DUMP_ORDER = ("tokens", "ast", "modules", "hir", "cir")
 # The stages every case of a mode reaches: a mode none of whose cases can
 # be eligible needs no reference run (8b: `lex` is not ported, so nothing
 # of the corpus is).
@@ -86,6 +87,7 @@ MODE_MIN_STAGES = {
     "tokens": ["lex"],
     "ast": ["parse_user"],
     "modules": ["parse_user", "resolve"],
+    "hir": ["parse_user", "resolve", "sema"],
     "check": ["parse_user", "resolve", "sema"],
     "cir": ["parse_user", "resolve", "sema", "lower"],
     "run": ["parse_user", "resolve", "sema", "lower", "cg_irbuild", "link"],
@@ -323,6 +325,8 @@ class Case:
             return ["check", "--emit-ast"] + f
         if mode == "modules":
             return ["check", "--dump-modules"] + f
+        if mode == "hir":
+            return ["check", "--dump-hir"] + f
         if mode == "check":
             return ["check"] + f
         if mode == "cir":

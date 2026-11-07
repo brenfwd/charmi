@@ -126,11 +126,11 @@ commands:
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
       front end and CIR checks only (no code generation)
-  check [FILE...] --emit-tokens|--emit-ast|--dump-modules   (also `test [FILE|DIR] --dump-modules`)
-      print FILE's tokens (lex only), its syntax tree (parse only) or the
-      module graph (through resolve) on stdout, in the formats of
-      docs/internals.md "charmc and the differential harness"; several
-      FILEs each under a `== FILE` line
+  check [FILE...] --emit-tokens|--emit-ast|--dump-modules|--dump-hir   (also `test [FILE|DIR] --dump-modules`)
+      print FILE's tokens (lex only), its syntax tree (parse only), the
+      module graph (through resolve) or its HIR (through sema) on stdout,
+      in the formats of docs/internals.md "charmc and the differential
+      harness"; several FILEs each under a `== FILE` line
 
   --no-cache (build, run, check, test): neither read nor write the build cache
   ($XDG_CACHE_HOME/charmi0; also CHARMI0_NO_CACHE=1).  The cache holds parsed
@@ -477,10 +477,10 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.no_cache = True
         elif a == "--dump-cir":
             args.dump_cir = True
-        elif a == "--emit-tokens" or a == "--emit-ast" or a == "--dump-modules":
+        elif a == "--emit-tokens" or a == "--emit-ast" or a == "--dump-modules" or a == "--dump-hir":
             kind = DUMP_FLAGS[a]
             if args.dump != "" and args.dump != kind:
-                raise UsageError("only one of `--emit-tokens`, `--emit-ast` and `--dump-modules` can be given")
+                raise UsageError("only one of `--emit-tokens`, `--emit-ast`, `--dump-modules` and `--dump-hir` can be given")
             args.dump = kind
         elif a == "--main-stack" or a.startswith("--main-stack="):
             if a == "--main-stack":
@@ -631,7 +631,7 @@ def targets_macos(triple: str) -> bool:
 
 # The dump flags of `check` (phase 8b, decisions D-482) and `Options.dump`'s
 # value for each.
-DUMP_FLAGS = {"--emit-tokens": "tokens", "--emit-ast": "ast", "--dump-modules": "modules"}
+DUMP_FLAGS = {"--emit-tokens": "tokens", "--emit-ast": "ast", "--dump-modules": "modules", "--dump-hir": "hir"}
 
 
 def dump_flag(kind: str) -> str:

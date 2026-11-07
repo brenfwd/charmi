@@ -180,7 +180,8 @@ class Options:
         self.use_cache = False
         # Phase 8b (D-482): `--emit-tokens` ("tokens": lex only),
         # `--emit-ast` ("ast": parse only), `--dump-modules` ("modules":
-        # through resolve) stop there and leave the dump in `Result.dump`.
+        # through resolve), `--dump-hir` ("hir": through sema, phase 8g) stop
+        # there and leave the dump in `Result.dump`.
         self.dump = ""
 
     def target(self) -> "targets.TargetInfo":
@@ -1298,6 +1299,17 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
         if not parsed:
             return res
         resolved = run_stage("resolve", res, opts, diags)
+        if opts.dump == "hir":
+            # Through sema (phase 8g, D-680): the HIR sema made, despite its
+            # errors unless the error limit stopped it.
+            if not resolved:
+                return res
+            checked = run_stage("sema", res, opts, diags)
+            if res.hprog is not None and not res.aborted:
+                from . import hir
+                res.dump = hir.format_program(res.hprog)
+            res.ok = checked and not diags.has_errors
+            return res
         if res.scope is not None and not res.aborted:
             res.dump = modules_dump(res, opts)
         res.ok = resolved

@@ -4500,7 +4500,16 @@ charmc/CONVENTIONS.md) is compared with charmi0 case by case by
   / ` implicit` for the test runner's extra files and std.testing; `test
   --dump-modules` shows the test executable's graph. Paths are `$STD/...`
   below the standard library and `$ROOT/...` below the working directory
-  (`resolve.dump_path`). Goldens: tests/charmc/goldens/ (test_dumps.py).
+  (`resolve.dump_path`). `--dump-hir` (phase 8g, D-680) runs through sema
+  and prints `hir.format_program`: one pretty-printed list per top-level
+  entry in `HProgram` order (functions, externs, structs, main, link_libs,
+  enums, prechecks, vtables, tests, ...); a node is `(Kind@line:col TYPE
+  required-fields... (field value)...)` -- the class name without `H`, the
+  type for an expression or pattern, defaulted fields only when not at their
+  default; locals `name#id` (a function's `locals` in full), `fn:NAME` /
+  `extern:NAME` / `vtable:NAME`, `Kind@line:col` for a reference to a node
+  printed elsewhere (`break` targets, unsafe blocks), `#Class` for comptime
+  objects. Goldens: tests/charmc/goldens/ (test_dumps.py).
 * **Reached stages.** `charmi0.phases` tracks, always, the stages begun
   (`stage_X` is `X`; `project.file` is the project stage of a FILE with no
   charmi.toml above it; `lower` / `linearity` / `borrow` also from sema's

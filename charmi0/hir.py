@@ -1884,3 +1884,213 @@ def unsafe_sites(prog: HProgram) -> list[UnsafeSite]:
         if in_const[key] > site.copies:
             site.copies = in_const[key]
     return out
+
+
+# ---------------------------------------------------------------------------
+# The HIR dump (`check --dump-hir`, phase 8g, decisions D-680)
+
+# Fields that refer to a node printed elsewhere: printed as ``Kind@L:C``.
+HIR_REF_FIELDS = {("HBreak", "target"), ("HContinue", "target"), ("HFunction", "unsafe_blocks")}
+HIR_DUMP_WIDTH = 100
+
+
+class HirPending:
+    """A node ``hir_tree`` has not expanded yet (``ref``: printed as a
+    reference; ``full_local``: an ``HLocal`` printed with its fields)."""
+
+    def __init__(self, obj: object, full_local: bool = False):
+        self.obj = obj
+        self.full_local = full_local
+
+
+def hir_span(sp: object) -> str:
+    if sp is None:
+        return "_"
+    return f"{sp.line}:{sp.col}"
+
+
+def hir_head(o: object) -> str:
+    name = type(o).__name__
+    if name.startswith("H"):
+        name = name[1:]
+    sp = getattr(o, "span", None)
+    if sp is None:
+        return name
+    return name + "@" + hir_span(sp)
+
+
+def hir_atom(v: object, ref: bool) -> object:
+    """A field value: an atom, a list, or a ``HirPending`` child."""
+    from . import types as T
+    from .diagnostics import Span as DSpan
+    from .lexer import dump_value
+    if v is None:
+        return "_"
+    if isinstance(v, (bool, int, float, str, bytes)):
+        return dump_value(v)
+    if isinstance(v, T.Type):
+        return str(v)
+    if isinstance(v, DSpan):
+        return hir_span(v)
+    if isinstance(v, HLocal):
+        return f"{v.name}#{v.id}"
+    if isinstance(v, HFunction):
+        return "fn:" + v.name
+    if isinstance(v, HExtern):
+        return "extern:" + v.name
+    if isinstance(v, HVTable):
+        return "vtable:" + v.name
+    if isinstance(v, (list, tuple)):
+        return [hir_atom(x, ref) for x in v]
+    if isinstance(v, (HExpr, HStmt, HPattern, HMatchArm, HQuoteTok, HQuoteGroup, HQuoteSplice,
+                      HQuoteRepeat, MacroOrigin)):
+        if ref:
+            return hir_head(v)
+        return HirPending(v)
+    return "#" + type(v).__name__
+
+
+def hir_fields_tree(o: object, t: list, skip: tuple[str, ...]) -> None:
+    """``o``'s fields in declaration order: the required ones positional,
+    the defaulted ones as ``(name value)`` when not at their default."""
+    import dataclasses
+    cls = type(o).__name__
+    for f in dataclasses.fields(o):
+        if f.name in skip:
+            continue
+        v = getattr(o, f.name)
+        ref = (cls, f.name) in HIR_REF_FIELDS
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+            if cls == "HFunction" and f.name == "params":
+                t.append([hir_atom(x, False) for x in v])
+            else:
+                t.append(hir_atom(v, ref))
+            continue
+        if f.default_factory is not dataclasses.MISSING:
+            dflt = f.default_factory()
+        else:
+            dflt = f.default
+        if type(v) is type(dflt) and v == dflt:
+            continue
+        if v is None and dflt is None:
+            continue
+        if cls == "HFunction" and f.name == "locals":
+            t.append(["locals"] + [HirPending(x, True) for x in v])
+            continue
+        t.append([f.name, hir_atom(v, ref)])
+
+
+def hir_tree(o: object, full_local: bool) -> object:
+    if isinstance(o, HLocal):
+        t: list = [f"local {o.name}#{o.id}", str(o.ty)]
+        if o.mutable:
+            t.append("mut")
+        if o.is_param:
+            t.append("param")
+        if o.topic:
+            t.append("topic")
+        if o.hygiene != 0:
+            t.append(f"hygiene={o.hygiene}")
+        return t
+    t = [hir_head(o)]
+    skip: tuple[str, ...] = ("span",)
+    if isinstance(o, (HExpr, HPattern)):
+        t.append(str(o.ty))
+        skip = ("span", "ty")
+    elif isinstance(o, HFunction):
+        t = ["fn", dump_text(o.name)]
+        skip = ("name", "span")
+    hir_fields_tree(o, t, skip)
+    return t
+
+
+def dump_text(s: str) -> str:
+    from .lexer import dump_value
+    return dump_value(s)
+
+
+def hir_expand(top: list) -> list:
+    """Expands every ``HirPending`` in ``top`` (a work list, no recursion)."""
+    work: list[list] = [top]
+    while len(work) > 0:
+        lst = work.pop()
+        i = 0
+        while i < len(lst):
+            x = lst[i]
+            if isinstance(x, HirPending):
+                x = hir_tree(x.obj, x.full_local)
+            lst[i] = x
+            if isinstance(x, list):
+                work.append(x)
+            i += 1
+    return top
+
+
+def program_trees(prog: HProgram) -> list:
+    """The top-level entries of the HIR dump, in ``HProgram`` order."""
+    out: list = []
+    for fn in prog.functions:
+        out.append(HirPending(fn))
+    for ext in prog.externs:
+        t: list = ["extern", dump_text(ext.name), [str(p) for p in ext.params], str(ext.ret)]
+        if ext.variadic:
+            t.append("variadic")
+        if ext.abi != "c":
+            t.append(["abi", dump_text(ext.abi)])
+        if ext.stack_hint != -1:
+            t.append(["stack_hint", str(ext.stack_hint)])
+        out.append(t)
+    for st in prog.structs:
+        out.append(["struct", str(st)])
+    if prog.main is not None:
+        out.append(["main", dump_text(prog.main.name)])
+    if len(prog.link_libs) > 0:
+        out.append(["link_libs"] + [dump_text(s) for s in prog.link_libs])
+    for en in prog.enums:
+        out.append(["enum", str(en)])
+    if not prog.lowerable:
+        out.append(["lowerable", "false"])
+    for fn in prog.prechecks:
+        out.append(["precheck", HirPending(fn)])
+    for vt in prog.vtables:
+        t = ["vtable", dump_text(vt.name), str(vt.concrete),
+             ["methods"] + [hir_atom(m, True) for m in vt.methods],
+             ["method_names"] + [dump_text(n) for n in vt.method_names],
+             ["consts"] + [HirPending(c) for c in vt.consts],
+             ["const_names"] + [dump_text(n) for n in vt.const_names],
+             ["embeds"] + [hir_atom(e, True) for e in vt.embeds]]
+        if vt.has_consumers:
+            t.append(["consumers"] + [hir_atom(m, True) for m in vt.consumers])
+            t.append(["consumer_names"] + [dump_text(n) for n in vt.consumer_names])
+        out.append(t)
+    for ts in prog.tests:
+        out.append(["test", dump_text(ts.name), dump_text(ts.module), "fn:" + ts.function.name, hir_span(ts.span)])
+    if prog.test_main is not None:
+        out.append(["test_main", dump_text(prog.test_main.name)])
+    for fn in prog.pub_const_fns:
+        out.append(["pub_const_fn", dump_text(fn.name)])
+    for path, real, size in prog.embedded_files:
+        out.append(["embedded_file", dump_text(path), str(size)])
+    for b in prog.const_unsafe_blocks:
+        out.append(["const_unsafe_block", hir_head(b)])
+    return out
+
+
+def format_program(prog: HProgram) -> str:
+    """`check --dump-hir` (phase 8g, decisions D-680): one S-expression
+    per top-level entry (``program_trees``), pretty-printed like
+    ``--emit-ast`` (``parser.format_pretty``, width 100).  A node is
+    ``Kind@LINE:COL`` (the class name without its ``H``), its type for an
+    expression or pattern, its required fields in declaration order, then
+    each defaulted field not at its default as ``(name value)``.  Values:
+    ``lexer.dump_value`` for scalars and text, ``str`` of a type,
+    ``LINE:COL`` of a span, ``name#id`` of a local (a function's
+    ``locals`` in full), ``fn:NAME`` / ``extern:NAME`` / ``vtable:NAME``
+    for a function, extern or table, ``Kind@LINE:COL`` for a reference to
+    a node printed elsewhere (a ``break`` target, a function's unsafe
+    blocks), ``#Class`` for comptime objects."""
+    from .parser import format_pretty
+    out: list[str] = []
+    for t in hir_expand(program_trees(prog)):
+        out.append(format_pretty(t, 0, HIR_DUMP_WIDTH) + "\n")
+    return "".join(out)
