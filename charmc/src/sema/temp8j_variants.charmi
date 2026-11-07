@@ -19,8 +19,13 @@ import sema.calls
 import sema.core
 import sema.expr
 import sema.fnbody
+import sema.embed_tests
+import sema.helpers
 import sema.layout_checks
+import sema.pattern
+import sema.pending
 import sema.state
+import std.mem
 import sema.state.Checker
 import sema.stub
 import sema.temp8j_coerce.ExprId
@@ -49,21 +54,40 @@ pub fn arg(ck: &mut Checker, bc: &mut BodyChecker, a: Args, i: u32) NodeId {
 
 /// TEMP(8e): the span of AST node `n`.
 pub fn node_span(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Span {
-    Span { file: 0, start: 0, end: 0, expansion: 0 }
+    ck.ast.span(ast.NodeId { i: n }) ?? Span { file: 0, start: 0, end: 0, expansion: 0 }
 }
 
 /// TEMP(8e): `n` is an `ast.Call`: its arguments.
-pub fn call_args(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) ?Args { None }
+pub fn call_args(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) ?Args {
+    let node = ck.ast.get(ast.NodeId { i: n }) ?? return None
+    match node.kind {
+        ast.Kind.Call(c) => Some(Args { start: c.args.start, len: c.args.len }),
+        _ => None,
+    }
+}
 
 /// TEMP(8e): `n` is `ast.Name` `ident` (after `unparen`).
-pub fn is_name(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId, ident: []u8) bool { false }
+pub fn is_name(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId, ident: []u8) bool {
+    let u = helpers.unparen(&ck.ast, ast.NodeId { i: n })
+    let node = ck.ast.get(u) ?? return false
+    match node.kind {
+        ast.Kind.Name(nm) => mem.eql(u8, ck.ast.name(nm.ident), ident),
+        _ => false,
+    }
+}
 
 /// TEMP(8h): `self.type_path(a) is not None or is_type_syntax(a)` or
 /// `self.c.is_type_like(a, owner, scope)`.
-pub fn is_type_arg(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!bool { Ok(false) }
+pub fn is_type_arg(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!bool {
+    let a = ast.NodeId { i: n }
+    if pending.type_path_opt(ck, bc, a)?.is_some() { return Ok(true) }
+    Ok(pending.is_type_syntax(ck, bc, a) or pending.is_type_like(ck, bc, a))
+}
 
 /// TEMP(8h): `needs_expected_type(a)`.
-pub fn needs_expected_type(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) bool { false }
+pub fn needs_expected_type(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) bool {
+    embed_tests.needs_expected_type(&ck.ast, ast.NodeId { i: n })
+}
 
 /// TEMP(8h): `self.scope.lookup(name) is None and self.c.lookup_name(name,
 /// None) is None`.
@@ -417,20 +441,74 @@ pub fn check_variant_pat_dot(
     ty: TypeId,
     mode: []u8,
 ) Abort!PatId {
-    stub.not_ported(ck, "temp8j_variants.check_variant_pat_dot")?
-    Err(Abort.CompileError)
+    let n = *(ck.ast.get(ast.NodeId { i: p }) ?? return Err(Abort.Internal))
+    let ep = match n.kind {
+        ast.Kind.EnumPat(x) => x,
+        _ => return Err(Abort.Internal),
+    }
+    let pn = *(ck.ast.get(ep.path) ?? return Err(Abort.Internal))
+    let f = match pn.kind {
+        ast.Kind.Field(x) => x,
+        _ => return Err(Abort.Internal),
+    }
+    var m = pending.ForMode.Value
+    if mem.eql(u8, mode, "ref") { m = pending.ForMode.Ref }
+    if mem.eql(u8, mode, "mut") { m = pending.ForMode.Mut }
+    pattern.check_variant_pat(ck, bc, n.span, None, pattern.VariantHow.Dot, f.name, ep.sub, ty, m, f.name_span)
 }
 
 /// TEMP(8k): `self.bind_error_names(sub)` of an `ast.EnumPat`'s sub-pattern.
-pub fn bind_error_names_of(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!void { Ok({}) }
+pub fn bind_error_names_of(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!void {
+    let n = match ck.ast.get(ast.NodeId { i: p }) {
+        Some(x) => *x,
+        None => return Ok({}),
+    }
+    match n.kind {
+        ast.Kind.EnumPat(ep) => match ep.sub {
+            Some(sub) => pattern.bind_error_names(ck, bc, sub),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
 
 /// TEMP(8e): an `ast.EnumPat` `p` with path `error.Name`: the name and spans.
 pub fn enum_pat_parts(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) (Text, Span) {
-    (Text { start: 0, len: 0 }, Span { file: 0, start: 0, end: 0, expansion: 0 })
+    let z = Span { file: 0, start: 0, end: 0, expansion: 0 }
+    let e = Text { start: 0, len: 0 }
+    let n = match ck.ast.get(ast.NodeId { i: p }) {
+        Some(x) => *x,
+        None => return (e, z),
+    }
+    match n.kind {
+        ast.Kind.EnumPat(ep) => {
+            let pn = match ck.ast.get(ep.path) {
+                Some(x) => *x,
+                None => return (e, n.span),
+            }
+            match pn.kind {
+                ast.Kind.Field(f) => match state.sym_text(ck, f.name) {
+                    Ok(t) => (t, n.span),
+                    Err(_) => (e, n.span),
+                },
+                _ => (e, n.span),
+            }
+        },
+        _ => (e, z),
+    }
 }
 
 /// TEMP(8e): `p` is an `ast.BindPat`: its name.
-pub fn bind_pat_name(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) ?Text { None }
+pub fn bind_pat_name(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) ?Text {
+    let n = ck.ast.get(ast.NodeId { i: p }) ?? return None
+    match n.kind {
+        ast.Kind.BindPat(b) => match state.sym_text(ck, b.name) {
+            Ok(t) => Some(t),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
 
 /// TEMP(8h): `ERR`, the error type.
 pub fn err_type(ck: &mut Checker, bc: &mut BodyChecker) TypeId { core.ERR }
