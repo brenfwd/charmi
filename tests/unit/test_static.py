@@ -118,6 +118,8 @@ def make_fake_libc(path: str, arch: str = "x86_64", extra: tuple[str, ...] = (),
 
 
 FAKE_HEADERS = {
+    # the C malloc probe (phase 7h, D-519): `free` only, so `free_sized` is not used
+    "stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid free(void *);\n",
     "errno.h": "int *__llvm_libc_errno(void);\n#define errno (*__llvm_libc_errno())\n",
     "spawn.h": ("typedef struct { void *a; } posix_spawn_file_actions_t;\nint posix_spawn(void);\n"
                 "int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *, const char *);\n"),
