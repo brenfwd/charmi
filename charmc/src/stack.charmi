@@ -13,6 +13,10 @@
 //   of the diagnostics' pool).
 // - Byte counts are i128 (charmi0's ints).
 
+import callgraph as cg
+import callgraph.CallGraph
+import callgraph.Callee
+import callgraph.Edge
 import cir
 import cir.Cir
 import cir.FnId
@@ -28,10 +32,7 @@ import std.mem
 import std.mem.Allocator
 import support.intern.Interner
 import support.intern.Name
-import temp8w_callgraph as cg
-import temp8w_callgraph.CallGraph
-import temp8w_callgraph.Callee
-import temp8w_callgraph.Edge
+import types.Types
 
 const NONE: u32 = 0xffff_ffff
 
@@ -142,7 +143,7 @@ fn fill_b(xs: &mut List(bool), n: u32) Abort!void {
 }
 
 fn func_of(c: &Cir, g: &CallGraph, i: u32) Abort!cir.Function {
-    Ok(*(c.func(cg.fn_of(g, i)) ?? return Err(Abort.Internal)))
+    Ok(*(c.func(fn_of(g, i)) ?? return Err(Abort.Internal)))
 }
 
 // port-partial: callgraph.frame_table (8w in progress)
@@ -156,7 +157,7 @@ pub fn frame_table(
     frames: &Frames,
     out: &mut List(i128),
 ) Abort!void {
-    let n = cg.count(g)
+    let n = count(g)
     fill_i(out, n, 0)?
     var by_symbol = Interner.init(alloc)
     errdefer by_symbol.deinit()
@@ -220,11 +221,102 @@ fn lookup(names: &Interner, idx: &Map(u32, u32), sym: []u8) i64 {
 }
 
 // port-partial: callgraph.extern_stack (8w in progress)
-pub fn extern_stack(c: &Cir, e: u32) i128 {
-    let x = c.extern_fn(e) ?? return DEFAULT_EXTERN_STACK
-    if x.stack_hint >= 0 { return x.stack_hint as i128 }
+pub fn extern_stack(c: &Cir, e: Callee) i128 {
+    let h = stack_hint_of(c, e)
+    if h >= 0 { return h as i128 }
     DEFAULT_EXTERN_STACK
 }
+
+// An extern's `@stack_hint` (-1: none).
+fn stack_hint_of(c: &Cir, e: Callee) i64 {
+    match e {
+        Callee.Extern(x) => match c.extern_fn(x) {
+            Some(f) => f.stack_hint,
+            None => -1,
+        },
+        Callee.Special(k) => cg.special_stack_hint(k),
+        Callee.Fn(_) => -1,
+    }
+}
+
+// An edge's callee with a Charmi function as its graph index.
+const Tgt = enum {
+    Fn(u32),
+    Ext(Callee),
+}
+
+fn tgt(g: &CallGraph, c: Callee) Tgt {
+    match c {
+        Callee.Fn(f) => match g.index_of(f) {
+            Some(i) => Tgt.Fn(i),
+            None => Tgt.Ext(c),
+        },
+        _ => Tgt.Ext(c),
+    }
+}
+
+fn fmt_b(ds: &mut Diagnostics, n: i128) Abort!void { cg.fmt_bytes(ds, n.truncate(u64)) }
+
+// ---- the graph and adjacency helpers (CSR) ----
+
+fn count(g: &CallGraph) u32 { g.len() }
+
+fn fn_of(g: &CallGraph, i: u32) FnId { *(g.functions.get(i as usize) ?? return cir.NONE) }
+
+fn edge_range(g: &CallGraph, i: u32) (u32, u32) {
+    let a = *(g.e_start.get(i as usize) ?? return (0, 0))
+    let b = *(g.e_start.get((i +% 1) as usize) ?? return (a, a))
+    (a, b)
+}
+
+fn edge(g: &CallGraph, k: u32) ?Edge {
+    match g.edges.get(k as usize) {
+        Some(e) => Some(*e),
+        None => None,
+    }
+}
+
+fn switches(g: &CallGraph, i: u32) bool { *(g.switches.get(i as usize) ?? return false) }
+
+fn callees(g: &CallGraph, i: u32, out: &mut List(u32)) Abort!void { g.callees(i, out) }
+
+const Adj = linear struct {
+    starts: List(u32),
+    items: List(u32),
+}
+
+fn adj(alloc: Allocator) Adj { Adj { starts: List(u32).init(alloc), items: List(u32).init(alloc) } }
+
+fn adj_free(a: Adj) void {
+    let Adj { starts, items } = a
+    starts.deinit()
+    items.deinit()
+}
+
+fn adj_row(a: &mut Adj) Abort!void { oom(a.starts.push(a.items.len().truncate(u32))) }
+
+fn adj_end(a: &mut Adj) Abort!void { oom(a.starts.push(a.items.len().truncate(u32))) }
+
+fn adj_push(a: &mut Adj, x: u32) Abort!void { oom(a.items.push(x)) }
+
+fn adj_rows(a: &Adj) u32 {
+    let n = a.starts.len()
+    if n == 0 { 0 } else { (n -% 1).truncate(u32) }
+}
+
+const NO_U32: [0]u32 = []
+
+fn adj_of(a: &Adj, v: u32) []u32 {
+    let s = *(a.starts.get(v as usize) ?? return &NO_U32)
+    let e = *(a.starts.get((v +% 1) as usize) ?? return &NO_U32)
+    a.items.as_slice().slice(s as usize, e as usize) ?? &NO_U32
+}
+
+fn sccs(alloc: Allocator, succ: &Adj, out: &mut Adj) Abort!void {
+    cg.sccs(alloc, adj_rows(succ), &succ.starts, &succ.items, &mut out.starts, &mut out.items)
+}
+
+fn is_cyclic(comp: []u32, succ: &Adj) bool { cg.is_cyclic(comp, &succ.starts, &succ.items) }
 
 // port-partial: callgraph.Bound (8w in progress)
 /// The deepest stack below (and including) a function: `total` bytes;
@@ -272,7 +364,7 @@ pub fn sb_free(sb: StackBounds) void {
 // port-partial: callgraph.StackBounds.frame (8w in progress)
 pub fn frame(sb: &StackBounds, g: &CallGraph, i: u32) i128 {
     let f = get_i(&sb.frames, i)
-    if cg.switches(g, i) { return f +% FRAME_OVERHEAD +% FIBER_SWITCH_FRAME }
+    if switches(g, i) { return f +% FRAME_OVERHEAD +% FIBER_SWITCH_FRAME }
     f +% FRAME_OVERHEAD
 }
 
@@ -284,17 +376,17 @@ fn bound_mut(sb: &mut StackBounds, i: u32) Abort!&mut Bound {
 
 fn comp_of(sb: &StackBounds, i: u32) i64 { *(sb.comp_of.get(i as usize) ?? return -1) }
 
-fn succ_of(alloc: Allocator, g: &CallGraph, succ: &mut cg.Adj) Abort!void {
+fn succ_of(alloc: Allocator, g: &CallGraph, succ: &mut Adj) Abort!void {
     var row = List(u32).init(alloc)
     errdefer row.deinit()
     var i: u32 = 0
-    while i < cg.count(g) {
-        cg.callees(g, i, &mut row)?
-        cg.adj_row(succ)?
-        for x in row.as_slice() { cg.adj_push(succ, x)? }
+    while i < count(g) {
+        callees(g, i, &mut row)?
+        adj_row(succ)?
+        for x in row.as_slice() { adj_push(succ, x)? }
         i = i +% 1
     }
-    cg.adj_end(succ)?
+    adj_end(succ)?
     row.deinit()
     Ok({})
 }
@@ -310,11 +402,11 @@ pub fn compute_bounds(
     extern_extra: i128,
     ds: &mut Diagnostics,
 ) Abort!void {
-    let n = cg.count(g)
+    let n = count(g)
     sb.bounds.clear()
     sb.comp_of.clear()
-    var succ = cg.adj(alloc)
-    errdefer cg.adj_free(succ)
+    var succ = adj(alloc)
+    errdefer adj_free(succ)
     succ_of(alloc, g, &mut succ)?
     var i: u32 = 0
     while i < n {
@@ -322,12 +414,12 @@ pub fn compute_bounds(
         oom(sb.comp_of.push(-1))?
         i = i +% 1
     }
-    var comps = cg.adj(alloc)
-    errdefer cg.adj_free(comps)
-    cg.sccs(alloc, &succ, &mut comps)?
+    var comps = adj(alloc)
+    errdefer adj_free(comps)
+    sccs(alloc, &succ, &mut comps)?
     var ci: u32 = 0
-    while ci < cg.adj_rows(&comps) {
-        let comp = cg.adj_of(&comps, ci)
+    while ci < adj_rows(&comps) {
+        let comp = adj_of(&comps, ci)
         for v in comp {
             let p = sb.comp_of.get_mut(v as usize) ?? return Err(Abort.Internal)
             *p = ci as i64
@@ -336,15 +428,15 @@ pub fn compute_bounds(
         var best_from: i64 = -1
         var best_edge: u32 = NONE
         for v in comp {
-            let (a, b) = cg.edge_range(g, v)
+            let (a, b) = edge_range(g, v)
             var k = a
             while k < b {
-                let e = cg.edge(g, k) ?? return Err(Abort.Internal)
+                let e = edge(g, k) ?? return Err(Abort.Internal)
                 var cost: i128 = 0
                 var skip = false
-                match e.callee {
-                    Callee.Extern(x) => { cost = extern_stack(c, x) +% extern_extra },
-                    Callee.Fn(j) => {
+                match tgt(g, e.callee) {
+                    Tgt.Ext(x) => { cost = extern_stack(c, x) +% extern_extra },
+                    Tgt.Fn(j) => {
                         if comp_of(sb, j) == ci as i64 {
                             skip = true
                         } else {
@@ -360,7 +452,7 @@ pub fn compute_bounds(
                 k = k +% 1
             }
         }
-        if not cg.is_cyclic(comp, &succ) {
+        if not is_cyclic(comp, &succ) {
             let v0 = *(comp.get(0) ?? return Err(Abort.Internal))
             let fr = frame(sb, g, v0)
             let bd = bound_mut(sb, v0)?
@@ -376,8 +468,8 @@ pub fn compute_bounds(
         }
         ci = ci +% 1
     }
-    cg.adj_free(comps)
-    cg.adj_free(succ)
+    adj_free(comps)
+    adj_free(succ)
     Ok({})
 }
 
@@ -397,7 +489,7 @@ pub fn recursion_bounds(
     exit_edge: u32,
     ds: &mut Diagnostics,
 ) Abort!void {
-    let n = cg.count(g)
+    let n = count(g)
     var counted = List(u32).init(alloc)
     errdefer counted.deinit()
     var rest = List(u32).init(alloc)
@@ -443,7 +535,7 @@ pub fn recursion_bounds(
         ds.push(")`: up to ")?
         ds.push_u64(f.max_depth)?
         ds.push(" activations of at most ")?
-        cg.fmt_bytes(ds, piece)?
+        fmt_b(ds, piece)?
         ds.push(" each (`")?
         ds.push(c.bytes(f.name))?
         ds.push("`")?
@@ -452,7 +544,7 @@ pub fn recursion_bounds(
             describe_piece(c, g, nxt, &deep_next, ds)?
         }
         ds.push("), plus one call its prologue rejects (")?
-        cg.fmt_bytes(ds, fb)?
+        fmt_b(ds, fb)?
         ds.push(")")?
         oom(head_lines.push(ds.since(m)))?
     }
@@ -472,7 +564,7 @@ pub fn recursion_bounds(
             ds.push("`")?
             ds.push(c.bytes(f.name))?
             ds.push("` before the recursion: ")?
-            cg.fmt_bytes(ds, pre)?
+            fmt_b(ds, pre)?
             ds.push(" (")?
             describe_piece(c, g, v as i64, &deep_next, ds)?
             ds.push(")")?
@@ -505,15 +597,15 @@ pub fn recursion_bounds(
 /// `deep` has), without repeats.
 pub fn rest_callees(g: &CallGraph, v: u32, deep: &List(i128), out: &mut List(u32)) Abort!void {
     out.clear()
-    let (a, b) = cg.edge_range(g, v)
+    let (a, b) = edge_range(g, v)
     var k = a
     while k < b {
-        let e = cg.edge(g, k) ?? return Err(Abort.Internal)
-        match e.callee {
-            Callee.Fn(j) => {
+        let e = edge(g, k) ?? return Err(Abort.Internal)
+        match tgt(g, e.callee) {
+            Tgt.Fn(j) => {
                 if get_i(deep, j) >= 0 and not contains(out.as_slice(), j) { oom(out.push(j))? }
             },
-            Callee.Extern(_) => {},
+            Tgt.Ext(_) => {},
         }
         k = k +% 1
     }
@@ -542,7 +634,7 @@ pub fn rest_depths(
     lines: &mut List(Text),
     ds: &mut Diagnostics,
 ) Abort!void {
-    let n = cg.count(g)
+    let n = count(g)
     var local = List(i128).init(alloc)
     errdefer local.deinit()
     fill_i(&mut local, n, -1)?
@@ -551,42 +643,42 @@ pub fn rest_depths(
         set_i(&mut local, v, k as i128)?
         k = k +% 1
     }
-    var succ = cg.adj(alloc)
-    errdefer cg.adj_free(succ)
+    var succ = adj(alloc)
+    errdefer adj_free(succ)
     var row = List(u32).init(alloc)
     errdefer row.deinit()
     for v in rest {
         row.clear()
-        let (a, b) = cg.edge_range(g, v)
+        let (a, b) = edge_range(g, v)
         var q = a
         while q < b {
-            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
-            match e.callee {
-                Callee.Fn(j) => {
+            let e = edge(g, q) ?? return Err(Abort.Internal)
+            match tgt(g, e.callee) {
+                Tgt.Fn(j) => {
                     let lj = get_i(&local, j)
                     if lj >= 0 and not contains(row.as_slice(), lj.truncate(u32)) {
                         oom(row.push(lj.truncate(u32)))?
                     }
                 },
-                Callee.Extern(_) => {},
+                Tgt.Ext(_) => {},
             }
             q = q +% 1
         }
-        cg.adj_row(&mut succ)?
-        for x in row.as_slice() { cg.adj_push(&mut succ, x)? }
+        adj_row(&mut succ)?
+        for x in row.as_slice() { adj_push(&mut succ, x)? }
     }
-    cg.adj_end(&mut succ)?
+    adj_end(&mut succ)?
     var members = List(bool).init(alloc)
     errdefer members.deinit()
     fill_b(&mut members, n)?
     var part = List(u32).init(alloc)
     errdefer part.deinit()
-    var comps = cg.adj(alloc)
-    errdefer cg.adj_free(comps)
-    cg.sccs(alloc, &succ, &mut comps)?
+    var comps = adj(alloc)
+    errdefer adj_free(comps)
+    sccs(alloc, &succ, &mut comps)?
     var si: u32 = 0
-    while si < cg.adj_rows(&comps) {
-        let sub = cg.adj_of(&comps, si)
+    while si < adj_rows(&comps) {
+        let sub = adj_of(&comps, si)
         si = si +% 1
         part.clear()
         for x in sub {
@@ -599,7 +691,7 @@ pub fn rest_depths(
         var out_best: i128 = 0
         var out_next: i128 = -1
         for x in sub {
-            for y in cg.adj_of(&succ, x) {
+            for y in adj_of(&succ, x) {
                 let w = *(rest.get(y as usize) ?? return Err(Abort.Internal))
                 if not get_b(&members, w) and get_i(deep, w) > out_best {
                     out_best = get_i(deep, w)
@@ -607,7 +699,7 @@ pub fn rest_depths(
                 }
             }
         }
-        if not cg.is_cyclic(sub, &succ) {
+        if not is_cyclic(sub, &succ) {
             let x0 = *(sub.get(0) ?? return Err(Abort.Internal))
             let v = *(rest.get(x0 as usize) ?? return Err(Abort.Internal))
             set_i(deep, v, frame(sb, g, v) +% out_best)?
@@ -631,8 +723,8 @@ pub fn rest_depths(
         for v in part.as_slice() { set_b(&mut members, v, false)? }
     }
     let _ = comp
-    cg.adj_free(comps)
-    cg.adj_free(succ)
+    adj_free(comps)
+    adj_free(succ)
     local.deinit()
     row.deinit()
     members.deinit()
@@ -658,7 +750,7 @@ pub fn unchecked_depths(
     lines: &mut List(Text),
     ds: &mut Diagnostics,
 ) Abort!void {
-    let n = cg.count(g)
+    let n = count(g)
     var in_part = List(bool).init(alloc)
     errdefer in_part.deinit()
     fill_b(&mut in_part, n)?
@@ -670,15 +762,15 @@ pub fn unchecked_depths(
         if func_of(c, g, v)?.is_unsafe { set_b(&mut breakers, v, true)? }
     }
     for v in part {
-        let (a, b) = cg.edge_range(g, v)
+        let (a, b) = edge_range(g, v)
         var q = a
         while q < b {
-            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
-            match e.callee {
-                Callee.Fn(j) => if e.has_unsafe and get_b(&in_part, j) {
+            let e = edge(g, q) ?? return Err(Abort.Internal)
+            match tgt(g, e.callee) {
+                Tgt.Fn(j) => if e.has_unsafe and get_b(&in_part, j) {
                     set_b(&mut breakers, j, true)?
                 },
-                Callee.Extern(_) => {},
+                Tgt.Ext(_) => {},
             }
             q = q +% 1
         }
@@ -687,8 +779,8 @@ pub fn unchecked_depths(
     var pos = List(i128).init(alloc)
     errdefer pos.deinit()
     fill_i(&mut pos, n, -1)?
-    var inner = cg.adj(alloc)
-    errdefer cg.adj_free(inner)
+    var inner = adj(alloc)
+    errdefer adj_free(inner)
     var row = List(u32).init(alloc)
     errdefer row.deinit()
     var pk: u32 = 0
@@ -696,26 +788,26 @@ pub fn unchecked_depths(
         set_i(&mut pos, v, pk as i128)?
         pk = pk +% 1
         row.clear()
-        let (a, b) = cg.edge_range(g, v)
+        let (a, b) = edge_range(g, v)
         var q = a
         while q < b {
-            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
-            match e.callee {
-                Callee.Fn(j) => {
+            let e = edge(g, q) ?? return Err(Abort.Internal)
+            match tgt(g, e.callee) {
+                Tgt.Fn(j) => {
                     if get_b(&in_part, j) and
                         not get_b(&breakers, j) and
                         not contains(row.as_slice(), j) {
                         oom(row.push(j))?
                     }
                 },
-                Callee.Extern(_) => {},
+                Tgt.Ext(_) => {},
             }
             q = q +% 1
         }
-        cg.adj_row(&mut inner)?
-        for x in row.as_slice() { cg.adj_push(&mut inner, x)? }
+        adj_row(&mut inner)?
+        for x in row.as_slice() { adj_push(&mut inner, x)? }
     }
-    cg.adj_end(&mut inner)?
+    adj_end(&mut inner)?
     // seg[v]: the deepest piece from v through non-breakers, by an
     // iterative depth-first search (the inner graph is acyclic: P006).
     var seg = List(i128).init(alloc)
@@ -737,7 +829,7 @@ pub fn unchecked_depths(
         while work.len() > 0 {
             let (v, k) = *(work.last() ?? return Err(Abort.Internal))
             let pv = get_i(&pos, v).truncate(u32)
-            let iv = cg.adj_of(&inner, pv)
+            let iv = adj_of(&inner, pv)
             if (k as usize) < iv.len {
                 let w = *(iv.get(k as usize) ?? return Err(Abort.Internal))
                 let wl = work.len() -% 1
@@ -778,7 +870,7 @@ pub fn unchecked_depths(
             ds.push("` recurses as ")?
             ds.push(if f.is_unsafe { "an `unsafe fn`" } else { "called in an `unsafe` block" })?
             ds.push(", counted once (")?
-            cg.fmt_bytes(ds, get_i(&seg, b))?
+            fmt_b(ds, get_i(&seg, b))?
             ds.push(": ")?
             describe_piece(c, g, b as i64, &seg_next, ds)?
             ds.push("); the depth of unsafe recursion is not checked (spec 7.1)")?
@@ -797,7 +889,7 @@ pub fn unchecked_depths(
     in_part.deinit()
     breakers.deinit()
     pos.deinit()
-    cg.adj_free(inner)
+    adj_free(inner)
     row.deinit()
     seg.deinit()
     seg_next.deinit()
@@ -847,7 +939,7 @@ pub fn c_entry_extra(
     var entries = List(u32).init(alloc)
     errdefer entries.deinit()
     var i: u32 = 0
-    while i < cg.count(g) {
+    while i < count(g) {
         let f = func_of(c, g, i)?
         if f.c_abi and not f.thread_start { oom(entries.push(i))? }
         i = i +% 1
@@ -892,12 +984,12 @@ pub fn thread_body_frames(
     var cl = List(u32).init(alloc)
     errdefer cl.deinit()
     var i: u32 = 0
-    while i < cg.count(g) {
+    while i < count(g) {
         let f = func_of(c, g, i)?
         let ti = *(table.get(i as usize) ?? return Err(Abort.Internal))
         if f.thread_start and ti > tramp { tramp = ti }
         if is_packet_run(c, &f) and ti > run {
-            cg.callees(g, i, &mut cl)?
+            callees(g, i, &mut cl)?
             if contains(cl.as_slice(), entry) { run = ti }
         }
         i = i +% 1
@@ -918,11 +1010,11 @@ pub fn fiber_runs(
 ) Abort!void {
     out.clear()
     var i: u32 = 0
-    while i < cg.count(g) {
+    while i < count(g) {
         let f = func_of(c, g, i)?
         let n = c.bytes(f.name)
         if mem.starts_with(u8, n, "std.fiber.Packet(") and mem.ends_with(u8, n, ".run") {
-            cg.callees(g, i, cl)?
+            callees(g, i, cl)?
             if contains(cl.as_slice(), entry) { oom(out.push(i))? }
         }
         i = i +% 1
@@ -934,10 +1026,10 @@ pub fn fiber_runs(
 /// The note of a function on a P007 path that switches fibers (D-391,
 /// D-393), or None.
 pub fn switch_note(c: &Cir, g: &CallGraph, v: u32, ds: &mut Diagnostics) Abort!?Text {
-    if not cg.switches(g, v) { return Ok(None) }
+    if not switches(g, v) { return Ok(None) }
     var n: u64 = 0
     var i: u32 = 0
-    while i < cg.count(g) {
+    while i < count(g) {
         if func_of(c, g, i)?.max_depth > 0 { n = n +% 1 }
         i = i +% 1
     }
@@ -946,7 +1038,7 @@ pub fn switch_note(c: &Cir, g: &CallGraph, v: u32, ds: &mut Diagnostics) Abort!?
     ds.push("`")?
     ds.push(c.bytes(f.name))?
     ds.push("` switches fibers: ")?
-    cg.fmt_bytes(ds, FIBER_SWITCH_FRAME)?
+    fmt_b(ds, FIBER_SWITCH_FRAME)?
     ds.push(" of saved registers below ")?
     if n == 0 {
         ds.push("its frame")?
@@ -974,6 +1066,7 @@ pub const EntryKind = struct {
 pub fn check_stack_bounds(
     alloc: Allocator,
     c: &Cir,
+    ts: &Types,
     g: &CallGraph,
     frames: &Frames,
     entry: u32,
@@ -991,7 +1084,7 @@ pub fn check_stack_bounds(
     errdefer sb_free(sb)
     oom(sb.frames.extend_from_slice(table.as_slice()))?
     compute_bounds(alloc, c, g, &mut sb, extra, ds)?
-    let r = check_in(alloc, c, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how)
+    let r = check_in(alloc, c, ts, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how)
     sb_free(sb)
     table.deinit()
     r
@@ -1000,6 +1093,7 @@ pub fn check_stack_bounds(
 fn check_in(
     alloc: Allocator,
     c: &Cir,
+    ts: &Types,
     g: &CallGraph,
     sb: &StackBounds,
     table: []i128,
@@ -1047,7 +1141,7 @@ fn check_in(
     errdefer step_labels.deinit()
     var seen_comps = List(bool).init(alloc)
     errdefer seen_comps.deinit()
-    fill_b(&mut seen_comps, cg.count(g) +% 1)?
+    fill_b(&mut seen_comps, count(g) +% 1)?
     var v: i64 = i as i64
     while v >= 0 {
         let vv = v.truncate(u32)
@@ -1064,9 +1158,9 @@ fn check_in(
             ds.push("`")?
             ds.push(c.bytes(f.name))?
             ds.push("` (")?
-            cg.where_(ds, f.span)?
+            cg.where(ds, f.span)?
             ds.push(") recurses: ")?
-            cg.fmt_bytes(ds, bd.total -% exit_part(c, g, sb, &bd)?)?
+            fmt_b(ds, bd.total -% exit_part(c, g, sb, &bd)?)?
             ds.push(" for the recursion")?
             oom(step_notes.push(ds.since(m)))?
             var k = bd.rec_start
@@ -1079,9 +1173,9 @@ fn check_in(
             ds.push("`")?
             ds.push(c.bytes(f.name))?
             ds.push("` (")?
-            cg.where_(ds, f.span)?
+            cg.where(ds, f.span)?
             ds.push("): a frame of ")?
-            cg.fmt_bytes(ds, frame(sb, g, vv))?
+            fmt_b(ds, frame(sb, g, vv))?
             oom(step_notes.push(ds.since(m)))?
         }
         match switch_note(c, g, vv, ds)? {
@@ -1092,41 +1186,50 @@ fn check_in(
             oom(step_labels.push(None))?
             break
         }
-        let e = cg.edge(g, bd.exit) ?? return Err(Abort.Internal)
+        let e = edge(g, bd.exit) ?? return Err(Abort.Internal)
         let site = e.first
-        let cname = cg.callee_name(c, g, e.callee)
         match site.span {
             Some(sp) => {
                 let m = ds.mark()
                 ds.push("calls `")?
-                ds.push(cname)?
+                cg.put_callee_name(c, ds, e.callee)?
                 ds.push("`")?
                 oom(step_labels.push(Some(Label { span: sp, message: ds.since(m) })))?
             },
             None => oom(step_labels.push(None))?,
         }
-        let m = ds.mark()
-        cg.call_text(ds, c, g, bd.exit_from.truncate(u32), e.callee, &site)?
-        oom(step_notes.push(ds.since(m)))?
-        match e.callee {
-            Callee.Extern(x) => {
-                let ext = c.extern_fn(x) ?? return Err(Abort.Internal)
+        var sbuf = List(u8).init(alloc)
+        errdefer sbuf.deinit()
+        let ct = cg.call_text_to(
+            c,
+            ts,
+            ds,
+            fn_of(g, bd.exit_from.truncate(u32)),
+            e.callee,
+            site,
+            &mut sbuf,
+        )?
+        sbuf.deinit()
+        oom(step_notes.push(ct))?
+        match tgt(g, e.callee) {
+            Tgt.Ext(x) => {
+                let hint = stack_hint_of(c, x)
                 let m2 = ds.mark()
                 ds.push("extern `")?
-                ds.push(c.bytes(ext.name))?
-                if ext.stack_hint >= 0 {
+                cg.put_callee_name(c, ds, x)?
+                if hint >= 0 {
                     ds.push("`: ")?
-                    cg.fmt_bytes(ds, ext.stack_hint as i128)?
+                    fmt_b(ds, hint as i128)?
                     ds.push(" (its `@stack_hint`)")?
                 } else {
                     ds.push("`: assumed ")?
-                    cg.fmt_bytes(ds, DEFAULT_EXTERN_STACK)?
+                    fmt_b(ds, DEFAULT_EXTERN_STACK)?
                     ds.push(" (declare `@stack_hint(N)` on it if it needs less)")?
                 }
                 oom(step_notes.push(ds.since(m2)))?
                 break
             },
-            Callee.Fn(j) => { v = j as i64 },
+            Tgt.Fn(j) => { v = j as i64 },
         }
     }
     oom(step_start.push(step_notes.len().truncate(u32)))?
@@ -1165,26 +1268,26 @@ fn check_in(
         let site = if how.thread_site.is_some() { how.thread_site } else { ef.span }
         let m = ds.mark()
         ds.push("plus ")?
-        cg.fmt_bytes(ds, FIBER_ENTRY_FRAME)?
+        fmt_b(ds, FIBER_ENTRY_FRAME)?
         ds.push(" for the fiber's entry and ")?
-        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        fmt_b(ds, LEAF_RESERVE)?
         ds.push(" for the red zone and C library helpers: ")?
-        cg.fmt_bytes(ds, total)?
+        fmt_b(ds, total)?
         ds.push(" in all, more than the ")?
-        cg.fmt_bytes(ds, region)?
+        fmt_b(ds, region)?
         ds.push(" a stack of ")?
-        cg.fmt_bytes(ds, limit)?
+        fmt_b(ds, limit)?
         ds.push(" leaves below its ")?
-        cg.fmt_bytes(ds, FIBER_RESERVE)?
+        fmt_b(ds, FIBER_RESERVE)?
         ds.push(" reserve")?
         oom(notes.push(ds.since(m)))?
         let m1 = ds.mark()
         ds.push("the stack of this fiber may need ")?
-        cg.fmt_bytes(ds, total)?
+        fmt_b(ds, total)?
         ds.push(", more than the ")?
-        cg.fmt_bytes(ds, region)?
+        fmt_b(ds, region)?
         ds.push(" its stack of ")?
-        cg.fmt_bytes(ds, limit)?
+        fmt_b(ds, limit)?
         ds.push(" leaves")?
         let msg = ds.since(m1)
         let label = ds.text("the fiber's closure starts here")?
@@ -1204,23 +1307,23 @@ fn check_in(
         let body = thread_body_frames(alloc, c, g, table, i)?
         let m = ds.mark()
         ds.push("plus ")?
-        cg.fmt_bytes(ds, THREAD_ENTRY_FRAME +% body)?
+        fmt_b(ds, THREAD_ENTRY_FRAME +% body)?
         ds.push(
             " for the thread's entry (its trampoline and the frame holding the closure and its result) and ",
         )?
-        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        fmt_b(ds, LEAF_RESERVE)?
         ds.push(" for the red zone and C library helpers: ")?
-        cg.fmt_bytes(ds, total)?
+        fmt_b(ds, total)?
         ds.push(" in all, more than the ")?
-        cg.fmt_bytes(ds, limit)?
+        fmt_b(ds, limit)?
         ds.push(" ")?
         ds.push(limit_how)?
         oom(notes.push(ds.since(m)))?
         let m1 = ds.mark()
         ds.push("the stack of this thread may need ")?
-        cg.fmt_bytes(ds, total)?
+        fmt_b(ds, total)?
         ds.push(", more than the ")?
-        cg.fmt_bytes(ds, limit)?
+        fmt_b(ds, limit)?
         ds.push(" it is given")?
         let msg = ds.since(m1)
         let label = ds.text("the thread's closure starts here")?
@@ -1239,11 +1342,11 @@ fn check_in(
     } else {
         let m = ds.mark()
         ds.push("plus ")?
-        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        fmt_b(ds, LEAF_RESERVE)?
         ds.push(" for the red zone and C library helpers: ")?
-        cg.fmt_bytes(ds, total)?
+        fmt_b(ds, total)?
         ds.push(" in all, more than the ")?
-        cg.fmt_bytes(ds, limit)?
+        fmt_b(ds, limit)?
         ds.push(" ")?
         ds.push(limit_how)?
         oom(notes.push(ds.since(m)))?
@@ -1254,9 +1357,9 @@ fn check_in(
             ds.push("the stack of the C entry `")?
             ds.push(c.bytes(ef.name))?
             ds.push("` may need ")?
-            cg.fmt_bytes(ds, total)?
+            fmt_b(ds, total)?
             ds.push(", more than the ")?
-            cg.fmt_bytes(ds, limit)?
+            fmt_b(ds, limit)?
             ds.push(" a C caller must leave")?
             let msg = ds.since(m1)
             let help = ds.text(
@@ -1276,9 +1379,9 @@ fn check_in(
             ds.push("the stack of `")?
             ds.push(c.bytes(ef.name))?
             ds.push("` may need ")?
-            cg.fmt_bytes(ds, total)?
+            fmt_b(ds, total)?
             ds.push(", more than the main thread's ")?
-            cg.fmt_bytes(ds, limit)?
+            fmt_b(ds, limit)?
             let msg = ds.since(m1)
             let help = ds.text(
                 "make the deepest path shallower (a smaller `max_depth`, smaller local arrays -- keep large buffers in memory from an allocator), or raise the bound with `--main-stack SIZE` / `[package] main-stack` in charmi.toml (decisions D-130, D-131)",
@@ -1336,9 +1439,9 @@ pub fn shown_steps(n: u32, out: &mut List(i64)) Abort!void {
 /// The part of `bd.total` below the edge leaving the component.
 pub fn exit_part(c: &Cir, g: &CallGraph, sb: &StackBounds, bd: &Bound) Abort!i128 {
     if bd.exit == NONE { return Ok(0) }
-    let e = cg.edge(g, bd.exit) ?? return Err(Abort.Internal)
-    match e.callee {
-        Callee.Extern(x) => Ok(extern_stack(c, x)),
-        Callee.Fn(j) => Ok(bound(sb, j).total),
+    let e = edge(g, bd.exit) ?? return Err(Abort.Internal)
+    match tgt(g, e.callee) {
+        Tgt.Ext(x) => Ok(extern_stack(c, x)),
+        Tgt.Fn(j) => Ok(bound(sb, j).total),
     }
 }
