@@ -18,6 +18,7 @@ import diagnostics.Span
 import diagnostics.Text
 import ids
 import ids.TypeId
+import resolve
 import sema.body.BodyChecker
 import sema.control
 import sema.pending
@@ -28,6 +29,7 @@ import sema.pending.SymKind
 import sema.pending.SymRef
 import sema.state.Checker
 import sema.trycoalesce
+import sema.type_eval
 import std.collections.List
 import std.mem
 import std.mem.Allocator
@@ -1796,4 +1798,505 @@ pub fn runtime_value_hir(
         return pending.err_expr(ck, bc, span)
     }
     pending.value_hir(ck, bc, res, span)
+}
+
+// -- 8r's rows of UntakenResolver -------------------------------------------
+
+fn in_list(xs: [][]u8, s: []u8) bool {
+    for x in xs { if mem.eql(u8, x, s) { return true } }
+    false
+}
+
+// port-partial: sema.UntakenResolver.fn_decl (8r in progress)
+pub fn fn_decl(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void {
+    let d = match pending.node_kind(ck, bc, n) { Some(Kind.FnDecl(x)) => x, _ => return Ok({}) }
+    push(r)?
+    var i: u32 = 0
+    while i < d.params.len {
+        let p = pending.range_at(ck, bc, d.params, i)
+        match pending.node_kind(ck, bc, p) {
+            Some(Kind.Param(pp)) => {
+                type_expr(ck, bc, r, Some(pp.ty))?
+                let _ = bind(ck, bc, r, pp.name, pp.hygiene, pp.name_span, LocalKind.Param)?
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    type_expr(ck, bc, r, d.ret)?
+    match d.body { Some(b) => block(ck, bc, r, b)?, None => {} }
+    pop(r)
+}
+
+// port-partial: sema.UntakenResolver.builtin (8r in progress)
+pub fn builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void {
+    let e = match pending.node_kind(ck, bc, n) {
+        Some(Kind.BuiltinCall(x)) => x,
+        _ => return Ok({}),
+    }
+    let sp = pending.span_of(ck, bc, n)
+    let known = in_list(&type_eval.KNOWN_BUILTINS, ck.ast.name(e.name))
+    let is_this = mem.eql(u8, ck.ast.name(e.name), "This")
+    let is_embed = mem.eql(u8, ck.ast.name(e.name), "embed_file")
+    if not known {
+        let mk = pending.m(ck, bc)
+        pending.s(ck, bc, "cannot find the builtin `@")?
+        pending.sym(ck, bc, e.name)?
+        pending.s(ck, bc, "`")?
+        let msg = pending.end(ck, bc, mk)
+        let label = txt(ck, bc, "unknown builtin")?
+        let mk2 = pending.m(ck, bc)
+        pending.s(ck, bc, "the builtins are ")?
+        var first = true
+        for kb in &type_eval.KNOWN_BUILTINS {
+            if not first { pending.s(ck, bc, ", ")? }
+            first = false
+            pending.s(ck, bc, "`@")?
+            pending.s(ck, bc, kb)?
+            pending.s(ck, bc, "`")?
+        }
+        pending.s(ck, bc, " (decisions D-157)")?
+        let help = pending.end(ck, bc, mk2)
+        return pending.c_error(ck, bc, "N001", msg, sp, label, help)  // its arguments are not resolved (D-157)
+    }
+    if is_this {
+        if e.args.len == 0 and e.kwargs.len == 0 and r.types == 0 and bc.v.owner == ids.NONE {
+            let msg = txt(ck, bc, "`@This()` is only available inside a struct or enum body")?
+            let label = txt(ck, bc, "not inside a struct or enum")?
+            let help = txt(
+                ck,
+                bc,
+                "`@This()` names the innermost enclosing `struct` / `enum` type expression, like `Self` (decisions D-158)",
+            )?
+            pending.c_error(ck, bc, "N001", msg, sp, label, help)?
+        }
+        return Ok({})
+    }
+    if is_embed { return Ok({}) }  // never read in an untaken branch (D-165)
+    exprs(ck, bc, r, e.args)?
+    var i: u32 = 0
+    while i < e.kwargs.len {
+        let kw = pending.range_at(ck, bc, e.kwargs, i)
+        match pending.node_kind(ck, bc, kw) {
+            Some(Kind.KwArg(a)) => expr(ck, bc, r, Some(a.value))?,
+            _ => {},
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.closure (8r in progress)
+pub fn closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void {
+    let e = match pending.node_kind(ck, bc, n) { Some(Kind.Closure(x)) => x, _ => return Ok({}) }
+    var i: u32 = 0
+    while i < e.captures.len {
+        let cn = pending.range_at(ck, bc, e.captures, i)
+        i += 1
+        let cap = match pending.node_kind(ck, bc, cn) { Some(Kind.Capture(x)) => x, _ => continue }
+        if mem.eql(u8, ck.ast.name(cap.name), "_") { continue }
+        let clen = u32.try_from(ck.ast.name(cap.name).len) ?? 0
+        let csp = pending.span_of(ck, bc, cn)
+        var name_span = Span {
+            file: csp.file,
+            start: csp.end -% clen,
+            end: csp.end,
+            expansion: ids.NONE
+        }
+        if csp.expansion != ids.NONE { name_span = csp }
+        match local(ck, bc, r, cap.name, cap.hygiene) {
+            Some(entry) => use_local(ck, bc, r, name_span, entry)?,
+            None => {
+                if pending.lookup_name(ck, bc, cap.name, None, cap.hygiene)?.is_none() and
+                    not after_macro(ck, bc, r) {
+                    not_found_plain(ck, bc, cap.name, name_span)?
+                }
+            },
+        }
+    }
+    // The body names a capture as the variable itself (D-091).
+    push(r)?
+    i = 0
+    while i < e.params.len {
+        let p = pending.range_at(ck, bc, e.params, i)
+        match pending.node_kind(ck, bc, p) {
+            Some(Kind.Param(pp)) => {
+                type_expr(ck, bc, r, Some(pp.ty))?
+                let _ = bind(ck, bc, r, pp.name, pp.hygiene, pp.name_span, LocalKind.Param)?
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    type_expr(ck, bc, r, e.ret)?
+    block(ck, bc, r, e.body)?
+    pop(r)
+}
+
+/// N001 "cannot find value `x` in this scope" (no note).
+fn not_found_plain(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, span: Span) Abort!void {
+    let mk = pending.m(ck, bc)
+    pending.s(ck, bc, "cannot find value `")?
+    pending.sym(ck, bc, name)?
+    pending.s(ck, bc, "` in this scope")?
+    let msg = pending.end(ck, bc, mk)
+    let label = txt(ck, bc, "not found")?
+    pending.c_error(ck, bc, "N001", msg, span, label, EMPTY)
+}
+
+// port-partial: sema.UntakenResolver.quote_parts (8r in progress)
+/// The `$` splices of a `quote` (explicit stack over nested groups).
+pub fn quote_parts(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void {
+    var st = List((ast.Range, u32)).init(pending.alloc(ck, bc))
+    let res = quote_parts_in(ck, bc, r, n, &mut st)
+    st.deinit()
+    res
+}
+
+fn quote_parts_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+    st: &mut List((ast.Range, u32)),
+) Abort!void {
+    let parts = match pending.node_kind(ck, bc, n) {
+        Some(Kind.Quote(q)) => q.parts,
+        Some(Kind.QuoteGroup(q)) => q.parts,
+        Some(Kind.QuoteRepeat(q)) => q.parts,
+        _ => return Ok({}),
+    }
+    oom(st.push((parts, 0)))?
+    while true {
+        let (rg, k) = st.pop() ?? break
+        if k >= rg.len { continue }
+        oom(st.push((rg, k +% 1)))?
+        let qp = pending.range_at(ck, bc, rg, k)
+        match pending.node_kind(ck, bc, qp) {
+            Some(Kind.QuoteSplice(s)) => expr(ck, bc, r, Some(s.expr))?,
+            Some(Kind.QuoteGroup(g)) => oom(st.push((g.parts, 0)))?,
+            Some(Kind.QuoteRepeat(g)) => oom(st.push((g.parts, 0)))?,
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.type_branch (8r in progress)
+/// A branch of a `comptime if` in a type position (D-161).
+pub fn type_branch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    node: ast.NodeId,
+) Abort!void {
+    match pending.node_kind(ck, bc, node) {
+        Some(Kind.If(i)) => {
+            expr(ck, bc, r, Some(i.cond))?
+            let saved = r.branch
+            r.branch = pending.span_of(ck, bc, i.then)
+            type_branch(ck, bc, r, i.then)?
+            match i.else_ {
+                Some(x) => {
+                    r.branch = pending.span_of(ck, bc, x)
+                    type_branch(ck, bc, r, x)?
+                },
+                None => {},
+            }
+            r.branch = saved
+            return Ok({})
+        },
+        Some(Kind.Block(b)) => {
+            push(r)?
+            var k: u32 = 0
+            while k < b.stmts.len {
+                let sn = pending.range_at(ck, bc, b.stmts, k)
+                stmt(ck, bc, r, sn)?
+                k += 1
+            }
+            type_expr(ck, bc, r, b.tail)?
+            return pop(r)
+        },
+        _ => {},
+    }
+    if pending.is_expr_node(ck, bc, node) { type_expr(ck, bc, r, Some(node))? }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.block (8r in progress)
+pub fn block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void {
+    let b = match pending.node_kind(ck, bc, n) { Some(Kind.Block(x)) => x, _ => return Ok({}) }
+    push(r)?
+    var k: u32 = 0
+    while k < b.stmts.len {
+        let sn = pending.range_at(ck, bc, b.stmts, k)
+        stmt(ck, bc, r, sn)?
+        k += 1
+    }
+    expr(ck, bc, r, b.tail)?
+    pop(r)
+}
+
+// port-partial: sema.UntakenResolver.stmt (8r in progress)
+pub fn stmt(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    s: ast.NodeId,
+) Abort!void {
+    match pending.node_kind(ck, bc, s) {
+        Some(Kind.Let(l)) => {
+            type_expr(ck, bc, r, l.ty)?
+            match pending.node_kind(ck, bc, l.pattern) {
+                Some(Kind.BindPat(bp)) => {
+                    if is_type_body(ck, bc, Some(l.value)) {
+                        let psp = pending.span_of(ck, bc, l.pattern)
+                        return type_local(
+                            ck,
+                            bc,
+                            r,
+                            bp.name,
+                            bp.hygiene,
+                            psp,
+                            Some(l.value),
+                            LocalKind.Let,
+                        )
+                    }
+                },
+                _ => {},
+            }
+            expr(ck, bc, r, Some(l.value))?
+            pattern(ck, bc, r, Some(l.pattern), LocalKind.Let, None)?
+        },
+        Some(Kind.Var(v)) => {
+            type_expr(ck, bc, r, v.ty)?
+            expr(ck, bc, r, Some(v.value))?
+            let _ = bind(ck, bc, r, v.name, v.hygiene, v.name_span, LocalKind.Var)?
+        },
+        Some(Kind.ConstStmt(cs)) => {
+            let d = match pending.node_kind(ck, bc, cs.decl) {
+                Some(Kind.ConstDecl(x)) => x,
+                _ => return Ok({}),
+            }
+            type_expr(ck, bc, r, d.ty)?
+            if is_type_body(ck, bc, d.value) {
+                return type_local(
+                    ck,
+                    bc,
+                    r,
+                    d.name,
+                    d.hygiene,
+                    d.name_span,
+                    d.value,
+                    LocalKind.Const,
+                )
+            }
+            expr(ck, bc, r, d.value)?
+            let _ = bind(ck, bc, r, d.name, d.hygiene, d.name_span, LocalKind.Const)?
+        },
+        Some(Kind.Assign(a)) => {
+            let tgt = pending.unparen(ck, bc, a.target)
+            var discard = false
+            match pending.node_kind(ck, bc, tgt) {
+                Some(Kind.Name(nm)) => {
+                    discard = mem.eql(u8, ck.ast.name(nm.ident), "_") and
+                        mem.eql(u8, ast.op_text(a.op), "=")
+                },
+                _ => {},
+            }
+            if not discard { expr(ck, bc, r, Some(a.target))? }
+            expr(ck, bc, r, Some(a.value))?
+        },
+        Some(Kind.ExprStmt(x)) => {
+            expr(ck, bc, r, Some(x.expr))?
+            match r.scope {
+                Some(si) => {
+                    if may_declare(ck, bc, r, x.expr)? {
+                        match r.scopes.get_mut(si as usize) {
+                            Some(sc) => { sc.macro_made = true },
+                            None => {},
+                        }
+                    }
+                },
+                None => {},
+            }
+        },
+        Some(Kind.Defer(d)) => block(ck, bc, r, d.body)?,
+        Some(Kind.ErrDefer(d)) => expr(ck, bc, r, Some(d.call))?,
+        _ => {},
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.type_local (8r in progress)
+/// `const N = struct { .. }`: bound "pending" while its initializer is
+/// resolved.
+pub fn type_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    name: ast.Sym,
+    hyg: u32,
+    span: Span,
+    value: ?ast.NodeId,
+    kind: LocalKind,
+) Abort!void {
+    let ul = bind(ck, bc, r, name, hyg, span, LocalKind.Pending)?
+    expr(ck, bc, r, value)?
+    if ul.is_some() {
+        // the binding is the latest one of its scope
+        var k = r.binds.len()
+        while k > 0 {
+            k -= 1
+            match r.binds.get_mut(k) {
+                Some(b) => {
+                    if b.1.name.eq(name) and b.1.hygiene == hyg {
+                        b.1.kind = kind
+                        break
+                    }
+                },
+                None => break,
+            }
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.UntakenResolver.pattern (8r in progress)
+/// Binds the names of `p` in the current scope and resolves its paths; in
+/// a later alternative of an or-pattern (`alt_of`: binds index range of
+/// the first alternative) a name is the first alternative's binding.
+pub fn pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    p0: ?ast.NodeId,
+    kind: LocalKind,
+    alt_of: ?(usize, usize),
+) Abort!void {
+    let p = p0 ?? return Ok({})
+    let psp = pending.span_of(ck, bc, p)
+    match pending.node_kind(ck, bc, p) {
+        Some(Kind.BindPat(bp)) => {
+            match alt_of {
+                Some((lo, hi)) => {
+                    var k = hi
+                    while k > lo {
+                        k -= 1
+                        let b = *(r.binds.get(k) ?? break)
+                        if b.1.name.eq(bp.name) and b.1.hygiene == bp.hygiene {
+                            return pending.untaken_use(
+                                ck,
+                                bc,
+                                psp,
+                                Entry.Untaken(b.1.span),
+                                Some(b.1.span),
+                                r.branch,
+                            )
+                        }
+                    }
+                },
+                None => {},
+            }
+            if in_list(&resolve.BUILTIN_VARIANT_NAMES, ck.ast.name(bp.name)) and
+                local(ck, bc, r, bp.name, bp.hygiene).is_none() and
+                pending.lookup_name(ck, bc, bp.name, None, bp.hygiene)?.is_none() {
+                return Ok({})  // `None`: the built-in variant (D-067)
+            }
+            let _ = bind(ck, bc, r, bp.name, bp.hygiene, psp, kind)?
+        },
+        Some(Kind.LitPat(lp)) => expr(ck, bc, r, Some(lp.value))?,
+        Some(Kind.EnumPat(ep)) => {
+            let path_ = pending.unparen(ck, bc, ep.path)
+            match pending.node_kind(ck, bc, path_) {
+                Some(Kind.Name(nm)) => {
+                    let builtin_ok = in_list(
+                        &resolve.BUILTIN_VARIANT_NAMES,
+                        ck.ast.name(nm.ident),
+                    ) and
+                        local(ck, bc, r, nm.ident, nm.hygiene).is_none() and
+                        pending.lookup_name(ck, bc, nm.ident, None, nm.hygiene)?.is_none()
+                    if not builtin_ok {
+                        let mk = pending.m(ck, bc)
+                        pending.s(ck, bc, "`")?
+                        pending.sym(ck, bc, nm.ident)?
+                        pending.s(ck, bc, "` is not an enum variant")?
+                        let msg = pending.end(ck, bc, mk)
+                        let label = txt(ck, bc, "not a variant")?
+                        let help = txt(
+                            ck,
+                            bc,
+                            "write `Type.Variant(...)` or `.Variant(...)` (decisions D-068)",
+                        )?
+                        let psp2 = pending.span_of(ck, bc, path_)
+                        pending.c_error(ck, bc, "T016", msg, psp2, label, help)?
+                    }
+                },
+                Some(Kind.DotName(_)) => {},
+                _ => expr(ck, bc, r, Some(path_))?,
+            }
+            pattern(ck, bc, r, ep.sub, kind, alt_of)?
+        },
+        Some(Kind.StructPat(sp)) => {
+            type_expr(ck, bc, r, Some(sp.path))?
+            var i: u32 = 0
+            while i < sp.fields.len {
+                let f = pending.range_at(ck, bc, sp.fields, i)
+                match pending.node_kind(ck, bc, f) {
+                    Some(Kind.FieldPat(fp)) => pattern(ck, bc, r, Some(fp.pattern), kind, alt_of)?,
+                    _ => {},
+                }
+                i += 1
+            }
+        },
+        Some(Kind.TuplePat(tp)) => {
+            var i: u32 = 0
+            while i < tp.elems.len {
+                let en = pending.range_at(ck, bc, tp.elems, i)
+                pattern(ck, bc, r, Some(en), kind, alt_of)?
+                i += 1
+            }
+        },
+        Some(Kind.OrPat(op)) => {
+            if op.alts.len == 0 { return Ok({}) }
+            // The first alternative's new bindings are those it appends.
+            let before = r.binds.len()
+            let a0 = pending.range_at(ck, bc, op.alts, 0)
+            pattern(ck, bc, r, Some(a0), kind, alt_of)?
+            let first = (before, r.binds.len())
+            var i: u32 = 1
+            while i < op.alts.len {
+                let ai = pending.range_at(ck, bc, op.alts, i)
+                pattern(ck, bc, r, Some(ai), kind, Some(first))?
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    Ok({})
 }
