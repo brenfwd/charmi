@@ -1,0 +1,277 @@
+// sema.state: charmi0's `Checker` as a state struct (phase 8h, item 2).
+//
+// charmi0/sema.py's `Checker` is one class of ~600 methods; charmc splits it
+// (charmc/CONVENTIONS.md "Structure"): this module holds its fields as
+// `State`, and every method is a free function `fn f(st: &mut State, ..)`
+// in one of the sema/*.charmi modules (8h: core, fold, items, visibility,
+// run, body; 8i..8u extend them or add their own).
+//
+// `State` owns the compile's `Diagnostics` and `Types` while sema runs:
+// `run.check` moves them in and hands them back, so every sema function
+// takes one `&mut State` and nothing else (no reference fields; D-700).
+//
+// Fields are added by the slice that ports their first user; each says the
+// charmi0 field it ports (`// from: sema.Checker.FIELD`).  AST / HIR
+// identities are arena ids (`NodeId`), types `TypeId`, symbols `SymId`,
+// modules `ModId`; sets and dicts keyed by identity are `OrderedSet` /
+// `OrderedMap` over those ids (insertion order, D-701).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.NodeId
+import ids.SymId
+import ids.TypeId
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import support.omap.OrderedSet
+
+/// A `report_once` key: (code, file, start, end, prechecking).
+pub const OnceKey = struct {
+    pub code: [4]u8,
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub prechecking: bool,
+}
+
+/// `@link` uses for `charmi0 audit` (phase 7b, D-431): the literal's span
+/// and the library.
+pub const LinkUse = struct {
+    pub span: Span,
+    pub lib: Text,
+}
+
+/// `@send(cond)` / `@sync(cond)` overrides of std (D-431): attribute span,
+/// name, condition text.
+pub const SendOverride = struct {
+    pub span: Span,
+    pub name: Text,
+    pub cond: Text,
+}
+
+/// Which tests sema checks (`sema.TestMode`, phase 5a, D-211).
+// port-partial: sema.TestMode (8r)
+pub const TestMode = struct {
+    pub roots: List(ModId),
+    pub runner: bool,
+}
+
+/// `Checker`'s scalar fields: a plain struct, so any sema module can set
+/// them through `st.v()` (a linear struct's own fields are read-only
+/// outside its module, D-086; D-700).
+pub const Vars = struct {
+    // from: sema.Checker.module / scope (R.ModuleScope -> ModId)
+    pub module: ModId,
+    // from: sema.Checker.entry
+    pub entry: ModId,
+    // from: sema.Checker.prechecking
+    pub prechecking: u32,
+    // from: sema.Checker.lowerable
+    pub lowerable: bool,
+    // from: sema.Checker.sigs_declared / in_extern_sig / const_inits
+    pub sigs_declared: bool,
+    pub in_extern_sig: bool,
+    pub const_inits: u32,
+    // from: sema.Checker.leak_check (0 off, 1 on, 2 "all")
+    pub leak_check: u8,
+    // from: sema.Checker.tests (`tests_on` false: None)
+    pub tests_on: bool,
+    pub test_runner: bool,
+    // I002 was reported (stub.not_ported).
+    pub stubbed: bool,
+}
+
+/// `Checker`'s fields.  Linear: owns its lists, the diagnostics and (once
+/// 8f builds) the types while sema runs (`run.check`).
+///
+/// Convention (D-700): read a field as `st.name`; change it through the
+/// method of the same name, `st.name()` (`&mut` to the field), or, for a
+/// scalar, `st.v().name = ..`.  A slice adding a field adds its accessor.
+pub const State = linear struct {
+    pub alloc: Allocator,
+    pub v: Vars,
+    pub ds: Diagnostics,
+    // TEMP(8h): `ts: types.Types` joins once types.charmi (8f) builds.
+    // TEMP(8h): the module graph is 8g's (`R.ModuleGraph`); until it lands
+    // the modules of the program in graph order.
+    pub modules: List(ModId),
+    // from: sema.Checker.reported_once
+    pub reported_once: List(OnceKey),
+    // from: sema.Checker.link_libs
+    pub link_libs: List(Text),
+    // from: sema.Checker.link_uses
+    pub link_uses: List(LinkUse),
+    // from: sema.Checker.send_overrides / send_override_seen
+    pub send_overrides: List(SendOverride),
+    pub send_override_seen: OrderedSet(u64),
+    // from: sema.Checker.top_items
+    pub top_items: OrderedSet(NodeId),
+    // from: sema.Checker.structs / enums / nominals (creation order)
+    pub structs: List(TypeId),
+    pub enums: List(TypeId),
+    pub nominals: List(TypeId),
+    // from: sema.Checker.fn_order / extern_order
+    pub fn_order: List(SymId),
+    pub extern_order: List(SymId),
+    // from: sema.Checker.satisfies_pending (drained by 8s)
+    pub satisfies_pending: List(TypeId),
+    // from: sema.Checker.pending_send (resolve_pending_send)
+    pub pending_send: List(TypeId),
+
+    pub fn init(alloc: Allocator, ds: Diagnostics, entry: ModId) State {
+        State {
+            alloc: alloc,
+            v: Vars {
+                module: entry,
+                entry: entry,
+                prechecking: 0,
+                lowerable: true,
+                sigs_declared: false,
+                in_extern_sig: false,
+                const_inits: 0,
+                leak_check: 0,
+                tests_on: false,
+                test_runner: false,
+                stubbed: false,
+            },
+            ds: ds,
+            modules: List(ModId).init(alloc),
+            reported_once: List(OnceKey).init(alloc),
+            link_libs: List(Text).init(alloc),
+            link_uses: List(LinkUse).init(alloc),
+            send_overrides: List(SendOverride).init(alloc),
+            send_override_seen: OrderedSet(u64).init(alloc),
+            top_items: OrderedSet(NodeId).init(alloc),
+            structs: List(TypeId).init(alloc),
+            enums: List(TypeId).init(alloc),
+            nominals: List(TypeId).init(alloc),
+            fn_order: List(SymId).init(alloc),
+            extern_order: List(SymId).init(alloc),
+            satisfies_pending: List(TypeId).init(alloc),
+            pending_send: List(TypeId).init(alloc),
+        }
+    }
+
+    /// Frees the state and hands back the diagnostics.
+    pub fn finish(self: Self) Diagnostics {
+        let State {
+            alloc: _,
+            v: _,
+            ds,
+            modules,
+            reported_once,
+            link_libs,
+            link_uses,
+            send_overrides,
+            send_override_seen,
+            top_items,
+            structs,
+            enums,
+            nominals,
+            fn_order,
+            extern_order,
+            satisfies_pending,
+            pending_send,
+        } = self
+        modules.deinit()
+        reported_once.deinit()
+        link_libs.deinit()
+        link_uses.deinit()
+        send_overrides.deinit()
+        send_override_seen.deinit()
+        top_items.deinit()
+        structs.deinit()
+        enums.deinit()
+        nominals.deinit()
+        fn_order.deinit()
+        extern_order.deinit()
+        satisfies_pending.deinit()
+        pending_send.deinit()
+        ds
+    }
+
+    // Accessors (D-700): `&mut` to each field.
+    pub fn v(self: &mut Self) &mut Vars { &mut self.v }
+    pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
+    pub fn modules(self: &mut Self) &mut List(ModId) { &mut self.modules }
+    pub fn reported_once(self: &mut Self) &mut List(OnceKey) { &mut self.reported_once }
+    pub fn link_libs(self: &mut Self) &mut List(Text) { &mut self.link_libs }
+    pub fn link_uses(self: &mut Self) &mut List(LinkUse) { &mut self.link_uses }
+    pub fn send_overrides(self: &mut Self) &mut List(SendOverride) { &mut self.send_overrides }
+    pub fn send_override_seen(self: &mut Self) &mut OrderedSet(u64) { &mut self.send_override_seen }
+    pub fn top_items(self: &mut Self) &mut OrderedSet(NodeId) { &mut self.top_items }
+    pub fn structs(self: &mut Self) &mut List(TypeId) { &mut self.structs }
+    pub fn enums(self: &mut Self) &mut List(TypeId) { &mut self.enums }
+    pub fn nominals(self: &mut Self) &mut List(TypeId) { &mut self.nominals }
+    pub fn fn_order(self: &mut Self) &mut List(SymId) { &mut self.fn_order }
+    pub fn extern_order(self: &mut Self) &mut List(SymId) { &mut self.extern_order }
+    pub fn satisfies_pending(self: &mut Self) &mut List(TypeId) { &mut self.satisfies_pending }
+    pub fn pending_send(self: &mut Self) &mut List(TypeId) { &mut self.pending_send }
+}
+
+/// Out of memory at a push: `Abort.Internal` (CONVENTIONS "Errors").
+pub fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn code4(code: []u8) [4]u8 {
+    var out: [4]u8 = [0, 0, 0, 0]
+    var i: usize = 0
+    while i < 4 and i < code.len {
+        out[i] = code[i]
+        i = i + 1
+    }
+    out
+}
+
+// port-partial: sema.Checker.error (8h in progress)
+/// An error without secondary labels or notes (the full form is
+/// `st.ds.error_full`).
+pub fn error(st: &mut State, code: []u8, message: Text, sp: ?Span, label: Text) Abort!void {
+    _ = st.ds().error(code, message, sp, label)?
+    Ok({})
+}
+
+// port-partial: sema.Checker.report_once (8h in progress)
+/// `error` once per (code, place, prechecking): lookups repeated on one
+/// expression report once.
+pub fn report_once(st: &mut State, code: []u8, message: Text, sp: Span, label: Text) Abort!bool {
+    let key = OnceKey {
+        code: code4(code),
+        file: sp.file,
+        start: sp.start,
+        end: sp.end,
+        prechecking: st.v.prechecking > 0,
+    }
+    for k in st.reported_once.as_slice() {
+        if k.code[0] == key.code[0] and k.code[1] == key.code[1] and k.code[2] == key.code[2]
+            and k.code[3] == key.code[3] and k.file == key.file and k.start == key.start
+            and k.end == key.end and k.prechecking == key.prechecking {
+            return Ok(false)
+        }
+    }
+    oom(st.reported_once().push(key))?
+    error(st, code, message, Some(sp), label)?
+    Ok(true)
+}
+
+// port-partial: sema.Checker.enter (8h in progress)
+/// Makes `ms` the current module (`ids.NONE` keeps it); returns the
+/// previous one for `leave`.
+pub fn enter(st: &mut State, ms: ModId) ModId {
+    let prev = st.v.module
+    if ms != ids.NONE { st.v().module = ms }
+    prev
+}
+
+/// `Checker.leave`.
+pub fn leave(st: &mut State, prev: ModId) void { st.v().module = prev }
