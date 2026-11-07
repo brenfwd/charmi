@@ -197,19 +197,19 @@ def generate() -> str:
     w("/// The class name of a pattern without its `H`.\n")
     names("pat_variant_name", "HPatKind", "HPat", hir.HPattern.__subclasses__(), ("span", "ty"))
     exprs = [c for c in expr_classes()]
-    w("// port-partial: hir.hir_fields_tree (the fields of an expression)\n")
+    w("// port: hir.hir_fields_tree\n// The fields of an expression.\n")
     fn("expr_fields", "HExpr", "HExprKind", "H", exprs, ("ty", "span"))
     stmts = hir.HStmt.__subclasses__()
-    w("// port-partial: hir.hir_fields_tree (the fields of a statement)\n")
+    w("// The fields of a statement (hir.hir_fields_tree).\n")
     fn("stmt_fields", "HStmt", "HStmtKind", "H", stmts, ("span",))
     pats = hir.HPattern.__subclasses__()
-    w("// port-partial: hir.hir_fields_tree (the fields of a pattern)\n")
+    w("// The fields of a pattern (hir.hir_fields_tree).\n")
     fn("pat_fields", "HPattern", "HPatKind", "HPat", pats, ("span", "ty"))
     for cls, var, skip in ((hir.HMatchArm, "arm", ("span",)), (hir.HQuoteTok, "q", ()),
                            (hir.HQuoteGroup, "q", ()), (hir.HQuoteSplice, "q", ("span",)),
                            (hir.HQuoteRepeat, "q", ()), (hir.MacroOrigin, "o", ()),
                            (hir.HFunction, "f", ("name", "span"))):
-        w(f"// port-partial: hir.hir_fields_tree (the fields of {cls.__name__})\n")
+        w(f"// The fields of {cls.__name__} (hir.hir_fields_tree).\n")
         w(f"fn fields_{cls.__name__}(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, {var}: &{cls.__name__}) "
           "Abort!void {\n")
         for s in class_body(cls, var, skip):
