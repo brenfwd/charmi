@@ -8,6 +8,11 @@
 // `closed_mismatch`.
 
 import ast
+import diagnostics
+import macros
+import lexer
+import ct.value
+import ct.eval
 import ast.Kind
 import diagnostics.Abort
 import diagnostics.Label
@@ -743,22 +748,89 @@ pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?state.CtVal {
     Ok(None)
 }
 
-// port-partial: sema.Checker.run_comptime (8h: the Evaluator's Cx needs Checker's arenas and the Host at once (8p/8q))
+// port: sema.Checker.run_comptime
 /// One top-level evaluation of `h` by the interpreter: its value, or None
-/// after an error (reported).
+/// after an error (reported).  The checker's arenas are moved into the
+/// evaluation for its duration (`ct.eval.Lent`, D-1260), its comptime
+/// values (`cvals`) becoming the evaluator's.
 pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!?state.CtVal {
-    let _ = h
-    let _ = site
-    let _ = label
+    let qs = ck.v.quota_state
+    var quota = ct.eval.DEFAULT_QUOTA
+    var branches: i64 = 0
+    if qs != ids.NONE {
+        // A macro call being expanded: the quota its root expansion shares
+        // (phase 4f, decisions D-186).
+        let q = *(ck.expansions.quotas.get(qs as usize) ?? return Err(Abort.Internal))
+        quota = i64.try_from(q.quota) ?? ct.eval.DEFAULT_QUOTA
+        branches = i64.try_from(q.branches) ?? 0
+    }
+    ck.v().quota_state = ids.NONE
     ck.v().ct_runs = ck.v.ct_runs +% 1
-    let r = not_ported(ck, "sema.Checker.run_comptime")
+    var ev = ct.eval.Evaluator.init(ck.alloc, site, label)
+    ev.set_quota(quota, branches)
+    var hir_a = hir.Hir.init(ck.alloc)
+    var ts_a = types.Types.empty(ck.alloc)
+    var ds_a = diagnostics.Diagnostics.init(ck.alloc)
+    var code_a = macros.Code.init(ck.alloc)
+    var tk_a = lexer.TokenArena.init(ck.alloc)
+    var ast_a = ast.Ast.init(ck.alloc)
+    state.lend_parts(ck, &mut hir_a, &mut ts_a, &mut ds_a, &mut code_a, &mut tk_a, &mut ast_a, ev.vals_mut())
+    let r = run_in(ck, &mut ev, &mut hir_a, &mut ts_a, &mut ds_a, &mut code_a, &mut tk_a, &mut ast_a, h)
+    state.lend_parts(ck, &mut hir_a, &mut ts_a, &mut ds_a, &mut code_a, &mut tk_a, &mut ast_a, ev.vals_mut())
+    if qs != ids.NONE {
+        match ck.expansions().quota_mut(qs) {
+            Some(q) => {
+                q.quota = u64.try_from(ev.quota) ?? 0
+                q.branches = u64.try_from(ev.branches) ?? 0
+            },
+            None => {},
+        }
+    }
+    ck.v().quota_state = qs
     ck.v().ct_runs = ck.v.ct_runs -% 1
-    r?
+    ev.deinit()
+    ast_a.deinit()
+    tk_a.deinit()
+    code_a.deinit()
+    ds_a.deinit()
+    ts_a.deinit()
+    hir_a.deinit()
+    let v = r?
     if ck.v.ct_runs == 0 and (ck.v.satisfies_next as usize) < ck.satisfies_queue.len() {
-        // The types this evaluation made are checked now (D-294).
+        // The types this evaluation made (a type function's instances) are
+        // checked now (D-294).
         drain_satisfies(ck)?
     }
-    Ok(None)
+    match v {
+        Some(x) => Ok(Some(state.CtVal.V(x))),
+        None => Ok(None),
+    }
+}
+
+/// `ev.run(h)` over the checker's arenas (lent to the evaluation), the
+/// checker as the host.
+fn run_in(
+    ck: &mut Checker,
+    ev: &mut ct.eval.Evaluator,
+    h_a: &mut hir.Hir,
+    ts_a: &mut types.Types,
+    ds_a: &mut diagnostics.Diagnostics,
+    code_a: &mut macros.Code,
+    tk_a: &mut lexer.TokenArena,
+    ast_a: &mut ast.Ast,
+    h: ExprId,
+) Abort!?ct.value.Value {
+    var cx = ct.eval.Cx {
+        ev: ev,
+        host: dyn ct.eval.Host(ck),
+        h: h_a,
+        ts: ts_a,
+        ds: ds_a,
+        code: code_a,
+        tk: tk_a,
+        ar: ast_a,
+    }
+    ct.eval.run(&mut cx, h)
 }
 
 // port-partial: sema.Checker.comptime_failed (8h in progress)

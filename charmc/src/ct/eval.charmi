@@ -174,6 +174,17 @@ pub const Evaluator = linear struct {
         }
     }
 
+    /// Sets the quota and branch count (a macro expansion's shared quota,
+    /// `sema.fnbody.run_comptime`, D-186).
+    pub fn set_quota(self: &mut Self, quota: i64, branches: i64) void {
+        self.quota = quota
+        self.branches = branches
+    }
+
+    /// The evaluator's comptime values (`run_comptime` swaps the checker's
+    /// in, D-1260).
+    pub fn vals_mut(self: &mut Self) &mut Values { &mut self.vals }
+
     pub fn deinit(self: Self) void {
         let Evaluator {
             site: _,
@@ -223,31 +234,48 @@ pub const MemoHit = struct {
     pub display: Text,
 }
 
+/// The compile's arenas an evaluation works on (`Cx`'s), lent back to sema
+/// for each `Host` call (D-1260): while an evaluation runs, the checker's
+/// own HIR, types, diagnostics, code values, tokens, AST and comptime
+/// values are moved into the evaluation (`sema.fnbody.run_comptime`), and
+/// a host method swaps them back in for its duration, so sema and the
+/// evaluator never hold the same arena at once.
+pub const Lent = struct {
+    pub h: &mut Hir,
+    pub ts: &mut Types,
+    pub ds: &mut Diagnostics,
+    pub code: &mut Code,
+    pub tk: &mut TokenArena,
+    pub ar: &mut Ast,
+    pub vals: &mut Values,
+}
+
 /// What the evaluator asks sema (charmi0's `Evaluator.host`, the
 /// `Checker`): function bodies, inferred error-set variants, memoized calls.
+/// Every method gets the evaluation's arenas (`Lent`) to lend back.
 pub const Host = interface {
     /// `Checker.comptime_body`: the checked body of `f` (None: reported).
-    fn comptime_body(self: &mut Self, f: FnId, span: Span) Abort!?ExprId
+    fn comptime_body(self: &mut Self, a: &mut Lent, f: FnId, span: Span) Abort!?ExprId
     /// `Checker.comptime_set_variant`: variant `name` of the inferred set
     /// `ty` (-1: reported).
-    fn comptime_set_variant(self: &mut Self, ty: TypeId, name: Text, span: ?Span) Abort!i64
+    fn comptime_set_variant(self: &mut Self, a: &mut Lent, ty: TypeId, name: Text, span: ?Span) Abort!i64
     /// `Checker.memoized`.
     fn memoized(self: &mut Self, f: FnId) bool
     /// `Checker.memo_entry`.
-    fn memo_entry(self: &mut Self, f: FnId, args: []Value, span: Span) Abort!MemoHit
+    fn memo_entry(self: &mut Self, a: &mut Lent, f: FnId, args: []Value, span: Span) Abort!MemoHit
     /// `Checker.memo_start`.
-    fn memo_start(self: &mut Self, entry: u32) Abort!void
+    fn memo_start(self: &mut Self, a: &mut Lent, entry: u32) Abort!void
     /// `Checker.memo_finish` (`v` None: the call failed).
-    fn memo_finish(self: &mut Self, entry: u32, v: ?Value, ret: TypeId) Abort!bool
+    fn memo_finish(self: &mut Self, a: &mut Lent, entry: u32, v: ?Value, ret: TypeId) Abort!bool
     /// `Checker.option_of`: `?t`.
-    fn option_of(self: &mut Self, t: TypeId) Abort!TypeId
+    fn option_of(self: &mut Self, a: &mut Lent, t: TypeId) Abort!TypeId
     /// `Checker.result_of`: `err!ok`.
-    fn result_of(self: &mut Self, ok: TypeId, err: TypeId) Abort!TypeId
+    fn result_of(self: &mut Self, a: &mut Lent, ok: TypeId, err: TypeId) Abort!TypeId
     /// `Checker.dyn_instance` (D-153): the instance of type constructor
     /// `template` for the comptime `args` (NONE: reported).
     fn dyn_instance(
         self: &mut Self,
-        vals: &mut Values,
+        a: &mut Lent,
         template: Opaque,
         args: []Value,
         param_types: IdRun,
@@ -257,7 +285,7 @@ pub const Host = interface {
     /// (None: reported).
     fn reflect_dynamic(
         self: &mut Self,
-        vals: &mut Values,
+        a: &mut Lent,
         member: Text,
         ty: TypeId,
         arg: ?Value,
@@ -268,29 +296,30 @@ pub const Host = interface {
     /// `HTypeExpr` `e`, its body seeing `binds` (None: reported).
     fn make_nominal(
         self: &mut Self,
-        vals: &mut Values,
+        a: &mut Lent,
         e: ExprId,
         binds: []LocalValue,
         memo: u32,
     ) Abort!?TypeId
     /// `Checker.ident_ctx` (8q): the hygiene context of the expansion.
-    fn ident_ctx(self: &mut Self) Abort!Text
+    fn ident_ctx(self: &mut Self, a: &mut Lent) Abort!Text
     /// `Checker.gensym_ctx` (8q): a fresh context for `text`.
-    fn gensym_ctx(self: &mut Self, text: []u8, span: Span) Abort!Text
+    fn gensym_ctx(self: &mut Self, a: &mut Lent, text: []u8, span: Span) Abort!Text
 }
 
 /// What every evaluation step works on: the evaluator, sema (`host`) and
-/// the compile's HIR, types and diagnostics.
+/// the compile's HIR, types and diagnostics (lent to the evaluation, see
+/// `Lent`).
 pub const Cx = struct {
     pub ev: &mut Evaluator,
     pub host: dyn Host,
-    pub h: &Hir,
+    pub h: &mut Hir,
     pub ts: &mut Types,
     pub ds: &mut Diagnostics,
     /// Code values (8q's quotes and meta; macros.charmi).
     pub code: &mut Code,
     pub tk: &mut TokenArena,
-    pub ar: &Ast,
+    pub ar: &mut Ast,
 }
 
 // ---------------------------------------------------------------------------
@@ -1380,10 +1409,10 @@ fn type_op_parts(cx: &mut Cx, x: &HExpr, o: hir.HTypeOp, parts: &mut List(TypeId
             }
         }
         if opk == 4 {
-            t = cx.host.option_of(first)?
+            t = cx.host.option_of(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, first)?
         } else {
             let second = *(ps.get(1) ?? return Err(Abort.Internal))
-            t = cx.host.result_of(first, second)?
+            t = cx.host.result_of(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, first, second)?
         }
     }
     if t == NONE { return Err(Abort.Internal) }
@@ -1432,7 +1461,7 @@ fn ev_dyn_call(cx: &mut Cx, x: &HExpr, d: hir.HDynCall) Abort!Value {
         return Ok(Value.Void)
     }
     let r = cx.host.dyn_instance(
-        &mut cx.ev.vals,
+        &mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals },
         d.template,
         args.as_slice(),
         d.param_types,
@@ -1464,7 +1493,7 @@ fn ev_reflect(cx: &mut Cx, x: &HExpr, r: hir.HReflect) Abort!Value {
         },
         None => {},
     }
-    match cx.host.reflect_dynamic(&mut cx.ev.vals, r.member, ty, arg, r.module, x.span)? {
+    match cx.host.reflect_dynamic(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, r.member, ty, arg, r.module, x.span)? {
         Some(v) => Ok(v),
         None => Ok(abort(cx)),  // reported
     }
@@ -1502,7 +1531,7 @@ fn type_expr_binds(
         oom(binds.push(LocalValue { local: l, value: v }))?
     }
     let entry = top_frame(cx).memo
-    match cx.host.make_nominal(&mut cx.ev.vals, e, binds.as_slice(), entry)? {
+    match cx.host.make_nominal(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, e, binds.as_slice(), entry)? {
         Some(ty) => Ok(Value.Type(ty)),
         None => Ok(abort(cx)),
     }
@@ -2139,7 +2168,7 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
     if cx.host.memoized(f) {
         // A function returning `type` (D-146): one evaluation per argument
         // tuple; a hit costs no quota.
-        let hit = cx.host.memo_entry(f, args, span)?
+        let hit = cx.host.memo_entry(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, f, args, span)?
         if hit.entry == NONE { return Ok(abort(cx)) }
         if hit.state == MEMO_DONE { return copy_value(cx, hit.value) }
         if hit.state == MEMO_FAILED { return Ok(abort(cx)) }
@@ -2168,7 +2197,7 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
         entry = hit.entry
     }
     if not tick(cx, Some(span))? {
-        if entry != NONE { _ = cx.host.memo_finish(entry, None, fun.ret)? }
+        if entry != NONE { _ = cx.host.memo_finish(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, entry, None, fun.ret)? }
         return Ok(Value.Void)
     }
     if fun.max_depth > 0 {
@@ -2201,10 +2230,10 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
     cx.ds.push("` returns a linear value")?
     let what = cx.ds.since(lm)
     if linear_value(cx, fun.ret, Some(span), what)? { return Ok(Value.Void) }
-    let body = match cx.host.comptime_body(f, span)? {
+    let body = match cx.host.comptime_body(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, f, span)? {
         Some(b) => b,
         None => {
-            if entry != NONE { _ = cx.host.memo_finish(entry, None, fun.ret)? }
+            if entry != NONE { _ = cx.host.memo_finish(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, entry, None, fun.ret)? }
             return Ok(abort(cx))
         },
     }
@@ -2217,7 +2246,7 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
         defer_base: u32.try_from(cx.ev.defers.len()) ?? 0,
         memo: entry,
     }
-    if entry != NONE { cx.host.memo_start(entry)? }
+    if entry != NONE { cx.host.memo_start(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, entry)? }
     oom(cx.ev.frames.push(fr))?
     var i: u32 = 0
     while i < fun.params.len and (i as usize) < args.len {
@@ -2248,8 +2277,8 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
     }
     if entry != NONE {
         if cx.ev.flow != FLOW_NONE {
-            _ = cx.host.memo_finish(entry, None, fun.ret)?
-        } else if not cx.host.memo_finish(entry, Some(v), fun.ret)? {
+            _ = cx.host.memo_finish(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, entry, None, fun.ret)?
+        } else if not cx.host.memo_finish(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, entry, Some(v), fun.ret)? {
             return Ok(abort(cx))
         }
     }
@@ -2270,7 +2299,7 @@ fn stack_exhausted(cx: &mut Cx, fun: hir.HFunction, span: Span) Abort!Value {
 
 // port-partial: comptime.Evaluator.set_variant (8p in progress: done when PORTED.md lists 8p)
 fn set_variant(cx: &mut Cx, ty: TypeId, name: Text, span: ?Span) Abort!i64 {
-    let k = cx.host.comptime_set_variant(ty, name, span)?
+    let k = cx.host.comptime_set_variant(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, ty, name, span)?
     if k < 0 { _ = abort(cx) }
     Ok(k)
 }
@@ -5947,7 +5976,7 @@ fn meta_ident(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
         b.deinit()
         return Ok(Value.Void)
     }
-    let ctx = cx.host.ident_ctx()?
+    let ctx = cx.host.ident_ctx(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals })?
     let r = ident_tok(cx, x, b.as_slice(), ctx)
     b.deinit()
     r
@@ -5962,7 +5991,7 @@ fn meta_gensym(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
         b.deinit()
         return Ok(Value.Void)
     }
-    let ctx = cx.host.gensym_ctx(b.as_slice(), x.span)?
+    let ctx = cx.host.gensym_ctx(&mut Lent { h: &mut *cx.h, ts: &mut *cx.ts, ds: &mut *cx.ds, code: &mut *cx.code, tk: &mut *cx.tk, ar: &mut *cx.ar, vals: &mut cx.ev.vals }, b.as_slice(), x.span)?
     let r = ident_tok(cx, x, b.as_slice(), ctx)
     b.deinit()
     r
