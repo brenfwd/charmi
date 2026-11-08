@@ -620,7 +620,10 @@ def cache_main(argv: list[str]) -> int:
 #   cached);
 # * ``use_cache`` says whether this compile uses the ``build`` namespace;
 # * ``dump`` (phase 8b, D-482): a compile that dumps never uses it
-#   (``use_cache`` is off).
+#   (``use_cache`` is off);
+# * ``dump_cir_lowered`` (8m, D-802), ``emit_llvm_raw_path`` and
+#   ``stop_after`` (the differential harness's IR dumps): each turns
+#   ``use_cache`` off, since it needs lowering or codegen itself to run.
 #
 # ``manifest`` (a ``project.Manifest`` the CLI already read) is keyed by its
 # file's path and text.
@@ -635,7 +638,7 @@ OPTION_KEYED = (
 # static build's object is the same for both kinds (PIC, local-exec TLS).
 OPTION_EXCLUDED = (
     "output", "emit_llvm_path", "emit_obj_path", "emit_deps_path", "embed_cache", "link_args", "use_cache",
-    "llvm_libc", "openssl", "pie", "dump",
+    "llvm_libc", "openssl", "pie", "dump", "dump_cir_lowered", "emit_llvm_raw_path", "stop_after",
 )
 
 

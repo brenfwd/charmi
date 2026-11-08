@@ -34,7 +34,8 @@ def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.Co
 
 
 def every_charmi_file() -> list[str]:
-    return sorted(glob.glob(os.path.join(ROOT, "**", "*.charmi"), recursive=True))
+    # files only: tests/reject/n009_module_is_dir has a directory named `data.charmi`
+    return sorted(p for p in glob.glob(os.path.join(ROOT, "**", "*.charmi"), recursive=True) if os.path.isfile(p))
 
 
 # ---------------------------------------------------------------------------

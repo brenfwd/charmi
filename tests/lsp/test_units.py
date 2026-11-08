@@ -116,7 +116,8 @@ def corpus() -> list[str]:
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "run", "**", "*.charmi"), recursive=True))
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "reject", "**", "*.charmi"), recursive=True))
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "test", "**", "*.charmi"), recursive=True))
-    return files
+    # files only: tests/reject/n009_module_is_dir has a directory named `data.charmi`
+    return [f for f in files if os.path.isfile(f)]
 
 
 def summary(items) -> list[tuple]:

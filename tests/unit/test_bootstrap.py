@@ -1,0 +1,86 @@
+"""scripts/bootstrap.sh (phase 8z item 1, decisions D-1361) against a fake
+3-line "compiler": argument handling, `--stage1`, the report, a stage-2 /
+stage-3 mismatch (exit 1) and a killed stage reported as a crash.  No charmc
+is built; CHARMI_BOOTSTRAP_SCOPE= runs the stages without a systemd scope and
+CHARMI_BOOTSTRAP_LINK= passes no LLVM link words."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SCRIPT = os.path.join(ROOT, "scripts", "bootstrap.sh")
+
+# Writes its arguments to the `-o` file (so every stage's output is the same)
+# and the IR file; mode "differ" makes the output depend on the compiler's
+# own path, mode "kill" makes it die by SIGKILL.
+FAKE = """#!/bin/sh
+case "@MODE@" in kill) kill -9 $$ ;; esac
+out=""; ll=""; prev=""
+for a in "$@"; do
+    case "$a" in --emit-llvm=*) ll=${a#--emit-llvm=} ;; esac
+    [ "$prev" = "-o" ] && out=$a
+    prev=$a
+done
+echo "fake compiler $1 $2 $3" > "$ll"
+if [ "@MODE@" = differ ]; then { cat "$0"; echo "# $0"; } > "$out"; else cat "$0" > "$out"; fi
+chmod +x "$out"
+"""
+
+
+class BootstrapScriptTests(unittest.TestCase):
+    def run_script(self, mode: str, *args: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        d = tempfile.mkdtemp()
+        fake = os.path.join(d, "fake")
+        with open(fake, "w") as f:
+            f.write(FAKE.replace("@MODE@", mode))  # stages 2-3 run under `env -i`
+        os.chmod(fake, 0o755)
+        out = os.path.join(d, "out")
+        env = dict(os.environ, CHARMI_BOOTSTRAP_SCOPE="", CHARMI_BOOTSTRAP_LINK="", TMPDIR=d)
+        p = subprocess.run(["sh", SCRIPT, "--stage1", fake, "--out", out, *args], env=env,
+                           capture_output=True, text=True, timeout=120)
+        return p, out
+
+    def report(self, out: str) -> str:
+        with open(os.path.join(out, "report.txt")) as f:
+            return f.read()
+
+    def test_match(self) -> None:
+        p, out = self.run_script("", "--level", "O0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rep = self.report(out)
+        self.assertIn("stage2: ok", rep)
+        self.assertIn("stage3: ok", rep)
+        self.assertIn("bootstrap: PASS (stage 2 == stage 3, -O0)", rep)
+        with open(os.path.join(out, "stage2", "charmc.ll")) as f:
+            self.assertIn("build src/main.charmi -O0", f.read())
+
+    def test_default_level_and_debug(self) -> None:
+        p, out = self.run_script("", "-g")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("-O2 -g", self.report(out))
+
+    def test_mismatch(self) -> None:
+        p, out = self.run_script("differ", "--level=Os")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("stage 2 and stage 3 differ", self.report(out))
+
+    def test_killed_stage(self) -> None:
+        p, out = self.run_script("kill")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("stage2: FAIL (killed by signal 9", self.report(out))
+
+    def test_usage(self) -> None:
+        p = subprocess.run(["sh", SCRIPT, "--level", "O3"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--level takes O0, O2 or Os", p.stderr)
+        p = subprocess.run(["sh", SCRIPT, "--bogus"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
