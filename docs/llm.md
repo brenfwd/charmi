@@ -4,6 +4,8 @@
 
 > `charmi0` is frozen at the tag `charmi0-seed-1` (docs/bootstrap.md); the self-hosted `charmc` (`charmc/`) takes the same commands (`build`, `run`, `test`, `check`) and is where language changes land. The commands below use `charmi0`, which also has `fmt`, `bindgen`, `audit` and the language server.
 
+> **Idiomatic code:** `docs/idioms.md` ("Effective Charmi") lists numbered, checkable rules for what to write (errors, options, linear values, data modelling, iteration, strings, generics, API design, tests), each with a before/after; reviews cite them by number (E2, O2, D1, ...).
+
 ## 1. Model
 - AOT systems language, LLVM backend, bootstrap compiler `charmi0` (Python). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
   - **Linear types**: consumed exactly once on every path; no implicit drop.
