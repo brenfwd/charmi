@@ -5,7 +5,13 @@
 
 import ast
 import ids
+import resolve
 import sema.expr
+import sema.state
+import sema.temp8j_calls
+import sema.core
+import sema.coerce
+import sema.calls
 import sema.visibility
 import sema.fnbody
 import diagnostics
@@ -46,23 +52,48 @@ pub const Capture = struct {
     pub hygiene: u32,
     pub mode: u32,
     pub span: Span,
+    /// The AST name.
+    pub sym: ast.Sym,
 }
 
 /// TEMP(8e): an `ast.Closure`'s parts.
 pub fn closure_captures(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Args {
-    Args { start: 0, len: 0 }
+    match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Closure(c) => Args { start: c.captures.start, len: c.captures.len },
+            _ => Args { start: 0, len: 0 },
+        },
+        None => Args { start: 0, len: 0 },
+    }
 }
-pub fn capture_at(ck: &mut Checker, bc: &mut BodyChecker, caps: Args, i: u32) Capture {
-    Capture { name: Text { start: 0, len: 0 }, hygiene: 0, mode: 0, span: zspan() }
+pub fn capture_at(ck: &mut Checker, bc: &mut BodyChecker, caps: Args, i: u32) Abort!Capture {
+    let r = ast.Range { start: caps.start, len: caps.len }
+    let node = *(ck.ast.list(r).get(i as usize) ?? return Err(Abort.Internal))
+    let n = ck.ast.get(node) ?? return Err(Abort.Internal)
+    let c = match n.kind {
+        ast.Kind.Capture(c) => c,
+        _ => return Err(Abort.Internal),
+    }
+    let sp = n.span
+    let mode: u32 = match c.mode {
+        ast.CaptureMode.Move => 0,
+        ast.CaptureMode.Ref => 1,
+        ast.CaptureMode.Mut => 2,
+    }
+    let name = sema.state.sym_text(ck, c.name)?
+    Ok(Capture { name: name, hygiene: c.hygiene, mode: mode, span: sp, sym: c.name })
 }
 
 pub fn zspan() Span { Span { file: 0, start: 0, end: 0, expansion: 0 } }
 
 /// TEMP(8h): `scope_entry(self.scope, name, hygiene)`.
 pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) Entry {
-    match fnbody.local_of(ck, bc, name, hygiene) {
-        Some(l) => Entry.Local(l),
-        None => Entry.Other,
+    match sema.temp8j_calls.name_entry(ck, bc, name, hygiene) {
+        sema.temp8j_calls.NameEntry.Local(l) => Entry.Local(l),
+        sema.temp8j_calls.NameEntry.Capture(c) => Entry.Capture(c),
+        sema.temp8j_calls.NameEntry.Uncaptured(u) => Entry.Uncaptured(u),
+        sema.temp8j_calls.NameEntry.Const(c) => Entry.ConstValue(c),
+        sema.temp8j_calls.NameEntry.None => Entry.Other,
     }
 }
 
@@ -88,8 +119,7 @@ pub fn check_name_at(
     hygiene: u32,
     sp: Span,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_closures.check_name_at")?
-    Err(Abort.CompileError)
+    sema.calls.check_name(ck, bc, name, hygiene, sp)
 }
 
 /// TEMP(8j coerce): `check_borrow` of a synthesized `&name` / `&mut name`.
@@ -102,8 +132,14 @@ pub fn borrow_name(
     sp: Span,
     mut_: bool,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_closures.borrow_name")?
-    Err(Abort.CompileError)
+    // `check_borrow(ast.Unary(span, op, ast.Name(name_span, name, hygiene)), mut, None)`
+    var nb = List(u8).init(ck.alloc)
+    errdefer nb.deinit()
+    sema.state.oom(nb.extend_from_slice(ck.ds.get_text(name)))?
+    let sym = ck.ast().intern(nb.as_slice())?
+    nb.deinit()
+    let operand = ck.ast().add(name_span, ast.Kind.Name(ast.Name { ident: sym, hygiene: hygiene }))?
+    sema.coerce.check_borrow(ck, bc, operand.i, sp, mut_, None)
 }
 
 /// TEMP(8h): the closure-literal half of `check_closure` after the capture
@@ -129,7 +165,9 @@ pub fn finish_closure(
 }
 
 /// TEMP(8f): `contains_comptime_only(t)`.
-pub fn contains_comptime_only(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+pub fn contains_comptime_only(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    match sema.core.contains_comptime_only(&ck.ts, t) { Ok(b) => b, Err(_) => false }
+}
 
 /// TEMP(8i): `self.runtime_type(t, span, what, True)` reporting a capture.
 pub fn runtime_type_capture(
@@ -138,7 +176,16 @@ pub fn runtime_type_capture(
     t: TypeId,
     sp: Span,
     name: Text,
-) Abort!void { Ok({}) }
+) Abort!void {
+    var w = List(u8).init(ck.alloc)
+    errdefer w.deinit()
+    sema.state.oom(w.extend_from_slice("the capture `"))?
+    sema.state.oom(w.extend_from_slice(ck.ds.get_text(name)))?
+    sema.state.oom(w.extend_from_slice("`"))?
+    let _ = expr.runtime_type(ck, bc, t, sp, w.as_slice(), true)?
+    w.deinit()
+    Ok({})
+}
 
 /// TEMP(8g): `R.hkey(name, hygiene)` as a pool text.
 pub fn hkey(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) Abort!Text {
@@ -152,7 +199,7 @@ pub fn report_duplicate(
     name: Text,
     sp: Span,
     first: Span,
-) Abort!void { Ok({}) }
+) Abort!void { resolve.report_duplicate(ck.ds(), name, sp, Some(first)) }
 
 /// TEMP(8g): two pool texts are equal.
 pub fn text_eq(ck: &mut Checker, bc: &mut BodyChecker, x: Text, y: Text) bool {
@@ -239,18 +286,31 @@ pub const CaptureInfo = struct {
 
 /// TEMP(8h): the `CaptureEntry` / `Uncaptured` records of the state.
 pub fn capture_info(ck: &mut Checker, bc: &mut BodyChecker, id: u32) CaptureInfo {
-    CaptureInfo {
-        name: Text { start: 0, len: 0 },
-        mode: 0,
-        index: 0,
-        ty: 0,
-        self_local: None,
-        local: None
+    match ck.cap_recs.get(id as usize) {
+        Some(r) => CaptureInfo {
+            name: r.name,
+            mode: r.mode as u32,
+            index: r.index,
+            ty: r.ty,
+            self_local: if r.self_local == ids.NONE { None } else { Some(r.self_local) },
+            local: if r.local == ids.NONE { None } else { Some(r.local) }
+        },
+        None => CaptureInfo {
+            name: Text { start: 0, len: 0 },
+            mode: 0,
+            index: 0,
+            ty: 0,
+            self_local: None,
+            local: None
+        },
     }
 }
 
 pub fn uncaptured_info(ck: &mut Checker, bc: &mut BodyChecker, id: u32) (Text, ?Span) {
-    (Text { start: 0, len: 0 }, None)
+    match ck.uncap_recs.get(id as usize) {
+        Some(r) => (r.name, if r.decl_span.file == ids.NONE { None } else { Some(r.decl_span) }),
+        None => (Text { start: 0, len: 0 }, None),
+    }
 }
 
 /// TEMP(8h): `closure_scope`'s walk over `self.scope`'s chain: each entry
@@ -277,8 +337,16 @@ pub fn define_entry(
     name: Text,
     entry: Entry,
 ) Abort!void { Ok({}) }
-pub fn local_span(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Span { zspan() }
-pub fn capture_decl_span(ck: &mut Checker, bc: &mut BodyChecker, id: u32) ?Span { None }
+pub fn local_span(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Span {
+    match ck.hir.local(l) {
+        Some(x) => x.span,
+        None => zspan(),
+    }
+}
+pub fn capture_decl_span(ck: &mut Checker, bc: &mut BodyChecker, id: u32) ?Span {
+    let r = ck.cap_recs.get(id as usize) ?? return None
+    if r.decl_span.file == ids.NONE { None } else { Some(r.decl_span) }
+}
 
 // ---- check_block's callees (8l / 8r / 8k) ----
 

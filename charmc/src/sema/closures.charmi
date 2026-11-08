@@ -7,6 +7,15 @@
 // captures (D-091..D-093).
 
 import ast
+import hir
+import ids
+import resolve
+import sema.core
+import sema.expr
+import sema.layout_checks
+import sema.pending
+import sema.state
+import std.mem
 import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
@@ -284,35 +293,136 @@ pub fn report_uncaptured(ck: &mut Checker, bc: &mut BodyChecker, entry: u32, sp:
     error(ck, "T027", m, sp, l, sec[0..n], no_notes(), Some(hp))
 }
 
-// port-partial: sema.BodyChecker.closure_scope (8j in progress: callees are TEMP stubs)
+// port: sema.BodyChecker.closure_scope
 /// The root scope of a closure body (D-091): the enclosing function's local
-/// constants, and every enclosing local as `Uncaptured`.
+/// constants, and every enclosing local (or capture) as `Uncaptured`, the
+/// outermost scope first so an inner name wins.  `skip`: the names a failed
+/// capture binds to an error constant instead.
 pub fn closure_scope(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 {
-    let root = tk.new_root_scope(ck, bc)?
-    var i = tk.scope_chain_len(ck, bc)
-    while i > 0 {
-        i = i - 1
-        let n = tk.scope_names(ck, bc, i)
-        var k: u32 = 0
-        while k < n {
-            let (name, entry) = tk.scope_name_at(ck, bc, i, k)
-            match entry {
-                Entry.ConstValue(_) => tk.define_entry(ck, bc, root, name, entry)?,
-                Entry.Uncaptured(_) => tk.define_entry(ck, bc, root, name, entry)?,
-                Entry.Local(l) => {
-                    let ls = tk.local_span(ck, bc, l)
-                    tk.define_uncaptured(ck, bc, root, name, Some(ls))?
-                },
-                Entry.Capture(c) => {
-                    let ds = tk.capture_decl_span(ck, bc, c)
-                    tk.define_uncaptured(ck, bc, root, name, ds)?
-                },
-                _ => {},
+    var chain = List(u32).init(ck.alloc)
+    errdefer chain.deinit()
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        types.oom(chain.push(sc))?
+        sc = state.env_parent(ck, sc)
+        guard = guard +% 1
+    }
+    // (depth from the root, order, name id, hygiene, kind, payload, span):
+    // kind 0 a constant (env entry), 1 uncaptured (a local, capture or
+    // uncaptured entry; payload: its name text).
+    var found = List(ScopeName).init(ck.alloc)
+    errdefer found.deinit()
+    var it = ck.scope_locals.iter()
+    while true {
+        let kv = it.next() ?? break
+        let (key, l) = kv
+        let d = depth_of(chain.as_slice(), (key >> 32).truncate(u32)) ?? continue
+        let lo = ck.hir.local(l) ?? continue
+        types.oom(found.push(ScopeName {
+            depth: d,
+            name: key.truncate(u32),
+            hygiene: 0,
+            is_const: false,
+            entry: 0,
+            text: lo.name,
+            span: lo.span,
+        }))?
+    }
+    var ei: usize = 0
+    while ei < ck.env_entries.len() {
+        let en = *(ck.env_entries.get(ei) ?? break)
+        ei = ei +% 1
+        let d = depth_of(chain.as_slice(), en.scope) ?? continue
+        let nm = match ck.ast.names.find(ck.ds.get_text(en.name)) {
+            Some(x) => x.i,
+            None => ids.NONE,
+        }
+        types.oom(found.push(ScopeName {
+            depth: d,
+            name: nm,
+            hygiene: en.hygiene.truncate(u32),
+            is_const: true,
+            entry: (ei -% 1).truncate(u32),
+            text: en.name,
+            span: en.span,
+        }))?
+    }
+    for sp in ck.scope_specials.as_slice() {
+        let d = depth_of(chain.as_slice(), sp.scope) ?? continue
+        let (text, dspan) = if sp.capture {
+            match ck.cap_recs.get(sp.idx as usize) {
+                Some(r) => (r.name, r.decl_span),
+                None => continue,
             }
-            k = k + 1
+        } else {
+            match ck.uncap_recs.get(sp.idx as usize) {
+                Some(r) => (r.name, r.decl_span),
+                None => continue,
+            }
+        }
+        types.oom(found.push(ScopeName {
+            depth: d,
+            name: sp.name,
+            hygiene: sp.hygiene,
+            is_const: false,
+            entry: 0,
+            text: text,
+            span: dspan,
+        }))?
+    }
+    chain.deinit()
+    let root = state.env_new(ck, ids.NONE)?
+    // Each name once: the innermost (smallest depth) wins, as charmi0's
+    // outermost-first `define`s do.
+    var k: usize = 0
+    while k < found.len() {
+        let f = *(found.get(k) ?? break)
+        k = k +% 1
+        var shadowed = false
+        for g in found.as_slice() {
+            if g.name == f.name and g.hygiene == f.hygiene and g.depth < f.depth { shadowed = true }
+        }
+        if shadowed { continue }
+        if f.is_const {
+            let en = *(ck.env_entries.get(f.entry as usize) ?? continue)
+            state.env_define(ck, state.EnvEntry {
+                scope: root,
+                name: en.name,
+                hygiene: en.hygiene,
+                cv: en.cv,
+                runtime: en.runtime,
+                span: en.span
+            })?
+        } else {
+            if f.name == ids.NONE { continue }
+            let idx = u32.try_from(ck.uncap_recs.len()) ?? return Err(Abort.Internal)
+            types.oom(ck.uncap_recs().push(state.UncapRec { name: f.text, decl_span: f.span }))?
+            state.define_special(ck, root, f.name, f.hygiene, false, idx)?
         }
     }
+    found.deinit()
     Ok(root)
+}
+
+/// One name of a scope of `closure_scope`'s chain.
+const ScopeName = struct {
+    depth: u32,
+    name: u32,
+    hygiene: u32,
+    is_const: bool,
+    entry: u32,
+    text: Text,
+    span: Span,
+}
+
+fn depth_of(chain: []u32, sc: u32) ?u32 {
+    var i: usize = 0
+    while i < chain.len {
+        if chain[i] == sc { return u32.try_from(i) }
+        i = i +% 1
+    }
+    None
 }
 
 // port-partial: sema.BodyChecker.check_capture (8j in progress: callees are TEMP stubs)
@@ -397,10 +507,12 @@ pub fn check_closure(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Ex
     errdefer failed.deinit()
     var cap_keys = List(Text).init(ck.alloc)
     errdefer cap_keys.deinit()
+    var ok_caps = List(tk.Capture).init(ck.alloc)
+    errdefer ok_caps.deinit()
     let caps = tk.closure_captures(ck, bc, e)
     var i: u32 = 0
     while i < caps.len {
-        let cap = tk.capture_at(ck, bc, caps, i)
+        let cap = tk.capture_at(ck, bc, caps, i)?
         i = i + 1
         var name_span = cap.span
         if cap.span.expansion == diagnostics.NONE {
@@ -455,21 +567,22 @@ pub fn check_closure(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Ex
         types.oom(values.push(h))?
         types.oom(modes.push(cap.mode))?
         types.oom(cap_keys.push(ckey))?
+        types.oom(ok_caps.push(cap))?
     }
-    let st = tk.finish_closure(
+    let r = finish_closure(
         ck,
         bc,
         e,
-        cap_keys.as_slice(),
+        esp,
         tys.as_slice(),
         spans.as_slice(),
         modes.as_slice(),
         failed.as_slice(),
-    )?
-    let r = match st {
-        Some(st) => tk.mk_struct_lit(ck, bc, st, esp, values.as_slice()),
-        None => tc.err_expr(ck, bc, esp),
-    }
+        cap_keys.as_slice(),
+        ok_caps.as_slice(),
+        values.as_slice(),
+    )
+    ok_caps.deinit()
     keys.deinit()
     key_spans.deinit()
     tys.deinit()
@@ -655,4 +768,374 @@ pub fn check_pattern(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId, ty: Type
     let h = pattern.check_pat(ck, bc, ast.NodeId { i: p }, ty, pattern.Mode.Value)
     let _ = pattern.end_pattern(ck, bc, saved)?
     h
+}
+
+// port: sema.BodyChecker.check_closure (from the parameters on)
+/// The closure literal after its captures: the parameter and result types,
+/// the struct `{closure@FILE:LINE:COL}` of the captures, the receiver kind
+/// (none without captures, `self` if linear, `&mut Self` if a capture
+/// holds a `&mut`, else `&Self`), the call function `<fn>.{closure#N}`
+/// checked in a body checker of its own over `closure_scope()` with the
+/// captures and parameters, and a linear closure's prologue that takes it
+/// apart into one local per capture (D-091..D-093).
+fn finish_closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    esp: Span,
+    tys: []TypeId,
+    fspans: []Span,
+    modes: []u32,
+    failed: []Text,
+    cap_keys: []Text,
+    caps: []tk.Capture,
+    values: []ExprId,
+) Abort!ExprId {
+    let cl = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Closure(c) => c,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var ptypes = List(TypeId).init(ck.alloc)
+    errdefer ptypes.deinit()
+    var pnodes = List(ast.Param).init(ck.alloc)
+    errdefer pnodes.deinit()
+    var pnames = List((u32, u32, Span)).init(ck.alloc)
+    errdefer pnames.deinit()
+    var pn_all = List(ast.NodeId).init(ck.alloc)
+    errdefer pn_all.deinit()
+    for x in ck.ast.list(cl.params) { types.oom(pn_all.push(x))? }
+    for pn in pn_all.as_slice() {
+        let pspan = match ck.ast.get(pn) { Some(n) => n.span, None => return Err(Abort.Internal) }
+        let p = match ck.ast.get(pn) {
+            Some(n) => match n.kind {
+                ast.Kind.Param(x) => x,
+                _ => return Err(Abort.Internal),
+            },
+            None => return Err(Abort.Internal),
+        }
+        if p.is_comptime {
+            let m = ck.ds().text("a closure cannot take `comptime` parameters")?
+            let l = ck.ds().text("not supported")?
+            let hp = ck.ds().text("a closure is a value called at run time; declare a function with the `comptime` parameter instead (decisions D-142)")?
+            error(ck, "T015", m, pspan, l, no_labels(), no_notes(), Some(hp))?
+        }
+        let tsp = sema.expr.node_span(ck, p.ty)
+        let t0 = sema.pending.eval_type(ck, bc, p.ty)?
+        var w = List(u8).init(ck.alloc)
+        errdefer w.deinit()
+        types.oom(w.extend_from_slice("the closure parameter `"))?
+        types.oom(w.extend_from_slice(ck.ast.name(p.name)))?
+        types.oom(w.extend_from_slice("`"))?
+        let pt = sema.expr.runtime_type(ck, bc, t0, tsp, w.as_slice(), true)?
+        w.deinit()
+        let _ = sema.layout_checks.check_type_size(ck, pt, Some(tsp))?
+        let pname = state.sym_text(ck, p.name)?
+        var first: ?Span = None
+        for x in pnames.as_slice() {
+            let (nm, hy, sp0) = x
+            if nm == p.name.i and hy == p.hygiene { first = Some(sp0) }
+        }
+        if first.is_none() {
+            var ci: usize = 0
+            while ci < caps.len {
+                if caps[ci].sym.i == p.name.i and caps[ci].hygiene == p.hygiene {
+                    first = Some(*(fspans.get(ci) ?? break))
+                }
+                ci = ci +% 1
+            }
+        }
+        if mem.eql(u8, ck.ast.name(p.name), "_") {
+            // an unnamed parameter: `_` binds no name (D-133)
+        } else {
+            match first {
+                Some(f) => resolve.report_duplicate(ck.ds(), pname, p.name_span, Some(f))?,
+                None => {
+                    let _ = resolve.check_definable_name(ck.ds(), pname, p.name_span)?
+                    types.oom(pnames.push((p.name.i, p.hygiene, p.name_span)))?
+                },
+            }
+        }
+        types.oom(ptypes.push(pt))?
+        types.oom(pnodes.push(p))?
+    }
+    pnames.deinit()
+    pn_all.deinit()
+    var ret = types.VOID
+    match cl.ret {
+        Some(rn) => {
+            let rsp = sema.expr.node_span(ck, rn)
+            let r0 = sema.pending.eval_type(ck, bc, rn)?
+            ret = sema.expr.runtime_type(ck, bc, r0, rsp, "a closure's result", true)?
+            let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
+        },
+        None => {},
+    }
+    // The struct of the captures.
+    say_closure_type_name(ck, bc, esp)?
+    let tname = take(ck)?
+    var nb = List(u8).init(ck.alloc)
+    errdefer nb.deinit()
+    types.oom(nb.extend_from_slice(ck.ds.get_text(tname)))?
+    let st = ck.ts().new_struct(nb.as_slice())?
+    nb.deinit()
+    var fi: usize = 0
+    while fi < tys.len {
+        let fname = *(cap_keys.get(fi) ?? return Err(Abort.Internal))
+        var fb = List(u8).init(ck.alloc)
+        errdefer fb.deinit()
+        types.oom(fb.extend_from_slice(ck.ds.get_text(fname)))?
+        ck.ts().add_field(st, fb.as_slice(), tys[fi], None, false, false)?
+        fb.deinit()
+        fi = fi +% 1
+    }
+    if not sema.layout_checks.check_type_size(ck, st, Some(esp))? {
+        ptypes.deinit()
+        pnodes.deinit()
+        return tc.err_expr(ck, bc, esp)
+    }
+    var kind = types.SelfKind.Ref
+    if tys.len == 0 and failed.len == 0 {
+        kind = types.SelfKind.NoSelf
+    } else if types.is_linear(ck.ts(), st)? {
+        kind = types.SelfKind.Value
+    } else if types.contains_mut_ref(ck.ts(), st)? {
+        kind = types.SelfKind.Mut
+    }
+    var cmodes = List(types.CaptureMode).init(ck.alloc)
+    errdefer cmodes.deinit()
+    for m in modes {
+        types.oom(cmodes.push(if m == 1 { types.CaptureMode.Ref } else if m == 2 { types.CaptureMode.Mut } else { types.CaptureMode.Move }))?
+    }
+    ck.ts().set_closure(st, ptypes.as_slice(), ret, kind, cmodes.as_slice())?
+    cmodes.deinit()
+    // The call function and its symbol.
+    ck.v().closure_count = ck.v.closure_count +% 1
+    var sb = List(u8).init(ck.alloc)
+    errdefer sb.deinit()
+    var enclosing: ?hir.HFunction = None
+    if bc.v.hfn != ids.NONE {
+        enclosing = match ck.hir.func(bc.v.hfn) { Some(f) => Some(*f), None => None }
+    }
+    match enclosing {
+        Some(f) => {
+            let bs = ck.ds.get_text(f.symbol)
+            if mem.eql(u8, bs, "main") {
+                types.oom(sb.extend_from_slice("charmi.main"))?
+            } else {
+                types.oom(sb.extend_from_slice(bs))?
+            }
+        },
+        None => types.oom(sb.extend_from_slice("charmi.comptime"))?,  // a closure in a constant (phase 4a)
+    }
+    types.oom(sb.extend_from_slice(".{closure#"))?
+    types.put_bound(&mut sb, types.Bound { neg: false, mag: ck.v.closure_count as u128 })?
+    types.oom(sb.extend_from_slice("}"))?
+    let symbol = ck.ds().text(sb.as_slice())?
+    sb.deinit()
+    var params = List(u32).init(ck.alloc)
+    errdefer params.deinit()
+    var self_local: u32 = ids.NONE
+    match kind {
+        types.SelfKind.NoSelf => {},
+        _ => {
+            let sty = match kind {
+                types.SelfKind.Value => st,
+                types.SelfKind.Mut => ck.ts().ref_to(st, true)?,
+                _ => ck.ts().ref_to(st, false)?,
+            }
+            let nm = ck.ds().text("self")?
+            self_local = ck.hir().add_local(hir.HLocal {
+                name: nm,
+                ty: sty,
+                mutable: false,
+                span: esp,
+                is_param: true,
+                id: 0,
+                topic: false,
+                hygiene: 0,
+            })?
+            types.oom(params.push(self_local))?
+        },
+    }
+    var plocals = List(u32).init(ck.alloc)
+    errdefer plocals.deinit()
+    var pi: usize = 0
+    while pi < pnodes.len() {
+        let p = *(pnodes.get(pi) ?? break)
+        let nm = state.sym_text(ck, p.name)?
+        let id = i64.try_from(params.len()) ?? 0
+        let pl = ck.hir().add_local(hir.HLocal {
+            name: nm,
+            ty: *(ptypes.get(pi) ?? return Err(Abort.Internal)),
+            mutable: false,
+            span: p.name_span,
+            is_param: true,
+            id: id,
+            topic: false,
+            hygiene: p.hygiene as i64,
+        })?
+        types.oom(params.push(pl))?
+        types.oom(plocals.push(pl))?
+        pi = pi +% 1
+    }
+    var has_error = failed.len > 0 or sema.core.is_err(ret)
+    for pt in ptypes.as_slice() {
+        if sema.core.is_err(pt) { has_error = true }
+    }
+    ptypes.deinit()
+    let prun = ck.hir().run(params.as_slice())?
+    let nparams = u32.try_from(params.len()) ?? 0
+    params.deinit()
+    var cf = hir.new_function(tname, symbol, prun, ret, esp)
+    cf.closure_of = Some(st)
+    cf.locals = prun
+    // A closure made by the generic pre-check (not by a real instance it
+    // made) is never compiled (D-148).
+    cf.precheck = ck.v.prechecking > 0
+    match enclosing {
+        Some(f) => {
+            // Its errors the CIR checkers find get the enclosing instance's
+            // notes (D-150).
+            cf.instance_notes = f.instance_notes
+            cf.foreign_target = f.foreign_target
+        },
+        None => {},
+    }
+    if bc.v.unsafe_depth > 0 { cf.unsafe_context = true }  // its calls are written in `unsafe` code (D-127)
+    let cfn = ck.hir().add_fn(cf)?
+    ck.ts().set_closure_call(st, cfn, has_error)?
+    types.oom(ck.structs().push(st))?
+    types.oom(ck.closure_fns().push(cfn))?
+    // The body, in a checker of its own: no enclosing loops, defers or
+    // locals; `unsafe` context is lexical.
+    let root = closure_scope(ck, bc)?
+    var cb = BodyChecker.init(ck.alloc, ids.NONE, cfn, bc.v.owner, nparams)
+    let r = closure_body(ck, bc, &mut cb, cl, esp, st, kind, root, self_local, tys, fspans, modes, failed, cap_keys, caps, pnodes.as_slice(), plocals.as_slice())
+    cb.deinit()
+    pnodes.deinit()
+    plocals.deinit()
+    r?
+    tk.mk_struct_lit(ck, bc, st, esp, values)
+}
+
+fn closure_body(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cb: &mut BodyChecker,
+    cl: ast.Closure,
+    esp: Span,
+    st: TypeId,
+    kind: types.SelfKind,
+    root: u32,
+    self_local: u32,
+    tys: []TypeId,
+    fspans: []Span,
+    modes: []u32,
+    failed: []Text,
+    cap_keys: []Text,
+    caps: []tk.Capture,
+    pnodes: []ast.Param,
+    plocals: []u32,
+) Abort!void {
+    let cfn = cb.v.hfn
+    let ret = match ck.hir.func(cfn) { Some(f) => f.ret, None => return Err(Abort.Internal) }
+    // A closure is a fn value, which may reach code without the enclosing
+    // function's features: compiled with the build's (D-329).
+    cb.v().dead_foreign = bc.v.dead_foreign
+    cb.v().precheck = bc.v.precheck
+    cb.v().record_key = bc.v.record_key  // the enclosing definition check's or instance's bindings (D-199)
+    cb.v().lookup_key = bc.v.lookup_key
+    for n in bc.narrowed.as_slice() { types.oom(cb.narrowed().push(n))? }
+    if bc.v.unsafe_depth > 0 { cb.v().unsafe_depth = 1 }
+    cb.v().closure_struct = st
+    // TEMP: `closure_topic = self.enclosing_topic()` (a topic index of
+    // another checker's list).
+    cb.v().scope = root
+    let is_value = match kind { types.SelfKind.Value => true, _ => false }
+    var binds = List(u32).init(ck.alloc)
+    errdefer binds.deinit()
+    var k: usize = 0
+    while k < tys.len {
+        let fty = tys[k]
+        let fsp = *(fspans.get(k) ?? return Err(Abort.Internal))
+        let fname = *(cap_keys.get(k) ?? return Err(Abort.Internal))
+        let fmode = *(modes.get(k) ?? return Err(Abort.Internal))
+        let fcap = *(caps.get(k) ?? return Err(Abort.Internal))
+        var local: u32 = ids.NONE
+        var via_self = self_local
+        if is_value {
+            local = sema.expr.new_local(ck, cb, fname, fty, false, fsp)?
+            match cb.capture_locals().insert(local) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+            let pb = ck.hir().add_pat(fsp, fty, hir.HPatKind.Bind(hir.HPatBind { local: local }))?
+            types.oom(binds.push(pb))?
+            via_self = ids.NONE
+        }
+        let idx = u32.try_from(ck.cap_recs.len()) ?? return Err(Abort.Internal)
+        types.oom(ck.cap_recs().push(state.CapRec {
+            name: fname,
+            mode: fmode.truncate(u8),
+            index: u32.try_from(k) ?? 0,
+            ty: fty,
+            self_local: via_self,
+            local: local,
+            decl_span: fsp,
+        }))?
+        state.define_special(ck, root, fcap.sym.i, fcap.hygiene, true, idx)?
+        k = k +% 1
+    }
+    for name in failed {
+        let cv = state.ConstValue { kind: state.CV_ERROR, ty: sema.core.ERR, value: state.CtVal.None }
+        state.env_define(ck, state.EnvEntry {
+            scope: root,
+            name: name,
+            hygiene: 0,
+            cv: cv,
+            runtime: false,
+            span: esp
+        })?
+    }
+    var pk: usize = 0
+    while pk < pnodes.len {
+        let p = pnodes[pk]
+        if not mem.eql(u8, ck.ast.name(p.name), "_") {  // `_` binds no name (D-133)
+            sema.expr.scope_define(ck, cb, root, p.name.i, *(plocals.get(pk) ?? return Err(Abort.Internal)))?
+        }
+        pk = pk +% 1
+    }
+    var body = check_block(ck, cb, cl.body.i, Some(ret), None, None)?
+    if is_value and self_local != ids.NONE {
+        // A linear closure owns its captures: the call first takes the
+        // closure apart into one local per capture, so each linear capture
+        // must be consumed by the body like a parameter (L001 at the
+        // closing `}` otherwise).
+        let fr = ck.hir().run(binds.as_slice())?
+        let pat = ck.hir().add_pat(esp, st, hir.HPatKind.Struct(hir.HPatStruct { struct_: st, fields: fr }))?
+        let sref = ck.hir().add_expr(st, esp, hir.HExprKind.LocalRef(hir.HLocalRef { local: self_local }))?
+        let let_ = ck.hir().add_stmt(esp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: sref }))?
+        let bty = match ck.hir.expr(body) { Some(x) => x.ty, None => ret }
+        let bsp = sema.expr.node_span(ck, cl.body)
+        let end = sema.pending.block_end_span(ck, cb, cl.body)
+        body = sema.pending.mk_block(ck, cb, bty, bsp, Some(let_), Some(body), end)?
+    }
+    binds.deinit()
+    // `hfn.locals`: the parameters, then the body's locals.
+    let old = (ck.hir.func(cfn) ?? return Err(Abort.Internal)).locals
+    var all = List(u32).init(ck.alloc)
+    errdefer all.deinit()
+    for l in ck.hir.ids_of(old) { types.oom(all.push(l))? }
+    for l in cb.fn_locals.as_slice() { types.oom(all.push(l))? }
+    let lr = ck.hir().run(all.as_slice())?
+    all.deinit()
+    match ck.hir().func_mut(cfn) {
+        Some(f) => {
+            f.body = Some(body)
+            f.locals = lr
+            f.unavailable_linear = cb.v.unavailable_linear
+        },
+        None => {},
+    }
+    Ok({})
 }

@@ -961,6 +961,12 @@ pub const Checker = linear struct {
     /// The interfaces comptime `type` bindings are constrained by
     /// (charmi0's `ConstValue.constraint`), by (scope, name).
     pub env_constraints: List(EnvConstraint),
+    /// Closure captures and uncaptured enclosing locals as closure bodies
+    /// see them (`CaptureEntry` / `Uncaptured`), and the scope entries
+    /// naming them.
+    pub cap_recs: List(CapRec),
+    pub uncap_recs: List(UncapRec),
+    pub scope_specials: List(ScopeSpecial),
     // from: sema.Checker.made_arg_spans (type << 32 | name)
     pub made_arg_spans: OrderedMap(u64, Span),
     // from: sema.Checker.param_types_evaluating (template << 32 | index)
@@ -1267,6 +1273,9 @@ pub const Checker = linear struct {
             sym_nominal: OrderedMap(SymId, TypeId).init(alloc),
             failed_scopes: List(u32).init(alloc),
             env_constraints: List(EnvConstraint).init(alloc),
+            cap_recs: List(CapRec).init(alloc),
+            uncap_recs: List(UncapRec).init(alloc),
+            scope_specials: List(ScopeSpecial).init(alloc),
             made_arg_spans: OrderedMap(u64, Span).init(alloc),
             param_types_evaluating: OrderedSet(u64).init(alloc),
             ctor_cache: OrderedMap(NodeId, u32).init(alloc),
@@ -1451,6 +1460,9 @@ pub const Checker = linear struct {
             sym_nominal,
             failed_scopes,
             env_constraints,
+            cap_recs,
+            uncap_recs,
+            scope_specials,
             made_arg_spans,
             param_types_evaluating,
             ctor_cache,
@@ -1597,6 +1609,9 @@ pub const Checker = linear struct {
         sym_nominal.deinit()
         failed_scopes.deinit()
         env_constraints.deinit()
+        cap_recs.deinit()
+        uncap_recs.deinit()
+        scope_specials.deinit()
         made_arg_spans.deinit()
         param_types_evaluating.deinit()
         ctor_cache.deinit()
@@ -2152,6 +2167,8 @@ pub const Checker = linear struct {
     pub fn made_at(self: &mut Self) &mut OrderedMap(TypeId, Span) { &mut self.made_at }
     pub fn failed_scopes(self: &mut Self) &mut List(u32) { &mut self.failed_scopes }
     pub fn env_constraints(self: &mut Self) &mut List(EnvConstraint) { &mut self.env_constraints }
+    pub fn cap_recs(self: &mut Self) &mut List(CapRec) { &mut self.cap_recs }
+    pub fn uncap_recs(self: &mut Self) &mut List(UncapRec) { &mut self.uncap_recs }
     pub fn sym_nominal(self: &mut Self) &mut OrderedMap(SymId, TypeId) { &mut self.sym_nominal }
     pub fn made_arg_spans(self: &mut Self) &mut OrderedMap(u64, Span) { &mut self.made_arg_spans }
     pub fn param_types_evaluating(self: &mut Self) &mut OrderedSet(u64) {
@@ -2389,14 +2406,31 @@ pub fn sym_tname(ck: &mut Checker, sym: ast.Sym) Abort!Text { ck.ts.name(ck.ast.
 pub fn ttext_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ts.text(t)) }
 
 /// TEMP(8s): the sema fields of function `sym`.
-pub fn fsema(ck: &Checker, sym: SymId) FnSema8s { ck.fn_sema8s.get(&sym) ?? NO_FN_SEMA }
+/// The fields both records have (`is_template`, `template`, `precheck`,
+/// `constrained`: one `FnSymbol` in charmi0) are `fn_sema`'s.
+pub fn fsema(ck: &Checker, sym: SymId) FnSema8s {
+    var f = ck.fn_sema8s.get(&sym) ?? NO_FN_SEMA
+    let fs = fn_sema(ck, sym)
+    f.is_template = fs.is_template
+    f.template = fs.template
+    f.precheck = fs.precheck
+    f.constrained = fs.constrained
+    f
+}
 
-/// TEMP(8s): sets the sema fields of function `sym`.
+/// TEMP(8s): sets the sema fields of function `sym` (the shared ones in
+/// `fn_sema` too).
 pub fn set_fsema(ck: &mut Checker, sym: SymId, f: FnSema8s) Abort!void {
     match ck.fn_sema8s.insert(sym, f) {
-        Ok(_) => Ok({}),
-        Err(_) => Err(Abort.Internal),
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
     }
+    var fs = fn_sema(ck, sym)
+    fs.is_template = f.is_template
+    fs.template = f.template
+    fs.precheck = f.precheck
+    fs.constrained = f.constrained
+    set_fn_sema(ck, sym, fs)
 }
 
 /// A new `ParamType` named by the AST name `sym` (8s).
@@ -2837,6 +2871,55 @@ pub fn env_new(ck: &mut Checker, parent: u32) Abort!u32 {
 
 /// Binds an entry in an 8q scope.
 pub fn env_define(ck: &mut Checker, e: EnvEntry) Abort!void { oom(ck.env_entries.push(e)) }
+
+// port: sema.CaptureEntry
+/// A closure capture as the closure body sees it (D-091).  `mode`: 0
+/// "move", 1 "ref", 2 "mut"; `index`: the closure struct's field; `ty`:
+/// the field type; `self_local`: the receiver (`ids.NONE`: None); `local`:
+/// the local a linear closure's prologue binds it to (`ids.NONE`: None);
+/// `decl_span.file == ids.NONE`: no declaration span.
+pub const CapRec = struct {
+    pub name: Text,
+    pub mode: u8,
+    pub index: u32,
+    pub ty: TypeId,
+    pub self_local: u32,
+    pub local: u32,
+    pub decl_span: Span,
+}
+
+// port: sema.Uncaptured
+/// An enclosing local a closure body names without capturing it.
+pub const UncapRec = struct {
+    pub name: Text,
+    pub decl_span: Span,
+}
+
+/// A scope entry that is a `CaptureEntry` (`capture`) or an `Uncaptured`:
+/// (scope, AST name id, hygiene) -> its record.
+pub const ScopeSpecial = struct {
+    pub scope: u32,
+    pub name: u32,
+    pub hygiene: u32,
+    pub capture: bool,
+    pub idx: u32,
+}
+
+/// Defines a capture / uncaptured entry in `scope`.
+pub fn define_special(ck: &mut Checker, scope: u32, name: u32, hygiene: u32, capture: bool, idx: u32) Abort!void {
+    oom(ck.scope_specials.push(ScopeSpecial { scope: scope, name: name, hygiene: hygiene, capture: capture, idx: idx }))
+}
+
+/// The capture / uncaptured entry `name` of `scope` itself, if any.
+pub fn scope_special(ck: &Checker, scope: u32, name: u32, hygiene: u32) ?ScopeSpecial {
+    var i = ck.scope_specials.len()
+    while i > 0 {
+        i = i -% 1
+        let s = *(ck.scope_specials.get(i) ?? break)
+        if s.scope == scope and s.name == name and s.hygiene == hygiene { return Some(s) }
+    }
+    None
+}
 
 /// `cv.constraint` of a `type` binding (charmi0's `R.ConstValue`).
 pub const EnvConstraint = struct {
