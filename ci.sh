@@ -147,8 +147,22 @@ python3 -I tools/check_frozen.py || exit 1
 # folded into `--charmc-full` itself: the two together exceed the 8G cap (D-1362).
 if [ -n "$bootstrap" ]; then
     t0=$(date +%s)
-    sh scripts/bootstrap.sh --level O0 "$@"
+    # Stage 1 comes from the bootstrap chain (charmi0-seed-1's tree, then each
+    # recorded link; D-1374): its HEAD charmc must equal stage 2.
+    sh scripts/bootstrap_chain.sh > build/chain.log 2>&1
     brc=$?
+    cat build/chain.log
+    head_cc=$(sed -n 's/^chain: HEAD charmc //p' build/chain.log)
+    if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
+        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" "$@"
+        brc=$?
+        if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
+            echo "bootstrap: FAIL: the chain's HEAD charmc differs from stage 2"
+            brc=1
+        fi
+    else
+        brc=1
+    fi
     crc=1
     if [ "$brc" -eq 0 ]; then
         uv run python tests/charmc/bootstrap_corpus.py build/bootstrap/stage2/charmc
@@ -157,8 +171,8 @@ if [ -n "$bootstrap" ]; then
     echo
     cat build/bootstrap/report.txt 2>/dev/null
     if [ -n "$charmc_full" ] && [ "$brc" -eq 0 ]; then
-        sh scripts/bootstrap.sh --level O2 --out build/bootstrap-O2 "$@" || brc=$?
-        sh scripts/bootstrap.sh --level O0 -g --out build/bootstrap-g "$@" || brc=$?
+        sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" --out build/bootstrap-O2 "$@" || brc=$?
+        sh scripts/bootstrap.sh --level O0 -g --stage1 "$head_cc" --out build/bootstrap-g "$@" || brc=$?
         cat build/bootstrap-O2/report.txt build/bootstrap-g/report.txt 2>/dev/null
     fi
     if [ "$brc" -eq 0 ] && [ "$crc" -eq 0 ]; then

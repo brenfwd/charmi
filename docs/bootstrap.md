@@ -66,6 +66,28 @@ the same run) differs. If the IR differs, the difference is in the front end or 
 `charmc.ll` files and find the first differing function. If the IR is identical, it is in code generation or the
 link.
 
+## The chain
+
+HEAD's charmc is built from the Python seed through a recorded chain of seeds, so the path from Python to HEAD
+is always known and short:
+
+```
+scripts/bootstrap_chain.sh
+```
+
+`bootstrap/chain.txt` lists git tags, oldest first.  The first, `charmi0-seed-1`, is the Python seed: the charmi0
+in that tag's tree (a `git archive` of the tag, never HEAD's charmi0/) builds that tree's charmc.  Each later tag's
+charmc is built by the previous link's charmc, and the last link builds HEAD's charmc.  Links are cached in
+`build/chain/links/<commit>/` (a tag never changes) and HEAD's charmc in `build/chain/head/<hash>/`.  A cold run
+takes about 6 minutes (the seed 108 s, HEAD 268 s at -O0); a warm one only rebuilds HEAD.  The charmc the chain
+builds for HEAD is byte-identical to stage 2 of `scripts/bootstrap.sh`, and `./ci.sh --bootstrap` checks that.
+
+The rule: before charmc's source first uses a construct that the last link cannot compile (new syntax, a new
+builtin, a std API the link's std lacks), tag the last commit that the last link can still build as
+`charmc-seed-N` (the next number), push the tag and append it to `bootstrap/chain.txt` in the same change that
+starts using the construct.  `./ci.sh --bootstrap` fails as soon as the last link cannot build HEAD, so a missing
+link is found on the commit that needs it.
+
 ## The freeze: charmi0 is the seed
 
 The annotated tag `charmi0-seed-1` names the seed tree: `charmi0/`, `charmc/` and `std/` as they were when the

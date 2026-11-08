@@ -239,3 +239,24 @@ class BootstrapDocTests(unittest.TestCase):
         if "bootstrap:" not in text:
             self.skipTest("the bootstrap in build/bootstrap has not finished")
         self.assertIn("bootstrap: PASS (stage 2 == stage 3", text)
+
+
+class BootstrapChainTests(unittest.TestCase):
+    """scripts/bootstrap_chain.sh (D-1374): the recorded chain and the usage."""
+
+    CHAIN = os.path.join(ROOT, "scripts", "bootstrap_chain.sh")
+
+    def test_chain_file_starts_at_the_python_seed(self) -> None:
+        with open(os.path.join(ROOT, "bootstrap", "chain.txt")) as f:
+            refs = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")]
+        self.assertGreaterEqual(len(refs), 1)
+        self.assertEqual(refs[0], "charmi0-seed-1")
+        for r in refs[1:]:
+            self.assertRegex(r, r"^charmc-seed-[0-9]+$")
+
+    def test_usage(self) -> None:
+        p = subprocess.run(["sh", self.CHAIN, "--bogus"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("unknown option", p.stderr)
+        p = subprocess.run(["sh", self.CHAIN, "--level", "O3"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2)
