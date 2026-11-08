@@ -23,3 +23,9 @@ slice ports: tests/charmc/port_map.txt.
 | targets | 8f | 566233a | c87a636c8e77258ec38fd0b13b0293ec5d50d428 | charmc/src/targets.charmi |
 | project | 8f | 566233a | 20c5a4e8b67866059bfb796400a01468180f07a2 | charmc/src/project.charmi, charmc/src/toml.charmi |
 | csyms | 8f | 566233a | 3c902e593fabad5ff585fb6de2dafddda42011a2 | charmc/src/csyms.charmi |
+| fmt/__init__ | tool | b0eda17 | 96fa00183a6cc02617cab3ce083ca751d232e6c5 | charmc/src/fmt.charmi |
+| fmt/doc | tool | b0eda17 | da78df95a44aab27ddd4dc7c5fa2cb407a41d540 | charmc/src/fmt/doc.charmi |
+| fmt/trivia | tool | b0eda17 | b3361f8daae295c8ee361ae5e275f8861425043f | charmc/src/fmt/trivia.charmi, charmc/src/lexer.charmi |
+| fmt/printer | tool | b0eda17 | fd7225b5ae0718f9927ddd40f807908df49582ff | charmc/src/fmt/printer.charmi |
+| fmt/equiv | tool | b0eda17 | 5fd9f0fab2c7ebc9a7138cb3246ec4d9f1c96fbc | charmc/src/fmt/equiv.charmi |
+| fmt/cli | tool | b0eda17 | d9f435ea7d9f68277ec236fdddfefed283ab94f4 | charmc/src/fmt/cli.charmi, charmc/src/fmt/diff.charmi |

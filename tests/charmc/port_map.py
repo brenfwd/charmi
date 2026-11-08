@@ -39,7 +39,7 @@ SKIP_MODULES = ("__init__", "astcache")
 SKIP_NAMES = ("parser.main", "lexer.main")
 
 SLICES = ("8b", "8c", "8d", "8e", "8f", "8g", "8h", "8i", "8j", "8k", "8l", "8m", "8n", "8o", "8p", "8q", "8r",
-          "8s", "8t", "8u", "8v", "8w", "8x", "8y", "8z", "8za", "8cp")
+          "8s", "8t", "8u", "8v", "8w", "8x", "8y", "8z", "8za", "8cp", "tool")
 
 # Whole-module defaults (the plan's slice table).
 DEFAULTS = {
@@ -56,7 +56,12 @@ DEFAULTS = {
     "codegen": "8v", "cabi": "8v", "debuginfo": "8w",
     "driver": "8x", "__main__": "8x", "testrun": "8x", "staticlink": "8x", "buildcache": "8x",
     "checkcache": "8x", "deps": "8x", "audit": "8x", "phases": "8x",
+    # The tooling lane (charmi0's tools ported to charmc after 8za).
+    "fmt": "tool", "fmt.doc": "tool", "fmt.trivia": "tool", "fmt.printer": "tool", "fmt.equiv": "tool",
+    "fmt.cli": "tool",
 }
+# Tool packages of charmi0 ported by the tooling lane: their modules are `PKG.MOD` (`__init__` is `PKG`).
+TOOL_DIRS = ("fmt",)
 # The modules assigned by hand (seeded from the checklists).
 BY_HAND = ("sema", "comptime", "codegen", "lower", "linearity")
 # The command line 8b ports (charmc/src/cli.charmi; the rest of __main__ is 8x's).
@@ -87,6 +92,11 @@ def module_files() -> list[tuple[str, str]]:
     for fn in sorted(os.listdir(SRC)):
         if fn.endswith(".py") and fn[:-3] not in SKIP_MODULES:
             out.append((fn[:-3], os.path.join(SRC, fn)))
+    for d in TOOL_DIRS:
+        for fn in sorted(os.listdir(os.path.join(SRC, d))):
+            if fn.endswith(".py"):
+                name = d if fn == "__init__.py" else d + "." + fn[:-3]
+                out.append((name, os.path.join(SRC, d, fn)))
     return out
 
 

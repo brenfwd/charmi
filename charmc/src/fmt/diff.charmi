@@ -1,0 +1,678 @@
+// fmt.diff: the unified diff of `charmc fmt --check` (Python's
+// `difflib.unified_diff(a, b, from, to, n=3)` over `splitlines(True)`,
+// which charmi0/fmt/cli.py prints; decisions D-1416).
+//
+// A port of difflib's `SequenceMatcher` (no junk function, `autojunk`:
+// with 200 or more lines in `b`, a line occurring more than 1% + 1 times
+// in `b` is "popular" and never starts a match) and its grouped opcodes,
+// so the hunks are byte for byte Python's.  Lines compare by content
+// through ids: each distinct line of `b` gets an id (a hash table), a line
+// of `a` the id of the same content in `b` or NONE.
+
+import diagnostics.Abort
+import fmt.doc
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+const NONE: u32 = 4294967295
+
+// A line: [start, end) of its text, the newline included.
+const Line = struct {
+    start: u32,
+    end: u32,
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn push32(l: &mut List(u32), x: u32) Abort!void { oom(l.push(x)) }
+
+fn at32(l: &List(u32), i: usize) u32 { *(l.get(i) ?? &NONE) }
+
+// `text.splitlines(True)` for text holding only `\n` line ends (the
+// formatter's input and output are normalized; a lone `\r` is never
+// diffed): each line with its `\n`, the last without one if the text does
+// not end in `\n`.
+fn split_lines(text: []u8, out: &mut List(Line)) Abort!void {
+    var a: usize = 0
+    var k: usize = 0
+    while k < text.len {
+        if doc.byte_at(text, k) == 10 {
+            oom(out.push(Line { start: u32.try_from(a) ?? 0, end: u32.try_from(k +% 1) ?? 0 }))?
+            a = k +% 1
+        }
+        k = k +% 1
+    }
+    if a < text.len {
+        oom(out.push(Line { start: u32.try_from(a) ?? 0, end: u32.try_from(text.len) ?? 0 }))?
+    }
+    Ok({})
+}
+
+fn line_bytes(text: []u8, l: Line) []u8 { text.slice(l.start as usize, l.end as usize) ?? "" }
+
+fn fnv(s: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for b in s {
+        h = (h ^ (b as u64)) *% 1099511628211
+    }
+    h
+}
+
+/// The state of one diff.
+const Matcher = linear struct {
+    // The lines of a and b.
+    la: List(Line),
+    lb: List(Line),
+    // The id of each line of a and b (NONE: an `a` line absent from `b`).
+    ida: List(u32),
+    idb: List(u32),
+    // Per id: its first line in b (to compare contents), whether it is
+    // popular, and its positions in b (`b2j`): `pos_start[id]`,
+    // `pos_len[id]` into `pos`.
+    rep: List(u32),
+    popular: List(bool),
+    pos_start: List(u32),
+    pos_len: List(u32),
+    pos: List(u32),
+    table: List(u32),
+    // `find_longest_match`'s two rows: value and stamp, per b index.
+    row_v: List(u32),
+    row_s: List(u32),
+    stamp: u32,
+    // The matching blocks (i, j, k triples) and the work queue.
+    blocks: List(u32),
+    queue: List(u32),
+
+    fn init(alloc: Allocator) Matcher {
+        Matcher {
+            la: List(Line).init(alloc),
+            lb: List(Line).init(alloc),
+            ida: List(u32).init(alloc),
+            idb: List(u32).init(alloc),
+            rep: List(u32).init(alloc),
+            popular: List(bool).init(alloc),
+            pos_start: List(u32).init(alloc),
+            pos_len: List(u32).init(alloc),
+            pos: List(u32).init(alloc),
+            table: List(u32).init(alloc),
+            row_v: List(u32).init(alloc),
+            row_s: List(u32).init(alloc),
+            stamp: 0,
+            blocks: List(u32).init(alloc),
+            queue: List(u32).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Matcher {
+            la,
+            lb,
+            ida,
+            idb,
+            rep,
+            popular,
+            pos_start,
+            pos_len,
+            pos,
+            table,
+            row_v,
+            row_s,
+            stamp: _,
+            blocks,
+            queue,
+        } = self
+        la.deinit()
+        lb.deinit()
+        ida.deinit()
+        idb.deinit()
+        rep.deinit()
+        popular.deinit()
+        pos_start.deinit()
+        pos_len.deinit()
+        pos.deinit()
+        table.deinit()
+        row_v.deinit()
+        row_s.deinit()
+        blocks.deinit()
+        queue.deinit()
+    }
+}
+
+// The id of line `s` of `b` (`a_text`/`b_text`), adding it when `add_new`;
+// NONE if absent.
+fn line_id(m: &mut Matcher, b_text: []u8, s: []u8, add_new: bool) Abort!u32 {
+    let n = m.table.len()
+    if n == 0 { return Ok(NONE) }
+    var h = (fnv(s) as usize) & (n -% 1)
+    loop {
+        let v = at32(&m.table, h)
+        if v == NONE {
+            if not add_new { return Ok(NONE) }
+            let id = u32.try_from(m.rep.len()) ?? return Err(Abort.Internal)
+            match m.table.get_mut(h) {
+                Some(slot) => { *slot = id },
+                None => return Err(Abort.Internal),
+            }
+            return Ok(id)
+        }
+        let r = *(m.lb.get(at32(&m.rep, v as usize) as usize) ?? return Err(Abort.Internal))
+        if mem.eql(u8, line_bytes(b_text, r), s) { return Ok(v) }
+        h = (h +% 1) & (n -% 1)
+    }
+    Ok(NONE)
+}
+
+// difflib's `__chain_b` and the ids of a's lines.
+fn chain(m: &mut Matcher, a_text: []u8, b_text: []u8) Abort!void {
+    let nb = m.lb.len()
+    var size: usize = 64
+    while size < nb *% 2 +% 2 { size = size *% 2 }
+    var k: usize = 0
+    while k < size {
+        push32(&mut m.table, NONE)?
+        k = k +% 1
+    }
+    k = 0
+    while k < nb {
+        let l = *(m.lb.get(k) ?? return Err(Abort.Internal))
+        let id = line_id(m, b_text, line_bytes(b_text, l), true)?
+        if (id as usize) == m.rep.len() {
+            push32(&mut m.rep, u32.try_from(k) ?? 0)?
+            oom(m.popular.push(false))?
+            push32(&mut m.pos_len, 0)?
+        }
+        push32(&mut m.idb, id)?
+        match m.pos_len.get_mut(id as usize) {
+            Some(c) => { *c = *c +% 1 },
+            None => {},
+        }
+        k = k +% 1
+    }
+    // Positions grouped by id, ascending.
+    var total: u32 = 0
+    var i: usize = 0
+    while i < m.pos_len.len() {
+        push32(&mut m.pos_start, total)?
+        total = total +% at32(&m.pos_len, i)
+        i = i +% 1
+    }
+    k = 0
+    while k < nb {
+        push32(&mut m.pos, 0)?
+        k = k +% 1
+    }
+    var fill = List(u32).init(m.pos.alloc)
+    errdefer fill.deinit()
+    i = 0
+    while i < m.pos_len.len() {
+        push32(&mut fill, 0)?
+        i = i +% 1
+    }
+    k = 0
+    while k < nb {
+        let id = at32(&m.idb, k) as usize
+        let f = at32(&fill, id)
+        let at = at32(&m.pos_start, id) +% f
+        match m.pos.get_mut(at as usize) {
+            Some(p) => { *p = u32.try_from(k) ?? 0 },
+            None => {},
+        }
+        match fill.get_mut(id) {
+            Some(x) => { *x = f +% 1 },
+            None => {},
+        }
+        k = k +% 1
+    }
+    fill.deinit()
+    // Popular elements (autojunk).
+    if nb >= 200 {
+        let ntest = u32.try_from(nb / 100 +% 1) ?? 0
+        i = 0
+        while i < m.popular.len() {
+            if at32(&m.pos_len, i) > ntest {
+                match m.popular.get_mut(i) {
+                    Some(p) => { *p = true },
+                    None => {},
+                }
+            }
+            i = i +% 1
+        }
+    }
+    // a's ids.
+    k = 0
+    while k < m.la.len() {
+        let l = *(m.la.get(k) ?? return Err(Abort.Internal))
+        let id = line_id(m, b_text, line_bytes(a_text, l), false)?
+        push32(&mut m.ida, id)?
+        k = k +% 1
+    }
+    k = 0
+    while k <= nb {
+        push32(&mut m.row_v, 0)?
+        push32(&mut m.row_v, 0)?
+        push32(&mut m.row_s, 0)?
+        push32(&mut m.row_s, 0)?
+        k = k +% 1
+    }
+    Ok({})
+}
+
+fn same(m: &Matcher, i: u32, j: u32) bool {
+    let x = at32(&m.ida, i as usize)
+    x != NONE and x == at32(&m.idb, j as usize)
+}
+
+// difflib's `find_longest_match` (no junk: the extensions over `bjunk`
+// are no-ops; popular lines extend a match).
+fn longest(m: &mut Matcher, alo: u32, ahi: u32, blo: u32, bhi: u32) (u32, u32, u32) {
+    var besti = alo
+    var bestj = blo
+    var bestsize: u32 = 0
+    var prev_stamp: u32 = 0
+    var parity: usize = 0
+    var i = alo
+    while i < ahi {
+        m.stamp = m.stamp +% 1
+        let cur = m.stamp
+        let id = at32(&m.ida, i as usize)
+        if id != NONE and not *(m.popular.get(id as usize) ?? &true) {
+            let s = at32(&m.pos_start, id as usize)
+            let n = at32(&m.pos_len, id as usize)
+            var q: u32 = 0
+            while q < n {
+                let j = at32(&m.pos, (s +% q) as usize)
+                q = q +% 1
+                if j < blo { continue }
+                if j >= bhi { break }
+                // j2len.get(j - 1, 0) from the previous row.
+                var k: u32 = 1
+                if j > 0 {
+                    let pi = (j -% 1) as usize *% 2 +% (1 -% parity)
+                    if at32(&m.row_s, pi) == prev_stamp and prev_stamp != 0 {
+                        k = at32(&m.row_v, pi) +% 1
+                    }
+                }
+                let ci = (j as usize) *% 2 +% parity
+                match m.row_v.get_mut(ci) {
+                    Some(v) => { *v = k },
+                    None => {},
+                }
+                match m.row_s.get_mut(ci) {
+                    Some(v) => { *v = cur },
+                    None => {},
+                }
+                if k > bestsize {
+                    besti = i +% 1 -% k
+                    bestj = j +% 1 -% k
+                    bestsize = k
+                }
+            }
+        }
+        prev_stamp = cur
+        parity = 1 -% parity
+        i = i +% 1
+    }
+    while besti > alo and bestj > blo and same(m, besti -% 1, bestj -% 1) {
+        besti = besti -% 1
+        bestj = bestj -% 1
+        bestsize = bestsize +% 1
+    }
+    while besti +% bestsize < ahi and
+        bestj +% bestsize < bhi and
+        same(m, besti +% bestsize, bestj +% bestsize) {
+        bestsize = bestsize +% 1
+    }
+    (besti, bestj, bestsize)
+}
+
+// difflib's `get_matching_blocks` into `m.blocks` (triples, the sentinel
+// last).
+fn matching_blocks(m: &mut Matcher) Abort!void {
+    let la = u32.try_from(m.la.len()) ?? 0
+    let lb = u32.try_from(m.lb.len()) ?? 0
+    var raw = List(u32).init(m.pos.alloc)
+    errdefer raw.deinit()
+    push32(&mut m.queue, 0)?
+    push32(&mut m.queue, la)?
+    push32(&mut m.queue, 0)?
+    push32(&mut m.queue, lb)?
+    loop {
+        let bhi = m.queue.pop() ?? break
+        let blo = m.queue.pop() ?? break
+        let ahi = m.queue.pop() ?? break
+        let alo = m.queue.pop() ?? break
+        let (i, j, k) = longest(m, alo, ahi, blo, bhi)
+        if k > 0 {
+            push32(&mut raw, i)?
+            push32(&mut raw, j)?
+            push32(&mut raw, k)?
+            if alo < i and blo < j {
+                push32(&mut m.queue, alo)?
+                push32(&mut m.queue, i)?
+                push32(&mut m.queue, blo)?
+                push32(&mut m.queue, j)?
+            }
+            if i +% k < ahi and j +% k < bhi {
+                push32(&mut m.queue, i +% k)?
+                push32(&mut m.queue, ahi)?
+                push32(&mut m.queue, j +% k)?
+                push32(&mut m.queue, bhi)?
+            }
+        }
+    }
+    // Sort the triples (insertion sort: few blocks, nearly sorted).
+    let n = raw.len() / 3
+    var x: usize = 1
+    while x < n {
+        var y = x
+        while y > 0 {
+            let p0 = at32(&raw, (y -% 1) *% 3)
+            let p1 = at32(&raw, (y -% 1) *% 3 +% 1)
+            let p2 = at32(&raw, (y -% 1) *% 3 +% 2)
+            let q0 = at32(&raw, y *% 3)
+            let q1 = at32(&raw, y *% 3 +% 1)
+            let q2 = at32(&raw, y *% 3 +% 2)
+            let less = q0 < p0 or (q0 == p0 and (q1 < p1 or (q1 == p1 and q2 < p2)))
+            if not less { break }
+            raw.swap((y -% 1) *% 3, y *% 3)
+            raw.swap((y -% 1) *% 3 +% 1, y *% 3 +% 1)
+            raw.swap((y -% 1) *% 3 +% 2, y *% 3 +% 2)
+            y = y -% 1
+        }
+        x = x +% 1
+    }
+    // Collapse adjacent blocks.
+    var i1: u32 = 0
+    var j1: u32 = 0
+    var k1: u32 = 0
+    x = 0
+    while x < n {
+        let i2 = at32(&raw, x *% 3)
+        let j2 = at32(&raw, x *% 3 +% 1)
+        let k2 = at32(&raw, x *% 3 +% 2)
+        if i1 +% k1 == i2 and j1 +% k1 == j2 {
+            k1 = k1 +% k2
+        } else {
+            if k1 > 0 {
+                push32(&mut m.blocks, i1)?
+                push32(&mut m.blocks, j1)?
+                push32(&mut m.blocks, k1)?
+            }
+            i1 = i2
+            j1 = j2
+            k1 = k2
+        }
+        x = x +% 1
+    }
+    if k1 > 0 {
+        push32(&mut m.blocks, i1)?
+        push32(&mut m.blocks, j1)?
+        push32(&mut m.blocks, k1)?
+    }
+    push32(&mut m.blocks, la)?
+    push32(&mut m.blocks, lb)?
+    push32(&mut m.blocks, 0)?
+    raw.deinit()
+    Ok({})
+}
+
+// An opcode: tag (E equal, R replace, D delete, I insert), i1, i2, j1, j2.
+const Op = struct {
+    tag: u8,
+    i1: u32,
+    i2: u32,
+    j1: u32,
+    j2: u32,
+}
+
+const EQUAL: u8 = 1
+const REPLACE: u8 = 2
+const DELETE: u8 = 3
+const INSERT: u8 = 4
+
+fn min32(a: u32, b: u32) u32 { if a < b { a } else { b } }
+fn max32(a: u32, b: u32) u32 { if a > b { a } else { b } }
+
+// difflib's `get_opcodes`.
+fn opcodes(m: &Matcher, out: &mut List(Op)) Abort!void {
+    var i: u32 = 0
+    var j: u32 = 0
+    let n = m.blocks.len() / 3
+    var x: usize = 0
+    while x < n {
+        let ai = at32(&m.blocks, x *% 3)
+        let bj = at32(&m.blocks, x *% 3 +% 1)
+        let size = at32(&m.blocks, x *% 3 +% 2)
+        var tag: u8 = 0
+        if i < ai and j < bj {
+            tag = REPLACE
+        } else if i < ai {
+            tag = DELETE
+        } else if j < bj {
+            tag = INSERT
+        }
+        if tag != 0 { oom(out.push(Op { tag: tag, i1: i, i2: ai, j1: j, j2: bj }))? }
+        i = ai +% size
+        j = bj +% size
+        if size > 0 { oom(out.push(Op { tag: EQUAL, i1: ai, i2: i, j1: bj, j2: j }))? }
+        x = x +% 1
+    }
+    Ok({})
+}
+
+// `_format_range_unified`.
+fn range_unified(start0: u32, stop: u32, out: &mut List(u8)) Abort!void {
+    var start = start0 +% 1
+    let length = stop -% start0
+    if length == 1 { return add_dec(out, start) }
+    if length == 0 { start = start -% 1 }
+    add_dec(out, start)?
+    add(out, ",")?
+    add_dec(out, length)
+}
+
+fn add_dec(out: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    var k: usize = 10
+    var v = n
+    loop {
+        if k == 0 { break }
+        k = k -% 1
+        buf[k] = 48 + (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let s: []u8 = &buf
+    add(out, s.slice(k, 10) ?? "")
+}
+
+// One diff line: `prefix` and line `l`; a line without its `\n` gets
+// "\n\ No newline at end of file\n" (charmi0's cli.unified).
+fn diff_line(out: &mut List(u8), prefix: []u8, text: []u8, l: Line) Abort!void {
+    add(out, prefix)?
+    let s = line_bytes(text, l)
+    add(out, s)?
+    if s.len == 0 or doc.byte_at(s, s.len -% 1) != 10 {
+        add(out, "\n\\ No newline at end of file\n")?
+    }
+    Ok({})
+}
+
+/// Appends the unified diff (3 lines of context) of `old` to `new`,
+/// labelled `from` and `to`, to `out` (charmi0's `cli.unified`).
+pub fn unified(
+    alloc: Allocator,
+    old: []u8,
+    new: []u8,
+    from: []u8,
+    to: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var m = Matcher.init(alloc)
+    var ops = List(Op).init(alloc)
+    let r = unified_in(&mut m, &mut ops, old, new, from, to, out)
+    m.deinit()
+    ops.deinit()
+    r
+}
+
+fn unified_in(
+    m: &mut Matcher,
+    codes: &mut List(Op),
+    old: []u8,
+    new: []u8,
+    from: []u8,
+    to: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    split_lines(old, &mut m.la)?
+    split_lines(new, &mut m.lb)?
+    chain(m, old, new)?
+    matching_blocks(m)?
+    opcodes(m, codes)?
+    // get_grouped_opcodes(3)
+    let n: u32 = 3
+    if codes.len() == 0 { oom(codes.push(Op { tag: EQUAL, i1: 0, i2: 1, j1: 0, j2: 1 }))? }
+    match codes.get_mut(0) {
+        Some(c) => {
+            if c.tag == EQUAL {
+                c.i1 = max32(c.i1, c.i2 -% min32(n, c.i2))
+                c.j1 = max32(c.j1, c.j2 -% min32(n, c.j2))
+            }
+        },
+        None => {},
+    }
+    let last = codes.len() -% 1
+    match codes.get_mut(last) {
+        Some(c) => {
+            if c.tag == EQUAL {
+                c.i2 = min32(c.i2, c.i1 +% n)
+                c.j2 = min32(c.j2, c.j1 +% n)
+            }
+        },
+        None => {},
+    }
+    let nn = n +% n
+    var group = List(Op).init(m.pos.alloc)
+    errdefer group.deinit()
+    var started = false
+    var x: usize = 0
+    while x < codes.len() {
+        var c = *(codes.get(x) ?? break)
+        if c.tag == EQUAL and c.i2 -% c.i1 > nn {
+            oom(group.push(Op {
+                tag: EQUAL,
+                i1: c.i1,
+                i2: min32(c.i2, c.i1 +% n),
+                j1: c.j1,
+                j2: min32(c.j2, c.j1 +% n)
+            }))?
+            emit_group(m, &group, old, new, from, to, &mut started, out)?
+            group.clear()
+            c.i1 = max32(c.i1, c.i2 -% min32(n, c.i2))
+            c.j1 = max32(c.j1, c.j2 -% min32(n, c.j2))
+        }
+        oom(group.push(c))?
+        x = x +% 1
+    }
+    let only_equal = group.len() == 1 and match group.get(0) {
+        Some(g) => g.tag == EQUAL,
+        None => false,
+    }
+    if group.len() > 0 and not only_equal {
+        emit_group(m, &group, old, new, from, to, &mut started, out)?
+    }
+    group.deinit()
+    Ok({})
+}
+
+fn emit_group(
+    m: &Matcher,
+    group: &List(Op),
+    old: []u8,
+    new: []u8,
+    from: []u8,
+    to: []u8,
+    started: &mut bool,
+    out: &mut List(u8),
+) Abort!void {
+    if not *started {
+        *started = true
+        add(out, "--- ")?
+        add(out, from)?
+        add(out, "\n+++ ")?
+        add(out, to)?
+        add(out, "\n")?
+    }
+    let first = *(group.get(0) ?? return Err(Abort.Internal))
+    let last = *(group.get(group.len() -% 1) ?? return Err(Abort.Internal))
+    add(out, "@@ -")?
+    range_unified(first.i1, last.i2, out)?
+    add(out, " +")?
+    range_unified(first.j1, last.j2, out)?
+    add(out, " @@\n")?
+    for c in group.iter() {
+        if c.tag == EQUAL {
+            var i = c.i1
+            while i < c.i2 {
+                let l = *(m.la.get(i as usize) ?? break)
+                diff_line(out, " ", old, l)?
+                i = i +% 1
+            }
+            continue
+        }
+        if c.tag == REPLACE or c.tag == DELETE {
+            var i = c.i1
+            while i < c.i2 {
+                let l = *(m.la.get(i as usize) ?? break)
+                diff_line(out, "-", old, l)?
+                i = i +% 1
+            }
+        }
+        if c.tag == REPLACE or c.tag == INSERT {
+            var j = c.j1
+            while j < c.j2 {
+                let l = *(m.lb.get(j as usize) ?? break)
+                diff_line(out, "+", new, l)?
+                j = j +% 1
+            }
+        }
+    }
+    Ok({})
+}
+
+test "a one-line change" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    unified(heap.page(), "a\nb\nc\n", "a\nB\nc\n", "x", "x (formatted)", &mut out)?
+    let ok = mem.eql(
+        u8,
+        out.as_slice(),
+        "--- x\n+++ x (formatted)\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n",
+    )
+    out.deinit()
+    testing.expect(ok)?
+}
+
+test "no newline at the end" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    unified(heap.page(), "a", "a\n", "x", "y", &mut out)?
+    let ok = mem.eql(
+        u8,
+        out.as_slice(),
+        "--- x\n+++ y\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n",
+    )
+    out.deinit()
+    testing.expect(ok)?
+}

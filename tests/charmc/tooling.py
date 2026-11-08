@@ -1,6 +1,7 @@
 """charmc's tools against their goldens (phase 8, the tooling port;
 decisions D-1400..): ``charmc audit`` on tests/audit/* (the goldens
-tests/unit/test_audit.py checks charmi0 against, D-1400).  Each tool that
+tests/unit/test_audit.py checks charmi0 against, D-1400); ``charmc fmt``
+through tests/charmc/test_fmt_charmc.py (D-1417).  Each tool that
 is ported adds its golden suite here, so the tooling runs on charmc alone.
 
     uv run python tests/charmc/tooling.py [--compiler charmc|CMD] [--suite audit]...
@@ -16,7 +17,7 @@ sys.path.insert(0, HERE)
 
 import harness  # noqa: E402
 
-SUITES = ["audit"]
+SUITES = ["audit", "fmt"]
 TIMEOUT = 600.0
 
 
@@ -53,6 +54,20 @@ def audit_suite(cmd: list[str]) -> list[str]:
     return fails
 
 
+def fmt_suite(cmd: list[str]) -> list[str]:
+    """``charmc fmt``: tests/charmc/test_fmt_charmc.py (goldens, the recorded
+    unit-test cases, the command line, the performance budget) against
+    ``cmd``'s binary (D-1417)."""
+    import subprocess
+    env = dict(os.environ)
+    env["CHARMC"] = cmd[0]
+    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_fmt_charmc"], cwd=harness.ROOT, env=env,
+                       capture_output=True, text=True, timeout=1800)
+    if p.returncode != 0:
+        return ["fmt: tests.charmc.test_fmt_charmc failed\n" + p.stderr[-4000:]]
+    return []
+
+
 def main(argv: list[str]) -> int:
     compiler = "charmc"
     suites: list[str] = []
@@ -74,7 +89,7 @@ def main(argv: list[str]) -> int:
         return 1
     status = 0
     for s in suites or SUITES:
-        fails = {"audit": audit_suite}[s](cmd)
+        fails = {"audit": audit_suite, "fmt": fmt_suite}[s](cmd)
         for f in fails:
             print(f"tooling: FAIL: {f}")
         print(f"tooling: {s}: {'ok' if not fails else f'{len(fails)} failed'}")

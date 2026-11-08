@@ -7,8 +7,9 @@
 // list is a `TokList` of ids; a `group` token's value is its inner list.
 // A token's `text` is its source slice (a text of the pool: the file's text
 // lives there); offsets are bytes (D-621).  Every loop is iterative: groups
-// nest through explicit stacks (no recursion).  charmi0's `TriviaSink`
-// (the formatter's comments) is not ported (D-623).
+// nest through explicit stacks (no recursion).  Trivia mode
+// (`lex_trivia`, charmi0's `TriviaSink`: the formatter's comments) is
+// D-1410.
 
 import diagnostics
 import diagnostics.Abort
@@ -847,10 +848,48 @@ fn close_frame(
 // port: lexer.Trivia
 // port: lexer.Trivia.__init__
 // port: lexer.Trivia.__repr__
+/// One `//` or `///` comment of a file lexed in trivia mode (the
+/// formatter, D-296): `is_doc` for `///` but not `////`, `text` its source
+/// text from the first `/` to the end of its line (no `\r`), `own_line`:
+/// only blanks precede it on its line, `blank_lines_before`: the empty
+/// lines between it and the previous token or comment.
+pub const Trivia = struct {
+    pub is_doc: bool,
+    pub text: Text,
+    pub span: Span,
+    pub own_line: bool,
+    pub blank_lines_before: u32,
+}
+
 // port: lexer.TriviaSink
-// port: lexer.TriviaSink.__init__
-// (The formatter's trivia mode is not ported: charmc has no formatter,
-// D-623.)
+/// What `lex_trivia` keeps beyond the tokens (D-296, D-1410): every
+/// comment in source order (those inside raw groups and `quote` bodies
+/// too), and per byte offset the newlines between the token starting there
+/// and the previous token or comment (charmi0's `newlines` dict, dense).
+pub const TriviaSink = linear struct {
+    pub comments: List(Trivia),
+    pub newlines: List(u32),
+
+    // port: lexer.TriviaSink.__init__
+    pub fn init(alloc: Allocator) TriviaSink {
+        TriviaSink { comments: List(Trivia).init(alloc), newlines: List(u32).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let TriviaSink { comments, newlines } = self
+        comments.deinit()
+        newlines.deinit()
+    }
+
+    /// The newline counts, moved out (an empty list left).
+    pub fn take_newlines(self: &mut Self) List(u32) {
+        let alloc = self.newlines.alloc
+        mem.replace(List(u32), &mut self.newlines, List(u32).init(alloc))
+    }
+
+    /// The newlines before the token starting at `off` (0 if none).
+    pub fn newlines_at(self: &Self, off: u32) u32 { *(self.newlines.get(off as usize) ?? return 0) }
+}
 
 // port: lexer.Lexer
 /// The state of one lexing run (charmi0's `Lexer`).  `text` is a copy of
@@ -874,6 +913,11 @@ pub const Lexer = linear struct {
     relexing: bool,
     relex_failed: bool,
     buf: List(u8),
+    /// Trivia mode (`lex_trivia`, D-1410): the comments and newline counts.
+    trivia: bool,
+    nl_count: u32,
+    comments: List(Trivia),
+    newlines: List(u32),
 
     // port: lexer.Lexer.__init__
     /// A lexer of file `file` (its whole text).
@@ -908,6 +952,10 @@ pub const Lexer = linear struct {
             relexing: false,
             relex_failed: false,
             buf: List(u8).init(alloc),
+            trivia: false,
+            nl_count: 0,
+            comments: List(Trivia).init(alloc),
+            newlines: List(u32).init(alloc),
         })
     }
 
@@ -928,7 +976,13 @@ pub const Lexer = linear struct {
             relexing: _,
             relex_failed: _,
             buf,
+            trivia: _,
+            nl_count: _,
+            comments,
+            newlines,
         } = self
+        comments.deinit()
+        newlines.deinit()
         text.deinit()
         docs.deinit()
         out.deinit()
@@ -1063,6 +1117,13 @@ pub const Lexer = linear struct {
             tok.deferred = tk.new_errs(self.pending.as_slice())?
             self.pending.clear()
         }
+        if self.trivia {
+            match self.newlines.get_mut(start as usize) {
+                Some(slot) => { *slot = self.nl_count },
+                None => {},
+            }
+            self.nl_count = 0
+        }
         self.nl_before = false
         let id = tk.add(tok)?
         self.emit(ds, tk, id)?
@@ -1182,6 +1243,7 @@ pub const Lexer = linear struct {
             let c = self.at(i)
             if c == 10 {
                 self.nl_before = true
+                self.nl_count = self.nl_count +% 1
                 i += 1
             } else if c == 32 or c == 9 or c == 13 {
                 i += 1
@@ -1189,6 +1251,7 @@ pub const Lexer = linear struct {
             } else if c == 47 and i +% 1 < n and self.at(i +% 1) == 47 {
                 var end = i
                 while end < n and self.at(end) != 10 { end += 1 }
+                if self.trivia { self.record_comment(i, end) }
                 if self.starts(i, "///") and not self.starts(i, "////") {
                     var a = i +% 3
                     var b = end
@@ -1206,7 +1269,24 @@ pub const Lexer = linear struct {
     }
 
     // port: lexer.Lexer.record_comment
-    // (Trivia mode only: not ported, D-623.)
+    // Trivia mode: keeps the comment [start, end) (D-296, D-1410).
+    fn record_comment(self: &mut Self, start: u32, end: u32) void {
+        let is_doc = self.starts(start, "///") and not self.starts(start, "////")
+        var stop = end
+        if stop > start and self.at(stop -% 1) == 13 { stop -= 1 }
+        let own = self.line_start(start)
+        var blanks: u32 = 0
+        if self.nl_count > 1 { blanks = self.nl_count -% 1 }
+        let c = Trivia {
+            is_doc: is_doc,
+            text: self.ptext(start, stop),
+            span: self.span(start, stop),
+            own_line: own,
+            blank_lines_before: blanks,
+        }
+        let _ = self.comments.push(c)
+        self.nl_count = 0
+    }
 
     // port: lexer.Lexer.lex_token
     fn lex_token(self: &mut Self, ds: &mut Diagnostics, tk: &mut TokenArena) Abort!void {
@@ -1823,6 +1903,47 @@ pub fn lex(ds: &mut Diagnostics, tk: &mut TokenArena, file: u32) Abort!TokList {
     var lx = Lexer.init(ds, file)?
     errdefer lx.deinit()
     let l = lx.run(ds, tk)?
+    lx.deinit()
+    Ok(l)
+}
+
+/// `lex` in trivia mode (charmi0's `lex(src, diags, trivia=sink)`, the
+/// formatter; D-296, D-1410): the same tokens, and the comments and
+/// newline counts in `sink`.
+pub fn lex_trivia(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    file: u32,
+    sink: &mut TriviaSink,
+) Abort!TokList {
+    var lx = Lexer.init(ds, file)?
+    errdefer lx.deinit()
+    lx.trivia = true
+    var k: u32 = 0
+    while k <= lx.n {
+        match lx.newlines.push(0) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        k = k +% 1
+        if k == 0 { break }
+    }
+    let l = lx.run(ds, tk)?
+    let alloc = ds.alloc()
+    mem
+        .replace(
+            List(Trivia),
+            &mut sink.comments,
+            mem.replace(List(Trivia), &mut lx.comments, List(Trivia).init(alloc)),
+        )
+        .deinit()
+    mem
+        .replace(
+            List(u32),
+            &mut sink.newlines,
+            mem.replace(List(u32), &mut lx.newlines, List(u32).init(alloc)),
+        )
+        .deinit()
     lx.deinit()
     Ok(l)
 }

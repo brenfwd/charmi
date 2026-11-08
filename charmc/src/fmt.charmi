@@ -1,0 +1,798 @@
+// fmt: the Charmi formatter (charmi0/fmt/__init__.py, spec 11 Phase 5.2;
+// docs/style.md; docs/internals.md "Formatter"; decisions D-296..D-317; the
+// charmc port D-1410..D-1429).
+//
+// `format_source(alloc, text, path)` is the whole formatter, pure (no I/O),
+// shared by `charmc fmt` (fmt/cli.charmi), the language server and the
+// tests:
+//
+// 1. input normalization (`normalize`): a leading BOM is dropped and
+//    `\r\n` becomes `\n`; a lone `\r` refuses the file (D-307);
+// 2. the `// fmt: ignore-file` directive (`has_ignore_directive`, D-308);
+// 3. lexing in trivia mode (comments kept) and parsing; a file with any
+//    error diagnostic is not formatted;
+// 4. the printer (fmt/printer.charmi) builds a document through the token
+//    cursor, printed by `doc.render` at width 100;
+// 5. the safety net: the output is lexed and parsed again, and it must
+//    parse with no error, be `equiv.equivalent` to the input and hold the
+//    same comments; otherwise the result is I001 and nothing changes.
+//
+// It never runs resolve, sema or the CIR.  Offsets are bytes (D-621): the
+// offset map goes from each source token's and comment's start (in the
+// normalized input) to its offset in the output.
+
+import ast
+import ast.Ast
+import ast.NodeId
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import fmt.doc
+import fmt.doc.Docs
+import fmt.doc.NO_SRC
+import fmt.equiv
+import fmt.printer
+import fmt.trivia
+import fmt.trivia.Com
+import fmt.trivia.Cursor
+import fmt.trivia.Tok
+import lexer
+import lexer.TokenArena
+import lexer.TriviaSink
+import parser
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+// from: fmt.IGNORE_DIRECTIVE
+pub const IGNORE_DIRECTIVE: []u8 = "// fmt: ignore-file"
+
+// from: fmt.OK
+/// What `format_source` did (charmi0's `FormatResult.status` strings).
+pub const Status = enum {
+    /// Formatted (`changed` says whether the text differs).
+    Ok,
+    /// `// fmt: ignore-file`: left untouched.
+    Skipped,
+    /// The file does not parse: the diagnostics hold the errors.
+    Syntax,
+    /// A `\r` that does not end a line (D-307).
+    LoneCr,
+    /// I001: a formatter bug, nothing written.
+    Internal,
+
+    pub fn is(self: Status, s: Status) bool { (self as u32) == (s as u32) }
+}
+
+// port: fmt.FormatResult
+/// `text`: the formatted text (the input itself unless `status` is Ok);
+/// `changed`: it differs from the input; `ds`: the syntax errors, or the
+/// I001; `offsets`: for each byte offset of the normalized input that
+/// starts a source token or comment, its offset in `text` (NO_SRC
+/// elsewhere; `offset_of`); `skipped`: the ignore directive was found;
+/// `message`: what went wrong (LoneCr, Internal).
+pub const FormatResult = linear struct {
+    pub text: List(u8),
+    pub changed: bool,
+    pub ds: Diagnostics,
+    pub offsets: List(u32),
+    pub skipped: bool,
+    pub status: Status,
+    pub message: List(u8),
+
+    pub fn deinit(self: Self) void {
+        let FormatResult { text, changed: _, ds, offsets, skipped: _, status: _, message } = self
+        text.deinit()
+        ds.deinit()
+        offsets.deinit()
+        message.deinit()
+    }
+
+    /// The output offset of the token or comment that starts at byte
+    /// `src` of the normalized input (charmi0's `offset_map[src]`).
+    pub fn offset_of(self: &Self, src: u32) ?u32 {
+        let o = *(self.offsets.get(src as usize) ?? return None)
+        if o == NO_SRC { return None }
+        Some(o)
+    }
+}
+
+// port: fmt.FormatResult.__init__
+fn result(
+    alloc: Allocator,
+    text: []u8,
+    changed: bool,
+    ds: Diagnostics,
+    skipped: bool,
+    status: Status,
+    message: []u8,
+) Abort!FormatResult {
+    var r = FormatResult {
+        text: List(u8).init(alloc),
+        changed: changed,
+        ds: ds,
+        offsets: List(u32).init(alloc),
+        skipped: skipped,
+        status: status,
+        message: List(u8).init(alloc),
+    }
+    let r1 = r.text.extend_from_slice(text)
+    let r2 = r.message.extend_from_slice(message)
+    if r1.is_err() or r2.is_err() {
+        r.deinit()
+        return Err(Abort.Internal)
+    }
+    Ok(r)
+}
+
+fn add(l: &mut List(u8), s: []u8) Abort!void {
+    match l.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn starts_bom(s: []u8, k: usize) bool {
+    k +% 2 < s.len and
+        doc.byte_at(s, k) == 0xEF and
+        doc.byte_at(s, k +% 1) == 0xBB and
+        doc.byte_at(s, k +% 2) == 0xBF
+}
+
+// port: fmt.normalize
+/// The text without a leading BOM and with `\r\n` as `\n` (into `out`);
+/// whether a lone `\r` remains.
+pub fn normalize(text: []u8, out: &mut List(u8)) Abort!bool {
+    var k: usize = 0
+    if starts_bom(text, 0) { k = 3 }
+    var lone = false
+    while k < text.len {
+        let c = doc.byte_at(text, k)
+        if c == 13 and doc.byte_at(text, k +% 1) == 10 and k +% 1 < text.len {
+            k = k +% 1
+            continue
+        }
+        if c == 13 { lone = true }
+        match out.push(c) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        k = k +% 1
+    }
+    Ok(lone)
+}
+
+// `s` without leading and trailing spaces, tabs, `\r` (and U+FEFF when
+// `bom`): charmi0's `strip(" \t\r")`.
+fn strip(s: []u8, bom: bool) []u8 {
+    var a: usize = 0
+    var b = s.len
+    loop {
+        if a >= b { break }
+        let c = doc.byte_at(s, a)
+        if c == 32 or c == 9 or c == 13 {
+            a = a +% 1
+        } else if bom and starts_bom(s, a) and a +% 3 <= b {
+            a = a +% 3
+        } else {
+            break
+        }
+    }
+    loop {
+        if b <= a { break }
+        let c = doc.byte_at(s, b -% 1)
+        if c == 32 or c == 9 or c == 13 {
+            b = b -% 1
+        } else if bom and b >= a +% 3 and starts_bom(s, b -% 3) {
+            b = b -% 3
+        } else {
+            break
+        }
+    }
+    s.slice(a, b) ?? ""
+}
+
+// The lines of `text` (split at `\n`) as (start, end) pairs.
+fn split_lines(text: []u8, out: &mut List(u32)) Abort!void {
+    var a: usize = 0
+    var k: usize = 0
+    loop {
+        if k >= text.len or doc.byte_at(text, k) == 10 {
+            let r1 = out.push(u32.try_from(a) ?? 0)
+            let r2 = out.push(u32.try_from(k) ?? 0)
+            if r1.is_err() or r2.is_err() { return Err(Abort.Internal) }
+            if k >= text.len { break }
+            a = k +% 1
+        }
+        k = k +% 1
+    }
+    Ok({})
+}
+
+fn line_of(text: []u8, lines: &List(u32), k: usize) []u8 {
+    let a = *(lines.get(k *% 2) ?? return "")
+    let b = *(lines.get(k *% 2 +% 1) ?? return "")
+    text.slice(a as usize, b as usize) ?? ""
+}
+
+// port: fmt.has_ignore_directive
+/// A whole line `// fmt: ignore-file` on line 1, on a line of the leading
+/// comment block with a blank line right before it, or as the last
+/// non-empty line (D-308).  A text scan: a file that does not lex can
+/// carry it too.
+pub fn has_ignore_directive(alloc: Allocator, text: []u8) Abort!bool {
+    var lines = List(u32).init(alloc)
+    let r = ignore_in(text, &mut lines)
+    lines.deinit()
+    r
+}
+
+fn ignore_in(text: []u8, lines: &mut List(u32)) Abort!bool {
+    split_lines(text, lines)?
+    let n = lines.len() / 2
+    if n == 0 { return Ok(false) }
+    if mem.eql(u8, strip(line_of(text, lines, 0), true), IGNORE_DIRECTIVE) { return Ok(true) }
+    var last = n
+    while last > 0 and strip(line_of(text, lines, last -% 1), false).len == 0 { last = last -% 1 }
+    if last > 0 and mem.eql(u8, strip(line_of(text, lines, last -% 1), false), IGNORE_DIRECTIVE) {
+        return Ok(true)
+    }
+    var k: usize = 0
+    while k < n {
+        let s = strip(line_of(text, lines, k), false)
+        if s.len > 0 and not mem.starts_with(u8, s, "//") { break }
+        if mem.eql(u8, s, IGNORE_DIRECTIVE) and
+            k > 0 and
+            strip(line_of(text, lines, k -% 1), false).len == 0 {
+            return Ok(true)
+        }
+        k = k +% 1
+    }
+    Ok(false)
+}
+
+// port: fmt.internal
+/// I001 "formatter bug: MESSAGE" at `offset` of `text` (clamped), the file
+/// untouched.
+fn internal(
+    alloc: Allocator,
+    text: []u8,
+    path: []u8,
+    message: []u8,
+    offset0: u32,
+) Abort!FormatResult {
+    var ds = Diagnostics.init(alloc)
+    errdefer ds.deinit()
+    let file = ds.add_file_bytes(path, text)?
+    let n = u32.try_from(text.len) ?? 0
+    var offset = offset0
+    if offset == NO_SRC or offset > n { offset = 0 }
+    var end = offset
+    if end < n { end = diagnostics.next_char(text, end) }
+    let m = ds.mark()
+    ds.push("formatter bug: ")?
+    ds.push(message)?
+    let msg = ds.since(m)
+    let id = ds.open_error("I001", msg, Some(diagnostics.span(file, offset, end)), EMPTY)?
+    let help = ds.text("the file was left untouched; please report this with the file")?
+    ds.set_help(id, help)
+    match ds.close(id) {
+        Ok(_) => {},
+        Err(Abort.Internal) => {
+            ds.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {},
+    }
+    result(alloc, text, false, ds, false, Status.Internal, message)
+}
+
+// The parsed module and its tokens: the flat tokens (no `eof`), the
+// comments and newline counts in `sink`.
+const Parsed = struct {
+    module: ?NodeId,
+    file: u32,
+}
+
+// port: fmt.lex_and_parse
+// Lexes (in trivia mode) and parses `text` as a new file of `ds` into `a`;
+// the flat token ids (no `eof`) into `flat`.  The module is None after
+// TooManyErrors.
+fn lex_and_parse(
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    path: []u8,
+    text: []u8,
+    sink: &mut TriviaSink,
+    flat: &mut List(u32),
+) Abort!Parsed {
+    let alloc = ds.alloc()
+    let file = ds.add_file_bytes(path, text)?
+    let before = ds.error_count()
+    let toks = match lexer.lex_trivia(ds, tk, file, sink) {
+        Ok(l) => l,
+        Err(Abort.TooManyErrors) => return Ok(Parsed { module: None, file: file }),
+        Err(e) => return Err(e),
+    }
+    let owned = mem.replace(Diagnostics, ds, Diagnostics.init(alloc))
+    let a0 = mem.replace(Ast, a, Ast.init(alloc))
+    let t0 = mem.replace(TokenArena, tk, TokenArena.init(alloc))
+    var p = parser.init(a0, owned, t0, file, toks, parser.MAX_NESTING)?
+    let r = parser.parse(&mut p, before)
+    var copied: Abort!void = Ok({})
+    if r.is_ok() {
+        for id in parser.flat_tokens(&p) {
+            let keep = match p.tk.get(id) {
+                Some(t) => not lexer.kis(t.kind, lexer.Kind.Eof),
+                None => false,
+            }
+            if keep and flat.push(id).is_err() { copied = Err(Abort.Internal) }
+        }
+    }
+    let parser.Parts { ast: a2, ds: d2, tk: t2 } = p.done()
+    mem.replace(Diagnostics, ds, d2).deinit()
+    mem.replace(Ast, a, a2).deinit()
+    mem.replace(TokenArena, tk, t2).deinit()
+    copied?
+    match r {
+        Ok(m) => Ok(Parsed { module: Some(m), file: file }),
+        Err(Abort.TooManyErrors) => Ok(Parsed { module: None, file: file }),
+        Err(Abort.CompileError) => Ok(Parsed { module: None, file: file }),
+        Err(e) => Err(e),
+    }
+}
+
+// port: fmt.format_source
+/// Formats `text` (the contents of `path`, for messages); pure.
+pub fn format_source(alloc: Allocator, text: []u8, path: []u8) Abort!FormatResult {
+    if has_ignore_directive(alloc, text)? {
+        return result(alloc, text, false, Diagnostics.init(alloc), true, Status.Skipped, "")
+    }
+    var norm = List(u8).init(alloc)
+    errdefer norm.deinit()
+    let lone = normalize(text, &mut norm)?
+    if lone {
+        norm.deinit()
+        return result(
+            alloc,
+            text,
+            false,
+            Diagnostics.init(alloc),
+            false,
+            Status.LoneCr,
+            "it contains a carriage return that does not end a line",
+        )
+    }
+    var res = match result(alloc, text, false, Diagnostics.init(alloc), false, Status.Syntax, "") {
+        Ok(r) => r,
+        Err(e) => {
+            norm.deinit()
+            return Err(e)
+        },
+    }
+    var ds = Diagnostics.init(alloc)
+    var a = Ast.init(alloc)
+    var tk = TokenArena.init(alloc)
+    let r = format_inner(alloc, &mut ds, &mut a, &mut tk, text, norm, path, &mut res)
+    a.deinit()
+    tk.deinit()
+    match r {
+        Ok(true) => {
+            ds.deinit()
+            Ok(res)
+        },
+        Ok(false) => {
+            mem.replace(Diagnostics, &mut res.ds, ds).deinit()
+            Ok(res)
+        },
+        Err(e) => {
+            ds.deinit()
+            res.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Puts `r` into `res`.
+fn set(res: &mut FormatResult, r: FormatResult) void { mem.replace(FormatResult, res, r).deinit() }
+
+// port: fmt.format_inner
+// The formatting after the normalization; None for a syntax error (the
+// errors in `ds`).
+fn format_inner(
+    alloc: Allocator,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    original: []u8,
+    norm: List(u8),
+    path: []u8,
+    res: &mut FormatResult,
+) Abort!bool {
+    var sink = TriviaSink.init(alloc)
+    var flat = List(u32).init(alloc)
+    let pr = lex_and_parse(ds, a, tk, path, norm.as_slice(), &mut sink, &mut flat)
+    let p = match pr {
+        Ok(p) => p,
+        Err(e) => {
+            sink.deinit()
+            flat.deinit()
+            norm.deinit()
+            return Err(e)
+        },
+    }
+    let module = match p.module {
+        Some(m) => m,
+        None => {
+            sink.deinit()
+            flat.deinit()
+            norm.deinit()
+            return Ok(false)
+        },
+    }
+    if ds.error_count() > 0 {
+        sink.deinit()
+        flat.deinit()
+        norm.deinit()
+        return Ok(false)
+    }
+    // The cursor's tokens and comments.
+    var toks = List(Tok).init(alloc)
+    var coms = List(Com).init(alloc)
+    var ok = true
+    for id in flat.iter() {
+        match tk.get(*id) {
+            Some(t) => {
+                let tt = Tok {
+                    kind: t.kind,
+                    start: t.span.start,
+                    end: t.span.end,
+                    is_raw: t.is_raw
+                }
+                if toks.push(tt).is_err() { ok = false }
+            },
+            None => { ok = false },
+        }
+    }
+    for c in sink.comments.iter() {
+        let col = ds.col(&c.span) -% 1
+        let cm = Com {
+            start: c.span.start,
+            end: c.span.end,
+            col: col,
+            own_line: c.own_line,
+            blank_lines_before: c.blank_lines_before,
+        }
+        if coms.push(cm).is_err() { ok = false }
+    }
+    let newlines = sink.take_newlines()
+    let docs = match Docs.init(alloc) {
+        Ok(d) => d,
+        Err(e) => {
+            toks.deinit()
+            coms.deinit()
+            newlines.deinit()
+            sink.deinit()
+            flat.deinit()
+            norm.deinit()
+            return Err(e)
+        },
+    }
+    var c = match Cursor.init(docs, norm, toks, coms, newlines) {
+        Ok(c) => c,
+        Err(e) => {
+            sink.deinit()
+            flat.deinit()
+            return Err(e)
+        },
+    }
+    let r = if ok {
+        print_and_check(alloc, ds, a, tk, &mut c, &sink, module, original, path, res)
+    } else {
+        Err(Abort.Internal)
+    }
+    c.deinit()
+    sink.deinit()
+    flat.deinit()
+    r?
+    Ok(true)
+}
+
+// Prints the module, then the safety net.
+fn print_and_check(
+    alloc: Allocator,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    c: &mut Cursor,
+    sink: &TriviaSink,
+    module: NodeId,
+    original: []u8,
+    path: []u8,
+    res: &mut FormatResult,
+) Abort!void {
+    let m = c.dd().mark()
+    var pr = printer.module(c, a, module)
+    if pr.is_ok() and c.pos != c.tok_count() {
+        let off = match c.tok_at(c.pos) {
+            Some(t) => t.start,
+            None => NO_SRC,
+        }
+        pr = Err(c.bug("tokens left after the module", off))
+    }
+    if pr.is_ok() { pr = c.check_all_used() }
+    match pr {
+        Ok(_) => {},
+        Err(Abort.CompileError) => {
+            var msg = List(u8).init(alloc)
+            let _ = msg.extend_from_slice(c.err.as_slice())
+            let r = internal(alloc, original, path, msg.as_slice(), c.err_off)
+            msg.deinit()
+            set(res, r?)
+            return Ok({})
+        },
+        Err(Abort.StackExhausted) => {
+            set(
+                res,
+                internal(alloc, original, path, "the file nests too deeply for the formatter", 0)?,
+            )
+            return Ok({})
+        },
+        Err(e) => return Err(e),
+    }
+    let root = c.dd().concat(m)?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var offsets = List(u32).init(alloc)
+    errdefer offsets.deinit()
+    c.render(root, &mut out, &mut offsets)?
+    var fin = List(u8).init(alloc)
+    errdefer fin.deinit()
+    finish(out.as_slice(), &mut fin)?
+    out.deinit()
+    // The safety net (D-297).
+    var sink2 = TriviaSink.init(alloc)
+    errdefer sink2.deinit()
+    var flat2 = List(u32).init(alloc)
+    errdefer flat2.deinit()
+    let before_items = ds.len()
+    let before_errors = ds.error_count()
+    let p2 = lex_and_parse(ds, a, tk, path, fin.as_slice(), &mut sink2, &mut flat2)?
+    flat2.deinit()
+    var why = List(u8).init(alloc)
+    errdefer why.deinit()
+    var failed = false
+    match p2.module {
+        Some(m2) => {
+            if ds.error_count() > before_errors {
+                failed = true
+            }
+            if not failed {
+                if not equiv.equivalent(ds, tk, a, module, m2, &mut why)? {
+                    var msg = List(u8).init(alloc)
+                    let _ = msg.extend_from_slice("output not equivalent (")
+                    let _ = msg.extend_from_slice(why.as_slice())
+                    let _ = msg.extend_from_slice(")")
+                    let r = internal(alloc, original, path, msg.as_slice(), 0)
+                    msg.deinit()
+                    why.deinit()
+                    sink2.deinit()
+                    fin.deinit()
+                    offsets.deinit()
+                    set(res, r?)
+                    return Ok({})
+                }
+                if not same_comments(ds, sink, &sink2)? {
+                    why.deinit()
+                    sink2.deinit()
+                    fin.deinit()
+                    offsets.deinit()
+                    set(
+                        res,
+                        internal(
+                            alloc,
+                            original,
+                            path,
+                            "output comments differ from the input's",
+                            0,
+                        )?,
+                    )
+                    return Ok({})
+                }
+            }
+        },
+        None => { failed = true },
+    }
+    why.deinit()
+    sink2.deinit()
+    if failed {
+        var msg = List(u8).init(alloc)
+        let _ = msg.extend_from_slice("output does not parse")
+        if ds.len() > before_items {
+            match ds.get(ds.item(before_items)) {
+                Some(d) => {
+                    let _ = msg.extend_from_slice(": ")
+                    let _ = msg.extend_from_slice(&d.code)
+                    let _ = msg.extend_from_slice(" ")
+                    let _ = msg.extend_from_slice(ds.get_text(d.message))
+                    let _ = msg.extend_from_slice(" at line ")
+                    trivia.push_dec(&mut msg, ds.line(&d.span))
+                },
+                None => {},
+            }
+        }
+        let r = internal(alloc, original, path, msg.as_slice(), 0)
+        msg.deinit()
+        fin.deinit()
+        offsets.deinit()
+        set(res, r?)
+        return Ok({})
+    }
+    let changed = not mem.eql(u8, fin.as_slice(), original)
+    var out_res = result(
+        alloc,
+        fin.as_slice(),
+        changed,
+        Diagnostics.init(alloc),
+        false,
+        Status.Ok,
+        "",
+    )?
+    fin.deinit()
+    mem.replace(List(u32), &mut out_res.offsets, offsets).deinit()
+    set(res, out_res)
+    Ok({})
+}
+
+// port: fmt.finish
+/// No leading blank lines, exactly one final newline (none for an empty
+/// file), into `out`.
+pub fn finish(s: []u8, out: &mut List(u8)) Abort!void {
+    var a: usize = 0
+    while a < s.len and doc.byte_at(s, a) == 10 { a = a +% 1 }
+    var b = s.len
+    while b > a and doc.byte_at(s, b -% 1) == 10 { b = b -% 1 }
+    if b == a { return Ok({}) }
+    add(out, s.slice(a, b) ?? "")?
+    add(out, "\n")
+}
+
+// port: fmt.same_comments
+/// The same comment texts (trailing blanks ignored): in the same order, or
+/// -- when sorted imports moved some -- as the same multiset.
+fn same_comments(ds: &Diagnostics, x: &TriviaSink, y: &TriviaSink) Abort!bool {
+    let n = x.comments.len()
+    if n != y.comments.len() { return Ok(false) }
+    var same = true
+    var k: usize = 0
+    while k < n {
+        let p = x.comments.get(k) ?? return Err(Abort.Internal)
+        let q = y.comments.get(k) ?? return Err(Abort.Internal)
+        if not mem.eql(
+            u8,
+            trivia.strip_comment(ds.get_text(p.text)),
+            trivia.strip_comment(ds.get_text(q.text)),
+        ) {
+            same = false
+            break
+        }
+        k = k +% 1
+    }
+    if same { return Ok(true) }
+    // As multisets: sort both by text and compare.
+    var xs = List(diagnostics.Text).init(ds.alloc())
+    var ys = List(diagnostics.Text).init(ds.alloc())
+    let r = multiset_eq(ds, x, y, &mut xs, &mut ys)
+    xs.deinit()
+    ys.deinit()
+    r
+}
+
+fn multiset_eq(
+    ds: &Diagnostics,
+    x: &TriviaSink,
+    y: &TriviaSink,
+    xs: &mut List(diagnostics.Text),
+    ys: &mut List(diagnostics.Text),
+) Abort!bool {
+    for c in x.comments.iter() {
+        if xs.push(c.text).is_err() { return Err(Abort.Internal) }
+    }
+    for c in y.comments.iter() {
+        if ys.push(c.text).is_err() { return Err(Abort.Internal) }
+    }
+    sort_texts(ds, xs)
+    sort_texts(ds, ys)
+    var k: usize = 0
+    while k < xs.len() {
+        let p = *(xs.get(k) ?? return Err(Abort.Internal))
+        let q = *(ys.get(k) ?? return Err(Abort.Internal))
+        if not mem.eql(
+            u8,
+            trivia.strip_comment(ds.get_text(p)),
+            trivia.strip_comment(ds.get_text(q)),
+        ) {
+            return Ok(false)
+        }
+        k = k +% 1
+    }
+    Ok(true)
+}
+
+// Insertion sort of comment texts by their stripped bytes.
+fn sort_texts(ds: &Diagnostics, xs: &mut List(diagnostics.Text)) void {
+    let n = xs.len()
+    var i: usize = 1
+    while i < n {
+        var j = i
+        while j > 0 {
+            let p = *(xs.get(j -% 1) ?? break)
+            let q = *(xs.get(j) ?? break)
+            let a = trivia.strip_comment(ds.get_text(p))
+            let b = trivia.strip_comment(ds.get_text(q))
+            if diagnostics.compare_bytes(b, a) >= 0 { break }
+            xs.swap(j -% 1, j)
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn formats(src: []u8, want: []u8) Abort!bool {
+    var r = format_source(heap.page(), src, "<t>")?
+    let ok = r.status.is(Status.Ok) and mem.eql(u8, r.text.as_slice(), want)
+    r.deinit()
+    Ok(ok)
+}
+
+test "crlf and bom are normalized" {
+    testing.expect(
+        formats("\u{FEFF}fn f() void {\r\n    g()\r\n}\r\n", "fn f() void {\n    g()\n}\n")?,
+    )?
+}
+
+test "a lone carriage return refuses the file" {
+    var r = format_source(heap.page(), "fn f() void {}\rfn g() void {}\n", "<t>")?
+    let ok = r.status.is(Status.LoneCr) and not r.changed
+    r.deinit()
+    testing.expect(ok)?
+}
+
+test "the ignore directive" {
+    testing.expect(has_ignore_directive(heap.page(), "// fmt: ignore-file\nfn f() void {}\n")?)?
+    testing.expect(has_ignore_directive(heap.page(), "fn f() void {}\n\n// fmt: ignore-file\n\n")?)?
+    testing.expect(
+        has_ignore_directive(heap.page(), "// a\n\n// fmt: ignore-file\nfn f() void {}\n")?,
+    )?
+    testing.expect(
+        not has_ignore_directive(heap.page(), "// a\n// fmt: ignore-file\nfn f() void {}\n")?,
+    )?
+}
+
+test "simple statements" {
+    testing.expect(
+        formats(
+            "fn f()   void {  let x=1\n  g( x ) }\n",
+            "fn f() void {\n    let x = 1\n    g(x)\n}\n",
+        )?,
+    )?
+    testing.expect(formats("fn f() void { let x = ((a)) }\n", "fn f() void { let x = ((a)) }\n")?)?
+}
+
+test "the offset map follows tokens and comments" {
+    // `g` at 14 moves to 18; the comment at 18 to 23.
+    var r = format_source(heap.page(), "fn f() void {\ng() // c\n}\n", "<t>")?
+    let ok = r.status.is(Status.Ok) and mem.eql(u8, r.text.as_slice(), "fn f() void {\n    g()  // c\n}\n")
+    let g = r.offset_of(14) ?? 0
+    let c = r.offset_of(18) ?? 0
+    let none = r.offset_of(13).is_none()
+    r.deinit()
+    testing.expect(ok and g == 18 and c == 23 and none)?
+}

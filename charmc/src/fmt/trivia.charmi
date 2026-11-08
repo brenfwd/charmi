@@ -1,0 +1,787 @@
+// fmt.trivia: comments and the token cursor of the formatter
+// (charmi0/fmt/trivia.py, phase 5.2; decisions D-296, D-301; the charmc
+// port D-1412).
+//
+// `lexer.lex_trivia` keeps every comment and the newline count before each
+// token.  `Cursor` consumes the source tokens and comments in order and
+// attaches each comment: an own-line comment is leading trivia of the next
+// token (`leading`), a comment after code on its line the trailing comment
+// of the previous token (kept pending and placed at the next separator,
+// `trailing`, as a line suffix), and an own-line comment before a closer is
+// dangling (`leading(.., dangling = true)`).  `tok` / `tok_if_break` /
+// `skip` / `verbatim` / `raw_string` are the only ways tokens leave it, and
+// `check_all_used` proves each token and comment was emitted exactly once.
+//
+// charmi0's `FmtError` exception is `Abort.CompileError` with the message
+// and offset kept in `Cursor.err` / `Cursor.err_off` (`fail`).  The cursor
+// owns the document arena (`d`), so the printer needs one `&mut Cursor`.
+
+import diagnostics.Abort
+import fmt.doc
+import fmt.doc.Docs
+import fmt.doc.NO_SRC
+import lexer
+import std.collections.List
+import std.mem
+
+/// A source token as the cursor sees it: its kind, byte range, and
+/// whether it is a `\\` raw string.
+pub const Tok = struct {
+    pub kind: lexer.Kind,
+    pub start: u32,
+    pub end: u32,
+    pub is_raw: bool,
+}
+
+/// A comment (`lexer.Trivia`): its byte range (no trailing `\r`), its
+/// 0-based column in code points, `own_line`, `blank_lines_before`.
+pub const Com = struct {
+    pub start: u32,
+    pub end: u32,
+    pub col: u32,
+    pub own_line: bool,
+    pub blank_lines_before: u32,
+}
+
+/// What `save` keeps (charmi0's tuple).
+pub const Saved = struct {
+    pub pos: u32,
+    pub cpos: u32,
+    pub tok_limit: u32,
+    pub com_limit: u32,
+}
+
+// port: fmt.trivia.FmtError
+// port: fmt.trivia.FmtError.__init__
+// (`Cursor.err`, `Cursor.err_off` and `Abort.CompileError`.)
+
+// port: fmt.trivia.Cursor
+/// The source tokens (flattened raw groups, no `eof`) and comments,
+/// consumed in order (`save` / `restore` jump for sorted imports).
+pub const Cursor = linear struct {
+    pub d: Docs,
+    pub text: List(u8),
+    pub toks: List(Tok),
+    pub comments: List(Com),
+    pub newlines: List(u32),
+    pub pos: u32,
+    pub cpos: u32,
+    pub tok_limit: u32,
+    pub com_limit: u32,
+    used_tok: List(u32),
+    used_com: List(u32),
+    pub pending: List(u32),
+    pub comments_out: u32,
+    pub err: List(u8),
+    pub err_off: u32,
+    /// The merge guard's cache, kept for `render`.
+    pub merge: doc.MergeCache,
+    buf: List(u8),
+
+    // port: fmt.trivia.Cursor.__init__
+    /// A cursor over `toks` and `comments` of `text`, with the newline
+    /// counts `newlines` (moved in).
+    pub fn init(
+        d: Docs,
+        text: List(u8),
+        toks: List(Tok),
+        comments: List(Com),
+        newlines: List(u32),
+    ) Abort!Cursor {
+        let alloc = text.alloc
+        let nt = u32.try_from(toks.len()) ?? 0
+        let nc = u32.try_from(comments.len()) ?? 0
+        var c = Cursor {
+            d: d,
+            text: text,
+            toks: toks,
+            comments: comments,
+            newlines: newlines,
+            pos: 0,
+            cpos: 0,
+            tok_limit: nt,
+            com_limit: nc,
+            used_tok: List(u32).init(alloc),
+            used_com: List(u32).init(alloc),
+            pending: List(u32).init(alloc),
+            comments_out: 0,
+            err: List(u8).init(alloc),
+            err_off: NO_SRC,
+            merge: doc.MergeCache.init(alloc),
+            buf: List(u8).init(alloc),
+        }
+        var ok = true
+        var k: u32 = 0
+        while k < nt {
+            if c.used_tok.push(0).is_err() { ok = false }
+            k = k +% 1
+        }
+        k = 0
+        while k < nc {
+            if c.used_com.push(0).is_err() { ok = false }
+            k = k +% 1
+        }
+        if not ok {
+            c.deinit()
+            return Err(Abort.Internal)
+        }
+        Ok(c)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Cursor {
+            d,
+            text,
+            toks,
+            comments,
+            newlines,
+            pos: _,
+            cpos: _,
+            tok_limit: _,
+            com_limit: _,
+            used_tok,
+            used_com,
+            pending,
+            comments_out: _,
+            err,
+            err_off: _,
+            merge,
+            buf,
+        } = self
+        d.deinit()
+        text.deinit()
+        toks.deinit()
+        comments.deinit()
+        newlines.deinit()
+        used_tok.deinit()
+        used_com.deinit()
+        pending.deinit()
+        err.deinit()
+        merge.deinit()
+        buf.deinit()
+    }
+
+    /// The document arena (charmi0's module `D`).
+    pub fn dd(self: &mut Self) &mut Docs { &mut self.d }
+
+    /// `doc.render` of `root` (the source's length bounds the offset map).
+    pub fn render(
+        self: &mut Self,
+        root: u32,
+        out: &mut List(u8),
+        offsets: &mut List(u32),
+    ) Abort!void {
+        let n = u32.try_from(self.text.len()) ?? 0
+        doc.render(&mut self.d, &mut self.merge, root, doc.WIDTH, n, out, offsets)
+    }
+
+    pub fn set_pos(self: &mut Self, v: u32) void { self.pos = v }
+
+    pub fn set_cpos(self: &mut Self, v: u32) void { self.cpos = v }
+
+    pub fn set_tok_limit(self: &mut Self, v: u32) void { self.tok_limit = v }
+
+    pub fn set_com_limit(self: &mut Self, v: u32) void { self.com_limit = v }
+
+    // -- text ----------------------------------------------------------------------
+
+    /// The source bytes [a, b).
+    pub fn src(self: &Self, a: u32, b: u32) []u8 {
+        self.text.as_slice().slice(a as usize, b as usize) ?? ""
+    }
+
+    /// The length of the source in bytes.
+    pub fn text_len(self: &Self) u32 { u32.try_from(self.text.len()) ?? 0 }
+
+    /// Token `i` (a copy).
+    pub fn tok_at(self: &Self, i: u32) ?Tok {
+        let t = self.toks.get(i as usize) ?? return None
+        Some(*t)
+    }
+
+    /// The text of token `t`.
+    pub fn tok_text(self: &Self, t: &Tok) []u8 { slice_of(&self.text, t.start, t.end) }
+
+    /// Comment `k` (a copy).
+    pub fn com_at(self: &Self, k: u32) ?Com {
+        let c = self.comments.get(k as usize) ?? return None
+        Some(*c)
+    }
+
+    /// The newlines before the token starting at `off`.
+    pub fn newlines_at(self: &Self, off: u32) u32 { *(self.newlines.get(off as usize) ?? return 0) }
+
+    /// The number of tokens.
+    pub fn tok_count(self: &Self) u32 { u32.try_from(self.toks.len()) ?? 0 }
+
+    /// The number of comments.
+    pub fn com_count(self: &Self) u32 { u32.try_from(self.comments.len()) ?? 0 }
+
+    // -- looking ahead -------------------------------------------------------------
+
+    // port: fmt.trivia.Cursor.peek
+    pub fn peek(self: &Self, k: u32) ?Tok {
+        let j = self.pos +% k
+        if j < self.tok_limit { return self.tok_at(j) }
+        None
+    }
+
+    // port: fmt.trivia.Cursor.peek_text
+    pub fn peek_text(self: &Self, k: u32) []u8 {
+        let t = self.peek(k) ?? return ""
+        self.tok_text(&t)
+    }
+
+    // port: fmt.trivia.Cursor.at
+    /// The next token is the punctuation or keyword `s`.
+    pub fn at(self: &Self, s: []u8) bool {
+        let t = self.peek(0) ?? return false
+        (lexer.kis(t.kind, lexer.Kind.Punct) or lexer.kis(t.kind, lexer.Kind.Kw)) and
+            mem.eql(u8, self.tok_text(&t), s)
+    }
+
+    // port: fmt.trivia.Cursor.next_offset
+    pub fn next_offset(self: &Self) u32 {
+        let t = self.peek(0) ?? return self.text_len()
+        t.start
+    }
+
+    // port: fmt.trivia.Cursor.blank_before_next
+    /// The source has an empty line right before the next comment or token.
+    pub fn blank_before_next(self: &Self) bool {
+        if self.pending.len() == 0 and self.cpos < self.com_limit {
+            match self.com_at(self.cpos) {
+                Some(c) => {
+                    if c.own_line and c.start < self.next_offset() {
+                        return c.blank_lines_before > 0
+                    }
+                },
+                None => {},
+            }
+        }
+        let t = self.peek(0) ?? return false
+        if self.cpos < self.com_limit {
+            match self.com_at(self.cpos) {
+                Some(c) => {
+                    if c.start < t.start { return false }
+                },
+                None => {},
+            }
+        }
+        self.newlines_at(t.start) >= 2
+    }
+
+    // port: fmt.trivia.Cursor.newline_before_next
+    /// A newline precedes the next token in the source (directly or after
+    /// comments).
+    pub fn newline_before_next(self: &Self) bool {
+        let t = self.peek(0) ?? return false
+        if self.cpos < self.com_limit {
+            match self.com_at(self.cpos) {
+                Some(c) => {
+                    if c.start < t.start { return true }
+                },
+                None => {},
+            }
+        }
+        self.newlines_at(t.start) > 0
+    }
+
+    // port: fmt.trivia.Cursor.has_comment_before
+    pub fn has_comment_before(self: &Self, offset: u32) bool {
+        if self.pending.len() > 0 { return true }
+        if self.cpos < self.com_limit {
+            match self.com_at(self.cpos) {
+                Some(c) => return c.start < offset,
+                None => {},
+            }
+        }
+        false
+    }
+
+    // port: fmt.trivia.Cursor.comments_between
+    /// Some comment starts in [start, end).
+    pub fn comments_between(self: &Self, start: u32, end: u32) bool {
+        var k = self.cpos
+        loop {
+            let c = self.com_at(k) ?? return false
+            if c.start >= end { return false }
+            if c.start >= start { return true }
+            k = k +% 1
+        }
+        false
+    }
+
+    // -- comments ------------------------------------------------------------------
+
+    fn bump_com(self: &mut Self, k: u32) void {
+        match self.used_com.get_mut(k as usize) {
+            Some(u) => { *u = *u +% 1 },
+            None => {},
+        }
+        self.comments_out = self.comments_out +% 1
+    }
+
+    // port: fmt.trivia.Cursor.comment_doc
+    fn comment_doc(self: &mut Self, k: u32) Abort!u32 {
+        let c = self.com_at(k) ?? return Err(Abort.Internal)
+        self.bump_com(k)
+        self.buf.clear()
+        let s = strip_comment(slice_of(&self.text, c.start, c.end))
+        match self.buf.extend_from_slice(s) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        self.d.text(self.buf.as_slice(), c.start, false)
+    }
+
+    // port: fmt.trivia.Cursor.trailing
+    /// The pending trailing comment (and one that directly follows the last
+    /// token on its line), as a line suffix; EMPTY if none.
+    pub fn trailing(self: &mut Self) Abort!u32 {
+        self.take_trailing()?
+        if self.pending.len() == 0 { return Ok(doc.EMPTY) }
+        let m = self.d.mark()
+        var i: usize = 0
+        while i < self.pending.len() {
+            let k = *(self.pending.get(i) ?? break)
+            let c = self.com_at(k) ?? return Err(Abort.Internal)
+            self.bump_com(k)
+            self.buf.clear()
+            let s = strip_comment(slice_of(&self.text, c.start, c.end))
+            match self.buf.extend_from_slice(s) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            let sx = self.d.suffix(self.buf.as_slice(), c.col, c.start)?
+            self.d.push(sx)?
+            i = i +% 1
+        }
+        self.pending.clear()
+        self.d.concat(m)
+    }
+
+    // port: fmt.trivia.Cursor.take_trailing
+    pub fn take_trailing(self: &mut Self) Abort!void {
+        if self.cpos < self.com_limit {
+            let c = self.com_at(self.cpos) ?? return Ok({})
+            if not c.own_line and c.start < self.next_offset() {
+                match self.pending.push(self.cpos) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                self.cpos = self.cpos +% 1
+            }
+        }
+        Ok({})
+    }
+
+    // port: fmt.trivia.Cursor.leading
+    /// The own-line comments before the next token (each on its own line),
+    /// then -- unless `dangling` -- a newline before the token.
+    /// `allow_blank`: keep one empty line where the source had any.
+    pub fn leading(self: &mut Self, allow_blank: bool, dangling: bool) Abort!u32 {
+        let tr = self.trailing()?
+        let limit = self.next_offset()
+        if self.cpos >= self.com_limit { return Ok(tr) }
+        match self.com_at(self.cpos) {
+            Some(c) => {
+                if c.start >= limit { return Ok(tr) }
+            },
+            None => return Ok(tr),
+        }
+        let m = self.d.mark()
+        self.d.push(tr)?
+        var n: u32 = 0
+        while self.cpos < self.com_limit {
+            let c = self.com_at(self.cpos) ?? break
+            if c.start >= limit { break }
+            if not c.own_line {
+                // A comment after a token that was emitted as part of a
+                // verbatim region's line: still a trailing one.
+                match self.pending.push(self.cpos) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                self.cpos = self.cpos +% 1
+                let t2 = self.trailing()?
+                self.d.push(t2)?
+                continue
+            }
+            if allow_blank and c.blank_lines_before > 0 {
+                let b = self.d.blank()?
+                self.d.push(b)?
+            }
+            let nl = self.d.nl_if_needed()?
+            self.d.push(nl)?
+            let cd = self.comment_doc(self.cpos)?
+            self.d.push(cd)?
+            self.cpos = self.cpos +% 1
+            n = n +% 1
+        }
+        if n > 0 and not dangling {
+            let h = self.d.hardline()?
+            self.d.push(h)?
+            match self.peek(0) {
+                Some(t) => {
+                    if allow_blank and self.newlines_at(t.start) >= 2 {
+                        let b = self.d.blank()?
+                        self.d.push(b)?
+                    }
+                },
+                None => {},
+            }
+        }
+        self.d.concat(m)
+    }
+
+    // -- tokens --------------------------------------------------------------------
+
+    /// Records a printer bug (charmi0's `FmtError(message, offset)`); the
+    /// error to return.
+    pub fn bug(self: &mut Self, msg: []u8, off: u32) Abort {
+        self.err.clear()
+        let _ = self.err.extend_from_slice(msg)
+        self.err_off = off
+        Abort.CompileError
+    }
+
+    /// Appends `s` to the pending bug message.
+    pub fn bug_more(self: &mut Self, s: []u8) void { let _ = self.err.extend_from_slice(s) }
+
+    // port: fmt.trivia.Cursor.fail
+    /// "cursor mismatch: expected `WANT`, found ..." (a printer bug).
+    pub fn fail(self: &mut Self, want: []u8) Abort {
+        self.err.clear()
+        let _ = self.err.extend_from_slice("cursor mismatch: expected `")
+        let _ = self.err.extend_from_slice(want)
+        match self.peek(0) {
+            Some(t) => {
+                let _ = self.err.extend_from_slice("`, found `")
+                let s = slice_of(&self.text, t.start, t.end)
+                var k: usize = 0
+                while k < s.len {
+                    let _ = self.err.push(doc.byte_at(s, k))
+                    k = k +% 1
+                }
+                let _ = self.err.extend_from_slice("`")
+                self.err_off = t.start
+            },
+            None => {
+                let _ = self.err.extend_from_slice("`, found the end of the input")
+                self.err_off = NO_SRC
+            },
+        }
+        Abort.CompileError
+    }
+
+    // port: fmt.trivia.Cursor.take
+    fn take(self: &mut Self, want: []u8) Abort!Tok {
+        let t = self.peek(0) ?? return Err(self.fail(want))
+        if not mem.eql(u8, self.tok_text(&t), want) { return Err(self.fail(want)) }
+        match self.used_tok.get_mut(self.pos as usize) {
+            Some(u) => { *u = *u +% 1 },
+            None => {},
+        }
+        self.pos = self.pos +% 1
+        Ok(t)
+    }
+
+    // A text node of token `t`.
+    fn tok_doc(self: &mut Self, t: &Tok) Abort!u32 {
+        self.buf.clear()
+        let s = slice_of(&self.text, t.start, t.end)
+        match self.buf.extend_from_slice(s) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        self.d.text(self.buf.as_slice(), t.start, true)
+    }
+
+    // port: fmt.trivia.Cursor.tok
+    /// The next source token, which must be `want`, with the comments
+    /// before it.
+    pub fn tok(self: &mut Self, want: []u8) Abort!u32 {
+        let lead = self.leading(false, false)?
+        let t = self.take(want)?
+        let d = self.tok_doc(&t)?
+        if mem.eql(u8, want, ",") { self.d.set_attach(d) }
+        self.take_trailing()?
+        if lead == doc.EMPTY { return Ok(d) }
+        self.d.concat_of(&[lead, d])
+    }
+
+    // port: fmt.trivia.Cursor.tok_any
+    pub fn tok_any(self: &mut Self) Abort!u32 {
+        let t = self.peek(0) ?? return Err(self.fail("a token"))
+        self.buf.clear()
+        match self.buf.extend_from_slice(slice_of(&self.text, t.start, t.end)) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        var want = List(u8).init(self.text.alloc)
+        errdefer want.deinit()
+        match want.extend_from_slice(self.buf.as_slice()) {
+            Ok(_) => {},
+            Err(_) => {
+                want.deinit()
+                return Err(Abort.Internal)
+            },
+        }
+        let r = self.tok(want.as_slice())
+        want.deinit()
+        r
+    }
+
+    // port: fmt.trivia.Cursor.tok_if_break
+    /// A source token (a trailing comma) printed only in the broken layout
+    /// of its group.
+    pub fn tok_if_break(self: &mut Self, want: []u8) Abort!u32 {
+        let lead = self.leading(false, false)?
+        let t = self.take(want)?
+        let d = self.tok_doc(&t)?
+        self.d.set_attach(d)
+        self.take_trailing()?
+        let m = self.d.mark()
+        self.d.push(d)?
+        let ib = self.d.if_break(m)?
+        self.d.concat_of(&[lead, ib])
+    }
+
+    // port: fmt.trivia.Cursor.skip
+    /// A source token that is not printed (a removed separator comma); its
+    /// comments still are.
+    pub fn skip(self: &mut Self, want: []u8) Abort!u32 {
+        let lead = self.leading(false, false)?
+        let _ = self.take(want)?
+        self.take_trailing()?
+        Ok(lead)
+    }
+
+    // port: fmt.trivia.Cursor.verbatim
+    /// The source slice [start, end) (a raw group or a `quote` body) byte
+    /// for byte, with every token and comment inside it.
+    pub fn verbatim(self: &mut Self, start: u32, end: u32) Abort!u32 {
+        let lead = self.leading(false, false)?
+        let ok = match self.peek(0) {
+            Some(t) => t.start == start,
+            None => false,
+        }
+        if not ok {
+            var w = List(u8).init(self.text.alloc)
+            errdefer w.deinit()
+            let s = self.src(start, self.text_len())
+            match w.extend_from_slice(first_code_point(s)) {
+                Ok(_) => {},
+                Err(_) => {
+                    w.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+            let e = self.fail(w.as_slice())
+            w.deinit()
+            return Err(e)
+        }
+        var inner = List(u32).init(self.text.alloc)
+        errdefer inner.deinit()
+        while self.pos < self.tok_limit {
+            let t = self.tok_at(self.pos) ?? break
+            if t.start >= end { break }
+            match inner.push(t.start) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            match self.used_tok.get_mut(self.pos as usize) {
+                Some(u) => { *u = *u +% 1 },
+                None => {},
+            }
+            self.pos = self.pos +% 1
+        }
+        while self.cpos < self.com_limit {
+            let c = self.com_at(self.cpos) ?? break
+            if c.start >= end { break }
+            match inner.push(c.start) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            match self.used_com.get_mut(self.cpos as usize) {
+                Some(u) => { *u = *u +% 1 },
+                None => {},
+            }
+            self.cpos = self.cpos +% 1
+        }
+        self.buf.clear()
+        match self.buf.extend_from_slice(slice_of(&self.text, start, end)) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        let d = self.d.text(self.buf.as_slice(), start, true)?
+        self.d.set_verbatim(d, inner.as_slice())?
+        inner.deinit()
+        self.take_trailing()?
+        self.d.concat_of(&[lead, d])
+    }
+
+    // port: fmt.trivia.Cursor.raw_string
+    /// A `\\` raw string: each line re-indented to the current
+    /// indentation, its content unchanged; it ends its line.
+    pub fn raw_string(self: &mut Self) Abort!u32 {
+        let lead = self.leading(false, false)?
+        let t = self.peek(0) ?? return Err(self.fail("\\\\"))
+        if not lexer.kis(t.kind, lexer.Kind.Str) or not t.is_raw { return Err(self.fail("\\\\")) }
+        let _ = self.take_tok(&t)?
+        let m = self.d.mark()
+        self.d.push(lead)?
+        // The lines of the token's text.
+        var a = t.start
+        var first = true
+        loop {
+            var b = a
+            while b < t.end and doc.byte_at(self.text.as_slice(), b as usize) != 10 { b = b +% 1 }
+            if first {
+                self.buf.clear()
+                match self.buf.extend_from_slice(slice_of(&self.text, a, b)) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                let fd = self.d.text(self.buf.as_slice(), t.start, true)?
+                self.d.set_raw(fd)
+                self.d.push(fd)?
+                first = false
+            } else {
+                let h = self.d.hardline()?
+                self.d.push(h)?
+                var s = a
+                while s < b {
+                    let ch = doc.byte_at(self.text.as_slice(), s as usize)
+                    if ch != 32 and ch != 9 { break }
+                    s = s +% 1
+                }
+                self.buf.clear()
+                match self.buf.extend_from_slice(slice_of(&self.text, s, b)) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                let ln = self.d.lit(self.buf.as_slice())?
+                self.d.set_raw(ln)
+                self.d.push(ln)?
+            }
+            if b >= t.end { break }
+            a = b +% 1
+        }
+        self.take_trailing()?
+        let tr = self.trailing()?
+        self.d.push(tr)?
+        let f = self.d.force_nl()?
+        self.d.push(f)?
+        self.d.concat(m)
+    }
+
+    // `take` of the token `t` at the cursor.
+    fn take_tok(self: &mut Self, t: &Tok) Abort!void {
+        match self.used_tok.get_mut(self.pos as usize) {
+            Some(u) => { *u = *u +% 1 },
+            None => {},
+        }
+        self.pos = self.pos +% 1
+        let _ = t
+        Ok({})
+    }
+
+    // -- out-of-order emission (sorted imports) --------------------------------------
+
+    // port: fmt.trivia.Cursor.save
+    pub fn save(self: &Self) Saved {
+        Saved {
+            pos: self.pos,
+            cpos: self.cpos,
+            tok_limit: self.tok_limit,
+            com_limit: self.com_limit
+        }
+    }
+
+    // port: fmt.trivia.Cursor.restore
+    pub fn restore(self: &mut Self, st: Saved) void {
+        self.pos = st.pos
+        self.cpos = st.cpos
+        self.tok_limit = st.tok_limit
+        self.com_limit = st.com_limit
+    }
+
+    // port: fmt.trivia.Cursor.check_all_used
+    /// Every token and comment was emitted exactly once (else a bug).
+    pub fn check_all_used(self: &mut Self) Abort!void {
+        var k: u32 = 0
+        while k < self.tok_count() {
+            let n = *(self.used_tok.get(k as usize) ?? &1)
+            if n != 1 {
+                let t = self.tok_at(k) ?? return Err(Abort.Internal)
+                return Err(self.emitted_bug("token `", t.start, t.end, n))
+            }
+            k = k +% 1
+        }
+        k = 0
+        while k < self.com_count() {
+            let n = *(self.used_com.get(k as usize) ?? &1)
+            if n != 1 {
+                let c = self.com_at(k) ?? return Err(Abort.Internal)
+                return Err(self.emitted_bug("comment `", c.start, c.end, n))
+            }
+            k = k +% 1
+        }
+        Ok({})
+    }
+
+    fn emitted_bug(self: &mut Self, what: []u8, a: u32, b: u32, n: u32) Abort {
+        var m = List(u8).init(self.text.alloc)
+        let _ = m.extend_from_slice(what)
+        let _ = m.extend_from_slice(slice_of(&self.text, a, b))
+        let _ = m.extend_from_slice("` emitted ")
+        push_dec(&mut m, n)
+        let _ = m.extend_from_slice(" times")
+        let e = self.bug(m.as_slice(), a)
+        m.deinit()
+        e
+    }
+}
+
+/// Appends the decimal digits of `n`.
+pub fn push_dec(out: &mut List(u8), n: u32) void {
+    var buf: [10]u8 = [0u8] ** 10
+    var k: usize = 10
+    var v = n
+    loop {
+        if k == 0 { break }
+        k = k -% 1
+        buf[k] = 48 + (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let s: []u8 = &buf
+    let _ = out.extend_from_slice(s.slice(k, 10) ?? "")
+}
+
+// port: fmt.trivia.strip_comment
+/// A comment as printed: trailing blanks dropped (decisions D-301).
+pub fn strip_comment(s: []u8) []u8 {
+    var n = s.len
+    while n > 0 {
+        let c = doc.byte_at(s, n -% 1)
+        if c != 32 and c != 9 { break }
+        n = n -% 1
+    }
+    s.slice(0, n) ?? s
+}
+
+// The bytes of the first code point of `s` (empty for an empty `s`).
+fn first_code_point(s: []u8) []u8 {
+    if s.len == 0 { return s }
+    var k: usize = 1
+    while k < s.len and (doc.byte_at(s, k) & 192) == 128 { k = k +% 1 }
+    s.slice(0, k) ?? s
+}
+
+/// The bytes [a, b) of `text`.
+pub fn slice_of(text: &List(u8), a: u32, b: u32) []u8 {
+    text.as_slice().slice(a as usize, b as usize) ?? ""
+}

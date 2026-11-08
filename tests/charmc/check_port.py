@@ -67,7 +67,7 @@ def ported_rows(path: str = harness.PORTED_FILE) -> list[list[str]]:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
-                if len(cells) == 5 and re.fullmatch(r"8[a-z]+", cells[1]) is not None:
+                if len(cells) == 5 and re.fullmatch(r"8[a-z]+|tool", cells[1]) is not None:
                     out.append(cells)
     except OSError:
         pass
@@ -136,6 +136,9 @@ def main(argv: list[str]) -> int:
     rows = port_map.read_map()
     defs = [d.qual for d in port_map.all_defs()]
     done = harness.done_slices()
+    # The tooling lane's slice (not a compiler stage: harness.done_slices leaves it out).
+    if any(cells[1] == "tool" for cells in ported_rows()):
+        done.add("tool")
     ports, stubs = port_lines(charmc_sources())
     problems = check(rows, defs, done, ports, stubs, ported_rows())
     if gen_usage.main(["--check"]) != 0:
