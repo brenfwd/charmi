@@ -705,6 +705,7 @@ def emit_program(prog: "hir.HProgram") -> Emitter:
             fields.append(f"{n}: NO_IDS")
         else:
             raise SystemExit(f"gen_hir: HProgram.{n}: no Charmi value")
+    fields.append("reserved_exports: NO_IDS")  # charmc only: the driver's D-339 check
     body.append(f"let prog = HProgram {{ {', '.join(fields)} }}")
     em.lines = body
     return em

@@ -27,6 +27,7 @@ import sema.core.ERR
 import sema.core.is_err
 import sema.expr
 import sema.fnbody
+import sema.methods
 import sema.pat_support as ps
 import sema.pending as pd
 import sema.pending.ForMode
@@ -1125,8 +1126,38 @@ pub fn check_variant_pat(
         },
         _ => {},
     }
-    // TEMP(8k): L007 "cannot destructure linear enum" needs `owner_where` /
-    // `defining_module_help` (8h); `is_linear` / `owns` are hooks.
+    let user_enum = match ck.ts.enum_of(ty) {
+        Some(ei) => match ei.builtin {
+            types.Builtin.NoBuiltin => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let by_value = match mode {
+        Mode.Value => true,
+        _ => false,
+    }
+    if by_value and user_enum and types.is_linear(ck.ts(), ty)? and not fnbody.owns(ck, bc, ty) {
+        state.say(ck, "cannot destructure linear enum `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "` outside ")?
+        let in_pkg = mem.eql(u8, fnbody.owner_where(ck, ty), "its package")
+        state.say(ck, if in_pkg { "its package" } else { "its defining module" })?
+        let m = state.take(ck)?
+        let l = ck.ds().text("destructured here")?
+        state.say(ck, "match `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "` by value")?
+        let what = state.take(ck)?
+        let wb = copy_text(ck, what)?
+        let h0 = fnbody.defining_module_help(ck, ty, wb.as_slice())
+        wb.deinit()
+        let h0 = h0?
+        state.say_text(ck, h0)?
+        state.say(ck, "; match on a reference (`match &x`) to inspect it (D-070)")?
+        let h = state.take(ck)?
+        ps.error(ck, "L007", m, sp, l, Some(h))?
+    }
     var sub_h: ?PatId = None
     match payload {
         Some(pt) => match sub {
@@ -1151,7 +1182,7 @@ pub fn check_variant_pat(
     ps.add_pat(ck, sp, ty, kind)
 }
 
-// port-partial: sema.BodyChecker.check_struct_pattern (8k in progress; L007 owner help, private-field report and foreign_linear_struct are TEMP hooks)
+// port-partial: sema.BodyChecker.check_struct_pattern (slice 8k open)
 pub fn check_struct_pattern(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1227,7 +1258,27 @@ pub fn check_struct_pattern(
         bind_error_names(ck, bc, p)?
         return ps.wild(ck, sp, ERR)
     }
-    // TEMP(8k): L007 for a linear struct destructured outside its module.
+    let by_value = match mode {
+        Mode.Value => true,
+        _ => false,
+    }
+    if by_value and types.is_linear(ck.ts(), stt)? and not fnbody.owns(ck, bc, stt) {
+        state.say(ck, "cannot destructure linear type `")?
+        state.say_ty(ck, stt)?
+        state.say(ck, "` outside ")?
+        let in_pkg = mem.eql(u8, fnbody.owner_where(ck, stt), "its package")
+        state.say(ck, if in_pkg { "its package" } else { "its defining module" })?
+        let m = state.take(ck)?
+        let l = ck.ds().text("destructured here")?
+        state.say(ck, "destructure `")?
+        state.say_ty(ck, stt)?
+        state.say(ck, "`")?
+        let what = state.take(ck)?
+        let wb = copy_text(ck, what)?
+        let h = fnbody.defining_module_help(ck, stt, wb.as_slice())
+        wb.deinit()
+        ps.error(ck, "L007", m, sp, l, Some(h?))?
+    }
     let n = ck.ts.field_count(stt)
     var fields = List(?PatId).init(ck.alloc)
     var i: u32 = 0
@@ -1239,11 +1290,16 @@ pub fn check_struct_pattern(
     }
     let saved_readonly = bc.v.pat_readonly
     if r.is_ok() {
-        match mode {
-            Mode.Mut => {},  // TEMP(8k): `foreign_linear_struct(st)` (8h) sets `pat_readonly`
-            _ => {},
+        let foreign = match mode {
+            Mode.Mut => methods.foreign_linear_struct(ck, bc, stt),
+            _ => Ok(false),
         }
-        r = struct_fields(ck, bc, sp_node.fields, stt, mode, &mut fields)
+        match foreign {
+            Ok(true) => { bc.v().pat_readonly = stt },  // its fields are read-only here (D-086)
+            Ok(false) => {},
+            Err(e) => { r = Err(e) },
+        }
+        if r.is_ok() { r = struct_fields(ck, bc, sp_node.fields, stt, mode, &mut fields) }
         bc.v().pat_readonly = saved_readonly
     }
     var out = List(PatId).init(ck.alloc)
@@ -1310,8 +1366,9 @@ fn struct_fields(
                 continue
             },
         }
-        // TEMP(8k): `report_private_field` (N008, 8s) when not visible.
-        // TEMP(8k): `c.field_visible` / `report_private_field` (8s).
+        if not visibility.field_visible(ck, stt, idx) {
+            visibility.report_private_field(ck, stt, idx, fp.name_span)?
+        }
         let taken = match fields.get(idx as usize) {
             Some(x) => x.is_some(),
             None => return Err(Abort.Internal),
@@ -1534,3 +1591,16 @@ pub fn source_text(ds: &diagnostics.Diagnostics, sp: Span) []u8 {
 }
 
 fn name_is(ck: &Checker, name: ast.Sym, s: []u8) bool { mem.eql(u8, ck.ast.name(name), s) }
+
+/// A copy of the diagnostics text `t` (to pass as a slice while `ck` is
+/// borrowed mutably).
+fn copy_text(ck: &Checker, t: Text) Abort!List(u8) {
+    var b = List(u8).init(ck.alloc)
+    match b.extend_from_slice(ck.ds.get_text(t)) {
+        Ok(_) => Ok(b),
+        Err(_) => {
+            b.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}

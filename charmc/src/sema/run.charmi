@@ -9,6 +9,7 @@ import ast
 import ast.Ast
 import ast.Kind
 import ct.eval.Host
+import ct.value
 import ct.value.Values
 import diagnostics
 import diagnostics.Abort
@@ -223,7 +224,122 @@ fn push_hfn(ck: &Checker, s: SymId, out: &mut List(u32)) Abort!void {
     oom(out.push(hfn))
 }
 
-// port-partial: sema.Checker.run_phases (8h: the HProgram tail; comptime_fns, prechecks, tools' lists stay empty until their slices fill them)
+/// `HProgram.comptime_fns` (for tools, phase 4e, D-179): the comptime-only
+/// functions with a body, then such instances (not a pre-check's).
+fn comptime_fns(ck: &Checker, out: &mut List(u32)) Abort!void {
+    for s in ck.fn_order.as_slice() { push_ct_fn(ck, s, false, out)? }
+    for s in ck.instance_order.as_slice() { push_ct_fn(ck, s, true, out)? }
+    Ok({})
+}
+
+fn push_ct_fn(ck: &Checker, s: SymId, instance: bool, out: &mut List(u32)) Abort!void {
+    let x = ck.res.sym(s) ?? return Ok({})
+    let (hfn, it, cto) = match x.kind {
+        resolve.SymKind.Fn(f) => (f.hfn, f.intrinsic, f.comptime_only),
+        _ => return Ok({}),
+    }
+    if hfn == ids.NONE { return Ok({}) }
+    let fs = state.fn_sema(ck, s)
+    if not instance {
+        if fs.intrinsic.len != 0 { return Ok({}) }
+        let iname = ck.ds.get_text(it)
+        if it.len != 0 and
+            (reflect_body.is_typed_intrinsic(iname) or reflect_body.is_runtime_intrinsic(iname)) {
+            return Ok({})
+        }
+    } else if fs.precheck {
+        return Ok({})
+    }
+    if not (cto or fs.comptime_only) { return Ok({}) }
+    let has_body = match ck.hir.func(hfn) {
+        Some(f) => f.body.is_some(),
+        None => false,
+    }
+    if has_body { oom(out.push(hfn))? }
+    Ok({})
+}
+
+/// `HProgram.pub_const_fns` (D-207): the functions whose addresses the
+/// values of `pub` constants hold -- module-level ones and the associated
+/// constants of the types the modules declare -- in order, each once.
+fn pub_const_fns(ck: &Checker, out: &mut List(u32)) Abort!void {
+    var syms = List(SymId).init(ck.alloc)
+    errdefer syms.deinit()
+    var m: u32 = 0
+    while (m as usize) < ck.res.mods.len() {
+        ck.res.order_of(m, &mut syms)?
+        m = m +% 1
+    }
+    for t in ck.nominals.as_slice() {
+        let skip = match ck.ts.struct_of(t) {
+            Some(st) => st.constructed,
+            None => match ck.ts.enum_of(t) {
+                Some(en) => en.constructed,
+                None => true,
+            },
+        }
+        if skip or types.contains_param(&ck.ts, t)? { continue }
+        for a in ck.struct_assoc_order.as_slice() {
+            if a.owner == t { oom(syms.push(a.sym))? }
+        }
+    }
+    var work = List(ct.value.Value).init(ck.alloc)
+    errdefer work.deinit()
+    var seen_objs = List(u32).init(ck.alloc)
+    errdefer seen_objs.deinit()
+    for s in syms.as_slice() {
+        let x = ck.res.sym(s) ?? continue
+        if not x.is_pub { continue }
+        let cs = match x.kind {
+            resolve.SymKind.Const(c) => c,
+            _ => continue,
+        }
+        if cs.value == ids.NONE { continue }
+        let cv = consts.const_value_of(ck, cs.value)
+        match cv.value {
+            state.CtVal.V(v) => oom(work.push(v))?,
+            _ => continue,
+        }
+        while work.len() > 0 {
+            let cur = work.pop() ?? break
+            match cur {
+                ct.value.Value.Fn(f) => {
+                    if mem.index_of(u32, out.as_slice(), f).is_none() { oom(out.push(f))? }
+                },
+                ct.value.Value.Agg(a) => {
+                    let r = ck.cvals.agg_of(a)
+                    var i: u32 = r.len
+                    while i > 0 {
+                        i = i -% 1
+                        oom(work.push(ck.cvals.elem(a, i as i64)))?
+                    }
+                },
+                ct.value.Value.Enum(e) => oom(work.push(ck.cvals.enum_of(e).payload))?,
+                ct.value.Value.Ref(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
+                ct.value.Value.Slice(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
+                ct.value.Value.Ptr(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
+                _ => {},
+            }
+        }
+    }
+    work.deinit()
+    seen_objs.deinit()
+    syms.deinit()
+    Ok({})
+}
+
+fn push_obj(
+    ck: &Checker,
+    o: u32,
+    work: &mut List(ct.value.Value),
+    seen: &mut List(u32),
+) Abort!void {
+    if o == ids.NONE or mem.index_of(u32, seen.as_slice(), o).is_some() { return Ok({}) }
+    oom(seen.push(o))?
+    oom(work.push(ck.cvals.obj(o).value))
+}
+
+// port-partial: sema.Checker.run_phases (the HProgram tail; the tools' lists (type_calls, member_uses, ...) are not in charmc's HProgram)
 /// The `HProgram` of the checked program (the end of `run_phases`).
 pub fn build_hprogram(ck: &mut Checker) Abort!HProgram {
     var fns = List(u32).init(ck.alloc)
@@ -242,6 +358,66 @@ pub fn build_hprogram(ck: &mut Checker) Abort!HProgram {
     if ck.v.test_main != ids.NONE { oom(fns.push(ck.v.test_main))? }
     if ck.v.env_start != ids.NONE { oom(fns.push(ck.v.env_start))? }
     let functions = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    comptime_fns(ck, &mut fns)?
+    let comptime_fns = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for f in ck.prechecks.as_slice() { oom(fns.push(f))? }
+    let prechecks = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for f in ck.const_unsafe.as_slice() { oom(fns.push(f))? }
+    let const_unsafe_blocks = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for t in ck.constructed.as_slice() { oom(fns.push(t))? }
+    let constructed = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    pub_const_fns(ck, &mut fns)?
+    let pub_const_fns = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    for t in ck.test_list.as_slice() { oom(fns.push(t))? }
+    let tests = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    var k: usize = 0
+    while k < ck.link_uses.len() {
+        let u = *(ck.link_uses.get(k) ?? break)
+        k = k +% 1
+        let id = ck
+            .hir()
+            .add_span_text(hir.SpanText { span: u.span, text: u.lib, extra: diagnostics.EMPTY })?
+        oom(fns.push(id))?
+    }
+    let link_uses = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    k = 0
+    while k < ck.send_overrides.len() {
+        let u = *(ck.send_overrides.get(k) ?? break)
+        k = k +% 1
+        let id = ck.hir().add_span_text(hir.SpanText { span: u.span, text: u.name, extra: u.cond })?
+        oom(fns.push(id))?
+    }
+    let send_overrides = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    k = 0
+    while k < ck.export_uses.len() {
+        let u = *(ck.export_uses.get(k) ?? break)
+        k = k +% 1
+        let id = ck
+            .hir()
+            .add_span_text(hir.SpanText { span: u.span, text: u.text, extra: diagnostics.EMPTY })?
+        oom(fns.push(id))?
+    }
+    let exports = ck.hir().run(fns.as_slice())?
+    fns.clear()
+    k = 0
+    while k < ck.reserved_exports.len() {
+        let u = *(ck.reserved_exports.get(k) ?? break)
+        k = k +% 1
+        let id = ck
+            .hir()
+            .add_span_text(hir.SpanText { span: u.span, text: u.name, extra: diagnostics.EMPTY })?
+        oom(fns.push(id))?
+    }
+    let reserved_exports = ck.hir().run(fns.as_slice())?
     fns.clear()
     for s in ck.extern_order.as_slice() {
         match ck.res.sym(s) {
@@ -313,18 +489,19 @@ pub fn build_hprogram(ck: &mut Checker) Abort!HProgram {
         link_libs: link_libs,
         enums: enums,
         lowerable: ck.v.lowerable,
-        prechecks: hir.NO_IDS,
-        constructed: hir.NO_IDS,
+        prechecks: prechecks,
+        constructed: constructed,
         embedded_files: embedded_files,
-        comptime_fns: hir.NO_IDS,
-        const_unsafe_blocks: hir.NO_IDS,
+        comptime_fns: comptime_fns,
+        const_unsafe_blocks: const_unsafe_blocks,
         vtables: vtables,
-        pub_const_fns: hir.NO_IDS,
-        tests: hir.NO_IDS,
+        pub_const_fns: pub_const_fns,
+        tests: tests,
         test_main: test_main,
-        link_uses: hir.NO_IDS,
-        send_overrides: hir.NO_IDS,
-        exports: hir.NO_IDS,
+        link_uses: link_uses,
+        send_overrides: send_overrides,
+        exports: exports,
+        reserved_exports: reserved_exports,
     })
 }
 
