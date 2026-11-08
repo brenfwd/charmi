@@ -313,7 +313,10 @@ class PortBookkeeping(unittest.TestCase):
         self.assertIn("redefined", rows["parser.closer_of"][3])
         self.assertNotIn("parser.main", rows)
         self.assertNotIn("lexer.main", rows)
-        self.assertFalse(any(q.startswith("lsp.") or q.startswith("fmt.") for q in rows))
+        self.assertFalse(any(q.startswith("lsp.") for q in rows))
+        # charmi0/fmt is ported by the tooling lane: its rows are slice `tool` (D-1417).
+        self.assertTrue(all(r[0] == "tool" for q, r in rows.items() if q == "fmt" or q.startswith("fmt.")))
+        self.assertIn("fmt.printer.Fmt.module", rows)
 
     def test_check_fixtures(self):
         rows = {"m.f": ["8b", "3", "-", ""], "m.g": ["8d", "3", "-", ""], "m.h": ["8b", "1", "-", ""],
