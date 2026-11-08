@@ -59,8 +59,9 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 
 ### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
 
-Ranked as in the study's section 1.  Language-level first, then std, then docs.  None is scheduled; each needs a
-design decision before work starts (the study's section 6 lists the open questions).
+Ranked as in the study's section 1.  Language-level first, then std, then docs.  Scheduled 2026-11-08 as Phase 11
+(docs/checklists/phase11-ergonomics.md maps every item below to a slice or a recorded "won't do"); each slice starts
+with a design decision (the study's section 6 lists the open questions).
 
 2026-11-08: docs/ergonomics-charmc.md repeated the study on charmc (200k lines; the "charmc:" notes below) and re-ranked
 across both corpora.  Combined rank: (1) #1 defer, (2) #3 pattern tests, (3) #2 error lifting, (4) #9 `?` on an
