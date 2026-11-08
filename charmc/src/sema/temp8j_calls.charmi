@@ -17,7 +17,11 @@ import resolve
 import sema.body.BodyChecker
 import sema.calls
 import sema.consts
+import diagnostics
 import sema.ct_for
+import sema.methods
+import sema.linear_dyn
+import sema.coerce
 import sema.declare_fns
 import sema.expr
 import sema.core
@@ -735,10 +739,11 @@ pub fn note_pending_call(
     e: NodeId,
     expected: ?TypeId,
 ) void {
-    // `expected is self.hfn.ret and self.own_error_set() is not None`: the
-    // own-set test is coerce.own_error_set's.
-    let _ = expected
-    let _ = e
+    // `expected is self.hfn.ret and self.own_error_set() is not None`
+    let ex = expected ?? return {}
+    if bc.v.hfn == ids.NONE { return {} }
+    let ret = match ck.hir.func(bc.v.hfn) { Some(f) => f.ret, None => return {} }
+    if ex == ret and sema.coerce.own_error_set(ck, bc).is_some() { bc.v().pending_call = e }
 }
 pub fn is_pending_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool {
     bc.v.pending_call == e
@@ -1271,7 +1276,7 @@ pub fn sym_tf_foreign(ck: &mut Checker, bc: &mut BodyChecker) bool {
 }
 
 /// TEMP(8f): `T.is_c_fn(t) or T.is_c_fn_option(t)`.
-pub fn is_c_fn_like(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+pub fn is_c_fn_like(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { types.is_c_fn(&ck.ts, t) or types.is_c_fn_option(&ck.ts, t) }
 
 /// TEMP(8t): `self.check_view_const(e, cur, st)` and the `linear dyn`
 /// constant read; `self.opaque_op` (8s); `self.check_meta_field` (8r);
@@ -1284,8 +1289,72 @@ pub fn field_special(
     cur: ExprId,
     st: TypeId,
 ) Abort!?ExprId {
+    let bty = match ck.hir.expr(base) { Some(x) => x.ty, None => return Ok(None) }
+    if bty == types.TYPE {
+        // a type comptime code computes (D-154)
+        return Ok(Some(reflect_body.reflect_value_member(ck, bc, base, e)?))
+    }
+    match ck.ts.kind(st) {
+        types.Ty.Dyn(_) => {
+            // a constant through a view (phase 4h, D-201)
+            return Ok(Some(reflect_body.check_view_const(ck, bc, e, cur, st)?))
+        },
+        types.Ty.LinearDyn(ld) => {
+            let (f, fsp) = match ck.ast.get(ast.NodeId { i: e }) {
+                Some(x) => match x.kind {
+                    ast.Kind.Field(f) => (f, x.span),
+                    _ => return Ok(None),
+                },
+                None => return Ok(None),
+            }
+            let info = linear_dyn.view_layout(ck, ld.iface)?
+            var nb = List(u8).init(ck.alloc)
+            errdefer nb.deinit()
+            state.oom(nb.extend_from_slice(ck.ast.names.get(f.name)))?
+            let found = linear_dyn.view_member(ck, info, nb.as_slice()).is_some()
+            if not found {
+                var m = List(u8).init(ck.alloc)
+                errdefer m.deinit()
+                state.oom(m.extend_from_slice("a `"))?
+                types.write_type(&ck.ts, st, &mut m)?
+                state.oom(m.extend_from_slice("` has no fields: `"))?
+                state.oom(m.extend_from_slice(nb.as_slice()))?
+                state.oom(m.extend_from_slice("` is no member of `"))?
+                types.write_type(&ck.ts, ld.iface, &mut m)?
+                state.oom(m.extend_from_slice("`"))?
+                let msg = ck.ds().text(m.as_slice())?
+                m.clear()
+                state.oom(m.extend_from_slice("a `"))?
+                types.write_type(&ck.ts, st, &mut m)?
+                state.oom(m.extend_from_slice("` erases its value: call `"))?
+                types.write_type(&ck.ts, ld.iface, &mut m)?
+                state.oom(m.extend_from_slice("`'s methods or read its constants (decisions D-235)"))?
+                let help = ck.ds().text(m.as_slice())?
+                m.deinit()
+                nb.deinit()
+                let lab = ck.ds().text("no such field")?
+                state.error_full(ck, "T014", msg, Some(f.name_span), lab, &NO_LABELS_C, &NO_NOTES_C, Some(help))?
+                return Ok(Some(expr.err_expr(ck, fsp)?))
+            }
+            let bsp = expr.node_span(ck, f.base)
+            let nm = ck.ds().text(nb.as_slice())?
+            nb.deinit()
+            let ref0 = sema.methods.adjust_receiver(ck, bc, base, cur, st, "ref", bsp, nm)?
+            let dt = ck.ts().dyn_type(ld.iface, false)?
+            let view0 = ck.hir().add_expr(dt, bsp, HExprKind.MakeView(hir.HMakeView {
+                    ref_: ref0,
+                    table: None,
+                    view_kind: hir.ViewKind.LinearDynView
+                }))?
+            return Ok(Some(reflect_body.check_view_const(ck, bc, e, view0, dt)?))
+        },
+        _ => {},
+    }
     Ok(None)
 }
+
+const NO_LABELS_C: [0]diagnostics.Label = []
+const NO_NOTES_C: [0]Text = []
 
 /// TEMP(8h): `self.union_write_target is e`.
 pub fn is_union_write_target(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool {
