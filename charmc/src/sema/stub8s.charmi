@@ -26,6 +26,7 @@ import sema.core
 import sema.expr
 import sema.fnbody
 import sema.helpers
+import sema.iface_build
 import sema.linear_dyn
 import sema.literals
 import sema.methods
@@ -183,8 +184,8 @@ pub fn sig_same(a: &MemberSig, b: &MemberSig) bool { same_as(a, b) }
 // TEMP(8s): `R.same_package` (8g).
 pub fn same_package(ck: &Checker, a: ModId, b: ModId) bool { a == b }
 
-// TEMP(8s): `is_err(t)` (8f's error type is not ported yet).
-pub fn is_err(ts: &Types, t: TypeId) bool { false }
+// `is_err(t)`.
+pub fn is_err(ts: &Types, t: TypeId) bool { core.is_err(t) }
 
 // TEMP(8s): `Checker.unbuilt_interface` (8i: T018 for an interface still
 // being built).
@@ -652,16 +653,42 @@ pub fn check_fn_body(ck: &mut Checker, sym: SymId) Abort!void {
 // unavailable for a linear `T`, is a partial definition check.
 pub fn hfn_of(ck: &Checker, sym: SymId) ?FnId { templates.hfn_of(ck, sym) }
 
-pub fn hfn_has_body(ck: &Checker, f: FnId) bool { false }
+pub fn hfn_has_body(ck: &Checker, f: FnId) bool {
+    match ck.hir.func(f) { Some(x) => x.body.is_some(), None => false }
+}
 
-pub fn hfn_unavailable_linear(ck: &Checker, f: FnId) bool { false }
+pub fn hfn_unavailable_linear(ck: &Checker, f: FnId) bool {
+    match ck.hir.func(f) { Some(x) => x.unavailable_linear, None => false }
+}
 
-pub fn hfn_defn_partial(ck: &Checker, f: FnId) bool { false }
+pub fn hfn_defn_partial(ck: &Checker, f: FnId) bool {
+    match ck.hir.func(f) { Some(x) => x.defn_partial, None => false }
+}
 
-pub fn hfn_is_precheck(ck: &Checker, f: FnId) bool { false }
+pub fn hfn_is_precheck(ck: &Checker, f: FnId) bool {
+    match ck.hir.func(f) { Some(x) => x.precheck, None => false }
+}
 
-// TEMP(8s): `hfn.precheck = True; hfn.precheck_params = linear`.
-pub fn hfn_mark_precheck(ck: &mut Checker, f: FnId, lin: []Text) Abort!void { Ok({}) }
+// `hfn.precheck = True; hfn.precheck_params = linear` (`lin`: types-pool
+// names).
+pub fn hfn_mark_precheck(ck: &mut Checker, f: FnId, lin: []Text) Abort!void {
+    var names = List(Text).init(ck.alloc)
+    errdefer names.deinit()
+    for t in lin {
+        let d = state.ttext_to_ds(ck, t)?
+        state.oom(names.push(d))?
+    }
+    let run = ck.hir().text_run(names.as_slice())?
+    names.deinit()
+    match ck.hir().func_mut(f) {
+        Some(x) => {
+            x.precheck = true
+            x.precheck_params = run
+        },
+        None => {},
+    }
+    Ok({})
+}
 
 // TEMP(8s): `sym.comptime_params` kinds: "type" with a constraint or not.
 pub const CParam = struct {
@@ -670,12 +697,35 @@ pub const CParam = struct {
     pub constraint: ?TypeId,
 }
 
-pub fn comptime_params(ck: &mut Checker, sym: SymId, out: &mut List(CParam)) Abort!void { Ok({}) }
+pub fn comptime_params(ck: &mut Checker, sym: SymId, out: &mut List(CParam)) Abort!void {
+    for r in ck.cparams.as_slice() {
+        if r.sym != sym { continue }
+        let c: ?TypeId = if r.constraint == ids.NONE { None } else { Some(r.constraint) }
+        state.oom(out.push(CParam { name: r.name, is_type: r.is_type, constraint: c }))?
+    }
+    Ok({})
+}
 
-pub fn set_comptime_params(ck: &mut Checker, sym: SymId, ps: []CParam) Abort!void { Ok({}) }
+pub fn set_comptime_params(ck: &mut Checker, sym: SymId, ps: []CParam) Abort!void {
+    var keep = List(state.CParamRec).init(ck.alloc)
+    errdefer keep.deinit()
+    for r in ck.cparams.as_slice() {
+        if r.sym != sym { state.oom(keep.push(r))? }
+    }
+    for p in ps {
+        state.oom(keep.push(state.CParamRec { sym: sym, name: p.name, is_type: p.is_type, constraint: p.constraint ?? ids.NONE }))?
+    }
+    ck.cparams().clear()
+    for r in keep.as_slice() { state.oom(ck.cparams().push(r))? }
+    keep.deinit()
+    Ok({})
+}
 
-// TEMP(8s): `self.scope_holds_param(sym.env)` (8q).
-pub fn scope_holds_param(ck: &Checker, sym: SymId) bool { false }
+// `self.scope_holds_param(sym.env)`.
+pub fn scope_holds_param(ck: &mut Checker, sym: SymId) bool {
+    let env = state.fn_sema(ck, sym).env
+    match templates.scope_holds_param(ck, env) { Ok(b) => b, Err(_) => false }
+}
 
 // TEMP(8s): 8i's `declared_constraint(p.ty, owner, env, earlier, key)`.
 pub fn declared_constraint(
@@ -685,14 +735,94 @@ pub fn declared_constraint(
     earlier: []Text,
     pi: u32,
 ) Abort!?TypeId {
-    Ok(None)
+    // TEMP: `param_types_evaluating` (T018 for a type needing this very
+    // parameter's type) is not tracked.
+    let _ = pi
+    let u = iface_build.unparen(ck, ty)
+    if mentions_name(ck, u, earlier) { return Ok(None) }
+    let owner = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => opt_ty(f.owner),
+            _ => None,
+        },
+        None => None,
+    }
+    let env = state.fn_sema(ck, sym).env
+    let sc: ?u32 = if env == ids.NONE { None } else { Some(env) }
+    type_eval.declared_constraint(ck, ty, owner, sc)
 }
 
-// TEMP(8s): `mentions_name(u, earlier)` (8h's helper).
-pub fn mentions_name(ck: &Checker, u: ast.NodeId, earlier: []Text) bool { false }
+fn opt_ty(t: TypeId) ?TypeId { if t == ids.NONE { None } else { Some(t) } }
 
-// TEMP(8s): `returns_type(d)` (8h's helper).
-pub fn returns_type(ck: &Checker, d: ast.NodeId) bool { false }
+// port: sema.mentions_name
+/// `u` (a type expression) names one of `earlier` (types-pool names); an
+/// explicit work stack over the same children.
+pub fn mentions_name(ck: &Checker, u: ast.NodeId, earlier: []Text) bool {
+    var stack = List(ast.NodeId).init(ck.alloc)
+    let r = mentions_walk(ck, u, earlier, &mut stack)
+    stack.deinit()
+    match r { Ok(b) => b, Err(_) => false }
+}
+
+fn mentions_walk(ck: &Checker, u: ast.NodeId, earlier: []Text, stack: &mut List(ast.NodeId)) mem.AllocError!bool {
+    stack.push(u)?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        let n = match ck.ast.get(cur) { Some(x) => *x, None => continue }
+        match n.kind {
+            ast.Kind.Name(x) => {
+                let nm = ck.ast.name(x.ident)
+                for t in earlier {
+                    if mem.eql(u8, ck.ts.text(t), nm) { return Ok(true) }
+                }
+            },
+            ast.Kind.DotName(_) => {},
+            ast.Kind.SliceType(x) => stack.push(x.elem)?,
+            ast.Kind.ArrayType(x) => {
+                stack.push(x.length)?
+                stack.push(x.elem)?
+            },
+            ast.Kind.OptionalType(x) => stack.push(x.inner)?,
+            ast.Kind.ErrorUnionType(x) => {
+                match x.error { Some(e) => stack.push(e)?, None => {} }
+                stack.push(x.ok)?
+            },
+            ast.Kind.PtrType(x) => stack.push(x.pointee)?,
+            ast.Kind.FnTypeExpr(x) => {
+                for pe in ck.ast.list(x.params) { stack.push(pe)? }
+                match x.ret { Some(r) => stack.push(r)?, None => {} }
+            },
+            ast.Kind.Call(x) => {
+                stack.push(x.callee)?
+                for a in ck.ast.list(x.args) { stack.push(a)? }
+            },
+            ast.Kind.Field(x) => stack.push(x.base)?,
+            ast.Kind.Paren(x) => stack.push(x.inner)?,
+            ast.Kind.Index(x) => {
+                stack.push(x.base)?
+                stack.push(x.index)?
+            },
+            ast.Kind.Unary(x) => stack.push(x.operand)?,
+            ast.Kind.Binary(x) => {
+                stack.push(x.lhs)?
+                stack.push(x.rhs)?
+            },
+            ast.Kind.Cast(x) => stack.push(x.expr)?,
+            ast.Kind.DynType(x) => stack.push(x.iface)?,
+            ast.Kind.DynConvert(x) => {
+                stack.push(x.iface)?
+                stack.push(x.arg)?
+            },
+            ast.Kind.ArrayLit(x) => { for el in ck.ast.list(x.elems) { stack.push(el)? } },
+            ast.Kind.Tuple(x) => { for el in ck.ast.list(x.elems) { stack.push(el)? } },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+// `returns_type(d)`.
+pub fn returns_type(ck: &Checker, d: ast.NodeId) bool { helpers.returns_type(&ck.ast, d) }
 
 // 8i's `eval_type(ty, owner, env)`.
 pub fn eval_type(ck: &mut Checker, ty: ast.NodeId, owner: TypeId, sym: SymId) Abort!TypeId {
@@ -816,14 +946,35 @@ pub fn precheck_instance_type(ck: &mut Checker, sym: SymId, binds: []Bind) Abort
 
 // TEMP(8s): `sym.sig_state == SIG_UNDECLARED and sym.body_state ==
 // BODY_UNCHECKED` (8g's FnSym).
-pub fn fn_unstarted(ck: &Checker, sym: SymId) bool { false }
+pub fn fn_unstarted(ck: &Checker, sym: SymId) bool {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => f.sig_state == resolve.SIG_UNDECLARED and f.body_state == resolve.BODY_UNCHECKED,
+            _ => false,
+        },
+        None => false,
+    }
+}
 
-// TEMP(8s): 8d's diagnostic items: is item `k` an error, and its code.
-pub fn item_is_error(ck: &Checker, k: u32) bool { false }
+// 8d's diagnostic items: is live item `k` an error, and its code.
+pub fn item_is_error(ck: &Checker, k: u32) bool {
+    let d = ck.ds.get(ck.ds.item(k)) ?? return false
+    match d.severity {
+        diagnostics.Severity.Error => true,
+        _ => false,
+    }
+}
 
-pub fn item_code_is(ck: &Checker, k: u32, code: []u8) bool { false }
+pub fn item_code_is(ck: &Checker, k: u32, code: []u8) bool {
+    let d = ck.ds.get(ck.ds.item(k)) ?? return false
+    mem.eql(u8, &d.code, code)
+}
 
-pub fn remove_item(ck: &mut Checker, k: u32) void {}
+pub fn remove_item(ck: &mut Checker, k: u32) void {
+    let id = ck.ds.item(k)
+    diagnostics.forget_seen(ck.ds(), id)
+    ck.ds().remove_at(k)
+}
 
 // TEMP(8s): `MC.ast_kids(cur)` (macros.py's child walk over `ast.Node`s;
 // 8w's).  Appends the children of `n`.
