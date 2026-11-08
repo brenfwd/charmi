@@ -124,6 +124,10 @@ if [ -z "$cc_path" ]; then
     if command -v clang > /dev/null 2>&1; then cc_path=clang; else cc_path=cc; fi
 fi
 echo "CC: $cc_path ($($cc_path --version 2>/dev/null | head -1))" >> "$report"
+# The static LLVM both stages link (the same words for stage 2 and stage 3, D-1365).
+if [ -z "${CHARMI_BOOTSTRAP_LINK+x}" ]; then
+    echo "LLVM: $(uv run python tools/llvm_config.py --version 2>/dev/null)" >> "$report"
+fi
 case $level in O0) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-1800} ;; *) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-3600} ;; esac
 
 # -g: the checkout's path is mapped away, so that a moved checkout gives the
@@ -151,6 +155,10 @@ stage() {
 stage 2 "$stage1" || exit 1
 stage 3 "$out/stage2/charmc" || exit 1
 
+# No .note.gnu.build-id (charmc/charmi.toml link_args, D-1363).
+if command -v readelf > /dev/null 2>&1 && readelf -n "$out/stage3/charmc" 2>/dev/null | grep -q "GNU_BUILD_ID"; then
+    echo "bootstrap: WARN: stage 3 carries a .note.gnu.build-id" | tee -a "$report"
+fi
 if cmp "$out/stage2/charmc" "$out/stage3/charmc" > "$out/cmp.txt" 2>&1; then
     echo "bootstrap: PASS (stage 2 == stage 3, -$level${debug:+ -g})" | tee -a "$report"
     exit 0

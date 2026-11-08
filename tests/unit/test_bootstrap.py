@@ -175,3 +175,27 @@ class DebugPrefixMapTests(unittest.TestCase):
         p, _ = self.ir("--debug-prefix-map=nothing")
         self.assertEqual(p.returncode, 2)
         self.assertIn("--debug-prefix-map", p.stderr + p.stdout)
+
+
+class CiOptionLoopTests(unittest.TestCase):
+    """ci.sh takes --quick, --charmc-only, --charmc-full and --bootstrap from
+    any position and passes every other argument through in order (8z item 9).
+    The loop is cut out of ci.sh and run on its own."""
+
+    def loop(self, *args: str) -> str:
+        with open(os.path.join(ROOT, "ci.sh")) as f:
+            text = f.read()
+        start = text.index('quick=""; charmc_only=""')
+        end = text.index("\ndone\n", start) + len("\ndone\n")
+        script = text[start:end] + 'echo "q=$quick o=$charmc_only f=$charmc_full b=$bootstrap rest=$*"\n'
+        p = subprocess.run(["sh", "-c", script, "ci.sh", *args], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_any_position(self) -> None:
+        self.assertEqual(self.loop("--quick", "-k", "run/"), "q=1 o= f= b= rest=-k run/")
+        self.assertEqual(self.loop("-k", "run/", "--quick"), "q=1 o= f= b= rest=-k run/")
+        self.assertEqual(self.loop("--bootstrap", "--charmc-full"), "q= o= f=1 b=1 rest=")
+        self.assertEqual(self.loop("--charmc-full", "--bootstrap", "--keep"), "q= o= f=1 b=1 rest=--keep")
+        self.assertEqual(self.loop("-x", "--charmc-only", "a b"), "q= o=1 f= b= rest=-x a b")
+        self.assertEqual(self.loop(), "q= o= f= b= rest=")

@@ -112,6 +112,24 @@
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
 
+# The tier options (--quick, --charmc-only, --charmc-full, --bootstrap) are
+# taken from any position; every other argument passes through, in order, to
+# tests/run_tests.py (or, under --bootstrap, to scripts/bootstrap.sh).
+quick=""; charmc_only=""; charmc_full=""; bootstrap=""
+n=$#
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
+    case $a in
+        --quick) quick=1 ;;
+        --charmc-only) charmc_only=1 ;;
+        --charmc-full) charmc_full=1 ;;
+        --bootstrap) bootstrap=1 ;;
+        *) set -- "$@" "$a" ;;
+    esac
+done
+
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
 # and 3 built by charmc, which must be byte-identical), then the corpus
@@ -119,8 +137,10 @@ cd "$(dirname "$0")" || exit 2
 # failures must be exactly tests/charmc/bootstrap_known_failures.txt.  A tier of
 # its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
 # and has a timeout; the corpus run uses the job server like the full tier.
-if [ "${1:-}" = "--bootstrap" ]; then
-    shift
+# `--bootstrap --charmc-full` (the nightly's second half, D-1365) adds the -O2
+# pair and the -O0 -g pair (build/bootstrap-O2, build/bootstrap-g).  It is not
+# folded into `--charmc-full` itself: the two together exceed the 8G cap (D-1362).
+if [ -n "$bootstrap" ]; then
     t0=$(date +%s)
     sh scripts/bootstrap.sh --level O0 "$@"
     brc=$?
@@ -131,6 +151,11 @@ if [ "${1:-}" = "--bootstrap" ]; then
     fi
     echo
     cat build/bootstrap/report.txt 2>/dev/null
+    if [ -n "$charmc_full" ] && [ "$brc" -eq 0 ]; then
+        sh scripts/bootstrap.sh --level O2 --out build/bootstrap-O2 "$@" || brc=$?
+        sh scripts/bootstrap.sh --level O0 -g --out build/bootstrap-g "$@" || brc=$?
+        cat build/bootstrap-O2/report.txt build/bootstrap-g/report.txt 2>/dev/null
+    fi
     if [ "$brc" -eq 0 ] && [ "$crc" -eq 0 ]; then
         echo "bootstrap: PASS ($(($(date +%s) - t0)) s)"
         exit 0
@@ -145,10 +170,7 @@ fi
 # charmc unit tests and fmt --check, and refuses (exit 2) when the branch or
 # the working tree changes anything else: those changes need the full tier.
 # master still gets a full run after each charmc push (the coordinator's).
-charmc_only=""
-if [ "${1:-}" = "--charmc-only" ]; then
-    charmc_only=1
-    shift
+if [ -n "$charmc_only" ]; then
     base=$(git merge-base HEAD origin/master 2>/dev/null) || { echo "ci.sh --charmc-only: no origin/master to diff against" >&2; exit 2; }
     outside=$( { git diff --name-only "$base"; git diff --name-only HEAD; git ls-files --others --exclude-standard; } \
         | sort -u | grep -v -E '^(charmc/|tests/charmc/|docs/|tests/unit/test_charmc_harness\.py$|tests/unit/test_dumps\.py$)' )
@@ -160,22 +182,14 @@ if [ "${1:-}" = "--charmc-only" ]; then
     echo "ci.sh: CHARMC-ONLY TIER: charmc-build, charmc (vs charmi0), charmc unit tests, fmt --check"
 fi
 
-quick=""
-if [ "${1:-}" = "--quick" ]; then
-    quick=1
-    shift
-fi
 # `--charmc-full` (phase 8, nightly/optional; 8b owns the layout): the full
 # tier plus the long Phase 8 checks.  So far (8a, D-479): the `llvm` stage's
 # -O2 and fallback-21 tests, and a missing LLVM 22.1 fails instead of skipping;
 # (8b, D-487) the `charmc` stage's hash-seed check over every case.
-charmc_full=""
-if [ "${1:-}" = "--charmc-full" ]; then
-    charmc_full=1
+if [ -n "$charmc_full" ]; then
     CHARMI_REQUIRE_LLVM=1
     CHARMC_FULL=1
     export CHARMI_REQUIRE_LLVM CHARMC_FULL
-    shift
 fi
 # Phase 8b (D-487; tools/ci_charmc.sh): the `charmc-build` and `charmc`
 # stages run in the full tier unless CHARMI_CI_CHARMC=0, in the quick tier
