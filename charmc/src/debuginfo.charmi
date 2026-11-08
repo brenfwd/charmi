@@ -180,6 +180,9 @@ pub const DebugInfo = linear struct {
     pub empty_expr: Val,
     pub cu_file: Val,
     pub cu: Val,
+    /// `--debug-prefix-map OLD=NEW` pairs as `OLD=NEW` words, NUL-ended
+    /// (D-1364): applied to each DIFile directory, longest prefix first.
+    prefix_maps: List(u8),
 }
 
 // port-partial: debuginfo.Subprogram (8w in progress)
@@ -210,7 +213,9 @@ pub fn deinit(di: DebugInfo) void {
         empty_expr: _,
         cu_file: _,
         cu: _,
+        prefix_maps,
     } = di
+    prefix_maps.deinit()
     nodes.deinit()
     tuples.deinit()
     files.deinit()
@@ -233,7 +238,52 @@ pub fn new_debug_info(alloc: Allocator, optimized: bool) DebugInfo {
         empty_expr: NONE,
         cu_file: NONE,
         cu: NONE,
+        prefix_maps: List(u8).init(alloc),
     }
+}
+
+/// Sets the `--debug-prefix-map` words (`OLD=NEW`, each NUL-ended; D-1364).
+pub fn set_prefix_maps(di: &mut DebugInfo, words: []u8) Abort!void {
+    di.prefix_maps.clear()
+    oom(di.prefix_maps.extend_from_slice(words))
+}
+
+// The directory `dir` with the longest `--debug-prefix-map` prefix that
+// matches it (at a `/` or its end) replaced, into `out` (D-1364).
+fn map_prefix(maps: []u8, dir: []u8, out: &mut List(u8)) Abort!void {
+    var best_old: []u8 = ""
+    var best_new: []u8 = ""
+    var found = false
+    var from: usize = 0
+    var i: usize = 0
+    while i < maps.len {
+        if *(maps.get(i) ?? break) == 0 {
+            let w = maps.slice(from, i) ?? ""
+            match mem.index_of(u8, w, 61) {
+                Some(eq) => {
+                    let old = w.slice(0, eq) ?? ""
+                    let new = w.slice(eq +% 1, w.len) ?? ""
+                    let at_boundary = dir.len == old.len or
+                        (dir.len > old.len and *(dir.get(old.len) ?? &0) == 47) or
+                        mem.ends_with(u8, old, "/")
+                    if old.len > 0 and
+                        mem.starts_with(u8, dir, old) and
+                        at_boundary and
+                        (not found or old.len > best_old.len) {
+                        best_old = old
+                        best_new = new
+                        found = true
+                    }
+                },
+                None => {},
+            }
+            from = i +% 1
+        }
+        i = i +% 1
+    }
+    if not found { return oom(out.extend_from_slice(dir)) }
+    oom(out.extend_from_slice(best_new))?
+    oom(out.extend_from_slice(dir.slice(best_old.len, dir.len) ?? ""))
 }
 
 // port-partial: debuginfo.DebugInfo.__init__ (8w in progress)
@@ -592,7 +642,11 @@ pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &SrcMap, src: u3
     var b = nb(m.alloc)
     errdefer nb_free(b)
     op_str(&mut b, "filename", base)?
-    op_str(&mut b, "directory", directory.as_slice())?
+    var mapped = List(u8).init(m.alloc)
+    errdefer mapped.deinit()
+    map_prefix(di.prefix_maps.as_slice(), directory.as_slice(), &mut mapped)?
+    op_str(&mut b, "directory", mapped.as_slice())?
+    mapped.deinit()
     full.deinit()
     directory.deinit()
     let n = node(di, m, "DIFile", b, false)?

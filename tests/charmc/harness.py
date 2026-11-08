@@ -72,10 +72,10 @@ STD_DIR = os.path.join(ROOT, "std")
 # LLVM's mappings (decisions D-485); the procs budget counts this.
 CHARMC_AS_LIMIT = 1536 * 1024 * 1024
 # The pipeline thread's stack reservation (charmc/src/main.charmi
-# PIPELINE_STACK, 4 GiB since the comptime evaluator is reachable, D-1260):
+# PIPELINE_STACK, 8 GiB: the comptime evaluator (D-1260) and -g frames (D-1364)):
 # address space only, touched as deep as a compile goes, so it is added to
 # the RLIMIT_AS cap but not to the procs budget.
-PIPELINE_STACK_RESERVE = 4 * 1024 * 1024 * 1024
+PIPELINE_STACK_RESERVE = 8 * 1024 * 1024 * 1024
 # What every charmc compile at once may take: ci.sh's scope is 8G and the
 # rest of the run needs some of it.
 CHARMC_TOTAL = 6 * 1024 * 1024 * 1024
