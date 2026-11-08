@@ -62,29 +62,46 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 Ranked as in the study's section 1.  Language-level first, then std, then docs.  None is scheduled; each needs a
 design decision before work starts (the study's section 6 lists the open questions).
 
+2026-11-08: docs/ergonomics-charmc.md repeated the study on charmc (200k lines; the "charmc:" notes below) and re-ranked
+across both corpora.  Combined rank: (1) #1 defer, (2) #3 pattern tests, (3) #2 error lifting, (4) #9 `?` on an
+Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fields, (7) #12 typed ids, (8) #10 `is`,
+(9) #6a `@noescape`, (10) #8a `Ok()`; then std #9 map keys, #14 `&[]`, #8e, std #10 sort, #6, std #11, #15, #7, #5.
+
 - ergonomics #1 (§3.1, highest), **`defer <call>` for linear values**: `defer x.deinit()` runs on every exit with
   `errdefer`'s named-value / disarm rule (skipped when the value was consumed, L012 when only some paths consume it);
   no implicit drop.  Evidence: 299 bare release statements, 143 `errdefer`s mostly paired with a tail `x.deinit()`,
   duplicated cleanup cascades (server.charmi:244-279, tick.charmi:1192-1199).  Checker; reuses the errdefer machinery.
+  charmc: 3,539 bare releases, 1,667 errdefers, 265 functions releasing one value on 2+ exits (most often `continue` in
+  a worklist loop, so the defer is per block as in Zig); CONVENTIONS.md's outer/inner function split exists only to
+  dodge it.  Combined rank 1.
 - ergonomics #2 (§3.2, very high), **automatic error lifting on `?`** into the variant of the target error set that
   wraps the source error (`Io(IoError)`; opt-in per variant), plus `AllocError` -> `OutOfMemory`.  Errors that hand a
   linear value back stay explicit.  Evidence: 19 `Err(e) => return Err(X.Wrap(e))` arms, 33 `map_err`, 14 adapter fns
-  (`oom`, `oom_box`, `oom_chunk`, `proto`, `ior`, `nbt_error`, ...) used 64+ times.  Checker (typing of `?`).
+  (`oom`, `oom_box`, `oom_chunk`, `proto`, `ior`, `nbt_error`, ...) used 64+ times.  Checker (typing of `?`).  charmc:
+  2,713 `oom(..)` calls through 43 module-private adapters, because `Abort` has no `OutOfMemory`; the opt-in should name
+  the source (`Internal @from(AllocError, None)`, shared with #9).  Combined rank 3.
 - ergonomics #3 (§3.3, very high), **pattern tests**: `let PAT = e else { <diverges> }`, `if PAT = e { }` and
   `while PAT = e { }`, desugared to `match`; the `else` must bind the non-matching value unless every other variant
   is a free value (linearity).  Evidence: 62 `None => {}`, 55 `Ok(_) => {}`, 15 `Err(_) => {}`, 8 `_ => return Err`
-  arms; Option matches nested 3-4 deep (tick.charmi:726-736).  Parser + desugar.
+  arms; Option matches nested 3-4 deep (tick.charmi:726-736).  Parser + desugar.  charmc: 1,518 `None => {}`, 641 `_ =>
+  {}`, 320 `Ok(_) => {}`, 897 `_ => return` arms (let-else shapes), 778 nested `=> match`; suggested spelling `e is PAT`
+  (with #10).  Combined rank 2.
 - ergonomics #4 (§3.4, high), **`==` on payload-free enums and on slices** (`[]u8` with `mem.eql` semantics, or at
   least a lint pointing at `mem.eql`).  Evidence: `(a as usize) == (b as usize)`, `WIRE: u32` magic tags instead of an
   enum (types.charmi:43-54), 3 hand-written `mem_eq`/`eq`.  Also a lint for numeric ASCII where `b'x'` would do.
+  charmc: 1,036 `mem.eql(u8, ..)` (720 against a literal), 251 integer tag constants standing in for enums, `kind_is(a,
+  b) { (a as u8) == (b as u8) }` helpers; `==` on `?T` is the porting-friction item below.  Combined rank 5 (with #11).
 - ergonomics #5 (§3.5, high), **comptime toolkit in `std.meta`**: comptime string concat / format / eq, matching on
   type kind (`T.is(.Struct)`), a reflective struct constructor (so `gen_decode` need not be a macro), and user field
   annotations.  codec.charmi and std/json/derive.charmi each re-implement `is`, `same`, `eq`, `cat`, `drop`; the
-  write-up's two `unsafe` comptime string joins go away.  New comptime builtins + std; medium cost.
+  write-up's two `unsafe` comptime string joins go away.  New comptime builtins + std; medium cost.  charmc: no new
+  evidence (not derive-heavy); rank unchanged, last of the language items.
 - ergonomics #6 (§3.6, high), **flow facts that survive conversions and container lengths**: `if i < xs.len()` proves
   `xs[i]` on a `List`, `x >= 0` proves `x as usize`, `enumerate` / `indices` yield proven indices.  Evidence: 47
   never-taken fallbacks, 18 `?? &0`, 265 wrapping operators, dead guards (`if n < 36 { out[n] = .. }`),
-  `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.
+  `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.  charmc: 402 `?? &0`; probe: `if i <
+  xs.len() { xs.as_slice()[i] }` is still P005 and its note prints raw bounds (`[0, 18446744073709551614]`), while `i +=
+  1` under `while i < xs.len()` is already accepted (so charmc's 1,967 `+% 1` are port style).  Combined rank after #15.
 - ergonomics #6a (docs/minecraft-writeup.md proposal 1, D-420; high), **`@noescape` parameters** (spec 4.4): *"A
   reference or slice parameter may be declared `@noescape` (a function's body is checked to store no loan of it in
   another argument, a result or a global); a call then passes no loan from that argument anywhere."*  std marks the
@@ -95,13 +112,17 @@ design decision before work starts (the study's section 6 lists the open questio
   Owner` that copies from `doc` is B004, which forces owner / worker splits and long loose parameter lists
   (server.charmi's 6-parameter handlers, §3.9).  Sound because the body is checked; inferring it for read-only
   parameters is a later, interprocedural step.  Checker (callee body rule + call-site loan rule) + std annotations;
-  medium cost.
+  medium cost.  charmc: CONVENTIONS.md bans slices and references in any struct a `&mut` method receives, so all text is
+  `Text` pool ids (1,873 uses) and argv is `Arg { i, from, to }`; probe: a `Lexer { src: []u8 }` with `bump(self: &mut
+  Self, name: []u8)` keeps the argument's owner borrowed (B002 / L008).  Combined rank 9 (up).
 - ergonomics #7 (§3.7, medium), **disjoint-field method receivers / partial `self` borrows**
   (`self: &mut Self.{out, stats}`), so a method can hold `&mut self.players[i]` while calling one that touches only
   `self.out`.  Evidence: tick.charmi re-looks players up 26 times, 5 copy-a-tuple-to-end-the-borrow blocks,
   `to_viewers` allocates a temporary list per broadcast.  Borrow checker + signature syntax; high cost (splitting
-  the struct is the interim workaround).
-- ergonomics #8a (§3.9), **`Ok()` for `E!void`** (67 `Ok({})` sites).  Parser only.
+  the struct is the interim workaround).  charmc: 1,096 `= *(arena.get(id) ?? ..)` copy-outs and 126 extract-to-tuple
+  matches; #13 removes the worst source (whole-`self` accessors).  Stays medium.
+- ergonomics #8a (§3.9), **`Ok()` for `E!void`** (67 `Ok({})` sites).  Parser only.  charmc: 2,015 `Ok({})`.  Combined
+  rank 10 (up).
 - ergonomics #8b (§3.8), **calling a linear closure value directly** (`f()` consumes `f`; today `var g = f; g()`,
   server.charmi:303-314).  Checker fix.
 - ergonomics #8c (§3.9), **`for (i, x) in xs.enumerate()`** (19 manual index loops) and the formatter normalising
@@ -113,9 +134,45 @@ design decision before work starts (the study's section 6 lists the open questio
   `xs.new_like()`, taking the allocator from a value that stores one.  The allocator source stays visible; no
   default or implicit allocator (rejected: failure injection, `@export` C threads, `FixedBuffer`/`Arena`
   semantics, capability discipline).  Only 32 of the example's 484 functions take an allocator, so low priority.
+  charmc: 759 scratch containers made on `heap.page()` (whole OS pages each, outside the leak checker), 395 of them in
+  functions that already receive a context or allocator: where the allocator is more than a word away, code reaches for
+  a global one.  Raised to medium.
+- ergonomics #9 (ergonomics-charmc §3.3, high), **`?` on an Option in an `E!T` function**: `None` lifts into the one
+  variant of `E` marked `@from(None)` (opt-in, shares #2's attribute; without the marker it stays T001, D-071).
+  `xs.get(i)?`, `u32.try_from(n)?`, `c.func(fid)?`.  Evidence: charmc's 1,629 `?? return Err(Abort.Internal)` (+104
+  `LOWER_ERROR`, 40 `PErr.Internal`) on lookups and conversions that cannot fail.  Today's best (docs/idioms.md): one
+  `Abort!&T` accessor per arena.  Rust `.ok_or(E)?`, Zig `orelse return error.X`.  Checker; low cost.
+- ergonomics #10 (§3.2, medium-high), **`e is PAT` boolean test** (Rust `matches!`, C# `is`): `tok.kind is .Kw`,
+  `ck.ts.kind(t) is .Int(_)`; on a linear scrutinee it borrows.  The same construct can bind in `if`/`while`
+  conditions and so spell #3.  Evidence: charmc's 334 `match e { P => true, _ => false }` and the `is_x` helper fns
+  around them.  Parser + desugar; low cost.
+- ergonomics #11 (§3.4, high with #4), **string-literal patterns** for `[]u8` scrutinees (`match op { "fadd" | "fsub"
+  => .., _ => .. }`), today T015 "not supported yet".  Evidence: charmc's 720 `mem.eql(u8, x, "lit")`, 45 if-chains
+  of 4+ literal compares (299 lines; parser.charmi:104 has 23, deps.charmi:1803 the TOML keys).  Lowered to a length
+  switch + memcmp.  Low-medium cost.
+- ergonomics #12 (§3.6, medium-high; on top of "Distinct numeric types" below), **typed ids and arenas**: `const
+  NodeId = distinct u32` ids, a std `Arena(T, Id)` whose `push` returns the id (minting checked inside std) and whose
+  `get(id)` needs no `as usize`, and a niche (`distinct(.niche = MAX) u32`) so `?NodeId` is 4 bytes with `==`.
+  Evidence: charmc's 590 `.get(id as usize)` + 143 `.get_mut(id as usize)`, 278 `u32.try_from(xs.len())`, 1,439
+  `NONE` sentinels (567 `== NONE`), and D-660 (all ids are interchangeable `u32` aliases).  Raise the `distinct`
+  slice's priority with ids as its first use.
+- ergonomics #13 (§3.5, high), **write access to `pub` fields of a linear struct from other modules**, granted per
+  field (`pub mut ds: Diagnostics`; D-086's read-only default stays).  This is the fourth porting-friction item below.
+  Evidence: charmc's 125 `fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }` accessors and ~2,300 calls
+  (`ck.ds()` 1,170); an accessor borrows all of `self`, so `ck.ds().add(ck.ts.name())` is B001 where
+  `ck.ds.add(ck.ts.name())` compiles.  Visibility rule; low cost.
+- ergonomics #14 (§3.9), **`&[]` typed from the expected type** (parameter, field, annotated `let`); today T018.
+  This is the first porting-friction item below.  Evidence: charmc's 159 `const NO_X: [0]T = []`, 44 copies of
+  `fn no_labels() []Label { NO_LABELS[0..0] }`.  Low cost.
+- ergonomics #15 (§3.11, small batch): (a) a variant constructor as a function value, `r.map_err(CE.Proto)?` (T002
+  today); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (S001 today; charmc has 251 integer tag constants);
+  (c) branches of string literals of different lengths unify to `[]u8` without an expected type (`fmt(.., if n == 1
+  { "" } else { "s" })` is T001 `&[0]u8` vs `&[1]u8`); (d) one constructor name across std containers
+  (`List.init(alloc)` vs `String.new(alloc)`).
 - ergonomics std #1 (§4), **linear-aware Option/Result helpers**: `as_ref` / `as_mut`, `opt.consume(|x| ..)` /
   `mem.dispose_opt`, lazy `opt.ok_or(e)`, `r.or_dispose()` / `r.or_else_back(f)` for hand-backs (43
-  `Err((_, back)) => back.deinit()` arms), a generic `mem.dispose(T, x)` covering `?T`.
+  `Err((_, back)) => back.deinit()` arms), a generic `mem.dispose(T, x)` covering `?T`.  charmc: 0 `map_err`; lazy
+  `ok_or` is the no-marker spelling of #9.
 - ergonomics std #2 (§4), **scoped locking**: `mutex.with(|g| ..)` / `fiber.with_lock(m, |x| ..)` returning the
   closure's value (17 manual `unlock`s; no holding across a park).
 - ergonomics std #3 (§4), **`std.meta` comptime helpers** shared by std.json and user derives (moves codec/json's
@@ -130,6 +187,18 @@ design decision before work starts (the study's section 6 lists the open questio
   three consts; ids generated from the same table).
 - ergonomics std #8 (§4), **`List.find` / `position(|x| ..)`** and `iter().enumerate()` (`Game.find`,
   tick.charmi:352).
+- ergonomics std #9 (ergonomics-charmc §3.10), **composite map keys**: tuples, plain-data structs and payload-free
+  enums whose parts are keys hash and compare structurally (extend `key_kind`); and C011 for such a type must not say
+  "declare `fn hash`" (impossible for a tuple) or point into std.  Evidence: charmc packs `(a << 32) | b` keys by hand
+  87 times (77 `Map(u64, ..)`, borrow.charmi:905 `TypeMemos`).
+- ergonomics std #10 (§3.10), **`sort_by` / `sort_by_key` with a capturing closure** (inferred `comptime F: type`, as
+  `thread.spawn` takes one).  Evidence: charmc's support/sort.charmi `sort_ctx`, three copies of `sort_texts` and a
+  `less_bytes` duplicating `mem.compare`.
+- ergonomics std #11 (§3.10), **`meta.tag_name(E, &e)`** (five lines over `E.variants` + `@tag_of`, works today).
+  Evidence: charmc's 260 `.Variant => "Variant",` arms.
+- ergonomics std #12 (§3.10), **`fmt` into `List(u8)`** (`append_to_bytes`, or `List(u8)` as an `io.Writer`) and
+  runtime widths (`{:>w$}`).  Evidence: charmc builds all text in `List(u8)`; about 30 hand-written decimal
+  formatters (`std.str.fmt_u64` exists) and llvmir's hand padding.
 - ergonomics docs (§4 item 9), **discoverability**: a "Charmi for Rust developers" table in docs/llm.md mapping
   `if let`, `?` with `From`, `Drop`, `==` to today's idioms (`match`, `map_err`, `errdefer`, `mem.eql`, `b'x'`);
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
@@ -137,10 +206,13 @@ design decision before work starts (the study's section 6 lists the open questio
 
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
-- An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today).
+- An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14
+  above.
 - `Ok(..)` as a match arm's value needs a type annotation.
-- `==` does not work on `?T`.
-- A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group visibility.
+- `==` does not work on `?T`. Part of ergonomics #4 (charmc keeps `NONE` sentinels partly because of it, #12).
+- A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or
+  accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group
+  visibility. Numbered ergonomics #13 above (charmc: 125 accessors, ~2,300 calls).
 
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
