@@ -1,0 +1,982 @@
+// bindgen.regex: the regular expressions of `charmc bindgen --allow` and
+// `--block` (charmi0 used Python's `re.compile` and `re.fullmatch`;
+// decisions D-1432).
+//
+// The syntax is Python's for what a declaration filter needs: literals,
+// `.`, `|`, groups `( )`, `(?: )`, `(?P<name> )`, lookaheads `(?= )` `(?! )`, classes `[...]` (ranges,
+// `^`, `\d \w \s` inside), the escapes `\d \D \w \W \s \S \b \B \A \Z`,
+// `\n \t \r \f \v \0` and escaped punctuation, anchors `^ $`, and the
+// quantifiers `* + ? {m} {m,} {,n} {m,n}` with a lazy `?` or possessive
+// `+` suffix (both only change which match is found, not whether one
+// is).  A malformed pattern gets Python's message ("missing ),
+// unterminated subpattern at position 0"); a construct outside this set
+// (lookbehinds, back references, inline flags) is reported as
+// unsupported.  Only `fullmatch` is needed, so matching is a backtracking
+// program run with a visited set of (instruction, position) states:
+// linear in program size times text length, never exponential.
+
+import bindgen.strs
+import diagnostics.Abort
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+import support.omap.BitSet
+
+// Instructions.
+const I_BYTE: u8 = 0  // `a`: one byte
+const I_ANY: u8 = 1  // `.`: one code point but `\n`
+const I_CLASS: u8 = 2  // `[..]`, `\d`: one code point in class `a`
+const I_SPLIT: u8 = 3  // try `a`, then `b`
+const I_JMP: u8 = 4  // go to `a`
+const I_ASSERT: u8 = 5  // assertion `a` (A_*)
+const I_MATCH: u8 = 6
+const I_LOOK: u8 = 7  // lookahead: sub-program at pc + 2, `b` 1 when negative; pc + 1 jumps past it
+const I_SUBMATCH: u8 = 8  // the end of a lookahead's sub-program
+
+const A_BOL: u32 = 0  // `^`, `\A`
+const A_EOL: u32 = 1  // `$`: the end or before a final `\n`
+const A_EOT: u32 = 2  // `\Z`
+const A_WORDB: u32 = 3  // `\b`
+const A_NWORDB: u32 = 4  // `\B`
+
+const Inst = struct {
+    op: u8,
+    a: u32,
+    b: u32,
+}
+
+// A class: ranges `[lo, hi]` of code points `ranges[from..to)`, negated.
+const Class = struct {
+    from: u32,
+    to: u32,
+    neg: bool,
+}
+
+/// The longest program a pattern may compile to (repeats are expanded).
+const MAX_PROGRAM: usize = 100000
+
+/// A compiled pattern.
+pub const Regex = linear struct {
+    prog: List(Inst),
+    classes: List(Class),
+    ranges: List(u32),
+
+    pub fn deinit(self: Self) void {
+        let Regex { prog, classes, ranges } = self
+        prog.deinit()
+        classes.deinit()
+        ranges.deinit()
+    }
+}
+
+// A parsed node: a tree in `Parser.nodes` (kids in `kids[from..to)`).
+const N_EMPTY: u8 = 0
+const N_BYTE: u8 = 1
+const N_ANY: u8 = 2
+const N_CLASS: u8 = 3
+const N_ASSERT: u8 = 4
+const N_CAT: u8 = 5
+const N_ALT: u8 = 6
+const N_LOOK: u8 = 8  // `(?=..)` / `(?!..)` of kid 0 (`a` 1: negative)
+const N_REPEAT: u8 = 7  // kid 0 repeated `min..max` (max NO_MAX: unbounded); `lazy`
+
+const NO_MAX: u32 = 4294967295
+
+const Node = struct {
+    kind: u8,
+    a: u32,
+    min: u32,
+    max: u32,
+    lazy: bool,
+    from: u32,
+    to: u32,
+}
+
+const Parser = linear struct {
+    i: usize,
+    nodes: List(Node),
+    kids: List(u32),
+    classes: List(Class),
+    ranges: List(u32),
+    err: List(u8),
+    depth: u32,
+}
+
+fn oom(r: mem.AllocError!void) Abort!void { strs.oom(r) }
+
+fn fail_here(ps: &mut Parser, p: []u8, msg: []u8) Abort!bool {
+    let pos = ps.i
+    fail_at(ps, p, msg, pos)
+}
+
+fn fail_at(ps: &mut Parser, p: []u8, msg: []u8, pos: usize) Abort!bool {
+    if ps.err.len() == 0 {
+        strs.add(&mut ps.err, msg)?
+        strs.add(&mut ps.err, " at position ")?
+        strs.add_i64(&mut ps.err, pos.bit_cast(i64))?
+    }
+    Ok(false)
+}
+
+fn node(ps: &mut Parser, p: []u8, kind: u8, a: u32) Abort!u32 {
+    let id = u32.try_from(ps.nodes.len()) ?? return Err(Abort.Internal)
+    oom(ps.nodes.push(Node { kind: kind, a: a, min: 0, max: 0, lazy: false, from: 0, to: 0 }))?
+    Ok(id)
+}
+
+fn peek(ps: &Parser, p: []u8) ?u8 {
+    let b = p.get(ps.i) ?? return None
+    Some(*b)
+}
+
+fn peek_at(ps: &Parser, p: []u8, k: usize) ?u8 {
+    let b = p.get(ps.i +% k) ?? return None
+    Some(*b)
+}
+
+fn is_at(ps: &Parser, p: []u8, k: usize, c: u8) bool {
+    match peek_at(ps, p, k) { Some(x) => x == c, None => false }
+}
+
+fn byte_is(p: []u8, i: usize, c: u8) bool {
+    match p.get(i) { Some(x) => *x == c, None => false }
+}
+
+fn is_digit(c: u8) bool { c >= 48 and c <= 57 }
+
+fn is_word_byte(c: u8) bool {
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or is_digit(c) or c == 95
+}
+
+fn add_range(ps: &mut Parser, p: []u8, lo: u32, hi: u32) Abort!void {
+    oom(ps.ranges.push(lo))?
+    oom(ps.ranges.push(hi))
+}
+
+// The ranges of `\d`, `\w`, `\s` (and their negations as separate classes).
+fn add_shorthand(ps: &mut Parser, p: []u8, c: u8) Abort!void {
+    if c == b'd' {
+        add_range(ps, p, 48, 57)?
+    } else if c == b'w' {
+        add_range(ps, p, 48, 57)?
+        add_range(ps, p, 65, 90)?
+        add_range(ps, p, 95, 95)?
+        add_range(ps, p, 97, 122)?
+        add_range(ps, p, 128, 1114111)?  // Python's \w is Unicode: letters beyond ASCII
+    } else {
+        add_range(ps, p, 9, 13)?
+        add_range(ps, p, 32, 32)?
+    }
+    Ok({})
+}
+
+fn simple_escape(c: u8) ?u8 {
+    match c {
+        b'n' => Some(10),
+        b't' => Some(9),
+        b'r' => Some(13),
+        b'f' => Some(12),
+        b'v' => Some(11),
+        b'a' => Some(7),
+        b'0' => Some(0),
+        _ => None,
+    }
+}
+
+fn is_ascii_alnum(c: u8) bool { is_word_byte(c) and c != 95 }
+
+// The code point at `ps.i` (UTF-8; one byte when malformed) and its length.
+fn code_point(s: []u8, i: usize) (u32, usize) {
+    let b0 = *(s.get(i) ?? return (0, 1))
+    if b0 < 128 { return (b0 as u32, 1) }
+    var n: usize = 1
+    var v: u32 = 0
+    if b0 >= 240 {
+        n = 4
+        v = (b0 & 7) as u32
+    } else if b0 >= 224 {
+        n = 3
+        v = (b0 & 15) as u32
+    } else if b0 >= 192 {
+        n = 2
+        v = (b0 & 31) as u32
+    } else {
+        return (b0 as u32, 1)
+    }
+    var k: usize = 1
+    while k < n {
+        let b = *(s.get(i +% k) ?? return (b0 as u32, 1))
+        if (b & 192) != 128 { return (b0 as u32, 1) }
+        v = (v << 6) | ((b & 63) as u32)
+        k = k +% 1
+    }
+    (v, n)
+}
+
+// One class member after `[`: a code point, or None after a shorthand
+// (added already) or an error.
+fn class_atom(ps: &mut Parser, p: []u8, start: usize) Abort!?(u32, bool) {
+    let c = peek(ps, p) ?? return Ok(None)
+    if c == 92 {
+        let e = peek_at(ps, p, 1) ?? {
+            _ = fail_here(ps, p, "bad escape (end of pattern)")?
+            return Ok(None)
+        }
+        if e == b'd' or e == b'w' or e == b's' {
+            add_shorthand(ps, p, e)?
+            ps.i = ps.i +% 2
+            return Ok(Some((0, true)))
+        }
+        if e == b'D' or e == b'W' or e == b'S' {
+            _ = fail_here(
+                ps,
+                p,
+                "unsupported regular expression syntax (a negated shorthand in a class)",
+            )?
+            return Ok(None)
+        }
+        match simple_escape(e) {
+            Some(v) => {
+                ps.i = ps.i +% 2
+                return Ok(Some((v as u32, false)))
+            },
+            None => {},
+        }
+        if e == b'b' {
+            ps.i = ps.i +% 2
+            return Ok(Some((8, false)))
+        }
+        if is_ascii_alnum(e) {
+            var m = List(u8).init(heap.page())
+            errdefer m.deinit()
+            strs.add(&mut m, "bad escape \\")?
+            oom(m.push(e))?
+            _ = fail_here(ps, p, m.as_slice())?
+            m.deinit()
+            return Ok(None)
+        }
+        let (cp, n) = code_point(p, ps.i +% 1)
+        ps.i = ps.i +% 1 +% n
+        return Ok(Some((cp, false)))
+    }
+    let (cp, n) = code_point(p, ps.i)
+    ps.i = ps.i +% n
+    _ = start
+    Ok(Some((cp, false)))
+}
+
+// `[...]` after its `[` at `start`.
+fn parse_class(ps: &mut Parser, p: []u8, start: usize) Abort!?u32 {
+    var neg = false
+    if is_at(ps, p, 0, b'^') {
+        neg = true
+        ps.i = ps.i +% 1
+    }
+    let from = u32.try_from(ps.ranges.len()) ?? return Err(Abort.Internal)
+    var first = true
+    loop {
+        let c = peek(ps, p) ?? {
+            _ = fail_at(ps, p, "unterminated character set", start)?
+            return Ok(None)
+        }
+        if c == b']' and not first {
+            ps.i = ps.i +% 1
+            break
+        }
+        first = false
+        let at = ps.i
+        let lo = class_atom(ps, p, start)? ?? return Ok(None)
+        if lo.1 { continue }
+        if is_at(ps, p, 0, b'-') and peek_at(ps, p, 1).is_some() and not is_at(ps, p, 1, b']') {
+            ps.i = ps.i +% 1
+            let hi_at = ps.i
+            let hi = class_atom(ps, p, start)? ?? return Ok(None)
+            if hi.1 {
+                var m = List(u8).init(heap.page())
+                errdefer m.deinit()
+                strs.add(&mut m, "bad character range ")?
+                strs.add(&mut m, p.slice(at, ps.i) ?? "")?
+                _ = fail_at(ps, p, m.as_slice(), at)?
+                m.deinit()
+                return Ok(None)
+            }
+            if hi.0 < lo.0 {
+                var m = List(u8).init(heap.page())
+                errdefer m.deinit()
+                strs.add(&mut m, "bad character range ")?
+                strs.add(&mut m, p.slice(at, ps.i) ?? "")?
+                _ = fail_at(ps, p, m.as_slice(), at)?
+                m.deinit()
+                return Ok(None)
+            }
+            _ = hi_at
+            add_range(ps, p, lo.0, hi.0)?
+        } else {
+            add_range(ps, p, lo.0, lo.0)?
+        }
+    }
+    let to = u32.try_from(ps.ranges.len()) ?? return Err(Abort.Internal)
+    let cid = u32.try_from(ps.classes.len()) ?? return Err(Abort.Internal)
+    oom(ps.classes.push(Class { from: from, to: to, neg: neg }))?
+    Ok(Some(node(ps, p, N_CLASS, cid)?))
+}
+
+fn shorthand_class(ps: &mut Parser, p: []u8, c: u8) Abort!u32 {
+    let lower = c | 32
+    let from = u32.try_from(ps.ranges.len()) ?? return Err(Abort.Internal)
+    add_shorthand(ps, p, lower)?
+    let to = u32.try_from(ps.ranges.len()) ?? return Err(Abort.Internal)
+    let cid = u32.try_from(ps.classes.len()) ?? return Err(Abort.Internal)
+    oom(ps.classes.push(Class { from: from, to: to, neg: c != lower }))?
+    node(ps, p, N_CLASS, cid)
+}
+
+// A literal code point: a byte node, or a concatenation of its bytes.
+fn literal(ps: &mut Parser, p: []u8, at: usize, n: usize) Abort!u32 {
+    if n == 1 { return node(ps, p, N_BYTE, *(p.get(at) ?? &0) as u32) }
+    var ids = List(u32).init(heap.page())
+    errdefer ids.deinit()
+    var k: usize = 0
+    while k < n {
+        oom(ids.push(node(ps, p, N_BYTE, *(p.get(at +% k) ?? &0) as u32)?))?
+        k = k +% 1
+    }
+    let id = seq(ps, p, N_CAT, ids.as_slice())?
+    ids.deinit()
+    Ok(id)
+}
+
+fn seq(ps: &mut Parser, p: []u8, kind: u8, ids: []u32) Abort!u32 {
+    let from = u32.try_from(ps.kids.len()) ?? return Err(Abort.Internal)
+    oom(ps.kids.extend_from_slice(ids))?
+    let to = u32.try_from(ps.kids.len()) ?? return Err(Abort.Internal)
+    let id = node(ps, p, kind, 0)?
+    match ps.nodes.get_mut(id as usize) {
+        Some(nd) => {
+            nd.from = from
+            nd.to = to
+        },
+        None => {},
+    }
+    Ok(id)
+}
+
+// An atom; None on an error (reported) or at a `|` / `)` / the end.
+@recursive(max_depth = 200)
+fn parse_atom(ps: &mut Parser, p: []u8) Abort!?u32 {
+    let c = peek(ps, p) ?? return Ok(None)
+    let at = ps.i
+    if c == b'(' {
+        ps.i = ps.i +% 1
+        if is_at(ps, p, 0, b'?') {
+            if is_at(ps, p, 1, b':') {
+                ps.i = ps.i +% 2
+            } else if is_at(ps, p, 1, b'P') and is_at(ps, p, 2, b'<') {
+                ps.i = ps.i +% 3
+                while peek(ps, p).is_some() and not is_at(ps, p, 0, b'>') { ps.i = ps.i +% 1 }
+                if peek(ps, p).is_none() {
+                    _ = fail_at(ps, p, "missing >, unterminated name", at +% 3)?
+                    return Ok(None)
+                }
+                ps.i = ps.i +% 1
+            } else if is_at(ps, p, 1, b'=') or is_at(ps, p, 1, b'!') {
+                let neg: u32 = if is_at(ps, p, 1, b'!') { 1 } else { 0 }
+                ps.i = ps.i +% 2
+                let inner = parse_alt(ps, p)?
+                if ps.err.len() > 0 { return Ok(None) }
+                if not is_at(ps, p, 0, b')') {
+                    _ = fail_at(ps, p, "missing ), unterminated subpattern", at)?
+                    return Ok(None)
+                }
+                ps.i = ps.i +% 1
+                let kids: [1]u32 = [inner]
+                let id = seq(ps, p, N_LOOK, &kids)?
+                match ps.nodes.get_mut(id as usize) { Some(nd) => { nd.a = neg }, None => {} }
+                return Ok(Some(id))
+            } else {
+                _ = fail_at(ps, p, "unsupported regular expression syntax", at)?
+                return Ok(None)
+            }
+        }
+        let inner = parse_alt(ps, p)?
+        if ps.err.len() > 0 { return Ok(None) }
+        if not is_at(ps, p, 0, b')') {
+            _ = fail_at(ps, p, "missing ), unterminated subpattern", at)?
+            return Ok(None)
+        }
+        ps.i = ps.i +% 1
+        return Ok(Some(inner))
+    }
+    if c == b'[' {
+        ps.i = ps.i +% 1
+        return Ok(parse_class(ps, p, at)?)
+    }
+    if c == b'.' {
+        ps.i = ps.i +% 1
+        return Ok(Some(node(ps, p, N_ANY, 0)?))
+    }
+    if c == b'^' {
+        ps.i = ps.i +% 1
+        return Ok(Some(node(ps, p, N_ASSERT, A_BOL)?))
+    }
+    if c == b'$' {
+        ps.i = ps.i +% 1
+        return Ok(Some(node(ps, p, N_ASSERT, A_EOL)?))
+    }
+    if c == 92 {
+        let e = peek_at(ps, p, 1) ?? {
+            _ = fail_at(ps, p, "bad escape (end of pattern)", at)?
+            return Ok(None)
+        }
+        if e == b'd' or e == b'w' or e == b's' or e == b'D' or e == b'W' or e == b'S' {
+            ps.i = ps.i +% 2
+            return Ok(Some(shorthand_class(ps, p, e)?))
+        }
+        if e == b'A' or e == b'Z' or e == b'b' or e == b'B' {
+            ps.i = ps.i +% 2
+            let a = match e { b'A' => A_BOL, b'Z' => A_EOT, b'b' => A_WORDB, _ => A_NWORDB }
+            return Ok(Some(node(ps, p, N_ASSERT, a)?))
+        }
+        match simple_escape(e) {
+            Some(v) => {
+                ps.i = ps.i +% 2
+                return Ok(Some(node(ps, p, N_BYTE, v as u32)?))
+            },
+            None => {},
+        }
+        if is_digit(e) {
+            _ = fail_at(ps, p, "unsupported regular expression syntax (a back reference)", at)?
+            return Ok(None)
+        }
+        if is_ascii_alnum(e) {
+            var m = List(u8).init(heap.page())
+            errdefer m.deinit()
+            strs.add(&mut m, "bad escape \\")?
+            oom(m.push(e))?
+            _ = fail_at(ps, p, m.as_slice(), at)?
+            m.deinit()
+            return Ok(None)
+        }
+        let (_, n) = code_point(p, at +% 1)
+        ps.i = at +% 1 +% n
+        return Ok(Some(literal(ps, p, at +% 1, n)?))
+    }
+    if c == b'*' or c == b'+' or c == b'?' {
+        _ = fail_at(ps, p, "nothing to repeat", at)?
+        return Ok(None)
+    }
+    if c == b'{' and repeat_spec(p, at).is_some() {
+        _ = fail_at(ps, p, "nothing to repeat", at)?
+        return Ok(None)
+    }
+    let (_, n) = code_point(p, at)
+    ps.i = at +% n
+    Ok(Some(literal(ps, p, at, n)?))
+}
+
+fn read_num(p: []u8, i: usize) (?u32, usize) {
+    var j = i
+    var v: u32 = 0
+    var any = false
+    while j < p.len and is_digit(p[j]) {
+        v = v.saturating_mul(10).saturating_add((p[j] -% 48) as u32)
+        any = true
+        j = j +% 1
+    }
+    (if any { Some(v) } else { None }, j)
+}
+
+// `{m}`, `{m,}`, `{,n}`, `{m,n}` at `i`: (min, max, end); None when the
+// braces are a literal (Python's rule).
+fn repeat_spec(p: []u8, i: usize) ?(u32, u32, usize) {
+    if not byte_is(p, i, b'{') { return None }
+    let (lo, j) = read_num(p, i +% 1)
+    let c = *(p.get(j) ?? return None)
+    if c == b'}' {
+        let m = lo ?? return None
+        return Some((m, m, j +% 1))
+    }
+    if c != b',' { return None }
+    let (hi, k) = read_num(p, j +% 1)
+    if not byte_is(p, k, b'}') { return None }
+    Some((lo ?? 0, hi ?? NO_MAX, k +% 1))
+}
+
+// A concatenation of quantified atoms.
+@recursive(max_depth = 200)
+fn parse_seq(ps: &mut Parser, p: []u8) Abort!u32 {
+    var ids = List(u32).init(heap.page())
+    errdefer ids.deinit()
+    loop {
+        let c = peek(ps, p) ?? break
+        if c == b'|' or c == b')' { break }
+        let a = parse_atom(ps, p)? ?? break
+        var cur = a
+        var repeated = false
+        loop {
+            let q = peek(ps, p) ?? break
+            let at = ps.i
+            var min: u32 = 0
+            var max: u32 = NO_MAX
+            if q == b'*' {
+                ps.i = ps.i +% 1
+            } else if q == b'+' {
+                min = 1
+                ps.i = ps.i +% 1
+            } else if q == b'?' {
+                max = 1
+                ps.i = ps.i +% 1
+            } else if q == b'{' {
+                let (lo, hi, end) = repeat_spec(p, at) ?? break
+                if hi < lo {
+                    _ = fail_at(ps, p, "min repeat greater than max repeat", at +% 1)?
+                    break
+                }
+                min = lo
+                max = hi
+                ps.i = end
+            } else {
+                break
+            }
+            if repeated {
+                _ = fail_at(ps, p, "multiple repeat", at)?
+                break
+            }
+            var lazy = false
+            if is_at(ps, p, 0, b'?') {
+                lazy = true
+                ps.i = ps.i +% 1
+            } else if is_at(ps, p, 0, b'+') {
+                ps.i = ps.i +% 1
+            }
+            let kids: [1]u32 = [cur]
+            let r = seq(ps, p, N_REPEAT, &kids)?
+            match ps.nodes.get_mut(r as usize) {
+                Some(nd) => {
+                    nd.min = min
+                    nd.max = max
+                    nd.lazy = lazy
+                },
+                None => {},
+            }
+            cur = r
+            repeated = true
+            // Python: `a{2}{3}` is "multiple repeat" too.
+        }
+        if ps.err.len() > 0 { break }
+        oom(ids.push(cur))?
+    }
+    let id = seq(ps, p, N_CAT, ids.as_slice())?
+    ids.deinit()
+    Ok(id)
+}
+
+@recursive(max_depth = 200)
+fn parse_alt(ps: &mut Parser, p: []u8) Abort!u32 {
+    ps.depth = ps.depth +% 1
+    if ps.depth > 100 {
+        _ = fail_here(ps, p, "unsupported regular expression syntax (groups nested too deeply)")?
+    }
+    var ids = List(u32).init(heap.page())
+    errdefer ids.deinit()
+    loop {
+        let s = parse_seq(ps, p)?
+        oom(ids.push(s))?
+        if ps.err.len() > 0 { break }
+        if is_at(ps, p, 0, b'|') {
+            ps.i = ps.i +% 1
+            continue
+        }
+        break
+    }
+    let id = if ids.len() == 1 { *(ids.get(0) ?? &0) } else { seq(ps, p, N_ALT, ids.as_slice())? }
+    ids.deinit()
+    ps.depth = ps.depth -% 1
+    Ok(id)
+}
+
+// -- code generation ----------------------------------------------------------
+
+const Gen = linear struct {
+    prog: List(Inst),
+    too_big: bool,
+}
+
+fn emit(g: &mut Gen, op: u8, a: u32, b: u32) Abort!u32 {
+    let pc = u32.try_from(g.prog.len()) ?? return Err(Abort.Internal)
+    if g.prog.len() >= MAX_PROGRAM {
+        g.too_big = true
+        return Ok(pc)
+    }
+    oom(g.prog.push(Inst { op: op, a: a, b: b }))?
+    Ok(pc)
+}
+
+fn patch(g: &mut Gen, pc: u32, a: u32, b: u32) void {
+    match g.prog.get_mut(pc as usize) {
+        Some(i) => {
+            i.a = a
+            i.b = b
+        },
+        None => {},
+    }
+}
+
+fn here(g: &Gen) u32 { u32.try_from(g.prog.len()) ?? 0 }
+
+@recursive(max_depth = 400)
+fn gen(g: &mut Gen, ps: &Parser, id: u32) Abort!void {
+    if g.too_big { return Ok({}) }
+    let nd = *(ps.nodes.get(id as usize) ?? return Err(Abort.Internal))
+    if nd.kind == N_EMPTY {
+        return Ok({})
+    }
+    if nd.kind == N_BYTE {
+        _ = emit(g, I_BYTE, nd.a, 0)?
+        return Ok({})
+    }
+    if nd.kind == N_ANY {
+        _ = emit(g, I_ANY, 0, 0)?
+        return Ok({})
+    }
+    if nd.kind == N_CLASS {
+        _ = emit(g, I_CLASS, nd.a, 0)?
+        return Ok({})
+    }
+    if nd.kind == N_ASSERT {
+        _ = emit(g, I_ASSERT, nd.a, 0)?
+        return Ok({})
+    }
+    if nd.kind == N_CAT {
+        var k = nd.from
+        while k < nd.to {
+            gen(g, ps, *(ps.kids.get(k as usize) ?? return Err(Abort.Internal)))?
+            k = k +% 1
+        }
+        return Ok({})
+    }
+    if nd.kind == N_LOOK {
+        let look = emit(g, I_LOOK, 0, nd.a)?
+        let jmp = emit(g, I_JMP, 0, 0)?
+        gen(g, ps, *(ps.kids.get(nd.from as usize) ?? return Err(Abort.Internal)))?
+        _ = emit(g, I_SUBMATCH, 0, 0)?
+        let end = here(g)
+        patch(g, look, look +% 2, nd.a)
+        patch(g, jmp, end, 0)
+        return Ok({})
+    }
+    if nd.kind == N_ALT {
+        // split L1, next; L1: a; jmp end; next: split L2, ...
+        var jumps = List(u32).init(heap.page())
+        errdefer jumps.deinit()
+        var k = nd.from
+        while k < nd.to {
+            let kid = *(ps.kids.get(k as usize) ?? return Err(Abort.Internal))
+            if k +% 1 < nd.to {
+                let sp = emit(g, I_SPLIT, 0, 0)?
+                gen(g, ps, kid)?
+                oom(jumps.push(emit(g, I_JMP, 0, 0)?))?
+                let h = here(g)
+                patch(g, sp, sp +% 1, h)
+            } else {
+                gen(g, ps, kid)?
+            }
+            k = k +% 1
+        }
+        let end = here(g)
+        for j in jumps.iter() { patch(g, *j, end, 0) }
+        jumps.deinit()
+        return Ok({})
+    }
+    // N_REPEAT
+    let kid = *(ps.kids.get(nd.from as usize) ?? return Err(Abort.Internal))
+    var n: u32 = 0
+    while n < nd.min {
+        gen(g, ps, kid)?
+        if g.too_big { return Ok({}) }
+        n = n +% 1
+    }
+    if nd.max == NO_MAX {
+        // L: split body, out; body; jmp L
+        let sp = emit(g, I_SPLIT, 0, 0)?
+        gen(g, ps, kid)?
+        _ = emit(g, I_JMP, sp, 0)?
+        let out = here(g)
+        if nd.lazy { patch(g, sp, out, sp +% 1) } else { patch(g, sp, sp +% 1, out) }
+        return Ok({})
+    }
+    var splits = List(u32).init(heap.page())
+    errdefer splits.deinit()
+    while n < nd.max {
+        oom(splits.push(emit(g, I_SPLIT, 0, 0)?))?
+        gen(g, ps, kid)?
+        if g.too_big { break }
+        n = n +% 1
+    }
+    let out = here(g)
+    for sp in splits.iter() {
+        if nd.lazy { patch(g, *sp, out, *sp +% 1) } else { patch(g, *sp, *sp +% 1, out) }
+    }
+    splits.deinit()
+    Ok({})
+}
+
+/// The outcome of `compile`.
+pub const Compiled = pub destructure linear enum {
+    Ok(Regex),
+    Err,
+}
+
+// from: Python's re.compile (bindgen.parse_args checks --allow / --block with it)
+/// Compiles `pattern`; on an error, Python's message (`missing ),
+/// unterminated subpattern at position 0`) is appended to `err`.
+pub fn compile(pattern: []u8, err: &mut List(u8)) Abort!Compiled {
+    var ps = Parser {
+        i: 0,
+        nodes: List(Node).init(heap.page()),
+        kids: List(u32).init(heap.page()),
+        classes: List(Class).init(heap.page()),
+        ranges: List(u32).init(heap.page()),
+        err: List(u8).init(heap.page()),
+        depth: 0,
+    }
+    let r = compile_in(&mut ps, pattern, err)
+    let Parser { nodes, kids, classes, ranges, err: perr, .. } = ps
+    nodes.deinit()
+    kids.deinit()
+    perr.deinit()
+    match r {
+        Ok(Some(prog)) => Ok(Compiled.Ok(Regex { prog: prog, classes: classes, ranges: ranges })),
+        Ok(None) => {
+            classes.deinit()
+            ranges.deinit()
+            Ok(Compiled.Err)
+        },
+        Err(e) => {
+            classes.deinit()
+            ranges.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn compile_in(ps: &mut Parser, p: []u8, err: &mut List(u8)) Abort!?List(Inst) {
+    let root = match parse_alt(ps, p) {
+        Ok(r) => r,
+        Err(Abort.StackExhausted) => {
+            _ = fail_here(ps, p, "unsupported regular expression syntax (nested too deeply)")?
+            0
+        },
+        Err(e) => return Err(e),
+    }
+    if ps.err.len() == 0 and ps.i < p.len {
+        // A `)` the parse could not close.
+        _ = fail_here(ps, p, "unbalanced parenthesis")?
+    }
+    if ps.err.len() > 0 {
+        strs.add(err, ps.err.as_slice())?
+        return Ok(None)
+    }
+    var g = Gen { prog: List(Inst).init(heap.page()), too_big: false }
+    let r = gen(&mut g, ps, root)
+    let Gen { prog, too_big } = g
+    var program = prog
+    match r {
+        Ok(_) => {},
+        Err(Abort.StackExhausted) => {
+            program.deinit()
+            strs.add(err, "unsupported regular expression syntax (nested too deeply)")?
+            return Ok(None)
+        },
+        Err(e) => {
+            program.deinit()
+            return Err(e)
+        },
+    }
+    if too_big {
+        program.deinit()
+        strs.add(err, "unsupported regular expression syntax (the repeats make it too large)")?
+        return Ok(None)
+    }
+    match program.push(Inst { op: I_MATCH, a: 0, b: 0 }) {
+        Ok(_) => {},
+        Err(_) => {
+            program.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    Ok(Some(program))
+}
+
+fn in_class(re: &Regex, cid: u32, cp: u32) bool {
+    let c = *(re.classes.get(cid as usize) ?? return false)
+    var k = c.from
+    var hit = false
+    while k +% 1 < c.to {
+        let lo = *(re.ranges.get(k as usize) ?? &1)
+        let hi = *(re.ranges.get((k +% 1) as usize) ?? &0)
+        if cp >= lo and cp <= hi {
+            hit = true
+            break
+        }
+        k = k +% 2
+    }
+    hit != c.neg
+}
+
+fn word_at(s: []u8, i: usize) bool {
+    let b = *(s.get(i) ?? return false)
+    is_word_byte(b) or b >= 128
+}
+
+// from: Python's re.fullmatch (bindgen.walk.full_match)
+/// `re.fullmatch(pattern, text) is not None`.
+pub fn fullmatch(re: &Regex, text: []u8) Abort!bool { run(re, text, 0, 0) }
+
+// Whether the program from `pc0` at `pos0` reaches I_MATCH at the end of
+// `text`, or (a lookahead's sub-program) I_SUBMATCH anywhere.
+@recursive(max_depth = 64)
+fn run(re: &Regex, text: []u8, start_pc: u32, start_pos: usize) Abort!bool {
+    let width = text.len +% 1
+    var seen = BitSet.init(heap.page())
+    errdefer seen.deinit()
+    var stack = List((u32, usize)).init(heap.page())
+    errdefer stack.deinit()
+    oom(stack.push((start_pc, start_pos)))?
+    var found = false
+    while true {
+        let (pc0, pos0) = stack.pop() ?? break
+        var pc = pc0
+        var pos = pos0
+        loop {
+            let state = (pc as usize).checked_mul(width) ?? return Err(Abort.Internal)
+            let key = u32.try_from(state +% pos) ?? return Err(Abort.Internal)
+            if seen.contains(key) { break }
+            match seen.insert(key) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+            let ins = *(re.prog.get(pc as usize) ?? break)
+            if ins.op == I_MATCH {
+                if pos == text.len { found = true }
+                break
+            }
+            if ins.op == I_SUBMATCH {
+                found = true
+                break
+            }
+            if ins.op == I_LOOK {
+                let hit = run(re, text, ins.a, pos)?
+                if hit == (ins.b == 1) { break }
+                pc = pc +% 1
+                continue
+            }
+            if ins.op == I_BYTE {
+                let b = *(text.get(pos) ?? break)
+                if (b as u32) != ins.a { break }
+                pc = pc +% 1
+                pos = pos +% 1
+            } else if ins.op == I_ANY or ins.op == I_CLASS {
+                if pos >= text.len { break }
+                let (cp, n) = code_point(text, pos)
+                if ins.op == I_ANY {
+                    if cp == 10 { break }
+                } else if not in_class(re, ins.a, cp) {
+                    break
+                }
+                pc = pc +% 1
+                pos = pos +% n
+            } else if ins.op == I_SPLIT {
+                oom(stack.push((ins.b, pos)))?
+                pc = ins.a
+            } else if ins.op == I_JMP {
+                pc = ins.a
+            } else {
+                let ok = if ins.a == A_BOL {
+                    pos == 0
+                } else if ins.a == A_EOL {
+                    pos == text.len or (pos +% 1 == text.len and byte_is(text, pos, 10))
+                } else if ins.a == A_EOT {
+                    pos == text.len
+                } else {
+                    let before = pos > 0 and word_at(text, pos -% 1)
+                    let after = word_at(text, pos)
+                    let at_b = before != after
+                    if ins.a == A_WORDB { at_b } else { not at_b }
+                }
+                if not ok { break }
+                pc = pc +% 1
+            }
+        }
+        if found { break }
+    }
+    stack.deinit()
+    seen.deinit()
+    Ok(found)
+}
+
+// Test helpers.
+fn fm(p: []u8, t: []u8) bool {
+    var err = List(u8).init(heap.page())
+    let r = match compile(p, &mut err) {
+        Ok(Compiled.Ok(re)) => {
+            let m = match fullmatch(&re, t) { Ok(b) => b, Err(_) => false }
+            re.deinit()
+            m
+        },
+        Ok(Compiled.Err) => false,
+        Err(_) => false,
+    }
+    err.deinit()
+    r
+}
+
+fn error_of(p: []u8, want: []u8) bool {
+    var err = List(u8).init(heap.page())
+    let ok = match compile(p, &mut err) {
+        Ok(Compiled.Ok(re)) => {
+            re.deinit()
+            false
+        },
+        Ok(Compiled.Err) => mem.eql(u8, err.as_slice(), want),
+        Err(_) => false,
+    }
+    err.deinit()
+    ok
+}
+
+test "fullmatch: Python's semantics for the bindgen filters" {
+    testing.expect(fm("crc32|adler32|zlibVersion", "adler32"))?
+    testing.expect(not fm("crc32|adler32", "crc32x"))?
+    testing.expect(fm("dep\\.h", "dep.h"))?
+    testing.expect(not fm("dep\\.h", "depxh"))?
+    testing.expect(fm("inner\\.h|twice\\.h", "twice.h"))?
+    testing.expect(fm("s", "s"))?
+    testing.expect(not fm("s", "s_t"))?
+    testing.expect(fm("Z_.*", "Z_OK"))?
+    testing.expect(fm("[a-c]+[0-9]{2,3}", "abc123"))?
+    testing.expect(not fm("[a-c]+[0-9]{2,3}", "abc1234"))?
+    testing.expect(fm("(a*)*b", "aaab"))?
+    testing.expect(not fm("(a*)*b", "aaaa"))?
+    testing.expect(fm("[^x]*", "abc"))?
+    testing.expect(fm("\\w+", "caf\u{e9}"))?
+    testing.expect(fm("(?:ab)+?", "abab"))?
+    testing.expect(fm("x{,2}", "xx"))?
+    testing.expect(fm("a{x}", "a{x}"))?
+    testing.expect(
+        fm("LLVMInitialize(?!X86|AArch64)\\w+(Target|AsmParser)", "LLVMInitializeARMTarget"),
+    )?
+    testing.expect(
+        not fm("LLVMInitialize(?!X86|AArch64)\\w+(Target|AsmParser)", "LLVMInitializeX86Target"),
+    )?
+    testing.expect(fm("(?=ab)\\w+", "abc") and not fm("(?=ab)\\w+", "bc"))?
+}
+
+test "compile errors carry Python's messages" {
+    testing.expect(error_of("(", "missing ), unterminated subpattern at position 0"))?
+    testing.expect(error_of("a)", "unbalanced parenthesis at position 1"))?
+    testing.expect(error_of("*", "nothing to repeat at position 0"))?
+    testing.expect(error_of("a**", "multiple repeat at position 2"))?
+    testing.expect(error_of("[a", "unterminated character set at position 0"))?
+    testing.expect(error_of("[z-a]", "bad character range z-a at position 1"))?
+    testing.expect(error_of("\\q", "bad escape \\q at position 0"))?
+    testing.expect(error_of("\\", "bad escape (end of pattern) at position 0"))?
+}

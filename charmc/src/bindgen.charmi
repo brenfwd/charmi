@@ -1,0 +1,585 @@
+// bindgen: `charmc bindgen HEADER [-o OUT.charmi] [--target TRIPLE]
+// [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]... [--link LIB]
+// [--pub]` (charmi0/bindgen/__init__.py; spec 7.2; decisions D-340,
+// D-1430..D-1436).
+//
+// Generates Charmi declarations from a C header through libclang:
+// bindgen.clang_env finds and loads libclang (at run time, with dlopen),
+// bindgen.walk collects the declarations and maps C types, bindgen.emit
+// names them and writes the module in the formatter's layout.  The
+// bindings are raw: every call stays `unsafe`.  The output is byte for
+// byte charmi0's (tests/charmc/tooling.py checks tests/bindgen's goldens).
+//
+// Exit status: 0 written; 1 the header does not parse (D007, nothing is
+// written) or cannot be read (D001); 2 usage errors, no libclang (D006),
+// or an internal error.
+
+import bindgen.clang_env
+import bindgen.clang_env.Words
+import bindgen.emit
+import bindgen.regex
+import bindgen.regex.Regex
+import bindgen.strs
+import bindgen.strs.S
+import bindgen.strs.Strs
+import bindgen.walk
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import std.collections.List
+import std.heap
+import std.mem
+import std.process
+import std.testing
+import targets
+
+// from: bindgen.USAGE
+pub const USAGE: []u8 =
+    \\usage: charmi0 bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]...
+    \\                      [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]
+    \\                      [--error-format=human|short]
+    \\
+    \\  generate Charmi `extern "c"` declarations, `@repr(c)` types and constants
+    \\  from the C header HEADER through libclang (written to OUT, else stdout)
+    \\
+    \\  --target TRIPLE     the ABI to bind for (`long` width, `char` signedness,
+    \\                      layouts; default: the host); passed to clang
+    \\  --clang-arg ARG     an extra clang argument (repeatable: -I, -D, --sysroot)
+    \\  --allow REGEX       bind only declarations whose C name, or whose header's
+    \\                      path or file name, the REGEX matches in full
+    \\                      (repeatable; default: the declarations of HEADER)
+    \\  --block REGEX       never bind a declaration whose C name the REGEX
+    \\                      matches in full (repeatable)
+    \\  --link LIB          emit `@link("LIB")`
+    \\  --pub               make the declarations `pub` (default `pub(package)`)
+    \\
+    \\  every type the bound declarations reach is bound too; declarations Charmi
+    \\  cannot express are skipped with a `// skipped:` comment
+    \\  libclang: CHARMI_LIBCLANG, the PyPI wheel (`uv sync --group bindgen`),
+    \\  ctypes.util.find_library("clang"), then /usr/lib/llvm-*/lib
+    \\  exit status: 0 written, 1 the header has errors (nothing written), 2 usage
+    \\  errors or no libclang
+    \\
+
+fn oom(r: mem.AllocError!void) Abort!void { strs.oom(r) }
+
+/// The parsed command line: options (strings of `st`), the patterns, the
+/// error format and `--help`.
+const Args = linear struct {
+    st: Strs,
+    opts: walk.Options,
+    clang_args: Words,
+    allow: Words,
+    block: Words,
+    short: bool,
+    help: bool,
+}
+
+fn args_deinit(a: Args) void {
+    let Args { st, clang_args, allow, block, .. } = a
+    st.deinit()
+    clang_args.deinit()
+    allow.deinit()
+    block.deinit()
+}
+
+// `[A-Za-z0-9_][A-Za-z0-9_.+-]*`
+fn is_library_name(s: []u8) bool {
+    if s.len == 0 { return false }
+    var i: usize = 0
+    while i < s.len {
+        let c = s[i]
+        let word = (c >= 97 and c <= 122) or
+            (c >= 65 and c <= 90) or
+            (c >= 48 and c <= 57) or
+            c == 95
+        if not word and (i == 0 or not (c == 46 or c == 43 or c == 45)) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+fn msg3(m: &mut List(u8), a: []u8, b: []u8, c: []u8) Abort!void {
+    strs.add(m, a)?
+    strs.add(m, b)?
+    strs.add(m, c)
+}
+
+// port: bindgen.UsageError
+// port: bindgen.take
+// port: bindgen.parse_args
+/// Parses `argv` into `a`; true on a usage error (its message in `msg`).
+fn parse_args(argv: [][]u8, a: &mut Args, msg: &mut List(u8)) Abort!bool {
+    var fmt: []u8 = "human"
+    var headers = List([]u8).init(heap.page())
+    errdefer headers.deinit()
+    var i: usize = 0
+    while i < argv.len {
+        let arg = argv[i]
+        var value: []u8 = ""
+        var flag = arg
+        let eq = mem.index_of(u8, arg, 61)
+        if mem.starts_with(u8, arg, "--") and eq.is_some() {
+            let k = eq ?? 0
+            flag = arg.slice(0, k) ?? arg
+            value = arg.slice(k +% 1, arg.len) ?? ""
+            if value.len == 0 {
+                msg3(msg, "`", flag, "` needs a value")?
+                headers.deinit()
+                return Ok(true)
+            }
+        } else if strs.eq(arg, "-o") or
+            strs.eq(arg, "--target") or
+            strs.eq(arg, "--clang-arg") or
+            strs.eq(arg, "--allow") or
+            strs.eq(arg, "--block") or
+            strs.eq(arg, "--link") or
+            strs.eq(arg, "--error-format") {
+            if i +% 1 >= argv.len {
+                msg3(msg, "`", arg, "` needs a value")?
+                headers.deinit()
+                return Ok(true)
+            }
+            value = match argv.get(i +% 1) { Some(v) => *v, None => "" }
+            i = i +% 1
+        }
+        if strs.eq(arg, "-h") or strs.eq(arg, "--help") {
+            a.help = true
+        } else if strs.eq(flag, "-o") {
+            a.opts.output = a.st.add(value)?
+        } else if strs.eq(flag, "--target") {
+            a.opts.target = a.st.add(value)?
+        } else if strs.eq(flag, "--clang-arg") {
+            a.clang_args.push(a.st.add(value)?)?
+        } else if strs.eq(flag, "--allow") or strs.eq(flag, "--block") {
+            var err = List(u8).init(heap.page())
+            errdefer err.deinit()
+            match regex.compile(value, &mut err)? {
+                regex.Compiled.Ok(re) => re.deinit(),
+                regex.Compiled.Err => {
+                    strs.add(msg, "`")?
+                    strs.add(msg, flag)?
+                    strs.add(msg, " ")?
+                    strs.add(msg, value)?
+                    strs.add(msg, "` is not a valid regular expression: ")?
+                    strs.add(msg, err.as_slice())?
+                    err.deinit()
+                    headers.deinit()
+                    return Ok(true)
+                },
+            }
+            err.deinit()
+            let s = a.st.add(value)?
+            if strs.eq(flag, "--allow") { a.allow.push(s)? } else { a.block.push(s)? }
+        } else if strs.eq(flag, "--link") {
+            if not is_library_name(value) {
+                msg3(
+                    msg,
+                    "`--link ",
+                    value,
+                    "` must be a library name such as `z` (it becomes @link)",
+                )?
+                headers.deinit()
+                return Ok(true)
+            }
+            a.opts.link = a.st.add(value)?
+        } else if strs.eq(flag, "--pub") and value.len == 0 {
+            a.opts.pub_ = true
+        } else if strs.eq(flag, "--error-format") {
+            fmt = value
+        } else if mem.starts_with(u8, arg, "-") and not strs.eq(arg, "-") {
+            msg3(msg, "unknown option `", arg, "`")?
+            headers.deinit()
+            return Ok(true)
+        } else {
+            oom(headers.push(arg))?
+        }
+        i = i +% 1
+    }
+    if a.help {
+        headers.deinit()
+        return Ok(false)
+    }
+    if not strs.eq(fmt, "human") and not strs.eq(fmt, "short") {
+        msg3(msg, "invalid --error-format `", fmt, "` (expected human or short)")?
+        headers.deinit()
+        return Ok(true)
+    }
+    a.short = strs.eq(fmt, "short")
+    if headers.len() != 1 {
+        strs.add(
+            msg,
+            if headers.len() == 0 { "expected one HEADER" } else { "expected a single HEADER" },
+        )?
+        headers.deinit()
+        return Ok(true)
+    }
+    let h0: []u8 = match headers.get(0) { Some(h) => *h, None => "" }
+    a.opts.header = a.st.add(h0)?
+    headers.deinit()
+    let t = a.st.get(a.opts.target)
+    if t.len > 0 and targets.arch_of_triple(t) == targets.NO_ARCH {
+        msg3(msg, "unsupported --target `", t, "` (x86_64-* or aarch64-*)")?
+        return Ok(true)
+    }
+    a.opts.has_allow = a.allow.len() > 0
+    a.opts.has_block = a.block.len() > 0
+    Ok(false)
+}
+
+// One regex for a list of patterns: `(?:p1)|(?:p2)|..` (each compiled on
+// its own when parsed), whose fullmatch is any pattern's.
+fn combined(st: &Strs, pats: &Words) Abort!?Regex {
+    if pats.len() == 0 { return Ok(None) }
+    var src = List(u8).init(heap.page())
+    errdefer src.deinit()
+    var k: usize = 0
+    while k < pats.len() {
+        if k > 0 { strs.add(&mut src, "|")? }
+        strs.add(&mut src, "(?:")?
+        strs.add(&mut src, st.get(pats.at(k)))?
+        strs.add(&mut src, ")")?
+        k = k +% 1
+    }
+    var err = List(u8).init(heap.page())
+    errdefer err.deinit()
+    let r = regex.compile(src.as_slice(), &mut err)?
+    err.deinit()
+    src.deinit()
+    match r {
+        regex.Compiled.Ok(re) => Ok(Some(re)),
+        regex.Compiled.Err => Err(Abort.Internal),
+    }
+}
+
+// port: bindgen.clang_arguments
+fn clang_arguments(
+    env: &Env,
+    st: &mut Strs,
+    opts: &walk.Options,
+    extra: &Words,
+    out: &mut Words,
+) Abort!void {
+    out.push(st.add("-x")?)?
+    out.push(st.add("c")?)?
+    out.push(st.add("-std=gnu17")?)?
+    let host = targets.host_triple_guess()
+    var cross = false
+    if opts.target.len > 0 {
+        let t = st.get(opts.target)
+        cross = targets.arch_of_triple(t) != targets.arch_of_triple(host) or
+            targets.os_of_triple(t) != targets.os_of_triple(host)
+        out.push(st.add("-target")?)?
+        out.push(opts.target)?
+    }
+    clang_env.include_args(env, st, cross, out)?
+    for s in extra.items.iter() { out.push(*s)? }
+    Ok({})
+}
+
+// port: bindgen.error_span
+/// The span of clang's error at `line`:`col` of `path` (a file of `ds`).
+fn error_span(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    line: u32,
+    col: u32,
+) Abort!?diagnostics.Span {
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    match env.fs().read_into(path, &mut text) {
+        Ok(_) => {},
+        Err(_) => {
+            text.deinit()
+            return Ok(None)
+        },
+    }
+    // Line starts.
+    var starts = List(usize).init(heap.page())
+    errdefer starts.deinit()
+    oom(starts.push(0))?
+    let b = text.as_slice()
+    var i: usize = 0
+    while i < b.len {
+        if b[i] == 10 { oom(starts.push(i +% 1))? }
+        i = i +% 1
+    }
+    if line < 1 or (line as usize) > starts.len() {
+        starts.deinit()
+        text.deinit()
+        return Ok(None)
+    }
+    let ls = *(starts.get((line as usize) -% 1) ?? &0)
+    var off = ls +% (if col > 1 { (col as usize) -% 1 } else { 0 })
+    if off > b.len { off = b.len }
+    let end = if off < b.len and b[off] != 10 { off +% 1 } else { off }
+    let fid = ds.add_file_bytes(path, b)?
+    starts.deinit()
+    text.deinit()
+    let o = u32.try_from(off) ?? return Err(Abort.Internal)
+    let e = u32.try_from(end) ?? return Err(Abort.Internal)
+    Ok(Some(diagnostics.span(fid, o, e)))
+}
+
+/// The outcome of `generate`.
+const Gen = enum {
+    Text,
+    ParseErrors,
+    NoLibclang,
+}
+
+// port: bindgen.generate
+/// The formatted module into `out` (Gen.Text), or the errors in `ds`.
+fn generate(env: &Env, a: Args, ds: &mut Diagnostics, out: &mut List(u8)) Abort!Gen {
+    let Args { st: st0, opts, clang_args, allow, block, .. } = a
+    var st = st0
+    errdefer st.deinit()
+    errdefer clang_args.deinit()
+    errdefer allow.deinit()
+    errdefer block.deinit()
+    var tried = Words.init(heap.page())
+    errdefer tried.deinit()
+    let lib = match clang_env.load(env, &mut st, &mut tried)? {
+        clang_env.LoadResult.Ok(l) => l.lib,
+        clang_env.LoadResult.Err(e) => {
+            let m = ds.mark()
+            ds.push("libclang is not available: ")?
+            ds.push(st.get(e.message))?
+            let msg = ds.since(m)
+            let id = ds.error("D006", msg, None, diagnostics.EMPTY)?
+            if e.tried_to > e.tried_from {
+                let m2 = ds.mark()
+                ds.push("tried ")?
+                var k = e.tried_from
+                while k < e.tried_to {
+                    if k > e.tried_from { ds.push(", ")? }
+                    ds.push(st.get(tried.at(k as usize)))?
+                    k = k +% 1
+                }
+                let n = ds.since(m2)
+                ds.add_note(id, n)?
+            }
+            for h in &clang_env.FIX_HINTS {
+                let m3 = ds.mark()
+                ds.push("to fix it: ")?
+                ds.push(h)?
+                let n = ds.since(m3)
+                ds.add_note(id, n)?
+            }
+            tried.deinit()
+            st.deinit()
+            clang_args.deinit()
+            allow.deinit()
+            block.deinit()
+            return Ok(Gen.NoLibclang)
+        },
+    }
+    tried.deinit()
+    var cargs = Words.init(heap.page())
+    errdefer cargs.deinit()
+    clang_arguments(env, &mut st, &opts, &clang_args, &mut cargs)?
+    clang_args.deinit()
+    let allow_re = combined(&st, &allow)?
+    allow.deinit()
+    let block_re = match combined(&st, &block) {
+        Ok(r) => r,
+        Err(e) => {
+            match allow_re { Some(r) => r.deinit(), None => {} }
+            cargs.deinit()
+            st.deinit()
+            block.deinit()
+            return Err(e)
+        },
+    }
+    block.deinit()
+    var w = walk.walker(lib, st, opts, allow_re, block_re, cargs)
+    let r = generate_in(env, &mut w, ds, out)
+    w.deinit()
+    r
+}
+
+fn generate_in(env: &Env, w: &mut walk.Walker, ds: &mut Diagnostics, out: &mut List(u8)) Abort!Gen {
+    if not walk.parse(w)? {
+        for e in w.errors.iter() {
+            let m = ds.mark()
+            ds.push("the C header does not parse: ")?
+            ds.push(w.st.get(e.message))?
+            let msg = ds.since(m)
+            let sp = error_span(env, ds, w.st.get(e.path), e.line, e.col)?
+            let lm = ds.mark()
+            ds.push("clang reports an error here")?
+            let label = ds.since(lm)
+            match ds.error("D007", msg, sp, label) {
+                Ok(_) => {},
+                Err(Abort.TooManyErrors) => break,
+                Err(x) => return Err(x),
+            }
+        }
+        return Ok(Gen.ParseErrors)
+    }
+    var order = List(u32).init(heap.page())
+    errdefer order.deinit()
+    walk.run(w, &mut order)?
+    emit.assign_names(w, order.as_slice())?
+    let target = if w.opts.target.len > 0 {
+        w.st.get(w.opts.target)
+    } else {
+        targets.host_triple_guess()
+    }
+    let header = w.st.get(w.opts.header)
+    var i = header.len
+    while i > 0 and header[i -% 1] != 47 { i -= 1 }
+    let base = header.slice(i, header.len) ?? header
+    emit.render_module(w, order.as_slice(), base, target, out)?
+    order.deinit()
+    Ok(Gen.Text)
+}
+
+// port: bindgen.write_atomic
+/// Writes `text` to `path` through a temporary file in its directory.
+fn write_atomic(env: &Env, path: []u8, text: []u8) bool {
+    var tmp = List(u8).init(heap.page())
+    var i = path.len
+    while i > 0 and path[i -% 1] != 47 { i -= 1 }
+    let ok = tmp.extend_from_slice(path.slice(0, i) ?? "").is_ok() and
+        tmp.extend_from_slice(".bindgen-").is_ok()
+    var buf = List(u8).init(heap.page())
+    let ok2 = ok and
+        strs.add_i64(&mut buf, process.id() as i64).is_ok() and
+        tmp.extend_from_slice(buf.as_slice()).is_ok()
+    buf.deinit()
+    if not ok2 {
+        tmp.deinit()
+        return false
+    }
+    let wrote = env.fs().write_file(tmp.as_slice(), text).is_ok()
+    let done = wrote and env.fs().rename(tmp.as_slice(), path).is_ok()
+    if not done { _ = env.fs().remove_file(tmp.as_slice()) }
+    tmp.deinit()
+    done
+}
+
+// port: bindgen.main
+// port: bindgen.main_inner
+/// `charmc bindgen ARGS`: its exit status; output appended to `stdout`
+/// and `stderr`.
+pub fn main(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    var a = Args {
+        st: Strs.init(heap.page()),
+        opts: walk.Options {
+            header: strs.EMPTY,
+            target: strs.EMPTY,
+            link: strs.EMPTY,
+            pub_: false,
+            output: strs.EMPTY,
+            has_allow: false,
+            has_block: false,
+        },
+        clang_args: Words.init(heap.page()),
+        allow: Words.init(heap.page()),
+        block: Words.init(heap.page()),
+        short: false,
+        help: false,
+    }
+    var msg = List(u8).init(heap.page())
+    errdefer msg.deinit()
+    let bad = match parse_args(argv, &mut a, &mut msg) {
+        Ok(b) => b,
+        Err(e) => {
+            args_deinit(a)
+            return Err(e)
+        },
+    }
+    if bad {
+        args_deinit(a)
+        strs.add(stderr, "error: ")?
+        strs.add(stderr, msg.as_slice())?
+        strs.add(stderr, "\n\n")?
+        strs.add(stderr, USAGE)?
+        msg.deinit()
+        return Ok(2)
+    }
+    msg.deinit()
+    if a.help {
+        args_deinit(a)
+        strs.add(stdout, USAGE)?
+        return Ok(0)
+    }
+    let short = a.short
+    if not driver.is_file(env, a.st.get(a.opts.header)) {
+        var hm = List(u8).init(heap.page())
+        let okm = hm.extend_from_slice(a.st.get(a.opts.header)).is_ok()
+        args_deinit(a)
+        if not okm {
+            hm.deinit()
+            return Err(Abort.Internal)
+        }
+        let m = ds.mark()
+        let pushed = ds.push("cannot read C header `").is_ok() and
+            ds.push(hm.as_slice()).is_ok() and
+            ds.push("`").is_ok()
+        hm.deinit()
+        if not pushed { return Err(Abort.Internal) }
+        let t = ds.since(m)
+        _ = ds.error("D001", t, None, diagnostics.EMPTY)?
+        ds.render(short, stderr)?
+        return Ok(1)
+    }
+    var output = List(u8).init(heap.page())
+    if output.extend_from_slice(a.st.get(a.opts.output)).is_err() {
+        output.deinit()
+        args_deinit(a)
+        return Err(Abort.Internal)
+    }
+    errdefer output.deinit()
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    let g = generate(env, a, ds, &mut text)?
+    match g {
+        Gen.NoLibclang => {
+            ds.render(short, stderr)?
+            text.deinit()
+            output.deinit()
+            return Ok(2)
+        },
+        Gen.ParseErrors => {
+            ds.render(short, stderr)?
+            text.deinit()
+            output.deinit()
+            return Ok(1)
+        },
+        Gen.Text => {},
+    }
+    if output.len() == 0 {
+        strs.add(stdout, text.as_slice())?
+    } else if not write_atomic(env, output.as_slice(), text.as_slice()) {
+        strs.add(stderr, "error: cannot write `")?
+        strs.add(stderr, output.as_slice())?
+        strs.add(stderr, "`\n")?
+        text.deinit()
+        output.deinit()
+        return Ok(2)
+    }
+    text.deinit()
+    output.deinit()
+    Ok(0)
+}
+
+test "--link takes a library name" {
+    testing.expect(is_library_name("z") and is_library_name("stdc++") and is_library_name("gtk-3"))?
+    testing.expect(is_library_name("ssl.3"))?
+    testing.expect(
+        not is_library_name("-lz") and not is_library_name("") and not is_library_name("z;x"),
+    )?
+    testing.expect(
+        not is_library_name("a b") and not is_library_name("z)") and not is_library_name("\""),
+    )?
+}

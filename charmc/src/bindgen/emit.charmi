@@ -1,0 +1,1436 @@
+// bindgen.emit: Charmi source for the declarations bindgen.walk collected
+// (charmi0/bindgen/emit.py; decisions D-340, D-1434).
+//
+// `assign_names` gives every emitted declaration, field and parameter its
+// Charmi name, as charmi0 did: ordinary identifiers first, tags after
+// them, a name that is a keyword or built-in name, or is taken, gets a
+// trailing `_` and a `// renamed:` comment; an extern function cannot be
+// renamed, so such a function is skipped instead.
+//
+// `render` writes the module.  charmi0 then ran the text through
+// `charmi0 fmt`; charmc has no formatter port yet, so the emitter lays
+// each construct out itself (D-1434): every construct bindgen writes is
+// one line of the canonical layout unless it is wider than 100 columns,
+// and then it is printed with the formatter's own rules (a small
+// Wadler-style document printer, `Doc`, built the way charmi0's
+// fmt/printer.py builds these constructs): bracketed lists break one
+// element per line with a trailing comma, a `comptime if` breaks its
+// block, a binary operator chain breaks after the operator, and a `const`
+// whose value is a plain atom breaks after `=`.
+
+import bindgen.strs
+import bindgen.strs.S
+import bindgen.strs.Strs
+import bindgen.walk
+import bindgen.walk.CType
+import bindgen.walk.Decl
+import bindgen.walk.NONE
+import bindgen.walk.Walker
+import diagnostics.Abort
+import lexer
+import resolve
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+import support.pyfloat
+import support.sort
+import types
+
+// from: bindgen.emit.EXTRA_RESERVED
+const EXTRA_RESERVED: [6][]u8 = ["_", "Self", "Range", "Vector", "Option", "Result"]
+
+fn oom(r: mem.AllocError!void) Abort!void { strs.oom(r) }
+
+fn is_keyword(name: []u8) bool {
+    if name.len == 0 { return false }
+    for k in &lexer.KEYWORDS {
+        if mem.eql(u8, k, name) { return true }
+    }
+    false
+}
+
+fn in_list(name: []u8, xs: [][]u8) bool {
+    for x in xs {
+        if mem.eql(u8, x, name) { return true }
+    }
+    false
+}
+
+// port: bindgen.emit.is_reserved
+pub fn is_reserved(name: []u8) bool {
+    is_keyword(name) or
+        types.primitive(name).is_some() or
+        in_list(name, &resolve.BUILTIN_VARIANT_NAMES) or
+        in_list(name, &EXTRA_RESERVED)
+}
+
+// Why a name differs (charmi0's `why` strings), as codes: a returned
+// slice would tie the caller's borrows to the name it was computed from.
+const W_NONE: u8 = 0
+const W_NOT_IDENT: u8 = 1
+const W_KEYWORD: u8 = 2
+const W_TYPE: u8 = 3
+const W_NAME: u8 = 4
+const W_TAKEN: u8 = 5
+
+fn why_text(w: u8) []u8 {
+    match w {
+        1 => "not a Charmi identifier",
+        2 => "a Charmi keyword",
+        3 => "a Charmi built-in type",
+        4 => "a Charmi built-in name",
+        5 => "the name is taken",
+        _ => "",
+    }
+}
+
+// port: bindgen.emit.why_reserved
+fn why_reserved(name: []u8) u8 {
+    if is_keyword(name) { return W_KEYWORD }
+    if types.primitive(name).is_some() { return W_TYPE }
+    W_NAME
+}
+
+fn is_ident_char(c: u8) bool {
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or (c >= 48 and c <= 57)
+}
+
+// port: bindgen.emit.charmi_ident
+/// `name` with every character (code point) that cannot be in a Charmi
+/// identifier replaced by `_`, appended to `out`.
+fn charmi_ident(name: []u8, out: &mut List(u8)) Abort!void {
+    let start = out.len()
+    var i: usize = 0
+    while i < name.len {
+        let c = name[i]
+        if is_ident_char(c) {
+            oom(out.push(c))?
+            i = i +% 1
+            continue
+        }
+        oom(out.push(95))?
+        // One `_` per code point: skip its continuation bytes.
+        i = i +% 1
+        if c >= 192 {
+            while i < name.len and (name[i] & 192) == 128 { i += 1 }
+        }
+    }
+    let first = out.get(start)
+    let needs = match first {
+        None => true,
+        Some(b) => *b >= 48 and *b <= 57,
+    }
+    if needs {
+        match out.insert(start, 95) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    }
+    Ok({})
+}
+
+// port: bindgen.emit.Names
+// port: bindgen.emit.Names.__init__
+/// The Charmi names taken so far (charmi0's `Names.taken`).
+const Names = linear struct {
+    taken: walk.StrIndex,
+
+    fn deinit(self: Self) void {
+        let Names { taken } = self
+        taken.deinit()
+    }
+}
+
+// port: bindgen.emit.Names.claim
+/// The Charmi name for C `name` and the reason it differs ("" if not).
+fn claim(st: &mut Strs, taken: &mut walk.StrIndex, name: S) Abort!(S, u8) {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    charmi_ident(st.get(name), &mut out)?
+    var why = W_NONE
+    if not mem.eql(u8, out.as_slice(), st.get(name)) {
+        why = W_NOT_IDENT
+    } else if is_reserved(out.as_slice()) {
+        why = why_reserved(out.as_slice())
+        oom(out.push(95))?
+    }
+    while taken.get(st, out.as_slice()).is_some() or is_reserved(out.as_slice()) {
+        if why == W_NONE { why = W_TAKEN }
+        oom(out.push(95))?
+    }
+    let s = st.add(out.as_slice())?
+    out.deinit()
+    taken.put(st, s, 0)?
+    Ok((s, why))
+}
+
+// "renamed: C `C_NAME` is `NAME` (WHY)"
+fn renamed(st: &mut Strs, shown_pre: []u8, c_name: S, name: S, why: u8) Abort!S {
+    let m = st.mark()
+    st.push("renamed: C `")?
+    st.push(shown_pre)?
+    st.push_s(c_name)?
+    st.push("` is `")?
+    st.push_s(name)?
+    st.push("` (")?
+    st.push(why_text(why))?
+    st.push(")")?
+    Ok(st.since(m))
+}
+
+// port: bindgen.emit.local_names
+/// Fields (`fields` true) or parameters `[from, to)`: unique within their
+/// list, never reserved.
+fn local_names(w: &mut Walker, fields: bool, from: u32, to: u32) Abort!void {
+    var seen = walk.StrIndex.init(heap.page())
+    errdefer seen.deinit()
+    var k = from
+    while k < to {
+        let c_name = if fields {
+            (*(w.fields.get(k as usize) ?? return Err(Abort.Internal))).c_name
+        } else {
+            (*(w.params.get(k as usize) ?? return Err(Abort.Internal))).c_name
+        }
+        var out = List(u8).init(heap.page())
+        errdefer out.deinit()
+        charmi_ident(w.st.get(c_name), &mut out)?
+        var why = W_NONE
+        if not mem.eql(u8, out.as_slice(), w.st.get(c_name)) {
+            why = W_NOT_IDENT
+        } else if is_reserved(out.as_slice()) {
+            why = why_reserved(out.as_slice())
+            oom(out.push(95))?
+        }
+        while seen.get(&w.st, out.as_slice()).is_some() or is_reserved(out.as_slice()) {
+            if why == W_NONE { why = W_TAKEN }
+            oom(out.push(95))?
+        }
+        let name = w.st_mut().add(out.as_slice())?
+        out.deinit()
+        seen.put(&w.st, name, 0)?
+        var note = strs.EMPTY
+        if not w.st.eq(name, c_name) { note = renamed(w.st_mut(), "", c_name, name, why)? }
+        if fields {
+            match w.fields_mut().get_mut(k as usize) {
+                Some(f) => {
+                    f.name = name
+                    f.note = note
+                },
+                None => {},
+            }
+        } else {
+            match w.params_mut().get_mut(k as usize) {
+                Some(p) => {
+                    p.name = name
+                    p.note = note
+                },
+                None => {},
+            }
+        }
+        k = k +% 1
+    }
+    seen.deinit()
+    Ok({})
+}
+
+// port: bindgen.emit.emitted
+fn emitted(d: &Decl) bool { d.status == walk.ST_OK or d.status == walk.ST_OPAQUE }
+
+fn dmut(w: &mut Walker, id: u32) Abort!&mut Decl {
+    match w.decls_mut().get_mut(id as usize) { Some(d) => Ok(d), None => Err(Abort.Internal) }
+}
+
+fn dget(w: &Walker, id: u32) Abort!Decl {
+    match w.decls.get(id as usize) { Some(d) => Ok(*d), None => Err(Abort.Internal) }
+}
+
+// port: bindgen.emit.claim_into
+fn claim_into(w: &mut Walker, taken: &mut walk.StrIndex, id: u32, tag: []u8) Abort!void {
+    let d = dget(w, id)?
+    let (n, why) = claim(w.st_mut(), taken, d.c_name)?
+    var note = d.note
+    if why != W_NONE {
+        var pre = List(u8).init(heap.page())
+        errdefer pre.deinit()
+        if tag.len > 0 {
+            strs.add(&mut pre, tag)?
+            strs.add(&mut pre, " ")?
+        }
+        let r = renamed(w.st_mut(), pre.as_slice(), d.c_name, n, why)?
+        pre.deinit()
+        let m = w.st_mut().mark()
+        w.st_mut().push("// ")?
+        w.st_mut().push_s(r)?
+        w.st_mut().push("\n")?
+        note = w.st_mut().since(m)
+    }
+    let x = dmut(w, id)?
+    x.name = n
+    x.note = note
+    Ok({})
+}
+
+// port: bindgen.emit.assign_names
+/// Names every declaration of `order` (the walk's source order).
+pub fn assign_names(w: &mut Walker, order: []u32) Abort!void {
+    var taken = walk.StrIndex.init(heap.page())
+    errdefer taken.deinit()
+    // Ordinary identifiers first: functions, typedefs, enumerators.
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_FUNC and d.status == walk.ST_OK {
+            var out = List(u8).init(heap.page())
+            errdefer out.deinit()
+            charmi_ident(w.st.get(d.c_name), &mut out)?
+            let same = mem.eql(u8, out.as_slice(), w.st.get(d.c_name))
+            out.deinit()
+            if not same {
+                let p = w
+                    .st_mut()
+                    .add(
+                        "its name is not a Charmi identifier and an extern's Charmi name is its C symbol",
+                    )?
+                let x = dmut(w, id)?
+                x.status = walk.ST_SKIPPED
+                x.problem = p
+                continue
+            }
+            if is_reserved(w.st.get(d.c_name)) {
+                let m = w.st_mut().mark()
+                w.st_mut().push("its name is ")?
+                let wr = why_reserved(w.st.get(d.c_name))
+                w.st_mut().push(why_text(wr))?
+                w.st_mut().push(" and an extern's Charmi name is its C symbol")?
+                let p = w.st_mut().since(m)
+                let x = dmut(w, id)?
+                x.status = walk.ST_SKIPPED
+                x.problem = p
+                continue
+            }
+            let (n, _) = claim(w.st_mut(), &mut taken, d.c_name)?
+            dmut(w, id)?.name = n
+            local_names(w, false, d.pfrom, d.pto)?
+        }
+    }
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_TYPEDEF and emitted(&d) { claim_into(w, &mut taken, id, "")? }
+    }
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_ENUM and d.status == walk.ST_OK {
+            var k = d.cfrom
+            while k < d.cto {
+                let c = *(w.consts.get(k as usize) ?? return Err(Abort.Internal))
+                let (n, why) = claim(w.st_mut(), &mut taken, c.c_name)?
+                match w.consts_mut().get_mut(k as usize) { Some(cc) => { cc.name = n }, None => {} }
+                if why != W_NONE {
+                    let r = renamed(w.st_mut(), "", c.c_name, n, why)?
+                    let old = dget(w, id)?.note
+                    let m = w.st_mut().mark()
+                    w.st_mut().push_s(old)?
+                    w.st_mut().push("// ")?
+                    w.st_mut().push_s(r)?
+                    w.st_mut().push("\n")?
+                    let note = w.st_mut().since(m)
+                    dmut(w, id)?.note = note
+                }
+                k = k +% 1
+            }
+        }
+    }
+    // Tags.
+    for id in order {
+        let d = dget(w, id)?
+        if (d.kind == walk.K_RECORD or d.kind == walk.K_ENUM) and emitted(&d) and not d.anonymous {
+            let what: []u8 = if d.kind == walk.K_ENUM {
+                "enum"
+            } else if d.is_union {
+                "union"
+            } else {
+                "struct"
+            }
+            claim_into(w, &mut taken, id, what)?
+        }
+    }
+    // Anonymous records, parents first.
+    var count: u32 = 0
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_RECORD and d.anonymous and emitted(&d) {
+            let m = w.st_mut().mark()
+            var parent_named = false
+            if d.parent != NONE {
+                let p = dget(w, d.parent)?
+                if p.name.len > 0 { parent_named = true }
+            }
+            if parent_named {
+                let p = dget(w, d.parent)?
+                w.st_mut().push_s(p.name)?
+                w.st_mut().push("_")?
+                w.st_mut().push_s(d.parent_field)?
+            } else {
+                w.st_mut().push("anon")?
+                w.st_mut().push_u64(count as u64)?
+                count = count +% 1
+            }
+            let base = w.st_mut().since(m)
+            let (n, _) = claim(w.st_mut(), &mut taken, base)?
+            dmut(w, id)?.name = n
+        }
+    }
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_RECORD and emitted(&d) { local_names(w, true, d.ffrom, d.fto)? }
+    }
+    // Macros last: a macro naming the same thing as a declaration yields.
+    for id in order {
+        let d = dget(w, id)?
+        if d.kind == walk.K_MACRO and d.status == walk.ST_OK { claim_into(w, &mut taken, id, "")? }
+    }
+    taken.deinit()
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// The document printer (charmi0/fmt/doc.py, the parts bindgen's output needs)
+
+const D_TEXT: u8 = 0
+const D_LINE: u8 = 1
+const D_SOFT: u8 = 2
+const D_GROUP: u8 = 3
+const D_INDENT: u8 = 4
+const D_IFBREAK: u8 = 5
+const D_CONCAT: u8 = 6
+
+const WIDTH: i64 = 100
+
+const DNode = struct {
+    kind: u8,
+    at: u32,
+    len: u32,
+    from: u32,
+    to: u32,
+}
+
+/// A document under construction: nodes, their children and their texts.
+pub const Doc = linear struct {
+    nodes: List(DNode),
+    kids: List(u32),
+    text: List(u8),
+
+    pub fn init() Doc {
+        Doc {
+            nodes: List(DNode).init(heap.page()),
+            kids: List(u32).init(heap.page()),
+            text: List(u8).init(heap.page())
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Doc { nodes, kids, text } = self
+        nodes.deinit()
+        kids.deinit()
+        text.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.nodes.clear()
+        self.kids.clear()
+        self.text.clear()
+    }
+}
+
+fn n32(n: usize) Abort!u32 {
+    match u32.try_from(n) { Some(v) => Ok(v), None => Err(Abort.Internal) }
+}
+
+fn mk(d: &mut Doc, kind: u8, at: u32, len: u32, kids: []u32) Abort!u32 {
+    let from = n32(d.kids.len())?
+    oom(d.kids.extend_from_slice(kids))?
+    let to = n32(d.kids.len())?
+    let id = n32(d.nodes.len())?
+    oom(d.nodes.push(DNode { kind: kind, at: at, len: len, from: from, to: to }))?
+    Ok(id)
+}
+
+fn text(d: &mut Doc, s: []u8) Abort!u32 {
+    let at = n32(d.text.len())?
+    oom(d.text.extend_from_slice(s))?
+    let none: [0]u32 = []
+    mk(d, D_TEXT, at, n32(s.len)?, &none)
+}
+
+fn line(d: &mut Doc) Abort!u32 {
+    let none: [0]u32 = []
+    mk(d, D_LINE, 0, 0, &none)
+}
+
+fn softline(d: &mut Doc) Abort!u32 {
+    let none: [0]u32 = []
+    mk(d, D_SOFT, 0, 0, &none)
+}
+
+fn group(d: &mut Doc, kids: []u32) Abort!u32 { mk(d, D_GROUP, 0, 0, kids) }
+
+fn indent(d: &mut Doc, kids: []u32) Abort!u32 { mk(d, D_INDENT, 0, 0, kids) }
+
+fn concat(d: &mut Doc, kids: []u32) Abort!u32 { mk(d, D_CONCAT, 0, 0, kids) }
+
+fn if_break(d: &mut Doc, kids: []u32) Abort!u32 { mk(d, D_IFBREAK, 0, 0, kids) }
+
+fn node(d: &Doc, id: u32) DNode {
+    *(d.nodes.get(id as usize) ?? &DNode { kind: D_CONCAT, at: 0, len: 0, from: 0, to: 0 })
+}
+
+fn kid(d: &Doc, k: u32) u32 { *(d.kids.get(k as usize) ?? &0) }
+
+fn node_text(d: &Doc, n: DNode) []u8 {
+    let a = n.at as usize
+    d.text.as_slice().slice(a, a +% (n.len as usize)) ?? ""
+}
+
+// The width of `s` in code points (charmi0 counted `len(str)`).
+fn width_of(s: []u8) i64 {
+    var n: i64 = 0
+    for c in s {
+        if (c & 192) != 128 { n = n +% 1 }
+    }
+    n
+}
+
+const MODE_BREAK: u8 = 1
+const MODE_FLAT: u8 = 2
+
+const Cmd = struct {
+    ind: i64,
+    mode: u8,
+    id: u32,
+}
+
+// `Printer.fits`: does `next` fit in `width` columns up to the first
+// newline, the commands `rest` after it?
+fn fits(d: &Doc, next: Cmd, rest: &List(Cmd), width0: i64) Abort!bool {
+    var width = width0
+    var rest_idx = rest.len()
+    var cmds = List(Cmd).init(heap.page())
+    errdefer cmds.deinit()
+    oom(cmds.push(next))?
+    var result = false
+    while width >= 0 {
+        let c = match cmds.pop() {
+            Some(c) => c,
+            None => {
+                if rest_idx == 0 {
+                    result = true
+                    break
+                }
+                rest_idx -= 1
+                oom(cmds.push(*(rest.get(rest_idx) ?? return Err(Abort.Internal))))?
+                continue
+            },
+        }
+        let n = node(d, c.id)
+        if n.kind == D_TEXT {
+            width = width -% width_of(node_text(d, n))
+        } else if n.kind == D_CONCAT or n.kind == D_INDENT or n.kind == D_GROUP {
+            var j = n.to
+            while j > n.from {
+                j -= 1
+                oom(cmds.push(Cmd { ind: c.ind, mode: c.mode, id: kid(d, j) }))?
+            }
+        } else if n.kind == D_IFBREAK {
+            if c.mode == MODE_BREAK {
+                var j = n.to
+                while j > n.from {
+                    j -= 1
+                    oom(cmds.push(Cmd { ind: c.ind, mode: c.mode, id: kid(d, j) }))?
+                }
+            }
+        } else if n.kind == D_LINE {
+            if c.mode == MODE_BREAK {
+                result = true
+                break
+            }
+            width = width -% 1
+        } else if c.mode == MODE_BREAK {
+            result = true
+            break
+        }
+    }
+    cmds.deinit()
+    Ok(result)
+}
+
+/// Prints document `root` starting at column `ind` (the indentation
+/// already written) into `out`.
+fn render(d: &Doc, root: u32, ind: i64, out: &mut List(u8)) Abort!void {
+    var cmds = List(Cmd).init(heap.page())
+    errdefer cmds.deinit()
+    oom(cmds.push(Cmd { ind: ind, mode: MODE_BREAK, id: root }))?
+    var col = ind
+    loop {
+        let c = cmds.pop() ?? break
+        let n = node(d, c.id)
+        if n.kind == D_TEXT {
+            let s = node_text(d, n)
+            oom(out.extend_from_slice(s))?
+            col = col +% width_of(s)
+        } else if n.kind == D_CONCAT {
+            var j = n.to
+            while j > n.from {
+                j -= 1
+                oom(cmds.push(Cmd { ind: c.ind, mode: c.mode, id: kid(d, j) }))?
+            }
+        } else if n.kind == D_INDENT {
+            var j = n.to
+            while j > n.from {
+                j -= 1
+                oom(cmds.push(Cmd { ind: c.ind +% 4, mode: c.mode, id: kid(d, j) }))?
+            }
+        } else if n.kind == D_GROUP {
+            var mode = MODE_FLAT
+            if c.mode != MODE_FLAT {
+                let body = Cmd { ind: c.ind, mode: MODE_FLAT, id: c.id }
+                if not fits(d, body, &cmds, WIDTH -% col)? { mode = MODE_BREAK }
+            }
+            var j = n.to
+            while j > n.from {
+                j -= 1
+                oom(cmds.push(Cmd { ind: c.ind, mode: mode, id: kid(d, j) }))?
+            }
+        } else if n.kind == D_IFBREAK {
+            if c.mode == MODE_BREAK {
+                var j = n.to
+                while j > n.from {
+                    j -= 1
+                    oom(cmds.push(Cmd { ind: c.ind, mode: c.mode, id: kid(d, j) }))?
+                }
+            }
+        } else {
+            if c.mode == MODE_FLAT {
+                if n.kind == D_LINE {
+                    oom(out.push(32))?
+                    col = col +% 1
+                }
+                continue
+            }
+            // A newline at the command's indentation (trailing blanks dropped).
+            while out.len() > 0 and *(out.last() ?? &0) == 32 { _ = out.pop() }
+            oom(out.push(10))?
+            var k: i64 = 0
+            while k < c.ind {
+                oom(out.push(32))?
+                k = k +% 1
+            }
+            col = c.ind
+        }
+    }
+    cmds.deinit()
+    Ok({})
+}
+
+// `open e1, e2, .. close` (printer.bracket_list, kind "call"): one line
+// when it fits, else one element per line at +4 with a trailing comma
+// (none after `...`).
+fn bracket_list(d: &mut Doc, entries: []u32, variadic_last: bool) Abort!u32 {
+    if entries.len == 0 { return text(d, "()") }
+    var body = List(u32).init(heap.page())
+    errdefer body.deinit()
+    var k: usize = 0
+    while k < entries.len {
+        if k > 0 { oom(body.push(line(d)?))? }
+        oom(body.push(entries[k]))?
+        if k +% 1 < entries.len { oom(body.push(text(d, ",")?))? }
+        k = k +% 1
+    }
+    if not variadic_last {
+        let comma = text(d, ",")?
+        let one: [1]u32 = [comma]
+        oom(body.push(if_break(d, &one)?))?
+    }
+    let inner = concat(d, body.as_slice())?
+    body.deinit()
+    let s1 = softline(d)?
+    let ind_kids: [2]u32 = [s1, inner]
+    let ind = indent(d, &ind_kids)?
+    let open = text(d, "(")?
+    let s2 = softline(d)?
+    let close = text(d, ")")?
+    let g: [4]u32 = [open, ind, s2, close]
+    group(d, &g)
+}
+
+// ---------------------------------------------------------------------------
+// The emitter
+
+// port: bindgen.emit.Emitter
+// port: bindgen.emit.Emitter.__init__
+const Em = struct {
+    vis: []u8,
+}
+
+// port: bindgen.emit.Emitter.type_name
+fn type_name(w: &Walker, key: u32) S {
+    let d = *(w.decls.get(key as usize) ?? return strs.EMPTY)
+    if d.kind == walk.K_TYPEDEF and d.status == walk.ST_OMITTED and d.alias_target != NONE {
+        let t = *(w.decls.get(d.alias_target as usize) ?? return strs.EMPTY)
+        return t.name
+    }
+    d.name
+}
+
+// port: bindgen.emit.Emitter.ty
+/// The document of mapped type `id`.
+@recursive(max_depth = 400)
+fn ty(w: &Walker, d: &mut Doc, id: u32) Abort!u32 {
+    let t = *(w.ty(id) ?? return Err(Abort.Internal))
+    if t.kind == walk.T_PRIM { return text(d, walk.prim_name(t.prim)) }
+    if t.kind == walk.T_NAMED { return text(d, w.st.get(type_name(w, t.key))) }
+    if t.kind == walk.T_PTR {
+        let pre: []u8 = if t.nullable {
+            if t.mutable { "?*mut " } else { "?*" }
+        } else if t.mutable {
+            "*mut "
+        } else {
+            "*"
+        }
+        let a = text(d, pre)?
+        let b = ty(w, d, t.inner)?
+        let kids: [2]u32 = [a, b]
+        return concat(d, &kids)
+    }
+    if t.kind == walk.T_ARRAY {
+        var buf = List(u8).init(heap.page())
+        errdefer buf.deinit()
+        strs.add(&mut buf, "[")?
+        strs.add_i64(&mut buf, t.length)?
+        strs.add(&mut buf, "]")?
+        let a = text(d, buf.as_slice())?
+        buf.deinit()
+        let b = ty(w, d, t.inner)?
+        let kids: [2]u32 = [a, b]
+        return concat(d, &kids)
+    }
+    // A function pointer.
+    var parts = List(u32).init(heap.page())
+    errdefer parts.deinit()
+    var k = t.pfrom
+    while k < t.pto {
+        let p = *(w.ty_params.get(k as usize) ?? return Err(Abort.Internal))
+        oom(parts.push(ty(w, d, p)?))?
+        k = k +% 1
+    }
+    if t.variadic { oom(parts.push(text(d, "...")?))? }
+    let head = text(d, if t.nullable { "?extern \"c\" fn" } else { "extern \"c\" fn" })?
+    let list = bracket_list(d, parts.as_slice(), t.variadic)?
+    parts.deinit()
+    if t.result == NONE {
+        let kids: [2]u32 = [head, list]
+        return concat(d, &kids)
+    }
+    let sp = text(d, " ")?
+    let r = ty(w, d, t.result)?
+    let kids: [4]u32 = [head, list, sp, r]
+    concat(d, &kids)
+}
+
+// Renders `doc` from `root` at indentation `ind`, then a newline.
+fn put(out: &mut List(u8), d: &Doc, root: u32, ind: i64) Abort!void {
+    var k: i64 = 0
+    while k < ind {
+        oom(out.push(32))?
+        k = k +% 1
+    }
+    render(d, root, ind, out)?
+    oom(out.push(10))
+}
+
+fn put_line(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))?
+    oom(out.push(10))
+}
+
+// `VIS const NAME[: T] = VALUE` with printer.rhs: an atom value breaks
+// after `=`, another value follows ` = ` and breaks inside.
+fn const_line(out: &mut List(u8), d: &mut Doc, head: []u8, value: u32, atom: bool) Abort!void {
+    let h = text(d, head)?
+    let eq = text(d, " =")?
+    let root = if atom {
+        let ln = line(d)?
+        let ik: [2]u32 = [ln, value]
+        let ind = indent(d, &ik)?
+        let gk: [1]u32 = [ind]
+        let g = group(d, &gk)?
+        let kids: [3]u32 = [h, eq, g]
+        concat(d, &kids)?
+    } else {
+        let sp = text(d, " ")?
+        let kids: [4]u32 = [h, eq, sp, value]
+        concat(d, &kids)?
+    }
+    put(out, d, root, 0)?
+    d.clear()
+    Ok({})
+}
+
+// A mapped type is an atom of the formatter (a plain name) when it is a
+// primitive or a named declaration.
+fn is_atom_ty(w: &Walker, id: u32) bool {
+    let t = *(w.ty(id) ?? return false)
+    t.kind == walk.T_PRIM or t.kind == walk.T_NAMED
+}
+
+// port: bindgen.emit.Emitter.c_spelling
+fn c_spelling(w: &Walker, d: &Decl, out: &mut List(u8)) Abort!void {
+    let cn = w.st.get(d.c_name)
+    if d.kind == walk.K_RECORD or d.kind == walk.K_ENUM {
+        let what: []u8 = if d.kind == walk.K_RECORD {
+            if d.is_union { "union" } else { "struct" }
+        } else {
+            "enum"
+        }
+        if d.anonymous {
+            strs.add(out, "an anonymous ")?
+            return strs.add(out, what)
+        }
+        let key = w.st.get(d.key)
+        if strs.contains(key, "@EA@") or strs.contains(key, "@SA@") or strs.contains(key, "@UA@") {
+            strs.add(out, "typedef ")?
+            strs.add(out, cn)?
+            strs.add(out, " (an anonymous ")?
+            strs.add(out, what)?
+            return strs.add(out, ")")
+        }
+        strs.add(out, what)?
+        strs.add(out, " ")?
+        return strs.add(out, cn)
+    }
+    let pre: []u8 = if d.kind == walk.K_MACRO {
+        "macro "
+    } else if d.kind == walk.K_FUNC {
+        "function "
+    } else if d.kind == walk.K_VAR {
+        "variable "
+    } else {
+        "typedef "
+    }
+    strs.add(out, pre)?
+    strs.add(out, cn)
+}
+
+// port: bindgen.emit.Emitter.note_lines
+fn note_lines(out: &mut List(u8), note: []u8) Abort!void {
+    for ln in strs.split(note, 10) {
+        if ln.len > 0 { put_line(out, ln)? }
+    }
+    Ok({})
+}
+
+// port: bindgen.emit.Emitter.emission_order
+/// The declarations in source order, except that a typedef comes after
+/// every emitted record and typedef it names (D-340).
+fn emission_order(w: &Walker, decls: []u32, out: &mut List(u32)) Abort!void {
+    let n = w.decls.len()
+    var waiting = List(bool).init(heap.page())
+    errdefer waiting.deinit()
+    var missing = List(i64).init(heap.page())
+    errdefer missing.deinit()
+    var placed = List(bool).init(heap.page())
+    errdefer placed.deinit()
+    var deferred = List(bool).init(heap.page())
+    errdefer deferred.deinit()
+    var k: usize = 0
+    while k < n {
+        oom(waiting.push(false))?
+        oom(missing.push(-1))?
+        oom(placed.push(false))?
+        oom(deferred.push(false))?
+        k = k +% 1
+    }
+    for id in decls {
+        let d = *(w.decls.get(id as usize) ?? return Err(Abort.Internal))
+        if (d.kind == walk.K_RECORD or d.kind == walk.K_TYPEDEF) and emitted(&d) {
+            match waiting.get_mut(id as usize) { Some(x) => { *x = true }, None => {} }
+        }
+    }
+    // users[k]: the typedefs waiting for k, in order (pairs (dep, user)).
+    var pairs = List((u32, u32)).init(heap.page())
+    errdefer pairs.deinit()
+    for id in decls {
+        let d = *(w.decls.get(id as usize) ?? return Err(Abort.Internal))
+        if d.kind != walk.K_TYPEDEF or not emitted(&d) { continue }
+        var deps = List(u32).init(heap.page())
+        errdefer deps.deinit()
+        var u = d.ufrom
+        while u < d.uto {
+            let us = *(w.uses.get(u as usize) ?? return Err(Abort.Internal))
+            u = u +% 1
+            var kk = us.key
+            let dep = *(w.decls.get(kk as usize) ?? return Err(Abort.Internal))
+            if dep.kind == walk.K_TYPEDEF and
+                dep.status == walk.ST_OMITTED and
+                dep.alias_target != NONE {
+                kk = dep.alias_target
+            }
+            if kk != id and *(waiting.get(kk as usize) ?? &false) {
+                var dup = false
+                for x in deps.iter() {
+                    if *x == kk { dup = true }
+                }
+                if not dup { oom(deps.push(kk))? }
+            }
+        }
+        match missing.get_mut(id as usize) {
+            Some(x) => { *x = i64.try_from(deps.len()) ?? 0 },
+            None => {},
+        }
+        // `sorted(deps)`: by key string, as charmi0 sorted USRs.
+        oom(sort.sort_ctx(u32, Walker, &mut deps, w, key_less))?
+        for x in deps.iter() { oom(pairs.push((*x, id)))? }
+        deps.deinit()
+    }
+    for id in decls {
+        if *(placed.get(id as usize) ?? &false) { continue }
+        if *(missing.get(id as usize) ?? &0) > 0 {
+            match deferred.get_mut(id as usize) { Some(x) => { *x = true }, None => {} }
+            continue
+        }
+        var work = List(u32).init(heap.page())
+        errdefer work.deinit()
+        oom(work.push(id))?
+        var i: usize = 0
+        while i < work.len() {
+            let x = *(work.get(i) ?? return Err(Abort.Internal))
+            i = i +% 1
+            oom(out.push(x))?
+            match placed.get_mut(x as usize) { Some(p) => { *p = true }, None => {} }
+            for pr in pairs.iter() {
+                if pr.0 != x { continue }
+                let user = pr.1
+                let left = match missing.get_mut(user as usize) {
+                    Some(mm) => {
+                        *mm = *mm -% 1
+                        *mm
+                    },
+                    None => 0,
+                }
+                if left == 0 and
+                    *(deferred.get(user as usize) ?? &false) and
+                    not *(placed.get(user as usize) ?? &true) {
+                    oom(work.push(user))?
+                }
+            }
+        }
+        work.deinit()
+    }
+    for id in decls {
+        if not *(placed.get(id as usize) ?? &true) { oom(out.push(id))? }
+    }
+    pairs.deinit()
+    deferred.deinit()
+    placed.deinit()
+    missing.deinit()
+    waiting.deinit()
+    Ok({})
+}
+
+fn key_less(w: &Walker, a: &u32, b: &u32) bool {
+    let x = *(w.decls.get(*a as usize) ?? return false)
+    let y = *(w.decls.get(*b as usize) ?? return false)
+    sort.bytes_less(w.st.get(x.key), w.st.get(y.key))
+}
+
+// port: bindgen.emit.Emitter.render
+/// The module for the declarations `decls` (source order), the header's
+/// file name `base` and the target triple, appended to `out`.
+pub fn render_module(
+    w: &Walker,
+    decls: []u32,
+    base: []u8,
+    target: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let em = Em { vis: if w.opts.pub_ { "pub" } else { "pub(package)" } }
+    strs.add(out, "// generated by charmi0 bindgen from ")?
+    strs.add(out, base)?
+    strs.add(out, "; do not edit\n// target: ")?
+    strs.add(out, target)?
+    strs.add(out, " (each `comptime` block checks a layout against clang's)\n")?
+    strs.add(out, "// raw bindings: every call is `unsafe`; write safe wrappers by hand\n\n")?
+    var funcs = List(u8).init(heap.page())
+    errdefer funcs.deinit()
+    var doc = Doc.init()
+    errdefer doc.deinit()
+    var order = List(u32).init(heap.page())
+    errdefer order.deinit()
+    emission_order(w, decls, &mut order)?
+    for id in order.iter() {
+        let d = *(w.decls.get(*id as usize) ?? return Err(Abort.Internal))
+        if d.status == walk.ST_BLOCKED or d.status == walk.ST_OMITTED { continue }
+        if d.kind == walk.K_FUNC {
+            func(w, &em, &d, &mut doc, &mut funcs)?
+            continue
+        }
+        if d.status == walk.ST_SKIPPED {
+            strs.add(out, "// skipped: ")?
+            c_spelling(w, &d, out)?
+            strs.add(out, ": ")?
+            strs.add(out, w.st.get(d.problem))?
+            strs.add(out, "\n\n")?
+            continue
+        }
+        if d.kind == walk.K_RECORD {
+            record(w, &em, &d, &mut doc, out)?
+        } else if d.kind == walk.K_ENUM {
+            enum_(w, &em, &d, out)?
+        } else if d.kind == walk.K_TYPEDEF {
+            note_lines(out, w.st.get(d.note))?
+            strs.add(out, "/// C `typedef ")?
+            strs.add(out, w.st.get(d.c_name))?
+            strs.add(out, "`.\n")?
+            var head = List(u8).init(heap.page())
+            errdefer head.deinit()
+            strs.add(&mut head, em.vis)?
+            strs.add(&mut head, " const ")?
+            strs.add(&mut head, w.st.get(d.name))?
+            let v = ty(w, &mut doc, d.alias)?
+            const_line(out, &mut doc, head.as_slice(), v, is_atom_ty(w, d.alias))?
+            head.deinit()
+            strs.add(out, "\n")?
+        } else if d.kind == walk.K_MACRO {
+            macro(w, &em, &d, &mut doc, out)?
+        }
+    }
+    order.deinit()
+    doc.deinit()
+    let link = w.st.get(w.opts.link)
+    if link.len > 0 {
+        strs.add(out, "@link(\"")?
+        strs.add(out, link)?
+        strs.add(out, "\")\n")?
+    }
+    if funcs.len() > 0 {
+        strs.add(out, em.vis)?
+        strs.add(out, " extern \"c\" {\n")?
+        strs.add(out, funcs.as_slice())?
+        strs.add(out, "}\n")?
+    } else if link.len > 0 {
+        // charmi0's `{` and `}` lines, as its formatter joined them.
+        strs.add(out, em.vis)?
+        strs.add(out, " extern \"c\" {}\n")?
+    }
+    funcs.deinit()
+    // The formatter drops trailing blank lines.
+    while out.len() >= 2 {
+        let n = out.len()
+        let a = *(out.get(n -% 1) ?? &0)
+        let b = *(out.get(n -% 2) ?? &0)
+        if a == 10 and b == 10 { _ = out.pop() } else { break }
+    }
+    Ok({})
+}
+
+// port: bindgen.emit.Emitter.record
+fn record(w: &Walker, em: &Em, d: &Decl, doc: &mut Doc, out: &mut List(u8)) Abort!void {
+    note_lines(out, w.st.get(d.note))?
+    let name = w.st.get(d.name)
+    if d.status == walk.ST_OPAQUE {
+        if d.incomplete {
+            strs.add(out, "/// C `")?
+            c_spelling(w, d, out)?
+            strs.add(
+                out,
+                "`: incomplete in C, so opaque here -- use it only behind pointers (its size means nothing).\n",
+            )?
+        } else {
+            strs.add(out, "// skipped: ")?
+            c_spelling(w, d, out)?
+            strs.add(out, ": ")?
+            strs.add(out, w.st.get(d.problem))?
+            strs.add(out, "; emitted opaque -- use it only behind pointers.\n")?
+            doc_line(w, d, out)?
+            strs.add(out, " Opaque here.\n")?
+        }
+        strs.add(out, em.vis)?
+        strs.add(out, " const ")?
+        strs.add(out, name)?
+        strs.add(out, " = @repr(c) struct {}\n\n")?
+        return Ok({})
+    }
+    doc_line(w, d, out)?
+    strs.add(out, "\n")?
+    strs.add(out, em.vis)?
+    strs.add(out, " const ")?
+    strs.add(out, name)?
+    strs.add(out, if d.packed { " = @repr(c, packed) " } else { " = @repr(c) " })?
+    strs.add(out, if d.is_union { "union {\n" } else { "struct {\n" })?
+    var k = d.ffrom
+    while k < d.fto {
+        let f = *(w.fields.get(k as usize) ?? return Err(Abort.Internal))
+        k = k +% 1
+        if f.note.len > 0 {
+            strs.add(out, "    // ")?
+            put_line(out, w.st.get(f.note))?
+        }
+        var head = List(u8).init(heap.page())
+        errdefer head.deinit()
+        strs.add(&mut head, em.vis)?
+        strs.add(&mut head, " ")?
+        strs.add(&mut head, w.st.get(f.name))?
+        strs.add(&mut head, ": ")?
+        let h = text(doc, head.as_slice())?
+        head.deinit()
+        let t = ty(w, doc, f.ty)?
+        let c = text(doc, ",")?
+        let kids: [3]u32 = [h, t, c]
+        let root = concat(doc, &kids)?
+        put(out, doc, root, 4)?
+        doc.clear()
+    }
+    strs.add(out, "}\n\n")?
+    layout(w, d, doc, out)
+}
+
+// port: bindgen.emit.Emitter.doc
+fn doc_line(w: &Walker, d: &Decl, out: &mut List(u8)) Abort!void {
+    if d.anonymous and d.parent != NONE {
+        let p = *(w.decls.get(d.parent as usize) ?? return Err(Abort.Internal))
+        strs.add(out, "/// C: the anonymous ")?
+        strs.add(out, if d.is_union { "union" } else { "struct" })?
+        strs.add(out, " of `")?
+        strs.add(out, w.st.get(p.name))?
+        strs.add(out, ".")?
+        strs.add(out, w.st.get(d.parent_field))?
+        return strs.add(out, "`.")
+    }
+    strs.add(out, "/// C `")?
+    c_spelling(w, d, out)?
+    strs.add(out, "`.")
+}
+
+// One `comptime if LHS != RHS { @compile_error("MSG") }` line.
+fn layout_check(doc: &mut Doc, out: &mut List(u8), lhs: []u8, rhs: i64, msg: []u8) Abort!void {
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    let kw = text(doc, "comptime if ")?
+    let l = text(doc, lhs)?
+    let op = text(doc, " !=")?
+    let ln = line(doc)?
+    strs.add_i64(&mut b, rhs)?
+    let r = text(doc, b.as_slice())?
+    b.clear()
+    let ik: [3]u32 = [op, ln, r]
+    let ind = indent(doc, &ik)?
+    let ck: [2]u32 = [l, ind]
+    let cond = group(doc, &ck)?
+    let open = text(doc, " {")?
+    let ln1 = line(doc)?
+    let callee = text(doc, "@compile_error")?
+    strs.add(&mut b, "\"")?
+    strs.add(&mut b, msg)?
+    strs.add(&mut b, "\"")?
+    let arg = text(doc, b.as_slice())?
+    b.deinit()
+    let one: [1]u32 = [arg]
+    let args = bracket_list(doc, &one, false)?
+    let call_k: [2]u32 = [callee, args]
+    let call = concat(doc, &call_k)?
+    let bk: [2]u32 = [ln1, call]
+    let body = indent(doc, &bk)?
+    let ln2 = line(doc)?
+    let close = text(doc, "}")?
+    let all: [6]u32 = [kw, cond, open, body, ln2, close]
+    let root = group(doc, &all)?
+    put(out, doc, root, 4)?
+    doc.clear()
+    Ok({})
+}
+
+// port: bindgen.emit.Emitter.layout
+/// The `comptime` assertions of `d`'s C layout.
+fn layout(w: &Walker, d: &Decl, doc: &mut Doc, out: &mut List(u8)) Abort!void {
+    let n = w.st.get(d.name)
+    strs.add(out, "comptime {\n")?
+    var lhs = List(u8).init(heap.page())
+    errdefer lhs.deinit()
+    var msg = List(u8).init(heap.page())
+    errdefer msg.deinit()
+    strs.add(&mut lhs, n)?
+    strs.add(&mut lhs, ".size")?
+    strs.add(&mut msg, "bindgen layout: `")?
+    strs.add(&mut msg, n)?
+    strs.add(&mut msg, "` has size ")?
+    strs.add_i64(&mut msg, d.size)?
+    strs.add(&mut msg, " in C")?
+    layout_check(doc, out, lhs.as_slice(), d.size, msg.as_slice())?
+    lhs.clear()
+    msg.clear()
+    strs.add(&mut lhs, n)?
+    strs.add(&mut lhs, ".align")?
+    strs.add(&mut msg, "bindgen layout: `")?
+    strs.add(&mut msg, n)?
+    strs.add(&mut msg, "` has alignment ")?
+    strs.add_i64(&mut msg, d.align)?
+    strs.add(&mut msg, " in C")?
+    layout_check(doc, out, lhs.as_slice(), d.align, msg.as_slice())?
+    if not d.is_union {
+        var k = d.ffrom
+        var j: i64 = 0
+        while k < d.fto {
+            let f = *(w.fields.get(k as usize) ?? return Err(Abort.Internal))
+            k = k +% 1
+            lhs.clear()
+            msg.clear()
+            strs.add(&mut lhs, n)?
+            strs.add(&mut lhs, ".fields[")?
+            strs.add_i64(&mut lhs, j)?
+            strs.add(&mut lhs, "].offset")?
+            strs.add(&mut msg, "bindgen layout: `")?
+            strs.add(&mut msg, n)?
+            strs.add(&mut msg, ".")?
+            strs.add(&mut msg, w.st.get(f.name))?
+            strs.add(&mut msg, "` has offset ")?
+            strs.add_i64(&mut msg, f.offset)?
+            strs.add(&mut msg, " in C")?
+            layout_check(doc, out, lhs.as_slice(), f.offset, msg.as_slice())?
+            j = j +% 1
+        }
+    }
+    lhs.deinit()
+    msg.deinit()
+    strs.add(out, "}\n\n")
+}
+
+fn add_value(out: &mut List(u8), bits: u64, unsigned: bool) Abort!void {
+    if unsigned {
+        var b = List(u8).init(heap.page())
+        errdefer b.deinit()
+        // u64 in decimal.
+        var buf: [20]u8 = [0u8] ** 20
+        var k: usize = 20
+        var v = bits
+        loop {
+            if k == 0 { break }
+            k -= 1
+            buf[k] = 48 +% (v % 10).truncate(u8)
+            v = v / 10
+            if v == 0 { break }
+        }
+        let all: []u8 = &buf
+        strs.add(&mut b, all.slice(k, 20) ?? "")?
+        strs.add(out, b.as_slice())?
+        b.deinit()
+        return Ok({})
+    }
+    strs.add_i64(out, bits.bit_cast(i64))
+}
+
+// port: bindgen.emit.Emitter.enum
+fn enum_(w: &Walker, em: &Em, d: &Decl, out: &mut List(u8)) Abort!void {
+    note_lines(out, w.st.get(d.note))?
+    if d.status == walk.ST_OPAQUE {
+        strs.add(out, "/// C `")?
+        c_spelling(w, d, out)?
+        strs.add(out, "`: ")?
+        strs.add(out, w.st.get(d.problem))?
+        strs.add(
+            out,
+            " in C, so opaque here -- use it only behind pointers (its size means nothing).\n",
+        )?
+        strs.add(out, em.vis)?
+        strs.add(out, " const ")?
+        strs.add(out, w.st.get(d.name))?
+        strs.add(out, " = @repr(c) struct {}\n\n")?
+        return Ok({})
+    }
+    var tyname = walk.prim_name(d.enum_int)
+    if not d.anonymous {
+        strs.add(out, "/// C `")?
+        c_spelling(w, d, out)?
+        strs.add(
+            out,
+            "`: an integer type and its enumerators (never a Charmi `enum`: C may hold any value).\n",
+        )?
+        strs.add(out, em.vis)?
+        strs.add(out, " const ")?
+        strs.add(out, w.st.get(d.name))?
+        strs.add(out, " = ")?
+        strs.add(out, walk.prim_name(d.enum_int))?
+        strs.add(out, "\n")?
+        tyname = w.st.get(d.name)
+    }
+    var k = d.cfrom
+    var doc = Doc.init()
+    errdefer doc.deinit()
+    while k < d.cto {
+        let c = *(w.consts.get(k as usize) ?? return Err(Abort.Internal))
+        k = k +% 1
+        var head = List(u8).init(heap.page())
+        errdefer head.deinit()
+        strs.add(&mut head, em.vis)?
+        strs.add(&mut head, " const ")?
+        strs.add(&mut head, w.st.get(c.name))?
+        strs.add(&mut head, ": ")?
+        strs.add(&mut head, tyname)?
+        var v = List(u8).init(heap.page())
+        errdefer v.deinit()
+        add_value(&mut v, c.bits, c.unsigned)?
+        let neg = mem.starts_with(u8, v.as_slice(), "-")
+        let vd = text(&mut doc, v.as_slice())?
+        v.deinit()
+        const_line(out, &mut doc, head.as_slice(), vd, not neg)?
+        head.deinit()
+    }
+    doc.deinit()
+    strs.add(out, "\n")
+}
+
+// port: bindgen.emit.float_literal
+fn float_literal(v: f64, out: &mut List(u8)) Abort!void {
+    var r = List(u8).init(heap.page())
+    errdefer r.deinit()
+    oom(pyfloat.repr(&mut r, v))?
+    var t = List(u8).init(heap.page())
+    errdefer t.deinit()
+    let s = r.as_slice()
+    var i: usize = 0
+    while i < s.len {
+        let nxt = match s.get(i +% 1) { Some(c) => *c, None => 0 }
+        if s[i] == 101 and nxt == 43 {
+            oom(t.push(101))?
+            i = i +% 2
+            continue
+        }
+        oom(t.push(s[i]))?
+        i = i +% 1
+    }
+    let ts = t.as_slice()
+    let has_dot = mem.index_of(u8, ts, 46).is_some()
+    let has_e = mem.index_of(u8, ts, 101).is_some()
+    strs.add(out, ts)?
+    if not has_dot and not has_e { strs.add(out, ".0")? }
+    t.deinit()
+    r.deinit()
+    Ok({})
+}
+
+// port: bindgen.emit.Emitter.macro
+fn macro(w: &Walker, em: &Em, d: &Decl, doc: &mut Doc, out: &mut List(u8)) Abort!void {
+    note_lines(out, w.st.get(d.note))?
+    strs.add(out, "/// C `#define ")?
+    strs.add(out, w.st.get(d.c_name))?
+    strs.add(out, "`.\n")?
+    var head = List(u8).init(heap.page())
+    errdefer head.deinit()
+    strs.add(&mut head, em.vis)?
+    strs.add(&mut head, " const ")?
+    strs.add(&mut head, w.st.get(d.name))?
+    var v = List(u8).init(heap.page())
+    errdefer v.deinit()
+    if d.value_kind == 1 {
+        add_value(&mut v, d.value_bits, d.value_unsigned)?
+    } else if d.value_kind == 2 {
+        float_literal(d.value_f, &mut v)?
+    } else {
+        strs.add(&mut head, ": []u8")?
+        walk.string_literal(w.st.get(d.value_s), &mut v)?
+    }
+    let neg = mem.starts_with(u8, v.as_slice(), "-")
+    let vd = text(doc, v.as_slice())?
+    v.deinit()
+    const_line(out, doc, head.as_slice(), vd, not neg)?
+    head.deinit()
+    strs.add(out, "\n")
+}
+
+// port: bindgen.emit.Emitter.func
+fn func(w: &Walker, em: &Em, d: &Decl, doc: &mut Doc, out: &mut List(u8)) Abort!void {
+    _ = em
+    if d.status != walk.ST_OK {
+        strs.add(out, "    // skipped: ")?
+        c_spelling(w, d, out)?
+        strs.add(out, ": ")?
+        strs.add(out, w.st.get(d.problem))?
+        return strs.add(out, "\n")
+    }
+    var params = List(u32).init(heap.page())
+    errdefer params.deinit()
+    var k = d.pfrom
+    while k < d.pto {
+        let p = *(w.params.get(k as usize) ?? return Err(Abort.Internal))
+        k = k +% 1
+        if p.note.len > 0 {
+            strs.add(out, "    // ")?
+            put_line(out, w.st.get(p.note))?
+        }
+        var head = List(u8).init(heap.page())
+        errdefer head.deinit()
+        strs.add(&mut head, w.st.get(p.name))?
+        strs.add(&mut head, ": ")?
+        let h = text(doc, head.as_slice())?
+        head.deinit()
+        let t = ty(w, doc, p.ty)?
+        let kids: [2]u32 = [h, t]
+        oom(params.push(concat(doc, &kids)?))?
+    }
+    if d.variadic { oom(params.push(text(doc, "...")?))? }
+    var head = List(u8).init(heap.page())
+    errdefer head.deinit()
+    strs.add(&mut head, "fn ")?
+    strs.add(&mut head, w.st.get(d.name))?
+    let h = text(doc, head.as_slice())?
+    head.deinit()
+    let list = bracket_list(doc, params.as_slice(), d.variadic)?
+    params.deinit()
+    let root = if d.result == NONE {
+        let kids: [2]u32 = [h, list]
+        concat(doc, &kids)?
+    } else {
+        let sp = text(doc, " ")?
+        let r = ty(w, doc, d.result)?
+        let kids: [4]u32 = [h, list, sp, r]
+        concat(doc, &kids)?
+    }
+    put(out, doc, root, 4)?
+    doc.clear()
+    Ok({})
+}
+
+test "charmi_ident replaces each code point" {
+    var out = List(u8).init(heap.page())
+    let ok = charmi_ident("caf\u{e9}", &mut out).is_ok() and mem.eql(u8, out.as_slice(), "caf_")
+    out.clear()
+    let ok2 = charmi_ident("9x", &mut out).is_ok() and mem.eql(u8, out.as_slice(), "_9x")
+    out.deinit()
+    testing.expect(ok and ok2)?
+    testing.expect(
+        is_reserved("type") and is_reserved("u8") and is_reserved("None") and is_reserved("_"),
+    )?
+    testing.expect(not is_reserved("node"))?
+}
+
+test "the document printer breaks like charmi0's formatter" {
+    var d = Doc.init()
+    var out = List(u8).init(heap.page())
+    var ok = false
+    let ps: [3][]u8 = ["a: i32", "b: i64", "c: ?*mut u8"]
+    var ids = List(u32).init(heap.page())
+    var good = true
+    for p in &ps {
+        match text(&mut d, p) {
+            Ok(t) => { good = good and ids.push(t).is_ok() },
+            Err(_) => { good = false },
+        }
+    }
+    match bracket_list(&mut d, ids.as_slice(), false) {
+        Ok(root) => {
+            good = good and render(&d, root, 96, &mut out).is_ok()
+            ok = good and
+                mem.eql(u8, out.as_slice(), "(\n    a: i32,\n    b: i64,\n    c: ?*mut u8,\n)")
+        },
+        Err(_) => {},
+    }
+    ids.deinit()
+    out.deinit()
+    d.deinit()
+    testing.expect(ok)?
+}

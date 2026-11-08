@@ -1,0 +1,2476 @@
+// bindgen.walk: the cursor walk and the C type mapping of `charmc bindgen`
+// (charmi0/bindgen/walk.py and types.py; decisions D-340, D-1433).
+//
+// `run` parses the header with libclang and builds the declarations to
+// emit, in charmi0's four steps:
+//
+// 1. Roots: the translation unit's top-level cursors, in source order,
+//    whose location is in HEADER (or whose C name or header path an
+//    `--allow` regex matches) and whose name no `--block` regex matches.
+// 2. Reachability: mapping a declaration's types reaches every record,
+//    enum and typedef it names; each is put on a FIFO worklist once, keyed
+//    by its USR, so nothing recurses over declarations.
+// 3. Propagation: a declaration that uses a skipped or blocked one, or an
+//    opaque record by value, is skipped (a function or typedef) or made
+//    opaque (a record), through a worklist over the reverse use edges.
+// 4. Macros: object-like macros are evaluated by clang in a second
+//    translation unit (`static const __auto_type m = NAME;`).
+//
+// The type mapper (charmi0's types.py) lives here too: it needs the
+// walk's worklist (`reach`), and charmc modules do not import each other
+// in a cycle.  Data model (charmc/CONVENTIONS.md): declarations, fields,
+// parameters, enumerators, uses and mapped types are arenas addressed by
+// u32 ids; every string is an `S` of the walk's `Strs`; charmi0's dicts
+// keyed by strings are `StrIndex`es (hash chains, insertion order kept).
+
+import bindgen.clang
+import bindgen.clang.CXCursor
+import bindgen.clang.CXType
+import bindgen.clang.Lib
+import bindgen.clang_env.Words
+import bindgen.regex
+import bindgen.regex.Regex
+import bindgen.strs
+import bindgen.strs.S
+import bindgen.strs.Strs
+import diagnostics.Abort
+import inputs
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.mem
+import std.testing
+import support.sort
+
+/// No id.
+pub const NONE: u32 = 4294967295
+
+// from: bindgen.walk.MACRO_VAR_PREFIX
+pub const MACRO_VAR_PREFIX: []u8 = "__charmi_bindgen_macro_"
+// from: bindgen.walk.MACRO_SIZE_PREFIX
+pub const MACRO_SIZE_PREFIX: []u8 = "__charmi_bindgen_size_"
+
+// from: bindgen.walk.DYNAMIC_MACROS
+/// Builtin macros whose value depends on where or when they are expanded.
+pub const DYNAMIC_MACROS: [9][]u8 = [
+    "__FILE__",
+    "__LINE__",
+    "__DATE__",
+    "__TIME__",
+    "__TIMESTAMP__",
+    "__COUNTER__",
+    "__BASE_FILE__",
+    "__FILE_NAME__",
+    "__INCLUDE_LEVEL__",
+]
+
+// from: bindgen.types.KNOWN_TYPEDEFS
+/// C typedef names with a fixed Charmi meaning.
+const KNOWN_TYPEDEFS: [13]([]u8, []u8) = [
+    ("int8_t", "i8"),
+    ("int16_t", "i16"),
+    ("int32_t", "i32"),
+    ("int64_t", "i64"),
+    ("uint8_t", "u8"),
+    ("uint16_t", "u16"),
+    ("uint32_t", "u32"),
+    ("uint64_t", "u64"),
+    ("size_t", "usize"),
+    ("ssize_t", "isize"),
+    ("ptrdiff_t", "isize"),
+    ("intptr_t", "isize"),
+    ("uintptr_t", "usize"),
+]
+
+// from: bindgen.types.MAX_TYPE_DEPTH
+const MAX_TYPE_DEPTH: u32 = 64
+
+/// The primitive type names a mapped type or enum may have (`CType.prim`).
+pub const PRIMS: [14][]u8 = [
+    "void",
+    "bool",
+    "f32",
+    "f64",
+    "i8",
+    "u8",
+    "i16",
+    "u16",
+    "i32",
+    "u32",
+    "i64",
+    "u64",
+    "isize",
+    "usize",
+]
+
+/// The index of `name` in PRIMS (0, `void`, when it is none).
+pub fn prim_index(name: []u8) u8 {
+    var i: u8 = 0
+    for p in &PRIMS {
+        if mem.eql(u8, p, name) { return i }
+        i = i +% 1
+    }
+    0
+}
+
+/// The name of primitive `i`.
+pub fn prim_name(i: u8) []u8 {
+    match PRIMS.get(i as usize) { Some(p) => *p, None => "void" }
+}
+
+// Declaration kinds (charmi0's `Decl.kind` strings).
+pub const K_RECORD: u8 = 0
+pub const K_ENUM: u8 = 1
+pub const K_TYPEDEF: u8 = 2
+pub const K_FUNC: u8 = 3
+pub const K_VAR: u8 = 4
+pub const K_MACRO: u8 = 5
+
+// Statuses (charmi0's `Decl.status` strings).
+pub const ST_OK: u8 = 0
+pub const ST_OPAQUE: u8 = 1
+pub const ST_SKIPPED: u8 = 2
+pub const ST_BLOCKED: u8 = 3
+pub const ST_OMITTED: u8 = 4
+
+// Positions (types.py).
+const P_PARAM: u8 = 0
+const P_RESULT: u8 = 1
+const P_FIELD: u8 = 2
+const P_POINTEE: u8 = 3
+const P_ALIAS: u8 = 4
+const P_ELEM: u8 = 5
+const P_CB_PARAM: u8 = 6
+const P_CB_RESULT: u8 = 7
+
+// CType kinds.
+pub const T_PRIM: u8 = 0
+pub const T_PTR: u8 = 1
+pub const T_ARRAY: u8 = 2
+pub const T_FN: u8 = 3
+pub const T_NAMED: u8 = 4
+
+// port: bindgen.types.CType
+/// A mapped C type: "prim" (`name`), "ptr" (`mut`, `nullable`, `inner`),
+/// "array" (`length`, `inner`), "fn" (`params` = `ty_params[pfrom..pto)`,
+/// `variadic`, `result` NONE for void, `nullable`) or "named" (`key`, a
+/// declaration id).
+pub const CType = struct {
+    pub kind: u8,
+    pub prim: u8,
+    pub mutable: bool,
+    pub nullable: bool,
+    pub inner: u32,
+    pub length: i64,
+    pub pfrom: u32,
+    pub pto: u32,
+    pub variadic: bool,
+    pub result: u32,
+    pub key: u32,
+}
+
+// port: bindgen.types.Use
+// port: bindgen.types.Use.__init__
+/// A reference from one declaration to another.
+pub const Use = struct {
+    pub key: u32,
+    pub by_value: bool,
+}
+
+// port: bindgen.walk.Field
+// port: bindgen.walk.Field.__init__
+pub const Field = struct {
+    pub c_name: S,
+    pub ty: u32,
+    pub offset: i64,
+    pub anonymous: bool,
+    pub name: S,
+    pub note: S,
+}
+
+// port: bindgen.walk.Param
+// port: bindgen.walk.Param.__init__
+pub const Param = struct {
+    pub c_name: S,
+    pub ty: u32,
+    pub name: S,
+    pub note: S,
+}
+
+/// An enumerator: its C name, value (`unsigned` tells how to read `bits`)
+/// and Charmi name.
+pub const Const = struct {
+    pub c_name: S,
+    pub bits: u64,
+    pub unsigned: bool,
+    pub name: S,
+}
+
+// port: bindgen.walk.ClangError
+// port: bindgen.walk.ClangError.__init__
+/// A clang diagnostic of severity error or fatal.
+pub const ClangError = struct {
+    pub path: S,
+    pub line: u32,
+    pub col: u32,
+    pub message: S,
+}
+
+// port: bindgen.walk.Decl
+/// One C declaration (charmi0's `Decl`; lists are id ranges of the
+/// walk's arenas, `parent` / `alias_target` / `key`s are declaration ids).
+pub const Decl = struct {
+    pub key: S,
+    pub kind: u8,
+    pub cursor: CXCursor,
+    pub c_name: S,
+    pub ord_file: u32,
+    pub ord_off: u32,
+    pub status: u8,
+    pub problem: S,
+    pub root: bool,
+    pub value_opaque: bool,
+    pub ufrom: u32,
+    pub uto: u32,
+    pub is_union: bool,
+    pub packed: bool,
+    pub incomplete: bool,
+    pub ffrom: u32,
+    pub fto: u32,
+    pub size: i64,
+    pub align: i64,
+    pub anonymous: bool,
+    pub parent: u32,
+    pub parent_field: S,
+    pub enum_int: u8,
+    pub cfrom: u32,
+    pub cto: u32,
+    pub alias: u32,
+    pub alias_target: u32,
+    pub pfrom: u32,
+    pub pto: u32,
+    pub result: u32,
+    pub variadic: bool,
+    pub asm_label: S,
+    pub value_kind: i32,
+    pub value_bits: u64,
+    pub value_unsigned: bool,
+    pub value_f: f64,
+    pub value_s: S,
+    pub name: S,
+    pub note: S,
+}
+
+// port: bindgen.walk.Options
+// port: bindgen.walk.Options.__init__
+/// The command-line options the walk reads (charmi0's `walk.Options`).
+pub const Options = struct {
+    pub header: S,
+    pub target: S,
+    pub link: S,
+    pub pub_: bool,
+    pub output: S,
+    pub has_allow: bool,
+    pub has_block: bool,
+}
+
+/// A string-keyed index (charmi0's dicts and sets of strings): FNV-1a
+/// hash chains over ids in insertion order.
+pub const StrIndex = linear struct {
+    heads: Map(u64, u32),
+    next: List(u32),
+    keys: List(S),
+    vals: List(u32),
+
+    pub fn init(alloc: mem.Allocator) StrIndex {
+        StrIndex {
+            heads: Map(u64, u32).init(alloc),
+            next: List(u32).init(alloc),
+            keys: List(S).init(alloc),
+            vals: List(u32).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let StrIndex { heads, next, keys, vals } = self
+        heads.deinit()
+        next.deinit()
+        keys.deinit()
+        vals.deinit()
+    }
+
+    pub fn len(self: &Self) usize { self.keys.len() }
+
+    /// The slot of `k`, or NONE.
+    pub fn slot(self: &Self, st: &Strs, k: []u8) u32 {
+        var i = *(self.heads.get(&hash(k)) ?? return NONE)
+        var steps: usize = 0
+        while i != NONE and steps <= self.keys.len() {
+            let key = *(self.keys.get(i as usize) ?? return NONE)
+            if mem.eql(u8, st.get(key), k) { return i }
+            i = *(self.next.get(i as usize) ?? return NONE)
+            steps = steps +% 1
+        }
+        NONE
+    }
+
+    pub fn get(self: &Self, st: &Strs, k: []u8) ?u32 {
+        let i = self.slot(st, k)
+        if i == NONE { return None }
+        Some(*(self.vals.get(i as usize) ?? return None))
+    }
+
+    /// Sets `k` (a string of `st`) to `v`.
+    pub fn put(self: &mut Self, st: &Strs, k: S, v: u32) Abort!void {
+        let i = self.slot(st, st.get(k))
+        if i != NONE {
+            match self.vals.get_mut(i as usize) { Some(x) => { *x = v }, None => {} }
+            return Ok({})
+        }
+        let h = hash(st.get(k))
+        let id = u32.try_from(self.keys.len()) ?? return Err(Abort.Internal)
+        let head = match self.heads.get(&h) { Some(x) => *x, None => NONE }
+        strs.oom(self.next.push(head))?
+        strs.oom(self.keys.push(k))?
+        strs.oom(self.vals.push(v))?
+        match self.heads.insert(h, id) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+    }
+}
+
+fn hash(b: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for c in b {
+        h = (h ^ (c as u64)) *% 1099511628211
+    }
+    h
+}
+
+// port: bindgen.walk.Walker
+// port: bindgen.types.Mapper
+// port: bindgen.types.Ctx
+/// The walk's state (charmi0's `Walker` and its `types.Mapper`).
+pub const Walker = linear struct {
+    pub lib: Lib,
+    pub st: Strs,
+    pub opts: Options,
+    pub allow: ?Regex,
+    pub block: ?Regex,
+    pub args: Words,
+    pub header_real: S,
+    pub decls: List(Decl),
+    pub keys: StrIndex,
+    pub queue: List(u32),
+    pub file_order: StrIndex,
+    pub file_allowed: StrIndex,
+    pub errors: List(ClangError),
+    pub macro_defs: List(CXCursor),
+    pub macro_index: StrIndex,
+    /// The translation unit and index (addresses, 0 for none: a raw
+    /// `*mut` field would make the walk a view).
+    pub tu: usize,
+    pub index: usize,
+    pub current: u32,
+    pub fields: List(Field),
+    pub params: List(Param),
+    pub consts: List(Const),
+    pub uses: List(Use),
+    pub ctys: List(CType),
+    pub ty_params: List(u32),
+    pub field: S,
+    pub skip: S,
+    pub tok_text: List(u8),
+    pub toks: List(clang.Tok),
+
+    pub fn deinit(self: Self) void {
+        let Walker {
+            st,
+            allow,
+            block,
+            args,
+            decls,
+            keys,
+            queue,
+            file_order,
+            file_allowed,
+            errors,
+            macro_defs,
+            macro_index,
+            fields,
+            params,
+            consts,
+            uses,
+            ctys,
+            ty_params,
+            tok_text,
+            toks,
+            lib,
+            tu,
+            index,
+            ..
+        } = self
+        // SAFETY: the translation unit and index this walk created, each
+        // disposed once.
+        if tu != 0 { unsafe { (lib.disposeTranslationUnit)(ptr(tu)) } }
+        if index != 0 { unsafe { (lib.disposeIndex)(ptr(index)) } }
+        st.deinit()
+        match allow { Some(r) => r.deinit(), None => {} }
+        match block { Some(r) => r.deinit(), None => {} }
+        args.deinit()
+        decls.deinit()
+        keys.deinit()
+        queue.deinit()
+        file_order.deinit()
+        file_allowed.deinit()
+        errors.deinit()
+        macro_defs.deinit()
+        macro_index.deinit()
+        fields.deinit()
+        params.deinit()
+        consts.deinit()
+        uses.deinit()
+        ctys.deinit()
+        ty_params.deinit()
+        tok_text.deinit()
+        toks.deinit()
+    }
+
+    pub fn decl(self: &Self, id: u32) ?&Decl { self.decls.get(id as usize) }
+
+    pub fn st_mut(self: &mut Self) &mut Strs { &mut self.st }
+
+    pub fn decls_mut(self: &mut Self) &mut List(Decl) { &mut self.decls }
+
+    pub fn fields_mut(self: &mut Self) &mut List(Field) { &mut self.fields }
+
+    pub fn params_mut(self: &mut Self) &mut List(Param) { &mut self.params }
+
+    pub fn consts_mut(self: &mut Self) &mut List(Const) { &mut self.consts }
+
+    pub fn ty(self: &Self, id: u32) ?&CType { self.ctys.get(id as usize) }
+}
+
+// port: bindgen.walk.Walker.__init__
+// port: bindgen.types.Mapper.__init__
+/// A new walk over `opts.header` with clang arguments `args` (moved in),
+/// the `--allow` / `--block` regexes and the strings `st` (moved in).
+pub fn walker(lib: Lib, st: Strs, opts: Options, allow: ?Regex, block: ?Regex, args: Words) Walker {
+    let a = heap.page()
+    Walker {
+        lib: lib,
+        st: st,
+        opts: opts,
+        allow: allow,
+        block: block,
+        args: args,
+        header_real: strs.EMPTY,
+        decls: List(Decl).init(a),
+        keys: StrIndex.init(a),
+        queue: List(u32).init(a),
+        file_order: StrIndex.init(a),
+        file_allowed: StrIndex.init(a),
+        errors: List(ClangError).init(a),
+        macro_defs: List(CXCursor).init(a),
+        macro_index: StrIndex.init(a),
+        tu: 0,
+        index: 0,
+        current: NONE,
+        fields: List(Field).init(a),
+        params: List(Param).init(a),
+        consts: List(Const).init(a),
+        uses: List(Use).init(a),
+        ctys: List(CType).init(a),
+        ty_params: List(u32).init(a),
+        field: strs.EMPTY,
+        skip: strs.EMPTY,
+        tok_text: List(u8).init(a),
+        toks: List(clang.Tok).init(a),
+    }
+}
+
+fn oom(r: mem.AllocError!void) Abort!void { strs.oom(r) }
+
+/// A libclang handle kept as an address.
+fn addr(p: ?*mut u8) usize { unsafe { @bit_cast(usize, p) } }
+
+fn ptr(a: usize) ?*mut u8 { unsafe { @bit_cast(?*mut u8, a) } }
+
+// port: bindgen.walk.Decl.__init__
+fn new_decl(key: S, kind: u8, cursor: CXCursor, c_name: S) Decl {
+    Decl {
+        key: key,
+        kind: kind,
+        cursor: cursor,
+        c_name: c_name,
+        ord_file: 0,
+        ord_off: 0,
+        status: ST_OK,
+        problem: strs.EMPTY,
+        root: false,
+        value_opaque: false,
+        ufrom: 0,
+        uto: 0,
+        is_union: false,
+        packed: false,
+        incomplete: false,
+        ffrom: 0,
+        fto: 0,
+        size: 0,
+        align: 0,
+        anonymous: false,
+        parent: NONE,
+        parent_field: strs.EMPTY,
+        enum_int: 0,
+        cfrom: 0,
+        cto: 0,
+        alias: NONE,
+        alias_target: NONE,
+        pfrom: 0,
+        pto: 0,
+        result: NONE,
+        variadic: false,
+        asm_label: strs.EMPTY,
+        value_kind: 0,
+        value_bits: 0,
+        value_unsigned: false,
+        value_f: 0.0,
+        value_s: strs.EMPTY,
+        name: c_name,
+        note: strs.EMPTY,
+    }
+}
+
+fn dmut(w: &mut Walker, id: u32) Abort!&mut Decl {
+    match w.decls.get_mut(id as usize) { Some(d) => Ok(d), None => Err(Abort.Internal) }
+}
+
+fn dget(w: &Walker, id: u32) Abort!Decl {
+    match w.decls.get(id as usize) { Some(d) => Ok(*d), None => Err(Abort.Internal) }
+}
+
+fn n32(n: usize) Abort!u32 {
+    match u32.try_from(n) { Some(v) => Ok(v), None => Err(Abort.Internal) }
+}
+
+// -- strings from libclang --------------------------------------------------
+
+fn spelling(w: &mut Walker, c: CXCursor) Abort!S {
+    let m = w.st.mark()
+    if not clang.spelling(&w.lib, c, w.st.bytes_mut()) { return Err(Abort.Internal) }
+    Ok(w.st.since(m))
+}
+
+fn type_spelling(w: &mut Walker, t: CXType) Abort!S {
+    let m = w.st.mark()
+    if not clang.type_spelling(&w.lib, t, w.st.bytes_mut()) { return Err(Abort.Internal) }
+    Ok(w.st.since(m))
+}
+
+// port: bindgen.walk.full_match
+/// One of the patterns of `re` matches `text` in full.
+pub fn full_match(re: &?Regex, text: []u8) Abort!bool {
+    match re {
+        Some(r) => regex.fullmatch(r, text),
+        None => Ok(false),
+    }
+}
+
+// port: bindgen.types.is_anonymous_name
+pub fn is_anonymous_name(s: []u8) bool {
+    s.len == 0 or mem.index_of(u8, s, 40).is_some() or mem.index_of(u8, s, 32).is_some()
+}
+
+// port: bindgen.types.clean_spelling
+/// A clang type spelling without file names (anonymous records are
+/// spelled with their location).
+fn clean_spelling(w: &mut Walker, t: CXType) Abort!S {
+    let s = type_spelling(w, t)?
+    let b = w.st.get(s)
+    if strs.contains(b, "(unnamed") or strs.contains(b, "(anonymous") {
+        return w.st.add("an anonymous record")
+    }
+    Ok(s)
+}
+
+// -- parsing ------------------------------------------------------------------
+
+// A NUL-terminated copy of each string of `words` (bytes `buf`, the
+// pointers `ptrs` set once `buf` stops growing).
+fn c_strings(st: &Strs, words: []S, buf: &mut List(u8), offs: &mut List(usize)) Abort!void {
+    for s in words {
+        oom(offs.push(buf.len()))?
+        oom(buf.extend_from_slice(st.get(s)))?
+        oom(buf.push(0))?
+    }
+    Ok({})
+}
+
+/// The CXUnsavedFiles: names and contents are strings of `st`.
+pub const Unsaved = struct {
+    pub name: S,
+    pub contents: S,
+}
+
+// Calls clang_parseTranslationUnit on `file` with `args` and `unsaved`.
+fn parse_tu(w: &mut Walker, file: S, args: []S, unsaved: []Unsaved, options: u32) Abort!?*mut u8 {
+    if w.index == 0 { w.index = addr(unsafe { (w.lib.createIndex)(0, 0) }) }
+    var buf = List(u8).init(heap.page())
+    errdefer buf.deinit()
+    var offs = List(usize).init(heap.page())
+    errdefer offs.deinit()
+    var all = List(S).init(heap.page())
+    errdefer all.deinit()
+    oom(all.push(file))?
+    oom(all.extend_from_slice(args))?
+    for u in unsaved {
+        oom(all.push(u.name))?
+    }
+    c_strings(&w.st, all.as_slice(), &mut buf, &mut offs)?
+    // Contents are passed with their lengths (they may hold NULs).
+    var ptrs = List(usize).init(heap.page())
+    errdefer ptrs.deinit()
+    let base = unsafe { @bit_cast(usize, buf.as_slice().ptr) }
+    let nargs = args.len
+    var k: usize = 0
+    while k < nargs {
+        oom(ptrs.push(base +% *(offs.get(k +% 1) ?? return Err(Abort.Internal))))?
+        k = k +% 1
+    }
+    var files = List(clang.CXUnsavedFile).init(heap.page())
+    errdefer files.deinit()
+    var j: usize = 0
+    while j < unsaved.len {
+        let u = unsaved[j]
+        let name_off = *(offs.get(1 +% nargs +% j) ?? return Err(Abort.Internal))
+        let body = w.st.get(u.contents)
+        let empty: []u8 = ""
+        let cptr = if body.len == 0 { empty.ptr } else { body.ptr }
+        oom(files.push(clang.CXUnsavedFile {
+            name: base +% name_off,
+            contents: unsafe { @bit_cast(usize, cptr) },
+            length: body.len as u64,
+        }))?
+        j = j +% 1
+    }
+    let fname = unsafe { @bit_cast(*u8, base) }
+    let argp: ?*mut u8 = if nargs == 0 {
+        None
+    } else {
+        Some(unsafe { @bit_cast(*mut u8, ptrs.as_slice().ptr) })
+    }
+    let filep: ?*mut u8 = if unsaved.len == 0 {
+        None
+    } else {
+        Some(unsafe { @bit_cast(*mut u8, files.as_slice().ptr) })
+    }
+    let ni = i32.try_from(nargs) ?? return Err(Abort.Internal)
+    let nu = u32.try_from(unsaved.len) ?? return Err(Abort.Internal)
+    // SAFETY: every pointer is into `buf`, `ptrs` or `files` (or the
+    // walk's strings), which live until the call returns; clang copies
+    // what it keeps.
+    let tu = unsafe {
+        (w.lib.parseTranslationUnit)(ptr(w.index), fname, argp, ni, filep, nu, options)
+    }
+    files.deinit()
+    ptrs.deinit()
+    all.deinit()
+    offs.deinit()
+    buf.deinit()
+    Ok(tu)
+}
+
+// port: bindgen.walk.Walker.parse
+/// Parses HEADER; false when clang reports errors (in `w.errors`).
+pub fn parse(w: &mut Walker) Abort!bool {
+    var real = List(u8).init(heap.page())
+    errdefer real.deinit()
+    if not inputs.realpath(w.st.get(w.opts.header), &mut real) { return Err(Abort.Internal) }
+    w.header_real = w.st.add(real.as_slice())?
+    real.deinit()
+    let flags = clang.PARSE_DETAILED_PROCESSING_RECORD |
+        clang.PARSE_SKIP_FUNCTION_BODIES |
+        clang.PARSE_INCLUDE_ATTRIBUTED_TYPES
+    var args = List(S).init(heap.page())
+    errdefer args.deinit()
+    oom(args.extend_from_slice(w.args.items.as_slice()))?
+    let none: [0]Unsaved = []
+    let header = w.opts.header
+    let tu = parse_tu(w, header, args.as_slice(), &none, flags)?
+    args.deinit()
+    if tu.is_none() {
+        let msg = w.st.add("clang could not parse the header")?
+        oom(w.errors.push(ClangError { path: w.opts.header, line: 0, col: 0, message: msg }))?
+        return Ok(false)
+    }
+    w.tu = addr(tu)
+    let n = unsafe { (w.lib.getNumDiagnostics)(tu) }
+    var i: u32 = 0
+    while i < n {
+        let d = unsafe { (w.lib.getDiagnostic)(tu, i) }
+        i = i +% 1
+        let sev = unsafe { (w.lib.getDiagnosticSeverity)(d) }
+        if sev >= 3 {
+            let loc = clang.location(&w.lib, unsafe { (w.lib.getDiagnosticLocation)(d) })
+            var path = w.opts.header
+            if loc.file != 0 {
+                let m = w.st.mark()
+                if not clang.file_name(&w.lib, loc.file, w.st.bytes_mut()) {
+                    return Err(Abort.Internal)
+                }
+                path = w.st.since(m)
+            }
+            let m = w.st.mark()
+            if not clang.take_string(
+                &w.lib,
+                unsafe { (w.lib.getDiagnosticSpelling)(d) },
+                w.st.bytes_mut(),
+            ) {
+                return Err(Abort.Internal)
+            }
+            let msg = w.st.since(m)
+            oom(w.errors.push(ClangError {
+                path: path,
+                line: loc.line,
+                col: loc.col,
+                message: msg
+            }))?
+        }
+        unsafe { (w.lib.disposeDiagnostic)(d) }
+    }
+    Ok(w.errors.len() == 0)
+}
+
+// -- positions ------------------------------------------------------------------
+
+// port: bindgen.walk.Walker.file_of
+fn file_of(w: &mut Walker, c: CXCursor) Abort!S {
+    let loc = clang.cursor_loc(&w.lib, c)
+    let f = loc.file
+    if f == 0 { return Ok(strs.EMPTY) }
+    let m = w.st.mark()
+    if not clang.file_name(&w.lib, f, w.st.bytes_mut()) { return Err(Abort.Internal) }
+    Ok(w.st.since(m))
+}
+
+// port: bindgen.walk.Walker.order_of
+fn order_of(w: &mut Walker, c: CXCursor, d: u32) Abort!void {
+    let f = file_of(w, c)?
+    let idx = match w.file_order.get(&w.st, w.st.get(f)) {
+        Some(i) => i,
+        None => n32(w.file_order.len() +% 1)?,
+    }
+    let off = clang.cursor_loc(&w.lib, c).offset
+    let x = dmut(w, d)?
+    x.ord_file = idx
+    x.ord_off = off
+    Ok({})
+}
+
+fn basename(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        if p[i -% 1] == 47 { break }
+        i -= 1
+    }
+    p.slice(i, p.len) ?? p
+}
+
+// port: bindgen.walk.Walker.in_scope
+fn in_scope(w: &mut Walker, c: CXCursor, name: S) Abort!bool {
+    let f = file_of(w, c)?
+    if f.len == 0 { return Ok(false) }
+    if not w.opts.has_allow {
+        match w.file_allowed.get(&w.st, w.st.get(f)) {
+            Some(v) => return Ok(v != 0),
+            None => {},
+        }
+        var real = List(u8).init(heap.page())
+        errdefer real.deinit()
+        let ok = inputs.realpath(w.st.get(f), &mut real)
+        let allowed = ok and mem.eql(u8, real.as_slice(), w.st.get(w.header_real))
+        real.deinit()
+        w.file_allowed.put(&w.st, f, if allowed { 1 } else { 0 })?
+        return Ok(allowed)
+    }
+    if name.len > 0 and full_match(&w.allow, w.st.get(name))? { return Ok(true) }
+    match w.file_allowed.get(&w.st, w.st.get(f)) {
+        Some(v) => return Ok(v != 0),
+        None => {},
+    }
+    let allowed = full_match(&w.allow, w.st.get(f))? or full_match(&w.allow, basename(w.st.get(f)))?
+    w.file_allowed.put(&w.st, f, if allowed { 1 } else { 0 })?
+    Ok(allowed)
+}
+
+// -- the worklist (types.Ctx) ---------------------------------------------------
+
+fn kind_word(kind: u8) []u8 {
+    match kind {
+        0 => "record",
+        1 => "enum",
+        2 => "typedef",
+        3 => "func",
+        4 => "var",
+        _ => "macro",
+    }
+}
+
+// port: bindgen.walk.Walker.key_of
+fn key_of(w: &mut Walker, c: CXCursor, kind: u8) Abort!S {
+    let m = w.st.mark()
+    if not clang.usr(&w.lib, c, w.st.bytes_mut()) { return Err(Abort.Internal) }
+    let u = w.st.since(m)
+    if u.len > 0 { return Ok(u) }
+    let f = file_of(w, c)?
+    let m2 = w.st.mark()
+    w.st.push(kind_word(kind))?
+    w.st.push("@")?
+    w.st.push_s(f)?
+    w.st.push("@")?
+    w.st.push_u64(clang.cursor_loc(&w.lib, c).offset as u64)?
+    Ok(w.st.since(m2))
+}
+
+// port: bindgen.walk.Walker.reach
+// port: bindgen.types.Ctx.reach
+/// Puts the declaration `cursor` on the worklist once; its id.
+pub fn reach(w: &mut Walker, cursor0: CXCursor) Abort!u32 {
+    var cursor = cursor0
+    let k = cursor.kind
+    var kind = K_TYPEDEF
+    if k == clang.CK_STRUCT_DECL or k == clang.CK_UNION_DECL {
+        kind = K_RECORD
+    } else if k == clang.CK_ENUM_DECL {
+        kind = K_ENUM
+    } else if k == clang.CK_FUNCTION_DECL {
+        kind = K_FUNC
+    } else if k == clang.CK_VAR_DECL {
+        kind = K_VAR
+    }
+    if kind == K_RECORD or kind == K_ENUM {
+        match clang.definition(&w.lib, cursor) { Some(d) => { cursor = d }, None => {} }
+    }
+    let key = key_of(w, cursor, kind)?
+    match w.keys.get(&w.st, w.st.get(key)) {
+        Some(found) => {
+            if kind == K_FUNC { redeclared(w, found, cursor)? }
+            return Ok(found)
+        },
+        None => {},
+    }
+    let name = spelling(w, cursor)?
+    let id = n32(w.decls.len())?
+    oom(w.decls.push(new_decl(key, kind, cursor, name)))?
+    order_of(w, cursor, id)?
+    if kind == K_RECORD or kind == K_ENUM {
+        let anon = is_anonymous_name(w.st.get(name))
+        dmut(w, id)?.anonymous = anon
+    }
+    if kind == K_FUNC {
+        let label = asm_label(w, cursor)?
+        dmut(w, id)?.asm_label = label
+    }
+    w.keys.put(&w.st, key, id)?
+    let anonymous = dget(w, id)?.anonymous
+    if not anonymous and full_match(&w.block, w.st.get(name))? {
+        dmut(w, id)?.status = ST_BLOCKED
+    } else {
+        oom(w.queue.push(id))?
+    }
+    Ok(id)
+}
+
+// port: bindgen.walk.Walker.asm_label
+fn asm_label(w: &mut Walker, c: CXCursor) Abort!S {
+    var kids = List(CXCursor).init(heap.page())
+    errdefer kids.deinit()
+    if not clang.children(&w.lib, c, &mut kids) { return Err(Abort.Internal) }
+    var out = strs.EMPTY
+    for ch in kids.iter() {
+        if not clang.known_cursor_kind(ch.kind) { continue }
+        if ch.kind == clang.CK_ASM_LABEL_ATTR {
+            out = spelling(w, *ch)?
+            break
+        }
+    }
+    kids.deinit()
+    Ok(out)
+}
+
+// port: bindgen.walk.Walker.redeclared
+/// Another declaration of the function `d`: a prototype replaces a K&R
+/// declaration seen first, and an `__asm__` label on any of them names
+/// the symbol.
+fn redeclared(w: &mut Walker, d: u32, cursor: CXCursor) Abort!void {
+    let label = asm_label(w, cursor)?
+    let x = dget(w, d)?
+    if label.len > 0 and x.asm_label.len == 0 { dmut(w, d)?.asm_label = label }
+    let old = clang.cursor_type(&w.lib, x.cursor).kind
+    let new = clang.cursor_type(&w.lib, cursor).kind
+    if old == clang.TK_FUNCTIONNOPROTO and new != clang.TK_FUNCTIONNOPROTO {
+        dmut(w, d)?.cursor = cursor
+    }
+    Ok({})
+}
+
+// port: bindgen.walk.Walker.anon_child
+// port: bindgen.types.Ctx.anon_child
+fn anon_child(w: &mut Walker, key: u32, field: S) Abort!void {
+    let cur = w.current
+    match w.decls.get_mut(key as usize) {
+        Some(d) => {
+            if d.kind == K_RECORD and d.anonymous and d.parent == NONE {
+                d.parent = cur
+                d.parent_field = field
+            }
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+// -- collection ------------------------------------------------------------------
+
+/// The declarations to emit, sorted by source order (ids of `w.decls`).
+// port: bindgen.walk.Walker.run
+pub fn run(w: &mut Walker, out: &mut List(u32)) Abort!void {
+    var macros = List(u32).init(heap.page())
+    errdefer macros.deinit()
+    var seen_macros = StrIndex.init(heap.page())
+    errdefer seen_macros.deinit()
+    var top = List(CXCursor).init(heap.page())
+    errdefer top.deinit()
+    let root = unsafe { (w.lib.getTranslationUnitCursor)(ptr(w.tu)) }
+    if not clang.children(&w.lib, root, &mut top) { return Err(Abort.Internal) }
+    for cref in top.iter() {
+        let c = *cref
+        let f = file_of(w, c)?
+        if f.len == 0 { continue }
+        if w.file_order.get(&w.st, w.st.get(f)).is_none() {
+            let n = n32(w.file_order.len())?
+            w.file_order.put(&w.st, f, n)?
+        }
+        let k = c.kind
+        if not clang.known_cursor_kind(k) { continue }
+        if k == clang.CK_MACRO_DEFINITION {
+            let name = spelling(w, c)?
+            let mi = n32(w.macro_defs.len())?
+            oom(w.macro_defs.push(c))?
+            w.macro_index.put(&w.st, name, mi)?
+            if seen_macros.get(&w.st, w.st.get(name)).is_some() or not in_scope(w, c, name)? {
+                continue
+            }
+            seen_macros.put(&w.st, name, 0)?
+            let m = w.st.mark()
+            w.st.push("macro:")?
+            w.st.push_s(name)?
+            let key = w.st.since(m)
+            let id = n32(w.decls.len())?
+            oom(w.decls.push(new_decl(key, K_MACRO, c, name)))?
+            order_of(w, c, id)?
+            dmut(w, id)?.root = true
+            if full_match(&w.block, w.st.get(name))? { dmut(w, id)?.status = ST_BLOCKED }
+            w.keys.put(&w.st, key, id)?
+            oom(macros.push(id))?
+            continue
+        }
+        if not (k == clang.CK_FUNCTION_DECL or
+            k == clang.CK_STRUCT_DECL or
+            k == clang.CK_UNION_DECL or
+            k == clang.CK_ENUM_DECL or
+            k == clang.CK_TYPEDEF_DECL or
+            k == clang.CK_VAR_DECL) {
+            continue
+        }
+        let name = spelling(w, c)?
+        let anon = is_anonymous_name(w.st.get(name))
+        if (k == clang.CK_STRUCT_DECL or k == clang.CK_UNION_DECL) and anon { continue }
+        if k == clang.CK_ENUM_DECL and anon and not clang.is_definition(&w.lib, c) { continue }
+        if not in_scope(w, c, name)? { continue }
+        let id = reach(w, c)?
+        dmut(w, id)?.root = true
+    }
+    top.deinit()
+    seen_macros.deinit()
+    var i: usize = 0
+    while i < w.queue.len() {
+        let d = *(w.queue.get(i) ?? return Err(Abort.Internal))
+        i = i +% 1
+        analyze(w, d)?
+    }
+    w.queue.clear()
+    propagate(w)?
+    eval_macros(w, macros.as_slice())?
+    macros.deinit()
+    var k: u32 = 0
+    while (k as usize) < w.decls.len() {
+        oom(out.push(k))?
+        k = k +% 1
+    }
+    oom(sort.sort_ctx(u32, Walker, out, w, order_less))
+}
+
+// `Decl.order` tuples: (file index, offset, name).
+fn order_less(w: &Walker, a: &u32, b: &u32) bool {
+    let x = *(w.decls.get(*a as usize) ?? return false)
+    let y = *(w.decls.get(*b as usize) ?? return false)
+    if x.ord_file != y.ord_file { return x.ord_file < y.ord_file }
+    if x.ord_off != y.ord_off { return x.ord_off < y.ord_off }
+    sort.bytes_less(w.st.get(x.c_name), w.st.get(y.c_name))
+}
+
+// port: bindgen.walk.Walker.analyze
+// port: bindgen.types.Mapper.start
+fn analyze(w: &mut Walker, d: u32) Abort!void {
+    w.current = d
+    w.field = strs.EMPTY
+    let mark = n32(w.uses.len())?
+    let kind = dget(w, d)?.kind
+    var unknown = false
+    if kind == K_RECORD {
+        unknown = analyze_record(w, d)?
+    } else if kind == K_ENUM {
+        unknown = analyze_enum(w, d)?
+    } else if kind == K_TYPEDEF {
+        analyze_typedef(w, d, mark)?
+    } else if kind == K_FUNC {
+        analyze_func(w, d)?
+    } else {
+        let p = w.st.add("global variables are not bound")?
+        let x = dmut(w, d)?
+        x.status = ST_SKIPPED
+        x.problem = p
+    }
+    if unknown {
+        // A cursor or type kind the libclang Python bindings did not know
+        // (charmi0 caught their ValueError): never a crash (D-340).
+        let p = w.st.add("a C type the libclang bindings do not know")?
+        let x = dmut(w, d)?
+        x.fto = x.ffrom
+        x.pto = x.pfrom
+        x.result = NONE
+        if x.kind == K_RECORD {
+            x.status = ST_OPAQUE
+            x.value_opaque = true
+        } else {
+            x.status = ST_SKIPPED
+        }
+        x.problem = p
+    }
+    let to = n32(w.uses.len())?
+    let x = dmut(w, d)?
+    x.ufrom = mark
+    x.uto = to
+    w.field = strs.EMPTY
+    Ok({})
+}
+
+fn problem_skip(w: &mut Walker, a: []u8, c: []u8) Abort!S {
+    let b = w.skip
+    problem2(w, a, b, c)
+}
+
+fn problem2(w: &mut Walker, a: []u8, b: S, c: []u8) Abort!S {
+    let m = w.st.mark()
+    w.st.push(a)?
+    w.st.push_s(b)?
+    w.st.push(c)?
+    Ok(w.st.since(m))
+}
+
+// port: bindgen.walk.Walker.analyze_record
+/// True when a child's kind is one the bindings do not know.
+fn analyze_record(w: &mut Walker, d: u32) Abort!bool {
+    let c = dget(w, d)?.cursor
+    let is_union = c.kind == clang.CK_UNION_DECL
+    dmut(w, d)?.is_union = is_union
+    if not clang.is_definition(&w.lib, c) {
+        let x = dmut(w, d)?
+        x.incomplete = true
+        x.status = ST_OPAQUE
+        x.value_opaque = true
+        return Ok(false)
+    }
+    let t = clang.cursor_type(&w.lib, c)
+    let size = clang.size_of(&w.lib, t)
+    let align = clang.align_of(&w.lib, t)
+    let ffrom = n32(w.fields.len())?
+    {
+        let x = dmut(w, d)?
+        x.size = size
+        x.align = align
+        x.ffrom = ffrom
+        x.fto = ffrom
+    }
+    var kids = List(CXCursor).init(heap.page())
+    errdefer kids.deinit()
+    if not clang.children(&w.lib, c, &mut kids) { return Err(Abort.Internal) }
+    var packed = false
+    for ch in kids.iter() {
+        if not clang.known_cursor_kind(ch.kind) {
+            kids.deinit()
+            return Ok(true)
+        }
+        if ch.kind == clang.CK_PACKED_ATTR { packed = true }
+    }
+    kids.deinit()
+    dmut(w, d)?.packed = packed
+    var fs = List(CXCursor).init(heap.page())
+    errdefer fs.deinit()
+    if not clang.fields(&w.lib, t, &mut fs) { return Err(Abort.Internal) }
+    var anon: u32 = 0
+    var problem = strs.EMPTY
+    for fref in fs.iter() {
+        let f = *fref
+        var fname = spelling(w, f)?
+        let is_anon = is_anonymous_name(w.st.get(fname))
+        if is_anon {
+            let m = w.st.mark()
+            w.st.push("anon")?
+            w.st.push_u64(anon as u64)?
+            fname = w.st.since(m)
+            anon = anon +% 1
+        }
+        if unsafe { (w.lib.cursorIsBitField)(f) } != 0 {
+            if problem.len == 0 { problem = problem2(w, "bitfield `", fname, "`")? }
+            continue
+        }
+        let bits = unsafe { (w.lib.cursorGetOffsetOfField)(f) }
+        w.field = fname
+        let ft = clang.cursor_type(&w.lib, f)
+        let r = map(w, ft, P_FIELD, false, 0)?
+        w.field = strs.EMPTY
+        let ty = match r {
+            Some(t2) => t2,
+            None => {
+                if problem.len == 0 {
+                    let m = w.st.mark()
+                    w.st.push("field `")?
+                    w.st.push_s(fname)?
+                    w.st.push("` has ")?
+                    w.st.push_s(w.skip)?
+                    problem = w.st.since(m)
+                }
+                continue
+            },
+        }
+        if bits < 0 or bits % 8 != 0 {
+            if problem.len == 0 {
+                problem = problem2(w, "field `", fname, "` is not at a byte offset")?
+            }
+            continue
+        }
+        oom(w.fields.push(Field {
+            c_name: fname,
+            ty: ty,
+            offset: bits / 8,
+            anonymous: is_anon,
+            name: fname,
+            note: strs.EMPTY
+        }))?
+        let to = n32(w.fields.len())?
+        dmut(w, d)?.fto = to
+    }
+    let nfields = fs.len()
+    let x = dget(w, d)?
+    if problem.len == 0 and x.fto == x.ffrom and nfields == 0 {
+        // GNU C's `struct e {}` (size 0): Charmi's empty struct is not
+        // FFI-safe by value (T001), so it is opaque (D-340).
+        problem = w.st.add("an empty struct (a GNU extension) cannot be passed or held by value")?
+    }
+    if problem.len == 0 { problem = layout_problem(w, d, fs.as_slice())? }
+    fs.deinit()
+    if problem.len > 0 {
+        let y = dmut(w, d)?
+        y.status = ST_OPAQUE
+        y.value_opaque = true
+        y.problem = problem
+    }
+    Ok(false)
+}
+
+// port: bindgen.walk.Walker.layout_problem
+/// "" when Charmi's C layout of the fields gives clang's offsets, size and
+/// alignment; else why not.
+fn layout_problem(w: &mut Walker, d: u32, cfields: []CXCursor) Abort!S {
+    let x = dget(w, d)?
+    let nbound = (x.fto -% x.ffrom) as usize
+    if cfields.len != nbound { return w.st.add("a field that cannot be bound") }
+    var packed = x.packed
+    if x.is_union and packed { packed = false }
+    var cur: i64 = 0
+    var max_align: i64 = 1
+    var j: usize = 0
+    while j < cfields.len {
+        let f = *(w.fields.get((x.ffrom as usize) +% j) ?? return Err(Abort.Internal))
+        let ft = clang.canonical(&w.lib, clang.cursor_type(&w.lib, cfields[j]))
+        let fsize = clang.size_of(&w.lib, ft)
+        let falign: i64 = if packed { 1 } else { clang.align_of(&w.lib, ft) }
+        j = j +% 1
+        if fsize < 0 or falign <= 0 {
+            return problem2(w, "field `", f.c_name, "` has no size in C")
+        }
+        if falign > max_align { max_align = falign }
+        var off: i64 = 0
+        if not x.is_union {
+            let a = cur.saturating_add(falign -% 1)
+            off = (a / falign).saturating_mul(falign)
+            cur = off.saturating_add(fsize)
+        } else if fsize > cur {
+            cur = fsize
+        }
+        if off != f.offset {
+            let m = w.st.mark()
+            w.st.push("a layout Charmi cannot express (field `")?
+            w.st.push_s(f.c_name)?
+            w.st.push("` at offset ")?
+            w.st.push_i64(f.offset)?
+            w.st.push(")")?
+            return Ok(w.st.since(m))
+        }
+    }
+    let size = (cur.saturating_add(max_align -% 1) / max_align).saturating_mul(max_align)
+    if size != x.size or max_align != x.align {
+        if x.is_union and x.packed { return w.st.add("a packed union") }
+        let m = w.st.mark()
+        w.st.push("a layout Charmi cannot express (size ")?
+        w.st.push_i64(x.size)?
+        w.st.push(", alignment ")?
+        w.st.push_i64(x.align)?
+        w.st.push(")")?
+        return Ok(w.st.since(m))
+    }
+    if x.is_union { dmut(w, d)?.packed = false }
+    Ok(strs.EMPTY)
+}
+
+fn unsigned_kind(k: i32) bool {
+    k == clang.TK_CHAR_U or
+        k == clang.TK_UCHAR or
+        k == clang.TK_CHAR16 or
+        k == clang.TK_CHAR32 or
+        k == clang.TK_USHORT or
+        k == clang.TK_UINT or
+        k == clang.TK_ULONG or
+        k == clang.TK_ULONGLONG or
+        k == clang.TK_UINT128
+}
+
+// port: bindgen.walk.Walker.analyze_enum
+/// True when a child's (or the underlying type's) kind is unknown.
+fn analyze_enum(w: &mut Walker, d: u32) Abort!bool {
+    let c = dget(w, d)?.cursor
+    if not clang.is_definition(&w.lib, c) {
+        let p = w.st.add("an incomplete enum")?
+        let x = dmut(w, d)?
+        x.incomplete = true
+        x.status = ST_OPAQUE
+        x.value_opaque = true
+        x.problem = p
+        return Ok(false)
+    }
+    let et = clang.canonical(&w.lib, clang.enum_type(&w.lib, c))
+    match int_name(w, et)? {
+        Some(n) => { dmut(w, d)?.enum_int = n },
+        None => {
+            let p = problem_skip(w, "its underlying type is ", "")?
+            let x = dmut(w, d)?
+            x.status = ST_SKIPPED
+            x.problem = p
+            return Ok(false)
+        },
+    }
+    var kids = List(CXCursor).init(heap.page())
+    errdefer kids.deinit()
+    if not clang.children(&w.lib, c, &mut kids) { return Err(Abort.Internal) }
+    let cfrom = n32(w.consts.len())?
+    {
+        let x = dmut(w, d)?
+        x.cfrom = cfrom
+        x.cto = cfrom
+    }
+    for ch in kids.iter() {
+        if not clang.known_cursor_kind(ch.kind) {
+            kids.deinit()
+            return Ok(true)
+        }
+        if ch.kind != clang.CK_ENUM_CONSTANT_DECL { continue }
+        // `Cursor.enum_value`: unsigned when the enum's integer type is.
+        var ut = clang.cursor_type(&w.lib, *ch)
+        if not clang.known_type_kind(ut.kind) {
+            kids.deinit()
+            return Ok(true)
+        }
+        if ut.kind == clang.TK_ENUM {
+            match clang.declaration(&w.lib, ut) {
+                Some(dc) => { ut = clang.enum_type(&w.lib, dc) },
+                None => {},
+            }
+        }
+        if not clang.known_type_kind(ut.kind) {
+            kids.deinit()
+            return Ok(true)
+        }
+        let unsigned = unsigned_kind(ut.kind)
+        let bits = if unsigned {
+            unsafe { (w.lib.getEnumConstantDeclUnsignedValue)(*ch) }
+        } else {
+            unsafe { (w.lib.getEnumConstantDeclValue)(*ch) }.bit_cast(u64)
+        }
+        let name = spelling(w, *ch)?
+        oom(w.consts.push(Const { c_name: name, bits: bits, unsigned: unsigned, name: name }))?
+        let to = n32(w.consts.len())?
+        dmut(w, d)?.cto = to
+    }
+    kids.deinit()
+    Ok(false)
+}
+
+fn known_typedef(name: []u8) ?u8 {
+    for kt in &KNOWN_TYPEDEFS {
+        if mem.eql(u8, kt.0, name) { return Some(prim_index(kt.1)) }
+    }
+    None
+}
+
+// port: bindgen.walk.Walker.analyze_typedef
+fn analyze_typedef(w: &mut Walker, d: u32, mark: u32) Abort!void {
+    let x = dget(w, d)?
+    match known_typedef(w.st.get(x.c_name)) {
+        Some(p) => {
+            let t = prim_i(w, p)?
+            dmut(w, d)?.alias = t
+            return Ok({})
+        },
+        None => {},
+    }
+    let under = clang.underlying(&w.lib, x.cursor)
+    var u = clang.strip_attributed(&w.lib, under).0
+    var steps: u32 = 0
+    while u.kind == clang.TK_ELABORATED and steps < 100000 {
+        u = clang.strip_attributed(&w.lib, clang.named_type(&w.lib, u)).0
+        steps = steps +% 1
+    }
+    if u.kind == clang.TK_RECORD or u.kind == clang.TK_ENUM {
+        match clang.declaration(&w.lib, u) {
+            Some(target) => {
+                let tname = spelling(w, target)?
+                if w.st.eq(tname, x.c_name) {
+                    let key = reach(w, target)?
+                    w.uses.truncate(mark as usize)
+                    oom(w.uses.push(Use { key: key, by_value: true }))?
+                    let y = dmut(w, d)?
+                    y.status = ST_OMITTED
+                    y.alias_target = key
+                    return Ok({})
+                }
+            },
+            None => return Err(Abort.Internal),
+        }
+    }
+    match map(w, under, P_ALIAS, false, 0)? {
+        Some(t) => { dmut(w, d)?.alias = t },
+        None => {
+            let p = problem_skip(w, "it names ", "")?
+            let y = dmut(w, d)?
+            y.status = ST_SKIPPED
+            y.problem = p
+        },
+    }
+    Ok({})
+}
+
+// port: bindgen.walk.Walker.analyze_func
+fn analyze_func(w: &mut Walker, d: u32) Abort!void {
+    let x = dget(w, d)?
+    let c = x.cursor
+    if unsafe { (w.lib.cursorGetStorageClass)(c) } == clang.SC_STATIC {
+        let p = w.st.add("a `static` function has no symbol to link")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok({})
+    }
+    if clang.is_inlined(&w.lib, c) {
+        let p = w.st.add("an `inline` function may have no symbol to link")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok({})
+    }
+    if x.asm_label.len > 0 and not w.st.eq(x.asm_label, x.c_name) {
+        let p = problem2(
+            w,
+            "its symbol is `",
+            x.asm_label,
+            "` (an `__asm__` label), and an extern's Charmi name is its C symbol",
+        )?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok({})
+    }
+    let ft = clang.strip_attributed(&w.lib, clang.cursor_type(&w.lib, c)).0
+    var args = List(CXCursor).init(heap.page())
+    errdefer args.deinit()
+    if not clang.arguments(&w.lib, c, &mut args) { return Err(Abort.Internal) }
+    var names = List(S).init(heap.page())
+    errdefer names.deinit()
+    for a in args.iter() {
+        oom(names.push(spelling(w, *a)?))?
+    }
+    args.deinit()
+    let pfrom = n32(w.params.len())?
+    {
+        let y = dmut(w, d)?
+        y.pfrom = pfrom
+        y.pto = pfrom
+    }
+    var skipped = false
+    if ft.kind == clang.TK_FUNCTIONPROTO {
+        var ats = List(CXType).init(heap.page())
+        errdefer ats.deinit()
+        if not clang.arg_types(&w.lib, ft, &mut ats) { return Err(Abort.Internal) }
+        var j: usize = 0
+        while j < ats.len() {
+            let a = *(ats.get(j) ?? return Err(Abort.Internal))
+            var n = match names.get(j) { Some(s) => *s, None => strs.EMPTY }
+            if n.len == 0 {
+                let m = w.st.mark()
+                w.st.push("a")?
+                w.st.push_u64(j as u64)?
+                n = w.st.since(m)
+            }
+            j = j +% 1
+            match map(w, a, P_PARAM, false, 0)? {
+                Some(t) => {
+                    oom(w.params.push(Param { c_name: n, ty: t, name: n, note: strs.EMPTY }))?
+                    let to = n32(w.params.len())?
+                    dmut(w, d)?.pto = to
+                },
+                None => {
+                    skipped = true
+                    break
+                },
+            }
+        }
+        ats.deinit()
+        if not skipped { dmut(w, d)?.variadic = clang.is_variadic(&w.lib, ft) }
+    }
+    names.deinit()
+    if not skipped {
+        let rt0 = clang.result_type(&w.lib, ft)
+        match map(w, rt0, P_RESULT, false, 0)? {
+            Some(r) => {
+                let rt = *(w.ty(r) ?? return Err(Abort.Internal))
+                if not (rt.kind == T_PRIM and rt.prim == 0) { dmut(w, d)?.result = r }
+            },
+            None => { skipped = true },
+        }
+    }
+    if skipped {
+        let p = problem_skip(w, "it uses ", "")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+    }
+    Ok({})
+}
+
+// -- propagation --------------------------------------------------------------------
+
+// port: bindgen.walk.Walker.propagate
+fn propagate(w: &mut Walker) Abort!void {
+    let n = w.decls.len()
+    // users: CSR adjacency in charmi0's order (by user, then by use).
+    var count = List(u32).init(heap.page())
+    errdefer count.deinit()
+    var k: usize = 0
+    while k <= n {
+        oom(count.push(0))?
+        k = k +% 1
+    }
+    for d in w.decls.iter() {
+        var u = d.ufrom
+        while u < d.uto {
+            let us = *(w.uses.get(u as usize) ?? return Err(Abort.Internal))
+            match count.get_mut((us.key as usize) +% 1) { Some(c) => { *c = *c +% 1 }, None => {} }
+            u = u +% 1
+        }
+    }
+    k = 1
+    while k <= n {
+        let prev = *(count.get(k -% 1) ?? return Err(Abort.Internal))
+        match count.get_mut(k) { Some(c) => { *c = *c +% prev }, None => {} }
+        k = k +% 1
+    }
+    var fill = List(u32).init(heap.page())
+    errdefer fill.deinit()
+    oom(fill.extend_from_slice(count.as_slice()))?
+    var adj = List(Use).init(heap.page())
+    errdefer adj.deinit()
+    let total = *(count.get(n) ?? return Err(Abort.Internal))
+    var t: u32 = 0
+    while t < total {
+        oom(adj.push(Use { key: 0, by_value: false }))?
+        t = t +% 1
+    }
+    var di: u32 = 0
+    while (di as usize) < n {
+        let d = *(w.decls.get(di as usize) ?? return Err(Abort.Internal))
+        var u = d.ufrom
+        while u < d.uto {
+            let us = *(w.uses.get(u as usize) ?? return Err(Abort.Internal))
+            let slot = match fill.get_mut(us.key as usize) {
+                Some(c) => {
+                    let s = *c
+                    *c = s +% 1
+                    s
+                },
+                None => return Err(Abort.Internal),
+            }
+            match adj.get_mut(slot as usize) {
+                Some(a) => { *a = Use { key: di, by_value: us.by_value } },
+                None => return Err(Abort.Internal),
+            }
+            u = u +% 1
+        }
+        di = di +% 1
+    }
+    fill.deinit()
+    var work = List(u32).init(heap.page())
+    errdefer work.deinit()
+    di = 0
+    while (di as usize) < n {
+        let d = *(w.decls.get(di as usize) ?? return Err(Abort.Internal))
+        if d.status == ST_SKIPPED or d.status == ST_BLOCKED or d.value_opaque {
+            oom(work.push(di))?
+        }
+        di = di +% 1
+    }
+    var i: usize = 0
+    while i < work.len() {
+        let depid = *(work.get(i) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let from = *(count.get(depid as usize) ?? return Err(Abort.Internal))
+        let to = *(count.get((depid as usize) +% 1) ?? return Err(Abort.Internal))
+        var e = from
+        while e < to {
+            let edge = *(adj.get(e as usize) ?? return Err(Abort.Internal))
+            e = e +% 1
+            let dep = dget(w, depid)?
+            let user = dget(w, edge.key)?
+            if user.status == ST_SKIPPED or user.status == ST_BLOCKED { continue }
+            let gone = dep.status == ST_SKIPPED or dep.status == ST_BLOCKED
+            if not gone and not (dep.value_opaque and edge.by_value) { continue }
+            let what = describe(w, depid)?
+            if user.kind == K_RECORD {
+                if user.value_opaque { continue }
+                let p = problem2(w, "it holds ", what, " by value")?
+                let y = dmut(w, edge.key)?
+                y.status = ST_OPAQUE
+                y.value_opaque = true
+                y.problem = p
+            } else if user.kind == K_TYPEDEF and not gone {
+                if user.value_opaque { continue }
+                dmut(w, edge.key)?.value_opaque = true
+            } else {
+                let p = if dep.status == ST_BLOCKED {
+                    problem2(w, "it uses blocked ", what, "")?
+                } else if gone {
+                    problem2(w, "it uses skipped ", what, "")?
+                } else {
+                    problem2(w, "it takes or returns ", what, " by value")?
+                }
+                let y = dmut(w, edge.key)?
+                y.status = ST_SKIPPED
+                y.problem = p
+            }
+            oom(work.push(edge.key))?
+        }
+    }
+    work.deinit()
+    adj.deinit()
+    count.deinit()
+    Ok({})
+}
+
+// port: bindgen.walk.Walker.describe
+fn describe(w: &mut Walker, id: u32) Abort!S {
+    let d = dget(w, id)?
+    if d.kind == K_RECORD {
+        if d.status == ST_BLOCKED { return problem2(w, "`", d.c_name, "`") }
+        let what: []u8 = if d.is_union { "union" } else { "struct" }
+        if d.anonymous {
+            let m = w.st.mark()
+            w.st.push("an anonymous ")?
+            w.st.push(what)?
+            return Ok(w.st.since(m))
+        }
+        let m = w.st.mark()
+        w.st.push("opaque ")?
+        w.st.push(what)?
+        w.st.push(" `")?
+        w.st.push_s(d.c_name)?
+        w.st.push("`")?
+        return Ok(w.st.since(m))
+    }
+    if d.kind == K_TYPEDEF {
+        if d.value_opaque { return problem2(w, "`", d.c_name, "` (an opaque struct)") }
+        return problem2(w, "typedef `", d.c_name, "`")
+    }
+    problem2(w, "`", d.c_name, "`")
+}
+
+// -- the type mapper (types.py) -------------------------------------------------------
+
+fn push_ty(w: &mut Walker, t: CType) Abort!u32 {
+    let id = n32(w.ctys.len())?
+    oom(w.ctys.push(t))?
+    Ok(id)
+}
+
+// port: bindgen.types.CType.__init__
+fn blank_ty(kind: u8) CType {
+    CType {
+        kind: kind,
+        prim: 0,
+        mutable: false,
+        nullable: false,
+        inner: NONE,
+        length: 0,
+        pfrom: 0,
+        pto: 0,
+        variadic: false,
+        result: NONE,
+        key: NONE,
+    }
+}
+
+// port: bindgen.types.prim
+fn prim(w: &mut Walker, name: []u8) Abort!u32 { prim_i(w, prim_index(name)) }
+
+fn prim_i(w: &mut Walker, i: u8) Abort!u32 {
+    var t = blank_ty(T_PRIM)
+    t.prim = i
+    push_ty(w, t)
+}
+
+// port: bindgen.types.named
+fn named(w: &mut Walker, key: u32) Abort!u32 {
+    var t = blank_ty(T_NAMED)
+    t.key = key
+    push_ty(w, t)
+}
+
+// port: bindgen.types.Skip
+// port: bindgen.types.Skip.__init__
+// A skipped type: the reason in `w.skip`, None.
+fn skip(w: &mut Walker, reason: []u8) Abort!?u32 {
+    w.skip = w.st.add(reason)?
+    Ok(None)
+}
+
+// "the C type `SPELLING`".
+fn skip_type(w: &mut Walker, t: CXType) Abort!?u32 {
+    let s = clean_spelling(w, t)?
+    w.skip = problem2(w, "the C type `", s, "`")?
+    Ok(None)
+}
+
+fn use_of(w: &mut Walker, key: u32, pos: u8) Abort!void {
+    oom(w.uses.push(Use { key: key, by_value: pos != P_POINTEE }))
+}
+
+fn is_int_kind(k: i32) bool {
+    k == clang.TK_SHORT or
+        k == clang.TK_INT or
+        k == clang.TK_LONG or
+        k == clang.TK_LONGLONG or
+        k == clang.TK_SCHAR or
+        k == clang.TK_CHAR_S or
+        unsigned_int_kind(k)
+}
+
+fn unsigned_int_kind(k: i32) bool {
+    k == clang.TK_USHORT or
+        k == clang.TK_UINT or
+        k == clang.TK_ULONG or
+        k == clang.TK_ULONGLONG or
+        k == clang.TK_UCHAR or
+        k == clang.TK_CHAR_U or
+        k == clang.TK_CHAR16 or
+        k == clang.TK_CHAR32
+}
+
+// port: bindgen.types.Mapper.map
+/// Maps `t` at position `pos`: the CType id, or None with the reason in
+/// `w.skip` (charmi0's `Skip`).
+@recursive(max_depth = 400)
+fn map(w: &mut Walker, t0: CXType, pos: u8, nonnull0: bool, depth: u32) Abort!?u32 {
+    var t = t0
+    var nonnull = nonnull0
+    var steps: u32 = 0
+    var decided = false
+    var const_array = false
+    loop {
+        steps = steps +% 1
+        if steps > 10000 or depth > MAX_TYPE_DEPTH { return skip(w, "a C type nested too deeply") }
+        if t.kind == clang.KIND_ATTRIBUTED {
+            let (t2, n) = clang.strip_attributed(&w.lib, t)
+            t = t2
+            if not decided and n != -1 {
+                nonnull = n == clang.NULLABILITY_NONNULL
+                decided = true
+            }
+            continue
+        }
+        if not clang.known_type_kind(t.kind) { return skip_type(w, t) }
+        let k = t.kind
+        if clang.is_const(&w.lib, t) { const_array = true }
+        if k == clang.TK_ELABORATED {
+            t = clang.named_type(&w.lib, t)
+            continue
+        }
+        if k == clang.TK_TYPEDEF {
+            let m = w.st.mark()
+            if not clang.typedef_name(&w.lib, t, w.st.bytes_mut()) { return Err(Abort.Internal) }
+            var name = w.st.since(m)
+            let decl = clang.declaration(&w.lib, t) ?? return Err(Abort.Internal)
+            if name.len == 0 { name = spelling(w, decl)? }
+            match known_typedef(w.st.get(name)) {
+                Some(p) => return Ok(Some(prim_i(w, p)?)),
+                None => {},
+            }
+            let canon = clang.canonical(&w.lib, t)
+            if not clang.known_type_kind(canon.kind) { return skip_type(w, canon) }
+            let ck = canon.kind
+            if ck == clang.TK_VOID { return Ok(Some(prim(w, "void")?)) }
+            if ck == clang.TK_POINTER and not is_fn(w, clang.pointee(&w.lib, canon)) {
+                // A data pointer typedef is expanded at each use (D-340).
+                t = clang.underlying(&w.lib, decl)
+                continue
+            }
+            if (ck == clang.TK_CONSTANTARRAY or ck == clang.TK_INCOMPLETEARRAY) and pos == P_PARAM {
+                t = canon
+                continue
+            }
+            let key = reach(w, decl)?
+            use_of(w, key, pos)?
+            return Ok(Some(named(w, key)?))
+        }
+        if k == clang.TK_RECORD {
+            let decl = clang.declaration(&w.lib, t) ?? return Err(Abort.Internal)
+            let key = reach(w, decl)?
+            let fld = w.field
+            if fld.len > 0 and depth == 0 { anon_child(w, key, fld)? }
+            use_of(w, key, pos)?
+            return Ok(Some(named(w, key)?))
+        }
+        if k == clang.TK_ENUM {
+            let decl = clang.declaration(&w.lib, t) ?? return Err(Abort.Internal)
+            let key = reach(w, decl)?
+            let sp = spelling(w, decl)?
+            if is_anonymous_name(w.st.get(sp)) {
+                let et = clang.canonical(&w.lib, clang.enum_type(&w.lib, decl))
+                let n = int_name(w, et)? ?? return Ok(None)
+                return Ok(Some(prim_i(w, n)?))
+            }
+            use_of(w, key, pos)?
+            return Ok(Some(named(w, key)?))
+        }
+        if k == clang.TK_POINTER { return map_pointer(w, t, pos, nonnull, depth) }
+        if k == clang.TK_CONSTANTARRAY or k == clang.TK_INCOMPLETEARRAY {
+            if pos == P_PARAM { return decay(w, t, depth, const_array) }
+            if k == clang.TK_INCOMPLETEARRAY {
+                return skip(
+                    w,
+                    if pos == P_FIELD {
+                        "a flexible array member"
+                    } else {
+                        "an array of unknown length"
+                    },
+                )
+            }
+            let n = clang.array_size(&w.lib, t)
+            if n <= 0 { return skip(w, "a zero-length array") }
+            let et = clang.element_type(&w.lib, t)
+            let inner = map(w, et, P_ELEM, false, depth +% 1)? ?? return Ok(None)
+            var out = blank_ty(T_ARRAY)
+            out.length = n
+            out.inner = inner
+            return Ok(Some(push_ty(w, out)?))
+        }
+        if k == clang.TK_VOID {
+            if pos == P_RESULT or pos == P_CB_RESULT { return Ok(Some(prim(w, "void")?)) }
+            return skip(w, "a `void` value")
+        }
+        if k == clang.TK_BOOL { return Ok(Some(prim(w, "bool")?)) }
+        if k == clang.TK_FLOAT { return Ok(Some(prim(w, "f32")?)) }
+        if k == clang.TK_DOUBLE { return Ok(Some(prim(w, "f64")?)) }
+        if k == clang.TK_LONGDOUBLE { return skip(w, "`long double`") }
+        if k == clang.TK_INT128 or k == clang.TK_UINT128 { return skip(w, "`__int128`") }
+        if k == clang.TK_COMPLEX { return skip(w, "`_Complex`") }
+        if k == clang.TK_WCHAR {
+            return skip(w, "`wchar_t` (its signedness depends on the target)")
+        }
+        if is_int_kind(k) {
+            let n = int_name(w, t)? ?? return Ok(None)
+            return Ok(Some(prim_i(w, n)?))
+        }
+        if k == clang.TK_FUNCTIONPROTO or k == clang.TK_FUNCTIONNOPROTO {
+            return skip(w, "a function type that is not a pointer")
+        }
+        let canon = clang.canonical(&w.lib, t)
+        if canon.kind != k {
+            t = canon  // other sugar (attributes, `typeof`, ...)
+            continue
+        }
+        return skip_type(w, t)
+    }
+}
+
+// port: bindgen.types.Mapper.int_name
+fn int_name(w: &mut Walker, t: CXType) Abort!?u8 {
+    if not clang.known_type_kind(t.kind) {
+        _ = skip_type(w, t)?
+        return Ok(None)
+    }
+    if not is_int_kind(t.kind) {
+        _ = skip_type(w, t)?
+        return Ok(None)
+    }
+    let size = clang.size_of(&w.lib, t)
+    let signed = not unsigned_int_kind(t.kind)
+    let name: []u8 = if size == 1 {
+        if signed { "i8" } else { "u8" }
+    } else if size == 2 {
+        if signed { "i16" } else { "u16" }
+    } else if size == 4 {
+        if signed { "i32" } else { "u32" }
+    } else if size == 8 {
+        if signed { "i64" } else { "u64" }
+    } else {
+        let m = w.st.mark()
+        w.st.push("a ")?
+        w.st.push_i64(size)?
+        w.st.push("-byte integer")?
+        w.skip = w.st.since(m)
+        return Ok(None)
+    }
+    Ok(Some(prim_index(name)))
+}
+
+// port: bindgen.types.Mapper.is_fn
+fn is_fn(w: &Walker, t: CXType) bool {
+    let ck = clang.canonical(&w.lib, t).kind
+    ck == clang.TK_FUNCTIONPROTO or ck == clang.TK_FUNCTIONNOPROTO
+}
+
+// port: bindgen.types.Mapper.decay
+/// An array parameter: a non-null pointer to its element.
+fn decay(w: &mut Walker, t: CXType, depth: u32, const_array: bool) Abort!?u32 {
+    let elem = clang.element_type(&w.lib, t)
+    let mutable = not (clang.is_const(&w.lib, elem) or const_array or clang.is_const(&w.lib, t))
+    let inner = map(w, elem, P_POINTEE, false, depth +% 1)? ?? return Ok(None)
+    var out = blank_ty(T_PTR)
+    out.mutable = mutable
+    out.nullable = false
+    out.inner = inner
+    Ok(Some(push_ty(w, out)?))
+}
+
+// port: bindgen.types.Mapper.map_pointer
+fn map_pointer(w: &mut Walker, t: CXType, pos: u8, nonnull: bool, depth: u32) Abort!?u32 {
+    let p = clang.pointee(&w.lib, t)
+    if is_fn(w, p) {
+        let cp = clang.canonical(&w.lib, p)
+        return map_fn(w, cp, depth)
+    }
+    var out = blank_ty(T_PTR)
+    out.mutable = not clang.is_const(&w.lib, p)
+    out.nullable = not (nonnull or pos == P_PARAM or pos == P_CB_RESULT)
+    if clang.canonical(&w.lib, p).kind == clang.TK_VOID {
+        out.inner = prim(w, "u8")?  // `void *` is a byte pointer (D-340)
+    } else {
+        out.inner = map(w, p, P_POINTEE, false, depth +% 1)? ?? return Ok(None)
+    }
+    Ok(Some(push_ty(w, out)?))
+}
+
+// port: bindgen.types.Mapper.map_fn
+/// `?extern "c" fn(..) R`.
+fn map_fn(w: &mut Walker, f: CXType, depth: u32) Abort!?u32 {
+    var out = blank_ty(T_FN)
+    out.nullable = true
+    var ps = List(u32).init(heap.page())
+    errdefer ps.deinit()
+    if f.kind == clang.TK_FUNCTIONPROTO {
+        var ats = List(CXType).init(heap.page())
+        errdefer ats.deinit()
+        if not clang.arg_types(&w.lib, f, &mut ats) { return Err(Abort.Internal) }
+        for a in ats.iter() {
+            match map(w, *a, P_CB_PARAM, false, depth +% 1)? {
+                Some(x) => oom(ps.push(x))?,
+                None => {
+                    ats.deinit()
+                    ps.deinit()
+                    return Ok(None)
+                },
+            }
+        }
+        ats.deinit()
+        out.variadic = clang.is_variadic(&w.lib, f)
+    }
+    let rt0 = clang.result_type(&w.lib, f)
+    let r = match map(w, rt0, P_CB_RESULT, false, depth +% 1)? {
+        Some(x) => x,
+        None => {
+            ps.deinit()
+            return Ok(None)
+        },
+    }
+    let rt = *(w.ty(r) ?? return Err(Abort.Internal))
+    if not (rt.kind == T_PRIM and rt.prim == 0) { out.result = r }
+    out.pfrom = n32(w.ty_params.len())?
+    oom(w.ty_params.extend_from_slice(ps.as_slice()))?
+    out.pto = n32(w.ty_params.len())?
+    ps.deinit()
+    Ok(Some(push_ty(w, out)?))
+}
+
+// -- macros -----------------------------------------------------------------------------
+
+// The UTF-8 check of Python's `bytes.decode("utf-8")` (strict).
+pub fn valid_utf8(b: []u8) bool {
+    var i: usize = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 128 {
+            i = i +% 1
+            continue
+        }
+        var n: usize = 0
+        var lo: u8 = 128
+        var hi: u8 = 191
+        if c >= 194 and c <= 223 {
+            n = 1
+        } else if c == 224 {
+            n = 2
+            lo = 160
+        } else if (c >= 225 and c <= 236) or c == 238 or c == 239 {
+            n = 2
+        } else if c == 237 {
+            n = 2
+            hi = 159
+        } else if c == 240 {
+            n = 3
+            lo = 144
+        } else if c >= 241 and c <= 243 {
+            n = 3
+        } else if c == 244 {
+            n = 3
+            hi = 143
+        } else {
+            return false
+        }
+        var k: usize = 1
+        while k <= n {
+            let x = *(b.get(i +% k) ?? return false)
+            if k == 1 {
+                if x < lo or x > hi { return false }
+            } else if x < 128 or x > 191 {
+                return false
+            }
+            k = k +% 1
+        }
+        i = i +% n +% 1
+    }
+    true
+}
+
+// port: bindgen.walk.Walker.macro_body
+/// The tokens after a macro's name as a range of `w.toks`, or None when
+/// one is not UTF-8.
+fn macro_body(w: &mut Walker, c: CXCursor) Abort!?(u32, u32) {
+    let from = n32(w.toks.len())?
+    if not clang.tokens(&w.lib, ptr(w.tu), c, &mut w.tok_text, &mut w.toks) {
+        return Err(Abort.Internal)
+    }
+    let to = n32(w.toks.len())?
+    var k = from
+    while k < to {
+        let t = *(w.toks.get(k as usize) ?? return Err(Abort.Internal))
+        let a = t.start as usize
+        if not valid_utf8(w.tok_text.as_slice().slice(a, a +% (t.len as usize)) ?? "") {
+            return Ok(None)
+        }
+        k = k +% 1
+    }
+    if from == to { return Ok(Some((from, to))) }
+    Ok(Some((from +% 1, to)))
+}
+
+fn tok(w: &Walker, k: u32) []u8 {
+    let t = *(w.toks.get(k as usize) ?? return "")
+    let a = t.start as usize
+    w.tok_text.as_slice().slice(a, a +% (t.len as usize)) ?? ""
+}
+
+fn is_dynamic(t: []u8) bool {
+    for d in &DYNAMIC_MACROS {
+        if mem.eql(u8, d, t) { return true }
+    }
+    false
+}
+
+// port: bindgen.walk.Walker.dynamic_use
+/// The builtin of DYNAMIC_MACROS the tokens `body` expand to use, through
+/// any chain of macros, or "".
+fn dynamic_use(w: &mut Walker, body: (u32, u32)) Abort!u32 {
+    var seen = StrIndex.init(heap.page())
+    errdefer seen.deinit()
+    var work = List((u32, u32)).init(heap.page())
+    errdefer work.deinit()
+    oom(work.push(body))?
+    var i: usize = 0
+    while i < work.len() {
+        let (from, to) = *(work.get(i) ?? return Err(Abort.Internal))
+        i = i +% 1
+        var k = from
+        while k < to {
+            let t = tok(w, k)
+            k = k +% 1
+            var di: u32 = 0
+            for d in &DYNAMIC_MACROS {
+                if mem.eql(u8, d, t) {
+                    seen.deinit()
+                    work.deinit()
+                    return Ok(di)
+                }
+                di = di +% 1
+            }
+            if seen.get(&w.st, t).is_some() { continue }
+            var tb = List(u8).init(heap.page())
+            errdefer tb.deinit()
+            oom(tb.extend_from_slice(t))?
+            let ts = w.st.add(tb.as_slice())?
+            tb.deinit()
+            seen.put(&w.st, ts, 0)?
+            match w.macro_index.get(&w.st, w.st.get(ts)) {
+                Some(mi) => {
+                    let c = *(w.macro_defs.get(mi as usize) ?? return Err(Abort.Internal))
+                    match macro_body(w, c)? {
+                        Some(r) => oom(work.push(r))?,
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    seen.deinit()
+    work.deinit()
+    Ok(NONE)
+}
+
+fn set_skipped(w: &mut Walker, d: u32, why: []u8) Abort!void {
+    let p = w.st.add(why)?
+    let x = dmut(w, d)?
+    x.status = ST_SKIPPED
+    x.problem = p
+    Ok({})
+}
+
+// Parses the decimal suffix of `s` after `prefix`.
+fn suffix_num(s: []u8, prefix: []u8) ?u32 {
+    if not mem.starts_with(u8, s, prefix) { return None }
+    let rest = s.slice(prefix.len, s.len) ?? return None
+    if rest.len == 0 { return None }
+    var v: u32 = 0
+    for c in rest {
+        if c < 48 or c > 57 { return None }
+        v = v.checked_mul(10) ?? return None
+        v = v.checked_add((c -% 48) as u32) ?? return None
+    }
+    Some(v)
+}
+
+/// What the evaluation TU gave for macro candidate j.
+const Got = struct {
+    have: bool,
+    ev: clang.Eval,
+    ty: CXType,
+    sfrom: u32,
+    slen: u32,
+    size: i64,
+    have_size: bool,
+}
+
+// port: bindgen.walk.Walker.eval_macros
+fn eval_macros(w: &mut Walker, macros: []u32) Abort!void {
+    var cands = List(u32).init(heap.page())
+    errdefer cands.deinit()
+    for did in macros {
+        let d = dget(w, did)?
+        if d.status == ST_BLOCKED { continue }
+        let c = d.cursor
+        let body = match macro_body(w, c)? {
+            Some(b) => b,
+            None => {
+                set_skipped(w, did, "its tokens are not UTF-8")?
+                continue
+            },
+        }
+        if clang.is_function_like(&w.lib, c) {
+            set_skipped(w, did, "a function-like macro")?
+            continue
+        }
+        if body.0 == body.1 {
+            dmut(w, did)?.status = ST_OMITTED  // `#define GUARD`: defines nothing to bind
+            continue
+        }
+        var depth: i64 = 0
+        var bad = false
+        var k = body.0
+        while k < body.1 {
+            let s = tok(w, k)
+            k = k +% 1
+            if mem.eql(u8, s, "{") or
+                mem.eql(u8, s, "}") or
+                mem.eql(u8, s, ";") or
+                mem.eql(u8, s, "#") or
+                mem.eql(u8, s, "##") {
+                bad = true
+            } else if mem.eql(u8, s, "(") {
+                depth = depth +% 1
+            } else if mem.eql(u8, s, ")") {
+                depth = depth -% 1
+                if depth < 0 { bad = true }
+            }
+        }
+        if bad or depth != 0 {
+            set_skipped(w, did, "not an integer, float or string constant")?
+            continue
+        }
+        let dyn_ = dynamic_use(w, body)?
+        if dyn_ != NONE {
+            let dname: []u8 = match DYNAMIC_MACROS.get(dyn_ as usize) { Some(x) => *x, None => "" }
+            let m = w.st.mark()
+            w.st.push("it uses `")?
+            w.st.push(dname)?
+            w.st.push("`, whose value depends on where or when it is expanded")?
+            let p = w.st.since(m)
+            let x = dmut(w, did)?
+            x.status = ST_SKIPPED
+            x.problem = p
+            continue
+        }
+        oom(cands.push(did))?
+    }
+    if cands.len() == 0 {
+        cands.deinit()
+        return Ok({})
+    }
+    // The header comes in through `-include`; `sizeof` of a string
+    // literal tells an embedded NUL, where clang's string result stops.
+    let sm = w.st.mark()
+    var j: usize = 0
+    while j < cands.len() {
+        let d = dget(w, *(cands.get(j) ?? return Err(Abort.Internal)))?
+        w.st.push("static const __auto_type ")?
+        w.st.push(MACRO_VAR_PREFIX)?
+        w.st.push_u64(j as u64)?
+        w.st.push(" = ")?
+        w.st.push_s(d.c_name)?
+        w.st.push(";\nstatic const unsigned long long ")?
+        w.st.push(MACRO_SIZE_PREFIX)?
+        w.st.push_u64(j as u64)?
+        w.st.push(" = sizeof(")?
+        w.st.push_s(d.c_name)?
+        w.st.push(");\n")?
+        j = j +% 1
+    }
+    let src = w.st.since(sm)
+    let real = w.st.get(w.header_real)
+    var here_len = real.len
+    while here_len > 0 and real[here_len -% 1] != 47 { here_len -= 1 }
+    if here_len > 1 { here_len -= 1 }
+    let hm = w.st.mark()
+    var here_b = List(u8).init(heap.page())
+    errdefer here_b.deinit()
+    strs.add(&mut here_b, real.slice(0, here_len) ?? "")?
+    w.st.push(here_b.as_slice())?
+    here_b.deinit()
+    let here = w.st.since(hm)
+    let nm = w.st.mark()
+    w.st.push_s(here)?
+    w.st.push("/__charmi_bindgen_macros.c")?
+    let name = w.st.since(nm)
+    var unsaved = List(Unsaved).init(heap.page())
+    errdefer unsaved.deinit()
+    oom(unsaved.push(Unsaved { name: name, contents: src }))?
+    var extra = List(S).init(heap.page())
+    errdefer extra.deinit()
+    oom(extra.extend_from_slice(w.args.items.as_slice()))?
+    let hr = w.st.get(w.header_real)
+    let odd = mem.index_of(u8, hr, 34).is_some() or
+        mem.index_of(u8, hr, 92).is_some() or
+        mem.index_of(u8, hr, 10).is_some()
+    var copied = false
+    if odd {
+        // clang spells `-include` as an `#include "..."` line, which such
+        // a path cannot be written in: include a same-directory copy by a
+        // plain name found through `-iquote`.
+        var bytes = List(u8).init(heap.page())
+        errdefer bytes.deinit()
+        let ok = read_file(w.st.get(w.header_real), &mut bytes)
+        if ok {
+            let cm = w.st.mark()
+            w.st.push_s(here)?
+            w.st.push("/__charmi_bindgen_header.h")?
+            let copy = w.st.since(cm)
+            let contents = w.st.add(bytes.as_slice())?
+            oom(unsaved.push(Unsaved { name: copy, contents: contents }))?
+            oom(extra.push(w.st.add("-iquote")?))?
+            oom(extra.push(here))?
+            oom(extra.push(w.st.add("-include")?))?
+            oom(extra.push(w.st.add("__charmi_bindgen_header.h")?))?
+            copied = true
+        }
+        bytes.deinit()
+    }
+    if not copied {
+        oom(extra.push(w.st.add("-include")?))?
+        oom(extra.push(w.header_real))?
+    }
+    let tu = parse_tu(
+        w,
+        name,
+        extra.as_slice(),
+        unsaved.as_slice(),
+        clang.PARSE_SKIP_FUNCTION_BODIES,
+    )?
+    extra.deinit()
+    unsaved.deinit()
+    var gots = List(Got).init(heap.page())
+    errdefer gots.deinit()
+    var strb = List(u8).init(heap.page())
+    errdefer strb.deinit()
+    j = 0
+    while j < cands.len() {
+        let none_t = CXType { kind: 0, d0: 0, d1: 0 }
+        let ev0 = clang.Eval { kind: 0, unsigned: false, bits: 0, f: 0.0, has_str: false }
+        oom(gots.push(Got {
+            have: false,
+            ev: ev0,
+            ty: none_t,
+            sfrom: 0,
+            slen: 0,
+            size: -1,
+            have_size: false
+        }))?
+        j = j +% 1
+    }
+    match tu {
+        Some(_) => {
+            var kids = List(CXCursor).init(heap.page())
+            errdefer kids.deinit()
+            let root = unsafe { (w.lib.getTranslationUnitCursor)(tu) }
+            if not clang.children(&w.lib, root, &mut kids) { return Err(Abort.Internal) }
+            for cref in kids.iter() {
+                let c = *cref
+                if c.kind != clang.CK_VAR_DECL { continue }
+                let sp = spelling(w, c)?
+                match suffix_num(w.st.get(sp), MACRO_SIZE_PREFIX) {
+                    Some(jj) => {
+                        let ev = clang.evaluate(&w.lib, c, &mut strb)
+                        if ev.kind == clang.EVAL_INT {
+                            match gots.get_mut(jj as usize) {
+                                Some(g) => {
+                                    g.have_size = true
+                                    g.size = ev.bits.bit_cast(i64)
+                                },
+                                None => {},
+                            }
+                        }
+                        continue
+                    },
+                    None => {},
+                }
+                if mem.starts_with(u8, w.st.get(sp), MACRO_SIZE_PREFIX) { continue }
+                let jj = suffix_num(w.st.get(sp), MACRO_VAR_PREFIX) ?? continue
+                let sfrom = n32(strb.len())?
+                let ev = clang.evaluate(&w.lib, c, &mut strb)
+                let slen = n32(strb.len())? -% sfrom
+                let ty = clang.canonical(&w.lib, clang.cursor_type(&w.lib, c))
+                match gots.get_mut(jj as usize) {
+                    Some(g) => {
+                        g.have = true
+                        g.ev = ev
+                        g.ty = ty
+                        g.sfrom = sfrom
+                        g.slen = slen
+                    },
+                    None => {},
+                }
+            }
+            kids.deinit()
+        },
+        None => {},
+    }
+    j = 0
+    while j < cands.len() {
+        let did = *(cands.get(j) ?? return Err(Abort.Internal))
+        let got = *(gots.get(j) ?? return Err(Abort.Internal))
+        j = j +% 1
+        var ok = false
+        var why: []u8 = ""
+        if got.have {
+            let kind = got.ev.kind
+            let tk = got.ty.kind
+            if kind == clang.EVAL_INT and clang.known_type_kind(tk) and macro_int_kind(tk) {
+                ok = true
+                let x = dmut(w, did)?
+                x.value_kind = kind
+                x.value_bits = got.ev.bits
+                x.value_unsigned = got.ev.unsigned
+            } else if kind == clang.EVAL_FLOAT and (tk == clang.TK_DOUBLE or tk == clang.TK_FLOAT) {
+                let f = got.ev.f
+                ok = f == f and f != f64.INF and f != 0.0 - f64.INF
+                if ok {
+                    let x = dmut(w, did)?
+                    x.value_kind = kind
+                    x.value_f = f
+                }
+            } else if kind == clang.EVAL_STR and tk == clang.TK_POINTER {
+                // Narrow strings only, and no embedded NUL.
+                let pk = clang.canonical(&w.lib, clang.pointee(&w.lib, got.ty)).kind
+                let narrow = pk == clang.TK_CHAR_S or
+                    pk == clang.TK_CHAR_U or
+                    pk == clang.TK_SCHAR or
+                    pk == clang.TK_UCHAR
+                let whole = got.ev.has_str and got.have_size and got.size == (got.slen as i64) +% 1
+                let a = got.sfrom as usize
+                let bytes = strb.as_slice().slice(a, a +% (got.slen as usize)) ?? ""
+                ok = narrow and whole and valid_utf8(bytes)
+                if narrow and whole and not ok { why = "not a UTF-8 string" }
+                if ok {
+                    let s = w.st.add(bytes)?
+                    let x = dmut(w, did)?
+                    x.value_kind = kind
+                    x.value_s = s
+                }
+            }
+        }
+        if not ok {
+            let p = if why.len > 0 {
+                why
+            } else if got.have and got.ev.kind == clang.EVAL_STR {
+                "a wide string or one with an embedded NUL (not a `[]u8` constant)"
+            } else {
+                "not an integer, float or string constant"
+            }
+            set_skipped(w, did, p)?
+        }
+    }
+    // The types read above belong to the evaluation unit: disposed last.
+    match tu { Some(_) => unsafe { (w.lib.disposeTranslationUnit)(tu) }, None => {} }
+    strb.deinit()
+    gots.deinit()
+    cands.deinit()
+    Ok({})
+}
+
+fn macro_int_kind(k: i32) bool {
+    k == clang.TK_BOOL or
+        k == clang.TK_CHAR_S or
+        k == clang.TK_CHAR_U or
+        k == clang.TK_SCHAR or
+        k == clang.TK_UCHAR or
+        k == clang.TK_SHORT or
+        k == clang.TK_USHORT or
+        k == clang.TK_INT or
+        k == clang.TK_UINT or
+        k == clang.TK_LONG or
+        k == clang.TK_ULONG or
+        k == clang.TK_LONGLONG or
+        k == clang.TK_ULONGLONG or
+        k == clang.TK_ENUM
+}
+
+extern "c" {
+    @stack_hint(16384)
+    fn open(path: *u8, flags: i32, ...) i32
+    @stack_hint(16384)
+    fn read(fd: i32, buf: *mut u8, n: usize) isize
+    @stack_hint(16384)
+    fn close(fd: i32) i32
+}
+
+// The bytes of file `path` into `out`; false when it cannot be read.
+fn read_file(path: []u8, out: &mut List(u8)) bool {
+    var cpath = List(u8).init(heap.page())
+    if cpath.extend_from_slice(path).is_err() or cpath.push(0).is_err() {
+        cpath.deinit()
+        return false
+    }
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe { open(cpath.as_slice().ptr, 0) }
+    cpath.deinit()
+    if fd < 0 { return false }
+    var buf: [65536]u8 = [0u8] ** 65536
+    var ok = true
+    loop {
+        let view: []mut u8 = &mut buf
+        // SAFETY: `buf` holds 65536 writable bytes.
+        let n = unsafe { read(fd, view.ptr, 65536) }
+        if n < 0 {
+            ok = false
+            break
+        }
+        if n == 0 { break }
+        let all: []u8 = &buf
+        let k = usize.try_from(n) ?? 0
+        if out.extend_from_slice(all.slice(0, k) ?? "").is_err() {
+            ok = false
+            break
+        }
+    }
+    unsafe { _ = close(fd) }
+    ok
+}
+
+// port: bindgen.walk.string_literal
+/// The Charmi string literal of C string bytes `value` (UTF-8, checked by
+/// the caller), appended to `out`.
+pub fn string_literal(value: []u8, out: &mut List(u8)) Abort!void {
+    oom(out.push(34))?
+    for c in value {
+        if c == 92 {
+            strs.add(out, "\\\\")?
+        } else if c == 34 {
+            strs.add(out, "\\\"")?
+        } else if c == 10 {
+            strs.add(out, "\\n")?
+        } else if c == 9 {
+            strs.add(out, "\\t")?
+        } else if c < 32 or c == 127 {
+            strs.add(out, "\\x")?
+            let hex: []u8 = "0123456789abcdef"
+            oom(out.push(*(hex.get((c >> 4) as usize) ?? &48)))?
+            oom(out.push(*(hex.get((c & 15) as usize) ?? &48)))?
+        } else {
+            oom(out.push(c))?
+        }
+    }
+    oom(out.push(34))
+}
+
+test "valid_utf8 is Python's strict decode" {
+    testing.expect(valid_utf8("abc"))?
+    testing.expect(valid_utf8("caf\u{e9}"))?
+    let latin: [1]u8 = [233]
+    testing.expect(not valid_utf8(&latin))?
+    let surrogate: [3]u8 = [237, 160, 128]
+    testing.expect(not valid_utf8(&surrogate))?
+}

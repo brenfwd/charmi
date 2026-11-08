@@ -1,0 +1,759 @@
+// bindgen.clang_env: finding and loading libclang for `charmc bindgen`
+// (charmi0/bindgen/clang_env.py; decisions D-340, D-516, D-1430).
+//
+// The library is chosen in charmi0's order, the first that loads and
+// exports `clang_createIndex` winning:
+//
+// 1. `CHARMI_LIBCLANG` (a path to a `libclang*.so` / `.dylib`);
+// 2. the PyPI `libclang` wheel's bundled library: charmi0 asked the
+//    `clang.cindex` module where it is; charmc looks for
+//    `.venv/lib/python3*/site-packages/clang/native/libclang.so` (macOS
+//    `libclang.dylib`) in the working directory and its parents, then in
+//    the directories above the charmc executable (D-1430);
+// 3. `ctypes.util.find_library("clang")`: a `libclang.*` in `ldconfig -p`;
+// 4. `/usr/lib/llvm-*/lib/libclang*.so*` and `/usr/lib/*/libclang-*.so.*`,
+//    newest version first; on macOS Homebrew LLVM, the command-line tools'
+//    and Xcode's `libclang.dylib`.
+//
+// None of them is driver error D006, whose notes name the four fixes.  The
+// library is opened with `dlopen` (bindgen.clang): charmc itself never
+// links libclang.  The builtin headers come from the host C compiler
+// (`clang -print-resource-dir`, else the `/clang/` include directory of
+// `cc -E -v`), and for a host build the include search list of `cc -E -v`
+// is passed too.
+
+import bindgen.clang
+import bindgen.clang.Lib
+import bindgen.strs
+import bindgen.strs.S
+import bindgen.strs.Strs
+import diagnostics.Abort
+import driver
+import std.collections.List
+import std.fs
+import std.heap
+import std.mem
+import std.process
+import std.target
+import std.testing
+import support.sort
+import sys
+
+// from: bindgen.clang_env.ENV_VAR
+pub const ENV_VAR: []u8 = "CHARMI_LIBCLANG"
+
+// from: bindgen.clang_env.FIX_HINTS
+pub const FIX_HINTS: [4][]u8 = [
+    "set CHARMI_LIBCLANG=/path/to/libclang.so (macOS: libclang.dylib)",
+    "install the bindings with their bundled library: `uv sync --group bindgen` (PyPI libclang==18.1.1)",
+    "install a libclang that ctypes.util.find_library(\"clang\") finds (e.g. `apt install libclang-dev`)",
+    "install LLVM so that /usr/lib/llvm-N/lib/libclang-N.so.1 exists (e.g. `apt install libclang1-21`; macOS: `xcode-select --install` or `brew install llvm`)",
+]
+
+// from: bindgen.clang_env.MACOS_PATTERNS
+const MACOS_PATTERNS: [7][]u8 = [
+    "/opt/homebrew/opt/llvm/lib/libclang.dylib",
+    "/opt/homebrew/opt/llvm@*/lib/libclang.dylib",
+    "/usr/local/opt/llvm/lib/libclang.dylib",
+    "/usr/local/opt/llvm@*/lib/libclang.dylib",
+    "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib",
+    "/Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib",
+    "/opt/local/libexec/llvm-*/lib/libclang.dylib",
+]
+
+// from: bindgen.clang_env.LINUX_PATTERNS
+const LINUX_PATTERNS: [2][]u8 = ["/usr/lib/llvm-*/lib/libclang*.so*", "/usr/lib/*/libclang-*.so.*"]
+
+// port: bindgen.clang_env.Clang
+// port: bindgen.clang_env.Clang.__init__
+/// The loaded library: its functions, the path chosen and which step.
+pub const Loaded = struct {
+    pub lib: Lib,
+    pub path: S,
+    pub source: []u8,
+}
+
+// port: bindgen.clang_env.EnvError
+// port: bindgen.clang_env.EnvError.__init__
+/// Why no libclang can be used (D006): the message and the paths tried.
+pub const EnvError = struct {
+    pub message: S,
+    pub tried_from: u32,
+    pub tried_to: u32,
+}
+
+/// The outcome of `load`.
+pub const LoadResult = enum {
+    Ok(Loaded),
+    Err(EnvError),
+}
+
+/// A list of strings of a `Strs`.
+pub const Words = linear struct {
+    pub items: List(S),
+
+    pub fn init(alloc: mem.Allocator) Words { Words { items: List(S).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let Words { items } = self
+        items.deinit()
+    }
+
+    pub fn len(self: &Self) usize { self.items.len() }
+
+    pub fn at(self: &Self, i: usize) S { *(self.items.get(i) ?? &strs.EMPTY) }
+
+    pub fn push(self: &mut Self, s: S) Abort!void { strs.oom(self.items.push(s)) }
+
+    pub fn has(self: &Self, st: &Strs, b: []u8) bool {
+        for s in self.items.iter() {
+            if st.is(*s, b) { return true }
+        }
+        false
+    }
+}
+
+// port: bindgen.clang_env.version_key
+/// Appends the numbers in `path` (its LLVM version parts) to `out`.
+pub fn version_key(path: []u8, out: &mut List(u64)) Abort!void {
+    var i: usize = 0
+    while i < path.len {
+        let c = path[i]
+        if c >= 48 and c <= 57 {
+            var v: u64 = 0
+            while i < path.len and path[i] >= 48 and path[i] <= 57 {
+                v = (v.saturating_mul(10)).saturating_add((path[i] -% 48) as u64)
+                i = i +% 1
+            }
+            strs.oom(out.push(v))?
+        } else {
+            i = i +% 1
+        }
+    }
+    Ok({})
+}
+
+// Python's list order of two version keys: true when `a` sorts after `b`.
+fn key_greater(a: []u64, b: []u64) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if a[i] != b[i] { return a[i] > b[i] }
+        i = i +% 1
+    }
+    a.len > b.len
+}
+
+const KeyCtx = struct { keys: []u64, ends: []u32 }
+
+fn key_of(c: &KeyCtx, i: u32) []u64 {
+    let from: usize = if i == 0 { 0 } else { *(c.ends.get((i -% 1) as usize) ?? &0) as usize }
+    let to = *(c.ends.get(i as usize) ?? &0) as usize
+    c.keys.slice(from, to) ?? c.keys.slice(0, 0) ?? return c.keys
+}
+
+fn newer_first(c: &KeyCtx, a: &u32, b: &u32) bool { key_greater(key_of(c, *a), key_of(c, *b)) }
+
+// `*` patterns as glob.glob understands them here: one wildcard kind.
+fn wild_match(pat: []u8, name: []u8) bool {
+    // Iterative `*` matching with backtracking to the last star.
+    var p: usize = 0
+    var n: usize = 0
+    var star: ?usize = None
+    var mark: usize = 0
+    while n < name.len {
+        if p < pat.len and pat[p] == 42 {
+            star = Some(p)
+            p = p +% 1
+            mark = n
+        } else if p < pat.len and pat[p] == name[n] {
+            p = p +% 1
+            n = n +% 1
+        } else {
+            match star {
+                Some(s) => {
+                    p = s +% 1
+                    mark = mark +% 1
+                    n = mark
+                },
+                None => return false,
+            }
+        }
+    }
+    while p < pat.len and pat[p] == 42 { p += 1 }
+    p == pat.len
+}
+
+fn has_star(s: []u8) bool { mem.index_of(u8, s, 42).is_some() }
+
+// `glob.glob(pattern)` for absolute patterns whose wildcards are `*`:
+// every path matching, in directory order, appended to `out` (strings of
+// `st`).  Hidden names (a leading `.`) match only a pattern starting with
+// `.`, as in glob.
+pub fn glob(env: &Env, st: &mut Strs, pattern: []u8, out: &mut Words) Abort!void {
+    var cur = Words.init(heap.page())
+    errdefer cur.deinit()
+    var next = Words.init(heap.page())
+    errdefer next.deinit()
+    cur.push(st.add("")?)?
+    var rest = pattern
+    if mem.starts_with(u8, rest, "/") { rest = rest.slice(1, rest.len) ?? "" }
+    loop {
+        let slash = mem.index_of(u8, rest, 47)
+        let part = match slash { Some(k) => rest.slice(0, k) ?? "", None => rest }
+        let last = slash.is_none()
+        next.items.clear()
+        var i: usize = 0
+        while i < cur.len() {
+            let base = cur.at(i)
+            i = i +% 1
+            if not has_star(part) {
+                let m = st.mark()
+                st.push_s(base)?
+                st.push("/")?
+                st.push(part)?
+                let p = st.since(m)
+                let path = st.get(p)
+                let ok = match env.fs().stat(path) {
+                    Ok(md) => last or md.kind().is(fs.FileKind.Dir),
+                    Err(_) => false,
+                }
+                if ok { next.push(p)? }
+                continue
+            }
+            var dir_path = List(u8).init(heap.page())
+            errdefer dir_path.deinit()
+            strs.add(&mut dir_path, st.get(base))?
+            if dir_path.len() == 0 { strs.add(&mut dir_path, "/")? }
+            var names = Words.init(heap.page())
+            errdefer names.deinit()
+            var raw = List(u8).init(heap.page())
+            errdefer raw.deinit()
+            var failed = false
+            match fs.Dir.open(env.fs(), dir_path.as_slice()) {
+                Ok(d) => {
+                    var dd = d
+                    loop {
+                        match dd.next() {
+                            Ok(Some(e)) => {
+                                let nm = e.name()
+                                if mem.eql(u8, nm, ".") or mem.eql(u8, nm, "..") { continue }
+                                if mem.starts_with(u8, nm, ".") and
+                                    not mem.starts_with(u8, part, ".") {
+                                    continue
+                                }
+                                if wild_match(part, nm) {
+                                    if raw.extend_from_slice(nm).is_err() or raw.push(0).is_err() {
+                                        failed = true
+                                    }
+                                }
+                            },
+                            Ok(None) => break,
+                            Err(_) => break,
+                        }
+                    }
+                    _ = dd.close()
+                },
+                Err(_) => {},
+            }
+            if failed { return Err(Abort.Internal) }
+            let rs = raw.as_slice()
+            var a: usize = 0
+            while a < rs.len {
+                let e = match mem.index_of(u8, rs.slice(a, rs.len) ?? "", 0) {
+                    Some(k) => a +% k,
+                    None => rs.len,
+                }
+                names.push(st.add(rs.slice(a, e) ?? "")?)?
+                a = e +% 1
+            }
+            raw.deinit()
+            var j: usize = 0
+            while j < names.len() {
+                let nm = names.at(j)
+                j = j +% 1
+                let m = st.mark()
+                st.push_s(base)?
+                st.push("/")?
+                st.push_s(nm)?
+                let p = st.since(m)
+                if not last and not driver.is_dir(env, st.get(p)) { continue }
+                next.push(p)?
+            }
+            names.deinit()
+            dir_path.deinit()
+        }
+        // swap
+        cur.items.clear()
+        for p in next.items.iter() { strs.oom(cur.items.push(*p))? }
+        if last { break }
+        rest = rest.slice(match slash { Some(k) => k +% 1, None => rest.len }, rest.len) ?? ""
+    }
+    for p in cur.items.iter() { out.push(*p)? }
+    cur.deinit()
+    next.deinit()
+    Ok({})
+}
+
+// port: bindgen.clang_env.system_candidates
+/// Step 4: the LLVM directories and the multiarch library directories (on
+/// macOS the `libclang.dylib` of Homebrew LLVM, the command-line tools and
+/// Xcode), newest first within a pattern; `libclang-cpp` is the C++
+/// library, not the C API.
+pub fn system_candidates(env: &Env, st: &mut Strs, macos: bool, found: &mut Words) Abort!void {
+    let pats: [][]u8 = if macos { &MACOS_PATTERNS } else { &LINUX_PATTERNS }
+    for pattern in pats {
+        var names = Words.init(heap.page())
+        errdefer names.deinit()
+        var all = Words.init(heap.page())
+        errdefer all.deinit()
+        glob(env, st, pattern, &mut all)?
+        for p in all.items.iter() {
+            let base = path_basename(st.get(*p))
+            if strs.contains(base, "libclang-cpp") { continue }
+            names.push(*p)?
+        }
+        var keys = List(u64).init(heap.page())
+        errdefer keys.deinit()
+        var ends = List(u32).init(heap.page())
+        errdefer ends.deinit()
+        var order = List(u32).init(heap.page())
+        errdefer order.deinit()
+        var k: usize = 0
+        while k < names.len() {
+            version_key(st.get(names.at(k)), &mut keys)?
+            strs.oom(ends.push(u32.try_from(keys.len()) ?? 0))?
+            strs.oom(order.push(u32.try_from(k) ?? 0))?
+            k = k +% 1
+        }
+        let ctx = KeyCtx { keys: keys.as_slice(), ends: ends.as_slice() }
+        strs.oom(sort.sort_ctx(u32, KeyCtx, &mut order, &ctx, newer_first))?
+        for ix in order.iter() {
+            let p = names.at(*ix as usize)
+            if not found.has(st, st.get(p)) { found.push(p)? }
+        }
+        order.deinit()
+        ends.deinit()
+        keys.deinit()
+        all.deinit()
+        names.deinit()
+    }
+    Ok({})
+}
+
+fn path_basename(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        if p[i -% 1] == 47 { break }
+        i -= 1
+    }
+    p.slice(i, p.len) ?? p
+}
+
+fn path_dirname(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        if p[i -% 1] == 47 { break }
+        i -= 1
+    }
+    if i == 0 { return "" }
+    var j = i -% 1
+    while j > 0 and p[j -% 1] == 47 { j -= 1 }
+    if j == 0 { return "/" }
+    p.slice(0, j) ?? p
+}
+
+// port: bindgen.clang_env.usable
+/// `path` loads and exports libclang's C API: its handle.
+pub fn usable(env: &Env, path: []u8) ?*mut u8 {
+    if not driver.is_file(env, path) { return None }
+    let h = clang.open_library(path) ?? return None
+    if clang.symbol(h, "clang_createIndex\0").is_none() { return None }
+    Some(h)
+}
+
+// port: bindgen.clang_env.bundled_library
+// Step 2 (D-1430): the wheel's library under `start` or one of its parents.
+fn wheel_under(env: &Env, st: &mut Strs, start: []u8, macos: bool) Abort!?S {
+    let lib: []u8 = if macos { "libclang.dylib" } else { "libclang.so" }
+    var dir = List(u8).init(heap.page())
+    errdefer dir.deinit()
+    strs.add(&mut dir, start)?
+    var steps: u32 = 0
+    while steps < 64 {
+        steps = steps +% 1
+        var pat = List(u8).init(heap.page())
+        errdefer pat.deinit()
+        strs.add(&mut pat, dir.as_slice())?
+        if not mem.ends_with(u8, pat.as_slice(), "/") { strs.add(&mut pat, "/")? }
+        strs.add(&mut pat, ".venv/lib/python3*/site-packages/clang/native/")?
+        strs.add(&mut pat, lib)?
+        var hits = Words.init(heap.page())
+        errdefer hits.deinit()
+        glob(env, st, pat.as_slice(), &mut hits)?
+        pat.deinit()
+        if hits.len() > 0 {
+            let first = hits.at(0)
+            hits.deinit()
+            dir.deinit()
+            return Ok(Some(first))
+        }
+        hits.deinit()
+        let up_len = path_dirname(dir.as_slice()).len
+        if up_len == 0 or up_len >= dir.len() { break }
+        dir.truncate(up_len)
+    }
+    dir.deinit()
+    Ok(None)
+}
+
+// The wheel's library (D-1430): under the working directory, else under
+// the charmc executable's directory.
+fn wheel_library(env: &Env, st: &mut Strs, macos: bool) Abort!?S {
+    var cwd = List(u8).init(heap.page())
+    errdefer cwd.deinit()
+    if sys.cwd_into(&mut cwd) {
+        match wheel_under(env, st, cwd.as_slice(), macos)? {
+            Some(p) => {
+                cwd.deinit()
+                return Ok(Some(p))
+            },
+            None => {},
+        }
+    }
+    cwd.deinit()
+    var exe = List(u8).init(heap.page())
+    errdefer exe.deinit()
+    if sys.readlink_into("/proc/self/exe", &mut exe) {
+        let d = path_dirname(exe.as_slice())
+        if d.len > 0 {
+            var dd = List(u8).init(heap.page())
+            errdefer dd.deinit()
+            strs.add(&mut dd, d)?
+            let r = wheel_under(env, st, dd.as_slice(), macos)?
+            dd.deinit()
+            exe.deinit()
+            return Ok(r)
+        }
+    }
+    exe.deinit()
+    Ok(None)
+}
+
+// Step 3: ctypes.util.find_library("clang") on Linux: the first
+// `libclang.*` soname of `ldconfig -p` for this machine, made a path when
+// it is in one of the usual directories.
+// port-partial: bindgen.clang_env.load (find_library: ldconfig only, not gcc / ld)
+fn find_library(env: &Env, st: &mut Strs) Abort!?S {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    let argv: [2][]u8 = ["/sbin/ldconfig", "-p"]
+    if not run_quiet(env, &argv, &mut out, false) {
+        out.deinit()
+        return Ok(None)
+    }
+    let abi: []u8 = if target.is_aarch64() { "libc6,AArch64" } else { "libc6,x86-64" }
+    var found: ?S = None
+    for line in strs.split(out.as_slice(), 10) {
+        // "\tlibclang.so.1 (libc6,x86-64) => /path"
+        var i: usize = 0
+        while i < line.len and (line[i] == 32 or line[i] == 9) { i += 1 }
+        if i == 0 { continue }
+        let rest = line.slice(i, line.len) ?? ""
+        if not mem.starts_with(u8, rest, "libclang.") { continue }
+        var e: usize = 0
+        while e < rest.len and rest[e] != 32 and rest[e] != 9 { e += 1 }
+        if e <= 9 { continue }
+        let soname = rest.slice(0, e) ?? ""
+        let after = rest.slice(e, rest.len) ?? ""
+        var j: usize = 0
+        while j < after.len and (after[j] == 32 or after[j] == 9) { j += 1 }
+        let tail = after.slice(j, after.len) ?? ""
+        if not mem.starts_with(u8, tail, "(") { continue }
+        let t2 = tail.slice(1, tail.len) ?? ""
+        if not mem.starts_with(u8, t2, abi) { continue }
+        found = Some(st.add(soname)?)
+        break
+    }
+    out.deinit()
+    let so = found ?? return Ok(None)
+    let dirs: [4][]u8 = [
+        "/usr/lib",
+        "/usr/local/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ]
+    for d in &dirs {
+        let m = st.mark()
+        st.push(d)?
+        st.push("/")?
+        st.push_s(so)?
+        let p = st.since(m)
+        if driver.is_file(env, st.get(p)) { return Ok(Some(p)) }
+    }
+    Ok(Some(so))
+}
+
+// port: bindgen.clang_env.load
+/// The library from the discovery order (`LoadResult.Err`: D006, with the
+/// paths tried as strings `tried[tried_from..tried_to]`).
+pub fn load(env: &Env, st: &mut Strs, tried: &mut Words) Abort!LoadResult {
+    let macos = target.is_macos()
+    let from = u32.try_from(tried.len()) ?? 0
+    var steps = Words.init(heap.page())
+    errdefer steps.deinit()
+    var sources = List([]u8).init(heap.page())
+    errdefer sources.deinit()
+    let envv = env.vars().get(ENV_VAR) ?? ""
+    if envv.len > 0 {
+        steps.push(st.add(envv)?)?
+        strs.oom(sources.push(ENV_VAR))?
+    }
+    match wheel_library(env, st, macos)? {
+        Some(p) => {
+            steps.push(p)?
+            strs.oom(sources.push("wheel"))?
+        },
+        None => {},
+    }
+    match find_library(env, st)? {
+        Some(p) => {
+            steps.push(p)?
+            strs.oom(sources.push("find_library"))?
+        },
+        None => {},
+    }
+    var sys_found = Words.init(heap.page())
+    errdefer sys_found.deinit()
+    system_candidates(env, st, macos, &mut sys_found)?
+    for p in sys_found.items.iter() {
+        steps.push(*p)?
+        strs.oom(sources.push("system"))?
+    }
+    sys_found.deinit()
+    var k: usize = 0
+    while k < steps.len() {
+        let path = steps.at(k)
+        let source: []u8 = match sources.get(k) { Some(s) => *s, None => "system" }
+        k = k +% 1
+        tried.push(path)?
+        let to = u32.try_from(tried.len()) ?? 0
+        let h = usable(env, st.get(path))
+        if mem.eql(u8, source, ENV_VAR) and h.is_none() {
+            let m = st.mark()
+            st.push(ENV_VAR)?
+            st.push("=")?
+            st.push_s(path)?
+            st.push(" is not a loadable libclang")?
+            let msg = st.since(m)
+            steps.deinit()
+            sources.deinit()
+            return Ok(LoadResult.Err(EnvError { message: msg, tried_from: from, tried_to: to }))
+        }
+        match h {
+            Some(handle) => {
+                match clang.bind(handle) {
+                    Some(lib) => {
+                        steps.deinit()
+                        sources.deinit()
+                        return Ok(LoadResult.Ok(Loaded { lib: lib, path: path, source: source }))
+                    },
+                    None => {},
+                }
+            },
+            None => {},
+        }
+    }
+    steps.deinit()
+    sources.deinit()
+    let msg = st.add("no loadable libclang was found")?
+    Ok(LoadResult.Err(EnvError {
+        message: msg,
+        tried_from: from,
+        tried_to: u32.try_from(tried.len()) ?? 0
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Include paths
+
+// port: bindgen.clang_env.run_quiet
+/// Runs `argv` with stdin from /dev/null; its stdout (then its stderr when
+/// `merge`: charmi0 merged them into one pipe) into `out`; true on exit 0.
+pub fn run_quiet(env: &Env, argv: [][]u8, out: &mut List(u8), merge: bool) bool {
+    var cmd = process.Command.new(argv)
+    cmd.stdout = process.Stdio.Pipe
+    cmd.stderr = if merge { process.Stdio.Pipe } else { process.Stdio.Null }
+    cmd.stdin = process.Stdio.Null
+    var child = match env.spawner().spawn(heap.page(), &cmd) {
+        Ok(c) => c,
+        Err(_) => return false,
+    }
+    match child.take_stdout() {
+        Some(o) => {
+            var so = o
+            var buf: [4096]u8 = [0u8] ** 4096
+            loop {
+                match so.read(&mut buf) {
+                    Ok(n) => {
+                        if n == 0 { break }
+                        let all: []u8 = &buf
+                        _ = out.extend_from_slice(all.slice(0, n) ?? "")
+                    },
+                    Err(_) => break,
+                }
+            }
+            _ = so.close()
+        },
+        None => {},
+    }
+    match child.take_stderr() {
+        Some(e) => {
+            var se = e
+            var buf: [4096]u8 = [0u8] ** 4096
+            loop {
+                match se.read(&mut buf) {
+                    Ok(n) => {
+                        if n == 0 { break }
+                        let all: []u8 = &buf
+                        _ = out.extend_from_slice(all.slice(0, n) ?? "")
+                    },
+                    Err(_) => break,
+                }
+            }
+            _ = se.close()
+        },
+        None => {},
+    }
+    match child.wait() {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+}
+
+fn strip(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and
+        (s[lo] == 32 or s[lo] == 9 or s[lo] == 10 or s[lo] == 13 or s[lo] == 11 or s[lo] == 12) {
+        lo = lo +% 1
+    }
+    while hi > lo and
+        (s[hi -% 1] == 32 or
+            s[hi -% 1] == 9 or
+            s[hi -% 1] == 10 or
+            s[hi -% 1] == 13 or
+            s[hi -% 1] == 11 or
+            s[hi -% 1] == 12) {
+        hi -= 1
+    }
+    s.slice(lo, hi) ?? ""
+}
+
+// port: bindgen.clang_env.cc_search_dirs
+/// The `#include <...>` search list `cc -E -v` prints, appended to `out`.
+pub fn cc_search_dirs(env: &Env, st: &mut Strs, out: &mut Words) Abort!void {
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    let argv: [8][]u8 = ["cc", "-E", "-v", "-x", "c", "/dev/null", "-o", "/dev/null"]
+    if not run_quiet(env, &argv, &mut text, true) { text.clear() }
+    var inside = false
+    for line in strs.split(text.as_slice(), 10) {
+        if mem.starts_with(u8, line, "#include <...> search starts here") {
+            inside = true
+            continue
+        }
+        if mem.starts_with(u8, line, "End of search list") { break }
+        if inside {
+            let d = strip(line)
+            if mem.ends_with(u8, d, "(framework directory)") { continue }
+            if d.len > 0 { out.push(st.add(d)?)? }
+        }
+    }
+    text.deinit()
+    Ok({})
+}
+
+fn has_stddef(env: &Env, st: &mut Strs, dir: []u8, sub: []u8) Abort!bool {
+    let m = st.mark()
+    st.push(dir)?
+    st.push(sub)?
+    let p = st.since(m)
+    Ok(driver.is_file(env, st.get(p)))
+}
+
+// port: bindgen.clang_env.resource_dir
+/// The C compiler's resource directory (its `include/` holds `stddef.h`),
+/// or "" when there is none.  `cc_dirs`: `cc_search_dirs`' list.
+pub fn resource_dir(env: &Env, st: &mut Strs, cc_dirs: &Words) Abort!S {
+    let ccs: [2][]u8 = ["clang", "cc"]
+    for cc in &ccs {
+        var out = List(u8).init(heap.page())
+        errdefer out.deinit()
+        let argv: [2][]u8 = [cc, "-print-resource-dir"]
+        if not run_quiet(env, &argv, &mut out, true) { out.clear() }
+        let d = strip(out.as_slice())
+        if d.len > 0 and has_stddef(env, st, d, "/include/stddef.h")? {
+            let s = st.add(d)?
+            out.deinit()
+            return Ok(s)
+        }
+        out.deinit()
+    }
+    var k: usize = 0
+    while k < cc_dirs.len() {
+        let ds = cc_dirs.at(k)
+        k = k +% 1
+        let d = st.get(ds)
+        if strs.contains(d, "/clang/") and mem.ends_with(u8, d, "/include") {
+            var whole = List(u8).init(heap.page())
+            errdefer whole.deinit()
+            strs.add(&mut whole, d)?
+            let ok = has_stddef(env, st, whole.as_slice(), "/stddef.h")?
+            whole.deinit()
+            if ok { return Ok(strs.S { at: ds.at, len: ds.len -% 8 }) }
+        }
+    }
+    Ok(strs.EMPTY)
+}
+
+// port: bindgen.clang_env.include_args
+/// clang arguments for the builtin headers and (for a host build) the
+/// host's include search list, appended to `args`.
+pub fn include_args(env: &Env, st: &mut Strs, cross: bool, args: &mut Words) Abort!void {
+    var cc = Words.init(heap.page())
+    errdefer cc.deinit()
+    cc_search_dirs(env, st, &mut cc)?
+    let res = resource_dir(env, st, &cc)?
+    if res.len > 0 {
+        args.push(st.add("-resource-dir")?)?
+        args.push(res)?
+    }
+    if not cross {
+        var k: usize = 0
+        while k < cc.len() {
+            let d = cc.at(k)
+            k = k +% 1
+            if res.len > 0 and mem.starts_with(u8, st.get(d), st.get(res)) { continue }
+            args.push(st.add("-isystem")?)?
+            args.push(d)?
+        }
+    }
+    cc.deinit()
+    Ok({})
+}
+
+test "version_key orders newest first (charmi0's test_discovery_order)" {
+    var a = List(u64).init(heap.page())
+    var b = List(u64).init(heap.page())
+    let ok1 = version_key("/usr/lib/llvm-21/lib/libclang-21.so.1", &mut a).is_ok() and
+        version_key("/usr/lib/llvm-9/lib/libclang.so.1", &mut b).is_ok()
+    let ok = ok1 and
+        key_greater(a.as_slice(), b.as_slice()) and
+        not key_greater(b.as_slice(), a.as_slice())
+    a.deinit()
+    b.deinit()
+    testing.expect(ok)?
+    testing.expect(wild_match("libclang*.so*", "libclang-21.so.1"))?
+    testing.expect(not wild_match("libclang-*.so.*", "libclang.so"))?
+    testing.expect(wild_match("llvm-*", "llvm-21"))?
+}

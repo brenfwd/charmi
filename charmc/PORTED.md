@@ -29,3 +29,8 @@ slice ports: tests/charmc/port_map.txt.
 | fmt/printer | tool | b0eda17 | fd7225b5ae0718f9927ddd40f807908df49582ff | charmc/src/fmt/printer.charmi |
 | fmt/equiv | tool | b0eda17 | 5fd9f0fab2c7ebc9a7138cb3246ec4d9f1c96fbc | charmc/src/fmt/equiv.charmi |
 | fmt/cli | tool | b0eda17 | d9f435ea7d9f68277ec236fdddfefed283ab94f4 | charmc/src/fmt/cli.charmi, charmc/src/fmt/diff.charmi |
+| bindgen/__init__ | tool | b0eda17 | a17c6dab872e946d4ec80252b099bcbe47b9729b | charmc/src/bindgen.charmi |
+| bindgen/clang_env | tool | b0eda17 | f57f47ce97c4169467e5debd152515a4cf4f476d | charmc/src/bindgen/clang_env.charmi, charmc/src/bindgen/clang.charmi |
+| bindgen/emit | tool | b0eda17 | 974b69861bb82060482e8b10870eecf78f2dc352 | charmc/src/bindgen/emit.charmi |
+| bindgen/types | tool | b0eda17 | 1b1d037228ef7eb512cd7c0ab610974b0ceda11f | charmc/src/bindgen/walk.charmi |
+| bindgen/walk | tool | b0eda17 | 162ecf3586cb2f85c6c57b133d5741baafad50ee | charmc/src/bindgen/walk.charmi, charmc/src/bindgen/strs.charmi, charmc/src/bindgen/regex.charmi |

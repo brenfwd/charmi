@@ -61,7 +61,7 @@ DEFAULTS = {
     "fmt.cli": "tool",
 }
 # Tool packages of charmi0 ported by the tooling lane: their modules are `PKG.MOD` (`__init__` is `PKG`).
-TOOL_DIRS = ("fmt",)
+TOOL_DIRS = ("fmt", "bindgen")
 # The modules assigned by hand (seeded from the checklists).
 BY_HAND = ("sema", "comptime", "codegen", "lower", "linearity")
 # The command line 8b ports (charmc/src/cli.charmi; the rest of __main__ is 8x's).

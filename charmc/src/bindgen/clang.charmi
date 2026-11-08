@@ -1,0 +1,841 @@
+// bindgen.clang: libclang's C API for `charmc bindgen` (charmi0/bindgen
+// used the `clang.cindex` Python bindings over ctypes; decisions D-1430).
+//
+// No clang-c headers are installed, so the handful of clang-c/Index.h
+// types and functions bindgen calls are declared here by hand.  The
+// library is not linked: `load` opens it at run time with `dlopen` and
+// fills `Lib`, one `extern "c" fn` pointer per function, with `dlsym`
+// (charmc builds and bootstraps without libclang; bindgen alone needs it,
+// and it is chosen in charmi0's order, bindgen.clang_env).
+//
+// The wrappers mirror the parts of `clang.cindex` that bindgen used,
+// including its quirks: a cursor or type kind the libclang 18 bindings do
+// not know (`known_type_kind`, `known_cursor_kind`) is an error there, and
+// `get_definition` / `get_declaration` compare with the null cursor.
+
+import std.collections.List
+import std.mem
+
+// ---------------------------------------------------------------------------
+// clang-c/Index.h types (x86-64 and AArch64 layouts)
+
+// Pointer fields are `usize` (the same size and argument class): a raw
+// pointer would make every struct holding one a view (borrow ties).
+
+/// `CXString`.
+pub const CXString = @repr(c) struct {
+    pub data: usize,
+    pub flags: u32,
+}
+
+/// `CXCursor`: the kind, an extra int and three opaque pointers.
+pub const CXCursor = @repr(c) struct {
+    pub kind: i32,
+    pub xdata: i32,
+    pub d0: usize,
+    pub d1: usize,
+    pub d2: usize,
+}
+
+// port: bindgen.clang_env.Extra.kind_id
+/// `CXType`: the kind and two opaque pointers (`kind` is charmi0's
+/// `Extra.kind_id`).
+pub const CXType = @repr(c) struct {
+    pub kind: i32,
+    pub d0: usize,
+    pub d1: usize,
+}
+
+/// `CXSourceLocation`.
+pub const CXSourceLocation = @repr(c) struct {
+    pub p0: usize,
+    pub p1: usize,
+    pub i: u32,
+}
+
+/// `CXSourceRange`.
+pub const CXSourceRange = @repr(c) struct {
+    pub p0: usize,
+    pub p1: usize,
+    pub b: u32,
+    pub e: u32,
+}
+
+/// `CXToken`.
+pub const CXToken = @repr(c) struct {
+    pub i0: u32,
+    pub i1: u32,
+    pub i2: u32,
+    pub i3: u32,
+    pub p: usize,
+}
+
+/// `struct CXUnsavedFile`.
+pub const CXUnsavedFile = @repr(c) struct {
+    pub name: usize,
+    pub contents: usize,
+    pub length: u64,
+}
+
+pub const CursorVisitor = extern "c" fn(CXCursor, CXCursor, ?*mut u8) i32
+pub const FieldVisitor = extern "c" fn(CXCursor, ?*mut u8) i32
+
+// CXCursorKind numbers bindgen uses.
+pub const CK_STRUCT_DECL: i32 = 2
+pub const CK_UNION_DECL: i32 = 3
+pub const CK_ENUM_DECL: i32 = 5
+pub const CK_ENUM_CONSTANT_DECL: i32 = 7
+pub const CK_FUNCTION_DECL: i32 = 8
+pub const CK_VAR_DECL: i32 = 9
+pub const CK_TYPEDEF_DECL: i32 = 20
+pub const CK_ASM_LABEL_ATTR: i32 = 407
+pub const CK_PACKED_ATTR: i32 = 408
+pub const CK_MACRO_DEFINITION: i32 = 501
+
+// CXTypeKind numbers bindgen uses.
+pub const TK_VOID: i32 = 2
+pub const TK_BOOL: i32 = 3
+pub const TK_CHAR_U: i32 = 4
+pub const TK_UCHAR: i32 = 5
+pub const TK_CHAR16: i32 = 6
+pub const TK_CHAR32: i32 = 7
+pub const TK_USHORT: i32 = 8
+pub const TK_UINT: i32 = 9
+pub const TK_ULONG: i32 = 10
+pub const TK_ULONGLONG: i32 = 11
+pub const TK_UINT128: i32 = 12
+pub const TK_CHAR_S: i32 = 13
+pub const TK_SCHAR: i32 = 14
+pub const TK_WCHAR: i32 = 15
+pub const TK_SHORT: i32 = 16
+pub const TK_INT: i32 = 17
+pub const TK_LONG: i32 = 18
+pub const TK_LONGLONG: i32 = 19
+pub const TK_INT128: i32 = 20
+pub const TK_FLOAT: i32 = 21
+pub const TK_DOUBLE: i32 = 22
+pub const TK_LONGDOUBLE: i32 = 23
+pub const TK_COMPLEX: i32 = 100
+pub const TK_POINTER: i32 = 101
+pub const TK_RECORD: i32 = 105
+pub const TK_ENUM: i32 = 106
+pub const TK_TYPEDEF: i32 = 107
+pub const TK_FUNCTIONNOPROTO: i32 = 110
+pub const TK_FUNCTIONPROTO: i32 = 111
+pub const TK_CONSTANTARRAY: i32 = 112
+pub const TK_INCOMPLETEARRAY: i32 = 114
+pub const TK_ELABORATED: i32 = 119
+
+// from: bindgen.clang_env.KIND_ATTRIBUTED
+/// libclang's CXType_Attributed, which the bindings do not know (D-340).
+pub const KIND_ATTRIBUTED: i32 = 163
+// from: bindgen.clang_env.NULLABILITY_NONNULL
+pub const NULLABILITY_NONNULL: i32 = 0
+// from: bindgen.clang_env.NULLABILITY_NULLABLE
+pub const NULLABILITY_NULLABLE: i32 = 1
+// from: bindgen.clang_env.PARSE_INCLUDE_ATTRIBUTED_TYPES
+pub const PARSE_INCLUDE_ATTRIBUTED_TYPES: u32 = 4096
+/// `TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD`.
+pub const PARSE_DETAILED_PROCESSING_RECORD: u32 = 1
+/// `TranslationUnit.PARSE_SKIP_FUNCTION_BODIES`.
+pub const PARSE_SKIP_FUNCTION_BODIES: u32 = 64
+/// `StorageClass.STATIC` (CX_SC_Static).
+pub const SC_STATIC: i32 = 3
+
+// from: bindgen.clang_env.EVAL_INT
+pub const EVAL_INT: i32 = 1
+// from: bindgen.clang_env.EVAL_FLOAT
+pub const EVAL_FLOAT: i32 = 2
+// from: bindgen.clang_env.EVAL_STR
+pub const EVAL_STR: i32 = 4
+
+// port: bindgen.clang_env.Extra.known_kind
+/// A CXTypeKind the libclang 18 Python bindings know (`TypeKind.from_id`
+/// does not raise): charmi0's goldens were made with them, so a kind they
+/// do not know is still a skipped type (decisions D-1431).
+pub fn known_type_kind(k: i32) bool {
+    (k >= 0 and k <= 31) or k == 40 or (k >= 100 and k <= 160) or k == 176 or k == 177
+}
+
+/// A CXCursorKind the libclang 18 Python bindings know.
+pub fn known_cursor_kind(k: i32) bool {
+    (k >= 1 and k <= 50) or
+        (k >= 70 and k <= 73) or
+        (k >= 100 and k <= 154) or
+        (k >= 200 and k <= 304) or
+        k == 350 or
+        (k >= 400 and k <= 419) or
+        (k >= 438 and k <= 441) or
+        (k >= 500 and k <= 503) or
+        (k >= 600 and k <= 604) or
+        k == 700
+}
+
+// ---------------------------------------------------------------------------
+// The library
+
+extern "c" {
+    @stack_hint(65536)
+    fn dlopen(path: *u8, flags: i32) ?*mut u8
+    @stack_hint(65536)
+    fn dlsym(handle: *mut u8, name: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn strlen(s: *u8) usize
+}
+
+// port: bindgen.clang_env.Extra
+/// The libclang functions bindgen calls (`dlsym`ed by `load`).
+pub const F_createIndex = extern "c" fn(i32, i32) ?*mut u8
+pub const F_disposeIndex = extern "c" fn(?*mut u8)
+pub const F_parseTranslationUnit = extern "c" fn(
+    ?*mut u8,
+    *u8,
+    ?*mut u8,
+    i32,
+    ?*mut u8,
+    u32,
+    u32,
+) ?*mut u8
+pub const F_disposeTranslationUnit = extern "c" fn(?*mut u8)
+pub const F_getNumDiagnostics = extern "c" fn(?*mut u8) u32
+pub const F_getDiagnostic = extern "c" fn(?*mut u8, u32) ?*mut u8
+pub const F_getDiagnosticSeverity = extern "c" fn(?*mut u8) i32
+pub const F_getDiagnosticLocation = extern "c" fn(?*mut u8) CXSourceLocation
+pub const F_getDiagnosticSpelling = extern "c" fn(?*mut u8) CXString
+pub const F_disposeDiagnostic = extern "c" fn(?*mut u8)
+pub const F_getInstantiationLocation = extern "c" fn(
+    CXSourceLocation,
+    *mut ?*mut u8,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+)
+pub const F_getFileName = extern "c" fn(?*mut u8) CXString
+pub const F_getCString = extern "c" fn(CXString) ?*u8
+pub const F_disposeString = extern "c" fn(CXString)
+pub const F_getTranslationUnitCursor = extern "c" fn(?*mut u8) CXCursor
+pub const F_visitChildren = extern "c" fn(CXCursor, CursorVisitor, ?*mut u8) u32
+pub const F_getCursorLocation = extern "c" fn(CXCursor) CXSourceLocation
+pub const F_getCursorSpelling = extern "c" fn(CXCursor) CXString
+pub const F_getCursorUSR = extern "c" fn(CXCursor) CXString
+pub const F_getCursorDefinition = extern "c" fn(CXCursor) CXCursor
+pub const F_getNullCursor = extern "c" fn() CXCursor
+pub const F_equalCursors = extern "c" fn(CXCursor, CXCursor) u32
+pub const F_isCursorDefinition = extern "c" fn(CXCursor) u32
+pub const F_getCursorType = extern "c" fn(CXCursor) CXType
+pub const F_typeGetSizeOf = extern "c" fn(CXType) i64
+pub const F_typeGetAlignOf = extern "c" fn(CXType) i64
+pub const F_typeVisitFields = extern "c" fn(CXType, FieldVisitor, ?*mut u8) u32
+pub const F_cursorIsBitField = extern "c" fn(CXCursor) u32
+pub const F_cursorGetOffsetOfField = extern "c" fn(CXCursor) i64
+pub const F_getEnumDeclIntegerType = extern "c" fn(CXCursor) CXType
+pub const F_getEnumConstantDeclValue = extern "c" fn(CXCursor) i64
+pub const F_getEnumConstantDeclUnsignedValue = extern "c" fn(CXCursor) u64
+pub const F_getTypedefDeclUnderlyingType = extern "c" fn(CXCursor) CXType
+pub const F_cursorGetStorageClass = extern "c" fn(CXCursor) i32
+pub const F_cursorIsFunctionInlined = extern "c" fn(CXCursor) u32
+pub const F_cursorGetNumArguments = extern "c" fn(CXCursor) i32
+pub const F_cursorGetArgument = extern "c" fn(CXCursor, u32) CXCursor
+pub const F_isConstQualifiedType = extern "c" fn(CXType) u32
+pub const F_typeGetNamedType = extern "c" fn(CXType) CXType
+pub const F_getTypedefName = extern "c" fn(CXType) CXString
+pub const F_getTypeDeclaration = extern "c" fn(CXType) CXCursor
+pub const F_getCanonicalType = extern "c" fn(CXType) CXType
+pub const F_getPointeeType = extern "c" fn(CXType) CXType
+pub const F_getArrayElementType = extern "c" fn(CXType) CXType
+pub const F_getArraySize = extern "c" fn(CXType) i64
+pub const F_getResultType = extern "c" fn(CXType) CXType
+pub const F_isFunctionTypeVariadic = extern "c" fn(CXType) u32
+pub const F_getNumArgTypes = extern "c" fn(CXType) i32
+pub const F_getArgType = extern "c" fn(CXType, u32) CXType
+pub const F_getTypeSpelling = extern "c" fn(CXType) CXString
+pub const F_typeGetNullability = extern "c" fn(CXType) i32
+pub const F_typeGetModifiedType = extern "c" fn(CXType) CXType
+pub const F_cursorEvaluate = extern "c" fn(CXCursor) ?*mut u8
+pub const F_evalGetKind = extern "c" fn(?*mut u8) i32
+pub const F_evalIsUnsignedInt = extern "c" fn(?*mut u8) u32
+pub const F_evalGetAsUnsigned = extern "c" fn(?*mut u8) u64
+pub const F_evalGetAsLongLong = extern "c" fn(?*mut u8) i64
+pub const F_evalGetAsDouble = extern "c" fn(?*mut u8) f64
+pub const F_evalGetAsStr = extern "c" fn(?*mut u8) ?*u8
+pub const F_evalDispose = extern "c" fn(?*mut u8)
+pub const F_cursorIsMacroFunctionLike = extern "c" fn(CXCursor) u32
+pub const F_getCursorExtent = extern "c" fn(CXCursor) CXSourceRange
+pub const F_tokenize = extern "c" fn(?*mut u8, CXSourceRange, *mut ?*mut u8, *mut u32)
+pub const F_getTokenSpelling = extern "c" fn(?*mut u8, CXToken) CXString
+pub const F_disposeTokens = extern "c" fn(?*mut u8, ?*mut u8, u32)
+
+/// The libclang functions bindgen calls (`dlsym`ed by `bind`).
+pub const Lib = struct {
+    pub createIndex: F_createIndex,
+    pub disposeIndex: F_disposeIndex,
+    pub parseTranslationUnit: F_parseTranslationUnit,
+    pub disposeTranslationUnit: F_disposeTranslationUnit,
+    pub getNumDiagnostics: F_getNumDiagnostics,
+    pub getDiagnostic: F_getDiagnostic,
+    pub getDiagnosticSeverity: F_getDiagnosticSeverity,
+    pub getDiagnosticLocation: F_getDiagnosticLocation,
+    pub getDiagnosticSpelling: F_getDiagnosticSpelling,
+    pub disposeDiagnostic: F_disposeDiagnostic,
+    pub getInstantiationLocation: F_getInstantiationLocation,
+    pub getFileName: F_getFileName,
+    pub getCString: F_getCString,
+    pub disposeString: F_disposeString,
+    pub getTranslationUnitCursor: F_getTranslationUnitCursor,
+    pub visitChildren: F_visitChildren,
+    pub getCursorLocation: F_getCursorLocation,
+    pub getCursorSpelling: F_getCursorSpelling,
+    pub getCursorUSR: F_getCursorUSR,
+    pub getCursorDefinition: F_getCursorDefinition,
+    pub getNullCursor: F_getNullCursor,
+    pub equalCursors: F_equalCursors,
+    pub isCursorDefinition: F_isCursorDefinition,
+    pub getCursorType: F_getCursorType,
+    pub typeGetSizeOf: F_typeGetSizeOf,
+    pub typeGetAlignOf: F_typeGetAlignOf,
+    pub typeVisitFields: F_typeVisitFields,
+    pub cursorIsBitField: F_cursorIsBitField,
+    pub cursorGetOffsetOfField: F_cursorGetOffsetOfField,
+    pub getEnumDeclIntegerType: F_getEnumDeclIntegerType,
+    pub getEnumConstantDeclValue: F_getEnumConstantDeclValue,
+    pub getEnumConstantDeclUnsignedValue: F_getEnumConstantDeclUnsignedValue,
+    pub getTypedefDeclUnderlyingType: F_getTypedefDeclUnderlyingType,
+    pub cursorGetStorageClass: F_cursorGetStorageClass,
+    pub cursorIsFunctionInlined: F_cursorIsFunctionInlined,
+    pub cursorGetNumArguments: F_cursorGetNumArguments,
+    pub cursorGetArgument: F_cursorGetArgument,
+    pub isConstQualifiedType: F_isConstQualifiedType,
+    pub typeGetNamedType: F_typeGetNamedType,
+    pub getTypedefName: F_getTypedefName,
+    pub getTypeDeclaration: F_getTypeDeclaration,
+    pub getCanonicalType: F_getCanonicalType,
+    pub getPointeeType: F_getPointeeType,
+    pub getArrayElementType: F_getArrayElementType,
+    pub getArraySize: F_getArraySize,
+    pub getResultType: F_getResultType,
+    pub isFunctionTypeVariadic: F_isFunctionTypeVariadic,
+    pub getNumArgTypes: F_getNumArgTypes,
+    pub getArgType: F_getArgType,
+    pub getTypeSpelling: F_getTypeSpelling,
+    pub typeGetNullability: F_typeGetNullability,
+    pub typeGetModifiedType: F_typeGetModifiedType,
+    pub cursorEvaluate: F_cursorEvaluate,
+    pub evalGetKind: F_evalGetKind,
+    pub evalIsUnsignedInt: F_evalIsUnsignedInt,
+    pub evalGetAsUnsigned: F_evalGetAsUnsigned,
+    pub evalGetAsLongLong: F_evalGetAsLongLong,
+    pub evalGetAsDouble: F_evalGetAsDouble,
+    pub evalGetAsStr: F_evalGetAsStr,
+    pub evalDispose: F_evalDispose,
+    pub cursorIsMacroFunctionLike: F_cursorIsMacroFunctionLike,
+    pub getCursorExtent: F_getCursorExtent,
+    pub tokenize: F_tokenize,
+    pub getTokenSpelling: F_getTokenSpelling,
+    pub disposeTokens: F_disposeTokens,
+}
+
+// `name` NUL-terminated in `buf` (false: too long or holds a NUL).
+fn c_name(name: []u8, buf: &mut [4097]u8) bool {
+    if name.len > 4096 or mem.index_of(u8, name, 0).is_some() { return false }
+    var i: usize = 0
+    while i < name.len and i < 4096 {
+        buf[i] = name[i]
+        i = i +% 1
+    }
+    if i < 4097 { buf[i] = 0 }
+    true
+}
+
+/// `dlopen(path)`, or None when it does not load.
+pub fn open_library(path: []u8) ?*mut u8 {
+    var buf: [4097]u8 = [0u8] ** 4097
+    if not c_name(path, &mut buf) { return None }
+    let view: []u8 = &buf
+    // SAFETY: `buf` is NUL-terminated; RTLD_NOW (ctypes' CDLL mode).
+    unsafe { dlopen(view.ptr, 2) }
+}
+
+/// `dlsym(h, name)` for a NUL-terminated `name` literal.
+pub fn symbol(h: *mut u8, name: []u8) ?*mut u8 {
+    // SAFETY: `name` is a string literal, so NUL-terminated.
+    unsafe { dlsym(h, name.ptr) }
+}
+
+// port: bindgen.clang_env.Extra.__init__
+/// Every function of `Lib` from the library `h`; None when one is missing.
+pub fn bind(h: *mut u8) ?Lib {
+    let createIndex = sym(F_createIndex, h, "clang_createIndex\0")?
+    let disposeIndex = sym(F_disposeIndex, h, "clang_disposeIndex\0")?
+    let parseTranslationUnit = sym(F_parseTranslationUnit, h, "clang_parseTranslationUnit\0")?
+    let disposeTranslationUnit = sym(F_disposeTranslationUnit, h, "clang_disposeTranslationUnit\0")?
+    let getNumDiagnostics = sym(F_getNumDiagnostics, h, "clang_getNumDiagnostics\0")?
+    let getDiagnostic = sym(F_getDiagnostic, h, "clang_getDiagnostic\0")?
+    let getDiagnosticSeverity = sym(F_getDiagnosticSeverity, h, "clang_getDiagnosticSeverity\0")?
+    let getDiagnosticLocation = sym(F_getDiagnosticLocation, h, "clang_getDiagnosticLocation\0")?
+    let getDiagnosticSpelling = sym(F_getDiagnosticSpelling, h, "clang_getDiagnosticSpelling\0")?
+    let disposeDiagnostic = sym(F_disposeDiagnostic, h, "clang_disposeDiagnostic\0")?
+    let getInstantiationLocation = sym(
+        F_getInstantiationLocation,
+        h,
+        "clang_getInstantiationLocation\0",
+    )?
+    let getFileName = sym(F_getFileName, h, "clang_getFileName\0")?
+    let getCString = sym(F_getCString, h, "clang_getCString\0")?
+    let disposeString = sym(F_disposeString, h, "clang_disposeString\0")?
+    let getTranslationUnitCursor = sym(
+        F_getTranslationUnitCursor,
+        h,
+        "clang_getTranslationUnitCursor\0",
+    )?
+    let visitChildren = sym(F_visitChildren, h, "clang_visitChildren\0")?
+    let getCursorLocation = sym(F_getCursorLocation, h, "clang_getCursorLocation\0")?
+    let getCursorSpelling = sym(F_getCursorSpelling, h, "clang_getCursorSpelling\0")?
+    let getCursorUSR = sym(F_getCursorUSR, h, "clang_getCursorUSR\0")?
+    let getCursorDefinition = sym(F_getCursorDefinition, h, "clang_getCursorDefinition\0")?
+    let getNullCursor = sym(F_getNullCursor, h, "clang_getNullCursor\0")?
+    let equalCursors = sym(F_equalCursors, h, "clang_equalCursors\0")?
+    let isCursorDefinition = sym(F_isCursorDefinition, h, "clang_isCursorDefinition\0")?
+    let getCursorType = sym(F_getCursorType, h, "clang_getCursorType\0")?
+    let typeGetSizeOf = sym(F_typeGetSizeOf, h, "clang_Type_getSizeOf\0")?
+    let typeGetAlignOf = sym(F_typeGetAlignOf, h, "clang_Type_getAlignOf\0")?
+    let typeVisitFields = sym(F_typeVisitFields, h, "clang_Type_visitFields\0")?
+    let cursorIsBitField = sym(F_cursorIsBitField, h, "clang_Cursor_isBitField\0")?
+    let cursorGetOffsetOfField = sym(
+        F_cursorGetOffsetOfField,
+        h,
+        "clang_Cursor_getOffsetOfField\0",
+    )?
+    let getEnumDeclIntegerType = sym(F_getEnumDeclIntegerType, h, "clang_getEnumDeclIntegerType\0")?
+    let getEnumConstantDeclValue = sym(
+        F_getEnumConstantDeclValue,
+        h,
+        "clang_getEnumConstantDeclValue\0",
+    )?
+    let getEnumConstantDeclUnsignedValue = sym(
+        F_getEnumConstantDeclUnsignedValue,
+        h,
+        "clang_getEnumConstantDeclUnsignedValue\0",
+    )?
+    let getTypedefDeclUnderlyingType = sym(
+        F_getTypedefDeclUnderlyingType,
+        h,
+        "clang_getTypedefDeclUnderlyingType\0",
+    )?
+    let cursorGetStorageClass = sym(F_cursorGetStorageClass, h, "clang_Cursor_getStorageClass\0")?
+    let cursorIsFunctionInlined = sym(
+        F_cursorIsFunctionInlined,
+        h,
+        "clang_Cursor_isFunctionInlined\0",
+    )?
+    let cursorGetNumArguments = sym(F_cursorGetNumArguments, h, "clang_Cursor_getNumArguments\0")?
+    let cursorGetArgument = sym(F_cursorGetArgument, h, "clang_Cursor_getArgument\0")?
+    let isConstQualifiedType = sym(F_isConstQualifiedType, h, "clang_isConstQualifiedType\0")?
+    let typeGetNamedType = sym(F_typeGetNamedType, h, "clang_Type_getNamedType\0")?
+    let getTypedefName = sym(F_getTypedefName, h, "clang_getTypedefName\0")?
+    let getTypeDeclaration = sym(F_getTypeDeclaration, h, "clang_getTypeDeclaration\0")?
+    let getCanonicalType = sym(F_getCanonicalType, h, "clang_getCanonicalType\0")?
+    let getPointeeType = sym(F_getPointeeType, h, "clang_getPointeeType\0")?
+    let getArrayElementType = sym(F_getArrayElementType, h, "clang_getArrayElementType\0")?
+    let getArraySize = sym(F_getArraySize, h, "clang_getArraySize\0")?
+    let getResultType = sym(F_getResultType, h, "clang_getResultType\0")?
+    let isFunctionTypeVariadic = sym(F_isFunctionTypeVariadic, h, "clang_isFunctionTypeVariadic\0")?
+    let getNumArgTypes = sym(F_getNumArgTypes, h, "clang_getNumArgTypes\0")?
+    let getArgType = sym(F_getArgType, h, "clang_getArgType\0")?
+    let getTypeSpelling = sym(F_getTypeSpelling, h, "clang_getTypeSpelling\0")?
+    let typeGetNullability = sym(F_typeGetNullability, h, "clang_Type_getNullability\0")?
+    let typeGetModifiedType = sym(F_typeGetModifiedType, h, "clang_Type_getModifiedType\0")?
+    let cursorEvaluate = sym(F_cursorEvaluate, h, "clang_Cursor_Evaluate\0")?
+    let evalGetKind = sym(F_evalGetKind, h, "clang_EvalResult_getKind\0")?
+    let evalIsUnsignedInt = sym(F_evalIsUnsignedInt, h, "clang_EvalResult_isUnsignedInt\0")?
+    let evalGetAsUnsigned = sym(F_evalGetAsUnsigned, h, "clang_EvalResult_getAsUnsigned\0")?
+    let evalGetAsLongLong = sym(F_evalGetAsLongLong, h, "clang_EvalResult_getAsLongLong\0")?
+    let evalGetAsDouble = sym(F_evalGetAsDouble, h, "clang_EvalResult_getAsDouble\0")?
+    let evalGetAsStr = sym(F_evalGetAsStr, h, "clang_EvalResult_getAsStr\0")?
+    let evalDispose = sym(F_evalDispose, h, "clang_EvalResult_dispose\0")?
+    let cursorIsMacroFunctionLike = sym(
+        F_cursorIsMacroFunctionLike,
+        h,
+        "clang_Cursor_isMacroFunctionLike\0",
+    )?
+    let getCursorExtent = sym(F_getCursorExtent, h, "clang_getCursorExtent\0")?
+    let tokenize = sym(F_tokenize, h, "clang_tokenize\0")?
+    let getTokenSpelling = sym(F_getTokenSpelling, h, "clang_getTokenSpelling\0")?
+    let disposeTokens = sym(F_disposeTokens, h, "clang_disposeTokens\0")?
+    Some(Lib {
+        createIndex,
+        disposeIndex,
+        parseTranslationUnit,
+        disposeTranslationUnit,
+        getNumDiagnostics,
+        getDiagnostic,
+        getDiagnosticSeverity,
+        getDiagnosticLocation,
+        getDiagnosticSpelling,
+        disposeDiagnostic,
+        getInstantiationLocation,
+        getFileName,
+        getCString,
+        disposeString,
+        getTranslationUnitCursor,
+        visitChildren,
+        getCursorLocation,
+        getCursorSpelling,
+        getCursorUSR,
+        getCursorDefinition,
+        getNullCursor,
+        equalCursors,
+        isCursorDefinition,
+        getCursorType,
+        typeGetSizeOf,
+        typeGetAlignOf,
+        typeVisitFields,
+        cursorIsBitField,
+        cursorGetOffsetOfField,
+        getEnumDeclIntegerType,
+        getEnumConstantDeclValue,
+        getEnumConstantDeclUnsignedValue,
+        getTypedefDeclUnderlyingType,
+        cursorGetStorageClass,
+        cursorIsFunctionInlined,
+        cursorGetNumArguments,
+        cursorGetArgument,
+        isConstQualifiedType,
+        typeGetNamedType,
+        getTypedefName,
+        getTypeDeclaration,
+        getCanonicalType,
+        getPointeeType,
+        getArrayElementType,
+        getArraySize,
+        getResultType,
+        isFunctionTypeVariadic,
+        getNumArgTypes,
+        getArgType,
+        getTypeSpelling,
+        typeGetNullability,
+        typeGetModifiedType,
+        cursorEvaluate,
+        evalGetKind,
+        evalIsUnsignedInt,
+        evalGetAsUnsigned,
+        evalGetAsLongLong,
+        evalGetAsDouble,
+        evalGetAsStr,
+        evalDispose,
+        cursorIsMacroFunctionLike,
+        getCursorExtent,
+        tokenize,
+        getTokenSpelling,
+        disposeTokens,
+    })
+}
+
+// One function of the library: the `dlsym` result as fn type `F`.
+fn sym(comptime F: type, h: *mut u8, name: []u8) ?F {
+    let p = symbol(h, name) ?? return None
+    // SAFETY: `name` is the libclang function whose C signature
+    // (clang-c/Index.h) is `F`.
+    Some(unsafe { @bit_cast(F, p) })
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers
+
+/// The bytes of C string `p` (empty for null).
+pub fn c_bytes(p: ?*u8) []u8 {
+    let q = p ?? return ""
+    // SAFETY: `q` is a NUL-terminated string libclang owns, alive until
+    // its CXString / result is disposed (the caller copies it before).
+    unsafe { mem.from_raw_parts(u8, q, strlen(q)) }
+}
+
+/// Appends `s`'s text to `out` and disposes `s`; false when out of memory.
+pub fn take_string(lib: &Lib, s: CXString, out: &mut List(u8)) bool {
+    // SAFETY: `s` came from libclang and is disposed exactly once here.
+    let p = unsafe { (lib.getCString)(s) }
+    let ok = out.extend_from_slice(c_bytes(p)).is_ok()
+    unsafe { (lib.disposeString)(s) }
+    ok
+}
+
+/// A child list being collected by `visit_child` / `visit_field`.
+pub const Collect = linear struct {
+    pub out: List(CXCursor),
+    pub failed: bool,
+
+    pub fn deinit(self: Self) void {
+        let Collect { out, .. } = self
+        out.deinit()
+    }
+}
+
+/// clang_visitChildren's visitor: appends each child, CXChildVisit_Continue.
+pub extern "c" fn visit_child(c: CXCursor, parent: CXCursor, data: ?*mut u8) i32 {
+    let p = data ?? return 0
+    // SAFETY: `data` is the `Collect` `children` passed.
+    let col = unsafe { @bit_cast(*mut Collect, p) }
+    let ok = unsafe { (*col).out.push(c).is_ok() }
+    if not ok {
+        unsafe { (*col).failed = true }
+        return 0
+    }
+    1
+}
+
+/// clang_Type_visitFields' visitor: appends each field, CXVisit_Continue.
+pub extern "c" fn visit_field(c: CXCursor, data: ?*mut u8) i32 {
+    let p = data ?? return 0
+    // SAFETY: `data` is the `Collect` `fields` passed.
+    let col = unsafe { @bit_cast(*mut Collect, p) }
+    let ok = unsafe { (*col).out.push(c).is_ok() }
+    if not ok {
+        unsafe { (*col).failed = true }
+        return 0
+    }
+    1
+}
+
+/// `cursor.get_children()` appended to `out`; false when out of memory.
+pub fn children(lib: &Lib, c: CXCursor, out: &mut List(CXCursor)) bool {
+    var col = Collect { out: List(CXCursor).init(out.alloc), failed: false }
+    // SAFETY: `col` outlives the call; the visitor only appends to it.
+    let data = unsafe { @bit_cast(?*mut u8, &mut col as *mut Collect) }
+    _ = unsafe { (lib.visitChildren)(c, visit_child, data) }
+    let ok = not col.failed and out.extend_from_slice(col.out.as_slice()).is_ok()
+    col.deinit()
+    ok
+}
+
+/// `type.get_fields()` appended to `out`; false when out of memory.
+pub fn fields(lib: &Lib, t: CXType, out: &mut List(CXCursor)) bool {
+    var col = Collect { out: List(CXCursor).init(out.alloc), failed: false }
+    // SAFETY: as `children`.
+    let data = unsafe { @bit_cast(?*mut u8, &mut col as *mut Collect) }
+    _ = unsafe { (lib.typeVisitFields)(t, visit_field, data) }
+    let ok = not col.failed and out.extend_from_slice(col.out.as_slice()).is_ok()
+    col.deinit()
+    ok
+}
+
+/// A source location: the file (None outside one), line, column, offset.
+pub const Loc = struct {
+    pub file: usize,
+    pub line: u32,
+    pub col: u32,
+    pub offset: u32,
+}
+
+/// `SourceLocation._get_instantiation()`.
+pub fn location(lib: &Lib, l: CXSourceLocation) Loc {
+    var f: ?*mut u8 = None
+    var line: u32 = 0
+    var col: u32 = 0
+    var off: u32 = 0
+    // SAFETY: four out-parameters that outlive the call.
+    unsafe {
+        (lib.getInstantiationLocation)(
+            l,
+            &mut f as *mut ?*mut u8,
+            &mut line as *mut u32,
+            &mut col as *mut u32,
+            &mut off as *mut u32,
+        )
+    }
+    Loc { file: unsafe { @bit_cast(usize, f) }, line: line, col: col, offset: off }
+}
+
+/// `cursor.location`.
+pub fn cursor_loc(lib: &Lib, c: CXCursor) Loc {
+    location(lib, unsafe { (lib.getCursorLocation)(c) })
+}
+
+/// The name of `file` (`File.name`) appended to `out`.
+pub fn file_name(lib: &Lib, file: usize, out: &mut List(u8)) bool {
+    take_string(lib, unsafe { (lib.getFileName)(@bit_cast(?*mut u8, file)) }, out)
+}
+
+/// `Cursor.from_result`: None for the null cursor.
+pub fn non_null(lib: &Lib, c: CXCursor) ?CXCursor {
+    let nc = unsafe { (lib.getNullCursor)() }
+    if unsafe { (lib.equalCursors)(c, nc) } != 0 { return None }
+    Some(c)
+}
+
+pub fn spelling(lib: &Lib, c: CXCursor, out: &mut List(u8)) bool {
+    take_string(lib, unsafe { (lib.getCursorSpelling)(c) }, out)
+}
+
+pub fn usr(lib: &Lib, c: CXCursor, out: &mut List(u8)) bool {
+    take_string(lib, unsafe { (lib.getCursorUSR)(c) }, out)
+}
+
+pub fn type_spelling(lib: &Lib, t: CXType, out: &mut List(u8)) bool {
+    take_string(lib, unsafe { (lib.getTypeSpelling)(t) }, out)
+}
+
+pub fn typedef_name(lib: &Lib, t: CXType, out: &mut List(u8)) bool {
+    take_string(lib, unsafe { (lib.getTypedefName)(t) }, out)
+}
+
+pub fn definition(lib: &Lib, c: CXCursor) ?CXCursor {
+    non_null(lib, unsafe { (lib.getCursorDefinition)(c) })
+}
+
+pub fn declaration(lib: &Lib, t: CXType) ?CXCursor {
+    non_null(lib, unsafe { (lib.getTypeDeclaration)(t) })
+}
+
+// port: bindgen.clang_env.Extra.is_inlined
+pub fn is_inlined(lib: &Lib, c: CXCursor) bool { unsafe { (lib.cursorIsFunctionInlined)(c) } != 0 }
+
+// port: bindgen.clang_env.Extra.is_function_like
+pub fn is_function_like(lib: &Lib, c: CXCursor) bool {
+    unsafe { (lib.cursorIsMacroFunctionLike)(c) } != 0
+}
+
+pub fn is_definition(lib: &Lib, c: CXCursor) bool { unsafe { (lib.isCursorDefinition)(c) } != 0 }
+
+pub fn cursor_type(lib: &Lib, c: CXCursor) CXType { unsafe { (lib.getCursorType)(c) } }
+
+pub fn canonical(lib: &Lib, t: CXType) CXType { unsafe { (lib.getCanonicalType)(t) } }
+
+pub fn pointee(lib: &Lib, t: CXType) CXType { unsafe { (lib.getPointeeType)(t) } }
+
+pub fn named_type(lib: &Lib, t: CXType) CXType { unsafe { (lib.typeGetNamedType)(t) } }
+
+pub fn element_type(lib: &Lib, t: CXType) CXType { unsafe { (lib.getArrayElementType)(t) } }
+
+pub fn array_size(lib: &Lib, t: CXType) i64 { unsafe { (lib.getArraySize)(t) } }
+
+pub fn result_type(lib: &Lib, t: CXType) CXType { unsafe { (lib.getResultType)(t) } }
+
+pub fn is_variadic(lib: &Lib, t: CXType) bool { unsafe { (lib.isFunctionTypeVariadic)(t) } != 0 }
+
+pub fn is_const(lib: &Lib, t: CXType) bool { unsafe { (lib.isConstQualifiedType)(t) } != 0 }
+
+pub fn size_of(lib: &Lib, t: CXType) i64 { unsafe { (lib.typeGetSizeOf)(t) } }
+
+pub fn align_of(lib: &Lib, t: CXType) i64 { unsafe { (lib.typeGetAlignOf)(t) } }
+
+pub fn underlying(lib: &Lib, c: CXCursor) CXType {
+    unsafe { (lib.getTypedefDeclUnderlyingType)(c) }
+}
+
+pub fn enum_type(lib: &Lib, c: CXCursor) CXType { unsafe { (lib.getEnumDeclIntegerType)(c) } }
+
+// port: bindgen.clang_env.Extra.strip_attributed
+/// `Extra.strip_attributed`: `t` without attributed-type sugar, and the
+/// nullability the outermost attribute gives (-1 when none).
+pub fn strip_attributed(lib: &Lib, t0: CXType) (CXType, i32) {
+    var t = t0
+    var nullability: i32 = -1
+    var steps: u32 = 0
+    while t.kind == KIND_ATTRIBUTED and steps < 1000 {
+        steps = steps +% 1
+        let n = unsafe { (lib.typeGetNullability)(t) }
+        if nullability == -1 and (n == NULLABILITY_NONNULL or n == NULLABILITY_NULLABLE) {
+            nullability = n
+        }
+        t = unsafe { (lib.typeGetModifiedType)(t) }
+    }
+    (t, nullability)
+}
+
+// port: bindgen.clang_env.Extra.arg_types
+/// `Extra.arg_types`: the parameter types of the function type `fn`.
+pub fn arg_types(lib: &Lib, f: CXType, out: &mut List(CXType)) bool {
+    let n = unsafe { (lib.getNumArgTypes)(f) }
+    var j: u32 = 0
+    while n > 0 and (j as i64) < (n as i64) {
+        if out.push(unsafe { (lib.getArgType)(f, j) }).is_err() { return false }
+        j = j +% 1
+    }
+    true
+}
+
+/// `cursor.get_arguments()`.
+pub fn arguments(lib: &Lib, c: CXCursor, out: &mut List(CXCursor)) bool {
+    let n = unsafe { (lib.cursorGetNumArguments)(c) }
+    var j: u32 = 0
+    while n > 0 and (j as i64) < (n as i64) {
+        if out.push(unsafe { (lib.cursorGetArgument)(c, j) }).is_err() { return false }
+        j = j +% 1
+    }
+    true
+}
+
+/// A constant initializer clang evaluated (`Extra.evaluate`): `kind` 0
+/// (none), EVAL_INT (`int`, `unsigned` telling how to read `bits`),
+/// EVAL_FLOAT (`f`) or EVAL_STR (`str` set, the bytes in the caller's list).
+pub const Eval = struct {
+    pub kind: i32,
+    pub unsigned: bool,
+    pub bits: u64,
+    pub f: f64,
+    pub has_str: bool,
+}
+
+// port: bindgen.clang_env.Extra.evaluate
+/// `Extra.evaluate(cursor)`; a string result's bytes go to `str_out`.
+pub fn evaluate(lib: &Lib, c: CXCursor, str_out: &mut List(u8)) Eval {
+    var ev = Eval { kind: 0, unsigned: false, bits: 0, f: 0.0, has_str: false }
+    let r = unsafe { (lib.cursorEvaluate)(c) }
+    if r.is_none() { return ev }
+    let kind = unsafe { (lib.evalGetKind)(r) }
+    if kind == EVAL_INT {
+        ev.kind = kind
+        if unsafe { (lib.evalIsUnsignedInt)(r) } != 0 {
+            ev.unsigned = true
+            ev.bits = unsafe { (lib.evalGetAsUnsigned)(r) }
+        } else {
+            ev.bits = unsafe { (lib.evalGetAsLongLong)(r) }.bit_cast(u64)
+        }
+    } else if kind == EVAL_FLOAT {
+        ev.kind = kind
+        ev.f = unsafe { (lib.evalGetAsDouble)(r) }
+    } else if kind == EVAL_STR {
+        ev.kind = kind
+        let p = unsafe { (lib.evalGetAsStr)(r) }
+        if p.is_some() {
+            ev.has_str = str_out.extend_from_slice(c_bytes(p)).is_ok()
+        }
+    }
+    unsafe { (lib.evalDispose)(r) }
+    ev
+}
+
+/// One token's spelling: bytes `[start, start + len)` of a token list.
+pub const Tok = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// `[t.spelling for t in cursor.get_tokens()]` into `text` / `toks`; false
+/// when out of memory.
+pub fn tokens(
+    lib: &Lib,
+    tu: ?*mut u8,
+    c: CXCursor,
+    text: &mut List(u8),
+    toks: &mut List(Tok),
+) bool {
+    let ext = unsafe { (lib.getCursorExtent)(c) }
+    var p: ?*mut u8 = None
+    var n: u32 = 0
+    // SAFETY: two out-parameters that outlive the call.
+    unsafe { (lib.tokenize)(tu, ext, &mut p as *mut ?*mut u8, &mut n as *mut u32) }
+    let base = p ?? return true
+    var ok = true
+    var i: u32 = 0
+    while i < n and ok {
+        // SAFETY: `base` holds `n` CXTokens until clang_disposeTokens.
+        let tk = unsafe { *@bit_cast(*CXToken, base).add(i as usize) }
+        let start = u32.try_from(text.len()) ?? 0
+        ok = take_string(lib, unsafe { (lib.getTokenSpelling)(tu, tk) }, text)
+        let len = (u32.try_from(text.len()) ?? 0) -% start
+        if ok { ok = toks.push(Tok { start: start, len: len }).is_ok() }
+        i = i +% 1
+    }
+    unsafe { (lib.disposeTokens)(tu, p, n) }
+    ok
+}

@@ -218,7 +218,7 @@ def done_slices(path: str = PORTED_FILE) -> set[str]:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
-                if len(cells) >= 2 and re.fullmatch(r"8[a-z]+", cells[1]) is not None:
+                if len(cells) >= 2 and re.fullmatch(r"8[a-z]+|tool", cells[1]) is not None:
                     out.add(cells[1])
     except OSError:
         pass

@@ -1,15 +1,18 @@
 """charmc's tools against their goldens (phase 8, the tooling port;
 decisions D-1400..): ``charmc audit`` on tests/audit/* (the goldens
 tests/unit/test_audit.py checks charmi0 against, D-1400); ``charmc fmt``
-through tests/charmc/test_fmt_charmc.py (D-1417).  Each tool that
+through tests/charmc/test_fmt_charmc.py (D-1417); ``charmc bindgen`` on tests/bindgen/*.h and
+tests/charmc/goldens/bindgen/*.h, then tests/charmc/test_bindgen_charmc.py
+(D-1430..D-1435).  Each tool that
 is ported adds its golden suite here, so the tooling runs on charmc alone.
 
-    uv run python tests/charmc/tooling.py [--compiler charmc|CMD] [--suite audit]...
+    uv run python tests/charmc/tooling.py [--compiler charmc|CMD] [--suite audit|bindgen]...
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,7 +20,7 @@ sys.path.insert(0, HERE)
 
 import harness  # noqa: E402
 
-SUITES = ["audit", "fmt"]
+SUITES = ["audit", "fmt", "bindgen"]
 TIMEOUT = 600.0
 
 
@@ -68,6 +71,38 @@ def fmt_suite(cmd: list[str]) -> list[str]:
     return []
 
 
+def bindgen_suite(cmd: list[str]) -> list[str]:
+    """Every tests/bindgen/NAME.h binds to NAME.x86_64.charmi and
+    NAME.aarch64.charmi (charmi0's goldens), tests/charmc/goldens/bindgen
+    likewise for the targets it has goldens for; then the unit tests of
+    tests/charmc/test_bindgen_charmc.py with this compiler."""
+    fails: list[str] = []
+    dirs = [os.path.join(harness.ROOT, "tests", "bindgen"), os.path.join(HERE, "goldens", "bindgen")]
+    for d in dirs:
+        for n in sorted(os.listdir(d)):
+            if not n.endswith(".h"):
+                continue
+            name = n[:-2]
+            for arch in ("x86_64", "aarch64"):
+                golden = os.path.join(d, f"{name}.{arch}.charmi")
+                if not os.path.isfile(golden):
+                    continue
+                got = harness.run_under_test(cmd, ["bindgen", os.path.join(d, n), "--target", f"{arch}-linux-gnu"],
+                                             harness.ROOT, TIMEOUT)
+                what = f"bindgen {name} {arch}"
+                if got.status != 0:
+                    fails.append(f"{what}: exit {got.status}\n{got.stderr}")
+                elif got.stdout != read_text(golden):
+                    fails.append(f"{what}: output differs from {os.path.relpath(golden, harness.ROOT)}")
+    env = dict(os.environ)
+    env["CHARMC"] = cmd[0]
+    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_bindgen_charmc"], cwd=harness.ROOT,
+                       env=env, capture_output=True, text=True, timeout=1800)
+    if p.returncode != 0:
+        fails.append("tests/charmc/test_bindgen_charmc.py:\n" + p.stderr[-4000:])
+    return fails
+
+
 def main(argv: list[str]) -> int:
     compiler = "charmc"
     suites: list[str] = []
@@ -89,7 +124,7 @@ def main(argv: list[str]) -> int:
         return 1
     status = 0
     for s in suites or SUITES:
-        fails = {"audit": audit_suite, "fmt": fmt_suite}[s](cmd)
+        fails = {"audit": audit_suite, "fmt": fmt_suite, "bindgen": bindgen_suite}[s](cmd)
         for f in fails:
             print(f"tooling: FAIL: {f}")
         print(f"tooling: {s}: {'ok' if not fails else f'{len(fails)} failed'}")
