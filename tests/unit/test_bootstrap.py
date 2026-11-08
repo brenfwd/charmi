@@ -84,3 +84,94 @@ class BootstrapScriptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BootstrapDiffTests(unittest.TestCase):
+    """tools/bootstrap_diff.py on two hand-made stage directories."""
+
+    IR = "target triple = \"x\"\n\ndefine i32 @f() {\n  ret i32 1\n}\n\ndefine i32 @g() {\n  ret i32 %s\n}\n"
+
+    def stage(self, root: str, name: str, ret: str, exe: bytes) -> str:
+        d = os.path.join(root, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "charmc.ll"), "w") as f:
+            f.write(self.IR % ret)
+        with open(os.path.join(d, "charmc"), "wb") as f:
+            f.write(exe)
+        return d
+
+    def run_diff(self, a: str, b: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["python3", "-I", os.path.join(ROOT, "tools", "bootstrap_diff.py"), a, b],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_identical(self) -> None:
+        d = tempfile.mkdtemp()
+        p = self.run_diff(self.stage(d, "a", "2", b"xyz"), self.stage(d, "b", "2", b"xyz"))
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("identical", p.stdout)
+
+    def test_one_function_differs(self) -> None:
+        d = tempfile.mkdtemp()
+        p = self.run_diff(self.stage(d, "a", "2", b"xyz"), self.stage(d, "b", "3", b"xyw /tmp/q"))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("first difference in chunk", p.stdout)
+        self.assertIn("@g", p.stdout)
+        self.assertIn("ret i32 3", p.stdout)
+        self.assertIn("first difference at offset 2", p.stdout)
+        self.assertIn("'/tmp/'", p.stdout)
+
+
+def built_charmc() -> str | None:
+    """The newest charmc 8b's charmc-build made, if any."""
+    base = os.path.join(ROOT, "build", "charmc")
+    best: tuple[float, str] | None = None
+    if os.path.isdir(base):
+        for d in os.listdir(base):
+            p = os.path.join(base, d, "charmc")
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                t = os.path.getmtime(p)
+                if best is None or t > best[0]:
+                    best = (t, p)
+    return None if best is None else best[1]
+
+
+@unittest.skipIf(built_charmc() is None, "no charmc built (tools/ci_charmc.sh build)")
+class DebugPrefixMapTests(unittest.TestCase):
+    """charmc's `--debug-prefix-map OLD=NEW` (D-1364): DIFile directories."""
+
+    def ir(self, *flags: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        d = tempfile.mkdtemp()
+        src = os.path.join(d, "sub", "m.charmi")
+        os.makedirs(os.path.dirname(src))
+        with open(src, "w") as f:
+            f.write("pub fn main() i32 {\n    let x: i32 = 1\n    x\n}\n")
+        ll = os.path.join(d, "m.ll")
+        p = subprocess.run([built_charmc() or "", "build", src, "-g", "-o", os.path.join(d, "m"),
+                            "--emit-llvm=" + ll, *[f.replace("@D", d) for f in flags]],
+                           capture_output=True, text=True, timeout=300)
+        text = ""
+        if os.path.exists(ll):
+            with open(ll) as f:
+                text = f.read()
+        return p, text.replace(d, "@D")
+
+    def test_unmapped(self) -> None:
+        p, text = self.ir()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('DIFile(filename: "m.charmi", directory: "@D/sub")', text)
+
+    def test_mapped_longest_prefix(self) -> None:
+        p, text = self.ir("--debug-prefix-map=@D=.", "--debug-prefix-map=@D/sub=<sub>")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('DIFile(filename: "m.charmi", directory: "<sub>")', text)
+        p, text = self.ir("--debug-prefix-map=@D=.")
+        self.assertIn('DIFile(filename: "m.charmi", directory: "./sub")', text)
+
+    def test_prefix_at_a_boundary(self) -> None:
+        p, text = self.ir("--debug-prefix-map=@D/su=X")
+        self.assertIn('directory: "@D/sub"', text)
+
+    def test_usage(self) -> None:
+        p, _ = self.ir("--debug-prefix-map=nothing")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--debug-prefix-map", p.stderr + p.stdout)

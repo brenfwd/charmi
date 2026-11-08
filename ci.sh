@@ -112,6 +112,33 @@
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
 
+# `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
+# bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
+# and 3 built by charmc, which must be byte-identical), then the corpus
+# (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
+# failures must be exactly tests/charmc/bootstrap_known_failures.txt.  A tier of
+# its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
+# and has a timeout; the corpus run uses the job server like the full tier.
+if [ "${1:-}" = "--bootstrap" ]; then
+    shift
+    t0=$(date +%s)
+    sh scripts/bootstrap.sh --level O0 "$@"
+    brc=$?
+    crc=1
+    if [ "$brc" -eq 0 ]; then
+        uv run python tests/charmc/bootstrap_corpus.py build/bootstrap/stage2/charmc
+        crc=$?
+    fi
+    echo
+    cat build/bootstrap/report.txt 2>/dev/null
+    if [ "$brc" -eq 0 ] && [ "$crc" -eq 0 ]; then
+        echo "bootstrap: PASS ($(($(date +%s) - t0)) s)"
+        exit 0
+    fi
+    echo "bootstrap: FAIL (bootstrap exit $brc, stage-2 corpus exit $crc; $(($(date +%s) - t0)) s)"
+    exit 1
+fi
+
 # `--charmc-only` (Phase 8 lanes, 2026-11-07): for a change that touches only
 # charmc/, tests/charmc/, docs/ and the charmc unit tests, every charmi0 stage
 # would re-prove unchanged Python.  This tier runs the charmc stages, the

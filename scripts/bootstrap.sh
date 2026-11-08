@@ -126,6 +126,13 @@ fi
 echo "CC: $cc_path ($($cc_path --version 2>/dev/null | head -1))" >> "$report"
 case $level in O0) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-1800} ;; *) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-3600} ;; esac
 
+# -g: the checkout's path is mapped away, so that a moved checkout gives the
+# same debug info (D-1364; charmc's --debug-prefix-map, longest prefix wins).
+maps=""
+if [ -n "$debug" ]; then
+    maps="--debug-prefix-map=$ROOT/std=<std> --debug-prefix-map=$ROOT=."
+fi
+
 # stage N PREV: PREV builds charmc into OUT/stageN in a scrubbed environment.
 stage() {
     n=$1; prev=$2
@@ -134,7 +141,7 @@ stage() {
     mkdir -p "$d" || return 2
     # shellcheck disable=SC2086
     (cd "$ROOT/charmc" && run "stage$n" "$limit" env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" CC="$cc_path" LC_ALL=C TZ=UTC \
-        "$prev" build src/main.charmi "-$level" $debug --emit-llvm="$d/charmc.ll" -o "$d/charmc" $link) \
+        "$prev" build src/main.charmi "-$level" $debug $maps --emit-llvm="$d/charmc.ll" -o "$d/charmc" $link) \
         > "$d/build.log" 2>&1
     rc=$?
     cat "$d/build.log"
@@ -149,14 +156,5 @@ if cmp "$out/stage2/charmc" "$out/stage3/charmc" > "$out/cmp.txt" 2>&1; then
     exit 0
 fi
 echo "bootstrap: FAIL: stage 2 and stage 3 differ: $(cat "$out/cmp.txt")" | tee -a "$report"
-if cmp -s "$out/stage2/charmc.ll" "$out/stage3/charmc.ll"; then
-    echo "bootstrap: the IR is identical; the difference is in code generation or the link" | tee -a "$report"
-else
-    echo "bootstrap: the IR differs: $(cmp "$out/stage2/charmc.ll" "$out/stage3/charmc.ll" 2>&1)" | tee -a "$report"
-    if [ -f tools/bootstrap_diff.py ]; then
-        python3 -I tools/bootstrap_diff.py "$out/stage2" "$out/stage3" | head -60
-    else
-        diff "$out/stage2/charmc.ll" "$out/stage3/charmc.ll" | head -40
-    fi
-fi
+python3 -I tools/bootstrap_diff.py "$out/stage2" "$out/stage3" | head -80 | tee -a "$report"
 exit 1
