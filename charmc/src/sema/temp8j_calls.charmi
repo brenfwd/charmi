@@ -17,10 +17,12 @@ import resolve
 import sema.body.BodyChecker
 import sema.calls
 import sema.consts
+import sema.ct_for
 import sema.declare_fns
 import sema.expr
 import sema.core
 import sema.expr
+import sema.error_sets
 import sema.fnbody
 import sema.hir_util
 import sema.literals
@@ -29,12 +31,16 @@ import sema.pending
 import sema.reflect_body
 import sema.soft_types
 import sema.state
+import sema.static_paths
 import sema.state.Checker
 import sema.stub
 import sema.temp8i
+import sema.type_eval
+import sema.type_expr
 import sema.temp8j_coerce.ExprId
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.LocalId
+import sema.variants
 import sema.visibility
 import std.collections.List
 import std.mem
@@ -543,19 +549,154 @@ pub fn field_info(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) (
 /// a macro call spliced in run-time code, `Range` / `Vector` / `Ast`
 /// constructors, `assert_free`) and of `check_field` (`f.Error`,
 /// `static_path`, compound type reflection): Some if one applied.
+/// `check_call`'s start: a macro call in an expression position of
+/// run-time code has its code spliced here (D-182).
 pub fn call_prologue(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
     expected: ?TypeId,
-) Abort!?ExprId { Ok(None) }
+) Abort!?ExprId {
+    if expr.in_comptime(bc) { return Ok(None) }
+    let n = ast.NodeId { i: e }
+    let msym = pending.code_callee(ck, bc, n)? ?? return Ok(None)
+    match pending.expand_call(ck, bc, n, msym, "Expr")? {
+        Some(node) => Ok(Some(expr.check_expr(ck, bc, node, opt_ty(expected))?)),
+        None => {
+            let sp = ck.ast.span(n) ?? z()
+            Ok(Some(expr.err_expr(ck, sp)?))
+        },
+    }
+}
+
+fn opt_ty(t: ?TypeId) TypeId { t ?? ids.NONE }
+
+/// `check_call`'s names sema gives a meaning without a declaration (no
+/// local or symbol of the name): `Range(T, lo, hi)`, `Vector(N, T)`,
+/// `Ast(.K)` as type values, `assert_free(T)`.
 pub fn name_call_special(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
     name: Text,
-) Abort!?ExprId { Ok(None) }
-pub fn field_prologue(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId { Ok(None) }
+) Abort!?ExprId {
+    let n = ast.NodeId { i: e }
+    let sp = ck.ast.span(n) ?? z()
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let scope = temp8i.body_env(ck, bc)
+    let nm = ck.ds.get_text(name)
+    var kind: u8 = 0
+    if mem.eql(u8, nm, "Range") { kind = 1 }
+    if mem.eql(u8, nm, "Vector") { kind = 2 }
+    if mem.eql(u8, nm, "Ast") { kind = 3 }
+    if mem.eql(u8, nm, "assert_free") { kind = 4 }
+    if kind == 0 { return Ok(None) }
+    if kind == 4 { return Ok(Some(ct_for.check_assert_free(ck, bc, n)?)) }
+    let is_ctor = if kind == 1 {
+        type_eval.is_range_ctor(ck, n, owner, scope)?
+    } else if kind == 2 {
+        type_eval.is_vector_ctor(ck, n, owner, scope)?
+    } else {
+        soft_types.is_ast_ctor(ck, n, owner, scope)?
+    }
+    if not is_ctor { return Ok(None) }
+    if not expr.in_comptime(bc) { return Ok(Some(type_expr.runtime_type_expr(ck, bc, n)?)) }
+    let t = if kind == 1 {
+        type_eval.eval_range_type(ck, n, owner, scope)?
+    } else if kind == 2 {
+        type_eval.eval_vector_type(ck, n, owner, scope)?
+    } else {
+        soft_types.eval_ast_type(ck, n, owner, scope)?
+    }
+    if core.is_err(t) { return Ok(Some(expr.err_expr(ck, sp)?)) }
+    Ok(Some(ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeValue(hir.HTypeValue { value: t }))?))
+}
+/// `check_field`'s start: `f.Error`, the inferred error set of `f`, as a
+/// value: a type (D-124, D-145, D-153).
+pub fn field_prologue(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId {
+    let n = ast.NodeId { i: e }
+    let (f, sp) = match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.Field(f) => (f, x.span),
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    if not mem.eql(u8, ck.ast.name(f.name), "Error") { return Ok(None) }
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let scope = temp8i.body_env(ck, bc)
+    if error_sets.path_fn_symbol(ck, f.base, owner, scope)?.is_none() { return Ok(None) }
+    match fnbody.type_path(ck, bc, n)? {
+        Some(et) => {
+            var w = List(u8).init(ck.alloc)
+            errdefer w.deinit()
+            quoted_source(ck, sp, &mut w)?
+            let r = literals.type_value(ck, bc, et, sp, w.as_slice())
+            w.deinit()
+            Ok(Some(r?))
+        },
+        None => Ok(None),
+    }
+}
+
+/// "`" + source_text(sp) + "`".
+fn quoted_source(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!void {
+    let text = ck.ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    let r1 = out.push(96)
+    let r2 = out.extend_from_slice(src)
+    let r3 = out.push(96)
+    if r1.is_err() or r2.is_err() or r3.is_err() { return Err(Abort.Internal) }
+    Ok({})
+}
+
+/// `check_field` after `type_path(e.base)`: a compound type's reflection
+/// members (`([4]u8).size`, D-154), then a path over data known when the
+/// code is checked (`f.name` of a `comptime for` element, `T.fields.len`).
+pub fn field_static(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId {
+    let n = ast.NodeId { i: e }
+    let (f, sp) = match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.Field(f) => (f, x.span),
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let scope = temp8i.body_env(ck, bc)
+    let base_e = type_eval.unparen(&ck.ast, f.base)
+    let simple = match ck.ast.get(base_e) {
+        Some(x) => match x.kind {
+            ast.Kind.Name(_) => true,
+            ast.Kind.Field(_) => true,
+            ast.Kind.Call(_) => true,
+            _ => false,
+        },
+        None => true,
+    }
+    if not simple and type_eval.is_type_like(ck, base_e, owner, scope)? {
+        if expr.in_comptime(bc) and type_expr.names_ct_local(ck, bc, base_e)? {
+            let th = type_expr.check_type_expr(ck, bc, base_e)?
+            return Ok(Some(reflect_body.reflect_value_member(ck, bc, th, e)?))
+        }
+        let bt = fnbody.eval_type(ck, bc, base_e)?
+        if core.is_err(bt) { return Ok(Some(expr.err_expr(ck, sp)?)) }
+        return Ok(Some(variants.check_assoc_value(ck, bc, bt, e)?))
+    }
+    let pre = bc.v.precheck
+    match static_paths.static_path(ck, n, owner, scope, false, pre)? {
+        Some(sv) => {
+            if sv.failed { return Ok(Some(expr.err_expr(ck, sp)?)) }
+            var w = List(u8).init(ck.alloc)
+            errdefer w.deinit()
+            quoted_source(ck, sp, &mut w)?
+            let r = ct_for.static_hir(ck, bc, sv.value, sv.ty, sp, w.as_slice())
+            w.deinit()
+            Ok(Some(r?))
+        },
+        None => Ok(None),
+    }
+}
 
 /// TEMP(8h): `self.type_path(n)`.
 pub fn type_path(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!?TypeId {
@@ -565,7 +706,20 @@ pub fn type_path(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!?TypeI
 /// TEMP(8h): `self.c.is_type_like(cb)` for a compound callee base (not a
 /// name, field or call), and not naming a comptime local.
 pub fn compound_type_base(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!bool {
-    Ok(false)
+    let cb = type_eval.unparen(&ck.ast, ast.NodeId { i: n })
+    match ck.ast.get(cb) {
+        Some(x) => match x.kind {
+            ast.Kind.Name(_) => return Ok(false),
+            ast.Kind.Field(_) => return Ok(false),
+            ast.Kind.Call(_) => return Ok(false),
+            _ => {},
+        },
+        None => return Ok(false),
+    }
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let scope = temp8i.body_env(ck, bc)
+    if not type_eval.is_type_like(ck, cb, owner, scope)? { return Ok(false) }
+    Ok(not (expr.in_comptime(bc) and type_expr.names_ct_local(ck, bc, cb)?))
 }
 
 /// TEMP(8i): `self.eval_type(n)`.
