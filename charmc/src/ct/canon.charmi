@@ -14,6 +14,11 @@ import ct.value.Values
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import ast.Ast
+import lexer.TokenArena
+import macros
+import macros.Code
+import macros.CodeVal
 import hir.Hir
 import ids.TypeId
 import std.collections.List
@@ -89,18 +94,34 @@ pub fn elem_type(ts: &Types, ty: TypeId, i: u32) TypeId {
 }
 
 // port-partial: comptime.canonical_text (complete; slice 8q not done)
+fn code_val_of(code: &Code, v: Value) ?CodeVal {
+    let o = match v {
+        Value.Code(o) => o,
+        _ => return None,
+    }
+    if o.kind == 1 { return Some(CodeVal.Tokens(o.i)) }
+    if o.kind == 2 { return Some(CodeVal.Tok(o.i)) }
+    if o.kind == 3 { return Some(CodeVal.Group(o.i)) }
+    if o.kind == 4 { return Some(CodeVal.Ast(*(code.asts.get(o.i as usize) ?? return None))) }
+    if o.kind == 5 { return Some(CodeVal.Span(*(code.spans.get(o.i as usize) ?? return None))) }
+    None
+}
+
 pub fn canonical_text(
     vs: &mut Values,
     h: &Hir,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     ts: &mut Types,
     out: &mut List(u8),
     v: Value,
     ty: TypeId,
     tk: &mut TypeKeys,
+    tka: &TokenArena,
+    ar: &Ast,
+    code: &mut Code,
 ) Abort!void {
     var seen = List(SeenKey).init(out.alloc)
-    let r = canon_into(vs, h, ds, ts, out, v, ty, &mut seen, tk)
+    let r = canon_into(vs, h, ds, ts, out, v, ty, &mut seen, tk, tka, ar, code)
     seen.deinit()
     r
 }
@@ -177,22 +198,30 @@ fn back_ref(
     }
 }
 
-// port-partial: comptime.canon_into (meta values: TEMP(8q) until 8r's MC.canonical; extern fn values are not Values in charmc)
+// port-partial: comptime.canon_into (extern fn values are not Values in charmc)
 @recursive(max_depth = 4096)
 pub fn canon_into(
     vs: &mut Values,
     h: &Hir,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     ts: &mut Types,
     out: &mut List(u8),
     v: Value,
     ty: TypeId,
     seen: &mut List(SeenKey),
     tk: &mut TypeKeys,
+    tka: &TokenArena,
+    ar: &Ast,
+    code: &mut Code,
 ) Abort!void {
     if types.is_meta(ts, ty) {
-        // TEMP(8q): MC.canonical (8r).
-        return put(out, "meta?")
+        // all a program can observe, spans included (phase 4e, D-179)
+        let cv = match code_val_of(code, v) {
+            Some(x) => x,
+            None => return put(out, "?"),
+        }
+        var c = cv
+        return macros.canonical(ds, tka, ar, code, &mut c, out)
     }
     match ts.kind(ty) {
         Ty.TypeT => {
@@ -237,7 +266,7 @@ pub fn canon_into(
                         if i > 0 { put(out, ",")? }
                         let x = *(vs.cells.get((r.start +% i) as usize)
                             ?? return Err(Abort.Internal))
-                        canon_into(vs, h, ds, ts, out, x, vt.elem, seen, tk)?
+                        canon_into(vs, h, ds, ts, out, x, vt.elem, seen, tk, tka, ar, code)?
                         i = i +% 1
                     }
                 },
@@ -274,7 +303,7 @@ pub fn canon_into(
             }
             put(out, "&")?
             let x = peek_quiet(vs, r.obj, r.path)?
-            canon_into(vs, h, ds, ts, out, x, p.to, seen, tk)
+            canon_into(vs, h, ds, ts, out, x, p.to, seen, tk, tka, ar, code)
         },
         Ty.Slice(p) => {
             let s = match v {
@@ -313,16 +342,16 @@ pub fn canon_into(
                     Value.Agg(a) => vs.elem(a, k),
                     _ => Value.Uninit,
                 }
-                canon_into(vs, h, ds, ts, out, x, p.to, seen, tk)?
+                canon_into(vs, h, ds, ts, out, x, p.to, seen, tk, tka, ar, code)?
                 k = k +% 1
             }
             put(out, "]")
         },
-        Ty.Array(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "[", "]"),
-        Ty.Tuple(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "(", ")"),
+        Ty.Array(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, tka, ar, code, "[", "]"),
+        Ty.Tuple(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, tka, ar, code, "(", ")"),
         Ty.Struct(_) => {
             type_keys.type_key_into(out, ts, ty, tk)?
-            canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "{", "}")
+            canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, tka, ar, code, "{", "}")
         },
         Ty.Enum(_) => {
             let e = match v {
@@ -335,7 +364,7 @@ pub fn canon_into(
             match types.variant_payload(ts, ty, kk) {
                 Some(pt) => {
                     put(out, "(")?
-                    canon_into(vs, h, ds, ts, out, e.payload, pt, seen, tk)?
+                    canon_into(vs, h, ds, ts, out, e.payload, pt, seen, tk, tka, ar, code)?
                     put(out, ")")
                 },
                 None => Ok({}),
@@ -376,13 +405,16 @@ fn canon_int(vs: &mut Values, out: &mut List(u8), v: Value) Abort!void {
 fn canon_agg(
     vs: &mut Values,
     h: &Hir,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     ts: &mut Types,
     out: &mut List(u8),
     v: Value,
     ty: TypeId,
     seen: &mut List(SeenKey),
     tk: &mut TypeKeys,
+    tka: &TokenArena,
+    ar: &Ast,
+    code: &mut Code,
     open: []u8,
     close: []u8,
 ) Abort!void {
@@ -395,7 +427,7 @@ fn canon_agg(
                 if i > 0 { put(out, ",")? }
                 let x = vs.elem(a, i as i64)
                 let et = elem_type(ts, ty, i)
-                canon_into(vs, h, ds, ts, out, x, et, seen, tk)?
+                canon_into(vs, h, ds, ts, out, x, et, seen, tk, tka, ar, code)?
                 i = i +% 1
             }
         },
