@@ -42,9 +42,12 @@ class Normalize(unittest.TestCase):
         self.assertEqual(harness.normalize("see /tmp/x/charmi0-run-ab_9/main.o", t), "see <tmp>/main.o")
         self.assertEqual(harness.normalize("see /tmp/x/charmi0-k2x/main.o", t), "see <tmp>/main.o")
         self.assertEqual(harness.normalize("see /tmp/x/charmc-run-Q1/main.o", t), "see <tmp>/main.o")
-        # another directory, or another prefix, stays
+        # another prefix stays; a compiler's directory under another TMPDIR is temporary too (a
+        # cached reference from an earlier ci.sh run, D-1372)
         self.assertEqual(harness.normalize("/tmp/y/charmi0-run-a/m.o /tmp/x/other-a/m.o", t),
-                         "/tmp/y/charmi0-run-a/m.o /tmp/x/other-a/m.o")
+                         "<tmp>/m.o /tmp/x/other-a/m.o")
+        self.assertEqual(harness.normalize("see /tmp/charmi0-run-ab/main.o", t), "see <tmp>/main.o")
+        self.assertEqual(harness.normalize("tests/run/charmc-x/a.charmi", t), "tests/run/charmc-x/a.charmi")
 
     def test_usage_names_but_not_paths(self):
         from charmi0 import __main__ as cli

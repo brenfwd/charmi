@@ -223,6 +223,10 @@ def ported_stages(stages: dict[str, str], done: set[str]) -> set[str]:
     return out
 
 
+# Phase 8z/8za (D-1372): the whole pipeline is ported; see Harness.__init__.
+ALL_STAGES_PORTED = True
+
+
 def stage_ported(stage: str, ported: set[str]) -> bool:
     """A stage is ported if it, or (for a dotted sub-stage not listed
     itself) its parent, is."""
@@ -273,6 +277,9 @@ def normalize(text: str, tmpdir: str | None = None) -> str:
     if tmpdir is None:
         tmpdir = tempfile.gettempdir()
     text = re.sub(re.escape(tmpdir.rstrip("/")) + r"/charm(?:i0|c)-[A-Za-z0-9_-]+/", "<tmp>/", text)
+    # A cached charmi0 reference may come from a run under another TMPDIR (each ci.sh run makes its
+    # own), so a compiler's temporary directory under any absolute directory is one too (D-1372).
+    text = re.sub(r"(?<![\w.-])(?:/[\w.+-]+)+/charm(?:i0|c)-[A-Za-z0-9_-]+/", "<tmp>/", text)
     m = USAGE_START.search(text)
     if m is not None:
         end = text.find(USAGE_END, m.start())
@@ -771,7 +778,10 @@ class Harness:
         self.compiler = compiler
         self.stages = read_stages()
         self.done = done_slices()
-        self.ported = ported_stages(self.stages, self.done)
+        # Every stage is ported: charmc builds itself (phase 8z, D-1361) and charmi0 is frozen
+        # (8za), so eligibility is "charmc reports no I002" alone (D-1372).  PORTED.md's slice
+        # list now only drives check_port.py's bookkeeping, which 8zb item 6 retires.
+        self.ported = set(self.stages) if ALL_STAGES_PORTED else ported_stages(self.stages, self.done)
         self.ref = Reference(use_ref_cache, fork)
         self.parity = read_parity()
         self.parity_set = set(self.parity)
@@ -816,6 +826,9 @@ class Harness:
             return Verdict(mode, c.name, "INELIGIBLE", "reaches " + ", ".join(missing))
         if got is None:
             got = self.tested(c, mode)
+        if (got.failure == "memory cap" and got.status >= 0
+                and any(sig in ref.stderr for sig in MEMORY_SIGNS)):
+            got.failure = ""  # the program itself prints OutOfMemory (run/env_main), as under charmi0
         if internal_codes(got.stderr, ("I002",)):
             return Verdict(mode, c.name, "INELIGIBLE", "charmc: I002")
         diff = compare(ref, got)
