@@ -289,6 +289,8 @@ pub const Fc = linear struct {
     gk_gen: List(Range),
     gk_kill: List(Range),
     gk_pool: List(u32),
+    /// The `comptime for` errors reported already (D-161).
+    unrolled_seen: List(diagnostics.IterKey),
 
     // port-partial: borrow._FnChecker.__init__ (slice 8n in progress)
     pub fn init(alloc: Allocator, fid: u32, f: Function, memos: TypeMemos) Fc {
@@ -329,6 +331,7 @@ pub const Fc = linear struct {
             gk_gen: List(Range).init(alloc),
             gk_kill: List(Range).init(alloc),
             gk_pool: List(u32).init(alloc),
+            unrolled_seen: List(diagnostics.IterKey).init(alloc),
         }
     }
 
@@ -371,6 +374,7 @@ pub const Fc = linear struct {
             gk_gen,
             gk_kill,
             gk_pool,
+            unrolled_seen,
         } = self
         loans.deinit()
         loan_at.deinit()
@@ -401,6 +405,7 @@ pub const Fc = linear struct {
         gk_gen.deinit()
         gk_kill.deinit()
         gk_pool.deinit()
+        unrolled_seen.deinit()
         memos
     }
 }
@@ -2140,19 +2145,42 @@ fn check_packed_ref(
     Ok({})
 }
 
-// TEMP(8n): diagnostics.iteration_notes (D-161) is not ported yet: no
-// unrolled-iteration notes and no per-iteration dedup.
-fn iteration_notes(ds: &mut Diagnostics, b: &BasicBlock) Abort!bool { Ok(true) }
-
-// port-partial: borrow._FnChecker.unrolled_notes (slice 8n in progress)
-/// False for an error already reported for an earlier `comptime for`
-/// iteration (D-161; the notes themselves wait for `iteration_notes`).
-fn unrolled_notes(k: &Fc, c: &Cir, ds: &mut Diagnostics) Abort!bool {
+// port-partial: borrow._FnChecker.unrolled_notes (slice 8n open)
+/// The `comptime for` iterations of the block being checked as notes,
+/// appended to `out`; False for an error already reported for an earlier
+/// iteration (D-161).
+fn unrolled_notes(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    span: ?Span,
+    message: Text,
+    out: &mut List(Text),
+) Abort!bool {
     if k.cur_block == NONE { return Ok(true) }
-    match c.block(&k.f, k.cur_block) {
-        Some(b) => iteration_notes(ds, b),
-        None => Ok(true),
+    let b = *(c.block(&k.f, k.cur_block) ?? return Ok(true))
+    var its = List(Text).init(k.alloc)
+    errdefer its.deinit()
+    for t in c.name_list(b.iterations) {
+        let x = ds.text(c.bytes(t))?
+        oom(its.push(x))?
     }
+    var more = List(Text).init(k.alloc)
+    errdefer more.deinit()
+    let ok = diagnostics.iteration_notes(
+        ds,
+        &mut k.unrolled_seen,
+        its.as_slice(),
+        code,
+        span,
+        message,
+        &mut more,
+    )?
+    its.deinit()
+    oom(out.extend_from_slice(more.as_slice()))?
+    more.deinit()
+    Ok(ok)
 }
 
 // port-partial: borrow._FnChecker.error (slice 8n in progress)
@@ -2179,7 +2207,13 @@ fn error(
         None => {},
     }
     if not first_report(k, code, local, span)? { return Ok({}) }
-    if not unrolled_notes(k, c, ds)? { return Ok({}) }
+    var all_notes = List(Text).init(k.alloc)
+    errdefer all_notes.deinit()
+    oom(all_notes.extend_from_slice(notes))?
+    if not unrolled_notes(k, c, ds, code, span, message, &mut all_notes)? {
+        all_notes.deinit()
+        return Ok({})
+    }
     var secondary = List(Label).init(k.alloc)
     errdefer secondary.deinit()
     match l {
@@ -2189,8 +2223,17 @@ fn error(
         },
         None => {},
     }
-    let _ = ds.error_full(code, message, span, label, secondary.as_slice(), notes, help)?
+    let _ = ds.error_full(
+        code,
+        message,
+        span,
+        label,
+        secondary.as_slice(),
+        all_notes.as_slice(),
+        help,
+    )?
     secondary.deinit()
+    all_notes.deinit()
     Ok({})
 }
 
@@ -2820,7 +2863,7 @@ fn report_reborrow_again(
             )?,
         )
     }
-    if unrolled_notes(k, c, ds)? {
+    if unrolled_notes(k, c, ds, code, span, msg, &mut notes)? {
         let _ = ds.error_full(code, msg, span, label, secondary.as_slice(), notes.as_slice(), help)?
     }
     secondary.deinit()
@@ -3442,10 +3485,25 @@ fn check_fiber_result(
 }
 
 // port-partial: borrow._FnChecker.fiber_receiver (slice 8n in progress)
-// TEMP(8n): cir.Function.thread_entries is a range of HIR function ids
-// (8m TEMP); the entry kind ("fiber") is not in the CIR yet, so no
-// function is a fiber entry: NONE.
-fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 { Ok(NONE) }
+/// The hidden receiver (`&Self`) of a fiber entry's call function (phase
+/// 6i, D-394), or NONE.
+fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 {
+    let f = *(c.func(k.fid) ?? return Err(Abort.Internal))
+    var fiber = false
+    for ti in c.u32_list(f.thread_entries) {
+        match c.threads.get(ti as usize) {
+            Some(te) => if te.fiber { fiber = true },
+            None => {},
+        }
+    }
+    if not fiber or f.params.len == 0 { return Ok(NONE) }
+    let recv = *(c.u32_list(f.params).get(0) ?? return Ok(NONE))
+    let l = *(c.local(&f, recv) ?? return Ok(NONE))
+    match ts.kind(l.ty) {
+        Ty.Ref(_) => Ok(recv),
+        _ => Ok(NONE),
+    }
+}
 
 // port-partial: borrow._FnChecker.capture_storage_loan (slice 8n in progress)
 /// Loan `lid` is on the closure's own storage in a fiber entry (D-400).
@@ -4151,9 +4209,10 @@ pub fn in_std_file(ds: &Diagnostics, span: ?Span) bool {
     }
 }
 
-// TEMP(8n): a type's span is a `types.SpanId` that charmc cannot resolve
-// to a file yet (8f), so no struct counts as std's in `reference_keeper`.
-fn ty_in_std(ts: &Types, t: TypeId) bool { false }
+/// `in_std_file(ty.span)` of a struct or enum (sema records them).
+fn ty_in_std(ts: &Types, t: TypeId) bool {
+    mem.index_of(TypeId, ts.std_nominals.as_slice(), t).is_some()
+}
 
 // port-partial: borrow.reference_keeper (slice 8n in progress)
 /// The first user struct reachable from `ty` with a field holding a
@@ -4342,11 +4401,14 @@ pub fn check_cached(
     check_function(c, ts, ds, fid, memos)
 }
 
-// TEMP(8n): diagnostics.precheck_errors (D-148), note_instance_errors
-// (D-150) and the limit suspension of a pre-check are not ported yet.
-fn precheck_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+// The pre-check's linearity errors as C003 (D-148), the instance notes (D-150).
+fn precheck_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.precheck_errors_of(c, ds, first, f)
+}
 
-fn note_instance_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.note_instance_errors_of(c, ds, first, f)
+}
 
 // port-partial: borrow.check_program (slice 8n in progress)
 /// The pre-check functions first (D-148), then every function; one
@@ -4369,11 +4431,15 @@ fn check_program_in(
     while i < prog.prechecks.len {
         let fid = *(c.fn_list(prog.prechecks).get(i as usize) ?? return Err(Abort.Internal))
         let first = ds.len()
-        // TEMP(8n): `diags.limit_suspended` / `precheck_depth` around it.
+        ds.suspend_limit()
+        ds.precheck_step(true)
         let r = check_cached(c, ts, ds, fid, memos)
+        ds.precheck_step(false)
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
-        precheck_errors(ds, first, &f)?
+        precheck_errors(c, ds, first, &f)?
+        let rl = ds.resume_limit()
         r?
+        rl?
         i = i +% 1
     }
     i = 0
@@ -4383,7 +4449,7 @@ fn check_program_in(
         check_cached(c, ts, ds, fid, memos)?
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
         note_stored_reference(c, ts, ds, &f, first)?
-        if f.instance_notes.len > 0 { note_instance_errors(ds, first, &f)? }
+        if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
         i = i +% 1
     }
     Ok({})

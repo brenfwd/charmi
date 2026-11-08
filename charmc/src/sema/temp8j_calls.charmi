@@ -39,6 +39,7 @@ import sema.soft_types
 import sema.state
 import sema.static_paths
 import sema.state.Checker
+import sema.untaken
 import sema.stub
 import sema.temp8i
 import sema.type_eval
@@ -53,7 +54,7 @@ import std.mem
 import targets
 import types
 
-fn z() Span { Span { file: 0, start: 0, end: 0, expansion: 0 } }
+fn z() Span { Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE } }
 
 /// TEMP(8g): what a module-level symbol is (`R.Symbol` subclasses).
 pub const SymKind = enum { Fn, ExternFn, Const, Import, Other }
@@ -1082,8 +1083,10 @@ pub fn rest_value(
     Err(Abort.CompileError)
 }
 
-/// TEMP(8r): `last_read(a)` + M006 site of a trailing group.
-pub fn mark_last_read(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) void {}
+/// `last_read(a)`: a trailing raw group is read.
+pub fn mark_last_read(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) void {
+    macro_body.set_read(ck, ast.NodeId { i: a })
+}
 
 /// `check_intrinsic_call`'s typed / run-time intrinsics (sema.py
 /// ~14258-14261): Some for a `TYPED_INTRINSICS` / `RUNTIME_INTRINSICS`
@@ -1149,7 +1152,9 @@ pub fn runtime_type_expr(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
     stub.not_ported(ck, "temp8j_calls.runtime_type_expr")?
     Err(Abort.CompileError)
 }
-pub fn dynamic_type(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId { Ok(None) }
+pub fn dynamic_type(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId {
+    type_expr.dynamic_type(ck, bc, ast.NodeId { i: e })
+}
 
 /// TEMP(8e): `names_ct_local`'s view of a type expression: its sub-type
 /// expressions, and an array length expression if any.
@@ -1171,9 +1176,44 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
 /// `code_callee`, the macro's `rest_index`, `reported_once`, the M005
 /// warning).
 pub fn macro_brace_callee(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) Abort!bool {
-    Ok(false)
+    let c = match ck.ast.get(ast.NodeId { i: base }) {
+        Some(n) => match n.kind {
+            ast.Kind.Call(c) => c,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    var brace = untaken.has_brace_arg(ck, bc, c)
+    let msym = pending.code_callee(ck, bc, ast.NodeId { i: base })? ?? return Ok(false)
+    if calls.rest_index(ck, bc, msym).is_some() and c.args.len > 0 {
+        brace = true  // its arguments are code (`fmt("{}", 12)`, phase 5.1c, D-293)
+    }
+    Ok(brace)
 }
-pub fn report_once_m005(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!bool { Ok(false) }
+/// `key in self.c.reported_once` for M005 at `sp` (added the first time).
+pub fn report_once_m005(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!bool {
+    let key = state.OnceKey {
+        code: [77, 48, 48, 53],
+        file: sp.file,
+        start: sp.start,
+        end: sp.end,
+        prechecking: false
+    }
+    for k in ck.reported_once.as_slice() {
+        if k.code[0] == key.code[0] and
+            k.code[1] == key.code[1] and
+            k.code[2] == key.code[2] and
+            k.code[3] == key.code[3] and
+            k.file == key.file and
+            k.start == key.start and
+            k.end == key.end and
+            k.prechecking == key.prechecking {
+            return Ok(false)
+        }
+    }
+    state.oom(ck.reported_once().push(key))?
+    Ok(true)
+}
 pub fn warn(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1182,7 +1222,14 @@ pub fn warn(
     sp: Span,
     l: Text,
     help: ?Text,
-) Abort!void { Ok({}) }
+) Abort!void {
+    let id = ck.ds().warning(code, m, Some(sp), l)?
+    match help {
+        Some(h) => ck.ds().set_help(id, h),
+        None => {},
+    }
+    Ok({})
+}
 
 // port-partial: sema.BodyChecker.callee_features_ok (slice 8j open)
 /// The target-feature part of `callee_features_ok`: a callee with features
@@ -1439,10 +1486,31 @@ pub fn is_union_write_target(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) 
     bc.v.union_write_target == e
 }
 
-/// TEMP(8h): `line_start_help(e, hint)`: the help text for a `.name` that
-/// starts a line.
+/// `line_start_help(e, default)`: a `.Name` that began a line continued
+/// the expression before it (D-002, D-067).
 pub fn line_start_help(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, hint: ?Text) Abort!?Text {
-    Ok(hint)
+    let f = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Field(f) => f,
+            _ => return Ok(hint),
+        },
+        None => return Ok(hint),
+    }
+    if not f.line_start { return Ok(hint) }
+    let nm = state.sym_text(ck, f.name)?
+    let mk = ck.ds().mark()
+    ck.ds().push("`.")?
+    ck.ds().push_text(nm)?
+    ck
+        .ds()
+        .push(
+            "` at the start of a line continues the expression before it (decisions D-002); to start with an enum variant write `Type.",
+        )?
+    ck.ds().push_text(nm)?
+    ck.ds().push("` or `(.")?
+    ck.ds().push_text(nm)?
+    ck.ds().push(")` (decisions D-067)")?
+    Ok(Some(ck.ds().since(mk)))
 }
 
 /// TEMP(8g): `hir.HTypeValue(TYPE, span, t)`.

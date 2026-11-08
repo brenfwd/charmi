@@ -912,12 +912,17 @@ pub fn check_enum_pat(
             return ps.wild(ck, sp, ERR)
         },
         Some(Kind.Field(f)) => {
-            // TEMP(8k): `c.import_of(path.base)` -> `check_module_const_pat` (8g).
             if variants.is_error_name(ck, bc, f.base.i)? {
                 return check_error_name_pat(ck, bc, e, f, sp, ty, mode)
             }
             let base_span = node_span(ck, f.base)?
             let et = pd.type_path(ck, bc, f.base)?
+            if et == ids.NONE {
+                let isym = visibility.import_of(ck, bc, f.base, bc.v.scope)?
+                if isym != ids.NONE {
+                    return check_module_const_pat(ck, bc, p, e, f, path_span, isym, sp, ty)
+                }
+            }
             let et2 = if et == ids.NONE {
                 let _ = pd.eval_type(ck, bc, f.base)?  // reports N001 / N005
                 ERR
@@ -1418,6 +1423,65 @@ fn const_val_of(ck: &mut Checker, cv: state.ConstValue) Abort!ps.ConstVal {
     Ok(ps.ConstVal.Other)
 }
 
+// port-partial: sema.BodyChecker.check_module_const_pat (slice 8k open)
+/// `util.MAX` as a pattern: a constant of another module, like a bare
+/// constant name (D-040, D-068).
+fn check_module_const_pat(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: NodeId,
+    e: ast.EnumPat,
+    f: ast.Field,
+    path_span: Span,
+    isym: ids.SymId,
+    sp: Span,
+    ty: TypeId,
+) Abort!PatId {
+    var name = List(u8).init(ck.alloc)
+    errdefer name.deinit()
+    state.oom(name.extend_from_slice(ck.ast.name(f.name)))?
+    let msym = visibility.module_member(ck, isym, name.as_slice(), f.name_span)?
+    name.clear()
+    state.oom(name.extend_from_slice(source_text(&ck.ds, path_span)))?
+    if msym == ids.NONE or msym == resolve.ERROR_SYM {
+        name.deinit()
+        bind_error_names(ck, bc, p)?
+        return ps.wild(ck, sp, ERR)
+    }
+    let is_const = match ck.res.sym(msym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Const(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if not is_const or e.sub.is_some() {
+        state.say(ck, "`")?
+        state.say(ck, name.as_slice())?
+        state.say(ck, "` is not an enum variant or a constant")?
+        let m = state.take(ck)?
+        let l = ck.ds().text("not a pattern")?
+        let h = ck
+            .ds()
+            .text(
+                "write `Type.Variant(...)`, `.Variant(...)` or an integer / bool constant (decisions D-068)",
+            )?
+        name.deinit()
+        ps.error(ck, "T016", m, path_span, l, Some(h))?
+        bind_error_names(ck, bc, p)?
+        return ps.wild(ck, sp, ERR)
+    }
+    let r = match consts.eval_const(ck, msym, f.name_span) {
+        Ok(cv) => match const_val_of(ck, cv) {
+            Ok(v) => const_pattern(ck, bc, v, name.as_slice(), sp, ty),
+            Err(x) => Err(x),
+        },
+        Err(x) => Err(x),
+    }
+    name.deinit()
+    r
+}
+
 // port-partial: sema.BodyChecker.const_pattern (8k in progress; values are a TEMP `ConstVal`)
 pub fn const_pattern(
     ck: &mut Checker,
@@ -1459,66 +1523,6 @@ pub fn const_pattern(
         },
     }
     ps.wild(ck, sp, ERR)
-}
-
-// port-partial: sema.BodyChecker.check_module_const_pat (8k in progress; the member lookup is a TEMP hook)
-/// `util.MAX` as a pattern: a constant of another module (D-040, D-068).
-pub fn check_module_const_pat(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    p: NodeId,
-    sub: ?NodeId,
-    path: NodeId,
-    f: ast.Field,
-    ty: TypeId,
-) Abort!PatId {
-    let sp = node_span(ck, p)?
-    let path_span = node_span(ck, path)?
-    var text = List(u8).init(ck.alloc)
-    let r = match text.extend_from_slice(source_text(&ck.ds, path_span)) {
-        Ok(_) => module_const_in(ck, bc, p, sub, f, ty, sp, path_span, text.as_slice()),
-        Err(_) => Err(Abort.Internal),
-    }
-    text.deinit()
-    r
-}
-
-fn module_const_in(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    p: NodeId,
-    sub: ?NodeId,
-    f: ast.Field,
-    ty: TypeId,
-    sp: Span,
-    path_span: Span,
-    text: []u8,
-) Abort!PatId {
-    // TEMP(8k): `c.module_member(isym, ...)` + `c.eval_const` (8g / 8p).
-    let mem_: ?(bool, ps.ConstVal) = None
-    let (is_const, v) = match mem_ {
-        Some(x) => x,
-        None => {
-            bind_error_names(ck, bc, p)?
-            return ps.wild(ck, sp, ERR)
-        },
-    }
-    if not is_const or sub.is_some() {
-        state.say(ck, "`")?
-        state.say(ck, text)?
-        state.say(ck, "` is not an enum variant or a constant")?
-        let m = state.take(ck)?
-        let l = ck.ds().text("not a pattern")?
-        let h = ck
-            .ds()
-            .text(
-                "write `Type.Variant(...)`, `.Variant(...)` or an integer / bool constant (decisions D-068)",
-            )?
-        ps.error(ck, "T016", m, path_span, l, Some(h))?
-        bind_error_names(ck, bc, p)?
-        return ps.wild(ck, sp, ERR)
-    }
-    const_pattern(ck, bc, v, text, sp, ty)
 }
 
 // port-partial: sema.source_text (8k in progress)

@@ -892,10 +892,6 @@ fn span_eq(a: ?Span, b: ?Span) bool {
     }
 }
 
-// TEMP(8n): diagnostics.iteration_notes (D-161) is not ported yet: no
-// unrolled-iteration notes and no per-iteration dedup.
-fn iteration_notes(ds: &mut Diagnostics, b: &BasicBlock) Abort!bool { Ok(true) }
-
 // -- the checker -------------------------------------------------------------------
 
 const ReportKey = struct {
@@ -930,6 +926,8 @@ pub const Checker = linear struct {
     /// Block id -> the error exit its `errdefer` copy is lowered at.
     copy_exit: List(?Span),
     topic_spans: List(Span),
+    /// The `comptime for` errors reported already (D-161).
+    unrolled_seen: List(diagnostics.IterKey),
 
     // port-partial: linearity._FnChecker.__init__ (slice 8n in progress)
     pub fn init(alloc: Allocator, fid: u32) Checker {
@@ -948,6 +946,7 @@ pub const Checker = linear struct {
             errdefer_runs: List(ErrRun).init(alloc),
             copy_exit: List(?Span).init(alloc),
             topic_spans: List(Span).init(alloc),
+            unrolled_seen: List(diagnostics.IterKey).init(alloc),
         }
     }
 
@@ -967,6 +966,7 @@ pub const Checker = linear struct {
             errdefer_runs,
             copy_exit,
             topic_spans,
+            unrolled_seen,
         } = self
         reported.deinit()
         tracked.deinit()
@@ -977,6 +977,7 @@ pub const Checker = linear struct {
         errdefer_runs.deinit()
         copy_exit.deinit()
         topic_spans.deinit()
+        unrolled_seen.deinit()
     }
 
     // port-partial: linearity.Node.__init__ (slice 8n in progress)
@@ -1417,15 +1418,51 @@ fn error(
         }
     }
     oom(k.reported.push(key))?
+    var more = List(Text).init(k.alloc)
+    errdefer more.deinit()
     match c.block(f, k.cur_block) {
-        Some(b) => if not iteration_notes(ds, b)? { return Ok({}) },
+        Some(b) => {
+            var its = List(Text).init(k.alloc)
+            errdefer its.deinit()
+            for t in c.name_list(b.iterations) {
+                let it = ds.text(c.bytes(t))?
+                oom(its.push(it))?
+            }
+            let ok = diagnostics.iteration_notes(
+                ds,
+                &mut k.unrolled_seen,
+                its.as_slice(),
+                code,
+                span,
+                message,
+                &mut more,
+            )?
+            its.deinit()
+            if not ok {
+                more.deinit()
+                return Ok({})  // reported for an earlier `comptime for` iteration (D-161)
+            }
+        },
         None => {},
     }
     var secondary = List(Label).init(k.alloc)
     var notes = List(Text).init(k.alloc)
-    let r = error_in(k, c, ds, code, tr, span, message, x, &mut secondary, &mut notes)
+    let r = error_in(
+        k,
+        c,
+        ds,
+        code,
+        tr,
+        span,
+        message,
+        x,
+        &mut secondary,
+        &mut notes,
+        more.as_slice(),
+    )
     secondary.deinit()
     notes.deinit()
+    more.deinit()
     r
 }
 
@@ -1440,6 +1477,7 @@ fn error_in(
     x: Extra,
     secondary: &mut List(Label),
     notes: &mut List(Text),
+    more: []Text,
 ) Abort!void {
     match tr {
         Some(t) => match t.local.span {
@@ -1491,6 +1529,7 @@ fn error_in(
         },
         None => {},
     }
+    oom(notes.extend_from_slice(more))?
     let _ = ds.error_full(
         code,
         message,
@@ -3601,11 +3640,14 @@ pub fn check_cached(c: &mut Cir, ts: &mut Types, ds: &mut Diagnostics, fid: u32)
     r
 }
 
-// TEMP(8n): diagnostics.precheck_errors (D-148) and note_instance_errors
-// (D-150) are not ported yet.
-fn precheck_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+// The pre-check's linearity errors as C003 (D-148), the instance notes (D-150).
+fn precheck_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.precheck_errors_of(c, ds, first, f)
+}
 
-fn note_instance_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.note_instance_errors_of(c, ds, first, f)
+}
 
 // port-partial: linearity.check_program (slice 8n in progress)
 /// The pre-check functions first (D-148), then every function.
@@ -3624,7 +3666,7 @@ pub fn check_program(
         let r = check_cached(c, ts, ds, fid)
         ds.precheck_step(false)
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
-        precheck_errors(ds, first, &f)?
+        precheck_errors(c, ds, first, &f)?
         let rl = ds.resume_limit()
         r?
         rl?
@@ -3636,7 +3678,7 @@ pub fn check_program(
         let first = ds.len()
         check_cached(c, ts, ds, fid)?
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
-        if f.instance_notes.len > 0 { note_instance_errors(ds, first, &f)? }
+        if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
         i = i +% 1
     }
     Ok({})

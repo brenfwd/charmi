@@ -523,7 +523,7 @@ class Emitter:
             for st, sp, k in v:
                 kt = self.text(k)
                 ids.append(self.let(f"h.add_thread_entry(ThreadEntry {{ stack: {st}, call: {self.span(sp)}, "
-                                    f"kind: {kt} }})?"))
+                                    f"kind: {kt}, func: NONE }})?"))  # `func`: charmc's link to the fn, not dumped
             return self.run(ids)
         raise SystemExit(f"gen_hir: no Charmi value for a {kind}")
 
