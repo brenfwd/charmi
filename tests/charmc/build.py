@@ -1,4 +1,6 @@
-"""Builds charmc with charmi0 into ``build/charmc/<hash>/charmc`` (phase 8b,
+"""Builds HEAD's charmc through the bootstrap chain (scripts/bootstrap_chain.sh,
+D-1374) into ``build/chain/head/<hash>/charmc``, the compiler every test uses.
+With ``--charmi0``: builds charmc with charmi0 into ``build/charmc/<hash>/charmc`` (phase 8b,
 decisions D-485/D-487): the hash covers charmc/, std/ and charmi0/ (minus
 lsp/, fmt/, bindgen/), uncommitted changes included, so an unchanged tree
 reuses the binary; the three newest builds are kept.  Prints the build's
@@ -55,7 +57,7 @@ def llvm_link_words() -> list[str]:
 
 
 def build(opt: str = "-O0", force: bool = False) -> int:
-    out = harness.charmc_binary()
+    out = harness.charmi0_built_binary()
     if os.path.isfile(out) and not force:
         os.utime(os.path.dirname(out))
         print(f"charmc-build: up to date: {os.path.relpath(out, harness.ROOT)}")
@@ -91,18 +93,38 @@ def build(opt: str = "-O0", force: bool = False) -> int:
     return 0
 
 
+def build_chain() -> int:
+    """HEAD's charmc through the bootstrap chain (D-1374)."""
+    t0 = time.monotonic()
+    p = subprocess.run(["sh", os.path.join(harness.ROOT, "scripts", "bootstrap_chain.sh")], cwd=harness.ROOT,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2 * BUILD_TIMEOUT)
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    out = harness.charmc_binary()
+    if p.returncode != 0 or not os.path.isfile(out):
+        print(f"charmc-build: FAIL: the bootstrap chain exited with {p.returncode}", file=sys.stderr)
+        return 1
+    print(f"charmc-build: chain: {os.path.relpath(out, harness.ROOT)} ({time.monotonic() - t0:.1f} s)")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     opt = os.environ.get("CHARMC_OPT", "-O0")
     force = False
+    charmi0 = False
     for a in argv:
         if a in ("-O0", "-O2", "-Os"):
             opt = a
         elif a == "--force":
             force = True
+        elif a == "--charmi0":
+            charmi0 = True
         else:
-            print("usage: build.py [-O0|-O2] [--force]", file=sys.stderr)
+            print("usage: build.py [--charmi0 [-O0|-O2] [--force]]", file=sys.stderr)
             return 2
-    return build(opt, force)
+    if charmi0:
+        return build(opt, force)
+    return build_chain()
 
 
 if __name__ == "__main__":

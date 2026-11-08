@@ -139,7 +139,7 @@ python3 -I tools/check_frozen.py || exit 1
 # bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
 # and 3 built by charmc, which must be byte-identical), then the corpus
 # (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
-# failures must be exactly tests/charmc/bootstrap_known_failures.txt.  A tier of
+# failures must be exactly tests/known_failures.txt (D-1374).  A tier of
 # its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
 # and has a timeout; the corpus run uses the job server like the full tier.
 # `--bootstrap --charmc-full` (the nightly's second half, D-1365) adds the -O2
@@ -364,6 +364,21 @@ start() {
     fi
 }
 
+# charmc is the compiler (D-1374): HEAD's charmc, built through the bootstrap
+# chain (charmi0-seed-1's tree, then each recorded link; cached), before any
+# stage that compiles Charmi.  tests/run_tests.py and the std stages use it.
+if [ -z "$charmc_only" ]; then
+    t0_chain=$(date +%s)
+    if ! uv run python tests/charmc/build.py > "$logs/chain.log" 2>&1; then
+        cat "$logs/chain.log"
+        echo "ci.sh: FAIL: the bootstrap chain did not build charmc"
+        exit 1
+    fi
+    CHARMC=$(uv run python tests/charmc/harness.py --print-binary)
+    export CHARMC
+    echo "ci.sh: charmc from the bootstrap chain ($(($(date +%s) - t0_chain)) s): $CHARMC"
+fi
+
 if [ -n "$charmc_stages" ]; then
     # Started first (t=0): the charmc stage waits for the build.
     start charmc_build "charmc-build" sh tools/ci_charmc.sh build
@@ -374,7 +389,7 @@ if [ -n "$charmc_only" ]; then
     start fmt "fmt --check" fmt_check
 elif [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
-    start std "std -O0" uv run charmi0 test std
+    start std "std -O0" "$CHARMC" test std
     # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
     start llvm "llvm --check" sh tools/ci_llvm.sh --quick
 else
@@ -406,8 +421,8 @@ else
     # saying so, until tools/llvm_libc_build.py has filled the cache.  The unit
     # stage skips the tests that need it (CHARMI_STATIC=skip).
     start static "static (LLVM-libc)" sh tools/ci_static.sh
-    start std "std -O0" uv run charmi0 test std
-    start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
+    start std "std -O0" "$CHARMC" test std
+    start std_opt "std -O2 -g" "$CHARMC" test std -O2 -g
     start examples "examples" uv run python examples/check.py
     # Phase 6.1 (decisions D-409, D-422): examples/minecraft driven by its
     # independent Python client and fuzzer (tests/minecraft); the server is

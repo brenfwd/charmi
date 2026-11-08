@@ -64,6 +64,8 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 COMPILER = [sys.executable, "-m", "charmi0"]
+# `audit` stays charmi0's until the tooling port of charmc's audit lands (D-1374).
+AUDIT = [sys.executable, "-m", "charmi0"]
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import forkserver  # noqa: E402
 import jobserver  # noqa: E402
@@ -422,7 +424,7 @@ def check_audit(pkg_dir):
         return None
     with open(path, encoding="utf-8") as f:
         want = f.read()
-    proc = subprocess.run(COMPILER + ["audit", "--deny-unsafe", "--require-safety"], cwd=pkg_dir, env=package_env(),
+    proc = subprocess.run(AUDIT + ["audit", "--deny-unsafe", "--require-safety"], cwd=pkg_dir, env=package_env(),
                           capture_output=True, text=True, timeout=TIMEOUT)
     if proc.returncode != 0 or proc.stderr != "":
         return f"[audit] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
@@ -488,7 +490,7 @@ def parallel_jobs(argv):
     if len(argv) == 2 and argv[0] == "-j":
         raw = argv[1]
     elif len(argv) != 0:
-        sys.exit("usage: check.py [--compiler charmi0|charmc|CMD] [-j N]")
+        sys.exit("usage: check.py [--compiler charmc|charmi0|parity|CMD] [-j N]")
     try:
         n = int(raw)
     except ValueError:
@@ -497,24 +499,36 @@ def parallel_jobs(argv):
 
 
 def main(argv=()):
-    global SERVER
+    global SERVER, COMPILER
     jobserver.nested()
     argv = list(argv)
+    which = "charmc"
     if len(argv) >= 2 and argv[0] == "--compiler":
-        if argv[1] != "charmi0":
-            # The examples under charmc (or a command): their eligible ones
-            # against charmi0 (tests/charmc/harness.py, phase 8b, D-485).
-            sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
-            import harness
-            return harness.main(["--compiler", argv[1], "--suite", "examples", "-q"] + argv[2:])
+        which = argv[1]
         argv = argv[2:]
+    if which == "parity":
+        # The examples under charmc against charmi0 (tests/charmc/harness.py, D-485).
+        sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
+        import harness
+        return harness.main(["--compiler", "charmc", "--suite", "examples", "-q"] + argv)
+    use_charmi0 = which == "charmi0"
+    if which == "charmc":
+        # charmc is the compiler (D-1374): HEAD's charmc from the bootstrap chain.
+        sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
+        import harness
+        binary = os.environ.get("CHARMC") or harness.charmc_binary()
+        if not os.path.isfile(binary):
+            sys.exit(f"check.py: no charmc at {binary}; build it with `uv run python tests/charmc/build.py`")
+        COMPILER = [binary]
+    elif not use_charmi0:
+        COMPILER = which.split()
     workers = parallel_jobs(argv)
     stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
     if shutil.which("zig") is not None:
         make_stubs(stub_dir)
     else:
         print("note: zig is not on PATH: the aarch64 cross builds are skipped", flush=True)
-    if forkserver.available():
+    if use_charmi0 and forkserver.available():
         SERVER = forkserver.CompileServer(package_env())
     try:
         return check_all(workers)

@@ -105,7 +105,7 @@ if [ -z "$stage1" ]; then
         exit 1
     fi
     cat "$s1log"
-    stage1=$(grep -o 'build/charmc/[0-9a-f]*/charmc' "$s1log" | tail -1)
+    stage1=$(grep -oE 'build/(charmc|chain/head)/[0-9a-f]*/charmc' "$s1log" | tail -1)
     [ -n "$stage1" ] || { echo "bootstrap: stage 1 printed no charmc path" >&2; exit 1; }
     stage1=$ROOT/$stage1
 fi

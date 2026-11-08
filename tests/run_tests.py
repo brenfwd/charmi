@@ -132,6 +132,10 @@ TEST_BUG = "TEST BUG"
 # `// expect-compiler: charmc` under charmi0 (phase 8za, D-1366): counted
 # apart, never as a pass.
 SKIP = "SKIP"
+# A case tests/known_failures.txt lists that fails under charmc (D-1374):
+# counted apart, never as a pass; one that passes fails until it is removed.
+XFAIL = "XFAIL"
+KNOWN_FAILURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known_failures.txt")
 # The default compiler: the frozen charmi0.
 CHARMI0 = (sys.executable, "-m", "charmi0")
 
@@ -842,6 +846,7 @@ class Options:
         self.run_timeout = DEFAULT_RUN_TIMEOUT
         self.verbose = False
         self.lint_only = False
+        self.known: dict[str, str] = {}  # tests/known_failures.txt under charmc (D-1374)
         # Extra `build` flags per build of a run test (``--variants``).
         self.variants: list[list[str]] = [[]]
         # ``--also-variants``: flag sets each run/test case is also built
@@ -2030,6 +2035,32 @@ def unit_summary(text: str) -> str:
 # Main
 
 
+def read_known_failures(path: str = KNOWN_FAILURES) -> dict[str, str]:
+    """``CASE  # reason`` lines -> {case: reason}."""
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                head, _, reason = line.partition("#")
+                name = head.strip()
+                if name != "" and not line.lstrip().startswith("#"):
+                    out[name] = reason.strip()
+    except OSError:
+        pass
+    return out
+
+
+def apply_known(r: "Result", known: dict[str, str]) -> "Result":
+    """A listed case's failure is XFAIL; a listed case that passes fails."""
+    if r.case.name not in known:
+        return r
+    if r.status == FAIL:
+        return Result(r.case, XFAIL, f"known failure ({known[r.case.name]})\n{r.detail}")
+    if r.status == PASS:
+        return Result(r.case, FAIL, "listed in tests/known_failures.txt but passes now: remove the line")
+    return r
+
+
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
     """`// expect-compiler:` in std/ or charmc/ (phase 8za, D-1366): both stay
     in the language the frozen charmi0 accepts until a later seed is cut."""
@@ -2055,7 +2086,7 @@ def lint_frozen_trees(root: str = ROOT) -> list[str]:
 
 def print_result(r: Result, verbose: bool) -> None:
     print(f"{r.status:8} {r.case.name}", flush=True)
-    if (r.status != PASS and r.status != SKIP) or verbose:
+    if (r.status != PASS and r.status != SKIP and r.status != XFAIL) or verbose:
         if r.detail != "":
             for line in r.detail.split("\n"):
                 print("    " + line)
@@ -2074,8 +2105,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
-                    help="charmi0 (the default: '<python> -m charmi0'), charmc (the eligible corpus against "
-                         "charmi0, tests/charmc/harness.py) or a compiler command")
+                    help="charmc (the default: HEAD's charmc from the bootstrap chain, D-1374), charmi0 (the "
+                         "frozen Python compiler), parity (charmc against charmi0, tests/charmc/harness.py) or a "
+                         "compiler command")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
                     help="seconds a test program may run")
     ap.add_argument("--compile-timeout", type=float, default=DEFAULT_COMPILE_TIMEOUT,
@@ -2117,8 +2149,20 @@ def main(argv: list[str]) -> int:
     if args.perf:
         return run_perf_tests(args.verbose)
     if args.compiler == "charmi0":
-        args.compiler = ""
-    elif args.compiler == "charmc" and not args.lint:
+        args.compiler = ""  # the frozen Python compiler, forked from the compile server
+    elif args.compiler in ("", "charmc") and not args.lint:
+        # charmc, the compiler (D-1374): HEAD's charmc as the bootstrap chain
+        # builds it, against the expectations; its known failures are listed.
+        sys.path.insert(0, os.path.join(TESTS_DIR, "charmc"))
+        import harness
+        binary = harness.charmc_binary()
+        if not os.path.isfile(binary):
+            print(f"run_tests: no charmc at {os.path.relpath(binary, ROOT)}; build it with "
+                  "`uv run python tests/charmc/build.py` (the bootstrap chain), or pass --compiler charmi0",
+                  file=sys.stderr)
+            return 2
+        args.compiler = shlex.quote(binary)
+    elif args.compiler == "parity" and not args.lint:
         # The corpus under charmc: its eligible cases at -O0, against
         # charmi0 (tests/charmc/harness.py, phase 8b, decisions D-485).
         sys.path.insert(0, os.path.join(TESTS_DIR, "charmc"))
@@ -2130,6 +2174,8 @@ def main(argv: list[str]) -> int:
             hargv += ["-j", str(args.jobs)]
         return harness.main(hargv)
     opts = Options()
+    if args.compiler != "":
+        opts.known = read_known_failures()  # any compiler but the frozen charmi0
     if args.compiler != "":
         opts.compiler = shlex.split(args.compiler)
     opts.run_timeout = args.timeout
@@ -2209,9 +2255,10 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
             futures = [pool.submit(timed_case, c, opts) for c in cases]
             for fut in futures:
                 r, more = fut.result()
+                r = apply_known(r, opts.known)
                 results.append(r)
                 if more is not None:
-                    also.append(more)
+                    also.append(apply_known(more, opts.known))
                 print_result(r, opts.verbose)
     also_ok = True
     if len(opts.also_variants) > 0:
@@ -2244,6 +2291,7 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
     failed = sum(1 for r in results if r.status == FAIL)
     bugs = sum(1 for r in results if r.status == TEST_BUG)
     skipped = sum(1 for r in results if r.status == SKIP)
+    xfailed = sum(1 for r in results if r.status == XFAIL)
     if opts.lint_only:
         for problem in lint_frozen_trees():
             print(f"{TEST_BUG:8} {problem}")
@@ -2264,6 +2312,7 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
 
     mode = ", lint only" if opts.lint_only else ""
     skip_text = f", skipped (charmc-only): {skipped}" if skipped > 0 else ""
+    skip_text += f", known failures: {xfailed}" if xfailed > 0 else ""
     print(
         f"\n{passed} passed, {failed} failed, {bugs} test bugs"
         f" (of {len(results)} tests{mode}){skip_text}{unit_text}"

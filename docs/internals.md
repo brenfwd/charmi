@@ -4281,7 +4281,7 @@ Python behaviour charmi0 relies on and is checked against goldens written by cha
   context, the first differing executable offset and its section, a build-id note, and `/tmp/` or checkout-path
   strings.
 * CI. `./ci.sh --bootstrap`: the -O0 pair, then tests/run, tests/reject and tests/test under the stage-2 charmc
-  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/charmc/bootstrap_known_failures.txt`, which only
+  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt` (D-1374), which only
   shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O2 and -O0 -g pairs.
 
 ## Tests
@@ -4511,8 +4511,8 @@ path dependencies in a subdirectory with their own `charmi.toml`
 
 charmc (charmc/, the compiler in Charmi; conventions in
 charmc/CONVENTIONS.md) is compared with charmi0 case by case by
-`tests/charmc/harness.py`; `run_tests.py --compiler charmc`,
-`examples/check.py --compiler charmc` and `tests/charmc/std.py` go through it.
+`tests/charmc/harness.py`; `run_tests.py --compiler parity`,
+`examples/check.py --compiler parity` and `tests/charmc/std.py` go through it (D-1374: without `--compiler`, both run charmc against the expectations).
 
 * **Dumps** (charmi0 `check`; stdout, then the diagnostics as usual; several
   FILEs each after a `== PATH` line in argv's spelling, one FILE or package

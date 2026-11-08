@@ -163,6 +163,16 @@ def charmc_hash() -> str:
 
 
 def charmc_binary() -> str:
+    """HEAD's charmc as scripts/bootstrap_chain.sh builds it (charmi0-seed-1's
+    charmc, then the recorded links, build it; D-1374)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import chain_hash  # noqa: E402
+    return os.path.join(ROOT, "build", "chain", "head", chain_hash.chain_hash("O0"), "charmc")
+
+
+def charmi0_built_binary() -> str:
+    """charmc built by HEAD's charmi0 (`tests/charmc/build.py --charmi0`, the
+    quicker build while charmi0 is in the tree)."""
     return os.path.join(BUILD, charmc_hash(), "charmc")
 
 

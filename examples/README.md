@@ -9,7 +9,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 uv run charmi0 fmt --check examples                             # the canonical layout (docs/style.md)
 ```
 
-`charmi0` is frozen at the tag `charmi0-seed-1` (docs/bootstrap.md); `uv run python examples/check.py --compiler charmc` runs the examples through the self-hosted `charmc` instead.
+`charmi0` is frozen at the tag `charmi0-seed-1` (docs/bootstrap.md); `examples/check.py` builds the examples with `charmc` (built by `uv run python tests/charmc/build.py`), and `--compiler charmi0` with the frozen Python compiler.
 
 `check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). `01_hello` and `44_fibers` are also built `--static` (LLVM-libc, phase 7d; checked to be static-PIE, phase 7f) and run when the cache `uv run python tools/llvm_libc_build.py` fills exists (`check.py` says so when it does not). An example with `test` blocks is also run with `uv run charmi0 test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
 

@@ -11,8 +11,8 @@
 #                                       then compares charmc with charmi0
 #
 # The `charmc` stage: the port bookkeeping (check_port.py), the corpus
-# (run_tests.py --compiler charmc: check and run at -O0; the dump modes
-# through harness.py), the examples (examples/check.py --compiler charmc),
+# (run_tests.py --compiler parity: check and run at -O0; the dump modes
+# through harness.py), the examples (examples/check.py --compiler parity),
 # the cli cases, charmc's test blocks (`charmi0 test charmc`, 8c), std's tests (std.py, once `test` is ported), and the
 # PYTHONHASHSEED sample (hashseed.py; every case with --charmc-full, which
 # sets CHARMC_FULL=1).  Each step prints its seconds; the stage fails if any
@@ -53,9 +53,9 @@ check)
     # charmc's own test blocks (8c's support goldens among them), -O0.
     # with the LLVM link words charmc-build uses (std.llvm, phase 8w)
     step timeout 900 uv run charmi0 test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
-    step uv run python tests/run_tests.py --compiler charmc
+    step uv run python tests/run_tests.py --compiler parity
     step uv run python tests/charmc/harness.py --suite corpus --mode tokens --mode ast --mode modules --mode cir -q
-    step uv run python examples/check.py --compiler charmc
+    step uv run python examples/check.py --compiler parity
     step uv run python tests/charmc/harness.py --suite cli -q
     step uv run python tests/charmc/std.py
     if [ -n "${CHARMC_FULL:-}" ]; then

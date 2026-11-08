@@ -79,8 +79,7 @@ done
 [ -n "$prev" ] || { echo "chain: $chain lists no link" >&2; exit 2; }
 
 # HEAD: the last link builds the working tree's charmc.
-hash=$( (cd "$ROOT" && find charmc std -type f \( -name '*.charmi' -o -name '*.toml' -o -name '*.txt' -o -name '*.json' \) \
-    -not -path '*/__pycache__/*' | LC_ALL=C sort | xargs sha256sum; echo "$level"; cat "$chain") | sha256sum | cut -c1-16)
+hash=$(python3 -I "$ROOT/scripts/chain_hash.py" "$level")
 h=$out/head/$hash
 if [ -x "$h/charmc" ]; then
     echo "chain: HEAD cached"
