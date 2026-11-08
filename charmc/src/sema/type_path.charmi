@@ -17,6 +17,9 @@ import sema.consts
 import sema.core
 import sema.error_sets
 import sema.soft_types
+import sema.member_sigs
+import sema.static_paths
+import ct.value
 import sema.state
 import sema.state.CV_ERROR
 import sema.state.CV_TYPE
@@ -131,7 +134,7 @@ pub fn type_path(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope) Ab
         Kind.Field(f) => {
             var name = List(u8).init(ck.alloc)
             let r = match oom(name.extend_from_slice(ck.ast.name(f.name))) {
-                Ok(_) => field_path(ck, name.as_slice(), f, owner, scope),
+                Ok(_) => field_path(ck, e, name.as_slice(), f, owner, scope),
                 Err(err) => Err(err),
             }
             name.deinit()
@@ -180,6 +183,7 @@ fn name_path(
 
 fn field_path(
     ck: &mut Checker,
+    e: NodeId,
     fname: []u8,
     f: ast.Field,
     owner: ?TypeId,
@@ -226,8 +230,34 @@ fn field_path(
         Some(b) => b,
         None => {
             // `f.ty`, `v.payload`, `T.fields[0].ty`: a type held by data
-            // known when the code is checked (phase 4c, D-154).
-            // TEMP(8q): static_path
+            // known when the code is checked (phase 4c, D-154).  Only one
+            // step from a name or an element is tried here.
+            let sb = type_eval.unparen(&ck.ast, f.base)
+            let one_step = match ck.ast.get(sb) {
+                Some(x) => match x.kind {
+                    Kind.Name(_) => true,
+                    Kind.Index(_) => true,
+                    Kind.Field(g) => {
+                        let gn = ck.ast.name(g.name)
+                        var isr = false
+                        for m in reflect.MEMBERS { if mem.eql(u8, m, gn) { isr = true } }
+                        isr
+                    },
+                    _ => false,
+                },
+                None => false,
+            }
+            if one_step {
+                match sema.static_paths.static_path(ck, e, owner, scope, true, false)? {
+                    Some(sv) => if sv.ty == types.TYPE {
+                        match sv.value {
+                            ct.value.Value.Type(t) => return Ok(Some(t)),
+                            _ => {},
+                        }
+                    },
+                    None => {},
+                }
+            }
             return Ok(None)
         },
     }
@@ -249,8 +279,21 @@ fn field_path(
     }
     if types.constraint_of(&ck.ts, base).is_some() {
         // `W.Item` for a constrained `W` (phase 4g, D-195).
-        // TEMP(8s): cons.member / member_sig / item_param
-        not_ported(ck, "sema.Checker.item_param")?
+        let cons = types.constraint_of(&ck.ts, base) ?? return Ok(None)
+        let m = ck.ts.member(cons, fname) ?? return Ok(None)
+        let is_const = match ck.ts.members.get(m as usize) {
+            Some(mi) => match mi.kind { types.MemberKind.Const => true, _ => false },
+            None => false,
+        }
+        if not is_const { return Ok(None) }
+        match sema.member_sigs.member_sig(ck, m, base, true)? {
+            Some(sig) => {
+                let t = sig.ty
+                sig.deinit()
+                if t == types.TYPE { return Ok(Some(item_param(ck, base, fname)?)) }
+            },
+            None => {},
+        }
         return Ok(None)
     }
     if is_nominal(ck, base) {
@@ -274,4 +317,35 @@ fn field_path(
     }
     // TEMP(8s): default_type_member(base, name, scope, e.base) (D-197)
     Ok(None)
+}
+
+
+// port: sema.Checker.item_param
+/// `W.Item` for a constrained `W` whose interface declares `const Item:
+/// type`: an opaque type of its own with no members (D-195), one per
+/// (parameter, name); linear unless the body begins with `comptime
+/// assert_free(W.Item)` (D-199).
+pub fn item_param(ck: &mut Checker, p: TypeId, name: []u8) Abort!TypeId {
+    let nid = ck.ast().intern(name)?.i
+    let key = ((p as u64) << 32) | (nid as u64)
+    match ck.item_params.get(&key) {
+        Some(t) => return Ok(t),
+        None => {},
+    }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    let pn = match ck.ts.param_of(p) { Some(pi) => pi.name, None => return Err(Abort.Internal) }
+    oom(b.extend_from_slice(ck.ts.text(pn)))?
+    oom(b.extend_from_slice("."))?
+    oom(b.extend_from_slice(name))?
+    let lin = not ck.free_items.contains(&key)
+    let t = ck.ts().new_param(b.as_slice(), lin)?
+    b.deinit()
+    let mt = ck.ts().name(name)?
+    ck.ts().set_item_of(t, p, mt)?
+    match ck.item_params().insert(key, t) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    Ok(t)
 }
