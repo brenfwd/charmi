@@ -64,8 +64,6 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 COMPILER = [sys.executable, "-m", "charmi0"]
-# `audit` stays charmi0's until the tooling port of charmc's audit lands (D-1374).
-AUDIT = [sys.executable, "-m", "charmi0"]
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import forkserver  # noqa: E402
 import jobserver  # noqa: E402
@@ -417,14 +415,14 @@ def check_package_tests(pkg_dir):
 
 
 def check_audit(pkg_dir):
-    """`charmi0 audit --deny-unsafe --require-safety` in the package must
+    """`audit --deny-unsafe --require-safety` in the package must
     exit 0 and print the package's `audit.expected.txt` (phase 7b)."""
     path = os.path.join(pkg_dir, "audit.expected.txt")
     if not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8") as f:
         want = f.read()
-    proc = subprocess.run(AUDIT + ["audit", "--deny-unsafe", "--require-safety"], cwd=pkg_dir, env=package_env(),
+    proc = subprocess.run(COMPILER + ["audit", "--deny-unsafe", "--require-safety"], cwd=pkg_dir, env=package_env(),
                           capture_output=True, text=True, timeout=TIMEOUT)
     if proc.returncode != 0 or proc.stderr != "":
         return f"[audit] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
