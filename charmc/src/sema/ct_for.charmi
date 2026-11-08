@@ -27,13 +27,18 @@ import ids
 import ids.NONE
 import ids.SymId
 import ids.TypeId
+import macros
 import resolve.SymKind
 import sema.body
 import sema.body.BodyChecker
+import sema.closures
+import sema.coerce as rc
 import sema.core
 import sema.ct_misc
 import sema.expr
+import sema.fnbody
 import sema.helpers
+import sema.ops
 import sema.pat_support
 import sema.pending
 import sema.state
@@ -386,7 +391,7 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
             _ => {},
         }
         if pending.is_expr_node(ck, bc, cur) {
-            pending.push_ast_children(ck, bc, cur, &mut stack)?
+            macros.ast_kids(&ck.ast, cur, &mut stack)?
         }
     }
     stack.deinit()
@@ -453,14 +458,14 @@ pub fn dyn_template_call(
         state.leave(ck, prev)
         let psp = span_of(ck, p.ty)
         if core.is_err(pty) or not templates.check_comptime_param_type(ck, pty, psp)? {
-            let _ = pending.expr_infer_h(ck, bc, a)?
+            let _ = rc.expr_infer(ck, bc, a.i)?
             bad = true
             continue
         }
         let h = if pty == types.TYPE {
             type_arg(ck, bc, a, Some(p.name))?
         } else {
-            pending.arg_to(ck, bc, a, pty)?
+            rc.arg_to(ck, bc, a.i, pty)?
         }
         if core.is_err(hty(ck, h)) { bad = true }
         oom(hargs.push(h))?
@@ -471,7 +476,7 @@ pub fn dyn_template_call(
     if bad {
         hargs.deinit()
         ptys.deinit()
-        return Ok(Some(pending.err_expr(ck, bc, espan)?))
+        return Ok(Some(expr.err_expr(ck, espan)?))
     }
     let ar = ck.hir().run(hargs.as_slice())?
     let pr = ck.hir().run(ptys.as_slice())?
@@ -513,9 +518,9 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         b.deinit()
         err(ck, "T002", msg, espan, "expected `assert_free(T)`", "")?
         pending.infer_unused_args(ck, bc, e)?
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
-    if not pending.in_comptime(ck, bc) {
+    if not expr.in_comptime(bc) {
         let msg = ck.ds().text("`assert_free` is evaluated at compile time")?
         err(
             ck,
@@ -525,7 +530,7 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
             "in run-time code",
             "write `comptime assert_free(T)` (decisions D-149)",
         )?
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
     let a = *(ck.ast.list(call.args).get(0) ?? return Err(Abort.Internal))
     let h = type_arg(ck, bc, a, None)?
@@ -645,7 +650,7 @@ pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, pname: ?ast.S
             state.error_full(ck, "T001", msg, Some(asp), label, &NO_LABELS, &NO_NOTES, Some(help))?
         },
     }
-    pending.err_expr(ck, bc, asp)
+    expr.err_expr(ck, asp)
 }
 
 // port-partial: sema.BodyChecker.opaque_op (8q in progress)
@@ -665,7 +670,7 @@ pub fn opaque_op(
     var out_moves = List(u32).init(ck.alloc)
     errdefer out_moves.deinit()
     for h in operands {
-        if pending.is_place(ck, bc, h) { oom(reads.push(h))? } else { oom(out_moves.push(h))? }
+        if hir.is_place(&ck.hir, &ck.ts, h) { oom(reads.push(h))? } else { oom(out_moves.push(h))? }
     }
     oom(out_moves.extend_from_slice(moves))?
     let rr = ck.hir().run(reads.as_slice())?
@@ -694,8 +699,8 @@ pub fn opaque_operand(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) Abort!E
         return void_lit(ck, asp)
     }
     let h = pending.check_expr(ck, bc, a, None)?
-    let h = pending.use_value(ck, bc, h)?
-    pending.materialize(ck, bc, h, None)
+    let h = rc.use_value(ck, bc, h)?
+    rc.materialize(ck, bc, h, None)
 }
 
 // port-partial: sema.BodyChecker.record_instance_call (8q in progress)
@@ -800,7 +805,7 @@ pub fn comptime_bytes(
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let st = state.mk_slice(ck, types.U8, false)?
-    let h = pending.expr_to(ck, bc, a, st)?
+    let h = rc.expr_to(ck, bc, a.i, st)?
     pending.leave_ct_region(ck, bc, saved)?
     if core.is_err(hty(ck, h)) { return Ok(false) }
     let mark = out.len()
@@ -844,7 +849,7 @@ pub fn static_hir(
         }
         return stub8s.type_value(ck, bc, t, span)
     }
-    if not pending.in_comptime(ck, bc) and
+    if not expr.in_comptime(bc) and
         comptime_only(ck, ty)? and
         not ct_misc.bare_comptime_scalar(&ck.ts, ty) {
         var b = List(u8).init(ck.alloc)
@@ -863,7 +868,7 @@ pub fn static_hir(
             "a value that exists only at compile time",
             "use it in comptime code: `comptime for f in T.fields { ... }` binds each element as a constant, whose `f.name` and `f.offset` may be used at run time (decisions D-154)",
         )?
-        return pending.err_expr(ck, bc, span)
+        return expr.err_expr(ck, span)
     }
     templates.value_hir(ck, v, ty, span)
 }
@@ -992,23 +997,23 @@ pub fn comptime_iterable(
     match range {
         Some((bn, rspan)) => {
             let op_span = bn.op_span ?? rspan
-            var lo = pending.operand_value(ck, bc, bn.lhs, None)?
+            var lo = rc.operand_value(ck, bc, bn.lhs.i, None)?
             let hint: ?TypeId = if core.is_int(&ck.ts, hty(ck, lo)) {
                 Some(hty(ck, lo))
             } else {
                 None
             }
-            var hi = pending.operand_value(ck, bc, bn.rhs, hint)?
+            var hi = rc.operand_value(ck, bc, bn.rhs.i, hint)?
             var ty = core.ERR
             if not core.is_err(hty(ck, lo)) and not core.is_err(hty(ck, hi)) {
-                let (l2, h2, t2) = pending.unify_operands(ck, bc, ast.Op.DotDot, lo, hi, op_span)?
+                let (l2, h2, t2) = ops.unify_operands(ck, bc, ast.Op.DotDot, lo, hi, op_span, None)?
                 lo = l2
                 hi = h2
                 ty = t2
             }
             if core.is_comptime_int(ty) {
-                lo = pending.coerce(ck, bc, lo, types.I32)?
-                hi = pending.coerce(ck, bc, hi, types.I32)?
+                lo = rc.coerce(ck, bc, lo, Some(types.I32))?
+                hi = rc.coerce(ck, bc, hi, Some(types.I32))?
                 ty = types.I32
                 if core.is_err(hty(ck, lo)) or core.is_err(hty(ck, hi)) { ty = core.ERR }
             }
@@ -1028,7 +1033,7 @@ pub fn comptime_iterable(
                 ty = core.ERR
             }
             if core.is_err(ty) {
-                h = pending.err_expr(ck, bc, rspan)?
+                h = expr.err_expr(ck, rspan)?
             } else {
                 let pair = [ty, ty]
                 let tt = state.mk_tuple(ck, &pair)?
@@ -1040,7 +1045,7 @@ pub fn comptime_iterable(
         None => {
             h = pending.check_expr(ck, bc, src, None)?
             if not core.is_err(hty(ck, h)) and not core.is_never(hty(ck, h)) {
-                h = pending.materialize(ck, bc, h, None)?
+                h = rc.materialize(ck, bc, h, None)?
             }
         },
     }
@@ -1453,13 +1458,13 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
         name.deinit()
         state.error(ck, "T002", msg, Some(espan), label)?
         infer_non_types(ck, bc, bcall.args)?
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
     if mem.eql(u8, nm, "set_eval_quota") {
         name.deinit()
         return check_set_eval_quota(ck, bc, e)
     }
-    if not pending.in_comptime(ck, bc) {
+    if not expr.in_comptime(bc) {
         var b = List(u8).init(ck.alloc)
         errdefer b.deinit()
         put(&mut b, "`@")?
@@ -1477,28 +1482,28 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
             "the comptime allocator's memory is gone at run time; use it in a `comptime` block, a constant's initializer or a comptime-only function (decisions D-138)",
         )?
         infer_non_types(ck, bc, bcall.args)?
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
     let a0 = *(ck.ast.list(bcall.args).get(0) ?? return Err(Abort.Internal))
     if mem.eql(u8, nm, "comptime_alloc") {
         name.deinit()
         let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
-        let elem = pending.eval_type(ck, bc, a0)?
-        let n = pending.expr_to(ck, bc, a1, types.USIZE)?
-        if core.is_err(elem) or core.is_err(hty(ck, n)) { return pending.err_expr(ck, bc, espan) }
+        let elem = fnbody.eval_type(ck, bc, a0)?
+        let n = rc.expr_to(ck, bc, a1.i, types.USIZE)?
+        if core.is_err(elem) or core.is_err(hty(ck, n)) { return expr.err_expr(ck, espan) }
         let pt = state.mk_raw_ptr(ck, elem, true, false)?
         let args = [n]
         return mk_builtin(ck, pt, espan, "comptime_alloc", &args, Some(elem), None)
     }
     let is_slice = mem.eql(u8, nm, "comptime_slice")
-    let p = pending.operand_value(ck, bc, a0, None)?
+    let p = rc.operand_value(ck, bc, a0.i, None)?
     if core.is_err(hty(ck, p)) {
         if is_slice {
             let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
             pending.expr_infer(ck, bc, a1)?
         }
         name.deinit()
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
     let pt = hty(ck, p)
     let pointee: ?TypeId = match ck.ts.kind(pt) {
@@ -1524,7 +1529,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
                 let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
                 pending.expr_infer(ck, bc, a1)?
             }
-            return pending.err_expr(ck, bc, espan)
+            return expr.err_expr(ck, espan)
         },
     }
     if mem.eql(u8, nm, "comptime_free") {
@@ -1534,8 +1539,8 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
     }
     name.deinit()
     let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
-    let n = pending.expr_to(ck, bc, a1, types.USIZE)?
-    if core.is_err(hty(ck, n)) { return pending.err_expr(ck, bc, espan) }
+    let n = rc.expr_to(ck, bc, a1.i, types.USIZE)?
+    if core.is_err(hty(ck, n)) { return expr.err_expr(ck, espan) }
     let st = state.mk_slice(ck, pointee, false)?
     let args = [p, n]
     mk_builtin(ck, st, espan, "comptime_slice", &args, None, None)
@@ -1579,14 +1584,14 @@ fn quota_not_int(ck: &mut Checker, nt: TypeId, sp: Span) Abort!void {
 pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
     let (bcall, espan) = builtin_of(ck, e)?
     let arg = *(ck.ast.list(bcall.args).get(0) ?? return Err(Abort.Internal))
-    if pending.in_comptime(ck, bc) {
-        let n = pending.operand_value(ck, bc, arg, None)?
+    if expr.in_comptime(bc) {
+        let n = rc.operand_value(ck, bc, arg.i, None)?
         let nt = hty(ck, n)
-        if core.is_err(nt) { return pending.err_expr(ck, bc, espan) }
+        if core.is_err(nt) { return expr.err_expr(ck, espan) }
         if not (core.is_int(&ck.ts, nt) or core.is_comptime_int(nt)) {
             let nsp = hspan(ck, n)
             quota_not_int(ck, nt, nsp)?
-            return pending.err_expr(ck, bc, espan)
+            return expr.err_expr(ck, espan)
         }
         match int_lit(ck, n) {
             Some(iv) => {
@@ -1594,7 +1599,7 @@ pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) A
                 if (iv.neg and iv.mag != 0) or too_big {
                     let v = helpers_int_of(ck, iv)?
                     let nsp = hspan(ck, n)
-                    if quota_out_of_range(ck, v, nsp)? { return pending.err_expr(ck, bc, espan) }
+                    if quota_out_of_range(ck, v, nsp)? { return expr.err_expr(ck, espan) }
                 }
             },
             None => {},
@@ -1605,24 +1610,24 @@ pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) A
     let saved = pending.enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
-    let n = pending.operand_value(ck, bc, arg, None)?
+    let n = rc.operand_value(ck, bc, arg.i, None)?
     pending.leave_ct_region(ck, bc, saved)?
     let nt = hty(ck, n)
-    if core.is_err(nt) { return pending.err_expr(ck, bc, espan) }
+    if core.is_err(nt) { return expr.err_expr(ck, espan) }
     if not (core.is_int(&ck.ts, nt) or core.is_comptime_int(nt)) {
         let nsp = hspan(ck, n)
         quota_not_int(ck, nt, nsp)?
-        return pending.err_expr(ck, bc, espan)
+        return expr.err_expr(ck, espan)
     }
     let label = ck.ds().text("evaluating this eval quota")?
     let asp = span_of(ck, arg)
     let res = helpers.finish_comptime(ck, n, first, errors_before, asp, label)?
-    if not res.ok { return pending.err_expr(ck, bc, espan) }
+    if not res.ok { return expr.err_expr(ck, espan) }
     let v = match res.value {
         CtVal.V(Value.Int(i)) => i,
-        _ => return pending.err_expr(ck, bc, espan),
+        _ => return expr.err_expr(ck, espan),
     }
-    if quota_out_of_range(ck, v, asp)? { return pending.err_expr(ck, bc, espan) }
+    if quota_out_of_range(ck, v, asp)? { return expr.err_expr(ck, espan) }
     // Kept in the HIR: a no-op at run time (lowering drops it), but it
     // raises the quota when comptime code calls this function (D-144).
     let lit = int_lit_h(ck, types.U64, asp, v)?
@@ -1817,16 +1822,16 @@ pub fn comptime_u8(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, label: Tex
     let saved = pending.enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
-    let h = pending.expr_to(ck, bc, a, types.U8)?
+    let h = rc.expr_to(ck, bc, a.i, types.U8)?
     pending.leave_ct_region(ck, bc, saved)?
     if core.is_err(hty(ck, h)) { return Ok(h) }
     if int_lit(ck, h).is_some() { return Ok(h) }
     let asp = span_of(ck, a)
     let res = helpers.finish_comptime(ck, h, first, errors_before, asp, label)?
-    if not res.ok { return pending.err_expr(ck, bc, asp) }
+    if not res.ok { return expr.err_expr(ck, asp) }
     match res.value {
         CtVal.V(Value.Int(i)) => int_lit_h(ck, types.U8, asp, i),
-        _ => pending.err_expr(ck, bc, asp),
+        _ => expr.err_expr(ck, asp),
     }
 }
 
@@ -1840,7 +1845,7 @@ pub fn comptime_arg_value(
     ty: TypeId,
     what: []u8,
 ) Abort!ExprId {
-    let h = pending.expr_to(ck, bc, e, ty)?
+    let h = rc.expr_to(ck, bc, e.i, ty)?
     if core.is_err(hty(ck, h)) { return Ok(h) }
     match hkind(ck, h) {
         Some(HExprKind.BoolLit(_)) => return Ok(h),
@@ -1866,7 +1871,7 @@ pub fn comptime_arg_value(
     b.deinit()
     let hsp = hspan(ck, h)
     err(ck, "C008", msg, hsp, "not a constant", "write a literal or a `const` (spec 3.6)")?
-    pending.err_expr(ck, bc, hsp)
+    expr.err_expr(ck, hsp)
 }
 
 // port-partial: sema.BodyChecker.check_comptime_for (slice 8l open)
@@ -1926,9 +1931,9 @@ fn unroll(
         let end = pending.block_end_span(ck, bc, fr.body)
         return pending.mk_block(ck, bc, types.VOID, e_span, None, None, end)
     }
-    if it.status != ITER_OK { return pending.err_expr(ck, bc, e_span) }
+    if it.status != ITER_OK { return expr.err_expr(ck, e_span) }
     if not ct_pattern_ok(ck, bc, fr.pattern, it.ty, it.is_enum)? {
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if elems.len == 0 {
         // No iteration checks the body: it is name-resolved once (D-208).
@@ -2039,10 +2044,10 @@ fn unroll(
         lb.deinit()
         let first = ck.ds.len()
         let base = pending.block_defers_len(ck, bc)
-        pending.push_loop(ck, bc, body.loop_ctx(node, false, ids.NONE, base))?
+        state.oom(bc.loops().push(body.loop_ctx(node, false, ids.NONE, base)))?
         untaken.checked_branch(ck, bc, fr.body)?
         let vt = Some(types.VOID)
-        let blk = pending.check_block(ck, bc, fr.body, vt, None, None)
+        let blk = closures.check_block(ck, bc, fr.body.i, vt, None, None)
         _ = pending.pop_loop(ck, bc)
         bc.v().scope = saved_scope
         let blk = blk?
@@ -2057,7 +2062,7 @@ fn unroll(
         blocks.deinit()
         labels.deinit()
         bind_ids.deinit()
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     let br = ck.hir().run(blocks.as_slice())?
     let lr = ck.hir().text_run(labels.as_slice())?

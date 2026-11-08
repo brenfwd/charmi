@@ -27,16 +27,23 @@ import ids
 import ids.ModId
 import ids.SymId
 import ids.TypeId
+import macros
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.coerce as rc
 import sema.consts
 import sema.core
 import sema.defaults
+import sema.dyn_ifaces
+import sema.expr
 import sema.iface_build
 import sema.interfaces
 import sema.member_sigs
+import sema.methods
+import sema.paths
 import sema.pending
+import sema.spawn_dyn
 import sema.state
 import sema.state.Checker
 import sema.state.Reason
@@ -48,6 +55,7 @@ import sema.state.say_ty
 import sema.state.take
 import sema.stub
 import sema.stub8s
+import sema.views
 import std.collections.List
 import std.heap
 import std.mem
@@ -303,7 +311,7 @@ fn find_self_in(
             },
             _ => {},
         }
-        pending.push_ast_children(ck, bc, cur, stack)?
+        macros.ast_kids(&ck.ast, cur, stack)?
     }
     Ok(None)
 }
@@ -973,7 +981,7 @@ pub fn ldyn_table(
     it: TypeId,
     span: Span,
 ) Abort!?hir.VTableId {
-    let tbl = pending.vtable_for_ck(ck, elem, it, span)? ?? return Ok(None)
+    let tbl = spawn_dyn.vtable_for(ck, elem, it, span)? ?? return Ok(None)
     let has = match ck.hir.vtable(tbl) {
         Some(v) => v.has_consumers,
         None => return Err(Abort.Internal),
@@ -1283,13 +1291,13 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
         Kind.DynConvert(d) => d,
         _ => return Err(Abort.Internal),
     }
-    let it = pending.dyn_iface(ck, bc, dc.iface, dc.linear_, n.span)? ?? {
+    let it = dyn_ifaces.body_dyn_iface(ck, bc, dc.iface, dc.linear_, n.span)? ?? {
         pending.infer_unused_args(ck, bc, e)?
-        return pending.err_expr(ck, bc, n.span)
+        return expr.err_expr(ck, n.span)
     }
     if dc.linear_ { return check_linear_convert(ck, bc, e, it) }
     let arg_span = ck.ast.span(dc.arg) ?? n.span
-    if pending.in_comptime(ck, bc) {
+    if expr.in_comptime(bc) {
         pending.infer_unused_args(ck, bc, e)?
         say(ck, "a `dyn ")?
         say_ty(ck, it)?
@@ -1302,11 +1310,11 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
                 "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
             )?
         state.error_full(ck, "C008", msg, Some(n.span), label, &NO_LABELS, &NO_NOTES, Some(help))?
-        return pending.err_expr(ck, bc, n.span)
+        return expr.err_expr(ck, n.span)
     }
     let h = pending.check_expr(ck, bc, dc.arg, None)?
     let hty = pending.ty(ck, bc, h)
-    if core.is_err(hty) { return pending.err_expr(ck, bc, n.span) }
+    if core.is_err(hty) { return expr.err_expr(ck, n.span) }
     if core.is_never(hty) {
         let dt = ck.ts().dyn_type(it, true)?
         let never_t = ck.ds().text("never")?
@@ -1318,7 +1326,7 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
     }
     let src = hty
     match ck.ts.kind(src) {
-        Ty.Dyn(_) => return pending.check_upcast(ck, bc, e, it, h, src),
+        Ty.Dyn(_) => return views.check_upcast(ck, bc, e.i, it, h, src),
         Ty.Ref(r) => {
             match ck.ts.kind(r.to) {
                 Ty.LinearDyn(_) => return ldyn_view_convert(ck, bc, e, it, h, src),
@@ -1329,10 +1337,10 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
                     }
                     if built {
                         let run = interfaces.satisfies(ck, r.to, it, None)?
-                        if run.len == 0 { return pending.make_view(ck, bc, e, it, h, src) }
+                        if run.len == 0 { return views.make_view(ck, bc, e.i, it, h, src) }
                     }
                 },
-                _ => return pending.make_view(ck, bc, e, it, h, src),
+                _ => return views.make_view(ck, bc, e.i, it, h, src),
             }
         },
         Ty.LinearDyn(_) => {
@@ -1350,12 +1358,12 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
             }
             t.deinit()
             r?
-            return pending.err_expr(ck, bc, n.span)
+            return expr.err_expr(ck, n.span)
         },
         _ => {},
     }
-    pending.report_dyn_arg(ck, bc, e, it, h)?
-    pending.err_expr(ck, bc, n.span)
+    views.report_dyn_arg(ck, bc, e.i, it, h)?
+    expr.err_expr(ck, n.span)
 }
 
 fn owned_ldyn_error(ck: &mut Checker, it: TypeId, src: TypeId, sp: Span, text: []u8) Abort!void {
@@ -1394,7 +1402,7 @@ pub fn check_linear_convert(
         Kind.DynConvert(d) => d,
         _ => return Err(Abort.Internal),
     }
-    if pending.in_comptime(ck, bc) {
+    if expr.in_comptime(bc) {
         pending.infer_unused_args(ck, bc, e)?
         say(ck, "a `linear dyn ")?
         say_ty(ck, it)?
@@ -1407,13 +1415,13 @@ pub fn check_linear_convert(
                 "compile-time values are never linear (spec 6.1): convert the box in run-time code (decisions D-236)",
             )?
         state.error_full(ck, "C001", msg, Some(n.span), label, &NO_LABELS, &NO_NOTES, Some(help))?
-        return pending.err_expr(ck, bc, n.span)
+        return expr.err_expr(ck, n.span)
     }
     let alloc = ldyn_alloc(ck, n.span)?
     let h = pending.check_expr(ck, bc, dc.arg, None)?
     let hty = pending.ty(ck, bc, h)
-    let al = alloc ?? return pending.err_expr(ck, bc, n.span)
-    if core.is_err(hty) { return pending.err_expr(ck, bc, n.span) }
+    let al = alloc ?? return expr.err_expr(ck, n.span)
+    if core.is_err(hty) { return expr.err_expr(ck, n.span) }
     let ldt = ck.ts().linear_dyn(it, Some(al))?
     if core.is_never(hty) {
         let never_t = ck.ds().text("never")?
@@ -1480,7 +1488,7 @@ fn linear_convert_in(
                     &NO_NOTES,
                     Some(help),
                 )?
-                return pending.err_expr(ck, bc, span)
+                return expr.err_expr(ck, span)
             }
             say(ck, "a `")?
             say_ty(ck, src)?
@@ -1507,7 +1515,7 @@ fn linear_convert_in(
                 &NO_NOTES,
                 Some(help),
             )?
-            return pending.err_expr(ck, bc, span)
+            return expr.err_expr(ck, span)
         },
         _ => {},
     }
@@ -1558,7 +1566,7 @@ fn linear_convert_in(
                 &NO_NOTES,
                 Some(help),
             )?
-            return pending.err_expr(ck, bc, span)
+            return expr.err_expr(ck, span)
         },
     }
     if hides_ref(ck, elem)? {
@@ -1577,9 +1585,9 @@ fn linear_convert_in(
         say(ck, "(&mut x)`, which keeps them visible (decisions D-236)")?
         let help = take(ck)?
         state.error_full(ck, "T001", msg, Some(arg_span), label, &NO_LABELS, &NO_NOTES, Some(help))?
-        return pending.err_expr(ck, bc, span)
+        return expr.err_expr(ck, span)
     }
-    let opaque = pending.is_opaque(ck, bc, elem)
+    let opaque = core.is_opaque(&ck.ts, elem)
     let unconstrained = opaque and
         types.constraint_of(&ck.ts, elem).is_none() and
         not types.is_closed_param(&ck.ts, elem)
@@ -1591,7 +1599,7 @@ fn linear_convert_in(
             Err(x) => Err(x),
         }
         what.deinit()
-        if not ok? { return pending.err_expr(ck, bc, span) }
+        if not ok? { return expr.err_expr(ck, span) }
     }
     var table: ?hir.VTableId = None
     let is_struct = match ck.ts.kind(src) {
@@ -1603,13 +1611,13 @@ fn linear_convert_in(
         match table {
             Some(tb) => {
                 if not pending.table_features_ok(ck, bc, tb, it, elem, span)? {
-                    return pending.err_expr(ck, bc, span)
+                    return expr.err_expr(ck, span)
                 }
             },
             None => {},
         }
     }
-    let r = pending.use_value(ck, bc, h)?
+    let r = rc.use_value(ck, bc, h)?
     let empty = EMPTY
     oom(ck.ldyn_uses().push(state.SpanType2Text { span: span, ty: ldt, ty2: src, text: empty }))?
     ck.hir().add_expr(ldt, span, HExprKind.MakeView(hir.HMakeView {
@@ -1707,7 +1715,7 @@ fn view_convert_in(
         let help = take(ck)?
         let notes: [1]Text = [note]
         state.error_full(ck, "C005", msg, Some(span), label, &NO_LABELS, &notes, Some(help))?
-        return pending.err_expr(ck, bc, span)
+        return expr.err_expr(ck, span)
     }
     var cur = liface
     for k in path.iter() {
@@ -1719,14 +1727,14 @@ fn view_convert_in(
     }
     _ = view_layout(ck, cur)?
     var r = h
-    if pending.is_place(ck, bc, h) and smut {
-        match pending.unique_reason(ck, bc, h)? {
+    if hir.is_place(&ck.hir, &ck.ts, h) and smut {
+        match methods.unique_reason(ck, bc, h)? {
             Some(reason) => {
                 say(ck, "cannot reborrow `")?
-                pending.path_str(ck, bc, h)?
+                paths.path_str(ck, h)?
                 say(ck, "` for this view")?
                 let msg = take(ck)?
-                let help = pending.mutability_help(ck, bc, h)?
+                let help = methods.mutability_help(ck, bc, h)?
                 let hspan = pending.hspan(ck, bc, h)
                 state.error_full(
                     ck,
@@ -1742,7 +1750,7 @@ fn view_convert_in(
             None => {},
         }
     } else {
-        r = pending.use_value(ck, bc, h)?
+        r = rc.use_value(ck, bc, h)?
     }
     let own = ck.ts().dyn_type(liface, smut)?
     let view = ck.hir().add_expr(own, span, HExprKind.MakeView(hir.HMakeView {

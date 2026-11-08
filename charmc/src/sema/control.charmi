@@ -12,25 +12,42 @@ import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids
 import ids.TypeId
+import macros
 import sema.body.BodyChecker
 import sema.body.LoopCtx
 import sema.body.loop_ctx
+import sema.closures
+import sema.coerce as rc
+import sema.core
+import sema.expr
+import sema.fnbody
+import sema.helpers
+import sema.macro_check
+import sema.methods
+import sema.ops
+import sema.paths
 import sema.pattern
 import sema.pending
 import sema.pending.HId
 import sema.pending.HKind
 import sema.pending.HPatId
 import sema.pending.HStmtId
+import sema.signatures
+import sema.state
 import sema.state.Checker
 import sema.stmts
 import sema.trycoalesce
+import sema.untaken
+import sema.vecops
 import std.collections.List
+import types
 
 fn txt(ck: &mut Checker, bc: &mut BodyChecker, s: []u8) Abort!Text {
     let mk = pending.m(ck, bc)
-    pending.s(ck, bc, s)?
+    state.say(ck, s)?
     Ok(pending.end(ck, bc, mk))
 }
 
@@ -57,7 +74,7 @@ pub fn check_if(
         return pending.check_comptime_if(ck, bc, e, expected, alt_opt)  // phase 4c (D-155)
     }
     let cond = pending.cond_value(ck, bc, i.cond)?
-    let if_span = pending.kw_span(pending.span_of(ck, bc, e), 2)
+    let if_span = core.kw_span(expr.node_span(ck, e), 2)
     let dead = pending.is_foreign_false(ck, bc, cond)
     if dead {
         // `if arch.cpu_has(<another architecture's feature>)`: the `then`
@@ -94,7 +111,7 @@ pub fn check_if_branches(
     if_span: Span,
     dead: bool,
 ) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
+    let e_span = expr.node_span(ck, e)
     match (test_result, i.else_) {
         (Some(tr), Some(el)) => {
             let then = then_block(ck, bc, dead, i.then, None, None, Some(tr))?
@@ -102,7 +119,7 @@ pub fn check_if_branches(
             var ty = tr
             let h8_80 = pending.ty(ck, bc, then)
             let h8_81 = pending.ty(ck, bc, els)
-            if pending.is_never(ck, bc, h8_80) and pending.is_never(ck, bc, h8_81) {
+            if core.is_never(h8_80) and core.is_never(h8_81) {
                 ty = pending.never_t(ck, bc)
             }
             return pending.mk_if(ck, bc, ty, e_span, cond, then, Some(els), if_span)
@@ -114,7 +131,7 @@ pub fn check_if_branches(
         None => {
             var then: HId = 0
             let exp_void = match expected {
-                Some(x) => pending.is_void(ck, bc, x),
+                Some(x) => core.is_void(x),
                 None => false,
             }
             if exp_void {
@@ -123,17 +140,14 @@ pub fn check_if_branches(
             } else {
                 then = then_block(ck, bc, dead, i.then, None, None, None)?
                 let tt = pending.ty(ck, bc, then)
-                if not (pending.is_void(ck, bc, tt) or
-                    pending.is_never(ck, bc, tt) or
-                    pending.is_err(ck, bc, tt)) {
+                if not (core.is_void(tt) or core.is_never(tt) or core.is_err(tt)) {
                     let mk = pending.m(ck, bc)
-                    pending.s(
+                    state.say(
                         ck,
-                        bc,
                         "`if` without `else` must have type `void`, but its block has type `",
                     )?
-                    pending.t(ck, bc, tt)?
-                    pending.s(ck, bc, "`")?
+                    state.say_ty(ck, tt)?
+                    state.say(ck, "`")?
                     let msg = pending.end(ck, bc, mk)
                     let label = txt(ck, bc, "missing `else` branch")?
                     let help = txt(ck, bc, "add an `else` branch, or use the `if` as a statement")?
@@ -155,7 +169,7 @@ pub fn check_if_branches(
             }
             let h8_83 = pending.ty(ck, bc, then)
             let h8_84 = pending.ty(ck, bc, els)
-            if pending.is_never(ck, bc, h8_83) and pending.is_never(ck, bc, h8_84) {
+            if core.is_never(h8_83) and core.is_never(h8_84) {
                 ty = pending.never_t(ck, bc)
             } else if any_opt {
                 let ao = alt_opt ?? return Err(Abort.Internal)
@@ -174,29 +188,26 @@ pub fn check_if_branches(
     }
     let then = then_block(ck, bc, dead, i.then, None, None, None)?
     let tt = pending.ty(ck, bc, then)
-    if pending.is_never(ck, bc, tt) {
+    if core.is_never(tt) {
         let els = check_else(ck, bc, el, None, None, None)?
         let h8_86 = pending.ty(ck, bc, els)
         return pending.mk_if(ck, bc, h8_86, e_span, cond, then, Some(els), if_span)
     }
-    if pending.is_void(ck, bc, tt) or pending.is_err(ck, bc, tt) {
+    if core.is_void(tt) or core.is_err(tt) {
         // (an erroneous `then` leaves the `else` no type to follow: `Ok(..)`
         // there is no T018, decisions D-279)
-        let ex: ?TypeId = if pending.is_err(ck, bc, tt) {
+        let ex: ?TypeId = if core.is_err(tt) {
             Some(pending.err_type(ck, bc))
         } else {
             None
         }
         let els = check_else(ck, bc, el, ex, None, None)?
         let et = pending.ty(ck, bc, els)
-        if not (pending.is_void(ck, bc, et) or
-            pending.is_never(ck, bc, et) or
-            pending.is_err(ck, bc, et) or
-            pending.is_err(ck, bc, tt)) {
+        if not (core.is_void(et) or core.is_never(et) or core.is_err(et) or core.is_err(tt)) {
             let mk = pending.m(ck, bc)
-            pending.s(ck, bc, "`if` and `else` have incompatible types: `void` and `")?
-            pending.t(ck, bc, et)?
-            pending.s(ck, bc, "`")?
+            state.say(ck, "`if` and `else` have incompatible types: `void` and `")?
+            state.say_ty(ck, et)?
+            state.say(ck, "`")?
             let msg = pending.end(ck, bc, mk)
             let label = txt(ck, bc, "expected `void`")?
             let h8_87 = else_value_span(ck, bc, el)
@@ -221,7 +232,7 @@ pub fn then_block(
     test_result: ?TypeId,
 ) Abort!HId {
     if dead { bc.v().dead_foreign = bc.v.dead_foreign +% 1 }
-    let out = pending.check_block(ck, bc, b, expected, alt_opt, test_result)
+    let out = closures.check_block(ck, bc, b.i, expected, alt_opt, test_result)
     if dead { bc.v().dead_foreign = bc.v.dead_foreign -% 1 }
     out
 }
@@ -231,13 +242,13 @@ pub fn else_value_span(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId)
     match pending.node_kind(ck, bc, node) {
         Some(Kind.Block(b)) => {
             match b.tail {
-                Some(t) => return pending.span_of(ck, bc, t),
+                Some(t) => return expr.node_span(ck, t),
                 None => {},
             }
         },
         _ => {},
     }
-    pending.span_of(ck, bc, node)
+    expr.node_span(ck, node)
 }
 
 // port-partial: sema.BodyChecker.check_else (8l: against TEMP(8l) stubs)
@@ -250,13 +261,13 @@ pub fn check_else(
     alt_opt: ?TypeId,
     test_result: ?TypeId,
 ) Abort!HId {
-    let nsp = pending.span_of(ck, bc, node)
+    let nsp = expr.node_span(ck, node)
     let kind = pending.node_kind(ck, bc, node)
     match kind {
-        Some(Kind.Block(_)) => return pending.check_block(
+        Some(Kind.Block(_)) => return closures.check_block(
             ck,
             bc,
-            node,
+            node.i,
             expected,
             alt_opt,
             test_result,
@@ -294,12 +305,12 @@ pub fn check_while(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, w: ast
     bc.v().while_cond_base = pending.loops_len(ck, bc) as i64
     let cond = pending.cond_value(ck, bc, w.cond)?
     bc.v().while_cond_base = saved_base
-    let e_span = pending.span_of(ck, bc, e)
-    let node = pending.mk_while(ck, bc, e_span, cond, pending.kw_span(e_span, 5))?
+    let e_span = expr.node_span(ck, e)
+    let node = pending.mk_while(ck, bc, e_span, cond, core.kw_span(e_span, 5))?
     let h8_91 = loop_ctx(node, false, ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_91)?
+    state.oom(bc.loops().push(h8_91))?
     let h8_92 = Some(pending.void_t(ck, bc))
-    let body = pending.check_block(ck, bc, w.body, h8_92, None, None)?
+    let body = closures.check_block(ck, bc, w.body.i, h8_92, None, None)?
     _ = pending.pop_loop(ck, bc)
     pending.set_loop_body(ck, bc, node, body)
     Ok(node)
@@ -313,7 +324,7 @@ pub fn plain_select(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort
     if not bc.v.late_ct or pending.get_ct_floor(ck, bc).is_some() or not pending.has_hfn(ck, bc) {
         return Ok(false)
     }
-    var stack = List(ast.NodeId).init(pending.alloc(ck, bc))
+    var stack = List(ast.NodeId).init(ck.ds.alloc())
     let r = plain_select_walk(ck, bc, e, &mut stack)
     stack.deinit()
     r
@@ -335,7 +346,7 @@ fn plain_select_walk(
             },
             _ => {},
         }
-        if pending.is_expr_node(ck, bc, cur) { pending.push_ast_children(ck, bc, cur, stack)? }
+        if pending.is_expr_node(ck, bc, cur) { macros.ast_kids(&ck.ast, cur, stack)? }
     }
     Ok(false)
 }
@@ -344,20 +355,21 @@ fn plain_select_walk(
 /// `e` with a macro call of run-time code replaced by its expansion (D-182);
 /// None after an error (reported).
 pub fn spliced_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!?ast.NodeId {
-    var cur = pending.unparen(ck, bc, e)
+    var cur = helpers.unparen(&ck.ast, e)
     loop {
         let is_call = match pending.node_kind(ck, bc, cur) {
             Some(Kind.Call(_)) => true,
             _ => false,
         }
-        if not is_call or pending.in_comptime(ck, bc) { break }
+        if not is_call or expr.in_comptime(bc) { break }
         let msym = match pending.code_callee(ck, bc, cur)? {
             Some(m) => m,
             None => break,
         }
-        let node = pending.expand_call(ck, bc, cur, msym, "Expr")? ?? return Ok(None)
+        let node = macro_check.expand_call(ck, cur, msym, "Expr", bc.v.owner, bc.v.scope)?
+            ?? return Ok(None)
         if not pending.is_expr_node(ck, bc, node) { return Ok(None) }
-        cur = pending.unparen(ck, bc, node)
+        cur = helpers.unparen(&ck.ast, node)
     }
     Ok(Some(cur))
 }
@@ -365,14 +377,14 @@ pub fn spliced_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort
 // port-partial: sema.BodyChecker.check_for (8l: against TEMP(8l) stubs)
 pub fn check_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, f: ast.For) Abort!HId {
     if f.is_comptime and not plain_select(ck, bc, f.iter)? {
-        return pending.check_comptime_for(ck, bc, e)  // phase 4c (D-156)
+        return untaken.check_comptime_for(ck, bc, e)  // phase 4c (D-156)
     }
-    let kw = pending.kw_span(pending.span_of(ck, bc, e), 3)
+    let kw = core.kw_span(expr.node_span(ck, e), 3)
     let it = match spliced_expr(ck, bc, f.iter)? {
         Some(x) => x,
         None => {
-            let es = pending.span_of(ck, bc, e)
-            return pending.err_expr(ck, bc, es)
+            let es = expr.node_span(ck, e)
+            return expr.err_expr(ck, es)
         },
     }
     match pending.node_kind(ck, bc, it) {
@@ -399,56 +411,52 @@ pub fn check_for_range(
     b: ast.Binary,
     kw: Span,
 ) Abort!HId {
-    let op_span = b.op_span ?? pending.span_of(ck, bc, it)
-    var lo = pending.operand_value(ck, bc, b.lhs, None)?
+    let op_span = b.op_span ?? expr.node_span(ck, it)
+    var lo = rc.operand_value(ck, bc, b.lhs.i, None)?
     var hint: ?TypeId = None
     let h8_93 = pending.ty(ck, bc, lo)
-    if pending.is_int(ck, bc, h8_93) { hint = Some(pending.ty(ck, bc, lo)) }
-    var hi = pending.operand_value(ck, bc, b.rhs, hint)?
+    if core.is_int(&ck.ts, h8_93) { hint = Some(pending.ty(ck, bc, lo)) }
+    var hi = rc.operand_value(ck, bc, b.rhs.i, hint)?
     if stmts.always_diverges(ck, bc, lo)? or stmts.always_diverges(ck, bc, hi)? {
         return diverging_for2(ck, bc, e, f, lo, Some(hi))
     }
     var ty = pending.err_type(ck, bc)
     let h8_94 = pending.ty(ck, bc, lo)
     let h8_95 = pending.ty(ck, bc, hi)
-    if not pending.is_err(ck, bc, h8_94) and not pending.is_err(ck, bc, h8_95) {
-        let (l2, h2, t2) = pending.unify_operands(ck, bc, Op.DotDot, lo, hi, op_span)?
+    if not core.is_err(h8_94) and not core.is_err(h8_95) {
+        let (l2, h2, t2) = ops.unify_operands(ck, bc, Op.DotDot, lo, hi, op_span, None)?
         lo = l2
         hi = h2
         ty = t2
     }
-    if pending.is_cint(ck, bc, ty) {
+    if core.is_comptime_int(ty) {
         let h8_96 = pending.i32_t(ck, bc)
-        lo = pending.coerce(ck, bc, lo, h8_96)?
+        lo = rc.coerce(ck, bc, lo, Some(h8_96))?
         let h8_97 = pending.i32_t(ck, bc)
-        hi = pending.coerce(ck, bc, hi, h8_97)?
+        hi = rc.coerce(ck, bc, hi, Some(h8_97))?
         ty = pending.i32_t(ck, bc)
         let h8_98 = pending.ty(ck, bc, lo)
         let h8_99 = pending.ty(ck, bc, hi)
-        if pending.is_err(ck, bc, h8_98) or pending.is_err(ck, bc, h8_99) {
+        if core.is_err(h8_98) or core.is_err(h8_99) {
             ty = pending.err_type(ck, bc)
         }
     }
-    if not pending.is_err(ck, bc, ty) and not pending.is_int(ck, bc, ty) {
+    if not core.is_err(ty) and not core.is_int(&ck.ts, ty) {
         let mk = pending.m(ck, bc)
-        pending.s(ck, bc, "the bounds of a `for` range must be integers, found `")?
-        pending.t(ck, bc, ty)?
-        pending.s(ck, bc, "`")?
+        state.say(ck, "the bounds of a `for` range must be integers, found `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "`")?
         let msg = pending.end(ck, bc, mk)
         let label = txt(ck, bc, "not an integer range")?
         let mk3 = pending.m(ck, bc)
-        pending.s(
-            ck,
-            bc,
-            "`for i in a..b` counts over integers; iterate over an array or slice with ",
-        )?
-        pending.s(ck, bc, "`for x in xs` (decisions D-079, D-080)")?
+        state.say(ck, "`for i in a..b` counts over integers; iterate over an array or slice with ")?
+        state.say(ck, "`for x in xs` (decisions D-079, D-080)")?
         let help = pending.end(ck, bc, mk3)
         pending.error(ck, bc, "T007", msg, op_span, label, help)?
         ty = pending.err_type(ck, bc)
     }
     var var_ty = ty
-    if pending.is_int(ck, bc, ty) and
+    if core.is_int(&ck.ts, ty) and
         hk(ck, bc, lo, HKind.IntLit) and
         hk(ck, bc, hi, HKind.IntLit) and
         pending.int_value(ck, bc, lo) < pending.int_value(ck, bc, hi) {
@@ -483,7 +491,7 @@ fn diverging_for2(
     a: HId,
     b: ?HId,
 ) Abort!HId {
-    var xs = List(HId).init(pending.alloc(ck, bc))
+    var xs = List(HId).init(ck.ds.alloc())
     let r = diverging_for2_in(ck, bc, e, f, a, b, &mut xs)
     xs.deinit()
     r
@@ -536,10 +544,10 @@ pub fn check_for_each(
                 _ => false,
             }
             if is_ref {
-                let inner = pending.unparen(ck, bc, u.operand)
+                let inner = helpers.unparen(&ck.ast, u.operand)
                 match pending.node_kind(ck, bc, inner) {
                     Some(Kind.Call(c)) => {
-                        let callee0 = pending.unparen(ck, bc, c.callee)
+                        let callee0 = helpers.unparen(&ck.ast, c.callee)
                         match is_field_named(ck, bc, callee0, "enumerate") {
                             Some(fl) => return ref_enumerate_error(ck, bc, e, f, u.op, fl, c),
                             None => {},
@@ -550,7 +558,7 @@ pub fn check_for_each(
             }
         },
         Some(Kind.Call(c)) => {
-            let callee = pending.unparen(ck, bc, c.callee)
+            let callee = helpers.unparen(&ck.ast, c.callee)
             match is_field_named(ck, bc, callee, "enumerate") {
                 Some(fl) => {
                     is_enumerate = true
@@ -559,13 +567,12 @@ pub fn check_for_each(
                         let msg = txt(ck, bc, "`enumerate()` takes no arguments")?
                         let mk2 = pending.m(ck, bc)
                         pending.n(ck, bc, c.args.len as i128)?
-                        pending.s(
+                        state.say(
                             ck,
-                            bc,
-                            if c.args.len == 1 { " argument given" } else { " arguments given" },
+                            (if c.args.len == 1 { " argument given" } else { " arguments given" }),
                         )?
                         let label = pending.end(ck, bc, mk2)
-                        let h8_102 = pending.span_of(ck, bc, it)
+                        let h8_102 = expr.node_span(ck, it)
                         pending.error(ck, bc, "T002", msg, h8_102, label, EMPTY)?
                         pending.infer_unused_args(ck, bc, it)?
                     }
@@ -578,14 +585,14 @@ pub fn check_for_each(
     var h = pending.check_expr(ck, bc, src, None)?
     let h8_103 = pending.ty(ck, bc, h)
     let h8_104 = pending.ty(ck, bc, h)
-    if not pending.is_err(ck, bc, h8_103) and not pending.is_never(ck, bc, h8_104) {
-        h = pending.materialize(ck, bc, h, None)?
+    if not core.is_err(h8_103) and not core.is_never(h8_104) {
+        h = rc.materialize(ck, bc, h, None)?
     }
     let ty = pending.ty(ck, bc, h)
-    if pending.is_err(ck, bc, ty) { return failed_for(ck, bc, e, f) }
+    if core.is_err(ty) { return failed_for(ck, bc, e, f) }
     if stmts.always_diverges(ck, bc, h)? { return diverging_for2(ck, bc, e, f, h, None) }
     let h8_105 = pending.hspan(ck, bc, h)
-    if pending.vector_not_iterable(ck, bc, h, "iterate over", h8_105)? {
+    if vecops.vector_not_iterable(ck, bc, h, "iterate over", h8_105)? {
         return failed_for(ck, bc, e, f)  // T043 (spec 3.6)
     }
     var kind = pending.ForKind.Array
@@ -597,26 +604,26 @@ pub fn check_for_each(
             kind = pending.ForKind.Array
             elem = el
             // By value: a non-copyable array is moved into the loop.
-            h = pending.use_value(ck, bc, h)?
+            h = rc.use_value(ck, bc, h)?
         },
         pending.ForShape.RefArray(el, mut_, pointee) => {
             elem = el
             if mut_ {
                 kind = pending.ForKind.Mut
                 mode = pending.ForMode.Mut
-                if pending.is_place(ck, bc, h) {
+                if hir.is_place(&ck.hir, &ck.ts, h) {
                     // A `&mut` place is reborrowed for the loop (D-006), so
                     // it stays usable afterwards; that needs unique access
                     // to the place holding it (D-014).
-                    match pending.unique_reason(ck, bc, h)? {
+                    match methods.unique_reason(ck, bc, h)? {
                         Some(reason) => {
                             let mk = pending.m(ck, bc)
-                            pending.s(ck, bc, "cannot iterate mutably through `")?
-                            pending.path_str(ck, bc, h)?
-                            pending.s(ck, bc, "`")?
+                            state.say(ck, "cannot iterate mutably through `")?
+                            paths.path_str(ck, h)?
+                            state.say(ck, "`")?
                             let msg = pending.end(ck, bc, mk)
                             let d = pending.mk_deref(ck, bc, pointee, hsp, h)?
-                            let help = pending.mutability_help(ck, bc, d)?
+                            let help = methods.mutability_help(ck, bc, d)?
                             pending.error(ck, bc, "T006", msg, hsp, reason, help)?
                         },
                         None => {},
@@ -637,7 +644,7 @@ pub fn check_for_each(
                 // A `[]mut T` is read through a shared reborrow, so it stays
                 // usable (phase 5b).
                 let st = pending.slice_type(ck, bc, el, false)?
-                h = pending.coerce(ck, bc, h, st)?
+                h = rc.coerce(ck, bc, h, Some(st))?
             }
         },
         pending.ForShape.Tokens => {
@@ -645,7 +652,7 @@ pub fn check_for_each(
             // D-173); each iteration counts against the eval quota.
             kind = pending.ForKind.Tokens
             elem = pending.token_tree_t(ck, bc)?
-            h = pending.use_value(ck, bc, h)?
+            h = rc.use_value(ck, bc, h)?
         },
         pending.ForShape.Other => {
             match check_for_protocol(ck, bc, e, f, kw, h, ty, is_enumerate)? {
@@ -654,38 +661,35 @@ pub fn check_for_each(
             }
             let ct = pending.closed_or_self(ck, bc, ty)
             let mk0 = pending.m(ck, bc)
-            pending.s(ck, bc, "iterating over a value of type `")?
-            pending.t(ck, bc, ty)?
-            pending.s(ck, bc, "`")?
+            state.say(ck, "iterating over a value of type `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`")?
             let what0 = pending.end(ck, bc, mk0)
             if pending.constrained_misuse_text(ck, bc, ct, what0, hsp)? {
                 return failed_for(ck, bc, e, f)  // phase 4g (D-199)
             }
             let mk = pending.m(ck, bc)
-            pending.s(ck, bc, "cannot iterate ")?
-            pending.s(ck, bc, if is_enumerate { "`enumerate()` on" } else { "over" })?
-            pending.s(ck, bc, " a value of type `")?
-            pending.t(ck, bc, ty)?
-            pending.s(ck, bc, "`")?
+            state.say(ck, "cannot iterate ")?
+            state.say(ck, (if is_enumerate { "`enumerate()` on" } else { "over" }))?
+            state.say(ck, " a value of type `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`")?
             let msg = pending.end(ck, bc, mk)
             let label = txt(ck, bc, "not an array, slice or range")?
             let mk3 = pending.m(ck, bc)
-            pending.s(
+            state.say(
                 ck,
-                bc,
                 "a `for` loop iterates over an integer range `a..b`, an array `[N]T` (by value), ",
             )?
-            pending.s(
+            state.say(
                 ck,
-                bc,
                 "a slice `[]T`, `&xs` / `&mut xs` of an array, an iterator (a type with `next(self: ",
             )?
-            pending.s(
+            state.say(
                 ck,
-                bc,
                 "&mut Self) ?X`, or `&mut it`), or a drain (`next(self: Self)` returning an enum ",
             )?
-            pending.s(ck, bc, "`Item(X, Self)` / `Done(D)`) (decisions D-079, D-080, D-244)")?
+            state.say(ck, "`Item(X, Self)` / `Done(D)`) (decisions D-079, D-080, D-244)")?
             let help = pending.end(ck, bc, mk3)
             pending.error(ck, bc, "T001", msg, hsp, label, help)?
             return failed_for(ck, bc, e, f)
@@ -716,14 +720,14 @@ pub fn for_protocol_kind(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abo
         None => return Ok(None),
     }
     let err = pending.err_type(ck, bc)
-    if not pending.ensure_declared(ck, bc, asym)? or not pending.fn_has_hfn(ck, bc, asym) {
+    if not signatures.ensure_declared(ck, asym, None)? or not pending.fn_has_hfn(ck, bc, asym) {
         return Ok(Some(pending.proto(pending.ProtoKind.Bad, err, err, base)))
     }
     let ret = pending.fn_ret(ck, bc, asym)
     let nparams = pending.fn_param_count(ck, bc, asym)
     if pending.fn_self_is_mut(ck, bc, asym) and
         nparams == 1 and
-        pending.is_option(ck, bc, ret) and
+        types.is_option(&ck.ts, ret) and
         pending.is_enum(ck, bc, ret) {
         match pending.variant_payload_at(ck, bc, ret, 0) {
             Some(payload) => return Ok(
@@ -737,11 +741,8 @@ pub fn for_protocol_kind(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abo
         nparams == 1 and
         pending.is_enum(ck, bc, ret) and
         not pending.is_builtin_enum(ck, bc, ret) and
-        pending.variant_count(ck, bc, ret) == 2 {
-        match (
-            pending.variant_index(ck, bc, ret, "Item"),
-            pending.variant_index(ck, bc, ret, "Done"),
-        ) {
+        types.variant_count(&ck.ts, ret) == 2 {
+        match (ck.ts.variant_index(ret, "Item"), ck.ts.variant_index(ret, "Done")) {
             (Some(ii), Some(di)) => {
                 let item = pending.variant_payload_at(ck, bc, ret, ii)
                 let done = pending.variant_payload_at(ck, bc, ret, di)
@@ -772,17 +773,15 @@ pub fn for_protocol_kind(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abo
 
 fn proto_help(ck: &mut Checker, bc: &mut BodyChecker) Abort!Text {
     let mk = pending.m(ck, bc)
-    pending.s(
+    state.say(
         ck,
-        bc,
         "an iterator declares `fn next(self: &mut Self) ?X` (iterate it by value or as `&mut it`); a ",
     )?
-    pending.s(
+    state.say(
         ck,
-        bc,
         "drain declares `fn next(self: Self) Step` with `Step = enum { Item(X, Self), Done(D) }` ",
     )?
-    pending.s(ck, bc, "(decisions D-244)")?
+    state.say(ck, "(decisions D-244)")?
     Ok(pending.end(ck, bc, mk))
 }
 
@@ -812,9 +811,9 @@ pub fn check_for_protocol(
     match kind {
         pending.ProtoKind.Bad => {
             let mk = pending.m(ck, bc)
-            pending.s(ck, bc, "cannot iterate over a value of type `")?
-            pending.t(ck, bc, ty)?
-            pending.s(ck, bc, "`: its `next` fits no `for` protocol")?
+            state.say(ck, "cannot iterate over a value of type `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`: its `next` fits no `for` protocol")?
             let msg = pending.end(ck, bc, mk)
             let label = txt(ck, bc, "`next` has the wrong signature")?
             let help = proto_help(ck, bc)?
@@ -825,18 +824,17 @@ pub fn check_for_protocol(
     }
     if is_enumerate {
         let mk = pending.m(ck, bc)
-        pending.s(ck, bc, "`enumerate()` on an iterator (`")?
-        pending.t(ck, bc, ty)?
-        pending.s(ck, bc, "`) is not supported in v1")?
+        state.say(ck, "`enumerate()` on an iterator (`")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "`) is not supported in v1")?
         let msg = pending.end(ck, bc, mk)
         let label = txt(ck, bc, "an iterator, not an array or slice")?
         let mk3 = pending.m(ck, bc)
-        pending.s(
+        state.say(
             ck,
-            bc,
             "count the elements yourself: `var i: usize = 0` before the loop, `i += 1` in it ",
         )?
-        pending.s(ck, bc, "(decisions D-244)")?
+        state.say(ck, "(decisions D-244)")?
         let help = pending.end(ck, bc, mk3)
         pending.error(ck, bc, "T001", msg, hsp, label, help)?
         return Ok(Some(failed_for(ck, bc, e, f)?))
@@ -848,28 +846,28 @@ pub fn check_for_protocol(
     let is_ref = pending.ref_pointee(ck, bc, ty).is_some()
     if is_iter and not is_ref and pending.is_linear(ck, bc, ty) {
         let mk = pending.m(ck, bc)
-        pending.s(ck, bc, "cannot iterate over the linear iterator `")?
-        pending.t(ck, bc, ty)?
-        pending.s(ck, bc, "` by value")?
+        state.say(ck, "cannot iterate over the linear iterator `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "` by value")?
         let msg = pending.end(ck, bc, mk)
         let label = txt(ck, bc, "a linear iterator would be dropped by the loop")?
         let help = txt(ck, bc, "iterate `&mut it` and consume it afterwards (decisions D-244)")?
         pending.error(ck, bc, "T001", msg, hsp, label, help)?
         return Ok(Some(failed_for(ck, bc, e, f)?))
     }
-    if is_ref and pending.is_place(ck, bc, h) {
+    if is_ref and hir.is_place(&ck.hir, &ck.ts, h) {
         // A `&mut it` place is reborrowed for the loop, so it stays usable
         // afterwards (as for `&mut [N]T`, D-080).
         let pointee = pending.ref_pointee(ck, bc, ty) ?? return Err(Abort.Internal)
-        match pending.unique_reason(ck, bc, h)? {
+        match methods.unique_reason(ck, bc, h)? {
             Some(reason) => {
                 let mk = pending.m(ck, bc)
-                pending.s(ck, bc, "cannot iterate mutably through `")?
-                pending.path_str(ck, bc, h)?
-                pending.s(ck, bc, "`")?
+                state.say(ck, "cannot iterate mutably through `")?
+                paths.path_str(ck, h)?
+                state.say(ck, "`")?
                 let msg = pending.end(ck, bc, mk)
                 let d = pending.mk_deref(ck, bc, pointee, hsp, h)?
-                let help = pending.mutability_help(ck, bc, d)?
+                let help = methods.mutability_help(ck, bc, d)?
                 pending.error(ck, bc, "T006", msg, hsp, reason, help)?
             },
             None => {},
@@ -877,21 +875,21 @@ pub fn check_for_protocol(
         let d2 = pending.mk_deref(ck, bc, pointee, hsp, h)?
         h = pending.mk_addr_of(ck, bc, ty, hsp, d2, true)?
     } else {
-        h = pending.use_value(ck, bc, h)?
+        h = rc.use_value(ck, bc, h)?
     }
     var loop_ty = pending.void_t(ck, bc)
     var done_ty = pending.void_t(ck, bc)
     let is_drain = not is_iter
     if is_drain {
-        let di = pending.variant_index(ck, bc, ret, "Done") ?? return Err(Abort.Internal)
+        let di = ck.ts.variant_index(ret, "Done") ?? return Err(Abort.Internal)
         let dp = pending.variant_payload_at(ck, bc, ret, di) ?? return Err(Abort.Internal)
         done_ty = dp
         loop_ty = dp
     }
-    let e_span = pending.span_of(ck, bc, e)
-    let body_span = pending.span_of(ck, bc, f.body)
+    let e_span = expr.node_span(ck, e)
+    let body_span = expr.node_span(ck, f.body)
     let body_end = pending.block_end_span(ck, bc, f.body)
-    let p_span = pending.span_of(ck, bc, f.pattern)
+    let p_span = expr.node_span(ck, f.pattern)
     let h8_106 = pending.void_t(ck, bc)
     let empty = pending.mk_block(ck, bc, h8_106, body_span, None, None, body_end)?
     let wild = pending.mk_pat_wild_err(ck, bc, p_span)?
@@ -919,7 +917,7 @@ pub fn check_for_protocol(
     let call = pending.mk_ast_hidden_next_call(ck, bc, hsp)?
     let scrut = pending.check_expr(ck, bc, call, None)?
     let h8_107 = pending.ty(ck, bc, scrut)
-    if pending.is_err(ck, bc, h8_107) {
+    if core.is_err(h8_107) {
         bc.v().scope = saved_scope
         return Ok(Some(failed_for(ck, bc, e, f)?))
     }
@@ -931,21 +929,21 @@ pub fn check_for_protocol(
         let label = txt(ck, bc, "not supported yet")?
         let help = txt(ck, bc, "match on the element in the loop body (decisions D-068)")?
         pending.error(ck, bc, "T015", msg, p_span, label, help)?
-        pending.bind_error_names(ck, bc, p)?
+        pattern.bind_error_names(ck, bc, p)?
     } else {
         let saved = pattern.begin_pattern(ck, bc, None)?
-        pat = pending.check_pat(ck, bc, p, elem, pending.ForMode.Value)?
+        pat = pattern.check_pat(ck, bc, p, elem, pending.ForMode.Value)?
         let _ = pattern.end_pattern(ck, bc, saved)?
         stmts.check_irrefutable(ck, bc, p, pat, elem, "`for`")?
     }
     pending.set_for_pattern(ck, bc, node, pat, None)
     let h8_108 = loop_ctx(node, false, ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_108)?
+    state.oom(bc.loops().push(h8_108))?
     let h8_109 = Some(pending.void_t(ck, bc))
-    let body = pending.check_block(ck, bc, f.body, h8_109, None, None)?
+    let body = closures.check_block(ck, bc, f.body.i, h8_109, None, None)?
     _ = pending.pop_loop(ck, bc)
     let sp = e_span
-    var arms = List(pending.Arm).init(pending.alloc(ck, bc))
+    var arms = List(pending.Arm).init(ck.ds.alloc())
     let r = protocol_arms(
         ck,
         bc,
@@ -996,16 +994,16 @@ fn protocol_arms(
     kw: Span,
 ) Abort!void {
     if is_iter {
-        let some = pending.variant_index(ck, bc, ret, "Some") ?? return Err(Abort.Internal)
-        let none = pending.variant_index(ck, bc, ret, "None") ?? return Err(Abort.Internal)
+        let some = ck.ts.variant_index(ret, "Some") ?? return Err(Abort.Internal)
+        let none = ck.ts.variant_index(ret, "None") ?? return Err(Abort.Internal)
         let p1 = pending.mk_pat_variant(ck, bc, p_span, ret, some, Some(pat))?
         pending.push_arm(arms, pending.arm(p1, body, sp))?
         let p2 = pending.mk_pat_variant(ck, bc, sp, ret, none, None)?
         let brk = pending.mk_break(ck, bc, sp, None, node)?
         pending.push_arm(arms, pending.arm(p2, brk, sp))?
     } else {
-        let ii = pending.variant_index(ck, bc, ret, "Item") ?? return Err(Abort.Internal)
-        let di2 = pending.variant_index(ck, bc, ret, "Done") ?? return Err(Abort.Internal)
+        let ii = ck.ts.variant_index(ret, "Item") ?? return Err(Abort.Internal)
+        let di2 = ck.ts.variant_index(ret, "Done") ?? return Err(Abort.Internal)
         let item_ty = pending.variant_payload_at(ck, bc, ret, ii) ?? return Err(Abort.Internal)
         let rest = pending.new_local(ck, bc, "rest of the drain", base, false, hsp)?
         let rb = pending.mk_pat_bind(ck, bc, hsp, base, rest)?
@@ -1046,7 +1044,7 @@ pub fn ref_enumerate_error(
     let base = pending.check_expr(ck, bc, callee.base, None)?
     pending.infer_args(ck, bc, Some(call.args))?
     let bty = pending.ty(ck, bc, base)
-    if not pending.is_err(ck, bc, bty) {
+    if not core.is_err(bty) {
         let is_mut = match op {
             Op.RefMut => true,
             _ => false,
@@ -1057,31 +1055,31 @@ pub fn ref_enumerate_error(
         if hk(ck, bc, base, HKind.LocalRef) {
             pending.local_name(ck, bc, base)?
         } else {
-            pending.s(ck, bc, "xs")?
+            state.say(ck, "xs")?
         }
         let xs = pending.end(ck, bc, mk0)
         let mk = pending.m(ck, bc)
-        pending.s(ck, bc, "no method named `enumerate` on type `")?
-        pending.t(ck, bc, bty)?
-        pending.s(ck, bc, "`")?
+        state.say(ck, "no method named `enumerate` on type `")?
+        state.say_ty(ck, bty)?
+        state.say(ck, "`")?
         let msg = pending.end(ck, bc, mk)
         let label = txt(ck, bc, "method not found")?
         let mk3 = pending.m(ck, bc)
-        pending.s(ck, bc, "`")?
-        pending.s(ck, bc, amp)?
+        state.say(ck, "`")?
+        state.say(ck, amp)?
         pending.push_text(ck, bc, xs)?
-        pending.s(ck, bc, ".enumerate()` means `")?
-        pending.s(ck, bc, amp)?
-        pending.s(ck, bc, "(")?
+        state.say(ck, ".enumerate()` means `")?
+        state.say(ck, amp)?
+        state.say(ck, "(")?
         pending.push_text(ck, bc, xs)?
-        pending.s(ck, bc, ".enumerate())`, since method calls bind tighter than `")?
-        pending.s(ck, bc, ops)?
-        pending.s(ck, bc, "`; write `(")?
-        pending.s(ck, bc, amp)?
+        state.say(ck, ".enumerate())`, since method calls bind tighter than `")?
+        state.say(ck, ops)?
+        state.say(ck, "`; write `(")?
+        state.say(ck, amp)?
         pending.push_text(ck, bc, xs)?
-        pending.s(ck, bc, ").enumerate()` to enumerate through a reference, or `")?
+        state.say(ck, ").enumerate()` to enumerate through a reference, or `")?
         pending.push_text(ck, bc, xs)?
-        pending.s(ck, bc, ".enumerate()` (decisions D-080)")?
+        state.say(ck, ".enumerate()` (decisions D-080)")?
         let help = pending.end(ck, bc, mk3)
         pending.error(ck, bc, "N004", msg, callee.name_span, label, help)?
     }
@@ -1092,19 +1090,19 @@ pub fn ref_enumerate_error(
 /// The iterable is erroneous: still check the body (with error-typed
 /// bindings, so nothing cascades).
 pub fn failed_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, f: ast.For) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
+    let e_span = expr.node_span(ck, e)
     let saved_scope = bc.v.scope
     pending.push_scope(ck, bc)?
-    pending.bind_error_names(ck, bc, f.pattern)?
+    pattern.bind_error_names(ck, bc, f.pattern)?
     let fl = pending.mk_bool_lit(ck, bc, e_span, false)?
-    let node = pending.mk_while(ck, bc, e_span, fl, pending.kw_span(e_span, 3))?
+    let node = pending.mk_while(ck, bc, e_span, fl, core.kw_span(e_span, 3))?
     let h8_112 = loop_ctx(node, false, ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_112)?
+    state.oom(bc.loops().push(h8_112))?
     let h8_113 = Some(pending.void_t(ck, bc))
-    _ = pending.check_block(ck, bc, f.body, h8_113, None, None)?
+    _ = closures.check_block(ck, bc, f.body.i, h8_113, None, None)?
     _ = pending.pop_loop(ck, bc)
     bc.v().scope = saved_scope
-    pending.err_expr(ck, bc, e_span)
+    expr.err_expr(ck, e_span)
 }
 
 // port-partial: sema.BodyChecker.diverging_for (8l: against TEMP(8l) stubs)
@@ -1117,8 +1115,8 @@ pub fn diverging_for(
     f: ast.For,
     exprs: []HId,
 ) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
-    var sts = List(HStmtId).init(pending.alloc(ck, bc))
+    let e_span = expr.node_span(ck, e)
+    var sts = List(HStmtId).init(ck.ds.alloc())
     let r = diverging_for_in(ck, bc, e_span, f, exprs, &mut sts)
     sts.deinit()
     r
@@ -1137,8 +1135,8 @@ fn diverging_for_in(
         var x = exprs[i]
         let h8_114 = pending.ty(ck, bc, x)
         let h8_115 = pending.ty(ck, bc, x)
-        if not pending.is_err(ck, bc, h8_114) and not pending.is_never(ck, bc, h8_115) {
-            x = pending.materialize(ck, bc, x, None)?
+        if not core.is_err(h8_114) and not core.is_never(h8_115) {
+            x = rc.materialize(ck, bc, x, None)?
         }
         let h8_116 = pending.hspan(ck, bc, x)
         let st = pending.mk_expr_stmt(ck, bc, h8_116, x)?
@@ -1152,19 +1150,19 @@ fn diverging_for_in(
     // like `let (a, b) = return 1` (D-063).
     let p = f.pattern
     if pending.has_or_pattern(ck, bc, p) {
-        pending.bind_error_names(ck, bc, p)?
+        pattern.bind_error_names(ck, bc, p)?
     } else {
         let pty = stmts.never_pattern_type(ck, bc, p)?
         let saved = pattern.begin_pattern(ck, bc, None)?
-        _ = pending.check_pat(ck, bc, p, pty, pending.ForMode.Value)?
+        _ = pattern.check_pat(ck, bc, p, pty, pending.ForMode.Value)?
         let _ = pattern.end_pattern(ck, bc, saved)?
     }
     let fl = pending.mk_bool_lit(ck, bc, e_span, false)?
-    let node = pending.mk_while(ck, bc, e_span, fl, pending.kw_span(e_span, 3))?
+    let node = pending.mk_while(ck, bc, e_span, fl, core.kw_span(e_span, 3))?
     let h8_117 = loop_ctx(node, false, ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_117)?
+    state.oom(bc.loops().push(h8_117))?
     let h8_118 = Some(pending.void_t(ck, bc))
-    _ = pending.check_block(ck, bc, f.body, h8_118, None, None)?
+    _ = closures.check_block(ck, bc, f.body.i, h8_118, None, None)?
     _ = pending.pop_loop(ck, bc)
     bc.v().scope = saved_scope
     let h8_119 = pending.never_t(ck, bc)
@@ -1189,7 +1187,7 @@ pub fn finish_for(
     is_enumerate: bool,
     var_ty: ?TypeId,
 ) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
+    let e_span = expr.node_span(ck, e)
     let wild0 = pending.mk_pat_wild_err(ck, bc, e_span)?
     let h8_120 = pending.void_t(ck, bc)
     let empty = pending.mk_block(ck, bc, h8_120, e_span, None, None, e_span)?
@@ -1214,7 +1212,7 @@ pub fn finish_for(
     let saved_scope = bc.v.scope
     pending.push_scope(ck, bc)?
     let p = f.pattern
-    let p_span = pending.span_of(ck, bc, p)
+    let p_span = expr.node_span(ck, p)
     var pat = pending.mk_pat_wild_err(ck, bc, p_span)?
     var index_pat: ?HPatId = None
     if pending.has_or_pattern(ck, bc, p) {
@@ -1222,7 +1220,7 @@ pub fn finish_for(
         let label = txt(ck, bc, "not supported yet")?
         let help = txt(ck, bc, "match on the element in the loop body (decisions D-068)")?
         pending.error(ck, bc, "T015", msg, p_span, label, help)?
-        pending.bind_error_names(ck, bc, p)?
+        pattern.bind_error_names(ck, bc, p)?
     } else if is_enumerate {
         let pair = match pending.node_kind(ck, bc, p) {
             Some(Kind.TuplePat(tp)) => if tp.elems.len == 2 { Some(tp) } else { None },
@@ -1234,8 +1232,8 @@ pub fn finish_for(
                 let p1 = pending.range_at(ck, bc, tp.elems, 1)
                 let saved = pattern.begin_pattern(ck, bc, None)?
                 let h8_121 = pending.usize_t(ck, bc)
-                let ip = pending.check_pat(ck, bc, p0, h8_121, pending.ForMode.Value)?
-                pat = pending.check_pat(ck, bc, p1, elem, mode)?
+                let ip = pattern.check_pat(ck, bc, p0, h8_121, pending.ForMode.Value)?
+                pat = pattern.check_pat(ck, bc, p1, elem, mode)?
                 let _ = pattern.end_pattern(ck, bc, saved)?
                 let ut = pending.usize_t(ck, bc)
                 stmts.check_irrefutable(ck, bc, p0, ip, ut, "`for`")?
@@ -1255,20 +1253,20 @@ pub fn finish_for(
                     "write `for (i, x) in xs.enumerate()`; `i` is the `usize` index (decisions D-080)",
                 )?
                 pending.error(ck, bc, "T016", msg, p_span, label, help)?
-                pending.bind_error_names(ck, bc, p)?
+                pattern.bind_error_names(ck, bc, p)?
             },
         }
     } else {
         let saved = pattern.begin_pattern(ck, bc, None)?
-        pat = pending.check_pat(ck, bc, p, pat_ty, mode)?
+        pat = pattern.check_pat(ck, bc, p, pat_ty, mode)?
         let _ = pattern.end_pattern(ck, bc, saved)?
         stmts.check_irrefutable(ck, bc, p, pat, pat_ty, "`for`")?
     }
     pending.set_for_pattern(ck, bc, node, pat, index_pat)
     let h8_122 = loop_ctx(node, false, ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_122)?
+    state.oom(bc.loops().push(h8_122))?
     let h8_123 = Some(pending.void_t(ck, bc))
-    let body = pending.check_block(ck, bc, f.body, h8_123, None, None)?
+    let body = closures.check_block(ck, bc, f.body.i, h8_123, None, None)?
     _ = pending.pop_loop(ck, bc)
     bc.v().scope = saved_scope
     pending.set_loop_body(ck, bc, node, body)
@@ -1283,23 +1281,21 @@ pub fn check_loop(
     l: ast.Loop,
     expected: ?TypeId,
 ) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
-    let node = pending.mk_loop(ck, bc, e_span, pending.kw_span(e_span, 4))?
+    let e_span = expr.node_span(ck, e)
+    let node = pending.mk_loop(ck, bc, e_span, core.kw_span(e_span, 4))?
     var exp = expected
     match exp {
         Some(x) => {
-            if pending.is_void(ck, bc, x) or
-                pending.is_err(ck, bc, x) or
-                pending.is_never(ck, bc, x) {
+            if core.is_void(x) or core.is_err(x) or core.is_never(x) {
                 exp = None
             }
         },
         None => {},
     }
     let h8_124 = loop_ctx(node, true, exp ?? ids.NONE, pending.block_defers_len(ck, bc))
-    pending.push_loop(ck, bc, h8_124)?
+    state.oom(bc.loops().push(h8_124))?
     let h8_125 = Some(pending.void_t(ck, bc))
-    let body = pending.check_block(ck, bc, l.body, h8_125, None, None)?
+    let body = closures.check_block(ck, bc, l.body.i, h8_125, None, None)?
     let ctx = pending.pop_loop(ck, bc) ?? return Err(Abort.Internal)
     pending.set_loop_body(ck, bc, node, body)
     if not ctx.has_break {
@@ -1328,17 +1324,16 @@ pub fn defer_exit_error(
     span: Span,
 ) Abort!void {
     let mk = pending.m(ck, bc)
-    pending.s(ck, bc, what_)?
-    pending.s(ck, bc, " cannot leave a `defer` block")?
+    state.say(ck, what_)?
+    state.say(ck, " cannot leave a `defer` block")?
     let msg = pending.end(ck, bc, mk)
     let label = txt(ck, bc, "jumps out of the deferred block")?
     let mk3 = pending.m(ck, bc)
-    pending.s(
+    state.say(
         ck,
-        bc,
         "a deferred block runs while its scope is being left, so it must run to its end; ",
     )?
-    pending.s(ck, bc, "move the early exit out of the `defer` (decisions D-081)")?
+    state.say(ck, "move the early exit out of the `defer` (decisions D-081)")?
     let help = pending.end(ck, bc, mk3)
     pending.error(ck, bc, "T024", msg, span, label, help)
 }
@@ -1372,22 +1367,17 @@ pub fn errdefer_exit_error(
 ) Abort!void {
     let kw = pending.get_errdefer_kw(ck, bc) ?? return Err(Abort.Internal)
     let mk = pending.m(ck, bc)
-    pending.s(ck, bc, what_)?
-    pending.s(ck, bc, " cannot leave an `errdefer`")?
+    state.say(ck, what_)?
+    state.say(ck, " cannot leave an `errdefer`")?
     let msg = pending.end(ck, bc, mk)
     let label = txt(ck, bc, "jumps out of the `errdefer`")?
     let sec = txt(ck, bc, "in this `errdefer`")?
     let mk3 = pending.m(ck, bc)
-    pending.s(
+    state.say(
         ck,
-        bc,
         "an `errdefer` runs while its scope is being left by an error exit, so its call must run ",
     )?
-    pending.s(
-        ck,
-        bc,
-        "to its end; handle the failure inside the cleanup function (decisions D-290)",
-    )?
+    state.say(ck, "to its end; handle the failure inside the cleanup function (decisions D-290)")?
     let help = pending.end(ck, bc, mk3)
     pending.error2(ck, bc, "T038", msg, span, label, kw, sec, help)
 }
@@ -1426,28 +1416,19 @@ pub fn check_nested_defer_jump(
     }
     let p = pend ?? return Ok({})
     let mk = pending.m(ck, bc)
-    pending.s(ck, bc, what_)?
-    pending.s(ck, bc, " cannot run a nested `defer` inside a `defer` block")?
+    state.say(ck, what_)?
+    state.say(ck, " cannot run a nested `defer` inside a `defer` block")?
     let msg = pending.end(ck, bc, mk)
     let label = txt(ck, bc, "this jump would run the nested deferred block")?
     let sec = txt(ck, bc, "this `defer` is pending here")?
     let mk3 = pending.m(ck, bc)
-    pending.s(
+    state.say(
         ck,
-        bc,
         "inside a deferred block, a nested `defer` may only run at the normal end of its ",
     )?
-    pending.s(
-        ck,
-        bc,
-        "block, since every jump would copy it again (decisions D-082); run that code ",
-    )?
-    pending.s(
-        ck,
-        bc,
-        "explicitly before the jump, or move the loop into a function and call it from ",
-    )?
-    pending.s(ck, bc, "the `defer`")?
+    state.say(ck, "block, since every jump would copy it again (decisions D-082); run that code ")?
+    state.say(ck, "explicitly before the jump, or move the loop into a function and call it from ")?
+    state.say(ck, "the `defer`")?
     let help = pending.end(ck, bc, mk3)
     pending.error2(ck, bc, "T025", msg, span, label, p, sec, help)
 }
@@ -1460,22 +1441,21 @@ pub fn in_while_cond(ck: &mut Checker, bc: &mut BodyChecker, what_: []u8, span: 
         return Ok(false)
     }
     let mk = pending.m(ck, bc)
-    pending.s(ck, bc, what_)?
-    pending.s(ck, bc, " in the condition of a `while` loop")?
+    state.say(ck, what_)?
+    state.say(ck, " in the condition of a `while` loop")?
     let msg = pending.end(ck, bc, mk)
     let label = txt(ck, bc, "in the `while` condition")?
     let mk3 = pending.m(ck, bc)
-    pending.s(ck, bc, "the condition is evaluated outside the loop body, so ")?
+    state.say(ck, "the condition is evaluated outside the loop body, so ")?
     let h8_4: []u8 = if pending.loops_len(ck, bc) > 0 {
         "it would leave the enclosing loop, not this `while`"
     } else {
         "it cannot leave this `while`"
     }
-    pending.s(ck, bc, h8_4)?
-    pending.s(ck, bc, "; test inside a ")?
-    pending.s(
+    state.say(ck, h8_4)?
+    state.say(ck, "; test inside a ")?
+    state.say(
         ck,
-        bc,
         "`loop` instead: `let c = cond ?? break`, then `if not c { break }` (decisions D-112)",
     )?
     let help = pending.end(ck, bc, mk3)
@@ -1492,33 +1472,33 @@ fn infer_opt(ck: &mut Checker, bc: &mut BodyChecker, v: ?ast.NodeId) Abort!void 
 
 // port-partial: sema.BodyChecker.check_break (8l: against TEMP(8l) stubs)
 pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast.Break) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
-    let kw = pending.kw_span(e_span, 5)
+    let e_span = expr.node_span(ck, e)
+    let kw = core.kw_span(e_span, 5)
     if in_while_cond(ck, bc, "`break`", kw)? {
         infer_opt(ck, bc, b.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if leaves_defer(ck, bc) {
         defer_exit_error(ck, bc, "`break`", e_span)?
         infer_opt(ck, bc, b.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if leaves_errdefer(ck, bc) {
         errdefer_exit_error(ck, bc, "`break`", kw)?
         infer_opt(ck, bc, b.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if leaves_comptime(ck, bc) {
-        pending.comptime_exit_error(ck, bc, "`break`", kw)?
+        expr.comptime_exit_error(ck, "`break`", kw)?
         infer_opt(ck, bc, b.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if pending.loops_len(ck, bc) == 0 {
         let msg = txt(ck, bc, "`break` outside of a loop")?
         let label = txt(ck, bc, "not inside a loop")?
         pending.error(ck, bc, "T011", msg, e_span, label, EMPTY)?
         infer_opt(ck, bc, b.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     var ctx = pending.loop_top(ck, bc) ?? return Err(Abort.Internal)
     check_nested_defer_jump(ck, bc, "`break`", ctx, kw)?
@@ -1528,27 +1508,21 @@ pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast
         let msg = txt(ck, bc, "linear value `the drain` is not fully consumed on this path")?
         let label = txt(ck, bc, "`break` leaves the drain here")?
         let mk = pending.m(ck, bc)
-        pending.s(
+        state.say(
             ck,
-            bc,
             "a drain `for` takes every element: leaving it early (`break`, `return`, `?`) keeps ",
         )?
-        pending.s(
+        state.say(
             ck,
-            bc,
             "the rest of the drain alive; to keep some elements, take them with `pop()` / ",
         )?
-        pending.s(
-            ck,
-            bc,
-            "`remove()` instead, or hand each one to a function with `drain_each(f)` ",
-        )?
-        pending.s(ck, bc, "(decisions D-244)")?
+        state.say(ck, "`remove()` instead, or hand each one to a function with `drain_each(f)` ")?
+        state.say(ck, "(decisions D-244)")?
         let note = pending.end(ck, bc, mk)
         let sec = txt(ck, bc, "the drain created here")?
         let h8_129 = pending.for_iterable_span(ck, bc, ctx.node)
         pending.error_note(ck, bc, "L001", msg, e_span, label, h8_129, sec, note)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     var value: ?HId = None
     match b.value {
@@ -1563,14 +1537,14 @@ pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast
                 var target = ctx.expected
                 if target == ids.NONE { target = ctx.break_ty }
                 if target != ids.NONE {
-                    value = Some(pending.expr_to(ck, bc, bv, target)?)
+                    value = Some(rc.expr_to(ck, bc, bv.i, target)?)
                 } else {
-                    let v = pending.expr_infer_h(ck, bc, bv)?
+                    let v = rc.expr_infer(ck, bc, bv.i)?
                     value = Some(v)
                     let vt = pending.ty(ck, bc, v)
-                    if not pending.is_never(ck, bc, vt) and not pending.is_err(ck, bc, vt) {
+                    if not core.is_never(vt) and not core.is_err(vt) {
                         ctx.break_ty = vt
-                    } else if pending.is_err(ck, bc, vt) {
+                    } else if core.is_err(vt) {
                         ctx.break_err = true  // the loop's type is unknown (no cascade)
                     }
                 }
@@ -1582,17 +1556,16 @@ pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast
                 if target == ids.NONE { target = ctx.break_ty }
                 if target == ids.NONE {
                     ctx.break_ty = pending.void_t(ck, bc)
-                } else if not pending.is_void(ck, bc, target) and
-                    not pending.is_err(ck, bc, target) {
+                } else if not core.is_void(target) and not core.is_err(target) {
                     let mk = pending.m(ck, bc)
-                    pending.s(ck, bc, "`break` without a value in a `loop` of type `")?
-                    pending.t(ck, bc, target)?
-                    pending.s(ck, bc, "`")?
+                    state.say(ck, "`break` without a value in a `loop` of type `")?
+                    state.say_ty(ck, target)?
+                    state.say(ck, "`")?
                     let msg = pending.end(ck, bc, mk)
                     let mk2 = pending.m(ck, bc)
-                    pending.s(ck, bc, "expected a value of type `")?
-                    pending.t(ck, bc, target)?
-                    pending.s(ck, bc, "`")?
+                    state.say(ck, "expected a value of type `")?
+                    state.say_ty(ck, target)?
+                    state.say(ck, "`")?
                     let label = pending.end(ck, bc, mk2)
                     pending.error(ck, bc, "T001", msg, e_span, label, EMPTY)?
                 }
@@ -1613,25 +1586,25 @@ pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast
 
 // port-partial: sema.BodyChecker.check_continue (8l: against TEMP(8l) stubs)
 pub fn check_continue(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
-    if in_while_cond(ck, bc, "`continue`", e_span)? { return pending.err_expr(ck, bc, e_span) }
+    let e_span = expr.node_span(ck, e)
+    if in_while_cond(ck, bc, "`continue`", e_span)? { return expr.err_expr(ck, e_span) }
     if leaves_defer(ck, bc) {
         defer_exit_error(ck, bc, "`continue`", e_span)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if leaves_errdefer(ck, bc) {
         errdefer_exit_error(ck, bc, "`continue`", e_span)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if leaves_comptime(ck, bc) {
-        pending.comptime_exit_error(ck, bc, "`continue`", e_span)?
-        return pending.err_expr(ck, bc, e_span)
+        expr.comptime_exit_error(ck, "`continue`", e_span)?
+        return expr.err_expr(ck, e_span)
     }
     if pending.loops_len(ck, bc) == 0 {
         let msg = txt(ck, bc, "`continue` outside of a loop")?
         let label = txt(ck, bc, "not inside a loop")?
         pending.error(ck, bc, "T011", msg, e_span, label, EMPTY)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     let ctx = pending.loop_top(ck, bc) ?? return Err(Abort.Internal)
     check_nested_defer_jump(ck, bc, "`continue`", ctx, e_span)?
@@ -1645,62 +1618,61 @@ pub fn check_return(
     e: ast.NodeId,
     r: ast.Return,
 ) Abort!HId {
-    let e_span = pending.span_of(ck, bc, e)
-    let kw = pending.kw_span(e_span, 6)
+    let e_span = expr.node_span(ck, e)
+    let kw = core.kw_span(e_span, 6)
     if pending.get_ct_floor(ck, bc).is_some() or not pending.has_hfn(ck, bc) {
-        pending.comptime_exit_error(ck, bc, "`return`", kw)?
+        expr.comptime_exit_error(ck, "`return`", kw)?
         infer_opt(ck, bc, r.value)?
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     let ret = pending.hfn_ret(ck, bc)
     if bc.v.defer_depth > 0 {
         defer_exit_error(ck, bc, "`return`", kw)?
         match r.value {
-            Some(v) => { _ = pending.expr_to(ck, bc, v, ret)? },
+            Some(v) => { _ = rc.expr_to(ck, bc, v.i, ret)? },
             None => {},
         }
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     if pending.get_errdefer_kw(ck, bc).is_some() {
         errdefer_exit_error(ck, bc, "`return`", kw)?
         match r.value {
-            Some(v) => { _ = pending.expr_to(ck, bc, v, ret)? },
+            Some(v) => { _ = rc.expr_to(ck, bc, v.i, ret)? },
             None => {},
         }
-        return pending.err_expr(ck, bc, e_span)
+        return expr.err_expr(ck, e_span)
     }
     let rv = match r.value {
         Some(v) => v,
         None => {
-            if not pending.is_void(ck, bc, ret) and not pending.is_err(ck, bc, ret) {
+            if not core.is_void(ret) and not core.is_err(ret) {
                 var help = EMPTY
                 if r.value_on_next_line {
                     let mk3 = pending.m(ck, bc)
-                    pending.s(
+                    state.say(
                         ck,
-                        bc,
                         "the value of `return` must start on the same line as `return`; the next ",
                     )?
-                    pending.s(ck, bc, "line is a separate statement (decisions D-038)")?
+                    state.say(ck, "line is a separate statement (decisions D-038)")?
                     help = pending.end(ck, bc, mk3)
                 }
                 let mk = pending.m(ck, bc)
-                pending.s(ck, bc, "`return` without a value in a function returning `")?
-                pending.t(ck, bc, ret)?
-                pending.s(ck, bc, "`")?
+                state.say(ck, "`return` without a value in a function returning `")?
+                state.say_ty(ck, ret)?
+                state.say(ck, "`")?
                 let msg = pending.end(ck, bc, mk)
                 let mk2 = pending.m(ck, bc)
-                pending.s(ck, bc, "expected a value of type `")?
-                pending.t(ck, bc, ret)?
-                pending.s(ck, bc, "`")?
+                state.say(ck, "expected a value of type `")?
+                state.say_ty(ck, ret)?
+                state.say(ck, "`")?
                 let label = pending.end(ck, bc, mk2)
                 pending.error(ck, bc, "T001", msg, e_span, label, help)?
             }
             return pending.mk_return(ck, bc, e_span, None, false)
         },
     }
-    let v = pending.expr_to(ck, bc, rv, ret)?
-    pending.mark_result(ck, bc, v)?
-    let iev = pending.is_error_value(ck, bc, v, ret)
+    let v = rc.expr_to(ck, bc, rv.i, ret)?
+    fnbody.mark_result(ck, bc, v)?
+    let iev = paths.is_error_value(ck, v, ret)
     pending.mk_return(ck, bc, e_span, Some(v), iev)
 }
