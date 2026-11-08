@@ -5,11 +5,17 @@
 
 import ast
 import ast.Op
+import ct.canon
+import ct.freeze
+import ct.value
+import ct.value.Value
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
 import ids.TypeId
+import hir
+import types
 import sema.body.BodyChecker
 import sema.pending
 import sema.pending.HId
@@ -649,16 +655,50 @@ pub fn shuffle_indices(
             None => {},
         }
     }
-    var vals: ?u32 = None
+    var vals_l = List(i128).init(ck.alloc)
+    var known = false
     if is_arr {
-        vals = pending.literal_index_list(ck, bc, h)
+        known = match literal_index_list(ck, h, &mut vals_l) {
+            Ok(x) => x,
+            Err(er) => {
+                vals_l.deinit()
+                return Err(er)
+            },
+        }
     } else {
         match k_ {
-            HKind.Deref => { vals = pending.static_index_list(ck, bc, h) },
+            HKind.Deref => {
+                known = match static_index_list(ck, h, &mut vals_l) {
+                    Ok(x) => x,
+                    Err(er) => {
+                        vals_l.deinit()
+                        return Err(er)
+                    },
+                }
+            },
             _ => {},
         }
     }
-    let m = match vals {
+    let r = indices_checked(ck, bc, h, hsp, k_, known, vals_l.as_slice(), n, total, what_, count_span, out)
+    vals_l.deinit()
+    r
+}
+
+fn indices_checked(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    hsp: Span,
+    k_: HKind,
+    known: bool,
+    vals: []i128,
+    n: u32,
+    total: u32,
+    what_: []u8,
+    count_span: Span,
+    out: &mut List(u32),
+) Abort!bool {
+    let m = match if known { Some(u32.try_from(vals.len) ?? 0) } else { None } {
         Some(m) => m,
         None => {
             let mk = pending.m(ck, bc)
@@ -704,7 +744,7 @@ pub fn shuffle_indices(
     }
     var k: u32 = 0
     while k < m {
-        let x = pending.index_list_at(ck, bc, k)
+        let x = *(vals.get(k as usize) ?? &0)
         if x < 0 or x >= (total as i128) {
             var sp = hsp
             match k_ {
@@ -751,12 +791,130 @@ pub fn shuffle_indices(
     }
     k = 0
     while k < m {
-        let x = pending.index_list_at(ck, bc, k)
+        let x = *(vals.get(k as usize) ?? &0)
         match out.push(x.truncate(u32)) {
             Ok(_) => {},
             Err(_) => return Err(Abort.Internal),
         }
         k += 1
+    }
+    Ok(true)
+}
+
+// port: sema.literal_index_list
+/// The integers of an array literal, or of a repeated one (`[0] ** 4`), of
+/// integer literals, appended to `out`; false for anything else or past 64
+/// elements (no vector has more lanes).  Iterative over the repeats.
+fn literal_index_list(ck: &mut Checker, h0: HId, out: &mut List(i128)) Abort!bool {
+    var count: i64 = 1
+    var h = h0
+    loop {
+        let x = match ck.hir.expr(h) {
+            Some(x) => x,
+            None => return Ok(false),
+        }
+        match x.kind {
+            hir.HExprKind.ArrayRepeat(r) => {
+                if r.count < 0 or r.count > 64 { return Ok(false) }
+                count = count * r.count
+                if count > 64 { return Ok(false) }
+                h = r.base
+            },
+            _ => break,
+        }
+    }
+    let elems = match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.ArrayLit(a) => a.elems,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    if (elems.len as i64) * count > 64 { return Ok(false) }
+    var one = List(i128).init(ck.alloc)
+    for el in ck.hir.ids_of(elems) {
+        let v = match ck.hir.expr(el) {
+            Some(x) => match x.kind {
+                hir.HExprKind.IntLit(l) => {
+                    let mg = l.value.mag.truncate(i128)
+                    if l.value.neg { 0 -% mg } else { mg }
+                },
+                _ => {
+                    one.deinit()
+                    return Ok(false)
+                },
+            },
+            None => {
+                one.deinit()
+                return Ok(false)
+            },
+        }
+        match one.push(v) {
+            Ok(_) => {},
+            Err(_) => {
+                one.deinit()
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    var k: i64 = 0
+    while k < count {
+        for v in one.as_slice() {
+            match out.push(v) {
+                Ok(_) => {},
+                Err(_) => {
+                    one.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+        }
+        k = k + 1
+    }
+    one.deinit()
+    Ok(true)
+}
+
+/// The integers of a `const` array (`HDeref` of an `HStatic`), appended to
+/// `out` (sema.py shuffle_indices' `CT.peek_quiet` branch).
+fn static_index_list(ck: &mut Checker, h: HId, out: &mut List(i128)) Abort!bool {
+    let (base, ty) = match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.Deref(d) => (d.base, x.ty),
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    match ck.ts.kind(ty) {
+        types.Ty.Array(_) => {},
+        _ => return Ok(false),
+    }
+    let obj = match ck.hir.expr(base) {
+        Some(x) => match x.kind {
+            hir.HExprKind.Static(st) => st.obj,
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    if obj.kind != ct.freeze.OPAQUE_MEMOBJECT { return Ok(false) }
+    let v = ct.canon.peek_quiet(ck.cvals(), obj.i, ct.value.Path { start: 0, len: 0 })?
+    let agg = match v {
+        Value.Agg(a) => a,
+        _ => return Ok(false),
+    }
+    let n = ck.cvals.agg_of(agg).len as i64
+    var j: i64 = 0
+    while j < n {
+        match ck.cvals.elem(agg, j) {
+            Value.Int(i) => {
+                let x = ck.cvals.ints.to_i128(i) ?? return Ok(false)
+                match out.push(x) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            },
+            _ => return Ok(false),
+        }
+        j = j + 1
     }
     Ok(true)
 }
