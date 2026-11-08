@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
+import compiler  # noqa: E402
 PKG = os.path.join(ROOT, "examples", "minecraft")
 _BINARY = None
 
@@ -73,7 +74,10 @@ def _source_hash(pkg):
         h.update(b"static\n")
         for v in _entry_versions():
             h.update(v.encode())
-    tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std"), os.path.join(ROOT, "charmi0")]
+    h.update(compiler.identity().encode() + b"\n")  # charmc's path holds its sources' hash (D-1374)
+    tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std")]
+    if compiler.is_charmi0():
+        tops.append(os.path.join(ROOT, "charmi0"))
     if pkg != PKG:
         tops.insert(0, os.path.join(pkg, "src"))
     for top in tops:
@@ -103,7 +107,7 @@ def _build(pkg, name):
             env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
             t0 = time.time()
             with jobserver.token():  # one job of ./ci.sh's job server (tests/jobserver.py)
-                cmd = [sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check"]
+                cmd = compiler.command() + ["build", "-O2", "--leak-check"]
                 if static_build():
                     cmd.append("--static")
                 proc = subprocess.run(cmd + ["-o", exe + ".tmp"], cwd=pkg, env=env, capture_output=True, text=True,

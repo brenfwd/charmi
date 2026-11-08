@@ -63,7 +63,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from charmi0 import codegen
 from charmi0 import targets
-from tests import forkserver, jobserver
+from tests import compiler, forkserver, jobserver
 from tests.procs import corpus_slice, corpus_wide, each_result, workers
 from tests.run_tests import parse_expectations
 
@@ -1083,6 +1083,16 @@ def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
     from this worker's compile server when ``os.fork`` exists: (exit status,
     stdout + stderr)."""
     global _SERVER
+    if not compiler.is_charmi0():
+        # charmc is the compiler (D-1374): one process per program
+        env = dict(os.environ)
+        env["CC"] = cc
+        try:
+            b = subprocess.run(compiler.command() + args, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return 1, "timed out after 600 s\n"
+        return b.returncode, b.stdout + b.stderr
     if not forkserver.available():
         b = charmi0(args, {"CC": cc})
         return b.returncode, b.stdout + b.stderr
@@ -1198,7 +1208,8 @@ def cross_results(items: list[tuple[str, str, str, bool]]):
         yield from each_result(cross_one, items)
         return
     items = corpus_slice(items)
-    _SERVER = server()
+    if compiler.is_charmi0():
+        _SERVER = server()
 
     def one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
         with jobserver.token(low=True):  # ./ci.sh's job server (tests/jobserver.py)

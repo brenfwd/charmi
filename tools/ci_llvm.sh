@@ -16,6 +16,8 @@
 # CHARMI_LLVM_CONFIG)` and passes; with CHARMI_REQUIRE_LLVM=1 (which
 # `--charmc-full` sets) it fails instead.
 cd "$(dirname "$0")/.." || exit 2
+# charmc is the compiler (D-1374): ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
+cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import compiler; print(compiler.charmc_binary())')}
 mode=${1:-}
 check=$(uv run python tools/llvm_config.py --check) || { echo "$check"; exit 1; }
 echo "$check"
@@ -28,13 +30,13 @@ fi
 words=$(uv run python tools/llvm_config.py --link static) || exit 1
 status=0
 CHARMI_LLVM_STAGE=1 uv run --group bindgen python -m unittest tests.unit.test_std_llvm || status=1
-(cd tests/llvm && uv run charmi0 test $words) || status=1
+(cd tests/llvm && "$cc" test $words) || status=1
 if [ "$mode" = "--full" ]; then
     CHARMI_LLVM_STAGE=1 CHARMI_LLVM_FULL=1 uv run --group bindgen python -m unittest \
         tests.unit.test_std_llvm.ParityTests || status=1
-    (cd tests/llvm && uv run charmi0 test -O2 $words) || status=1
+    (cd tests/llvm && "$cc" test -O2 $words) || status=1
     dyn=$(uv run python tools/llvm_config.py --link dynamic) || exit 1
-    (cd tests/llvm && uv run charmi0 test $dyn) || status=1
+    (cd tests/llvm && "$cc" test $dyn) || status=1
     CHARMI_LLVM_STAGE=1 CHARMI_LLVM_FALLBACK_TEST=1 uv run --group bindgen python -m unittest \
         tests.unit.test_std_llvm.FallbackTests || status=1
 fi
