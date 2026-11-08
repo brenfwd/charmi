@@ -10,9 +10,18 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.core
+import sema.error_sets
+import sema.expr
+import sema.macro_body
+import sema.macro_util
+import sema.methods
+import sema.paths
+import sema.state
 import sema.state.Checker
 import sema.state.buf_clear
 import sema.state.buf_halves_equal
@@ -136,7 +145,7 @@ pub fn set_unknown(ck: &mut Checker, bc: &mut BodyChecker, ty: ?TypeId, sp: Span
         None => return Ok(false),
     }
     if not types.is_unresolved_error_set(&ck.ts, t) { return Ok(false) }
-    Ok(not tc.ensure_error_set(ck, bc, t, sp)?)
+    Ok(not error_sets.ensure_error_set(ck, t, Some(sp), false)?)
 }
 
 // port-partial: sema.BodyChecker.widens_into (8j in progress: callees are TEMP stubs)
@@ -144,7 +153,7 @@ pub fn set_unknown(ck: &mut Checker, bc: &mut BodyChecker, ty: ?TypeId, sp: Span
 /// D-124).
 pub fn widens_into(ck: &mut Checker, bc: &mut BodyChecker, src: TypeId, target: TypeId) bool {
     match own_error_set(ck, bc) {
-        Some(own) => target == own and src != own and tc.is_error_enum(ck, bc, src),
+        Some(own) => target == own and src != own and macro_util.is_error_enum(&ck.ts, Some(src)),
         None => false,
     }
 }
@@ -269,7 +278,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     }
     let src = tc.hty(ck, bc, h)
     let sp = tc.hspan(ck, bc, h)
-    if src == target or tc.is_err(ck, bc, src) or tc.is_err(ck, bc, target) { return Ok(h) }
+    if src == target or core.is_err(src) or core.is_err(target) { return Ok(h) }
     if src == types.NEVER { return tc.mk_coerce(ck, bc, target, sp, h, "never", false) }
     if src == types.ANY_FREE or target == types.ANY_FREE {
         // The generic pre-check's untyped value (decisions D-148).
@@ -356,7 +365,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         mismatch(ck, bc, target, "float constant", sp, None)?
         return Ok(h)
     }
-    if tc.is_null(ck, bc, src) {
+    if core.is_null(src) {
         var help: ?Text = None
         match ck.ts.kind(target) {
             Ty.RawPtr(p) => {
@@ -384,7 +393,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     let tk = ck.ts.kind(target)
     match (sk, tk) {
         (Ty.Ref(s), Ty.Ref(t)) => if s.mut_ and not t.mut_ and s.to == t.to {
-            if tc.is_place(ck, bc, h) {
+            if hir.is_place(&ck.hir, &ck.ts, h) {
                 // Shared reborrow keeps the `&mut` usable (decisions D-027).
                 let d = tc.mk_deref(ck, bc, s.to, sp, h)?
                 return tc.mk_addr_of(ck, bc, target, sp, d, false)
@@ -401,7 +410,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                 if t.mut_ and s.mut_ {
                     // `&mut [N]T -> []mut T` (phase 5b); a place is reborrowed.
                     var r = h
-                    if tc.is_place(ck, bc, h) {
+                    if hir.is_place(&ck.hir, &ck.ts, h) {
                         let d = tc.mk_deref(ck, bc, s.to, sp, h)?
                         r = tc.mk_addr_of(ck, bc, src, sp, d, true)?
                     }
@@ -413,7 +422,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                     var r = h
                     if s.mut_ {
                         let shared = ck.ts().ref_to(s.to, false)?
-                        if tc.is_place(ck, bc, h) {
+                        if hir.is_place(&ck.hir, &ck.ts, h) {
                             let d = tc.mk_deref(ck, bc, s.to, sp, h)?
                             r = tc.mk_addr_of(ck, bc, shared, sp, d, false)?
                         } else {
@@ -499,7 +508,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                     )?
                 } else if tres and sres and targ(ck, bc, src, 0) == targ(ck, bc, target, 0) {
                     let s1 = targ(ck, bc, src, 1)
-                    if tc.is_error_enum(ck, bc, s1) {
+                    if macro_util.is_error_enum(&ck.ts, Some(s1)) {
                         help = help_text(
                             ck,
                             bc,
@@ -522,9 +531,9 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     var nn: usize = 0
     if same {
         say(ck, "expected ")?
-        tc.say_type_origin(ck, bc, target)?
+        paths.type_origin(ck, target)?
         say(ck, ", found ")?
-        tc.say_type_origin(ck, bc, src)?
+        paths.type_origin(ck, src)?
         notes[0] = take(ck)?
         nn = 1
     }
@@ -564,7 +573,7 @@ pub fn view_mismatch_help(
                 say(ck, "a view is never made implicitly: write `dyn ")?
                 say_ty(ck, it)?
                 say(ck, "(")?
-                if long { say(ck, "x")? } else { tc.say_source(ck, bc, sp)? }
+                if long { say(ck, "x")? } else { state.say_source(ck, sp)? }
                 say(ck, ")` (spec 3.5 \"No implicit conversions\")")?
                 return Ok(Some(take(ck)?))
             },
@@ -587,7 +596,7 @@ pub fn view_mismatch_help(
                     say(ck, "upcast it explicitly: `dyn ")?
                     say_ty(ck, it)?
                     say(ck, "(")?
-                    if long { say(ck, "x")? } else { tc.say_source(ck, bc, sp)? }
+                    if long { say(ck, "x")? } else { state.say_source(ck, sp)? }
                     say(ck, ")` (spec 3.5 \"Upcasts\")")?
                     return Ok(Some(take(ck)?))
                 }
@@ -650,7 +659,7 @@ pub fn coerce_range(
         None => {},
     }
     if src == base { return Ok(Some(tc.mk_coerce(ck, bc, target, sp, h, "range", true)?)) }
-    if src == types.COMPTIME_INT and tc.in_comptime(ck, bc) {
+    if src == types.COMPTIME_INT and expr.in_comptime(bc) {
         // A `comptime_int` known when comptime code runs: checked against
         // the base type, then the range, when evaluated (C009, D-137, D-144).
         let inner = tc.mk_coerce(ck, bc, base, sp, h, "comptime_int", false)?
@@ -688,7 +697,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
             if tc.int_lit(ck, bc, h).is_some() and (src == types.COMPTIME_INT or src == t.base) {
                 return Ok(true)
             }
-            if src == types.COMPTIME_INT and tc.in_comptime(ck, bc) {
+            if src == types.COMPTIME_INT and expr.in_comptime(bc) {
                 return Ok(true)  // checked when evaluated (D-144)
             }
             return Ok(src == t.base)
@@ -697,7 +706,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
     }
     if src == types.COMPTIME_INT { return Ok(is_int(ck, bc, target)) }
     if src == types.COMPTIME_FLOAT { return Ok(is_floatt(ck, bc, target)) }
-    if tc.is_null(ck, bc, src) {
+    if core.is_null(src) {
         return Ok(
             match ck.ts.kind(target) {
                 Ty.RawPtr(t) => t.nullable,
@@ -925,7 +934,7 @@ pub fn float_lit_to(
     let v = tc.round_float(value, target)
     if tc.is_inf(v) and not tc.is_inf(value) {
         say(ck, "float constant ")?
-        tc.say_float_text(ck, bc, value)?
+        core.float_text(value, ck.buf())?
         say(ck, " is out of range for `")?
         say_ty(ck, target)?
         say(ck, "`")?
@@ -951,7 +960,7 @@ pub fn materialize(
 ) Abort!ExprId {
     let ty = tc.hty(ck, bc, h)
     let sp = tc.hspan(ck, bc, h)
-    if tc.in_comptime(ck, bc) and
+    if expr.in_comptime(bc) and
         (ty == types.COMPTIME_INT or ty == types.COMPTIME_FLOAT) and
         tc.int_lit(ck, bc, h).is_none() and
         tc.float_lit(ck, bc, h).is_none() and
@@ -976,7 +985,7 @@ pub fn materialize(
         }
         return coerce(ck, bc, h, Some(types.F64))
     }
-    if tc.is_null(ck, bc, ty) {
+    if core.is_null(ty) {
         match expected {
             Some(e) => match ck.ts.kind(e) {
                 Ty.RawPtr(p) => if p.nullable { return coerce(ck, bc, h, expected) },
@@ -994,7 +1003,7 @@ pub fn materialize(
             "give it a nullable pointer type: `let p: ?*u8 = null` (decisions D-060)",
         )?
         error_at(ck, "T018", m, sp, l, no_labels(), no_notes(), hp)?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     Ok(h)
 }
@@ -1004,8 +1013,8 @@ pub fn materialize(
 /// allowed (L007, L011).
 pub fn use_value(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!ExprId {
     let ty = tc.hty(ck, bc, h)
-    if tc.is_place(ck, bc, h) and
-        not tc.is_err(ck, bc, ty) and
+    if hir.is_place(&ck.hir, &ck.ts, h) and
+        not core.is_err(ty) and
         not types.is_copyable(ck.ts(), ty)? {
         let _ = check_move_out(ck, bc, h, false)?
     }
@@ -1035,10 +1044,10 @@ pub fn use_value_as(
 pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched: bool) Abort!bool {
     let sp = tc.hspan(ck, bc, h)
     let hty = tc.hty(ck, bc, h)
-    if tc.slice_elem_on_path(ck, bc, h) {
+    if paths.slice_elem_on_path(ck, h) {
         let lin = types.is_linear(ck.ts(), hty)?
         say(ck, if lin { "cannot move linear value `" } else { "cannot move value `" })?
-        tc.say_path(ck, bc, h)?
+        paths.path_str(ck, h)?
         say(ck, "` (type `")?
         say_ty(ck, hty)?
         say(ck, "`) out of a slice")?
@@ -1053,15 +1062,15 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
         error_at(ck, "L011", m, sp, l, no_labels(), no_notes(), hp)?
         return Ok(false)
     }
-    if tc.reported_index_on_path(ck, bc, h) {
+    if paths.reported_index_on_path(ck, h) {
         // No such element: the P005 at its index is the only error, and the
         // HIR is not lowered (D-119).
         tc.set_not_lowerable(ck, bc)
         return Ok(false)
     }
-    if tc.runtime_index_on_path(ck, bc, h) {
+    if paths.runtime_index_on_path(ck, h) {
         say(ck, "cannot move `")?
-        tc.say_path(ck, bc, h)?
+        paths.path_str(ck, h)?
         say(ck, "` (type `")?
         say_ty(ck, hty)?
         say(ck, "`) out of an array element chosen at run time")?
@@ -1126,7 +1135,7 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
             match capture {
                 Some(name) => {
                     say(ck, "the closure's call borrows the closure, so it keeps `")?
-                    tc.say_text(ck, bc, name)?
+                    state.say_text(ck, name)?
                     say(
                         ck,
                         "` for its next call; pass a reborrow (`&mut *x`) or a copy instead, or capture a linear value so that the closure is linear and called once (decisions D-091, D-092)",
@@ -1138,7 +1147,7 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
             say(ck, "cannot move ")?
             say(ck, what)?
             say(ck, " `")?
-            tc.say_path(ck, bc, h)?
+            paths.path_str(ck, h)?
             say(ck, "` (type `")?
             say_ty(ck, hty)?
             say(ck, "`) out from behind ")?
@@ -1165,7 +1174,7 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
                     types.is_linear(ck.ts(), base_ty)? and
                     not tc.owns(ck, bc, base_ty)? {
                     say(ck, "cannot move field `")?
-                    tc.say_text(ck, bc, fname)?
+                    state.say_text(ck, fname)?
                     say(ck, "` out of linear type `")?
                     say_ty(ck, base_ty)?
                     say(ck, "` outside ")?
@@ -1254,13 +1263,13 @@ pub fn arg_to(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, ty: TypeId) Abo
     var h = tc.check_expr(ck, bc, e, Some(ty))?
     let src = tc.hty(ck, bc, h)
     let sp = tc.hspan(ck, bc, h)
-    let place = tc.is_place(ck, bc, h)
+    let place = hir.is_place(&ck.hir, &ck.ts, h)
     match (ck.ts.kind(src), ck.ts.kind(ty)) {
         (Ty.Ref(s), Ty.Ref(t)) => if place and s.mut_ and t.mut_ {
-            match tc.unique_reason(ck, bc, h)? {
+            match methods.unique_reason(ck, bc, h)? {
                 Some(reason) => {
                     say(ck, "cannot reborrow `")?
-                    tc.say_path(ck, bc, h)?
+                    paths.path_str(ck, h)?
                     say(ck, "` for this `&mut` argument")?
                     let m = take(ck)?
                     let d = tc.mk_deref(ck, bc, s.to, sp, h)?
@@ -1287,7 +1296,7 @@ pub fn arg_to(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, ty: TypeId) Abo
 /// (D-027, D-058): the `&mut` is not moved, so it stays usable.
 pub fn shared_reborrow(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, ty: TypeId) bool {
     let src = tc.hty(ck, bc, h)
-    let place = tc.is_place(ck, bc, h)
+    let place = hir.is_place(&ck.hir, &ck.ts, h)
     match (ck.ts.kind(src), ck.ts.kind(ty)) {
         (Ty.Dyn(s), Ty.Dyn(t)) => if place and s.mut_ and not t.mut_ and s.to == t.to {
             return true  // `dyn I` -> `dyn &I` (phase 4h, decisions D-200)
@@ -1347,11 +1356,11 @@ pub fn check_borrow(
         None => { h = tc.check_expr(ck, bc, operand, hint)? },
     }
     let hty0 = tc.hty(ck, bc, h)
-    if tc.is_err(ck, bc, hty0) { return tc.err_expr(ck, bc, esp) }
+    if core.is_err(hty0) { return expr.err_expr(ck, esp) }
     if tc.is_lane_extract(ck, bc, h, inner) {
         say(ck, "a lane of a vector has no address: cannot borrow `")?
         let isp = tc.node_span(ck, bc, inner)
-        tc.say_source(ck, bc, isp)?
+        state.say_source(ck, isp)?
         say(ck, "`")?
         let m = take(ck)?
         say(ck, "a lane is not a place in memory")?
@@ -1362,15 +1371,15 @@ pub fn check_borrow(
             "copy the lane first (`let x = v[i]`), or borrow `v.to_array()` (spec 3.6)",
         )?
         error_at(ck, "T048", m, esp, l, no_labels(), no_notes(), hp)?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     h = materialize(ck, bc, h, hint)?
-    if tc.is_place(ck, bc, h) {
+    if hir.is_place(&ck.hir, &ck.ts, h) {
         if mut_ {
-            match tc.place_mutability(ck, bc, h)? {
+            match methods.place_mutability(ck, bc, h)? {
                 Some(reason) => {
                     say(ck, "cannot borrow `")?
-                    tc.say_path(ck, bc, h)?
+                    paths.path_str(ck, h)?
                     say(ck, "` as mutable")?
                     let m = take(ck)?
                     let hp = tc.mutability_help(ck, bc, h)?
@@ -1384,18 +1393,18 @@ pub fn check_borrow(
         // it would change a copy (decisions D-173, D-179).
         let osp = tc.node_span(ck, bc, operand)
         say(ck, "cannot borrow `")?
-        tc.say_source(ck, bc, osp)?
+        state.say_source(ck, osp)?
         say(ck, "` as mutable")?
         let m = take(ck)?
-        let l = tc.code_readonly_reason(ck, bc, h)?
+        let l = macro_body.code_readonly_reason(ck, h)?
         say(ck, "copy it into a `var` first: `var t = ")?
-        tc.say_source(ck, bc, osp)?
+        state.say_source(ck, osp)?
         say(ck, "` (decisions D-173)")?
         let hp = take(ck)?
         error_at(ck, "T006", m, esp, l, no_labels(), no_notes(), Some(hp))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     } else if is_linear_of(ck, bc, h)? {
-        tc.report_linear_temp_borrow(ck, bc, h)?
+        methods.report_linear_temp_borrow(ck, bc, h)?
     }
     let hty1 = tc.hty(ck, bc, h)
     let rt = ck.ts().ref_to(hty1, mut_)?
@@ -1408,12 +1417,12 @@ pub fn index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Ex
     let h = operand_value(ck, bc, e, Some(types.USIZE))?
     let ty = tc.hty(ck, bc, h)
     let sp = tc.hspan(ck, bc, h)
-    if tc.is_err(ck, bc, ty) { return Ok(h) }
+    if core.is_err(ty) { return Ok(h) }
     if ty == types.COMPTIME_INT { return coerce(ck, bc, h, Some(types.USIZE)) }
     if ty == types.NEVER { return tc.mk_coerce(ck, bc, types.USIZE, sp, h, "never", false) }
     if ty != types.USIZE {
         if tc.closed_mismatch(ck, bc, h, types.USIZE)? {
-            return tc.err_expr(ck, bc, sp)  // phase 4g (D-199)
+            return expr.err_expr(ck, sp)  // phase 4g (D-199)
         }
         say(ck, "mismatched types: an index must be `usize`, found `")?
         say_ty(ck, ty)?
@@ -1423,7 +1432,7 @@ pub fn index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Ex
         let l = take(ck)?
         let hp = help_text(ck, bc, "convert it with `as usize` (decisions D-020)")?
         error_at(ck, "T001", m, sp, l, no_labels(), no_notes(), hp)?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     Ok(h)
 }

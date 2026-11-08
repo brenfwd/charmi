@@ -11,6 +11,7 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids.NodeId
 import ids.TypeId
 import reflect as rf
@@ -20,8 +21,13 @@ import sema.calls
 import sema.coerce
 import sema.constrained
 import sema.consts
+import sema.core
+import sema.expr
+import sema.layout_checks
 import sema.literals
 import sema.macro_check
+import sema.macro_util
+import sema.methods
 import sema.reflect_body
 import sema.reflect_check
 import sema.state
@@ -40,6 +46,7 @@ import sema.temp8j_variants as tv
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.ArmId
 import sema.temp8j_variants.StmtId
+import sema.vecops
 import std.collections.List
 import std.mem
 import types
@@ -227,7 +234,7 @@ pub fn make_variant(
                     say(ck, "(...)`")?
                     let hp = take(ck)?
                     report(ck, bc, "T002", m, name_span, l, Some(hp))?
-                    return tc.err_expr(ck, bc, sp)
+                    return expr.err_expr(ck, sp)
                 },
                 None => return variant_value(ck, bc, et, k, None, sp),
             }
@@ -247,7 +254,7 @@ pub fn make_variant(
             let hp = take(ck)?
             report(ck, bc, "T003", m, name_span, l, Some(hp))?
             infer_args(ck, bc, args)?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
     }
     if a.len == 0 {
@@ -259,7 +266,7 @@ pub fn make_variant(
         let m = take(ck)?
         let l = label(ck, bc, "payload missing")?
         report(ck, bc, "T002", m, sp, l, None)?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     var h: ExprId = 0
     if a.len == 1 {
@@ -284,7 +291,7 @@ pub fn make_variant(
                 let l = label(ck, bc, "wrong payload")?
                 report(ck, bc, "T002", m, sp, l, None)?
                 infer_args(ck, bc, args)?
-                return tc.err_expr(ck, bc, sp)
+                return expr.err_expr(ck, sp)
             },
         }
         var elems = List(ExprId).init(ck.alloc)
@@ -296,20 +303,20 @@ pub fn make_variant(
             let et_i = ck.ts.elem(run, i)
             let el = coerce.expr_to(ck, bc, ai, et_i)?
             let elt = tc.hty(ck, bc, el)
-            if tc.is_err(ck, bc, elt) { bad = true }
+            if core.is_err(elt) { bad = true }
             types.oom(elems.push(el))?
             i = i + 1
         }
         if bad {
             elems.deinit()
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         }
         let asp = args_span(ck, bc, a, sp)
         h = tv.mk_tuple_lit(ck, bc, p, asp, elems.as_slice())?
         elems.deinit()
     }
     let hty = tc.hty(ck, bc, h)
-    if tc.is_err(ck, bc, hty) { return tc.err_expr(ck, bc, sp) }
+    if core.is_err(hty) { return expr.err_expr(ck, sp) }
     variant_value(ck, bc, et, k, Some(h), sp)
 }
 
@@ -359,7 +366,7 @@ pub fn ctor_target(
         Some(x) => x,
         None => return None,
     }
-    if tc.is_err(ck, bc, x) { return None }
+    if core.is_err(x) { return None }
     if not is_result and types.is_option(&ck.ts, x) { return Some(x) }
     if is_result and types.is_result(&ck.ts, x) { return Some(x) }
     if is_builtin_option(ck, bc, x) {
@@ -384,9 +391,9 @@ pub fn check_builtin_ctor(
 ) Abort!ExprId {
     let (is_result, k) = builtin_variant(name) ?? return Err(Abort.Internal)
     match expected {
-        Some(x) => if tc.is_err(ck, bc, x) {
+        Some(x) => if core.is_err(x) {
             infer_args(ck, bc, args)?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         None => {},
     }
@@ -416,12 +423,12 @@ pub fn check_builtin_ctor(
                 }
                 var bad = false
                 for t in tys.as_slice() {
-                    if tc.is_err(ck, bc, t) { bad = true }
+                    if core.is_err(t) { bad = true }
                 }
                 if bad {
                     elems.deinit()
                     tys.deinit()
-                    return tc.err_expr(ck, bc, sp)
+                    return expr.err_expr(ck, sp)
                 }
                 let tt = ck.ts().tuple(tys.as_slice())?
                 let asp = args_span(ck, bc, a, sp)
@@ -430,12 +437,12 @@ pub fn check_builtin_ctor(
                 tys.deinit()
             }
             let hty = tc.hty(ck, bc, h)
-            if tc.is_err(ck, bc, hty) { return tc.err_expr(ck, bc, sp) }
+            if core.is_err(hty) { return expr.err_expr(ck, sp) }
             if hty == types.NEVER {
                 return Ok(h)  // `Some(return 1)` diverges (D-063)
             }
-            let opt = tv.option_of(ck, bc, hty)?
-            if tc.is_err(ck, bc, opt) { return tc.err_expr(ck, bc, sp) }
+            let opt = layout_checks.option_of(ck, hty)?
+            if core.is_err(opt) { return expr.err_expr(ck, sp) }
             return variant_value(ck, bc, opt, k, Some(h), sp)
         },
         None => {},
@@ -456,7 +463,7 @@ pub fn check_builtin_ctor(
             say(ck, "`")?
             let l = take(ck)?
             report(ck, bc, "T001", m, sp, l, None)?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         None => {},
     }
@@ -476,7 +483,7 @@ pub fn check_builtin_ctor(
         },
     )?
     report(ck, bc, "T018", m, sp, l, Some(hp))?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 // port-partial: sema.BodyChecker.is_error_name (8j in progress: callees are TEMP stubs)
@@ -500,7 +507,7 @@ pub fn check_error_name(
         Some(x) => x,
         None => types.VOID,
     }
-    if expected.is_some() and tc.is_err(ck, bc, x) { return tc.err_expr(ck, bc, sp) }
+    if expected.is_some() and core.is_err(x) { return expr.err_expr(ck, sp) }
     match error_set_info(ck, bc, x) {
         Some((has_error, fn_name)) => if expected.is_some() and ck.ts.enum_of(x).is_some() {
             if is_own(ck, bc, x) {
@@ -508,7 +515,7 @@ pub fn check_error_name(
                 add_name_source(ck, x, name)?
                 return mk_error_name_t(ck, bc, x, sp, name)
             }
-            if coerce.set_unknown(ck, bc, expected, sp)? { return tc.err_expr(ck, bc, sp) }
+            if coerce.set_unknown(ck, bc, expected, sp)? { return expr.err_expr(ck, sp) }
             say_text(ck, name)?
             let nm = take(ck)?
             let ki = types.variant_index_of(&ck.ts, x, ck.ds.pool.get(nm))
@@ -534,7 +541,7 @@ pub fn check_error_name(
                         let hp = take(ck)?
                         report(ck, bc, "N004", m, name_span, l, Some(hp))?
                     }
-                    return tc.err_expr(ck, bc, sp)
+                    return expr.err_expr(ck, sp)
                 },
             }
             match types.variant_payload_mk(ck.ts(), x, k)? {
@@ -555,7 +562,7 @@ pub fn check_error_name(
                     say(ck, "(...)`")?
                     let hp = take(ck)?
                     report(ck, bc, "T002", m, sp, l, Some(hp))?
-                    return tc.err_expr(ck, bc, sp)
+                    return expr.err_expr(ck, sp)
                 },
                 None => {},
             }
@@ -563,7 +570,7 @@ pub fn check_error_name(
         },
         None => {},
     }
-    if expected.is_some() and tc.is_error_enum(ck, bc, x) {
+    if expected.is_some() and macro_util.is_error_enum(&ck.ts, Some(x)) {
         say(ck, "mismatched types: expected `")?
         say_ty(ck, x)?
         say(ck, "`, found the error name `error.")?
@@ -588,7 +595,7 @@ pub fn check_error_name(
         say(ck, "` (decisions D-124)")?
         let hp = take(ck)?
         report(ck, bc, "T001", m, sp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     if expected.is_some() and types.is_result(&ck.ts, x) and is_set_arg1(ck, bc, x) {
         say(ck, "mismatched types: expected `")?
@@ -606,7 +613,7 @@ pub fn check_error_name(
         say(ck, ")`")?
         let hp = take(ck)?
         report(ck, bc, "T001", m, sp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     say(ck, "cannot infer the error set of `error.")?
     say_text(ck, name)?
@@ -621,7 +628,7 @@ pub fn check_error_name(
     say(ck, "))` in such a function (decisions D-124)")?
     let hp = take(ck)?
     report(ck, bc, "T018", m, sp, l, Some(hp))?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 fn mk_error_name_t(
@@ -647,7 +654,7 @@ pub fn check_error_name_pat(
     mode: []u8,
 ) Abort!tv.PatId {
     let (name, psp) = tv.enum_pat_parts(ck, bc, p)
-    if tc.is_err(ck, bc, ty) {
+    if core.is_err(ty) {
         tv.bind_error_names_of(ck, bc, p)?
         let et = tv.err_type(ck, bc)
         return tv.mk_pat_wild(ck, bc, psp, et)
@@ -711,7 +718,7 @@ pub fn check_dot_variant(
             say(ck, "` adds a new name (decisions D-124)")?
             let hp = take(ck)?
             report(ck, bc, "T018", m, sp, l, Some(hp))?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         None => {},
     }
@@ -727,7 +734,7 @@ pub fn check_dot_variant(
     }
     if unknown {
         infer_args(ck, bc, args)?  // T031 (once per set and body): nothing more (D-124)
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     say_text(ck, name)?
     let nm = take(ck)?
@@ -753,10 +760,10 @@ pub fn check_dot_variant(
             infer_args(ck, bc, args)?
             match expected {
                 Some(x) => {
-                    if tc.is_err(ck, bc, x) { return tc.err_expr(ck, bc, sp) }
+                    if core.is_err(x) { return expr.err_expr(ck, sp) }
                     match error_set_info(ck, bc, x) {
                         Some((has_error, _)) => if has_error {
-                            return tc.err_expr(ck, bc, sp)  // the set may miss it (no cascade)
+                            return expr.err_expr(ck, sp)  // the set may miss it (no cascade)
                         },
                         None => {},
                     }
@@ -769,7 +776,7 @@ pub fn check_dot_variant(
                         let m = take(ck)?
                         let l = label(ck, bc, "unknown variant")?
                         report(ck, bc, "N004", m, name_span, l, None)?
-                        return tc.err_expr(ck, bc, sp)
+                        return expr.err_expr(ck, sp)
                     }
                 },
                 None => {},
@@ -784,7 +791,7 @@ pub fn check_dot_variant(
             say(ck, "`, or use it where an enum value is expected (decisions D-067)")?
             let hp = take(ck)?
             report(ck, bc, "T018", m, sp, l, Some(hp))?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
     }
     let k = types.variant_index_of(&ck.ts, t, ck.ds.pool.get(nm)) ?? return Err(Abort.Internal)
@@ -860,7 +867,7 @@ fn assoc_value_in(
 ) Abort!ExprId {
     let name_span = f.name_span
     let node = ast.NodeId { i: e }
-    if tc.is_err(ck, bc, tp) { return tc.err_expr(ck, bc, sp) }
+    if core.is_err(tp) { return expr.err_expr(ck, sp) }
     match constrained.find_binding(ck, bc, node) {
         Some(b) => match constrained.bound_assoc_value(ck, bc, node, f, tp, b)? {
             Some(h) => return Ok(h),  // what the definition check bound (D-199)
@@ -901,7 +908,7 @@ fn assoc_value_in(
         let rr = constrained.constrained_misuse(ck, tp, wb.as_slice(), name_span)  // `S.Item.X` (D-199)
         wb.deinit()
         let _ = rr?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     if ck.ts.iface_of(tp).is_some() and not in_names(&rf.MEMBERS, name) {
         let is_fn = match ck.ts.member(tp, name) {
@@ -927,7 +934,7 @@ fn assoc_value_in(
             say(ck, "(x, ...)` (spec 3.5, decisions D-197)")?
             let hp = take(ck)?
             report(ck, bc, "N004", m, name_span, l, Some(hp))?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         }
         say_tp_name(ck, tp, nb)?
         say(ck, " is not a value: v1 has no `I.CONST` form")?
@@ -940,7 +947,7 @@ fn assoc_value_in(
         say(ck, "` (decisions D-197)")?
         let hp = take(ck)?
         report(ck, bc, "N004", m, name_span, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     if in_names(&rf.MEMBERS, name) and not reflect_check.hides_reflection(ck, tp, name) {
         return reflect_body.reflect_member(ck, bc, tp, e)
@@ -957,7 +964,7 @@ fn assoc_value_in(
                 let l = label(ck, bc, "unknown variant")?
                 report(ck, bc, "N004", m, name_span, l, None)?
             }
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         None => {},
     }
@@ -982,7 +989,7 @@ fn assoc_value_in(
         say(ck, " (spec 3.2, decisions D-154)")?
         let hp = take(ck)?
         report(ck, bc, "T015", m, sp, EMPTY, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     let asym = match macro_check.assoc_lookup(ck, tp, name) {
         Some(s) => s,
@@ -1012,7 +1019,7 @@ fn assoc_value_in(
             say(ck, " (spec 3.2, decisions D-154)")?
             let hp = take(ck)?
             report(ck, bc, "N004", m, name_span, l, Some(hp))?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
     }
     constrained.check_assoc_visibility(ck, bc, tp, asym, name, name_span)?
@@ -1056,7 +1063,7 @@ fn assoc_value_in(
             let m = take(ck)?
             let l = label(ck, bc, "not a value")?
             report(ck, bc, "T015", m, sp, l, None)?
-            tc.err_expr(ck, bc, sp)
+            expr.err_expr(ck, sp)
         },
     }
 }
@@ -1153,7 +1160,7 @@ pub fn check_variant_query(
         )?
         report(ck, bc, "N004", m, name_span, l, Some(hp))?
         infer_args(ck, bc, Some(args))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     let kk = k.truncate(u32)
     if args.len != 0 {
@@ -1164,13 +1171,13 @@ pub fn check_variant_query(
         let l = label(ck, bc, "expected no arguments")?
         report(ck, bc, "T002", m, esp, l, None)?
         infer_args(ck, bc, Some(args))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     var place = cur
-    if not tc.is_place(ck, bc, cur) {
+    if not hir.is_place(&ck.hir, &ck.ts, cur) {
         if types.is_linear(ck.ts(), st)? {
-            tc.report_linear_temp_borrow(ck, bc, cur)?
-            return tc.err_expr(ck, bc, esp)
+            methods.report_linear_temp_borrow(ck, bc, cur)?
+            return expr.err_expr(ck, esp)
         }
         let csp = tc.hspan(ck, bc, cur)
         let rt = ck.ts().ref_to(st, false)?
@@ -1238,7 +1245,7 @@ pub fn check_get(
     if args.len != want {
         t002_count(ck, bc, name, want, args.len, esp)?
         infer_args(ck, bc, Some(args))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     var idxs: [2]ExprId = [0, 0]
     var i: u32 = 0
@@ -1252,7 +1259,7 @@ pub fn check_get(
     while i < want {
         if i < 2 {
             let t = tc.hty(ck, bc, idxs[i as usize])
-            if tc.is_err(ck, bc, t) { return tc.err_expr(ck, bc, esp) }
+            if core.is_err(t) { return expr.err_expr(ck, esp) }
         }
         i = i + 1
     }
@@ -1262,7 +1269,7 @@ pub fn check_get(
     let csp = tc.hspan(ck, bc, cur)
     match ck.ts.kind(st) {
         Ty.Slice(s) => {
-            if not (s.mut_ and tc.is_place(ck, bc, cur)) {
+            if not (s.mut_ and hir.is_place(&ck.hir, &ck.ts, cur)) {
                 base = coerce.use_value(ck, bc, cur)?  // a `[]mut T` place is reborrowed (phase 5b)
             }
             elem = s.to
@@ -1277,9 +1284,9 @@ pub fn check_get(
             if shared_ref {
                 base = recv
             } else {
-                if not tc.is_place(ck, bc, cur) and types.is_linear(ck.ts(), st)? {
-                    tc.report_linear_temp_borrow(ck, bc, cur)?
-                    return tc.err_expr(ck, bc, esp)
+                if not hir.is_place(&ck.hir, &ck.ts, cur) and types.is_linear(ck.ts(), st)? {
+                    methods.report_linear_temp_borrow(ck, bc, cur)?
+                    return expr.err_expr(ck, esp)
                 }
                 let rt = ck.ts().ref_to(st, false)?
                 base = tc.mk_addr_of(ck, bc, rt, csp, cur, false)?
@@ -1289,23 +1296,23 @@ pub fn check_get(
     }
     if is_slice {
         let slt = ck.ts().slice(elem, is_mut)?
-        let sty = tv.option_of(ck, bc, slt)?
+        let sty = layout_checks.option_of(ck, slt)?
         if tv.always_diverges(ck, bc, idxs[0]) {
             let before: [1]ExprId = [base]
-            return tv.diverging_after(ck, bc, before[0..1], idxs[0], esp)
+            return vecops.diverging_after(ck, bc, (before[0..1]), (idxs[0]), esp)
         }
         if tv.always_diverges(ck, bc, idxs[1]) {
             let before: [2]ExprId = [base, idxs[0]]
-            return tv.diverging_after(ck, bc, before[0..2], idxs[1], esp)
+            return vecops.diverging_after(ck, bc, (before[0..2]), (idxs[1]), esp)
         }
         return tv.mk_slice_get(ck, bc, sty, esp, base, idxs[0], idxs[1])
     }
     let rt = ck.ts().ref_to(elem, is_mut)?
-    let ty = tv.option_of(ck, bc, rt)?
-    if tc.is_err(ck, bc, ty) { return tc.err_expr(ck, bc, esp) }
+    let ty = layout_checks.option_of(ck, rt)?
+    if core.is_err(ty) { return expr.err_expr(ck, esp) }
     if tv.always_diverges(ck, bc, idx) {
         let before: [1]ExprId = [base]
-        return tv.diverging_after(ck, bc, before[0..1], idx, esp)
+        return vecops.diverging_after(ck, bc, (before[0..1]), idx, esp)
     }
     tv.mk_index_get(ck, bc, ty, esp, base, idx)
 }
@@ -1327,27 +1334,27 @@ pub fn check_map(
     if args.len != 1 {
         t002_count(ck, bc, name, 1, args.len, esp)?
         infer_unused_args(ck, bc, args)?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     let csp = tc.hspan(ck, bc, cur)
     var v = cur
-    if tc.is_place(ck, bc, v) and not types.is_copyable(ck.ts(), st)? {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not types.is_copyable(ck.ts(), st)? {
         if not coerce.check_move_out(ck, bc, v, true)? {
             infer_unused_args(ck, bc, args)?
-            return tc.err_expr(ck, bc, esp)
+            return expr.err_expr(ck, esp)
         }
-    } else if not tc.is_place(ck, bc, v) {
+    } else if not hir.is_place(&ck.hir, &ck.ts, v) {
         v = coerce.use_value(ck, bc, v)?
     }
     let a0 = tv.arg(ck, bc, args, 0)
     var fh = tc.check_expr(ck, bc, a0, None)?
     let fty0 = tc.hty(ck, bc, fh)
-    if tc.is_err(ck, bc, fty0) { return tc.err_expr(ck, bc, esp) }
+    if core.is_err(fty0) { return expr.err_expr(ck, esp) }
     if fty0 == types.NEVER {
         // The receiver is evaluated first (D-095), then `f` diverges.
-        if tc.is_place(ck, bc, v) {
+        if hir.is_place(&ck.hir, &ck.ts, v) {
             let before: [1]ExprId = [v]
-            return tv.diverging_after(ck, bc, before[0..1], fh, esp)
+            return vecops.diverging_after(ck, bc, (before[0..1]), fh, esp)
         }
         let held = tv.new_local(ck, bc, "$map_value", st, false, csp)?
         let pb = tv.mk_pat_bind(ck, bc, csp, st, held)?
@@ -1369,7 +1376,7 @@ pub fn check_map(
             let m = take(ck)?
             let l = label(ck, bc, "not callable")?
             report(ck, bc, "T001", m, fsp, l, None)?
-            return tc.err_expr(ck, bc, esp)
+            return expr.err_expr(ck, esp)
         },
     }
     // TEMP(8j calls): `callable_sig`'s parameter list is a tuple type here.
@@ -1384,13 +1391,13 @@ pub fn check_map(
     var i: u32 = 0
     while i < nparams {
         let pt = ck.ts.elem(prun, i)
-        if tc.is_err(ck, bc, pt) {
-            return tc.err_expr(ck, bc, esp)  // reported where the callable was written
+        if core.is_err(pt) {
+            return expr.err_expr(ck, esp)  // reported where the callable was written
         }
         i = i + 1
     }
-    if tc.is_err(ck, bc, out_t) { return tc.err_expr(ck, bc, esp) }
-    if map_receiver_error(ck, bc, fh, name)? { return tc.err_expr(ck, bc, esp) }
+    if core.is_err(out_t) { return expr.err_expr(ck, esp) }
+    if map_receiver_error(ck, bc, fh, name)? { return expr.err_expr(ck, esp) }
     var hit_k = types.SOME_VARIANT
     if types.is_result(&ck.ts, st) {
         hit_k = if mem.eql(u8, name, "map_err") { types.ERR_VARIANT } else { types.OK_VARIANT }
@@ -1407,7 +1414,7 @@ pub fn check_map(
         say(ck, "` payload")?
         let l = take(ck)?
         report(ck, bc, "T002", m, fsp, l, None)?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     let p0 = ck.ts.elem(prun, 0)
     let probe_local = tv.raw_local(ck, bc, "$probe", in_t, false, fsp)?
@@ -1430,7 +1437,7 @@ pub fn check_map(
         say(ck, "`")?
         let l = take(ck)?
         report(ck, bc, "T001", m, fsp, l, None)?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     if types.is_linear(ck.ts(), fty)? {
         say(ck, "linear closure passed to `")?
@@ -1448,7 +1455,7 @@ pub fn check_map(
         )?
         let hp = take(ck)?
         report(ck, bc, "L009", m, fsp, l, Some(hp))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     if out_t == types.NEVER {
         say(ck, "the function passed to `")?
@@ -1458,17 +1465,17 @@ pub fn check_map(
         let l = label(ck, bc, "returns `never`")?
         let hp = label(ck, bc, "`match` on the value instead")?
         report(ck, bc, "T015", m, fsp, l, Some(hp))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     var new_ty = types.VOID
     if types.is_option(&ck.ts, st) {
-        new_ty = tv.option_of(ck, bc, out_t)?
+        new_ty = layout_checks.option_of(ck, out_t)?
     } else if mem.eql(u8, name, "map") {
         let e1 = targ(ck, bc, st, 1)
-        new_ty = tv.result_of(ck, bc, out_t, e1)?
+        new_ty = layout_checks.result_of(ck, out_t, e1)?
     } else {
         let o0 = targ(ck, bc, st, 0)
-        new_ty = tv.result_of(ck, bc, o0, out_t)?
+        new_ty = layout_checks.result_of(ck, o0, out_t)?
     }
     let span = esp
     var stmts = List(StmtId).init(ck.alloc)
@@ -1632,7 +1639,7 @@ pub fn map_receiver_error(
 fn say_ref_text(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, long: bool) Abort!void {
     if long { return say(ck, "this reference") }
     say(ck, "`")?
-    tc.say_source(ck, bc, sp)?
+    state.say_source(ck, sp)?
     say(ck, "`")
 }
 

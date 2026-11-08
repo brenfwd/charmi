@@ -22,12 +22,15 @@ import sema.body.BodyChecker
 import sema.builtins
 import sema.closures
 import sema.coerce
+import sema.core
 import sema.expr
+import sema.fnbody
 import sema.macro_body
 import sema.macro_check
 import sema.macro_util
 import sema.methods
 import sema.pending
+import sema.signatures
 import sema.state
 import sema.state.Checker
 import sema.state.error_at
@@ -45,10 +48,12 @@ import sema.temp8j_coerce.ExprId
 import sema.temp8j_methods as tm
 import sema.temp8j_variants as tv
 import sema.temp8j_variants.Args
+import sema.trycoalesce
 import sema.type_expr
 import sema.untaken
 import sema.variants
 import sema.views
+import sema.visibility
 import std.collections.List
 import types
 import types.Ty
@@ -80,7 +85,7 @@ fn report(
 
 fn give_up(ck: &mut Checker, bc: &mut BodyChecker, args: Args, sp: Span) Abort!ExprId {
     variants.infer_unused_args(ck, bc, args)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 fn put_u32(ck: &mut Checker, bc: &mut BodyChecker, n: u32) Abort!void {
@@ -125,7 +130,7 @@ pub fn check_lazy_fns(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
     var i: u32 = 0
     while i < tk.lazy_count(ck, bc) {
         let s = tk.lazy_at(ck, bc, i)
-        tk.check_fn_body(ck, bc, s)?
+        fnbody.check_fn_body(ck, s, ids.NONE, None)?
         i = i + 1
     }
     Ok({})
@@ -150,7 +155,7 @@ pub fn use_fn(ck: &mut Checker, bc: &mut BodyChecker, sym: u32, sp: ?Span) Abort
 /// with a brace argument in comptime code applies to its `Tokens`.
 pub fn warn_unexpanded_macro(ck: &mut Checker, bc: &mut BodyChecker, callee: NodeId) Abort!void {
     let (base, name, _, sp, _) = tk.field_info(ck, bc, callee)
-    if not tc.in_comptime(ck, bc) { return Ok({}) }
+    if not expr.in_comptime(bc) { return Ok({}) }
     if not tk.macro_brace_callee(ck, bc, base)? { return Ok({}) }
     if not tk.report_once_m005(ck, bc, sp)? {
         return Ok({})  // once per call, however many instances check it
@@ -194,7 +199,7 @@ pub fn check_intrinsic_call(
         t002(ck, bc, fi.qual_name, "", want, given, c.span)?
         return give_up(ck, bc, c.args, c.span)
     }
-    if not tc.in_comptime(ck, bc) {
+    if not expr.in_comptime(bc) {
         if types.is_code_type(&ck.ts, fi.ret) {
             tk.report_splice_later(ck, bc, sym, c.span)?
         } else {
@@ -227,7 +232,7 @@ pub fn check_intrinsic_call(
         if pt == types.ANY_VALUE {
             h = coerce.operand_value(ck, bc, a, None)?
             let t = tc.hty(ck, bc, h)
-            if tc.is_err(ck, bc, t) {
+            if core.is_err(t) {
                 ok = false
             } else {
                 let lit_ok = types.is_integer(&ck.ts, t) or
@@ -239,7 +244,7 @@ pub fn check_intrinsic_call(
                         Ty.Range(_) => true,
                         _ => false,
                     } or
-                    tk.is_byte_string(ck, bc, t)
+                    core.is_byte_string(&ck.ts, t)
                 if not lit_ok {
                     say(ck, "`")?
                     say_text(ck, fi.qual_name)?
@@ -261,7 +266,7 @@ pub fn check_intrinsic_call(
         } else {
             h = coerce.expr_to(ck, bc, a, pt)?
             let t = tc.hty(ck, bc, h)
-            if tc.is_err(ck, bc, t) { ok = false }
+            if core.is_err(t) { ok = false }
         }
         types.oom(args.push(h))?
         i = i +% 1
@@ -269,7 +274,7 @@ pub fn check_intrinsic_call(
     }
     if not ok {
         args.deinit()
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     let r = tk.mk_meta(ck, bc, fi.ret, c.span, sym, args.as_slice())
     args.deinit()
@@ -326,14 +331,14 @@ pub fn type_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Exp
     let esp = tv.node_span(ck, bc, e)
     if not names_ct_local(ck, bc, inner)? {
         let t = tk.eval_type(ck, bc, inner)?
-        if tc.is_err(ck, bc, t) { return tc.err_expr(ck, bc, esp) }
+        if core.is_err(t) { return expr.err_expr(ck, esp) }
         return tk.mk_type_value(ck, bc, esp, t)
     }
     match tk.callee_kind(ck, bc, inner) {
         Callee.Name(name, hyg) => {
             let h = check_name(ck, bc, name, hyg, esp)?
             let ht = tc.hty(ck, bc, h)
-            if tc.is_err(ck, bc, ht) { return Ok(h) }
+            if core.is_err(ht) { return Ok(h) }
             if ht != types.TYPE {
                 say(ck, "expected a type, found `")?
                 say_text(ck, name)?
@@ -343,7 +348,7 @@ pub fn type_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Exp
                 let m = take(ck)?
                 let l = label(ck, bc, "expected a type")?
                 report(ck, bc, "T001", m, esp, l, None)?
-                return tc.err_expr(ck, bc, esp)
+                return expr.err_expr(ck, esp)
             }
             return Ok(h)
         },
@@ -355,7 +360,7 @@ pub fn type_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Exp
             let m = label(ck, bc, "expected a type, found an expression")?
             let l = label(ck, bc, "not a type")?
             report(ck, bc, "N005", m, esp, l, None)?
-            tc.err_expr(ck, bc, esp)
+            expr.err_expr(ck, esp)
         },
     }
 }
@@ -369,7 +374,7 @@ pub fn check_name(
     hygiene: u32,
     sp: Span,
 ) Abort!ExprId {
-    if tc_is_underscore(ck, bc, name) { return tk.topic_ref(ck, bc, sp, hygiene) }
+    if tc_is_underscore(ck, bc, name) { return trycoalesce.topic_ref(ck, bc, sp, hygiene) }
     match tk.name_entry(ck, bc, name, hygiene) {
         NameEntry.Local(l) => {
             if tk.runtime_local(ck, bc, name, hygiene) {
@@ -379,7 +384,7 @@ pub fn check_name(
                 say(ck, "`")?
                 let n = take(ck)?
                 tk.report_runtime_value(ck, bc, n, Some(ls), sp)?
-                return tc.err_expr(ck, bc, sp)
+                return expr.err_expr(ck, sp)
             }
             return tk.local_ref_expr(ck, bc, l, sp)
         },
@@ -392,13 +397,13 @@ pub fn check_name(
                 say(ck, "`")?
                 let n = take(ck)?
                 tk.report_runtime_value(ck, bc, n, ds, sp)?
-                return tc.err_expr(ck, bc, sp)
+                return expr.err_expr(ck, sp)
             }
             return closures.capture_expr(ck, bc, c, sp)
         },
         NameEntry.Uncaptured(u) => {
             closures.report_uncaptured(ck, bc, u, sp)?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         NameEntry.Const(c) => return tk.const_entry_expr(ck, bc, c, sp, name),
         NameEntry.None => {},
@@ -421,7 +426,7 @@ pub fn check_name(
             say(ck, "`")?
             let n = take(ck)?
             tk.report_runtime_value(ck, bc, n, Some(ps), sp)?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         },
         None => {},
     }
@@ -431,7 +436,7 @@ pub fn check_name(
     let m = take(ck)?
     let l = label(ck, bc, "not found")?
     report(ck, bc, "N001", m, sp, l, None)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 fn tc_is_underscore(ck: &mut Checker, bc: &mut BodyChecker, t: Text) bool {
@@ -457,7 +462,7 @@ pub fn symbol_value(
             // Its address: an `extern "c" fn` value (phase 6a, D-333).
             match tk.extern_info(ck, bc, sym)? {
                 Some((hext, params, ret, variadic, _, bad)) => {
-                    if bad { return tc.err_expr(ck, bc, sp) }
+                    if bad { return expr.err_expr(ck, sp) }
                     let ps = match ck.ts.kind(params) {
                         Ty.Tuple(el) => el,
                         _ => types.Elems { start: 0, len: 0 },
@@ -469,7 +474,7 @@ pub fn symbol_value(
                     pl.deinit()
                     tk.mk_extern_ref(ck, bc, ft, sp, hext)
                 },
-                None => tc.err_expr(ck, bc, sp),
+                None => expr.err_expr(ck, sp),
             }
         },
         SymKind.Import => {
@@ -483,9 +488,9 @@ pub fn symbol_value(
             say(ck, ".name` (decisions D-086)")?
             let hp = take(ck)?
             report(ck, bc, "N014", m, sp, l, Some(hp))?
-            tc.err_expr(ck, bc, sp)
+            expr.err_expr(ck, sp)
         },
-        SymKind.Other => tc.err_expr(ck, bc, sp),
+        SymKind.Other => expr.err_expr(ck, sp),
     }
 }
 
@@ -530,9 +535,9 @@ pub fn check_field(
         Some(isym) => {
             let msym = match tk.module_member(ck, bc, isym, name, name_span)? {
                 Some(m) => m,
-                None => return tc.err_expr(ck, bc, sp),
+                None => return expr.err_expr(ck, sp),
             }
-            tc.say_source(ck, bc, sp)?
+            state.say_source(ck, sp)?
             let text = take(ck)?
             return symbol_value(ck, bc, msym, sp, text)
         },
@@ -540,11 +545,11 @@ pub fn check_field(
     }
     let base = tc.check_expr(ck, bc, base_e, None)?
     let bty = tc.hty(ck, bc, base)
-    if tc.is_err(ck, bc, bty) { return tc.err_expr(ck, bc, sp) }
+    if core.is_err(bty) { return expr.err_expr(ck, sp) }
     if bty == types.NEVER {
         return Ok(base)  // `(return 1).0` diverges at its base (D-063)
     }
-    if not tc.is_place(ck, bc, base) and types.is_linear(ck.ts(), bty)? {
+    if not hir.is_place(&ck.hir, &ck.ts, base) and types.is_linear(ck.ts(), bty)? {
         let bsp = tc.hspan(ck, bc, base)
         say(ck, "linear temporary of type `")?
         say_ty(ck, bty)?
@@ -555,7 +560,7 @@ pub fn check_field(
         let l = label(ck, bc, "this value is never consumed")?
         let hp = label(ck, bc, "bind it with `let` first (decisions D-026)")?
         report(ck, bc, "L006", m, bsp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     let cur = auto_deref(ck, bc, base)?
     let st = tc.hty(ck, bc, cur)
@@ -567,8 +572,8 @@ pub fn check_field(
     say_text(ck, name)?
     say(ck, "`")?
     let fwhat = take(ck)?
-    if tk.constrained_misuse(ck, bc, st, fwhat, name_span)? {
-        return tc.err_expr(ck, bc, sp)  // fields are no interface members (D-196)
+    if pending.constrained_misuse_text(ck, bc, st, fwhat, name_span)? {
+        return expr.err_expr(ck, sp)  // fields are no interface members (D-196)
     }
     if types.is_meta(&ck.ts, st) {
         return macro_body.check_meta_field(ck, bc, ast.NodeId { i: e }, cur, st)  // phase 4e (D-173, D-176)
@@ -587,7 +592,7 @@ pub fn check_field(
             "a closure's captures are private to its body; call it with `c(...)` (decisions D-091)",
         )?
         report(ck, bc, "N003", m, name_span, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     match ck.ts.kind(st) {
         Ty.Struct(_) => {
@@ -625,12 +630,12 @@ pub fn check_field(
                     let l = label(ck, bc, "unknown field")?
                     let hp = tk.line_start_help(ck, bc, e, hint)?
                     report(ck, bc, "N003", m, name_span, l, hp)?
-                    return tc.err_expr(ck, bc, sp)
+                    return expr.err_expr(ck, sp)
                 },
             }
             if not tm.field_visible(ck, bc, st, k)? {
-                tm.report_private_field(ck, bc, st, k, name_span)?
-                return tc.err_expr(ck, bc, sp)
+                visibility.report_private_field(ck, st, k, name_span)?
+                return expr.err_expr(ck, sp)
             }
             let fty = ck.ts.field_ty(st, k)
             let is_union = match ck.ts.struct_of(st) {
@@ -652,7 +657,7 @@ pub fn check_field(
         Ty.Slice(_) => return slice_field(ck, bc, cur, st, e),
         _ => {},
     }
-    if tc.is_err(ck, bc, st) { return tc.err_expr(ck, bc, sp) }
+    if core.is_err(st) { return expr.err_expr(ck, sp) }
     var hint: ?Text = None
     match ck.ts.kind(st) {
         Ty.RawPtr(_) => {
@@ -677,7 +682,7 @@ pub fn check_field(
     let l = take(ck)?
     let hp = tk.line_start_help(ck, bc, e, hint)?
     report(ck, bc, "T014", m, at, l, hp)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 fn say_base_dot(
@@ -687,7 +692,7 @@ fn say_base_dot(
     long: bool,
     name: Text,
 ) Abort!void {
-    if long { say(ck, "x")? } else { tc.say_source(ck, bc, bsp)? }
+    if long { say(ck, "x")? } else { state.say_source(ck, bsp)? }
     say(ck, ".")?
     say_text(ck, name)
 }
@@ -738,7 +743,7 @@ pub fn tuple_field(
             let l = label(ck, bc, "unknown field")?
             let hp = tk.line_start_help(ck, bc, e, Some(hint))?
             report(ck, bc, "N003", m, name_span, l, hp)?
-            tc.err_expr(ck, bc, sp)
+            expr.err_expr(ck, sp)
         },
     }
 }
@@ -760,7 +765,7 @@ pub fn array_field(
     if tm.text_is(ck, bc, name, "len") {
         let lit = tk.mk_usize_lit(ck, bc, sp, length)?
         var root: ?ExprId = Some(cur)
-        if tc.is_place(ck, bc, cur) { root = tk.place_root_value(ck, bc, cur) }
+        if hir.is_place(&ck.hir, &ck.ts, cur) { root = tk.place_root_value(ck, bc, cur) }
         let r = match root {
             Some(r) => if tk.is_literal(ck, bc, r) { NO_ROOT } else { Some(r) },
             None => None,
@@ -778,12 +783,12 @@ pub fn array_field(
         }
     }
     if tm.text_is(ck, bc, name, "ptr") {
-        if not tc.is_place(ck, bc, cur) {
+        if not hir.is_place(&ck.hir, &ck.ts, cur) {
             let m = label(ck, bc, "`.ptr` needs an array stored in a variable")?
             let l = label(ck, bc, "this array is a temporary")?
             let hp = label(ck, bc, "bind it with `let` first")?
             report(ck, bc, "T007", m, sp, l, Some(hp))?
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         }
         let mut_ = methods.place_mutability(ck, bc, cur)?.is_none()
         let pt = ck.ts().raw_ptr(elem, mut_, false)?
@@ -799,7 +804,7 @@ pub fn array_field(
     let hint = label(ck, bc, "arrays have `.len` and `.ptr`; index elements with `xs[i]`")?
     let hp = tk.line_start_help(ck, bc, e, Some(hint))?
     report(ck, bc, "N003", m, name_span, l, hp)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 // port-partial: sema.BodyChecker.slice_field (8j in progress: callees are TEMP stubs)
@@ -833,7 +838,7 @@ pub fn slice_field(
     let hint = label(ck, bc, "slices have `.len` and `.ptr`")?
     let hp = tk.line_start_help(ck, bc, e, Some(hint))?
     report(ck, bc, "N003", m, name_span, l, hp)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 // port-partial: sema.BodyChecker.check_call (8j in progress: callees are TEMP stubs)
@@ -847,7 +852,7 @@ pub fn check_call(
 ) Abort!ExprId {
     let c = tk.call_info(ck, bc, e)
     if macro_body.raw_struct_errors(ck, bc, ast.NodeId { i: e })? {
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     match tk.call_prologue(ck, bc, e, expected)? {
         Some(h) => return Ok(h),  // raw struct errors, a spliced macro call (D-182)
@@ -874,7 +879,7 @@ pub fn check_call(
                 )?
                 report(ck, bc, "T003", m, csp, l, Some(hp))?
                 variants.infer_args(ck, bc, Some(c.args))?
-                return tc.err_expr(ck, bc, c.span)
+                return expr.err_expr(ck, c.span)
             }
         },
         _ => {},
@@ -941,7 +946,7 @@ pub fn check_call(
                 // `([4]u8).has("len")`: a compound type (D-154).
                 let ub = tc.unparen(ck, bc, base)
                 let ct = tk.eval_type(ck, bc, ub)?
-                if tc.is_err(ck, bc, ct) { return give_up(ck, bc, c.args, c.span) }
+                if core.is_err(ct) { return give_up(ck, bc, c.args, c.span) }
                 return methods.check_assoc_call(ck, bc, e, ct)
             }
             match tk.import_of(ck, bc, base)? {
@@ -996,7 +1001,7 @@ pub fn check_module_call(
         SymKind.ExternFn => return finish_extern_call(ck, bc, e, msym),
         _ => {},
     }
-    tc.say_source(ck, bc, csp)?
+    state.say_source(ck, csp)?
     let text = take(ck)?
     let h = symbol_value(ck, bc, msym, csp, text)?
     not_callable(ck, bc, e, h)
@@ -1006,7 +1011,7 @@ pub fn check_module_call(
 pub fn not_callable(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) Abort!ExprId {
     let c = tk.call_info(ck, bc, e)
     let t = tc.hty(ck, bc, h)
-    if not tc.is_err(ck, bc, t) {
+    if not core.is_err(t) {
         say(ck, "value of type `")?
         say_ty(ck, t)?
         say(ck, "` is not callable")?
@@ -1027,7 +1032,7 @@ pub fn fn_value(
     sp: Span,
     text: Text,
 ) Abort!ExprId {
-    if not tk.ensure_declared(ck, bc, sym, Some(sp))? { return tc.err_expr(ck, bc, sp) }
+    if not signatures.ensure_declared(ck, sym, Some(sp))? { return expr.err_expr(ck, sp) }
     let fi = tk.fn_info(ck, bc, sym)
     if fi.is_template or fi.comptime_only {
         say(ck, "`")?
@@ -1057,11 +1062,11 @@ pub fn fn_value(
             "call it directly; a `fn` value is called at run time, but this function exists only at compile time or through its instances (decisions D-090, D-142)",
         )?
         report(ck, bc, "T015", m, sp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     let hfn = match fi.hfn {
         Some(h) => h,
-        None => return tc.err_expr(ck, bc, sp),
+        None => return expr.err_expr(ck, sp),
     }
     if fi.decl_unsafe {
         say(ck, "the `unsafe fn` `")?
@@ -1075,7 +1080,7 @@ pub fn fn_value(
             "calling a `fn` value is safe, so it cannot hold an `unsafe fn` (there are no `unsafe fn` types yet); pass a safe function that calls it inside `unsafe` (decisions D-090)",
         )?
         report(ck, bc, "T015", m, sp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     if fi.is_main {
         let m = label(ck, bc, "the entry point `main` cannot be used as a function value")?
@@ -1086,25 +1091,25 @@ pub fn fn_value(
             "move the code into a function that `main` calls, and pass that one (decisions D-090)",
         )?
         report(ck, bc, "T015", m, sp, l, Some(hp))?
-        return tc.err_expr(ck, bc, sp)
+        return expr.err_expr(ck, sp)
     }
     var params = List(TypeId).init(ck.alloc)
     errdefer params.deinit()
     var k: u32 = 0
     while k < fi.nparams {
         let (pt, _) = tk.hfn_param(ck, bc, hfn, k)
-        if tc.is_err(ck, bc, pt) {
+        if core.is_err(pt) {
             params.deinit()
-            return tc.err_expr(ck, bc, sp)
+            return expr.err_expr(ck, sp)
         }
         types.oom(params.push(pt))?
         k = k + 1
     }
-    if tc.is_err(ck, bc, fi.ret) or
+    if core.is_err(fi.ret) or
         not ensure_signature_sets(ck, bc, sym, sp, false)? or
         not callee_features_ok(ck, bc, sym, sp, false, true)? {
         params.deinit()
-        return tc.err_expr(ck, bc, sp)  // T045, U001 (phase 5.3)
+        return expr.err_expr(ck, sp)  // T045, U001 (phase 5.3)
     }
     use_fn(ck, bc, sym, Some(sp))?  // a member of a constructed type is checked once used (D-146)
     // An item-level `extern "c" fn` (or an `@export`) is a C function
@@ -1130,7 +1135,7 @@ pub fn call_method_of(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!?
         None => return Ok(None),
     }
     if not a.is_fn { return Ok(None) }
-    if not tk.ensure_declared(ck, bc, a.sym, None)? { return Ok(None) }
+    if not signatures.ensure_declared(ck, a.sym, None)? { return Ok(None) }
     let fi = tk.fn_info(ck, bc, a.sym)
     if fi.self_kind.is_some() and fi.hfn.is_some() { return Ok(Some(a.sym)) }
     Ok(None)
@@ -1159,7 +1164,7 @@ pub fn callee_name(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Text
     let c = tk.call_info(ck, bc, e)
     // TEMP(8j): charmi0's limit here is 40 bytes; `source_text_long` is 30.
     if tc.source_text_long(ck, bc, c.callee_span) { return label(ck, bc, "this function") }
-    tc.say_source(ck, bc, c.callee_span)?
+    state.say_source(ck, c.callee_span)?
     take(ck)
 }
 
@@ -1175,7 +1180,7 @@ fn kind_text(k: u32) []u8 {
 pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) Abort!ExprId {
     let c = tk.call_info(ck, bc, e)
     let ht = tc.hty(ck, bc, h)
-    if tc.is_err(ck, bc, ht) { return give_up(ck, bc, c.args, c.span) }
+    if core.is_err(ht) { return give_up(ck, bc, c.args, c.span) }
     if ht == types.NEVER {
         variants.infer_unused_args(ck, bc, c.args)?  // checked, but never evaluated (D-063)
         return Ok(h)
@@ -1188,7 +1193,7 @@ pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) 
             if f.c_abi {
                 // A C function pointer (spec 7.1, 7.2; phase 6a, D-333).
                 say(ck, "call through the C function pointer `")?
-                tc.say_source(ck, bc, c.callee_span)?
+                state.say_source(ck, c.callee_span)?
                 say(ck, "`")?
                 let what = take(ck)?
                 require_unsafe(ck, bc, what, c.span)?
@@ -1212,12 +1217,12 @@ pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) 
         return closures.call_closure(ck, bc, e, h, cur, st, c.callee_span)
     }
     let cwhat = label(ck, bc, "calling a value")?
-    if tk.constrained_misuse(ck, bc, st, cwhat, c.callee_span)? {
+    if pending.constrained_misuse_text(ck, bc, st, cwhat, c.callee_span)? {
         return give_up(ck, bc, c.args, c.span)  // phase 4g (D-199)
     }
     match call_method_of(ck, bc, st)? {
         Some(asym) => {
-            tk.check_assoc_visible(ck, bc, st, asym, c.callee_span)?
+            visibility.check_assoc_visible(ck, st, asym, c.callee_span)?
             let k = tk.fn_info(ck, bc, asym).self_kind ?? 0
             let call = label(ck, bc, "call")?
             let receiver = methods.adjust_receiver(
@@ -1356,7 +1361,7 @@ pub fn call_hir(
         None => {},
     }
     let asym = call_method_of(ck, bc, st)? ?? return Err(Abort.Internal)
-    tk.check_assoc_visible(ck, bc, st, asym, fspan)?
+    visibility.check_assoc_visible(ck, st, asym, fspan)?
     let fi = tk.fn_info(ck, bc, asym)
     let hfn = fi.hfn ?? return Err(Abort.Internal)
     var i: u32 = 1
@@ -1529,7 +1534,7 @@ pub fn check_rest_args(
             types.oom(out.push(rv))?
         },
         _ => {
-            let er = tc.err_expr(ck, bc, c.span)?
+            let er = expr.err_expr(ck, c.span)?
             types.oom(out.push(er))?
         },
     }
@@ -1579,7 +1584,7 @@ pub fn rest_value(
             let st = ck.ts().slice(elem, false)?
             state.ct_to_hir(ck, v, st, span, false)
         },
-        None => tc.err_expr(ck, bc, c.span),
+        None => expr.err_expr(ck, c.span),
     }
 }
 
@@ -1706,7 +1711,7 @@ fn sym_qual_name(ck: &Checker, sym: u32) Text {
 // port-partial: sema.BodyChecker.check_variadic_arg (8j in progress: callees are TEMP stubs)
 pub fn check_variadic_arg(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!void {
     let t = tc.hty(ck, bc, h)
-    if tc.is_err(ck, bc, t) or types.is_integer(&ck.ts, t) { return Ok({}) }
+    if core.is_err(t) or types.is_integer(&ck.ts, t) { return Ok({}) }
     match ck.ts.kind(t) {
         Ty.RawPtr(_) => return Ok({}),
         Ty.Float(_) => return Ok({}),
@@ -1799,7 +1804,9 @@ pub fn finish_fn_call(
     pre: []ExprId,
 ) Abort!ExprId {
     let c = tk.call_info(ck, bc, e)
-    if not tk.ensure_declared(ck, bc, sym, Some(c.span))? { return give_up(ck, bc, c.args, c.span) }
+    if not signatures.ensure_declared(ck, sym, Some(c.span))? {
+        return give_up(ck, bc, c.args, c.span)
+    }
     let fi = tk.fn_info(ck, bc, sym)
     if fi.intrinsic {
         return check_intrinsic_call(ck, bc, e, sym, pre)  // `std.meta.lit` (D-173)
@@ -1810,7 +1817,7 @@ pub fn finish_fn_call(
         None => return give_up(ck, bc, c.args, c.span),
     }
     use_fn(ck, bc, sym, Some(c.span))?  // a member of a constructed type is checked once used (D-146)
-    if fi.comptime_only and not tc.in_comptime(ck, bc) {
+    if fi.comptime_only and not expr.in_comptime(bc) {
         return comptime_only_call(ck, bc, e, sym, pre)
     }
     let pending = tk.is_pending_call(ck, bc, e)
@@ -1824,7 +1831,7 @@ pub fn finish_fn_call(
             let _ = coerce.expr_to(ck, bc, a, et)?
             k = k + 1
         }
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     var params = List(TypeId).init(ck.alloc)
     errdefer params.deinit()
@@ -1848,7 +1855,7 @@ pub fn finish_fn_call(
     let rest = rest_of(ck, bc, sym)
     if rest.is_some() and not rest_call_ok(ck, bc, e, sym)? {
         params.deinit()
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     var args = List(ExprId).init(ck.alloc)
     errdefer args.deinit()
@@ -1880,7 +1887,7 @@ pub fn comptime_only_call(
 ) Abort!ExprId {
     let c = tk.call_info(ck, bc, e)
     let fi = tk.fn_info(ck, bc, sym)
-    let hfn = fi.hfn ?? return tc.err_expr(ck, bc, c.span)
+    let hfn = fi.hfn ?? return expr.err_expr(ck, c.span)
     let saved = expr.enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
@@ -1924,7 +1931,7 @@ pub fn comptime_only_call(
     if rest.is_some() and not rest_call_ok(ck, bc, e, sym)? {
         expr.leave_ct_region(bc, saved)
         params.deinit()
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     var args = List(ExprId).init(ck.alloc)
     errdefer args.deinit()
@@ -1940,7 +1947,7 @@ pub fn comptime_only_call(
         // `module.m(..)` and `Type.m(..)` calls are spliced (D-182).
         args.deinit()
         macro_check.report_splice_later(ck, sym, c.span)?
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     let call = tk.mk_call(ck, bc, fi.ret, c.span, hfn, args.as_slice())
     args.deinit()
@@ -1954,7 +1961,7 @@ pub fn comptime_only_call(
     what.clear()
     if not res.ok {
         what.deinit()
-        return tc.err_expr(ck, bc, c.span)
+        return expr.err_expr(ck, c.span)
     }
     types.oom(what.extend_from_slice("the result of `"))?
     types.oom(what.extend_from_slice(ck.ds.get_text(fi.qual_name)))?

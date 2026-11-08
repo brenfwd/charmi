@@ -8,10 +8,19 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.coerce
+import sema.core
+import sema.expr
+import sema.iface_build
+import sema.interfaces
+import sema.methods
+import sema.paths
+import sema.spawn_dyn
+import sema.state
 import sema.state.Checker
 import sema.state.error_at
 import sema.state.say
@@ -26,6 +35,7 @@ import sema.temp8j_views as tw
 import sema.temp8j_views.Reason
 import sema.temp8j_views.SelfKind
 import sema.temp8j_views.ViewMember
+import sema.template_call
 import sema.variants
 import std.collections.List
 import types
@@ -58,7 +68,7 @@ fn report(
 /// `self.infer_unused_args(args)` then `self.err_expr(span)`.
 fn give_up(ck: &mut Checker, bc: &mut BodyChecker, args: Args, sp: Span) Abort!ExprId {
     variants.infer_unused_args(ck, bc, args)?
-    tc.err_expr(ck, bc, sp)
+    expr.err_expr(ck, sp)
 }
 
 /// `args[1:]`.
@@ -71,7 +81,7 @@ fn tail_args(a: Args) Args {
 /// bytes, in which case `fallback`.
 fn say_short_source(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, fallback: []u8) Abort!void {
     if tc.source_text_long(ck, bc, sp) { return say(ck, fallback) }
-    tc.say_source(ck, bc, sp)
+    state.say_source(ck, sp)
 }
 
 fn dyn_of(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?(TypeId, bool) {
@@ -92,7 +102,7 @@ pub fn check_template_call(
     sym: u32,
     pre: []ExprId,
 ) Abort!ExprId {
-    tw.template_call_body(ck, bc, e, sym, pre)
+    template_call.check_template_call(ck, bc, e, sym, pre)
 }
 
 // port-partial: sema.BodyChecker.check_iface_call (8j in progress: callees are TEMP stubs)
@@ -147,7 +157,7 @@ pub fn check_iface_call(
         say(ck, "(x, ...)`")?
         let l = take(ck)?
         report(ck, bc, "T002", m, cp.span, l, None)?
-        return tc.err_expr(ck, bc, cp.span)
+        return expr.err_expr(ck, cp.span)
     }
     let self_kind = match sk {
         Some(k) => match k {
@@ -159,7 +169,7 @@ pub fn check_iface_call(
     let a0 = tv.arg(ck, bc, cp.args, 0)
     let h0 = tc.check_expr(ck, bc, a0, None)?
     let rt = tc.hty(ck, bc, h0)
-    if tc.is_err(ck, bc, rt) { return give_up(ck, bc, tail_args(cp.args), cp.span) }
+    if core.is_err(rt) { return give_up(ck, bc, tail_args(cp.args), cp.span) }
     var t: ?TypeId = None
     var want: []u8 = "Self"
     match self_kind {
@@ -216,7 +226,7 @@ pub fn check_iface_call(
             return give_up(ck, bc, tail_args(cp.args), cp.span)
         },
     }
-    if not tw.require_satisfies(ck, bc, tt, it, a0sp, "the receiver's type")? {
+    if not interfaces.require_satisfies(ck, tt, it, a0sp, "the receiver's type")? {
         return give_up(ck, bc, tail_args(cp.args), cp.span)
     }
     tw.note_iface_use(ck, bc, cp.name_span, it, cp.name)?
@@ -280,7 +290,7 @@ pub fn check_ldyn_call(
         _ => false,
     }
     if is_error or not vm.has_sig { return give_up(ck, bc, cp.args, cp.span) }
-    if tc.in_comptime(ck, bc) {
+    if expr.in_comptime(bc) {
         variants.infer_unused_args(ck, bc, cp.args)?
         say(ck, "a call through `")?
         say_ty(ck, st)?
@@ -293,7 +303,7 @@ pub fn check_ldyn_call(
             "calls through a `linear dyn` are run-time only (decisions D-201, D-238)",
         )?
         report(ck, bc, "C008", m, cp.span, l, Some(hp))?
-        return tc.err_expr(ck, bc, cp.span)
+        return expr.err_expr(ck, cp.span)
     }
     let by_value = match vm.self_kind {
         SelfKind.Value => true,
@@ -331,7 +341,7 @@ pub fn check_ldyn_call(
     }
     match vm.reason {
         Reason.Consuming => {
-            let receiver = tw.adjust_receiver(
+            let receiver = methods.adjust_receiver(
                 ck,
                 bc,
                 recv,
@@ -379,13 +389,13 @@ pub fn check_ldyn_call(
         SelfKind.Mut => true,
         _ => false,
     }
-    let r = tw.adjust_receiver(
+    let r = methods.adjust_receiver(
         ck,
         bc,
         recv,
         cur,
         st,
-        if mut_ { "mut" } else { "ref" },
+        (if mut_ { "mut" } else { "ref" }),
         cp.base_span,
         cp.name,
     )?
@@ -409,33 +419,39 @@ pub fn make_view(
         Ty.Ref(r) => (r.to, r.mut_),
         _ => return Err(Abort.Internal),
     }
-    let unconstrained = tw.is_opaque(ck, bc, pointee) and
+    let unconstrained = core.is_opaque(&ck.ts, pointee) and
         types.constraint_of(&ck.ts, pointee).is_none() and
         not types.is_closed_param(&ck.ts, pointee)
     if not unconstrained {
         // Only an unconstrained type parameter itself is checked at each
         // instance (6.2; D-148; D-205).
-        if not tw.require_satisfies(ck, bc, pointee, it, esp, "the type behind the reference")? {
-            return tc.err_expr(ck, bc, esp)
+        if not interfaces.require_satisfies(
+            ck,
+            pointee,
+            it,
+            esp,
+            "the type behind the reference",
+        )? {
+            return expr.err_expr(ck, esp)
         }
     }
     var table: ?u32 = None
-    if not types.contains_param(&ck.ts, pointee)? and not tw.is_opaque(ck, bc, pointee) {
-        table = tw.vtable_for(ck, bc, pointee, it, esp)?
+    if not types.contains_param(&ck.ts, pointee)? and not core.is_opaque(&ck.ts, pointee) {
+        table = spawn_dyn.vtable_for(ck, pointee, it, esp)?
         match table {
             Some(tb) => if not tw.table_features_ok(ck, bc, tb, it, pointee, esp)? {
-                return tc.err_expr(ck, bc, esp)
+                return expr.err_expr(ck, esp)
             },
             None => {},
         }
     }
     var r = h
-    if tc.is_place(ck, bc, h) and smut {
-        match tc.unique_reason(ck, bc, h)? {
+    if hir.is_place(&ck.hir, &ck.ts, h) and smut {
+        match methods.unique_reason(ck, bc, h)? {
             Some(reason) => {
                 let hsp = tc.hspan(ck, bc, h)
                 say(ck, "cannot reborrow `")?
-                tc.say_path(ck, bc, h)?
+                paths.path_str(ck, h)?
                 say(ck, "` for this view")?
                 let m = take(ck)?
                 let d = tc.mk_deref(ck, bc, pointee, hsp, h)?
@@ -471,10 +487,10 @@ pub fn view_operand(
         Some((_, m)) => m,
         None => false,
     }
-    if tc.is_place(ck, bc, h) and dmut {
+    if hir.is_place(&ck.hir, &ck.ts, h) and dmut {
         if mut_ {
             let d = tw.shared_deref_of(ck, bc, h)?
-            if d.is_some() or tc.slice_elem_on_path(ck, bc, h) {
+            if d.is_some() or paths.slice_elem_on_path(ck, h) {
                 let behind: []u8 = match d {
                     Some(raw) => if raw { "a `*` (const) pointer" } else { "a `&` reference" },
                     None => "a slice, a shared borrow",
@@ -483,7 +499,7 @@ pub fn view_operand(
                 // `shown`: "the view `<path>`", or for a written receiver
                 // whose path is internal (`<`), its source text.
                 say(ck, "the view `")?
-                tc.say_path(ck, bc, h)?
+                paths.path_str(ck, h)?
                 say(ck, "`")?
                 let shown = take(ck)?
                 var internal = false
@@ -498,7 +514,7 @@ pub fn view_operand(
                                 say(ck, "the view")?
                             } else {
                                 say(ck, "the view `")?
-                                tc.say_source(ck, bc, w)?
+                                state.say_source(ck, w)?
                                 say(ck, "` points to")?
                             }
                         } else {
@@ -544,7 +560,7 @@ pub fn check_upcast(
     let (siface, smut) = dyn_of(ck, bc, src) ?? return Err(Abort.Internal)
     var path = List(u32).init(ck.alloc)
     errdefer path.deinit()
-    if not tw.embed_path(ck, bc, siface, it, &mut path)? {
+    if not iface_build.embed_path(ck, siface, it, &mut path)? {
         path.deinit()
         say(ck, "`")?
         say_ty(ck, src)?
@@ -577,7 +593,7 @@ pub fn check_upcast(
         let hp = take(ck)?
         let notes: [1]Text = [note]
         error_at(ck, "C005", m, esp, l, no_labels(), notes[0..1], Some(hp))?
-        return tc.err_expr(ck, bc, esp)
+        return expr.err_expr(ck, esp)
     }
     var cur = siface
     for k in path.as_slice() {
@@ -594,7 +610,7 @@ pub fn check_upcast(
         say(ck, "the view")?
     } else {
         say(ck, "`")?
-        tc.say_source(ck, bc, asp)?
+        state.say_source(ck, asp)?
         say(ck, "`")?
     }
     say(ck, " (`")?
@@ -634,7 +650,7 @@ pub fn report_dyn_arg(
         Some(view) => {
             let (viface, _) = dyn_of(ck, bc, view) ?? return Err(Abort.Internal)
             // `inner`: the text after `&mut ` / `&`, or `*text`.
-            tc.say_source(ck, bc, asp)?
+            state.say_source(ck, asp)?
             let text = take(ck)?
             let tb = ck.ds.pool.get(text)
             var skip: u32 = 0
@@ -656,7 +672,7 @@ pub fn report_dyn_arg(
             }
             var path = List(u32).init(ck.alloc)
             errdefer path.deinit()
-            let embeds = tw.embed_path(ck, bc, viface, it, &mut path)?
+            let embeds = iface_build.embed_path(ck, viface, it, &mut path)?
             path.deinit()
             if not embeds {
                 // No upcast leads there: suggest the value (D-205).
@@ -733,7 +749,7 @@ pub fn report_dyn_arg(
 
 fn say_iface(ck: &mut Checker, bc: &mut BodyChecker, isp: Span, long: bool, it: TypeId) Abort!void {
     if long { return say_ty(ck, it) }
-    tc.say_source(ck, bc, isp)
+    state.say_source(ck, isp)
 }
 
 fn say_inner(ck: &mut Checker, bc: &mut BodyChecker, text: Text, skip: u32, star: bool) Abort!void {
@@ -926,7 +942,7 @@ pub fn check_view_call(
         report_c007(ck, bc, cp.name, cp.name_span, dt, vm, true)?
         return give_up(ck, bc, cp.args, cp.span)
     }
-    if tc.in_comptime(ck, bc) {
+    if expr.in_comptime(bc) {
         variants.infer_unused_args(ck, bc, cp.args)?
         say(ck, "a call through `")?
         say_ty(ck, dt)?
@@ -939,7 +955,7 @@ pub fn check_view_call(
             "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
         )?
         report(ck, bc, "C008", m, cp.span, l, Some(hp))?
-        return tc.err_expr(ck, bc, cp.span)
+        return expr.err_expr(ck, cp.span)
     }
     say(ck, "method `")?
     say_text(ck, cp.name)?
