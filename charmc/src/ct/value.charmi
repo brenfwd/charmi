@@ -161,6 +161,11 @@ pub const MemObject = struct {
     pub cells: i64,
 }
 
+/// No aggregate (`Values.last_copy`, `Values.obj_owned`).
+pub const NO_AGG: u32 = 4294967295
+/// Aggregates shorter than this are not reused (not worth the search).
+pub const MIN_REUSE: u32 = 64
+
 /// The arena of one top-level evaluation's values and objects.
 pub const Values = linear struct {
     pub ints: Ints,
@@ -171,6 +176,15 @@ pub const Values = linear struct {
     pub steps: List(i64),
     pub objects: List(MemObject),
     pub bytes: List(u8),
+    /// The aggregate the last `copy_value` made (`NO_AGG`: none), which the
+    /// `bind` that follows may own (charmc only: frame objects' copies are
+    /// reused once the object dies, so a loop of `let b = a` stays bounded;
+    /// charmi0's garbage collector does this).
+    pub last_copy: u32,
+    /// Per object: the aggregate it owns (`NO_AGG`: none).
+    pub obj_owned: List(u32),
+    /// Dead owned aggregates' cells, for reuse by one of the same length.
+    pub free_blocks: List(VAgg),
 
     pub fn init(alloc: Allocator) Values {
         Values {
@@ -182,11 +196,83 @@ pub const Values = linear struct {
             steps: List(i64).init(alloc),
             objects: List(MemObject).init(alloc),
             bytes: List(u8).init(alloc),
+            last_copy: NO_AGG,
+            obj_owned: List(u32).init(alloc),
+            free_blocks: List(VAgg).init(alloc),
         }
     }
 
+    /// `v` is a fresh copy (`copy_value`'s result).
+    pub fn note_copy(self: &mut Self, v: Value) void {
+        match v {
+            Value.Agg(a) => { self.last_copy = a },
+            _ => {},
+        }
+    }
+
+    /// Object `o` was just bound to `v`: it owns `v` when `v` is the last
+    /// fresh copy.
+    pub fn own(self: &mut Self, o: u32, v: Value) void {
+        let a = match v {
+            Value.Agg(a) => a,
+            _ => return,
+        }
+        if a != self.last_copy or a == NO_AGG { return }
+        self.last_copy = NO_AGG
+        if self.agg_of(a).len < MIN_REUSE { return }
+        while self.obj_owned.len() <= (o as usize) {
+            match self.obj_owned.push(NO_AGG) {
+                Ok(_) => {},
+                Err(_) => return,
+            }
+        }
+        match self.obj_owned.get_mut(o as usize) {
+            Some(x) => { *x = a },
+            None => {},
+        }
+    }
+
+    /// Object `o` died: the cells of the aggregate it owns may be reused.
+    pub fn free_owned(self: &mut Self, o: u32) void {
+        let a = match self.obj_owned.get_mut(o as usize) {
+            Some(x) => {
+                let a = *x
+                *x = NO_AGG
+                a
+            },
+            None => return,
+        }
+        if a == NO_AGG { return }
+        if self.free_blocks.len() >= 64 { return }
+        let g = self.agg_of(a)
+        let _ = self.free_blocks.push(g)
+    }
+
+    /// The start of a dead block of exactly `n` cells, taken off the list.
+    fn reuse_block(self: &mut Self, n: u32) ?u32 {
+        if n < MIN_REUSE { return None }
+        var i: usize = 0
+        while i < self.free_blocks.len() {
+            let g = *(self.free_blocks.get(i) ?? return None)
+            if g.len == n {
+                let last = self.free_blocks.len() -% 1
+                let lg = *(self.free_blocks.get(last) ?? return None)
+                match self.free_blocks.get_mut(i) {
+                    Some(x) => { *x = lg },
+                    None => {},
+                }
+                self.free_blocks.truncate(last)
+                return Some(g.start)
+            }
+            i = i +% 1
+        }
+        None
+    }
+
     pub fn deinit(self: Self) void {
-        let Values { ints, cells, aggs, enums, vectors, steps, objects, bytes } = self
+        let Values { ints, cells, aggs, enums, vectors, steps, objects, bytes, last_copy: _, obj_owned, free_blocks } = self
+        obj_owned.deinit()
+        free_blocks.deinit()
         ints.deinit()
         cells.deinit()
         aggs.deinit()
@@ -210,6 +296,22 @@ pub const Values = linear struct {
 
     /// A new aggregate of `ty` with `n` cells of `fill`.
     pub fn agg_fill(self: &mut Self, ty: TypeId, n: u32, fill: Value) Abort!Value {
+        match self.reuse_block(n) {
+            Some(start) => {
+                var k: u32 = 0
+                while k < n {
+                    match self.cells.get_mut((start +% k) as usize) {
+                        Some(c) => { *c = fill },
+                        None => return Err(Abort.Internal),
+                    }
+                    k = k +% 1
+                }
+                let id = u32.try_from(self.aggs.len()) ?? return Err(Abort.Internal)
+                oom(self.aggs.push(VAgg { ty: ty, start: start, len: n }))?
+                return Ok(Value.Agg(id))
+            },
+            None => {},
+        }
         let start = u32.try_from(self.cells.len()) ?? return Err(Abort.Internal)
         var i: u32 = 0
         while i < n {
