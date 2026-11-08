@@ -4246,6 +4246,28 @@ Python behaviour charmi0 relies on and is checked against goldens written by cha
 | `intern` | names to dense ids in first-seen order (FxHash, D-604) |
 | `golden` | test helper: reading the goldens |
 
+## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
+
+* Stages. Stage 1 is charmi0's build of charmc (8b's cache, `build/charmc/<hash>/charmc`, normally -O0). Stage 2
+  is charmc built by stage 1, stage 3 charmc built by stage 2, both by `scripts/bootstrap.sh` into
+  `build/bootstrap/stage{2,3}` (`--out DIR` elsewhere), each with its pre-opt `charmc.ll` written by the same run
+  (`--emit-llvm=`). The script exits 0 only when `cmp` finds stage 2 and stage 3 identical.
+* Levels. `--level O0|O2|Os` (default O2) applies to stages 2 and 3; stage 1's level does not matter, since a
+  deterministic charmc's output cannot depend on the level it was built at (the -O2 pair is built by an -O0
+  stage 1). `-g` adds debug info.
+* Controls. Stages 2 and 3 run under `env -i PATH HOME TMPDIR CC LC_ALL=C TZ=UTC` inside a MemoryMax=8G scope
+  (`CHARMI_BOOTSTRAP_SCOPE`), with a `timeout`; the generic CPU (`readelf -n` shows `x86-64-baseline`); the static
+  LLVM words of `tools/llvm_config.py --link static` (its version goes to `report.txt`); `charmc/charmi.toml`
+  `[build] link_args = ["-Wl,--build-id=none"]` (the script warns when a build-id note appears).
+* Prefix map. `charmc build -g --debug-prefix-map OLD=NEW` rewrites DIFile directories (longest prefix at a `/`
+  wins); `-g` stages pass `$ROOT/std=<std>` and `$ROOT=.`, so a checkout at another path gives the same bytes.
+* Diagnosis. `tools/bootstrap_diff.py STAGE_A STAGE_B` prints the first differing pre-opt IR function with
+  context, the first differing executable offset and its section, a build-id note, and `/tmp/` or checkout-path
+  strings.
+* CI. `./ci.sh --bootstrap`: the -O0 pair, then tests/run, tests/reject and tests/test under the stage-2 charmc
+  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/charmc/bootstrap_known_failures.txt`, which only
+  shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O2 and -O0 -g pairs.
+
 ## Tests
 
 `tests/run_tests.py` discovers:

@@ -1707,6 +1707,58 @@ pub fn find_module(
     Ok((true, m?))
 }
 
+// port: resolve.resolve (its `extra` loop; D-216)
+/// The files of `extra` loaded as modules of the program too (`test` of a
+/// package: every file of its roots and its `tests/` root; `test std`: every
+/// std file), each by its module path on the search path: the first root
+/// wins, and a file shadowed by an earlier root's gets N013 at its first line
+/// and is not compiled (spec 7.6; D-106).
+fn load_extra(
+    env: &Env,
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    sp: &SearchPath,
+    extra: [][]u8,
+) Abort!void {
+    for path in extra {
+        let pt = ds.text(path)?
+        let real = real_text(ds, pt)?
+        if by_real_path(r, ds.get_text(real)).is_some() { continue }
+        var segs = List(Text).init(ds.alloc())
+        errdefer segs.deinit()
+        if locate(ds, sp, pt, &mut segs)?.is_none() {
+            segs.deinit()
+            continue
+        }
+        var view = List(project.ViewEntry).init(ds.alloc())
+        errdefer view.deinit()
+        view_of(r, sp, NONE, &mut view)?
+        var found = List(Found).init(ds.alloc())
+        errdefer found.deinit()
+        module_entries(env, ds, sp, segs.as_slice(), &view, &mut found)?
+        view.deinit()
+        let first = match found.get(0) {
+            Some(f) => *f,
+            None => {
+                found.deinit()
+                segs.deinit()
+                continue
+            },
+        }
+        let first_real = real_text(ds, first.path)?
+        if not mem.eql(u8, ds.get_text(first_real), ds.get_text(real)) {
+            let span = file_start_span(env, ds, pt)?
+            warn_shadowed(r, ds, sp, segs.as_slice(), &found, span)?
+        }
+        found.deinit()
+        let _ = load_module(env, r, ds, a, tk, sp, first.root, first.path, segs.as_slice(), None)?
+        segs.deinit()
+    }
+    Ok({})
+}
+
 // port: resolve.relative_help
 /// The help of the N009 for a relative import: the absolute module path
 /// the file it names has (spec 7.6; D-103).
@@ -2703,11 +2755,34 @@ pub fn resolve(
     sp: &SearchPath,
     module: NodeId,
     path: Text,
+    extra: [][]u8,
+    implicit: [][]u8,
 ) Abort!ModId {
     let real = real_text(ds, path)?
     let entry = add_module(r, ds, new_scope(module, path, real))?
     setup_entry(r, ds, sp, entry)?
     index_module_path(r, ds, entry)?
+    load_extra(env, r, ds, a, tk, sp, extra)?
+    for name in implicit {
+        if by_module_path(r, name).is_some() { continue }
+        var segs = List(Text).init(ds.alloc())
+        errdefer segs.deinit()
+        var rest = name
+        loop {
+            match mem.index_of(u8, rest, 46) {
+                Some(k) => {
+                    oom(segs.push(ds.text(rest.slice(0, k) ?? rest)?))?
+                    rest = rest.slice(k +% 1, rest.len) ?? rest
+                },
+                None => {
+                    oom(segs.push(ds.text(rest)?))?
+                    break
+                },
+            }
+        }
+        let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, NONE)?
+        segs.deinit()
+    }
     var i: u32 = 0
     while (i as usize) < r.mods.len() {
         let ms = *(r.module(i) ?? return Err(Abort.Internal))
