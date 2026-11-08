@@ -760,6 +760,7 @@ class Harness:
         self.ported = ported_stages(self.stages, self.done)
         self.ref = Reference(use_ref_cache, fork)
         self.parity = read_parity()
+        self.parity_set = set(self.parity)
         self.divergences = read_divergences()
 
     def close(self) -> None:
@@ -898,6 +899,13 @@ def modes_for(c: Case, h: Harness, wanted: list[str]) -> list[str]:
     for m in DUMP_ORDER:
         if m in wanted and h.mode_possible(m) and not (c.kind == "std" and m == "cir"):
             deepest = m
+    # A shallower dump mode parity.txt lists for the case keeps being
+    # compared (the ratchet never silently drops a pair).
+    for m in DUMP_ORDER:
+        if m == deepest:
+            break
+        if m in wanted and h.mode_possible(m) and f"{m} {c.name}" in h.parity_set:
+            out.append(m)
     if deepest != "":
         out.append(deepest)
     if c.kind == "run" and "run" in wanted and h.mode_possible("run"):

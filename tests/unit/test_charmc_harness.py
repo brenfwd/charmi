@@ -110,6 +110,7 @@ class FakeHarness(harness.Harness):
         self.gots = gots
         self.divergences = divergences
         self.parity = parity
+        self.parity_set = set(parity)
         self.ref = harness.Reference.__new__(harness.Reference)
         self.ref.runs = 0
         self.ref.hits = 0
@@ -217,7 +218,10 @@ class MemoryCap(unittest.TestCase):
                 os.environ["CHARMI_CHARMC_PROCS"] = old
 
     def test_cap_kill_is_a_failure_not_a_hang(self):
-        o = harness.run_under_test([sys.executable, "-c", "x = bytearray(3 * 1024 ** 3)"], [], ROOT, 60)
+        # More than the RLIMIT_AS cap (charmc's limit plus the pipeline stack
+        # reservation): refused at once, nothing is touched.
+        big = harness.CHARMC_AS_LIMIT + harness.PIPELINE_STACK_RESERVE + 1024 ** 3
+        o = harness.run_under_test([sys.executable, "-c", f"x = bytearray({big})"], [], ROOT, 60)
         self.assertEqual(o.failure, "memory cap")
         h = FakeHarness({"x": outcome(0)}, {"x": o}, {}, [])
         v = h.judge(harness.Case("x", "cli", "/x", ""), "cli")

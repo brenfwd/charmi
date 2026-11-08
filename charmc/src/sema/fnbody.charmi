@@ -8,14 +8,12 @@
 // `closed_mismatch`.
 
 import ast
-import diagnostics
-import macros
-import lexer
-import ct.value
+import ast.Kind
 import ct.eval
 import ct.freeze
 import ct.memory
-import ast.Kind
+import ct.value
+import diagnostics
 import diagnostics.Abort
 import diagnostics.Label
 import diagnostics.Span
@@ -28,13 +26,14 @@ import ids
 import ids.ModId
 import ids.SymId
 import ids.TypeId
+import lexer
+import macros
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
 import sema.body.TopicCtx
 import sema.closures
 import sema.coerce
-import sema.temp8j_closures
 import sema.comptime_check
 import sema.core
 import sema.declare_fns
@@ -61,6 +60,7 @@ import sema.state.txt
 import sema.stub.not_ported
 import sema.stub8s
 import sema.temp8i
+import sema.temp8j_closures
 import sema.templates
 import sema.type_eval
 import sema.type_path as tpath
@@ -610,14 +610,24 @@ pub fn lend_type_topics(ck: &mut Checker, bc: &BodyChecker) Abort!TopicsSaved {
             },
         }
     }
-    match bc.topics.get(bc.v.closure_topic as usize) {
-        Some(t) => {
-            ck.v().type_closure_topic_on = true
-            ck.v().type_closure_topic = *t
-        },
-        None => { ck.v().type_closure_topic_on = false },
-    }
+    ck.v().type_closure_topic_on = bc.v.closure_topic_on
+    ck.v().type_closure_topic = bc.v.closure_topic
     Ok(out)
+}
+
+/// The lent topics back into `bc` (charmi0 lends the list itself, so a
+/// `_` in the type counts as a use of the body's topic, T033, and a
+/// borrowed literal topic's hidden local is the body's).
+pub fn return_type_topics(ck: &mut Checker, bc: &mut BodyChecker) void {
+    var i: usize = 0
+    while i < bc.topics.len() and i < ck.type_topics.len() {
+        let t = *(ck.type_topics.get(i) ?? break)
+        match bc.topics().get_mut(i) {
+            Some(x) => { *x = t },
+            None => {},
+        }
+        i = i +% 1
+    }
 }
 
 pub fn restore_type_topics(ck: &mut Checker, saved: TopicsSaved) void {
@@ -649,6 +659,7 @@ pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!Ty
     for k in tkeys.as_slice() { let _ = ck.type_of_types().remove(&k) }
     tkeys.deinit()
     ck.v().type_of_body = saved_body
+    return_type_topics(ck, bc)
     restore_type_topics(ck, saved)
     let t = r?
     let sp = type_eval.node_span(&ck.ast, e)
@@ -658,7 +669,12 @@ pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!Ty
 
 /// The `@type_of(x)` operands in the type expression `e`, typed by this
 /// body (`unevaluated_type`, D-249) for `type_eval.type_of_type`.
-fn type_of_args(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, keys: &mut List(u32)) Abort!void {
+fn type_of_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    keys: &mut List(u32),
+) Abort!void {
     var stack = List(u32).init(ck.alloc)
     errdefer stack.deinit()
     oom(stack.push(e.i))?
@@ -669,7 +685,9 @@ fn type_of_args(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, keys: &mu
         let n = *(ck.ast.get(ast.NodeId { i: cur }) ?? continue)
         match n.kind {
             ast.Kind.BuiltinCall(b) => {
-                if mem.eql(u8, ck.ast.name(b.name), "type_of") and b.args.len == 1 and b.kwargs.len == 0 {
+                if mem.eql(u8, ck.ast.name(b.name), "type_of") and
+                    b.args.len == 1 and
+                    b.kwargs.len == 0 {
                     let x = *(ck.ast.list(b.args).get(0) ?? continue)
                     let t = unevaluated_type(ck, bc, x)?
                     match ck.type_of_types().insert(cur, t) {
@@ -697,7 +715,7 @@ fn type_of_args(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, keys: &mu
     Ok({})
 }
 
-// port: sema.BodyChecker.unevaluated_type
+// port-partial: sema.BodyChecker.unevaluated_type (slice 8k open)
 /// The type of `x` checked in an unevaluated context (phase 5e, D-249):
 /// its HIR is discarded; it may read run-time locals even inside a
 /// comptime region (only their types are used).
@@ -722,6 +740,7 @@ pub fn type_path(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!?T
     let saved = lend_type_topics(ck, bc)?
     let sc = scope_opt(ck, bc)
     let r = tpath.type_path(ck, e, opt(bc.v.owner), sc)
+    return_type_topics(ck, bc)
     restore_type_topics(ck, saved)
     match r? {
         Some(t) => {
@@ -864,7 +883,7 @@ pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?state.CtVal {
     Ok(None)
 }
 
-// port: sema.Checker.run_comptime
+// port-partial: sema.Checker.run_comptime (slice 8h open)
 /// One top-level evaluation of `h` by the interpreter: its value, or None
 /// after an error (reported).  The checker's arenas are moved into the
 /// evaluation for its duration (`ct.eval.Lent`, D-1260), its comptime
@@ -1058,9 +1077,11 @@ pub fn const_value_hir(ck: &mut Checker, cv: state.ConstValue, span: Span) Abort
         let obj = state.static_object(ck, cv.ty, v)?
         let rt = ck.ts().ref_to(cv.ty, false)?
         let st = ck.hir().add_expr(rt, span, HExprKind.Static(hir.HStatic {
-            obj: hir.Opaque { kind: ct.freeze.OPAQUE_MEMOBJECT, i: obj },
-        }))?
-        return ck.hir().add_expr(cv.ty, span, HExprKind.Deref(hir.HDeref { base: st, raw_owned: false }))
+                obj: hir.Opaque { kind: ct.freeze.OPAQUE_MEMOBJECT, i: obj },
+            }))?
+        return ck
+            .hir()
+            .add_expr(cv.ty, span, HExprKind.Deref(hir.HDeref { base: st, raw_owned: false }))
     }
     templates.value_hir(ck, v, cv.ty, span)
 }
@@ -1142,7 +1163,7 @@ fn prechecks_of(ck: &mut Checker, order: []SymId) Abort!void {
     Ok({})
 }
 
-// port: sema.Checker.const_macro_call
+// port-partial: sema.Checker.const_macro_call (slice 8h open)
 /// A constant's initializer that is a macro call written with a brace
 /// argument (D-182): the call, else None.
 pub fn const_macro_call(

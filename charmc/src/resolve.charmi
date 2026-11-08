@@ -1555,7 +1555,13 @@ pub fn load_module(
 /// Code values show a standard-library file by its place in the library,
 /// not where it is installed (`<std>/...`, D-179), and a dependency's by its
 /// place in the package (D-424).
-fn set_value_path(ds: &mut Diagnostics, sp: &SearchPath, file: u32, segs: []Text, root: u32) Abort!void {
+fn set_value_path(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    file: u32,
+    segs: []Text,
+    root: u32,
+) Abort!void {
     let rest = segs.slice(1, segs.len) ?? return Ok({})
     var b = List(u8).init(ds.alloc())
     errdefer b.deinit()
@@ -1614,21 +1620,25 @@ fn locate(ds: &mut Diagnostics, sp: &SearchPath, real: Text, out: &mut List(Text
 const Found = struct {
     root: u32,
     path: Text,
+    /// The leading segments of `segs` the view's prefix took.
+    rest: usize,
 }
 
-/// Every root where module `segs` exists, in search order (the global
+/// Every root where module `segs` exists, in search order (the importer's
+/// view; the global
 /// view): project.SearchPath.module_entries.
 fn module_entries(
     env: &Env,
     ds: &mut Diagnostics,
     sp: &SearchPath,
     segs: []Text,
+    view: &List(project.ViewEntry),
     out: &mut List(Found),
 ) Abort!void {
     var es = List(project.ModuleEntry).init(ds.alloc())
     errdefer es.deinit()
-    project.module_entries(env, ds, sp, segs, None, &mut es)?
-    for e in es.as_slice() { oom(out.push(Found { root: e.root, path: e.path }))? }
+    project.module_entries(env, ds, sp, segs, Some(view), &mut es)?
+    for e in es.as_slice() { oom(out.push(Found { root: e.root, path: e.path, rest: e.rest }))? }
     es.deinit()
     Ok({})
 }
@@ -1640,19 +1650,22 @@ fn package_dirs(
     ds: &mut Diagnostics,
     sp: &SearchPath,
     segs: []Text,
+    view: &List(project.ViewEntry),
     out: &mut List(Found),
 ) Abort!void {
     var es = List(project.ModuleEntry).init(ds.alloc())
     errdefer es.deinit()
-    project.package_dirs(env, ds, sp, segs, None, &mut es)?
-    for e in es.as_slice() { oom(out.push(Found { root: e.root, path: e.path }))? }
+    project.package_dirs(env, ds, sp, segs, Some(view), &mut es)?
+    for e in es.as_slice() { oom(out.push(Found { root: e.root, path: e.path, rest: e.rest }))? }
     es.deinit()
     Ok({})
 }
 
 // port: resolve.find_module
-/// (exists, module) of module `segs`: the first root that has it wins;
-/// the module is None if the file cannot be read.
+/// (exists, module) of module `segs` as `importer` imports it (its
+/// package view; `NONE`: the global paths): the first root that has it
+/// wins (N013 for the others); the module is None if the file cannot be
+/// read.
 pub fn find_module(
     env: &Env,
     r: &mut Resolve,
@@ -1662,62 +1675,199 @@ pub fn find_module(
     sp: &SearchPath,
     segs: []Text,
     span: ?Span,
+    importer: ModId,
 ) Abort!(bool, ?ModId) {
+    var view = List(project.ViewEntry).init(ds.alloc())
+    errdefer view.deinit()
+    view_of(r, sp, importer, &mut view)?
     var found = List(Found).init(ds.alloc())
     errdefer found.deinit()
-    module_entries(env, ds, sp, segs, &mut found)?
+    let fr = module_entries(env, ds, sp, segs, &view, &mut found)
+    view.deinit()
+    fr?
     let first = match found.get(0) {
-        Some(f) => Some(*f),
-        None => None,
+        Some(f) => *f,
+        None => {
+            found.deinit()
+            return Ok((false, None))
+        },
     }
-    let shadow = warn_shadowed(r, ds, sp, segs, &found, span)
+    // The module's global path: its root's prefix, then the rest.
+    var gsegs = List(Text).init(ds.alloc())
+    errdefer gsegs.deinit()
+    let rt = sp.roots.get(first.root as usize) ?? return Err(Abort.Internal)
+    prefix_segs(ds, rt.prefix, &mut gsegs)?
+    oom(gsegs.extend_from_slice(segs.slice(first.rest, segs.len) ?? segs))?
+    let shadow = warn_shadowed(r, ds, sp, gsegs.as_slice(), &found, span)
     found.deinit()
     shadow?
-    match first {
-        Some(f) => case_clash(env, r, ds, f.path, span)?,
+    case_clash(env, r, ds, first.path, span)?
+    let m = load_module(env, r, ds, a, tk, sp, first.root, first.path, gsegs.as_slice(), span)
+    gsegs.deinit()
+    Ok((true, m?))
+}
+
+// port: resolve.relative_help
+/// The help of the N009 for a relative import: the absolute module path
+/// the file it names has (spec 7.6; D-103).
+fn relative_help(
+    env: &Env,
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    a: &Ast,
+    sp: &SearchPath,
+    d: &ImportDecl,
+    importer: ModId,
+) Abort!Text {
+    let ms = r.module(importer) ?? return Err(Abort.Internal)
+    var base = List(u8).init(ds.alloc())
+    errdefer base.deinit()
+    oom(base.extend_from_slice(ds.get_text(ms.path)))?
+    driver.dirname(&mut base)
+    for sy in a.sym_list(d.path) {
+        let ends_slash = match base.get(base.len() -% 1) {
+            Some(c) => *c == 47,
+            None => true,
+        }
+        if not ends_slash { oom(base.push(47))? }
+        oom(base.extend_from_slice(a.name(sy)))?
+    }
+    var norm = List(u8).init(ds.alloc())
+    errdefer norm.deinit()
+    project.normpath(base.as_slice(), &mut norm)?
+    base.deinit()
+    var flat = List(u8).init(ds.alloc())
+    errdefer flat.deinit()
+    oom(flat.extend_from_slice(norm.as_slice()))?
+    oom(flat.extend_from_slice(project.SOURCE_EXT))?
+    var nested = List(u8).init(ds.alloc())
+    errdefer nested.deinit()
+    oom(nested.extend_from_slice(norm.as_slice()))?
+    oom(nested.extend_from_slice("/mod"))?
+    oom(nested.extend_from_slice(project.SOURCE_EXT))?
+    norm.deinit()
+    var alias = List(u8).init(ds.alloc())
+    errdefer alias.deinit()
+    match d.alias {
+        Some(al) => {
+            oom(alias.extend_from_slice(" as "))?
+            oom(alias.extend_from_slice(a.name(al)))?
+        },
         None => {},
     }
-    match first {
-        Some(f) => {
-            let m = load_module(env, r, ds, a, tk, sp, f.root, f.path, segs, span)?
-            Ok((true, m))
-        },
-        None => Ok((false, None)),
+    var segs = List(Text).init(ds.alloc())
+    errdefer segs.deinit()
+    var b = List(u8).init(ds.alloc())
+    errdefer b.deinit()
+    if not inputs.isfile(env, flat.as_slice()) and inputs.isfile(env, nested.as_slice()) {
+        match project.locate(ds, sp, nested.as_slice(), &mut segs)? {
+            Some(_) => {
+                let n = segs.len().saturating_sub(1)
+                join_segs(ds, segs.as_slice().slice(0, n) ?? segs.as_slice(), ".", &mut b)?
+                let mk = ds.mark()
+                ds.push("`mod.charmi` no longer names its directory: move `")?
+                ds.push(nested.as_slice())?
+                ds.push("` to `")?
+                ds.push(flat.as_slice())?
+                ds.push("` and write `import ")?
+                ds.push(b.as_slice())?
+                ds.push(alias.as_slice())?
+                ds.push("` (spec 7.6; decisions D-103)")?
+                let t = ds.since(mk)
+                b.deinit()
+                segs.deinit()
+                alias.deinit()
+                nested.deinit()
+                flat.deinit()
+                return Ok(t)
+            },
+            None => {},
+        }
+        segs.clear()
     }
+    nested.deinit()
+    let found = project.locate(ds, sp, flat.as_slice(), &mut segs)?.is_some()
+    var reason: ?Text = None
+    if found {
+        join_segs(ds, segs.as_slice(), ".", &mut b)?
+    } else {
+        sp.describe(&ds.pool, None, &mut b)?
+        reason = project.no_module_path_reason(ds, sp, flat.as_slice())?
+    }
+    let mk = ds.mark()
+    match found {
+        true => {
+            ds.push("write `import ")?
+            ds.push(b.as_slice())?
+            ds.push(alias.as_slice())?
+            ds.push("`: imports are absolute module paths (spec 7.6; decisions D-103)")?
+        },
+        false => {
+            ds.push("imports are absolute module paths on the search path (")?
+            ds.push(b.as_slice())?
+            ds.push("); `")?
+            ds.push(flat.as_slice())?
+            match reason {
+                Some(rs) => {
+                    ds.push("` has none: ")?
+                    ds.push_text(rs)?
+                    ds.push(" (spec 7.6; decisions D-103, D-109)")?
+                },
+                None => {
+                    ds.push("` is not under any of them (spec 7.6; decisions D-103)")?
+                },
+            }
+        },
+    }
+    let t = ds.since(mk)
+    b.deinit()
+    segs.deinit()
+    alias.deinit()
+    flat.deinit()
+    Ok(t)
 }
 
 // port: resolve.not_found_error
-/// N009 for an import whose module is on no root.
+/// N009 for an import whose module is on no root of `importer`'s view.
 fn not_found_error(
     env: &Env,
+    r: &Resolve,
     ds: &mut Diagnostics,
     sp: &SearchPath,
     span: Span,
     segs: []Text,
+    importer: ModId,
 ) Abort!void {
+    if segs.len > 0 and importer != NONE {
+        // The dependency itself failed (D004, D008, D009): reported once,
+        // not at every import.
+        let s0 = ds.get_text(segs[0])
+        for f in sp.failed_packages.as_slice() {
+            if mem.eql(u8, ds.get_text(f), s0) { return Ok({}) }
+        }
+    }
+    var view = List(project.ViewEntry).init(ds.alloc())
+    errdefer view.deinit()
+    view_of(r, sp, importer, &mut view)?
     var b = List(u8).init(ds.alloc())
     errdefer b.deinit()
-    // A directory named like the module file: `a/b.charmi/`.
-    for rt in sp.roots.as_slice() {
-        let k = project.rest_in(&ds.pool, segs, rt.prefix) ?? continue
-        let rest = segs.slice(k, segs.len) ?? continue
-        if rest.len == 0 { continue }
-        b.clear()
-        seg_path(ds, ds.get_text(rt.dir), rest, true, &mut b)?
-        if inputs.exists(env, b.as_slice()) and not inputs.isfile(env, b.as_slice()) {
-            let odd = ds.text(b.as_slice())?
-            b.clear()
-            join_segs(ds, segs, ".", &mut b)?
-            let mk = ds.mark()
-            ds.push("cannot find module `")?
-            ds.push_text(Text { start: 0, len: 0 })?
-            let dotted = ds.text(b.as_slice())?
-            ds.reset(mk)
+    join_segs(ds, segs, ".", &mut b)?
+    let dotted = ds.text(b.as_slice())?
+    b.clear()
+    var odd = List(Text).init(ds.alloc())
+    errdefer odd.deinit()
+    project.odd_module_paths(env, ds, sp, segs, Some(&view), &mut odd)?
+    match odd.get(0) {
+        Some(o) => {
+            let ot = *o
+            odd.deinit()
+            b.deinit()
+            view.deinit()
             let m2 = ds.mark()
             ds.push("cannot find module `")?
             ds.push_text(dotted)?
             ds.push("`: `")?
-            ds.push_text(odd)?
+            ds.push_text(ot)?
             ds.push("` is not a regular file")?
             let msg = ds.since(m2)
             let label = ds.text("not a module file")?
@@ -1726,18 +1876,30 @@ fn not_found_error(
                 "a module is a file `name.charmi`; a directory is a package (decisions D-103)",
             )?
             ds.set_help(id, help)
-            b.deinit()
             return Ok({})
-        }
+        },
+        None => {},
     }
-    b.clear()
-    join_segs(ds, segs, ".", &mut b)?
-    let dotted = ds.text(b.as_slice())?
-    b.clear()
+    odd.deinit()
     join_segs(ds, segs, "/", &mut b)?
     let slashed = ds.text(b.as_slice())?
     b.clear()
-    sp.describe(&ds.pool, None, &mut b)?
+    let mh = ds.mark()
+    ds.push("module `")?
+    ds.push_text(dotted)?
+    ds.push("` is the file `")?
+    ds.push_text(slashed)?
+    ds.push(".charmi` under a source root (spec 7.6; decisions D-100)")?
+    var help = ds.since(mh)
+    if importer != NONE {
+        match hidden_help(r, ds, sp, segs, importer)? {
+            Some(h) => { help = h },
+            None => {},
+        }
+    }
+    let dr = sp.describe(&ds.pool, Some(&view), &mut b)
+    view.deinit()
+    dr?
     let where = ds.text(b.as_slice())?
     b.deinit()
     let mk = ds.mark()
@@ -1749,15 +1911,70 @@ fn not_found_error(
     let msg = ds.since(mk)
     let label = ds.text("module not found")?
     let id = ds.error("N009", msg, Some(span), label)?
-    let mh = ds.mark()
-    ds.push("module `")?
-    ds.push_text(dotted)?
-    ds.push("` is the file `")?
-    ds.push_text(slashed)?
-    ds.push(".charmi` under a source root (spec 7.6; decisions D-100)")?
-    let help = ds.since(mh)
     ds.set_help(id, help)
     Ok({})
+}
+
+/// N009's help when `segs[0]` names a package of the build that
+/// `importer`'s view does not see (`SearchPath.hidden_package`).
+fn hidden_help(
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    importer: ModId,
+) Abort!?Text {
+    let ms0 = r.module(importer) ?? return Err(Abort.Internal)
+    let ipkg0: ?u32 = if ms0.package_ == NONE { None } else { Some(ms0.package_) }
+    let tests = match sp.roots.get(ms0.root as usize) {
+        Some(rt) => match rt.kind {
+            project.RootKind.Tests => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let hidden = project.hidden_package(ds, sp, segs, ipkg0, tests)? ?? NONE
+    if hidden == NONE { return Ok(None) }
+    let ms = r.module(importer) ?? return Err(Abort.Internal)
+    let ipkg = ms.package_
+    var idep = false
+    var iname = EMPTY
+    if ipkg != NONE {
+        match sp.pkg_info(ipkg) {
+            Some(pi) => match pi.kind {
+                project.PackageKind.Dep => {
+                    idep = true
+                    iname = pi.name
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    let hi = sp.pkg_info(hidden) ?? return Err(Abort.Internal)
+    let hname = hi.name
+    let dev_only = hi.dev_only
+    let mk = ds.mark()
+    if dev_only and not idep {
+        ds.push("`")?
+        ds.push_text(hname)?
+        ds.push(
+            "` is a `[dev-dependencies]` entry, visible only to modules of the `tests/` root (decisions D-424)",
+        )?
+    } else {
+        ds.push("add `")?
+        ds.push_text(hname)?
+        ds.push("` to `[dependencies]` in ")?
+        if idep {
+            ds.push("the `charmi.toml` of `")?
+            ds.push_text(iname)?
+            ds.push("`")?
+        } else {
+            ds.push("the root `charmi.toml`")?
+        }
+        ds.push(": a package sees its own direct dependencies only (decisions D-424)")?
+    }
+    Ok(Some(ds.since(mk)))
 }
 
 /// The import declaration's path as texts of the pool.
@@ -1832,13 +2049,15 @@ pub fn plan_import(
         ds.push("`")?
         let msg = ds.since(mk)
         let label = ds.text("relative import")?
-        let _ = ds.error("N009", msg, Some(span), label)?
+        let help = relative_help(env, r, ds, a, sp, &d, m)?
+        let id = ds.error("N009", msg, Some(span), label)?
+        ds.set_help(id, help)
         return Ok(plan)
     }
     var segs = List(Text).init(ds.alloc())
     errdefer segs.deinit()
     decl_segs(a, ds, &d, &mut segs)?
-    let res = plan_segs(env, r, ds, a, tk, sp, &d, span, segs.as_slice(), plan)
+    let res = plan_segs(env, r, ds, a, tk, sp, &d, span, segs.as_slice(), plan, m)
     segs.deinit()
     res
 }
@@ -1854,26 +2073,27 @@ fn plan_segs(
     span: Span,
     segs: []Text,
     plan0: ImportPlan,
+    importer: ModId,
 ) Abort!ImportPlan {
     var plan = plan0
     if segs.len == 0 { return Ok(plan) }
     let exported = d.head.is_pub or d.head.pub_package
     if d.star {
-        let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span))?
+        let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), importer)?
         if exists {
             plan.kind = PlanKind.StarModule
             plan.target = ms ?? NONE
         } else {
             var dirs = List(Found).init(ds.alloc())
             errdefer dirs.deinit()
-            package_dirs(env, ds, sp, segs, &mut dirs)?
+            importer_dirs(env, r, ds, sp, segs, importer, &mut dirs)?
             if dirs.len() == 0 {
                 dirs.deinit()
-                not_found_error(env, ds, sp, span, segs)?
+                not_found_error(env, r, ds, sp, span, segs, importer)?
                 return Ok(plan)
             }
             plan.kind = PlanKind.StarPackage
-            let (s0, n0) = package_modules(env, r, ds, a, tk, sp, segs, &dirs, span)?
+            let (s0, n0) = package_modules(env, r, ds, a, tk, sp, segs, &dirs, span, importer)?
             dirs.deinit()
             plan.mod_start = s0
             plan.mod_len = n0
@@ -1881,7 +2101,7 @@ fn plan_segs(
         if exported { t015(a, ds, d, span, true)? }
         return Ok(plan)
     }
-    let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span))?
+    let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), importer)?
     if exists {
         plan.kind = PlanKind.Module
         plan.target = ms ?? NONE
@@ -1889,7 +2109,7 @@ fn plan_segs(
     }
     if segs.len >= 2 {
         let prefix = segs.slice(0, segs.len - 1) ?? segs
-        let (pexists, pms) = find_module(env, r, ds, a, tk, sp, prefix, Some(span))?
+        let (pexists, pms) = find_module(env, r, ds, a, tk, sp, prefix, Some(span), importer)?
         if pexists {
             plan.kind = PlanKind.Item
             plan.target = pms ?? NONE
@@ -1899,7 +2119,7 @@ fn plan_segs(
     }
     var dirs2 = List(Found).init(ds.alloc())
     errdefer dirs2.deinit()
-    package_dirs(env, ds, sp, segs, &mut dirs2)?
+    importer_dirs(env, r, ds, sp, segs, importer, &mut dirs2)?
     let first = match dirs2.get(0) {
         Some(f) => Some(*f),
         None => None,
@@ -1907,22 +2127,46 @@ fn plan_segs(
     dirs2.deinit()
     match first {
         Some(f) => {
-            package_error(ds, span, segs, f.path)?
+            package_error(env, ds, span, segs, f.path)?
             return Ok(plan)
         },
         None => {},
     }
-    not_found_error(env, ds, sp, span, segs)?
+    not_found_error(env, r, ds, sp, span, segs, importer)?
     Ok(plan)
+}
+
+/// `search.package_dirs(segs, view_of(importer))`.
+fn importer_dirs(
+    env: &Env,
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    importer: ModId,
+    out: &mut List(Found),
+) Abort!void {
+    var view = List(project.ViewEntry).init(ds.alloc())
+    errdefer view.deinit()
+    view_of(r, sp, importer, &mut view)?
+    let res = package_dirs(env, ds, sp, segs, &view, out)
+    view.deinit()
+    res
 }
 
 // port: resolve.package_error
 /// N009: `import a.b` where `a.b` is only a package.
-fn package_error(ds: &mut Diagnostics, span: Span, segs: []Text, dir: Text) Abort!void {
+fn package_error(env: &Env, ds: &mut Diagnostics, span: Span, segs: []Text, dir: Text) Abort!void {
     var b = List(u8).init(ds.alloc())
     errdefer b.deinit()
     join_segs(ds, segs, ".", &mut b)?
     let dotted = ds.text(b.as_slice())?
+    b.clear()
+    oom(b.extend_from_slice(ds.get_text(dir)))?
+    oom(b.extend_from_slice("/mod"))?
+    oom(b.extend_from_slice(project.SOURCE_EXT))?
+    let nested_file = inputs.isfile(env, b.as_slice())
+    let nested = ds.text(b.as_slice())?
     b.deinit()
     let mk = ds.mark()
     ds.push("`")?
@@ -1934,11 +2178,22 @@ fn package_error(ds: &mut Diagnostics, span: Span, segs: []Text, dir: Text) Abor
     let label = ds.text("a package")?
     let id = ds.error("N009", msg, Some(span), label)?
     let mh = ds.mark()
-    ds.push("import one of its modules (`import ")?
-    ds.push_text(dotted)?
-    ds.push(".name`) or all of them (`import ")?
-    ds.push_text(dotted)?
-    ds.push(".*`) (decisions D-103)")?
+    if nested_file {
+        ds.push("`mod.charmi` no longer names its directory: move `")?
+        ds.push_text(nested)?
+        ds.push("` to `")?
+        ds.push_text(dir)?
+        ds.push(project.SOURCE_EXT)?
+        ds.push("` to make it module `")?
+        ds.push_text(dotted)?
+        ds.push("` (spec 7.6; decisions D-103)")?
+    } else {
+        ds.push("import one of its modules (`import ")?
+        ds.push_text(dotted)?
+        ds.push(".name`) or all of them (`import ")?
+        ds.push_text(dotted)?
+        ds.push(".*`) (decisions D-103)")?
+    }
     let help = ds.since(mh)
     ds.set_help(id, help)
     Ok({})
@@ -1957,6 +2212,7 @@ fn package_modules(
     segs: []Text,
     dirs: &List(Found),
     span: Span,
+    importer: ModId,
 ) Abort!(u32, u32) {
     var names = List(Text).init(ds.alloc())
     errdefer names.deinit()
@@ -2003,7 +2259,17 @@ fn package_modules(
         msegs.clear()
         oom(msegs.extend_from_slice(segs))?
         oom(msegs.push(name))?
-        let (exists, ms) = find_module(env, r, ds, a, tk, sp, msegs.as_slice(), Some(span))?
+        let (exists, ms) = find_module(
+            env,
+            r,
+            ds,
+            a,
+            tk,
+            sp,
+            msegs.as_slice(),
+            Some(span),
+            importer,
+        )?
         match ms {
             Some(mm) => {
                 if exists { oom(r.plan_mods.push(PlanModule { name: name, module: mm }))? }
@@ -2456,7 +2722,7 @@ pub fn resolve(
             let s2 = ds.text("env")?
             oom(segs.push(s1))?
             oom(segs.push(s2))?
-            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None)?
+            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, NONE)?
             segs.deinit()
         }
         check_package_decl(r, a, ds, i)?
@@ -3355,7 +3621,11 @@ pub fn first_on_search_path(
     oom(segs.extend_from_slice(segs_of(r, m)))?
     var found = List(Found).init(ds.alloc())
     errdefer found.deinit()
-    module_entries(env, ds, sp, segs.as_slice(), &mut found)?
+    var gv = List(project.ViewEntry).init(ds.alloc())
+    errdefer gv.deinit()
+    sp.global_view(&mut gv)?
+    module_entries(env, ds, sp, segs.as_slice(), &gv, &mut found)?
+    gv.deinit()
     segs.deinit()
     let first = match found.get(0) {
         Some(f) => Some(*f),
@@ -3429,96 +3699,6 @@ pub fn file_start_span(env: &Env, ds: &mut Diagnostics, path: Text) Abort!?Span 
         },
         inputs.ReadResult.Error(_) => Ok(None),
     }
-}
-
-// port: resolve.relative_help
-/// The help of the N009 for a relative import: the absolute module path
-/// the file it names would have (spec 7.6; D-103).
-pub fn relative_help(
-    env: &Env,
-    r: &Resolve,
-    a: &Ast,
-    ds: &mut Diagnostics,
-    sp: &SearchPath,
-    d: &ImportDecl,
-    m: ModId,
-) Abort!Text {
-    let ms = *(r.module(m) ?? return Err(Abort.Internal))
-    var base = List(u8).init(ds.alloc())
-    errdefer base.deinit()
-    oom(base.extend_from_slice(ds.get_text(dirname_text(ds, ms.path))))?
-    for s in a.sym_list(d.path) {
-        if base.len() > 0 { oom(base.push(47))? }
-        oom(base.extend_from_slice(a.name(s)))?
-    }
-    var norm = List(u8).init(ds.alloc())
-    errdefer norm.deinit()
-    let _ = driver_normpath(base.as_slice(), &mut norm)
-    base.deinit()
-    oom(norm.extend_from_slice(project.SOURCE_EXT))?
-    let flat = ds.text(norm.as_slice())?
-    norm.deinit()
-    // Where `flat` lies under a root: its module path.
-    var segs = List(Text).init(ds.alloc())
-    errdefer segs.deinit()
-    var found = false
-    var rp = List(u8).init(ds.alloc())
-    errdefer rp.deinit()
-    let _ = inputs.realpath(ds.get_text(flat), &mut rp)
-    for rt in sp.roots.as_slice() {
-        if found { break }
-        let rr = ds.get_text(rt.real)
-        let p = rp.as_slice()
-        if under(p, rr) and ends_with(p, project.SOURCE_EXT) {
-            found = true
-            prefix_segs(ds, rt.prefix, &mut segs)?
-            let rest = p.slice(rr.len +% 1, p.len -% project.SOURCE_EXT.len) ?? ""
-            var start: usize = 0
-            var i: usize = 0
-            for c in rest {
-                if c == 47 {
-                    let t = ds.text(rest.slice(start, i) ?? "")?
-                    oom(segs.push(t))?
-                    start = i +% 1
-                }
-                i = i +% 1
-            }
-            let t = ds.text(rest.slice(start, rest.len) ?? "")?
-            oom(segs.push(t))?
-        }
-    }
-    rp.deinit()
-    var dsc = List(u8).init(ds.alloc())
-    errdefer dsc.deinit()
-    sp.describe(&ds.pool, None, &mut dsc)?
-    let where = ds.text(dsc.as_slice())?
-    dsc.deinit()
-    var pt = List(u8).init(ds.alloc())
-    errdefer pt.deinit()
-    join_segs(ds, segs.as_slice(), ".", &mut pt)?
-    segs.deinit()
-    let mpath = ds.text(pt.as_slice())?
-    pt.deinit()
-    let mk = ds.mark()
-    if not found {
-        ds.push("imports are absolute module paths on the search path (")?
-        ds.push_text(where)?
-        ds.push("); `")?
-        ds.push_text(flat)?
-        ds.push("` is not under any of them (spec 7.6; decisions D-103)")?
-        return Ok(ds.since(mk))
-    }
-    ds.push("write `import ")?
-    ds.push_text(mpath)?
-    match d.alias {
-        Some(x) => {
-            ds.push(" as ")?
-            ds.push(a.name(x))?
-        },
-        None => {},
-    }
-    ds.push("`: imports are absolute module paths (spec 7.6; decisions D-103)")?
-    Ok(ds.since(mk))
 }
 
 /// os.path.normpath of a relative or absolute path (`.` / `..` folded).

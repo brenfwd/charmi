@@ -4,6 +4,7 @@
 
 import ast
 import ast.Kind
+import ast.Op
 import ct.value as ct_value
 import diagnostics.Abort
 import diagnostics.EMPTY
@@ -11,24 +12,30 @@ import diagnostics.Span
 import diagnostics.Text
 import hir
 import hir.HExprKind
+import ids
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.calls
+import sema.control
 import sema.core
 import sema.core.is_comptime_float
 import sema.core.is_comptime_int
 import sema.core.is_err
 import sema.core.is_never
+import sema.ct_for
 import sema.expr
 import sema.helpers
 import sema.methods
 import sema.pending
 import sema.pending.HId
 import sema.state
-import sema.trycoalesce
 import sema.state.Checker
+import sema.static_paths
 import sema.stmts
+import sema.temp8i
+import sema.temp8j_calls
 import sema.temp8kb as k
+import sema.trycoalesce
 import sema.vecops
 import std.collections.List
 import types
@@ -62,7 +69,9 @@ fn index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HI
 }
 
 /// `self.auto_deref(h)` (calls.charmi).
-fn auto_deref(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId { calls.auto_deref(ck, bc, h) }
+fn auto_deref(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId {
+    calls.auto_deref(ck, bc, h)
+}
 
 /// `self.report_linear_temp_borrow(h)` (methods.charmi).
 fn report_linear_temp_borrow(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
@@ -399,12 +408,66 @@ fn mk_index(ck: &mut Checker, ty: TypeId, sp: Span, base: HId, idx: HId, reporte
         }))
 }
 
-// port-partial: sema.BodyChecker.check_index (8k in progress; spliced macro indexes and static_path are TEMP skipped)
-/// `xs[i]` (D-057, D-119).
-pub fn check_index(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, ix: ast.Index) Abort!HId {
-    let sp = pending.span_of(ck, bc, e)
-    // TEMP(8l/8q): a macro call as the index (`spliced_expr`) and
-    // `static_path` (data known at check time) are not consulted yet.
+// port-partial: sema.BodyChecker.check_index (slice 8k open)
+/// `xs[i]` (D-057, D-119).  A macro call as the index is expanded first,
+/// so one that makes a range `a..b` slices like `xs[a..b]` (D-182).
+pub fn check_index(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e0: ast.NodeId,
+    ix0: ast.Index,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e0)
+    var e = e0
+    var ix = ix0
+    let ui = pending.unparen(ck, bc, ix0.index)
+    let is_call = match pending.node_kind(ck, bc, ui) {
+        Some(Kind.Call(_)) => true,
+        _ => false,
+    }
+    if is_call and not pending.in_comptime(ck, bc) {
+        let idx = match control.spliced_expr(ck, bc, ix0.index)? {
+            Some(x) => x,
+            None => {
+                pending.expr_infer(ck, bc, ix0.base)?
+                return pending.err_expr(ck, bc, sp)
+            },
+        }
+        match pending.node_kind(ck, bc, idx) {
+            Some(Kind.Binary(b)) => {
+                match b.op {
+                    Op.DotDot => {
+                        let se = ast.SliceExpr { base: ix0.base, lo: Some(b.lhs), hi: Some(b.rhs) }
+                        let n = ck.ast().add(sp, Kind.SliceExpr(se))?
+                        return expr.check_expr(ck, bc, n, ids.NONE)
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if idx.i != ui.i {
+            ix = ast.Index { base: ix0.base, index: idx }
+            e = ck.ast().add(sp, Kind.Index(ix))?
+        }
+    }
+    let pre = bc.v.precheck
+    let sc = temp8i.body_env(ck, bc)
+    let own: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    match static_paths.static_path(ck, e, own, sc, false, pre)? {
+        Some(sv) => {
+            // `T.fields[1]`, `FS[0]`: an element of data known when this
+            // code is checked (phase 4c, D-154).
+            if sv.failed { return pending.err_expr(ck, bc, sp) }
+            var w = List(u8).init(ck.alloc)
+            errdefer w.deinit()
+            temp8j_calls.quoted_source(ck, sp, &mut w)?
+            let r = ct_for.static_hir(ck, bc, sv.value, sv.ty, sp, w.as_slice())
+            w.deinit()
+            return r
+        },
+        None => {},
+    }
     let base = pending.check_expr(ck, bc, ix.base, None)?
     let bty = k.ty(ck, base)
     if is_err(bty) {
