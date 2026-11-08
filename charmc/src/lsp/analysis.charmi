@@ -1,0 +1,603 @@
+// lsp.analysis: the pipeline on an in-memory document
+// (charmi0/lsp/analysis.py; decisions D-1453).
+//
+// The published diagnostics are those of `charmc check FILE` on the
+// document's text: the stages and stop rules are `driver.compile_file_stages`
+// (project, parse, resolve, sema, then lower and the four CIR checkers when
+// sema reported at most no-panic obligations), with `check`'s options (the
+// file's `test` blocks are checked, the static settings of its package are
+// settled first).  The diagnostics are ordered as the CLI renders them, and
+// the error limit stops the analysis where the driver aborts.
+//
+// A failure of charmc inside a stage (`Abort.Internal`, out of memory
+// included) is an I001 diagnostic and `Abort.StackExhausted` a D003, never a
+// dead server.  `CHARMI_LSP_INJECT_FAULT=STAGE` makes stage STAGE fail
+// that way (a test hook; `STAGE:recursion` gives the D003 path).
+//
+// The analysis keeps its `Diagnostics` and `driver.Result` (AST, scopes,
+// HIR) for the editor features.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Text
+import driver
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.jsonrpc
+import std.collections.List
+import std.mem
+import targets
+
+// from: lsp.analysis.FAULT_ENV
+const FAULT_ENV: []u8 = "CHARMI_LSP_INJECT_FAULT"
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+// port-partial: lsp.analysis.Analysis (the overlay and the embed cache are D-1460's)
+/// Everything the features need about one version of a document.
+pub const Analysis = linear struct {
+    pub ds: Diagnostics,
+    pub res: driver.Result,
+    /// The document's source file in `ds`.
+    pub file: u32,
+    /// The stages that ran, in order.
+    pub stages: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Analysis {
+        Analysis {
+            ds: Diagnostics.init(alloc),
+            res: driver.Result.init(alloc),
+            file: diagnostics.NONE,
+            stages: List(u8).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Analysis { ds, res, file: _, stages } = self
+        res.deinit()
+        ds.deinit()
+        stages.deinit()
+    }
+}
+
+// The stage names of `compile_file_stages`, after `project`.
+fn fault_of(env: &Env, stage: []u8) u8 {
+    let want = env.vars().get(FAULT_ENV) ?? return 0
+    if eq(want, stage) { return 1 }
+    if want.len == stage.len +% 10 and
+        mem.starts_with(u8, want, stage) and
+        eq(want.slice(stage.len, want.len) ?? "", ":recursion") {
+        return 2
+    }
+    0
+}
+
+// port-partial: lsp.analysis._report_failure (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn report_failure(an: &mut Analysis, stage: []u8, path: []u8, deep: bool, what: []u8) Abort!void {
+    let ds = &mut an.ds
+    if deep {
+        let m = ds.mark()
+        ds.push("the program nests too deeply for charmc (stage `")?
+        ds.push(stage)?
+        ds.push("`)")?
+        let msg = ds.since(m)
+        let id = match ds.error("D003", msg, None, diagnostics.EMPTY) {
+            Ok(i) => i,
+            Err(Abort.TooManyErrors) => return Ok({}),
+            Err(e) => return Err(e),
+        }
+        let n = ds.text(
+            "charmc handles several thousand levels of nested expressions, blocks and operator chains; if this program is not that deeply nested, this is a bug in charmc",
+        )?
+        ds.add_note(id, n)?
+        return Ok({})
+    }
+    driver.report_internal_error(ds, stage, path, what)
+}
+
+// port-partial: lsp.analysis.run_stage (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// One stage; true iff it finished without errors.  A failure of charmc
+/// is reported (I001 / D003) and stops the analysis like an error.
+fn run_stage(
+    env: &Env,
+    an: &mut Analysis,
+    name: []u8,
+    path: []u8,
+    opts: &driver.Options,
+) Abort!bool {
+    add(&mut an.stages, name)?
+    add(&mut an.stages, " ")?
+    let f = fault_of(env, name)
+    if f != 0 {
+        an.ds.set_stage(name)
+        report_failure(
+            an,
+            name,
+            path,
+            f == 2,
+            "RuntimeError: fault injected (CHARMI_LSP_INJECT_FAULT)",
+        )?
+        return Ok(false)
+    }
+    match driver.run_stage(env, name, path, opts, &mut an.res, &mut an.ds) {
+        Ok(b) => Ok(b),
+        Err(Abort.TooManyErrors) => Ok(false),
+        Err(Abort.StackExhausted) => {
+            report_failure(an, name, path, true, "")?
+            Ok(false)
+        },
+        Err(Abort.CompileError) => Ok(false),
+        Err(Abort.Internal) => {
+            report_failure(an, name, path, false, "Abort.Internal")?
+            Ok(false)
+        },
+    }
+}
+
+// port-partial: lsp.analysis._analyze (stages of driver.compile_file_stages; scratch runs after errors: D-1461)
+fn stages(env: &Env, an: &mut Analysis, path: []u8, opts: &driver.Options) Abort!void {
+    if not run_stage(env, an, "project", path, opts)? { return Ok({}) }
+    if not run_stage(env, an, "parse", path, opts)? { return Ok({}) }
+    if not run_stage(env, an, "resolve", path, opts)? { return Ok({}) }
+    let first_sema = an.ds.len()
+    let sema_ok = run_stage(env, an, "sema", path, opts)?
+    if not sema_ok {
+        if not driver.only_obligation_errors(&an.ds, first_sema) { return Ok({}) }
+        match &an.res.sema {
+            Some(p) => match &p.hprog {
+                Some(h) => if not h.lowerable { return Ok({}) },
+                None => return Ok({}),
+            },
+            None => return Ok({}),
+        }
+    }
+    if not run_stage(env, an, "lower", path, opts)? { return Ok({}) }
+    let _ = run_stage(env, an, "linearity", path, opts)?
+    let _ = run_stage(env, an, "borrow", path, opts)?
+    let _ = run_stage(env, an, "ranges", path, opts)?
+    let _ = run_stage(env, an, "callgraph", path, opts)?
+    Ok({})
+}
+
+// port-partial: lsp.analysis.analyze (no overlay or embed cache yet: D-1460)
+/// Analyzes `text` as the contents of `path` into `an` (made by
+/// `Analysis.init`; the file on disk is not read); `target`: the triple to
+/// check for (None: the host's).
+pub fn analyze(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
+    match analyze_into(env, an, path, text, target) {
+        Ok(_) => {},
+        Err(Abort.TooManyErrors) => {},
+        Err(Abort.CompileError) => {},
+        Err(Abort.StackExhausted) => report_failure(an, "analysis", path, true, "")?,
+        Err(Abort.Internal) => report_failure(an, "analysis", path, false, "Abort.Internal")?,
+    }
+    Ok({})
+}
+
+// lsp.analysis._do_stage's target rule: a triple whose architecture or OS
+// is unknown, or that does not resolve, checks for the host, as without
+// the option.
+fn usable_target(an: &mut Analysis, target: ?[]u8) Abort!bool {
+    let t = target ?? return Ok(false)
+    let tr = targets.parse_triple(t)
+    if tr.arch == targets.NO_ARCH or tr.os == targets.NO_OS { return Ok(false) }
+    var err = List(u8).init(an.ds.alloc())
+    errdefer err.deinit()
+    let r = targets.resolve_target(an.ds.pool_mut(), t, "", "", &mut err)?
+    err.deinit()
+    Ok(r.is_some())
+}
+
+fn analyze_into(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
+    an.file = an.ds.add_file_bytes(path, text)?
+    an.res.set_file(an.file)
+    var o = driver.default_options()
+    o.check_only = true
+    o.tests = true
+    o.target = if usable_target(an, target)? { target } else { None }
+    if not documents.is_unsaved_path(path) {
+        let st = driver.settle_static(env, path, &o, &mut an.ds)? ?? return Ok({})
+        o.static = st.static
+        o.pie = st.pie
+        o.llvm_libc_text = st.llvm_libc_text
+        o.openssl_text = st.openssl_text
+        o.c_malloc = st.c_malloc
+    }
+    stages(env, an, path, &o)
+}
+
+// ---------------------------------------------------------------------------
+// Publishing (features.to_lsp_diagnostic)
+
+// port-partial: lsp.features.diagnostic_message (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn put_message(ds: &Diagnostics, id: u32, notes: []Text, out: &mut List(u8)) Abort!void {
+    let d = ds.get(id) ?? return Ok({})
+    add(out, ds.get_text(d.message))?
+    let label = ds.get_text(d.label)
+    if label.len > 0 {
+        add(out, "\n")?
+        add(out, label)?
+    }
+    for n in notes {
+        add(out, "\nnote: ")?
+        add(out, ds.get_text(n))?
+    }
+    if d.has_help {
+        let h = ds.get_text(d.help)
+        if h.len > 0 {
+            add(out, "\nhelp: ")?
+            add(out, h)?
+        }
+    }
+    Ok({})
+}
+
+fn is_own(an: &Analysis, file: u32, own_path: []u8) bool {
+    file == an.file or eq(an.ds.file_path(file), own_path)
+}
+
+// `{"uri":..,"range":..}` of `[start, end)` in file `file` of `an.ds`.
+fn put_location(
+    an: &Analysis,
+    file: u32,
+    start: u32,
+    end: u32,
+    li: &LineIndex,
+    text: []u8,
+    own_path: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"uri\":")?
+    var uri = List(u8).init(out.alloc)
+    errdefer uri.deinit()
+    if is_own(an, file, own_path) {
+        documents.path_to_uri(own_path, &mut uri)?
+        jsonrpc.put_str(out, uri.as_slice())?
+        add(out, ",\"range\":")?
+        documents.put_range(li, text, start, end, out)?
+    } else {
+        documents.path_to_uri(an.ds.file_path(file), &mut uri)?
+        jsonrpc.put_str(out, uri.as_slice())?
+        add(out, ",\"range\":")?
+        let ot = an.ds.file_text(file)
+        var oli = LineIndex.init(out.alloc)
+        errdefer oli.deinit()
+        oli.build(ot)?
+        documents.put_range(&oli, ot, start, end, out)?
+        oli.deinit()
+    }
+    uri.deinit()
+    add(out, "}")
+}
+
+fn digits_at(s: []u8, i: usize) usize {
+    var k = i
+    while k < s.len and byte(s, k) >= 48 and byte(s, k) <= 57 { k = k +% 1 }
+    k -% i
+}
+
+fn num(s: []u8) u64 {
+    var v: u64 = 0
+    for c in s { v = v.saturating_mul(10).saturating_add((c -% 48) as u64) }
+    v
+}
+
+fn is_space(c: u8) bool { c == 32 or (c >= 9 and c <= 13) }
+
+// port-partial: lsp.features.note_location (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The last ` at FILE:LINE:COL` (followed by `,` or the end) of `note` as
+/// a location, appended to `out`; false if there is none.
+fn put_note_location(
+    note: []u8,
+    own_path: []u8,
+    li: &LineIndex,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!bool {
+    var found = false
+    var fpath: []u8 = ""
+    var fline: u64 = 0
+    var fcol: u64 = 0
+    var i: usize = 0
+    while i +% 4 <= note.len {
+        if not (byte(note, i) == 32 and
+            byte(note, i +% 1) == 97 and
+            byte(note, i +% 2) == 116 and
+            byte(note, i +% 3) == 32) {
+            i = i +% 1
+            continue
+        }
+        // `\S+` is greedy: the last `:D+:D+` inside the run that ends it.
+        let s = i +% 4
+        var e = s
+        while e < note.len and not is_space(byte(note, e)) { e = e +% 1 }
+        let run = note.slice(s, e) ?? ""
+        // Try each split point from the right: PATH:LINE:COL then `,` or end.
+        var k = run.len
+        while k > 0 {
+            k = k -% 1
+            if byte(run, k) != 58 { continue }
+            // run[k] is the second colon: COL = digits after it.
+            let nc = digits_at(run, k +% 1)
+            if nc == 0 { continue }
+            let after = k +% 1 +% nc
+            let ok_end = after == run.len or byte(run, after) == 44
+            if not ok_end { continue }
+            // LINE: digits before k, preceded by a colon.
+            var b = k
+            while b > 0 and byte(run, b -% 1) >= 48 and byte(run, b -% 1) <= 57 { b = b -% 1 }
+            if b == k or b < 2 or byte(run, b -% 1) != 58 { continue }
+            fpath = run.slice(0, b -% 1) ?? ""
+            fline = num(run.slice(b, k) ?? "")
+            fcol = num(run.slice(k +% 1, after) ?? "")
+            found = true
+            break
+        }
+        i = i +% 1
+    }
+    if not found or fline == 0 or fcol == 0 { return Ok(false) }
+    let line = fline -% 1
+    let col = fcol -% 1
+    var uri = List(u8).init(out.alloc)
+    errdefer uri.deinit()
+    documents.path_to_uri(fpath, &mut uri)?
+    if not eq(fpath, own_path) {
+        add(out, "{\"uri\":")?
+        jsonrpc.put_str(out, uri.as_slice())?
+        add(out, ",\"range\":{\"start\":{\"line\":")?
+        jsonrpc.put_u64(out, line)?
+        add(out, ",\"character\":")?
+        jsonrpc.put_u64(out, col)?
+        add(out, "},\"end\":{\"line\":")?
+        jsonrpc.put_u64(out, line)?
+        add(out, ",\"character\":")?
+        jsonrpc.put_u64(out, col)?
+        add(out, "}}}")?
+        uri.deinit()
+        return Ok(true)
+    }
+    // charmi0 splits on "\n" and counts code points; the column is clamped.
+    var ln: u64 = 0
+    var off: usize = 0
+    while ln < line {
+        let rest = text.slice(off, text.len) ?? ""
+        match mem.index_of(u8, rest, 10) {
+            Some(n) => { off = off +% n +% 1 },
+            None => {
+                uri.deinit()
+                return Ok(false)
+            },
+        }
+        ln = ln +% 1
+    }
+    let rest = text.slice(off, text.len) ?? ""
+    let eol = mem.index_of(u8, rest, 10) ?? rest.len
+    var cps: u64 = 0
+    var j: usize = 0
+    while j < eol and cps < col {
+        let c = byte(rest, j)
+        j = j +%
+            (if c < 0xc0 {
+                1usize
+            } else if c < 0xe0 {
+                2usize
+            } else if c < 0xf0 {
+                3usize
+            } else {
+                4usize
+            })
+        cps = cps +% 1
+    }
+    if j > eol { j = eol }
+    let at = (off +% j).truncate(u32)
+    add(out, "{\"uri\":")?
+    jsonrpc.put_str(out, uri.as_slice())?
+    add(out, ",\"range\":")?
+    documents.put_range(li, text, at, at, out)?
+    add(out, "}")?
+    uri.deinit()
+    Ok(true)
+}
+
+fn seq_len(lead: u8) u32 {
+    if lead < 0xc0 { return 1 }
+    if lead < 0xe0 { return 2 }
+    if lead < 0xf0 { return 3 }
+    4
+}
+
+// port-partial: lsp.features.to_lsp_diagnostic (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Diagnostic `id` as an LSP `Diagnostic`, appended to `out`.  Spans in
+/// other files become related information; the diagnostic is then shown at
+/// its first label in this document, else at the top.
+pub fn put_diagnostic(
+    an: &Analysis,
+    id: u32,
+    own_path: []u8,
+    li: &LineIndex,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let ds = &an.ds
+    let d = *(ds.get(id) ?? return Ok({}))
+    var notes = List(Text).init(out.alloc)
+    errdefer notes.deinit()
+    ds.notes_of(id, &mut notes)?
+    var labels = List(Label).init(out.alloc)
+    errdefer labels.deinit()
+    ds.labels_of(id, &mut labels)?
+    var related = List(u8).init(out.alloc)
+    errdefer related.deinit()
+    var nrel: u32 = 0
+    var range = List(u8).init(out.alloc)
+    errdefer range.deinit()
+    var prefix = List(u8).init(out.alloc)
+    errdefer prefix.deinit()
+    add(
+        &mut range,
+        "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}",
+    )?
+    if d.has_span {
+        let sp = d.span
+        if is_own(an, sp.file, own_path) {
+            var e = sp.end
+            if e <= sp.start and (sp.start as usize) < text.len {
+                let c = byte(text, sp.start as usize)
+                if c != 13 and c != 10 { e = sp.start +% seq_len(c) }
+            }
+            range.clear()
+            documents.put_range(li, text, sp.start, e, &mut range)?
+        } else {
+            let p = ds.file_path(sp.file)
+            let (l, c) = ds.line_col(sp.file, sp.start)
+            add(&mut prefix, p)?
+            add(&mut prefix, ":")?
+            jsonrpc.put_u64(&mut prefix, l as u64)?
+            add(&mut prefix, ":")?
+            jsonrpc.put_u64(&mut prefix, c as u64)?
+            add(&mut prefix, ": ")?
+            let lab = ds.get_text(d.label)
+            let rmsg = if lab.len > 0 { lab } else { ds.get_text(d.message) }
+            add(&mut related, "{\"location\":")?
+            put_location(an, sp.file, sp.start, sp.end, li, text, own_path, &mut related)?
+            add(&mut related, ",\"message\":")?
+            jsonrpc.put_str(&mut related, rmsg)?
+            add(&mut related, "}")?
+            nrel = nrel +% 1
+            let msg = ds.get_text(d.message)
+            if eq(&d.code, "C011") and msg.len > 0 {
+                add(&mut related, ",{\"location\":")?
+                put_location(an, sp.file, sp.start, sp.end, li, text, own_path, &mut related)?
+                add(&mut related, ",\"message\":")?
+                jsonrpc.put_str(&mut related, msg)?
+                add(&mut related, "}")?
+            }
+            for lab2 in labels.as_slice() {
+                if is_own(an, lab2.span.file, own_path) {
+                    range.clear()
+                    documents.put_range(li, text, lab2.span.start, lab2.span.end, &mut range)?
+                    break
+                }
+            }
+        }
+    }
+    for lab in labels.as_slice() {
+        if nrel > 0 { add(&mut related, ",")? }
+        nrel = nrel +% 1
+        add(&mut related, "{\"location\":")?
+        put_location(
+            an,
+            lab.span.file,
+            lab.span.start,
+            lab.span.end,
+            li,
+            text,
+            own_path,
+            &mut related,
+        )?
+        add(&mut related, ",\"message\":")?
+        jsonrpc.put_str(&mut related, ds.get_text(lab.message))?
+        add(&mut related, "}")?
+    }
+    var loc = List(u8).init(out.alloc)
+    errdefer loc.deinit()
+    for n in notes.as_slice() {
+        loc.clear()
+        let note = ds.get_text(n)
+        if put_note_location(note, own_path, li, text, &mut loc)? {
+            if nrel > 0 { add(&mut related, ",")? }
+            nrel = nrel +% 1
+            add(&mut related, "{\"location\":")?
+            add(&mut related, loc.as_slice())?
+            add(&mut related, ",\"message\":")?
+            jsonrpc.put_str(&mut related, note)?
+            add(&mut related, "}")?
+        }
+    }
+    loc.deinit()
+    add(out, "{\"range\":")?
+    add(out, range.as_slice())?
+    add(out, ",\"severity\":")?
+    add(
+        out,
+        match d.severity {
+            diagnostics.Severity.Error => "1",
+            diagnostics.Severity.Warning => "2",
+            diagnostics.Severity.Note => "3",
+        },
+    )?
+    add(out, ",\"code\":")?
+    let code: []u8 = &d.code
+    jsonrpc.put_str(out, code)?
+    add(out, ",\"source\":\"charmc\",\"message\":")?
+    var msg = List(u8).init(out.alloc)
+    errdefer msg.deinit()
+    add(&mut msg, prefix.as_slice())?
+    put_message(ds, id, notes.as_slice(), &mut msg)?
+    jsonrpc.put_str(out, msg.as_slice())?
+    msg.deinit()
+    if nrel > 0 {
+        add(out, ",\"relatedInformation\":[")?
+        add(out, related.as_slice())?
+        add(out, "]")?
+    }
+    add(out, "}")?
+    notes.deinit()
+    labels.deinit()
+    related.deinit()
+    range.deinit()
+    prefix.deinit()
+    Ok({})
+}
+
+/// The published diagnostics of `an` as a JSON array, appended to `out`.
+pub fn put_diagnostics(
+    an: &Analysis,
+    own_path: []u8,
+    li: &LineIndex,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var ids = List(u32).init(out.alloc)
+    errdefer ids.deinit()
+    an.ds.sorted(&mut ids)?
+    add(out, "[")?
+    var first = true
+    for id in ids.as_slice() {
+        if not first { add(out, ",")? }
+        first = false
+        put_diagnostic(an, id, own_path, li, text, out)?
+    }
+    add(out, "]")?
+    ids.deinit()
+    Ok({})
+}
+
+/// The I001 / D003 messages of `an` (compiler failures), one per line, into `out`.
+pub fn failures_of(an: &Analysis, out: &mut List(u8)) Abort!void {
+    var ids = List(u32).init(out.alloc)
+    errdefer ids.deinit()
+    an.ds.sorted(&mut ids)?
+    for id in ids.as_slice() {
+        let d = an.ds.get(id) ?? continue
+        let code: []u8 = &d.code
+        if eq(code, "I001") or eq(code, "D003") {
+            add(out, code)?
+            add(out, ": ")?
+            add(out, an.ds.get_text(d.message))?
+            add(out, "\n")?
+        }
+    }
+    ids.deinit()
+    Ok({})
+}

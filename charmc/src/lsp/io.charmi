@@ -1,0 +1,151 @@
+// lsp.io: the language server's stdio (charmi0/lsp/server.py's reader
+// thread and `MessageWriter`; decisions D-1451): `poll(2)` on stdin with a
+// timeout instead of a reader thread, raw `read` / `write` on fds 0, 1, 2,
+// and the client-process check (`process_alive`).
+
+import std.collections.List
+
+extern "c" {
+    @stack_hint(16384)
+    fn read(fd: i32, buf: *mut u8, n: usize) isize
+    @stack_hint(16384)
+    fn write(fd: i32, buf: *u8, n: usize) isize
+    @stack_hint(16384)
+    fn poll(fds: *mut u8, n: u64, timeout: i32) i32
+    @stack_hint(16384)
+    fn kill(pid: i32, sig: i32) i32
+    @stack_hint(16384)
+    fn getpid() i32
+    @stack_hint(16384)
+    fn __errno_location() *mut i32
+}
+
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+const ESRCH: i32 = 3
+
+fn errno() i32 {
+    // SAFETY: the C library's thread-local errno.
+    unsafe { __errno_location().read() }
+}
+
+/// What waiting for input found.
+pub const Wait = enum {
+    /// Bytes were appended.
+    Data,
+    /// The timeout passed with nothing to read.
+    Timeout,
+    /// End of input (or a read error: the stream is gone).
+    Eof,
+}
+
+/// Waits at most `timeout_ms` (negative: forever) for stdin, then reads
+/// what is available (at most 64 KiB) into `out`.
+pub fn read_stdin(timeout_ms: i32, out: &mut List(u8)) Wait {
+    // struct pollfd { int fd; short events; short revents; }: fd 0, POLLIN.
+    var pfd: [2]i32 = [0i32, 1i32]
+    loop {
+        // SAFETY: `pfd` is one 8-byte `struct pollfd`.
+        let r = unsafe { poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, timeout_ms) }
+        if r < 0 {
+            if errno() == EINTR { continue }
+            return Wait.Eof
+        }
+        if r == 0 { return Wait.Timeout }
+        break
+    }
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        let view: []mut u8 = &mut buf
+        // SAFETY: `buf` holds 65536 writable bytes.
+        let n = unsafe { read(0, view.ptr, 65536) }
+        if n < 0 {
+            let e = errno()
+            if e == EINTR { continue }
+            if e == EAGAIN { return Wait.Timeout }
+            return Wait.Eof
+        }
+        if n == 0 { return Wait.Eof }
+        let k = usize.try_from(n) ?? 0
+        let all: []u8 = &buf
+        if out.extend_from_slice(all.slice(0, k) ?? "").is_err() { return Wait.Eof }
+        return Wait.Data
+    }
+}
+
+/// Writes all of `b` to `fd`; false if the stream is closed (EPIPE etc.).
+pub fn write_all(fd: i32, b: []u8) bool {
+    var at: usize = 0
+    while at < b.len {
+        let rest = b.slice(at, b.len) ?? return false
+        // SAFETY: `rest` is readable for `rest.len` bytes.
+        let n = unsafe { write(fd, rest.ptr, rest.len) }
+        if n < 0 {
+            if errno() == EINTR { continue }
+            return false
+        }
+        if n == 0 { return false }
+        at = at +% (usize.try_from(n) ?? 0)
+    }
+    true
+}
+
+/// This process's id.
+pub fn self_pid() i64 {
+    // SAFETY: getpid has no preconditions.
+    (unsafe { getpid() }) as i64
+}
+
+// port-partial: lsp.server.process_alive (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// `kill(pid, 0)`: false only when there is no such process (ESRCH).
+pub fn process_alive(pid: i64) bool {
+    let p = i32.try_from(pid) ?? return true
+    // SAFETY: signal 0 only checks that `p` exists.
+    let r = unsafe { kill(p, 0) }
+    if r == 0 { return true }
+    errno() != ESRCH
+}
+
+extern "c" {
+    @stack_hint(16384)
+    fn open(path: *u8, flags: i32, ...) i32
+    @stack_hint(16384)
+    fn time(t: ?*mut i64) i64
+    @stack_hint(16384)
+    fn localtime_r(t: *i64, tm: *mut u8) ?*mut u8
+}
+
+/// Opens `path` for appending (created 0644); -1 if it cannot be.
+pub fn open_append(path: []u8) i32 {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if path.len > 4096 { return -1 }
+    var i: usize = 0
+    while i < path.len and i < 4096 {
+        if path[i] == 0 { return -1 }
+        cpath[i] = path[i]
+        i += 1
+    }
+    let cview: []u8 = &cpath
+    // O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC on Linux.
+    // SAFETY: `cpath` is NUL-terminated; the mode is passed as an int.
+    unsafe { open(cview.ptr, 1 | 64 | 1024 | 524288, 420i32) }
+}
+
+/// The local time of day (`time.strftime("%H:%M:%S ")`) appended to `out`.
+pub fn put_clock(out: &mut List(u8)) void {
+    var tm: [16]i32 = [0i32] ** 16
+    // SAFETY: time(NULL) has no preconditions.
+    var t = unsafe { time(None) }
+    // SAFETY: `t` is a time_t, `tm` has room for a `struct tm` (at most 64 bytes on LP64).
+    let _ = unsafe { localtime_r(&t as *i64, @bit_cast(*mut u8, &mut tm as *mut [16]i32)) }
+    let parts: [3]i32 = [tm[2], tm[1], tm[0]]
+    var k: usize = 0
+    while k < 3 {
+        let v = parts[k]
+        let d = if v < 0 { 0u8 } else { (v % 100).truncate(u8) }
+        let _ = out.push(48 + d / 10)
+        let _ = out.push(48 + d % 10)
+        let _ = out.push(if k < 2 { 58u8 } else { 32u8 })
+        k += 1
+    }
+}

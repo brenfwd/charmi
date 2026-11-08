@@ -1,0 +1,384 @@
+// lsp.jsonrpc: JSON-RPC 2.0 with LSP `Content-Length` framing
+// (charmi0/lsp/jsonrpc.py).
+//
+// charmi0 reads a blocking stream line by line on a thread; charmc frames
+// the bytes read so far (`next_frame` over the server's input buffer,
+// D-1451): a frame that has not fully arrived is `NeedMore`, and nothing is
+// consumed until a whole frame (or a whole bad header block, with its body
+// when its length is known) is there.  The rules are jsonrpc.py's: header
+// names are case-insensitive, other headers are ignored, a bare `\n` ends a
+// line, stray blank lines between messages are skipped, garbage before a
+// `Content-Length` header on the same line is dropped with a framing error,
+// a malformed header block is consumed up to its blank line (and its body)
+// and reported, and a body that is not JSON is a parse error (-32700).
+//
+// Output: messages are built as JSON text by the callers (`put_str`,
+// `put_value` copy a parsed value) and framed by `frame`.
+
+import diagnostics.Abort
+import std.collections.List
+import std.json
+import std.mem
+import support.pyrepr
+
+// from: lsp.jsonrpc.PARSE_ERROR
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+pub const SERVER_NOT_INITIALIZED: i64 = -32002
+pub const REQUEST_FAILED: i64 = -32803
+pub const REQUEST_CANCELLED: i64 = -32800
+
+// from: lsp.jsonrpc.MAX_CONTENT_LENGTH
+pub const MAX_CONTENT_LENGTH: u64 = 256 * 1024 * 1024
+const MAX_HEADER_LINES: u32 = 64
+const MAX_HEADER_LINE: usize = 8192
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn lower(c: u8) u8 { if c >= 65 and c <= 90 { c + 32 } else { c } }
+
+/// What `next_frame` found at the start of the buffer.
+pub const FrameKind = enum {
+    /// More input is needed.
+    NeedMore,
+    /// End of input (nothing more can be framed).
+    Eof,
+    /// A body: `start`, `len`; `consumed` bytes to drop.
+    Body,
+    /// A bad frame: `problem` holds the message; `consumed` bytes to drop.
+    Framing,
+}
+
+/// The result of `next_frame`.
+pub const Frame = struct {
+    pub kind: FrameKind,
+    pub start: usize,
+    pub len: usize,
+    pub consumed: usize,
+}
+
+fn frame_of(kind: FrameKind, start: usize, len: usize, consumed: usize) Frame {
+    Frame { kind: kind, start: start, len: len, consumed: consumed }
+}
+
+// Python's whitespace for `str.strip()` on ASCII.
+fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) or (c >= 28 and c <= 31) }
+
+fn strip(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and is_ws(byte(s, lo)) { lo = lo +% 1 }
+    while hi > lo and is_ws(byte(s, hi - 1)) { hi = hi -% 1 }
+    s.slice(lo, hi) ?? ""
+}
+
+// The offset of `content-length:` (case-insensitive) in `line`.
+fn find_content_length(line: []u8) ?usize {
+    let pat: []u8 = "content-length:"
+    if line.len < pat.len { return None }
+    var i: usize = 0
+    while i +% pat.len <= line.len {
+        var k: usize = 0
+        while k < pat.len and lower(byte(line, i +% k)) == byte(pat, k) { k = k +% 1 }
+        if k == pat.len { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+// `repr(text[:n])` of an ASCII-decoded header text (`errors="replace"`).
+fn put_repr(out: &mut List(u8), s: []u8, n: usize) Abort!void {
+    var dec = List(u8).init(out.alloc)
+    errdefer dec.deinit()
+    var k: usize = 0
+    for c in s {
+        if k >= n { break }
+        if c < 128 { oom(dec.push(c))? } else { add(&mut dec, "\u{fffd}")? }
+        k = k +% 1
+    }
+    oom(pyrepr.str_repr(out, dec.as_slice()))?
+    dec.deinit()
+    Ok({})
+}
+
+// Python's `int(text)` for a decimal: an optional sign, digits with single
+// underscores between them; None if invalid.
+fn py_int(text: []u8) ?(bool, u64) {
+    var i: usize = 0
+    var neg = false
+    let c0 = byte(text, 0)
+    if c0 == 43 or c0 == 45 {
+        neg = c0 == 45
+        i = 1
+    }
+    if i >= text.len { return None }
+    var v: u64 = 0
+    var big = false
+    var prev_digit = false
+    while i < text.len {
+        let c = byte(text, i)
+        if c == 95 {
+            if not prev_digit or i +% 1 >= text.len { return None }
+            prev_digit = false
+        } else if c >= 48 and c <= 57 {
+            match v.checked_mul(10) {
+                Some(m) => match m.checked_add((c - 48) as u64) {
+                    Some(s) => { v = s },
+                    None => { big = true },
+                },
+                None => { big = true },
+            }
+            prev_digit = true
+        } else {
+            return None
+        }
+        i = i +% 1
+    }
+    if big { v = 0xffffffffffffffff }
+    Some((neg, v))
+}
+
+// port-partial: lsp.jsonrpc.MessageReader.read (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The next frame of `buf` (`eof`: no more input will come).  For
+/// `Framing`, the message is appended to `problem`.
+pub fn next_frame(buf: []u8, eof: bool, problem: &mut List(u8)) Abort!Frame {
+    var p: usize = 0
+    var length: ?u64 = None
+    var has_problem = false
+    var saw_header = false
+    var lines: u32 = 0
+    loop {
+        let rest = buf.slice(p, buf.len) ?? ""
+        let nl = match mem.index_of(u8, rest, 10) {
+            Some(i) => i,
+            None => {
+                if eof { return Ok(frame_of(FrameKind.Eof, 0, 0, 0)) }
+                return Ok(frame_of(FrameKind.NeedMore, 0, 0, 0))
+            },
+        }
+        let line_start = p
+        let line = rest.slice(0, nl +% 1) ?? ""
+        p = p +% nl +% 1
+        let too_long = line.len > MAX_HEADER_LINE
+        if line.len == 1 or (line.len == 2 and byte(line, 0) == 13) {
+            if not saw_header { continue }
+            break
+        }
+        match find_content_length(line) {
+            Some(at) => if at > 0 {
+                problem.clear()
+                add(problem, "discarded ")?
+                if too_long { add(problem, "many")? } else { put_u64(problem, at as u64)? }
+                add(problem, " bytes of garbage before a Content-Length header")?
+                return Ok(frame_of(FrameKind.Framing, 0, 0, line_start +% at))
+            },
+            None => {},
+        }
+        saw_header = true
+        lines = lines +% 1
+        if too_long {
+            if not has_problem {
+                add(problem, "header line too long")?
+                has_problem = true
+            }
+            continue
+        }
+        if lines > MAX_HEADER_LINES {
+            if not has_problem {
+                add(problem, "too many header lines")?
+                has_problem = true
+            }
+            continue
+        }
+        let text = strip(line)
+        let colon = match mem.index_of(u8, text, 58) {
+            Some(c) => c,
+            None => {
+                if not has_problem {
+                    add(problem, "malformed header line ")?
+                    put_repr(problem, text, 80)?
+                    has_problem = true
+                }
+                continue
+            },
+        }
+        let name = strip(text.slice(0, colon) ?? "")
+        let value = strip(text.slice(colon +% 1, text.len) ?? "")
+        var is_cl = name.len == 14
+        var k: usize = 0
+        let want: []u8 = "content-length"
+        while is_cl and k < 14 {
+            if lower(byte(name, k)) != byte(want, k) { is_cl = false }
+            k = k +% 1
+        }
+        if not is_cl { continue }
+        match py_int(value) {
+            None => {
+                if not has_problem {
+                    add(problem, "invalid Content-Length ")?
+                    put_repr(problem, value, 40)?
+                    has_problem = true
+                }
+            },
+            Some((neg, n)) => {
+                if neg or n > MAX_CONTENT_LENGTH {
+                    if not has_problem {
+                        add(problem, "unsupported Content-Length ")?
+                        if neg and n != 0 { add(problem, "-")? }
+                        put_u64(problem, n)?
+                        has_problem = true
+                    }
+                } else {
+                    length = Some(n)
+                }
+            },
+        }
+    }
+    if has_problem {
+        match length {
+            Some(n) => {
+                let end = p +% (n as usize)
+                if end > buf.len {
+                    if eof { return Ok(frame_of(FrameKind.Eof, 0, 0, 0)) }
+                    return Ok(frame_of(FrameKind.NeedMore, 0, 0, 0))
+                }
+                return Ok(frame_of(FrameKind.Framing, 0, 0, end))
+            },
+            None => {
+                add(problem, "; no usable Content-Length")?
+                return Ok(frame_of(FrameKind.Framing, 0, 0, p))
+            },
+        }
+    }
+    let n = match length {
+        Some(n) => n as usize,
+        None => {
+            add(problem, "header block without Content-Length")?
+            return Ok(frame_of(FrameKind.Framing, 0, 0, p))
+        },
+    }
+    if p +% n > buf.len {
+        if eof { return Ok(frame_of(FrameKind.Eof, 0, 0, 0)) }
+        return Ok(frame_of(FrameKind.NeedMore, 0, 0, 0))
+    }
+    Ok(frame_of(FrameKind.Body, p, n, p +% n))
+}
+
+/// The options for decoding a body (Python's decoder nests about 1000 deep).
+pub fn parse_options() json.ParseOptions {
+    json.ParseOptions { max_depth: 1000, max_nodes: 16777216 }
+}
+
+/// The message of a JSON parse error (charmi0's is the `json` module's).
+pub fn put_parse_error(out: &mut List(u8), e: &json.ParseError) Abort!void {
+    let what: []u8 = match e {
+        json.ParseError.UnexpectedEnd(_) => "unexpected end of the JSON text",
+        json.ParseError.UnexpectedByte(_) => "unexpected character",
+        json.ParseError.InvalidNumber(_) => "invalid number",
+        json.ParseError.InvalidEscape(_) => "invalid escape",
+        json.ParseError.InvalidUtf8(_) => "invalid UTF-8",
+        json.ParseError.LoneSurrogate(_) => "lone surrogate",
+        json.ParseError.ControlChar(_) => "invalid control character",
+        json.ParseError.TooDeep(_) => "JSON nested too deeply",
+        json.ParseError.TooManyNodes(_) => "too many JSON values",
+        json.ParseError.TrailingData(_) => "extra data",
+        json.ParseError.OutOfMemory => "out of memory",
+    }
+    add(out, what)?
+    match e.offset() {
+        Some(o) => {
+            add(out, " (char ")?
+            put_u64(out, o as u64)?
+            add(out, ")")?
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Output
+
+pub fn put_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    loop {
+        if k == 0 { break }
+        k = k -% 1
+        buf[k] = 48 + (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let s: []u8 = &buf
+    add(out, s.slice(k, 20) ?? "")
+}
+
+pub fn put_i64(out: &mut List(u8), n: i64) Abort!void {
+    if n < 0 {
+        add(out, "-")?
+        return put_u64(out, (0 -% n).truncate(u64))
+    }
+    put_u64(out, n.truncate(u64))
+}
+
+/// `s` as a JSON string.
+pub fn put_str(out: &mut List(u8), s: []u8) Abort!void { oom(pyrepr.json_str(out, s)) }
+
+// port-partial: lsp.jsonrpc.encode_message (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// `doc`'s value at `r` as compact JSON (a value of a message read).
+@recursive(max_depth = 1100)
+pub fn put_value(out: &mut List(u8), r: json.JsonRef) Abort!void {
+    match r.kind() {
+        json.NodeKind.Null => add(out, "null")?,
+        json.NodeKind.False => add(out, "false")?,
+        json.NodeKind.True => add(out, "true")?,
+        json.NodeKind.Number => add(out, r.as_number_text() ?? "0")?,
+        json.NodeKind.String => put_str(out, r.as_bytes() ?? "")?,
+        json.NodeKind.Array => {
+            add(out, "[")?
+            var first = true
+            var it = r.items()
+            loop {
+                let x = it.next() ?? break
+                if not first { add(out, ",")? }
+                first = false
+                put_value(out, x)?
+            }
+            add(out, "]")?
+        },
+        json.NodeKind.Object => {
+            add(out, "{")?
+            var first = true
+            var it = r.entries()
+            loop {
+                let (k, v) = it.next_bytes() ?? break
+                if not first { add(out, ",")? }
+                first = false
+                put_str(out, k)?
+                add(out, ":")?
+                put_value(out, v)?
+            }
+            add(out, "}")?
+        },
+    }
+    Ok({})
+}
+
+/// `Content-Length: N\r\n\r\n` + `body` into `out` (cleared first).
+pub fn frame(body: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    add(out, "Content-Length: ")?
+    put_u64(out, body.len as u64)?
+    add(out, "\r\n\r\n")?
+    add(out, body)
+}
