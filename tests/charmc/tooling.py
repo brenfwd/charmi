@@ -1,0 +1,87 @@
+"""charmc's tools against their goldens (phase 8, the tooling port;
+decisions D-1400..): ``charmc audit`` on tests/audit/* (the goldens
+tests/unit/test_audit.py checks charmi0 against, D-1400).  Each tool that
+is ported adds its golden suite here, so the tooling runs on charmc alone.
+
+    uv run python tests/charmc/tooling.py [--compiler charmc|CMD] [--suite audit]...
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import harness  # noqa: E402
+
+SUITES = ["audit"]
+TIMEOUT = 600.0
+
+
+def read_text(path: str, default: str = "") -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def audit_suite(cmd: list[str]) -> list[str]:
+    """tests/audit/*: ``cmd`` holds the arguments, ``exit`` the status
+    (default 0), audit.json / audit.txt the output with the case's
+    directory removed (test_audit.GoldenTests' rules)."""
+    fails: list[str] = []
+    root = os.path.join(harness.ROOT, "tests", "audit")
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not os.path.isfile(os.path.join(d, "cmd")):
+            continue
+        args = read_text(os.path.join(d, "cmd")).split()
+        want_exit = int(read_text(os.path.join(d, "exit"), "0").strip())
+        for extra, golden in (["--format=json"], "audit.json"), ([], "audit.txt"):
+            got = harness.run_under_test(cmd, ["audit"] + args + extra, d, TIMEOUT)
+            text = got.stdout.replace(os.path.realpath(d) + os.sep, "")
+            what = f"audit {name} {golden}"
+            if got.status != want_exit:
+                fails.append(f"{what}: exit {got.status}, want {want_exit}\n{got.stderr}")
+            elif "I001" in got.stderr:
+                fails.append(f"{what}: {got.stderr}")
+            elif text != read_text(os.path.join(d, golden)):
+                fails.append(f"{what}: output differs from the golden")
+    return fails
+
+
+def main(argv: list[str]) -> int:
+    compiler = "charmc"
+    suites: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--compiler" and i + 1 < len(argv):
+            compiler = argv[i + 1]
+            i += 2
+        elif a == "--suite" and i + 1 < len(argv) and argv[i + 1] in SUITES:
+            suites.append(argv[i + 1])
+            i += 2
+        else:
+            print(f"usage: tooling.py [--compiler charmc|CMD] [--suite {'|'.join(SUITES)}]...", file=sys.stderr)
+            return 2
+    cmd = harness.resolve_compiler(compiler)
+    if not os.path.exists(cmd[0]):
+        print(f"tooling: FAIL: no compiler at {cmd[0]}")
+        return 1
+    status = 0
+    for s in suites or SUITES:
+        fails = {"audit": audit_suite}[s](cmd)
+        for f in fails:
+            print(f"tooling: FAIL: {f}")
+        print(f"tooling: {s}: {'ok' if not fails else f'{len(fails)} failed'}")
+        if fails:
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
