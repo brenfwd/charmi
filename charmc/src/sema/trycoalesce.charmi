@@ -24,21 +24,40 @@ import sema.methods
 import sema.ops
 import sema.pat_support
 import sema.paths
-import sema.pending
-import sema.pending.HKind
-import sema.pending.HStmtId
-import sema.pending.Topic
+import sema.control.HKind
+import sema.stmts.HStmtId
 import sema.state
 import sema.state.Checker
 import sema.variants
 import std.collections.List
 import types
+import sema.untaken.diagnostics_span
+import sema.untaken.topic_from_ctx
+import sema.builtins.mk_match_mode
+import sema.untaken.mk_opaque_in
+import sema.untaken.mk_block_run
+import sema.control.LocalId
+import sema.stmts.HStmtId
+import ct.value
+import diagnostics
+import ids
+import sema.body
+import sema.constrained
+import sema.error_sets
+import sema.matching
+import sema.pattern
+import std.mem
+import types.Ty
+import sema.vectors
+import sema.untaken
+import sema.stmts
+import sema.builtins
 
 // A message that is one literal.
 fn txt(ck: &mut Checker, bc: &mut BodyChecker, s: []u8) Abort!Text {
-    let mk = pending.m(ck, bc)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(ck, s)?
-    Ok(pending.end(ck, bc, mk))
+    Ok(vectors.buf_take_from(ck, bc, mk))
 }
 
 fn q_what(is_try: bool) []u8 { if is_try { "`try`" } else { "the `?` operator" } }
@@ -54,45 +73,45 @@ pub fn check_try(
     q_span: Span,
     span: Span,
 ) Abort!HId {
-    if pending.get_ct_floor(ck, bc).is_some() or not pending.has_hfn(ck, bc) {
+    if control.get_ct_floor(ck, bc).is_some() or not control.has_hfn(ck, bc) {
         // It would return from the function around a comptime region (or
         // from no function at all, in a constant): T024 (D-137).
-        let is_try = pending.source_is(ck, bc, q_span, "try")
+        let is_try = source_is(ck, bc, q_span, "try")
         let what_ = q_what(is_try)
         expr.comptime_exit_error(ck, what_, q_span)?
-        pending.expr_infer(ck, bc, operand)?
+        vectors.expr_infer(ck, bc, operand)?
         return expr.err_expr(ck, span)
     }
     if bc.v.defer_depth > 0 {
-        let is_try = pending.source_is(ck, bc, q_span, "try")
+        let is_try = source_is(ck, bc, q_span, "try")
         let what_ = q_what(is_try)
         control.defer_exit_error(ck, bc, what_, q_span)?
-        pending.expr_infer(ck, bc, operand)?
+        vectors.expr_infer(ck, bc, operand)?
         return expr.err_expr(ck, span)
     }
-    if pending.get_errdefer_kw(ck, bc).is_some() {
-        let is_try = pending.source_is(ck, bc, q_span, "try")
+    if control.get_errdefer_kw(ck, bc).is_some() {
+        let is_try = source_is(ck, bc, q_span, "try")
         let what_ = q_what(is_try)
         control.errdefer_exit_error(ck, bc, what_, q_span)?
-        pending.expr_infer(ck, bc, operand)?
+        vectors.expr_infer(ck, bc, operand)?
         return expr.err_expr(ck, span)
     }
     let inner = helpers.unparen(&ck.ast, operand)
-    match pending.node_kind(ck, bc, inner) {
-        Some(Kind.Call(_)) => { pending.set_pending_call(ck, bc, Some(inner)) },  // `g()?` needs nothing of g's error set yet (D-124).
+    match untaken.node_kind(ck, bc, inner) {
+        Some(Kind.Call(_)) => { set_pending_call(ck, bc, Some(inner)) },  // `g()?` needs nothing of g's error set yet (D-124).
         _ => {},
     }
-    var v = pending.check_expr(ck, bc, operand, None)?
-    let h8_40 = pending.ty(ck, bc, v)
+    var v = matching.check_expr(ck, bc, operand, None)?
+    let h8_40 = hty_of(ck, bc, v)
     if core.is_err(h8_40) { return expr.err_expr(ck, span) }
-    let h8_41 = pending.ty(ck, bc, v)
+    let h8_41 = hty_of(ck, bc, v)
     if core.is_never(h8_41) { return Ok(v) }
     v = rc.materialize(ck, bc, v, None)?
-    let h8_42 = pending.ty(ck, bc, v)
+    let h8_42 = hty_of(ck, bc, v)
     if core.is_err(h8_42) { return expr.err_expr(ck, span) }
-    let vt = pending.ty(ck, bc, v)
-    let ret = pending.hfn_ret(ck, bc)
-    if pending.constrained_misuse(ck, bc, vt, "`?`", q_span)? {
+    let vt = hty_of(ck, bc, v)
+    let ret = hfn_ret(ck, bc)
+    if constrained_misuse(ck, bc, vt, "`?`", q_span)? {
         return expr.err_expr(ck, span)  // phase 4g (D-196)
     }
     if bc.v.precheck and core.is_opaque(&ck.ts, vt) {
@@ -104,8 +123,8 @@ pub fn check_try(
     var is_result = false
     if types.is_result(&ck.ts, vt) {
         is_result = true
-        ok_t = pending.type_arg(ck, bc, vt, 0)
-        let err_t = pending.type_arg(ck, bc, vt, 1)
+        ok_t = type_arg(ck, bc, vt, 0)
+        let err_t = type_arg(ck, bc, vt, 1)
         let own = rc.own_error_set(ck, bc)
         let own_other = match own {
             Some(o) => o != err_t,
@@ -113,36 +132,36 @@ pub fn check_try(
         }
         if own_other {
             if not macro_util.is_error_enum(&ck.ts, Some(err_t)) {
-                let mk = pending.m(ck, bc)
+                let mk = vectors.buf_mark(ck, bc)
                 state.say(ck, "`?` cannot propagate the error `")?
                 state.say_ty(ck, err_t)?
                 state.say(ck, "` of `")?
                 state.say_ty(ck, vt)?
                 state.say(ck, "` into the inferred error set of `")?
-                pending.hfn_name(ck, bc)?
+                hfn_name(ck, bc)?
                 state.say(ck, "`")?
-                let msg = pending.end(ck, bc, mk)
+                let msg = vectors.buf_take_from(ck, bc, mk)
                 let label = txt(ck, bc, "not an error enum")?
-                let mk3 = pending.m(ck, bc)
+                let mk3 = vectors.buf_mark(ck, bc)
                 state.say(
                     ck,
                     "an inferred error set is a union of error enums (spec 5.1): wrap the error in ",
                 )?
                 state.say(ck, "a variant of an enum, or name the error type in the return type ")?
                 state.say(ck, "(decisions D-124)")?
-                let help = pending.end(ck, bc, mk3)
-                pending.error(ck, bc, "T001", msg, q_span, label, help)?
+                let help = vectors.buf_take_from(ck, bc, mk3)
+                control.error(ck, bc, "T001", msg, q_span, label, help)?
                 return expr.err_expr(ck, span)
             }
             widen = true
         } else if not core.is_err(ret) and
-            not (types.is_result(&ck.ts, ret) and pending.type_arg(ck, bc, ret, 1) == err_t) {
-            let mk3 = pending.m(ck, bc)
-            if pending.instance_error_set(ck, bc, err_t) {
+            not (types.is_result(&ck.ts, ret) and type_arg(ck, bc, ret, 1) == err_t) {
+            let mk3 = vectors.buf_mark(ck, bc)
+            if instance_error_set(ck, bc, err_t) {
                 // An instance's set (`parse(u8).Error`) cannot be written
                 // as a type (decisions D-153).
                 state.say(ck, "declare `")?
-                pending.hfn_name(ck, bc)?
+                hfn_name(ck, bc)?
                 state.say(ck, "` with `!U` to infer a set that widens `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "`, or convert ")?
@@ -155,7 +174,7 @@ pub fn check_try(
                 state.say(ck, "an explicit error type takes only its own errors: return `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "!U`, declare `")?
-                pending.hfn_name(ck, bc)?
+                hfn_name(ck, bc)?
                 state.say(ck, "` with `!U` to infer a set that widens `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "`, or convert the ")?
@@ -166,69 +185,69 @@ pub fn check_try(
                 state.say(ck, "!U`, or `!U` to infer its error set ")?
                 state.say(ck, "(decisions D-071, D-124)")?
             }
-            let help = pending.end(ck, bc, mk3)
-            let mk = pending.m(ck, bc)
+            let help = vectors.buf_take_from(ck, bc, mk3)
+            let mk = vectors.buf_mark(ck, bc)
             state.say(ck, "`?` propagates the error `")?
             state.say_ty(ck, err_t)?
             state.say(ck, "` of `")?
             state.say_ty(ck, vt)?
             state.say(ck, "`, but `")?
-            pending.hfn_name(ck, bc)?
+            hfn_name(ck, bc)?
             state.say(ck, "` returns `")?
             state.say_ty(ck, ret)?
             state.say(ck, "`")?
-            let msg = pending.end(ck, bc, mk)
+            let msg = vectors.buf_take_from(ck, bc, mk)
             let label = txt(ck, bc, "error cannot be returned here")?
-            pending.error(ck, bc, "T001", msg, q_span, label, help)?
+            control.error(ck, bc, "T001", msg, q_span, label, help)?
             return expr.err_expr(ck, span)
         }
         fail_t = Some(err_t)
     } else if types.is_option(&ck.ts, vt) {
         if not core.is_err(ret) and not types.is_option(&ck.ts, ret) {
-            let mk = pending.m(ck, bc)
+            let mk = vectors.buf_mark(ck, bc)
             state.say(ck, "`?` on `")?
             state.say_ty(ck, vt)?
             state.say(ck, "` returns `None`, but `")?
-            pending.hfn_name(ck, bc)?
+            hfn_name(ck, bc)?
             state.say(ck, "` returns `")?
             state.say_ty(ck, ret)?
             state.say(ck, "`")?
-            let msg = pending.end(ck, bc, mk)
+            let msg = vectors.buf_take_from(ck, bc, mk)
             let label = txt(ck, bc, "`None` cannot be returned here")?
             let help = txt(
                 ck,
                 bc,
                 "`?` on a `?T` value needs a function that returns `?U` (decisions D-071)",
             )?
-            pending.error(ck, bc, "T001", msg, q_span, label, help)?
+            control.error(ck, bc, "T001", msg, q_span, label, help)?
             return expr.err_expr(ck, span)
         }
-        ok_t = pending.option_payload(ck, bc, vt) ?? return Err(Abort.Internal)
+        ok_t = option_payload(ck, bc, vt) ?? return Err(Abort.Internal)
     } else {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "the `?` operator needs a `E!T` or `?T` value, found `")?
         state.say_ty(ck, vt)?
         state.say(ck, "`")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "`")?
         state.say_ty(ck, vt)?
         state.say(ck, "` is not an error union or optional")?
-        let label = pending.end(ck, bc, mk2)
-        pending.error(ck, bc, "T007", msg, q_span, label, EMPTY)?
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        control.error(ck, bc, "T007", msg, q_span, label, EMPTY)?
         return expr.err_expr(ck, span)
     }
-    if hir.is_place(&ck.hir, &ck.ts, v) and not pending.is_copyable(ck, bc, vt) {
-        pending.check_move_out(ck, bc, v, true)?
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, bc, vt) {
+        check_move_out(ck, bc, v, true)?
     }
     // some_k / fail_k: Ok / Err, or Some / None.
-    let some_k: u32 = if is_result { pending.OK_VARIANT } else { pending.SOME_VARIANT }
-    let fail_k: u32 = if is_result { pending.ERR_VARIANT } else { pending.NONE_VARIANT }
-    let ok_local = pending.new_local(ck, bc, "$ok", ok_t, false, q_span)?
-    let ok_bind = pending.mk_pat_bind(ck, bc, q_span, ok_t, ok_local)?
-    let ok_pat = pending.mk_pat_variant(ck, bc, q_span, vt, some_k, Some(ok_bind))?
-    let ok_ref = pending.mk_local_ref(ck, bc, ok_t, q_span, ok_local)?
-    var arms = List(pending.Arm).init(ck.ds.alloc())
+    let some_k: u32 = if is_result { OK_VARIANT } else { SOME_VARIANT }
+    let fail_k: u32 = if is_result { ERR_VARIANT } else { NONE_VARIANT }
+    let ok_local = new_local(ck, bc, "$ok", ok_t, false, q_span)?
+    let ok_bind = mk_pat_bind(ck, bc, q_span, ok_t, ok_local)?
+    let ok_pat = mk_pat_variant(ck, bc, q_span, vt, some_k, Some(ok_bind))?
+    let ok_ref = mk_local_ref(ck, bc, ok_t, q_span, ok_local)?
+    var arms = List(Arm).init(ck.ds.alloc())
     let r = check_try_arms(
         ck,
         bc,
@@ -252,8 +271,8 @@ pub fn check_try(
 fn check_try_arms(
     ck: &mut Checker,
     bc: &mut BodyChecker,
-    arms: &mut List(pending.Arm),
-    ok_pat: pending.HPatId,
+    arms: &mut List(Arm),
+    ok_pat: HPatId,
     ok_ref: HId,
     fail_t: ?TypeId,
     fail_k: u32,
@@ -265,33 +284,33 @@ fn check_try_arms(
     v: HId,
     q_span: Span,
 ) Abort!HId {
-    pending.push_arm(arms, pending.arm(ok_pat, ok_ref, q_span))?
-    var fail_pat: pending.HPatId = 0
+    control.push_arm(arms, control.mk_arm(ok_pat, ok_ref, q_span))?
+    var fail_pat: HPatId = 0
     var ret_val: HId = 0
     match fail_t {
         Some(ft) => {
-            let err_local = pending.new_local(ck, bc, "$err", ft, false, q_span)?
-            let eb = pending.mk_pat_bind(ck, bc, q_span, ft, err_local)?
-            fail_pat = pending.mk_pat_variant(ck, bc, q_span, vt, fail_k, Some(eb))?
-            var err_val = pending.mk_local_ref(ck, bc, ft, q_span, err_local)?
+            let err_local = new_local(ck, bc, "$err", ft, false, q_span)?
+            let eb = mk_pat_bind(ck, bc, q_span, ft, err_local)?
+            fail_pat = mk_pat_variant(ck, bc, q_span, vt, fail_k, Some(eb))?
+            var err_val = mk_local_ref(ck, bc, ft, q_span, err_local)?
             if widen {
                 let own_set = rc.own_error_set(ck, bc) ?? return Err(Abort.Internal)
                 err_val = rc.widen_error(ck, bc, err_val, own_set)?
             }
-            ret_val = pending.mk_make_enum(ck, bc, ret, q_span, pending.ERR_VARIANT, Some(err_val))?
+            ret_val = builtins.mk_make_enum(ck, bc, ret, q_span, ERR_VARIANT, Some(err_val))?
         },
         None => {
-            fail_pat = pending.mk_pat_variant(ck, bc, q_span, vt, fail_k, None)?
+            fail_pat = mk_pat_variant(ck, bc, q_span, vt, fail_k, None)?
             if core.is_raw_ptr(&ck.ts, ret) {
-                ret_val = pending.mk_null_lit(ck, bc, ret, q_span)?
+                ret_val = mk_null_lit(ck, bc, ret, q_span)?
             } else {
-                ret_val = pending.mk_make_enum(ck, bc, ret, q_span, pending.NONE_VARIANT, None)?
+                ret_val = builtins.mk_make_enum(ck, bc, ret, q_span, NONE_VARIANT, None)?
             }
         },
     }
-    let rt = pending.mk_return(ck, bc, q_span, Some(ret_val), true)?
-    pending.push_arm(arms, pending.arm(fail_pat, rt, q_span))?
-    pending.mk_match(ck, bc, ok_t, span, v, arms.as_slice(), q_span)
+    let rt = control.mk_return(ck, bc, q_span, Some(ret_val), true)?
+    control.push_arm(arms, control.mk_arm(fail_pat, rt, q_span))?
+    mk_match(ck, bc, ok_t, span, v, arms.as_slice(), q_span)
 }
 
 // port-partial: sema.BodyChecker.opaque_try (8l: against TEMP(8l) stubs)
@@ -304,25 +323,25 @@ pub fn opaque_try(
     q_span: Span,
     span: Span,
 ) Abort!HId {
-    let h8_43 = pending.ty(ck, bc, v)
-    if hir.is_place(&ck.hir, &ck.ts, v) and not pending.is_copyable(ck, bc, h8_43) {
-        pending.check_move_out(ck, bc, v, true)?
+    let h8_43 = hty_of(ck, bc, v)
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, bc, h8_43) {
+        check_move_out(ck, bc, v, true)?
     }
-    let af = pending.any_free_t(ck, bc)
-    let local = pending.new_local(ck, bc, "$try", af, false, q_span)?
-    let taken = pending.mk_opaque(ck, bc, af, q_span, Some(v))?
-    let let_ = pending.mk_let_bind(ck, bc, q_span, af, local, taken)?
-    let h8_44 = pending.hfn_ret(ck, bc)
-    let ret_val = pending.mk_opaque(ck, bc, h8_44, q_span, None)?
-    let rt = pending.mk_return(ck, bc, q_span, Some(ret_val), true)?
-    let h8_45 = pending.never_t(ck, bc)
-    let then = pending.mk_block(ck, bc, h8_45, q_span, None, Some(rt), q_span)?
-    let lr = pending.mk_local_ref(ck, bc, af, q_span, local)?
-    let els = pending.mk_block(ck, bc, af, q_span, None, Some(lr), q_span)?
-    let h8_46 = pending.bool_t(ck, bc)
-    let cond = pending.mk_opaque(ck, bc, h8_46, q_span, None)?
-    let branch = pending.mk_if(ck, bc, af, span, cond, then, Some(els), q_span)?
-    pending.mk_block(ck, bc, af, span, Some(let_), Some(branch), q_span)
+    let af = any_free_t(ck, bc)
+    let local = new_local(ck, bc, "$try", af, false, q_span)?
+    let taken = mk_opaque(ck, bc, af, q_span, Some(v))?
+    let let_ = mk_let_bind(ck, bc, q_span, af, local, taken)?
+    let h8_44 = hfn_ret(ck, bc)
+    let ret_val = mk_opaque(ck, bc, h8_44, q_span, None)?
+    let rt = control.mk_return(ck, bc, q_span, Some(ret_val), true)?
+    let h8_45 = control.never_t(ck, bc)
+    let then = mk_block(ck, bc, h8_45, q_span, None, Some(rt), q_span)?
+    let lr = mk_local_ref(ck, bc, af, q_span, local)?
+    let els = mk_block(ck, bc, af, q_span, None, Some(lr), q_span)?
+    let h8_46 = untaken.bool_t(ck, bc)
+    let cond = mk_opaque(ck, bc, h8_46, q_span, None)?
+    let branch = control.mk_if(ck, bc, af, span, cond, then, Some(els), q_span)?
+    mk_block(ck, bc, af, span, Some(let_), Some(branch), q_span)
 }
 
 // port-partial: sema.BodyChecker.opaque_coalesce (8l: against TEMP(8l) stubs)
@@ -338,34 +357,34 @@ pub fn opaque_coalesce(
 ) Abort!HId {
     let e_span = expr.node_span(ck, e)
     let rhs_span = expr.node_span(ck, b.rhs)
-    let h8_47 = pending.ty(ck, bc, v)
-    if hir.is_place(&ck.hir, &ck.ts, v) and not pending.is_copyable(ck, bc, h8_47) {
-        pending.check_move_out(ck, bc, v, true)?
+    let h8_47 = hty_of(ck, bc, v)
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, bc, h8_47) {
+        check_move_out(ck, bc, v, true)?
     }
-    let af = pending.any_free_t(ck, bc)
-    let local = pending.new_local(ck, bc, "$some", af, false, op_span)?
-    let taken = pending.mk_opaque(ck, bc, af, op_span, Some(v))?
-    let let_ = pending.mk_let_bind(ck, bc, op_span, af, local, taken)?
-    var alt = pending.check_expr(ck, bc, b.rhs, None)?
-    let h8_48 = pending.ty(ck, bc, alt)
+    let af = any_free_t(ck, bc)
+    let local = new_local(ck, bc, "$some", af, false, op_span)?
+    let taken = mk_opaque(ck, bc, af, op_span, Some(v))?
+    let let_ = mk_let_bind(ck, bc, op_span, af, local, taken)?
+    var alt = matching.check_expr(ck, bc, b.rhs, None)?
+    let h8_48 = hty_of(ck, bc, alt)
     if core.is_err(h8_48) { return expr.err_expr(ck, e_span) }
     alt = rc.use_value(ck, bc, alt)?
     alt = rc.materialize(ck, bc, alt, None)?
-    let h8_49 = pending.ty(ck, bc, alt)
+    let h8_49 = hty_of(ck, bc, alt)
     if core.is_err(h8_49) { return expr.err_expr(ck, e_span) }
-    var alt_ty = pending.never_t(ck, bc)
-    let h8_50 = pending.ty(ck, bc, alt)
+    var alt_ty = control.never_t(ck, bc)
+    let h8_50 = hty_of(ck, bc, alt)
     if not core.is_never(h8_50) {
-        alt = pending.mk_opaque(ck, bc, af, rhs_span, Some(alt))?
+        alt = mk_opaque(ck, bc, af, rhs_span, Some(alt))?
         alt_ty = af
     }
-    let lr = pending.mk_local_ref(ck, bc, af, op_span, local)?
-    let then = pending.mk_block(ck, bc, af, op_span, None, Some(lr), op_span)?
-    let els = pending.mk_block(ck, bc, alt_ty, rhs_span, None, Some(alt), rhs_span)?
-    let h8_51 = pending.bool_t(ck, bc)
-    let cond = pending.mk_opaque(ck, bc, h8_51, op_span, None)?
-    let branch = pending.mk_if(ck, bc, af, e_span, cond, then, Some(els), op_span)?
-    pending.mk_block(ck, bc, af, e_span, Some(let_), Some(branch), op_span)
+    let lr = mk_local_ref(ck, bc, af, op_span, local)?
+    let then = mk_block(ck, bc, af, op_span, None, Some(lr), op_span)?
+    let els = mk_block(ck, bc, alt_ty, rhs_span, None, Some(alt), rhs_span)?
+    let h8_51 = untaken.bool_t(ck, bc)
+    let cond = mk_opaque(ck, bc, h8_51, op_span, None)?
+    let branch = control.mk_if(ck, bc, af, e_span, cond, then, Some(els), op_span)?
+    mk_block(ck, bc, af, e_span, Some(let_), Some(branch), op_span)
 }
 
 // port-partial: sema.BodyChecker.check_coalesce (8l: against TEMP(8l) stubs)
@@ -384,23 +403,23 @@ pub fn check_coalesce(
         check_unreached_alt(ck, bc, b.rhs)?
         return expr.err_expr(ck, e_span)
     }
-    var v = pending.check_expr(ck, bc, b.lhs, None)?
-    let h8_52 = pending.ty(ck, bc, v)
+    var v = matching.check_expr(ck, bc, b.lhs, None)?
+    let h8_52 = hty_of(ck, bc, v)
     if core.is_never(h8_52) {
         // The left operand diverges, so does the `??` (D-063); the
         // right-hand side is never evaluated, only checked.
         check_unreached_alt(ck, bc, b.rhs)?
         return Ok(v)
     }
-    let h8_53 = pending.ty(ck, bc, v)
+    let h8_53 = hty_of(ck, bc, v)
     if not core.is_err(h8_53) { v = rc.materialize(ck, bc, v, None)? }
-    let h8_54 = pending.ty(ck, bc, v)
+    let h8_54 = hty_of(ck, bc, v)
     if core.is_err(h8_54) {
         check_unreached_alt(ck, bc, b.rhs)?
         return expr.err_expr(ck, e_span)
     }
-    let vt = pending.ty(ck, bc, v)
-    if pending.constrained_misuse(ck, bc, vt, "`??`", op_span)? {
+    let vt = hty_of(ck, bc, v)
+    if constrained_misuse(ck, bc, vt, "`??`", op_span)? {
         check_unreached_alt(ck, bc, b.rhs)?
         return expr.err_expr(ck, e_span)  // phase 4g (D-196)
     }
@@ -412,48 +431,41 @@ pub fn check_coalesce(
         check_unreached_alt(ck, bc, b.rhs)?
         return expr.err_expr(ck, e_span)
     }
-    let payload = pending.option_payload(ck, bc, vt) ?? return Err(Abort.Internal)
-    let saved_rhs = pending.get_coalesce_rhs(ck, bc)
-    pending.set_coalesce_rhs(ck, bc, Some(b.rhs))
+    let payload = option_payload(ck, bc, vt) ?? return Err(Abort.Internal)
+    let saved_rhs = get_coalesce_rhs(ck, bc)
+    set_coalesce_rhs(ck, bc, Some(b.rhs))
     var alt: HId = 0
     if core.is_void(payload) or core.is_never(payload) {
-        alt = pending.check_expr(ck, bc, b.rhs, Some(payload))?
+        alt = matching.check_expr(ck, bc, b.rhs, Some(payload))?
     } else {
-        alt = pending.check_alt(ck, bc, b.rhs, payload, vt)?
+        alt = check_alt(ck, bc, b.rhs, payload, vt)?
     }
-    pending.set_coalesce_rhs(ck, bc, saved_rhs)
-    let h8_55 = pending.ty(ck, bc, alt)
+    set_coalesce_rhs(ck, bc, saved_rhs)
+    let h8_55 = hty_of(ck, bc, alt)
     if core.is_err(h8_55) { return expr.err_expr(ck, e_span) }
     alt = rc.use_value_as(ck, bc, alt, Some(payload))?
     var ty = payload
-    let h8_56 = pending.ty(ck, bc, alt)
-    if core.is_never(h8_56) {} else if pending.ty(ck, bc, alt) == vt {
+    let h8_56 = hty_of(ck, bc, alt)
+    if core.is_never(h8_56) {} else if hty_of(ck, bc, alt) == vt {
         ty = vt  // a `?T` alternative: the result is `?T` (chains)
-    } else if pending.coerces_to(ck, bc, alt, payload) {
+    } else if coerces_to(ck, bc, alt, payload) {
         alt = rc.coerce(ck, bc, alt, Some(payload))?
     } else {
         report_coalesce_alt(ck, bc, b, alt, vt, payload)?
         return expr.err_expr(ck, e_span)
     }
-    if hir.is_place(&ck.hir, &ck.ts, v) and not pending.is_copyable(ck, bc, vt) {
-        pending.check_move_out(ck, bc, v, true)?
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, bc, vt) {
+        check_move_out(ck, bc, v, true)?
     }
-    let some_local = pending.new_local(ck, bc, "$some", payload, false, op_span)?
-    let sb = pending.mk_pat_bind(ck, bc, op_span, payload, some_local)?
-    let some_pat = pending.mk_pat_variant(ck, bc, op_span, vt, pending.SOME_VARIANT, Some(sb))?
-    var some_val = pending.mk_local_ref(ck, bc, payload, op_span, some_local)?
+    let some_local = new_local(ck, bc, "$some", payload, false, op_span)?
+    let sb = mk_pat_bind(ck, bc, op_span, payload, some_local)?
+    let some_pat = mk_pat_variant(ck, bc, op_span, vt, SOME_VARIANT, Some(sb))?
+    var some_val = mk_local_ref(ck, bc, payload, op_span, some_local)?
     if ty == vt {
-        some_val = variants.variant_value(
-            ck,
-            bc,
-            vt,
-            pending.SOME_VARIANT,
-            Some(some_val),
-            op_span,
-        )?
+        some_val = variants.variant_value(ck, bc, vt, SOME_VARIANT, Some(some_val), op_span)?
     }
-    let none_pat = pending.mk_pat_variant(ck, bc, op_span, vt, pending.NONE_VARIANT, None)?
-    var arms = List(pending.Arm).init(ck.ds.alloc())
+    let none_pat = mk_pat_variant(ck, bc, op_span, vt, NONE_VARIANT, None)?
+    var arms = List(Arm).init(ck.ds.alloc())
     let r = coalesce_match(
         ck,
         bc,
@@ -476,10 +488,10 @@ pub fn check_coalesce(
 fn coalesce_match(
     ck: &mut Checker,
     bc: &mut BodyChecker,
-    arms: &mut List(pending.Arm),
-    some_pat: pending.HPatId,
+    arms: &mut List(Arm),
+    some_pat: HPatId,
     some_val: HId,
-    none_pat: pending.HPatId,
+    none_pat: HPatId,
     alt: HId,
     ty: TypeId,
     e: ast.NodeId,
@@ -489,9 +501,9 @@ fn coalesce_match(
     expected: ?TypeId,
 ) Abort!HId {
     let e_span = expr.node_span(ck, e)
-    pending.push_arm(arms, pending.arm(some_pat, some_val, op_span))?
-    pending.push_arm(arms, pending.arm(none_pat, alt, expr.node_span(ck, b.rhs)))?
-    let result = pending.mk_match(ck, bc, ty, e_span, v, arms.as_slice(), op_span)?
+    control.push_arm(arms, control.mk_arm(some_pat, some_val, op_span))?
+    control.push_arm(arms, control.mk_arm(none_pat, alt, expr.node_span(ck, b.rhs)))?
+    let result = mk_match(ck, bc, ty, e_span, v, arms.as_slice(), op_span)?
     if defaulted_literal_mismatch(ck, bc, e, b, result, expected)? {
         return expr.err_expr(ck, e_span)
     }
@@ -508,26 +520,25 @@ pub fn is_option_ctor(
     opt: TypeId,
 ) bool {
     var e = e0
-    match pending.node_kind(ck, bc, e) {
+    match untaken.node_kind(ck, bc, e) {
         Some(Kind.NullLit) => return core.is_raw_ptr(&ck.ts, opt),
         Some(Kind.Call(c)) => { e = helpers.unparen(&ck.ast, c.callee) },
         _ => {},
     }
-    match pending.node_kind(ck, bc, e) {
+    match untaken.node_kind(ck, bc, e) {
         Some(Kind.DotName(d)) => {
             let id = d.ident ?? return false
-            if not pending.sym_is(ck, bc, id, "Some") and not pending.sym_is(ck, bc, id, "None") {
+            if not untaken.sym_is(ck, bc, id, "Some") and not untaken.sym_is(ck, bc, id, "None") {
                 return false
             }
-            return not (types.is_enum_like(&ck.ts, payload) and
-                pending.has_variant(ck, bc, payload, id))
+            return not (types.is_enum_like(&ck.ts, payload) and has_variant(ck, bc, payload, id))
         },
         Some(Kind.Name(n)) => {
-            if not pending.sym_is(ck, bc, n.ident, "Some") and
-                not pending.sym_is(ck, bc, n.ident, "None") {
+            if not untaken.sym_is(ck, bc, n.ident, "Some") and
+                not untaken.sym_is(ck, bc, n.ident, "None") {
                 return false
             }
-            return pending.is_builtin_variant(ck, bc, n.ident)
+            return is_builtin_variant(ck, bc, n.ident)
         },
         _ => false,
     }
@@ -537,13 +548,13 @@ pub fn is_option_ctor(
 /// A `T` tail of a `??` alternative that is a `?T` (`opt`): `Some(h)`
 /// (spec 3.4); `?T`, `never` and failed tails stay.
 pub fn alt_some(ck: &mut Checker, bc: &mut BodyChecker, h: HId, opt: TypeId) Abort!HId {
-    let hty = pending.ty(ck, bc, h)
+    let hty = hty_of(ck, bc, h)
     if hty == opt or core.is_never(hty) or core.is_err(hty) { return Ok(h) }
-    match pending.kind(ck, bc, h) {
+    match untaken.hkind_of(ck, bc, h) {
         HKind.Block => return alt_some_block(ck, bc, h, opt),
         _ => {},
     }
-    if not pending.coerces_to(ck, bc, h, opt) {
+    if not coerces_to(ck, bc, h, opt) {
         return Ok(h)  // a tail whose mismatch with `T` was reported
     }
     rc.coerce(ck, bc, h, Some(opt))
@@ -552,30 +563,30 @@ pub fn alt_some(ck: &mut Checker, bc: &mut BodyChecker, h: HId, opt: TypeId) Abo
 // port-partial: sema.BodyChecker.alt_some_block (8l: against TEMP(8l) stubs)
 /// `alt_some` of a block: its tail is wrapped (`{ s; Some(t) }`).
 pub fn alt_some_block(ck: &mut Checker, bc: &mut BodyChecker, b: HId, opt: TypeId) Abort!HId {
-    let bty = pending.ty(ck, bc, b)
+    let bty = hty_of(ck, bc, b)
     if bty == opt or core.is_never(bty) or core.is_err(bty) { return Ok(b) }
     match hirq.block_tail(ck, b) {
         Some(t) => {
-            if pending.coerces_to(ck, bc, t, opt) {  // (else its mismatch was reported)
+            if coerces_to(ck, bc, t, opt) {  // (else its mismatch was reported)
                 let c = rc.coerce(ck, bc, t, Some(opt))?
-                pending.set_block_tail(ck, bc, b, c)
+                set_block_tail(ck, bc, b, c)
             }
-            pending.set_ty(ck, bc, b, opt)
+            control.set_ty(ck, bc, b, opt)
             return Ok(b)
         },
         None => {},
     }
     let c = rc.coerce(ck, bc, b, Some(opt))?
-    let h8_57 = pending.hspan(ck, bc, b)
-    let h8_58 = pending.block_end(ck, bc, b)
-    pending.mk_block(ck, bc, opt, h8_57, None, Some(c), h8_58)
+    let h8_57 = stmts.hspan(ck, bc, b)
+    let h8_58 = block_end(ck, bc, b)
+    mk_block(ck, bc, opt, h8_57, None, Some(c), h8_58)
 }
 
 // port-partial: sema.BodyChecker.any_arm_is (8l: against TEMP(8l) stubs)
-pub fn any_arm_is(ck: &mut Checker, bc: &mut BodyChecker, arms: []pending.Arm, ty: TypeId) bool {
+pub fn any_arm_is(ck: &mut Checker, bc: &mut BodyChecker, arms: []Arm, ty: TypeId) bool {
     var i: usize = 0
     while i < arms.len {
-        if pending.ty(ck, bc, arms[i].body) == ty { return true }
+        if hty_of(ck, bc, arms[i].body) == ty { return true }
         i += 1
     }
     false
@@ -593,7 +604,7 @@ pub fn untyped_coalesce_lhs(
     let lhs = helpers.unparen(&ck.ast, b.lhs)
     var args: ?ast.Range = None
     var head = lhs
-    match pending.node_kind(ck, bc, lhs) {
+    match untaken.node_kind(ck, bc, lhs) {
         Some(Kind.Call(c)) => {
             head = helpers.unparen(&ck.ast, c.callee)
             args = Some(c.args)
@@ -605,32 +616,32 @@ pub fn untyped_coalesce_lhs(
     var msg = EMPTY
     var example = EMPTY
     var found = false
-    match pending.node_kind(ck, bc, head) {
+    match untaken.node_kind(ck, bc, head) {
         Some(Kind.DotName(dn)) => {
             let d = DotSym { ident: dn.ident ?? ast.Sym { i: 0 } }
             found = dn.ident.is_some()
             if found {
-                let mk = pending.m(ck, bc)
+                let mk = vectors.buf_mark(ck, bc)
                 state.say(ck, ".")?
                 state.say_sym(ck, d.ident)?
                 if args.is_some() { state.say(ck, "(...)")? }
-                shown = pending.end(ck, bc, mk)
-                let mk2 = pending.m(ck, bc)
+                shown = vectors.buf_take_from(ck, bc, mk)
+                let mk2 = vectors.buf_mark(ck, bc)
                 state.say(ck, "cannot infer the enum type of `")?
-                pending.push_text(ck, bc, shown)?
+                push_text(ck, bc, shown)?
                 state.say(ck, "`")?
-                msg = pending.end(ck, bc, mk2)
-                let mk3 = pending.m(ck, bc)
+                msg = vectors.buf_take_from(ck, bc, mk2)
+                let mk3 = vectors.buf_mark(ck, bc)
                 state.say(ck, "write `Type.")?
                 state.say_sym(ck, d.ident)?
                 state.say(ck, "`")?
-                example = pending.end(ck, bc, mk3)
+                example = vectors.buf_take_from(ck, bc, mk3)
             }
         },
         _ => {},
     }
     if not found {
-        match pending.node_kind(ck, bc, lhs) {
+        match untaken.node_kind(ck, bc, lhs) {
             Some(Kind.NullLit) => {
                 found = true
                 shown = txt(ck, bc, "null")?
@@ -638,8 +649,7 @@ pub fn untyped_coalesce_lhs(
                 example = txt(ck, bc, "give it a type first, e.g. `let p: ?*u8 = null`")?
             },
             Some(Kind.Name(n)) => {
-                if pending.sym_is(ck, bc, n.ident, "None") and
-                    pending.is_builtin_variant(ck, bc, n.ident) {
+                if untaken.sym_is(ck, bc, n.ident, "None") and is_builtin_variant(ck, bc, n.ident) {
                     found = true
                     shown = txt(ck, bc, "None")?
                     msg = txt(ck, bc, "cannot infer the type of `None`")?
@@ -650,31 +660,31 @@ pub fn untyped_coalesce_lhs(
         }
     }
     if not found { return Ok(false) }
-    pending.infer_args(ck, bc, args)?
-    let mk = pending.m(ck, bc)
-    let is_rhs = match pending.get_coalesce_rhs(ck, bc) {
+    infer_args(ck, bc, args)?
+    let mk = vectors.buf_mark(ck, bc)
+    let is_rhs = match get_coalesce_rhs(ck, bc) {
         Some(r) => r.eq(e),
         None => false,
     }
     if is_rhs {
         state.say(ck, "`??` is right-associative (spec 2), so `a ?? ")?
-        pending.push_text(ck, bc, shown)?
+        push_text(ck, bc, shown)?
         state.say(ck, " ?? d` is `a ?? (")?
-        pending.push_text(ck, bc, shown)?
+        push_text(ck, bc, shown)?
         state.say(ck, " ?? d)`; to default the result of `a ?? ")?
-        pending.push_text(ck, bc, shown)?
+        push_text(ck, bc, shown)?
         state.say(ck, "`, write `(a ?? ")?
-        pending.push_text(ck, bc, shown)?
+        push_text(ck, bc, shown)?
         state.say(ck, ") ?? d` (decisions D-111)")?
     } else {
         state.say(ck, "the left operand of `??` is typed on its own, without an expected type; ")?
-        pending.push_text(ck, bc, example)?
+        push_text(ck, bc, example)?
         state.say(ck, " (decisions D-067, D-111)")?
     }
-    let help = pending.end(ck, bc, mk)
+    let help = vectors.buf_take_from(ck, bc, mk)
     let label = txt(ck, bc, "type unknown")?
     let h8_59 = expr.node_span(ck, lhs)
-    pending.error(ck, bc, "T018", msg, h8_59, label, help)?
+    control.error(ck, bc, "T018", msg, h8_59, label, help)?
     Ok(true)
 }
 
@@ -689,11 +699,11 @@ pub fn report_coalesce_alt(
     vt: TypeId,
     payload: TypeId,
 ) Abort!void {
-    let aty = pending.ty(ck, bc, alt)
+    let aty = hty_of(ck, bc, alt)
     var cmp_op: ?Op = None
-    match pending.node_kind(ck, bc, b.rhs) {
+    match untaken.node_kind(ck, bc, b.rhs) {
         Some(Kind.Binary(rb)) => {
-            if pending.is_cmp_op(rb.op) {
+            if is_cmp_op(rb.op) {
                 cmp_op = Some(rb.op)
             } else {
                 match rb.op {
@@ -707,19 +717,19 @@ pub fn report_coalesce_alt(
     }
     let is_cmp = cmp_op.is_some()
     if is_cmp or types.is_option(&ck.ts, aty) {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "mismatched types: expected `")?
         state.say_ty(ck, payload)?
         state.say(ck, "`, found `")?
         state.say_ty(ck, aty)?
         state.say(ck, "`")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "expected `")?
         state.say_ty(ck, payload)?
         state.say(ck, "`")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         match cmp_op {
             Some(op) => {
                 let os = ast.op_text(op)
@@ -747,9 +757,9 @@ pub fn report_coalesce_alt(
                 state.say(ck, "decisions D-111)")?
             },
         }
-        let help = pending.end(ck, bc, mk3)
-        let h8_60 = pending.hspan(ck, bc, alt)
-        pending.error(ck, bc, "T001", msg, h8_60, label, help)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        let h8_60 = stmts.hspan(ck, bc, alt)
+        control.error(ck, bc, "T001", msg, h8_60, label, help)?
         return Ok({})
     }
     _ = rc.coerce(ck, bc, alt, Some(payload))?  // the usual T001, with its help
@@ -772,24 +782,24 @@ pub fn defaulted_literal_mismatch(
         return Ok(false)
     }
     let lhs = helpers.unparen(&ck.ast, b.lhs)
-    let c = match pending.node_kind(ck, bc, lhs) {
+    let c = match untaken.node_kind(ck, bc, lhs) {
         Some(Kind.Call(c)) => c,
         _ => return Ok(false),
     }
     if c.args.len != 1 { return Ok(false) }
     let callee = helpers.unparen(&ck.ast, c.callee)
-    match pending.node_kind(ck, bc, callee) {
+    match untaken.node_kind(ck, bc, callee) {
         Some(Kind.Name(n)) => {
-            if not pending.sym_is(ck, bc, n.ident, "Some") or
-                not pending.is_builtin_variant(ck, bc, n.ident) {
+            if not untaken.sym_is(ck, bc, n.ident, "Some") or
+                not is_builtin_variant(ck, bc, n.ident) {
                 return Ok(false)
             }
         },
         _ => return Ok(false),
     }
-    let arg0 = pending.range_at(ck, bc, c.args, 0)
+    let arg0 = untaken.range_at(ck, bc, c.args, 0)
     var lit = helpers.unparen(&ck.ast, arg0)
-    match pending.node_kind(ck, bc, lit) {
+    match untaken.node_kind(ck, bc, lit) {
         Some(Kind.Unary(u)) => {
             match u.op {
                 Op.Neg => { lit = helpers.unparen(&ck.ast, u.operand) },
@@ -798,7 +808,7 @@ pub fn defaulted_literal_mismatch(
         },
         _ => {},
     }
-    let is_float = match pending.node_kind(ck, bc, lit) {
+    let is_float = match untaken.node_kind(ck, bc, lit) {
         Some(Kind.IntLit(il)) => {
             if il.suffix.is_some() { return Ok(false) }
             false
@@ -809,9 +819,9 @@ pub fn defaulted_literal_mismatch(
         },
         _ => return Ok(false),
     }
-    if pending.coerces_to(ck, bc, result, exp) { return Ok(false) }
+    if coerces_to(ck, bc, result, exp) { return Ok(false) }
     let lit_name: []u8 = if is_float { "f64" } else { "i32" }
-    let mk3 = pending.m(ck, bc)
+    let mk3 = vectors.buf_mark(ck, bc)
     state.say(
         ck,
         "the left operand of `??` is typed on its own, without an expected type, so its ",
@@ -834,28 +844,28 @@ pub fn defaulted_literal_mismatch(
             "give the option its type first (`let o: ?u8 = Some(1)`) or suffix the literal (`Some(1u8)`)",
         )?
     }
-    let help = pending.end(ck, bc, mk3)
-    let mk = pending.m(ck, bc)
+    let help = vectors.buf_take_from(ck, bc, mk3)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(ck, "mismatched types: expected `")?
     state.say_ty(ck, exp)?
     state.say(ck, "`, found `")?
-    let h8_62 = pending.ty(ck, bc, result)
+    let h8_62 = hty_of(ck, bc, result)
     state.say_ty(ck, h8_62)?
     state.say(ck, "`")?
-    let msg = pending.end(ck, bc, mk)
-    let mk2 = pending.m(ck, bc)
+    let msg = vectors.buf_take_from(ck, bc, mk)
+    let mk2 = vectors.buf_mark(ck, bc)
     state.say(ck, "expected `")?
     state.say_ty(ck, exp)?
     state.say(ck, "`")?
-    let label = pending.end(ck, bc, mk2)
-    let mk4 = pending.m(ck, bc)
+    let label = vectors.buf_take_from(ck, bc, mk2)
+    let mk4 = vectors.buf_mark(ck, bc)
     state.say(ck, "this literal is an `")?
     state.say(ck, lit_name)?
     state.say(ck, "`")?
-    let sec = pending.end(ck, bc, mk4)
+    let sec = vectors.buf_take_from(ck, bc, mk4)
     let h8_63 = expr.node_span(ck, e)
     let h8_64 = expr.node_span(ck, arg0)
-    pending.error2(ck, bc, "T001", msg, h8_63, label, h8_64, sec, help)?
+    error2(ck, bc, "T001", msg, h8_63, label, h8_64, sec, help)?
     Ok(true)
 }
 
@@ -865,13 +875,13 @@ pub fn defaulted_literal_mismatch(
 pub fn check_unreached_alt(ck: &mut Checker, bc: &mut BodyChecker, alt: ast.NodeId) Abort!void {
     if ops.is_untyped_variant(ck, bc, alt) {
         let inner = helpers.unparen(&ck.ast, alt)
-        match pending.node_kind(ck, bc, inner) {
-            Some(Kind.Call(c)) => pending.infer_args(ck, bc, Some(c.args))?,
+        match untaken.node_kind(ck, bc, inner) {
+            Some(Kind.Call(c)) => infer_args(ck, bc, Some(c.args))?,
             _ => {},
         }
         return Ok({})
     }
-    let h = pending.check_expr(ck, bc, alt, None)?
+    let h = matching.check_expr(ck, bc, alt, None)?
     _ = rc.use_value(ck, bc, h)?
     Ok({})
 }
@@ -884,20 +894,20 @@ pub fn report_coalesce_operand(
     v: HId,
     op_span: Span,
 ) Abort!void {
-    let vt = pending.ty(ck, bc, v)
-    let mk4 = pending.m(ck, bc)
+    let vt = hty_of(ck, bc, v)
+    let mk4 = vectors.buf_mark(ck, bc)
     state.say(ck, "this is `")?
     state.say_ty(ck, vt)?
     state.say(ck, "`")?
-    let sec = pending.end(ck, bc, mk4)
+    let sec = vectors.buf_take_from(ck, bc, mk4)
     if types.is_result(&ck.ts, vt) {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`??` needs an option `?T` on its left, found the error union `")?
         state.say_ty(ck, vt)?
         state.say(ck, "`")?
-        let msg = pending.end(ck, bc, mk)
+        let msg = vectors.buf_take_from(ck, bc, mk)
         let label = txt(ck, bc, "`??` would discard the error")?
-        let mk3 = pending.m(ck, bc)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "errors may carry linear payloads (spec 4.7), so `??` never drops one: propagate it ",
@@ -906,13 +916,13 @@ pub fn report_coalesce_operand(
             ck,
             "with `?` or handle it with `match` (`Ok(v) => v, Err(e) => ...`) (decisions D-111)",
         )?
-        let help = pending.end(ck, bc, mk3)
-        let h8_65 = pending.hspan(ck, bc, v)
-        pending.error2(ck, bc, "T028", msg, op_span, label, h8_65, sec, help)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        let h8_65 = stmts.hspan(ck, bc, v)
+        error2(ck, bc, "T028", msg, op_span, label, h8_65, sec, help)?
         return Ok({})
     }
-    let mk3 = pending.m(ck, bc)
-    let ref_opt = match pending.ref_pointee(ck, bc, vt) {
+    let mk3 = vectors.buf_mark(ck, bc)
+    let ref_opt = match control.ref_pointee(ck, bc, vt) {
         Some(p) => types.is_option(&ck.ts, p),
         None => false,
     }
@@ -931,19 +941,19 @@ pub fn report_coalesce_operand(
             "`opt ?? alt` unwraps a `?T`: the payload of `Some`, else `alt` (spec 5.1; decisions D-111)",
         )?
     }
-    let help = pending.end(ck, bc, mk3)
-    let mk = pending.m(ck, bc)
+    let help = vectors.buf_take_from(ck, bc, mk3)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(ck, "`??` needs an option `?T` on its left, found `")?
     state.say_ty(ck, vt)?
     state.say(ck, "`")?
-    let msg = pending.end(ck, bc, mk)
-    let mk2 = pending.m(ck, bc)
+    let msg = vectors.buf_take_from(ck, bc, mk)
+    let mk2 = vectors.buf_mark(ck, bc)
     state.say(ck, "`")?
     state.say_ty(ck, vt)?
     state.say(ck, "` is not an option")?
-    let label = pending.end(ck, bc, mk2)
-    let h8_66 = pending.hspan(ck, bc, v)
-    pending.error2(ck, bc, "T028", msg, op_span, label, h8_66, sec, help)
+    let label = vectors.buf_take_from(ck, bc, mk2)
+    let h8_66 = stmts.hspan(ck, bc, v)
+    error2(ck, bc, "T028", msg, op_span, label, h8_66, sec, help)
 }
 
 // port-partial: sema.BodyChecker.check_pipeline (8l: against TEMP(8l) stubs)
@@ -959,45 +969,45 @@ pub fn check_pipeline(
 ) Abort!HId {
     let e_span = expr.node_span(ck, e)
     let lhs_span = expr.node_span(ck, b.lhs)
-    let lhs_text = pending.source_text_of(ck, bc, lhs_span)?
-    var topic = pending.topic(op_span, lhs_text, b.hygiene)
+    let lhs_text = source_text_of(ck, bc, lhs_span)?
+    var topic = topic(op_span, lhs_text, b.hygiene)
     topic.lhs_span = lhs_span
     topic.defer_depth = bc.v.defer_depth
-    var v = pending.check_expr(ck, bc, b.lhs, None)?
+    var v = matching.check_expr(ck, bc, b.lhs, None)?
     var stmt: ?HStmtId = None
-    let h8_67 = pending.ty(ck, bc, v)
-    let h8_68 = pending.ty(ck, bc, v)
+    let h8_67 = hty_of(ck, bc, v)
+    let h8_68 = hty_of(ck, bc, v)
     var failed = core.is_err(h8_67) or core.is_never(h8_68)
     if failed {
         // `_` is an error expression: the rhs is only checked
     } else if helpers.is_literal_topic(&ck.hir, v) {
         topic.literal = Some(v)
-        pending.push_literal_topic(ck, bc, op_span, v)?
+        push_literal_topic(ck, bc, op_span, v)?
     } else {
         v = pipe_operand(ck, bc, v)?
-        let h8_69 = pending.ty(ck, bc, v)
+        let h8_69 = hty_of(ck, bc, v)
         if core.is_err(h8_69) {
             failed = true
         } else {
-            let vty = pending.ty(ck, bc, v)
-            let local = pending.new_local(ck, bc, "_", vty, false, lhs_span)?
-            pending.set_local_topic(ck, bc, local)
+            let vty = hty_of(ck, bc, v)
+            let local = new_local(ck, bc, "_", vty, false, lhs_span)?
+            set_local_topic(ck, bc, local)
             topic.local = Some(local)
             let h8_70 = bc.v.defer_depth
-            pending.set_topic_depth(ck, bc, local, h8_70)?
-            stmt = Some(pending.mk_let_bind(ck, bc, lhs_span, vty, local, v)?)
+            set_topic_depth(ck, bc, local, h8_70)?
+            stmt = Some(mk_let_bind(ck, bc, lhs_span, vty, local, v)?)
         }
     }
     let errors_before = ck.ds.error_count()
-    pending.push_topic(ck, bc, topic)?
-    var h = pending.check_expr(ck, bc, b.rhs, expected)?
-    let t = pending.pop_topic(ck, bc) ?? return Err(Abort.Internal)
+    push_topic(ck, bc, topic)?
+    var h = matching.check_expr(ck, bc, b.rhs, expected)?
+    let t = pop_topic(ck, bc) ?? return Err(Abort.Internal)
     if t.uses == 0 and ck.ds.error_count() == errors_before {
         report_unused_topic(ck, bc, b, op_span)?
         return expr.err_expr(ck, e_span)
     }
     if failed {
-        let h8_71 = pending.ty(ck, bc, v)
+        let h8_71 = hty_of(ck, bc, v)
         if core.is_never(h8_71) {
             return Ok(v)  // the left operand diverges, so does the pipeline (D-063)
         }
@@ -1012,7 +1022,7 @@ pub fn check_pipeline(
             (Some(l), Some(init)) => {
                 // A borrow of `_` made the hidden local (D-134).
                 let h8_72 = pat_support.local_ty(ck, l)
-                stmt2 = Some(pending.mk_let_bind(ck, bc, lhs_span, h8_72, l, init)?)
+                stmt2 = Some(mk_let_bind(ck, bc, lhs_span, h8_72, l, init)?)
             },
             _ => {},
         }
@@ -1020,10 +1030,10 @@ pub fn check_pipeline(
     }
     // The block's tail, exactly as `check_block` checks one.
     h = rc.use_value_as(ck, bc, h, expected)?
-    var ty = pending.ty(ck, bc, h)
+    var ty = hty_of(ck, bc, h)
     if core.is_err(ty) { return expr.err_expr(ck, e_span) }
     if core.is_never(ty) {
-        ty = pending.never_t(ck, bc)
+        ty = control.never_t(ck, bc)
     } else {
         match expected {
             Some(x) => {
@@ -1032,38 +1042,38 @@ pub fn check_pipeline(
             },
             None => {
                 h = rc.materialize(ck, bc, h, None)?
-                ty = pending.ty(ck, bc, h)
+                ty = hty_of(ck, bc, h)
             },
         }
     }
     let first = if stmt.is_some() { stmt } else { stmt2 }
-    pending.mk_block(ck, bc, ty, e_span, first, Some(h), op_span)
+    mk_block(ck, bc, ty, e_span, first, Some(h), op_span)
 }
 
 // port-partial: sema.BodyChecker.pipe_operand (8l: against TEMP(8l) stubs)
 /// The value a pipeline binds its topic to (decisions D-133).
 pub fn pipe_operand(ck: &mut Checker, bc: &mut BodyChecker, v0: HId) Abort!HId {
     var v = v0
-    let vt = pending.ty(ck, bc, v)
-    match pending.mut_ref_pointee(ck, bc, vt) {
+    let vt = hty_of(ck, bc, v)
+    match control.mut_ref_pointee(ck, bc, vt) {
         Some(pointee) => {
             if hir.is_place(&ck.hir, &ck.ts, v) {
-                let vsp = pending.hspan(ck, bc, v)
+                let vsp = stmts.hspan(ck, bc, v)
                 match methods.unique_reason(ck, bc, v)? {
                     Some(reason) => {
-                        let mk = pending.m(ck, bc)
+                        let mk = vectors.buf_mark(ck, bc)
                         state.say(ck, "cannot reborrow `")?
                         paths.path_str(ck, v)?
                         state.say(ck, "` for this pipeline")?
-                        let msg = pending.end(ck, bc, mk)
-                        let d = pending.mk_deref(ck, bc, pointee, vsp, v)?
+                        let msg = vectors.buf_take_from(ck, bc, mk)
+                        let d = control.mk_deref(ck, bc, pointee, vsp, v)?
                         let help = methods.mutability_help(ck, bc, d)?
-                        pending.error(ck, bc, "T006", msg, vsp, reason, help)?
+                        control.error(ck, bc, "T006", msg, vsp, reason, help)?
                     },
                     None => {},
                 }
-                let d2 = pending.mk_deref(ck, bc, pointee, vsp, v)?
-                return pending.mk_addr_of(ck, bc, vt, vsp, d2, true)
+                let d2 = control.mk_deref(ck, bc, pointee, vsp, v)?
+                return control.mk_addr_of(ck, bc, vt, vsp, d2, true)
             }
         },
         None => {},
@@ -1083,9 +1093,9 @@ pub fn topic_of(ck: &mut Checker, bc: &mut BodyChecker, hyg: u32) ?u32 {
 
 // port-partial: sema.BodyChecker.topic_index (8l: against TEMP(8l) stubs)
 pub fn topic_index(ck: &mut Checker, bc: &mut BodyChecker, hyg: u32) i64 {
-    var k: i64 = (pending.get_topics_len(ck, bc) as i64) - 1
+    var k: i64 = (get_topics_len(ck, bc) as i64) - 1
     while k >= 0 {
-        if pending.topic_hygiene(ck, bc, k.truncate(u32)) == hyg { return k }
+        if topic_hygiene(ck, bc, k.truncate(u32)) == hyg { return k }
         k -= 1
     }
     -1
@@ -1097,15 +1107,15 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
     let k = topic_index(ck, bc, hyg)
     if k >= 0 {
         let ku = k.truncate(u32)
-        pending.topic_add_use(ck, bc, ku)
-        let t = pending.topic_at(ck, bc, ku) ?? return Err(Abort.Internal)
+        topic_add_use(ck, bc, ku)
+        let t = topic_at(ck, bc, ku) ?? return Err(Abort.Internal)
         match t.literal {
             Some(lit) => return helpers.copy_literal(ck.hir(), lit, span),  // also when a borrow made the local (D-134)
             None => {},
         }
         match t.local {
             Some(l) => {
-                if pending.get_ct_floor(ck, bc).is_some() and ku < bc.v.ct_topic_base {
+                if control.get_ct_floor(ck, bc).is_some() and ku < bc.v.ct_topic_base {
                     // The pipeline is outside the comptime region: `_` is
                     // known only when it runs (D-134, D-139).
                     let msg = txt(
@@ -1115,27 +1125,27 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
                     )?
                     let label = txt(ck, bc, "not known at compile time")?
                     let sec = txt(ck, bc, "the pipeline whose value `_` is")?
-                    let mk3 = pending.m(ck, bc)
+                    let mk3 = vectors.buf_mark(ck, bc)
                     state.say(
                         ck,
                         "a type or constant can use `_` only when the left operand is a literal ",
                     )?
                     state.say(ck, "or constant (decisions D-134, D-139)")?
-                    let help = pending.end(ck, bc, mk3)
-                    pending.error2(ck, bc, "C008", msg, span, label, t.op_span, sec, help)?
+                    let help = vectors.buf_take_from(ck, bc, mk3)
+                    error2(ck, bc, "C008", msg, span, label, t.op_span, sec, help)?
                     return expr.err_expr(ck, span)
                 }
                 let h8_73 = pat_support.local_ty(ck, l)
-                return pending.mk_local_ref(ck, bc, h8_73, span, l)
+                return mk_local_ref(ck, bc, h8_73, span, l)
             },
             None => {},
         }
         return expr.err_expr(ck, span)
     }
-    match pending.get_closure_topic(ck, bc) {
+    match get_closure_topic(ck, bc) {
         Some(ct) => {
             if ct.hygiene == hyg {
-                pending.closure_topic_add_use(ck, bc)
+                closure_topic_add_use(ck, bc)
                 let msg = txt(
                     ck,
                     bc,
@@ -1144,7 +1154,7 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
                 let label = txt(ck, bc, "the pipeline's value is not captured by this closure")?
                 let sec = txt(ck, bc, "the pipeline whose value `_` would be")?
                 let help = topic_capture_help(ck, bc, ct)?
-                pending.error2(ck, bc, "T035", msg, span, label, ct.op_span, sec, help)?
+                error2(ck, bc, "T035", msg, span, label, ct.op_span, sec, help)?
                 return expr.err_expr(ck, span)
             }
         },
@@ -1152,7 +1162,7 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
     }
     let msg = txt(ck, bc, "`_` is not a value outside the right-hand side of a pipeline")?
     let label = txt(ck, bc, "`_` is not a variable")?
-    let mk3 = pending.m(ck, bc)
+    let mk3 = vectors.buf_mark(ck, bc)
     state.say(
         ck,
         "`_` is the value of a pipeline in its right-hand side, as in `x |> f(_)` (spec 2 ",
@@ -1162,8 +1172,8 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
         "\"Pipelines\"); elsewhere it only discards a value (`_ = expr`) or matches anything ",
     )?
     state.say(ck, "in a pattern (decisions D-133)")?
-    let help = pending.end(ck, bc, mk3)
-    pending.error(ck, bc, "T034", msg, span, label, help)?
+    let help = vectors.buf_take_from(ck, bc, mk3)
+    control.error(ck, bc, "T034", msg, span, label, help)?
     expr.err_expr(ck, span)
 }
 
@@ -1177,54 +1187,54 @@ pub fn literal_topic_place(
     span: Span,
     hint: ?TypeId,
 ) Abort!HId {
-    pending.topic_add_use(ck, bc, k)
-    let t = pending.topic_at(ck, bc, k) ?? return Err(Abort.Internal)
+    topic_add_use(ck, bc, k)
+    let t = topic_at(ck, bc, k) ?? return Err(Abort.Internal)
     var local = t.local
     if local.is_none() {
         let lit = t.literal ?? return Err(Abort.Internal)
         let c = helpers.copy_literal(ck.hir(), lit, span)?
         var init = rc.materialize(ck, bc, c, hint)?
-        let h8_74 = pending.ty(ck, bc, init)
+        let h8_74 = hty_of(ck, bc, init)
         if core.is_err(h8_74) { return expr.err_expr(ck, span) }
         if helpers.is_literal_topic(&ck.hir, init) {
             init = helpers.copy_literal(ck.hir(), init, t.lhs_span)?
         }
-        let h8_75 = pending.ty(ck, bc, init)
-        let l = pending.new_local(ck, bc, "_", h8_75, false, t.lhs_span)?
-        pending.set_local_topic(ck, bc, l)
-        pending.set_topic_depth(ck, bc, l, t.defer_depth)?
-        pending.topic_set_local(ck, bc, k, l, init)
+        let h8_75 = hty_of(ck, bc, init)
+        let l = new_local(ck, bc, "_", h8_75, false, t.lhs_span)?
+        set_local_topic(ck, bc, l)
+        set_topic_depth(ck, bc, l, t.defer_depth)?
+        topic_set_local(ck, bc, k, l, init)
         local = Some(l)
     }
     let l = local ?? return Err(Abort.Internal)
     let h8_76 = pat_support.local_ty(ck, l)
-    pending.mk_local_ref(ck, bc, h8_76, span, l)
+    mk_local_ref(ck, bc, h8_76, span, l)
 }
 
 // port-partial: sema.BodyChecker.enclosing_topic (8l: against TEMP(8l) stubs)
 /// The topic a `_` here would refer to, seen from a closure written here:
 /// the innermost pipeline's, else the one around this closure.
 pub fn enclosing_topic(ck: &mut Checker, bc: &mut BodyChecker) ?Topic {
-    let h8_77 = pending.get_topics_len(ck, bc) -% 1
-    if pending.get_topics_len(ck, bc) > 0 { return pending.topic_at(ck, bc, h8_77) }
-    pending.get_closure_topic(ck, bc)
+    let h8_77 = get_topics_len(ck, bc) -% 1
+    if get_topics_len(ck, bc) > 0 { return topic_at(ck, bc, h8_77) }
+    get_closure_topic(ck, bc)
 }
 
 // port-partial: sema.BodyChecker.topic_capture_help (8l: against TEMP(8l) stubs)
 /// T035's help: bind the piped value with `let` and capture it.
 pub fn topic_capture_help(ck: &mut Checker, bc: &mut BodyChecker, t: Topic) Abort!Text {
-    let mk = pending.m(ck, bc)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(
         ck,
         "a closure sees only its explicit captures (spec 3.3): bind the value first, `let v = ",
     )?
-    if pending.text_has_newline(ck, bc, t.lhs_text) or pending.text_chars(ck, bc, t.lhs_text) > 40 {
+    if text_has_newline(ck, bc, t.lhs_text) or text_chars(ck, bc, t.lhs_text) > 40 {
         state.say(ck, "...")?
     } else {
-        pending.push_text(ck, bc, t.lhs_text)?
+        push_text(ck, bc, t.lhs_text)?
     }
     state.say(ck, "`, and capture it, `fn |v| ...` (decisions D-133)")?
-    Ok(pending.end(ck, bc, mk))
+    Ok(vectors.buf_take_from(ck, bc, mk))
 }
 
 // port-partial: sema.BodyChecker.report_topic_capture (8l: against TEMP(8l) stubs)
@@ -1236,22 +1246,22 @@ pub fn report_topic_capture(ck: &mut Checker, bc: &mut BodyChecker, span: Span) 
         None => {
             let msg = txt(ck, bc, "`_` is not a variable, so it cannot be captured")?
             let label = txt(ck, bc, "not a variable")?
-            let mk3 = pending.m(ck, bc)
+            let mk3 = vectors.buf_mark(ck, bc)
             state.say(
                 ck,
                 "`_` is the value of a pipeline in its right-hand side (spec 2 \"Pipelines\"); ",
             )?
             state.say(ck, "a closure captures local variables by name (decisions D-091, D-133)")?
-            let help = pending.end(ck, bc, mk3)
-            return pending.error(ck, bc, "T034", msg, span, label, help)
+            let help = vectors.buf_take_from(ck, bc, mk3)
+            return control.error(ck, bc, "T034", msg, span, label, help)
         },
     }
-    pending.enclosing_topic_add_use(ck, bc)
+    enclosing_topic_add_use(ck, bc)
     let msg = txt(ck, bc, "the value `_` of a pipeline cannot be captured by a closure")?
     let label = txt(ck, bc, "`_` is not a variable")?
     let sec = txt(ck, bc, "the pipeline whose value `_` is")?
     let help = topic_capture_help(ck, bc, t)?
-    pending.error2(ck, bc, "T035", msg, span, label, t.op_span, sec, help)
+    error2(ck, bc, "T035", msg, span, label, t.op_span, sec, help)
 }
 
 // port-partial: sema.BodyChecker.report_unused_topic (8l: against TEMP(8l) stubs)
@@ -1265,26 +1275,25 @@ pub fn report_unused_topic(
 ) Abort!void {
     let rhs = helpers.unparen(&ck.ast, b.rhs)
     let rsp = expr.node_span(ck, rhs)
-    let text = pending.source_text_of(ck, bc, rsp)?
-    let short = not pending.text_has_newline(ck, bc, text) and
-        pending.text_chars(ck, bc, text) <= 40
-    let mk3 = pending.m(ck, bc)
+    let text = source_text_of(ck, bc, rsp)?
+    let short = not text_has_newline(ck, bc, text) and text_chars(ck, bc, text) <= 40
+    let mk3 = vectors.buf_mark(ck, bc)
     var done = false
     if short {
-        match pending.node_kind(ck, bc, rhs) {
+        match untaken.node_kind(ck, bc, rhs) {
             Some(Kind.Name(_)) => { done = true },
             Some(Kind.Field(_)) => { done = true },
             _ => {},
         }
         if done {
             state.say(ck, "to call `")?
-            pending.push_text(ck, bc, text)?
+            push_text(ck, bc, text)?
             state.say(ck, "` with the value, write `|> ")?
-            pending.push_text(ck, bc, text)?
+            push_text(ck, bc, text)?
             state.say(ck, "(_)` (no currying, spec 1; ")?
             state.say(ck, "decisions D-133)")?
         } else {
-            match pending.node_kind(ck, bc, rhs) {
+            match untaken.node_kind(ck, bc, rhs) {
                 Some(Kind.Call(c)) => {
                     done = true
                     state.say(ck, "write `_` where the value goes, e.g. `|> ")?
@@ -1309,12 +1318,525 @@ pub fn report_unused_topic(
         )?
         state.say(ck, "value as an argument by itself (no currying, spec 1; decisions D-133)")?
     }
-    let help = pending.end(ck, bc, mk3)
+    let help = vectors.buf_take_from(ck, bc, mk3)
     let msg = txt(ck, bc, "the right-hand side of this `|>` does not use `_`")?
     let label = txt(ck, bc, "the piped value would be dropped")?
     let sec = txt(ck, bc, "no `_` in here")?
     let h8_79 = expr.node_span(ck, b.rhs)
-    pending.error2(ck, bc, "T033", msg, op_span, label, h8_79, sec, help)
+    error2(ck, bc, "T033", msg, op_span, label, h8_79, sec, help)
 }
 
 const DotSym = struct { ident: ast.Sym }
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8l): 8g's `HPattern` id.
+pub const HPatId = hir.PatId
+
+// TEMP(8l): charmi0's variant indices (types.OK_VARIANT, ...).
+pub const OK_VARIANT: u32 = 0
+
+pub const ERR_VARIANT: u32 = 1
+
+pub const SOME_VARIANT: u32 = 0
+
+pub const NONE_VARIANT: u32 = 1
+
+// TEMP(8l): 8g's `HMatchArm` (one pattern).
+pub const Arm = struct { pub pat: HPatId, pub body: HId, pub span: Span }
+
+// TEMP(8l): charmi0's `CMP_OPS`.
+pub fn is_cmp_op(op: ast.Op) bool {
+    match op {
+        ast.Op.Eq => true,
+        ast.Op.Ne => true,
+        ast.Op.Lt => true,
+        ast.Op.Le => true,
+        ast.Op.Gt => true,
+        ast.Op.Ge => true,
+        _ => false,
+    }
+}
+
+// TEMP(8l): 8h's `TopicCtx` plus the attributes charmi0 sets on it later
+// (`uses`, `lhs_span`, `defer_depth`, `init`); a copy, written back by the
+// `topic_*` accessors.
+pub const Topic = struct {
+    pub op_span: Span,
+    pub lhs_text: Text,
+    pub hygiene: u32,
+    pub local: ?LocalId,
+    pub literal: ?HId,
+    pub init: ?HId,
+    pub uses: u32,
+    pub lhs_span: Span,
+    pub defer_depth: u32,
+}
+
+pub fn topic(op_span: Span, lhs_text: Text, hygiene: u32) Topic {
+    Topic {
+        op_span: op_span,
+        lhs_text: lhs_text,
+        hygiene: hygiene,
+        local: None,
+        literal: None,
+        init: None,
+        uses: 0,
+        lhs_span: op_span,
+        defer_depth: 0,
+    }
+}
+
+// TEMP(8l): error2 (delegates to the real code)
+pub fn error2(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    sec: Span,
+    sec_msg: Text,
+    help: Text,
+) Abort!void {
+    let h: ?Text = if help.len == 0 { None } else { Some(help) }
+    let sec2 = [diagnostics.Label { span: sec, message: sec_msg }]
+    expr.error(ck, code, msg, Some(sp), label, &sec2, &expr.NO_NOTES, h)
+}
+
+// TEMP(8l): ty (delegates to the real code)
+pub fn hty_of(ck: &mut Checker, bc: &mut BodyChecker, h: HId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+// TEMP(8l): mk_let_bind (8l's stand-in; the owning slice replaces it)
+pub fn mk_let_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    ty: TypeId,
+    l: LocalId,
+    value: HId,
+) Abort!HStmtId {
+    let pat = ck.hir().add_pat(sp, ty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
+    ck.hir().add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: value }))
+}
+
+// TEMP(8l): mk_local_ref (8l's stand-in; the owning slice replaces it)
+pub fn mk_local_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    l: LocalId,
+) Abort!HId {
+    ck.hir().add_expr(ty, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: l }))
+}
+
+// option_payload (implemented: a type query)
+// `T.variant_payload(t, T.SOME_VARIANT)`: the non-null `*T` of `?*T` too.
+pub fn option_payload(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId {
+    if not types.is_option(&ck.ts, t) { return None }
+    match ck.ts.kind(t) {
+        Ty.RawPtr(_) => return match types.variant_payload_mk(ck.ts(), t, types.SOME_VARIANT) {
+            Ok(x) => x,
+            Err(_) => None,
+        },
+        _ => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(en) => if en.args.len > 0 { Some(ck.ts.elem(en.args, 0)) } else { None },
+        None => None,
+    }
+}
+
+// TEMP(8l): new_local (delegates to the real code)
+pub fn new_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    t: TypeId,
+    mut_: bool,
+    sp: Span,
+) Abort!LocalId {
+    let nm = state.txt(ck, name)?
+    expr.new_local(ck, bc, nm, t, mut_, sp)
+}
+
+// TEMP(8l): coerces_to (delegates to the real code)
+pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) bool {
+    match rc.coerces_to(ck, bc, h, t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): hfn_ret (8l's stand-in; the owning slice replaces it)
+pub fn hfn_ret(ck: &mut Checker, bc: &mut BodyChecker) TypeId {
+    match ck.hir.func(bc.v.hfn) {
+        Some(f) => f.ret,
+        None => types.VOID,
+    }
+}
+
+// hfn_name: says `self.hfn.name`.
+pub fn hfn_name(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
+    let name = (ck.hir.func(bc.v.hfn) ?? return Err(Abort.Internal)).name
+    state.say_text(ck, name)
+}
+
+// TEMP(8l): push_text (delegates to the real code)
+pub fn push_text(ck: &mut Checker, bc: &mut BodyChecker, t: Text) Abort!void {
+    let n = ck.ds.get_text(t).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ds.get_text(t).get(i) ?? &0)
+        state.oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// source_is: `source_text(sp) == x`.
+pub fn source_is(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, x: []u8) bool {
+    std.mem.eql(u8, pattern.source_text(&ck.ds, sp), x)
+}
+
+// source_text_of: `source_text(sp)` as a diagnostics text.
+pub fn source_text_of(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!Text {
+    var buf = List(u8).init(ck.alloc)
+    let r = match buf.extend_from_slice(pattern.source_text(&ck.ds, sp)) {
+        Ok(_) => ck.ds().text(buf.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    buf.deinit()
+    r
+}
+
+// text_has_newline: `"\n" in t`.
+pub fn text_has_newline(ck: &mut Checker, bc: &mut BodyChecker, t: Text) bool {
+    std.mem.index_of(u8, ck.ds.get_text(t), 10).is_some()
+}
+
+// text_chars: `len(t)` (code points: bytes that do not continue a UTF-8 sequence).
+pub fn text_chars(ck: &mut Checker, bc: &mut BodyChecker, t: Text) u32 {
+    var n: u32 = 0
+    for b in ck.ds.get_text(t) { if (b & 0xc0) != 0x80 { n = n +% 1 } }
+    n
+}
+
+// TEMP(8l): constrained_misuse (delegates to 8s's)
+pub fn constrained_misuse(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    what: []u8,
+    sp: Span,
+) Abort!bool { sema.constrained.constrained_misuse(ck, t, what, sp) }
+
+// TEMP(8l): type_arg (8l's stand-in; the owning slice replaces it)
+pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) TypeId {
+    let args = match ck.ts.enum_of(t) {
+        Some(e) => e.args,
+        None => return core.ERR,
+    }
+    if i >= args.len { return core.ERR }
+    ck.ts.elem(args, i)
+}
+
+// instance_error_set: 8i's sema.error_sets.
+pub fn instance_error_set(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    sema.error_sets.instance_error_set(ck, t)
+}
+
+// TEMP(8l): is_copyable (delegates to the real code)
+pub fn is_copyable(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    match types.is_copyable(ck.ts(), t) {
+        Ok(b) => b,
+        Err(_) => true,
+    }
+}
+
+// TEMP(8l): check_move_out (delegates to the real code)
+pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: HId, whole: bool) Abort!void {
+    let _ = rc.check_move_out(ck, bc, h, whole)?
+    Ok({})
+}
+
+// TEMP(8l): mk_pat_bind (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    t: TypeId,
+    l: LocalId,
+) Abort!HPatId {
+    ck.hir().add_pat(sp, t, hir.HPatKind.Bind(hir.HPatBind { local: l }))
+}
+
+// TEMP(8l): mk_pat_variant (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_variant(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    t: TypeId,
+    k: u32,
+    sub: ?HPatId,
+) Abort!HPatId {
+    ck.hir().add_pat(sp, t, hir.HPatKind.Variant(hir.HPatVariant { variant: k as i64, sub: sub }))
+}
+
+// TEMP(8l): mk_null_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_null_lit(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span) Abort!HId {
+    ck.hir().add_expr(t, sp, hir.HExprKind.NullLit)
+}
+
+// TEMP(8l): mk_match (8l's stand-in; the owning slice replaces it)
+pub fn mk_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    scrut: HId,
+    arms: []Arm,
+    match_span: Span,
+) Abort!HId {
+    mk_match_mode(ck, bc, t, sp, scrut, arms, match_span, "")
+}
+
+// TEMP(8l): any_free_t (delegates to the real code)
+pub fn any_free_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.ANY_FREE }
+
+// TEMP(8l): mk_opaque (8l's stand-in; the owning slice replaces it)
+pub fn mk_opaque(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span, arg: ?HId) Abort!HId {
+    var moves = List(u32).init(ck.alloc)
+    errdefer moves.deinit()
+    match arg {
+        Some(a) => { types.oom(moves.push(a))? },
+        None => {},
+    }
+    let r = mk_opaque_in(ck, t, sp, moves.as_slice())
+    moves.deinit()
+    r
+}
+
+// TEMP(8l): mk_block (8l's stand-in; the owning slice replaces it)
+pub fn mk_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    st: ?HStmtId,
+    tail: ?HId,
+    end: Span,
+) Abort!HId {
+    var one = List(u32).init(ck.alloc)
+    errdefer one.deinit()
+    match st {
+        Some(x) => { types.oom(one.push(x))? },
+        None => {},
+    }
+    let r = mk_block_run(ck, t, sp, one.as_slice(), tail, end)
+    one.deinit()
+    r
+}
+
+// TEMP(8l): check_alt (8l's stand-in; the owning slice replaces it)
+pub fn check_alt(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    payload: TypeId,
+    opt: TypeId,
+) Abort!HId { matching.check_alt(ck, bc, e, payload, opt) }
+
+// TEMP(8l): has_variant (8l's stand-in; the owning slice replaces it)
+pub fn has_variant(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, s: ast.Sym) bool {
+    ck.ts.variant_index(t, ck.ast.names.get(s)).is_some()
+}
+
+// TEMP(8l): is_builtin_variant (delegates to the real code)
+pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) bool {
+    var name = List(u8).init(ck.alloc)
+    let copied = name.extend_from_slice(ck.ast.names.get(s))
+    let r = match copied {
+        Ok(_) => variants.is_builtin_variant(ck, bc, name.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    name.deinit()
+    match r {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): set_block_tail (8l's stand-in; the owning slice replaces it)
+pub fn set_block_tail(ck: &mut Checker, bc: &mut BodyChecker, b: HId, t: HId) void {
+    match ck.hir().expr_mut(b) {
+        Some(x) => match &mut x.kind {
+            hir.HExprKind.Block(blk) => { blk.tail = Some(t) },
+            _ => {},
+        },
+        None => {},
+    }
+}
+
+// `b.end_span` of an HIR block (its span for any other expression).
+pub fn block_end(ck: &mut Checker, bc: &mut BodyChecker, b: HId) Span {
+    match ck.hir.expr(b) {
+        Some(x) => match x.kind {
+            hir.HExprKind.Block(blk) => blk.end_span,
+            _ => x.span,
+        },
+        None => diagnostics_span(),
+    }
+}
+
+// TEMP(8l): infer_args (delegates to the real code)
+pub fn infer_args(ck: &mut Checker, bc: &mut BodyChecker, args: ?ast.Range) Abort!void {
+    match args {
+        Some(a) => variants.infer_args(ck, bc, Some(variants.Args { start: a.start, len: a.len })),
+        None => Ok({}),
+    }
+}
+
+// TEMP(8l): push_literal_topic (8l's stand-in; the owning slice replaces it)
+pub fn push_literal_topic(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, h: HId) Abort!void {
+    match ck.literal_topics().push(state.SpanNode { span: sp, node: h }) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// TEMP(8l): set_local_topic (8l's stand-in; the owning slice replaces it)
+pub fn set_local_topic(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) void {
+    match ck.hir().local_mut(l) {
+        Some(x) => { x.topic = true },
+        None => {},
+    }
+}
+
+// TEMP(8l): set_topic_depth (8l's stand-in; the owning slice replaces it)
+pub fn set_topic_depth(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId, d: u32) Abort!void {
+    match bc.topic_depth().insert(l, d) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// push_topic: `self.topics.append(t)` (bc.topics, a TopicCtx stack).
+pub fn push_topic(ck: &mut Checker, bc: &mut BodyChecker, t: Topic) Abort!void {
+    let x = body.TopicCtx {
+        op_span: t.op_span,
+        lhs_text: t.lhs_text,
+        hygiene: t.hygiene,
+        local: t.local ?? ids.NONE,
+        literal: t.literal ?? ids.NONE,
+        used: t.uses > 0,
+        init: t.init ?? ids.NONE,
+        uses: t.uses,
+        lhs_span: t.lhs_span,
+        defer_depth: t.defer_depth
+    }
+    match bc.topics().push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// pop_topic: `self.topics.pop()`.
+pub fn pop_topic(ck: &mut Checker, bc: &mut BodyChecker) ?Topic {
+    match bc.topics().pop() {
+        Some(x) => Some(topic_from_ctx(x)),
+        None => None,
+    }
+}
+
+// topic_at: `self.topics[k]`.
+pub fn topic_at(ck: &mut Checker, bc: &mut BodyChecker, k: u32) ?Topic {
+    match bc.topics.get(k as usize) {
+        Some(x) => Some(topic_from_ctx(*x)),
+        None => None,
+    }
+}
+
+// topic_hygiene: `self.topics[k].hygiene`.
+pub fn topic_hygiene(ck: &mut Checker, bc: &mut BodyChecker, k: u32) u32 {
+    match bc.topics.get(k as usize) {
+        Some(x) => x.hygiene,
+        None => 0,
+    }
+}
+
+// topic_add_use: `self.topics[k].uses += 1`.
+pub fn topic_add_use(ck: &mut Checker, bc: &mut BodyChecker, k: u32) void {
+    match bc.topics().get_mut(k as usize) {
+        Some(x) => {
+            x.uses = x.uses +% 1
+            x.used = true
+        },
+        None => {},
+    }
+}
+
+// TEMP(8l): topic_set_local (8l's stand-in; the owning slice replaces it)
+pub fn topic_set_local(ck: &mut Checker, bc: &mut BodyChecker, k: u32, l: LocalId, init: HId) void {
+    match bc.topics().get_mut(k as usize) {
+        Some(x) => {
+            x.local = l
+            x.init = init
+        },
+        None => {},
+    }
+}
+
+// closure_topic_add_use: `self.closure_topic.uses += 1`.
+pub fn closure_topic_add_use(ck: &mut Checker, bc: &mut BodyChecker) void {
+    if bc.v.closure_topic_on {
+        let ct = &mut bc.v().closure_topic
+        ct.uses = ct.uses +% 1
+        ct.used = true
+    }
+}
+
+// enclosing_topic_add_use: `self.enclosing_topic().uses += 1` (the
+// innermost pipeline's topic, else the closure's).
+pub fn enclosing_topic_add_use(ck: &mut Checker, bc: &mut BodyChecker) void {
+    let n = bc.topics.len()
+    if n > 0 {
+        topic_add_use(ck, bc, (n -% 1).truncate(u32))
+    } else {
+        closure_topic_add_use(ck, bc)
+    }
+}
+
+pub fn set_pending_call(ck: &mut Checker, bc: &mut BodyChecker, n: ?ast.NodeId) void {
+    bc.v().pending_call = match n {
+        Some(x) => x.i,
+        None => ids.NONE,
+    }
+}
+
+pub fn get_coalesce_rhs(ck: &mut Checker, bc: &mut BodyChecker) ?ast.NodeId {
+    if bc.v.coalesce_rhs == ids.NONE { None } else { Some(ast.NodeId { i: bc.v.coalesce_rhs }) }
+}
+
+pub fn set_coalesce_rhs(ck: &mut Checker, bc: &mut BodyChecker, n: ?ast.NodeId) void {
+    bc.v().coalesce_rhs = match n {
+        Some(x) => x.i,
+        None => ids.NONE,
+    }
+}
+
+// The closure topic as 8l's `Topic` copy.
+pub fn get_closure_topic(ck: &mut Checker, bc: &mut BodyChecker) ?Topic {
+    if not bc.v.closure_topic_on { return None }
+    Some(topic_from_ctx(bc.v.closure_topic))
+}
+
+pub fn get_topics_len(ck: &mut Checker, bc: &mut BodyChecker) u32 {
+    u32.try_from(bc.topics.len()) ?? 0
+}

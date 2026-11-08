@@ -13,6 +13,7 @@
 
 import ast
 import ast.Kind
+import ct.value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
@@ -21,6 +22,7 @@ import diagnostics.Span
 import diagnostics.Text
 import hir
 import hir.ExprId
+import hir.ExprId as HId
 import hir.HExprKind
 import hir.HPatKind
 import ids
@@ -35,6 +37,8 @@ import sema.builtins
 import sema.calls
 import sema.coerce
 import sema.core
+import sema.ct_for
+import sema.declare_fns
 import sema.expr
 import sema.fnbody
 import sema.iface_build
@@ -43,7 +47,6 @@ import sema.intrinsics
 import sema.linear_dyn
 import sema.macro_util.ReflectStatus
 import sema.paths
-import sema.pending
 import sema.reflect_check
 import sema.state
 import sema.state.Checker
@@ -55,6 +58,7 @@ import std.collections.List
 import std.heap
 import std.mem
 import targets as tg
+import targets
 import types
 import types.Ty
 
@@ -753,7 +757,7 @@ pub fn reflect_hir(
     }
     if out.ty == ids.NONE { return err_expr(ck, span) }
     let what = quoted_source(ck, span)?
-    pending.static_hir(ck, bc, out.value, out.ty, span, what)
+    static_hir(ck, bc, out.value, out.ty, span, what)
 }
 
 // port-partial: sema.BodyChecker.reflect_member (8r in progress)
@@ -925,7 +929,7 @@ fn reflect_has_in(
         Some(x) => x,
         None => return err_expr(ck, sp),
     }
-    if not pending.comptime_bytes(ck, bc, a0, "evaluating this name", nb)? {
+    if not builtins.comptime_bytes(ck, bc, a0, "evaluating this name", nb)? {
         return err_expr(ck, sp)
     }
     reflect_hir(ck, bc, "has", tt, Some(nb.as_slice()), sp, cf.name_span)
@@ -1384,7 +1388,7 @@ fn runtime_in(
                 say_text(ck, q)?
                 say(ck, "`")?
                 let what = take(ck)?
-                h = pending.comptime_u8(ck, bc, a, what)?
+                h = comptime_u8(ck, bc, a, what)?
                 if not core.is_err(hty(ck, h)) and
                     int_lit_at_least(ck, h, intrinsics.ATOMIC_ORDERS.len as u128) {
                     say(ck, "`")?
@@ -1498,7 +1502,7 @@ fn typed_in(
     // `tgt = self.c.target` is read where a branch needs it (TEMP(8r)).
     reflect_check.builtins(ck)?
     if eq(name, "target.arch") {
-        let tgt = pending.target_info(ck, bc)?
+        let tgt = target_info(ck, bc)?
         let k = tg.arch_variant(tgt.arch)
         if k < 0 {
             say(ck, "std.target does not support the target `")?
@@ -1517,7 +1521,7 @@ fn typed_in(
             }))
     }
     if eq(name, "target.os") {
-        let tgt = pending.target_info(ck, bc)?
+        let tgt = target_info(ck, bc)?
         if (tgt.os as usize) >= tg.OSES.len {
             say(ck, "std.target does not support the target `")?
             say_text(ck, tgt.triple)?
@@ -1538,7 +1542,7 @@ fn typed_in(
             }))
     }
     if eq(name, "target.is_static") {
-        let tgt = pending.target_info(ck, bc)?
+        let tgt = target_info(ck, bc)?
         return bool_lit(ck, sp, tgt.static)  // phase 7d, D-447
     }
     if eq(name, "heap.leak_checked") {
@@ -1546,7 +1550,7 @@ fn typed_in(
         return bool_lit(ck, sp, lc)  // phase 7h, D-519
     }
     if eq(name, "target.cpu") {
-        let tgt = pending.target_info(ck, bc)?
+        let tgt = target_info(ck, bc)?
         let n = u64.try_from(ck.ds.get_text(tgt.cpu).len) ?? 0
         let lt = core.str_lit_type(ck.ts(), n)?
         let lit = ck.hir().add_expr(lt, sp, HExprKind.StrLit(hir.HStrLit {
@@ -1561,18 +1565,18 @@ fn typed_in(
         let a0 = arg_at(ck, c, 0)?
         let st = ck.ts().slice(types.U8, false)?
         let what = txt(ck, "feature name")?
-        let h = pending.comptime_arg_value(ck, bc, a0, st, what)?
+        let h = comptime_arg_value(ck, bc, a0, st, what)?
         if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
         if not lit_bytes(ck, h, fb)? { return Err(Abort.Internal) }
         let fname = fb.as_slice()
         if not tg.known_anywhere(fname) {
-            let tgt = pending.target_info(ck, bc)?
+            let tgt = target_info(ck, bc)?
             let argsp = hspan(ck, h)
-            pending.unknown_feature(ck, bc, tgt.arch, fname, argsp)?
+            unknown_feature(ck, bc, tgt.arch, fname, argsp)?
             return err_expr(ck, sp)
         }
         if eq(name, "target.has_feature") {
-            let tgt = pending.target_info(ck, bc)?
+            let tgt = target_info(ck, bc)?
             return bool_lit(ck, sp, tg.has(tgt, fname))
         }
         if expr.in_comptime(bc) {
@@ -1580,13 +1584,13 @@ fn typed_in(
             let z = int_lit(ck, types.U32, sp, 0)?
             return mk_intrinsic(ck, types.BOOL, sp, f.intrinsic, &[z], None)
         }
-        let tgt = pending.target_info(ck, bc)?
+        let tgt = target_info(ck, bc)?
         if not tg.arch_knows(tgt.arch, fname) {
             let out = bool_lit(ck, sp, false)?
             oom(bc.foreign_false().push(out))?  // `if` emits only its `else` (D-325)
             return Ok(out)
         }
-        if pending.has_feature(ck, bc, fname)? {
+        if has_feature(ck, bc, fname)? {
             return bool_lit(ck, sp, true)  // the whole build (or function) assumes it
         }
         let idx = tg.feature_index(tgt.arch, fname) ?? return Err(Abort.Internal)
@@ -1612,7 +1616,7 @@ fn typed_in(
             say_text(ck, q)?
             say(ck, "`")?
             let what = take(ck)?
-            h2 = pending.comptime_arg_value(ck, bc, a, pt, what)?
+            h2 = comptime_arg_value(ck, bc, a, pt, what)?
         } else {
             h2 = coerce.arg_to(ck, bc, a, pt)?
         }
@@ -1622,4 +1626,98 @@ fn typed_in(
     }
     if not ok { return err_expr(ck, sp) }
     mk_intrinsic(ck, hret, sp, f.intrinsic, args.as_slice(), None)
+}
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8r): static_hir (delegates to the real code)
+// 8q's `BodyChecker.static_hir(v, ty, span, what)`.
+pub fn static_hir(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    v: ct.value.Value,
+    ty: TypeId,
+    sp: Span,
+    what: Text,
+) Abort!HId {
+    var w = List(u8).init(ck.alloc)
+    let r = match w.extend_from_slice(ck.ds.get_text(what)) {
+        Ok(_) => ct_for.static_hir(ck, bc, v, ty, sp, w.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    w.deinit()
+    r
+}
+
+// TEMP(8r): comptime_u8 (delegates to the real code)
+// `BodyChecker.comptime_u8(a, label)`.
+pub fn comptime_u8(ck: &mut Checker, bc: &mut BodyChecker, a: ids.NodeId, label: Text) Abort!HId {
+    ct_for.comptime_u8(ck, bc, ast.NodeId { i: a }, label)
+}
+
+// TEMP(8r): comptime_arg_value (delegates to the real code)
+// it): 8q's `BodyChecker.comptime_arg_value(e, ty, what)`.
+pub fn comptime_arg_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    a: ids.NodeId,
+    ty: TypeId,
+    what: Text,
+) Abort!HId {
+    var w = List(u8).init(ck.alloc)
+    let r = match w.extend_from_slice(ck.ds.get_text(what)) {
+        Ok(_) => ct_for.comptime_arg_value(ck, bc, ast.NodeId { i: a }, ty, w.as_slice()),
+        Err(_) => Err(Abort.Internal),
+    }
+    w.deinit()
+    r
+}
+
+// `Checker.target`.
+pub fn target_info(ck: &mut Checker, bc: &mut BodyChecker) Abort!targets.TargetInfo {
+    Ok(ck.v.target)
+}
+
+// `name in self.features`: the build's features and the extra ones of the
+// function being checked (`target.features` plus `fn_extra_features(sym)`).
+pub fn has_feature(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
+    let k = match targets.feature_index(ck.v.target.arch, name) {
+        Some(k) => k,
+        None => return Ok(false),
+    }
+    let bit = (1 as u64).shl_wrapping(k)
+    if (ck.v.target.features & bit) != 0 { return Ok(true) }
+    if bc.v.sym == ids.NONE { return Ok(false) }
+    let extra = declare_fns.fn_extra_mask(ck, bc.v.sym)?
+    Ok((extra & bit) != 0)
+}
+
+// TEMP(8r): unknown_feature (8r's stand-in; the owning slice replaces it):
+// 8i's `Checker.unknown_feature(name, span)`, with the target's `arch`.
+pub fn unknown_feature(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    arch: u8,
+    name: []u8,
+    sp: Span,
+) Abort!void {
+    state.say(ck, "unknown target feature `")?
+    state.say(ck, name)?
+    state.say(ck, "`")?
+    let m = state.take(ck)?
+    let l = state.txt(ck, "no supported architecture has it")?
+    state.say(ck, "the ")?
+    state.say(ck, targets.arch_text(arch))?
+    state.say(ck, " features are ")?
+    var first = true
+    for f in targets.features_of(arch) {
+        if not first { state.say(ck, ", ")? }
+        first = false
+        state.say(ck, "`")?
+        state.say(ck, f)?
+        state.say(ck, "`")?
+    }
+    state.say(ck, " (LLVM's names; spec 3.6)")?
+    let hp = state.take(ck)?
+    expr.error(ck, "T046", m, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))
 }

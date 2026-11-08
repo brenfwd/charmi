@@ -7,6 +7,9 @@
 import ast
 import ast.Kind
 import ast.Op
+import ct.keys
+import ct.value
+import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
@@ -15,10 +18,18 @@ import hir
 import hir.ExprId as HId
 import ids
 import ids.TypeId
+import resolve
+import sema.body
 import sema.body.BodyChecker
+import sema.calls
 import sema.closures
 import sema.coerce as rc
+import sema.consts
+import sema.control
+import sema.control.HKind
+import sema.control.LocalId
 import sema.core
+import sema.ct_for
 import sema.error_sets
 import sema.expr
 import sema.fnbody
@@ -26,18 +37,32 @@ import sema.helpers
 import sema.hirq
 import sema.layout_checks
 import sema.macro_body
+import sema.matching
+import sema.pat_support
 import sema.paths
 import sema.pattern
-import sema.pending
-import sema.pending.HKind
-import sema.pending.HStmtId
-import sema.pending.TypeRef
 import sema.state
 import sema.state.Checker
 import sema.stmts
+import sema.stub
+import sema.trycoalesce
+import sema.trycoalesce.HPatId
+import sema.type_eval
+import sema.untaken
+import sema.untaken.define_scope_const
+import sema.untaken.diagnostics_span
+import sema.untaken.is_result
+import sema.untaken.mk_block_run
+import sema.untaken.mk_errdefer_in
+import sema.untaken.sym_text
+import sema.variants
 import sema.vectors
 import std.collections.List
+import std.collections.Set
+import std.mem
+import std.mem.Allocator
 import types
+import types.Ty
 
 const MAX_DEPTH: u32 = 512
 
@@ -78,18 +103,18 @@ fn diverges_walk(ck: &mut Checker, bc: &mut BodyChecker, h: HId, work: &mut List
         // `subs` in hir.py's order; pushed reversed so they pop in order.
         // Only membership matters for the answer.
         if hk(ck, bc, cur, HKind.Block) {
-            let n = pending.block_stmt_count(ck, bc, cur)
+            let n = block_stmt_count(ck, bc, cur)
             var i: u32 = 0
             while i < n {
-                let st = pending.block_stmt_at(ck, bc, cur, i)
+                let st = block_stmt_at(ck, bc, cur, i)
                 if stmt_always_diverges(ck, bc, st)? { return Ok(true) }
                 i += 1
             }
         }
-        let k = pending.diverge_sub_count(ck, bc, cur)
+        let k = diverge_sub_count(ck, bc, cur)
         var j: u32 = 0
         while j < k {
-            push_h(work, pending.diverge_sub(ck, bc, cur, j))?
+            push_h(work, diverge_sub(ck, bc, cur, j))?
             j += 1
         }
     }
@@ -123,7 +148,7 @@ pub fn by_value_structs(
     ty: TypeId,
     out: &mut List(TypeId),
 ) Abort!void {
-    match pending.type_ref(ck, bc, ty) {
+    match type_ref(ck, bc, ty) {
         TypeRef.Nominal => {
             match out.push(ty) {
                 Ok(_) => {},
@@ -133,7 +158,7 @@ pub fn by_value_structs(
         TypeRef.Tuple(n) => {
             var i: u32 = 0
             while i < n {
-                let h8_17 = pending.tuple_elem(ck, bc, ty, i)
+                let h8_17 = control.tuple_elem(ck, bc, ty, i)
                 by_value_structs(ck, bc, h8_17, out)?
                 i += 1
             }
@@ -165,10 +190,10 @@ pub fn nominal_members(
     t: TypeId,
     out: &mut List(Member),
 ) Abort!void {
-    let n = pending.member_count(ck, bc, t)
+    let n = member_count(ck, bc, t)
     var i: u32 = 0
     while i < n {
-        match pending.member_at(ck, bc, t, i) {
+        match member_at(ck, bc, t, i) {
             Some((name, ty, sp)) => {
                 match out.push(member(name, ty, sp)) {
                     Ok(_) => {},
@@ -185,7 +210,7 @@ pub fn nominal_members(
 // port-partial: sema.is_nominal (8l: against TEMP(8l) stubs)
 pub fn is_nominal(ck: &mut Checker, bc: &mut BodyChecker, t: ?TypeId) bool {
     match t {
-        Some(x) => match pending.type_ref(ck, bc, x) {
+        Some(x) => match type_ref(ck, bc, x) {
             TypeRef.Nominal => true,
             _ => false,
         },
@@ -197,8 +222,8 @@ pub fn is_nominal(ck: &mut Checker, bc: &mut BodyChecker, t: ?TypeId) bool {
 /// A struct (not a closure's type) or an enum (not the built-in `?T` /
 /// `E!T`): the only types that can be view types (`types.is_view`).
 pub fn is_user_nominal(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
-    if pending.is_struct(ck, bc, t) { return not pending.is_closure(ck, bc, t) }
-    pending.is_enum(ck, bc, t) and not pending.is_builtin_enum(ck, bc, t)
+    if is_struct(ck, bc, t) { return not is_closure(ck, bc, t) }
+    control.is_enum(ck, bc, t) and not control.is_builtin_enum(ck, bc, t)
 }
 
 // port-partial: sema.BodyChecker.block_stmt (8l: against TEMP(8l) stubs)
@@ -212,15 +237,15 @@ pub fn block_stmt(
     s: ast.NodeId,
     stmts: &mut List(HStmtId),
 ) Abort!bool {
-    match pending.node_kind(ck, bc, s) {
+    match untaken.node_kind(ck, bc, s) {
         Some(Kind.ExprStmt(es)) => {
             match macro_body.macro_call(ck, bc, es.expr)? {
                 Some(call) => {
-                    let node = pending.expand_here(ck, bc, call, "Stmts")?
-                    let blk = match pending.node_kind(ck, bc, node) {
+                    let node = expand_here(ck, bc, call, "Stmts")?
+                    let blk = match untaken.node_kind(ck, bc, node) {
                         Some(Kind.Block(b)) => b,
                         _ => {
-                            pending.scope_macro_failed(ck, bc)  // what it would declare is missing (D-208)
+                            scope_macro_failed(ck, bc)  // what it would declare is missing (D-208)
                             return Ok(false)
                         },
                     }
@@ -228,14 +253,14 @@ pub fn block_stmt(
                     var i: u32 = 0
                     while i < blk.stmts.len {
                         if bc.v.ct_stopped { break }
-                        let sn = pending.range_at(ck, bc, blk.stmts, i)
+                        let sn = untaken.range_at(ck, bc, blk.stmts, i)
                         if block_stmt(ck, bc, sn, stmts)? { div = true }
                         i += 1
                     }
                     match blk.tail {
                         Some(t) => {
                             if not bc.v.ct_stopped {
-                                let es2 = pending.mk_ast_expr_stmt(ck, bc, t)?
+                                let es2 = mk_ast_expr_stmt(ck, bc, t)?
                                 if block_stmt(ck, bc, es2, stmts)? { div = true }
                             }
                         },
@@ -276,7 +301,7 @@ fn block_stmt_rest(
 // port-partial: sema.BodyChecker.is_blocklike (8l: against TEMP(8l) stubs)
 pub fn is_blocklike(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) bool {
     let h8_18 = helpers.unparen(&ck.ast, e)
-    match pending.node_kind(ck, bc, h8_18) {
+    match untaken.node_kind(ck, bc, h8_18) {
         Some(Kind.Block(_)) => true,
         Some(Kind.If(_)) => true,
         Some(Kind.Loop(_)) => true,
@@ -302,16 +327,16 @@ pub fn test_tail(
     match tail_node {
         Some(t) => {
             let h = test_value(ck, bc, t, result)?
-            let h8_19 = pending.ty(ck, bc, h)
-            if core.is_never(h8_19) { return Ok((Some(h), pending.never_t(ck, bc))) }
+            let h8_19 = trycoalesce.hty_of(ck, bc, h)
+            if core.is_never(h8_19) { return Ok((Some(h), control.never_t(ck, bc))) }
             return Ok((Some(h), result))
         },
         None => {},
     }
-    if div { return Ok((None, pending.never_t(ck, bc))) }
-    let end = pending.block_end_span(ck, bc, b)
-    let v = pending.mk_void_lit(ck, bc, end)?
-    let ok = pending.mk_ok(ck, bc, result, end, v)?
+    if div { return Ok((None, control.never_t(ck, bc))) }
+    let end = untaken.block_end_span(ck, bc, b)
+    let v = mk_void_lit(ck, bc, end)?
+    let ok = mk_ok(ck, bc, result, end, v)?
     Ok((Some(ok), result))
 }
 
@@ -325,57 +350,56 @@ pub fn test_value(
     result: TypeId,
 ) Abort!HId {
     let inner = helpers.unparen(&ck.ast, node)
-    match pending.node_kind(ck, bc, inner) {
+    match untaken.node_kind(ck, bc, inner) {
         Some(Kind.Block(b)) => {
             if not (b.is_comptime and not expr.in_comptime(bc)) {
                 return closures.check_block(ck, bc, inner.i, None, None, Some(result))
             }
         },
         Some(Kind.If(i)) => {
-            if i.else_.is_some() and
-                not (i.is_comptime and not pending.plain_select(ck, bc, i.cond)) {
-                return pending.check_if(ck, bc, inner, None, None, Some(result))
+            if i.else_.is_some() and not (i.is_comptime and not plain_select(ck, bc, i.cond)) {
+                return check_if(ck, bc, inner, None, None, Some(result))
             }
         },
-        Some(Kind.Match(_)) => return pending.check_match(ck, bc, inner, None, None, Some(result)),
+        Some(Kind.Match(_)) => return check_match(ck, bc, inner, None, None, Some(result)),
         _ => {},
     }
     var hint: ?TypeId = Some(result)
     if is_blocklike(ck, bc, node) {
         hint = None  // a loop, an `if` without `else`: a statement
     }
-    var h = pending.check_expr(ck, bc, node, hint)?
+    var h = matching.check_expr(ck, bc, node, hint)?
     h = rc.use_value_as(ck, bc, h, hint)?
-    let hty = pending.ty(ck, bc, h)
+    let hty = trycoalesce.hty_of(ck, bc, h)
     if core.is_never(hty) or core.is_err(hty) { return Ok(h) }
-    let sp = pending.hspan(ck, bc, h)
+    let sp = hspan(ck, bc, h)
     if not core.is_void(hty) {
-        if pending.coerces_to(ck, bc, h, result) { return rc.coerce(ck, bc, h, Some(result)) }
-        let mk = pending.m(ck, bc)
+        if trycoalesce.coerces_to(ck, bc, h, result) { return rc.coerce(ck, bc, h, Some(result)) }
+        let mk = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "mismatched types: a test ends with `Ok({})`, an `E!void` value or nothing, found `",
         )?
         state.say_ty(ck, hty)?
         state.say(ck, "`")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "not the test's result")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "add `?` to propagate an error (`testing.expect_eq(u32, 1, x)?`), end the test with ",
         )?
         state.say(ck, "`Ok({})`, or make this value a statement (decisions D-211)")?
-        let help = pending.end(ck, bc, mk3)
-        pending.error(ck, bc, "T001", msg, sp, label, help)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        control.error(ck, bc, "T001", msg, sp, label, help)?
         return Ok(h)
     }
-    let v = pending.mk_void_lit(ck, bc, sp)?
-    let ok = pending.mk_ok(ck, bc, result, sp, v)?
-    let st = pending.mk_expr_stmt(ck, bc, sp, h)?
-    pending.mk_block1(ck, bc, result, sp, st, ok)
+    let v = mk_void_lit(ck, bc, sp)?
+    let ok = mk_ok(ck, bc, result, sp, v)?
+    let st = mk_expr_stmt(ck, bc, sp, h)?
+    mk_block1(ck, bc, result, sp, st, ok)
 }
 
 // port-partial: sema.BodyChecker.stmt_diverges (8l: against TEMP(8l) stubs)
@@ -396,14 +420,14 @@ pub fn check_defer(
     let saved_base = bc.v.defer_loop_base
     let kw = core.kw_span(s_span, 5)
     bc.v().defer_depth = bc.v.defer_depth +% 1
-    bc.v().defer_loop_base = pending.loops_len(ck, bc)
-    pending.push_defer_kw(ck, bc, kw)?
-    let h8_20 = Some(pending.void_t(ck, bc))
+    bc.v().defer_loop_base = control.loops_len(ck, bc)
+    push_defer_kw(ck, bc, kw)?
+    let h8_20 = Some(control.void_t(ck, bc))
     let body = closures.check_block(ck, bc, d.body.i, h8_20, None, None)?
-    pending.pop_defer_kw(ck, bc)
+    pop_defer_kw(ck, bc)
     bc.v().defer_depth = bc.v.defer_depth -% 1
     bc.v().defer_loop_base = saved_base
-    var seen = pending.SpanSet.init(ck.ds.alloc())
+    var seen = SpanSet.init(ck.ds.alloc())
     let dd = bc.v.defer_depth +% 1
     let r = report_linear_mentions(ck, bc, body, kw, &mut seen, dd)
     seen.deinit()
@@ -413,8 +437,8 @@ pub fn check_defer(
     }
     // The enclosing block now has a pending defer: a jump out of it inside
     // a `defer` body is T025 (decisions D-082).
-    pending.set_last_block_defer(ck, bc, kw)
-    pending.mk_defer(ck, bc, s_span, body)
+    set_last_block_defer(ck, bc, kw)
+    mk_defer(ck, bc, s_span, body)
 }
 
 // port-partial: sema.BodyChecker.check_errdefer (8l: against TEMP(8l) stubs)
@@ -433,8 +457,8 @@ pub fn check_errdefer(
     let s_span = expr.node_span(ck, s)
     let kw = core.kw_span(s_span, 8)
     let inner = helpers.unparen(&ck.ast, d.call)
-    if bc.v.defer_depth > 0 or pending.get_errdefer_kw(ck, bc).is_some() {
-        let mk = pending.m(ck, bc)
+    if bc.v.defer_depth > 0 or control.get_errdefer_kw(ck, bc).is_some() {
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`errdefer` inside ")?
         let h8_21: []u8 = if bc.v.defer_depth == 0 {
             "another `errdefer`"
@@ -442,72 +466,72 @@ pub fn check_errdefer(
             "a `defer` block"
         }
         state.say(ck, h8_21)?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "not allowed here")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "a deferred block or call runs while its scope is being left and has no error exit ",
         )?
         state.say(ck, "of its own; write the cleanup call directly (decisions D-290)")?
-        let help = pending.end(ck, bc, mk3)
-        pending.error(ck, bc, "T038", msg, kw, label, help)?
-        pending.expr_infer(ck, bc, d.call)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        control.error(ck, bc, "T038", msg, kw, label, help)?
+        vectors.expr_infer(ck, bc, d.call)?
         return Ok({})
     }
-    if pending.get_ct_floor(ck, bc).is_some() or not pending.has_hfn(ck, bc) {
-        let mk = pending.m(ck, bc)
+    if control.get_ct_floor(ck, bc).is_some() or not control.has_hfn(ck, bc) {
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`errdefer` in a `comptime` block")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "no error exit here")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "a `comptime` block cannot return an error (decisions D-137), so an `errdefer` ",
         )?
         state.say(ck, "in it would never run (decisions D-290)")?
-        let help = pending.end(ck, bc, mk3)
-        pending.error(ck, bc, "T038", msg, kw, label, help)?
-        pending.expr_infer(ck, bc, d.call)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        control.error(ck, bc, "T038", msg, kw, label, help)?
+        vectors.expr_infer(ck, bc, d.call)?
         return Ok({})
     }
-    let ret = pending.hfn_ret(ck, bc)
+    let ret = trycoalesce.hfn_ret(ck, bc)
     if not core.is_err(ret) and
         not types.is_result(&ck.ts, ret) and
         not types.is_option(&ck.ts, ret) {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`errdefer` in a function that returns `")?
         state.say_ty(ck, ret)?
         state.say(ck, "`")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "no error exit here")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(ck, "an `errdefer` runs only when ")?
-        if pending.hfn_is_closure(ck, bc) {
+        if hfn_is_closure(ck, bc) {
             state.say(ck, "this closure")?
         } else {
             state.say(ck, "`")?
-            pending.hfn_name(ck, bc)?
+            trycoalesce.hfn_name(ck, bc)?
             state.say(ck, "`")?
         }
         state.say(ck, " returns an error (`E!T`) or `None` (`?T`); ")?
         state.say(ck, "use `defer` for cleanup on every path, or consume the value explicitly ")?
         state.say(ck, "(decisions D-290)")?
-        let help = pending.end(ck, bc, mk3)
-        pending.error(ck, bc, "T038", msg, kw, label, help)?
-        pending.expr_infer(ck, bc, d.call)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        control.error(ck, bc, "T038", msg, kw, label, help)?
+        vectors.expr_infer(ck, bc, d.call)?
         return Ok({})
     }
     var is_try = false
     var is_call = false
     var is_block = false
-    match pending.node_kind(ck, bc, inner) {
+    match untaken.node_kind(ck, bc, inner) {
         Some(Kind.Try(_)) => { is_try = true },
         Some(Kind.Unary(u)) => {
             match u.op {
@@ -520,60 +544,60 @@ pub fn check_errdefer(
         _ => {},
     }
     if not is_call and not is_try {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`errdefer` takes one call, not ")?
         state.say(ck, (if is_block { "a block" } else { "an expression" }))?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "not a call")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "write `errdefer f(x)` or `errdefer x.close()`; unlike `defer`, an `errdefer` ",
         )?
         state.say(ck, "takes no block (decisions D-290)")?
-        let help = pending.end(ck, bc, mk3)
+        let help = vectors.buf_take_from(ck, bc, mk3)
         let h8_22 = expr.node_span(ck, d.call)
-        pending.error(ck, bc, "T038", msg, h8_22, label, help)?
-        pending.expr_infer(ck, bc, d.call)?
+        control.error(ck, bc, "T038", msg, h8_22, label, help)?
+        vectors.expr_infer(ck, bc, d.call)?
         return Ok({})
     }
     let saved_base = bc.v.errdefer_loop_base
-    pending.set_errdefer_kw(ck, bc, Some(kw))
-    bc.v().errdefer_loop_base = pending.loops_len(ck, bc)
-    var h = pending.check_expr(ck, bc, d.call, None)?
+    set_errdefer_kw(ck, bc, Some(kw))
+    bc.v().errdefer_loop_base = control.loops_len(ck, bc)
+    var h = matching.check_expr(ck, bc, d.call, None)?
     h = rc.use_value(ck, bc, h)?
     h = rc.materialize(ck, bc, h, None)?
-    pending.set_errdefer_kw(ck, bc, None)
+    set_errdefer_kw(ck, bc, None)
     bc.v().errdefer_loop_base = saved_base
-    let hty = pending.ty(ck, bc, h)
+    let hty = trycoalesce.hty_of(ck, bc, h)
     if core.is_err(hty) or is_try {
         return Ok({})  // `errdefer f()?` was reported by the `?` (T038)
     }
-    if pending.is_linear(ck, bc, hty) {
-        let mk = pending.m(ck, bc)
+    if vectors.is_linear(ck, bc, hty) {
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "the linear result of type `")?
         state.say_ty(ck, hty)?
         state.say(ck, "` of this `errdefer` call is discarded")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "value discarded here")?
-        let label = pending.end(ck, bc, mk2)
-        let mk4 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk4 = vectors.buf_mark(ck, bc)
         state.say(ck, "in this `errdefer`")?
-        let sec = pending.end(ck, bc, mk4)
-        let mk3 = pending.m(ck, bc)
+        let sec = vectors.buf_take_from(ck, bc, mk4)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "an `errdefer` discards its call's result; call a cleanup function that consumes ",
         )?
         state.say(ck, "everything it is given (decisions D-290)")?
-        let help = pending.end(ck, bc, mk3)
+        let help = vectors.buf_take_from(ck, bc, mk3)
         let h8_23 = expr.node_span(ck, d.call)
-        pending.error2(ck, bc, "L006", msg, h8_23, label, kw, sec, help)?
+        trycoalesce.error2(ck, bc, "L006", msg, h8_23, label, kw, sec, help)?
     }
-    let st = pending.mk_errdefer(ck, bc, s_span, h, kw)?
+    let st = mk_errdefer(ck, bc, s_span, h, kw)?
     push_stmt(out, st)
 }
 
@@ -586,22 +610,22 @@ pub fn report_linear_mentions(
     bc: &mut BodyChecker,
     h: HId,
     defer_kw: Span,
-    seen: &mut pending.SpanSet,
+    seen: &mut SpanSet,
     depth: u32,
 ) Abort!void {
-    let hty = pending.ty(ck, bc, h)
+    let hty = trycoalesce.hty_of(ck, bc, h)
     if core.is_err(hty) { return Ok({}) }
-    if pending.is_linear(ck, bc, hty) {
+    if vectors.is_linear(ck, bc, hty) {
         if hk(ck, bc, h, HKind.LocalRef) and
-            pending.local_is_topic(ck, bc, h) and
-            pending.topic_depth_of(ck, bc, h) >= depth {
+            local_is_topic(ck, bc, h) and
+            topic_depth_of(ck, bc, h) >= depth {
             return Ok({})  // a pipeline in the body: its linear left operand was reported (D-133)
         }
         if paths.through_reference(ck, h) {
             report_mentions_in_place(ck, bc, h, defer_kw, seen, depth)?
             return Ok({})
         }
-        let sp = pending.hspan_opt(ck, bc, h)
+        let sp = hspan_opt(ck, bc, h)
         let key: (i64, i64) = match sp {
             Some(x) => (x.start as i64, x.end as i64),
             None => (-1, -1),
@@ -612,10 +636,10 @@ pub fn report_linear_mentions(
         return Ok({})
     }
     if hk(ck, bc, h, HKind.Block) {
-        let n = pending.block_stmt_count(ck, bc, h)
+        let n = block_stmt_count(ck, bc, h)
         var i: u32 = 0
         while i < n {
-            let st = pending.block_stmt_at(ck, bc, h, i)
+            let st = block_stmt_at(ck, bc, h, i)
             if not hirq.stmt_is_defer(ck, st) {
                 let k = hirq.stmt_child_count(ck, st)
                 var j: u32 = 0
@@ -652,22 +676,22 @@ pub fn report_mentions_in_place(
     bc: &mut BodyChecker,
     h: HId,
     defer_kw: Span,
-    seen: &mut pending.SpanSet,
+    seen: &mut SpanSet,
     depth: u32,
 ) Abort!void {
     var cur = h
     loop {
-        match pending.place_step(ck, bc, cur) {
-            pending.PlaceStep.Deref(base) => {
+        match place_step(ck, bc, cur) {
+            PlaceStep.Deref(base) => {
                 report_linear_mentions(ck, bc, base, defer_kw, seen, depth)?
                 return Ok({})
             },
-            pending.PlaceStep.Index(base, index) => {
+            PlaceStep.Index(base, index) => {
                 report_linear_mentions(ck, bc, index, defer_kw, seen, depth)?
                 cur = base
             },
-            pending.PlaceStep.Field(base) => { cur = base },
-            pending.PlaceStep.Other => {
+            PlaceStep.Field(base) => { cur = base },
+            PlaceStep.Other => {
                 report_linear_mentions(ck, bc, cur, defer_kw, seen, depth)?
                 return Ok({})
             },
@@ -682,38 +706,38 @@ pub fn report_linear_mention(
     h: HId,
     defer_kw: Span,
 ) Abort!void {
-    let mk = pending.m(ck, bc)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(ck, "`defer` block mentions ")?
     if hk(ck, bc, h, HKind.LocalRef) {
         state.say(ck, "the linear value `")?
-        pending.local_name(ck, bc, h)?
+        local_name(ck, bc, h)?
         state.say(ck, "`")?
-    } else if hir.is_place(&ck.hir, &ck.ts, h) and not pending.place_root_value(ck, bc, h) {
+    } else if hir.is_place(&ck.hir, &ck.ts, h) and not place_root_value(ck, bc, h) {
         state.say(ck, "the linear value `")?
         paths.path_str(ck, h)?  // `h.inner`, `(*p).t`
         state.say(ck, "`")?
     } else {
         state.say(ck, "a linear value of type `")?
-        let h8_24 = pending.ty(ck, bc, h)
+        let h8_24 = trycoalesce.hty_of(ck, bc, h)
         state.say_ty(ck, h8_24)?
         state.say(ck, "`")?
     }
-    let msg = pending.end(ck, bc, mk)
-    let mk2 = pending.m(ck, bc)
+    let msg = vectors.buf_take_from(ck, bc, mk)
+    let mk2 = vectors.buf_mark(ck, bc)
     state.say(ck, "linear value used in a deferred block")?
-    let label = pending.end(ck, bc, mk2)
-    let mk4 = pending.m(ck, bc)
+    let label = vectors.buf_take_from(ck, bc, mk2)
+    let mk4 = vectors.buf_mark(ck, bc)
     state.say(ck, "in this `defer`")?
-    let sec = pending.end(ck, bc, mk4)
-    let mk3 = pending.m(ck, bc)
+    let sec = vectors.buf_take_from(ck, bc, mk4)
+    let mk3 = vectors.buf_mark(ck, bc)
     state.say(
         ck,
         "a `defer` block may only mention free values (spec 4.6); consume linear values ",
     )?
     state.say(ck, "explicitly on every path instead (decisions D-081)")?
-    let help = pending.end(ck, bc, mk3)
-    let h8_25 = pending.hspan(ck, bc, h)
-    pending.error2(ck, bc, "L010", msg, h8_25, label, defer_kw, sec, help)
+    let help = vectors.buf_take_from(ck, bc, mk3)
+    let h8_25 = hspan(ck, bc, h)
+    trycoalesce.error2(ck, bc, "L010", msg, h8_25, label, defer_kw, sec, help)
 }
 
 // port-partial: sema.BodyChecker.report_dropped_mentions (8l: against TEMP(8l) stubs)
@@ -721,9 +745,9 @@ pub fn report_linear_mention(
 /// `defer` body (`ts.len` of a linear array names `ts`, D-082).
 pub fn report_dropped_mentions(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
     if bc.v.defer_depth > 0 {
-        match pending.last_defer_kw(ck, bc) {
+        match last_defer_kw(ck, bc) {
             Some(kw) => {
-                var seen = pending.SpanSet.init(ck.ds.alloc())
+                var seen = SpanSet.init(ck.ds.alloc())
                 let dd = bc.v.defer_depth
                 let r = report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
                 seen.deinit()
@@ -747,7 +771,7 @@ pub fn check_stmt(
     out: &mut List(HStmtId),
 ) Abort!void {
     let s_span = expr.node_span(ck, s)
-    match pending.node_kind(ck, bc, s) {
+    match untaken.node_kind(ck, bc, s) {
         Some(Kind.Let(l)) => {
             let st = check_let(ck, bc, s, l)?
             return push_stmt(out, st)
@@ -760,22 +784,22 @@ pub fn check_stmt(
         Some(Kind.ExprStmt(es)) => {
             var h: HId = 0
             if is_blocklike(ck, bc, es.expr) {
-                let h8_26 = Some(pending.void_t(ck, bc))
-                h = pending.check_expr(ck, bc, es.expr, h8_26)?
+                let h8_26 = Some(control.void_t(ck, bc))
+                h = matching.check_expr(ck, bc, es.expr, h8_26)?
             } else {
-                h = pending.check_expr(ck, bc, es.expr, None)?
+                h = matching.check_expr(ck, bc, es.expr, None)?
             }
             h = rc.use_value(ck, bc, h)?
             h = rc.materialize(ck, bc, h, None)?
             stmts.warn_unused_result(ck, bc, h)?
-            let st = pending.mk_expr_stmt(ck, bc, s_span, h)?
+            let st = mk_expr_stmt(ck, bc, s_span, h)?
             return push_stmt(out, st)
         },
         Some(Kind.ConstStmt(cs)) => {
-            let decl = pending.const_decl(ck, bc, cs.decl) ?? return Err(Abort.Internal)
+            let decl = const_decl(ck, bc, cs.decl) ?? return Err(Abort.Internal)
             let value = decl.value ?? return Ok({})  // parser recovery only
             let init = helpers.unparen(&ck.ast, value)
-            let is_type_ctor = match pending.node_kind(ck, bc, init) {
+            let is_type_ctor = match untaken.node_kind(ck, bc, init) {
                 Some(Kind.StructType(_)) => true,
                 Some(Kind.EnumType(_)) => true,
                 Some(Kind.InterfaceType(_)) => true,
@@ -786,8 +810,8 @@ pub fn check_stmt(
                 // `const X = struct { .. }` is an immutable comptime local
                 // like `let X = struct { .. }`: a new type each evaluation
                 // (decisions D-145, D-146, D-153).
-                if not pending.check_item_name(ck, bc, decl.name, decl.name_span)? { return Ok({}) }
-                let let_ = pending.mk_ast_let(
+                if not check_item_name(ck, bc, decl.name, decl.name_span)? { return Ok({}) }
+                let let_ = mk_ast_let(
                     ck,
                     bc,
                     s_span,
@@ -797,7 +821,7 @@ pub fn check_stmt(
                     decl.ty,
                     value,
                 )?
-                match pending.node_kind(ck, bc, let_) {
+                match untaken.node_kind(ck, bc, let_) {
                     Some(Kind.Let(l)) => {
                         let st = check_let(ck, bc, let_, l)?
                         return push_stmt(out, st)
@@ -815,12 +839,12 @@ pub fn check_stmt(
         Some(Kind.ErrDefer(d)) => return check_errdefer(ck, bc, s, d, out),
         _ => {},
     }
-    let mk = pending.m(ck, bc)
+    let mk = vectors.buf_mark(ck, bc)
     state.say(ck, "`")?
-    pending.node_class_name(ck, bc, s)?
+    node_class_name(ck, bc, s)?
     state.say(ck, "` statements are not supported yet")?
-    let msg = pending.end(ck, bc, mk)
-    pending.error(ck, bc, "T015", msg, s_span, EMPTY, EMPTY)?
+    let msg = vectors.buf_take_from(ck, bc, mk)
+    control.error(ck, bc, "T015", msg, s_span, EMPTY, EMPTY)?
     Ok({})
 }
 
@@ -831,29 +855,29 @@ pub fn check_local_const(
     d: ast.NodeId,
     decl: ast.ConstDecl,
 ) Abort!void {
-    if not pending.check_item_name(ck, bc, decl.name, decl.name_span)? { return Ok({}) }
+    if not check_item_name(ck, bc, decl.name, decl.name_span)? { return Ok({}) }
     // hygienic like a binding (D-185)
     let value = decl.value ?? return Err(Abort.Internal)
     let init = helpers.unparen(&ck.ast, value)
     var what: []u8 = ""
-    match pending.node_kind(ck, bc, init) {
+    match untaken.node_kind(ck, bc, init) {
         Some(Kind.StructType(_)) => { what = "struct" },
         Some(Kind.EnumType(_)) => { what = "enum" },
         Some(Kind.InterfaceType(_)) => { what = "interface" },
         _ => {},
     }
     if what.len > 0 {
-        let mk = pending.m(ck, bc)
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, what)?
         state.say(
             ck,
             " types in run-time code must be declared at module level (or in a struct body)",
         )?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "in run-time code")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(
             ck,
             "declare it with a module-level `const`, or make it in comptime code: a type ",
@@ -861,22 +885,22 @@ pub fn check_local_const(
         state.say(ck, "constructor's body (`fn F(comptime T: type) type { const X = ")?
         state.say(ck, what)?
         state.say(ck, " { .. } .. }`) or a `comptime` block (decisions D-145, D-153)")?
-        let help = pending.end(ck, bc, mk3)
+        let help = vectors.buf_take_from(ck, bc, mk3)
         let h8_27 = expr.node_span(ck, init)
-        pending.error(ck, bc, "T015", msg, h8_27, label, help)?
-        pending.define_const_error(ck, bc, decl.name, decl.hygiene)?
+        control.error(ck, bc, "T015", msg, h8_27, label, help)?
+        define_const_error(ck, bc, decl.name, decl.hygiene)?
         return Ok({})
     }
-    if pending.is_type_like(ck, bc, init) {
-        let t = pending.eval_type_inner(ck, bc, init)?  // an interface too (phase 4g)
+    if ct_for.is_type_like(ck, bc, init) {
+        let t = eval_type_inner(ck, bc, init)?  // an interface too (phase 4g)
         if core.is_err(t) {
-            pending.define_const_error(ck, bc, decl.name, decl.hygiene)?
+            define_const_error(ck, bc, decl.name, decl.hygiene)?
         } else {
-            pending.define_const_type(ck, bc, decl.name, decl.hygiene, t)?
+            define_const_type(ck, bc, decl.name, decl.hygiene, t)?
         }
         return Ok({})
     }
-    pending.define_const_value(ck, bc, d, decl.name, decl.hygiene)
+    define_const_value(ck, bc, d, decl.name, decl.hygiene)
 }
 
 // port-partial: sema.BodyChecker.let_init (8l: against TEMP(8l) stubs)
@@ -891,19 +915,19 @@ pub fn let_init(
         Some(a) => return rc.expr_to(ck, bc, value.i, a),
         None => {},
     }
-    var init = pending.check_expr(ck, bc, value, hint)?
+    var init = matching.check_expr(ck, bc, value, hint)?
     init = rc.use_value_as(ck, bc, init, hint)?
     match hint {
         Some(t) => return rc.coerce(ck, bc, init, Some(t)),
         None => {},
     }
     init = rc.materialize(ck, bc, init, None)?
-    let h8_28 = pending.ty(ck, bc, init)
+    let h8_28 = trycoalesce.hty_of(ck, bc, init)
     if core.is_never(h8_28) {
         // decisions D-027: a diverging initializer binds a void local.
-        let h8_29 = pending.void_t(ck, bc)
-        let h8_30 = pending.hspan(ck, bc, init)
-        init = pending.mk_coerce(ck, bc, h8_29, h8_30, init, "never")?
+        let h8_29 = control.void_t(ck, bc)
+        let h8_30 = hspan(ck, bc, init)
+        init = mk_coerce(ck, bc, h8_29, h8_30, init, "never")?
     }
     Ok(init)
 }
@@ -912,22 +936,22 @@ pub fn let_init(
 pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.Let) Abort!HStmtId {
     let s_span = expr.node_span(ck, s)
     let p_span = expr.node_span(ck, l.pattern)
-    if pending.has_or_pattern(ck, bc, l.pattern) {
-        let mk = pending.m(ck, bc)
+    if control.has_or_pattern(ck, bc, l.pattern) {
+        let mk = vectors.buf_mark(ck, bc)
         state.say(ck, "`|` patterns in `let` are not supported yet")?
-        let msg = pending.end(ck, bc, mk)
-        let mk2 = pending.m(ck, bc)
+        let msg = vectors.buf_take_from(ck, bc, mk)
+        let mk2 = vectors.buf_mark(ck, bc)
         state.say(ck, "not supported yet")?
-        let label = pending.end(ck, bc, mk2)
-        let mk3 = pending.m(ck, bc)
+        let label = vectors.buf_take_from(ck, bc, mk2)
+        let mk3 = vectors.buf_mark(ck, bc)
         state.say(ck, "use `match` (decisions D-068)")?
-        let help = pending.end(ck, bc, mk3)
-        pending.error(ck, bc, "T015", msg, p_span, label, help)?
-        pending.expr_infer(ck, bc, l.value)?
+        let help = vectors.buf_take_from(ck, bc, mk3)
+        control.error(ck, bc, "T015", msg, p_span, label, help)?
+        vectors.expr_infer(ck, bc, l.value)?
         pattern.bind_error_names(ck, bc, l.pattern)?
         let h8_31 = expr.node_span(ck, l.value)
         let e = expr.err_expr(ck, h8_31)?
-        return pending.mk_let_wild_err(ck, bc, s_span, p_span, e)
+        return mk_let_wild_err(ck, bc, s_span, p_span, e)
     }
     var ann: ?TypeId = None
     match l.ty {
@@ -939,43 +963,43 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
         None => {},
     }
     var hint: ?TypeId = None
-    match pending.node_kind(ck, bc, l.pattern) {
+    match untaken.node_kind(ck, bc, l.pattern) {
         Some(Kind.StructPat(sp)) => {
             if ann.is_none() {
                 let pt = fnbody.eval_type(ck, bc, sp.path)?
-                if pending.is_struct(ck, bc, pt) {
+                if is_struct(ck, bc, pt) {
                     hint = Some(pt)
                 } else {
                     if not core.is_err(pt) {
-                        let mk = pending.m(ck, bc)
+                        let mk = vectors.buf_mark(ck, bc)
                         state.say(ck, "`")?
                         state.say_ty(ck, pt)?
                         state.say(ck, "` is not a struct type")?
-                        let msg = pending.end(ck, bc, mk)
-                        let mk2 = pending.m(ck, bc)
+                        let msg = vectors.buf_take_from(ck, bc, mk)
+                        let mk2 = vectors.buf_mark(ck, bc)
                         state.say(ck, "not a struct")?
-                        let label = pending.end(ck, bc, mk2)
+                        let label = vectors.buf_take_from(ck, bc, mk2)
                         let h8_33 = expr.node_span(ck, sp.path)
-                        pending.error(ck, bc, "T009", msg, h8_33, label, EMPTY)?
+                        control.error(ck, bc, "T009", msg, h8_33, label, EMPTY)?
                     }
                     let init = rc.expr_infer(ck, bc, l.value.i)?
                     pattern.bind_error_names(ck, bc, l.pattern)?
-                    return pending.mk_let_wild_err(ck, bc, s_span, p_span, init)
+                    return mk_let_wild_err(ck, bc, s_span, p_span, init)
                 }
             }
         },
         _ => {},
     }
-    let shaped = match pending.node_kind(ck, bc, l.pattern) {
+    let shaped = match untaken.node_kind(ck, bc, l.pattern) {
         Some(Kind.TuplePat(_)) => true,
         Some(Kind.EnumPat(_)) => true,
-        _ => pending.is_variant_name_pat(ck, bc, l.pattern),
+        _ => is_variant_name_pat(ck, bc, l.pattern),
     }
     var init: HId = 0
     if ann.is_none() and hint.is_none() and shaped {
-        init = pending.check_expr(ck, bc, l.value, None)?
+        init = matching.check_expr(ck, bc, l.value, None)?
         init = rc.use_value(ck, bc, init)?
-        let h8_34 = pending.ty(ck, bc, init)
+        let h8_34 = trycoalesce.hty_of(ck, bc, init)
         if core.is_never(h8_34) {
             // `let (a, b) = return 1`: `never` coerces to a tuple of the
             // pattern's shape whose bindings are `never` (spec 3, D-063);
@@ -983,15 +1007,15 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
             let pty = never_pattern_type(ck, bc, l.pattern)?
             let pat = closures.check_pattern(ck, bc, l.pattern.i, pty)?
             check_irrefutable(ck, bc, l.pattern, pat, pty, "`let`")?
-            let h8_35 = pending.hspan(ck, bc, init)
-            let c = pending.mk_coerce(ck, bc, pty, h8_35, init, "never")?
-            return pending.mk_let(ck, bc, s_span, pat, c)
+            let h8_35 = hspan(ck, bc, init)
+            let c = mk_coerce(ck, bc, pty, h8_35, init, "never")?
+            return mk_let(ck, bc, s_span, pat, c)
         }
         init = rc.materialize(ck, bc, init, None)?
     } else {
         init = let_init(ck, bc, l.value, ann, hint)?
     }
-    var ty = pending.ty(ck, bc, init)
+    var ty = trycoalesce.hty_of(ck, bc, init)
     match ann {
         Some(a) => { ty = a },
         None => {
@@ -1001,8 +1025,8 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
     }
     let pat = closures.check_pattern(ck, bc, l.pattern.i, ty)?
     check_irrefutable(ck, bc, l.pattern, pat, ty, "`let`")?
-    pending.note_type_expr_local(ck, bc, pat, init)  // a constructor may return it (D-146)
-    pending.mk_let(ck, bc, s_span, pat, init)
+    note_type_expr_local(ck, bc, pat, init)  // a constructor may return it (D-146)
+    mk_let(ck, bc, s_span, pat, init)
 }
 
 // port-partial: sema.BodyChecker.sets_checkable (8l: against TEMP(8l) stubs)
@@ -1023,14 +1047,14 @@ fn sets_checkable_in(
     span: Span,
     sets: &mut List(TypeId),
 ) Abort!bool {
-    pending.collect_error_sets(ck, bc, ty, sets)?
+    collect_error_sets(ck, bc, ty, sets)?
     var ok = true
     var i: usize = 0
     while i < sets.len() {
         let s = *(sets.get(i) ?? break)
         if not error_sets.ensure_error_set(ck, s, Some(span), false)? {
             ok = false
-        } else if pending.error_set_has_error(ck, bc, s) {
+        } else if error_set_has_error(ck, bc, s) {
             ok = false
         }
         i += 1
@@ -1044,33 +1068,33 @@ pub fn check_irrefutable(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     p: ast.NodeId,
-    pat: pending.HPatId,
+    pat: trycoalesce.HPatId,
     ty: TypeId,
     what_: []u8,
 ) Abort!void {
     let p_span = expr.node_span(ck, p)
     if not core.is_err(ty) and
-        not pending.pattern_has_error(ck, bc, pat) and
-        not pending.pat_is_bind(ck, bc, pat) and
+        not pattern_has_error(ck, bc, pat) and
+        not pat_is_bind(ck, bc, pat) and
         sets_checkable(ck, bc, ty, p_span)? {
-        let mk0 = pending.m(ck, bc)
-        if pending.missing_pattern(ck, bc, pat, ty)? {
-            let missing = pending.end(ck, bc, mk0)
-            let mk = pending.m(ck, bc)
+        let mk0 = vectors.buf_mark(ck, bc)
+        if missing_pattern(ck, bc, pat, ty)? {
+            let missing = vectors.buf_take_from(ck, bc, mk0)
+            let mk = vectors.buf_mark(ck, bc)
             state.say(ck, "refutable pattern in ")?
             state.say(ck, what_)?
             state.say(ck, ": `")?
-            pending.push_text(ck, bc, missing)?
+            trycoalesce.push_text(ck, bc, missing)?
             state.say(ck, "` is not covered")?
-            let msg = pending.end(ck, bc, mk)
-            let mk2 = pending.m(ck, bc)
+            let msg = vectors.buf_take_from(ck, bc, mk)
+            let mk2 = vectors.buf_mark(ck, bc)
             state.say(ck, what_)?
             state.say(ck, " patterns must match every value")?
-            let label = pending.end(ck, bc, mk2)
-            let mk3 = pending.m(ck, bc)
+            let label = vectors.buf_take_from(ck, bc, mk2)
+            let mk3 = vectors.buf_mark(ck, bc)
             state.say(ck, "use `match` to handle the other cases (decisions D-068)")?
-            let help = pending.end(ck, bc, mk3)
-            pending.error(ck, bc, "T016", msg, p_span, label, help)?
+            let help = vectors.buf_take_from(ck, bc, mk3)
+            control.error(ck, bc, "T016", msg, p_span, label, help)?
         }
     }
     Ok({})
@@ -1080,7 +1104,7 @@ pub fn check_irrefutable(
 /// The type a diverging initializer takes for the pattern `p` (D-077).
 @recursive(max_depth = 512)
 pub fn never_pattern_type(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId) Abort!TypeId {
-    match pending.node_kind(ck, bc, p) {
+    match untaken.node_kind(ck, bc, p) {
         Some(Kind.TuplePat(tp)) => {
             var elems = List(TypeId).init(ck.ds.alloc())
             let r = never_tuple(ck, bc, tp, &mut elems)
@@ -1088,37 +1112,37 @@ pub fn never_pattern_type(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId)
             return r
         },
         Some(Kind.StructPat(sp)) => {
-            let st = pending.type_path(ck, bc, sp.path)?  // reports nothing; check_pattern does
-            if pending.is_struct(ck, bc, st) { return Ok(st) }
-            return Ok(pending.err_type(ck, bc))
+            let st = type_path(ck, bc, sp.path)?  // reports nothing; check_pattern does
+            if is_struct(ck, bc, st) { return Ok(st) }
+            return Ok(control.err_type(ck, bc))
         },
         _ => {},
     }
-    if pending.is_variant_name_pat(ck, bc, p) {
-        let ep = pending.mk_ast_enum_pat_of_name(ck, bc, p)?
+    if is_variant_name_pat(ck, bc, p) {
+        let ep = mk_ast_enum_pat_of_name(ck, bc, p)?
         return never_pattern_type(ck, bc, ep)
     }
-    match pending.node_kind(ck, bc, p) {
+    match untaken.node_kind(ck, bc, p) {
         Some(Kind.EnumPat(ep)) => {
             let path = helpers.unparen(&ck.ast, ep.path)
-            match pending.node_kind(ck, bc, path) {
+            match untaken.node_kind(ck, bc, path) {
                 Some(Kind.Field(f)) => {
-                    let et = pending.type_path(ck, bc, f.base)?  // reports nothing; check_pattern does
-                    if pending.is_enum(ck, bc, et) { return Ok(et) }
-                    return Ok(pending.err_type(ck, bc))
+                    let et = type_path(ck, bc, f.base)?  // reports nothing; check_pattern does
+                    if control.is_enum(ck, bc, et) { return Ok(et) }
+                    return Ok(control.err_type(ck, bc))
                 },
                 Some(Kind.Name(n)) => {
-                    match pending.builtin_variant(ck, bc, n.ident) {
+                    match builtin_variant(ck, bc, n.ident) {
                         Some((is_option, is_ok)) => {
-                            var inner = pending.void_t(ck, bc)
+                            var inner = control.void_t(ck, bc)
                             match ep.sub {
                                 Some(sub) => { inner = never_pattern_type(ck, bc, sub)? },
                                 None => {},
                             }
                             if is_option { return Ok(layout_checks.option_of(ck, inner)?) }
-                            let h8_36 = pending.void_t(ck, bc)
+                            let h8_36 = control.void_t(ck, bc)
                             if is_ok { return Ok(layout_checks.result_of(ck, inner, h8_36)?) }
-                            let h8_37 = pending.void_t(ck, bc)
+                            let h8_37 = control.void_t(ck, bc)
                             return Ok(layout_checks.result_of(ck, h8_37, inner)?)
                         },
                         None => {},
@@ -1129,7 +1153,7 @@ pub fn never_pattern_type(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId)
         },
         _ => {},
     }
-    Ok(pending.never_t(ck, bc))
+    Ok(control.never_t(ck, bc))
 }
 
 // port-partial: sema.BodyChecker.check_var (8l: against TEMP(8l) stubs)
@@ -1149,7 +1173,7 @@ pub fn check_var(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, v: ast.V
         // a `Range` initializer, not the `Range` (decisions D-120).
         init = rc.decay(ck, bc, init)?
     }
-    var ty = pending.ty(ck, bc, init)
+    var ty = trycoalesce.hty_of(ck, bc, init)
     match ann {
         Some(a) => { ty = a },
         None => {
@@ -1157,13 +1181,13 @@ pub fn check_var(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, v: ast.V
             ty = expr.runtime_type(ck, bc, ty, vs, "a `var` binding", false)?
         },
     }
-    pending.check_definable_name(ck, bc, v.name, v.name_span)?
-    let local = pending.new_local_sym(ck, bc, v.name, ty, true, v.name_span)?
-    if not pending.is_discard_sym(ck, bc, v.name) {  // `var _ = e` binds no name (D-133)
-        pending.define_local(ck, bc, local, v.name, v.hygiene)?
+    check_definable_name(ck, bc, v.name, v.name_span)?
+    let local = new_local_sym(ck, bc, v.name, ty, true, v.name_span)?
+    if not is_discard_sym(ck, bc, v.name) {  // `var _ = e` binds no name (D-133)
+        define_local(ck, bc, local, v.name, v.hygiene)?
     }
     let h8_39 = expr.node_span(ck, s)
-    pending.mk_let_bind(ck, bc, h8_39, ty, local, init)
+    trycoalesce.mk_let_bind(ck, bc, h8_39, ty, local, init)
 }
 
 @recursive(max_depth = 512)
@@ -1175,7 +1199,7 @@ fn never_tuple(
 ) Abort!TypeId {
     var i: u32 = 0
     while i < tp.elems.len {
-        let sub = pending.range_at(ck, bc, tp.elems, i)
+        let sub = untaken.range_at(ck, bc, tp.elems, i)
         let t = never_pattern_type(ck, bc, sub)?
         match elems.push(t) {
             Ok(_) => {},
@@ -1183,12 +1207,12 @@ fn never_tuple(
         }
         i += 1
     }
-    Ok(pending.tuple_type(ck, bc, elems.as_slice())?)
+    Ok(tuple_type(ck, bc, elems.as_slice())?)
 }
 
 // `isinstance(h, hir.<kind>)`.
 fn hk(ck: &mut Checker, bc: &mut BodyChecker, h: HId, k: HKind) bool {
-    (pending.kind(ck, bc, h) as u32) == (k as u32)
+    (untaken.hkind_of(ck, bc, h) as u32) == (k as u32)
 }
 
 // port-partial: sema.BodyChecker.warn_unused_result (8l at 8k's request; a macro-made statement is keyed by its expansion origin's span in place of charmi0's `path@origin` text)
@@ -1198,9 +1222,9 @@ fn hk(ck: &mut Checker, bc: &mut BodyChecker, h: HId, k: HKind) bool {
 /// (L006 stands alone), the call of an `errdefer`, and `_ = e`.  Reported
 /// once per span (`Checker.reported_once`, prechecking False).
 pub fn warn_unused_result(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
-    let hty = pending.ty(ck, bc, h)
+    let hty = trycoalesce.hty_of(ck, bc, h)
     if not types.is_result(&ck.ts, hty) or types.is_linear(ck.ts(), hty)? { return Ok({}) }
-    let sp = pending.hspan(ck, bc, h)
+    let sp = hspan(ck, bc, h)
     var kfile = sp.file
     var kstart = sp.start
     var kend = sp.end
@@ -1244,4 +1268,642 @@ pub fn warn_unused_result(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!
     let id = ck.ds().warning("W001", msg, Some(sp), label)?
     ck.ds().set_help(id, help)
     Ok({})
+}
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8l): 8g's `hir.StmtId`.
+pub const HStmtId = hir.StmtId
+
+// TEMP(8l): the shape of a type `by_value_structs` walks (8f `Ty`).
+pub const TypeRef = enum { Nominal, Tuple(u32), Array(TypeId), Other }
+
+// TEMP(8l): one step of a place behind a reference (HDeref / HIndex / HField).
+pub const PlaceStep = enum { Deref(HId), Index(HId, HId), Field(HId), Other }
+
+// TEMP(8l): a set of (start, end) span keys (8c's ordered set).
+pub const SpanSet = linear struct {
+    keys: List((i64, i64)),
+    pub fn init(a: Allocator) SpanSet { SpanSet { keys: List((i64, i64)).init(a) } }
+    pub fn deinit(self: Self) void {
+        let SpanSet { keys } = self
+        keys.deinit()
+    }
+    pub fn contains(self: &Self, k: (i64, i64)) bool {
+        var i: usize = 0
+        while i < self.keys.len() {
+            let x = self.keys.get(i) ?? return false
+            if x.0 == k.0 and x.1 == k.1 { return true }
+            i += 1
+        }
+        false
+    }
+    pub fn add(self: &mut Self, k: (i64, i64)) Abort!void {
+        match self.keys.push(k) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+}
+
+// TEMP(8l): hspan (delegates to the real code)
+pub fn hspan(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Span {
+    match ck.hir.expr(h) {
+        Some(x) => x.span,
+        None => diagnostics_span(),
+    }
+}
+
+// TEMP(8l): mk_expr_stmt (8l's stand-in; the owning slice replaces it)
+pub fn mk_expr_stmt(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, h: HId) Abort!HStmtId {
+    ck.hir().add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: h }))
+}
+
+// TEMP(8l): block_stmt_count (8l's stand-in; the owning slice replaces it)
+pub fn block_stmt_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 {
+    u32.try_from(hirq.block_stmts(ck, h).len) ?? 0
+}
+
+// TEMP(8l): block_stmt_at (8l's stand-in; the owning slice replaces it)
+pub fn block_stmt_at(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HStmtId {
+    *(hirq.block_stmts(ck, h).get(i as usize) ?? &0)
+}
+
+// TEMP(8l): diverge_sub_count (8l's stand-in; the owning slice replaces it)
+pub fn diverge_sub_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 {
+    var kids = List(u32).init(ck.ds.alloc())
+    let n = match hirq.diverge_subs(ck, h, &mut kids) {
+        Ok(_) => u32.try_from(kids.len()) ?? 0,
+        Err(_) => 0,
+    }
+    kids.deinit()
+    n
+}
+
+// TEMP(8l): diverge_sub (8l's stand-in; the owning slice replaces it)
+pub fn diverge_sub(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HId {
+    var kids = List(u32).init(ck.ds.alloc())
+    let v = match hirq.diverge_subs(ck, h, &mut kids) {
+        Ok(_) => *(kids.get(i as usize) ?? &0),
+        Err(_) => 0,
+    }
+    kids.deinit()
+    v
+}
+
+// TEMP(8l): place_step (8l's stand-in; the owning slice replaces it)
+pub fn place_step(ck: &mut Checker, bc: &mut BodyChecker, h: HId) PlaceStep {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.Deref(d) => PlaceStep.Deref(d.base),
+            hir.HExprKind.Index(i) => PlaceStep.Index(i.base, i.index),
+            hir.HExprKind.Field(f) => PlaceStep.Field(f.base),
+            _ => PlaceStep.Other,
+        },
+        None => PlaceStep.Other,
+    }
+}
+
+// TEMP(8l): hspan_opt (8l's stand-in; the owning slice replaces it)
+pub fn hspan_opt(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?Span {
+    match ck.hir.expr(h) {
+        Some(x) => if x.span.file == ids.NONE { None } else { Some(x.span) },
+        None => None,
+    }
+}
+
+// TEMP(8l): local_is_topic (8l's stand-in; the owning slice replaces it)
+pub fn local_is_topic(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.LocalRef(r) => match ck.hir.local(r.local) {
+                Some(l) => l.topic,
+                None => false,
+            },
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// TEMP(8l): topic_depth_of (8l's stand-in; the owning slice replaces it)
+pub fn topic_depth_of(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.LocalRef(r) => bc.topic_depth.get(&r.local) ?? 0,
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
+// TEMP(8l): place_root_value (delegates to the real code)
+pub fn place_root_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool {
+    paths.place_root_value(ck, h).is_some()
+}
+
+// TEMP(8l): local_name (delegates to the real code)
+pub fn local_name(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
+    let x = *(ck.hir.expr(h) ?? return Err(Abort.Internal))
+    let lid = match x.kind {
+        hir.HExprKind.LocalRef(r) => r.local,
+        _ => return Err(Abort.Internal),
+    }
+    let name = (ck.hir.local(lid) ?? return Err(Abort.Internal)).name
+    state.say_text(ck, name)
+}
+
+// TEMP(8l): type_ref (8l's stand-in; the owning slice replaces it)
+pub fn type_ref(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) TypeRef {
+    match ck.ts.kind(t) {
+        Ty.Struct(_) => TypeRef.Nominal,
+        Ty.Enum(_) => TypeRef.Nominal,
+        Ty.Tuple(e) => TypeRef.Tuple(e.len),
+        Ty.Array(a) => TypeRef.Array(a.elem),
+        _ => TypeRef.Other,
+    }
+}
+
+// TEMP(8l): member_count (8l's stand-in; the owning slice replaces it)
+pub fn member_count(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) u32 {
+    match ck.ts.struct_of(t) {
+        Some(st) => return u32.try_from(st.fields.len()) ?? 0,
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(en) => u32.try_from(en.variants.len()) ?? 0,
+        None => 0,
+    }
+}
+
+// TEMP(8l): member_at (8l's stand-in; the owning slice replaces it)
+pub fn member_at(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) ?(Text, TypeId, ?Span) {
+    match ck.ts.struct_of(t) {
+        Some(st) => {
+            let f = st.fields.get(i as usize) ?? return None
+            return Some((f.name, f.ty, state.span_of(ck, f.span)))
+        },
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(en) => {
+            let v = en.variants.get(i as usize) ?? return None
+            match v.payload {
+                Some(p) => Some((v.name, p, state.span_of(ck, v.span))),
+                None => None,
+            }
+        },
+        None => None,
+    }
+}
+
+// is_struct (implemented: a type query)
+pub fn is_struct(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    ck.ts.struct_of(t).is_some()
+}
+
+// is_closure (implemented: a type query)
+pub fn is_closure(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    ck.ts.closure_of(t).is_some()
+}
+
+// const_decl (implemented: an AST read)
+pub fn const_decl(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?ast.ConstDecl {
+    match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.ConstDecl(d) => Some(d),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+// TEMP(8l): node_class_name (8l's stand-in; the owning slice replaces it)
+pub fn node_class_name(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!void {
+    stub.not_ported(ck, "node_class_name")?
+    Err(Abort.CompileError)
+}
+
+// expand_here: delegates to 8r's sema.macro_body (a failed expansion: a
+// node id that names no node, so the caller's `Block` test fails).
+pub fn expand_here(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call: ast.NodeId,
+    what: []u8,
+) Abort!ast.NodeId {
+    match macro_body.expand_here(ck, bc, call, what)? {
+        Some(n) => Ok(n),
+        None => Ok(ast.NodeId { i: ids.NONE }),
+    }
+}
+
+// `self.scope.macro_failed = True`.
+pub fn scope_macro_failed(ck: &mut Checker, bc: &mut BodyChecker) void {
+    if bc.v.scope != ids.NONE { let _ = ck.failed_scopes().push(bc.v.scope) }
+}
+
+// TEMP(8l): mk_ast_expr_stmt (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_expr_stmt(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ast.NodeId {
+    let sp = ck.ast.span(e) ?? return Err(Abort.Internal)
+    ck.ast().add(sp, ast.Kind.ExprStmt(ast.ExprStmt { expr: e }))
+}
+
+// TEMP(8l): mk_ast_let (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_let(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    name_span: Span,
+    name: ast.Sym,
+    hygiene: u32,
+    ty: ?ast.NodeId,
+    value: ast.NodeId,
+) Abort!ast.NodeId {
+    let pat = ck
+        .ast()
+        .add(name_span, ast.Kind.BindPat(ast.BindPat { name: name, hygiene: hygiene }))?
+    ck.ast().add(sp, ast.Kind.Let(ast.Let { pattern: pat, ty: ty, value: value }))
+}
+
+// TEMP(8l): mk_ast_enum_pat_of_name (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_enum_pat_of_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+) Abort!ast.NodeId {
+    let sp = ck.ast.span(p) ?? return Err(Abort.Internal)
+    let b = match ck.ast.get(p) {
+        Some(x) => match x.kind {
+            ast.Kind.BindPat(b) => b,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let path = ck.ast().add(sp, ast.Kind.Name(ast.Name { ident: b.name, hygiene: 0 }))?
+    ck.ast().add(sp, ast.Kind.EnumPat(ast.EnumPat { path: path, sub: None }))
+}
+
+// TEMP(8l): plain_select (delegates to the real code)
+pub fn plain_select(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) bool {
+    match control.plain_select(ck, bc, cond) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): check_if (delegates to the real code)
+pub fn check_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId {
+    let i = match ck.ast.get(b) {
+        Some(x) => match x.kind {
+            ast.Kind.If(i) => i,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    control.check_if(ck, bc, b, i, expected, alt_opt, test_result)
+}
+
+// TEMP(8l): check_match (delegates to 8k's sema/matching.charmi)
+pub fn check_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId { matching.check_match(ck, bc, b, expected, alt_opt, test_result) }
+
+// TEMP(8l): mk_void_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_void_lit(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!HId {
+    ck.hir().add_expr(types.VOID, sp, hir.HExprKind.VoidLit)
+}
+
+// TEMP(8l): mk_ok (8l's stand-in; the owning slice replaces it)
+pub fn mk_ok(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span, v: HId) Abort!HId {
+    ck.hir().add_expr(t, sp, hir.HExprKind.MakeEnum(hir.HMakeEnum { variant: 0, payload: Some(v) }))
+}
+
+// TEMP(8l): mk_block1 (8l's stand-in; the owning slice replaces it)
+pub fn mk_block1(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    st: HStmtId,
+    tail: HId,
+) Abort!HId {
+    var one = List(u32).init(ck.alloc)
+    errdefer one.deinit()
+    types.oom(one.push(st))?
+    let r = mk_block_run(ck, t, sp, one.as_slice(), Some(tail), sp)
+    one.deinit()
+    r
+}
+
+// TEMP(8l): mk_defer (8l's stand-in; the owning slice replaces it)
+pub fn mk_defer(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, body: HId) Abort!HStmtId {
+    ck.hir().add_stmt(sp, hir.HStmtKind.Defer(hir.HDefer { body: body }))
+}
+
+// TEMP(8l): mk_errdefer (8l's stand-in; the owning slice replaces it)
+pub fn mk_errdefer(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    call: HId,
+    kw: Span,
+) Abort!HStmtId {
+    var named = List(u32).init(ck.alloc)
+    errdefer named.deinit()
+    var seen = List(u32).init(ck.alloc)
+    errdefer seen.deinit()
+    let r = mk_errdefer_in(ck, sp, call, kw, &mut named, &mut seen)
+    named.deinit()
+    seen.deinit()
+    r
+}
+
+// TEMP(8l): mk_coerce (8l's stand-in; the owning slice replaces it)
+pub fn mk_coerce(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    h: HId,
+    how: []u8,
+) Abort!HId {
+    let k = ck.ds().text(how)?
+    ck.hir().add_expr(t, sp, hir.HExprKind.Coerce(hir.HCoerce { expr: h, kind: k, checked: false }))
+}
+
+// TEMP(8l): mk_let (8l's stand-in; the owning slice replaces it)
+pub fn mk_let(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    pat: HPatId,
+    init: HId,
+) Abort!HStmtId {
+    ck.hir().add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: init }))
+}
+
+// TEMP(8l): mk_let_wild_err (8l's stand-in; the owning slice replaces it)
+pub fn mk_let_wild_err(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    psp: Span,
+    init: HId,
+) Abort!HStmtId {
+    let pat = ck.hir().add_pat(psp, core.ERR, hir.HPatKind.Wild)?
+    ck.hir().add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: init }))
+}
+
+// TEMP(8l): push_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn push_defer_kw(ck: &mut Checker, bc: &mut BodyChecker, kw: Span) Abort!void {
+    match bc.defer_kws().push(kw) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// TEMP(8l): pop_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn pop_defer_kw(ck: &mut Checker, bc: &mut BodyChecker) void {
+    let _ = bc.defer_kws().pop()
+}
+
+// TEMP(8l): last_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn last_defer_kw(ck: &mut Checker, bc: &mut BodyChecker) ?Span {
+    let n = bc.defer_kws.len()
+    if n == 0 { return None }
+    match bc.defer_kws.get(n -% 1) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+}
+
+// TEMP(8l): set_last_block_defer (8l's stand-in; the owning slice replaces it)
+pub fn set_last_block_defer(ck: &mut Checker, bc: &mut BodyChecker, kw: Span) void {
+    let n = bc.block_defers.len()
+    if n == 0 { return }
+    match bc.block_defers().get_mut(n -% 1) {
+        Some(x) => { *x = kw },
+        None => {},
+    }
+}
+
+// TEMP(8l): hfn_is_closure (8l's stand-in; the owning slice replaces it)
+pub fn hfn_is_closure(ck: &mut Checker, bc: &mut BodyChecker) bool {
+    match ck.hir.func(bc.v.hfn) {
+        Some(f) => f.closure_of.is_some(),
+        None => false,
+    }
+}
+
+// TEMP(8l): check_item_name (delegates to the real code)
+pub fn check_item_name(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, sp: Span) Abort!bool {
+    let t = state.sym_text(ck, name)?
+    resolve.check_item_name(ck.ds(), t, sp)
+}
+
+// TEMP(8l): check_definable_name (delegates to the real code)
+pub fn check_definable_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    sp: Span,
+) Abort!void {
+    let t = state.sym_text(ck, name)?
+    let _ = resolve.check_definable_name(ck.ds(), t, sp)?
+    Ok({})
+}
+
+// is_discard_sym (implemented: an AST read)
+pub fn is_discard_sym(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool {
+    std.mem.eql(u8, ck.ast.name(name), "_")
+}
+
+// `self.scope.define(key, R.ConstValue("error", ERR))`.
+pub fn define_const_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void {
+    let cv = state.ConstValue { kind: state.CV_ERROR, ty: core.ERR, value: state.CtVal.None }
+    define_scope_const(ck, bc, name, hygiene, cv)
+}
+
+// `self.scope.define(key, R.ConstValue("type", T.TYPE, type_value=t))`.
+pub fn define_const_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hygiene: u32,
+    t: TypeId,
+) Abort!void {
+    let cv = state.ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: state.CtVal.Type(t) }
+    define_scope_const(ck, bc, name, hygiene, cv)
+}
+
+// `self.scope.define(key, self.const_value(decl, decl.name))`.
+pub fn define_const_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: ast.NodeId,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void {
+    let decl = match ck.ast.get(d) {
+        Some(x) => match x.kind {
+            ast.Kind.ConstDecl(c) => c,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let t = sym_text(ck, name)?
+    let cv = consts.const_value(ck, bc, decl, t)?
+    define_scope_const(ck, bc, name, hygiene, cv)
+}
+
+// TEMP(8l): define_local (8l's stand-in; the owning slice replaces it)
+pub fn define_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    l: LocalId,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void {
+    let sc = bc.v.scope
+    expr.scope_define_h(ck, bc, sc, name.i, hygiene, l)
+}
+
+// port: sema.BodyChecker.new_local (by AST name)
+pub fn new_local_sym(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    t: TypeId,
+    mut_: bool,
+    sp: Span,
+) Abort!LocalId {
+    let nm = state.sym_text(ck, name)?
+    expr.new_local(ck, bc, nm, t, mut_, sp)
+}
+
+// TEMP(8l): eval_type_inner (delegates to the real code)
+pub fn eval_type_inner(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!TypeId {
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let env_ = calls.body_env(ck, bc)
+    type_eval.eval_type_inner(ck, n, owner, env_)
+}
+
+// TEMP(8l): type_path (8l's stand-in; the owning slice replaces it)
+pub fn type_path(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!TypeId {
+    Ok(fnbody.type_path(ck, bc, n)? ?? ids.NONE)
+}
+
+// TEMP(8l): is_variant_name_pat (delegates to the real code)
+pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId) bool {
+    match variants.is_variant_name_pat(ck, bc, p.i) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// `self.type_expr_locals[pat.local] = init` when `pat` binds a name and
+// `init` is a type expression (a constructor may return it, D-146).
+pub fn note_type_expr_local(ck: &mut Checker, bc: &mut BodyChecker, pat: HPatId, init: HId) void {
+    let local = match ck.hir.pat(pat) {
+        Some(p) => match p.kind {
+            hir.HPatKind.Bind(b) => b.local,
+            _ => return,
+        },
+        None => return,
+    }
+    let is_te = match ck.hir.expr(init) {
+        Some(x) => match x.kind {
+            hir.HExprKind.TypeExpr(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if is_te { let _ = bc.type_expr_locals().insert(local, init) }
+}
+
+// TEMP(8l): collect_error_sets (delegates to the real code)
+pub fn collect_error_sets(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    out: &mut List(TypeId),
+) Abort!void {
+    var seen = Set(u32).init(ck.alloc)
+    let r = types.collect_error_sets(&ck.ts, t, out, &mut seen)
+    seen.deinit()
+    r
+}
+
+// TEMP(8l): error_set_has_error (8l's stand-in; the owning slice replaces it)
+pub fn error_set_has_error(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    match ck.ts.error_set_of(t) {
+        Some(es) => es.has_error,
+        None => false,
+    }
+}
+
+// TEMP(8l): pattern_has_error (8l's stand-in; the owning slice replaces it)
+pub fn pattern_has_error(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId) bool {
+    match matching.pattern_has_error(&ck.hir, Some(p)) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): pat_is_bind (8l's stand-in; the owning slice replaces it)
+pub fn pat_is_bind(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId) bool {
+    match ck.hir.pat(p) {
+        Some(x) => match x.kind {
+            hir.HPatKind.Bind(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// TEMP(8l): missing_pattern (delegates to the real code)
+pub fn missing_pattern(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId, t: TypeId) Abort!bool {
+    let alts = [Some(p)]
+    var out = List(u8).init(ck.alloc)
+    let r = pat_support.missing_pattern(ck, &alts, t, &mut out)
+    let said = state.say(ck, out.as_slice())
+    out.deinit()
+    said?
+    r
+}
+
+// TEMP(8l): tuple_type (8l's stand-in; the owning slice replaces it)
+pub fn tuple_type(ck: &mut Checker, bc: &mut BodyChecker, elems: []TypeId) Abort!TypeId {
+    ck.ts().tuple(elems)
+}
+
+// TEMP(8l): builtin_variant (delegates to the real code)
+pub fn builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) ?(bool, bool) {
+    let name = ck.ast.names.get(s)
+    match variants.builtin_variant(name) {
+        Some((is_result, k)) => Some((not is_result, k == types.OK_VARIANT)),
+        None => None,
+    }
+}
+
+pub fn set_errdefer_kw(ck: &mut Checker, bc: &mut BodyChecker, s: ?Span) void {
+    bc.v().errdefer_kw = s ?? diagnostics.span(ids.NONE, 0, 0)
 }

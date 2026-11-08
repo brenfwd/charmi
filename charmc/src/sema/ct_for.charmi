@@ -21,6 +21,7 @@ import diagnostics.Span
 import diagnostics.Text
 import hir
 import hir.ExprId
+import hir.ExprId as HId
 import hir.FnId
 import hir.HExprKind
 import ids
@@ -28,29 +29,42 @@ import ids.NONE
 import ids.SymId
 import ids.TypeId
 import macros
+import resolve
 import resolve.SymKind
 import sema.body
 import sema.body.BodyChecker
+import sema.calls
+import sema.calls.FOREIGN_BIT
 import sema.closures
 import sema.coerce as rc
+import sema.control
 import sema.core
 import sema.ct_misc
 import sema.expr
 import sema.fnbody
 import sema.helpers
+import sema.linear_dyn
 import sema.literals
+import sema.matching
 import sema.ops
 import sema.pat_support
-import sema.pending
+import sema.paths
+import sema.pattern
 import sema.state
 import sema.state.Checker
 import sema.state.ConstValue
 import sema.state.CtVal
 import sema.state.SpanText
 import sema.state.oom
+import sema.static_paths
 import sema.templates
+import sema.trycoalesce
 import sema.type_eval
+import sema.type_path as tpath
 import sema.untaken
+import sema.untaken.Entry
+import sema.untaken.define_scope_const
+import sema.vectors
 import std.collections.List
 import std.mem
 import support.bigint.Int
@@ -377,9 +391,9 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
         }
         match n.kind {
             Kind.Name(nm) => {
-                match pending.scope_entry(ck, bc, nm.ident, nm.hygiene) {
+                match scope_entry(ck, bc, nm.ident, nm.hygiene) {
                     Some(en) => match en {
-                        pending.Entry.Local(_) => {
+                        untaken.Entry.Local(_) => {
                             found = true
                             break
                         },
@@ -391,7 +405,7 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
             },
             _ => {},
         }
-        if pending.is_expr_node(ck, bc, cur) {
+        if control.is_expr_node(ck, bc, cur) {
             macros.ast_kids(&ck.ast, cur, &mut stack)?
         }
     }
@@ -518,7 +532,7 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         let msg = text_of(ck, &b)?
         b.deinit()
         err(ck, "T002", msg, espan, "expected `assert_free(T)`", "")?
-        pending.infer_unused_args(ck, bc, e)?
+        linear_dyn.infer_unused_args(ck, bc, e)?
         return expr.err_expr(ck, espan)
     }
     if not expr.in_comptime(bc) {
@@ -567,7 +581,7 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
 /// got its argument: the instance's first call, or for a member of a
 /// constructed type the constructor's call (D-149).
 pub fn type_arg_site(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) Abort!?Span {
-    if not pending.scope_type_param(ck, bc, name) { return Ok(None) }
+    if not scope_type_param(ck, bc, name) { return Ok(None) }
     let sym = bc.v.sym
     if sym == NONE { return Ok(None) }
     let text = ck.ast.names.get(name)
@@ -606,7 +620,7 @@ pub fn type_arg_site(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) Abor
 /// `assert_free`): a type (phase 4b, D-145); anything else is T001
 /// "expected a type".
 pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, pname: ?ast.Sym) Abort!ExprId {
-    let h = pending.check_expr(ck, bc, a, Some(types.TYPE))?
+    let h = matching.check_expr(ck, bc, a, Some(types.TYPE))?
     let ht = hty(ck, h)
     if core.is_err(ht) or ht == types.TYPE or is_opaque_h(ck, h) { return Ok(h) }
     if core.is_never(ht) { return Ok(h) }
@@ -690,16 +704,14 @@ pub fn opaque_op(
 /// type and used by value (D-148).  A type is checked as one and moves
 /// nothing (D-199).
 pub fn opaque_operand(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) Abort!ExprId {
-    if pending.type_path_opt(ck, bc, a)?.is_some() or
-        pending.is_type_syntax(ck, bc, a) or
-        pending.is_type_like(ck, bc, a) {
+    if type_path_opt(ck, bc, a)?.is_some() or is_type_syntax(ck, bc, a) or is_type_like(ck, bc, a) {
         let first = ck.ds.len()
         let _ = type_arg(ck, bc, a, None)?
         diagnostics.drop_precheck_errors(ck.ds(), first)
         let asp = span_of(ck, a)
         return void_lit(ck, asp)
     }
-    let h = pending.check_expr(ck, bc, a, None)?
+    let h = matching.check_expr(ck, bc, a, None)?
     let h = rc.use_value(ck, bc, h)?
     rc.materialize(ck, bc, h, None)
 }
@@ -802,19 +814,19 @@ pub fn comptime_bytes(
     label: Text,
     out: &mut List(u8),
 ) Abort!bool {
-    let saved = pending.enter_ct_region(ck, bc)?
+    let saved = enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let st = state.mk_slice(ck, types.U8, false)?
     let h = rc.expr_to(ck, bc, a.i, st)?
-    pending.leave_ct_region(ck, bc, saved)?
+    leave_ct_region(ck, bc, saved)?
     if core.is_err(hty(ck, h)) { return Ok(false) }
     let mark = out.len()
-    if pending.literal_bytes(ck, bc, h, out)? and ck.ds.error_count() == errors_before {
+    if literal_bytes(ck, bc, h, out)? and ck.ds.error_count() == errors_before {
         return Ok(true)
     }
     out.truncate(mark)
-    if bc.v.precheck and pending.has_opaque(ck, bc, h) { return Ok(false) }
+    if bc.v.precheck and has_opaque(ck, bc, h) { return Ok(false) }
     let asp = span_of(ck, a)
     let res = helpers.finish_comptime(ck, h, first, errors_before, asp, label)?
     if not res.ok { return Ok(false) }
@@ -979,8 +991,8 @@ pub fn comptime_iterable(
         None => {},
     }
     let rng = unparen(ck, src)
-    let saved = pending.enter_ct_region(ck, bc)?
-    pending.select_region(ck, bc, saved, "`comptime for` iterable")?
+    let saved = enter_ct_region(ck, bc)?
+    select_region(ck, bc, saved, "`comptime for` iterable")?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let range = match ck.ast.get(rng) {
@@ -1044,17 +1056,17 @@ pub fn comptime_iterable(
             }
         },
         None => {
-            h = pending.check_expr(ck, bc, src, None)?
+            h = matching.check_expr(ck, bc, src, None)?
             if not core.is_err(hty(ck, h)) and not core.is_never(hty(ck, h)) {
                 h = rc.materialize(ck, bc, h, None)?
             }
         },
     }
-    pending.leave_ct_region(ck, bc, saved)?
+    leave_ct_region(ck, bc, saved)?
     if core.is_err(hty(ck, h)) {
         return Ok(Iterable { status: ITER_ERROR, ty: core.ERR, is_enum: is_enum })
     }
-    if bc.v.precheck and ck.ds.error_count() == errors_before and pending.has_opaque(ck, bc, h) {
+    if bc.v.precheck and ck.ds.error_count() == errors_before and has_opaque(ck, bc, h) {
         return Ok(Iterable { status: ITER_SKIP, ty: core.ERR, is_enum: is_enum })
     }
     let ity = hty(ck, h)
@@ -1233,7 +1245,7 @@ pub fn bind_ct_pattern(
         Kind.BindPat(bp) => {
             if mem.eql(u8, ck.ast.names.get(bp.name), "_") { return Ok({}) }
             let cv = helpers_result_const(ty, v)
-            return pending.define_ct_const(ck, bc, bp.name, bp.hygiene, cv)
+            return define_ct_const(ck, bc, bp.name, bp.hygiene, cv)
         },
         Kind.TuplePat(tp) => {
             let e = match ck.ts.kind(ty) {
@@ -1282,7 +1294,7 @@ pub fn ct_value_text(
 ) Abort!void {
     match v {
         Value.Agg(a) => {
-            if pending.is_reflect_record(ck, ty) {
+            if is_reflect_record(ck, ty) {
                 match ck.cvals.elem(a, 0) {
                     Value.Slice(sl) => {
                         let mark = out.len()
@@ -1411,7 +1423,7 @@ fn infer_non_types(ck: &mut Checker, bc: &mut BodyChecker, args: ast.Range) Abor
     var i: u32 = 0
     while i < args.len {
         let a = *(ck.ast.list(args).get(i as usize) ?? break)
-        if not pending.is_type_like(ck, bc, a) { pending.expr_infer(ck, bc, a)? }
+        if not is_type_like(ck, bc, a) { vectors.expr_infer(ck, bc, a)? }
         i = i +% 1
     }
     Ok({})
@@ -1501,7 +1513,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
     if core.is_err(hty(ck, p)) {
         if is_slice {
             let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
-            pending.expr_infer(ck, bc, a1)?
+            vectors.expr_infer(ck, bc, a1)?
         }
         name.deinit()
         return expr.err_expr(ck, espan)
@@ -1528,7 +1540,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
             err(ck, "T001", msg, psp, "expected `*mut T`", "")?
             if is_slice {
                 let a1 = *(ck.ast.list(bcall.args).get(1) ?? return Err(Abort.Internal))
-                pending.expr_infer(ck, bc, a1)?
+                vectors.expr_infer(ck, bc, a1)?
             }
             return expr.err_expr(ck, espan)
         },
@@ -1608,11 +1620,11 @@ pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) A
         let args = [n]
         return mk_builtin(ck, types.VOID, espan, "set_eval_quota", &args, None, None)
     }
-    let saved = pending.enter_ct_region(ck, bc)?
+    let saved = enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let n = rc.operand_value(ck, bc, arg.i, None)?
-    pending.leave_ct_region(ck, bc, saved)?
+    leave_ct_region(ck, bc, saved)?
     let nt = hty(ck, n)
     if core.is_err(nt) { return expr.err_expr(ck, espan) }
     if not (core.is_int(&ck.ts, nt) or core.is_comptime_int(nt)) {
@@ -1690,18 +1702,18 @@ pub fn table_features_ok(
         var ci: u32 = 0
         while ci < nconsumers {
             let cn = *(ck.hir.texts_of(vt.consumer_names).get(ci as usize) ?? break)
-            match pending.assoc_fn_sym(ck, concrete, cn) {
+            match assoc_fn_sym(ck, concrete, cn) {
                 Some(own) => oom(syms.push(own))?,
                 None => {},
             }
             ci = ci +% 1
         }
-        let arch = pending.target_arch(ck)
+        let arch = target_arch(ck)
         var si: usize = 0
         while si < syms.len() {
             let ms = *(syms.get(si) ?? break)
             si = si +% 1
-            let need = pending.fn_target_features(ck, ms)?
+            let need = calls.fn_target_features(ck, ms)?
             if need == 0 { continue }
             let fs = state.fn_sema(ck, ms)
             let tmpl_foreign = fs.template != NONE and state.fn_sema(ck, fs.template).tf_foreign
@@ -1716,11 +1728,11 @@ pub fn table_features_ok(
                 if bc.v.dead_foreign > 0 and nconsumers == 0 {
                     continue  // in an `if cpu_has(..)` of that architecture: never lowered (D-325)
                 }
-                var foreign = pending.feature_name(ck, need, NONE)?
+                var foreign = feature_name(ck, need, NONE)?
                 var k: u32 = 0
                 while k < 64 {
                     if (need >> (k as u64)) & 1 == 1 {
-                        let fname = pending.feature_name(ck, need, k)?
+                        let fname = feature_name(ck, need, k)?
                         if not targets.arch_knows(arch, ck.ds.get_text(fname)) {
                             foreign = fname
                             break
@@ -1771,12 +1783,12 @@ pub fn table_features_ok(
             put(&mut b, " puts `")?
             put(&mut b, ck.ds.get_text(qual))?
             put(&mut b, "` (compiled with the target feature `")?
-            let fname = pending.feature_name(ck, shown, NONE)?
+            let fname = feature_name(ck, shown, NONE)?
             put(&mut b, ck.ds.get_text(fname))?
             put(&mut b, "`) in a function table, which")?
             let w = text_of(ck, &b)?
             b.deinit()
-            pending.require_unsafe(ck, bc, w, span)?
+            require_unsafe(ck, bc, w, span)?
             result = true
             done = true
             break
@@ -1795,16 +1807,16 @@ pub fn table_features_ok(
 /// 3.6), `,`-joined into `out` (nothing: none).
 pub fn inherit_features(ck: &mut Checker, bc: &mut BodyChecker, out: &mut List(u8)) Abort!void {
     if bc.v.hfn == NONE { return Ok({}) }
-    let own = pending.hfn_target_features(ck, bc)
+    let own = hfn_target_features(ck, bc)
     if own == 0 { return Ok({}) }
-    let arch = pending.target_arch(ck)
+    let arch = target_arch(ck)
     let m = targets.minimal(arch, own)
     var k: u32 = 0
     var n: u32 = 0
     while k < 64 {
         if (m >> (k as u64)) & 1 == 1 {
             if n > 0 { put(out, ",")? }
-            let fname = pending.feature_name(ck, m, k)?
+            let fname = feature_name(ck, m, k)?
             put(out, ck.ds.get_text(fname))?
             n = n +% 1
         }
@@ -1820,11 +1832,11 @@ pub fn inherit_features(ck: &mut Checker, bc: &mut BodyChecker, out: &mut List(u
 /// A `u8` known at compile time, as an `HIntLit` (one top-level evaluation,
 /// C008 for a run-time value; phase 6d's atomic orders).
 pub fn comptime_u8(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, label: Text) Abort!ExprId {
-    let saved = pending.enter_ct_region(ck, bc)?
+    let saved = enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let h = rc.expr_to(ck, bc, a.i, types.U8)?
-    pending.leave_ct_region(ck, bc, saved)?
+    leave_ct_region(ck, bc, saved)?
     if core.is_err(hty(ck, h)) { return Ok(h) }
     if int_lit(ck, h).is_some() { return Ok(h) }
     let asp = span_of(ck, a)
@@ -1860,7 +1872,7 @@ pub fn comptime_arg_value(
     }
     var tmp = List(u8).init(ck.alloc)
     errdefer tmp.deinit()
-    let is_bytes = pending.literal_bytes(ck, bc, h, &mut tmp)?
+    let is_bytes = literal_bytes(ck, bc, h, &mut tmp)?
     tmp.deinit()
     if is_bytes { return Ok(h) }
     var b = List(u8).init(ck.alloc)
@@ -1929,8 +1941,8 @@ fn unroll(
         // Its body is still name-resolved once, the pattern's names bound
         // untyped (phase 4i, D-208).
         untaken.resolve_untaken(ck, bc, fr.body, Some(fr.pattern), false)?
-        let end = pending.block_end_span(ck, bc, fr.body)
-        return pending.mk_block(ck, bc, types.VOID, e_span, None, None, end)
+        let end = untaken.block_end_span(ck, bc, fr.body)
+        return trycoalesce.mk_block(ck, bc, types.VOID, e_span, None, None, end)
     }
     if it.status != ITER_OK { return expr.err_expr(ck, e_span) }
     if not ct_pattern_ok(ck, bc, fr.pattern, it.ty, it.is_enum)? {
@@ -2044,12 +2056,12 @@ fn unroll(
         let label = text_of(ck, &lb)?
         lb.deinit()
         let first = ck.ds.len()
-        let base = pending.block_defers_len(ck, bc)
+        let base = control.block_defers_len(ck, bc)
         state.oom(bc.loops().push(body.loop_ctx(node, false, ids.NONE, base)))?
         untaken.checked_branch(ck, bc, fr.body)?
         let vt = Some(types.VOID)
         let blk = closures.check_block(ck, bc, fr.body.i, vt, None, None)
-        _ = pending.pop_loop(ck, bc)
+        _ = control.pop_loop(ck, bc)
         bc.v().scope = saved_scope
         let blk = blk?
         note_iteration(ck, bc, first, &mut seen, label)?
@@ -2101,4 +2113,194 @@ pub fn comptime_param_type(ck: &mut Checker, ty: ast.NodeId, owner: TypeId) Abor
     let o: ?TypeId = if owner == ids.NONE { None } else { Some(owner) }
     let pt = type_eval.comptime_param_type(ck, ty, o, None)?
     Ok((pt.ty, pt.constraint))
+}
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8l): is_type_like (delegates to the real code)
+pub fn is_type_like(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool {
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let env_ = calls.body_env(ck, bc)
+    match type_eval.is_type_like(ck, n, owner, env_) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// `scope_entry(self.bc.scope, name, hyg)`: a local or comptime entry of
+// the enclosing body (TEMP: captures are not told apart).
+pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, hyg: u32) ?Entry {
+    let bytes = ck.ast.names.get(name)
+    let hk = state.hkey_find(ck, name.i, hyg) ?? 4294967295
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        let key = ((sc as u64) << 32) | (hk as u64)
+        match ck.scope_locals.get(&key) {
+            Some(l) => return Some(Entry.Local(l)),
+            None => {},
+        }
+        var i = ck.env_entries.len()
+        while i > 0 {
+            i = i -% 1
+            let en = ck.env_entries.get(i) ?? break
+            if en.scope == sc and
+                en.hygiene == (hyg as i64) and
+                mem.eql(u8, ck.ds.get_text(en.name), bytes) {
+                return Some(Entry.Const(i.truncate(u32)))
+            }
+        }
+        sc = state.env_parent(ck, sc)
+        guard = guard +% 1
+    }
+    None
+}
+
+// TEMP(8l): enter_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn enter_ct_region(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 {
+    let saved = expr.enter_ct_region(ck, bc)?
+    let h = u32.try_from(bc.ct_saved.len()) ?? return Err(Abort.Internal)
+    match bc.ct_saved().push(saved) {
+        Ok(_) => Ok(h),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// TEMP(8l): leave_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn leave_ct_region(ck: &mut Checker, bc: &mut BodyChecker, saved: u32) Abort!void {
+    let sv = *(bc.ct_saved.get(saved as usize) ?? return Err(Abort.Internal))
+    bc.ct_saved().truncate(saved as usize)
+    expr.leave_ct_region(bc, sv)
+    Ok({})
+}
+
+// TEMP(8l): select_region (8l's stand-in; the owning slice replaces it)
+pub fn select_region(ck: &mut Checker, bc: &mut BodyChecker, saved: u32, what: []u8) Abort!void {
+    let sv = *(bc.ct_saved.get(saved as usize) ?? return Err(Abort.Internal))
+    // 1: a `comptime if` condition, 2: a `comptime for` iterable
+    let w: u8 = if mem.eql(u8, what, "`comptime if` condition") { 1 } else { 2 }
+    expr.select_region(bc, sv, w)
+    Ok({})
+}
+
+// TEMP(8l): has_opaque (delegates to the real code)
+pub fn has_opaque(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool {
+    match linear_dyn.has_opaque(&ck.hir, h) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// `isinstance(self.scope.lookup(name), R.ConstValue)` with `is_param` and
+// kind "type".
+pub fn scope_type_param(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool {
+    let env_ = calls.body_env(ck, bc)
+    if not pattern.scope_param(ck, env_, name, 0) { return false }
+    match static_paths.scope_const(ck, env_, name, 0) {
+        Some(cv) => cv.kind == state.CV_TYPE,
+        None => false,
+    }
+}
+
+// port-partial: sema.BodyChecker.bind_ct_pattern (`self.scope.define(hkey(name, hygiene), cv)`)
+pub fn define_ct_const(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hygiene: u32,
+    cv: state.ConstValue,
+) Abort!void {
+    define_scope_const(ck, bc, name, hygiene, cv)
+}
+
+// TEMP(8q): `self.type_path(a) is not None`.
+pub fn type_path_opt(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!?TypeId {
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let sc: ?u32 = calls.body_env(ck, bc)
+    tpath.type_path(ck, a, owner, sc)
+}
+
+// TEMP(8q): `is_type_syntax(a)`.
+pub fn is_type_syntax(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) bool {
+    sema.paths.is_type_syntax(ck, a)
+}
+
+// TEMP(8q): `literal_bytes(h)` appended to `out` (false: none).
+pub fn literal_bytes(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    out: &mut List(u8),
+) Abort!bool {
+    let lb = sema.linear_dyn.literal_bytes(&ck.hir, h) ?? return Ok(false)
+    let all = ck.ds.get_text(lb.text)
+    let b = all.slice(lb.start as usize, (lb.start +% lb.len) as usize) ?? return Ok(false)
+    match out.extend_from_slice(b) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.BodyChecker.ct_value_text (`ty is b.field or ty is b.variant or ty is b.decl`)
+pub fn is_reflect_record(ck: &mut Checker, ty: TypeId) bool {
+    if ck.v.reflect_b != 1 or ty == ids.NONE { return false }
+    ty == ck.rb.field or ty == ck.rb.variant or ty == ck.rb.decl
+}
+
+// `concrete.assoc.get(name)` when it is a fn symbol.
+pub fn assoc_fn_sym(ck: &mut Checker, concrete: TypeId, name: Text) ?ids.SymId {
+    let s = type_eval.assoc_get(ck, concrete, ck.ds.get_text(name)) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+// `self.target.arch` (targets.X86_64 / AARCH64).
+pub fn target_arch(ck: &mut Checker) u8 { ck.v.target.arch }
+
+// `self.hfn.target_features` as a feature bit set of the target's architecture.
+pub fn hfn_target_features(ck: &mut Checker, bc: &mut BodyChecker) u64 {
+    let f = match ck.hir.func(bc.v.hfn) {
+        Some(f) => *f,
+        None => return 0,
+    }
+    var m: u64 = 0
+    for t in ck.hir.texts_of(f.target_features) {
+        match targets.feature_index(ck.v.target.arch, ck.ds.get_text(t)) {
+            Some(k) => { m = m | (1 as u64).shl_wrapping(k) },
+            None => {},
+        }
+    }
+    m
+}
+
+// The name of feature bit `k` of a `fn_target_features` set (`ids.NONE`:
+// the lowest bit of `set`), as a diagnostics text.
+pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Abort!Text {
+    var b = k
+    if b == ids.NONE {
+        b = 0
+        while b < 64 and ((set >> (b as u64)) & 1) == 0 { b = b +% 1 }
+    }
+    let arch = ck.v.target.arch
+    let other: u8 = if arch == targets.X86_64 { targets.AARCH64 } else { targets.X86_64 }
+    let t_other = targets.features_of(other)
+    let t_arch = targets.features_of(arch)
+    let io = (b -% FOREIGN_BIT) as usize
+    let ia = b as usize
+    let name: []u8 = if b >= FOREIGN_BIT {
+        if io < t_other.len { t_other[io] } else { "" }
+    } else {
+        if ia < t_arch.len { t_arch[ia] } else { "" }
+    }
+    state.txt(ck, name)
+}
+
+// TEMP(8q): 8j's `require_unsafe(what, span)`.
+pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, span: Span) Abort!void {
+    sema.calls.require_unsafe(ck, bc, what, span)
 }

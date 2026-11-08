@@ -10,21 +10,25 @@ import diagnostics.Text
 import hir
 import hir.ExprId as HId
 import hir.HExprKind
+import ids
 import ids.TypeId
 import sema.aggregates
 import sema.body.BodyChecker
 import sema.calls
 import sema.casts
 import sema.coerce as rc
+import sema.control
 import sema.core.is_err
 import sema.expr
 import sema.fnbody
 import sema.macro_body
+import sema.macro_callee
 import sema.paths
-import sema.pending
 import sema.state
 import sema.state.Checker
+import sema.trycoalesce
 import sema.vecops
+import sema.vectors
 import sema.visibility
 import std.collections.List
 import types
@@ -33,7 +37,7 @@ fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { state.say(ck,
 
 fn t(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abort!void { state.say_ty(ck, ty) }
 
-fn take(ck: &mut Checker, bc: &mut BodyChecker) Text { pending.end(ck, bc, 0) }
+fn take(ck: &mut Checker, bc: &mut BodyChecker) Text { vectors.buf_take_from(ck, bc, 0) }
 
 /// The `FieldInit` `i` of the literal.
 fn field_init(ck: &mut Checker, sl: ast.StructLit, i: u32) ?ast.FieldInit {
@@ -48,7 +52,7 @@ fn infer_fields(ck: &mut Checker, bc: &mut BodyChecker, sl: ast.StructLit) Abort
     var i: u32 = 0
     while i < sl.fields.len {
         match field_init(ck, sl, i) {
-            Some(f) => pending.expr_infer(ck, bc, f.value)?,
+            Some(f) => vectors.expr_infer(ck, bc, f.value)?,
             None => {},
         }
         i = i +% 1
@@ -94,7 +98,7 @@ pub fn check_struct_lit(
     let sp = expr.node_span(ck, e)
     match sl.raw {
         Some(raw) => {
-            match pending.struct_macro_call(ck, bc, e)? {
+            match struct_macro_call(ck, bc, e)? {
                 // `packet { ... }`: a macro's call (phase 4f, D-181)
                 Some(call) => return calls.check_call(ck, bc, call.i, None),
                 None => {},
@@ -114,7 +118,7 @@ pub fn check_struct_lit(
     paths.say_src(ck, tsp)?
     s(ck, bc, " { .. }`")?
     let what = take(ck, bc)
-    if pending.constrained_misuse_text(ck, bc, st, what, tsp)? {
+    if calls.constrained_misuse_text(ck, bc, st, what, tsp)? {
         infer_fields(ck, bc, sl)?
         return expr.err_expr(ck, sp)  // phase 4g (D-196)
     }
@@ -200,7 +204,7 @@ pub fn check_struct_lit(
                             let fty = ck.ts.field_ty(st, fx)
                             let _ = rc.expr_to(ck, bc, fi.value.i, fty)?
                         },
-                        None => pending.expr_infer(ck, bc, fi.value)?,
+                        None => vectors.expr_infer(ck, bc, fi.value)?,
                     }
                 },
                 None => {},
@@ -240,7 +244,7 @@ pub fn check_struct_lit(
                 s(ck, bc, "`")?
                 let m = take(ck, bc)
                 casts.err(ck, bc, "T008", m, fi.name_span, "unknown field", EMPTY)?
-                pending.expr_infer(ck, bc, fi.value)?
+                vectors.expr_infer(ck, bc, fi.value)?
                 bad = true
                 continue
             },
@@ -251,7 +255,7 @@ pub fn check_struct_lit(
             s(ck, bc, "` is specified more than once")?
             let m = take(ck, bc)
             casts.err(ck, bc, "T008", m, fi.name_span, "duplicate field", EMPTY)?
-            pending.expr_infer(ck, bc, fi.value)?
+            vectors.expr_infer(ck, bc, fi.value)?
             bad = true
             continue
         }
@@ -304,7 +308,7 @@ pub fn check_struct_lit(
             pass = pass +% 1
         }
         let l = take(ck, bc)
-        pending.error(ck, bc, "T008", m, sp, l, EMPTY)?
+        control.error(ck, bc, "T008", m, sp, l, EMPTY)?
         bad = true
     }
     if bad {
@@ -341,10 +345,10 @@ pub fn check_struct_lit(
             None => EMPTY,
         }
         let local = expr.new_local(ck, bc, name, hty, false, hsp)?
-        let pat = pending.mk_pat_bind(ck, bc, hsp, hty, local)?
+        let pat = trycoalesce.mk_pat_bind(ck, bc, hsp, hty, local)?
         let let_ = ck.hir().add_stmt(hsp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: h }))?
         aggregates.push(&mut stmts, let_)?
-        let lr = pending.mk_local_ref(ck, bc, hty, hsp, local)?
+        let lr = trycoalesce.mk_local_ref(ck, bc, hty, hsp, local)?
         match values.get_mut(idx as usize) {
             Some(slot) => { *slot = lr },
             None => {},
@@ -420,7 +424,7 @@ pub fn union_lit(
             s(ck, bc, "a literal of the union `")?
             t(ck, bc, st)?
             s(ck, bc, "` names ")?
-            pending.n(ck, bc, nf as i128)?
+            vecops.say_i128(ck, bc, nf as i128)?
             s(ck, bc, " members; a union holds one")?
             let m = take(ck, bc)
             let hp = casts.txt(
@@ -447,7 +451,7 @@ pub fn union_lit(
             s(ck, bc, "`")?
             let m = take(ck, bc)
             casts.err(ck, bc, "T008", m, fi.name_span, "unknown member", EMPTY)?
-            pending.expr_infer(ck, bc, fi.value)?
+            vectors.expr_infer(ck, bc, fi.value)?
             return expr.err_expr(ck, sp)
         },
     }
@@ -456,4 +460,13 @@ pub fn union_lit(
     if is_err(aggregates.ty(ck, v)) or is_err(fty) { return expr.err_expr(ck, sp) }
     let one = [v]
     mk_struct_lit(ck, st, sp, &one, idx as i64)
+}
+
+// ---- from sema.pending (8zb) ----
+
+// `self.c.struct_macro_call(e, self.owner, self.scope)` (macro_callee).
+pub fn struct_macro_call(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!?ast.NodeId {
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let env_ = calls.body_env(ck, bc) ?? ids.NONE
+    sema.macro_callee.struct_macro_call(ck, bc, e, owner, env_)
 }

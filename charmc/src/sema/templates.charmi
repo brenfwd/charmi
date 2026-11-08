@@ -17,6 +17,7 @@ import ct.eval.MEMO_RUNNING
 import ct.eval.MemoHit
 import ct.freeze
 import ct.keys
+import ct.value
 import ct.value.Value
 import diagnostics
 import diagnostics.Abort
@@ -36,7 +37,10 @@ import lexer
 import reflect as rf_mod
 import resolve
 import resolve.SymKind
+import sema.body
+import sema.body.BodyChecker
 import sema.body.NameId
+import sema.control.is_enum
 import sema.core
 import sema.ct_for
 import sema.ct_misc
@@ -44,8 +48,11 @@ import sema.declare_fns
 import sema.error_sets
 import sema.fnbody
 import sema.generics
+import sema.interface_create
 import sema.interfaces
-import sema.pending
+import sema.macro_util
+import sema.nominal
+import sema.reflect_check
 import sema.signatures
 import sema.state
 import sema.state.Checker
@@ -60,9 +67,11 @@ import sema.state.SpanText
 import sema.state.oom
 import sema.stub
 import sema.type_eval
+import sema.untaken.definition_body_in
 import std.collections.List
 import std.collections.Set
 import std.mem
+import targets
 import types
 import types.Ty
 
@@ -636,7 +645,7 @@ pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Ab
         match cv.value {
             CtVal.Type(t) => {
                 if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
-                    pending.type_too_large(ck, t, span)?
+                    type_too_large(ck, t, span)?
                     ok = false
                     break
                 }
@@ -763,7 +772,7 @@ pub fn memo_entry(ck: &mut Checker, f: FnId, args: []Value, span: Span) Abort!Me
             Value.Type(t) => {
                 if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
                     key.deinit()
-                    pending.type_too_large(ck, t, span)?  // D-153
+                    type_too_large(ck, t, span)?  // D-153
                     return Ok(none)
                 }
             },
@@ -1135,15 +1144,15 @@ pub fn make_nominal(ck: &mut Checker, e: ExprId, binds: []LocalValue, entry: u32
     oom(locals.extend_from_slice(ck.hir.ids_of(te.locals)))?
     for l in locals.as_slice() {
         let lx = *(ck.hir.local(l) ?? return Err(Abort.Internal))
-        pending.env_define_runtime(ck, env, lx.name, lx.hygiene, lx.ty, lx.span)?  // its scope key (D-185)
+        env_define_runtime(ck, env, lx.name, lx.hygiene, lx.ty, lx.span)?  // its scope key (D-185)
     }
     for lv in binds {
         let lx = *(ck.hir.local(lv.local) ?? return Err(Abort.Internal))
         let cv = frozen_const(ck, lv.v, lx.ty, span)?
-        pending.env_define_const(ck, env, lx.name, lx.hygiene, cv)?
+        env_define_const(ck, env, lx.name, lx.hygiene, cv)?
     }
     locals.deinit()
-    let kind = pending.type_expr_kind(ck, te.node)
+    let kind = type_expr_kind(ck, te.node)
     let kind_name: []u8 = if kind == NOMINAL_ENUM {
         "enum"
     } else if kind == NOMINAL_INTERFACE {
@@ -1208,14 +1217,14 @@ pub fn make_nominal(ck: &mut Checker, e: ExprId, binds: []LocalValue, entry: u32
         }
     }
     if scope_holds_param(ck, env)? { precheck_only = true }
-    let module = pending.type_expr_module(ck, te.module)
+    let module = type_expr_module(ck, te.module)
     let prev = state.enter(ck, module)
     if kind == NOMINAL_INTERFACE {
-        let it = pending.create_interface(ck, te, name, module, env, span, part_of)
+        let it = create_interface(ck, te, name, module, env, span, part_of)
         state.leave(ck, prev)
         return it
     }
-    let made = pending.create_nominal(
+    let made = create_nominal(
         ck,
         te,
         kind == NOMINAL_ENUM,
@@ -1273,7 +1282,7 @@ pub fn make_nominal(ck: &mut Checker, e: ExprId, binds: []LocalValue, entry: u32
 pub fn scope_holds_param(ck: &mut Checker, env: u32) Abort!bool {
     var cvs = List(ConstValue).init(ck.alloc)
     errdefer cvs.deinit()
-    pending.env_consts(ck, env, &mut cvs)?
+    env_consts(ck, env, &mut cvs)?
     var found = false
     for cv in cvs.as_slice() {
         if cv.kind == state.CV_OPAQUE {
@@ -1314,7 +1323,7 @@ pub fn foreign_value_ok(ck: &mut Checker, v: Value, ty: TypeId, span: Span) Abor
     let msg = text_of(ck, &b)?
     b.clear()
     put(&mut b, "names code that is not compiled for the ")?
-    pending.put_target_arch(ck, &mut b)?
+    put_target_arch(ck, &mut b)?
     put(&mut b, " target")?
     let label = text_of(ck, &b)?
     b.deinit()
@@ -1427,7 +1436,7 @@ pub fn reflect_dynamic(
         state.error_full(ck, "C009", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))?
         return Ok(None)
     }
-    match pending.reflect(ck, member, t, name, span, module)? {
+    match reflect(ck, member, t, name, span, module)? {
         Some(v) => return Ok(Some(v)),
         None => {},
     }
@@ -1498,7 +1507,7 @@ pub fn definition_check(ck: &mut Checker, sym: SymId) Abort!void {
         if p.is_comptime {
             if not mem.eql(u8, ck.ast.names.get(p.name), "_") {
                 let pname = state.sym_text(ck, p.name)?
-                pending.env_define_const(ck, scope, pname, p.hygiene as i64, ConstValue {
+                env_define_const(ck, scope, pname, p.hygiene as i64, ConstValue {
                     kind: state.CV_VALUE,
                     ty: pty,
                     value: CtVal.None
@@ -1531,7 +1540,7 @@ pub fn definition_check(ck: &mut Checker, sym: SymId) Abort!void {
         }
     }
     if ok {
-        pending.check_definition_body(ck, sym, params.as_slice(), ret, scope, body)?
+        check_definition_body(ck, sym, params.as_slice(), ret, scope, body)?
     }
     params.deinit()
     let dc2 = ck.v.defn_checks -% 1
@@ -1624,4 +1633,207 @@ pub fn eval_type(ck: &mut Checker, ty: ast.NodeId, owner: TypeId, sym: SymId) Ab
     let env = state.fn_sema(ck, sym).env
     let sc: ?u32 = if env == ids.NONE { None } else { Some(env) }
     type_eval.eval_type(ck, ty, o, sc)
+}
+
+// ---- from sema.pending (8zb) ----
+
+// 8q: `Checker.type_too_large(t, span)` (8i's).
+pub fn type_too_large(ck: &mut Checker, t: TypeId, span: Span) Abort!void {
+    sema.type_eval.type_too_large(ck, t, span)
+}
+
+// TEMP(8q): `env.define(hkey(name, hygiene), ConstValue("runtime", ty))`
+// with `decl_span`.
+pub fn env_define_runtime(
+    ck: &mut Checker,
+    env: u32,
+    name: Text,
+    hygiene: i64,
+    ty: TypeId,
+    span: Span,
+) Abort!void {
+    let cv = state.ConstValue { kind: state.CV_VALUE, ty: ty, value: state.CtVal.None }
+    state.env_define(ck, state.EnvEntry {
+        scope: env,
+        name: name,
+        hygiene: hygiene,
+        cv: cv,
+        runtime: true,
+        span: span
+    })
+}
+
+// TEMP(8q): `env.define(hkey(name, hygiene), cv)` (`is_param` set).
+pub fn env_define_const(
+    ck: &mut Checker,
+    env: u32,
+    name: Text,
+    hygiene: i64,
+    cv: state.ConstValue,
+) Abort!void {
+    let sp = diagnostics.span(ids.NONE, 0, 0)
+    state.env_define(ck, state.EnvEntry {
+        scope: env,
+        name: name,
+        hygiene: hygiene,
+        cv: cv,
+        runtime: false,
+        span: sp
+    })
+}
+
+// TEMP(8q): the constants of `env` and its parents (`sc.names` walk) over
+// 8q's scope arena.
+pub fn env_consts(ck: &mut Checker, env: u32, out: &mut List(state.ConstValue)) Abort!void {
+    var sc = env
+    while sc != ids.NONE {
+        for e in ck.env_entries.as_slice() {
+            if e.scope == sc and not e.runtime {
+                match out.push(e.cv) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            }
+        }
+        sc = state.env_parent(ck, sc)
+    }
+    Ok({})
+}
+
+// TEMP(8q): a type expression's node kind (NOMINAL_*).
+pub fn type_expr_kind(ck: &Checker, node: hir.Opaque) u8 {
+    match ck.ast.get(ast.NodeId { i: node.i }) {
+        Some(n) => match n.kind {
+            ast.Kind.EnumType(_) => NOMINAL_ENUM,
+            ast.Kind.InterfaceType(_) => NOMINAL_INTERFACE,
+            _ => NOMINAL_STRUCT,
+        },
+        None => NOMINAL_STRUCT,
+    }
+}
+
+// TEMP(8q): a type expression's module (`e.module`).
+pub fn type_expr_module(ck: &Checker, m: hir.Opaque) ids.ModId { m.i }
+
+// TEMP(8q): 8i's `create_interface(node, name, module, env, ...)`.
+pub fn create_interface(
+    ck: &mut Checker,
+    te: hir.HTypeExpr,
+    name: Text,
+    module: ids.ModId,
+    env: u32,
+    span: Span,
+    part_of: u32,
+) Abort!?TypeId {
+    let o = sema.interface_create.IfaceOrigin {
+        module: module,
+        env: env,
+        exported: te.exported,
+        package_exported: te.package_exported,
+        span: Some(span),
+        sym: ids.NONE,
+        part_of: part_of,
+    }
+    Ok(Some(sema.interface_create.create_interface(ck, ast.NodeId { i: te.node.i }, name, o)?))
+}
+
+// TEMP(8q): 8i's `create_struct` / `create_enum` (nominal.charmi).
+pub fn create_nominal(
+    ck: &mut Checker,
+    te: hir.HTypeExpr,
+    is_enum: bool,
+    name: Text,
+    module: ids.ModId,
+    env: u32,
+    span: Span,
+    part_of: u32,
+    precheck_only: bool,
+) Abort!?TypeId {
+    let m = sema.nominal.Made {
+        name: name,
+        module: module,
+        env: env,
+        exported: te.exported,
+        package_exported: te.package_exported,
+        span: Some(span),
+        precheck_only: precheck_only,
+        sym: ids.NONE,
+        part_of: part_of,
+    }
+    let node = ast.NodeId { i: te.node.i }
+    if is_enum {
+        Ok(Some(sema.nominal.create_enum(ck, node, m)?))
+    } else {
+        Ok(Some(sema.nominal.create_struct(ck, node, m)?))
+    }
+}
+
+// TEMP(8q): `self.target.arch`, appended.
+pub fn put_target_arch(ck: &mut Checker, out: &mut List(u8)) Abort!void {
+    match out.extend_from_slice(targets.arch_text(ck.v.target.arch)) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// 8q: `self.reflect(member, t, name, span, span, True, False, module)`
+// through 8r's sema.reflect_check (Some: status "ok").
+pub fn reflect(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    name: []u8,
+    span: Span,
+    module: ?ids.ModId,
+) Abort!?ct.value.Value {
+    let out = sema.reflect_check.reflect(
+        ck,
+        member,
+        t,
+        Some(name),
+        span,
+        span,
+        true,
+        false,
+        module ?? ids.NONE,
+    )?
+    match out.status {
+        sema.macro_util.ReflectStatus.Ok => Ok(Some(out.value)),
+        _ => Ok(None),
+    }
+}
+
+// TEMP(8q): `BodyChecker(self, None, hfn, sym.owner)` over a fresh
+// `HFunction` with `params` and `ret`, scope `R.LocalScope(scope)`,
+// `ct_all = contains_comptime_only(ret)`, then `check_fn_body(body)`.
+pub fn check_definition_body(
+    ck: &mut Checker,
+    sym: ids.SymId,
+    params: []u32,
+    ret: TypeId,
+    scope: u32,
+    body: ast.NodeId,
+) Abort!void {
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let (qual, owner) = match x.kind {
+        resolve.SymKind.Fn(f) => (f.qual_name, f.owner),
+        _ => return Err(Abort.Internal),
+    }
+    let (dspan, is_unsafe) = match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => (n.span, d.is_unsafe),
+            _ => (n.span, false),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let pr = ck.hir().run(params)?
+    var hf = hir.new_function(qual, EMPTY, pr, ret, dspan)
+    hf.is_unsafe = is_unsafe
+    hf.owner = if owner == ids.NONE { None } else { Some(owner) }
+    hf.name_span = Some(x.name_span)
+    let hfn = ck.hir().add_fn(hf)?
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, hfn, owner, 0)
+    let r = definition_body_in(ck, &mut bc, sym, ret, scope, body, is_unsafe)
+    bc.deinit()
+    r
 }

@@ -11,6 +11,8 @@
 
 import ast
 import ast.Kind
+import ct.freeze
+import ct.value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
@@ -34,15 +36,16 @@ import sema.body.BodyChecker
 import sema.coerce as rc
 import sema.consts
 import sema.core
+import sema.ct_for
 import sema.defaults
 import sema.dyn_ifaces
 import sema.expr
 import sema.iface_build
 import sema.interfaces
+import sema.matching
 import sema.member_sigs
 import sema.methods
 import sema.paths
-import sema.pending
 import sema.signatures
 import sema.spawn_dyn
 import sema.state
@@ -54,8 +57,11 @@ import sema.state.oom
 import sema.state.say
 import sema.state.say_ty
 import sema.state.take
+import sema.stmts
 import sema.stub
 import sema.templates
+import sema.trycoalesce
+import sema.variants
 import sema.views
 import std.collections.List
 import std.heap
@@ -317,7 +323,7 @@ fn find_self_in(
     Ok(None)
 }
 
-// port-partial: sema.define_self (8t in progress: 8g's LocalScope.define is not ported; resolve's scopes bind `Self` through `pending.define_self_in`)
+// port-partial: sema.define_self (8t in progress: 8g's LocalScope.define is not ported; resolve's scopes bind `Self` through `define_self_in`)
 /// Bind `Self` for an interface's member signatures and default methods:
 /// also under the hygiene context of the expansion that wrote the
 /// interface (spec 6.4; D-199).
@@ -332,8 +338,8 @@ pub fn define_self(
         Some(i) => i.hygiene,
         None => 0,
     }
-    pending.define_self_in(ck, bc, scope, cv, 0)?
-    if hyg != 0 { pending.define_self_in(ck, bc, scope, cv, hyg)? }
+    define_self_in(ck, bc, scope, cv, 0)?
+    if hyg != 0 { define_self_in(ck, bc, scope, cv, hyg)? }
     Ok({})
 }
 
@@ -886,7 +892,7 @@ pub fn table_method(ck: &mut Checker, t: TypeId, m: u32, span: Span) Abort!?FnId
                 Some(fs) => { if fs.is_template { return Ok(None) } },
                 None => {},
             }
-            pending.use_fn_ck(ck, sym, span)?
+            use_fn_ck(ck, sym, span)?
             return Ok(templates.hfn_of(ck, sym))
         },
         None => {},
@@ -933,7 +939,7 @@ fn assoc_sym(ck: &Checker, t: TypeId, name: []u8) ?SymId {
     }
 }
 
-// port-partial: sema.Checker.table_const (8t in progress: the constant's value -> HIR is 8o's, through pending.table_const_value)
+// port-partial: sema.Checker.table_const (8t in progress: the constant's value -> HIR is 8o's, through table_const_value)
 /// The value a table of `t` holds for the constant `vm`: `t`'s own
 /// constant coerced to the member's type, else the default; a slice or
 /// aggregate as `HDeref(HStatic)`.
@@ -968,7 +974,7 @@ pub fn table_const(ck: &mut Checker, t: TypeId, vm: ViewMember, span: Span) Abor
     }
     if cv.is_none() { cv = default_value }
     let v = cv ?? return Ok(None)
-    pending.table_const_value(ck, t, vm.member, v, vm.ty, vm.static_, span)
+    table_const_value(ck, t, vm.member, v, vm.ty, vm.static_, span)
 }
 
 // port-partial: sema.Checker.ldyn_table (8t in progress: vtable_for is 8s's, through pending.vtable_for_ck)
@@ -1095,7 +1101,7 @@ fn entry_in(
     for s in [fr_sym, ub_sym] {
         if not signatures.ensure_declared(ck, s, Some(span))? { return Ok(None) }
         if templates.hfn_of(ck, s).is_none() { return Ok(None) }
-        pending.use_fn_ck(ck, s, span)?
+        use_fn_ck(ck, s, span)?
     }
     let fr = templates.hfn_of(ck, fr_sym) ?? return Ok(None)
     let ub = templates.hfn_of(ck, ub_sym) ?? return Ok(None)
@@ -1119,9 +1125,9 @@ fn entry_in(
     // name = "ldyn." + type_link_text(elem) + "." + link_spelling(str(it)) + "." + m.name
     buf.clear()
     diagnostics.add(buf, "ldyn.")?
-    pending.type_link_text_ck(ck, elem, buf)?
+    spawn_dyn.type_link_text_ck(ck, elem, buf)?
     diagnostics.add(buf, ".")?
-    pending.link_spelling_ty(ck, it, buf)?
+    spawn_dyn.link_spelling_ty(ck, it, buf)?
     diagnostics.add(buf, ".")?
     let mname = match ck.ts.members.get(vm.member as usize) {
         Some(m) => m.name,
@@ -1293,13 +1299,13 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
         _ => return Err(Abort.Internal),
     }
     let it = dyn_ifaces.body_dyn_iface(ck, bc, dc.iface, dc.linear_, n.span)? ?? {
-        pending.infer_unused_args(ck, bc, e)?
+        infer_unused_args(ck, bc, e)?
         return expr.err_expr(ck, n.span)
     }
     if dc.linear_ { return check_linear_convert(ck, bc, e, it) }
     let arg_span = ck.ast.span(dc.arg) ?? n.span
     if expr.in_comptime(bc) {
-        pending.infer_unused_args(ck, bc, e)?
+        infer_unused_args(ck, bc, e)?
         say(ck, "a `dyn ")?
         say_ty(ck, it)?
         say(ck, "` view cannot be made at compile time")?
@@ -1313,8 +1319,8 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
         state.error_full(ck, "C008", msg, Some(n.span), label, &NO_LABELS, &NO_NOTES, Some(help))?
         return expr.err_expr(ck, n.span)
     }
-    let h = pending.check_expr(ck, bc, dc.arg, None)?
-    let hty = pending.ty(ck, bc, h)
+    let h = matching.check_expr(ck, bc, dc.arg, None)?
+    let hty = trycoalesce.hty_of(ck, bc, h)
     if core.is_err(hty) { return expr.err_expr(ck, n.span) }
     if core.is_never(hty) {
         let dt = ck.ts().dyn_type(it, true)?
@@ -1404,7 +1410,7 @@ pub fn check_linear_convert(
         _ => return Err(Abort.Internal),
     }
     if expr.in_comptime(bc) {
-        pending.infer_unused_args(ck, bc, e)?
+        infer_unused_args(ck, bc, e)?
         say(ck, "a `linear dyn ")?
         say_ty(ck, it)?
         say(ck, "` cannot be made at compile time")?
@@ -1419,8 +1425,8 @@ pub fn check_linear_convert(
         return expr.err_expr(ck, n.span)
     }
     let alloc = ldyn_alloc(ck, n.span)?
-    let h = pending.check_expr(ck, bc, dc.arg, None)?
-    let hty = pending.ty(ck, bc, h)
+    let h = matching.check_expr(ck, bc, dc.arg, None)?
+    let hty = trycoalesce.hty_of(ck, bc, h)
     let al = alloc ?? return expr.err_expr(ck, n.span)
     if core.is_err(hty) { return expr.err_expr(ck, n.span) }
     let ldt = ck.ts().linear_dyn(it, Some(al))?
@@ -1611,7 +1617,7 @@ fn linear_convert_in(
         table = ldyn_table(ck, src, elem, it, span)?
         match table {
             Some(tb) => {
-                if not pending.table_features_ok(ck, bc, tb, it, elem, span)? {
+                if not table_features_ok(ck, bc, tb, it, elem, span)? {
                     return expr.err_expr(ck, span)
                 }
             },
@@ -1736,7 +1742,7 @@ fn view_convert_in(
                 say(ck, "` for this view")?
                 let msg = take(ck)?
                 let help = methods.mutability_help(ck, bc, h)?
-                let hspan = pending.hspan(ck, bc, h)
+                let hspan = stmts.hspan(ck, bc, h)
                 state.error_full(
                     ck,
                     "T006",
@@ -1786,4 +1792,149 @@ pub fn eval_const(ck: &mut Checker, sym: SymId, span: Span) Abort!u32 {
         },
         None => Ok(ids.NONE),
     }
+}
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8l): infer_unused_args (delegates to the real code)
+pub fn infer_unused_args(ck: &mut Checker, bc: &mut BodyChecker, call: ast.NodeId) Abort!void {
+    match ck.ast.get(call) {
+        Some(x) => match x.kind {
+            ast.Kind.Call(c) => variants.infer_unused_args(ck, bc, variants.Args {
+                start: c.args.start,
+                len: c.args.len
+            }),
+            _ => Ok({}),
+        },
+        None => Ok({}),
+    }
+}
+
+// TEMP(8t): 8g's `LocalScope.define("Self" / hkey("Self", hyg), cv)`.
+pub fn define_self_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    scope: u32,
+    cv: u32,
+    hygiene: u32,
+) Abort!void {
+    stub.not_ported(ck, "sema.define_self")
+}
+
+// 8k's `Checker.use_fn(sym, span)` without a body checker: a lazy member
+// of a constructed type is queued for checking (D-146).
+pub fn use_fn_ck(ck: &mut Checker, sym: u32, span: Span) Abort!void {
+    var fs = state.fn_sema(ck, sym)
+    if not fs.lazy or fs.lazy_queued or fs.is_template { return Ok({}) }
+    let owner = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.owner,
+            _ => ids.NONE,
+        },
+        None => ids.NONE,
+    }
+    if owner != ids.NONE {
+        match ck.ts.struct_of(owner) {
+            Some(st) => if st.precheck_only { return Ok({}) },
+            None => match ck.ts.enum_of(owner) {
+                Some(en) => if en.precheck_only { return Ok({}) },
+                None => {},
+            },
+        }
+    }
+    if ck.v.prechecking > 0 { return Ok({}) }
+    fs.lazy_queued = true
+    fs.first_use = span
+    state.set_fn_sema(ck, sym, fs)?
+    types.oom(ck.lazy_fns().push(sym))
+}
+
+// TEMP(8t): 8o's constant value -> table slot HIR (`table_const`'s value
+// branches: int / float / bool / static / `CT.to_hir`).
+pub fn table_const_value(
+    ck: &mut Checker,
+    t: TypeId,
+    member: u32,
+    value: u32,
+    ty: TypeId,
+    static_: bool,
+    span: Span,
+) Abort!?u32 {
+    let cv = consts.const_value_of(ck, value)
+    let v = match cv.value {
+        state.CtVal.V(x) => x,
+        _ => return Ok(None),
+    }
+    if cv.kind == state.CV_INT {
+        match ck.ts.kind(ty) {
+            Ty.Range(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            Ty.Int(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            _ => return Ok(None),
+        }
+    }
+    if cv.kind == state.CV_FLOAT {
+        match ck.ts.kind(ty) {
+            Ty.Float(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            _ => return Ok(None),
+        }
+    }
+    if cv.kind == state.CV_BOOL {
+        return Ok(Some(state.ct_to_hir(ck, v, types.BOOL, span, false)?))
+    }
+    if cv.kind != state.CV_VALUE { return Ok(None) }
+    if ct.freeze.fn_in_static(&ck.cvals, v)? {
+        let (mname, miface) = match ck.ts.members.get(member as usize) {
+            Some(m) => (m.name, m.iface),
+            None => return Err(Abort.Internal),
+        }
+        state.say(ck, "the constant `")?
+        state.say_ty(ck, miface)?
+        state.say(ck, ".")?
+        state.say_ts_text(ck, mname)?
+        state.say(ck, "` of `")?
+        state.say_ty(ck, t)?
+        state.say(
+            ck,
+            "` points to data that holds a function value, which a function table cannot hold yet",
+        )?
+        let msg = state.take(ck)?
+        let lab = state.txt(ck, "function values in static data")?
+        let _ = state.report_once(ck, "T015", msg, span, lab)?
+        return Ok(None)
+    }
+    if static_ {
+        let obj = state.static_object(ck, ty, v)?
+        let rt = ck.ts().ref_to(ty, false)?
+        let st = ck.hir().add_expr(rt, span, hir.HExprKind.Static(hir.HStatic {
+                obj: hir.Opaque { kind: ct.freeze.OPAQUE_MEMOBJECT, i: obj },
+            }))?
+        return Ok(Some(ck.hir().add_expr(ty, span, hir.HExprKind.Deref(hir.HDeref {
+                        base: st,
+                        raw_owned: false
+                    }))?))
+    }
+    if not templates.foreign_value_ok(ck, v, ty, span)? { return Ok(None) }
+    Ok(Some(state.ct_to_hir(ck, v, ty, span, true)?))
+}
+
+// TEMP(8t): 8s's `BodyChecker.table_features_ok(table, what, span)`.
+pub fn table_features_ok(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    table: u32,
+    it: TypeId,
+    elem: TypeId,
+    span: Span,
+) Abort!bool {
+    // "making a `linear dyn {it}` of `{elem}`" (sema/ct_for.charmi's).
+    var w = List(u8).init(ck.alloc)
+    errdefer w.deinit()
+    state.oom(w.extend_from_slice("making a `linear dyn "))?
+    types.write_type(&ck.ts, it, &mut w)?
+    state.oom(w.extend_from_slice("` of `"))?
+    types.write_type(&ck.ts, elem, &mut w)?
+    state.oom(w.extend_from_slice("`"))?
+    let r = sema.ct_for.table_features_ok(ck, bc, table, w.as_slice(), span)
+    w.deinit()
+    r
 }

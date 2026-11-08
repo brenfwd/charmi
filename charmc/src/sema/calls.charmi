@@ -25,6 +25,7 @@ import sema.builtins
 import sema.closures
 import sema.coerce
 import sema.coerce.ExprId
+import sema.constrained
 import sema.consts
 import sema.core
 import sema.ct_for
@@ -40,7 +41,6 @@ import sema.macro_check
 import sema.macro_util
 import sema.methods
 import sema.paths
-import sema.pending
 import sema.reflect_body
 import sema.signatures
 import sema.soft_types
@@ -583,7 +583,7 @@ pub fn check_field(
     say_text(ck, name)?
     say(ck, "`")?
     let fwhat = take(ck)?
-    if pending.constrained_misuse_text(ck, bc, st, fwhat, name_span)? {
+    if constrained_misuse_text(ck, bc, st, fwhat, name_span)? {
         return expr.err_expr(ck, sp)  // fields are no interface members (D-196)
     }
     if types.is_meta(&ck.ts, st) {
@@ -1228,7 +1228,7 @@ pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) 
         return closures.call_closure(ck, bc, e, h, cur, st, c.callee_span)
     }
     let cwhat = label(ck, bc, "calling a value")?
-    if pending.constrained_misuse_text(ck, bc, st, cwhat, c.callee_span)? {
+    if constrained_misuse_text(ck, bc, st, cwhat, c.callee_span)? {
         return give_up(ck, bc, c.args, c.span)  // phase 4g (D-199)
     }
     match call_method_of(ck, bc, st)? {
@@ -1968,7 +1968,7 @@ pub fn comptime_only_call(
     types.oom(what.extend_from_slice("evaluating this call of the comptime-only `"))?
     types.oom(what.extend_from_slice(ck.ds.get_text(fi.qual_name)))?
     types.oom(what.extend_from_slice("`"))?
-    let res = pending.finish_comptime(ck, bc, call, first, errors_before, c.span, what.as_slice())?
+    let res = untaken.finish_comptime(ck, bc, call, first, errors_before, c.span, what.as_slice())?
     what.clear()
     if not res.ok {
         what.deinit()
@@ -2427,7 +2427,7 @@ pub fn report_dropped_mentions(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId
     // L010 for an expression a constant fold drops inside a `defer` body (D-082)
     if bc.v.defer_depth == 0 or bc.defer_kws.len() == 0 { return Ok({}) }
     let kw = *(bc.defer_kws.get(bc.defer_kws.len() -% 1) ?? return Ok({}))
-    var seen = pending.SpanSet.init(ck.alloc)
+    var seen = stmts.SpanSet.init(ck.alloc)
     let dd = bc.v.defer_depth
     let r = sema.stmts.report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
     seen.deinit()
@@ -2568,7 +2568,7 @@ pub fn call_prologue(
 ) Abort!?ExprId {
     if expr.in_comptime(bc) { return Ok(None) }
     let n = ast.NodeId { i: e }
-    let msym = pending.code_callee(ck, bc, n)? ?? return Ok(None)
+    let msym = macro_body.code_callee(ck, bc, n)? ?? return Ok(None)
     match macro_check.expand_call(ck, n, msym, "Expr", bc.v.owner, bc.v.scope)? {
         Some(node) => Ok(Some(expr.check_expr(ck, bc, node, opt_ty(expected))?)),
         None => {
@@ -3098,7 +3098,7 @@ pub fn macro_brace_callee(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) 
         None => return Ok(false),
     }
     var brace = untaken.has_brace_arg(ck, bc, c)
-    let msym = pending.code_callee(ck, bc, ast.NodeId { i: base })? ?? return Ok(false)
+    let msym = macro_body.code_callee(ck, bc, ast.NodeId { i: base })? ?? return Ok(false)
     if rest_index(ck, bc, msym).is_some() and c.args.len > 0 {
         brace = true  // its arguments are code (`fmt("{}", 12)`, phase 5.1c, D-293)
     }
@@ -3158,7 +3158,7 @@ pub fn callee_features_body(
     is_intrinsic: bool,
     value: bool,
 ) Abort!bool {
-    let need = pending.fn_target_features(ck, sym)?
+    let need = fn_target_features(ck, sym)?
     if need == 0 { return Ok(true) }
     let arch = ck.v.target.arch
     let fs = state.fn_sema(ck, sym)
@@ -3169,10 +3169,10 @@ pub fn callee_features_body(
         if bc.v.dead_foreign > 0 { return Ok(true) }  // in an `if cpu_has(..)` of that architecture: never lowered
         if not value and sema.expr.in_comptime(bc) { return Ok(true) }  // the interpreter has no CPU
         if in_foreign_code(ck, bc) { return Ok(true) }
-        let fbits = need >> (pending.FOREIGN_BIT as u64)
+        let fbits = need >> (FOREIGN_BIT as u64)
         var fk: u32 = 0
         while fk < 32 and ((fbits >> (fk as u64)) & 1) == 0 { fk = fk +% 1 }
-        let fname = pending.feature_name(ck, need, pending.FOREIGN_BIT +% fk)?
+        let fname = ct_for.feature_name(ck, need, FOREIGN_BIT +% fk)?
         state.say(ck, "`")?
         state.say_text(ck, qual)?
         state.say(ck, "` needs the target feature `")?
@@ -3448,4 +3448,50 @@ pub fn self_owner(ck: &mut Checker, owner: ?TypeId, hygiene: u32) Abort!?TypeId 
     let o = owner ?? ids.NONE
     let r = macro_check.self_owner(ck, o, hygiene)
     if r == ids.NONE { Ok(None) } else { Ok(Some(r)) }
+}
+
+// ---- from sema.pending (8zb) ----
+
+// TEMP(8l): constrained_misuse_text (8l's stand-in; the owning slice replaces it)
+pub fn constrained_misuse_text(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    what: Text,
+    sp: Span,
+) Abort!bool {
+    var w = List(u8).init(ck.alloc)
+    errdefer w.deinit()
+    types.oom(w.extend_from_slice(ck.ds.get_text(what)))?
+    let r = constrained.constrained_misuse(ck, t, w.as_slice(), sp)
+    w.deinit()
+    r
+}
+
+/// Bit `FOREIGN_BIT + k` of a `fn_target_features` set: feature `k` of the
+/// other architecture's table (a name the target does not know).
+pub const FOREIGN_BIT: u32 = 32
+
+// `self.fn_target_features(sym)` as a feature bit set: bit k < 32 is
+// feature k of the target's architecture, bit 32 + k feature k of the other
+// architecture's table (charmi0 keeps names; 27 and 10 features fit).
+pub fn fn_target_features(ck: &mut Checker, sym: ids.SymId) Abort!u64 {
+    let (start, len) = declare_fns.fn_target_features(ck, sym)?
+    let arch = ck.v.target.arch
+    let other: u8 = if arch == targets.X86_64 { targets.AARCH64 } else { targets.X86_64 }
+    var m: u64 = 0
+    var i: u32 = 0
+    while i < len {
+        let t = *(ck.tf_pool.get((start +% i) as usize) ?? return Err(Abort.Internal))
+        let nm = ck.ds.pool.get(t)
+        match targets.feature_index(arch, nm) {
+            Some(k) => { m = m | (1 as u64).shl_wrapping(k) },
+            None => match targets.feature_index(other, nm) {
+                Some(k) => { m = m | (1 as u64).shl_wrapping(FOREIGN_BIT +% k) },
+                None => {},
+            },
+        }
+        i = i +% 1
+    }
+    Ok(m)
 }
