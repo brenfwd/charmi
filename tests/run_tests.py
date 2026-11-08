@@ -129,6 +129,11 @@ MAX_DETAIL_LINES = 60
 PASS = "PASS"
 FAIL = "FAIL"
 TEST_BUG = "TEST BUG"
+# `// expect-compiler: charmc` under charmi0 (phase 8za, D-1366): counted
+# apart, never as a pass.
+SKIP = "SKIP"
+# The default compiler: the frozen charmi0.
+CHARMI0 = (sys.executable, "-m", "charmi0")
 
 # Error codes reported only after code generation (`charmi0 check` stops
 # before it): a reject test expecting one is built instead (D-131).
@@ -147,7 +152,11 @@ EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
-                    "c-source", "c-bindgen")
+                    "c-source", "c-bindgen", "compiler")
+# `// expect-compiler: charmc` (phase 8za, D-1366): a case only the
+# self-hosted charmc passes (language added after charmi0 was frozen at the
+# tag charmi0-seed-1); `charmc` is the only value.
+COMPILER_VALUES = ("charmc",)
 
 # Package tests (decisions D-088, D-108).
 MANIFEST_NAME = "charmi.toml"
@@ -199,6 +208,9 @@ class Expectations:
         # architectures or OSes (`x86_64`, `aarch64`, `linux`, `macos`) and is
         # skipped (reported as passing, saying so) on a host that is none.
         self.hosts: list[str] = []
+        # `// expect-compiler: charmc` (phase 8za, D-1366): None for every
+        # compiler.
+        self.compiler: str | None = None
 
     def has_run_directives(self) -> bool:
         return self.stderr is not None or self.stdin is not None or self.has_run_args or len(self.run_env) > 0
@@ -311,6 +323,17 @@ def parse_expectations(text: str) -> Expectations:
                                     + ", ".join(HOST_NAMES) + ")")
             else:
                 exp.hosts = words
+            i += 1
+            continue
+        if name == "compiler":
+            v = rest.strip()
+            if v not in COMPILER_VALUES:
+                exp.problems.append(f"line {lineno}: malformed `// expect-compiler: charmc` (the only value is "
+                                    "`charmc`)")
+            elif exp.compiler is not None:
+                exp.problems.append(f"line {lineno}: duplicate `// expect-compiler:`")
+            else:
+                exp.compiler = v
             i += 1
             continue
         if name == "run-env":
@@ -810,7 +833,7 @@ def select(cases: list[TestCase], filters: list[str]) -> list[TestCase]:
 
 class Options:
     def __init__(self) -> None:
-        self.compiler: list[str] = [sys.executable, "-m", "charmi0"]
+        self.compiler: list[str] = list(CHARMI0)
         # Forked compiles (tests/forkserver.py) when ``compiler`` is the
         # default; None: a ``compiler`` process per compile.
         self.server: object = None
@@ -1082,6 +1105,10 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         return r, (r if also else None)
     if len(spec.exp.bindgens) > 0 and skip_bindgen():
         r = Result(case, PASS, "skipped: CHARMI_SKIP_BINDGEN=1 (needs libclang)")
+        return r, (r if also else None)
+    if spec.exp.compiler == "charmc" and tuple(opts.compiler) == CHARMI0:
+        r = Result(case, SKIP, "skipped (charmc-only): `// expect-compiler: charmc` (charmi0 is frozen at "
+                               "charmi0-seed-1)")
         return r, (r if also else None)
     why = host_skip(spec.exp)
     if why != "":
@@ -2003,9 +2030,32 @@ def unit_summary(text: str) -> str:
 # Main
 
 
+def lint_frozen_trees(root: str = ROOT) -> list[str]:
+    """`// expect-compiler:` in std/ or charmc/ (phase 8za, D-1366): both stay
+    in the language the frozen charmi0 accepts until a later seed is cut."""
+    out: list[str] = []
+    for tree in ("std", "charmc"):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, tree)):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fn in sorted(filenames):
+                if not fn.endswith(".charmi"):
+                    continue
+                path = os.path.join(dirpath, fn)
+                try:
+                    text = read_source(path)
+                except OSError:
+                    continue
+                for n, line in enumerate(text.split("\n"), 1):
+                    m = DIRECTIVE_RE.match(line)
+                    if m is not None and m.group(1) == "expect-compiler":
+                        out.append(f"{os.path.relpath(path, root)}:{n}: `// expect-compiler:` is not allowed in "
+                                   f"{tree}/, which stays in the seed language (docs/bootstrap.md)")
+    return out
+
+
 def print_result(r: Result, verbose: bool) -> None:
     print(f"{r.status:8} {r.case.name}", flush=True)
-    if r.status != PASS or verbose:
+    if (r.status != PASS and r.status != SKIP) or verbose:
         if r.detail != "":
             for line in r.detail.split("\n"):
                 print("    " + line)
@@ -2193,6 +2243,11 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
     passed = sum(1 for r in results if r.status == PASS)
     failed = sum(1 for r in results if r.status == FAIL)
     bugs = sum(1 for r in results if r.status == TEST_BUG)
+    skipped = sum(1 for r in results if r.status == SKIP)
+    if opts.lint_only:
+        for problem in lint_frozen_trees():
+            print(f"{TEST_BUG:8} {problem}")
+            bugs += 1
     ok = failed == 0 and bugs == 0 and also_ok
 
     unit_text = ""
@@ -2208,9 +2263,10 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
         ok = ok and unit_ok
 
     mode = ", lint only" if opts.lint_only else ""
+    skip_text = f", skipped (charmc-only): {skipped}" if skipped > 0 else ""
     print(
         f"\n{passed} passed, {failed} failed, {bugs} test bugs"
-        f" (of {len(results)} tests{mode}){unit_text}"
+        f" (of {len(results)} tests{mode}){skip_text}{unit_text}"
     )
     if len(results) == 0 and len(args.filters) > 0:
         print("warning: no tests matched the -k filter")

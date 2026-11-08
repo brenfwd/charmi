@@ -199,3 +199,43 @@ class CiOptionLoopTests(unittest.TestCase):
         self.assertEqual(self.loop("--charmc-full", "--bootstrap", "--keep"), "q= o= f=1 b=1 rest=--keep")
         self.assertEqual(self.loop("-x", "--charmc-only", "a b"), "q= o=1 f= b= rest=-x a b")
         self.assertEqual(self.loop(), "q= o= f= b= rest=")
+
+
+class BootstrapDocTests(unittest.TestCase):
+    """docs/bootstrap.md's fenced commands (phase 8za item 9): every
+    scripts/bootstrap.sh option they use exists, and the last bootstrap run,
+    if there is one, passed.  Nothing is rebuilt."""
+
+    def doc(self) -> str:
+        with open(os.path.join(ROOT, "docs", "bootstrap.md")) as f:
+            return f.read()
+
+    def test_commands_use_real_options(self) -> None:
+        with open(SCRIPT) as f:
+            script = f.read()
+        text = self.doc()
+        blocks = text.split("```")[1::2]
+        self.assertGreater(len(blocks), 0)
+        seen = 0
+        for block in blocks:
+            for line in block.split("\n"):
+                words = line.split()
+                if len(words) == 0 or words[0] != "scripts/bootstrap.sh":
+                    continue
+                seen += 1
+                for w in words[1:]:
+                    if w.startswith("-"):
+                        self.assertIn(f"    {w.split('=')[0]})", script, f"{w} in docs/bootstrap.md")
+        self.assertGreaterEqual(seen, 2, "the clean-clone and seed commands")
+        self.assertIn("./ci.sh --bootstrap", text)
+
+    @unittest.skipUnless(os.environ.get("CHARMC_FULL") == "1", "./ci.sh --charmc-full only")
+    def test_last_report_passed(self) -> None:
+        rep = os.path.join(ROOT, "build", "bootstrap", "report.txt")
+        if not os.path.exists(rep):
+            self.skipTest("no bootstrap run in build/bootstrap")
+        with open(rep) as f:
+            text = f.read()
+        if "bootstrap:" not in text:
+            self.skipTest("the bootstrap in build/bootstrap has not finished")
+        self.assertIn("bootstrap: PASS (stage 2 == stage 3", text)

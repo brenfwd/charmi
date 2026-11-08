@@ -31,6 +31,8 @@ class ProtocolTest(unittest.TestCase):
         result = self.c.initialize()
         caps = result["capabilities"]
         self.assertEqual(result["serverInfo"]["name"], "charmi0-lsp")
+        # The server runs on charmi0, frozen at the seed tag (phase 8za).
+        self.assertEqual(result["serverInfo"]["version"], "charmi0-seed-1")
         self.assertEqual(caps["positionEncoding"], "utf-16")
         sync = caps["textDocumentSync"]
         self.assertTrue(sync["openClose"])
@@ -216,6 +218,22 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual([d["code"] for d in diags], ["N001"])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         self.assertEqual(self.c.diagnostics_for(uri), [])
+        self.assertEqual(self.c.shutdown_and_exit(), 0)
+
+    def test_charmc_only_file_gets_an_info_diagnostic(self):
+        # A `// expect-compiler: charmc` file (phase 8za): one information
+        # diagnostic on that line, and the file is still analysed (N001).
+        self.c.initialize()
+        uri = uri_for("only.charmi")
+        diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")
+        info = [d for d in diags if d.get("severity") == 3]
+        self.assertEqual(len(info), 1, diags)
+        self.assertIn("charmc-only file", info[0]["message"])
+        self.assertIn("charmi0-seed-1", info[0]["message"])
+        self.assertEqual(info[0]["range"]["start"]["line"], 0)
+        self.assertIn("N001", [d.get("code") for d in diags])
+        diags = self.c.open(uri_for("plain.charmi"), "pub fn main() i32 { 0 }\n")
+        self.assertEqual(diags, [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
 

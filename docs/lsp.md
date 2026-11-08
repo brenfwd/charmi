@@ -552,6 +552,11 @@ handy way to poke the server by hand.
 
 ## Limitations
 
+* **Language level.** The server and the formatter run on `charmi0`, which is frozen at the tag
+  `charmi0-seed-1` (docs/bootstrap.md).  Language that only `charmc` accepts is not understood: such a file
+  (marked `// expect-compiler: charmc`) gets one information diagnostic saying its diagnostics may be wrong, and
+  is still analysed; `charmi0 fmt` notes the freeze when it meets a syntax error.  `serverInfo.version` is
+  `charmi0-seed-1`.  Porting both to `charmc` is a Phase 10 item.
 * Rename stays within the current document (renaming a `pub` item does not
   update other files that use it, an item of another module is refused, and
   the rename conflict check only sees this file); diagnostics whose primary

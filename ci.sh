@@ -130,6 +130,11 @@ while [ "$n" -gt 0 ]; do
     esac
 done
 
+# charmi0 is frozen at the tag charmi0-seed-1 (phase 8za, D-1366, D-1367):
+# every commit since the tag that changes charmi0/ carries a `Seed-fix:`
+# (or, for lsp/ and fmt/ only, `Tooling-fix:`) trailer, in every tier.
+python3 -I tools/check_frozen.py || exit 1
+
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
 # and 3 built by charmc, which must be byte-identical), then the corpus
@@ -305,6 +310,26 @@ if [ -z "$quick" ] && [ "$jobs" -gt 1 ]; then
     export CHARMI_JOBSERVER
 fi
 
+# fmt_check: `charmi0 fmt --check` over the formatted trees (phase 5.2,
+# D-311), without the `// expect-compiler: charmc` files: charmi0's
+# formatter is frozen at charmi0-seed-1 (phase 8za, D-1369).
+FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc"
+fmt_check() {
+    # shellcheck disable=SC2086
+    only=$(grep -rl --include='*.charmi' --exclude-dir='.*' --exclude-dir=node_modules \
+        '^// expect-compiler: charmc' $FMT_TREES)
+    if [ -z "$only" ]; then
+        echo "fmt: 0 charmc-only files skipped"
+        # shellcheck disable=SC2086
+        uv run charmi0 fmt --check $FMT_TREES
+        return
+    fi
+    echo "fmt: $(echo "$only" | wc -l) charmc-only files skipped"
+    # shellcheck disable=SC2086
+    grep -rL --include='*.charmi' --exclude-dir='.*' --exclude-dir=node_modules \
+        '^// expect-compiler: charmc' $FMT_TREES | xargs uv run charmi0 fmt --check
+}
+
 stages=""
 # start NAME LABEL COMMAND...: run COMMAND in the background into NAME's log
 # (one stage at a time when CHARMI_CI_JOBS=1).
@@ -332,7 +357,7 @@ if [ -n "$charmc_stages" ]; then
 fi
 if [ -n "$charmc_only" ]; then
     start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_harness tests.unit.test_dumps
-    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt charmc
+    start fmt "fmt --check" fmt_check
 elif [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     start std "std -O0" uv run charmi0 test std
@@ -381,7 +406,7 @@ else
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,
     # tests/out/) are never walked.
-    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt charmc
+    start fmt "fmt --check" fmt_check
     # Phase 8a (D-479): std.llvm against the pinned LLVM 22.1 (skipped, and
     # passing, without it; tools/ci_llvm.sh).
     start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}

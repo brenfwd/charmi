@@ -13,19 +13,28 @@ byte-identical: the output no longer depends on which compiler produced the comp
 
 ## Prerequisites
 
-* Python 3.12 and [uv](https://docs.astral.sh/uv/) (for `charmi0`; `uv sync` once, network only for a cold cache).
-* The pinned static LLVM that `tools/llvm_config.py` finds (decisions of phase 8a/8w); `charmc` links it
-  statically through `--link-arg` words printed by `tools/llvm_config.py --link static`.
-* A C compiler for the link: `$CC`, else `clang`, else `cc`.
-* Verified on x86_64 Linux. aarch64 Linux is expected to work but unverified; macOS is deferred.
-* About 8 GB of memory: stage 1 (`charmi0` building `charmc`) peaks at 6.2 GB, stages 2 and 3 at 2.4 GB (-O0).
+* Python 3.12 and [uv](https://docs.astral.sh/uv/) for `charmi0`; `uv sync` installs llvmlite 0.50.0 (the network is
+  needed only for a cold uv cache; `uv sync --offline` works afterwards).
+* LLVM 22.1 with its static component libraries, found by `tools/llvm_config.py` (D-470: `CHARMI_LLVM_CONFIG`,
+  `llvm-config-22` on PATH, or `~/.local/opt/llvm-22`).  The reference host uses upstream 22.1.0, the version
+  llvmlite 0.50.0 carries.  `CHARMI_LLVM_FALLBACK=21` takes 21.1.8 instead: charmc then builds and bootstraps, but
+  its objects are not comparable with charmi0's (the divergence classes of D-470).  `charmc` links LLVM
+  statically through the `--link-arg` words printed by `tools/llvm_config.py --link static`.
+* A C compiler for the link: `$CC`, else `clang`, else `cc`.  `zig cc` also works as `$CC`.
+* Verified on x86_64 Linux.  aarch64 Linux is expected to work but has not been verified; macOS is deferred.
+* About 8 GB of memory: stage 1 (`charmi0` building `charmc`) peaks at 6.2 GB, and stages 2 and 3 at 2.4 GB (-O0).
 
 ## From a clean clone
 
 ```
 uv sync
 scripts/bootstrap.sh --level O0
+./ci.sh --bootstrap
 ```
+
+The first command installs charmi0's dependencies.  The second builds the three stages and compares stages 2 and 3
+with `cmp`.  The third does the same at -O0 and then runs tests/run, tests/reject and tests/test under the stage-2
+`charmc`.
 
 `scripts/bootstrap.sh` builds stage 1 with `charmi0` (8b's cache in `build/charmc/<hash>/charmc`, reused when
 `charmc/`, `std/` and `charmi0/` are unchanged), then stages 2 and 3 into `build/bootstrap/stage2` and
@@ -57,6 +66,50 @@ the same run) differs. If the IR differs, the difference is in the front end or 
 `charmc.ll` files and find the first differing function. If the IR is identical, it is in code generation or the
 link.
 
+## The freeze: charmi0 is the seed
+
+The annotated tag `charmi0-seed-1` names the seed tree: `charmi0/`, `charmc/` and `std/` as they were when the
+freeze was cut.  From then on:
+
+* `charmi0/`, apart from `lsp/` and `fmt/`, changes only to keep the seed building, or to fix a wrong-code or
+  crash bug that the seed build hits.  Such a commit carries a `Seed-fix: REASON` trailer.
+* `charmi0/lsp/` and `charmi0/fmt/` (the language server and the formatter, which still run on charmi0) take bug
+  fixes with a `Tooling-fix: REASON` trailer (a `Seed-fix` trailer is accepted too).
+* Language work, new error codes and new language decisions go to `charmc` only.  A test that only `charmc`
+  passes carries `// expect-compiler: charmc`: charmi0 runs count it as `skipped (charmc-only)`, never as a pass.
+* `charmc/` and `std/` stay in the language the seed accepts (the CI's charmi0 build of charmc and `charmi0 test
+  std` check this), until a later seed is cut.
+
+`tools/check_frozen.py` enforces the trailers on every commit since the tag, in every CI tier.  It warns about
+uncommitted `charmi0/` changes.  With `--table` it prints the table below, and the check fails when the
+committed table is out of date.
+
+<!-- seed-fix table (tools/check_frozen.py --table) -->
+| trailer | reason | commit |
+|---|---|---|
+| (none yet) | | |
+<!-- end seed-fix table -->
+
+## Cutting a later seed
+
+Once `charmc` must use a feature that `charmi0` lacks, cut a new seed from a `charmc` that built itself:
+
+```
+scripts/bootstrap.sh --level O2 --stage1 PATH/TO/previous-seed-charmc --out build/seed-N
+```
+
+If stage 2 and stage 3 match, `build/seed-N/stage3/charmc` is `charmc-seed-N`.  Tag the commit `charmc-seed-N`
+and keep the binary, or its recipe, where the next bootstrap can find it.  The chain is charmi0-seed-1, then
+charmc-seed-2, then charmc-seed-3 and so on.  After that, `charmi0` is needed only to rebuild seed 1 from
+source.  No such seed has been cut yet.
+
+## Packagers
+
+The identity check holds only with the pinned static LLVM (22.1.0) and the controls above.  A distribution build
+against a shared or different LLVM produces a working `charmc` whose bytes differ from the reference.  Stage 2 ==
+stage 3 still holds within that build, since both stages link the same LLVM.
+
 ## Measurements
 
-See decisions D-1361 for the first fixed point (2026-11-08) and its wall times and memory.
+See D-1361 for the first fixed point (2026-11-08), D-1363 to D-1365 for the -O2, -g, moved-checkout and
+repeated runs and their wall times and memory.

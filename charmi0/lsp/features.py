@@ -2766,6 +2766,26 @@ def diagnostic_message(d: object) -> str:
     return msg
 
 
+CHARMC_ONLY_RE = re.compile(r"^[ \t]*//[ \t]*expect-compiler[ \t]*:[ \t]*charmc[ \t]*$", re.MULTILINE)
+
+
+def charmc_only_diagnostic(li: LineIndex) -> dict | None:
+    """An information diagnostic on a `// expect-compiler: charmc` line: the
+    file uses language that only charmc accepts, and the server runs on charmi0,
+    frozen at charmi0-seed-1 (phase 8za; docs/bootstrap.md).  The file is still
+    analysed."""
+    m = CHARMC_ONLY_RE.search(li.text)
+    if m is None:
+        return None
+    return {
+        "range": li.range_of(m.start(), m.end()),
+        "severity": 3,
+        "source": "charmi0",
+        "message": "charmc-only file: the language server runs on charmi0 (frozen at charmi0-seed-1), "
+                   "so its diagnostics here may be wrong (docs/bootstrap.md)",
+    }
+
+
 def to_lsp_diagnostic(d: object, own_path: str, own_file: object, li: LineIndex,
                       other_index: dict) -> dict:
     """Convert a ``diagnostics.Diagnostic``.  Spans in other files (imported

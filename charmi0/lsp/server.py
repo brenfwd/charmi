@@ -46,7 +46,8 @@ from .documents import DocumentStore, ParamsError, TextDocument, path_to_uri, ur
 from .index import build_index
 
 SERVER_NAME = "charmi0-lsp"
-SERVER_VERSION = "0.1.0"
+# The server runs on charmi0, frozen at this tag (docs/bootstrap.md, phase 8za).
+SERVER_VERSION = "charmi0-seed-1"
 
 DEFAULT_DELAY = 0.2
 MAX_DELAY_MS = 60_000  # larger diagnosticsDelayMs values are clamped
@@ -670,6 +671,9 @@ class Server:
                 out.append(F.to_lsp_diagnostic(d, a.path, a.source, doc.index, others))
             except Exception:
                 self.log("cannot convert a diagnostic:\n" + traceback.format_exc(), 2)
+        note = F.charmc_only_diagnostic(doc.index)
+        if note is not None:
+            out.append(note)
         params = {"uri": doc.uri, "diagnostics": out}
         if isinstance(doc.version, int):
             params["version"] = doc.version

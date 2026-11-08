@@ -83,6 +83,12 @@ def parse(argv: list[str]) -> Options:
     return o
 
 
+# charmi0, and so its formatter, is frozen at the tag charmi0-seed-1 (phase 8za):
+# a syntax error may be language that only charmc accepts.
+FROZEN_NOTE = ("note: charmi0 fmt is frozen at charmi0-seed-1; syntax added later is not supported "
+               "(docs/bootstrap.md)\n")
+
+
 def walk_dir(d: str, out: list[str], seen: set[str]) -> None:
     """The ``*.charmi`` files below ``d``, sorted; dot-directories,
     ``node_modules`` and symlinked directories are skipped."""
@@ -206,6 +212,7 @@ class Run:
         if r.status == SYNTAX:
             sys.stderr.write(render_diags(r.diags, self.opts.error_format))
             sys.stderr.write(f"error: {path} not formatted: it has syntax errors\n")
+            sys.stderr.write(FROZEN_NOTE)
             self.bump(1)
             return False
         if r.status == LONE_CR:

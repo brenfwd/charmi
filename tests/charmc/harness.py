@@ -357,12 +357,26 @@ class Case:
         return [os.path.relpath(self.path, ROOT)]
 
 
+def charmc_only(path: str) -> bool:
+    """The case's entry file says `// expect-compiler: charmc`: language the
+    frozen charmi0 does not accept, so it has no parity reference and is
+    checked only against its own expectations (run_tests.py)."""
+    import run_tests  # noqa: E402
+    try:
+        with open(path, encoding="utf-8") as f:
+            return run_tests.parse_expectations(f.read()).compiler == "charmc"
+    except OSError:
+        return False
+
+
 def corpus_cases() -> list[Case]:
     """tests/run, tests/reject and tests/test (run_tests.py's discovery) and
     every std module."""
     import run_tests  # noqa: E402
     out: list[Case] = []
     for tc in run_tests.discover(run_tests.TESTS_DIR):
+        if charmc_only(tc.path):
+            continue  # no charmi0 reference exists (phase 8za, D-1368)
         c = Case(tc.name, tc.kind, tc.path, tc.cwd)
         if tc.multi:
             c.package = True

@@ -98,6 +98,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[S", r.stderr)
         self.assertIn("error: bad.charmi not formatted: it has syntax errors\n", r.stderr)
+        self.assertIn("note: charmi0 fmt is frozen at charmi0-seed-1; syntax added later is not supported "
+                      "(docs/bootstrap.md)\n", r.stderr)
         self.assertEqual(self.read(p), "fn main( {\n")
         self.assertEqual(self.read(q), PRETTY, "the other files are still processed")
         r = run(["--error-format=short", "bad.charmi"], self.dir)

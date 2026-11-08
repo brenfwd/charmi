@@ -758,6 +758,65 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertEqual(rt.run_case(c, self.opts).status, rt.PASS)
 
 
+class ExpectCompilerTests(unittest.TestCase):
+    """`// expect-compiler: charmc` (phase 8za, D-1366)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def case(self, kind: str, name: str, text: str) -> rt.TestCase:
+        path = os.path.join(self.dir, kind, name)
+        write(path, text)
+        return rt.TestCase(kind, path, self.dir)
+
+    def test_parse(self):
+        exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-exit: 0\n")
+        self.assertEqual(exp.problems, [])
+        self.assertEqual(exp.compiler, "charmc")
+        self.assertIsNone(rt.parse_expectations("// expect-exit: 0\n").compiler)
+
+    def test_bad_value_and_duplicate(self):
+        exp = rt.parse_expectations("// expect-compiler: charmi0\n// expect-exit: 0\n")
+        self.assertTrue(any("the only value is `charmc`" in p for p in exp.problems), exp.problems)
+        exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-compiler: charmc\n")
+        self.assertTrue(any("duplicate `// expect-compiler:`" in p for p in exp.problems), exp.problems)
+
+    def test_skipped_under_charmi0_not_passed(self):
+        # The default compiler (charmi0) never compiles it: the case is
+        # skipped, also a reject case, and counted apart from the passes.
+        opts = rt.Options()
+        for kind, text in (("run", "// expect-compiler: charmc\n// expect-output:\n// hi\nnot charmi\n"),
+                           ("reject", "// expect-compiler: charmc\n// expect-error: S001 at line 3\n"
+                                      "bad ( // <- S001\n")):
+            r = rt.run_case(self.case(kind, "only.charmi", text), opts)
+            self.assertEqual(r.status, rt.SKIP, r.detail)
+            self.assertIn("skipped (charmc-only)", r.detail)
+
+    def test_run_by_another_compiler(self):
+        fake = os.path.join(self.dir, "fake_charmc.py")
+        write(fake, FAKE_COMPILER)
+        opts = rt.Options()
+        opts.compiler = [sys.executable, fake]
+        opts.compile_timeout = 60.0
+        opts.run_timeout = 30.0
+        c = self.case("run", "only.charmi", "// expect-compiler: charmc\n// expect-output:\n// hi\n\n"
+                                            "// fake-stdout: hi\n")
+        r = rt.run_case(c, opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+
+    def test_lint_rejects_it_in_std_and_charmc(self):
+        write(os.path.join(self.dir, "std", "a.charmi"), "// expect-compiler: charmc\npub fn f() void {}\n")
+        write(os.path.join(self.dir, "charmc", "src", "b.charmi"), "pub fn g() void {}\n")
+        problems = rt.lint_frozen_trees(self.dir)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("std/a.charmi:1: `// expect-compiler:` is not allowed in std/", problems[0])
+        self.assertEqual(rt.lint_frozen_trees(rt.ROOT), [])
+
+
 class CorpusLintTests(unittest.TestCase):
     """Every real test file has well-formed headers and matching markers."""
 

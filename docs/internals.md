@@ -1,6 +1,10 @@
-# charmi0 internals: stage contracts
+# Compiler internals: stage contracts (charmi0 and charmc)
 
 This document is the contract between the stages of the bootstrap compiler.
+`charmc` (`charmc/src`) ports the same stages and keeps their contracts; where it
+differs, its section says so.  `charmi0` is frozen at the tag `charmi0-seed-1`
+(see "Freeze and seed" below and docs/bootstrap.md): new stages and contracts land
+in `charmc` only.
 The language itself is defined by the spec (`docs/spec.md`); deviations and
 gap-filling rules live in `docs/decisions.md`. When this file and the code
 disagree, fix one of them in the same change.
@@ -4245,6 +4249,18 @@ Python behaviour charmi0 relies on and is checked against goldens written by cha
 | `sort` | `sorted` / `list.sort` (stable, keys through a context) |
 | `intern` | names to dense ids in first-seen order (FxHash, D-604) |
 | `golden` | test helper: reading the goldens |
+
+## Freeze and seed (phase 8za; D-1366..D-1370)
+
+* The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`).  After it, `charmi0/` outside
+  `lsp/` and `fmt/` takes only `Seed-fix: REASON` commits (keeping the seed building, or a wrong-code or crash bug
+  the seed build hits); `lsp/` and `fmt/` take `Tooling-fix: REASON` bug fixes.  `tools/check_frozen.py` checks
+  the trailers in every CI tier and keeps docs/bootstrap.md's Seed-fix table current.
+* `// expect-compiler: charmc` (tests/run_tests.py): a case only charmc passes.  Under charmi0 it is counted as
+  `skipped (charmc-only)`, never as a pass; `--lint` rejects the directive in std/ and charmc/ (they stay in the
+  seed language) and any value other than `charmc`.  The `fmt` stage leaves such files out.
+* The differential harness keeps comparing the two compilers on the corpus as it stands; a `Seed-fix` that changes a
+  parity result records it in tests/charmc/divergences.txt in the same commit.
 
 ## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
 

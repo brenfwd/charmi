@@ -2,6 +2,8 @@
 
 > git HEAD of 2026-11-01 (after slice 5.1b). `docs/spec.md` wins on design; where it differs from the compiler, this file follows the compiler (`docs/decisions.md` D-NNN, code, tests). Every code block compiles with `charmi0`; its result follows it.
 
+> `charmi0` is frozen at the tag `charmi0-seed-1` (docs/bootstrap.md); the self-hosted `charmc` (`charmc/`) takes the same commands (`build`, `run`, `test`, `check`) and is where language changes land. The commands below use `charmi0`, which also has `fmt`, `bindgen`, `audit` and the language server.
+
 ## 1. Model
 - AOT systems language, LLVM backend, bootstrap compiler `charmi0` (Python). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
   - **Linear types**: consumed exactly once on every path; no implicit drop.

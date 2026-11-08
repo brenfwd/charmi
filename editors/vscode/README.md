@@ -52,7 +52,8 @@ language of this repository:
   other non-call `) {` would open a region), and a head whose first `{` is a
   block inside the head (`if { a } == b {`).
 * **Language server** client for `python -m charmi0.lsp` (see
-  `docs/lsp.md`): diagnostics exactly as `charmi0 check`
+  `docs/lsp.md`; it runs on `charmi0`, frozen at `charmi0-seed-1`, so language
+  added later in `charmc` is not understood): diagnostics exactly as `charmi0 check`
   reports them (with error codes and related locations), hover with types and
   linear/free kinds, go to definition, references, rename, document symbols,
   completion (including members after `.`, and module paths and item names
