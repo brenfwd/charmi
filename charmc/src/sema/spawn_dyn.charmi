@@ -10,23 +10,28 @@ import diagnostics.Abort
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids
 import ids.SymId
 import ids.TypeId
 import macros
 import resolve
 import sema.body.BodyChecker
+import sema.consts
 import sema.core
+import sema.generics.member_name
 import sema.helpers
 import sema.iface_build
 import sema.items
+import sema.linear_dyn
+import sema.methods
+import sema.pending
 import sema.send
 import sema.signatures
 import sema.state
 import sema.state.Checker
 import sema.state.oom
-import sema.stub8s
-import sema.stub8s.SpawnBind
+import sema.template_call.SpawnBind
 import std.collections.List
 import std.mem
 import types
@@ -310,7 +315,7 @@ pub fn check_spawn_closure(
     }
     if ok and stack >= 0 {
         match info.call {
-            Some(call) => stub8s.add_thread_entry(ck, call, stack, at, kind)?,
+            Some(call) => add_thread_entry(ck, call, stack, at, kind)?,
             None => {},
         }
     }
@@ -376,7 +381,7 @@ pub fn check_fiber_closure(
     }
     if stack >= 0 {
         match info.call {
-            Some(call) => stub8s.add_thread_entry(ck, call, stack, at, "fiber")?,
+            Some(call) => add_thread_entry(ck, call, stack, at, "fiber")?,
             None => {},
         }
     }
@@ -472,12 +477,12 @@ pub fn vtable_for(ck: &mut Checker, t: TypeId, it: TypeId, span: Span) Abort!?u3
     if ck.vtable_failed.contains(&key) {
         return Ok(None)
     }
-    let tbl = stub8s.vtable_new(ck, t, it)?
+    let tbl = vtable_new(ck, t, it)?
     match ck.vtables().insert(key, tbl) {
         Ok(_) => {},
         Err(_) => return Err(Abort.Internal),
     }
-    var ok = stub8s.vtable_fill_slots(ck, tbl, t, it, span)?
+    var ok = vtable_fill_slots(ck, tbl, t, it, span)?
     var embeds = List(TypeId).init(ck.alloc)
     errdefer embeds.deinit()
     match ck.ts.iface_of(it) {
@@ -486,7 +491,7 @@ pub fn vtable_for(ck: &mut Checker, t: TypeId, it: TypeId, span: Span) Abort!?u3
     }
     for emb in embeds.as_slice() {
         match vtable_for(ck, t, emb, span)? {
-            Some(sub) => stub8s.vtable_add_embed(ck, tbl, sub)?,
+            Some(sub) => vtable_add_embed(ck, tbl, sub)?,
             None => { ok = false },
         }
     }
@@ -500,7 +505,147 @@ pub fn vtable_for(ck: &mut Checker, t: TypeId, it: TypeId, span: Span) Abort!?u3
         }
         return Ok(None)
     }
-    stub8s.vtable_complete(ck, tbl, t, it)?
+    vtable_complete(ck, tbl, t, it)?
     oom(ck.vtable_list().push(tbl))?
     Ok(Some(tbl))
+}
+
+// ---- from sema.stub8s (8zb) ----
+
+// `call.thread_entries.append((stack, span, kind))` on the closure's call
+// function (kept in `Hir.thread_entries` with the function's id).
+pub fn add_thread_entry(
+    ck: &mut Checker,
+    call: u32,
+    stack: i64,
+    span: Span,
+    kind: []u8,
+) Abort!void {
+    let k = state.txt(ck, kind)?
+    let st = u64.try_from(stack) ?? 0
+    let _ = ck
+        .hir()
+        .add_thread_entry(hir.ThreadEntry { stack: st, call: span, kind: k, func: call })?
+    Ok({})
+}
+
+// From sema.Checker.vtable_for: `view_layout(it)` and the table record
+// `hir.HVTable(t, it, "vtable." + type_link_text(t) + "." +
+// link_spelling(str(it)))`.
+pub fn vtable_new(ck: &mut Checker, t: TypeId, it: TypeId) Abort!u32 {
+    let _ = sema.linear_dyn.view_layout(ck, it)?
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    state.oom(b.extend_from_slice("vtable."))?
+    sema.pending.type_link_text_ck(ck, t, &mut b)?
+    state.oom(b.push(46))?
+    sema.pending.link_spelling_ty(ck, it, &mut b)?
+    let name = ck.ds().text(b.as_slice())
+    b.deinit()
+    ck.hir().add_vtable(hir.HVTable {
+            concrete: t,
+            iface: it,
+            name: name?,
+            methods: hir.NO_IDS,
+            method_names: hir.NO_TEXTS,
+            consts: hir.NO_IDS,
+            const_names: hir.NO_TEXTS,
+            embeds: hir.NO_IDS,
+            complete: false,
+            consumers: hir.NO_IDS,
+            consumer_names: hir.NO_TEXTS,
+            has_consumers: false,
+        })
+}
+
+// From sema.Checker.vtable_for: the method slots (`table_method`) and the
+// constant slots (`table_const`); false after an error (reported).
+pub fn vtable_fill_slots(ck: &mut Checker, tbl: u32, t: TypeId, it: TypeId, span: Span) Abort!bool {
+    let info = sema.linear_dyn.view_layout(ck, it)?
+    var vms = List(state.ViewMember).init(ck.alloc)
+    errdefer vms.deinit()
+    var i: u32 = 0
+    while i < info.len {
+        let vm = *(ck.view_members.get((info.start +% i) as usize) ?? return Err(Abort.Internal))
+        i = i +% 1
+        if vm.has_sig and
+            vm.slot != ids.NONE and
+            (vm.reason as usize) == (state.Reason.Slot as usize) {
+            state.oom(vms.push(vm))?
+        }
+    }
+    var ok = true
+    var mfns = List(u32).init(ck.alloc)
+    errdefer mfns.deinit()
+    var mnames = List(Text).init(ck.alloc)
+    errdefer mnames.deinit()
+    var cvals = List(u32).init(ck.alloc)
+    errdefer cvals.deinit()
+    var cnames = List(Text).init(ck.alloc)
+    errdefer cnames.deinit()
+    for vm in vms.as_slice() {
+        let name = member_name(ck, vm.member)?
+        if vm.is_fn {
+            match sema.linear_dyn.table_method(ck, t, vm.member, span)? {
+                Some(f) => {
+                    state.oom(mfns.push(f))?
+                    state.oom(mnames.push(name))?
+                },
+                None => { ok = false },
+            }
+        }
+    }
+    for vm in vms.as_slice() {
+        let name = member_name(ck, vm.member)?
+        if not vm.is_fn {
+            match sema.linear_dyn.table_const(ck, t, vm, span)? {
+                Some(h) => {
+                    state.oom(cvals.push(h))?
+                    state.oom(cnames.push(name))?
+                },
+                None => { ok = false },
+            }
+        }
+    }
+    vms.deinit()
+    let mr = ck.hir().run(mfns.as_slice())?
+    let mn = ck.hir().text_run(mnames.as_slice())?
+    let cr = ck.hir().run(cvals.as_slice())?
+    let cn = ck.hir().text_run(cnames.as_slice())?
+    mfns.deinit()
+    mnames.deinit()
+    cvals.deinit()
+    cnames.deinit()
+    let v = ck.hir().vtable_mut(tbl) ?? return Err(Abort.Internal)
+    v.methods = mr
+    v.method_names = mn
+    v.consts = cr
+    v.const_names = cn
+    Ok(ok)
+}
+
+/// `tbl.embeds.append(sub)`.
+pub fn vtable_add_embed(ck: &mut Checker, tbl: u32, sub: u32) Abort!void {
+    let old = match ck.hir.vtable(tbl) {
+        Some(v) => v.embeds,
+        None => return Err(Abort.Internal),
+    }
+    var xs = List(u32).init(ck.alloc)
+    errdefer xs.deinit()
+    state.oom(xs.extend_from_slice(ck.hir.ids_of(old)))?
+    state.oom(xs.push(sub))?
+    let r = ck.hir().run(xs.as_slice())?
+    xs.deinit()
+    let v = ck.hir().vtable_mut(tbl) ?? return Err(Abort.Internal)
+    v.embeds = r
+    Ok({})
+}
+
+/// `tbl.complete = True; it.view_types.append(t)` (D-203).
+pub fn vtable_complete(ck: &mut Checker, tbl: u32, t: TypeId, it: TypeId) Abort!void {
+    match ck.hir().vtable_mut(tbl) {
+        Some(v) => { v.complete = true },
+        None => return Err(Abort.Internal),
+    }
+    ck.ts().add_view_type(it, t)
 }

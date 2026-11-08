@@ -11,21 +11,27 @@ import diagnostics
 import diagnostics.Abort
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import hir.FnId
 import ids
+import ids.ModId
 import ids.SymId
 import ids.TypeId
+import resolve
 import sema.declare_fns
 import sema.fnbody
 import sema.generics
+import sema.generics.default_key_into
+import sema.generics.intern_key
 import sema.interfaces
+import sema.interfaces.SelfKind
 import sema.member_sigs
+import sema.member_sigs.MemberSig
 import sema.signatures
 import sema.state
 import sema.state.Checker
 import sema.state.SpanText
 import sema.state.oom
-import sema.stub8s
 import sema.templates
 import std.collections.List
 import std.mem
@@ -168,7 +174,7 @@ pub fn default_template(ck: &mut Checker, m: u32) Abort!SymId {
     ck.ds().push(".")?
     state.push_types_text(ck, mb.name)?
     let qual = ck.ds().since(mk)
-    let tmpl = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, qual, exported, pkg)?
+    let tmpl = new_fn_sym(ck, ast.NodeId { i: d }, module, qual, exported, pkg)?
     match ck.default_templates().insert(key2(d, di), tmpl) {
         Ok(_) => Ok(tmpl),
         Err(_) => Err(Abort.Internal),
@@ -192,7 +198,7 @@ pub fn check_default_method(
     var exempt = List(Text).init(ck.alloc)
     errdefer exempt.deinit()
     if not generics.assert_free_shadowed(ck, tmpl)? {
-        stub8s.leading_assert_free(ck, ast.NodeId { i: d }, &mut exempt)?
+        generics.leading_assert_free(ck, ast.NodeId { i: d }, &mut exempt)?
     }
     let self_free = has_text(ck, exempt.as_slice(), "Self")
     let sp = ck.ts().new_param("Self", not self_free)?
@@ -210,8 +216,8 @@ pub fn check_default_method(
         Some(s) => s.name,
         None => diagnostics.EMPTY,
     }
-    let inst = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, qual, false, false)?
-    stub8s.bind_self(ck, inst, sp, None, it)?
+    let inst = new_fn_sym(ck, ast.NodeId { i: d }, module, qual, false, false)?
+    bind_self(ck, inst, sp, None, it)?
     var f = state.fsema(ck, inst)
     f.template = tmpl
     f.precheck = true
@@ -223,7 +229,9 @@ pub fn check_default_method(
         if not has_text(ck, exempt.as_slice(), ck.ts.text(name)) { oom(lin.push(name))? }
     }
     if not self_free { oom(lin.push(self_name))? }
-    let binds: [1]stub8s.Bind = [stub8s.Bind { name: self_name, kind: stub8s.BIND_TYPE, ty: sp }]
+    let binds: [1]generics.Bind = [
+        generics.Bind { name: self_name, kind: generics.BIND_TYPE, ty: sp }
+    ]
     generics.run_definition_check(ck, inst, lin.as_slice(), &binds, ids.NONE, full)?
     lin.deinit()
     exempt.deinit()
@@ -246,7 +254,7 @@ pub fn default_instance(ck: &mut Checker, m: u32, t: TypeId, span: Span) Abort!?
     let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
     let d = mb.default_decl ?? return Err(Abort.Internal)
     let di = mb.default_iface ?? return Err(Abort.Internal)
-    let key = stub8s.default_instance_key(ck, d, di, t)?
+    let key = default_instance_key(ck, d, di, t)?
     match ck.default_instances.get(&key) {
         Some(found) => {
             if templates.hfn_of(ck, found).is_none() and
@@ -254,14 +262,14 @@ pub fn default_instance(ck: &mut Checker, m: u32, t: TypeId, span: Span) Abort!?
                 return Ok(None)
             }
             if ck.v.prechecking == 0 {
-                stub8s.check_deferred_if_needed(ck, found, span)?
+                check_deferred_if_needed(ck, found, span)?
             }
             return Ok(Some(found))
         },
         None => {},
     }
-    if ck.instantiating.len() >= stub8s.MAX_INSTANCE_DEPTH {
-        stub8s.depth_error(ck, span)?
+    if ck.instantiating.len() >= MAX_INSTANCE_DEPTH {
+        depth_error(ck, span)?
         return Ok(None)
     }
     let tmpl = default_template(ck, m)?
@@ -279,11 +287,11 @@ pub fn default_instance(ck: &mut Checker, m: u32, t: TypeId, span: Span) Abort!?
     state.push_type(ck, t)?
     ck.ds().push(")")?
     let display = ck.ds().since(mk)
-    let inst = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, display, is_pub, pkg)?
+    let inst = new_fn_sym(ck, ast.NodeId { i: d }, module, display, is_pub, pkg)?
     var f = state.fsema(ck, inst)
     f.template = tmpl
     state.set_fsema(ck, inst, f)?
-    stub8s.bind_self(ck, inst, t, Some(di), di)?
+    bind_self(ck, inst, t, Some(di), di)?
     templates.default_instance_names(ck, inst, tmpl, t, display, span, key)?
     let pre = generics.precheck_only_fn(ck, inst)?
     var g = state.fsema(ck, inst)
@@ -311,13 +319,13 @@ fn default_instance_body(ck: &mut Checker, inst: SymId, m: u32, t: TypeId, pre: 
         Some(sig) => {
             let k = sig.self_kind
             sig.deinit()
-            stub8s.set_fn_self_kind(ck, inst, k)?
+            generics.set_fn_self_kind(ck, inst, k)?
         },
         None => {},
     }
     match templates.hfn_of(ck, inst) {
         Some(_) => if ck.v.prechecking > 0 and not pre {
-            stub8s.set_body_deferred(ck, inst)
+            set_body_deferred(ck, inst)
         } else {
             templates.set_fn_instance_notes(ck, inst)?
             fnbody.check_fn_body(ck, inst, ids.NONE, None)
@@ -331,7 +339,12 @@ fn default_instance_body(ck: &mut Checker, inst: SymId, m: u32, t: TypeId, pre: 
 /// The interface member `m` as a callee in a definition check: a body-less
 /// function of its signature, which only the CIR checkers see (D-196),
 /// memoized per (declaration, interface, Self).
-pub fn member_stub(ck: &mut Checker, m: u32, self_ty: TypeId, sig: &stub8s.MemberSig) Abort!FnId {
+pub fn member_stub(
+    ck: &mut Checker,
+    m: u32,
+    self_ty: TypeId,
+    sig: &member_sigs.MemberSig,
+) Abort!FnId {
     let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
     // TEMP(8s): charmi0's key is (decl, iface uid, Self); `member_stubs`
     // is keyed by a u64 until 8h widens it, so the three are mixed.
@@ -340,7 +353,7 @@ pub fn member_stub(ck: &mut Checker, m: u32, self_ty: TypeId, sig: &stub8s.Membe
         Some(found) => return Ok(found),
         None => {},
     }
-    let f = stub8s.new_member_stub_fn(ck, m, self_ty, sig)?
+    let f = new_member_stub_fn(ck, m, self_ty, sig)?
     match ck.member_stubs().insert(key, f) {
         Ok(_) => Ok(f),
         Err(_) => Err(Abort.Internal),
@@ -352,4 +365,186 @@ fn opt_is(a: ?u32, b: u32) bool {
         Some(x) => x == b,
         None => false,
     }
+}
+
+// ---- from sema.stub8s (8zb) ----
+
+/// charmi0's `MAX_INSTANCE_DEPTH` (8q owns the constant).
+pub const MAX_INSTANCE_DEPTH: usize = templates.MAX_INSTANCE_DEPTH
+
+// TEMP(8s): a new `FnSymbol` `name` declared at `d` in module `module`
+// (`R.FnSymbol(m.name, d.name_span, d, None, qual)`), its qualified name
+// the text `qual` (diagnostics pool).
+pub fn new_fn_sym(
+    ck: &mut Checker,
+    d: ast.NodeId,
+    module: ModId,
+    qual: Text,
+    is_pub: bool,
+    pub_package: bool,
+) Abort!SymId {
+    let (name, nsp) = match ck.ast.get(d) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(f) => (f.name, f.name_span),
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let nt = state.sym_text(ck, name)?
+    var sy = resolve.new_symbol(nt, nsp, d, None, resolve.new_fn_sym(ids.NONE, qual))
+    sy.module = module
+    sy.is_pub = is_pub
+    sy.pub_package = pub_package
+    ck.res().add_sym(sy)
+}
+
+// TEMP(8s): binds `Self` to `t` (constrained by `cons` when Some) in a new
+// scope over the interface's environment and records it as the comptime
+// binds of `inst` (`define_self` + `inst.comptime_binds`).
+pub fn bind_self(ck: &mut Checker, inst: SymId, t: TypeId, cons: ?TypeId, it: TypeId) Abort!void {
+    let (penv, hyg) = match ck.ts.iface_of(it) {
+        Some(i) => (i.env ?? ids.NONE, i.hygiene),
+        None => (ids.NONE, 0),
+    }
+    let env = state.env_new(ck, penv)?
+    let cv = state.ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: state.CtVal.Type(t) }
+    let name = ck.ds().text("Self")?
+    let sp = diagnostics.span(ids.NONE, 0, 0)
+    state.env_define(ck, state.EnvEntry {
+        scope: env,
+        name: name,
+        hygiene: 0,
+        cv: cv,
+        runtime: false,
+        span: sp
+    })?
+    if hyg != 0 {
+        state.env_define(ck, state.EnvEntry {
+            scope: env,
+            name: name,
+            hygiene: hyg as i64,
+            cv: cv,
+            runtime: false,
+            span: sp
+        })?
+    }
+    let cc = cons ?? ids.NONE
+    state.env_constrain(ck, env, name, cc)?  // `cv.constraint = cons`
+    var fs = state.fn_sema(ck, inst)
+    fs.env = env
+    state.set_fn_sema(ck, inst, fs)?
+    state.oom(ck
+        .inst_binds()
+        .push(state.InstBind { sym: inst, name: name, cv: cv, span: sp, constraint: cc }))
+}
+
+/// charmi0's `default:<decl>:<iface>:<type_key(t)>` key, interned (the
+/// declaration and interface by id, not `id()`).
+pub fn default_instance_key(ck: &mut Checker, d: u32, di: TypeId, t: TypeId) Abort!u32 {
+    var key = List(u8).init(ck.alloc)
+    errdefer key.deinit()
+    let r = default_key_into(ck, d, di, t, &mut key)
+    let id: Abort!u32 = match r {
+        Ok(_) => intern_key(ck, key.as_slice()),
+        Err(e) => Err(e),
+    }
+    key.deinit()
+    id
+}
+
+// TEMP(8s): 8q's `depth_error(text, span)`.
+pub fn depth_error(ck: &mut Checker, span: Span) Abort!void {
+    // TEMP(8s): charmi0 shows `I.m(Self = T)`; 8s passes no display yet.
+    let t = ck.ds().text("a default method")?
+    templates.depth_error(ck, t, span)
+}
+
+// TEMP(8s): 8q's `check_deferred_instance` when `found.body_deferred`.
+pub fn check_deferred_if_needed(ck: &mut Checker, sym: SymId, span: Span) Abort!void {
+    if state.fn_sema(ck, sym).body_deferred { templates.check_deferred_instance(ck, sym, span)? }
+    Ok({})
+}
+
+// TEMP(8s): 8g's `HFunction` of a member stub: a body-less function of
+// the signature, with `self` first.
+pub fn new_member_stub_fn(ck: &mut Checker, m: u32, self_ty: TypeId, sig: &MemberSig) Abort!FnId {
+    let mb = *(ck.ts.members.get(m as usize) ?? return Err(Abort.Internal))
+    let iname = match ck.ts.iface_of(mb.iface) {
+        Some(i) => i.name,
+        None => return Err(Abort.Internal),
+    }
+    let (dspan, nspan, is_unsafe) = match ck.ast.get(ast.NodeId { i: mb.decl }) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => (n.span, d.name_span, d.is_unsafe),
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    state.oom(b.extend_from_slice(ck.ts.text(iname)))?
+    state.oom(b.push(46))?
+    state.oom(b.extend_from_slice(ck.ts.text(mb.name)))?
+    let name = ck.ds().text(b.as_slice())?
+    b.clear()
+    state.oom(b.extend_from_slice("<member "))?
+    state.oom(b.extend_from_slice(ck.ts.text(iname)))?
+    state.oom(b.push(46))?
+    state.oom(b.extend_from_slice(ck.ts.text(mb.name)))?
+    state.oom(b.push(62))?
+    let symbol = ck.ds().text(b.as_slice())?
+    b.deinit()
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    var rt = ids.NONE
+    match sig.self_kind {
+        SelfKind.Value => { rt = self_ty },
+        SelfKind.Ref => { rt = ck.ts().ref_to(self_ty, false)? },
+        SelfKind.Mut => { rt = ck.ts().ref_to(self_ty, true)? },
+        SelfKind.NoSelf => {},
+    }
+    if rt != ids.NONE {
+        let sn = ck.ds().text("self")?
+        state.oom(locals.push(ck.hir().add_local(hir.HLocal {
+                        name: sn,
+                        ty: rt,
+                        mutable: false,
+                        span: nspan,
+                        is_param: true,
+                        id: 0,
+                        topic: false,
+                        hygiene: 0,
+                    })?))?
+    }
+    var i: usize = 0
+    while i < sig.params.len() {
+        let pt = *(sig.params.get(i) ?? break)
+        let pn = *(sig.names.get(i) ?? break)
+        let id = locals.len().truncate(i64)
+        state.oom(locals.push(ck.hir().add_local(hir.HLocal {
+                        name: pn,
+                        ty: pt,
+                        mutable: false,
+                        span: nspan,
+                        is_param: true,
+                        id: id,
+                        topic: false,
+                        hygiene: 0,
+                    })?))?
+        i = i +% 1
+    }
+    let pr = ck.hir().run(locals.as_slice())?
+    locals.deinit()
+    var hf = hir.new_function(name, symbol, pr, sig.ret, dspan)
+    hf.is_unsafe = is_unsafe
+    hf.name_span = Some(nspan)
+    hf.precheck = true
+    ck.hir().add_fn(hf)
+}
+
+// TEMP(8s): `inst.body_deferred = True` (8q).
+pub fn set_body_deferred(ck: &mut Checker, sym: SymId) Abort!void {
+    var fs = state.fn_sema(ck, sym)
+    fs.body_deferred = true
+    state.set_fn_sema(ck, sym, fs)
 }

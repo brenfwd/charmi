@@ -6,14 +6,18 @@
 
 import ast
 import ast.Op
+import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
 import hir
+import hir.ExprId as HId
 import hir.HExprKind
 import ids.TypeId
+import sema.aggregates
 import sema.body.BodyChecker
+import sema.casts
 import sema.coerce
 import sema.coerce as rc
 import sema.core
@@ -22,14 +26,13 @@ import sema.core.is_err
 import sema.core.is_never
 import sema.expr
 import sema.layout_checks
+import sema.ops
 import sema.paths
 import sema.pending
-import sema.pending.HId
 import sema.pending.Lane
 import sema.state
 import sema.state.Checker
 import sema.stmts
-import sema.temp8kb as k
 import sema.vectors
 import std.collections.List
 import std.mem
@@ -63,11 +66,11 @@ pub fn diverging_after(
         match root {
             Some(r) => {
                 if not is_literal(ck, r) {
-                    let rs = k.span(ck, r)
+                    let rs = span(ck, r)
                     let st = ck
                         .hir()
                         .add_stmt(rs, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: r }))?
-                    k.push(&mut stmts, st)?
+                    aggregates.push(&mut stmts, st)?
                 }
             },
             None => {},
@@ -83,7 +86,7 @@ pub fn diverging_after(
         },
         None => {},
     }
-    if stmts.len() == 0 and is_never(k.ty(ck, last)) {
+    if stmts.len() == 0 and is_never(aggregates.ty(ck, last)) {
         stmts.deinit()
         return Ok(last)
     }
@@ -230,8 +233,8 @@ fn not_applicable(
     t(ck, bc, vt)?
     s(ck, bc, "`")?
     let m = take(ck, bc)
-    let hp = if help.len == 0 { EMPTY } else { k.txt(ck, bc, help)? }
-    k.err(ck, bc, "T007", m, op_span, label, hp)?
+    let hp = if help.len == 0 { EMPTY } else { casts.txt(ck, bc, help)? }
+    casts.err(ck, bc, "T007", m, op_span, label, hp)?
     expr.err_expr(ck, sp)
 }
 
@@ -247,11 +250,11 @@ pub fn vector_binary(
     sp: Span,
     op_span: Span,
 ) Abort!HId {
-    let (elem, lanes) = k.vector(ck, vt) ?? return Err(Abort.Internal)
+    let (elem, lanes) = vector(ck, vt) ?? return Err(Abort.Internal)
     let args = [l, r]
     match cmp_name(op) {
         Some(name) => {
-            if elem == types.BOOL and not k.op_is(op, Op.Eq) and not k.op_is(op, Op.Ne) {
+            if elem == types.BOOL and not op_is(op, Op.Eq) and not op_is(op, Op.Ne) {
                 return not_applicable(
                     ck,
                     bc,
@@ -264,7 +267,7 @@ pub fn vector_binary(
                     sp,
                 )
             }
-            let mt = k.vector_of(ck, types.BOOL, lanes)?
+            let mt = vector_of(ck, types.BOOL, lanes)?
             return vec_op(ck, bc, mt, sp, name, &args)
         },
         None => {},
@@ -326,7 +329,7 @@ pub fn vector_binary(
             t(ck, bc, vt)?
             s(ck, bc, "`) (spec 3.6, decisions D-320)")?
             let hp = take(ck, bc)
-            k.err(ck, bc, "P001", m, op_span, "no range analysis runs on vector lanes", hp)?
+            casts.err(ck, bc, "P001", m, op_span, "no range analysis runs on vector lanes", hp)?
             return expr.err_expr(ck, sp)
         },
         None => {},
@@ -339,10 +342,10 @@ pub fn vector_binary(
         Some(n) => return vec_op(ck, bc, vt, sp, n, &args),
         None => {},
     }
-    if k.op_is(op, Op.Div) or k.op_is(op, Op.Rem) {
+    if op_is(op, Op.Div) or op_is(op, Op.Rem) {
         let why = why_label(why_code(vectors.vec_divisor_problem(ck, bc, r, elem)))
         if why.len != 0 {
-            let signed = k.int_signed(ck, elem)
+            let signed = int_signed(ck, elem)
             s(ck, bc, "integer vector `")?
             op_s(ck, bc, op)?
             s(ck, bc, "` by a divisor not proven to have no zero")?
@@ -353,10 +356,10 @@ pub fn vector_binary(
             if signed { s(ck, bc, " and no -1 lane")? }
             s(ck, bc, ", or use `a.checked_div(b)` / `a.checked_rem(b)` (a `?V`) (spec 3.6)")?
             let hp = take(ck, bc)
-            k.err(ck, bc, "P002", m, op_span, why, hp)?
+            casts.err(ck, bc, "P002", m, op_span, why, hp)?
             return expr.err_expr(ck, sp)
         }
-        return vec_op(ck, bc, vt, sp, if k.op_is(op, Op.Div) { "div" } else { "rem" }, &args)
+        return vec_op(ck, bc, vt, sp, if op_is(op, Op.Div) { "div" } else { "rem" }, &args)
     }
     not_applicable(ck, bc, op, vt, false, op_span, "not a vector operator", "", sp)
 }
@@ -374,14 +377,14 @@ pub fn vector_shift(
     op_span: Span,
 ) Abort!HId {
     var r = r0
-    let (elem, _) = k.vector(ck, vt) ?? return Err(Abort.Internal)
-    let bits = k.int_bits(ck, elem)
+    let (elem, _) = vector(ck, vt) ?? return Err(Abort.Internal)
+    let bits = int_bits(ck, elem)
     if bits == 0 {
         return not_applicable(ck, bc, op, vt, false, op_span, "not integer lanes", "", sp)
     }
-    let rt = k.ty(ck, r)
-    let wname = if k.op_is(op, Op.Shl) { "shl" } else { "shr" }
-    if k.is_vector(ck, rt) {
+    let rt = aggregates.ty(ck, r)
+    let wname = if op_is(op, Op.Shl) { "shl" } else { "shr" }
+    if is_vector(ck, rt) {
         s(ck, bc, "the amount of a vector `")?
         op_s(ck, bc, op)?
         s(ck, bc, "` is a scalar, found `")?
@@ -392,11 +395,11 @@ pub fn vector_shift(
         s(ck, bc, wname)?
         s(ck, bc, "_wrapping`, which masks each amount (spec 3.6)")?
         let hp = take(ck, bc)
-        k.err(ck, bc, "T007", m, op_span, "expected a scalar shift amount", hp)?
+        casts.err(ck, bc, "T007", m, op_span, "expected a scalar shift amount", hp)?
         return expr.err_expr(ck, sp)
     }
     if is_comptime_int(rt) { r = rc.materialize(ck, bc, r, Some(types.U32))? }
-    let rt2 = k.ty(ck, r)
+    let rt2 = aggregates.ty(ck, r)
     if is_never(rt2) {
         let before = [l]
         return diverging_after(ck, bc, &before, r, sp)
@@ -406,10 +409,10 @@ pub fn vector_shift(
         t(ck, bc, rt2)?
         s(ck, bc, "`")?
         let m = take(ck, bc)
-        k.err(ck, bc, "T007", m, op_span, "not an integer", EMPTY)?
+        casts.err(ck, bc, "T007", m, op_span, "not an integer", EMPTY)?
         return expr.err_expr(ck, sp)
     }
-    match k.int_lit(ck, r) {
+    match casts.int_lit(ck, r) {
         Some(v) => {
             if v < 0 or v >= (bits as i128) {
                 if v >= 0 {
@@ -434,7 +437,7 @@ pub fn vector_shift(
                 s(ck, bc, wname)?
                 s(ck, bc, "_wrapping` masks each amount (spec 3.6)")?
                 let hp = take(ck, bc)
-                k.err(ck, bc, "P004", m, op_span, "shift amount out of range", hp)?
+                casts.err(ck, bc, "P004", m, op_span, "shift amount out of range", hp)?
                 return expr.err_expr(ck, sp)
             }
         },
@@ -455,15 +458,15 @@ pub fn check_vector_index(
     vt: TypeId,
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
-    let (elem, lanes) = k.vector(ck, vt) ?? return Err(Abort.Internal)
+    let (elem, lanes) = vector(ck, vt) ?? return Err(Abort.Internal)
     let idx = coerce.index_operand(ck, bc, ix.index.i)?
-    if is_err(k.ty(ck, idx)) { return expr.err_expr(ck, sp) }
+    if is_err(aggregates.ty(ck, idx)) { return expr.err_expr(ck, sp) }
     if stmts.always_diverges(ck, bc, idx)? {
         let before = [cur]
         return diverging_after(ck, bc, &before, idx, sp)
     }
     let isp = expr.node_span(ck, ix.index)
-    match k.int_lit(ck, idx) {
+    match casts.int_lit(ck, idx) {
         Some(v) => {
             if v >= (lanes as i128) {
                 s(ck, bc, "lane index ")?
@@ -504,14 +507,14 @@ pub fn check_vector_assoc(
     vt: TypeId,
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
-    let (elem, lanes) = k.vector(ck, vt) ?? return Err(Abort.Internal)
+    let (elem, lanes) = vector(ck, vt) ?? return Err(Abort.Internal)
     let name = assoc_name(known_assoc(ck, callee.name))
     let eq = std_eq
     if eq(name, "splat") {
         if not vectors.vec_arity(ck, bc, e, name, 1)? { return expr.err_expr(ck, sp) }
-        let a0 = k.arg(ck, call.args, 0)
+        let a0 = arg(ck, call.args, 0)
         let x = rc.expr_to(ck, bc, a0.i, elem)?
-        if is_err(k.ty(ck, x)) { return expr.err_expr(ck, sp) }
+        if is_err(aggregates.ty(ck, x)) { return expr.err_expr(ck, sp) }
         match vectors.lit_lane(ck, bc, x) {
             Some(lit) => {
                 var ls = List(Lane).init(ck.ds.alloc())
@@ -532,10 +535,10 @@ pub fn check_vector_assoc(
     }
     if eq(name, "from_array") {
         if not vectors.vec_arity(ck, bc, e, name, 1)? { return expr.err_expr(ck, sp) }
-        let at = k.array_of(ck, elem, lanes as u64)?
-        let a0 = k.arg(ck, call.args, 0)
+        let at = aggregates.array_of(ck, elem, lanes as u64)?
+        let a0 = arg(ck, call.args, 0)
         let a = rc.expr_to(ck, bc, a0.i, at)?
-        if is_err(k.ty(ck, a)) { return expr.err_expr(ck, sp) }
+        if is_err(aggregates.ty(ck, a)) { return expr.err_expr(ck, sp) }
         let elems: ?hir.IdRun = match ck.hir.expr(a) {
             Some(x) => match x.kind {
                 HExprKind.ArrayLit(al) => Some(al.elems),
@@ -576,14 +579,16 @@ pub fn check_vector_assoc(
     if eq(name, "load") or eq(name, "load_unchecked") {
         if not vectors.vec_arity(ck, bc, e, name, 2)? { return expr.err_expr(ck, sp) }
         if eq(name, "load_unchecked") {
-            k.require_unsafe(ck, bc, "`load_unchecked`", callee.name_span)?
+            ops.require_unsafe(ck, bc, "`load_unchecked`", callee.name_span)?
         }
-        let st = k.slice_of(ck, elem, false)?
-        let a0 = k.arg(ck, call.args, 0)
-        let a1 = k.arg(ck, call.args, 1)
+        let st = aggregates.slice_of(ck, elem, false)?
+        let a0 = arg(ck, call.args, 0)
+        let a1 = arg(ck, call.args, 1)
         let xs = rc.expr_to(ck, bc, a0.i, st)?
         let at = rc.expr_to(ck, bc, a1.i, types.USIZE)?
-        if is_err(k.ty(ck, xs)) or is_err(k.ty(ck, at)) { return expr.err_expr(ck, sp) }
+        if is_err(aggregates.ty(ck, xs)) or is_err(aggregates.ty(ck, at)) {
+            return expr.err_expr(ck, sp)
+        }
         var ty = vt
         if eq(name, "load") { ty = layout_checks.option_of(ck, vt)? }
         let args = [xs, at]
@@ -591,11 +596,11 @@ pub fn check_vector_assoc(
     }
     if eq(name, "try_from") {
         if not vectors.vec_arity(ck, bc, e, name, 1)? { return expr.err_expr(ck, sp) }
-        let a0 = k.arg(ck, call.args, 0)
+        let a0 = arg(ck, call.args, 0)
         let v = rc.operand_value(ck, bc, a0.i, None)?
-        let src = k.ty(ck, v)
+        let src = aggregates.ty(ck, v)
         if is_err(src) { return expr.err_expr(ck, sp) }
-        let ok = match k.vector(ck, src) {
+        let ok = match vector(ck, src) {
             Some((se, sl)) => sl == lanes and se != types.BOOL and elem != types.BOOL,
             None => false,
         }
@@ -612,12 +617,12 @@ pub fn check_vector_assoc(
             pending.n(ck, bc, lanes as i128)?
             s(ck, bc, ", T)`")?
             let l = take(ck, bc)
-            let hp = k.txt(
+            let hp = casts.txt(
                 ck,
                 bc,
                 "`Vector(N, U).try_from(v)` converts each lane, `None` when one is out of range or NaN (spec 3.6)",
             )?
-            let vs = k.span(ck, v)
+            let vs = span(ck, v)
             pending.error(ck, bc, "T001", m, vs, l, hp)?
             return expr.err_expr(ck, sp)
         }
@@ -626,17 +631,17 @@ pub fn check_vector_assoc(
         return vec_op(ck, bc, ot, sp, "try_from", &args)
     }
     s(ck, bc, "no associated function named `")?
-    k.say_sym(ck, callee.name)?
+    paths.say_sym(ck, callee.name)?
     s(ck, bc, "` in `")?
     t(ck, bc, vt)?
     s(ck, bc, "`")?
     let m = take(ck, bc)
-    let hp = k.txt(
+    let hp = casts.txt(
         ck,
         bc,
         "vector types have `splat`, `from_array`, `load`, `load_unchecked` and `try_from` (spec 3.6)",
     )?
-    k.err(ck, bc, "N004", m, callee.name_span, "not found", hp)?
+    casts.err(ck, bc, "N004", m, callee.name_span, "not found", hp)?
     pending.infer_args(ck, bc, Some(call.args))?
     expr.err_expr(ck, sp)
 }
@@ -690,16 +695,16 @@ pub fn check_vector_select(
     mt: TypeId,
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
-    let (_, mlanes) = k.vector(ck, mt) ?? return Err(Abort.Internal)
-    let a0 = k.arg(ck, call.args, 0)
-    let a1 = k.arg(ck, call.args, 1)
+    let (_, mlanes) = vector(ck, mt) ?? return Err(Abort.Internal)
+    let a0 = arg(ck, call.args, 0)
+    let a1 = arg(ck, call.args, 1)
     let a = rc.operand_value(ck, bc, a0.i, None)?
-    let at = k.ty(ck, a)
+    let at = aggregates.ty(ck, a)
     if is_err(at) {
         pending.expr_infer(ck, bc, a1)?
         return expr.err_expr(ck, sp)
     }
-    let ok = match k.vector(ck, at) {
+    let ok = match vector(ck, at) {
         Some((_, l)) => l == mlanes,
         None => false,
     }
@@ -716,18 +721,18 @@ pub fn check_vector_select(
         pending.n(ck, bc, mlanes as i128)?
         s(ck, bc, ", T)`")?
         let l = take(ck, bc)
-        let hp = k.txt(
+        let hp = casts.txt(
             ck,
             bc,
             "`m.select(a, b)` takes each lane from `a` where the mask is set and from `b` elsewhere (spec 3.6)",
         )?
-        let asp = k.span(ck, a)
+        let asp = span(ck, a)
         pending.error(ck, bc, "T001", msg, asp, l, hp)?
         pending.expr_infer(ck, bc, a1)?
         return expr.err_expr(ck, sp)
     }
     let b = vectors.vec_value(ck, bc, a1, at)?
-    if is_err(k.ty(ck, b)) { return expr.err_expr(ck, sp) }
+    if is_err(aggregates.ty(ck, b)) { return expr.err_expr(ck, sp) }
     let args = [m, a, b]
     vec_op(ck, bc, at, sp, "select", &args)
 }
@@ -743,12 +748,12 @@ pub fn cond_value(
     quiet_mask: bool,
 ) Abort!HId {
     let h = pending.check_expr(ck, bc, e, Some(types.BOOL))?
-    let ht = k.ty(ck, h)
-    let is_mask = match k.vector(ck, ht) {
+    let ht = aggregates.ty(ck, h)
+    let is_mask = match vector(ck, ht) {
         Some((el, _)) => el == types.BOOL,
         None => false,
     }
-    let hs = k.span(ck, h)
+    let hs = span(ck, h)
     bc.v().mask_cond_reported = is_mask
     if is_mask {
         if quiet_mask {} else if what.len == 0 {
@@ -756,12 +761,12 @@ pub fn cond_value(
             t(ck, bc, ht)?
             s(ck, bc, "` is not a condition")?
             let m = take(ck, bc)
-            let hp = k.txt(
+            let hp = casts.txt(
                 ck,
                 bc,
                 "test the lanes with `.all()` (every lane set) or `.any()` (some lane set) (spec 3.6)",
             )?
-            k.err(ck, bc, "T041", m, hs, "a vector of `bool` lanes", hp)?
+            casts.err(ck, bc, "T041", m, hs, "a vector of `bool` lanes", hp)?
         } else {
             let alt = if mem_eql(what, "not") {
                 "~"
@@ -780,7 +785,7 @@ pub fn cond_value(
             s(ck, bc, alt)?
             s(ck, bc, "`, which works lane by lane on masks (spec 3.6)")?
             let hp = take(ck, bc)
-            k.err(ck, bc, "T042", m, hs, "a vector of `bool` lanes", hp)?
+            casts.err(ck, bc, "T042", m, hs, "a vector of `bool` lanes", hp)?
         }
         return expr.err_expr(ck, hs)
     }
@@ -797,27 +802,78 @@ pub fn vector_not_iterable(
     what: []u8,
     sp: Span,
 ) Abort!bool {
-    var ty = k.ty(ck, h)
+    var ty = aggregates.ty(ck, h)
     var n: u32 = 0
     while n < 4096 {
-        match k.ref_(ck, ty) {
+        match casts.ref_(ck, ty) {
             Some((p, _)) => { ty = p },
             None => { n = 4096 },
         }
         n = n +% 1
     }
-    if not k.is_vector(ck, ty) { return Ok(false) }
+    if not is_vector(ck, ty) { return Ok(false) }
     s(ck, bc, "cannot ")?
     s(ck, bc, what)?
     s(ck, bc, " the vector `")?
     t(ck, bc, ty)?
     s(ck, bc, "`")?
     let m = take(ck, bc)
-    let hp = k.txt(
+    let hp = casts.txt(
         ck,
         bc,
         "convert it with `v.to_array()`, or walk its lanes with `comptime for i in 0..N { .. v[i] .. }` (spec 3.6)",
     )?
-    k.err(ck, bc, "T043", m, sp, "a vector", hp)?
+    casts.err(ck, bc, "T043", m, sp, "a vector", hp)?
     Ok(true)
 }
+
+// ---- from sema.temp8kb (8zb) ----
+
+pub fn span(ck: &mut Checker, h: HId) Span {
+    match ck.hir.expr(h) {
+        Some(x) => x.span,
+        None => diagnostics.span(0, 0, 0),
+    }
+}
+
+pub fn int_bits(ck: &mut Checker, t: TypeId) u32 {
+    match types.int_info(&ck.ts, t) {
+        Some((b, _)) => b,
+        None => 0,
+    }
+}
+
+pub fn int_signed(ck: &mut Checker, t: TypeId) bool {
+    match types.int_info(&ck.ts, t) {
+        Some((_, s)) => s,
+        None => false,
+    }
+}
+
+pub fn is_vector(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Vector(_) => true,
+        _ => false,
+    }
+}
+
+pub fn vector(ck: &mut Checker, t: TypeId) ?(TypeId, u32) {
+    match ck.ts.kind(t) {
+        types.Ty.Vector(v) => Some((v.elem, v.lanes)),
+        _ => None,
+    }
+}
+
+pub fn vector_of(ck: &mut Checker, elem: TypeId, lanes: u32) Abort!TypeId {
+    ck.ts().vector(lanes, elem)
+}
+
+/// The `i`th node of the ast list `r` (charmi0's `e.args[i]`).
+pub fn arg(ck: &mut Checker, r: ast.Range, i: u32) ast.NodeId {
+    match ck.ast.list(r).get(i as usize) {
+        Some(x) => *x,
+        None => ast.NodeId { i: 0 },
+    }
+}
+
+pub fn op_is(a: ast.Op, b: ast.Op) bool { (a as u32) == (b as u32) }

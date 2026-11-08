@@ -10,9 +10,15 @@ import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
 import hir
+import hir.ExprId as HId
+import hir.HExprKind
+import hir.IntVal
 import ids
 import ids.TypeId
+import sema.aggregates
+import sema.aggregates.kind
 import sema.body.BodyChecker
+import sema.builtins
 import sema.coerce
 import sema.coerce as rc
 import sema.core
@@ -23,12 +29,14 @@ import sema.core.is_never
 import sema.expr
 import sema.fnbody
 import sema.hir_util
+import sema.ops
+import sema.paths
+import sema.paths.bound
 import sema.pending
-import sema.pending.HId
 import sema.state
 import sema.state.Checker
-import sema.temp8kb as k
 import sema.vecops
+import support.fbits
 import types
 
 fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { state.say(ck, x) }
@@ -44,8 +52,8 @@ fn is_float(ck: &mut Checker, ty: TypeId) bool { core.is_float(&ck.ts, ty) }
 /// A float constant converted to `target` (TEMP(8j): 8j's `float_lit_to`
 /// takes its TEMP `Body`; this rounds without its T004).
 fn float_lit_to(ck: &mut Checker, v: f64, target: TypeId, sp: Span) Abort!HId {
-    let r = k.fold_float(ck, ast.Op.Add, v, 0.0, target)
-    k.mk_float(ck, target, sp, r)
+    let r = fold_float(ck, ast.Op.Add, v, 0.0, target)
+    mk_float(ck, target, sp, r)
 }
 
 // port-partial: sema.BodyChecker.check_cast (8k in progress; integers are TEMP i128)
@@ -53,7 +61,7 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
     let sp = expr.node_span(ck, e)
     let target = fnbody.eval_type(ck, bc, c.ty)?
     var h = rc.operand_value(ck, bc, c.expr.i, None)?
-    let hty = k.ty(ck, h)
+    let hty = aggregates.ty(ck, h)
     if is_err(target) or is_err(hty) { return expr.err_expr(ck, sp) }
     var as_span = sp
     let xs = expr.node_span(ck, c.expr)
@@ -61,7 +69,7 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
     if xs.file == ts.file and xs.end <= ts.start {
         as_span = diagnostics.span(sp.file, xs.end, ts.start)
     }
-    let what = k.txt(ck, bc, "`as`")?
+    let what = txt(ck, bc, "`as`")?
     if pending.constrained_misuse_text(ck, bc, hty, what, as_span)? or
         pending.constrained_misuse_text(ck, bc, target, what, as_span)? {
         return expr.err_expr(ck, sp)  // a cast is no interface member (phase 4g, D-196)
@@ -80,21 +88,21 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
             t(ck, bc, target)?
             s(ck, bc, " = x` after testing `x` (decisions D-120)")?
             let hp = take(ck, bc)
-            k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+            err(ck, bc, "T012", m, sp, "invalid cast", hp)?
             return expr.err_expr(ck, sp)
         },
         _ => {},
     }
     let src = hty
     if is_never(src) {
-        let hs = k.span(ck, h)
-        return k.mk_coerce(ck, target, hs, h, "never")
+        let hs = vecops.span(ck, h)
+        return mk_coerce(ck, target, hs, h, "never")
     }
-    let is_char = k.is_char_lit(ck, h)
+    let is_char = is_char_lit(ck, h)
     if is_comptime_int(src) or is_char {
-        match (int_info(ck, target), k.int_lit(ck, h)) {
+        match (int_info(ck, target), int_lit(ck, h)) {
             (Some(_), Some(v)) => {
-                if not k.int_fits(ck, target, v) {
+                if not int_fits(ck, target, v) {
                     if is_char {
                         s(ck, bc, if src == types.U8 { "byte" } else { "character" })?
                         s(ck, bc, " literal ")?
@@ -114,24 +122,24 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
                     s(ck, bc, "out of range for `")?
                     t(ck, bc, target)?
                     s(ck, bc, "` (")?
-                    k.say_range(ck, bc, target)?
+                    say_range(ck, bc, target)?
                     s(ck, bc, ")")?
                     let l = take(ck, bc)
                     pending.error(ck, bc, "T004", m, sp, l, EMPTY)?
                 }
-                return k.mk_int(ck, target, sp, v)
+                return mk_int(ck, target, sp, v)
             },
             _ => {},
         }
         if is_float(ck, target) {
-            match k.int_lit(ck, h) {
+            match int_lit(ck, h) {
                 Some(v) => {
                     // TEMP(8c): `int_exact_in_float` over i128.
-                    let f = k.i2f(v)
-                    let bits = k.float_bits(ck, target)
+                    let f = i2f(v)
+                    let bits = float_bits(ck, target)
                     let lim: i128 = if bits == 32 { 16777216 } else { 9007199254740992 }
                     let a = if v < 0 { 0 -% v } else { v }
-                    if a > lim and k.i2f(v) != f {
+                    if a > lim and i2f(v) != f {
                         s(ck, bc, "integer ")?
                         pending.n(ck, bc, v)?
                         s(ck, bc, " cannot be represented exactly in `")?
@@ -154,13 +162,13 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
             t(ck, bc, target)?
             s(ck, bc, "`")?
             let m = take(ck, bc)
-            k.err(ck, bc, "T012", m, sp, "invalid cast", EMPTY)?
+            err(ck, bc, "T012", m, sp, "invalid cast", EMPTY)?
             return expr.err_expr(ck, sp)
         }
     }
     if is_comptime_float(src) {
         if is_float(ck, target) {
-            match k.float_lit(ck, h) {
+            match float_lit(ck, h) {
                 Some(v) => return float_lit_to(ck, v, target, sp),
                 None => {},
             }
@@ -169,17 +177,17 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
         t(ck, bc, target)?
         s(ck, bc, "`")?
         let m = take(ck, bc)
-        let hp = k.txt(
+        let hp = txt(
             ck,
             bc,
             "float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)",
         )?
-        k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+        err(ck, bc, "T012", m, sp, "invalid cast", hp)?
         return expr.err_expr(ck, sp)
     }
-    if k.is_null_t(src) {
+    if aggregates.is_null_t(src) {
         h = rc.materialize(ck, bc, h, Some(target))?
-        if is_err(k.ty(ck, h)) { return Ok(h) }
+        if is_err(aggregates.ty(ck, h)) { return Ok(h) }
         return check_cast_value(ck, bc, h, target, e, c)
     }
     check_cast_value(ck, bc, h, target, e, c)
@@ -225,7 +233,7 @@ fn lossy(
     s(ck, bc, "` ")?
     s(ck, bc, tail)?
     let m = take(ck, bc)
-    k.err(ck, bc, "T012", m, sp, label, help)?
+    err(ck, bc, "T012", m, sp, label, help)?
     expr.err_expr(ck, sp)
 }
 
@@ -244,8 +252,8 @@ fn invalid(
     t(ck, bc, target)?
     s(ck, bc, "`")?
     let m = take(ck, bc)
-    let hp = if help.len == 0 { EMPTY } else { k.txt(ck, bc, help)? }
-    k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+    let hp = if help.len == 0 { EMPTY } else { txt(ck, bc, help)? }
+    err(ck, bc, "T012", m, sp, "invalid cast", hp)?
     expr.err_expr(ck, sp)
 }
 
@@ -260,7 +268,7 @@ pub fn check_scalar_cast(
     c: ast.Cast,
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
-    let src = k.ty(ck, h)
+    let src = aggregates.ty(ck, h)
     let si = int_info(ck, src)
     let ti = int_info(ck, target)
     let sf = is_float(ck, src)
@@ -272,12 +280,12 @@ pub fn check_scalar_cast(
             let _ = expr.runtime_type(ck, bc, target, tsp, "an `as` conversion", true)?
             return expr.err_expr(ck, sp)
         }
-        match k.int_lit(ck, h) {
-            Some(v) => return k.mk_int(ck, target, sp, v),
+        match int_lit(ck, h) {
+            Some(v) => return mk_int(ck, target, sp, v),
             None => {},
         }
-        match k.float_lit(ck, h) {
-            Some(v) => return k.mk_float(ck, target, sp, v),
+        match float_lit(ck, h) {
+            Some(v) => return mk_float(ck, target, sp, v),
             None => {},
         }
         return mk_cast(ck, target, sp, h)
@@ -322,8 +330,8 @@ pub fn check_scalar_cast(
                     hp,
                 )
             }
-            match k.int_lit(ck, h) {
-                Some(v) => return k.mk_int(ck, target, sp, v),
+            match int_lit(ck, h) {
+                Some(v) => return mk_int(ck, target, sp, v),
                 None => {},
             }
             return mk_cast(ck, target, sp, h)
@@ -331,8 +339,8 @@ pub fn check_scalar_cast(
         _ => {},
     }
     if src == types.BOOL and ti.is_some() {
-        match k.bool_lit(ck, h) {
-            Some(b) => return k.mk_int(ck, target, sp, if b { 1 } else { 0 }),
+        match bool_lit(ck, h) {
+            Some(b) => return mk_int(ck, target, sp, if b { 1 } else { 0 }),
             None => {},
         }
         return mk_cast(ck, target, sp, h)
@@ -340,7 +348,7 @@ pub fn check_scalar_cast(
     match si {
         Some((sb, ss)) => {
             if tf {
-                let tb = k.float_bits(ck, target)
+                let tb = float_bits(ck, target)
                 if not core.int_to_float_lossless(sb, ss, tb) {
                     s(ck, bc, "`")?
                     t(ck, bc, target)?
@@ -365,8 +373,8 @@ pub fn check_scalar_cast(
                         hp,
                     )
                 }
-                match k.int_lit(ck, h) {
-                    Some(v) => return k.mk_float(ck, target, sp, k.i2f(v)),
+                match int_lit(ck, h) {
+                    Some(v) => return mk_float(ck, target, sp, i2f(v)),
                     None => {},
                 }
                 return mk_cast(ck, target, sp, h)
@@ -375,8 +383,8 @@ pub fn check_scalar_cast(
         None => {},
     }
     if sf and tf {
-        if k.float_bits(ck, target) < k.float_bits(ck, src) {
-            let hp = k.txt(ck, bc, "only `f32 as f64` widens (decisions D-056)")?
+        if float_bits(ck, target) < float_bits(ck, src) {
+            let hp = txt(ck, bc, "only `f32 as f64` widens (decisions D-056)")?
             return lossy(
                 ck,
                 bc,
@@ -388,21 +396,21 @@ pub fn check_scalar_cast(
                 hp,
             )
         }
-        match k.float_lit(ck, h) {
-            Some(v) => return k.mk_float(ck, target, sp, v),
+        match float_lit(ck, h) {
+            Some(v) => return mk_float(ck, target, sp, v),
             None => {},
         }
         return mk_cast(ck, target, sp, h)
     }
     if sf and ti.is_some() {
-        let hp = k.txt(
+        let hp = txt(
             ck,
             bc,
             "float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)",
         )?
         return lossy(ck, bc, src, target, sp, "may lose information", "invalid cast", hp)
     }
-    match (k.ref_(ck, src), k.raw_ptr(ck, target)) {
+    match (ref_(ck, src), paths.raw_ptr(ck, target)) {
         (Some((sp_to, smut)), Some((tp, tmut, _))) => {
             if sp_to == tp and (smut or not tmut) { return mk_cast(ck, target, sp, h) }
             return invalid(
@@ -430,7 +438,7 @@ pub fn check_scalar_cast(
         },
         _ => {},
     }
-    if k.is_enum(ck, src) and ti.is_some() {
+    if is_enum(ck, src) and ti.is_some() {
         if ck.ts.error_set_of(src).is_some() {
             s(ck, bc, "cannot cast the inferred error set `")?
             t(ck, bc, src)?
@@ -438,12 +446,12 @@ pub fn check_scalar_cast(
             t(ck, bc, target)?
             s(ck, bc, "`")?
             let m = take(ck, bc)
-            let hp = k.txt(
+            let hp = txt(
                 ck,
                 bc,
                 "the variants of an inferred error set have no defined tag values: `match` on them instead (decisions D-124)",
             )?
-            k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+            err(ck, bc, "T012", m, sp, "invalid cast", hp)?
             return expr.err_expr(ck, sp)
         }
         // A payload-free enum converts to its tag value (D-067).
@@ -465,17 +473,17 @@ pub fn check_scalar_cast(
                 }
                 s(ck, bc, "` has a payload")?
                 let m = take(ck, bc)
-                let hp = k.txt(
+                let hp = txt(
                     ck,
                     bc,
                     "only enums whose variants have no payloads convert to their tag value",
                 )?
-                k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+                err(ck, bc, "T012", m, sp, "invalid cast", hp)?
                 return expr.err_expr(ck, sp)
             }
             i = i +% 1
         }
-        if n > 0 and not k.int_fits(ck, target, (n -% 1) as i128) {
+        if n > 0 and not int_fits(ck, target, (n -% 1) as i128) {
             s(ck, bc, "`")?
             t(ck, bc, src)?
             s(ck, bc, " as ")?
@@ -483,7 +491,7 @@ pub fn check_scalar_cast(
             s(ck, bc, "` may lose information: its tags go up to ")?
             pending.n(ck, bc, (n -% 1) as i128)?
             let m = take(ck, bc)
-            k.err(ck, bc, "T012", m, sp, "not a lossless conversion", EMPTY)?
+            err(ck, bc, "T012", m, sp, "not a lossless conversion", EMPTY)?
             return expr.err_expr(ck, sp)
         }
         return mk_cast(ck, target, sp, h)
@@ -509,7 +517,7 @@ pub fn check_bit_cast(
     let sp = expr.node_span(ck, e)
     let nargs = b.args.len
     if nargs != 2 or b.kwargs.len != 0 {
-        k.err_s(
+        builtins.err_s(
             ck,
             bc,
             "T002",
@@ -520,20 +528,20 @@ pub fn check_bit_cast(
         )?
         var i: u32 = 0
         while i < nargs {
-            let a = k.arg(ck, b.args, i)
+            let a = vecops.arg(ck, b.args, i)
             if not pending.is_type_like(ck, bc, a) { pending.expr_infer(ck, bc, a)? }
             i = i +% 1
         }
         return expr.err_expr(ck, sp)
     }
-    k.require_unsafe(ck, bc, "`@bit_cast`", sp)?
-    let a0 = k.arg(ck, b.args, 0)
-    let a1 = k.arg(ck, b.args, 1)
+    ops.require_unsafe(ck, bc, "`@bit_cast`", sp)?
+    let a0 = vecops.arg(ck, b.args, 0)
+    let a1 = vecops.arg(ck, b.args, 1)
     let target = fnbody.eval_type(ck, bc, a0)?
     var h = rc.operand_value(ck, bc, a1.i, None)?
-    let hty = k.ty(ck, h)
+    let hty = aggregates.ty(ck, h)
     if is_err(target) or is_err(hty) { return expr.err_expr(ck, sp) }
-    if is_never(hty) { return k.mk_coerce(ck, target, sp, h, "never") }
+    if is_never(hty) { return mk_coerce(ck, target, sp, h, "never") }
     if is_comptime_int(hty) or is_comptime_float(hty) {
         let size = types.size_of(ck.ts(), target)?
         var ct = ids.NONE
@@ -549,16 +557,16 @@ pub fn check_bit_cast(
             t(ck, bc, target)?
             s(ck, bc, "`")?
             let m = take(ck, bc)
-            let hp = k.txt(ck, bc, "give the constant a suffix, e.g. `0x3f800000u32`")?
-            let hs = k.span(ck, h)
-            k.err(ck, bc, "T018", m, hs, "type unknown", hp)?
+            let hp = txt(ck, bc, "give the constant a suffix, e.g. `0x3f800000u32`")?
+            let hs = vecops.span(ck, h)
+            err(ck, bc, "T018", m, hs, "type unknown", hp)?
             return expr.err_expr(ck, sp)
         }
         h = rc.coerce(ck, bc, h, Some(ct))?
-        if is_err(k.ty(ck, h)) { return expr.err_expr(ck, sp) }
+        if is_err(aggregates.ty(ck, h)) { return expr.err_expr(ck, sp) }
     }
     h = rc.materialize(ck, bc, h, None)?
-    let src = k.ty(ck, h)
+    let src = aggregates.ty(ck, h)
     if is_err(src) { return expr.err_expr(ck, sp) }
     let sp_ok = types.is_plain_data(&ck.ts, src)?
     let tp_ok = types.is_plain_data(&ck.ts, target)?
@@ -574,7 +582,7 @@ pub fn check_bit_cast(
         t(ck, bc, bad)?
         s(ck, bc, "` is not plain data")?
         let l = take(ck, bc)
-        let hp = k.txt(
+        let hp = txt(
             ck,
             bc,
             "`@bit_cast` works on integers, floats, raw pointers, C function pointers and arrays of them (decisions D-061, D-339)",
@@ -595,7 +603,7 @@ pub fn check_bit_cast(
         pending.n(ck, bc, bsz)?
         s(ck, bc, " bytes): the sizes differ")?
         let m = take(ck, bc)
-        k.err(ck, bc, "T012", m, sp, "sizes differ", EMPTY)?
+        err(ck, bc, "T012", m, sp, "sizes differ", EMPTY)?
         return expr.err_expr(ck, sp)
     }
     if src == target { return Ok(h) }
@@ -612,9 +620,9 @@ pub fn vector_cast(
     target: TypeId,
     e: ast.NodeId,
 ) Abort!?HId {
-    let src = k.ty(ck, h)
-    let sv = k.vector(ck, src)
-    let tv = k.vector(ck, target)
+    let src = aggregates.ty(ck, h)
+    let sv = vecops.vector(ck, src)
+    let tv = vecops.vector(ck, target)
     if sv.is_none() and tv.is_none() { return Ok(None) }
     if src == target { return Ok(Some(h)) }
     var ok = false
@@ -627,12 +635,12 @@ pub fn vector_cast(
                     },
                     (Some((ab, asg)), None) => {
                         if is_float(ck, b) {
-                            ok = core.int_to_float_lossless(ab, asg, k.float_bits(ck, b))
+                            ok = core.int_to_float_lossless(ab, asg, float_bits(ck, b))
                         }
                     },
                     _ => {
                         if is_float(ck, a) and is_float(ck, b) {
-                            ok = k.float_bits(ck, b) >= k.float_bits(ck, a)
+                            ok = float_bits(ck, b) >= float_bits(ck, a)
                         }
                     },
                 }
@@ -648,14 +656,152 @@ pub fn vector_cast(
         t(ck, bc, target)?
         s(ck, bc, "`")?
         let m = take(ck, bc)
-        let hp = k.txt(
+        let hp = txt(
             ck,
             bc,
             "`v as Vector(N, U)` widens each lane losslessly; `v.truncate(U)` wraps and `Vector(N, U).try_from(v)` checks (spec 3.6)",
         )?
-        k.err(ck, bc, "T012", m, sp, "not a lossless widening", hp)?
+        err(ck, bc, "T012", m, sp, "not a lossless widening", hp)?
         return Ok(Some(expr.err_expr(ck, sp)?))
     }
     let args = [h]
     Ok(Some(vecops.vec_op(ck, bc, target, sp, "widen", &args)?))
+}
+
+// ---- from sema.temp8kb (8zb) ----
+
+/// A message built with `say`: `msg(ck, bc, "..")`.
+pub fn txt(ck: &mut Checker, bc: &mut BodyChecker, s: []u8) Abort!Text {
+    state.say(ck, s)?
+    Ok(pending.end(ck, bc, 0))
+}
+
+/// Reports `code` with message `msg`, `label` and `help` (EMPTY: none).
+pub fn err(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: []u8,
+    help: Text,
+) Abort!void {
+    let l = txt(ck, bc, label)?
+    pending.error(ck, bc, code, msg, sp, l, help)
+}
+
+/// The value of an `HIntLit` (TEMP(8c): an `i128`, not a big integer).
+pub fn int_lit(ck: &mut Checker, h: HId) ?i128 {
+    if ck.hir.big_lit(h).is_some() { return None }
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.IntLit(l) => Some(iv(l.value)),
+        _ => None,
+    }
+}
+
+pub fn is_char_lit(ck: &mut Checker, h: HId) bool {
+    let x = ck.hir.expr(h) ?? return false
+    match x.kind {
+        HExprKind.IntLit(l) => l.is_char,
+        _ => false,
+    }
+}
+
+pub fn float_lit(ck: &mut Checker, h: HId) ?f64 {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.FloatLit(l) => Some(l.value),
+        _ => None,
+    }
+}
+
+pub fn bool_lit(ck: &mut Checker, h: HId) ?bool {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.BoolLit(l) => Some(l.value),
+        _ => None,
+    }
+}
+
+pub fn mk_int(ck: &mut Checker, t: TypeId, sp: Span, v: i128) Abort!HId {
+    ck.hir().add_expr(t, sp, HExprKind.IntLit(hir.HIntLit { value: vi(v), is_char: false }))
+}
+
+pub fn mk_float(ck: &mut Checker, t: TypeId, sp: Span, v: f64) Abort!HId {
+    ck.hir().add_expr(t, sp, HExprKind.FloatLit(hir.HFloatLit { value: v }))
+}
+
+pub fn mk_coerce(ck: &mut Checker, t: TypeId, sp: Span, h: HId, kind: []u8) Abort!HId {
+    let k = ck.ds().text(kind)?
+    ck.hir().add_expr(t, sp, HExprKind.Coerce(hir.HCoerce { expr: h, kind: k, checked: false }))
+}
+
+pub fn int_fits(ck: &mut Checker, t: TypeId, v: i128) bool {
+    if not core.is_int(&ck.ts, t) { return true }
+    types.int_contains(&ck.ts, t, bound(v))
+}
+
+/// `range_text(ty)`: `lo..=hi`.
+pub fn say_range(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!void {
+    let lo = types.int_min(&ck.ts, t)
+    let hi = types.int_max(&ck.ts, t)
+    types.put_bound(ck.buf(), lo)?
+    state.say(ck, "..=")?
+    types.put_bound(ck.buf(), hi)
+}
+
+pub fn ref_(ck: &mut Checker, t: TypeId) ?(TypeId, bool) {
+    match ck.ts.kind(t) {
+        types.Ty.Ref(p) => Some((p.to, p.mut_)),
+        _ => None,
+    }
+}
+
+pub fn is_enum(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+// TEMP(8f): `t.bits` of a float type.
+pub fn float_bits(ck: &mut Checker, t: TypeId) u32 { if t == types.F32 { 32 } else { 64 } }
+
+// TEMP(8c): `round_float(fold_float(op, a, b), ty)`.
+pub fn fold_float(ck: &mut Checker, op: ast.Op, a: f64, b: f64, t: TypeId) f64 {
+    let v = match op {
+        ast.Op.Add => a + b,
+        ast.Op.Sub => a - b,
+        ast.Op.Mul => a * b,
+        _ => a / b,
+    }
+    if t == types.F32 { fbits.f32_round(v, fbits.NanPolicy.Quiet) } else { v }
+}
+
+/// TEMP(8c): `float(v)` (summed from 32-bit chunks; may round twice).
+pub fn i2f(v: i128) f64 {
+    let neg = v < 0
+    let m: u128 = if neg { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+    var f: f64 = 0.0
+    var k: u32 = 0
+    while k < 4 {
+        let part = (m >> ((3 -% k) *% 32)).truncate(u32)
+        f = f * 4294967296.0 + (part as f64)
+        k = k +% 1
+    }
+    if neg { -f } else { f }
+}
+
+pub fn iv(v: IntVal) i128 {
+    let m = v.mag.truncate(i128)
+    if v.neg { 0 -% m } else { m }
+}
+
+pub fn vi(v: i128) IntVal {
+    if v < 0 {
+        IntVal { neg: true, mag: (0 -% v).truncate(u128) }
+    } else {
+        IntVal { neg: false, mag: v.truncate(u128) }
+    }
 }
