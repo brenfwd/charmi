@@ -23,6 +23,7 @@ import sema.calls
 import sema.constrained
 import sema.coerce
 import sema.ct_for
+import sema.fnbody
 import sema.defaults
 import sema.helpers
 import sema.macro_check
@@ -32,6 +33,7 @@ import sema.signatures
 import sema.temp8j_variants as tv
 import sema.variants
 import sema.vecops
+import sema.vectors
 import std.mem
 import sema.state
 import sema.state.Checker
@@ -875,16 +877,393 @@ pub fn is_int_op_method(ck: &mut Checker, bc: &mut BodyChecker, name: Text) bool
         text_is(ck, bc, name, "clamp")
 }
 
-/// TEMP(8r): `check_vector_method`'s body (spec 3.6, sema.py ~24636).
+// port: sema.BodyChecker.check_vector_method
+/// A method of a vector value (spec 3.6 "Methods").
 pub fn vector_method_body(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
     cur: ExprId,
-    st: TypeId,
+    vt: TypeId,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_methods.vector_method_body")?
-    Err(Abort.CompileError)
+    let c = mcall(ck, bc, e)
+    let en = ast.NodeId { i: e }
+    let call = match ck.ast.get(en) {
+        Some(n) => match n.kind {
+            ast.Kind.Call(x) => x,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(ck.alloc)
+    let nr = nb.extend_from_slice(ck.ds.pool.get(c.name))
+    if nr.is_err() {
+        nb.deinit()
+        return Err(Abort.Internal)
+    }
+    let r = vector_method_named(ck, bc, e, en, call, c, nb.as_slice(), cur, vt)
+    nb.deinit()
+    r
+}
+
+fn vector_lanes_elem(ck: &Checker, vt: TypeId) (u32, TypeId) {
+    match ck.ts.kind(vt) {
+        types.Ty.Vector(v) => (v.lanes, v.elem),
+        _ => (0, core.ERR),
+    }
+}
+
+/// `VEC_METHOD_ARGS.get(name) or 0`.
+fn vec_method_args(name: []u8) u32 {
+    let ones: [16][]u8 = [
+        "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem",
+        "saturating_add", "saturating_sub", "saturating_mul", "shl_wrapping", "shr_wrapping",
+        "min", "max", "copysign", "minimum", "maximum", "fma",
+    ]
+    if mem.eql(u8, name, "clamp") or mem.eql(u8, name, "fma") { return 2 }
+    if in_names(&ones, name) { return 1 }
+    0
+}
+
+fn vector_method_named(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    en: ast.NodeId,
+    call: ast.Call,
+    c: MCall,
+    name: []u8,
+    cur: ExprId,
+    vt: TypeId,
+) Abort!ExprId {
+    let (lanes, elem) = vector_lanes_elem(ck, vt)
+    let ek = elem_kind(ck, elem)
+    let known = in_names(&rf.VECTOR_VALUE_MEMBERS, name) or
+        (ek == 0 and in_names(&rf.VECTOR_INT_MEMBERS, name)) or
+        (ek == 1 and in_names(&rf.VECTOR_FLOAT_MEMBERS, name)) or
+        (ek == 2 and in_names(&rf.VECTOR_MASK_MEMBERS, name))
+    if not known {
+        state.say(ck, "no method named `")?
+        unknown_vector_method(ck, bc, c, name, vt, ek)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    let v = coerce.use_value(ck, bc, cur)?
+    let sp = c.span
+    if mem.eql(u8, name, "to_array") {
+        if not vectors.vec_arity(ck, bc, en, name, 0)? { return expr.err_expr(ck, sp) }
+        let at = ck.ts().array(elem, lanes as u64)?
+        return vecops.vec_op(ck, bc, at, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "get") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let a0 = tv.arg(ck, bc, c.args, 0)
+        let i = coerce.expr_to(ck, bc, a0, types.USIZE)?
+        if core.is_err(hty_of(ck, i)) { return expr.err_expr(ck, sp) }
+        let ot = tv.option_of(ck, bc, elem)?
+        return vecops.vec_op(ck, bc, ot, sp, name, &[v, i])
+    }
+    if mem.eql(u8, name, "store") or mem.eql(u8, name, "store_unchecked") {
+        if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+        if mem.eql(u8, name, "store_unchecked") {
+            state.say(ck, "`")?
+            state.say(ck, name)?
+            state.say(ck, "`")?
+            let w = state.take(ck)?
+            require_unsafe(ck, bc, w, c.name_span)?
+        }
+        let slt = ck.ts().slice(elem, true)?
+        let a0 = tv.arg(ck, bc, c.args, 0)
+        let a1 = tv.arg(ck, bc, c.args, 1)
+        let xs = coerce.arg_to(ck, bc, a0, slt)?
+        let at = coerce.expr_to(ck, bc, a1, types.USIZE)?
+        if core.is_err(hty_of(ck, xs)) or core.is_err(hty_of(ck, at)) { return expr.err_expr(ck, sp) }
+        let rt = if mem.eql(u8, name, "store") { types.BOOL } else { types.VOID }
+        return vecops.vec_op(ck, bc, rt, sp, name, &[v, xs, at])
+    }
+    if mem.eql(u8, name, "shuffle") or mem.eql(u8, name, "swizzle") {
+        let shuffle = mem.eql(u8, name, "shuffle")
+        let n: u32 = if shuffle { 2 } else { 1 }
+        if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(ck, sp) }
+        var b: ?ExprId = None
+        if shuffle {
+            let a0 = tv.arg(ck, bc, c.args, 0)
+            b = Some(vectors.vec_value(ck, bc, ast.NodeId { i: a0 }, vt)?)
+        }
+        let ia = tv.arg(ck, bc, c.args, n - 1)
+        let total = if shuffle { lanes +% lanes } else { lanes }
+        var idx = List(u32).init(ck.alloc)
+        let ok = match vectors.shuffle_indices(ck, bc, ast.NodeId { i: ia }, lanes, total, name, c.base_span, &mut idx) {
+            Ok(x) => x,
+            Err(er) => {
+                idx.deinit()
+                return Err(er)
+            },
+        }
+        let b_err = match b {
+            Some(bh) => core.is_err(hty_of(ck, bh)),
+            None => false,
+        }
+        if b_err or not ok {
+            idx.deinit()
+            return expr.err_expr(ck, sp)
+        }
+        let rt = match ck.ts().vector(u32.try_from(idx.len()) ?? 0, elem) {
+            Ok(t) => t,
+            Err(er) => {
+                idx.deinit()
+                return Err(er)
+            },
+        }
+        let r = match b {
+            Some(bh) => vecops.vec_op_full(ck, bc, rt, sp, name, &[v, bh], None, Some(idx.as_slice())),
+            None => vecops.vec_op_full(ck, bc, rt, sp, name, &[v], None, Some(idx.as_slice())),
+        }
+        idx.deinit()
+        return r
+    }
+    if mem.eql(u8, name, "bit_cast") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let an = tv.arg(ck, bc, c.args, 0)
+        let w = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+        if core.is_err(w) { return expr.err_expr(ck, sp) }
+        let ok = match ck.ts.kind(w) {
+            types.Ty.Int(_) => true,
+            types.Ty.Float(_) => true,
+            types.Ty.Vector(_) => not types.is_mask(&ck.ts, w),
+            _ => false,
+        }
+        let vsz = types.size_of(ck.ts(), vt)?
+        let same = ok and types.size_of(ck.ts(), w)? == vsz
+        if types.is_mask(&ck.ts, vt) or not same {
+            state.say(ck, "`bit_cast` from `")?
+            state.say_ty(ck, vt)?
+            state.say(ck, "` to `")?
+            state.say_ty(ck, w)?
+            state.say(ck, "` is not allowed")?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "not a numeric type of the same size")?
+            state.say(ck, "`v.bit_cast(W)` reinterprets a numeric vector as an integer, a float or a numeric vector of the same size (")?
+            say_i128(ck, vsz)?
+            state.say(ck, " bytes) (spec 3.6)")?
+            let hp = state.take(ck)?
+            let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+            state.error_full(ck, "T012", m, Some(asp), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+            return expr.err_expr(ck, sp)
+        }
+        return vecops.vec_op(ck, bc, w, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "truncate") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let an = tv.arg(ck, bc, c.args, 0)
+        let u = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+        if core.is_err(u) { return expr.err_expr(ck, sp) }
+        let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+        let int_ok = match types.int_info(&ck.ts, u) {
+            Some((bits, _)) => bits <= 64,
+            None => false,
+        }
+        if not int_ok {
+            state.say(ck, "`truncate` takes an integer lane type, found `")?
+            state.say_ty(ck, u)?
+            state.say(ck, "`")?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "expected an integer type")?
+            let hp = state.txt(ck, "write `v.truncate(u8)` (spec 3.6)")?
+            state.error_full(ck, "T001", m, Some(asp), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+            return expr.err_expr(ck, sp)
+        }
+        var se = List(u8).init(ck.alloc)
+        match types.vector_shape_error(&ck.ts, lanes as u64, u, &mut se) {
+            Ok(_) => {},
+            Err(er) => {
+                se.deinit()
+                return Err(er)
+            },
+        }
+        if se.len() != 0 {
+            let rt0 = match ck.ts().vector(lanes, u) {
+                Ok(t) => t,
+                Err(er) => {
+                    se.deinit()
+                    return Err(er)
+                },
+            }
+            let r1 = state.say(ck, "invalid vector type `")
+            let r2 = state.say_ty(ck, rt0)
+            let r3 = state.say(ck, "`: ")
+            let r4 = state.say(ck, se.as_slice())
+            se.deinit()
+            r1?
+            r2?
+            r3?
+            r4?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "not a vector shape")?
+            state.error_full(ck, "T040", m, Some(asp), l, &NO_LABELS, &NO_NOTES, None)?
+            return expr.err_expr(ck, sp)
+        }
+        se.deinit()
+        if u == elem { return Ok(v) }
+        let rt = ck.ts().vector(lanes, u)?
+        return vecops.vec_op(ck, bc, rt, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "select") {
+        // `m.select(a, b)`: the lanes' type is `a`'s, of the mask's count.
+        if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+        return vecops.check_vector_select(ck, bc, en, call, v, vt)
+    }
+    // Lane-wise methods with vector operands of the receiver's type.
+    let n_args = vec_method_args(name)
+    if not vectors.vec_arity(ck, bc, en, name, n_args)? { return expr.err_expr(ck, sp) }
+    var args = List(u32).init(ck.alloc)
+    var bad = false
+    let pr = args.push(v)
+    if pr.is_err() {
+        args.deinit()
+        return Err(Abort.Internal)
+    }
+    var i: u32 = 0
+    while i < c.args.len {
+        let a = tv.arg(ck, bc, c.args, i)
+        i = i + 1
+        let h = match vectors.vec_value(ck, bc, ast.NodeId { i: a }, vt) {
+            Ok(h) => h,
+            Err(er) => {
+                args.deinit()
+                return Err(er)
+            },
+        }
+        if core.is_err(hty_of(ck, h)) { bad = true }
+        let pr2 = args.push(h)
+        if pr2.is_err() {
+            args.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    if bad {
+        args.deinit()
+        return expr.err_expr(ck, sp)
+    }
+    let rt = match vector_result_type(ck, bc, name, vt, lanes, elem) {
+        Ok(t) => t,
+        Err(er) => {
+            args.deinit()
+            return Err(er)
+        },
+    }
+    let r = vecops.vec_op(ck, bc, rt, sp, name, args.as_slice())
+    args.deinit()
+    r
+}
+
+fn vector_result_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    vt: TypeId,
+    lanes: u32,
+    elem: TypeId,
+) Abort!TypeId {
+    let checked: [5][]u8 = ["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"]
+    if in_names(&checked, name) { return tv.option_of(ck, bc, vt) }
+    if mem.eql(u8, name, "all") or mem.eql(u8, name, "any") { return Ok(types.BOOL) }
+    if mem.starts_with(u8, name, "reduce_") { return Ok(elem) }
+    if mem.eql(u8, name, "count") {
+        let lo = types.Bound { neg: false, mag: 0 }
+        let hi = types.Bound { neg: false, mag: lanes as u128 }  // `RangeType(u32, 0, lanes + 1)`: last = lanes
+        return ck.ts().range(types.U32, lo, hi)
+    }
+    if mem.eql(u8, name, "to_bits") {
+        var bits: u32 = 8
+        while bits < lanes and bits < 128 { bits = bits +% bits }
+        return Ok(match bits {
+            8 => types.U8,
+            16 => types.U16,
+            32 => types.U32,
+            64 => types.U64,
+            _ => types.U128,
+        })
+    }
+    Ok(vt)
+}
+
+/// 0 integer, 1 float, 2 mask lanes (`reflect.vector_value_members`).
+fn elem_kind(ck: &Checker, elem: TypeId) u32 {
+    match ck.ts.kind(elem) {
+        types.Ty.Int(_) => 0,
+        types.Ty.Float(_) => 1,
+        _ => 2,
+    }
+}
+
+fn say_names(ck: &mut Checker, xs: [][]u8, first0: bool) Abort!void {
+    var first = first0
+    for k in xs {
+        if not first { state.say(ck, ", ")? }
+        first = false
+        state.say(ck, "`")?
+        state.say(ck, k)?
+        state.say(ck, "`")?
+    }
+    Ok({})
+}
+
+fn say_i128(ck: &mut Checker, n: i128) Abort!void {
+    var digits: [40]u8 = [0u8] ** 40
+    var i: usize = 40
+    var x = if n < 0 { 0 -% n } else { n }
+    if x == 0 { return state.say(ck, "0") }
+    while x > 0 and i > 0 {
+        i = i - 1
+        digits[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+    }
+    if n < 0 { state.say(ck, "-")? }
+    state.say(ck, digits[i..40])
+}
+
+/// N004 for a method that is not one of the vector's.
+fn unknown_vector_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: MCall,
+    name: []u8,
+    vt: TypeId,
+    ek: u32,
+) Abort!void {
+    state.say(ck, name)?
+    state.say(ck, "` on type `")?
+    state.say_ty(ck, vt)?
+    state.say(ck, "`")?
+    let m = state.take(ck)?
+    let l = state.txt(ck, "method not found")?
+    let libm: [9][]u8 = ["sin", "cos", "tan", "exp", "log", "pow", "exp2", "log2", "log10"]
+    if in_names(&libm, name) {
+        state.say(ck, "the libm functions are not lifted to vectors: apply `float.")?
+        state.say(ck, name)?
+        state.say(ck, "` to each lane of `v.to_array()` (spec 3.6)")?
+    } else {
+        if in_names(&rf.VECTOR_INT_MEMBERS, name) or in_names(&rf.VECTOR_FLOAT_MEMBERS, name) or
+            in_names(&rf.VECTOR_MASK_MEMBERS, name) {
+            let kind: []u8 = if ek == 0 { "integer" } else if ek == 1 { "float" } else { "mask" }
+            state.say(ck, "`")?
+            state.say(ck, name)?
+            state.say(ck, "` is not a method of ")?
+            state.say(ck, kind)?
+            state.say(ck, " vectors; ")?
+        }
+        state.say(ck, "the methods of `")?
+        state.say_ty(ck, vt)?
+        state.say(ck, "` are ")?
+        say_names(ck, &rf.VECTOR_VALUE_MEMBERS, true)?
+        if ek == 0 { say_names(ck, &rf.VECTOR_INT_MEMBERS, false)? }
+        if ek == 1 { say_names(ck, &rf.VECTOR_FLOAT_MEMBERS, false)? }
+        if ek == 2 { say_names(ck, &rf.VECTOR_MASK_MEMBERS, false)? }
+        state.say(ck, " (spec 3.6)")?
+    }
+    let hp = state.take(ck)?
+    state.error_full(ck, "N004", m, Some(c.name_span), l, &NO_LABELS, &NO_NOTES, Some(hp))
 }
 
 /// TEMP(8l): `self.diverging_after(args[:-1], last, span)` (int_op_never).
@@ -897,4 +1276,11 @@ pub fn diverging_after(
 ) Abort!ExprId {
     stub.not_ported(ck, "temp8j_methods.diverging_after")?
     Err(Abort.CompileError)
+}
+
+fn hty_of(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
 }
