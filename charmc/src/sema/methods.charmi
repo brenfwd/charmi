@@ -5,6 +5,7 @@
 // methods (their folding bodies are TEMP stubs until 8h's fold lands).
 
 import ast
+import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Label
@@ -13,18 +14,30 @@ import diagnostics.Text
 import fold
 import hir
 import hir.HExprKind
+import ids
 import ids.NodeId
 import ids.TypeId
+import reflect as rf
+import resolve
 import sema.body.BodyChecker
 import sema.calls
 import sema.closures
 import sema.coerce
+import sema.coerce.ExprId
 import sema.constrained
 import sema.core
+import sema.ct_for
+import sema.defaults
 import sema.expr
+import sema.fnbody
+import sema.helpers
 import sema.layout_checks
 import sema.macro_body
+import sema.macro_check
 import sema.paths
+import sema.reflect_body
+import sema.reflect_check
+import sema.signatures
 import sema.state
 import sema.state.Checker
 import sema.state.error_at
@@ -32,14 +45,11 @@ import sema.state.say
 import sema.state.say_text
 import sema.state.say_ty
 import sema.state.take
-import sema.temp8j_calls
-import sema.temp8j_coerce as tc
-import sema.temp8j_coerce.ExprId
-import sema.temp8j_methods as tm
-import sema.temp8j_methods.MCall
-import sema.temp8j_variants as tv
-import sema.temp8j_variants.Args
 import sema.variants
+import sema.variants.Args
+import sema.variants.LocalId
+import sema.vecops
+import sema.vectors
 import sema.views
 import sema.visibility
 import std.collections.List
@@ -124,24 +134,24 @@ pub fn check_assoc_call(
     e: NodeId,
     tp: TypeId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
+    let c = mcall(ck, bc, e)
     if core.is_err(tp) { return give_up(ck, bc, c.args, c.span) }
     match ck.ts.kind(tp) {
         Ty.Interface(_) => return views.check_iface_call(ck, bc, e, tp),  // phase 4g, D-197
         _ => {},
     }
-    match tm.assoc_call_special(ck, bc, e, tp)? {
+    match assoc_call_special(ck, bc, e, tp)? {
         Some(h) => return Ok(h),
         None => {},
     }
-    if tm.text_is(ck, bc, c.name, "try_from") or tm.text_is(ck, bc, c.name, "round_from") {
+    if text_is(ck, bc, c.name, "try_from") or text_is(ck, bc, c.name, "round_from") {
         let numeric = match ck.ts.kind(tp) {
             Ty.Int(_) => true,
             Ty.Float(_) => true,
             Ty.Bool => true,
             _ => false,
         }
-        let round = tm.text_is(ck, bc, c.name, "round_from")
+        let round = text_is(ck, bc, c.name, "round_from")
         if numeric or round { return check_try_from(ck, bc, e, tp, round) }
     }
     if ck.ts.enum_of(tp).is_some() {
@@ -160,12 +170,12 @@ pub fn check_assoc_call(
             None => {},
         }
     }
-    match tm.assoc_call_reflect(ck, bc, e, tp)? {
+    match assoc_call_reflect(ck, bc, e, tp)? {
         Some(h) => return Ok(h),
         None => {},
     }
     if not is_nominal(ck, bc, tp) {
-        match tm.default_instance(ck, bc, tp, c.name, c.span)? {
+        match default_instance(ck, bc, tp, c.name, c.span)? {
             Some(Some(inst)) => {
                 let none: [0]ExprId = []
                 return calls.finish_fn_call(ck, bc, e, inst, (none[0..0]))  // `T.show(x)` on `i32` (D-197)
@@ -190,10 +200,10 @@ pub fn check_assoc_call(
         report(ck, bc, "T015", m, c.callee_span, l, help)?
         return give_up(ck, bc, c.args, c.span)
     }
-    let asym = match tm.assoc_get(ck, bc, tp, c.name) {
+    let asym = match assoc_get(ck, bc, tp, c.name) {
         Some(a) => a,
         None => {
-            match tm.default_instance(ck, bc, tp, c.name, c.span)? {
+            match default_instance(ck, bc, tp, c.name, c.span)? {
                 Some(Some(inst)) => {
                     let none: [0]ExprId = []
                     return calls.finish_fn_call(ck, bc, e, inst, (none[0..0]))  // `W.write_all(w, ..)` (D-197)
@@ -212,7 +222,7 @@ pub fn check_assoc_call(
             return give_up(ck, bc, c.args, c.span)
         },
     }
-    tm.check_assoc_visibility(ck, bc, tp, asym.sym, c.name, c.name_span)?
+    check_assoc_visibility(ck, bc, tp, asym.sym, c.name, c.name_span)?
     if not asym.is_fn {
         say(ck, "`")?
         say_ty(ck, tp)?
@@ -232,10 +242,10 @@ pub fn check_assoc_call(
 /// `recv.name(args)`: a built-in method, a closure call, a callable field
 /// or a method of the receiver's type with its receiver adjusted.
 pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
+    let c = mcall(ck, bc, e)
     calls.warn_unexpanded_macro(ck, bc, c.callee)?
-    let recv = tc.check_expr(ck, bc, c.base, None)?
-    let rty = tc.hty(ck, bc, recv)
+    let recv = coerce.check_expr(ck, bc, c.base, None)?
+    let rty = coerce.hty(ck, bc, recv)
     if core.is_err(rty) { return give_up(ck, bc, c.args, c.span) }
     if rty == types.NEVER {
         variants.infer_unused_args(ck, bc, c.args)?  // checked, but never evaluated
@@ -270,13 +280,13 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         None => {},
     }
     var cur = calls.auto_deref(ck, bc, recv)?
-    let cty = tc.hty(ck, bc, cur)
+    let cty = coerce.hty(ck, bc, cur)
     match ck.ts.kind(cty) {
         Ty.Range(_) => { cur = coerce.decay(ck, bc, cur)? },  // integer methods on a `Range` (D-120)
         _ => {},
     }
-    let st = tc.hty(ck, bc, cur)
-    match tm.method_call_special(ck, bc, e, recv, cur, st)? {
+    let st = coerce.hty(ck, bc, cur)
+    match method_call_special(ck, bc, e, recv, cur, st)? {
         Some(h) => return Ok(h),
         None => {},
     }
@@ -286,8 +296,8 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         Ty.Vector(_) => return check_vector_method(ck, bc, e, cur, st),  // spec 3.6
         _ => {},
     }
-    if tm.text_is(ck, bc, c.name, "bit_cast") {
-        let own = match tm.assoc_get(ck, bc, st, c.name) {
+    if text_is(ck, bc, c.name, "bit_cast") {
+        let own = match assoc_get(ck, bc, st, c.name) {
             Some(_) => is_nominal(ck, bc, st),
             None => false,
         }
@@ -310,15 +320,15 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         )
     }
     let intish = is_int_t(ck, bc, st) or st == types.COMPTIME_INT
-    if intish and (tm.is_checked_method(ck, bc, c.name) or tm.text_is(ck, bc, c.name, "truncate")) {
+    if intish and (is_checked_method(ck, bc, c.name) or text_is(ck, bc, c.name, "truncate")) {
         return check_int_method(ck, bc, e, cur)
     }
-    if intish and tm.is_int_op_method(ck, bc, c.name) { return check_int_op(ck, bc, e, cur) }
+    if intish and is_int_op_method(ck, bc, c.name) { return check_int_op(ck, bc, e, cur) }
     let builtin = is_builtin_enum(ck, bc, st)
-    let is_query = tm.text_is(ck, bc, c.name, "is_some") or
-        tm.text_is(ck, bc, c.name, "is_none") or
-        tm.text_is(ck, bc, c.name, "is_ok") or
-        tm.text_is(ck, bc, c.name, "is_err")
+    let is_query = text_is(ck, bc, c.name, "is_some") or
+        text_is(ck, bc, c.name, "is_none") or
+        text_is(ck, bc, c.name, "is_ok") or
+        text_is(ck, bc, c.name, "is_err")
     var nbuf: [32]u8 = [0u8] ** 32
     let nlen = copy_name(ck, bc, c.name, &mut nbuf)
     let nm_b = nbuf.slice(0, nlen) ?? return Err(Abort.Internal)
@@ -328,12 +338,12 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         return variants.check_variant_query(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
     }
     if builtin and
-        (tm.text_is(ck, bc, c.name, "map") or
-            (tm.text_is(ck, bc, c.name, "map_err") and types.is_result(&ck.ts, st))) {
+        (text_is(ck, bc, c.name, "map") or
+            (text_is(ck, bc, c.name, "map_err") and types.is_result(&ck.ts, st))) {
         return variants.check_map(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
     }
     let is_closure = ck.ts.closure_of(st).is_some()
-    if is_closure and tm.text_is(ck, bc, c.name, "call") {
+    if is_closure and text_is(ck, bc, c.name, "call") {
         return closures.call_closure(ck, bc, e, recv, cur, st, c.base_span)
     }
     let (is_arr, is_slice, slice_mut, elem) = match ck.ts.kind(st) {
@@ -342,11 +352,10 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         _ => (false, false, false, types.VOID),
     }
     if (is_arr or is_slice) and
-        (tm.text_is(ck, bc, c.name, "get") or tm.text_is(ck, bc, c.name, "slice")) {
+        (text_is(ck, bc, c.name, "get") or text_is(ck, bc, c.name, "slice")) {
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
     }
-    if is_slice and
-        (tm.text_is(ck, bc, c.name, "get_mut") or tm.text_is(ck, bc, c.name, "slice_mut")) {
+    if is_slice and (text_is(ck, bc, c.name, "get_mut") or text_is(ck, bc, c.name, "slice_mut")) {
         if not slice_mut {
             say(ck, "no method named `")?
             say_text(ck, c.name)?
@@ -378,7 +387,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                         bc,
                         "a `[]mut T` grants unique access only while it is reached uniquely (decisions D-014)",
                     )?
-                    let csp = tc.hspan(ck, bc, cur)
+                    let csp = coerce.hspan(ck, bc, cur)
                     report(ck, bc, "T006", m, csp, reason, Some(hp))?
                     return give_up(ck, bc, c.args, c.span)
                 },
@@ -388,7 +397,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
     }
     match ck.ts.kind(st) {
-        Ty.Tuple(el) => match tm.text_digits(ck, bc, c.name) {
+        Ty.Tuple(el) => match text_digits(ck, bc, c.name) {
             Some(k64) => {
                 let leading_zero = c.name.len > 1 and match ck.ds.pool.get(c.name).get(0) {
                     Some(ch) => *ch == 48,
@@ -399,7 +408,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                     let et = ck.ts.elem(el, k)
                     if calls.is_callable_type(ck, bc, et)? {
                         // `t.0(x)`: a tuple element holding a function (D-090).
-                        let fh = tm.mk_field_k(ck, bc, et, c.callee_span, cur, k, c.name)?
+                        let fh = mk_field_k(ck, bc, et, c.callee_span, cur, k, c.name)?
                         return calls.call_value(ck, bc, e, fh)
                     }
                 }
@@ -409,7 +418,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         _ => {},
     }
     if not is_nominal(ck, bc, st) {
-        match tm.default_method_call(ck, bc, e, recv, cur, st)? {
+        match default_method_call(ck, bc, e, recv, cur, st)? {
             Some(h) => return Ok(h),  // `x.show()` on an `i32` (D-197)
             None => {},
         }
@@ -427,10 +436,10 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
             report(ck, bc, "T015", m, c.name_span, l, None)?
         } else {
             var help: ?Text = None
-            if tm.text_is(ck, bc, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
+            if text_is(ck, bc, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
                 help = Some(label(ck, bc, "`len` is a field: write `.len` without parentheses")?)
             }
-            if tm.text_is(ck, bc, c.name, "enumerate") and (is_arr or is_slice) {
+            if text_is(ck, bc, c.name, "enumerate") and (is_arr or is_slice) {
                 help = Some(
                     label(
                         ck,
@@ -450,9 +459,9 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         }
         return give_up(ck, bc, c.args, c.span)
     }
-    let asym = tm.assoc_get(ck, bc, st, c.name)
+    let asym = assoc_get(ck, bc, st, c.name)
     if asym.is_none() {
-        match tm.default_method_call(ck, bc, e, recv, cur, st)? {
+        match default_method_call(ck, bc, e, recv, cur, st)? {
             Some(h) => return Ok(h),  // the interface's defaults (D-197)
             None => {},
         }
@@ -474,11 +483,11 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                     let fty = ck.ts.field_ty(st, k)
                     if calls.is_callable_type(ck, bc, fty)? {
                         // `s.f(x)` with a field `f: fn(A) R` (D-090).
-                        if not tm.field_visible(ck, bc, st, k)? {
+                        if not field_visible(ck, bc, st, k)? {
                             visibility.report_private_field(ck, st, k, c.name_span)?
                             return give_up(ck, bc, c.args, c.span)
                         }
-                        let fh = tm.mk_field_k(ck, bc, fty, c.callee_span, cur, k, c.name)?
+                        let fh = mk_field_k(ck, bc, fty, c.callee_span, cur, k, c.name)?
                         return calls.call_value(ck, bc, e, fh)
                     }
                 },
@@ -536,7 +545,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                         )?,
                     )
                 } else {
-                    help = tm.default_method_help(ck, bc, st, c.name, c.base_span, rty)?
+                    help = default_method_help(ck, bc, st, c.name, c.base_span, rty)?
                 }
                 say(ck, "no method named `")?
                 say_text(ck, c.name)?
@@ -550,8 +559,8 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
             return give_up(ck, bc, c.args, c.span)
         },
     }
-    tm.check_assoc_visibility(ck, bc, st, sym, c.name, c.name_span)?
-    let kind_t = match tm.ensure_declared_self_kind(ck, bc, sym, c.span)? {
+    check_assoc_visibility(ck, bc, st, sym, c.name, c.name_span)?
+    let kind_t = match ensure_declared_self_kind(ck, bc, sym, c.span)? {
         None => return give_up(ck, bc, c.args, c.span),
         Some(None) => {
             let m = not_a_method_message(ck, bc, sym)?
@@ -585,23 +594,22 @@ pub fn check_ptr_method(
     recv: ExprId,
     pt: TypeId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
+    let c = mcall(ck, bc, e)
     let nullable = match ck.ts.kind(pt) {
         Ty.RawPtr(p) => p.nullable,
         _ => false,
     }
-    if nullable and
-        (tm.text_is(ck, bc, c.name, "is_some") or tm.text_is(ck, bc, c.name, "is_none")) {
+    if nullable and (text_is(ck, bc, c.name, "is_some") or text_is(ck, bc, c.name, "is_none")) {
         var nbuf: [32]u8 = [0u8] ** 32
         let nlen = copy_name(ck, bc, c.name, &mut nbuf)
         let nm_b = nbuf.slice(0, nlen) ?? return Err(Abort.Internal)
         return variants.check_variant_query(ck, bc, c.span, c.args, nm_b, c.name_span, recv, pt)
     }
-    if tm.text_is(ck, bc, c.name, "read") or tm.text_is(ck, bc, c.name, "write") {
+    if text_is(ck, bc, c.name, "read") or text_is(ck, bc, c.name, "write") {
         return check_ptr_read_write(ck, bc, e, recv, pt)
     }
-    let is_add = tm.text_is(ck, bc, c.name, "add")
-    if not is_add and not tm.text_is(ck, bc, c.name, "sub") {
+    let is_add = text_is(ck, bc, c.name, "add")
+    if not is_add and not text_is(ck, bc, c.name, "sub") {
         say(ck, "no method named `")?
         say_text(ck, c.name)?
         say(ck, "` on raw pointer type `")?
@@ -647,20 +655,11 @@ pub fn check_ptr_method(
         report(ck, bc, "T002", m, c.span, l, None)?
         return give_up(ck, bc, c.args, c.span)
     }
-    let a0 = tv.arg(ck, bc, c.args, 0)
+    let a0 = variants.arg(ck, bc, c.args, 0)
     let n = coerce.expr_to(ck, bc, a0, types.USIZE)?
-    let nty = tc.hty(ck, bc, n)
+    let nty = coerce.hty(ck, bc, n)
     if core.is_err(nty) { return expr.err_expr(ck, c.span) }
-    tm.mk_binary(
-        ck,
-        bc,
-        pt,
-        c.span,
-        if is_add { "ptr_add" } else { "ptr_sub" },
-        recv,
-        n,
-        c.name_span,
-    )
+    mk_binary(ck, bc, pt, c.span, if is_add { "ptr_add" } else { "ptr_sub" }, recv, n, c.name_span)
 }
 
 // port-partial: sema.BodyChecker.check_ptr_read_write (8j in progress: callees are TEMP stubs)
@@ -673,8 +672,8 @@ pub fn check_ptr_read_write(
     recv: ExprId,
     pt: TypeId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
-    let is_read = tm.text_is(ck, bc, c.name, "read")
+    let c = mcall(ck, bc, e)
+    let is_read = text_is(ck, bc, c.name, "read")
     say(ck, "`")?
     say_text(ck, c.name)?
     say(ck, "` through a raw pointer")?
@@ -717,7 +716,7 @@ pub fn check_ptr_read_write(
         report(ck, bc, "T002", m, c.span, l, None)?
         return give_up(ck, bc, c.args, c.span)
     }
-    if is_read { return tm.mk_deref_owned(ck, bc, pointee, c.span, recv) }
+    if is_read { return mk_deref_owned(ck, bc, pointee, c.span, recv) }
     if not pmut {
         say(ck, "cannot write through `")?
         say_ty(ck, pt)?
@@ -728,19 +727,19 @@ pub fn check_ptr_read_write(
         report(ck, bc, "T005", m, c.name_span, l, Some(hp))?
         return give_up(ck, bc, c.args, c.span)
     }
-    let a0 = tv.arg(ck, bc, c.args, 0)
+    let a0 = variants.arg(ck, bc, c.args, 0)
     let value = coerce.expr_to(ck, bc, a0, pointee)?
-    let vty = tc.hty(ck, bc, value)
+    let vty = coerce.hty(ck, bc, value)
     if core.is_err(vty) { return expr.err_expr(ck, c.span) }
-    let place = tc.mk_deref(ck, bc, pointee, c.callee_span, recv)?
-    tm.mk_raw_write(ck, bc, c.span, place, value)
+    let place = coerce.mk_deref(ck, bc, pointee, c.callee_span, recv)?
+    mk_raw_write(ck, bc, c.span, place, value)
 }
 
 // port-partial: sema.BodyChecker.not_a_method_message (8j in progress: callees are TEMP stubs)
 /// T017 headline: why `asym` cannot be called with method syntax (spec
 /// 3.1).
 pub fn not_a_method_message(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) Abort!Text {
-    let (name, self_pos, self_ty, is_fn_decl) = tm.self_param_info(ck, bc, sym)
+    let (name, self_pos, self_ty, is_fn_decl) = self_param_info(ck, bc, sym)
     if not is_fn_decl {
         say(ck, "`")?
         say_text(ck, name)?
@@ -787,7 +786,7 @@ pub fn adjust_receiver(
     sp: Span,
     method: Text,
 ) Abort!ExprId {
-    let rt = tc.hty(ck, bc, recv)
+    let rt = coerce.hty(ck, bc, recv)
     let (r_is_ref, r_mut, r_to) = match ck.ts.kind(rt) {
         Ty.Ref(r) => (true, r.mut_, r.to),
         _ => (false, false, types.VOID),
@@ -798,7 +797,7 @@ pub fn adjust_receiver(
             report_linear_temp_borrow(ck, bc, cur)?
         }
         let t = ck.ts().ref_to(st, false)?
-        return tc.mk_addr_of(ck, bc, t, sp, cur, false)
+        return coerce.mk_addr_of(ck, bc, t, sp, cur, false)
     }
     if mem.eql(u8, kind, "mut") {
         if r_is_ref and r_mut and r_to == st {
@@ -819,12 +818,12 @@ pub fn adjust_receiver(
             report_linear_temp_borrow(ck, bc, cur)?
         }
         let t = ck.ts().ref_to(st, true)?
-        return tc.mk_addr_of(ck, bc, t, sp, cur, true)
+        return coerce.mk_addr_of(ck, bc, t, sp, cur, true)
     }
     // by value: `self: Self`
     if hir.is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(ck.ts(), st)? {
-        if tc.path_base(ck, bc, cur).is_some() {
-            let is_elem = tc.is_index(ck, bc, cur)
+        if coerce.path_base(ck, bc, cur).is_some() {
+            let is_elem = coerce.is_index(ck, bc, cur)
             let what: []u8 = if is_elem { "element" } else { "field" }
             if ck.ts.closure_of(st).is_some() {
                 // A closure type has no name to spell the call with (D-094).
@@ -881,8 +880,8 @@ fn t006_borrow(
 
 // port-partial: sema.BodyChecker.report_linear_temp_borrow (8j in progress: callees are TEMP stubs)
 pub fn report_linear_temp_borrow(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!void {
-    let t = tc.hty(ck, bc, h)
-    let sp = tc.hspan(ck, bc, h)
+    let t = coerce.hty(ck, bc, h)
+    let sp = coerce.hspan(ck, bc, h)
     say(ck, "linear temporary of type `")?
     say_ty(ck, t)?
     say(ck, "` is discarded after this borrow")?
@@ -897,7 +896,7 @@ pub fn report_linear_temp_borrow(ck: &mut Checker, bc: &mut BodyChecker, h: Expr
 }
 
 fn local_reason(ck: &mut Checker, bc: &mut BodyChecker, l: u32) Abort!?Text {
-    let li = tm.local_info(ck, bc, l)
+    let li = local_info(ck, bc, l)
     if bc.capture_locals.contains(&l) {
         say(ck, "`")?
         say_text(ck, li.name)?
@@ -929,7 +928,7 @@ fn path_reason(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, tail: []u8) Ab
 /// None if the place may be assigned / mutably borrowed, else the reason.
 @recursive(max_depth = 1024)
 pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!?Text {
-    match tm.local_ref(ck, bc, h) {
+    match local_ref(ck, bc, h) {
         Some(l) => return local_reason(ck, bc, l),
         None => {},
     }
@@ -942,10 +941,10 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
         },
         None => {},
     }
-    match tc.path_base(ck, bc, h) {
+    match coerce.path_base(ck, bc, h) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
-            let is_field = tc.field_name(ck, bc, h).is_some()
+            let bt = coerce.hty(ck, bc, base)
+            let is_field = coerce.field_name(ck, bc, h).is_some()
             match ck.ts.kind(bt) {
                 Ty.Slice(s) => {
                     if is_field {
@@ -990,10 +989,10 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
         },
         None => {},
     }
-    match tc.deref_base(ck, bc, h) {
+    match coerce.deref_base(ck, bc, h) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
-            if tm.is_static(ck, bc, base) {
+            let bt = coerce.hty(ck, bc, base)
+            if is_static(ck, bc, base) {
                 // Also `v.DIMS` read through a view's table (D-205).
                 return Ok(Some(path_reason(ck, bc, h, "` is a constant (read-only static data)")?))
             }
@@ -1027,7 +1026,7 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
 pub fn foreign_linear_struct(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool {
     if ck.ts.struct_of(t).is_none() { return Ok(false) }
     if not types.is_linear(ck.ts(), t)? { return Ok(false) }
-    tm.foreign(ck, bc, t)
+    foreign(ck, bc, t)
 }
 
 // port-partial: sema.BodyChecker.shared_deref_of (8j in progress: callees are TEMP stubs)
@@ -1036,7 +1035,7 @@ pub fn foreign_linear_struct(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) 
 pub fn shared_deref_of(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!?ExprId {
     var cur = h
     while true {
-        match tc.path_base(ck, bc, cur) {
+        match coerce.path_base(ck, bc, cur) {
             Some(base) => {
                 if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
                 cur = base
@@ -1044,9 +1043,9 @@ pub fn shared_deref_of(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
             },
             None => {},
         }
-        match tc.deref_base(ck, bc, cur) {
+        match coerce.deref_base(ck, bc, cur) {
             Some(base) => {
-                let bt = tc.hty(ck, bc, base)
+                let bt = coerce.hty(ck, bc, base)
                 match ck.ts.kind(bt) {
                     Ty.Ref(r) => {
                         if r.mut_ {
@@ -1070,9 +1069,9 @@ pub fn shared_deref_of(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
 }
 
 fn deref_base_is_raw(ck: &mut Checker, bc: &mut BodyChecker, d: ExprId) bool {
-    match tc.deref_base(ck, bc, d) {
+    match coerce.deref_base(ck, bc, d) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
+            let bt = coerce.hty(ck, bc, base)
             match ck.ts.kind(bt) {
                 Ty.RawPtr(_) => true,
                 _ => false,
@@ -1113,9 +1112,9 @@ pub fn unique_reason(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!?T
 /// the reason it gave.
 @recursive(max_depth = 1024)
 pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!Text {
-    match tc.deref_base(ck, bc, h) {
+    match coerce.deref_base(ck, bc, h) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
+            let bt = coerce.hty(ck, bc, base)
             let mut_ref = match ck.ts.kind(bt) {
                 Ty.Ref(r) => r.mut_,
                 _ => false,
@@ -1123,7 +1122,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
             if mut_ref {
                 match shared_deref_of(ck, bc, base)? {
                     Some(d) => {
-                        let dbase = tc.deref_base(ck, bc, d) ?? d
+                        let dbase = coerce.deref_base(ck, bc, d) ?? d
                         say(ck, "`")?
                         paths.path_str(ck, base)?
                         say(ck, "` can only be read through `")?
@@ -1141,10 +1140,10 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         None => {},
     }
     var cap_name = closures.capture_field_name(ck, bc, h)
-    let lref = tm.local_ref(ck, bc, h)
+    let lref = local_ref(ck, bc, h)
     match lref {
         Some(l) => if bc.capture_locals.contains(&l) {
-            cap_name = Some(tm.local_info(ck, bc, l).name)
+            cap_name = Some(local_info(ck, bc, l).name)
         },
         None => {},
     }
@@ -1162,7 +1161,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
     }
     match lref {
         Some(l) => {
-            let li = tm.local_info(ck, bc, l)
+            let li = local_info(ck, bc, l)
             if li.is_param {
                 say(ck, "parameters cannot be `var`: bind a mutable copy (`var ")?
                 say_text(ck, li.name)?
@@ -1187,10 +1186,10 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         },
         None => {},
     }
-    match tc.path_base(ck, bc, h) {
+    match coerce.path_base(ck, bc, h) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
-            let is_field = tc.field_name(ck, bc, h).is_some()
+            let bt = coerce.hty(ck, bc, base)
+            let is_field = coerce.field_name(ck, bc, h).is_some()
             let slice_base = match ck.ts.kind(bt) {
                 Ty.Slice(_) => true,
                 _ => false,
@@ -1215,11 +1214,11 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         },
         None => {},
     }
-    match tc.deref_base(ck, bc, h) {
+    match coerce.deref_base(ck, bc, h) {
         Some(base) => {
-            let bt = tc.hty(ck, bc, base)
-            if tm.is_static(ck, bc, base) {
-                let hty = tc.hty(ck, bc, h)
+            let bt = coerce.hty(ck, bc, base)
+            if is_static(ck, bc, base) {
+                let hty = coerce.hty(ck, bc, h)
                 let is_slice = match ck.ts.kind(hty) {
                     Ty.Slice(_) => true,
                     _ => false,
@@ -1277,7 +1276,7 @@ pub fn check_try_from(
     tp: TypeId,
     round: bool,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
+    let c = mcall(ck, bc, e)
     let name: []u8 = if round { "round_from" } else { "try_from" }
     if c.args.len != 1 {
         say(ck, "`")?
@@ -1325,20 +1324,20 @@ pub fn check_try_from(
         variants.infer_args(ck, bc, Some(c.args))?
         return expr.err_expr(ck, c.span)
     }
-    let a0 = tv.arg(ck, bc, c.args, 0)
+    let a0 = variants.arg(ck, bc, c.args, 0)
     var h = coerce.operand_value(ck, bc, a0, None)?
-    var ht = tc.hty(ck, bc, h)
+    var ht = coerce.hty(ck, bc, h)
     if core.is_err(ht) { return expr.err_expr(ck, c.span) }
     if ht == types.NEVER { return Ok(h) }
     if is_float_t or types.is_float(&ck.ts, ht) or ht == types.COMPTIME_FLOAT {
         let tbits = float_bits(ck, tp)
         if ht == types.COMPTIME_INT and is_float_t {
-            match tc.int_lit(ck, bc, h) {
+            match coerce.int_lit(ck, bc, h) {
                 Some((v, _)) => {
                     let iv = iv_int(ck, v)?
                     if round {
                         let f = of_(fold.int_to_float(ck.ints(), iv, tbits))?
-                        return tc.mk_float_lit(ck, bc, tp, c.span, f)
+                        return coerce.mk_float_lit(ck, bc, tp, c.span, f)
                     }
                     // A constant: exactly representable or not, known now.
                     let opt0 = layout_checks.option_of(ck, tp)?
@@ -1346,8 +1345,8 @@ pub fn check_try_from(
                     let dst = fold.NumTy { float: true, bits: tbits, signed: true }
                     match on_(fold.num_try_from(ck.ints(), fold.Num.I(iv), src, dst))? {
                         Some(fold.Num.F(r0)) => {
-                            let fl = tc.mk_float_lit(ck, bc, tp, c.span, r0)?
-                            return tc.mk_make_enum(
+                            let fl = coerce.mk_float_lit(ck, bc, tp, c.span, r0)?
+                            return coerce.mk_make_enum(
                                 ck,
                                 bc,
                                 opt0,
@@ -1356,7 +1355,14 @@ pub fn check_try_from(
                                 Some(fl),
                             )
                         },
-                        _ => return tc.mk_make_enum(ck, bc, opt0, c.span, types.NONE_VARIANT, None),
+                        _ => return coerce.mk_make_enum(
+                            ck,
+                            bc,
+                            opt0,
+                            c.span,
+                            types.NONE_VARIANT,
+                            None,
+                        ),
                     }
                 },
                 None => {},
@@ -1364,14 +1370,14 @@ pub fn check_try_from(
         }
         if ht == types.COMPTIME_FLOAT {
             h = coerce.materialize(ck, bc, h, Some(types.F64))?
-            ht = tc.hty(ck, bc, h)
+            ht = coerce.hty(ck, bc, h)
             if core.is_err(ht) { return expr.err_expr(ck, c.span) }
         } else if ht == types.COMPTIME_INT {
             h = coerce.materialize(ck, bc, h, None)?
-            ht = tc.hty(ck, bc, h)
+            ht = coerce.hty(ck, bc, h)
         }
         if not (is_int_t(ck, bc, ht) or types.is_float(&ck.ts, ht)) {
-            let hsp = tc.hspan(ck, bc, h)
+            let hsp = coerce.hspan(ck, bc, h)
             say(ck, "`")?
             say_ty(ck, tp)?
             say(ck, ".")?
@@ -1389,18 +1395,18 @@ pub fn check_try_from(
         return mk_num_convert(ck, opt, c.span, "try_from", h)
     }
     let opt = layout_checks.option_of(ck, tp)?
-    match tc.int_lit(ck, bc, h) {
+    match coerce.int_lit(ck, bc, h) {
         Some((v, _)) => if ht == types.COMPTIME_INT or is_int_t(ck, bc, ht) {
             if types.int_contains(&ck.ts, tp, types.Bound { neg: v.neg, mag: v.mag }) {
-                let lit = tc.mk_int_lit(ck, bc, tp, c.span, v, false)?
-                return tc.mk_make_enum(ck, bc, opt, c.span, types.SOME_VARIANT, Some(lit))
+                let lit = coerce.mk_int_lit(ck, bc, tp, c.span, v, false)?
+                return coerce.mk_make_enum(ck, bc, opt, c.span, types.SOME_VARIANT, Some(lit))
             }
-            return tc.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
+            return coerce.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
         },
         None => {},
     }
     if not is_int_t(ck, bc, ht) {
-        let hsp = tc.hspan(ck, bc, h)
+        let hsp = coerce.hspan(ck, bc, h)
         say(ck, "`")?
         say_ty(ck, tp)?
         say(ck, ".try_from` converts an integer, found `")?
@@ -1424,7 +1430,7 @@ pub fn check_bit_cast_method(
     st: TypeId,
     recv_ty: TypeId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
+    let c = mcall(ck, bc, e)
     if c.args.len != 1 {
         say(ck, "`bit_cast` takes 1 argument (a type) but ")?
         put_u32(ck, bc, c.args.len)?
@@ -1434,13 +1440,13 @@ pub fn check_bit_cast_method(
         report(ck, bc, "T002", m, c.span, l, None)?
         return expr.err_expr(ck, c.span)
     }
-    let a0 = tv.arg(ck, bc, c.args, 0)
-    let target = sema.temp8j_calls.eval_type(ck, bc, a0)?
+    let a0 = variants.arg(ck, bc, c.args, 0)
+    let target = sema.calls.eval_type(ck, bc, a0)?
     if core.is_err(target) { return expr.err_expr(ck, c.span) }
     var h = coerce.use_value(ck, bc, cur)?
-    var ht = tc.hty(ck, bc, h)
+    var ht = coerce.hty(ck, bc, h)
     if core.is_err(ht) { return expr.err_expr(ck, c.span) }
-    if ht == types.NEVER { return tc.mk_coerce(ck, bc, target, c.span, h, "never", false) }
+    if ht == types.NEVER { return coerce.mk_coerce(ck, bc, target, c.span, h, "never", false) }
     let numeric = is_int_t(ck, bc, target) or types.is_float(&ck.ts, target)
     if numeric and (ht == types.COMPTIME_INT or ht == types.COMPTIME_FLOAT) {
         let size = types.size_of(ck.ts(), target)?
@@ -1455,7 +1461,7 @@ pub fn check_bit_cast_method(
         let cty = match ct {
             Some(x) => x,
             None => {
-                let hsp = tc.hspan(ck, bc, h)
+                let hsp = coerce.hspan(ck, bc, h)
                 say(ck, "`bit_cast` from a constant to `")?
                 say_ty(ck, target)?
                 say(ck, "`: no float of that size")?
@@ -1466,7 +1472,7 @@ pub fn check_bit_cast_method(
             },
         }
         h = coerce.coerce(ck, bc, h, Some(cty))?
-        ht = tc.hty(ck, bc, h)
+        ht = coerce.hty(ck, bc, h)
         if core.is_err(ht) { return expr.err_expr(ck, c.span) }
     }
     var rt = recv_ty
@@ -1499,7 +1505,7 @@ pub fn check_bit_cast_method(
         _ => {},
     }
     h = coerce.materialize(ck, bc, h, None)?
-    let src = tc.hty(ck, bc, h)
+    let src = coerce.hty(ck, bc, h)
     if core.is_err(src) { return expr.err_expr(ck, c.span) }
     let src_num = is_int_t(ck, bc, src) or types.is_float(&ck.ts, src)
     if not numeric or not src_num {
@@ -1556,8 +1562,8 @@ pub fn check_int_method(
     e: NodeId,
     cur: ExprId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
-    let is_trunc = tm.text_is(ck, bc, c.name, "truncate")
+    let c = mcall(ck, bc, e)
+    let is_trunc = text_is(ck, bc, c.name, "truncate")
     if c.args.len != 1 {
         say(ck, "`")?
         say_text(ck, c.name)?
@@ -1570,12 +1576,12 @@ pub fn check_int_method(
         if not is_trunc { variants.infer_args(ck, bc, Some(c.args))? }
         return expr.err_expr(ck, c.span)
     }
-    let a0 = tv.arg(ck, bc, c.args, 0)
+    let a0 = variants.arg(ck, bc, c.args, 0)
     if is_trunc {
-        let target = sema.temp8j_calls.eval_type(ck, bc, a0)?
+        let target = sema.calls.eval_type(ck, bc, a0)?
         if core.is_err(target) { return expr.err_expr(ck, c.span) }
         if not is_int_t(ck, bc, target) {
-            let asp = tv.node_span(ck, bc, a0)
+            let asp = variants.node_span(ck, bc, a0)
             say(ck, "`truncate` takes an integer type, found `")?
             say_ty(ck, target)?
             say(ck, "`")?
@@ -1586,50 +1592,50 @@ pub fn check_int_method(
             return expr.err_expr(ck, c.span)
         }
         let recv = coerce.use_value(ck, bc, cur)?
-        match tc.int_lit(ck, bc, recv) {
+        match coerce.int_lit(ck, bc, recv) {
             Some((v, _)) => {
                 let (bits, signed) = types.int_info(&ck.ts, target) ?? (32, true)
                 let iv = iv_int(ck, v)?
                 let w = oi(fold.wrap_int(ck.ints(), iv, bits, signed))?
                 let wv = int_iv(ck, w)? ?? return Err(Abort.Internal)
-                return tc.mk_int_lit(ck, bc, target, c.span, wv, false)
+                return coerce.mk_int_lit(ck, bc, target, c.span, wv, false)
             },
             None => {},
         }
-        if tc.hty(ck, bc, recv) == target { return Ok(recv) }
+        if coerce.hty(ck, bc, recv) == target { return Ok(recv) }
         return mk_int_convert(ck, target, c.span, "truncate", recv)
     }
-    let op: []u8 = if tm.text_is(ck, bc, c.name, "checked_add") {
+    let op: []u8 = if text_is(ck, bc, c.name, "checked_add") {
         "add"
-    } else if tm.text_is(ck, bc, c.name, "checked_sub") {
+    } else if text_is(ck, bc, c.name, "checked_sub") {
         "sub"
-    } else if tm.text_is(ck, bc, c.name, "checked_mul") {
+    } else if text_is(ck, bc, c.name, "checked_mul") {
         "mul"
-    } else if tm.text_is(ck, bc, c.name, "checked_div") {
+    } else if text_is(ck, bc, c.name, "checked_div") {
         "div"
     } else {
         "rem"
     }
     var lhs = coerce.use_value(ck, bc, cur)?
     var rhs: ExprId = 0
-    if tc.hty(ck, bc, lhs) == types.COMPTIME_INT {
+    if coerce.hty(ck, bc, lhs) == types.COMPTIME_INT {
         rhs = coerce.operand_value(ck, bc, a0, None)?
-        let rt = tc.hty(ck, bc, rhs)
+        let rt = coerce.hty(ck, bc, rhs)
         if core.is_err(rt) { return expr.err_expr(ck, c.span) }
         if is_int_t(ck, bc, rt) {
             lhs = coerce.coerce(ck, bc, lhs, Some(rt))?
         } else {
             lhs = coerce.materialize(ck, bc, lhs, None)?
-            let lt = tc.hty(ck, bc, lhs)
+            let lt = coerce.hty(ck, bc, lhs)
             let r2 = coerce.materialize(ck, bc, rhs, Some(lt))?
             rhs = coerce.coerce(ck, bc, r2, Some(lt))?
         }
     } else {
-        let lt = tc.hty(ck, bc, lhs)
+        let lt = coerce.hty(ck, bc, lhs)
         rhs = coerce.expr_to(ck, bc, a0, lt)?
     }
-    let lt = tc.hty(ck, bc, lhs)
-    let rt = tc.hty(ck, bc, rhs)
+    let lt = coerce.hty(ck, bc, lhs)
+    let rt = coerce.hty(ck, bc, rhs)
     if core.is_err(lt) or core.is_err(rt) { return expr.err_expr(ck, c.span) }
     if not is_int_t(ck, bc, lt) {
         say(ck, "`")?
@@ -1643,7 +1649,7 @@ pub fn check_int_method(
         return expr.err_expr(ck, c.span)
     }
     let opt = layout_checks.option_of(ck, lt)?
-    match (tc.int_lit(ck, bc, lhs), tc.int_lit(ck, bc, rhs)) {
+    match (coerce.int_lit(ck, bc, lhs), coerce.int_lit(ck, bc, rhs)) {
         (Some((av, _)), Some((bv, _))) => {
             let a = iv_int(ck, av)?
             let b = iv_int(ck, bv)?
@@ -1672,13 +1678,20 @@ pub fn check_int_method(
                         ck.cvals.ints.eq(b, minus_one)
                     if in_range and not rem_ovf {
                         let xv = int_iv(ck, x)? ?? return Err(Abort.Internal)
-                        let lit = tc.mk_int_lit(ck, bc, lt, c.span, xv, false)?
-                        return tc.mk_make_enum(ck, bc, opt, c.span, types.SOME_VARIANT, Some(lit))
+                        let lit = coerce.mk_int_lit(ck, bc, lt, c.span, xv, false)?
+                        return coerce.mk_make_enum(
+                            ck,
+                            bc,
+                            opt,
+                            c.span,
+                            types.SOME_VARIANT,
+                            Some(lit),
+                        )
                     }
                 },
                 None => {},
             }
-            return tc.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
+            return coerce.mk_make_enum(ck, bc, opt, c.span, types.NONE_VARIANT, None)
         },
         _ => {},
     }
@@ -1694,8 +1707,8 @@ pub fn check_int_method(
 /// `a.saturating_add(ck, bc)`, `min` / `max` / `clamp`, the wrapping shifts
 /// (spec 5.2; D-116).
 pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: ExprId) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
-    let want: u32 = if tm.text_is(ck, bc, c.name, "clamp") { 2 } else { 1 }
+    let c = mcall(ck, bc, e)
+    let want: u32 = if text_is(ck, bc, c.name, "clamp") { 2 } else { 1 }
     if c.args.len != want {
         let plural: []u8 = if want == 1 { "argument" } else { "arguments" }
         say(ck, "`")?
@@ -1718,7 +1731,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
         return expr.err_expr(ck, c.span)
     }
     let lhs = coerce.use_value(ck, bc, cur)?
-    if tm.text_is(ck, bc, c.name, "shl_wrapping") or tm.text_is(ck, bc, c.name, "shr_wrapping") {
+    if text_is(ck, bc, c.name, "shl_wrapping") or text_is(ck, bc, c.name, "shr_wrapping") {
         return check_wrapping_shift(ck, bc, e, lhs)
     }
     var args = List(ExprId).init(ck.alloc)
@@ -1726,11 +1739,11 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     types.oom(args.push(lhs))?
     var k: u32 = 0
     while k < c.args.len {
-        let a = tv.arg(ck, bc, c.args, k)
-        let lt = tc.hty(ck, bc, lhs)
+        let a = variants.arg(ck, bc, c.args, k)
+        let lt = coerce.hty(ck, bc, lhs)
         let hint: ?TypeId = if is_int_t(ck, bc, lt) { Some(lt) } else { None }
         let h = coerce.operand_value(ck, bc, a, hint)?
-        let ht = tc.hty(ck, bc, h)
+        let ht = coerce.hty(ck, bc, h)
         if core.is_err(ht) {
             args.deinit()
             return expr.err_expr(ck, c.span)
@@ -1740,14 +1753,14 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     }
     var ty = types.I32
     for h in args.as_slice() {
-        let ht = tc.hty(ck, bc, h)
+        let ht = coerce.hty(ck, bc, h)
         if is_int_t(ck, bc, ht) {
             ty = ht
             break
         }
     }
     for h in args.as_slice() {
-        if tc.hty(ck, bc, h) == types.NEVER {
+        if coerce.hty(ck, bc, h) == types.NEVER {
             let r = int_op_never(ck, bc, args.as_slice(), c.span)
             args.deinit()
             return r
@@ -1757,11 +1770,11 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     errdefer out.deinit()
     for h0 in args.as_slice() {
         var h = h0
-        let ht = tc.hty(ck, bc, h)
+        let ht = coerce.hty(ck, bc, h)
         if ht == types.COMPTIME_INT {
             h = coerce.coerce(ck, bc, h, Some(ty))?
         } else if ht != ty {
-            let hsp = tc.hspan(ck, bc, h)
+            let hsp = coerce.hspan(ck, bc, h)
             say(ck, "mismatched operand types for `")?
             say_text(ck, c.name)?
             say(ck, "`: `")?
@@ -1781,7 +1794,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
             out.deinit()
             return expr.err_expr(ck, c.span)
         }
-        let h_t = tc.hty(ck, bc, h)
+        let h_t = coerce.hty(ck, bc, h)
         if core.is_err(h_t) {
             args.deinit()
             out.deinit()
@@ -1793,7 +1806,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     var consts = List(Int).init(ck.alloc)
     errdefer consts.deinit()
     for h in out.as_slice() {
-        match tc.int_lit(ck, bc, h) {
+        match coerce.int_lit(ck, bc, h) {
             Some((v, _)) => {
                 let i = iv_int(ck, v)?
                 types.oom(consts.push(i))?
@@ -1813,7 +1826,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
         let rv = int_iv(ck, r)? ?? return Err(Abort.Internal)
         consts.deinit()
         out.deinit()
-        return tc.mk_int_lit(ck, bc, ty, c.span, rv, false)
+        return coerce.mk_int_lit(ck, bc, ty, c.span, rv, false)
     }
     consts.deinit()
     let run = ck.hir().run(out.as_slice())?
@@ -1828,7 +1841,7 @@ pub fn int_op_never(ck: &mut Checker, bc: &mut BodyChecker, args: []ExprId, sp: 
     var stmts = List(u32).init(ck.alloc)
     errdefer stmts.deinit()
     for h in args {
-        if tc.hty(ck, bc, h) == types.NEVER {
+        if coerce.hty(ck, bc, h) == types.NEVER {
             let r = ck.hir().run(stmts.as_slice())?
             stmts.deinit()
             let blk = hir.HBlock {
@@ -1840,8 +1853,8 @@ pub fn int_op_never(ck: &mut Checker, bc: &mut BodyChecker, args: []ExprId, sp: 
             }
             return ck.hir().add_expr(types.NEVER, sp, HExprKind.Block(blk))
         }
-        if tc.int_lit(ck, bc, h).is_none() {
-            let hsp = tc.hspan(ck, bc, h)
+        if coerce.int_lit(ck, bc, h).is_none() {
+            let hsp = coerce.hspan(ck, bc, h)
             let m = coerce.materialize(ck, bc, h, None)?
             let s = ck.hir().add_stmt(hsp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: m }))?
             types.oom(stmts.push(s))?
@@ -1859,21 +1872,21 @@ pub fn check_wrapping_shift(
     e: NodeId,
     lhs0: ExprId,
 ) Abort!ExprId {
-    let c = tm.mcall(ck, bc, e)
-    let a0 = tv.arg(ck, bc, c.args, 0)
+    let c = mcall(ck, bc, e)
+    let a0 = variants.arg(ck, bc, c.args, 0)
     var amount = coerce.operand_value(ck, bc, a0, None)?
     var lhs = lhs0
-    let l_t = tc.hty(ck, bc, lhs)
-    let a_t = tc.hty(ck, bc, amount)
+    let l_t = coerce.hty(ck, bc, lhs)
+    let a_t = coerce.hty(ck, bc, amount)
     if core.is_err(l_t) or core.is_err(a_t) {
         return expr.err_expr(ck, c.span)
     }
-    if tc.hty(ck, bc, lhs) == types.COMPTIME_INT {
+    if coerce.hty(ck, bc, lhs) == types.COMPTIME_INT {
         // The amount's type says nothing about the shifted value's (D-115):
         // a constant receiver is an `i32`, like `1 << n` (D-003).
         lhs = coerce.materialize(ck, bc, lhs, None)?
     }
-    let lt = tc.hty(ck, bc, lhs)
+    let lt = coerce.hty(ck, bc, lhs)
     if lt == types.NEVER { return Ok(lhs) }
     if not is_int_t(ck, bc, lt) {
         say(ck, "`")?
@@ -1886,14 +1899,14 @@ pub fn check_wrapping_shift(
         report(ck, bc, "T007", m, c.name_span, l, None)?
         return expr.err_expr(ck, c.span)
     }
-    let at = tc.hty(ck, bc, amount)
+    let at = coerce.hty(ck, bc, amount)
     if at == types.NEVER {
-        let lsp = tc.hspan(ck, bc, lhs)
+        let lsp = coerce.hspan(ck, bc, lhs)
         let _ = lsp
-        return tc.mk_block_then(ck, bc, types.NEVER, c.span, lhs, amount)
+        return coerce.mk_block_then(ck, bc, types.NEVER, c.span, lhs, amount)
     }
     if not (is_int_t(ck, bc, at) or at == types.COMPTIME_INT) {
-        let asp = tc.hspan(ck, bc, amount)
+        let asp = coerce.hspan(ck, bc, amount)
         say(ck, "shift amount must be an integer, found `")?
         say_ty(ck, at)?
         say(ck, "`")?
@@ -1903,13 +1916,13 @@ pub fn check_wrapping_shift(
         return expr.err_expr(ck, c.span)
     }
     let (bits, signed) = types.int_info(&ck.ts, lt) ?? (32, true)
-    let is_shl = tm.text_is(ck, bc, c.name, "shl_wrapping")
-    match tc.int_lit(ck, bc, amount) {
+    let is_shl = text_is(ck, bc, c.name, "shl_wrapping")
+    match coerce.int_lit(ck, bc, amount) {
         Some((av, _)) => {
             let mask = (bits as u128) -% 1
             let kk: u128 = if av.neg { (0 -% av.mag) & mask } else { av.mag & mask }
             let k = kk.truncate(u64)
-            match tc.int_lit(ck, bc, lhs) {
+            match coerce.int_lit(ck, bc, lhs) {
                 Some((lv, _)) => {
                     let li = iv_int(ck, lv)?
                     let r = if is_shl {
@@ -1919,12 +1932,12 @@ pub fn check_wrapping_shift(
                         oi(ck.ints().shr(li, k))?
                     }
                     let rv = int_iv(ck, r)? ?? return Err(Abort.Internal)
-                    return tc.mk_int_lit(ck, bc, lt, c.span, rv, false)
+                    return coerce.mk_int_lit(ck, bc, lt, c.span, rv, false)
                 },
                 None => {},
             }
-            let asp = tc.hspan(ck, bc, amount)
-            amount = tc.mk_int_lit(ck, bc, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
+            let asp = coerce.hspan(ck, bc, amount)
+            amount = coerce.mk_int_lit(ck, bc, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
         },
         None => {},
     }
@@ -1942,7 +1955,7 @@ pub fn check_vector_method(
     cur: ExprId,
     st: TypeId,
 ) Abort!ExprId {
-    tm.vector_method_body(ck, bc, e, cur, st)
+    vector_method_body(ck, bc, e, cur, st)
 }
 
 /// Copies the pool text `t` (at most 32 bytes) into `out`; its length.
@@ -2053,4 +2066,1234 @@ fn copy_name_t(ck: &mut Checker, t: Text) ([32]u8, usize) {
         i = i + 1
     }
     (out, i)
+}
+
+// ---- merged from sema.temp8j_methods (8zb) ----
+
+// TEMP(8j): stubs for sema/methods.charmi -- 8g's HIR, 8h's state, the
+// reflection / meta / constrained-generic callees of 8o / 8r / 8s, and the
+// other 8j groups' fns.  Each is the narrowest interface the charmi0 code
+// implies.
+
+// ---- HIR reads (8g) ----
+
+/// TEMP(8g): `h` is an `HLocalRef`: its local.
+pub fn local_ref(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?LocalId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.LocalRef(r) => Some(r.local),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8g): an `HLocal`'s name, `mutable`, `is_param`, `topic`, type.
+pub const LocalInfo = struct {
+    pub name: Text,
+    pub mutable: bool,
+    pub is_param: bool,
+    pub topic: bool,
+    pub ty: TypeId,
+}
+
+pub fn local_info(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) LocalInfo {
+    match ck.hir.local(l) {
+        Some(lo) => LocalInfo {
+            name: lo.name,
+            mutable: lo.mutable,
+            is_param: lo.is_param,
+            topic: lo.topic,
+            ty: lo.ty
+        },
+        None => LocalInfo {
+            name: EMPTY,
+            mutable: false,
+            is_param: false,
+            topic: false,
+            ty: core.ERR
+        },
+    }
+}
+
+/// TEMP(8g): `h` is an `HStatic` or an `HViewConst`.
+pub fn is_static(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) bool {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.Static(_) => true,
+            HExprKind.ViewConst(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// TEMP(8g): `hir.HBinary(ty, span, op, lhs, rhs, op_span)`.
+pub fn mk_binary(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    op: []u8,
+    l: ExprId,
+    r: ExprId,
+    op_span: Span,
+) Abort!ExprId {
+    let opt = state.txt(ck, op)?
+    let b = hir.HBinary {
+        op: opt,
+        lhs: l,
+        rhs: r,
+        op_span: Some(op_span),
+        compound: EMPTY,
+        help: EMPTY
+    }
+    ck.hir().add_expr(ty, sp, HExprKind.Binary(b))
+}
+
+/// TEMP(8g): `hir.HDeref(ty, span, e, raw_owned=True)` (a `p.read()`).
+pub fn mk_deref_owned(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    e: ExprId,
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: true }))
+}
+
+/// TEMP(8g): `HBlock(VOID, span, [HAssign(span, place, value, False,
+/// True)], None, span, False)` (a `p.write(x)`).
+pub fn mk_raw_write(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    place: ExprId,
+    value: ExprId,
+) Abort!ExprId {
+    let a = hir.HAssign { place: place, value: value, compound: false, raw_owned: true }
+    let s = ck.hir().add_stmt(sp, hir.HStmtKind.Assign(a))?
+    let one: [1]u32 = [s]
+    let r = ck.hir().run(one[0..1])?
+    let blk = hir.HBlock {
+        stmts: r,
+        tail: None,
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    ck.hir().add_expr(types.VOID, sp, HExprKind.Block(blk))
+}
+
+/// TEMP(8g): `hir.HField(ty, span, base, k, name)` of a tuple element or a
+/// struct field.
+pub fn mk_field_k(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    base: ExprId,
+    k: u32,
+    name: Text,
+) Abort!ExprId {
+    ck
+        .hir()
+        .add_expr(ty, sp, HExprKind.Field(hir.HField { base: base, index: k as i64, name: name }))
+}
+
+// ---- 8h / 8i state ----
+
+/// TEMP(8h): `self.c.foreign(t)`.
+pub fn foreign(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool {
+    Ok(visibility.foreign(ck, t))
+}
+
+/// `self.require_unsafe(what, span)` (8j calls).
+pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, sp: Span) Abort!void {
+    calls.require_unsafe(ck, bc, what, sp)
+}
+
+/// TEMP(8i): an associated symbol of a struct or enum: `st.assoc.get(name)`.
+pub const AssocSym = struct {
+    pub sym: u32,
+    pub is_fn: bool,
+}
+
+pub fn assoc_get(ck: &mut Checker, bc: &mut BodyChecker, st: TypeId, name: Text) ?AssocSym {
+    let s = macro_check.assoc_lookup(ck, st, ck.ds.get_text(name)) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => Some(AssocSym { sym: s, is_fn: true }),
+            _ => Some(AssocSym { sym: s, is_fn: false }),
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8i): `asym.self_kind` after `self.c.ensure_declared(asym, span)`:
+/// None if not declared; Some(None) for no receiver; else "value" / "ref"
+/// / "mut".
+pub fn ensure_declared_self_kind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: u32,
+    sp: Span,
+) Abort!??[]u8 {
+    if not signatures.ensure_declared(ck, sym, Some(sp))? { return Ok(None) }
+    let sk = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.self_kind,
+            _ => 0,
+        },
+        None => 0,
+    }
+    if sk == 1 { return Ok(Some(Some("ref"))) }
+    if sk == 2 { return Ok(Some(Some("mut"))) }
+    if sk == 3 { return Ok(Some(Some("value"))) }
+    Ok(Some(None))
+}
+
+/// TEMP(8i): `self.check_assoc_visibility(st, asym, name, span)`.
+pub fn check_assoc_visibility(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    st: TypeId,
+    sym: u32,
+    name: Text,
+    sp: Span,
+) Abort!void {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = constrained.check_assoc_visibility(ck, bc, st, sym, nb.as_slice(), sp)
+    nb.deinit()
+    r
+}
+
+/// TEMP(8i): `asym.qual_name`, the declaration's `self` parameter position
+/// (None: no `self`), and `asym.hfn.params[0].ty` if known.
+pub fn self_param_info(ck: &mut Checker, bc: &mut BodyChecker, sym: u32) (
+    Text,
+    ?u32,
+    ?TypeId,
+    bool,
+) {
+    let none: (Text, ?u32, ?TypeId, bool) = (Text { start: 0, len: 0 }, None, None, false)
+    let x = match ck.res.sym(sym) {
+        Some(x) => *x,
+        None => return none,
+    }
+    let f = match x.kind {
+        resolve.SymKind.Fn(f) => f,
+        _ => return none,
+    }
+    var pos: ?u32 = None
+    match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            ast.Kind.FnDecl(d) => {
+                var i: u32 = 0
+                for pid in ck.ast.list(d.params) {
+                    match ck.ast.get(pid) {
+                        Some(pn) => match pn.kind {
+                            ast.Kind.Param(p) => {
+                                if pos.is_none() and mem.eql(u8, ck.ast.name(p.name), "self") {
+                                    pos = Some(i)
+                                }
+                            },
+                            _ => {},
+                        },
+                        None => {},
+                    }
+                    i = i +% 1
+                }
+            },
+            _ => return none,
+        },
+        None => return none,
+    }
+    var ty: ?TypeId = None
+    if f.hfn != ids.NONE {
+        match ck.hir.func(f.hfn) {
+            Some(h) => match ck.hir.ids_of(h.params).get(0) {
+                Some(l0) => match ck.hir.local(*l0) {
+                    Some(lo) => { ty = Some(lo.ty) },
+                    None => {},
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    (f.qual_name, pos, ty, true)
+}
+
+/// TEMP(8h): `self.c.field_visible(st, k)` / `report_private_field`.
+pub fn field_visible(ck: &mut Checker, bc: &mut BodyChecker, st: TypeId, k: u32) Abort!bool {
+    Ok(visibility.field_visible(ck, st, k))
+}
+
+// ---- 8o / 8r / 8s callees: reflection, meta, constrained generics ----
+
+fn in_names(names: [][]u8, s: []u8) bool {
+    for x in names {
+        if mem.eql(u8, x, s) { return true }
+    }
+    false
+}
+
+/// The `ast.Field` of the callee of the call `e`: its node, parts and a
+/// copy of its name.
+fn callee_field(ck: &Checker, e: NodeId) ?(ast.NodeId, ast.Field) {
+    let n = ck.ast.get(ast.NodeId { i: e }) ?? return None
+    let c = match n.kind {
+        ast.Kind.Call(c) => c,
+        _ => return None,
+    }
+    let callee = helpers.unparen(&ck.ast, c.callee)
+    let cn = ck.ast.get(callee) ?? return None
+    match cn.kind {
+        ast.Kind.Field(f) => Some((callee, f)),
+        _ => None,
+    }
+}
+
+fn name_list(ck: &mut Checker, f: ast.Field) Abort!List(u8) {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ast.names.get(f.name)) {
+        Ok(_) => Ok(nb),
+        Err(_) => {
+            nb.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// `` `name` ``.
+fn quoted(ck: &mut Checker, name: []u8) Abort!List(u8) {
+    var wb = List(u8).init(ck.alloc)
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match wb.extend_from_slice(name) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    Ok(wb)
+}
+
+// port-partial: sema.BodyChecker.check_assoc_call (the reflection, binding and constrained-generic branches before the built-in `try_from`)
+/// Some if one applied (sema.py ~16618-16637).
+pub fn assoc_call_special(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    tp: TypeId,
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = assoc_special_in(ck, bc, e, cnode, f, tp, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn assoc_special_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    f: ast.Field,
+    tp: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let node = ast.NodeId { i: e }
+    if mem.eql(u8, name, "satisfies") and not reflect_check.hides_reflection(ck, tp, "satisfies") {
+        return Ok(Some(reflect_body.check_reflect_satisfies(ck, bc, e, cnode.i, Some(tp), None)?))  // spec 3.2 (D-198)
+    }
+    match constrained.find_binding(ck, bc, node) {
+        Some(b) => match constrained.bound_assoc_call(ck, bc, node, f, tp, b)? {
+            Some(h) => return Ok(Some(h)),  // what the definition check bound (D-199)
+            None => {},
+        },
+        None => {},
+    }
+    let cons = types.constraint_of(&ck.ts, tp)
+    match cons {
+        Some(it) => {
+            let spec = in_names(&rf.SPEC_MEMBERS, name)
+            if not (spec and constrained.param_member(ck, bc, tp, name)?.is_none()) {
+                return Ok(Some(constrained.constrained_assoc_call(ck, bc, node, f, tp, it)?))  // `W.m(x)` (D-196)
+            }
+        },
+        None => {},
+    }
+    if types.is_closed_param(&ck.ts, tp) and cons.is_none() and not in_names(&rf.MEMBERS, name) {
+        var wb = quoted(ck, name)?
+        let rr = constrained.constrained_misuse(ck, tp, wb.as_slice(), f.name_span)  // `S.Item.m(x)` (D-199)
+        wb.deinit()
+        let _ = rr?
+        let c = mcall(ck, bc, e)
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    match ck.ts.kind(tp) {
+        types.Ty.Vector(_) => if not in_names(&rf.MEMBERS, name) {
+            let call = match ck.ast.get(node) {
+                Some(n) => match n.kind {
+                    ast.Kind.Call(c) => c,
+                    _ => return Err(Abort.Internal),
+                },
+                None => return Err(Abort.Internal),
+            }
+            return Ok(Some(vecops.check_vector_assoc(ck, bc, node, call, f, tp)?))  // `V.splat(x)`, ... (spec 3.6)
+        },
+        _ => {},
+    }
+    Ok(None)
+}
+
+/// The reflection-member branch of `check_assoc_call` (`has`, or T003 "is a
+/// reflection member"): Some if the name is a reflection member not hidden
+/// by the type.
+pub fn assoc_call_reflect(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    tp: TypeId,
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = assoc_reflect_in(ck, bc, e, cnode, tp, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn assoc_reflect_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    tp: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    if not in_names(&rf.MEMBERS, name) or reflect_check.hides_reflection(ck, tp, name) {
+        return Ok(None)
+    }
+    if mem.eql(u8, name, "has") {
+        return Ok(Some(reflect_body.check_reflect_has(ck, bc, e, cnode.i, Some(tp), None)?))  // phase 4c (D-154)
+    }
+    let c = mcall(ck, bc, e)
+    var k: usize = 0
+    var mty: []u8 = ""
+    for m in rf.MEMBERS {
+        match rf.MEMBER_TYPES.get(k) {
+            Some(t) => if mem.eql(u8, m, name) { mty = *t },
+            None => {},
+        }
+        k = k +% 1
+    }
+    state.say(ck, "`")?
+    state.say_source(ck, c.callee_span)?
+    state.say(ck, "` is a reflection member of type `")?
+    state.say(ck, mty)?
+    state.say(ck, "`, not a function")?
+    let m = state.take(ck)?
+    state.say(ck, "remove the parentheses: `")?
+    state.say_source(ck, c.callee_span)?
+    state.say(ck, "` (spec 3.2, decisions D-154)")?
+    let hp = state.take(ck)?
+    let l = state.txt(ck, "not a function")?
+    state.error_full(ck, "T003", m, Some(c.callee_span), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+    variants.infer_unused_args(ck, bc, c.args)?
+    Ok(Some(expr.err_expr(ck, c.span)?))
+}
+
+// port-partial: sema.BodyChecker.check_assoc_call (`constrained_member(tp, name)` is a fn with a default)
+/// The default instance (`self.c.default_instance`), Some(None) if that
+/// failed, None without one.
+pub fn default_instance(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tp: TypeId,
+    name: Text,
+    sp: Span,
+) Abort!??u32 {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = default_instance_in(ck, bc, tp, nb.as_slice(), sp)
+    nb.deinit()
+    r
+}
+
+fn default_instance_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tp: TypeId,
+    name: []u8,
+    sp: Span,
+) Abort!??u32 {
+    let m = constrained.constrained_member(ck, bc, tp, name)? ?? return Ok(None)
+    let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
+    let is_fn = match mb.kind {
+        types.MemberKind.Fn => true,
+        _ => false,
+    }
+    if not is_fn or mb.default_decl.is_none() { return Ok(None) }
+    let inst = defaults.default_instance(ck, m, tp, sp)?
+    if inst.is_some() { constrained.note_iface_use(ck, sp, m)? }
+    Ok(Some(inst))
+}
+
+// port-partial: sema.BodyChecker.check_method_call (the binding / reflection / constrained / opaque branches before the built-in methods)
+/// Some if one applied (sema.py ~16704-16765).
+pub fn method_call_special(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = method_special_in(ck, bc, e, cnode, f, recv, cur, st, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn method_special_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cnode: ast.NodeId,
+    f: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let node = ast.NodeId { i: e }
+    let c = mcall(ck, bc, e)
+    if ck.rb.type_kind != ids.NONE and mem.eql(u8, name, "is_numeric") and st == ck.rb.type_kind {
+        return Ok(Some(reflect_body.check_is_numeric(ck, bc, e, cnode.i, cur, st)?))  // spec 9.4 (D-154)
+    }
+    if st == types.TYPE {
+        // `t.has(name)` for a type comptime code computes (D-154).
+        var t0: ?TypeId = None
+        match ck.hir.expr(cur) {
+            Some(x) => match x.kind {
+                HExprKind.TypeValue(tv) => { t0 = Some(tv.value) },
+                _ => {},
+            },
+            None => {},
+        }
+        if mem.eql(u8, name, "has") {
+            return Ok(Some(reflect_body.check_reflect_has(ck, bc, e, cnode.i, t0, Some(cur))?))
+        }
+        if mem.eql(u8, name, "satisfies") {
+            return Ok(
+                Some(reflect_body.check_reflect_satisfies(ck, bc, e, cnode.i, t0, Some(cur))?),
+            )  // phase 4g (D-198)
+        }
+        state.say(ck, "no method named `")?
+        state.say(ck, name)?
+        state.say(ck, "` on a type value")?
+        let m = state.take(ck)?
+        let l = state.txt(ck, "method not found")?
+        state.say(ck, "a type value has the reflection members ")?
+        var first = true
+        for mname in rf.MEMBERS {
+            if not first { state.say(ck, ", ")? }
+            first = false
+            state.say(ck, "`")?
+            state.say(ck, mname)?
+            state.say(ck, "`")?
+        }
+        state.say(
+            ck,
+            "; `has(name)` and `satisfies(I)` are the ones that are called (decisions D-154)",
+        )?
+        let hp = state.take(ck)?
+        state.error_full(ck, "N004", m, Some(c.name_span), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    let cons = types.constraint_of(&ck.ts, st)
+    match cons {
+        Some(it) => {
+            // exactly its interface's members (phase 4g, D-196)
+            return Ok(
+                Some(constrained.constrained_method_call(ck, bc, node, f, recv, cur, st, it)?),
+            )
+        },
+        None => {},
+    }
+    if types.is_closed_param(&ck.ts, st) {
+        var wb = quoted(ck, name)?
+        let rr = constrained.constrained_misuse(ck, st, wb.as_slice(), f.name_span)  // `W.Item` has no members (D-199)
+        wb.deinit()
+        let _ = rr?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    if core.is_opaque(&ck.ts, st) {
+        // A method of a type parameter's value in the generic pre-check
+        // (D-148): arguments are moved, the result is untyped.
+        var moves = List(ExprId).init(ck.alloc)
+        var i: u32 = 0
+        while i < c.args.len {
+            let a = variants.arg(ck, bc, c.args, i)
+            let h = match ct_for.opaque_operand(ck, bc, ast.NodeId { i: a }) {
+                Ok(x) => x,
+                Err(er) => {
+                    moves.deinit()
+                    return Err(er)
+                },
+            }
+            match moves.push(h) {
+                Ok(_) => {},
+                Err(_) => {
+                    moves.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+            i = i +% 1
+        }
+        var forget: ?ExprId = None
+        if helpers.tracked_root(&ck.hir, cur) { forget = Some(cur) }
+        let one: [1]ExprId = [cur]
+        let r = ct_for.opaque_op(ck, bc, c.span, one[0..1], moves.as_slice(), forget)
+        moves.deinit()
+        return Ok(Some(r?))
+    }
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.default_method_call (the dispatch: `constrained_member(st, name)` is a fn with a default)
+pub fn default_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let (cnode, f) = callee_field(ck, e) ?? return Ok(None)
+    var nb = name_list(ck, f)?
+    let r = default_call_in(ck, bc, e, f, recv, cur, st, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+fn default_call_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    f: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!?ExprId {
+    let m = constrained.constrained_member(ck, bc, st, name)? ?? return Ok(None)
+    let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
+    let is_fn = match mb.kind {
+        types.MemberKind.Fn => true,
+        _ => false,
+    }
+    if not is_fn or mb.default_decl.is_none() { return Ok(None) }
+    Ok(Some(constrained.default_method_call(ck, bc, ast.NodeId { i: e }, f, recv, cur, st, m)?))
+}
+
+/// `self.default_method_help(st, name, span, ty)`.
+pub fn default_method_help(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    st: TypeId,
+    name: Text,
+    sp: Span,
+    ty: TypeId,
+) Abort!?Text {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = constrained.default_method_help(ck, st, nb.as_slice(), sp, Some(ty))
+    nb.deinit()
+    r
+}
+
+/// TEMP(8e): an `ast.Call` with an `ast.Field` callee: its parts.
+pub const MCall = struct {
+    pub span: Span,
+    pub args: Args,
+    pub callee: NodeId,
+    pub base: NodeId,
+    pub name: Text,
+    pub name_span: Span,
+    pub callee_span: Span,
+    pub base_span: Span,
+}
+
+pub fn mcall(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) MCall {
+    let z = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
+    let none = MCall {
+        span: z,
+        args: Args { start: 0, len: 0 },
+        callee: 0,
+        base: 0,
+        name: EMPTY,
+        name_span: z,
+        callee_span: z,
+        base_span: z
+    }
+    let n = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => *n,
+        None => return none,
+    }
+    let c = match n.kind {
+        ast.Kind.Call(c) => c,
+        _ => return none,
+    }
+    let callee = helpers.unparen(&ck.ast, c.callee)
+    let cn = match ck.ast.get(callee) {
+        Some(x) => *x,
+        None => return none,
+    }
+    match cn.kind {
+        ast.Kind.Field(f) => {
+            let name = match state.sym_text(ck, f.name) {
+                Ok(t) => t,
+                Err(_) => EMPTY,
+            }
+            let bsp = ck.ast.span(f.base) ?? z
+            MCall {
+                span: n.span,
+                args: Args { start: c.args.start, len: c.args.len },
+                callee: callee.i,
+                base: f.base.i,
+                name: name,
+                name_span: f.name_span,
+                callee_span: cn.span,
+                base_span: bsp,
+            }
+        },
+        _ => none,
+    }
+}
+
+/// TEMP(8j): pool text `t` equals `s`.
+pub fn text_is(ck: &mut Checker, bc: &mut BodyChecker, t: Text, s: []u8) bool {
+    let b = ck.ds.pool.get(t)
+    if b.len != s.len { return false }
+    var i: usize = 0
+    while i < s.len {
+        let x = b.get(i) ?? return false
+        let y = s.get(i) ?? return false
+        if *x != *y { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// TEMP(8j): pool text `t` is all ASCII digits: its value.
+pub fn text_digits(ck: &mut Checker, bc: &mut BodyChecker, t: Text) ?u64 {
+    let b = ck.ds.pool.get(t)
+    if b.len == 0 or b.len > 18 { return None }
+    var v: u64 = 0
+    for c in b {
+        if c < 48 or c > 57 { return None }
+        v = v *% 10 +% ((c - 48) as u64)
+    }
+    Some(v)
+}
+
+// ---- int / cast methods (8k's helpers, 8o folding) ----
+
+/// TEMP(8h): `CHECKED_METHODS` / `INT_OP_METHODS` membership.
+pub fn is_checked_method(ck: &mut Checker, bc: &mut BodyChecker, name: Text) bool {
+    text_is(ck, bc, name, "checked_add") or
+        text_is(ck, bc, name, "checked_sub") or
+        text_is(ck, bc, name, "checked_mul") or
+        text_is(ck, bc, name, "checked_div") or
+        text_is(ck, bc, name, "checked_rem")
+}
+pub fn is_int_op_method(ck: &mut Checker, bc: &mut BodyChecker, name: Text) bool {
+    text_is(ck, bc, name, "saturating_add") or
+        text_is(ck, bc, name, "saturating_sub") or
+        text_is(ck, bc, name, "saturating_mul") or
+        text_is(ck, bc, name, "shl_wrapping") or
+        text_is(ck, bc, name, "shr_wrapping") or
+        text_is(ck, bc, name, "min") or
+        text_is(ck, bc, name, "max") or
+        text_is(ck, bc, name, "clamp")
+}
+
+// port-partial: sema.BodyChecker.check_vector_method (slice 8j open)
+/// A method of a vector value (spec 3.6 "Methods").
+pub fn vector_method_body(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    cur: ExprId,
+    vt: TypeId,
+) Abort!ExprId {
+    let c = mcall(ck, bc, e)
+    let en = ast.NodeId { i: e }
+    let call = match ck.ast.get(en) {
+        Some(n) => match n.kind {
+            ast.Kind.Call(x) => x,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(ck.alloc)
+    let nr = nb.extend_from_slice(ck.ds.pool.get(c.name))
+    if nr.is_err() {
+        nb.deinit()
+        return Err(Abort.Internal)
+    }
+    let r = vector_method_named(ck, bc, e, en, call, c, nb.as_slice(), cur, vt)
+    nb.deinit()
+    r
+}
+
+fn vector_lanes_elem(ck: &Checker, vt: TypeId) (u32, TypeId) {
+    match ck.ts.kind(vt) {
+        types.Ty.Vector(v) => (v.lanes, v.elem),
+        _ => (0, core.ERR),
+    }
+}
+
+/// `VEC_METHOD_ARGS.get(name) or 0`.
+fn vec_method_args(name: []u8) u32 {
+    let ones: [16][]u8 = [
+        "checked_add",
+        "checked_sub",
+        "checked_mul",
+        "checked_div",
+        "checked_rem",
+        "saturating_add",
+        "saturating_sub",
+        "saturating_mul",
+        "shl_wrapping",
+        "shr_wrapping",
+        "min",
+        "max",
+        "copysign",
+        "minimum",
+        "maximum",
+        "fma",
+    ]
+    if mem.eql(u8, name, "clamp") or mem.eql(u8, name, "fma") { return 2 }
+    if in_names(&ones, name) { return 1 }
+    0
+}
+
+fn vector_method_named(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    en: ast.NodeId,
+    call: ast.Call,
+    c: MCall,
+    name: []u8,
+    cur: ExprId,
+    vt: TypeId,
+) Abort!ExprId {
+    let (lanes, elem) = vector_lanes_elem(ck, vt)
+    let ek = elem_kind(ck, elem)
+    let known = in_names(&rf.VECTOR_VALUE_MEMBERS, name) or
+        (ek == 0 and in_names(&rf.VECTOR_INT_MEMBERS, name)) or
+        (ek == 1 and in_names(&rf.VECTOR_FLOAT_MEMBERS, name)) or
+        (ek == 2 and in_names(&rf.VECTOR_MASK_MEMBERS, name))
+    if not known {
+        state.say(ck, "no method named `")?
+        unknown_vector_method(ck, bc, c, name, vt, ek)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    let v = coerce.use_value(ck, bc, cur)?
+    let sp = c.span
+    if mem.eql(u8, name, "to_array") {
+        if not vectors.vec_arity(ck, bc, en, name, 0)? { return expr.err_expr(ck, sp) }
+        let at = ck.ts().array(elem, lanes as u64)?
+        return vecops.vec_op(ck, bc, at, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "get") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let a0 = variants.arg(ck, bc, c.args, 0)
+        let i = coerce.expr_to(ck, bc, a0, types.USIZE)?
+        if core.is_err(hty_of(ck, i)) { return expr.err_expr(ck, sp) }
+        let ot = layout_checks.option_of(ck, elem)?
+        return vecops.vec_op(ck, bc, ot, sp, name, &[v, i])
+    }
+    if mem.eql(u8, name, "store") or mem.eql(u8, name, "store_unchecked") {
+        if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+        if mem.eql(u8, name, "store_unchecked") {
+            state.say(ck, "`")?
+            state.say(ck, name)?
+            state.say(ck, "`")?
+            let w = state.take(ck)?
+            require_unsafe(ck, bc, w, c.name_span)?
+        }
+        let slt = ck.ts().slice(elem, true)?
+        let a0 = variants.arg(ck, bc, c.args, 0)
+        let a1 = variants.arg(ck, bc, c.args, 1)
+        let xs = coerce.arg_to(ck, bc, a0, slt)?
+        let at = coerce.expr_to(ck, bc, a1, types.USIZE)?
+        if core.is_err(hty_of(ck, xs)) or core.is_err(hty_of(ck, at)) {
+            return expr.err_expr(ck, sp)
+        }
+        let rt = if mem.eql(u8, name, "store") { types.BOOL } else { types.VOID }
+        return vecops.vec_op(ck, bc, rt, sp, name, &[v, xs, at])
+    }
+    if mem.eql(u8, name, "shuffle") or mem.eql(u8, name, "swizzle") {
+        let shuffle = mem.eql(u8, name, "shuffle")
+        let n: u32 = if shuffle { 2 } else { 1 }
+        if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(ck, sp) }
+        var b: ?ExprId = None
+        if shuffle {
+            let a0 = variants.arg(ck, bc, c.args, 0)
+            b = Some(vectors.vec_value(ck, bc, ast.NodeId { i: a0 }, vt)?)
+        }
+        let ia = variants.arg(ck, bc, c.args, n - 1)
+        let total = if shuffle { lanes +% lanes } else { lanes }
+        var idx = List(u32).init(ck.alloc)
+        let ok = match vectors.shuffle_indices(
+            ck,
+            bc,
+            ast.NodeId { i: ia },
+            lanes,
+            total,
+            name,
+            c.base_span,
+            &mut idx,
+        ) {
+            Ok(x) => x,
+            Err(er) => {
+                idx.deinit()
+                return Err(er)
+            },
+        }
+        let b_err = match b {
+            Some(bh) => core.is_err(hty_of(ck, bh)),
+            None => false,
+        }
+        if b_err or not ok {
+            idx.deinit()
+            return expr.err_expr(ck, sp)
+        }
+        let rt = match ck.ts().vector(u32.try_from(idx.len()) ?? 0, elem) {
+            Ok(t) => t,
+            Err(er) => {
+                idx.deinit()
+                return Err(er)
+            },
+        }
+        let r = match b {
+            Some(bh) => vecops.vec_op_full(
+                ck,
+                bc,
+                rt,
+                sp,
+                name,
+                &[v, bh],
+                None,
+                Some(idx.as_slice()),
+            ),
+            None => vecops.vec_op_full(ck, bc, rt, sp, name, &[v], None, Some(idx.as_slice())),
+        }
+        idx.deinit()
+        return r
+    }
+    if mem.eql(u8, name, "bit_cast") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let an = variants.arg(ck, bc, c.args, 0)
+        let w = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+        if core.is_err(w) { return expr.err_expr(ck, sp) }
+        let ok = match ck.ts.kind(w) {
+            types.Ty.Int(_) => true,
+            types.Ty.Float(_) => true,
+            types.Ty.Vector(_) => not types.is_mask(&ck.ts, w),
+            _ => false,
+        }
+        let vsz = types.size_of(ck.ts(), vt)?
+        let same = ok and types.size_of(ck.ts(), w)? == vsz
+        if types.is_mask(&ck.ts, vt) or not same {
+            state.say(ck, "`bit_cast` from `")?
+            state.say_ty(ck, vt)?
+            state.say(ck, "` to `")?
+            state.say_ty(ck, w)?
+            state.say(ck, "` is not allowed")?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "not a numeric type of the same size")?
+            state.say(
+                ck,
+                "`v.bit_cast(W)` reinterprets a numeric vector as an integer, a float or a numeric vector of the same size (",
+            )?
+            say_i128(ck, vsz)?
+            state.say(ck, " bytes) (spec 3.6)")?
+            let hp = state.take(ck)?
+            let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+            state.error_full(ck, "T012", m, Some(asp), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+            return expr.err_expr(ck, sp)
+        }
+        return vecops.vec_op(ck, bc, w, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "truncate") {
+        if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+        let an = variants.arg(ck, bc, c.args, 0)
+        let u = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+        if core.is_err(u) { return expr.err_expr(ck, sp) }
+        let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+        let int_ok = match types.int_info(&ck.ts, u) {
+            Some((bits, _)) => bits <= 64,
+            None => false,
+        }
+        if not int_ok {
+            state.say(ck, "`truncate` takes an integer lane type, found `")?
+            state.say_ty(ck, u)?
+            state.say(ck, "`")?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "expected an integer type")?
+            let hp = state.txt(ck, "write `v.truncate(u8)` (spec 3.6)")?
+            state.error_full(ck, "T001", m, Some(asp), l, &NO_LABELS, &NO_NOTES, Some(hp))?
+            return expr.err_expr(ck, sp)
+        }
+        var se = List(u8).init(ck.alloc)
+        match types.vector_shape_error(&ck.ts, lanes as u64, u, &mut se) {
+            Ok(_) => {},
+            Err(er) => {
+                se.deinit()
+                return Err(er)
+            },
+        }
+        if se.len() != 0 {
+            let rt0 = match ck.ts().vector(lanes, u) {
+                Ok(t) => t,
+                Err(er) => {
+                    se.deinit()
+                    return Err(er)
+                },
+            }
+            let r1 = state.say(ck, "invalid vector type `")
+            let r2 = state.say_ty(ck, rt0)
+            let r3 = state.say(ck, "`: ")
+            let r4 = state.say(ck, se.as_slice())
+            se.deinit()
+            r1?
+            r2?
+            r3?
+            r4?
+            let m = state.take(ck)?
+            let l = state.txt(ck, "not a vector shape")?
+            state.error_full(ck, "T040", m, Some(asp), l, &NO_LABELS, &NO_NOTES, None)?
+            return expr.err_expr(ck, sp)
+        }
+        se.deinit()
+        if u == elem { return Ok(v) }
+        let rt = ck.ts().vector(lanes, u)?
+        return vecops.vec_op(ck, bc, rt, sp, name, &[v])
+    }
+    if mem.eql(u8, name, "select") {
+        // `m.select(a, b)`: the lanes' type is `a`'s, of the mask's count.
+        if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+        return vecops.check_vector_select(ck, bc, en, call, v, vt)
+    }
+    // Lane-wise methods with vector operands of the receiver's type.
+    let n_args = vec_method_args(name)
+    if not vectors.vec_arity(ck, bc, en, name, n_args)? { return expr.err_expr(ck, sp) }
+    var args = List(u32).init(ck.alloc)
+    var bad = false
+    let pr = args.push(v)
+    if pr.is_err() {
+        args.deinit()
+        return Err(Abort.Internal)
+    }
+    var i: u32 = 0
+    while i < c.args.len {
+        let a = variants.arg(ck, bc, c.args, i)
+        i = i + 1
+        let h = match vectors.vec_value(ck, bc, ast.NodeId { i: a }, vt) {
+            Ok(h) => h,
+            Err(er) => {
+                args.deinit()
+                return Err(er)
+            },
+        }
+        if core.is_err(hty_of(ck, h)) { bad = true }
+        let pr2 = args.push(h)
+        if pr2.is_err() {
+            args.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    if bad {
+        args.deinit()
+        return expr.err_expr(ck, sp)
+    }
+    let rt = match vector_result_type(ck, bc, name, vt, lanes, elem) {
+        Ok(t) => t,
+        Err(er) => {
+            args.deinit()
+            return Err(er)
+        },
+    }
+    let r = vecops.vec_op(ck, bc, rt, sp, name, args.as_slice())
+    args.deinit()
+    r
+}
+
+fn vector_result_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    vt: TypeId,
+    lanes: u32,
+    elem: TypeId,
+) Abort!TypeId {
+    let checked: [5][]u8 = [
+        "checked_add",
+        "checked_sub",
+        "checked_mul",
+        "checked_div",
+        "checked_rem",
+    ]
+    if in_names(&checked, name) { return layout_checks.option_of(ck, vt) }
+    if mem.eql(u8, name, "all") or mem.eql(u8, name, "any") { return Ok(types.BOOL) }
+    if mem.starts_with(u8, name, "reduce_") { return Ok(elem) }
+    if mem.eql(u8, name, "count") {
+        let lo = types.Bound { neg: false, mag: 0 }
+        let hi = types.Bound { neg: false, mag: lanes as u128 }  // `RangeType(u32, 0, lanes + 1)`: last = lanes
+        return ck.ts().range(types.U32, lo, hi)
+    }
+    if mem.eql(u8, name, "to_bits") {
+        var bits: u32 = 8
+        while bits < lanes and bits < 128 { bits = bits +% bits }
+        return Ok(
+            match bits {
+                8 => types.U8,
+                16 => types.U16,
+                32 => types.U32,
+                64 => types.U64,
+                _ => types.U128,
+            },
+        )
+    }
+    Ok(vt)
+}
+
+/// 0 integer, 1 float, 2 mask lanes (`reflect.vector_value_members`).
+fn elem_kind(ck: &Checker, elem: TypeId) u32 {
+    match ck.ts.kind(elem) {
+        types.Ty.Int(_) => 0,
+        types.Ty.Float(_) => 1,
+        _ => 2,
+    }
+}
+
+fn say_names(ck: &mut Checker, xs: [][]u8, first0: bool) Abort!void {
+    var first = first0
+    for k in xs {
+        if not first { state.say(ck, ", ")? }
+        first = false
+        state.say(ck, "`")?
+        state.say(ck, k)?
+        state.say(ck, "`")?
+    }
+    Ok({})
+}
+
+fn say_i128(ck: &mut Checker, n: i128) Abort!void {
+    var digits: [40]u8 = [0u8] ** 40
+    var i: usize = 40
+    var x = if n < 0 { 0 -% n } else { n }
+    if x == 0 { return state.say(ck, "0") }
+    while x > 0 and i > 0 {
+        i = i - 1
+        digits[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+    }
+    if n < 0 { state.say(ck, "-")? }
+    state.say(ck, digits[i..40])
+}
+
+/// N004 for a method that is not one of the vector's.
+fn unknown_vector_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: MCall,
+    name: []u8,
+    vt: TypeId,
+    ek: u32,
+) Abort!void {
+    state.say(ck, name)?
+    state.say(ck, "` on type `")?
+    state.say_ty(ck, vt)?
+    state.say(ck, "`")?
+    let m = state.take(ck)?
+    let l = state.txt(ck, "method not found")?
+    let libm: [9][]u8 = ["sin", "cos", "tan", "exp", "log", "pow", "exp2", "log2", "log10"]
+    if in_names(&libm, name) {
+        state.say(ck, "the libm functions are not lifted to vectors: apply `float.")?
+        state.say(ck, name)?
+        state.say(ck, "` to each lane of `v.to_array()` (spec 3.6)")?
+    } else {
+        if in_names(&rf.VECTOR_INT_MEMBERS, name) or
+            in_names(&rf.VECTOR_FLOAT_MEMBERS, name) or
+            in_names(&rf.VECTOR_MASK_MEMBERS, name) {
+            let kind: []u8 = if ek == 0 { "integer" } else if ek == 1 { "float" } else { "mask" }
+            state.say(ck, "`")?
+            state.say(ck, name)?
+            state.say(ck, "` is not a method of ")?
+            state.say(ck, kind)?
+            state.say(ck, " vectors; ")?
+        }
+        state.say(ck, "the methods of `")?
+        state.say_ty(ck, vt)?
+        state.say(ck, "` are ")?
+        say_names(ck, &rf.VECTOR_VALUE_MEMBERS, true)?
+        if ek == 0 { say_names(ck, &rf.VECTOR_INT_MEMBERS, false)? }
+        if ek == 1 { say_names(ck, &rf.VECTOR_FLOAT_MEMBERS, false)? }
+        if ek == 2 { say_names(ck, &rf.VECTOR_MASK_MEMBERS, false)? }
+        state.say(ck, " (spec 3.6)")?
+    }
+    let hp = state.take(ck)?
+    state.error_full(ck, "N004", m, Some(c.name_span), l, &NO_LABELS, &NO_NOTES, Some(hp))
+}
+
+fn hty_of(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
 }

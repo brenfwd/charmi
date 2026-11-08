@@ -12,6 +12,7 @@ import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import hir
+import ids
 import ids.NodeId
 import ids.TypeId
 import reflect as rf
@@ -19,15 +20,21 @@ import resolve
 import sema.body.BodyChecker
 import sema.calls
 import sema.coerce
+import sema.coerce.ExprId
 import sema.constrained
 import sema.consts
 import sema.core
+import sema.embed_tests
 import sema.expr
+import sema.fnbody
+import sema.helpers
 import sema.layout_checks
 import sema.literals
 import sema.macro_check
 import sema.macro_util
 import sema.methods
+import sema.pattern
+import sema.pending
 import sema.reflect_body
 import sema.reflect_check
 import sema.state
@@ -40,13 +47,9 @@ import sema.state.say_text
 import sema.state.say_ty
 import sema.state.say_variant_name
 import sema.state.take
-import sema.temp8j_coerce as tc
-import sema.temp8j_coerce.ExprId
-import sema.temp8j_variants as tv
-import sema.temp8j_variants.Args
-import sema.temp8j_variants.ArmId
-import sema.temp8j_variants.StmtId
+import sema.stmts
 import sema.vecops
+import sema.visibility
 import std.collections.List
 import std.mem
 import types
@@ -118,12 +121,12 @@ pub fn builtin_variant(name: []u8) ?(bool, u32) {
 /// A bare `None` (or `Some`/`Ok`/`Err`) pattern naming the built-in variant
 /// (D-040).
 pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!bool {
-    match tv.bind_pat_name(ck, bc, p) {
+    match bind_pat_name(ck, bc, p) {
         Some(t) => {
             var k: u32 = 0
             let names: [4][]u8 = ["Some", "None", "Ok", "Err"]
             for n in names {
-                if tv.text_is(ck, bc, t, n) { return is_builtin_variant(ck, bc, n) }
+                if text_is(ck, bc, t, n) { return is_builtin_variant(ck, bc, n) }
             }
             Ok(false)
         },
@@ -135,7 +138,7 @@ pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Ab
 /// `Some`/`None`/`Ok`/`Err` not shadowed by a local or item.
 pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
     if builtin_variant(name).is_none() { return Ok(false) }
-    tv.name_unbound(ck, bc, name)
+    name_unbound(ck, bc, name)
 }
 
 // port-partial: sema.BodyChecker.variant_display (8j in progress: callees are TEMP stubs)
@@ -164,11 +167,11 @@ pub fn say_variant_display(ck: &mut Checker, bc: &mut BodyChecker, et: TypeId, k
 pub fn infer_unused_args(ck: &mut Checker, bc: &mut BodyChecker, args: Args) Abort!void {
     var i: u32 = 0
     while i < args.len {
-        let a = tv.arg(ck, bc, args, i)
+        let a = arg(ck, bc, args, i)
         i = i + 1
-        if tv.is_type_arg(ck, bc, a)? { continue }
-        if tv.needs_expected_type(ck, bc, a) {
-            match tv.call_args(ck, bc, a) {
+        if is_type_arg(ck, bc, a)? { continue }
+        if needs_expected_type(ck, bc, a) {
+            match call_args(ck, bc, a) {
                 Some(inner) => infer_unused_args(ck, bc, inner)?,
                 None => {},
             }
@@ -187,7 +190,7 @@ pub fn infer_args(ck: &mut Checker, bc: &mut BodyChecker, args: ?Args) Abort!voi
     }
     var i: u32 = 0
     while i < a.len {
-        let n = tv.arg(ck, bc, a, i)
+        let n = arg(ck, bc, a, i)
         let _ = coerce.expr_infer(ck, bc, n)?
         i = i + 1
     }
@@ -197,10 +200,10 @@ pub fn infer_args(ck: &mut Checker, bc: &mut BodyChecker, args: ?Args) Abort!voi
 // port-partial: sema.BodyChecker.args_span (8j in progress: callees are TEMP stubs)
 pub fn args_span(ck: &mut Checker, bc: &mut BodyChecker, args: Args, sp: Span) Span {
     if args.len == 0 { return sp }
-    let first = tv.arg(ck, bc, args, 0)
-    let last = tv.arg(ck, bc, args, args.len -% 1)
-    let fs = tv.node_span(ck, bc, first)
-    let ls = tv.node_span(ck, bc, last)
+    let first = arg(ck, bc, args, 0)
+    let last = arg(ck, bc, args, args.len -% 1)
+    let fs = node_span(ck, bc, first)
+    let ls = node_span(ck, bc, last)
     fs.to(&ls)
 }
 
@@ -270,7 +273,7 @@ pub fn make_variant(
     }
     var h: ExprId = 0
     if a.len == 1 {
-        let a0 = tv.arg(ck, bc, a, 0)
+        let a0 = arg(ck, bc, a, 0)
         h = coerce.expr_to(ck, bc, a0, p)?
     } else {
         let elems_run = match ck.ts.kind(p) {
@@ -299,10 +302,10 @@ pub fn make_variant(
         var bad = false
         var i: u32 = 0
         while i < a.len {
-            let ai = tv.arg(ck, bc, a, i)
+            let ai = arg(ck, bc, a, i)
             let et_i = ck.ts.elem(run, i)
             let el = coerce.expr_to(ck, bc, ai, et_i)?
-            let elt = tc.hty(ck, bc, el)
+            let elt = coerce.hty(ck, bc, el)
             if core.is_err(elt) { bad = true }
             types.oom(elems.push(el))?
             i = i + 1
@@ -312,10 +315,10 @@ pub fn make_variant(
             return expr.err_expr(ck, sp)
         }
         let asp = args_span(ck, bc, a, sp)
-        h = tv.mk_tuple_lit(ck, bc, p, asp, elems.as_slice())?
+        h = mk_tuple_lit(ck, bc, p, asp, elems.as_slice())?
         elems.deinit()
     }
-    let hty = tc.hty(ck, bc, h)
+    let hty = coerce.hty(ck, bc, h)
     if core.is_err(hty) { return expr.err_expr(ck, sp) }
     variant_value(ck, bc, et, k, Some(h), sp)
 }
@@ -345,12 +348,12 @@ pub fn variant_value(
 ) Abort!ExprId {
     match ck.ts.kind(et) {
         Ty.RawPtr(_) => return match payload {
-            None => tc.mk_null_lit(ck, bc, et, sp),
-            Some(p) => tc.mk_coerce(ck, bc, et, sp, p, "ptr", false),
+            None => coerce.mk_null_lit(ck, bc, et, sp),
+            Some(p) => coerce.mk_coerce(ck, bc, et, sp, p, "ptr", false),
         },
         _ => {},
     }
-    tc.mk_make_enum(ck, bc, et, sp, k, payload)
+    coerce.mk_make_enum(ck, bc, et, sp, k, payload)
 }
 
 // port-partial: sema.BodyChecker.ctor_target (8j in progress: callees are TEMP stubs)
@@ -405,7 +408,7 @@ pub fn check_builtin_ctor(
         Some(a) => if mem.eql(u8, name, "Some") and a.len > 0 {
             var h: ExprId = 0
             if a.len == 1 {
-                let a0 = tv.arg(ck, bc, a, 0)
+                let a0 = arg(ck, bc, a, 0)
                 h = coerce.expr_infer(ck, bc, a0)?
             } else {
                 var elems = List(ExprId).init(ck.alloc)
@@ -414,10 +417,10 @@ pub fn check_builtin_ctor(
                 errdefer tys.deinit()
                 var i: u32 = 0
                 while i < a.len {
-                    let ai = tv.arg(ck, bc, a, i)
+                    let ai = arg(ck, bc, a, i)
                     let el = coerce.expr_infer(ck, bc, ai)?
                     types.oom(elems.push(el))?
-                    let t = tc.hty(ck, bc, el)
+                    let t = coerce.hty(ck, bc, el)
                     types.oom(tys.push(t))?
                     i = i + 1
                 }
@@ -432,11 +435,11 @@ pub fn check_builtin_ctor(
                 }
                 let tt = ck.ts().tuple(tys.as_slice())?
                 let asp = args_span(ck, bc, a, sp)
-                h = tv.mk_tuple_lit(ck, bc, tt, asp, elems.as_slice())?
+                h = mk_tuple_lit(ck, bc, tt, asp, elems.as_slice())?
                 elems.deinit()
                 tys.deinit()
             }
-            let hty = tc.hty(ck, bc, h)
+            let hty = coerce.hty(ck, bc, h)
             if core.is_err(hty) { return expr.err_expr(ck, sp) }
             if hty == types.NEVER {
                 return Ok(h)  // `Some(return 1)` diverges (D-063)
@@ -489,9 +492,9 @@ pub fn check_builtin_ctor(
 // port-partial: sema.BodyChecker.is_error_name (8j in progress: callees are TEMP stubs)
 /// `error.Name` (spec 5.5, 6.4; D-124): `error` names no local or item here.
 pub fn is_error_name(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) Abort!bool {
-    let inner = tc.unparen(ck, bc, base)
-    if not tv.is_name(ck, bc, inner, "error") { return Ok(false) }
-    tv.name_unbound(ck, bc, "error")
+    let inner = coerce.unparen(ck, bc, base)
+    if not is_name(ck, bc, inner, "error") { return Ok(false) }
+    name_unbound(ck, bc, "error")
 }
 
 // port-partial: sema.BodyChecker.check_error_name (8j in progress: callees are TEMP stubs)
@@ -502,7 +505,7 @@ pub fn check_error_name(
     e: NodeId,
     expected: ?TypeId,
 ) Abort!ExprId {
-    let (name, sp, name_span) = tv.field_parts(ck, bc, e)
+    let (name, sp, name_span) = field_parts(ck, bc, e)
     let x = match expected {
         Some(x) => x,
         None => types.VOID,
@@ -566,7 +569,7 @@ pub fn check_error_name(
                 },
                 None => {},
             }
-            return tc.mk_make_enum(ck, bc, x, sp, k, None)
+            return coerce.mk_make_enum(ck, bc, x, sp, k, None)
         },
         None => {},
     }
@@ -640,7 +643,7 @@ fn mk_error_name_t(
 ) Abort!ExprId {
     say_text(ck, name)?
     let nm = take(ck)?
-    tv.mk_error_name(ck, bc, t, sp, nm)
+    mk_error_name(ck, bc, t, sp, nm)
 }
 
 // port-partial: sema.BodyChecker.check_error_name_pat (8j in progress: callees are TEMP stubs)
@@ -652,12 +655,12 @@ pub fn check_error_name_pat(
     p: NodeId,
     ty: TypeId,
     mode: []u8,
-) Abort!tv.PatId {
-    let (name, psp) = tv.enum_pat_parts(ck, bc, p)
+) Abort!PatId {
+    let (name, psp) = enum_pat_parts(ck, bc, p)
     if core.is_err(ty) {
-        tv.bind_error_names_of(ck, bc, p)?
-        let et = tv.err_type(ck, bc)
-        return tv.mk_pat_wild(ck, bc, psp, et)
+        bind_error_names_of(ck, bc, p)?
+        let et = err_type(ck, bc)
+        return mk_pat_wild(ck, bc, psp, et)
     }
     if not types.is_error_set(&ck.ts, ty) {
         say(ck, "mismatched types: expected `")?
@@ -675,11 +678,11 @@ pub fn check_error_name_pat(
         say(ck, "` for a variant of an enum (decisions D-124)")?
         let hp = take(ck)?
         report(ck, bc, "T001", m, psp, l, Some(hp))?
-        tv.bind_error_names_of(ck, bc, p)?
-        let et = tv.err_type(ck, bc)
-        return tv.mk_pat_wild(ck, bc, psp, et)
+        bind_error_names_of(ck, bc, p)?
+        let et = err_type(ck, bc)
+        return mk_pat_wild(ck, bc, psp, et)
     }
-    tv.check_variant_pat_dot(ck, bc, p, ty, mode)
+    check_variant_pat_dot(ck, bc, p, ty, mode)
 }
 
 // port-partial: sema.BodyChecker.check_dot_variant (8j in progress: callees are TEMP stubs)
@@ -795,7 +798,7 @@ pub fn check_dot_variant(
         },
     }
     let k = types.variant_index_of(&ck.ts, t, ck.ds.pool.get(nm)) ?? return Err(Abort.Internal)
-    tv.check_variant_visible(ck, bc, t, nm, name_span)?
+    check_variant_visible(ck, bc, t, nm, name_span)?
     make_variant(ck, bc, t, k, args, sp, name_span)
 }
 
@@ -1179,24 +1182,24 @@ pub fn check_variant_query(
             methods.report_linear_temp_borrow(ck, bc, cur)?
             return expr.err_expr(ck, esp)
         }
-        let csp = tc.hspan(ck, bc, cur)
+        let csp = coerce.hspan(ck, bc, cur)
         let rt = ck.ts().ref_to(st, false)?
-        let a = tc.mk_addr_of(ck, bc, rt, csp, cur, false)?
-        place = tc.mk_deref(ck, bc, st, csp, a)?
+        let a = coerce.mk_addr_of(ck, bc, rt, csp, cur, false)?
+        place = coerce.mk_deref(ck, bc, st, csp, a)?
     }
-    var sub: ?tv.PatId = None
+    var sub: ?PatId = None
     match types.variant_payload_mk(ck.ts(), st, kk)? {
-        Some(pt) => { sub = Some(tv.mk_pat_wild(ck, bc, name_span, pt)?) },
+        Some(pt) => { sub = Some(mk_pat_wild(ck, bc, name_span, pt)?) },
         None => {},
     }
-    let p1 = tv.mk_pat_variant(ck, bc, name_span, st, kk, sub)?
-    let t1 = tv.mk_bool_lit(ck, bc, esp, true)?
-    let a1 = tv.mk_arm(ck, bc, p1, t1, esp)?
-    let p2 = tv.mk_pat_wild(ck, bc, name_span, st)?
-    let f2 = tv.mk_bool_lit(ck, bc, esp, false)?
-    let a2 = tv.mk_arm(ck, bc, p2, f2, esp)?
+    let p1 = mk_pat_variant(ck, bc, name_span, st, kk, sub)?
+    let t1 = mk_bool_lit(ck, bc, esp, true)?
+    let a1 = mk_arm(ck, bc, p1, t1, esp)?
+    let p2 = mk_pat_wild(ck, bc, name_span, st)?
+    let f2 = mk_bool_lit(ck, bc, esp, false)?
+    let a2 = mk_arm(ck, bc, p2, f2, esp)?
     let arms: [2]ArmId = [a1, a2]
-    tv.mk_match(ck, bc, types.BOOL, esp, place, arms[0..2], name_span, "ref")
+    mk_match(ck, bc, types.BOOL, esp, place, arms[0..2], name_span, "ref")
 }
 
 fn t002_count(
@@ -1250,7 +1253,7 @@ pub fn check_get(
     var idxs: [2]ExprId = [0, 0]
     var i: u32 = 0
     while i < want {
-        let a = tv.arg(ck, bc, args, i)
+        let a = arg(ck, bc, args, i)
         let ix = coerce.index_operand(ck, bc, a)?
         if i < 2 { idxs[i as usize] = ix }
         i = i + 1
@@ -1258,7 +1261,7 @@ pub fn check_get(
     i = 0
     while i < want {
         if i < 2 {
-            let t = tc.hty(ck, bc, idxs[i as usize])
+            let t = coerce.hty(ck, bc, idxs[i as usize])
             if core.is_err(t) { return expr.err_expr(ck, esp) }
         }
         i = i + 1
@@ -1266,7 +1269,7 @@ pub fn check_get(
     let idx = idxs[0]
     var base = cur
     var elem = types.VOID
-    let csp = tc.hspan(ck, bc, cur)
+    let csp = coerce.hspan(ck, bc, cur)
     match ck.ts.kind(st) {
         Ty.Slice(s) => {
             if not (s.mut_ and hir.is_place(&ck.hir, &ck.ts, cur)) {
@@ -1276,7 +1279,7 @@ pub fn check_get(
         },
         Ty.Array(a) => {
             elem = a.elem
-            let rty = tc.hty(ck, bc, recv)
+            let rty = coerce.hty(ck, bc, recv)
             let shared_ref = match ck.ts.kind(rty) {
                 Ty.Ref(r) => not r.mut_ and r.to == st,
                 _ => false,
@@ -1289,7 +1292,7 @@ pub fn check_get(
                     return expr.err_expr(ck, esp)
                 }
                 let rt = ck.ts().ref_to(st, false)?
-                base = tc.mk_addr_of(ck, bc, rt, csp, cur, false)?
+                base = coerce.mk_addr_of(ck, bc, rt, csp, cur, false)?
             }
         },
         _ => return Err(Abort.Internal),
@@ -1297,24 +1300,24 @@ pub fn check_get(
     if is_slice {
         let slt = ck.ts().slice(elem, is_mut)?
         let sty = layout_checks.option_of(ck, slt)?
-        if tv.always_diverges(ck, bc, idxs[0]) {
+        if always_diverges(ck, bc, idxs[0]) {
             let before: [1]ExprId = [base]
             return vecops.diverging_after(ck, bc, (before[0..1]), (idxs[0]), esp)
         }
-        if tv.always_diverges(ck, bc, idxs[1]) {
+        if always_diverges(ck, bc, idxs[1]) {
             let before: [2]ExprId = [base, idxs[0]]
             return vecops.diverging_after(ck, bc, (before[0..2]), (idxs[1]), esp)
         }
-        return tv.mk_slice_get(ck, bc, sty, esp, base, idxs[0], idxs[1])
+        return mk_slice_get(ck, bc, sty, esp, base, idxs[0], idxs[1])
     }
     let rt = ck.ts().ref_to(elem, is_mut)?
     let ty = layout_checks.option_of(ck, rt)?
     if core.is_err(ty) { return expr.err_expr(ck, esp) }
-    if tv.always_diverges(ck, bc, idx) {
+    if always_diverges(ck, bc, idx) {
         let before: [1]ExprId = [base]
         return vecops.diverging_after(ck, bc, (before[0..1]), idx, esp)
     }
-    tv.mk_index_get(ck, bc, ty, esp, base, idx)
+    mk_index_get(ck, bc, ty, esp, base, idx)
 }
 
 // port-partial: sema.BodyChecker.check_map (8j in progress: callees are TEMP stubs)
@@ -1336,7 +1339,7 @@ pub fn check_map(
         infer_unused_args(ck, bc, args)?
         return expr.err_expr(ck, esp)
     }
-    let csp = tc.hspan(ck, bc, cur)
+    let csp = coerce.hspan(ck, bc, cur)
     var v = cur
     if hir.is_place(&ck.hir, &ck.ts, v) and not types.is_copyable(ck.ts(), st)? {
         if not coerce.check_move_out(ck, bc, v, true)? {
@@ -1346,9 +1349,9 @@ pub fn check_map(
     } else if not hir.is_place(&ck.hir, &ck.ts, v) {
         v = coerce.use_value(ck, bc, v)?
     }
-    let a0 = tv.arg(ck, bc, args, 0)
-    var fh = tc.check_expr(ck, bc, a0, None)?
-    let fty0 = tc.hty(ck, bc, fh)
+    let a0 = arg(ck, bc, args, 0)
+    var fh = coerce.check_expr(ck, bc, a0, None)?
+    let fty0 = coerce.hty(ck, bc, fh)
     if core.is_err(fty0) { return expr.err_expr(ck, esp) }
     if fty0 == types.NEVER {
         // The receiver is evaluated first (D-095), then `f` diverges.
@@ -1356,16 +1359,16 @@ pub fn check_map(
             let before: [1]ExprId = [v]
             return vecops.diverging_after(ck, bc, (before[0..1]), fh, esp)
         }
-        let held = tv.new_local(ck, bc, "$map_value", st, false, csp)?
-        let pb = tv.mk_pat_bind(ck, bc, csp, st, held)?
-        let s = tv.mk_let(ck, bc, csp, pb, v)?
+        let held = new_local(ck, bc, "$map_value", st, false, csp)?
+        let pb = mk_pat_bind(ck, bc, csp, st, held)?
+        let s = mk_let(ck, bc, csp, pb, v)?
         let stmts: [1]StmtId = [s]
-        return tv.mk_block(ck, bc, types.NEVER, esp, stmts[0..1], fh)
+        return mk_block(ck, bc, types.NEVER, esp, stmts[0..1], fh)
     }
     fh = coerce.materialize(ck, bc, fh, None)?
-    let fsp = tc.hspan(ck, bc, fh)
-    let fty = tc.hty(ck, bc, fh)
-    let (params, out_t) = match tv.callable_sig(ck, bc, fh)? {
+    let fsp = coerce.hspan(ck, bc, fh)
+    let fty = coerce.hty(ck, bc, fh)
+    let (params, out_t) = match callable_sig(ck, bc, fh)? {
         Some(s) => s,
         None => {
             say(ck, "`")?
@@ -1417,8 +1420,8 @@ pub fn check_map(
         return expr.err_expr(ck, esp)
     }
     let p0 = ck.ts.elem(prun, 0)
-    let probe_local = tv.raw_local(ck, bc, "$probe", in_t, false, fsp)?
-    let probe = tv.mk_local_ref(ck, bc, in_t, fsp, probe_local)?
+    let probe_local = raw_local(ck, bc, "$probe", in_t, false, fsp)?
+    let probe = mk_local_ref(ck, bc, in_t, fsp, probe_local)?
     if not coerce.coerces_to(ck, bc, probe, p0)? {
         say(ck, "the function passed to `")?
         say(ck, name)?
@@ -1480,48 +1483,48 @@ pub fn check_map(
     let span = esp
     var stmts = List(StmtId).init(ck.alloc)
     errdefer stmts.deinit()
-    let recv_local = tv.new_local(ck, bc, "$map_value", st, false, csp)?
-    let rpb = tv.mk_pat_bind(ck, bc, csp, st, recv_local)?
-    let s0 = tv.mk_let(ck, bc, csp, rpb, v)?
+    let recv_local = new_local(ck, bc, "$map_value", st, false, csp)?
+    let rpb = mk_pat_bind(ck, bc, csp, st, recv_local)?
+    let s0 = mk_let(ck, bc, csp, rpb, v)?
     types.oom(stmts.push(s0))?
     var target = fh
-    if not tv.is_fn_ref(ck, bc, fh) {
+    if not is_fn_ref(ck, bc, fh) {
         // `var`: a closure whose call takes `&mut self` is borrowed mutably.
-        let f_local = tv.new_local(ck, bc, "$map_fn", fty, true, fsp)?
-        let fpb = tv.mk_pat_bind(ck, bc, fsp, fty, f_local)?
+        let f_local = new_local(ck, bc, "$map_fn", fty, true, fsp)?
+        let fpb = mk_pat_bind(ck, bc, fsp, fty, f_local)?
         let fv = coerce.use_value(ck, bc, fh)?
-        let s1 = tv.mk_let(ck, bc, fsp, fpb, fv)?
+        let s1 = mk_let(ck, bc, fsp, fpb, fv)?
         types.oom(stmts.push(s1))?
-        target = tv.mk_local_ref(ck, bc, fty, fsp, f_local)?
+        target = mk_local_ref(ck, bc, fty, fsp, f_local)?
     }
-    let hit_local = tv.new_local(ck, bc, "$map_in", in_t, false, span)?
-    let hit_ref = tv.mk_local_ref(ck, bc, in_t, span, hit_local)?
-    let called = tv.call_hir1(ck, bc, target, hit_ref, span, fsp)?
-    let hpb = tv.mk_pat_bind(ck, bc, span, in_t, hit_local)?
-    let hit_pat = tv.mk_pat_variant(ck, bc, span, st, hit_k, Some(hpb))?
+    let hit_local = new_local(ck, bc, "$map_in", in_t, false, span)?
+    let hit_ref = mk_local_ref(ck, bc, in_t, span, hit_local)?
+    let called = call_hir1(ck, bc, target, hit_ref, span, fsp)?
+    let hpb = mk_pat_bind(ck, bc, span, in_t, hit_local)?
+    let hit_pat = mk_pat_variant(ck, bc, span, st, hit_k, Some(hpb))?
     let hv = variant_value(ck, bc, new_ty, hit_k, Some(called), span)?
-    let arm1 = tv.mk_arm(ck, bc, hit_pat, hv, span)?
+    let arm1 = mk_arm(ck, bc, hit_pat, hv, span)?
     let other_k = 1 -% hit_k
-    var other_pat: tv.PatId = 0
+    var other_pat: PatId = 0
     var other_val: ExprId = 0
     match types.variant_payload_mk(ck.ts(), st, other_k)? {
         Some(other_t) => {
-            let other_local = tv.new_local(ck, bc, "$map_other", other_t, false, span)?
-            let opb = tv.mk_pat_bind(ck, bc, span, other_t, other_local)?
-            other_pat = tv.mk_pat_variant(ck, bc, span, st, other_k, Some(opb))?
-            let oref = tv.mk_local_ref(ck, bc, other_t, span, other_local)?
+            let other_local = new_local(ck, bc, "$map_other", other_t, false, span)?
+            let opb = mk_pat_bind(ck, bc, span, other_t, other_local)?
+            other_pat = mk_pat_variant(ck, bc, span, st, other_k, Some(opb))?
+            let oref = mk_local_ref(ck, bc, other_t, span, other_local)?
             other_val = variant_value(ck, bc, new_ty, other_k, Some(oref), span)?
         },
         None => {
-            other_pat = tv.mk_pat_variant(ck, bc, span, st, other_k, None)?
+            other_pat = mk_pat_variant(ck, bc, span, st, other_k, None)?
             other_val = variant_value(ck, bc, new_ty, other_k, None, span)?
         },
     }
-    let arm2 = tv.mk_arm(ck, bc, other_pat, other_val, span)?
+    let arm2 = mk_arm(ck, bc, other_pat, other_val, span)?
     let arms: [2]ArmId = [arm1, arm2]
-    let scrut = tv.mk_local_ref(ck, bc, st, span, recv_local)?
-    let m = tv.mk_match(ck, bc, new_ty, span, scrut, arms[0..2], name_span, "")?
-    let r = tv.mk_block(ck, bc, new_ty, span, stmts.as_slice(), m)
+    let scrut = mk_local_ref(ck, bc, st, span, recv_local)?
+    let m = mk_match(ck, bc, new_ty, span, scrut, arms[0..2], name_span, "")?
+    let r = mk_block(ck, bc, new_ty, span, stmts.as_slice(), m)
     stmts.deinit()
     r
 }
@@ -1537,8 +1540,8 @@ pub fn map_receiver_error(
     fh: ExprId,
     name: []u8,
 ) Abort!bool {
-    var t = tc.hty(ck, bc, fh)
-    let fsp = tc.hspan(ck, bc, fh)
+    var t = coerce.hty(ck, bc, fh)
+    let fsp = coerce.hspan(ck, bc, fh)
     var depth: u32 = 0
     var shared = false
     while true {
@@ -1568,7 +1571,7 @@ pub fn map_receiver_error(
         None => {},
     }
     if not is_closure {
-        match tv.call_method_self_kind(ck, bc, t)? {
+        match call_method_self_kind(ck, bc, t)? {
             Some(k) => {
                 if mem.eql(u8, k, "value") { kind = 1 }
                 if mem.eql(u8, k, "mut") { kind = 2 }
@@ -1577,7 +1580,7 @@ pub fn map_receiver_error(
         }
     }
     let what: []u8 = if is_closure { "closure" } else { "value" }
-    let long = tc.source_text_long(ck, bc, fsp)  // TEMP(8j): charmi0's limit here is 40, not 30
+    let long = coerce.source_text_long(ck, bc, fsp)  // TEMP(8j): charmi0's limit here is 40, not 30
     if kind == 1 and not types.is_copyable(ck.ts(), t)? {
         let lin = types.is_linear(ck.ts(), t)?
         let lin_word: []u8 = if lin { "linear " } else { "" }
@@ -1661,3 +1664,458 @@ fn is_set_arg1(ck: &mut Checker, bc: &mut BodyChecker, x: TypeId) bool {
     let a = targ(ck, bc, x, 1)
     types.is_error_set(&ck.ts, a)
 }
+
+// ---- merged from sema.temp8j_variants (8zb) ----
+
+// TEMP(8j): stubs for sema/variants.charmi -- HIR nodes (8g's hir.charmi),
+// the AST argument lists (8e), 8h's body state and other slices' checks.
+// Each is the narrowest interface the charmi0 code implies.
+
+/// TEMP(8e): a call's argument list (`list[ast.Expr]`), a run of AST ids.
+pub const Args = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// TEMP(8g): a statement / pattern / match arm / local of the HIR arena.
+pub const StmtId = u32
+pub const PatId = u32
+pub const ArmId = u32
+pub const LocalId = u32
+
+/// TEMP(8e): argument `i` of `a`.
+pub fn arg(ck: &mut Checker, bc: &mut BodyChecker, a: Args, i: u32) NodeId {
+    match ck.ast.list(ast.Range { start: a.start, len: a.len }).get(i as usize) {
+        Some(n) => n.i,
+        None => 0,
+    }
+}
+
+/// TEMP(8e): the span of AST node `n`.
+pub fn node_span(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Span {
+    ck.ast.span(ast.NodeId { i: n }) ?? Span { file: 0, start: 0, end: 0, expansion: ids.NONE }
+}
+
+/// TEMP(8e): `n` is an `ast.Call`: its arguments.
+pub fn call_args(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) ?Args {
+    let node = ck.ast.get(ast.NodeId { i: n }) ?? return None
+    match node.kind {
+        ast.Kind.Call(c) => Some(Args { start: c.args.start, len: c.args.len }),
+        _ => None,
+    }
+}
+
+/// TEMP(8e): `n` is `ast.Name` `ident` (after `unparen`).
+pub fn is_name(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId, ident: []u8) bool {
+    let u = helpers.unparen(&ck.ast, ast.NodeId { i: n })
+    let node = ck.ast.get(u) ?? return false
+    match node.kind {
+        ast.Kind.Name(nm) => mem.eql(u8, ck.ast.name(nm.ident), ident),
+        _ => false,
+    }
+}
+
+/// TEMP(8h): `self.type_path(a) is not None or is_type_syntax(a)` or
+/// `self.c.is_type_like(a, owner, scope)`.
+pub fn is_type_arg(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!bool {
+    let a = ast.NodeId { i: n }
+    if pending.type_path_opt(ck, bc, a)?.is_some() { return Ok(true) }
+    Ok(pending.is_type_syntax(ck, bc, a) or pending.is_type_like(ck, bc, a))
+}
+
+/// TEMP(8h): `needs_expected_type(a)`.
+pub fn needs_expected_type(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) bool {
+    embed_tests.needs_expected_type(&ck.ast, ast.NodeId { i: n })
+}
+
+/// TEMP(8h): `self.scope.lookup(name) is None and self.c.lookup_name(name,
+/// None) is None`.
+pub fn name_unbound(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
+    if fnbody.local_named(ck, bc, name, 0).is_some() { return Ok(false) }
+    Ok(visibility.lookup_name(ck, name, None, 0)? == ids.NONE)
+}
+
+/// TEMP(8h): `self.c.check_variant_visible(t, name, span)`.
+pub fn check_variant_visible(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    name: Text,
+    sp: Span,
+) Abort!void {
+    var nb = List(u8).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => visibility.check_variant_visible(ck, t, nb.as_slice(), sp),
+        Err(_) => Err(Abort.Internal),
+    }
+    nb.deinit()
+    r
+}
+
+/// TEMP(8h): `self.new_local(name, ty, mutable, span)` (ids in call order).
+pub fn new_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    ty: TypeId,
+    mutable: bool,
+    sp: Span,
+) Abort!LocalId {
+    let t = ck.ds().text(name)?
+    expr.new_local(ck, bc, t, ty, mutable, sp)
+}
+
+/// TEMP(8g): `hir.HLocal(name, ty, mutable, span)` without a fresh id.
+pub fn raw_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    ty: TypeId,
+    mutable: bool,
+    sp: Span,
+) Abort!LocalId {
+    let t = ck.ds().text(name)?
+    ck.hir().add_local(hir.new_local(t, ty, mutable, sp))
+}
+
+/// TEMP(8l): `always_diverges(h)`.
+pub fn always_diverges(ck: &mut Checker, bc: &mut BodyChecker, e: ExprId) bool {
+    match stmts.always_diverges(ck, bc, e) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+/// TEMP(8g): `h` is an `HFnRef`.
+pub fn is_fn_ref(ck: &mut Checker, bc: &mut BodyChecker, e: ExprId) bool {
+    match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            hir.HExprKind.FnRef(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// ---- HIR construction (8g) ----
+
+/// TEMP(8g): `hir.HTupleLit(ty, span, elems)`.
+pub fn mk_tuple_lit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    elems: []ExprId,
+) Abort!ExprId {
+    let run = ck.hir().run(elems)?
+    ck.hir().add_expr(ty, sp, hir.HExprKind.TupleLit(hir.HTupleLit { elems: run }))
+}
+
+/// TEMP(8g): `hir.HErrorName(ty, span, name)`.
+pub fn mk_error_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    name: Text,
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, hir.HExprKind.ErrorName(hir.HErrorName { name: name }))
+}
+
+/// TEMP(8g): `hir.HBoolLit(BOOL, span, v)`.
+pub fn mk_bool_lit(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, v: bool) Abort!ExprId {
+    ck.hir().add_expr(types.BOOL, sp, hir.HExprKind.BoolLit(hir.HBoolLit { value: v }))
+}
+
+/// TEMP(8g): `hir.HLocalRef(ty, span, local)`.
+pub fn mk_local_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    l: LocalId,
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: l }))
+}
+
+/// TEMP(8g): `hir.HPatWild(span, ty)`.
+pub fn mk_pat_wild(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, ty: TypeId) Abort!PatId {
+    ck.hir().add_pat(sp, ty, hir.HPatKind.Wild)
+}
+
+/// TEMP(8g): `hir.HPatBind(span, ty, local)`.
+pub fn mk_pat_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    ty: TypeId,
+    l: LocalId,
+) Abort!PatId {
+    ck.hir().add_pat(sp, ty, hir.HPatKind.Bind(hir.HPatBind { local: l }))
+}
+
+/// TEMP(8g): `hir.HPatVariant(span, ty, k, sub)`.
+pub fn mk_pat_variant(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    ty: TypeId,
+    k: u32,
+    sub: ?PatId,
+) Abort!PatId {
+    ck.hir().add_pat(sp, ty, hir.HPatKind.Variant(hir.HPatVariant { variant: k as i64, sub: sub }))
+}
+
+/// TEMP(8g): `hir.HMatchArm([pat], body, span)`.
+pub fn mk_arm(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    pat: PatId,
+    body: ExprId,
+    sp: Span,
+) Abort!ArmId {
+    var one = List(u32).init(ck.alloc)
+    errdefer one.deinit()
+    types.oom(one.push(pat))?
+    let run = ck.hir().run(one.as_slice())
+    one.deinit()
+    ck.hir().add_arm(hir.HMatchArm { pats: run?, body: body, span: sp })
+}
+
+/// TEMP(8g): `hir.HMatch(ty, span, scrutinee, arms, kw_span, mode)`.
+pub fn mk_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    scrut: ExprId,
+    arms: []ArmId,
+    kw: Span,
+    mode: []u8,
+) Abort!ExprId {
+    let run = ck.hir().run(arms)?
+    let m = ck.ds().text(mode)?
+    let hm = hir.HMatch { scrutinee: scrut, arms: run, match_span: kw, ref_mode: m }
+    ck.hir().add_expr(ty, sp, hir.HExprKind.Match(hm))
+}
+
+/// TEMP(8g): `hir.HLet(span, pat, init)`.
+pub fn mk_let(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    pat: PatId,
+    init: ExprId,
+) Abort!StmtId {
+    ck.hir().add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: init }))
+}
+
+/// TEMP(8g): `hir.HBlock(ty, span, stmts, tail, span, False)`.
+pub fn mk_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    stmts: []StmtId,
+    tail: ExprId,
+) Abort!ExprId {
+    let run = ck.hir().run(stmts)?
+    let b = hir.HBlock {
+        stmts: run,
+        tail: Some(tail),
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    ck.hir().add_expr(ty, sp, hir.HExprKind.Block(b))
+}
+
+/// TEMP(8g): `hir.HIndexGet(ty, span, base, idx)`.
+pub fn mk_index_get(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    base: ExprId,
+    idx: ExprId,
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, hir.HExprKind.IndexGet(hir.HIndexGet { base: base, index: idx }))
+}
+
+/// TEMP(8g): `hir.HSliceGet(ty, span, base, lo, hi)`.
+pub fn mk_slice_get(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    base: ExprId,
+    lo: ExprId,
+    hi: ExprId,
+) Abort!ExprId {
+    ck.hir().add_expr(ty, sp, hir.HExprKind.SliceGet(hir.HSliceGet { base: base, lo: lo, hi: hi }))
+}
+
+// ---- check_assoc_value's callees (8i / 8o / 8s) ----
+
+/// TEMP(8e): `e` (an `ast.Field`): its name, span and name span.
+pub fn field_parts(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) (Text, Span, Span) {
+    let z = Span { file: 0, start: 0, end: 0, expansion: ids.NONE }
+    let found: ?(ast.Field, Span) = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Field(f) => Some((f, n.span)),
+            _ => None,
+        },
+        None => None,
+    }
+    match found {
+        Some((f, sp)) => {
+            let t = match state.k8_sym_text(ck, f.name) {
+                Ok(t) => t,
+                Err(_) => Text { start: 0, len: 0 },
+            }
+            (t, sp, f.name_span)
+        },
+        None => (Text { start: 0, len: 0 }, z, z),
+    }
+}
+
+/// TEMP(8j): pool text `t` equals `s`.
+pub fn text_is(ck: &mut Checker, bc: &mut BodyChecker, t: Text, s: []u8) bool {
+    std.mem.eql(u8, ck.ds.get_text(t), s)
+}
+
+// ---- check_map's callees (8j calls) ----
+
+/// TEMP(8j calls): `self.callable_sig(fh)`: the parameter types (a run of
+/// `Types.lists`) and the return type.
+pub fn callable_sig(ck: &mut Checker, bc: &mut BodyChecker, fh: ExprId) Abort!?(TypeId, TypeId) {
+    var ps = List(TypeId).init(ck.alloc)
+    errdefer ps.deinit()
+    let ret = match calls.callable_sig(ck, bc, fh, &mut ps)? {
+        Some(r) => r,
+        None => {
+            ps.deinit()
+            return Ok(None)
+        },
+    }
+    let tup = state.mk_tuple(ck, ps.as_slice())
+    ps.deinit()
+    Ok(Some((tup?, ret)))
+}
+
+/// TEMP(8j calls): `self.call_hir(target, [arg], span, callee_span)`.
+pub fn call_hir1(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    target: ExprId,
+    a: ExprId,
+    sp: Span,
+    csp: Span,
+) Abort!ExprId {
+    let args: [1]ExprId = [a]
+    calls.call_hir(ck, bc, target, args[0..1], sp, csp)
+}
+
+/// TEMP(8j calls): `self.call_method_of(t)`'s `self_kind`, if any.
+pub fn call_method_self_kind(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!?[]u8 {
+    let asym = match calls.call_method_of(ck, bc, t)? {
+        Some(a) => a,
+        None => return Ok(None),
+    }
+    let k = calls.fn_info(ck, bc, asym).self_kind ?? 0
+    if k == 0 { return Ok(Some("value")) }
+    if k == 2 { return Ok(Some("mut")) }
+    Ok(Some("ref"))
+}
+
+/// TEMP(8j closures): `self.check_variant_pat(...)` (8k) for
+/// `check_error_name_pat`, and `self.bind_error_names(sub)`.
+pub fn check_variant_pat_dot(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: NodeId,
+    ty: TypeId,
+    mode: []u8,
+) Abort!PatId {
+    let n = *(ck.ast.get(ast.NodeId { i: p }) ?? return Err(Abort.Internal))
+    let ep = match n.kind {
+        ast.Kind.EnumPat(x) => x,
+        _ => return Err(Abort.Internal),
+    }
+    let pn = *(ck.ast.get(ep.path) ?? return Err(Abort.Internal))
+    let f = match pn.kind {
+        ast.Kind.Field(x) => x,
+        _ => return Err(Abort.Internal),
+    }
+    var m = pending.ForMode.Value
+    if mem.eql(u8, mode, "ref") { m = pending.ForMode.Ref }
+    if mem.eql(u8, mode, "mut") { m = pending.ForMode.Mut }
+    pattern.check_variant_pat(
+        ck,
+        bc,
+        n.span,
+        None,
+        pattern.VariantHow.Dot,
+        f.name,
+        ep.sub,
+        ty,
+        m,
+        f.name_span,
+    )
+}
+
+/// TEMP(8k): `self.bind_error_names(sub)` of an `ast.EnumPat`'s sub-pattern.
+pub fn bind_error_names_of(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!void {
+    let n = match ck.ast.get(ast.NodeId { i: p }) {
+        Some(x) => *x,
+        None => return Ok({}),
+    }
+    match n.kind {
+        ast.Kind.EnumPat(ep) => match ep.sub {
+            Some(sub) => pattern.bind_error_names(ck, bc, sub),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
+
+/// TEMP(8e): an `ast.EnumPat` `p` with path `error.Name`: the name and spans.
+pub fn enum_pat_parts(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) (Text, Span) {
+    let z = Span { file: 0, start: 0, end: 0, expansion: ids.NONE }
+    let e = Text { start: 0, len: 0 }
+    let n = match ck.ast.get(ast.NodeId { i: p }) {
+        Some(x) => *x,
+        None => return (e, z),
+    }
+    match n.kind {
+        ast.Kind.EnumPat(ep) => {
+            let pn = match ck.ast.get(ep.path) {
+                Some(x) => *x,
+                None => return (e, n.span),
+            }
+            match pn.kind {
+                ast.Kind.Field(f) => match state.sym_text(ck, f.name) {
+                    Ok(t) => (t, n.span),
+                    Err(_) => (e, n.span),
+                },
+                _ => (e, n.span),
+            }
+        },
+        _ => (e, z),
+    }
+}
+
+/// TEMP(8e): `p` is an `ast.BindPat`: its name.
+pub fn bind_pat_name(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) ?Text {
+    let n = ck.ast.get(ast.NodeId { i: p }) ?? return None
+    match n.kind {
+        ast.Kind.BindPat(b) => match state.sym_text(ck, b.name) {
+            Ok(t) => Some(t),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// TEMP(8h): `ERR`, the error type.
+pub fn err_type(ck: &mut Checker, bc: &mut BodyChecker) TypeId { core.ERR }
