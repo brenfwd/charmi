@@ -7,6 +7,7 @@ import ast
 import ids
 import resolve
 import sema.expr
+import sema.methods
 import sema.state
 import sema.temp8j_calls
 import sema.core
@@ -533,8 +534,25 @@ pub fn end_pattern(ck: &mut Checker, bc: &mut BodyChecker, saved: u32) void {}
 
 /// TEMP(8d): a span's file path, line and column (`span.file.path`,
 /// `span.line`, `span.col`).
-pub fn say_span_file_base(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!void { Ok({}) }
-pub fn span_line_col(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) (u32, u32) { (0, 0) }
+pub fn say_span_file_base(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!void {
+    let path = match ck.ds.file(sp.file) {
+        Some(f) => f.path,
+        None => return Ok({}),
+    }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    sema.state.oom(b.extend_from_slice(ck.ds.get_text(path)))?
+    let bs = b.as_slice()
+    var k = bs.len
+    while k > 0 and bs[k -% 1] != 47 and bs[k -% 1] != 92 { k = k -% 1 }
+    let base = bs.slice(k, bs.len) ?? bs
+    ck.ds().push(base)?
+    b.deinit()
+    Ok({})
+}
+pub fn span_line_col(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) (u32, u32) {
+    ck.ds.line_col(sp.file, sp.start)
+}
 
 /// TEMP(8e): `ast_children`'s per-kind child list.
 pub fn ast_child_list(
@@ -542,7 +560,67 @@ pub fn ast_child_list(
     bc: &mut BodyChecker,
     e: NodeId,
     out: &mut List(NodeId),
-) Abort!void { Ok({}) }
+) Abort!void {
+    let n = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(x) => *x,
+        None => return Ok({}),
+    }
+    match n.kind {
+        ast.Kind.Paren(x) => kid(out, x.inner)?,
+        ast.Kind.Field(x) => kid(out, x.base)?,
+        ast.Kind.Index(x) => {
+            kid(out, x.base)?
+            kid(out, x.index)?
+        },
+        ast.Kind.Call(x) => {
+            kid(out, x.callee)?
+            for a in ck.ast.list(x.args) { kid(out, a)? }
+        },
+        ast.Kind.Unary(x) => kid(out, x.operand)?,
+        ast.Kind.Binary(x) => {
+            kid(out, x.lhs)?
+            kid(out, x.rhs)?
+        },
+        ast.Kind.Cast(x) => kid(out, x.expr)?,
+        ast.Kind.StructLit(x) => {
+            for fi in ck.ast.list(x.fields) {
+                match ck.ast.get(fi) {
+                    Some(fnode) => match fnode.kind {
+                        ast.Kind.FieldInit(f) => kid(out, f.value)?,
+                        _ => {},
+                    },
+                    None => {},
+                }
+            }
+        },
+        ast.Kind.ArrayLit(x) => { for el in ck.ast.list(x.elems) { kid(out, el)? } },
+        ast.Kind.Tuple(x) => { for el in ck.ast.list(x.elems) { kid(out, el)? } },
+        ast.Kind.ArrayType(x) => {
+            kid(out, x.length)?
+            kid(out, x.elem)?
+        },
+        ast.Kind.SliceType(x) => kid(out, x.elem)?,
+        ast.Kind.OptionalType(x) => kid(out, x.inner)?,
+        ast.Kind.DynType(x) => kid(out, x.iface)?,
+        ast.Kind.DynConvert(x) => {
+            kid(out, x.iface)?
+            kid(out, x.arg)?
+        },
+        ast.Kind.ErrorUnionType(x) => {
+            kid(out, x.ok)?
+            match x.error { Some(er) => kid(out, er)?, None => {} }
+        },
+        ast.Kind.PtrType(x) => kid(out, x.pointee)?,
+        ast.Kind.FnTypeExpr(x) => {
+            for pe in ck.ast.list(x.params) { kid(out, pe)? }
+            match x.ret { Some(r) => kid(out, r)?, None => {} }
+        },
+        _ => {},
+    }
+    Ok({})
+}
+
+fn kid(out: &mut List(NodeId), n: ast.NodeId) Abort!void { sema.state.oom(out.push(n.i)) }
 
 /// TEMP(8g): `hir.expr_children(h)` and `h` as an `HLocalRef`.
 pub fn hir_children(
@@ -550,8 +628,16 @@ pub fn hir_children(
     bc: &mut BodyChecker,
     h: ExprId,
     out: &mut List(ExprId),
-) Abort!void { Ok({}) }
-pub fn local_ref_of(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?LocalId { None }
+) Abort!void { hir.expr_children(&ck.hir, h, out) }
+pub fn local_ref_of(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) ?LocalId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.LocalRef(r) => Some(r.local),
+            _ => None,
+        },
+        None => None,
+    }
+}
 
 // ---- call_closure's callees (8j methods / calls) ----
 
@@ -565,8 +651,9 @@ pub fn adjust_receiver_call(
     kind: u32,
     sp: Span,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_closures.adjust_receiver_call")?
-    Err(Abort.CompileError)
+    let k: []u8 = if kind == 2 { "mut" } else if kind == 3 { "value" } else { "ref" }
+    let nm = ck.ds().text("call")?
+    sema.methods.adjust_receiver(ck, bc, recv, cur, st, k, sp, nm)
 }
 
 /// TEMP(8j calls): `self.check_args(e, self.callee_name(e), params, False,
@@ -579,11 +666,12 @@ pub fn check_args_call(
     pre: []ExprId,
     out: &mut List(ExprId),
 ) Abort!void {
-    Ok({})
+    let name = sema.calls.callee_name(ck, bc, e)?
+    sema.calls.check_args(ck, bc, e, name, params, false, pre, out)
 }
 
 /// TEMP(8e): an `ast.Call`'s span.
-pub fn call_span(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Span { zspan() }
+pub fn call_span(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Span { sema.expr.node_span(ck, ast.NodeId { i: e }) }
 
 /// TEMP(8g): pool text `t` is `_`.
-pub fn text_is_underscore(ck: &mut Checker, bc: &mut BodyChecker, t: Text) bool { false }
+pub fn text_is_underscore(ck: &mut Checker, bc: &mut BodyChecker, t: Text) bool { mem.eql(u8, ck.ds.get_text(t), "_") }
