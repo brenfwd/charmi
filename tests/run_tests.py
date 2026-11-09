@@ -155,6 +155,8 @@ EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
+# `# <- D004` in charmi.toml (a package test's manifest).
+TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "c-source", "c-bindgen", "compiler")
 # `// expect-compiler: charmc` (phase 8za, D-1366): a case only the
@@ -1043,6 +1045,17 @@ def load_case(case: TestCase) -> CaseSpec:
             spec.problems.append(f"{rel}: `// expect-*` directives belong in the entry module {case.entry}")
         for code, line in mexp.markers:
             marked.add((rel, code, line))
+    # The manifest of a package test may carry errors too (D0xx): `# <- CODE` markers in charmi.toml.
+    mpath = os.path.join(case.root, MANIFEST_NAME)
+    if os.path.isfile(mpath):
+        with open(mpath, encoding="utf-8") as mf:
+            mlines = mf.read().split("\n")
+        line_counts[MANIFEST_NAME] = len(mlines)
+        for lineno, mline in enumerate(mlines, 1):
+            mm = TOML_MARKER_RE.search(mline)
+            if mm is not None:
+                for code in CODE_RE.findall(mm.group(1)):
+                    marked.add((MANIFEST_NAME, code, lineno))
     spec.problems += lint_errors(case.kind, exp, spec.expected, marked, line_counts, case.entry, spec.warnings)
     return spec
 
