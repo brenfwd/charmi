@@ -38,6 +38,7 @@ import sema.run
 import sema.state
 import std.collections.List
 import std.mem
+import std.str.num
 import support.omap.OrderedMap
 import types
 
@@ -139,6 +140,8 @@ pub const Def = struct {
     /// sema's type of the value (or a fn's return type), its function.
     pub hir_ty: u32,
     pub hfunc: u32,
+    /// An extern fn's `HExtern` (NONE: none).
+    pub hext: u32,
     /// An import: the def it names.
     pub target: u32,
     /// The `///` doc (the pool; `has_doc`).
@@ -196,6 +199,8 @@ pub const OpRec = struct {
     pub rhs_e: u32,
     pub s: u32,
     pub e: u32,
+    /// A pipeline whose left operand is a literal (charmi0's `pipe_literal`, D-133).
+    pub lit: bool,
 }
 
 /// A builtin call `@name(..)` of the document (`builtins`): the whole call,
@@ -233,6 +238,8 @@ pub const ConstText = struct {
     pub def: u32,
     pub ty: Text,
     pub val: Text,
+    /// The type a type constant names (NONE: not a type constant).
+    pub tval: u32,
 }
 
 /// An `errdefer` keyword (`hir.HErrDefer`, D-290) and the names of the
@@ -287,6 +294,21 @@ pub const TL_VIEW: u8 = 5
 /// `TL_LDYN_CONSUMER`: one of the interface's consumers (a = its name) for the `ldyn_uses` record before it.
 pub const TL_LDYN: u8 = 6
 pub const TL_LDYN_CONSUMER: u8 = 7
+/// `literal_topics` (charmi0's `pipe_constants`, D-134): (start, end) = the `|>`, a = the
+/// literal's type, b = its value as source text, flag = untyped (`comptime_int` / `comptime_float`).
+pub const TL_PIPE_CONST: u8 = 16
+/// `unsafe_sites` (charmi0's `unsafe_total` / `unsafe_macro`, D-437): start = the file's sites,
+/// end = the macro-made ones.
+pub const TL_UNSAFE: u8 = 17
+/// A macro-made `unsafe` (charmi0's `macro_unsafe`): start = the macro call's start, a = the note.
+pub const TL_MACRO_UNSAFE: u8 = 18
+/// A local of an unrolled `comptime for` body (D-161): start = the def, a = its distinct
+/// types in iteration order, NUL-separated.
+pub const TL_ITER_TYPES: u8 = 19
+/// An expression of an unrolled body (D-156): (start, end) = its span, a = as TL_ITER_TYPES.
+pub const TL_ITER_SPAN: u8 = 20
+/// A `comptime for` pattern name (D-161): start = the def, a = the iterations' labels, NUL-separated.
+pub const TL_UNROLL_LABELS: u8 = 21
 
 // port-partial: lsp.index.Index (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 /// The index of one document.
@@ -312,6 +334,10 @@ pub const Index = linear struct {
     pending: List(Job),
     pub fn_ranges: List(FnRange),
     pub expr_types: List(SpanTy),
+    /// The `??` operators sema desugared to a match (D-111): three entries
+    /// per operator, the operand, the alternative and the result, each with
+    /// the operator's span.
+    pub coal: List(SpanTy),
     pub ops: List(OpRec),
     pub builtins: List(BuiltinRec),
     /// The branches of `comptime if`s, as `key_of` spans.
@@ -351,6 +377,7 @@ pub const Index = linear struct {
             pending: List(Job).init(alloc),
             fn_ranges: List(FnRange).init(alloc),
             expr_types: List(SpanTy).init(alloc),
+            coal: List(SpanTy).init(alloc),
             ops: List(OpRec).init(alloc),
             builtins: List(BuiltinRec).init(alloc),
             ct_branches: List(u64).init(alloc),
@@ -384,6 +411,7 @@ pub const Index = linear struct {
             pending,
             fn_ranges,
             expr_types,
+            coal,
             ops,
             builtins,
             ct_branches,
@@ -413,6 +441,7 @@ pub const Index = linear struct {
         pending.deinit()
         fn_ranges.deinit()
         expr_types.deinit()
+        coal.deinit()
         ops.deinit()
         builtins.deinit()
         ct_branches.deinit()
@@ -476,6 +505,7 @@ fn new_def(ix: &mut Index, kind: u8, name: []u8, file: u32, s: u32, e: u32) Abor
         vis_to: 0,
         hir_ty: NONE,
         hfunc: NONE,
+        hext: NONE,
         target: NONE,
         doc: diagnostics.EMPTY,
         has_doc: false,
@@ -525,7 +555,7 @@ fn add_occ(ix: &mut Index, s: u32, e: u32, d: u32, is_def: bool, field: bool) Ab
 // port-partial: lsp.index.scrape_doc (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 /// The `///` lines directly above the line holding `decl_start` (attribute
 /// lines in between are skipped), into `out`; false if there are none.
-fn scrape_doc(text: []u8, decl_start: u32, out: &mut List(u8)) Abort!bool {
+pub fn scrape_doc(text: []u8, decl_start: u32, out: &mut List(u8)) Abort!bool {
     var pos = decl_start as usize
     if pos > text.len { pos = text.len }
     while pos > 0 and byte(text, pos - 1) != 10 { pos = pos - 1 }
@@ -928,6 +958,20 @@ fn declare_fn(
     push_top(ix, d, parent)?
     register(ix, d, owner, top and owner == NONE)?
     oom(ix.pending.push(Job { kind: J_FN, node: node.i, def: d, owner: owner }))
+}
+
+fn walk_closure_body(
+    ix: &mut Index,
+    an: &Analysis,
+    params: ast.Range,
+    ret: ?ast.ExprId,
+    body: u32,
+    bs: Span,
+    o: u32,
+) Abort!void {
+    walk_params(ix, an, params, bs.start, bs.end, o)?
+    walk_expr(ix, an, opt(ret))?
+    walk_expr(ix, an, body)
 }
 
 fn unparen(a: &Ast, e: u32) u32 {
@@ -1993,9 +2037,12 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             let mark = ix.scope.len()
             let bs = span_of(&an.res.ast, c.body.i) ?? n.span
             let o = ix.owner
-            walk_params(ix, an, c.params, bs.start, bs.end, o)?
-            walk_expr(ix, an, opt(c.ret))?
-            walk_expr(ix, an, c.body.i)?
+            // `_` in a closure body is no topic (T035, D-133).
+            let saved_pipe = ix.pipe
+            ix.pipe = NONE
+            let r = walk_closure_body(ix, an, c.params, c.ret, c.body.i, bs, o)
+            ix.pipe = saved_pipe
+            r?
             ix.scope.truncate(mark)
         },
         Kind.StructType(s) => walk_anon_type(ix, an, s.fields, ast.NONE, s.decls, s.attrs)?,
@@ -2018,6 +2065,27 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             if is_def or is_pipe {
                 match b.op_span {
                     Some(os) => if own(ix, os) and own(ix, n.span) {
+                        var lx = unparen(&an.res.ast, b.lhs.i)
+                        match node_of(&an.res.ast, lx) {
+                            Some(ln) => match &ln.kind {
+                                Kind.Unary(u) => match u.op {
+                                    Op.Neg => { lx = unparen(&an.res.ast, u.operand.i) },
+                                    _ => {},
+                                },
+                                _ => {},
+                            },
+                            None => {},
+                        }
+                        let lit = match node_of(&an.res.ast, lx) {
+                            Some(ln) => match &ln.kind {
+                                Kind.IntLit(_) => true,
+                                Kind.FloatLit(_) => true,
+                                Kind.CharLit(_) => true,
+                                Kind.BoolLit(_) => true,
+                                _ => false,
+                            },
+                            None => false,
+                        }
                         let ls = span_of(&an.res.ast, b.lhs.i) ?? n.span
                         let rs = span_of(&an.res.ast, b.rhs.i) ?? n.span
                         op = u32.try_from(ix.ops.len()) ?? return Err(Abort.Internal)
@@ -2031,6 +2099,7 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
                             rhs_e: rs.end,
                             s: n.span.start,
                             e: n.span.end,
+                            lit: lit,
                         }))?
                     },
                     None => {},
@@ -2544,23 +2613,47 @@ fn link_ext_fns(ix: &mut Index, an: &Analysis) Abort!void {
 fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
     let p = match &an.res.sema { Some(p) => p, None => return Ok({}) }
     ix.has_hir = true
+    // (def << 32 | type): each local's distinct types, one per unrolled iteration (D-161).
+    var iters = List(u64).init(ix.pool.alloc)
+    errdefer iters.deinit()
     for l in p.hir.locals.as_slice() {
         if not own(ix, l.span) { continue }
         let d = def_at_span(ix, l.span.start, l.span.end)
         if d == NONE { continue }
         match ix.defs.get_mut(d as usize) {
-            Some(x) => if is_local_kind(x.kind) and x.hir_ty == NONE { x.hir_ty = l.ty },
+            Some(x) => if is_local_kind(x.kind) {
+                if x.hir_ty == NONE { x.hir_ty = l.ty }
+                let key = ((d as u64) << 32) | (l.ty as u64)
+                var known = false
+                for k in iters.as_slice() { if k == key { known = true } }
+                if not known { oom(iters.push(key))? }
+            },
             None => {},
         }
     }
+    link_unrolled(ix, an, p, iters.as_slice())?
+    iters.deinit()
     var fi: u32 = 0
     for f in p.hir.fns.as_slice() {
         match f.name_span {
             Some(ns) => if own(ix, ns) and f.instance_text.len == 0 {
-                let d = def_at_span(ix, ns.start, ns.end)
+                var d = def_at_span(ix, ns.start, ns.end)
+                if d == NONE {
+                    // A test: its def spans `test "name"`, sema's function the name.
+                    var k: u32 = 0
+                    for y in ix.defs.as_slice() {
+                        if y.kind == K_TEST and
+                            y.file == ix.file and
+                            y.name_start <= ns.start and
+                            ns.end <= y.name_end {
+                            d = k
+                        }
+                        k = k +% 1
+                    }
+                }
                 if d != NONE {
                     match ix.defs.get_mut(d as usize) {
-                        Some(x) => if is_fn_kind(x.kind) and x.hfunc == NONE {
+                        Some(x) => if (is_fn_kind(x.kind) or x.kind == K_TEST) and x.hfunc == NONE {
                             x.hfunc = fi
                             x.hir_ty = f.ret
                         },
@@ -2571,6 +2664,34 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
             None => {},
         }
         fi = fi +% 1
+    }
+    // The extern fns: sema's parameter and return types (bindgen's aliases resolved).
+    var ei: u32 = 0
+    for e in p.hir.externs.as_slice() {
+        if own(ix, e.span) {
+            var k: u32 = 0
+            var hit = NONE
+            for y in ix.defs.as_slice() {
+                if y.kind == K_EXTERN_FN and y.node != NONE and y.hext == NONE {
+                    match an.res.ast.get(ast.NodeId { i: y.node }) {
+                        Some(nd) => if nd.span.file == e.span.file and
+                            nd.span.start == e.span.start {
+                            hit = k
+                        },
+                        None => {},
+                    }
+                }
+                k = k +% 1
+            }
+            match ix.defs.get_mut(hit as usize) {
+                Some(x) => {
+                    x.hext = ei
+                    x.hir_ty = e.ret
+                },
+                None => {},
+            }
+        }
+        ei = ei +% 1
     }
     // The instances of each generic and the instance whose body the hovers
     // show (charmi0's `instances_of`, `body_instance`; D-1469): prechecks
@@ -2688,6 +2809,35 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
     nm.deinit()
     seen.deinit()
     for e in p.hir.exprs.as_slice() {
+        // port-partial: lsp.index.HirLinker.visit_match (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+        match &e.kind {
+            hir.HExprKind.Match(m) => {
+                let ms = m.match_span
+                let txt = an.ds.file_text(ix.file).slice(ms.start as usize, ms.end as usize) ?? ""
+                let arms = p.hir.ids_of(m.arms)
+                if own(ix, ms) and
+                    mem.eql(u8, txt, "??") and
+                    arms.len == 2 and
+                    type_of_coal(ix, ms.start) == NONE {
+                    let lt = match p.hir.expr(m.scrutinee) { Some(x) => x.ty, None => NONE }
+                    let a1 = match arms.get(1) { Some(a) => *a, None => NONE }
+                    let rt = match p.hir.arm(a1) {
+                        Some(a) => match p.hir.expr(a.body) { Some(x) => x.ty, None => NONE },
+                        None => NONE,
+                    }
+                    for t in [lt, rt, e.ty] {
+                        oom(ix.coal.push(SpanTy {
+                            start: ms.start,
+                            end: ms.end,
+                            ty: t,
+                            lin: false,
+                            td: NONE
+                        }))?
+                    }
+                }
+            },
+            _ => {},
+        }
         if not own(ix, e.span) or e.span.end <= e.span.start { continue }
         oom(ix.expr_types.push(SpanTy {
             start: e.span.start,
@@ -2830,6 +2980,16 @@ pub fn topic_uses(ix: &Index, op: u32) u32 {
 }
 
 /// sema's type of exactly the span `s..e`.
+/// The first `coal` entry of the `??` at `start` (NONE: none).
+pub fn type_of_coal(ix: &Index, start: u32) u32 {
+    var i: u32 = 0
+    for t in ix.coal.as_slice() {
+        if t.start == start { return i }
+        i = i +% 1
+    }
+    NONE
+}
+
 pub fn type_of_span(ix: &Index, s: u32, e: u32) ?SpanTy {
     for t in ix.expr_types.as_slice() { if t.start == s and t.end == e { return Some(t) } }
     None
@@ -2892,6 +3052,13 @@ pub fn mark_linear(ix: &mut Index, ts: &mut types.Types) Abort!void {
         i = i +% 1
     }
     i = 0
+    while i < ix.coal.len() {
+        let t = match ix.coal.get(i) { Some(x) => x.ty, None => NONE }
+        let lin = if t != NONE { types.is_linear(ts, t)? } else { false }
+        match ix.coal.get_mut(i) { Some(x) => { x.lin = lin }, None => {} }
+        i = i +% 1
+    }
+    i = 0
     while i < ix.expr_types.len() {
         let t = match ix.expr_types.get(i) { Some(x) => x.ty, None => NONE }
         let lin = if t != NONE { types.is_linear(ts, t)? } else { false }
@@ -2941,10 +3108,14 @@ pub fn mark_consts(
         let v = *(p.consts.get((k & 0xffffffff) as usize) ?? continue)
         ty.clear()
         val.clear()
+        var tval = NONE
         if v.kind == state.CV_TYPE {
             add(&mut ty, "type")?
             match v.value {
-                state.CtVal.Type(t) => types.write_type(&p.ts, t, &mut val)?,
+                state.CtVal.Type(t) => {
+                    types.write_type(&p.ts, t, &mut val)?
+                    tval = t
+                },
                 _ => {},
             }
         } else if v.kind == state.CV_BOOL or
@@ -2965,7 +3136,7 @@ pub fn mark_consts(
         }
         let tt = ix.pool.text(ty.as_slice())?
         let vt = ix.pool.text(val.as_slice())?
-        oom(ix.cvals.push(ConstText { def: d, ty: tt, val: vt }))?
+        oom(ix.cvals.push(ConstText { def: d, ty: tt, val: vt, tval }))?
     }
     ty.deinit()
     val.deinit()
@@ -3074,6 +3245,255 @@ fn kind_word(ts: &types.Types, t: u32) []u8 {
     }
 }
 
+// port-partial: lsp.index.HirLinker.visit_unrolled (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// An unrolled `comptime for` (phase 4c, D-156, D-161): the locals and
+/// expressions of its body with one type per iteration (`iters`: the
+/// locals' (def, type) pairs), and the loop pattern's names with their
+/// element type and the iterations' labels.
+fn link_unrolled(ix: &mut Index, an: &Analysis, p: &sema.run.Program, iters: []u64) Abort!void {
+    var a = List(u8).init(ix.pool.alloc)
+    errdefer a.deinit()
+    var defs_done = List(u32).init(ix.pool.alloc)
+    errdefer defs_done.deinit()
+    for key0 in iters {
+        let d = (key0 >> 32).truncate(u32)
+        var seen = false
+        for x in defs_done.as_slice() { if x == d { seen = true } }
+        if seen { continue }
+        oom(defs_done.push(d))?
+        a.clear()
+        var n: u32 = 0
+        for key in iters {
+            if (key >> 32).truncate(u32) != d { continue }
+            if n > 0 { oom(a.push(0))? }
+            types.write_type(&p.ts, key.truncate(u32), &mut a)?
+            n = n +% 1
+        }
+        if n > 1 {
+            let sp = Span { file: ix.file, start: d, end: d, expansion: NONE }
+            push_tool(ix, TL_ITER_TYPES, sp, a.as_slice(), "", "", false)?
+        }
+    }
+    defs_done.deinit()
+    // The expressions of the unrolled blocks: the distinct types of each span, in order.
+    var spans = List(u64).init(ix.pool.alloc)
+    errdefer spans.deinit()
+    var tys = List(u32).init(ix.pool.alloc)
+    errdefer tys.deinit()
+    var stack = List(u32).init(ix.pool.alloc)
+    errdefer stack.deinit()
+    for e0 in p.hir.exprs.as_slice() {
+        match &e0.kind {
+            hir.HExprKind.Unrolled(u) => {
+                // Last block first: the stack pops the iterations in order.
+                let bs = p.hir.ids_of(u.blocks)
+                var k = bs.len
+                while k > 0 {
+                    k = k - 1
+                    oom(stack.push(bs[k]))?
+                }
+            },
+            _ => {},
+        }
+    }
+    var steps: usize = 0
+    while stack.len() > 0 and steps < 1000000 {
+        steps = steps +% 1
+        let ei = stack.pop() ?? break
+        hir.expr_children(&p.hir, ei, &mut stack)?
+        let e = *(p.hir.expr(ei) ?? continue)
+        if not own(ix, e.span) or e.span.end <= e.span.start { continue }
+        let key = ((e.span.start as u64) << 32) | (e.span.end as u64)
+        var known = false
+        var k: usize = 0
+        while k < spans.len() {
+            if *(spans.get(k) ?? &0) == key and *(tys.get(k) ?? &0) == e.ty { known = true }
+            k = k +% 1
+        }
+        if not known {
+            oom(spans.push(key))?
+            oom(tys.push(e.ty))?
+        }
+    }
+    stack.deinit()
+    var done = List(u64).init(ix.pool.alloc)
+    errdefer done.deinit()
+    var k: usize = 0
+    while k < spans.len() {
+        let key = *(spans.get(k) ?? &0)
+        k = k +% 1
+        var seen = false
+        for x in done.as_slice() { if x == key { seen = true } }
+        if seen { continue }
+        oom(done.push(key))?
+        a.clear()
+        var n: u32 = 0
+        var m: usize = 0
+        while m < spans.len() {
+            if *(spans.get(m) ?? &0) == key {
+                if n > 0 { oom(a.push(0))? }
+                types.write_type(&p.ts, *(tys.get(m) ?? &0), &mut a)?
+                n = n +% 1
+            }
+            m = m +% 1
+        }
+        if n > 1 {
+            let sp = Span {
+                file: ix.file,
+                start: (key >> 32).truncate(u32),
+                end: key.truncate(u32),
+                expansion: NONE
+            }
+            push_tool(ix, TL_ITER_SPAN, sp, a.as_slice(), "", "", false)?
+        }
+    }
+    done.deinit()
+    spans.deinit()
+    tys.deinit()
+    // The loop patterns' names.
+    for e in p.hir.exprs.as_slice() {
+        let u = match &e.kind { hir.HExprKind.Unrolled(u) => u, _ => continue }
+        a.clear()
+        var n: u32 = 0
+        for t in p.hir.texts_of(u.labels) {
+            if n > 0 { oom(a.push(0))? }
+            add(&mut a, an.ds.get_text(t))?
+            n = n +% 1
+        }
+        for bi in p.hir.ids_of(u.bindings) {
+            let b = *(p.hir.span_types.get(bi as usize) ?? continue)
+            if not own(ix, b.span) { continue }
+            let d = def_at_span(ix, b.span.start, b.span.end)
+            if d == NONE { continue }
+            match ix.defs.get_mut(d as usize) { Some(x) => { x.hir_ty = b.ty }, None => {} }
+            if n > 0 {
+                let sp = Span { file: ix.file, start: d, end: d, expansion: NONE }
+                push_tool(ix, TL_UNROLL_LABELS, sp, a.as_slice(), "", "", false)?
+            }
+        }
+    }
+    a.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.index.HirLinker.link_unsafe (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Phase 7b (D-437): counts this file's `unsafe` sites for the code lens,
+/// and notes each macro-made one at its call for the macro's hover.  A
+/// macro-made site is the file's where the macro was called (the audit
+/// lists it there too).
+pub fn mark_unsafe(
+    ix: &mut Index,
+    p: &sema.run.Program,
+    ds: &mut diagnostics.Diagnostics,
+) Abort!void {
+    let hp = match &p.hprog { Some(h) => h, None => return Ok({}) }
+    var sites = List(hir.UnsafeSite).init(ix.pool.alloc)
+    errdefer sites.deinit()
+    hir.unsafe_sites(&p.hir, ds.pool_mut(), hp, &mut sites)?
+    var total: u32 = 0
+    var made: u32 = 0
+    var a = List(u8).init(ix.pool.alloc)
+    errdefer a.deinit()
+    for st in sites.as_slice() {
+        match st.origin {
+            None => if own(ix, st.span) { total = total +% 1 },
+            Some(oid) => {
+                let o = *(p.hir.origin(oid) ?? continue)
+                if not own(ix, o.call) { continue }
+                let c = u32.try_from(st.copies) ?? 0
+                total = total +% c
+                made = made +% c
+                a.clear()
+                add(
+                    &mut a,
+                    if mem.eql(u8, ds.get_text(st.kind), "fn") {
+                        "makes an `unsafe fn`"
+                    } else {
+                        "makes an `unsafe` block"
+                    },
+                )?
+                add(&mut a, ", attributed to the macro `")?
+                add(&mut a, ds.get_text(o.macro))?
+                add(&mut a, "` (defined at ")?
+                add(&mut a, ds.file_path(o.def_span.file))?
+                add(&mut a, ":")?
+                let (line, _) = ds.line_col(o.def_span.file, o.def_span.start)
+                put_u32(&mut a, line)?
+                add(&mut a, "); `charmc audit` lists it here")?
+                push_tool(ix, TL_MACRO_UNSAFE, o.call, a.as_slice(), "", "", false)?
+            },
+        }
+    }
+    if total > 0 {
+        oom(ix.tools.push(ToolRec {
+            kind: TL_UNSAFE,
+            start: total,
+            end: made,
+            a: diagnostics.EMPTY,
+            b: diagnostics.EMPTY,
+            c: diagnostics.EMPTY,
+            flag: false
+        }))?
+    }
+    a.deinit()
+    sites.deinit()
+    Ok({})
+}
+
+fn put_u32(out: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    var j: usize = 10
+    var x = n
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        buf[j] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    let all: []u8 = &buf
+    add(out, all.slice(j, 10) ?? "")
+}
+
+// port-partial: lsp.features.literal_text (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The value of a constant topic (an int, float or bool literal) as source text.
+fn literal_text(k: &hir.HExprKind, out: &mut List(u8)) Abort!void {
+    match k {
+        hir.HExprKind.IntLit(n) => {
+            let v = n.value
+            if n.is_char and
+                not v.neg and
+                v.mag >= 32 and
+                v.mag < 127 and
+                v.mag != 39 and
+                v.mag != 92 {
+                oom(out.push(39))?
+                oom(out.push(v.mag.truncate(u8)))?
+                return oom(out.push(39))
+            }
+            if v.neg and v.mag != 0 { add(out, "-")? }
+            var buf: [40]u8 = [0u8] ** 40
+            var j: usize = 40
+            var x = v.mag
+            loop {
+                if j == 0 { break }
+                j = j - 1
+                buf[j] = 48 +% (x % 10).truncate(u8)
+                x = x / 10
+                if x == 0 { break }
+            }
+            let all: []u8 = &buf
+            add(out, all.slice(j, 40) ?? "")
+        },
+        hir.HExprKind.FloatLit(f) => {
+            var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+            add(out, num.fmt_f64(&mut buf, f.value))
+        },
+        hir.HExprKind.BoolLit(bl) => add(out, if bl.value { "true" } else { "false" }),
+        _ => Ok({}),
+    }
+}
+
 fn push_tool(ix: &mut Index, kind: u8, s: Span, a: []u8, b: []u8, c: []u8, flag: bool) Abort!void {
     let at = ix.pool.text(a)?
     let bt = ix.pool.text(b)?
@@ -3103,6 +3523,20 @@ pub fn mark_tools(
     var b = List(u8).init(ix.pool.alloc)
     errdefer b.deinit()
     var i: usize = 0
+    while i < p.tools.literal_topics.len() {
+        let x = *(p.tools.literal_topics.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) { continue }
+        let e = *(p.hir.expr(x.node) ?? continue)
+        a.clear()
+        b.clear()
+        types.write_type(&p.ts, e.ty, &mut a)?
+        literal_text(&e.kind, &mut b)?
+        let untyped = mem.eql(u8, a.as_slice(), "comptime_int") or
+            mem.eql(u8, a.as_slice(), "comptime_float")
+        push_tool(ix, TL_PIPE_CONST, x.span, a.as_slice(), b.as_slice(), "", untyped)?
+    }
+    i = 0
     while i < p.tools.instance_calls.len() {
         let x = *(p.tools.instance_calls.get(i) ?? break)
         i = i +% 1

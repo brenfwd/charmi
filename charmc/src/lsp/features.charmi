@@ -23,6 +23,7 @@ import lsp.index.Index
 import lsp.jsonrpc
 import lsp.server
 import lsp.server.Server
+import macros
 import project
 import reflect
 import resolve
@@ -203,8 +204,84 @@ fn write_type(an: &Analysis, ty: u32, out: &mut List(u8)) Abort!bool {
 fn def_linear(ix: &Index, d: u32) bool { match ix.def(d) { Some(x) => x.lin, None => false } }
 
 // port-partial: lsp.features.value_type_text (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+// from: lsp.features.MAX_SHOWN_ITERATIONS
+const MAX_SHOWN_ITERATIONS: usize = 8
+
+/// The `kind` record of `ix.tools` at (s, e), if any.
+fn iter_rec(ix: &Index, kind: u8, s: u32, e: u32) ?index.ToolRec {
+    for r in ix.tools.as_slice() {
+        if r.kind == kind and r.start == s and r.end == e { return Some(r) }
+    }
+    None
+}
+
+/// NUL-separated `ts` as "a / b / c" (at most 8, then " / ...").
+fn join_types(ts: []u8, out: &mut List(u8)) Abort!void {
+    var n: usize = 0
+    var at: usize = 0
+    while at <= ts.len {
+        let rest = ts.slice(at, ts.len) ?? ""
+        let z = mem.index_of(u8, rest, 0) ?? rest.len
+        let part = rest.slice(0, z) ?? ""
+        at = at +% z +% 1
+        if n == MAX_SHOWN_ITERATIONS {
+            add(out, " / ...")?
+            break
+        }
+        if n > 0 { add(out, " / ")? }
+        add(out, part)?
+        n = n +% 1
+    }
+    Ok({})
+}
+
+/// A note listing NUL-separated `xs` as "`a`, `b`" after `head` (at most 8,
+/// then ", ... (N `what`)").
+fn list_note(head: []u8, xs: []u8, what: []u8, notes: &mut List(u8)) Abort!void {
+    var x = List(u8).init(notes.alloc)
+    errdefer x.deinit()
+    add(&mut x, head)?
+    var n: usize = 0
+    var at: usize = 0
+    while at <= xs.len {
+        let rest = xs.slice(at, xs.len) ?? ""
+        let z = mem.index_of(u8, rest, 0) ?? rest.len
+        let part = rest.slice(0, z) ?? ""
+        at = at +% z +% 1
+        if n < MAX_SHOWN_ITERATIONS {
+            if n > 0 { add(&mut x, ", ")? }
+            add(&mut x, "`")?
+            add(&mut x, part)?
+            add(&mut x, "`")?
+        }
+        n = n +% 1
+    }
+    if n > MAX_SHOWN_ITERATIONS {
+        add(&mut x, ", ... (")?
+        jsonrpc.put_u64(&mut x, n as u64)?
+        add(&mut x, " ")?
+        add(&mut x, what)?
+        add(&mut x, ")")?
+    }
+    note(notes, x.as_slice())?
+    x.deinit()
+    Ok({})
+}
+
+fn iterations_note(ts: []u8, notes: &mut List(u8)) Abort!void {
+    list_note("in the `comptime for` iterations: ", ts, "types", notes)
+}
+
 fn value_type_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!bool {
     let x = *(ix.def(d) ?? return Ok(false))
+    match iter_rec(ix, index.TL_ITER_TYPES, d, d) {
+        // A local of an unrolled `comptime for` body: its type in each iteration (D-161).
+        Some(r) => {
+            join_types(index.tool_text(ix, r.a), out)?
+            return Ok(true)
+        },
+        None => {},
+    }
     if write_type(an, x.hir_ty, out)? { return Ok(true) }
     if x.type_node != NONE { return node_text(an, x.type_node, 80, out) }
     let td = index.value_type_def(ix, an, d, 0)?
@@ -234,12 +311,22 @@ fn fn_signature_parts(
     var pid = NONE
     // An interface's members print as written (`Self`), not an instance's types.
     let in_iface = match ix.def(x.owner) { Some(o) => o.kind == index.K_INTERFACE, None => false }
+    let no_ids: [0]u32 = []
+    var ext_params: []u32 = &no_ids
     match &an.res.sema {
         Some(p) => if x.hfunc != NONE and not in_iface {
             match p.hir.func(x.hfunc) {
                 Some(hf) => {
                     pid = x.hfunc
                     hret = hf.ret
+                },
+                None => {},
+            }
+        } else if x.hext != NONE {
+            match p.hir.ext(x.hext) {
+                Some(he) => {
+                    ext_params = p.hir.ids_of(he.params)
+                    hret = he.ret
                 },
                 None => {},
             }
@@ -263,7 +350,13 @@ fn fn_signature_parts(
             // Not a runtime parameter of the HIR function: its written type.
             if not node_text(an, pp.ty.i, 60, parts)? { add(parts, "?")? }
         } else {
-            let done = param_type(an, pid, k, parts)?
+            var done = param_type(an, pid, k, parts)?
+            if not done {
+                match ext_params.get(k) {
+                    Some(t) => { done = write_type(an, *t, parts)? },
+                    None => {},
+                }
+            }
             if not done and not node_text(an, pp.ty.i, 60, parts)? { add(parts, "?")? }
         }
         count = count +% 1
@@ -802,6 +895,20 @@ fn def_notes(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void
         } else if k == index.K_VAR {
             note(notes, "mutable local")?
         }
+        // port-partial: lsp.features.unrolled_notes (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+        match iter_rec(ix, index.TL_ITER_TYPES, d, d) {
+            Some(r) => iterations_note(index.tool_text(ix, r.a), notes)?,
+            None => {},
+        }
+        match iter_rec(ix, index.TL_UNROLL_LABELS, d, d) {
+            Some(r) => list_note(
+                "a constant of each `comptime for` iteration: ",
+                index.tool_text(ix, r.a),
+                "iterations",
+                notes,
+            )?,
+            None => {},
+        }
     }
     Ok({})
 }
@@ -1060,9 +1167,10 @@ fn coalesce_hover(an: &Analysis, ix: &Index, o: index.OpRec, md: &mut List(u8)) 
     var code = List(u8).init(md.alloc)
     errdefer code.deinit()
     note(&mut notes, COALESCE_DOC)?
-    let l = index.type_of_span(ix, o.lhs_s, o.lhs_e)
-    let r = index.type_of_span(ix, o.rhs_s, o.rhs_e)
-    let w = index.type_of_span(ix, o.s, o.e)
+    let c = index.type_of_coal(ix, o.start) as usize
+    let l = match ix.coal.get(c) { Some(t) => Some(*t), None => None }
+    let r = match ix.coal.get(c +% 1) { Some(t) => Some(*t), None => None }
+    let w = match ix.coal.get(c +% 2) { Some(t) => Some(*t), None => None }
     var typed = false
     match (l, r, w) {
         (Some(lt), Some(rt), Some(wt)) => {
@@ -1110,52 +1218,118 @@ fn coalesce_hover(an: &Analysis, ix: &Index, o: index.OpRec, md: &mut List(u8)) 
     Ok({})
 }
 
-// port-partial: lsp.features.pipe_hover (tool-lsp: no constant topics yet, D-1457)
-fn pipe_hover(an: &Analysis, ix: &Index, oi: u32, o: index.OpRec, md: &mut List(u8)) Abort!void {
+// port-partial: lsp.features.constant_note (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The constant topic of pipeline `o` (D-134), if any.
+fn pipe_const(ix: &Index, o: index.OpRec) ?index.ToolRec {
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_PIPE_CONST and r.start == o.start { return Some(r) }
+    }
+    None
+}
+
+/// What a constant topic is (D-133, D-134): the literal, or the constant
+/// expression and the value it folds to; nothing for another topic.
+fn constant_note(ix: &Index, text: []u8, o: index.OpRec, notes: &mut List(u8)) Abort!void {
+    var src = List(u8).init(notes.alloc)
+    errdefer src.deinit()
+    short_source(text, o.lhs_s, o.lhs_e, &mut src)?
+    var x = List(u8).init(notes.alloc)
+    errdefer x.deinit()
+    match pipe_const(ix, o) {
+        Some(c) => {
+            let val = index.tool_text(ix, c.b)
+            if eq(val, src.as_slice()) {
+                add(&mut x, "`_` is the literal `")?
+                add(&mut x, src.as_slice())?
+            } else {
+                add(&mut x, "`_` is the constant `")?
+                add(&mut x, src.as_slice())?
+                add(&mut x, "` = `")?
+                add(&mut x, val)?
+            }
+            add(&mut x, "` (a constant at every use)")?
+        },
+        None => if o.lit {
+            add(&mut x, "`_` is the literal `")?
+            add(&mut x, src.as_slice())?
+            add(&mut x, "` (a constant at every use)")?
+        },
+    }
+    if x.len() > 0 { note(notes, x.as_slice())? }
+    x.deinit()
+    src.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.features.pipe_hover (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn pipe_hover(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    oi: u32,
+    o: index.OpRec,
+    md: &mut List(u8),
+) Abort!void {
     var notes = List(u8).init(md.alloc)
     errdefer notes.deinit()
     var code = List(u8).init(md.alloc)
     errdefer code.deinit()
     note(&mut notes, PIPE_DOC)?
-    let l = index.type_of_span(ix, o.lhs_s, o.lhs_e)
-    let w = index.type_of_span(ix, o.s, o.e)
-    var typed = false
-    match (l, w) {
-        (Some(lt), Some(wt)) => {
-            var ts = List(u8).init(md.alloc)
-            errdefer ts.deinit()
-            var rs = List(u8).init(md.alloc)
-            errdefer rs.deinit()
-            if write_type(an, lt.ty, &mut ts)? and write_type(an, wt.ty, &mut rs)? {
-                typed = true
-                let n = index.topic_uses(ix, oi)
-                var x = List(u8).init(md.alloc)
-                errdefer x.deinit()
-                add(&mut x, "`_`: `")?
-                add(&mut x, ts.as_slice())?
-                add(&mut x, "` (")?
-                jsonrpc.put_u64(&mut x, n as u64)?
-                add(&mut x, if n == 1 { " use); result: `" } else { " uses); result: `" })?
-                add(&mut x, rs.as_slice())?
-                add(&mut x, "`")?
-                note(&mut notes, x.as_slice())?
-                x.deinit()
-                if lt.lin {
-                    note(
-                        &mut notes,
-                        "`_` is linear: the right-hand side must consume it exactly once",
-                    )?
-                }
-                add(&mut code, ts.as_slice())?
-                add(&mut code, " |> ")?
-                add(&mut code, rs.as_slice())?
-            }
-            ts.deinit()
-            rs.deinit()
+    constant_note(ix, text, o, &mut notes)?
+    var ts = List(u8).init(md.alloc)
+    errdefer ts.deinit()
+    var rs = List(u8).init(md.alloc)
+    errdefer rs.deinit()
+    var lin = false
+    var have_t = false
+    match pipe_const(ix, o) {
+        Some(c) => {
+            add(&mut ts, index.tool_text(ix, c.a))?
+            have_t = true
         },
-        _ => {},
+        None => match index.type_of_span(ix, o.lhs_s, o.lhs_e) {
+            Some(lt) => {
+                have_t = write_type(an, lt.ty, &mut ts)?
+                lin = lt.lin
+            },
+            None => {},
+        },
     }
-    if not typed { add(&mut code, "|>")? }
+    var have_r = match index.type_of_span(ix, o.s, o.e) {
+        Some(wt) => write_type(an, wt.ty, &mut rs)?,
+        None => false,
+    }
+    if not have_r {
+        rs.clear()
+        have_r = match index.type_of_span(ix, o.rhs_s, o.rhs_e) {
+            Some(wt) => write_type(an, wt.ty, &mut rs)?,
+            None => false,
+        }
+    }
+    if have_t and have_r {
+        let n = index.topic_uses(ix, oi)
+        var x = List(u8).init(md.alloc)
+        errdefer x.deinit()
+        add(&mut x, "`_`: `")?
+        add(&mut x, ts.as_slice())?
+        add(&mut x, "` (")?
+        jsonrpc.put_u64(&mut x, n as u64)?
+        add(&mut x, if n == 1 { " use); result: `" } else { " uses); result: `" })?
+        add(&mut x, rs.as_slice())?
+        add(&mut x, "`")?
+        note(&mut notes, x.as_slice())?
+        x.deinit()
+        if lin {
+            note(&mut notes, "`_` is linear: the right-hand side must consume it exactly once")?
+        }
+        add(&mut code, ts.as_slice())?
+        add(&mut code, " |> ")?
+        add(&mut code, rs.as_slice())?
+    } else {
+        add(&mut code, "|>")?
+    }
+    ts.deinit()
+    rs.deinit()
     hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
     code.deinit()
     notes.deinit()
@@ -1211,15 +1385,43 @@ fn topic_hover(
     note(&mut notes, x.as_slice())?
     x.deinit()
     add(&mut code, "_")?
-    match index.type_of_span(ix, o.lhs_s, o.lhs_e) {
-        Some(lt) => {
-            if lt.lin {
-                note(&mut notes, "linear value: the right-hand side must consume it exactly once")?
+    match pipe_const(ix, o) {
+        Some(c) => {
+            // A constant topic (D-134): its value, and its type unless untyped.
+            note(&mut notes, "a constant: every `_` is this value (decisions D-133, D-134)")?
+            let ty = index.tool_text(ix, c.a)
+            if c.flag {
+                var u = List(u8).init(md.alloc)
+                errdefer u.deinit()
+                add(&mut u, "untyped (`")?
+                add(&mut u, ty)?
+                add(&mut u, "`): it takes the type each use needs")?
+                note(&mut notes, u.as_slice())?
+                u.deinit()
+            } else {
+                add(&mut code, ": ")?
+                add(&mut code, ty)?
             }
-            add(&mut code, ": ")?
-            if not write_type(an, lt.ty, &mut code)? { code.truncate(1) }
+            add(&mut code, " = ")?
+            add(&mut code, index.tool_text(ix, c.b))?
         },
-        None => {},
+        None => match index.type_of_span(ix, o.lhs_s, o.lhs_e) {
+            Some(lt) => {
+                if lt.lin {
+                    note(
+                        &mut notes,
+                        "linear value: the right-hand side must consume it exactly once",
+                    )?
+                }
+                add(&mut code, ": ")?
+                if not write_type(an, lt.ty, &mut code)? { code.truncate(1) }
+            },
+            None => if o.lit {
+                note(&mut notes, "a literal: every `_` is this constant (decisions D-133)")?
+                add(&mut code, " = ")?
+                short_source(text, o.lhs_s, o.lhs_e, &mut code)?
+            },
+        },
     }
     hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
     code.deinit()
@@ -1636,6 +1838,250 @@ fn reflect_hover(ix: &Index, first: index.ToolRec, md: &mut List(u8)) Abort!void
     Ok({})
 }
 
+// from: lsp.features.VECTOR_MEMBER_DOCS (with reflect's VECTOR_*_MEMBERS groups: t type, v value, i int, f float, m mask)
+const VECTOR_MEMBERS: [59][4][]u8 = [
+    ["splat", "V.splat(x: T) V", "every lane `x`", "t"],
+    ["from_array", "V.from_array(a: [N]T) V", "the lanes of an array", "t"],
+    [
+        "load",
+        "V.load(xs: []T, at: usize) ?V",
+        "`xs[at..at + N]`, or None past the end of `xs`",
+        "t",
+    ],
+    [
+        "load_unchecked",
+        "V.load_unchecked(xs: []T, at: usize) V",
+        "unsafe: `at + N <= xs.len` is the caller's proof",
+        "t",
+    ],
+    [
+        "try_from",
+        "V.try_from(v: Vector(N, U)) ?V",
+        "every lane converted exactly, else None (a NaN lane is None)",
+        "t",
+    ],
+    ["Index", "V.Index", "`Range(usize, 0, N - 1)`: a lane index that needs no proof", "t"],
+    ["to_array", "to_array() [N]T", "the lanes as an array", "v"],
+    ["get", "get(i: usize) ?T", "lane `i`, or None when `i >= N`", "v"],
+    [
+        "shuffle",
+        "shuffle(b: V, idx: [M]u32) Vector(M, T)",
+        "lanes of `self` (indices below N) and `b` (N to 2N - 1); the indices are constants",
+        "v",
+    ],
+    [
+        "swizzle",
+        "swizzle(idx: [M]u32) Vector(M, T)",
+        "lanes of `self` picked by constant indices",
+        "v",
+    ],
+    [
+        "store",
+        "store(xs: []mut T, at: usize) bool",
+        "writes the lanes to `xs[at..at + N]`; false (nothing written) past the end",
+        "v",
+    ],
+    [
+        "store_unchecked",
+        "store_unchecked(xs: []mut T, at: usize) void",
+        "unsafe: `at + N <= xs.len` is the caller's proof",
+        "v",
+    ],
+    [
+        "bit_cast",
+        "bit_cast(U) U",
+        "the same bits as another vector or scalar of the same size",
+        "v",
+    ],
+    ["truncate", "truncate(U) Vector(N, U)", "each lane wrapped to a narrower integer type", "i"],
+    ["checked_add", "checked_add(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_sub", "checked_sub(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_mul", "checked_mul(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_div", "checked_div(b: V) ?V", "None when some lane divides by 0 or is MIN / -1", "i"],
+    ["checked_rem", "checked_rem(b: V) ?V", "None when some lane divides by 0 or is MIN % -1", "i"],
+    [
+        "saturating_add",
+        "saturating_add(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "saturating_sub",
+        "saturating_sub(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "saturating_mul",
+        "saturating_mul(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "shl_wrapping",
+        "shl_wrapping(n: V) V",
+        "lane-wise shift by `n` masked to the lane width",
+        "i",
+    ],
+    [
+        "shr_wrapping",
+        "shr_wrapping(n: V) V",
+        "lane-wise shift by `n` masked to the lane width",
+        "i",
+    ],
+    ["min", "min(b: V) V", "the lane-wise smaller", "i"],
+    ["max", "max(b: V) V", "the lane-wise larger", "i"],
+    ["clamp", "clamp(lo: V, hi: V) V", "each lane limited to [lo, hi]", "i"],
+    ["count_ones", "count_ones() V", "set bits per lane", "i"],
+    ["leading_zeros", "leading_zeros() V", "leading zero bits per lane", "i"],
+    ["trailing_zeros", "trailing_zeros() V", "trailing zero bits per lane", "i"],
+    ["byte_swap", "byte_swap() V", "bytes of each lane reversed", "i"],
+    ["reverse_bits", "reverse_bits() V", "bits of each lane reversed", "i"],
+    ["reduce_add_wrapping", "reduce_add_wrapping() T", "the wrapping sum of the lanes", "i"],
+    ["reduce_mul_wrapping", "reduce_mul_wrapping() T", "the wrapping product of the lanes", "i"],
+    ["reduce_min", "reduce_min() T", "the smallest lane", "i"],
+    ["reduce_max", "reduce_max() T", "the largest lane", "i"],
+    ["reduce_and", "reduce_and() T", "the lanes AND-ed", "im"],
+    ["reduce_or", "reduce_or() T", "the lanes OR-ed", "im"],
+    ["reduce_xor", "reduce_xor() T", "the lanes XOR-ed", "im"],
+    ["sqrt", "sqrt() V", "IEEE square root per lane", "f"],
+    ["floor", "floor() V", "per lane", "f"],
+    ["ceil", "ceil() V", "per lane", "f"],
+    ["trunc", "trunc() V", "per lane", "f"],
+    ["round", "round() V", "per lane, ties away from zero", "f"],
+    ["round_even", "round_even() V", "per lane, ties to even", "f"],
+    ["abs", "abs() V", "per lane", "f"],
+    ["copysign", "copysign(b: V) V", "the magnitude of `self` with the sign of `b`, per lane", "f"],
+    ["minimum", "minimum(b: V) V", "IEEE 754-2019 minimum per lane (a NaN wins, -0.0 < 0.0)", "f"],
+    ["maximum", "maximum(b: V) V", "IEEE 754-2019 maximum per lane", "f"],
+    ["fma", "fma(b: V, c: V) V", "`self * b + c` rounded once, per lane", "f"],
+    ["reduce_add", "reduce_add() T", "the lanes added in order from -0.0 (no reassociation)", "f"],
+    ["reduce_mul", "reduce_mul() T", "the lanes multiplied in order", "f"],
+    ["reduce_minimum", "reduce_minimum() T", "the IEEE minimum of the lanes", "f"],
+    ["reduce_maximum", "reduce_maximum() T", "the IEEE maximum of the lanes", "f"],
+    [
+        "select",
+        "select(a: Vector(N, T), b: Vector(N, T)) Vector(N, T)",
+        "lane k of `a` where this mask is true, else of `b`",
+        "m",
+    ],
+    ["all", "all() bool", "every lane is true", "m"],
+    ["any", "any() bool", "some lane is true", "m"],
+    ["count", "count() Range(u32, 0, N + 1)", "how many lanes are true", "m"],
+    ["to_bits", "to_bits() uN", "lane k is bit k (an unsigned integer of at least N bits)", "m"],
+]
+
+fn has_char(s: []u8, c: u8) bool { mem.index_of(u8, s, c).is_some() }
+
+// port-partial: lsp.features.vector_of (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The vector type of `t` (through references and an Option): its lane type, or NONE.
+fn vector_elem(an: &Analysis, t0: u32) ?(u32, u32) {
+    let p = match &an.res.sema { Some(p) => p, None => return None }
+    var t = t0
+    var n: u32 = 0
+    while n < 16 {
+        match p.ts.kind(t) {
+            types.Ty.Ref(r) => { t = r.to },
+            _ => break,
+        }
+        n = n +% 1
+    }
+    match p.ts.enum_of(t) {
+        Some(en) => if types.is_option(&p.ts, t) {
+            for v in en.variants.as_slice() {
+                match v.payload { Some(pt) => { t = pt }, None => {} }
+            }
+        },
+        None => {},
+    }
+    match p.ts.kind(t) {
+        types.Ty.Vector(v) => Some((t, v.elem)),
+        _ => None,
+    }
+}
+
+/// The group letter of the value members of a vector with lane type `elem`.
+fn vector_group(an: &Analysis, elem: u32) u8 {
+    let p = match &an.res.sema { Some(p) => p, None => return 109 }
+    match p.ts.kind(elem) {
+        types.Ty.Int(_) => 105,
+        types.Ty.Float(_) => 102,
+        _ => 109,
+    }
+}
+
+// port-partial: lsp.features.vector_member_hover (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// A vector member under `off` (`reduce_add` in `v.reduce_add()`,
+/// `splat` in `V.splat(x)`): its range and hover.
+fn vector_member_at(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut List(u8)) Abort!?(
+    u32,
+    u32,
+) {
+    let (ws, we) = word_at(text, off) ?? return Ok(None)
+    let name = text.slice(ws as usize, we as usize) ?? return Ok(None)
+    var row: ?[4][]u8 = None
+    for r in &VECTOR_MEMBERS { if eq(r[0], name) { row = Some(r) } }
+    let r = row ?? return Ok(None)
+    var k = ws as usize
+    while k > 0 and (byte(text, k -% 1) == 32 or byte(text, k -% 1) == 9) { k = k -% 1 }
+    if k < 2 or byte(text, k -% 1) != 46 { return Ok(None) }
+    let dot = u32_of(k -% 1)
+    var vt: ?(u32, u32) = None
+    if has_char(r[3], 116) {
+        match index.type_at(ix, ws) {
+            Some((_, _, ty, _)) => { vt = vector_elem(an, ty) },
+            None => {},
+        }
+    }
+    if vt.is_none() {
+        match index.type_at(ix, dot -% 1) {
+            Some((_, e, ty, _)) => if e <= dot { vt = vector_elem(an, ty) },
+            None => {},
+        }
+        match vt {
+            Some((_, el)) => if not has_char(r[3], 116) and
+                not has_char(r[3], 118) and
+                not has_char(r[3], vector_group(an, el)) {
+                return Ok(None)
+            },
+            None => {},
+        }
+    }
+    let (v, _) = vt ?? return Ok(None)
+    var notes = List(u8).init(md.alloc)
+    errdefer notes.deinit()
+    note(&mut notes, r[2])?
+    add(&mut notes, " (spec 3.6)")?
+    note(&mut notes, "member of `")?
+    let _ = write_type(an, v, &mut notes)?
+    add(&mut notes, "`")?
+    hover_markdown(r[1], notes.as_slice(), None, md)?
+    notes.deinit()
+    Ok(Some((ws, we)))
+}
+
+// port-partial: lsp.features.vector_method_items (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Method completion for a vector value with lane type `elem`.
+fn vector_method_items(an: &Analysis, elem: u32, out: &mut List(u8)) Abort!void {
+    let g = vector_group(an, elem)
+    var first = true
+    var pass: u8 = 0
+    while pass < 2 {
+        for r in &VECTOR_MEMBERS {
+            let ok = if pass == 0 {
+                has_char(r[3], 118)
+            } else {
+                has_char(r[3], g) and not has_char(r[3], 118)
+            }
+            if not ok { continue }
+            put_doc_item(r[0], 2, r[1], r[2], "1", first, out)?
+            first = false
+        }
+        pass = pass +% 1
+    }
+    Ok({})
+}
+
 const FMT_SIGNATURE: []u8 = "pub fn fmt(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens"
 
 // port-partial: lsp.features.macro_hover (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456; no unsafe notes)
@@ -1656,7 +2102,14 @@ fn macro_hover(ix: &Index, m: index.ToolRec, md: &mut List(u8)) Abort!void {
     } else {
         add(md, text)?
     }
-    add(md, "\n```")
+    add(md, "\n```")?
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_MACRO_UNSAFE and r.start == m.start {
+            add(md, "\n\nThis call ")?
+            add(md, index.tool_text(ix, r.a))?
+        }
+    }
+    Ok({})
 }
 
 // port-partial: lsp.features.fmt_hover_notes (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
@@ -2010,7 +2463,7 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     if oi0 != NONE {
         let o = *(ix.ops.get(oi0 as usize) ?? return Err(Abort.Internal))
         if o.pipe {
-            pipe_hover(an, ix, oi0, o, &mut md)?
+            pipe_hover(an, ix, text, oi0, o, &mut md)?
         } else {
             coalesce_hover(an, ix, o, &mut md)?
         }
@@ -2044,6 +2497,14 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     }
     let oi = index.occurrence_at(ix, off)
     if oi == NONE {
+        match vector_member_at(an, ix, text, off, &mut md)? {
+            Some((s, e)) => {
+                put_hover(md.as_slice(), li, text, s, e, out)?
+                md.deinit()
+                return Ok({})
+            },
+            None => {},
+        }
         match numeric_method_at(text, off) {
             Some((s, e, sig, doc)) => {
                 hover_markdown(sig, doc, None, &mut md)?
@@ -2070,6 +2531,42 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
                 md.deinit()
                 return Ok({})
             }
+            // A soft built-in type of macros, named where no declaration of
+            // the name exists (that one would have an occurrence; D-170).
+            match meta_doc(w) {
+                Some(doc) => if not in_comment_or_string(text, off) {
+                    meta_hover(w, doc, &mut md)?
+                    put_hover(md.as_slice(), li, text, s, e, out)?
+                    md.deinit()
+                    return Ok({})
+                },
+                None => {},
+            }
+            // The built-in type constructor (phase 5.3, spec 3.6), named where
+            // no declaration of the name exists (a user `Vector` shadows it).
+            if eq(w, "Vector") and not in_comment_or_string(text, off) {
+                var nt = List(u8).init(md.alloc)
+                errdefer nt.deinit()
+                add(
+                    &mut nt,
+                    "built-in type constructor: `N` lanes of an integer, float or `bool` type `T` ",
+                )?
+                add(
+                    &mut nt,
+                    "(N a power of two, at most 512 bits; `bool` lanes make a mask) (spec 3.6)",
+                )?
+                note(&mut nt, "lane-wise operators, comparisons give masks, `v[i]` reads a lane")?
+                hover_markdown(
+                    "fn Vector(comptime N: usize, comptime T: type) type",
+                    nt.as_slice(),
+                    None,
+                    &mut md,
+                )?
+                nt.deinit()
+                put_hover(md.as_slice(), li, text, s, e, out)?
+                md.deinit()
+                return Ok({})
+            }
         },
         None => {},
     }
@@ -2092,12 +2589,20 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
             var ts = List(u8).init(out.alloc)
             errdefer ts.deinit()
             if write_type(an, ty, &mut ts)? {
-                let notes: []u8 = if lin {
-                    "linear value: must be consumed exactly once"
-                } else {
-                    ""
+                var notes = List(u8).init(out.alloc)
+                errdefer notes.deinit()
+                if lin { note(&mut notes, "linear value: must be consumed exactly once")? }
+                match iter_rec(ix, index.TL_ITER_SPAN, s, e) {
+                    Some(r) => {
+                        // Inside an unrolled `comptime for` (phase 4c, D-156).
+                        iterations_note(index.tool_text(ix, r.a), &mut notes)?
+                        ts.clear()
+                        join_types(index.tool_text(ix, r.a), &mut ts)?
+                    },
+                    None => {},
                 }
-                hover_markdown(ts.as_slice(), notes, None, &mut md)?
+                hover_markdown(ts.as_slice(), notes.as_slice(), None, &mut md)?
+                notes.deinit()
                 put_hover(md.as_slice(), li, text, s, e, out)?
                 ts.deinit()
                 md.deinit()
@@ -2217,6 +2722,24 @@ fn references(
     out: &mut List(u8),
 ) Abort!void {
     let ix = &an.ix
+    // A pipeline's `_`: the topics of its pipeline (D-133).
+    let ti = index.topic_at(ix, off)
+    if ti != NONE {
+        let op = (*(ix.topics.get(ti as usize) ?? return Err(Abort.Internal))).op
+        add(out, "[")?
+        var first = true
+        for t in ix.topics.as_slice() {
+            if t.op != op { continue }
+            if not first { add(out, ",")? }
+            first = false
+            add(out, "{\"uri\":")?
+            jsonrpc.put_str(out, uri)?
+            add(out, ",\"range\":")?
+            documents.put_range(li, text, t.start, t.end, out)?
+            add(out, "}")?
+        }
+        return add(out, "]")
+    }
     let d0 = occ_def(ix, off)
     if d0 == NONE { return add(out, "[]") }
     let d = follow(ix, d0)
@@ -2476,6 +2999,21 @@ fn code_lenses(
     let ix = &an.ix
     add(out, "[")?
     var first = true
+    var sep = false
+    // Phase 7b (D-437): "N unsafe (M macro-made)" on the first line; its command runs the audit.
+    for r in ix.tools.as_slice() {
+        if r.kind != index.TL_UNSAFE { continue }
+        add(out, "{\"range\":")?
+        documents.put_range(li, text, 0, 0, out)?
+        add(out, ",\"command\":{\"title\":\"")?
+        jsonrpc.put_u64(out, r.start as u64)?
+        add(out, " unsafe (")?
+        jsonrpc.put_u64(out, r.end as u64)?
+        add(out, " macro-made)\",\"command\":\"charmi.audit\",\"arguments\":[")?
+        jsonrpc.put_str(out, path)?
+        add(out, "]}}")?
+        sep = true
+    }
     for d in ix.top.as_slice() {
         let x = *(ix.def(d) ?? continue)
         if x.kind != index.K_TEST { continue }
@@ -2487,6 +3025,7 @@ fn code_lenses(
             None => continue,
         }
         if first {
+            if sep { add(out, ",")? }
             add(out, "{\"range\":")?
             documents.put_range(li, text, x.name_start, x.name_end, out)?
             add(
@@ -2746,6 +3285,19 @@ fn completion_item(
     first: bool,
     out: &mut List(u8),
 ) Abort!void {
+    completion_item_x(an, ix, d, kind, sort, first, "", out)
+}
+
+fn completion_item_x(
+    an: &Analysis,
+    ix: &Index,
+    d: u32,
+    kind: u64,
+    sort: []u8,
+    first: bool,
+    extra: []u8,
+    out: &mut List(u8),
+) Abort!void {
     let x = *(ix.def(d) ?? return Ok({}))
     if not first { add(out, ",")? }
     add(out, "{\"label\":")?
@@ -2787,6 +3339,7 @@ fn completion_item(
             code.deinit()
         }
     }
+    add(&mut st, extra)?
     add(out, ",\"detail\":")?
     jsonrpc.put_str(out, st.as_slice())?
     st.deinit()
@@ -2979,6 +3532,7 @@ fn dot_items(
             None => {},
         }
     }
+    var last = d
     var i = n - 1
     while i > 0 and st != R_NONE {
         i = i - 1
@@ -3001,6 +3555,7 @@ fn dot_items(
                 let (a, b) = def_state(an, ix, m)?
                 st = a
                 cur = b
+                last = m
             }
         }
     }
@@ -3011,6 +3566,7 @@ fn dot_items(
         match &an.res.sema {
             Some(p) => if hty != NONE {
                 match p.ts.kind(hty) {
+                    types.Ty.Vector(v) => return vector_method_items(an, v.elem, out),
                     types.Ty.Int(_) => return numeric_items("int", false, "", true, out),
                     types.Ty.Float(_) => return numeric_items("float", false, "", true, out),
                     _ => {},
@@ -3030,6 +3586,21 @@ fn dot_items(
         }
         return Ok({})
     }
+    if st == R_NONE and n == 1 and d != NONE {
+        // `R.` for `const R = Range(u8, 3, 10)`: the reflection members that
+        // apply to the type it names; `T.` for `comptime T: type`: all of them.
+        match &an.res.sema {
+            Some(p) => match index.const_text_of(ix, follow(ix, d)) {
+                Some(c) => if c.tval != NONE {
+                    return reflect_items_of(Some(&p.ts), c.tval, "", 4, true, out)
+                },
+                None => {},
+            },
+            None => {},
+        }
+        let x = *(ix.def(d) ?? return Err(Abort.Internal))
+        if x.type_param and x.constraint == NONE { return reflect_items("", 3, true, out) }
+    }
     if st == R_MODULE {
         module_items(&an.res, &an.ds, ix, cur, out)?
     } else if st == R_TYPE {
@@ -3045,7 +3616,6 @@ fn dot_items(
         // Through a view or a `linear dyn` (D-201, D-238): what it can use.
         var mode: u8 = 0
         let is_iface = match ix.def(cur) { Some(x) => x.kind == index.K_INTERFACE, None => false }
-        let last = if n == 1 { d } else { NONE }
         let hty = match ix.def(last) { Some(x) => x.hir_ty, None => NONE }
         match &an.res.sema {
             Some(p) => if is_iface and hty != NONE {
@@ -3078,7 +3648,17 @@ fn view_items(an: &Analysis, ix: &Index, t: u32, mode: u8, out: &mut List(u8)) A
         let x = *(ix.def(m) ?? continue)
         let k = view_member_kind(an, ix, m, mode)
         if k == 1 {
-            completion_item(an, ix, m, 2, "0", first, out)?
+            let consumes = mode == 3 and consuming_member(an, x.node)
+            completion_item_x(
+                an,
+                ix,
+                m,
+                2,
+                "0",
+                first,
+                if consumes { "  (consumes the linear dyn)" } else { "" },
+                out,
+            )?
             first = false
         } else if k == 2 {
             completion_item(an, ix, m, 21, "1", first, out)?
@@ -3088,6 +3668,27 @@ fn view_items(an: &Analysis, ix: &Index, t: u32, mode: u8, out: &mut List(u8)) A
     }
     ms.deinit()
     Ok({})
+}
+
+// port-partial: lsp.features.consuming_member (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The interface method node `n` takes `self: Self`.
+fn consuming_member(an: &Analysis, n: u32) bool {
+    let node = *(an.res.ast.get(ast.NodeId { i: n }) ?? return false)
+    let f = match node.kind { Kind.FnDecl(f) => f, _ => return false }
+    let ps = an.res.ast.list(f.params)
+    let p0 = match an.res.ast.get(*(ps.get(0) ?? return false)) {
+        Some(pn) => match pn.kind { Kind.Param(pp) => pp, _ => return false },
+        None => return false,
+    }
+    if not eq(an.res.ast.name(p0.name), "self") { return false }
+    let rt = unparen_id(&an.res, Some(p0.ty)).i
+    match an.res.ast.get(ast.NodeId { i: rt }) {
+        Some(rn) => match rn.kind {
+            Kind.Unary(u) => match u.op { ast.Op.Ref => false, ast.Op.RefMut => false, _ => true },
+            _ => true,
+        },
+        None => true,
+    }
 }
 
 /// The source text of node `n` (its own file's).
@@ -3186,6 +3787,8 @@ fn module_items(
     var syms = List(u32).init(out.alloc)
     errdefer syms.deinit()
     res.scope.order_of(m, &mut syms)?
+    var doc = List(u8).init(out.alloc)
+    errdefer doc.deinit()
     var first = true
     for sid in syms.as_slice() {
         let s = *(res.scope.sym(sid) ?? continue)
@@ -3249,10 +3852,24 @@ fn module_items(
         jsonrpc.put_u64(out, kind)?
         add(out, ",\"detail\":")?
         jsonrpc.put_str(out, detail)?
+        if kind != 9 {
+            match res.ast.get(s.decl) {
+                Some(nd) => {
+                    doc.clear()
+                    if index.scrape_doc(ds.file_text(nd.span.file), nd.span.start, &mut doc)? {
+                        add(out, ",\"documentation\":{\"kind\":\"markdown\",\"value\":")?
+                        jsonrpc.put_str(out, doc.as_slice())?
+                        add(out, "}")?
+                    }
+                },
+                None => {},
+            }
+        }
         add(out, ",\"sortText\":\"0")?
         add(out, nm)?
         add(out, "\"}")?
     }
+    doc.deinit()
     syms.deinit()
     Ok({})
 }
@@ -3762,8 +4379,23 @@ fn attribute_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
 
 // port-partial: lsp.features.reflect_items (tool-lsp: "spec", "int" and "float" sets; typed constants' "type" set is open, D-1457)
 /// The reflection members of a type value, less the names in `hidden`
-/// (`\n`-separated); `which`: 0 spec, 1 int, 2 float, 3 all.
+/// (`\n`-separated); `which`: 0 spec, 1 int, 2 float, 3 all, 4 those of
+/// spec 3.2 and those that apply to `of_type` (`ts`; a type constant).
 fn reflect_items(hidden: []u8, which: u8, first0: bool, out: &mut List(u8)) Abort!void {
+    reflect_items_of(None, NONE, hidden, which, first0, out)
+}
+
+// port-partial: lsp.features.reflect_items (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn reflect_items_of(
+    ts: ?&types.Types,
+    of_type: u32,
+    hidden: []u8,
+    which: u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var why = List(u8).init(out.alloc)
+    errdefer why.deinit()
     var first = first0
     var k: usize = 0
     var doc = List(u8).init(out.alloc)
@@ -3780,7 +4412,18 @@ fn reflect_items(hidden: []u8, which: u8, first0: bool, out: &mut List(u8)) Abor
         if index_in_bytes(hidden, key.as_slice()) { continue }
         let spec = has_name(&reflect.SPEC_MEMBERS, name)
         let every = eq(name, "copyable") or eq(name, "send") or eq(name, "sync")
+        let applies = match ts {
+            Some(t) => if of_type != NONE {
+                reflect.applies(t, name, of_type, &mut why)?
+                why.len() == 0
+            } else {
+                false
+            },
+            None => false,
+        }
+        if not every and eq(name, "result") and of_type != NONE and not applies { continue }
         if not every {
+            if which == 4 and not spec and not applies { continue }
             if which == 0 and not spec { continue }
             if which == 1 and not spec and not has_name(&reflect.INT_MEMBERS, name) { continue }
             if which == 2 and not spec and not has_name(&reflect.FLOAT_MEMBERS, name) { continue }
@@ -3809,6 +4452,7 @@ fn reflect_items(hidden: []u8, which: u8, first0: bool, out: &mut List(u8)) Abor
     }
     key.deinit()
     doc.deinit()
+    why.deinit()
     Ok({})
 }
 
@@ -3929,6 +4573,271 @@ fn numeric_method_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
     None
 }
 
+// from: lsp.features.META_DOCS
+/// Phase 4e (spec 6.4, D-170..D-176): the built-in types of macros, for
+/// hover (a user declaration of the same name wins: it has an occurrence).
+const META_DOCS: [17]([]u8, []u8) = [
+    ("Tokens", "a token tree (comptime only): a sequence of `TokenTree`s, made by `quote { ... }`"),
+    (
+        "Ast",
+        "`Ast(K)`: a parsed piece of code of the `AstKind` `K` (comptime only), made by `toks.parse(K)` or the `std.meta.ast` constructors",
+    ),
+    (
+        "AstKind",
+        "the kinds of code `Tokens.parse` makes: `Expr`, `Stmt`, `Block`, `Item`, `Type`, `Pattern`",
+    ),
+    ("Token", "one token of a `Tokens` value (comptime only)"),
+    (
+        "Group",
+        "a delimited group of a `Tokens` value (comptime only): `()`, `[]`, `{}`, or the invisible group of an `Ast(K)` splice (`Delimiter.None`)",
+    ),
+    (
+        "TokenTree",
+        "`enum { Token(Token), Group(Group) }` (comptime only): one element of a `Tokens` value",
+    ),
+    (
+        "TokenKind",
+        "`enum { Ident, Keyword, Int, Float, Str, Char, Punct, Builtin }`: the kind of a `Token`",
+    ),
+    ("Delimiter", "`enum { Brace, Paren, Bracket, None }`: the delimiter of a `Group`"),
+    ("Span", "where code came from (comptime only): file, line and column"),
+    (
+        "ParseError",
+        "`struct { span: Span, message: []u8 }` (comptime only): why `Tokens.parse` failed",
+    ),
+    (
+        "NodeKind",
+        "the syntax class of an `Ast(K)` node: `Binary`, `Call`, `Name`, `Let`, `FnDecl`, ... (one per class of `charmi0/ast.py`)",
+    ),
+    (
+        "AstChild",
+        "`enum { Expr(Ast(.Expr)), Stmt(Ast(.Stmt)), Block(Ast(.Block)), Item(Ast(.Item)), Type(Ast(.Type)), Pattern(Ast(.Pattern)) }` (comptime only): one of `node.children`",
+    ),
+    (
+        "CallNode",
+        "`struct { callee: Ast(.Expr), args: []Ast(.Expr) }` (comptime only): `node.as_call()`",
+    ),
+    (
+        "BinaryNode",
+        "`struct { op: Token, lhs: Ast(.Expr), rhs: Ast(.Expr) }` (comptime only): `node.as_binary()`",
+    ),
+    ("FieldNode", "`struct { base: Ast(.Expr), name: Token }` (comptime only): `node.as_field()`"),
+    ("", ""),
+    ("", ""),
+]
+
+const AST_KIND_NAMES: [6][]u8 = ["Expr", "Stmt", "Block", "Item", "Type", "Pattern"]
+
+fn meta_doc(w: []u8) ?[]u8 {
+    if w.len == 0 { return None }
+    for m in &META_DOCS {
+        let (n, d) = m
+        if eq(n, w) { return Some(d) }
+    }
+    None
+}
+
+// port-partial: lsp.features.meta_members (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// (name, type or signature, is a method) of the API of code type `name`, into `out`.
+fn meta_members(name: []u8, out: &mut List(([]u8, []u8, bool))) Abort!void {
+    if eq(name, "Tokens") {
+        for m in &macros.TOKENS_METHODS {
+            let (n, t) = m
+            oom(out.push((n, t, true)))?
+        }
+    } else if eq(name, "Token") {
+        for f in &macros.TOKEN_FIELDS {
+            let (n, t) = f
+            oom(out.push((n, t, false)))?
+        }
+        oom(out.push(("to_text", "fn to_text(self: &Self) []u8", true)))?
+    } else if eq(name, "Group") {
+        for f in &macros.GROUP_FIELDS {
+            let (n, t) = f
+            oom(out.push((n, t, false)))?
+        }
+        oom(out.push(("to_text", "fn to_text(self: &Self) []u8", true)))?
+    } else if eq(name, "Span") {
+        for f in &macros.SPAN_FIELDS {
+            let (n, t) = f
+            oom(out.push((n, t, false)))?
+        }
+    } else if eq(name, "Ast") {
+        for f in &macros.AST_FIELDS {
+            let (n, t) = f
+            oom(out.push((n, t, false)))?
+        }
+        for m in &macros.AST_METHODS {
+            let (n, t) = m
+            oom(out.push((n, t, true)))?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: lsp.features.meta_hover (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn meta_hover(name: []u8, doc: []u8, md: &mut List(u8)) Abort!void {
+    var notes = List(u8).init(md.alloc)
+    errdefer notes.deinit()
+    add(&mut notes, doc)?
+    add(&mut notes, " (spec 6.4)")?
+    var ms = List(([]u8, []u8, bool)).init(md.alloc)
+    errdefer ms.deinit()
+    meta_members(name, &mut ms)?
+    if ms.len() > 0 {
+        add(&mut notes, "  \nmembers:")?
+        for m in ms.as_slice() {
+            let (n, t, is_m) = m
+            add(&mut notes, "\n- `")?
+            if is_m {
+                add(&mut notes, t)?
+            } else {
+                add(&mut notes, n)?
+                add(&mut notes, ": ")?
+                add(&mut notes, t)?
+            }
+            add(&mut notes, "`")?
+        }
+    }
+    ms.deinit()
+    hover_markdown(if eq(name, "Ast") { "Ast(K)" } else { name }, notes.as_slice(), None, md)?
+    notes.deinit()
+    Ok({})
+}
+
+/// The `META_DOCS` key of a code type (`Ast` for any `Ast(K)`), else "".
+fn meta_type_name(an: &Analysis, t: u32) []u8 {
+    if t == NONE { return "" }
+    let p = match &an.res.sema { Some(p) => p, None => return "" }
+    match p.ts.kind(t) {
+        types.Ty.Ast(_) => "Ast",
+        types.Ty.Meta(i) => if i == 0 {
+            "Tokens"
+        } else if i == 1 {
+            "Token"
+        } else if i == 2 {
+            "Group"
+        } else {
+            "Span"
+        },
+        _ => "",
+    }
+}
+
+// port-partial: lsp.features.receiver_meta_type (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The code type of the receiver before the `.` at `dot`, or "" (phase 4e).
+fn receiver_meta_type(an: &Analysis, ix: &Index, text: []u8, dot: u32, off: u32) Abort![]u8 {
+    var j = dot as usize
+    while j > 0 and
+        (byte(text, j - 1) == 32 or
+            byte(text, j - 1) == 9 or
+            byte(text, j - 1) == 13 or
+            byte(text, j - 1) == 10) {
+        j = j - 1
+    }
+    if j > 0 {
+        match index.type_at(ix, u32_of(j - 1)) {
+            Some((_, e, ty, _)) => if (e as usize) == j {
+                let n = meta_type_name(an, ty)
+                if n.len > 0 { return Ok(n) }
+            },
+            None => {},
+        }
+    }
+    let (ws, we) = word_at(text, u32_of(j -% 1)) ?? return Ok("")
+    if (we as usize) != j { return Ok("") }
+    if ws > 0 and byte(text, (ws -% 1) as usize) == 46 { return Ok("") }
+    let w = text.slice(ws as usize, we as usize) ?? ""
+    var locals = List(u32).init(ix.pool.alloc)
+    errdefer locals.deinit()
+    index.visible_locals(ix, off, &mut locals)?
+    var found = NONE
+    for l in locals.as_slice() { if eq(ix.name(l), w) { found = l } }
+    locals.deinit()
+    let x = *(ix.def(found) ?? return Ok(""))
+    var name = meta_type_name(an, x.hir_ty)
+    if name.len == 0 and x.type_node != NONE {
+        let te = unparen_id(&an.res, Some(ast.NodeId { i: x.type_node }))
+        match an.res.ast.get(te) {
+            Some(n) => match &n.kind {
+                Kind.Name(nm) => {
+                    let id = an.res.ast.name(nm.ident)
+                    if meta_doc(id).is_some() { name = id }
+                },
+                Kind.Call(c) => match an.res.ast.get(unparen_id(&an.res, Some(c.callee))) {
+                    Some(cn) => match &cn.kind {
+                        Kind.Name(nm) => if eq(an.res.ast.name(nm.ident), "Ast") { name = "Ast" },
+                        _ => {},
+                    },
+                    None => {},
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    if eq(name, "Tokens") or
+        eq(name, "Token") or
+        eq(name, "Group") or
+        eq(name, "Span") or
+        eq(name, "Ast") {
+        return Ok(name)
+    }
+    Ok("")
+}
+
+// port-partial: lsp.features.meta_items (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn meta_items(name: []u8, out: &mut List(u8)) Abort!void {
+    var ms = List(([]u8, []u8, bool)).init(out.alloc)
+    errdefer ms.deinit()
+    meta_members(name, &mut ms)?
+    var first = true
+    for m in ms.as_slice() {
+        let (n, t, is_m) = m
+        put_doc_item(n, if is_m { 2 } else { 10 }, t, "spec 6.4", "1", first, out)?
+        first = false
+    }
+    ms.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.features.ast_kind_items (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+fn ast_kind_items(out: &mut List(u8)) Abort!void {
+    var first = true
+    var d = List(u8).init(out.alloc)
+    errdefer d.deinit()
+    for k in &AST_KIND_NAMES {
+        if not first { add(out, ",")? }
+        first = false
+        d.clear()
+        add(&mut d, "AstKind.")?
+        add(&mut d, k)?
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, k)?
+        add(out, ",\"kind\":20,\"detail\":")?
+        jsonrpc.put_str(out, d.as_slice())?
+        d.clear()
+        add(&mut d, "0")?
+        add(&mut d, k)?
+        add(out, ",\"sortText\":")?
+        jsonrpc.put_str(out, d.as_slice())?
+        add(out, "}")?
+    }
+    d.deinit()
+    Ok({})
+}
+
+/// `.` right after `Ast(` or `.parse(` (spaces allowed): an `AstKind` is expected.
+fn after_ast_paren(text: []u8, dot: usize) bool {
+    var j = dot
+    while j > 0 and (byte(text, j - 1) == 32 or byte(text, j - 1) == 9) { j = j - 1 }
+    if j == 0 or byte(text, j - 1) != 40 { return false }
+    j = j - 1
+    while j > 0 and (byte(text, j - 1) == 32 or byte(text, j - 1) == 9) { j = j - 1 }
+    let pre = text.slice(0, j) ?? ""
+    mem.ends_with(u8, pre, "Ast") or mem.ends_with(u8, pre, ".parse")
+}
+
 // port-partial: lsp.features.completion (tool-lsp: members of a typed receiver, locals, items and keywords; import paths, meta types and reflection are open, D-1457)
 fn completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
     let ix = &an.ix
@@ -3948,6 +4857,15 @@ fn completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!voi
         return add(out, "]}")
     }
     if k > 0 and byte(text, k - 1) == 46 and not (k > 1 and byte(text, k - 2) == 46) {
+        if after_ast_paren(text, k - 1) {
+            ast_kind_items(out)?
+            return add(out, "]}")
+        }
+        let mt = receiver_meta_type(an, ix, text, u32_of(k - 1), off)?
+        if mt.len > 0 {
+            meta_items(mt, out)?
+            return add(out, "]}")
+        }
         // Members after `.`: of the receiver chain's module, type or value.
         dot_items(an, ix, text, u32_of(k - 1), off, out)?
         return add(out, "]}")
@@ -4093,18 +5011,38 @@ fn signature_help(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort
     if j == 0 { return add(out, "null") }
     let (s, e) = word_at(text, u32_of(j - 1)) ?? return add(out, "null")
     if (e as usize) != j { return add(out, "null") }
-    let d = follow(ix, callee_def(ix, text, s, e))
-    let x = *(ix.def(d) ?? return add(out, "null"))
-    if not index.is_fn_kind(x.kind) { return add(out, "null") }
+    var d = follow(ix, callee_def(ix, text, s, e))
     var head = List(u8).init(out.alloc)
     errdefer head.deinit()
     var parts = List(u8).init(out.alloc)
     errdefer parts.deinit()
     var tail = List(u8).init(out.alloc)
     errdefer tail.deinit()
-    let _ = fn_signature_parts(an, ix, d, &mut head, &mut parts, &mut tail)?
+    let is_fn = match ix.def(d) { Some(x) => index.is_fn_kind(x.kind), None => false }
+    var dropped = false
+    if is_fn {
+        let _ = fn_signature_parts(an, ix, d, &mut head, &mut parts, &mut tail)?
+        let k = match ix.def(d) { Some(x) => x.kind, None => 0 }
+        dropped = drops_self(ix, text, k, s)
+    } else {
+        // A C function pointer or a Charmi `fn` value: its type (phase 6a, D-333).
+        var ft = match ix.def(d) { Some(x) => x.hir_ty, None => NONE }
+        if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
+            ft = match index.type_at(ix, s) {
+                Some((_, te, ty, _)) => if te == e { ty } else { NONE },
+                None => NONE,
+            }
+            if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
+                head.deinit()
+                parts.deinit()
+                tail.deinit()
+                return add(out, "null")
+            }
+        }
+        d = NONE
+    }
     var ps = parts.as_slice()
-    if drops_self(ix, text, x.kind, s) and mem.starts_with(u8, ps, "self") {
+    if dropped and mem.starts_with(u8, ps, "self") {
         ps = match mem.index_of(u8, ps, 0) { Some(z) => ps.slice(z +% 1, ps.len) ?? "", None => "" }
     }
     var label = List(u8).init(out.alloc)
@@ -4162,6 +5100,34 @@ fn signature_help(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort
     label.deinit()
     params.deinit()
     Ok({})
+}
+
+// port-partial: lsp.features.fn_type_signature (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The signature parts of `fn` type `t` (false: `t` is no `fn` type).
+fn fn_type_parts(
+    an: &Analysis,
+    t: u32,
+    head: &mut List(u8),
+    parts: &mut List(u8),
+    tail: &mut List(u8),
+) Abort!bool {
+    if t == NONE { return Ok(false) }
+    let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
+    let ft = match p.ts.kind(t) { types.Ty.Fn(f) => f, _ => return Ok(false) }
+    add(head, if ft.c_abi { "extern \"c\" fn(" } else { "fn(" })?
+    var count: u32 = 0
+    for pt in p.ts.elems(ft.params) {
+        if count > 0 { oom(parts.push(0))? }
+        let _ = write_type(an, pt, parts)?
+        count = count +% 1
+    }
+    if ft.variadic {
+        if count > 0 { oom(parts.push(0))? }
+        add(parts, "...")?
+    }
+    add(tail, ") ")?
+    let _ = write_type(an, ft.ret, tail)?
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
