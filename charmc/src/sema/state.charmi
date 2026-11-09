@@ -61,6 +61,7 @@ import sema.comptime_check
 import sema.core
 import sema.ct_misc
 import sema.error_sets
+import sema.ffi.Target
 import sema.fnbody
 import sema.intrinsics
 import sema.layout_checks
@@ -886,12 +887,8 @@ pub const Checker = linear struct {
     pub link_libs: List(Text),
     // from: sema.Checker.link_uses
     pub link_uses: List(LinkUse),
-    // from: sema.Checker.send_overrides
-    pub send_overrides: List(SendOverride),
-    // from: sema.Checker.send_override_seen (file << 32 | start)
-    pub send_override_seen: OrderedSet(u64),
-    // from: sema.Checker.ffi_memo (1: FFI-safe, else a problem text id)
-    pub ffi_memo: OrderedMap(TypeId, FfiMemo),
+    // Foreign-function, @send / @sync and target-feature bookkeeping (D-1376)
+    pub target: Target,
     // from: sema.Checker.export_list
     pub export_list: List(ExportEntry),
     /// The exports `csyms.reserved_reason` must check (D-339): the driver
@@ -1047,8 +1044,6 @@ pub const Checker = linear struct {
     pub origins: Origins,
     // from: sema.Checker.satisfies_queue
     pub satisfies_queue: List(SatisfiesItem),
-    // from: sema.Checker.pending_send
-    pub pending_send: List(PendingSend),
     // from: sema.Checker.satisfies_pending
     pub satisfies_pending: OrderedSet(TypeId),
     // from: sema.Checker.satisfies_done (type << 32 | iface)
@@ -1063,9 +1058,6 @@ pub const Checker = linear struct {
     pub sig_memo: OrderedMap(u64, u32),
     // charmc: the records `sig_memo` indexes and their parameter pool (8i)
     pub sig_recs: List(SigRec),
-    // from: sema.FnSymbol.tf_names (8i): sym -> (start << 32 | len) of tf_pool
-    pub tf_names: OrderedMap(SymId, u64),
-    pub tf_pool: List(Text),
     // from: sema.Checker.reflect_b (8i's builtins(): made on first use)
     pub reflect: ?reflect.Builtins,
     // from: sema.Checker.meta_b (8i's meta(): made on first use)
@@ -1250,9 +1242,7 @@ pub const Checker = linear struct {
             extern_order: List(SymId).init(alloc),
             link_libs: List(Text).init(alloc),
             link_uses: List(LinkUse).init(alloc),
-            send_overrides: List(SendOverride).init(alloc),
-            send_override_seen: OrderedSet(u64).init(alloc),
-            ffi_memo: OrderedMap(TypeId, FfiMemo).init(alloc),
+            target: Target.init(alloc),
             export_list: List(ExportEntry).init(alloc),
             reserved_exports: List(ExportEntry).init(alloc),
             export_uses: List(SpanText).init(alloc),
@@ -1346,7 +1336,6 @@ pub const Checker = linear struct {
             cvals: Values.init(alloc),
             origins: Origins.init(alloc),
             satisfies_queue: List(SatisfiesItem).init(alloc),
-            pending_send: List(PendingSend).init(alloc),
             satisfies_pending: OrderedSet(TypeId).init(alloc),
             satisfies_done: OrderedSet(u64).init(alloc),
             declared_failed: OrderedSet(u64).init(alloc),
@@ -1354,8 +1343,6 @@ pub const Checker = linear struct {
             interfaces: List(TypeId).init(alloc),
             sig_memo: OrderedMap(u64, u32).init(alloc),
             sig_recs: List(SigRec).init(alloc),
-            tf_names: OrderedMap(SymId, u64).init(alloc),
-            tf_pool: List(Text).init(alloc),
             reflect: None,
             meta: None,
             sig_pool: List(u32).init(alloc),
@@ -1439,9 +1426,7 @@ pub const Checker = linear struct {
             extern_order,
             link_libs,
             link_uses,
-            send_overrides,
-            send_override_seen,
-            ffi_memo,
+            target,
             export_list,
             reserved_exports,
             export_uses,
@@ -1516,7 +1501,6 @@ pub const Checker = linear struct {
             cvals,
             origins,
             satisfies_queue,
-            pending_send,
             satisfies_pending,
             satisfies_done,
             declared_failed,
@@ -1524,8 +1508,6 @@ pub const Checker = linear struct {
             interfaces,
             sig_memo,
             sig_recs,
-            tf_names,
-            tf_pool,
             reflect,
             meta: _,
             sig_pool,
@@ -1590,9 +1572,7 @@ pub const Checker = linear struct {
         extern_order.deinit()
         link_libs.deinit()
         link_uses.deinit()
-        send_overrides.deinit()
-        send_override_seen.deinit()
-        ffi_memo.deinit()
+        target.deinit()
         export_list.deinit()
         reserved_exports.deinit()
         export_uses.deinit()
@@ -1667,7 +1647,6 @@ pub const Checker = linear struct {
         cvals.deinit()
         origins.deinit()
         satisfies_queue.deinit()
-        pending_send.deinit()
         satisfies_pending.deinit()
         satisfies_done.deinit()
         declared_failed.deinit()
@@ -1675,8 +1654,6 @@ pub const Checker = linear struct {
         interfaces.deinit()
         sig_memo.deinit()
         sig_recs.deinit()
-        tf_names.deinit()
-        tf_pool.deinit()
         match reflect {
             Some(b) => b.deinit(),
             None => {},
@@ -1737,6 +1714,7 @@ pub const Checker = linear struct {
     }
 
     // Accessors (D-700): `&mut` to each field.
+    pub fn target(self: &mut Self) &mut Target { &mut self.target }
     pub fn tests(self: &mut Self) &mut Tests { &mut self.tests }
     pub fn v(self: &mut Self) &mut Vars { &mut self.v }
     pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
@@ -2148,9 +2126,6 @@ pub const Checker = linear struct {
     pub fn extern_order(self: &mut Self) &mut List(SymId) { &mut self.extern_order }
     pub fn link_libs(self: &mut Self) &mut List(Text) { &mut self.link_libs }
     pub fn link_uses(self: &mut Self) &mut List(LinkUse) { &mut self.link_uses }
-    pub fn send_overrides(self: &mut Self) &mut List(SendOverride) { &mut self.send_overrides }
-    pub fn send_override_seen(self: &mut Self) &mut OrderedSet(u64) { &mut self.send_override_seen }
-    pub fn ffi_memo(self: &mut Self) &mut OrderedMap(TypeId, FfiMemo) { &mut self.ffi_memo }
     pub fn export_list(self: &mut Self) &mut List(ExportEntry) { &mut self.export_list }
     pub fn reserved_exports(self: &mut Self) &mut List(ExportEntry) { &mut self.reserved_exports }
     pub fn export_uses(self: &mut Self) &mut List(SpanText) { &mut self.export_uses }
@@ -2280,7 +2255,6 @@ pub const Checker = linear struct {
         (&mut self.ds, &mut self.cvals, &mut self.origins, &mut self.ts, &self.res, &mut self.rb)
     }
     pub fn satisfies_queue(self: &mut Self) &mut List(SatisfiesItem) { &mut self.satisfies_queue }
-    pub fn pending_send(self: &mut Self) &mut List(PendingSend) { &mut self.pending_send }
     pub fn satisfies_pending(self: &mut Self) &mut OrderedSet(TypeId) {
         &mut self.satisfies_pending
     }
@@ -2292,8 +2266,6 @@ pub const Checker = linear struct {
     pub fn interfaces(self: &mut Self) &mut List(TypeId) { &mut self.interfaces }
     pub fn sig_memo(self: &mut Self) &mut OrderedMap(u64, u32) { &mut self.sig_memo }
     pub fn sig_recs(self: &mut Self) &mut List(SigRec) { &mut self.sig_recs }
-    pub fn tf_names(self: &mut Self) &mut OrderedMap(SymId, u64) { &mut self.tf_names }
-    pub fn tf_pool(self: &mut Self) &mut List(Text) { &mut self.tf_pool }
     pub fn reflect(self: &mut Self) &mut ?reflect.Builtins { &mut self.reflect }
     pub fn meta(self: &mut Self) &mut ?macros.MetaBuiltins { &mut self.meta }
     pub fn sig_pool(self: &mut Self) &mut List(u32) { &mut self.sig_pool }
