@@ -1,5 +1,5 @@
 #!/bin/sh
-# The charmi0 test suite, in two tiers:
+# The charmc test suite, in two tiers:
 #
 #   ./ci.sh            the FULL tier -- run it before every commit: the
 #                      tests/run + tests/reject + tests/test corpus at -O0,
@@ -28,8 +28,7 @@
 # the back end leaves the front end's output unchanged), and the variants
 # are reported as their own list with their own count after the corpus
 # (tests/run_tests.py --also-variants).  The compiles are forked from a
-# server process that already imported charmi0 and llvmlite
-# (tests/forkserver.py), so each compile still runs in its own process.
+# process per compile.
 # Two unit-test checks over the same programs are done inside those
 # compiles instead of compiling the programs again (tests/corpus_hooks.py):
 # that no flag set's back end changes the shared front end
