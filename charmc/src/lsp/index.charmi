@@ -31,12 +31,17 @@ import diagnostics.NONE
 import diagnostics.Pool
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import lsp.analysis.Analysis
 import resolve
+import sema.run
+import sema.state
 import std.collections.List
 import std.mem
 import support.omap.OrderedMap
 import types
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
 
 fn oom(r: mem.AllocError!void) Abort!void {
     match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
@@ -222,6 +227,67 @@ const J_FN: u8 = 2
 const J_BODY: u8 = 3
 const J_TEST: u8 = 4
 
+/// A constant def's evaluated type and value (the index's pool), as
+/// charmi0's `Def.const_value` renders them in `const_text`.
+pub const ConstText = struct {
+    pub def: u32,
+    pub ty: Text,
+    pub val: Text,
+}
+
+/// An `errdefer` keyword (`hir.HErrDefer`, D-290) and the names of the
+/// linear values its call names, as "`a`, `b`" (the pool; EMPTY: none).
+pub const ErrDeferRec = struct {
+    pub start: u32,
+    pub end: u32,
+    pub names: Text,
+}
+
+/// A record of sema's tool lists (`run.Tools`, D-1469) in this document,
+/// its texts in the index's pool: `kind` one of the TL_ constants.
+pub const ToolRec = struct {
+    pub kind: u8,
+    pub start: u32,
+    pub end: u32,
+    pub a: Text,
+    pub b: Text,
+    pub c: Text,
+    pub flag: bool,
+}
+
+/// `instances_of`: start = the generic's def, a = an instance's text (`max(i32)`).
+pub const TL_INSTANCE_OF: u8 = 8
+/// `body_instance`: start = the def whose body's HIR is that instance's, a = its text.
+pub const TL_BODY_INSTANCE: u8 = 9
+/// `expansions` (a macro call; charmi0's `macro_calls`): (start, end) = the callee, a = the
+/// macro's signature, b = the expansion's text.
+pub const TL_MACRO: u8 = 10
+/// `type_uses` in the document's own code (`tuple_types`): a = the type, b = what (`type_of`, ...).
+pub const TL_TYPE_USE: u8 = 11
+/// `type_uses` of `@type_of` a macro made (`macro_types`): start = the call's start, a = the types of a
+/// tuple's elements separated by NUL bytes, flag = it was a tuple.
+pub const TL_MACRO_TYPE: u8 = 12
+/// `raw_token_args`: a raw `{ ... }` argument read as `Tokens`.
+pub const TL_RAW_TOKENS: u8 = 13
+/// A C layout note of a type def (`c_layout_note`): start = the def, a = the note.
+pub const TL_LAYOUT: u8 = 14
+/// `reflect_uses` (`reflect_members`): a = the type, b = the member, c = the value, flag = a float type.
+pub const TL_REFLECT: u8 = 15
+/// `instance_calls`: a = the instance's signature.
+pub const TL_INSTANCE: u8 = 1
+/// `type_calls`: a = `constructed_type_text`, flag = linear.
+pub const TL_TYPE_CALL: u8 = 2
+/// `this_uses`: a = the type, b = its kind name, flag = linear.
+pub const TL_THIS: u8 = 3
+/// `compile_errors`: a = the message.
+pub const TL_COMPILE_ERROR: u8 = 4
+/// `view_uses`: a = the view type, b = the concrete type (EMPTY: none), c = the text, flag = mutable.
+pub const TL_VIEW: u8 = 5
+/// `ldyn_uses`: a = the type, b = the boxed type (EMPTY: none), c = the member, flag: a box was given;
+/// `TL_LDYN_CONSUMER`: one of the interface's consumers (a = its name) for the `ldyn_uses` record before it.
+pub const TL_LDYN: u8 = 6
+pub const TL_LDYN_CONSUMER: u8 = 7
+
 // port-partial: lsp.index.Index (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 /// The index of one document.
 pub const Index = linear struct {
@@ -253,6 +319,12 @@ pub const Index = linear struct {
     /// Member accesses whose receiver type needs sema's (`build` retries them).
     late: List(u32),
     pub topics: List(TopicRef),
+    /// The evaluated values of constant defs (`mark_consts`, D-1468).
+    pub cvals: List(ConstText),
+    /// The `errdefer` keywords sema checked and the values their calls name.
+    pub errdefers: List(ErrDeferRec),
+    /// sema's tool lists in this document (`mark_tools`, D-1469).
+    pub tools: List(ToolRec),
     /// The innermost pipeline whose right-hand side the walk is in.
     pipe: u32,
     /// External defs (other files).
@@ -284,6 +356,9 @@ pub const Index = linear struct {
             ct_branches: List(u64).init(alloc),
             late: List(u32).init(alloc),
             topics: List(TopicRef).init(alloc),
+            cvals: List(ConstText).init(alloc),
+            tools: List(ToolRec).init(alloc),
+            errdefers: List(ErrDeferRec).init(alloc),
             pipe: NONE,
             exts: List(u32).init(alloc),
             file: NONE,
@@ -314,6 +389,9 @@ pub const Index = linear struct {
             ct_branches,
             late,
             topics,
+            cvals,
+            tools,
+            errdefers,
             pipe: _,
             exts,
             file: _,
@@ -340,6 +418,9 @@ pub const Index = linear struct {
         ct_branches.deinit()
         late.deinit()
         topics.deinit()
+        cvals.deinit()
+        tools.deinit()
+        errdefers.deinit()
         exts.deinit()
     }
 
@@ -2424,7 +2505,7 @@ fn link_ext_fns(ix: &mut Index, an: &Analysis) Abort!void {
     errdefer by.deinit()
     for d in ix.exts.as_slice() {
         match ix.defs.get(d as usize) {
-            Some(x) => if is_fn_kind(x.kind) and x.hfunc == NONE {
+            Some(x) => if (is_fn_kind(x.kind) or x.kind == K_TEST) and x.hfunc == NONE {
                 match by.insert(((x.file as u64) << 32) | (x.name_start as u64), d) {
                     Ok(_) => {},
                     Err(_) => return Err(Abort.Internal),
@@ -2491,6 +2572,56 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
         }
         fi = fi +% 1
     }
+    // The instances of each generic and the instance whose body the hovers
+    // show (charmi0's `instances_of`, `body_instance`; D-1469): prechecks
+    // first, then the functions, one body per declaration.
+    var pass: u32 = 0
+    var chosen = List(u32).init(ix.pool.alloc)
+    errdefer chosen.deinit()
+    while pass < 2 {
+        for f in p.hir.fns.as_slice() {
+            if (pass == 0) != f.precheck { continue }
+            let ns = f.name_span ?? continue
+            if not own(ix, ns) { continue }
+            let d = def_at_span(ix, ns.start, ns.end)
+            if d == NONE { continue }
+            let tx = if f.instance_short.len > 0 {
+                an.ds.get_text(f.instance_short)
+            } else {
+                an.ds.get_text(f.instance_text)
+            }
+            if pass == 1 and tx.len > 0 {
+                let t = ix.pool.text(tx)?
+                oom(ix.tools.push(ToolRec {
+                    kind: TL_INSTANCE_OF,
+                    start: d,
+                    end: d,
+                    a: t,
+                    b: diagnostics.EMPTY,
+                    c: diagnostics.EMPTY,
+                    flag: false,
+                }))?
+            }
+            var seen = false
+            for c in chosen.as_slice() { if c == d { seen = true } }
+            if seen { continue }
+            oom(chosen.push(d))?
+            if tx.len > 0 and not f.precheck {
+                let t = ix.pool.text(tx)?
+                oom(ix.tools.push(ToolRec {
+                    kind: TL_BODY_INSTANCE,
+                    start: d,
+                    end: d,
+                    a: t,
+                    b: diagnostics.EMPTY,
+                    c: diagnostics.EMPTY,
+                    flag: false,
+                }))?
+            }
+        }
+        pass = pass +% 1
+    }
+    chosen.deinit()
     // The struct / enum defs of the values sema typed (std types included).
     var di: usize = 0
     while di < ix.defs.len() {
@@ -2501,6 +2632,61 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
         }
         di = di + 1
     }
+    // port-partial: lsp.index.HirLinker.visit_errdefer (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+    var nm = List(u8).init(ix.pool.alloc)
+    errdefer nm.deinit()
+    var seen = List(u8).init(ix.pool.alloc)
+    errdefer seen.deinit()
+    for st in p.hir.stmts.as_slice() {
+        match st.kind {
+            hir.HStmtKind.ErrDefer(ed) => {
+                if not own(ix, ed.kw_span) { continue }
+                nm.clear()
+                seen.clear()
+                for h in p.hir.ids_of(ed.named) {
+                    let sp = match p.hir.exprs.get(h as usize) {
+                        Some(x) => x.span,
+                        None => continue,
+                    }
+                    if not own(ix, sp) { continue }
+                    let t = an.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize)
+                        ?? continue
+                    // seen: "\n"-separated names already listed
+                    var dup = false
+                    var a: usize = 0
+                    var k: usize = 0
+                    let sv = seen.as_slice()
+                    while k < sv.len {
+                        if *(sv.get(k) ?? &0) == 10 {
+                            if mem.eql(u8, sv.slice(a, k) ?? "", t) { dup = true }
+                            a = k +% 1
+                        }
+                        k = k +% 1
+                    }
+                    if dup { continue }
+                    add(&mut seen, t)?
+                    add(&mut seen, "\n")?
+                    let sep: []u8 = if nm.len() > 0 { ", `" } else { "`" }
+                    add(&mut nm, sep)?
+                    add(&mut nm, t)?
+                    add(&mut nm, "`")?
+                }
+                let names = if nm.len() > 0 {
+                    ix.pool.text(nm.as_slice())?
+                } else {
+                    diagnostics.EMPTY
+                }
+                oom(ix.errdefers.push(ErrDeferRec {
+                    start: ed.kw_span.start,
+                    end: ed.kw_span.end,
+                    names: names
+                }))?
+            },
+            _ => {},
+        }
+    }
+    nm.deinit()
+    seen.deinit()
     for e in p.hir.exprs.as_slice() {
         if not own(ix, e.span) or e.span.end <= e.span.start { continue }
         oom(ix.expr_types.push(SpanTy {
@@ -2713,6 +2899,489 @@ pub fn mark_linear(ix: &mut Index, ts: &mut types.Types) Abort!void {
         i = i +% 1
     }
     Ok({})
+}
+
+/// (def, constant value id) of the constant defs whose resolve symbol has
+/// a value (charmi0's `Def.const_value`, D-1468), for `mark_consts`.
+pub fn const_ids(ix: &Index, scope: &resolve.Resolve, out: &mut List(u64)) Abort!void {
+    var i: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == K_CONST or x.kind == K_ASSOC_CONST) and x.node != NONE {
+            for s in scope.syms.as_slice() {
+                if s.decl.i == x.node {
+                    match s.kind {
+                        resolve.SymKind.Const(c) => if c.value != NONE {
+                            oom(out.push(((i as u64) << 32) | (c.value as u64)))?
+                        },
+                        _ => {},
+                    }
+                    break
+                }
+            }
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// The evaluated values of the constant defs `ids` (`const_ids`) as text,
+/// since sema's values need its arenas writable to print (D-1468).
+pub fn mark_consts(
+    ix: &mut Index,
+    ids: []u64,
+    p: &mut sema.run.Program,
+    ds: &diagnostics.Diagnostics,
+) Abort!void {
+    var ty = List(u8).init(ix.pool.alloc)
+    errdefer ty.deinit()
+    var val = List(u8).init(ix.pool.alloc)
+    errdefer val.deinit()
+    for k in ids {
+        let d = (k >> 32).truncate(u32)
+        let v = *(p.consts.get((k & 0xffffffff) as usize) ?? continue)
+        ty.clear()
+        val.clear()
+        if v.kind == state.CV_TYPE {
+            add(&mut ty, "type")?
+            match v.value {
+                state.CtVal.Type(t) => types.write_type(&p.ts, t, &mut val)?,
+                _ => {},
+            }
+        } else if v.kind == state.CV_BOOL or
+            v.kind == state.CV_INT or
+            v.kind == state.CV_FLOAT or
+            v.kind == state.CV_VALUE {
+            if v.kind == state.CV_BOOL {
+                add(&mut ty, "bool")?
+            } else {
+                types.write_type(&p.ts, v.ty, &mut ty)?
+            }
+            match v.value {
+                state.CtVal.V(w) => p.display_value(ds, w, v.ty, 4, &mut val)?,
+                _ => {},
+            }
+        } else {
+            continue
+        }
+        let tt = ix.pool.text(ty.as_slice())?
+        let vt = ix.pool.text(val.as_slice())?
+        oom(ix.cvals.push(ConstText { def: d, ty: tt, val: vt }))?
+    }
+    ty.deinit()
+    val.deinit()
+    Ok({})
+}
+
+fn put_type(ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
+    types.write_type(ts, t, out)
+}
+
+// port-partial: lsp.features.constructed_type_text (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// A type made by a type-constructor call (D-146): the struct or enum with
+/// its fields / variants at their concrete types.
+fn constructed_type_text(ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
+    var name = List(u8).init(out.alloc)
+    errdefer name.deinit()
+    put_type(ts, t, &mut name)?
+    match ts.struct_of(t) {
+        Some(st) => {
+            add(out, if st.declared_linear { "linear struct " } else { "struct " })?
+            add(out, name.as_slice())?
+            if st.fields.len() == 0 {
+                add(out, " {}")?
+            } else {
+                add(out, " { ")?
+                var k: usize = 0
+                for f in st.fields.as_slice() {
+                    if k > 0 { add(out, ", ")? }
+                    if k == 12 {
+                        add(out, "...")?
+                        break
+                    }
+                    add(out, ts.text(f.name))?
+                    add(out, ": ")?
+                    put_type(ts, f.ty, out)?
+                    k = k +% 1
+                }
+                add(out, " }")?
+            }
+            name.deinit()
+            return Ok({})
+        },
+        None => {},
+    }
+    match ts.enum_of(t) {
+        Some(en) => {
+            add(out, if en.declared_linear { "linear enum " } else { "enum " })?
+            add(out, name.as_slice())?
+            add(out, " { ")?
+            var k: usize = 0
+            for v in en.variants.as_slice() {
+                if k > 0 { add(out, ", ")? }
+                if k == 12 {
+                    add(out, "...")?
+                    break
+                }
+                add(out, ts.text(v.name))?
+                match v.payload {
+                    Some(pt) => {
+                        add(out, "(")?
+                        put_type(ts, pt, out)?
+                        add(out, ")")?
+                    },
+                    None => {},
+                }
+                k = k +% 1
+            }
+            add(out, " }")?
+            name.deinit()
+            return Ok({})
+        },
+        None => {},
+    }
+    add(out, name.as_slice())?
+    name.deinit()
+    Ok({})
+}
+
+/// The `RF.kind_name` of a type (`TypeKind.<name>`).
+fn kind_word(ts: &types.Types, t: u32) []u8 {
+    match ts.kind(t) {
+        types.Ty.Int(_) => "Int",
+        types.Ty.Float(_) => "Float",
+        types.Ty.Bool => "Bool",
+        types.Ty.Void => "Void",
+        types.Ty.Never => "Never",
+        types.Ty.ComptimeInt => "ComptimeInt",
+        types.Ty.ComptimeFloat => "ComptimeFloat",
+        types.Ty.TypeT => "Type",
+        types.Ty.Ref(_) => "Pointer",
+        types.Ty.RawPtr(_) => "RawPointer",
+        types.Ty.Tuple(_) => "Tuple",
+        types.Ty.Array(_) => "Array",
+        types.Ty.Vector(_) => "Vector",
+        types.Ty.Slice(_) => "Slice",
+        types.Ty.Fn(_) => "Fn",
+        types.Ty.Dyn(_) => "Dyn",
+        types.Ty.LinearDyn(_) => "LinearDyn",
+        types.Ty.Interface(_) => "Interface",
+        types.Ty.Struct(_) => match ts.struct_of(t) {
+            Some(st) => if st.is_union { "Union" } else { "Struct" },
+            None => "Struct",
+        },
+        types.Ty.Enum(_) => "Enum",
+        _ => "Other",
+    }
+}
+
+fn push_tool(ix: &mut Index, kind: u8, s: Span, a: []u8, b: []u8, c: []u8, flag: bool) Abort!void {
+    let at = ix.pool.text(a)?
+    let bt = ix.pool.text(b)?
+    let ct = ix.pool.text(c)?
+    oom(ix.tools.push(ToolRec {
+        kind: kind,
+        start: s.start,
+        end: s.end,
+        a: at,
+        b: bt,
+        c: ct,
+        flag: flag
+    }))
+}
+
+// port-partial: lsp.index.HirLinker.run (the tool lists: instance_calls, type_calls, this_uses, compile_errors, view_uses, ldyn_uses) (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Copies sema's tool lists (`Program.tools`) for this document into the
+/// index as text (D-1469); the first record per span wins for views and
+/// linear dyns, the last for the others (charmi0's dicts).
+pub fn mark_tools(
+    ix: &mut Index,
+    p: &mut sema.run.Program,
+    ds: &diagnostics.Diagnostics,
+) Abort!void {
+    var a = List(u8).init(ix.pool.alloc)
+    errdefer a.deinit()
+    var b = List(u8).init(ix.pool.alloc)
+    errdefer b.deinit()
+    var i: usize = 0
+    while i < p.tools.instance_calls.len() {
+        let x = *(p.tools.instance_calls.get(i) ?? break)
+        i = i +% 1
+        if own(ix, x.span) {
+            push_tool(ix, TL_INSTANCE, x.span, ds.get_text(x.text), "", "", false)?
+        }
+    }
+    i = 0
+    while i < p.tools.type_calls.len() {
+        let x = *(p.tools.type_calls.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) { continue }
+        a.clear()
+        constructed_type_text(&p.ts, x.ty, &mut a)?
+        let lin = types.is_linear(p.types_mut(), x.ty)?
+        push_tool(ix, TL_TYPE_CALL, x.span, a.as_slice(), "", "", lin)?
+    }
+    i = 0
+    while i < p.tools.this_uses.len() {
+        let x = *(p.tools.this_uses.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) { continue }
+        a.clear()
+        put_type(&p.ts, x.ty, &mut a)?
+        let lin = types.is_linear(p.types_mut(), x.ty)?
+        push_tool(ix, TL_THIS, x.span, a.as_slice(), kind_word(&p.ts, x.ty), "", lin)?
+    }
+    // port-partial: lsp.index.HirLinker.link_macros (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+    i = 0
+    while i < p.tools.expansion_uses.len() {
+        let x = *(p.tools.expansion_uses.get(i) ?? break)
+        i = i +% 1
+        if own(ix, x.span) and own(ix, x.def) {
+            push_tool(ix, TL_MACRO, x.def, ds.get_text(x.name), ds.get_text(x.text), "", false)?
+        }
+    }
+    i = 0
+    while i < p.tools.raw_token_args.len() {
+        let x = *(p.tools.raw_token_args.get(i) ?? break)
+        i = i +% 1
+        if own(ix, x) { push_tool(ix, TL_RAW_TOKENS, x, "", "", "", false)? }
+    }
+    i = 0
+    while i < p.tools.type_uses.len() {
+        let x = *(p.tools.type_uses.get(i) ?? break)
+        i = i +% 1
+        let what = ds.get_text(x.text)
+        a.clear()
+        if own(ix, x.span) {
+            put_type(&p.ts, x.ty, &mut a)?
+            push_tool(ix, TL_TYPE_USE, x.span, a.as_slice(), what, "", false)?
+        } else if eq(what, "type_of") and x.span.file == ix.file {
+            // Made by a macro (its span is the call's): `fmt`'s `@type_of(args)` (D-252).
+            var tup = false
+            match p.ts.kind(x.ty) {
+                types.Ty.Tuple(es) => {
+                    tup = true
+                    var k: usize = 0
+                    for t in p.ts.elems(es) {
+                        if k > 0 { add(&mut a, "\x00")? }
+                        put_type(&p.ts, t, &mut a)?
+                        k = k +% 1
+                    }
+                },
+                _ => {},
+            }
+            push_tool(ix, TL_MACRO_TYPE, x.span, a.as_slice(), "", "", tup)?
+        }
+    }
+    i = 0
+    while i < p.tools.compile_errors.len() {
+        let x = *(p.tools.compile_errors.get(i) ?? break)
+        i = i +% 1
+        if own(ix, x.span) {
+            push_tool(ix, TL_COMPILE_ERROR, x.span, ds.get_text(x.text), "", "", false)?
+        }
+    }
+    i = 0
+    while i < p.tools.view_uses.len() {
+        let x = *(p.tools.view_uses.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) or tool_at(ix, TL_VIEW, x.span.start, x.span.end) != NONE {
+            continue
+        }
+        a.clear()
+        put_type(&p.ts, x.ty, &mut a)?
+        b.clear()
+        if x.ty2 != NONE { put_type(&p.ts, x.ty2, &mut b)? }
+        let m = match p.ts.kind(x.ty) { types.Ty.Dyn(pt) => pt.mut_, _ => false }
+        push_tool(ix, TL_VIEW, x.span, a.as_slice(), b.as_slice(), ds.get_text(x.text), m)?
+    }
+    i = 0
+    while i < p.tools.ldyn_uses.len() {
+        let x = *(p.tools.ldyn_uses.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) or tool_at(ix, TL_LDYN, x.span.start, x.span.end) != NONE {
+            continue
+        }
+        a.clear()
+        put_type(&p.ts, x.ty, &mut a)?
+        b.clear()
+        if x.ty2 != NONE { put_type(&p.ts, x.ty2, &mut b)? }
+        push_tool(
+            ix,
+            TL_LDYN,
+            x.span,
+            a.as_slice(),
+            b.as_slice(),
+            ds.get_text(x.text),
+            x.ty2 != NONE,
+        )?
+        let it = match p.ts.kind(x.ty) { types.Ty.LinearDyn(l) => l.iface, _ => NONE }
+        if it == NONE { continue }
+        let lay = match p.ts.iface_of(it) { Some(info) => info.view_layout, None => None }
+        match lay {
+            Some(li) => match p.ts.view_layouts.get(li as usize) {
+                Some(vl) => for cn in vl.consumers.as_slice() {
+                    let ct = ix.pool.text(p.ts.text(cn))?
+                    oom(ix.tools.push(ToolRec {
+                        kind: TL_LDYN_CONSUMER,
+                        start: x.span.start,
+                        end: x.span.end,
+                        a: ct,
+                        b: diagnostics.EMPTY,
+                        c: diagnostics.EMPTY,
+                        flag: false,
+                    }))?
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    i = 0
+    while i < p.tools.reflect_uses.len() {
+        let x = *(p.tools.reflect_uses.get(i) ?? break)
+        i = i +% 1
+        if not own(ix, x.span) { continue }
+        a.clear()
+        put_type(&p.ts, x.ty, &mut a)?
+        let fl = match p.ts.kind(x.ty) { types.Ty.Float(_) => true, _ => false }
+        push_tool(ix, TL_REFLECT, x.span, a.as_slice(), ds.get_text(x.a), ds.get_text(x.b), fl)?
+    }
+    mark_layouts(ix, p, &mut a)?
+    a.deinit()
+    b.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.features.c_layout_note (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The C layout (size, alignment, offsets) of the document's `@repr(c)`,
+/// packed and union types (D-330..D-332), matched to their defs by name.
+fn mark_layouts(ix: &mut Index, p: &mut sema.run.Program, a: &mut List(u8)) Abort!void {
+    var t: u32 = 0
+    let n = p.ts.count()
+    while t < n {
+        let cur = t
+        t = t +% 1
+        let (ok, word, nm, nf) = match p.ts.struct_of(cur) {
+            Some(st) => (
+                (st.repr_c or st.packed or st.is_union) and
+                    not st.constructed and
+                    (st.module ?? NONE) == ix.module,
+                layout_word(st.is_union, st.packed),
+                st.name,
+                st.fields.len(),
+            ),
+            None => continue,
+        }
+        if not ok { continue }
+        let full = p.ts.text(nm)
+        var k: usize = 0
+        var bix: usize = 0
+        while k < full.len and byte(full, k) != 40 {
+            if byte(full, k) == 46 { bix = k +% 1 }
+            k = k +% 1
+        }
+        let short = full.slice(bix, k) ?? full
+        var d = NONE
+        var di: u32 = 0
+        for x in ix.defs.as_slice() {
+            if (x.kind == K_STRUCT or x.kind == K_UNION) and
+                x.file == ix.file and
+                eq(ix.name(di), short) {
+                d = di
+            }
+            di = di +% 1
+        }
+        if d == NONE { continue }
+        let info = types.struct_layout_info(p.types_mut(), cur)?
+        let offs = types.layout_offsets(&p.ts, &info)
+        if info.size < 0 or offs.len != nf { continue }
+        a.clear()
+        add(a, "C layout (")?
+        add(a, word)?
+        add(a, "): size ")?
+        put_int(a, info.size)?
+        add(a, ", align ")?
+        put_int(a, info.align)?
+        let st = p.ts.struct_of(cur) ?? continue
+        var fi: usize = 0
+        for f in st.fields.as_slice() {
+            if fi == 16 { break }
+            add(a, if fi == 0 { "; offsets `" } else { ", `" })?
+            add(a, p.ts.text(f.name))?
+            add(a, "` @")?
+            put_int(a, *(offs.get(fi) ?? &0))?
+            fi = fi +% 1
+        }
+        if nf > 16 {
+            add(a, ", ... ")?
+            put_int(a, (nf -% 16) as i128)?
+            add(a, " more")?
+        }
+        let at = ix.pool.text(a.as_slice())?
+        oom(ix.tools.push(ToolRec {
+            kind: TL_LAYOUT,
+            start: d,
+            end: d,
+            a: at,
+            b: diagnostics.EMPTY,
+            c: diagnostics.EMPTY,
+            flag: false,
+        }))?
+    }
+    Ok({})
+}
+
+fn layout_word(union_: bool, packed: bool) []u8 {
+    if union_ { return "union" }
+    if packed { return "packed" }
+    "`@repr(c)`"
+}
+
+fn put_int(out: &mut List(u8), v0: i128) Abort!void {
+    var v = v0
+    if v < 0 {
+        add(out, "-")?
+        v = 0 -% v
+    }
+    let start = out.len()
+    loop {
+        let d = (v % 10).truncate(usize)
+        add(out, "0123456789".slice(d, d +% 1) ?? "")?
+        v = v / 10
+        if v <= 0 { break }
+    }
+    // The digits went in backwards.
+    var i = start
+    var j = out.len()
+    while i +% 1 < j {
+        j = j -% 1
+        let x = *(out.get(i) ?? &0)
+        let y = *(out.get(j) ?? &0)
+        match out.get_mut(i) { Some(p) => { *p = y }, None => {} }
+        match out.get_mut(j) { Some(p) => { *p = x }, None => {} }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// The index of the record of `kind` at exactly (s, e), the last one; NONE: none.
+pub fn tool_at(ix: &Index, kind: u8, s: u32, e: u32) u32 {
+    var found = NONE
+    var i: u32 = 0
+    for t in ix.tools.as_slice() {
+        if t.kind == kind and t.start == s and t.end == e { found = i }
+        i = i +% 1
+    }
+    found
+}
+
+/// The text `t` of the index's pool.
+pub fn tool_text(ix: &Index, t: Text) []u8 { ix.pool.get(t) }
+
+/// The `cvals` entry of def `d`, if any.
+pub fn const_text_of(ix: &Index, d: u32) ?ConstText {
+    for c in ix.cvals.as_slice() { if c.def == d { return Some(c) } }
+    None
 }
 
 /// Name `nm` in module `m`: its own symbols, then its item imports
