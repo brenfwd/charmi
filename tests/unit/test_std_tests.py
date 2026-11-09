@@ -1,37 +1,31 @@
 """The standard library's test policy (phase 5a, decisions D-217): every
 module under ``std/`` ships its own `test` blocks -- so later slices (5b-5g)
 land each module with tests covering every `pub` function, error paths
-included -- and `charmi0 test std` runs them (``./ci.sh``).  This fails when
+included -- and `charmc test std` runs them (``./ci.sh``).  This fails when
 a module has none."""
 
 from __future__ import annotations
 
 import os
+import re
 import unittest
 
-from charmi0 import ast, parser, project
-from charmi0.diagnostics import Diagnostics, SourceFile
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TEST_DECL = re.compile(r'^test\s+"', re.M)
 
 
 class StdTestPolicyTests(unittest.TestCase):
     def test_every_std_module_has_tests(self):
-        std = project.default_stdlib()
-        files = project.module_files_under(std)
+        std = os.path.join(ROOT, "std")
+        files = sorted(os.path.join(d, f) for d, _, fs in os.walk(std) for f in fs if f.endswith(".charmi"))
         self.assertGreater(len(files), 2)
         missing: list[str] = []
         for path in files:
             with open(path, encoding="utf-8") as f:
-                text = f.read()
-            diags = Diagnostics()
-            module = parser.parse(SourceFile(path, text), diags)
-            self.assertFalse(diags.has_errors, diags.render("short"))
-            count = 0
-            for item in module.items:
-                if isinstance(item, ast.TestDecl):
-                    count += 1
+                count = len(TEST_DECL.findall(f.read()))
             rel = os.path.relpath(path, std)
             # std.llvm's tests are the package tests/llvm: they need LLVM,
-            # which `charmi0 test std` never links (phase 8a, D-473).
+            # which `charmc test std` never links (phase 8a, D-473).
             if rel == "llvm.charmi" or rel.startswith("llvm" + os.sep):
                 self.assertEqual(count, 0, rel)
                 continue

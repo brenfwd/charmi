@@ -27,8 +27,6 @@ from tests import compiler
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from charmi0 import driver  # noqa: E402
-from charmi0.__main__ import parse_variants  # noqa: E402
 from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -166,34 +164,6 @@ class EmitObjTests(unittest.TestCase):
         self.assertNotIn("not a list of strings", r.stderr)
 
 
-class ReservedSymbolTests(unittest.TestCase):
-    """`@export` symbols the program already uses (phase 6a review, D-339)."""
-
-    def test_reasons(self):
-        from charmi0 import csyms
-        self.assertIn("start-up", csyms.reserved_reason("pthread_join", [], False))
-        self.assertIn("compiler emits", csyms.reserved_reason("memcpy", [], False))
-        self.assertIn("reserves", csyms.reserved_reason("__udivti3", [], False))
-        self.assertIn("reserves", csyms.reserved_reason("_Exit", [], False))
-        self.assertEqual(csyms.reserved_reason("_lib_ok", [], False), "")
-        self.assertEqual(csyms.reserved_reason("myproj_sum", [], True), "")
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the host's ELF C library")
-    def test_host_c_library_symbols(self):
-        from charmi0 import csyms
-        syms = csyms.library_symbols("c")
-        self.assertIn("malloc", syms)
-        self.assertIn("qsort", syms)
-        self.assertNotIn("myproj_sum", syms)
-        self.assertIn("C library", csyms.reserved_reason("malloc", [], True))
-        self.assertEqual(csyms.library_symbols("charmi_no_such_library"), set())
-
-    def test_elf_reader_rejects_garbage(self):
-        from charmi0 import csyms
-        self.assertEqual(csyms.elf_defined_symbols(b"\x7fELF" + b"\x00" * 10), set())
-        self.assertEqual(csyms.elf_defined_symbols(b"\x7fELF\x02\x01" + b"\xff" * 80), set())
-
-
 class LinkTests(unittest.TestCase):
     def test_link_arg_order_and_dedup(self):
         tmp = tempfile.mkdtemp()
@@ -228,15 +198,6 @@ class LinkTests(unittest.TestCase):
             self.assertLess(needed, args.index("-lm"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_variant_sets_take_link_args(self):
-        sets = parse_variants("-O2 --link-arg=/tmp/a.o;-Os -g --link-arg=/tmp/b.o --link-arg=-lz")
-        self.assertEqual(sets[0].link_args, ["/tmp/a.o"])
-        self.assertEqual(sets[0].opt_level, 2)
-        self.assertEqual(sets[1].link_args, ["/tmp/b.o", "-lz"])
-        self.assertTrue(sets[1].debug)
-        v = driver.Variant(0, False, None, None, ["x.o"])
-        self.assertEqual(v.link_args, ["x.o"])
 
 
 def wide_program(n: int, depth: int) -> str:

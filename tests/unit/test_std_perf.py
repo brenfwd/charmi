@@ -50,8 +50,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from charmi0 import codegen, driver  # noqa: E402
-from charmi0.diagnostics import Diagnostics  # noqa: E402
 from tests.procs import performance  # noqa: E402
 
 # MB/s floors (expected speed is several times higher).
@@ -169,11 +167,6 @@ class Tmp(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return exe
 
-    def check(self, text: str) -> list[str]:
-        diags = Diagnostics()
-        driver.compile_file(self.write(text), driver.Options(check_only=True), diags)
-        return [d.code for d in diags.items if d.severity == "error"]
-
 
 class Throughput(Tmp):
     def test_hash_throughput(self) -> None:
@@ -204,62 +197,7 @@ class Throughput(Tmp):
         self.assertLess(best, 1.0)
 
 
-class IrChecks(Tmp):
-    def optimized(self, level: int = 2) -> tuple[str, dict[str, int]]:
-        path = self.write(IR_PROGRAM)
-        ll = os.path.join(self.tmp, "pre.ll")
-        exe = os.path.join(self.tmp, "prog")
-        r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o", exe],
-                           cwd=ROOT, capture_output=True, text=True, timeout=900)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(ll) as fh:
-            text = fh.read()
-        opts = codegen.Options(opt_level=level)
-        tm = codegen.create_target_machine(opts)
-        mod = codegen.parse_and_verify(text)
-        codegen.optimize(mod, tm, level)
-        _obj, report = codegen.emit_capturing_stderr(tm, mod)
-        frames: dict[str, int] = {}
-        codegen.parse_frame_sizes(report, frames)
-        mod2 = codegen.parse_and_verify(text)
-        codegen.optimize(mod2, tm, level)
-        return str(mod2), frames
-
-    def test_rotations_are_funnel_shifts_and_ilog2_uses_ctlz(self) -> None:
-        ir, frames = self.optimized()
-        # LLVM canonicalizes a rotate right by a constant to `fshl` as well
-        self.assertTrue("llvm.fshl.i32" in ir or "llvm.fshr.i32" in ir)
-        self.assertNotIn("std.math.rotl", ir)
-        self.assertNotIn("std.math.rotr", ir)
-        self.assertIn("llvm.ctlz.i64", ir)
-        self.assertIn("llvm.bswap", ir)
-
-    def test_hasher_frames_are_small(self) -> None:
-        # -O0 keeps every update / finish frame (at -O2 they are inlined)
-        _ir, frames = self.optimized(0)
-        seen = set()
-        for name, size in frames.items():
-            if name.endswith(".update") or name.endswith(".finish"):
-                seen.add(name)
-                self.assertLess(size, 1024, "%s: %d bytes" % (name, size))
-        for h in ("Sha1", "Sha256", "Md5"):
-            for fn in ("update", "finish"):
-                self.assertTrue(any(n.endswith(h + "." + fn) for n in seen), "no %s.%s frame in %s" % (h, fn, sorted(frames)))
-
-
 class CompileSide(Tmp):
-    def test_import_budget(self) -> None:
-        def timed(text: str) -> float:
-            best = float("inf")
-            for _ in range(5):
-                start = time.process_time()
-                self.assertEqual(self.check(text), [])
-                best = min(best, time.process_time() - start)
-            return best
-
-        plain = timed("pub fn main() void {}\n")
-        with_import = timed("import std.math\nimport std.hash\npub fn main() void {}\n")
-        self.assertLess(with_import - plain, 3.0)
 
     def test_crc_table_is_one_static_global(self) -> None:
         text = """
@@ -280,29 +218,6 @@ pub fn main() i32 { (a() ^ b() ^ c()).truncate(i32) }
             ir = fh.read()
         tables = [ln for ln in ir.splitlines() if ln.startswith("@.static") and "[1024 x i8]" in ln]
         self.assertEqual(len(tables), 1, "\n".join(tables))
-
-    def test_const_digests_of_a_kilobyte(self) -> None:
-        body = "x" * 1024
-        text = """
-import std.hash
-const S = "%s"
-const A = hash.sha256.digest(S)
-const B = hash.md5.digest(S)
-pub fn main() i32 { (A[0] ^ B[0]).truncate(i32) as i32 }
-""" % body
-
-        def timed(src: str) -> float:
-            best = float("inf")
-            for _ in range(3):
-                start = time.process_time()
-                self.assertEqual(self.check(src), [])
-                best = min(best, time.process_time() - start)
-            return best
-
-        plain = timed("import std.hash\npub fn main() i32 { 0 }\n")
-        # The default eval quota is not exceeded (no C002: check() is clean)
-        # and the two digests take under 2 s on top of loading std.hash.
-        self.assertLess(timed(text) - plain, 2.0)
 
 
 COMPRESS = """
@@ -386,62 +301,6 @@ class Compress(Tmp):
         self.assertLess(sizes[1], len(zlib.compress(text, 6)) * 1.05)
         theirs = len(zlib.compress(corpus, 6))
         self.assertLess(sizes[2], theirs * 1.05, "corpus at level 6: %d vs zlib %d" % (sizes[2], theirs))
-
-    def test_import_budget(self) -> None:
-        def timed(text: str) -> float:
-            best = float("inf")
-            for _ in range(5):
-                start = time.process_time()
-                self.assertEqual(self.check(text), [])
-                best = min(best, time.process_time() - start)
-            return best
-
-        plain = timed("pub fn main() void {}\n")
-        with_import = timed("import std.compress\npub fn main() void {}\n")
-        self.assertLess(with_import - plain, 2.0)
-
-    def test_match_copy_calls_nothing(self) -> None:
-        src = """
-import std.collections.List
-import std.compress.inflate
-import std.heap
-pub fn main() i32 {
-    var out = List(u8).init(heap.page())
-    let r = inflate.decompress("\\x4b\\x4c\\x4a\\x06\\x22\\x00", &mut out, 100)
-    out.deinit()
-    match r { Ok(_) => 0, Err(_) => 1 }
-}
-"""
-        path = self.write(src)
-        ll = os.path.join(self.tmp, "pre.ll")
-        r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o",
-                            os.path.join(self.tmp, "p")], cwd=ROOT, capture_output=True, text=True, timeout=600)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(ll) as fh:
-            text = fh.read()
-
-        def body(ir: str, name: str) -> str | None:
-            i = ir.find("define")
-            while i >= 0:
-                end = ir.find("\n}", i)
-                head = ir[i:ir.find("\n", i)]
-                if name in head:
-                    return ir[i:end]
-                i = ir.find("\ndefine", end)
-                if i >= 0:
-                    i += 1
-            return None
-
-        pre = body(text, "inflate.copy_match")
-        self.assertIsNotNone(pre, "no copy_match in the emitted IR")
-        assert pre is not None
-        self.assertNotIn(" call ", pre)
-        tm = codegen.create_target_machine(codegen.Options(opt_level=2))
-        mod = codegen.parse_and_verify(text)
-        codegen.optimize(mod, tm, 2)
-        post = body(str(mod), "inflate.copy_match")
-        if post is not None:  # inlined into its caller otherwise
-            self.assertNotIn(" call ", post)
 
 
 CFB8 = """

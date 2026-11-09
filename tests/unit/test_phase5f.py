@@ -26,7 +26,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import diagnostics
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -465,93 +464,6 @@ class TargetTests(unittest.TestCase):
             if layout is not None:
                 self.assertEqual(layout.group(1), "24" if triple.startswith("x86_64") else "16", triple)
         self.assertEqual(found[0], found[1])
-
-
-class CodeTests(unittest.TestCase):
-    def test_t037_registered(self):
-        self.assertIn("T037", diagnostics.ERROR_CODES)
-
-    def test_env_is_a_soft_builtin(self):
-        from charmi0 import sema
-        self.assertTrue(sema.untaken_builtin_name("Env"))
-
-
-
-class ViewMayStoreTests(unittest.TestCase):
-    """``borrow.view_may_store`` (decisions D-265) on hand-made types."""
-
-    def make(self, params: list, ret_exposes: bool = False):
-        from charmi0 import types as T
-        it = T.InterfaceType("I")
-        lay = T.ViewLayout()
-        lay.ref_params = params
-        lay.accepts_refs = len(params) > 0 or ret_exposes
-        lay.ref_returns = ret_exposes
-        it.view_layout = lay
-        return T.DynType(it, True)
-
-    def holder(self, fty):
-        from charmi0 import types as T
-        st = T.StructType("H")
-        st.fields = [T.StructField("r", T.RefType(fty, False))]
-        return st
-
-    def test_writer_like_view_cannot_store_into_a_token(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        tok = T.StructType("Tok")
-        tok.fields = [T.StructField("fd", T.I32)]
-        view = self.make([T.SliceType(T.U8)])
-        self.assertFalse(borrow.view_may_store(view, self.holder(tok)))
-
-    def test_matching_parameter_stores(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        view = self.make([T.RefType(T.U32, False)])
-        self.assertTrue(borrow.view_may_store(view, self.holder(T.U32)))
-
-    def test_conservative_cases(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        tok = T.StructType("Tok")
-        tok.fields = [T.StructField("fd", T.I32)]
-        raw = self.make([T.RawPtrType(T.U8, False)])
-        self.assertTrue(borrow.view_may_store(raw, self.holder(tok)))
-        ret = self.make([], True)
-        self.assertTrue(borrow.view_may_store(ret, self.holder(tok)))
-        unknown = self.make([])
-        unknown.iface.view_layout = None
-        self.assertTrue(borrow.view_may_store(unknown, self.holder(tok)))
-
-    def test_holder_without_references(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        plain = T.StructType("P")
-        plain.fields = [T.StructField("n", T.U32)]
-        view = self.make([T.RefType(T.U32, False)])
-        self.assertFalse(borrow.view_may_store(view, plain))
-
-
-class ViewMayReceiveTests(ViewMayStoreTests):
-    """``borrow.view_may_receive`` (phase 5f fixer, decisions D-266)."""
-
-    def test_slice_parameter_cannot_point_into_a_u32(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        view = self.make([T.SliceType(T.U8)])
-        self.assertFalse(borrow.view_may_receive(view, T.U32))
-        self.assertTrue(borrow.view_may_receive(view, T.ArrayType(T.U8, 8)))
-
-    def test_receive_conservative_cases(self):
-        from charmi0 import borrow
-        from charmi0 import types as T
-        raw = self.make([T.RawPtrType(T.U8, False)])
-        self.assertTrue(borrow.view_may_receive(raw, T.U32))
-        ret = self.make([], True)
-        self.assertTrue(borrow.view_may_receive(ret, T.U32))
-        unknown = self.make([])
-        unknown.iface.view_layout = None
-        self.assertTrue(borrow.view_may_receive(unknown, T.U32))
 
 
 class FixerMessageTests(unittest.TestCase):

@@ -69,6 +69,7 @@ class _Diag:
     message: str
     span: _Span | None
     notes: list[str] = field(default_factory=list)
+    help: str = ""
 
 
 class _Diags:
@@ -104,7 +105,8 @@ class TmpCase(unittest.TestCase):
         """`check` in `rel` with a private package cache; the errors and warnings it prints, as objects."""
         env = dict(os.environ)
         env["XDG_CACHE_HOME"] = os.path.join(self.root, "xdg")
-        p = subprocess.run([*compiler.command(), "check", "--package-cache", self.cache, "--error-format=human"],
+        verb = ["check"] if mode == "build" else ["fetch"]
+        p = subprocess.run([*compiler.command(), *verb, "--package-cache", self.cache, "--error-format=human"],
                            cwd=os.path.join(self.root, rel), env=env, capture_output=True, text=True, timeout=300)
         items: list[_Diag] = []
         cur: _Diag | None = None
@@ -120,10 +122,19 @@ class TmpCase(unittest.TestCase):
                 cur.span = _Span(_File(m.group(1) if os.path.isabs(m.group(1)) else os.path.join(self.root, rel, m.group(1))),
                                  int(m.group(2)))
                 continue
-            m = re.match(r"^\s*= (?:note|help): (.*)$", line)
+            m = re.match(r"^\s*= (note|help): (.*)$", line)
             if m and cur is not None:
-                cur.notes.append(m.group(1))
+                if m.group(1) == "help":
+                    cur.help = m.group(2)
+                else:
+                    cur.notes.append(m.group(2))
         return _Graph(not any(d.severity == "error" for d in items)), _Diags(items, p.stderr)
+
+
+    def compile(self, rel: str = "app", entry: str = "src/main.charmi", tests: bool = False,
+                check_only: bool = True) -> tuple[None, _Diags]:
+        g, diags = self.resolve_deps(rel)
+        return None, diags
 
 
 class PathGraphTests(TmpCase):
@@ -245,6 +256,193 @@ class PathGraphTests(TmpCase):
         self.assertEqual(len(notes), 3, notes)
         self.assertTrue(g.ok)
         self.assertEqual(g.packages[0].roots, [os.path.normpath(os.path.join(self.root, "app", "../u/src"))])
+
+
+class GitCase(TmpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repos = os.path.join(self.root, "repos")
+        os.makedirs(self.repos)
+
+    def make_repo(self, name: str = "gl", version: str = "0.3.1", tag: str | None = "v1",
+                  files: dict[str, str] | None = None, deps_text: str = "") -> gitrepo.Repo:
+        content = {"charmi.toml": pkg_toml(name, version, deps_text),
+                   "src/g.charmi": "pub fn triple(x: i32) i32 { x *% 3 }\n"}
+        content.update(files or {})
+        return gitrepo.make_bare_repo(self.repos, name, content, tag)
+
+    def app_with(self, repo: gitrepo.Repo, ref: str = 'tag = "v1"', key: str = "gl", extra: str = "") -> None:
+        self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'{key} = {{ git = "{repo.url}", {ref}{extra} }}\n'),
+                    "app/src/main.charmi": f"import {key}.g\npub fn main() i32 {{ g.triple(2) }}\n"})
+
+    def lock_text(self) -> str:
+        with open(os.path.join(self.root, "app", "charmi.lock"), encoding="utf-8") as f:
+            return f.read()
+
+
+class GitFetchTests(GitCase):
+    def test_unreachable_rev_and_missing_refs_are_d009(self):
+        repo = self.make_repo()
+        repo.branch("tmp")
+        lost = repo.commit({"x": "x\n"}, "lost")
+        repo.reset(gitrepo.git(repo.work, "rev-parse", "HEAD~1"))
+        repo.branch("main")
+        repo.push()  # `lost` is only in the work tree
+        for ref in (f'rev = "{lost[:10]}"', 'tag = "nope"', 'branch = "nope"'):
+            self.app_with(repo, ref)
+            g, diags = self.resolve_deps(mode="fetch")
+            self.assertEqual([c for c, _ in codes(diags)], ["D009"], ref + diags.render("short"))
+            self.assertFalse(os.path.exists(os.path.join(self.root, "app", "charmi.lock")))
+
+    def test_a_bad_url_is_d009(self):
+        self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'gl = {{ git = "file://{self.root}/nothing.git", tag = "v1" }}\n'),
+                    "app/src/main.charmi": MAIN})
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertIn("cannot fetch the git dependency", diags.items[0].message)
+
+    def test_an_edited_lock_hash_is_a_hash_mismatch_for_builds(self):
+        repo = self.make_repo()
+        self.app_with(repo)
+        self.resolve_deps(mode="fetch")
+        lock = os.path.join(self.root, "app", "charmi.lock")
+        text = self.lock_text().replace('hash = "sha256:', 'hash = "sha256:0', 1)
+        with open(lock, "w", encoding="utf-8") as f:
+            f.write(text)
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertIn("different content hash", diags.items[0].message)
+        self.assertIn("charmi0 update gl", diags.items[0].help)
+
+    def test_reserved_and_overlong_names_are_refused(self):
+        cases = [(".charmi-pkg", "reserves"), (".charmi-pkg/x", "reserves"), (".CHARMI-PKG", "reserves"),
+                 ("src/" + "a" * 300 + ".charmi", "longer than 255")]
+        i = 0
+        for path, why in cases:
+            i += 1
+            name = "r" + str(i)
+            repo = gitrepo.make_bare_repo(self.repos, name, {"charmi.toml": pkg_toml(name), "src/a.charmi": ""},
+                                          "v1")
+            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo.work, input=b"x",
+                                  capture_output=True, env=gitrepo.clean_env(), check=True).stdout.decode().strip()
+            gitrepo.git(repo.work, "update-index", "--add", "--cacheinfo", "100644," + blob + "," + path)
+            gitrepo.git(repo.work, "commit", "-q", "-m", "odd")
+            gitrepo.git(repo.work, "tag", "-f", "v1")
+            repo.push()
+            self.app_with(repo, key=name)
+            g, diags = self.resolve_deps(mode="fetch")
+            self.assertEqual([c for c, _ in codes(diags)], ["D009"], path)
+            self.assertIn(why, diags.items[0].message)
+            self.assertIn("safe names", diags.items[0].help)
+            self.assertEqual([n for n in os.listdir(os.path.join(self.cache, "git", "src"))], [])
+
+    def test_symlinks_and_submodules_are_refused(self):
+        repo = gitrepo.make_bare_repo(self.repos, "sl", {"charmi.toml": pkg_toml("sl"), "src/a.charmi": ""},
+                                      "v1", symlinks={"src/link": "a.charmi"})
+        self.app_with(repo, key="sl")
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"], diags.render("short"))
+        self.assertIn("symbolic link", diags.items[0].message)
+        # A gitlink (mode 160000) entry.
+        sub = gitrepo.make_bare_repo(self.repos, "gk", {"charmi.toml": pkg_toml("gk"), "src/a.charmi": ""}, "v1")
+        gitrepo.git(sub.work, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",sub")
+        gitrepo.git(sub.work, "commit", "-q", "-m", "gitlink")
+        gitrepo.git(sub.work, "tag", "-f", "v1")
+        sub.push()
+        self.app_with(sub, key="gk")
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"], diags.render("short"))
+        self.assertIn("submodule", diags.items[0].message)
+
+    def test_git_ignores_user_configuration(self):
+        # insteadOf in a global config must not redirect the fetch.
+        cfg = os.path.join(self.root, "gitconfig")
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write(f'[url "file:///nowhere/"]\n\tinsteadOf = file://{self.repos}/\n')
+        saved = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = cfg
+        try:
+            repo = self.make_repo()
+            self.app_with(repo)
+            g, diags = self.resolve_deps(mode="fetch")
+            self.assertEqual(diags.items, [], diags.render("short"))
+        finally:
+            if saved is None:
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            else:
+                os.environ["GIT_CONFIG_GLOBAL"] = saved
+
+    def test_conflicting_urls_and_commits_are_d008(self):
+        r1 = self.make_repo("gl")
+        r2 = self.make_repo("gl2", files={"charmi.toml": pkg_toml("gl")})
+        self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'mid = {{ path = "../mid" }}\nother = {{ path = "../other" }}\n'),
+                    "app/src/main.charmi": MAIN,
+                    **lib("mid", deps_text=f'gl = {{ git = "{r1.url}", tag = "v1" }}\n'),
+                    **lib("other", deps_text=f'gl = {{ git = "{r2.url}", tag = "v1" }}\n')})
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D008"], diags.render("short"))
+        # The same repository at two refs that name different commits.
+        r1.branch("dev")
+        r1.commit({"x": "x\n"}, "two")
+        r1.push()
+        self.write(lib("other", deps_text=f'gl = {{ git = "{r1.url}", branch = "dev" }}\n'))
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D008"], diags.render("short"))
+        # ... and at two refs naming the same commit it is a diamond.
+        self.write(lib("other", deps_text=f'gl = {{ git = "{r1.url}", rev = "{gitrepo.git(r1.work, "rev-parse", "v1")}" }}\n'))
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual(diags.items, [], diags.render("short"))
+
+    def test_stale_and_missing_locks_are_d009_for_builds(self):
+        repo = self.make_repo()
+        self.app_with(repo)
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertIn("charmi0 fetch", diags.items[0].help)
+        self.assertEqual(diags.items[0].span.line, 6)
+        self.resolve_deps(mode="fetch")
+        g, diags = self.resolve_deps()
+        self.assertEqual(diags.items, [])
+        # A different requested ref, URL or a new name: stale.
+        self.app_with(repo, 'tag = "v2"')
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertIn("stale", diags.items[0].message)
+        self.app_with(repo, key="other")
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        # Not cached.
+        self.app_with(repo)
+        gitrepo.rmtree_force(os.path.join(self.cache, "git", "src"))
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertIn("not in the package cache", diags.items[0].message)
+
+    def test_a_malformed_lock_is_d009(self):
+        repo = self.make_repo()
+        self.app_with(repo)
+        self.write({"app/charmi.lock": "version = [\n"})
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        g, diags = self.resolve_deps(mode="fetch")
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+
+    def test_a_malformed_lock_is_reported_once(self):
+        r1 = self.make_repo("one")
+        r2 = self.make_repo("two")
+        self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'one = {{ git = "{r1.url}", tag = "v1" }}\n'
+                                                f'two = {{ git = "{r2.url}", tag = "v1" }}\n'),
+                    "app/src/main.charmi": MAIN, "app/charmi.lock": "version = [\n"})
+        g, diags = self.resolve_deps()
+        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+
+    def test_errors_in_a_git_dependency_name_the_package(self):
+        repo = self.make_repo(files={"src/g.charmi": "pub fn triple(x: i32) i32 { x * 3 }\n"})
+        self.app_with(repo)
+        self.resolve_deps(mode="fetch")
+        res, diags = self.compile()
+        self.assertEqual([c for c, _ in codes(diags)], ["P001"], diags.render("short"))
+        self.assertIn("git " + repo.url, " ".join(diags.items[0].notes))
 
 
 if __name__ == "__main__":

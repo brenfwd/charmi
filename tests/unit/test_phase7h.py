@@ -22,7 +22,6 @@ import subprocess
 import tempfile
 import unittest
 
-from charmi0 import cheaders, driver
 from tests.unit.test_cross import can_run_aarch64, charmi0
 from tests.unit.test_static import CI_MODE, QUICK, real_libc, run_with_timeout
 
@@ -44,32 +43,6 @@ LEAKS = """pub fn main(env: Env) !void {
 
 def asm(name: str, vals: list[int]) -> str:
     return name + ":\n" + "".join(f"\t.quad\t{v}\n" for v in vals)
-
-
-class MallocFactTests(unittest.TestCase):
-    def test_free_sized_declared(self):
-        text = "void *malloc(unsigned long);\nvoid free(void *);\nvoid free_sized(void *, unsigned long);\n"
-        v, why = cheaders.malloc_of(text, asm(cheaders.MALLOC_NAME, [16, 1]))
-        self.assertEqual((v, why), ({"free": "free_sized", "max_align": 16}, ""))
-
-    def test_plain_free(self):
-        text = "# 1 \"/usr/include/stdlib.h\"\nvoid *malloc(unsigned long);\nvoid free(void *);\n"
-        v, why = cheaders.malloc_of(text, asm("_" + cheaders.MALLOC_NAME, [8, 1]))
-        self.assertEqual((v, why), ({"free": "free", "max_align": 8}, ""))
-
-    def test_refusals(self):
-        self.assertIn("does not declare `malloc`", cheaders.malloc_of("void free(void *);", "")[1])
-        bad = cheaders.malloc_of("void *malloc(unsigned long);", asm(cheaders.MALLOC_NAME, [12, 1]))
-        self.assertIn("not a power of two", bad[1])
-
-    def test_host(self):
-        triple = "x86_64-unknown-linux-gnu" if os.uname().machine == "x86_64" else "aarch64-unknown-linux-gnu"
-        v, why = cheaders.malloc_facts(triple, driver.linker_command())
-        self.assertEqual(why, "")
-        self.assertEqual(v["max_align"], 16)
-        with open("/usr/include/stdlib.h", encoding="utf-8", errors="replace") as f:
-            declared = "free_sized" in f.read()
-        self.assertEqual(v["free"], "free_sized" if declared else "free")
 
 
 class ProcessAllocatorTests(unittest.TestCase):

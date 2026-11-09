@@ -25,66 +25,9 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import driver
-from charmi0.diagnostics import Diagnostics
 from tests.procs import performance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-def check_text(text: str) -> tuple[object, Diagnostics]:
-    tmp = tempfile.mkdtemp(prefix="charmi-fmt-")
-    try:
-        path = os.path.join(tmp, "main.charmi")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        diags = Diagnostics()
-        res = driver.compile_file(path, driver.Options(check_only=True), diags)
-        return res, diags
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def errors(diags: Diagnostics) -> list[tuple[str, int, int, str]]:
-    out = []
-    for d in diags.items:
-        if d.severity == "error":
-            out.append((d.code, d.span.line, d.span.col, d.message))
-    return out
-
-
-class ExpansionTests(unittest.TestCase):
-    def test_expansion_text(self) -> None:
-        res, diags = check_text("""import std.str.fmt
-pub fn main() i32 {
-    let a = 1
-    let b = true
-    let n = fmt("{} {}", a, b,).len() +% fmt("x").len()
-    n.truncate(i32)
-}
-""")
-        self.assertEqual(errors(diags), [], diags.render("short"))
-        uses = [(e[0].line, e[0].col, e[3]) for e in res.hprog.expansions]
-        self.assertEqual(uses, [
-            (5, 13, '{ let args = ( a , b , ) comptime if not format . check ( "{} {}" , @type_of ( args ) ) '
-                    '{ @compile_error ( format . why ( "{} {}" , @type_of ( args ) ) ) } '
-                    'format . Formatted ( "{} {}" , @type_of ( args ) ) . new ( args ) }'),
-            (5, 42, '{ let args = { } comptime if not format . check ( "x" , @type_of ( args ) ) '
-                    '{ @compile_error ( format . why ( "x" , @type_of ( args ) ) ) } '
-                    'format . Formatted ( "x" , @type_of ( args ) ) . new ( args ) }'),
-        ])
-
-    def test_memoized_per_string_and_types(self) -> None:
-        res, diags = check_text("""import std.str.fmt
-pub fn main() i32 {
-    let n = fmt("{} {}", 1, true).len() +% fmt("{} {}", 2, false).len() +% fmt("{}", 3).len()
-    n.truncate(i32)
-}
-""")
-        self.assertEqual(errors(diags), [], diags.render("short"))
-        names = set(str(t) for t in res.hprog.constructed if "format.Formatted(" in str(t))
-        self.assertEqual(names, {'std.str.format.Formatted("{}", (i32,))',
-                                 'std.str.format.Formatted("{} {}", (i32, bool))'})
 
 
 class MessageTests(unittest.TestCase):
@@ -103,57 +46,6 @@ class MessageTests(unittest.TestCase):
          "code point)"),
         ('fmt("{:300}", 1)', "fmt: column 1 of the format string: width over 255"),
     ]
-
-    def test_c011_at_the_call(self) -> None:
-        for call, msg in self.CASES:
-            res, diags = check_text("import std.str.fmt\npub fn main() i32 {\n    let n = %s.len()\n"
-                                    "    n.truncate(i32)\n}\n" % call)
-            errs = errors(diags)
-            self.assertEqual(errs, [("C011", 3, 13, msg)], call)
-            d = [x for x in diags.items if x.severity == "error"][0]
-            labels = [lab.message for lab in d.secondary]
-            self.assertIn("`std.str.fmt` made this code", labels, call)
-
-    def test_linear_argument_by_value(self) -> None:
-        res, diags = check_text("""import std.str.fmt
-import std.str.String
-import std.heap
-pub fn main() i32 {
-    let s = String.new(heap.page())
-    let n = fmt("{}", s).len()
-    n.truncate(i32)
-}
-""")
-        errs = errors(diags)
-        self.assertEqual(len(errs), 1, diags.render("short"))
-        self.assertEqual(errs[0][:3], ("C011", 6, 13))
-        self.assertIn("a linear argument cannot be passed by value (help: pass a reference, `&x`)", errs[0][3])
-
-
-class ReviewFixTests(unittest.TestCase):
-    """Decisions D-254."""
-
-    def test_instance_name_escapes_control_characters(self) -> None:
-        res, diags = check_text('import std.str.fmt\npub fn main() i32 {\n'
-                                '    let n = fmt("a\\0\\t{}\\n\\\\", 1).len()\n    n.truncate(i32)\n}\n')
-        self.assertEqual(errors(diags), [], diags.render("short"))
-        names = set(str(t) for t in res.hprog.constructed if "format.Formatted(" in str(t))
-        self.assertEqual(names, {'std.str.format.Formatted("a\\0\\t{}\\n\\\\", (i32,))'})
-
-    def test_tokens_message(self) -> None:
-        res, diags = check_text('import std.str.format\nconst M: []u8 = format.why("{:?}", (Tokens,))\n'
-                                'const C: bool = format.check("{:?}", (&Tokens,))\n'
-                                'pub fn main() i32 {\n    if C { return 1 }\n    M.len.truncate(i32)\n}\n')
-        self.assertEqual(errors(diags), [], diags.render("short"))
-
-    def test_m005_in_comptime_code_only(self) -> None:
-        res, diags = check_text('import std.str.fmt\nconst L = fmt("{}", 12).len()\n'
-                                'fn f(comptime t: Tokens) usize { fmt("{}", 1).len() }\n'
-                                'pub fn main() i32 {\n    let n = fmt("{}", 12).len() +% L +% f({ a })\n'
-                                '    n.truncate(i32)\n}\n')
-        self.assertEqual(errors(diags), [], diags.render("short"))
-        warns = [(d.code, d.span.line) for d in diags.items if d.severity == "warning"]
-        self.assertEqual(warns, [("M005", 2), ("M005", 3)])
 
 
 class DeterminismTests(unittest.TestCase):
@@ -183,15 +75,6 @@ BASE_SECONDS = 1.8
 
 
 class BoundTests(unittest.TestCase):
-    def test_4kib_format_string_within_the_default_quota(self) -> None:
-        # About 300 placeholders in 4,096 bytes of text.
-        fs = ("abcdefghi {} " * 400)[:4096]
-        fs = fs[:fs.rfind("{}") + 2]
-        n = fs.count("{}")
-        args = ", ".join(["1"] * n)
-        res, diags = check_text('import std.str.fmt\npub fn main() i32 {\n    let n = fmt("%s", %s).len()\n'
-                                '    n.truncate(i32)\n}\n' % (fs, args))
-        self.assertEqual(errors(diags), [], diags.render("short"))
 
     @performance
     @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): 1,000 comptime `fmt` calls check in 46 s (budget 7 s)

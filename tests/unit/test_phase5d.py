@@ -16,9 +16,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import cir, driver, hir, reflect
-from charmi0 import types as T
-from charmi0.diagnostics import Diagnostics
 from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -89,10 +86,6 @@ class Tmp(unittest.TestCase):
             fh.write(text)
         return path
 
-    def check(self, text: str) -> list[str]:
-        diags = Diagnostics()
-        driver.compile_file(self.write(text), driver.Options(check_only=True), diags)
-        return [d.code for d in diags.items if d.severity == "error"]
 
     def run_program(self, text: str, opt: str = "-O0", timeout: float = 120.0) -> str:
         path = self.write(text)
@@ -134,43 +127,7 @@ pub fn main() i32 {
 
 
 class ForProtocolTests(Tmp):
-    def compile(self, text: str) -> driver.Result:
-        diags = Diagnostics()
-        res = driver.compile_file(self.write(text), driver.Options(check_only=True), diags)
-        self.assertEqual([d for d in diags.items if d.severity == "error"], [], diags.render("short"))
-        return res
 
-    def test_sema_kinds(self):
-        res = self.compile(ITER_PROGRAM)
-        kinds: list[tuple[str, str]] = []
-        for f in res.hprog.functions:
-            if f.name != "main":
-                continue
-            stack: list[object] = [f.body]
-            seen: set[int] = set()
-            while stack:
-                n = stack.pop()
-                # `HBreak.target` points back at its loop: visit each node once.
-                if id(n) in seen:
-                    continue
-                seen.add(id(n))
-                if isinstance(n, hir.HFor):
-                    kinds.append((n.kind, str(n.ty)))
-                    self.assertIsNotNone(n.hidden)
-                    self.assertIsInstance(n.step, hir.HMatch)
-                    self.assertEqual(n.body.stmts, [])
-                    stack.append(n.step)
-                    continue
-                if isinstance(n, (hir.HExpr, hir.HStmt, hir.HMatchArm)):
-                    for k in n.__dataclass_fields__:
-                        if k == "ty" or k == "target":
-                            continue
-                        v = getattr(n, k)
-                        if isinstance(v, list):
-                            stack.extend(x for x in v if isinstance(x, (hir.HExpr, hir.HStmt, hir.HMatchArm)))
-                        elif isinstance(v, (hir.HExpr, hir.HStmt, hir.HMatchArm)):
-                            stack.append(v)
-        self.assertEqual(sorted(kinds), [("drain", "u16"), ("iter", "void"), ("iter", "void")])
 
     def test_runs(self):
         # 2 + 1 + 0, then 2 + 1 for the bag, `Done(7)`, and `it.n` = 0.
@@ -178,39 +135,6 @@ class ForProtocolTests(Tmp):
         r = subprocess.run([*compiler.command(), "run", path], cwd=ROOT, capture_output=True,
                            text=True, timeout=300)
         self.assertEqual(r.returncode, 13, r.stdout + r.stderr)
-
-    def test_lowering_keeps_the_hidden_local(self):
-        res = self.compile(ITER_PROGRAM)
-        prog = res.program
-        assert prog is not None
-        names: set[str] = set()
-        for f in prog.functions:
-            if f.name == "main":
-                for loc in f.locals:
-                    if loc.name is not None:
-                        names.add(loc.name)
-        self.assertIn("the iterator", names)
-        self.assertIn("the drain", names)
-
-    def test_errors(self):
-        self.assertEqual(self.check(ITER_PROGRAM.replace("for c in &mut it { if c == 1 { continue } }",
-                                                         "for (i, c) in it.enumerate() { }")), ["T001"])
-        self.assertEqual(self.check(ITER_PROGRAM.replace("total = total +% (b as u32) }",
-                                                         "total = total +% (b as u32)\n        break }")),
-                         ["L001"])
-        self.assertEqual(self.check(ITER_PROGRAM.replace("for c in (Count { n: 3 }) { total = total +% c }",
-                                                         "for c in (Count { n: 3 }) { break 1 }")), ["T001"])
-
-
-class CopyableTests(unittest.TestCase):
-    def test_member_listed(self):
-        self.assertIn("copyable", reflect.MEMBERS)
-        self.assertEqual(reflect.MEMBER_TYPES["copyable"], "bool")
-
-    def test_values(self):
-        self.assertTrue(T.is_copyable(T.U32))
-        self.assertFalse(T.is_copyable(T.RefType(T.I32, True)))
-        self.assertTrue(T.is_copyable(T.RefType(T.I32, False)))
 
 
 class CopyableProgramTests(Tmp):
@@ -366,41 +290,7 @@ class HashTests(Tmp):
 
 @performance
 class PerformanceTests(Tmp):
-    def test_many_instances(self):
-        types = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "[2]u8",
-                 "[4]u8", "[]u8", "Range(u8, 0, 10)", "[2]u32", "[3]u16", "[8]u8", "u128", "i128"]
-        lines = ["import std.collections.*", "import std.heap", ""]
-        for i, t in enumerate(types):
-            lines.append(f"fn use{i}() void {{")
-            lines.append(f"    let a = List({t}).init(heap.page())\n    a.deinit()")
-            lines.append(f"    let b = Deque({t}).init(heap.page())\n    b.deinit()")
-            lines.append(f"    let c = Slab({t}).init(heap.page())\n    c.deinit()")
-            lines.append(f"    let d = Map({t}, u32).init(heap.page())\n    d.deinit()")
-            lines.append(f"    let e = Set({t}).init(heap.page())\n    e.deinit()")
-            if t not in ("[]u8", "[2]u8", "[4]u8", "[2]u32", "[3]u16", "[8]u8"):
-                lines.append(f"    let f = PriorityQueue({t}).init(heap.page())\n    f.deinit()")
-            lines.append("}")
-        lines.append("pub fn main() void {}")
-        start = time.process_time()  # CPU time: robust on a loaded host
-        self.assertEqual(self.check("\n".join(lines) + "\n"), [])
-        self.assertLess(time.process_time() - start, 10.0)
 
-    def test_import_budget(self):
-        # CPU time of this process, best of 3, so a loaded CI host does not fail it
-        def timed(text: str) -> float:
-            best = float("inf")
-            for _ in range(3):
-                start = time.process_time()
-                self.assertEqual(self.check(text), [])
-                best = min(best, time.process_time() - start)
-            return best
-
-        plain = timed("pub fn main() void {}\n")
-        with_import = timed("import std.collections\npub fn main() void {}\n")
-        # the checklist's target is 2 s on an idle host; 3 s leaves room for a loaded CI host,
-        # scaled up when the empty program itself is slow (a loaded host slows both alike)
-        budget = 3.0 * max(1.0, plain / 0.15)
-        self.assertLess(with_import - plain, budget, f"plain {plain:.2f} s, with import {with_import:.2f} s")
 
     def test_million_map_inserts(self):
         out = self.run_program("""

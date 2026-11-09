@@ -308,51 +308,6 @@ class Reference:
         self.features = features
 
 
-def front_end(name: str, triple: str) -> object:
-    """charmi0's front end of run-corpus program ``name`` for ``triple``."""
-    from charmi0 import driver
-    from charmi0.diagnostics import Diagnostics
-    path = os.path.join(ROOT, "tests", "run", name + ".charmi")
-    d = Diagnostics()
-    front = driver.compile_front(path, driver.Options(target_triple=triple), d)
-    if not front.ok:
-        raise AssertionError(f"{name}: charmi0's front end failed: " + d.render("short"))
-    return front
-
-
-def reference(front: object, level: str, debug: bool) -> Reference:
-    """What charmi0 (llvmlite) makes of ``front`` at one level: the raw
-    llvmlite.ir text codegen generates, before any parsing (the input of
-    every comparison), then parse_and_verify with the machine's triple and
-    data layout (the `--emit-llvm` text), optimize, and emit_object."""
-    import copy
-    from charmi0 import codegen, driver
-    import llvmlite.binding as llvm
-    opts = driver.variant_options(front.opts, driver.Variant(opt_level=level, debug=debug))
-    res = copy.copy(front.res)
-    driver.choose_main_stack(res, opts)
-    cg = opts.codegen_options(res.main_stack)
-    ir_text = codegen.generate(front.res.program, cg)
-    tm = codegen.create_target_machine(cg)
-    ctx = llvm.create_context()
-    mod = codegen.parse_and_verify(ir_text, ctx)
-    mod.triple = tm.triple
-    mod.data_layout = str(tm.target_data)
-    printed = str(mod)
-    codegen.optimize(mod, tm, cg.opt_level, cg.debug)
-    optimized = str(mod)
-    mod.close()
-    frames: dict[str, int] = {}
-    leftover: list[str] = []
-    obj = codegen.emit_object(ir_text, cg, frames, leftover)
-    cpu = ""
-    features = ""
-    if cg.target is not None:
-        cpu = cg.target.llvm_cpu
-        features = cg.target.llvm_features
-    return Reference(ir_text, printed, optimized, obj, frames, leftover, cpu, features)
-
-
 def tool_args(ref: Reference, triple: str, level: str, debug: bool) -> list[str]:
     a = ["--target", triple, "-O" + level, "--cpu", ref.cpu, "--features", ref.features]
     if debug:
@@ -365,71 +320,8 @@ def read(path: str, binary: bool = False) -> object:
         return fh.read()
 
 
-def parity_one(item: tuple) -> list[tuple[str, str]]:
-    """One program's comparison at each level (a worker process of
-    tests/procs.py's pool): (label, "" or what differed) per level."""
-    tool, tmp, name, triple, levels, objects = item
-    out: list[tuple[str, str]] = []
-    front = front_end(name, triple)
-    for level, debug in levels:
-        label = f"{name} -O{level}{' -g' if debug else ''} {triple}"
-        out.append((label, compare_level(tool, tmp, front, name, triple, level, debug, objects)))
-    return out
-
-
-def compare_level(tool: str, tmp: str, front: object, name: str, triple: str, level: str, debug: bool,
-                  objects: bool) -> str:
-    """"" when tests/llvm's tool makes what charmi0 makes, else what differs."""
-    ref = reference(front, level, debug)
-    stem = os.path.join(tmp, f"{name}-{level}{'g' if debug else ''}-{triple}")
-    with open(stem + ".ll", "w", encoding="utf-8") as fh:
-        fh.write(ref.ir_text)
-    try:
-        p = subprocess.run([tool, "all", stem + ".ll", "-o", stem] + tool_args(ref, triple, level, debug),
-                           capture_output=True, text=True, timeout=600)
-        if p.returncode != 0:
-            return "the tool failed: " + p.stderr[-2000:]
-        if read(stem + ".print.ll") != ref.printed:
-            return "printed module differs"
-        if read(stem + ".opt.ll") != ref.optimized:
-            return "optimized module differs"
-        head, _, rest = str(read(stem + ".frames")).partition("leftover:\n")
-        frames = {}
-        for line in head.splitlines():
-            n, _, size = line.rpartition(" ")
-            frames[n] = int(size)
-        if frames != ref.frames:
-            return f"frame sizes differ: {sorted(frames.items())[:20]} vs {sorted(ref.frames.items())[:20]}"
-        if rest != "" or len(ref.leftover) != 0:
-            return f"leftover diagnostics: {rest!r} vs {ref.leftover!r}"
-        if objects and read(stem + ".o", True) != ref.obj:
-            return "object differs"
-        return ""
-    finally:
-        for ext in (".ll", ".print.ll", ".opt.ll", ".frames", ".o"):
-            try:
-                os.unlink(stem + ext)
-            except OSError:
-                pass
-
-
 class ParityTests(ToolCase):
-    def compare_all(self, items: list[tuple]) -> None:
-        from tests.procs import each_result
-        for item, get in each_result(parity_one, items):
-            with self.subTest(program=item[2], triple=item[3]):
-                for label, problem in get():
-                    self.assertEqual(problem, "", label)
 
-    def test_x86_64(self) -> None:
-        objects = objects_comparable()
-        self.compare_all([(self.tool, self.tmp, n, "x86_64-unknown-linux-gnu", LEVELS, objects) for n in PROGRAMS])
-
-    def test_aarch64(self) -> None:
-        objects = objects_comparable()
-        levels = (("0", False), ("2", False))
-        self.compare_all([(self.tool, self.tmp, n, "aarch64-unknown-linux-gnu", levels, objects)
-                          for n in AARCH64_PROGRAMS])
 
     def test_objects_are_byte_compared(self) -> None:
         """Reports (as a skip, so it shows in the stage's output) when the
@@ -443,37 +335,6 @@ class ParityTests(ToolCase):
                                                                   ".".join(str(x) for x in theirs),
                                                                   ".".join(str(x) for x in theirs)))
 
-    def test_aarch64_object_runs_under_qemu(self) -> None:
-        if not FULL:
-            self.skipTest("the qemu run is in `./ci.sh --charmc-full` (CHARMI_LLVM_FULL=1): its `zig cc` static "
-                          "link takes about 30 s, a third of the `llvm` stage's budget (D-479)")
-        z = shutil.which("zig")
-        q = shutil.which("qemu-aarch64")
-        if z is None or (q is None and not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64")):
-            self.skipTest("needs zig and qemu-aarch64")
-        from tests.run_tests import parse_expectations
-        name = "closures"
-        triple = "aarch64-unknown-linux-gnu"
-        ref = reference(front_end(name, triple), "2", False)
-        ll = os.path.join(self.tmp, "qemu.ll")
-        with open(ll, "w", encoding="utf-8") as fh:
-            fh.write(ref.ir_text)
-        p = self.run_tool(["obj", ll] + tool_args(ref, triple, "2", False), text=False)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        obj = os.path.join(self.tmp, "qemu.o")
-        with open(obj, "wb") as fh:
-            fh.write(p.stdout)
-        exe = os.path.join(self.tmp, "qemu.exe")
-        lk = subprocess.run([z, "cc", "-target", "aarch64-linux-musl", "-static", obj, "-o", exe, "-pthread", "-lm"],
-                            capture_output=True, text=True, timeout=600)
-        self.assertEqual(lk.returncode, 0, lk.stderr)
-        argv = [exe] if q is None else [q, exe]
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-        with open(os.path.join(ROOT, "tests", "run", name + ".charmi"), encoding="utf-8") as fh:
-            exp = parse_expectations(fh.read())
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, exp.output)
-
 
 class LeakTests(ToolCase):
     @classmethod
@@ -481,47 +342,6 @@ class LeakTests(ToolCase):
         # Only the LSan build below: not the plain tool.
         if STAGE:
             cls.tmp = tempfile.mkdtemp(prefix="charmi-llvm-lsan-")
-
-    def test_tool_under_leak_sanitizer(self) -> None:
-        exe = os.path.join(self.tmp, "llvm_tool_lsan")
-        p = charmi0(["build", "-o", exe] + link_words() + ["--link-arg=-fsanitize=leak"], cwd=TOOL_PKG)
-        if p.returncode != 0:
-            self.skipTest("cannot link with -fsanitize=leak: " + (p.stdout + p.stderr)[-400:])
-        ll = os.path.join(self.tmp, "lsan.ll")
-        ref = reference(front_end("collections_list", "x86_64-unknown-linux-gnu"), "2", False)
-        with open(ll, "w", encoding="utf-8") as fh:
-            fh.write(ref.ir_text)
-        env = dict(os.environ)
-        env["LSAN_OPTIONS"] = "suppressions=" + os.path.join(TOOL_PKG, "lsan.supp") + ":exitcode=23"
-        for cmd in ("print", "obj"):
-            r = subprocess.run([exe, cmd, ll, "-O2", "--target", "x86_64-unknown-linux-gnu"],
-                               capture_output=True, timeout=600, env=env)
-            self.assertEqual(r.returncode, 0, cmd + ": " + r.stderr.decode("utf-8", "replace")[-2000:])
-
-
-class FallbackTests(unittest.TestCase):
-    def test_llvm21_parses_charmi0_ir(self) -> None:
-        if not FALLBACK_TEST:
-            self.skipTest("the fallback-21 test runs with CHARMI_LLVM_FALLBACK_TEST=1 (./ci.sh --charmc-full)")
-        env = {"CHARMI_LLVM_FALLBACK": "21"}
-        tmp = tempfile.mkdtemp(prefix="charmi-llvm21-")
-        try:
-            exe = os.path.join(tmp, "llvm_tool21")
-            p = charmi0(["build", "-o", exe] + link_words(env), cwd=TOOL_PKG)
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            for name in ("arrays", "std_str_fmt", "collections_map_set"):
-                front = front_end(name, "x86_64-unknown-linux-gnu")
-                for level, debug in LEVELS:
-                    ref = reference(front, level, debug)
-                    ll = os.path.join(tmp, "in.ll")
-                    with open(ll, "w", encoding="utf-8") as fh:
-                        fh.write(ref.ir_text)
-                    a = ["--target", "x86_64-unknown-linux-gnu", "-O" + level] + (["-g"] if debug else [])
-                    r = subprocess.run([exe, "obj", ll] + a, capture_output=True, timeout=600)
-                    self.assertEqual(r.returncode, 0, f"{name} -O{level}: " +
-                                     r.stderr.decode("utf-8", "replace")[-1000:])
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

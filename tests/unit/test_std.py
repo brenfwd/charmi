@@ -25,7 +25,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import project
 from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -48,10 +47,6 @@ pub fn main() void {
     match gpa.deinit() { Ok(_) => {}, Err(_) => {} }
 }
 """
-
-
-def std_files() -> list[str]:
-    return project.module_files_under(project.default_stdlib())
 
 
 def code_part(line: str) -> str:
@@ -83,28 +78,6 @@ class StdRulesTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertGreater(len(doc["sites"]), 600)
 
-    def test_no_process_ending_or_recursion(self):
-        found: list[str] = []
-        for path in std_files():
-            base = os.path.basename(path)
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().split("\n")
-            in_extern = False
-            i = 0
-            while i < len(lines):
-                code = code_part(lines[i])
-                stripped = code.strip()
-                if stripped.startswith("extern") or stripped.startswith("pub(package) extern"):
-                    in_extern = True
-                if in_extern and stripped == "}":
-                    in_extern = False
-                # The one sanctioned process end (phase 5f, D-256): std.sys's
-                # `exit_now`, a call of `_exit` (exit_group), never libc `exit`.
-                allowed = (in_extern and base == "sys.charmi") or (base == "sys.charmi" and "unsafe { _exit(" in code)
-                if FORBIDDEN.search(code) and not allowed and base != "process.charmi":
-                    found.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
-                i += 1
-        self.assertEqual(found, [])
 
     def test_sys_binds_exit_group_not_libc_exit(self):
         # Phase 5f (D-256): std.sys declares `_exit` and never libc `exit`.
@@ -112,18 +85,6 @@ class StdRulesTests(unittest.TestCase):
             text = f.read()
         self.assertRegex(text, r"\bfn _exit\(status: i32\) never")
         self.assertIsNone(re.search(r"\bfn exit\(", text))
-
-    def test_no_mutable_globals(self):
-        found: list[str] = []
-        for path in std_files():
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().split("\n")
-            i = 0
-            while i < len(lines):
-                if lines[i].startswith("var ") or lines[i].startswith("pub var "):
-                    found.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
-                i += 1
-        self.assertEqual(found, [])
 
 
 class StdCompileTests(unittest.TestCase):

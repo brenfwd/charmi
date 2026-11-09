@@ -43,7 +43,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from charmi0 import codegen  # noqa: E402
 
 CRYPTO_DIR = os.path.join(ROOT, "std", "crypto")
 
@@ -750,41 +749,6 @@ def branches_on_loads(body: str) -> list[str]:
         if m and loaded(m.group(1)):
             bad.append(line.strip())
     return bad
-
-
-class IrChecks(unittest.TestCase):
-    def test_eq_loop_and_secure_zero(self) -> None:
-        tmp = tempfile.mkdtemp(prefix="charmi-ctir-")
-        try:
-            path = os.path.join(tmp, "t.charmi")
-            with open(path, "w") as fh:
-                fh.write(IR_PROGRAM)
-            ll = os.path.join(tmp, "t.ll")
-            r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o",
-                                os.path.join(tmp, "t")], cwd=ROOT, capture_output=True, text=True, timeout=600)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            with open(ll) as fh:
-                text = fh.read()
-            tm = codegen.create_target_machine(codegen.Options(opt_level=2))
-            mod = codegen.parse_and_verify(text)
-            codegen.optimize(mod, tm, 2)
-            post = str(mod)
-            p = subprocess.run([os.path.join(tmp, "t"), "abc"], capture_output=True, text=True, timeout=60)
-            self.assertEqual(p.returncode, 0, p.stderr)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        eq = fn_body(post, "@charmi_ct_eq_probe(")
-        self.assertIsNotNone(eq)
-        assert eq is not None
-        self.assertIn("xor", eq)
-        self.assertEqual(branches_on_loads(eq), [], "a branch on loaded data in ct.eq")
-        naive = fn_body(post, "@charmi_naive_eq_probe(")
-        assert naive is not None
-        self.assertNotEqual(branches_on_loads(naive), [], "the control's early exit was not found")
-        # the volatile memset survives right before the free
-        wipe = fn_body(post, "wipe_and_free") or fn_body(post, "main")
-        assert wipe is not None
-        self.assertRegex(wipe, r"call void @llvm\.memset\.[^\n]*i1 true\)")
 
 
 # -- source rules ---------------------------------------------------------------

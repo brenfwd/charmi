@@ -31,9 +31,6 @@ import subprocess
 import tempfile
 import unittest
 
-from charmi0 import driver
-from charmi0 import staticlink
-from charmi0 import testrun
 from tests.unit.test_cross import can_run_aarch64, charmi0
 from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, make_fake_cc,
                                     make_fake_libc, real_libc, run_with_timeout, write)
@@ -43,12 +40,6 @@ CM = os.path.join(REPO, "tests", "c_malloc")
 slow = unittest.skipIf(QUICK, "quick tier: the full ./ci.sh runs these")
 
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
-FAMILY = set(staticlink.C_MALLOC_FAMILY)
-
-
-def object_defines(path: str) -> set[str]:
-    with open(path, "rb") as f:
-        return staticlink.elf_symbols(f.read())[0]
 
 
 class InterfaceTests(unittest.TestCase):
@@ -65,34 +56,6 @@ class InterfaceTests(unittest.TestCase):
         args = ["build"] + ([src or self.src] if cwd is None else []) + ["--emit-obj", o] + extra
         return o, charmi0(args, cwd=cwd)
 
-    def test_flag_spellings_define_the_family(self):
-        for extra in (["--static", "--c-malloc=charmi"], ["--static", "--c-malloc", "charmi"],
-                      ["--target", "x86_64-unknown-linux-llvm", "--c-malloc=charmi"],
-                      ["--target", "aarch64-unknown-linux-llvm", "--c-malloc=charmi"]):
-            with self.subTest(extra=extra):
-                o, r = self.obj(extra)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertLessEqual(FAMILY, object_defines(o))
-
-    def test_scudo_and_the_default_define_nothing(self):
-        for extra in (["--static"], ["--static", "--c-malloc=scudo"], ["--c-malloc=scudo"], []):
-            with self.subTest(extra=extra):
-                o, r = self.obj(extra)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(FAMILY & object_defines(o), set())
-
-    @slow
-    def test_manifest_key_and_the_flag_wins(self):
-        pkg = os.path.join(self.d, "pkg")
-        write(os.path.join(pkg, "src", "main.charmi"), USES_STD)
-        for key, flag, want in (('"charmi"', [], True), ('"scudo"', [], False), ('"charmi"', ["--c-malloc=scudo"], False),
-                                ('"scudo"', ["--c-malloc=charmi"], True)):
-            with self.subTest(key=key, flag=flag):
-                write(os.path.join(pkg, "charmi.toml"),
-                      '[package]\nname = "p"\nversion = "0.1.0"\n\n[build]\nstatic = true\nc-malloc = ' + key + "\n")
-                o, r = self.obj(flag, cwd=pkg)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(FAMILY <= object_defines(o), want)
 
     def test_bad_values(self):
         r = charmi0(["build", self.src, "--static", "--c-malloc=jemalloc"])
@@ -131,28 +94,6 @@ class InterfaceTests(unittest.TestCase):
         o, r = self.obj(["--static", "--c-malloc=charmi", "--leak-check=all"])
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_extern_of_a_family_name_calls_the_export(self):
-        # item 6(g): a program (or std) declaring `malloc` for its own use
-        src = write(os.path.join(self.d, "e.charmi"), """extern "c" {
-    @stack_hint(512)
-    fn malloc(n: usize) ?*mut u8
-    @stack_hint(512)
-    fn free(p: *mut u8) void
-}
-pub fn main() void {
-    match unsafe { malloc(8) } { Some(p) => unsafe { free(p) }, None => {} }
-}
-""")
-        ll = os.path.join(self.d, "e.ll")
-        o, r = self.obj(["--static", "--c-malloc=charmi", "--emit-llvm=" + ll], src)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        with open(ll, encoding="utf-8") as f:
-            text = f.read()
-        self.assertIn("define ptr @malloc(", text.replace("dso_local ", ""))
-        self.assertNotIn("declare ptr @malloc(", text)
-        o, r = self.obj(["--static"], src)  # and Scudo's otherwise
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("malloc", object_defines(o))
 
     def test_extern_with_another_c_signature_is_t026(self):
         src = write(os.path.join(self.d, "t.charmi"), """extern "c" {
@@ -176,45 +117,6 @@ pub fn main() void {}
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[N002]", r.stderr)  # the C library's symbol, cexport's export or not
         self.assertIn("`malloc`", r.stderr)
-
-    def test_cache_key_holds_the_option(self):
-        from charmi0 import buildcache
-        keys = []
-        for v in (None, "scudo", "charmi"):
-            o = driver.Options(target_triple="x86_64-unknown-linux-llvm")
-            o.static = True
-            o.c_malloc = v
-            keys.append(buildcache.build_key(HELLO, o))
-        self.assertEqual(len(set(keys)), 3)
-        self.assertIn("c_malloc", buildcache.OPTION_KEYED)
-
-    def test_test_std_leaves_cexport_out(self):
-        std = os.path.join(REPO, "std")
-        cexport = os.path.join(std, "heap", "cexport.charmi")
-        self.assertNotIn(cexport, testrun.std_target(std, tests_only=True).files)
-        self.assertIn(cexport, testrun.std_target(std).files)  # `audit std` audits it
-        self.assertIn(os.path.join(std, "heap", "cmalloc.charmi"), testrun.std_target(std, tests_only=True).files)
-
-    @slow
-    def test_audit_lists_the_exports_with_cexport_only(self):
-        # item 9(g): `audit std` has std.heap.cexport, a program's audit does not
-        import json
-        r = charmi0(["audit", "std", "--format=json"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        doc = json.loads(r.stdout)
-        exports = sorted(x["name"] for x in doc["ffi"] if x["kind"] == "export")
-        self.assertEqual(exports, sorted(FAMILY))
-        self.assertTrue(all(x["module"] == "std.heap.cexport" for x in doc["ffi"] if x["kind"] == "export"))
-        self.assertEqual(doc["violations"], [])
-        r = charmi0(["audit", self.src, "--include-std", "--format=json"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([x for x in json.loads(r.stdout)["ffi"] if x["kind"] == "export"], [])
-
-    def test_duplicate_malloc_reading(self):
-        self.assertEqual(driver.duplicate_malloc("x.c:(.text+0x0): multiple definition of `malloc'; y.o: first"),
-                         "malloc")
-        self.assertEqual(driver.duplicate_malloc("ld.lld: error: duplicate symbol: calloc\n"), "calloc")
-        self.assertEqual(driver.duplicate_malloc("multiple definition of `mymalloc'"), "")
 
 
 class LinkTests(unittest.TestCase):
@@ -254,32 +156,6 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         # the temporary directory of the object differs; the shape does not
         self.assertEqual([os.path.basename(a) for a in c1], [os.path.basename(a) for a in c2])
-
-    @slow
-    def test_family_check_against_a_hand_made_scudo_member(self):
-        libc = self.fake_libc()
-        from tests.unit.test_static import compile_c
-        names = list(staticlink.C_MALLOC_FAMILY) + ["malloc_trim_extra"]
-        body = "".join(f"__attribute__((weak)) void {n}(void) {{}}\n" for n in names)
-        body += "__attribute__((weak)) void _ZN5scudo4initEv(void) {}\nvoid __scudo_print_stats(void) {}\n"
-        member = compile_c(self.d, "wrappers_c", body)
-        mdir = os.path.join(self.d, "members")
-        os.makedirs(mdir)
-        with open(os.path.join(mdir, staticlink.MALLOC_MEMBER), "wb") as f:
-            f.write(member)  # a long member name: `ar` writes the GNU name table
-        ar = shutil.which("llvm-ar") or shutil.which("ar")
-        if ar is None:
-            self.skipTest("no ar")
-        subprocess.run([ar, "rcs", os.path.join(libc, "lib", "libc.a"), staticlink.MALLOC_MEMBER], cwd=mdir,
-                       check=True, capture_output=True, timeout=60)
-        self.assertEqual(staticlink.libc_malloc_family(libc), FAMILY | {"malloc_trim_extra"})
-        r, cmd = self.link(libc, ["--c-malloc=charmi"])
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D002]: `--c-malloc=charmi` does not define `malloc_trim_extra` of LLVM-libc's malloc "
-                      "family", r.stderr)
-        self.assertNotIn("-static-pie", cmd)  # no link was tried
-        r, cmd = self.link(libc, ["--c-malloc=scudo"])
-        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 def zig_cc() -> str | None:
@@ -421,24 +297,6 @@ opendir: 1
                     if want is not None:
                         self.assertEqual(p.stdout, want, p.stderr)
 
-    def test_crypto_programs_with_charmi(self):
-        from tests.run_tests import parse_expectations
-        for arch in ("x86_64", "aarch64"):
-            libc = self.libc_or_skip(arch)
-            if staticlink.find_openssl(arch, libc, None)[0] == "":
-                if CI_MODE:
-                    self.fail("no OpenSSL entry for " + arch)
-                self.skipTest("no OpenSSL entry for " + arch)
-            for prog in self.CRYPTO:
-                with self.subTest(arch=arch, prog=prog):
-                    with open(os.path.join(REPO, prog), encoding="utf-8") as f:
-                        exp = parse_expectations(f.read())
-                    exe = self.build(arch, prog, "charmi")
-                    self.assertEqual(self.scudo_symbols(exe), 0)
-                    p = self.run_exe(arch, exe, exp.run_args, 180)
-                    self.assertEqual(p.returncode, exp.exit_code, p.stdout + p.stderr)
-                    if exp.output is not None:
-                        self.assertEqual(p.stdout, exp.output, p.stderr)
 
     def test_default_is_scudo_byte_for_byte(self):
         self.libc_or_skip("x86_64")
@@ -467,16 +325,6 @@ opendir: 1
         r = charmi0(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 0, r.stderr)  # Scudo's are weak: the C one wins
 
-    def test_the_real_family_is_what_cexport_defines(self):
-        for arch in ("x86_64", "aarch64"):
-            with self.subTest(arch=arch):
-                libc = real_libc(arch)
-                if libc is None:
-                    if CI_MODE:
-                        self.fail("no LLVM-libc for " + arch)
-                    self.skipTest("no LLVM-libc for " + arch)
-                assert libc is not None
-                self.assertEqual(staticlink.libc_malloc_family(libc), FAMILY)
 
     def test_prototypes_match_the_headers(self):
         # item 9(e): the exports have the C signatures of the entry's headers

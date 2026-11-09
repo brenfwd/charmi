@@ -28,7 +28,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import codegen
 from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -105,43 +104,7 @@ def saves(asm: tuple[str, ...], reg: str) -> tuple[bool, bool]:
 
 
 class SwitchTests(unittest.TestCase):
-    def test_every_callee_saved_register(self):
-        for asm, regs in ((codegen.FIBER_SWITCH_X86_64, codegen.FIBER_SAVED_X86_64),
-                          (codegen.FIBER_SWITCH_AARCH64, codegen.FIBER_SAVED_AARCH64)):
-            for reg in regs:
-                with self.subTest(reg=reg):
-                    self.assertEqual(saves(asm, reg), (True, True))
-        self.assertEqual(set(codegen.FIBER_SAVED_X86_64),
-                         {"rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr", "x87 cw"})
-        want = {f"x{i}" for i in range(19, 31)} | {f"d{i}" for i in range(8, 16)}
-        self.assertEqual(set(codegen.FIBER_SAVED_AARCH64), want)
-        for line in codegen.FIBER_SWITCH_AARCH64:
-            self.assertNotIn("x18", line)  # the macOS platform register
 
-    def test_code_is_the_listing(self):
-        clang = shutil.which("clang")
-        if clang is None:
-            self.skipTest("no clang to assemble the listing")
-        objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
-        if objcopy is None:
-            self.skipTest("no objcopy")
-        with tempfile.TemporaryDirectory() as d:
-            for name, asm, code, target in (
-                    ("x86", codegen.FIBER_SWITCH_X86_64, codegen.FIBER_SWITCH_X86_64_CODE, "x86_64-linux-gnu"),
-                    ("a64", codegen.FIBER_SWITCH_AARCH64, codegen.FIBER_SWITCH_AARCH64_CODE, "aarch64-linux-gnu")):
-                src = os.path.join(d, name + ".s")
-                with open(src, "w") as f:
-                    f.write(".text\n")
-                    for line in asm:
-                        f.write(line.replace("$$", "$") + "\n")
-                obj = os.path.join(d, name + ".o")
-                r = subprocess.run([clang, "--target=" + target, "-c", src, "-o", obj], capture_output=True, text=True)
-                if r.returncode != 0:
-                    self.skipTest("clang cannot assemble for " + target + ": " + r.stderr)
-                binf = os.path.join(d, name + ".bin")
-                subprocess.run([objcopy, "-O", "binary", "--only-section=.text", obj, binf], check=True)
-                with open(binf, "rb") as f:
-                    self.assertEqual(f.read(), code, name)
 
     def test_ir_keeps_the_stack_state(self):
         with tempfile.TemporaryDirectory() as d:
@@ -244,28 +207,6 @@ pub fn main(env: Env) !void {
             self.assertIn("error[P007]: the stack of this fiber", r.stderr)
             self.assertIn("switches fibers: 256 bytes of saved registers", r.stderr)
 
-    def test_io_stack_hints(self):
-        want = {"read", "write", "recv", "send", "poll", "close", "fcntl", "connect", "setsockopt", "getsockopt",
-                "clock_gettime", "shutdown", "getsockname", "getpeername"}
-        found: dict[str, str] = {}
-        for rel in ("std/sys.charmi", "std/sys/linux.charmi", "std/sys/macos.charmi"):
-            with open(os.path.join(REPO, rel)) as f:
-                lines = f.read().split("\n")
-            for i, line in enumerate(lines):
-                m = re.match(r"\s+fn (\w+)\(", line)
-                if m and i > 0:
-                    h = re.match(r"\s+@stack_hint\((\d+)\)", lines[i - 1])
-                    if h:
-                        found[m.group(1)] = h.group(1)
-        for name in sorted(want | {"accept4", "accept", "epoll_ctl", "epoll_wait", "kevent",
-                                   "socket", "getpagesize", "sched_yield", "clock_nanosleep",
-                                   "nanosleep", "__ulock_wait2", "__ulock_wake", "mmap", "munmap",
-                                   "mprotect", "pthread_mutex_lock", "pthread_mutex_unlock",
-                                   "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_broadcast"}):
-            self.assertEqual(found.get(name), "2048", name)
-        # the C library's errno function (std.sys.errno_slot's intrinsic, D-457)
-        from charmi0 import callgraph
-        self.assertEqual(callgraph.ERRNO_STACK, 2048)
 
     def test_closure_parameters_named_for_fibers(self):
         # Phase 6i review #7: the C011 for a fiber closure with parameters

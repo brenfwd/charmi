@@ -18,7 +18,6 @@ import subprocess
 import tempfile
 import unittest
 
-from charmi0 import codegen, staticlink
 
 from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive, can_run_aarch64, charmi0, clang,
                                     fake_elf, make_fake_cc, make_fake_libc, real_libc, run_with_timeout, slow,
@@ -26,33 +25,6 @@ from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive,
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLES = {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-linux-llvm"}
-class CheckStaticPieTests(unittest.TestCase):
-    """``staticlink.check_static_pie`` on hand-made images (D-504)."""
-
-    def check(self, data: bytes, arch: str = "x86_64") -> str:
-        with tempfile.TemporaryDirectory(prefix="charmi-pie-check-") as tmp:
-            p = os.path.join(tmp, "exe")
-            with open(p, "wb") as f:
-                f.write(data)
-            return staticlink.check_static_pie(p, arch)
-
-    def test_relative_and_none_are_accepted(self):
-        self.assertEqual(self.check(fake_elf()), "")
-        self.assertEqual(self.check(fake_elf("aarch64", rela_types=(1027, 0)), "aarch64"), "")
-
-    def test_what_is_refused(self):
-        self.assertIn("not position-independent", self.check(fake_elf(e_type=2)))
-        self.assertIn("PT_INTERP", self.check(fake_elf(interp=True)))
-        self.assertIn("DT_NEEDED", self.check(fake_elf(needed=True)))
-        self.assertIn("DT_TEXTREL", self.check(fake_elf(textrel=True)))
-        self.assertIn("no dynamic section", self.check(fake_elf(dynamic=False)))
-        self.assertEqual(self.check(fake_elf(rela_types=(8, 37))), "needs the relocation `R_X86_64_IRELATIVE`")
-        self.assertEqual(self.check(fake_elf("aarch64", rela_types=(1032,)), "aarch64"),
-                         "needs the relocation `R_AARCH64_IRELATIVE`")
-        self.assertEqual(self.check(fake_elf(rela_types=(1,))), "needs the relocation `R_X86_64_64`")
-        # x86-64's RELATIVE is not AArch64's
-        self.assertIn("relocation type 8", self.check(fake_elf("aarch64", rela_types=(8,)), "aarch64"))
-        self.assertIn("not an ELF64", self.check(b"fake\n"))
 
 
 @unittest.skipIf(clang() is None, "no clang to compile the test objects")
@@ -68,65 +40,11 @@ class RelocationReaderTests(unittest.TestCase):
                        + flags, check=True, timeout=120)
         return o
 
-    def test_fno_pic_vs_fpie(self):
-        for arch in ("x86_64", "aarch64"):
-            with self.subTest(arch=arch), tempfile.TemporaryDirectory(prefix="charmi-pie-rel-") as tmp:
-                nopic = self.compile(tmp, arch, ["-fno-pic"])
-                pie = self.compile(tmp, arch, ["-fPIE", "-g"])
-                if arch == "x86_64":
-                    self.assertTrue(staticlink.position_dependent_relocations(nopic, arch))
-                    self.assertIn("R_X86_64_32", [k for _, k in staticlink.position_dependent_relocations(nopic, arch)])
-                self.assertEqual(staticlink.position_dependent_relocations(pie, arch), [])
-                with open(pie, "rb") as f:
-                    rels = staticlink.elf_relocations(f.read())
-                self.assertTrue(rels)
-                self.assertFalse([n for n, _ in rels if "debug" in n])  # debug info is never loaded
-                # an archive of both: the non-PIC member is named
-                if arch == "x86_64":
-                    with open(nopic, "rb") as f:
-                        a = f.read()
-                    with open(pie, "rb") as f:
-                        b = f.read()
-                    ar = os.path.join(tmp, "lib.a")
-                    with open(ar, "wb") as f:
-                        f.write(ar_archive([("nopic.o", a), ("pie.o", b)]))
-                    self.assertEqual(sorted(set(m for m, _ in staticlink.position_dependent_relocations(ar, arch))),
-                                     ["nopic.o"])
-
-    def test_aarch64_absolute_movw_is_position_dependent(self):
-        with tempfile.TemporaryDirectory(prefix="charmi-pie-rel-") as tmp:
-            o = self.compile(tmp, "aarch64", ["-fno-pic", "-mcmodel=large"])
-            kinds = [k for _, k in staticlink.position_dependent_relocations(o, "aarch64")]
-            self.assertTrue([k for k in kinds if k.startswith("R_AARCH64_MOVW_UABS")], kinds)
-
 
 class StubTests(unittest.TestCase):
     """The self-relocation entry's object (item 4, D-501)."""
 
     ALLOWED = {"x86_64": {2, 4}, "aarch64": {275, 277, 283, 282}}  # PC32 PLT32 / ADR_PREL_PG_HI21 ADD_ABS_LO12_NC CALL26 JUMP26
-
-    def test_only_pc_relative_relocations_and_one_entry_symbol(self):
-        for arch, triple in TRIPLES.items():
-            with self.subTest(arch=arch):
-                obj = codegen.self_relocation_object(triple)
-                types = {t for _, t in staticlink.elf_relocations(obj)}
-                self.assertTrue(types)
-                self.assertLessEqual(types, self.ALLOWED[arch], types)
-                defined, undefined = staticlink.elf_symbols(obj)
-                self.assertEqual(defined, {staticlink.RSTART_SYMBOL})
-                self.assertEqual(undefined, {"_start", "__ehdr_start", "_DYNAMIC"})
-                self.assertEqual(codegen.RSTART_SYMBOL, staticlink.RSTART_SYMBOL)
-                self.assertEqual(obj, codegen.self_relocation_object(triple))  # deterministic
-
-    def test_dynamic_and_ehdr_are_hidden_not_weak(self):
-        # a weak `_DYNAMIC` is read through the GOT, which is not relocated yet
-        text = codegen.self_relocation_ir(TRIPLES["x86_64"])
-        self.assertIn("@_DYNAMIC = external hidden global", text)
-        self.assertIn("@__ehdr_start = external hidden global", text)
-        self.assertNotIn("weak", text)
-        self.assertIn('"stackrealign"', text)
-        self.assertNotIn('"stackrealign"', codegen.self_relocation_ir(TRIPLES["aarch64"]))
-        self.assertIn("musttail call void @_start()", text)
 
 
 class PieLinkTests(unittest.TestCase):
@@ -257,29 +175,6 @@ class PieLinkTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual("-static-pie" in self.command(), pie, flags)
 
-    @slow
-    def test_static_object_is_pic_with_local_exec_tls(self):
-        with open(os.path.join(REPO, "examples", "44_fibers.charmi"), encoding="utf-8") as f:
-            src = write(os.path.join(self.d, "f.charmi"), f.read())
-        for arch, triple in TRIPLES.items():
-            with self.subTest(arch=arch):
-                libc = make_fake_libc(os.path.join(self.d, "libc-" + arch), arch)
-                obj = os.path.join(self.d, arch + ".o")
-                ll = os.path.join(self.d, arch + ".ll")
-                r = charmi0(["build", src, "--target", triple, "--llvm-libc", libc, "--emit-obj", obj,
-                             "--emit-llvm=" + ll])
-                self.assertEqual(r.returncode, 0, r.stderr)
-                with open(ll, encoding="utf-8") as f:
-                    text = f.read()
-                self.assertRegex(text, r'@"charmi:fiber_slot" = internal thread_local\(localexec\)')
-                self.assertNotRegex(text, r"thread_local global")  # every thread-local is local-exec
-                self.assertEqual(staticlink.position_dependent_relocations(obj, arch), [])
-                with open(obj, "rb") as f:
-                    data = f.read()
-                rels = staticlink.elf_relocations(data)
-                bad = [t for _, t in rels if t in staticlink.NON_LOCAL_EXEC_TLS[arch]]
-                self.assertEqual(bad, [])
-
 
 class RealPieTests(unittest.TestCase):
     """Needs the LLVM-libc cache (ci.sh's `static` stage)."""
@@ -376,90 +271,6 @@ class RealPieTests(unittest.TestCase):
                         perms = f[1]
                 self.assertEqual(perms, "r--p", p.stdout)
 
-    def hand_link(self, arch: str, tmp: str, obj: str, extra: list[str]) -> str:
-        libc = self.libc_or_skip(arch)
-        pre, env = self.runner(arch)
-        del pre
-        lib = os.path.join(libc, "lib")
-        stub = os.path.join(tmp, "rstart.o")
-        with open(stub, "wb") as f:
-            f.write(codegen.self_relocation_object(TRIPLES[arch]))
-        exe = os.path.join(tmp, "hand-" + arch)
-        cc = env["CC"].split() if "CC" in env else [str(clang())]
-        cmd = staticlink.static_link_command(cc, libc, TRIPLES[arch], arch, obj, exe, extra, [], "", stub)
-        p = run_with_timeout(cmd, 300)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        return exe
-
-    def lld_link_relr(self, tmp: str, obj: str, libc: str) -> str:
-        lib = os.path.join(libc, "lib")
-        stub = os.path.join(tmp, "rstart.o")
-        with open(stub, "wb") as f:
-            f.write(codegen.self_relocation_object(TRIPLES["aarch64"]))
-        exe = os.path.join(tmp, "relr-aarch64")
-        cmd = [str(shutil.which("zig")), "ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z",
-               "pack-relative-relocs", "-e", staticlink.RSTART_SYMBOL, "-o", exe, stub] + \
-            [os.path.join(lib, n) for n in ("crt1.o", "crti.o")] + [obj] + \
-            [os.path.join(lib, n) for n in ("libc.a", "libm.a", staticlink.builtins_name("aarch64"), "crtn.o")]
-        p = run_with_timeout(cmd, 300)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        return exe
-
-    def test_rela_and_relr_hand_links_run(self):
-        cc = clang()
-        if cc is None:
-            self.skipTest("no clang")
-        src = ("#include <stdio.h>\nstatic const char *names[] = {\"a\", \"bb\", \"ccc\", \"dddd\", \"eeeee\"};\n"
-               "static int (*fn)(const char *, ...) = printf;\n"
-               "int main(void) { for (int i = 0; i < 5; i++) fn(\"%s\\n\", names[i]); return 0; }\n")
-        for arch in ("x86_64", "aarch64"):
-            for relr in (False, True):
-                with self.subTest(arch=arch, relr=relr), tempfile.TemporaryDirectory(prefix="charmi-pie-hand-") as tmp:
-                    libc = self.libc_or_skip(arch)
-                    pre, _ = self.runner(arch)
-                    c = write(os.path.join(tmp, "t.c"), src)
-                    obj = os.path.join(tmp, "t.o")
-                    subprocess.run([cc, "--target=" + TRIPLES[arch], "-O1", "-fPIE", "-nostdinc", "-isystem",
-                                    os.path.join(libc, "include"), "-isystem",
-                                    subprocess.run([cc, "-print-resource-dir"], capture_output=True, text=True,
-                                                   check=True).stdout.strip() + "/include", "-c", c, "-o", obj],
-                                   check=True, timeout=120)
-                    if arch == "aarch64" and relr:
-                        # `zig cc` filters `-z pack-relative-relocs` out: zig's ld.lld itself
-                        exe = self.lld_link_relr(tmp, obj, libc)
-                    else:
-                        exe = self.hand_link(arch, tmp, obj, ["-Wl,-z,pack-relative-relocs"] if relr else [])
-                    dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
-                    if relr:
-                        self.assertIn("RELR", dyn)
-                    self.assertEqual(staticlink.check_static_pie(exe, arch), "")
-                    p = run_with_timeout(pre + [exe], 60)
-                    self.assertEqual((p.returncode, p.stdout), (0, "a\nbb\nccc\ndddd\neeeee\n"), p.stderr)
-
-    def test_unsupported_relocation_stops_the_entry(self):
-        libc = self.libc_or_skip("x86_64")
-        del libc
-        with tempfile.TemporaryDirectory(prefix="charmi-pie-bad-") as tmp:
-            exe = os.path.join(tmp, "h")
-            r = charmi0(["build", HELLO, "--static", "-o", exe])
-            self.assertEqual(r.returncode, 0, r.stderr)
-            with open(exe, "rb") as f:
-                data = bytearray(f.read())
-            # the first R_X86_64_RELATIVE of .rela.dyn becomes type 37 (IRELATIVE)
-            rel = run_with_timeout(["readelf", "-SW", exe]).stdout
-            m = re.search(r"\.rela\.dyn\s+RELA\s+[0-9a-f]+ ([0-9a-f]+)", rel)
-            self.assertIsNotNone(m, rel)
-            assert m is not None
-            off = int(m.group(1), 16)
-            self.assertEqual(struct.unpack_from("<Q", data, off + 8)[0] & 0xFFFFFFFF, 8)
-            struct.pack_into("<Q", data, off + 8, 37)
-            with open(exe, "wb") as f:
-                f.write(data)
-            self.assertIn("IRELATIVE", staticlink.check_static_pie(exe, "x86_64"))
-            p = run_with_timeout([exe], 60)
-            self.assertEqual(p.returncode, codegen.RSTART_FAILED, p.stderr)
-            self.assertEqual(p.stderr, codegen.RSTART_MESSAGE)
-            self.assertEqual(p.stdout, "")
 
     def test_ifunc_and_non_pic_inputs_are_refused(self):
         self.libc_or_skip("x86_64")

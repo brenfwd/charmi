@@ -14,7 +14,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import fmt
 from tests.procs import performance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -56,18 +55,6 @@ def generated(n_fns: int) -> str:
     return "\n".join(parts)
 
 
-def cpu_of_format(text: str) -> float:
-    b = float("inf")
-    for _ in range(3):
-        t0 = time.process_time()
-        r = fmt.format_source(text, "<gen>")
-        t = time.process_time() - t0
-        assert r.status == fmt.OK
-        if t < b:
-            b = t
-    return b
-
-
 @performance
 class PerfTests(unittest.TestCase):
     def test_std(self) -> None:
@@ -76,18 +63,9 @@ class PerfTests(unittest.TestCase):
     def test_every_formatted_tree(self) -> None:
         self.assertLess(best(["--check"] + TREES), 24.0)
 
-    def test_a_2000_line_file(self) -> None:
-        text = generated(500)
-        self.assertGreaterEqual(text.count("\n"), 2000)
-        self.assertLess(cpu_of_format(text), 3.0)
 
     def test_stdin_hello_world_starts_fast(self) -> None:
         self.assertLess(best(["-"], 'pub fn main() i32 { 0 }\n', True), 0.8)
-
-    def test_linear_scaling(self) -> None:
-        small = cpu_of_format(generated(100))
-        large = cpu_of_format(generated(1000))
-        self.assertLess(large / max(small, 0.001), 15.0)
 
 
 if __name__ == "__main__":

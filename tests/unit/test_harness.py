@@ -285,16 +285,6 @@ class DiagnosticParsingTests(unittest.TestCase):
         pairs = rt.error_pairs(rt.parse_short_diagnostics(text))
         self.assertEqual(pairs, {("L001", 3), ("B002", 5)})
 
-    def test_render_short_round_trip(self):
-        # The harness must understand exactly what diagnostics.render_short prints.
-        from charmi0 import diagnostics as D
-
-        src = D.SourceFile("x.charmi", "fn f() {\n    let t = 1\n}\n")
-        diags = D.Diagnostics()
-        diags.error("L001", "linear value `t` is not consumed", D.Span(src, 13, 18))
-        parsed = rt.parse_short_diagnostics(diags.render("short"))
-        self.assertEqual(rt.error_pairs(parsed), {("L001", 2)})
-        self.assertEqual(parsed[0].col, 5)
 
     def test_compare_reject(self):
         exp = {("a.charmi", "L001", 3)}

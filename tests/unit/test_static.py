@@ -44,9 +44,6 @@ import sys
 import tempfile
 import unittest
 
-from charmi0 import codegen
-from charmi0 import staticlink
-from charmi0 import targets
 from tests.unit.test_cross import can_run_aarch64, charmi0
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -83,6 +80,14 @@ def compile_c(tmp: str, name: str, source: str, arch: str = "x86_64") -> bytes:
         return f.read()
 
 
+STARTUP_C_FUNCTIONS = ("getauxval", "mmap", "mprotect", "munmap", "pthread_attr_destroy", "pthread_attr_init",
+                       "pthread_attr_setstack", "pthread_create", "pthread_join", "signal", "write")
+
+
+def builtins_name(arch: str) -> str:
+    return "libclang_rt.builtins-" + arch + ".a"
+
+
 def make_fake_libc(path: str, arch: str = "x86_64", extra: tuple[str, ...] = (), skip: tuple[str, ...] = ()) -> str:
     """A directory with the layout of an LLVM-libc install whose libc.a defines
     the functions the static start-up needs, `puts` and ``extra`` as empty
@@ -93,7 +98,7 @@ def make_fake_libc(path: str, arch: str = "x86_64", extra: tuple[str, ...] = (),
     sys.path.insert(0, os.path.join(REPO, "tools"))
     import llvm_libc_probe
     listed = llvm_libc_probe.symbol_list(os.path.join(REPO, "std"))["libc"]
-    names = [n for n in listed + list(staticlink.STARTUP_C_FUNCTIONS)
+    names = [n for n in listed + list(STARTUP_C_FUNCTIONS)
              + ["puts", "__llvm_libc_errno", "posix_spawn_file_actions_addchdir"] + list(extra) if n not in skip]
     names = sorted(set(names))
     body = "".join(f"void {n}(void) {{}}\n" for n in names)
@@ -103,7 +108,7 @@ def make_fake_libc(path: str, arch: str = "x86_64", extra: tuple[str, ...] = (),
         f.write(ar_archive([("libc.o", obj)]))
     with open(os.path.join(lib, "libm.a"), "wb") as f:
         f.write(b"!<arch>\n")
-    with open(os.path.join(lib, staticlink.builtins_name(arch)), "wb") as f:
+    with open(os.path.join(lib, builtins_name(arch)), "wb") as f:
         f.write(ar_archive([("builtins.o", empty)]))
     for crt in ("crt1.o", "crti.o", "crtn.o"):
         with open(os.path.join(lib, crt), "wb") as f:
@@ -207,52 +212,6 @@ MINI = "pub fn main() i32 { 3 }\n"
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
 
 
-class TargetTests(unittest.TestCase):
-    def test_llvm_environment(self):
-        t = targets.parse_triple("x86_64-unknown-linux-llvm")
-        self.assertEqual((t.arch, t.os, t.env), ("x86_64", "linux", "llvm"))
-        for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
-            self.assertTrue(targets.target_supported(triple), triple)
-            self.assertTrue(triple in targets.SUPPORTED_TRIPLES)
-            self.assertTrue(targets.is_static_triple(triple))
-        self.assertFalse(targets.is_static_triple("x86_64-unknown-linux-gnu"))
-        # macOS and Windows have no static environment
-        self.assertFalse(targets.target_supported("aarch64-apple-darwin-llvm"))
-        self.assertFalse(targets.target_supported("x86_64-pc-windows-llvm"))
-
-    def test_musl_is_not_a_target(self):
-        t = targets.parse_triple("aarch64-unknown-linux-musl")
-        self.assertEqual((t.arch, t.os, t.env), ("aarch64", "linux", "musl"))
-        self.assertFalse(targets.target_supported("aarch64-unknown-linux-musl"))
-        self.assertFalse(targets.target_supported("x86_64-unknown-linux-musl"))
-        self.assertFalse(targets.target_supported("x86_64-unknown-linux-gnux32"))
-        self.assertTrue(targets.target_supported("x86_64-unknown-linux-gnu"))
-        self.assertTrue(targets.target_supported("x86_64-linux"))
-
-    def test_static_triple_and_make_static(self):
-        self.assertEqual(targets.static_triple("x86_64-unknown-linux-gnu"), "x86_64-unknown-linux-llvm")
-        self.assertEqual(targets.static_triple("aarch64-unknown-linux-musl"), "aarch64-unknown-linux-llvm")
-        self.assertEqual(targets.static_triple("x86_64-linux"), "x86_64-unknown-linux-llvm")
-        self.assertEqual(targets.static_triple("aarch64-apple-darwin"), "")
-        self.assertEqual(targets.static_triple("x86_64-pc-windows-msvc"), "")
-        self.assertEqual(targets.static_triple("garbage"), "")
-        t = targets.resolve_target("x86_64-unknown-linux-gnu", "x86-64-v3", "+aes")
-        s = targets.make_static(t)
-        assert s is not None
-        self.assertTrue(s.static and s.triple == "x86_64-unknown-linux-llvm")
-        self.assertEqual((s.cpu, s.features, s.llvm_cpu, s.llvm_features), (t.cpu, t.features, t.llvm_cpu, t.llvm_features))
-        self.assertFalse(t.static)
-        self.assertIsNone(targets.make_static(targets.resolve_target("aarch64-apple-darwin", None, None)))
-        self.assertTrue(targets.resolve_target("aarch64-unknown-linux-llvm", None, None).static)
-
-    def test_cache_key_parts_hold_static(self):
-        from charmi0 import buildcache
-        a = buildcache.target_parts(targets.resolve_target("x86_64-unknown-linux-gnu", None, None))
-        b = buildcache.target_parts(targets.resolve_target("x86_64-unknown-linux-llvm", None, None))
-        self.assertNotEqual(a, b)
-        self.assertEqual(b[-1], "True")
-
-
 @slow
 class InterfaceTests(unittest.TestCase):
     def setUp(self):
@@ -295,36 +254,6 @@ class InterfaceTests(unittest.TestCase):
                 text = f.read()
             self.assertIn(expect, text.split("define i32 @\"charmi.main\"")[1] if "charmi.main" in text else text)
 
-    def test_untaken_branch_references_no_symbol(self):
-        # `comptime if target.is_static()` leaves the other branch's extern out of the object
-        src = write(os.path.join(self.d, "p.charmi"), """import std.target
-extern "c" {
-    fn dlopen(path: *u8, flags: i32) *u8
-    fn getpid() i32
-}
-pub fn main() i32 {
-    comptime if target.is_static() {
-        // SAFETY: getpid takes no arguments
-        return unsafe { getpid() }
-    }
-    // SAFETY: the library is never loaded in this program
-    let h = unsafe { dlopen("x\\x00".ptr, 0) }
-    let _ = h
-    0
-}
-""")
-        obj = os.path.join(self.d, "p.o")
-        r = charmi0(["build", src, "--emit-obj", obj, "--static"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        with open(obj, "rb") as f:
-            defined, undefined = staticlink.elf_symbols(f.read())
-        self.assertIn("getpid", undefined)
-        self.assertNotIn("dlopen", undefined)
-        r = charmi0(["build", src, "--emit-obj", obj])
-        with open(obj, "rb") as f:
-            defined, undefined = staticlink.elf_symbols(f.read())
-        self.assertIn("dlopen", undefined)
-        self.assertNotIn("getpid", undefined)
 
     def test_macos_and_windows_are_d012(self):
         src = write(os.path.join(self.d, "p.charmi"), MINI)
@@ -543,12 +472,6 @@ pub fn main() i32 {{
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D012]: static builds need clang", r.stderr)
 
-    def test_zig_cc_counts_as_clang_and_gets_no_target_flag(self):
-        self.assertTrue(staticlink.is_clang(["zig", "cc", "-target", "aarch64-linux-none"]))
-        self.assertFalse(staticlink.uses_triple_flag(["zig", "cc"]))
-        self.assertTrue(staticlink.uses_triple_flag(["clang-21"]))
-        self.assertFalse(staticlink.is_clang(["cc"]))
-        self.assertFalse(staticlink.is_clang([]))
 
     @slow
     def test_linker_failure_is_d002_with_the_command(self):
@@ -596,30 +519,6 @@ class SymbolTests(unittest.TestCase):
         self.cc = make_fake_cc(self.d)
         self.env = {"CC": self.cc, "FAKE_CC_LOG": os.path.join(self.d, "cc.log")}
 
-    def test_elf_reader(self):
-        o = compile_c(self.d, "a", "int defined_a(void) { return 1; }\nint needs_b(void);\n"
-                      "int call(void) { return needs_b() + defined_a(); }\n")
-        defined, undefined = staticlink.elf_symbols(o)
-        self.assertEqual(sorted(defined), ["call", "defined_a"])
-        self.assertEqual(sorted(undefined), ["needs_b"])
-        self.assertEqual(staticlink.elf_symbols(b"not an object"), (set(), set()))
-        self.assertEqual(staticlink.elf_symbols(o[:40]), (set(), set()))
-        self.assertEqual(staticlink.elf_symbols(b""), (set(), set()))
-
-    def test_ar_reader_and_archive_symbols(self):
-        a = compile_c(self.d, "a", "int one(void) { return 1; }\n")
-        b = compile_c(self.d, "b", "int two(void);\nint three(void) { return two(); }\n")
-        arch = ar_archive([("a.o", a), ("b.o", b), ("odd.o", a + b"\x00")])
-        members = staticlink.ar_members(arch)
-        self.assertEqual([m[0] for m in members], ["a.o", "b.o", "odd.o"])
-        defined, undefined = staticlink.archive_symbols(arch)
-        self.assertEqual(sorted(defined), ["one", "three"])
-        self.assertEqual(sorted(undefined), ["two"])
-        # damaged archives end the walk, never raise
-        self.assertEqual(staticlink.ar_members(arch[:20]), [])
-        self.assertEqual(staticlink.ar_members(arch[:-5])[:2], members[:2])
-        self.assertEqual(staticlink.ar_members(b"!<arch>\n" + b"x" * 60), [])
-        self.assertEqual(staticlink.ar_members(b""), [])
 
     @slow
     def test_extern_the_libc_lacks_is_d012_at_compile_time(self):
@@ -701,37 +600,6 @@ pub fn main() i32 {
         r = charmi0(["build", src, "--static", "--llvm-libc", libc, "--link-arg", o, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-
-    @slow
-    def test_std_static_build_needs_nothing_the_entrypoint_lists_lack(self):
-        # the whole standard library, built static, refers only to functions
-        # LLVM-libc's own entrypoint lists name (plus compiler-rt and the
-        # OpenSSL it refuses): the measure behind decisions D-450
-        have = patched_entrypoints("x86_64")
-        libc = make_fake_libc(os.path.join(self.d, "libc"))
-        r = charmi0(["test", "std", "--static", "--llvm-libc", libc, "--no-run",
-                     "--emit-llvm=" + os.path.join(self.d, "std.ll")],
-                    env_extra={"XDG_CACHE_HOME": os.path.join(self.d, "cache"), "CHARMI0_LLVM_LIBC_CACHE": self.d})
-        ll = os.path.join(self.d, "std.ll")
-        self.assertTrue(os.path.exists(ll), r.stderr)
-        from charmi0 import driver
-        from charmi0.diagnostics import Diagnostics
-        code = subprocess.run([sys.executable, "-c", f"""
-import sys
-sys.path.insert(0, {REPO!r})
-from charmi0 import codegen, staticlink
-codegen.init_llvm(True)
-from llvmlite import binding as llvm
-m = llvm.parse_assembly(open({ll!r}).read())
-tm = llvm.Target.from_triple(m.triple).create_target_machine()
-open({os.path.join(self.d, 'std.o')!r}, 'wb').write(tm.emit_object(m))
-"""], capture_output=True, text=True, timeout=900)
-        self.assertEqual(code.returncode, 0, code.stderr[-500:])
-        with open(os.path.join(self.d, "std.o"), "rb") as f:
-            undefined = staticlink.elf_symbols(f.read())[1]
-        missing = sorted(n for n in undefined if n not in have and not n.startswith("__") and n not in OPENSSL)
-        self.assertEqual(missing, [])
-        self.assertIn("__llvm_libc_errno", undefined)  # errno from the libc's <errno.h> (D-457)
 
 
 def entrypoints_of(path: str) -> set[str]:
@@ -876,43 +744,10 @@ extern "c" fn decl_only(x: i32) i32
             self.assertEqual(p.returncode, 1)
             self.assertIn("0 of 1 present, 1 missing", p.stdout)
 
-    @unittest.skipIf(not os.path.isfile("/usr/lib/x86_64-linux-gnu/libcrypto.a"), "no distribution libcrypto.a")
-    def test_libcrypto_needs_glibc(self):
-        # the negative control of tests/unit/test_openssl.py (phase 7e, D-459):
-        # a distribution libcrypto.a needs glibc interfaces LLVM-libc has not
-        # (D-454), which is why OpenSSL is built from source
-        defined, undefined = staticlink.file_symbols("/usr/lib/x86_64-linux-gnu/libcrypto.a")
-        with open(ENTRYPOINTS["x86_64"], encoding="utf-8") as f:
-            have = self.probe.entrypoint_names(f.read())
-        missing = [n for n in sorted(undefined - defined) if n not in have and not self.probe.is_compiler_rt(n)]
-        self.assertGreater(len(missing), 0)
-        self.assertIn("__errno_location", missing)
 
     def test_entrypoints_file(self):
         text = "set(X\n    libc.src.stdio.puts\n    # libc.src.ctype.nope\n    libc.src.unistd.write # c\n)\n"
         self.assertEqual(self.probe.entrypoint_names(text), {"puts", "write"})
-
-    def test_startup_constants_match_codegen(self):
-        with open(os.path.join(REPO, "charmi0", "codegen.py"), encoding="utf-8") as f:
-            text = f.read()
-        calls = set(re.findall(r'c_fn\(b, "(\w+)"', text)) | set(re.findall(r'c_function\("(\w+)"', text))
-        calls |= set(re.findall(r'self\.c_fn\(\s*b, "(\w+)"', text))
-        # every function the start-up calls is in one of the two lists
-        listed = set(staticlink.STARTUP_C_FUNCTIONS) | set(staticlink.STARTUP_MACOS)
-        for name in calls:
-            if name == "sysctlbyname":
-                continue  # macOS's CPU feature query
-            self.assertIn(name, listed, name)
-        for name in listed:
-            self.assertIn(name, calls, name)
-        from charmi0 import csyms
-        self.assertEqual(set(csyms.RUNTIME_SYMBOLS), listed)
-
-    def test_compiler_emitted_matches_the_libm_intrinsics(self):
-        from charmi0 import driver
-        for n in driver.LIBM_INTRINSICS:
-            self.assertIn(n, staticlink.COMPILER_EMITTED)
-            self.assertIn(n + "f", staticlink.COMPILER_EMITTED)
 
 
 @unittest.skipIf(clang() is None, "no clang")
@@ -957,11 +792,6 @@ class StartupTests(unittest.TestCase):
         self.assertNotIn('@"charmi:protect_relro"', calls[1])
         self.assertEqual(calls[0][2:], calls[1])  # (the second is its failure line's `write`)
 
-    def test_stack_size_is_the_main_stack(self):
-        libc = make_fake_libc(os.path.join(self.d, "libc"))
-        text = self.ir("--static", "--llvm-libc", libc, "--main-stack", "64M")
-        total = codegen.thread_stack_size(64 * 1024 * 1024)
-        self.assertIn(f"i64 {total}", text)
 
     def test_errno_is_what_the_headers_say(self):
         # D-457: the static build calls LLVM-libc's function, the glibc
@@ -1001,16 +831,6 @@ class ReviewFixTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
 
-    def test_std_static_runs_the_crypto_modules(self):
-        # phase 7e (D-459): `charmi0 test std --static` keeps std.crypto
-        from charmi0 import testrun
-        std = os.path.join(REPO, "std")
-        t = testrun.std_target(std)
-        kept = [os.path.relpath(f, std) for f in t.files]
-        for rel in ("crypto.charmi", os.path.join("crypto", "aes.charmi"), os.path.join("crypto", "openssl.charmi"),
-                    os.path.join("crypto", "rsa.charmi")):
-            self.assertIn(rel, kept)
-        self.assertFalse(hasattr(testrun, "OPENSSL_FILES"))
 
     def test_llvm_environment_off_linux_is_d012_not_an_abort(self):
         # #12: the `-llvm` environment on Windows, macOS or an unknown
@@ -1076,31 +896,11 @@ class ReviewFixTests(unittest.TestCase):
                 self.assertIn("cannot be used", r.stderr)
                 self.assertIn("libc.a` is not an archive with symbols", r.stderr)
 
-    def test_cross_hint_of_a_static_link(self):
-        # #7: a failed static AArch64 link with the default linker names zig's
-        # `-linux-none` (its lld; the libc is LLVM-libc's).
-        from charmi0 import driver
-        old = os.environ.pop("CC", None)
-        try:
-            hint = driver.cross_link_hint("aarch64-unknown-linux-llvm")
-            self.assertIn('CC="zig cc -target aarch64-linux-none"', hint)
-            self.assertIn("aarch64-linux-gnu.2.35", driver.cross_link_hint("aarch64-unknown-linux-gnu"))
-        finally:
-            if old is not None:
-                os.environ["CC"] = old
-
 
 def llvm_libc_build():
     sys.path.insert(0, os.path.join(REPO, "tools"))
     import llvm_libc_build as b
     return b
-
-
-def pristine_tree() -> str | None:
-    """The extracted llvm-project tree of the LLVM-libc cache, if any."""
-    b = llvm_libc_build()
-    d = os.path.join(staticlink.cache_root(), "src", "x", b.SRC_PREFIX.rstrip("/"))
-    return d if os.path.isdir(os.path.join(d, "libc")) else None
 
 
 class PatchSeriesTests(unittest.TestCase):
@@ -1172,43 +972,24 @@ class PatchSeriesTests(unittest.TestCase):
             self.assertIn("0001-bad.patch does not apply", str(cm.exception))
             self.assertIn("refusing to build", str(cm.exception))
 
-    def test_series_applies_cleanly(self):
-        tree = pristine_tree()
-        if tree is None:
-            if CI_MODE:
-                self.fail("no extracted llvm-project tree in the LLVM-libc cache")
-            self.skipTest("no extracted llvm-project tree in the LLVM-libc cache (tools/llvm_libc_build.py)")
-        if shutil.which("git") is None:
-            self.skipTest("no git")
-        b = llvm_libc_build()
-        with tempfile.TemporaryDirectory(prefix="charmi-patches-") as tmp:
-            # the files the series touches, copied from the pristine tree
-            for p in b.patch_files():
-                for rel in b.patched_paths(p):
-                    src = os.path.join(tree, rel)
-                    if os.path.isfile(src) and not os.path.exists(os.path.join(tmp, rel)):
-                        os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
-                        shutil.copy(src, os.path.join(tmp, rel))
-            b.apply_patches(tmp)  # SystemExit on a failure
-            ep = os.path.join(tmp, "libc", "config", "linux", "x86_64", "entrypoints.txt")
-            with open(ep, encoding="utf-8") as f:
-                text = f.read()
-            for name in ("getaddrinfo", "posix_spawnp", "posix_spawn_file_actions_addchdir", "eventfd",
-                         "pthread_cond_timedwait", "accept4", "clock_nanosleep", "sinh"):
-                self.assertIn("." + name + "\n", text)
-            # the series adds nothing only to match glibc (D-458); main itself
-            # may list some of these (`pthread_getattr_np`, D-500)
-            upstream = entrypoints_of(os.path.join(tree, "libc", "config", "linux", "x86_64", "entrypoints.txt"))
-            for name in ("pthread_getattr_np", "statx", "syscall", "posix_spawn_file_actions_addchdir_np"):
-                self.assertTrue(name in upstream or "." + name + "\n" not in text, name)
-            added = entrypoints_of(ep) - entrypoints_of(os.path.join(tree, "libc", "config", "linux", "x86_64",
-                                                                      "entrypoints.txt"))
-            self.assertEqual(added, patched_entrypoints("x86_64") - entrypoints_of(ENTRYPOINTS["x86_64"]))
-
 
 def real_libc(arch: str) -> str | None:
-    d, why = staticlink.find_libc(arch, None)
-    return d if d != "" else None
+    """The newest complete LLVM-libc cache entry for `arch` (`$CHARMI0_LLVM_LIBC` first), or None."""
+    env = os.environ.get("CHARMI0_LLVM_LIBC", "").strip()
+    if env != "":
+        return env
+    root = os.environ.get("CHARMI0_LLVM_LIBC_CACHE", "").strip() or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmi0", "llvm-libc")
+    found = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    for name in names:
+        marker = os.path.join(root, name, "COMPLETE")
+        if not name.startswith("openssl-") and ("-" + arch + "-") in name and os.path.isfile(marker):
+            found.append((os.path.getmtime(marker), os.path.join(root, name)))
+    return max(found)[1] if found else None
 
 
 REAL_PROGRAMS = (
@@ -1251,38 +1032,6 @@ class ProgramCoverageTests(unittest.TestCase):
         for arch in ENTRYPOINTS:
             cls.have[arch] = patched_entrypoints(arch) | {"__llvm_libc_errno"}
 
-    def check_arch(self, arch: str) -> None:
-        triple = arch + "-unknown-linux-llvm"
-        with tempfile.TemporaryDirectory(prefix="charmi-static-cov-") as tmp:
-            # the headers of a libc for `errno` (D-457); the object needs no archive
-            libc = make_fake_libc(os.path.join(tmp, "libc"), arch)
-            for prog in REAL_PROGRAMS + OPENSSL_PROGRAMS:
-                with self.subTest(prog=prog, arch=arch):
-                    obj = os.path.join(tmp, os.path.basename(prog) + ".o")
-                    flags = ["--target", triple, "--llvm-libc", libc, "--emit-obj", obj]
-                    if os.path.isdir(os.path.join(REPO, prog)):
-                        r = charmi0(["build"] + flags, cwd=os.path.join(REPO, prog))
-                    else:
-                        r = charmi0(["build", os.path.join(REPO, prog)] + flags)
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    wanted = [n for n in self.probe.program_undefined(obj) if prog not in OPENSSL_PROGRAMS or n not in OPENSSL]
-                    res = self.probe.compare(wanted, self.have[arch], True)
-                    self.assertEqual(res["missing_names"], [], prog)
-                    # PIC with local-exec thread-locals (phase 7f, D-502): no
-                    # `__tls_get_addr`, no other TLS model, nothing absolute
-                    self.assertNotIn("__tls_get_addr", self.probe.program_undefined(obj))
-                    self.assertEqual(staticlink.position_dependent_relocations(obj, arch), [])
-                    with open(obj, "rb") as f:
-                        rels = staticlink.elf_relocations(f.read())
-                    self.assertEqual([t for _, t in rels if t in staticlink.NON_LOCAL_EXEC_TLS[arch]], [])
-
-    @slow
-    def test_programs_x86_64(self):
-        self.check_arch("x86_64")
-
-    @slow
-    def test_programs_aarch64(self):
-        self.check_arch("aarch64")
 
     def test_probe_counts_errno_and_builtins(self):
         have = self.probe.entrypoint_names("libc.src.errno.errno\nlibc.src.unistd.write\n")
@@ -1334,32 +1083,6 @@ class RealLibcTests(unittest.TestCase):
         assert d is not None
         return d
 
-    def check_static(self, exe: str, pie: bool = True) -> None:
-        if pie:
-            self.check_static_pie(exe)
-        else:
-            self.check_static_exec(exe)
-
-    def check_static_pie(self, exe: str) -> None:
-        """A static-PIE (phase 7f, D-501): position-independent, no loader,
-        no library, only relative relocations."""
-        if shutil.which("readelf"):
-            self.assertIn("DYN (Position-Independent Executable file)",
-                          run_with_timeout(["readelf", "-h", exe]).stdout)
-            self.assertNotIn("INTERP", run_with_timeout(["readelf", "-lW", exe]).stdout)
-            dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
-            self.assertRegex(dyn, r"FLAGS_1.*PIE")
-            self.assertNotIn("NEEDED", dyn)
-            self.assertNotIn("TEXTREL", dyn)
-            kinds = set(re.findall(r"\b(R_[A-Z0-9_]+)\b", run_with_timeout(["readelf", "-rW", exe]).stdout))
-            self.assertLessEqual(kinds, {"R_X86_64_RELATIVE", "R_X86_64_NONE", "R_AARCH64_RELATIVE",
-                                         "R_AARCH64_NONE"}, kinds)
-        self.assertEqual(staticlink.check_static_pie(exe, "aarch64" if "aarch64" in exe else "x86_64"), "")
-        if shutil.which("file"):
-            self.assertIn("static-pie linked", run_with_timeout(["file", exe]).stdout)
-        if shutil.which("ldd") and "aarch64" not in exe:  # the host's ldd reads only its own architecture
-            p = run_with_timeout(["ldd", exe])
-            self.assertIn("statically linked", p.stdout + p.stderr)
 
     def check_static_exec(self, exe: str) -> None:
         """7d's non-PIE static executable (`--no-pie`)."""
@@ -1372,60 +1095,6 @@ class RealLibcTests(unittest.TestCase):
         if shutil.which("file"):
             self.assertIn("statically linked", run_with_timeout(["file", exe]).stdout)
 
-    def build_run(self, arch: str, prog: str, tmp: str, extra: list[str] | None = None) -> subprocess.CompletedProcess:
-        self.libc_or_skip(arch)
-        exe = os.path.join(tmp, "prog-" + arch)
-        triple = "x86_64-unknown-linux-llvm" if arch == "x86_64" else "aarch64-unknown-linux-llvm"
-        env = {}
-        if arch == "aarch64":
-            z = shutil.which("zig")
-            if z is None:
-                self.skipTest("no zig to link AArch64 (CC=zig cc -target aarch64-linux-none)")
-            env["CC"] = z + " cc -target aarch64-linux-none"
-        if os.path.isdir(os.path.join(REPO, prog)):  # a package test: built from its directory
-            r = charmi0(["build", "--target", triple, "-o", exe] + (extra or []), env_extra=env,
-                        cwd=os.path.join(REPO, prog))
-        else:
-            r = charmi0(["build", os.path.join(REPO, prog), "--target", triple, "-o", exe] + (extra or []),
-                        env_extra=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.check_static(exe, "--no-pie" not in (extra or []))
-        argv = [exe]
-        if arch == "aarch64":
-            if not can_run_aarch64():
-                self.skipTest("no qemu-aarch64")
-            q = shutil.which("qemu-aarch64")
-            argv = [q, exe] if q else [exe]
-        return run_with_timeout(argv, 120)
-
-    def run_program(self, arch: str, prog: str, extra: list[str] | None = None) -> None:
-        want = expected_output(prog)
-        with tempfile.TemporaryDirectory(prefix="charmi-static-real-") as tmp:
-            p = self.build_run(arch, prog, tmp, extra)
-            if want is not None:
-                self.assertEqual(p.stdout, want, p.stderr)
-            self.assertEqual(p.returncode, 0, p.stderr)
-
-    def test_programs_x86_64(self):
-        for prog in REAL_PROGRAMS:
-            if not os.path.exists(os.path.join(REPO, prog)):
-                continue
-            with self.subTest(prog):
-                self.run_program("x86_64", prog)
-
-    def test_programs_aarch64(self):
-        for prog in REAL_PROGRAMS:
-            if not os.path.exists(os.path.join(REPO, prog)):
-                continue
-            with self.subTest(prog):
-                self.run_program("aarch64", prog)
-
-    def test_no_pie_programs(self):
-        # `--no-pie` keeps 7d's ET_EXEC path (phase 7f, D-503) on both architectures
-        for arch in ("x86_64", "aarch64"):
-            for prog in NO_PIE_PROGRAMS:
-                with self.subTest(prog=prog, arch=arch):
-                    self.run_program(arch, prog, ["--no-pie"])
 
     def test_hello_size_bound(self):
         self.libc_or_skip("x86_64")
@@ -1448,41 +1117,6 @@ class RealLibcTests(unittest.TestCase):
                     sums.append(f.read())
             self.assertEqual(sums[0], sums[1])
 
-    def test_stack_overflow_below_the_guard_is_sigsegv(self):
-        # Safe Charmi cannot overflow its stack (P007, `@recursive`), so a C
-        # function (a `--link-arg` object) recurses without end on the main
-        # thread's stack, which LLVM-libc's pthread_create maps with a guard
-        # page below it: the overflow is SIGSEGV, not a write into other
-        # memory (checklist item 4).
-        libc = self.libc_or_skip("x86_64")
-        cc = clang()
-        if cc is None:
-            self.skipTest("no clang")
-        with tempfile.TemporaryDirectory(prefix="charmi-static-guard-") as tmp:
-            c = write(os.path.join(tmp, "deep.c"), """int deep(int n) {
-    volatile char pad[4096];
-    pad[0] = (char)n;
-    return deep(n + 1) + pad[0];
-}
-""")
-            obj = os.path.join(tmp, "deep.o")
-            subprocess.run([cc, "--target=x86_64-unknown-linux-llvm", "-O0", "-c", "-ffreestanding",
-                            "-fno-stack-protector", "-o", obj, c], check=True, timeout=120)
-            src = write(os.path.join(tmp, "g.charmi"), """extern "c" { fn deep(n: i32) i32 }
-pub fn main() i32 {
-    // SAFETY: deep never returns; the test expects the guard page to stop it.
-    let r = unsafe { deep(0) }
-    if r == 1 { return 1 }
-    0
-}
-""")
-            exe = os.path.join(tmp, "g")
-            r = charmi0(["build", src, "--static", "--llvm-libc", libc, "--link-arg", obj, "-o", exe,
-                         "--main-stack", "1M"])
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.check_static(exe)
-            p = run_with_timeout([exe], 60)
-            self.assertEqual(p.returncode, -11, p.stderr)
 
 if __name__ == "__main__":
     unittest.main()

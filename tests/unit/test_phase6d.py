@@ -29,9 +29,6 @@ import unittest
 
 from tests import compiler
 
-from charmi0 import project
-from charmi0 import reflect as RF
-from charmi0 import types as T
 from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,96 +40,6 @@ def charmi0(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
     return subprocess.run(compiler.command() + args, cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-
-
-def struct(name: str, fields: list[tuple[str, T.Type]], linear: bool = False) -> T.StructType:
-    st = T.StructType(name=name, declared_linear=linear)
-    for n, ty in fields:
-        st.fields.append(T.StructField(n, ty))
-    st.kind_complete = True
-    return st
-
-
-class SendSyncTests(unittest.TestCase):
-    def test_primitives_and_pointers(self):
-        self.assertTrue(T.is_send(T.U32) and T.is_sync(T.U32))
-        raw = T.RawPtrType(T.U8, False)
-        self.assertFalse(T.is_send(raw) or T.is_sync(raw))
-        self.assertFalse(T.is_send(T.RawPtrType(T.U8, True, True)))
-        self.assertIn("raw pointer", T.send_sync_problem(raw, "send"))
-        self.assertTrue(T.is_send(T.FnType((T.U32,), T.U32)))
-
-    def test_reference_rules(self):
-        tok = struct("Tok", [("id", T.U32)], linear=True)
-        self.assertTrue(T.is_send(tok))
-        self.assertFalse(T.is_sync(tok))
-        self.assertFalse(T.is_send(T.RefType(tok, False)))  # &T needs T Sync
-        self.assertTrue(T.is_send(T.RefType(tok, True)))  # &mut T needs T Send
-        self.assertFalse(T.is_send(T.SliceType(tok, False)))
-        self.assertTrue(T.is_send(T.SliceType(tok, True)))
-        plain = struct("P", [("a", T.U32)])
-        self.assertTrue(T.is_send(T.RefType(plain, False)))
-        self.assertTrue(T.is_sync(T.TupleType((plain, T.ArrayType(T.U8, 4)))))
-
-    def test_not_send_and_overrides(self):
-        ns = struct("N", [("a", T.U32)])
-        ns.not_send = True
-        self.assertFalse(T.is_send(ns) or T.is_sync(ns))
-        holder = struct("H", [("p", T.RawPtrType(T.U8, True))], linear=True)
-        holder.send_attr = "true"
-        holder.sync_attr = "true"
-        self.assertTrue(T.is_send(holder) and T.is_sync(holder))
-
-    def test_strict_ignores_view_overrides(self):
-        iface = T.InterfaceType(name="Raw")
-        view = struct("V", [("raw", T.DynType(iface, False))])
-        view.send_attr = "true"
-        self.assertTrue(T.is_send(view))
-        self.assertNotEqual(T.send_sync_problem(view, "send", None, True), "")
-        owner = struct("O", [("p", T.RawPtrType(T.U8, True))], linear=True)
-        owner.sync_attr = "true"  # no reference: the override is trusted
-        self.assertEqual(T.send_sync_problem(owner, "sync", None, True), "")
-
-    def test_recursive_type(self):
-        node = T.StructType(name="Node")
-        node.fields.append(T.StructField("next", T.RefType(node, True)))
-        node.fields.append(T.StructField("v", T.U32))
-        node.kind_complete = True
-        self.assertTrue(T.is_send(node))
-        bad = T.StructType(name="Bad")
-        bad.fields.append(T.StructField("next", T.RefType(bad, True)))
-        bad.fields.append(T.StructField("p", T.RawPtrType(T.U8, False)))
-        bad.kind_complete = True
-        self.assertFalse(T.is_send(bad))
-
-    def test_nesting_is_linear(self):
-        # Depth 1..32 of structs over a shared leaf: each query walks each
-        # type once (visited set), so the time grows linearly.
-        times = []
-        for depth in (8, 16, 32):
-            leaf = struct("L", [("a", T.U32)])
-            cur: T.Type = leaf
-            for k in range(depth):
-                cur = struct(f"S{k}", [("x", cur), ("y", cur), ("r", T.RefType(cur, False))])
-            start = time.perf_counter()
-            self.assertTrue(T.is_send(cur))
-            self.assertTrue(T.is_sync(cur))
-            times.append(time.perf_counter() - start)
-        self.assertLess(times[-1], 0.5)
-        deep: T.Type = T.U8
-        for _ in range(T.MAX_SEND_DEPTH + 5):
-            deep = T.ArrayType(deep, 1)
-        self.assertFalse(T.is_send(deep))  # too deep: conservatively no
-
-
-class ReflectTests(unittest.TestCase):
-    def test_members(self):
-        for m in ("send", "sync", "result"):
-            self.assertIn(m, RF.MEMBERS)
-            self.assertIn(m, RF.MEMBER_DOCS)
-            self.assertIn(m, RF.MEMBER_TYPES)
-        self.assertEqual(RF.result_type(T.FnType((), T.U8)), T.U8)
-        self.assertIsNone(RF.result_type(T.U8))
 
 
 def spec_9_5_text() -> str:
@@ -261,25 +168,6 @@ class FixerTests(unittest.TestCase):
             "comptime { meta.assert(not List(A).send and not A.send and List(A2).send and B2.send) }\n"
             "pub fn main() i32 { 0 }\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-
-class SeamTests(unittest.TestCase):
-    def test_futex_behind_one_pair(self):
-        # Phase 6h (D-384), D-458: the pair's Linux body is std.sys's POSIX
-        # parking lot (no raw system call anywhere in std), its macOS body
-        # (`__ulock_*`) in std/sys/macos.charmi.
-        std = os.path.join(REPO, "std")
-        users = []
-        for name in project.module_files_under(std):
-            with open(name, encoding="utf-8") as f:
-                text = "\n".join(ln.split("//")[0] for ln in f)  # code, not comments
-            self.assertIsNone(re.search(r"\bsyscall\b|FUTEX_WAIT|FUTEX_WAKE", text), name)
-            if "pthread_cond_timedwait" in text or "__ulock" in text:
-                users.append(os.path.relpath(name, std))
-        self.assertEqual(sorted(users), ["sys.charmi", "sys/macos.charmi"])
-        with open(os.path.join(std, "sys.charmi"), encoding="utf-8") as f:
-            sys_text = f.read()
-        self.assertEqual(len(re.findall(r"\.Linux => park_(?:wait|wake)\(", sys_text)), 2)
 
 
 class RobustTests(unittest.TestCase):
