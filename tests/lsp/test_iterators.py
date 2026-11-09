@@ -1,7 +1,7 @@
 """The language server and phase 5d's `for` protocols (decisions D-244):
 hover on the loop variable of an `"iter"` / `"drain"` `for` shows the
 element type `next()` yields, definition on it goes to its binding, and a
-mistyped `next` is the T001 `charmi0 check` reports."""
+mistyped `next` is the T001 `charmc check` reports."""
 
 from __future__ import annotations
 

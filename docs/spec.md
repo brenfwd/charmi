@@ -758,7 +758,7 @@ checks = { path = "../checks" }
 
 A package sees its own source roots unprefixed, its direct dependencies by name, then `std`; imports resolve in the importing module's package, so a dependency's modules write `import client` for their own and cannot see the root package's modules or its other dependencies (`N009`, help "add `x` to `[dependencies]`"). A package name that equals a top-level module or directory of another source root seen unprefixed in the same view (the root package's roots, `[source] path` and `-I`; a dependency's own roots when it depends on that package), or a `[source] path`, `-I` or `tests/` root that overlaps a dependency's root, is `D008`, not `N013`. A build has one source per package name, breadth first from the root, a direct entry of the root overriding transitive ones; any other conflict, a cycle, a dependency with the root package's name, or a dependency with a missing or mismatched name or version is `D008`. A dependency's `pub(package)` items stay package-private, its `@embed_file` paths stay inside its own directory, its errors carry a note naming the package and its warnings are not printed; its `main`, `main-stack` and out-of-package `[source] path` are ignored, and its `[build] link_args` follow the root's.
 
-**Lock and cache.** `charmc fetch` resolves every git dependency to a commit, fills the package cache (`--package-cache DIR`, default `$XDG_CACHE_HOME/charmi0/pkg`; it is not the compiler cache, is never evicted and `CHARMI0_NO_CACHE` does not disable it) with a read-only copy of the commit's files (symbolic links, submodules, unsafe or over-long file names and a top-level `.charmi-pkg`, the cache's marker, are refused), and writes `charmi.lock` beside the root manifest: every package, the commit and a `sha256:` hash of the files for git ones, sorted. `fetch` keeps the locked commit of an entry whose URL and ref are unchanged; `charmc update [NAME...]` re-resolves `tag` and `branch` entries first; a `rev` names a commit by its hash prefix, never a branch or tag spelled like it; `--offline` uses only mirrors already cached and `--verify` rehashes the cache. `build`, `run`, `check`, `test` and the language server never use the network and never write the lock: a git dependency that is not in the lock, whose lock entry is stale, or that is not cached is `D009` ("run `charmi0 fetch`"; the message still names the seed until the rename that drops charmi0); they also rehash the cached files, so a changed file is `D009` too, and `fetch` extracts such a copy again; path dependencies are read live. `charmc test` runs the root package's tests only.
+**Lock and cache.** `charmc fetch` resolves every git dependency to a commit, fills the package cache (`--package-cache DIR`, default `$XDG_CACHE_HOME/charmc/pkg`; it is not the compiler cache, is never evicted and `CHARMI_NO_CACHE` does not disable it) with a read-only copy of the commit's files (symbolic links, submodules, unsafe or over-long file names and a top-level `.charmi-pkg`, the cache's marker, are refused), and writes `charmi.lock` beside the root manifest: every package, the commit and a `sha256:` hash of the files for git ones, sorted. `fetch` keeps the locked commit of an entry whose URL and ref are unchanged; `charmc update [NAME...]` re-resolves `tag` and `branch` entries first; a `rev` names a commit by its hash prefix, never a branch or tag spelled like it; `--offline` uses only mirrors already cached and `--verify` rehashes the cache. `build`, `run`, `check`, `test` and the language server never use the network and never write the lock: a git dependency that is not in the lock, whose lock entry is stale, or that is not cached is `D009` ("run `charmc fetch`"; the message still names the seed until the rename that drops charmi0); they also rehash the cached files, so a changed file is `D009` too, and `fetch` extracts such a copy again; path dependencies are read live. `charmc test` runs the root package's tests only.
 
 **Audit policy.** `[audit] allow_unsafe = ["http", "main", "net.http.*"]` in the root's `charmi.toml` lists the dependencies (by name, `std` included) and the modules (own modules by their path, a dependency's as `name.module`; `prefix.*` takes the module `prefix` and everything below it) in which `charmc audit --deny-unsafe` accepts `unsafe`; the default is `["std"]`. Only the root package's table counts: a dependency's `[audit]` is ignored whole, even a malformed one or one with keys this compiler does not know. In the root's, a malformed table, a value that is not a list of names, or an unknown key is `D004`. The command is described in 7.1.
 
@@ -768,7 +768,7 @@ A package sees its own source roots unprefixed, its direct dependencies by name,
 
 **Leak check.** `charmc build|run --leak-check`, or `[build] leak_check = true` in `charmi.toml` (the flag wins): the process allocator is the correctness allocator, and after `main` returns `Ok` the start-up checks that it has zero live allocations, otherwise it prints `error: N allocations (B bytes) still live at exit` and exits 1; `process.exit` skips the check (decisions D-255). `--leak-check=all` (or `[build] leak_check = "all"`) also requires the allocator `--c-malloc=charmi` gives C code to have zero live blocks, else `error: N C allocations (B bytes) still live at exit` and exit 1; it needs `--c-malloc=charmi` (`D014` otherwise). Plain `--leak-check` never counts C allocations: C libraries keep process-lifetime state on purpose (decisions D-512).
 
-**Static executables.** `charmc build|run|test --static`, or `[build] static = true` in `charmi.toml` (the flag wins; `--no-static` turns it off), links the program statically against LLVM-libc built in full-build mode (8.3). `--llvm-libc DIR` or `[build] llvm-libc = "DIR"` (relative to `charmi.toml`) names the LLVM-libc install, else `$CHARMI0_LLVM_LIBC`, else the cache `tools/llvm_libc_build.py` fills. `--openssl DIR` or `[build] openssl = "DIR"` names the OpenSSL install that `std.crypto` links (8.3), else `$CHARMI0_OPENSSL`, else the cache entry `tools/openssl_build.py` fills for that libc. `--no-pie` or `[build] pie = false` (the flag wins; `--pie` turns it back on) makes a static build a non-PIE executable instead of a static-PIE (8.3); on a dynamic Linux build it links with `-no-pie`; macOS executables are always position-independent, so `--no-pie` with a macOS target is a usage error; `--c-malloc=scudo|charmi` (also `--c-malloc V`) or `[build] c-malloc = "scudo"|"charmi"` (the flag wins; default `scudo`) chooses the allocator behind C's `malloc` family in a static build (8.3), `charmi` in a dynamic build is `D014`; a build setting is not an environment-variable search path in the sense above: it never changes what a compile reports, only whether the link finds its libc.
+**Static executables.** `charmc build|run|test --static`, or `[build] static = true` in `charmi.toml` (the flag wins; `--no-static` turns it off), links the program statically against LLVM-libc built in full-build mode (8.3). `--llvm-libc DIR` or `[build] llvm-libc = "DIR"` (relative to `charmi.toml`) names the LLVM-libc install, else `$CHARMI_LLVM_LIBC`, else the cache `tools/llvm_libc_build.py` fills. `--openssl DIR` or `[build] openssl = "DIR"` names the OpenSSL install that `std.crypto` links (8.3), else `$CHARMI_OPENSSL`, else the cache entry `tools/openssl_build.py` fills for that libc. `--no-pie` or `[build] pie = false` (the flag wins; `--pie` turns it back on) makes a static build a non-PIE executable instead of a static-PIE (8.3); on a dynamic Linux build it links with `-no-pie`; macOS executables are always position-independent, so `--no-pie` with a macOS target is a usage error; `--c-malloc=scudo|charmi` (also `--c-malloc V`) or `[build] c-malloc = "scudo"|"charmi"` (the flag wins; default `scudo`) chooses the allocator behind C's `malloc` family in a static build (8.3), `charmi` in a dynamic build is `D014`; a build setting is not an environment-variable search path in the sense above: it never changes what a compile reports, only whether the link finds its libc.
 
 ## 8. Compiler architecture and LLVM lowering
 
@@ -831,34 +831,24 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 
 ```
 charmi/
-  charmi0/            # the Python bootstrap seed, frozen at the tag charmi0-seed-1: it builds the first link of bootstrap/chain.txt (docs/bootstrap.md)
-    __main__.py       # its CLI: charmi0 build|run|test|check ...; the tools below are superseded by charmc's
-    lexer.py  parser.py  ast.py  resolve.py
-    sema.py  types.py  comptime.py  macros.py
-    cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
-    codegen.py  driver.py  diagnostics.py  project.py  deps.py
-    staticlink.py              # --static: the LLVM-libc directory, the link command, the ELF/ar readers (8.3)
-    buildcache.py  inputs.py   # the build cache (8.7) and the log of the files a compile read
-    checkcache.py              # the build cache's `check` namespace: the CIR checkers per function (8.7)
-    fmt/  bindgen/  lsp/       # charmi0's formatter, binding generator and language server (ported to charmc)
   std/                # standard library in Charmi
   tools/              # llvm_libc_build.py (the LLVM-libc cache for --static), openssl_build.py (libcrypto.a for it), llvm_libc_probe.py, ci_static.sh, target_smoke.sh,
-                      # bootstrap_diff.py (where two bootstrap stages differ), check_frozen.py (the freeze's commit trailers)
+                      # staticlink.py / cheaders.py (their ELF / archive / C header readers), bootstrap_diff.py (where two bootstrap stages differ)
   scripts/bootstrap.sh  # stages 1-3 of the bootstrap (8.6)
   rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
   tests/
     run/              # *.charmi with // expect-output: blocks
     reject/           # *.charmi with // expect-error: L001 at line N
     run_tests.py
-    charmc/           # the differential harness and charmc's own tests
+    charmc/           # charmc's own tests: the dump goldens, the tools' goldens, the bootstrap corpus
   charmc/             # the compiler and its tools, self-hosted (Charmi; phase 8): `charmc build|run|check|test|fmt|audit|bindgen|fetch|update|cache|lsp`
-    charmi.toml  PORTED.md
-    src/              # one module per charmi0 module (main.charmi, cli.charmi, lexer.charmi ... codegen.charmi, sema/)
+    charmi.toml
+    src/              # main.charmi, cli.charmi, lexer.charmi ... codegen.charmi, sema/
       fmt.charmi  fmt/            # charmc fmt: the formatter (syntax only: lexer in trivia mode + parser)
       audit.charmi                # charmc audit (7.1)
       bindgen.charmi  bindgen/    # charmc bindgen: C headers to Charmi bindings through libclang, loaded at run time
       lsp/                        # charmc lsp: the language server (docs/lsp.md)
-  bootstrap/chain.txt  scripts/bootstrap_chain.sh  # the chain of seeds from charmi0 to HEAD's charmc (8.6)
+  bootstrap/chain.txt  scripts/bootstrap_chain.sh  # the chain of seeds from the Python seed (tag charmi0-seed-1) to HEAD's charmc (8.6)
   docs/decisions.md  docs/bootstrap.md
 ```
 
@@ -870,12 +860,12 @@ Warnings have a code too and render as `warning[CODE]`; they never fail a build 
 
 ### 8.6 Bootstrapping plan
 
-1. `charmi0` compiles the full language and std.
+1. `charmi0` (Python 3.12 + `llvmlite`) compiled the full language and std; it was deleted from HEAD once `charmc` was self-hosting and its tools were ported (it stays at the tag `charmi0-seed-1`).
 2. Port the compiler to Charmi as `charmc`, using `std.llvm` (LLVM-C bindings via `extern`).
 3. **Stage 1:** `charmi0` builds `charmc` → `charmc1`.
 4. **Stage 2:** `charmc1` builds `charmc` → `charmc2`.
 5. **Stage 3:** `charmc2` builds `charmc` → `charmc3`. Require `charmc2` and `charmc3` to be bit-identical (deterministic output: sorted symbol emission, no timestamps, stable hashing).
-6. Once stable, `charmi0` is frozen; new language features land in `charmc` only, and `charmi0` is kept able to build the latest release of `charmc` used as a bootstrap seed (or a checked-in older `charmc` LLVM IR / C-free bootstrap tarball replaces it). The freeze is the tag `charmi0-seed-1`; docs/bootstrap.md describes the bootstrap path, the fix-only policy and how a later `charmc-seed-N` is cut.
+6. Once stable, `charmi0` was frozen and later deleted; new language features land in `charmc` only, and the seed tag stays able to build the latest release of `charmc` used as a bootstrap seed (or a checked-in older `charmc` LLVM IR / C-free bootstrap tarball replaces it). The freeze is the tag `charmi0-seed-1`; docs/bootstrap.md describes the bootstrap path, the fix-only policy and how a later `charmc-seed-N` is cut.
 7. HEAD's `charmc` is always reachable from the seed: `bootstrap/chain.txt` lists the seeds (`charmi0-seed-1`, then `charmc-seed-N` tags), each built by the previous one, and `scripts/bootstrap_chain.sh` builds HEAD's `charmc` through them; a new seed is cut before `charmc`'s source first needs something the last one cannot compile. The tools moved to `charmc` with the compiler (the formatter, `audit`, `bindgen` and the language server, 2026-11-09), so nothing but the chain's first link needs `charmi0`.
 
 Deterministic output means a build's bytes depend only on its sources, embedded files and flags. A static executable (8.3) also contains the LLVM-libc it links, so its bytes depend on that libc's cache entry as well: its `VERSION` names the pinned LLVM release and the build recipe, and the same entry gives the same executable. The same holds for the OpenSSL entry a program that uses `std.crypto` links: its `VERSION` names the OpenSSL release, the LLVM-libc recipe it was built against and its own recipe, and `libcrypto.a` is byte-identical across builds (`SOURCE_DATE_EPOCH` is set). `--c-malloc` is a build input like `--static`: `scudo` (the default) gives the bytes a build without the option gave, `charmi` other ones. The self-relocation entry of a static-PIE (8.3) is part of the compiler: it is generated by `charmi0` itself for the target, not taken from the libc's cache entry, so the same compiler gives the same bytes.
@@ -884,20 +874,20 @@ Deterministic output means a build's bytes depend only on its sources, embedded 
 
 `charmc` has no build cache yet (decisions D-625): every compile is a full one, which is what this section requires a cached compile to be indistinguishable from; `charmc cache dir|stats|clean` manage the same directory. The rest of this section describes `charmi0`'s cache, the design `charmc`'s will follow.
 
-`charmi0` keeps a cache so that a build whose inputs have not changed is not compiled again, and a rebuild does not repeat work whose inputs are the same. It is an optimisation only: **a compile with the cache reports the same diagnostics, exits with the same status, writes the same files (executable, `--emit-llvm`, `--emit-obj`, `--emit-deps`) and prints the same output as the same compile without it**, and the output stays deterministic (8.6). The cache holds the results of four kinds of work, in four namespaces below `$XDG_CACHE_HOME/charmi0/` (default `~/.cache/charmi0/`):
+`charmi0` keeps a cache so that a build whose inputs have not changed is not compiled again, and a rebuild does not repeat work whose inputs are the same. It is an optimisation only: **a compile with the cache reports the same diagnostics, exits with the same status, writes the same files (executable, `--emit-llvm`, `--emit-obj`, `--emit-deps`) and prints the same output as the same compile without it**, and the output stays deterministic (8.6). The cache holds the results of four kinds of work, in four namespaces below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`):
 
 - `ast`: the parser's output for a source file that parsed without a diagnostic, for every root (the program's own modules, dependencies and `std`), keyed by the file's path as given and its text.
 - `obj`: the object file LLVM makes from one LLVM IR text, with the frame sizes it reported (the stack check, 5.5, is judged from them), keyed by the IR text and everything LLVM's output depends on (the optimisation level, `-g`, the target triple, CPU and features, the version of llvmlite).
 - `build`: a whole compile: the diagnostics it reported, the facts the back end needs to finish (the `obj` entry of its object, the `@link` libraries, the stack bound, the names of the `test` blocks, the list `--emit-deps` writes) and the *input log*. A hit replays the log first; any difference is a miss. The link, and the files the command line asks for, are done again from the cached object.
-- `check`: what the three CIR checkers (linearity 4.3, borrows 4.4, the no-panic obligations 5.2) did to each function: the diagnostics they reported and their changes to the CIR (the `errdefer` rewrite, the operations proven free of overflow or out-of-bounds). Each checker's entry for a function is keyed by a *fingerprint* of everything that checker can read when it checks the function: the function's whole CIR, every type it reaches (structure, linearity, layout attributes, the interfaces' members and view types), the signature of every function it calls or names, and every source span as its file, offsets and text. A function whose fingerprint is unchanged is not checked again, so editing one function's body checks that function again and leaves the rest of the program's entries in use; a function that reaches something the fingerprint does not cover is checked on every compile. A hit makes the same diagnostic reports as checking, so the error limit, the generic pre-check's `C003` and instance notes come out the same. One file per compile holds the entries it used. `CHARMI0_DATAFLOW_CHECK=1` does not use it.
+- `check`: what the three CIR checkers (linearity 4.3, borrows 4.4, the no-panic obligations 5.2) did to each function: the diagnostics they reported and their changes to the CIR (the `errdefer` rewrite, the operations proven free of overflow or out-of-bounds). Each checker's entry for a function is keyed by a *fingerprint* of everything that checker can read when it checks the function: the function's whole CIR, every type it reaches (structure, linearity, layout attributes, the interfaces' members and view types), the signature of every function it calls or names, and every source span as its file, offsets and text. A function whose fingerprint is unchanged is not checked again, so editing one function's body checks that function again and leaves the rest of the program's entries in use; a function that reaches something the fingerprint does not cover is checked on every compile. A hit makes the same diagnostic reports as checking, so the error limit, the generic pre-check's `C003` and instance notes come out the same. One file per compile holds the entries it used. `CHARMI_DATAFLOW_CHECK=1` does not use it.
 
 Name resolution, sema and comptime evaluation (and with them macro expansion and monomorphization) and lowering are not cached: their results depend on the whole program, and they are rerun whenever a compile misses `build`.
 
-**What a `build` entry depends on.** Its key is everything the command line and the environment say: the compiler's own source (a hash of `charmi0/*.py`), the Python and llvmlite versions, the optimisation level, `-g`, the target (`--target`, `--cpu`, `--target-features` as resolved), `--main-stack`, `--leak-check`, `--static` and `--c-malloc`, the `-I` roots in order, `--stdlib`, the package cache directory, whether the compile makes an executable, whether it is `check`, `build` or `test` (a test build is its own entry, with `charmi:test_main`), the entry file as given and the working directory, `$CC` and `CHARMI0_DATAFLOW_CHECK`. The output path, `--emit-llvm`, `--emit-obj`, `--emit-deps` and `--link-arg` are not in it: they name files written after the compile or arguments of the link. Its input log records every question the front end asked the file system, each with its answer: the sha256 of every file read (every module, every `charmi.toml`, `charmi.lock`, the embedded files of `@embed_file`, a git dependency's `.charmi-pkg` marker), whether each candidate path of an import exists and the names in each directory it listed (so a module added in an earlier root, or an `@embed_file` target created later, is seen), every `realpath`, whether a package-cache checkout still hashes to its locked hash, and the symbols of each `@link` library the C compiler finds (the `N002` check, 7.2). A compile that ran `git` is not stored. A compile that ended in an internal error (`I001`), an unreadable input (`D001`), an LLVM failure (`D002`) or the recursion limit (`D003`) is not stored either.
+**What a `build` entry depends on.** Its key is everything the command line and the environment say: the compiler's own source (a hash of `charmi0/*.py`), the Python and llvmlite versions, the optimisation level, `-g`, the target (`--target`, `--cpu`, `--target-features` as resolved), `--main-stack`, `--leak-check`, `--static` and `--c-malloc`, the `-I` roots in order, `--stdlib`, the package cache directory, whether the compile makes an executable, whether it is `check`, `build` or `test` (a test build is its own entry, with `charmi:test_main`), the entry file as given and the working directory, `$CC` and `CHARMI_DATAFLOW_CHECK`. The output path, `--emit-llvm`, `--emit-obj`, `--emit-deps` and `--link-arg` are not in it: they name files written after the compile or arguments of the link. Its input log records every question the front end asked the file system, each with its answer: the sha256 of every file read (every module, every `charmi.toml`, `charmi.lock`, the embedded files of `@embed_file`, a git dependency's `.charmi-pkg` marker), whether each candidate path of an import exists and the names in each directory it listed (so a module added in an earlier root, or an `@embed_file` target created later, is seen), every `realpath`, whether a package-cache checkout still hashes to its locked hash, and the symbols of each `@link` library the C compiler finds (the `N002` check, 7.2). A compile that ran `git` is not stored. A compile that ended in an internal error (`I001`), an unreadable input (`D001`), an LLVM failure (`D002`) or the recursion limit (`D003`) is not stored either.
 
-**Where it lives and how far it is trusted.** The directory is created with mode 0700 and is used only when the user owns it (a cache directory owned by anyone else is neither read nor written). Entries are written to a temporary file and renamed, so concurrent compiles each leave a whole entry; an entry that is truncated, corrupt, of another format or filed under the wrong key is ignored and written again, silently. The cache is as trusted as the compiler itself: an `obj` entry is machine code that is linked. It holds at most 1 GiB (`CHARMI0_CACHE_MAX=SIZE`, with `K`, `M` or `G`; `0` for no limit): a process that stored something removes the least recently used entries, by modification time (a hit refreshes it once an hour), down to 75% of the limit, at most every thirty seconds and not while another process is doing so. The package cache of git dependencies (7.6, `pkg/` in the same directory) is never touched by it.
+**Where it lives and how far it is trusted.** The directory is created with mode 0700 and is used only when the user owns it (a cache directory owned by anyone else is neither read nor written). Entries are written to a temporary file and renamed, so concurrent compiles each leave a whole entry; an entry that is truncated, corrupt, of another format or filed under the wrong key is ignored and written again, silently. The cache is as trusted as the compiler itself: an `obj` entry is machine code that is linked. It holds at most 1 GiB (`CHARMI_CACHE_MAX=SIZE`, with `K`, `M` or `G`; `0` for no limit): a process that stored something removes the least recently used entries, by modification time (a hit refreshes it once an hour), down to 75% of the limit, at most every thirty seconds and not while another process is doing so. The package cache of git dependencies (7.6, `pkg/` in the same directory) is never touched by it.
 
-`--no-cache` (or `CHARMI0_NO_CACHE=1`) reads and writes nothing. `charmi0 cache dir` prints the directory, `charmi0 cache stats` the entries and bytes per namespace, `charmi0 cache clean` removes everything but the package cache. The language server (docs/lsp.md) reads `ast` and `check` entries and writes them only for text that is the file on disk (a `check` entry only for a function whose fingerprint reaches no unsaved buffer), and never reads or writes `obj` or `build`.
+`--no-cache` (or `CHARMI_NO_CACHE=1`) reads and writes nothing. `charmc cache dir` prints the directory, `charmc cache stats` the entries and bytes per namespace, `charmc cache clean` removes everything but the package cache. The language server (docs/lsp.md) reads `ast` and `check` entries and writes them only for text that is the file on disk (a `check` entry only for a function whose fingerprint reaches no unsaved buffer), and never reads or writes `obj` or `build`.
 
 ## 9. Example programs
 
@@ -1089,7 +1079,7 @@ const Connection = linear struct {
 
 ## 10. Checkpoint 1: a linear-checked native binary
 
-Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program to a native executable through LLVM with correct output, and every program in `tests/reject/` fails with its expected error code. No comptime, no std, no generics yet.
+Checkpoint 1 is done when `charmc run tests/run/*.charmi` compiles each program to a native executable through LLVM with correct output, and every program in `tests/reject/` fails with its expected error code. No comptime, no std, no generics yet.
 
 **Scope:** integers (`i32 i64 u8 u32 u64 usize bool`), `void`, structs (free and `linear`), functions, `let`/`var`, `if`/`else` as expressions, `while`, `loop`/`break`, `return`, arithmetic with **wrapping ops only** plus comparisons, `extern "c"` functions, string literals as `*u8`, and the linearity checker.
 
@@ -1110,7 +1100,7 @@ Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program
 ### CIR and checks
 
 - [x] Lower typed AST to CIR (8.2) with explicit `move`/`copy`/`borrow` operands.
-- [x] CIR printer (`charmi0 check --dump-cir`) for debugging and tests.
+- [x] CIR printer (`charmc check --dump-cir`) for debugging and tests.
 - [x] Kind computation: struct is linear if declared or has a linear field.
 - [x] Linearity checker (4.3) emitting `L001`–`L008` (closures and `defer` come later).
 - [x] Minimal borrow checker: `B001`, `B002` for locals within one function.
@@ -1120,7 +1110,7 @@ Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program
 
 - [x] Codegen from CIR to LLVM IR via `llvmlite`: functions, locals as `alloca` + `mem2reg`, structs, branches, loops, calls, extern calls.
 - [x] All functions `nounwind`; no `mustprogress`; plain (non-`nsw`) arithmetic.
-- [x] Object emission and link with system `cc` into an executable; `charmi0 run` builds and executes.
+- [x] Object emission and link with system `cc` into an executable; `charmc run` builds and executes.
 - [x] `--emit-llvm` flag writing the `.ll` file.
 
 ### Tests (minimum)
@@ -1156,7 +1146,7 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 - [x] Java conflict rules: duplicate single-item imports and import-vs-declaration clashes (`N011`), single-item imports shadow on-demand ones, ambiguous on-demand names reported where used (`N012`).
 - [x] `pub(package)` visibility and `pub(package) destructure` (L007 across the package).
 - [x] Import cycles accepted; constant-evaluation cycles still `T018`.
-- [x] `charmi0 build|run|check` with no file builds the package's `main` module; `main = "..."` override in `charmi.toml`.
+- [x] `charmc build|run|check` with no file builds the package's `main` module; `main = "..."` override in `charmi.toml`.
 - [x] Multi-module test packages under `tests/run/` and `tests/reject/` for every import form and error; Phase 2 relative-import tests migrated.
 - [x] Language server: definition, hover and references across modules; completion of module paths after `import`.
 - [x] VS Code grammar: `package` keyword, import paths, `.*`.
@@ -1200,7 +1190,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] `Tokens`, `Ast(K)`, `quote` with `$` splices and repetition (6.4).
 - [x] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
 - [x] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
-- [x] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmi0 build --emit-deps PATH`); tests include a comptime parser over an embedded table.
+- [x] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmc build --emit-deps PATH`); tests include a comptime parser over an embedded table.
 - [x] Interfaces (3.5): `interface { ... }` declarations with method signatures, embedding, default methods and associated constants; structural satisfaction with `C005` at the constraint site; `comptime T: I` constraints with bodies checked at the definition (`C006`); `T.satisfies(I)` in reflection.
 - [x] `dyn I` (3.5): view types made by `dyn I(&x)` / `dyn I(&mut x)` with static function tables, upcasts to embedded interfaces, `C007` for methods not callable through the receiver, borrow-checked as views (4.4).
 - [x] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
@@ -1211,7 +1201,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values), plain / `try_` ownership pairs, `deinit` of disposable elements, sort, `Map.entry`.
 - [x] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
 - [x] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
-- [x] `std.testing` with `test` blocks and `charmi0 test`; tests check for leaks automatically.
+- [x] `std.testing` with `test` blocks and `charmc test`; tests check for leaks automatically.
 - [x] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).
 - [x] `linear dyn I` (3.5) owning a `Box(T)`, consumed exactly once through one of the interface's `self: Self` methods; `std.io` `Reader`/`Writer` and `Allocator` expressed as interfaces.
 
@@ -1236,10 +1226,10 @@ Runs after Phase 5.1 and 5.1b (`W001`) and before Phase 5.2, whose formatter lay
 
 Runs after Phase 5.1 and 5.1c, the last 5.x step before 5.3 (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
 
-- [x] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
+- [x] `charmc fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
 - [x] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
 - [x] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
-- [x] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmi0 fmt --check`.
+- [x] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmc fmt --check`.
 
 ### Phase 5.3: Vectors and SIMD
 
@@ -1282,7 +1272,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 
 - [x] `charmi.toml` packages, path and git dependencies with lockfile.
 - Formatter (`charmi fmt`): moved to Phase 5.2.
-- [x] `charmi0 audit`: lists every `unsafe` block and macro-generated `unsafe`, and the FFI surface, by package, as text or JSON, with an `[audit]` allow list for `--deny-unsafe` and `--require-safety` (slice 7b: docs/checklists/phase7b-audit.md, decisions D-430..).
+- [x] `charmc audit`: lists every `unsafe` block and macro-generated `unsafe`, and the FFI surface, by package, as text or JSON, with an `[audit]` allow list for `--deny-unsafe` and `--require-safety` (slice 7b: docs/checklists/phase7b-audit.md, decisions D-430..).
 - [x] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
 - [x] Incremental compilation cache keyed on module hashes.
 - [x] Static executables via LLVM-libc: `--static` / `[build] static`, the only static libc (no musl target, never static glibc); std replaces the C functions LLVM-libc lacks (slice 7d: docs/checklists/phase7d-static-llvm-libc.md, decisions D-447..D-455).

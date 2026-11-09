@@ -1,6 +1,6 @@
 # Charmi style
 
-This is the one canonical layout of Charmi source, the layout `charmi0 fmt`
+This is the one canonical layout of Charmi source, the layout `charmc fmt`
 writes (spec 11 Phase 5.2; the rules and their reasons are recorded in
 `docs/decisions.md`, D-296..D-318). There are no options and no
 configuration files: every Charmi file in the one style is easier to read,

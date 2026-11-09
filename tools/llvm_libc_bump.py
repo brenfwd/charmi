@@ -37,7 +37,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
 import llvm_libc_build as b  # noqa: E402
-from charmi0 import staticlink  # noqa: E402
+import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 BUILD_SCRIPT = os.path.join(HERE, "llvm_libc_build.py")
 ENTRYPOINT_DATA = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints")

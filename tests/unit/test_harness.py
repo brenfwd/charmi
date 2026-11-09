@@ -775,17 +775,6 @@ class ExpectCompilerTests(unittest.TestCase):
         exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-compiler: charmc\n")
         self.assertTrue(any("duplicate `// expect-compiler:`" in p for p in exp.problems), exp.problems)
 
-    def test_skipped_under_charmi0_not_passed(self):
-        # The default compiler (charmi0) never compiles it: the case is
-        # skipped, also a reject case, and counted apart from the passes.
-        opts = rt.Options()
-        for kind, text in (("run", "// expect-compiler: charmc\n// expect-output:\n// hi\nnot charmi\n"),
-                           ("reject", "// expect-compiler: charmc\n// expect-error: S001 at line 3\n"
-                                      "bad ( // <- S001\n")):
-            r = rt.run_case(self.case(kind, "only.charmi", text), opts)
-            self.assertEqual(r.status, rt.SKIP, r.detail)
-            self.assertIn("skipped (charmc-only)", r.detail)
-
     def test_run_by_another_compiler(self):
         fake = os.path.join(self.dir, "fake_charmc.py")
         write(fake, FAKE_COMPILER)

@@ -486,7 +486,7 @@ class DiagnosticsTest(unittest.TestCase):
 
     def test_generic_precheck_and_instance_notes(self):
         # Phase 4b (decisions D-148..D-150): C003, C010 and the instance
-        # notes are published as `charmi0 check` reports them.
+        # notes are published as `charmc check` reports them.
         text = "pub fn keep(comptime T: type, a: T, b: T) T { a }\npub fn main() i32 { 0 }\n"
         diags = self.c.open(uri_for("generic.charmi"), text)
         self.assertEqual([d["code"] for d in diags], ["C003"], diags)
@@ -2109,7 +2109,7 @@ class StrFmtFeatureTest(unittest.TestCase):
 
 
 class BindgenFeatureTest(unittest.TestCase):
-    """Phase 6b (decisions D-340): modules `charmi0 bindgen` generated --
+    """Phase 6b (decisions D-340): modules `charmc bindgen` generated --
     the committed zlib bindings of examples/ and a golden with structs,
     unions and their `comptime` layout assertions -- open with no
     diagnostics, and hover over generated declarations shows their doc
@@ -2703,7 +2703,7 @@ test "t" {
 class UnsafeAuditFeatureTest(unittest.TestCase):
     """Phase 7b (decisions D-437): the "N unsafe (M macro-made)" code lens
     and the hover of a macro call that makes an `unsafe` (the same sites
-    `charmi0 audit` lists: ``hir.unsafe_sites``)."""
+    `charmc audit` lists: ``hir.unsafe_sites``)."""
 
     @classmethod
     def setUpClass(cls):

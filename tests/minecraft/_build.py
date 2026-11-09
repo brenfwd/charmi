@@ -45,10 +45,23 @@ def _entry_versions():
     """The `VERSION` texts of the LLVM-libc and OpenSSL entries a static build
     uses (they are inputs of the executable)."""
     sys.path.insert(0, ROOT)
-    from charmi0 import staticlink
     out = []
-    libc, _ = staticlink.find_libc("x86_64", None)
-    ossl, _ = staticlink.find_openssl("x86_64", libc, None)
+    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+
+    def newest(openssl: bool) -> str:
+        found = []
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return ""
+        for name in names:
+            marker = os.path.join(root, name, "COMPLETE")
+            if name.startswith("openssl-") == openssl and "-x86_64-" in name and os.path.isfile(marker):
+                found.append((os.path.getmtime(marker), os.path.join(root, name)))
+        return max(found)[1] if found else ""
+
+    libc, ossl = newest(False), newest(True)
     for d in (libc, ossl):
         try:
             with open(os.path.join(d, "VERSION"), encoding="utf-8") as f:
@@ -76,8 +89,6 @@ def _source_hash(pkg):
             h.update(v.encode())
     h.update(compiler.identity().encode() + b"\n")  # charmc's path holds its sources' hash (D-1374)
     tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std")]
-    if compiler.is_charmi0():
-        tops.append(os.path.join(ROOT, "charmi0"))
     if pkg != PKG:
         tops.insert(0, os.path.join(pkg, "src"))
     for top in tops:

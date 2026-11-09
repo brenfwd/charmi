@@ -301,9 +301,9 @@ per bot in a `thread.Scope`, blocking sockets with a 10 ms read timeout.  Same p
 * **The other tests**: tests/minecraft without the load test runs 52 tests in about 55 s on an idle machine (the
   fuzzer 5 s, play 18 s, persistence 8 s, protocol 2 s); with the load test beside it the `minecraft` stages' wall
   time is about 60 s plus the builds (at most 120 s plus the build, the checklist's bound).
-* **Builds** (this machine, idle): the server `charmi0 check` 10.5 s, `build` -O0 11.8 s, `build -O2 --leak-check`
+* **Builds** (this machine, idle): the server `charmc check` 10.5 s, `build` -O0 11.8 s, `build -O2 --leak-check`
   17.1 s; the bots `check` 4.1 s, -O0 4.9 s, -O2 6.5 s.  About 2.5 s of each server figure is the registries'
-  comptime parse.  `charmi0 test` of the server package (66 tests) 29 s; of the bots (7 tests) 5 s.  The language
+  comptime parse.  `charmc test` of the server package (66 tests) 29 s; of the bots (7 tests) 5 s.  The language
   server opens the 25 modules with no diagnostics in about 80 s (tests/lsp/test_minecraft.py).
 
 ### The soak run

@@ -244,7 +244,7 @@ class UntakenComptimeTest(unittest.TestCase):
     """Phase 4i (decisions D-208): an untaken branch inside an unrolled
     `comptime for` resolves with the iteration's loop names bound, and a
     `pub` generic's untaken `else` is resolved by its instances and its
-    pre-check -- each unknown name published once, like `charmi0 check`, and
+    pre-check -- each unknown name published once, like `charmc check`, and
     the names that resolve linked (definition, references)."""
 
     @classmethod

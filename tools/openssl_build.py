@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds OpenSSL's libcrypto from source against LLVM-libc, for `std.crypto`
-in `charmi0 build --static` (phase 7e, decisions D-459; docs/checklists/
+in `charmc build --static` (phase 7e, decisions D-459; docs/checklists/
 phase7e-openssl-llvm-libc.md item 1).
 
     uv run python tools/openssl_build.py [--arch x86_64|aarch64|all] [--jobs N]
@@ -58,7 +58,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from charmi0 import staticlink  # noqa: E402  (stdlib only)
+import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # OpenSSL 3.5 is the LTS line (supported to 2030-04-08); std/crypto/openssl.charmi
 # binds the OpenSSL 3 ABI, so 3.6 and 4.x are not tried (D-459).

@@ -1,6 +1,6 @@
-"""Dump charmi0 lexer tokens as JSON for the grammar cross-check (test/crosscheck.ts).
+"""Dump charmc lexer tokens as JSON for the grammar cross-check (test/crosscheck.ts).
 
-Usage (from the repository root, or with ``uv run --project <repo>``)::
+Usage (from the repository root)::
 
     uv run python editors/vscode/test/lex_json.py FILE...   # JSON on stdout
 
@@ -8,104 +8,86 @@ For each file the output has ``tokens`` (kind, text, 0-based line, UTF-16
 start/end columns on that line -- VS Code's coordinates; a token spanning
 several lines, i.e. a multiline raw string, is clipped to its first line and
 reported with ``lines``), and ``errors`` (lexer diagnostic codes with
-1-based lines).  Only the stable stage API ``charmi0.lexer.lex`` is used.
-A raw brace group (``group`` token, phase 4f, decisions D-180) is flattened
-into its braces and inner tokens, so the cross-check compares those; a
-rule-6 character inside one is a ``punct`` with ``invalid`` set.
+1-based lines).  The tokens are charmc's `check --emit-tokens` dump, errors
+its `--error-format=short` lines.  A raw brace group (``group`` token, phase
+4f, decisions D-180) is flattened into its braces and inner tokens, so the
+cross-check compares those; a rule-6 character inside one is a ``punct`` with
+``invalid`` set.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
-if REPO not in sys.path:
-    sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "tests"))
 
-from charmi0.diagnostics import Diagnostics, SourceFile, TooManyErrors  # noqa: E402
-from charmi0.lexer import lex  # noqa: E402
+import compiler  # noqa: E402
+
+TOKEN = re.compile(r"^\s*(\d+):(\d+) (\w+) (\"(?:[^\"\\]|\\.)*\")((?: [a-z-]+(?:=\S.*?)?)*)$")
+GROUP = re.compile(r"^\s*(\d+):(\d+) group (\d+) tokens")
+CLOSE = re.compile(r"^\s*(\d+):(\d+) punct (\"(?:[^\"\\]|\\.)*\") end-group$")
+ERROR = re.compile(r"^(?:.*?):(\d+):\d+: (?:error|warning)\[(\w+)\]: (.*)$")
+SUFFIX = re.compile(r" suffix=(\S+)")
+VALUE = re.compile(r' value=(?:"(?:[^"\\]|\\.)*"|\S+)')
 
 
 def utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
-def flatten(toks: list) -> list:
-    """The lexer's tokens with each ``group`` token replaced by its braces
-    and inner tokens (iteratively)."""
-    out = []
-    stack = [(toks, 0, None)]
-    while stack:
-        lst, k, g = stack.pop()
-        if k >= len(lst):
-            if g is not None and g.close_tok is not None:
-                out.append(g.close_tok)
-            continue
-        t = lst[k]
-        stack.append((lst, k + 1, g))
-        if t.kind == "group":
-            out.append(t.open_tok)
-            stack.append((t.value, 0, t))
-            continue
-        out.append(t)
-    return out
-
-
-def dump(name: str, text: str) -> dict:
-    src = SourceFile(name, text)
-    diags = Diagnostics()
+def dump(path: str) -> dict:
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
+    lines = text.split("\n")
+    p = subprocess.run([*compiler.command(), "check", "--emit-tokens", "--error-format=short", path], cwd=REPO,
+                       capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=300)
     toks = []
-    try:
-        toks = lex(src, diags)
-    except TooManyErrors:
-        pass
-    out_toks = []
-    for tok in flatten(toks):
-        if tok.kind == "eof":
-            continue
-        line, col = src.line_col(tok.span.start)
-        end_line, end_col = src.line_col(tok.span.end)
-        line_text = src.line_text(line)
+
+    def add(line: int, col: int, kind: str, quoted: str, extra: str) -> None:
+        tok_text = json.loads(quoted)
+        line_text = lines[line - 1] if 0 < line <= len(lines) else ""
         if line_text.endswith("\r"):
-            line_text = line_text[: len(line_text) - 1]
+            line_text = line_text[:-1]
         start16 = utf16_len(line_text[: col - 1])
-        if end_line == line:
-            end16 = utf16_len(line_text[: end_col - 1])
-        else:
-            end16 = utf16_len(line_text)
-        out_toks.append(
-            {
-                "kind": tok.kind,
-                "text": tok.text,
-                "line": line - 1,
-                "start": start16,
-                "end": end16,
-                "lines": end_line - line + 1,
-                "suffix": tok.suffix,
-                "is_byte": tok.is_byte,
-                "is_raw": tok.is_raw,
-                "escaped": tok.escaped,
-                "invalid": tok.invalid,
-            }
-        )
+        n_lines = tok_text.count("\n") + 1
+        end16 = start16 + utf16_len(tok_text) if n_lines == 1 else utf16_len(line_text)
+        extra = VALUE.sub("", extra)
+        sm = SUFFIX.search(extra)
+        words = extra.split()
+        toks.append({"kind": kind, "text": tok_text, "line": line - 1, "start": start16, "end": end16,
+                     "lines": n_lines, "suffix": sm.group(1) if sm else None, "is_byte": "byte" in words,
+                     "is_raw": "raw" in words, "escaped": "escaped" in words, "invalid": "invalid" in words})
+
+    for raw in p.stdout.split("\n"):
+        m = GROUP.match(raw)
+        if m:
+            add(int(m.group(1)), int(m.group(2)), "punct", '"{"', "")
+            continue
+        m = CLOSE.match(raw)
+        if m:
+            add(int(m.group(1)), int(m.group(2)), "punct", m.group(3), "")
+            continue
+        m = TOKEN.match(raw)
+        if m and m.group(3) != "eof":
+            add(int(m.group(1)), int(m.group(2)), m.group(3), m.group(4), m.group(5))
     errors = []
-    for d in diags.items:
-        line = 0
-        if d.span is not None:
-            line = d.span.line
-        errors.append({"code": d.code, "line": line, "message": d.message})
-    return {"tokens": out_toks, "errors": errors}
+    for raw in p.stderr.split("\n"):
+        m = ERROR.match(raw)
+        if m:
+            errors.append({"code": m.group(2), "line": int(m.group(1)), "message": m.group(3)})
+    return {"tokens": toks, "errors": errors}
 
 
 def main(argv: list[str]) -> int:
-    result = {}
-    for arg in argv:
-        with open(arg, "r", encoding="utf-8", newline="") as f:
-            text = f.read()
-        result[arg] = dump(arg, text)
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
+        result = dict(zip(argv, ex.map(dump, argv)))
     sys.stdout.write(json.dumps(result))
     return 0
 

@@ -148,9 +148,6 @@ FRONTEND_MODULES = ("lexer", "parser", "resolve", "sema", "lower", "linearity", 
 
 
 def frontend_available() -> bool:
-    for name in FRONTEND_MODULES:
-        if importlib.util.find_spec("charmi0." + name) is None:
-            return False
     return True
 
 
@@ -202,20 +199,5 @@ class SmokeTests(CodegenTestCase):
 
 
 class RunExecutableTests(CodegenTestCase):
-    def test_forwards_args_stdio_and_status(self):
-        script = os.path.join(self.tmp, "echo.sh")
-        with open(script, "w", encoding="utf-8") as f:
-            f.write('#!/bin/sh\necho "out:$1:$2"\necho "err:$#" >&2\nexit 7\n')
-        os.chmod(script, 0o755)
-        code = ("import sys\nfrom charmi0 import driver\n"
-                f"sys.exit(driver.run_executable({script!r}, ['a b', '-c']))\n")
-        env = dict(os.environ)
-        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
-        self.assertEqual(proc.stdout, "out:a b:-c\n")
-        self.assertEqual(proc.stderr, "err:2\n")
-        self.assertEqual(proc.returncode, 7)
-
-
 if __name__ == "__main__":
     unittest.main()

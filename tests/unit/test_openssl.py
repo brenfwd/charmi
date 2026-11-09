@@ -14,7 +14,7 @@ compiler with a fake `$CC` and fake LLVM-libc / OpenSSL directories.
 * FindTests: `staticlink.find_openssl` pairs an entry with the libc recipe it
   was built against and ignores incomplete ones.
 * LinkTests: `link_flags` / `static_link_command` with and without an OpenSSL
-  directory, and `charmi0 build --static` with fake directories: D012 "no
+  directory, and `charmc build --static` with fake directories: D012 "no
   OpenSSL" for each import form, `@link("ssl")`, the link line.
 * RealOpensslTests (need the cache `tools/openssl_build.py` fills; skipped with
   a printed reason, a failure in CI mode): the audit reproduces the probe's
@@ -438,7 +438,7 @@ class LinkTests(unittest.TestCase):
         self.cc = make_fake_cc(self.d)
         self.log = os.path.join(self.d, "cc.log")
         self.libc = make_fake_libc(os.path.join(self.d, "libc"))
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI0_OPENSSL": "", "CHARMI0_LLVM_LIBC_CACHE": "",
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_OPENSSL": "", "CHARMI_LLVM_LIBC_CACHE": "",
                     "XDG_CACHE_HOME": os.path.join(self.d, "xdg")}
 
     def command(self) -> list[str]:
@@ -482,7 +482,7 @@ class LinkTests(unittest.TestCase):
                 self.assertIn("tools/openssl_build.py", r.stderr)
                 self.assertIn("--openssl DIR", r.stderr)
                 self.assertNotIn("not available in static builds", r.stderr)  # no cascade
-                self.assertNotIn("$", r.stderr.replace("`$CHARMI0_OPENSSL`", ""))
+                self.assertNotIn("$", r.stderr.replace("`$CHARMI_OPENSSL`", ""))
 
     @slow
     def test_a_named_directory_that_is_no_openssl_is_d012(self):
@@ -502,13 +502,13 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         dirs = [os.path.realpath(os.path.join(pkg, a[2:])) for a in self.command() if a.startswith("-L")]
         self.assertIn(os.path.realpath(os.path.join(ossl, "lib")), dirs)
-        # the flag wins over the manifest; `$CHARMI0_OPENSSL` is below the manifest
+        # the flag wins over the manifest; `$CHARMI_OPENSSL` is below the manifest
         other = fake_openssl(os.path.join(self.d, "other"))
         r = charmi0(["build", "--openssl", other, "-o", os.path.join(pkg, "p")], cwd=pkg, env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-L" + os.path.join(other, "lib"), self.command())
         self.assertNotIn(os.path.join(ossl, "lib"), [a[2:] for a in self.command() if a.startswith("-L")])
-        r = self.build(AES_USE, name="e", env={"CHARMI0_OPENSSL": ossl})
+        r = self.build(AES_USE, name="e", env={"CHARMI_OPENSSL": ossl})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-L" + os.path.join(ossl, "lib"), self.command())
         # a wrong `[build] openssl` is D004
@@ -592,7 +592,7 @@ pub fn main() i32 {
     0
 }
 """
-        r = self.build(prog, env={"CHARMI0_LLVM_LIBC_CACHE": cache})
+        r = self.build(prog, env={"CHARMI_LLVM_LIBC_CACHE": cache})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count("error[D012]"), 1, r.stderr)
         self.assertIn("`EVP_CIPHER_CTX_new` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` block",

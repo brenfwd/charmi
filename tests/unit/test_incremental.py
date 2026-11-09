@@ -3,9 +3,9 @@ decisions D-440..; spec 8.7).
 
 The property tested everywhere: the cache never changes what a compile does.
 For each change to a program, its files or its flags, the compile with a warm
-cache is compared with the same compile under ``CHARMI0_NO_CACHE=1``: exit
+cache is compared with the same compile under ``CHARMI_NO_CACHE=1``: exit
 status, standard error, standard output, the ``--emit-llvm`` file and the
-output of the executable.  The hit counters (``CHARMI0_PHASE_TIMES``,
+output of the executable.  The hit counters (``CHARMI_PHASE_TIMES``,
 phases.py) prove that something was reused.  Every compile is a process of its
 own (``python -m charmi0``) with a private ``XDG_CACHE_HOME``.
 """
@@ -61,7 +61,7 @@ EXPECT = "42 7 104 11 42\n"
 
 class Run:
     """One compiler process: its exit status, output and the counters of
-    ``CHARMI0_PHASE_TIMES``; for a build also the executable's output and
+    ``CHARMI_PHASE_TIMES``; for a build also the executable's output and
     the ``--emit-llvm`` text."""
 
     def __init__(self) -> None:
@@ -112,12 +112,12 @@ class Lab:
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT
         env["XDG_CACHE_HOME"] = self.xdg
-        env["CHARMI0_PHASE_TIMES"] = times
-        env.pop("CHARMI0_NO_CACHE", None)
-        env.pop("CHARMI0_CACHE_ONLY", None)
-        env.pop("CHARMI0_DATAFLOW_CHECK", None)
+        env["CHARMI_PHASE_TIMES"] = times
+        env.pop("CHARMI_NO_CACHE", None)
+        env.pop("CHARMI_CACHE_ONLY", None)
+        env.pop("CHARMI_DATAFLOW_CHECK", None)
         if not cache:
-            env["CHARMI0_NO_CACHE"] = "1"
+            env["CHARMI_NO_CACHE"] = "1"
         if extra:
             env.update(extra)
         return env
@@ -176,7 +176,7 @@ def slurp(path: str) -> str:
 
 def hits(r: Run) -> tuple[int, int]:
     if not r.counters:
-        # charmc gap (docs/backlog.md, M4 port): charmc writes no CHARMI0_PHASE_TIMES file, so the cache's
+        # charmc gap (docs/backlog.md, M4 port): charmc writes no CHARMI_PHASE_TIMES file, so the cache's
         # hit / miss counters cannot be observed
         raise unittest.SkipTest("charmc writes no phase-times counters")
     return r.count("build_hits"), r.count("build_misses")
@@ -733,13 +733,13 @@ class InteractionTests(unittest.TestCase):
         # `cache clean` leaves the package cache: the build still resolves offline.
         c = lab.charmi(["cache", "clean"], cwd=app)
         self.assertEqual(c.rc, 0, c.err)
-        self.assertTrue(os.path.isdir(os.path.join(lab.xdg, "charmi0", "pkg")))
+        self.assertTrue(os.path.isdir(os.path.join(lab.xdg, "charmc", "pkg")))
         after = lab.build(cwd=app)
         self.assertEqual((after.rc, after.program), (0, "0\n10\n"), after.err)
         self.assertEqual(hits(after), (0, 1))
         # A corrupted checkout (a file of the cache edited) is D009, never a stale hit.
         found = 0
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi0", "pkg")):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", "pkg")):
             if "g.charmi" in names:
                 src = os.path.join(dirpath, "g.charmi")
                 os.chmod(dirpath, 0o755)
@@ -791,7 +791,7 @@ class InteractionTests(unittest.TestCase):
 class StoreTests(unittest.TestCase):
     def entries(self, lab: Lab, ns: str) -> list[str]:
         out: list[str] = []
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi0", ns)):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", ns)):
             for n in names:
                 if n.endswith(".pickle"):
                     out.append(os.path.join(dirpath, n))
@@ -853,7 +853,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([r.rc for r in results], [0, 0])
         self.assertEqual(results[0].err, results[1].err)
         left = []
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi0")):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc")):
             left += [n for n in names if n.startswith(".tmp-")]
         self.assertEqual(left, [])
         self.assertEqual(hits(lab.build()), (1, 0))
@@ -862,21 +862,21 @@ class StoreTests(unittest.TestCase):
         lab = Lab(self)
         lab.build()
         d = lab.charmi(["cache", "dir"])
-        self.assertEqual(d.out.strip(), os.path.join(lab.xdg, "charmi0"))
+        self.assertEqual(d.out.strip(), os.path.join(lab.xdg, "charmc"))
         st = lab.charmi(["cache", "stats"])
         self.assertEqual(st.rc, 0)
         for ns in ("ast", "check", "obj", "build", "std-ast", "pkg"):
             self.assertIn(ns, st.out)
         # Entries of the old std-ast layout and a package cache.
-        os.makedirs(os.path.join(lab.xdg, "charmi0", "std-ast"))
-        os.makedirs(os.path.join(lab.xdg, "charmi0", "pkg", "git"))
-        lab.write({"xdg/charmi0/std-ast/x.pickle": "x", "xdg/charmi0/pkg/git/keep": "keep"})
+        os.makedirs(os.path.join(lab.xdg, "charmc", "std-ast"))
+        os.makedirs(os.path.join(lab.xdg, "charmc", "pkg", "git"))
+        lab.write({"xdg/charmi0/std-ast/x.pickle": "x", "xdg/charmc/pkg/git/keep": "keep"})
         c = lab.charmi(["cache", "clean"])
         self.assertEqual(c.rc, 0)
-        self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmi0", "pkg", "git")), ["keep"])
-        self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmi0", "std-ast")))
+        self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmc", "pkg", "git")), ["keep"])
+        self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmc", "std-ast")))
         for ns in ("ast", "obj", "build"):
-            self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmi0", ns)))
+            self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmc", ns)))
         self.assertEqual(hits(lab.build()), (0, 1))
         # Misuse is a usage error.
         for bad in ([], ["frobnicate"], ["dir", "extra"], ["clean", "--all"]):
@@ -897,7 +897,7 @@ class StoreTests(unittest.TestCase):
     def test_a_cache_directory_with_open_permissions_is_made_private(self) -> None:
         lab = Lab(self)
         lab.build()
-        top = os.path.join(lab.xdg, "charmi0")
+        top = os.path.join(lab.xdg, "charmc")
         os.chmod(top, 0o777)
         r = lab.build()
         self.assertEqual(hits(r), (1, 0))
@@ -905,7 +905,7 @@ class StoreTests(unittest.TestCase):
 
     @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_a_symlinked_root_is_never_chmoded(self) -> None:
-        # Review finding 7c #7: $XDG_CACHE_HOME/charmi0 a symlink to a directory of the user's: its mode is left
+        # Review finding 7c #7: $XDG_CACHE_HOME/charmc a symlink to a directory of the user's: its mode is left
         # alone; used when only the user can write to it, not used (no entry written) when others can.
         lab = Lab(self)
         for mode, used in ((0o755, True), (0o775, False)):
@@ -914,7 +914,7 @@ class StoreTests(unittest.TestCase):
             os.chmod(target, mode)
             shutil.rmtree(lab.xdg, ignore_errors=True)
             os.makedirs(lab.xdg)
-            os.symlink(target, os.path.join(lab.xdg, "charmi0"))
+            os.symlink(target, os.path.join(lab.xdg, "charmc"))
             first = lab.build()
             second = lab.build()
             self.assertEqual(os.stat(target).st_mode & 0o777, mode)
@@ -927,7 +927,7 @@ class StoreTests(unittest.TestCase):
     def test_directories_are_private(self) -> None:
         lab = Lab(self)
         lab.build()
-        top = os.path.join(lab.xdg, "charmi0")
+        top = os.path.join(lab.xdg, "charmc")
         for dirpath, dirs, _names in os.walk(top):
             for d in dirs:
                 self.assertEqual(os.stat(os.path.join(dirpath, d)).st_mode & 0o077, 0, os.path.join(dirpath, d))
@@ -936,7 +936,7 @@ class StoreTests(unittest.TestCase):
 
 class FuzzTests(unittest.TestCase):
     """30 random edits and flag flips of a six-module package, each compile compared with the same compile
-    under ``CHARMI0_NO_CACHE=1`` (tests/incremental_fuzz.py; tests/perf/incremental_fuzz.py sweeps more seeds)."""
+    under ``CHARMI_NO_CACHE=1`` (tests/incremental_fuzz.py; tests/perf/incremental_fuzz.py sweeps more seeds)."""
 
     @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_warm_equals_off_after_every_step(self) -> None:
@@ -950,7 +950,7 @@ class FuzzTests(unittest.TestCase):
         incremental_fuzz.run_seed(7, 30, lab.root, runner)
         # Something was reused on the way: the cache has `build` entries.
         n = 0
-        for _dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi0", "build")):
+        for _dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", "build")):
             n += len(names)
         self.assertGreater(n, 5)
 
@@ -963,7 +963,7 @@ class FuzzTests(unittest.TestCase):
         hits = [0]
 
         def runner(args: list[str], cache: bool) -> tuple[int, str, str]:
-            r = lab.charmi(args, cache=cache, env={"CHARMI0_CACHE_ONLY": "ast,check,obj"} if cache else None)
+            r = lab.charmi(args, cache=cache, env={"CHARMI_CACHE_ONLY": "ast,check,obj"} if cache else None)
             hits[0] += r.count("check_hits")
             return r.rc, r.out, r.err
 
@@ -994,7 +994,7 @@ class CheckCacheBuildTests(unittest.TestCase):
     """The `check` namespace through the command line: an edit misses the `build` entry, and the functions
     whose fingerprints it leaves alone come from `check`."""
 
-    ONLY = {"CHARMI0_CACHE_ONLY": "ast,check,obj"}
+    ONLY = {"CHARMI_CACHE_ONLY": "ast,check,obj"}
 
     def checked(self, r: Run) -> tuple[int, int]:
         return r.count("check_hits"), r.count("check_misses")
@@ -1032,7 +1032,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         # parsed) hits every `check` entry the first stored; the closures' capture modes are strings of the AST.
         lab = Lab(self, None)
         src = os.path.join(ROOT, "examples/12_closures.charmi")
-        env = {"CHARMI0_CACHE_ONLY": "ast,check"}
+        env = {"CHARMI_CACHE_ONLY": "ast,check"}
         first = lab.charmi(["check", src], cwd=ROOT, env=env)
         second = lab.charmi(["check", src], cwd=ROOT, env=env)
         self.assertEqual(first.rc, 0)
@@ -1182,9 +1182,9 @@ class SpeedTests(unittest.TestCase):
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT
         env["XDG_CACHE_HOME"] = lab.xdg
-        env.pop("CHARMI0_NO_CACHE", None)
-        env.pop("CHARMI0_CACHE_ONLY", None)
-        env.pop("CHARMI0_PHASE_TIMES", None)
+        env.pop("CHARMI_NO_CACHE", None)
+        env.pop("CHARMI_CACHE_ONLY", None)
+        env.pop("CHARMI_PHASE_TIMES", None)
         return env
 
     @performance
@@ -1204,7 +1204,7 @@ class SpeedTests(unittest.TestCase):
             shutil.rmtree(lab.xdg, ignore_errors=True)
             children_cpu(["build", "-O2", "-o", out], cwd, env)  # fills every namespace
             for ns in ("build", "obj", "check"):
-                shutil.rmtree(os.path.join(lab.xdg, "charmi0", ns), ignore_errors=True)
+                shutil.rmtree(os.path.join(lab.xdg, "charmc", ns), ignore_errors=True)
             cold.append(children_cpu(["build", "-O2", "-o", out], cwd, env))  # only `ast` is warm
             noop.append(children_cpu(["build", "-O2", "-o", out], cwd, env))
             with open(lab.path("p/src/leaf.charmi"), "a", encoding="utf-8") as f:
@@ -1228,7 +1228,7 @@ class SpeedTests(unittest.TestCase):
         for k in range(3):
             children_cpu(["build", "-o", out], cwd, env)
             for ns in ("build", "obj", "check"):
-                shutil.rmtree(os.path.join(lab.xdg, "charmi0", ns), ignore_errors=True)
+                shutil.rmtree(os.path.join(lab.xdg, "charmc", ns), ignore_errors=True)
             cold.append(children_cpu(["build", "-o", out], cwd, env))
             with open(lab.path("p/src/leaf.charmi"), "w", encoding="utf-8") as f:
                 f.write(f"pub fn one() i32 {{ {k + 2} }}\n")

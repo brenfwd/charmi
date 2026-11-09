@@ -34,7 +34,7 @@ Each view borrows `env`, so `env.finish()` while one is still used is
 L008 -- also a container that stores `env.allocator()`.  `main` returning
 `Err(e)` prints `error: <variant>` on standard error and exits 1;
 `std.process.exit(code)` ends the process at once with another status.
-`charmi0 build --leak-check` (or `[build] leak_check = true` in
+`charmc build --leak-check` (or `[build] leak_check = true` in
 charmi.toml) makes the program fail at exit when allocations are still
 live.
 
@@ -55,7 +55,7 @@ error: 1 allocations (40 bytes) still live at exit
 `env.alloc_stats()` works in both modes: `live_allocations` and
 `live_bytes` are exact whenever no other thread is allocating;
 `peak_bytes` is exact for single-threaded allocation, a lower bound
-otherwise.  `charmi0 test`'s per-test leak check uses the same counts.
+otherwise.  `charmc test`'s per-test leak check uses the same counts.
 
 ## Owning values and `?`: `errdefer`
 
@@ -536,16 +536,16 @@ test corpus, the examples and std's tests natively (decisions D-386).
 
 ## Static builds (phase 7d)
 
-`charmi0 build --static` (or `[build] static = true`, or `--target
+`charmc build --static` (or `[build] static = true`, or `--target
 x86_64-unknown-linux-llvm`) makes a static executable linked against
-LLVM-libc built in full-build mode -- the only static libc charmi0 supports: there is no
+LLVM-libc built in full-build mode -- the only static libc charmc supports: there is no
 musl target and `--static` never means static glibc.  It is for x86-64 and
 AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
-builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmi0/llvm-libc`; about
+builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
-`$CHARMI0_LLVM_LIBC` name another install.  `tools/openssl_build.py` builds the OpenSSL
+`$CHARMI_LLVM_LIBC` name another install.  `tools/openssl_build.py` builds the OpenSSL
 `libcrypto.a` that `std.crypto` links (below; `--openssl DIR`, `[build] openssl` or
-`$CHARMI0_OPENSSL` name another).  `std.target.is_static()` is a compile-time
+`$CHARMI_OPENSSL` name another).  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
 A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position

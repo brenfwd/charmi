@@ -1,5 +1,8 @@
 # Compiler internals: stage contracts (charmi0 and charmc)
 
+> charmi0 (`charmi0/*.py`, `charmi0.X` below) was deleted from HEAD (D-1477); it is at the tag `charmi0-seed-1`.  Sections that
+> describe its modules are the contracts charmc ports; the file and function names in them are the Python ones.
+
 This document is the contract between the stages of the bootstrap compiler.
 `charmc` (`charmc/src`) ports the same stages and keeps their contracts; where it
 differs, its section says so.  `charmi0` is frozen at the tag `charmi0-seed-1`
@@ -36,7 +39,7 @@ source text
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
       # phase 5a (D-215, D-216): extra -- files loaded as modules too
-      # (`charmi0 test` of a package or of std; N013 at the first line of a
+      # (`charmc test` of a package or of std; N013 at the first line of a
       # shadowed one); implicit -- module paths loaded when they exist
       # (std.testing for the test runner)
   sema.check(module: ast.Module, scope, diags, embeds=None, tests=None, leak_check=False,
@@ -98,8 +101,8 @@ source text
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
       # then writes opts.emit_deps_path when the compile succeeded (D-166)
       # opts.tests / test_runner / test_scope / test_files: which tests are
-      # checked, and `charmi0 test`'s runner (phase 5a, D-211, D-216)
-  testrun.run_tests(args, usage) -> int      # `charmi0 test` (phase 5a, D-216)
+      # checked, and `charmc test`'s runner (phase 5a, D-211, D-216)
+  testrun.run_tests(args, usage) -> int      # `charmc test` (phase 5a, D-216)
       # select_targets -> compile_file per executable -> run_one per test
       # (fd 3 the verdict pipe, D-215) -> the report; `--target` is the
       # build's triple, `--no-run` stops after the link (phase 6h, D-387)
@@ -127,7 +130,7 @@ an error to one of those P005s (a linear element moved out of, or
 overwritten at, a constant index past an array's end, D-119). No code is
 generated for a program with errors.  After codegen the `stack` stage checks
 the stack bound of `main` (P007) from the frame sizes LLVM reported while
-emitting the object, at every optimization level; `charmi0 check` and the
+emitting the object, at every optimization level; `charmc check` and the
 language server stop before codegen, so they never report P007 (D-130).
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
@@ -163,10 +166,10 @@ emitted. The **line** of the primary span is part of the test contract
 | D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
 | D008 | `deps` / `project` | the dependency's key line in the `charmi.toml` that wrote it (no name or version, a mismatched name, two sources, a cycle, a root outside the package, a name equal to a module of another root, overlapping roots), notes naming the chains (phase 7a, D-424, D-427) |
 | D009 | `deps` | the dependency's key line: no lock, a stale lock entry, not in the package cache, a hash mismatch, a git failure, a symbolic link or submodule in the tree; a malformed `charmi.lock` (its line) (phase 7a, D-425, D-426) |
-| D010 | `audit` (`charmi0 audit --deny-unsafe`) | the `unsafe` keyword of a site outside `[audit] allow_unsafe` (a macro-made one at the macro call), listed in the report's `violations`, not as a diagnostic on stderr (phase 7b, D-433, D-436) |
-| D011 | `audit` (`charmi0 audit --require-safety`, default for `std`) | the `unsafe` keyword of a site with no `// SAFETY:` comment on its line, the three before it or in the comment block above (a macro-made one: at the `unsafe` in the macro's `quote`, which the report names by the call), listed in `violations` (phase 7b, D-433, D-436) |
-| D006 | `charmi0 bindgen` (`bindgen/__init__.py`) | no span: no loadable libclang or no Python bindings; notes list the libraries tried and the four fixes (phase 6b, D-340) |
-| D007 | `charmi0 bindgen` | the location clang gives for each error of the C header (one per error; nothing is written) (phase 6b, D-340) |
+| D010 | `audit` (`charmc audit --deny-unsafe`) | the `unsafe` keyword of a site outside `[audit] allow_unsafe` (a macro-made one at the macro call), listed in the report's `violations`, not as a diagnostic on stderr (phase 7b, D-433, D-436) |
+| D011 | `audit` (`charmc audit --require-safety`, default for `std`) | the `unsafe` keyword of a site with no `// SAFETY:` comment on its line, the three before it or in the comment block above (a macro-made one: at the `unsafe` in the macro's `quote`, which the report names by the call), listed in `violations` (phase 7b, D-433, D-436) |
+| D006 | `charmc bindgen` (`bindgen/__init__.py`) | no span: no loadable libclang or no Python bindings; notes list the libraries tried and the four fixes (phase 6b, D-340) |
+| D007 | `charmc bindgen` | the location clang gives for each error of the C header (one per error; nothing is written) (phase 6b, D-340) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
 | N001 / N005 / N006 / N007 / N012 / N014 / T016 (untaken branches; phase 4i) | sema (`UntakenResolver`, `Checker.resolve_untaken`, reported by `emit_untaken_errors` when sema ends) | the name as written in an untaken `comptime if` branch (or a `comptime for` body with no iteration), once per (code, place) of the program (`diag_place`: the span and, in expanded code, the token's origin), without instance or iteration notes; never where a checked branch reported any error at the same place; no N001 after a statement that may be a macro call, or in a block whose macro call failed to expand (D-208, D-209) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
@@ -230,9 +233,9 @@ emitted. The **line** of the primary span is part of the test contract
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
 | S008 (`test` items, phase 5a) | parser (`Parser.parse_test_decl`; `parse_stmt` for a test in a body) | the `pub` / `pub(package)` before a test, each attribute before it, the name literal (raw, empty, a control character), the `test` inside a body (D-210) |
 | N002 (tests, phase 5a) | resolve (`define_module_names`) | the name literal of the second of two tests of one module named alike, with a label at the first (D-210) |
-| N013 (`tests/`, phase 5a) | resolve (`resolve(extra=..)`) | line 1 of a `tests/` file of `charmi0 test`'s package whose module path an own root also has (it is not compiled; D-216) |
+| N013 (`tests/`, phase 5a) | resolve (`resolve(extra=..)`) | line 1 of a `tests/` file of `charmc test`'s package whose module path an own root also has (it is not compiled; D-216) |
 | T001 (test tails, phase 5a) | sema (`BodyChecker.test_value`) | a test's tail that is neither `void` nor coerces to the test's `!void` result (a `u32`, a `?u32`) -- for a tail block, `if`/`else` or `match`, the branch's value (D-219) --, with a help naming `?` and `Ok({})` (D-211) |
-| T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmi0 test FILE`), else offset 0 of the file (D-219) |
+| T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmc test FILE`), else offset 0 of the file (D-219) |
 | T013 (`main` forms, phase 5f) | sema (`Checker.check_main`; `build_env_start` for an inferred set) | `main`'s name: one note per problem -- `&Env` / `&mut Env`, two parameters, a program's own `Env`, `i32` with an `Env`, a result other than `void` / `!void` / `E!void`, `unsafe`, not `pub` -- and a help naming `pub fn main() i32`, `pub fn main() void`, `pub fn main(env: Env) !void`; an error variant of `main` with a linear payload (also once an inferred set is resolved, D-255) |
 | T037 (phase 5f) | sema (`Checker.check_test_params`, after the sets) | the parameter list of a test that takes anything but none, `env: Env`, `alloc: Allocator` or both (D-262) |
 | T040 (phase 5.3) | sema (`eval_vector_type`, `types.vector_shape_error`) | the `Vector(..)` call: the rule it breaks in the message and help (D-320) |
@@ -243,7 +246,7 @@ emitted. The **line** of the primary span is part of the test contract
 | T038 (phase 5.1) | sema (`BodyChecker.check_errdefer`, `errdefer_exit_error`) | the operand of an `errdefer` that is not a call; the `?` / `try` / `return` / `break` / `continue` that would leave its call (label at the `errdefer`); the `errdefer` keyword in a `defer` body, another errdefer's call, a `comptime` block, or a function returning neither `E!T` nor `?T` (D-290) |
 | L006 (`errdefer`) | sema (`check_errdefer`) | the call of an `errdefer` whose result is linear, once (not per copy), label at the `errdefer` (D-290) |
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
-| N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
+| N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmc test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
 | C011 (spawn closures, phase 6d) | sema (`BodyChecker.check_spawn_closure`, at a `@thread_spawn` function's call); borrow.py (`check_spawn_loans` at a `@thread_spawn` call, `check_thread_loans` at a `@thread_spawn(scoped)` call) | the closure argument with the capture and the part that is not `Send` (or the parameter count, a non-closure `F`, a result that is not `Send`, holds a reference or is `never`); a plain spawn's call with the borrowed place (`check_spawn_loans`, D-360); the scoped spawn's call with the borrowed place and why its type is not `Sync` / `Send`, the borrow as secondary label; borrow.py `check_thread_inflow` (D-410): the first instruction storing a loan a scoped closure could not hold into memory a running scoped thread borrows, the borrow as secondary label; later L008 / B003 about the refused locals are not reported (D-350, D-353) |
 | T015 (`@send` / `@sync` / `@not_send` / `@thread_spawn` / `@thread_start`, phase 6d) | sema (`check_attrs`, `send_attr_form`, `thread_attrs`) | the attribute: outside std, misplaced, or malformed (D-350, D-353) |
@@ -512,9 +515,9 @@ resolve can reject them with a helpful N009.
   `link_prefix` stay global (`http.client`).  A dependency file's
   `SourceFile.value_path` is `name/rel.charmi`.  **The lock** is
   `charmi.lock` (`serialize_lock` / `parse_lock`, `hash_entries`):
-  `fetch_graph` (`charmi0 fetch` / `update`, `deps.main`) writes it,
+  `fetch_graph` (`charmc fetch` / `update`, `deps.main`) writes it,
   `load_for_build` only reads it.  **The cache** (`--package-cache`,
-  default `$XDG_CACHE_HOME/charmi0/pkg`): `git/db/<sha256(url)[:16]>.git`
+  default `$XDG_CACHE_HOME/charmc/pkg`): `git/db/<sha256(url)[:16]>.git`
   bare mirrors under `flock`, `git/src/<name>-<commit[:12]>/` read-only
   trees with a `.charmi-pkg` marker (`url`, `commit`, `hash`) made from
   `git ls-tree` / `cat-file` in a temporary directory and `os.replace`d;
@@ -2390,7 +2393,7 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 D-130, phase 3d; run-time roots and reachability, phase 4i, D-207):
 `run_time_roots(prog)` lists the functions run time starts from, in
 program order: `main` and every `@export` function (`Function.is_export`),
-and -- only in a program without `main` (`charmi0 check` of a library, the
+and -- only in a program without `main` (`charmc check` of a library, the
 language server on a library module) -- every `Function.is_pub` (a `pub`
 function or method the program declares: lowering sets it for no generic
 instance, member of a constructed type or closure, which are reached
@@ -2533,7 +2536,7 @@ reached them yet, else in the next.  So the queue makes exactly the visits
 of the old round-robin sweep that can change a state, in the sweep's order:
 the states, and the join errors linearity reports while iterating (L003 /
 L004, `always=True`), are the sweep's by construction.  The guard is
-`MAX_ROUNDS * blocks` visits.  `CHARMI0_DATAFLOW_CHECK=1` also runs the old
+`MAX_ROUNDS * blocks` visits.  `CHARMI_DATAFLOW_CHECK=1` also runs the old
 sweeps (`_FnChecker.sweep` on a checker with scratch diagnostics,
 `borrow.may_hold_sweep` / `liveness_sweep`, `ranges.liveness_sweep`) and
 raises if any result differs (moved-at spans included).  The reporting
@@ -2893,18 +2896,18 @@ a float-to-integer `Cast` (only lowered after a range test).
 ## Driver and CLI
 
 ```
-python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: phase 7c (D-440..), build/run/check/test
-python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
-python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
-python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
-python -m charmi0 audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
-python -m charmi0 cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
+charmc build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: phase 7c (D-440..), build/run/check/test
+charmc run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
+charmc check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
+charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
+charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
+charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
+python -m charmc cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
 ```
 
 `cache` is dispatched like `fmt`, before `parse_args`, to
 `buildcache.cache_main`; exit status 2 for a missing, unknown or extra
-argument.  `--no-cache` (parsed with the build flags; `CHARMI0_NO_CACHE=1`
+argument.  `--no-cache` (parsed with the build flags; `CHARMI_NO_CACHE=1`
 does the same) makes the process neither read nor write the cache
 (`buildcache.disable`).
 
@@ -2912,7 +2915,7 @@ does the same) makes the process neither read nor write the cache
 `parse_args` (it takes no build flags); `__main__` imports `driver` and
 `cir` -- and so codegen and llvmlite -- only inside the functions that
 compile (`compile_with`, `build_front`, `cmd_build_variants`, `cmd_run`), so
-`charmi0 fmt` starts without them (D-309).
+`charmc fmt` starts without them (D-309).
 
 `test` (`charmi0/testrun.py`; `__main__.cmd_test`, `check_test_args`):
 `select_targets` turns the arguments into executables (`testrun.Target`:
@@ -3051,7 +3054,7 @@ module's object, with the start-up only when the program has `main`; given alone
 ### Static executables (phase 7d, D-447..D-457)
 
 charmi0/staticlink.py (stdlib only) is the shared module: the LLVM-libc directory (`find_libc`: `--llvm-libc` /
-`[build] llvm-libc`, `$CHARMI0_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture; the
+`[build] llvm-libc`, `$CHARMI_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture; the
 layout is `lib/{libc.a,libm.a,crt1.o,crti.o,crtn.o,libclang_rt.builtins-<arch>.a}`, `include/`, `VERSION`,
 `COMPLETE`), `static_link_command`, `link_flags` (the `@link` libraries a static build maps to nothing or refuses),
 the ELF `.symtab` and `ar` readers (`elf_symbols`, `ar_members`, `archive_symbols`) and `missing_symbols`.
@@ -3069,7 +3072,7 @@ command; D012 "cannot be used" when `staticlink.check_archives` finds `libc.a` o
 libraries when the object and the link arguments need nothing LLVM-libc lacks (`driver.unused_crypto`: an imported but unused
 `std.crypto.aes`, D-460; a `-lcrypto` link argument always stays), resolves the OpenSSL
 directory when the program links `crypto` (`driver.static_openssl`, `staticlink.find_openssl`: `--openssl` /
-`[build] openssl`, `$CHARMI0_OPENSSL`, else the newest complete `openssl-*-<arch>-*` entry whose `VERSION` says it was built against
+`[build] openssl`, `$CHARMI_OPENSSL`, else the newest complete `openssl-*-<arch>-*` entry whose `VERSION` says it was built against
 the libc recipe in use; D012 "no OpenSSL for ..." with the build command; D012 "cannot be used for <triple>" when
 `staticlink.check_openssl_archive` finds `lib/libcrypto.a` no ELF archive with symbols or built for another architecture, by
 the members' `e_machine`, D-460), runs
@@ -3084,7 +3087,7 @@ name the object needs that the cache's OpenSSL entry defines gets the help to pu
 -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o` (the archives by path: `zig cc` reads `-lc` as its own libc;
 `-static` alone gives `ET_EXEC`, D-455; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is D012; a failed cross link gets
 `cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
-unknown architecture is D012 in `settle_static`.  `charmi0 test std --static` runs every std module, the crypto ones included.
+unknown architecture is D012 in `settle_static`.  `charmc test std --static` runs every std module, the crypto ones included.
 
 **Static-PIE (phase 7f, D-501..D-506).**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
 `settle_static`) chooses the link only: it is in `buildcache.OPTION_EXCLUDED`, since the object is the same for both kinds.
@@ -3184,7 +3187,7 @@ and, at byte 1016, the lock.  Scudo stays in the one LLVM-libc entry; the link i
 `driver.duplicate_malloc` turns the linker's duplicate-definition message into the D002 help.  `--leak-check=all`
 makes sema's `build_env_start` call std.env's `start_ok_all` (`env_start_all`) instead of `start_ok(true)`.
 
-### `charmi0 bindgen` (phase 6b, D-340, D-341)
+### `charmc bindgen` (phase 6b, D-340, D-341)
 
 `charmi0/bindgen/` turns a C header into a Charmi module through libclang; it shares no stage with the compiler
 (it imports only `targets`, `diagnostics`, `lexer` / `resolve` for the reserved names, and `fmt`).  The command
@@ -3243,7 +3246,7 @@ identifier (for a function), an empty struct or incomplete enum (opaque), a macr
 Charmi cannot express (attribute or pragma), a packed union, a `static` or `inline` function, a global variable,
 a function-like macro, a macro that is not an integer, float or string constant, a name an extern cannot be
 renamed from, and the uses of any of these (by value for an opaque record).  Tests: tests/unit/test_bindgen.py
-(goldens in tests/bindgen for x86-64 and aarch64, each `charmi0 check`ed for its target; committed bindings
+(goldens in tests/bindgen for x86-64 and aarch64, each `charmc check`ed for its target; committed bindings
 current; CLI; robustness and @performance scaling), the `c-bindgen` run tests (bindgen_clib, bindgen_zlib,
 bindgen_pkg, bindgen_regress, tests/test/bindgen_tests), the rejects c011_bindgen_layout, n007_bindgen_not_pub,
 p005_bindgen_const_len, n001_bindgen_skipped, and tests/lsp `BindgenFeatureTest`; the review regressions are the
@@ -3278,7 +3281,7 @@ D005 at the use.
 
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
-`CHARMI0_PHASE_TIMES=<file>` (`charmi0/phases.py`; read once, by
+`CHARMI_PHASE_TIMES=<file>` (`charmi0/phases.py`; read once, by
 `__main__.main`, never otherwise): every stage's `time.process_time()` is
 accumulated exclusively (`phases.begin` / `end`; a nested stage pauses
 its parent) and `main` appends one JSON line per command, `{"argv",
@@ -3294,9 +3297,9 @@ two hash seeds, the equivalence oracle of a performance change.
 
 **Build cache.**  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
 (D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
-(the store, the keys, the size limit, `charmi0 cache`) and
+(the store, the keys, the size limit, `charmc cache`) and
 `charmi0/inputs.py` (the log of what a compile read) replace it.  Four
-namespaces below `$XDG_CACHE_HOME/charmi0/` (default `~/.cache/charmi0/`,
+namespaces below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`,
 a relative `XDG_CACHE_HOME` ignored): `ast`, `check` (the CIR checkers'
 results per function, `charmi0/checkcache.py`, D-446), `obj` and
 `build`; `pkg/` is the package cache (deps.py), never touched.  A
@@ -3315,9 +3318,9 @@ results per function, `charmi0/checkcache.py`, D-446), `obj` and
   chmod'ed and is used only when its target is not group- or
   other-writable).  Counters (`phases.count`):
   `<ns>_hits`, `<ns>_misses` (`build_*` at the lookup; `ast_*` per file).
-* **Limit** (`limit`, `evict`, `maybe_evict`).  1 GiB (`CHARMI0_CACHE_MAX`);
+* **Limit** (`limit`, `evict`, `maybe_evict`).  1 GiB (`CHARMI_CACHE_MAX`);
   `main` calls `maybe_evict` last: when the process stored an entry and the
-  `.scanned` stamp is over `CHARMI0_CACHE_SCAN` (30) seconds old, `evict`
+  `.scanned` stamp is over `CHARMI_CACHE_SCAN` (30) seconds old, `evict`
   removes the oldest entries (mtime, then path) of the four namespaces down
   to 75% under a non-blocking `flock` of `.lock`.
 * **`ast`** (`buildcache.parse_cached`, called by `resolve.load_module` for
@@ -3344,7 +3347,7 @@ results per function, `charmi0/checkcache.py`, D-446), `obj` and
   the package-cache directory, `--target`, `--leak-check`, `--main-stack`,
   the test flags, `entry_main`, `check_only`, `front_only`, the entry path
   as given and its realpath, the working directory, `$CC`,
-  `CHARMI0_DATAFLOW_CHECK`, the platform) plus `opt_level`, `debug` and
+  `CHARMI_DATAFLOW_CHECK`, the platform) plus `opt_level`, `debug` and
   whether there is an output (T013).  `OPTION_KEYED` / `OPTION_EXCLUDED`
   classify every `driver.Options` attribute (a unit test fails for one in
   neither).  The payload: the input log (`inputs.Log.items()`), the
@@ -3363,8 +3366,8 @@ results per function, `charmi0/checkcache.py`, D-446), `obj` and
   end's log: `cached_variant` looks each up before any front end runs.
 * **`check`** (`charmi0/checkcache.py`, D-446; `driver.check_and_finish`
   makes a `checkcache.Session` when `Options.use_cache`, the namespace is on
-  (`buildcache.check_enabled`: not under `--no-cache`, a `CHARMI0_CACHE_ONLY`
-  without it or the corpus hooks), `CHARMI0_DATAFLOW_CHECK` is unset and
+  (`buildcache.check_enabled`: not under `--no-cache`, a `CHARMI_CACHE_ONLY`
+  without it or the corpus hooks), `CHARMI_DATAFLOW_CHECK` is unset and
   there is no `embed_cache` (the language server); `linearity` / `borrow` /
   `ranges.check_program(prog, diags, cache)` take it and check each
   function through their `check_cached`).  One *pack* per compile: the
@@ -3394,11 +3397,11 @@ results per function, `charmi0/checkcache.py`, D-446), `obj` and
   runs)`), nothing for borrow, ranges' `proven` positions (`proven_of`,
   `set_proven`).  A check that raised stores nothing.  Counters
   `check_hits` / `check_misses` / `check_uncacheable`.
-  `CHARMI0_CHECK_VERIFY=1` (tests) checks on a hit anyway and fails (I001)
+  `CHARMI_CHECK_VERIFY=1` (tests) checks on a hit anyway and fails (I001)
   when the entry differs; tests/unit/test_incremental.py's `CheckCacheTests`
   classify every field of each cut class, perturb every shadowed field and
   compare warm with cold on a corpus slice; `--cache-twice` builds each case
-  a third time with `CHARMI0_CACHE_ONLY=ast,check,obj`.
+  a third time with `CHARMI_CACHE_ONLY=ast,check,obj`.
 * **The input log** (`inputs.py`).  `project`, `resolve`, `embed`, `sema`
   and the build side of `deps` ask the file system through
   `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
@@ -3427,21 +3430,21 @@ and D005's host check asks LLVM for its triple only off Linux.
 
 ## Audit (phase 7b, `charmi0/audit.py`; D-430..D-439)
 
-`charmi0 audit [FILE|DIR|std]` is dispatched by `__main__.main_inner` to
+`charmc audit [FILE|DIR|std]` is dispatched by `__main__.main_inner` to
 `audit.main` before `parse_args` (its own flags, like `fmt`); it imports no
 LLVM (`driver` is import-light, `codegen` and `lower` are never run: a test
 runs it with `targets.native_cpu` replaced by a bomb and checks that
 `llvmlite` and `charmi0.codegen` were not imported).
 
 **Collection** (`audit.Collector`).  The program is chosen like
-`charmi0 test`'s (`testrun.select_targets`: a FILE, the package around the
+`charmc test`'s (`testrun.select_targets`: a FILE, the package around the
 working directory or a DIR with `charmi.toml` -- own roots and `tests/` --,
 or the word `std`, which is `testrun.std_target`: `test_scope == "std"`,
 every std module loaded, `drop_file_root`), and compiled by
 `driver.compile_file` with `Options.front_only` (D-432): project, parse,
 resolve, sema, and then stop -- no lowering, no checkers, no `main` needed
 (so no T013), `tests=True` unless `--no-tests` (the `test` blocks are checked
-as `charmi0 check` does; `test_runner` is off, so `std.testing` is not loaded
+as `charmc check` does; `test_runner` is off, so `std.testing` is not loaded
 for the runner and the std counts do not depend on it; `--no-tests` also drops
 the files of `tests/` from the loaded set).  A compile error is printed as
 usual, the exit status is 1 (2 for I001) and `--format=json` still writes a
@@ -3493,7 +3496,7 @@ most blocks one function made at one key (a repeated `$( unsafe {..} )*`: same s
 condition's source text); the `[build] link_args` of every package
 (`project.key_span` of the key) and `--link-arg` (`"source": "cli"`, no
 file).  An entry whose span has an `ExpansionLink` (a macro made it) gets a `macro` object and the
-module and group of the link's origin (`Collector.ffi_at`).  A module whose first line is `// generated by charmi0 bindgen` marks
+module and group of the link's origin (`Collector.ffi_at`).  A module whose first line is `// generated by charmc bindgen` marks
 its entries `generated: "bindgen"`.  `// c-source:` (D-338) is test tooling
 and is not audited.
 
@@ -3636,7 +3639,7 @@ examples and std's tests for whoever has one.
   `unsafe { }` / `unsafe fn` (three lines, or the comment block directly
   above); no `abort` / `exit` / `_exit` / `@recursive` outside
   std/sys.charmi's `extern` block; no module-level `var`; every module has
-  `test` blocks (tests/unit/test_std_tests.py), run by `charmi0 test std`.
+  `test` blocks (tests/unit/test_std_tests.py), run by `charmc test std`.
 * **Allocators** call their backing inside `unsafe { }` (a view call is a
   callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
   Stack bound of a chain (D-280): the call cycle counts once
@@ -4010,7 +4013,7 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
   `version_num` is `OpenSSL_version_num`.  The `@link` reaches the link
   line (`-lcrypto`) only when std.crypto.aes or std.crypto.rsa is in the
   module graph; std.env imports only std.crypto.random.  The declarations
-  are checked against the host headers by `charmi0 bindgen` in
+  are checked against the host headers by `charmc bindgen` in
   tests/unit/test_std_crypto.py.
 * **Visibility.** std.crypto is a subpackage, so it reaches std.sys /
   std.os, and std.env reaches `random.make_random` / `retire_random`,
@@ -4062,7 +4065,7 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
 * **init.**  Once per process under std.heap's `llvm_init_words` lock: X86 + AArch64 initializers, the options
   `-no-x86-call-frame-opt -vectorize-slp=false`, the default fatal handler (D-472, D-477).
 * **Linking.**  No `@link`: `tools/llvm_config.py --link static|dynamic` prints the `--link-arg=` words (D-473).
-  `charmi0 test std` leaves std.llvm out (`testrun.without_std_llvm`); its tests are the package tests/llvm and
+  `charmc test std` leaves std.llvm out (`testrun.without_std_llvm`); its tests are the package tests/llvm and
   tests/unit/test_std_llvm.py, run by ci.sh's `llvm` stage (tools/ci_llvm.sh, D-479).
 * **Regeneration.**  `tools/gen_std_llvm.sh [OUT]` rewrites std/llvm/c.charmi from std/llvm/llvm_c.h and the pinned
   LLVM's headers; `RegenTests` fails when the file is stale.
@@ -4311,7 +4314,7 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
   `--link-arg` (`Expectations.c_sources`, `c_objects`).
   Phase 6b (D-341) adds repeatable `// c-bindgen: HEADER [FLAGS...] -o
   MODULE.charmi` lines (run, reject and `tests/test` cases): the harness runs
-  `charmi0 bindgen` first (`bindgen_modules`; HEADER relative to the test
+  `charmc bindgen` first (`bindgen_modules`; HEADER relative to the test
   unless absolute), writes MODULE (a relative module path, `c/zlib.charmi`)
   below a temporary root and builds with `-I ROOT`; under
   `CHARMI_SKIP_BINDGEN=1` such a case passes as "skipped".
@@ -4368,7 +4371,7 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
   that is neither directly after a `noreturn` call nor in a block without
   predecessors, in codegen's IR and after the `-O0` and `-O2` pipelines.
 
-`run_tests.py` uses `python -m charmi0 check --error-format=short` for reject
+`run_tests.py` uses `charmc check --error-format=short` for reject
 tests -- `build` to a temporary executable for one expecting a code of
 `BACKEND_CODES` (P007, reported after codegen; D-131) -- and `build` +
 executing the binary for run tests, runs tests in
@@ -4380,7 +4383,7 @@ build flags, each of which must print the expected output (D-098).
 flag sets too, from the front end of its default build, reported as a
 second list with its own count (what a separate `-k run/ -k test/
 --variants` run reports).  With several flag sets a case is compiled once:
-`charmi0 build|test FILE --variants "FLAGS;FLAGS..." -o DIR` runs the
+`charmc build|test FILE --variants "FLAGS;FLAGS..." -o DIR` runs the
 front end (parse through the CIR checkers, `driver.compile_front`) once
 and the back end per set (`driver.compile_variant`: codegen, stack check,
 link, on copies of the result and the diagnostics), writing `DIR/K.stdout`,
@@ -4420,7 +4423,7 @@ and one at a time), runs them alone.  ci.sh then prints a PASS/FAIL table
 first failing stage's status.  `./ci.sh --quick` (the inner loop, about
 a minute) runs the corpus at `-O0`, tests/unit with `CHARMI_QUICK=1` --
 which skips the tests marked `@corpus_wide` or `@performance`
-(`tests/procs.py`) -- and `charmi0 test std`, and says that it is the
+(`tests/procs.py`) -- and `charmc test std`, and says that it is the
 quick tier.  `--unit` and `tests/run_lsp.py` run each unittest module as
 its own process (`CHARMI_UNIT_JOBS`, `CHARMI_LSP_JOBS`, default min(8,
 CPUs/2), longest first by the measured `UNIT_WEIGHTS` / `LSP_WEIGHTS`,
@@ -4466,7 +4469,7 @@ Phase 5a (D-217):
 
 * `tests/test/**/*.charmi` (and package directories under `tests/test`,
   directives in `src/main.charmi`) -- `test` blocks: run with `charmi0
-  test FILE --error-format=short` (a package: `charmi0 test` in its
+  test FILE --error-format=short` (a package: `charmc test` in its
   directory, with `--stdlib std` when it has one) and matched on `//
   expect-output:` (exactly the report on stdout) and `// expect-exit:`
   (default 0); `// expect-error:` / `// expect-warning:` lines with `// <-`
@@ -4477,9 +4480,9 @@ Phase 5a (D-217):
   `tests/test/early_exit.charmi` (`exit` and a signal).
 * The std test policy: every module under `std/` has `test` blocks
   covering its `pub` functions, error paths included
-  (`tests/unit/test_std_tests.py`); `./ci.sh` runs `charmi0 test std`.
+  (`tests/unit/test_std_tests.py`); `./ci.sh` runs `charmc test std`.
 * `tests/unit/test_trap_audit.py` also audits the test executables of the
-  `tests/test` corpus and of `charmi0 test std`.
+  `tests/test` corpus and of `charmc test std`.
 
 Phase 7b (D-430..D-438): `tests/unit/test_audit.py` -- the goldens of
 `tests/audit/<case>/` (`cmd` = the command-line arguments, optional `exit`,
@@ -4491,7 +4494,7 @@ dependency (path and offline git, `tests/gitrepo.py`) interactions, the
 and has no audit cases), two hash seeds, a corpus-wide test (every
 `tests/run` program audits without I001 and its checked sites contain the HIR
 sites, equal to them without comptime-only and pre-check sites), and the
-performance tests (`audit std` within 1.2 x the front end of `charmi0 test
+performance tests (`audit std` within 1.2 x the front end of `charmc test
 std`; 100 and 1,000 sites, memory-capped); `tests/unit/test_std.py` checks
 std's SAFETY comments with `audit std`; `examples/packages/audit_demo` has
 `audit.expected.txt` (examples/check.py); tests/lsp/test_features.py
@@ -4554,7 +4557,7 @@ charmc/CONVENTIONS.md) is compared with charmi0 case by case by
   charmi.toml above it; `lower` / `linearity` / `borrow` also from sema's
   `check_comptime_code`, `comptime` per top-level evaluation, `macros` per
   expansion) and tags each `Diagnostic.stage` (never rendered).
-  `CHARMI0_PHASES_REACHED=FILE` appends `{"argv", "reached", "codes":
+  `CHARMI_PHASES_REACHED=FILE` appends `{"argv", "reached", "codes":
   [[code, stage], ...]}`; the fork server's requests take `phases_path`.
 * **Eligibility.** tests/charmc/stages.txt names the slice each stage's port
   begins in; charmc/PORTED.md's rows name the slices done. A case is
@@ -4563,7 +4566,7 @@ charmc/CONVENTIONS.md) is compared with charmi0 case by case by
   Per corpus case: `check`, the deepest eligible dump mode, `run` at -O0;
   `cli` mode runs tests/charmc/cli/*.txt (args and set-up lines, in a fresh
   directory). A mode whose minimum stages are not ported runs no reference.
-* **References** are forked charmi0 runs (`CHARMI0_NO_CACHE=1`) cached in
+* **References** are forked charmi0 runs (`CHARMI_NO_CACHE=1`) cached in
   build/charmc/ref/ by sha256 of argv, the working directory, `CHARMI_MAX_
   NESTING` / `CC` and charmi0's sources; an entry stays valid while its
   dependencies (a successful check's `--emit-deps`, else the case's files)

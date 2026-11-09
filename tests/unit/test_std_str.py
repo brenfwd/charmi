@@ -2,7 +2,7 @@
 
 * std/str has no `extern` and no `printf`; its only `unsafe` blocks are
   the float bit casts and std.str.format's comptime cell writes (their
-  `// SAFETY:` comments are checked by `charmi0 audit std`, test_std.py);
+  `// SAFETY:` comments are checked by `charmc audit std`, test_std.py);
   every `pub` item has a `///` doc comment.
 * std.str.utf8 against Python's `bytes.decode("utf-8")` and a reference
   classifier of the error kind and offset (written here from Unicode 3.9,

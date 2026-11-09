@@ -3,13 +3,13 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 
 * each `unsafe { }` block and `unsafe fn` has a `// SAFETY:` comment in the
   three lines before it, or in the comment block directly above it (spec
-  7.1; checked by `charmi0 audit std`, phase 7b, decisions D-436);
+  7.1; checked by `charmc audit std`, phase 7b, decisions D-436);
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
   `extern` declarations (and Phase 5f's std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
 * D005 for an unsupported `--target` with std.sys in the module graph;
 * the mmap constants are the same in the IR for x86-64 and aarch64 Linux;
-* `import std.heap` keeps `charmi0 check` of a hello world fast;
+* `import std.heap` keeps `charmc check` of a hello world fast;
 * `--emit-llvm` of a std.heap program is byte-identical under two hash seeds.
 """
 
@@ -66,7 +66,7 @@ def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.Co
 class StdRulesTests(unittest.TestCase):
     def test_safety_comments(self):
         # Spec 7.1: std code with `unsafe` carries a `// SAFETY:` comment.  The
-        # check is `charmi0 audit std` (phase 7b, decisions D-436), which
+        # check is `charmc audit std` (phase 7b, decisions D-436), which
         # requires SAFETY for the standard library by default: the line, the
         # three lines before it, or the comment block above; also the `unsafe`
         # a macro's `quote` writes.

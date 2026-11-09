@@ -11,7 +11,7 @@ Usage (from the repo root):  uv run python examples/check.py
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi; a package with
-  an `audit.expected.txt` must also print exactly that for `charmi0 audit
+  an `audit.expected.txt` must also print exactly that for `charmc audit
   --deny-unsafe --require-safety` run in its directory (phase 7b), and a
   package with a `test.expected.txt` must print exactly that for `charmi0
   test` run in its directory (phase 7c).
@@ -20,9 +20,9 @@ Usage (from the repo root):  uv run python examples/check.py
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
   nothing on stderr and print its first and last expected lines; and
-  `charmi0 test` in its directory must pass (decisions D-409, D-421).
+  `charmc test` in its directory must pass (decisions D-409, D-421).
 * An example with `test` blocks (phase 5a, decisions D-216) is also run
-  with `charmi0 test` at each of those builds: it must exit 0 and print
+  with `charmc test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
 * Every example and package is also cross-built (phase 6h, decisions
   D-386) for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`:
@@ -42,11 +42,11 @@ example with a token of ./ci.sh's job server when there is one
 (tests/jobserver.py); the report is printed in the same fixed order
 whatever the parallelism.
 
-Each example's builds share one front end: ``charmi0 build|test --variants
+Each example's builds share one front end: ``charmc build|test --variants
 "-O0;-O2;..." -o DIR`` checks the program once and generates it once per
 flag set, writing what each set's own compile prints and exits with
 (decisions D-098's variants are compared exactly as before); a built
-program runs in the directory ``charmi0 run`` would run it in.  The
+program runs in the directory ``charmc run`` would run it in.  The
 compiles are forked from a compile server that already imported charmi0
 and llvmlite (tests/forkserver.py), or are ``python -m charmi0`` processes
 where ``os.fork`` is missing or ``CHARMI_NO_FORKSERVER=1``.
@@ -63,14 +63,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-COMPILER = [sys.executable, "-m", "charmi0"]
+COMPILER = []  # set by main: HEAD's charmc (tests/compiler.py)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-import forkserver  # noqa: E402
 import jobserver  # noqa: E402
-
-# The compile server (tests/forkserver.py), started by main; None: a
-# `python -m charmi0` process per compile.
-SERVER = None
 TIMEOUT = 300
 
 # Extra `build` flags; each build of an example must print the expected output.
@@ -123,19 +118,11 @@ def compile(args, cwd, timeout, tmp, env=None):
     from the compile server when there is one; ``env`` (a dict) is added to
     its environment.  A compile still running after ``timeout`` seconds
     raises ``subprocess.TimeoutExpired`` (as ``subprocess.run`` does)."""
-    if SERVER is None:
-        penv = package_env()
-        penv.update(env or {})
-        proc = subprocess.run(COMPILER + args, cwd=cwd, env=penv, capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL,
-                              timeout=timeout)
-        return Outcome(proc.returncode, proc.stdout, proc.stderr)
-    out = SERVER.run(args, cwd, timeout, tmp, env=env)
-    if out.timed_out:
-        raise subprocess.TimeoutExpired(COMPILER + args, timeout)
-    if out.start_error != "":
-        return Outcome(2, "", out.start_error + "\n")
-    return Outcome(out.returncode, out.stdout, out.stderr)
+    penv = package_env()
+    penv.update(env or {})
+    proc = subprocess.run(COMPILER + args, cwd=cwd, env=penv, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=timeout)
+    return Outcome(proc.returncode, proc.stdout, proc.stderr)
 
 
 def read(path):
@@ -171,11 +158,11 @@ def variant_results(cmd, target, cwd, tmp):
 
 
 def run_like_charmi0_run(comp, exe, cwd, env=None):
-    """What ``charmi0 run`` prints and exits with, given its build
+    """What ``charmc run`` prints and exits with, given its build
     ``comp``: the compiler's diagnostics, then (if it built) the program
     run in ``cwd`` with ``run``'s exit status (128 + N for a signal),
     stdin /dev/null and the environment ``env`` (None: this process's)
-    the ``charmi0 run`` process would have passed on."""
+    the ``charmc run`` process would have passed on."""
     if comp.returncode != 0 or exe is None:
         return Outcome(comp.returncode if comp.returncode != 0 else 2, comp.stdout, comp.stderr)
     proc = subprocess.run([exe], cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -187,7 +174,7 @@ def run_like_charmi0_run(comp, exe, cwd, env=None):
 
 
 def check_tests(path, text):
-    """`charmi0 test` of an example with `test` blocks: exit 0 and the
+    """`charmc test` of an example with `test` blocks: exit 0 and the
     `// expect-test-output:` block, at every variant."""
     want = expected_output(text, "// expect-test-output:")
     if want is None:
@@ -258,7 +245,7 @@ def make_stubs(tmp):
 
 
 def check_cross(target_args, cwd):
-    """`charmi0 build TARGET --target T --emit-llvm=..` for each cross
+    """`charmc build TARGET --target T --emit-llvm=..` for each cross
     target, linked by `zig cc`: the IR's triple and the executable's
     header; None, or what went wrong."""
     zig = shutil.which("zig")
@@ -297,20 +284,27 @@ STATIC_NEEDS_OPENSSL = ("40_crypto.charmi",)
 def static_libc_note(name=""):
     """None when LLVM-libc (and, for an example that uses std.crypto, OpenSSL)
     is in the cache; else why the static builds are skipped."""
-    sys.path.insert(0, ROOT)
-    from charmi0 import staticlink, targets
-    host = targets.host_triple_guess()
-    if targets.os_of_triple(host) != "linux":
+    import platform
+    if sys.platform != "linux":
         return "static builds are Linux-only (decisions D-447)"
-    arch = targets.arch_of_triple(host)
-    libc, why = staticlink.find_libc(arch, None)
-    if libc == "":
-        return "no LLVM-libc (" + why + "; `uv run python tools/llvm_libc_build.py`)"
-    if name in STATIC_NEEDS_OPENSSL:
-        ossl, why = staticlink.find_openssl(arch, libc, None)
-        if ossl == "":
-            return "no OpenSSL (" + why + "; `uv run python tools/openssl_build.py`)"
-    return None
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+
+    def entry(openssl):
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            return ""
+        for n in names:
+            if n.startswith("openssl-") == openssl and ("-" + arch + "-") in n and os.path.isfile(os.path.join(root, n, "COMPLETE")):
+                return os.path.join(root, n)
+        return ""
+
+    if os.environ.get("CHARMI_LLVM_LIBC", "").strip() == "" and entry(False) == "":
+        return "no LLVM-libc in `" + root + "` (`uv run python tools/llvm_libc_build.py`)"
+    if name in STATIC_NEEDS_OPENSSL and os.environ.get("CHARMI_OPENSSL", "").strip() == "" and entry(True) == "":
+        return "no OpenSSL in `" + root + "` (`uv run python tools/openssl_build.py`)"
 
 
 def check_static(path):
@@ -398,7 +392,7 @@ def check_package(pkg_dir):
 
 
 def check_package_tests(pkg_dir):
-    """`charmi0 test` in a package with a `test.expected.txt` must exit 0 and
+    """`charmc test` in a package with a `test.expected.txt` must exit 0 and
     print exactly that (phase 7c's examples/packages/incremental)."""
     path = os.path.join(pkg_dir, "test.expected.txt")
     if not os.path.isfile(path):
@@ -488,7 +482,7 @@ def parallel_jobs(argv):
     if len(argv) == 2 and argv[0] == "-j":
         raw = argv[1]
     elif len(argv) != 0:
-        sys.exit("usage: check.py [--compiler charmc|charmi0|parity|CMD] [-j N]")
+        sys.exit("usage: check.py [--compiler charmc|CMD] [-j N]")
     try:
         n = int(raw)
     except ValueError:
@@ -497,28 +491,21 @@ def parallel_jobs(argv):
 
 
 def main(argv=()):
-    global SERVER, COMPILER
+    global COMPILER
     jobserver.nested()
     argv = list(argv)
     which = "charmc"
     if len(argv) >= 2 and argv[0] == "--compiler":
         which = argv[1]
         argv = argv[2:]
-    if which == "parity":
-        # The examples under charmc against charmi0 (tests/charmc/harness.py, D-485).
-        sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
-        import harness
-        return harness.main(["--compiler", "charmc", "--suite", "examples", "-q"] + argv)
-    use_charmi0 = which == "charmi0"
     if which == "charmc":
         # charmc is the compiler (D-1374): HEAD's charmc from the bootstrap chain.
-        sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
-        import harness
-        binary = os.environ.get("CHARMC") or harness.charmc_binary()
+        import compiler as charmc_compiler
+        binary = os.environ.get("CHARMC") or charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):
             sys.exit(f"check.py: no charmc at {binary}; build it with `uv run python tests/charmc/build.py`")
         COMPILER = [binary]
-    elif not use_charmi0:
+    else:
         COMPILER = which.split()
     workers = parallel_jobs(argv)
     stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
@@ -526,13 +513,9 @@ def main(argv=()):
         make_stubs(stub_dir)
     else:
         print("note: zig is not on PATH: the aarch64 cross builds are skipped", flush=True)
-    if use_charmi0 and forkserver.available():
-        SERVER = forkserver.CompileServer(package_env())
     try:
         return check_all(workers)
     finally:
-        if SERVER is not None:
-            SERVER.close()
         shutil.rmtree(stub_dir, ignore_errors=True)
 
 

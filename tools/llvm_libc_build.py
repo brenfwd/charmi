@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds LLVM-libc (full-build mode) for `charmi0 build --static` (phase 7d,
+"""Builds LLVM-libc (full-build mode) for `charmc build --static` (phase 7d,
 decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
 
     uv run python tools/llvm_libc_build.py [--arch x86_64|aarch64|all]
@@ -32,8 +32,8 @@ D-456), and installs the result into the cache entry ``<cache>/<llvm-label>-<arc
     lib/libclang_rt.builtins-<arch>.a   include/ (with the kernel headers)   VERSION   COMPLETE
 
 (``charmi0/staticlink.py`` documents the layout and finds the newest entry).
-The cache is ``$CHARMI0_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmi0/
-llvm-libc``, else ``~/.cache/charmi0/llvm-libc``.  ``--jobs`` defaults to
+The cache is ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmc/
+llvm-libc``, else ``~/.cache/charmc/llvm-libc``.  ``--jobs`` defaults to
 ``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
 scope.  Build time, peak memory and the coverage of each architecture are
 recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
@@ -57,7 +57,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from charmi0 import staticlink  # noqa: E402  (stdlib only)
+import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The pinned llvm-project commit: LLVM-libc is built from LLVM's main branch
 # (tip of tree, pinned for reproducibility; D-500), not from a release.  The

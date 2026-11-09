@@ -19,7 +19,7 @@
 # D-513: the malloc contract, threads, `--leak-check=all`, some of the programs above and the
 # std.crypto programs with Charmi's allocator for C, both architectures), tests/unit/test_phase7h.py's
 # StaticTests (the process allocator from 8 threads, Scudo and `--c-malloc=charmi`, phase 7h), the header probes
-# against the install, the AArch64 std tests under qemu, `charmi0 test std --static` natively
+# against the install, the AArch64 std tests under qemu, `charmc test std --static` natively
 # (the crypto modules included; again with `--c-malloc=charmi`)
 # and examples/minecraft's server and bots built `--static`.  Without the caches
 # it prints why it skipped and passes -- unless CHARMI_CI=1 (CI mode), where it
@@ -33,7 +33,8 @@ cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import co
 have_libc() {
     uv run python -c '
 import sys
-from charmi0 import staticlink
+sys.path.insert(0, "tools")
+import staticlink
 sys.exit(0 if all(staticlink.find_libc(a, None)[0] != "" for a in ("x86_64", "aarch64")) else 1)
 '
 }
@@ -41,7 +42,8 @@ sys.exit(0 if all(staticlink.find_libc(a, None)[0] != "" for a in ("x86_64", "aa
 have_openssl() {
     uv run python -c '
 import sys
-from charmi0 import staticlink
+sys.path.insert(0, "tools")
+import staticlink
 ok = True
 for a in ("x86_64", "aarch64"):
     libc = staticlink.find_libc(a, None)[0]
@@ -56,13 +58,13 @@ want_build() {
 
 if ! have_libc; then
     if want_build; then
-        echo "static: building LLVM-libc into ${CHARMI0_LLVM_LIBC_CACHE:-the default cache} (tools/llvm_libc_build.py)"
+        echo "static: building LLVM-libc into ${CHARMI_LLVM_LIBC_CACHE:-the default cache} (tools/llvm_libc_build.py)"
         timeout 5400 uv run python tools/llvm_libc_build.py --arch all || {
             echo "static: the LLVM-libc build failed" >&2
             exit 1
         }
     else
-        echo "static: SKIPPED -- no LLVM-libc in ${CHARMI0_LLVM_LIBC_CACHE:-the cache}."
+        echo "static: SKIPPED -- no LLVM-libc in ${CHARMI_LLVM_LIBC_CACHE:-the cache}."
         echo "static: build it once with \`uv run python tools/llvm_libc_build.py\` (about two minutes), or set"
         echo "static: CHARMI_STATIC_BUILD=1 to build it here; CHARMI_CI=1 makes a missing cache a failure."
         exit 0
@@ -77,7 +79,7 @@ if ! have_openssl; then
             exit 1
         }
     else
-        echo "static: SKIPPED -- no OpenSSL entry in ${CHARMI0_LLVM_LIBC_CACHE:-the cache}."
+        echo "static: SKIPPED -- no OpenSSL entry in ${CHARMI_LLVM_LIBC_CACHE:-the cache}."
         echo "static: build it once with \`uv run python tools/openssl_build.py\` (about two minutes; needs perl),"
         echo "static: or set CHARMI_STATIC_BUILD=1 to build it here; CHARMI_CI=1 makes a missing entry a failure."
         exit 0

@@ -26,15 +26,15 @@ import mc.proto.types.VarInt
 
 
 def check(body):
-    """(exit status, the error lines) of `charmi0 check` of PRELUDE + body."""
+    """(exit status, the error lines) of `charmc check` of PRELUDE + body."""
     with tempfile.TemporaryDirectory(prefix="charmi-mc-codec-") as tmp:
         path = os.path.join(tmp, "t.charmi")
         with open(path, "w", encoding="utf-8") as f:
             f.write(PRELUDE + body)
-        env = dict(os.environ)
-        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
-        proc = subprocess.run([sys.executable, "-m", "charmi0", "check", path, "-I", SRC, "--error-format=short"],
-                              cwd=tmp, env=env, capture_output=True, text=True, timeout=300,
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        import compiler
+        proc = subprocess.run([*compiler.command(), "check", path, "-I", SRC, "--error-format=short"],
+                              cwd=tmp, capture_output=True, text=True, timeout=300,
                               stdin=subprocess.DEVNULL)
     errors = [line for line in proc.stderr.splitlines() if re.search(r"error\[\w+\]", line)]
     return proc.returncode, errors, proc.stderr

@@ -30,7 +30,7 @@ reason.  Nothing here runs macOS code: that needs a Mac
   `@repr(c)` structs (sizes, alignments, offsets as charmi0 lays them out
   for the triple) are `_Static_assert`ed against the C headers of each
   triple (`zig cc -c`, compile only).
-* StdTests: `charmi0 test std --target aarch64-apple-darwin --no-run`
+* StdTests: `charmc test std --target aarch64-apple-darwin --no-run`
   builds and links std's tests (against a stub libcrypto); the aarch64
   Linux std tests run under qemu (only the OpenSSL ones fail, against the
   stub); no std file assumes a 4096-byte page.
@@ -61,7 +61,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tests import compiler, forkserver, jobserver
+from tests import compiler, jobserver
 from tests.procs import corpus_slice, corpus_wide, each_result, workers
 from tests.run_tests import parse_expectations
 
@@ -445,50 +445,20 @@ def corpus_programs() -> list[str]:
     return out
 
 
-# This process's compile server (tests/forkserver.py), started by
-# ``cross_results`` or the first ``cross_build``; closed at exit.
-_SERVER: forkserver.CompileServer | None = None
-
-
-def server() -> forkserver.CompileServer:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    s = forkserver.CompileServer(env)
-    atexit.register(s.close)
-    return s
-
-
 def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
     """``charmi0 ARGS`` with ``$CC`` = ``cc``, as ``charmi0`` runs it (a
     process of its own, so memory is returned after each program), forked
     from this worker's compile server when ``os.fork`` exists: (exit status,
     stdout + stderr)."""
-    global _SERVER
-    if not compiler.is_charmi0():
-        # charmc is the compiler (D-1374): one process per program
-        env = dict(os.environ)
-        env["CC"] = cc
-        try:
-            b = subprocess.run(compiler.command() + args, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            return 1, "timed out after 600 s\n"
-        return b.returncode, b.stdout + b.stderr
-    if not forkserver.available():
-        b = charmi0(args, {"CC": cc})
-        return b.returncode, b.stdout + b.stderr
-    if _SERVER is None:
-        _SERVER = server()
-    out = _SERVER.run(args, REPO, 600, tmp, env={"CC": cc})
-    times = os.environ.get("CHARMI_SHARD_TIMES", "")
-    if times != "":
-        with open(times, "a", encoding="utf-8") as f:
-            f.write(f"0\tcross-compile {os.path.basename(args[1])} {args[3]}\t\t{out.cpu:.1f}\n")
-    if out.timed_out:
-        return 1, "timed out after 600 s\n" + out.stdout + out.stderr
-    if out.start_error != "":
-        return 1, out.start_error
-    return out.returncode, out.stdout + out.stderr
+    # charmc is the compiler (D-1374): one process per program
+    env = dict(os.environ)
+    env["CC"] = cc
+    try:
+        b = subprocess.run(compiler.command() + args, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return 1, "timed out after 600 s\n"
+    return b.returncode, b.stdout + b.stderr
 
 
 if __name__ == "__main__":

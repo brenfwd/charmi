@@ -379,7 +379,7 @@ class LeakCheckTests(unittest.TestCase):
             run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 1)
             self.assertEqual(run.stderr, "error: 1 allocations (4 bytes) still live at exit\n")
-            # `charmi0 run --leak-check` passes the flag to the build.
+            # `charmc run --leak-check` passes the flag to the build.
             r = charmi0(["run", src, "--leak-check"])
             self.assertEqual(r.returncode, 1)
             self.assertIn("still live at exit", r.stderr)

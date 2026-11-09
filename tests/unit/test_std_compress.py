@@ -26,7 +26,7 @@ Tests:
   ``timeout`` with the leak check on: it exits 0, and each record is an
   ``Err`` or output that Python's decoder produces too.
 * Source: std/compress has no ``unsafe`` and no ``extern``, and every
-  ``pub`` item has a ``///`` comment; ``charmi0 test std/compress.charmi``
+  ``pub`` item has a ``///`` comment; ``charmc test std/compress.charmi``
   (by path) runs its allocator test.
 """
 

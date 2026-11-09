@@ -1,11 +1,11 @@
-// Differential test: the TextMate grammar against the real charmi0 lexer.
+// Differential test: the TextMate grammar against the real charmc lexer.
 //
 //   bun test/crosscheck.ts [FILE...]
 //
 // Default inputs: the code blocks of docs/spec.md (test/grammar/spec/, kept
 // in sync by test/extract-spec-examples.ts), every .charmi file under the
 // repository's tests/ directory, and the grammar unit tests in test/grammar/.
-// Each file is lexed by charmi0.lexer (via test/lex_json.py, run with uv) and
+// Each file is lexed by charmc (`check --emit-tokens` (via test/lex_json.py, run with uv) and
 // tokenized with syntaxes/charmi.tmLanguage.json; then for every lexer token,
 // every TextMate token overlapping it must carry a scope of the matching
 // family (keyword -> keyword/storage/constant.language, int -> integer

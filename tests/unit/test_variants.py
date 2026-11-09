@@ -1,4 +1,4 @@
-"""One front end, several back ends (``charmi0 build|test --variants``,
+"""One front end, several back ends (``charmc build|test --variants``,
 ``driver.compile_front`` / ``driver.compile_variant``).
 
 tests/run_tests.py builds every run and test case at -O0 and with the
@@ -31,8 +31,6 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 from tests import run_tests as rt  # noqa: E402
-from tests import front_digest  # noqa: E402
-from tests.front_digest import front_digest as digest_of, memo_problems  # noqa: E402
 from tests.procs import corpus_wide, each_result  # noqa: E402
 
 # ./ci.sh's flag sets: the default build and the variants stage's.

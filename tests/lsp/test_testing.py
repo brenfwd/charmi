@@ -1,6 +1,6 @@
 """The language server and `test` blocks (phase 5a, decisions D-211,
 D-214, D-218), end to end over JSON-RPC: diagnostics inside test bodies
-(as `charmi0 check` reports them), hover on a test (its name, error set and
+(as `charmc check` reports them), hover on a test (its name, error set and
 docs), definition into std/testing.charmi, completion after `testing.`
 (the API with its docs) and after `u32.` / `T.` (phase 5a's reflection
 members), and the "Run test" / "Run all tests" code lenses."""
@@ -74,7 +74,7 @@ class TestingFeatureTest(unittest.TestCase):
         self.assertEqual(self.init["capabilities"]["codeLensProvider"], {"resolveProvider": False})
 
     def test_diagnostics_in_test_bodies(self):
-        # `?` with the live ticket is L001, as `charmi0 check` reports it.
+        # `?` with the live ticket is L001, as `charmc check` reports it.
         got = [(d["code"], d["range"]["start"]["line"]) for d in self.diags]
         line, _ = find(PROGRAM, "testing.expect(t.id == 1)?")
         self.assertEqual(got, [("L001", line)])

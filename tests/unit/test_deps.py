@@ -187,7 +187,7 @@ class CommandTests(GitCase):
         xdg = os.path.join(self.root, "xdg2")
         r = self.run_cli("fetch", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi0", "pkg", "git", "db")))
+        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmc", "pkg", "git", "db")))
         r = self.run_cli("run", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 6, r.stderr)
         r = self.run_cli("update", "gl", "--offline", "--package-cache", self.cache)
@@ -199,8 +199,8 @@ class CommandTests(GitCase):
         self.assertEqual(r.returncode, 2)
         r = self.run_cli("fetch", "--verify", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # CHARMI0_NO_CACHE does not disable the package cache.
-        r = self.run_cli("run", "--package-cache", self.cache, env={"CHARMI0_NO_CACHE": "1"})
+        # CHARMI_NO_CACHE does not disable the package cache.
+        r = self.run_cli("run", "--package-cache", self.cache, env={"CHARMI_NO_CACHE": "1"})
         self.assertEqual(r.returncode, 6, r.stderr)
 
     def test_fetch_without_dependencies_and_outside_a_package(self):

@@ -19,7 +19,7 @@ Loading Charmi code at run time from a shared object built by Charmi (user 2026-
   function types, linearity, `Send`/`Sync`, compiler hash, target) before calling anything, so an ABI mismatch is an
   error value, not a crash on the first call. A load is a linear handle; unloading consumes it.
 - **Trust.** A plugin's summaries (stack bounds, panic-freedom, borrow effects) are claims the host cannot re-derive:
-  loading one is `unsafe`, and `charmi0 audit` lists plugin loads.
+  loading one is `unsafe`, and `charmc audit` lists plugin loads.
 - Considered and not chosen: third-party loaders that bridge to the system `ld.so` from a static binary (for example
   detour, Cosmopolitan's `cosmo_dlopen`), FreeBSD's `rtld-elf` or bionic's linker (each is tied to its own libc), static
   glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected, D-448).
@@ -38,7 +38,7 @@ source (packages are source, 7a; 7c caches the work), which several guarantees r
   - audit data: `unsafe` sites with their `// SAFETY:` text, externs, `@link` libraries;
   - identity: compiler hash, target and features, a hash of the source it was built from.
 - **Exact compiler version only at first** (like Rust's rlib metadata); a stable format is a separate, later decision.
-- **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmi0 audit` as unverified surface.
+- **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmc audit` as unverified surface.
 - Best written after Phase 8: charmc is where these structures are serialized.
 
 ## Live reload for `@embed_dir` (user 2026-11-07: future work)

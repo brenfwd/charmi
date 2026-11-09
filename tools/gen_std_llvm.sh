@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates std/llvm/c.charmi, std.llvm's raw LLVM-C bindings, with
-# `charmi0 bindgen` (phase 8a, decisions D-471) from std/llvm/llvm_c.h and
+# `charmc bindgen` (phase 8a, decisions D-471) from std/llvm/llvm_c.h and
 # the headers of the pinned LLVM (tools/llvm_config.py: 22.1).
 #
 #   tools/gen_std_llvm.sh [OUT.charmi]     (default std/llvm/c.charmi)
@@ -20,7 +20,7 @@ out=${1:-std/llvm/c.charmi}
 inc=$(uv run python tools/llvm_config.py --include)
 deprecated='LLVMGetGlobalContext|LLVMGetMDKindID|LLVMModuleCreateWithName|LLVMInt(1|8|16|32|64|128)?Type|LLVMHalfType|LLVMBFloatType|LLVMFloatType|LLVMDoubleType|LLVMX86FP80Type|LLVMFP128Type|LLVMPPCFP128Type|LLVMStructType|LLVMVoidType|LLVMLabelType|LLVMX86AMXType|LLVMConstString|LLVMConstStruct|LLVMGetElementAsConstant|LLVMConstNUWNeg|LLVMMDString|LLVMMDNode|LLVMAppendBasicBlock|LLVMInsertBasicBlock|LLVMCreateBuilder|LLVMBuildNUWNeg|LLVMIntPtrType|LLVMIntPtrTypeForAS|LLVMGetTypeByName|LLVMSetModuleInlineAsm|LLVMGetValueName|LLVMSetValueName|LLVMConstInlineAsm|LLVMHasUnnamedAddr|LLVMSetUnnamedAddr|LLVMIntrinsicCopyOverloadedName|LLVMMDStringInContext|LLVMMDNodeInContext|LLVMBuildGlobalStringPtr|LLVMBuildIntCast|LLVMCreateFunctionPassManager|LLVMStartMultithreaded|LLVMStopMultithreaded|LLVMWriteBitcodeToFileHandle'
 heavy='LLVMParseIRInContext2?|LLVMVerifyModule|LLVMRunPasses|LLVMTargetMachineEmitToMemoryBuffer|LLVMPrintModuleToString|LLVMWriteBitcodeToMemoryBuffer|LLVMDisposeModule|LLVMContextDispose|LLVMCreateTargetMachine|LLVMCreateTargetMachineWithOptions|LLVMGetHostCPUFeatures|LLVMParseCommandLineOptions'
-uv run --group bindgen charmi0 bindgen std/llvm/llvm_c.h -o "$out" --clang-arg "-I$inc" \
+"$(uv run python tests/compiler.py)" bindgen std/llvm/llvm_c.h -o "$out" --clang-arg "-I$inc" \
     --target x86_64-unknown-linux-gnu \
     --allow '.*/llvm-c/(Core|IRReader|Target|TargetMachine|Analysis|BitWriter|Support|Error|ErrorHandling|Types)\.h' \
     --allow '.*/llvm-c/Transforms/PassBuilder\.h' \

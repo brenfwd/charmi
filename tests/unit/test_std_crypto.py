@@ -2,7 +2,7 @@
 
 * Signatures: the hand-written ``extern "c"`` block of
   std/crypto/openssl.charmi against the host's real OpenSSL headers,
-  through ``charmi0 bindgen`` (skipped without libclang), and its
+  through ``charmc bindgen`` (skipped without libclang), and its
   constants against the headers' ``#define``s (a small C file compiled
   with ``cc``).
 * Differential: one harness program (built once, ``-O2 --leak-check``)

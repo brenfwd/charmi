@@ -1,7 +1,7 @@
 """Phase 5i: compiler performance (docs/checklists/phase5i-compiler-perf.md;
 decisions D-282..D-289).  Nothing here changes what charmi0 reports: the
 tests check that the faster algorithms reach the old results -- the
-worklists against the round-robin sweeps (``CHARMI0_DATAFLOW_CHECK``), the
+worklists against the round-robin sweeps (``CHARMI_DATAFLOW_CHECK``), the
 new lexer against the old one's frozen token streams, the kind
 caches against uncached answers, the std AST cache cold and warm -- and
 that the dataflow stays linear in the size of the program."""
@@ -61,22 +61,13 @@ EDGE_TEXTS = [
 
 
 class ImportTests(unittest.TestCase):
-    def test_check_does_not_load_llvm(self) -> None:
-        code = ("import sys\nimport charmi0.__main__ as m\n"
-                "rc = m.main(['check', 'tests/run/collections_linear.charmi'])\n"
-                "rc2 = m.main(['check', 'tests/reject/b001_read_while_mut.charmi', '--error-format=short'])\n"
-                "print(rc, rc2, 'llvmlite' in sys.modules, 'charmi0.codegen' in sys.modules)\n")
-        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=600)
-        self.assertEqual(r.stdout.strip().split("\n")[-1], "0 1 False False", r.stderr)
-
-
 # ---------------------------------------------------------------------------
 # Items 2, 3: the worklists
 
 
 def dataflow_check(path: str) -> tuple[int, str]:
     env = dict(os.environ)
-    env["CHARMI0_DATAFLOW_CHECK"] = "1"
+    env["CHARMI_DATAFLOW_CHECK"] = "1"
     r = charmi0(["check", path, "--error-format=short"], env)
     return r.returncode, r.stdout + r.stderr
 
@@ -212,7 +203,7 @@ def stage_cpu(path: str) -> tuple[float, dict]:
     tmp = tempfile.mkdtemp(prefix="charmi-5i-pt-")
     times = os.path.join(tmp, "t.jsonl")
     env = dict(os.environ)
-    env["CHARMI0_PHASE_TIMES"] = times
+    env["CHARMI_PHASE_TIMES"] = times
     r = charmi0(["check", path], env)
     assert r.returncode == 0, r.stderr
     with open(times, encoding="utf-8") as f:

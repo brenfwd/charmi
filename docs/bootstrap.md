@@ -1,20 +1,20 @@
 # Bootstrapping charmc
 
-Charmi has two compilers. `charmi0` (Python, `charmi0/`) is the seed; `charmc` (Charmi, `charmc/`) is the
-self-hosted compiler (spec §8.6). This page says how to get from a clean checkout to a `charmc` that built
+Charmi's compiler is `charmc` (Charmi, `charmc/`), self-hosted (spec §8.6); its seed was the Python compiler `charmi0`,
+now only the tag `charmi0-seed-1` (the first link of the chain below). This page says how to get from a clean checkout to a `charmc` that built
 itself, and how to check that the result is a fixed point.
 
 ## Why a seed
 
-A compiler written in its own language needs an existing compiler to build its first binary. `charmi0` builds
-`charmc` once (stage 1). From then on `charmc` builds itself: stage 2 is `charmc` built by the stage-1 binary,
+A compiler written in its own language needs an existing compiler to build its first binary. The chain's last link
+builds `charmc` once (stage 1). From then on `charmc` builds itself: stage 2 is `charmc` built by the stage-1 binary,
 stage 3 is `charmc` built by stage 2. If the compiler is deterministic and correct, stage 2 and stage 3 are
 byte-identical: the output no longer depends on which compiler produced the compiler (decisions D-1361).
 
 ## Prerequisites
 
-* Python 3.12 and [uv](https://docs.astral.sh/uv/) for `charmi0`; `uv sync` installs llvmlite 0.50.0 (the network is
-  needed only for a cold uv cache; `uv sync --offline` works afterwards).
+* Python 3.12 and [uv](https://docs.astral.sh/uv/) for the seed tag's `charmi0` (llvmlite 0.50.0, installed from
+  that tag's own lock; the network is needed only for a cold uv cache) and for the test drivers.
 * LLVM 22.1 with its static component libraries, found by `tools/llvm_config.py` (D-470: `CHARMI_LLVM_CONFIG`,
   `llvm-config-22` on PATH, or `~/.local/opt/llvm-22`).  The reference host uses upstream 22.1.0, the version
   llvmlite 0.50.0 carries.  `CHARMI_LLVM_FALLBACK=21` takes 21.1.8 instead: charmc then builds and bootstraps, but
@@ -22,7 +22,8 @@ byte-identical: the output no longer depends on which compiler produced the comp
   statically through the `--link-arg` words printed by `tools/llvm_config.py --link static`.
 * A C compiler for the link: `$CC`, else `clang`, else `cc`.  `zig cc` also works as `$CC`.
 * Verified on x86_64 Linux.  aarch64 Linux is expected to work but has not been verified; macOS is deferred.
-* About 8 GB of memory: stage 1 (`charmi0` building `charmc`) peaks at 6.2 GB, and stages 2 and 3 at 2.4 GB (-O0).
+* About 8 GB of memory: the seed link (`charmi0` building the seed tree's `charmc`) peaks at 6.2 GB, and every later
+  stage at 2.4-2.8 GB (-O0).
 
 ## From a clean clone
 
@@ -32,19 +33,18 @@ scripts/bootstrap.sh --level O0
 ./ci.sh --bootstrap
 ```
 
-The first command installs charmi0's dependencies.  The second builds the three stages and compares stages 2 and 3
+The first command installs the test drivers' dependencies.  The second builds the three stages and compares stages 2 and 3
 with `cmp`.  The third does the same at -O0 and then runs tests/run, tests/reject and tests/test under the stage-2
 `charmc`.
 
-`scripts/bootstrap.sh` builds stage 1 with `charmi0` (8b's cache in `build/charmc/<hash>/charmc`, reused when
-`charmc/`, `std/` and `charmi0/` are unchanged), then stages 2 and 3 into `build/bootstrap/stage2` and
+`scripts/bootstrap.sh` takes stage 1 from the chain (`tests/charmc/build.py`: `build/chain/head/<hash>/charmc`), then stages 2 and 3 into `build/bootstrap/stage2` and
 `build/bootstrap/stage3`, and compares them with `cmp`. It exits 0 only when they are identical. Options:
 
 * `--level O0|O2|Os`: the level of stages 2 and 3 (default `O2`, the release build). Stage 1's level does not
   matter: a deterministic `charmc` gives the same output whatever level it was built at.
 * `-g`: debug info in stages 2 and 3.
 * `--out DIR`: the output directory (default `build/bootstrap`).
-* `--stage1 PATH`: start from an existing `charmc` (skipping `charmi0`); this is how a later seed is cut.
+* `--stage1 PATH`: start from an existing `charmc` (skipping the chain); this is how a later seed is cut.
 
 Every stage runs inside a memory-capped systemd scope with a `timeout` (CLAUDE.md); set
 `CHARMI_BOOTSTRAP_SCOPE` to change the scope command (an empty value runs without one). The wall time and peak
@@ -88,29 +88,13 @@ builtin, a std API the link's std lacks), tag the last commit that the last link
 starts using the construct.  `./ci.sh --bootstrap` fails as soon as the last link cannot build HEAD, so a missing
 link is found on the commit that needs it.
 
-## The freeze: charmi0 is the seed
+## The seed tag
 
-The annotated tag `charmi0-seed-1` names the seed tree: `charmi0/`, `charmc/` and `std/` as they were when the
-freeze was cut.  From then on:
-
-* `charmi0/`, apart from `lsp/` and `fmt/`, changes only to keep the seed building, or to fix a wrong-code or
-  crash bug that the seed build hits.  Such a commit carries a `Seed-fix: REASON` trailer.
-* `charmi0/lsp/` and `charmi0/fmt/` (the language server and the formatter, which still run on charmi0) take bug
-  fixes with a `Tooling-fix: REASON` trailer (a `Seed-fix` trailer is accepted too).
-* Language work, new error codes and new language decisions go to `charmc` only.  A test that only `charmc`
-  passes carries `// expect-compiler: charmc`: charmi0 runs count it as `skipped (charmc-only)`, never as a pass.
-* `charmc/` and `std/` stay in the language the seed accepts (the CI's charmi0 build of charmc and `charmi0 test
-  std` check this), until a later seed is cut.
-
-`tools/check_frozen.py` enforces the trailers on every commit since the tag, in every CI tier.  It warns about
-uncommitted `charmi0/` changes.  With `--table` it prints the table below, and the check fails when the
-committed table is out of date.
-
-<!-- seed-fix table (tools/check_frozen.py --table) -->
-| trailer | reason | commit |
-|---|---|---|
-| (none yet) | | |
-<!-- end seed-fix table -->
+The annotated tag `charmi0-seed-1` names the seed tree: `charmi0/`, `charmc/` and `std/` as they were when charmi0 was
+frozen.  charmi0 itself was deleted from HEAD afterwards (D-1477); the tag is all that is left of it, and it is the first
+link of `bootstrap/chain.txt`, so `scripts/bootstrap_chain.sh` can still build HEAD's charmc from nothing but Python.
+Keep that tag: never delete or move it.  `charmc/` and `std/` stay in the language the last link of the chain accepts;
+a change to a name, a symbol or a byte of charmc's own build needs a new link (below).
 
 ## Cutting a later seed
 

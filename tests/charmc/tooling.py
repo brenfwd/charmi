@@ -12,13 +12,54 @@ is ported adds its golden suite here, so the tooling runs on charmc alone.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import harness  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+
+from tests import compiler as _compiler  # noqa: E402
+
+
+class Outcome:
+    """One run of the compiler under test."""
+
+    def __init__(self, status: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.status, self.stdout, self.stderr = status, stdout, stderr
+        self.failure = ""
+
+
+def _decode(b: object) -> str:
+    if isinstance(b, bytes):
+        return b.decode("utf-8", "replace")
+    return b if isinstance(b, str) else ""
+
+
+def run_under_test(cmd: list[str], argv: list[str], cwd: str, timeout: float) -> Outcome:
+    try:
+        p = subprocess.run(cmd + argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        o = Outcome(-9, _decode(exc.stdout), _decode(exc.stderr))
+        o.failure = "timeout"
+        return o
+    except OSError as exc:
+        o = Outcome(-1, "", str(exc))
+        o.failure = "cannot start: " + str(exc)
+        return o
+    return Outcome(p.returncode, _decode(p.stdout), _decode(p.stderr))
+
+
+def resolve_compiler(text: str) -> list[str]:
+    if text in ("", "charmc"):
+        return [_compiler.charmc_binary()]
+    words = shlex.split(text)
+    if len(words) > 0 and os.sep in words[0] and os.path.exists(words[0]):
+        words[0] = os.path.abspath(words[0])
+    return words
 
 SUITES = ["audit", "fmt", "bindgen"]
 TIMEOUT = 600.0
@@ -37,7 +78,7 @@ def audit_suite(cmd: list[str]) -> list[str]:
     (default 0), audit.json / audit.txt the output with the case's
     directory removed (test_audit.GoldenTests' rules)."""
     fails: list[str] = []
-    root = os.path.join(harness.ROOT, "tests", "audit")
+    root = os.path.join(ROOT, "tests", "audit")
     for name in sorted(os.listdir(root)):
         d = os.path.join(root, name)
         if not os.path.isfile(os.path.join(d, "cmd")):
@@ -45,7 +86,7 @@ def audit_suite(cmd: list[str]) -> list[str]:
         args = read_text(os.path.join(d, "cmd")).split()
         want_exit = int(read_text(os.path.join(d, "exit"), "0").strip())
         for extra, golden in (["--format=json"], "audit.json"), ([], "audit.txt"):
-            got = harness.run_under_test(cmd, ["audit"] + args + extra, d, TIMEOUT)
+            got = run_under_test(cmd, ["audit"] + args + extra, d, TIMEOUT)
             text = got.stdout.replace(os.path.realpath(d) + os.sep, "")
             what = f"audit {name} {golden}"
             if got.status != want_exit:
@@ -64,7 +105,7 @@ def fmt_suite(cmd: list[str]) -> list[str]:
     import subprocess
     env = dict(os.environ)
     env["CHARMC"] = cmd[0]
-    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_fmt_charmc"], cwd=harness.ROOT, env=env,
+    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_fmt_charmc"], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
         return ["fmt: tests.charmc.test_fmt_charmc failed\n" + p.stderr[-4000:]]
@@ -77,7 +118,7 @@ def bindgen_suite(cmd: list[str]) -> list[str]:
     likewise for the targets it has goldens for; then the unit tests of
     tests/charmc/test_bindgen_charmc.py with this compiler."""
     fails: list[str] = []
-    dirs = [os.path.join(harness.ROOT, "tests", "bindgen"), os.path.join(HERE, "goldens", "bindgen")]
+    dirs = [os.path.join(ROOT, "tests", "bindgen"), os.path.join(HERE, "goldens", "bindgen")]
     for d in dirs:
         for n in sorted(os.listdir(d)):
             if not n.endswith(".h"):
@@ -87,16 +128,16 @@ def bindgen_suite(cmd: list[str]) -> list[str]:
                 golden = os.path.join(d, f"{name}.{arch}.charmi")
                 if not os.path.isfile(golden):
                     continue
-                got = harness.run_under_test(cmd, ["bindgen", os.path.join(d, n), "--target", f"{arch}-linux-gnu"],
-                                             harness.ROOT, TIMEOUT)
+                got = run_under_test(cmd, ["bindgen", os.path.join(d, n), "--target", f"{arch}-linux-gnu"],
+                                             ROOT, TIMEOUT)
                 what = f"bindgen {name} {arch}"
                 if got.status != 0:
                     fails.append(f"{what}: exit {got.status}\n{got.stderr}")
                 elif got.stdout != read_text(golden):
-                    fails.append(f"{what}: output differs from {os.path.relpath(golden, harness.ROOT)}")
+                    fails.append(f"{what}: output differs from {os.path.relpath(golden, ROOT)}")
     env = dict(os.environ)
     env["CHARMC"] = cmd[0]
-    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_bindgen_charmc"], cwd=harness.ROOT,
+    p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_bindgen_charmc"], cwd=ROOT,
                        env=env, capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
         fails.append("tests/charmc/test_bindgen_charmc.py:\n" + p.stderr[-4000:])
@@ -118,7 +159,7 @@ def main(argv: list[str]) -> int:
         else:
             print(f"usage: tooling.py [--compiler charmc|CMD] [--suite {'|'.join(SUITES)}]...", file=sys.stderr)
             return 2
-    cmd = harness.resolve_compiler(compiler)
+    cmd = resolve_compiler(compiler)
     if not os.path.exists(cmd[0]):
         print(f"tooling: FAIL: no compiler at {cmd[0]}")
         return 1

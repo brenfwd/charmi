@@ -2,7 +2,7 @@
 
 `tools/llvm_libc_build.py` applies these patches, in name order, to the pinned
 llvm-project **main** commit (`LLVM_COMMIT`; decisions D-456, D-458, D-500) before building
-LLVM-libc for `charmi0 build --static`.  They add C and POSIX functions that std and the
+LLVM-libc for `charmc build --static`.  They add C and POSIX functions that std and the
 generated start-up call and LLVM-libc on main still lacks, so a static build calls the C
 library as a dynamic one does.  A patch that does not apply stops the build; the patches'
 names and contents are part of the recipe hash, so changing one makes a new cache entry.

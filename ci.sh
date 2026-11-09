@@ -23,7 +23,7 @@
 # ./ci.sh --quick -k run/).
 #
 # The corpus and its variants share one stage: each run/test case is
-# compiled once with every flag set (`charmi0 build|test --variants`: one
+# compiled once with every flag set (`charmc build|test --variants`: one
 # front end, a back end per set; tests/unit/test_variants.py checks that
 # the back end leaves the front end's output unchanged), and the variants
 # are reported as their own list with their own count after the corpus
@@ -66,15 +66,15 @@
 # headers) takes about 100 s for both architectures at -j16 and peaks at
 # 5.9 GB in its memory-capped scope (measured 2026-11-03, D-455; with the
 # patches 300 s at -j6 on a busy host, D-456); it is not part of the
-# default run: with no cache in $CHARMI0_LLVM_LIBC_CACHE (default
-# ~/.cache/charmi0/llvm-libc) the stage prints why it skipped and passes;
+# default run: with no cache in $CHARMI_LLVM_LIBC_CACHE (default
+# ~/.cache/charmc/llvm-libc) the stage prints why it skipped and passes;
 # CHARMI_STATIC_BUILD=1 builds it first, and CHARMI_CI=1 (CI mode) makes a
 # missing cache a failure by building it.  Phase 7e (decisions D-459) adds OpenSSL
 # to the stage: tools/openssl_build.py compiles libcrypto.a from the pinned 3.5.9
 # tarball against each LLVM-libc entry (about 75 s per architecture at -j4, 150 MB;
 # perl, the `gnumake` wheel and, once, the network for the 53 MB tarball), so
 # `std.crypto` works in static builds; the stage runs every std.crypto program, the
-# exit/thread/fiber programs, `charmi0 test std --static` (crypto modules included)
+# exit/thread/fiber programs, `charmc test std --static` (crypto modules included)
 # and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
 # CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the OpenSSL entries too (a missing
 # tarball or perl is then a failing stage).  The test_static.py and
@@ -129,11 +129,6 @@ while [ "$n" -gt 0 ]; do
         *) set -- "$@" "$a" ;;
     esac
 done
-
-# charmi0 is frozen at the tag charmi0-seed-1 (phase 8za, D-1366, D-1367):
-# every commit since the tag that changes charmi0/ carries a `Seed-fix:`
-# (or, for lsp/ and fmt/ only, `Tooling-fix:`) trailer, in every tier.
-python3 -I tools/check_frozen.py || exit 1
 
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
@@ -192,13 +187,13 @@ fi
 if [ -n "$charmc_only" ]; then
     base=$(git merge-base HEAD origin/master 2>/dev/null) || { echo "ci.sh --charmc-only: no origin/master to diff against" >&2; exit 2; }
     outside=$( { git diff --name-only "$base"; git diff --name-only HEAD; git ls-files --others --exclude-standard; } \
-        | sort -u | grep -v -E '^(charmc/|tests/charmc/|docs/|tests/unit/test_charmc_harness\.py$|tests/unit/test_dumps\.py$)' )
+        | sort -u | grep -v -E '^(charmc/|tests/charmc/|docs/)' )
     if [ -n "$outside" ]; then
         echo "ci.sh --charmc-only: these changes are outside charmc/, tests/charmc/ and docs/; run the full ./ci.sh:" >&2
         echo "$outside" | sed 's/^/  /' >&2
         exit 2
     fi
-    echo "ci.sh: CHARMC-ONLY TIER: charmc-build, charmc (vs charmi0), charmc unit tests, fmt --check"
+    echo "ci.sh: CHARMC-ONLY TIER: charmc-build, charmc, charmc unit tests, fmt --check"
 fi
 
 # `--charmc-full` (phase 8, nightly/optional; 8b owns the layout): the full
@@ -276,7 +271,7 @@ trap 'stop_all 143' TERM
 
 # Create or update the environment once, before stages run `uv run` at once.
 # The corpus and unit stages run with the `bindgen` dependency group (the
-# libclang wheel `charmi0 bindgen` needs; phase 6b, decisions D-340): its
+# libclang wheel `charmc bindgen` needs; phase 6b, decisions D-340): its
 # tests (tests/unit/test_bindgen.py, the `// c-bindgen:` run tests) are
 # skipped only when CHARMI_SKIP_BINDGEN=1 is set.
 uv run --group bindgen python -c "" || exit 2
@@ -302,11 +297,11 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
 fi
 
 # The LLVM-libc cache (phase 7d): the compiler and the tests look in
-# $CHARMI0_LLVM_LIBC_CACHE, which (like zig's) would otherwise be below this
+# $CHARMI_LLVM_LIBC_CACHE, which (like zig's) would otherwise be below this
 # run's private XDG_CACHE_HOME and so always empty.
-if [ -z "${CHARMI0_LLVM_LIBC_CACHE:-}" ]; then
-    CHARMI0_LLVM_LIBC_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmi0/llvm-libc
-    export CHARMI0_LLVM_LIBC_CACHE
+if [ -z "${CHARMI_LLVM_LIBC_CACHE:-}" ]; then
+    CHARMI_LLVM_LIBC_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmc/llvm-libc
+    export CHARMI_LLVM_LIBC_CACHE
 fi
 
 # The full tier's job server (tests/jobserver.py): CHARMI_CI_JOBS tokens in
@@ -337,7 +332,7 @@ fmt_check() {
             echo "fmt: FAIL: no charmc to format with (the charmc-build stage failed)"
             return 1
         fi
-        CHARMC=$(uv run python tests/charmc/harness.py --print-binary)
+        CHARMC=$(uv run python tests/compiler.py)
     fi
     # shellcheck disable=SC2086
     "$CHARMC" fmt --check $FMT_TREES
@@ -373,7 +368,7 @@ if [ -z "$charmc_only" ]; then
         echo "ci.sh: FAIL: the bootstrap chain did not build charmc"
         exit 1
     fi
-    CHARMC=$(uv run python tests/charmc/harness.py --print-binary)
+    CHARMC=$(uv run python tests/compiler.py)
     export CHARMC
     echo "ci.sh: charmc from the bootstrap chain ($(($(date +%s) - t0_chain)) s): $CHARMC"
 fi
@@ -386,13 +381,13 @@ charmc_later=""
 if [ -n "$charmc_stages" ]; then
     if [ -n "$charmc_only" ] || [ -n "$quick" ]; then
         start charmc_build "charmc-build" sh tools/ci_charmc.sh build
-        start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+        start charmc "charmc" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
     else
         charmc_later=1
     fi
 fi
 if [ -n "$charmc_only" ]; then
-    start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_harness tests.unit.test_dumps
+    start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_support
     start fmt "fmt --check" fmt_check
 elif [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
@@ -480,7 +475,7 @@ done
 if [ -n "$charmc_later" ]; then
     start charmc_build "charmc-build" sh tools/ci_charmc.sh build
     report charmc_build
-    start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+    start charmc "charmc" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
     report charmc
 fi
 

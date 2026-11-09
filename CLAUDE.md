@@ -3,8 +3,8 @@
 ## Memory safety for commands (mandatory)
 
 Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_tests.py`,
-`examples/check.py`, `uv run charmi0 ...` / `python -m charmi0 ...`, any built `charmc` binary
-(`build/charmc/<hash>/charmc`, bootstrap stages), `scripts/bootstrap.sh`, the unit and LSP
+`examples/check.py`, any built `charmc` binary
+(`build/chain/head/<hash>/charmc`, bootstrap stages), `scripts/bootstrap.sh`, the unit and LSP
 test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
 
 ```
@@ -19,11 +19,11 @@ the rss-guard and ended the session. With the shared slice, overcommit kills a b
 `CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
 unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
-Building charmc with charmi0 (`tests/charmc/build.py`) peaks at about 6.2 GB, so wrap it in `charmc-slot`
+Building HEAD's charmc through the bootstrap chain (`tests/charmc/build.py`: the seed tree's charmc, then each
+recorded link, then HEAD) takes about 6 minutes and 2.4-2.8 GB per step; wrap it in `charmc-slot`
 (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones thrashed the slice on
-2026-11-07). For compile errors while editing charmc, use the cached `uv run charmi0 check` in `charmc/`
-(about 2 GB, no LLVM, no slot) and build only when you need a binary. A charmc built by charmc (bootstrap
-stage 2) builds charmc in about 2.4 GB.
+2026-11-07). For compile errors while editing charmc, run the chain's charmc: `cd charmc && "$(uv run python
+tests/compiler.py)" check src/main.charmi` (about 2.4 GB, no LLVM link, no slot).
 
 `./ci.sh` runs its stages and test shards in parallel, then the charmc stages and the performance stage one at a
 time; the full tier fits one `MemoryMax=8G` run (D-1362, measured 2026-11-09: 49 min on 16 cores). `./ci.sh
@@ -32,11 +32,10 @@ the cap on a smaller machine.
 
 ## Test tiers
 
-Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/`
-(plus tests/unit/test_charmc_harness.py and test_dumps.py) runs `./ci.sh --charmc-only` instead of the full tier:
-the charmc stages, the charmc unit tests and `fmt --check`, a few minutes instead of ~22.  The script refuses
-(exit 2, listing the files) when anything else changed (charmi0, std, the corpus, tools): those commits run the
-full `./ci.sh`.  master gets a full run after charmc pushes, so interactions are still caught.
+Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
+`./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few
+minutes instead of ~22.  The script refuses (exit 2, listing the files) when anything else changed (std, the corpus,
+tools, tests/unit): those commits run the full `./ci.sh`.  master gets a full run after charmc pushes, so interactions are still caught.
 
 Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide and
 performance tests, std at -O0; about a minute) or targeted tests
@@ -53,7 +52,7 @@ under load; check it with `--perf` on an idle machine first.
 
 Why: the agent session runs in a tmux systemd scope with `OOMPolicy=stop`. If the
 kernel OOM killer kills any process inside it, the whole session is stopped and every
-running agent dies. On 2026-10-31 a review probe (`charmi0` building a file with 6,000
+running agent dies. On 2026-10-31 a review probe (a compile of a file with 6,000
 `test` blocks) grew to 25.8 GB and took the session down. Inside its own capped scope,
 a runaway command is killed alone (exit 137) and can be reported as a finding.
 
@@ -67,14 +66,14 @@ without printing its summary. So never wait for a summary line with an open-ende
 `until grep ...; do sleep N; done`: give every wait loop a timeout, and treat a missing summary
 as a crash to investigate (check that log), not as "still running".
 
-## charmi0 is frozen; charmc is the compiler (2026-11-08)
+## charmc is the compiler (2026-11-08; charmi0 deleted from HEAD, D-1477)
 
 charmc (charmc/src, written in Charmi) is self-hosting: stage 2 == stage 3 at -O0, -O2 and -g (docs/bootstrap.md).
-charmi0 is frozen at the tag `charmi0-seed-1` (D-1366): language work, new error codes and new language decisions
-go to charmc only. A charmi0 change must be a fix the seed build needs, with a `Seed-fix: REASON` commit trailer;
-`charmi0/lsp/` and `charmi0/fmt/` (still on charmi0 until their port lands) take bug fixes with a `Tooling-fix:
-REASON` trailer. `tools/check_frozen.py` checks this in every CI tier. A test only charmc passes carries
-`// expect-compiler: charmc`. `charmc/` and `std/` stay in the language the seed accepts until a later seed is cut.
+The Python compiler charmi0 is gone from HEAD; it lives at the tag `charmi0-seed-1`, the first link of the bootstrap
+chain (bootstrap/chain.txt).  There are no freeze rules any more: language work, new error codes and new language
+decisions go to charmc.  `charmc/` and `std/` stay in the language the last chain link accepts until a later link is
+cut (docs/bootstrap.md "The chain"); a change to a name, symbol or byte of charmc's own build needs a new link
+(tag `charmc-seed-N`, append it to bootstrap/chain.txt).  Compiler tests run `charmc` (tests/compiler.py).
 
 ## Language features must be ergonomic (user, 2026-11-07)
 

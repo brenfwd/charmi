@@ -3,7 +3,7 @@
 has it (phase 7d, decisions D-447, D-450; docs/checklists/phase7d-static-llvm-libc.md).
 
 Run with ``python -I tools/llvm_libc_probe.py ...`` (standard library only;
-the ELF and archive readers are charmi0/staticlink.py, which imports nothing
+the ELF and archive readers are tools/staticlink.py, which imports nothing
 else).
 
     --list                 print the symbol list (one name per line)
@@ -29,7 +29,7 @@ declares dropped, plus the C functions the generated start-up calls
 (``staticlink.STARTUP_C_FUNCTIONS``) and the ones the compiler emits calls to
 (``staticlink.COMPILER_EMITTED``).  For ``--archive DIR`` (an LLVM-libc
 entry) the list also has the functions the entry's headers name for std's
-intrinsics (``charmi0.cheaders``): the one ``errno`` expands to
+intrinsics (tools/cheaders.py): the one ``errno`` expands to
 (``sys.errno_location``, D-457) and the ``addchdir`` file action
 (``sys.spawn_addchdir``, D-458); it needs clang.
 """
@@ -45,7 +45,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from charmi0 import cheaders, staticlink  # noqa: E402  (stdlib only)
+import cheaders  # noqa: E402  (tools/cheaders.py, stdlib only)
+import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 OPENSSL_FILE = os.path.join("crypto", "openssl.charmi")
 MACOS_FILE = os.path.join("sys", "macos.charmi")
@@ -283,7 +284,6 @@ def render(title: str, r: dict) -> str:
 def pic_report(libc_dir: str) -> int:
     """``--pic DIR``: per file, the members that are not position-independent."""
     sys.path.insert(0, ROOT)
-    from charmi0 import staticlink
     lib = os.path.join(libc_dir, "lib")
     arch = ""
     for a in staticlink.ELF_MACHINE:

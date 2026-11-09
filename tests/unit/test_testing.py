@@ -1,4 +1,4 @@
-"""Phase 5a: `test` blocks, std.testing and `charmi0 test` (spec 7.5, 8.4;
+"""Phase 5a: `test` blocks, std.testing and `charmc test` (spec 7.5, 8.4;
 decisions D-210..D-217).
 
 * sema: the function made for a test (display, link and set names), the
@@ -204,7 +204,7 @@ class CliTests(unittest.TestCase):
 
     def test_build_without_main(self):
         """Review 5a #4: `build` / `run` of a module without `main` is T013
-        (at the first test, naming `charmi0 test`), not a linker error;
+        (at the first test, naming `charmc test`), not a linker error;
         `check` and `test` accept it (D-219)."""
         path = self.write("only.charmi", 'import std.testing\n\ntest "t" { testing.expect(true)? }\n')
         for argv in (["build", path, "-o", os.path.join(self.tmp, "only"), "--error-format=short"],

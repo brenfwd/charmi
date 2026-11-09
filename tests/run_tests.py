@@ -8,18 +8,18 @@ Test kinds:
   ``// expect-exit: N`` (default 0).
 * ``tests/reject/**/*.charmi``: must fail to compile with exactly the listed
   errors, ``// expect-error: CODE at line N`` (one line per error).  The set of
-  distinct (file, code, line) triples reported by ``charmi0 check
+  distinct (file, code, line) triples reported by ``charmc check
   --error-format=short`` must equal the expected set (decisions D-022).
   Offending lines carry a trailing ``// <- CODE`` marker; markers and
   ``expect-error`` lines must agree or the test is reported as a TEST BUG
   (decisions D-032).  A reject test expecting an error only the back end
   reports (``BACKEND_CODES``: P007, the stack bound checked after LLVM
-  codegen) is compiled with ``charmi0 build`` to a temporary executable
+  codegen) is compiled with ``charmc build`` to a temporary executable
   instead (decisions D-131).
 * Package tests (decisions D-088, D-108): a directory below ``tests/run``
   or ``tests/reject`` that contains ``charmi.toml`` is *one* test, a
   package (spec 7.6): the compiler runs in that directory without FILE
-  (``charmi0 build`` / ``check``), so it builds the package's entry module
+  (``charmc build`` / ``check``), so it builds the package's entry module
   (``src/main.charmi``, or ``[package] main`` in the first of ``[source]
   roots``).  Every ``.charmi`` file in that directory tree belongs to the
   test, never a test of its own.  The ``expect-*`` directives go in the
@@ -37,8 +37,8 @@ Test kinds:
   directive is a TEST BUG); other files are helper modules that tests
   import (``tests/run/shared/helper.charmi``), never tests of their own.
 * ``tests/test/**/*.charmi`` (phase 5a, decisions D-217): `test` blocks,
-  run with ``charmi0 test FILE --error-format=short`` (a package directory
-  below ``tests/test``: ``charmi0 test`` in that directory, its directives
+  run with ``charmc test FILE --error-format=short`` (a package directory
+  below ``tests/test``: ``charmc test`` in that directory, its directives
   in ``src/main.charmi``); the report on stdout must equal the ``//
   expect-output:`` block exactly and the exit status ``// expect-exit:``
   (default 0); warnings are matched as for run tests.  ``--variants``
@@ -83,7 +83,7 @@ Usage::
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
 ``--cache-twice`` (phase 7c, D-440, D-446) judges every run, reject and test case
 three times at -O0: the second time served by the build cache (spec 8.7), the
-third with ``CHARMI0_CACHE_ONLY=ast,check,obj`` (the front end runs, the CIR
+third with ``CHARMI_CACHE_ONLY=ast,check,obj`` (the front end runs, the CIR
 checkers' results come from the ``check`` namespace); the results must be the
 same, so that the directives -- ``// expect-error: CODE at line N``,
 ``// <- CODE``, ``// expect-output:`` -- hold on a hit exactly as on a miss; one
@@ -137,9 +137,8 @@ SKIP = "SKIP"
 XFAIL = "XFAIL"
 KNOWN_FAILURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known_failures.txt")
 # The default compiler: the frozen charmi0.
-CHARMI0 = (sys.executable, "-m", "charmi0")
 
-# Error codes reported only after code generation (`charmi0 check` stops
+# Error codes reported only after code generation (`charmc check` stops
 # before it): a reject test expecting one is built instead (D-131).
 BACKEND_CODES = ("P007",)
 
@@ -206,7 +205,7 @@ class Expectations:
         # linked through `--link-arg`.
         self.c_sources: list[str] = []
         # Phase 6b (D-340): `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
-        # -- `charmi0 bindgen` run before the build (HEADER relative to the
+        # -- `charmc bindgen` run before the build (HEADER relative to the
         # test unless absolute), MODULE written to a directory added with
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
         self.bindgens: list[list[str]] = []
@@ -839,7 +838,7 @@ def select(cases: list[TestCase], filters: list[str]) -> list[TestCase]:
 
 class Options:
     def __init__(self) -> None:
-        self.compiler: list[str] = list(CHARMI0)
+        self.compiler: list[str] = []
         # Forked compiles (tests/forkserver.py) when ``compiler`` is the
         # default; None: a ``compiler`` process per compile.
         self.server: object = None
@@ -870,7 +869,7 @@ class Options:
         self.cache_twice = False
         self.cache_twice_debug = ""
         # Variables added to each compiler run's environment (``--cache-twice``'s
-        # third build: ``CHARMI0_CACHE_ONLY=ast,check,obj``).
+        # third build: ``CHARMI_CACHE_ONLY=ast,check,obj``).
         self.compiler_env: dict[str, str] = {}
 
 
@@ -1083,7 +1082,7 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     # the CIR checkers' results come from the `check` namespace (D-446).
     third_opts = copy.copy(opts)
     third_opts.compiler_env = dict(opts.compiler_env)
-    third_opts.compiler_env["CHARMI0_CACHE_ONLY"] = "ast,check,obj"
+    third_opts.compiler_env["CHARMI_CACHE_ONLY"] = "ast,check,obj"
     third, third_more = run_case_once(case, third_opts)
     for a, b, what in ((first, second, "second build"), (first_more, second_more, "second build (variants)"),
                        (first, third, "third build (checkers from `check`)"),
@@ -1124,10 +1123,6 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     if len(spec.exp.bindgens) > 0 and skip_bindgen():
         r = Result(case, PASS, "skipped: CHARMI_SKIP_BINDGEN=1 (needs libclang)")
         return r, (r if also else None)
-    if spec.exp.compiler == "charmc" and tuple(opts.compiler) == CHARMI0:
-        r = Result(case, SKIP, "skipped (charmc-only): `// expect-compiler: charmc` (charmi0 is frozen at "
-                               "charmi0-seed-1)")
-        return r, (r if also else None)
     why = host_skip(spec.exp)
     if why != "":
         r = Result(case, PASS, why)
@@ -1138,66 +1133,11 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         sets = opts.variants + opts.also_variants
         n = len(opts.variants)
         with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-            hooks: dict = {}
-            if opts.check_front:
-                hooks["front_digests"] = os.path.join(tmp, "front-digests.json")
-            audit = opts.trap_audit and case.kind == "run" and not case.multi and trap_audit_hook().corpus_audits(
-                case.path)
-            if audit:
-                hooks["trap_audit"] = [os.path.join(tmp, "trap-audit.json"), case.path]
-            builds = compile_variants(case, opts, sets, tmp, hooks if len(hooks) > 0 else None)
+            builds = compile_variants(case, opts, sets, tmp, None)
             main = judge_variants(case, spec, opts, opts.variants, builds[:n])
             more = judge_variants(case, spec, opts, opts.also_variants, builds[n:])
-            if opts.check_front:
-                more = judge_front_unchanged(case, more, hooks["front_digests"], sets)
-            if audit:
-                main = judge_trap_audit(case, main, hooks["trap_audit"][0])
         return main, more
     return run_reject_test(case, spec, opts), None
-
-
-def trap_audit_hook():
-    try:
-        import trap_audit_hook as hook
-    except ImportError:
-        from tests import trap_audit_hook as hook
-    return hook
-
-
-def judge_trap_audit(case: TestCase, main: Result, path: str) -> Result:
-    """``main`` (the -O0 result of the run case ``case``), failed if the
-    trap audit of its IR found problems (``--trap-audit``,
-    tests/trap_audit_hook.py); ``audited`` is set on it when its IR was
-    audited."""
-    audited, problems = trap_audit_hook().judge(path)
-    if not audited and main.status == PASS:
-        # It built and ran at -O0, so its IR should have been audited: a
-        # silently skipped audit would leave the program unaudited (the
-        # unit test leaves it to this stage).
-        problems = ["the -O0 build's IR was not audited (no record from tests/trap_audit_hook.py)"]
-        audited = True
-    if len(problems) > 0:
-        main = Result(case, FAIL, "trap audit (tests/unit/test_trap_audit.py):\n" + "\n".join(problems)
-                      + ("\n" + main.detail if main.detail != "" else ""))
-    main.trap_audited = audited  # type: ignore[attr-defined]
-    return main
-
-
-def judge_front_unchanged(case: TestCase, more: Result, path: str, sets: list[list[str]]) -> Result:
-    """``more`` (the variants' result of ``case``), failed if the back end
-    of a flag set changed the shared front end (``--check-front-unchanged``,
-    tests/front_digest.py); ``checked`` is set on it when a front end got
-    to the back end (what tests/unit/test_variants.py's
-    ``CodegenUnchangedTests`` counts)."""
-    try:
-        import front_digest
-    except ImportError:
-        from tests import front_digest
-    checked, problems = front_digest.judge(path, [" ".join(f) for f in sets])
-    if problems != "":
-        more = Result(case, FAIL, problems + ("\n" + more.detail if more.detail != "" else ""))
-    more.front_checked = checked  # type: ignore[attr-defined]
-    return more
 
 
 def timed_case(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
@@ -1258,7 +1198,7 @@ def variant_argv(case: TestCase, opts: Options, flags: list[str], exe: str) -> l
 
 
 def compile_timeout(case: TestCase, opts: Options) -> float:
-    """Seconds one flag set's compile may take (``charmi0 test`` runs the
+    """Seconds one flag set's compile may take (``charmc test`` runs the
     tests too)."""
     if case.kind == "test":
         return opts.compile_timeout + opts.run_timeout
@@ -1325,11 +1265,9 @@ HOST_NAMES = ("x86_64", "aarch64", "linux", "macos")
 
 def host_names() -> tuple[str, str]:
     """(architecture, OS) of this machine, as `// run-hosts:` names them."""
-    if ROOT not in sys.path:
-        sys.path.insert(0, ROOT)
-    from charmi0 import targets
-    t = targets.host_triple_guess()
-    return targets.arch_of_triple(t), targets.os_of_triple(t)
+    import platform
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+    return arch, ("macos" if sys.platform == "darwin" else "linux")
 
 
 def host_skip(exp: Expectations, host: tuple[str, str] | None = None) -> str:
@@ -1401,7 +1339,7 @@ def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
             if args[k] == "-o":
                 args[k + 1] = os.path.join(out_dir, args[k + 1])  # a module path below the root: `c/zlib.charmi`
                 os.makedirs(os.path.dirname(args[k + 1]), exist_ok=True)
-        argv = [sys.executable, "-m", "charmi0", "bindgen"] + args
+        argv = list(opts.compiler) + ["bindgen"] + args
         res = run_process(argv, 120, ROOT)
         if res.timed_out or res.start_error != "" or res.returncode != 0:
             return [], f"$ {command_line(argv)}\n{res.start_error}{res.stdout}{res.stderr}"
@@ -1411,7 +1349,7 @@ def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
 def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str,
                      hooks: dict | None = None) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
-    the front end runs once (``charmi0 build|test --variants``): every
+    the front end runs once (``charmc build|test --variants``): every
     set's output and exit status are what its own compile prints and exits
     with, which ``judge_variant`` checks as before (and, with ``hooks``,
     that compile also runs those checks: tests/corpus_hooks.py).
@@ -1496,7 +1434,7 @@ def judge_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str
 
 
 def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
-    """A `tests/test` case (phase 5a, D-217): ``charmi0 test`` prints the
+    """A `tests/test` case (phase 5a, D-217): ``charmc test`` prints the
     report the case expects and exits with its status."""
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
@@ -1504,7 +1442,7 @@ def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) 
     timeout = compile_timeout(case, opts)
     comp = b.comp
     if comp.timed_out:
-        return Result(case, FAIL, f"`charmi0 test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
+        return Result(case, FAIL, f"`charmc test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
                       + clip(comp.stdout))
     if comp.start_error != "":
         return Result(case, FAIL, comp.start_error)
@@ -2002,7 +1940,7 @@ def run_perf_tests(verbose: bool) -> int:
     os.environ.pop("CHARMI_QUICK", None)
     # The budgets time the compiler, not a replay of a compile from the build
     # cache (D-440): only the parsed files (as when they were calibrated, D-287).
-    os.environ["CHARMI0_CACHE_ONLY"] = "ast"
+    os.environ["CHARMI_CACHE_ONLY"] = "ast"
     t0 = time.monotonic()
     proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],
                           cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -2161,34 +2099,18 @@ def main(argv: list[str]) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.perf:
         return run_perf_tests(args.verbose)
-    if args.compiler == "charmi0":
-        args.compiler = ""  # the frozen Python compiler, forked from the compile server
-    elif args.compiler in ("", "charmc") and not args.lint:
+    if args.compiler in ("", "charmc") and not args.lint:
         # charmc, the compiler (D-1374): HEAD's charmc as the bootstrap chain
         # builds it, against the expectations; its known failures are listed.
-        sys.path.insert(0, os.path.join(TESTS_DIR, "charmc"))
-        import harness
-        binary = harness.charmc_binary()
+        import compiler as charmc_compiler
+        binary = charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):
             print(f"run_tests: no charmc at {os.path.relpath(binary, ROOT)}; build it with "
-                  "`uv run python tests/charmc/build.py` (the bootstrap chain), or pass --compiler charmi0",
-                  file=sys.stderr)
+                  "`uv run python tests/charmc/build.py` (the bootstrap chain)", file=sys.stderr)
             return 2
         args.compiler = shlex.quote(binary)
-    elif args.compiler == "parity" and not args.lint:
-        # The corpus under charmc: its eligible cases at -O0, against
-        # charmi0 (tests/charmc/harness.py, phase 8b, decisions D-485).
-        sys.path.insert(0, os.path.join(TESTS_DIR, "charmc"))
-        import harness
-        hargv = ["--compiler", "charmc", "--suite", "corpus", "--mode", "check", "--mode", "run", "-q"]
-        for f in args.filters:
-            hargv += ["-k", f]
-        if args.jobs > 0:
-            hargv += ["-j", str(args.jobs)]
-        return harness.main(hargv)
     opts = Options()
-    if args.compiler != "":
-        opts.known = read_known_failures()  # any compiler but the frozen charmi0
+    opts.known = read_known_failures()
     if args.compiler != "":
         opts.compiler = shlex.split(args.compiler)
     opts.run_timeout = args.timeout
@@ -2233,15 +2155,6 @@ def main(argv: list[str]) -> int:
                 break
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
     server_tmp = None
-    if args.compiler == "" and not opts.lint_only and not args.no_fork and len(cases) > 0:
-        try:
-            import forkserver
-        except ImportError:
-            from tests import forkserver
-        if forkserver.available():
-            server_tmp = tempfile.TemporaryDirectory(prefix="charmi-compiles-")
-            opts.server_tmp = server_tmp.name
-            opts.server = forkserver.CompileServer(COMPILER_ENV)
     try:
         return run_main(args, opts, cases, jobs)
     finally:

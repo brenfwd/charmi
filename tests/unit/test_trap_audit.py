@@ -15,7 +15,7 @@ IR codegen produced and the module after LLVM's ``-O0`` and ``-O2``
 pipelines (codegen's IR does not depend on the level; only ``-Os`` and
 ``-g`` change it).  Phase 5a (decisions D-217) adds the test executables:
 every ``tests/test`` program that compiles (single files and packages) and
-the ``charmi0 test std`` program, built in test mode (the generated runner
+the ``charmc test std`` program, built in test mode (the generated runner
 ``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
 checks the audit itself on hand-written IR.
 

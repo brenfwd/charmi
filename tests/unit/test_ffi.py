@@ -1,6 +1,6 @@
 """Phase 6a: FFI outside the run corpus (spec 7.2; decisions D-330..D-338).
 
-* ``EmitObjTests``: ``charmi0 build --emit-obj PATH`` of a library without
+* ``EmitObjTests``: ``charmc build --emit-obj PATH`` of a library without
   `main` writes an object without the start-up that a C program links and
   calls through `@export` symbols (a struct by value, a callback pointer
   handed back to C, a `@recursive` function on the C program's own thread);

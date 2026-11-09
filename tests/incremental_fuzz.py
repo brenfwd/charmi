@@ -7,7 +7,7 @@ comptime constant, a linear type and a ``test`` block -- is edited at random
 modification time), a comptime constant, a `test`, comments that move lines,
 a shadowing module in a second root, a syntax error ...) and built with random
 flags (``-O0 -O2 -g --main-stack --cpu``) or checked or tested.  After each
-step the compile runs with the cache warm and with ``CHARMI0_NO_CACHE=1``:
+step the compile runs with the cache warm and with ``CHARMI_NO_CACHE=1``:
 exit status, standard error, standard output, the ``--emit-llvm`` file and
 the executable's output must be equal.  Whatever the cache serves is
 therefore what a compile without it gives.
@@ -22,6 +22,9 @@ import random
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
+from tests import compiler  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -235,7 +238,7 @@ def main(argv: list[str]) -> int:
     i = 0
     while i < len(argv):
         if argv[i] == "--only":
-            # The warm compiles' CHARMI0_CACHE_ONLY: `ast,check,obj` runs the front end every time, with the
+            # The warm compiles' CHARMI_CACHE_ONLY: `ast,check,obj` runs the front end every time, with the
             # CIR checkers' results from `check` (D-446).
             only = argv[i + 1]
             i += 1
@@ -255,13 +258,13 @@ def main(argv: list[str]) -> int:
                 env = dict(os.environ)
                 env["PYTHONPATH"] = ROOT
                 env["XDG_CACHE_HOME"] = os.path.join(root, "xdg")
-                env.pop("CHARMI0_NO_CACHE", None)
-                env.pop("CHARMI0_CACHE_ONLY", None)
+                env.pop("CHARMI_NO_CACHE", None)
+                env.pop("CHARMI_CACHE_ONLY", None)
                 if not cache:
-                    env["CHARMI0_NO_CACHE"] = "1"
+                    env["CHARMI_NO_CACHE"] = "1"
                 elif only != "":
-                    env["CHARMI0_CACHE_ONLY"] = only
-                p = subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=os.path.join(root, "pkg"), env=env,
+                    env["CHARMI_CACHE_ONLY"] = only
+                p = subprocess.run(compiler.command() + args, cwd=os.path.join(root, "pkg"), env=env,
                                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
                 return p.returncode, p.stdout, p.stderr
             run_seed(seed, steps, root, runner)

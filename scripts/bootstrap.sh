@@ -2,7 +2,7 @@
 # scripts/bootstrap.sh -- the self-hosting bootstrap (spec 8.6 steps 3-5;
 # phase 8z, docs/checklists/phase8z-bootstrap.md):
 #
-#   stage 1: charmi0 builds charmc            -> charmc1 (8b's cached build)
+#   stage 1: the chain's HEAD charmc          -> charmc1 (tests/charmc/build.py)
 #   stage 2: charmc1 builds charmc            -> OUT/stage2/charmc (+ charmc.ll)
 #   stage 3: charmc2 builds charmc            -> OUT/stage3/charmc (+ charmc.ll)
 #
@@ -97,7 +97,7 @@ run() {
 }
 
 # Stage 1: 8b's cached charmc-build (rebuilt only when the hash of
-# charmc/, std/, charmi0/ changed), with the caller's environment (uv).
+# charmc/ or std/ changed), with the caller's environment (uv).
 if [ -z "$stage1" ]; then
     s1log=$out/stage1.log
     if ! (LC_ALL=C TZ=UTC; export LC_ALL TZ; run stage1 600 uv run python tests/charmc/build.py) > "$s1log" 2>&1; then

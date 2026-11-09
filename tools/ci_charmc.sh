@@ -1,22 +1,16 @@
 #!/bin/sh
-# ci.sh's Phase 8 stages (phase 8b, decisions D-487; docs/internals.md
-# "charmc and the differential harness"):
+# ci.sh's charmc stages (phase 8b, decisions D-487):
 #
-#   tools/ci_charmc.sh build            the `charmc-build` stage: charmc built
-#                                       by charmi0 into build/charmc/<hash>/
-#                                       (tests/charmc/build.py; cached by the
-#                                       hash of charmc/, std/, charmi0/)
+#   tools/ci_charmc.sh build            the `charmc-build` stage: HEAD's charmc
+#                                       through the bootstrap chain
+#                                       (tests/charmc/build.py)
 #   tools/ci_charmc.sh check RCFILE     the `charmc` stage: waits for the
-#                                       build stage's exit status in RCFILE,
-#                                       then compares charmc with charmi0
+#                                       build stage's exit status in RCFILE
 #
-# The `charmc` stage: the port bookkeeping (check_port.py), the corpus
-# (run_tests.py --compiler parity: check and run at -O0; the dump modes
-# through harness.py), the examples (examples/check.py --compiler parity),
-# the cli cases, the tools' goldens (tests/charmc/tooling.py), charmc's test blocks (`charmi0 test charmc`, 8c), std's tests (std.py, once `test` is ported), and the
-# PYTHONHASHSEED sample (hashseed.py; every case with --charmc-full, which
-# sets CHARMC_FULL=1).  Each step prints its seconds; the stage fails if any
-# step fails.
+# The `charmc` stage: charmc's test blocks (`charmc test charmc`), the corpus
+# (run_tests.py), the dump goldens (tests/charmc/golden.py), the examples
+# (examples/check.py) and the tools' goldens (tests/charmc/tooling.py).  Each
+# step prints its seconds; the stage fails if any step fails.
 cd "$(dirname "$0")/.." || exit 2
 
 case "${1:-}" in
@@ -49,22 +43,15 @@ check)
         "$@" || status=1
         echo "== charmc: $(($(date +%s) - t0)) s"
     }
-    step uv run python tests/charmc/check_port.py
-    # charmc's own test blocks (8c's support goldens among them), -O0.
-    # with the LLVM link words charmc-build uses (std.llvm, phase 8w)
-    step timeout 900 uv run charmi0 test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
-    step uv run python tests/run_tests.py --compiler parity
-    step uv run python tests/charmc/harness.py --suite corpus --mode tokens --mode ast --mode modules --mode cir -q
-    step uv run python examples/check.py --compiler parity
-    step uv run python tests/charmc/harness.py --suite cli -q
-    step uv run python tests/charmc/std.py
-    # charmc's tools (audit, fmt, bindgen, ...) against their goldens, no charmi0 (D-1400, D-1418)
+    charmc=$(uv run python tests/compiler.py)
+    # charmc's own test blocks, -O0, with the LLVM link words charmc-build uses (std.llvm, phase 8w)
+    step timeout 900 "$charmc" test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
+    step uv run python tests/run_tests.py
+    # the token / AST / module / CIR dumps of the corpus against tests/charmc/goldens.txt (D-1476)
+    step uv run python tests/charmc/golden.py
+    step uv run python examples/check.py
+    # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)
     step uv run python tests/charmc/tooling.py
-    if [ -n "${CHARMC_FULL:-}" ]; then
-        step uv run python tests/charmc/hashseed.py --full
-    else
-        step uv run python tests/charmc/hashseed.py
-    fi
     exit $status
     ;;
 *)

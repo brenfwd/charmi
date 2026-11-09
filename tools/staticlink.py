@@ -2,7 +2,7 @@
 undefined-symbol check (phase 7d, decisions D-447 to D-453; spec 8.3, 8.4).
 
 ``--static`` links the program with LLVM-libc built in full-build mode, the
-only static libc charmi0 supports (no musl, never static glibc).  A libc
+only static libc charmc supports (no musl, never static glibc).  A libc
 directory ("LLVM-libc install") holds::
 
     lib/libc.a  lib/libm.a  lib/crt1.o  lib/crti.o  lib/crtn.o
@@ -35,13 +35,13 @@ import struct
 
 # The files a libc directory must hold (relative paths).
 REQUIRED_FILES = ("lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o")
-LIBC_ENV = "CHARMI0_LLVM_LIBC"
-CACHE_ENV = "CHARMI0_LLVM_LIBC_CACHE"
+LIBC_ENV = "CHARMI_LLVM_LIBC"
+CACHE_ENV = "CHARMI_LLVM_LIBC_CACHE"
 # The OpenSSL directory (phase 7e, D-459; ``tools/openssl_build.py``): the
 # cache entry ``openssl-<version>-<arch>-<recipe>/`` holds ``lib/libcrypto.a``
 # and ``include/openssl/``; ``--openssl DIR`` / ``[build] openssl`` /
-# ``$CHARMI0_OPENSSL`` name another.
-OPENSSL_ENV = "CHARMI0_OPENSSL"
+# ``$CHARMI_OPENSSL`` name another.
+OPENSSL_ENV = "CHARMI_OPENSSL"
 OPENSSL_REQUIRED = ("lib/libcrypto.a", "include/openssl/opensslv.h")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
@@ -78,15 +78,15 @@ def builtins_name(arch: str) -> str:
 
 def cache_root() -> str:
     """Where ``tools/llvm_libc_build.py`` puts its entries:
-    ``$CHARMI0_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmi0/llvm-libc``,
-    else ``~/.cache/charmi0/llvm-libc``."""
+    ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmc/llvm-libc``,
+    else ``~/.cache/charmc/llvm-libc``."""
     env = os.environ.get(CACHE_ENV, "").strip()
     if env != "":
         return env
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     if xdg == "":
         xdg = os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(xdg, "charmi0", "llvm-libc")
+    return os.path.join(xdg, "charmc", "llvm-libc")
 
 
 def check_dir(path: str, arch: str) -> str:
@@ -123,7 +123,7 @@ def cache_entries(arch: str) -> list[str]:
 def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     """The LLVM-libc directory for ``arch`` and "", or "" and why none:
     ``explicit`` (``--llvm-libc``, ``[build] llvm-libc``), else
-    ``$CHARMI0_LLVM_LIBC``, else the newest cache entry."""
+    ``$CHARMI_LLVM_LIBC``, else the newest cache entry."""
     if explicit is not None and explicit != "":
         why = check_dir(explicit, arch)
         if why != "":
@@ -202,7 +202,7 @@ def openssl_built_against(openssl_dir: str) -> str:
 
 def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, str]:
     """The OpenSSL directory for ``arch`` and "", or "" and why none:
-    ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI0_OPENSSL``,
+    ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI_OPENSSL``,
     else the newest complete cache entry built against the recipe of the
     LLVM-libc directory in use (a libc directory that names no recipe pairs
     with any entry).  A named directory is used as is, whatever its libc."""

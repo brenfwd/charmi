@@ -1,5 +1,5 @@
 /* Review regressions of phase 6b (decisions D-340): shapes common in real
-   headers that once generated bindings failing `charmi0 check`, linking
+   headers that once generated bindings failing `charmc check`, linking
    the wrong symbol, or crashing bindgen. */
 
 /* A struct reached through its own typedef, and a callback typedef naming

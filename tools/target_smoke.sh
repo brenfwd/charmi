@@ -10,18 +10,18 @@
 # already runs.  Needs uv and a C compiler (`cc` / clang; on macOS the Xcode
 # command-line tools), plus OpenSSL 3 for the std.crypto programs (macOS:
 # `brew install openssl@3`; charmi0 finds Homebrew's keg-only library itself,
-# decisions D-515, else set CHARMI0_OPENSSL_LIBDIR).  bindgen tests need
+# decisions D-515, else set CHARMI_OPENSSL_LIBDIR).  bindgen tests need
 # libclang (macOS: the command-line tools' libclang.dylib is found, D-516).
 #
 # CHARMI_SMOKE_STATIC=1 (Linux only, phase 7d, decisions D-453) adds a fourth
 # part: the static hello (`--static`, LLVM-libc, static-PIE and `--no-pie`; build the cache first with
 # `uv run python tools/llvm_libc_build.py`) and std's tests built and run
-# statically (`charmi0 test std --static`).
+# statically (`charmc test std --static`).
 #
 # Usage: tools/target_smoke.sh [extra tests/run_tests.py arguments]
 # Exit status: 0 when all parts pass, else the first failing part's.
 cd "$(dirname "$0")/.." || exit 2
-echo "target_smoke: $(uname -s) $(uname -m), $(uv run python -c 'from charmi0 import targets; print(targets.host_triple_guess())')"
+echo "target_smoke: $(uname -s) $(uname -m), $(uv run python -c 'import platform, sys; print(platform.machine().lower(), sys.platform)')"
 status=0
 summary=""
 note() {
@@ -35,17 +35,17 @@ note $? "corpus (tests/run)"
 uv run python examples/check.py
 note $? "examples"
 # shellcheck disable=SC2086
-uv run charmi0 test std ${CHARMI_SMOKE_LINK_ARGS:-}
+"$(uv run python tests/compiler.py)" test std ${CHARMI_SMOKE_LINK_ARGS:-}
 note $? "std tests"
 if [ "${CHARMI_SMOKE_STATIC:-}" = 1 ]; then
     out=$(mktemp -d "${TMPDIR:-/tmp}/charmi-smoke.XXXXXX")
-    uv run charmi0 build examples/01_hello.charmi --static -o "$out/hello" && "$out/hello"
+    "$(uv run python tests/compiler.py)" build examples/01_hello.charmi --static -o "$out/hello" && "$out/hello"
     note $? "static hello"
     # the non-PIE static executable too (phase 7f, D-503; the default is static-PIE)
-    uv run charmi0 build examples/01_hello.charmi --static --no-pie -o "$out/hello-exec" && "$out/hello-exec"
+    "$(uv run python tests/compiler.py)" build examples/01_hello.charmi --static --no-pie -o "$out/hello-exec" && "$out/hello-exec"
     note $? "static hello --no-pie"
     rm -rf "$out"
-    uv run charmi0 test std --static
+    "$(uv run python tests/compiler.py)" test std --static
     note $? "std tests --static"
 fi
 echo "target_smoke summary ($(uname -s) $(uname -m)):$summary"

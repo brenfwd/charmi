@@ -277,8 +277,8 @@ class InterfaceTests(unittest.TestCase):
 
     def test_no_libc_is_d012_with_the_build_command(self):
         src = write(os.path.join(self.d, "p.charmi"), MINI)
-        env = {"XDG_CACHE_HOME": os.path.join(self.d, "empty-cache"), "CHARMI0_LLVM_LIBC_CACHE": "",
-               "CHARMI0_LLVM_LIBC": ""}
+        env = {"XDG_CACHE_HOME": os.path.join(self.d, "empty-cache"), "CHARMI_LLVM_LIBC_CACHE": "",
+               "CHARMI_LLVM_LIBC": ""}
         r = charmi0(["build", src, "--static", "-o", os.path.join(self.d, "p")], env_extra=env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D012]: no LLVM-libc for `x86_64-unknown-linux-llvm`", r.stderr)
@@ -309,7 +309,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn('target triple = "x86_64-unknown-linux-gnu"\n', f.read())
         # the directory is relative to charmi.toml
         r = charmi0(["build", "-o", os.path.join(pkg, "p")], cwd=pkg,
-                    env_extra={"XDG_CACHE_HOME": os.path.join(self.d, "c"), "CHARMI0_LLVM_LIBC_CACHE": ""})
+                    env_extra={"XDG_CACHE_HOME": os.path.join(self.d, "c"), "CHARMI_LLVM_LIBC_CACHE": ""})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("libc-here", r.stderr)
 
@@ -816,7 +816,7 @@ class StartupTests(unittest.TestCase):
         # --emit-obj of a static build needs the libc's headers (errno);
         # without a libc it is D012 once, not a broken object
         r = charmi0(["build", ENV_IO, "--static", "--no-cache", "--emit-obj", os.path.join(self.d, "p.o")],
-                    env_extra={"CHARMI0_LLVM_LIBC_CACHE": os.path.join(self.d, "none"), "CHARMI0_LLVM_LIBC": ""})
+                    env_extra={"CHARMI_LLVM_LIBC_CACHE": os.path.join(self.d, "none"), "CHARMI_LLVM_LIBC": ""})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count("error[D012]"), 1, r.stderr)
         self.assertIn("no LLVM-libc", r.stderr)
@@ -974,12 +974,12 @@ class PatchSeriesTests(unittest.TestCase):
 
 
 def real_libc(arch: str) -> str | None:
-    """The newest complete LLVM-libc cache entry for `arch` (`$CHARMI0_LLVM_LIBC` first), or None."""
-    env = os.environ.get("CHARMI0_LLVM_LIBC", "").strip()
+    """The newest complete LLVM-libc cache entry for `arch` (`$CHARMI_LLVM_LIBC` first), or None."""
+    env = os.environ.get("CHARMI_LLVM_LIBC", "").strip()
     if env != "":
         return env
-    root = os.environ.get("CHARMI0_LLVM_LIBC_CACHE", "").strip() or os.path.join(
-        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmi0", "llvm-libc")
+    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
     found = []
     try:
         names = sorted(os.listdir(root))
