@@ -8,7 +8,7 @@ import * as path from "node:path";
 
 // The server is `charmc lsp` (decisions D-1458): `charmc` on PATH, else in
 // ~/.local/bin, else the newest build in the charmi checkout around the
-// workspace (`build/dev/charmc`, `build/charmc/<hash>/charmc`).
+// workspace (`build/dev/charmc`, `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`).
 export const DEFAULT_COMMAND = "charmc";
 export const DEFAULT_ARGS: readonly string[] = ["lsp"];
 export const DEFAULT_CWD = "${workspaceFolder}";
@@ -124,6 +124,14 @@ export function checkoutCharmc(root: string): string | undefined {
     for (const h of fs.readdirSync(path.join(root, "build", "charmc"))) found.push(path.join(root, "build", "charmc", h, "charmc"));
   } catch {
     // no builds
+  }
+  try {
+    // ci.sh and scripts/bootstrap_chain.sh build HEAD's charmc here
+    for (const h of fs.readdirSync(path.join(root, "build", "chain", "head"))) {
+      found.push(path.join(root, "build", "chain", "head", h, "charmc"));
+    }
+  } catch {
+    // no chain build
   }
   let best: string | undefined;
   let bestTime = -1;

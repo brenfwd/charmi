@@ -125,7 +125,7 @@ charmc lsp      # in ${workspaceFolder}
 
 where `charmc` is found on `PATH`, else in `~/.local/bin`, else as the newest
 build of the charmi checkout around the workspace (`build/dev/charmc` or
-`build/charmc/<hash>/charmc`; decisions D-1458). If none is found you get a
+`build/charmc/<hash>/charmc` or `build/chain/head/<hash>/charmc`; decisions D-1458). If none is found you get a
 notification and nothing is launched; set `charmi.server.command` to the
 binary's path.
 
