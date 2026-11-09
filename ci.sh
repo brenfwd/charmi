@@ -379,10 +379,18 @@ if [ -z "$charmc_only" ]; then
     echo "ci.sh: charmc from the bootstrap chain ($(($(date +%s) - t0_chain)) s): $CHARMC"
 fi
 
+# The charmc stages: started first (t=0) in the charmc-only and quick tiers,
+# where they run beside little else.  In the full tier they run after the
+# parallel stages, one after the other (M3b, D-1362): beside the corpus shards
+# their charmi0 build of charmc (6.2 GB) does not fit the 8G cap.
+charmc_later=""
 if [ -n "$charmc_stages" ]; then
-    # Started first (t=0): the charmc stage waits for the build.
-    start charmc_build "charmc-build" sh tools/ci_charmc.sh build
-    start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+    if [ -n "$charmc_only" ] || [ -n "$quick" ]; then
+        start charmc_build "charmc-build" sh tools/ci_charmc.sh build
+        start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+    else
+        charmc_later=1
+    fi
 fi
 if [ -n "$charmc_only" ]; then
     start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_harness tests.unit.test_dumps
@@ -470,6 +478,13 @@ for name in $stages; do
     report "$name"
 done
 
+if [ -n "$charmc_later" ]; then
+    start charmc_build "charmc-build" sh tools/ci_charmc.sh build
+    report charmc_build
+    start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+    report charmc
+fi
+
 if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     # Serial, after everything above: nothing else competes for the CPU
     # the performance tests time.
@@ -484,7 +499,7 @@ for name in $stages; do
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
     printf '  %-24s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
 done
-if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ]; then
+if [ -n "$charmc_stages" ] && [ -z "$charmc_later" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ]; then
     # The budget (D-487): the charmc stages may add no more wall time than the
     # corpus stage takes.  They run beside it, so what they add is how far
     # the later of them ends after the corpus stage.
