@@ -150,6 +150,7 @@ emitted. The **line** of the primary span is part of the test contract
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token (an open range `a.. { ... }` in a head: the `..`, D-083) |
 | I001 (formatter) | `fmt.format_source` (phase 5.2) | a formatter bug, nothing written: a cursor mismatch (the token the printer met, `FmtError.offset`), a token or comment not emitted exactly once, or output that does not parse, is not `equiv.equivalent` or holds other comments (the message names the first differing node; start of the file) (D-296, D-297) |
+| S009 (charmc only) | charmc's parser (`enter`, MAX_NESTING = 256) | the token that would open level 257 (a block, expression, type or pattern), label "level 257 starts here"; charmi0 has no limit (D-1375) |
 | I002 (charmc only) | charmc's `driver.not_ported` (phase 8b, D-481) | no span: "not ported yet: QUALNAME", the charmi0 function (a row of tests/charmc/port_map.txt) charmc stops at; exit status 2 like I001; never in charmi0's `ERROR_CODES` (8d's registry diff exempts it), never a pass of the harness; 8y deletes it once everything is ported |
 | N009, D001 (imports), S0xx and N002 of imported files | resolve | the `import` item (a syntax error in an imported file: its token, in that file) (D-084, D-103) |
 | N007 / N001 / T015 (single-item imports) | resolve | the item's segment of the import (`Request` in `import a.b.Request`); T015 (`pub import` of an item or `.*`): the import (D-103) |

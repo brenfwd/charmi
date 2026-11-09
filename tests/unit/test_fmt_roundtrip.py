@@ -28,13 +28,20 @@ TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fm
 EXTRA = ("editors/vscode/test/grammar", "editors/vscode/test/grammar/spec")
 
 
+def charmc_only(path: str) -> bool:
+    """A `// expect-compiler: charmc` case (D-1366): charmi0's formatter skips it, as ci.sh's fmt --check
+    does (tests/reject/s009_nesting_limit.charmi nests past charmi0's recursion limit)."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return "\n// expect-compiler: charmc" in "\n" + fh.read()
+
+
 def corpus() -> list[str]:
     out: list[str] = []
     for t in TREES:
         for dirpath, dirnames, filenames in os.walk(os.path.join(ROOT, t)):
             dirnames.sort()
             for f in sorted(filenames):
-                if f.endswith(".charmi"):
+                if f.endswith(".charmi") and not charmc_only(os.path.join(dirpath, f)):
                     out.append(os.path.join(dirpath, f))
     for t in EXTRA:
         d = os.path.join(ROOT, t)

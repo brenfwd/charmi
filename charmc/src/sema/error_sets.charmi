@@ -212,12 +212,18 @@ fn ensure_each(ck: &mut Checker, sets: &List(TypeId), span: ?Span, allow_pending
     Ok(ok)
 }
 
-// port-partial: sema.Checker.ensure_error_set (8i in progress)
+// port-partial: sema.Checker.ensure_error_set (8zb: complete; slice 8i open)
 /// `ensure_error_sets` for the one set `s`.
 pub fn ensure_error_set(ck: &mut Checker, s: TypeId, span: ?Span, allow_pending: bool) Abort!bool {
     if set_resolved(ck, s) { return Ok(true) }
-    // TEMP(8j): resolve_at / resolve_need are the body checker's fields.
-    let blocker = try_resolve(ck, s)?
+    let saved_at = ck.v.resolve_at
+    let saved_need = ck.v.resolve_need
+    ck.v().resolve_at = span ?? state.NO_SPAN
+    ck.v().resolve_need = s
+    let br = try_resolve(ck, s)
+    ck.v().resolve_at = saved_at
+    ck.v().resolve_need = saved_need
+    let blocker = br?
     if set_resolved(ck, s) or allow_pending { return Ok(true) }
     match (span, blocker) {
         (Some(sp), Some(b)) => report_t031(ck, s, sp, b)?,
@@ -226,15 +232,30 @@ pub fn ensure_error_set(ck: &mut Checker, s: TypeId, span: ?Span, allow_pending:
     Ok(false)
 }
 
-// port-partial: sema.Checker.report_t031 (8i: the checking_fns chain notes wait for 8j's body-checker stack)
+// port-partial: sema.Checker.report_t031 (8zb: complete; slice 8i open)
 /// T031 at `span`: a use needs the variants of `s`, which cannot be
 /// resolved while the body of `blocker` is being checked.
 pub fn report_t031(ck: &mut Checker, s: TypeId, span: Span, blocker: SymId) Abort!void {
-    let key = state.SetErrorKey { set: s, file: span.file, start: span.start }
-    for k in ck.set_errors_reported.as_slice() {
-        if k.set == key.set and k.file == key.file and k.start == key.start { return Ok({}) }
+    match ck.checking_serials.last() {
+        Some(serial) => {
+            // once per set and body: its other uses there report nothing more (D-124)
+            let k = ((s as u64) << 32) | (*serial as u64)
+            if ck.t031_reported.contains(&k) { return Ok({}) }
+            match ck.t031_reported().insert(k) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        },
+        None => {
+            let key = state.SetErrorKey { set: s, file: span.file, start: span.start }
+            for k in ck.set_errors_reported.as_slice() {
+                if k.set == key.set and k.file == key.file and k.start == key.start {
+                    return Ok({})
+                }
+            }
+            oom(ck.set_errors_reported().push(key))?
+        },
     }
-    oom(ck.set_errors_reported().push(key))?
     var notes = List(Text).init(ck.alloc)
     var secondary = List(Label).init(ck.alloc)
     let r = t031_in(ck, s, span, blocker, &mut notes, &mut secondary)
@@ -311,16 +332,50 @@ fn t031_in(
         Some(info) => Some(info.fn_name),
         None => None,
     }
-    // TEMP(8j): `here` is the innermost function whose body is being
-    // checked (checking_fns); without the body checker, never the blocker.
+    let here = match ck.checking_fns.last() {
+        Some(h) => *h,
+        None => ids.NONE,
+    }
+    let nchain = ck.block_chain.len()
+    if here == blocker and nchain <= 1 {
+        let mk = ck.ds.mark()
+        ck.ds().push("`")?
+        state.push_types_text(ck, sname)?
+        ck.ds().push("` is the set of `")?
+        ck.ds().push_text(bq)?
+        ck
+            .ds()
+            .push(
+                "`, the function this is in: a function cannot name or inspect its own inferred error set in its signature or body, whose errors are what the set is inferred from",
+            )?
+        oom(notes.push(ck.ds.since(mk)))?
+        let mh2 = ck.ds.mark()
+        ck.ds().push("only add to `")?
+        state.push_types_text(ck, sname)?
+        ck
+            .ds()
+            .push(
+                "` here (`Err(error.Name)`, `?`, `Err(e)`); to name or match its errors inside `",
+            )?
+        ck.ds().push_text(bq)?
+        ck.ds().push("`, give it an error enum instead of `!T` (decisions D-124)")?
+        let help = ck.ds.since(mh2)
+        return t031_emit(ck, span, sname, notes, secondary, help)
+    }
     let mk = ck.ds.mark()
     ck.ds().push("`")?
     ck.ds().push_text(bq)?
     ck.ds().push(".Error` is the set of `")?
     ck.ds().push_text(bq)?
-    ck.ds().push("`, whose body is being checked: it is known only once that check ends")?
-    oom(notes.push(ck.ds.since(mk)))?
-    let mh = ck.ds.mark()
+    if here == blocker {
+        ck.ds().push("`, the function this is in: it is known only once this body is checked")?
+        oom(notes.push(ck.ds.since(mk)))?
+    } else {
+        ck.ds().push("`, whose body is being checked: it is known only once that check ends")?
+        oom(notes.push(ck.ds.since(mk)))?
+        t031_path(ck, blocker, notes, secondary)?
+    }
+    let mh3 = ck.ds.mark()
     ck.ds().push("`")?
     state.push_types_text(ck, sname)?
     ck.ds().push("` can be inspected only once the body of `")?
@@ -336,7 +391,19 @@ fn t031_in(
         None => ck.ds().push_text(bq)?,
     }
     ck.ds().push("` an error enum instead of `!T` (decisions D-124)")?
-    let help = ck.ds.since(mh)
+    let help = ck.ds.since(mh3)
+    t031_emit(ck, span, sname, notes, secondary, help)
+}
+
+/// The T031 diagnostic itself.
+fn t031_emit(
+    ck: &mut Checker,
+    span: Span,
+    sname: Text,
+    notes: &mut List(Text),
+    secondary: &mut List(Label),
+    help: Text,
+) Abort!void {
     let mm = ck.ds.mark()
     ck.ds().push("the inferred error set `")?
     state.push_types_text(ck, sname)?
@@ -358,6 +425,99 @@ fn t031_in(
             notes.as_slice(),
             Some(help),
         )?
+    Ok({})
+}
+
+/// The "this use is in the body of `inner`, checked first because ..." note
+/// and its labels, from the innermost body out to `blocker`'s.
+fn t031_path(
+    ck: &mut Checker,
+    blocker: SymId,
+    notes: &mut List(Text),
+    secondary: &mut List(Label),
+) Abort!void {
+    var path = List(u8).init(ck.alloc)
+    let r = t031_path_in(ck, blocker, secondary, &mut path)
+    let r2 = match r {
+        Ok(_) => if path.len() > 0 {
+            match ck.ds().text(path.as_slice()) {
+                Ok(x) => oom(notes.push(x)),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok({})
+        },
+        Err(e) => Err(e),
+    }
+    path.deinit()
+    r2
+}
+
+fn t031_path_in(
+    ck: &mut Checker,
+    blocker: SymId,
+    secondary: &mut List(Label),
+    path: &mut List(u8),
+) Abort!void {
+    var k = ck.checking_fns.len()
+    if k == 0 { return Ok({}) }
+    k -= 1
+    while k > 0 {
+        let inner = *(ck.checking_fns.get(k) ?? return Err(Abort.Internal))
+        if inner == blocker { break }
+        let outer = *(ck.checking_fns.get(k - 1) ?? return Err(Abort.Internal))
+        let need = *(ck.checking_needs.get(k) ?? &ids.NONE)
+        let at = *(ck.checking_needed_at.get(k) ?? return Err(Abort.Internal))
+        let iq = qual_name(ck, inner) ?? return Err(Abort.Internal)
+        let oq = qual_name(ck, outer) ?? return Err(Abort.Internal)
+        let iset = match ck.res.sym(inner) {
+            Some(x) => match &x.kind {
+                SymKind.Fn(f) => f.error_set,
+                _ => ids.NONE,
+            },
+            None => ids.NONE,
+        }
+        let mn = ck.ds.mark()
+        if need != ids.NONE and need != iset {
+            ck.ds().push("`")?
+            push_ename(ck, need)?
+            ck.ds().push("` (which takes errors from `")?
+            ck.ds().push_text(iq)?
+            ck.ds().push(".Error`)")?
+        } else if need != ids.NONE {
+            ck.ds().push("`")?
+            push_ename(ck, need)?
+            ck.ds().push("`")?
+        } else {
+            ck.ds().push("`")?
+            ck.ds().push_text(iq)?
+            ck.ds().push(".Error`")?
+        }
+        let need_name = ck.ds.since(mn)
+        oom(
+            path.extend_from_slice(
+                if path.len() == 0 { "this use is in " } else { "; that is in " },
+            ),
+        )?
+        oom(path.extend_from_slice("the body of `"))?
+        oom(path.extend_from_slice(ck.ds.get_text(iq)))?
+        oom(path.extend_from_slice("`, checked first because the body of `"))?
+        oom(path.extend_from_slice(ck.ds.get_text(oq)))?
+        oom(path.extend_from_slice("` needs "))?
+        oom(path.extend_from_slice(ck.ds.get_text(need_name)))?
+        if at.file != ids.NONE {
+            let ml = ck.ds.mark()
+            ck.ds().push("the body of `")?
+            ck.ds().push_text(oq)?
+            ck.ds().push("` needs ")?
+            ck.ds().push_text(need_name)?
+            ck.ds().push(" here, so the body of `")?
+            ck.ds().push_text(iq)?
+            ck.ds().push("` is checked first")?
+            oom(secondary.push(Label { span: at, message: ck.ds.since(ml) }))?
+        }
+        k -= 1
+    }
     Ok({})
 }
 
