@@ -1106,6 +1106,110 @@ fn is_bare_ident(text: []u8, s: u32, e: u32) bool {
     true
 }
 
+// The embedded file of builtin call `b` (an `@embed_file`): (printed, real
+// path), from sema's list by the real path of the literal next to the document.
+fn embed_use(
+    an: &Analysis,
+    b: index.BuiltinRec,
+    real: &mut List(u8),
+    printed: &mut List(u8),
+) Abort!bool {
+    let n = *(an.res.ast.get(ast.NodeId { i: b.node }) ?? return Ok(false))
+    let bc = match n.kind { Kind.BuiltinCall(bc) => bc, _ => return Ok(false) }
+    if not eq(an.res.ast.name(bc.name), "embed_file") { return Ok(false) }
+    let args = an.res.ast.list(bc.args)
+    if args.len == 0 { return Ok(false) }
+    let lit = match an.res.ast.get(args[0]) {
+        Some(x) => match &x.kind {
+            Kind.StrLit(sl) => an.res.ast.bytes(sl.value),
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
+    var want = List(u8).init(real.alloc)
+    errdefer want.deinit()
+    let doc = an.ds.file_path(an.file)
+    var k = doc.len
+    while k > 0 and byte(doc, k -% 1) != 47 { k = k -% 1 }
+    add(&mut want, doc.slice(0, k) ?? "")?
+    add(&mut want, lit)?
+    var r = List(u8).init(real.alloc)
+    errdefer r.deinit()
+    if not inputs.realpath(want.as_slice(), &mut r) { add(&mut r, want.as_slice())? }
+    var found = false
+    for e in p.hir.embedded.as_slice() {
+        if eq(an.ds.get_text(e.real), r.as_slice()) {
+            add(real, r.as_slice())?
+            add(printed, an.ds.get_text(e.path))?
+            found = true
+            break
+        }
+    }
+    r.deinit()
+    want.deinit()
+    Ok(found)
+}
+
+// port-partial: lsp.features.embed_hover (tool-lsp: the use found by its literal's real path, D-1457)
+fn embed_hover(an: &Analysis, ix: &Index, b: index.BuiltinRec, md: &mut List(u8)) Abort!void {
+    let doc =
+        "`@embed_file(\"path\")`: the bytes of a file, read by the compiler, as a constant (spec 6.1)"
+    var real = List(u8).init(md.alloc)
+    errdefer real.deinit()
+    var printed = List(u8).init(md.alloc)
+    errdefer printed.deinit()
+    var notes = List(u8).init(md.alloc)
+    errdefer notes.deinit()
+    var code = List(u8).init(md.alloc)
+    errdefer code.deinit()
+    note(&mut notes, doc)?
+    let st = index.type_of_span(ix, b.start, b.end)
+    let typed = match st { Some(t) => write_type(an, t.ty, &mut code)?, None => false }
+    if not embed_use(an, b, &mut real, &mut printed)? or not typed {
+        code.clear()
+        add(&mut code, "@embed_file(\"path\") &[N]u8")?
+        note(&mut notes, "not embedded here")?
+    } else {
+        // `&[N]u8`: N bytes.
+        let c = code.as_slice()
+        var size: []u8 = "?"
+        var nb = List(u8).init(md.alloc)
+        errdefer nb.deinit()
+        if mem.starts_with(u8, c, "&[") {
+            var q: usize = 2
+            while q < c.len and byte(c, q) >= 48 and byte(c, q) <= 57 { q = q +% 1 }
+            let digits = c.slice(2, q) ?? ""
+            add(&mut nb, digits)?
+            add(&mut nb, if eq(digits, "1") { " byte" } else { " bytes" })?
+            size = nb.as_slice()
+        }
+        var x = List(u8).init(md.alloc)
+        errdefer x.deinit()
+        add(&mut x, "embeds `")?
+        add(&mut x, printed.as_slice())?
+        add(&mut x, "` (")?
+        add(&mut x, size)?
+        add(&mut x, ")")?
+        note(&mut notes, x.as_slice())?
+        if not mem.ends_with(u8, real.as_slice(), printed.as_slice()) {
+            x.clear()
+            add(&mut x, "real path: `")?
+            add(&mut x, real.as_slice())?
+            add(&mut x, "`")?
+            note(&mut notes, x.as_slice())?
+        }
+        x.deinit()
+        nb.deinit()
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    code.deinit()
+    notes.deinit()
+    printed.deinit()
+    real.deinit()
+    Ok({})
+}
+
 fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
     let ix = &an.ix
     var md = List(u8).init(out.alloc)
@@ -1118,6 +1222,18 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
             return Ok({})
         },
         None => {},
+    }
+    let bi = index.builtin_at(ix, off)
+    if bi != NONE {
+        let b = *(ix.builtins.get(bi as usize) ?? return Err(Abort.Internal))
+        let n = *(an.res.ast.get(ast.NodeId { i: b.node }) ?? return Err(Abort.Internal))
+        let nm = match n.kind { Kind.BuiltinCall(bc) => an.res.ast.name(bc.name), _ => "" }
+        if eq(nm, "embed_file") {
+            embed_hover(an, ix, b, &mut md)?
+            put_hover(md.as_slice(), li, text, b.start, b.name_end, out)?
+            md.deinit()
+            return Ok({})
+        }
     }
     let oi0 = index.op_at(ix, off)
     if oi0 != NONE {
@@ -1160,13 +1276,18 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
         None => {},
     }
     // A name that resolves to nothing has no type hover (sema's error type prints `void`).
-    let typed: ?(u32, u32, u32, bool) = match index.type_at(ix, off) {
-        Some((s, e, ty, lin)) => if is_bare_ident(text, s, e) {
-            None
-        } else {
-            Some((s, e, ty, lin))
-        },
-        None => None,
+    // Nothing in an untaken `comptime if` branch has a type (phase 4i, D-208).
+    let typed: ?(u32, u32, u32, bool) = if index.in_untaken(ix, off) {
+        None
+    } else {
+        match index.type_at(ix, off) {
+            Some((s, e, ty, lin)) => if is_bare_ident(text, s, e) {
+                None
+            } else {
+                Some((s, e, ty, lin))
+            },
+            None => None,
+        }
     }
     match typed {
         Some((s, e, ty, lin)) => {
@@ -1243,6 +1364,32 @@ fn definition(
     out: &mut List(u8),
 ) Abort!void {
     let ix = &an.ix
+    // The path literal of `@embed_file`: the file it embedded (D-167).
+    let ei = index.embed_path_at(ix, an, off)
+    if ei != NONE {
+        let b = *(ix.builtins.get(ei as usize) ?? return Err(Abort.Internal))
+        var real = List(u8).init(out.alloc)
+        errdefer real.deinit()
+        var printed = List(u8).init(out.alloc)
+        errdefer printed.deinit()
+        if embed_use(an, b, &mut real, &mut printed)? {
+            var u = List(u8).init(out.alloc)
+            errdefer u.deinit()
+            documents.path_to_uri(real.as_slice(), &mut u)?
+            add(out, "[{\"uri\":")?
+            jsonrpc.put_str(out, u.as_slice())?
+            add(
+                out,
+                ",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}]",
+            )?
+            u.deinit()
+        } else {
+            add(out, "[]")?
+        }
+        printed.deinit()
+        real.deinit()
+        return Ok({})
+    }
     // A pipeline's `_`: its left-hand side (D-133).
     let ti = index.topic_at(ix, off)
     if ti != NONE {
@@ -1597,6 +1744,34 @@ fn kind_token(k: u8) ?u64 {
     }
 }
 
+// port-partial: lsp.features.is_type_alias (tool-lsp: by the value's syntax, not its evaluated value, D-1457)
+/// A constant whose value is a type other than a struct, union or enum
+/// declaration: a function pointer, array, pointer, slice, optional,
+/// error union, `dyn` or primitive type.
+fn is_type_alias(an: &Analysis, v0: u32) bool {
+    var v = v0
+    var k: u32 = 0
+    while k < 16 {
+        match an.res.ast.get(ast.NodeId { i: v }) {
+            Some(n) => match &n.kind {
+                Kind.Paren(p) => { v = p.inner.i },
+                Kind.FnTypeExpr(_) => return true,
+                Kind.PtrType(_) => return true,
+                Kind.ArrayType(_) => return true,
+                Kind.SliceType(_) => return true,
+                Kind.OptionalType(_) => return true,
+                Kind.ErrorUnionType(_) => return true,
+                Kind.DynType(_) => return true,
+                Kind.Name(nm) => return is_primitive(an.res.ast.name(nm.ident)),
+                _ => return false,
+            },
+            None => return false,
+        }
+        k = k +% 1
+    }
+    false
+}
+
 const Tok = struct {
     s: u32,
     e: u32,
@@ -1652,7 +1827,14 @@ fn semantic_tokens(an: &Analysis, li: &LineIndex, text: []u8, out: &mut List(u8)
                 }
             }
         }
-        if x.type_param { tt = 11 }
+        if x.type_param {
+            tt = 11
+        } else if (x.kind == index.K_CONST or x.kind == index.K_LOCAL_CONST) and
+            is_type_alias(an, x.init_node) {
+            // `const Cmp = extern "c" fn(*u8, *u8) i32`, `const B = [4]u8`:
+            // a name for a type is a `type` token (phase 6a).
+            tt = 1
+        }
         last_s = o.start
         last_e = o.end
         var mods: u64 = 0

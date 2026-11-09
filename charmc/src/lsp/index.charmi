@@ -193,6 +193,15 @@ pub const OpRec = struct {
     pub e: u32,
 }
 
+/// A builtin call `@name(..)` of the document (`builtins`): the whole call,
+/// the end of `@name`, its node.
+pub const BuiltinRec = struct {
+    pub start: u32,
+    pub end: u32,
+    pub name_end: u32,
+    pub node: u32,
+}
+
 /// A topic `_` of a pipeline's right-hand side (`topics`): its span, its `ops` index.
 pub const TopicRef = struct {
     pub start: u32,
@@ -238,6 +247,9 @@ pub const Index = linear struct {
     pub fn_ranges: List(FnRange),
     pub expr_types: List(SpanTy),
     pub ops: List(OpRec),
+    pub builtins: List(BuiltinRec),
+    /// The branches of `comptime if`s, as `key_of` spans.
+    ct_branches: List(u64),
     /// Member accesses whose receiver type needs sema's (`build` retries them).
     late: List(u32),
     pub topics: List(TopicRef),
@@ -268,6 +280,8 @@ pub const Index = linear struct {
             fn_ranges: List(FnRange).init(alloc),
             expr_types: List(SpanTy).init(alloc),
             ops: List(OpRec).init(alloc),
+            builtins: List(BuiltinRec).init(alloc),
+            ct_branches: List(u64).init(alloc),
             late: List(u32).init(alloc),
             topics: List(TopicRef).init(alloc),
             pipe: NONE,
@@ -296,6 +310,8 @@ pub const Index = linear struct {
             fn_ranges,
             expr_types,
             ops,
+            builtins,
+            ct_branches,
             late,
             topics,
             pipe: _,
@@ -320,6 +336,8 @@ pub const Index = linear struct {
         fn_ranges.deinit()
         expr_types.deinit()
         ops.deinit()
+        builtins.deinit()
+        ct_branches.deinit()
         late.deinit()
         topics.deinit()
         exts.deinit()
@@ -1766,6 +1784,15 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             walk_list(ix, an, c.args)?
         },
         Kind.BuiltinCall(b) => {
+            if own(ix, n.span) {
+                let ne = n.span.start +% 1 +% (u32.try_from(sym_name(an, b.name).len) ?? 0)
+                oom(ix.builtins.push(BuiltinRec {
+                    start: n.span.start,
+                    end: n.span.end,
+                    name_end: ne,
+                    node: e
+                }))?
+            }
             walk_list(ix, an, b.args)?
             for k in an.res.ast.list(b.kwargs) {
                 match an.res.ast.get(k) {
@@ -1812,6 +1839,21 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             walk_expr(ix, an, i.cond.i)?
             walk_expr(ix, an, i.then.i)?
             walk_expr(ix, an, opt(i.else_))?
+            if i.is_comptime {
+                // The branches, for `in_untaken` (one is not type-checked).
+                match span_of(&an.res.ast, i.then.i) {
+                    Some(sp) => if own(ix, sp) {
+                        oom(ix.ct_branches.push(key_of(sp.start, sp.end)))?
+                    },
+                    None => {},
+                }
+                match span_of(&an.res.ast, opt(i.else_)) {
+                    Some(sp) => if own(ix, sp) {
+                        oom(ix.ct_branches.push(key_of(sp.start, sp.end)))?
+                    },
+                    None => {},
+                }
+            }
         },
         Kind.While(w) => {
             walk_expr(ix, an, w.cond.i)?
@@ -2691,4 +2733,64 @@ pub fn ext_def_at(ix: &Index, file: u32, start: u32) u32 {
         }
     }
     NONE
+}
+
+/// The innermost builtin call whose `@name` is under `off` (NONE: none).
+pub fn builtin_at(ix: &Index, off: u32) u32 {
+    var best = NONE
+    var bs: u32 = 0
+    var i: u32 = 0
+    for b in ix.builtins.as_slice() {
+        if b.start <= off and off <= b.name_end and (best == NONE or b.start > bs) {
+            best = i
+            bs = b.start
+        }
+        i = i +% 1
+    }
+    best
+}
+
+/// The `@embed_file` call whose path literal holds `off` (NONE: none).
+pub fn embed_path_at(ix: &Index, an: &Analysis, off: u32) u32 {
+    var i: u32 = 0
+    for b in ix.builtins.as_slice() {
+        if b.start <= off and off < b.end {
+            match node_of(&an.res.ast, b.node) {
+                Some(n) => match &n.kind {
+                    Kind.BuiltinCall(bc) => if eq(sym_name(an, bc.name), "embed_file") {
+                        for a in an.res.ast.list(bc.args) {
+                            match span_of(&an.res.ast, a.i) {
+                                Some(sp) => if sp.start <= off and off < sp.end { return i },
+                                None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                None => {},
+            }
+        }
+        i = i +% 1
+    }
+    NONE
+}
+
+/// `off` lies in a `comptime if` branch sema did not type-check (an
+/// untaken one: no expression inside it has a type).
+pub fn in_untaken(ix: &Index, off: u32) bool {
+    if not ix.has_hir { return false }
+    for k in ix.ct_branches.as_slice() {
+        let s = (k >> 32).truncate(u32)
+        let e = k.truncate(u32)
+        if off < s or off >= e { continue }
+        var typed = false
+        for t in ix.expr_types.as_slice() {
+            if t.start >= s and t.end <= e {
+                typed = true
+                break
+            }
+        }
+        if not typed { return true }
+    }
+    false
 }
