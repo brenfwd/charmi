@@ -59,6 +59,7 @@ DEFAULTS = {
     # The tooling lane (charmi0's tools ported to charmc after 8za).
     "fmt": "tool", "fmt.doc": "tool", "fmt.trivia": "tool", "fmt.printer": "tool", "fmt.equiv": "tool",
     "fmt.cli": "tool",
+    "bindgen": "tool", "bindgen.clang_env": "tool", "bindgen.emit": "tool", "bindgen.types": "tool", "bindgen.walk": "tool",
 }
 # Tool packages of charmi0 ported by the tooling lane: their modules are `PKG.MOD` (`__init__` is `PKG`).
 TOOL_DIRS = ("fmt", "bindgen")
