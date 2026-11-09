@@ -22,7 +22,7 @@ import unittest
 from charmi0 import cir, hir, lower
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile, Span
-from tests.procs import corpus_wide, each_result
+from tests.procs import charmc_only, corpus_wide, each_result
 
 # ---------------------------------------------------------------------------
 # Fake source and spans: line N, column C.
@@ -1700,7 +1700,7 @@ pub fn main() i32 {
                 continue
             for dirpath, _dirs, files in os.walk(d):
                 for name in sorted(files):
-                    if name.endswith(".charmi"):
+                    if name.endswith(".charmi") and not charmc_only(os.path.join(dirpath, name)):
                         paths.append(os.path.join(dirpath, name))
         lowered = 0
         for path, get in each_result(lower_corpus_file, sorted(paths)):

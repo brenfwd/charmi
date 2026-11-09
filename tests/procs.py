@@ -98,6 +98,13 @@ def performance_ids(suite: unittest.TestSuite) -> list[str]:
 
 
 # A test over the whole corpus (every program, or every file).
+def charmc_only(path: str) -> bool:
+    """A `// expect-compiler: charmc` case (D-1366): charmi0's corpus-wide unit tests skip it, as ci.sh's fmt --check
+    does (tests/reject/s009_nesting_limit.charmi nests past charmi0's recursion limit)."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return "\n// expect-compiler: charmc" in "\n" + fh.read()
+
+
 corpus_wide = full_tier("corpus-wide")
 # A test that measures time (a budget or a scaling bound).
 performance = full_tier("performance")

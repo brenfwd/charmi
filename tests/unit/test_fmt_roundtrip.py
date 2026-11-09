@@ -21,18 +21,11 @@ import unittest
 from charmi0 import ast, fmt, lexer, parser
 from charmi0.diagnostics import Diagnostics, SourceFile
 from charmi0.fmt import equiv
-from tests.procs import corpus_wide, each_result
+from tests.procs import charmc_only, corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt")
 EXTRA = ("editors/vscode/test/grammar", "editors/vscode/test/grammar/spec")
-
-
-def charmc_only(path: str) -> bool:
-    """A `// expect-compiler: charmc` case (D-1366): charmi0's formatter skips it, as ci.sh's fmt --check
-    does (tests/reject/s009_nesting_limit.charmi nests past charmi0's recursion limit)."""
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        return "\n// expect-compiler: charmc" in "\n" + fh.read()
 
 
 def corpus() -> list[str]:
