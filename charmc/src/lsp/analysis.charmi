@@ -17,6 +17,7 @@
 // The analysis keeps its `Diagnostics` and `driver.Result` (AST, scopes,
 // HIR) for the editor features.
 
+import deps
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -61,6 +62,9 @@ pub const Analysis = linear struct {
     /// The diagnostics published: the first `upto` (the rest are of scratch
     /// stages run after errors, for the index only).
     pub upto: usize,
+    /// A cached package (`.charmi-pkg` beside its manifest) is analyzed alone: its git
+    /// dependencies have no lock of its own, so D009 is not published.
+    pub skip_d009: bool,
 
     pub fn init(alloc: mem.Allocator) Analysis {
         Analysis {
@@ -70,11 +74,12 @@ pub const Analysis = linear struct {
             stages: List(u8).init(alloc),
             ix: Index.init(alloc),
             upto: 0xffffffff,
+            skip_d009: false,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Analysis { ds, res, file: _, stages, ix, upto: _ } = self
+        let Analysis { ds, res, file: _, stages, ix, upto: _, skip_d009: _ } = self
         ix.deinit()
         res.deinit()
         ds.deinit()
@@ -176,9 +181,43 @@ fn run_scratch(
     }
 }
 
+/// The project stage failed only with D009 and the package is a cached one (D-424).
+fn cached_package_d009(env: &Env, an: &Analysis) Abort!bool {
+    var i: u32 = 0
+    var n: u32 = 0
+    while (i as usize) < an.ds.len() as usize {
+        let d = an.ds.get(an.ds.item(i)) ?? return Ok(false)
+        i = i +% 1
+        match d.severity {
+            diagnostics.Severity.Error => {
+                if not (d.code[0] == 68 and d.code[1] == 48 and d.code[2] == 48 and d.code[3] == 57) {
+                    return Ok(false)
+                }
+                n = n +% 1
+            },
+            _ => {},
+        }
+    }
+    if n == 0 { return Ok(false) }
+    let sp = match &an.res.search { Some(s) => s, None => return Ok(false) }
+    let m = match sp.manifest { Some(m) => m, None => return Ok(false) }
+    let mf = match sp.manifests.get(m as usize) { Some(x) => x, None => return Ok(false) }
+    var p = List(u8).init(an.ds.alloc())
+    errdefer p.deinit()
+    add(&mut p, an.ds.get_text(mf.dir))?
+    add(&mut p, "/")?
+    add(&mut p, deps.MARKER_NAME)?
+    let ok = inputs.exists(env, p.as_slice())
+    p.deinit()
+    Ok(ok)
+}
+
 // port-partial: lsp.analysis._analyze (stages of driver.compile_file_stages; scratch runs after errors: D-1461)
 fn stages(env: &Env, an: &mut Analysis, path: []u8, opts: &driver.Options) Abort!void {
-    if not run_stage(env, an, "project", path, opts)? { return Ok({}) }
+    if not run_stage(env, an, "project", path, opts)? {
+        if not cached_package_d009(env, an)? { return Ok({}) }
+        an.skip_d009 = true
+    }
     if not run_stage(env, an, "parse", path, opts)? {
         // charmi0's scratch runs (D-1461): resolve and sema still give the
         // index names and types; their diagnostics are not published.
@@ -683,6 +722,10 @@ pub fn put_diagnostics(
     }
     for id in ids.as_slice() {
         if an.upto != 0xffffffff and not has_id(pubd.as_slice(), id) { continue }
+        if an.skip_d009 {
+            let dd = an.ds.get(id) ?? continue
+            if dd.code[0] == 68 and dd.code[1] == 48 and dd.code[2] == 48 and dd.code[3] == 57 { continue }
+        }
         if not first { add(out, ",")? }
         first = false
         put_diagnostic(an, id, own_path, li, text, out)?
@@ -735,6 +778,11 @@ pub fn loaded(an: &Analysis, path: []u8) bool {
 /// The diagnostics (writable), the compile's result and the index.
 pub fn split_mut(an: &mut Analysis) (&mut Diagnostics, &driver.Result, &Index) {
     (&mut an.ds, &an.res, &an.ix)
+}
+
+/// As `split_mut`, the result writable (import-path completion loads a module no import did).
+pub fn split_all_mut(an: &mut Analysis) (&mut Diagnostics, &mut driver.Result, &Index) {
+    (&mut an.ds, &mut an.res, &an.ix)
 }
 
 pub fn add_overlay(an: &mut Analysis, path: []u8, text: []u8) Abort!void {

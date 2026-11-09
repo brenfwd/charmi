@@ -7,15 +7,13 @@ text in the editor, so its diagnostics are exactly those of `charmc check`. The 
 Code extension in `editors/vscode/` launches it; see `editors/vscode/README.md` for
 how to install the extension (from a `.vsix`) and for its settings.
 
-Status (2026-11-08, checklist docs/checklists/tooling-port-lsp.md): the protocol,
-documents and diagnostics are at parity with charmi0's server; the index and the
-features (hover, definition, references, highlights, symbols, completion,
-signature help, rename, semantic tokens, test lenses) cover names, members of
-types known from annotations, struct literals and declared return types, and
-items of other modules through resolve; the hovers on macros, pipelines,
-`??`, builtins, reflection and views, the unsafe lens, import-path completion,
-references across the package's files, the open-document overlay and
-formatting are still charmi0-only (see the checklist and the hand-off).
+Status (2026-11-09, checklist docs/checklists/tooling-port-lsp.md): `charmc lsp` is at parity with the
+Python server it replaced: every request, notification and capability, the diagnostics of `charmc check`, the index
+and all features (hover from sema's checked program, definition, references across the package's files, highlights,
+symbols, completion including import paths and the items of modules no import loaded, signature help, rename,
+semantic tokens, run-test and unsafe lenses, formatting through `charmc fmt`), the open-document overlay and the
+embed / package watchers.  tests/lsp (run by `tests/run_lsp.py`) drives it as a process; the VS Code extension
+starts it.  charmi0's server is deleted with charmi0.
 
 ## Running it
 

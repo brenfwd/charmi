@@ -309,6 +309,8 @@ pub const TL_ITER_TYPES: u8 = 19
 pub const TL_ITER_SPAN: u8 = 20
 /// A `comptime for` pattern name (D-161): start = the def, a = the iterations' labels, NUL-separated.
 pub const TL_UNROLL_LABELS: u8 = 21
+/// `(start, end) = (def, def)`: a constant whose value is a constructed type: a = `constructed_type_text`, flag = linear.
+pub const TL_CONST_TYPE: u8 = 22
 
 // port-partial: lsp.index.Index (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 /// The index of one document.
@@ -321,6 +323,8 @@ pub const Index = linear struct {
     occ_at: OrderedMap(u64, u32),
     /// `hir_type_def`'s results by HIR type.
     tdc: OrderedMap(u64, u32),
+    /// A `struct` / `enum` expression's start -> its type def (a type constructor's result, D-146).
+    anon: OrderedMap(u64, u32),
     /// The symbol tree's roots in source order.
     pub top: List(u32),
     /// The document's own top-level names.
@@ -359,6 +363,8 @@ pub const Index = linear struct {
     pub file: u32,
     pub module: u32,
     owner: u32,
+    /// The fn def whose body is being walked (NONE: none).
+    cur_fn: u32,
     pub has_hir: bool,
     pub max_occ_len: u32,
 
@@ -369,6 +375,7 @@ pub const Index = linear struct {
             occs: List(Occ).init(alloc),
             occ_at: OrderedMap(u64, u32).init(alloc),
             tdc: OrderedMap(u64, u32).init(alloc),
+            anon: OrderedMap(u64, u32).init(alloc),
             top: List(u32).init(alloc),
             mscope: List(u32).init(alloc),
             members: List(u32).init(alloc),
@@ -391,6 +398,7 @@ pub const Index = linear struct {
             file: NONE,
             module: NONE,
             owner: NONE,
+            cur_fn: NONE,
             has_hir: false,
             max_occ_len: 0,
         }
@@ -403,6 +411,7 @@ pub const Index = linear struct {
             occs,
             occ_at,
             tdc,
+            anon,
             top,
             mscope,
             members,
@@ -425,6 +434,7 @@ pub const Index = linear struct {
             file: _,
             module: _,
             owner: _,
+            cur_fn: _,
             has_hir: _,
             max_occ_len: _,
         } = self
@@ -433,6 +443,7 @@ pub const Index = linear struct {
         occs.deinit()
         occ_at.deinit()
         tdc.deinit()
+        anon.deinit()
         top.deinit()
         mscope.deinit()
         members.deinit()
@@ -832,6 +843,43 @@ fn declare_item(
     top: bool,
 ) Abort!void {
     let n = *(an.res.ast.get(item) ?? return Ok({}))
+    if top {
+        // An item a module-level macro call generated under a name the macro made
+        // (phase 4f, D-189): a symbol at the call's range, with nothing to rename
+        // there and no body to walk.
+        var gen = false
+        var gs = diagnostics.span(ix.file, 0, 0)
+        var gk = K_CONST
+        var gn: []u8 = ""
+        match n.kind {
+            Kind.FnDecl(f) => {
+                gen = f.name_span.expansion != NONE and f.name_span.file == ix.file
+                gs = f.name_span
+                gk = K_FN
+                gn = sym_name(an, f.name)
+            },
+            Kind.ConstDecl(c) => {
+                gen = c.name_span.expansion != NONE and c.name_span.file == ix.file
+                gs = c.name_span
+                gn = sym_name(an, c.name)
+            },
+            _ => {},
+        }
+        if gen {
+            let fl = ix.file
+            let d = new_def(ix, gk, gn, fl, gs.start, gs.end)?
+            match ix.defs.get_mut(d as usize) {
+                Some(x) => {
+                    x.node = item.i
+                    x.is_pub = match ast.item_head(&n.kind) { Some(h) => h.is_pub, None => false }
+                },
+                None => {},
+            }
+            oom(ix.top.push(d))?
+            if lookup_in(ix, ix.mscope.as_slice(), gn) == NONE { oom(ix.mscope.push(d))? }
+            return Ok({})
+        }
+    }
     match n.kind {
         Kind.MacroItem(m) => {
             let saved = ix.owner
@@ -1044,6 +1092,13 @@ fn declare_body(ix: &mut Index, an: &Analysis, val: u32, d: u32) Abort!void {
         Kind.InterfaceType(i) => (ast.NONE, ast.NONE, i.decls),
         _ => return Ok({}),
     }
+    declare_fields(ix, an, fields, variants, d)?
+    for item in an.res.ast.list(decls) { declare_item(ix, an, item, d, d, false)? }
+    Ok({})
+}
+
+// The fields and variants of a type expression, as members of `d`.
+fn declare_fields(ix: &mut Index, an: &Analysis, fields: ast.Range, variants: ast.Range, d: u32) Abort!void {
     for f in an.res.ast.list(fields) {
         let fnode = *(an.res.ast.get(f) ?? continue)
         match fnode.kind {
@@ -1092,7 +1147,6 @@ fn declare_body(ix: &mut Index, an: &Analysis, val: u32, d: u32) Abort!void {
             _ => {},
         }
     }
-    for item in an.res.ast.list(decls) { declare_item(ix, an, item, d, d, false)? }
     Ok({})
 }
 
@@ -1441,13 +1495,66 @@ fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!u32 {
         },
         Kind.Field(f) => {
             let m = module_of_expr(ix, an, f.base.i)?
-            if m == NONE { return Ok(NONE) }
-            let sid = an.res.scope.lookup(m, sym_name(an, f.name)) ?? return Ok(NONE)
-            let sym = *(an.res.scope.sym(sid) ?? return Ok(NONE))
-            match sym.kind {
-                resolve.SymKind.Import(im) => Ok(im.target),
-                _ => Ok(NONE),
+            if m != NONE {
+                let sid = an.res.scope.lookup(m, sym_name(an, f.name)) ?? return Ok(NONE)
+                let sym = *(an.res.scope.sym(sid) ?? return Ok(NONE))
+                match sym.kind {
+                    resolve.SymKind.Import(im) => return Ok(im.target),
+                    _ => return Ok(NONE),
+                }
             }
+            // `std.meta` after `import std.meta`: the full module path names the
+            // module when its first segment is not bound (D-178).
+            if ix.module == NONE { return Ok(NONE) }
+            var segs = List([]u8).init(ix.pool.alloc)
+            errdefer segs.deinit()
+            var cur = x
+            var hops: u32 = 0
+            var has_root = false
+            while hops < 16 {
+                let cn = *(node_of(&an.res.ast, cur) ?? break)
+                match cn.kind {
+                    Kind.Field(cf) => {
+                        oom(segs.push(sym_name(an, cf.name)))?
+                        cur = unparen(&an.res.ast, cf.base.i)
+                    },
+                    Kind.Name(cnm) => {
+                        oom(segs.push(sym_name(an, cnm.ident)))?
+                        has_root = true
+                        break
+                    },
+                    _ => break,
+                }
+                hops = hops +% 1
+            }
+            var found = NONE
+            if has_root {
+                let ss = segs.as_slice()
+                let rn: []u8 = match ss.get(ss.len -% 1) { Some(r) => *r, None => "" }
+                if lookup_scope(ix, rn) == NONE and scope_lookup(an, ix.module, rn).is_none() {
+                    var path = List(u8).init(ix.pool.alloc)
+                    errdefer path.deinit()
+                    var k = ss.len
+                    while k > 0 {
+                        k = k - 1
+                        oom(path.extend_from_slice(ss[k]))?
+                        if k > 0 { oom(path.push(46))? }
+                    }
+                    match resolve.import_by_path(&an.res.scope, &an.ds, ix.module, path.as_slice()) {
+                        Some(sid) => match an.res.scope.sym(sid) {
+                            Some(sym) => match sym.kind {
+                                resolve.SymKind.Import(im) => { found = im.target },
+                                _ => {},
+                            },
+                            None => {},
+                        },
+                        None => {},
+                    }
+                    path.deinit()
+                }
+            }
+            segs.deinit()
+            Ok(found)
         },
         _ => Ok(NONE),
     }
@@ -1571,6 +1678,22 @@ pub fn type_def_of_expr(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u3
             if b == NONE { return Ok(NONE) }
             as_type_def(ix, an, member_lookup(ix, b, sym_name(an, f.name), 0), depth)
         },
+        Kind.Call(c) => {
+            // `Box(u8)`: the type the constructor `Box` makes (the `struct` expression in it, D-146).
+            let callee = unparen(&an.res.ast, c.callee.i)
+            let cn = *(node_of(&an.res.ast, callee) ?? return Ok(NONE))
+            let f = match cn.kind {
+                Kind.Name(cnm) => {
+                    let d = def_at_span(ix, cn.span.start, cn.span.end)
+                    if d != NONE { d } else { lookup_in(ix, ix.mscope.as_slice(), sym_name(an, cnm.ident)) }
+                },
+                _ => NONE,
+            }
+            if f == NONE or kind_of_def(ix, f) != K_FN { return Ok(NONE) }
+            let a = anon_def_in(ix, f, K_FN, false)?
+            if a != NONE { return Ok(a) }
+            anon_def_in(ix, f, K_FN, true)
+        },
         _ => Ok(NONE),
     }
 }
@@ -1592,7 +1715,7 @@ pub fn value_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
     Ok(x.ty_def)
 }
 
-fn ret_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
+pub fn ret_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
     let x = *(ix.defs.get(d as usize) ?? return Ok(NONE))
     if not is_fn_kind(x.kind) { return Ok(NONE) }
     // `Self` in a method's return type is its owner.
@@ -1764,7 +1887,9 @@ fn walk_fn(ix: &mut Index, an: &Analysis, node: u32, d: u32, owner: u32) Abort!v
     let f = match n.kind { Kind.FnDecl(f) => f, _ => return Ok({}) }
     let mark = ix.scope.len()
     let saved = ix.owner
+    let saved_fn = ix.cur_fn
     ix.owner = owner
+    if d != NONE { ix.cur_fn = d }
     walk_attrs(ix, an, f.head.attrs)?
     let body = opt(f.body)
     var from = n.span.end
@@ -1791,6 +1916,7 @@ fn walk_fn(ix: &mut Index, an: &Analysis, node: u32, d: u32, owner: u32) Abort!v
     }
     ix.scope.truncate(mark)
     ix.owner = saved
+    ix.cur_fn = saved_fn
     Ok({})
 }
 
@@ -2045,12 +2171,15 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             r?
             ix.scope.truncate(mark)
         },
-        Kind.StructType(s) => walk_anon_type(ix, an, s.fields, ast.NONE, s.decls, s.attrs)?,
+        Kind.StructType(s) => {
+            let k = if s.is_union { K_UNION } else { K_STRUCT }
+            walk_anon_type(ix, an, e, k, s.fields, ast.NONE, s.decls, s.attrs)?
+        },
         Kind.EnumType(en) => {
             walk_expr(ix, an, opt(en.tag_ty))?
-            walk_anon_type(ix, an, ast.NONE, en.variants, en.decls, en.attrs)?
+            walk_anon_type(ix, an, e, K_ENUM, ast.NONE, en.variants, en.decls, en.attrs)?
         },
-        Kind.UnionType(u) => walk_anon_type(ix, an, u.fields, ast.NONE, u.decls, u.attrs)?,
+        Kind.UnionType(u) => walk_anon_type(ix, an, e, K_UNION, u.fields, ast.NONE, u.decls, u.attrs)?,
         Kind.FnDecl(_) => {
             let o = ix.owner
             walk_fn(ix, an, e, NONE, o)?
@@ -2158,7 +2287,7 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
         Kind.Param(p) => walk_expr(ix, an, p.ty.i)?,
         Kind.InterfaceType(it) => {
             walk_list(ix, an, it.embeds)?
-            walk_anon_type(ix, an, ast.NONE, ast.NONE, it.decls, it.attrs)?
+            walk_anon_type(ix, an, e, 0, ast.NONE, ast.NONE, it.decls, it.attrs)?
         },
         Kind.Let(_) => walk_stmt(ix, an, e, n.span.end)?,
         Kind.Var(_) => walk_stmt(ix, an, e, n.span.end)?,
@@ -2186,17 +2315,49 @@ fn walk_quote(ix: &mut Index, an: &Analysis, parts: ast.Range) Abort!void {
     Ok({})
 }
 
-// An anonymous type expression (a type constructor's result): its fields'
-// and variants' types, its fns (with the scope of the constructor).
+// An anonymous type expression (a type constructor's result, D-146): a type
+// def of its own (found by the expression's start, `anon`) whose fields,
+// variants, assoc consts and fns are members, so `List(u8).push(..)` and
+// `self.len` resolve; its body sees the constructor's parameters (`T`), so
+// its fns are walked here, not as pending jobs.
 fn walk_anon_type(
     ix: &mut Index,
     an: &Analysis,
+    e: u32,
+    kind: u8,
     fields: ast.Range,
     variants: ast.Range,
     decls: ast.Range,
     attrs: ast.Range,
 ) Abort!void {
     walk_attrs(ix, an, attrs)?
+    var td = NONE
+    match span_of(&an.res.ast, e) {
+        Some(sp) => if kind != 0 and own(ix, sp) {
+            // Named after the fn around it (a copy: the pool may move while the def is added).
+            var nmb = List(u8).init(ix.pool.alloc)
+            errdefer nmb.deinit()
+            if ix.cur_fn != NONE {
+                oom(nmb.extend_from_slice(ix.name(ix.cur_fn)))?
+            } else {
+                oom(nmb.extend_from_slice(if kind == K_ENUM { "enum" } else if kind == K_UNION { "union" } else { "struct" }))?
+            }
+            let fl = ix.file
+            td = new_def(ix, kind, nmb.as_slice(), fl, sp.start, sp.start)?
+            nmb.deinit()
+            match ix.defs.get_mut(td as usize) {
+                Some(x) => {
+                    x.node = e
+                    x.start = sp.start
+                    x.end = sp.end
+                },
+                None => {},
+            }
+            match ix.anon.insert(sp.start as u64, td) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+            declare_fields(ix, an, fields, variants, td)?
+        },
+        None => {},
+    }
     for f in an.res.ast.list(fields) {
         match an.res.ast.get(f) {
             Some(fnode) => match &fnode.kind {
@@ -2215,14 +2376,52 @@ fn walk_anon_type(
             None => {},
         }
     }
+    let o = if td != NONE { td } else { ix.owner }
     for d in an.res.ast.list(decls) {
         let dn = *(an.res.ast.get(d) ?? continue)
         match dn.kind {
-            Kind.FnDecl(_) => {
-                let o = ix.owner
-                walk_fn(ix, an, d.i, NONE, o)?
+            Kind.FnDecl(fd) => {
+                var md = NONE
+                if td != NONE {
+                    var k = K_ASSOC_FN
+                    let ps = an.res.ast.list(fd.params)
+                    if ps.len > 0 {
+                        match an.res.ast.get(ps[0]) {
+                            Some(p) => match &p.kind {
+                                Kind.Param(pp) => if eq(sym_name(an, pp.name), "self") { k = K_METHOD },
+                                _ => {},
+                            },
+                            None => {},
+                        }
+                    }
+                    md = mk(ix, an, k, sym_name(an, fd.name), fd.name_span, d.i, NONE, Some(dn.span), false)?
+                    if md != NONE {
+                        set_owner(ix, md, td)
+                        set_type(ix, md, opt(fd.ret), NONE)
+                        register(ix, md, td, false)?
+                    }
+                }
+                walk_fn(ix, an, d.i, md, o)?
             },
             Kind.ConstDecl(c) => {
+                if td != NONE {
+                    let cd = mk(
+                        ix,
+                        an,
+                        K_ASSOC_CONST,
+                        sym_name(an, c.name),
+                        c.name_span,
+                        d.i,
+                        NONE,
+                        Some(dn.span),
+                        false,
+                    )?
+                    if cd != NONE {
+                        set_owner(ix, cd, td)
+                        set_type(ix, cd, opt(c.ty), opt(c.value))
+                        register(ix, cd, td, false)?
+                    }
+                }
                 walk_expr(ix, an, opt(c.ty))?
                 walk_expr(ix, an, opt(c.value))?
             },
@@ -2706,10 +2905,22 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
             if not own(ix, ns) { continue }
             let d = def_at_span(ix, ns.start, ns.end)
             if d == NONE { continue }
-            let tx = if f.instance_short.len > 0 {
+            var tx = if f.instance_short.len > 0 {
                 an.ds.get_text(f.instance_short)
             } else {
                 an.ds.get_text(f.instance_text)
+            }
+            if tx.len == 0 {
+                // A member of a constructed type: `Box(u8).get` (D-153).
+                match f.owner {
+                    Some(ot) => match p.ts.struct_of(ot) {
+                        Some(st) => if st.constructed and not st.precheck_only {
+                            tx = an.ds.get_text(f.name)
+                        },
+                        None => {},
+                    },
+                    None => {},
+                }
             }
             if pass == 1 and tx.len > 0 {
                 let t = ix.pool.text(tx)?
@@ -2854,6 +3065,51 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
         match ix.expr_types.get_mut(ei) { Some(x) => { x.td = td }, None => {} }
         ei = ei + 1
     }
+    link_members(ix, an, &p.ts)?
+    Ok({})
+}
+
+/// The field and variant defs' types, from sema's structs and enums (charmi0's
+/// `HirLinker.link_type`: the first type made by a type constructor types its
+/// members, D-153).
+fn link_members(ix: &mut Index, an: &Analysis, ts: &types.Types) Abort!void {
+    var si: usize = 0
+    while si < ts.structs.len() {
+        let st = ts.structs.get(si) ?? break
+        si = si +% 1
+        let sm = match st.module { Some(m) => m, None => NONE }
+        if sm != ix.module { continue }
+        let d = named_type_def(ix, an, ts, st.name, st.module, false)?
+        if d == NONE { continue }
+        for f in st.fields.as_slice() {
+            let fd = member_lookup(ix, d, ts.text(f.name), 0)
+            if fd == NONE or kind_of_def(ix, fd) != K_FIELD { continue }
+            match ix.defs.get_mut(fd as usize) {
+                Some(x) => if x.hir_ty == NONE { x.hir_ty = f.ty },
+                None => {},
+            }
+        }
+    }
+    var ei: usize = 0
+    while ei < ts.enums.len() {
+        let en = ts.enums.get(ei) ?? break
+        ei = ei +% 1
+        let em = match en.module { Some(m) => m, None => NONE }
+        if em != ix.module { continue }
+        let d = named_type_def(ix, an, ts, en.name, en.module, true)?
+        if d == NONE { continue }
+        for v in en.variants.as_slice() {
+            let vd = member_lookup(ix, d, ts.text(v.name), 0)
+            if vd == NONE or kind_of_def(ix, vd) != K_VARIANT { continue }
+            match v.payload {
+                Some(pt) => match ix.defs.get_mut(vd as usize) {
+                    Some(x) => if x.hir_ty == NONE { x.hir_ty = pt },
+                    None => {},
+                },
+                None => {},
+            }
+        }
+    }
     Ok({})
 }
 
@@ -2873,6 +3129,8 @@ fn hir_type_def_of(ix: &mut Index, an: &Analysis, ts: &types.Types, t0: u32) Abo
     while hops < 8 {
         match ts.kind(t) {
             types.Ty.Ref(r) => { t = r.to },
+            types.Ty.Dyn(r) => { t = r.to },
+            types.Ty.LinearDyn(l) => { t = l.iface },
             _ => break,
         }
         hops = hops +% 1
@@ -2881,9 +3139,17 @@ fn hir_type_def_of(ix: &mut Index, an: &Analysis, ts: &types.Types, t0: u32) Abo
         Some(si) => (si.name, si.module),
         None => match ts.enum_of(t) {
             Some(ei) => (ei.name, ei.module),
-            None => return Ok(NONE),
+            None => match ts.iface_of(t) {
+                Some(ii) => (ii.name, ii.module),
+                None => return Ok(NONE),
+            },
         },
     }
+    named_type_def(ix, an, ts, name, m, ts.enum_of(t).is_some())
+}
+
+/// The def of the struct or enum named `name` (as `Types.text` holds it) of module `m`.
+fn named_type_def(ix: &mut Index, an: &Analysis, ts: &types.Types, name: diagnostics.Text, m: ?u32, is_enum: bool) Abort!u32 {
     let mid = m ?? return Ok(NONE)
     // The declared name: without a module prefix (`std.env.Env`) or an instance's arguments.
     let full = ts.text(name)
@@ -2895,7 +3161,29 @@ fn hir_type_def_of(ix: &mut Index, an: &Analysis, ts: &types.Types, t0: u32) Abo
     }
     let nm = full.slice(b, k) ?? full
     let sid = an.res.scope.lookup(mid, nm) ?? return Ok(NONE)
-    symbol_def(ix, an, sid, 0)
+    let d = symbol_def(ix, an, sid, 0)?
+    if k < full.len and d != NONE {
+        // A type a type constructor made (`Box(u8)`): the type def of the `struct`
+        // expression inside the constructor `Box` (D-146), the first of its kind.
+        return anon_def_in(ix, d, kind_of_def(ix, d), is_enum)
+    }
+    Ok(d)
+}
+
+/// The type def of the first `struct` / `union` (or `enum`) expression inside fn def `f`.
+fn anon_def_in(ix: &Index, f: u32, fk: u8, is_enum: bool) Abort!u32 {
+    if fk != K_FN { return Ok(NONE) }
+    let fx = *(ix.defs.get(f as usize) ?? return Ok(NONE))
+    var i: u32 = 0
+    for x in ix.defs.as_slice() {
+        let want = if is_enum { x.kind == K_ENUM } else { x.kind == K_STRUCT or x.kind == K_UNION }
+        if want and x.file == fx.file and x.name_start == x.name_end and
+            x.start >= fx.start and x.end <= fx.end {
+            return Ok(i)
+        }
+        i = i +% 1
+    }
+    Ok(NONE)
 }
 
 // ---------------------------------------------------------------------------
@@ -3091,6 +3379,17 @@ pub fn const_ids(ix: &Index, scope: &resolve.Resolve, out: &mut List(u64)) Abort
     Ok({})
 }
 
+fn is_constructed(ts: &types.Types, t: u32) bool {
+    match ts.struct_of(t) {
+        Some(st) => return st.constructed,
+        None => {},
+    }
+    match ts.enum_of(t) {
+        Some(en) => en.constructed,
+        None => false,
+    }
+}
+
 /// The evaluated values of the constant defs `ids` (`const_ids`) as text,
 /// since sema's values need its arenas writable to print (D-1468).
 pub fn mark_consts(
@@ -3137,6 +3436,15 @@ pub fn mark_consts(
         let tt = ix.pool.text(ty.as_slice())?
         let vt = ix.pool.text(val.as_slice())?
         oom(ix.cvals.push(ConstText { def: d, ty: tt, val: vt, tval }))?
+        if tval != NONE and is_constructed(&p.ts, tval) {
+            var ct = List(u8).init(ix.pool.alloc)
+            errdefer ct.deinit()
+            constructed_type_text(&p.ts, tval, &mut ct)?
+            let lin = types.is_linear(p.types_mut(), tval)?
+            let fl = ix.file
+            push_tool(ix, TL_CONST_TYPE, diagnostics.span(fl, d, d), ct.as_slice(), "", "", lin)?
+            ct.deinit()
+        }
     }
     ty.deinit()
     val.deinit()
