@@ -701,6 +701,83 @@ class ProbeTests(unittest.TestCase):
                 with self.subTest(triple=t):
                     self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    TIME64_ALIAS = {"SO_RCVTIMEO": 66, "SO_SNDTIMEO": 67}
+
+    def test_sys_constants_match_llvm_libc_headers(self):
+        # Phase 7d (decisions D-453): the same constants and layouts, against the
+        # headers of an LLVM-libc install (`<install>/include`, compiled with
+        # `clang --target=ARCH-unknown-linux-llvm -nostdinc -isystem`).  A macro
+        # LLVM-libc does not define is skipped (`#ifdef`), a layout std relies on
+        # in a static build is checked.  Skipped without the cache.
+        import staticlink
+        clang = shutil.which("clang")
+        if clang is None:
+            self.skipTest("no clang")
+        shared = module_constants(os.path.join(REPO, "std", "sys.charmi"))
+        linux = module_constants(os.path.join(REPO, "std", "sys", "linux.charmi"))
+        checked = 0
+        for arch in ("x86_64", "aarch64"):
+            libc, why = staticlink.find_libc(arch, None)
+            if libc == "":
+                print("skip: no " + arch + " LLVM-libc in the cache (" + why + ")", file=sys.stderr)
+                if os.environ.get("CHARMI_CI", "") == "1":
+                    self.fail("no " + arch + " LLVM-libc in the cache; ci.sh's static stage builds it")
+                continue
+            lines: list[str] = []
+            for name, v in shared + linux:
+                if name in NOT_C:
+                    continue
+                expr = SPECIAL["linux"].get(name) or SPECIAL["any"].get(name)
+                cname = C_NAME.get(name, name)
+                if name in self.TIME64_ALIAS:
+                    # LLVM-libc (main, D-500) names the kernel's 64-bit-time
+                    # option; on these 64-bit targets it is the same option as
+                    # std's (both take a 64-bit `struct timeval`)
+                    alt = self.TIME64_ALIAS[name]
+                    lines.append(f"#ifdef {cname}\n_Static_assert((long long)({cname}) == {v} || (long long)({cname})"
+                                 f" == {alt}, \"{name} = {v} or {alt}\");\n#endif")
+                elif expr is None:
+                    lines.append(f"#ifdef {cname}\n_Static_assert((long long)({cname}) == {v}, \"{name} = {v}\");\n#endif")
+                else:
+                    lines.append(f"_Static_assert({expr.format(v=v)}, \"{name} = {v}\");")
+            for fact in ("sizeof(pthread_attr_t) <= " + str(16 * 8), "sizeof(pthread_t) == 8",
+                         "offsetof(struct dirent, d_type) == 18", "offsetof(struct dirent, d_name) == 19",
+                         "sizeof(struct sockaddr_in) == 16", "sizeof(struct sockaddr_in6) == 28",
+                         "offsetof(struct sockaddr_in, sin_port) == 2", "offsetof(struct sockaddr_in6, sin6_addr) == 8",
+                         "sizeof(struct timespec) == 16"):
+                lines.append(f"_Static_assert({fact}, \"{fact}\");")
+            # LLVM-libc's headers have no `struct sockaddr_in` / `sockaddr_in6`
+            # (its <netinet/in.h> holds macros only) and no `struct statx`:
+            # those are the kernel's ABI, checked against the kernel headers
+            # of the install (<linux/in.h>, <linux/in6.h>, <linux/stat.h>) in
+            # a file of their own, as the two sets of headers do not mix.
+            # `struct addrinfo` is the patched LLVM-libc's (<netdb.h>, D-456).
+            kernel_lines = [ln for ln in lines if "sockaddr_in" in ln or "statx" in ln]
+            libc_lines = [ln for ln in lines if ln not in kernel_lines]
+            self.assertTrue(any("addrinfo" in ln for ln in libc_lines))
+            self.assertGreater(len(kernel_lines), 4)
+            heads = ["<stddef.h>", "<errno.h>", "<fcntl.h>", "<dirent.h>", "<pthread.h>", "<poll.h>", "<signal.h>",
+                     "<sys/mman.h>", "<sys/socket.h>", "<sys/stat.h>", "<sys/wait.h>", "<time.h>", "<unistd.h>",
+                     "<netinet/in.h>", "<netinet/tcp.h>", "<netdb.h>"]
+            kernel_heads = ["<stddef.h>", "<linux/in.h>", "<linux/in6.h>", "<linux/stat.h>"]
+            resource = subprocess.run([clang, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, hs, ls in (("probe", heads, libc_lines), ("kernel", kernel_heads, kernel_lines)):
+                    src = os.path.join(tmp, name + ".c")
+                    with open(src, "w", encoding="utf-8") as f:
+                        for h in hs:
+                            f.write("#if __has_include(" + h + ")\n#include " + h + "\n#endif\n")
+                        f.write("\n".join(ls) + "\n")
+                    r = subprocess.run([clang, "--target=" + arch + "-unknown-linux-llvm", "-nostdinc", "-isystem",
+                                        os.path.join(libc, "include"), "-isystem", resource + "/include", "-c", src,
+                                        "-o", os.path.join(tmp, name + ".o")],
+                                       capture_output=True, text=True, timeout=300)
+                    with self.subTest(arch=arch, part=name):
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                checked += 1
+        if checked == 0:
+            self.skipTest("no LLVM-libc in the cache")
+
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class StdTests(unittest.TestCase):
