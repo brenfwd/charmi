@@ -214,6 +214,9 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
 - A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or
   accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group
   visibility. Numbered ergonomics #13 above (charmc: 125 accessors, ~2,300 calls).
+  The same rule blocks splitting a large module by moving functions out (8zb item 4b: codegen's vector code mutates
+  `Gen.m` and `FnGen.b`), and made 8zb item 4a route every mutation of the new Checker owners through `&mut`
+  accessors (D-1376).
 
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
