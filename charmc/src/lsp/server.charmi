@@ -18,6 +18,7 @@
 // responses is sent.
 
 import diagnostics.Abort
+import inputs
 import lsp.analysis
 import lsp.analysis.Analysis
 import lsp.documents
@@ -86,7 +87,15 @@ pub fn int_of(r: ?JsonRef) ?i64 {
         json.NodeKind.Number => {
             let t = x.as_number_text() ?? return None
             if is_float_text(t) { return None }
-            x.as_i64()
+            match x.as_i64() {
+                Some(v) => Some(v),
+                // A huge integer (Python's are unbounded): clamped, positions clamp later.
+                None => if t.len > 0 and *(t.get(0) ?? &45) != 45 {
+                    Some(9223372036854775807)
+                } else {
+                    None
+                },
+            }
         },
         _ => None,
     }
@@ -191,7 +200,7 @@ const Item = struct {
     len: u32,
 }
 
-// port-partial: lsp.server.Server (watchers of embedded files: D-1460)
+// port-partial: lsp.server.Server (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 /// The server's state.
 pub const Server = linear struct {
     pub alloc: mem.Allocator,
@@ -224,6 +233,17 @@ pub const Server = linear struct {
     /// The error of the request being handled (0: none) and its message.
     pub err_code: i64,
     pub err_msg: List(u8),
+    /// The client watches files on request (`workspace.didChangeWatchedFiles`
+    /// `dynamicRegistration`, `relativePatternSupport`; D-167, D-169).
+    pub watch_dynamic: bool,
+    pub watch_relative: bool,
+    /// The real paths watched and the glob keys registered, one per line.
+    pub watched: List(u8),
+    pub patterns: List(u8),
+    /// Directories watched through `*` / trees through `DIR/**`, one per line.
+    pub broad_dirs: List(u8),
+    pub broad_trees: List(u8),
+    pub registrations: u64,
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -254,7 +274,18 @@ pub const Server = linear struct {
             analysis_runs: _,
             err_code: _,
             err_msg,
+            watch_dynamic: _,
+            watch_relative: _,
+            watched,
+            patterns,
+            broad_dirs,
+            broad_trees,
+            registrations: _,
         } = self
+        watched.deinit()
+        patterns.deinit()
+        broad_dirs.deinit()
+        broad_trees.deinit()
         inbuf.deinit()
         queue.deinit()
         qbytes.deinit()
@@ -644,6 +675,18 @@ fn run_due(env: &Env, srv: &mut Server) Abort!void {
 
 // port-partial: lsp.server.Server.dispatch (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 fn dispatch_body(env: &Env, srv: &mut Server, body: []u8) Abort!void {
+    var clean = List(u8).init(srv.alloc)
+    errdefer clean.deinit()
+    let r = if jsonrpc.nonfinite_to_null(body, &mut clean)? {
+        dispatch_json(env, srv, clean.as_slice())
+    } else {
+        dispatch_json(env, srv, body)
+    }
+    clean.deinit()
+    r
+}
+
+fn dispatch_json(env: &Env, srv: &mut Server, body: []u8) Abort!void {
     var doc = match json.parse(srv.alloc, body, jsonrpc.parse_options()) {
         Ok(d) => d,
         Err(e) => {
@@ -766,6 +809,14 @@ fn handle_request(
 }
 
 /// Fails the request being handled with `code` and `msg`.
+/// Document `i`'s analysis, writable (completion's searches intern texts).
+pub fn analysis_mut(srv: &mut Server, i: usize) ?&mut Analysis {
+    match srv.docs.get_mut(i) {
+        Some(d) => match &mut d.analysis { Some(a) => Some(a), None => None },
+        None => None,
+    }
+}
+
 pub fn fail(srv: &mut Server, code: i64, msg: []u8) Abort!void {
     srv.err_code = code
     srv.err_msg.clear()
@@ -912,6 +963,15 @@ fn on_initialize(srv: &mut Server, params: ?JsonRef, out: &mut List(u8)) Abort!v
     srv.hierarchical = truthy(
         get(get(get(caps, "textDocument"), "documentSymbol"), "hierarchicalDocumentSymbolSupport"),
     )
+    let watch = get(get(caps, "workspace"), "didChangeWatchedFiles")
+    srv.watch_dynamic = match get(watch, "dynamicRegistration") {
+        Some(v) => v.as_bool() ?? false,
+        None => false,
+    }
+    srv.watch_relative = match get(watch, "relativePatternSupport") {
+        Some(v) => v.as_bool() ?? false,
+        None => false,
+    }
     let opts = obj(get(params, "initializationOptions"))
     let delay = match get(opts, "diagnosticsDelayMs") {
         Some(d) => Some(d),
@@ -1255,6 +1315,39 @@ fn on_did_change(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     let d = srv.docs.get_mut(i) ?? return Ok({})
     d.has_deadline = true
     d.deadline = due
+    recheck_dependents(srv, i, due)
+}
+
+// port-partial: lsp.server.Server.recheck_dependents (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Schedules a re-check of the other open documents whose analysis loaded
+/// document `i` (they read its text through the overlay).
+fn recheck_dependents(srv: &mut Server, i: usize, due: u64) Abort!void {
+    var path = List(u8).init(srv.alloc)
+    errdefer path.deinit()
+    match srv.docs.get(i) { Some(d) => add(&mut path, d.path.as_slice())?, None => {} }
+    var k: usize = 0
+    while k < srv.docs.len() {
+        if k != i {
+            match srv.docs.get_mut(k) {
+                Some(o) => {
+                    let loaded = match &o.analysis {
+                        Some(a) => analysis.loaded(a, path.as_slice()),
+                        None => false,
+                    }
+                    if loaded {
+                        o.fresh = false
+                        if not o.has_deadline or o.deadline > due {
+                            o.has_deadline = true
+                            o.deadline = due
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+        k = k +% 1
+    }
+    path.deinit()
     Ok({})
 }
 
@@ -1350,18 +1443,64 @@ fn recheck_file_readers(env: &Env, srv: &mut Server, exclude: ?usize) Abort!void
     Ok({})
 }
 
-// port-partial: lsp.server.Server.on_watched_files (embedded files: D-1460)
+// port-partial: lsp.server.Server.on_watched_files (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
 fn on_watched_files(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     let changes = get(params, "changes") ?? return Ok({})
     match changes.kind() { json.NodeKind.Array => {}, _ => return Ok({}) }
+    // Open documents are owned by the editor (their saves arrive as
+    // didSave); only a change to another file can affect an open one.  A
+    // file `@embed_file` read re-checks exactly the documents that embed it
+    // (D-167); any other file (a module) every document that may read files.
     var readers = false
+    let due = now_ms(env, srv) +% srv.delay_ms
+    var path = List(u8).init(srv.alloc)
+    errdefer path.deinit()
+    var real = List(u8).init(srv.alloc)
+    errdefer real.deinit()
+    var wl = List(u8).init(srv.alloc)
+    errdefer wl.deinit()
     var it = changes.items()
     loop {
         let c = it.next() ?? break
         let uri = str_of(get(Some(c), "uri")) ?? continue
         if find_doc(srv, uri).is_some() { continue }
+        path.clear()
+        real.clear()
+        documents.uri_to_path(uri, &mut path)?
+        if not inputs.realpath(path.as_slice(), &mut real) { add(&mut real, path.as_slice())? }
+        var embedded = false
+        var k: usize = 0
+        while k < srv.docs.len() {
+            wl.clear()
+            match srv.docs.get(k) {
+                Some(d) => match &d.analysis {
+                    Some(a) => analysis.watch_paths(a, &mut wl)?,
+                    None => {},
+                },
+                None => {},
+            }
+            if has_line(wl.as_slice(), real.as_slice()) {
+                embedded = true
+                match srv.docs.get_mut(k) {
+                    Some(d) => {
+                        d.fresh = false
+                        if not d.has_deadline or d.deadline > due {
+                            d.has_deadline = true
+                            d.deadline = due
+                        }
+                    },
+                    None => {},
+                }
+            }
+            k = k +% 1
+        }
+        if embedded and not mem.ends_with(u8, real.as_slice(), ".charmi") { continue }
+        if not embedded and broadly_watched(srv, real.as_slice()) { continue }
         readers = true
     }
+    wl.deinit()
+    real.deinit()
+    path.deinit()
     if readers { recheck_file_readers(env, srv, None)? }
     Ok({})
 }
@@ -1389,10 +1528,197 @@ pub fn refresh(env: &Env, srv: &mut Server, i: usize) Abort!void {
     let changed = store_analysis(srv, i, an, failures.as_slice())?
     if changed and failures.len() > 0 { log_failure(srv, i, failures.as_slice())? }
     failures.deinit()
-    publish(srv, i)
+    publish(srv, i)?
+    watch_embedded(srv, i)
+}
+
+fn has_line(lines: []u8, x: []u8) bool {
+    var a: usize = 0
+    var k: usize = 0
+    while k < lines.len {
+        if *(lines.get(k) ?? &0) == 10 {
+            if eq(lines.slice(a, k) ?? "", x) { return true }
+            a = k +% 1
+        }
+        k = k +% 1
+    }
+    false
+}
+
+/// `text` matches itself as an LSP glob pattern.
+fn glob_safe(text: []u8) bool {
+    for c in text {
+        if c == 42 or c == 63 or c == 91 or c == 93 or c == 123 or c == 125 or c == 92 {
+            return false
+        }
+    }
+    true
+}
+
+fn dirname(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and *(p.get(k -% 1) ?? &0) != 47 { k = k -% 1 }
+    if k <= 1 { return if k == 1 { "/" } else { "" } }
+    p.slice(0, k -% 1) ?? ""
+}
+
+fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and *(p.get(k -% 1) ?? &0) != 47 { k = k -% 1 }
+    p.slice(k, p.len) ?? p
+}
+
+// port-partial: lsp.server.Server.watch_pattern (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// The `globPattern` (JSON) watching file `p`, and its dedup key (D-167,
+/// D-169): a name with a glob metacharacter is watched through a wider
+/// pattern and the server filters the events itself.
+fn watch_pattern(srv: &mut Server, p: []u8, pat: &mut List(u8), key: &mut List(u8)) Abort!void {
+    let d = dirname(p)
+    let name = basename(p)
+    var u = List(u8).init(srv.alloc)
+    errdefer u.deinit()
+    if srv.watch_relative {
+        documents.path_to_uri(d, &mut u)?
+        let pn: []u8 = if glob_safe(name) { name } else { "*" }
+        if not glob_safe(name) {
+            add(&mut srv.broad_dirs, d)?
+            add(&mut srv.broad_dirs, "\n")?
+        }
+        add(pat, "{\"baseUri\":")?
+        jsonrpc.put_str(pat, u.as_slice())?
+        add(pat, ",\"pattern\":")?
+        jsonrpc.put_str(pat, pn)?
+        add(pat, "}")?
+        add(key, u.as_slice())?
+        add(key, "\t")?
+        add(key, pn)?
+        u.deinit()
+        return Ok({})
+    }
+    u.deinit()
+    if glob_safe(p) {
+        jsonrpc.put_str(pat, p)?
+        add(key, p)?
+        return Ok({})
+    }
+    var dd = d
+    while not glob_safe(dd) and dirname(dd).len > 0 and not eq(dirname(dd), dd) { dd = dirname(dd) }
+    if not glob_safe(dd) { dd = "/" }
+    add(&mut srv.broad_trees, dd)?
+    add(&mut srv.broad_trees, "\n")?
+    var g = List(u8).init(srv.alloc)
+    errdefer g.deinit()
+    add(&mut g, if eq(dd, "/") { "" } else { dd })?
+    add(&mut g, "/**")?
+    jsonrpc.put_str(pat, g.as_slice())?
+    add(key, g.as_slice())?
+    g.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.server.Server.watch_embedded (tool-lsp: charmi0/lsp is outside port_map.txt, D-1456)
+/// Asks the client to watch the files of document `i`'s analysis not
+/// watched yet (D-167): its VS Code watcher covers only `**/*.charmi`.
+fn watch_embedded(srv: &mut Server, i: usize) Abort!void {
+    if not srv.watch_dynamic or not srv.initialized or srv.shutdown { return Ok({}) }
+    var paths = List(u8).init(srv.alloc)
+    errdefer paths.deinit()
+    match srv.docs.get(i) {
+        Some(d) => match &d.analysis {
+            Some(a) => analysis.watch_paths(a, &mut paths)?,
+            None => {},
+        },
+        None => {},
+    }
+    var watchers = List(u8).init(srv.alloc)
+    errdefer watchers.deinit()
+    var pat = List(u8).init(srv.alloc)
+    errdefer pat.deinit()
+    var key = List(u8).init(srv.alloc)
+    errdefer key.deinit()
+    var nw: u32 = 0
+    let ps = paths.as_slice()
+    var a: usize = 0
+    var k: usize = 0
+    while k < ps.len {
+        if *(ps.get(k) ?? &0) == 10 {
+            let p = ps.slice(a, k) ?? ""
+            a = k +% 1
+            if p.len > 0 and not has_line(srv.watched.as_slice(), p) {
+                add(&mut srv.watched, p)?
+                add(&mut srv.watched, "\n")?
+                pat.clear()
+                key.clear()
+                watch_pattern(srv, p, &mut pat, &mut key)?
+                if not has_line(srv.patterns.as_slice(), key.as_slice()) {
+                    add(&mut srv.patterns, key.as_slice())?
+                    add(&mut srv.patterns, "\n")?
+                    if nw > 0 { add(&mut watchers, ",")? }
+                    add(&mut watchers, "{\"globPattern\":")?
+                    add(&mut watchers, pat.as_slice())?
+                    add(&mut watchers, "}")?
+                    nw = nw +% 1
+                }
+            }
+        }
+        k = k +% 1
+    }
+    if nw > 0 {
+        srv.registrations = srv.registrations +% 1
+        var b = List(u8).init(srv.alloc)
+        errdefer b.deinit()
+        add(&mut b, "{\"jsonrpc\":\"2.0\",\"id\":\"charmc-watch-")?
+        jsonrpc.put_u64(&mut b, srv.registrations)?
+        add(
+            &mut b,
+            "\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"charmc-embedded-files-",
+        )?
+        jsonrpc.put_u64(&mut b, srv.registrations)?
+        add(
+            &mut b,
+            "\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[",
+        )?
+        add(&mut b, watchers.as_slice())?
+        add(&mut b, "]}}]}}")?
+        send(srv, b.as_slice())?
+        b.deinit()
+    }
+    key.deinit()
+    pat.deinit()
+    watchers.deinit()
+    paths.deinit()
+    Ok({})
+}
+
+/// `real` (no module, no `charmi.toml`) lies where only a wider watcher of ours looks.
+fn broadly_watched(srv: &Server, real: []u8) bool {
+    if mem.ends_with(u8, real, ".charmi") or eq(basename(real), "charmi.toml") { return false }
+    if has_line(srv.broad_dirs.as_slice(), dirname(real)) { return true }
+    let ts = srv.broad_trees.as_slice()
+    var a: usize = 0
+    var k: usize = 0
+    while k < ts.len {
+        if *(ts.get(k) ?? &0) == 10 {
+            let t = ts.slice(a, k) ?? ""
+            a = k +% 1
+            if eq(t, "/") or (mem.starts_with(u8, real, t) and *(real.get(t.len) ?? &0) == 47) {
+                return true
+            }
+        }
+        k = k +% 1
+    }
+    false
 }
 
 fn run_analysis(env: &Env, srv: &Server, i: usize, an: &mut Analysis) Abort!void {
+    // The other open documents' texts replace their files (the overlay, D-1460).
+    var k: usize = 0
+    for o in srv.docs.as_slice() {
+        if k != i and not documents.is_unsaved_path(o.path.as_slice()) {
+            analysis.add_overlay(an, o.path.as_slice(), o.text.as_slice())?
+        }
+        k = k +% 1
+    }
     let d = srv.docs.get(i) ?? return Err(Abort.Internal)
     let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
     analysis.analyze(env, an, d.path.as_slice(), d.text.as_slice(), target)
@@ -1557,6 +1883,13 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         analysis_runs: 0,
         err_code: 0,
         err_msg: List(u8).init(alloc),
+        watch_dynamic: false,
+        watch_relative: false,
+        watched: List(u8).init(alloc),
+        patterns: List(u8).init(alloc),
+        broad_dirs: List(u8).init(alloc),
+        broad_trees: List(u8).init(alloc),
+        registrations: 0,
     }
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms

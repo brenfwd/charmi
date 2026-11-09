@@ -23,8 +23,11 @@ import diagnostics.Diagnostics
 import diagnostics.Label
 import diagnostics.Text
 import driver
+import inputs
 import lsp.documents
 import lsp.documents.LineIndex
+import lsp.index
+import lsp.index.Index
 import lsp.jsonrpc
 import std.collections.List
 import std.mem
@@ -52,6 +55,11 @@ pub const Analysis = linear struct {
     pub file: u32,
     /// The stages that ran, in order.
     pub stages: List(u8),
+    /// The document's symbol index (`index.build`).
+    pub ix: Index,
+    /// The diagnostics published: the first `upto` (the rest are of scratch
+    /// stages run after errors, for the index only).
+    pub upto: usize,
 
     pub fn init(alloc: mem.Allocator) Analysis {
         Analysis {
@@ -59,11 +67,14 @@ pub const Analysis = linear struct {
             res: driver.Result.init(alloc),
             file: diagnostics.NONE,
             stages: List(u8).init(alloc),
+            ix: Index.init(alloc),
+            upto: 0xffffffff,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Analysis { ds, res, file: _, stages } = self
+        let Analysis { ds, res, file: _, stages, ix, upto: _ } = self
+        ix.deinit()
         res.deinit()
         ds.deinit()
         stages.deinit()
@@ -144,11 +155,45 @@ fn run_stage(
     }
 }
 
+/// A scratch stage: true iff it ran (its errors are not published); a
+/// failure of charmc is swallowed.
+fn run_scratch(
+    env: &Env,
+    an: &mut Analysis,
+    name: []u8,
+    path: []u8,
+    opts: &driver.Options,
+) Abort!bool {
+    add(&mut an.stages, name)?
+    add(&mut an.stages, " ")?
+    match driver.run_stage(env, name, path, opts, &mut an.res, &mut an.ds) {
+        Ok(_) => Ok(true),
+        Err(Abort.TooManyErrors) => Ok(true),
+        Err(Abort.CompileError) => Ok(true),
+        Err(Abort.StackExhausted) => Ok(false),
+        Err(Abort.Internal) => Ok(false),
+    }
+}
+
 // port-partial: lsp.analysis._analyze (stages of driver.compile_file_stages; scratch runs after errors: D-1461)
 fn stages(env: &Env, an: &mut Analysis, path: []u8, opts: &driver.Options) Abort!void {
     if not run_stage(env, an, "project", path, opts)? { return Ok({}) }
-    if not run_stage(env, an, "parse", path, opts)? { return Ok({}) }
-    if not run_stage(env, an, "resolve", path, opts)? { return Ok({}) }
+    if not run_stage(env, an, "parse", path, opts)? {
+        // charmi0's scratch runs (D-1461): resolve and sema still give the
+        // index names and types; their diagnostics are not published.
+        if an.res.module.is_none() { return Ok({}) }
+        an.upto = an.ds.len() as usize
+        if run_scratch(env, an, "resolve", path, opts)? {
+            let _ = run_scratch(env, an, "sema", path, opts)?
+        }
+        return Ok({})
+    }
+    if not run_stage(env, an, "resolve", path, opts)? {
+        if an.res.module.is_none() { return Ok({}) }
+        an.upto = an.ds.len() as usize
+        let _ = run_scratch(env, an, "sema", path, opts)?
+        return Ok({})
+    }
     let first_sema = an.ds.len()
     let sema_ok = run_stage(env, an, "sema", path, opts)?
     if not sema_ok {
@@ -180,6 +225,21 @@ pub fn analyze(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]
         Err(Abort.CompileError) => {},
         Err(Abort.StackExhausted) => report_failure(an, "analysis", path, true, "")?,
         Err(Abort.Internal) => report_failure(an, "analysis", path, false, "Abort.Internal")?,
+    }
+    // The index: a failure leaves it partial (charmi0 logs `index: ...`).
+    var ix = mem.replace(Index, &mut an.ix, Index.init(an.ds.alloc()))
+    var r = index.build(&mut ix, an)
+    if r.is_ok() {
+        match an.res.sema_mut() {
+            Some(p) => { r = index.mark_linear(&mut ix, p.types_mut()) },
+            None => {},
+        }
+    }
+    mem.replace(Index, &mut an.ix, ix).deinit()
+    match r {
+        Ok(_) => {},
+        Err(Abort.Internal) => return Err(Abort.Internal),
+        Err(_) => {},
     }
     Ok({})
 }
@@ -573,14 +633,31 @@ pub fn put_diagnostics(
     an.ds.sorted(&mut ids)?
     add(out, "[")?
     var first = true
+    // The ids of the published diagnostics (the first `upto` reported).
+    var pubd = List(u32).init(out.alloc)
+    errdefer pubd.deinit()
+    if an.upto != 0xffffffff {
+        var i: u32 = 0
+        while (i as usize) < an.upto {
+            oom(pubd.push(an.ds.item(i)))?
+            i = i +% 1
+        }
+    }
     for id in ids.as_slice() {
+        if an.upto != 0xffffffff and not has_id(pubd.as_slice(), id) { continue }
         if not first { add(out, ",")? }
         first = false
         put_diagnostic(an, id, own_path, li, text, out)?
     }
     add(out, "]")?
+    pubd.deinit()
     ids.deinit()
     Ok({})
+}
+
+fn has_id(xs: []u32, x: u32) bool {
+    for y in xs { if y == x { return true } }
+    false
 }
 
 /// The I001 / D003 messages of `an` (compiler failures), one per line, into `out`.
@@ -599,5 +676,99 @@ pub fn failures_of(an: &Analysis, out: &mut List(u8)) Abort!void {
         }
     }
     ids.deinit()
+    Ok({})
+}
+
+/// The analysis read file `path` (one of the program's modules) besides
+/// its own document.
+pub fn loaded(an: &Analysis, path: []u8) bool {
+    var f: u32 = 0
+    while f < an.ds.file_count() {
+        if f != an.file and eq(an.ds.file_path(f), path) { return true }
+        f = f +% 1
+    }
+    false
+}
+
+/// Makes module file `path` read as `text` in the analysis (D-1460).
+/// The diagnostics (writable), the compile's result and the index.
+pub fn split_mut(an: &mut Analysis) (&mut Diagnostics, &driver.Result, &Index) {
+    (&mut an.ds, &an.res, &an.ix)
+}
+
+pub fn add_overlay(an: &mut Analysis, path: []u8, text: []u8) Abort!void {
+    an.ds.add_overlay(path, text)
+}
+
+fn push_real(path: []u8, out: &mut List(u8)) Abort!void {
+    var r = List(u8).init(out.alloc)
+    errdefer r.deinit()
+    if not inputs.realpath(path, &mut r) { add(&mut r, path)? }
+    add(out, r.as_slice())?
+    add(out, "\n")?
+    r.deinit()
+    Ok({})
+}
+
+// port-partial: lsp.analysis.embedded_paths / package_files_of (tool-lsp: the files embedded, not every one attempted, D-1457)
+/// The real paths the server watches for `an`, one per line: the files
+/// `@embed_file` read, the root manifest and lock, every dependency's
+/// manifest, and the modules of the dependencies.
+pub fn watch_paths(an: &Analysis, out: &mut List(u8)) Abort!void {
+    // Latest first: charmi0's attempt order (sema records a file when its
+    // read finishes, after the files the read itself needed).
+    match &an.res.sema {
+        Some(p) => {
+            let es = p.hir.embedded.as_slice()
+            var k = es.len
+            while k > 0 {
+                k = k - 1
+                let e = *(es.get(k) ?? break)
+                let r = an.ds.get_text(e.real)
+                if r.len > 0 {
+                    add(out, r)?
+                    add(out, "\n")?
+                } else {
+                    push_real(an.ds.get_text(e.path), out)?
+                }
+            }
+        },
+        None => {},
+    }
+    let sp = match &an.res.search { Some(sp) => sp, None => return Ok({}) }
+    if sp.deps.len() == 0 { return Ok({}) }
+    var lock = List(u8).init(out.alloc)
+    errdefer lock.deinit()
+    match sp.manifest {
+        Some(mi) => match sp.manifests.get(mi as usize) {
+            Some(m) => {
+                push_real(an.ds.get_text(m.path), out)?
+                add(&mut lock, an.ds.get_text(m.dir))?
+                add(&mut lock, "/charmi.lock")?
+                push_real(lock.as_slice(), out)?
+            },
+            None => {},
+        },
+        None => {},
+    }
+    lock.deinit()
+    for pi in sp.deps.as_slice() {
+        match sp.packages.get(pi as usize) {
+            Some(pk) => match pk.manifest {
+                Some(mi) => match sp.manifests.get(mi as usize) {
+                    Some(m) => push_real(an.ds.get_text(m.path), out)?,
+                    None => {},
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+    for ms in an.res.scope.mods.as_slice() {
+        if ms.in_dep {
+            add(out, an.ds.get_text(ms.real_path))?
+            add(out, "\n")?
+        }
+    }
     Ok({})
 }
