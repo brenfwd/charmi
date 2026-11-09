@@ -82,6 +82,9 @@ pub const Ctx = linear struct {
     pub referents: List((cir.FnId, u32, Place)),
     /// `HErrWiden` id -> the `HMatch` built for it (`widen_all`).
     pub widened: Map(u32, u32),
+    /// The text (diagnostics pool) of each source file, by file id: what
+    /// `span_text` quotes in a P005 / P008 message.
+    pub file_texts: List(Text),
 
     /// A context with no entries.
     pub fn empty() Ctx {
@@ -95,6 +98,7 @@ pub const Ctx = linear struct {
             vtable_list: List(cir.VTableId).init(heap.page()),
             referents: List((cir.FnId, u32, Place)).init(heap.page()),
             widened: Map(u32, u32).init(heap.page()),
+            file_texts: List(Text).init(heap.page()),
         }
     }
 
@@ -110,6 +114,7 @@ pub const Ctx = linear struct {
             vtable_list: List(cir.VTableId).init(heap.page()),
             referents: List((cir.FnId, u32, Place)).init(heap.page()),
             widened: Map(u32, u32).init(heap.page()),
+            file_texts: List(Text).init(heap.page()),
         }
         errdefer c.deinit()
         fill(&mut c.functions, h.fns.len())?
@@ -129,7 +134,9 @@ pub const Ctx = linear struct {
             vtable_list,
             referents,
             widened,
+            file_texts,
         } = self
+        file_texts.deinit()
         referents.deinit()
         widened.deinit()
         functions.deinit()
@@ -321,6 +328,12 @@ pub fn lower_program(
     var ctx = Ctx.init(hm)?
     errdefer ctx.deinit()
     ctx.errors_reported = ds.error_count() > 0
+    var fi: u32 = 0
+    while fi < ds.file_count() {
+        let t = match ds.file(fi) { Some(f) => f.text, None => diagnostics.EMPTY }
+        oom(ctx.file_texts.push(t))?
+        fi += 1
+    }
     widen_all(hm, ts, ds, false, &mut ctx.widened)?
     let h: &Hir = hm
     for he in h.ids_of(prog.externs) {
@@ -1988,19 +2001,28 @@ pub fn const_index(h: &Hir, ix: &hir.HIndex) Abort!u32 {
     }
 }
 
-/// `_span_text(span, fallback)` as a CIR text.
-fn span_text(c: &mut Cir, hp: &Pool, span: Span, fallback: []u8) Abort!Text {
-    // TEMP(8m): the file text is not reachable from here yet (8d's source
-    // table); charmi0 prints the source text when it is short.
-    let _ = span
-    let _ = hp
-    c.add_text(fallback)
+/// `_span_text(span, fallback)` as a CIR text: the source text of `span`,
+/// or `fallback` when it is empty, spans lines or is over 40 characters.
+fn span_text(c: &mut Cir, hp: &Pool, files: []Text, span: Span, fallback: []u8) Abort!Text {
+    let ft = match files.get(span.file as usize) {
+        Some(t) => *t,
+        None => return c.add_text(fallback),
+    }
+    let all = hp.get(ft)
+    let s = all.slice(span.start as usize, span.end as usize) ?? return c.add_text(fallback)
+    var chars: usize = 0
+    for b in s {
+        if b == 10 { return c.add_text(fallback) }
+        if b & 192 != 128 { chars = chars +% 1 }
+    }
+    if chars == 0 or chars > 40 { return c.add_text(fallback) }
+    c.add_text(s)
 }
 
-// port-partial: lower._span_text (8m: always the fallback until the source table is reachable)
-pub fn span_text_of(c: &mut Cir, hp: &Pool, span: ?Span, fallback: []u8) Abort!Text {
+// port: lower._span_text
+pub fn span_text_of(c: &mut Cir, hp: &Pool, files: []Text, span: ?Span, fallback: []u8) Abort!Text {
     match span {
-        Some(s) => span_text(c, hp, s, fallback),
+        Some(s) => span_text(c, hp, files, s, fallback),
         None => c.add_text(fallback),
     }
 }
@@ -2034,6 +2056,7 @@ pub fn element_place(
         let txt = span_text_of(
             c,
             hp,
+            fl.ctx.file_texts.as_slice(),
             Some(base.span),
             if is_array { "the array" } else { "the slice" },
         )?
@@ -2947,9 +2970,16 @@ pub fn lower_field_of_value(
             var site: ?cir.BoundsSite = None
             if not ix.reported {
                 let isp = (hx(h, ix.index)?).span
+                let what = span_text_of(
+                    c,
+                    hp,
+                    fl.ctx.file_texts.as_slice(),
+                    Some(bx.span),
+                    "the array",
+                )?
                 site = Some(cir.BoundsSite {
                     span: isp,
-                    text: span_text_of(c, hp, Some(bx.span), "the array")?,
+                    text: what,
                     lo_span: None,
                     hi_span: None
                 })
@@ -3575,9 +3605,16 @@ pub fn lower_coerce(
         if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
         var site: ?cir.BoundsSite = None
         if co.checked {
+            let what = span_text_of(
+                c,
+                hp,
+                fl.ctx.file_texts.as_slice(),
+                Some(inner.span),
+                "the value",
+            )?
             site = Some(cir.BoundsSite {
                 span: inner.span,
-                text: span_text_of(c, hp, Some(inner.span), "the value")?,
+                text: what,
                 lo_span: None,
                 hi_span: None
             })
@@ -5159,6 +5196,7 @@ pub fn lower_subslice(
     let txt = span_text_of(
         c,
         hp,
+        fl.ctx.file_texts.as_slice(),
         Some(text_span),
         if is_slice { "the slice" } else { "the array" },
     )?
