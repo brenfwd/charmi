@@ -20,6 +20,8 @@ import textwrap
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import driver, embed, hir, lower, parser, resolve, sema
 from charmi0.diagnostics import Diagnostics, SourceFile
 
@@ -324,13 +326,13 @@ class FileSystemTests(EmbedCase):
         # The same, built from the package directory with relative paths:
         # the depfile lists src/b/x.txt, the file read.
         self.symlinked_modules()
-        proc = subprocess.run([sys.executable, "-m", "charmi0", "check", "--emit-deps=deps.d", "src/main.charmi"],
+        proc = subprocess.run([*compiler.command(), "check", "--emit-deps=deps.d", "src/main.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(self.path("deps.d")) as f:
             self.assertEqual(f.read(), "src/main.charmi: \\\n charmi.toml \\\n src/a/m.charmi \\\n src/b/x.txt \\\n"
                                        " src/main.charmi\n")
-        proc = subprocess.run([sys.executable, "-m", "charmi0", "check", "--error-format=short", "src/missing.charmi"],
+        proc = subprocess.run([*compiler.command(), "check", "--error-format=short", "src/missing.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("src/c/n.charmi:1:27: error[C004]: cannot embed `src/d/y.txt`: no such file", proc.stderr)
@@ -367,10 +369,10 @@ class FileSystemTests(EmbedCase):
         os.mkfifo(self.path("pipe"))
         # A blocking open of a FIFO with no writer would hang: run the CLI
         # under a timeout.
-        proc = subprocess.run([sys.executable, "-m", "charmi0", "check", "--error-format=short", "main.charmi"],
+        proc = subprocess.run([*compiler.command(), "check", "--error-format=short", "main.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("main.charmi:1:23: error[C004]: cannot embed `pipe`: it is a FIFO (named pipe)", proc.stderr)
+        self.assertIn("main.charmi:1:23: error[C004]: cannot embed `pipe`: it is not a regular file", proc.stderr)
         # read_file refuses it from `stat` alone; an `open` would not block
         # either (O_NONBLOCK), and `fstat` refuses it then.
         got = embed.read_file(self.path("pipe"), 100, None)
@@ -769,7 +771,7 @@ class DepfileTests(EmbedCase):
             """)
 
     def run_cli(self, args: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=self.dir, env=cli_env(),
+        return subprocess.run(compiler.command() + args, cwd=self.dir, env=cli_env(),
                               capture_output=True, text=True, timeout=300)
 
     def test_build_writes_the_depfile(self):
@@ -847,7 +849,7 @@ class DepfileTests(EmbedCase):
         with open(os.path.join(d, b"m.charmi"), "wb") as f:
             f.write(b'const D = @embed_file("abc.txt")\npub fn main() i32 { D.len.truncate(i32) }\n')
         os.makedirs(self.path("deps"))
-        proc = subprocess.run([sys.executable, "-m", "charmi0", "check", "--emit-deps=deps/m.d",
+        proc = subprocess.run([*compiler.command(), "check", "--emit-deps=deps/m.d",
                                os.fsdecode(b"bad\xffdir/m.charmi")], cwd=self.dir, env=cli_env(),
                               capture_output=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -996,11 +998,11 @@ class OutputTests(EmbedCase):
             self.write(d + "/charmi.toml", "[package]\nname = \"pkg\"\n")
             self.write(d + "/src/main.charmi", self.PROGRAM)
             self.write(d + "/src/data/blob.bin", bytes(range(256)) * 4)
-        a = subprocess.run([sys.executable, "-m", "charmi0", "build", "--emit-llvm=out.ll", "-o", "app"],
+        a = subprocess.run([*compiler.command(), "build", "--emit-llvm=out.ll", "-o", "app"],
                            cwd=self.path("one/pkg"), env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(a.returncode, 0, a.stderr)
         # The other copy is built from elsewhere, through an absolute path.
-        b = subprocess.run([sys.executable, "-m", "charmi0", "build", self.path("two/deeper/pkg/src/main.charmi"),
+        b = subprocess.run([*compiler.command(), "build", self.path("two/deeper/pkg/src/main.charmi"),
                             "--emit-llvm=" + self.path("two.ll"), "-o", self.path("two.app")],
                            cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(b.returncode, 0, b.stderr)

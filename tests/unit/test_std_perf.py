@@ -41,6 +41,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 import random
 import zlib
 
@@ -162,7 +164,7 @@ class Tmp(unittest.TestCase):
     def build(self, text: str, *flags: str) -> str:
         path = self.write(text)
         exe = os.path.join(self.tmp, "prog")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", *flags, "-o", exe], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "build", path, "-O2", *flags, "-o", exe], cwd=ROOT,
                            capture_output=True, text=True, timeout=900)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return exe
@@ -207,7 +209,7 @@ class IrChecks(Tmp):
         path = self.write(IR_PROGRAM)
         ll = os.path.join(self.tmp, "pre.ll")
         exe = os.path.join(self.tmp, "prog")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "--emit-llvm=" + ll, "-o", exe],
+        r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o", exe],
                            cwd=ROOT, capture_output=True, text=True, timeout=900)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(ll) as fh:
@@ -271,7 +273,7 @@ pub fn main() i32 { (a() ^ b() ^ c()).truncate(i32) }
 """
         path = self.write(text)
         ll = os.path.join(self.tmp, "t.ll")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "--emit-llvm=" + ll, "-o",
+        r = subprocess.run([*compiler.command(), "build", path, "--emit-llvm=" + ll, "-o",
                             os.path.join(self.tmp, "p")], cwd=ROOT, capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(ll) as fh:
@@ -412,7 +414,7 @@ pub fn main() i32 {
 """
         path = self.write(src)
         ll = os.path.join(self.tmp, "pre.ll")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "--emit-llvm=" + ll, "-o",
+        r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o",
                             os.path.join(self.tmp, "p")], cwd=ROOT, capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(ll) as fh:

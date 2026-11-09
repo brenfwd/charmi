@@ -37,6 +37,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -423,7 +425,7 @@ class Harness:
         with open(src, "w") as fh:
             fh.write(HARNESS)
         exe = os.path.join(cls.tmp, "h")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-O2", "--leak-check", "-o", exe],
+        r = subprocess.run([*compiler.command(), "build", src, "-O2", "--leak-check", "-o", exe],
                            cwd=ROOT, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
@@ -609,7 +611,7 @@ class Signatures(unittest.TestCase):
                 fh.write("#include <openssl/evp.h>\n#include <openssl/err.h>\n#include <openssl/rsa.h>\n"
                          "#include <openssl/x509.h>\n#include <openssl/crypto.h>\n")
             allow = "|".join(sorted(ours))
-            p = subprocess.run([sys.executable, "-m", "charmi0", "bindgen", hdr, "--allow", allow],
+            p = subprocess.run([*compiler.command(), "bindgen", hdr, "--allow", allow],
                                cwd=ROOT, capture_output=True, text=True, timeout=300)
             if p.returncode == 2:
                 self.skipTest("no libclang: " + p.stderr.strip()[:200])
@@ -758,7 +760,7 @@ class IrChecks(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write(IR_PROGRAM)
             ll = os.path.join(tmp, "t.ll")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "--emit-llvm=" + ll, "-o",
+            r = subprocess.run([*compiler.command(), "build", path, "-O2", "--emit-llvm=" + ll, "-o",
                                 os.path.join(tmp, "t")], cwd=ROOT, capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(ll) as fh:
@@ -825,7 +827,7 @@ class Source(unittest.TestCase):
                 fh.write("pub fn main(env: Env) !void {\n    errdefer env.finish()\n    var b: [4]u8 = [0u8] ** 4\n"
                          "    env.random().fill(&mut b)?\n    env.finish()\n    Ok({})\n}\n")
             exe = os.path.join(tmp, "t")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-o", exe], cwd=ROOT,
+            r = subprocess.run([*compiler.command(), "build", path, "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             ld = subprocess.run(["readelf", "-d", exe], capture_output=True, text=True, timeout=60)

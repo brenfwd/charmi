@@ -25,6 +25,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,7 +36,7 @@ def charmi0(args: list[str]) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=REPO, env=env,
+    return subprocess.run(compiler.command() + args, cwd=REPO, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
 
 

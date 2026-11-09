@@ -22,6 +22,8 @@ import tempfile
 import textwrap
 import unittest
 
+from tests import compiler
+
 from charmi0 import driver, hir, parser, reflect, resolve, sema, testrun
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
@@ -36,7 +38,7 @@ def run_cli(args: list[str], cwd: str | None = None, env_extra: dict[str, str] |
     if env_extra is not None:
         for k in env_extra:
             env[k] = env_extra[k]
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd or ROOT, capture_output=True,
+    return subprocess.run(compiler.command() + args, cwd=cwd or ROOT, capture_output=True,
                           text=True, timeout=300, env=env)
 
 

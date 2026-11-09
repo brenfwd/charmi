@@ -51,6 +51,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from tests import compiler
 from decimal import Decimal
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -327,7 +329,7 @@ class Harness:
         with open(src, "w") as fh:
             fh.write(HARNESS)
         exe = os.path.join(cls.tmp, "h" + ("".join(extra).replace("-", "").replace(" ", "") or ""))
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-O2", "--leak-check", "-o", exe, *extra],
+        r = subprocess.run([*compiler.command(), "build", src, "-O2", "--leak-check", "-o", exe, *extra],
                            cwd=ROOT, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
@@ -663,7 +665,7 @@ class ImportCost(unittest.TestCase):
                 best = 1e9
                 for _ in range(2):
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-                    r = subprocess.run([sys.executable, "-m", "charmi0", "check", src], cwd=ROOT, capture_output=True,
+                    r = subprocess.run([*compiler.command(), "check", src], cwd=ROOT, capture_output=True,
                                        text=True, timeout=300)
                     after = resource.getrusage(resource.RUSAGE_CHILDREN)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

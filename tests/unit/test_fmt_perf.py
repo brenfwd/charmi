@@ -12,6 +12,8 @@ import sys
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import fmt
 from tests.procs import performance
 
@@ -25,7 +27,7 @@ def child_cpu(args: list[str], stdin: str | None = None) -> tuple[float, float, 
     env["PYTHONPATH"] = ROOT
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
-    r = subprocess.run([sys.executable, "-m", "charmi0", "fmt"] + args, cwd=ROOT, input=stdin, capture_output=True,
+    r = subprocess.run([*compiler.command(), "fmt"] + args, cwd=ROOT, input=stdin, capture_output=True,
                        text=True, env=env, timeout=300)
     wall = time.monotonic() - t0
     after = resource.getrusage(resource.RUSAGE_CHILDREN)

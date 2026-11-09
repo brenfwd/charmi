@@ -41,6 +41,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests import compiler
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -270,7 +272,7 @@ class Harness:
         with open(src, "w") as fh:
             fh.write(HARNESS)
         exe = os.path.join(cls.tmp, "h")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-O2", "--leak-check", "-o", exe],
+        r = subprocess.run([*compiler.command(), "build", src, "-O2", "--leak-check", "-o", exe],
                            cwd=ROOT, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
@@ -431,7 +433,7 @@ class Source(unittest.TestCase):
     def test_umbrella_module_tests_by_path(self) -> None:
         # std/compress.charmi's `test ".." (alloc: Allocator)` checked by path:
         # std.mem and std.heap are found by file (D-366)
-        r = subprocess.run([sys.executable, "-m", "charmi0", "test", os.path.join("std", "compress.charmi")], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "test", os.path.join("std", "compress.charmi")], cwd=ROOT,
                            capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("1 passed", r.stdout)

@@ -23,6 +23,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from charmi0 import driver  # noqa: E402
@@ -75,7 +77,7 @@ int main(void) {
 def charmi0(args: list[str], cwd: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd, stdout=subprocess.PIPE,
+    return subprocess.run(compiler.command() + args, cwd=cwd, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, env=env, timeout=300)
 
 
@@ -209,7 +211,7 @@ class LinkTests(unittest.TestCase):
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT
             env["CC"] = fake
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-o", out, "--link-arg", "-Wl,-z,now",
+            r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg", "-Wl,-z,now",
                                 "--link-arg=-Wl,--as-needed"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, env=env, timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)

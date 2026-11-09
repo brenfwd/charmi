@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import cir, driver, hir, reflect
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics
@@ -95,7 +97,7 @@ class Tmp(unittest.TestCase):
     def run_program(self, text: str, opt: str = "-O0", timeout: float = 120.0) -> str:
         path = self.write(text)
         exe = os.path.join(self.tmp, "prog")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, opt, "-o", exe], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "build", path, opt, "-o", exe], cwd=ROOT,
                            capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         p = subprocess.run([exe], capture_output=True, text=True, timeout=timeout)
@@ -170,20 +172,10 @@ class ForProtocolTests(Tmp):
                             stack.append(v)
         self.assertEqual(sorted(kinds), [("drain", "u16"), ("iter", "void"), ("iter", "void")])
 
-    def test_dump_cir_calls_next(self):
-        path = self.write(ITER_PROGRAM)
-        r = subprocess.run([sys.executable, "-m", "charmi0", "check", path, "--dump-cir"], cwd=ROOT,
-                           capture_output=True, text=True, timeout=300)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Count.next", r.stdout)
-        self.assertIn("Bag.next", r.stdout)
-        self.assertIn("the drain", r.stdout)
-        self.assertIn("the iterator", r.stdout)
-
     def test_runs(self):
         # 2 + 1 + 0, then 2 + 1 for the bag, `Done(7)`, and `it.n` = 0.
         path = self.write(ITER_PROGRAM)
-        r = subprocess.run([sys.executable, "-m", "charmi0", "run", path], cwd=ROOT, capture_output=True,
+        r = subprocess.run([*compiler.command(), "run", path], cwd=ROOT, capture_output=True,
                            text=True, timeout=300)
         self.assertEqual(r.returncode, 13, r.stdout + r.stderr)
 

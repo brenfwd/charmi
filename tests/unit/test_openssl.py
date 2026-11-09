@@ -37,6 +37,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+
+from tests import compiler
 from unittest import mock
 
 from charmi0 import staticlink
@@ -901,7 +903,7 @@ class RealOpensslTests(unittest.TestCase):
             hdr = write(os.path.join(tmp, "ossl.h"), "#include <openssl/evp.h>\n#include <openssl/err.h>\n"
                         "#include <openssl/rsa.h>\n#include <openssl/x509.h>\n#include <openssl/crypto.h>\n")
             res = subprocess.run(["clang", "-print-resource-dir"], capture_output=True, text=True)
-            args = [sys.executable, "-m", "charmi0", "bindgen", hdr, "--allow", "|".join(sorted(ours)),
+            args = [*compiler.command(), "bindgen", hdr, "--allow", "|".join(sorted(ours)),
                     "--target", "x86_64-unknown-linux-llvm", "--clang-arg=-nostdinc",
                     "--clang-arg=-isystem" + os.path.join(res.stdout.strip(), "include"),
                     "--clang-arg=-isystem" + os.path.join(libc, "include"),

@@ -272,3 +272,12 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 - 8z/8zb (decisions D-1365), `rest.slice(k + 1, rest.len)` after `mem.index_of(u8, rest, c)` is P001 (`k + 1` may overflow): range analysis does not know an index returned by `index_of` is below `rest.len`, so callers write `+%`. Found splitting `std.heap.cexport` on dots in charmc's resolve. Either give `index_of`'s result a range (`?usize in [0, s.len)`) or add a `split_once`-style helper on `[]u8`.
 - 8zb (decisions D-1373), a local binding silently shadows an import alias of the same name (`import sema.variants as tv` and a pattern `TypeValue(tv) => tv.value` in one function): moving code between charmc modules had to rename locals (`hty`, `tv`, `stmts`) or qualify calls. Consider a warning when a local binding shadows an import alias that the same function also uses, and allowing a module to name itself by its full path (`sema.static_paths.x` inside sema/static_paths is N001 today). Repro: any module with `import a.b as x` and `let x = ...` followed by `x.f()`.
 - tool-lsp (decisions D-1473), charmc sema I001 on a macro splicing `{ quote }` into another macro's raw `{ ... }` argument: `fn ping(comptime t: Tokens) Tokens { quote { pong({ $t }) } }`, `fn pong(comptime t: Tokens) Tokens { quote { 1 } }`, `let b = ping({quote})` gives "I001: internal compiler error in the command-line driver: Internal" (charmi0: no error).  Remove the entry from tests/lsp/test_macros.py CHARMC_SEMA_I001 when fixed.
+
+### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
+Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
+- Concurrent `git init` of the package mirror (no flock, D-1043); 1,000 comptime `fmt` calls check in 46 s; entry file in a later
+  source root (resolution and N013 text); keyword directories are packages; closed stdout exits 0; s390x unknown target before the
+  big-endian error; aggregate constants emitted as 3 globals; P001 help for macro-made code; `--c-malloc=charmi` collision help;
+  D013; relative `[build] llvm-libc` of a manifest; no `CHARMI0_PHASE_TIMES` output (phases.charmi is not wired into the driver:
+  the cache counters and phase times of 8zb item 7 cannot be observed); T004 member note in a constructed type's const; the
+  printed name of an instance's error set.

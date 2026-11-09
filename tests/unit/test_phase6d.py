@@ -27,6 +27,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import project
 from charmi0 import reflect as RF
 from charmi0 import types as T
@@ -39,7 +41,7 @@ def charmi0(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd, env=env,
+    return subprocess.run(compiler.command() + args, cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
 
 

@@ -24,6 +24,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -174,7 +176,7 @@ class FrontDigestHookTests(unittest.TestCase):
 def run_cli(argv: list[str], cwd: str) -> tuple[int, str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
-    p = subprocess.run([sys.executable, "-m", "charmi0"] + argv, cwd=cwd, env=env, capture_output=True,
+    p = subprocess.run(compiler.command() + argv, cwd=cwd, env=env, capture_output=True,
                        text=True, timeout=600)
     return p.returncode, p.stdout, p.stderr
 

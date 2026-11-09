@@ -23,6 +23,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 from charmi0 import project
 from tests.procs import performance  # noqa: E402
 
@@ -62,7 +64,7 @@ def code_part(line: str) -> str:
 
 
 def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=REPO, capture_output=True, text=True,
+    return subprocess.run(compiler.command() + args, cwd=REPO, capture_output=True, text=True,
                           env=env, timeout=600)
 
 

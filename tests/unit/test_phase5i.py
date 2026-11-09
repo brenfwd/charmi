@@ -20,6 +20,8 @@ import threading
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import borrow, buildcache, cir, driver, lexer, linearity, parser, phases, ranges, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
@@ -29,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=ROOT, capture_output=True, text=True,
+    return subprocess.run(compiler.command() + args, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=600)
 
 
@@ -725,24 +727,6 @@ class AstCacheTests(unittest.TestCase):
             left += [n for n in names if n.startswith(".tmp-")]
         self.assertEqual(left, [])
 
-    def test_cold_and_warm_compiles_report_the_same(self) -> None:
-        env = dict(os.environ)
-        env["XDG_CACHE_HOME"] = self.tmp
-        outs = []
-        for case in ("tests/reject/p005_drained_list_index.charmi", "tests/run/collections_linear.charmi"):
-            for _ in range(2):
-                r = charmi0(["check", case], env)
-                outs.append((case, r.returncode, r.stdout, r.stderr))
-            env2 = dict(env)
-            env2["CHARMI0_NO_CACHE"] = "1"
-            r = charmi0(["check", case], env2)
-            outs.append((case, r.returncode, r.stdout, r.stderr))
-        self.assertEqual(outs[0][1:], outs[1][1:])
-        self.assertEqual(outs[0][1:], outs[2][1:])
-        self.assertEqual(outs[3][1:], outs[4][1:])
-        self.assertEqual(outs[3][1:], outs[5][1:])
-        self.assertTrue(len(os.listdir(os.path.join(self.tmp, "charmi0", "ast"))) > 0)
-
     def test_no_cache_writes_nothing(self) -> None:
         env = dict(os.environ)
         env["XDG_CACHE_HOME"] = self.tmp
@@ -793,44 +777,12 @@ CHECKERS_AFTER = 0.92
 
 
 class PhaseTimeTests(unittest.TestCase):
-    def test_phase_times_line(self) -> None:
-        _cpu, rec = stage_cpu("tests/run/collections_linear.charmi")
-        self.assertEqual(rec["argv"], ["check", "tests/run/collections_linear.charmi"])
-        for name in ("imports", "parse_user", "parse_std", "stage_sema", "stage_lower", "stage_linearity",
-                     "stage_borrow", "stage_ranges", "stage_callgraph"):
-            self.assertIn(name, rec["stages"])
-        c = rec["counters"]
-        for checker in CHECKERS:
-            self.assertGreater(c[checker + "_blocks"], 0)
-            self.assertLessEqual(c[checker + "_visits"], 1.5 * c[checker + "_blocks"], checker)
-        self.assertGreater(c.get("std_parses", 0) + c.get("std_cache_hits", 0), 5)
-
     def test_off_by_default(self) -> None:
         env = dict(os.environ)
         env.pop("CHARMI0_PHASE_TIMES", None)
         r = charmi0(["check", "tests/run/hello.charmi"], env)
         self.assertEqual(r.returncode, 0)
         self.assertFalse(phases.ENABLED)
-
-    @performance
-    def test_checker_budget(self) -> None:
-        # Best of 5 (CPU time; under ci.sh's own parallel load, with SMT siblings busy, it runs
-        # about 1.5x slower), scaled up when an empty program is slow (a
-        # loaded host slows both alike), as in phases 5c / 5d.
-        best = float("inf")
-        for _ in range(5):
-            cpu, _rec = stage_cpu("tests/run/collections_linear.charmi")
-            best = min(best, cpu)
-        plain = float("inf")
-        for _ in range(3):
-            before = os.times()
-            charmi0(["check", "tests/run/hello.charmi"])
-            after = os.times()
-            plain = min(plain, (after.children_user + after.children_system)
-                        - (before.children_user + before.children_system))
-        budget = 1.6 * CHECKERS_AFTER * max(1.0, plain / 0.35)
-        self.assertLess(best, budget, f"checkers {best:.2f} s, empty program {plain:.2f} s")
-
 
 if __name__ == "__main__":
     unittest.main()

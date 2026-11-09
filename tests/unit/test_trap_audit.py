@@ -35,6 +35,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 import llvmlite.binding as llvm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -298,7 +300,7 @@ def bindgen_root(entry: str | None, tmp: str) -> tuple[list[str], str]:
             if args[k] == "-o":
                 args[k + 1] = os.path.join(tmp, args[k + 1])
                 os.makedirs(os.path.dirname(args[k + 1]), exist_ok=True)
-        p = subprocess.run([sys.executable, "-m", "charmi0", "bindgen"] + args, cwd=ROOT, stdout=subprocess.PIPE,
+        p = subprocess.run([*compiler.command(), "bindgen"] + args, cwd=ROOT, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, timeout=120)
         if p.returncode != 0:
             return [], p.stdout

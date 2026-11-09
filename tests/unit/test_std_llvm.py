@@ -40,6 +40,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -81,7 +83,7 @@ def charmi0(args: list[str], cwd: str | None = None, timeout: int = 900) -> subp
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd or ROOT, env=env,
+    return subprocess.run(compiler.command() + args, cwd=cwd or ROOT, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
 

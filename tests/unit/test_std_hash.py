@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests import compiler
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -175,7 +177,7 @@ class StdHashDifferential(unittest.TestCase):
             with open(src, "w") as fh:
                 fh.write(PROGRAM)
             exe = os.path.join(tmp, "prog")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-O2", "-o", exe], cwd=ROOT,
+            r = subprocess.run([*compiler.command(), "build", src, "-O2", "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             p = subprocess.run([exe], capture_output=True, text=True, timeout=300)

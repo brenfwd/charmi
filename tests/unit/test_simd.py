@@ -28,6 +28,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 import llvmlite.binding as llvm
 from llvmlite import ir
 
@@ -739,7 +741,7 @@ class CrossTests(unittest.TestCase):
             for name in CROSS_TESTS:
                 src = os.path.join(ROOT, "tests", "run", name + ".charmi")
                 exe = os.path.join(d, name)
-                b = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-o", exe, "-O2",
+                b = subprocess.run([*compiler.command(), "build", src, "-o", exe, "-O2",
                                     "--static", "--target", "aarch64-unknown-linux-gnu"], cwd=ROOT, env=env,
                                    capture_output=True, text=True, timeout=300)
                 with self.subTest(test=name):

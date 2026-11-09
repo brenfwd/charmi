@@ -24,6 +24,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import diagnostics
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -33,7 +35,7 @@ def charmi0(args: list[str], cwd: str | None = None) -> subprocess.CompletedProc
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd or REPO, env=env,
+    return subprocess.run(compiler.command() + args, cwd=cwd or REPO, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
 
 

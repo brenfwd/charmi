@@ -25,6 +25,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests import compiler
 from fractions import Fraction
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -463,7 +465,7 @@ def build_and_run(tc: unittest.TestCase, text: str, opt: str) -> str:
         with open(src, "w") as fh:
             fh.write(text)
         exe = os.path.join(tmp, "prog")
-        r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, opt, "-o", exe], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "build", src, opt, "-o", exe], cwd=ROOT,
                            capture_output=True, text=True, timeout=900)
         tc.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
         p = subprocess.run([exe], capture_output=True, text=True, timeout=300)

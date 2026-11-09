@@ -17,6 +17,8 @@ import sys
 import textwrap
 import unittest
 
+from tests import compiler
+
 from charmi0 import lower, linearity, parser, resolve, sema
 from charmi0.diagnostics import Diagnostics, SourceFile
 
@@ -214,7 +216,7 @@ class NestingTests(unittest.TestCase):
 
 
 def run_charmi(args: list[str]) -> tuple[int, str]:
-    proc = subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=ROOT, stdout=subprocess.PIPE,
+    proc = subprocess.run(compiler.command() + args, cwd=ROOT, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True)
     return proc.returncode, proc.stdout
 

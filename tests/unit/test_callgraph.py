@@ -26,6 +26,8 @@ import tempfile
 import textwrap
 import unittest
 
+from tests import compiler
+
 from charmi0 import callgraph, cir, codegen, driver, lower, project
 from charmi0 import types as T
 from charmi0 import __main__ as cli
@@ -551,7 +553,7 @@ class ReachabilityTests(unittest.TestCase):
     def test_emit_llvm_has_no_comptime_only_recursion(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.ll")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build",
+            r = subprocess.run([*compiler.command(), "build",
                                 os.path.join(ROOT, "tests", "run", "comptime_recursion.charmi"),
                                 "-o", os.path.join(tmp, "a.out"), "--emit-llvm=" + out],
                                capture_output=True, text=True, cwd=ROOT)
@@ -732,7 +734,7 @@ class CodegenTests(unittest.TestCase):
         # survives and reports D002 with LLVM's message (decisions D-130).
         with tempfile.TemporaryDirectory() as tmp:
             path = write_program(tmp, "r.charmi", RECURSIVE)
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "--target", "bpfel",
+            r = subprocess.run([*compiler.command(), "build", path, "--target", "bpfel",
                                 "-o", os.path.join(tmp, "r"), "--error-format=short"],
                                capture_output=True, text=True, cwd=ROOT)
         if "unknown target triple" in r.stderr:
@@ -980,7 +982,7 @@ class FrameSizeTests(unittest.TestCase):
     def test_build_prints_no_frame_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_program(tmp, "s.charmi", SIZES)
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-o", os.path.join(tmp, "s")],
+            r = subprocess.run([*compiler.command(), "build", path, "-o", os.path.join(tmp, "s")],
                                capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "")

@@ -17,6 +17,8 @@ import tempfile
 import textwrap
 import unittest
 
+from tests import compiler
+
 from charmi0 import __main__ as cli
 from charmi0 import ast, cir, codegen, hir, lower, parser, project, resolve, sema
 from charmi0 import types as T
@@ -832,7 +834,7 @@ class CliTests(ModuleTestCase):
             "lib/m.charmi": "pub fn f() i32 { 1 }\n",
         })
         entry = os.path.join(self.root, "app", "main.charmi")
-        argv = [sys.executable, "-m", "charmi0", "check", entry, "--error-format=short",
+        argv = [*compiler.command(), "check", entry, "--error-format=short",
                 "--stdlib", os.path.join(self.root, "lib")]
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
@@ -853,7 +855,7 @@ class CliTests(ModuleTestCase):
             "isdir.charmi/keep.txt": "",
         })
         entry = os.path.join(self.root, "main.charmi")
-        argv = [sys.executable, "-m", "charmi0", "check", entry, "--error-format=short"]
+        argv = [*compiler.command(), "check", entry, "--error-format=short"]
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         lines = [line for line in proc.stderr.split("\n") if "error[" in line]

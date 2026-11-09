@@ -31,6 +31,8 @@ import sys
 import tempfile
 import unittest
 
+from tests import compiler
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 STR_FILES = ["std/str.charmi", "std/str/utf8.charmi", "std/str/num.charmi", "std/str/parse.charmi",
              "std/str/format.charmi"]
@@ -198,7 +200,7 @@ class Utf8Differential(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write(PROGRAM)
             exe = os.path.join(tmp, "prog")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-o", exe], cwd=ROOT,
+            r = subprocess.run([*compiler.command(), "build", path, "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             p = subprocess.run([exe], capture_output=True, text=True, timeout=120)
@@ -263,7 +265,7 @@ class IntDifferential(unittest.TestCase):
             path = os.path.join(tmp, "t.charmi")
             with open(path, "w") as fh:
                 fh.write(prog)
-            r = subprocess.run([sys.executable, "-m", "charmi0", "run", path], cwd=ROOT, capture_output=True,
+            r = subprocess.run([*compiler.command(), "run", path], cwd=ROOT, capture_output=True,
                                text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(r.stdout.splitlines(), expect)
@@ -415,7 +417,7 @@ class FloatDifferential(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write(FLOAT_PROGRAM)
             exe = os.path.join(tmp, "prog")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "-o", exe], cwd=ROOT,
+            r = subprocess.run([*compiler.command(), "build", path, "-O2", "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
@@ -475,7 +477,7 @@ class FloatDifferential(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write(PARSE_PROGRAM)
             exe = os.path.join(tmp, "prog")
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "-o", exe], cwd=ROOT,
+            r = subprocess.run([*compiler.command(), "build", path, "-O2", "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
@@ -609,7 +611,7 @@ class StackBound(unittest.TestCase):
             path = os.path.join(tmp, "t.charmi")
             with open(path, "w") as fh:
                 fh.write(STACK_PROGRAM)
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-o", os.path.join(tmp, "p"),
+            r = subprocess.run([*compiler.command(), "build", path, "-o", os.path.join(tmp, "p"),
                                 "--main-stack", "64K"], cwd=ROOT, capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         finally:

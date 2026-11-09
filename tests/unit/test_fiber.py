@@ -26,6 +26,8 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
+
 from charmi0 import codegen
 from tests.procs import performance  # noqa: E402
 
@@ -36,7 +38,7 @@ def charmi0(args: list[str], cwd: str = REPO, timeout: int = 600) -> subprocess.
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd, env=env,
+    return subprocess.run(compiler.command() + args, cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
 

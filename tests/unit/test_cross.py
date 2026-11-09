@@ -90,7 +90,7 @@ def charmi0(args: list[str], env_extra: dict[str, str] | None = None, cwd: str |
     if env_extra is not None:
         for k in env_extra:
             env[k] = env_extra[k]
-    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=cwd or REPO, env=env,
+    return subprocess.run(compiler.command() + args, cwd=cwd or REPO, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
 
@@ -291,7 +291,7 @@ class TripleTests(unittest.TestCase):
             env = dict(os.environ)
             env.pop("CC", None)
             env["PYTHONPATH"] = REPO
-            r = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "--target", "aarch64-unknown-linux-gnu",
+            r = subprocess.run([*compiler.command(), "build", src, "--target", "aarch64-unknown-linux-gnu",
                                 "-o", os.path.join(tmp, "p")], cwd=REPO, env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=600)
             self.assertNotIn("Traceback", r.stderr)
