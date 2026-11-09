@@ -194,6 +194,11 @@ pub fn precheck_binds(
 ) Abort!void {
     let d = fn_decl(ck, sym) ?? return Err(Abort.Internal)
     let owner = sym_owner(ck, sym)
+    let o: ?TypeId = if owner == ids.NONE { None } else { Some(owner) }
+    // `R.LocalScope(sym.env)`: a later parameter's type sees the earlier
+    // ones (`comptime S: Sink(T)`, a late constraint, D-199).
+    let senv = state.fn_sema(ck, sym).env
+    let scope = state.env_new(ck, senv)?
     var i: u32 = 0
     while i < d.params.len {
         let p = match param_node(ck, d, i) {
@@ -206,10 +211,11 @@ pub fn precheck_binds(
         let prev = state.enter(ck, smod)
         let first = ck.ds.len()
         interfaces.begin_precheck(ck)
-        let r = ct_for.comptime_param_type(ck, p.ty, owner)
+        let r = type_eval.comptime_param_type(ck, p.ty, o, Some(scope))
         interfaces.end_precheck(ck)
         state.leave(ck, prev)
-        let (pty, cons) = r?
+        let ptr = r?
+        let (pty, cons) = (ptr.ty, ptr.constraint)
         // What the opaque parameters make fail is the instances' to report
         // (D-161).
         diagnostics.drop_precheck_errors(ck.ds(), first)
@@ -226,11 +232,35 @@ pub fn precheck_binds(
                 oom(lin.push(name))?
             }
             oom(binds.push(Bind { name: name, kind: BIND_TYPE, ty: pt }))?
+            define_bind(ck, scope, p, state.ConstValue {
+                kind: state.CV_TYPE,
+                ty: types.TYPE,
+                value: state.CtVal.Type(pt)
+            })?
         } else {
             oom(binds.push(Bind { name: name, kind: BIND_OPAQUE, ty: pty }))?
+            define_bind(ck, scope, p, state.ConstValue {
+                kind: state.CV_OPAQUE,
+                ty: pty,
+                value: state.CtVal.None
+            })?
         }
     }
     Ok({})
+}
+
+/// `scope.define(p.name, cv)` for `precheck_binds` (`_` defines nothing).
+fn define_bind(ck: &mut Checker, scope: u32, p: ast.Param, cv: state.ConstValue) Abort!void {
+    let name = state.sym_text(ck, p.name)?
+    if mem.eql(u8, ck.ds.get_text(name), "_") { return Ok({}) }
+    state.env_define_param(ck, state.EnvEntry {
+        scope: scope,
+        name: name,
+        hygiene: p.hygiene as i64,
+        cv: cv,
+        runtime: false,
+        span: p.name_span
+    })
 }
 
 // port-partial: sema.Checker.precheck_fn (8s in progress)
@@ -1291,9 +1321,6 @@ pub fn declared_constraint(
     earlier: []Text,
     pi: u32,
 ) Abort!?TypeId {
-    // TEMP: `param_types_evaluating` (T018 for a type needing this very
-    // parameter's type) is not tracked.
-    let _ = pi
     let u = iface_build.unparen(ck, ty)
     if mentions_name(ck, u, earlier) { return Ok(None) }
     let owner = match ck.res.sym(sym) {
@@ -1305,7 +1332,16 @@ pub fn declared_constraint(
     }
     let env = state.fn_sema(ck, sym).env
     let sc: ?u32 = if env == ids.NONE { None } else { Some(env) }
-    type_eval.declared_constraint(ck, ty, owner, sc)
+    // A type that needs this very parameter's type is T018 there, as when
+    // a call evaluates it (`check_template_call`, D-143, D-153).
+    let key = ((sym as u64) << 32) | (pi as u64)
+    match ck.insts().param_types_evaluating().insert(key) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    let r = type_eval.declared_constraint(ck, ty, owner, sc)
+    let _ = ck.insts().param_types_evaluating().remove(&key)
+    r
 }
 
 // port-partial: sema.mentions_name (slice 8r open)

@@ -210,6 +210,9 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
 - An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14
   above.
 - `Ok(..)` as a match arm's value needs a type annotation.
+- `f(ck, g(ck).x)` with `f` taking `&mut` is B001: two-phase borrows (D-048) cover receivers only, not a `&mut`
+  argument followed by a shared read of the same place; the read must move to a `let` first (seen 2026-11-09 in
+  sema.generics `precheck_binds`).
 - `==` does not work on `?T`. Part of ergonomics #4 (charmc keeps `NONE` sentinels partly because of it, #12).
 - A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or
   accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group
