@@ -1,13 +1,13 @@
 # Charmi for LLMs
 
-> git HEAD of 2026-11-01 (after slice 5.1b). `docs/spec.md` wins on design; where it differs from the compiler, this file follows the compiler (`docs/decisions.md` D-NNN, code, tests). Every code block compiles with `charmi0`; its result follows it.
+> git HEAD of 2026-11-09 (charmc is the compiler). `docs/spec.md` wins on design; where it differs from the compiler, this file follows the compiler (`docs/decisions.md` D-NNN, code, tests). Every code block compiles with `charmc`; its result follows it.
 
-> `charmi0` is frozen at the tag `charmi0-seed-1` (docs/bootstrap.md); the self-hosted `charmc` (`charmc/`) takes the same commands (`build`, `run`, `test`, `check`) and is where language changes land. The commands below use `charmi0`, which also has `fmt`, `bindgen`, `audit` and the language server.
+> `charmc` (written in Charmi, `charmc/`) is the compiler and the whole toolchain: `build`, `run`, `check`, `test`, `fmt`, `audit`, `bindgen`, `fetch`/`update`, `cache` and the language server `lsp` (§13). `charmi0` (Python) is only the frozen bootstrap seed at the tag `charmi0-seed-1`, from which `scripts/bootstrap_chain.sh` builds HEAD's charmc (docs/bootstrap.md); do not use it for new code.
 
 > **Idiomatic code:** `docs/idioms.md` ("Effective Charmi") lists numbered, checkable rules for what to write (errors, options, linear values, data modelling, iteration, strings, generics, API design, tests), each with a before/after; reviews cite them by number (E2, O2, D1, ...).
 
 ## 1. Model
-- AOT systems language, LLVM backend, bootstrap compiler `charmi0` (Python). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
+- AOT systems language, LLVM backend, self-hosted compiler `charmc` (bootstrapped from the Python seed `charmi0`). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
   - **Linear types**: consumed exactly once on every path; no implicit drop.
   - **No panics**: no unwrap/panic/assert/inserted check. Arithmetic, division, shifts and indexes are proven safe by range analysis or written with `?T`/wrapping/saturating methods. Recursion is bounded.
   - **No lifetimes**: a returned reference comes from a parameter.
@@ -65,7 +65,7 @@ fn total(a: i32) i32 {
 
 pub fn main() i32 { total(5) }  // exits 5, not 4
 ```
-`charmi0 run` → exit 5
+`charmc run` → exit 5
 
 ```charmi
 const Point = struct {
@@ -99,7 +99,7 @@ pub fn main() i32 {
     t.0 +% t.1 +% count +% k +% (i32.try_from(n) ?? 0)  // exit 47
 }
 ```
-`charmi0 run` → exit 47
+`charmc run` → exit 47
 
 ## 4. Types, conversions, comptime
 - Primitives: `bool i8..i128 u8..u128 isize usize f32 f64 void never type comptime_int comptime_float`. `Range(T, lo, hi)` holds values in `[lo, hi)` and coerces to `T`.
@@ -163,7 +163,7 @@ pub fn main(env: Env) !void {
     Ok({})
 }
 ```
-`charmi0 run` → exit 0, stdout:
+`charmc run` → exit 0, stdout:
 ```
 9 true 1
 3 144 16 3
@@ -219,7 +219,7 @@ pub fn main() i32 {
     square({ x }) +% seven() +% n +% ((a ?? 0) as i32) +% sum3()  // exit 225
 }
 ```
-`charmi0 run` → exit 225
+`charmc run` → exit 225
 
 ## 5. Linearity, borrows, interfaces
 - **free** types copy and drop implicitly: primitives, `[]T`, `&T`, raw pointers, fn values, `dyn &I`.
@@ -279,7 +279,7 @@ pub fn main() i32 {
     if a == 22 and b == 9 and c == 16 and d == 32 and Sq.satisfies(Grow) { 0 } else { 1 }
 }
 ```
-`charmi0 run` → exit 0
+`charmc run` → exit 0
 
 ## 6. Errors, defer, errdefer
 - **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`; returning neither, `?` is T001. With an explicit `E!T`, `?` accepts only `E` (other errors T001; convert with `map_err`).
@@ -342,7 +342,7 @@ pub fn main() i32 {
     0
 }
 ```
-`charmi0 run` → exit 0, stdout:
+`charmc run` → exit 0, stdout:
 ```
 2 8 1
 ```
@@ -386,7 +386,7 @@ pub fn main() i32 {
     0
 }
 ```
-`charmi0 run` → exit 0, stdout:
+`charmc run` → exit 0, stdout:
 ```
 close 2
 close 1
@@ -447,7 +447,7 @@ pub fn main() i32 {
     if ok and last(b) == b'o' and rev_sum(b) == 532 { 0 } else { 1 }
 }
 ```
-`charmi0 run` → exit 0
+`charmc run` → exit 0
 
 ```charmi
 const Digit = Range(u8, 0, 10)  // values in [0, 10)
@@ -482,7 +482,7 @@ pub fn main() i32 {
     if bump(d) == 8 and a == 6 and sum == 100 { 0 } else { 1 }
 }
 ```
-`charmi0 run` → exit 0
+`charmc run` → exit 0
 
 ## 8. std digest
 - **main**: `pub fn main() i32` (exit status) | `() void` | `(env: Env) void|!void|E!void`; anything else (no `pub`, `() !void`, `(env: Env) i32`) is T013.
@@ -526,7 +526,7 @@ pub fn main(env: Env) !void {
     Ok({})
 }
 ```
-`charmi0 run` → exit 0, stdout:
+`charmc run` → exit 0, stdout:
 ```
 hello
 2 + 3 = 5
@@ -591,11 +591,11 @@ pub fn main() i32 {
     if n == 3 and pushed.is_ok() and id == 9 and v == 9 { 0 } else { 1 }
 }
 ```
-`charmi0 run` → exit 0
+`charmc run` → exit 0
 
 ## 9. Packages
 - **Layout.** A package is a directory with `charmi.toml`; its root is `src/` (without one, the file's directory). `src/geo/point.charmi` is module `geo.point`; an optional first line `package geo` must match its directory (N010).
-- **`charmi.toml`**: `[package] name version main="app.cli" main-stack`; `[source] roots path`; `[build] leak_check (true|"all") link_args static llvm-libc c-malloc ("scudo"|"charmi")`; `[dependencies]` / `[dev-dependencies]`: `util = { path = "../util" }` or `http = { git = "URL", rev|tag|branch = "..", version = "1.2" }` (the key is the package name, `-` as `_`; modules are imported as `import http.client`). A bad value is D004. `charmi0 fetch` / `charmi0 update [NAME]` resolve git dependencies into `charmi.lock` and the package cache (`--package-cache DIR`, `--offline`, `--verify`); other commands never use the network. D008: dependency resolution failed (no name or version, two sources, a cycle, a name equal to a module of another root); D009: lockfile or package-cache problem (stale, missing, not cached, hash mismatch, git failure).
+- **`charmi.toml`**: `[package] name version main="app.cli" main-stack`; `[source] roots path`; `[build] leak_check (true|"all") link_args static llvm-libc c-malloc ("scudo"|"charmi")`; `[dependencies]` / `[dev-dependencies]`: `util = { path = "../util" }` or `http = { git = "URL", rev|tag|branch = "..", version = "1.2" }` (the key is the package name, `-` as `_`; modules are imported as `import http.client`). A bad value is D004. `charmc fetch` / `charmc update [NAME]` resolve git dependencies into `charmi.lock` and the package cache (`--package-cache DIR`, `--offline`, `--verify`); other commands never use the network. D008: dependency resolution failed (no name or version, two sources, a cycle, a name equal to a module of another root); D009: lockfile or package-cache problem (stale, missing, not cached, hash mismatch, git failure).
 - **Search order:** roots, `[source] path`, `-I`, std. A later duplicate is N013.
 - **Imports** (absolute): `import geo.point` (binds `point`), `import geo.util as u`, `import geo.point.Point` (one item visible to the importer), `import geo.point.*`; `pub import a.b` re-exports. Only imported names are in scope: `std.mem.Allocator` without `import std.mem` is N001. A name conflict is N011, an ambiguous use N012. Cycles are fine.
 - **Visibility.** Default module-private; `pub(package)` reaches the same directory (N007 outside); `pub` everywhere. Fields need `pub` (N008).
@@ -660,10 +660,10 @@ test "sum" {
     testing.expect_eq(i32, 5, Point.new(2, 3).sum())?
 }
 ```
-In the package directory, `charmi0 run` prints `5 42 3` (`data/msg.txt` = `hi\n`), and `charmi0 test` passes `geo.point: "new"` and `point_test: "sum"`.
+In the package directory, `charmc run` prints `5 42 3` (`data/msg.txt` = `hi\n`), and `charmc test` passes `geo.point: "new"` and `point_test: "sum"`.
 
 ## 10. CLI, tests, diagnostics
-- **`uv run charmi0 build FILE`** `[-o OUT] [-O0|-O2|-Os] [-g|-g0] [--target T] [--main-stack SIZE] [--leak-check[=all]] (live allocations at exit: exit 1; `=all` also C's, needs `--c-malloc=charmi`) [--static|--no-static] [--pie|--no-pie] [--c-malloc=scudo|charmi] (static only: what serves C's `malloc`/`free` -- LLVM-libc's Scudo, or Charmi's Gpa via std.heap.cexport, counted by `env.c_alloc_stats()`; D014 in a dynamic build) [--llvm-libc DIR] [--openssl DIR] (a static executable linked against LLVM-libc, static-PIE (ASLR) unless `--no-pie` / `[build] pie = false`, x86-64/AArch64 Linux only, never glibc or musl; the cache `tools/llvm_libc_build.py` fills; `std.crypto` links the OpenSSL `libcrypto.a` that `tools/openssl_build.py` builds for that libc; D012 when something static builds lack is used: no LLVM-libc, no OpenSSL for the libc in use, `@link("ssl")` / `("dl")`, a function the libc lacks) [--emit-llvm] [--emit-deps PATH] [--stdlib DIR] [-I DIR] [--error-format=short] [--variants] [--no-cache]`. Default `-O0`; no `-O1`/`-O3`. Without FILE every command uses the nearest `charmi.toml`. A build cache (`$XDG_CACHE_HOME/charmi0`: parsed files, the CIR checkers' results per function, objects, whole compiles, each valid only while what it was made from is unchanged) makes a repeated build near-instant and never changes what a compile reports; `--no-cache` or `CHARMI0_NO_CACHE=1` turns it off, `charmi0 cache dir|stats|clean` manages it, `CHARMI0_CACHE_MAX=SIZE` limits it (default 1G).
+- **`charmc build FILE`** `[-o OUT] [-O0|-O2|-Os] [-g|-g0] [--target T] [--main-stack SIZE] [--leak-check[=all]] (live allocations at exit: exit 1; `=all` also C's, needs `--c-malloc=charmi`) [--static|--no-static] [--pie|--no-pie] [--c-malloc=scudo|charmi] (static only: what serves C's `malloc`/`free` -- LLVM-libc's Scudo, or Charmi's Gpa via std.heap.cexport, counted by `env.c_alloc_stats()`; D014 in a dynamic build) [--llvm-libc DIR] [--openssl DIR] (a static executable linked against LLVM-libc, static-PIE (ASLR) unless `--no-pie` / `[build] pie = false`, x86-64/AArch64 Linux only, never glibc or musl; the cache `tools/llvm_libc_build.py` fills; `std.crypto` links the OpenSSL `libcrypto.a` that `tools/openssl_build.py` builds for that libc; D012 when something static builds lack is used: no LLVM-libc, no OpenSSL for the libc in use, `@link("ssl")` / `("dl")`, a function the libc lacks) [--emit-llvm] [--emit-deps PATH] [--stdlib DIR] [-I DIR] [--error-format=short] [--variants] [--no-cache]`. Default `-O0`; no `-O1`/`-O3`. Without FILE every command uses the nearest `charmi.toml`. charmc has no build cache yet (D-625: every compile is a full one, as `--no-cache`); `--no-cache` is accepted, and `charmc cache dir|stats|clean` manages the cache directory (`$XDG_CACHE_HOME/charmi0`).
 - `run FILE [-- args]` exits with the program's status. `check FILE` does everything except codegen and P007. `test FILE|DIR [--filter S] [--exact] [--timeout SECS]` (default 60) runs each test in its own process, with a leak check.
 - **Exit codes:** 0 ok, 1 errors, 2 usage. At most 50 errors shown; warnings never fail. Short format: `file:line:col: error[CODE]: msg`.
 - **Stages:** S, then sema (N/T/C/M), then L/B/P only if sema passed. Fixing errors can reveal new ones.
@@ -694,11 +694,11 @@ test "list" (alloc: Allocator) {
     testing.expect_eq(usize, 1, n)?
 }
 ```
-`charmi0 test` prints `test <module>: "digit ok" ... ok` per test, then `test result: ok. 3 passed; 0 failed; 0 filtered out`. A failure prints a `---- mod: "name" ----` section (e.g. `expect_eq failed: expected 1, actual 2`) and the run exits 1.
+`charmc test` prints `test <module>: "digit ok" ... ok` per test, then `test result: ok. 3 passed; 0 failed; 0 filtered out`. A failure prints a `---- mod: "name" ----` section (e.g. `expect_eq failed: expected 1, actual 2`) and the run exits 1.
 
 **Codes.** Each code is described where it applies above (L/B §5, P §7); the compiler message states it too. Letters: S syntax, N names/imports/visibility, T types, C comptime/interfaces, M macros, L/B linearity/borrows, P no-panic, U unsafe, D driver (D001-D005 read, link, limit, toml, target; D012 static builds: no LLVM-libc, no OpenSSL entry for the libc in use (only when `std.crypto.aes`/`rsa` or `@link("crypto")` is linked), macOS, a function or library (`dl`, `ssl`) they lack; D013 a fact of the target's C headers std needs -- `errno`, the `addchdir` file action, `struct stat` -- cannot be determined; D014 `--c-malloc=charmi` in a dynamic build, `--leak-check=all` without it), I001 internal. Others: N002 duplicate; N003 no such field; N006 `!T` written as a value; T005 assign to immutable; T008 struct literal fields missing/duplicated/unknown; T011 `break`/`continue` outside a loop; T018 cannot infer, const cycle; T025 `break`/`continue` in a `defer` that would run a nested `defer`; T027 bad capture; T029 `break` in a `while` condition; T033-T035 pipeline `_` misuse; C009 comptime eval failed; C010 type argument must be free. Warnings: N013 shadowed module, M005 brace-arg macro used as a comptime value, W001 unused `E!T`.
 
-**Repo tests** (run memory-capped, see CLAUDE.md): `tests/run/**` header directives `// expect-output:` / `expect-exit` / `expect-stderr` / `expect-warning` / `run-args` / `run-stdin` / `run-env` (rerun at `-O2`, `-Os`, `-g`). `tests/reject/*.charmi`: `// expect-error: CODE at line N` (exact match against `check --error-format=short`) plus `// <- CODE` on each offending line. `tests/test/**`: `test` blocks whose `charmi0 test --error-format=short` report must equal `expect-output`. A directory with `charmi.toml` is one package test. `examples/` put the expect block at the END.
+**Repo tests** (run memory-capped, see CLAUDE.md): `tests/run/**` header directives `// expect-output:` / `expect-exit` / `expect-stderr` / `expect-warning` / `run-args` / `run-stdin` / `run-env` (rerun at `-O2`, `-Os`, `-g`). `tests/reject/*.charmi`: `// expect-error: CODE at line N` (exact match against `check --error-format=short`) plus `// <- CODE` on each offending line. `tests/test/**`: `test` blocks whose `charmc test --error-format=short` report must equal `expect-output`. A directory with `charmi.toml` is one package test. `examples/` put the expect block at the END.
 
 ## 11. Pitfalls (each observed)
 - **Newlines:** a line starting with `- * & ( [` starts a new statement (and on one line, such a statement joins the previous one). A `;` is S001.
@@ -711,6 +711,16 @@ test "list" (alloc: Allocator) {
 - A bare `E!T` statement is W001 (a warning). Write `?` or `_ = e`.
 
 ## 12. Not yet implemented (do not use; absent std modules are N009)
-- `add_unchecked` (T015), slice `get_unchecked` (N004), `std.hint`.
-- **5.2** formatter. **5.3** `Vector(N, T)`, SIMD, `std.simd`, `std.arch`, `std.target`, `--cpu`.
-- **Phase 6**: C interop (`@repr(c)`, `@export`, structs across the C ABI, untagged `union`, bindgen, `--link-arg`; FFI today is `extern "c" {..}` only); `std.net`, `std.thread`, `std.sync`, `Send`/`Sync`, `std.fiber`, `std.event`, compress, crypto, json; Windows. **macOS is partial**: anything using `std.sys` (allocators, `Env`, fs) is D005 until 6h.
+- Methods on primitive types such as `x.add_unchecked(y)` (T015); slice `get_unchecked` (N004; `List.get_unchecked` exists).
+- Targets: Linux x86-64 and AArch64; macOS AArch64 builds and links, but its behaviour is unverified on a Mac; no Windows or WebAssembly target.
+- A build cache in charmc (D-625): every compile is a full one.
+
+## 13. Tooling
+`charmc` is one binary for every command (`charmc --help`, `charmc CMD --help`). Get it with `scripts/bootstrap_chain.sh` (builds HEAD's charmc from the Python seed through `bootstrap/chain.txt`; the last line names the binary, `build/chain/head/<hash>/charmc`; docs/bootstrap.md). Run it memory-capped in this repo (CLAUDE.md).
+- **`charmc fmt [--check] [FILE|DIR|-]...`**: the one style (width 100, no options); without a path, the package's roots and `tests/`; `-` filters stdin to stdout. `--check` writes nothing, prints a unified diff per file and exits 1 if any would change; a file that does not parse is left alone (exit 1, the syntax errors on stderr). `// fmt: ignore-file` as the first or last line skips a file. CI runs `charmc fmt --check` over std, examples, tests and charmc: format before committing.
+- **`charmc audit [FILE|DIR|std]`** lists every `unsafe` block / `unsafe fn` (with `[N instances]`, `[unchecked]`, `[made by macro ...]`, `[no SAFETY comment]`) and the FFI surface (externs, `@link`, `@export`, link args, std's `@send`/`@sync` overrides), then a per-package table. `--format=json` for tools; `--deny-unsafe` (D010 outside `[audit] allow_unsafe`, default `["std"]`) and `--require-safety` (D011: put `// SAFETY: why` on or above each `unsafe`) are the CI policy flags.
+- **`charmc bindgen HEADER [-o OUT.charmi] [--link LIB] [--pub] [--allow RE]... [--block RE]... [--clang-arg ARG]... [--target T]`** turns a C header into `extern "c"` declarations, `@repr(c)` types with `comptime` layout checks, and constants; it needs libclang at run time (`CHARMI_LIBCLANG`, else the bindgen wheel of `uv sync --group bindgen`, else the system's). The output is raw (every call `unsafe`) and already formatted; commit it and write safe wrappers by hand (examples/bindings).
+- **`charmc fetch` / `charmc update [NAME]`** lock and fetch git dependencies (§9); **`charmc cache dir|stats|clean`**.
+- **`charmc lsp [--stdio] [--log-file PATH]`** is the language server (LSP 3.17 over stdio; docs/lsp.md): the diagnostics of `charmc check` on the editor's text plus hover, go to definition / declaration, references (across the package's files), highlights, document symbols, completion (members, import paths, reflection, views), signature help, rename, semantic tokens, run-test and unsafe code lenses, and formatting through `charmc fmt`. The VS Code extension in `editors/vscode` starts `charmc lsp` (setting `charmi.server.command`; default `charmc` on `PATH`). In an editor you rarely run it by hand; a script can drive it with `Content-Length`-framed JSON-RPC (tests/lsp/lsp_client.py is a small client).
+
+Idioms: run `fmt` and `check` on save (the editor does both through the language server); keep `unsafe` in small wrappers with a `// SAFETY:` comment and gate packages with `charmc audit --deny-unsafe --require-safety`; regenerate bindings with the same command line (put it in a comment or script beside them) rather than editing them.
