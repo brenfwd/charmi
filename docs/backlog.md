@@ -220,6 +220,11 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   The same rule blocks splitting a large module by moving functions out (8zb item 4b: codegen's vector code mutates
   `Gen.m` and `FnGen.b`), and made 8zb item 4a route every mutation of the new Checker owners through `&mut`
   accessors (D-1376).
+- Arenas moved into a `Checker` and back (8zb item 5, 2026-11-09): `mem.replace(T, &mut x, T.init(alloc))` pairs remain in
+  driver.charmi (15), fmt.charmi (9), macros.charmi (8), lsp (6): each moves an owned arena (Diagnostics, Ast,
+  TokenArena, Resolve) into a struct that owns it for the phase and takes it back, because a struct cannot hold a `&mut`
+  to a caller's value across calls (no struct-lifetime borrows, D-086).  sema.run's repeated list moves went to two
+  generic helpers (`move_list`, `put`).  A view struct with `&mut` fields would remove the rest; blocked by D-086.
 
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
