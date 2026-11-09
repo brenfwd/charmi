@@ -12,7 +12,10 @@ cache, so ``CHARMI_LLVM_LIBC_CACHE`` keeps naming the caller's
 import atexit
 import os
 import shutil
+import sys
 import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools"))
 
 if os.environ.get("CHARMI_UNIT_CACHE_DIR", "") == "":
     if os.environ.get("CHARMI_LLVM_LIBC_CACHE", "") == "":

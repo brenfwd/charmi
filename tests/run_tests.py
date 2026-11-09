@@ -1316,7 +1316,7 @@ def macos_sdk_path() -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
-def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
+def bindgen_modules(case: TestCase, tmp: str, opts: Options) -> tuple[list[str], str]:
     """Run the `// c-bindgen:` directives of ``case`` (phase 6b, D-340):
     the compiler flags that find the generated modules (``-I DIR``), and
     bindgen's output if one failed ("" otherwise)."""
@@ -1364,7 +1364,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             comp.stderr = "the `// c-source:` helper did not compile:\n" + c_error
             failed.append(Build("cc", comp, "", tmp))
         return failed
-    bind_flags, bind_error = bindgen_modules(case, tmp)
+    bind_flags, bind_error = bindgen_modules(case, tmp, opts)
     if bind_error != "":
         failed = []
         for flags in sets:
@@ -1532,7 +1532,7 @@ def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
 
 def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-        bind_flags, bind_error = bindgen_modules(case, tmp)  # phase 6b, D-340
+        bind_flags, bind_error = bindgen_modules(case, tmp, opts)  # phase 6b, D-340
         if bind_error != "":
             return Result(case, FAIL, "the `// c-bindgen:` bindings were not generated:\n" + bind_error)
         if needs_backend(spec.expected):

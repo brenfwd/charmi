@@ -27,15 +27,16 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import harness  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
 
-ROOT = harness.ROOT
 UGLY = "fn main()   i32 {\n  0\n}\n"
 PRETTY = "fn main() i32 {\n    0\n}\n"
 
 
 def charmc() -> str:
-    return os.path.abspath(os.environ.get("CHARMC", "") or harness.charmc_binary())
+    return os.path.abspath(os.environ.get("CHARMC", "") or _compiler.charmc_binary())
 
 
 def run(args: list[str], cwd: str, stdin: str | bytes | None = None, env_extra: dict | None = None,

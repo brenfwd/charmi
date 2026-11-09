@@ -281,3 +281,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   D013; relative `[build] llvm-libc` of a manifest; no `CHARMI_PHASE_TIMES` output (phases.charmi is not wired into the driver:
   the cache counters and phase times of 8zb item 7 cannot be observed); T004 member note in a constructed type's const; the
   printed name of an instance's error set.
+- (M4 port, 2026-11-09) With a fake LLVM-libc (tests/unit/test_static.make_fake_libc) and no / a fake OpenSSL, charmc's static link
+  reports one D012 per libc symbol the libcrypto archive needs (50 errors) before it checks the OpenSSL directory; charmi0 gave
+  the one "no OpenSSL" error.  tests/unit/test_openssl.py LinkTests (6 tests) are expectedFailure.

@@ -2,7 +2,7 @@
 subprocess and speaks real ``Content-Length``-framed JSON-RPC to it.
 
 The server command is ``CHARMI_LSP_SERVER`` (split like a shell word list),
-else the charmc binary tests/charmc/harness.py builds (decisions D-1455)."""
+else HEAD's charmc (tests/compiler.py; decisions D-1455)."""
 
 from __future__ import annotations
 
@@ -31,9 +31,9 @@ def server_argv() -> list[str]:
     cmd = os.environ.get("CHARMI_LSP_SERVER", "")
     if cmd.strip() != "":
         return shlex.split(cmd)
-    sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
-    import harness  # noqa: E402
-    return [harness.charmc_binary(), "lsp"]
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import compiler  # noqa: E402
+    return [compiler.charmc_binary(), "lsp"]
 
 
 def uri_for(name: str) -> str:

@@ -30,7 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import harness  # noqa: E402
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
 
 GOLDEN_DIR = os.path.join(ROOT, "tests", "bindgen")
 CHARMC_GOLDENS = os.path.join(HERE, "goldens", "bindgen")
@@ -65,7 +66,7 @@ def compiler() -> list[str]:
     c = os.environ.get("CHARMC", "")
     if c != "":
         return [os.path.abspath(c)]
-    return [harness.charmc_binary()]
+    return [_compiler.charmc_binary()]
 
 
 def run_cli(args: list[str], env: dict[str, str] | None = None, cwd: str = ROOT) -> subprocess.CompletedProcess:
@@ -73,7 +74,7 @@ def run_cli(args: list[str], env: dict[str, str] | None = None, cwd: str = ROOT)
     if env is not None:
         e.update(env)
     return subprocess.run(compiler() + args, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, timeout=TIMEOUT, preexec_fn=harness.limit_memory)
+                          text=True, timeout=TIMEOUT)
 
 
 def gen(header: str, args: list[str]) -> tuple[str | None, str]:
