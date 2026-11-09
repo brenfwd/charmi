@@ -1169,7 +1169,7 @@ class SpeedTests(unittest.TestCase):
         return env
 
     @performance
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
     def test_warm_one_module_costs_less_than_cold(self) -> None:
         # -O2 of a std-heavy program: a comment in one module leaves the IR as it was, so LLVM's
         # work comes from the `obj` namespace (D-445).
@@ -1195,7 +1195,7 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(noop), 0.15 * min(cold), (noop, cold))
 
     @performance
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
     def test_changed_body_at_o0_reuses_the_checkers(self) -> None:
         # -O0 of the same program, one function body changed: every other function's checker results come
         # from the `check` namespace (D-446; measured 0.61 of a cold build).

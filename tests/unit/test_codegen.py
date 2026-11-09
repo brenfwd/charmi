@@ -197,7 +197,5 @@ class SmokeTests(CodegenTestCase):
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "aarch64-unknown-linux-gnu"', f.read())
 
-
-class RunExecutableTests(CodegenTestCase):
 if __name__ == "__main__":
     unittest.main()

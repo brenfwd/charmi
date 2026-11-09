@@ -59,8 +59,6 @@ EDGE_TEXTS = [
     ("m!{ unclosed", "e014d4955b255e73134634408abc53cdf3b67c4516a51148f4d3bc05a3e9bb47"),
 ]
 
-
-class ImportTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Items 2, 3: the worklists
 

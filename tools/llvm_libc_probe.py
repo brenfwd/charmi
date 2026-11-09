@@ -44,6 +44,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
 
 import cheaders  # noqa: E402  (tools/cheaders.py, stdlib only)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
