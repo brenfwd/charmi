@@ -4235,8 +4235,8 @@ writes anything.  ci.sh then checks every tree with `fmt --check`.
 ## charmc support (phase 8c; D-600..D-607)
 
 Generic primitives in charmc/src/support/, one module each, that the ported stages build on; each mirrors a
-Python behaviour charmi0 relies on and is checked against goldens written by charmi0's Python
-(tests/charmc/gen_support_goldens.py, charmc/testdata/support/).
+Python behaviour charmi0 relies on and is checked against goldens that were written from charmi0's Python
+(charmc/testdata/support/, plain files now).
 
 | module | mirrors |
 |---|---|
@@ -4586,8 +4586,8 @@ charmc/CONVENTIONS.md) is compared with charmi0 case by case by
 * **Bookkeeping**: tests/charmc/port_map.txt (port_map.py) assigns every def
   of charmi0 but lsp/, fmt/, bindgen/ to a slice; tests/charmc/check_port.py
   checks it, the `// port: QUALNAME` lines of charmc (one per row of a done
-  slice), `not_ported("...")` (never a done row), PORTED.md's blobs and the
-  generated charmc/src/usage.charmi (gen_usage.py).
+  slice), `not_ported("...")` (never a done row), PORTED.md's blobs (charmc/src/usage.charmi is a plain
+  source now).
 * **CI**: `charmc-build` (tests/charmc/build.py: build/charmc/<hash>/charmc,
   three kept) and `charmc` (the harness, examples, std.py, check_port.py, the
   hash-seed sample, tests/charmc/hashseed.py); `--charmc-full` adds the full

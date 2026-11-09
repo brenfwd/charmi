@@ -9,7 +9,6 @@
 * every PORTED.md row names a charmi0 module whose file still has the
   recorded git blob (``git hash-object``), a known slice and existing
   charmc files;
-* charmc/src/usage.charmi is charmi0's usage text (gen_usage.py).
 
     uv run python tests/charmc/check_port.py
 """
@@ -24,7 +23,6 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import gen_usage  # noqa: E402
 import harness  # noqa: E402
 import port_map  # noqa: E402
 
@@ -141,8 +139,6 @@ def main(argv: list[str]) -> int:
         done.add("tool")
     ports, stubs = port_lines(charmc_sources())
     problems = check(rows, defs, done, ports, stubs, ported_rows())
-    if gen_usage.main(["--check"]) != 0:
-        problems.append("charmc/src/usage.charmi is stale (tests/charmc/gen_usage.py)")
     for p in problems:
         print("check_port: " + p)
     n_done = sum(1 for r in rows.values() if r[0] in done)

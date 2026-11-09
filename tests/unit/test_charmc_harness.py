@@ -51,9 +51,12 @@ class Normalize(unittest.TestCase):
 
     def test_usage_names_but_not_paths(self):
         from charmi0 import __main__ as cli
-        import gen_usage
+        def charmc_usage(text):
+            for old, new in (("python -m charmi0 ", "charmc "), ("`charmi0 ", "`charmc ")):
+                text = text.replace(old, new)
+            return text
         a = harness.normalize("error: x\n\n" + cli.USAGE)
-        b = harness.normalize("error: x\n\n" + gen_usage.charmc_usage(cli.USAGE))
+        b = harness.normalize("error: x\n\n" + charmc_usage(cli.USAGE))
         self.assertEqual(a, b)
         self.assertIn("usage: <compiler> <command>", a)
         self.assertIn("$XDG_CACHE_HOME/charmi0", a)  # a path keeps its name
