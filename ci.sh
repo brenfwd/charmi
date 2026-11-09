@@ -324,24 +324,23 @@ if [ -z "$quick" ] && [ "$jobs" -gt 1 ]; then
     export CHARMI_JOBSERVER
 fi
 
-# fmt_check: `charmi0 fmt --check` over the formatted trees (phase 5.2,
-# D-311), without the `// expect-compiler: charmc` files: charmi0's
-# formatter is frozen at charmi0-seed-1 (phase 8za, D-1369).
+# fmt_check: `charmc fmt --check` over the formatted trees (phase 5.2,
+# D-311; charmc's formatter since D-1418, the charmc-only files included).
 FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc"
 fmt_check() {
-    # shellcheck disable=SC2086
-    only=$(grep -rl --include='*.charmi' --exclude-dir='.*' --exclude-dir=node_modules \
-        '^// expect-compiler: charmc' $FMT_TREES)
-    if [ -z "$only" ]; then
-        echo "fmt: 0 charmc-only files skipped"
-        # shellcheck disable=SC2086
-        uv run charmi0 fmt --check $FMT_TREES
-        return
+    # charmc's formatter (D-1418): HEAD's charmc, the chain's ($CHARMC) or, in the
+    # charmc-only tier, the charmc-build stage's once it has finished.
+    if [ -z "${CHARMC:-}" ]; then
+        waited=0
+        while [ ! -s "$logs/charmc_build.rc" ] && [ "$waited" -lt 3600 ]; do sleep 2; waited=$((waited + 2)); done
+        if [ "$(cat "$logs/charmc_build.rc" 2>/dev/null)" != "0" ]; then
+            echo "fmt: FAIL: no charmc to format with (the charmc-build stage failed)"
+            return 1
+        fi
+        CHARMC=$(uv run python tests/charmc/harness.py --print-binary)
     fi
-    echo "fmt: $(echo "$only" | wc -l) charmc-only files skipped"
     # shellcheck disable=SC2086
-    grep -rL --include='*.charmi' --exclude-dir='.*' --exclude-dir=node_modules \
-        '^// expect-compiler: charmc' $FMT_TREES | xargs uv run charmi0 fmt --check
+    "$CHARMC" fmt --check $FMT_TREES
 }
 
 stages=""

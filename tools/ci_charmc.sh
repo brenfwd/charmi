@@ -13,7 +13,7 @@
 # The `charmc` stage: the port bookkeeping (check_port.py), the corpus
 # (run_tests.py --compiler parity: check and run at -O0; the dump modes
 # through harness.py), the examples (examples/check.py --compiler parity),
-# the cli cases, charmc's test blocks (`charmi0 test charmc`, 8c), std's tests (std.py, once `test` is ported), and the
+# the cli cases, the tools' goldens (tests/charmc/tooling.py), charmc's test blocks (`charmi0 test charmc`, 8c), std's tests (std.py, once `test` is ported), and the
 # PYTHONHASHSEED sample (hashseed.py; every case with --charmc-full, which
 # sets CHARMC_FULL=1).  Each step prints its seconds; the stage fails if any
 # step fails.
@@ -58,6 +58,8 @@ check)
     step uv run python examples/check.py --compiler parity
     step uv run python tests/charmc/harness.py --suite cli -q
     step uv run python tests/charmc/std.py
+    # charmc's tools (audit, fmt, bindgen, ...) against their goldens, no charmi0 (D-1400, D-1418)
+    step uv run python tests/charmc/tooling.py
     if [ -n "${CHARMC_FULL:-}" ]; then
         step uv run python tests/charmc/hashseed.py --full
     else
