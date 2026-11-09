@@ -25,11 +25,10 @@ Building charmc with charmi0 (`tests/charmc/build.py`) peaks at about 6.2 GB, so
 (about 2 GB, no LLVM, no slot) and build only when you need a binary. A charmc built by charmc (bootstrap
 stage 2) builds charmc in about 2.4 GB.
 
-`./ci.sh` runs its stages and test shards in parallel. Without the charmc stages it peaks at about 5.5 GB, but
-with them the full tier no longer fits 8G (D-1362), so run the full tier as two capped runs, one after the other:
-`CHARMI_CI_CHARMC=0 ./ci.sh`, then `./ci.sh --charmc-only`. `./ci.sh --bootstrap` (stage 2 == stage 3 plus the
-stage-2 corpus, about 9 minutes) also fits 8G. Lower `CHARMI_CI_JOBS` rather than raising the cap on a smaller
-machine.
+`./ci.sh` runs its stages and test shards in parallel, then the charmc stages and the performance stage one at a
+time; the full tier fits one `MemoryMax=8G` run (D-1362, measured 2026-11-09: 49 min on 16 cores). `./ci.sh
+--bootstrap` (stage 2 == stage 3 plus the stage-2 corpus) also fits 8G. Lower `CHARMI_CI_JOBS` rather than raising
+the cap on a smaller machine.
 
 ## Test tiers
 
