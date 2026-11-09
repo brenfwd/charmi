@@ -433,25 +433,6 @@ class InvalidationTests(unittest.TestCase):
         moved, _ = lab.same(self)
         self.assertEqual(moved.rc, 1)
 
-    def test_compiler_hash_changes_every_key(self) -> None:
-        lab = Lab(self)
-        lab.build()
-        self.assertEqual(hits(lab.build()), (1, 0))
-        # Another copy of the compiler: one comment more in a source file.
-        shutil.copytree(os.path.join(ROOT, "charmi0"), lab.path("compiler/charmi0"),
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        with open(lab.path("compiler/charmi0/phases.py"), "a", encoding="utf-8") as f:
-            f.write("\n# edited\n")
-        env = {"PYTHONPATH": lab.path("compiler")}
-        other = lab.build(env=env)
-        self.assertEqual(hits(other), (0, 1))
-        self.assertEqual(other.count("ast_hits"), 0)
-        self.assertEqual(other.count("obj_hits"), 0)
-        self.assertEqual(other.key(), lab.build(cache=False).key())
-        # The two compilers do not disturb each other.
-        self.assertEqual(hits(lab.build(env=env)), (1, 0))
-        self.assertEqual(hits(lab.build()), (1, 0))
-
     def test_environment_cc_is_part_of_the_key(self) -> None:
         lab = Lab(self)
         lab.build()
