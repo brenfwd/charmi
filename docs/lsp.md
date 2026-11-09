@@ -136,7 +136,7 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   resolve imports through the compiler's `resolve.load_module`, so every
   module they import -- the program's own, dependencies' and std's -- is
   parsed through the `ast` namespace of the build cache
-  (`charmi0/buildcache.py`, `$XDG_CACHE_HOME/charmc/ast/`, off with
+  (`charmc/src/buildcache.charmi`, `$XDG_CACHE_HOME/charmc/ast/`, off with
   `CHARMI_NO_CACHE=1`): each analysis unpickles a fresh copy, never one
   another analysis has seen, and the key is the file's path and *text*, so an
   edited buffer never reads a stale entry.  The server reads entries for any
@@ -404,7 +404,7 @@ uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one p
   through `*` (or `DIR/**`), a change of it re-checks, one of `t1.txt` does
   not.
 * `tests/lsp/test_units.py` — in-process: `LineIndex` (surrogate pairs, `\r\n`,
-  clamping), framing over a trickling stream, same diagnostics as `charmi0
+  clamping), framing over a trickling stream, same diagnostics as `charmc
   check` over the whole corpus, index sanity over the corpus, unknown AST/HIR
   node classes, and the `??` / `|>` / topic `_` hovers, definitions,
   highlights and semantic tokens (`CoalesceTest`, `PipeOperatorTest`);

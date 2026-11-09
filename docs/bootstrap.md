@@ -107,7 +107,20 @@ scripts/bootstrap.sh --level O2 --stage1 PATH/TO/previous-seed-charmc --out buil
 If stage 2 and stage 3 match, `build/seed-N/stage3/charmc` is `charmc-seed-N`.  Tag the commit `charmc-seed-N`
 and keep the binary, or its recipe, where the next bootstrap can find it.  The chain is charmi0-seed-1, then
 charmc-seed-2, then charmc-seed-3 and so on.  After that, `charmi0` is needed only to rebuild seed 1 from
-source.  No such seed has been cut yet.
+source.  Seed 2 is cut (D-1374); the next free number is `charmc-seed-3`.
+
+The exact sequence for one seed (11a item 5; the commit `C` is the last one the current last link can build, and
+the one that starts using the new construct is its child):
+
+```
+git tag -a charmc-seed-N C -m "charmc-seed-N: the last commit before <construct>"
+git push origin charmc-seed-N                       # the tag first: other clones fetch it with `git fetch --tags`
+echo charmc-seed-N >> bootstrap/chain.txt           # in the same commit that starts using the construct
+./ci.sh --bootstrap                                 # builds the chain (the new link from the previous one), stage 2 == stage 3
+```
+
+A clone without tags (`git clone --no-tags`, a shallow clone) fails in `scripts/bootstrap_chain.sh` with "unknown
+ref"; `git fetch --tags` fixes it.
 
 ## Packagers
 

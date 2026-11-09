@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test runner for charmi0 (spec 8.4, 10; docs/internals.md "Tests").
+"""Test runner for charmc (spec 8.4, 10; docs/internals.md "Tests").
 
 Test kinds:
 
@@ -32,6 +32,12 @@ Test kinds:
   expects a warning (N013); the set of reported warnings must equal the
   expected set too, and warning lines carry ``// <- CODE`` markers like
   errors (decisions D-106).
+* ``// expect-message: CODE at line N [in FILE]: TEXT`` (run and reject tests;
+  phase 11a, D-1601) checks wording: once the case passes, ``charmc check`` (``build`` when a backend
+  error is expected) renders the diagnostics in the human format and TEXT must be a substring of the
+  diagnostic that has CODE at that line: its message, a label, a note or the help.  Several per case
+  are allowed; each needs a matching ``expect-error`` / ``expect-warning`` line.  Keep a line's place
+  when adding them (the numbers of the other directives count the header).
 * Outside multi-file tests, a ``.charmi`` file is a test only if it has an
   ``// expect-*`` directive (or declares ``pub fn main(``, which without a
   directive is a TEST BUG); other files are helper modules that tests
@@ -129,14 +135,13 @@ MAX_DETAIL_LINES = 60
 PASS = "PASS"
 FAIL = "FAIL"
 TEST_BUG = "TEST BUG"
-# `// expect-compiler: charmc` under charmi0 (phase 8za, D-1366): counted
-# apart, never as a pass.
+# A case that is not run (counted apart, never as a pass).
 SKIP = "SKIP"
 # A case tests/known_failures.txt lists that fails under charmc (D-1374):
 # counted apart, never as a pass; one that passes fails until it is removed.
 XFAIL = "XFAIL"
 KNOWN_FAILURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known_failures.txt")
-# The default compiler: the frozen charmi0.
+# The default compiler: HEAD's charmc from the bootstrap chain.
 
 # Error codes reported only after code generation (`charmc check` stops
 # before it): a reject test expecting one is built instead (D-131).
@@ -151,6 +156,8 @@ BACKEND_CODES = ("P007",)
 DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run|c)-[a-z]+)\s*:(.*)$")
 EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
+# `// expect-message: CODE at line N [in FILE]: TEXT` (phase 11a, D-1601).
+EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
@@ -159,7 +166,7 @@ TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)"
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "c-source", "c-bindgen", "compiler")
 # `// expect-compiler: charmc` (phase 8za, D-1366): a case only the
-# self-hosted charmc passes (language added after charmi0 was frozen at the
+# self-hosted charmc passes (language added after the Python seed charmi0 was frozen at the
 # tag charmi0-seed-1); `charmc` is the only value.
 COMPILER_VALUES = ("charmc",)
 
@@ -191,6 +198,8 @@ class Expectations:
         self.warnings: list[tuple[str, int]] = []
         self.other_warnings: list[tuple[str, str, int]] = []
         self.markers: list[tuple[str, int]] = []  # `// <- CODE` (code, line)
+        # expect-message (file or None for this file, code, line, text).
+        self.messages: list[tuple[str | None, str, int, str]] = []
         self.problems: list[str] = []  # malformed headers (test bugs)
         # Phase 5f (D-263): how a run test's program runs and what its
         # standard error must be.  ``stderr`` None: unchecked; ``stdin``
@@ -359,6 +368,12 @@ def parse_expectations(text: str) -> Expectations:
             else:
                 exp.exit_code = int(em.group(1))
                 exp.has_exit = True
+        elif name == "message":
+            mm = EXPECT_MESSAGE_RE.match(rest)
+            if mm is None or mm.group(4) == "":
+                exp.problems.append(f"line {lineno}: malformed `// expect-message: CODE at line N: TEXT`")
+            else:
+                exp.messages.append((mm.group(3), mm.group(1), int(mm.group(2)), mm.group(4)))
         elif name == "error" or name == "warning":
             here = exp.errors
             elsewhere = exp.other_errors
@@ -1007,6 +1022,16 @@ class CaseSpec:
 
 def load_case(case: TestCase) -> CaseSpec:
     """Read and lint a test's files (OSError if one cannot be read)."""
+    spec = load_case_files(case)
+    for f, code, line, _text in spec.exp.messages:
+        key = (f if f is not None else case.entry, code, line)
+        if key not in spec.expected and key not in spec.warnings:
+            spec.problems.append(f"expect-message {describe_error(key[0], code, line, case.entry)} has no "
+                                 f"matching `// expect-error:` or `// expect-warning:` line")
+    return spec
+
+
+def load_case_files(case: TestCase) -> CaseSpec:
     text = read_source(case.path)
     exp = parse_expectations(text)
     spec = CaseSpec(exp)
@@ -1129,15 +1154,15 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         return r, (r if also else None)
     if case.kind == "run" or case.kind == "test":
         if not also:
-            return run_run_test(case, spec, opts, opts.variants), None
+            return with_messages(case, spec, opts, run_run_test(case, spec, opts, opts.variants)), None
         sets = opts.variants + opts.also_variants
         n = len(opts.variants)
         with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
             builds = compile_variants(case, opts, sets, tmp, None)
             main = judge_variants(case, spec, opts, opts.variants, builds[:n])
             more = judge_variants(case, spec, opts, opts.also_variants, builds[n:])
-        return main, more
-    return run_reject_test(case, spec, opts), None
+        return with_messages(case, spec, opts, main), more
+    return with_messages(case, spec, opts, run_reject_test(case, spec, opts)), None
 
 
 def timed_case(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
@@ -1521,6 +1546,85 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
     if opts.verbose and prog.stdout != "":
         detail = detail + "\nstdout:\n" + clip(prog.stdout)
     return Result(case, PASS, detail)
+
+
+# `error[CODE]: message` and `  --> path:line:col` of the human format (phase 11a).
+HUMAN_HEAD_RE = re.compile(r"^(error|warning)\[([A-Z][0-9]{3})\]: ")
+HUMAN_AT_RE = re.compile(r"^\s*--> (.+?):([0-9]+):([0-9]+)\s*$")
+
+
+class HumanDiag:
+    def __init__(self, severity: str, code: str, text: str) -> None:
+        self.severity = severity
+        self.code = code
+        self.text = text  # the whole block: message, labels, notes, help
+        self.path = ""
+        self.line = 0
+
+
+def parse_human_diagnostics(text: str) -> list[HumanDiag]:
+    """The diagnostics of ``charmc``'s human rendering; a block runs from its
+    `error[CODE]:` line to the next one; its primary span is its first `-->`."""
+    out: list[HumanDiag] = []
+    lines: list[str] = []
+    for raw in text.split("\n") + ["error[X000]: end"]:
+        line = raw.rstrip("\r")
+        m = HUMAN_HEAD_RE.match(line)
+        if m is not None:
+            if len(out) > 0 and out[-1].text == "":
+                out[-1].text = "\n".join(lines)
+            lines = [line]
+            out.append(HumanDiag(m.group(1), m.group(2), ""))
+            continue
+        lines.append(line)
+        if len(out) > 0:
+            at = HUMAN_AT_RE.match(line)
+            if at is not None and out[-1].path == "":
+                out[-1].path = at.group(1)
+                out[-1].line = int(at.group(2))
+    out.pop()
+    return out
+
+
+def message_problems(case: TestCase, spec: CaseSpec, shown: str) -> list[str]:
+    """The ``expect-message`` lines of ``spec`` that the human rendering ``shown`` does not satisfy."""
+    diags = parse_human_diagnostics(shown)
+    msgs: list[str] = []
+    for f, code, line, text in spec.exp.messages:
+        want = f if f is not None else case.entry
+        there = [d for d in diags
+                 if d.code == code and d.line == line and rel_file(d.path, case.root, case.cwd) == want]
+        if len(there) == 0:
+            msgs.append(f"expect-message {describe_error(want, code, line, case.entry)}: no such diagnostic in the "
+                        f"human output")
+        elif not any(text in d.text for d in there):
+            msgs.append(f"expect-message {describe_error(want, code, line, case.entry)}: `{text}` is not in the "
+                        f"diagnostic:\n" + "\n".join(d.text for d in there))
+    return msgs
+
+
+def with_messages(case: TestCase, spec: CaseSpec, opts: Options, r: Result) -> Result:
+    """``r``, unless it passed and the case has `// expect-message:` lines: then one more compile (``check``,
+    or ``build`` when a backend error is expected) renders the diagnostics in the human format and every
+    message text must occur in its diagnostic (the message, a label, a note or the help)."""
+    if r.status != PASS or len(spec.exp.messages) == 0:
+        return r
+    with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+        bind_flags, bind_error = bindgen_modules(case, tmp, opts)
+        if bind_error != "":
+            return Result(case, FAIL, "the `// c-bindgen:` bindings were not generated:\n" + bind_error)
+        if needs_backend(spec.expected):
+            argv = opts.compiler + ["build"] + case.target() + ["-o", os.path.join(tmp, "a.out")]
+        else:
+            argv = opts.compiler + ["check"] + case.target()
+        argv = argv + case.compiler_flags() + bind_flags
+        comp = run_compiler(opts, argv[len(opts.compiler):], opts.compile_timeout, case.cwd)
+    if comp.timed_out or comp.start_error != "":
+        return Result(case, FAIL, comp.start_error or f"compiler timed out after {opts.compile_timeout:g}s")
+    msgs = message_problems(case, spec, comp.stderr)
+    if len(msgs) == 0:
+        return r
+    return Result(case, FAIL, "\n".join(msgs + [f"$ {command_line(argv)}"]))
 
 
 def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
@@ -2014,7 +2118,7 @@ def apply_known(r: "Result", known: dict[str, str]) -> "Result":
 
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
     """`// expect-compiler:` in std/ or charmc/ (phase 8za, D-1366): both stay
-    in the language the frozen charmi0 accepts until a later seed is cut."""
+    in the language the seed accepts until a later seed is cut."""
     out: list[str] = []
     for tree in ("std", "charmc"):
         for dirpath, dirnames, filenames in os.walk(os.path.join(root, tree)):
@@ -2044,7 +2148,7 @@ def print_result(r: Result, verbose: bool) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Run the charmi0 test suite.")
+    ap = argparse.ArgumentParser(description="Run the Charmi test suite.")
     ap.add_argument("-k", dest="filters", action="append", default=[],
                     metavar="SUBSTR", help="only run tests whose path contains SUBSTR (repeatable)")
     ap.add_argument("-v", "--verbose", action="store_true", help="show details for passing tests too")
@@ -2056,8 +2160,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
-                    help="charmc (the default: HEAD's charmc from the bootstrap chain, D-1374), charmi0 (the "
-                         "frozen Python compiler), parity (charmc against charmi0, tests/charmc/harness.py) or a "
+                    help="charmc (the default: HEAD's charmc from the bootstrap chain, D-1374) or a "
                          "compiler command")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
                     help="seconds a test program may run")

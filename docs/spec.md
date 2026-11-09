@@ -26,10 +26,10 @@ Charmi is a compiled systems language with **linear types**, **types as comptime
 
 1. Implement in the order given by the **Checkpoint 1** and **Roadmap** checklists. Do not start a phase until the previous phase's tests pass.
 2. Every language feature lands with tests: at least one program that must compile and run with expected output, and at least one program that must be **rejected** with a specific error code.
-3. Keep `charmi0` simple and boring: plain Python 3.12, standard library plus `llvmlite`. No parser generators. Clarity over speed.
+3. Keep the compiler simple and boring (the seed `charmi0` was plain Python 3.12, standard library plus `llvmlite`; `charmc` is plain Charmi on std). No parser generators. Clarity over speed.
 4. When this spec is ambiguous, choose the simplest rule that preserves the three core guarantees (linearity, no implicit drops, no panics), write it down in `docs/decisions.md`, and continue.
 5. Never weaken a safety guarantee to make a test pass. If something cannot be expressed safely, it goes behind `unsafe`.
-6. Write `charmi0` so its structure can be ported line by line to Charmi later: avoid Python-only tricks (heavy metaprogramming, dynamic attribute access, `eval`).
+6. (History: `charmi0` was written so it could be ported line by line to Charmi, which it was; `charmc` is the compiler that changes now.)
 
 ## 2. Lexical structure and grammar
 
@@ -772,7 +772,7 @@ A package sees its own source roots unprefixed, its direct dependencies by name,
 
 ## 8. Compiler architecture and LLVM lowering
 
-The bootstrap compiler `charmi0` (Python 3.12 + `llvmlite`) and the self-hosted compiler `charmc` (Charmi, LLVM-C via FFI) share one architecture, so porting is mechanical.
+The self-hosted compiler `charmc` (Charmi, LLVM-C via FFI) was ported mechanically from the bootstrap compiler `charmi0` (Python 3.12 + `llvmlite`, deleted from HEAD, kept at the tag `charmi0-seed-1`); they shared one architecture.
 
 ### 8.1 Pipeline
 
@@ -874,7 +874,7 @@ Deterministic output means a build's bytes depend only on its sources, embedded 
 
 `charmc` has no build cache yet (decisions D-625): every compile is a full one, which is what this section requires a cached compile to be indistinguishable from; `charmc cache dir|stats|clean` manage the same directory. The rest of this section describes `charmi0`'s cache, the design `charmc`'s will follow.
 
-`charmi0` keeps a cache so that a build whose inputs have not changed is not compiled again, and a rebuild does not repeat work whose inputs are the same. It is an optimisation only: **a compile with the cache reports the same diagnostics, exits with the same status, writes the same files (executable, `--emit-llvm`, `--emit-obj`, `--emit-deps`) and prints the same output as the same compile without it**, and the output stays deterministic (8.6). The cache holds the results of four kinds of work, in four namespaces below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`):
+`charmi0` kept a cache so that a build whose inputs have not changed is not compiled again, and a rebuild does not repeat work whose inputs are the same. It is an optimisation only: **a compile with the cache reports the same diagnostics, exits with the same status, writes the same files (executable, `--emit-llvm`, `--emit-obj`, `--emit-deps`) and prints the same output as the same compile without it**, and the output stays deterministic (8.6). The cache holds the results of four kinds of work, in four namespaces below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`):
 
 - `ast`: the parser's output for a source file that parsed without a diagnostic, for every root (the program's own modules, dependencies and `std`), keyed by the file's path as given and its text.
 - `obj`: the object file LLVM makes from one LLVM IR text, with the frame sizes it reported (the stack check, 5.5, is judged from them), keyed by the IR text and everything LLVM's output depends on (the optimisation level, `-g`, the target triple, CPU and features, the version of llvmlite).

@@ -145,8 +145,9 @@ collector cost 15-25% of a large compile (D-253).
 
 ## Error codes and where they are reported
 
-The registry is `diagnostics.ERROR_CODES`. Only codes listed there may be
-emitted. The **line** of the primary span is part of the test contract
+The registry is `ERROR_CODES` in charmc/src/codes.charmi (hand-edited, the
+source of truth, D-1600; tests/unit/test_codes.py checks its shape). Only codes
+listed there may be emitted. The **line** of the primary span is part of the test contract
 (`// expect-error: CODE at line N`), so every stage must use these spans:
 
 | Code | Emitted by | Primary span |
@@ -4364,6 +4365,13 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
   D-106): the reported warnings must equal the expected set (run tests are
   built with `--error-format=short`); warning lines carry `// <- N013`
   markers like errors.
+* `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests,
+  D-1601): the wording.  After the case passes, one more `charmc check` (or
+  `build`, for a backend error) prints the human format, and TEXT must be a
+  substring of the diagnostic with that code at that line (message, label,
+  note or help).  Several per case; each needs a matching expect-error or
+  expect-warning.  Later slices test their error texts this way
+  (tests/reject/t022_non_exhaustive.charmi, w001_beside_errors.charmi).
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
   `tests/unit/test_trap_audit.py` is the trap audit (D-125): it compiles
   every `tests/run` program and example in-process and fails on any

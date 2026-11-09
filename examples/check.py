@@ -13,7 +13,7 @@ Usage (from the repo root):  uv run python examples/check.py
   must print the `// expect-output:` block of src/main.charmi; a package with
   an `audit.expected.txt` must also print exactly that for `charmc audit
   --deny-unsafe --require-safety` run in its directory (phase 7b), and a
-  package with a `test.expected.txt` must print exactly that for `charmi0
+  package with a `test.expected.txt` must print exactly that for `charmc
   test` run in its directory (phase 7c).
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
   packages too large for every variant: each is built at -O0 only (no
@@ -29,8 +29,8 @@ Usage (from the repo root):  uv run python examples/check.py
   `--emit-llvm` (its `target triple`) and an executable linked by `zig cc
   -target ...` (its ELF / Mach-O header), against stub libraries for the C
   libraries the host has and the targets lack (libcrypto, libz); nothing
-  cross-built is run here (those compiles are forked from the compile
-  server too, with ``$CC`` set for the link).  Without `zig` on PATH the
+  cross-built is run here (those compiles run with ``$CC`` set for the
+  link).  Without `zig` on PATH the
   cross builds are skipped, and the report says so.
 
 A block ends at the first line that is not a `//` comment or is another
@@ -46,10 +46,8 @@ Each example's builds share one front end: ``charmc build|test --variants
 "-O0;-O2;..." -o DIR`` checks the program once and generates it once per
 flag set, writing what each set's own compile prints and exits with
 (decisions D-098's variants are compared exactly as before); a built
-program runs in the directory ``charmc run`` would run it in.  The
-compiles are forked from a compile server that already imported charmi0
-and llvmlite (tests/forkserver.py), or are ``python -m charmi0`` processes
-where ``os.fork`` is missing or ``CHARMI_NO_FORKSERVER=1``.
+program runs in the directory ``charmc run`` would run it in.  Every compile
+is one charmc process.
 """
 
 import os
@@ -114,9 +112,8 @@ class Outcome:
 
 
 def compile(args, cwd, timeout, tmp, env=None):
-    """``charmi0 ARGS`` in ``cwd``: (exit status, stdout, stderr), forked
-    from the compile server when there is one; ``env`` (a dict) is added to
-    its environment.  A compile still running after ``timeout`` seconds
+    """``charmc ARGS`` in ``cwd``: (exit status, stdout, stderr); ``env`` (a
+    dict) is added to its environment.  A compile still running after ``timeout`` seconds
     raises ``subprocess.TimeoutExpired`` (as ``subprocess.run`` does)."""
     penv = package_env()
     penv.update(env or {})
@@ -134,8 +131,8 @@ def read(path):
 
 
 def variant_results(cmd, target, cwd, tmp):
-    """``charmi0 CMD TARGET --variants VARIANTS -o DIR`` (one front end):
-    per variant, what ``charmi0 CMD TARGET FLAGS`` would print and exit
+    """``charmc CMD TARGET --variants VARIANTS -o DIR`` (one front end):
+    per variant, what ``charmc CMD TARGET FLAGS`` would print and exit
     with, and for ``build`` the executable (None if it was not built)."""
     out_dir = os.path.join(tmp, "variants")
     sets = ";".join(" ".join(f) for f in VARIANTS)
@@ -157,7 +154,7 @@ def variant_results(cmd, target, cwd, tmp):
     return results
 
 
-def run_like_charmi0_run(comp, exe, cwd, env=None):
+def run_like_charmc_run(comp, exe, cwd, env=None):
     """What ``charmc run`` prints and exits with, given its build
     ``comp``: the compiler's diagnostics, then (if it built) the program
     run in ``cwd`` with ``run``'s exit status (128 + N for a signal),
@@ -330,7 +327,7 @@ def check_static(path):
             head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
             if "DYN (Position-Independent" not in head:
                 return "[--static] the executable is not a static-PIE (phase 7f, D-503)"
-        proc = run_like_charmi0_run(comp, exe, ROOT)
+        proc = run_like_charmc_run(comp, exe, ROOT)
         if proc.returncode != 0:
             return f"[--static] exit status {proc.returncode}\n{proc.stderr}"
         if want is not None and proc.stdout != want:
@@ -353,7 +350,7 @@ def check_run(path):
         return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [path], ROOT, tmp)):
-            proc = run_like_charmi0_run(comp, exe, ROOT)
+            proc = run_like_charmc_run(comp, exe, ROOT)
             label = " ".join(flags) if flags else "-O0"
             if proc.returncode != 0:
                 return f"[{label}] exit status {proc.returncode}\n{proc.stderr}"
@@ -363,7 +360,7 @@ def check_run(path):
 
 
 def package_env():
-    """`python -m charmi0` from a package directory needs the repo on PYTHONPATH."""
+    """The environment of a package run: the repo on PYTHONPATH (tools the package calls)."""
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old
@@ -377,7 +374,7 @@ def check_package(pkg_dir):
         return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [], pkg_dir, tmp)):
-            proc = run_like_charmi0_run(comp, exe, pkg_dir, package_env())
+            proc = run_like_charmc_run(comp, exe, pkg_dir, package_env())
             label = " ".join(flags) if flags else "-O0"
             if proc.returncode != 0:
                 return f"[{label}] exit status {proc.returncode}\n{proc.stderr}"

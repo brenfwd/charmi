@@ -178,8 +178,8 @@ if [ -n "$bootstrap" ]; then
 fi
 
 # `--charmc-only` (Phase 8 lanes, 2026-11-07): for a change that touches only
-# charmc/, tests/charmc/, docs/ and the charmc unit tests, every charmi0 stage
-# would re-prove unchanged Python.  This tier runs the charmc stages, the
+# charmc/, tests/charmc/, docs/ and the charmc unit tests, every stage that
+# only exercises the seed and std would re-prove unchanged code.  This tier runs the charmc stages, the
 # charmc unit tests and fmt --check, and refuses (exit 2) when the branch or
 # the working tree changes anything else: those changes need the full tier.
 # master still gets a full run after each charmc push (the coordinator's).
@@ -275,7 +275,7 @@ trap 'stop_all 143' TERM
 # skipped only when CHARMI_SKIP_BINDGEN=1 is set.
 uv run --group bindgen python -c "" || exit 2
 
-# charmi0's build cache (phase 7c, decisions D-286, D-440) lives below
+# charmc's build cache (phase 7c, decisions D-286, D-440) lives below
 # $XDG_CACHE_HOME: this run gets an empty one of its own, shared by its
 # stages and removed with the logs.  uv keeps its own cache, and the
 # VS Code stage (Bun) runs with the caller's XDG_CACHE_HOME.
@@ -375,7 +375,7 @@ fi
 # The charmc stages: started first (t=0) in the charmc-only and quick tiers,
 # where they run beside little else.  In the full tier they run after the
 # parallel stages, one after the other (M3b, D-1362): beside the corpus shards
-# their charmi0 build of charmc (6.2 GB) does not fit the 8G cap.
+# their seed build of charmc (6.2 GB) does not fit the 8G cap.
 charmc_later=""
 if [ -n "$charmc_stages" ]; then
     if [ -n "$charmc_only" ] || [ -n "$quick" ]; then

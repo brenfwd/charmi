@@ -1,4 +1,4 @@
-"""charmi0's unit tests.
+"""The unit tests.
 
 Every unit-test process gets an empty build cache of its own (phase 5i,
 decisions D-286, D-440): ``XDG_CACHE_HOME`` points at a temporary directory,

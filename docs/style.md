@@ -16,11 +16,11 @@ already formatted.
 ## Running it
 
 ```
-charmi0 fmt FILE...           # format in place (an unchanged file is not touched)
-charmi0 fmt DIR               # every .charmi file below DIR
-charmi0 fmt                   # the package around the current directory: [source] roots and tests/
-charmi0 fmt -                 # stdin to stdout
-charmi0 fmt --check DIR       # write nothing; print a diff per file that would change; exit 1 if any
+charmc fmt FILE...           # format in place (an unchanged file is not touched)
+charmc fmt DIR               # every .charmi file below DIR
+charmc fmt                   # the package around the current directory: [source] roots and tests/
+charmc fmt -                 # stdin to stdout
+charmc fmt --check DIR       # write nothing; print a diff per file that would change; exit 1 if any
 ```
 
 `--error-format=human|short` renders the syntax errors of a file that does not

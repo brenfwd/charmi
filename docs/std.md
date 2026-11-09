@@ -47,8 +47,8 @@ counts, a double or foreign free counted in `alloc_stats().bad_frees` (and
 ignored), freed blocks overwritten with `0xdd`.  Use it in tests and CI:
 
 ```
-$ charmi0 run app.charmi                 # platform malloc
-$ charmi0 run --leak-check app.charmi    # correctness allocator
+$ charmc run app.charmi                 # platform malloc
+$ charmc run --leak-check app.charmi    # correctness allocator
 error: 1 allocations (40 bytes) still live at exit
 ```
 
@@ -524,10 +524,10 @@ OS's path is an error when building for that OS.  To build for a Mac from
 Linux, link through `zig cc`:
 
 ```
-CC="zig cc -target aarch64-macos" charmi0 build app.charmi --target aarch64-apple-darwin
-CC="zig cc -target aarch64-linux-gnu.2.35" charmi0 build app.charmi --target aarch64-unknown-linux-gnu
-charmi0 build app.charmi --static --target aarch64-unknown-linux-gnu   # static (LLVM-libc), below
-charmi0 test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
+CC="zig cc -target aarch64-macos" charmc build app.charmi --target aarch64-apple-darwin
+CC="zig cc -target aarch64-linux-gnu.2.35" charmc build app.charmi --target aarch64-unknown-linux-gnu
+charmc build app.charmi --static --target aarch64-unknown-linux-gnu   # static (LLVM-libc), below
+charmc test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
 ```
 
 macOS builds are checked here at the IR, object and link level and against the
@@ -550,7 +550,7 @@ two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
 
 A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
 independent, with no program interpreter and no shared library, so the kernel loads
-it at a random address (ASLR) and an entry charmi0 adds applies its relocations before
+it at a random address (ASLR) and an entry charmc adds applies its relocations before
 LLVM-libc's start-up; its RELRO segment is made read-only before `main`.  `--no-pie`
 (or `[build] pie = false`) makes the non-PIE executable at a fixed address instead.  A
 `--link-arg` object that is not position-independent fails the link (rebuild it with

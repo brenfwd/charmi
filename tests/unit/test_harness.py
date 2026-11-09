@@ -820,5 +820,43 @@ class CorpusLintTests(unittest.TestCase):
         self.assertIn("0 failed, 0 test bugs", buf.getvalue())
 
 
+class ExpectMessageTests(unittest.TestCase):
+    """Phase 11a (D-1601): `// expect-message: CODE at line N [in FILE]: TEXT`."""
+
+    HUMAN = (
+        "warning[W001]: the `E!u32` result is never used\n"
+        "  --> /r/t.charmi:3:5\n"
+        "   = help: handle it with `?` or `match`\n"
+        "\n"
+        "error[T022]: `match` is not exhaustive: pattern `A` is not covered\n"
+        "  --> /r/u.charmi:7:5\n"
+        "   = help: add an arm for `A`\n"
+    )
+
+    def test_parse(self) -> None:
+        exp = rt.parse_expectations(
+            "// expect-message: T022 at line 7: add an arm: or more\n"
+            "// expect-message: T022 at line 7 in u.charmi: pattern `A`\n"
+            "// expect-message: T022 at line 7\n")
+        self.assertEqual(exp.messages, [(None, "T022", 7, "add an arm: or more"), ("u.charmi", "T022", 7, "pattern `A`")])
+        self.assertEqual(len(exp.problems), 1)
+
+    def test_human_blocks(self) -> None:
+        diags = rt.parse_human_diagnostics(self.HUMAN)
+        self.assertEqual([(d.severity, d.code, d.line) for d in diags], [("warning", "W001", 3), ("error", "T022", 7)])
+        self.assertIn("help: add an arm", diags[1].text)
+        self.assertNotIn("add an arm", diags[0].text)
+
+    def test_message_problems(self) -> None:
+        case = rt.TestCase("reject", "/r/t.charmi", "/r")
+        spec = rt.CaseSpec(rt.Expectations())
+        spec.exp.messages = [(None, "W001", 3, "handle it with `?`"), ("u.charmi", "T022", 7, "add an arm for `A`"),
+                             ("u.charmi", "T022", 7, "no such text"), (None, "T001", 1, "x")]
+        problems = rt.message_problems(case, spec, self.HUMAN)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("`no such text` is not in the diagnostic", problems[0])
+        self.assertIn("no such diagnostic", problems[1])
+
+
 if __name__ == "__main__":
     unittest.main()

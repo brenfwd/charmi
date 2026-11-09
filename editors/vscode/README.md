@@ -215,7 +215,7 @@ bun install
 bun run test            # everything below
 bun run test:grammar    # vscode-tmgrammar-test: scope assertions in test/grammar/*.charmi
 bun run test:snap       # vscode-tmgrammar-snap: test/grammar/spec/*.charmi against reviewed .snap files
-bun run test:crosscheck # grammar vs. the real charmi0 lexer on the spec examples, tests/ and test/grammar
+bun run test:crosscheck # grammar vs. the real charmc lexer on the spec examples, tests/ and test/grammar
 bun run typecheck       # tsc --noEmit over src/
 bun run build           # bun build -> dist/extension.js (vscode-languageclient bundled)
 bun run test:unit       # bun test test/unit: launch settings (config.test.ts); the bundle against a
@@ -237,7 +237,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.
   After changing the grammar, review the diff and accept it with
   `bunx vscode-tmgrammar-snap -g syntaxes/charmi.tmLanguage.json -u "test/grammar/spec/*.charmi"`.
-* `test/crosscheck.ts` lexes files with `charmi0.lexer` (through
+* `test/crosscheck.ts` lexes files with charmc's lexer (through
   `test/lex_json.py`, run with uv from the repository root) and checks that
   every lexer token gets a scope of its class (keyword, identifier, number,
   string, char, builtin, punctuation; inside a raw group a rule-6 `Punct`
@@ -256,5 +256,5 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
 
 The snippet and end-to-end tests need a charmc built in this repository
 (`build/dev/charmc` or `build/charmc/<hash>/charmc`, or `CHARMC`); the grammar
-cross-check still lexes with charmi0 (`test/lex_json.py`); the grammar unit and
+cross-check lexes with charmc (`test/lex_json.py`); the grammar unit and
 snapshot tests need only Bun.
