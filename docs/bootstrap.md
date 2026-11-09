@@ -79,7 +79,7 @@ scripts/bootstrap_chain.sh
 in that tag's tree (a `git archive` of the tag, never HEAD's charmi0/) builds that tree's charmc.  Each later tag's
 charmc is built by the previous link's charmc, and the last link builds HEAD's charmc.  Links are cached in
 `build/chain/links/<commit>/` (a tag never changes) and HEAD's charmc in `build/chain/head/<hash>/`.  A cold run
-takes about 6 minutes (the seed 108 s, HEAD 268 s at -O0); a warm one only rebuilds HEAD.  The charmc the chain
+takes about 11.5 minutes (measured 2026-11-09, 11a: the seed 100 s, charmc-seed-2 295 s, HEAD 295 s at -O0, memory-capped, alone on the host); a warm one only rebuilds HEAD.  The charmc the chain
 builds for HEAD is byte-identical to stage 2 of `scripts/bootstrap.sh`, and `./ci.sh --bootstrap` checks that.
 
 The rule: before charmc's source first uses a construct that the last link cannot compile (new syntax, a new
