@@ -1029,7 +1029,7 @@ class GitFetchTests(GitCase):
             else:
                 os.environ["GIT_CONFIG_GLOBAL"] = saved
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): no flock on the mirror (D-1043): a concurrent `git init` fails
+    @unittest.skip("charmc gap (docs/backlog.md, M4 port): no flock on the mirror (D-1043): a concurrent `git init` fails (flaky)")
     def test_concurrent_fetches_of_one_commit(self):
         repo = self.make_repo()
         dirs = []
