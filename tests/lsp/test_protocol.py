@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-from tests.lsp.lsp_client import ROOT, LspClient, ResponseError, frame, uri_for
+from tests.lsp.lsp_client import ROOT, LspClient, ResponseError, frame, server_argv, uri_for
 
 METHOD_NOT_FOUND = -32601
 INVALID_REQUEST = -32600
@@ -30,9 +30,9 @@ class ProtocolTest(unittest.TestCase):
     def test_initialize_advertises_implemented_capabilities(self):
         result = self.c.initialize()
         caps = result["capabilities"]
-        self.assertEqual(result["serverInfo"]["name"], "charmi0-lsp")
-        # The server runs on charmi0, frozen at the seed tag (phase 8za).
-        self.assertEqual(result["serverInfo"]["version"], "charmi0-seed-1")
+        # `charmc lsp` (decisions D-1450).
+        self.assertEqual(result["serverInfo"]["name"], "charmc-lsp")
+        self.assertEqual(result["serverInfo"]["version"], "0.1.0")
         self.assertEqual(caps["positionEncoding"], "utf-16")
         sync = caps["textDocumentSync"]
         self.assertTrue(sync["openClose"])
@@ -178,11 +178,10 @@ class ProtocolTest(unittest.TestCase):
         self.c.proc.stdin.close()
         self.assertEqual(self.c.wait_exit(), 1)
 
-    def test_launcher_from_another_directory(self):
-        """`python <repo>/charmi0/lsp/launch.py` works from any cwd."""
+    def test_launch_from_another_directory(self):
+        """`charmc lsp --stdio` works from any cwd."""
         self.c.close()
-        launcher = os.path.join(ROOT, "charmi0", "lsp", "launch.py")
-        self.c = LspClient(argv=[sys.executable, launcher, "--stdio"], cwd=tempfile.gettempdir())
+        self.c = LspClient(argv=server_argv() + ["--stdio"], cwd=tempfile.gettempdir())
         self.c.initialize()
         diags = self.c.open(uri_for("launch.charmi"), "pub fn main() i32 { nope }\n")
         self.assertEqual([d["code"] for d in diags], ["N001"])
@@ -206,10 +205,10 @@ class ProtocolTest(unittest.TestCase):
 
     def test_version_flag(self):
         self.c.close()
-        out = subprocess.run([sys.executable, "-m", "charmi0.lsp", "--version"], cwd=ROOT,
+        out = subprocess.run(server_argv() + ["--version"], cwd=ROOT,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(out.returncode, 0)
-        self.assertIn(b"charmi0-lsp", out.stdout)
+        self.assertEqual(out.stdout, b"charmc-lsp 0.1.0\n")
 
     def test_did_close_clears_diagnostics(self):
         self.c.initialize()
@@ -220,18 +219,14 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.c.diagnostics_for(uri), [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
-    def test_charmc_only_file_gets_an_info_diagnostic(self):
-        # A `// expect-compiler: charmc` file (phase 8za): one information
-        # diagnostic on that line, and the file is still analysed (N001).
+    def test_charmc_only_file_is_analysed_like_any_other(self):
+        # A `// expect-compiler: charmc` file: the server is charmc, so the
+        # charmi0 server's information diagnostic is gone (D-1450).
         self.c.initialize()
         uri = uri_for("only.charmi")
         diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")
-        info = [d for d in diags if d.get("severity") == 3]
-        self.assertEqual(len(info), 1, diags)
-        self.assertIn("charmc-only file", info[0]["message"])
-        self.assertIn("charmi0-seed-1", info[0]["message"])
-        self.assertEqual(info[0]["range"]["start"]["line"], 0)
-        self.assertIn("N001", [d.get("code") for d in diags])
+        self.assertEqual([d.get("code") for d in diags], ["N001"])
+        self.assertEqual(diags[0]["source"], "charmc")
         diags = self.c.open(uri_for("plain.charmi"), "pub fn main() i32 { 0 }\n")
         self.assertEqual(diags, [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)

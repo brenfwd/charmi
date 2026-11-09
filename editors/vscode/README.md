@@ -51,9 +51,8 @@ language of this repository:
   grammar), whether a `)` closed a call (`enum(T)` and heads are handled;
   other non-call `) {` would open a region), and a head whose first `{` is a
   block inside the head (`if { a } == b {`).
-* **Language server** client for `python -m charmi0.lsp` (see
-  `docs/lsp.md`; it runs on `charmi0`, frozen at `charmi0-seed-1`, so language
-  added later in `charmc` is not understood): diagnostics exactly as `charmi0 check`
+* **Language server** client for `charmc lsp` (see `docs/lsp.md`):
+  diagnostics exactly as `charmc check`
   reports them (with error codes and related locations), hover with types and
   linear/free kinds, go to definition, references, rename, document symbols,
   completion (including members after `.`, and module paths and item names
@@ -70,19 +69,19 @@ language of this repository:
   not; `Tokens`, `Ast(K)` and the other built-in types of macros hover with
   their fields and methods, `.` after a code value completes its API, and
   `Ast(.` / `.parse(.` complete the `AstKind`s.  `test` blocks (phase 5a)
-  are checked like `charmi0 check` checks them; hover on a test shows its
+  are checked like `charmc check` checks them; hover on a test shows its
   error set and docs, `testing.` completes std.testing's API, `u32.` / `T.`
   complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
   **Run test** code lens (the first one also **Run all tests**), which runs
-  `charmi0 test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
+  `charmc test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
 * **Unsafe code lens** (phase 7b): a file with `unsafe` blocks, `unsafe fn`s
   or macros whose expansion makes `unsafe` gets an *N unsafe (M macro-made)*
-  lens on its first line (the sites `charmi0 audit` lists), which runs
-  `charmi0 audit FILE` in a *Charmi Audit* terminal; hover on such a macro
+  lens on its first line (the sites `charmc audit` lists), which runs
+  `charmc audit FILE` in a *Charmi Audit* terminal; hover on such a macro
   call names the macro and its definition.
 * **Formatting** (phase 5.2): *Format Document*, *Format Selection* and
   format on save (on by default) through the language server, in
-  `charmi0 fmt`'s style -- see *Formatting* below.
+  `charmc fmt`'s style -- see *Formatting* below.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
@@ -106,8 +105,8 @@ code --install-extension charmi-0.1.0.vsix
 ```
 
 (or *Extensions: Install from VSIX...* in the command palette). The language
-server itself needs [uv](https://docs.astral.sh/uv/) and a checkout of this
-repository; nothing else is installed.
+server is `charmc lsp`: put `charmc` on `PATH` (or in `~/.local/bin`), or open
+a charmi checkout in which charmc is built; nothing else is installed.
 
 `bun run package` is the supported way to package: it builds
 `dist/extension.js` first and then runs `vsce package --no-dependencies
@@ -118,37 +117,30 @@ is a build output (not committed), there is deliberately no
 not need), and without `--no-dependencies` vsce calls npm to list
 dependencies (vscode-languageclient is bundled, so there are none to ship).
 
-Then **open the charmi repository (or any folder inside it) as the workspace**
-and open a `.charmi` file. The extension starts the server with
+Then open a `.charmi` file. The extension starts the server with
 
 ```sh
-uv run --project ${workspaceFolder} python -m charmi0.lsp      # in ${workspaceFolder}
+charmc lsp      # in ${workspaceFolder}
 ```
 
-where `${workspaceFolder}` is the root of the charmi checkout: the workspace
-folder itself, or the checkout that contains it (or that contains the active
-file). The server must run from the repository root, because `charmi0` is
-imported from the working directory.
-
-With the default `charmi.server.args`, nothing is launched when no workspace
-folder or active file is inside a charmi checkout (a folder containing
-`charmi0/`): `uv run --project` would otherwise create a `.venv` and `uv.lock`
-in that unrelated project and then fail. You get a notification instead; to
-edit `.charmi` files elsewhere, point `charmi.server.args` at your checkout
-(see the `launch.py` example below).
+where `charmc` is found on `PATH`, else in `~/.local/bin`, else as the newest
+build of the charmi checkout around the workspace (`build/dev/charmc` or
+`build/charmc/<hash>/charmc`; decisions D-1458). If none is found you get a
+notification and nothing is launched; set `charmi.server.command` to the
+binary's path.
 
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `charmi.server.enable` | `true` | start the language server (highlighting and snippets work without it) |
-| `charmi.server.command` | `"uv"` | executable; a bare name is looked up on `PATH`, and for `uv` also in `~/.local/bin` and `~/.cargo/bin` |
-| `charmi.server.args` | `["run", "--project", "${workspaceFolder}", "python", "-m", "charmi0.lsp"]` | its arguments |
+| `charmi.server.command` | `"charmc"` | executable; a bare name is looked up on `PATH`, and for `charmc` also in `~/.local/bin` and the checkout's builds |
+| `charmi.server.args` | `["lsp"]` | its arguments |
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
-| `charmi.audit.command` | `"uv run --project ${workspaceFolder} charmi0 audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
-| `charmi.test.command` | `"uv run --project ${workspaceFolder} charmi0 test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
+| `charmi.audit.command` | `"charmc audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
+| `charmi.test.command` | `"charmc test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
 `command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
 `${workspaceFolderBasename}`, `${userHome}`, `${pathSeparator}` and
@@ -157,13 +149,9 @@ edit `.charmi` files elsewhere, point `charmi.server.args` at your checkout
 Examples:
 
 ```jsonc
-// a specific interpreter, no uv
-"charmi.server.command": "/path/to/charmi/.venv/bin/python",
-"charmi.server.args": ["-m", "charmi0.lsp"],
-"charmi.server.cwd": "/path/to/charmi",
-
-// a checkout that is not the workspace (launch.py works from any directory)
-"charmi.server.args": ["run", "--project", "/path/to/charmi", "python", "/path/to/charmi/charmi0/lsp/launch.py"],
+// a specific charmc, with a server log
+"charmi.server.command": "/path/to/charmi/build/dev/charmc",
+"charmi.server.args": ["lsp", "--log-file", "/tmp/charmc-lsp.log"],
 
 // underline everything the server marks linear
 "editor.semanticTokenColorCustomizations": {
@@ -174,7 +162,7 @@ Examples:
 ## Formatting
 
 The language server formats Charmi in the one canonical style of
-`charmi0 fmt` (docs/style.md; phase 5.2): VS Code's own **Format Document**
+`charmc fmt` (docs/style.md; phase 5.2): VS Code's own **Format Document**
 and **Format Selection** (which formats the whole top-level items the
 selection touches) use it, and the extension turns **format on save** on
 for Charmi files by default, together with 4-space indentation:
@@ -231,8 +219,8 @@ bun run test:crosscheck # grammar vs. the real charmi0 lexer on the spec example
 bun run typecheck       # tsc --noEmit over src/
 bun run build           # bun build -> dist/extension.js (vscode-languageclient bundled)
 bun run test:unit       # bun test test/unit: launch settings (config.test.ts); the bundle against a
-                        # mocked vscode API with a fake server and with the real python -m charmi0.lsp
-                        # (bundle.test.ts); snippets expanded and compiled by charmi0 check
+                        # mocked vscode API with a fake server and with the real charmc lsp
+                        # (bundle.test.ts); snippets expanded and compiled by charmc check
                         # (snippets.test.ts); manifest + language configuration (manifest.test.ts);
                         # every lexer/spec keyword highlighted (grammar-keywords.test.ts)
 bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
@@ -258,7 +246,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   (`///` a doc comment), and that nothing valid is marked invalid. It covers
   the spec examples and every `.charmi` file under `tests/`, so new compiler
   tests exercise the grammar automatically.
-* The language server's own tests: `uv run python -m unittest discover -s tests/lsp -t .`
+* The language server's own tests: `uv run python tests/run_lsp.py` (CHARMI_LSP_SERVER selects the server command)
   from the repository root (see `docs/lsp.md`).
 * `CHARMI_VSCODE_SKIP_REAL_SERVER=1 bun run test:unit` skips the end-to-end
   test against the real server.
@@ -266,5 +254,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   F5 (*Run Charmi extension*, `.vscode/launch.json`): it builds the bundle and
   opens the repository in an Extension Development Host.
 
-The unit and integration tests need `uv` and this repository (they run
-`charmi0`); the grammar unit and snapshot tests need only Bun.
+The snippet and end-to-end tests need a charmc built in this repository
+(`build/dev/charmc` or `build/charmc/<hash>/charmc`, or `CHARMC`); the grammar
+cross-check still lexes with charmi0 (`test/lex_json.py`); the grammar unit and
+snapshot tests need only Bun.

@@ -36,7 +36,7 @@ class W001Test(unittest.TestCase):
         self.assertEqual([d["code"] for d in diags], ["W001"], diags)
         d = diags[0]
         self.assertEqual(d["severity"], 2)
-        self.assertEqual(d["source"], "charmi0")
+        self.assertEqual(d["source"], "charmc")
         self.assertEqual(d["range"]["start"], {"line": 5, "character": 4})
         self.assertEqual(d["range"]["end"], {"line": 5, "character": 14})
         self.assertIn("never used", d["message"] + str(d.get("relatedInformation", "")))

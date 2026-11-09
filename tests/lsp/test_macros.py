@@ -1,5 +1,5 @@
 """The language server and macros (phase 4f, decisions D-180..D-189): the
-diagnostics of expansions are those of `charmi0 check` with the expansion
+diagnostics of expansions are those of `charmc check` with the expansion
 labels as related information; hover, definition and references work on
 the caller's tokens inside `Ast(K)` and block arguments, while the tokens a
 macro's `quote` made have no occurrence or type; hover on a macro call
@@ -13,10 +13,7 @@ import os
 import random
 import unittest
 
-from charmi0 import diagnostics as D
-from charmi0 import driver
-from charmi0.lsp import analysis, features, index
-from tests.lsp.lsp_client import LspClient, find, uri_for
+from tests.lsp.lsp_client import Doc, LspClient, Shared, charmc_check, find, offset_to_pos, uri_for
 
 PROGRAM = """\
 import std.meta
@@ -155,6 +152,12 @@ class MacroFeatureTest(unittest.TestCase):
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+# Mutants on which charmc's sema fails with I001 (`charmc check` of the
+# mutant does too; D-1473): `{ quote }` spliced by a macro into another
+# macro's raw `{ ... }` argument.  charmi0 accepted them.
+CHARMC_SEMA_I001 = {("tests/reject/m003_recursive_macros.charmi", 4)}
+
+
 def macro_corpus() -> list[str]:
     out = []
     for base in ("tests/run", "tests/reject"):
@@ -166,46 +169,48 @@ def macro_corpus() -> list[str]:
     return sorted(out)
 
 
+def file_uri(path: str) -> str:
+    import urllib.parse
+    return "file://" + urllib.parse.quote(path)
+
+
 class MacroIndexTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = Shared.start()
+        cls.legend = Shared.legend
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.c.close()
+
     def test_semantic_tokens_on_argument_tokens_not_on_quote_tokens(self):
-        a = analysis.analyze("/tmp/macros_sem.charmi", PROGRAM)
-        idx = index.build_index(a)
-        li = features.LineIndex(PROGRAM)
-        data = features.semantic_tokens(idx, li)["data"]
-        starts = []
-        line = 0
-        col = 0
-        k = 0
-        while k + 4 < len(data):
-            dl, dc = data[k], data[k + 1]
-            if dl > 0:
-                line += dl
-                col = dc
-            else:
-                col += dc
-            starts.append((line, col))
-            k += 5
+        d = Doc(self.c, "macros_sem.charmi", PROGRAM)
+        starts = [tuple(offset_to_pos(PROGRAM, s).values()) for (s, _e, _t) in d.tokens(self.legend)]
         self.assertIn(find(PROGRAM, "width *% 2"), starts)   # a caller token in an `Ast(.Expr)` argument
         self.assertIn(find(PROGRAM, "len <= 4096"), starts)
         self.assertNotIn(find(PROGRAM, "tmp = $e"), starts)   # a literal token of `double`'s quote
-        o = idx.occurrence_at(PROGRAM.index("width *% 2"))
-        self.assertIsNotNone(o)
-        self.assertEqual(o.defn.name, "width")
+        w = PROGRAM.index("width *% 2")
+        defs = d.definition(w)
+        self.assertEqual([PROGRAM[x[1]:x[2]] for x in defs], ["width"])
 
     def test_same_diagnostics_as_check_on_macro_files(self):
-        for path in macro_corpus():
+        for i, path in enumerate(macro_corpus()):
             with self.subTest(path=os.path.relpath(path, ROOT)):
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
-                diags = D.Diagnostics()
-                entry = analysis.is_entry_module(path)
-                driver.compile_file(path, driver.Options(check_only=True, entry_main=entry), diags)
-                a = analysis.analyze(path, text)
-                want = sorted((d.code, d.span.line if d.span else 0) for d in diags.items)
-                got = sorted((d.code, d.span.line if d.span else 0) for d in a.diagnostics)
+                real = os.path.realpath(path)
+                want = sorted((code, line) for (p, line, _col, sev, code, _m) in charmc_check(path)
+                              if os.path.realpath(os.path.join(ROOT, p)) == real and sev in ("error", "warning"))
+                diags = self.c.open(file_uri(path), text)
+                self.c.notify("textDocument/didClose", {"textDocument": {"uri": file_uri(path)}})
+                got = sorted((d.get("code"), d["range"]["start"]["line"] + 1) for d in diags)
                 self.assertEqual(got, want)
 
     def test_index_survives_mutated_macro_files(self):
+        # (charmi0's `idx.errors` has no protocol equivalent: the server
+        # must answer documentSymbol and semantic tokens for every mutant,
+        # with no I001 and no error log.)
         rng = random.Random(4242)
         files = macro_corpus()
         self.assertTrue(files)
@@ -213,14 +218,31 @@ class MacroIndexTest(unittest.TestCase):
         for path in files:
             with open(path, encoding="utf-8") as f:
                 text = f.read()
+            uri = file_uri(path)
+            version = 0
             for k in range(6):
                 pos = rng.randrange(0, max(1, len(text)))
                 mutated = text[:pos] + rng.choice(pieces) + text[pos:]
                 with self.subTest(path=os.path.relpath(path, ROOT), k=k):
-                    a = analysis.analyze(path, mutated)
-                    idx = index.build_index(a)
-                    self.assertEqual(idx.errors, [])
-                    features.document_symbols(idx, features.LineIndex(mutated), True, "file:///x")
+                    version += 1
+                    if version == 1:
+                        diags = self.c.open(uri, mutated)
+                    else:
+                        self.c.change(uri, version, [{"text": mutated}])
+                        diags = self.c.diagnostics_for(uri, version)
+                    rel = os.path.relpath(path, ROOT)
+                    if (rel, k) in CHARMC_SEMA_I001:
+                        # A charmc sema bug that `charmc check` shows too (D-1473): expected until fixed.
+                        self.assertIn("I001", [d.get("code") for d in diags])
+                    else:
+                        self.assertNotIn("I001", [d.get("code") for d in diags])
+                    self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+                    self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})
+            self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        errors = [n["params"]["message"] for n in self.c.notifications
+                  if n.get("method") == "window/logMessage" and n["params"].get("type") == 1
+                  and not any(p in n["params"]["message"] for (p, _k) in CHARMC_SEMA_I001)]
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

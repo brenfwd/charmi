@@ -36,7 +36,7 @@ describe("package.json", () => {
     expect(cmds).toEqual(["charmi.audit", "charmi.restartServer", "charmi.runTest", "charmi.runTests",
       "charmi.showServerOutput"]);
     expect(pkg.contributes.configuration.properties["charmi.test.command"].default).toBe(
-      "uv run --project ${workspaceFolder} charmi0 test",
+      "charmc test",
     );
     expect(pkg.activationEvents).toContain("onLanguage:charmi");
     // Phase 5.2 (decisions D-314): the server formats; VS Code's own "Format
@@ -55,8 +55,8 @@ describe("package.json", () => {
   });
 
   test("the server's semantic token modifiers are declared or standard", () => {
-    const src = fs.readFileSync(path.join(ROOT, "..", "..", "charmi0", "lsp", "features.py"), "utf8");
-    const m = /TOKEN_MODIFIERS\s*=\s*\[([^\]]*)\]/.exec(src);
+    const src = fs.readFileSync(path.join(ROOT, "..", "..", "charmc", "src", "lsp", "features.charmi"), "utf8");
+    const m = /TOKEN_MODIFIERS: \[\d+\]\[\]u8 = \[([^\]]*)\]/.exec(src);
     if (m === null) return; // server not present / legend moved: nothing to compare
     const standard = new Set(["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async",
       "modification", "documentation", "defaultLibrary"]);

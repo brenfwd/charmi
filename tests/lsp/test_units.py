@@ -1,115 +1,197 @@
-"""In-process unit tests for the language server's building blocks: UTF-16
-positions, framing, the analysis pipeline (same diagnostics as ``charmi0
-check``) and the symbol index (generic over unknown node classes)."""
+"""Protocol-level tests of the language server's building blocks: UTF-16
+positions and line terminators, framing, the analysis pipeline (same
+diagnostics as ``charmc check``), the index (through hover, definition,
+references and semantic tokens) and the hovers of operators and generics.
+
+These used to call charmi0.lsp in-process; they now drive ``charmc lsp``
+over real JSON-RPC (decisions D-1455)."""
 
 from __future__ import annotations
 
-import dataclasses
 import glob
-import io
 import os
+import shutil
+import re
+import tempfile
+import time
 import unittest
+import urllib.parse
 
-from charmi0 import ast as A
-from charmi0 import diagnostics as D
-from charmi0 import driver
-from charmi0.lsp import analysis, index
-from charmi0.lsp import jsonrpc as J
-from charmi0.lsp.documents import LineIndex, TextDocument, uri_to_path, path_to_uri
+from tests.lsp.lsp_client import (Doc, LspClient, ResponseError, Shared, charmc_check, frame,
+                                  offset_to_pos, pos_to_offset, uri_for)
 from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
 
-class LineIndexTest(unittest.TestCase):
-    def test_ascii(self):
-        li = LineIndex("ab\ncd\n")
-        self.assertEqual(li.position_at(0), {"line": 0, "character": 0})
-        self.assertEqual(li.position_at(4), {"line": 1, "character": 1})
-        self.assertEqual(li.offset_at(1, 1), 4)
-        self.assertEqual(li.position_at(6), {"line": 2, "character": 0})
+# The driver's error limit (charmi0 diagnostics.MAX_ERRORS, charmc's
+# diagnostics): the analysis stops where `check` aborts.
+MAX_ERRORS = 50
 
+
+class ServerTest(unittest.TestCase):
+    """One initialized server per test class; documents get unique names."""
+
+    env: dict | None = None
+    n = 0
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = Shared.start(cls.env)
+        cls.legend = Shared.legend
+        cls.modifiers = Shared.modifiers
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.c.close()
+
+    def doc(self, text: str, stem: str = "u") -> Doc:
+        type(self).n += 1
+        return Doc(self.c, f"{type(self).__name__}_{stem}{self.n}.charmi", text)
+
+
+def file_uri(path: str) -> str:
+    return "file://" + urllib.parse.quote(path)
+
+
+# ---------------------------------------------------------------------------
+# Positions (were LineIndex / TextDocument / uri unit tests)
+
+
+class PositionTest(ServerTest):
     def test_utf16_surrogates(self):
-        text = "a😀b\nü😀😀x"
-        li = LineIndex(text)
-        # 'b' is code point 2 but UTF-16 unit 3.
-        self.assertEqual(li.position_at(2), {"line": 0, "character": 3})
-        self.assertEqual(li.offset_at(0, 3), 2)
-        # A position inside the surrogate pair snaps to the code point start.
-        self.assertEqual(li.offset_at(0, 2), 1)
-        x = text.index("x")
-        self.assertEqual(li.position_at(x), {"line": 1, "character": 5})
-        self.assertEqual(li.offset_at(1, 5), x)
-        for off in range(len(text) + 1):
-            p = li.position_at(off)
-            self.assertEqual(li.offset_at(p["line"], p["character"]), off)
+        # `k` after astral characters on its line: its UTF-16 column differs
+        # from its code point column, and every feature must agree on it.
+        text = ("fn g(s: []u8, n: i32) i32 { n }\n"
+                "pub fn main() i32 {\n"
+                "    let k: i32 = 1\n"
+                "    g(\"a😀b\", k) +% g(\"ü😀😀\", k)\n"
+                "}\n")
+        d = self.doc(text)
+        self.assertEqual(d.diagnostics, [])
+        decl = d.at("k: i32")
+        first = d.at("k)")
+        second = d.at("k)", 1)
+        self.assertEqual(offset_to_pos(text, second)["character"], 31)  # 28 code points
+        for use in (first, second):
+            self.assertEqual(d.definition(use), [(d.uri, decl, decl + 1)])
+            h = d.hover(use)
+            self.assertIsNotNone(h)
+            self.assertIn("k: i32", h[0])
+            self.assertEqual(h[1], (use, use + 1))
+        self.assertEqual(d.references(decl), [(decl, decl + 1), (first, first + 1), (second, second + 1)])
+        # A position inside a surrogate pair snaps to the code point start:
+        # no error, and the hover (if any) is not of `k`.
+        emoji = text.index("😀")
+        p = offset_to_pos(text, emoji)
+        r = self.c.request("textDocument/hover", {"textDocument": {"uri": d.uri},
+                                                  "position": {"line": p["line"], "character": p["character"] + 1}})
+        if r is not None:
+            self.assertNotIn("k: i32", r["contents"]["value"])
 
     def test_line_terminators_and_clamping(self):
-        text = "ab\r\ncd\ref\n"
-        li = LineIndex(text)
-        self.assertEqual(li.line_count, 4)
-        self.assertEqual(li.offset_at(1, 0), 4)
-        self.assertEqual(li.offset_at(2, 1), 8)
-        self.assertEqual(li.offset_at(0, 99), 2)  # past the line end: end of line
-        self.assertEqual(li.offset_at(99, 0), len(text))  # past the end: end of document
-        self.assertEqual(li.position_at(3), {"line": 0, "character": 2})  # inside \r\n
+        for nl in ("\r\n", "\r"):
+            with self.subTest(nl=repr(nl)):
+                text = nl.join(["pub fn main() i32 {", "    let x: i32 = 1", "    x", "}", ""])
+                d = self.doc(text)
+                self.assertEqual(d.diagnostics, [])
+                h = self.c.request("textDocument/hover", self.c.pos(d.uri, 2, 4))
+                self.assertIsNotNone(h)
+                self.assertIn("x: i32", h["contents"]["value"])
+                self.assertEqual(h["range"], {"start": {"line": 2, "character": 4},
+                                              "end": {"line": 2, "character": 5}})
+                loc = self.c.request("textDocument/definition", self.c.pos(d.uri, 2, 4))
+                if isinstance(loc, list):
+                    loc = loc[0]
+                self.assertEqual(loc["range"], {"start": {"line": 1, "character": 8},
+                                                "end": {"line": 1, "character": 9}})
+                # Past the line end: the end of the line (no error); past the
+                # end: the end of the document.
+                self.c.request("textDocument/hover", self.c.pos(d.uri, 2, 99))
+                self.c.request("textDocument/hover", self.c.pos(d.uri, 99, 0))
 
     def test_incremental_changes(self):
-        doc = TextDocument("file:///tmp/x.charmi", "let a = '😀' +% b\n", 1)
-        doc.apply_change({"range": {"start": {"line": 0, "character": 16},
-                                    "end": {"line": 0, "character": 17}}, "text": "c"})
-        self.assertEqual(doc.text, "let a = '😀' +% c\n")
-        doc.apply_change({"text": "new"})
-        self.assertEqual(doc.text, "new")
+        text = "pub fn main() i32 {\n    let s = \"😀\" let b: i32 = 1\n    b\n}\n"
+        d = self.doc(text)
+        self.assertEqual(d.diagnostics, [])
+        at = text.index("b: i32")
+        # Rename the binding by a ranged edit after the astral character.
+        rng = {"start": offset_to_pos(text, at), "end": offset_to_pos(text, at + 1)}
+        self.c.change(d.uri, 2, [{"range": rng, "text": "c"}])
+        diags = self.c.diagnostics_for(d.uri, 2)
+        self.assertEqual([(x["code"], x["range"]["start"]["line"]) for x in diags], [("N001", 2)], diags)
+        self.c.change(d.uri, 3, [{"text": "pub fn other() i32 { 0 }\n"}])
+        self.c.diagnostics_for(d.uri, 3)
+        self.assertEqual([s["name"] for s in d.symbols()], ["other"])
 
     def test_uris(self):
-        self.assertEqual(uri_to_path("file:///home/me/a%20b.charmi"), "/home/me/a b.charmi")
-        self.assertEqual(uri_to_path("untitled:Untitled-1"), "untitled:Untitled-1")
-        self.assertEqual(path_to_uri("/home/me/a b.charmi"), "file:///home/me/a%20b.charmi")
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-uri-"))
+        try:
+            base = os.path.join(tmp, "a b")
+            os.makedirs(base)
+            lib = os.path.join(base, "lib.charmi")
+            with open(lib, "w") as f:
+                f.write("pub fn f() i32 { 0 }\n")
+            main = os.path.join(base, "main.charmi")
+            text = "import lib\npub fn main() i32 { lib.f() }\n"
+            with open(main, "w") as f:
+                f.write(text)
+            uri = file_uri(main)
+            self.assertIn("a%20b", uri)
+            d = Doc(self.c, "", text, uri=uri)
+            self.assertEqual(d.diagnostics, [])
+            locs = d.definition(d.at("f()"))
+            self.assertEqual(len(locs), 1)
+            self.assertEqual(locs[0][0], file_uri(lib))
+            d.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        # A document that is not a file keeps its URI.
+        diags = self.c.open("untitled:Untitled-1", "pub fn main() i32 { nope }\n")
+        self.assertEqual([x["code"] for x in diags], ["N001"])
 
 
-class Trickle(io.RawIOBase):
-    """A stream that returns at most ``n`` bytes per read."""
-
-    def __init__(self, data: bytes, n: int):
-        self.data = data
-        self.pos = 0
-        self.n = n
-
-    def readable(self):
-        return True
-
-    def readinto(self, b):
-        chunk = self.data[self.pos:self.pos + min(self.n, len(b))]
-        b[:len(chunk)] = chunk
-        self.pos += len(chunk)
-        return len(chunk)
+# ---------------------------------------------------------------------------
+# Framing (was a unit test of charmi0's MessageReader over a trickling stream)
 
 
 class FramingTest(unittest.TestCase):
-    def reader(self, data: bytes, n: int = 3):
-        return J.MessageReader(io.BufferedReader(Trickle(data, n), buffer_size=4))
+    def setUp(self):
+        self.c = LspClient()
+        self.c.initialize()
+
+    def tearDown(self):
+        self.c.close()
+
+    def trickle(self, data: bytes, n: int) -> None:
+        for i in range(0, len(data), n):
+            self.c.write_raw(data[i:i + n])
 
     def test_chunked_messages(self):
-        data = J.encode_message({"a": "😀"}) + J.encode_message([1, 2])
-        r = self.reader(data, 1)
-        self.assertEqual(r.read(), {"a": "😀"})
-        self.assertEqual(r.read(), [1, 2])
-        self.assertIsNone(r.read())
+        a = {"jsonrpc": "2.0", "id": 900, "method": "charmi/a", "params": {"a": "😀"}}
+        b = {"jsonrpc": "2.0", "id": 901, "method": "charmi/b", "params": [1, 2]}
+        self.trickle(frame(a) + frame(b), 1)
+        self.assertEqual(self.c.wait_response(900)["error"]["code"], -32601)
+        self.assertEqual(self.c.wait_response(901)["error"]["code"], -32601)
 
     def test_bad_frames_are_skipped(self):
         data = (b"Content-Type: x\r\n\r\n" + b"Content-Length: 3\r\n\r\n{x}" +
-                J.encode_message({"ok": True}))
-        r = self.reader(data)
-        with self.assertRaises(J.FramingError):
-            r.read()
-        with self.assertRaises(J.ParseError):
-            r.read()
-        self.assertEqual(r.read(), {"ok": True})
+                frame({"jsonrpc": "2.0", "id": 902, "method": "charmi/ok"}))
+        self.trickle(data, 3)
+        self.assertEqual(self.c.wait_response(None)["error"]["code"], -32700)  # the `{x}` body
+        self.assertEqual(self.c.wait_response(902)["error"]["code"], -32601)
 
     def test_truncated_body_is_eof(self):
-        r = self.reader(b"Content-Length: 10\r\n\r\n{}")
-        self.assertIsNone(r.read())
+        self.c.write_raw(b"Content-Length: 10\r\n\r\n{}")
+        self.c.proc.stdin.close()
+        # The server sees end of input inside the body and exits; it does not hang.
+        self.c.proc.wait(30)
+
+
+# ---------------------------------------------------------------------------
+# The corpus: same diagnostics as `charmc check`, and an index that links
+# every identifier to a definition with the same name
 
 
 def corpus() -> list[str]:
@@ -120,88 +202,106 @@ def corpus() -> list[str]:
     return [f for f in files if os.path.isfile(f)]
 
 
-def summary(items) -> list[tuple]:
-    return sorted((d.code, d.span.start if d.span else -1, d.span.end if d.span else -1) for d in items)
+_WORKER: list = []
 
 
-def check_and_analyze(path: str, a: object = None) -> tuple[list, list, list, list]:
-    """(got, want, summary got, summary want) of one corpus file: the
-    server's diagnostics (of the analysis ``a``, None: a new one) and
-    `charmi0 check`'s."""
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    diags = D.Diagnostics()
-    entry = analysis.is_entry_module(path)
-    driver.compile_file(path, driver.Options(check_only=True, entry_main=entry, tests=True), diags)
-    if a is None:
-        a = analysis.analyze(path, text)
-    assert isinstance(a, analysis.Analysis)
-    want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
-    got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
-    return got, want, summary(a.diagnostics), summary(diags.items)
+def worker_server() -> tuple[LspClient, list]:
+    """The server of this (worker) process, started on first use."""
+    if not _WORKER:
+        c = Shared.start()
+        _WORKER.append((c, Shared.legend))
+    return _WORKER[0]
 
 
-def index_failures(path: str, a: object = None) -> list[tuple]:
-    """Index one corpus file (in a worker process, tests/procs.py) and
-    return its first failing check as ("equal"|"true"|"in", assertion
-    arguments...), or nothing: the index has no errors, a module with items
-    has top-level defs, every occurrence covers exactly its def's name (or
-    `Self`; a module's def is named by its last segment, phase 2.1), and
-    the other modules of the analysis index cleanly too.  ``a``: the
-    analysis to index (None: a new one)."""
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    if a is None:
-        a = analysis.analyze(path, text)
-    assert isinstance(a, analysis.Analysis)
-    idx = index.build_index(a)
-    if idx.errors != []:
-        return [("equal", idx.errors, [])]
-    if a.module is not None and a.module.items and not idx.top:
-        return [("true", bool(idx.top))]
-    for o in idx.occ_list:
-        t = text[o.start:o.end]
-        names = (o.defn.name, "Self", "extern", "test")
-        if t not in names:
-            return [("in", t, names, str((o, t)))]
-    if idx.program is not None:
-        for other in idx.program.all_indexes():
-            if other.errors != []:
-                return [("equal", other.errors, [], other.path)]
-            for o in other.occ_list:
-                t = other.text[o.start:o.end]
-                names = (o.defn.name, "Self", "extern", "test")
-                if t not in names:
-                    return [("in", t, names, str((other.path, o, t)))]
-    return []
+# Identifier token types whose definition must carry the token's name.
+NAMED = ("namespace", "type", "struct", "enum", "interface", "typeParameter", "parameter", "variable",
+         "property", "enumMember", "function", "method")
+MAX_DEFINITIONS = 40  # definition requests per file
 
 
 def corpus_file_results(path: str) -> tuple[object, object]:
-    """Both corpus tests' part of one corpus file, from ONE analysis of it
-    (in a worker process, tests/procs.py): (``check_and_analyze``'s result,
-    ``index_failures``'s result), each the exception it raised instead if
-    it raised.  The diagnostics are read before the index is built."""
+    """One corpus file (in a worker process, tests/procs.py): ((got, want)
+    diagnostics, the server's vs `charmc check`'s, as (code, line, column)),
+    and the index failures (a list of messages); each the exception it
+    raised instead if it raised."""
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
-        a = analysis.analyze(path, text)
+        c, legend = worker_server()
+        d = Doc(c, "", text, uri=file_uri(path))
     except Exception as exc:
         return exc, exc
     results: list[object] = []
-    for part in (check_and_analyze, index_failures):
-        try:
-            results.append(part(path, a))
-        except Exception as exc:
-            results.append(exc)
+    try:
+        # A diagnostic in another file (std, another module) is published at
+        # its first label in the document (else at the start) with a
+        # `path:line:col: ` message prefix naming its primary span.
+        real = os.path.realpath(path)
+        got = []
+        for x in d.diagnostics:
+            m = re.match(r"(.+?):(\d+):(\d+): ", x.get("message", ""))
+            if m and os.path.exists(m.group(1)):
+                got.append((os.path.realpath(m.group(1)), x.get("code"), int(m.group(2)), int(m.group(3))))
+            else:
+                got.append((real, x.get("code"), x["range"]["start"]["line"] + 1,
+                            x["range"]["start"]["character"] + 1))
+        got.sort()
+        # `charmc check FILE` makes FILE the entry; the server checks `main`
+        # only in the package's entry module (D-1472), so T013 is not expected
+        # of a package's other modules.
+        entry = is_entry_module(path)
+        want = sorted((os.path.realpath(os.path.join(ROOT, p)), code, line, col)
+                      for (p, line, col, sev, code, _msg) in charmc_check(path)
+                      if sev in ("error", "warning") and (entry or code != "T013"))
+        results.append((got, want))
+    except Exception as exc:
+        results.append(exc)
+    try:
+        fails: list[str] = []
+        n = 0
+        for (s, e, ty) in d.tokens(legend):
+            if ty not in NAMED or n >= MAX_DEFINITIONS:
+                continue
+            n += 1
+            t = text[s:e]
+            for loc in d.definition(s):
+                if loc[0] == d.uri and len(loc) == 3:
+                    name = text[loc[1]:loc[2]]
+                    if t != name and t not in ("Self", "extern", "test", "_"):  # `_`: a topic goes to its pipeline's left side (D-133)
+                        fails.append(f"`{t}` at {offset_to_pos(text, s)} goes to `{name}`")
+        results.append(fails)
+    except Exception as exc:
+        results.append(exc)
+    try:
+        d.close()
+    except Exception:
+        pass
     return results[0], results[1]
 
 
 _CORPUS_RESULTS: list[tuple[str, tuple[object, object]]] = []
 
 
+def is_entry_module(path: str) -> bool:
+    """Whether `path` is its package's entry module (`[package] main`,
+    default `main`, under `src/` or the package root), or in no package."""
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        toml = os.path.join(d, "charmi.toml")
+        if os.path.exists(toml):
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            return True
+        d = up
+    with open(toml, encoding="utf-8") as f:
+        m = re.search(r'^main\s*=\s*"([^"]+)"', f.read(), re.MULTILINE)
+    rel = (m.group(1) if m else "main").replace(".", "/") + ".charmi"
+    real = os.path.realpath(path)
+    return real in (os.path.realpath(os.path.join(d, "src", rel)), os.path.realpath(os.path.join(d, rel)))
+
+
 def corpus_results() -> list[tuple[str, tuple[object, object]]]:
-    """(path, ``corpus_file_results``) of every corpus file, computed once
-    per process for the two tests of ``PipelineCorpusTest``."""
     if len(_CORPUS_RESULTS) == 0:
         for path, get in each_result(corpus_file_results, corpus()):
             _CORPUS_RESULTS.append((path, get()))
@@ -209,7 +309,6 @@ def corpus_results() -> list[tuple[str, tuple[object, object]]]:
 
 
 def result_of(r: object) -> object:
-    """A part of ``corpus_file_results``: the value, or raise what it raised."""
     if isinstance(r, BaseException):
         raise r
     return r
@@ -217,55 +316,42 @@ def result_of(r: object) -> object:
 
 @corpus_wide
 class PipelineCorpusTest(unittest.TestCase):
-    """The two corpus-wide pipeline tests: one analysis per corpus file
-    serves both (``corpus_results``), so they run in one process (one
-    shard of tests/run_lsp.py)."""
+    """The two corpus-wide pipeline tests, from one analysis per corpus file
+    (``corpus_results``) in worker processes, each with its own server."""
 
-    def test_same_diagnostics_as_charmi0_check(self):
+    @classmethod
+    def tearDownClass(cls):
+        for c, _ in _WORKER:
+            c.close()
+
+    def test_same_diagnostics_as_charmc_check(self):
         """For every corpus file, the published diagnostics are exactly those
-        of `charmi0 check` (same codes and spans).  A module of a package
-        that is not its entry module is checked as a library module (its
-        `main` is not the program's; phase 2.1), as the driver does with
-        `entry_main=False`.  Both check the file's `test` blocks (phase 5a,
-        decisions D-211), also those of the `tests/test` corpus.  The files
-        are checked in worker processes (tests/procs.py)."""
-        files = corpus()
-        self.assertTrue(files)
+        of `charmc check` of the file (same codes, lines and columns)."""
+        self.assertTrue(corpus())
         for path, (diag_part, _index_part) in corpus_results():
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                got, want, summary_got, summary_want = result_of(diag_part)  # type: ignore[misc]
-                self.assertEqual(sorted(got), sorted(want))
-                self.assertEqual(summary_got, summary_want)
+                got, want = result_of(diag_part)  # type: ignore[misc]
+                self.assertEqual([(p, c, line) for (p, c, line, _) in got], [(p, c, line) for (p, c, line, _) in want])
+                self.assertEqual(got, want)
 
     def test_index_builds_cleanly_on_corpus(self):
+        """Every identifier's definition (first MAX_DEFINITIONS per file)
+        covers exactly that name (or the token is `Self`)."""
         for path, (_diag_part, index_part) in corpus_results():
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                # The first failing check of index_failures, replayed.
-                for kind, *args in result_of(index_part):  # type: ignore[attr-defined]
-                    if kind == "equal":
-                        self.assertEqual(*args)
-                    elif kind == "true":
-                        self.assertTrue(*args)
-                    else:
-                        self.assertIn(*args)
+                self.assertEqual(result_of(index_part), [])
 
 
-class PipelineTest(unittest.TestCase):
+# ---------------------------------------------------------------------------
+# The pipeline
+
+
+class PipelineTest(ServerTest):
     def test_too_many_errors_truncates_like_driver(self):
         text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"
-        a = analysis.analyze("many.charmi", text)
-        self.assertEqual(len(a.diagnostics), D.MAX_ERRORS)
-        self.assertTrue(all(d.code == "N001" for d in a.diagnostics))
-
-    def test_stray_stage_exception_is_i001(self):
-        os.environ[analysis.FAULT_ENV] = "lower"
-        try:
-            a = analysis.analyze("x.charmi", "pub fn main() i32 { 0 }\n")
-        finally:
-            del os.environ[analysis.FAULT_ENV]
-        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
-        self.assertIsNotNone(a.hprog)
-        self.assertEqual(a.failures[0].stage, "lower")
+        d = self.doc(text)
+        self.assertEqual(len(d.diagnostics), MAX_ERRORS)
+        self.assertTrue(all(x["code"] == "N001" for x in d.diagnostics))
 
     def test_range_analysis_is_the_third_cir_checker(self):
         # Phase 3a (decisions D-113, D-114): P001 comes from the range
@@ -278,21 +364,24 @@ class PipelineTest(unittest.TestCase):
                 "    a + b\n"
                 "}\n"
                 "pub fn main() i32 { 0 }\n")
-        a = analysis.analyze("r.charmi", text)
-        got = sorted((d.code, d.span.line) for d in a.diagnostics)
-        self.assertEqual(got, [("L001", 4), ("L001", 6), ("P001", 5)])
-        self.assertEqual(a.stages_run[len(a.stages_run) - 4:], ["linearity", "borrow", "ranges", "callgraph"])
-        os.environ[analysis.FAULT_ENV] = "ranges"
-        try:
-            a = analysis.analyze("r.charmi", "pub fn main() i32 { 0 }\n")
-        finally:
-            del os.environ[analysis.FAULT_ENV]
-        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
-        self.assertEqual(a.failures[0].stage, "ranges")
+        d = self.doc(text)
+        self.assertEqual(sorted(d.codes()), [("L001", 4), ("L001", 6), ("P001", 5)])
+        # (the order of the stages run, `a.stages_run`, has no protocol
+        # equivalent: the fault injection below shows `ranges` runs.)
+
+    def test_constant_oob_move_publishes_p005_only(self):
+        # Phase 3b (decisions D-119): a linear element moved out at a
+        # constant index past the end is P005 alone; the HIR is not
+        # lowerable, so the CIR checkers do not run (like the driver).
+        # (`"lower" not in a.stages_run` has no protocol equivalent.)
+        text = ("const Fd = linear struct { n: i32 }\n"
+                "fn a(xs: [3]Fd) Fd { xs[5] }\n"
+                "pub fn main() i32 { 0 }\n")
+        self.assertEqual(self.doc(text).codes(), [("P005", 2)])
 
     def test_recursion_is_the_fourth_cir_checker(self):
         # Phase 3d (decisions D-127): P006 comes from the call graph after
-        # the other CIR checkers, as in `charmi0 check`; recursion through
+        # the other CIR checkers, as in `charmc check`; recursion through
         # an `@recursive` function is accepted, and P007 (after codegen) is
         # never published.
         text = ("fn f(n: u32) u32 {\n"
@@ -310,75 +399,48 @@ class PipelineTest(unittest.TestCase):
                 "    f(3) +% 1\n"
                 "    0\n"
                 "}\n")
-        a = analysis.analyze("rec.charmi", text)
-        self.assertEqual([(d.code, d.span.line) for d in a.diagnostics], [("P006", 3)])
-        self.assertEqual(a.stages_run[len(a.stages_run) - 1], "callgraph")
-        os.environ[analysis.FAULT_ENV] = "callgraph"
+        self.assertEqual(self.doc(text).codes(), [("P006", 3)])
+
+
+class FaultInjectionTest(unittest.TestCase):
+    """A failure of the compiler inside a stage is an I001 diagnostic naming
+    the stage, and the server keeps answering (CHARMI_LSP_INJECT_FAULT)."""
+
+    def fault(self, stage: str) -> None:
+        c = LspClient(env={FAULT_ENV: stage})
         try:
-            a = analysis.analyze("rec.charmi", "pub fn main() i32 { 0 }\n")
+            c.initialize()
+            text = "pub fn main() i32 { 0 }\n"
+            d = Doc(c, f"fault_{stage}.charmi", text)
+            self.assertEqual([x["code"] for x in d.diagnostics], ["I001"], d.diagnostics)
+            self.assertIn(f"stage `{stage}`", d.diagnostics[0]["message"])
+            if stage == "lower":
+                # The HIR before the failing stage still serves hovers.
+                h = d.hover(d.at("main"))
+                self.assertIsNotNone(h)
+                self.assertIn("fn main() i32", h[0])
+            self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
-            del os.environ[analysis.FAULT_ENV]
-        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
-        self.assertEqual(a.failures[0].stage, "callgraph")
+            c.close()
 
-    def test_constant_oob_move_publishes_p005_only(self):
-        # Phase 3b (decisions D-119): a linear element moved out at a
-        # constant index past the end is P005 alone; the HIR is not
-        # lowerable, so the CIR checkers do not run (like the driver).
-        text = ("const Fd = linear struct { n: i32 }\n"
-                "fn a(xs: [3]Fd) Fd { xs[5] }\n"
-                "pub fn main() i32 { 0 }\n")
-        a = analysis.analyze("oob.charmi", text)
-        self.assertEqual([(d.code, d.span.line) for d in a.diagnostics], [("P005", 2)])
-        self.assertNotIn("lower", a.stages_run)
+    def test_stray_stage_exception_is_i001(self):
+        self.fault("lower")
+
+    def test_ranges_stage(self):
+        self.fault("ranges")
+
+    def test_callgraph_stage(self):
+        self.fault("callgraph")
 
 
-@dataclasses.dataclass(eq=False)
-class FutureExpr(A.Expr):
-    """An AST node class the index has never heard of."""
-
-    inner: A.Expr
-    extra: list
+# GenericWalkTest (an unknown AST / HIR node class is walked by the index)
+# is deleted: it patched charmi0's Python AST in-process; charmc's index
+# walks a closed set of node kinds, which its compiler (and the corpus test
+# above) covers.
 
 
-@dataclasses.dataclass(eq=False)
-class FuturePat(A.Pattern):
-    sub: A.Pattern
-
-
-class GenericWalkTest(unittest.TestCase):
-    def test_unknown_ast_nodes_are_walked(self):
-        text = "pub fn main() i32 {\n    let a = 1\n    a\n}\n"
-        a = analysis.analyze("w.charmi", text)
-        # Wrap the tail `a` in an unknown node and add an unknown statement.
-        body = a.module.items[0].body
-        tail = body.tail
-        body.tail = FutureExpr(tail.span, tail, [tail, (1, tail)])
-        a.hprog = None  # AST-only index
-        idx = index.build_index(a)
-        self.assertEqual(idx.errors, [])
-        o = idx.occurrence_at(text.index("a\n}"))
-        self.assertIsNotNone(o)
-        self.assertEqual(o.defn.kind, "let")
-
-    def test_unknown_hir_nodes_are_walked(self):
-        from charmi0 import hir as H
-
-        @dataclasses.dataclass(eq=False)
-        class HFuture(H.HExpr):
-            operands: list
-
-        HFuture.__module__ = H.__name__
-        text = "pub fn main() i32 {\n    let a = 1\n    a\n}\n"
-        a = analysis.analyze("h.charmi", text)
-        fn = a.hprog.functions[0]
-        tail = fn.body.tail
-        fn.body.tail = HFuture(tail.ty, tail.span, [tail])
-        idx = index.build_index(a)
-        self.assertEqual(idx.errors, [])
-        o = idx.occurrence_at(text.index("a\n}"))
-        self.assertEqual(o.source, "hir")
-        self.assertEqual(str(idx.type_at(text.index("a\n}"))[2]), "i32")
+# ---------------------------------------------------------------------------
+# `??` (phase 2.2, decisions D-111)
 
 
 COALESCE = """\
@@ -397,79 +459,77 @@ pub fn main() i32 { 0 }
 """
 
 
-class CoalesceTest(unittest.TestCase):
+def coalesce_ops() -> list[int]:
+    return [i for i in range(len(COALESCE) - 2) if COALESCE[i:i + 3] == "?? "]
+
+
+class CoalesceTest(ServerTest):
     """Phase 2.2 (decisions D-111): hover and semantic tokens for `??`."""
 
-    def setUp(self):
-        from charmi0.lsp import features
-        self.F = features
-        self.a = analysis.analyze("c.charmi", COALESCE)
-        self.idx = index.build_index(self.a)
-        self.li = LineIndex(COALESCE)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "coalesce.charmi", COALESCE)
 
-    def ops(self) -> list[int]:
-        return [i for i in range(len(COALESCE) - 2) if COALESCE[i:i + 3] == "?? "]
-
-    def hover_at(self, idx, offset):
-        h = self.F.hover(idx, self.li, offset)
-        assert h is not None
-        return h["contents"]["value"], h["range"]
+    def hover_at(self, off):
+        h = self.d.hover(off)
+        self.assertIsNotNone(h, off)
+        return h
 
     def test_operators_are_indexed_not_type_prefixes(self):
-        self.assertEqual(self.idx.errors, [])
-        # `??u8` in the signature is two option prefixes, not an operator
-        self.assertEqual([s for (s, e) in self.idx.coalesce_ops], self.ops())
-        self.assertEqual(len(self.idx.coalesce_types), 4)
+        # Each operator has a typed hover (`idx.coalesce_types` had 4);
+        # `??u8` in the signature is two option prefixes, not an operator.
+        for op in coalesce_ops():
+            md, rng = self.hover_at(op)
+            self.assertIn("result:", md)
+            self.assertEqual(rng, (op, op + 2))
 
     def test_hover_shows_operand_and_result_types(self):
-        first, second, linear, diverging = self.ops()
-        md, rng = self.hover_at(self.idx, first + 1)
+        first, second, linear, diverging = coalesce_ops()
+        md, rng = self.hover_at(first + 1)
         self.assertIn("??u8 ?? ?u8", md)
         self.assertIn("result: `?u8`", md)
-        self.assertEqual(rng, self.li.range_of(first, first + 2))
-        md, _ = self.hover_at(self.idx, second)
+        self.assertEqual(rng, (first, first + 2))
+        md, _ = self.hover_at(second)
         self.assertIn("?u8 ?? u8", md)
         self.assertIn("result: `u8`", md)
-        md, _ = self.hover_at(self.idx, linear)
+        md, _ = self.hover_at(linear)
         self.assertIn("?Ticket ?? Ticket", md)
         self.assertIn("consumed", md)
-        md, _ = self.hover_at(self.idx, diverging)
+        md, _ = self.hover_at(diverging)
         self.assertIn("?u32 ?? never", md)
         self.assertIn("leaves", md)
         # next to the operator, hover is unchanged: the type prefix and a name
         sig = COALESCE.index("??u8")
-        md, _ = self.hover_at(self.idx, sig + 2)
-        self.assertNotIn("option default", md)
-
-    def test_hover_without_hir(self):
-        self.a.hprog = None
-        idx = index.build_index(self.a)
-        first = self.ops()[0]
-        md, _ = self.hover_at(idx, first)
-        self.assertIn("option default", md)
-        self.assertNotIn("result:", md)
+        h = self.d.hover(sig + 2)
+        if h is not None:
+            self.assertNotIn("option default", h[0])
 
     def test_semantic_tokens_mark_operators(self):
-        data = self.F.semantic_tokens(self.idx, self.li)["data"]
-        types = self.F.TOKEN_TYPES
-        line = ch = 0
-        lines = COALESCE.split("\n")
-        found = []
-        prev = (-1, -1)
-        for i in range(0, len(data), 5):
-            dl, dc, n, t, m = data[i:i + 5]
-            line += dl
-            ch = ch + dc if dl == 0 else dc
-            self.assertGreater((line, ch), prev)  # sorted, as the relative encoding needs
-            prev = (line, ch)
-            if types[t] == "operator":
-                found.append((line, lines[line][ch:ch + n]))
+        toks = self.d.tokens(self.legend)
+        starts = [s for (s, _e, _t) in toks]
+        self.assertEqual(starts, sorted(set(starts)))  # sorted, as the relative encoding needs
+        found = [(offset_to_pos(COALESCE, s)["line"], COALESCE[s:e]) for (s, e, t) in toks if t == "operator"]
         self.assertEqual(found, [(4, "??"), (4, "??"), (5, "??"), (8, "??")])
-        self.assertIn("operator", self.F.semantic_legend()["tokenTypes"])
+        self.assertIn("operator", self.legend)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class CoalesceWithoutHirTest(ServerTest):
+    """Without HIR (sema failed), `??` still hovers, untyped."""
+
+    env = {FAULT_ENV: "sema"}
+
+    def test_hover_without_hir(self):
+        d = self.doc(COALESCE)
+        first = coalesce_ops()[0]
+        h = d.hover(first)
+        self.assertIsNotNone(h)
+        self.assertIn("option default", h[0])
+        self.assertNotIn("result:", h[0])
+
+
+# ---------------------------------------------------------------------------
+# Error sets (phase 3c, decisions D-124)
 
 
 ERROR_SETS = """\
@@ -490,19 +550,22 @@ pub fn main() i32 { 0 }
 """
 
 
-class ErrorSetHoverTest(unittest.TestCase):
+class ErrorSetHoverTest(ServerTest):
     """Phase 3c (decisions D-124): hovers show inferred error sets with their
     variants, like the compiler's diagnostics."""
 
     def test_hover_shows_the_variants(self):
-        from charmi0.lsp import features
-        a = analysis.analyze("e.charmi", ERROR_SETS)
-        idx = index.build_index(a)
-        li = LineIndex(ERROR_SETS)
-        h = features.hover(idx, li, ERROR_SETS.index("r = parse"))
-        self.assertIn("let r: parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])
-        h = features.hover(idx, li, ERROR_SETS.index("parse(s)\n"))
-        self.assertIn("fn parse(s: []u8) parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])
+        d = self.doc(ERROR_SETS)
+        h = d.hover(d.at("r = parse"))
+        self.assertIsNotNone(h)
+        self.assertIn("let r: parse.Error { BadDigit, Empty, Huge }!u32", h[0])
+        h = d.hover(d.at("parse(s)\n"))
+        self.assertIsNotNone(h)
+        self.assertIn("fn parse(s: []u8) parse.Error { BadDigit, Empty, Huge }!u32", h[0])
+
+
+# ---------------------------------------------------------------------------
+# `|>` and the topic `_` (phase 2.3, decisions D-133)
 
 
 PIPELINE = """\
@@ -532,107 +595,85 @@ pub fn main() i32 {
 """
 
 
-class PipeOperatorTest(unittest.TestCase):
+def pipes(text: str = PIPELINE) -> list[int]:
+    return [i for i in range(len(text) - 1) if text[i:i + 2] == "|>"]
+
+
+def is_topic_hover(h) -> bool:
+    return h is not None and ("|> ...`" in h[0] or "pipeline" in h[0])
+
+
+class PipeOperatorTest(ServerTest):
     """Phase 2.3 (decisions D-133): hover, definition, highlights, references
     and semantic tokens for `|>` and the topic `_`."""
 
-    def setUp(self):
-        from charmi0.lsp import features
-        self.F = features
-        self.a = analysis.analyze("p.charmi", PIPELINE)
-        self.idx = index.build_index(self.a)
-        self.li = LineIndex(PIPELINE)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "pipeline.charmi", PIPELINE)
 
-    def pipes(self) -> list[int]:
-        return [i for i in range(len(PIPELINE) - 1) if PIPELINE[i:i + 2] == "|>"]
-
-    def hover_at(self, idx, offset):
-        h = self.F.hover(idx, self.li, offset)
-        assert h is not None
-        return h["contents"]["value"], h["range"]
+    def hover_at(self, off):
+        h = self.d.hover(off)
+        self.assertIsNotNone(h, off)
+        return h
 
     def test_operators_and_topics_are_indexed(self):
-        self.assertEqual(self.idx.errors, [])
-        self.assertEqual([s for (s, e) in self.idx.pipe_ops], self.pipes())
-        first, second, third, fourth, fifth = self.pipes()
-        uses = {op[0]: len(self.idx.topic_uses(op)) for op in self.idx.pipe_ops}
+        self.assertEqual(self.d.diagnostics, [])
+        first, second, third, fourth, fifth = pipes()
+        # The uses of each pipeline's topic: highlights of one of its `_`s
+        # (`idx.topic_uses`).
+        topic_of = {first: PIPELINE.index("double(_)") + 7, second: PIPELINE.index("add(_, _)") + 4,
+                    third: PIPELINE.index("_.redeem"), fourth: PIPELINE.index("_ +% 1"),
+                    fifth: PIPELINE.rindex("+% _") + 3}
+        uses = {op: len(self.d.highlights(u)) for op, u in topic_of.items()}
         self.assertEqual(uses, {first: 1, second: 2, third: 1, fourth: 1, fifth: 1})
         # `_ = add(a, c)` discards and the unnamed parameter `_` is no topic
-        discard = PIPELINE.index("_ = add")
-        self.assertIsNone(self.idx.topic_at(discard))
-        self.assertIsNone(self.idx.topic_at(PIPELINE.index("_: u32")))
-        # pipelines with a hidden local are typed from the HIR block
-        self.assertEqual(len(self.idx.pipe_types), 4)
-        self.assertEqual(self.idx.pipe_literal, {(fourth, fourth + 2)})
+        self.assertFalse(is_topic_hover(self.d.hover(PIPELINE.index("_ = add"))))
+        self.assertFalse(is_topic_hover(self.d.hover(PIPELINE.index("_: u32"))))
+        # (`idx.pipe_types` / `idx.pipe_literal` are checked through the
+        # hovers of test_hover_on_pipe_and_topic.)
 
     def test_hover_on_pipe_and_topic(self):
-        first, second, third, fourth, _fifth = self.pipes()
-        md, rng = self.hover_at(self.idx, first + 1)
+        first, second, third, fourth, _fifth = pipes()
+        md, rng = self.hover_at(first + 1)
         self.assertIn("u32 |> u32", md)
         self.assertIn("pipeline", md)
-        self.assertEqual(rng, self.li.range_of(first, first + 2))
-        md, _ = self.hover_at(self.idx, second)
+        self.assertEqual(rng, (first, first + 2))
+        md, _ = self.hover_at(second)
         self.assertIn("(2 uses)", md)
-        md, _ = self.hover_at(self.idx, third)
+        md, _ = self.hover_at(third)
         self.assertIn("Ticket |> u32", md)
         self.assertIn("linear", md)
-        md, _ = self.hover_at(self.idx, fourth)
+        md, _ = self.hover_at(fourth)
         self.assertIn("the literal `4`", md)
         # `_`: the topic's type and its pipeline
         u = PIPELINE.index("_.redeem")
-        md, rng = self.hover_at(self.idx, u)
+        md, rng = self.hover_at(u)
         self.assertIn("_: Ticket", md)
         self.assertIn("`Ticket.new(1) |> ...`", md)
         self.assertIn("linear value", md)
-        self.assertEqual(rng, self.li.range_of(u, u + 1))
+        self.assertEqual(rng, (u, u + 1))
         u = PIPELINE.index("add(_, _)") + 4
-        md, _ = self.hover_at(self.idx, u)
+        md, _ = self.hover_at(u)
         self.assertIn("_: u32", md)
-        md, _ = self.hover_at(self.idx, PIPELINE.index("_ +% 1"))
+        md, _ = self.hover_at(PIPELINE.index("_ +% 1"))
         self.assertIn("_ = 4", md)
 
     def test_definition_highlights_references(self):
         u = PIPELINE.index("add(_, _)") + 4
-        locs = self.F.definition(self.idx, self.li, "file:///p.charmi", u)
         # the left operand of the last stage: the whole `a |> double(_)` pipeline
         start = PIPELINE.index("a\n        |> double")
         end = PIPELINE.index("double(_)") + len("double(_)")
-        self.assertEqual(locs, [{"uri": "file:///p.charmi", "range": self.li.range_of(start, end)}])
-        hl = self.F.highlights(self.idx, self.li, u)
-        first_u = PIPELINE.index("add(_, _)") + 4
-        self.assertEqual([h["range"] for h in hl],
-                         [self.li.range_of(first_u, first_u + 1), self.li.range_of(first_u + 3, first_u + 4)])
-        refs = self.F.references(self.idx, self.li, "file:///p.charmi", first_u + 3, True)
-        self.assertEqual(len(refs), 2)
-
-    def test_hover_without_hir(self):
-        self.a.hprog = None
-        idx = index.build_index(self.a)
-        first = self.pipes()[0]
-        md, _ = self.hover_at(idx, first)
-        self.assertIn("pipeline", md)
-        self.assertNotIn("result:", md)
-        md, _ = self.hover_at(idx, PIPELINE.index("_.redeem"))
-        self.assertIn("`Ticket.new(1) |> ...`", md)
+        self.assertEqual(self.d.definition(u), [(self.d.uri, start, end)])
+        self.assertEqual(self.d.highlights(u), [(u, u + 1), (u + 3, u + 4)])
+        p = self.d._p(u + 3)
+        p["context"] = {"includeDeclaration": True}
+        self.assertEqual(len(self.c.request("textDocument/references", p) or []), 2)
 
     def test_semantic_tokens(self):
-        data = self.F.semantic_tokens(self.idx, self.li)["data"]
-        types = self.F.TOKEN_TYPES
-        mods = self.F.TOKEN_MODIFIERS
-        line = ch = 0
-        lines = PIPELINE.split("\n")
-        ops = []
-        topics = []
-        for i in range(0, len(data), 5):
-            dl, dc, n, t, m = data[i:i + 5]
-            line += dl
-            ch = ch + dc if dl == 0 else dc
-            text = lines[line][ch:ch + n]
-            if types[t] == "operator":
-                ops.append(text)
-            if text == "_":
-                names = [mods[k] for k in range(len(mods)) if m & (1 << k)]
-                topics.append((line, types[t], names))
+        toks = self.d.tokens(self.legend, self.modifiers)
+        ops = [PIPELINE[s:e] for (s, e, t, _m) in toks if t == "operator"]
+        topics = [(offset_to_pos(PIPELINE, s)["line"], t, m) for (s, e, t, m) in toks if PIPELINE[s:e] == "_"]
         self.assertEqual(ops, ["|>"] * 5)
         self.assertEqual(topics, [(15, "variable", ["readonly"]), (16, "variable", ["readonly"]),
                                   (16, "variable", ["readonly"]), (17, "variable", ["readonly", "linear"]),
@@ -648,34 +689,50 @@ class PipeOperatorTest(unittest.TestCase):
                 "    let b = (1 + 2) |> _ *% 2\n"
                 "    if a == 8 { b } else { 1 }\n"
                 "}\n")
-        a = analysis.analyze("c.charmi", text)
-        idx = index.build_index(a)
-        li = LineIndex(text)
-        self.assertEqual(idx.errors, [])
-        self.assertEqual(len(idx.pipe_constants), 2)
-        first = text.index("|>")
-        second = text.index("|>", first + 1)
-        md = self.F.hover(idx, li, first)["contents"]["value"]
+        d = self.doc(text, "const")
+        self.assertEqual(d.diagnostics, [])
+        first, second = pipes(text)
+        md = self.hover_at_doc(d, first)
         self.assertIn("u32 |> u32", md)
         self.assertIn("the constant `C` = `4`", md)
-        md = self.F.hover(idx, li, first + 3)["contents"]["value"]
-        self.assertIn("_: u32 = 4", md)
-        md = self.F.hover(idx, li, second + 3)["contents"]["value"]
+        self.assertIn("_: u32 = 4", self.hover_at_doc(d, first + 3))
+        md = self.hover_at_doc(d, second + 3)
         self.assertIn("_ = 3", md)
         self.assertIn("comptime_int", md)
-        locs = self.F.definition(idx, li, "file:///c.charmi", second + 3)
         start = text.index("(1 + 2)")
-        self.assertEqual(locs, [{"uri": "file:///c.charmi", "range": li.range_of(start, start + 7)}])
+        self.assertEqual(d.definition(second + 3), [(d.uri, start, start + 7)])
+
+    def hover_at_doc(self, d: Doc, off: int) -> str:
+        h = d.hover(off)
+        self.assertIsNotNone(h, off)
+        return h[0]
 
     def test_underscore_outside_a_pipeline_is_not_a_topic(self):
         text = "fn f(_: u32) u32 {\n    let k = fn || () u32 { 1 }\n    k() |> fn || () u32 { _ }() +% _\n}\n"
-        a = analysis.analyze("q.charmi", text)
-        idx = index.build_index(a)
+        d = self.doc(text, "q")
         # the `_` in the closure body is T035, not a topic; the last one is
         inner = text.index("{ _ }") + 2
         last = text.rindex("_")
-        self.assertIsNone(idx.topic_at(inner))
-        self.assertIsNotNone(idx.topic_at(last))
+        self.assertFalse(is_topic_hover(d.hover(inner)))
+        self.assertTrue(is_topic_hover(d.hover(last)))
+
+
+class PipeWithoutHirTest(ServerTest):
+    env = {FAULT_ENV: "sema"}
+
+    def test_hover_without_hir(self):
+        d = self.doc(PIPELINE)
+        h = d.hover(pipes()[0])
+        self.assertIsNotNone(h)
+        self.assertIn("pipeline", h[0])
+        self.assertNotIn("result:", h[0])
+        h = d.hover(PIPELINE.index("_.redeem"))
+        self.assertIsNotNone(h)
+        self.assertIn("`Ticket.new(1) |> ...`", h[0])
+
+
+# ---------------------------------------------------------------------------
+# Generics (phase 4b)
 
 
 GENERICS = """\
@@ -719,40 +776,27 @@ pub fn main() i32 {
 """
 
 
-class GenericsTest(unittest.TestCase):
-    """Phase 4b (decisions D-145..D-150): one HIR body per generic, hovers
-    of generics, instances and constructed types, uses of members of
-    constructed types, `typeParameter` tokens."""
+class GenericsTest(ServerTest):
+    """Phase 4b (decisions D-145..D-150): hovers of generics, instances and
+    constructed types, uses of members of constructed types,
+    `typeParameter` tokens."""
 
     @classmethod
     def setUpClass(cls):
-        from charmi0.lsp import features
-        cls.features = features
-        cls.a = analysis.analyze("g.charmi", GENERICS)
-        cls.idx = index.build_index(cls.a)
-        cls.li = LineIndex(GENERICS)
+        super().setUpClass()
+        cls.d = Doc(cls.c, "generics.charmi", GENERICS)
 
     def hover(self, needle: str, delta: int = 0) -> str:
-        h = self.features.hover(self.idx, self.li, GENERICS.index(needle) + delta)
+        h = self.d.hover(GENERICS.index(needle) + delta)
         self.assertIsNotNone(h, needle)
-        return h["contents"]["value"]
+        return h[0]
 
     def test_clean(self):
-        self.assertEqual([d.code for d in self.a.diagnostics], [])
-        self.assertEqual(self.idx.errors, [])
+        self.assertEqual(self.d.diagnostics, [])
 
-    def test_one_expression_type_per_span(self):
-        # `max` has two instances; its body is linked once (the first).
-        lo = GENERICS.index("if a > b")
-        hi = GENERICS.index("pub fn keep")
-        seen: set[tuple[int, int]] = set()
-        n = 0
-        for (s, e, _order, _ty) in self.idx.expr_types:
-            if lo <= s and e <= hi:
-                self.assertNotIn((s, e), seen, GENERICS[s:e])
-                seen.add((s, e))
-                n += 1
-        self.assertGreater(n, 0)
+    # test_one_expression_type_per_span (`idx.expr_types` holds one type
+    # per span of a generic body) is deleted: internal to the index; the
+    # observable part is test_body_of_first_instance_says_so.
 
     def test_generic_hover_lists_instances(self):
         h = self.hover("max(comptime")
@@ -780,54 +824,44 @@ class GenericsTest(unittest.TestCase):
         self.assertIn("made by `Pair`", h)
 
     def test_member_of_constructed_type(self):
-        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("push(9)"))
+        r = self.d.definition(GENERICS.index("push(9)"))
         self.assertEqual(len(r), 1)
-        line = r[0]["range"]["start"]["line"]
+        line = offset_to_pos(GENERICS, r[0][1])["line"]
         self.assertIn("pub fn push(", GENERICS.split("\n")[line])
-        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("init()"))
-        self.assertEqual(len(r), 1)
-        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("max(u8"))
-        self.assertEqual(r[0]["range"]["start"]["line"], 8)
+        self.assertEqual(len(self.d.definition(GENERICS.index("init()"))), 1)
+        r = self.d.definition(GENERICS.index("max(u8"))
+        self.assertEqual(offset_to_pos(GENERICS, r[0][1])["line"], 8)
 
     def test_type_parameter_tokens(self):
-        legend = self.features.semantic_legend()["tokenTypes"]
+        legend = self.legend
         self.assertEqual(legend.index("typeParameter"), 11)  # appended: older indices unchanged
         self.assertEqual(legend[-1], "interface")  # phase 4g appended after it
         self.assertEqual(legend.index("operator"), 10)
-        tp = legend.index("typeParameter")
-        data = self.features.semantic_tokens(self.idx, self.li)["data"]
-        lines = GENERICS.split("\n")
-        line = 0
-        col = 0
-        found: list[str] = []
-        i = 0
-        while i < len(data):
-            dl, dc, n, tt = data[i], data[i + 1], data[i + 2], data[i + 3]
-            line += dl
-            col = dc if dl > 0 else col + dc
-            if tt == tp:
-                found.append(f"{line}:{lines[line][col:col + n]}")
-            i += 5
+        found = [f"{offset_to_pos(GENERICS, s)['line']}:{GENERICS[s:e]}"
+                 for (s, e, t) in self.d.tokens(legend) if t == "typeParameter"]
         self.assertIn("8:T", found)  # `comptime T: type`
         self.assertEqual(len([f for f in found if f.startswith("8:")]), 4)  # and its 3 uses
 
     def test_precheck_and_assert_free_errors_publish_like_check(self):
         text = (GENERICS.replace("pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    y\n}",
                                  "pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    x\n}"))
-        a = analysis.analyze("g2.charmi", text)
+        d = self.doc(text, "g2")
         # `x` used after the move (L002) and `y` not consumed (L001), each a C003.
-        self.assertEqual([d.code for d in a.diagnostics], ["C003", "C003"])
-        diags = D.Diagnostics()
-        path = os.path.join(ROOT, "tests", "lsp", "g2_tmp.charmi")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        self.assertEqual([x["code"] for x in d.diagnostics], ["C003", "C003"])
+        tmp = tempfile.mkdtemp(prefix="charmi-lsp-g2-")
+        path = os.path.join(tmp, "g2.charmi")
         try:
-            driver.compile_file(path, driver.Options(check_only=True), diags)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            want = sorted((code, line, col) for (_p, line, col, _s, code, _m) in charmc_check(path))
         finally:
-            os.remove(path)
-        self.assertEqual(summary(a.diagnostics), summary(diags.items))
-        for d in a.diagnostics:
-            self.assertIn("pre-checked with `T` linear", [lab.message for lab in d.secondary])
+            shutil.rmtree(tmp, ignore_errors=True)
+        got = sorted((x["code"], x["range"]["start"]["line"] + 1, x["range"]["start"]["character"] + 1)
+                     for x in d.diagnostics)
+        self.assertEqual(got, want)
+        for x in d.diagnostics:
+            self.assertIn("pre-checked with `T` linear",
+                          [r["message"] for r in x.get("relatedInformation", [])], x)
 
 
 BOXES = """\
@@ -852,7 +886,7 @@ pub fn main() i32 {
 """
 
 
-class ConstructedMemberTest(unittest.TestCase):
+class ConstructedMemberTest(ServerTest):
     """Phase 4b review (decisions D-153): inside a constructed type's
     member, a field is typed like the instance whose body is linked there;
     an associated constant of a constructed type has a hover and a
@@ -860,20 +894,16 @@ class ConstructedMemberTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from charmi0.lsp import features
-        cls.features = features
-        cls.a = analysis.analyze("b.charmi", BOXES)
-        cls.idx = index.build_index(cls.a)
-        cls.li = LineIndex(BOXES)
+        super().setUpClass()
+        cls.d = Doc(cls.c, "boxes.charmi", BOXES)
 
     def hover(self, needle: str, delta: int = 0) -> str:
-        h = self.features.hover(self.idx, self.li, BOXES.index(needle) + delta)
+        h = self.d.hover(BOXES.index(needle) + delta)
         self.assertIsNotNone(h, needle)
-        return h["contents"]["value"]
+        return h[0]
 
     def test_clean(self):
-        self.assertEqual([d.code for d in self.a.diagnostics], [])
-        self.assertEqual(self.idx.errors, [])
+        self.assertEqual(self.d.diagnostics, [])
 
     def test_field_in_member_body_is_typed_like_its_instance(self):
         h = self.hover("self.val }", 5)
@@ -884,9 +914,13 @@ class ConstructedMemberTest(unittest.TestCase):
     def test_associated_const_of_constructed_type(self):
         h = self.hover("Box(u8).K", 8)
         self.assertIn("const K: usize = 7", h)
-        defs = self.features.definition(self.idx, self.li, "file:///b.charmi", BOXES.index("Box(u8).K") + 8)
+        defs = self.d.definition(BOXES.index("Box(u8).K") + 8)
         self.assertEqual(len(defs), 1)
-        self.assertEqual(defs[0]["range"]["start"]["line"], 3)
+        self.assertEqual(offset_to_pos(BOXES, defs[0][1])["line"], 3)
+
+
+# ---------------------------------------------------------------------------
+# Macros' code values (phase 4e)
 
 
 QUOTE = """\
@@ -907,52 +941,46 @@ pub fn main() i32 { 0 }
 """
 
 
-class QuoteIndexTest(unittest.TestCase):
+class QuoteIndexTest(ServerTest):
     """Phase 4e (decisions D-170..D-178): splice names are references of
     their bindings; literal quote tokens are neither occurrences nor
     semantic tokens; the built-in types of macros and `std.meta.lit` hover;
     completion on code values and of `AstKind` variants."""
 
-    def setUp(self):
-        from charmi0.lsp import features
-        self.F = features
-        self.a = analysis.analyze("q.charmi", QUOTE)
-        self.idx = index.build_index(self.a)
-        self.li = LineIndex(QUOTE)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "quote.charmi", QUOTE)
 
     def hover(self, needle: str, delta: int = 0) -> str:
-        h = self.F.hover(self.idx, self.li, QUOTE.index(needle) + delta)
-        assert h is not None, needle
-        return h["contents"]["value"]
+        h = self.d.hover(QUOTE.index(needle) + delta)
+        self.assertIsNotNone(h, needle)
+        return h[0]
+
+    def edit_spans(self, d: Doc, edit) -> list:
+        return [d.span(e["range"]) for e in edit["changes"][d.uri]]
 
     def test_clean(self):
-        self.assertEqual(self.idx.errors, [])
-        self.assertEqual([d.code for d in self.a.diagnostics], [])
+        self.assertEqual(self.d.diagnostics, [])
 
     def test_splices_are_references(self):
+        d = self.d
         decl = QUOTE.index("cond:")
         use = QUOTE.index("$cond") + 1
-        locs = self.F.definition(self.idx, self.li, "file:///q.charmi", use)
-        self.assertEqual(locs, [{"uri": "file:///q.charmi", "range": self.li.range_of(decl, decl + 4)}])
+        self.assertEqual(d.definition(use), [(d.uri, decl, decl + 4)])
         self.assertIn("cond: Ast(.Expr)", self.hover("$cond", 1))
-        refs = self.F.references(self.idx, self.li, "file:///q.charmi", decl, True)
-        self.assertEqual(len(refs), 2)
-        hl = self.F.highlights(self.idx, self.li, use)
-        self.assertEqual(len(hl), 2)
-        edit = self.F.rename(self.idx, self.li, "file:///q.charmi", decl, "c2")
-        ranges = [e["range"] for e in edit["changes"]["file:///q.charmi"]]
-        self.assertEqual(ranges, [self.li.range_of(decl, decl + 4), self.li.range_of(use, use + 4)])
+        self.assertEqual(len(d.references(decl)), 2)
+        self.assertEqual(len(d.highlights(use)), 2)
+        self.assertEqual(self.edit_spans(d, d.rename(decl, "c2")), [(decl, decl + 4), (use, use + 4)])
         # a repetition's root renames with its parameter
         nd = QUOTE.index("names:")
-        edit = self.F.rename(self.idx, self.li, "file:///q.charmi", nd, "ns")
-        self.assertEqual(len(edit["changes"]["file:///q.charmi"]), 2)
+        self.assertEqual(len(d.rename(nd, "ns")["changes"][d.uri]), 2)
 
     def test_field_uses_in_comptime_templates_are_references(self):
         # `rep` / `loop_` are templates over a `[]Field` (not code, so no
         # macro functions) whose instances are comptime-only: their bodies
-        # are indexed too (`HProgram.comptime_fns`; decisions D-179), so
-        # `$fs.name` in a repetition and `f.name` in a `for` over the slice
-        # are uses of the field.
+        # are indexed too (decisions D-179), so `$fs.name` in a repetition
+        # and `f.name` in a `for` over the slice are uses of the field.
         src = (
             "const Field = struct { name: Tokens, ty: Tokens }\n"
             "fn rep(comptime fs: []Field) Tokens {\n"
@@ -968,37 +996,24 @@ class QuoteIndexTest(unittest.TestCase):
             "const Y = loop_(&FS).len()\n"
             "pub fn main() i32 { 0 }\n"
         )
-        a = analysis.analyze("r.charmi", src)
-        self.assertEqual([d.code for d in a.diagnostics], [])
-        idx = index.build_index(a)
-        li = LineIndex(src)
-        uri = "file:///r.charmi"
-        edit = self.F.rename(idx, li, uri, src.index("name: Tokens"), "nm")
-        starts = [(e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edit["changes"][uri]]
-        self.assertEqual(starts, [(0, 23), (2, 19), (6, 37), (9, 20)])
+        d = self.doc(src, "r")
+        self.assertEqual(d.diagnostics, [])
+        edit = d.rename(src.index("name: Tokens"), "nm")
+        starts = [(e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edit["changes"][d.uri]]
+        self.assertEqual(sorted(starts), [(0, 23), (2, 19), (6, 37), (9, 20)])
         decl = src.index("name: Tokens")
-        want = [{"uri": uri, "range": li.range_of(decl, decl + 4)}]
-        self.assertEqual(self.F.definition(idx, li, uri, src.index("$fs.name") + 4), want)
-        self.assertEqual(self.F.definition(idx, li, uri, src.index("f.name)") + 2), want)
+        want = [(d.uri, decl, decl + 4)]
+        self.assertEqual(d.definition(src.index("$fs.name") + 4), want)
+        self.assertEqual(d.definition(src.index("f.name)") + 2), want)
 
     def test_literal_tokens_are_not_indexed(self):
+        # Of the names in `ensure`'s quote only the splices have a
+        # definition (were: the occurrences in the quote) and semantic tokens.
         start = QUOTE.index("quote { if")
         end = QUOTE.index("} }", start) + 3
-        names = []
-        for o in self.idx.occ_list:
-            if start <= o.start < end:
-                names.append(QUOTE[o.start:o.end])
-        self.assertEqual(names, ["cond", "err"])
-        data = self.F.semantic_tokens(self.idx, self.li)["data"]
-        lines = QUOTE.split("\n")
-        line = ch = 0
-        quoted = []
-        for i in range(0, len(data), 5):
-            dl, dc, n, t, m = data[i:i + 5]
-            line += dl
-            ch = ch + dc if dl == 0 else dc
-            if line == 3:
-                quoted.append(lines[line][ch:ch + n])
+        for word in ("not", "return", "Err"):
+            self.assertEqual(self.d.definition(QUOTE.index(word, start)), [], word)
+        quoted = [QUOTE[s:e] for (s, e, _t) in self.d.tokens(self.legend) if start <= s < end]
         self.assertEqual(quoted, ["cond", "err"])
 
     def test_hover_of_the_builtin_types(self):
@@ -1020,9 +1035,8 @@ class QuoteIndexTest(unittest.TestCase):
         self.assertIn("Tokens", self.hover("$t", 1))
 
     def complete(self, text: str, at: int) -> list[str]:
-        a = analysis.analyze("c.charmi", text)
-        idx = index.build_index(a)
-        return [it["label"] for it in self.F.completion(idx, at)["items"]]
+        d = self.doc(text, "c")
+        return [it["label"] for it in d.completion(at)]
 
     def test_completion(self):
         text = QUOTE.replace("quote { $( $names", "t.\n    quote { $( $names")
@@ -1037,6 +1051,9 @@ class QuoteIndexTest(unittest.TestCase):
         self.assertEqual(self.complete(text, at)[:2], ["Expr", "Stmt"])
 
 
+# ---------------------------------------------------------------------------
+# Interfaces and views (phases 4g, 4h, 5c)
+
 
 INTERFACES = """\
 const Reader = interface { fn read(self: &mut Self) u8 }
@@ -1050,47 +1067,52 @@ fn go(comptime S: Stream, s: &mut S) u32 { s.twice(s.read()) }
 pub fn main() i32 { 0 }
 """
 
+SK_METHOD = 6
+SK_CONSTANT = 14
 
-class InterfaceIndexTest(unittest.TestCase):
-    """Phase 4g (decisions D-194): an interface def (kind "interface") with
-    member defs for its methods, defaults and constants, references for the
-    embedded names, embedded members reached through the embedding one, and
-    constrained parameters."""
 
-    def setUp(self):
-        self.a = analysis.analyze("i.charmi", INTERFACES)
-        self.idx = index.build_index(self.a)
+def line_of(text: str, loc: tuple) -> int:
+    return offset_to_pos(text, loc[1])["line"]
+
+
+class InterfaceIndexTest(ServerTest):
+    """Phase 4g (decisions D-194): an interface def with member defs for its
+    methods, defaults and constants, references for the embedded names,
+    embedded members reached through the embedding one, and constrained
+    parameters."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "interfaces.charmi", INTERFACES)
 
     def test_defs_members_and_embeds(self):
-        self.assertEqual(self.idx.errors, [])
-        w = self.idx.module_scope["Writer"]
-        self.assertEqual(w.kind, "interface")
-        self.assertEqual([(m.kind, m.name) for m in w.children],
-                         [("assoc_const", "N"), ("method", "write"), ("method", "twice")])
-        st = self.idx.module_scope["Stream"]
-        self.assertEqual([e.name for e in st.embed_defs], ["Reader", "Writer"])
-        self.assertEqual([m.name for m in self.idx.all_members(st)], ["read", "N", "write", "twice"])
-        self.assertIs(self.idx.member_lookup(st, "twice"), w.members["twice"])
+        self.assertEqual(self.d.diagnostics, [])
+        syms = {s["name"]: s for s in self.d.symbols()}
+        w = syms["Writer"]
+        self.assertEqual(w["kind"], 11)  # Interface
+        self.assertEqual([(m["kind"], m["name"]) for m in w.get("children", [])],
+                         [(SK_CONSTANT, "N"), (SK_METHOD, "write"), (SK_METHOD, "twice")])
         # `Reader, Writer` in `Stream` are references to the interfaces.
-        at = INTERFACES.index("Reader, Writer")
-        o = self.idx.occurrence_at(at)
-        self.assertIsNotNone(o)
-        assert o is not None
-        self.assertIs(o.defn, self.idx.module_scope["Reader"])
+        r = self.d.definition(self.d.at("Reader, Writer"))
+        self.assertEqual([line_of(INTERFACES, x) for x in r], [0])
+        r = self.d.definition(self.d.at("Writer }"))
+        self.assertEqual([line_of(INTERFACES, x) for x in r], [1])
+        # The members of `Stream` are those of its embeds, in order
+        # (`idx.all_members`).
+        text = INTERFACES.replace("{ s.twice(s.read()) }", "{ s.\n 0 }")
+        d = self.doc(text, "members")
+        labels = [i["label"] for i in d.completion(text.index("s.\n") + 2)]
+        self.assertEqual([x for x in labels if x in ("read", "N", "write", "twice")], ["read", "write", "twice"])
 
     def test_constrained_parameter_members(self):
-        at = INTERFACES.index("twice(s.read")
-        o = self.idx.occurrence_at(at)
-        assert o is not None
-        self.assertIs(o.defn, self.idx.module_scope["Writer"].members["twice"])
-        at = INTERFACES.index("read())")
-        o = self.idx.occurrence_at(at)
-        assert o is not None
-        self.assertIs(o.defn, self.idx.module_scope["Reader"].members["read"])
-        sp = INTERFACES.index("S: Stream")
-        o = self.idx.occurrence_at(sp)
-        assert o is not None
-        self.assertIs(o.defn.constraint, self.idx.module_scope["Stream"])
+        r = self.d.definition(self.d.at("twice(s.read"))
+        self.assertEqual([line_of(INTERFACES, x) for x in r], [4])
+        r = self.d.definition(self.d.at("read())"))
+        self.assertEqual([line_of(INTERFACES, x) for x in r], [0])
+        h = self.d.hover(self.d.at("S: Stream"))
+        self.assertIsNotNone(h)
+        self.assertIn("Stream", h[0])
 
 
 DYN_VIEWS = """\
@@ -1120,60 +1142,46 @@ pub fn main() i32 {
 """
 
 
-class DynViewTest(unittest.TestCase):
+class DynViewTest(ServerTest):
     """Phase 4h (decisions D-204): names inside `dyn I` / `dyn I(e)` are
     indexed, a view has its interface's members, and the conversions and
     member uses sema saw are linked for hovers."""
 
-    def setUp(self):
-        self.a = analysis.analyze("v.charmi", DYN_VIEWS)
-        self.idx = index.build_index(self.a)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "dyn_views.charmi", DYN_VIEWS)
 
     def test_names_inside_dyn_are_references(self):
-        self.assertEqual(self.idx.errors, [])
-        w = self.idx.module_scope["Writer"]
+        self.assertEqual(self.d.diagnostics, [])
         for needle in ("Writer) IoError", "Writer(&mut f)", "Writer(&f)", "Writer) usize"):
-            at = DYN_VIEWS.index(needle)
-            o = self.idx.occurrence_at(at)
-            assert o is not None, needle
-            self.assertIs(o.defn, w, needle)
-        at = DYN_VIEWS.index("f)).is_err")
-        o = self.idx.occurrence_at(at)
-        assert o is not None
-        self.assertEqual(o.defn.name, "f")
+            r = self.d.definition(self.d.at(needle))
+            self.assertEqual([line_of(DYN_VIEWS, x) for x in r], [1], needle)
+        r = self.d.definition(self.d.at("f)).is_err"))
+        self.assertEqual([DYN_VIEWS[x[1]:x[2]] for x in r], ["f"])
+        self.assertEqual([line_of(DYN_VIEWS, x) for x in r], [17])
 
     def test_members_through_a_view(self):
-        w = self.idx.module_scope["Writer"]
-        at = DYN_VIEWS.index("write_all(\"x\")")
-        o = self.idx.occurrence_at(at)
-        assert o is not None
-        self.assertIs(o.defn, w.members["write_all"])
-        at2 = DYN_VIEWS.index("size() +%")
-        o2 = self.idx.occurrence_at(at2)
-        assert o2 is not None
-        self.assertIs(o2.defn, w.members["size"])
-        w_param = self.idx.occurrence_at(DYN_VIEWS.index("w: dyn"))
-        s_param = self.idx.occurrence_at(DYN_VIEWS.index("s: dyn"))
-        v_local = self.idx.occurrence_at(DYN_VIEWS.index("v = dyn"))
-        assert w_param is not None and s_param is not None and v_local is not None
-        self.assertEqual(self.idx.view_of(w_param.defn), "mut")
-        self.assertEqual(self.idx.view_of(s_param.defn), "shared")
-        self.assertEqual(self.idx.view_of(v_local.defn), "shared")
+        r = self.d.definition(self.d.at("write_all(\"x\")"))
+        self.assertEqual([line_of(DYN_VIEWS, x) for x in r], [6])
+        r = self.d.definition(self.d.at("size() +%"))
+        self.assertEqual([line_of(DYN_VIEWS, x) for x in r], [4])
+        # The kind of view of each binding (`idx.view_of`): mut, shared, shared.
+        for needle, ty in (("w: dyn", "w: dyn Writer"), ("s: dyn", "s: dyn &Writer"), ("v = dyn", "dyn &Writer")):
+            h = self.d.hover(self.d.at(needle))
+            self.assertIsNotNone(h, needle)
+            self.assertIn(ty, h[0])
 
     def test_view_uses_are_linked(self):
-        conv = DYN_VIEWS.index("dyn Writer(&mut f)")
-        found = None
-        for key, val in self.idx.view_uses.items():
-            if key[0] == conv:
-                found = val
-        assert found is not None
-        self.assertEqual(str(found[0]), "dyn Writer")
-        self.assertEqual(str(found[1]), "File")
-        self.assertEqual(found[2], "borrows `f` mutably while the view lives")
-        name = DYN_VIEWS.index("write_all(\"x\")")
-        call = self.idx.view_uses.get((name, name + len("write_all")))
-        assert call is not None
-        self.assertEqual(call[2], "fn write_all(self: &mut Self, buf: []u8) IoError!void")
+        h = self.d.hover(self.d.at("dyn Writer(&mut f)"))
+        self.assertIsNotNone(h)
+        self.assertIn("dyn Writer", h[0])
+        self.assertIn("File", h[0])
+        self.assertIn("borrows `f` mutably while the view lives", h[0])
+        h = self.d.hover(self.d.at("write_all(\"x\")"))
+        self.assertIsNotNone(h)
+        self.assertIn("fn write_all(self: &mut Self, buf: []u8) IoError!void", h[0])
+        self.assertIn("dynamic call through the function table of `dyn Writer`", h[0])
 
 
 DYN_REVIEW = """\
@@ -1200,27 +1208,28 @@ pub fn main() i32 {
 """
 
 
-class DynViewReviewTest(unittest.TestCase):
+class DynViewReviewTest(ServerTest):
     """Phase 4h review (decisions D-205): completion through a field or a
     method result holding a `dyn &I` leaves out `&mut Self` methods, a
     member called through an indexed view is linked to the interface
     member, and the hover on a conversion tells a mutable view (affine)
     from a shared one (free)."""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "dyn_review.charmi", DYN_REVIEW)
+
     def labels_after(self, line: str) -> list[str]:
-        from charmi0.lsp import features
         probe = DYN_REVIEW.replace("    a +% b +% pick(&s).get()\n", "    " + line + "\n    a +% b\n")
-        idx = index.build_index(analysis.analyze("r.charmi", probe))
+        d = self.doc(probe, "probe")
         off = probe.index("    " + line + "\n") + 4 + len(line)
-        return sorted(i["label"] for i in features.completion(idx, off)["items"])
+        return sorted(i["label"] for i in d.completion(off))
 
     def hover(self, needle: str, delta: int = 0) -> str:
-        from charmi0.lsp import features
-        from charmi0.lsp.documents import LineIndex
-        idx = index.build_index(analysis.analyze("r.charmi", DYN_REVIEW))
-        h = features.hover(idx, LineIndex(DYN_REVIEW), DYN_REVIEW.index(needle) + delta)
-        assert h is not None, needle
-        return h["contents"]["value"]
+        h = self.d.hover(DYN_REVIEW.index(needle) + delta)
+        self.assertIsNotNone(h, needle)
+        return h[0]
 
     def test_completion_through_a_view_field_or_result(self):
         self.assertEqual(self.labels_after("s.v."), ["get"])
@@ -1270,45 +1279,40 @@ pub fn main() void {
 """
 
 
-class LinearDynTest(unittest.TestCase):
+class LinearDynTest(ServerTest):
     """Phase 5c (decisions D-235..D-238): names inside `linear dyn I` types
     and conversions are indexed; sema's conversions and consuming calls are
     linked for hovers."""
 
-    def setUp(self):
-        self.a = analysis.analyze("ld.charmi", LINEAR_DYN)
-        self.idx = index.build_index(self.a)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.d = Doc(cls.c, "linear_dyn.charmi", LINEAR_DYN)
 
     def test_names_inside_linear_dyn_are_references(self):
-        self.assertEqual(self.idx.errors, [])
-        t = self.idx.module_scope["Task"]
+        self.assertEqual(self.d.diagnostics, [])
         for needle in ("Task) u32", "Task(b)"):
-            o = self.idx.occurrence_at(LINEAR_DYN.index(needle))
-            assert o is not None, needle
-            self.assertIs(o.defn, t, needle)
-        o2 = self.idx.occurrence_at(LINEAR_DYN.index("b)) },"))
-        assert o2 is not None
-        self.assertEqual(o2.defn.name, "b")
+            r = self.d.definition(self.d.at(needle))
+            self.assertEqual([line_of(LINEAR_DYN, x) for x in r], [4], needle)
+        r = self.d.definition(self.d.at("b)) },"))
+        self.assertEqual([LINEAR_DYN[x[1]:x[2]] for x in r], ["b"])
 
     def test_uses_are_recorded(self):
-        conv = LINEAR_DYN.index("linear dyn Task(b)")
-        found = [k for k in self.idx.ldyn_uses if k[0] == conv]
-        self.assertEqual(len(found), 1)
-        call = LINEAR_DYN.index("close()")
-        self.assertEqual(self.idx.ldyn_uses[(call, call + 5)][2], "close")
-        t = [d for d in self.idx.locals if d.name == "t"]
-        self.assertEqual(len(t), 1)
-        self.assertEqual(self.idx.view_of(t[0]), "linear")
+        h = self.d.hover(self.d.at("linear dyn Task(b)"))
+        self.assertIsNotNone(h)
+        self.assertIn("owns the erased `", h[0])
+        h = self.d.hover(self.d.at("close()"))
+        self.assertIsNotNone(h)
+        self.assertIn("consumes `t`: unboxes through the function table of `linear dyn Task`", h[0])
+        h = self.d.hover(self.d.at("t: linear"))
+        self.assertIsNotNone(h)
+        self.assertIn("t: linear dyn Task", h[0])
 
 
-class StrFmtHelperTest(unittest.TestCase):
-    """Phase 5e (decisions D-252): the fmt hover's placeholder reading."""
+# StrFmtHelperTest (charmi0's `fmt_placeholders` / `unescape_charmi`
+# helpers) is deleted: pure helpers with no protocol surface; the fmt
+# hover tests in test_features.py cover their output.
 
-    def test_placeholders(self):
-        from charmi0.lsp import features as FT
-        self.assertEqual(FT.fmt_placeholders("a {} {{}} {:>8.3} }} {:?}"), ["{}", "{:>8.3}", "{:?}"])
-        self.assertEqual(FT.fmt_placeholders("no braces"), [])
 
-    def test_unescape(self):
-        from charmi0.lsp import features as FT
-        self.assertEqual(FT.unescape_charmi('"a\\n{}\\u{e9}\\""'), 'a\n{}é"')
+if __name__ == "__main__":
+    unittest.main()

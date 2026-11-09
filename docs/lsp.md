@@ -1,23 +1,32 @@
 # Charmi language server
 
-`python -m charmi0.lsp` is a language server for Charmi: LSP 3.17 over stdio,
-written in Python with only the standard library (hand-written JSON-RPC, no
-pygls). It runs the real `charmi0` front end and CIR checkers on the text in the
-editor, so its diagnostics are exactly those of `charmi0 check`. The VS Code
-extension in `editors/vscode/` launches it; see `editors/vscode/README.md` for
+`charmc lsp` is the language server for Charmi: LSP 3.17 over stdio, part of
+charmc, the self-hosted compiler (charmc/src/lsp/; ported from charmi0's Python
+server, decisions D-1450..). It runs charmc's front end and CIR checkers on the
+text in the editor, so its diagnostics are exactly those of `charmc check`. The VS
+Code extension in `editors/vscode/` launches it; see `editors/vscode/README.md` for
 how to install the extension (from a `.vsix`) and for its settings.
+
+Status (2026-11-08, checklist docs/checklists/tooling-port-lsp.md): the protocol,
+documents and diagnostics are at parity with charmi0's server; the index and the
+features (hover, definition, references, highlights, symbols, completion,
+signature help, rename, semantic tokens, test lenses) cover names, members of
+types known from annotations, struct literals and declared return types, and
+items of other modules through resolve; the hovers on macros, pipelines,
+`??`, builtins, reflection and views, the unsafe lens, import-path completion,
+references across the package's files, the open-document overlay and
+formatting are still charmi0-only (see the checklist and the hand-off).
 
 ## Running it
 
 ```
-uv run --project <repo> python -m charmi0.lsp            # from any directory
-uv run --project <repo> python -m charmi0.lsp --stdio    # same; --stdio is accepted and ignored
+charmc lsp            # from any directory
+charmc lsp --stdio    # same; --stdio is accepted and ignored
 ```
 
-The server always talks over stdin/stdout. `uv sync` installs `charmi0` into the
-project venv as an editable package (pyproject `[build-system]`, `uv_build`), so
-`python -m charmi0.lsp` works from any working directory. `charmi0/lsp/launch.py`
-still exists for environments that run the server with a different interpreter.
+The server always talks over stdin/stdout, on one thread: it frames what has
+arrived with `poll(2)`, so cancellations that arrive while a message is handled
+are seen before the next request (D-1451).
 
 Options:
 
@@ -25,14 +34,14 @@ Options:
 | --- | --- |
 | `--stdio` | accepted for `vscode-languageclient`; stdio is the only transport |
 | `--log-file PATH` | append the server log to `PATH` (it also goes to stderr, and errors to `window/logMessage`) |
-| `--version` | print `charmi0-lsp <version>` and exit |
+| `--version` | print `charmc-lsp <version>` and exit |
 
 `initializationOptions` (all optional):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `diagnosticsDelayMs` | `200` | debounce: diagnostics are published this long after the last edit (clamped to 0–60000; non-numbers and non-finite values are ignored) |
-| `target` | the host's triple | phase 6h (decisions D-389): the triple documents are checked for, as `charmi0 check --target`: `target.os` / `target.arch` / `match` / `comptime if` on them follow it (`aarch64-apple-darwin` checks the macOS branches); a triple with an unknown architecture or OS is ignored |
+| `target` | the host's triple | phase 6h (decisions D-389): the triple documents are checked for, as `charmc check --target`: `target.os` / `target.arch` / `match` / `comptime if` on them follow it (`aarch64-apple-darwin` checks the macOS branches); a triple with an unknown architecture or OS is ignored |
 
 ## Features
 
@@ -552,11 +561,8 @@ handy way to poke the server by hand.
 
 ## Limitations
 
-* **Language level.** The server and the formatter run on `charmi0`, which is frozen at the tag
-  `charmi0-seed-1` (docs/bootstrap.md).  Language that only `charmc` accepts is not understood: such a file
-  (marked `// expect-compiler: charmc`) gets one information diagnostic saying its diagnostics may be wrong, and
-  is still analysed; `charmi0 fmt` notes the freeze when it meets a syntax error.  `serverInfo.version` is
-  `charmi0-seed-1`.  Porting both to `charmc` is a Phase 10 item.
+* **Positions.** charmc's spans are byte offsets; the server converts them to UTF-16 positions per line
+  (D-1452).  Diagnostics carry `"source": "charmc"`, and `serverInfo` is `charmc-lsp` with charmc's version.
 * Rename stays within the current document (renaming a `pub` item does not
   update other files that use it, an item of another module is refused, and
   the rename conflict check only sees this file); diagnostics whose primary
@@ -601,19 +607,15 @@ code --install-extension charmi-0.1.0.vsix
 only works after `bun run build` and with those flags (there is no
 `vscode:prepublish` hook, because vsce would run it with npm).
 
-Open the repository (or a folder inside it) as the workspace. The server is
-started as `uv run --project ${workspaceFolder} python -m charmi0.lsp` with the
-checkout root as `${workspaceFolder}` and working directory; override with
-`charmi.server.command` / `charmi.server.args` / `charmi.server.cwd` /
-`charmi.server.env`, disable with `charmi.server.enable`, and trace the
-JSON-RPC traffic with `charmi.trace.server` (`off` / `messages` / `verbose`).
-*Charmi: Restart Language Server* restarts it (so does changing a
-`charmi.server.*` setting). With the default `charmi.server.args` the
-extension launches nothing unless a workspace folder or the active file is
-inside a charmi checkout (it reports how to configure the server instead of
-letting `uv run --project` create a `.venv` in an unrelated project). The
-extension spawns the server process itself and does not wait for its
-handshake: a server that never answers `initialize` is killed after 2 seconds
+The server is started as `charmc lsp` in `${workspaceFolder}`: `charmc` is found
+on `PATH`, else in `~/.local/bin`, else as the newest build of the charmi checkout
+around the workspace (`build/dev/charmc`, `build/charmc/<hash>/charmc`; D-1458).
+Override with `charmi.server.command` / `charmi.server.args` / `charmi.server.cwd` /
+`charmi.server.env`, disable with `charmi.server.enable`, and trace the JSON-RPC
+traffic with `charmi.trace.server` (`off` / `messages` / `verbose`). *Charmi:
+Restart Language Server* restarts it (so does changing a `charmi.server.*`
+setting). The extension spawns the server process itself and does not wait for
+its handshake: a server that never answers `initialize` is killed after 2 seconds
 when the server is restarted, its settings change, or the window closes.
 
 Extension tests (Bun): `cd editors/vscode && bun run test` runs the grammar

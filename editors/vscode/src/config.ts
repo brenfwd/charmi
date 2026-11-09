@@ -6,8 +6,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export const DEFAULT_COMMAND = "uv";
-export const DEFAULT_ARGS: readonly string[] = ["run", "--project", "${workspaceFolder}", "python", "-m", "charmi0.lsp"];
+// The server is `charmc lsp` (decisions D-1458): `charmc` on PATH, else in
+// ~/.local/bin, else the newest build in the charmi checkout around the
+// workspace (`build/dev/charmc`, `build/charmc/<hash>/charmc`).
+export const DEFAULT_COMMAND = "charmc";
+export const DEFAULT_ARGS: readonly string[] = ["lsp"];
 export const DEFAULT_CWD = "${workspaceFolder}";
 
 /** The `charmi.server.*` settings as read from the configuration. */
@@ -30,14 +33,6 @@ export interface ServerLaunch {
   args: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
-  /**
-   * Set when `charmi.server.args` are the defaults: they run the server from
-   * the project `${workspaceFolder}` stands for (resolved here), which must
-   * therefore be a charmi checkout. Anything else would make `uv run
-   * --project` create a virtual environment and lock file in some unrelated
-   * project before failing.
-   */
-  requiredCheckout?: string;
 }
 
 const VARIABLE = /\$\{([^}]+)\}/g;
@@ -65,10 +60,10 @@ export function unresolvedVariable(value: string): string | undefined {
   return m ? m[0] : undefined;
 }
 
-/** True if `dir` is a charmi checkout (it contains the charmi0 package). */
+/** True if `dir` is a charmi checkout (it contains charmc/charmi.toml). */
 export function isCharmiRoot(dir: string): boolean {
   try {
-    return fs.statSync(path.join(dir, "charmi0", "__init__.py")).isFile();
+    return fs.statSync(path.join(dir, "charmc", "charmi.toml")).isFile();
   } catch {
     return false;
   }
@@ -99,8 +94,8 @@ export function findCharmiCheckout(folders: readonly string[], activeFile?: stri
  * Choose the directory `${workspaceFolder}` stands for: the charmi checkout
  * containing (or equal to) a workspace folder, else the checkout containing
  * the active file, else the first workspace folder, else the active file's
- * directory. The server must run from the repository root, because
- * `python -m charmi0.lsp` imports the compiler from the working directory.
+ * directory (charmc finds the standard library next to itself or above the
+ * working directory).
  */
 export function pickWorkspaceFolder(folders: readonly string[], activeFile?: string): string | undefined {
   const root = findCharmiCheckout(folders, activeFile);
@@ -122,31 +117,55 @@ function isExecutableFile(p: string): boolean {
   }
 }
 
+/** The newest charmc binary built in the checkout `root`, if any. */
+export function checkoutCharmc(root: string): string | undefined {
+  const found: string[] = [path.join(root, "build", "dev", "charmc")];
+  try {
+    for (const h of fs.readdirSync(path.join(root, "build", "charmc"))) found.push(path.join(root, "build", "charmc", h, "charmc"));
+  } catch {
+    // no builds
+  }
+  let best: string | undefined;
+  let bestTime = -1;
+  for (const f of found) {
+    if (!isExecutableFile(f)) continue;
+    const t = fs.statSync(f).mtimeMs;
+    if (t > bestTime) {
+      best = f;
+      bestTime = t;
+    }
+  }
+  return best;
+}
+
 /**
  * Resolve a bare command name against PATH (and PATHEXT on Windows). For the
- * default `uv`, also try the standard install locations, because an editor
- * started from a desktop launcher often lacks ~/.local/bin on its PATH.
- * Paths (anything containing a separator) and unresolvable names are
- * returned unchanged; spawning then reports the error.
+ * default `charmc`, also try ~/.local/bin (an editor started from a desktop
+ * launcher often lacks it on its PATH) and then the newest build in the
+ * checkout `checkout`. Paths (anything containing a separator) and
+ * unresolvable names are returned unchanged; spawning then reports the error.
  */
 export function resolveCommand(
   command: string,
   env: NodeJS.ProcessEnv,
   home: string = os.homedir(),
   platform: NodeJS.Platform = process.platform,
+  checkout?: string,
 ): string {
   if (command.includes("/") || (platform === "win32" && command.includes("\\"))) return command;
   const exts = platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter((e) => e !== "") : [""];
   const sep = platform === "win32" ? ";" : ":";
   const dirs = (env.PATH ?? env.Path ?? "").split(sep).filter((d) => d !== "");
-  if (command === DEFAULT_COMMAND) {
-    dirs.push(path.join(home, ".local", "bin"), path.join(home, ".cargo", "bin"));
-  }
+  if (command === DEFAULT_COMMAND) dirs.push(path.join(home, ".local", "bin"));
   for (const d of dirs) {
     for (const e of exts) {
       const candidate = path.join(d, command + e);
       if (isExecutableFile(candidate)) return candidate;
     }
+  }
+  if (command === DEFAULT_COMMAND && checkout !== undefined && isCharmiRoot(checkout)) {
+    const built = checkoutCharmc(checkout);
+    if (built !== undefined) return built;
   }
   return command;
 }
@@ -164,22 +183,12 @@ export function buildServerLaunch(settings: ServerSettings, ctx: VariableContext
   const rawCwd = settings.cwd !== undefined && settings.cwd.trim() !== "" ? settings.cwd : DEFAULT_CWD;
   const env: NodeJS.ProcessEnv = { ...ctx.env };
   for (const [k, v] of Object.entries(settings.env ?? {})) env[k] = sub(String(v));
-  const command = resolveCommand(sub(rawCommand), env, ctx.home);
-  const launch: ServerLaunch = { command, args, cwd: sub(rawCwd), env };
-  if (isDefaultArgs(settings.args)) launch.requiredCheckout = sub("${workspaceFolder}");
-  return launch;
+  const command = resolveCommand(sub(rawCommand), env, ctx.home, process.platform, ctx.workspaceFolder);
+  return { command, args, cwd: sub(rawCwd), env };
 }
-
-/** Shown when the default settings would run the server outside a charmi checkout. */
-export const NO_CHECKOUT_PROBLEM =
-  "no charmi checkout found: the default charmi.server.args run `uv run --project ${workspaceFolder} python -m charmi0.lsp`, " +
-  "which needs ${workspaceFolder} to be the charmi repository (the folder containing charmi0/), but no workspace folder or " +
-  "active file is inside one. Open the charmi repository (or a folder in it), or set charmi.server.args to run the server " +
-  'from your checkout, e.g. ["run", "--project", "/path/to/charmi", "python", "/path/to/charmi/charmi0/lsp/launch.py"]';
 
 /** A problem that makes launching pointless, phrased for the user; undefined if none. */
 export function launchProblem(launch: ServerLaunch): string | undefined {
-  if (launch.requiredCheckout !== undefined && !isCharmiRoot(launch.requiredCheckout)) return NO_CHECKOUT_PROBLEM;
   for (const v of [launch.command, launch.cwd, ...launch.args]) {
     const u = unresolvedVariable(v);
     if (u !== undefined) {
@@ -194,7 +203,8 @@ export function launchProblem(launch: ServerLaunch): string | undefined {
   // resolveCommand turns every name it finds into an absolute path.
   const isPath = path.isAbsolute(launch.command) || launch.command.includes("/") || launch.command.includes("\\");
   if (!isPath) {
-    const hint = launch.command === DEFAULT_COMMAND ? "install uv (https://docs.astral.sh/uv/) or " : "";
+    const hint =
+      launch.command === DEFAULT_COMMAND ? "put charmc on PATH (or build it in the charmi checkout: build/dev/charmc) or " : "";
     return `cannot find \`${launch.command}\` on PATH; ${hint}set charmi.server.command`;
   }
   if (!isExecutableFile(path.resolve(launch.cwd, launch.command))) {
@@ -211,8 +221,8 @@ export function describeLaunch(launch: ServerLaunch): string {
 
 // -- running tests (phase 5a, decisions D-218) --------------------------------
 
-/** The default `charmi.test.command`: the repository's `charmi0 test`. */
-export const DEFAULT_TEST_COMMAND = "uv run --project ${workspaceFolder} charmi0 test";
+/** The default `charmi.test.command`: `charmc test`. */
+export const DEFAULT_TEST_COMMAND = "charmc test";
 
 /** A word for a POSIX shell: quoted unless it is plainly safe. */
 export function shellQuote(s: string): string {
@@ -233,7 +243,7 @@ export function buildTestCommand(setting: string | undefined, file: string, name
   return parts.join(" ");
 }
 
-export const DEFAULT_AUDIT_COMMAND = "uv run --project ${workspaceFolder} charmi0 audit";
+export const DEFAULT_AUDIT_COMMAND = "charmc audit";
 
 /**
  * The command line the "N unsafe (M macro-made)" code lens types into a

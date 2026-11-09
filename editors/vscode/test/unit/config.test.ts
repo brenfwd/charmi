@@ -14,7 +14,7 @@ import {
   findCharmiCheckout,
   findCharmiRoot,
   launchProblem,
-  NO_CHECKOUT_PROBLEM,
+  checkoutCharmc,
   pickWorkspaceFolder,
   resolveCommand,
   shellQuote,
@@ -33,8 +33,8 @@ function mkdirp(...parts: string[]): string {
 
 function fakeCheckout(name: string): string {
   const root = mkdirp(name);
-  mkdirp(name, "charmi0");
-  fs.writeFileSync(path.join(root, "charmi0", "__init__.py"), "");
+  mkdirp(name, "charmc");
+  fs.writeFileSync(path.join(root, "charmc", "charmi.toml"), "");
   mkdirp(name, "tests", "run");
   return root;
 }
@@ -104,12 +104,18 @@ describe("resolveCommand", () => {
     expect(resolveCommand("./x/uv", { PATH: bin }, "/h", "linux")).toBe("./x/uv");
     expect(resolveCommand("no-such-tool-xyz", { PATH: bin }, "/h", "linux")).toBe("no-such-tool-xyz");
   });
-  test("uv is also looked up in ~/.local/bin and ~/.cargo/bin", () => {
+  test("charmc is also looked up in ~/.local/bin, then in the checkout's builds (D-1458)", () => {
     const home = mkdirp("home");
-    const uv = executable(path.join(home, ".cargo", "bin"), "uv");
-    expect(resolveCommand("uv", { PATH: "" }, home, "linux")).toBe(uv);
-    const uv2 = executable(path.join(home, ".local", "bin"), "uv");
-    expect(resolveCommand("uv", { PATH: "" }, home, "linux")).toBe(uv2);
+    const co = fakeCheckout("repo-builds");
+    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe("charmc");
+    const hashed = executable(path.join(co, "build", "charmc", "abc123"), "charmc");
+    expect(checkoutCharmc(co)).toBe(hashed);
+    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(hashed);
+    const dev = executable(path.join(co, "build", "dev"), "charmc");
+    fs.utimesSync(dev, new Date(), new Date(Date.now() + 10000));
+    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(dev);
+    const local = executable(path.join(home, ".local", "bin"), "charmc");
+    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(local);
   });
   test("non-executable files are skipped", () => {
     const d = mkdirp("noexec");
@@ -122,34 +128,38 @@ describe("resolveCommand", () => {
 describe("buildServerLaunch", () => {
   const root = fakeCheckout("repo2");
   const ctx = { workspaceFolder: root, env: { PATH: "", KEEP: "1" }, home: mkdirp("emptyhome") };
-  test("defaults: uv run --project <root> python -m charmi0.lsp in <root>", () => {
+  test("defaults: charmc lsp in <root>", () => {
     const l = buildServerLaunch({}, ctx);
-    expect(l.command).toBe("uv"); // not on this PATH
-    expect(l.args).toEqual(["run", "--project", root, "python", "-m", "charmi0.lsp"]);
+    expect(l.command).toBe("charmc"); // not on this PATH, not built in the checkout
+    expect(l.args).toEqual(["lsp"]);
     expect(l.cwd).toBe(root);
     expect(l.env.KEEP).toBe("1");
-    expect(launchProblem(l)).toBe("cannot find `uv` on PATH; install uv (https://docs.astral.sh/uv/) or set charmi.server.command");
-    expect(describeLaunch(l)).toBe(`uv run --project ${root} python -m charmi0.lsp  (cwd: ${root})`);
-    const uv = executable(mkdirp("uvbin"), "uv");
-    const found = buildServerLaunch({}, { ...ctx, env: { PATH: path.dirname(uv) } });
-    expect(found.command).toBe(uv);
+    expect(launchProblem(l)).toBe(
+      "cannot find `charmc` on PATH; put charmc on PATH (or build it in the charmi checkout: build/dev/charmc) or set charmi.server.command",
+    );
+    expect(describeLaunch(l)).toBe(`charmc lsp  (cwd: ${root})`);
+    const charmc = executable(mkdirp("charmcbin"), "charmc");
+    const found = buildServerLaunch({}, { ...ctx, env: { PATH: path.dirname(charmc) } });
+    expect(found.command).toBe(charmc);
     expect(launchProblem(found)).toBeUndefined();
+    const built = executable(path.join(root, "build", "dev"), "charmc");
+    expect(buildServerLaunch({}, ctx).command).toBe(built);
   });
   test("the package.json defaults equal the built-in defaults", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "..", "..", "package.json"), "utf8"));
     const props = pkg.contributes.configuration.properties;
-    expect(props["charmi.server.command"].default).toBe("uv");
+    expect(props["charmi.server.command"].default).toBe("charmc");
     expect(props["charmi.server.args"].default).toEqual([...DEFAULT_ARGS]);
     expect(props["charmi.server.cwd"].default).toBe("${workspaceFolder}");
     expect(props["charmi.trace.server"].enum).toEqual(["off", "messages", "verbose"]);
   });
   test("settings override everything; empty strings mean the default", () => {
     const l = buildServerLaunch(
-      { command: "/opt/py/bin/python", args: ["-m", "charmi0.lsp", "--x=${workspaceFolderBasename}"], cwd: "", env: { A: "${userHome}" } },
+      { command: "/opt/charmi/bin/charmc", args: ["lsp", "--log-file=${workspaceFolderBasename}"], cwd: "", env: { A: "${userHome}" } },
       ctx,
     );
-    expect(l.command).toBe("/opt/py/bin/python");
-    expect(l.args).toEqual(["-m", "charmi0.lsp", "--x=repo2"]);
+    expect(l.command).toBe("/opt/charmi/bin/charmc");
+    expect(l.args).toEqual(["lsp", "--log-file=repo2"]);
     expect(l.cwd).toBe(root);
     expect(l.env.A).toBe(ctx.home);
   });
@@ -161,57 +171,33 @@ describe("buildServerLaunch", () => {
     const notExec = buildServerLaunch({ command: path.join(tmp, "nope", "server") }, ctx);
     expect(launchProblem(notExec)).toContain("not an executable file");
   });
-  test("the default args need ${workspaceFolder} to be a charmi checkout", () => {
-    // Otherwise `uv run --project <folder>` would create .venv/uv.lock in
-    // someone else's project before failing.
-    const other = mkdirp("someone-elses-project");
-    fs.writeFileSync(path.join(other, "pyproject.toml"), '[project]\nname = "x"\nversion = "0.1.0"\n');
-    const uv = executable(mkdirp("uvbin2"), "uv");
-    const env = { PATH: path.dirname(uv) };
-    const foreign = buildServerLaunch({}, { workspaceFolder: other, env, home: "/h" });
-    expect(foreign.requiredCheckout).toBe(other);
-    expect(launchProblem(foreign)).toBe(NO_CHECKOUT_PROBLEM);
-    // The defaults spelled out count as the defaults.
-    const spelled = buildServerLaunch({ args: [...DEFAULT_ARGS] }, { workspaceFolder: other, env, home: "/h" });
-    expect(launchProblem(spelled)).toBe(NO_CHECKOUT_PROBLEM);
-    // Explicit args are trusted (e.g. launch.py, which works from anywhere).
-    const custom = buildServerLaunch(
-      { args: ["run", "--project", root, "python", path.join(root, "charmi0", "lsp", "launch.py")] },
-      { workspaceFolder: other, env, home: "/h" },
-    );
-    expect(custom.requiredCheckout).toBeUndefined();
-    expect(launchProblem(custom)).toBeUndefined();
-    expect(launchProblem(buildServerLaunch({}, { workspaceFolder: root, env, home: "/h" }))).toBeUndefined();
-    expect(launchProblem(buildServerLaunch({}, { env, home: "/h" }))).toBe(NO_CHECKOUT_PROBLEM);
-    expect(fs.readdirSync(other)).toEqual(["pyproject.toml"]);
-  });
 });
 
 describe("buildTestCommand (phase 5a, decisions D-218)", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
-  test("the default runs the repository's charmi0 test on the file", () => {
-    expect(DEFAULT_TEST_COMMAND).toBe("uv run --project ${workspaceFolder} charmi0 test");
+  test("the default runs charmc test on the file", () => {
+    expect(DEFAULT_TEST_COMMAND).toBe("charmc test");
     expect(buildTestCommand(undefined, "/repo/a.charmi", undefined, ctx)).toBe(
-      "uv run --project /repo charmi0 test /repo/a.charmi",
+      "charmc test /repo/a.charmi",
     );
     expect(buildTestCommand("  ", "/repo/a.charmi", undefined, ctx)).toBe(
-      "uv run --project /repo charmi0 test /repo/a.charmi",
+      "charmc test /repo/a.charmi",
     );
   });
 
   test("one test is selected with --filter NAME --exact, quoted for the shell", () => {
     expect(buildTestCommand(undefined, "/repo/a.charmi", "adds", ctx)).toBe(
-      "uv run --project /repo charmi0 test /repo/a.charmi --filter adds --exact",
+      "charmc test /repo/a.charmi --filter adds --exact",
     );
     expect(buildTestCommand(undefined, "/my dir/b.charmi", "it's \"odd\"", ctx)).toBe(
-      "uv run --project /repo charmi0 test '/my dir/b.charmi' --filter 'it'\\''s \"odd\"' --exact",
+      "charmc test '/my dir/b.charmi' --filter 'it'\\''s \"odd\"' --exact",
     );
   });
 
   test("the setting replaces the command and expands variables", () => {
-    expect(buildTestCommand("${userHome}/bin/charmi0 test -O2", "x.charmi", undefined, ctx)).toBe(
-      "/home/u/bin/charmi0 test -O2 x.charmi",
+    expect(buildTestCommand("${userHome}/bin/charmc test -O2", "x.charmi", undefined, ctx)).toBe(
+      "/home/u/bin/charmc test -O2 x.charmi",
     );
   });
 
@@ -225,15 +211,15 @@ describe("buildTestCommand (phase 5a, decisions D-218)", () => {
 describe("buildAuditCommand (phase 7b, decisions D-437)", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
-  test("the default runs the repository's charmi0 audit on the file", () => {
-    expect(DEFAULT_AUDIT_COMMAND).toBe("uv run --project ${workspaceFolder} charmi0 audit");
-    expect(buildAuditCommand(undefined, "/repo/a.charmi", ctx)).toBe("uv run --project /repo charmi0 audit /repo/a.charmi");
-    expect(buildAuditCommand(" ", "/my dir/b.charmi", ctx)).toBe("uv run --project /repo charmi0 audit '/my dir/b.charmi'");
+  test("the default runs charmc audit on the file", () => {
+    expect(DEFAULT_AUDIT_COMMAND).toBe("charmc audit");
+    expect(buildAuditCommand(undefined, "/repo/a.charmi", ctx)).toBe("charmc audit /repo/a.charmi");
+    expect(buildAuditCommand(" ", "/my dir/b.charmi", ctx)).toBe("charmc audit '/my dir/b.charmi'");
   });
 
   test("the setting replaces the command and expands variables", () => {
-    expect(buildAuditCommand("${userHome}/bin/charmi0 audit --deny-unsafe", "x.charmi", ctx)).toBe(
-      "/home/u/bin/charmi0 audit --deny-unsafe x.charmi",
+    expect(buildAuditCommand("${userHome}/bin/charmc audit --deny-unsafe", "x.charmi", ctx)).toBe(
+      "/home/u/bin/charmc audit --deny-unsafe x.charmi",
     );
   });
 });

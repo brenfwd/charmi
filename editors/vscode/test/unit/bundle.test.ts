@@ -4,17 +4,18 @@
 //    diagnostics are published into VS Code's diagnostic collection, the
 //    restart command and a settings change restart it, deactivation sends
 //    shutdown + exit, a missing executable is reported to the user, and the
-//    default settings outside a charmi checkout spawn nothing;
+//    default settings with no charmc to be found spawn nothing;
 //  * in child processes: a server that exits during startup (startup-crash.ts)
 //    and one that never answers initialize (hung-start.ts);
-//  * against the real `python -m charmi0.lsp` with the default settings
-//    (`uv run --project <repo> python -m charmi0.lsp`), if the server module
-//    exists and CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
+//  * against the real `charmc lsp` with the default settings (charmc found in
+//    the checkout's builds, D-1458), if one is built and
+//    CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
+import { checkoutCharmc } from "../../src/config";
 import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
@@ -119,13 +120,13 @@ describe("bundled client with a fake server", () => {
     expect((state.rangeFormatProviders ?? []).length).toBeGreaterThan(0);
   });
 
-  test("the test lenses' commands run `charmi0 test` in one terminal (phase 5a)", async () => {
+  test("the test lenses' commands run `charmc test` in one terminal (phase 5a)", async () => {
     await state.commands.get("charmi.runTest")!("/w/a.charmi", "adds two");
     await state.commands.get("charmi.runTests")!("/w/a.charmi");
     expect(state.terminals).toBe(1);
     expect(state.terminalText!.length).toBe(2);
-    expect(state.terminalText![0]).toMatch(/charmi0 test \/w\/a\.charmi --filter 'adds two' --exact$/);
-    expect(state.terminalText![1]).toMatch(/charmi0 test \/w\/a\.charmi$/);
+    expect(state.terminalText![0]).toMatch(/charmc test \/w\/a\.charmi --filter 'adds two' --exact$/);
+    expect(state.terminalText![1]).toMatch(/charmc test \/w\/a\.charmi$/);
   });
 
   test("charmi.restartServer stops the old server and starts a new one", async () => {
@@ -180,25 +181,28 @@ describe("bundled client with a fake server", () => {
     await waitFor("the five crashed servers' exits", () => exitedLines() === 5, 5000);
   }, 30000);
 
-  test("default settings outside a charmi checkout: a launch problem, and the project is left alone", async () => {
+  test("default settings with no charmc to be found: a launch problem, nothing spawned", async () => {
     const proj = path.join(tmp, "someone-elses-project");
     fs.mkdirSync(proj, { recursive: true });
-    fs.writeFileSync(path.join(proj, "pyproject.toml"), '[project]\nname = "x"\nversion = "0.1.0"\ndependencies = []\n');
     fs.writeFileSync(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n");
     const folders = state.folders;
+    const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
     state.folders = [proj];
+    process.env.PATH = "";
+    process.env.HOME = proj;
     try {
       resetState({}, [fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n")]);
       await state.commands.get("charmi.restartServer")!();
       await waitFor("error message", () => state.errors.length > 0);
       expect(state.errors.length).toBe(1);
-      expect(state.errors[0]).toContain("no charmi checkout found");
+      expect(state.errors[0]).toContain("cannot find `charmc` on PATH");
       await new Promise((r) => setTimeout(r, 500));
-      expect(fs.readdirSync(proj).sort()).toEqual(["main.charmi", "pyproject.toml"]); // no .venv, no uv.lock
       // Nothing was spawned (earlier tests' servers have all exited: see exitedLines).
       expect(state.output.some((l) => l.includes("server process"))).toBe(false);
     } finally {
       state.folders = folders;
+      process.env.PATH = saved.PATH;
+      process.env.HOME = saved.HOME;
     }
   });
 
@@ -223,7 +227,7 @@ test("a server that exits during startup is reported once and not restarted", ()
   expect(starts.length).toBe(1);
   expect(res.output.some((l: string) => l.includes("failed to start: the server exited during startup"))).toBe(true);
   expect(res.output.some((l: string) => l.includes("language server started"))).toBe(false);
-  expect(res.output.some((l: string) => l.includes("ModuleNotFoundError: charmi0.lsp"))).toBe(true); // server stderr
+  expect(res.output.some((l: string) => l.includes("error: charmc lsp failed to start"))).toBe(true); // server stderr
 });
 
 test("a server that never answers initialize can still be restarted and stopped", () => {
@@ -241,20 +245,26 @@ test("a server that never answers initialize can still be restarted and stopped"
   expect(res.output.some((l: string) => l.includes("did not finish starting; stopping it"))).toBe(true);
 }, 70000);
 
-const realServer = fs.existsSync(path.join(REPO, "charmi0", "lsp", "__main__.py")) && !process.env.CHARMI_VSCODE_SKIP_REAL_SERVER;
+const realCharmc = process.env.CHARMI_VSCODE_SKIP_REAL_SERVER ? undefined : checkoutCharmc(REPO);
 
-describe.if(realServer)("bundled client with the real charmi0 language server (default settings)", () => {
-  test("diagnostics from python -m charmi0.lsp reach the editor", async () => {
+describe.if(realCharmc !== undefined)("bundled client with the real charmc language server (default settings)", () => {
+  test("diagnostics from charmc lsp reach the editor", async () => {
     const file = path.join(tmp, "unknown_name.charmi");
     const text = "pub fn main() i32 {\n    undefined_name\n}\n";
     resetState({}, [fakeDocument(file, text)]);
     for (const d of context.subscriptions.splice(0)) d.dispose();
-    await ext.activate(context);
-    const key = fakeDocument(file, "").uri.toString();
-    await waitFor("diagnostics from charmi0.lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
-    const diags = state.diagnostics.get(key)!;
-    expect(diags.some((d) => d.range.start.line === 1)).toBe(true);
-    expect(state.output.some((l) => l.includes(`uv run --project ${REPO} python -m charmi0.lsp`))).toBe(true);
-    await ext.deactivate();
+    const savedPath = process.env.PATH;
+    process.env.PATH = ""; // the checkout's build, not one on PATH
+    try {
+      await ext.activate(context);
+      const key = fakeDocument(file, "").uri.toString();
+      await waitFor("diagnostics from charmc lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
+      const diags = state.diagnostics.get(key)!;
+      expect(diags.some((d) => d.range.start.line === 1)).toBe(true);
+      expect(state.output.some((l) => l.includes(`${realCharmc} lsp`))).toBe(true);
+      await ext.deactivate();
+    } finally {
+      process.env.PATH = savedPath;
+    }
   }, 90000);
 });

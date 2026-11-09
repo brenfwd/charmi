@@ -13,7 +13,7 @@ import { createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
 const state: MockState = {
-  settings: { "charmi.server.command": "/bin/sh", "charmi.server.args": ["-c", "sleep 0.3; echo 'ModuleNotFoundError: charmi0.lsp' >&2; exit 1"], "charmi.server.cwd": REPO },
+  settings: { "charmi.server.command": "/bin/sh", "charmi.server.args": ["-c", "sleep 0.3; echo 'error: charmc lsp failed to start' >&2; exit 1"], "charmi.server.cwd": REPO },
   folders: [REPO],
   documents: [fakeDocument(path.join(REPO, "x.charmi"), "fn main() i32 { 0 }\n")],
   output: [],

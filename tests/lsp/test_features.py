@@ -475,7 +475,7 @@ class DiagnosticsTest(unittest.TestCase):
         d = diags[0]
         self.assertEqual(d["code"], "L001")
         self.assertEqual(d["severity"], 1)
-        self.assertEqual(d["source"], "charmi0")
+        self.assertEqual(d["source"], "charmc")
         self.assertIn("`t`", d["message"])
         # Primary span: the `}` closing main's body (line 10, column 1).
         self.assertEqual(d["range"], {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}})
@@ -727,7 +727,7 @@ class TypingSimulationTest(unittest.TestCase):
 
 
 class CompilerFailureTest(unittest.TestCase):
-    """A Python exception inside a compiler stage is an I001 diagnostic; the
+    """A failure inside a compiler stage is an I001 diagnostic; the
     server survives and the AST index still answers."""
 
     def test_injected_sema_crash(self):
@@ -741,7 +741,9 @@ class CompilerFailureTest(unittest.TestCase):
             self.assertIn("fault injected", diags[0]["message"])
             log = c.wait_notification("window/logMessage",
                                       lambda p: p["type"] == 1 and "compiler failure" in p["message"])
-            self.assertIn("Traceback", log["message"])
+            # charmc has no Python traceback: the log carries the I001 text (D-1470).
+            self.assertIn("internal compiler error in stage `sema`", log["message"])
+            self.assertIn("fault injected", log["message"])
             line, ch = find(PROGRAM, "add(p.x")
             r = c.request("textDocument/definition", c.pos(uri, line, ch))
             self.assertEqual(r[0]["range"]["start"]["line"], 26)

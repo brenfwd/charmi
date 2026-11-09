@@ -1,5 +1,5 @@
 // Snippets expand (with their default placeholder values) to code the real
-// compiler accepts: `charmi0 check` must report nothing for snippets of
+// compiler accepts: `charmc check` must report nothing for snippets of
 // implemented features, and no syntax error (S0xx) for snippets of features
 // that later phases implement (enum, match, for, defer).
 import { afterAll, describe, expect, test } from "bun:test";
@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { checkoutCharmc } from "../../src/config";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
@@ -79,7 +80,7 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   // Phase 4e: a macro function (comptime-only), called from a constant.
   Quote: { wrap: (s) => `${s}\n\nconst N: usize = twice(quote { x }).len()\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
-  // Phase 5a: test blocks are checked by `charmi0 check` (decisions D-211).
+  // Phase 5a: test blocks are checked by `charmc check` (decisions D-211).
   Test: { wrap: (s) => s + MAIN, full: true },
   // Phase 5e: std.str's `fmt`, measured (a lazy `Formatted` value).
   Fmt: {
@@ -108,19 +109,22 @@ describe("snippets", () => {
     expect(expand(["${1|a,b|} $1"])).toBe("a a");
   });
 
-  test("expanded snippets compile with charmi0 check", () => {
+  test("expanded snippets compile with charmc check", () => {
     const files: { name: string; file: string; full: boolean }[] = [];
     Object.entries(snippets).forEach(([name, sn], i) => {
       const file = path.join(tmp, `snippet_${i}.charmi`);
       fs.writeFileSync(file, CASES[name].wrap(expand(sn.body)));
       files.push({ name, file, full: CASES[name].full });
     });
-    const r = spawnSync(
-      "uv",
-      ["run", "--project", REPO, "python", "-m", "charmi0", "check", "--error-format=short", ...files.map((f) => f.file)],
-      { cwd: REPO, encoding: "utf8", timeout: 120000 },
-    );
-    expect(r.error).toBeUndefined();
+    // charmc checks one file per run (CHARMC, else the checkout's build).
+    const charmc = process.env.CHARMC ?? checkoutCharmc(REPO) ?? "charmc";
+    let stderr = "";
+    for (const f of files) {
+      const r = spawnSync(charmc, ["check", "--error-format=short", f.file], { cwd: REPO, encoding: "utf8", timeout: 120000 });
+      expect(r.error).toBeUndefined();
+      stderr += r.stderr;
+    }
+    const r = { stderr };
     const diags = r.stderr.split("\n").filter((l) => /: (error|warning)\[[A-Z]\d{3}\]/.test(l));
     const problems: string[] = [];
     for (const f of files) {

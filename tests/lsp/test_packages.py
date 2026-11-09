@@ -15,7 +15,7 @@ import textwrap
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import LspClient, find, uri_for
+from tests.lsp.lsp_client import LspClient, charmc_check, find, uri_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -316,13 +316,10 @@ class EmbedPackageTest(unittest.TestCase):
         diags = self.c.open(self.uri("src/lib/m.charmi"), self.texts["src/lib/m.charmi"])
         self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C004", 3)], diags)
         self.assertIn("leaves the package", diags[0]["message"])
-        # The same (code, span) as `charmi0 check` of the package's entry.
-        from charmi0 import driver
-        from charmi0.diagnostics import Diagnostics
-        cd = Diagnostics()
-        driver.compile_file(os.path.join(self.tmp, "src/main.charmi"), driver.Options(check_only=True), cd)
-        mine = [(d.code, d.span.line - 1, d.span.col - 1) for d in cd.items if d.span is not None
-                and d.span.file.path.endswith("m.charmi")]
+        # The same (code, span) as `charmc check` of the package's entry.
+        cd = charmc_check(os.path.join(self.tmp, "src/main.charmi"), cwd=self.tmp)
+        mine = [(code, line - 1, col - 1) for (p, line, col, sev, code, _m) in cd
+                if p.endswith("m.charmi") and sev in ("error", "warning")]
         theirs = [(d["code"], d["range"]["start"]["line"], d["range"]["start"]["character"]) for d in diags]
         self.assertEqual(mine, theirs)
 
@@ -361,7 +358,7 @@ class EmbedPackageTest(unittest.TestCase):
         self.assertEqual(watchers, [{"globPattern": {"baseUri": self.uri("src/data"), "pattern": "t.txt"}}])
         self.c.open(other, self.texts["src/other.charmi"])
         # An open document of the embedded file whose text differs from the
-        # disk: the embedding is read from disk, as `charmi0 check` would.
+        # disk: the embedding is read from disk, as `charmc check` would.
         data_uri = self.uri("src/data/t.txt")
         self.c.notify("textDocument/didOpen", {"textDocument": {"uri": data_uri, "languageId": "plaintext",
                                                                 "version": 1, "text": "abcdef"}})

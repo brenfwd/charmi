@@ -1,12 +1,11 @@
 """Robustness and scaling regressions of the language server: malformed or
 hostile input on the wire, very long lines and large files, deep nesting,
-rename conflicts, and lifecycle edge cases.  The subprocess tests drive the
-server through real ``Content-Length``-framed JSON-RPC; the others run the
-building blocks in-process."""
+rename conflicts, and lifecycle edge cases.  Every test drives the server
+(``charmc lsp``) through real ``Content-Length``-framed JSON-RPC, the
+building blocks through the server too (decisions D-1455)."""
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import shutil
@@ -15,10 +14,12 @@ import time
 import unittest
 import urllib.parse
 
-from charmi0.lsp import analysis, features, index
-from charmi0.lsp import jsonrpc as J
-from charmi0.lsp.documents import LineIndex
-from tests.lsp.lsp_client import LspClient, ResponseError, find, frame, uri_for
+from tests.lsp.lsp_client import Doc, LspClient, ResponseError, find, frame, pos_to_offset, uri_for
+
+# The reader's limits (charmc/src/lsp/jsonrpc.charmi).
+MAX_HEADER_LINES = 64
+MAX_HEADER_LINE = 8192
+FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
 
 INVALID_REQUEST = -32600
 INVALID_PARAMS = -32602
@@ -33,13 +34,10 @@ def raw_frame(body: bytes, headers: bytes | None = None) -> bytes:
 
 
 def apply_edits(text: str, edits: list) -> str:
-    li = LineIndex(text)
     spans = []
     for e in edits:
         r = e["range"]
-        s = li.offset_at(r["start"]["line"], r["start"]["character"])
-        t = li.offset_at(r["end"]["line"], r["end"]["character"])
-        spans.append((s, t, e["newText"]))
+        spans.append((pos_to_offset(text, r["start"]), pos_to_offset(text, r["end"]), e["newText"]))
     for s, t, new in sorted(spans, reverse=True):
         text = text[:s] + new + text[t:]
     return text
@@ -88,7 +86,7 @@ class FramingResyncTest(ServerCase):
     def test_too_many_header_lines_drops_only_that_frame(self):
         body = json.dumps({"jsonrpc": "2.0", "id": 501, "method": "charmi/x"}).encode()
         headers = b"Content-Length: " + str(len(body)).encode() + b"\r\n"
-        headers += b"".join(b"X-Extra-%d: 1\r\n" % i for i in range(J.MAX_HEADER_LINES + 1))
+        headers += b"".join(b"X-Extra-%d: 1\r\n" % i for i in range(MAX_HEADER_LINES + 1))
         self.c.write_raw(raw_frame(body, headers))
         self.assert_alive()
         self.assert_alive()
@@ -104,7 +102,7 @@ class FramingResyncTest(ServerCase):
         self.assert_alive()
 
     def test_overlong_header_line(self):
-        self.c.write_raw(b"X-Junk: " + b"a" * (3 * J.MAX_HEADER_LINE) + b"\r\n\r\n")
+        self.c.write_raw(b"X-Junk: " + b"a" * (3 * MAX_HEADER_LINE) + b"\r\n\r\n")
         self.assert_alive()
 
     def test_null_body_is_an_invalid_request_not_eof(self):
@@ -130,48 +128,40 @@ class FramingResyncTest(ServerCase):
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
 
-class FramingUnitTest(unittest.TestCase):
-    def read_all(self, data: bytes) -> list:
-        r = J.MessageReader(io.BufferedReader(io.BytesIO(data)))
-        out = []
-        while True:
-            try:
-                m = r.read()
-            except J.FramingError as exc:
-                out.append(("framing", str(exc)))
-                continue
-            except J.ParseError as exc:
-                out.append(("parse", str(exc)))
-                continue
-            if m is None:
-                return out
-            out.append(m)
+class FramingUnitTest(ServerCase):
+    """The reader's recovery (was a unit test of charmi0's MessageReader):
+    bad blocks are consumed with their body and the next frame is read."""
+
+    def req(self, i: int) -> bytes:
+        return frame({"jsonrpc": "2.0", "id": i, "method": "charmi/ok"})
+
+    def answered(self, i: int) -> None:
+        self.assertEqual(self.c.wait_response(i)["error"]["code"], -32601, i)
 
     def test_bad_blocks_are_consumed_with_their_body(self):
-        good = J.encode_message({"ok": 1})
-        body = b'{"skipped": true}'
+        body = json.dumps({"jsonrpc": "2.0", "id": 600, "method": "charmi/skipped"}).encode()
         data = (b"Content-Length: " + str(len(body)).encode() + b"\r\nno colon\r\n\r\n" + body
-                + good
-                + b"Content-Length: x\r\n\r\n" + good
-                + b"Content-Length: 3\r\n\r\n{x}" + good)
-        got = self.read_all(data)
-        self.assertEqual([g if isinstance(g, dict) else g[0] for g in got],
-                         ["framing", {"ok": 1}, "framing", {"ok": 1}, "parse", {"ok": 1}])
+                + self.req(601)
+                + b"Content-Length: x\r\n\r\n" + self.req(602)
+                + b"Content-Length: 3\r\n\r\n{x}" + self.req(603))
+        self.c.write_raw(data)
+        for i in (601, 602, 603):
+            self.answered(i)
+        self.assertEqual(self.c.wait_response(None)["error"]["code"], PARSE_ERROR)  # the `{x}`
+        self.assertNotIn(600, self.c.responses)
+        self.assertGreaterEqual(len(self.error_logs()), 2, self.error_logs())  # the two framing errors
 
     def test_garbage_before_content_length_resyncs(self):
-        good = J.encode_message({"ok": 2})
-        got = self.read_all(b'tail of a body"}' + good + b"garbage" + good)
-        self.assertEqual(got[0][0], "framing")
-        self.assertEqual(got[1], {"ok": 2})
-        self.assertEqual(got[2][0], "framing")
-        self.assertEqual(got[3], {"ok": 2})
+        self.c.write_raw(b'tail of a body"}' + self.req(610) + b"garbage" + self.req(611))
+        self.answered(610)
+        self.answered(611)
+        self.assert_alive()
 
     def test_null_and_recursion(self):
-        got = self.read_all(raw_frame(b"null") + raw_frame(b"[" * 50000 + b"]" * 50000)
-                            + J.encode_message([1]))
-        self.assertIs(got[0], J.NULL_BODY)
-        self.assertEqual(got[1][0], "parse")
-        self.assertEqual(got[2], [1])
+        self.c.write_raw(raw_frame(b"null") + raw_frame(b"[" * 50000 + b"]" * 50000) + self.req(620))
+        self.assertEqual(self.c.wait_response(None)["error"]["code"], INVALID_REQUEST)
+        self.assertEqual(self.c.wait_response(None)["error"]["code"], PARSE_ERROR)
+        self.answered(620)
 
 
 # ---------------------------------------------------------------------------
@@ -310,13 +300,25 @@ ONE_LINE = "const K: i32 = 1 " + "".join(
 
 class LongLineTest(unittest.TestCase):
     def test_line_index_is_not_quadratic_in_line_length(self):
-        text = "x" * 400000 + "😀" + "y" * 400000
-        li = LineIndex(text)
-        t0 = time.process_time()  # CPU time: robust on a loaded host
-        for off in range(0, len(text), 40):
-            p = li.position_at(off)
-            self.assertEqual(li.offset_at(p["line"], p["character"]), off)
-        self.assertLess(time.process_time() - t0, 2.0)
+        # Positions on one 800 KB line (a string literal with an astral
+        # character in the middle): hovers along it are each O(1)-ish.
+        text = 'const S = "' + "x" * 400000 + "😀" + "y" * 400000 + '" const K: i32 = 1\n'
+        c = LspClient()
+        try:
+            c.initialize()
+            d = Doc(c, "longline.charmi", text)
+            t0 = c.server_cpu_time()  # CPU time: robust on a loaded host
+            for ch in range(0, 800010, 20000):
+                c.request("textDocument/hover", c.pos(d.uri, 0, ch))
+            k = text.index("K: i32")
+            h = d.hover(k)
+            self.assertLess(c.server_cpu_time() - t0, 2.0)
+            self.assertIsNotNone(h)
+            self.assertIn("K: i32", h[0])
+            self.assertEqual(h[1], (k, k + 1))
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
 
     def test_one_line_program_over_json_rpc(self):
         """134 KB on one line (Charmi is newline-insensitive): symbols,
@@ -345,18 +347,25 @@ class RenameScalingTest(unittest.TestCase):
     def test_rename_is_linear_in_the_number_of_occurrences(self):
         text = "const K: i32 = 1\n" + "".join(
             f"fn h{i}(a: i32) i32 {{\n    let b = a + K\n    b * K\n}}\n" for i in range(6000))
-        a = analysis.analyze("big.charmi", text)
-        idx = index.build_index(a)
-        li = LineIndex(text)
-        t0 = time.process_time()  # CPU time: robust on a loaded host
-        edits = features.rename(idx, li, "file:///big.charmi", text.index("K"), "KK")["changes"]
-        self.assertLess(time.process_time() - t0, 2.0)  # was 6.4 s (quadratic)
-        self.assertEqual(len(edits["file:///big.charmi"]), 12001)
+        c = LspClient()
+        try:
+            c.initialize()
+            d = Doc(c, "big.charmi", text)
+            d.hover(text.index("K"))  # the index is built
+            t0 = c.server_cpu_time()  # CPU time: robust on a loaded host
+            edits = d.rename(text.index("K"), "KK")["changes"]
+            self.assertLess(c.server_cpu_time() - t0, 2.0)  # was 6.4 s (quadratic)
+            self.assertEqual(len(edits[d.uri]), 12001)
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
 
 
 class DeepNestingTest(unittest.TestCase):
     def test_index_handles_operator_chains_the_compiler_accepts(self):
-        n = 2000
+        # charmc's parser nests each fold one level and stops at 256 (S009,
+        # D-1466): 200 terms are accepted; 2,000 are S009, never I001.
+        n = 200
         text = ("const P = struct { a: i32, b: i32 }\n"
                 "fn main() i32 {\n"
                 "    let p = P { a: 1, b: 2 }\n"
@@ -364,21 +373,32 @@ class DeepNestingTest(unittest.TestCase):
                 "    let after = p.a\n"
                 "    if ok { after } else { p.b }\n"
                 "}\n")
-        a = analysis.analyze("chain.charmi", text)
-        self.assertEqual([d.code for d in a.diagnostics], ["T013"])  # main is not pub
-        idx = index.build_index(a)
-        self.assertEqual(idx.errors, [])
-        use = idx.occurrence_at(text.index("after }"))
-        self.assertEqual((use.defn.kind, use.defn.name), ("let", "after"))
-        fld = idx.occurrence_at(text.index("p.a") + 2)
-        self.assertEqual((fld.defn.kind, fld.defn.name), ("field", "a"))
-        self.assertIn("after", [d.name for d in idx.visible_locals(text.index("after }"))])
+        c = LspClient()
+        try:
+            c.initialize()
+            d = Doc(c, "chain.charmi", text)
+            self.assertEqual([x["code"] for x in d.diagnostics], ["T013"])  # main is not pub
+            decl = text.index("after =")
+            self.assertEqual(d.definition(text.index("after }")), [(d.uri, decl, decl + 5)])
+            self.assertIn("let after: i32", d.hover(text.index("after }"))[0])
+            fld = d.definition(text.index("p.a") + 2)
+            self.assertEqual([text[x[1]:x[2]] for x in fld], ["a"])
+            self.assertEqual(fld[0][1], text.index("a: i32"))
+            # the local is visible there (completion offers it)
+            probe = text.replace("if ok { after }", "if ok { aft }")
+            p = Doc(c, "chain2.charmi", probe)
+            self.assertIn("after", [i["label"] for i in p.completion(probe.index("aft }") + 3)])
+            deep = text.replace(" and ".join(["true"] * n), " and ".join(["true"] * 2000))
+            self.assertEqual([x["code"] for x in Doc(c, "chain3.charmi", deep).diagnostics], ["S009"])
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
 
     def test_d003_keeps_only_the_innermost_frames(self):
         """A RecursionError ~100000 frames deep is D003 with a short note and
         a short log entry, quickly (formatting the whole traceback took
         ~12 s and 16 MB)."""
-        c = LspClient(env={analysis.FAULT_ENV: "resolve:recursion"})
+        c = LspClient(env={FAULT_ENV: "resolve:recursion"})
         try:
             c.initialize()
             uri = uri_for("deep.charmi")
@@ -389,7 +409,8 @@ class DeepNestingTest(unittest.TestCase):
             self.assertLess(len(diags[0]["message"]), 10000)
             c.drain(0.3)
             logs = [n["params"]["message"] for n in c.notifications if n.get("method") == "window/logMessage"]
-            self.assertTrue(any("RecursionError" in m for m in logs))
+            # (charmi0 logged its Python `RecursionError`; charmc's stack
+            # exhaustion has no exception name, only the bounds below.)
             self.assertLess(max(len(m) for m in logs), 20000)
             self.assertLess(sum(len(line) for line in c.stderr_lines), 50000)
             self.assertEqual(c.shutdown_and_exit(), 0)
@@ -558,7 +579,7 @@ class EmbedRobustnessTest(ServerCase):
         if hasattr(os, "mkfifo"):
             os.mkfifo(os.path.join(self.tmp, "pipe"))
             lines.append('const A = @embed_file("pipe")')
-            expected.append(("C004", "FIFO"))
+            expected.append(("C004", "not a regular file"))  # charmc's wording (D-1471)
         os.makedirs(os.path.join(self.tmp, "dir"))
         lines.append('const B = @embed_file("dir")')
         expected.append(("C004", "directory"))
@@ -595,53 +616,69 @@ class EmbedCacheTest(unittest.TestCase):
     a large embedded file again; a change on disk does."""
 
     def test_large_file_is_read_once_while_typing(self):
-        from charmi0 import embed
+        # (How often the file is read, charmi0's `FileCache.reads`, has no
+        # protocol equivalent; what is observable: typing re-analyzes with
+        # the cached contents, and a change on disk is read again.)
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-cache-"))
+        c = LspClient()
         try:
-            with open(os.path.join(tmp, "big.bin"), "wb") as f:
+            c.initialize()
+            big = os.path.join(tmp, "big.bin")
+            with open(big, "wb") as f:
                 f.write(b"x" * (4 * 1024 * 1024))
             path = os.path.join(tmp, "main.charmi")
             text = 'const B = @embed_file("big.bin")\n\npub fn main() i32 { B.len.truncate(i32) }\n'
-            cache = analysis.new_file_cache()
-            self.assertIsInstance(cache, embed.FileCache)
-            for i in range(5):
-                a = analysis.analyze(path, text + "\n" * i, i, None, cache)
-                self.assertEqual(a.diagnostics, [])
-                self.assertEqual(a.embedded, [os.path.join(tmp, "big.bin")])
-            self.assertEqual(cache.reads, 1)
-            with open(os.path.join(tmp, "big.bin"), "ab") as f:
+            uri = "file://" + urllib.parse.quote(path)
+            self.assertEqual(c.open(uri, text), [])
+            t0 = c.server_cpu_time()
+            for i in range(1, 5):
+                c.change(uri, i + 1, [{"text": text + "\n" * i}])
+                self.assertEqual(c.diagnostics_for(uri, i + 1), [])
+            self.assertLess(c.server_cpu_time() - t0, 10.0)
+            h = c.request("textDocument/hover", c.pos(uri, 0, 6))
+            self.assertIn("4194304", h["contents"]["value"])
+            with open(big, "ab") as f:
                 f.write(b"y")
-            analysis.analyze(path, text, 9, None, cache)
-            self.assertEqual(cache.reads, 2)
+            c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": "file://" + big, "type": 2}]})
+            c.change(uri, 9, [{"text": text}])
+            self.assertEqual(c.diagnostics_for(uri, 9), [])
+            h = c.request("textDocument/hover", c.pos(uri, 0, 6))
+            self.assertIn("4194305", h["contents"]["value"])
+            self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
+            c.close()
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_cached_file_that_became_unreadable_is_c004(self):
         # Review 4d #4 (D-169): the cache saves the reading, not the open:
-        # after `chmod 000` the editor reports what `charmi0 check` does.
+        # after `chmod 000` the editor reports what `charmc check` does.
         if os.geteuid() == 0:
             self.skipTest("root reads any file")
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-chmod-"))
         data = os.path.join(tmp, "t.txt")
+        c = LspClient()
         try:
+            c.initialize()
             with open(data, "w") as f:
                 f.write("abc")
             path = os.path.join(tmp, "main.charmi")
             text = 'const T = @embed_file("t.txt")\n\npub fn main() i32 { T.len.truncate(i32) }\n'
-            cache = analysis.new_file_cache()
-            self.assertEqual(analysis.analyze(path, text, 1, None, cache).diagnostics, [])
-            self.assertEqual(cache.reads, 1)
+            uri = "file://" + urllib.parse.quote(path)
+            self.assertEqual(c.open(uri, text), [])
             os.chmod(data, 0)
-            a = analysis.analyze(path, text, 2, None, cache)
-            self.assertEqual([(d.code, d.message) for d in a.diagnostics],
+            c.change(uri, 2, [{"text": text + "\n"}])
+            diags = c.diagnostics_for(uri, 2)
+            # The message is `charmc check`'s, with its label and note (D-1471).
+            self.assertEqual([(d["code"], d["message"].split("\n")[0]) for d in diags],
                              [("C004", f"cannot embed `{data}`: permission denied")])
             os.chmod(data, 0o600)
-            self.assertEqual(analysis.analyze(path, text, 3, None, cache).diagnostics, [])
-            # `chmod` changed `st_ctime_ns`: read again, once, then cached.
-            self.assertEqual(cache.reads, 2)
-            self.assertEqual(analysis.analyze(path, text, 4, None, cache).diagnostics, [])
-            self.assertEqual(cache.reads, 2)
+            c.change(uri, 3, [{"text": text}])
+            self.assertEqual(c.diagnostics_for(uri, 3), [])
+            c.change(uri, 4, [{"text": text + "\n"}])
+            self.assertEqual(c.diagnostics_for(uri, 4), [])
+            self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
+            c.close()
             os.chmod(data, 0o600)
             shutil.rmtree(tmp, ignore_errors=True)
 

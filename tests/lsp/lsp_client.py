@@ -1,11 +1,16 @@
-"""A minimal LSP client for the tests: runs ``python -m charmi0.lsp --stdio``
-as a subprocess and speaks real ``Content-Length``-framed JSON-RPC to it."""
+"""A minimal LSP client for the tests: runs ``charmc lsp --stdio`` as a
+subprocess and speaks real ``Content-Length``-framed JSON-RPC to it.
+
+The server command is ``CHARMI_LSP_SERVER`` (split like a shell word list),
+else the charmc binary tests/charmc/harness.py builds (decisions D-1455)."""
 
 from __future__ import annotations
 
 import json
 import os
 import queue
+import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -19,6 +24,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # over 20 s at load ~70.  Only a hang reaches it; a test that expects no
 # message passes its own short timeout.
 DEFAULT_TIMEOUT = 120.0
+
+
+def server_argv() -> list[str]:
+    """The command that starts the server (without ``--stdio``)."""
+    cmd = os.environ.get("CHARMI_LSP_SERVER", "")
+    if cmd.strip() != "":
+        return shlex.split(cmd)
+    sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
+    import harness  # noqa: E402
+    return [harness.charmc_binary(), "lsp"]
 
 
 def uri_for(name: str) -> str:
@@ -44,8 +59,8 @@ class LspClient:
         if env:
             full_env.update(env)
         if argv is None:
-            # The documented launch: `python -m charmi0.lsp --stdio` from the repo root.
-            argv = [sys.executable, "-m", "charmi0.lsp", "--stdio"]
+            # The documented launch: `charmc lsp --stdio`.
+            argv = server_argv() + ["--stdio"]
         self.proc = subprocess.Popen(
             argv + list(extra_args or []),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -241,3 +256,153 @@ def find(text: str, needle: str, nth: int = 0, delta: int = 0) -> tuple[int, int
     seg = text[line_start:pos]
     units = sum(2 if ord(c) > 0xFFFF else 1 for c in seg)
     return line, units
+
+
+def offset_to_pos(text: str, off: int) -> dict:
+    """The LSP position (UTF-16) of character offset ``off`` of ``text``."""
+    line = text.count("\n", 0, off)
+    seg = text[text.rfind("\n", 0, off) + 1:off]
+    return {"line": line, "character": sum(2 if ord(c) > 0xFFFF else 1 for c in seg)}
+
+
+def pos_to_offset(text: str, pos: dict) -> int:
+    """The character offset of LSP position ``pos`` (UTF-16) in ``text``."""
+    lines = text.split("\n")
+    off = sum(len(l) + 1 for l in lines[:pos["line"]])
+    units = 0
+    for c in lines[pos["line"]] if pos["line"] < len(lines) else "":
+        if units >= pos["character"]:
+            break
+        units += 2 if ord(c) > 0xFFFF else 1
+        off += 1
+    return off
+
+
+class Doc:
+    """An open document of a server, queried at character offsets (the
+    protocol-level replacement of the tests that called charmi0.lsp's
+    features directly, decisions D-1455)."""
+
+    def __init__(self, client: LspClient, name: str, text: str, uri: str | None = None):
+        self.client = client
+        self.text = text
+        self.uri = uri if uri is not None else uri_for(name)
+        self.diagnostics = client.open(self.uri, text)
+
+    def codes(self) -> list:
+        """[(code, 1-based line)] of the published diagnostics."""
+        return [(d.get("code"), d["range"]["start"]["line"] + 1) for d in self.diagnostics]
+
+    def symbols(self) -> list:
+        return self.client.request("textDocument/documentSymbol", {"textDocument": {"uri": self.uri}}) or []
+
+    def _p(self, off: int) -> dict:
+        return {"textDocument": {"uri": self.uri}, "position": offset_to_pos(self.text, off)}
+
+    def span(self, rng: dict) -> tuple[int, int]:
+        return pos_to_offset(self.text, rng["start"]), pos_to_offset(self.text, rng["end"])
+
+    def at(self, needle: str, nth: int = 0, delta: int = 0) -> int:
+        pos = -1
+        for _ in range(nth + 1):
+            pos = self.text.index(needle, pos + 1)
+        return pos + delta
+
+    def hover(self, off: int):
+        """(markdown, (start, end)) or None."""
+        h = self.client.request("textDocument/hover", self._p(off))
+        if h is None:
+            return None
+        rng = self.span(h["range"]) if "range" in h else None
+        return h["contents"]["value"], rng
+
+    def definition(self, off: int) -> list:
+        """[(uri, start, end)] (offsets only for this document)."""
+        r = self.client.request("textDocument/definition", self._p(off))
+        if r is None:
+            return []
+        if isinstance(r, dict):
+            r = [r]
+        out = []
+        for loc in r:
+            if loc["uri"] == self.uri:
+                out.append((loc["uri"],) + self.span(loc["range"]))
+            else:
+                out.append((loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"]))
+        return out
+
+    def references(self, off: int, decl: bool = True) -> list:
+        p = self._p(off)
+        p["context"] = {"includeDeclaration": decl}
+        r = self.client.request("textDocument/references", p) or []
+        return sorted(self.span(l["range"]) for l in r if l["uri"] == self.uri)
+
+    def highlights(self, off: int) -> list:
+        r = self.client.request("textDocument/documentHighlight", self._p(off)) or []
+        return sorted(self.span(h["range"]) for h in r)
+
+    def rename(self, off: int, new: str):
+        p = self._p(off)
+        p["newName"] = new
+        return self.client.request("textDocument/rename", p)
+
+    def completion(self, off: int) -> list:
+        r = self.client.request("textDocument/completion", self._p(off))
+        if isinstance(r, dict):
+            r = r.get("items", [])
+        return r or []
+
+    def tokens(self, legend: list, modifiers: list | None = None) -> list:
+        """[(start, end, type name)] of the semantic tokens; with the
+        ``modifiers`` legend, [(start, end, type name, [modifier names])]."""
+        r = self.client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})
+        data = r["data"]
+        out, line, ch = [], 0, 0
+        for i in range(0, len(data), 5):
+            dl, dc, ln, ty, m = data[i], data[i + 1], data[i + 2], data[i + 3], data[i + 4]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            s = pos_to_offset(self.text, {"line": line, "character": ch})
+            e = pos_to_offset(self.text, {"line": line, "character": ch + ln})
+            if modifiers is None:
+                out.append((s, e, legend[ty]))
+            else:
+                out.append((s, e, legend[ty], [modifiers[k] for k in range(len(modifiers)) if m & (1 << k)]))
+        return out
+
+    def close(self) -> None:
+        self.client.notify("textDocument/didClose", {"textDocument": {"uri": self.uri}})
+
+
+class Shared:
+    """One initialized server for a test class (``setUpClass``)."""
+
+    client: LspClient | None = None
+    legend: list = []
+    modifiers: list = []
+
+    @classmethod
+    def start(cls, env: dict | None = None) -> LspClient:
+        c = LspClient(env=env)
+        caps = c.initialize()["capabilities"]
+        leg = caps.get("semanticTokensProvider", {}).get("legend", {})
+        cls.legend = leg.get("tokenTypes", [])
+        cls.modifiers = leg.get("tokenModifiers", [])
+        return c
+
+
+def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> list[tuple]:
+    """[(path, 1-based line, 1-based column, severity, code, message)] of
+    `charmc check --error-format=short PATH` (the binary of the server
+    command), the protocol-level reference for the published diagnostics."""
+    argv = server_argv()
+    binary = argv[0]  # `charmc lsp`: the charmc binary
+    p = subprocess.run([binary, "check", "--error-format=short", path], cwd=cwd or ROOT,
+                       capture_output=True, timeout=timeout)
+    out = []
+    pat = re.compile(r"^(.*?):(\d+):(\d+): (error|warning|note|help)\[(\w+)\]: (.*)$")
+    for line in (p.stdout + p.stderr).decode("utf-8", errors="replace").splitlines():
+        m = pat.match(line)
+        if m:
+            out.append((m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), m.group(5), m.group(6)))
+    return out

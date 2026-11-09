@@ -1,17 +1,16 @@
-// VS Code client for the Charmi language server (`python -m charmi0.lsp`).
+// VS Code client for the Charmi language server (`charmc lsp`).
 //
 // The server speaks LSP over stdio. It is launched from the `charmi.server.*`
-// settings (see src/config.ts); by default
-// `uv run --project ${workspaceFolder} python -m charmi0.lsp` in the charmi
-// checkout. `charmi.trace.server` is read by vscode-languageclient itself
+// settings (see src/config.ts); by default `charmc lsp` (charmc on PATH, else
+// ~/.local/bin, else the newest build in the charmi checkout, D-1458). `charmi.trace.server` is read by vscode-languageclient itself
 // (the client id is "charmi").
 //
 // Lifecycle: start/stop/restart jobs run one after another (`enqueue`), but a
 // start job only spawns the server and begins the handshake; it does not wait
 // for `initialize` to be answered. Stopping (restart, a settings change,
 // deactivate) waits a moment for a pending start to finish and otherwise kills
-// the server process, so a server that never answers `initialize` (uv blocked
-// on a lock, a hung import) cannot wedge the extension. The extension spawns
+// the server process, so a server that never answers `initialize` (a hung
+// start) cannot wedge the extension. The extension spawns
 // the server itself (ServerOptions as a function) to own that process handle.
 import * as cp from "node:child_process";
 import * as os from "node:os";
@@ -327,11 +326,11 @@ async function stopClient(): Promise<void> {
   terminate(s.process, KILL_GRACE_MS);
 }
 
-// The terminal the test code lenses run `charmi0 test` in (phase 5a,
+// The terminal the test code lenses run `charmc test` in (phase 5a,
 // decisions D-218): reused while it is open.
 let testTerminal: vscode.Terminal | undefined;
 
-/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmi0 test` in a terminal. */
+/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmc test` in a terminal. */
 function runTests(file: unknown, name?: unknown): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {
@@ -356,7 +355,7 @@ function runTests(file: unknown, name?: unknown): void {
 // The terminal of the "N unsafe" lens (phase 7b, decisions D-437).
 let auditTerminal: vscode.Terminal | undefined;
 
-/** `charmi.audit` (file): run `charmi0 audit FILE` in a terminal. */
+/** `charmi.audit` (file): run `charmc audit FILE` in a terminal. */
 function runAudit(file: unknown): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {
