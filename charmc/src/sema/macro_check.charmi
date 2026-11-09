@@ -28,6 +28,7 @@ import parser
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.body.TopicCtx
 import sema.coerce
 import sema.expr
 import sema.helpers
@@ -35,11 +36,18 @@ import sema.macro_util
 import sema.state
 import sema.state.Checker
 import sema.state.CtVal
+import sema.state.ExpansionUse
+import sema.state.SpanNode
+import sema.state.SpanText2
+import sema.state.SpanType
+import sema.state.SpanTypeText
 import sema.type_path as tpath
 import sema.visibility
 import std.collections.List
 import std.heap
 import std.mem
+import std.mem.Allocator
+import support.omap.OrderedMap
 import types
 
 const NO_LABELS: [0]Label = []
@@ -103,7 +111,7 @@ fn fn_sym(ck: &Checker, s: SymId) ?resolve.FnSym {
 
 /// The expansion index of hygiene id `hyg` (charmi0's `Checker.expansion`).
 pub fn expansion(ck: &Checker, hyg: u32) ?u32 {
-    if hyg == 0 or (hyg as usize) > ck.expansions.all.len() { return None }
+    if hyg == 0 or (hyg as usize) > ck.mac.expansions.all.len() { return None }
     Some(hyg - 1)
 }
 
@@ -126,7 +134,7 @@ pub fn soft_shadow_use(ck: &mut Checker, name: []u8, span: Span) Abort!void {
         let imp = match r { Ok(_) => ck.ds().text(b.as_slice()), Err(e) => Err(e) }
         b.deinit()
         let nt = txt(ck, name)?
-        return oom(ck.soft_shadows().push(state.SpanText2 { span: span, a: nt, b: imp? }))
+        return oom(ck.mac().soft_shadows().push(state.SpanText2 { span: span, a: nt, b: imp? }))
     }
     Ok({})
 }
@@ -141,10 +149,10 @@ pub fn note_soft_shadows(ck: &mut Checker) Abort!void {
 }
 
 fn note_soft_in(ck: &mut Checker, notes: &mut List(Text)) Abort!void {
-    let n = ck.soft_shadows.len()
+    let n = ck.mac.soft_shadows.len()
     var i: usize = 0
     while i < n {
-        let sh = *(ck.soft_shadows.get(i) ?? return Err(Abort.Internal))
+        let sh = *(ck.mac.soft_shadows.get(i) ?? return Err(Abort.Internal))
         i += 1
         var path = List(u8).init(heap.page())
         let imp_len = ck.ds.get_text(sh.b).len
@@ -205,7 +213,7 @@ pub fn self_owner(ck: &Checker, owner: TypeId, hyg: u32) TypeId {
     if owner != ids.NONE and type_hygiene(ck, owner) == hyg { return owner }
     match expansion(ck, hyg) {
         Some(e) => {
-            let d = (ck.expansions.get(e) ?? return owner).def_owner
+            let d = (ck.mac.expansions.get(e) ?? return owner).def_owner
             if d != ids.NONE { return d }
         },
         None => {},
@@ -321,7 +329,7 @@ fn rest_params_in(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, params: []NodeId
 /// The lexer tokens of `file`, lexed again once per file; the lexer's
 /// diagnostics (reported by the parse already) are dropped (D-292).
 pub fn file_tokens(ck: &mut Checker, file: u32) Abort!TokList {
-    match ck.relexed.get(&file) {
+    match ck.mac.relexed.get(&file) {
         Some(l) => return Ok(l),
         None => {},
     }
@@ -329,7 +337,10 @@ pub fn file_tokens(ck: &mut Checker, file: u32) Abort!TokList {
     let (ds, tk, _, _) = ck.code_parts()
     let toks = lexer.lex(ds, tk, file)?
     ds.truncate_items(before)
-    match ck.relexed().insert(file, toks) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    match ck.mac().relexed().insert(file, toks) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
     Ok(toks)
 }
 
@@ -440,7 +451,7 @@ fn signature_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!void {
 /// index + 1, 0 none); `keyword` the `unsafe` token's span (D-430).
 pub fn macro_origin(ck: &Checker, exp: u32, keyword: ?Span) ?hir.MacroOrigin {
     if exp == 0 { return None }
-    let e = ck.expansions.get(exp - 1)?
+    let e = ck.mac.expansions.get(exp - 1)?
     var sp = e.call
     if e.has_def_span { sp = e.def_span }
     Some(hir.MacroOrigin { macro: e.macro, def_span: sp, call: e.call, keyword: keyword })
@@ -457,8 +468,8 @@ pub const SPLICE_TOKEN_UNITS: u64 = 4
 /// M003 (D-187): the 129th nested expansion, once, at the outermost
 /// caller-written call, naming the chain.
 pub fn report_depth(ck: &mut Checker, parent: u32, sym: SymId) Abort!void {
-    let root = (ck.expansions.get(parent) ?? return Err(Abort.Internal)).root
-    match ck.expansions().get_mut(root) { Some(r) => { r.stopped = true }, None => {} }
+    let root = (ck.mac.expansions.get(parent) ?? return Err(Abort.Internal)).root
+    match ck.mac().expansions().get_mut(root) { Some(r) => { r.stopped = true }, None => {} }
     var names = List(Text).init(heap.page())
     let r = report_depth_in(ck, parent, root, sym, &mut names)
     names.deinit()
@@ -474,7 +485,7 @@ fn report_depth_in(
 ) Abort!void {
     var e = parent
     while e != ids.NONE {
-        let x = *(ck.expansions.get(e) ?? break)
+        let x = *(ck.mac.expansions.get(e) ?? break)
         oom(names.push(x.macro))?
         e = x.parent
     }
@@ -517,7 +528,7 @@ fn report_depth_in(
         ck,
         "a macro whose expansion calls a macro (itself, or one that calls it back) must stop recursing; nothing more is expanded here (spec 6.4, decisions D-187)",
     )?
-    let call = (ck.expansions.get(root) ?? return Err(Abort.Internal)).call
+    let call = (ck.mac.expansions.get(root) ?? return Err(Abort.Internal)).call
     state.error_full(ck, "M003", msg, Some(call), label, &NO_LABELS, &[note], Some(help))
 }
 
@@ -579,8 +590,8 @@ pub fn expand_macro_call(
     let parent = match expansion(ck, call.expansion) { Some(p) => p, None => ids.NONE }
     var depth: u32 = 1
     if parent != ids.NONE {
-        let p = *(ck.expansions.get(parent) ?? return Err(Abort.Internal))
-        let root = *(ck.expansions.get(p.root) ?? return Err(Abort.Internal))
+        let p = *(ck.mac.expansions.get(parent) ?? return Err(Abort.Internal))
+        let root = *(ck.mac.expansions.get(p.root) ?? return Err(Abort.Internal))
         if root.stopped { return Ok(None) }
         depth = p.depth +% 1
     }
@@ -602,8 +613,9 @@ pub fn expand_macro_call(
     cb.deinit()
     let s = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
     let fs = fn_sym(ck, sym) ?? return Err(Abort.Internal)
-    let id = u32.try_from(ck.expansions.all.len() +% 1) ?? return Err(Abort.Internal)
+    let id = u32.try_from(ck.mac.expansions.all.len() +% 1) ?? return Err(Abort.Internal)
     let exp = ck
+        .mac()
         .expansions()
         .add(
             id,
@@ -617,14 +629,15 @@ pub fn expand_macro_call(
             caller_ctx?,
             EMPTY,
         )?
-    match ck.expansions().get_mut(exp) { Some(x) => { x.def_owner = fs.owner }, None => {} }
+    match ck.mac().expansions().get_mut(exp) { Some(x) => { x.def_owner = fs.owner }, None => {} }
     if parent == ids.NONE {
         let q = ck
+            .mac()
             .expansions()
             .add_quota(macros.quota_state(u64.try_from(eval.DEFAULT_QUOTA) ?? 0))?
-        match ck.expansions().get_mut(exp) { Some(x) => { x.quota = q }, None => {} }
+        match ck.mac().expansions().get_mut(exp) { Some(x) => { x.quota = q }, None => {} }
     }
-    let quota = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).quota
+    let quota = (ck.mac.expansions.get(exp) ?? return Err(Abort.Internal)).quota
     var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, owner, 0)
     let r = expand_in(ck, &mut bc, call_n, sym, pos, exp, quota, call_span, depth, scope)
     bc.deinit()
@@ -654,17 +667,20 @@ fn expand_in(
     say_text(ck, q)?
     say(ck, "`")?
     let label = take(ck)?
-    oom(ck.expanding().push(exp))?
+    oom(ck.mac().expanding().push(exp))?
     ck.v().quota_state = quota
     let res = helpers.finish_comptime(ck, h, first, errors_before, call_span, label)
     ck.v().quota_state = ids.NONE
-    let _ = ck.expanding().pop()
+    let _ = ck.mac().expanding().pop()
     let res = res?
-    let root = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).root
-    let qs = *(ck.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
+    let root = (ck.mac.expansions.get(exp) ?? return Err(Abort.Internal)).root
+    let qs = *(ck.mac.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
     if not res.ok {
         if qs.branches > qs.quota {
-            match ck.expansions().get_mut(root) { Some(x) => { x.stopped = true }, None => {} }
+            match ck.mac().expansions().get_mut(root) {
+                Some(x) => { x.stopped = true },
+                None => {},
+            }
         }
         return Ok(None)
     }
@@ -728,10 +744,10 @@ fn expand_in(
     }
     let size = macros.tokens_size(ck.code(), toks)?
     let cost = (u64.try_from(size) ?? 0) *% SPLICE_TOKEN_UNITS +% SPLICE_UNITS
-    ck.expansions().charge(quota, cost)
-    let qs2 = *(ck.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
+    ck.mac().expansions().charge(quota, cost)
+    let qs2 = *(ck.mac.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
     if qs2.branches > qs2.quota {
-        match ck.expansions().get_mut(root) { Some(x) => { x.stopped = true }, None => {} }
+        match ck.mac().expansions().get_mut(root) { Some(x) => { x.stopped = true }, None => {} }
         say(ck, "macro expansion exceeded its eval quota of ")?
         state.say_u64(ck, qs2.quota)?
         say(ck, " backward branches and calls")?
@@ -745,11 +761,11 @@ fn expand_in(
             ck,
             "raise it with `@set_eval_quota(n)` in the macro, or make the macro generate less code (spec 6.4, decisions D-186)",
         )?
-        let rc = (ck.expansions.get(root) ?? return Err(Abort.Internal)).call
+        let rc = (ck.mac.expansions.get(root) ?? return Err(Abort.Internal)).call
         state.error_full(ck, "C002", msg, Some(rc), label, &NO_LABELS, &[note], Some(help))?
         return Ok(None)
     }
-    let eid = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).id
+    let eid = (ck.mac.expansions.get(exp) ?? return Err(Abort.Internal)).id
     var cb = List(u8).init(heap.page())
     let cr = macros.ctx_text(eid, &mut cb)
     let ctx = match cr { Ok(_) => ck.ds().text(cb.as_slice()), Err(e) => Err(e) }
@@ -809,6 +825,7 @@ fn expand_in(
                 let tt = match tr { Ok(_) => ck.ds().text(tb.as_slice()), Err(e) => Err(e) }
                 tb.deinit()
                 oom(ck
+                    .mac()
                     .expansion_uses()
                     .push(state.ExpansionUse { span: call_span, def: csp, name: sig, text: tt? }))?
             }
@@ -1525,7 +1542,7 @@ fn define_generated_in(
         sy.generated = true
         match g {
             Some(gi) => {
-                if (ck.expansions.get(gi) ?? return Err(Abort.Internal)).gensym {
+                if (ck.mac.expansions.get(gi) ?? return Err(Abort.Internal)).gensym {
                     sy.gensym = hyg
                     let q = match sy.kind {
                         SymKind.Fn(f) => Some(f.qual_name),
@@ -1609,4 +1626,99 @@ pub fn scope_entry(ck: &Checker, bc: &BodyChecker, scope: u32, name: u32, hyg: u
         guard = guard +% 1
     }
     None
+}
+
+/// Macro expansion state: expansions, their uses, relexed groups, topics (a part of `Checker`, D-1376).
+pub const Macros = linear struct {
+    // from: sema.Checker.expanding (TEMP(8r))
+    pub expanding: List(u32),
+    // from: sema.Checker.expansions
+    pub expansions: macros.Expansions,
+    // from: sema.Checker.type_expansions (TEMP(8r))
+    pub type_expansions: OrderedMap(ids.NodeId, u32),
+    // from: sema.Checker.expansion_uses
+    pub expansion_uses: List(ExpansionUse),
+    // from: sema.Checker.type_uses
+    pub type_uses: List(SpanTypeText),
+    // from: sema.Checker.raw_token_args
+    pub raw_token_args: List(Span),
+    // from: sema.Checker.relexed (file -> its tokens lexed again, 8r)
+    pub relexed: OrderedMap(u32, lexer.TokList),
+    // from: sema.Checker.soft_shadows
+    pub soft_shadows: List(SpanText2),
+    // from: sema.Checker.item_params (item << 32 | name)
+    pub item_params: OrderedMap(u64, TypeId),
+    // from: sema.Checker.member_stubs
+    pub member_stubs: OrderedMap(u64, ids.NodeId),
+    // from: sema.Checker.this_uses
+    pub this_uses: List(SpanType),
+    // from: sema.Checker.literal_topics
+    pub literal_topics: List(SpanNode),
+    // from: sema.Checker.type_topics
+    pub type_topics: List(TopicCtx),
+
+    pub fn init(alloc: Allocator) Macros {
+        Macros {
+            expanding: List(u32).init(alloc),
+            expansions: macros.Expansions.init(alloc),
+            type_expansions: OrderedMap(ids.NodeId, u32).init(alloc),
+            expansion_uses: List(ExpansionUse).init(alloc),
+            type_uses: List(SpanTypeText).init(alloc),
+            raw_token_args: List(Span).init(alloc),
+            relexed: OrderedMap(u32, lexer.TokList).init(alloc),
+            soft_shadows: List(SpanText2).init(alloc),
+            item_params: OrderedMap(u64, TypeId).init(alloc),
+            member_stubs: OrderedMap(u64, ids.NodeId).init(alloc),
+            this_uses: List(SpanType).init(alloc),
+            literal_topics: List(SpanNode).init(alloc),
+            type_topics: List(TopicCtx).init(alloc),
+        }
+    }
+
+    pub fn expanding(self: &mut Self) &mut List(u32) { &mut self.expanding }
+    pub fn expansions(self: &mut Self) &mut macros.Expansions { &mut self.expansions }
+    pub fn type_expansions(self: &mut Self) &mut OrderedMap(ids.NodeId, u32) {
+        &mut self.type_expansions
+    }
+    pub fn expansion_uses(self: &mut Self) &mut List(ExpansionUse) { &mut self.expansion_uses }
+    pub fn type_uses(self: &mut Self) &mut List(SpanTypeText) { &mut self.type_uses }
+    pub fn raw_token_args(self: &mut Self) &mut List(Span) { &mut self.raw_token_args }
+    pub fn relexed(self: &mut Self) &mut OrderedMap(u32, lexer.TokList) { &mut self.relexed }
+    pub fn soft_shadows(self: &mut Self) &mut List(SpanText2) { &mut self.soft_shadows }
+    pub fn item_params(self: &mut Self) &mut OrderedMap(u64, TypeId) { &mut self.item_params }
+    pub fn member_stubs(self: &mut Self) &mut OrderedMap(u64, ids.NodeId) { &mut self.member_stubs }
+    pub fn this_uses(self: &mut Self) &mut List(SpanType) { &mut self.this_uses }
+    pub fn literal_topics(self: &mut Self) &mut List(SpanNode) { &mut self.literal_topics }
+    pub fn type_topics(self: &mut Self) &mut List(TopicCtx) { &mut self.type_topics }
+
+    pub fn deinit(self: Self) void {
+        let Macros {
+            expanding,
+            expansions,
+            type_expansions,
+            expansion_uses,
+            type_uses,
+            raw_token_args,
+            relexed,
+            soft_shadows,
+            item_params,
+            member_stubs,
+            this_uses,
+            literal_topics,
+            type_topics,
+        } = self
+        expanding.deinit()
+        expansions.deinit()
+        type_expansions.deinit()
+        expansion_uses.deinit()
+        type_uses.deinit()
+        raw_token_args.deinit()
+        relexed.deinit()
+        soft_shadows.deinit()
+        item_params.deinit()
+        member_stubs.deinit()
+        this_uses.deinit()
+        literal_topics.deinit()
+        type_topics.deinit()
+    }
 }
