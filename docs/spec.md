@@ -78,7 +78,8 @@ postfix     = primary { call | "." IDENT | "[" expr "]" | "?" } ;
 primary     = literal | IDENT | "(" expr ")" | struct_lit | type_expr | "comptime" block ;
 struct_lit  = expr "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
 type_expr   = struct_type | enum_type | union_type | fn_type | ptr_type | slice_type | array_type ;
-struct_type = [ "linear" ] "struct" "{" { IDENT ":" expr "," } { fn_decl } "}" ;
+struct_type = [ "linear" ] "struct" "{" { field "," } { fn_decl } "}" ;
+field       = [ "pub" [ "(" "package" ")" ] [ "mut" ] ] IDENT ":" expr ;   (* `mut`: writable outside, 7.3 *)
 enum_type   = [ "linear" ] "enum" [ "(" expr ")" ] "{" { IDENT [ "(" expr ")" ] "," } { fn_decl } "}" ;
 pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats "}" | "(" pattern { "," pattern } ")" ;
 ```
@@ -712,7 +713,15 @@ extern "c" {
 ### 7.3 Modules and packages
 
 - One file = one module. `import std.net` resolves to `<stdlib>/net.charmi` or `<stdlib>/net/mod.charmi`. `import ./util` resolves relative to the current file.
-- Only `pub` items are visible outside a module. A linear type's fields are private by default; `pub` fields can be read by borrow from outside, but destructuring still requires the defining module (or `pub destructure` on the type).
+- Only `pub` items are visible outside a module. A linear type's fields are private by default; `pub` fields can be read by borrow from outside, but destructuring still requires the defining module (or `pub destructure` on the type). A `pub mut` field (`pub(package) mut` within the package) can also be changed from outside: assigned, borrowed `&mut`, and given to its `&mut self` methods; changing a plain `pub` field of another module's linear struct is `T005` (assignment) or `T006` (`&mut` borrow). `mut` without `pub` is `S001` (decisions D-086, D-1690):
+
+  ```charmi
+  pub const Checker = linear struct {
+      pub mut ds: Diagnostics,     // other modules: ck.ds.add(..), &mut ck.ds
+      pub ts: Types,               // other modules read it: ck.ts.name(t)
+      depth: u32,                  // private
+  }
+  ```
 - A package is a directory with `charmi.toml` (name, version, dependencies by path or git URL with a rev, tag or branch, resolved to a commit and a content hash in `charmi.lock`; 7.6).
 - `main` is `pub fn main(env: Env) !void` where `Env` is a **linear** capability bundle (allocator, stdin/stdout/stderr handles, args, environment, clock, filesystem root, network). Programs get I/O authority only by threading pieces of `Env`; `env.finish()` consumes it. This makes resource handling explicit and testable. The stdio accessors `stdin()` / `stdout()` / `stderr()` take `&Self` and return free views, so they never conflict with each other or with the other accessors; `env.allocator()` still borrows `env`, so `env.finish()` while anything made from it is alive is `L008` (decisions D-255).
 

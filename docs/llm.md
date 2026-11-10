@@ -34,6 +34,7 @@
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |
 | `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
+| `pub` field (read and write) | `pub mut x: T` (other modules write it); `pub x: T` is read-only outside for linear structs |
 | `undefined`, labels, `anytype`, `..=` | none |
 
 ## 3. Syntax
@@ -231,6 +232,7 @@ pub fn main() i32 {
 - Consuming: passing by value (incl. a `self: Self` receiver); returning, or yielding from a block or `break`; moving into a literal or capture; destructuring with all linear fields bound; assigning to a moved-out `var`; a by-value `for` over an array.
 - `unsafe { std.mem.leak(T, x) }` is the only drop without consuming. Calling a `never` fn (`process.exit`) ends all obligations.
 - **L007**: destructuring, moving a field out or matching by value works only in the defining module; allow elsewhere with `pub destructure linear struct {..}` or `pub(package) destructure`. `?T`, `E!T` and inferred sets are already destructurable; matching by reference is always fine.
+- **Fields of a linear struct are read-only outside its module** (assign T005, `&mut` T006). Declare `pub mut ds: Diagnostics` (or `pub(package) mut`) and other modules write it directly: `ck.ds.add(ck.ts.name(t))` (disjoint fields borrow independently). Do not write `fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }` accessors: they borrow all of `self` (B001). `pub mut` never allows moving a linear field out (L007).
 - `h.t.redeem()` is L011 (write `let t = h.t` first); moving out through a reference is always L011. A field of a temporary (`Ticket.new(1).id`) is L006.
 - **Borrows**: `&x` shared/free, `&mut x` exclusive/affine, both non-lexical. `let` bindings and parameters cannot be `&mut`-borrowed (T006). Method calls auto-borrow, never auto-move; borrows are two-phase (`v.push(v.len())` is fine).
   - A returned reference must come from a parameter (B004); plain refs and slices may come from several.
@@ -602,7 +604,7 @@ pub fn main() i32 {
 - **`charmi.toml`**: `[package] name version main="app.cli" main-stack`; `[source] roots path`; `[build] leak_check (true|"all") link_args static llvm-libc c-malloc ("scudo"|"charmi")`; `[dependencies]` / `[dev-dependencies]`: `util = { path = "../util" }` or `http = { git = "URL", rev|tag|branch = "..", version = "1.2" }` (the key is the package name, `-` as `_`; modules are imported as `import http.client`). A bad value is D004. `charmc fetch` / `charmc update [NAME]` resolve git dependencies into `charmi.lock` and the package cache (`--package-cache DIR`, `--offline`, `--verify`); other commands never use the network. D008: dependency resolution failed (no name or version, two sources, a cycle, a name equal to a module of another root); D009: lockfile or package-cache problem (stale, missing, not cached, hash mismatch, git failure).
 - **Search order:** roots, `[source] path`, `-I`, std. A later duplicate is N013.
 - **Imports** (absolute): `import geo.point` (binds `point`), `import geo.util as u`, `import geo.point.Point` (one item visible to the importer), `import geo.point.*`; `pub import a.b` re-exports. Only imported names are in scope: `std.mem.Allocator` without `import std.mem` is N001. A name conflict is N011, an ambiguous use N012. Cycles are fine.
-- **Visibility.** Default module-private; `pub(package)` reaches the same directory (N007 outside); `pub` everywhere. Fields need `pub` (N008).
+- **Visibility.** Default module-private; `pub(package)` reaches the same directory (N007 outside); `pub` everywhere. Fields need `pub` (N008), and `pub mut` to be changed outside the module when the struct is linear.
 - **`@embed_file("rel")`** returns `&[N]u8`; path relative to the file, inside the package (C004), ≤ 16 MiB (D003).
 
 ```

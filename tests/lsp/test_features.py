@@ -282,6 +282,22 @@ class FeatureTest(unittest.TestCase):
         finally:
             self.restore()
 
+    def test_pub_mut_field_hover(self):
+        # Phase 11j (decisions D-1690): hover on a `pub mut` field and the struct summary show `pub mut`.
+        text = PROGRAM.replace("    id: i32,\n\n    pub fn new", "    pub mut id: i32,\n\n    pub fn new")
+        try:
+            version = self.version_bump()
+            self.c.change(self.uri, version, [{"text": text}])
+            self.assertEqual(self.c.diagnostics_for(self.uri, version), [])
+            line, ch = find(text, "id: i32,\n\n    pub fn new")
+            h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+            self.assertIn("pub mut Ticket.id: i32", h)
+            line, ch = find(text, "Ticket = linear")
+            h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+            self.assertIn("pub mut id: i32,", h)
+        finally:
+            self.restore()
+
     def test_pipeline_hover_definition_and_semantic_tokens(self):
         # Phase 2.3 (decisions D-133), end to end over JSON-RPC.
         text = PROGRAM.replace("    let s = p.sum()\n", "    let s = p |> _.sum() |> add(_, _)\n")
