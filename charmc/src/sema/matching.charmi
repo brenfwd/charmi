@@ -46,6 +46,7 @@ import sema.state
 import sema.state.Checker
 import sema.stmts
 import sema.trycoalesce
+import sema.variants
 import sema.vecops
 import std.collections.List
 import types
@@ -329,11 +330,13 @@ pub const MatchLists = linear struct {
     pub arm_lens: List(u32),
     pub pat_spans: List(Span),
     pub pending: List(u32),
+    /// Deferred constructor arms (D-1610), four `u32`s each: arm index, constructor code, payload (or `ids.NONE`), arg count.
+    pub pctor: List(u32),
     pub hpats: List(PatId),
     pub alts: List(NodeId),
 
     pub fn deinit(self: Self) void {
-        let MatchLists { arms, alts_all, arm_pats, arm_lens, pat_spans, pending, hpats, alts } =
+        let MatchLists { arms, alts_all, arm_pats, arm_lens, pat_spans, pending, pctor, hpats, alts } =
             self
         arms.deinit()
         alts_all.deinit()
@@ -341,6 +344,7 @@ pub const MatchLists = linear struct {
         arm_lens.deinit()
         pat_spans.deinit()
         pending.deinit()
+        pctor.deinit()
         hpats.deinit()
         alts.deinit()
     }
@@ -364,6 +368,7 @@ pub fn check_match(
         arm_lens: List(u32).init(alloc),
         pat_spans: List(Span).init(alloc),
         pending: List(u32).init(alloc),
+        pctor: List(u32).init(alloc),
         hpats: List(PatId).init(alloc),
         alts: List(NodeId).init(alloc),
     }
@@ -538,15 +543,39 @@ fn match_arms(
         match test_result {
             Some(tr) => { body = stmts.test_value(ck, bc, body_node, tr)? },
             None => if expected.is_none() and found.is_none() and not arm_err {
-                body = check_expr(ck, bc, body_node, None)?
-                body = rc.use_value(ck, bc, body)?
-                let bt = ps.ety(ck, body)
-                if is_comptime_int(bt) or is_comptime_float(bt) or is_null(bt) {
-                    oom(ls.pending.push(u32.try_from(ls.arms.len()) ?? return Err(Abort.Internal)))?
-                } else if not is_never(bt) and not is_err(bt) {
-                    found = Some(bt)
-                } else if is_err(bt) {
-                    arm_err = true
+                var deferred = false
+                match variants.deferrable_ctor(ck, bc, body_node)? {
+                    Some((code, args)) => {
+                        // `Ok(x)` / `None` first: the type comes from a later arm (D-1610).
+                        let csp = ck.ast.span(body_node) ?? return Err(Abort.Internal)
+                        let pl = variants.deferred_payload(ck, bc, args, csp)?
+                        body = ck.hir().add_expr(types.VOID, csp, hir.HExprKind.VoidLit)?
+                        let ai = u32.try_from(ls.arms.len()) ?? return Err(Abort.Internal)
+                        oom(ls.pctor.push(ai))?
+                        oom(ls.pctor.push(code))?
+                        oom(ls.pctor.push(pl ?? ids.NONE))?
+                        oom(ls.pctor.push(0))?
+                        deferred = true
+                    },
+                    None => { body = check_expr(ck, bc, body_node, None)? },
+                }
+                if not deferred {
+                    body = rc.use_value(ck, bc, body)?
+                    let bt = ps.ety(ck, body)
+                    if is_comptime_int(bt) or is_comptime_float(bt) or is_null(bt) {
+                        oom(ls.pending.push(u32.try_from(ls.arms.len()) ?? return Err(Abort.Internal)))?
+                    } else if not is_never(bt) and not is_err(bt) {
+                        // `"a"` first: later `"bb"` arms join to `[]u8` (D-1610).
+                        match control.slice_join(ck, bt)? {
+                            Some(st) => {
+                                body = rc.coerce(ck, bc, body, Some(st))?
+                                found = Some(st)
+                            },
+                            None => { found = Some(bt) },
+                        }
+                    } else if is_err(bt) {
+                        arm_err = true
+                    }
                 }
             } else {
                 var target = expected
@@ -603,6 +632,46 @@ fn finish_match(
     ls: &mut MatchLists,
 ) Abort!ExprId {
     var found = found0
+    if ls.pctor.len() > 0 {
+        // Constructor arms that came before any typed arm (D-1610).
+        var i: usize = 0
+        var cannot = false
+        while i < ls.pctor.len() {
+            let ai = *(ls.pctor.get(i) ?? return Err(Abort.Internal))
+            let code = *(ls.pctor.get(i +% 1) ?? return Err(Abort.Internal))
+            let pl = *(ls.pctor.get(i +% 2) ?? return Err(Abort.Internal))
+            i = i +% 4
+            let b0 = (ls.arms.get(ai as usize) ?? return Err(Abort.Internal)).body
+            let csp = ps.espan(ck, b0)
+            let payload: ?ExprId = if pl == ids.NONE { None } else { Some(pl) }
+            var nb: ExprId = 0
+            match found {
+                Some(f) => if not is_err(f) {
+                    nb = variants.finish_deferred_ctor(ck, bc, f, code, payload, csp)?
+                } else {
+                    nb = expr.err_expr(ck, csp)?
+                },
+                None => {
+                    let nm: []u8 = if code == 0 {
+                        "Some"
+                    } else if code == 1 {
+                        "None"
+                    } else if code == 2 {
+                        "Ok"
+                    } else {
+                        "Err"
+                    }
+                    nb = variants.report_cannot_infer(ck, nm, code >= 2, code != 1, csp)?
+                    cannot = true
+                },
+            }
+            match ls.arms.get_mut(ai as usize) {
+                Some(x) => { x.body = nb },
+                None => {},
+            }
+        }
+        if cannot { found = Some(ERR) }
+    }
     if ls.pending.len() > 0 {
         if found.is_none() {
             let first = *(ls.pending.get(0) ?? return Err(Abort.Internal))

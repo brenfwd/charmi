@@ -252,19 +252,28 @@ pub fn make_variant(
             return expr.err_expr(ck, sp)
         },
     }
-    if a.len == 0 {
-        say(ck, "`")?
-        say_variant_display(ck, et, k)?
-        say(ck, "` takes a payload of type `")?
-        say_ty(ck, p)?
-        say(ck, "`")?
-        let m = take(ck)?
-        let l = label(ck, "payload missing")?
-        report(ck, "T002", m, sp, l, None)?
-        return expr.err_expr(ck, sp)
-    }
     var h: ExprId = 0
-    if a.len == 1 {
+    if a.len == 0 {
+        if p != types.VOID {
+            say(ck, "`")?
+            say_variant_display(ck, et, k)?
+            say(ck, "` takes a payload of type `")?
+            say_ty(ck, p)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "payload missing")?
+            say(ck, "write `")?
+            say_variant_display(ck, et, k)?
+            say(ck, "(value)` with a `")?
+            say_ty(ck, p)?
+            say(ck, "` value; an empty `()` is only for a `void` payload")?
+            let hp = take(ck)?
+            report(ck, "T002", m, sp, l, Some(hp))?
+            return expr.err_expr(ck, sp)
+        }
+        // `Ok()` is `Ok({})` when the payload is `void` (D-1610).
+        h = ck.hir().add_expr(types.VOID, sp, hir.HExprKind.VoidLit)?
+    } else if a.len == 1 {
         let a0 = arg(ck, a, 0)
         h = coerce.expr_to(ck, bc, a0, p)?
     } else {
@@ -453,6 +462,17 @@ pub fn check_builtin_ctor(
         },
         None => {},
     }
+    report_cannot_infer(ck, name, is_result, dots, sp)
+}
+
+/// T018 for a built-in constructor that has no expected type (D-067).
+pub fn report_cannot_infer(
+    ck: &mut Checker,
+    name: []u8,
+    is_result: bool,
+    dots: bool,
+    sp: Span,
+) Abort!ExprId {
     say(ck, "cannot infer the type of `")?
     say(ck, name)?
     if dots { say(ck, "(...)")? }
@@ -469,6 +489,145 @@ pub fn check_builtin_ctor(
     )?
     report(ck, "T018", m, sp, l, Some(hp))?
     expr.err_expr(ck, sp)
+}
+
+/// The code of a built-in constructor name (`Some` 0, `None` 1, `Ok` 2, `Err` 3), when
+/// `node` is a bare name that is not shadowed (D-1610).
+fn ctor_code(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId) Abort!?u32 {
+    let nm = match ck.ast.get(node) {
+        Some(x) => match x.kind {
+            ast.Kind.Name(n) => n,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    var nb: [4]u8 = [0u8] ** 4
+    var nl: usize = 0
+    let src = ck.ast.names.get(nm.ident)
+    if src.len > 4 { return Ok(None) }
+    for c in src {
+        if nl < 4 { nb[nl] = c }
+        nl = nl +% 1
+    }
+    let bytes = nb.slice(0, nl) ?? return Err(Abort.Internal)
+    if not is_builtin_variant(ck, bc, bytes)? { return Ok(None) }
+    if mem.eql(u8, bytes, "Some") { return Ok(Some(0)) }
+    if mem.eql(u8, bytes, "None") { return Ok(Some(1)) }
+    if mem.eql(u8, bytes, "Ok") { return Ok(Some(2)) }
+    Ok(Some(3))
+}
+
+/// A match arm body that is `Ok(x)`, `Err(e)`, `Ok()` or `None`: its constructor
+/// code and arguments, so `match` can take the type from a later arm (D-1610).
+pub fn deferrable_ctor(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    body: ast.NodeId,
+) Abort!?(u32, ?Args) {
+    let n = helpers.unparen(&ck.ast, body)
+    let kind = match ck.ast.get(n) {
+        Some(x) => x.kind,
+        None => return Ok(None),
+    }
+    match kind {
+        ast.Kind.Call(c) => {
+            if c.args.len > 1 { return Ok(None) }
+            let callee = helpers.unparen(&ck.ast, c.callee)
+            match ctor_code(ck, bc, callee)? {
+                // `Some(x)` is not deferred: it infers `?T` from `x` by itself (D-067).
+                Some(code) => if code >= 2 {
+                    return Ok(Some((code, Some(Args { start: c.args.start, len: c.args.len }))))
+                },
+                None => {},
+            }
+            Ok(None)
+        },
+        ast.Kind.Name(_) => match ctor_code(ck, bc, n)? {
+            Some(code) => if code == 1 { Ok(Some((1, None))) } else { Ok(None) },
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The payload of a deferred constructor arm, checked on its own: the argument, a `void`
+/// value for `Ok()`, nothing for `None`.
+pub fn deferred_payload(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: ?Args,
+    sp: Span,
+) Abort!?ExprId {
+    match args {
+        Some(a) => if a.len == 0 {
+            return Ok(Some(ck.hir().add_expr(types.VOID, sp, hir.HExprKind.VoidLit)?))
+        } else {
+            let a0 = arg(ck, a, 0)
+            return Ok(Some(coerce.operand_value(ck, bc, a0, None)?))
+        },
+        None => Ok(None),
+    }
+}
+
+/// Builds a deferred constructor arm once the `match`'s type `f` is known (D-1610).
+pub fn finish_deferred_ctor(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    f: TypeId,
+    code: u32,
+    payload: ?ExprId,
+    sp: Span,
+) Abort!ExprId {
+    let name: []u8 = if code == 0 {
+        "Some"
+    } else if code == 1 {
+        "None"
+    } else if code == 2 {
+        "Ok"
+    } else {
+        "Err"
+    }
+    let (is_result, k) = builtin_variant(name) ?? return Err(Abort.Internal)
+    let target = match ctor_target(ck, is_result, Some(f)) {
+        Some(t) => t,
+        None => {
+            say(ck, "mismatched types: expected `")?
+            say_ty(ck, f)?
+            say(ck, "`, found `")?
+            say(ck, name)?
+            if code != 1 { say(ck, "(...)")? }
+            say(ck, if is_result { "` (a value of `E!T`)" } else { "` (a value of `?T`)" })?
+            let m = take(ck)?
+            say(ck, "expected `")?
+            say_ty(ck, f)?
+            say(ck, "`")?
+            let l = take(ck)?
+            report(ck, "T001", m, sp, l, None)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let p = types.variant_payload_mk(ck.ts(), target, k)?
+    var h: ?ExprId = None
+    match (p, payload) {
+        (Some(pt), Some(ph)) => {
+            let c = coerce.coerce(ck, bc, ph, Some(pt))?
+            if core.is_err(coerce.hty(ck, c)) { return expr.err_expr(ck, sp) }
+            h = Some(c)
+        },
+        (None, None) => {},
+        _ => {
+            say(ck, "`")?
+            say(ck, name)?
+            say(ck, "` is used with the wrong number of values")?
+            let m = take(ck)?
+            let l = label(ck, "wrong payload")?
+            report(ck, "T002", m, sp, l, None)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let v = variant_value(ck, target, k, h, sp)?
+    if target == f { return Ok(v) }
+    coerce.coerce(ck, bc, v, Some(f))
 }
 
 /// `error.Name` (spec 5.5, 6.4; D-124): `error` names no local or item here.

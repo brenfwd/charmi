@@ -2749,3 +2749,42 @@ class UnsafeAuditFeatureTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
             c.close()
+
+
+SUGAR_PROGRAM = """\
+const Bad = enum { Broken }
+
+fn count(xs: []u32) usize { xs.len }
+
+fn finish() Bad!void { Ok() }
+
+pub fn main() i32 {
+    let empty: []u32 = &[]
+    let n = count(&[])
+    let word = if n == 0 { "" } else { "s" }
+    let _ = finish()
+    0
+}
+"""
+
+
+class Phase11bSugarTest(unittest.TestCase):
+    """D-1610: `Ok()`, `&[]` from the expected type and the literal-branch join check without
+    errors; hover on the bindings shows the inferred types."""
+
+    def test_sugar_checks_and_hovers(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("sugar.charmi")
+            diags = c.open(uri, SUGAR_PROGRAM)
+            self.assertEqual([d for d in diags if d.get("severity") == 1], [], diags)
+            line, ch = find(SUGAR_PROGRAM, "empty:")
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn("let empty: []u32", h)
+            line, ch = find(SUGAR_PROGRAM, "word =")
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn("let word: []u8", h)
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
