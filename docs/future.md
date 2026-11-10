@@ -127,3 +127,29 @@ see the root's modules or its other dependencies; one copy of each package per b
 major versions proves worth its cost. Compare Cargo (the closest model: lock, registry, features, workspaces), Go
 modules (minimal version selection: simple, reproducible, no solver), Zig's `build.zig.zon` (URL + hash, no registry)
 and Swift Package Manager. Choosing between a PubGrub-style solver and minimal version selection is the first decision.
+
+## An HTML documentation generator (user 2026-11-10: future work)
+
+`///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
+documentation. A `charmc doc` command (a tool in the style of `charmc fmt` and `charmc audit`, written in Charmi on
+top of the compiler's own parse and type information) should produce a static HTML site:
+
+- **Per package and module.** An index of modules, then one page per module listing its public items (functions,
+  types, constants, interfaces, macros) with signatures printed as the compiler prints types, and the doc comment
+  rendered as Markdown. Private items are left out unless `--private` is given.
+- **Cross-links.** Types in signatures and `[`name`]` references in doc comments link to the item's page, including
+  items of dependencies and of `std`; a reference that resolves to nothing is a warning, not a silent dead link.
+- **Examples that are tests.** Fenced code blocks in doc comments are compiled and run by `charmc test` (or
+  `charmc doc --check`), so examples cannot rot; a block can be marked to be shown only.
+- **Search.** A client-side index (a small JSON file and a few lines of script, no server), plus a source view that
+  links each item to its definition line.
+- **Language-specific facts.** Show what readers need and other generators omit: which parameters are linear (must be
+  released), which errors a function returns (the inferred error set, spec 5), whether it allocates (takes an
+  `Allocator`), whether it is `unsafe`, and the `@comptime` parameters.
+- **Reproducible and offline.** The output is a pure function of the sources and `charmi.lock` (deterministic, no
+  network, no timestamps), so a docs build can be checked in CI and diffed; the std reference (docs/std.md) can
+  then be generated from the source instead of written by hand.
+
+Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
+field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
+`zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
