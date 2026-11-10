@@ -205,6 +205,14 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
   `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
 
+### Found by the 11b ergonomics review (2026-11-10)
+
+* `&[1, 2]` where `[]u32` is expected is T001 (`&[2]i32`), while `&[]` is typed from the expected slice; the hint for a non-empty
+  array literal needs the element type pushed into `check_array_lit` (a `[]T` hint -> `[N]T` of its element).  Documented in llm.md.
+* `&mut []` against `&mut []T` is T018 with a help that suggests the immutable `&[]`; better: `var xs: []T = &[]` then `&mut xs`.
+* W002 does not cover function parameters named like an alias (the common case); parameters are bound in declare_fns / entry, not
+  through `pat_support.scope_define`.  The T018 help for an all-constructor `match` does not say that a typed arm fixes it.
+
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
 - An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14

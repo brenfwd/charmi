@@ -396,14 +396,14 @@ const Checker = struct {
     fn check(self: &mut Self, x: u32) AllocError!void {
         self.ts.n = self.ts.n +% 1
         if x > 2 { self.ds.report(x)? }
-        Ok({})
+        Ok()
     }
 }
 
 fn check_program(ds: &mut Diags, ts: &mut Types, xs: []u32) AllocError!void {
     var ck = Checker { ds, ts, depth: 0 }
     for x in xs { ck.check(x)? }
-    Ok({})
+    Ok()
 }
 ```
 
@@ -449,7 +449,7 @@ fn add_time(self: &mut Self, name: u32, secs: f64) Abort!void {
     let i = self.find_time(name) ?? return self.times.push(Slot { name, secs, n: 0 }).map_err(oom)
     let s = self.times.get_mut(i) ?? return Err(.Internal)
     s.secs = s.secs + secs
-    Ok({})
+    Ok()
 }
 ```
 
