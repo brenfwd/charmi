@@ -1375,3 +1375,19 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [ ] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
 - [ ] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [ ] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
+
+
+### Phase 12: The build tool
+
+A first-party build tool as pleasant as Cargo (user request 2026-11-10; draft: an independent review will be folded in). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), and caches that never change what a command reports (8.7). It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes and reserved numbers: `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
+
+- [ ] 12a. The build cache of 8.7 in `charmc`: whole compiles and objects reused while every input is unchanged, `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
+- [ ] 12b. A friendly front command `charmi`: `new`, `init`, `add`, `remove`, `tree`, `clean`, editing `charmi.toml` with its formatting kept.
+- [ ] 12c. Profiles (`[profile.dev]`, `[profile.release]`, `--release`) instead of flags.
+- [ ] 12d. Workspaces: several packages with one lock, one cache and one build directory.
+- [ ] 12e. Features and optional dependencies, additive and visible in the lock.
+- [ ] 12f. Version resolution across the graph (the first decision: PubGrub or minimal version selection), with conflict explanations in the user's terms.
+- [ ] 12g. A registry: `publish`, fetch by name and version, `install`.
+- [ ] 12h. `charmi doc`: static HTML documentation from doc comments, examples run as tests.
+- [ ] 12i. A build hook (`build.charmi`) for code generation and C sources, with declared inputs so the cache stays exact.
+- [ ] 12j. Runners and everyday UX: `bench`, `fuzz`, `watch`, `vendor`, dependency audit, cross-compilation targets.

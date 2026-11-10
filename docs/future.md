@@ -100,6 +100,8 @@ Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility"
 
 ## A better package management system (user 2026-11-07: future work)
 
+Planned as Phase 12 (spec §11, docs/checklists/phase12-build-tool.md, slices 12d-12g and 12j), 2026-11-10.
+
 Today's system (spec 7.6, Phase 7a/7b) is deliberately minimal: dependencies by `path` or `git` URL with a `rev`, `tag`
 or `branch`, `charmi.lock` pinning commits and content hashes, a read-only hash-checked package cache, `fetch` /
 `update`, and builds that never touch the network. It has no version resolution: `version = "1.2"` is only checked
@@ -129,6 +131,8 @@ modules (minimal version selection: simple, reproducible, no solver), Zig's `bui
 and Swift Package Manager. Choosing between a PubGrub-style solver and minimal version selection is the first decision.
 
 ## An HTML documentation generator (user 2026-11-10: future work)
+
+Planned as Phase 12 slice 12h (docs/checklists/phase12-build-tool.md), 2026-11-10.
 
 `///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
 documentation. A `charmc doc` command (a tool in the style of `charmc fmt` and `charmc audit`, written in Charmi on
