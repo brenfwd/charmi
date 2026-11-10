@@ -1031,7 +1031,7 @@ comptime { std.meta.assert(P.linear) }
 
 ### 9.5 TCP echo server (threads)
 
-`main` owns the `Env` and `serve` the listener and the handles. Each value gets an `errdefer` right after it is made, which releases it on the error exits of its function (`?`, `return Err(..)`; 4.6, 4.7); the normal exit releases it explicitly, which disarms the `errdefer`. A `JoinHandle` is not disposable, so it is stored with `try_push`, whose failure hands it back, and released by draining (decisions D-241).
+`main` owns the `Env` and `serve` the listener and the handles. Each value gets a `defer` right after it is made, which releases it at every exit of its function (`?`, `return Err(..)`, the end; 4.6, 4.7). A `JoinHandle` is not disposable, so it is stored with `try_push`, whose failure hands it back, and released by draining (decisions D-241).
 
 ```
 import std.net
@@ -1039,9 +1039,8 @@ import std.thread
 import std.collections.List
 
 pub fn main(env: Env) !void {
-    errdefer env.finish()
+    defer env.finish()
     serve(&env)?
-    env.finish()
     Ok({})
 }
 
@@ -1052,9 +1051,9 @@ fn join_all(handles: List(thread.JoinHandle(void))) void {
 
 fn serve(env: &Env) !void {
     var listener = net.TcpListener.bind(env.net(), "0.0.0.0:7777")?
-    errdefer listener.close()
+    defer listener.close()
     var handles = List(thread.JoinHandle(void)).init(env.allocator())
-    errdefer join_all(handles)
+    defer join_all(handles)
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -1062,7 +1061,7 @@ fn serve(env: &Env) !void {
                     Ok(h) => h,
                     Err((e, f)) => {               // the closure comes back (4.7)
                         f()                        // serve this one on this thread
-                        return Err(e)              // an error exit: the errdefers run
+                        return Err(e)              // the defers run
                     },
                 }
                 match handles.try_push(h) {
@@ -1076,9 +1075,7 @@ fn serve(env: &Env) !void {
             Err(_) => break,
         }
     }
-    join_all(handles)                          // disarms `errdefer join_all(handles)`
-    listener.close()
-    Ok({})
+    Ok({})                                     // the defers join the handles, close the listener
 }
 
 fn echo(stream: net.TcpStream) void {
