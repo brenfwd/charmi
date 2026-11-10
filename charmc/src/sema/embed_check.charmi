@@ -87,6 +87,19 @@ pub fn embed_report(
     notes: []Text,
     help: ?Text,
 ) Abort!void {
+    embed_report_as(ck, code, message, span, notes, help, "cannot embed this file")
+}
+
+/// `embed_report` with the label of the primary span (`@embed_dir`'s says "directory").
+pub fn embed_report_as(
+    ck: &mut Checker,
+    code: []u8,
+    message: Text,
+    span: Span,
+    notes: []Text,
+    help: ?Text,
+    what: []u8,
+) Abort!void {
     let key = state.OnceKey {
         code: code4(code),
         file: span.file,
@@ -106,7 +119,7 @@ pub fn embed_report(
     let label = if mem.eql(u8, code, "D003") {
         ck.ds().text("file too large to embed")?
     } else {
-        ck.ds().text("cannot embed this file")?
+        ck.ds().text(what)?
     }
     state.error_full(ck, code, message, Some(span), label, &[], notes, help)
 }
@@ -169,57 +182,21 @@ fn unsaved_path(path: []u8) bool {
     mem.starts_with(u8, path, "untitled:")
 }
 
+/// Where the path literal `raw` of an `@embed_file` / `@embed_dir` call
+/// (`what`) leads: the calling module and the resolved path, or None after
+/// reporting C004 for a path that is refused before the file system is asked.
+pub const Located = struct {
+    pub ms: ModuleScope,
+    pub res: Resolved,
+}
+
 fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Embedded {
-    var file = span.file
-    if span.expansion != ids.NONE and ck.ds.link(span.expansion) is Some(l) {
-        file = l.origin.file
+    let loc = match locate(ck, raw, span, bufs, embed.WHAT_FILE)? {
+        Some(l) => l,
+        None => return Ok(None),
     }
-    let m = module_of_file(ck, file)
-    let ms = *(ck.res.mods.get(m as usize) ?? return Err(Abort.Internal))
-    // An editor buffer with no file (the language server's `untitled:`
-    // documents, charmi0's `unsaved`): no directory to resolve paths
-    // against, never the server's working directory (D-169).
-    copy(ck, ms.path, &mut bufs.c)?
-    if unsaved_path(bufs.c.as_slice()) {
-        bufs.a.clear()
-        oom(bufs.a.extend_from_slice("`@embed_file` cannot be used in `"))?
-        embed.show(&mut bufs.a, bufs.c.as_slice())?
-        oom(
-            bufs.a.extend_from_slice(
-                "`: it is not saved to a file, so it has no directory to resolve paths against",
-            ),
-        )?
-        let msg = ck.ds().text(bufs.a.as_slice())?
-        let notes: [1]Text = [
-            ck
-                .ds()
-                .text(
-                    "`@embed_file` paths are relative to the calling file's directory and confined to its package (spec 6.1; decisions D-163, D-169, D-206)",
-                )?,
-        ]
-        let help = ck.ds().text("save the document to a file")?
-        embed_report(ck, "C004", msg, span, &notes, Some(help))?
-        return Ok(None)
-    }
-    // module_real = realpath(ms.real_path)
-    copy(ck, ms.real_path, &mut bufs.a)?
-    bufs.b.clear()
-    if not inputs.realpath(ck.ds(), bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
-    let module_real = ck.ds().text(bufs.b.as_slice())?
-    let boundary = embed_boundary(ck, m, module_real)?
-    copy(ck, ms.path, &mut bufs.c)?
-    copy(ck, module_real, &mut bufs.d)?
-    let res = embed.resolve_path(ck.ds(), raw, bufs.c.as_slice(), bufs.d.as_slice(), boundary)?
-    if res.problem.len > 0 {
-        // A symbolic link leading out may be changed to lead inside: the
-        // language server watches it.
-        let rr = res.real
-        let mut_ds_es = note_attempt(ck, rr)?
-        let _ = mut_ds_es
-        let notes: [1]Text = [res.note]
-        embed_report(ck, "C004", res.problem, span, &notes, None)?
-        return Ok(None)
-    }
+    let ms = loc.ms
+    let res = loc.res
     let rd = read_resolved(ck, &res)?
     if not rd.ok {
         var notes = List(Text).init(heap.page())
@@ -248,6 +225,106 @@ fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Emb
             .push(hir.EmbeddedFile { path: res.printed, real: res.real, size: size }))?
     }
     Ok(Some(Embedded { data: rd.data, printed: res.printed, real: res.real }))
+}
+
+/// `locate` with its own scratch buffers.
+pub fn locate_for(ck: &mut Checker, raw: []u8, span: Span, what: []u8) Abort!?Located {
+    var bufs = Bufs.init()
+    let r = locate(ck, raw, span, &mut bufs, what)
+    bufs.deinit()
+    r
+}
+
+/// See `Located`.
+pub fn locate(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs, what: []u8) Abort!?Located {
+    var file = span.file
+    if span.expansion != ids.NONE {
+        match ck.ds.link(span.expansion) {
+            Some(l) => { file = l.origin.file },
+            None => {},
+        }
+    }
+    let m = module_of_file(ck, file)
+    let ms = *(ck.res.mods.get(m as usize) ?? return Err(Abort.Internal))
+    // An editor buffer with no file (the language server's `untitled:`
+    // documents, charmi0's `unsaved`): no directory to resolve paths
+    // against, never the server's working directory (D-169).
+    copy(ck, ms.path, &mut bufs.c)?
+    if unsaved_path(bufs.c.as_slice()) {
+        bufs.a.clear()
+        oom(bufs.a.extend_from_slice("`"))?
+        oom(bufs.a.extend_from_slice(what))?
+        oom(bufs.a.extend_from_slice("` cannot be used in `"))?
+        embed.show(&mut bufs.a, bufs.c.as_slice())?
+        oom(
+            bufs.a.extend_from_slice(
+                "`: it is not saved to a file, so it has no directory to resolve paths against",
+            ),
+        )?
+        let msg = ck.ds().text(bufs.a.as_slice())?
+        bufs.b.clear()
+        oom(bufs.b.extend_from_slice("`"))?
+        oom(bufs.b.extend_from_slice(what))?
+        oom(
+            bufs.b.extend_from_slice(
+                "` paths are relative to the calling file's directory and confined to its package (spec 6.1; decisions D-163, D-169, D-206)",
+            ),
+        )?
+        let notes: [1]Text = [ck.ds().text(bufs.b.as_slice())?]
+        let help = ck.ds().text("save the document to a file")?
+        embed_report(ck, "C004", msg, span, &notes, Some(help))?
+        return Ok(None)
+    }
+    // module_real = realpath(ms.real_path)
+    copy(ck, ms.real_path, &mut bufs.a)?
+    bufs.b.clear()
+    if not inputs.realpath(ck.ds(), bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
+    let module_real = ck.ds().text(bufs.b.as_slice())?
+    let boundary = embed_boundary(ck, m, module_real)?
+    copy(ck, ms.path, &mut bufs.c)?
+    copy(ck, module_real, &mut bufs.d)?
+    let res = embed.resolve_path(
+        ck.ds(),
+        raw,
+        bufs.c.as_slice(),
+        bufs.d.as_slice(),
+        boundary,
+        what,
+    )?
+    if res.problem.len > 0 {
+        // A symbolic link leading out may be changed to lead inside: the
+        // language server watches it.
+        let rr = res.real
+        let mut_ds_es = note_attempt(ck, rr)?
+        let _ = mut_ds_es
+        let notes: [1]Text = [res.note]
+        embed_report(ck, "C004", res.problem, span, &notes, None)?
+        return Ok(None)
+    }
+    Ok(Some(Located { ms: ms, res: res }))
+}
+
+/// `embedded[(printed, real)] = size`: a build input (D-166).
+pub fn note_embedded(ck: &mut Checker, printed: Text, real: Text, size: u64) Abort!void {
+    var found: ?usize = None
+    var i: usize = 0
+    for x in ck.emb.embedded.iter() {
+        if ck.ds.text_eq(x.path, printed) and ck.ds.text_eq(x.real, real) { found = Some(i) }
+        i = i +% 1
+    }
+    match found {
+        Some(k) => {
+            match ck.emb().embedded().get_mut(k) {
+                Some(x) => { x.size = size },
+                None => {},
+            }
+        },
+        None => oom(ck
+            .emb()
+            .embedded()
+            .push(hir.EmbeddedFile { path: printed, real: real, size: size }))?,
+    }
+    Ok()
 }
 
 fn embed_failed(
@@ -332,9 +409,7 @@ fn boundary_in(ck: &mut Checker, m: ModId, module_real: Text, bufs: &mut Bufs) A
             dirname_rel(&mut bufs.b)
             if bufs.b.len() == 0 { oom(bufs.b.extend_from_slice("."))? }
             bufs.c.clear()
-            if not inputs.realpath(ck.ds(), bufs.b.as_slice(), &mut bufs.c) {
-                return Err(Abort.Internal)
-            }
+            if not inputs.realpath(ck.ds(), bufs.b.as_slice(), &mut bufs.c) { return Err(Abort.Internal) }
             if mem.eql(u8, bufs.c.as_slice(), bufs.a.as_slice()) {
                 root_dir = ck.ds().text(bufs.b.as_slice())?
             } else if mem.starts_with(u8, ck.ds.get_text(ms.path), "/") {
@@ -383,9 +458,7 @@ fn boundary_in(ck: &mut Checker, m: ModId, module_real: Text, bufs: &mut Bufs) A
             driver.dirname(&mut bufs.b)
             where_abs = ck.ds().text(bufs.b.as_slice())?
             bufs.c.clear()
-            if not inputs.realpath(ck.ds(), bufs.a.as_slice(), &mut bufs.c) {
-                return Err(Abort.Internal)
-            }
+            if not inputs.realpath(ck.ds(), bufs.a.as_slice(), &mut bufs.c) { return Err(Abort.Internal) }
             driver.dirname(&mut bufs.c)
             where_real = ck.ds().text(bufs.c.as_slice())?
         },
@@ -541,7 +614,7 @@ fn note_attempt(ck: &mut Checker, real: Text) Abort!bool {
     Ok(true)
 }
 
-fn read_resolved(ck: &mut Checker, res: &Resolved) Abort!embed.EmbedRead {
+pub fn read_resolved(ck: &mut Checker, res: &Resolved) Abort!embed.EmbedRead {
     var es = mem.replace(
         embed.EmbedSession,
         ck.emb().embeds(),

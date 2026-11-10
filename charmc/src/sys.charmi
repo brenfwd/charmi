@@ -339,3 +339,92 @@ test "stat_ids reads this directory" {
         testing.expect(ids.ino != 0)?
     }
 }
+
+// ---------------------------------------------------------------------------
+// `@embed_dir`'s directory listing (phase 9a, D-1905): sema holds no `Env`,
+// so the names of a directory are read through the C library's `opendir` /
+// `readdir`, as std.fs does (std keeps its offsets `pub(package)`).
+
+extern "c" {
+    @stack_hint(16384)
+    fn opendir(path: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn readdir(dir: *mut u8) ?*mut u8
+    @stack_hint(16384)
+    fn closedir(dir: *mut u8) i32
+}
+
+/// `offsetof(struct dirent, d_name)` (glibc and musl on 64-bit Linux, macOS).
+const DIRENT_NAME: usize = match target.os {
+    .Macos => 21,
+    .Linux => 19,
+    .Windows => 19,
+}
+
+/// The names in directory `path` (never `.` or `..`), each followed by a
+/// NUL, appended to `out` in no particular order.  0, or the errno of the
+/// failed `opendir`; a failure of `out` (memory) is `ENOMEM`.
+pub fn list_dir(path: []u8, out: &mut List(u8)) i32 {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return 36 }
+    let cview: []u8 = &cpath
+    // SAFETY: `cview` is NUL-terminated (at most 4096 bytes of path and a zero).
+    let d = unsafe { opendir(cview.ptr) }
+    let h = match d {
+        Some(x) => x,
+        None => return errno(),
+    }
+    var rc: i32 = 0
+    loop {
+        // SAFETY: `h` is the open `DIR *` returned above.
+        let ent = unsafe { readdir(h) }
+        let p = match ent {
+            Some(x) => x,
+            None => break,
+        }
+        // SAFETY: reading a pointer's bits is defined.
+        let a = unsafe { @bit_cast(usize, p) }
+        var n: usize = 0
+        var is_dots = true
+        loop {
+            // SAFETY: `p` is the `struct dirent` readdir returned, valid until
+            // the next `readdir` / `closedir`; `d_name` is NUL-terminated.
+            let c = unsafe { @bit_cast(*u8, a +% DIRENT_NAME +% n).read() }
+            if c == 0 { break }
+            if c != 46 { is_dots = false }
+            if out.push(c).is_err() { rc = 12 }
+            n = n +% 1
+        }
+        if is_dots and n <= 2 {
+            // `.` and `..`: take them back out.
+            var k: usize = 0
+            while k < n {
+                out.truncate(out.len() -% 1)
+                k = k +% 1
+            }
+            continue
+        }
+        if out.push(0).is_err() { rc = 12 }
+    }
+    // SAFETY: `h` is an open `DIR *`, closed once here.
+    let _ = unsafe { closedir(h) }
+    rc
+}
+
+/// True when `path` (followed through symbolic links) is a directory that can be
+/// opened.  (`open` + `lseek` cannot tell: a directory seeks.)
+pub fn is_dir(path: []u8) bool {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cview` is NUL-terminated (at most 4096 bytes of path and a zero).
+    let d = unsafe { opendir(cview.ptr) }
+    match d {
+        Some(h) => {
+            // SAFETY: `h` is an open `DIR *`, closed once here.
+            let _ = unsafe { closedir(h) }
+            true
+        },
+        None => false,
+    }
+}

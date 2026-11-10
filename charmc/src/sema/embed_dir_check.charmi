@@ -1,0 +1,1102 @@
+// sema.embed_dir_check: `@embed_dir("path", include = [..], exclude = [..],
+// hidden = true)` in sema (phase 9a; spec 6.1; decisions D-1900..D-1919).
+//
+// The compiler lists the directory (through `sys.list_dir`; sema holds no
+// `Env`), keeps the files the options and the default excludes allow, reads
+// each through the compilation's `EmbedSession` (so a file is read once
+// however it is embedded), and makes one `std.embed.Dir` value: a struct
+// literal of the byte table (`embed_dir.build_table`) as a string literal
+// and the range of its entries.  Paths follow `@embed_file`'s rules
+// (`embed_check.locate_for`: relative to the calling file, confined to its
+// package, symbolic links followed only inside it).
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import embed
+import embed_dir
+import hir
+import hir.ExprId
+import hir.HExprKind
+import inputs
+import sema.body.BodyChecker
+import sema.coerce as rc
+import sema.core
+import sema.embed_check
+import sema.embed_tests
+import sema.expr
+import sema.state
+import sema.state.Checker
+import std.collections.List
+import std.fs
+import std.heap
+import std.io.IoError
+import std.mem
+import support.sort
+import sys
+import types
+
+/// The most bytes `@embed_dir` embeds in one call (an implementation limit,
+/// D003; D-1906); each file is also within `embed.EMBED_LIMIT`.
+pub const DIR_LIMIT: u64 = 64 * 1024 * 1024
+/// The most files in one call.
+pub const FILE_LIMIT: usize = 100000
+const MAX_DEPTH: u32 = 64
+const OPTIONS: []u8 = "`include`, `exclude` and `hidden`"
+
+/// A range of the `arena`.
+const Str = struct {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// A directory still to list.
+const Pending = struct {
+    pub lexical: Str,
+    pub rel: Str,
+    pub real: Str,
+    pub parent: usize,
+    pub depth: u32,
+}
+
+/// A file the options let through.
+const Found = struct {
+    pub rel: Str,
+    pub lexical: Str,
+    pub real: Str,
+    pub size: u64,
+}
+
+/// What the options of the call say.
+const Options = linear struct {
+    /// NUL-terminated patterns.
+    include: List(u8),
+    exclude: List(u8),
+    n_include: usize,
+    hidden: bool,
+
+    fn init() Options {
+        Options {
+            include: List(u8).init(heap.page()),
+            exclude: List(u8).init(heap.page()),
+            n_include: 0,
+            hidden: false
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Options { include, exclude, n_include: _, hidden: _ } = self
+        include.deinit()
+        exclude.deinit()
+    }
+}
+
+/// Scratch lists for the arguments and options.
+const Tmp = linear struct {
+    a: List(u8),
+    b: List(u8),
+    c: List(u8),
+    items: List(ast.NodeId),
+    kws: List(ast.NodeId),
+
+    fn init() Tmp {
+        Tmp {
+            a: List(u8).init(heap.page()),
+            b: List(u8).init(heap.page()),
+            c: List(u8).init(heap.page()),
+            items: List(ast.NodeId).init(heap.page()),
+            kws: List(ast.NodeId).init(heap.page())
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Tmp { a, b, c, items, kws } = self
+        kws.deinit()
+        a.deinit()
+        b.deinit()
+        c.deinit()
+        items.deinit()
+    }
+}
+
+/// The scan's scratch space: one arena of bytes for every path, the lists
+/// of directories and files.
+const Scan = linear struct {
+    arena: List(u8),
+    pending: List(Pending),
+    found: List(Found),
+    hits: List(bool),
+    names: List(u8),
+    tmp: List(u8),
+    tmp2: List(u8),
+    names2: List(u8),
+    m: List(u8),
+    nt: List(u8),
+    printed: List(u8),
+    real: List(u8),
+    rbuf: List(u8),
+    probe: List(u8),
+    datas: List(Text),
+
+    fn init() Scan {
+        Scan {
+            arena: List(u8).init(heap.page()),
+            pending: List(Pending).init(heap.page()),
+            found: List(Found).init(heap.page()),
+            hits: List(bool).init(heap.page()),
+            names: List(u8).init(heap.page()),
+            tmp: List(u8).init(heap.page()),
+            tmp2: List(u8).init(heap.page()),
+            names2: List(u8).init(heap.page()),
+            m: List(u8).init(heap.page()),
+            nt: List(u8).init(heap.page()),
+            printed: List(u8).init(heap.page()),
+            real: List(u8).init(heap.page()),
+            rbuf: List(u8).init(heap.page()),
+            probe: List(u8).init(heap.page()),
+            datas: List(Text).init(heap.page())
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Scan {
+            arena,
+            pending,
+            found,
+            hits,
+            names,
+            tmp,
+            tmp2,
+            names2,
+            m,
+            nt,
+            printed,
+            real,
+            rbuf,
+            probe,
+            datas,
+        } = self
+        datas.deinit()
+        names2.deinit()
+        m.deinit()
+        nt.deinit()
+        printed.deinit()
+        real.deinit()
+        rbuf.deinit()
+        probe.deinit()
+        arena.deinit()
+        pending.deinit()
+        found.deinit()
+        hits.deinit()
+        names.deinit()
+        tmp.deinit()
+        tmp2.deinit()
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { diagnostics.add(out, s) }
+
+fn shown(out: &mut List(u8), s: []u8) Abort!void {
+    add(out, "`")?
+    embed.show(out, s)?
+    add(out, "`")
+}
+
+fn core_unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    var n: u32 = 0
+    while n < 4096 {
+        match ck.ast.get(cur) {
+            Some(x) => {
+                match x.kind {
+                    Kind.Paren(p) => { cur = p.inner },
+                    _ => return cur,
+                }
+            },
+            None => return cur,
+        }
+        n += 1
+    }
+    cur
+}
+
+fn report(ck: &mut Checker, code: []u8, msg: []u8, span: Span, notes: []u8, help: []u8) Abort!void {
+    let m = ck.ds().text(msg)?
+    let h = ck.ds().text(help)?
+    if notes.len > 0 {
+        let n: [1]Text = [ck.ds().text(notes)?]
+        embed_check.embed_report_as(ck, code, m, span, &n, Some(h), "cannot embed this directory")
+    } else {
+        embed_check.embed_report_as(ck, code, m, span, &[], Some(h), "cannot embed this directory")
+    }
+}
+
+/// A `Text` of the arena.
+fn str(a: &List(u8), s: Str) []u8 { a.as_slice().slice(s.start, s.start +% s.len) ?? "" }
+
+fn push_str(arena: &mut List(u8), s: []u8) Abort!Str {
+    let start = arena.len()
+    oom(arena.extend_from_slice(s))?
+    Ok(Str { start: start, len: s.len })
+}
+
+/// The `k`-th NUL-terminated pattern of `buf`.
+fn nth(buf: &List(u8), k: usize) []u8 {
+    var n: usize = 0
+    var start: usize = 0
+    var i: usize = 0
+    let b = buf.as_slice()
+    while i < b.len {
+        if b[i] == 0 {
+            if n == k { return b.slice(start, i) ?? "" }
+            n = n +% 1
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    ""
+}
+
+fn count0(buf: &List(u8)) usize {
+    var n: usize = 0
+    for c in buf.as_slice() {
+        if c == 0 { n = n +% 1 }
+    }
+    n
+}
+
+/// `@embed_dir(..)` (spec 6.1): a `std.embed.Dir` constant.
+pub fn check_embed_dir(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    var tmp = Tmp.init()
+    var opts = Options.init()
+    let r = check_in(ck, bc, e, &mut tmp, &mut opts)
+    tmp.deinit()
+    opts.deinit()
+    r
+}
+
+fn check_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    tmp: &mut Tmp,
+    opts: &mut Options,
+) Abort!ExprId {
+    let node = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let call = match node.kind {
+        Kind.BuiltinCall(c) => c,
+        _ => return Err(Abort.Internal),
+    }
+    if call.args.len != 1 {
+        tmp.a.clear()
+        let r = embed_tests.builtin_args_label(&ck.ast, e, &mut tmp.a)
+        let msg = ck
+            .ds()
+            .text(
+                "`@embed_dir` takes the directory's path as its one positional argument, then the options `include`, `exclude` and `hidden`",
+            )?
+        r?
+        let label = ck.ds().text(tmp.a.as_slice())?
+        let help = ck
+            .ds()
+            .text(
+                "write `@embed_dir(\"site\")` or `@embed_dir(\"site\", exclude = [\"**/*.map\"], hidden = true)`, relative to this file's directory (spec 6.1)",
+            )?
+        state.error_full(ck, "T002", msg, Some(node.span), label, &[], &[], Some(help))?
+        return expr.err_expr(ck, node.span)
+    }
+    let arg = *(ck.ast.list(call.args).get(0) ?? return Err(Abort.Internal))
+    let arg_span = ck.ast.span(arg) ?? node.span
+    let lit = core_unparen(ck, arg)
+    let ln = *(ck.ast.get(lit) ?? return Err(Abort.Internal))
+    let s = match ln.kind {
+        Kind.StrLit(s) => s,
+        _ => {
+            tmp.b.clear()
+            embed_tests.embed_arg_text(&ck.ast, lit, &mut tmp.b)?
+            tmp.a.clear()
+            add(&mut tmp.a, "the `@embed_dir` path must be a string literal, found ")?
+            add(&mut tmp.a, tmp.b.as_slice())?
+            report(
+                ck,
+                "C004",
+                tmp.a.as_slice(),
+                arg_span,
+                "the compiler reads the directory while it checks the call, before any comptime code runs, so the path is written in the call (spec 6.1, decisions D-163)",
+                "write the path itself: `@embed_dir(\"site\")`",
+            )?
+            return expr.err_expr(ck, node.span)
+        },
+    }
+    if not read_options(ck, call, node.span, opts, tmp)? { return expr.err_expr(ck, node.span) }
+    tmp.c.clear()
+    oom(tmp.c.extend_from_slice(ck.ast.text.get(s.value)))?
+    // `"site/"` names the directory `site`.
+    let n = tmp.c.len()
+    if n > 1 and
+        byte_at(tmp.c.as_slice(), n -% 1) == 47 and
+        byte_at(tmp.c.as_slice(), n -% 2) != 47 {
+        tmp.c.truncate(n -% 1)
+    }
+    embed_dir_in(ck, bc, node.span, ln.span, tmp.c.as_slice(), opts)
+}
+
+fn byte_at(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+/// The keyword arguments into `opts`; false after reporting.
+fn read_options(
+    ck: &mut Checker,
+    call: ast.BuiltinCall,
+    fallback: Span,
+    opts: &mut Options,
+    tmp: &mut Tmp,
+) Abort!bool {
+    var seen_inc = false
+    var seen_exc = false
+    var seen_hid = false
+    tmp.kws.clear()
+    for x in ck.ast.list(call.kwargs) { oom(tmp.kws.push(x))? }
+    var ki: usize = 0
+    while ki < tmp.kws.len() {
+        let kn = *(tmp.kws.get(ki) ?? return Err(Abort.Internal))
+        ki = ki +% 1
+        let kw = match ck.ast.get(kn) {
+            Some(x) => match x.kind {
+                Kind.KwArg(k) => k,
+                _ => continue,
+            },
+            None => continue,
+        }
+        let kspan = ck.ast.span(kn) ?? fallback
+        let vspan = ck.ast.span(kw.value) ?? kspan
+        tmp.a.clear()
+        oom(tmp.a.extend_from_slice(ck.ast.name(kw.name)))?
+        if mem.eql(u8, tmp.a.as_slice(), "hidden") {
+            if seen_hid { return dup(ck, "hidden", kspan) }
+            seen_hid = true
+            let v = core_unparen(ck, kw.value)
+            match ck.ast.get(v) {
+                Some(x) => match x.kind {
+                    Kind.BoolLit(b) => { opts.hidden = b.value },
+                    _ => {
+                        report(
+                            ck,
+                            "C004",
+                            "the `hidden` option of `@embed_dir` must be `true` or `false`",
+                            vspan,
+                            "",
+                            "write `hidden = true` to include dot-files, dot-directories and editor backups",
+                        )?
+                        return Ok(false)
+                    },
+                },
+                None => return Err(Abort.Internal),
+            }
+        } else if mem.eql(u8, tmp.a.as_slice(), "include") or
+            mem.eql(u8, tmp.a.as_slice(), "exclude") {
+            let inc = mem.eql(u8, tmp.a.as_slice(), "include")
+            if inc {
+                if seen_inc { return dup(ck, "include", kspan) }
+                seen_inc = true
+            } else {
+                if seen_exc { return dup(ck, "exclude", kspan) }
+                seen_exc = true
+            }
+            if not read_globs(
+                ck,
+                if inc { "include" } else { "exclude" },
+                kw.value,
+                opts,
+                inc,
+                tmp,
+            )? {
+                return Ok(false)
+            }
+        } else {
+            tmp.b.clear()
+            add(&mut tmp.b, "`@embed_dir` has no option `")?
+            add(&mut tmp.b, tmp.a.as_slice())?
+            add(&mut tmp.b, "`")?
+            let msg = ck.ds().text(tmp.b.as_slice())?
+            let label = ck.ds().text("unknown option")?
+            let help = ck
+                .ds()
+                .text(
+                    "the options are `include = [\"*.html\"]`, `exclude = [\"**/*.map\"]` and `hidden = true` (spec 6.1)",
+                )?
+            state.error_full(ck, "T002", msg, Some(kspan), label, &[], &[], Some(help))?
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn dup(ck: &mut Checker, name: []u8, span: Span) Abort!bool {
+    var m = List(u8).init(heap.page())
+    let r = dup_in(ck, name, span, &mut m)
+    m.deinit()
+    r
+}
+
+fn dup_in(ck: &mut Checker, name: []u8, span: Span, m: &mut List(u8)) Abort!bool {
+    add(m, "the option `")?
+    add(m, name)?
+    add(m, "` is given twice")?
+    let msg = ck.ds().text(m.as_slice())?
+    let label = ck.ds().text("given twice")?
+    let help = ck.ds().text("list every pattern in one list: `include = [\"a/**\", \"b/**\"]`")?
+    state.error_full(ck, "T002", msg, Some(span), label, &[], &[], Some(help))?
+    Ok(false)
+}
+
+/// The patterns of `include` / `exclude` (a list of string literals, or one
+/// string literal) into `opts`; false after reporting.
+fn read_globs(
+    ck: &mut Checker,
+    name: []u8,
+    value: ast.NodeId,
+    opts: &mut Options,
+    inc: bool,
+    tmp: &mut Tmp,
+) Abort!bool {
+    let v = core_unparen(ck, value)
+    let vn = *(ck.ast.get(v) ?? return Err(Abort.Internal))
+    tmp.items.clear()
+    match vn.kind {
+        Kind.ArrayLit(al) => {
+            for x in ck.ast.list(al.elems) { oom(tmp.items.push(x))? }
+        },
+        Kind.StrLit(_) => oom(tmp.items.push(v))?,
+        _ => return bad_list(ck, name, v, tmp),
+    }
+    var i: usize = 0
+    while i < tmp.items.len() {
+        let it = *(tmp.items.get(i) ?? return Err(Abort.Internal))
+        i = i +% 1
+        let lit = core_unparen(ck, it)
+        let ln = *(ck.ast.get(lit) ?? return Err(Abort.Internal))
+        let sp = ck.ast.span(lit) ?? vn.span
+        match ln.kind {
+            Kind.StrLit(s) => {
+                tmp.b.clear()
+                oom(tmp.b.extend_from_slice(ck.ast.text.get(s.value)))?
+                tmp.c.clear()
+                if embed_dir.glob_problem(tmp.b.as_slice(), &mut tmp.c)? {
+                    tmp.a.clear()
+                    add(&mut tmp.a, "the `")?
+                    add(&mut tmp.a, name)?
+                    add(&mut tmp.a, "` pattern ")?
+                    shown(&mut tmp.a, tmp.b.as_slice())?
+                    add(&mut tmp.a, " ")?
+                    add(&mut tmp.a, tmp.c.as_slice())?
+                    report(
+                        ck,
+                        "C004",
+                        tmp.a.as_slice(),
+                        sp,
+                        "patterns use `*` (any characters but `/`), `**` (any characters), `**/` (any directories), `?` and `{a,b}`; they match the path below the embedded directory",
+                        "write a pattern such as `\"**/*.{html,css}\"` or `\"img/**\"`",
+                    )?
+                    return Ok(false)
+                }
+                if inc {
+                    oom(opts.include.extend_from_slice(tmp.b.as_slice()))?
+                    oom(opts.include.push(0))?
+                    opts.n_include = opts.n_include +% 1
+                } else {
+                    oom(opts.exclude.extend_from_slice(tmp.b.as_slice()))?
+                    oom(opts.exclude.push(0))?
+                }
+            },
+            _ => return bad_list(ck, name, lit, tmp),
+        }
+    }
+    Ok(true)
+}
+
+fn bad_list(ck: &mut Checker, name: []u8, at: ast.NodeId, tmp: &mut Tmp) Abort!bool {
+    tmp.b.clear()
+    embed_tests.embed_arg_text(&ck.ast, at, &mut tmp.b)?
+    tmp.a.clear()
+    add(&mut tmp.a, "the `")?
+    add(&mut tmp.a, name)?
+    add(&mut tmp.a, "` option of `@embed_dir` must be a list of string literals, found ")?
+    add(&mut tmp.a, tmp.b.as_slice())?
+    let sp = ck.ast.span(at) ?? return Err(Abort.Internal)
+    report(
+        ck,
+        "C004",
+        tmp.a.as_slice(),
+        sp,
+        "the compiler lists the directory while it checks the call, before any comptime code runs, so the patterns are written in the call",
+        "write the patterns themselves: `include = [\"**/*.html\", \"css/**\"]`",
+    )?
+    Ok(false)
+}
+
+fn size_text(out: &mut List(u8), n: u64) Abort!void { embed.size_text(out, n) }
+
+fn embed_dir_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call_span: Span,
+    span: Span,
+    raw: []u8,
+    opts: &Options,
+) Abort!ExprId {
+    let loc = match embed_check.locate_for(ck, raw, span, embed.WHAT_DIR)? {
+        Some(l) => l,
+        None => return expr.err_expr(ck, call_span),
+    }
+    var sc = Scan.init()
+    var table = List(u8).init(heap.page())
+    let r = scan_and_build(ck, bc, call_span, span, &loc, opts, &mut sc, &mut table)
+    table.deinit()
+    sc.deinit()
+    r
+}
+
+fn scan_and_build(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call_span: Span,
+    span: Span,
+    loc: &embed_check.Located,
+    opts: &Options,
+    sc: &mut Scan,
+    table: &mut List(u8),
+) Abort!ExprId {
+    let res = loc.res
+    oom(sc.printed.extend_from_slice(ck.ds.get_text(res.printed)))?
+    oom(sc.real.extend_from_slice(ck.ds.get_text(res.real)))?
+    // What is at the path: a directory.
+    let is_dir = sys.is_dir(sc.real.as_slice())
+    let kind = if is_dir {
+        sys.ReadOutcome.Dir
+    } else {
+        sys.read_regular(sc.real.as_slice(), 0, &mut sc.probe)
+    }
+    match kind {
+        sys.ReadOutcome.Dir => {},
+        sys.ReadOutcome.Errno(c) => {
+            add(&mut sc.m, "cannot embed the directory ")?
+            shown(&mut sc.m, sc.printed.as_slice())?
+            add(&mut sc.m, ": ")?
+            if c == 2 or c == 20 {
+                add(&mut sc.m, "no such directory")?
+            } else {
+                let rd = embed.os_failure(ck.ds(), IoError.Os(c))?
+                add(&mut sc.m, ck.ds.get_text(rd.what))?
+            }
+            report_dir(ck, &res, span, sc.m.as_slice(), "")?
+            return expr.err_expr(ck, call_span)
+        },
+        _ => {
+            add(&mut sc.m, "cannot embed the directory ")?
+            shown(&mut sc.m, sc.printed.as_slice())?
+            add(&mut sc.m, ": it is a file, not a directory")?
+            report(
+                ck,
+                "C004",
+                sc.m.as_slice(),
+                span,
+                "",
+                "`@embed_dir` embeds a directory tree; to embed one file write `@embed_file(\"path\")`",
+            )?
+            return expr.err_expr(ck, call_span)
+        },
+    }
+    let n_inc = opts.n_include
+    var h: usize = 0
+    while h < n_inc {
+        oom(sc.hits.push(false))?
+        h = h +% 1
+    }
+    let lex0 = push_str(&mut sc.arena, ck.ds.get_text(res.lexical))?
+    let real0 = push_str(&mut sc.arena, sc.real.as_slice())?
+    let rel0 = push_str(&mut sc.arena, "")?
+    oom(sc.pending.push(Pending {
+        lexical: lex0,
+        rel: rel0,
+        real: real0,
+        parent: 0xffffffff,
+        depth: 0
+    }))?
+    embed_check.note_embedded(ck, res.printed, res.real, 0)?
+    var qi: usize = 0
+    while qi < sc.pending.len() {
+        let pd = *(sc.pending.get(qi) ?? return Err(Abort.Internal))
+        let qself = qi
+        qi = qi +% 1
+        sc.names.clear()
+        let ec = sys.list_dir(str(&sc.arena, pd.real), &mut sc.names)
+        if ec != 0 {
+            sc.m.clear()
+            add(&mut sc.m, "cannot embed ")?
+            shown(&mut sc.m, sc.printed.as_slice())?
+            add(&mut sc.m, ": cannot list ")?
+            shown(&mut sc.m, str(&sc.arena, pd.rel))?
+            add(&mut sc.m, ": ")?
+            let rd = embed.os_failure(ck.ds(), IoError.Os(ec))?
+            add(&mut sc.m, ck.ds.get_text(rd.what))?
+            report_dir(ck, &res, span, sc.m.as_slice(), "")?
+            return expr.err_expr(ck, call_span)
+        }
+        sc.names2.clear()
+        oom(sc.names2.extend_from_slice(sc.names.as_slice()))?
+        let nn = count0(&sc.names2)
+        var k: usize = 0
+        while k < nn {
+            let name = nth(&sc.names2, k)
+            k = k +% 1
+            if not opts.hidden and embed_dir.junk(name) { continue }
+            // lexical path and relative path of the entry
+            sc.tmp.clear()
+            oom(sc.tmp.extend_from_slice(str(&sc.arena, pd.lexical)))?
+            oom(sc.tmp.push(47))?
+            oom(sc.tmp.extend_from_slice(name))?
+            sc.tmp2.clear()
+            oom(sc.tmp2.extend_from_slice(str(&sc.arena, pd.rel)))?
+            oom(sc.tmp2.extend_from_slice(name))?
+            let lex = push_str(&mut sc.arena, sc.tmp.as_slice())?
+            let rel = push_str(&mut sc.arena, sc.tmp2.as_slice())?
+            // where it leads
+            sc.rbuf.clear()
+            if not inputs.realpath(ck.ds(), str(&sc.arena, lex), &mut sc.rbuf) {
+                sc.m.clear()
+                add(&mut sc.m, "cannot embed ")?
+                shown(&mut sc.m, sc.printed.as_slice())?
+                add(&mut sc.m, ": ")?
+                shown(&mut sc.m, str(&sc.arena, rel))?
+                add(&mut sc.m, " is a symbolic link that leads nowhere")?
+                report_dir(ck, &res, span, sc.m.as_slice(), "")?
+                return expr.err_expr(ck, call_span)
+            }
+            let real_s = push_str(&mut sc.arena, sc.rbuf.as_slice())?
+            if not res.boundary.contains(ck.ds(), str(&sc.arena, real_s)) {
+                sc.m.clear()
+                add(&mut sc.m, "cannot embed ")?
+                shown(&mut sc.m, sc.printed.as_slice())?
+                add(&mut sc.m, ": ")?
+                shown(&mut sc.m, str(&sc.arena, rel))?
+                add(&mut sc.m, " leads outside ")?
+                res.boundary.what(ck.ds(), &mut sc.m)?
+                add(&mut sc.m, " through a symbolic link, to ")?
+                shown(&mut sc.m, str(&sc.arena, real_s))?
+                report_dir(ck, &res, span, sc.m.as_slice(), "")?
+                return expr.err_expr(ck, call_span)
+            }
+            let kd = if sys.is_dir(str(&sc.arena, real_s)) {
+                sys.ReadOutcome.Dir
+            } else {
+                sys.read_regular(str(&sc.arena, real_s), 0, &mut sc.probe)
+            }
+            var size: u64 = 0
+            match kd {
+                sys.ReadOutcome.Dir => {
+                    if pd.depth >= MAX_DEPTH {
+                        sc.m.clear()
+                        add(&mut sc.m, "cannot embed ")?
+                        shown(&mut sc.m, sc.printed.as_slice())?
+                        add(
+                            &mut sc.m,
+                            ": directories are nested more than 64 deep (a symbolic link loop?)",
+                        )?
+                        report_dir(ck, &res, span, sc.m.as_slice(), "")?
+                        return expr.err_expr(ck, call_span)
+                    }
+                    // a link back to a directory on the way down is a loop
+                    var anc = qself
+                    var looped = false
+                    while anc != 0xffffffff {
+                        let a = *(sc.pending.get(anc) ?? return Err(Abort.Internal))
+                        if mem.eql(u8, str(&sc.arena, a.real), str(&sc.arena, real_s)) {
+                            looped = true
+                        }
+                        anc = a.parent
+                    }
+                    if looped {
+                        sc.m.clear()
+                        add(&mut sc.m, "cannot embed ")?
+                        shown(&mut sc.m, sc.printed.as_slice())?
+                        add(&mut sc.m, ": ")?
+                        shown(&mut sc.m, str(&sc.arena, rel))?
+                        add(&mut sc.m, " is a symbolic link to a directory above it (a loop)")?
+                        report_dir(ck, &res, span, sc.m.as_slice(), "")?
+                        return expr.err_expr(ck, call_span)
+                    }
+                    sc.tmp2.clear()
+                    oom(sc.tmp2.extend_from_slice(str(&sc.arena, rel)))?
+                    oom(sc.tmp2.push(47))?
+                    let rel_dir = push_str(&mut sc.arena, sc.tmp2.as_slice())?
+                    oom(sc.pending.push(Pending {
+                        lexical: lex,
+                        rel: rel_dir,
+                        real: real_s,
+                        parent: qself,
+                        depth: pd.depth +% 1
+                    }))?
+                    continue
+                },
+                sys.ReadOutcome.Read => {},
+                sys.ReadOutcome.TooLarge(n) => { size = n },
+                sys.ReadOutcome.TooLargeRead(n) => { size = n },
+                sys.ReadOutcome.Errno(_) => {},
+                sys.ReadOutcome.NotRegular => {
+                    // a FIFO, socket or device: not embedded
+                    continue
+                },
+            }
+            // the options
+            let relb = str(&sc.arena, rel)
+            if not allowed(opts, relb, &mut sc.hits)? { continue }
+            if sc.found.len() >= FILE_LIMIT {
+                sc.m.clear()
+                add(&mut sc.m, "cannot embed ")?
+                shown(&mut sc.m, sc.printed.as_slice())?
+                add(&mut sc.m, ": it holds more than 100000 files, more than charmc embeds")?
+                report_dir_code(
+                    ck,
+                    "D003",
+                    span,
+                    sc.m.as_slice(),
+                    "narrow the tree with `include` / `exclude`, or embed the part you need: `@embed_dir(\"site/assets\")`",
+                )?
+                return expr.err_expr(ck, call_span)
+            }
+            oom(sc.found.push(Found { rel: rel, lexical: lex, real: real_s, size: size }))?
+        }
+    }
+    // an `include` pattern that matches no file
+    var q: usize = 0
+    while q < n_inc {
+        if not *(sc.hits.get(q) ?? &true) {
+            sc.m.clear()
+            add(&mut sc.m, "the `include` pattern ")?
+            shown(&mut sc.m, nth(&opts.include, q))?
+            add(&mut sc.m, " matches no file in ")?
+            shown(&mut sc.m, sc.printed.as_slice())?
+            sc.nt.clear()
+            add(
+                &mut sc.nt,
+                "patterns match the path below the embedded directory, as written: `*.html` matches only files directly in it, `**/*.html` files at any depth",
+            )?
+            if not opts.hidden {
+                add(
+                    &mut sc.nt,
+                    "; dot-files and editor backups are left out unless `hidden = true`",
+                )?
+            }
+            report_dir(ck, &res, span, sc.m.as_slice(), sc.nt.as_slice())?
+            return expr.err_expr(ck, call_span)
+        }
+        q = q +% 1
+    }
+    oom(sort.sort_ctx(Found, List(u8), &mut sc.found, &sc.arena, found_less))?
+    // The size limit, before any byte is read.
+    var total: u64 = 0
+    for f in sc.found.iter() { total = total +% f.size }
+    if total > DIR_LIMIT {
+        sc.m.clear()
+        add(&mut sc.m, "cannot embed ")?
+        shown(&mut sc.m, sc.printed.as_slice())?
+        add(&mut sc.m, ": its ")?
+        size_text_n(&mut sc.m, sc.found.len())?
+        add(&mut sc.m, " files are ")?
+        size_text(&mut sc.m, total)?
+        add(&mut sc.m, " together, more than charmc embeds in one directory, at most ")?
+        size_text(&mut sc.m, DIR_LIMIT)?
+        sc.nt.clear()
+        add(&mut sc.nt, "the largest files: ")?
+        largest(&sc.found, &sc.arena, &mut sc.nt)?
+        report(
+            ck,
+            "D003",
+            sc.m.as_slice(),
+            span,
+            sc.nt.as_slice(),
+            "exclude what the program does not need with `exclude = [\"**/*.mp4\"]`, or embed a smaller part of the tree",
+        )?
+        return expr.err_expr(ck, call_span)
+    }
+    // Read every file (once per real path: the session memoizes), note it as
+    // a build input, and keep its bytes for the table.
+    var fi: usize = 0
+    while fi < sc.found.len() {
+        let f = *(sc.found.get(fi) ?? return Err(Abort.Internal))
+        fi = fi +% 1
+        var one = res
+        sc.tmp.clear()
+        oom(sc.tmp.extend_from_slice(ck.ds.get_text(res.printed)))?
+        oom(sc.tmp.push(47))?
+        oom(sc.tmp.extend_from_slice(str(&sc.arena, f.rel)))?
+        one.printed = ck.ds().text(sc.tmp.as_slice())?
+        one.real = ck.ds().text(str(&sc.arena, f.real))?
+        let rd = embed_check.read_resolved(ck, &one)?
+        if not rd.ok {
+            sc.m.clear()
+            embed.failure_message(ck.ds(), &one, &rd, &mut sc.m)?
+            let code: []u8 = if rd.code[0] == 68 { "D003" } else { "C004" }
+            report_dir_code(ck, code, span, sc.m.as_slice(), "")?
+            return expr.err_expr(ck, call_span)
+        }
+        let size = u64.try_from(ck.ds.get_text(rd.data).len) ?? 0
+        embed_check.note_embedded(ck, one.printed, one.real, size)?
+        oom(sc.datas.push(rd.data))?
+    }
+    // every directory is a build input too: a file added to or removed from
+    // it changes its modification time
+    var di: usize = 0
+    while di < sc.pending.len() {
+        let pd = *(sc.pending.get(di) ?? return Err(Abort.Internal))
+        di = di +% 1
+        if pd.parent == 0xffffffff { continue }
+        let pt = ck.ds().text(str(&sc.arena, pd.lexical))?
+        let rt = ck.ds().text(str(&sc.arena, pd.real))?
+        embed_check.note_embedded(ck, pt, rt, 0)?
+    }
+    if not make_table(ck, sc, table)? { return Err(Abort.Internal) }
+    let blob = ck.ds().text(table.as_slice())?
+    let dir_ty = embed_dir_type(ck, span)?
+    if core.is_err(dir_ty) { return expr.err_expr(ck, call_span) }
+    let sty = core.str_lit_type(ck.ts(), u64.try_from(table.len()) ?? 0)?
+    let lit = ck.hir().add_expr(sty, call_span, HExprKind.StrLit(hir.HStrLit {
+            value: blob,
+            origin: res.printed,
+            shared: hir.NO_TEXTS
+        }))?
+    let slice_ty = ck.ts().slice(types.U8, false)?
+    let b = rc.coerce(ck, bc, lit, Some(slice_ty))?
+    let lo = usize_lit(ck, call_span, 0)?
+    let hi = usize_lit(ck, call_span, sc.found.len() as u64)?
+    let st = usize_lit(ck, call_span, 0)?
+    let fields: [4]u32 = [b, lo, hi, st]
+    let run = ck.hir().run(&fields)?
+    ck.hir().add_expr(dir_ty, call_span, HExprKind.StructLit(hir.HStructLit {
+            struct_: dir_ty,
+            fields: run,
+            union_member: -1
+        }))
+}
+
+/// The table of the files found, read into `table` (false: it does not fit in 32 bits).
+fn make_table(ck: &Checker, sc: &Scan, table: &mut List(u8)) Abort!bool {
+    var files = List(embed_dir.TableEntry).init(heap.page())
+    let r = fill_table(ck, sc, &mut files, table)
+    files.deinit()
+    r
+}
+
+fn fill_table(
+    ck: &Checker,
+    sc: &Scan,
+    files: &mut List(embed_dir.TableEntry),
+    table: &mut List(u8),
+) Abort!bool {
+    var i: usize = 0
+    while i < sc.found.len() {
+        let f = *(sc.found.get(i) ?? return Err(Abort.Internal))
+        let d = *(sc.datas.get(i) ?? return Err(Abort.Internal))
+        oom(files.push(embed_dir.TableEntry {
+            path: str(&sc.arena, f.rel),
+            data: ck.ds.get_text(d)
+        }))?
+        i = i +% 1
+    }
+    embed_dir.build_table(files, table)
+}
+
+fn usize_lit(ck: &mut Checker, sp: Span, v: u64) Abort!ExprId {
+    let iv = hir.IntVal { neg: false, mag: v as u128 }
+    ck.hir().add_expr(types.USIZE, sp, HExprKind.IntLit(hir.HIntLit { value: iv, is_char: false }))
+}
+
+fn size_text_n(out: &mut List(u8), n: usize) Abort!void {
+    var digits: [24]u8 = [0u8] ** 24
+    var i: usize = 24
+    var v = n
+    if v == 0 { return add(out, "0") }
+    while v > 0 and i > 0 {
+        i = i -% 1
+        digits[i] = (48 +% (v % 10)).truncate(u8)
+        v = v / 10
+    }
+    let all: []u8 = &digits
+    add(out, all.slice(i, 24) ?? "")
+}
+
+fn copy_text(ck: &Checker, t: Text) List(u8) {
+    var l = List(u8).init(heap.page())
+    let _ = l.extend_from_slice(ck.ds.get_text(t))
+    l
+}
+
+fn found_less(arena: &List(u8), a: &Found, b: &Found) bool {
+    sort.bytes_less(str(arena, a.rel), str(arena, b.rel))
+}
+
+/// `30 MiB`, `12 KiB`, `7 bytes`: a size for a list of files (rounded down).
+fn short_size(out: &mut List(u8), n: u64) Abort!void {
+    if n >= 1048576 {
+        size_text_n(out, usize.try_from(n / 1048576) ?? 0)?
+        return add(out, " MiB")
+    }
+    if n >= 1024 {
+        size_text_n(out, usize.try_from(n / 1024) ?? 0)?
+        return add(out, " KiB")
+    }
+    size_text_n(out, usize.try_from(n) ?? 0)?
+    add(out, " bytes")
+}
+
+/// The files `largest` names in `out`: the three biggest, `path (size)`.
+fn largest(found: &List(Found), arena: &List(u8), out: &mut List(u8)) Abort!void {
+    var used: [3]usize = [0xffffffffusize] ** 3
+    var n: usize = 0
+    while n < 3 and n < found.len() {
+        var best: usize = 0xffffffff
+        var bs: u64 = 0
+        var i: usize = 0
+        while i < found.len() {
+            let f = *(found.get(i) ?? return Err(Abort.Internal))
+            var taken = false
+            for u in used {
+                if u == i { taken = true }
+            }
+            if not taken and (best == 0xffffffff or f.size > bs) {
+                best = i
+                bs = f.size
+            }
+            i = i +% 1
+        }
+        let f = *(found.get(best) ?? return Err(Abort.Internal))
+        if n > 0 { add(out, ", ")? }
+        shown(out, str(arena, f.rel))?
+        add(out, " (")?
+        short_size(out, f.size)?
+        add(out, ")")?
+        if n < 3 { used[n] = best }
+        n = n +% 1
+    }
+    Ok()
+}
+
+/// Whether the file at `rel` passes `include` / `exclude`; the hit of every
+/// `include` pattern it matches is recorded.
+fn allowed(opts: &Options, rel: []u8, hits: &mut List(bool)) Abort!bool {
+    var ok = opts.n_include == 0
+    var i: usize = 0
+    while i < opts.n_include {
+        if embed_dir.glob_match(nth(&opts.include, i), rel)? {
+            ok = true
+            match hits.get_mut(i) {
+                Some(h) => { *h = true },
+                None => {},
+            }
+        }
+        i = i +% 1
+    }
+    if not ok { return Ok(false) }
+    let ne = count0(&opts.exclude)
+    var j: usize = 0
+    while j < ne {
+        if embed_dir.glob_match(nth(&opts.exclude, j), rel)? { return Ok(false) }
+        j = j +% 1
+    }
+    Ok(true)
+}
+
+fn report_dir(
+    ck: &mut Checker,
+    res: &embed.Resolved,
+    span: Span,
+    msg: []u8,
+    note: []u8,
+) Abort!void {
+    var n = List(u8).init(heap.page())
+    let r = report_dir_in(ck, res, span, msg, note, &mut n)
+    n.deinit()
+    r
+}
+
+fn report_dir_in(
+    ck: &mut Checker,
+    res: &embed.Resolved,
+    span: Span,
+    msg: []u8,
+    note: []u8,
+    n: &mut List(u8),
+) Abort!void {
+    if note.len > 0 {
+        add(n, note)?
+    } else {
+        embed.root_note(&ck.ds, res, n, embed.WHAT_DIR)?
+    }
+    report(
+        ck,
+        "C004",
+        msg,
+        span,
+        n.as_slice(),
+        "check the path: it is relative to this file's directory",
+    )
+}
+
+fn report_dir_code(ck: &mut Checker, code: []u8, span: Span, msg: []u8, help: []u8) Abort!void {
+    report(ck, code, msg, span, "", help)
+}
+
+/// std.embed's `Dir` (an N009 at `span` when the standard library has none).
+fn embed_dir_type(ck: &mut Checker, span: Span) Abort!TypeId {
+    match std_embed_dir(ck)? {
+        Some(t) => Ok(t),
+        None => {
+            let msg = ck
+                .ds()
+                .text("cannot find `std.embed`, which defines the type of `@embed_dir`")?
+            let label = ck.ds().text("`@embed_dir` needs std.embed")?
+            let help = ck
+                .ds()
+                .text(
+                    "the standard library (`std`) has no `embed.charmi` defining `Dir`: pass `--stdlib DIR` naming one that has (decisions D-1901)",
+                )?
+            state.error_full(ck, "N009", msg, Some(span), label, &[], &[], Some(help))?
+            Ok(core.ERR)
+        },
+    }
+}
+
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.tests
+import sema.type_eval
+
+/// The symbol `name` (hygiene 0) of module `m`.
+fn lookup_in(ck: &Checker, m: ModId, name: []u8) Abort!?SymId {
+    var key = List(u8).init(ck.alloc)
+    let r = resolve.hkey(name, 0, &mut key)
+    let out: Abort!?SymId = match r {
+        Ok(_) => Ok(ck.res.lookup(m, key.as_slice())),
+        Err(e) => Err(e),
+    }
+    key.deinit()
+    out
+}
+
+/// std.embed's `Dir`, when the program has the module.
+fn std_embed_dir(ck: &mut Checker) Abort!?TypeId {
+    let ems = tests.std_scope(ck, "embed") ?? return Ok(None)
+    let sym = lookup_in(ck, ems, "Dir")? ?? return Ok(None)
+    let nspan = match ck.res.sym(sym) {
+        Some(x) => Some(x.name_span),
+        None => None,
+    }
+    type_eval.const_type_value(ck, sym, nspan)
+}

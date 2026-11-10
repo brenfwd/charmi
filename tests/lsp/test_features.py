@@ -1078,6 +1078,79 @@ class EmbedFeatureTest(unittest.TestCase):
 
 
 
+EMBED_DIR = """\
+const SITE = @embed_dir("site")
+
+pub fn main() i32 {
+    let css = SITE.get("css/a.css") ?? ""
+    let hit = SITE.entry("") ?? return 1
+    (css.len +% hit.size).truncate(i32)
+}
+"""
+
+
+class EmbedDirFeatureTest(unittest.TestCase):
+    """Phase 9a (decisions D-1909) over JSON-RPC: no diagnostics for a tree
+    `@embed_dir` reads (the language server needs no import for `std.embed`),
+    the hover on `@embed_dir(..)` (its type and how many files and bytes),
+    completion after `@`, and completion of the paths inside
+    `SITE.get("`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-dir-"))
+        for rel, data in (("site/index.html", "<p>\n"), ("site/css/a.css", "a {}\n"),
+                          ("site/css/b.css", "b {}\n"), ("site/.hidden", "x\n")):
+            p = os.path.join(cls.tmp, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(data)
+        cls.path = os.path.join(cls.tmp, "main.charmi")
+        with open(cls.path, "w") as f:
+            f.write(EMBED_DIR)
+        cls.uri = "file://" + urllib.parse.quote(cls.path)
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.diags = cls.c.open(cls.uri, EMBED_DIR)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        assert code == 0, code
+
+    def at(self, needle: str, delta: int = 0) -> dict:
+        line, ch = find(EMBED_DIR, needle, 0, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_shows_the_type_and_the_tree(self):
+        h = hover_text(self.c.request("textDocument/hover", self.at("@embed_dir(\"site", 3)))
+        self.assertIn("std.embed.Dir", h)
+        self.assertIn("embeds `", h)
+        self.assertIn("site` (3 files", h)  # index.html, css/a.css, css/b.css: the dot-file is left out
+
+    def test_completion_after_at(self):
+        r = self.c.request("textDocument/completion", self.at("@embed_dir(\"site", 1))
+        items = [i for i in r["items"] if i["label"] == "embed_dir"]
+        self.assertEqual(len(items), 1)
+        self.assertIn("std.embed.Dir", items[0]["detail"])
+
+    def test_completion_inside_get(self):
+        text = EMBED_DIR.replace('SITE.get("css/a.css")', 'SITE.get("css/")')
+        line, ch = find(text, 'SITE.get("css/', 0, len('SITE.get("css/'))
+        path = os.path.join(self.tmp, "main2.charmi")
+        with open(path, "w") as f:
+            f.write(text)
+        uri = "file://" + urllib.parse.quote(path)
+        self.c.open(uri, text)
+        r = self.c.request("textDocument/completion", self.c.pos(uri, line, ch))
+        self.assertEqual(sorted(i["label"] for i in r["items"]), ["css/a.css", "css/b.css"])
+
+
+
 QUOTED = """\
 fn bad(comptime t: Tokens) Tokens {
     let n = 5

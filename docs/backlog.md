@@ -391,3 +391,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dry-run`.
 - **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
+
+## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)
+* The C011 of `embed.file(SITE, "typo")` points at the `@compile_error` in std/embed.charmi and shows the instantiating
+  call only in a note that prints the start of the table (`Dir { blob: "\x03..."`).  The span should be the user's call and
+  the blob should not be printed.  Needs `@compile_error_at` with the caller's span from a plain function (or the instance
+  note abbreviating long comptime arguments); not done because both are compiler-wide changes outside this slice.
+* `hash_hex()` returns `[64]u8` by value, so comparing it with a header takes a binding and a slice; a `Entry.etag()` helper
+  or slice-returning API waits for how `std.str` wants to spell small fixed strings.
+* A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".

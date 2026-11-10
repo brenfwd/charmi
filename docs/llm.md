@@ -604,6 +604,13 @@ pub fn main() i32 {
 - **Imports** (absolute): `import geo.point` (binds `point`), `import geo.util as u`, `import geo.point.Point` (one item visible to the importer), `import geo.point.*`; `pub import a.b` re-exports. Only imported names are in scope: `std.mem.Allocator` without `import std.mem` is N001. A name conflict is N011, an ambiguous use N012. Cycles are fine.
 - **Visibility.** Default module-private; `pub(package)` reaches the same directory (N007 outside); `pub` everywhere. Fields need `pub` (N008).
 - **`@embed_file("rel")`** returns `&[N]u8`; path relative to the file, inside the package (C004), ≤ 16 MiB (D003).
+- **`@embed_dir("rel", include = ["**/*.html"], exclude = [..], hidden = true)`** (phase 9a) returns a `std.embed.Dir`: the files below a directory, sorted by `/`-path, each `Entry { path, bytes, size, hash }` (`hash` = sha256 computed by the compiler; `e.hash_hex()` is an ETag). Same path rules as `@embed_file`; dot-files and `*~` backups are left out unless `hidden = true`; globs are string literals matched against the whole path (`*.html` top level only, `**/*.html` any depth; an `include` that matches nothing is C004); ≤ 64 MiB in all (D003). `SITE.get("a/b.css") ?[]u8`, `SITE.entry(p) ?Entry`, `SITE.dir("img")` (a `Dir` of the files below `img`), `for e in SITE.entries()` (run time; in comptime code loop `while i < SITE.len()` with `SITE.at(i)`), `SITE.len()`, `embed.file(SITE, "css/app.css")` (a literal or constant path checked at compile time, C011 naming the closest path; a run-time path is `get`); a path with `..` or a leading `/` is `None`. Works in `const`, at run time and in comptime code, with no `import` for the call itself (`import std.embed` to name `embed.Dir` / `embed.Entry`). `examples/45_static_site.charmi` serves one over HTTP.
+
+```
+const SITE = @embed_dir("site")          // site/index.html, site/css/app.css, ...
+
+fn page(path: []u8) []u8 { SITE.get(path) ?? "not found" }   // "css/app.css", never "/css/app.css"
+```
 
 ```
 // charmi.toml
