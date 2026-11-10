@@ -5,9 +5,9 @@
 
 This document is the contract between the stages of the bootstrap compiler.
 `charmc` (`charmc/src`) ports the same stages and keeps their contracts; where it
-differs, its section says so.  `charmi0` is frozen at the tag `charmi0-seed-1`
-(see "Freeze and seed" below and docs/bootstrap.md): new stages and contracts land
-in `charmc` only.
+differs, its section says so.  `charmi0` was deleted from HEAD (D-1477; the tag
+`charmi0-seed-1` keeps it, see "Seed tag" below and docs/bootstrap.md): new stages
+and contracts land in `charmc` only.
 The language itself is defined by the spec (`docs/spec.md`); deviations and
 gap-filling rules live in `docs/decisions.md`. When this file and the code
 disagree, fix one of them in the same change.
@@ -392,7 +392,7 @@ struct-literal vs block and array-literal vs array-type disambiguation;
 `comptime expr` is a comptime `Block`; attributes with no following item go
 to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
 never contains error nodes: a failed construct is dropped at the recovery
-point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
+point. Debug dump: `charmc check --emit-ast FILE` / `--emit-tokens FILE`.
 
 Phase 4f (D-180, D-181): `Parser.__init__` flattens `group` tokens back
 (`flatten_groups`: the braces and inner tokens, `group_end` / `group_tok`
@@ -3297,7 +3297,7 @@ with it (best of 3 per stage); tests/perf/snapshot.py records every
 program's `check` output and every run test's `--emit-llvm` sha256 under
 two hash seeds, the equivalence oracle of a performance change.
 
-**Build cache.**  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
+**Build cache** (charmi0's design; charmc has none, D-625, spec 8.7).  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
 (D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
 (the store, the keys, the size limit, `charmc cache`) and
 `charmi0/inputs.py` (the log of what a compile read) replace it.  Four
@@ -4256,21 +4256,18 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
 | `intern` | names to dense ids in first-seen order (FxHash, D-604) |
 | `golden` | test helper: reading the goldens |
 
-## Freeze and seed (phase 8za; D-1366..D-1370)
+## Seed tag (phase 8za, D-1366..D-1370; charmi0 deleted, D-1477)
 
-* The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`).  After it, `charmi0/` outside
-  `lsp/` and `fmt/` takes only `Seed-fix: REASON` commits (keeping the seed building, or a wrong-code or crash bug
-  the seed build hits); `lsp/` and `fmt/` take `Tooling-fix: REASON` bug fixes.  `tools/check_frozen.py` checks
-  the trailers in every CI tier and keeps docs/bootstrap.md's Seed-fix table current.
-* `// expect-compiler: charmc` (tests/run_tests.py): a case only charmc passes.  Under charmi0 it is counted as
-  `skipped (charmc-only)`, never as a pass; `--lint` rejects the directive in std/ and charmc/ (they stay in the
-  seed language) and any value other than `charmc`.  The `fmt` stage leaves such files out.
-* The differential harness keeps comparing the two compilers on the corpus as it stands; a `Seed-fix` that changes a
-  parity result records it in tests/charmc/divergences.txt in the same commit.
+* The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`), the first link of the bootstrap chain
+  (bootstrap/chain.txt).  The freeze rules of 8za (`Seed-fix` / `Tooling-fix` commit trailers, `tools/check_frozen.py`)
+  ended with charmi0's deletion from HEAD; nothing checks them any more.
+* `// expect-compiler: charmc` (tests/run_tests.py): a case only charmc passes; `--lint` rejects the directive in std/
+  and charmc/ (they stay in the language the last chain link accepts) and any value other than `charmc`.  The `fmt`
+  stage leaves such files out.
 
 ## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
 
-* Stages. Stage 1 is charmi0's build of charmc (8b's cache, `build/charmc/<hash>/charmc`, normally -O0). Stage 2
+* Stages. Stage 1 is the bootstrap chain's build of HEAD's charmc (`tests/charmc/build.py`, `build/charmc/<hash>/charmc`, normally -O0). Stage 2
   is charmc built by stage 1, stage 3 charmc built by stage 2, both by `scripts/bootstrap.sh` into
   `build/bootstrap/stage{2,3}` (`--out DIR` elsewhere), each with its pre-opt `charmc.ll` written by the same run
   (`--emit-llvm=`). The script exits 0 only when `cmp` finds stage 2 and stage 3 identical.
@@ -4402,21 +4399,18 @@ exits with; `tests/unit/test_variants.py` checks over the corpus that the
 back end leaves the CIR, HIR and call graph unchanged at every set (only
 the layout memos of `types`, recomputed and compared, may be filled in)
 and that each set's output equals its own compile's
-(`--no-shared-front-end` compiles every set separately).  The compiles are
-forked from a server process that imported charmi0 and llvmlite once
-(`tests/forkserver.py`; `examples/check.py` uses it too): each child runs
-`charmi0.__main__.main(argv)` as `python -m charmi0 ARGV` would, in its
-own process group, with its own working directory, `/dev/null` as input
-and its output in files, and is killed with its process group at the
-compile timeout (with several flag sets: the timeout times their number).
-Without `os.fork`, with `--no-fork`, `--compiler CMD` or
-`CHARMI_NO_FORKSERVER=1`, every compile is a `python -m charmi0` process.
+(`--no-shared-front-end` compiles every set separately).  Each compile is a `charmc`
+process (tests/compiler.py) in its own process group, with its own working
+directory, `/dev/null` as input and its output in files, killed with its
+process group at the compile timeout (with several flag sets: the timeout
+times their number).  (charmi0's fork server, `tests/forkserver.py`, was
+deleted with it.)
 `./ci.sh` (the full tier, before every commit) runs everything (`uv run
 python tests/run_tests.py --unit --also-variants "-O2;-Os;-g;-O2 -g;-Os
 -g"`: the corpus, the run and test-block tests at those flag sets, and
-tests/unit; then `uv run charmi0 test std` and `uv run charmi0 test std -O2
+tests/unit; then `charmc test std` and `charmc test std -O2
 -g`, then `examples/check.py`, which builds each example at `-O0`, `-O2`,
-`-Os`, `-g` and `-O2 -g` (one front end per example), and runs `charmi0
+`-Os`, `-g` and `-O2 -g` (one front end per example), and runs `charmc
 test` on each example with `test` blocks at those levels, which must exit
 0 and print its `// expect-test-output:` block; then `tests/run_lsp.py` and
 the VS Code extension tests).  The stages are independent and run
@@ -4477,7 +4471,7 @@ wall-clock time, so the parallel run does not make them flaky.
 Phase 5a (D-217):
 
 * `tests/test/**/*.charmi` (and package directories under `tests/test`,
-  directives in `src/main.charmi`) -- `test` blocks: run with `charmi0
+  directives in `src/main.charmi`) -- `test` blocks: run with `charmc
   test FILE --error-format=short` (a package: `charmc test` in its
   directory, with `--stdlib std` when it has one) and matched on `//
   expect-output:` (exactly the report on stdout) and `// expect-exit:`
@@ -4520,14 +4514,16 @@ path dependencies in a subdirectory with their own `charmi.toml`
 `n008` / `n009` / `l001` `dep_*` reject packages); tests/lsp/test_packages.py's
 `DependencyPackageTest` covers the language server.
 
-### charmc and the differential harness (phase 8b, D-482..D-490)
+### charmc's dumps and goldens (phase 8b, D-482..D-490; M4, D-1475/D-1476)
 
-charmc (charmc/, the compiler in Charmi; conventions in
-charmc/CONVENTIONS.md) is compared with charmi0 case by case by
-`tests/charmc/harness.py`; `run_tests.py --compiler parity`,
-`examples/check.py --compiler parity` and `tests/charmc/std.py` go through it (D-1374: without `--compiler`, both run charmc against the expectations).
+charmc (charmc/, the compiler in Charmi; conventions in charmc/CONVENTIONS.md) was compared with charmi0 case by case
+by a differential harness (`tests/charmc/harness.py`, the reference runs, the parity and divergence ratchets,
+`port_map.txt`, `check_port.py`, `PORTED.md`, the reached-stages log, the fork server); all of it was deleted with
+charmi0 (D-1477).  What replaced it is `tests/charmc/golden.py`: one digest per `MODE CASE` in
+tests/charmc/goldens.txt for the dumps below, over the corpus and std, so a change in any dump shows as a digest that
+differs.  `tests/charmc/build.py` builds HEAD's charmc through the chain; `tests/compiler.py` names it.
 
-* **Dumps** (charmi0 `check`; stdout, then the diagnostics as usual; several
+* **Dumps** (`charmc check`; stdout, then the diagnostics as usual; several
   FILEs each after a `== PATH` line in argv's spelling, one FILE or package
   mode none). `--emit-tokens` lexes only (stage `lex`): one line per token,
   `line:col kind text [value=..] [suffix=..] [byte] [raw] [escaped]
@@ -4560,48 +4556,6 @@ charmc/CONVENTIONS.md) is compared with charmi0 case by case by
   default; locals `name#id` (a function's `locals` in full), `fn:NAME` /
   `extern:NAME` / `vtable:NAME`, `Kind@line:col` for a reference to a node
   printed elsewhere (`break` targets, unsafe blocks), `#Class` for comptime
-  objects. Goldens: tests/charmc/goldens/ (test_dumps.py).
-* **Reached stages.** `charmi0.phases` tracks, always, the stages begun
-  (`stage_X` is `X`; `project.file` is the project stage of a FILE with no
-  charmi.toml above it; `lower` / `linearity` / `borrow` also from sema's
-  `check_comptime_code`, `comptime` per top-level evaluation, `macros` per
-  expansion) and tags each `Diagnostic.stage` (never rendered).
-  `CHARMI_PHASES_REACHED=FILE` appends `{"argv", "reached", "codes":
-  [[code, stage], ...]}`; the fork server's requests take `phases_path`.
-* **Eligibility.** tests/charmc/stages.txt names the slice each stage's port
-  begins in; charmc/PORTED.md's rows name the slices done. A case is
-  compared once every stage its charmi0 run reached is ported and charmc
-  reports no I002; charmi0's I001 and charmc's I001 / I002 are never a pass.
-  Per corpus case: `check`, the deepest eligible dump mode, `run` at -O0;
-  `cli` mode runs tests/charmc/cli/*.txt (args and set-up lines, in a fresh
-  directory). A mode whose minimum stages are not ported runs no reference.
-* **References** are forked charmi0 runs (`CHARMI_NO_CACHE=1`) cached in
-  build/charmc/ref/ by sha256 of argv, the working directory, `CHARMI_MAX_
-  NESTING` / `CC` and charmi0's sources; an entry stays valid while its
-  dependencies (a successful check's `--emit-deps`, else the case's files)
-  and std are unchanged.
-* **charmc runs** are subprocesses with `RLIMIT_AS` 1.5 GiB (an inner
-  systemd scope would leave ci.sh's) and a timeout, `CHARMI_CHARMC_PROCS` at
-  once (a quarter of the CPUs, at most 4 so the caps fit 6 GiB); a cap kill
-  is FAIL "memory cap", a timeout FAIL "timeout". `tokens` / `ast` run 50
-  FILEs per process, split at `== PATH`; a batch with any error output runs
-  again file by file.
-* **Comparison**: stdout, stderr, status after `normalize` (temporary
-  directories `$TMPDIR/charmi0-*/`, `$TMPDIR/charmc-*/` -> `<tmp>/`; the
-  compiler's name -> `<compiler>` in the usage text and the D003 / I001 lines,
-  never in a path; D003's note up to "(innermost frames):"), then a reject
-  case's `// expect-error` lines.
-* **Ratchet**: tests/charmc/parity.txt (sorted `MODE CASE`; a listed case
-  that fails, is ineligible or is gone fails the run; `--update-parity` adds
-  the new passes); tests/charmc/divergences.txt (`MODE CASE  # reason
-  (D-NNN)`; such a case is not compared, and one that matches is stale).
-* **Bookkeeping**: tests/charmc/port_map.txt (port_map.py) assigns every def
-  of charmi0 but lsp/, fmt/, bindgen/ to a slice; tests/charmc/check_port.py
-  checks it, the `// port: QUALNAME` lines of charmc (one per row of a done
-  slice), `not_ported("...")` (never a done row), PORTED.md's blobs (charmc/src/usage.charmi is a plain
-  source now).
-* **CI**: `charmc-build` (tests/charmc/build.py: build/charmc/<hash>/charmc,
-  three kept) and `charmc` (the harness, examples, std.py, check_port.py, the
-  hash-seed sample, tests/charmc/hashseed.py); `--charmc-full` adds the full
-  hash-seed run; tests/charmc/perf_gate.py is the perf gate (D-489).
+  objects. Goldens: tests/charmc/goldens/ and goldens.txt (tests/charmc/golden.py).
+
 

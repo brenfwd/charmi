@@ -1,9 +1,11 @@
 # charmc conventions (binding on every Phase 8 slice)
 
-charmc is charmi0 ported line by line to Charmi (spec 8, 8.4, 8.6). These
-rules keep the port reviewable against charmi0 and keep charmc inside the
-language's guarantees: no panics, every resource linear, out of memory a
-value. Decisions D-490 (and D-482..D-489 for the harness around it).
+charmc is the compiler (spec 8, 8.4, 8.6); it began as charmi0 (Python, deleted
+from HEAD, tag `charmi0-seed-1`) ported line by line to Charmi, and the layout
+below still follows that port. These rules keep charmc inside the language's
+guarantees: no panics, every resource linear, out of memory a value.
+Decisions D-490 (and D-482..D-489 for the harness that compared the port with
+charmi0, since deleted).
 
 ## Layout
 
@@ -11,13 +13,10 @@ value. Decisions D-490 (and D-482..D-489 for the harness around it).
   (`lexer.charmi` for lexer.py), sema split over `src/sema/*.charmi`. `main`
   starts the pipeline thread; `cli` is `__main__`; `driver`, `diag`
   (diagnostics) grow into their charmi0 counterparts.
-- Every ported function carries `// port: QUALNAME` (its row of
-  tests/charmc/port_map.txt) on the line before it; a partial port says
-  `// port-partial: QUALNAME (what is missing, which slice)`, a constant
-  `// from: QUALNAME`. tests/charmc/check_port.py checks them.
-- What is not ported yet stops with I002 through `driver.not_ported(ds,
-  "QUALNAME")`, naming the charmi0 function that would run next; never a
-  row of a done slice.
+- The `// port: QUALNAME`, `// port-partial:` and `// from:` markers, and
+  tests/charmc/port_map.txt and check_port.py that checked them, went with
+  charmi0; new code carries none. `driver.not_ported` (I002) remains for
+  a construct that charmc does not handle yet.
 
 ## Memory: arenas and ids
 
@@ -68,8 +67,6 @@ value. Decisions D-490 (and D-482..D-489 for the harness around it).
   `sema/*.charmi`, each fn taking `st: &mut State`).
 - Dictionaries become ordered maps (8c) and every printed or emitted
   sequence is sorted or in insertion order: no output depends on hashing or
-  addresses (charmi0's `id()`-keyed dicts are reproduced by insertion order;
-  tests/charmc/hashseed.py keeps charmi0 honest).
-- Output is byte-identical to charmi0's (tests/charmc/harness.py); a
-  difference that cannot be avoided is a row of tests/charmc/divergences.txt
-  with its decision.
+  addresses (charmi0's `id()`-keyed dicts were reproduced by insertion order).
+- Output is deterministic (spec 8.6) and is checked against the goldens
+  (tests/charmc/golden.py) and the bootstrap (stage 2 == stage 3).

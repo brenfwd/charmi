@@ -82,7 +82,7 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
 
 Zig's approach (`zig1.wasm` + its own wasm2c): keep a wasm build of the previous working compiler in the repository
 and bootstrap from it, so building Charmi from source needs a C compiler (or a wasm runtime) and LLVM, not Python
-or an earlier Charmi binary.  Replaces charmi0 as the seed after Phase 8's bootstrap (8z) and freeze (8za).
+or an earlier Charmi binary.  Replaces the Python seed charmi0 (tag `charmi0-seed-1`, the first link of bootstrap/chain.txt) as the root of the bootstrap chain.
 Pieces:
 - a `wasm32-wasi` target for std and the compiler (spec §11's unticked "WebAssembly target"); LLVM 22.1.0 and
   llvmlite both have the WebAssembly backend (checked 2026-11-07).  Under WASI the seed has files, args and env but

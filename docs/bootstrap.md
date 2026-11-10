@@ -98,7 +98,7 @@ a change to a name, a symbol or a byte of charmc's own build needs a new link (b
 
 ## Cutting a later seed
 
-Once `charmc` must use a feature that `charmi0` lacks, cut a new seed from a `charmc` that built itself:
+Once `charmc` must use a feature that the last link of the chain lacks, cut a new seed from a `charmc` that built itself:
 
 ```
 scripts/bootstrap.sh --level O2 --stage1 PATH/TO/previous-seed-charmc --out build/seed-N

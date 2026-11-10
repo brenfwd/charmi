@@ -2,12 +2,12 @@
 
 > git HEAD of 2026-11-09 (charmc is the compiler). `docs/spec.md` wins on design; where it differs from the compiler, this file follows the compiler (`docs/decisions.md` D-NNN, code, tests). Every code block compiles with `charmc`; its result follows it.
 
-> `charmc` (written in Charmi, `charmc/`) is the compiler and the whole toolchain: `build`, `run`, `check`, `test`, `fmt`, `audit`, `bindgen`, `fetch`/`update`, `cache` and the language server `lsp` (§13). `charmi0` (Python) is only the frozen bootstrap seed at the tag `charmi0-seed-1`, from which `scripts/bootstrap_chain.sh` builds HEAD's charmc (docs/bootstrap.md); do not use it for new code.
+> `charmc` (written in Charmi, `charmc/`) is the compiler and the whole toolchain: `build`, `run`, `check`, `test`, `fmt`, `audit`, `bindgen`, `fetch`/`update`, `cache` and the language server `lsp` (§13). `charmi0` (Python) is deleted from HEAD and survives only as the first link of the bootstrap chain, the tag `charmi0-seed-1`, from which `scripts/bootstrap_chain.sh` builds HEAD's charmc (docs/bootstrap.md); do not use it for new code.
 
 > **Idiomatic code:** `docs/idioms.md` ("Effective Charmi") lists numbered, checkable rules for what to write (errors, options, linear values, data modelling, iteration, strings, generics, API design, tests), each with a before/after; reviews cite them by number (E2, O2, D1, ...).
 
 ## 1. Model
-- AOT systems language, LLVM backend, self-hosted compiler `charmc` (bootstrapped from the Python seed `charmi0`). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
+- AOT systems language, LLVM backend, self-hosted compiler `charmc` (bootstrapped through the chain that starts at the deleted Python seed `charmi0`, tag `charmi0-seed-1`). Zig-like surface (`const X = struct {..}`, comptime params for generics, types as values, token/AST macros), Rust-like semantics, plus:
   - **Linear types**: consumed exactly once on every path; no implicit drop.
   - **No panics**: no unwrap/panic/assert/inserted check. Arithmetic, division, shifts and indexes are proven safe by range analysis or written with `?T`/wrapping/saturating methods. Recursion is bounded.
   - **No lifetimes**: a returned reference comes from a parameter.
