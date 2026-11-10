@@ -1,0 +1,126 @@
+// Phase 11c `defer <call>` (decisions D-1620) over the standard library: one
+// `defer x.deinit()` right after creating each value replaces the errdefer +
+// explicit release pairs.  It is disarmed where the value was moved on:
+// `return Ok(b)` / a tail `Ok(s)` hands the value to the caller, `xs.push(b)?`
+// stores it (or disposes of it when it cannot), `xs.try_push(b)?` moves it into
+// the hand-back error.  It runs on every other exit (`?`, the normal end).
+// `main` releases the environment and the Gpa with defers too; the Gpa is
+// back at zero live allocations.
+// expect-output:
+// stored: 2 items
+// refused: box 9 came back, list released
+// returned: box 8 came back
+// string: hello, world
+// string full: OutOfMemory
+// built: 3 items
+// early: 0 items
+// live allocations: 0
+
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.mem.AllocError
+import std.mem.Box
+import std.str.Str
+import std.str.String
+import std.str.fmt
+
+fn store(a: mem.Allocator, w: dyn io.Writer) !void {
+    var xs = List(Box(u32)).init(a)
+    defer xs.deinit()
+    let b = Box(u32).new(a, 1)?
+    defer b.deinit()                   // disarmed: `xs.push(b)?` consumes `b`
+    xs.push(b)?
+    xs.push(Box(u32).new(a, 2)?)?
+    fmt("stored: {} items\n", xs.len()).write_to(w)?
+    Ok()
+}
+
+fn refuse(b: Box(u32), room: mem.Allocator) (AllocError, Box(u32))!void {
+    defer b.deinit()                   // disarmed: `b` is stored or in the error
+    var xs = List(Box(u32)).init(room)
+    defer xs.deinit()
+    xs.try_push(b)?
+    Ok()
+}
+
+fn returned(a: mem.Allocator) (AllocError, Box(u32))!void {
+    let b = match Box(u32).new(a, 8) {
+        Ok(b) => b,
+        Err(_) => return Ok(),
+    }
+    defer b.deinit()                   // disarmed: `b` is moved into the error
+    return Err((AllocError.OutOfMemory, b))
+}
+
+fn greet(a: mem.Allocator) !String {
+    var s = String.from(a, Str.lit("hello"))?
+    defer s.deinit()                   // runs at the `?`s, disarmed by `Ok(s)`
+    s.push_str(Str.lit(", "))?
+    s.push_str(Str.lit("world"))?
+    Ok(s)
+}
+
+fn build(a: mem.Allocator, n: u32) !List(u32) {
+    var xs = List(u32).init(a)
+    defer xs.deinit()
+    var i: u32 = 0
+    while i < n {
+        xs.push(i)?
+        i += 1
+    }
+    if n == 0 { return Ok(xs) }        // disarmed here too
+    Ok(xs)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = heap.Gpa.init(heap.page())?
+    defer gpa.deinit()                 // disarmed by the explicit `gpa.deinit()` below
+    let a = gpa.allocator()
+    store(a, w)?
+    var room: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut room)
+    match refuse(Box(u32).new(a, 9)?, fb.allocator()) {
+        Ok(_) => w.print("refused: stored\n")?,
+        Err((_, b)) => {
+            defer b.deinit()
+            fmt("refused: box {} came back, list released\n", *b.get()).write_to(w)?
+        },
+    }
+    match returned(a) {
+        Ok(_) => w.print("returned: nothing\n")?,
+        Err((_, b)) => {
+            defer b.deinit()
+            fmt("returned: box {} came back\n", *b.get()).write_to(w)?
+        },
+    }
+    {
+        let s = greet(a)?
+        defer s.deinit()
+        fmt("string: {}\n", s.as_str()).write_to(w)?
+    }
+    var small: [16]u8 = [0u8] ** 16
+    var fb2 = heap.FixedBuffer.init(&mut small)
+    match greet(fb2.allocator()) {
+        Ok(s2) => {
+            defer s2.deinit()
+            w.print("string full: fits\n")?
+        },
+        Err(_) => w.print("string full: OutOfMemory\n")?,
+    }
+    {
+        let xs = build(a, 3)?
+        defer xs.deinit()
+        fmt("built: {} items\n", xs.len()).write_to(w)?
+        let ys = build(a, 0)?
+        defer ys.deinit()
+        fmt("early: {} items\n", ys.len()).write_to(w)?
+    }
+    let done: []u8 = if gpa.deinit() is Ok(_) { "live allocations: 0\n" } else { "leaked\n" }
+    w.print(done)?
+    Ok()
+}

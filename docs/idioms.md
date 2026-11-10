@@ -154,15 +154,17 @@ they are.
 *Awkward today:* `?` on a `?T` inside an `E!T` function is T001, so the accessor needs the four-line `match`
 (ergonomics #9, `?` lifting `None` into a designated variant).
 
-### E5. Release on error with `errdefer` right after acquiring; release once on the normal path
+### E5. `defer x.deinit()` right after acquiring; `errdefer` only when success must not release
 
-*Look for:* the same `x.deinit()` written before several `return`s (265 charmc functions release a value on two or
-more exits); cleanup cascades where each early return repeats the previous one's releases plus one.
+*Look for:* the same `x.deinit()` written before several `return`s or `continue`s (265 charmc functions released a
+value on two or more exits before phase 11c); cleanup cascades where each early return repeats the previous one's
+releases plus one; an `errdefer x.deinit()` paired with a tail `x.deinit()`; a function split into an owner and a
+worker only so that the worker can return early.
 
-*Write:* `errdefer x.deinit()` on the line after `x` is made covers every `?` and `return Err(..)` below it; the
-normal path releases once, at the end.  For early *non-error* exits, compute the result into a variable and fall
-through to the single release, or split an owner function (makes, releases) from a worker (uses, may return
-early):
+*Write:* `defer x.deinit()` on the line after `x` is made.  It runs at every exit below it (the end, `return`,
+`break`, `continue`, `?`) where `x` is still live, and is skipped where `x` was handed on (`Ok(x)`, moved into a
+struct, consumed by `x.close()?`), so it is also right for a value the function returns.  In a loop body it runs
+at each iteration's end.  Keep `errdefer` for cleanup that must not run on success (a rollback):
 
 ```charmi
 // before: charmc/src/cheaders.charmi:330-346 (`shown` is released on four exits: lines 279, 332, 339, 345)
@@ -181,30 +183,31 @@ early):
     shown.deinit()
     Ok(false)
 
-// after: one release, the result computed first
+// after: one release, written where the value is made
 fn first_dup(alloc: Allocator, xs: []u32) AllocError!?u32 {
     var seen = Set(u32).init(alloc)
-    errdefer seen.deinit()
-    var dup: ?u32 = None
+    defer seen.deinit()
     for x in xs {
-        if not seen.insert(x)? {
-            dup = Some(x)
-            break
-        }
+        if not seen.insert(x)? { return Ok(Some(x)) }
     }
-    seen.deinit()
-    Ok(dup)
+    Ok(None)
+}
+
+// a value the function returns: freed on the error paths, handed over by `Ok(out)`
+fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
+    var out = List(u32).init(xs.alloc)
+    defer out.deinit()
+    out.extend_from_slice(xs.as_slice())?
+    out.push(x)?
+    Ok(out)
 }
 ```
 
-The model: examples/minecraft/bot/src/bot/client.charmi:217-233 (`status_ping`: two errdefers, every step `?`,
-two tail releases).
+The model: examples/minecraft/bot/src/bot/client.charmi (`status_ping`: one `defer` per value, every step `?`).
 
-*Why:* each release written once is a release that cannot be forgotten on a path added later; the checker
-proves the rest (L001, L012).
-
-*Awkward today:* `defer` may not mention a linear value (L010), so the tail release is still written by hand
-next to its `errdefer` (ergonomics #1, `defer x.deinit()` with errdefer's disarm rule).
+*Why:* each release written once, next to the acquisition, is a release that cannot be forgotten on a path added
+later; the checker proves the rest (L001, L012: a `defer` whose values are consumed on some paths to an exit and
+not on others is an error, not a silent double release).
 
 ### E6. Never drop an error silently
 
@@ -517,7 +520,7 @@ buffer until exit, 6.1 GB peak; the process allocator gives 1.27 GB).
 /// Copies of `xs` ending in `x`, in a list over the same allocator.
 fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
     var out = List(u32).init(xs.alloc)
-    errdefer out.deinit()
+    defer out.deinit()
     out.extend_from_slice(xs.as_slice())?
     out.push(x)?
     Ok(out)
@@ -1174,7 +1177,7 @@ only for loop indexes and the parameters of tiny closures.
 | E2 | `.map_err(adapter)?`, one adapter per error pair | #2 lifting; #15 variant as fn value |
 | E3 | `?`, not `Err(e) => return Err(e)` | |
 | E4 | arena accessor returns `E!&T`; callers `?` | #9 `?` on Option |
-| E5 | `errdefer` after acquiring, one release on the normal path | #1 `defer` for linear values |
+| E5 | `defer x.deinit()` after acquiring; `errdefer` only for rollbacks | |
 | E6 | never drop an error silently | |
 | E7 | `?T` for absence, `E!T` for failure | |
 | O1 | `opt ?? default` | |

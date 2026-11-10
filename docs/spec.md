@@ -65,7 +65,7 @@ stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_s
 let_stmt    = "let" pattern [ ":" expr ] "=" expr ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
 assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" ) expr ;
-defer_stmt  = "defer" block ;            (* free values only; see 4.6 *)
+defer_stmt  = "defer" ( block | postfix ) ;  (* a call, run at every exit; a block: free values only; see 4.6 *)
 errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 
 expr        = if_expr | match_expr | block | binary ;
@@ -399,8 +399,8 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 | `L007` | Destructuring a linear type outside its defining module. |
 | `L008` | Consumed while borrowed. |
 | `L009` | Linear value captured by a non-linear closure, or a linear closure called twice. |
-| `L010` | `defer` block mentions a linear value. |
-| `L012` | `errdefer` names values of which some are consumed before an error exit and some are not (4.6). |
+| `L010` | `defer` block mentions a linear value (name it in a call instead: `defer x.deinit()`, 4.6). |
+| `L012` | `defer <call>` or `errdefer` names values of which some are consumed before an exit and some are not, or one in part (4.6). |
 
 ### 4.3 Checking algorithm
 
@@ -419,25 +419,36 @@ Free values may be copied, ignored, and overwritten. Copying is bitwise. A struc
 
 ### 4.6 defer
 
-`defer { ... }` runs its block at scope exit on every path, including `return`, `break`, and `?`. It may only mention free values. This keeps defer out of linearity checking while still covering things like unlocking via raw handles or logging.
-
-`errdefer <call>` (one call or method call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. Errdefers and defers run together, innermost scope first and in reverse order of declaration. The linear values the call moves (a `self: Self` receiver, a by-value argument) are its *named* values; at each error exit, if they are all still live the call consumes them, and if they were all consumed already (`f.close()?`, or moved into a hand-back error by `xs.try_push(v)?`) the call is skipped. A mix is `L012`. So an owner may use `?`:
+`defer <call>` (one call or method call) runs its call at **every exit** of its scope that comes after it: the normal end of the enclosing block, `return`, `break`, `continue`, a `?` or `try` that propagates, and `x ?? return ..`. The scope is the enclosing block, so a `defer` in a loop body runs at the end of each iteration and at each `continue`. The linear values the call moves (a `self: Self` receiver, a by-value argument) are its *named* values. At each exit, if they are all still live, the call consumes them; if they were all consumed already (returned, moved into a struct or a hand-back error, consumed by an explicit call), the call is skipped there (*disarmed*). A mix, or a named value consumed in part, is `L012`. So one `defer` right after creating a value releases it on every path where it is not handed on:
 
 ```
-fn read_file(fs: &Fs, path: []u8, alloc: Allocator) !List(u8) {
+fn read_config(fs: &Fs, path: []u8, alloc: Allocator) !List(u8) {
     var f = File.open(fs, path)?
+    defer f.close()                // runs at the `?` below and at the end
     var out = List(u8).init(alloc)
-    errdefer out.deinit()
-    errdefer f.close()
-    _ = f.read_to_end(&mut out)?   // error: f.close(), then out.deinit()
-    f.close()?                     // consumes f: only out.deinit() runs on this error
+    defer out.deinit()             // runs at the `?`; skipped at `Ok(out)`: `out` is returned
+    _ = f.read_to_end(&mut out)?
     Ok(out)
+}
+
+fn locked_sum(m: &Mutex(List(u32))) u32 {
+    let g = m.lock()
+    defer g.unlock()               // the result is computed first, then the lock is released
+    sum(g.get().as_slice())
 }
 ```
 
+A value that is consumed on some paths into a join point and not on others is still `L003` there: a `defer` adds no run-time flag. A value declared outside a loop and named by a `defer` inside it would be consumed by the first iteration (`L004`). The call is checked where it is written; it cannot leave its scope itself (`?`, `return`, `break` or `continue` in it is `T024`), and its result is discarded (a linear result is `L006`).
+
+`defer { ... }` runs its block at every exit the same way. A block may only mention free values (`L010`): a block can do anything with a linear value, so no per-exit rule fits it. Use it for code on free values, such as logging or unlocking through a raw handle.
+
+`errdefer <call>` (one call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. It names values and is disarmed exactly as a `defer <call>` is. Since a `defer <call>` is disarmed where its value is handed on, `errdefer` is needed only for cleanup that must not run on success (rolling back a partial write, say).
+
+Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
+
 ### 4.7 Linearity and errors
 
-A function that returns early with an error while holding linear values must consume them first, return them inside the error type, or release them with an `errdefer` (4.6). The `?` operator is checked like a `return`. Idiom:
+A function that returns early with an error while holding linear values must consume them first, return them inside the error type, or release them with a `defer` (or an `errdefer`, 4.6). The `?` operator is checked like a `return`. Idiom:
 
 ```
 fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {

@@ -25,7 +25,7 @@
 | `T: Trait` | `comptime T: Iface` (structural, no `impl`) |
 | `&dyn T` / `&mut dyn T` / `Box<dyn T>` | `dyn &I` from `dyn I(&x)` / `dyn I` from `dyn I(&mut x)` / `linear dyn I(box)` |
 | `Vec<T>`, `HashMap` | `List(T)`, `Map(K, V)` from `std.collections`; allocator given at `init(alloc)` |
-| `Drop` | none: call `deinit()`/`close()`/`finish()`; `errdefer` covers error paths |
+| `Drop` | none: `defer x.deinit()` right after creating it (skipped where `x` is returned or moved on) |
 | `x as u8` (truncating) | `as` widens only (T012); `x.truncate(u8)`; `u8.try_from(x)` gives `?u8` |
 | `wrapping_add` | `a +% b` (also `-%`, `*%`) |
 | `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`; no inference (T002) |
@@ -41,7 +41,7 @@
   - `"..."` is a static `&[N]u8` with a trailing NUL; coerces to `[]u8`; `"x".ptr` passes it to C. Escapes `\n \t \r \\ \" \' \0 \xNN(<=7f) \u{..}`. A raw newline inside is S002; multiline raw strings start each line with `\\`.
   - Contextual keywords: `test inline destructure`.
 - **Items**: `[pub|pub(package)] fn`, `const N[: T] = e`, `import`, `extern "c" { fn f(..) T }`, `test "n" {..}`, macro calls, `package a.b` as first line. Attributes (`@recursive(..)`, `@link("lib")`) go before `pub`. Module-level `var`/`let` and nested named `fn` are S008.
-- **Statements**: `let` (pattern), `var`, `=`, `+= -= *= &= |= ^=` (no `/= %= <<= >>= +%=`: S001; write `x = x / d`). Assignments are statements, so a match arm writes `{ n += 1 }`. Also `defer {..}`, `errdefer call(..)`, `break [v]`, `continue`, `return [v]`, `_ = e`. Blocks are expressions; shadowing and local `const` are allowed.
+- **Statements**: `let` (pattern), `var`, `=`, `+= -= *= &= |= ^=` (no `/= %= <<= >>= +%=`: S001; write `x = x / d`). Assignments are statements, so a match arm writes `{ n += 1 }`. Also `defer call(..)`, `defer {..}`, `errdefer call(..)`, `break [v]`, `continue`, `return [v]`, `_ = e`. Blocks are expressions; shadowing and local `const` are allowed.
 - **Control flow.**
   - `if` is an expression; used as a value without `else` it is T010. Only `loop` can `break v` (in `while`/`for`: T001).
   - `for i in a..b` is half-open. `for x in xs` copies elements; `for x in &mut xs` yields `&mut T`. `for x in it` takes any value with `next(&mut self) ?T`.
@@ -155,7 +155,7 @@ const SQ: u64 = sq(12)
 fn zeros(comptime n: usize) [n]u8 { [0] ** n }
 
 pub fn main(env: Env) !void {
-    errdefer env.finish()
+    defer env.finish()
     var o = env.stdout()
     let w = dyn io.Writer(&mut o)
     let q = Pair(u8, bool) { a: 1, b: true }.swap()
@@ -163,7 +163,6 @@ pub fn main(env: Env) !void {
     fmt("{} {} {} {}\n", count_fields(Rec), SQ, Rec.size, zeros(3).len).write_to(w)?
     fmt("{} {} {} {}\n", u8.MAX, i16.MIN, u64.BITS, Rec.has("id")).write_to(w)?
     fmt("{} {}\n", Rec.name, comptime { @type_of(q).name }).write_to(w)?
-    env.finish()
     Ok({})
 }
 ```
@@ -238,7 +237,7 @@ pub fn main() i32 {
   - A **view** is a struct/enum holding a ref, slice or `dyn` (no marker). It may be returned only if it borrows from **one** parameter; `Box(view)` is B004.
   - `Allocator` is a view, so containers borrow their allocator: freeing it, or `env.finish()`, while a container lives is L008.
 
-**Codes**: L001 not consumed on a path (scope end, `return`, `?`); L002 use after consume/move; L003 branches disagree (also a consume inside short-circuit `and`/`or`); L004 loop consumes outer value; L005 assignment overwrites live value; L006 discarded (`let _ =`, `_` field, expression statement); L007 destructure outside defining module; L008 consumed while borrowed; L009 linear closure called twice / used as `fn`; L010 `defer` mentions linear value; L011 move out via ref or field receiver; L012 `errdefer` values partly consumed; L014 an `is` test would drop a linear payload; B001 use while `&mut`-borrowed; B002 assign/move while borrowed; B003 borrow outlives value; B004 returned ref not from a param / view from 2 params.
+**Codes**: L001 not consumed on a path (scope end, `return`, `?`); L002 use after consume/move; L003 branches disagree (also a consume inside short-circuit `and`/`or`); L004 loop consumes outer value; L005 assignment overwrites live value; L006 discarded (`let _ =`, `_` field, expression statement); L007 destructure outside defining module; L008 consumed while borrowed; L009 linear closure called twice / used as `fn`; L010 `defer` block mentions linear value (use `defer x.deinit()`); L011 move out via ref or field receiver; L012 `defer`/`errdefer` call's values partly consumed at an exit; L014 an `is` test would drop a linear payload; B001 use while `&mut`-borrowed; B002 assign/move while borrowed; B003 borrow outlives value; B004 returned ref not from a param / view from 2 params.
 
 **Interfaces**: `const I = interface { const K: T = d, fn m(self: &Self) R, fn d(self: &Self) R {..}, OtherI }` (members separated by `,` or newlines).
 - **Satisfaction is structural; no `impl`.** Each member must match once `Self` is substituted, receiver kind included; a `&Self` method also satisfies a `&mut Self` member. Members with defaults may be omitted. A failure is C005 at the requiring site, one note per member.
@@ -291,12 +290,13 @@ pub fn main() i32 {
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
 - **Hand-back**: `(E, T)!R` returns the linear argument inside the error as `Err((e, t))` (`Map.try_insert`: `Err((e, k, v))`). Plain `push`/`insert`/`Box.new` need a disposable `T` (else C011 names the `try_` form); `try_push`/`try_insert`/`Box.try_new` work for any `T`.
-- **`defer { block }`** runs at every scope exit, in reverse order. It cannot exit the scope (T024). It may mention only free values (L010); reading through `&` is fine, but a `&t` it uses keeps `t` borrowed to scope end (consuming `t` is L008).
-- **`errdefer call(..)`** is a single call (a block is T038), only in functions returning `E!T`, `!T` or `?T`.
-  - Runs at error exits after it: a propagating `?`, `return Err(..)` (incl. `?? return Err(e)`), `return None`.
-  - Not at normal exit, `break`/`continue`, a tail `Err(..)`, or `return r` of an `E!T` value (only a written `Err(..)` counts).
-  - Operands are evaluated when it runs. The call cannot contain `?`/`try`/`return`/`break` (T038); a linear result is L006.
-- **Disarm rule**: an `errdefer` names its by-value arguments and its `self`. At each error exit: all named values live → it runs; all consumed (by `f.close()?`, or moved into a hand-back by `xs.try_push(v)?`) → skipped; mixed → **L012** (use one errdefer per value).
+- **`defer call(..)`** (one call or method call) runs at **every** exit of its block after it: the end, `return`, `break`, `continue`, a propagating `?`. Write it right after creating a linear value: `var xs = List(u32).init(a)` then `defer xs.deinit()`. In a loop body it runs at each iteration's end and `continue`.
+- **Disarm rule**: a `defer call(..)` names its by-value arguments and its `self`. At each exit: all named values live → it runs; all consumed (returned by `Ok(xs)`, moved into a struct, consumed by `f.close()?`, moved into a hand-back by `xs.try_push(v)?`) → skipped; mixed → **L012** (use one `defer` per value). So `defer xs.deinit()` ... `Ok(xs)` frees `xs` on every error path and hands it over on success.
+  - A value consumed in one `if` branch and not the other is still L003 at the join; a value declared outside a loop and named by a `defer` inside it is L004.
+  - The call cannot contain `?`/`return`/`break`/`continue` (T024); its result is discarded (a linear result is L006). Operands are evaluated when it runs.
+- **`defer { block }`** runs at every exit too, but may mention only free values (L010): logging, raw handles. Reading through `&` is fine, but a `&t` it uses keeps `t` borrowed to scope end (consuming `t` is L008).
+- **`errdefer call(..)`**: the same, but runs only at error exits (a propagating `?`, `return Err(..)` incl. `?? return Err(e)`, `return None`), only in functions returning `E!T`, `!T` or `?T`. Rarely needed now: use it for cleanup that must not run on success (a rollback). Not at normal exit, `break`/`continue`, a tail `Err(..)`, or `return r` of an `E!T` value.
+- Defers and errdefers run together: innermost scope first, reverse order of declaration.
 - Owner/worker also works: `let r = run(&env)  env.finish()  r`.
 
 ```charmi
@@ -368,18 +368,17 @@ fn step(ok: bool) E!u32 { if ok { Ok(1) } else { Err(.Fail) } }
 
 fn work(ok: bool) E!u32 {
     var calls: u32 = 0
-    defer { unsafe { printf("defer: %u calls\n".ptr, calls) } }  // free values only
+    defer { unsafe { printf("defer: %u calls\n".ptr, calls) } }  // a block: free values only
     let a = Res.open(1)
-    errdefer a.close()  // runs only on error exits after this line
+    defer a.close()  // runs at every exit after this line
     let b = Res.open(2)
-    errdefer b.close()
+    defer b.close()
     calls += 1
-    let n = step(ok)?  // error: b.close(), a.close(), then the defer
-    b.close()  // consumes b: its errdefer is disarmed from here on
+    let n = step(ok)?  // error: b.close(), a.close(), then the block
+    b.close()  // consumes b: its defer is disarmed from here on
     calls += 1
     let m = step(true)?  // error here would run only a.close()
-    a.close()
-    Ok(n +% m)
+    Ok(n +% m)  // the end: a.close(), then the block
 }
 
 pub fn main() i32 {
@@ -520,13 +519,12 @@ import std.io
 import std.str.fmt
 
 pub fn main(env: Env) !void {
-    errdefer env.finish()  // Env is linear: covers every `?` below
+    defer env.finish()  // Env is linear: runs at every `?` below and at the end
     var out = env.stdout()
     out.print("hello\n")?
     let w = dyn io.Writer(&mut out)
     fmt("{} + {} = {}\n", 2, 3, 2 + 3).write_to(w)?
     fmt("argc = {}\n", env.args().len()).write_to(w)?
-    env.finish()
     Ok({})
 }
 ```
@@ -556,13 +554,13 @@ const Conn = linear struct {  // linear AND disposable (opt-in)
 
 fn fill(a: mem.Allocator) AllocError!List(Ticket) {
     var xs = List(Ticket).init(a)
-    errdefer drop_all(xs)
+    defer drop_all(xs)  // skipped at `Ok(xs)`: xs is handed on
     for i in 0..3u32 {
         match xs.try_push(Ticket { id: i }) {  // hand-back: Err((e, t)) returns the ticket
             Ok(_) => {},
             Err((e, t)) => {
                 let _ = t.redeem()
-                return Err(e)  // error exit: drop_all(xs) runs
+                return Err(e)  // drop_all(xs) runs
             },
         }
     }
@@ -691,11 +689,9 @@ test "digit bad" {
 }
 test "list" (alloc: Allocator) {
     var xs = List(u32).init(alloc)
-    errdefer xs.deinit()
+    defer xs.deinit()
     xs.push(3)?
-    let n = xs.len()
-    xs.deinit()
-    testing.expect_eq(usize, 1, n)?
+    testing.expect_eq(usize, 1, xs.len())?
 }
 ```
 `charmc test` prints `test <module>: "digit ok" ... ok` per test, then `test result: ok. 3 passed; 0 failed; 0 filtered out`. A failure prints a `---- mod: "name" ----` section (e.g. `expect_eq failed: expected 1, actual 2`) and the run exits 1.
@@ -709,7 +705,7 @@ test "list" (alloc: Allocator) {
 - **Arrays:** `["ab", "c"]` is T001 (each literal is its own `&[N]u8`; only `if`/`match` branches join, D-1610); write `let xs: [2][]u8 = ["ab", "c"]`.
 - **Integers:** `0..n` with literal bounds is `i32` (use `0usize..N` or `xs.len`); `usize as u32` is T012; `let c: u8 = 'a'` is T001.
 - **No-panic proofs:** `s += x` in a loop and `xs[xs.len - 1]` fail. `xs.get(i) ?? 0` is T001 (`get` gives `?&T`): write `*(xs.get(i) ?? &zero)` or `match`.
-- **Linear values:** a `?` while one is live is L001 (put `errdefer x.deinit()` right after creating it); `env.finish()` while a container or stream is alive is L008; a consuming call inside `and`/`or` is L003.
+- **Linear values:** a `?` while one is live is L001 (put `defer x.deinit()` right after creating it); `env.finish()` while a container or stream is alive is L008; a consuming call inside `and`/`or` is L003.
 - **Collections/defaults:** `List(Linear).push`/`.deinit` is C011; a default method called on a concrete type is N004 (write `io.Writer.write_all(&mut bw, ..)`).
 - **Operators:** structs, enums and arrays have no `==` (T007); `??` on `E!T` is T028; `not a == b` is `(not a) == b` (T001/T007): write `a != b` or `not (a == b)`; `x /= 2` is S001.
 - A bare `E!T` statement is W001 (a warning). Write `?` or `_ = e`.

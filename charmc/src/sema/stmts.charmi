@@ -404,28 +404,36 @@ pub fn check_defer(
     mk_defer(ck, s_span, body)
 }
 
-/// `errdefer <call>`: a call checked where it is written, run only at the
-/// error exits of the enclosing block after it (lowering).  T038 for an
-/// operand that is not a call, a jump out of it, an `errdefer` in a
-/// `defer` body or in another `errdefer`, and one in a function that has
-/// no error exit (it returns neither `E!T` nor `?T`).
-pub fn check_errdefer(
+/// `errdefer <call>` (`every` false): a call checked where it is written,
+/// run only at the error exits of the enclosing block after it (lowering).
+/// `defer <call>` (`every` true, D-1620): the same, run at every exit.
+/// Both are disarmed at an exit where the linear values they name were
+/// consumed already (linearity).  T038 for an operand that is not a call,
+/// an `errdefer` in a `defer` body, either in the call of another, and an
+/// `errdefer` in a function that has no error exit (it returns neither
+/// `E!T` nor `?T`).
+pub fn check_deferred_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     s: ast.NodeId,
-    d: ast.ErrDefer,
+    call: ast.NodeId,
+    every: bool,
     out: &mut List(HStmtId),
 ) Abort!void {
     let s_span = expr.node_span(ck, s)
-    let kw = core.kw_span(s_span, 8)
-    let inner = helpers.unparen(&ck.ast, d.call)
-    if bc.v.defer_depth > 0 or control.get_errdefer_kw(ck, bc).is_some() {
+    let kw = core.kw_span(s_span, if every { 5 } else { 8 })
+    let kwt: []u8 = if every { "`defer`" } else { "`errdefer`" }
+    let inner = helpers.unparen(&ck.ast, call)
+    if (bc.v.defer_depth > 0 and not every) or control.get_errdefer_kw(ck, bc).is_some() {
         let mk = vectors.buf_mark(ck)
-        state.say(ck, "`errdefer` inside ")?
-        let h8_21: []u8 = if bc.v.defer_depth == 0 {
-            "another `errdefer`"
-        } else {
+        state.say(ck, kwt)?
+        state.say(ck, " inside ")?
+        let h8_21: []u8 = if control.get_errdefer_kw(ck, bc).is_none() {
             "a `defer` block"
+        } else if bc.v.errdefer_is_defer {
+            "the call of a `defer`"
+        } else {
+            "another `errdefer`"
         }
         state.say(ck, h8_21)?
         let msg = vectors.buf_take_from(ck, mk)
@@ -440,10 +448,10 @@ pub fn check_errdefer(
         state.say(ck, "of its own; write the cleanup call directly (decisions D-290)")?
         let help = vectors.buf_take_from(ck, mk3)
         control.error(ck, "T038", msg, kw, label, help)?
-        vectors.expr_infer(ck, bc, d.call)?
+        vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
-    if control.get_ct_floor(ck, bc).is_some() or not control.has_hfn(ck, bc) {
+    if not every and (control.get_ct_floor(ck, bc).is_some() or not control.has_hfn(ck, bc)) {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "`errdefer` in a `comptime` block")?
         let msg = vectors.buf_take_from(ck, mk)
@@ -455,14 +463,15 @@ pub fn check_errdefer(
             ck,
             "a `comptime` block cannot return an error (decisions D-137), so an `errdefer` ",
         )?
-        state.say(ck, "in it would never run (decisions D-290)")?
+        state.say(ck, "in it would never run; use `defer` (decisions D-290)")?
         let help = vectors.buf_take_from(ck, mk3)
         control.error(ck, "T038", msg, kw, label, help)?
-        vectors.expr_infer(ck, bc, d.call)?
+        vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
-    let ret = trycoalesce.hfn_ret(ck, bc)
-    if not core.is_err(ret) and
+    let ret = if every { control.void_t(ck) } else { trycoalesce.hfn_ret(ck, bc) }
+    if not every and
+        not core.is_err(ret) and
         not types.is_result(&ck.ts, ret) and
         not types.is_option(&ck.ts, ret) {
         let mk = vectors.buf_mark(ck)
@@ -483,11 +492,11 @@ pub fn check_errdefer(
             state.say(ck, "`")?
         }
         state.say(ck, " returns an error (`E!T`) or `None` (`?T`); ")?
-        state.say(ck, "use `defer` for cleanup on every path, or consume the value explicitly ")?
-        state.say(ck, "(decisions D-290)")?
+        state.say(ck, "use `defer` for cleanup on every exit: it is skipped where the value it ")?
+        state.say(ck, "names was consumed already (decisions D-1620)")?
         let help = vectors.buf_take_from(ck, mk3)
         control.error(ck, "T038", msg, kw, label, help)?
-        vectors.expr_infer(ck, bc, d.call)?
+        vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
     var is_try = false
@@ -506,59 +515,90 @@ pub fn check_errdefer(
     }
     if not is_call and not is_try {
         let mk = vectors.buf_mark(ck)
-        state.say(ck, "`errdefer` takes one call, not ")?
-        state.say(ck, (if is_block { "a block" } else { "an expression" }))?
+        state.say(ck, kwt)?
+        if every {
+            state.say(ck, " takes one call or a block, not an expression")?
+        } else {
+            state.say(ck, " takes one call, not ")?
+            state.say(ck, (if is_block { "a block" } else { "an expression" }))?
+        }
         let msg = vectors.buf_take_from(ck, mk)
         let mk2 = vectors.buf_mark(ck)
         state.say(ck, "not a call")?
         let label = vectors.buf_take_from(ck, mk2)
         let mk3 = vectors.buf_mark(ck)
-        state.say(
-            ck,
-            "write `errdefer f(x)` or `errdefer x.close()`; unlike `defer`, an `errdefer` ",
-        )?
-        state.say(ck, "takes no block (decisions D-290)")?
+        if every {
+            state.say(ck, "write the cleanup call, `defer x.deinit()` or `defer f(x)`, or a block of ")?
+            state.say(ck, "code on free values, `defer { .. }` (decisions D-1620)")?
+        } else {
+            state.say(
+                ck,
+                "write `errdefer f(x)` or `errdefer x.close()`; unlike `defer`, an `errdefer` ",
+            )?
+            state.say(ck, "takes no block (decisions D-290)")?
+        }
         let help = vectors.buf_take_from(ck, mk3)
-        let h8_22 = expr.node_span(ck, d.call)
+        let h8_22 = expr.node_span(ck, call)
         control.error(ck, "T038", msg, h8_22, label, help)?
-        vectors.expr_infer(ck, bc, d.call)?
+        vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
     let saved_base = bc.v.errdefer_loop_base
     set_errdefer_kw(ck, bc, Some(kw))
+    bc.v().errdefer_is_defer = every
     bc.v().errdefer_loop_base = control.loops_len(ck, bc)
-    var h = matching.check_expr(ck, bc, d.call, None)?
+    var h = matching.check_expr(ck, bc, call, None)?
     h = rc.use_value(ck, bc, h)?
     h = rc.materialize(ck, bc, h, None)?
     set_errdefer_kw(ck, bc, None)
+    bc.v().errdefer_is_defer = false
     bc.v().errdefer_loop_base = saved_base
     let hty = trycoalesce.hty_of(ck, h)
     if core.is_err(hty) or is_try {
-        return Ok()  // `errdefer f()?` was reported by the `?` (T038)
+        return Ok()  // `errdefer f()?` was reported by the `?` (T038, T024)
     }
     if vectors.is_linear(ck, hty) {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "the linear result of type `")?
         state.say_ty(ck, hty)?
-        state.say(ck, "` of this `errdefer` call is discarded")?
+        state.say(ck, "` of this ")?
+        state.say(ck, kwt)?
+        state.say(ck, " call is discarded")?
         let msg = vectors.buf_take_from(ck, mk)
         let mk2 = vectors.buf_mark(ck)
         state.say(ck, "value discarded here")?
         let label = vectors.buf_take_from(ck, mk2)
         let mk4 = vectors.buf_mark(ck)
-        state.say(ck, "in this `errdefer`")?
+        state.say(ck, "in this ")?
+        state.say(ck, kwt)?
         let sec = vectors.buf_take_from(ck, mk4)
         let mk3 = vectors.buf_mark(ck)
+        state.say(ck, if every { "a `defer`" } else { "an `errdefer`" })?
         state.say(
             ck,
-            "an `errdefer` discards its call's result; call a cleanup function that consumes ",
+            " discards its call's result; call a cleanup function that consumes ",
         )?
         state.say(ck, "everything it is given (decisions D-290)")?
         let help = vectors.buf_take_from(ck, mk3)
-        let h8_23 = expr.node_span(ck, d.call)
+        let h8_23 = expr.node_span(ck, call)
         trycoalesce.error2(ck, "L006", msg, h8_23, label, kw, sec, help)?
     }
-    let st = mk_errdefer(ck, s_span, h, kw)?
+    if every {
+        if bc.v.defer_depth > 0 {
+            // Inside a `defer` block the call is part of the block: it may
+            // mention only free values (L010).
+            var seen = SpanSet.init(ck.ds.alloc())
+            let dd = bc.v.defer_depth
+            let r = report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
+            seen.deinit()
+            if r is Err(_) {
+                return Err(Abort.StackExhausted)
+            }
+        }
+        // A pending defer of the enclosing block (T025, decisions D-082).
+        set_last_block_defer(ck, bc, kw)
+    }
+    let st = mk_errdefer(ck, s_span, h, kw, every)?
     push_stmt(out, st)
 }
 
@@ -684,9 +724,15 @@ pub fn report_linear_mention(ck: &mut Checker, h: HId, defer_kw: Span) Abort!voi
     let mk3 = vectors.buf_mark(ck)
     state.say(
         ck,
-        "a `defer` block may only mention free values (spec 4.6); consume linear values ",
+        "a `defer` block may only mention free values (spec 4.6); name the linear value in a ",
     )?
-    state.say(ck, "explicitly on every path instead (decisions D-081)")?
+    state.say(ck, "deferred call instead, such as `defer ")?
+    if hk(ck, h, HKind.LocalRef) {
+        local_name(ck, h)?
+    } else {
+        state.say(ck, "x")?
+    }
+    state.say(ck, ".deinit()` (decisions D-1620)")?
     let help = vectors.buf_take_from(ck, mk3)
     let h8_25 = hspan(ck, h)
     trycoalesce.error2(ck, "L010", msg, h8_25, label, defer_kw, sec, help)
@@ -776,10 +822,13 @@ pub fn check_stmt(
             return Ok()
         },
         Some(Kind.Defer(d)) => {
-            let st = check_defer(ck, bc, s, d)?
-            return push_stmt(out, st)
+            if untaken.node_kind(ck, d.body) is Some(Kind.Block(_)) {
+                let st = check_defer(ck, bc, s, d)?
+                return push_stmt(out, st)
+            }
+            return check_deferred_call(ck, bc, s, d.body, true, out)
         },
-        Some(Kind.ErrDefer(d)) => return check_errdefer(ck, bc, s, d, out),
+        Some(Kind.ErrDefer(d)) => return check_deferred_call(ck, bc, s, d.call, false, out),
         _ => {},
     }
     // The parser makes no other statement kind (charmi0's T015 for
@@ -1493,12 +1542,12 @@ pub fn mk_defer(ck: &mut Checker, sp: Span, body: HId) Abort!HStmtId {
 }
 
 // TEMP(8l): mk_errdefer (8l's stand-in; the owning slice replaces it)
-pub fn mk_errdefer(ck: &mut Checker, sp: Span, call: HId, kw: Span) Abort!HStmtId {
+pub fn mk_errdefer(ck: &mut Checker, sp: Span, call: HId, kw: Span, every: bool) Abort!HStmtId {
     var named = List(u32).init(ck.alloc)
     errdefer named.deinit()
     var seen = List(u32).init(ck.alloc)
     errdefer seen.deinit()
-    let r = mk_errdefer_in(ck, sp, call, kw, &mut named, &mut seen)
+    let r = mk_errdefer_in(ck, sp, call, kw, every, &mut named, &mut seen)
     named.deinit()
     seen.deinit()
     r

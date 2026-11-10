@@ -50,6 +50,7 @@ ROWS: list[tuple[str, str, str]] = [
     ("release", r"^\s*[a-z_][a-z_0-9.]*\.(deinit|close|join|unlock|free_empty)\(\)\s*$",
      "bare release statements: `x.deinit()` etc. alone on a line"),
     ("errdefer", r"\berrdefer\b", "`errdefer`"),
+    ("defer-call", r"^\s*defer [^{\s]", "`defer <call>` statements (phase 11c)"),
     ("ok-unit", r"Ok\(\{\}\)", "`Ok({})`"),
     ("oom(", r"\boom[a-z_0-9]*\(", "`oom(` adapter calls"),
     ("fn oom", r"\bfn oom[a-z_0-9]*\(", "`fn oom*` adapter definitions"),

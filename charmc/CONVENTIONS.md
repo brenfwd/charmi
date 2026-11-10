@@ -34,10 +34,11 @@ charmi0, since deleted).
 - `.get(i)` returns `?&T`; there is no unproven index. Index only under a
   bound the range analysis proves (`if i < xs.len { xs[i] }`), or through
   `.get(i) ?? <the not-found path>`.
-- Linear values are released explicitly: `errdefer x.deinit()` right after
-  making `x`, and `x.deinit()` on the normal path (a `defer` block may not
-  mention a linear value, L010). A helper that returns early splits into an
-  outer function that owns the value and an inner one that uses it.
+- Linear values are released with `defer x.deinit()` right after making `x`
+  (D-1620): it runs at every exit where `x` is still live and is skipped where
+  `x` is returned or moved on, so early `return`s and `continue`s need no
+  release of their own and no owner/worker split. `errdefer` is for cleanup
+  that must not run on success.
 
 ## Errors and limits
 

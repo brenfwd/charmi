@@ -28,6 +28,7 @@ class RowTests(unittest.TestCase):
         yes = [
             ("release", "    list.deinit()"),
             ("errdefer", "    errdefer buf.deinit()"),
+            ("defer-call", "    defer buf.deinit()"),
             ("ok-unit", "    Ok({})"),
             ("none-empty", "        None => {},"),
             ("arm-return", "        _ => return Err(Abort.Internal),"),
@@ -43,6 +44,7 @@ class RowTests(unittest.TestCase):
             self.assertTrue(matches(row, line), f"{row}: {line}")
         no = [
             ("release", "    let r = list.deinit()"),
+            ("defer-call", "    defer { log() }"),
             ("none-empty", "        None => return,"),
             ("tag-const", "const K: usize = N"),
         ]

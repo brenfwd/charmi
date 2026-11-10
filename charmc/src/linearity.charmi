@@ -932,6 +932,11 @@ pub const Checker = linear struct {
     pub errdefer_runs: List(ErrRun),
     /// Block id -> the error exit its `errdefer` copy is lowered at.
     copy_exit: List(?Span),
+    /// Block id -> the copy there is of a `defer <call>` (D-1620).
+    copy_every: List(bool),
+    /// The source of each `defer <call>` with copies here: its keyword
+    /// through the end of its call (the L004 help, D-1620).
+    defer_ranges: List(Span),
     topic_spans: List(Span),
     /// The `comptime for` errors reported already (D-161).
     unrolled_seen: List(diagnostics.IterKey),
@@ -951,6 +956,8 @@ pub const Checker = linear struct {
             index_of: List(i64).init(alloc),
             errdefer_runs: List(ErrRun).init(alloc),
             copy_exit: List(?Span).init(alloc),
+            copy_every: List(bool).init(alloc),
+            defer_ranges: List(Span).init(alloc),
             topic_spans: List(Span).init(alloc),
             unrolled_seen: List(diagnostics.IterKey).init(alloc),
         }
@@ -971,6 +978,8 @@ pub const Checker = linear struct {
             index_of,
             errdefer_runs,
             copy_exit,
+            copy_every,
+            defer_ranges,
             topic_spans,
             unrolled_seen,
         } = self
@@ -982,6 +991,8 @@ pub const Checker = linear struct {
         index_of.deinit()
         errdefer_runs.deinit()
         copy_exit.deinit()
+        copy_every.deinit()
+        defer_ranges.deinit()
         topic_spans.deinit()
         unrolled_seen.deinit()
     }
@@ -1134,6 +1145,7 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
     var b: u32 = 0
     while b < f.blocks.len {
         oom(k.copy_exit.push(None))?
+        oom(k.copy_every.push(false))?
         b = b +% 1
     }
     b = 0
@@ -1149,7 +1161,25 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
                     if k.copy_exit.get_mut(j as usize) is Some(s) {
                         *s = Some(x)
                     }
+                    if k.copy_every.get_mut(j as usize) is Some(v) {
+                        *v = e.every_exit
+                    }
                     j = j +% 1
+                }
+                if e.every_exit and e.span is Some(kw) {
+                    var r = kw
+                    var m = e.region
+                    while m < e.after {
+                        if c.block(f, m) is Some(rb) {
+                            for x in c.inst_list(rb) {
+                                if inst_span(&x) is Some(sp) and sp.file == r.file and sp.end > r.end {
+                                    r.end = sp.end
+                                }
+                            }
+                        }
+                        m = m +% 1
+                    }
+                    oom(k.defer_ranges.push(r))?
                 }
             }
         }
@@ -1475,7 +1505,12 @@ fn error_in(
         match k.copy_exit.get(k.cur_block as usize) {
             Some(ce) => match *ce {
                 Some(exit) => if not span_eq(Some(exit), span) {
-                    let t = ds.text("the `errdefer` runs at this error exit")?
+                    let every = *(k.copy_every.get(k.cur_block as usize) ?? &false)
+                    let t = ds.text(if every {
+                        "the `defer` runs at this exit"
+                    } else {
+                        "the `errdefer` runs at this error exit"
+                    })?
                     oom(secondary.push(Label { span: exit, message: t }))?
                 },
                 None => {},
@@ -2405,27 +2440,33 @@ fn report_errdefer_mix(
         }
     }
     oom(k.reported.push(key))?
+    let kw: []u8 = if inst.every_exit { "`defer` names " } else { "`errdefer` names " }
+    let ex: []u8 = if inst.every_exit { " before this exit" } else { " before this error exit" }
     let m = ds.mark()
     if dead_names.len() > 0 {
-        ds.push("`errdefer` names ")?
+        ds.push(kw)?
         push_names(k, ds, dead_names.as_slice())?
-        ds.push(", consumed before this error exit")?
+        ds.push(", consumed")?
+        ds.push(ex)?
         let nrest = live_names.len() +% partial.len()
         if nrest >= 1 {
-            ds.push(if nrest == 1 { ", and " } else { ", and " })?
+            ds.push(", and ")?
             push_names(k, ds, live_names.as_slice())?
             if live_names.len() > 0 and partial.len() > 0 { ds.push(", ")? }
             push_names(k, ds, partial.as_slice())?
             ds.push(if nrest == 1 { ", which is not" } else { ", which are not" })?
         }
     } else if partial.len() == 1 and live_names.len() == 0 {
-        ds.push("`errdefer` names ")?
+        ds.push(kw)?
         push_names(k, ds, partial.as_slice())?
-        ds.push(", which is consumed only in part before this error exit")?
+        ds.push(", which is consumed only in part")?
+        ds.push(ex)?
     } else {
-        ds.push("`errdefer` names ")?
+        ds.push(kw)?
         push_names(k, ds, partial.as_slice())?
-        ds.push(", consumed only in part before this error exit, and ")?
+        ds.push(", consumed only in part")?
+        ds.push(ex)?
+        ds.push(", and ")?
         push_names(k, ds, live_names.as_slice())?
         ds.push(", which is not")?
     }
@@ -2438,16 +2479,18 @@ fn report_errdefer_mix(
     var labels = List(Label).init(k.alloc)
     errdefer labels.deinit()
     if inst.span is Some(sp) {
-        let t = ds.text("in this `errdefer`")?
+        let t = ds.text(if inst.every_exit { "in this `defer`" } else { "in this `errdefer`" })?
         oom(labels.push(Label { span: sp, message: t }))?
     }
     if extra is Some(e) {
         oom(labels.push(e))?
     }
-    let label = ds.text("error exit here")?
-    let help = ds.text(
-        "an `errdefer` runs or is skipped as a whole: consume the remaining values explicitly before this exit, or give each value its own `errdefer` (decisions D-290)",
-    )?
+    let label = ds.text(if inst.every_exit { "exit here" } else { "error exit here" })?
+    let help = ds.text(if inst.every_exit {
+        "a `defer` runs or is skipped as a whole at each exit: consume the remaining values explicitly before this exit, or give each value its own `defer` (decisions D-1620)"
+    } else {
+        "an `errdefer` runs or is skipped as a whole: consume the remaining values explicitly before this exit, or give each value its own `errdefer` (decisions D-290)"
+    })?
     let r = ds.error_full("L012", msg, span, label, labels.as_slice(), &[], Some(help))
     labels.deinit()
     let _ = r?
@@ -2793,25 +2836,27 @@ fn report_unconsumed(
         name_of(k, ds, tr, 0)?
         ds.push(" (pass it by value, return it, or destructure it) before this point")?
     }
-    if error_exit and tr.named and not n0.in_closure and not tr.local.topic {
-        ds.push("; to release it only when the function returns an error, write ")?
+    if tr.named and not n0.in_closure and not tr.local.topic {
+        ds.push("; or write ")?
         if disposable(ts, n0.ty) {
-            ds.push("`errdefer ")?
+            ds.push("`defer ")?
             ds.push(disp)?
             ds.push(".deinit()`")?
         } else {
-            ds.push("`errdefer <a call consuming ")?
+            ds.push("`defer <a call consuming ")?
             ds.push(disp)?
             ds.push(">`")?
         }
-        ds.push(" after it is created (decisions D-290)")?
-        if tr.local.held {
+        ds.push(
+            " right after it is created: it runs at every exit where the value is still live (decisions D-1620)",
+        )?
+        if error_exit and tr.local.held {
             let _ = ds.since(m)
             let m2 = ds.mark()
             ds.push("`")?
             ds.push(disp)?
             ds.push(
-                "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so an `errdefer` naming `",
+                "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so a `defer` or `errdefer` naming `",
             )?
             ds.push(disp)?
             ds.push(
@@ -3141,6 +3186,22 @@ fn report_join(
             if e.back and v != LIVE { back_dead = true }
             if not e.back and v == LIVE { entry_live = true }
         }
+        // A `defer` in the body consumed it at the end of an iteration (D-1620).
+        var by_defer: ?Span = None
+        if entry_live and back_dead and not in_closure {
+            for e in incoming {
+                if not e.back { continue }
+                if sts.at(e.slot, tr.first +% n) is Some(at) {
+                    for r in k.defer_ranges.as_slice() {
+                        if r.file == at.file and r.start <= at.start and at.end <= r.end {
+                            var kw = r
+                            kw.end = r.start +% 5
+                            by_defer = Some(kw)
+                        }
+                    }
+                }
+            }
+        }
         let m = ds.mark()
         if entry_live and back_dead {
             ds.push("loop consumes ")?
@@ -3162,6 +3223,10 @@ fn report_join(
             ds.push("a linear closure can be called only once (decisions D-092): call ")?
             name_of(k, ds, tr, n)?
             ds.push(" after the loop, or make it inside the loop body")?
+        } else if by_defer.is_some() {
+            ds.push("a `defer` in a loop body runs at the end of every iteration: declare ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" inside the loop, or move the `defer` out of it (decisions D-1620)")?
         } else {
             ds.push("re-initialize ")?
             name_of(k, ds, tr, n)?
@@ -3171,6 +3236,10 @@ fn report_join(
         var x = ex(ds.text("next iteration starts here")?)
         x.help = Some(help)
         x.always = true
+        if by_defer is Some(kw) {
+            let t = ds.text("this `defer` consumes it at the end of every iteration")?
+            x.extra = Some(Label { span: kw, message: t })
+        }
         return error(k, c, ds, "L004", Some(*tr), Some(ls), msg, x)
     }
     let span = if b.merge_span.is_some() { b.merge_span } else { fallback_span(c, f, Some(&b)) }
