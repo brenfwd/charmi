@@ -1067,7 +1067,7 @@ freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `p
 
 // after
     pub mut ds: Diagnostics,
-    if dead { bc.v.dead_foreign += 1 }
+    if dead { bc.v.dead_foreign = bc.v.dead_foreign +% 1 }   // one place, read and write
     ck.ds.add(ck.ts.name(t))           // two disjoint fields
 ```
 
