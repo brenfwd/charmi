@@ -20,6 +20,7 @@ import reflect as rf
 import resolve
 import sema.body.BodyChecker
 import sema.calls
+import sema.closures
 import sema.coerce
 import sema.coerce.ExprId
 import sema.constrained
@@ -50,6 +51,7 @@ import sema.state.say_ty
 import sema.state.say_variant_name
 import sema.state.take
 import sema.stmts
+import sema.trycoalesce
 import sema.vecops
 import sema.visibility
 import std.collections.List
@@ -218,7 +220,11 @@ pub fn make_variant(
                     let l = label(ck, "payload missing")?
                     say(ck, "write `")?
                     say_variant_display(ck, et, k)?
-                    say(ck, "(...)`")?
+                    say(ck, "(..)`, or use it where a function `fn(")?
+                    say_ty(ck, p)?
+                    say(ck, ") ")?
+                    say_ty(ck, et)?
+                    say(ck, "` is expected (decisions D-1651)")?
                     let hp = take(ck)?
                     report(ck, "T002", m, name_span, l, Some(hp))?
                     return expr.err_expr(ck, sp)
@@ -267,7 +273,11 @@ pub fn make_variant(
         h = ck.hir().add_expr(types.VOID, sp, hir.HExprKind.VoidLit)?
     } else if a.len == 1 {
         let a0 = arg(ck, a, 0)
-        h = coerce.expr_to(ck, bc, a0, p)?
+        if k == types.ERR_VARIANT and types.is_result(&ck.ts, et) and trycoalesce.markable_enum(ck, p) {
+            h = err_payload(ck, bc, a0, p)?  // `Err(e)` lifts `e` (D-1650)
+        } else {
+            h = coerce.expr_to(ck, bc, a0, p)?
+        }
     } else {
         let elems_run = match ck.ts.kind(p) {
             Ty.Tuple(el) => if el.len == a.len { Some(el) } else { None },
@@ -314,6 +324,76 @@ pub fn make_variant(
     let hty = coerce.hty(ck, h)
     if core.is_err(hty) { return expr.err_expr(ck, sp) }
     variant_value(ck, et, k, Some(h), sp)
+}
+
+/// The payload of an `Err(..)` whose expected error type is the user enum
+/// `p`: `e` of a type a variant of `p` lifts (`@from`) becomes `p.V(e)`
+/// (`p.V` for a payload-free variant, after evaluating `e`); an error
+/// enum that does not lift is T001 with the `@from` help (D-1650).
+fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Abort!ExprId {
+    var h = coerce.check_expr(ck, bc, a0, Some(p))?
+    if not coerce.shared_reborrow(ck, h, p) { h = coerce.use_value(ck, bc, h)? }
+    let src = coerce.hty(ck, h)
+    if src == p or core.is_err(src) { return Ok(h) }
+    let sp = coerce.hspan(ck, h)
+    match ck.ts.lift_of(p, src) {
+        Some(l) => {
+            if types.variant_payload(&ck.ts, p, l.variant).is_some() {
+                return coerce.mk_make_enum(ck, p, sp, l.variant, Some(h))
+            }
+            let v = coerce.mk_make_enum(ck, p, sp, l.variant, None)?
+            let w = mk_pat_wild(ck, sp, src)?
+            let s = mk_let(ck, sp, w, h)?
+            let stmts: [1]StmtId = [s]
+            return mk_block(ck, p, sp, stmts[0..1], v)
+        },
+        None => {},
+    }
+    if ck.ts.enum_of(src).is_some() and not types.is_option(&ck.ts, src) and
+        not types.is_result(&ck.ts, src) and not coerce.coerces_to(ck, bc, h, p)? {
+        say(ck, "mismatched types: expected `")?
+        say_ty(ck, p)?
+        say(ck, "`, found `")?
+        say_ty(ck, src)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `")?
+        say_ty(ck, p)?
+        say(ck, "`")?
+        let l = take(ck)?
+        trycoalesce.say_from_help(ck, p, src)?
+        let hp = take(ck)?
+        report(ck, "T001", m, sp, l, Some(hp))?
+        return expr.err_expr(ck, sp)
+    }
+    coerce.coerce(ck, bc, h, Some(p))
+}
+
+/// `(param, ret)` of an expected function type with one parameter.
+fn expected_fn(ck: &mut Checker, expected: ?TypeId) ?(TypeId, TypeId) {
+    let x = expected ?? return None
+    match ck.ts.kind(x) {
+        Ty.Fn(f) => if f.params.len == 1 { Some((ck.ts.elem(f.params, 0), f.ret)) } else { None },
+        _ => None,
+    }
+}
+
+/// Variant `k` of `et`, whose payload is `p`, as a function value `fn(p) et`
+/// (D-1651).
+pub fn ctor_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    et: TypeId,
+    k: u32,
+    p: TypeId,
+    sp: Span,
+) Abort!ExprId {
+    let (v, cfn, pref) = closures.ctor_closure(ck, bc, p, et, sp)?
+    let val = variant_value(ck, et, k, Some(pref), sp)?
+    let nostmts: [0]StmtId = []
+    let body = mk_block(ck, et, sp, nostmts[0..0], val)?
+    closures.set_ctor_body(ck, cfn, body)?
+    Ok(v)
 }
 
 fn put_u32(ck: &mut Checker, n: u32) Abort!void {
@@ -381,6 +461,12 @@ pub fn check_builtin_ctor(
         infer_args(ck, bc, args)?
         return expr.err_expr(ck, sp)
     }
+    if args.is_none() and expected_fn(ck, expected) is Some((_, r)) and
+        ctor_target(ck, is_result, Some(r)) is Some(target) {
+        if types.variant_payload_mk(ck.ts(), target, k)? is Some(p) {
+            return ctor_value(ck, bc, target, k, p, sp)  // `Some` as `fn(u32) ?u32` (D-1651)
+        }
+    }
     if ctor_target(ck, is_result, expected) is Some(target) {
         return make_variant(ck, bc, target, k, args, sp, name_span)
     }
@@ -442,6 +528,24 @@ pub fn check_builtin_ctor(
         say(ck, "`")?
         let l = take(ck)?
         report(ck, "T001", m, sp, l, None)?
+        return expr.err_expr(ck, sp)
+    }
+    if args.is_none() and dots {
+        // `Some` / `Ok` / `Err` named as a function value (D-1651).
+        say(ck, "cannot infer the type of `")?
+        say(ck, name)?
+        say(ck, "` used as a function")?
+        let m = take(ck)?
+        let l = label(ck, "type unknown")?
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "` is generic: give the parameter or binding a function type, e.g. `let f: fn(u32) ")?
+        say(ck, if is_result { "MyError!u32" } else { "?u32" })?
+        say(ck, " = ")?
+        say(ck, name)?
+        say(ck, "`, or write a closure (decisions D-1651)")?
+        let hp = take(ck)?
+        report(ck, "T018", m, sp, l, Some(hp))?
         return expr.err_expr(ck, sp)
     }
     report_cannot_infer(ck, name, is_result, dots, sp)
@@ -855,6 +959,15 @@ pub fn check_dot_variant(
             }
         }
     }
+    if target.is_none() and args.is_none() and expected_fn(ck, expected) is Some((_, r)) and
+        types.is_enum_like(&ck.ts, r) {
+        if types.variant_index_of(&ck.ts, r, ck.ds.pool.get(nm)) is Some(k) {
+            if types.variant_payload(&ck.ts, r, k) is Some(p) {
+                check_variant_visible(ck, r, nm, name_span)?
+                return ctor_value(ck, bc, r, k, p, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
+            }
+        }
+    }
     let t = match target {
         Some(t) => t,
         None => {
@@ -968,6 +1081,12 @@ fn assoc_value_in(
     }
     let name = nb.as_slice()
     if ck.ts.enum_of(tp).is_some() and ck.ts.variant_index(tp, name) is Some(k) {
+        let x = bc.v.ctor_expected
+        bc.v().ctor_expected = ids.NONE
+        if types.variant_payload(&ck.ts, tp, k) is Some(p) and
+            (x == ids.NONE or expected_fn(ck, Some(x)).is_some()) {
+            return ctor_value(ck, bc, tp, k, p, sp)  // `CE.Proto`: `fn(ProtoError) CE` (D-1651)
+        }
         return make_variant(ck, bc, tp, k, None, sp, name_span)
     }
     let cons = types.constraint_of(&ck.ts, tp)

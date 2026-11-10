@@ -118,6 +118,7 @@ pub fn check_try(
         return opaque_try(ck, bc, v, q_span, span)
     }
     var widen = false
+    var lift: ?types.Lift = None
     var ok_t: TypeId = 0
     var fail_t: ?TypeId = None
     var is_result = false
@@ -155,7 +156,13 @@ pub fn check_try(
             }
             widen = true
         } else if not core.is_err(ret) and
-            not (types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t) {
+            not (types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t) and
+            not lifts_into(ck, ret, err_t, &mut lift) {
+            if types.is_result(&ck.ts, ret) and handback_error(ck, err_t, vt, q_span)? {
+                return expr.err_expr(ck, span)
+            }
+            let ret_e = if types.is_result(&ck.ts, ret) { type_arg(ck, ret, 1) } else { core.ERR }
+            let markable = markable_enum(ck, ret_e)
             let mk3 = vectors.buf_mark(ck)
             if instance_error_set(ck, err_t) {
                 // An instance's set (`parse(u8).Error`) cannot be written
@@ -170,6 +177,8 @@ pub fn check_try(
                     "the error with `map_err` (an instance's inferred error set cannot be named; ",
                 )?
                 state.say(ck, "decisions D-124, D-153)")?
+            } else if markable {
+                say_from_help(ck, ret_e, err_t)?
             } else if types.is_result(&ck.ts, ret) {
                 state.say(ck, "an explicit error type takes only its own errors: return `")?
                 state.say_short_ty(ck, err_t)?
@@ -256,6 +265,7 @@ pub fn check_try(
         fail_t,
         fail_k,
         widen,
+        lift,
         vt,
         ret,
         ok_t,
@@ -267,6 +277,81 @@ pub fn check_try(
     r
 }
 
+/// `ret` is `E!U` and a variant of `E` is marked `@from(err_t)` (D-1650):
+/// `lift` is set.
+fn lifts_into(ck: &mut Checker, ret: TypeId, err_t: TypeId, lift: &mut ?types.Lift) bool {
+    if not types.is_result(&ck.ts, ret) { return false }
+    let re = type_arg(ck, ret, 1)
+    match ck.ts.lift_of(re, err_t) {
+        Some(l) => {
+            *lift = Some(l)
+            true
+        },
+        None => false,
+    }
+}
+
+/// An enum the user can mark with `@from`: a declared enum, not std's, an
+/// inferred set or a built-in.
+pub fn markable_enum(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.enum_of(t) {
+        Some(e) => if e.error_set.is_some() or not (e.builtin is types.Builtin.NoBuiltin) {
+            return false
+        },
+        None => return false,
+    }
+    for s in ck.ts.std_nominals.as_slice() {
+        if s == t { return false }
+    }
+    true
+}
+
+/// The help of a T001 for an `err_t` that does not lift into the enum `e`
+/// (D-1650).
+pub fn say_from_help(ck: &mut Checker, e: TypeId, err_t: TypeId) Abort!void {
+    state.say(ck, "mark a variant of `")?
+    state.say_short_ty(ck, e)?
+    state.say(ck, "` with `@from(")?
+    state.say_short_ty(ck, err_t)?
+    state.say(ck, ")` to lift it, or convert the error with `.map_err(..)` (decisions D-1650)")
+}
+
+/// L006 for `?` on a hand-back error `(E, T)!R` with a linear part in a
+/// function whose error type differs (D-1650): the error never lifts, and
+/// returning it would drop what it hands back.  True when reported.
+fn handback_error(ck: &mut Checker, err_t: TypeId, vt: TypeId, q_span: Span) Abort!bool {
+    let el = match ck.ts.kind(err_t) {
+        Ty.Tuple(el) => el,
+        _ => return Ok(false),
+    }
+    var i: u32 = 1
+    var back: ?TypeId = None
+    while i < el.len {
+        let t = ck.ts.elem(el, i)
+        if types.is_linear(ck.ts(), t)? {
+            back = Some(t)
+            break
+        }
+        i = i + 1
+    }
+    let b = back ?? return Ok(false)
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "`?` would drop the `")?
+    state.say_short_ty(ck, b)?
+    state.say(ck, "` that the error of `")?
+    state.say_ty(ck, vt)?
+    state.say(ck, "` hands back")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "hand-back error cannot be returned here")?
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "handle the error with `match` (or `if r is Err((e, back))`) and consume the `")?
+    state.say_short_ty(ck, b)?
+    state.say(ck, "`; `@from` lifts an error type itself, never a hand-back tuple (decisions D-1650)")?
+    let help = vectors.buf_take_from(ck, mk3)
+    control.error(ck, "L006", msg, q_span, label, help)?
+    Ok(true)
+}
+
 fn check_try_arms(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -276,6 +361,7 @@ fn check_try_arms(
     fail_t: ?TypeId,
     fail_k: u32,
     widen: bool,
+    lift: ?types.Lift,
     vt: TypeId,
     ret: TypeId,
     ok_t: TypeId,
@@ -295,6 +381,13 @@ fn check_try_arms(
             if widen {
                 let own_set = rc.own_error_set(ck, bc) ?? return Err(Abort.Internal)
                 err_val = rc.widen_error(ck, bc, err_val, own_set)?
+            }
+            if lift is Some(l) {
+                // `Err(E.V(x))`, or `Err(E.V)` for a payload-free variant (D-1650).
+                let ret_e = type_arg(ck, ret, 1)
+                let has_payload = types.variant_payload(&ck.ts, ret_e, l.variant).is_some()
+                let pl: ?HId = if has_payload { Some(err_val) } else { None }
+                err_val = builtins.mk_make_enum(ck, ret_e, q_span, l.variant, pl)?
             }
             ret_val = builtins.mk_make_enum(ck, ret, q_span, ERR_VARIANT, Some(err_val))?
         },
