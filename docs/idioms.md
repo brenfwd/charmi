@@ -275,6 +275,32 @@ let r = m ?? return add(out, "null")
 `?? return <expr>` may return any expression of the function's result type, including another call's
 `E!T` (`?? return self.times.push(s).map_err(oom)`).
 
+For any other pattern (a variant, a `Result`, a tuple of options) use `let PAT = e else { <leave> }` (D-1640):
+`?? return` stays the spelling for a plain option, `let .. else` replaces the `match` whose other arm leaves.
+
+```charmi
+// before: charmc/src/lower.charmi:810
+let b = match x.kind {
+    HExprKind.Binary(b) => b,
+    _ => return Ok(None),
+}
+
+// after
+let HExprKind.Binary(b) = x.kind else { return Ok(None) }
+
+// before: examples/minecraft/src/mc/net/server.charmi:798
+let start = match login_in(pid, buf)? {
+    LoginIn.Start(s) => s,
+    _ => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+}
+
+// after
+let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
+```
+
+The `else` block must leave (`return`, `break`, `continue`; T053).  On a linear enum whose other variant carries a
+linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L014 otherwise).
+
 *Why:* the main path stays unindented; the exit is visible at the end of the line.
 
 ### O3. Flatten nested matches: patterns nest
@@ -1184,7 +1210,7 @@ only for loop indexes and the parameters of tiny closures.
 | E6 | never drop an error silently | |
 | E7 | `?T` for absence, `E!T` for failure | |
 | O1 | `opt ?? default` | |
-| O2 | `?? return / break / continue` | |
+| O2 | `?? return / break / continue`; `let P = e else { return }` for other patterns | |
 | O3 | nested patterns, tuple scrutinees, or-patterns | |
 | O4 | match the real enum; no shadow tag enums, no tag casts; `e is PAT` for a yes/no test | #4 enum `==` |
 | O5 | `if e is PAT { .. }`, not an empty arm | |

@@ -62,7 +62,7 @@ block       = "{" { stmt } [ expr ] "}" ;
 stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_stmt
             | while_stmt | for_stmt | loop_stmt | "break" [ expr ] | "continue"
             | "return" [ expr ] ;
-let_stmt    = "let" pattern [ ":" expr ] "=" expr ;
+let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
 assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" ) expr ;
 defer_stmt  = "defer" ( block | postfix ) ;  (* a call, run at every exit; a block: free values only; see 4.6 *)
@@ -154,6 +154,33 @@ if tok.kind is .Kw | .Ident { .. }
   reference (`if &r is Ok(c)`).  Variants without a linear payload are fine, and `None` of a linear `?T` needs no arm.
 - **Struct patterns** in an `if` / `while` head need parentheses, as struct literals do: `if p is (Point { x: 0, y: _ }) { .. }` (S001).
 - No exhaustiveness is required (the false branch covers the rest), and an always-true test is not diagnosed.
+
+### `let .. else`
+
+`let PAT = e else { .. }` binds the names of a refutable pattern for the rest of the block, and runs the `else` block
+when the value does not match.  The `else` block must leave the scope (`return`, `break`, `continue`, a call returning
+`never`, or an `if` / `match` all of whose paths do; T053 otherwise) and cannot see the pattern's names.
+
+```
+let Some(conn) = pool.take() else { return Err(.Busy) }
+let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(.Proto(.OutOfRange)) }
+for o in xs { let (Some(a), Some(b)) = o else { continue } .. }
+let Opened.Ok(c) = open(path) else |other| { other.close()  return }
+```
+
+- **Meaning.**  `let P = e else { X }` is `let (a, b) = match e { P => (a, b), _ => X }` for the names `a, b` that `P`
+  binds (one name: no tuple; none: just the test), so patterns, ownership and borrows are the `match`'s: a pattern that
+  binds moves out of a by-value place scrutinee, one that binds nothing only tests (the place is borrowed), and `&e`
+  / `&mut e` bind references.  It is `if not (e is P) { X }` plus the bindings.  `|` alternatives that bind the same
+  names are allowed (a plain `let` rejects them); constants and unit variants in `P` are values, not bindings.  An
+  annotation types the value, as for a plain `let`: `let Some(n): ?u32 = parse(s) else { return }`.
+- **Linear payloads** (L014, as for `is`): when the pattern binds, a linear enum scrutinee is consumed, and a variant
+  the pattern does not name that carries a linear payload would be dropped by the `else`.  Name it: `else |other| { ..
+  }` binds the value that did not match (the scrutinee's type) in the block, where it must be consumed like any
+  binding (L001); or use `match`.
+- For options, `opt ?? return ..` stays the shorter spelling; `let .. else` is for any other pattern.
+- The value of a `let .. else` may itself be an `if` with an `else`: `let Some(x) = if c { a } else { b } else {
+  return }` (the first `else` belongs to the `if`).
 
 ## 3. Type system
 
@@ -383,7 +410,7 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 1. Passing it by value to a function or method parameter.
 2. Returning it, or yielding it as a block's or `break`'s value.
 3. Moving it into a struct, enum, array, tuple, or closure capture (the containing value then carries the obligation).
-4. Destructuring it with a `let` or `match` pattern (or an `if e is PAT` / `while e is PAT` test that binds) that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
+4. Destructuring it with a `let` or `match` pattern (or an `if e is PAT` / `while e is PAT` test or a `let PAT = e else` that binds) that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
 5. Assigning it to a `var` place whose previous value has been consumed (moved-out).
 
 ### 4.2 Errors
