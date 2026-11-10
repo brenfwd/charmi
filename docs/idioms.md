@@ -299,7 +299,8 @@ let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(ConnError.Proto
 ```
 
 The `else` block must leave (`return`, `break`, `continue`; T053).  On a linear enum whose other variant carries a
-linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L014 otherwise).
+linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L014 otherwise);
+`other` is the whole value, so this reads best when the enum has a consuming method (`close`, `deinit`).
 
 *Why:* the main path stays unindented; the exit is visible at the end of the line.
 

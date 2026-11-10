@@ -176,8 +176,9 @@ let Opened.Ok(c) = open(path) else |other| { other.close()  return }
   annotation types the value, as for a plain `let`: `let Some(n): ?u32 = parse(s) else { return }`.
 - **Linear payloads** (L014, as for `is`): when the pattern binds, a linear enum scrutinee is consumed, and a variant
   the pattern does not name that carries a linear payload would be dropped by the `else`.  Name it: `else |other| { ..
-  }` binds the value that did not match (the scrutinee's type) in the block, where it must be consumed like any
-  binding (L001); or use `match`.
+  }` binds the value that did not match in the block, where it must be consumed like any binding (L001); or use
+  `match`.  `other` has the scrutinee's whole type (there is no narrowing: a `match other` still lists the variant
+  that matched), so it suits an enum with a consuming method (`other.close()`).
 - For options, `opt ?? return ..` stays the shorter spelling; `let .. else` is for any other pattern.
 - The value of a `let .. else` may itself be an `if` with an `else`: `let Some(x) = if c { a } else { b } else {
   return }` (the first `else` belongs to the `if`).

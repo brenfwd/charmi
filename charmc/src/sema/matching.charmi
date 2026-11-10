@@ -204,7 +204,7 @@ fn exhaustive_in(
                 let sp = *(pat_spans.get(ai) ?? return Err(Abort.Internal))
                 let m = ck.ds().text("this `else` never runs: the pattern of the `let` matches every value")?
                 let l = ck.ds().text("never runs")?
-                let h = ck.ds().text("write a plain `let` without the `else` (decisions D-1640)")?
+                let h = ck.ds().text("write a plain `let` without the `else`; to test an option or a result, name the variant: `let Some(x) = e else { .. }`")?
                 ps.error(ck, "T023", m, sp, l, Some(h))?
             }
             spans.clear()  // an always-true test is not diagnosed (D-1630)
@@ -212,7 +212,13 @@ fn exhaustive_in(
         for sp in spans.as_slice() {
             let m = ck
                 .ds()
-                .text("unreachable `match` arm: the arms before it match every value it matches")?
+                .text(
+                    if origin == 0 {
+                        "unreachable `match` arm: the arms before it match every value it matches"
+                    } else {
+                        "unreachable alternative: the alternatives before it match every value it matches"
+                    },
+                )?
             let l = ck.ds().text("unreachable pattern")?
             let h = ck
                 .ds()
@@ -458,6 +464,9 @@ fn let_else_value(
 ) Abort!ExprId {
     ls.let_names.clear()
     let r = first ?? return expr.err_expr(ck, sp)
+    for p in ls.hpats.as_slice() {
+        if pattern_has_error(&ck.hir, Some(p))? { return expr.err_expr(ck, sp) }  // no N001 cascade later
+    }
     var i = r.start
     while i < r.start +% r.len {
         let pe = *(bc.pat_entries.get(i as usize) ?? return Err(Abort.Internal))
@@ -499,8 +508,12 @@ fn let_else_tuple(
 }
 
 /// The `else` block of a `let .. else` (D-1640): it must leave the scope (T053).
-fn let_else_block(ck: &mut Checker, bc: &mut BodyChecker, body_node: NodeId) Abort!ExprId {
-    let body = check_expr(ck, bc, body_node, None)?
+fn let_else_block(ck: &mut Checker, bc: &mut BodyChecker, body_node: NodeId, ls: &mut MatchLists) Abort!ExprId {
+    let mark = bc.let_else_hidden.len()
+    for pe in ls.let_names.as_slice() { oom(bc.let_else_hidden.push(pe.name))? }
+    let r = check_expr(ck, bc, body_node, None)
+    bc.let_else_hidden.truncate(mark)
+    let body = r?
     let bt = ps.ety(ck, body)
     if is_never(bt) or is_err(bt) { return Ok(body) }
     let bsp = ck.ast.span(body_node) ?? return Err(Abort.Internal)
@@ -510,7 +523,7 @@ fn let_else_block(ck: &mut Checker, bc: &mut BodyChecker, body_node: NodeId) Abo
     let h = ck
         .ds()
         .text(
-            "end it with `return ..`, `break` or `continue`; to use a default value instead, write `let x = e ?? default` or a `match`",
+            "end it with `return ..`, `break` or `continue`; to go on with a fallback value instead, use a `match` (or `opt ?? default` for an option)",
         )?
     ps.error(ck, "T053", msg, bsp, l, Some(h))?
     expr.err_expr(ck, bsp)
@@ -725,7 +738,7 @@ fn match_arms(
                 if is_err(bt) { arm_err = true } else { found = Some(bt) }
             } else {
                 if first_bound is Some(b) and b.len > 0 { ls.else_binds = true }
-                body = let_else_block(ck, bc, body_node)?
+                body = let_else_block(ck, bc, body_node, ls)?
             }
         } else { match test_result {
             Some(tr) => { body = stmts.test_value(ck, bc, body_node, tr)? },
@@ -1025,6 +1038,29 @@ fn pat_irrefutable(ck: &Checker, p0: PatId) bool {
 /// the pattern does not name when that variant carries a linear payload.
 fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLists) Abort!void {
     let n = ck.ts.enum_variant_count(mty)
+    if n == 0 and ls.origin == 3 and is_linear_ty(ck, mty) {
+        // A tuple or struct of linear values (`let (.Ok(a), .Ok(b)) = t else`): a value that does not match is dropped.
+        var total = true
+        var i: usize = 0
+        while i +% 1 < ls.alts_all.len() {
+            if not pat_irrefutable(ck, *(ls.alts_all.get(i) ?? break)) { total = false }
+            i = i +% 1
+        }
+        if total { return Ok() }
+        let ssp = ps.espan(ck, scrut)
+        let sp = (ls.arms.get(ls.arms.len() -% 1) ?? return Err(Abort.Internal)).span
+        state.say(ck, "`")?
+        state.say_source(ck, ssp)?
+        state.say(ck, "` is consumed by this `let .. else`, but its linear parts would be dropped when it does not match")?
+        let msg = state.take(ck)?
+        let l = ck.ds().text("the `else` path drops it")?
+        let h = ck
+            .ds()
+            .text(
+                "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every case",
+            )?
+        return ps.error(ck, "L014", msg, sp, l, Some(h))
+    }
     if n == 0 or n > 63 or not is_linear_ty(ck, mty) { return Ok() }
     // The patterns of the pattern arm (the last arm is the `_` of the `else` path).
     let last = ls.alts_all.len() -% 1
