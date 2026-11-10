@@ -94,6 +94,7 @@ function acceptable(k: LexToken, t: TmToken): boolean {
         "keyword.other.test.",
         "storage.modifier.inline.",
         "storage.modifier.destructure.",
+        "keyword.operator.is.",
       );
     case "int":
       return lastIs(t, "constant.numeric.integer.", "entity.name.type.numeric.");

@@ -835,7 +835,8 @@ class GenericsTest(ServerTest):
     def test_type_parameter_tokens(self):
         legend = self.legend
         self.assertEqual(legend.index("typeParameter"), 11)  # appended: older indices unchanged
-        self.assertEqual(legend[-1], "interface")  # phase 4g appended after it
+        self.assertEqual(legend.index("interface"), 12)  # phase 4g appended after it
+        self.assertEqual(legend[-1], "keyword")  # phase 11d (the contextual `is`) after that
         self.assertEqual(legend.index("operator"), 10)
         found = [f"{offset_to_pos(GENERICS, s)['line']}:{GENERICS[s:e]}"
                  for (s, e, t) in self.d.tokens(legend) if t == "typeParameter"]
