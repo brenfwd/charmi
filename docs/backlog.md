@@ -213,6 +213,9 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
 * W002 does not cover function parameters named like an alias (the common case); parameters are bound in declare_fns / entry, not
   through `pat_support.scope_define`.  The T018 help for an all-constructor `match` does not say that a typed arm fixes it.
 
+* A hand-back closure bound by a pattern (`Err((_, f)) => f()`) cannot be called when it mutates its captures (T006); `var g = f; g()` stays in
+  examples/minecraft (9 sites).  A `var` binding in patterns (`Err((_, var f))`) would remove it.
+
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
 - An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14
