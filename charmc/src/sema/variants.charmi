@@ -338,6 +338,7 @@ fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Ab
     let sp = coerce.hspan(ck, h)
     match ck.ts.lift_of(p, src) {
         Some(l) => {
+            check_lift_visible(ck, p, l.variant, sp)?
             if types.variant_payload(&ck.ts, p, l.variant).is_some() {
                 return coerce.mk_make_enum(ck, p, sp, l.variant, Some(h))
             }
@@ -369,6 +370,57 @@ fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Ab
     coerce.coerce(ck, bc, h, Some(p))
 }
 
+/// The function type a constructor passed to `map` / `map_err` is checked
+/// against (D-1651): `opt.map(Some)` is `fn(T) ?T`; `r.map_err(.V)` takes
+/// `V` from the enclosing function's error enum.  None: no hint.
+fn map_fn_hint(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    a0: NodeId,
+    name: []u8,
+    st: TypeId,
+) Abort!?TypeId {
+    let n = helpers.unparen(&ck.ast, ast.NodeId { i: a0 })
+    let kind = match ck.ast.get(n) { Some(x) => x.kind, None => return Ok(None) }
+    var hit_k = types.SOME_VARIANT
+    let is_err = mem.eql(u8, name, "map_err")
+    if types.is_result(&ck.ts, st) { hit_k = if is_err { types.ERR_VARIANT } else { types.OK_VARIANT } }
+    let in_t = types.variant_payload_mk(ck.ts(), st, hit_k)? ?? return Ok(None)
+    match kind {
+        ast.Kind.Name(nm) => {
+            if not mem.eql(u8, ck.ast.name(nm.ident), "Some") { return Ok(None) }
+            if not is_builtin_variant(ck, bc, "Some")? { return Ok(None) }
+            let opt = layout_checks.option_of(ck, in_t)?
+            let ps: [1]TypeId = [in_t]
+            return Ok(Some(ck.ts().fn_type(ps[0..1], opt, false, false)?))
+        },
+        ast.Kind.DotName(d) => {
+            if not is_err { return Ok(None) }
+            let s = d.ident ?? return Ok(None)
+            let ret = trycoalesce.hfn_ret(ck, bc)
+            if not types.is_result(&ck.ts, ret) { return Ok(None) }
+            let e = targ(ck, ret, 1)
+            if ck.ts.enum_of(e).is_none() or ck.ts.variant_index(e, ck.ast.name(s)).is_none() { return Ok(None) }
+            let ps: [1]TypeId = [in_t]
+            return Ok(Some(ck.ts().fn_type(ps[0..1], e, false, false)?))
+        },
+        _ => Ok(None),
+    }
+}
+
+/// N007 when a lift into variant `k` of `e` builds a variant this module
+/// may not name (D-089, D-1650).
+pub fn check_lift_visible(ck: &mut Checker, e: TypeId, k: u32, sp: Span) Abort!void {
+    var nb = List(u8).init(ck.alloc)
+    errdefer nb.deinit()
+    if ck.ts.enum_of(e) is Some(en) and en.variants.get(k as usize) is Some(v) {
+        oom(nb.extend_from_slice(ck.ts.text(v.name)))?
+    }
+    let r = visibility.check_variant_visible(ck, e, nb.as_slice(), sp)
+    nb.deinit()
+    r
+}
+
 /// `(param, ret)` of an expected function type with one parameter.
 fn expected_fn(ck: &mut Checker, expected: ?TypeId) ?(TypeId, TypeId) {
     let x = expected ?? return None
@@ -388,7 +440,11 @@ pub fn ctor_value(
     p: TypeId,
     sp: Span,
 ) Abort!ExprId {
-    let (v, cfn, pref) = closures.ctor_closure(ck, bc, p, et, sp)?
+    say(ck, "`")?
+    say_variant_display(ck, et, k)?
+    say(ck, "` as a function")?
+    let tname = take(ck)?
+    let (v, cfn, pref) = closures.ctor_closure(ck, bc, p, et, sp, tname)?
     let val = variant_value(ck, et, k, Some(pref), sp)?
     let nostmts: [0]StmtId = []
     let body = mk_block(ck, et, sp, nostmts[0..0], val)?
@@ -543,7 +599,11 @@ pub fn check_builtin_ctor(
         say(ck, if is_result { "MyError!u32" } else { "?u32" })?
         say(ck, " = ")?
         say(ck, name)?
-        say(ck, "`, or write a closure (decisions D-1651)")?
+        say(ck, "`, or write a closure: `fn || (x: u32) ")?
+        say(ck, if is_result { "MyError!u32" } else { "?u32" })?
+        say(ck, " { ")?
+        say(ck, name)?
+        say(ck, "(x) }` (decisions D-1651)")?
         let hp = take(ck)?
         report(ck, "T018", m, sp, l, Some(hp))?
         return expr.err_expr(ck, sp)
@@ -1524,7 +1584,8 @@ pub fn check_map(
         v = coerce.use_value(ck, bc, v)?
     }
     let a0 = arg(ck, args, 0)
-    var fh = coerce.check_expr(ck, bc, a0, None)?
+    let hint = map_fn_hint(ck, bc, a0, name, st)?
+    var fh = coerce.check_expr(ck, bc, a0, hint)?
     let fty0 = coerce.hty(ck, fh)
     if core.is_err(fty0) { return expr.err_expr(ck, esp) }
     if fty0 == types.NEVER {

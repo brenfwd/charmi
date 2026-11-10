@@ -158,7 +158,7 @@ pub fn check_try(
         } else if not core.is_err(ret) and
             not (types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t) and
             not lifts_into(ck, ret, err_t, &mut lift) {
-            if types.is_result(&ck.ts, ret) and handback_error(ck, err_t, vt, q_span)? {
+            if types.is_result(&ck.ts, ret) and handback_error(ck, err_t, vt, q_span, source_is(ck, q_span, "try"))? {
                 return expr.err_expr(ck, span)
             }
             let ret_e = if types.is_result(&ck.ts, ret) { type_arg(ck, ret, 1) } else { core.ERR }
@@ -309,17 +309,85 @@ pub fn markable_enum(ck: &mut Checker, t: TypeId) bool {
 /// The help of a T001 for an `err_t` that does not lift into the enum `e`
 /// (D-1650).
 pub fn say_from_help(ck: &mut Checker, e: TypeId, err_t: TypeId) Abort!void {
+    if ck.ts.error_set_of(err_t).is_some() {
+        state.say(ck, "the inferred set `")?
+        say_user_ty(ck, err_t)?
+        state.say(ck, "` cannot be named in `@from`: convert it with `.map_err(..)` or a `match`, or declare this function with `!U` to infer a set that widens it (decisions D-124, D-1650)")?
+        return Ok()
+    }
+    if ck.ts.kind(err_t) is Ty.Tuple(_) {
+        // A hand-back error `(E2, T)`: the call gives its argument back.
+        state.say(ck, "`")?
+        say_user_ty(ck, err_t)?
+        state.say(ck, "` is a hand-back error, which `@from` never lifts: handle it with `match` (or `if r is Err((e, back))`), ")?
+        state.say(ck, "or call the plain form that does not hand the value back (`push(x)?` for `try_push(x)?`), whose error lifts (decisions D-1650)")?
+        return Ok()
+    }
+    // A variant already holding `err_t`: name it.
+    var vname: ?Text = None
+    if ck.ts.enum_of(e) is Some(en) {
+        for v in en.variants.as_slice() {
+            if v.payload is Some(p) and p == err_t and vname.is_none() { vname = Some(v.name) }
+        }
+    }
+    if vname is Some(n) {
+        state.say(ck, "add `@from` before the variant `")?
+        state.say_ts_text(ck, n)?
+        state.say(ck, "(")?
+        say_user_ty(ck, err_t)?
+        state.say(ck, ")` of `")?
+        say_user_ty(ck, e)?
+        state.say(ck, "` to lift it, or convert the error with `.map_err(")?
+        say_user_ty(ck, e)?
+        state.say(ck, ".")?
+        state.say_ts_text(ck, n)?
+        return state.say(ck, ")` (decisions D-1650)")
+    }
     state.say(ck, "mark a variant of `")?
-    state.say_short_ty(ck, e)?
+    say_user_ty(ck, e)?
     state.say(ck, "` with `@from(")?
-    state.say_short_ty(ck, err_t)?
+    say_user_ty(ck, err_t)?
     state.say(ck, ")` to lift it, or convert the error with `.map_err(..)` (decisions D-1650)")
+}
+
+/// The type `t` as the user writes it: module qualifiers (`std.mem.`) left
+/// out, an inferred set by its name (`parse.Error`).
+pub fn say_user_ty(ck: &mut Checker, t: TypeId) Abort!void {
+    if ck.ts.error_set_of(t).is_some() { return state.say_short_ty(ck, t) }
+    var w = List(u8).init(ck.alloc)
+    errdefer w.deinit()
+    types.write_type(&ck.ts, t, &mut w)?
+    let s = w.as_slice()
+    var i: usize = 0
+    while i < s.len {
+        let c = *(s.get(i) ?? break)
+        let prev_ident = i > 0 and is_ident_byte(*(s.get(i -% 1) ?? &0))
+        if c >= 97 and c <= 122 and not prev_ident {
+            var j = i
+            while j < s.len and is_ident_byte(*(s.get(j) ?? &0)) { j = j +% 1 }
+            if j < s.len and *(s.get(j) ?? &0) == 46 {
+                i = j +% 1  // `std.` / `mem.`: a module qualifier
+                continue
+            }
+            state.say(ck, s.slice(i, j) ?? "")?
+            i = j
+            continue
+        }
+        state.say(ck, s.slice(i, i +% 1) ?? "")?
+        i = i +% 1
+    }
+    w.deinit()
+    Ok()
+}
+
+fn is_ident_byte(c: u8) bool {
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
 }
 
 /// L006 for `?` on a hand-back error `(E, T)!R` with a linear part in a
 /// function whose error type differs (D-1650): the error never lifts, and
 /// returning it would drop what it hands back.  True when reported.
-fn handback_error(ck: &mut Checker, err_t: TypeId, vt: TypeId, q_span: Span) Abort!bool {
+fn handback_error(ck: &mut Checker, err_t: TypeId, vt: TypeId, q_span: Span, is_try: bool) Abort!bool {
     let el = match ck.ts.kind(err_t) {
         Ty.Tuple(el) => el,
         _ => return Ok(false),
@@ -336,16 +404,16 @@ fn handback_error(ck: &mut Checker, err_t: TypeId, vt: TypeId, q_span: Span) Abo
     }
     let b = back ?? return Ok(false)
     let mk = vectors.buf_mark(ck)
-    state.say(ck, "`?` would drop the `")?
-    state.say_short_ty(ck, b)?
+    state.say(ck, if is_try { "`try` would drop the `" } else { "`?` would drop the `" })?
+    say_user_ty(ck, b)?
     state.say(ck, "` that the error of `")?
-    state.say_short_ty(ck, vt)?
+    say_user_ty(ck, vt)?
     state.say(ck, "` hands back")?
     let msg = vectors.buf_take_from(ck, mk)
     let label = txt(ck, "hand-back error cannot be returned here")?
     let mk3 = vectors.buf_mark(ck)
     state.say(ck, "handle the error with `match` (or `if r is Err((e, back))`) and consume the `")?
-    state.say_short_ty(ck, b)?
+    say_user_ty(ck, b)?
     state.say(ck, "`; `@from` lifts an error type itself, never a hand-back tuple (decisions D-1650)")?
     let help = vectors.buf_take_from(ck, mk3)
     control.error(ck, "L006", msg, q_span, label, help)?
@@ -385,6 +453,7 @@ fn check_try_arms(
             if lift is Some(l) {
                 // `Err(E.V(x))`, or `Err(E.V)` for a payload-free variant (D-1650).
                 let ret_e = type_arg(ck, ret, 1)
+                variants.check_lift_visible(ck, ret_e, l.variant, q_span)?
                 let has_payload = types.variant_payload(&ck.ts, ret_e, l.variant).is_some()
                 let pl: ?HId = if has_payload { Some(err_val) } else { None }
                 err_val = builtins.mk_make_enum(ck, ret_e, q_span, l.variant, pl)?
