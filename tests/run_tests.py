@@ -126,8 +126,11 @@ except ImportError:  # imported as tests.run_tests
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
 
-DEFAULT_COMPILE_TIMEOUT = 120.0
-DEFAULT_RUN_TIMEOUT = 10.0
+# CHARMI_TIMEOUT_SCALE (default 1) multiplies both: the timeouts catch hangs, not slowness, and a gate on a busy
+# host (several CI runs side by side) sets it so load is not reported as a hang (D-1478).
+TIMEOUT_SCALE = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
+DEFAULT_COMPILE_TIMEOUT = 120.0 * TIMEOUT_SCALE
+DEFAULT_RUN_TIMEOUT = 10.0 * TIMEOUT_SCALE
 
 # How much compiler/program output to show for a failing test.
 MAX_DETAIL_LINES = 60
@@ -2255,7 +2258,8 @@ def main(argv: list[str]) -> int:
             if c.kind == "run" and not c.multi:
                 opts.cache_twice_debug = c.name
                 break
-    jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
+    # CHARMI_TEST_JOBS: the default when -j is not given (a gate running beside another one lowers it, D-1478)
+    jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or 0) or os.cpu_count() or 1)
     server_tmp = None
     try:
         return run_main(args, opts, cases, jobs)

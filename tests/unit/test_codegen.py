@@ -19,8 +19,6 @@ import unittest
 
 from tests import compiler
 
-import llvmlite.binding as llvm
-
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

@@ -64,7 +64,7 @@ ROOT = os.path.dirname(HERE)
 COMPILER = []  # set by main: HEAD's charmc (tests/compiler.py)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
-TIMEOUT = 300
+TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # D-1478
 
 # Extra `build` flags; each build of an example must print the expected output.
 VARIANTS = [[], ["-O2"], ["-Os"], ["-g"], ["-O2", "-g"]]
