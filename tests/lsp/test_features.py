@@ -2845,3 +2845,42 @@ class Phase11bSugarTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
             c.close()
+
+
+EQUALITY_PROGRAM = """\
+const Op = enum(u8) { Add = 1, Sub = 2, Mul }
+
+fn same(a: Op, b: Op) bool { a == b }
+
+fn word(s: []u8, o: ?u32) bool { s == "fn" and o == Some(3) }
+
+pub fn main() i32 {
+    let m = Op.Mul as u8
+    let back = Op.try_from(m)
+    if same(Op.Add, Op.Sub) or word("x", None) { return 1 }
+    if back == Some(Op.Mul) { return 0 }
+    2
+}
+"""
+
+
+class Phase11hEqualityTest(unittest.TestCase):
+    """D-1670, D-1671: `==` on enums, options and slices and the explicit discriminants check without errors;
+    hover on a variant shows its discriminant, on the cast result its type."""
+
+    def test_equality_checks_and_hovers(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("equality.charmi")
+            diags = c.open(uri, EQUALITY_PROGRAM)
+            self.assertEqual([d for d in diags if d.get("severity") == 1], [], diags)
+            line, ch = find(EQUALITY_PROGRAM, "Sub = 2")
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn("Op.Sub = 2", h)
+            line, ch = find(EQUALITY_PROGRAM, "back =")
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn("let back: ?Op", h)
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()

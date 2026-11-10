@@ -37,6 +37,7 @@ import sema.state.say_text
 import sema.state.say_ty
 import sema.state.take
 import sema.state.txt
+import sema.static_paths
 import std.collections.List
 import std.mem
 import types
@@ -631,6 +632,7 @@ fn enum_body(
     let r2 = payloads(ck, et, kept, m.env)
     _ = ck.defining().remove(&et)
     r2?
+    discriminants(ck, et, en, kept)?
     send.send_sync_attrs(ck, et, en.attrs, m.module, m.env)?
     let (_, pre, _, _) = flags_of(ck, et)
     ck.ts().set_flag(et, NominalFlag.KindComplete, not pre)
@@ -681,6 +683,163 @@ fn variants(
         }
         nb.deinit()
         r?
+    }
+    Ok()
+}
+
+fn say_i128(ck: &mut Checker, v: i128) Abort!void {
+    let b = types.discr_bound(v)
+    if b.neg { say(ck, "-")? }
+    state.say_u64(ck, b.mag.truncate(u64))
+}
+
+/// `A = 5` (D-1671): evaluates the discriminants of the variants of `et`
+/// and stores them; T056 for a value that does not fit the tag type, one
+/// used twice, a non-constant one, or an `= N` where it makes no sense.
+/// A variant without `= N` is the previous one plus 1, the first is 0.
+fn discriminants(ck: &mut Checker, et: TypeId, en: ast.EnumType, kept: &List(ast.NodeId)) Abort!void {
+    var any = false
+    var k: usize = 0
+    while k < kept.len() {
+        let vid = *(kept.get(k) ?? break)
+        k = k +% 1
+        if ck.ast.get(vid) is Some(n) and n.kind is Kind.VariantDecl(v) and v.discr.is_some() {
+            any = true
+        }
+    }
+    if not any { return Ok() }
+    let tag = types.tag_type_of(&ck.ts, et)
+    var vals = List(i128).init(ck.alloc)
+    var names = List(Text).init(ck.alloc)
+    var firsts = List(Span).init(ck.alloc)
+    let r = discriminants_in(ck, et, en, kept, tag, &mut vals, &mut names, &mut firsts)
+    firsts.deinit()
+    names.deinit()
+    vals.deinit()
+    r
+}
+
+fn has_payload(ck: &Checker, et: TypeId) bool {
+    var i: u32 = 0
+    let n = types.variant_count(&ck.ts, et)
+    while i < n {
+        if types.variant_payload(&ck.ts, et, i).is_some() { return true }
+        i = i +% 1
+    }
+    false
+}
+
+fn discriminants_in(
+    ck: &mut Checker,
+    et: TypeId,
+    en: ast.EnumType,
+    kept: &List(ast.NodeId),
+    tag: TypeId,
+    vals: &mut List(i128),
+    names: &mut List(Text),
+    firsts: &mut List(Span),
+) Abort!void {
+    var next: i128 = 0
+    var k: usize = 0
+    while k < kept.len() {
+        let vid = *(kept.get(k) ?? break)
+        let kk = u32.try_from(k) ?? return Err(Abort.Internal)
+        k = k +% 1
+        let v = match ck.ast.get(vid) {
+            Some(n) => match n.kind {
+                Kind.VariantDecl(v) => v,
+                _ => return Err(Abort.Internal),
+            },
+            None => return Err(Abort.Internal),
+        }
+        var val = next
+        var at = v.name_span
+        if v.discr is Some(dn) {
+            at = expr.node_span(ck, dn)
+            if en.tag_ty.is_none() {
+                say(ck, "`")?
+                state.say_sym(ck, v.name)?
+                say(ck, "` has a discriminant but `")?
+                say_ty(ck, et)?
+                say(ck, "` has no tag type")?
+                let msg = take(ck)?
+                err(ck, "T056", msg, at, "no tag type to hold it", "write `enum(u8) { .. }`: the tag type says how wide the discriminants are (decisions D-1671)")?
+                return Ok()
+            }
+            if has_payload(ck, et) {
+                say(ck, "`")?
+                state.say_sym(ck, v.name)?
+                say(ck, "` has a discriminant, but `")?
+                say_ty(ck, et)?
+                say(ck, "` has variants with payloads")?
+                let msg = take(ck)?
+                err(ck, "T056", msg, at, "only for an enum without payloads", "discriminants number the variants of an enum without payloads; drop the `= N`, or the payloads (decisions D-1671)")?
+                return Ok()
+            }
+            match static_paths.const_int_of(ck, dn, None, Some(et))? {
+                Some(x) => { val = x },
+                None => {
+                    say(ck, "the discriminant of `")?
+                    state.say_sym(ck, v.name)?
+                    say(ck, "` is not a constant integer")?
+                    let msg = take(ck)?
+                    err(ck, "T056", msg, at, "not a constant", "write an integer literal or a constant (`const OP_ADD: u8 = 1`) (decisions D-1671)")?
+                    return Ok()
+                },
+            }
+        }
+        if not types.int_contains(&ck.ts, tag, types.discr_bound(val)) {
+            say(ck, "discriminant ")?
+            say_i128(ck, val)?
+            say(ck, " does not fit the tag type `")?
+            say_ty(ck, tag)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            say(ck, "does not fit `")?
+            say_ty(ck, tag)?
+            say(ck, "`")?
+            let label = take(ck)?
+            var help: []u8 = "widen the tag type (`enum(u16) { .. }`) or use a smaller value (decisions D-1671)"
+            if v.discr.is_none() {
+                help = "this variant follows one with the largest value of the tag type: give it an explicit `= N`, or widen the tag type (decisions D-1671)"
+            }
+            let h = txt(ck, help)?
+            let lt = label
+            state.error_full(ck, "T056", msg, Some(at), lt, &expr.NO_LABELS, &expr.NO_NOTES, Some(h))?
+            return Ok()
+        }
+        var j: usize = 0
+        while j < vals.len() {
+            if *(vals.get(j) ?? break) == val {
+                let other = *(names.get(j) ?? break)
+                let osp = *(firsts.get(j) ?? break)
+                say(ck, "discriminant ")?
+                say_i128(ck, val)?
+                say(ck, " is used by both `")?
+                say_text(ck, other)?
+                say(ck, "` and `")?
+                state.say_sym(ck, v.name)?
+                say(ck, "`")?
+                let msg = take(ck)?
+                say(ck, "`")?
+                say_text(ck, other)?
+                say(ck, "` has it too")?
+                let sl = take(ck)?
+                let slt = sl
+                let sec = [Label { span: osp, message: slt }]
+                let lt = txt(ck, "already used")?
+                let h = txt(ck, "give each variant its own value: a variant without `= N` is the previous one plus 1 (decisions D-1671)")?
+                state.error_full(ck, "T056", msg, Some(at), lt, &sec, &expr.NO_NOTES, Some(h))?
+                return Ok()
+            }
+            j = j +% 1
+        }
+        let vname = state.sym_text(ck, v.name)?
+        oom(vals.push(val))?
+        oom(names.push(vname))?
+        oom(firsts.push(v.name_span))?
+        ck.ts().set_variant_discr(et, kk, val)?
+        next = val +% 1
     }
     Ok()
 }
