@@ -408,10 +408,9 @@ else
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
-    # Phase 7c (decisions D-440): every run, reject and test case judged twice, the
-    # second build from the build cache (spec 8.7), at -O0 (plus one run case with
-    # -g): a hit must report exactly what a miss reports.
-    start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py --cache-twice -j "$jobs"
+    # Phase 7c (decisions D-440) judged every case twice, the second build from the build cache (spec 8.7).  charmc
+    # has no build cache yet (D-625, backlog), so that stage compared a compile with itself; it returns with the
+    # cache (`tests/run_tests.py --cache-twice`).
     # Phase 6h (decisions D-386): every run program linked for aarch64 Linux
     # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
     # qemu-user (each part skipped, saying so, when its tool is missing).
@@ -474,7 +473,7 @@ done
 if [ -n "$charmc_later" ]; then
     start charmc_build "charmc-build" sh tools/ci_charmc.sh build
     report charmc_build
-    start charmc "charmc" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+    start charmc "charmc" env CHARMI_CHARMC_FULL_TIER=1 sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
     report charmc
 fi
 

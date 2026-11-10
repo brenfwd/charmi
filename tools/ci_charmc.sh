@@ -46,10 +46,12 @@ check)
     charmc=$(uv run python tests/compiler.py)
     # charmc's own test blocks, -O0, with the LLVM link words charmc-build uses (std.llvm, phase 8w)
     step timeout 900 "$charmc" test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
-    step uv run python tests/run_tests.py
+    # The corpus and the examples: in the full tier the parallel `corpus` and `examples` stages already ran them
+    # with this charmc (CHARMI_CHARMC_FULL_TIER=1), so only the charmc-only tier runs them here.
+    [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python tests/run_tests.py
     # the token / AST / module / CIR dumps of the corpus against tests/charmc/goldens.txt (D-1476)
     step uv run python tests/charmc/golden.py
-    step uv run python examples/check.py
+    [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
     # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)
     step uv run python tests/charmc/tooling.py
     exit $status

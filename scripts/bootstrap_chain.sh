@@ -46,12 +46,20 @@ extract() {
     git -C "$ROOT" archive "$1" | tar -x -C "$2"
 }
 
+# Links are cached in CHARMI_CHAIN_LINKS (default OUT/links); several worktrees may share one directory: a
+# link is built under a per-link lock and appears only when complete.
+links=${CHARMI_CHAIN_LINKS:-$out/links}
+mkdir -p "$links" || exit 2
 prev=""
 first=1
 for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
     sha=$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}") || {
         echo "chain: unknown ref $ref (a shallow or --no-tags clone? run git fetch --tags)" >&2; exit 1; }
-    d=$out/links/$sha
+    d=$links/$sha
+    if [ ! -x "$d/charmc" ]; then
+        exec 8>"$links/$sha.lock"
+        flock 8
+    fi
     if [ -x "$d/charmc" ]; then
         echo "chain: $ref ($sha) cached"
     else
@@ -63,16 +71,18 @@ for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
             (cd "$src" && LC_ALL=C TZ=UTC $scope timeout 1800 uv run --quiet python tests/charmc/build.py) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: charmi0 failed to build charmc" >&2; exit 1; }
             built=$(grep -o 'build/charmc/[0-9a-f]*/charmc' "$d/build.log" | tail -1)
-            cp "$src/$built" "$d/charmc" || exit 1
+            cp "$src/$built" "$d/charmc.part" || exit 1
         else
             # shellcheck disable=SC2086
             (cd "$src/charmc" && $scope timeout 1800 env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
-                LC_ALL=C TZ=UTC "$prev" build src/main.charmi -O0 --stdlib "$src/std" -o "$d/charmc" $link_words) \
+                LC_ALL=C TZ=UTC "$prev" build src/main.charmi -O0 --stdlib "$src/std" -o "$d/charmc.part" $link_words) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: the previous link failed to build it" >&2; exit 1; }
         fi
+        mv "$d/charmc.part" "$d/charmc" || exit 1
         rm -rf "$src"
         echo "chain: $ref ($sha) built in $(($(date +%s) - t0)) s"
     fi
+    exec 8>&-
     prev=$d/charmc
     first=""
 done
