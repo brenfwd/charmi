@@ -12,9 +12,10 @@ The language itself is defined by the spec (`docs/spec.md`); deviations and
 gap-filling rules live in `docs/decisions.md`. When this file and the code
 disagree, fix one of them in the same change.
 
-Python 3.12, standard library + `llvmlite` only. Dependencies are managed with
-**uv** (`uv sync`, `uv run ...`). No parser generators, no `eval`, no dynamic
-attribute tricks: the structure must port line by line to Charmi later.
+charmi0 was Python 3.12, standard library + `llvmlite` only, written so that its
+structure ports line by line to Charmi (it did); charmc is Charmi on std and
+LLVM-C (`std.llvm`). The test drivers (tests/*.py, examples/check.py) are Python,
+run with **uv** (`uv run python tests/run_tests.py ...`). No parser generators.
 
 ## Pipeline and module APIs
 
@@ -2904,7 +2905,7 @@ charmc check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--s
 charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
 charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
 charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
-python -m charmc cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
+charmc cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
 ```
 
 `cache` is dispatched like `fmt`, before `parse_args`, to
