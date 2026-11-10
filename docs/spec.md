@@ -1379,15 +1379,17 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 
 ### Phase 12: The build tool
 
-A first-party build tool as pleasant as Cargo (user request 2026-11-10; draft: an independent review will be folded in). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), and caches that never change what a command reports (8.7). It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes and reserved numbers: `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
+A first-party build tool as pleasant as Cargo (user request 2026-11-10; an independent review folded in, decisions D-2001). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), caches that never change what a command reports (8.7), and no code from a dependency running at build time. The first measure of success is latency: an unchanged `check` or `build` reuses the whole compile, and an edited one re-checks only what changed. It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes, reserved numbers and the defaults chosen for the user's questions (the tool's name, minimal version selection, registry hosting): `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
 
-- [ ] 12a. The build cache of 8.7 in `charmc`: whole compiles and objects reused while every input is unchanged, `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
-- [ ] 12b. A friendly front command `charmi`: `new`, `init`, `add`, `remove`, `tree`, `clean`, editing `charmi.toml` with its formatting kept.
-- [ ] 12c. Profiles (`[profile.dev]`, `[profile.release]`, `--release`) instead of flags.
-- [ ] 12d. Workspaces: several packages with one lock, one cache and one build directory.
-- [ ] 12e. Features and optional dependencies, additive and visible in the lock.
-- [ ] 12f. Version resolution across the graph (the first decision: PubGrub or minimal version selection), with conflict explanations in the user's terms.
-- [ ] 12g. A registry: `publish`, fetch by name and version, `install`.
-- [ ] 12h. `charmi doc`: static HTML documentation from doc comments, examples run as tests.
-- [ ] 12i. A build hook (`build.charmi`) for code generation and C sources, with declared inputs so the cache stays exact.
-- [ ] 12j. Runners and everyday UX: `bench`, `fuzz`, `watch`, `vendor`, dependency audit, cross-compilation targets.
+- [ ] 12a. Build cache I: the `obj` and `build` namespaces of 8.7 in `charmc` (whole compiles and objects reused while every input is unchanged), `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
+- [ ] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
+- [ ] 12c. The `charmi` command: `--version`, `new`, `init`, `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `target/`.
+- [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, `--release`, `-O1`, `-O3`) instead of flags.
+- [ ] 12e. Workspaces: several packages with one lock, one cache and one build directory.
+- [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
+- [ ] 12g. Minimal version selection, registry dependencies from a static index, `outdated`, `vendor`, `--locked`.
+- [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
+- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
+- [ ] 12j. `charmi doc`: static HTML documentation from doc comments, examples run as tests.
+- [ ] 12k. `publish` with a public-API diff that enforces semver, signatures, `install`.
+- [ ] 12l. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
