@@ -1347,7 +1347,7 @@ Moved on 2026-11-01: the Minecraft server that was planned here as a benchmark w
 
 ### Phase 11: Ergonomics
 
-Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8). It fixes the language and std friction measured on two real programs, the Minecraft server (`docs/ergonomics-minecraft.md`) and charmc itself (`docs/ergonomics-charmc.md`), in the order of the combined ranking in `docs/backlog.md` "Language ergonomics". Each slice passes CLAUDE.md's ergonomics gate: a design note with the comparison to other languages, readable diagnostics, before/after counts on charmc, std and `examples/minecraft`, formatter and language-server support, and an ergonomics review. A slice that charmc's own source uses cuts a `charmc-seed-N` first (`docs/bootstrap.md`). Index, dependencies, sizes and reserved numbers: `docs/checklists/phase11-ergonomics.md`; one checklist per slice beside it.
+Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8). It fixes the language and std friction measured on two real programs, the Minecraft server (`docs/ergonomics-minecraft.md`) and charmc itself (`docs/ergonomics-charmc.md`), in the order of the combined ranking in `docs/backlog.md` "Language ergonomics". Each slice passes CLAUDE.md's ergonomics gate: a design note with the comparison to other languages, readable diagnostics, before/after counts on charmc, std and `examples/minecraft`, formatter and language-server support, and an ergonomics review. A slice that charmc's own source uses cuts a `charmc-seed-N` first (`docs/bootstrap.md`). Index, dependencies, sizes and reserved numbers: `docs/checklists/phase11-ergonomics.md`; one checklist per slice beside it. Replanned on 2026-11-10 after an outside review (`docs/review-2026-11-10.md`, D-1602): escape analysis is inferred and moves up, annotations are designed with `std.wire`, three slices were added (11w, 11x, 11y) and partial borrows shrink to a measurement. Order after the running wave (11h, 11e, 11f, 11c, 11j): 11i and 11k, 11g, 11m, 11x, 11w, 11p, 11q, 11y, 11u, 11l, 11n, 11o, 11r, 11s, 11t, 11v.
 
 - [x] 11a. Infrastructure: the error-code table owned by charmc, message-text checks in the test corpus, `tools/ergo_counts.py` and its baseline.
 - [x] 11b. Small sugar: `Ok()` for `E!void`, `&[]` typed from the expected type, string-literal branches joined to `[]u8`, constructor arms typed from sibling arms, linear closure calls, warning W002 for a local shadowing an import alias.
@@ -1361,13 +1361,16 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [ ] 11j. `pub mut` fields: write access to a linear struct's fields from other modules, granted per field.
 - [ ] 11k. `distinct` numeric types with opt-in operator sets.
 - [ ] 11l. Typed ids: distinct ids with a niche (`?Id` in 4 bytes), `Arena(T, Id)`.
-- [ ] 11m. `@noescape` parameters.
+- [ ] 11m. Inferred escape analysis: per-function loan summaries used at every call site, so a slice argument that a function only reads is borrowed for the call only; `@noescape` only where no body is visible (`extern`, `dyn`, `fn` values).
 - [ ] 11n. Flow facts through `List.len()`, signed-to-unsigned casts and `try_from`; `List` indexing; proven-index iteration.
-- [ ] 11o. Disjoint-field receivers (`self: &mut Self.{a, b}`), after a go/no-go measurement.
+- [ ] 11o. Disjoint-field receivers (`self: &mut Self.{a, b}`): the go/no-go measurement after 11j and 11m; the feature only if it says go.
 - [ ] 11p. Comptime toolkit: `std.meta` string and type helpers, type match, `@compile_error` as `never`, an unshadowable reflection spelling.
-- [ ] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.json` field renaming.
+- [ ] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.wire`, declarative binary protocols (packets as annotated structs, explicit varint kinds, byte order and limits, custom wire types, framing); `std.json` field renaming.
 - [ ] 11r. std: linear-aware option and result helpers, scoped locking with closures, `List.find` / `position` / `resize`, `std.ascii`, one constructor name.
 - [ ] 11s. std: composite map keys, `sort_by` / `sort_by_key` with capturing closures, `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
 - [ ] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
 - [ ] 11u. std: `std.cli`, a reflective argument parser.
 - [ ] 11v. Docs and the re-study: the Rust mapping in `docs/llm.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
+- [ ] 11w. Strings and printing: string literals coerce to `Str`, one method naming table across `[]u8` / `Str` / `String`, `==` and string patterns on every string type, one-line printing (`io.println`, a static `write_to`), `.len` on every container.
+- [ ] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
+- [ ] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.

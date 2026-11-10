@@ -103,7 +103,9 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.  charmc: 402 `?? &0`; probe: `if i <
   xs.len() { xs.as_slice()[i] }` is still P005 and its note prints raw bounds (`[0, 18446744073709551614]`), while `i +=
   1` under `while i < xs.len()` is already accepted (so charmc's 1,967 `+% 1` are port style).  Combined rank after #15.
-- ergonomics #6a (docs/minecraft-writeup.md proposal 1, D-420; high), **`@noescape` parameters** (spec 4.4): *"A
+- ergonomics #6a (docs/minecraft-writeup.md proposal 1, D-420; high; **2026-11-10: planned as inferred escape analysis,
+  slice 11m, D-1602**, after docs/review-2026-11-10.md §5.3: per-function loan summaries, `@noescape` only where no
+  body is visible), **`@noescape` parameters** (spec 4.4): *"A
   reference or slice parameter may be declared `@noescape` (a function's body is checked to store no loan of it in
   another argument, a result or a global); a call then passes no loan from that argument anywhere."*  std marks the
   copying methods (`List.extend_from_slice`, `List.from_slice`, `String.push_str`, `io.Writer.write` and those built
