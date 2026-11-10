@@ -438,7 +438,7 @@ fn locked_sum(m: &Mutex(List(u32))) u32 {
 }
 ```
 
-A value that is consumed on some paths into a join point and not on others is still `L003` there: a `defer` adds no run-time flag. A value declared outside a loop and named by a `defer` inside it would be consumed by the first iteration (`L004`). The call is checked where it is written; it cannot leave its scope itself (`?`, `return`, `break` or `continue` in it is `T024`), and its result is discarded (a linear result is `L006`).
+A value that is consumed on some paths into a join point and not on others is still `L003` there: a `defer` adds no run-time flag. A value declared outside a loop and named by a `defer` inside it would be consumed by the first iteration (`L004`). The call is checked where it is written; it cannot leave its scope itself (`?`, `return`, `break` or `continue` in it is `T024`), and its result is discarded (a linear result is `L006`): `defer f.close()` drops `close()`'s error, so where that error matters the success path closes explicitly with `f.close()?`, which disarms the `defer`. Only linear values are named: a deferred call on a free value runs at every exit, also where the value was returned.
 
 `defer { ... }` runs its block at every exit the same way. A block may only mention free values (`L010`): a block can do anything with a linear value, so no per-exit rule fits it. Use it for code on free values, such as logging or unlocking through a raw handle.
 

@@ -164,7 +164,10 @@ worker only so that the worker can return early.
 *Write:* `defer x.deinit()` on the line after `x` is made.  It runs at every exit below it (the end, `return`,
 `break`, `continue`, `?`) where `x` is still live, and is skipped where `x` was handed on (`Ok(x)`, moved into a
 struct, consumed by `x.close()?`), so it is also right for a value the function returns.  In a loop body it runs
-at each iteration's end.  Keep `errdefer` for cleanup that must not run on success (a rollback):
+at each iteration's end.  A deferred call's result is dropped, so where a `close()` error matters, close explicitly
+on the success path (`f.close()?` disarms the defer).  A value handed on in one branch only needs its release in the
+other branch (`else { x.deinit() }`): the checker reports the join (L003), it adds no run-time flag.  Keep `errdefer`
+for cleanup that must not run on success (a rollback):
 
 ```charmi
 // before: charmc/src/cheaders.charmi:330-346 (`shown` is released on four exits: lines 279, 332, 339, 345)
