@@ -32,7 +32,9 @@
 | `println!` | `fmt("{}\n", a).write_to(dyn io.Writer(&mut out))?` |
 | `macro_rules!` | comptime fn over `Tokens`/`Ast(K)` with `quote { $x }` |
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |
-| `undefined`, labels, `anytype`, `if let`, `..=` | none |
+| `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
+| `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
+| `undefined`, labels, `anytype`, `..=` | none |
 
 ## 3. Syntax
 - **Lexical.** Comments `//`, `///` docs; no block comments. Integers `0x7f 0b1 0o17 1_000 5u8 0xff_u32`; unsuffixed is `comptime_int`, and **`i32` when nothing gives it a type** (D-003), including `for i in 0..5`. Floats default to `f64`; int/float mixing is T007.
@@ -51,6 +53,7 @@
   - Float patterns are T016; `let` patterns must be irrefutable (T016). Exhaustiveness is required (T022); an unreachable arm is an **error** (T023).
   - A bare name is a binding; when it equals a variant name it is T016, so write `.Red`, not `Red`.
   - `match r` on `r: &T` binds references and consumes nothing.
+  - **Pattern tests (D-1630).** `e is PAT` is a `bool` (level of `==`; `is` stays a usable name elsewhere): `if tok.kind is .Kw { }`, `not (o is None)`, `n > 0 and o is Some(_)`; it borrows a place and binds nothing (T052). In an `if`/`while` condition, `and`-joined `e is PAT` conjuncts bind for the later conjuncts and the body: `if o is Some(c) { c.close() } else { .. }`, `while it.next() is Some(x) { .. }`. By-value scrutinees move as `match` does; a linear enum whose other variant carries a linear payload cannot be tested by value (L014: use `match` or `&r is Ok(c)`). A struct pattern in a head needs parentheses (S001).
 - **Newlines (D-002, D-038, D-075)**, inside `{}` and at module level (inside `()`/`[]` newlines are ignored):
   - A line starting with `( [ - * &` **starts a new statement**. To continue, end the previous line with the operator. Other binary operators, `.f`, `?`, `as`, `else`, `??` and `|>` continue.
   - After an expression or `let` line, a line starting with `.Red` continues it (T014): write `E.Red` or `(.Red)` there. As a block's first line `.Red` is fine.
@@ -235,7 +238,7 @@ pub fn main() i32 {
   - A **view** is a struct/enum holding a ref, slice or `dyn` (no marker). It may be returned only if it borrows from **one** parameter; `Box(view)` is B004.
   - `Allocator` is a view, so containers borrow their allocator: freeing it, or `env.finish()`, while a container lives is L008.
 
-**Codes**: L001 not consumed on a path (scope end, `return`, `?`); L002 use after consume/move; L003 branches disagree (also a consume inside short-circuit `and`/`or`); L004 loop consumes outer value; L005 assignment overwrites live value; L006 discarded (`let _ =`, `_` field, expression statement); L007 destructure outside defining module; L008 consumed while borrowed; L009 linear closure called twice / used as `fn`; L010 `defer` mentions linear value; L011 move out via ref or field receiver; L012 `errdefer` values partly consumed; B001 use while `&mut`-borrowed; B002 assign/move while borrowed; B003 borrow outlives value; B004 returned ref not from a param / view from 2 params.
+**Codes**: L001 not consumed on a path (scope end, `return`, `?`); L002 use after consume/move; L003 branches disagree (also a consume inside short-circuit `and`/`or`); L004 loop consumes outer value; L005 assignment overwrites live value; L006 discarded (`let _ =`, `_` field, expression statement); L007 destructure outside defining module; L008 consumed while borrowed; L009 linear closure called twice / used as `fn`; L010 `defer` mentions linear value; L011 move out via ref or field receiver; L012 `errdefer` values partly consumed; L014 an `is` test would drop a linear payload; B001 use while `&mut`-borrowed; B002 assign/move while borrowed; B003 borrow outlives value; B004 returned ref not from a param / view from 2 params.
 
 **Interfaces**: `const I = interface { const K: T = d, fn m(self: &Self) R, fn d(self: &Self) R {..}, OtherI }` (members separated by `,` or newlines).
 - **Satisfaction is structural; no `impl`.** Each member must match once `Self` is substituted, receiver kind included; a `&Self` method also satisfies a `&mut Self` member. Members with defaults may be omitted. A failure is C005 at the requiring site, one note per member.

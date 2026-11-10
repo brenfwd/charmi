@@ -297,6 +297,8 @@ pub const Parser = linear struct {
     module_attrs: List(NodeId),
     quote_base: u32,
     head_kw: Head,
+    /// Set while the pattern after `is` is parsed in a head: `Name {` is not a struct pattern there (D-1630).
+    pat_no_struct: bool,
     /// >0 while a silent parse runs: diagnostics go to the sinks.
     silent: u32,
     sink_lex: List(Kept),
@@ -345,6 +347,7 @@ pub const Parser = linear struct {
             module_attrs,
             quote_base: _,
             head_kw: _,
+            pat_no_struct: _,
             silent: _,
             sink_lex,
             sink_diag,
@@ -468,6 +471,7 @@ pub fn init(
         module_attrs: List(NodeId).init(alloc),
         quote_base: 0,
         head_kw: Head.None,
+        pat_no_struct: false,
         silent: 0,
         sink_lex: List(Kept).init(alloc),
         sink_diag: List(Kept).init(alloc),
@@ -3061,6 +3065,14 @@ fn parse_expr(p: &mut Parser, min_bp: u8, no_struct: bool) PErr!ExprId {
             nonassoc_level = 255
             continue
         }
+        if is_test_op(p, &t) {
+            if COMPARE_BP < min_bp { break }
+            level_check(p)?
+            lhs = parse_is(p, lhs, &t, no_struct)?
+            p.depth = p.depth +% 1
+            nonassoc_level = 255
+            continue
+        }
         var found: ?Op = None
         if is_kind(&t, TokKind.Punct) or is_kind(&t, TokKind.Kw) {
             found = ast.binary_op(text(p, &t))
@@ -3142,6 +3154,239 @@ fn parse_expr(p: &mut Parser, min_bp: u8, no_struct: bool) PErr!ExprId {
     }
     p.depth = depth -% 1
     Ok(lhs)
+}
+
+/// `t` is the contextual operator `is` (D-1630): the identifier `is` on the line of the operand it follows, and
+/// followed by the start of a pattern.  Anywhere else `is` is an ordinary identifier.
+fn is_test_op(p: &Parser, t: &Token) bool {
+    if not ident_is(p, t, "is") or t.nl_before { return false }
+    let n = peek(p, 1)
+    if n.nl_before and p.nl_sensitive { return false }
+    match n.kind {
+        TokKind.Ident => true,
+        TokKind.Int => true,
+        TokKind.Float => true,
+        TokKind.Str => true,
+        TokKind.Char => true,
+        TokKind.Kw => {
+            let w = text(p, &n)
+            mem.eql(u8, w, "true") or mem.eql(u8, w, "false") or mem.eql(u8, w, "null")
+        },
+        TokKind.Punct => {
+            let w = text(p, &n)
+            mem.eql(u8, w, ".") or mem.eql(u8, w, "-") or mem.eql(u8, w, "(")
+        },
+        _ => false,
+    }
+}
+
+fn op_eq(a: Op, b: Op) bool { (a as u32) == (b as u32) }
+
+/// A place expression an `is` test borrows (D-1630): a name, field, index or dereference.
+fn is_place_expr(p: &Parser, e0: ExprId) bool {
+    var e = e0
+    loop {
+        match kind_of(p, e) {
+            Kind.Name(_) => return true,
+            Kind.Field(_) => return true,
+            Kind.Index(_) => return true,
+            Kind.Unary(u) => return op_eq(u.op, Op.Deref),
+            Kind.Paren(x) => { e = x.inner },
+            _ => return false,
+        }
+    }
+}
+
+/// `lhs is PATTERN` after its operand (D-1630): the `Is` node with the boolean `match` it is checked as
+/// (origin 1: `match &lhs { PATTERN => true, _ => false }`; a non-place scrutinee is matched by value).
+fn parse_is(p: &mut Parser, lhs: ExprId, t: &Token, no_struct: bool) PErr!ExprId {
+    _ = advance(p)?  // is
+    let saved = p.pat_no_struct
+    p.pat_no_struct = no_struct
+    let pat = parse_pattern(p)
+    p.pat_no_struct = saved
+    let pattern = pat?
+    if no_struct and at(p, "{") {
+        let f = peek(p, 1)
+        let c = peek(p, 2)
+        if is_ident(&f) and tok_is(p, &c, ":") {
+            // `if p is Point { x: 1 } { .. }`: the head cannot hold a struct pattern (D-1630).
+            let bsp = cur(p).span
+            clear(p)
+            m(p, "a struct pattern after `is` in an `if` or `while` head must be parenthesized")?
+            lab(p, "this `{` starts the body, not the pattern's fields")?
+            hlp(
+                p,
+                "write `e is (Point { x: 1 })`, as a struct literal in a head needs parentheses (decisions D-039, D-1630)",
+            )?
+            emit(p, "S001", bsp, None)?
+            return Err(PErr.Syntax)
+        }
+    }
+    let sp = span_from(p, span_of(p, lhs).start)
+    let lsp = span_of(p, lhs)
+    var scrut = lhs
+    if is_place_expr(p, lhs) {
+        scrut = node(p, lsp, Kind.Unary(ast.Unary { op: Op.Ref, operand: lhs }))?
+    }
+    let yes = node(p, t.span, Kind.BoolLit(ast.BoolLit { value: true }))?
+    let no = node(p, t.span, Kind.BoolLit(ast.BoolLit { value: false }))?
+    let m = mk_two_arms(p, sp, scrut, pattern, yes, no, t.span, 1)?
+    node(p, sp, Kind.Is(ast.Is { scrutinee: lhs, pattern: pattern, op_span: t.span, lowered: m }))
+}
+
+/// `match scrut { pattern => first, _ => second }` made by the parser.
+fn mk_two_arms(
+    p: &mut Parser,
+    sp: Span,
+    scrut: ExprId,
+    pattern: NodeId,
+    first: ExprId,
+    second: ExprId,
+    wild_span: Span,
+    origin: u8,
+) PErr!ExprId {
+    let wild = node(p, wild_span, Kind.WildPat)?
+    let psp = span_of(p, pattern)
+    let a1 = node(p, psp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: first }))?
+    let a2 = node(p, wild_span, Kind.MatchArm(ast.MatchArm { pattern: wild, body: second }))?
+    let mark = begin(p)
+    push(p, a1)?
+    push(p, a2)?
+    let arms = finish(p, mark)?
+    node(p, sp, Kind.Match(ast.Match { scrutinee: scrut, arms: arms, origin: origin }))
+}
+
+/// An empty block made by the parser (the `else` of an `if` without one, D-1630).
+fn mk_empty_block(p: &mut Parser, sp: Span) PErr!ExprId {
+    node(p, sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: None,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// A block whose tail is `e` (an `if`'s `then` must be a block).
+fn mk_tail_block(p: &mut Parser, e: ExprId) PErr!ExprId {
+    let sp = span_of(p, e)
+    node(p, sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: Some(e),
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// The conjuncts of `c` (`a and b and c`), left to right; whether one is an `e is PAT` (D-1630).
+fn conjuncts(p: &Parser, c: ExprId, out: &mut List(ExprId)) PErr!bool {
+    var stack = List(ExprId).init(p.ds.alloc())
+    var any_is = false
+    var ok = true
+    if stack.push(c).is_err() { ok = false }
+    while ok and stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        match kind_of(p, cur) {
+            Kind.Binary(b) => if op_eq(b.op, Op.And) {
+                if stack.push(b.rhs).is_err() or stack.push(b.lhs).is_err() { ok = false }
+                continue
+            },
+            Kind.Is(_) => { any_is = true },
+            _ => {},
+        }
+        if out.push(cur).is_err() { ok = false }
+    }
+    stack.deinit()
+    if not ok { return Err(PErr.Internal) }
+    Ok(any_is)
+}
+
+/// Whether the condition `c` has an `e is PAT` conjunct (the operands of `and`, D-1630).
+fn has_is_conjunct(p: &Parser, c: ExprId) bool {
+    match kind_of(p, c) {
+        Kind.Is(_) => return true,
+        Kind.Binary(_) => {},
+        _ => return false,
+    }
+    var cs = List(ExprId).init(p.ds.alloc())
+    let r = match conjuncts(p, c, &mut cs) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+    cs.deinit()
+    r
+}
+
+/// The nested `match` / `if` nodes of a condition with `is` conjuncts (D-1630): each `is` test is a two-arm `match`
+/// (origin 2) whose pattern arm holds the rest of the chain and whose `_` arm is `fail`, each other conjunct an `if`
+/// with `fail` as its `else`.  `fail` is checked once per conjunct (the same node, as `comptime for` checks a body
+/// once per element).  `None` if the condition has no `is` conjunct.
+fn lower_cond(p: &mut Parser, cond: ExprId, body: ExprId, fail: ExprId, sp: Span) PErr!?ExprId {
+    if not has_is_conjunct(p, cond) { return Ok(None) }
+    var cs = List(ExprId).init(p.ds.alloc())
+    match conjuncts(p, cond, &mut cs) {
+        Ok(_) => {},
+        Err(e) => {
+            cs.deinit()
+            return Err(e)
+        },
+    }
+    var inner = body
+    var k = cs.len()
+    var res: PErr!void = Ok()
+    while k > 0 {
+        k = k - 1
+        let c = *(cs.get(k) ?? break)
+        match kind_of(p, c) {
+            Kind.Is(i) => match mk_two_arms(
+                p,
+                sp,
+                i.scrutinee,
+                i.pattern,
+                inner,
+                fail,
+                i.op_span,
+                2,
+            ) {
+                Ok(m) => { inner = m },
+                Err(e) => {
+                    res = Err(e)
+                    break
+                },
+            },
+            _ => {
+                let then = match mk_tail_block(p, inner) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        res = Err(e)
+                        break
+                    },
+                }
+                match node(p, sp, Kind.If(ast.If {
+                    cond: c,
+                    then: then,
+                    else_: Some(fail),
+                    is_comptime: false,
+                    lowered: None,
+                })) {
+                    Ok(i2) => { inner = i2 },
+                    Err(e) => {
+                        res = Err(e)
+                        break
+                    },
+                }
+            },
+        }
+    }
+    cs.deinit()
+    res?
+    Ok(Some(inner))
 }
 
 /// After a binary `??`: its right-hand side must follow (D-111).
@@ -3704,7 +3949,25 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
     if mem.eql(u8, w, "while") {
         _ = advance(p)?
         let (cond, body) = parse_head_and_block(p, Head.While)?
-        return node_from(p, start, Kind.While(ast.While { cond: cond, body: body }))
+        var lowered: ?ExprId = None
+        if has_is_conjunct(p, cond) {
+            // `while c and e is P { B }` is `loop { <c and e is P: B, else break> }` (D-1630).
+            let sp = span_from(p, start)
+            let brk = node(p, sp, Kind.Break(ast.Break { value: None }))?
+            let fail = mk_tail_block(p, brk)?
+            match lower_cond(p, cond, body, fail, sp)? {
+                Some(inner) => {
+                    let lbody = mk_tail_block(p, inner)?
+                    lowered = Some(node(p, sp, Kind.Loop(ast.Loop { body: lbody }))?)
+                },
+                None => {},
+            }
+        }
+        return node_from(p, start, Kind.While(ast.While {
+            cond: cond,
+            body: body,
+            lowered: lowered
+        }))
     }
     if mem.eql(u8, w, "for") { return parse_for(p, start, false) }
     if mem.eql(u8, w, "loop") {
@@ -4112,11 +4375,33 @@ fn parse_if(p: &mut Parser, start0: u32, is_comptime0: bool) PErr!ExprId {
                 k = k - 1
                 let pt = *(parts.get(k) ?? break)
                 let sp = span_from(p, pt.start)
+                var lowered: ?ExprId = None
+                if not pt.is_comptime and has_is_conjunct(p, pt.cond) {
+                    let esp = mk_span(p, sp.end, sp.end)
+                    let fail = match e {
+                        Some(x) => x,
+                        None => match mk_empty_block(p, esp) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                parts.deinit()
+                                return Err(err)
+                            },
+                        },
+                    }
+                    match lower_cond(p, pt.cond, pt.then, fail, sp) {
+                        Ok(l) => { lowered = l },
+                        Err(err) => {
+                            parts.deinit()
+                            return Err(err)
+                        },
+                    }
+                }
                 let r = node(p, sp, Kind.If(ast.If {
                     cond: pt.cond,
                     then: pt.then,
                     else_: e,
-                    is_comptime: pt.is_comptime
+                    is_comptime: pt.is_comptime,
+                    lowered: lowered
                 }))
                 match r {
                     Ok(id) => { e = Some(id) },
@@ -4202,7 +4487,7 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
     _ = expect_close(p, "}", "")?
     let arms = finish(p, mark)?
     p.nl_sensitive = saved
-    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms }))
+    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: 0 }))
 }
 
 fn parse_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
@@ -5152,6 +5437,8 @@ fn parse_pattern_single(p: &mut Parser) PErr!NodeId {
     if tok_is(p, &t, "(") {
         _ = advance(p)?
         let saved = p.nl_sensitive
+        let saved_ns = p.pat_no_struct
+        p.pat_no_struct = false
         p.nl_sensitive = false
         if at(p, ")") {
             clear(p)
@@ -5170,10 +5457,12 @@ fn parse_pattern_single(p: &mut Parser) PErr!NodeId {
             _ = expect_close(p, ")", "`,` or `)`")?
             let elems = finish(p, mark)?
             p.nl_sensitive = saved
+            p.pat_no_struct = saved_ns
             return node_from(p, start, Kind.TuplePat(ast.TuplePat { elems: elems }))
         }
         _ = expect_close(p, ")", "")?
         p.nl_sensitive = saved
+        p.pat_no_struct = saved_ns
         return Ok(first)
     }
     Err(fail_expected(p, "pattern"))
@@ -5189,6 +5478,8 @@ fn parse_pattern_after_path(
     if at(p, "(") {
         _ = advance(p)?
         let saved = p.nl_sensitive
+        let saved_ns = p.pat_no_struct
+        p.pat_no_struct = false
         p.nl_sensitive = false
         if at(p, ")") {
             clear(p)
@@ -5210,9 +5501,12 @@ fn parse_pattern_after_path(
         }
         _ = expect_close(p, ")", "`,` or `)`")?
         p.nl_sensitive = saved
+        p.pat_no_struct = saved_ns
         return node_from(p, start, Kind.EnumPat(ast.EnumPat { path: path, sub: Some(sub) }))
     }
-    if at(p, "{") and not at_newline(p) { return parse_struct_pat(p, start, path) }
+    if at(p, "{") and not at_newline(p) and not p.pat_no_struct {
+        return parse_struct_pat(p, start, path)
+    }
     if is_path { return node_from(p, start, Kind.EnumPat(ast.EnumPat { path: path, sub: None })) }
     let sp = span_of(p, path)
     let name = ident ?? return Err(PErr.Internal)
@@ -5222,6 +5516,8 @@ fn parse_pattern_after_path(
 fn parse_struct_pat(p: &mut Parser, start: u32, path: ExprId) PErr!NodeId {
     _ = advance(p)?  // {
     let saved = p.nl_sensitive
+    let saved_ns = p.pat_no_struct
+    p.pat_no_struct = false
     p.nl_sensitive = true
     let mark = begin(p)
     var has_rest = false
@@ -5249,6 +5545,7 @@ fn parse_struct_pat(p: &mut Parser, start: u32, path: ExprId) PErr!NodeId {
     _ = expect_close(p, "}", "`,` or `}`")?
     let fields = finish(p, mark)?
     p.nl_sensitive = saved
+    p.pat_no_struct = saved_ns
     node_from(p, start, Kind.StructPat(ast.StructPat {
         path: path,
         fields: fields,

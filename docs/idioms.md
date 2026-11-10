@@ -331,8 +331,21 @@ match ck.hir.expr(cur)?.kind {
 *Why:* the shadow enum must be kept in sync by hand, and the cast comparison is not checked for exhaustiveness.
 
 *Awkward today:* payload-free enums have no `==` (T007), so a one-off test of a payload-free enum is a `match` or
-`(a as u8) == (b as u8)` (ergonomics #4); a yes/no test is `match e { .V(_) => true, _ => false }` (120 in charmc;
-ergonomics #10, an `e is PAT` test).
+`(a as u8) == (b as u8)` (ergonomics #4).
+
+A yes/no test is an `is` test (D-1630), not a `match` that returns `true` / `false`:
+
+```charmi
+// before: charmc/src/sema/methods.charmi (is_int_t, one of ~330 such matches)
+fn is_int_t(t: &Ty) bool {
+    match t {
+        Ty.Int(_) => true,
+        _ => false,
+    }
+}
+// after
+fn is_int_t(t: &Ty) bool { t is Ty.Int(_) }
+```
 
 ### O5. An empty arm is fine when the other arm does work; make it the last arm
 
@@ -346,8 +359,23 @@ match &mut self.dec {
 }
 ```
 
-*Awkward today:* there is no `if Some(d) = e { }` / `let PAT = e else { }` (ergonomics #3); do not emulate it with
-`if x.is_some() { let d = x ?? .. }` (two tests of one fact) or a helper per call site.
+Since D-1630 the empty-armed `match` is an `if` with an `is` test; a chain flattens the nesting (O3):
+
+```charmi
+// before
+match &mut self.dec {
+    Some(d) => d.update_in_place(got).map_err(crypto)?,
+    None => {},
+}
+// after
+if &mut self.dec is Some(d) { d.update_in_place(got).map_err(crypto)? }
+
+// nested matches with an empty arm each, flattened with `and`
+if l is Some(x) and x.span is Some(s) { oom(secondary.push(Label { span: s, message: loan_label }))? }
+```
+
+Do not emulate a binding test with `if x.is_some() { let d = x ?? .. }` (two tests of one fact) or a helper per call site.
+Keep `match` when both arms do work or when a variant must be handled explicitly (a linear payload, L014).
 
 ---
 
@@ -1152,8 +1180,8 @@ only for loop indexes and the parameters of tiny closures.
 | O1 | `opt ?? default` | |
 | O2 | `?? return / break / continue` | |
 | O3 | nested patterns, tuple scrutinees, or-patterns | |
-| O4 | match the real enum; no shadow tag enums, no tag casts | #4 enum `==`; #10 `is` test |
-| O5 | empty arm last, only when the other arm works | #3 pattern tests |
+| O4 | match the real enum; no shadow tag enums, no tag casts; `e is PAT` for a yes/no test | #4 enum `==` |
+| O5 | `if e is PAT { .. }`, not an empty arm | |
 | L1 | linear iff it owns something | |
 | L2 | borrow by default | |
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |

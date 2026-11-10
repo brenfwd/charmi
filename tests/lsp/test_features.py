@@ -1128,6 +1128,63 @@ class QuoteFeatureTest(unittest.TestCase):
         self.assertEqual(r[0]["range"]["start"], {"line": 0, "character": 16})
 
 
+class IsTestFeatureTest(unittest.TestCase):
+    """Phase 11d (D-1630) over JSON-RPC: a name bound by `if e is PAT` has a hover and a definition inside the
+    branch, the contextual `is` is a `keyword` semantic token, and `fn is()` stays an ordinary function."""
+
+    PROGRAM = """\
+fn is(n: i32) i32 { n }
+
+fn pick(o: ?i32) i32 {
+    if o is Some(found) and found > 1 {
+        return found
+    }
+    is(1)
+}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("is_test.charmi")
+        cls.diags = cls.c.open(cls.uri, cls.PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def test_clean(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_of_a_bound_name(self):
+        line, ch = find(self.PROGRAM, "found\n")
+        r = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch))
+        text = iface_hover_text(r)
+        self.assertIn("i32", text)
+
+    def test_definition_of_a_bound_name(self):
+        line, ch = find(self.PROGRAM, "found > 1")
+        r = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 3, "character": 17})
+
+    def test_is_is_a_keyword_token_only_as_the_operator(self):
+        legend = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})
+        data = legend["data"]
+        types = ["namespace", "type", "struct", "enum", "parameter", "variable", "property", "enumMember",
+                 "function", "method", "operator", "typeParameter", "interface", "keyword"]
+        line = ch = 0
+        keywords = []
+        for i in range(0, len(data), 5):
+            dl, dc, ln, tt, _m = data[i:i + 5]
+            line += dl
+            ch = dc if dl else ch + dc
+            if types[tt] == "keyword":
+                keywords.append((line, ch, ln))
+        self.assertEqual(keywords, [(3, 9, 2)])
+
+
 # ---------------------------------------------------------------------------
 # Interfaces (phase 4g, spec 3.5; decisions D-191..D-198): hovers on an
 # interface, a constrained parameter and a member called in a constrained
@@ -1301,7 +1358,7 @@ class InterfaceFeatureTest(unittest.TestCase):
     def test_semantic_token(self):
         legend = self.init["capabilities"]["semanticTokensProvider"]["legend"]
         types = legend["tokenTypes"]
-        self.assertEqual(types[-1], "interface")
+        self.assertEqual(types.index("interface"), 12)
         self.assertEqual(types.index("typeParameter"), 11)  # older indices unchanged
         r = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})
         data = r["data"]

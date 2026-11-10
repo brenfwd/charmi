@@ -69,9 +69,10 @@ defer_stmt  = "defer" block ;            (* free values only; see 4.6 *)
 errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 
 expr        = if_expr | match_expr | block | binary ;
-if_expr     = "if" expr block [ "else" ( if_expr | block ) ] ;
+if_expr     = "if" cond block [ "else" ( if_expr | block ) ] ;
+cond        = expr ;                      (* `and`-joined conjuncts may be pattern tests; see Pattern tests *)
 match_expr  = "match" expr "{" { pattern "=>" expr "," } "}" ;
-binary      = unary { BINOP unary } ;     (* precedence table below *)
+binary      = unary { BINOP unary } | binary "is" pattern ;   (* precedence table below; `is`: Pattern tests *)
 unary       = ( "-" | "not" | "~" | "&" | "&mut" | "*" | "try" ) unary | postfix ;
 postfix     = primary { call | "." IDENT | "[" expr "]" | "?" } ;
 primary     = literal | IDENT | "(" expr ")" | struct_lit | type_expr | "comptime" block ;
@@ -94,7 +95,7 @@ pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats
 | 6 | `&` | left |
 | 7 | `^` | left |
 | 8 | `\|` | left |
-| 9 | `==` `!=` `<` `<=` `>` `>=` | none (no chaining) |
+| 9 | `==` `!=` `<` `<=` `>` `>=`, `is` (pattern test, below) | none (no chaining) |
 | 10 | `and` | left |
 | 11 | `or` | left |
 | 12 | `??` (option default, 5.1) | right |
@@ -121,6 +122,38 @@ let line = xs
 - **Linearity and borrowing.** The hidden local follows the ordinary rules: a linear `lhs` must be consumed exactly once by `rhs` (`L001`/`L002` otherwise), an affine `&mut` may be used once, and copyable values may be used any number of times. `&x |> f(_)` pipes a borrow.
 - **Closures.** `_` may not appear inside a closure body in `rhs`; captures stay explicit (3.3), so bind the value with `let` first.
 - **Precedence.** `|>` binds looser than every other binary operator except `..`, and associates left: `a |> f(_) |> g(_)` is `(a |> f(_)) |> g(_)`, and `x |> _ * 2 +% 1` takes the whole arithmetic expression as `rhs`. Postfix operators belong to `rhs`, so `x |> parse(_)?` applies `?` to the call. `|>` is a single token.
+
+### Pattern tests
+
+`e is PAT` is a boolean expression: `true` when the value of `e` matches the pattern.  `is` is a contextual keyword, an
+operator only after a complete operand on the same line when a pattern follows (it stays usable as a function, local or
+field name: `fn is(..)`, `let is = 3`, `x.is(..)`).  It has the precedence of the comparisons (level 9, no chaining), so
+`x is .A or x is .B` and `n > 0 and o is Some(_)` read as written, and the negation is `not (e is PAT)`.
+
+```
+fn is_big(s: &Shape) bool { s is .Circle(_) or s is .Rect(_, _) }
+
+if self.state is .Idle { self.start() }
+if tok.kind is .Kw | .Ident { .. }
+```
+
+- **Boolean form** (anywhere an expression may stand): the pattern binds nothing (T052: `_` or a condition, below), and
+  the scrutinee is only *borrowed*: `e is PAT` is `match &e { PAT => true, _ => false }` for a place `e` (a name,
+  field, index or dereference), so a linear value tested by name is still there afterwards.  A linear temporary
+  (`make() is .A`) would never be consumed and is L001.
+- **In an `if` or `while` condition** the conjuncts of an `and` chain may be pattern tests, and the names a test binds are
+  in scope in the later conjuncts and in the body, nowhere else (not the `else` branch):
+  `if e is Some(x) { .. } else { .. }`, `while it.next() is Some(x) { .. }`,
+  `if a is Some(x) and x > 3 and b is Ok(y) { .. }`.  The test is a two-arm `match` whose other arm is the `else` branch, so
+  a binding moves out of a by-value place scrutinee exactly as `match` does (`if opt is Some(c) { c.close() }` consumes
+  `opt`); with no binding (`if opt is Some(_)`) it only tests, and a borrowed scrutinee (`&opt`, `&mut opt`, a field
+  through `&self`) binds references as `match` does.  `or` and `not` cannot bind (T052).  `while c and e is P { B }` is
+  `loop { if c and e is P { B } else { break } }`; `break` and `continue` in `B` act on that loop.
+- **Linear payloads.**  When the scrutinee is a linear enum consumed by a test that binds, a variant the pattern does not
+  name that carries a linear payload would be dropped on the `else` path (L014): handle it with `match`, or test a
+  reference (`if &r is Ok(c)`).  Variants without a linear payload are fine, and `None` of a linear `?T` needs no arm.
+- **Struct patterns** in an `if` / `while` head need parentheses, as struct literals do: `if p is (Point { x: 0, y: _ }) { .. }` (S001).
+- No exhaustiveness is required (the false branch covers the rest), and an always-true test is not diagnosed.
 
 ## 3. Type system
 
@@ -350,7 +383,7 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 1. Passing it by value to a function or method parameter.
 2. Returning it, or yielding it as a block's or `break`'s value.
 3. Moving it into a struct, enum, array, tuple, or closure capture (the containing value then carries the obligation).
-4. Destructuring it with a `let` or `match` pattern that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
+4. Destructuring it with a `let` or `match` pattern (or an `if e is PAT` / `while e is PAT` test that binds) that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
 5. Assigning it to a `var` place whose previous value has been consumed (moved-out).
 
 ### 4.2 Errors
@@ -1319,7 +1352,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [x] 11a. Infrastructure: the error-code table owned by charmc, message-text checks in the test corpus, `tools/ergo_counts.py` and its baseline.
 - [x] 11b. Small sugar: `Ok()` for `E!void`, `&[]` typed from the expected type, string-literal branches joined to `[]u8`, constructor arms typed from sibling arms, linear closure calls, warning W002 for a local shadowing an import alias.
 - [ ] 11c. `defer x.deinit()` for linear values, with `errdefer`'s named-value disarm rule on every exit.
-- [ ] 11d. Pattern tests: `e is PAT` as a boolean, and binding in `if` / `while` conditions with `and` chains.
+- [x] 11d. Pattern tests: `e is PAT` as a boolean, and binding in `if` / `while` conditions with `and` chains.
 - [ ] 11e. `let PAT = e else { .. }`.
 - [ ] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
 - [ ] 11g. `?` on an option in an `E!T` function through `@from(None)`.

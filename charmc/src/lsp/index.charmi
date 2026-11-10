@@ -340,6 +340,8 @@ pub const Index = linear struct {
     /// the operator's span.
     pub coal: List(SpanTy),
     pub ops: List(OpRec),
+    /// The spans (start, end pairs) of the contextual `is` operators (D-1630): `keyword` tokens.
+    pub is_ops: List(u32),
     pub builtins: List(BuiltinRec),
     /// The branches of `comptime if`s, as `key_of` spans.
     ct_branches: List(u64),
@@ -383,6 +385,7 @@ pub const Index = linear struct {
             expr_types: List(SpanTy).init(alloc),
             coal: List(SpanTy).init(alloc),
             ops: List(OpRec).init(alloc),
+            is_ops: List(u32).init(alloc),
             builtins: List(BuiltinRec).init(alloc),
             ct_branches: List(u64).init(alloc),
             late: List(u32).init(alloc),
@@ -419,6 +422,7 @@ pub const Index = linear struct {
             expr_types,
             coal,
             ops,
+            is_ops,
             builtins,
             ct_branches,
             late,
@@ -451,6 +455,7 @@ pub const Index = linear struct {
         expr_types.deinit()
         coal.deinit()
         ops.deinit()
+        is_ops.deinit()
         builtins.deinit()
         ct_branches.deinit()
         late.deinit()
@@ -1987,6 +1992,36 @@ fn walk_list(ix: &mut Index, an: &Analysis, r: ast.Range) Abort!void {
     Ok()
 }
 
+/// The condition of an `if` / `while`: the names an `e is PAT` conjunct binds are visible after it, to the end
+/// of the branch it guards (D-1630).
+@recursive(max_depth = 4096)
+fn walk_cond(ix: &mut Index, an: &Analysis, c: u32, end: u32) Abort!void {
+    let n = *(node_of(&an.res.ast, c) ?? return Ok())
+    match n.kind {
+        Kind.Binary(b) => if is_and(b.op) {
+            walk_cond(ix, an, b.lhs.i, end)?
+            return walk_cond(ix, an, b.rhs.i, end)
+        },
+        Kind.Is(x) => {
+            note_is(ix, x.op_span)?
+            walk_expr(ix, an, x.scrutinee.i)?
+            let ps = span_of(&an.res.ast, x.pattern.i) ?? n.span
+            return bind_pattern(ix, an, x.pattern.i, ps.end, end, K_BINDING)
+        },
+        _ => {},
+    }
+    walk_expr(ix, an, c)
+}
+
+fn note_is(ix: &mut Index, sp: Span) Abort!void {
+    if not own(ix, sp) { return Ok() }
+    oom(ix.is_ops.push(sp.start))?
+    oom(ix.is_ops.push(sp.end))
+}
+
+fn is_and(op: Op) bool { (op as u32) == (Op.And as u32) }
+
+
 @recursive(max_depth = 2000)
 fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
     let n = *(node_of(&an.res.ast, e) ?? return Ok())
@@ -2080,8 +2115,11 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             ix.scope.truncate(mark)
         },
         Kind.If(i) => {
-            walk_expr(ix, an, i.cond.i)?
+            let mark = ix.scope.len()
+            let then_end = (span_of(&an.res.ast, i.then.i) ?? n.span).end
+            walk_cond(ix, an, i.cond.i, then_end)?
             walk_expr(ix, an, i.then.i)?
+            ix.scope.truncate(mark)
             walk_expr(ix, an, opt(i.else_))?
             if i.is_comptime {
                 // The branches, for `in_untaken` (one is not type-checked).
@@ -2100,8 +2138,20 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             }
         },
         Kind.While(w) => {
-            walk_expr(ix, an, w.cond.i)?
+            let mark = ix.scope.len()
+            let body_end = (span_of(&an.res.ast, w.body.i) ?? n.span).end
+            walk_cond(ix, an, w.cond.i, body_end)?
             walk_expr(ix, an, w.body.i)?
+            ix.scope.truncate(mark)
+        },
+        Kind.Is(x) => {
+            // The boolean form binds nothing (T052): only its names are indexed.
+            note_is(ix, x.op_span)?
+            walk_expr(ix, an, x.scrutinee.i)?
+            let ps = span_of(&an.res.ast, x.pattern.i) ?? n.span
+            let mark = ix.scope.len()
+            bind_pattern(ix, an, x.pattern.i, ps.end, ps.end, K_BINDING)?
+            ix.scope.truncate(mark)
         },
         Kind.For(f) => {
             walk_expr(ix, an, f.iter.i)?

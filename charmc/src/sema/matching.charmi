@@ -334,6 +334,10 @@ pub const MatchLists = linear struct {
     pub pctor: List(u32),
     pub hpats: List(PatId),
     pub alts: List(NodeId),
+    /// `ast.Match.origin`: 1 for the boolean `e is PAT`, 2 for a test in an `if` / `while` condition (D-1630).
+    pub origin: u8,
+    /// A pattern of this `match` binds a name.
+    pub binds: bool,
 
     pub fn deinit(self: Self) void {
         let MatchLists {
@@ -346,6 +350,8 @@ pub const MatchLists = linear struct {
             pctor,
             hpats,
             alts,
+            origin: _,
+            binds: _,
         } = self
         arms.deinit()
         alts_all.deinit()
@@ -380,6 +386,8 @@ pub fn check_match(
         pctor: List(u32).init(alloc),
         hpats: List(PatId).init(alloc),
         alts: List(NodeId).init(alloc),
+        origin: 0,
+        binds: false,
     }
     let r = check_match_in(ck, bc, e, expected, alt_opt, test_result, &mut ls)
     ls.deinit()
@@ -405,7 +413,25 @@ fn check_match_in(
         None => return Err(Abort.Internal),
     }
     let match_span = kw_span(espan, 5)
+    ls.origin = m.origin
     var scrut = check_expr(ck, bc, m.scrutinee, None)?
+    let scrut_ty = ps.ety(ck, scrut)
+    if m.origin == 1 and
+        not is_err(scrut_ty) and
+        not hir.is_place(&ck.hir, &ck.ts, scrut) and
+        is_linear_ty(ck, scrut_ty) {
+        // `make() is .A`: the tested temporary would never be consumed (D-1630).
+        let ssp = ps.espan(ck, scrut)
+        state.say(ck, "the linear value tested by `is` is never consumed")?
+        let msg = state.take(ck)?
+        let l = ck.ds().text("tested here, then dropped")?
+        let h = ck
+            .ds()
+            .text(
+                "bind it first, then test the name: `let v = make()`, `v is ...`, and consume `v`",
+            )?
+        ps.error(ck, "L001", msg, ssp, l, Some(h))?
+    }
     if not is_err(ps.ety(ck, scrut)) and not is_never(ps.ety(ck, scrut)) {
         scrut = rc.materialize(ck, bc, scrut, None)?
     }
@@ -538,6 +564,20 @@ fn match_arms(
                 let saved = pattern.begin_pattern(ck, bc, reuse)?
                 let hp = pattern.check_pat(ck, bc, alt, mty, mode)?
                 let bound = pattern.end_pattern(ck, bc, saved)?
+                if bound.len > 0 {
+                    ls.binds = true
+                    if ls.origin == 1 and not reuse.is_some() {
+                        state.say(ck, "`is` can bind names only in an `if` or `while` condition")?
+                        let msg = state.take(ck)?
+                        let l = ck.ds().text("this pattern binds a name")?
+                        let h = ck
+                            .ds()
+                            .text(
+                                "use `_` for the part you do not need, or test in a condition: `if e is Some(x) { .. }`",
+                            )?
+                        ps.error(ck, "T052", msg, pat_span, l, Some(h))?
+                    }
+                }
                 match reuse {
                     None => { reuse = Some(bound) },
                     Some(r) => missing_names(ck, bc, r, bound, alt)?,
@@ -635,7 +675,7 @@ fn finish_match(
     scrut: ExprId,
     matched: ExprId,
     mty: TypeId,
-    mode: Mode,
+    mode0: Mode,
     target_k: i64,
     found0: ?TypeId,
     arm_err: bool,
@@ -743,6 +783,15 @@ fn finish_match(
             None => if arm_err { ty = ERR },  // no cascade from an arm whose type is unknown
         }
     }
+    var mode = mode0
+    match mode0 {
+        Mode.Value => if ls.origin == 2 and ls.binds {
+            check_is_drop(ck, scrut, mty, ls)?
+        } else if ls.origin == 2 and hir.is_place(&ck.hir, &ck.ts, scrut) {
+            mode = Mode.Ref  // `e is Some(_)` with no binding only tests: the place is borrowed, not consumed (D-1630)
+        },
+        _ => {},
+    }
     check_exhaustive(
         ck,
         ls.arm_pats.as_slice(),
@@ -805,6 +854,91 @@ fn finish_match(
     let arms_run = arm_run(ck, ls)?
     let hm = hir.HMatch { scrutinee: matched, arms: arms_run, match_span: match_span, ref_mode: rm }
     ck.hir().add_expr(ty, espan, hir.HExprKind.Match(hm))
+}
+
+fn is_linear_ty(ck: &mut Checker, t: TypeId) bool {
+    match types.is_linear(ck.ts(), t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+/// L014 (D-1630): an `if e is PAT(x)` that binds consumes the linear `e`, and the `else` path would drop a variant
+/// the pattern does not name when that variant carries a linear payload.
+fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLists) Abort!void {
+    let n = ck.ts.enum_variant_count(mty)
+    if n == 0 or n > 63 or not is_linear_ty(ck, mty) { return Ok() }
+    // The patterns of the pattern arm (the last arm is the `_` of the `else` path).
+    let last = ls.alts_all.len() -% 1
+    var named: u64 = 0
+    var all_variants = true
+    var i: usize = 0
+    while i < last {
+        let pid = *(ls.alts_all.get(i) ?? break)
+        i = i +% 1
+        match ck.hir.pat(pid) {
+            Some(x) => match x.kind {
+                HPatKind.Variant(v) => {
+                    named = named | ((1 as u64) << (v.variant.truncate(u64) % 63))
+                },
+                _ => { all_variants = false },
+            },
+            None => { all_variants = false },
+        }
+    }
+    if not all_variants { return Ok() }
+    var dropped: ?u32 = None
+    var k: u32 = 0
+    while k < n {
+        if (named & ((1 as u64) << ((k as u64) % 63))) == 0 {
+            match types.variant_payload(ck.ts(), mty, k) {
+                Some(pt) => if is_linear_ty(ck, pt) and dropped.is_none() { dropped = Some(k) },
+                None => {},
+            }
+        }
+        k = k +% 1
+    }
+    let sp = (ls.arms.get(ls.arms.len() -% 1) ?? return Err(Abort.Internal)).span
+    let dk = match dropped {
+        Some(x) => x,
+        None => {
+            // Nothing linear is dropped: the `else` path names the other variants, so the unmatched
+            // value is destructured and not discarded as a whole (as `None => {}` would be).
+            ls.hpats.clear()
+            var j: u32 = 0
+            while j < n {
+                if (named & ((1 as u64) << ((j as u64) % 63))) == 0 {
+                    let p = ck.hir().add_pat(sp, mty, HPatKind.Variant(hir.HPatVariant {
+                            variant: j as i64,
+                            sub: None
+                        }))?
+                    oom(ls.hpats.push(p))?
+                }
+                j = j +% 1
+            }
+            if ls.hpats.len() > 0 {
+                let run = ck.hir().run(ls.hpats.as_slice())?
+                match ls.arms.get_mut(ls.arms.len() -% 1) {
+                    Some(a) => { a.pats = run },
+                    None => {},
+                }
+            }
+            return Ok()
+        },
+    }
+    let ssp = ps.espan(ck, scrut)
+    state.say(ck, "`")?
+    state.say_source(ck, ssp)?
+    state.say(ck, "` is consumed by this `is` test, but `")?
+    state.say_variant_name(ck, mty, dk)?
+    state.say(ck, "(..)` would be dropped when it does not match")?
+    let msg = state.take(ck)?
+    let l = ck.ds().text("the `else` path drops it")?
+    state.say(ck, "use `match` to handle every variant, or test a reference: `if &")?
+    state.say_source(ck, ssp)?
+    state.say(ck, " is ..`")?
+    let h = state.take(ck)?
+    ps.error(ck, "L014", msg, sp, l, Some(h))
 }
 
 fn arm_run(ck: &mut Checker, ls: &mut MatchLists) Abort!hir.IdRun {
