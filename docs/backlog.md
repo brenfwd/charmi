@@ -205,6 +205,26 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
   `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
 
+### Found by the 11d reviews (2026-11-10)
+Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
+S007 for `is` chained with a comparison.  Recorded, not fixed:
+- Errors inside the `else` branch of a chain with several conjuncts are reported once per conjunct (the parser shares the else node,
+  D-1630 item 2); a dedupe by (code, span) in `Diagnostics.open_error` would fix it but also hides the per-instance duplicates the
+  generic-instance notes rely on, so it needs its own look.  The same for the always-true / `else`-less `T023` ("unreachable match arm"
+  pointing at the `is`).
+- `break v` in a `while` whose condition has an `is` test: T001 "`break` without a value in a loop of type i32" (the synthesized `loop`
+  leaks into the text); a plain `while` says "`break` with a value is only allowed inside `loop`".
+- A binding used in the `else` is a plain N001 "cannot find value"; a help "`x` is bound only in the then-branch of the `is` test"
+  needs the name's origin in the resolver.
+- `not o is None` gives T001 twice (prefix `not` binds tighter); a hint "write `not (o is None)`" is not there.  A line starting with `is`
+  does not continue the previous line (N001 `is`); the docs say so.
+- A linear temporary in a condition (`if mk() is Some(_)`) gives two L006 (the temporary and the `_`); the help is generic.
+- Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
+  hint `*e` (a general T007 help, not `is`).
+- Pre-existing, found through `is` (a `match` on the same place fails the same way): a bogus B001 "cannot mutably borrow `*self` while it is
+  mutably borrowed" for `if self.cur is Some(.Minus) { self.bump()  let v = self.atom()? .. }` when the enum has a `Bad(u8)` payload and the
+  struct a `[]u8` field and `atom` is `@recursive`; it disappears with an `i64` payload.  Needs a minimal repro by the borrow owner.
+
 ### Found by the 11b ergonomics review (2026-11-10)
 
 * `&[1, 2]` where `[]u32` is expected is T001 (`&[2]i32`), while `&[]` is typed from the expected slice; the hint for a non-empty
