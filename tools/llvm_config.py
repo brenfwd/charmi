@@ -2,8 +2,8 @@
 """Find the LLVM that std.llvm links against (phase 8a, decisions D-470).
 
     tools/llvm_config.py                 version, include dir and link words
-    tools/llvm_config.py --check         fails unless major.minor equals llvmlite's
-    tools/llvm_config.py --link static   the `--link-arg=` words for charmi0 (default)
+    tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
+    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default)
     tools/llvm_config.py --link dynamic  the same against the shared libLLVM
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
@@ -13,7 +13,7 @@ Where LLVM comes from, in order: `CHARMI_LLVM_CONFIG=PATH` (an llvm-config;
 a path that does not exist means "no LLVM"), `llvm-config-22` on PATH
 (Ubuntu's `llvm-22-dev`), then `~/.local/opt/llvm-22/bin/llvm-config`.  With
 `CHARMI_LLVM_FALLBACK=21` the host's LLVM 21 (`llvm-config-21`,
-/usr/lib/llvm-21) is used instead; it is excluded from the parity checks
+/usr/lib/llvm-21) is used instead; it is a build-only fallback
 (D-470).  `CHARMI_LLVM_LINK=dynamic` makes `--link dynamic` the default.
 
 When no LLVM is found, `--check` prints `llvm: skipped (no LLVM 22.1; set
@@ -182,17 +182,6 @@ def system_lib_words(word: str, libdir: str) -> list[str]:
     return []
 
 
-def llvmlite_version() -> tuple[int, int, int] | None:
-    """llvmlite's LLVM version; None when llvmlite is not importable (run
-    outside `uv run`)."""
-    try:
-        import llvmlite.binding as llvm  # only for --check
-    except ImportError:
-        return None
-    v = llvm.llvm_version_info
-    return (int(v[0]), int(v[1]), int(v[2]))
-
-
 def main(argv: list[str]) -> int:
     mode = ""
     link = os.environ.get("CHARMI_LLVM_LINK", "static") or "static"
@@ -241,24 +230,11 @@ def main(argv: list[str]) -> int:
             return 0
         if mode == "--check":
             want = FALLBACK if fallback_wanted() else PIN
-            got = llvmlite_version()
-            if got is None:
-                print("llvm: --check needs llvmlite: run it as `uv run python tools/llvm_config.py --check`",
-                      file=sys.stderr)
-                return 1
-            lite = got
             if (ver[0], ver[1]) != want:
                 print(f"llvm: {config} is LLVM {ver[0]}.{ver[1]}.{ver[2]}, not {want[0]}.{want[1]}", file=sys.stderr)
                 return 1
-            if fallback_wanted():
-                print(f"llvm: fallback LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}); llvmlite has "
-                      f"{lite[0]}.{lite[1]}.{lite[2]}: excluded from parity (D-470)")
-                return 0
-            if (ver[0], ver[1]) != (lite[0], lite[1]):
-                print(f"llvm: LLVM {ver[0]}.{ver[1]} does not match llvmlite's {lite[0]}.{lite[1]}", file=sys.stderr)
-                return 1
-            skew = "" if ver == lite else f" (patch skew: llvmlite has {lite[0]}.{lite[1]}.{lite[2]}, D-470)"
-            print(f"llvm: LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}){skew}")
+            note = " (fallback, D-470)" if fallback_wanted() else ""
+            print(f"llvm: LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}){note}")
             return 0
         words = link_words(config, link)
         if mode == "--link":

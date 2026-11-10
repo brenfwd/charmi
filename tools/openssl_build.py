@@ -21,7 +21,7 @@ next to the LLVM-libc entries::
 
     lib/libcrypto.a   include/openssl/   LICENSE.txt   VERSION   UNDEFINED   COMPLETE
 
-(``charmi0/staticlink.py`` finds it with ``find_openssl``).  OpenSSL is
+(``tools/staticlink.py`` finds it with ``find_openssl``).  OpenSSL is
 compiled with the entry's own headers (``-nostdinc``) and nothing else: what
 LLVM-libc at the pinned main commit (D-500) provides what libcrypto calls
 (``pthread_cond_*``, ``getegid``, ``usleep``, the POSIX TSS destructor

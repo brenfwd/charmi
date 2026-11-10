@@ -9,7 +9,7 @@ charmc build examples/13_views.charmi -O2 -g        # optimized, with DWARF debu
 charmc fmt --check examples                         # the canonical layout (docs/style.md)
 ```
 
-`charmc` is HEAD's compiler, built from the Python seed by `scripts/bootstrap_chain.sh` (docs/bootstrap.md; its last line names the binary, which `examples/check.py` finds by itself, or set `$CHARMC`).  `charmi0` is only that frozen seed.
+`charmc` is HEAD's compiler, built through the bootstrap chain by `scripts/bootstrap_chain.sh` (docs/bootstrap.md; its last line names the binary, which `examples/check.py` finds by itself, or set `$CHARMC`).  The chain starts at the deleted Python seed, the tag `charmi0-seed-1`.
 
 `check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). `01_hello` and `44_fibers` are also built `--static` (LLVM-libc, phase 7d; checked to be static-PIE, phase 7f) and run when the cache `uv run python tools/llvm_libc_build.py` fills exists (`check.py` says so when it does not). An example with `test` blocks is also run with `charmc test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
 

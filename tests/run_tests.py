@@ -166,8 +166,7 @@ TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)"
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "c-source", "c-bindgen", "compiler")
 # `// expect-compiler: charmc` (phase 8za, D-1366): a case only the
-# self-hosted charmc passes (language added after the Python seed charmi0 was frozen at the
-# tag charmi0-seed-1); `charmc` is the only value.
+# self-hosted charmc passes (language the bootstrap chain's last link does not accept); `charmc` is the only value.
 COMPILER_VALUES = ("charmc",)
 
 # Package tests (decisions D-088, D-108).
@@ -920,7 +919,7 @@ class ProcResult:
 
 def compiler_env() -> dict[str, str]:
     """The environment for compiler runs: ``ROOT`` on ``PYTHONPATH``, so
-    ``python -m charmi0`` works from a package test's directory (D-108)."""
+    ``charmc`` works from a package test's directory (D-108)."""
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old
@@ -2174,7 +2173,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "its default build, and report them as a second list (what a separate "
                          "`-k run/ -k test/ --variants FLAGS` run reports)")
     ap.add_argument("--no-shared-front-end", action="store_true",
-                    help="compile every flag set of a test separately (no `charmi0 --variants`)")
+                    help="compile every flag set of a test separately (no `charmc --variants`)")
     ap.add_argument("--check-front-unchanged", action="store_true",
                     help="with --also-variants: also check that no flag set's back end changes the shared front "
                          "end's CIR/HIR (tests/front_digest.py; what tests/unit/test_variants.py's "

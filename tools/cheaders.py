@@ -100,7 +100,7 @@ FREE_SIZED = "free_sized"  # C23; glibc 2.43
 CACHE_VERSION = "4"  # 3: glibc targets take the _np name only (D-517); 4: the malloc fact (D-519)
 TIMEOUT = 60  # seconds for one preprocessor run
 
-# zig's target names for the triples charmi0 builds (the fallback).
+# zig's target names for the triples charmc builds (the fallback).
 ZIG_TARGETS = {
     ("x86_64", "linux", "gnu"): "x86_64-linux-gnu",
     ("aarch64", "linux", "gnu"): "aarch64-linux-gnu",
@@ -366,7 +366,7 @@ def resource_dir(cc: list[str]) -> str:
 
 
 def parse_target(triple: str) -> tuple[str, str, str]:
-    """(arch, os, env) of a triple, without importing charmi0.targets."""
+    """(arch, os, env) of a triple, without importing tools.targets."""
     parts = triple.split("-")
     arch = parts[0] if parts else ""
     if arch == "arm64":
