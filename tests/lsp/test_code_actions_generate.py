@@ -186,8 +186,7 @@ class GenerateTest(unittest.TestCase):
         self.assertIn("        y: 2, // the height\n        label: None,\n        on: false,\n    }\n", text)
 
     def test_literal_in_scrutinee(self):
-        # (the two-arm `match` is also offered the 11d refactor: not this test's subject)
-        acts = [a for a in self.actions_at("match mk(Point", 2) if a["title"].startswith("Add")]
+        acts = self.actions_at("match mk(Point", 2)  # no `if .. is` refactor beside a T022
         self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`"])
         text, _ = self.after(acts[0])
         self.assertIn("        Color.Blue => {},\n        Color.Green => {},\n    }\n", text)

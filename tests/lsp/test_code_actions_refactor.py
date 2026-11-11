@@ -39,6 +39,12 @@ fn pick(o: ?u32, c: Color) u32 {
     n
 }
 
+fn missing(c: Color) void {
+    match c {
+        Color.Red => { let _ = 1 },
+    }
+}
+
 pub fn main() void {}
 """
 
@@ -63,8 +69,12 @@ class RefactorTest(unittest.TestCase):
             "textDocument": {"uri": self.uri}, "range": {"start": pos, "end": pos},
             "context": {"diagnostics": []}})
 
-    def test_program_is_clean(self):
-        self.assertEqual([d for d in self.diags if d.get("severity") == 1], [])
+    def test_program_has_only_the_t022(self):
+        self.assertEqual([d.get("code") for d in self.diags if d.get("severity") == 1], ["T022"])
+
+    def test_not_offered_on_a_non_exhaustive_match(self):
+        acts = self.actions_at("match c {\n        Color.Red => { let _ = 1 }", 2)
+        self.assertNotIn(TITLE, [a["title"] for a in acts])
 
     def test_option_match(self):
         acts = self.actions_at("match o {\n        Some(v) => { n = v },\n        None => {},", 2)
