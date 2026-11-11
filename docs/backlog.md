@@ -408,6 +408,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   reference against an integer constant) has no dereference help yet.  (6) T001 for a body against an inferred
   result type has no note naming the expected `fn` type it came from.  (7) `if c { fn (x) {..} } else { fn (x) {..} }`
   with no expected type cascades into a T001 between two closure types.
+- **11x unit 3 review friction (2026-11-11), deferred.**  (1) The D-1832 T001 ("the closure can fail with `Bad`, which
+  the expected error type `MyError` does not have") labels only the closure's `!T`; a secondary label at each
+  `error.Bad` / `Err(..)` / `?` that added a missing variant needs the set's sources kept per variant (they are
+  flattened at resolution).  (2) `match e` on a closure set that took `io.IoError` lists all its variants; llm.md could
+  show the `_ =>` arm for the "everything else" case.
 - **11x unit 2 review friction (2026-11-11), deferred.**  (1) T065 for a `&T` parameter given `3` says "`&T`, but this
   argument is `i32`": the `i32` is the defaulted literal; say "a literal has no reference" and suggest `&x`.  (2) The T065
   wording calls a named constant (`const N = 3`) a literal; a constant is a value with a type of its own (`comptime_int`),

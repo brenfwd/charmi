@@ -1087,6 +1087,9 @@ fn finish_closure(
     if own_set != ids.NONE { error_sets.begin_closure_set(ck, own_set)? }
     var cb = BodyChecker.init(ck.alloc, ids.NONE, cfn, bc.v.owner, nparams)
     cb.v().closure_set = own_set
+    if own_set != ids.NONE and want is Some(f) and types.is_result(&ck.ts, f.ret) {
+        cb.v().closure_expected_error = result_arg(ck, f.ret, 1) ?? ids.NONE
+    }
     let errors_before = ck.ds.error_count()
     let r = closure_body(
         ck,
@@ -1222,6 +1225,9 @@ fn missing_variants(
     Ok()
 }
 
+/// The thunk's symbol: the closure's call function's, then this and a number.
+const THUNK_SYMBOL_SUFFIX: []u8 = ".as_fn#"
+
 /// `fn(p1, .., pn) E!T { widen(call(p1, .., pn)) }`: the closure's call function with its `Result(T, S)` widened into
 /// `Result(T, E)` (lowered as a `match` mapping each variant by name, like `?`).
 fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!u32 {
@@ -1233,7 +1239,7 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     var sb = List(u8).init(ck.alloc)
     errdefer sb.deinit()
     oom(sb.extend_from_slice(ck.ds.get_text(call_fn.symbol)))?
-    oom(sb.extend_from_slice(".as_fn#"))?
+    oom(sb.extend_from_slice(THUNK_SYMBOL_SUFFIX))?
     types.put_bound(&mut sb, types.Bound {
         neg: false,
         mag: error_sets.closure_thunk_count(ck) as u128
@@ -1244,33 +1250,8 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     errdefer params.deinit()
     var args = List(ExprId).init(ck.alloc)
     errdefer args.deinit()
-    let nm = ck.ds().text("p")?
-    for pl in ck.hir.ids_of(call_fn.params) { oom(params.push(pl))? }
-    let old = params.len()
-    var k: usize = 0
-    while k < old {
-        let src = *(params.get(k) ?? return Err(Abort.Internal))
-        let pty = local_ty(ck, src)
-        let pl = ck.hir().add_local(hir.HLocal {
-                name: nm,
-                ty: pty,
-                mutable: false,
-                span: sp,
-                is_param: true,
-                id: i64.try_from(k) ?? 0,
-                topic: false,
-                hygiene: 0,
-            })?
-        oom(params.push(pl))?
-        oom(
-            args.push(
-                ck.hir().add_expr(pty, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: pl }))?,
-            ),
-        )?
-        k = k +% 1
-    }
-    let own = params.as_slice().slice(old, params.len()) ?? return Err(Abort.Internal)
-    let prun = ck.hir().run(own)?
+    thunk_params(ck, call_fn.params, sp, &mut params, &mut args)?
+    let prun = ck.hir().run(params.as_slice())?
     params.deinit()
     let inner_ret = call_fn.ret
     let c = mk_call_fn(ck, inner_ret, sp, fit.call, args.as_slice())?
@@ -1280,12 +1261,47 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     var tf = hir.new_function(call_fn.name, symbol, prun, ret, sp)
     tf.locals = prun
     tf.body = Some(body)
-    tf.precheck = call_fn.precheck
+    tf.precheck = call_fn.precheck  // compiled, and its errors noted, as the closure's own (D-148, D-150)
     tf.instance_notes = call_fn.instance_notes
     tf.foreign_target = call_fn.foreign_target
     let f = ck.hir().add_fn(tf)?
     oom(ck.scopes().closure_fns().push(f))?
     Ok(f)
+}
+
+/// One parameter local per parameter of the call function (`call_params`), into `params`, and a reference to each,
+/// into `args`.
+fn thunk_params(
+    ck: &mut Checker,
+    call_params: hir.IdRun,
+    sp: Span,
+    params: &mut List(u32),
+    args: &mut List(ExprId),
+) Abort!void {
+    var types_of = List(TypeId).init(ck.alloc)
+    errdefer types_of.deinit()
+    for pl in ck.hir.ids_of(call_params) {
+        let l = ck.hir.local(pl) ?? return Err(Abort.Internal)
+        oom(types_of.push(l.ty))?
+    }
+    let nm = ck.ds().text("p")?
+    for pty in types_of.as_slice() {
+        let pl = ck.hir().add_local(hir.HLocal {
+                name: nm,
+                ty: pty,
+                mutable: false,
+                span: sp,
+                is_param: true,
+                id: i64.try_from(params.len()) ?? 0,
+                topic: false,
+                hygiene: 0,
+            })?
+        oom(params.push(pl))?
+        let r = ck.hir().add_expr(pty, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: pl }))?
+        oom(args.push(r))?
+    }
+    types_of.deinit()
+    Ok()
 }
 
 fn same_payload(a: ?TypeId, b: ?TypeId) bool {
@@ -1307,14 +1323,7 @@ fn report_set_not_fitting(
     var k: usize = 0
     while k < missing.len {
         if k > 0 { say(ck, if k + 1 == missing.len { " and " } else { ", " })? }
-        say(ck, "`")?
-        state.say_ts_text(ck, missing[k].name)?
-        if missing[k].payload is Some(p) {
-            say(ck, "(")?
-            say_ty(ck, p)?
-            say(ck, ")")?
-        }
-        say(ck, "`")?
+        say_variant(ck, missing[k].name, missing[k].payload)?
         k = k +% 1
     }
     say(ck, ", which the expected error type `")?
@@ -1322,14 +1331,61 @@ fn report_set_not_fitting(
     say(ck, "` does not have")?
     let m = take(ck)?
     let l = label(ck, "its error set is inferred from its body")?
+    // a variant `E` has under the same name with another payload: say which
+    var notes = List(Text).init(ck.alloc)
+    errdefer notes.deinit()
+    for v in missing {
+        let theirs = match ck.ts.enum_of(e) {
+            Some(en) => match ck.ts.variant_index(e, ck.ts.text(v.name)) {
+                Some(j) => match en.variants.get(j as usize) {
+                    Some(w) => Some(*w),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        }
+        if theirs is Some(w) {
+            say(ck, "`")?
+            say_ty(ck, e)?
+            say(ck, ".")?
+            state.say_ts_text(ck, w.name)?
+            say(ck, "` is ")?
+            say_variant(ck, w.name, w.payload)?
+            say(ck, ", not ")?
+            say_variant(ck, v.name, v.payload)?
+            oom(notes.push(take(ck)?))?
+        }
+    }
     say(ck, "the expected `fn` type takes only the errors of `")?
     say_ty(ck, e)?
-    say(
-        ck,
-        "`: add these variants to it, or convert the errors in the closure (`map_err`, or a `match`) (decisions D-1832)",
-    )?
+    if types.is_error_set(&ck.ts, e) {
+        say(
+            ck,
+            "`, which is inferred from its function's body: convert the errors in the closure (`map_err`, or a `match`), or give that function an error enum (decisions D-1832)",
+        )?
+    } else {
+        say(
+            ck,
+            "`: add these variants to it, or convert the errors in the closure (`map_err`, or a `match`) (decisions D-1832)",
+        )?
+    }
     let hp = take(ck)?
-    error_at(ck, "T001", m, rsp, l, &[], &[], Some(hp))
+    let r = error_at(ck, "T001", m, rsp, l, &[], notes.as_slice(), Some(hp))
+    notes.deinit()
+    r
+}
+
+/// Appends `` `Name` `` or `` `Name(T)` ``.
+fn say_variant(ck: &mut Checker, name: Text, payload: ?TypeId) Abort!void {
+    say(ck, "`")?
+    state.say_ts_text(ck, name)?
+    if payload is Some(p) {
+        say(ck, "(")?
+        say_ty(ck, p)?
+        say(ck, ")")?
+    }
+    say(ck, "`")
 }
 
 fn closure_body(
