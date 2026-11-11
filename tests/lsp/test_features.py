@@ -1258,6 +1258,53 @@ fn pick(o: ?i32) i32 {
         self.assertEqual(keywords, [(3, 9, 2)])
 
 
+class LetElseFeatureTest(unittest.TestCase):
+    """Phase 11e (D-1640) over JSON-RPC: the names a `let P = e else { .. }` binds have a hover and a definition after
+    the statement, and `else |other|` binds a name inside the block."""
+
+    PROGRAM = """\
+const Msg = enum { Pair(i32, u8), Ping }
+
+fn pick(m: Msg) i32 {
+    let .Pair(left, small) = m else |other| {
+        _ = other
+        return 0
+    }
+    left +% (small as i32)
+}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("let_else.charmi")
+        cls.diags = cls.c.open(cls.uri, cls.PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def test_clean(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_of_a_bound_name(self):
+        line, ch = find(self.PROGRAM, "small as")
+        r = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch))
+        self.assertIn("u8", iface_hover_text(r))
+
+    def test_definition_of_a_bound_name(self):
+        line, ch = find(self.PROGRAM, "left +%")
+        r = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 3, "character": 14})
+
+    def test_hover_of_the_other_value(self):
+        line, ch = find(self.PROGRAM, "other\n")
+        r = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch))
+        self.assertIn("Msg", iface_hover_text(r))
+
+
 # ---------------------------------------------------------------------------
 # Interfaces (phase 4g, spec 3.5; decisions D-191..D-198): hovers on an
 # interface, a constrained parameter and a member called in a constrained

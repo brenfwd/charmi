@@ -941,6 +941,12 @@ pub fn let_init(
 pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.Let) Abort!HStmtId {
     let s_span = expr.node_span(ck, s)
     let p_span = expr.node_span(ck, l.pattern)
+    if l.lowered is Some(m) {
+        var names = List(body.PatEntry).init(ck.alloc)
+        let r = check_let_else(ck, bc, s_span, p_span, l, m, &mut names)
+        names.deinit()
+        return r
+    }
     if control.has_or_pattern(ck, l.pattern) {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "`|` patterns in `let` are not supported yet")?
@@ -1026,6 +1032,82 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
     mk_let(ck, s_span, pat, init)
 }
 
+/// `let P = e else { .. }` (D-1640): `let (a, b, ..) = match e { P => (a, b, ..), _ => else-block }`, the names
+/// `a, b, ..` bound again in the enclosing scope (new locals with the arm's names, spans and hygiene).
+fn check_let_else(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s_span: Span,
+    p_span: Span,
+    l: ast.Let,
+    m: ast.NodeId,
+    names: &mut List(body.PatEntry),
+) Abort!HStmtId {
+    var ann: ?TypeId = None
+    if l.ty is Some(t) {
+        let et = fnbody.eval_type(ck, bc, t)?
+        let tsp = expr.node_span(ck, t)
+        ann = Some(expr.runtime_type(ck, bc, et, tsp, "a `let` binding", false)?)
+    }
+    var init = matching.check_let_else(ck, bc, m, ann, names)?
+    let ity = trycoalesce.hty_of(ck, init)
+    if core.is_err(ity) or core.is_never(ity) {
+        pattern.bind_error_names(ck, bc, l.pattern)?
+        return mk_let_wild_err(ck, s_span, p_span, init)
+    }
+    init = rc.materialize(ck, bc, init, None)?
+    let n = names.len()
+    if n == 0 {
+        let pat = ck.hir().add_pat(p_span, ity, hir.HPatKind.Wild)?
+        return mk_let(ck, s_span, pat, init)
+    }
+    var pats = List(u32).init(ck.alloc)
+    let r = let_else_pattern(ck, bc, p_span, ity, names, &mut pats)
+    pats.deinit()
+    mk_let(ck, s_span, r?, init)
+}
+
+/// The pattern of a `let .. else`'s `let`: one binding, or a tuple of them.
+fn let_else_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p_span: Span,
+    ity: TypeId,
+    names: &mut List(body.PatEntry),
+    pats: &mut List(u32),
+) Abort!HPatId {
+    let_else_binds(ck, bc, names, pats)?
+    if pats.len() == 1 { return Ok(*(pats.get(0) ?? return Err(Abort.Internal))) }
+    let run = ck.hir().run(pats.as_slice())?
+    ck
+        .hir()
+        .add_pat(p_span, ity, hir.HPatKind.Tuple(hir.HPatTuple { elems: run, drain_item: false }))
+}
+
+fn let_else_binds(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    names: &mut List(body.PatEntry),
+    pats: &mut List(u32),
+) Abort!void {
+    for pe in names.as_slice() {
+        let (ty, lsp) = match ck.hir.local(pe.local) {
+            Some(x) => (x.ty, x.span),
+            None => return Err(Abort.Internal),
+        }
+        let nl = new_local_sym(ck, bc, ast.Sym { i: pe.name }, ty, false, lsp)?
+        if ck.hir().local_mut(nl) is Some(x) {
+            x.hygiene = pe.hygiene as i64
+        }
+        // The arm's local already had its W002 check: define without a second one.
+        let sc = bc.v.scope
+        expr.scope_define_h(ck, bc, sc, pe.name, pe.hygiene, nl)?
+        let bp = ck.hir().add_pat(lsp, ty, hir.HPatKind.Bind(hir.HPatBind { local: nl }))?
+        oom(pats.push(bp))?
+    }
+    Ok()
+}
+
 /// The inferred error sets in `ty` are known, so patterns over it can be
 /// checked (D-124): False after T031 for one still being inferred, and --
 /// silently -- for one whose function had errors.
@@ -1080,7 +1162,14 @@ pub fn check_irrefutable(
             state.say(ck, " patterns must match every value")?
             let label = vectors.buf_take_from(ck, mk2)
             let mk3 = vectors.buf_mark(ck)
-            state.say(ck, "use `match` to handle the other cases (decisions D-068)")?
+            if mem.eql(u8, what_, "`let`") {
+                state.say(
+                    ck,
+                    "add `else { return .. }` to leave when it does not match, or use `match` (decisions D-068)",
+                )?
+            } else {
+                state.say(ck, "use `match` to handle the other cases (decisions D-068)")?
+            }
             let help = vectors.buf_take_from(ck, mk3)
             control.error(ck, "T016", msg, p_span, label, help)?
         }
@@ -1494,7 +1583,14 @@ pub fn mk_ast_let(
     let pat = ck
         .ast()
         .add(name_span, ast.Kind.BindPat(ast.BindPat { name: name, hygiene: hygiene }))?
-    ck.ast().add(sp, ast.Kind.Let(ast.Let { pattern: pat, ty: ty, value: value }))
+    ck.ast().add(sp, ast.Kind.Let(ast.Let {
+            pattern: pat,
+            ty: ty,
+            value: value,
+            else_: None,
+            else_bind: None,
+            lowered: None,
+        }))
 }
 
 // TEMP(8l): mk_ast_enum_pat_of_name (8l's stand-in; the owning slice replaces it)
