@@ -196,7 +196,6 @@ class ReviewRegressionTests(PackageTestCase):
     """Phase 2.1 review findings (D-109), mostly through the command line."""
 
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): an entry file in a later source root: `import util.a` resolves to the entry file, and the N013 text differs
     def test_entry_file_in_a_later_root_is_shadowed_for_imports(self):
         # FILE is `vendor/util/a.charmi`, but `src` comes first on the search
         # path: `import util.a` names `src/util/a.charmi` (the first root

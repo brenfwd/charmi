@@ -411,6 +411,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
 - `&x` creates a shared borrow; `&mut x` an exclusive borrow. Borrowing never consumes.
 - Lexical-plus-liveness rule (simplified NLL): a borrow is live from creation until its last use. While a shared borrow is live, `x` cannot be moved or mutably borrowed. While a mutable borrow is live, `x` cannot be used at all.
 - References cannot be stored in structs that outlive the function, **except** through explicit lifetime parameters, which v1 does not have. Instead, v1 allows references inside structs only as comptime-marked view types: `struct` with a `&T` field is a **view type** that cannot be returned from a function unless every reference field was derived from a parameter (checked conservatively: returning a view requires that all of its borrows originate from the same single reference parameter). This covers iterators and slices-of-buffers.
+- A value never holds a reference into itself: storing a borrow of memory behind `*p` into the value behind the same `*p` (`self.data = self.path[0..2]`) is `B003`, since the value's owner may move it (decisions D-1960).
 - Error codes `B001` (use while mutably borrowed), `B002` (move while borrowed), `B003` (borrow outlives value), `B004` (returned reference not derived from parameter).
 
 ### 4.5 Free type rules
@@ -735,7 +736,7 @@ extern "c" {
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
 | `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} ({} bytes)", name, n)`, a macro with a variadic parameter (6.4), via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
-| `std.fs` | `File` (linear; `close(self) !void`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
+| `std.fs` | `File` (linear; `close(self) !void`; advisory whole-file locks `lock` / `try_lock` / `unlock`, released by `close`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |

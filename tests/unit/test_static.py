@@ -291,7 +291,6 @@ class InterfaceTests(unittest.TestCase):
                      os.path.join(self.d, "p")], env_extra=env)
         self.assertIn("has no `lib/libc.a`", r.stderr)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): a relative `[build] llvm-libc` of a manifest is not resolved against the manifest's directory (D012)
     def test_manifest_static_and_llvm_libc(self):
         pkg = os.path.join(self.d, "pkg")
         write(os.path.join(pkg, "charmi.toml"),
@@ -689,6 +688,11 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("kqueue", self.lists["macos"])
         self.assertNotIn("kqueue", libc)
         self.assertNotIn("__errno_location", libc)  # errno comes from the headers (D-457)
+        # std.llvm's LLVM-C API is LLVM's, not the C library's (D-473): listed apart
+        for n in ("LLVMContextCreate", "LLVMInitializeX86Target", "LLVMParseCommandLineOptions"):
+            self.assertNotIn(n, libc)
+            self.assertIn(n, self.lists["llvm"])
+        self.assertFalse(any(n.startswith("LLVM") for n in libc))
         self.assertEqual(sorted(libc), self.lists["libc"])
 
     def test_extern_names(self):

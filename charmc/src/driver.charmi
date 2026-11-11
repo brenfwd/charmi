@@ -2929,6 +2929,17 @@ fn push_triples(ds: &mut Diagnostics) Abort!void {
 // The C facts codegen's options carry (D-457, D-458): from the link's C
 // compiler's headers; the unresolved values when a probe fails.
 // TEMP(8x): charmi0 asks lazily and reports D013 for a fact the program uses.
+const ERRNO_UNRESOLVED: []u8 = "charmi.errno.unresolved"
+const SPAWN_CHDIR_UNRESOLVED: []u8 = "charmi.spawn_chdir.unresolved"
+
+// Whether module text `ir` uses a fact of the target's C headers: the
+// errno function, the `addchdir` file action or `sys.c_layout` (D-457, D-458).
+fn uses_c_facts(ir: []u8) bool {
+    contains(ir, ERRNO_UNRESOLVED) or
+        contains(ir, SPAWN_CHDIR_UNRESOLVED) or
+        contains(ir, ".charmi.c_layout")
+}
+
 /// The C facts of the target's headers (D-457): the function behind
 /// `errno`, the `posix_spawn_file_actions_addchdir` variant, the layout of
 /// `struct stat` and the mutexes, and whether `free_sized` exists.
@@ -3117,33 +3128,50 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     }
     cg.debug_prefix_maps = ds.since(pmk)
     // A static build's facts come from its LLVM-libc's headers (D-457).
+    // A build that links nothing (`--emit-obj`, `--emit-llvm`) needs them
+    // only when its code uses one: without an LLVM-libc the facts stay
+    // unresolved, and D012 is reported after code generation if one is used.
     var libc = List(u8).init(alloc)
     errdefer libc.deinit()
+    var deferred = false
     if ti.static {
+        let n0 = ds.len()
         let lt = static_libc(env, res, opts, ds)?
         put(&mut libc, ds.get_text(lt))?
+        if libc.len() == 0 and opts.output.is_none() and ds.len() > n0 {
+            ds.truncate_items(n0)
+            res.libc_dir = None
+            deferred = true
+        }
     }
-    // The C facts, through cheaders' cache below the build cache's directory
-    // when that is in use; the build cache's log records them as one whole
-    // question (D-2000).
-    var cdir = List(u8).init(alloc)
-    errdefer cdir.deinit()
-    if opts.use_cache and buildcache.active(env, "build") { buildcache.root_dir(env, &mut cdir)? }
-    c_facts(env, &mut res.cir, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut cg)?
-    if ds.logging() {
-        var arg = List(u8).init(alloc)
-        errdefer arg.deinit()
-        var ans = List(u8).init(alloc)
-        errdefer ans.deinit()
-        put(&mut arg, triple.as_slice())?
-        put(&mut arg, "\x00")?
-        put(&mut arg, libc.as_slice())?
-        c_facts_answer(env, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut ans)?
-        ds.log_note(inputs.OP_CFACTS, arg.as_slice(), ans.as_slice())
-        ans.deinit()
-        arg.deinit()
+    if deferred {
+        cg.errno_name = res.cir.add_text(ERRNO_UNRESOLVED)?
+        cg.spawn_chdir = res.cir.add_text(SPAWN_CHDIR_UNRESOLVED)?
+    } else {
+        // The C facts, through cheaders' cache below the build cache's directory
+        // when that is in use; the build cache's log records them as one whole
+        // question (D-2000).
+        var cdir = List(u8).init(alloc)
+        errdefer cdir.deinit()
+        if opts.use_cache and buildcache.active(env, "build") {
+            buildcache.root_dir(env, &mut cdir)?
+        }
+        c_facts(env, &mut res.cir, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut cg)?
+        if ds.logging() {
+            var arg = List(u8).init(alloc)
+            errdefer arg.deinit()
+            var ans = List(u8).init(alloc)
+            errdefer ans.deinit()
+            put(&mut arg, triple.as_slice())?
+            put(&mut arg, "\x00")?
+            put(&mut arg, libc.as_slice())?
+            c_facts_answer(env, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut ans)?
+            ds.log_note(inputs.OP_CFACTS, arg.as_slice(), ans.as_slice())
+            ans.deinit()
+            arg.deinit()
+        }
+        cdir.deinit()
     }
-    cdir.deinit()
     libc.deinit()
     var missing = List(u8).init(alloc)
     errdefer missing.deinit()
@@ -3184,6 +3212,10 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         },
     }
     missing.deinit()
+    if deferred and uses_c_facts(res.ir.as_slice()) {
+        let _ = static_libc(env, res, opts, ds)?
+        return Ok(false)
+    }
     res.needs_libm = needs_libm(res.ir.as_slice())
     var libs = List(u8).init(alloc)
     errdefer libs.deinit()
@@ -3755,7 +3787,29 @@ fn link_failed(
         ds.add_note(id, h)?
     }
     hint.deinit()
+    if undefined_llvm(text) {
+        // A std.llvm program linked without LLVM's libraries (D-473).
+        let h = ds.text(
+            "the undefined `LLVM...` symbols are LLVM's C API (std.llvm): link LLVM with the words `uv run python tools/llvm_config.py --link static` prints, as `--link-arg` options or a `[build] link_args` entry (decisions D-473)",
+        )?
+        ds.add_note(id, h)?
+    }
     Ok(id)
+}
+
+/// How a linker reports an undefined `LLVM*` symbol (GNU ld, lld, ld64).
+const UNDEFINED_LLVM: [3][]u8 = [
+    "undefined reference to `LLVM",
+    "undefined symbol: LLVM",
+    "\"_LLVM",
+]
+
+/// The linker's output names an undefined `LLVM*` symbol.
+fn undefined_llvm(text: []u8) bool {
+    for n in &UNDEFINED_LLVM {
+        if contains(text, n) { return true }
+    }
+    false
 }
 
 const LIBCRYPTO_NAMES: [3][]u8 = ["libcrypto.dylib", "libcrypto.tbd", "libcrypto.a"]
@@ -3981,6 +4035,7 @@ fn static_link(
             var undefined = staticlink.Syms.init()
             errdefer undefined.deinit()
             oom(staticlink.file_symbols(env, obj_path, &mut defined, &mut undefined))?
+            oom(defined.finish())?  // `contains` searches the sorted set
             dup_help = defined.contains(dup)
             defined.deinit()
             undefined.deinit()

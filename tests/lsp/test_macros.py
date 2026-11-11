@@ -152,10 +152,6 @@ class MacroFeatureTest(unittest.TestCase):
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-# Mutants on which charmc's sema fails with I001 (`charmc check` of the
-# mutant does too; D-1473): `{ quote }` spliced by a macro into another
-# macro's raw `{ ... }` argument.  charmi0 accepted them.
-CHARMC_SEMA_I001 = {("tests/reject/m003_recursive_macros.charmi", 4)}
 
 
 def macro_corpus() -> list[str]:
@@ -230,18 +226,12 @@ class MacroIndexTest(unittest.TestCase):
                     else:
                         self.c.change(uri, version, [{"text": mutated}])
                         diags = self.c.diagnostics_for(uri, version)
-                    rel = os.path.relpath(path, ROOT)
-                    if (rel, k) in CHARMC_SEMA_I001:
-                        # A charmc sema bug that `charmc check` shows too (D-1473): expected until fixed.
-                        self.assertIn("I001", [d.get("code") for d in diags])
-                    else:
-                        self.assertNotIn("I001", [d.get("code") for d in diags])
+                    self.assertNotIn("I001", [d.get("code") for d in diags])
                     self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
                     self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})
             self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         errors = [n["params"]["message"] for n in self.c.notifications
-                  if n.get("method") == "window/logMessage" and n["params"].get("type") == 1
-                  and not any(p in n["params"]["message"] for (p, _k) in CHARMC_SEMA_I001)]
+                  if n.get("method") == "window/logMessage" and n["params"].get("type") == 1]
         self.assertEqual(errors, [])
 
 

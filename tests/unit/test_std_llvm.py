@@ -147,6 +147,21 @@ class StaticTests(unittest.TestCase):
                      "LLVMTargetMachineEmitToMemoryBuffer", "LLVMInitializeARMTarget"):
             self.assertNotRegex(text, r"\bfn " + name + r"\(", name)
 
+    def test_link_without_llvm_words_names_llvm_config(self) -> None:
+        # A std.llvm program linked without LLVM's libraries: D002 says how to link them (D-473; was ld's raw
+        # undefined references only, tests/backlog/8a_llvm_link_hint).
+        if shutil.which("cc") is None:
+            self.skipTest("no cc")
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "p.charmi")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write("import std.heap\nimport std.llvm.ir\npub fn main() void {\n"
+                         "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
+            p = charmi0(["build", src, "-o", os.path.join(d, "p")])
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("error[D002]: linking failed", p.stderr)
+            self.assertIn("tools/llvm_config.py --link static", p.stderr)
+
     def test_skip_message_without_llvm(self) -> None:
         p = llvm_config(["--check"], {"CHARMI_LLVM_CONFIG": "/nonexistent"})
         self.assertEqual(p.returncode, 0, p.stderr)

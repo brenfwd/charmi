@@ -161,7 +161,6 @@ class PathGraphTests(TmpCase):
         assert span is not None
         self.assertEqual((os.path.basename(os.path.dirname(span.file.path)), span.line), ("dep", 6))
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): a dependency cycle is reported in the root manifest, not in the manifest where it closes
     def test_a_cycle_is_reported_where_it_closes(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='b = { path = "../b" }\n'),
                     **lib("b", deps_text='a = { path = "../a" }\n')})
@@ -245,7 +244,7 @@ class PathGraphTests(TmpCase):
         self.assertEqual(codes(diags), [("D008", 6)])
         self.assertIn("outside the package", diags.items[0].message)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): a dependency's entry-point settings produce no note
+    @unittest.expectedFailure  # test shim gap, not charmc: charmc prints the three `note:` lines, but resolve_deps parses only error/warning lines and has no package graph (`g.packages`)
     def test_entry_point_settings_of_a_dependency_are_noted(self):
         self.write({**app('u = { path = "../u" }\n'),
                     "u/charmi.toml": pkg_toml("u", extra='[source]\npath = ["../vendor"]\n').replace(

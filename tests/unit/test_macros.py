@@ -26,7 +26,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 class SpanTests(unittest.TestCase):
 
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): the P001 help for macro-made code differs
     def test_help_texts_do_not_quote_the_call_for_macro_made_code(self):
         # P001 comes from range analysis: run the whole front end.
         tmp = tempfile.mkdtemp(prefix="charmi0-macros-")

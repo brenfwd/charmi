@@ -171,6 +171,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("test result: ok.", proc.stdout)
 
+    def test_std_file_by_path_is_its_std_module(self):
+        """A std file given by path is its `std.*` module, also when its directory becomes a source root: type
+        names print with the `std.` prefix (std/testing.charmi's own expect_eq tests check them)."""
+        full = os.path.join(ROOT, "std", "testing.charmi")
+        for path in (full, os.path.relpath(full, ROOT)):
+            proc = run_cli(["test", path], cwd=ROOT)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("test std.testing: ", proc.stdout)
+            self.assertIn("test result: ok.", proc.stdout)
+
     def test_package_order(self):
         """A package is one executable: modules by path, tests in source
         order; `tests/` is searched after `src`."""

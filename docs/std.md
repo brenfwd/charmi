@@ -103,7 +103,9 @@ borrowed them and used `?`; that still works.
   `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
   works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
   `BufReader(R, N)` with `read_until`; `io.copy`, `io.read_to_end`.
-* `std.fs`: `File` (linear; `close(self) IoError!void`), `OpenOptions`,
+* `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
+  locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
+  `close` also releases), `OpenOptions`,
   `SeekFrom`, `Dir` / `DirEntry`, `Metadata`, `FileKind`; `Fs` methods
   `stat`, `create_dir`, `remove_dir`, `remove_file`, `rename`, `read_file`,
   `read_into`, `read_to_string`, `write_file`.  `std.fs.path`: `basename`,
@@ -158,6 +160,7 @@ allocator):
 | `v.sort_unstable()` | `v.sort_unstable()` |
 | `Box::new(x)` | `Box(T).new(a, x)?` |
 | `fs::read_to_string(p)?` | `env.fs().read_to_string(p, &mut s)?` |
+| `f.lock()?` ... `drop(f)` (Rust 1.89 `File::lock`) | `f.lock()?` ... `f.close()?` (the lock goes with the file) |
 | `println!("{}", x)` | `fmt("{}\n", x).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
 | `std::process::exit(3)` | `process.exit(3)` |
 | `std::env::args()` | `env.args()` |
@@ -529,6 +532,9 @@ the host).  The differences a program can notice:
   `e.kind()` (`ErrorKind`), which is the same everywhere.
 * `File.sync` on macOS is `F_FULLFSYNC` (data on the medium, not in the drive's
   cache): slower and stronger than Linux's `fsync`.
+* `File.lock` and its relatives are `flock(2)` on Linux and macOS (advisory,
+  per open file: two opens of one file in one process are two owners); a
+  target whose C library has no `flock` (WASI) gives `Os(ENOSYS)`.
 * `std.event` on macOS (kqueue) reports a handle that is both readable and
   writable as two events, updates a handle registered twice instead of failing
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).

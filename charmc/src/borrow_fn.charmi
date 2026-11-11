@@ -233,6 +233,10 @@ pub const Fc = linear struct {
     ext_loan: Map(u32, u32),
     returned_bad: List(u32),
     fiber_stored: List(u32),
+    /// Loans the current instruction stored into the memory they borrow
+    /// (a self-referential store, D-1960); `self_reported`: reported ones.
+    self_stores: List(u32),
+    self_reported: List(u32),
     cur_loan: u32,
     cur_h: List(u64),
     cur_live: List(u32),
@@ -279,6 +283,8 @@ pub const Fc = linear struct {
             ext_loan: Map(u32, u32).init(alloc),
             returned_bad: List(u32).init(alloc),
             fiber_stored: List(u32).init(alloc),
+            self_stores: List(u32).init(alloc),
+            self_reported: List(u32).init(alloc),
             cur_loan: NONE,
             cur_h: List(u64).init(alloc),
             cur_live: List(u32).init(alloc),
@@ -322,6 +328,8 @@ pub const Fc = linear struct {
             ext_loan,
             returned_bad,
             fiber_stored,
+            self_stores,
+            self_reported,
             cur_loan: _,
             cur_h,
             cur_live,
@@ -355,6 +363,8 @@ pub const Fc = linear struct {
         ext_loan.deinit()
         returned_bad.deinit()
         fiber_stored.deinit()
+        self_stores.deinit()
+        self_reported.deinit()
         cur_h.deinit()
         cur_live.deinit()
         order.deinit()
@@ -856,6 +866,34 @@ fn ptr_loans(h: []u64, op: Operand, out: &mut List(u32)) Abort!void {
     }
 }
 
+/// The number of `Deref` projections of `p`, and whether it starts with one.
+fn deref_shape(c: &Cir, p: Place) (u32, bool) {
+    var n: u32 = 0
+    var first = false
+    var i: usize = 0
+    for pr in c.proj_list(p) {
+        if pr is Proj.Deref {
+            if i == 0 { first = true }
+            n = n +% 1
+        }
+        i = i +% 1
+    }
+    (n, first)
+}
+
+/// A store through `dest` (a place behind `*q`) of loan `lid`, a borrow of
+/// memory directly behind the same `*q` (one deref): the value behind `q`
+/// would hold a reference into itself, which dangles once its owner moves
+/// it (D-1960).  Recorded for `check_self_stores`.
+fn note_self_store(k: &mut Fc, c: &Cir, dest: Place, lid: u32) Abort!void {
+    let l = loan(k, lid)?
+    if l.external() or l.place.local != dest.local { return Ok() }
+    let (dn, dfirst) = deref_shape(c, dest)
+    let (ln, lfirst) = deref_shape(c, l.place)
+    if dn == 0 or not dfirst or ln != 1 or not lfirst { return Ok() }
+    sadd(&mut k.self_stores, lid)
+}
+
 fn write_holds(
     k: &mut Fc,
     c: &Cir,
@@ -884,7 +922,10 @@ fn write_holds(
         for t in targets.as_slice() {
             for l in new { add_hold(h, t, l)? }
         }
-        for l in new { add_hold(h, dest.local, l)? }
+        for l in new {
+            add_hold(h, dest.local, l)?
+            note_self_store(k, c, dest, l)?
+        }
         targets.deinit()
         base.deinit()
         return Ok()
@@ -933,6 +974,7 @@ fn transfer_holds(
     idx: u32,
     inst: &Inst,
 ) Abort!void {
+    k.self_stores.clear()
     match *inst {
         Inst.Assign(a) => {
             var new = List(u32).init(k.alloc)
@@ -1251,6 +1293,30 @@ fn call_stores_in(
     Ok()
 }
 
+/// `target` (a target loan's place) now holds `sl`.
+/// A target that is itself a reference or a `dyn` view stands for the memory
+/// behind it, where the callee's store lands: not a self-referential store.
+fn hold_stored(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    target: Place,
+    sl: u32,
+) Abort!void {
+    add_hold(h, target.local, sl)?
+    let tty = ptype(k, c, ts, target)?
+    let behind = match ts.kind(tty) {
+        Ty.Ref(_) => true,
+        Ty.RawPtr(_) => true,
+        Ty.Dyn(_) => true,
+        Ty.LinearDyn(_) => true,
+        _ => false,
+    }
+    if behind { return Ok() }
+    note_self_store(k, c, target, sl)
+}
+
 /// One target loan `tl` of `call_stores`.
 fn store_into(
     k: &mut Fc,
@@ -1267,6 +1333,13 @@ fn store_into(
     if tloan.external() {
         for sl in s.stored.as_slice() {
             let sp = sl_place(k, sl)?
+            // The argument's own loans (the memory it points to): the callee
+            // cannot store them through the argument itself (D-1960).
+            if not is_ext(k, sl) and
+                shas(s.own_path.as_slice(), sl) and
+                not shas(s.others.as_slice(), sl) {
+                continue
+            }
             if is_ext(k, sl) {
                 if dyn_arg and s.holders.len() == 0 { continue }
                 add_hold(h, SINK, sl)?
@@ -1312,27 +1385,27 @@ fn store_into(
             if shared_only {
                 if any_contains_ref(ts, s.inner.as_slice())? and
                     ext_reachable(k, c, ts, s.inner.as_slice(), sl)? {
-                    add_hold(h, target.local, sl)?
+                    hold_stored(k, c, ts, h, target, sl)?
                 }
             } else if (types.contains_ref(ts, tty)? or holds_raw_ref_memory(k, ts, tty)?) and
                 ext_reachable(k, c, ts, s.one.as_slice(), sl)? {
-                add_hold(h, target.local, sl)?
+                hold_stored(k, c, ts, h, target, sl)?
             }
         } else if shared_only {
             if any_can_point(k, c, ts, s.inner.as_slice(), sp)? {
-                add_hold(h, target.local, sl)?
+                hold_stored(k, c, ts, h, target, sl)?
             } else if opaque_fits(k, ts, &s.opaque, s.opool.as_slice(), sl, s.inner.as_slice())? {
-                add_hold(h, target.local, sl)?
+                hold_stored(k, c, ts, h, target, sl)?
             }
         } else if opaque_fits(k, ts, &s.opaque, s.opool.as_slice(), sl, s.one.as_slice())? {
-            add_hold(h, target.local, sl)?
+            hold_stored(k, c, ts, h, target, sl)?
         } else if any_can_point(k, c, ts, s.one.as_slice(), sp)? {
-            add_hold(h, target.local, sl)?
+            hold_stored(k, c, ts, h, target, sl)?
         } else if types.contains_ref(ts, tty)? {
             let slty = ptype(k, c, ts, loan(k, sl)?.place)?
             if reaches_open(k, ts, slty)? and
                 carriers_may_point(k, c, ts, h.as_slice(), call, sl, tty)? {
-                add_hold(h, target.local, sl)?
+                hold_stored(k, c, ts, h, target, sl)?
             }
         }
     }
@@ -3391,6 +3464,64 @@ fn check_fiber_store(
     Ok()
 }
 
+/// B003 for each loan the instruction just stored into the memory it
+/// borrows (`note_self_store`, D-1960).
+fn check_self_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    span: ?Span,
+) Abort!void {
+    var i: usize = 0
+    while i < k.self_stores.len() {
+        let lid = *(k.self_stores.get(i) ?? break)
+        i = i +% 1
+        if shas(k.self_reported.as_slice(), lid) { continue }
+        sadd(&mut k.self_reported, lid)?
+        let l = loan(k, lid)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        let owner = local_name(k, c, ds, l.place.local, "the reference")?
+        let m = ds.mark()
+        ds.push("a reference into `")?
+        ds.push_text(pn)?
+        ds.push("` cannot be stored in the value it points into")?
+        let msg = ds.since(m)
+        let m1 = ds.mark()
+        ds.push("stored behind `")?
+        ds.push_text(owner)?
+        ds.push("` here")?
+        let label = ds.since(m1)
+        let m2 = ds.mark()
+        ds.push("borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` created here")?
+        let ll = ds.since(m2)
+        let note = ds.text(
+            "the value would refer to itself: once its owner moves it, the reference points to the old place (decisions D-1960)",
+        )?
+        let help = ds.text(
+            "store a position (an index or offset into the field) instead of a reference, or keep the data outside the struct",
+        )?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+    }
+    Ok()
+}
+
 /// The parameters whose EXTERNAL pseudo-loans are among `hl`, appended.
 fn external_params(k: &Fc, hl: []u32, out: &mut List(u32)) Abort!void {
     let start = out.len()
@@ -3814,6 +3945,9 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
             if fiber_recv != NONE {
                 check_fiber_store(k, c, ts, ds, h.as_slice(), linearity.inst_span(&inst))?
             }
+            // After the fiber check: its message is the more specific one for a
+            // borrow of a fiber's captures (both are B003 at the same place).
+            check_self_stores(k, c, ts, ds, linearity.inst_span(&inst))?
             i = i +% 1
         }
         k.cur_loan = NONE
