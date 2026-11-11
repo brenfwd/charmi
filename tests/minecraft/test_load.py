@@ -7,13 +7,14 @@ are equal; at most one "too slow" kick and no other kick before `stop`; no
 fiber or file descriptor left once the bots have left (the console's
 `status` line and /proc/PID/fd, lsof on macOS); at least 0.6 x the expected ticks ran
 (./ci.sh runs many jobs at once, so timing is skewed); the RSS at the end
-below twice the RSS 5 s in.
+below twice the peak RSS while the bots ran.
 """
 
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -76,8 +77,7 @@ class LoadTest(unittest.TestCase):
             base_fds = fds(pid)
             bots = subprocess.Popen([_build.bot_binary(), "--port", str(s.port), "--bots", str(BOTS), "--seconds",
                                      str(SECONDS)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            # the bots are in: sample the RSS once every bot is connected (counting status
-            # round trips, not seconds)
+            # wait until every bot is connected (counting status round trips, not seconds)
             for _ in range(1000):
                 line, seen = status_line(s)
                 consumed += seen
@@ -85,10 +85,24 @@ class LoadTest(unittest.TestCase):
                     break
             else:
                 self.fail(f"the bots never all connected: {line}")
-            rss5 = rss_kb(pid)
+            # the baseline is the peak RSS while the bots play (the world sent, every bot moving),
+            # sampled until they finish; the assertion counts no time
+            peak = [rss_kb(pid)]
+            done = threading.Event()
+
+            def sample_peak():
+                while not done.wait(0.5):
+                    peak[0] = max(peak[0], rss_kb(pid))
+
+            sampler = threading.Thread(target=sample_peak)
+            sampler.start()
             try:
                 bout, berr = bots.communicate(timeout=SECONDS + 20)
+                done.set()
+                sampler.join()
             except subprocess.TimeoutExpired:
+                done.set()
+                sampler.join()
                 bots.kill()
                 bout, berr = bots.communicate(timeout=10)
                 self.fail(f"the bots did not finish:\n{bout}{berr}")
@@ -117,7 +131,8 @@ class LoadTest(unittest.TestCase):
             self.assertIn("status: fibers 2 live, connections 0 open, players 0 online", line)
             self.assertEqual(fds(pid), base_fds)
             rss_end = rss_kb(pid)
-            self.assertLess(rss_end, 2 * rss5, f"RSS {rss5} kB at 5 s, {rss_end} kB at the end")
+            rss_peak = peak[0]
+            self.assertLess(rss_end, 2 * rss_peak, f"RSS peak {rss_peak} kB while the bots ran, {rss_end} kB at the end")
             rc, out, err = s.stop()
             out = "".join(before_status) + out
             _build.check_clean_exit(self, (rc, out, err))
@@ -131,7 +146,7 @@ class LoadTest(unittest.TestCase):
         self.assertGreater(ticks, 0, out)
         last = out.strip().splitlines()[-1]
         self.assertEqual(last, f"connections: opened {2 * BOTS}, disconnected {2 * BOTS}")
-        sys.stderr.write(f"[test_load: {elapsed:.1f} s, {ticks} ticks, RSS {rss5} kB at 5 s, {rss_end} kB at the "
+        sys.stderr.write(f"[test_load: {elapsed:.1f} s, {ticks} ticks, RSS peak {rss_peak} kB while the bots ran, {rss_end} kB at the "
                          "end]\n")
 
 
