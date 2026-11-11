@@ -99,6 +99,37 @@ class ToolchainTests(CharmiTest):
                 os.environ["CHARMI_LOCKED_TOOLCHAIN"] = env_old
         self.assertEqual(r.returncode, 2)
 
+    def test_locked_env_spellings_and_json_finished(self) -> None:
+        d = self.package(OTHER)
+        old = os.environ.get("CHARMI_LOCKED_TOOLCHAIN")
+        try:
+            for value, locked in (("true", True), ("yes", True), ("0", False), ("", False)):
+                os.environ["CHARMI_LOCKED_TOOLCHAIN"] = value
+                r = self.charmi("check", cwd=d)
+                self.assertEqual(r.returncode, 2 if locked else 0, value)
+            os.environ["CHARMI_LOCKED_TOOLCHAIN"] = "1"
+            r = self.charmi("check", "--json", cwd=d)
+        finally:
+            if old is None:
+                del os.environ["CHARMI_LOCKED_TOOLCHAIN"]
+            else:
+                os.environ["CHARMI_LOCKED_TOOLCHAIN"] = old
+        self.assertEqual(r.returncode, 2)
+        events = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(events[0]["level"], "error")
+        self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 2})
+
+    def test_show_reports_a_broken_manifest(self) -> None:
+        d = self.package(OTHER, extra='toolchain = "cafebabedead"\n')
+        r = self.charmi("toolchain", "show", cwd=d)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("is not valid TOML: Cannot overwrite a value", r.stderr)
+        self.remove_package()
+        d = self.package("1.2")
+        r = self.charmi("toolchain", "show", cwd=d)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("error[D004]: `package.toolchain`", r.stderr)
+
     def test_locked_match_passes(self) -> None:
         d = self.package(self.me)
         r = self.charmi("check", "--locked-toolchain", cwd=d)
@@ -109,7 +140,8 @@ class ToolchainTests(CharmiTest):
             (self.me[:7], "too short: at least 8 hex digits"),
             (self.me.upper(), "not lowercase hex digits"),
             ("1" * 65, "longer than a compiler identity"),
-            ("v1.2.3.4.5", "not lowercase hex digits"),
+            ("v1.2.3.4.5", "a toolchain is a build hash, not a version or a name"),
+            ("1.2", "a toolchain is a build hash, not a version or a name"),
         ]
         for pin, label in cases:
             self.remove_package()
@@ -118,7 +150,9 @@ class ToolchainTests(CharmiTest):
             self.assertEqual(r.returncode, 1, pin)
             self.assertIn("error[D004]: `package.toolchain` in `charmi.toml` must name a compiler build, found `", r.stderr)
             self.assertIn(label, r.stderr)
-            self.assertIn("= help: write the first 8 to 64 lowercase hex digits of `charmi toolchain show`", r.stderr)
+            self.assertIn("= help: write 8 to 64 lowercase hex digits of the build hash that `charmi toolchain show` prints "
+                          "after `compiler`, e.g. `toolchain = \"3f9a1c07b2e4\"`, or run `charmi toolchain pin` to "
+                          "write this compiler's", r.stderr)
 
     def test_not_a_string(self) -> None:
         d = self.package(extra="")
@@ -201,7 +235,8 @@ class ToolchainTests(CharmiTest):
                       r.stderr)
         r = self.charmi("toolchain", "use", cwd=self.work)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("error: `charmi toolchain` takes `show` or `pin`", r.stderr)
+        self.assertEqual(r.stderr, "error: `charmi toolchain use` is not a command: `charmi toolchain` takes `show` or "
+                                   "`pin`\nusage: charmi toolchain show | pin\nrun `charmi help toolchain` for its options\n")
         r = self.charmi("help", "toolchain")
         self.assertEqual(r.returncode, 0)
         self.assertIn("usage: charmi toolchain show | pin", r.stdout)
