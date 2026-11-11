@@ -1,0 +1,489 @@
+// Phase 11y unit 3 (D-1849): `pipe.Zlib` (Minecraft's data-length format) and `pipe.Deflate` as frame layers.
+// Round trips either side of the threshold (data length 0 below it), hand-built hostile frames (a declared size
+// under the threshold or over `inflate_max`, a stream that inflates to less or more than it declares, a bomb, a
+// negative or cut data length, corrupt data), the bound proved with an allocator that has no room for the bomb,
+// raw deflate with a bomb stopped at max + 1, the layer switched on mid-stream under a codec, and 2,000 random
+// and mutated frames.
+// expect-output:
+// edges: 15 -> 00, 16 -> 10, 17 -> 11
+// roundtrip: 15 16 17 1000 1000 same true
+// empty: [] 00
+// empty back: []
+// threshold 0: 0 5
+// raw under the threshold: ok 40 bytes
+// below threshold: zlib: frame 1: size 5 is below the minimum 16
+// over max: zlib: frame 2: size 9000 exceeds max 4096
+// huge: zlib: frame 3: size 2147483647 exceeds max 4096
+// short: zlib: frame 4: size 50, expected 100
+// long: zlib: frame 5: the data inflates past its limit
+// bomb frame: 5006 bytes
+// bomb: zlib: frame 6: the data inflates past its limit
+// negative: zlib: frame 7: invalid value -1
+// cut: zlib: frame 8: `data length`: the input ends at byte 1 (1 more bytes needed)
+// corrupt: zlib: frame 9: corrupt compressed data: bad header or bytes after the stream
+// good again: ok 20 bytes
+// write over max: zlib: frame 0: size 5000 exceeds max 4096 (output 0 bytes)
+// bounded: zlib: frame 0: the data inflates past its limit (allocator used 131072 of 262144)
+// deflate: 100 5 | deflate: frame 2: size 101 exceeds max 100
+// deflate trailing: deflate: frame 3: corrupt compressed data: bad header or bytes after the stream
+// switched: plain [Chat "before"] zlib [Chat "after after after after after after"] 35
+// fuzz: 2000 frames, no panic, bound held
+import std.collections.List
+import std.compress.deflate
+import std.compress.zlib
+import std.env.Env
+import std.heap
+import std.io
+import std.mem
+
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+@packet(0x01)
+pub const Chat = struct {
+    @wire(.Str, max = 64) pub text: []u8,
+}
+
+pub const In = enum {
+    Chat(Chat),
+}
+
+const ZLayers = struct {
+    pub framing: pipe.Framed(MC, FRAME),
+    pub z: pipe.Zlib,
+}
+
+const Z = pipe.Stack(ZLayers)
+
+fn zlayers(threshold: usize, max: usize) ZLayers {
+    ZLayers {
+        framing: pipe.Framed(MC, FRAME).init(),
+        z: pipe.Zlib { threshold: threshold, inflate_max: max },
+    }
+}
+
+// A stack whose compression is made with its values (`Stack.with`: no `init`, no default bound).
+fn zstack(threshold: usize, max: usize, alloc: mem.Allocator) Z {
+    Z.with(alloc, zlayers(threshold, max))
+}
+
+const DLayers = struct {
+    pub framing: pipe.Framed(MC, FRAME),
+    pub d: pipe.Deflate,
+}
+
+const D = pipe.Stack(DLayers)
+
+fn dstack(max: usize, alloc: mem.Allocator) D {
+    D.with(alloc, DLayers {
+        framing: pipe.Framed(MC, FRAME).init(),
+        d: pipe.Deflate { inflate_max: max },
+    })
+}
+
+// Only the framer: hand-built frames go through it.
+const Plain = pipe.Stack(
+    struct {
+        pub framing: pipe.Framed(MC, FRAME),
+    },
+)
+
+const Chats = pipe.Stack(
+    struct {
+        pub framing: pipe.Framed(MC, FRAME),
+        pub z: pipe.Switch(pipe.Zlib),
+        pub codec: pipe.Codec(MC),
+    },
+)
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn varint(n: usize, out: &mut List(u8)) !void {
+    var rest = n
+    loop {
+        let low = (rest & 0x7F).truncate(u8)
+        rest = rest >> 7
+        if rest == 0 {
+            out.push(low)?
+            break
+        }
+        out.push(low | 0x80)?
+    }
+    Ok()
+}
+
+// `data` as a zlib stream behind a data length of `declared`.
+fn zframe(declared: usize, data: []u8, out: &mut List(u8)) !void {
+    varint(declared, out)?
+    zlib.compress(heap.page(), data, 1, out)?
+    Ok()
+}
+
+fn run(w: dyn io.Writer) !void {
+    edges(w)?
+    hostile(w)?
+    bounded(w)?
+    raw_deflate(w)?
+    switched(w)?
+    fuzz(w)?
+    Ok()
+}
+
+// The data length byte of the first frame a `Z` stack (threshold 16) writes for `n` bytes.
+fn edges(w: dyn io.Writer) !void {
+    fmt("edges:").write_to(w)?
+    var tx = zstack(16, 4096, heap.page())
+    defer tx.deinit()
+    for n in [15usize, 16, 17] {
+        var body = List(u8).init(heap.page())
+        defer body.deinit()
+        body.resize(n, 0x41)?
+        let before = tx.output().len
+        tx.write_frame(body.as_slice())?
+        // The frame is [length][data length][..]: the data length is the second byte.
+        let dl = *(tx.output().get(before +% 1) ?? &0u8)
+        fmt(" {} -> {}{}", n, digit(dl >> 4), digit(dl & 15)).write_to(w)?
+        if n < 17 { fmt(",").write_to(w)? }
+    }
+    fmt("\n").write_to(w)?
+    // Round trips.
+    var rx = zstack(16, 4096, heap.page())
+    defer rx.deinit()
+    tx.drain_to(&mut rx)?
+    fmt("roundtrip:").write_to(w)?
+    loop {
+        match rx.next()? {
+            Some(f) => fmt(" {}", f.len).write_to(w)?,
+            None => break,
+        }
+    }
+    var big = List(u8).init(heap.page())
+    defer big.deinit()
+    big.resize(1000, 0x42)?
+    var rnd = List(u8).init(heap.page())
+    defer rnd.deinit()
+    var x: u32 = 12345
+    for k in 0..1000 {
+        x = x *% 1103515245 +% 12345
+        rnd.push((x >> 16).truncate(u8))?
+    }
+    tx.write_frame(big.as_slice())?
+    tx.write_frame(rnd.as_slice())?
+    tx.drain_to(&mut rx)?
+    // Incompressible data round trips too (it just does not shrink).
+    let f1 = rx.next()? ?? ""
+    fmt(" {}", f1.len).write_to(w)?
+    let f2 = rx.next()? ?? ""
+    fmt(" {}", f2.len).write_to(w)?
+    fmt(" same {}\n", f2 == rnd.as_slice()).write_to(w)?
+    // The empty frame is [0].
+    var e = zstack(16, 4096, heap.page())
+    defer e.deinit()
+    e.write_frame("")?
+    var er = zstack(16, 4096, heap.page())
+    defer er.deinit()
+    fmt("empty: [{}] {}{}\n", "", digit(0), digit(*(e.output().get(1) ?? &9u8))).write_to(w)?
+    e.drain_to(&mut er)?
+    let got = er.next()? ?? "none"
+    fmt("empty back: [{}]\n", got).write_to(w)?
+    // Threshold 0 compresses everything but the empty frame (it would read back as raw zlib bytes).
+    var z0 = zstack(0, 4096, heap.page())
+    defer z0.deinit()
+    var z0r = zstack(0, 4096, heap.page())
+    defer z0r.deinit()
+    z0.write_frame("")?
+    z0.write_frame("hello")?
+    z0.drain_to(&mut z0r)?
+    let first = (z0r.next()? ?? "none").len
+    let second = (z0r.next()? ?? "none").len
+    fmt("threshold 0: {} {}\n", first, second).write_to(w)?
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+// Writes `body` (as it goes below the compression layer) through the framer and moves it to `rx`.
+fn hand(comptime R: type, body: []u8, wr: &mut Plain, rx: &mut R) !void {
+    wr.write_frame(body)?
+    let n = wr.output().len
+    rx.feed(wr.output())?
+    wr.consume_output(n)
+    Ok()
+}
+
+// What `rx` makes of the next frame, under `label`.
+fn show(comptime R: type, label: []u8, rx: &mut R, w: dyn io.Writer) !void {
+    match rx.next() {
+        Ok(Some(f)) => fmt("{}: ok {} bytes\n", label, f.len).write_to(w)?,
+        Ok(None) => fmt("{}: none\n", label).write_to(w)?,
+        Err(e) => fmt("{}: {}\n", label, e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn hostile(w: dyn io.Writer) !void {
+    var wr = Plain.init(heap.page())
+    defer wr.deinit()
+    var rx = zstack(16, 4096, heap.page())
+    defer rx.deinit()
+    var body = List(u8).init(heap.page())
+    defer body.deinit()
+    var data = List(u8).init(heap.page())
+    defer data.deinit()
+
+    // 0: data length 0 passes as it is, whatever its size.
+    body.push(0)?
+    body.extend_from_slice("0123456789012345678901234567890123456789")?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "raw under the threshold", &mut rx, w)?
+
+    // 1: a declared size under the threshold.
+    body.clear()
+    zframe(5, "hello", &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "below threshold", &mut rx, w)?
+
+    // 2, 3: a declared size over `inflate_max`: refused before inflating.
+    body.clear()
+    zframe(9000, "hello hello hello hello", &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "over max", &mut rx, w)?
+    body.clear()
+    zframe(2147483647, "hello hello hello hello", &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "huge", &mut rx, w)?
+
+    // 4: a stream that inflates to less than it declares.
+    data.resize(50, 0x61)?
+    body.clear()
+    zframe(100, data.as_slice(), &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "short", &mut rx, w)?
+
+    // 5: and to more.
+    data.resize(200, 0x61)?
+    body.clear()
+    zframe(100, data.as_slice(), &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "long", &mut rx, w)?
+
+    // 6: a bomb: 1 MiB of zeros (about 1 KB compressed) declared as 4,000 bytes.
+    data.resize(1048576, 0)?
+    body.clear()
+    zframe(4000, data.as_slice(), &mut body)?
+    fmt("bomb frame: {} bytes\n", body.len()).write_to(w)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "bomb", &mut rx, w)?
+
+    // 7: a negative data length (-1 as a 5-byte VarInt).
+    body.clear()
+    body.extend_from_slice(&[0xFFu8, 0xFF, 0xFF, 0xFF, 0x0F, 1, 2, 3])?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "negative", &mut rx, w)?
+
+    // 8: a data length cut off.
+    body.clear()
+    body.push(0x80)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "cut", &mut rx, w)?
+
+    // 9: a data length and garbage.
+    body.clear()
+    varint(100, &mut body)?
+    body.extend_from_slice("this is not a zlib stream, honest")?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "corrupt", &mut rx, w)?
+
+    // 10: the stream carries on after every error: a good frame.
+    data.resize(20, 0x62)?
+    body.clear()
+    zframe(20, data.as_slice(), &mut body)?
+    hand(Z, body.as_slice(), &mut wr, &mut rx)?
+    show(Z, "good again", &mut rx, w)?
+    rx.finish()?
+
+    // Writing a frame over `inflate_max` is refused and writes nothing.
+    var tx = zstack(16, 4096, heap.page())
+    defer tx.deinit()
+    data.resize(5000, 0x63)?
+    match tx.write_frame(data.as_slice()) {
+        Ok(_) => fmt("write over max: written?\n").write_to(w)?,
+        Err(e) => fmt("write over max: {} (output {} bytes)\n", e, tx.output().len).write_to(w)?,
+    }
+    Ok()
+}
+
+// The bomb again, with an allocator that has no room for it: the layer stops at the declared size.
+fn bounded(w: dyn io.Writer) !void {
+    var bomb = List(u8).init(heap.page())
+    defer bomb.deinit()
+    var data = List(u8).init(heap.page())
+    defer data.deinit()
+    data.resize(8388608, 0)?
+    zframe(4000, data.as_slice(), &mut bomb)?
+    var space = [0u8] ** 262144
+    var fixed = heap.FixedBuffer.init(&mut space)
+    let e = bomb_in(fixed.allocator(), bomb.as_slice())
+    match e {
+        Some(pipe.Error.OutOfMemory) => fmt("bounded: ran out of memory\n").write_to(w)?,
+        Some(err) => fmt("bounded: {} (allocator used {} of 262144)\n", err, fixed.used()).write_to(
+            w,
+        )?,
+        None => fmt("bounded: inflated?\n").write_to(w)?,
+    }
+    Ok()
+}
+
+// The stack's error for a frame of `bomb`, with every allocation from `alloc`.
+fn bomb_in(alloc: mem.Allocator, bomb: []u8) ?pipe.Error {
+    var wr = Plain.init(heap.page())
+    defer wr.deinit()
+    var rx = Z.with(alloc, zlayers(16, 4096))
+    defer rx.deinit()
+    let _ = hand(Z, bomb, &mut wr, &mut rx)
+    match rx.next() {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+// Raw deflate per frame.
+fn raw_deflate(w: dyn io.Writer) !void {
+    var tx = dstack(100, heap.page())
+    defer tx.deinit()
+    var rx = dstack(100, heap.page())
+    defer rx.deinit()
+    var data = List(u8).init(heap.page())
+    defer data.deinit()
+    data.resize(100, 0x61)?
+    tx.write_frame(data.as_slice())?
+    tx.write_frame("hello")?
+    tx.drain_to(&mut rx)?
+    let a = (rx.next()? ?? "").len
+    let b = (rx.next()? ?? "").len
+    fmt("deflate: {} {}", a, b).write_to(w)?
+    // A bomb: 10,000 zeros against `inflate_max` 100 stops at 101.
+    var big = List(u8).init(heap.page())
+    defer big.deinit()
+    big.resize(10000, 0)?
+    var raw = List(u8).init(heap.page())
+    defer raw.deinit()
+    var wr = Plain.init(heap.page())
+    defer wr.deinit()
+    var deflated = List(u8).init(heap.page())
+    defer deflated.deinit()
+    deflate.compress(heap.page(), big.as_slice(), 1, &mut deflated)?
+    hand(D, deflated.as_slice(), &mut wr, &mut rx)?
+    match rx.next() {
+        Ok(_) => fmt(" | inflated?\n").write_to(w)?,
+        Err(e) => fmt(" | {}\n", e).write_to(w)?,
+    }
+    // Bytes after the end of the stream.
+    var more = List(u8).init(heap.page())
+    defer more.deinit()
+    var small = List(u8).init(heap.page())
+    defer small.deinit()
+    deflate.compress(heap.page(), "hello hello hello", 1, &mut small)?
+    more.extend_from_slice(small.as_slice())?
+    more.extend_from_slice("tail")?
+    hand(D, more.as_slice(), &mut wr, &mut rx)?
+    match rx.next() {
+        Ok(_) => fmt("deflate trailing: inflated?\n").write_to(w)?,
+        Err(e) => fmt("deflate trailing: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}
+
+// The layer off, then switched on after a frame; under a codec.
+fn switched(w: dyn io.Writer) !void {
+    var tx = Chats.init(heap.page())
+    defer tx.deinit()
+    var rx = Chats.init(heap.page())
+    defer rx.deinit()
+    tx.write(Chat, &Chat { text: "before" })?
+    let plain = tx.output().len
+    tx.enable(pipe.Zlib { threshold: 16, inflate_max: 4096 })?
+    tx.write(Chat, &Chat { text: "after after after after after after" })?
+    tx.drain_to(&mut rx)?
+    fmt("switched: plain").write_to(w)?
+    match rx.read(In)? {
+        Some(In.Chat(c)) => fmt(" [Chat \"{}\"]", c.text).write_to(w)?,
+        None => fmt(" none").write_to(w)?,
+    }
+    rx.enable(pipe.Zlib { threshold: 16, inflate_max: 4096 })?
+    fmt(" zlib").write_to(w)?
+    match rx.read(In)? {
+        Some(In.Chat(c)) => fmt(" [Chat \"{}\"] {}\n", c.text, c.text.len).write_to(w)?,
+        None => fmt(" none\n").write_to(w)?,
+    }
+    Ok()
+}
+
+// Random and mutated frames: only `Ok` or a `Layer` error, never a panic, and nothing over `inflate_max`.
+fn fuzz(w: dyn io.Writer) !void {
+    var wr = Plain.init(heap.page())
+    defer wr.deinit()
+    var rx = zstack(16, 4096, heap.page())
+    defer rx.deinit()
+    var good = List(u8).init(heap.page())
+    defer good.deinit()
+    var data = List(u8).init(heap.page())
+    defer data.deinit()
+    var body = List(u8).init(heap.page())
+    defer body.deinit()
+    var x: u32 = 99
+    var held = true
+    for k in 0..2000 {
+        x = x *% 1103515245 +% 12345
+        let n = ((x >> 16) as usize) % 300
+        data.clear()
+        for j in 0..n {
+            x = x *% 1103515245 +% 12345
+            // Mostly repeated bytes (compressible), some noise.
+            data.push(if (x >> 20) % 4 == 0 { (x >> 8).truncate(u8) } else { 0x61 })?
+        }
+        body.clear()
+        zframe(n, data.as_slice(), &mut body)?
+        // Every other frame is mutated: a byte changed or the end cut.
+        if k % 2 == 1 and body.len() > 0 {
+            x = x *% 1103515245 +% 12345
+            let at = ((x >> 16) as usize) % body.len()
+            if (x >> 8) % 3 == 0 {
+                body.truncate(at)
+            } else {
+                if at < body.len() { body[at] = (x >> 4).truncate(u8) }
+            }
+        }
+        if body.len() == 0 { body.push(0)? }
+        hand(Z, body.as_slice(), &mut wr, &mut rx)?
+        match rx.next() {
+            Ok(Some(f)) => { if f.len > 4096 { held = false } },
+            Ok(None) => { held = false },
+            Err(pipe.Error.Layer(_)) => {},
+            Err(_) => { held = false },
+        }
+    }
+    fmt("fuzz: 2000 frames, {}\n", if held { "no panic, bound held" } else { "BROKEN" }).write_to(
+        w,
+    )?
+    Ok()
+}

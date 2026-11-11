@@ -1,0 +1,303 @@
+// Phase 11y unit 2b (D-1848): user layers at every level used exactly like std's, and std's message layers.
+// A user byte layer (XOR), a user frame layer (a checksum), a user message layer (`Quota`: refuses a third chat
+// in a row, counts what it sees) above `pipe.Codec`, `pipe.Translate(In)` rewriting the messages both ways and
+// `pipe.Tap` logging them.  A message layer's refusal is an `Error.Layer` naming it and the frame; offsets in the
+// framer's errors are stream offsets after the read-ahead was compacted.  A packet is encoded straight into the
+// output when the stack has no frame layer.
+// expect-output:
+// read: chat hi move 10 chat ho chat a | quota: frame 4: size 3 exceeds max 2 | move 2
+// quota saw 6 messages
+// tap, written:
+// write 0: Chat { text: "hi" }
+// write 1: Move { x: 5 }
+// write 2: In.Chat(Chat { text: "ho" })
+// write 3: Chat { text: "a" }
+// write 4: Chat { text: "b" }
+// write 5: In.Move(Move { x: 0 })
+// tap, read:
+// read 0: In.Chat(Chat { text: "hi" })
+// read 1: In.Move(Move { x: 10 })
+// read 2: In.Chat(Chat { text: "ho" })
+// read 3: In.Chat(Chat { text: "a" })
+// read 4: In.Move(Move { x: 2 })
+// direct: 04 01 02 68 69 03 02 ac 02
+// too long: codec: frame 2: `Chat.text`: length 46 exceeds max 32 (at byte 1) (output 9 -> 9)
+// offsets: 100 frames, then framing: frame 100: `frame`: length 0 is under min 1 (at byte 300)
+// offsets: framing: frame 3: `frame`: length 0 is under min 1 (at byte 12)
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+@packet(0x01)
+pub const Chat = struct {
+    @wire(.Str, max = 32) pub text: []u8,
+}
+
+@packet(0x02)
+pub const Move = struct {
+    @wire(.Varint) pub x: i32,
+}
+
+pub const In = enum {
+    Chat(Chat),
+    Move(Move),
+}
+
+// A byte layer: XOR with a counter.
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+}
+
+// A frame layer: a one-byte sum after the body.
+pub const Sum = struct {
+    pub const LEVEL: pipe.Level = .Frames
+    pub const NAME: []u8 = "sum"
+
+    pub fn init() Sum { Sum {} }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let s = sum(frame.as_slice())
+        frame.push(s)?
+        Ok()
+    }
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let got = frame.pop() ?? return Err(pipe.Reject.Invalid(-1))
+        if got != sum(frame.as_slice()) { return Err(pipe.Reject.Invalid(got as i64)) }
+        Ok()
+    }
+}
+
+fn sum(b: []u8) u8 {
+    var s: u8 = 0
+    for x in b { s = s +% x }
+    s
+}
+
+// A message layer: refuses a third chat in a row on the read side, counts the messages of any type.
+pub const Quota = struct {
+    pub const LEVEL: pipe.Level = .Messages
+    pub const NAME: []u8 = "quota"
+    pub seen: u32,
+    streak: u32,
+
+    pub fn init() Quota { Quota { seen: 0, streak: 0 } }
+
+    pub fn decode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void {
+        self.seen = self.seen +% 1
+        comptime if M == In {
+            if m is In.Chat(_) {
+                self.streak = self.streak +% 1
+                if self.streak >= 3 {
+                    return Err(pipe.Reject.TooLarge(pipe.Limit {
+                        value: self.streak as u64,
+                        max: 2
+                    }))
+                }
+            } else {
+                self.streak = 0
+            }
+        }
+        Ok()
+    }
+
+    pub fn encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void {
+        self.seen = self.seen +% 1
+        Ok()
+    }
+}
+
+// A tap sink: keeps the lines (up to 400 bytes) in a fixed array.
+pub const Keep = @satisfies(io.Writer) struct {
+    pub text: [400]u8,
+    pub len: usize,
+
+    pub fn init() Keep { Keep { text: [0u8] ** 400, len: 0 } }
+
+    pub fn line(self: &mut Self, dir: []u8, n: u64, text: []u8) void {
+        let _ = fmt("{} {}: {}\n", dir, n, text).write_to(dyn io.Writer(self))
+    }
+
+    pub fn write(self: &mut Self, b: []u8) io.IoError!usize {
+        for x in b {
+            if self.len < 400 {
+                self.text[self.len] = x
+                self.len = self.len + 1
+            }
+        }
+        Ok(b.len)
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+
+    pub fn shown(self: &Self) []u8 { self.text.slice(0, self.len) ?? "" }
+}
+
+const Layers = struct {
+    pub cipher: pipe.Switch(Xor),
+    pub framing: pipe.Framed(MC, FRAME),
+    pub sum: Sum,
+    pub codec: pipe.Codec(MC),
+    pub fix: pipe.Translate(In),
+    pub quota: Quota,
+    pub tap: pipe.Tap(Keep),
+}
+
+const Link = pipe.Stack(Layers)
+
+// A stack with no frame layer: packets are encoded straight into the output.
+const Direct = pipe.Stack(
+    struct {
+        pub framing: pipe.Framed(MC, FRAME),
+        pub codec: pipe.Codec(MC),
+    },
+)
+
+// Chat text in capitals when read, "[sent] " in front... (views cannot grow, so reading rewrites a `Move`)
+fn on_read(m: &mut In) pipe.Reject!void {
+    if m is In.Move(mv) { mv.x = mv.x *% 2 }
+    Ok()
+}
+
+fn on_write(m: &mut In) pipe.Reject!void {
+    if m is In.Move(mv) { mv.x = mv.x +% 1 }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn link() Link {
+    Link.with(heap.page(), Layers {
+        cipher: pipe.Switch(Xor).init(),
+        framing: pipe.Framed(MC, FRAME).init(),
+        sum: Sum.init(),
+        codec: pipe.Codec(MC).init(),
+        fix: pipe.Translate(In).new(on_read, on_write),
+        quota: Quota.init(),
+        tap: pipe.Tap(Keep).init(),
+    })
+}
+
+fn run(w: dyn io.Writer) !void {
+    var tx = link()
+    defer tx.deinit()
+    var rx = link()
+    defer rx.deinit()
+
+    // The write side: `Translate` adds 1 to a `Move`, the sum is appended, the cipher is switched on after two.
+    tx.write(Chat, &Chat { text: "hi" })?
+    tx.write(Move, &Move { x: 5 })?
+    tx.enable(Xor { key: 9 })?
+    tx.write(In, &In.Chat(Chat { text: "ho" }))?
+    tx.write(Chat, &Chat { text: "a" })?
+    tx.write(Chat, &Chat { text: "b" })?
+    tx.write(In, &In.Move(Move { x: 0 }))?
+    tx.drain_to(&mut rx)?
+
+    // The read side: `Translate` doubles a `Move`.
+    fmt("read:").write_to(w)?
+    loop {
+        match rx.read(In) {
+            Ok(Some(In.Chat(c))) => fmt(" chat {}", c.text).write_to(w)?,
+            Ok(Some(In.Move(m))) => fmt(" move {}", m.x).write_to(w)?,
+            Ok(None) => break,
+            // A refused message ends no stream: the next frame reads on.
+            Err(e) => fmt(" | {} |", e).write_to(w)?,
+        }
+        if rx.reading.quota.seen == 2 and rx.reading.cipher.on is None {
+            rx.enable(Xor { key: 9 })?
+        }
+    }
+    fmt("\nquota saw {} messages\n", rx.reading.quota.seen).write_to(w)?
+    fmt("tap, written:\n{}", tx.writing.tap.sink.shown()).write_to(w)?
+    fmt("tap, read:\n{}", rx.reading.tap.sink.shown()).write_to(w)?
+    direct(w)?
+    offsets(w)?
+    Ok()
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+// No frame layer: a packet is encoded straight into the output behind its length; a packet that does not
+// encode leaves the output as it was.
+fn direct(w: dyn io.Writer) !void {
+    var d = Direct.init(heap.page())
+    defer d.deinit()
+    d.write(Chat, &Chat { text: "hi" })?
+    d.write(Move, &Move { x: 300 })?
+    fmt("direct: ").write_to(w)?
+    hex(d.output(), w)?
+    fmt("\n").write_to(w)?
+    let before = d.output().len
+    match d.write(Chat, &Chat { text: "this chat text is longer than thirty-two bytes" }) {
+        Ok(_) => fmt("too long: written?\n").write_to(w)?,
+        Err(e) => fmt("too long: {} (output {} -> {})\n", e, before, d.output().len).write_to(w)?,
+    }
+    Ok()
+}
+
+// Offsets in framer errors count stream bytes, not the buffer's: 100 frames read (the read-ahead is
+// compacted meanwhile), then a bad one; and the output side after the output was consumed.
+fn offsets(w: dyn io.Writer) !void {
+    var rx = Direct.init(heap.page())
+    defer rx.deinit()
+    for k in 0..100 { rx.feed(&[0x02u8, 0x01, 0x00])? }
+    var n: u32 = 0
+    while rx.next()? is Some(_) { n = n +% 1 }
+    rx.feed(&[0x00u8])?
+    match rx.next() {
+        Ok(_) => fmt("offsets: read?\n").write_to(w)?,
+        Err(e) => fmt("offsets: {} frames, then {}\n", n, e).write_to(w)?,
+    }
+    var tx = Direct.init(heap.page())
+    defer tx.deinit()
+    for k in 0..3 { tx.write_frame("abc")? }
+    tx.consume_all_output()
+    match tx.write_frame("") {
+        Ok(_) => fmt("offsets: written?\n").write_to(w)?,
+        Err(e) => fmt("offsets: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}

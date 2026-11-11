@@ -1121,10 +1121,39 @@ pub const Sum = struct {
 `pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is always
 `pipe.Framed(proto, framing)` for now (a length prefix): a type of your own declaring `.Framer` is a compile error,
 and line- or delimiter-framed protocols (RESP, HTTP heads) and prefixes after a type byte (MQTT) wait for unit 6's
-framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.  Still to come (D-1845): taps and
-translation at the message level, `pipe.Zlib` with a required
-`inflate_max`, ciphers over `crypto.Secret(N)`, AEAD records with owned nonces, `@audited`, line / datagram framers
-and protocol upgrades.
+framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
+
+**Compression.**  `pipe.Zlib { threshold, inflate_max }` is Minecraft's per-frame format as a frame layer: a frame
+of at least `threshold` bytes is written as `[data length: VarInt][zlib stream]`, a smaller one as `[0][bytes]`.
+Reading refuses a declared size under `threshold` ("zlib: frame 1: size 5 is below the minimum 16") or over
+`inflate_max` ("size 9000 exceeds max 4096", before inflating), inflates at most the declared size, and rejects a
+stream that inflates to more ("the data inflates past its limit") or to less ("size 50, expected 100"): a zlib bomb
+costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.init` cannot make a bare `pipe.Zlib`
+(a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib)` in
+it and `link.enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
+`pipe.Deflate { inflate_max }` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
+`inflate_max` + 1.  Both compress at zlib's fast level 1 and allocate a decoder per compressed frame (a kept decoder
+needs linear layers: unit 4).
+
+**Message layers.**  After the codec, any number of message layers see each message as the type the application
+reads or writes (`link.read(In)` / `link.write(P, &p)`; a write sees a copy): `pipe.Translate(E).new(on_read,
+on_write)` rewrites the messages of type `E` (two `fn(&mut E) pipe.Reject!void`; other types pass), `pipe.Tap(S)` shows each message as debug
+text to a sink `S` (`pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`; `Tap(S).to(sink)`, or `init()`
+with `S.init()`), and a layer of your own declares `LEVEL = .Messages`, a `NAME` and
+`decode` / `encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void`.  A refusal is `Error.Layer`
+naming the layer and the frame ("quota: frame 4: size 3 exceeds max 2") and the stream reads on.  A layer sees the type the
+application asks for: with `link.read(In)` (the dispatch enum) a `Translate(Chat)` or an `if M == Chat` never fires,
+use `Translate(In)` and `match` inside.  `decode` is generic, so test the type with `comptime if M == In { .. }` (a plain
+`if` is checked for every `M`: T014).  Strings are views of the frame: rewrite by assigning a new slice
+(`c.text = "[redacted]"`), not by writing into it.  Tap sinks and counters are plain copyable values (no `List`, no
+`dyn`, no stdout): read them from `link.reading.tap.sink` (messages read) and `link.writing.tap.sink` (written).
+`Reject` is `TooLarge(Limit { value, max })`, `TooSmall(Floor { value, min })`, `Mismatch(Expect { value, expected })`,
+`Invalid(i64)`, `Inflate(e)`, `Wire(e)`, `OutOfMemory`.  Only a framer error is final; a refusal by a frame or
+message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
+`Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
+a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
+framer errors count stream bytes, not the buffer's.  Still to come (D-1845): ciphers over `crypto.Secret(N)`, AEAD
+records with owned nonces, `@audited`, line / datagram framers and protocol upgrades.
 
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1806)
 
