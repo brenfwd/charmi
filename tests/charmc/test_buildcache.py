@@ -7,8 +7,9 @@ private ``XDG_CACHE_HOME``.
   ``--emit-llvm``, ``--emit-obj``, ``--emit-deps``) as the first and as a
   ``--no-cache`` compile;
 * a miss after editing a module, adding a module in an earlier root (N013),
-  creating a missing ``@embed_file`` target, editing ``charmi.toml``,
-  changing ``-O`` / ``-g`` and changing ``$CC``;
+  creating a missing ``@embed_file`` target, editing, adding or removing a
+  file of an ``@embed_dir`` tree, editing ``charmi.toml``, changing ``-O`` /
+  ``-g`` and changing ``$CC``;
 * a failing compile replays its diagnostics and exit status;
 * ``--no-cache`` and ``CHARMI_NO_CACHE=1`` write no entry;
 * a truncated or corrupt entry is a miss and is written again;
@@ -389,6 +390,74 @@ class MissTests(CacheCase):
         self.miss_after(lambda: None, env2={"CC": wrapper})
         self.assertTrue(os.path.exists(log), "the build with CC=wrapper did not run it")
         self.assertEqual(self.run_prog(), EXPECTED)
+
+
+SITE_MAIN = """import std.embed
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+const SITE = @embed_dir("../site")
+
+pub fn main() i32 {
+    var bytes: usize = 0
+    var sum: usize = 0
+    var it = SITE.entries()
+    while it.next() is Some(e) {
+        bytes = bytes +% e.size
+        for b in e.bytes { sum = sum +% b as usize }
+    }
+    unsafe { printf("files %d bytes %d sum %d\\n".ptr, SITE.len().truncate(i32), bytes.truncate(i32), sum.truncate(i32)) }
+    0
+}
+"""
+
+
+class EmbedDirTests(CacheCase):
+    """`@embed_dir` reads a tree through sema's C calls (D-1905): every
+    listing, kind probe, realpath and read is in the input log, so a changed
+    tree is a miss (D-2000)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        write(os.path.join(self.pkg, "src", "main.charmi"), SITE_MAIN)
+        write(os.path.join(self.pkg, "site", "index.html"), "<p>hi</p>")
+        write(os.path.join(self.pkg, "site", "css", "a.css"), "p{}")
+
+    def site(self, *parts: str) -> str:
+        return os.path.join(self.pkg, "site", *parts)
+
+    def test_hit(self) -> None:
+        args, outs = self.build_args()
+        r = self.check_hit_twice(args, outs)
+        self.assertEqual(r.status, 0, r.show())
+        self.assertEqual(self.run_prog(), "files 2 bytes 12 sum 1084\n")
+
+    def test_file_edited_same_size(self) -> None:
+        # Only the bytes change: the `embed` answer (their digest) misses.
+        self.miss_after(lambda: write(self.site("css", "a.css"), "q{}"))
+        self.assertEqual(self.run_prog(), "files 2 bytes 12 sum 1085\n")
+
+    def test_file_edited(self) -> None:
+        self.miss_after(lambda: write(self.site("css", "a.css"), "p{color:red}"))
+        out = self.run_prog()
+        self.assertTrue(out.startswith("files 2 bytes 21 "), out)
+
+    def test_file_added(self) -> None:
+        self.miss_after(lambda: write(self.site("css", "b.css"), "b"))
+        self.assertEqual(self.run_prog(), "files 3 bytes 13 sum 1182\n")
+
+    def test_file_removed(self) -> None:
+        self.miss_after(lambda: os.remove(self.site("index.html")))
+        self.assertEqual(self.run_prog(), "files 1 bytes 3 sum 360\n")
+
+    def test_file_becomes_directory(self) -> None:
+        def change() -> None:
+            os.remove(self.site("index.html"))
+            write(self.site("index.html", "x.txt"), "x")
+        self.miss_after(change)
+        self.assertEqual(self.run_prog(), "files 2 bytes 4 sum 480\n")
 
 
 class FailureReplayTests(CacheCase):
