@@ -217,3 +217,27 @@ cache; and a **shared build daemon** that keeps the parsed and checked std (12b)
 memory across commands and editors (the language server is a first user).  Both stay opt-in and invisible to a
 single-package project.
 
+
+## Per-declaration type checking (user 2026-11-11: future work)
+
+Incremental semantic analysis at the granularity of one declaration, so that an edit to one function body re-checks
+that function (and only the declarations whose answers it changes), not the module.  It is what "< 300 ms after a
+one-function edit" (phase 12b's original acceptance) needs: 12b measured that a whole-program `check` of
+examples/minecraft takes 3.8 s with a release charmc (2.05 s after a one-function edit with the stage caches), sema
+alone ~45% of it, and judged per-declaration sema a redesign of about 30-40 agent-hours, so 12b's acceptance became
+stage-level instead (D-2010: after a one-function edit the checker stages take at most 10% of their cold time).
+
+Shape, from D-2010's design review and how others do it:
+- **Queries with recorded dependencies** (rustc's query system with red/green marking, Zig's per-`Decl` incremental
+  analysis): each declaration's signature, body check and facts are a cached answer keyed by the inputs it read; an
+  edit invalidates the answers whose inputs changed and recomputes on demand.  Go gets most of the benefit at package
+  granularity; Charmi's modules are larger, so declaration granularity is the target.
+- **Prerequisites already named by 12b:** function-relative spans (a body edit must not shift every later span),
+  deterministic type ids (the checkers intern types, so a cached answer must not depend on interning order: content
+  keys or a per-declaration id space), callee facts as explicit keyed inputs (`callable_once`, `thread_spawn`, a
+  function's `thread_entries`, whether a file is std's, `std_nominals`; not `instance_notes` or closure symbols), and a
+  per-function closure counter.
+- **Comptime and macros** make dependencies dynamic: a comptime evaluation records the declarations it read; macro
+  expansions are keyed by their input tokens.
+- **The language server is the first user:** an editor keeps the query database in memory across edits, so the win
+  shows there before the command-line cache stores it on disk.
