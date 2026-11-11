@@ -134,13 +134,13 @@ Schema }` makes every `&mut self` call (`self.bump()`) keep `*self` borrowed, so
 reference at all, the source text lives in the schema's pool, and every method takes `s: &mut Schema` (parse.charmi
 header).  charmc's CONVENTIONS.md rule ("no slices in structs a `&mut` method receives") is the same workaround.
 
-### F9. A borrow-checker false positive: `[]u8` and `[N]u8` in one struct (compiler bug)
+### F9. A borrow-checker false positive: `[]u8` and `[N]u8` in one struct (compiler bug, fixed)
 
-A struct holding both a slice and a byte array makes every `u8` its `&mut self` methods return count as a loan on
-`*self` (B001 at the next call); `[N]u64` does not.  The error location carries its path in a buffer, the reader
-holds the location, so `errors.Location` stores the path as `[15]u64` words with shift helpers.  Minimal repro:
-tests/backlog/proto_array_field_b001.charmi (15 lines).  Probably `pointees` treating the array's element type like
-a pointee of the slice (charmc/src/borrow_fn.charmi `pointees` / `reaches_raw`); for whoever owns the borrow checker.
+A struct holding both a slice and a byte array made every `u8` its `&mut self` methods return count as a loan on
+`*self` (B001 at the next call); `[N]u64` did not.  The runtime worked around it by storing the error location's path
+as `[15]u64` words with shift helpers.  Fixed on master by the bugfix lane (D-1960: calls no longer park the
+receiver's own loan in external memory; regression test tests/run/borrow_slice_and_byte_fields.charmi); the
+workaround can now become a plain `[N]u8`.
 
 ### F10. Recursive linear types cannot be released or merged in safe code
 
