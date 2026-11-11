@@ -21,6 +21,7 @@ import ids.TypeId
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.body.NO_SCOPE
 import sema.body.ScopeId
 import sema.calls
 import sema.coerce
@@ -252,7 +253,7 @@ fn infer_type_arg(
         let got = match from_source(ck, sym, t, src)? {
             Some(g) => g,
             None => {
-                report_not_shape(ck, params, i, n_pre, q, t, at)?
+                report_not_shape(ck, params, i, n_pre, q, t, at, src.applied.is_some())?
                 failed = true
                 continue
             },
@@ -386,23 +387,64 @@ fn from_source(ck: &mut Checker, sym: ids.SymId, t: TypeId, src: ct_for.Source) 
     }
 }
 
+/// A parameter of `sym` has the name the constructor call `call` calls: inside `sym` it denotes that parameter, not a
+/// constructor of the module.
+fn param_named_like_callee(ck: &Checker, sym: ids.SymId, call: ast.NodeId) bool {
+    let name = match ck.ast.get(call) {
+        Some(n) => match n.kind {
+            Kind.Call(c) => match ck.ast.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    Kind.Name(nm) => nm.ident,
+                    _ => return false,
+                },
+                None => return false,
+            },
+            _ => return false,
+        },
+        None => return false,
+    }
+    let decl = match ck.res.sym(sym) {
+        Some(x) => x.decl,
+        None => return false,
+    }
+    let d = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(fd) => fd,
+            _ => return false,
+        },
+        None => return false,
+    }
+    for pn in ck.ast.list(d.params) {
+        if param_at(ck, pn) is Some(p) and p.name.i == name.i { return true }
+    }
+    false
+}
+
+/// The instance of the constructor `want` that made `t`, None when another constructor made it.
+fn made_by_template(ck: &Checker, t: TypeId, want: ids.SymId) ?ids.SymId {
+    let first = ck.insts.made_by.get(&t)?
+    if state.fn_sema(ck, first).template == want { Some(first) } else { None }
+}
+
 /// The type argument number `ap.arg` of the constructor call that made `t`, when that constructor is the one the
 /// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`).  The call is read
 /// in the module that declares `sym`: the caller may not even import the constructor.
 fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied) Abort!?TypeId {
-    let inst = match ck.insts.made_by.get(&t) {
-        Some(i) => i,
-        None => return Ok(None),
-    }
     let module = match ck.res.sym(sym) {
         Some(x) => x.module,
         None => return Err(Abort.Internal),
     }
+    if param_named_like_callee(ck, sym, ap.call) { return Ok(None) }  // `List` is the callee's parameter here
     let prev = state.enter(ck, module)
-    let ctor = type_eval.ctor_symbol(ck, ap.call, None, None)
+    let env = state.fn_sema(ck, sym).env
+    let scope: ?ScopeId = if env == NO_SCOPE { None } else { Some(env) }
+    let ctor = type_eval.ctor_symbol(ck, ap.call, None, scope)
     state.leave(ck, prev)
     let want = ctor? ?? return Ok(None)
-    if want != state.fn_sema(ck, inst).template { return Ok(None) }
+    let inst = match made_by_template(ck, t, want) {
+        Some(i) => i,
+        None => return Ok(None),
+    }
     // The binds are the constructor's comptime parameters only: `ap.arg` counts every parameter.
     let decl = match ck.res.sym(want) {
         Some(x) => x.decl,
@@ -535,6 +577,7 @@ fn report_not_shape(
     q: ast.Param,
     t: TypeId,
     at: Span,
+    applied: bool,
 ) Abort!void {
     let qn = state.sym_text(ck, q.name)?
     say(ck, "cannot infer `")?
@@ -554,6 +597,12 @@ fn report_not_shape(
     let l = take(ck)?
     say_pass_explicitly(ck, params, i, n_pre)?
     say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
+    if applied {
+        say(
+            ck,
+            "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
+        )?
+    }
     let hp = take(ck)?
     state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
 }
