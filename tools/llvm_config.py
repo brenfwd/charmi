@@ -67,6 +67,11 @@ def find_config() -> str | None:
     home = os.path.expanduser("~/.local/opt/llvm-22/bin/llvm-config")
     if os.path.isfile(home) and os.access(home, os.X_OK):
         return home
+    # macOS: Homebrew's keg-only llvm@22 (Apple silicon, then Intel prefix)
+    if sys.platform == "darwin":
+        for brew in ("/opt/homebrew/opt/llvm@22/bin/llvm-config", "/usr/local/opt/llvm@22/bin/llvm-config"):
+            if os.path.isfile(brew) and os.access(brew, os.X_OK):
+                return brew
     return None
 
 
@@ -97,6 +102,8 @@ def version_of(config: str) -> tuple[int, int, int]:
 def link_words(config: str, mode: str) -> list[str]:
     """The linker arguments, in order (checklist item 4)."""
     words: list[str] = []
+    if sys.platform == "darwin":
+        return darwin_link_words(config, mode)
     if mode == "dynamic":
         words += run_config(config, ["--link-shared", "--ldflags"]).split()
         words += run_config(config, ["--link-shared", "--libs"] + COMPONENTS).split()
@@ -121,6 +128,27 @@ def link_words(config: str, mode: str) -> list[str]:
     for w in run_config(config, ["--link-static", "--system-libs"]).split():
         words += system_lib_words(w, libdir)
     words.append("-lstdc++")
+    return words
+
+
+def darwin_link_words(config: str, mode: str) -> list[str]:
+    """The linker arguments on macOS (ld64): `--system-libs` are taken as
+    they are (libm, libz and libxml2 are in the SDK as .tbd stubs, which
+    `system_lib_words` cannot see; libzstd comes from Homebrew's lib
+    directory), no GNU `--as-needed`, and libc++ instead of libstdc++."""
+    words: list[str] = []
+    shared = ["--link-shared"] if mode == "dynamic" else ["--link-static"]
+    words += run_config(config, ["--ldflags"]).split()
+    words += run_config(config, shared + ["--libs"] + COMPONENTS).split()
+    if mode == "dynamic":
+        words.append("-Wl,-rpath," + run_config(config, ["--libdir"]))
+    # Homebrew's lib directory (libzstd): Apple silicon, then Intel
+    for brew in ("/opt/homebrew/lib", "/usr/local/lib"):
+        if os.path.isdir(brew):
+            words.append("-L" + brew)
+            break
+    words += run_config(config, shared + ["--system-libs"]).split()
+    words.append("-lc++")
     return words
 
 

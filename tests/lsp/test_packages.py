@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -759,6 +760,7 @@ STATIC_CRYPTO_FILES = {
 }
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (decisions D-447)")
 class StaticCryptoTest(unittest.TestCase):
     """Phase 7e (decisions D-459): `std.crypto.aes` / `rsa` are available in
     static builds, so a package with `[build] static = true` that imports them

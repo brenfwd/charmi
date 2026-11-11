@@ -62,6 +62,17 @@ while [ $# -gt 0 ]; do
 done
 
 scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --}
+# no systemd (macOS): no scope unless CHARMI_BOOTSTRAP_SCOPE names one
+if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && ! command -v systemd-run >/dev/null 2>&1; then scope=""; fi
+# GNU time (`-f %M`, KiB) or BSD time (macOS: `-l`, bytes) for the peak RSS
+timekind=""
+if [ -x /usr/bin/time ]; then
+    if /usr/bin/time -f '%M' -o /dev/null true >/dev/null 2>&1; then
+        timekind=gnu
+    elif /usr/bin/time -l -o /dev/null true >/dev/null 2>&1; then
+        timekind=bsd
+    fi
+fi
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd)
 report=$out/report.txt
@@ -76,9 +87,16 @@ run() {
     t0=$(date +%s)
     timef=$out/$name.time
     rm -f "$timef"
-    if [ -x /usr/bin/time ]; then
+    if [ "$timekind" = gnu ]; then
         # shellcheck disable=SC2086
         $scope /usr/bin/time -f '%M' -o "$timef" timeout "$limit" "$@"
+    elif [ "$timekind" = bsd ]; then
+        # shellcheck disable=SC2086
+        $scope /usr/bin/time -l -o "$timef.l" timeout "$limit" "$@"
+        rc=$?
+        [ ! -s "$timef.l" ] || awk '/maximum resident set size/ { print int($1 / 1024) }' "$timef.l" > "$timef"
+        rm -f "$timef.l"
+        (exit $rc)
     else
         # shellcheck disable=SC2086
         $scope timeout "$limit" "$@"
@@ -87,7 +105,7 @@ run() {
     secs=$(($(date +%s) - t0))
     rss=$(tail -1 "$timef" 2>/dev/null)
     case "$rss" in ''|*[!0-9]*) rss="?" ;; *) rss="$((rss / 1024)) MB" ;; esac
-    if [ "$rc" -eq 0 ] && [ -x /usr/bin/time ] && [ ! -s "$timef" ]; then
+    if [ "$rc" -eq 0 ] && [ -n "$timekind" ] && [ ! -s "$timef" ]; then
         rc=137  # no summary from time: killed before it could write one
     fi
     if [ "$rc" -ne 0 ]; then
