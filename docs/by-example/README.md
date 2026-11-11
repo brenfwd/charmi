@@ -1,11 +1,13 @@
 # Charmi by Example
 
-Short, complete programs, one feature per page. Each page shows the program and what it prints.
-The programs are the `.charmi` files in this directory, and `tests/unit/test_by_example.py` builds and runs every
-one and checks its output against the page.
+Short, complete programs, one feature per page. Each page shows a program, the command that runs it and what it
+prints, then a few notes. The programs are the `.charmi` files in this directory; `tests/unit/test_by_example.py`
+builds and runs every one and checks that its output still matches the page.
 
-To run one: `charmi run docs/by-example/01-hello-world.charmi`. To set up the toolchain, see
+To run one yourself: `charmi run docs/by-example/01-hello-world.charmi`. To install `charmi`, see
 [Getting started](../getting-started.md).
+
+## Basics
 
 1. [Hello world](01-hello-world.md)
 2. [Values and variables](02-values.md)
@@ -16,25 +18,46 @@ To run one: `charmi run docs/by-example/01-hello-world.charmi`. To set up the to
 7. [Arrays and slices](07-arrays-and-slices.md)
 8. [Strings](08-strings.md)
 9. [Formatting and printing](09-formatting.md)
+
+## Options and errors
+
 10. [Options](10-options.md)
 11. [Errors](11-errors.md)
 12. [Error sets and lifting](12-error-sets-and-lifting.md)
 13. [Guards and let-else](13-guards-and-let-else.md)
 14. [No-panic arithmetic](14-no-panic-arithmetic.md)
+
+## Types and abstraction
+
 15. [Distinct types and units](15-distinct-types-and-units.md)
 16. [Generics and comptime](16-generics-and-comptime.md)
 17. [Closures](17-closures.md)
+
+## Ownership and memory
+
 18. [Linear types and defer](18-linear-types-and-defer.md)
 19. [Borrows and views](19-borrows-and-views.md)
 20. [Allocators, Box and Shared](20-allocators.md)
 21. [Collections](21-collections.md)
+
+## Interfaces and metaprogramming
+
 22. [Interfaces and dyn](22-interfaces-and-dyn.md)
 23. [Reflection and annotations](23-reflection-and-annotations.md)
 24. [Macros](24-macros.md)
+
+## Testing
+
 25. [Testing](25-testing.md)
 26. [Benchmarks](26-benchmarks.md)
+
+## Concurrency
+
 27. [Threads, Atomic and Mutex](27-threads.md)
 28. [Fibers](28-fibers.md)
+
+## The outside world
+
 29. [Files](29-files.md)
 30. [Arguments, environment and processes](30-processes.md)
 31. [Command-line arguments](31-command-line.md)
@@ -44,3 +67,19 @@ To run one: `charmi run docs/by-example/01-hello-world.charmi`. To set up the to
 35. [Networking](35-networking.md)
 36. [Calling C](36-c-interop.md)
 37. [Unsafe code and audit](37-unsafe.md)
+
+## More
+
+- [docs/llm.md](../llm.md): the whole language on one page, with Rust and Zig equivalents and every error code.
+- [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
+- [docs/std.md](../std.md): the standard library in detail (compression, crypto, hashing, SIMD, embedding files
+  and more that these pages do not cover).
+- [docs/spec.md](../spec.md): the specification.
+- [examples/](../../examples/README.md): longer programs.
+
+## Adding a page
+
+Write `NN-topic.charmi` and `NN-topic.md` (copy a page: a title, a short introduction, an empty ```` ```charmi ````
+block, a ```` ```console ```` block whose first line is `$ charmi run NN-topic.charmi`, then notes), link it
+above, and fill in the code and output with
+`uv run python -m tests.unit.test_by_example --update NN-topic`. Run `charmi fmt` on the program first.
