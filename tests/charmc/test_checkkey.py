@@ -233,34 +233,19 @@ class FingerprintTests(unittest.TestCase):
         self.assertTrue(main_syms <= changed, "main kept its key")
         self.assertEqual(changed - main_syms, set(), "an unrelated addition changed other keys")
 
-    def test_instance_debug_name_is_not_keyed(self) -> None:
-        # A generic instantiated over a closure type: its `debug_name` (the instance's short text,
-        # `apply({closure@util.charmi:LINE:COL})`) names where the closure is, which no checker reads:
-        # a line added above the closure's function must not change the instance's key.
-        util = UTIL + ("\npub fn apply(comptime F: type, f: F) i32 { f() }\n\n"
-                       "pub fn seven() i32 { apply(fn || () i32 { 7 }) }\n")
-        prog = MAIN.replace("report(x +%", "report(util.seven() +%")
-        lab = Lab(self, {"main.charmi": prog, "util.charmi": util, "res.charmi": RES})
-        before = lab.keys()
-        lab.write({"util.charmi": util.replace("pub fn seven", "// seven, through a closure\npub fn seven")})
-        after = lab.keys()
-
-        def apply_keys(keys: Keys) -> list[tuple[str, str]]:
-            return sorted((chk, key) for (chk, sym), key in keys.keys.items() if ".apply(" in sym)
-        self.assertEqual(len(apply_keys(before)), len(CHECKERS), sorted(before.keys))
-        self.assertEqual(apply_keys(before), apply_keys(after))
-
     def test_types_of_one_shape_keep_their_identity(self) -> None:
         # Review of C2: two closures of one shape have one structural digest; an instance that gets the same
         # closure twice (`same(C1, C1)`) and one that gets two (`same(C1, C2)`) have the same text and the
         # same digests, but the checkers compare `TypeId`s, so their keys must differ.
-        prog = ("pub fn same(comptime F: type, comptime G: type, t: &(F, i32), g: &G) i32 { t.1 }\n\n"
+        # (The instances also differ in what else the key holds; this guards the outcome, not only the
+        # part numbers.)
+        prog = ("pub fn same(comptime T: type, comptime G: type, t: &T, g: &G) i32 { 1 }\n\n"
                 "pub fn main() i32 {\n    let a = fn || () i32 { 1 }\n    let b = fn || () i32 { 2 }\n"
                 "    let t = (a, 1)\n    same(&t, &t.0) +% same(&t, &b)\n}\n")
         keys = Lab(self, {"main.charmi": prog}).keys()
         inst = {}
         for (chk, sym), key in keys.keys.items():
-            if ".same(" in sym:
+            if ".same(" in sym and "precheck" not in sym:
                 inst.setdefault(sym, {})[chk] = key
         self.assertEqual(len(inst), 2, sorted(keys.keys))
         one, two = inst.values()

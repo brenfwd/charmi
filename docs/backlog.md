@@ -390,6 +390,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
+- **`check` namespace, after 12b C2** (D-2010 "Part C2"): (1) a check that reported anything is not stored, so a
+  function with a warning or an error is checked every compile; replaying reports needs spans relative to the
+  function and expansion links by content (D-2010's plan; test_incremental's `test_reports_with_notes_are_replayed`
+  stays an expected failure until then); (2) a span outside the function is keyed absolutely, so an instance whose
+  CIR points at a closure (or any outside declaration) misses when lines above that declaration move, and a
+  generic instance named after a closure (`Wrapper({closure@f:7:30})`) keys that name; (3) the language server opens
+  a session that stores nothing.
 - **Relocatable entries**: done in 12a2 (D-2006).  Left (its reviews, 2026-11-11): (1) an absolute entry path,
   `-I` or `[source] path` root makes `span.file` absolute, which pins the entry (a value path relative to the package
   root would make it shareable, but changes what `span.file` says: a language decision); (2) a `-g` build is pinned
