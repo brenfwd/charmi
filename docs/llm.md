@@ -38,6 +38,7 @@
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `let Some(x) = e else { return };` | `let Some(x) = e else { return }` (any pattern; for options `e ?? return` is shorter) |
 | `?` with `From` / thiserror `#[from]` | `@from Io(IoError)` on the variant; `@from(AllocError) OutOfMemory` for a payload-free one; then `io()?` and `Err(io_err)` lift |
+| `opt.ok_or(E::Internal)?` / `.context(..)?` on an `Option` | mark a payload-free variant `@from(None) Internal`; then `xs.get(i)?` in an `E!T` function |
 | `.map_err(E::V)`, `.map(Some)` | `.map_err(E.V)` (a payload variant is a `fn(P) E`), `.map_err(.V)` (the function's error enum), `opt.map(Some)`; elsewhere `.V` / `Some` / `Ok` / `Err` need an expected `fn` type (`let f: fn(u32) ?u32 = Some`) |
 | `pub` field (read and write) | `pub mut x: T` (other modules write it); `pub x: T` is read-only outside for linear structs |
 | `undefined`, labels, `anytype`, `..=` | none |
@@ -308,7 +309,7 @@ pub fn main() i32 {
 `charmc run` → exit 0
 
 ## 6. Errors, defer, errdefer
-- **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`; returning neither, `?` is T001. With an explicit `E!T`, `?` accepts `E` and every error type a variant of `E` lifts with `@from` (other errors T001; convert with `map_err`).
+- **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`, or `E!U` when a variant of `E` is marked `@from(None)` (`None` becomes that variant); otherwise `?` is T001. With an explicit `E!T`, `?` accepts `E` and every error type a variant of `E` lifts with `@from` (other errors T001; convert with `map_err`).
 - **`@from` lifting.** Mark the wrapping variant, and `?` / `Err(e)` wrap for you:
   ```charmi
   import std.collections.List
@@ -333,6 +334,20 @@ pub fn main() i32 {
   ```
   One variant per source type (T054); `@from(T)` needs payload `T` or none, a payload-free one a free `T`, and a tuple is no source (T055). Only `?` and `Err(..)` lift: `let c: ConnError = io_err` is T001 (wrap it: `ConnError.Io(io_err)`), and a whole `IoError!T` is not a `ConnError!T` (write `Ok(x?)`). A hand-back `(E2, T)!R` never lifts: `?` on it is L006 when `T` is linear, else T001 (use `push(x)?`, whose `AllocError` lifts, instead of `try_push(x)?`). An inferred set (`parse.Error`) cannot be named in `@from`. Hover on a `?` says what it lifts.
 - **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. A closure may return `!T` too (a fiber body `fn |out| () !void { .. }` using `?` on several error types); its set is `@type_of(f).Error`, and where a `fn(..) E!T` is expected its errors must all be `E`'s variants (T001 names the others) and `Err(.V(x))` builds `E.V(x)`. Leaving the result out (`fn (s) { .. }`) makes it exactly `E!T` instead: then `?` takes only `E`'s errors. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
+
+- **`?` on an option.** List `None` as a source of one payload-free variant, and `?` on a `?T` returns `Err(that variant)`:
+  ```charmi
+  import std.collections.List
+
+  const Abort = enum { @from(None) Internal }
+  fn sum(xs: &List(u32), ids: []u32) Abort!u32 {
+      var total: u32 = 0
+      for id in ids { total = total +% *xs.get(id as usize)? }   // a missing id is Err(Abort.Internal)
+      Ok(total)
+  }
+  ```
+  One `@from(None)` per enum (T054), on a variant without a payload (T055). Without the marker it is T001; `!U` (inferred) has no variant to mark, so write `?? return Err(.Missing)` there, and wherever absence means a specific error.
+- **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
 - **Guards** keep the main path unindented: `let v = r?` (errors), `let x = opt ?? return Err(.Missing)` (options), `let LoginIn.Start(s) = login_in(buf)? else { return Err(.Proto) }` (any other pattern, D-1640).
