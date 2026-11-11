@@ -52,7 +52,9 @@ import std.wire
 /// Where a layer sits.  A stack is `Bytes* Framer Frames*` (D-1840).
 pub const Level = enum {
     /// A stream transform (a stream cipher): `decode_in_place(buf)` /
-    /// `encode_in_place(buf)`, byte for byte.
+    /// `encode_in_place(buf)`, byte for byte, both `Reject!void`.  A linear
+    /// one (a cipher context) also has `peek_in_place(buf)`: decoding without
+    /// advancing its state (the framer reads a prefix through it).
     Bytes,
     /// Cuts the byte stream into frames: `pipe.Framed(proto, framing)`.
     Framer,
@@ -90,6 +92,15 @@ pub const Reject = enum {
     /// Compressed data that does not inflate (`InflateError`, the zlib or
     /// deflate layer).
     Inflate(inflate.InflateError),
+    /// An AEAD tag did not match (std.pipe.cipher): the frame was altered,
+    /// replayed, reordered or not sealed by the peer.
+    AuthFailed,
+    /// A cipher backend failure (OpenSSL's error code, 0 when it queued
+    /// none).
+    Cipher(u64),
+    /// The layer's nonce sequence is used up (2^64 - 1 frames under one key):
+    /// the stream needs a new key; a nonce never wraps.
+    NonceExhausted,
     @from(mem.AllocError) OutOfMemory,
 }
 
@@ -189,6 +200,13 @@ fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
         Reject.TooSmall(f) => fmt("size {} is below the minimum {}", f.value, f.min).write_to(w),
         Reject.Mismatch(x) => fmt("size {}, expected {}", x.value, x.expected).write_to(w),
         Reject.Inflate(e) => fmt("{}", inflate_text(e)).write_to(w),
+        Reject.AuthFailed => fmt(
+            "authentication failed: the frame was altered, replayed or reordered, or not sealed with this key",
+        ).write_to(w),
+        Reject.Cipher(code) => fmt("cipher failure (OpenSSL error {:x})", code).write_to(w),
+        Reject.NonceExhausted => fmt(
+            "the nonce sequence is used up: no more frames under this key (switch to a new key)",
+        ).write_to(w),
         Reject.OutOfMemory => fmt("out of memory").write_to(w),
     }
 }
@@ -249,8 +267,8 @@ pub fn Pass(comptime level: Level) type {
 
         pub fn init() Self { Self {} }
 
-        pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {}
-        pub fn encode_in_place(self: &mut Self, buf: []mut u8) void {}
+        pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void { Ok() }
+        pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void { Ok() }
         pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void { Ok() }
         pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void { Ok() }
     }
@@ -298,8 +316,10 @@ fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Framing) usize {
 }
 
 /// A layer slot that starts off (the identity) and is switched on mid-stream
-/// with a value of `L` (`stack.enable(l)`), and off again
-/// (`stack.disable(L)`).  `L` is a byte or frame layer.
+/// with a value of `L` (`stack.enable(l)`, or `stack.enable_key(L, key)` for a
+/// keyed layer of std.pipe.cipher), and off again (`stack.disable(L)`).  `L` is
+/// a byte or frame layer; a linear `L` (a cipher) is released when it is
+/// switched off or replaced and when the stack is.
 pub fn Switch(comptime L: type) type {
     comptime check_layer(L)
     comptime if L.LEVEL == Level.Framer {
@@ -310,6 +330,7 @@ pub fn Switch(comptime L: type) type {
             ),
         )
     }
+    comptime if L.linear { return Owned(L) }
     struct {
         pub const LEVEL: Level = L.LEVEL
         pub const NAME: []u8 = L.NAME
@@ -319,17 +340,27 @@ pub fn Switch(comptime L: type) type {
         /// The slot, off.
         pub fn init() Self { Self { on: None } }
 
-        pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        /// Whether the layer is on.
+        pub fn is_on(self: &Self) bool { self.on is Some(_) }
+
+        pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
             match &mut self.on {
                 Some(l) => l.decode_in_place(buf),
-                None => {},
+                None => Ok(),
             }
         }
 
-        pub fn encode_in_place(self: &mut Self, buf: []mut u8) void {
+        pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
             match &mut self.on {
                 Some(l) => l.encode_in_place(buf),
-                None => {},
+                None => Ok(),
+            }
+        }
+
+        pub fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            match &mut self.on {
+                Some(l) => peek_layer(L, l, buf),
+                None => Ok(),
             }
         }
 
@@ -346,6 +377,151 @@ pub fn Switch(comptime L: type) type {
                 None => Ok(),
             }
         }
+
+        // Puts `l` in the slot (None: off).
+        fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
+            self.on = l
+            Ok()
+        }
+
+        fn clear(self: &mut Self, alloc: mem.Allocator) void { self.on = None }
+    }
+}
+
+// The `Switch` of a linear layer (a cipher): the layer lives in a block of the
+// stack's allocator and the slot keeps its address.  The slot itself is a free
+// value, so a stack's layers stay a plain struct that std.pipe may update
+// (fields of a linear struct are read-only outside its module, D-086); its
+// methods are private, so only the stack reaches the layer, and the stack
+// releases it (`clear`) when it is switched off or replaced and in `deinit`.
+// The block comes from the stack's allocator, which the stack passes in (a
+// slot holding the allocator would make every stack a view).
+// A copy of a slot (of `stack.reading`) can do nothing (D-1891).
+fn Owned(comptime L: type) type {
+    struct {
+        pub const LEVEL: Level = L.LEVEL
+        pub const NAME: []u8 = L.NAME
+        pub const INNER: type = L
+        // The block's address (0: off), from the stack's allocator.
+        h: usize,
+
+        /// The slot, off.
+        pub fn init() Self { Self { h: 0 } }
+
+        /// Whether the layer is on.
+        pub fn is_on(self: &Self) bool { self.h != 0 }
+
+        fn at(self: &mut Self) ?&mut L {
+            if self.h == 0 { return None }
+            // SAFETY: a nonzero `h` is the block `put` filled with an `L`, freed
+            // only by `clear`, which zeroes `h`; only the stack's own slot
+            // reaches it (the methods are private to std.pipe).
+            Some(unsafe { &mut *@bit_cast(*mut L, self.h) })
+        }
+
+        fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            match self.at() {
+                Some(l) => l.decode_in_place(buf),
+                None => Ok(),
+            }
+        }
+
+        fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            match self.at() {
+                Some(l) => l.encode_in_place(buf),
+                None => Ok(),
+            }
+        }
+
+        fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            match self.at() {
+                Some(l) => peek_layer(L, l, buf),
+                None => Ok(),
+            }
+        }
+
+        fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            match self.at() {
+                Some(l) => l.decode(frame),
+                None => Ok(),
+            }
+        }
+
+        fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            match self.at() {
+                Some(l) => l.encode(frame),
+                None => Ok(),
+            }
+        }
+
+        // Puts `l` in the slot (None: off), releasing what was there.
+        fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
+            self.clear(alloc)
+            match l {
+                Some(x) => match alloc.create(L) {
+                    Ok(p) => {
+                        // SAFETY: `p` is a fresh block for one `L`.
+                        unsafe { p.write(x) }
+                        // SAFETY: reading a pointer's bits.
+                        self.h = unsafe { @bit_cast(usize, p) }
+                        Ok()
+                    },
+                    Err(_) => {
+                        x.deinit()
+                        Err(Error.OutOfMemory)
+                    },
+                },
+                None => Ok(),
+            }
+        }
+
+        // Releases the layer (its `deinit`) and frees its block (`alloc` is the
+        // stack's, which `put` was given).
+        fn clear(self: &mut Self, alloc: mem.Allocator) void {
+            if self.h == 0 { return }
+            // SAFETY: an integer-to-pointer cast of the block `put` made.
+            let p = unsafe { @bit_cast(*mut L, self.h) }
+            self.h = 0
+            // SAFETY: the block holds an `L`, read once; then it is freed through
+            // the allocator it came from, and `h` no longer names it.
+            let x = unsafe { p.read() }
+            unsafe { alloc.destroy(L, p) }
+            x.deinit()
+        }
+    }
+}
+
+// True when `T` is the `Switch` of a linear layer.
+fn is_owned(comptime T: type) bool {
+    comptime if T.has("INNER") { comptime T.INNER.linear } else { false }
+}
+
+// Releases a layer value: a linear layer by its `deinit`, a free one is
+// dropped.
+fn release(comptime L: type, l: ?L) void {
+    match l {
+        Some(x) => {
+            comptime if L.linear { x.deinit() }
+        },
+        None => {},
+    }
+}
+
+// The byte layer `layer` over `buf` without advancing it: its `peek_in_place`
+// when it has one (a linear layer must), else through a copy.
+fn peek_layer(comptime T: type, layer: &mut T, buf: []mut u8) Reject!void {
+    comptime if T.has("peek_in_place") or is_owned(T) {
+        layer.peek_in_place(buf)
+    } else if T.linear {
+        @compile_error(
+            text.fmt(
+                "byte layer `{}` is linear, so the framer cannot read a prefix through a copy of it: give it `pub fn peek_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void` (decoding without advancing)",
+                T,
+            ),
+        )
+    } else {
+        var copy = *layer
+        copy.decode_in_place(buf)
     }
 }
 
@@ -734,7 +910,17 @@ fn check_stack(comptime L: type) usize {
             ),
         )
     }
-    comptime for f in L.fields { comptime check_layer(f.ty) }
+    comptime for f in L.fields {
+        comptime check_layer(f.ty)
+        comptime if f.ty.linear {
+            @compile_error(
+                text.fmt(
+                    "layer `{}` (`{}`) is linear (it holds a key or a cipher state): put it in a `pipe.Switch({})` and switch it on with `stack.enable_key({}, key)`",
+                    (f.name, f.ty, f.ty, f.ty),
+                ),
+            )
+        }
+    }
     comptime if framer_from(L, 0) >= L.fields.len {
         @compile_error(
             "the stack has no framer: add `pipe.Framed(proto, framing)` after the byte layers",
@@ -1013,6 +1199,10 @@ pub fn Stack(comptime L: type) type {
             raw.deinit()
             frame.deinit()
             out.deinit()
+            var r = reading
+            var w = writing
+            clear_switches(L, &mut r, alloc)
+            clear_switches(L, &mut w, alloc)
         }
 
         // -- reading ---------------------------------------------------------
@@ -1098,7 +1288,7 @@ pub fn Stack(comptime L: type) type {
                 Some(e) => e,
                 None => return Ok(None),
             }
-            self.clear_to(end)
+            self.clear_to(end)?
             let data = self.raw.as_slice().slice(0, self.clear) ?? ""
             var r = wire.In { pos: self.pos }
             match wire.next_frame(PROTO, FRAMING, data, &mut r) {
@@ -1157,7 +1347,7 @@ pub fn Stack(comptime L: type) type {
         // is there: when `next` returns None every byte after the last frame
         // is still raw, and a switch then applies to it (D-1841).  A bad
         // prefix is the framer's error as soon as it is complete.
-        fn frame_end(self: &Self) Error!?usize {
+        fn frame_end(self: &mut Self) Error!?usize {
             let held = self.raw.len() -% self.pos
             let k = if held < PREFIX_MAX { held } else { PREFIX_MAX }
             var peek: [PREFIX_PEEK]u8 = [0u8] ** PREFIX_PEEK
@@ -1167,10 +1357,9 @@ pub fn Stack(comptime L: type) type {
             }
             let n = if k < PREFIX_PEEK { k } else { PREFIX_PEEK }
             comptime if FRAMER > 0 {
-                var shadow = self.reading
                 let all: []mut u8 = &mut peek
                 let buf = all.slice_mut(0, n) ?? return Ok(None)
-                decode_bytes(L, &mut shadow, buf)
+                peek_bytes(L, &mut self.reading, buf, self.frames_in)?
             }
             let whole: []u8 = &peek
             let head = whole.slice(0, n) ?? return Ok(None)
@@ -1209,14 +1398,15 @@ pub fn Stack(comptime L: type) type {
 
         // Runs the byte layers over raw bytes [clear, end) (capped at what
         // has arrived), lowest layer first.
-        fn clear_to(self: &mut Self, end: usize) void {
+        fn clear_to(self: &mut Self, end: usize) Error!void {
             let stop = if end > self.raw.len() { self.raw.len() } else { end }
-            if stop <= self.clear { return }
+            if stop <= self.clear { return Ok() }
             comptime if FRAMER > 0 {
-                let buf = self.raw.as_mut_slice().slice_mut(self.clear, stop) ?? return
-                decode_bytes(L, &mut self.reading, buf)
+                let buf = self.raw.as_mut_slice().slice_mut(self.clear, stop) ?? return Ok()
+                decode_bytes(L, &mut self.reading, buf, self.frames_in)?
             }
             self.clear = stop
+            Ok()
         }
 
         // The frame layers, lowest first, over `self.frame`.
@@ -1294,7 +1484,19 @@ pub fn Stack(comptime L: type) type {
                 },
             }
             comptime if FRAMER > 0 {
-                encode_bytes(L, FRAMER, &mut self.writing, self.out.written_mut(start))
+                match encode_bytes(
+                    L,
+                    FRAMER,
+                    &mut self.writing,
+                    self.out.written_mut(start),
+                    index,
+                ) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        self.out.truncate(start)
+                        return Err(e)
+                    },
+                }
             }
             self.frames_out = index +% 1
             Ok()
@@ -1444,24 +1646,83 @@ pub fn Stack(comptime L: type) type {
         /// stream cipher keeps one state per direction).  A byte layer only
         /// between frames (`NotAtBoundary` while a frame is partly cut).
         pub fn enable(self: &mut Self, comptime T: type, layer: T) Error!void {
+            comptime if T.linear {
+                @compile_error(
+                    text.fmt(
+                        "`{}` is linear (it holds a key or a cipher state), so one value cannot serve both directions: use `stack.enable_key({}, key)` for a keyed layer, or `stack.enable_each({}, reading, writing)`",
+                        (T, T, T),
+                    ),
+                )
+            }
             self.enable_each(T, layer, layer)
+        }
+
+        /// Switches on the keyed layer `T` (std.pipe.cipher's, or any layer
+        /// with `KEY`, `reading(&key)` and `writing(&key)`) with `key`, one
+        /// state per direction, at a frame boundary.  The key is consumed:
+        /// the stack wipes it once both directions are made, so the same
+        /// key cannot be enabled twice by accident (`key.duplicate()` says
+        /// so explicitly).
+        pub fn enable_key(self: &mut Self, comptime T: type, key: T.KEY) Error!void {
+            match self.check_boundary(T) {
+                Ok(_) => {},
+                Err(e) => {
+                    key.deinit()
+                    return Err(e)
+                },
+            }
+            let r = match T.reading(&key) {
+                Ok(l) => l,
+                Err(e) => {
+                    key.deinit()
+                    return Err(Error.Layer(fault(T.NAME, self.frames_in, e)))
+                },
+            }
+            let w = match T.writing(&key) {
+                Ok(l) => l,
+                Err(e) => {
+                    key.deinit()
+                    r.deinit()
+                    return Err(Error.Layer(fault(T.NAME, self.frames_out, e)))
+                },
+            }
+            key.deinit()
+            self.enable_each(T, r, w)
         }
 
         /// `enable` with the reading and writing layers given apart (a
         /// cipher's decryptor and encryptor).
         pub fn enable_each(self: &mut Self, comptime T: type, reading: T, writing: T) Error!void {
-            self.check_boundary(T)?
-            @field(self.reading, comptime L.fields[switch_slot(L, T)].name).on = Some(reading)
-            @field(self.writing, comptime L.fields[switch_slot(L, T)].name).on = Some(writing)
-            Ok()
+            match self.check_boundary(T) {
+                Ok(_) => {},
+                Err(e) => {
+                    release(T, Some(reading))
+                    release(T, Some(writing))
+                    return Err(e)
+                },
+            }
+            match (&mut @field(self.reading, comptime L.fields[switch_slot(L, T)].name)).put(
+                Some(reading),
+                self.alloc,
+            ) {
+                Ok(_) => {},
+                Err(e) => {
+                    release(T, Some(writing))
+                    return Err(e)
+                },
+            }
+            (&mut @field(self.writing, comptime L.fields[switch_slot(L, T)].name)).put(
+                Some(writing),
+                self.alloc,
+            )
         }
 
         /// Turns the `pipe.Switch(T)` layer off (the identity) from the next
         /// frame.
         pub fn disable(self: &mut Self, comptime T: type) Error!void {
             self.check_boundary(T)?
-            @field(self.reading, comptime L.fields[switch_slot(L, T)].name).on = None
-            @field(self.writing, comptime L.fields[switch_slot(L, T)].name).on = None
+            (&mut @field(self.reading, comptime L.fields[switch_slot(L, T)].name)).clear(self.alloc)
+            (&mut @field(self.writing, comptime L.fields[switch_slot(L, T)].name)).clear(self.alloc)
             Ok()
         }
 
@@ -1494,12 +1755,38 @@ const Cut = struct {
 // The longest prefix any framing has (a 5-byte varint).
 const PREFIX_PEEK: usize = 5
 
-// The reading byte layers, lowest first, over `buf` (decoding).
-fn decode_bytes(comptime L: type, layers: &mut L, buf: []mut u8) void {
+// The reading byte layers, lowest first, over `buf` (decoding frame
+// `index`).
+fn decode_bytes(comptime L: type, layers: &mut L, buf: []mut u8, index: u64) Error!void {
     comptime for f in L.fields {
         comptime if is_level(f.ty, Level.Bytes) {
-            (&mut @field(*layers, f.name)).decode_in_place(buf)
+            match (&mut @field(*layers, f.name)).decode_in_place(buf) {
+                Ok(_) => {},
+                Err(e) => return Err(Error.Layer(fault(f.ty.NAME, index, e))),
+            }
         }
+    }
+    Ok()
+}
+
+// `decode_bytes` without advancing the layers (`peek_layer`): the framer's
+// look at a prefix.
+fn peek_bytes(comptime L: type, layers: &mut L, buf: []mut u8, index: u64) Error!void {
+    comptime for f in L.fields {
+        comptime if is_level(f.ty, Level.Bytes) {
+            match peek_layer(f.ty, &mut @field(*layers, f.name), buf) {
+                Ok(_) => {},
+                Err(e) => return Err(Error.Layer(fault(f.ty.NAME, index, e))),
+            }
+        }
+    }
+    Ok()
+}
+
+// Releases the linear layers of one direction (`Switch` slots that are on).
+fn clear_switches(comptime L: type, layers: &mut L, alloc: mem.Allocator) void {
+    comptime for f in L.fields {
+        comptime if is_owned(f.ty) { (&mut @field(*layers, f.name)).clear(alloc) }
     }
 }
 
@@ -1520,11 +1807,23 @@ fn raw_out(out: &mut wire.Out, b: []u8) Error!void {
     }
 }
 
-// The byte layers below `k`, highest first, over `buf` (encoding).
-fn encode_bytes(comptime L: type, comptime k: usize, layers: &mut L, buf: []mut u8) void {
+// The byte layers below `k`, highest first, over `buf` (encoding frame
+// `index`).
+fn encode_bytes(
+    comptime L: type,
+    comptime k: usize,
+    layers: &mut L,
+    buf: []mut u8,
+    index: u64,
+) Error!void {
     comptime if k > 0 {
-        (&mut @field(*layers, L.fields[k - 1].name)).encode_in_place(buf)
-        encode_bytes(L, k - 1, layers, buf)
+        match (&mut @field(*layers, L.fields[k - 1].name)).encode_in_place(buf) {
+            Ok(_) => {},
+            Err(e) => return Err(Error.Layer(fault(name_of(L.fields[k - 1].ty), index, e))),
+        }
+        encode_bytes(L, k - 1, layers, buf, index)
+    } else {
+        Ok()
     }
 }
 

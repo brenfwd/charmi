@@ -1,0 +1,291 @@
+// std.pipe.cipher: std.pipe's crypto layers (phase 11y unit 4, decisions
+// D-1890, D-1891).  A module of its own so that std.pipe links no OpenSSL
+// (and still builds for WASI): import it next to std.pipe.
+//
+//     import std.pipe
+//     import std.pipe.cipher
+//
+//     const Io = pipe.Stack(struct {
+//         pub crypt: pipe.Switch(cipher.Aes128Cfb8),    // byte level: Minecraft's cipher
+//         pub framing: pipe.Framed(MC, FRAME),
+//     })
+//     link.enable_key(cipher.Aes128Cfb8, crypto.Secret(16).take(&mut shared))?
+//
+//     pub seal: pipe.Switch(cipher.ChaCha20Poly1305(.Client)),   // frame level: AEAD records
+//     link.enable_key(cipher.ChaCha20Poly1305(.Client), key)?
+//
+// Every layer here is linear (an OpenSSL context per direction) and keyed:
+// it lives in a `pipe.Switch` and is switched on with `stack.enable_key(T,
+// secret)`, which consumes the `crypto.Secret` and wipes it.  The AEAD layers
+// own their nonces: a counter per direction, never passed in, never wrapped.
+
+import std.collections.List
+import std.crypto.aes
+import std.crypto.secret.Secret
+import std.heap
+import std.pipe
+import std.pipe.Floor
+import std.pipe.Level
+import std.pipe.Reject
+import std.testing
+
+/// Which end of the connection a stack is.  The AEAD layers seal with a
+/// nonce space per direction (client to server, server to client), so one key
+/// serves both directions: each side declares its role.
+pub const Role = enum {
+    /// The side that connects.
+    Client,
+    /// The side that accepts.
+    Server,
+}
+
+/// An AEAD tag's length: what `Aes256Gcm` / `ChaCha20Poly1305` add to a frame.
+pub const TAG_LEN: usize = 16
+
+/// The frames an AEAD layer seals or opens under one key per direction
+/// (2^64 - 1): the frame after the last is `Reject.NonceExhausted`.
+pub const NONCE_END: u64 = 0xffffffffffffffff
+
+// The nonce prefixes of the two directions ("c>s " and "s>c ", big-endian).
+const CLIENT_TO_SERVER: u32 = 0x633e7320
+const SERVER_TO_CLIENT: u32 = 0x733e6320
+
+fn crypto_reject(e: aes.CryptoError) Reject {
+    match e {
+        aes.CryptoError.AuthFailed => Reject.AuthFailed,
+        aes.CryptoError.DecryptFailed => Reject.AuthFailed,
+        aes.CryptoError.OutOfMemory => Reject.OutOfMemory,
+        aes.CryptoError.InvalidLength => Reject.Cipher(0),
+        aes.CryptoError.InvalidKey => Reject.Cipher(0),
+        aes.CryptoError.Backend(code) => Reject.Cipher(code),
+    }
+}
+
+fn checked(r: aes.CryptoError!void) Reject!void {
+    match r {
+        Ok(_) => Ok(),
+        Err(e) => Err(crypto_reject(e)),
+    }
+}
+
+/// AES-128-CFB8 as a byte layer, keyed by a `Secret(16)` that is also the IV
+/// (Minecraft's convention).  Not authenticated: a legacy protocol's cipher;
+/// a new protocol uses `ChaCha20Poly1305` or `Aes256Gcm`.
+///
+///     pub crypt: pipe.Switch(cipher.Aes128Cfb8),
+///     link.enable_key(cipher.Aes128Cfb8, secret)?
+pub const Aes128Cfb8 = @send(true) linear struct {
+    pub const LEVEL: Level = Level.Bytes
+    pub const NAME: []u8 = "aes-128-cfb8"
+    pub const KEY: type = Secret(16)
+    pub const NO_INIT: []u8 =
+        "`cipher.Aes128Cfb8` needs a key: put it in a `pipe.Switch(cipher.Aes128Cfb8)` and switch it on with `stack.enable_key(cipher.Aes128Cfb8, secret)`"
+    c: aes.Aes128Cfb8,
+    // The reading side's scratch decryptor (same key), restarted at `c`'s
+    // register for each look at a frame prefix; None when writing.
+    peeker: ?aes.Aes128Cfb8,
+
+    /// The decrypting layer for `key` (key = IV).
+    pub fn reading(key: &Secret(16)) Reject!Self {
+        let c = match aes.Aes128Cfb8.decryptor_for(key, key.expose()) {
+            Ok(c) => c,
+            Err(e) => return Err(crypto_reject(e)),
+        }
+        match aes.Aes128Cfb8.decryptor_for(key, key.expose()) {
+            Ok(p) => Ok(Self { c: c, peeker: Some(p) }),
+            Err(e) => {
+                c.deinit()
+                Err(crypto_reject(e))
+            },
+        }
+    }
+
+    /// The encrypting layer for `key` (key = IV).
+    pub fn writing(key: &Secret(16)) Reject!Self {
+        match aes.Aes128Cfb8.encryptor_for(key, key.expose()) {
+            Ok(c) => Ok(Self { c: c, peeker: None }),
+            Err(e) => Err(crypto_reject(e)),
+        }
+    }
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+        checked(self.c.update_in_place(buf))
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+        checked(self.c.update_in_place(buf))
+    }
+
+    /// Decrypts `buf` as `decode_in_place` would, without advancing.
+    pub fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+        let iv = match self.c.current_iv() {
+            Ok(iv) => iv,
+            Err(e) => return Err(crypto_reject(e)),
+        }
+        match &mut self.peeker {
+            Some(p) => {
+                checked(p.restart(&iv))?
+                checked(p.update_in_place(buf))
+            },
+            None => Err(Reject.Cipher(0)),
+        }
+    }
+
+    /// Frees the cipher contexts.
+    pub fn deinit(self: Self) void {
+        let Self { c, peeker } = self
+        c.deinit()
+        match peeker {
+            Some(p) => p.deinit(),
+            None => {},
+        }
+    }
+}
+
+/// AES-256-GCM records as a frame layer for the side `role`: each frame is
+/// `[ciphertext][16-byte tag]`, sealed under the next nonce of its direction.
+/// A tampered, replayed, reordered or dropped frame is `Reject.AuthFailed`.
+///
+///     pub seal: pipe.Switch(cipher.Aes256Gcm(.Server)),
+///     link.enable_key(cipher.Aes256Gcm(.Server), key)?     // key: crypto.Secret(32)
+pub fn Aes256Gcm(comptime role: Role) type { Sealed(aes.AeadAlgo.Aes256Gcm, role) }
+
+/// ChaCha20-Poly1305 records (RFC 8439), as `Aes256Gcm`.
+pub fn ChaCha20Poly1305(comptime role: Role) type { Sealed(aes.AeadAlgo.ChaCha20Poly1305, role) }
+
+fn algo_name(comptime algo: aes.AeadAlgo) []u8 {
+    comptime if algo == aes.AeadAlgo.Aes256Gcm { "aes-256-gcm" } else { "chacha20-poly1305" }
+}
+
+fn type_name(comptime algo: aes.AeadAlgo) []u8 {
+    comptime if algo == aes.AeadAlgo.Aes256Gcm { "Aes256Gcm" } else { "ChaCha20Poly1305" }
+}
+
+// The nonce prefix the side `role` seals with (`sealing`) or opens with.
+fn prefix(comptime role: Role, sealing: bool) u32 {
+    let client_seals = (role == Role.Client) == sealing
+    if client_seals { CLIENT_TO_SERVER } else { SERVER_TO_CLIENT }
+}
+
+/// The AEAD record layer of `algo` for the side `role` (`Aes256Gcm(role)`,
+/// `ChaCha20Poly1305(role)`).
+pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
+    @send(true) linear struct {
+        pub const LEVEL: Level = Level.Frames
+        pub const NAME: []u8 = algo_name(algo)
+        pub const KEY: type = Secret(32)
+        pub const NO_INIT: []u8 = text_no_init(algo)
+        aead: aes.Aead(algo),
+        // The direction's nonce prefix and the next counter.
+        prefix: u32,
+        next: u64,
+
+        /// The opening (reading) layer for `key`.
+        pub fn reading(key: &Secret(32)) Reject!Self { Self.make(key, prefix(role, false)) }
+
+        /// The sealing (writing) layer for `key`.
+        pub fn writing(key: &Secret(32)) Reject!Self { Self.make(key, prefix(role, true)) }
+
+        fn make(key: &Secret(32), p: u32) Reject!Self {
+            match aes.Aead(algo).with_secret(key) {
+                Ok(a) => Ok(Self { aead: a, prefix: p, next: 0 }),
+                Err(e) => Err(crypto_reject(e)),
+            }
+        }
+
+        /// Checks and decrypts a frame in place; the tag is cut off.  Under
+        /// `TAG_LEN` bytes is `TooSmall`; a bad tag is `AuthFailed`, and the
+        /// frame is wiped.
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let n = frame.len()
+            if n < TAG_LEN {
+                return Err(Reject.TooSmall(Floor { value: n as u64, min: TAG_LEN as u64 }))
+            }
+            let nonce = self.take_nonce()?
+            let body_len = n -% TAG_LEN
+            var tag: [16]u8 = [0u8] ** 16
+            let all = frame.as_mut_slice()
+            for i in 0usize..TAG_LEN {
+                tag[i] = *(all.get(body_len +% i) ?? return Err(Reject.Cipher(0)))
+            }
+            let body = all.slice_mut(0, body_len) ?? return Err(Reject.Cipher(0))
+            match self.aead.open_in_place(&nonce, "", body, &tag) {
+                Ok(_) => {},
+                Err(e) => {
+                    frame.truncate(0)
+                    return Err(crypto_reject(e))
+                },
+            }
+            frame.truncate(body_len)
+            Ok()
+        }
+
+        /// Encrypts a frame in place and appends its tag.
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let nonce = self.take_nonce()?
+            var tag: [16]u8 = [0u8] ** 16
+            checked(self.aead.seal_in_place(&nonce, "", frame.as_mut_slice(), &mut tag))?
+            frame.extend_from_slice(&tag)?
+            Ok()
+        }
+
+        // The next nonce of this direction: the prefix, then the counter, both
+        // big-endian.  A counter is used once, also when the frame then fails.
+        fn take_nonce(self: &mut Self) Reject![12]u8 {
+            if self.next == NONCE_END { return Err(Reject.NonceExhausted) }
+            var nonce: [12]u8 = [0u8] ** 12
+            for i in 0usize..4 {
+                let shift = ((3 -% i) *% 8).truncate(u32)
+                nonce[i] = (self.prefix >> shift).truncate(u8)
+            }
+            for i in 0usize..8 {
+                let shift = ((7 -% i) *% 8) as u64
+                nonce[4 +% i] = (self.next >> shift).truncate(u8)
+            }
+            self.next = self.next +% 1
+            Ok(nonce)
+        }
+
+        /// Wipes the key and frees the cipher context.
+        pub fn deinit(self: Self) void {
+            let Self { aead, prefix: _, next: _ } = self
+            aead.deinit()
+        }
+    }
+}
+
+fn text_no_init(comptime algo: aes.AeadAlgo) []u8 {
+    comptime if algo == aes.AeadAlgo.Aes256Gcm {
+        "`cipher.Aes256Gcm(role)` needs a key: put it in a `pipe.Switch(cipher.Aes256Gcm(role))` and switch it on with `stack.enable_key(cipher.Aes256Gcm(role), secret)`"
+    } else {
+        "`cipher.ChaCha20Poly1305(role)` needs a key: put it in a `pipe.Switch(cipher.ChaCha20Poly1305(role))` and switch it on with `stack.enable_key(cipher.ChaCha20Poly1305(role), secret)`"
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "an AEAD layer refuses the frame after its last nonce" {
+    let key = Secret(32).from(&([1u8] ** 32))
+    defer key.deinit()
+    var w = ChaCha20Poly1305(.Client).writing(&key)?
+    defer w.deinit()
+    var r = ChaCha20Poly1305(.Server).reading(&key)?
+    defer r.deinit()
+    w.next = NONCE_END -% 1
+    r.next = NONCE_END -% 1
+    var frame = List(u8).init(heap.page())
+    defer frame.deinit()
+    frame.extend_from_slice("last")?
+    w.encode(&mut frame)?
+    r.decode(&mut frame)?
+    testing.expect(frame.as_slice() == "last")?
+    testing.expect(w.encode(&mut frame) is Err(Reject.NonceExhausted))?
+    frame.extend_from_slice(&([0u8] ** 16))?
+    testing.expect(r.decode(&mut frame) is Err(Reject.NonceExhausted))?
+}
+
+test "the two directions use different nonces" {
+    testing.expect(prefix(.Client, true) == prefix(.Server, false))?
+    testing.expect(prefix(.Server, true) == prefix(.Client, false))?
+    testing.expect(prefix(.Client, true) != prefix(.Server, true))?
+}
