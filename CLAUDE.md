@@ -170,6 +170,13 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   from both.  Name magic indices and slots (an enum or constants, the layout checked in one place).  No throwaway names
   (`s3`, `z5`) for values that mean something; when a two-line pattern repeats, write the helper.  Reviewers report an
   unreadable function as a finding, like a bug.
+- **No wall-clock tests** (user, 2026-11-11): a test must not pass or fail by elapsed real time.  No assertions on
+  measured durations (`time.time()`, `monotonic`, `perf_counter`, `Instant` deltas compared with a bound), no `sleep`
+  to wait for another process or thread to get somewhere, no "finishes within N s" checks: they are flaky under load.
+  Assert on what happened instead: synchronize on an event, a file, a pipe line or a process exit; count work
+  (iterations, allocations, compiles, cache hits); inject a fake clock.  A `timeout` that only stops a hung test is
+  fine (it fails the test as hung, never as slow).  The CPU-time budgets of the serial `performance` stage are not
+  wall-clock tests.  Reviewers report a wall-clock test as a finding.
 
 ## Process rules (user, collected 2026-11-11 from the coordinator's notes)
 
