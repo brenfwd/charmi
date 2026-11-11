@@ -2873,11 +2873,74 @@ pub fn manifest_link_args(ds: &Diagnostics, m: &project.Manifest, out: &mut List
 /// The package's manifest of the search path, if any.
 pub fn manifest_of(sp: &SearchPath) ?&project.Manifest { sp.the_manifest() }
 
+/// The std modules WASI preview 1 cannot back, and why (D-1945).
+// std.process is not here: std.env imports it, and a WASI program's
+// `Spawner.spawn` fails with ENOSYS at run time instead.
+const WASI_REFUSED: [7]([]u8, []u8) = [
+    ("std.thread", "WASI preview 1 has no threads"),
+    ("std.net", "WASI preview 1 has no sockets to open"),
+    ("std.event", "WASI preview 1 has no epoll or kqueue"),
+    ("std.fiber", "std.fiber runs on std.event and std.net, which WASI preview 1 cannot back"),
+    (
+        "std.crypto",
+        "its AES and RSA call OpenSSL's libcrypto, which has no WASI build (import std.crypto.random or std.crypto.ct alone)",
+    ),
+    ("std.crypto.aes", "AES calls OpenSSL's libcrypto, which has no WASI build"),
+    ("std.crypto.rsa", "RSA calls OpenSSL's libcrypto, which has no WASI build"),
+]
+
+fn wasi_refused(path: []u8) ?usize {
+    var k: usize = 0
+    for e in &WASI_REFUSED {
+        let (name, _) = e
+        if mem.eql(u8, path, name) { return Some(k) }
+        k = k +% 1
+    }
+    None
+}
+
+// D005 at each import, in the program's own modules (not std's), of a std
+// module WASI cannot back: the module, the target and why (D-1945).
+fn check_wasi_imports(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void {
+    let r = &res.scope
+    for s in r.syms.as_slice() {
+        let owner = r.module(s.module) ?? continue
+        if owner.is_std or owner.under_std { continue }
+        let target = match s.kind {
+            resolve.SymKind.Import(i) => i.target,
+            resolve.SymKind.ItemImport(ii) => ii.from_module,
+            _ => continue,
+        }
+        let t = r.module(target) ?? continue
+        let k = wasi_refused(ds.get_text(t.module_path)) ?? continue
+        if WASI_REFUSED.get(k) is Some(e) {
+            let (name, why) = *e
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(name)?
+            ds.push("` is not available on `")?
+            ds.push(triple)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            let l = ds.text(why)?
+            let id = ds.error("D005", msg, Some(s.name_span), l)?
+            let h = ds.text(
+                "a wasm32-wasi program has files (through the runtime's preopened directories), clocks, random numbers, its arguments and its environment; build this one for a native target (decisions D-1945)",
+            )?
+            ds.set_help(id, h)
+        }
+    }
+    Ok()
+}
+
 /// D005 (D-383): `std.sys` is in the module graph and the `--target` (or
 /// host) triple is not one of the supported (arch, OS) pairs; a `-musl`
 /// target is D005 without std too (D-447, D-455).
 pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort!void {
     if not res.resolved { return Ok() }
+    if targets.os_of_triple(triple ?? "") == targets.WASI {
+        check_wasi_imports(res, triple ?? "", ds)?
+    }
     var found = false
     for ms in res.scope.mods.as_slice() {
         if mem.eql(u8, ds.get_text(ms.display_name), "std.sys") { found = true }
@@ -2926,6 +2989,9 @@ pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort
         let h = ds.text(
             "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
         )?
+        ds.set_help(id, h)
+    } else if mem.starts_with(u8, t, "wasm") or mem.eql(u8, t, "wasi") {
+        let h = ds.text("did you mean `--target wasm32-wasi`? (WASI preview 1, decisions D-1940)")?
         ds.set_help(id, h)
     }
     Ok()
@@ -2978,6 +3044,10 @@ pub fn c_facts_of(
         facts.layout = targets.WASI_C_LAYOUT
         return Ok(facts)
     }
+    // Given facts (D-1949): the wasm seed cannot run the C preprocessor, so
+    // the bootstrap measures them with the host's cc and passes them in.
+    let given = env.vars().get("CHARMI_C_FACTS") ?? ""
+    if given.len > 0 { return given_c_facts(given, errno_name, spawn_chdir) }
     var words = List([]u8).init(heap.page())
     errdefer words.deinit()
     linker_command(env, &mut words)?
@@ -3082,6 +3152,62 @@ fn c_facts(
     b.deinit()
     a.deinit()
     Ok()
+}
+
+// `$CHARMI_C_FACTS`: space-separated `errno=NAME`, `spawn_chdir=NAME`,
+// `layout=V,...` (cheaders.LAYOUT_FIELDS' 11 values) and `free_sized=0|1`
+// (bootstrap/wasm_bootstrap.sh measures them; D-1949).  A fact it leaves out
+// keeps the unresolved value.
+fn given_c_facts(given: []u8, errno_name: &mut List(u8), spawn_chdir: &mut List(u8)) Abort!CFacts {
+    var facts = CFacts { layout_ok: false, layout: [0i64] ** 6, free_sized: false }
+    errno_name.clear()
+    spawn_chdir.clear()
+    var i: usize = 0
+    while i < given.len {
+        while i < given.len and is_ws(at(given, i)) { i += 1 }
+        let s = i
+        while i < given.len and not is_ws(at(given, i)) { i += 1 }
+        let w = given.slice(s, i) ?? ""
+        let eq = mem.index_of(u8, w, 61) ?? continue
+        let key = w.slice(0, eq) ?? ""
+        let val = w.slice(eq +% 1, w.len) ?? ""
+        if mem.eql(u8, key, "errno") {
+            errno_name.clear()
+            oom(errno_name.extend_from_slice(val))?
+        }
+        if mem.eql(u8, key, "spawn_chdir") {
+            spawn_chdir.clear()
+            oom(spawn_chdir.extend_from_slice(val))?
+        }
+        if mem.eql(u8, key, "free_sized") { facts.free_sized = mem.eql(u8, val, "1") }
+        if mem.eql(u8, key, "layout") {
+            // codegen.C_LAYOUT_FIELDS out of cheaders.LAYOUT_FIELDS (as in `c_facts_of`)
+            let picks: [6]usize = [1, 3, 5, 7, 9, 10]
+            var n: usize = 0
+            var v: i64 = 0
+            var k: usize = 0
+            for ch in val {
+                if ch == 44 {
+                    k = pick_fact(&mut facts, &picks, n, v, k)
+                    n = n +% 1
+                    v = 0
+                } else if ch >= 48 and ch <= 57 {
+                    v = v *% 10 +% ((ch - 48) as i64)
+                }
+            }
+            k = pick_fact(&mut facts, &picks, n, v, k)
+            facts.layout_ok = k == 6
+        }
+    }
+    Ok(facts)
+}
+
+// Stores value number `n` of a `layout=` list when it is the next pick.
+fn pick_fact(facts: &mut CFacts, picks: &[6]usize, n: usize, v: i64, k: usize) usize {
+    let want = *(picks.get(k) ?? return k)
+    if want != n { return k }
+    if k < 6 { facts.layout[k] = v }
+    k + 1
 }
 
 fn oom_b(r: mem.AllocError!bool) Abort!bool {
@@ -4372,8 +4498,33 @@ pub fn basename(p: []u8) []u8 {
 /// Runs `exe` with inherited stdio: its exit status, 128+N for signal N;
 /// None (after D002) if it cannot start.
 pub fn run_executable(env: &Env, exe: []u8, args: [][]u8, ds: &mut Diagnostics) Abort!?u8 {
+    run_executable_with(env, &[], exe, args, ds)
+}
+
+/// The command that runs a wasm32-wasi module for `charmc run` (D-1947):
+/// `$CHARMI_WASM_RUNNER` (words, e.g. `wasm --dir /data`), else wasmtime
+/// with the current directory preopened.
+pub fn wasm_runner(env: &Env, out: &mut List([]u8)) Abort!void {
+    if env.vars().get("CHARMI_WASM_RUNNER") is Some(r) and r.len > 0 { return split_words(r, out) }
+    oom(out.push("wasmtime"))?
+    oom(out.push("run"))?
+    oom(out.push("--dir"))?
+    oom(out.push("."))?
+    Ok()
+}
+
+/// `run_executable` with `runner`'s words before `exe` (a wasm module's
+/// runtime); D002 names the runner when it cannot start.
+pub fn run_executable_with(
+    env: &Env,
+    runner: [][]u8,
+    exe: []u8,
+    args: [][]u8,
+    ds: &mut Diagnostics,
+) Abort!?u8 {
     var words = List(u8).init(ds.alloc())
     errdefer words.deinit()
+    for w in runner { word(&mut words, w)? }
     // `./` before a bare executable name (__main__.py:701).
     if mem.index_of(u8, exe, 47).is_none() {
         word2(&mut words, "./", exe)?
@@ -4400,10 +4551,16 @@ pub fn run_executable(env: &Env, exe: []u8, args: [][]u8, ds: &mut Diagnostics) 
         None => {
             let m = ds.mark()
             ds.push("cannot run `")?
-            ds.push(exe)?
+            ds.push(if runner.len > 0 { runner[0] } else { exe })?
             ds.push("`")?
             let msg = ds.since(m)
-            let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+            let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+            if runner.len > 0 {
+                let h = ds.text(
+                    "a wasm32-wasi module runs under a WASI runtime: install wasmtime, or set `CHARMI_WASM_RUNNER` to the command that runs one (e.g. `wasm` built from bootstrap/wasm.c); or build it with `charmc build --target wasm32-wasi -o prog.wasm` and run that (decisions D-1947)",
+                )?
+                ds.set_help(id, h)
+            }
         },
     }
     Ok(r)

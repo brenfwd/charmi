@@ -391,3 +391,14 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dry-run`.
 - **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
+
+### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
+
+- **The wasm seed (part c).**  bootstrap/charmc.wasm.gz and its manifest, tools/wasm_seed.py and test_wasm's
+  `SeedTests` land in a commit after the target, rebuilt from the landed commit (`--twice` for determinism).
+- **Ergonomics review, deferred.**  (F2) `charmc test --target wasm32-wasi` needs `--no-run`: it could run the test
+  binary under the WASI runner as `charmc run` does (wasmtime or `$CHARMI_WASM_RUNNER`).  (F3) D005 is reported at
+  the `import`, so a portable program cannot import std.thread at all, even behind `comptime if target.is_wasi()`;
+  better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
+  `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
+  error kind).  (F8, the WASI SDK's location, is in llm.md.)

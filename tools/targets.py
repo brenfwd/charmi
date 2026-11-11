@@ -23,19 +23,20 @@ from __future__ import annotations
 import platform
 import sys
 
-ARCHES: tuple[str, ...] = ("x86_64", "aarch64")
-OSES: tuple[str, ...] = ("linux", "macos", "windows")
+ARCHES: tuple[str, ...] = ("x86_64", "aarch64", "wasm32")
+OSES: tuple[str, ...] = ("linux", "macos", "windows", "wasi")
 
 # The `TargetArch` / `TargetOs` variants, in order (spec 3.6; Phase 6h's
 # `@target_arch()` / `@target_os()` return the same values).
-ARCH_VARIANTS: tuple[str, ...] = ("X86_64", "Aarch64")
-OS_VARIANTS: tuple[str, ...] = ("Linux", "Macos", "Windows")
+ARCH_VARIANTS: tuple[str, ...] = ("X86_64", "Aarch64", "Wasm32")
+OS_VARIANTS: tuple[str, ...] = ("Linux", "Macos", "Windows", "Wasi")
 
 FEATURES: dict[str, tuple[str, ...]] = {
     "x86_64": ("sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "crc32", "cx16", "sahf", "avx",
                "avx2", "fma", "f16c", "bmi", "bmi2", "lzcnt", "movbe", "xsave", "aes", "pclmul", "sha",
                "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"),
     "aarch64": ("neon", "fp-armv8", "crc", "aes", "sha2", "sha3", "lse", "dotprod", "fullfp16", "rdm"),
+    "wasm32": (),
 }
 
 IMPLIES: dict[str, dict[str, tuple[str, ...]]] = {
@@ -50,6 +51,7 @@ IMPLIES: dict[str, dict[str, tuple[str, ...]]] = {
         "neon": ("fp-armv8",), "aes": ("neon",), "sha2": ("neon",), "sha3": ("sha2",), "dotprod": ("neon",),
         "fullfp16": ("fp-armv8",), "rdm": ("neon",),
     },
+    "wasm32": {},
 }
 
 _X86_BASE: tuple[str, ...] = ("sse", "sse2")
@@ -61,7 +63,7 @@ _ARM_BASE: tuple[str, ...] = ("neon", "fp-armv8")
 # The features the architecture's C calling convention needs (floats and
 # vectors are passed in their registers): `--target-features -sse2` is a
 # usage error, not an LLVM failure (decisions D-329).
-ABI_BASELINE: dict[str, tuple[str, ...]] = {"x86_64": _X86_BASE, "aarch64": _ARM_BASE}
+ABI_BASELINE: dict[str, tuple[str, ...]] = {"x86_64": _X86_BASE, "aarch64": _ARM_BASE, "wasm32": ()}
 
 # CPU name -> its features (LLVM's CPU names; `generic` is the baseline).
 CPUS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -77,6 +79,7 @@ CPUS: dict[str, dict[str, tuple[str, ...]]] = {
         "neoverse-n1": _ARM_BASE + ("crc", "aes", "sha2", "lse", "dotprod", "fullfp16", "rdm"),
         "apple-m1": _ARM_BASE + ("crc", "aes", "sha2", "sha3", "lse", "dotprod", "fullfp16", "rdm"),
     },
+    "wasm32": {"generic": ()},
 }
 
 
@@ -114,9 +117,10 @@ class TargetInfo:
 # supported in v1.  Static executables link LLVM-libc, the only static libc
 # (phase 7d, decisions D-447): the `-llvm` environment names them; `-musl`
 # is not a target (D005: "use `--static`").
-SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"))
+SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"),
+                                          ("wasm32", "wasi"))
 SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
-                                      "x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm")
+                                      "x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm", "wasm32-wasi")
 # The environments a supported triple may carry: none (`x86_64-linux`),
 # `gnu` (dynamic glibc) and, on Linux only, `llvm` (static, LLVM-libc).
 STATIC_ENV = "llvm"
@@ -146,6 +150,8 @@ def arch_name(part: str) -> str:
         return "x86_64"
     if part == "aarch64" or part == "arm64":
         return "aarch64"
+    if part == "wasm32":
+        return "wasm32"
     return ""
 
 
@@ -159,6 +165,8 @@ def os_name_of(part: str) -> str:
         return "macos"
     if part == "windows" or part == "win32" or part.startswith("mingw") or part.startswith("cygwin"):
         return "windows"
+    if part == "wasi" or part == "wasip1":
+        return "wasi"
     return ""
 
 
@@ -206,6 +214,8 @@ def target_supported(triple: str) -> bool:
     rule)."""
     t = parse_triple(triple)
     if t.env != "" and t.env != "gnu" and not (t.env == STATIC_ENV and t.os == "linux"):
+        return False
+    if t.os == "wasi" and t.env != "":
         return False  # `-musl`, `-android`, ...: no (static builds use `--static`, D-447)
     for a, o in SUPPORTED:
         if t.arch == a and t.os == o:
@@ -246,6 +256,8 @@ def llvm_triple(triple: str) -> str:
     if t.os == "macos" and t.arch != "":
         a = "arm64" if t.arch == "aarch64" else t.arch
         return a + "-apple-macosx" + MACOS_MIN + ".0"
+    if t.os == "wasi" and t.arch == "wasm32":
+        return "wasm32-unknown-wasip1"  # D-1940
     return triple
 
 

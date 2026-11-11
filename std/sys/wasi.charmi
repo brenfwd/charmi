@@ -1,0 +1,174 @@
+// std.sys.wasi: the WASI preview-1 half of std's operating-system layer
+// (wasm32-wasi, decisions D-1945).  std.sys (std/sys.charmi) is the facade:
+// it selects this module with `match target.os`, so the rest of std keeps
+// writing `sys.O_CREAT` / `sys.errno()`.
+//
+// The C library is wasi-libc (the WASI SDK's, D-1943): POSIX file calls over
+// WASI's preopened directories, `environ`, `clock_gettime`, `getentropy`.
+// Its numbers are its own (`O_RDONLY` is 1 << 26, `ENOENT` is 44), so every
+// constant std uses has a WASI value here.  WASI preview 1 has no processes,
+// signals, threads or (beyond a preopened socket) networking: std.process's
+// spawning, std.thread, std.net, std.fiber and std.event are compile errors
+// on this target (the driver's D005, D-1945), and the few facade calls that
+// still name them get the stubs below, which fail with ENOSYS and are never
+// reached.  The module type-checks on every target; nothing of it is lowered
+// elsewhere.  Every item is `pub(package)`.
+
+import std.testing
+
+pub(package) extern "c" {
+    @stack_hint(16384)
+    fn aligned_alloc(align: usize, n: usize) ?*mut u8
+    @stack_hint(16384)
+    fn free(p: *mut u8) void
+    @stack_hint(16384)
+    fn fsync(fd: i32) i32
+    @stack_hint(16384)
+    fn getentropy(buf: *mut u8, n: usize) i32
+    // wasi-libc's direct wrapper of the WASI call: the clock ids are WASI's
+    // (0 realtime, 1 monotonic), not the C library's pointer-valued
+    // `clockid_t`.
+    @stack_hint(2048)
+    fn __wasi_clock_time_get(id: u32, precision: u64, out: *mut u64) u16
+    @stack_hint(16384)
+    fn __wasi_poll_oneoff(subs: *u8, events: *mut u8, n: usize, got: *mut u32) u16
+}
+
+// -- constants (wasi-libc's headers; tests/unit/test_wasm.py checks them) ---------
+
+pub(package) const O_RDONLY: i32 = 0x4000000
+pub(package) const O_WRONLY: i32 = 0x10000000
+pub(package) const O_RDWR: i32 = 0x14000000
+pub(package) const O_CREAT: i32 = 4096
+pub(package) const O_EXCL: i32 = 16384
+pub(package) const O_TRUNC: i32 = 32768
+pub(package) const O_APPEND: i32 = 1
+pub(package) const O_NONBLOCK: i32 = 4
+pub(package) const O_CLOEXEC: i32 = 0
+pub(package) const F_GETFL: i32 = 3
+pub(package) const F_SETFL: i32 = 4
+pub(package) const DIRENT_TYPE: usize = 8
+pub(package) const DIRENT_NAME: usize = 9
+pub(package) const DT_DIR: u8 = 3
+pub(package) const DT_REG: u8 = 4
+pub(package) const DT_LNK: u8 = 7
+/// WASI's clock ids (`__wasi_clock_time_get`).
+pub(package) const CLOCK_REALTIME: i32 = 0
+pub(package) const CLOCK_MONOTONIC: i32 = 1
+pub(package) const SC_NPROCESSORS_ONLN: i32 = 84
+pub(package) const SC_THREAD_STACK_MIN: i32 = 75
+
+pub(package) const EPERM: i32 = 63
+pub(package) const ENOENT: i32 = 44
+pub(package) const ESRCH: i32 = 71
+pub(package) const EINTR: i32 = 27
+pub(package) const EIO: i32 = 29
+pub(package) const EBADF: i32 = 8
+pub(package) const ECHILD: i32 = 12
+pub(package) const ENOMEM: i32 = 48
+pub(package) const EACCES: i32 = 2
+pub(package) const EBUSY: i32 = 10
+pub(package) const EEXIST: i32 = 20
+pub(package) const EXDEV: i32 = 75
+pub(package) const ENOTDIR: i32 = 54
+pub(package) const EISDIR: i32 = 31
+pub(package) const EINVAL: i32 = 28
+pub(package) const ENFILE: i32 = 41
+pub(package) const EMFILE: i32 = 33
+pub(package) const ETXTBSY: i32 = 74
+pub(package) const ENOSPC: i32 = 51
+pub(package) const EROFS: i32 = 69
+pub(package) const EPIPE: i32 = 64
+pub(package) const EAGAIN: i32 = 6
+pub(package) const ENAMETOOLONG: i32 = 37
+pub(package) const ENOTEMPTY: i32 = 55
+pub(package) const EDQUOT: i32 = 19
+pub(package) const ENOSYS: i32 = 52
+pub(package) const EINPROGRESS: i32 = 26
+pub(package) const ECONNREFUSED: i32 = 14
+pub(package) const ECONNRESET: i32 = 15
+pub(package) const EADDRINUSE: i32 = 3
+pub(package) const EADDRNOTAVAIL: i32 = 4
+pub(package) const ENOTCONN: i32 = 53
+pub(package) const ETIMEDOUT: i32 = 73
+
+/// std's allocation granule on WASI: wasm's own page is 64 KiB, but std.heap
+/// takes its spans from wasi-libc's allocator, so a smaller unit wastes less.
+pub(package) const PAGE: usize = 4096
+
+// -- calls ---------------------------------------------------------------------------
+
+/// `len` fresh zeroed bytes aligned to PAGE from wasi-libc's allocator (there is
+/// no `mmap`), or None.
+pub(package) fn map_pages(len: usize) ?*mut u8 {
+    // SAFETY: aligned_alloc has no preconditions beyond a power-of-two
+    // alignment and a size that is a multiple of it (the caller rounds).
+    let p = unsafe { aligned_alloc(PAGE, len) } ?? return None
+    var i: usize = 0
+    // SAFETY: `p` is `len` fresh bytes.
+    unsafe {
+        while i < len {
+            p.add(i).write(0)
+            i += 1
+        }
+    }
+    Some(p)
+}
+
+/// Gives back `map_pages`' memory.
+// SAFETY: `p` came from `map_pages` and is no longer used
+pub(package) unsafe fn unmap_pages(p: *mut u8) void {
+    // SAFETY: the caller's guarantee.
+    unsafe { free(p) }
+}
+
+/// `clock` (CLOCK_REALTIME / CLOCK_MONOTONIC) as (seconds, nanoseconds).
+pub(package) fn clock_now(clock: i32) (i64, i64) {
+    var t: u64 = 0
+    // SAFETY: `t` is a writable u64.
+    let _ = unsafe { __wasi_clock_time_get(clock.bit_cast(u32), 1, &mut t as *mut u64) }
+    let ns = t.bit_cast(i64)
+    (ns / 1000000000, ns % 1000000000)
+}
+
+/// Sleeps `ns` nanoseconds on the monotonic clock (one `poll_oneoff` clock
+/// subscription); 0.
+pub(package) fn sleep_ns(ns: i64) i32 {
+    if ns <= 0 { return 0 }
+    // A `subscription`: userdata u64, tag u8 (0 clock) at 8, then the clock
+    // id u32 at 16, timeout u64 at 24, precision u64 at 32, flags u16 at 40.
+    var sub: [6]u64 = [0u64] ** 6
+    sub[2] = 1
+    sub[3] = ns.bit_cast(u64)
+    var ev: [4]u64 = [0u64] ** 4
+    var got: u32 = 0
+    // SAFETY: one 48-byte subscription in, room for one 32-byte event out.
+    let _ = unsafe {
+        __wasi_poll_oneoff(
+            @bit_cast(*u8, &sub as *[6]u64),
+            @bit_cast(*mut u8, &mut ev as *mut [4]u64),
+            1,
+            &mut got as *mut u32,
+        )
+    }
+    0
+}
+
+/// Up to `n` (at most 256) random bytes at `buf`; the count, or -1 with errno.
+// SAFETY: `buf` points to `n` writable bytes
+pub(package) unsafe fn random_bytes(buf: *mut u8, n: usize) isize {
+    let k = n.min(256)
+    // SAFETY: the caller's guarantee, passed on.
+    if unsafe { getentropy(buf, k) } != 0 { return 0 - 1 }
+    isize.try_from(k) ?? 0
+}
+
+pub(package) fn full_sync(fd: i32) i32 {
+    // SAFETY: fsync has no memory preconditions.
+    unsafe { fsync(fd) }
+}
+
+test "WASI constants are wasi-libc's" {
+    testing.expect(O_RDWR == O_RDONLY | O_WRONLY)?
+    testing.expect(ENOENT == 44 and CLOCK_MONOTONIC == 1)?
+}

@@ -83,7 +83,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("tests/fmt/*",), ("fmt", "corpus", "charmc", "lsp", "performance"), "the formatter's goldens"),
     # tests/unit: the corpus stage's shards; the cross and static stages run some of its classes; the
     # performance stage its @performance tests.
-    (("tests/unit/test_cross.py",), ("corpus", "cross", "static", "performance"), "the cross tests"),
+    (("tests/unit/test_cross.py", "tests/unit/test_wasm.py"), ("corpus", "cross", "static", "performance"),
+     "the cross tests (test_wasm.py's corpus runs in the cross stage, D-1947)"),
     (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",
       "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py"),
      ("corpus", "static", "performance"), "the static stage's tests"),
