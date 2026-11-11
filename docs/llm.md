@@ -36,6 +36,8 @@
 | `a == b` on enums, `Option<T>`, `&[T]`; `mem::eq` / `std.mem.eql` on slices | `a == b` on enums without payloads, `?T`, slices and arrays: `o == Op.Add`, `x == Some(3)`, `s == "fn"`; enums with payloads and structs: `is` / `match`, fields, or an `eql` method |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `let Some(x) = e else { return };` | `let Some(x) = e else { return }` (any pattern; for options `e ?? return` is shorter) |
+| `?` with `From` / thiserror `#[from]` | `@from Io(IoError)` on the variant; `@from(AllocError) OutOfMemory` for a payload-free one; then `io()?` and `Err(io_err)` lift |
+| `.map_err(E::V)`, `.map(Some)` | `.map_err(E.V)` (a payload variant is a `fn(P) E`), `.map_err(.V)` (the function's error enum), `opt.map(Some)`; elsewhere `.V` / `Some` / `Ok` / `Err` need an expected `fn` type (`let f: fn(u32) ?u32 = Some`) |
 | `undefined`, labels, `anytype`, `..=` | none |
 
 ## 3. Syntax
@@ -289,7 +291,30 @@ pub fn main() i32 {
 `charmc run` → exit 0
 
 ## 6. Errors, defer, errdefer
-- **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`; returning neither, `?` is T001. With an explicit `E!T`, `?` accepts only `E` (other errors T001; convert with `map_err`).
+- **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`; returning neither, `?` is T001. With an explicit `E!T`, `?` accepts `E` and every error type a variant of `E` lifts with `@from` (other errors T001; convert with `map_err`).
+- **`@from` lifting.** Mark the wrapping variant, and `?` / `Err(e)` wrap for you:
+  ```charmi
+  import std.collections.List
+  import std.mem.AllocError
+
+  const IoError = enum { Closed }
+  const ProtoError = enum { BadId(u8) }
+  const ConnError = enum {
+      @from Io(IoError),               // `read(n)?` and `return Err(io_err)` give `Err(ConnError.Io(e))`
+      @from(AllocError) OutOfMemory,   // `out.push(b)?`: payload-free, the AllocError is dropped
+      Proto(ProtoError),               // unmarked: converted where it is meant
+      Closed,
+  }
+  fn read(n: u8) IoError!u8 { if n == 0 { Err(IoError.Closed) } else { Ok(n) } }
+  fn decode(b: u8) ProtoError!u8 { if b > 9 { Err(ProtoError.BadId(b)) } else { Ok(b) } }
+  fn step(n: u8, out: &mut List(u8)) ConnError!u8 {
+      let b = read(n)?                              // IoError -> ConnError.Io
+      out.push(b)?                                  // AllocError -> ConnError.OutOfMemory
+      let v = decode(b).map_err(ConnError.Proto)?   // a payload variant is a `fn(P) E` value
+      Ok(v)
+  }
+  ```
+  One variant per source type (T054); `@from(T)` needs payload `T` or none, a payload-free one a free `T`, and a tuple is no source (T055). Only `?` and `Err(..)` lift: `let c: ConnError = io_err` is T001 (wrap it: `ConnError.Io(io_err)`), and a whole `IoError!T` is not a `ConnError!T` (write `Ok(x?)`). A hand-back `(E2, T)!R` never lifts: `?` on it is L006 when `T` is linear, else T001 (use `push(x)?`, whose `AllocError` lifts, instead of `try_push(x)?`). An inferred set (`parse.Error`) cannot be named in `@from`. Hover on a `?` says what it lifts.
 - **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
@@ -710,7 +735,7 @@ test "list" (alloc: Allocator) {
 ```
 `charmc test` prints `test <module>: "digit ok" ... ok` per test, then `test result: ok. 3 passed; 0 failed; 0 filtered out`. A failure prints a `---- mod: "name" ----` section (e.g. `expect_eq failed: expected 1, actual 2`) and the run exits 1.
 
-**Codes.** Each code is described where it applies above (L/B §5, P §7); the compiler message states it too. Letters: S syntax, N names/imports/visibility, T types, C comptime/interfaces, M macros, L/B linearity/borrows, P no-panic, U unsafe, D driver (D001-D005 read, link, limit, toml, target; D012 static builds: no LLVM-libc, no OpenSSL entry for the libc in use (only when `std.crypto.aes`/`rsa` or `@link("crypto")` is linked), macOS, a function or library (`dl`, `ssl`) they lack; D013 a fact of the target's C headers std needs -- `errno`, the `addchdir` file action, `struct stat` -- cannot be determined; D014 `--c-malloc=charmi` in a dynamic build, `--leak-check=all` without it), I001 internal. Others: N002 duplicate; N003 no such field; N006 `!T` written as a value; T005 assign to immutable; T008 struct literal fields missing/duplicated/unknown; T011 `break`/`continue` outside a loop; T018 cannot infer, const cycle; T025 `break`/`continue` in a `defer` that would run a nested `defer`; T027 bad capture; T029 `break` in a `while` condition; T033-T035 pipeline `_` misuse; T053 the `else` of a `let .. else` can finish; C009 comptime eval failed; C010 type argument must be free. Warnings: N013 shadowed module, M005 brace-arg macro used as a comptime value, W001 unused `E!T`, W002 local shadows an import alias.
+**Codes.** Each code is described where it applies above (L/B §5, P §7); the compiler message states it too. Letters: S syntax, N names/imports/visibility, T types, C comptime/interfaces, M macros, L/B linearity/borrows, P no-panic, U unsafe, D driver (D001-D005 read, link, limit, toml, target; D012 static builds: no LLVM-libc, no OpenSSL entry for the libc in use (only when `std.crypto.aes`/`rsa` or `@link("crypto")` is linked), macOS, a function or library (`dl`, `ssl`) they lack; D013 a fact of the target's C headers std needs -- `errno`, the `addchdir` file action, `struct stat` -- cannot be determined; D014 `--c-malloc=charmi` in a dynamic build, `--leak-check=all` without it), I001 internal. Others: T054 two variants `@from` the same type; T055 a malformed `@from`; N002 duplicate; N003 no such field; N006 `!T` written as a value; T005 assign to immutable; T008 struct literal fields missing/duplicated/unknown; T011 `break`/`continue` outside a loop; T018 cannot infer, const cycle; T025 `break`/`continue` in a `defer` that would run a nested `defer`; T027 bad capture; T029 `break` in a `while` condition; T033-T035 pipeline `_` misuse; T053 the `else` of a `let .. else` can finish; C009 comptime eval failed; C010 type argument must be free. Warnings: N013 shadowed module, M005 brace-arg macro used as a comptime value, W001 unused `E!T`, W002 local shadows an import alias.
 
 **Repo tests** (run memory-capped, see CLAUDE.md): `tests/run/**` header directives `// expect-output:` / `expect-exit` / `expect-stderr` / `expect-warning` / `run-args` / `run-stdin` / `run-env` (rerun at `-O2`, `-Os`, `-g`). `tests/reject/*.charmi`: `// expect-error: CODE at line N` (exact match against `check --error-format=short`) plus `// <- CODE` on each offending line. `tests/test/**`: `test` blocks whose `charmc test --error-format=short` report must equal `expect-output`. A directory with `charmi.toml` is one package test. `examples/` put the expect block at the END.
 

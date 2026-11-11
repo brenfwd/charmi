@@ -1,0 +1,80 @@
+// Phase 11f (D-1650): an `errdefer` runs on a lifted `?` like on any `?`: the list is released when the push
+// fails, and the box is disarmed when it moves into the list; a linear error (a `Ticket`) lifts by move into a
+// variant with a linear payload, and the caller consumes it.
+// expect-output:
+// stored:2 failed:OutOfMemory ticket:5 live:0
+
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.mem.AllocError
+import std.mem.Box
+import std.str.fmt
+
+const StoreError = enum {
+    @from(AllocError) OutOfMemory,
+    Full,
+}
+
+fn store(a: mem.Allocator, room: mem.Allocator) StoreError!u32 {
+    var xs = List(Box(u32)).init(room)
+    errdefer xs.deinit()
+    let b = Box(u32).new(a, 1)?
+    errdefer b.deinit()
+    xs.push(b)?                        // consumes `b`; AllocError lifts into OutOfMemory
+    xs.push(Box(u32).new(a, 2)?)?
+    let n = u32.try_from(xs.len()) ?? 0
+    xs.deinit()
+    Ok(n)
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Self) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const TicketError = linear enum { Lost(Ticket) }
+
+const JobError = linear enum {
+    @from Ticket(TicketError),
+    Cancelled,
+}
+
+fn lose(id: u32) TicketError!u32 {
+    Err(TicketError.Lost(Ticket { id: id }))
+}
+
+fn job(id: u32) JobError!u32 {
+    let v = lose(id)?                  // the linear error moves into `JobError.Ticket`
+    Ok(v)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = heap.Gpa.init(heap.page())?
+    errdefer gpa.deinit()
+    let a = gpa.allocator()
+    let stored = match store(a, a) { Ok(n) => n, Err(_) => 0 }
+    var room: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut room)
+    let failed = match store(a, fb.allocator()) {
+        Ok(_) => "stored",
+        Err(StoreError.OutOfMemory) => "OutOfMemory",
+        Err(StoreError.Full) => "Full",
+    }
+    let ticket = match job(5) {
+        Ok(v) => v,
+        Err(JobError.Ticket(TicketError.Lost(t))) => t.redeem(),
+        Err(JobError.Cancelled) => 0,
+    }
+    let live: u32 = match gpa.deinit() { Ok(_) => 0, Err(_) => 1 }
+    fmt("stored:{} failed:{} ticket:{} live:{}\n", stored, failed, ticket, live).write_to(w)?
+    env.finish()
+    Ok()
+}
