@@ -1,0 +1,384 @@
+// codegen.atomics: split out of codegen.charmi (pure move).
+
+import cir
+import cir.Cir
+import codegen.Fg
+import codegen.Gen
+import codegen.bound_i128
+import codegen.call_v
+import codegen.const_i
+import codegen.cpu_features_global
+import codegen.int_bits
+import codegen.is_signed
+import codegen.llvm_intrinsic
+import codegen.load
+import codegen.mem_type
+import codegen.op_at
+import codegen.opaque
+import codegen.operand
+import codegen.ops_of
+import codegen.place_address
+import codegen.store
+import codegen.vectors.byte_gep
+import codegen.views.binop
+import codegen.views.cast
+import codegen.views.float_bits
+import ct.value
+import diagnostics.Abort
+import llvmir
+import std.collections.List
+import std.str.fmt_u64
+import types
+import types.Ty
+
+// ---------------------------------------------------------------------------
+// Atomics, std.hint / std.arch, math (phases 5.3, 5g, 6d)
+
+pub fn starts_with(s: []u8, p: []u8) bool {
+    match s.slice(0, p.len) {
+        Some(h) => h == p,
+        None => false,
+    }
+}
+
+const ORDERS: [5][]u8 = ["monotonic", "acquire", "release", "acq_rel", "seq_cst"]
+
+pub fn order(k: i64) Abort![]u8 {
+    if k < 0 or k > 4 { return Err(Abort.Internal) }
+    Ok(*ORDERS.get(k.truncate(usize))?)
+}
+
+/// The value of a constant integer operand (an atomic ordering).
+fn const_int_op(c: &Cir, op: cir.Operand) Abort!i64 {
+    match op {
+        cir.Operand.Const(k) => match (*c.konst(k)?).value {
+            cir.ConstValue.Int(b) => {
+                let v = bound_i128(b)?
+                Ok(v.truncate(i64))
+            },
+            _ => Err(Abort.Internal),
+        },
+        _ => Err(Abort.Internal),
+    }
+}
+
+pub fn args_of(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    r: cir.Range,
+    out: &mut List(llvmir.Val),
+) Abort!void {
+    for op in ops_of(c, r) { out.push(operand(g, c, ts, fg, op)?)? }
+    Ok()
+}
+
+pub fn arg_n(xs: &List(llvmir.Val), k: usize) Abort!llvmir.Val {
+    Ok(*xs.get(k)?)
+}
+
+/// std.sync's atomics (D-354): a `bool` is accessed as its byte.
+pub fn atomic_intrinsic(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Intrinsic,
+    dest: cir.Place,
+) Abort!void {
+    let name = c.bytes(rv.name)
+    if name == "atomic.fence" {
+        let k = const_int_op(c, op_at(c, rv.args, 0)?)?
+        if k == 0 { return Ok() }
+        let _ = g.m.fence(&mut fg.b, order(k)?)?
+        return Ok()
+    }
+    let ty = rv.type_arg?
+    let is_bool = ty == types.BOOL
+    let i8t = g.m.int(8)?
+    let llty = if is_bool { i8t } else { mem_type(g, ts, ty)? }
+    let size = types.size_of(ts, ty)?.truncate(u32)
+    let ptr = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+    var out = llvmir.NONE
+    if name == "atomic.load" {
+        let k = const_int_op(c, op_at(c, rv.args, 1)?)?
+        let v = g.m.load_atomic(&mut fg.b, llty, ptr, order(k)?, size, "")?
+        out = narrow(g, fg, v, is_bool)?
+    } else if name == "atomic.store" {
+        let v0 = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let v = widen(g, fg, v0, is_bool)?
+        let k = const_int_op(c, op_at(c, rv.args, 2)?)?
+        let _ = g.m.store_atomic(&mut fg.b, v, ptr, order(k)?, size)?
+        return Ok()
+    } else if name == "atomic.cmpxchg" or name == "atomic.cmpxchg_weak" {
+        let w0 = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let want = widen(g, fg, w0, is_bool)?
+        let n0 = operand(g, c, ts, fg, op_at(c, rv.args, 2)?)?
+        let new = widen(g, fg, n0, is_bool)?
+        let k = const_int_op(c, op_at(c, rv.args, 3)?)?
+        let f = const_int_op(c, op_at(c, rv.args, 4)?)?
+        let pair = g.m.cmpxchg(&mut fg.b, ptr, want, new, order(k)?, order(f)?, "")?
+        let k0: [1]u32 = [0]
+        let e = g.m.extract_value(&mut fg.b, pair, &k0, "")?
+        out = narrow(g, fg, e, is_bool)?
+    } else {
+        let v0 = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let v = widen(g, fg, v0, is_bool)?
+        let k = const_int_op(c, op_at(c, rv.args, 2)?)?
+        var op = name.slice(7, name.len)?
+        let signed = match ts.kind(ty) {
+            Ty.Int(_) => is_signed(ts, ty),
+            _ => false,
+        }
+        if op == "swap" {
+            op = "xchg"
+        } else if op == "max" and not signed {
+            op = "umax"
+        } else if op == "min" and not signed {
+            op = "umin"
+        }
+        let r = g.m.atomic_rmw(&mut fg.b, op, ptr, v, order(k)?, "")?
+        out = narrow(g, fg, r, is_bool)?
+    }
+    let d = place_address(g, c, ts, fg, dest)?
+    store(g, fg, out, d, None)
+}
+
+fn widen(g: &mut Gen, fg: &mut Fg, v: llvmir.Val, is_bool: bool) Abort!llvmir.Val {
+    if not is_bool { return Ok(v) }
+    let i8t = g.m.int(8)?
+    g.m.cast(&mut fg.b, "zext", v, i8t, "")
+}
+
+pub fn narrow(g: &mut Gen, fg: &mut Fg, v: llvmir.Val, is_bool: bool) Abort!llvmir.Val {
+    if not is_bool { return Ok(v) }
+    let z = const_i(g, 8, 0)?
+    g.m.icmp_unsigned(&mut fg.b, "!=", v, z, "")
+}
+
+/// std.hint, std.arch.cpu_has and the std.arch instructions (D-326).
+pub fn arch_intrinsic(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Intrinsic,
+    dest: cir.Place,
+) Abort!void {
+    let name = c.bytes(rv.name)
+    var args = List(llvmir.Val).init(ts.alloc)
+    defer args.deinit()
+    args_of(g, c, ts, fg, rv.args, &mut args)?
+    let i1 = g.m.int(1)?
+    let i32t = g.m.int(32)?
+    let i64t = g.m.int(64)?
+    var out = llvmir.NONE
+    if name == "hint.likely" or name == "hint.unlikely" {
+        let two: [2]llvmir.Ty = [i1, i1]
+        let f = llvm_intrinsic(g, "llvm.expect.i1", i1, &two)?
+        let e = g.m.const_int(i1, if name == "hint.likely" { 1 } else { 0 })?
+        let a: [2]llvmir.Val = [arg_n(&args, 0)?, e]
+        out = call_v(g, fg, f, &a)?
+    } else if name == "hint.assume" {
+        let one: [1]llvmir.Ty = [i1]
+        let vt = g.m.void_ty()?
+        let f = llvm_intrinsic(g, "llvm.assume", vt, &one)?
+        let a: [1]llvmir.Val = [arg_n(&args, 0)?]
+        let _ = call_v(g, fg, f, &a)?
+        return Ok()
+    } else if name == "hint.prefetch_at" {
+        let i8t = g.m.int(8)?
+        let p = byte_gep(g, fg, arg_n(&args, 0)?, arg_n(&args, 1)?, i8t)?
+        let wr = const_int_op(c, op_at(c, rv.args, 2)?)?
+        let loc = const_int_op(c, op_at(c, rv.args, 3)?)?
+        let vt = g.m.void_ty()?
+        let ps: [4]llvmir.Ty = [g.ptr_type, i32t, i32t, i32t]
+        let f = llvm_intrinsic(g, "llvm.prefetch.p0", vt, &ps)?
+        let op = opaque(g, fg, p)?
+        let a1 = g.m.const_int(i32t, if wr != 0 { 1 } else { 0 })?
+        let a2 = g.m.const_int(i32t, loc)?
+        let a3 = g.m.const_int(i32t, 1)?
+        let a: [4]llvmir.Val = [op, a1, a2, a3]
+        let _ = call_v(g, fg, f, &a)?
+        return Ok()
+    } else if name == "arch.cpu_has" {
+        let gv = cpu_features_global(g)?
+        let bits = load(g, fg, i64t, gv, None)?
+        let k = const_int_op(c, op_at(c, rv.args, 0)?)?
+        let kc = g.m.const_int(i64t, k)?
+        let sh = g.m.binop(&mut fg.b, "lshr", bits, kc, "", "")?
+        out = g.m.cast(&mut fg.b, "trunc", sh, i1, "")?
+    } else if name == "x86.pshufb" or name == "aarch64.tbl1" {
+        let i8t = g.m.int(8)?
+        let v16 = g.m.vector(i8t, 16)?
+        let two: [2]llvmir.Ty = [v16, v16]
+        let iname: []u8 = if name == "x86.pshufb" {
+            "llvm.x86.ssse3.pshuf.b.128"
+        } else {
+            "llvm.aarch64.neon.tbl1.v16i8"
+        }
+        let f = llvm_intrinsic(g, iname, v16, &two)?
+        out = call_v(g, fg, f, args.as_slice())?
+    } else if starts_with(name, "x86.crc32c_") {
+        let w = name.slice(11, name.len)?
+        if w == "u64" {
+            let two: [2]llvmir.Ty = [i64t, i64t]
+            let f = llvm_intrinsic(g, "llvm.x86.sse42.crc32.64.64", i64t, &two)?
+            out = call_v(g, fg, f, args.as_slice())?
+        } else {
+            let width: u32 = if w == "u8" {
+                8
+            } else if w == "u16" {
+                16
+            } else {
+                32
+            }
+            let wt = g.m.int(width)?
+            var nm = List(u8).init(ts.alloc)
+            errdefer nm.deinit()
+            nm.extend_from_slice("llvm.x86.sse42.crc32.32.")?
+            var buf: [20]u8 = [0u8] ** 20
+            nm.extend_from_slice(fmt_u64(&mut buf, width as u64))?
+            let two: [2]llvmir.Ty = [i32t, wt]
+            let f = llvm_intrinsic(g, nm.as_slice(), i32t, &two)?
+            nm.deinit()
+            out = call_v(g, fg, f, args.as_slice())?
+        }
+    } else if starts_with(name, "aarch64.crc32") {
+        let suffix = name.slice(13, name.len)?
+        if suffix == "x" {
+            let two: [2]llvmir.Ty = [i32t, i64t]
+            let f = llvm_intrinsic(g, "llvm.aarch64.crc32x", i32t, &two)?
+            out = call_v(g, fg, f, args.as_slice())?
+        } else {
+            var nm = List(u8).init(ts.alloc)
+            errdefer nm.deinit()
+            nm.extend_from_slice("llvm.aarch64.crc32")?
+            nm.extend_from_slice(suffix)?
+            let two: [2]llvmir.Ty = [i32t, i32t]
+            let f = llvm_intrinsic(g, nm.as_slice(), i32t, &two)?
+            nm.deinit()
+            var x = arg_n(&args, 1)?
+            if g.m.width(g.m.type_of(x)) < 32 { x = g.m.cast(&mut fg.b, "zext", x, i32t, "")? }
+            let a: [2]llvmir.Val = [arg_n(&args, 0)?, x]
+            out = call_v(g, fg, f, &a)?
+        }
+    }
+    args.deinit()
+    if out == llvmir.NONE { return Err(Abort.Internal) }
+    let d = place_address(g, c, ts, fg, dest)?
+    store(g, fg, out, d, None)
+}
+
+/// The math intrinsics (D-270): no fast-math; ctlz / cttz defined at 0.
+pub fn math_intrinsic(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Intrinsic,
+    dest: cir.Place,
+) Abort!void {
+    let name = c.bytes(rv.name)
+    var args = List(llvmir.Val).init(ts.alloc)
+    errdefer args.deinit()
+    args_of(g, c, ts, fg, rv.args, &mut args)?
+    var nm = List(u8).init(ts.alloc)
+    errdefer nm.deinit()
+    var buf: [20]u8 = [0u8] ** 20
+    var out = llvmir.NONE
+    if starts_with(name, "math.") {
+        let ity = rv.type_arg?
+        let bits = int_bits(ts, ity)?
+        let it = g.m.int(bits)?
+        let x = arg_n(&args, 0)?
+        let short = name.slice(5, name.len)?
+        if short == "byte_swap" and bits == 8 {
+            out = x
+        } else if short == "byte_swap" or short == "reverse_bits" {
+            nm.extend_from_slice(
+                if short == "byte_swap" {
+                    "llvm.bswap.i"
+                } else {
+                    "llvm.bitreverse.i"
+                },
+            )?
+            nm.extend_from_slice(fmt_u64(&mut buf, bits as u64))?
+            let one: [1]llvmir.Ty = [it]
+            let f = llvm_intrinsic(g, nm.as_slice(), it, &one)?
+            let a: [1]llvmir.Val = [x]
+            out = call_v(g, fg, f, &a)?
+        } else {
+            let llvm: []u8 = if short == "count_ones" {
+                "ctpop"
+            } else if short == "leading_zeros" {
+                "ctlz"
+            } else if short == "trailing_zeros" {
+                "cttz"
+            } else {
+                return Err(Abort.Internal)
+            }
+            nm.extend_from_slice("llvm.")?
+            nm.extend_from_slice(llvm)?
+            nm.extend_from_slice(".i")?
+            nm.extend_from_slice(fmt_u64(&mut buf, bits as u64))?
+            var cnt = llvmir.NONE
+            if llvm == "ctpop" {
+                let one: [1]llvmir.Ty = [it]
+                let f = llvm_intrinsic(g, nm.as_slice(), it, &one)?
+                let a: [1]llvmir.Val = [x]
+                cnt = call_v(g, fg, f, &a)?
+            } else {
+                let i1 = g.m.int(1)?
+                let two: [2]llvmir.Ty = [it, i1]
+                let f = llvm_intrinsic(g, nm.as_slice(), it, &two)?
+                let z = g.m.const_int(i1, 0)?
+                let a: [2]llvmir.Val = [x, z]
+                cnt = call_v(g, fg, f, &a)?
+            }
+            let i32t = g.m.int(32)?
+            if bits > 32 {
+                out = g.m.cast(&mut fg.b, "trunc", cnt, i32t, "")?
+            } else if bits < 32 {
+                out = g.m.cast(&mut fg.b, "zext", cnt, i32t, "")?
+            } else {
+                out = cnt
+            }
+        }
+    } else {
+        let ft = mem_type(g, ts, rv.ty)?
+        let suffix: []u8 = if float_bits(ts, rv.ty) == 32 { "f32" } else { "f64" }
+        let short = name.slice(6, name.len)?
+        let llvm = vec_float_intrinsic(short)?
+        nm.extend_from_slice("llvm.")?
+        nm.extend_from_slice(llvm)?
+        nm.push(46)?
+        nm.extend_from_slice(suffix)?
+        var ps = List(llvmir.Ty).init(ts.alloc)
+        errdefer ps.deinit()
+        for _ in 0usize..args.len() { ps.push(ft)? }
+        let f = llvm_intrinsic(g, nm.as_slice(), ft, ps.as_slice())?
+        ps.deinit()
+        out = call_v(g, fg, f, args.as_slice())?
+    }
+    nm.deinit()
+    args.deinit()
+    let d = place_address(g, c, ts, fg, dest)?
+    store(g, fg, out, d, None)
+}
+
+pub fn vec_float_intrinsic(op: []u8) ?[]u8 {
+    if op == "sqrt" { return Some("sqrt") }
+    if op == "floor" { return Some("floor") }
+    if op == "ceil" { return Some("ceil") }
+    if op == "trunc" { return Some("trunc") }
+    if op == "round" { return Some("round") }
+    if op == "round_even" { return Some("roundeven") }
+    if op == "abs" { return Some("fabs") }
+    if op == "copysign" { return Some("copysign") }
+    if op == "minimum" { return Some("minimum") }
+    if op == "maximum" { return Some("maximum") }
+    if op == "fma" { return Some("fma") }
+    None
+}
