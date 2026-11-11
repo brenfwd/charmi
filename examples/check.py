@@ -468,7 +468,7 @@ PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/gen", "protobuf/demo"]
 
 # The network demos on std.wire / std.pipe (docs/checklists/phase11z-network-demos.md): packages checked like
 # examples/packages/* (their `main` runs a loopback session and prints it) whose `charmc test` must pass too.
-NETWORK_DEMOS = ["dns"]
+NETWORK_DEMOS = ["dns", "http"]
 
 
 def check_tests_pass(job):

@@ -1,0 +1,505 @@
+// Tests of the HTTP demo.  The parser and the session run over in-memory bytes (`feed` / `output`: any split, no
+// socket); one test serves a real loopback connection.  Limits are small so each is tested at its maximum (accepted)
+// and one over (rejected).  Nothing waits for a time.
+package http
+
+import http.app
+import http.parse.*
+import http.server
+import http.session.Session
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.testing
+
+// request line 40, 4 fields, 100 bytes of fields, 16 bytes of body
+const SMALL = Limits { request_line: 40, headers: 4, header_bytes: 100, body: 16 }
+
+// ---- helpers --------------------------------------------------------------------------------------------------
+
+fn put(l: &mut List(u8), s: []u8) void {
+    match l.extend_from_slice(s) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+}
+
+fn fill(l: &mut List(u8), c: u8, n: usize) void {
+    for _ in 0..n {
+        match l.push(c) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }
+}
+
+// Run `input` through a fresh session in one piece; the responses are in `out`.  Returns how many requests the handler
+// answered.
+fn talk(alloc: mem.Allocator, lim: Limits, input: []u8, out: &mut List(u8)) mem.AllocError!usize {
+    var s = Session.init(alloc, lim)
+    defer s.deinit()
+    s.feed(input)?
+    let n = s.process(app.route)?
+    out.clear()
+    out.extend_from_slice(s.output())?
+    Ok(n)
+}
+
+// The status of the first response in `out` (0 when there is none).
+fn status_of(out: []u8) usize {
+    if not starts_with(out, "HTTP/1.1 ") { return 0 }
+    parse_decimal(out.slice(9, 12) ?? "") ?? 0
+}
+
+fn starts_with(s: []u8, prefix: []u8) bool { (s.slice(0, prefix.len) ?? "") == prefix }
+
+// How many times `needle` occurs in `s`.
+fn count(s: []u8, needle: []u8) usize {
+    var n: usize = 0
+    var at: usize = 0
+    while at +% needle.len <= s.len {
+        if (s.slice(at, at +% needle.len) ?? "") == needle {
+            n = n +% 1
+            at = at +% needle.len
+        } else {
+            at = at +% 1
+        }
+    }
+    n
+}
+
+// The part of the response after the blank line.
+fn body_of(out: []u8) []u8 {
+    var at: usize = 0
+    while at +% 4 <= out.len {
+        if (out.slice(at, at +% 4) ?? "") == "\r\n\r\n" { return out.slice(at +% 4, out.len) ?? "" }
+        at = at +% 1
+    }
+    ""
+}
+
+// The status of `request` under `lim`.
+fn status(alloc: mem.Allocator, lim: Limits, request: []u8) !usize {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let _ = talk(alloc, lim, request, &mut out)?
+    Ok(status_of(out.as_slice()))
+}
+
+// ---- tests ----------------------------------------------------------------------------------------------------
+
+test "GET and POST" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let n = talk(alloc, SMALL, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", &mut out)?
+    testing.expect_eq(usize, 1, n)?
+    testing.expect_eq(
+        []u8,
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Type: text/plain\r\n\r\nhello\n",
+        out.as_slice(),
+    )?
+    let _ = talk(
+        alloc,
+        SMALL,
+        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde",
+        &mut out,
+    )?
+    testing.expect_eq([]u8, "abcde", body_of(out.as_slice()))?
+    let _ = talk(alloc, SMALL, "GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n", &mut out)?
+    testing.expect_eq(usize, 404, status_of(out.as_slice()))?
+    let _ = talk(alloc, SMALL, "DELETE /hello HTTP/1.1\r\nHost: x\r\n\r\n", &mut out)?
+    testing.expect_eq(usize, 405, status_of(out.as_slice()))?
+    Ok()
+}
+
+test "a request split anywhere is answered once, when it is whole" (alloc: mem.Allocator) {
+    let request = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde"
+    var s = Session.init(alloc, SMALL)
+    defer s.deinit()
+    var answered: usize = 0
+    for k in 0..request.len {
+        s.feed(request.slice(k, k +% 1) ?? "")?
+        answered = answered +% s.process(app.route)?
+        // nothing is answered before the last byte
+        if k +% 1 < request.len { testing.expect_eq(usize, 0, answered)? }
+    }
+    testing.expect_eq(usize, 1, answered)?
+    testing.expect_eq([]u8, "abcde", body_of(s.output()))?
+    testing.expect(not s.closed())?
+    Ok()
+}
+
+test "a chunked request body, byte by byte, with extensions and trailers" (alloc: mem.Allocator) {
+    let request =
+        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nT: 1\r\n\r\n"
+    var s = Session.init(alloc, Limits {
+        request_line: 40,
+        headers: 4,
+        header_bytes: 100,
+        body: 64
+    })
+    defer s.deinit()
+    var answered: usize = 0
+    for k in 0..request.len {
+        s.feed(request.slice(k, k +% 1) ?? "")?
+        answered = answered +% s.process(app.route)?
+    }
+    testing.expect_eq(usize, 1, answered)?
+    testing.expect_eq([]u8, "hello world", body_of(s.output()))?
+    Ok()
+}
+
+test "pipelined keep-alive requests, then Connection: close" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var s = Session.init(alloc, SMALL)
+    defer s.deinit()
+    s.feed(
+        "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Close\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n",
+    )?
+    testing.expect_eq(usize, 3, s.process(app.route)?)?
+    testing.expect_eq(usize, 3, count(s.output(), "HTTP/1.1 200 OK"))?
+    testing.expect_eq(usize, 1, count(s.output(), "Connection: close"))?
+    testing.expect(s.closed())?
+    // HTTP/1.0 closes unless it asks to keep the connection; HTTP/1.1 does not need Host to be 1.0
+    let _ = talk(alloc, SMALL, "GET /hello HTTP/1.0\r\n\r\n", &mut out)?
+    testing.expect_eq(usize, 1, count(out.as_slice(), "Connection: close"))?
+    let _ = talk(alloc, SMALL, "GET /hello HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", &mut out)?
+    testing.expect_eq(usize, 0, count(out.as_slice(), "Connection: close"))?
+    Ok()
+}
+
+test "header names are case-insensitive" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let _ = talk(
+        alloc,
+        SMALL,
+        "GET /agent HTTP/1.1\r\nhOsT: x\r\nUSER-AGENT:   curl \t\r\n\r\n",
+        &mut out,
+    )?
+    testing.expect_eq([]u8, "agent: curl\n", body_of(out.as_slice()))?
+    let _ = talk(
+        alloc,
+        SMALL,
+        "GET /agent HTTP/1.1\r\nhost: x\r\nuser-agent: a\r\nUser-Agent: b\r\n\r\n",
+        &mut out,
+    )?
+    testing.expect_eq([]u8, "agent: a\n", body_of(out.as_slice()))?
+    Ok()
+}
+
+test "the request line limit: 40 is accepted, 41 is 414" (alloc: mem.Allocator) {
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    // "GET /" + n bytes + " HTTP/1.1" is 14 + n bytes
+    put(&mut r, "GET /")
+    fill(&mut r, b'a', 26)
+    put(&mut r, " HTTP/1.1\r\nHost: x\r\n\r\n")
+    testing.expect_eq(usize, 404, status(alloc, SMALL, r.as_slice())?)?
+    r.clear()
+    put(&mut r, "GET /")
+    fill(&mut r, b'a', 27)
+    put(&mut r, " HTTP/1.1\r\nHost: x\r\n\r\n")
+    testing.expect_eq(usize, 414, status(alloc, SMALL, r.as_slice())?)?
+    // too long without any line end yet: rejected as soon as the limit is passed, not buffered
+    r.clear()
+    put(&mut r, "GET /")
+    fill(&mut r, b'a', 60)
+    testing.expect_eq(usize, 414, status(alloc, SMALL, r.as_slice())?)?
+    Ok()
+}
+
+test "the header limits: count 4 / 5, bytes 100 / 101" (alloc: mem.Allocator) {
+    testing.expect_eq(
+        usize,
+        404,
+        status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        431,
+        status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n\r\n")?,
+    )?
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    // "Host: x\r\n" is 9 bytes, "X: " + n + CRLF is 5 + n: 100 bytes at n = 86
+    put(&mut r, "GET / HTTP/1.1\r\nHost: x\r\nX: ")
+    fill(&mut r, b'v', 86)
+    put(&mut r, "\r\n\r\n")
+    testing.expect_eq(usize, 404, status(alloc, SMALL, r.as_slice())?)?
+    r.clear()
+    put(&mut r, "GET / HTTP/1.1\r\nHost: x\r\nX: ")
+    fill(&mut r, b'v', 87)
+    put(&mut r, "\r\n\r\n")
+    testing.expect_eq(usize, 431, status(alloc, SMALL, r.as_slice())?)?
+    // a field line with no end, past the limit: 431 before any line end arrives
+    r.clear()
+    put(&mut r, "GET / HTTP/1.1\r\nHost: x\r\nX: ")
+    fill(&mut r, b'v', 200)
+    testing.expect_eq(usize, 431, status(alloc, SMALL, r.as_slice())?)?
+    Ok()
+}
+
+test "the body limit: 16 is accepted, 17 is 413 (Content-Length and chunked)" (
+    alloc: mem.Allocator,
+) {
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    put(&mut r, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 16\r\n\r\n")
+    fill(&mut r, b'b', 16)
+    testing.expect_eq(usize, 200, status(alloc, SMALL, r.as_slice())?)?
+    // 17 is refused from the header alone: the body is never waited for
+    testing.expect_eq(
+        usize,
+        413,
+        status(alloc, SMALL, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        200,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n8\r\naaaaaaaa\r\n8\r\nbbbbbbbb\r\n0\r\n\r\n",
+        )?,
+    )?
+    testing.expect_eq(
+        usize,
+        413,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n8\r\naaaaaaaa\r\n9\r\nbbbbbbbbb\r\n0\r\n\r\n",
+        )?,
+    )?
+    // a chunk size over the limit is refused before its data
+    testing.expect_eq(
+        usize,
+        413,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffff\r\n",
+        )?,
+    )?
+    // trailers count against the header limit
+    r.clear()
+    put(&mut r, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nT: ")
+    fill(&mut r, b'v', 200)
+    testing.expect_eq(usize, 431, status(alloc, SMALL, r.as_slice())?)?
+    Ok()
+}
+
+test "malformed requests" (alloc: mem.Allocator) {
+    // a bare LF
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1\nHost: x\n\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\n\r\n")?)?
+    // whitespace before the colon, a folded header, a header without a colon, an empty name
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1\r\nHost : x\r\n\r\n")?)?
+    testing.expect_eq(
+        usize,
+        400,
+        status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\r\nNoColon\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\r\n: v\r\n\r\n")?,
+    )?
+    // the request line: no spaces, empty target, bad method, bad version, an extra space
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET\r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET  HTTP/1.1\r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "G(T / HTTP/1.1\r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1 \r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / FTP/1.1\r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 505, status(alloc, SMALL, "GET / HTTP/2.0\r\nHost: x\r\n\r\n")?)?
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n")?)?
+    // HTTP/1.1 needs Host
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1\r\n\r\n")?)?
+    // bad lengths: not a number, a sign, differing duplicates, with Transfer-Encoding
+    testing.expect_eq(
+        usize,
+        400,
+        status(alloc, SMALL, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(alloc, SMALL, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\n")?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc",
+        )?,
+    )?
+    testing.expect_eq(
+        usize,
+        200,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc",
+        )?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\nabc",
+        )?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999\r\n\r\n",
+        )?,
+    )?
+    // other transfer codings are not implemented
+    testing.expect_eq(
+        usize,
+        501,
+        status(alloc, SMALL, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")?,
+    )?
+    // bad chunks: not hex, a missing CRLF after the data, a size line that never ends
+    testing.expect_eq(
+        usize,
+        400,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        )?,
+    )?
+    testing.expect_eq(
+        usize,
+        400,
+        status(
+            alloc,
+            SMALL,
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXY0\r\n\r\n",
+        )?,
+    )?
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    put(&mut r, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    fill(&mut r, b'e', 100)
+    testing.expect_eq(usize, 400, status(alloc, SMALL, r.as_slice())?)?
+    // a control byte in a header value
+    testing.expect_eq(usize, 400, status(alloc, SMALL, "GET / HTTP/1.1\r\nHost: x\u{1}y\r\n\r\n")?)?
+    Ok()
+}
+
+test "after an error nothing more is read" (alloc: mem.Allocator) {
+    var s = Session.init(alloc, SMALL)
+    defer s.deinit()
+    s.feed("GET / HTTP/1.1\r\nHost : x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+    testing.expect_eq(usize, 0, s.process(app.route)?)?
+    testing.expect(s.closed())?
+    testing.expect_eq(usize, 1, count(s.output(), "HTTP/1.1 "))?
+    testing.expect_eq(usize, 400, status_of(s.output()))?
+    s.feed("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+    testing.expect_eq(usize, 0, s.process(app.route)?)?
+    testing.expect_eq(usize, 1, count(s.output(), "HTTP/1.1 "))?
+    Ok()
+}
+
+// xorshift64: the fuzz inputs are the same on every run.
+fn next_random(state: &mut u64) u64 {
+    var x = *state
+    x = x ^ x.shl_wrapping(13)
+    x = x ^ x.shr_wrapping(7)
+    x = x ^ x.shl_wrapping(17)
+    *state = x
+    x
+}
+
+const SEEDS: [4][]u8 = [
+    "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n",
+    "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde",
+    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n3;x\r\nabc\r\n0\r\nT: v\r\n\r\n",
+    "GET /agent HTTP/1.0\r\nUser-Agent: z\r\nConnection: keep-alive\r\n\r\nGET /hello HTTP/1.1\r\nHost: y\r\n\r\n",
+]
+
+test "fuzz: the session on mutated and cut requests" (alloc: mem.Allocator) {
+    var state: u64 = 0x2545f4914f6cdd1d
+    var buf: [200]u8 = [0u8] ** 200
+    var answered: usize = 0
+    var rejected: usize = 0
+    for round in 0usize..3000 {
+        let seed = *(SEEDS.get((next_random(&mut state) % 4) as usize) ?? break)
+        var n = seed.len
+        if n > 200 { n = 200 }
+        if n == 0 { continue }
+        for k in 0..n { buf[k] = *(seed.get(k) ?? break) }
+        let flips = next_random(&mut state) % 4
+        for _ in 0..flips {
+            let at = (next_random(&mut state) % n as u64) as usize
+            let v = next_random(&mut state)
+            // half the flips are structural bytes
+            let c = match v % 8 {
+                0 => b'\r',
+                1 => b'\n',
+                2 => b':',
+                3 => b' ',
+                _ => v.truncate(u8),
+            }
+            if at < buf.len { buf[at] = c }
+        }
+        var len = n
+        if next_random(&mut state) % 3 == 0 { len = (next_random(&mut state) % n as u64) as usize }
+        var s = Session.init(alloc, SMALL)
+        defer s.deinit()
+        // fed in two pieces at a random point
+        let cut: usize = if len == 0 { 0 } else { (next_random(&mut state) % len as u64) as usize }
+        s.feed(buf.slice(0, cut) ?? "")?
+        let _ = s.process(app.route)?
+        s.feed(buf.slice(cut, len) ?? "")?
+        answered = answered +% s.process(app.route)?
+        if s.closed() { rejected = rejected +% 1 }
+        // every response is a whole one: a status line first
+        if s.output().len > 0 { testing.expect(starts_with(s.output(), "HTTP/1.1 "))? }
+        // the input is bounded even when it never completes
+        testing.expect(s.buffered() <= SMALL.buffered())?
+    }
+    testing.expect(answered > 300)?
+    testing.expect(rejected > 300)?
+    Ok()
+}
+
+test "a real loopback connection" (alloc: mem.Allocator, env: Env) {
+    defer env.finish()
+    let at = SocketAddr.parse("127.0.0.1:0") ?? return Err(testing.fail("address"))
+    var listener = TcpListener.bind_addr(env.net(), at)?
+    defer listener.close()
+    var reply = List(u8).init(alloc)
+    defer reply.deinit()
+    let n = server.exchange(
+        &env,
+        &mut listener,
+        SMALL,
+        "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+        &mut reply,
+        alloc,
+    )?
+    testing.expect_eq(usize, 2, n)?
+    testing.expect_eq(usize, 2, count(reply.as_slice(), "HTTP/1.1 200 OK"))?
+    testing.expect_eq(usize, 1, count(reply.as_slice(), "\r\n\r\nabc"))?
+    Ok()
+}

@@ -1,0 +1,291 @@
+// http.session: one HTTP/1.1 connection as a state machine over bytes, apart from any socket.
+//
+// `feed` the bytes that arrived (any split: half a request line, three requests at once), then `process` them: every
+// complete request is parsed (http.parse), handed to the handler, and its response is queued in `output()`; an
+// incomplete one stays buffered.  A request that breaks a rule or a limit gets its error response, with
+// `Connection: close`, and the session is `closed()`: nothing after it is read.  The same code runs over an in-memory
+// transport (the tests: `feed` a string, read `output()`) and over a socket (`serve_stream`), like std.pipe's `Stack`.
+package http
+
+import http.parse.*
+import std.collections.List
+import std.io
+import std.io.IoError
+import std.mem
+
+pub const Request = struct {
+    pub head: Head,
+    /// The body: the Content-Length bytes, or the chunks joined; a view valid during the handler.
+    pub body: []u8,
+
+    pub fn method(self: &Self) []u8 { self.head.method }
+    pub fn target(self: &Self) []u8 { self.head.target }
+    pub fn header(self: &Self, name: []u8) ?[]u8 { self.head.header(name) }
+}
+
+/// The `Content-Type` of a response (an enum, so a `Response` borrows nothing from the request).
+pub const ContentKind = enum { Text, Html, Json, Binary }
+
+pub const Response = struct {
+    pub status: u16,
+    pub kind: ContentKind,
+    pub body: List(u8),
+
+    pub fn new(alloc: mem.Allocator) Response {
+        Response { status: 200, kind: ContentKind.Text, body: List(u8).init(alloc) }
+    }
+
+    pub fn free(self: Response) void {
+        let Response { status, kind, body } = self
+        body.deinit()
+    }
+
+    /// Replace the response with `status` and the text `body`.
+    pub fn text(self: &mut Self, status: u16, text: []u8) mem.AllocError!void {
+        self.status = status
+        self.body.clear()
+        self.body.extend_from_slice(text)
+    }
+
+    /// Append to the body.
+    pub fn write(self: &mut Self, text: []u8) mem.AllocError!void {
+        self.body.extend_from_slice(text)
+    }
+}
+
+pub const Handler = fn(&Request, &mut Response) mem.AllocError!void
+
+// Collects a chunked body.
+const Collect = struct {
+    list: List(u8),
+
+    pub fn chunk(self: &mut Self, data: []u8) bool {
+        match self.list.extend_from_slice(data) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+pub const Session = struct {
+    lim: Limits,
+    alloc: mem.Allocator,
+    inbuf: List(u8),
+    out: List(u8),
+    collect: Collect,
+    closed: bool,
+    served: usize,
+
+    pub fn init(alloc: mem.Allocator, lim: Limits) Session {
+        Session {
+            lim: lim,
+            alloc: alloc,
+            inbuf: List(u8).init(alloc),
+            out: List(u8).init(alloc),
+            collect: Collect { list: List(u8).init(alloc) },
+            closed: false,
+            served: 0
+        }
+    }
+
+    pub fn deinit(self: Session) void {
+        let Session { lim, alloc, inbuf, out, collect, closed, served } = self
+        let Collect { list } = collect
+        inbuf.deinit()
+        out.deinit()
+        list.deinit()
+    }
+
+    /// Bytes that arrived (nothing is kept once the session is closed).
+    pub fn feed(self: &mut Self, bytes: []u8) mem.AllocError!void {
+        if self.closed { return Ok() }
+        self.inbuf.extend_from_slice(bytes)
+    }
+
+    /// The responses queued so far.
+    pub fn output(self: &Self) []u8 { self.out.as_slice() }
+
+    pub fn consume_output(self: &mut Self, n: usize) void {
+        let rest = self.out.as_slice().slice(n, self.out.len()) ?? ""
+        var keep = List(u8).init(self.alloc)
+        match keep.extend_from_slice(rest) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        self.out.clear()
+        match self.out.extend_from_slice(keep.as_slice()) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        keep.deinit()
+    }
+
+    /// True after a request broke a rule or asked to close: write `output()`, then close the connection.
+    pub fn closed(self: &Self) bool { self.closed }
+
+    /// Bytes of input held (an incomplete request).
+    pub fn buffered(self: &Self) usize { self.inbuf.len() }
+
+    /// How many requests the handler has answered.
+    pub fn served(self: &Self) usize { self.served }
+
+    /// Answer every complete request in the buffer; returns how many.
+    pub fn process(self: &mut Self, handler: Handler) mem.AllocError!usize {
+        var n: usize = 0
+        while not self.closed and self.inbuf.len() > 0 {
+            if not self.step(handler)? { break }
+            n = n +% 1
+        }
+        Ok(n)
+    }
+
+    // One request: false when the buffer holds no whole request (or the session just closed on an error).
+    fn step(self: &mut Self, handler: Handler) mem.AllocError!bool {
+        let head = match parse_head(self.inbuf.as_slice(), &self.lim) {
+            Parsed.Incomplete => return self.wait(),
+            Parsed.Reject(status) => return self.reject(status),
+            Parsed.Done(h) => h,
+        }
+        let rest = self.inbuf.as_slice().slice(head.len, self.inbuf.len()) ?? ""
+        var body: []u8 = ""
+        var used = head.len
+        match head.body {
+            BodyKind.None => {},
+            BodyKind.Length(len) => {
+                if rest.len < len { return self.wait() }
+                body = rest.slice(0, len) ?? ""
+                used = head.len +% len
+            },
+            BodyKind.Chunked => {
+                self.collect.list.clear()
+                match parse_chunked(rest, &self.lim, Collect, &mut self.collect) {
+                    Chunked.Incomplete => return self.wait(),
+                    Chunked.Reject(status) => return self.reject(status),
+                    Chunked.Done(taken) => {
+                        used = head.len +% taken
+                        body = self.collect.list.as_slice()
+                    },
+                }
+            },
+        }
+        var res = Response.new(self.alloc)
+        defer res.free()
+        let req = Request { head: head, body: body }
+        handler(&req, &mut res)?
+        let keep = head.keep_alive
+        write_response(&mut self.out, res.status, res.kind, res.body.as_slice(), not keep)?
+        self.served = self.served +% 1
+        if not keep { self.closed = true }
+        self.drop_front(used)?
+        Ok(true)
+    }
+
+    // The buffer holds part of a request: fine while it is within the bound, a 413 once it is not.
+    fn wait(self: &mut Self) mem.AllocError!bool {
+        if self.inbuf.len() > self.lim.buffered() { return self.reject(STATUS_BODY_TOO_LARGE) }
+        Ok(false)
+    }
+
+    // Queue the error response and close.
+    fn reject(self: &mut Self, status: u16) mem.AllocError!bool {
+        write_response(&mut self.out, status, ContentKind.Text, "", true)?
+        self.closed = true
+        self.inbuf.clear()
+        Ok(false)
+    }
+
+    // Remove the first `n` bytes of the input buffer.
+    fn drop_front(self: &mut Self, n: usize) mem.AllocError!void {
+        let all = self.inbuf.as_slice()
+        let rest = all.slice(n, all.len) ?? ""
+        var keep = List(u8).init(self.alloc)
+        errdefer keep.deinit()
+        keep.extend_from_slice(rest)?
+        self.inbuf.clear()
+        self.inbuf.extend_from_slice(keep.as_slice())?
+        keep.deinit()
+        Ok()
+    }
+}
+
+/// The reason phrase of a status.
+pub fn reason(status: u16) []u8 {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+fn put_number(out: &mut List(u8), n: usize) mem.AllocError!void {
+    var digits: [20]u8 = [0u8] ** 20
+    var at: usize = 20
+    var v = n
+    loop {
+        at = at -% 1
+        if at < digits.len { digits[at] = b'0' +% (v % 10).truncate(u8) }
+        v = v / 10
+        if v == 0 or at == 0 { break }
+    }
+    out.extend_from_slice(digits.slice(at, 20) ?? "")
+}
+
+/// Append a complete response: status line, `Content-Length`, `Content-Type`, `Connection: close` when asked, the body.
+pub fn write_response(
+    out: &mut List(u8),
+    status: u16,
+    kind: ContentKind,
+    body: []u8,
+    close: bool,
+) mem.AllocError!void {
+    out.extend_from_slice("HTTP/1.1 ")?
+    put_number(out, status as usize)?
+    out.extend_from_slice(" ")?
+    out.extend_from_slice(reason(status))?
+    out.extend_from_slice("\r\nContent-Length: ")?
+    put_number(out, body.len)?
+    out.extend_from_slice("\r\nContent-Type: ")?
+    out.extend_from_slice(
+        match kind {
+            ContentKind.Text => "text/plain",
+            ContentKind.Html => "text/html",
+            ContentKind.Json => "application/json",
+            ContentKind.Binary => "application/octet-stream",
+        },
+    )?
+    if close { out.extend_from_slice("\r\nConnection: close")? }
+    out.extend_from_slice("\r\n\r\n")?
+    out.extend_from_slice(body)
+}
+
+/// What serving a socket can fail with.
+pub const ServeError = enum {
+    @from Io(IoError),
+    @from(mem.AllocError) OutOfMemory,
+}
+
+/// Serve `conn` until the client closes it, or the session closes: read, `process`, write the responses.  Returns
+/// how many requests the handler answered.  Each read waits for bytes, never for a time.
+pub fn serve_stream(session: &mut Session, conn: dyn io.Stream, handler: Handler) ServeError!usize {
+    var buf: [4096]u8 = [0u8] ** 4096
+    while not session.closed {
+        let got = conn.read(&mut buf)?
+        if got == 0 { break }
+        session.feed(buf.slice(0, got) ?? "")?
+        let _ = session.process(handler)?
+        let n = session.output().len
+        if n > 0 {
+            conn.write_all(session.output())?
+            session.consume_output(n)
+        }
+    }
+    Ok(session.served)
+}
