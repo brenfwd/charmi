@@ -72,21 +72,23 @@ fn elem_message(comptime T: type) []u8 {
 }
 
 // `a`, then `T.name`, then `b`: a message naming a type.
-fn named(comptime a: []u8, comptime T: type, comptime b: []u8) []u8 {
+fn named(comptime a: []u8, comptime T: type, comptime b: []u8) []u8 { cat3(a, T.name, b) }
+
+// `a`, `b` and `c` joined, at compile time.
+fn cat3(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
     comptime {
-        let name = T.name
-        let n = a.len +% name.len +% b.len
+        let n = a.len +% b.len +% c.len
         let buf = @comptime_alloc(u8, n)
         var k: usize = 0
         for x in a {
             unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
             k = k +% 1
         }
-        for x in name {
+        for x in b {
             unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
             k = k +% 1
         }
-        for x in b {
+        for x in c {
             unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
             k = k +% 1
         }
@@ -237,10 +239,25 @@ pub const Ordered = interface {
     fn less(self: &Self, other: &Self) bool
 }
 
-/// True when `T` has an order: `Ordered`, an integer, `bool` or a `Range`.
+/// True when `T` has an order: `Ordered`, an integer, `bool`, a `Range`,
+/// `[]u8` (bytewise) or a tuple of ordered parts (first part first).
 pub fn orderable(comptime T: type) bool {
     comptime if T.satisfies(Ordered) { return true }
-    is(T, .Int) or is(T, .Range) or is(T, .Bool)
+    comptime if is(T, .Tuple) {
+        comptime for f in T.fields {
+            if not orderable(f.ty) { return false }
+        }
+        return true
+    }
+    is(T, .Int) or is(T, .Range) or is(T, .Bool) or is_bytes(T)
+}
+
+// `T` is `[]u8`.
+fn is_bytes(comptime T: type) bool {
+    comptime if is(T, .Slice) {
+        comptime if is(T.child, .Int) { return T.child.BITS == 8 and not T.child.signed }
+    }
+    false
 }
 
 /// `a` before `b` in `T`'s order (`orderable(T)`).
@@ -256,6 +273,17 @@ fn less_plain(comptime T: type, a: &T, b: &T) bool {
         not *a and *b
     } else if is(T, .Int) or is(T, .Range) {
         *a < *b
+    } else if is_bytes(T) {
+        match mem.compare(u8, *a, *b) {
+            .Less => true,
+            _ => false,
+        }
+    } else if is(T, .Tuple) {
+        comptime for f in T.fields {
+            if less_than(f.ty, &@field(*a, f.name), &@field(*b, f.name)) { return true }
+            if less_than(f.ty, &@field(*b, f.name), &@field(*a, f.name)) { return false }
+        }
+        false
     } else {
         false
     }
@@ -270,28 +298,66 @@ pub const Hashable = interface {
     fn eql(self: &Self, other: &Self) bool
 }
 
-// The key kind of `K`: 1 integer or `Range`, 2 bool, 3 `[]u8`, 4 `[N]K2`
-// of a key kind, 5 `Hashable`, 0 none.
+// The key kinds (`key_kind`): how `Map` and `Set` hash and compare a `K`.
+const KEY_NONE = 0  // not a key
+const KEY_INT = 1  // an integer or a `Range`
+const KEY_BOOL = 2
+const KEY_BYTES = 3  // `[]u8`
+const KEY_ARRAY = 4  // `[N]K2` of a key
+const KEY_HASHABLE = 5  // its own `hash` and `eql` (`Hashable`)
+const KEY_TUPLE = 6  // a tuple of keys, part by part (D-1781)
+const KEY_STRUCT = 7  // a struct that is not linear whose fields are keys
+const KEY_ENUM = 8  // an enum without payloads, by its tag
+
+// The key kind of `K`.
 fn key_kind(comptime K: type) comptime_int {
-    comptime if K.satisfies(Hashable) { return 5 }
-    comptime if is(K, .Int) or is(K, .Range) { return 1 }
-    comptime if is(K, .Bool) { return 2 }
+    comptime if K.satisfies(Hashable) { return KEY_HASHABLE }
+    comptime if is(K, .Int) or is(K, .Range) { return KEY_INT }
+    comptime if is(K, .Bool) { return KEY_BOOL }
     comptime if is(K, .Slice) {
         comptime if is(K.child, .Int) {
-            comptime if K.child.BITS == 8 and not K.child.signed { return 3 }
+            comptime if K.child.BITS == 8 and not K.child.signed { return KEY_BYTES }
         }
-        return 0
+        return KEY_NONE
     }
     comptime if is(K, .Array) {
-        comptime if key_kind(K.child) == 0 { return 0 }
-        return 4
+        comptime if key_kind(K.child) == KEY_NONE { return KEY_NONE }
+        return KEY_ARRAY
     }
-    0
+    comptime if is(K, .Tuple) {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE { return KEY_NONE }
+        }
+        return KEY_TUPLE
+    }
+    comptime if is(K, .Struct) {
+        comptime if K.linear or not fields_cover(K) { return KEY_NONE }
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE { return KEY_NONE }
+        }
+        return KEY_STRUCT
+    }
+    comptime if is(K, .Enum) {
+        comptime for v in K.variants {
+            if v.has_payload { return KEY_NONE }
+        }
+        return KEY_ENUM
+    }
+    KEY_NONE
+}
+
+// The fields std can see (`pub` ones) fill all of `K`'s bytes, so no
+// private field holds data the structural hash and equality would miss
+// (a struct with padding fails this too: D-1781).
+fn fields_cover(comptime K: type) bool {
+    var n: usize = 0
+    comptime for f in K.fields { n = n +% f.ty.size }
+    n == K.size
 }
 
 /// True when `K` can be a `Map` key or a `Set` element.
 pub fn hashable(comptime K: type) bool {
-    key_kind(K) != 0
+    key_kind(K) != KEY_NONE
 }
 
 // MurmurHash3's 64-bit finalizer.
@@ -306,9 +372,9 @@ fn fmix64(x: u64) u64 {
 
 // Feeds the built-in key `k` to `h`.
 fn feed(comptime K: type, h: &mut fxhash.FxHasher, k: &K) void {
-    comptime if key_kind(K) == 5 {
+    comptime if key_kind(K) == KEY_HASHABLE {
         h.update_u64(k.hash())
-    } else if key_kind(K) == 1 {
+    } else if key_kind(K) == KEY_INT {
         comptime if K.signed {
             let w = (*k as i128).truncate(u64)
             h.update_u64(w)
@@ -318,13 +384,17 @@ fn feed(comptime K: type, h: &mut fxhash.FxHasher, k: &K) void {
             h.update_u64(w)
             comptime if K.BITS > 64 { h.update_u64(((*k as u128) >> 64).truncate(u64)) }
         }
-    } else if key_kind(K) == 2 {
+    } else if key_kind(K) == KEY_BOOL {
         h.update_u64(if *k { 1 } else { 0 })
-    } else if key_kind(K) == 3 {
+    } else if key_kind(K) == KEY_BYTES {
         h.update(*k)
         h.update_u64(k.len as u64)
-    } else if key_kind(K) == 4 {
+    } else if key_kind(K) == KEY_ARRAY {
         for i in 0..k.len { feed(K.child, h, &k[i]) }
+    } else if key_kind(K) == KEY_TUPLE or key_kind(K) == KEY_STRUCT {
+        comptime for f in K.fields { feed(f.ty, h, &@field(*k, f.name)) }
+    } else if key_kind(K) == KEY_ENUM {
+        h.update_u64(@tag_of(k) as u64)
     }
 }
 
@@ -343,7 +413,7 @@ pub fn hash_key(comptime K: type, k: &K) u64 {
 pub fn keys_equal(comptime K: type, a: &K, b: &K) bool {
     comptime if not hashable(K) {
         @compile_error(comptime { key_message(K) })
-    } else if key_kind(K) == 5 {
+    } else if key_kind(K) == KEY_HASHABLE {
         a.eql(b)
     } else {
         keys_equal_plain(K, a, b)
@@ -352,33 +422,91 @@ pub fn keys_equal(comptime K: type, a: &K, b: &K) bool {
 
 // The built-in key kinds (private; see `less_plain`).
 fn keys_equal_plain(comptime K: type, a: &K, b: &K) bool {
-    comptime if key_kind(K) == 1 or key_kind(K) == 2 {
+    comptime if key_kind(K) == KEY_INT or key_kind(K) == KEY_BOOL {
         *a == *b
-    } else if key_kind(K) == 3 {
+    } else if key_kind(K) == KEY_BYTES {
         *a == *b
-    } else if key_kind(K) == 4 {
+    } else if key_kind(K) == KEY_ARRAY {
         for i in 0..a.len {
             if not keys_equal(K.child, &a[i], &b[i]) { return false }
         }
         true
+    } else if key_kind(K) == KEY_TUPLE or key_kind(K) == KEY_STRUCT {
+        // Part by part with each part's own key equality, so it agrees
+        // with `feed` (a `Hashable` field compares by its `eql`).
+        comptime for f in K.fields {
+            if not keys_equal(f.ty, &@field(*a, f.name), &@field(*b, f.name)) { return false }
+        }
+        true
+    } else if key_kind(K) == KEY_ENUM {
+        @tag_of(a) == @tag_of(b)
     } else {
         false
     }
 }
 
 fn key_message(comptime K: type) []u8 {
-    comptime if is(K, .Vector) {
-        return named(
+    // Every branch that returns has an `else`: code after a taken branch
+    // would still be checked for this `K`.
+    comptime if is(K, .Tuple) {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE {
+                return cat3(cat3("element ", f.name, " of `"), K.name, part_message(f.ty))
+            }
+        }
+        named("", K, part_message(K))
+    } else if is(K, .Struct) and not K.linear and not K.satisfies(Hashable) and not fields_cover(K) {
+        named(
             "`",
             K,
-            "` cannot be a map key: a vector's `==` is a mask; use its `to_array()` as the key",
+            "` cannot be a map key: std sees only its `pub` fields, and they do not fill the struct (a private field, or padding between fields); make every field `pub` and order them so none needs padding, use a tuple, or declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable)",
+        )
+    } else if is(K, .Struct) and not K.linear and not K.satisfies(Hashable) {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE {
+                return cat3(
+                    cat3(cat3("field `", f.name, ": "), f.ty.name, "` of `"),
+                    K.name,
+                    part_message(f.ty),
+                )
+            }
+        }
+        named("", K, part_message(K))
+    } else if is(K, .Enum) and not K.satisfies(Hashable) {
+        named(
+            "`",
+            K,
+            "` cannot be a map key: its variants carry payloads; declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable), or key by a payload-free enum",
+        )
+    } else {
+        named("", K, part_message(K))
+    }
+}
+
+// The end of a key message about the part `P` (after "`K`"): why `P` is
+// not a key and how to fix that part.
+fn part_message(comptime P: type) []u8 {
+    comptime if is(P, .Vector) {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` is a vector, whose `==` is a mask; use its `to_array()` as the key",
+        )
+    } else if is(P, .Float) {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` is a float, and NaN is not equal to itself; key by its bits (`to_bits()`) or a scaled integer",
+        )
+    } else if is(P, .Tuple) or is(P, .Array) or (is(P, .Struct) and not P.linear) {
+        named("` cannot be a map key: `", P, "` has a part that is not a key")
+    } else {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` has no hash; declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` on it (std.collections.Hashable)",
         )
     }
-    named(
-        "`",
-        K,
-        "` cannot be a map key: declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable)",
-    )
 }
 
 // -- List(T) (spec 6.3) -----------------------------------------------------------------
@@ -701,28 +829,52 @@ pub fn List(comptime T: type) type {
             }
         }
 
-        // `T`'s own order as a comparator (`sort`, `sort_unstable`).
-        fn by_order(a: &T, b: &T) bool { less_than(T, a, b) }
-
         /// Sorts stably by `T`'s order (`Ordered.less`, or `<` for
-        /// integers, `bool` and `Range`s): a merge sort whose scratch block
-        /// of `len` elements comes from `alloc`.  On `Err` nothing moved.
+        /// integers, `bool` and `Range`s; `[]u8` bytewise; tuples part by
+        /// part): a merge sort whose scratch block of `len` elements comes
+        /// from `alloc`.  On `Err` nothing moved.
         pub fn sort(self: &mut Self) AllocError!void {
             comptime if not orderable(T) {
                 @compile_error(
-                    "sort() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_by(); floats are not ordered (NaN)",
+                    "sort() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_by() or sort_by_key(); floats are not ordered (NaN)",
                 )
             } else {
-                self.sort_by(Self.by_order)
+                self.merge_sorted(ByOrder(T), &ByOrder(T) {})
             }
         }
 
-        /// Sorts stably by `less` (a merge sort; scratch as `sort`).
+        /// Sorts stably by `less` (a merge sort; scratch as `sort`):
+        /// `xs.sort_by(fn (a, b) { a.size > b.size })?`.
         pub fn sort_by(self: &mut Self, less: fn(&T, &T) bool) AllocError!void {
+            self.merge_sorted(ByFn(T), &ByFn(T) { less })
+        }
+
+        /// Sorts stably by `less`, which also gets `ctx` (state it reads,
+        /// such as a table the elements index into):
+        /// `ids.sort_by_ctx(&names, fn (ns, a, b) { ns.less_at(*a, *b) })?`.
+        pub fn sort_by_ctx(self: &mut Self, comptime C: type, ctx: &C, less: fn(&C, &T, &T) bool) AllocError!void {
+            self.merge_sorted(ByCtx(T, C), &ByCtx(T, C) { ctx, less })
+        }
+
+        /// Sorts stably by the key `key` computes for each element, in the
+        /// key's order (`K` as for `sort`: an integer, `[]u8`, a tuple of
+        /// them, ..): `xs.sort_by_key(u32, fn (e) { e.id })?`.
+        pub fn sort_by_key(self: &mut Self, comptime K: type, key: fn(&T) K) AllocError!void {
+            comptime if not orderable(K) or K.linear {
+                @compile_error(
+                    "sort_by_key() needs an ordered key: an integer, bool, `[]u8`, a tuple of them, or a type implementing std.collections.Ordered (not linear)",
+                )
+            } else {
+                self.merge_sorted(ByKey(T, K), &ByKey(T, K) { key })
+            }
+        }
+
+        // The stable sort with the comparator `less` (a `before` method).
+        fn merge_sorted(self: &mut Self, comptime L: type, less: &L) AllocError!void {
             let n = self.len
             if n < 2 or T.size == 0 { return Ok() }
             let scratch = Buf(T).with_cap(self.alloc, n)?
-            merge_sort(T, self.buf.ptr, scratch.ptr, n, less)
+            merge_sort(T, self.buf.ptr, scratch.ptr, n, L, less)
             scratch.free(self.alloc)
             Ok()
         }
@@ -734,14 +886,25 @@ pub fn List(comptime T: type) type {
                     "sort_unstable() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_unstable_by(); floats are not ordered (NaN)",
                 )
             } else {
-                self.sort_unstable_by(Self.by_order)
+                self.heap_sorted(ByOrder(T), &ByOrder(T) {})
             }
         }
 
         /// Sorts by `less` without allocating (heapsort; not stable).
         pub fn sort_unstable_by(self: &mut Self, less: fn(&T, &T) bool) void {
+            self.heap_sorted(ByFn(T), &ByFn(T) { less })
+        }
+
+        /// Sorts by `less` with `ctx` (as `sort_by_ctx`) without
+        /// allocating (heapsort; not stable).
+        pub fn sort_unstable_by_ctx(self: &mut Self, comptime C: type, ctx: &C, less: fn(&C, &T, &T) bool) void {
+            self.heap_sorted(ByCtx(T, C), &ByCtx(T, C) { ctx, less })
+        }
+
+        // The heapsort with the comparator `less` (a `before` method).
+        fn heap_sorted(self: &mut Self, comptime L: type, less: &L) void {
             if T.size == 0 { return }
-            heap_sort(T, self.buf.ptr, self.len, less)
+            heap_sort(T, self.buf.ptr, self.len, L, less)
         }
 
         /// Borrows the elements, front to back.
@@ -860,6 +1023,55 @@ fn list_basics(xs: &mut List(u32)) !void {
 
 // -- sorting (decisions D-243) ---------------------------------------------------------
 
+// The comparators of the sorts: `before(a, b)` is true when `a` sorts
+// before `b` (D-1782).
+
+// `T`'s own order (`sort`, `sort_unstable`).
+fn ByOrder(comptime T: type) type {
+    return struct {
+        pub fn before(self: &Self, a: &T, b: &T) bool { less_than(T, a, b) }
+    }
+}
+
+// A `less` function (`sort_by`, `sort_unstable_by`).
+fn ByFn(comptime T: type) type {
+    return struct {
+        less: fn(&T, &T) bool,
+
+        pub fn before(self: &Self, a: &T, b: &T) bool {
+            let less = self.less
+            less(a, b)
+        }
+    }
+}
+
+// A `less` function with its context (`sort_by_ctx`, `sort_unstable_by_ctx`).
+fn ByCtx(comptime T: type, comptime C: type) type {
+    return struct {
+        ctx: &C,
+        less: fn(&C, &T, &T) bool,
+
+        pub fn before(self: &Self, a: &T, b: &T) bool {
+            let less = self.less
+            less(self.ctx, a, b)
+        }
+    }
+}
+
+// The order of a computed key (`sort_by_key`).
+fn ByKey(comptime T: type, comptime K: type) type {
+    return struct {
+        key: fn(&T) K,
+
+        pub fn before(self: &Self, a: &T, b: &T) bool {
+            let key = self.key
+            let ka = key(a)
+            let kb = key(b)
+            less_than(K, &ka, &kb)
+        }
+    }
+}
+
 // Merges the sorted runs `src[lo..mid)` and `src[mid..hi)` into
 // `dst[lo..hi)`, taking from the left run on ties (stable).
 // SAFETY: `src` holds elements in `[lo, hi)`, `dst` has free slots there,
@@ -871,7 +1083,8 @@ unsafe fn merge(
     lo: usize,
     mid: usize,
     hi: usize,
-    less: fn(&T, &T) bool,
+    comptime L: type,
+    less: &L,
 ) void {
     var i = lo
     var j = mid
@@ -880,7 +1093,7 @@ unsafe fn merge(
         var left = i < mid
         if left and j < hi {
             // SAFETY: `i < mid` and `j < hi` hold elements of `src`.
-            left = not less(unsafe { &*src.add(j) }, unsafe { &*src.add(i) })
+            left = not less.before(unsafe { &*src.add(j) }, unsafe { &*src.add(i) })
         }
         if left {
             // SAFETY: element `i` moves once into the free slot `k`.
@@ -898,7 +1111,7 @@ unsafe fn merge(
 // A bottom-up merge sort of the `n` elements at `p`, through the `n` free
 // slots at `tmp`; ends with the elements back at `p`.  Every element is
 // moved, never copied or dropped, whatever `less` answers.
-fn merge_sort(comptime T: type, p: *mut T, tmp: *mut T, n: usize, less: fn(&T, &T) bool) void {
+fn merge_sort(comptime T: type, p: *mut T, tmp: *mut T, n: usize, comptime L: type, less: &L) void {
     var src = p
     var dst = tmp
     var in_tmp = false
@@ -912,7 +1125,7 @@ fn merge_sort(comptime T: type, p: *mut T, tmp: *mut T, n: usize, less: fn(&T, &
             if hi > n { hi = n }
             // SAFETY: `src` holds all `n` elements, `dst` none; the runs
             // lie in `[0, n)`.
-            unsafe { merge(T, src, dst, lo, mid, hi, less) }
+            unsafe { merge(T, src, dst, lo, mid, hi, L, less) }
             lo = hi
         }
         let t = src
@@ -945,7 +1158,8 @@ unsafe fn sift_down(
     p: *mut T,
     root: usize,
     end: usize,
-    less: fn(&T, &T) bool,
+    comptime L: type,
+    less: &L,
 ) void {
     var r = root
     loop {
@@ -955,9 +1169,9 @@ unsafe fn sift_down(
         var c = l
         let rr = l +% 1  // l < end
         // SAFETY: `l, rr < end`.
-        if rr < end and less(unsafe { &*p.add(l) }, unsafe { &*p.add(rr) }) { c = rr }
+        if rr < end and less.before(unsafe { &*p.add(l) }, unsafe { &*p.add(rr) }) { c = rr }
         // SAFETY: `r < c < end`.
-        if not less(unsafe { &*p.add(r) }, unsafe { &*p.add(c) }) { return }
+        if not less.before(unsafe { &*p.add(r) }, unsafe { &*p.add(c) }) { return }
         // SAFETY: `r, c < end`.
         unsafe { exchange(T, p, r, c) }
         r = c
@@ -965,13 +1179,13 @@ unsafe fn sift_down(
 }
 
 // Heapsort of the `n` elements at `p`: a permutation whatever `less` says.
-fn heap_sort(comptime T: type, p: *mut T, n: usize, less: fn(&T, &T) bool) void {
+fn heap_sort(comptime T: type, p: *mut T, n: usize, comptime L: type, less: &L) void {
     if n < 2 { return }
     var start = n / 2
     while start > 0 {
         start = start - 1
         // SAFETY: `p` holds `n` elements.
-        unsafe { sift_down(T, p, start, n, less) }
+        unsafe { sift_down(T, p, start, n, L, less) }
     }
     var end = n
     while end > 1 {
@@ -979,7 +1193,7 @@ fn heap_sort(comptime T: type, p: *mut T, n: usize, less: fn(&T, &T) bool) void 
         // SAFETY: `0 < end < n`; then the heap shrinks to `end`.
         unsafe {
             exchange(T, p, 0, end)
-            sift_down(T, p, 0, end, less)
+            sift_down(T, p, 0, end, L, less)
         }
     }
 }
