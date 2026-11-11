@@ -525,3 +525,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   value computed inside a `comptime { }` block (`header(f.ty, text.concat(p, "."))` inside `comptime { for f in .. }`)
   is C008 "`f` is not known when this call is checked"; and C012 points at the whole `text.fmt` call, not at the
   tuple element it cannot show.  Repro: a nested CSV header generator over `T.fields` returning `[]u8`.
+
+### Annotations and `build` follow-ups (phase 11q unit 2, 2026-11-11; D-1760 "Reviews of unit 2")
+- `build(P, ..)` cannot drop the linear fields it built when a later field's value fails (`?`): L001, exactly as a
+  hand-written literal (tests/reject/l001_build_linear_partial.charmi).  Decoders with linear fields keep
+  errdefer-guarded locals.  Fix: `build` reads fields into hidden locals with an `errdefer` that disposes each
+  (`mem.dispose`) when a later one fails; owner: 11q unit 5 (Minecraft migration, which needs it for `gen_decode`).
+- `f.annotation(A)` / `of_field` accept any struct `A`, also one never used as an annotation: a typo of `json` for an
+  unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
+- T008 for an unknown annotation argument (`@json(nme = ..)`) has no "did you mean `name`" (nor does any struct
+  literal's T008).
