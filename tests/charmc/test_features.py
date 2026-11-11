@@ -1,0 +1,213 @@
+"""Features and std.build (phase 12f, D-2042..D-2046) from the outside: ``[features]``
+in charmi.toml, ``--features`` / ``--no-default-features`` / ``--all-features``,
+``std.build.feature`` read at comptime, a dependency's features (``features = [..]``,
+``default-features = false``, ``optional = true`` with ``dep:``), the build cache
+keyed by the selection, and the errors (exact text).  A package without
+``[features]`` builds as before (test_charmi_cmd covers it byte for byte).
+
+    uv run python -m unittest tests.charmc.test_features   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests.charmc.test_charmi_cmd import CharmiTest  # noqa: E402
+
+# A program that prints which of its features are on.
+APP_MAIN = """import std.build
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    comptime if build.feature("tls") { out.print("tls\\n")? }
+    comptime if build.feature("fast") { out.print("fast\\n")? }
+    out.print(build.package_name())?
+    out.print("\\n")?
+    env.finish()
+    Ok()
+}
+"""
+
+APP_TOML = """[package]
+name = "app"
+version = "1.2.0"
+
+[features]
+default = ["fast"]
+fast = []
+tls = []
+"""
+
+
+class FeatureTest(CharmiTest):
+    def write(self, rel: str, text: str) -> None:
+        path = os.path.join(self.work, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def app(self, toml: str = APP_TOML, main: str = APP_MAIN) -> str:
+        self.write("app/charmi.toml", toml)
+        self.write("app/src/main.charmi", main)
+        return os.path.join(self.work, "app")
+
+    def run_ok(self, pkg: str, *args: str) -> str:
+        r = self.charmi("run", *args, cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+
+class SelectionTests(FeatureTest):
+    def test_default_and_flags(self) -> None:
+        pkg = self.app()
+        self.assertEqual(self.run_ok(pkg), "fast\napp\n")
+        self.assertEqual(self.run_ok(pkg, "--features", "tls"), "tls\nfast\napp\n")
+        self.assertEqual(self.run_ok(pkg, "--no-default-features"), "app\n")
+        self.assertEqual(self.run_ok(pkg, "--no-default-features", "--features=tls"), "tls\napp\n")
+        self.assertEqual(self.run_ok(pkg, "--all-features", "--no-default-features"), "tls\nfast\napp\n")
+
+    def test_no_features_table(self) -> None:
+        """No `[features]`: nothing to select, and `default` reads false."""
+        main = APP_MAIN.replace('build.feature("tls")', 'build.feature("default")').replace(
+            '    comptime if build.feature("fast") { out.print("fast\\n")? }\n', "")
+        pkg = self.app('[package]\nname = "app"\n', main)
+        self.assertEqual(self.run_ok(pkg), "app\n")
+
+    def test_unknown_feature_on_the_command_line(self) -> None:
+        pkg = self.app()
+        r = self.charmi("check", "--features", "tsl", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D015]: package `app` has no feature `tsl`\n", r.stderr)
+        self.assertIn("= help: did you mean `tls`?  features are: fast, tls\n", r.stderr)
+
+    def test_unknown_feature_in_code(self) -> None:
+        pkg = self.app(main=APP_MAIN.replace('build.feature("tls")', 'build.feature("tsl")'))
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error[D015]: package `app` has no feature `tsl`\n"
+                                   " --> src/main.charmi:6:31\n"
+                                   "  |\n"
+                                   '6 |     comptime if build.feature("tsl") { out.print("tls\\n")? }\n'
+                                   "  |                               ^^^^^ not in `[features]`\n"
+                                   "  = help: did you mean `tls`?  features are: fast, tls\n"
+                                   "\n"
+                                   "error: aborting due to 1 previous error\n")
+
+    def test_cache_keyed_by_selection(self) -> None:
+        pkg = self.app()
+        def compiled(*args: str) -> bool:
+            r = self.charmi("build", "-v", *args, cwd=pkg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return "Compiling app" in r.stderr
+        self.assertTrue(compiled())
+        self.assertTrue(compiled("--features", "tls"))  # a miss: another selection
+        self.assertFalse(compiled("--features", "tls"))  # then a hit
+        self.assertFalse(compiled())  # and the first entry still serves
+        self.assertTrue(compiled("--features", "tls,fast"))
+        self.assertFalse(compiled("--features", "fast", "--features", "tls"))  # one spelling: one entry
+
+
+class ManifestTests(FeatureTest):
+    def check_err(self, toml: str) -> str:
+        pkg = self.app(toml)
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        return r.stderr
+
+    def test_unknown_feature_in_a_list(self) -> None:
+        err = self.check_err(APP_TOML + 'all = ["tls", "fsat"]\n')
+        self.assertIn("error[D015]: feature `all` turns on `fsat`, which `charmi.toml` does not declare\n", err)
+        self.assertIn("= help: did you mean `fast`?  features are: fast, tls, all\n", err)
+
+    def test_cycle(self) -> None:
+        err = self.check_err(APP_TOML + 'a = ["b"]\nb = ["a"]\n')
+        self.assertIn("error[D015]: feature `a` turns itself on through `b`\n", err)
+        self.assertEqual(err.count("turns itself on"), 1)
+
+    def test_dep_of_a_dependency_that_is_not_optional(self) -> None:
+        self.write("util/charmi.toml", '[package]\nname = "util"\n')
+        self.write("util/src/util.charmi", "pub fn one() u32 { 1 }\n")
+        err = self.check_err(APP_TOML + 'net = ["dep:util"]\n\n[dependencies]\nutil = { path = "../util" }\n')
+        self.assertIn("error[D015]: feature `net` names `dep:util`, but `util` is not an optional dependency\n", err)
+        self.assertIn("= help: write `optional = true` in its entry", err)
+        err = self.check_err(APP_TOML + 'net = ["dep:http"]\n')
+        self.assertIn("error[D015]: feature `net` names `dep:http`, but `charmi.toml` has no dependency `http`\n",
+                      err)
+
+    def test_optional_dependency_never_built(self) -> None:
+        self.write("util/charmi.toml", '[package]\nname = "util"\n')
+        self.write("util/src/util.charmi", "pub fn one() u32 { 1 }\n")
+        pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", optional = true }\n')
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning[W003]: the optional dependency `util` is never built: no feature turns it on\n",
+                      r.stderr)
+        self.assertIn('= help: add a feature under `[features]`, e.g. `util = ["dep:util"]`', r.stderr)
+
+    def test_bad_values(self) -> None:
+        err = self.check_err(APP_TOML + 'x = "tls"\n')
+        self.assertIn("error[D004]: `features.x` in `charmi.toml` must be a list of features and `dep:NAME` entries",
+                      err)
+        self.write("util/charmi.toml", '[package]\nname = "util"\n')
+        err = self.check_err(APP_TOML + '\n[dependencies]\nutil = { path = "../util", optional = "yes" }\n')
+        self.assertIn("error[D004]: `dependencies.util.optional` in `charmi.toml` must be `true` or `false`", err)
+
+
+class DependencyTests(FeatureTest):
+    def util(self, default: str = "[]") -> None:
+        self.write("util/charmi.toml", f'[package]\nname = "util"\n\n[features]\ndefault = {default}\nloud = []\n')
+        self.write("util/src/util.charmi", 'import std.build\n\npub fn word() []u8 {\n'
+                   '    comptime if build.feature("loud") { return "LOUD" }\n    "quiet"\n}\n')
+
+    def main_using_util(self) -> str:
+        return APP_MAIN.replace("import std.build\n", "import std.build\nimport util\n").replace(
+            'out.print(build.package_name())?', 'out.print(util.word())?')
+
+    def test_requested_features_and_own_view(self) -> None:
+        self.util()
+        toml = APP_TOML + '\n[dependencies]\nutil = { path = "../util", features = ["loud"] }\n'
+        pkg = self.app(toml, self.main_using_util())
+        self.assertEqual(self.run_ok(pkg), "fast\nLOUD\n")
+        # the dependency's features are its own: `loud` is not app's
+        main = self.main_using_util().replace('build.feature("tls")', 'build.feature("loud")')
+        pkg = self.app(toml, main)
+        r = self.charmi("check", cwd=pkg)
+        self.assertIn("error[D015]: package `app` has no feature `loud`\n", r.stderr)
+
+    def test_default_features_of_a_dependency(self) -> None:
+        self.util('["loud"]')
+        pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util" }\n', self.main_using_util())
+        self.assertEqual(self.run_ok(pkg), "fast\nLOUD\n")
+        pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", default-features = false }\n',
+                       self.main_using_util())
+        self.assertEqual(self.run_ok(pkg), "fast\nquiet\n")
+
+    def test_unknown_feature_of_a_dependency(self) -> None:
+        self.util()
+        pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", features = ["lowd"] }\n',
+                       self.main_using_util())
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+        self.assertIn("= help: did you mean `loud`?  features are: loud\n", r.stderr)
+
+    def test_optional_dependency_turned_on(self) -> None:
+        self.util()
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true, features = ["loud"] }\n'
+        main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
+                                'comptime if build.feature("tls") { out.print(util.word())? }').replace(
+            "import std.build\n", "import std.build\nimport util\n")
+        pkg = self.app(toml, main)
+        self.assertEqual(self.run_ok(pkg, "--features", "tls"), "LOUDfast\napp\n")
+        self.assertEqual(self.run_ok(pkg), "fast\napp\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
