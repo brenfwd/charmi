@@ -40,6 +40,15 @@ def charmi0(args: list[str]) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
 
 
+def more_descriptors() -> None:
+    """preexec_fn: at least 1,024 descriptors (macOS's default soft limit is 256)."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+
+
 class StressTests(unittest.TestCase):
     @performance
     def test_stress_under_five_seconds(self):
@@ -48,7 +57,8 @@ class StressTests(unittest.TestCase):
             r = charmi0(["build", os.path.join(REPO, "tests", "run", "net_stress.charmi"), "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             start = time.monotonic()
-            p = subprocess.run([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            p = subprocess.run([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                               preexec_fn=more_descriptors)
             took = time.monotonic() - start
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("fds before == after: true", p.stdout)

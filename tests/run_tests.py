@@ -1427,7 +1427,8 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
         exe = os.path.join(base, "a.out")
         try:
             for name in os.listdir(base):
-                exe = os.path.join(base, name)
+                if not name.endswith(".dSYM"):  # macOS: a -g build's debug information beside it
+                    exe = os.path.join(base, name)
         except OSError:
             pass
         cmd = command_line(opts.compiler + variant_argv(case, opts, flags, os.path.join(base, "a.out")))

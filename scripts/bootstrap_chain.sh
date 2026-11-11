@@ -13,7 +13,7 @@
 #            and the tools run, D-1872)
 #
 # The charmc links are built at -O2 (D-1872: an -O2 link builds HEAD in about half the time); the Python seed's
-# charmc at its own build.py's -O0.  A deterministic charmc's output does not depend on its own level.
+# charmc at its own build.py's -O0 (on macOS -O2: see below).  A deterministic charmc's output does not depend on its own level.
 #
 # Prints `chain: HEAD charmc OUT/head/<hash>/charmc` last.  Links are cached in
 # LINKS/<commit>/charmc (the seed) and LINKS/<commit>-O2/charmc (a tag never changes), LINKS being
@@ -40,6 +40,8 @@ done
 case $level in O0|O2|Os) ;; *) echo "chain: --level takes O0, O2 or Os" >&2; exit 2 ;; esac
 tmo=$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(1800 * s) }')  # a hang guard (D-1478)
 scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --}
+# no systemd (macOS): no scope unless CHARMI_BOOTSTRAP_SCOPE names one
+if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && ! command -v systemd-run >/dev/null 2>&1; then scope=""; fi
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd)
 chain=$ROOT/bootstrap/chain.txt
@@ -51,6 +53,37 @@ extract() {
     rm -rf "$2"
     mkdir -p "$2" || return 1
     git -C "$ROOT" archive "$1" | tar -x -C "$2"
+}
+
+# macOS (ld64, decisions D-383): every link's charmc/charmi.toml asks for the GNU-only `-Wl,--build-id=none`
+# (D-1363; Mach-O has no build-id note, and ld64's LC_UUID is already a hash of the output), which ld64 refuses,
+# and the seed's tools/llvm_config.py prints GNU-only link words.  On Darwin the extracted trees get the flag
+# left out (and lsp/io.charmi's errno fixed, below) and the seed gets HEAD's llvm_config.py; HEAD is built from a
+# copy of charmc/ with the flag left out.
+darwin=""
+[ "$(uname -s)" = Darwin ] && darwin=1
+# Also on Darwin: the seed and HEAD are built at -O2 even when -O0 is asked for (the links always are).  At -O0 AArch64 LLVM selects instructions with
+# GlobalISel, which falls back to SelectionDAG for some functions, and on Darwin the two disagree about where the
+# pieces of a first-class aggregate argument go on the stack (GlobalISel packs them, SelectionDAG does not), so a
+# call between a GlobalISel function and a SelectionDAG one passes garbage (seen as `[0] ** 20` failing to type
+# check in charmc-seed-2's build).  The seed (llvmlite) and the links' std.llvm cannot be told otherwise; -O2 never
+# uses GlobalISel.  HEAD's std.llvm turns GlobalISel off itself (`-global-isel=0`), so that -O2 HEAD then
+# rebuilds HEAD at the level asked for.
+seed_level=O0
+head_level=$level
+if [ -n "$darwin" ]; then
+    seed_level=O2
+    [ "$level" != O0 ] || head_level=O2
+fi
+drop_build_id() {
+    sed -e 's/^link_args = \["-Wl,--build-id=none"\]$/link_args = []/' "$1/charmi.toml" > "$1/charmi.toml.mac" &&
+        mv "$1/charmi.toml.mac" "$1/charmi.toml"
+}
+# The links' charmc/src/lsp/io.charmi calls glibc's `__errno_location` (macOS: `__error`) on every OS.
+darwin_patch() {
+    drop_build_id "$1/charmc" || return 1
+    f=$1/charmc/src/lsp/io.charmi
+    [ ! -f "$f" ] || { sed -e 's/__errno_location()/__error()/g' "$f" > "$f.mac" && mv "$f.mac" "$f"; }
 }
 
 # Links are cached in CHARMI_CHAIN_LINKS (default ~/.cache/charmi-chain/links, D-1872: every checkout on the
@@ -69,17 +102,22 @@ for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
     [ -n "$first" ] || d=$d-$link_level
     if [ ! -x "$d/charmc" ]; then
         exec 8>"$d.lock"
-        flock 8
+        # flock(1) is util-linux; without it (macOS) worktrees sharing a links directory are not serialised
+        if command -v flock >/dev/null 2>&1; then flock 8; fi
     fi
     if [ -x "$d/charmc" ]; then
         echo "chain: $ref ($sha) cached"
     else
         src=$d/src
         extract "$ref" "$src" || { echo "chain: cannot extract $ref" >&2; exit 1; }
+        if [ -n "$darwin" ]; then
+            darwin_patch "$src" || exit 1
+            [ -z "$first" ] || cp "$ROOT/tools/llvm_config.py" "$src/tools/llvm_config.py" || exit 1
+        fi
         t0=$(date +%s)
         if [ -n "$first" ]; then
-            # the Python seed: its own charmi0 builds its own charmc (8b's build.py, -O0)
-            (cd "$src" && LC_ALL=C TZ=UTC $scope timeout "$tmo" uv run --quiet python tests/charmc/build.py) \
+            # the Python seed: its own charmi0 builds its own charmc (8b's build.py, -O0; -O2 on macOS)
+            (cd "$src" && CHARMC_OPT=-$seed_level LC_ALL=C TZ=UTC $scope timeout "$tmo" uv run --quiet python tests/charmc/build.py) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: charmi0 failed to build charmc" >&2; exit 1; }
             built=$(grep -o 'build/charmc/[0-9a-f]*/charmc' "$d/build.log" | tail -1)
             cp "$src/$built" "$d/charmc.part" || exit 1
@@ -107,10 +145,29 @@ if [ -x "$h/charmc" ]; then
 else
     mkdir -p "$h" || exit 2
     t0=$(date +%s)
+    cdir=$ROOT/charmc
+    if [ -n "$darwin" ]; then
+        cdir=$h/src
+        rm -rf "$cdir" && mkdir -p "$cdir" && cp -R "$ROOT/charmc/src" "$ROOT/charmc/testdata" "$ROOT/charmc/charmi.toml" "$cdir/" &&
+            drop_build_id "$cdir" || exit 1
+    fi
     # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
-        LC_ALL=C TZ=UTC "$prev" build src/main.charmi "-$level" --stdlib "$ROOT/std" -o "$h/charmc.part" $link_words) \
+    (cd "$cdir" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+        LC_ALL=C TZ=UTC "$prev" build src/main.charmi "-$head_level" --stdlib "$ROOT/std" -o "$h/charmc.part" $link_words) \
         > "$h/build.log" 2>&1 || { cat "$h/build.log" >&2; echo "chain: the last link failed to build HEAD" >&2; exit 1; }
+    if [ -n "$darwin" ]; then
+        # That -O2 HEAD (from the copy) builds HEAD again from charmc/ at the level asked for, as stage 2 of
+        # scripts/bootstrap.sh would: ./ci.sh --bootstrap compares the two.
+        # (Written as `charmc`: ld64's ad-hoc signature names the file, so `charmc.part` would differ.)
+        rm -rf "$cdir" "$h/part"
+        mv "$h/charmc.part" "$h/charmc.pre" && mkdir "$h/part" || exit 1
+        # shellcheck disable=SC2086
+        (cd "$ROOT/charmc" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+            LC_ALL=C TZ=UTC "$h/charmc.pre" build src/main.charmi "-$level" --stdlib "$ROOT/std" -o "$h/part/charmc" \
+            $link_words) >> "$h/build.log" 2>&1 ||
+            { cat "$h/build.log" >&2; echo "chain: HEAD failed to build itself" >&2; exit 1; }
+        mv "$h/part/charmc" "$h/charmc.part" && rm -rf "$h/charmc.pre" "$h/part" || exit 1
+    fi
     mv "$h/charmc.part" "$h/charmc"
     echo "chain: HEAD built in $(($(date +%s) - t0)) s"
     # keep the three newest HEAD builds

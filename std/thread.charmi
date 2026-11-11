@@ -14,12 +14,16 @@
 // `Send`, holds no reference and is not `never` (D-360).  `stack_size` is
 // `comptime` because P007 checks each spawn site's closure call tree, plus
 // the trampoline and the `run` frame holding the closure, against it (spec
-// 5.5).  `launch` maps each thread's stack itself, a guard page below it
-// (`pthread_attr_setstack`, as the program's start-up does for the main
-// thread, D-458), so its bounds are exact on every C library; `join` unmaps
-// it.  The thread starts in one C trampoline (`@thread_start`, which sets
-// the thread's `@recursive` stack limit from the stack's lowest address,
-// D-336, D-458) that calls the packet's `run` through a function pointer.
+// 5.5).  On Linux `launch` maps each thread's stack itself, a guard page
+// below it (`pthread_attr_setstack`, as the program's start-up does for the
+// main thread, D-458), so its bounds are exact on every C library; `join`
+// unmaps it.  On macOS libpthread still runs on a thread's stack after
+// `pthread_join` returns, so pthread allocates it
+// (`pthread_attr_setstacksize`) and its bounds come from
+// `pthread_get_stackaddr_np` (D-2006).  The thread starts in one C
+// trampoline (`@thread_start`, which sets the thread's `@recursive` stack
+// limit from the stack's lowest address, D-336, D-458) that calls the
+// packet's `run` through a function pointer.
 
 import std.heap
 import std.mem
@@ -54,7 +58,8 @@ const Start = struct {
     size: usize,
     align: usize,
     // The thread's stack (`launch`): the mapping (a guard page, then the
-    // stack) and its length; 0 before the thread starts.
+    // stack) and its length; 0 before the thread starts, and where pthread
+    // allocated the stack (macOS, D-2006).
     map: usize,
     map_len: usize,
 
@@ -98,15 +103,17 @@ fn Packet(comptime F: type) type {
 
 // The trampoline every thread starts in.  The `@recursive` limit is set
 // from the stack `launch` mapped: its lowest usable address is one page
-// above the mapping (D-458).
+// above the mapping (D-458); or from pthread's own stack (macOS, D-2006).
 @thread_start
 extern "c" fn thread_main(arg: ?*mut u8) ?*mut u8 {
     if arg is Some(p) {
         // SAFETY: `arg` is the `Start` record `launch` passed.
         let st = unsafe { @bit_cast(*mut Start, p).read() }
-        // SAFETY: the stack's lowest usable address, which `launch`
-        // made readable and writable up to this thread's stack pointer.
-        unsafe { set_stack_low(st.map +% sys.page_size()) }
+        let low = if st.map != 0 { st.map +% sys.page_size() } else { sys.pthread_stack_low() }
+        // SAFETY: the stack's lowest usable address, which `launch` made
+        // (or pthread made) readable and writable up to this thread's stack
+        // pointer.
+        unsafe { set_stack_low(low) }
         let run = st.run
         run(st.packet)
     }
@@ -144,31 +151,41 @@ fn stack_bytes(stack_size: usize) usize {
     n
 }
 
-// Starts a thread running `run(packet)` with the `Start` at `start`, on a
-// stack this function maps: a `PROT_NONE` guard page, then `stack_bytes`
-// readable and writable ones, given to the thread with
-// `pthread_attr_setstack` (D-458); the thread id, or the errno.
-// SAFETY: `start` points to a `Start` that stays valid until the thread ends
-unsafe fn launch(start: *mut Start, stack_size: usize) i32!u64 {
+// Gives the thread of attribute object `ap` a stack this function maps: a
+// `PROT_NONE` guard page, then `total` readable and writable bytes, with
+// `pthread_attr_setstack` (D-458), recorded in `start` for `join`; 0 or
+// the errno.
+// SAFETY: `ap` is an initialized `pthread_attr_t`; `start` is valid
+unsafe fn map_stack(start: *mut Start, ap: *mut u8, total: usize) i32 {
     let page = sys.page_size()
-    let total = stack_bytes(stack_size)
     let len = total.saturating_add(page)
     let base = match sys.map_pages(len) {
         Some(b) => b,
-        None => return Err(sys.ENOMEM),
+        None => return sys.ENOMEM,
     }
     // SAFETY: the first page of the fresh mapping holds nothing.
     if not unsafe { sys.protect_none(base, page) } {
         let e = sys.errno()
         // SAFETY: the mapping just made, unused.
         unsafe { sys.unmap_pages(base, len) }
-        return Err(e)
+        return e
     }
     // SAFETY: reading a pointer's bits is defined; `start` is valid.
     unsafe {
         (*start).map = @bit_cast(usize, base)
         (*start).map_len = len
     }
+    // SAFETY: the caller's guarantee; the stack is the mapping's pages
+    // above the guard, a page multiple.
+    unsafe { sys.pthread_attr_setstack(ap, base.add(page), total) }
+}
+
+// Starts a thread running `run(packet)` with the `Start` at `start`, on a
+// stack of `stack_bytes`: mapped here on Linux (`map_stack`), allocated by
+// pthread on macOS (D-2006); the thread id, or the errno.
+// SAFETY: `start` points to a `Start` that stays valid until the thread ends
+unsafe fn launch(start: *mut Start, stack_size: usize) i32!u64 {
+    let total = stack_bytes(stack_size)
     var attr: [8]u64 = [0] ** 8
     // SAFETY: `attr` is a writable `pthread_attr_t` (at most 64 bytes).
     let ap = unsafe { @bit_cast(*mut u8, &mut attr as *mut [8]u64) }
@@ -176,9 +193,14 @@ unsafe fn launch(start: *mut Start, stack_size: usize) i32!u64 {
     var rc = unsafe { sys.pthread_attr_init(ap) }
     var tid: u64 = 0
     if rc == 0 {
-        // SAFETY: an initialized attribute object; the stack is the
-        // mapping's pages above the guard, a page multiple.
-        rc = unsafe { sys.pthread_attr_setstack(ap, base.add(page), total) }
+        rc = if sys.THREAD_STACK_MAPPED {
+            // SAFETY: an initialized attribute object; the caller's `start`.
+            unsafe { map_stack(start, ap, total) }
+        } else {
+            // SAFETY: an initialized attribute object; `total` is a page
+            // multiple, at least the system's minimum.
+            unsafe { sys.pthread_attr_setstacksize(ap, total) }
+        }
         if rc == 0 {
             // SAFETY: `thread_main` takes the `Start` the caller keeps valid.
             rc = unsafe {

@@ -31,6 +31,7 @@ import array
 import contextlib
 import fcntl
 import os
+import sys
 import termios
 import threading
 import time
@@ -95,7 +96,12 @@ def acquire(low: bool = False) -> None:
 
 
 def _free(fd: int) -> int:
-    """The tokens in the pipe now."""
+    """The tokens in the pipe now.  macOS's FIONREAD on a named pipe is
+    always 0, whatever it holds (a low take would then wait forever):
+    there every look counts one free token, and the non-blocking read
+    decides."""
+    if sys.platform == "darwin":
+        return 1
     buf = array.array("i", [0])
     fcntl.ioctl(fd, termios.FIONREAD, buf)
     return buf[0]

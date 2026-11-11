@@ -278,7 +278,8 @@ class TripleTests(unittest.TestCase):
                 self.assertRegex(r.stderr, r"error\[D00[25]\]")
 
     def test_test_target_flags(self):
-        r = charmi0(["test", os.path.join(REPO, "std", "target.charmi"), "--target", "aarch64-apple-darwin"])
+        foreign = "x86_64-linux-gnu" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
+        r = charmi0(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs `--no-run`", r.stderr)
 

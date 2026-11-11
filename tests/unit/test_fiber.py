@@ -12,12 +12,13 @@
   and std's I/O calls carry the small measured `@stack_hint`s.
 * StressTests (performance): 1,000 fibers x 100 yields and 200 loopback
   connections at -O2 in under 5 s each, with no descriptor or mapping
-  left behind (/proc/self/fd, /proc/self/maps) and `--leak-check` clean.
+  left behind (/dev/fd, /proc/self/maps on Linux) and `--leak-check` clean.
 """
 
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -103,6 +104,15 @@ def saves(asm: tuple[str, ...], reg: str) -> tuple[bool, bool]:
     return stored, loaded
 
 
+def more_descriptors() -> None:
+    """preexec_fn: at least 1,024 descriptors (macOS's default soft limit is 256)."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+
+
 class SwitchTests(unittest.TestCase):
 
 
@@ -116,7 +126,9 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll) as f:
                 ir = f.read()
-            self.assertRegex(ir, r'@"charmi:fiber_switch" = internal constant \[70 x i8\] .*section "\.text"')
+            size = "70" if platform.machine().lower() in ("x86_64", "amd64") else "140"  # the host's switch
+            self.assertRegex(ir, r'@"charmi:fiber_switch" = internal constant \[' + size
+                             + r' x i8\] .*section "(\.text|__TEXT,__text,[a-z_,]*)"')
             depth = sorted(set(re.findall(r'@"(charmi:depth:[^"]+)"', ir)))
             self.assertEqual(len(depth), 2, depth)
             # Every function that switches loads the stack's state before the
@@ -253,7 +265,7 @@ import std.str.fmt
 
 fn fds(env: &Env) usize {
     var n: usize = 0
-    match fs.Dir.open(env.fs(), "/proc/self/fd") {
+    match fs.Dir.open(env.fs(), "/dev/fd") {
         Ok(d) => {
             var dd = d
             loop {
@@ -352,7 +364,7 @@ const N: u32 = 200
 
 fn fds(env: &Env) usize {
     var n: usize = 0
-    match fs.Dir.open(env.fs(), "/proc/self/fd") {
+    match fs.Dir.open(env.fs(), "/dev/fd") {
         Ok(d) => {
             var dd = d
             loop {
@@ -446,20 +458,27 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     errdefer l.close()
     let addr = l.local_addr()?
     let server = s.spawn(65536, fn |&mut l| () usize { accept_all(&mut l) })
-    var cs = List(JoinHandle(usize)).init(heap.page())
+    // Two waves of N / 2 clients: a listen queue holds 128 (macOS resets
+    // the connections beyond it, Linux makes them retry).
     let net_cap = env.net()
-    var i: u32 = 0
-    while i < N {
-        match s.spawn(32768, fn |net_cap, addr| () usize { client(net_cap, addr) }) {
-            Ok(h) => match cs.try_push(h) {
-                Ok(_) => {},
-                Err((_, back)) => { let _ = back.join() },
-            },
-            Err((_, f)) => { let _ = f() },
+    var got: usize = 0
+    var wave: u32 = 0
+    while wave < 2 {
+        var cs = List(JoinHandle(usize)).init(heap.page())
+        var i: u32 = 0
+        while i < N / 2 {
+            match s.spawn(32768, fn |net_cap, addr| () usize { client(net_cap, addr) }) {
+                Ok(h) => match cs.try_push(h) {
+                    Ok(_) => {},
+                    Err((_, back)) => { let _ = back.join() },
+                },
+                Err((_, f)) => { let _ = f() },
+            }
+            i += 1
         }
-        i += 1
+        got = got +% join_all(cs)
+        wave += 1
     }
-    let got = join_all(cs)
     let echoed = match server {
         Ok(h) => h.join(),
         Err((_, f)) => {
@@ -493,7 +512,7 @@ class StressTests(unittest.TestCase):
             r = charmi0(["build", src, "-O2", "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             t0 = time.monotonic()
-            out = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=60, preexec_fn=more_descriptors)
             dt = time.monotonic() - t0
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stderr, "")

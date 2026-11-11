@@ -153,7 +153,8 @@ def variant_results(cmd, target, cwd, tmp):
         exe = None
         if os.path.isdir(base):
             for name in os.listdir(base):
-                exe = os.path.join(base, name)
+                if not name.endswith(".dSYM"):  # macOS: a -g build's debug information beside it
+                    exe = os.path.join(base, name)
         results.append((Outcome(int(status), read(base + ".stdout") or "", read(base + ".stderr") or ""), exe))
     return results
 

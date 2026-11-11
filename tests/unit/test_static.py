@@ -664,6 +664,11 @@ def openssl_names() -> set[str]:
 OPENSSL = openssl_names()
 
 
+def setUpModule() -> None:
+    if not sys.platform.startswith("linux"):
+        raise unittest.SkipTest("static executables are Linux-only (decisions D-447)")
+
+
 class ProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

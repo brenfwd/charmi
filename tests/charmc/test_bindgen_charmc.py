@@ -134,6 +134,8 @@ class CommittedTests(unittest.TestCase):
         for header, args, committed in COMMITTED:
             with self.subTest(committed=committed):
                 h = header if os.path.isabs(header) else os.path.join(ROOT, header)
+                if h.startswith("/usr/include/") and not sys.platform.startswith("linux"):
+                    continue  # a Linux host's system header (macOS's SDK zlib.h differs)
                 if not os.path.isfile(h):
                     self.fail(f"{h} is missing (zlib.h: install zlib1g-dev)")
                 text, err = gen(h, args)
@@ -162,6 +164,8 @@ class Tmp(unittest.TestCase):
 
 
 @unittest.skipIf(SKIP, "CHARMI_SKIP_BINDGEN=1: the bindgen tests need libclang")
+@unittest.skipUnless(sys.platform.startswith("linux") and os.uname().machine == "x86_64",
+                     "std/llvm/c.charmi is generated against an x86-64 Linux host's glibc headers")
 class StdLlvmTests(unittest.TestCase):
     def test_std_llvm_c_is_current(self):
         """tools/gen_std_llvm.sh's bindgen run (its --allow / --block

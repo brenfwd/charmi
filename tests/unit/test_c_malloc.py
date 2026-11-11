@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -38,6 +39,8 @@ from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, make
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CM = os.path.join(REPO, "tests", "c_malloc")
 slow = unittest.skipIf(QUICK, "quick tier: the full ./ci.sh runs these")
+# a `--static` build for the host: static executables are Linux-only (decisions D-447)
+linux_host = unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (D-447)")
 
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
 
@@ -84,6 +87,7 @@ class InterfaceTests(unittest.TestCase):
                               r.stderr)
                 self.assertIn("build with `--static`", r.stderr)
 
+    @linux_host
     def test_leak_check_all_needs_charmi(self):
         for extra in (["--leak-check=all"], ["--static", "--leak-check=all"],
                       ["--static", "--c-malloc=scudo", "--leak-check=all"]):
@@ -95,6 +99,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+    @linux_host
     def test_extern_with_another_c_signature_is_t026(self):
         src = write(os.path.join(self.d, "t.charmi"), """extern "c" {
     @stack_hint(512)
@@ -108,6 +113,7 @@ pub fn main() void { let _ = unsafe { malloc(8) } }
         _, r = self.obj(["--static"], src)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    @linux_host
     def test_an_own_export_of_malloc_is_still_n002(self):
         src = write(os.path.join(self.d, "x.charmi"), """@export("malloc")
 pub fn my_malloc(n: usize) ?*mut u8 { None }
@@ -148,6 +154,7 @@ class LinkTests(unittest.TestCase):
             os.unlink(self.log)
         return r, cmd
 
+    @linux_host
     def test_the_command_is_the_same_for_both(self):
         libc = self.fake_libc()
         r1, c1 = self.link(libc, ["--c-malloc=scudo"])

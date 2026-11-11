@@ -33,9 +33,18 @@ MODES = {
     "tokens": ["check", "--emit-tokens"],
     "ast": ["check", "--emit-ast"],
     "modules": ["check", "--dump-modules"],
-    "cir": ["check", "--dump-cir=lowered"],
+    # the lowered CIR depends on the target (its C layout facts, errno, ...): the goldens' is x86-64 Linux's
+    "cir": ["check", "--dump-cir=lowered", "--target", "x86_64-unknown-linux-gnu"],
 }
 TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)  # a hang guard, scaled (D-1478)
+
+# Dumps whose diagnostics include N002's scan of the C library, which runs only on a Linux host (driver.charmi
+# check_reserved_exports): another host prints fewer errors, so they are compared on Linux only.
+LINUX_HOST_ONLY = {"cir std/heap/cexport.charmi", "cir reject/n002_export_reserved.charmi"}
+
+
+def linux_host() -> bool:
+    return sys.platform.startswith("linux")
 
 
 class Case:
@@ -131,7 +140,7 @@ def main(argv: list[str]) -> int:
             f.write("\n".join(lines) + "\n")
         print(f"golden: {len(now)} digests written")
         return 0
-    bad = [k for k, v in now.items() if k in old and old[k] != v]
+    bad = [k for k, v in now.items() if k in old and old[k] != v and not (k in LINUX_HOST_ONLY and not linux_host())]
     new = [k for k in now if k not in old]
     gone = [] if a.k else [k for k in old if k not in now]
     for k in bad:

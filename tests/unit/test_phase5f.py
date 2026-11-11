@@ -254,7 +254,7 @@ class RuntimeTests(unittest.TestCase):
     def test_open_errors(self):
         self.assertEqual(self.kind("open", "/nonexistent/charmi-5f"), "kind: NotFound")
         self.assertEqual(self.kind("write", "/tmp"), "kind: IsDirectory")
-        self.assertEqual(self.kind("open", "/etc/hostname/x"), "kind: NotDirectory")
+        self.assertEqual(self.kind("open", "/dev/null/x"), "kind: NotDirectory")
         self.assertEqual(self.kind("long"), "kind: NameTooLong")
         self.assertEqual(self.kind("nul"), "kind: InvalidInput")
         self.assertEqual(self.kind("open", "/dev/null"), "ok")

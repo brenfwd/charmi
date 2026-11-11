@@ -94,10 +94,16 @@ MALLOC_NAME = "charmi_c_malloc"
 MALLOC_PROBE = """#define _GNU_SOURCE 1
 #include <stddef.h>
 #include <stdlib.h>
-__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), 1 };
+#if defined(__GLIBC__) && (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 43))
+#define CHARMI_FREE_SIZED_LIB 0
+#else
+#define CHARMI_FREE_SIZED_LIB 1
+#endif
+__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), CHARMI_FREE_SIZED_LIB };
 """
 FREE_SIZED = "free_sized"  # C23; glibc 2.43
-CACHE_VERSION = "4"  # 3: glibc targets take the _np name only (D-517); 4: the malloc fact (D-519)
+CACHE_VERSION = "5"  # 3: glibc targets take the _np name only (D-517); 4: the malloc fact (D-519);
+# 5: free_sized only from glibc 2.43 (zig declares it for older glibc targets)
 TIMEOUT = 60  # seconds for one preprocessor run
 
 # zig's target names for the triples charmc builds (the fallback).
@@ -220,13 +226,14 @@ def malloc_of(text: str, asm: str) -> tuple[dict[str, object], str]:
     "max_align": `_Alignof(max_align_t)`}, or ({}, why)."""
     if "malloc" not in declared_functions(text):
         return {}, "the target's <stdlib.h> does not declare `malloc`"
-    vals, why = layout_of_asm(asm, MALLOC_NAME, ("max_align", "one"))
+    vals, why = layout_of_asm(asm, MALLOC_NAME, ("max_align", "lib_has_free_sized"))
     if why != "":
         return {}, why
     a = vals["max_align"]
     if a < 8 or a & (a - 1) != 0:
         return {}, f"`_Alignof(max_align_t)` is {a}, not a power of two of at least 8"
-    return {"free": FREE_SIZED if FREE_SIZED in declared_functions(text) else "free", "max_align": a}, ""
+    sized = vals["lib_has_free_sized"] != 0 and FREE_SIZED in declared_functions(text)
+    return {"free": FREE_SIZED if sized else "free", "max_align": a}, ""
 
 
 def foreign_headers(text: str, triple: str) -> str:

@@ -21,7 +21,11 @@ byte-identical: the output no longer depends on which compiler produced the comp
   its objects are not comparable with charmi0's (the divergence classes of D-470).  `charmc` links LLVM
   statically through the `--link-arg` words printed by `tools/llvm_config.py --link static`.
 * A C compiler for the link: `$CC`, else `clang`, else `cc`.  `zig cc` also works as `$CC`.
-* Verified on x86_64 Linux.  aarch64 Linux is expected to work but has not been verified; macOS is deferred.
+* Verified on x86_64 Linux and on arm64 macOS (macOS 27, Apple clang 21, Homebrew `llvm@22` found by
+  `tools/llvm_config.py`, GNU `timeout` from Homebrew coreutils; 2026-11-11).  aarch64 Linux is expected to work but
+  has not been verified.  On macOS `scripts/bootstrap_chain.sh` adapts the frozen links (no `--build-id`, `__error`
+  for errno, the links at -O2 because of an LLVM -O0 GlobalISel/SelectionDAG disagreement on Darwin; the comments
+  there say why), and the memory cap is not applied (no systemd).
 * About 8 GB of memory: the seed link (`charmi0` building the seed tree's `charmc`) peaks at 6.2 GB, and every later
   stage at 2.7-2.9 GB (-O0 or -O2).
 
