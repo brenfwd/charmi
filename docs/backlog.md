@@ -408,6 +408,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   reference against an integer constant) has no dereference help yet.  (6) T001 for a body against an inferred
   result type has no note naming the expected `fn` type it came from.  (7) `if c { fn (x) {..} } else { fn (x) {..} }`
   with no expected type cascades into a T001 between two closure types.
+- **11x unit 2 review friction (2026-11-11), deferred.**  (1) T065 for a `&T` parameter given `3` says "`&T`, but this
+  argument is `i32`": the `i32` is the defaulted literal; say "a literal has no reference" and suggest `&x`.  (2) The T065
+  wording calls a named constant (`const N = 3`) a literal; a constant is a value with a type of its own (`comptime_int`),
+  and the help should say "give it a type: `const N: u32 = 3`".  (3) A `fn(T) R` parameter is not a source of `T`
+  (`apply(x, f)` with a typed closure still needs `T`).  (4) When only some comptime arguments are given the T002 help
+  names the missing parameter but not which of the given ones was meant for which parameter.
 - **Comptime `T` from a generic struct argument** (D-1833 item 1): `xs: &mut List(T)` is not a source, so
   `sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` cannot drop `u32` (nor `Indexes`, all-or-none).  Needs a record of
   the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
