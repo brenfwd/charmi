@@ -124,7 +124,8 @@ class DocTest(unittest.TestCase):
         self.assertIn('<h3 class="member" id="Point.new">', g)
         self.assertIn('<pre class="sig"><code>pub fn sum(self: &amp;Self) i32</code></pre>', g)
         self.assertNotIn("hidden", g)
-        self.assertNotIn("secret", g)
+        # the private method `Point.secret` has no anchor or member (the nav links std.crypto.secret)
+        self.assertNotIn("Point.secret", g)
         self.assertNotIn("private_helper", g)
         # cross-links: own items, std's types, intra-doc links
         self.assertIn('<a href="std.mem.html#Allocator">Allocator</a>', g)

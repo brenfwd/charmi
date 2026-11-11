@@ -47,7 +47,7 @@ class MinecraftTest(unittest.TestCase):
             self.assertEqual(diags, [], os.path.relpath(path, ROOT))
 
     def test_hover_on_the_codec(self):
-        path = os.path.join(SRC, "mc", "net", "conn.charmi")
+        path = os.path.join(SRC, "mc", "game", "tick.charmi")
         with open(path, encoding="utf-8") as f:
             text = f.read()
         uri = uri_of(path)
