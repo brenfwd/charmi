@@ -518,8 +518,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - **`.len` without parentheses on containers** (11w item 4, D-1826): `xs.len` on `List`, `Map`, `Set`, `Deque`,
   `String`, `Str`; a read-only `prop` getter or compiler sugar for a zero-argument `len(&Self)`.  Not started.
-- **`String == "lit"` and `String` patterns** (D-1822, D-1823): sema would call `as_bytes()` on the owner (a
-  compiler-made method call; `ensure_declared` + `hfn_of` + a shared borrow of a place).  Today `s.as_str() == ..`.
+- **`String` patterns and `Str` inside composite `==`** (D-1822, D-1823): `match owned { "x" => .. }` needs the
+  scrutinee's `as_bytes()`; `ts == ("x", 1)` with `ts: (Str, u32)` and `?Str == Some("x")` need a struct case in
+  `eq_comparable` / `lower_deep_eq`.  Today `s.as_str()` / `match` on the element.
+- **11w review leftovers** (D-1827): C011 of a malformed `io.println(..)` points into std/io.charmi instead of the
+  call; N001 for `Str` could suggest `import std.str.Str`; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
+  help names the annotation).
 - **`out.println("x = {}", x)?` as a method** (D-1824): a macro method, or a `Stdout.println(Formatted)` taking
   `fmt(..)`.  Also a static `Formatted.write_to(&mut W)` with `W: io.Writer` inferred, and `String` as an
   `io.Writer` (so `io.print(&mut s, ..)` appends).

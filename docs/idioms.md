@@ -925,7 +925,8 @@ if mem.eql(u8, s, "match") { return .Match }             "let" => .Let,
 ```
 
 and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.  Both work on a `Str` too
-(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`, D-1822, D-1823); a `String` through `s.as_str()`.
+(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`, D-1822, D-1823); `==` works on a `String` too, a `match` on
+one goes through `s.as_str()`.
 
 ### S4. Own text as `String`, borrow it as `[]u8` or `Str`
 
