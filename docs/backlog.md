@@ -929,7 +929,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
 - **A corpus case with `--features`** (tests/run sidecar): the harness has no per-case flags file for package
   features; tests/charmc/test_features.py covers the behaviour (record: needs a harness change).
-## Phase 12l: remote build cache (units 1 and 2 landed; D-2090..D-2096)
+## Phase 12l: remote build cache (units 1 and 2 landed; D-2090..D-2093, D-2130..D-2132)
 
 - **Parallel prefetch** of a `build` entry's `obj` (and 12b's `check`) entries once the `build` entry is fetched, and
   **uploads in the background** awaited at exit with a time cap (today: synchronous, one curl per entry).  Not

@@ -3405,7 +3405,7 @@ use the network.  `validate` runs before a compile (cli.run_args) and again at e
 from any path is never contacted.  HTTP is one `curl -q --globoff` per request: credentials on its stdin (`-H @-`),
 the body on its stdout with the status appended (`-w "\n%{http_code}"`), killed past the 256 MiB cap.  Per-command
 counts (failures, hits, misses, bytes down / up) are `<cache>/remote-state` (`PID` and five numbers), which turns
-the remote off after two failures and feeds `charmi cache stats`.  Unit 2 (D-2094..D-2096): the line is `PID COUNTS...
+the remote off after two failures and feeds `charmi cache stats`.  Unit 2 (D-2130..D-2132): the line is `PID COUNTS...
 NONCE`, the nonce being `Settings.nonce` (the clock's nanoseconds, made once in cli.run_args), so a command that
 reuses a pid does not inherit the failure count of the last.  Every remote hit is appended to `<cache>/remote-hits`
 (`cmd TAB CWD TAB ARGS...` once per command, `hit TAB NS TAB KEY` per entry; a `build` or `check` command only is
