@@ -13,7 +13,7 @@ cd examples/dns && charmc test         # the codecs, the server over in-memory t
 
 | piece | file | std.wire / std.pipe feature |
 | --- | --- | --- |
-| `Header`, `Question`, `Record` | `src/dns/msg.charmi` | derived codecs under `Protocol { endian: .Big, prefix: .U16, .. }`; `@wire(.Bytes, prefix = .U16)` for RDATA |
+| `Header`, `Question`, `Record` | `src/dns/msg.charmi` | derived codecs under `Protocol { endian: .Big, prefix: .U16, .. }`; `@wire.field(.Bytes, prefix = .U16)` for RDATA |
 | `Flags` (QR, opcode, AA, TC, RD, RA, RCODE) | `src/dns/msg.charmi` | a custom codec that splits one `u16` into bit fields |
 | `Name` | `src/dns/name.charmi` | a custom codec whose decode reads the *whole message* (`data`): compression pointers |
 | `Compressor` | `src/dns/msg.charmi` | encode-side compression: a name ends in a pointer to an earlier occurrence of its suffix |
