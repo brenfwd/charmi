@@ -379,6 +379,55 @@ pub const Fc = linear struct {
         }
     }
 
+    /// Makes the checker a fresh one for function `fid` (as `init`), keeping
+    /// the memos, the summaries and the lists' memory: the summary pass runs
+    /// one checker over every function instead of allocating each one anew.
+    pub fn restart(self: &mut Self, fid: cir.FnId, f: Function) void {
+        self.fid = fid
+        self.f = f
+        self.summarizing = false
+        self.untracked.clear()
+        self.laundered.clear()
+        self.launder_now = false
+        self.forged_loan = NONE
+        self.kept.clear()
+        self.loans.clear()
+        self.loan_at.clear()
+        self.local_ref.clear()
+        self.deref_loans.clear()
+        self.reported.clear()
+        self.thread_refused.clear()
+        self.thread_loans.clear()
+        self.inflow.clear()
+        self.cur_block = None
+        self.ext_loan.clear()
+        self.returned_bad.clear()
+        self.fiber_stored.clear()
+        self.self_stores.clear()
+        self.self_reported.clear()
+        self.cur_loan = NONE
+        self.cur_h.clear()
+        self.cur_live.clear()
+        self.order.clear()
+        self.rpo.clear()
+        self.pstart.clear()
+        self.preds.clear()
+        self.outs_pool.clear()
+        self.outs_at.clear()
+        self.live_pool.clear()
+        self.live_at.clear()
+        self.view_report_block = None
+        self.view_params.clear()
+        self.view_param_at.clear()
+        self.ud_first.clear()
+        self.ud.clear()
+        self.ud_pool.clear()
+        self.gk_gen.clear()
+        self.gk_kill.clear()
+        self.gk_pool.clear()
+        self.unrolled_seen.clear()
+    }
+
     /// Releases the checker and hands back the memos and summaries.
     pub fn finish(self: Self) (TypeMemos, List(Summary)) {
         let Fc {
@@ -517,9 +566,9 @@ const Dep = struct {
 fn collect_local_refs(k: &mut Fc, c: &Cir) Abort!void {
     var deps = List(Dep).init(k.alloc)
     defer deps.deinit()
-    var has = List(u32).init(k.alloc)
+    var has = List(bool).init(k.alloc)
     defer has.deinit()
-    var bad = List(u32).init(k.alloc)
+    var bad = List(bool).init(k.alloc)
     defer bad.deinit()
     var ok = List(u32).init(k.alloc)
     defer ok.deinit()
@@ -531,8 +580,8 @@ fn collect_local_refs_in(
     k: &mut Fc,
     c: &Cir,
     deps: &mut List(Dep),
-    has: &mut List(u32),
-    bad: &mut List(u32),
+    has: &mut List(bool),
+    bad: &mut List(bool),
     ok: &mut List(u32),
 ) Abort!void {
     for bid in k.order.as_slice() {
@@ -540,12 +589,12 @@ fn collect_local_refs_in(
         for inst in c.inst_list(b) {
             match inst {
                 Inst.Call(call) => {
-                    if call.dest is Some(d) and d.proj.len == 0 { sadd(bad, d.local)? }
+                    if call.dest is Some(d) and d.proj.len == 0 { flag(bad, d.local)? }
                 },
                 Inst.Assign(a) => {
                     let v = a.value
                     if v is Rvalue.Ref(r) and r.mut_ and not c.has_deref(r.place) {
-                        sadd(bad, r.place.local)?
+                        flag(bad, r.place.local)?
                     }
                     let dest = a.dest
                     if dest.proj.len > 0 {
@@ -556,16 +605,16 @@ fn collect_local_refs_in(
                             },
                             None => false,
                         }
-                        if not first_deref { sadd(bad, dest.local)? }
+                        if not first_deref { flag(bad, dest.local)? }
                         continue
                     }
                     let loc = dest.local
                     let src = borrow.frame_ref_source(c, &v)
                     if src == -2 {
-                        sadd(bad, loc)?
+                        flag(bad, loc)?
                         continue
                     }
-                    sadd(has, loc)?
+                    flag(has, loc)?
                     if src >= 0 {
                         deps.push(Dep { loc: loc, src: src })?
                     } else {
@@ -582,17 +631,28 @@ fn collect_local_refs_in(
             }
         }
     }
-    for loc in has.as_slice() {
-        if shas(bad.as_slice(), loc) { continue }
-        let lk = match c.local(&k.f, loc) {
-            Some(l) => l.kind,
+    // `ok` comes out sorted: the locals in order.
+    var loc: u32 = 0
+    for h in has.as_slice() {
+        let l = loc
+        loc = loc +% 1
+        if not h or *(bad.get(l as usize) ?? &false) { continue }
+        let lk = match c.local(&k.f, l) {
+            Some(x) => x.kind,
             None => return Err(Abort.Internal),
         }
         match lk {
             LocalKind.Param => {},
-            _ => sadd(ok, loc)?,
+            _ => oom(ok.push(l))?,
         }
     }
+    // Each local's deps in program order (a counting sort by local), so the
+    // rounds below look only at a local's own deps.
+    var dstart = List(u32).init(k.alloc)
+    defer dstart.deinit()
+    var by_loc = List(u32).init(k.alloc)
+    defer by_loc.deinit()
+    group_deps(deps.as_slice(), &mut dstart, &mut by_loc)?
     var changed = true
     while changed {
         changed = false
@@ -600,8 +660,9 @@ fn collect_local_refs_in(
         while i < ok.len() {
             let loc = ok[i]
             var drop = false
-            for d in deps.as_slice() {
-                if d.loc == loc and d.src >= 0 and not shas(ok.as_slice(), d.src.truncate(u32)) {
+            for di in run_of(by_loc.as_slice(), deps_range(&dstart, loc)) {
+                let d = *(deps.get(di as usize) ?? return Err(Abort.Internal))
+                if d.src >= 0 and not shas(ok.as_slice(), d.src.truncate(u32)) {
                     drop = true
                     break
                 }
@@ -615,16 +676,86 @@ fn collect_local_refs_in(
         }
     }
     for loc in ok.as_slice() {
-        for d in deps.as_slice() {
-            if d.loc != loc { continue }
-            let first = if d.src < 0 { -1 - d.src } else { d.src }
-            if k.local_ref.insert(loc, first.truncate(u32)) is Err(_) {
-                return Err(Abort.Internal)
-            }
-            break
+        let di = *(run_of(by_loc.as_slice(), deps_range(&dstart, loc)).get(0) ?? continue)
+        let d = *(deps.get(di as usize) ?? return Err(Abort.Internal))
+        let first = if d.src < 0 { -1 - d.src } else { d.src }
+        if k.local_ref.insert(loc, first.truncate(u32)) is Err(_) {
+            return Err(Abort.Internal)
         }
     }
     Ok()
+}
+
+/// Sets `set[x]` (a flag per local), growing `set` as needed.
+fn flag(set: &mut List(bool), x: u32) Abort!void {
+    while set.len() <= (x as usize) { oom(set.push(false))? }
+    if set.get_mut(x as usize) is Some(y) {
+        *y = true
+    }
+    Ok()
+}
+
+/// The indices of `deps` grouped by local, each group in `deps` order: local
+/// `l`'s are `by_loc[dstart[l] .. dstart[l + 1]]` (a stable counting sort).
+fn group_deps(deps: []Dep, dstart: &mut List(u32), by_loc: &mut List(u32)) Abort!void {
+    var keys = List(u32).init(by_loc.alloc)
+    defer keys.deinit()
+    var n: usize = 0
+    for d in deps {
+        oom(keys.push(d.loc))?
+        if (d.loc as usize) >= n { n = (d.loc as usize) +% 1 }
+    }
+    group_by_key(keys.as_slice(), n, dstart, by_loc)
+}
+
+/// A stable counting sort: the indices of `keys` whose key is below `n`,
+/// grouped by key into `order` (appended), key `x`'s run
+/// `order[start[x] .. start[x + 1]]` (`start` gets `n + 1` offsets into `order`).
+fn group_by_key(keys: []u32, n: usize, start: &mut List(u32), order: &mut List(u32)) Abort!void {
+    let base = u32.try_from(order.len()) ?? return Err(Abort.Internal)
+    var count = List(u32).init(order.alloc)
+    defer count.deinit()
+    var x: usize = 0
+    while x <= n {
+        oom(count.push(0))?
+        x = x +% 1
+    }
+    for key in keys {
+        if (key as usize) < n and count.get_mut(key as usize) is Some(c) {
+            *c = *c +% 1
+        }
+    }
+    // `count[x]` becomes the next free slot of key `x`.
+    var at = base
+    x = 0
+    while x <= n {
+        let c = count.get_mut(x) ?? return Err(Abort.Internal)
+        oom(start.push(at))?
+        let m = *c
+        *c = at
+        at = at +% m
+        x = x +% 1
+    }
+    while order.len() < (at as usize) { oom(order.push(0))? }
+    var i: u32 = 0
+    for key in keys {
+        if (key as usize) < n {
+            let c = count.get_mut(key as usize) ?? return Err(Abort.Internal)
+            if order.get_mut(*c as usize) is Some(y) {
+                *y = i
+            }
+            *c = *c +% 1
+        }
+        i = i +% 1
+    }
+    Ok()
+}
+
+/// `by_loc`'s run of local `loc` (empty when it has no deps).
+fn deps_range(dstart: &List(u32), loc: u32) Range {
+    let a = *(dstart.get(loc as usize) ?? return cir.EMPTY)
+    let e = *(dstart.get((loc as usize) +% 1) ?? return cir.EMPTY)
+    Range { start: a, len: e -% a }
 }
 
 fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
@@ -3950,13 +4081,21 @@ fn make_cfg(k: &mut Fc, c: &Cir) Abort!void {
     var pairs = List((cir.BlockId, cir.BlockId)).init(k.alloc)
     defer pairs.deinit()
     cir.predecessors(c, &k.f, &mut pairs)?
-    for b in cir.block_ids(&k.f) {
-        k.pstart.push(u32.try_from(k.preds.len())?)?
-        for (blk, p) in pairs.as_slice() {
-            if blk == b { k.preds.push(p)? }
-        }
+    // Each block's predecessors in `pairs` order (a counting sort by block).
+    var keys = List(u32).init(k.alloc)
+    defer keys.deinit()
+    for (blk, _) in pairs.as_slice() { keys.push(blk as u32)? }
+    var at = List(u32).init(k.alloc)
+    defer at.deinit()
+    var start = List(u32).init(k.alloc)
+    defer start.deinit()
+    group_by_key(keys.as_slice(), k.rpo.len(), &mut start, &mut at)?
+    let base = u32.try_from(k.preds.len())?
+    for x in start.as_slice() { k.pstart.push(base +% x)? }
+    for i in at.as_slice() {
+        let (_, p) = *pairs.get(i as usize)?
+        k.preds.push(p)?
     }
-    k.pstart.push(u32.try_from(k.preds.len())?)?
     Ok()
 }
 
@@ -4554,28 +4693,13 @@ fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort
     })
 }
 
-/// Summarises function `fid` into `sums` (D-1720).
-fn summarize(
-    c: &Cir,
-    ts: &mut Types,
-    ds: &mut Diagnostics,
-    fid: cir.FnId,
-    memos: &mut TypeMemos,
-    sums: &mut List(Summary),
-) Abort!void {
+/// Summarises function `fid` into `k.sums` (D-1720), with the pass's checker
+/// `k` restarted for it.
+fn summarize(c: &Cir, ts: &mut Types, ds: &mut Diagnostics, k: &mut Fc, fid: cir.FnId) Abort!void {
     let f = *c.func(fid)?
-    let alloc = memos.alloc
-    let taken = mem.replace(memos, TypeMemos.init(alloc))
-    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
-    var k = Fc.init(alloc, fid, f, taken, taken_sums)
-    let r = summarize_in(&mut k, c, ts, ds)
-    let (back, back_sums) = k.finish()
-    let empty = mem.replace(memos, back)
-    empty.deinit()
-    let empty_sums = mem.replace(sums, back_sums)
-    empty_sums.deinit()
-    let sm = r?
-    if sums.get_mut(fid as usize) is Some(x) {
+    k.restart(fid, f)
+    let sm = summarize_in(k, c, ts, ds)?
+    if k.sums.get_mut(fid as usize) is Some(x) {
         *x = sm
     }
     Ok()
@@ -4885,44 +5009,78 @@ const NOTHING_ESCAPES: Summary = Summary {
 }
 
 /// Summarises the functions `members` of one strongly connected component of
-/// the call graph (their callees outside it already summarised).  A component
-/// that calls back into itself (recursion, direct or mutual) starts from
-/// `NOTHING_ESCAPES` and is summarised round by round, each summary joined
-/// with the last, until a round changes none: every summary then covers what
-/// its body does with the others' final summaries (D-1720).  Joining makes the
-/// rounds grow only, so they end (at most 2 x 64 + 2 changes per member).
+/// the call graph (their callees outside it already summarised; `s_start` /
+/// `s_list`: the direct call graph, `direct_call_graph`).  A component that calls back into itself (recursion,
+/// direct or mutual) starts from `NOTHING_ESCAPES` and is summarised round by
+/// round, each summary joined with the last, until a round changes none: every
+/// summary then covers what its body does with the others' final summaries
+/// (D-1720).  A round re-summarises only the members that call a member whose
+/// summary changed since their last run (the others would come out the same).
+/// Joining makes the rounds grow only, so they end (at most 2 x 64 + 2 changes
+/// per member).
 fn summarize_component(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     members: []u32,
     recursive: bool,
-    memos: &mut TypeMemos,
-    sums: &mut List(Summary),
+    s_start: &List(u32),
+    s_list: &List(u32),
+    k: &mut Fc,
 ) Abort!void {
     if not recursive {
-        for v in members { summarize(c, ts, ds, cir.FnId.try_from(v)?, memos, sums)? }
+        for v in members { summarize(c, ts, ds, k, cir.FnId.try_from(v)?)? }
         return Ok()
     }
     for fid in members {
-        if sums.get_mut(fid as usize) is Some(x) {
+        if k.sums.get_mut(fid as usize) is Some(x) {
             *x = NOTHING_ESCAPES
         }
     }
+    // `stale[i]`: member i has not been summarised since a callee in the
+    // component changed.
+    var stale = List(bool).init(k.alloc)
+    errdefer stale.deinit()
+    for _ in members { oom(stale.push(true))? }
     var changed = true
     while changed {
         changed = false
-        for v in members {
-            let fid = cir.FnId.try_from(v)?
-            let before = *sums.get(fid as usize)?
-            summarize(c, ts, ds, fid, memos, sums)?
-            let x = sums.get_mut(fid as usize)?
+        var i: usize = 0
+        while i < members.len {
+            let fid = cir.FnId.try_from(members[i])?
+            let s = stale.get_mut(i)?
+            i = i +% 1
+            if not *s { continue }
+            *s = false
+            let before = *k.sums.get(fid as usize)?
+            summarize(c, ts, ds, k, fid)?
+            let x = k.sums.get_mut(fid as usize)?
             let now = join_summaries(before, *x)
             *x = now
-            if not same_summary(now, before) { changed = true }
+            if same_summary(now, before) { continue }
+            changed = true
+            mark_callers_stale(s_start, s_list, members, fid as u32, &mut stale)
         }
     }
+    stale.deinit()
     Ok()
+}
+
+/// Marks stale every member of `members` that calls `fid` directly.
+fn mark_callers_stale(
+    s_start: &List(u32),
+    s_list: &List(u32),
+    members: []u32,
+    fid: u32,
+    stale: &mut List(bool),
+) void {
+    var j: usize = 0
+    for g in members {
+        if calls(s_start, s_list, g, fid) and stale.get_mut(j) is Some(y) {
+            *y = true
+        }
+        j = j +% 1
+    }
 }
 
 /// The summary pass (D-1720): the program's functions callees first, one
@@ -4964,7 +5122,56 @@ fn summarize_program(
     var used = List(bool).init(alloc)
     errdefer used.deinit()
     if not all { used_summaries(c, ts, prog, wanted.as_slice(), &s_start, &s_list, &mut used)? }
-    // components come callees first (reverse topological order)
+    // One checker for the whole pass (`Fc.restart`): it owns the memos and
+    // the summaries meanwhile.
+    // `restart` sets the checker's function before each use.
+    let no_fn = cir.FnId.try_from(0 as u32)?
+    let taken = mem.replace(memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
+    let none = cir.new_function(diagnostics.EMPTY, diagnostics.EMPTY, types.VOID, None)
+    var k = Fc.init(alloc, no_fn, none, taken, taken_sums)
+    let r = summarize_components(
+        c,
+        ts,
+        ds,
+        &mut k,
+        if all { None } else { Some(used.as_slice()) },
+        wanted.as_slice(),
+        &c_start,
+        &c_list,
+        &s_start,
+        &s_list,
+    )
+    let (back, back_sums) = k.finish()
+    let empty = mem.replace(memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(sums, back_sums)
+    empty_sums.deinit()
+    r?
+    used.deinit()
+    c_list.deinit()
+    c_start.deinit()
+    s_list.deinit()
+    s_start.deinit()
+    wanted.deinit()
+    Ok()
+}
+
+/// Summarises the components `c_start` / `c_list` (callees first, reverse
+/// topological order) of the program's functions (`wanted`) with checker `k`;
+/// `used`: the functions whose summary something reads (None: every one).
+fn summarize_components(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    k: &mut Fc,
+    used: ?[]bool,
+    wanted: []bool,
+    c_start: &List(u32),
+    c_list: &List(u32),
+    s_start: &List(u32),
+    s_list: &List(u32),
+) Abort!void {
     var ci: usize = 0
     while ci +% 1 < c_start.len() {
         let a = *(c_start.get(ci) ?? break) as usize
@@ -4975,16 +5182,12 @@ fn summarize_program(
         if not *(wanted.get(first as usize) ?? continue) { continue }
         // A function no summarised call reaches and no promise names: its
         // summary would never be read (it keeps UNKNOWN_SUMMARY).
-        if not all and members.len == 1 and not *(used.get(first as usize) ?? continue) { continue }
-        let recursive = members.len > 1 or calls_itself(&s_start, &s_list, first)
-        summarize_component(c, ts, ds, members, recursive, memos, sums)?
+        if used is Some(u) {
+            if members.len == 1 and not *(u.get(first as usize) ?? continue) { continue }
+        }
+        let recursive = members.len > 1 or calls_itself(s_start, s_list, first)
+        summarize_component(c, ts, ds, members, recursive, s_start, s_list, k)?
     }
-    used.deinit()
-    c_list.deinit()
-    c_start.deinit()
-    s_list.deinit()
-    s_start.deinit()
-    wanted.deinit()
     Ok()
 }
 
@@ -5058,9 +5261,14 @@ fn used_summaries(
 
 /// `fid` calls itself directly (an edge of the successor runs).
 fn calls_itself(s_start: &List(u32), s_list: &List(u32), fid: u32) bool {
-    let a = *(s_start.get(fid as usize) ?? return false) as usize
-    let e = *(s_start.get((fid as usize) +% 1) ?? return false) as usize
-    contains_u32(s_list.as_slice().slice(a, e) ?? return false, fid)
+    calls(s_start, s_list, fid, fid)
+}
+
+/// `f` calls `g` directly (an edge of the successor runs).
+fn calls(s_start: &List(u32), s_list: &List(u32), f: u32, g: u32) bool {
+    let a = *(s_start.get(f as usize) ?? return false) as usize
+    let e = *(s_start.get((f as usize) +% 1) ?? return false) as usize
+    contains_u32(s_list.as_slice().slice(a, e) ?? return false, g)
 }
 
 /// `x` is in the unsorted `xs`.
