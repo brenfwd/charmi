@@ -120,6 +120,15 @@ class CodeActionTest(unittest.TestCase):
     def test_before_has_four_l001(self):
         self.assertEqual(len(self.l001_lines()), 4)
 
+    def test_release_before_a_one_line_return(self):
+        acts = self.actions_at("return 0", 2)
+        titles = self.titles(acts)
+        self.assertIn("Release `b` before this `return`", titles)
+        act = acts[titles.index("Release `b` before this `return`")]
+        text, errors = self.after(act)
+        self.assertIn("    if stop {\n        b.deinit()\n        return 0 }\n", text)
+        self.assertEqual(errors.count("L001"), 3)
+
     def test_add_defer_for_a_parameter(self):
         acts = self.actions_at("fn take(b", 8)
         self.assertEqual(self.titles(acts), ["Add `defer b.deinit()`"])
@@ -143,7 +152,7 @@ class CodeActionTest(unittest.TestCase):
 
     def test_add_defer_on_an_early_return(self):
         acts = self.actions_at("return 0")
-        self.assertEqual(self.titles(acts), ["Add `defer b.deinit()`"])
+        self.assertEqual(self.titles(acts), ["Add `defer b.deinit()`", "Release `b` before this `return`"])
         text, errors = self.after(acts[0])
         self.assertIn("    let b = Buf { n: 1 }\n    defer b.deinit()\n", text)
         self.assertEqual(errors.count("L001"), 3)
