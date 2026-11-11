@@ -105,7 +105,7 @@ is a `Str` where one is expected, checked at compile time (T063); run-time bytes
 
 | Operation | `[]u8` | `Str` | `String` |
 |---|---|---|---|
-| length | `.len` | `len()` | `len()` |
+| length | `.len` | `.len` (or `len()`) | `.len` (or `len()`) |
 | bytes | itself | `as_bytes()` | `as_bytes()` |
 | view | `Str.from_utf8(b)` | `as_str()` | `as_str()` |
 | equality | `==` | `==` | `==` |

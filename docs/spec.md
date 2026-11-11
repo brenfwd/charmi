@@ -1046,7 +1046,8 @@ pub fn main(env: Env) !void {
 
 `io.println(out, "format", args..)` / `io.print` format like `fmt` (checked at compile time) and write to a writer
 reference (Phase 11w, D-1824).  Strings: a literal is a `Str` where one is expected; `==` and string patterns
-compare a `Str` by its bytes (D-1822, D-1823); `Str` and `String` share one method name per operation (D-1825).
+compare a `Str` by its bytes (D-1822, D-1823); `Str` and `String` share one method name per operation (D-1825).  `x.len` on a struct with no visible `len` field and a `len(self)` method is `x.len()`, so `xs.len` is the length of
+slices, arrays and std's containers alike (D-1828).
 
 Checkpoint 1 uses a reduced form with no std: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
 

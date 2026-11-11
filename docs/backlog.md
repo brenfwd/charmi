@@ -516,14 +516,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
 
-- **`.len` without parentheses on containers** (11w item 4, D-1826): `xs.len` on `List`, `Map`, `Set`, `Deque`,
-  `String`, `Str`; a read-only `prop` getter or compiler sugar for a zero-argument `len(&Self)`.  Not started.
 - **`String` patterns and `Str` inside composite `==`** (D-1822, D-1823): `match owned { "x" => .. }` needs the
   scrutinee's `as_bytes()`; `ts == ("x", 1)` with `ts: (Str, u32)` and `?Str == Some("x")` need a struct case in
   `eq_comparable` / `lower_deep_eq`.  Today `s.as_str()` / `match` on the element.
 - **11w review leftovers** (D-1827): C011 of a malformed `io.println(..)` points into std/io.charmi instead of the
   call; N001 for `Str` could suggest `import std.str.Str`; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
-  help names the annotation).
+  help names the annotation); LSP hover on a literal coerced to `Str` shows `&[N]u8`, and completion after `xs.` does
+  not offer `len` as a field (D-1828).
 - **`out.println("x = {}", x)?` as a method** (D-1824): a macro method, or a `Stdout.println(Formatted)` taking
   `fmt(..)`.  Also a static `Formatted.write_to(&mut W)` with `W: io.Writer` inferred, and `String` as an
   `io.Writer` (so `io.print(&mut s, ..)` appends).
