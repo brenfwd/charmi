@@ -165,7 +165,8 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
 - **Checklists.**  Every delegated task names its `- [ ]` checklist (docs/checklists/*.md); items are ticked only with
   evidence, and the report gives per-item status.
 - **One report, once.**  A subagent's final answer is its report; it does not also message it, and does not repeat it
-  when a background job wakes it later.
+  when a background job wakes it later.  Ending the turn to wait for your own background job is not a hand-back: do not
+  report then; continue the remaining steps yourself when you are woken.
 - **Monitors end with their job.**  A watcher on a log exits when the job ends (summary or crash line, or the PID); no
   bare `tail -F | grep` that outlives the agent; stop every monitor before reporting.
 - **Branch cleanup after every wave (explicitly approved by the user, 2026-11-11, standing permission for every
