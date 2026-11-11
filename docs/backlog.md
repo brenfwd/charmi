@@ -817,6 +817,27 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
 
+- From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
+  * A custom codec cannot build `Error.TooLong` (std/wire.charmi `fault` is private): examples/websocket reports an
+    over-size frame as `Invalid` with a positive length.  Export `wire.too_long(field, offset, value, max)`,
+    `wire.truncated(..)` and friends.
+  * Bit fields (`.bits(n)`): examples/dns `Flags` (QR, opcode, AA, TC, RD, RA, RCODE in one u16) and examples/websocket
+    `Frame` (FIN, RSV, opcode, MASK, 7-bit length) are custom codecs with shifts and masks.  Two demos, same need.
+  * Custom codec state: `Ctx` carries only the version, so DNS name *compression on encode* (which needs the names
+    already written) is a `Compressor` outside the codec (examples/dns `msg.charmi`).  A `Ctx` user value (`cx.user`) or
+    an `Out` that can hold codec state would put it inside.
+  * Delimiter / line framing (`Framing` kind with a delimiter and a max): examples/http parses CRLF text by hand
+    (`parse_head`, `parse_chunked`, `Session`: std.pipe's idea written again for text).
+  * A framer interface for std.pipe: a WebSocket frame's length is in its header in three forms, so `pipe.Framed` (length
+    prefix) cannot cut it; examples/websocket keeps its own buffer.  A framer that is "decode a whole frame from the front,
+    or need more" (`Frame.wire_decode` itself) would also make masking a frame layer.  The HTTP -> frames protocol switch is
+    hand-written for the same reason (`pipe.Switch` swaps byte layers only).
+  * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
+    inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
+  * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
+  * A path dependency's modules are `DEP.<file path under its src>`: examples/websocket imports the HTTP demo's
+    `src/http/parse.charmi` as `http.http.parse`.
+
 ### std.pipe follow-ups (phase 11y unit 1, 2026-11-11; D-1845 "Reviews"; owner: 11y units 2-6 as noted)
 - ~~`Reject` with the expected value; stream offsets in framer errors~~ done in unit 2b (D-1848: `Reject.Mismatch`,
   `dropped_in` / `dropped_out`).  Still open: the user's `Reject.Invalid(209)` has no expected value (a layer that wants

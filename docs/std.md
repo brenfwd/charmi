@@ -1007,6 +1007,14 @@ remaining length, protobuf's embedded messages).  A field that is present only w
 packet id when `qos > 0`) has no declarative form yet: write the message's `wire_decode` / `wire_encode` by hand with
 the primitives (docs/backlog.md "std.wire follow-ups": conditional fields).
 
+**Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
+(UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
+text parser, Content-Length and chunked bodies, keep-alive: what std.wire does not cover), `examples/websocket` (the
+frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP), and
+`examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
+
+**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` shows what a `Framing` cannot cut (a length inside the header) and keeps its own buffer.
+
 ## Stream pipelines: `std.pipe` (phase 11y)
 
 A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,
