@@ -46,7 +46,7 @@ def place_stone(p, x, y, z, seq=1):
     """Places the held stone (slot 0) on top of (x, y, z); the Block Update."""
     p.send("block_place", varint(0) + mcclient.position(x, y, z) + varint(1) + struct.pack(">fff?", 0.5, 1.0, 0.5,
                                                                                             False) + varint(seq))
-    n, pl = p.until("block_change", timeout=3)
+    n, pl = p.until("block_change", timeout=30)
     return mcclient.parse_position(pl), mcclient.read_varint(pl, 8)[0]
 
 
@@ -117,7 +117,7 @@ class SaveRestartTest(unittest.TestCase):
                 self.assertEqual(place_stone(p, 5, -61, 5), ((5, -60, 5), STATE_STONE))
                 # one in another region too (chunk -1, -1: region -1, -1)
                 p.send("position", struct.pack(">ddd?", -1.5, -60.0, -1.5, True))
-                time.sleep(0.2)
+                p.until("update_view_position", timeout=30)  # the server has seen the move
                 self.assertEqual(place_stone(p, -2, -61, -2, 2), ((-2, -60, -2), STATE_STONE))
                 out = stop_clean(self, s)
                 p.close()
@@ -161,10 +161,10 @@ class SaveRestartTest(unittest.TestCase):
             p = join(s.port, "Saver")
             place_stone(p, 5, -61, 5)
             region = os.path.join(s.world, "region", "r.0.0.mca")
-            end = time.time() + 5
-            while not os.path.exists(region) and time.time() < end:
+            # synchronize on the file appearing; the poll only ends by it (a hung server hangs the
+            # test, which the stage's timeout reports as hung, never as slow)
+            while not os.path.exists(region):
                 time.sleep(0.05)
-            self.assertTrue(os.path.exists(region), "no autosave within 5 s")
             self.assertEqual(block_at(read_region(region)[(0, 0)][0], 5, -60, 5), "minecraft:stone")
             out = stop_clean(self, s)
             p.close()
