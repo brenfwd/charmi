@@ -164,7 +164,7 @@ class ErrorTests(OptionTest):
     def test_undeclared_option_in_code(self) -> None:
         pkg = self.app(main=APP_MAIN.replace('"max_players"', '"max_playes"'))
         self.assertEqual(self.check_err(pkg),
-                         "error[D021]: option `max_playes` is not declared in charmi.toml\n"
+                         "error[D023]: option `max_playes` is not declared in charmi.toml\n"
                          " --> src/main.charmi:6:40\n"
                          "  |\n"
                          '6 |     out.println(u32, build.option(u32, "max_playes"))?\n'
@@ -176,13 +176,13 @@ class ErrorTests(OptionTest):
     def test_no_options_table(self) -> None:
         pkg = self.app('[package]\nname = "app"\n')
         err = self.check_err(pkg)
-        self.assertIn("error[D021]: option `max_players` is not declared in charmi.toml\n", err)
+        self.assertIn("error[D023]: option `max_players` is not declared in charmi.toml\n", err)
         self.assertIn("= help: add it under [options], e.g. `[options]` then `max_players = 0`\n", err)
 
     def test_wrong_type(self) -> None:
         pkg = self.app(main=APP_MAIN.replace('build.option(bool, "verbose")', 'build.option(u32, "verbose")'))
         err = self.check_err(pkg)
-        self.assertIn("error[D021]: option `verbose` is a boolean in charmi.toml, but it is read as `u32`\n", err)
+        self.assertIn("error[D023]: option `verbose` is a boolean in charmi.toml, but it is read as `u32`\n", err)
         self.assertIn("^^^ not the option's type\n", err)
         self.assertIn("= help: read it as `bool`, or change its default under [options]\n", err)
 
@@ -197,19 +197,19 @@ class ErrorTests(OptionTest):
                        .replace("println(u32", "println(u8"))
         self.assertIn("option `max_players` is 20", self.run_ok(pkg, "--option", "max_players=20") and "option `max_players` is 20")
         err = self.check_err(pkg, "--option", "max_players=300")
-        self.assertIn("error[D021]: option `max_players` is 300, which does not fit `u8`\n", err)
+        self.assertIn("error[D023]: option `max_players` is 300, which does not fit `u8`\n", err)
         self.assertIn("= help: read it as a wider integer type, or change its default under `[options]` (or `--option`)\n", err)
 
     def test_unknown_option_on_the_command_line(self) -> None:
         pkg = self.app()
         err = self.check_err(pkg, "--option", "max_playes=3")
-        self.assertIn("error[D021]: package `app` has no option `max_playes`\n", err)
+        self.assertIn("error[D023]: package `app` has no option `max_playes`\n", err)
         self.assertIn("= help: did you mean `max_players`?  options are: max_players, verbose, motd\n", err)
 
     def test_bad_value_on_the_command_line(self) -> None:
         pkg = self.app()
         err = self.check_err(pkg, "--option", "max_players=lots")
-        self.assertIn("error[D021]: `--option max_players=lots`: `max_players` is an integer, not `lots`\n", err)
+        self.assertIn("error[D023]: `--option max_players=lots`: `max_players` is an integer, not `lots`\n", err)
         self.assertIn("= help: write a whole number, e.g. `--option max_players=32`\n", err)
         err = self.check_err(pkg, "--option", "verbose=yes")
         self.assertIn("`verbose` is a boolean, not `yes`\n", err)
@@ -217,12 +217,12 @@ class ErrorTests(OptionTest):
 
     def test_option_without_a_value(self) -> None:
         err = self.check_err(self.app(), "--option", "max_players")
-        self.assertIn("error[D021]: `--option max_players` needs a value\n", err)
+        self.assertIn("error[D023]: `--option max_players` needs a value\n", err)
         self.assertIn("= help: write `--option NAME=VALUE`, e.g. `--option max_players=50`\n", err)
 
     def test_unknown_package(self) -> None:
         err = self.check_err(self.app(), "--option", "nope/max_players=1")
-        self.assertIn("error[D021]: `--option nope/max_players=1`: there is no package `nope` in this build\n", err)
+        self.assertIn("error[D023]: `--option nope/max_players=1`: there is no package `nope` in this build\n", err)
 
     def test_manifest_values(self) -> None:
         err = self.check_err(self.app(APP_TOML + "ratio = 1.5\n"))
@@ -230,6 +230,81 @@ class ErrorTests(OptionTest):
         self.assertIn("must be `true`/`false`, a whole number or a one-line string\n", err)
         err = self.check_err(self.app(APP_TOML + "1x = 1\n".replace("1x", '"1x"')))
         self.assertIn("is not a name\n", err)
+
+
+class CommandLineTests(OptionTest):
+    def test_empty_and_multiline_values(self) -> None:
+        pkg = self.app()
+        r = self.charmi_std("check", "--option", "", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("`--option` takes NAME=VALUE, not an empty text", r.stderr)
+        r = self.charmi_std("check", "--option", "motd=a\nb", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("`--option` takes one line: a value cannot contain a newline", r.stderr)
+
+    def test_usage_lists_option(self) -> None:
+        for cmd in ("build", "test", "check"):
+            r = self.charmi("help", cmd)
+            self.assertIn("--option NAME=VALUE", r.stdout + r.stderr, cmd)
+
+    def test_tree_rejects_option(self) -> None:
+        r = self.charmi("tree", "--option", "max_players=3", cwd=self.app())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--option", r.stderr)
+
+    def test_integer_default_too_large(self) -> None:
+        err = self.check_err(self.app(APP_TOML + "huge = " + "9" * 31 + "\n"))
+        self.assertIn("is an integer too large: an option's integer has at most 30 digits\n", err)
+        self.assertIn("= help: use a smaller number, or a string if it is an identifier\n", err)
+
+    def test_help_example_has_the_type_read(self) -> None:
+        for t, example in (("bool", "false"), ("u32", "0"), ("[]u8", '""')):
+            main = APP_MAIN.replace('build.option(bool, "verbose")', f'build.option({t}, "nope")' if t == "bool" else "false")
+            if t != "bool":
+                main = APP_MAIN.replace('build.option([]u8, "motd")', f'build.option({t}, "nope")') if t == "[]u8" else \
+                    APP_MAIN.replace('build.option(u32, "max_players")', f'build.option({t}, "nope")')
+            err = self.check_err(self.app('[package]\nname = "app"\n', main))
+            self.assertIn(f"then `nope = {example}`\n", err)
+
+
+class WorkspaceTests(OptionTest):
+    def test_option_goes_to_the_members_that_declare_it(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["a", "b"]\n')
+        self.write("a/charmi.toml", APP_TOML.replace('"app"', '"a"'))
+        self.write("a/src/main.charmi", APP_MAIN)
+        self.write("b/charmi.toml", '[package]\nname = "b"\n')
+        self.write("b/src/main.charmi", 'pub fn main(env: Env) !void {\n    env.finish()\n    Ok()\n}\n')
+        for args in (("--workspace",), ("-p", "a"), ("-p", "b")):
+            r = self.charmi_std("check", *args, "--option", "max_players=7", "--option", "b/zzz=1", cwd=self.work)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+        # a single package still rejects an unknown name
+        r = self.charmi_std("check", "--option", "max_playes=7", cwd=os.path.join(self.work, "a"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+
+
+class LspProfileTests(unittest.TestCase):
+    def test_profile_in_the_language_server_is_debug(self) -> None:
+        from tests.lsp.lsp_client import LspClient
+        from tests.lsp.test_packages import uri_of
+        tmp = tempfile.mkdtemp(prefix="charmi-lsp-prof-")
+        env = dict(os.environ, CHARMI_STDLIB=stand_in_std())
+        c = LspClient(env=env)
+        try:
+            os.makedirs(os.path.join(tmp, "src"))
+            with open(os.path.join(tmp, "charmi.toml"), "w") as f:
+                f.write('[package]\nname = "app"\n')
+            main = ("import std.build\n\npub fn main() i32 {\n"
+                    "    comptime if build.profile() == build.Profile.Debug { let x: u32 = true }\n    0\n}\n")
+            path = os.path.join(tmp, "src", "main.charmi")
+            with open(path, "w") as f:
+                f.write(main)
+            c.initialize()
+            uri = uri_of(path)
+            diags = c.open(uri, main)
+            self.assertEqual([d.get("code") for d in diags], ["T001"])
+        finally:
+            c.shutdown_and_exit()
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class DependencyTests(OptionTest):
@@ -244,7 +319,7 @@ class DependencyTests(OptionTest):
         self.assertEqual(self.run_ok(pkg), "false\n20\n")
         self.assertEqual(self.run_ok(pkg, "--option", "util/loud=true"), "true\n20\n")
         err = self.check_err(pkg, "--option", "loud=true")
-        self.assertIn("error[D021]: package `app` has no option `loud`\n", err)
+        self.assertIn("error[D023]: package `app` has no option `loud`\n", err)
 
 
 if __name__ == "__main__":
