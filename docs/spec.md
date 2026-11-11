@@ -533,7 +533,7 @@ fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
 
 ### 4.8 Leaks
 
-Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. There is no `Rc` in std v1; shared ownership uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.
+Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value, D-1791); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.
 
 ## 5. No panics in safe code
 
@@ -620,7 +620,7 @@ A parameter constrained by an interface (`comptime W: Writer`, 3.5) is checked i
 
 ### 6.3 Example
 
-Every container stores the allocator it was made with (user decision 2026-10-30): `init(alloc)` keeps it in the read-only `pub alloc` field, and no other method takes one. The plain `push` exists only for disposable elements (`std.mem.disposable`, 4.8) and destroys an element it cannot store; `try_push` hands it back for every `T`. A list of linear elements that are not disposable is released through `drain()`, whose last step yields an `Empty` marker that `free_empty()` frees (decisions D-241).
+Every container stores the allocator it was made with (user decision 2026-10-30): `init(alloc)` keeps it in the read-only `pub alloc` field, and no other method takes one. `xs.new_like()` is an empty container of `xs`'s type on `xs.alloc` (D-1790). The plain `push` exists only for disposable elements (`std.mem.disposable`, 4.8) and destroys an element it cannot store; `try_push` hands it back for every `T`. A list of linear elements that are not disposable is released through `drain()`, whose last step yields an `Empty` marker that `free_empty()` frees (decisions D-241).
 
 ```
 pub fn List(comptime T: type) type {
@@ -806,7 +806,7 @@ extern "c" {
 - A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type).
 - `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
 - `var s = std.thread.Scope.init(alloc)`, then `s.spawn(stack_size, f)` and `s.close()`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed, and each `ScopedHandle` (joined like a `JoinHandle`) keeps the closure's borrows alive until it is joined (decisions D-353).
-- `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
+- `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `Shared(T)` (an immutable `T` behind counted linear handles: `clone()`, `get() &T`, `deinit()` per handle, the last destroys it; `Send` and `Sync` iff `T` is both; D-1791), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
 - No async/await in v1. Servers use an event loop or thread-per-connection.
 - `std.fiber` adds stackful fibers on `std.event` instead, with no new syntax and no coloured functions. A `fiber.Scheduler` (made from an allocator and a `&time.Clock`) runs its fibers on one OS thread. A handler is plain blocking code (`conn.read(&mut buf)?`, `errdefer conn.close()`); when a `fiber.Conn` operation would block, the fiber parks on the scheduler's poller. `sched.spawn(F, stack_size, f) (SpawnError, F)!JoinHandle(R)` works like `std.thread`'s: a failed spawn hands the closure back (4.7), the stack size is checked by `P007` (5.5), and the linear `JoinHandle` must be joined. The closure may borrow, as in a scope: the handle is a view of its loans and of the scheduler, and needs no `Send` or `Sync`, because fibers switch only at I/O waits, `yield_now`, `sleep` and `join`. Cancellation is never implicit. A blocking `std.sync` or `std.thread` call in a fiber blocks its whole thread. Fibers do not exist at compile time (`C008`).
 

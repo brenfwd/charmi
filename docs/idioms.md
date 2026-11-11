@@ -582,17 +582,24 @@ also a workaround.
 csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
 
 *Write:* take the allocator from what you already have: a parameter, the context (`ck.alloc`), or the container you
-are extending (`List(u32).init(xs.alloc)`; std containers keep it in a read-only `pub alloc` field).  `main` gets
-it from `env.allocator()` (the platform's malloc, or the checking Gpa under `--leak-check`).  Use an `Arena` only
-for a batch of allocations freed together (a per-request or per-function scratch arena that is `reset`), never as
-the allocator of a whole long run (D-1360: charmc's one arena per compile kept every regrown list and scratch
-buffer until exit, 6.1 GB peak; the process allocator gives 1.27 GB).
+are extending (std containers keep it in a read-only `pub alloc` field; `xs.new_like()` is an empty container of
+`xs`'s type on it, D-1790).  `main` gets it from `env.allocator()` (the platform's malloc, or the checking Gpa under
+`--leak-check`).  Use an `Arena` only for a batch of allocations freed together (a per-request or per-function
+scratch arena that is `reset`), never as the allocator of a whole long run (D-1360: charmc's one arena per compile
+kept every regrown list and scratch buffer until exit, 6.1 GB peak; the process allocator gives 1.27 GB).
+
+```charmi
+// before: charmc/src/lsp/index.charmi:3348 (out: &mut List(u8))
+var name = List(u8).init(out.alloc)
+// after
+var name = out.new_like()
+```
 
 ```charmi
 /// Copies of `xs` ending in `x`, in a list over the same allocator.
 fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
-    var out = List(u32).init(xs.alloc)
-    defer out.deinit()
+    var out = xs.new_like()
+    errdefer out.deinit()
     out.extend_from_slice(xs.as_slice())?
     out.push(x)?
     Ok(out)
@@ -602,8 +609,8 @@ fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
 *Why:* `heap.page()` hands out whole pages from the OS per block, bypasses `--leak-check` and makes the function
 impossible to run under a test's allocator.
 
-*Awkward today:* `List(u8).init(self.alloc)` inside methods is a little long (ergonomics #8e, allocate like an
-existing value).
+*Not added:* `List(u8).init_in(self)` (any value with a `pub alloc` field) saved 3-4 characters on the common
+`init(ck.alloc)` and nothing on `init(alloc)` or `init(heap.page())`, so it was dropped (D-1790).
 
 ---
 
@@ -1293,7 +1300,7 @@ only for loop indexes and the parameters of tiny closures.
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
 | L4 | borrow fields, find-then-mutate, sub-struct | #7 closed (D-1740) |
 | L5 | long-lived data holds ids; views are short-lived | #6a `@noescape` |
-| L6 | the allocator you were given; no `heap.page()` scratch; arenas for batches | #8e |
+| L6 | the allocator you were given (`xs.new_like()`); no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
 | D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |
 | D3 | struct literals, not positional constructors | |

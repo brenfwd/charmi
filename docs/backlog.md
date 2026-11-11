@@ -540,3 +540,22 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
   Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
   the 77 `?? return Err(Abort.Internal)` sites the codemod kept (non-chain operands, closures).
+### Allocate-like and `Shared(T)` follow-ups (phase 11t, 2026-11-11; D-1790..D-1792)
+
+- A user `linear struct` is never `Sync` (D-350: only std overrides), so `Shared(MyStruct)` cannot cross threads;
+  share std containers / `String` / free types, or `Shared` per field.  A user-declarable "immutable through `&`"
+  marker (or `Sync` derived for linear structs of `Sync` parts with no raw pointers or fds) would lift it; it needs
+  a design (sockets are linear structs of an `i32` whose `&self` methods do I/O).
+- `Shared(&T)` cannot be made: `new` / `try_new` are B004 inside std (the result would borrow `alloc` and `x`),
+  reported at std/sync.charmi, not at the call.  `Shared(T)` is for owned values; a user-facing message would need
+  the B004 report to move to the call of a std function.
+- Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
+  item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
+  type (cosmetic, no codemod yet).
+- The Minecraft writer fiber still copies each payload's bytes into its `stash` under the queue lock: taking a
+  `clone()` of each `Payload` instead keeps the guard borrowed (L008 at `unlock`), because `List(u8)` holds an
+  `Allocator` view, so the clone may carry a loan of what the guard reaches (D-419's limit; tried 2026-11-11).  A
+  rule that an `Allocator` copied out of a std owner borrows nothing (it is `Sync` and outlives its blocks by
+  contract) would let the fiber take handles.  Chunk packets are encoded per player (D-415), so sharing does not
+  apply to them; a cache of encoded chunks as `Payload`s would be a separate change.
+
