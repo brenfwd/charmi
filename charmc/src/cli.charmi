@@ -21,6 +21,7 @@ import driver.Dump
 import events
 import features
 import fmt.cli
+import inputs
 import lsp.actions
 import lsp.server
 import phases
@@ -958,6 +959,20 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         if a.emit_deps_path.is_some() { return usage(ds, "`--emit-deps` needs a single FILE") }
         if a.emit_obj.is_some() { return usage(ds, "`--emit-obj` needs a single FILE") }
     }
+    if a.affected and a.affected_rev.is_none() {
+        // `--affected main`: the revision goes after an `=`.
+        for f in a.files.iter() {
+            let f0 = val(argv, *f)
+            if not mem.ends_with(u8, f0, ".charmi") {
+                return usage3(
+                    ds,
+                    "`--affected` takes its revision after an `=`: write `--affected=",
+                    f0,
+                    "` (a bare word is read as a FILE)",
+                )
+            }
+        }
+    }
     if selects(a) and a.files.len() > 0 {
         return usage(
             ds,
@@ -1859,6 +1874,9 @@ fn run_members(
     }
     if a.affected {
         let st = narrow_to_affected(env, argv, a, &mut pre, &ws, &mut chosen, out)?
+        if st == AFFECTED_NONE and is(a, "run") and not a.json {
+            diagnostics.add(&mut out.stderr, "Nothing to run: no affected package\n")?
+        }
         if st != AFFECTED_SOME { return Ok(if st == AFFECTED_NONE { 0 } else { 1 }) }
     }
     if chosen.len() == 0 {
@@ -2020,9 +2038,29 @@ fn narrow_to_affected(
         Some(t) => val(argv, t),
         None => "",
     }
+    if chosen.len() == 0 {
+        if not a.json and not a.quiet {
+            diagnostics.add(
+                &mut out.stderr,
+                "Affected: no package selected (`-p` and `--exclude` left none)\n",
+            )?
+        }
+        return Ok(AFFECTED_NONE)
+    }
     var g = affected.Dag.init()
     defer g.deinit()
     affected.build(env, pre, ws, &mut g)?
+    // The `-I` directories every member's compile searches.
+    var search = List(Text).init(heap.page())
+    defer search.deinit()
+    var real = List(u8).init(heap.page())
+    defer real.deinit()
+    for r in a.search_paths.iter() {
+        real.clear()
+        if inputs.realpath_now(val(argv, *r), &mut real) {
+            search.push(pre.text(real.as_slice())?)?
+        }
+    }
     var flags = List(bool).init(heap.page())
     defer flags.deinit()
     var reason = List(u8).init(heap.page())
@@ -2036,6 +2074,8 @@ fn narrow_to_affected(
         &g,
         rev,
         runs_tests(a),
+        search.as_slice(),
+        "`--affected`",
         &mut flags,
         &mut reason,
         &mut err,
@@ -2048,6 +2088,13 @@ fn narrow_to_affected(
     var narrowed = false
     for c in chosen.as_slice() {
         if *(flags.get(c) ?? &false) { kept.push(c)? } else { narrowed = true }
+    }
+    // Members reached that `-p` / `--exclude` left out.
+    var unselected: usize = 0
+    var m: usize = 0
+    for f in flags.as_slice() {
+        if f and not contains_index(chosen.as_slice(), m) { unselected = unselected +% 1 }
+        m = m +% 1
     }
     // The line names what the command works on: the members chosen, not all.
     var shown = List(bool).init(heap.page())
@@ -2064,6 +2111,7 @@ fn narrow_to_affected(
         ws,
         shown.as_slice(),
         if narrowed and chosen.len() < ws.members.len() { "" } else { reason.as_slice() },
+        unselected,
         &mut line,
     )?
     if a.json {
@@ -2077,7 +2125,8 @@ fn narrow_to_affected(
             }
         }
         diagnostics.add(&mut out.stdout, "]}\n")?
-    } else if not a.quiet {
+    } else {
+        // Kept under `-q`: CI reads it to see what was skipped.
         diagnostics.add(&mut out.stderr, line.as_slice())?
         diagnostics.add(&mut out.stderr, "\n")?
     }

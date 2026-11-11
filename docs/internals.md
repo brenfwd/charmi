@@ -4358,7 +4358,9 @@ becomes a `Root`, a directory the member's compile can read).  `closure` (forwar
 fixpoint) are the whole API; `charmi query` (query.charmi), `--affected` (cli.charmi `narrow_to_affected`) and
 12g's `tree --why` use it, never a copy.  Changed files come from `git` through `deps.run_git`.  Nothing below the
 package directory is guessed: a package owns its whole directory.  12a's input logs would narrow, never widen, the
-sets (D-2094).
+sets (D-2094).  `Root.dev` marks a directory reached only through a dev-dependency (it counts for `test`
+alone); `classify` also matches a member's lexical directory (a symlinked member) and the `-I` directories
+(everything).
 
 ## Seed tag (phase 8za, D-1366..D-1370; charmi0 deleted, D-1477)
 

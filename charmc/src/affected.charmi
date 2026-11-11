@@ -12,7 +12,7 @@
 // it, nested members' files included), and then every member that depends on
 // that one; a change to the root manifest, `charmi.lock` or the standard
 // library reaches everyone.  Files no compile reads (`.git`, `target/`,
-// `*.md`) reach no one.  The graph is conservative: nothing below the package
+// `.github/`) reach no one; a `.md` file may be embedded, so it counts.  The graph is conservative: nothing below the package
 // is guessed (the precise per-file sets from the build cache's input logs are
 // the next step, D-2094).
 
@@ -49,6 +49,8 @@ pub const Edge = struct {
 pub const Root = struct {
     pub member: u32,
     pub real: Text,
+    /// Reached only through a dev-dependency: it counts for `test` alone.
+    pub dev: bool,
 }
 
 /// The graph: edges in declaration order, member real paths, extra roots.
@@ -160,11 +162,13 @@ fn walk(
     from: u32,
     start: Text,
 ) Abort!void {
-    var seen = List(Text).init(heap.page())
-    defer seen.deinit()
     var work = List(Text).init(heap.page())
     defer work.deinit()
+    // Beside each directory of `work`: reached through a dev-dependency.
+    var work_dev = List(bool).init(heap.page())
+    defer work_dev.deinit()
     work.push(start)?
+    work_dev.push(false)?
     var top = true
     var mp = List(u8).init(heap.page())
     defer mp.deinit()
@@ -172,6 +176,7 @@ fn walk(
     defer buf.deinit()
     while work.len() > 0 {
         let dir = work.pop() ?? break
+        let via_dev = work_dev.pop() ?? false
         let is_top = top
         top = false
         let mt = workspace.manifest_in(ds, dir)?
@@ -204,7 +209,9 @@ fn walk(
             buf.clear()
             if inputs.realpath_now(ds.get_text(full), &mut buf) {
                 let r = ds.text(buf.as_slice())?
-                if not has_root(ds, g, from, r) { g.roots.push(Root { member: from, real: r })? }
+                if not has_root(ds, g, from, r, via_dev) {
+                    g.roots.push(Root { member: from, real: r, dev: via_dev })?
+                }
             }
         }
         for spec in specs.as_slice() {
@@ -222,21 +229,17 @@ fn walk(
                     g.edges.push(Edge {
                         from: from,
                         to: k,
-                        dev: spec.dev,
+                        dev: spec.dev or via_dev,
                         file: spec.manifest,
                         line: line
                     })?
                 },
                 None => {
-                    if spec.dev { continue }
-                    var done = false
-                    for sn in seen.as_slice() {
-                        if ds.get_text(sn) == ds.get_text(real) { done = true }
-                    }
-                    if done { continue }
-                    seen.push(real)?
-                    g.roots.push(Root { member: from, real: real })?
+                    let dv = spec.dev or via_dev
+                    if has_root(ds, g, from, real, dv) { continue }
+                    g.roots.push(Root { member: from, real: real, dev: dv })?
                     work.push(target)?
+                    work_dev.push(dv)?
                 },
             }
         }
@@ -244,9 +247,12 @@ fn walk(
     Ok()
 }
 
-fn has_root(ds: &Diagnostics, g: &Dag, member: u32, real: Text) bool {
+// `member` already has the root `real`, counted at least as widely as `dev`.
+fn has_root(ds: &Diagnostics, g: &Dag, member: u32, real: Text, dev: bool) bool {
     for r in g.roots.as_slice() {
-        if r.member == member and ds.get_text(r.real) == ds.get_text(real) { return true }
+        if r.member == member and ds.get_text(r.real) == ds.get_text(real) and (dev or not r.dev) {
+            return true
+        }
     }
     false
 }
@@ -560,8 +566,7 @@ pub fn changed_files(
 // Files no compile reads: git's own, build outputs, notes.
 fn ignorable(rel: []u8) bool {
     if mem.starts_with(u8, rel, ".git/") or mem.starts_with(u8, rel, "target/") { return true }
-    if mem.starts_with(u8, rel, ".github/") or rel == ".gitignore" { return true }
-    mem.ends_with(u8, rel, ".md")
+    mem.starts_with(u8, rel, ".github/") or rel == ".gitignore"
 }
 
 // The file `name` below `root` (`name` has no `/`).
@@ -584,6 +589,8 @@ pub fn affected(
     g: &Dag,
     rev: []u8,
     dev: bool,
+    search: []Text,
+    cmd: []u8,
     flags: &mut List(bool),
     reason: &mut List(u8),
     err: &mut List(u8),
@@ -599,12 +606,18 @@ pub fn affected(
     defer top.deinit()
     if not git(env, "rev-parse\x00--show-toplevel", root_real.as_slice(), &mut top)? or
         first_line(top.as_slice()).len == 0 {
-        refuse(
+        put(err, "error: ")?
+        put(err, cmd)?
+        put(err, " needs a git repository, and ")?
+        put(err, root_real.as_slice())?
+        put(err, " is not in one\n  = help: ")?
+        put(
             err,
-            "`--affected` needs a git repository, and ",
-            root_real.as_slice(),
-            " is not in one",
-            "run it in a clone, or build everything without `--affected`",
+            if mem.starts_with(u8, cmd, "`charmi query") {
+                "run it in a clone\n"
+            } else {
+                "run it in a clone, or build everything without `--affected`\n"
+            },
         )?
         return Ok(false)
     }
@@ -621,7 +634,7 @@ pub fn affected(
     if not changed_files(env, ds, top_real.as_slice(), base.as_slice(), &mut changed, err)? {
         return Ok(false)
     }
-    classify(env, ds, ws, g, root_real.as_slice(), changed.as_slice(), dev, flags, reason)?
+    classify(env, ds, ws, g, root_real.as_slice(), changed.as_slice(), dev, search, flags, reason)?
     Ok(true)
 }
 
@@ -634,6 +647,7 @@ pub fn classify(
     root: []u8,
     changed: []Text,
     dev: bool,
+    search: []Text,
     flags: &mut List(bool),
     reason: &mut List(u8),
 ) Abort!void {
@@ -650,6 +664,12 @@ pub fn classify(
     defer std_real.deinit()
     driver.default_stdlib(env, &mut std_dir)?
     if not inputs.realpath_now(std_dir.as_slice(), &mut std_real) { std_real.clear() }
+    // Each member's directory as the workspace spells it (a symlink is not
+    // resolved), beside `g.reals`.
+    var lexical = List(Text).init(heap.page())
+    defer lexical.deinit()
+    let root_t = ds.text(root)?
+    for m in ws.members.as_slice() { lexical.push(workspace.join_text(ds, root_t, m.rel)?)? }
     var all = false
     for ct in changed {
         let p = ds.get_text(ct)
@@ -669,16 +689,30 @@ pub fn classify(
             all = true
         }
         if ignorable(rel) { continue }
+        // A `-I` directory is searched by every member's compile.
+        for sd in search {
+            if under(p, ds.get_text(sd)) and reason.len() == 0 {
+                put(reason, "a `-I` directory changed")?
+                all = true
+            }
+        }
         // Every member whose package directory holds the file: a package
         // owns its whole directory (`@embed_file` may name any file in it,
         // nested members' too), so a root package is reached by any change
-        // below it.
+        // below it.  A member directory that is a symlink is also matched by
+        // its own place (git reports the link, not the files behind it).
         var k: u32 = 0
         for r in g.reals.as_slice() {
             if under(p, ds.get_text(r)) { set_flag(flags, k as usize, true) }
             k = k +% 1
         }
+        k = 0
+        for lex in lexical.as_slice() {
+            if under(p, ds.get_text(lex)) { set_flag(flags, k as usize, true) }
+            k = k +% 1
+        }
         for r in g.roots.as_slice() {
+            if r.dev and not dev { continue }
             if under(p, ds.get_text(r.real)) { set_flag(flags, r.member as usize, true) }
         }
     }
@@ -710,18 +744,26 @@ pub fn classify(
 }
 
 /// `Affected: 3 of 41 packages (util, http, app)` (or `all N packages (WHY)`,
-/// or `none of N packages`) into `out`, without the newline.
+/// or `none of N packages`) into `out`, without the newline; `unselected`:
+/// members reached that `-p` / `--exclude` left out.
 pub fn summary(
     ds: &Diagnostics,
     ws: &Workspace,
     flags: []bool,
     reason: []u8,
+    unselected: usize,
     out: &mut List(u8),
 ) Abort!void {
     var count: usize = 0
     for f in flags { if f { count = count +% 1 } }
     let n = ws.members.len()
     put(out, "Affected: ")?
+    if count == 0 and unselected > 0 {
+        put(out, "none of the selected packages (")?
+        put_num(out, unselected)?
+        put(out, " more affected but not selected)")?
+        return Ok()
+    }
     if count == 0 {
         put(out, "none of ")?
         put_num(out, n)?
@@ -751,6 +793,11 @@ pub fn summary(
         }
         k = k +% 1
     }
+    if unselected > 0 {
+        put(out, "; ")?
+        put_num(out, unselected)?
+        put(out, " more affected but not selected")?
+    }
     put(out, ")")
 }
 
@@ -763,7 +810,7 @@ test "under is a path prefix on a boundary" {
 }
 
 test "ignorable files" {
-    testing.expect(ignorable("README.md"))?
+    testing.expect(not ignorable("README.md"))?
     testing.expect(ignorable("target/dev/app"))?
     testing.expect(not ignorable("src/main.charmi"))?
     testing.expect(not ignorable("data/seed.txt"))?

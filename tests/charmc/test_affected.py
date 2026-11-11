@@ -153,11 +153,42 @@ class SetTests(AffectedTest):
         self.write("crates/other/src/other.charmi", "pub fn two() i32 { 9 }\n")
         self.assertEqual(self.affected(), ["top", "other"])
 
-    def test_notes_do_not_count(self) -> None:
+    def test_markdown_counts_when_a_package_holds_it(self) -> None:
+        # `@embed_file` can embed a .md file, so one inside a package counts.
         self.make_repo()
-        self.write("README.md", "changed\n")
-        self.write("crates/util/NOTES.md", "n\n")
+        self.write("README.md", "changed\n")  # at the root, which is no package
         self.assertEqual(self.affected(), [])
+        self.write("crates/util/NOTES.md", "n\n")
+        self.assertEqual(self.affected(), ["app", "util"])
+
+    def test_non_member_dev_dependency_counts_for_test_only(self) -> None:
+        self.make_repo()
+        self.write("shared/devlib/charmi.toml", '[package]\nname = "devlib"\n')
+        self.write("shared/devlib/src/devlib.charmi", "pub fn d() i32 { 0 }\n")
+        self.write("crates/other/charmi.toml",
+                   '[package]\nname = "other"\n\n[dev-dependencies]\ndevlib = { path = "../../shared/devlib" }\n')
+        self.commit("devlib")
+        self.write("shared/devlib/src/devlib.charmi", "pub fn d() i32 { 1 }\n")
+        self.assertEqual(self.affected(), [])
+        self.assertEqual(self.affected("--dev"), ["other"])
+
+    def test_search_directory_reaches_everyone(self) -> None:
+        self.make_repo()
+        self.write("shared/data.txt", "y\n")
+        r = self.charmi("check", "--affected", "-I", "shared")
+        self.assertTrue(r.stderr.startswith(
+            "Affected: all 4 packages (a `-I` directory changed)\n"), r.stderr)
+
+    def test_retargeted_symlinked_member(self) -> None:
+        self.make_repo()
+        for d in ("a", "b"):
+            self.write(f"real/{d}/charmi.toml", '[package]\nname = "lnk"\n')
+            self.write(f"real/{d}/src/lnk.charmi", "pub fn l() i32 { 0 }\n")
+        os.symlink("../real/a", os.path.join(self.work, "crates", "lnk"))
+        self.commit("link")
+        os.remove(os.path.join(self.work, "crates", "lnk"))
+        os.symlink("../real/b", os.path.join(self.work, "crates", "lnk"))
+        self.assertIn("lnk", self.affected())
 
     def test_revision_and_dirty_tree(self) -> None:
         self.make_repo()
@@ -260,7 +291,7 @@ class QueryTests(AffectedTest):
         self.assertEqual(self.charmi("query", "why", "other").stdout, want)
         r = self.charmi("query", "why", "tools", "--from", "app")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error: `tools` is not a dependency of the package asked about", r.stderr)
+        self.assertIn("error: `app` does not depend on `tools`", r.stderr)
         self.assertIn("  = help: ", r.stderr)
 
     def test_json(self) -> None:
@@ -281,6 +312,62 @@ class QueryTests(AffectedTest):
         self.assertIn("members are: app, other, tools, util", r.stderr)
         r = self.charmi("query", "why", "uti")
         self.assertIn("  = help: did you mean `util`? members are: app, other, tools, util;", r.stderr)
+        for k in range(6):
+            self.write(f"crates/p{k}/charmi.toml", f'[package]\nname = "p{k}"\n')
+        r = self.charmi("query", "rdeps", "zzz")
+        self.assertIn("  = help: the workspace has 10 members: `charmi query members` lists them;", r.stderr)
+        self.assertNotIn("members are:", r.stderr)
+
+    def test_why_swapped_arguments(self) -> None:
+        self.make_repo()
+        r = self.charmi("query", "why", "app", "--from", "util")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: `util` does not depend on `app`\n"
+                                   "  = help: `app` depends on `util`, so the arguments look swapped: "
+                                   "`charmi query why util --from app` shows that path "
+                                   "(`why NAME` takes the dependency, `--from` the dependent)\n")
+
+    def test_from_is_only_for_why(self) -> None:
+        self.make_repo()
+        r = self.charmi("query", "affected", "--from", "main")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "error: `--from` only applies to `query why`; `query affected` takes the "
+                                   "revision as an argument: `charmi query affected REV`\n"
+                                   "  = help: `charmi query --help` lists the subcommands and options\n")
+
+    def test_not_a_git_repository(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        self.write("crates/a/charmi.toml", '[package]\nname = "a"\n')
+        r = self.charmi("query", "affected")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.startswith("error: `charmi query affected` needs a git repository, and "), r.stderr)
+        self.assertTrue(r.stderr.endswith("is not in one\n  = help: run it in a clone\n"), r.stderr)
+        r = self.charmi("check", "--affected")
+        self.assertIn("help: run it in a clone, or build everything without `--affected`", r.stderr)
+
+    def test_dash_p_and_exclude_summary(self) -> None:
+        self.make_repo()
+        self.write("crates/util/src/util.charmi", "pub fn one() i32 { 3 }\n")
+        r = self.charmi("check", "--affected", "-p", "util")
+        self.assertTrue(r.stderr.startswith("Affected: 1 of 4 packages (util; 1 more affected but not selected)\n"),
+                        r.stderr)
+        r = self.charmi("check", "--affected", "-p", "tools", "--exclude", "tools")
+        self.assertEqual((r.returncode, r.stderr),
+                         (0, "Affected: no package selected (`-p` and `--exclude` left none)\n"))
+
+    def test_revision_needs_an_equals_sign(self) -> None:
+        self.make_repo()
+        r = self.charmi("check", "--affected", "main")
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith(
+            "error: `--affected` takes its revision after an `=`: write `--affected=main` (a bare word is read as a "
+            "FILE)\n"), r.stderr)
+
+    def test_run_with_nothing_affected(self) -> None:
+        self.make_repo()
+        r = self.charmi("run", "--affected")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stderr.endswith("Nothing to run: no affected package\n"), r.stderr)
 
     def test_cycle(self) -> None:
         self.make_repo()
@@ -299,7 +386,8 @@ class QueryTests(AffectedTest):
         self.assertTrue(r.stderr.startswith("error: `charmi query` needs a subcommand"))
         r = self.charmi("query", "bogus")
         self.assertEqual(r.returncode, 2)
-        self.assertTrue(r.stderr.startswith("error: unknown query `bogus`"))
+        self.assertEqual(r.stderr, "error: unknown query `bogus`\n"
+                                   "  = help: `charmi query --help` lists the subcommands and options\n")
 
 
 class RunTests(AffectedTest):
@@ -335,10 +423,10 @@ class RunTests(AffectedTest):
         self.assertNotIn("util", r.stdout + r.stderr)
         r = self.charmi("test", "--affected", "-p", "app")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Affected: none of 3 packages", r.stderr)
+        self.assertIn("Affected: none of the selected packages (1 more affected but not selected)", r.stderr)
         r = self.charmi("test", "--affected", "-q")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("Affected", r.stderr)
+        self.assertIn("Affected: 1 of 3 packages (lint)", r.stderr)  # kept under -q
 
 
 if __name__ == "__main__":
