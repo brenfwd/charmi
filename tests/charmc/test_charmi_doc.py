@@ -1,0 +1,237 @@
+"""`charmi doc` and doc examples (phase 12k unit 1, D-2082 / D-2083) from the outside.
+
+* the package's and std's site in target/doc: pages, members, signatures as
+  written, Markdown, cross-links, source line anchors, the search index;
+* everything the user wrote is HTML-escaped (doc text, string literals in
+  signatures, link URLs; `javascript:` links are text);
+* an unresolved intra-doc link is a warning with the file and line;
+* `charmi doc std`, `-o`, `--open` ($BROWSER), the refusals, `help doc`;
+* the output is the same bytes twice (no timestamps);
+* `charmi test` runs the examples, a member's too, and a failure names the line.
+
+    uv run python -m unittest tests.charmc.test_charmi_doc   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
+
+TIMEOUT = 300.0
+STD = os.path.join(ROOT, "std")
+
+GEO = '''// geo: points and distances.
+//
+// A second paragraph of the module doc.
+
+import std.mem.Allocator
+import std.testing
+
+/// A point on the grid; see [`Point.sum`] and [`dist`].
+///
+/// <script>alert(1)</script> & [bad](javascript:alert(1)) [good](https://example.com/?a=1&b=2)
+///
+/// ```
+/// let p = Point.new(1, 2)
+/// testing.expect_eq(i32, 3, p.sum())?
+/// ```
+pub const Point = struct {
+    /// The column.
+    pub x: i32,
+    pub y: i32,
+    hidden: i32,
+
+    /// Makes one.
+    ///
+    /// ```
+    /// testing.expect_eq(i32, 4, Point.new(4, 0).x)?
+    /// ```
+    pub fn new(x: i32, y: i32) Point { Point { x: x, y: y, hidden: 0 } }
+
+    /// The sum of the coordinates.
+    pub fn sum(self: &Self) i32 { self.x +% self.y }
+
+    fn secret(self: &Self) i32 { self.hidden }
+}
+
+/// The distance of `a` from the origin, along the grid.  Uses [`nowhere`].
+pub fn dist(a: Point, alloc: Allocator) i32 { a.sum() }
+
+/// A greeting with "quotes" and <tags> in its value.
+pub const GREETING: []u8 = "<b>hi</b>"
+
+fn private_helper() void {}
+'''
+
+
+class DocTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="charmi-doc-")
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.home)
+        self.pkg = os.path.join(self.tmp, "geo")
+        os.makedirs(os.path.join(self.pkg, "src"))
+        with open(os.path.join(self.pkg, "charmi.toml"), "w") as f:
+            f.write('[package]\nname = "geo"\n')
+        with open(os.path.join(self.pkg, "src", "geo.charmi"), "w") as f:
+            f.write(GEO)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def charmi(self, *args: str, cwd: str | None = None, extra: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["CHARMI_STDLIB"] = STD
+        env.pop("BROWSER", None)
+        if extra:
+            env.update(extra)
+        return subprocess.run([*_compiler.command(), *args], cwd=cwd or self.pkg, env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+
+    def page(self, *parts: str) -> str:
+        with open(os.path.join(self.pkg, "target", "doc", *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_package_site(self) -> None:
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Documented", r.stderr)
+        self.assertIn("Generated target/doc/index.html", r.stderr)
+        for p in ("index.html", "style.css", "search.js", "search-index.js", "m/geo.html", "src/geo.html",
+                  "m/std.mem.html", "m/std.collections.html"):
+            self.assertTrue(os.path.isfile(os.path.join(self.pkg, "target", "doc", p)), p)
+        index = self.page("index.html")
+        self.assertIn('<a href="m/geo.html">geo</a></td><td>points and distances.</td>', index)
+        self.assertIn("<h2>Standard library</h2>", index)
+        g = self.page("m", "geo.html")
+        # the module doc, the items and members, signatures as written
+        self.assertIn("<p>A second paragraph of the module doc.</p>", g)
+        self.assertIn('<h2 id="Point">', g)
+        self.assertIn('<h3 class="member" id="Point.x">', g)
+        self.assertIn("<p>The column.</p>", g)
+        self.assertIn('<h3 class="member" id="Point.new">', g)
+        self.assertIn('<pre class="sig"><code>pub fn sum(self: &amp;Self) i32</code></pre>', g)
+        self.assertNotIn("hidden", g)
+        self.assertNotIn("secret", g)
+        self.assertNotIn("private_helper", g)
+        # cross-links: own items, std's types, intra-doc links
+        self.assertIn('<a href="std.mem.html#Allocator">Allocator</a>', g)
+        self.assertIn('<a href="geo.html#Point.sum"><code>Point.sum</code></a>', g)
+        self.assertIn('<a href="geo.html#dist"><code>dist</code></a>', g)
+        # source links and line anchors
+        self.assertIn('href="../src/geo.html#L16"', g)
+        self.assertIn('<span id="L16">pub const Point = struct {</span>', self.page("src", "geo.html"))
+        # the example is shown
+        self.assertIn('<pre class="example"><code>let p = Point.new(1, 2)', g)
+        # the search index
+        idx = self.page("search-index.js")
+        self.assertIn('["geo.Point.new","fn","m/geo.html#Point.new"]', idx)
+        self.assertIn('["std.mem.copy","fn","m/std.mem.html#copy"]', idx)
+
+    def test_escaping(self) -> None:
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = self.page("m", "geo.html")
+        self.assertNotIn("<script>alert", g)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp;", g)
+        self.assertNotIn("javascript:", g)
+        self.assertIn('<a href="https://example.com/?a=1&amp;b=2">good</a>', g)
+        self.assertIn("pub const GREETING: []u8 = &quot;&lt;b&gt;hi&lt;/b&gt;&quot;", g)
+        self.assertNotIn("<b>hi</b>", g)
+        for name in os.listdir(os.path.join(self.pkg, "target", "doc", "m")):
+            text = self.page("m", name)
+            self.assertEqual(text.count("<script"), 2, name)  # search-index.js and search.js only
+
+    def test_unresolved_link_warns(self) -> None:
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: unresolved link to `nowhere`", r.stderr)
+        self.assertIn("--> " , r.stderr)
+        self.assertIn("geo.charmi:36", r.stderr)
+        self.assertIn("1 warning", r.stderr)
+        self.assertIn("[<code>nowhere</code>]", self.page("m", "geo.html"))
+
+    def test_deterministic(self) -> None:
+        self.assertEqual(self.charmi("doc").returncode, 0)
+        first = {}
+        for d, _, files in os.walk(os.path.join(self.pkg, "target", "doc")):
+            for f in files:
+                with open(os.path.join(d, f), "rb") as fh:
+                    first[os.path.join(d, f)] = fh.read()
+        self.assertEqual(self.charmi("doc").returncode, 0)
+        for p, data in first.items():
+            with open(p, "rb") as fh:
+                self.assertEqual(fh.read(), data, p)
+
+    def test_std_alone(self) -> None:
+        out = os.path.join(self.tmp, "stddoc")
+        r = self.charmi("doc", "std", "-o", out, cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("warning", r.stderr)
+        with open(os.path.join(out, "index.html"), encoding="utf-8") as f:
+            index = f.read()
+        self.assertIn("The Charmi standard library", index)
+        self.assertNotIn("m/geo.html", index)
+        with open(os.path.join(out, "m", "std.collections.html"), encoding="utf-8") as f:
+            coll = f.read()
+        # a type made by a `fn ... type` lists its members
+        self.assertIn('id="List.push"', coll)
+        self.assertIn('<pre class="example"><code>var xs = List(u32).init(heap.page())', coll)
+
+    def test_open_uses_browser(self) -> None:
+        log = os.path.join(self.tmp, "opened")
+        fake = os.path.join(self.tmp, "browser.sh")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\nprintf "%s" "$1" > {log}\n')
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        r = self.charmi("doc", "--open", extra={"BROWSER": fake})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(log) as f:
+            self.assertEqual(f.read(), "target/doc/index.html")
+
+    def test_refusals_and_help(self) -> None:
+        r = self.charmi("doc", cwd=self.tmp)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: `charmi doc` works on a package", r.stderr)
+        self.assertIn("= help: make a package with `charmi init`", r.stderr)
+        r = self.charmi("doc", "--bogus")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown option `--bogus`", r.stderr)
+        r = self.charmi("help", "doc")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage: charmi doc", r.stdout)
+        self.assertIn("doc [--open]", self.charmi("help").stdout)
+
+    def test_examples_run_in_charmi_test(self) -> None:
+        r = self.charmi("test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('test geo: "doc: Point (line 12)" ... ok', r.stdout)
+        self.assertIn('test geo: "doc: new (line 24)" ... ok', r.stdout)
+        # a broken example is reported at its own line and column
+        path = os.path.join(self.pkg, "src", "geo.charmi")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace("Point.new(4, 0).x)?", "Point.new(true, 0).x)?"))
+        r = self.charmi("test", "--error-format=short")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("src/geo.charmi:25:", r.stderr)
+        # `check` never sees the examples as code
+        r = self.charmi("check", "src/geo.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
