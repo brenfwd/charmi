@@ -1,5 +1,5 @@
 """The language server and `distinct` types (phase 11k, D-1700, D-1701): hover
-on the constant names the operator set, completion offers `distinct` and the
+on the constant names the operator set (and, phase 11l, the niche), completion offers `distinct` and the
 options after `distinct(.`, and the program checks clean."""
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from tests.lsp.test_features import hover_text
 PROGRAM = """\
 const NodeId = distinct u32
 const Meters = distinct(.additive) f64
+const EdgeId = distinct(.niche = u32.MAX) u32
 
 fn twice(d: Meters) Meters { d * 2.0 }
 
@@ -58,6 +59,11 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("distinct(.additive) f64", h)
         self.assertIn("scaling by the base", h)
         self.assertIn("let n: NodeId", self.hover("n == 3"))
+
+    def test_hover_on_a_niche_type(self):
+        h = self.hover("EdgeId = distinct")
+        self.assertIn("const EdgeId = distinct(.niche = u32.MAX) u32", h)
+        self.assertIn("`?EdgeId` has the size of `EdgeId` (niche)", h)
 
     def test_completion_of_options(self):
         text = PROGRAM.replace("distinct(.additive)", "distinct(.)")

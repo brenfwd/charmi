@@ -116,6 +116,46 @@ borrowed them and used `?`; that still works.
   `take_stderr`), `ExitStatus`.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
+* `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
+  `Map`, `Set` (each linear, holding the allocator it was made with).
+
+### Collections: `Arena(T, Id)` for tables that only grow (phase 11l, D-1713)
+
+An arena is a `List(T)` whose positions are typed ids.  Declare one id type
+per arena, with a niche so that "no id" is `None` at no cost:
+
+```charmi
+import std.collections.Arena
+
+const NodeId = distinct(.niche = u32.MAX) u32
+const Node = struct { name: []u8, parent: ?NodeId }   // `?NodeId` is 4 bytes
+
+const Tree = linear struct {
+    nodes: Arena(Node, NodeId),
+
+    fn deinit(self: Self) void {
+        let Tree { nodes } = self   // move the arena out of the owner, then free it
+        nodes.deinit()
+    }
+
+    fn add(self: &mut Self, name: []u8, parent: ?NodeId) AllocError!NodeId {
+        self.nodes.push(Node { name: name, parent: parent })
+    }
+
+    fn parent_name(self: &Self, id: NodeId) ?[]u8 {
+        let p = self.nodes.get(id)?.parent?
+        Some(self.nodes.get(p)?.name)
+    }
+}
+```
+
+`push(x) AllocError!Id` returns the new value's id (`OutOfMemory` also when
+`Id` has no values left: `next_id()` is `None`); `get(id) ?&T` and
+`get_mut(id) ?&mut T` are `None` only for an id the arena never handed out;
+`len`, `is_empty`, `as_slice`, `ids()` (every id in order), `iter()` (`(Id,
+&T)` pairs), `with_capacity`, `deinit`.  An id of another arena is a type
+error.  Nothing is removed: use `Slab(T)`, whose keys carry a generation,
+when values come and go.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when

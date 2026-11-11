@@ -35,6 +35,7 @@
 | `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
 | `a == b` on enums, `Option<T>`, `&[T]`; `mem::eq` / `std.mem.eql` on slices | `a == b` on enums without payloads, `?T`, slices and arrays: `o == Op.Add`, `x == Some(3)`, `s == "fn"`; enums with payloads and structs: `is` / `match`, fields, or an `eql` method |
 | newtype `struct Id(u32)` + derives; Zig `enum(u32) { _ }` | `const Id = distinct u32` (`==`, `<`, hashing); `distinct(.additive) f64` adds `+`, `-` and scaling; `distinct(.all) i64` everything; `Id.from(x)` / `id.raw()` |
+| `newtype_index!` + `IndexVec<I, T>`; `Option<NonZeroU32>` | `const NodeId = distinct(.niche = u32.MAX) u32` (`?NodeId` is 4 bytes) + `Arena(Node, NodeId)`: `let id = nodes.push(n)?`, `nodes.get(id)?` |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `let Some(x) = e else { return };` | `let Some(x) = e else { return }` (any pattern; for options `e ?? return` is shorter) |
 | `?` with `From` / thiserror `#[from]` | `@from Io(IoError)` on the variant; `@from(AllocError) OutOfMemory` for a payload-free one; then `io()?` and `Err(io_err)` lift |
@@ -119,7 +120,8 @@ pub fn main() i32 {
 - Primitives: `bool i8..i128 u8..u128 isize usize f32 f64 void never type comptime_int comptime_float`. `Range(T, lo, hi)` holds values in `[lo, hi)` and coerces to `T`.
 - Structs/enums are nominal, bound with `const`. An anonymous `struct{}` in a type position is T015 (a type fn may return `struct {..}`). Fields first, comma-separated, then `const` and `fn`; `Self` is implicit. **Every field is private outside its module unless `pub`** (N008; the spec says this only for linear types). No field defaults, no `..base`.
 - **`==`/`!=` exist for ints (and Ranges), floats, bool, raw pointers, enums without payloads, `?T`, slices, arrays and tuples of those (D-1670).** Structs and enums with payloads have none (T007): use `e is .V(_)` or `match` for enums, hand-written `eql` for structs; `<` `<=` `>` `>=` stay numbers-only (compare enums by `a as u8 < b as u8`).
-- **Distinct types (D-1700..D-1704).** `const NodeId = distinct u32` is a new nominal type (prints `NodeId`); a literal coerces (`let n: NodeId = 3`, `n == 3`), `NodeId.from(x)` / `n.raw()` convert, `as` into it is T012 (out of it widens), mixing with `u32` or another distinct type is T057. Default operators: comparison and hashing (`Map(NodeId, V)` works); `distinct(.additive) f64`: `+`, `-`, unary `-`, `d * k` / `d / k` by the base; `distinct(.all) i64`: every operator and method. Anything else is T058. Bases: integers and floats.
+- **Distinct types (D-1700..D-1704).** `const NodeId = distinct u32` is a new nominal type (prints `NodeId`); a literal coerces (`let n: NodeId = 3`, `n == 3`), `NodeId.from(x)` / `n.raw()` convert, `as` into it is T012 (out of it widens), mixing with `u32` or another distinct type is T057. Default operators: comparison and hashing (`Map(NodeId, V)` works); `distinct(.additive) f64`: `+`, `-`, unary `-`, `d * k` / `d / k` by the base; `distinct(.all) i64`: every operator and method. Anything else is T058. Bases: integers and floats. `NodeId.try_from(x) ?NodeId` enters from any integer.
+  - **Typed ids (D-1710..D-1713).** `const NodeId = distinct(.niche = u32.MAX) u32`: `u32.MAX` is never a `NodeId`, so `?NodeId` stores `None` as it (4 bytes, no tag; `==`, `is`, `??` as usual). Write `parent: ?NodeId`, never a `NONE` sentinel. The niche value as a literal, or `NodeId.from(x)` of a run-time `x` (it could be the niche), is T059: enter run-time values with `NodeId.try_from(x)` (`None` out of range or at the niche); a niche type has comparison only (no `.additive` / `.all`, T059). Arenas: `var nodes = Arena(Node, NodeId).init(alloc)`, `let id = nodes.push(n)?` (`AllocError` also when ids run out; `try_push` hands a linear value back), `nodes.get(id) ?&Node` (no `as usize`; a `TypeId` is T001), `get_mut`, `ids()`, `iter()` of `(NodeId, &Node)`, `next_id()`; `nodes.get(id)?` in a function whose error enum has `@from(None)`.
   ```
   const Meters = distinct(.additive) f64
   fn total(legs: []Meters) Meters {
@@ -335,6 +337,8 @@ pub fn main() i32 {
   }
   ```
   One variant per source type (T054); `@from(T)` needs payload `T` or none, a payload-free one a free `T`, and a tuple is no source (T055). Only `?` and `Err(..)` lift: `let c: ConnError = io_err` is T001 (wrap it: `ConnError.Io(io_err)`), and a whole `IoError!T` is not a `ConnError!T` (write `Ok(x?)`). A hand-back `(E2, T)!R` never lifts: `?` on it is L006 when `T` is linear, else T001 (use `push(x)?`, whose `AllocError` lifts, instead of `try_push(x)?`). An inferred set (`parse.Error`) cannot be named in `@from`. Hover on a `?` says what it lifts.
+- **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. A closure may return `!T` too (a fiber body `fn |out| () !void { .. }` using `?` on several error types); its set is `@type_of(f).Error`, and where a `fn(..) E!T` is expected its errors must all be `E`'s variants (T001 names the others) and `Err(.V(x))` builds `E.V(x)`. Leaving the result out (`fn (s) { .. }`) makes it exactly `E!T` instead: then `?` takes only `E`'s errors. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
+
 - **`?` on an option.** List `None` as a source of one payload-free variant, and `?` on a `?T` returns `Err(that variant)`:
   ```charmi
   import std.collections.List
@@ -347,7 +351,6 @@ pub fn main() i32 {
   }
   ```
   One `@from(None)` per enum (T054), on a variant without a payload (T055). Without the marker it is T001; `!U` (inferred) has no variant to mark, so write `?? return Err(.Missing)` there, and wherever absence means a specific error.
-- **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. A closure may return `!T` too (a fiber body `fn |out| () !void { .. }` using `?` on several error types); its set is `@type_of(f).Error`, and where a `fn(..) E!T` is expected its errors must all be `E`'s variants (T001 names the others) and `Err(.V(x))` builds `E.V(x)`. Leaving the result out (`fn (s) { .. }`) makes it exactly `E!T` instead: then `?` takes only `E`'s errors. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
 - **Guards** keep the main path unindented: `let v = r?` (errors), `let x = opt ?? return Err(.Missing)` (options), `let LoginIn.Start(s) = login_in(buf)? else { return Err(.Proto) }` (any other pattern, D-1640).
@@ -561,7 +564,7 @@ pub fn main() i32 {
 - **time**: `Duration.from_millis(..)`, `as_nanos`, `is_zero`; `env.clock().now()`, `.saturating_since(t0)`, `sleep(d)`.
 - **mem**: `AllocError { OutOfMemory }` is the only OOM signal; nothing aborts. `copy(T, d, s) MemError!void` (TooShort; use `?`), `eql(T, a, b)`, `swap`, `replace`, `index_of`. `Allocator` is a free view: `alloc(T, n)`, `create(T)`; frees are `unsafe`. **Disposable** = free, or linear with `pub fn deinit(self: Self) void` **and** `pub const DISPOSABLE = true`. `Box(T)` is linear: `new` (disposable `T`) or `try_new`, then `get`, `get_mut`, `unbox() T`, `deinit()`.
 - **heap**: `page()`; `Gpa.init(backing)?` linear: `allocator()`, `stats()`, `deinit() GpaError!void` (reports leaks); `Arena.init(b)?` linear: `reset`, `deinit`; `FixedBuffer.init(&mut buf)` affine (holds the `[]mut u8`).
-- **collections**: `List`, `Deque`, `Slab`, `PriorityQueue` (pops the least), `Map`, `Set`.
+- **collections**: `List`, `Deque`, `Slab`, `Arena(T, Id)` (append-only, typed ids; `Slab` when values are removed), `PriorityQueue` (pops the least), `Map`, `Set`.
   - Each is **linear and stores the allocator passed to `init(alloc)`** or `with_capacity(alloc, n)?`. No `new` (N004). `xs.new_like()` is an empty one of the same type on `xs.alloc` (also `String`).
   - Plain `push`/`insert` need a disposable `T` (C011 otherwise); `try_*` hand the value back.
   - `deinit`, `clear`, `truncate` need disposable elements; `deinit` is deep. For other linear `T`, drain: `let e = for t in xs.drain() {..}` then `e.free_empty()`; no `?`, `break` or `return` inside that loop (L001).
