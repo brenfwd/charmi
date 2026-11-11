@@ -10,9 +10,12 @@
 import ast
 import ast.Kind
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.Label
 import diagnostics.NONE
 import diagnostics.Severity
+import fmt.cli
+import fmt.diff
 import lsp.analysis
 import lsp.analysis.Analysis
 import lsp.documents
@@ -860,24 +863,40 @@ fn edit_start(acts: &Actions, k: usize) u32 {
     match acts.edits.get(k) { Some(e) => e.start, None => 0 }
 }
 
+/// How a check analyses an edited text: as open document `doc` of the
+/// language server (the other open documents as the overlay), or as the file
+/// `path` (`charmc fix`).
+const Reanalyze = struct {
+    srv: ?&Server,
+    doc: usize,
+    path: []u8,
+}
+
+fn analyze_edited(env: &Env, how: &Reanalyze, text: []u8, an: &mut Analysis) Abort!void {
+    match how.srv {
+        Some(srv) => server.analyze_text(env, srv, how.doc, text, an),
+        None => analysis.analyze(env, an, how.path, text, None),
+    }
+}
+
 /// Whether action `a` keeps the document's errors (and, for a quick fix,
 /// removes at least one): the document re-analysed with its edits.
 fn passes(
     env: &Env,
-    srv: &Server,
-    i: usize,
+    how: &Reanalyze,
     before: []u64,
     acts: &Actions,
     a: &Action,
     text: []u8,
 ) Abort!bool {
-    var edited = List(u8).init(srv.alloc)
+    let alloc = acts.buf.alloc
+    var edited = List(u8).init(alloc)
     errdefer edited.deinit()
     apply(acts, a, text, &mut edited)?
-    var an = Analysis.init(srv.alloc)
+    var an = Analysis.init(alloc)
     errdefer an.deinit()
-    server.analyze_text(env, srv, i, edited.as_slice(), &mut an)?
-    var after = List(u64).init(srv.alloc)
+    analyze_edited(env, how, edited.as_slice(), &mut an)?
+    var after = List(u64).init(alloc)
     errdefer after.deinit()
     error_counts(&an, &mut after)?
     var ok = true
@@ -1013,12 +1032,13 @@ pub fn on_code_action(
     errdefer before.deinit()
     error_counts(an, &mut before)?
     // The checked actions; the only fix of its diagnostic is preferred.
+    let how = Reanalyze { srv: Some(s), doc: i, path: "" }
     var ok = List(bool).init(s.alloc)
     errdefer ok.deinit()
     var k: usize = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
-        let checked = k < MAX_CHECKED and passes(env, s, i, before.as_slice(), &acts, &a, text)?
+        let checked = k < MAX_CHECKED and passes(env, &how, before.as_slice(), &acts, &a, text)?
         oom(ok.push(checked))?
         k = k +% 1
     }
@@ -1048,3 +1068,147 @@ pub fn on_code_action(
     acts.deinit()
     Ok()
 }
+
+// ---------------------------------------------------------------------------
+// `charmc fix` (D-1860 (5))
+
+/// At most this many fixes are applied to one file (each is followed by an
+/// analysis of the whole file).
+const MAX_FIXES: u32 = 200
+
+/// The machine-applicable fix of `acts`: a quick fix that is the only one of
+/// its diagnostic (one release method, one obvious edit), and passes the check.
+fn machine_applicable(
+    env: &Env,
+    how: &Reanalyze,
+    before: []u64,
+    acts: &Actions,
+    text: []u8,
+) Abort!?usize {
+    var k: usize = 0
+    while k < acts.acts.len() {
+        let a = *(acts.acts.get(k) ?? break)
+        k = k +% 1
+        if a.diag == NONE { continue }
+        var same: u32 = 0
+        for b in acts.acts.as_slice() { if b.diag == a.diag { same = same +% 1 } }
+        if same != 1 { continue }
+        if passes(env, how, before, acts, &a, text)? { return Ok(Some(k -% 1)) }
+    }
+    Ok(None)
+}
+
+/// `text` of the file `path` with every machine-applicable fix applied, one
+/// at a time and re-analysed after each, into `out`; the number applied.
+pub fn fix_text(
+    env: &Env,
+    alloc: mem.Allocator,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!u32 {
+    out.clear()
+    add(out, text)?
+    let how = Reanalyze { srv: None, doc: 0, path: path }
+    var applied: u32 = 0
+    var next = List(u8).init(alloc)
+    errdefer next.deinit()
+    while applied < MAX_FIXES {
+        var an = Analysis.init(alloc)
+        errdefer an.deinit()
+        analysis.analyze(env, &mut an, path, out.as_slice(), None)?
+        var acts = Actions.init(alloc)
+        errdefer acts.deinit()
+        collect(&an, out.as_slice(), 0, u32_of(out.len()), &mut acts)?
+        var before = List(u64).init(alloc)
+        errdefer before.deinit()
+        error_counts(&an, &mut before)?
+        let pick = machine_applicable(env, &how, before.as_slice(), &acts, out.as_slice())?
+        if pick is Some(k) and acts.acts.get(k) is Some(a) {
+            apply(&acts, a, out.as_slice(), &mut next)?
+            out.clear()
+            add(out, next.as_slice())?
+            applied = applied +% 1
+        }
+        before.deinit()
+        acts.deinit()
+        an.deinit()
+        if pick.is_none() { break }
+    }
+    next.deinit()
+    Ok(applied)
+}
+
+const FIX_USAGE: []u8 =
+    "usage: charmc fix FILE... [--dry-run]\n  apply every machine-applicable fix (decisions D-1860) to each FILE, re-checking after each;\n  --dry-run prints the unified diff instead of writing\n"
+
+/// `charmc fix FILE... [--dry-run]`: 0, or 2 for a usage error or an
+/// unreadable or unwritable file.
+pub fn fix_main(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    var dry = false
+    var files: u32 = 0
+    for a in argv {
+        if eq(a, "--dry-run") {
+            dry = true
+        } else if eq(a, "--help") or eq(a, "-h") {
+            add(stdout, FIX_USAGE)?
+            return Ok(0)
+        } else if a.len > 0 and byte(a, 0) == 45 {
+            add(stderr, "error: unknown option `")?
+            add(stderr, a)?
+            add(stderr, "`\n")?
+            add(stderr, FIX_USAGE)?
+            return Ok(2)
+        } else {
+            files = files +% 1
+        }
+    }
+    if files == 0 {
+        add(stderr, FIX_USAGE)?
+        return Ok(2)
+    }
+    let alloc = ds.alloc()
+    var status: u8 = 0
+    for path in argv {
+        if path.len == 0 or byte(path, 0) == 45 { continue }
+        var old = List(u8).init(alloc)
+        errdefer old.deinit()
+        var new = List(u8).init(alloc)
+        errdefer new.deinit()
+        var err = List(u8).init(alloc)
+        errdefer err.deinit()
+        if fmt.cli.read_file(env, path, &mut old)? != 0 {
+            add(stderr, "error: cannot read `")?
+            add(stderr, path)?
+            add(stderr, "`\n")?
+            status = 2
+        } else {
+            let n = fix_text(env, alloc, path, old.as_slice(), &mut new)?
+            if dry {
+                fmt.diff.unified(alloc, old.as_slice(), new.as_slice(), path, path, stdout)?
+            } else if n > 0 and not fmt.cli.write_atomic(env, path, new.as_slice(), &mut err)? {
+                add(stderr, "error: ")?
+                add(stderr, err.as_slice())?
+                add(stderr, "\n")?
+                status = 2
+            }
+            add(stderr, if dry { "would apply " } else { "applied " })?
+            add_count(stderr, n)?
+            add(stderr, if n == 1 { " fix to " } else { " fixes to " })?
+            add(stderr, path)?
+            add(stderr, "\n")?
+        }
+        err.deinit()
+        new.deinit()
+        old.deinit()
+    }
+    Ok(status)
+}
+
+fn add_count(out: &mut List(u8), n: u32) Abort!void { jsonrpc.put_u64(out, n as u64) }
