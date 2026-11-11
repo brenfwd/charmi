@@ -57,6 +57,22 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
   8a, `extern "c"` blocks under std/llvm/ are read as libc needs, so `--archive` reports ~830 "missing" names
   (`LLVMBuildAdd` ...) under `<unistd.h>`.  Exclude std/llvm/ (as std/sys/macos.charmi's names are) and list it apart.
 
+### Compile speed (D-1870, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
+After the comptime-name index charmc's self-check is flat: no function above 3% of the time.  Phase times (wall,
+`CHARMI_PHASE_TIMES`, load ~30 on 16 cores): sema 34.6 s, lower 31.4 s, linearity 26.6 s, ranges 11.1 s, borrow
+9.3 s, resolve 5.5 s, callgraph 1.0 s (117 s of CPU at that load, 76 s at load 13).  Libc (memmove, malloc) is about 11% of the samples and
+the kernel (page faults, munmap) about 14%: allocation churn, not one algorithm.  Left to do, measured:
+- `sema.templates.comptime_binds` / `copy_arg_spans` and five more readers scan all of `insts.inst_binds` for one
+  template symbol (the same quadratic shape as D-1870's scans): 1.6% of the self-check, 3.5% of a program with
+  2,000 generic functions.  Index `inst_binds` by symbol (three push sites: generics, templates, defaults).
+- `generics.set_comptime_params` still scans all of `insts.cparams` per template to find a replaced entry (D-1870
+  removed the two copies); a `Set(SymId)` of templates with records would make it O(1).
+- `lower.widen_all` (2.1%) and `lower.check_link_names` (1.1%): lower is 27% of the self-check; profile it with
+  call graphs (charmc has no frame pointers, so `perf record -g` gives no callers; use `--call-graph dwarf`).
+- `linearity.States` copies (`copy`, `ni`, `at`, `set_at`: about 5% together) and the fixpoints of ranges.
+- HEAD's charmc is still built by `charmc-seed-5` (about 700-800 s of CPU, the old quadratic lookups): the speed-up
+  reaches the chain build only when a new link is cut (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
+
 ### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
 
 Ranked as in the study's section 1.  Language-level first, then std, then docs.  Scheduled 2026-11-08 as Phase 11
@@ -307,11 +323,11 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Concurrent `git init` of the package mirror (no flock, D-1043); 1,000 comptime `fmt` calls check in 46 s; entry file in a later
+- Concurrent `git init` of the package mirror (no flock, D-1043); entry file in a later
   source root (resolution and N013 text); keyword directories are packages; closed stdout exits 0; s390x unknown target before the
   big-endian error; aggregate constants emitted as 3 globals; P001 help for macro-made code; `--c-malloc=charmi` collision help;
-  D013; relative `[build] llvm-libc` of a manifest; no `CHARMI_PHASE_TIMES` output (phases.charmi is not wired into the driver:
-  the cache counters and phase times of 8zb item 7 cannot be observed); T004 member note in a constructed type's const; the
+  D013; relative `[build] llvm-libc` of a manifest; no `CHARMI_PHASE_TIMES` counters (the stage times are written since
+  D-1870, but nothing calls `phases.count`, so the cache counters of 8zb item 7 cannot be observed); T004 member note in a constructed type's const; the
   printed name of an instance's error set.
 - (M4 port, 2026-11-09) With a fake LLVM-libc (tests/unit/test_static.make_fake_libc) and no / a fake OpenSSL, charmc's static link
   reports one D012 per libc symbol the libcrypto archive needs (50 errors) before it checks the OpenSSL directory; charmi0 gave

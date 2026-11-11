@@ -77,7 +77,6 @@ BASE_SECONDS = 1.8
 class BoundTests(unittest.TestCase):
 
     @performance
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): 1,000 comptime `fmt` calls check in 46 s (budget 7 s)
     def test_many_calls_in_one_function(self) -> None:
         # The checklist's bound (decisions D-253): 1,000 calls, each with its
         # own format string, in one function, checked by `charmc check`

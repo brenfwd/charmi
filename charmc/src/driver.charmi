@@ -34,6 +34,7 @@ import lexer.TokenArena
 import linearity
 import lower
 import parser
+import phases
 import project
 import project.SearchPath
 import ranges_fn
@@ -162,7 +163,9 @@ pub fn compile_file_tests(
     var res = Result.init(ds.alloc())
     errdefer res.deinit()
     res.file = file
+    start_phases(env, &mut res)?
     var ok = compile_file_stages(env, path, opts, &mut res, ds)
+    match &mut res.phases { Some(ph) => phases.flush(ph, env)?, None => {} }
     if ok is Ok(true) and not write_depfile(env, path, &res, opts, ds)? { ok = Ok(false) }
     let d = diagnostics.add(dump_out, res.dump.as_slice())
     let got = collect_tests(&res, tests)
@@ -913,6 +916,8 @@ pub const Result = linear struct {
     pub c_fact_failed: bool,
     /// The bound computed for `main` (P007).
     pub stack_bound: i128,
+    /// `CHARMI_PHASE_TIMES`: the stage timers of this compile (None: not set).
+    pub phases: ?phases.Phases,
 
     /// The source file the `parse` stage parses instead of reading the
     /// path (the language server's in-memory document, D-1453).
@@ -980,6 +985,7 @@ pub const Result = linear struct {
             needs_libm: false,
             c_fact_failed: false,
             stack_bound: 0,
+            phases: None,
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -1003,8 +1009,10 @@ pub const Result = linear struct {
             callgraph: cg,
             ir_out,
             frames,
+            phases: ph,
             ..
         } = self
+        match ph { Some(p) => p.deinit(), None => {} }
         ir_out.deinit()
         stack.frames_free(frames)
         cg.deinit()
@@ -1252,8 +1260,10 @@ pub fn run_stage(
 ) Abort!bool {
     ds.set_stage(diag_stage(name))
     let before = ds.error_count()
+    if res.phases.is_some() { phase_begin(env, res, name)? }
     // `CompileError`: the stage reported its errors and stopped.
     let r = do_stage(env, name, path, opts, res, ds)
+    match &mut res.phases { Some(ph) => phases.end(ph, env)?, None => {} }
     mark_dependency_diagnostics(res, ds)?
     let done = match r {
         Ok(d) => d,
@@ -1270,6 +1280,53 @@ pub fn run_stage(
         Err(e) => return Err(e),
     }
     Ok(done and ds.error_count() == before)
+}
+
+/// `CHARMI_PHASE_TIMES=<file>`: time this compile's stages into `res.phases` (docs/internals.md "Phase times").
+fn start_phases(env: &Env, res: &mut Result) Abort!void {
+    if env.vars().get("CHARMI_PHASE_TIMES").is_none() { return Ok() }
+    let args = env.args()
+    var argv = List([]u8).init(env.allocator())
+    var i: usize = 1
+    while i < args.len() {
+        let a = args.get(i) ?? break
+        if argv.push(a) is Err(_) {
+            argv.deinit()
+            return Err(Abort.Internal)
+        }
+        i = i +% 1
+    }
+    var ph = phases.Phases.init(env.allocator(), env.clock().now())
+    let r = phases.init(&mut ph, env, argv.as_slice())
+    argv.deinit()
+    if r is Err(e) {
+        ph.deinit()
+        return Err(e)
+    }
+    match mem.replace(?phases.Phases, &mut res.phases, Some(ph)) {
+        Some(old) => old.deinit(),
+        None => {},
+    }
+    Ok()
+}
+
+/// Starts the `CHARMI_PHASE_TIMES` timer `stage_<name>`.
+fn phase_begin(env: &Env, res: &mut Result, name: []u8) Abort!void {
+    var key = List(u8).init(env.allocator())
+    if key.extend_from_slice("stage_") is Err(_) {
+        key.deinit()
+        return Err(Abort.Internal)
+    }
+    if key.extend_from_slice(name) is Err(_) {
+        key.deinit()
+        return Err(Abort.Internal)
+    }
+    let r = match &mut res.phases {
+        Some(ph) => phases.begin(ph, env, key.as_slice()),
+        None => Ok(),
+    }
+    key.deinit()
+    r
 }
 
 /// I001 for a failure of charmc inside stage `stage`.

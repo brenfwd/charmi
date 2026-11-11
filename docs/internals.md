@@ -3286,19 +3286,23 @@ D005 at the use.
 
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
-`CHARMI_PHASE_TIMES=<file>` (`charmi0/phases.py`; read once, by
-`__main__.main`, never otherwise): every stage's `time.process_time()` is
-accumulated exclusively (`phases.begin` / `end`; a nested stage pauses
-its parent) and `main` appends one JSON line per command, `{"argv",
-"stages", "counters"}`.  Stages: `imports` (CPU before the command line is
-parsed), `parse_user` (the entry file and user modules), `parse_std`,
-`stage_<name>` (`driver.run_stage`), `cg_irbuild` / `cg_emit`.  Counters:
-`std_parses`, `std_cache_hits`, `<checker>_visits` / `_blocks` for
-`linearity`, `borrow`, `borrow_live`, `ranges_live` (fixpoint visits, not
-the reporting pass), and `ranges_rechecks` (D-288).  tests/perf/profile.py runs tests/perf/sample.txt
-with it (best of 3 per stage); tests/perf/snapshot.py records every
-program's `check` output and every run test's `--emit-llvm` sha256 under
-two hash seeds, the equivalence oracle of a performance change.
+`CHARMI_PHASE_TIMES=<file>` (charmc/src/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`
+reads it (`start_phases`; unset: no timers at all), `driver.run_stage` times each pipeline stage as `stage_<name>`
+(`phases.begin` / `end`, exclusive: a nested stage pauses its parent) and the compile appends one JSON line,
+`{"argv", "counters", "stages"}`, keys sorted.  The times are seconds of the monotonic clock (wall time, not CPU: std
+has no CPU clock, D-1040), so time a loaded host's runs with `/usr/bin/time` too.  Stages: `imports` (always 0.0),
+`stage_project`, `stage_parse` (the entry file; the other modules are parsed during `stage_resolve`),
+`stage_resolve`, `stage_sema`, `stage_lower`, `stage_linearity`, `stage_borrow`, `stage_ranges`, `stage_callgraph`,
+then for a build `stage_codegen`, `stage_stack`, `stage_object`, `stage_link`.  `counters` is empty: charmi0's
+counters (`std_parses`, the checkers' fixpoint visits, the cache hits, D-288) have no `phases.count` call in charmc
+yet (docs/backlog.md).  A self-check of charmc (D-1870, 2026-11-11):
+
+```
+cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
+```
+
+The equivalence oracle of a performance change: every corpus file's `check` output and every buildable one's
+`--emit-llvm` sha256, before and after (D-1870 lists the files), plus the bootstrap's stage 2 == stage 3.
 
 **Build cache** (charmi0's design; charmc has none, D-625, spec 8.7).  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
 (D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
