@@ -561,10 +561,19 @@ pub const Handshake = struct {
 }
 
 let h = decode(MC, Handshake, payload)?        // Error!Handshake; bytes left over are TrailingBytes
-var out = Out.init(alloc)
+var out = Out.init(env.allocator())            // any allocator; only encode allocates
 defer out.deinit()
-encode(MC, &h, &mut out)?                      // appends; out.as_slice() is the message
+encode(MC, &h, &mut out)?                      // `encode(MC, Handshake, &h, &mut out)` also works
+let bytes = out.as_slice()                     // the message
+
+match decode(MC, Handshake, bytes.slice(0, 5) ?? "") {
+    Ok(_) => {},
+    Err(e) => fmt("bad handshake: {}\n", e).write_to(w)?,   // `Handshake.host`: the input ends at byte 5 (7 more bytes needed)
+}
 ```
+
+Test inputs are byte arrays or strings: `&[0x02u8, 0xc3, 0xa9]` (the `u8` on the first element types the array) or
+`"\x03abc"`; a truncated input is `bytes.slice(0, n) ?? ""` (indexing a range is not bounds-checked away).
 
 `import std.wire.*` brings `wire` (the annotation's type), `Protocol`, `decode` and the rest into scope: an annotation
 is written with one name (`@wire`), and `import std.wire` alone binds that name to the module (D-1766).
@@ -595,7 +604,8 @@ is written with one name (`@wire`), and `import std.wire` alone binds that name 
 A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.
 Enums, optionals, arrays, lists and custom codecs (`wire_encode` / `wire_decode`) follow in unit 4 of 11q; any other
 field type, a parameter a kind does not take (`max` on an integer, `unit` on `.Bytes`), `.Rest` before the last
-field and a linear message are compile errors naming the field.
+field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path (one error, its
+span still inside std.wire until unit 4).
 
 **Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
 7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
@@ -604,7 +614,10 @@ takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarI
 `Truncated`.  `overlong` says what decode does with an encoding longer than its value needs (`0x80 0x00` for 0) or
 with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what vanilla
 Minecraft does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
-`.Sleb` and `.Zigzag` on a field use the protocol's `overlong`.  A `.Varint` length prefix is read as an `i32`: a
+`.Sleb` and `.Zigzag` on a field use the protocol's `overlong`; they always reject a value outside the field's range
+(they are not wrap encodings).  Write `.Varint` for "the protocol's varint" (what most fields want); `.Leb`, `.Sleb`
+and `.Zigzag` name an encoding the protocol's default is not (protobuf: `.Varint` for `int32`, `.Zigzag` for
+`sint32`).  `VarIntTooLong`'s offset is the varint's first byte.  A `.Varint` length prefix is read as an `i32`: a
 negative length is `Negative`, never a huge `usize`.
 
 **Strings and limits.**  `max` counts `unit`s: bytes (the default), Unicode scalars or UTF-16 code units (Java's and
@@ -614,7 +627,7 @@ first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaini
 own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
 
 **Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
-`value`, `max`): `Truncated`, `TooLong` (`value` the length, `max` the limit), `Negative`, `VarIntTooLong`, `BadUtf8`,
+`value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit), `Negative`, `VarIntTooLong`, `BadUtf8`,
 `BadBool` (`value` the byte), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `format` prints
 "`Login.name`: length 70000 exceeds max 1024 (at byte 3)".  An `Error` holds no reference (the path is copied, at most
 `PATH_MAX` = 64 bytes), so `?` can carry it out of the function that owns the input or the `Out`.
