@@ -5,7 +5,8 @@
 #   bootstrap/chain.txt lists git refs (tags), oldest first.  The first is a
 #   charmi0 seed: the charmi0 in that ref's tree builds that tree's charmc.
 #   Each later ref's charmc is built by the previous link's charmc.  The last
-#   link builds HEAD's charmc (the working tree's charmc/ and std/).
+#   link builds HEAD's charmc (the working tree's charmc/ and std/).  The wasm
+#   seed's commit is the last link when it comes after chain.txt's (D-2029).
 #
 # Usage: scripts/bootstrap_chain.sh [--out DIR] [--level O0|O2]
 #   --out    the output directory (default build/chain)
@@ -94,9 +95,23 @@ darwin_patch() {
 links=${CHARMI_CHAIN_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/links}
 [ "$links" = local ] && links=$out/links
 mkdir -p "$links" || exit 2
+# The links: bootstrap/chain.txt's, then the wasm seed's commit (bootstrap/charmc.wasm.txt, D-2029) when it comes
+# after the last of them.  Since D-2029 the seed is refreshed instead of a link being cut, so the seed's commit is the
+# chain's real last link: HEAD's charmc/ and std/ use only what that commit's charmc accepts, and the last tagged
+# link can build that commit (its charmc/ and std/ used only what the seed before it accepted; a refresh tags the
+# outgoing seed's commit when it comes after the last link, docs/bootstrap.md "Refreshing the seed").
+refs=$(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }')
+last=$(printf '%s\n' "$refs" | tail -1)
+seed_commit=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' "$ROOT/bootstrap/charmc.wasm.txt" 2>/dev/null)
+if [ -n "$seed_commit" ] && [ -n "$last" ] && git -C "$ROOT" cat-file -e "$seed_commit^{commit}" 2>/dev/null; then
+    lsha=$(git -C "$ROOT" rev-parse -q --verify "$last^{commit}")
+    if [ -n "$lsha" ] && [ "$lsha" != "$seed_commit" ] && git -C "$ROOT" merge-base --is-ancestor "$lsha" "$seed_commit"; then
+        refs="$refs $seed_commit"
+    fi
+fi
 prev=""
 first=1
-for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
+for ref in $refs; do
     sha=$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}") || {
         echo "chain: unknown ref $ref (a shallow or --no-tags clone? run git fetch --tags)" >&2; exit 1; }
     d=$links/$sha
