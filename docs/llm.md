@@ -347,7 +347,6 @@ pub fn main() i32 {
   }
   ```
   One `@from(None)` per enum (T054), on a variant without a payload (T055). Without the marker it is T001; `!U` (inferred) has no variant to mark, so write `?? return Err(.Missing)` there, and wherever absence means a specific error.
-- **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
 - **Guards** keep the main path unindented: `let v = r?` (errors), `let x = opt ?? return Err(.Missing)` (options), `let LoginIn.Start(s) = login_in(buf)? else { return Err(.Proto) }` (any other pattern, D-1640).
