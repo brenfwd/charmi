@@ -689,9 +689,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   value computed inside a `comptime { }` block (`header(f.ty, text.concat(p, "."))` inside `comptime { for f in .. }`)
   is C008 "`f` is not known when this call is checked"; and C012 points at the whole `text.fmt` call, not at the
   tuple element it cannot show.  Repro: a nested CSV header generator over `T.fields` returning `[]u8`.
-- 11p phase B (D-1756), `hides_reflection` has two copies (sema/reflect_check.charmi:122, sema/soft_types.charmi:244);
-  collapse them into one.  std/str/format.charmi keeps a comptime `cat` with `unsafe` writes for `Formatted.text`'s
-  buffer (not a message), which `text.concat` could replace once measured.
+- 11p phase B (D-1756), std/str/format.charmi keeps a comptime `cat` with `unsafe` writes for `Formatted.text`'s
+  buffer (not a message), which `text.concat` could replace once measured.  (`hides_reflection`'s two copies are
+  one since D-1757.)
 
 ### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
 
