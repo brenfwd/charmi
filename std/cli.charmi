@@ -42,9 +42,11 @@
 // Values borrow the argument words (`[]u8` fields are views of argv or of
 // the `Argv` given to `try_parse`); nothing is allocated.
 
+import std.collections.List
 import std.env.Env
 import std.io
 import std.io.IoError
+import std.mem
 import std.meta
 import std.meta.annotation
 import std.meta.build.build
@@ -54,6 +56,7 @@ import std.str.fmt
 import std.str.parse as text_parse
 import std.testing
 import std.time.Duration
+import std.toml
 
 /// The annotation on a command-line field (or on the struct: its
 /// description).  Every field may be left out (D-1801).
@@ -79,6 +82,14 @@ pub const arg = struct {
     pub prefix: ?[]u8,
     /// An enum of subcommands: the first positional word picks one.
     pub subcommand: bool,
+    /// On the program's struct: it reads `--config FILE` (TOML, flat
+    /// `kebab-name = value` keys) and prints the merged values with
+    /// `--print-config` (D-1811).
+    pub config: bool,
+    /// On a struct: every field of a struct type that is not a value
+    /// (`ByteSize`, `Path`, a type with `cli_parse`) is a flattened
+    /// group without its own `@arg(flatten)`; `parse_all` (D-1812).
+    pub all: bool,
 }
 
 const NO_ARG = arg {
@@ -92,6 +103,88 @@ const NO_ARG = arg {
     flatten: false,
     prefix: None,
     subcommand: false,
+    config: false,
+    all: false,
+}
+
+/// A size in bytes, read from `512`, `64k`, `2MiB`, `10MB` (D-1811): a
+/// number, then optionally a unit.  `k`, `M`, `G`, `T`, `P`, `E` and the
+/// `KiB` spellings are powers of 1024; `kB`, `MB`, `GB` (a `B` and no `i`)
+/// are powers of 1000; `B` or nothing is bytes; case does not matter.
+/// A `ByteSize` field is `ByteSize` text in the help (`<SIZE>`).  It is also
+/// the model of a custom value type: it declares `cli_parse`.
+pub const ByteSize = struct {
+    pub bytes: u64,
+
+    pub const CLI_EXPECTED: []u8 =
+        "must be a size such as 512, 64k, 2MiB or 10MB (k, M, G, T, P, E are powers of 1024; kB, MB, GB are powers of 1000)"
+    pub const CLI_VALUE_NAME: []u8 = "SIZE"
+
+    pub fn cli_parse(text: []u8) ?ByteSize {
+        var i: usize = 0
+        while i < text.len and byte(text, i) >= b'0' and byte(text, i) <= b'9' { i = i +% 1 }
+        if i == 0 { return None }
+        let n = text_parse.parse(u64, head(text, i), 10)?
+        let unit = tail(text, i)
+        if unit.len == 0 { return Some(ByteSize { bytes: n }) }
+        let power = unit_power(byte(unit, 0))
+        if power == 0 {
+            // `B`: bytes
+            if lower_is(unit, "b") { return Some(ByteSize { bytes: n }) }
+            return None
+        }
+        let rest = tail(unit, 1)
+        let step: u64 = if rest.len == 0 or lower_is(rest, "i") or lower_is(rest, "ib") {
+            1024
+        } else if lower_is(rest, "b") {
+            1000
+        } else {
+            return None
+        }
+        var size = n
+        var p: u32 = 0
+        while p < power {
+            size = size.checked_mul(step)?
+            p = p +% 1
+        }
+        Some(ByteSize { bytes: size })
+    }
+}
+
+// 1 for k, 2 for M, .. 6 for E (any case); 0 for another letter.
+fn unit_power(c: u8) u32 {
+    match lower(c) {
+        b'k' => 1,
+        b'm' => 2,
+        b'g' => 3,
+        b't' => 4,
+        b'p' => 5,
+        b'e' => 6,
+        _ => 0,
+    }
+}
+
+// `s` is `lit` (a lower-case literal) in any case.
+fn lower_is(s: []u8, lit: []u8) bool {
+    if s.len != lit.len { return false }
+    for k in 0..s.len {
+        if lower(byte(s, k)) != byte(lit, k) { return false }
+    }
+    true
+}
+
+/// A file system path given on the command line: any non-empty text, kept
+/// as a view of argv (`<PATH>` in the help).  The type states what the
+/// option is; reading the file is the program's.
+pub const Path = struct {
+    pub text: []u8,
+
+    pub const CLI_EXPECTED: []u8 = "must be a path (not empty)"
+    pub const CLI_VALUE_NAME: []u8 = "PATH"
+
+    pub fn cli_parse(text: []u8) ?Path {
+        if text.len == 0 { None } else { Some(Path { text: text }) }
+    }
 }
 
 /// What went wrong (`Help` is a request, not a failure: exit status 0).
@@ -112,6 +205,8 @@ pub const Kind = enum {
     MissingCommand,
     /// A positional word with no positional field left to take it.
     Unexpected,
+    /// `--print-config`: the caller prints the merged values (D-1811).
+    PrintConfig,
     /// A name two options share (from two groups): `hint` and `text` are
     /// their qualified names (D-1808).
     Ambiguous,
@@ -129,13 +224,14 @@ pub const Error = struct {
 
     /// 0 for `Help`, 2 (a usage error) otherwise.
     pub fn exit_code(self: &Self) u8 {
-        if self.kind == Kind.Help { 0 } else { 2 }
+        if self.kind == Kind.Help or self.kind == Kind.PrintConfig { 0 } else { 2 }
     }
 
     /// One line: `error: --port: `70000` must be 1..65535`.
     pub fn write_to(self: &Self, w: dyn io.Writer) IoError!void {
         match self.kind {
             .Help => fmt("help requested (`write_help` prints it)").write_to(w)?,
+            .PrintConfig => fmt("--print-config requested (`write_config` prints it)").write_to(w)?,
             .Unknown => {
                 if self.why == "misplaced" {
                     return fmt(
@@ -193,31 +289,92 @@ pub const Argv = struct {
         }
         None
     }
+
+    fn config_value(self: &Self, key: []u8) ?[]u8 { None }
 }
 
-// The process's own arguments and environment.
+/// `Argv` and the text of a TOML config file (`--config FILE`, read by the
+/// caller): `try_with_config` and `write_config` (D-1811).
+pub const ConfigArgv = struct {
+    pub words: [][]u8,
+    pub env: [][]u8,
+    pub config: []u8,
+
+    fn count(self: &Self) usize { self.words.len }
+
+    fn at(self: &Self, i: usize) []u8 {
+        match self.words.get(i) {
+            Some(w) => *w,
+            None => "",
+        }
+    }
+
+    fn var_of(self: &Self, name: []u8) ?[]u8 {
+        for e in self.env {
+            if head(e, name.len) == name and byte(e, name.len) == b'=' {
+                return Some(tail(e, name.len +% 1))
+            }
+        }
+        None
+    }
+
+    fn config_value(self: &Self, key: []u8) ?[]u8 { toml.get(self.config, key) }
+}
+
+// The process's own arguments and environment, and the config file's text.
 const OsArgv = struct {
     args: process.Args,
     vars: process.Vars,
+    config: []u8,
 
     fn count(self: &Self) usize { self.args.len() }
 
     fn at(self: &Self, i: usize) []u8 { self.args.get(i) ?? "" }
 
     fn var_of(self: &Self, name: []u8) ?[]u8 { self.vars.get(name) }
+
+    fn config_value(self: &Self, key: []u8) ?[]u8 { toml.get(self.config, key) }
+}
+
+/// `parse` for a struct whose fields are option groups: `@arg(all)` on the
+/// struct makes each field of a group type a `flatten` (D-1812).
+///
+///     @arg("My tool", all = true)
+///     const App = struct {
+///         pub log: log.Flags,
+///         pub net: net.Flags,
+///         @arg("Port", short = 'p', default = "80") pub port: u16,
+///     }
+///     let app = cli.parse_all(App, &env)       // --log-level, --net-timeout, -p ..
+pub fn parse_all(comptime T: type, env: &Env) T {
+    comptime if not type_spec(T).all {
+        @compile_error(
+            text.fmt(
+                "`cli.parse_all` reads the groups of `{}` as options: write `@arg(\"..\", all = true)` on the struct (or `cli.parse` with `@arg(flatten)` on each group field)",
+                T,
+            ),
+        )
+    }
+    parse(T, env)
 }
 
 /// `T` from the process's command line: a struct of options or an enum of
 /// subcommands.  `--help` prints the help and exits 0; an error prints
 /// itself and the usage line on stderr and exits 2.
 pub fn parse(comptime T: type, env: &Env) T {
-    let src = OsArgv { args: env.args(), vars: env.vars() }
+    let config = comptime if configured(T) { read_config(env) } else { "" }
+    let src = OsArgv { args: env.args(), vars: env.vars(), config: config }
     match run(T, OsArgv, &src) {
         Ok(v) => v,
         Err(e) => {
             if e.kind == Kind.Help {
                 var out = env.stdout()
                 let _ = help_of(T, OsArgv, &src, 1, "", true, dyn io.Writer(&mut out))
+                process.exit(0)
+            }
+            if e.kind == Kind.PrintConfig {
+                var out = env.stdout()
+                let _ = write_config_of(T, OsArgv, &src, dyn io.Writer(&mut out))
                 process.exit(0)
             }
             var err = env.stderr()
@@ -228,6 +385,53 @@ pub fn parse(comptime T: type, env: &Env) T {
             process.exit(2)
         },
     }
+}
+
+// The text of the file `--config FILE` names (the last one), or "" when
+// there is none; an unreadable file ends the program with status 2.  The
+// text is never freed: the parsed value may hold views of it, as it does of
+// argv.
+fn read_config(env: &Env) []u8 {
+    let args = env.args()
+    var path: ?[]u8 = None
+    var i: usize = 1
+    while i < args.len() {
+        let w = args.get(i) ?? ""
+        if w == "--" { break }
+        if w == "--config" {
+            path = args.get(i +% 1)
+            i = i +% 1
+        } else if head(w, 9) == "--config=" {
+            path = Some(tail(w, 9))
+        }
+        i = i +% 1
+    }
+    let p = path ?? return ""
+    match env.fs().read_file(p, env.allocator()) {
+        Ok(list) => {
+            let view = list.as_slice()
+            let (ptr, len) = (view.ptr, view.len)
+            // SAFETY: nothing frees the text: the list is leaked, so the block
+            // lives as long as the process and the views the parsed value
+            // holds stay valid.
+            unsafe {
+                mem.leak(List(u8), list)
+                mem.from_raw_parts(u8, ptr, len)
+            }
+        },
+        Err(_) => {
+            var err = env.stderr()
+            let _ = fmt("error: cannot read the config file `{}`\n", p).write_to(
+                dyn io.Writer(&mut err),
+            )
+            process.exit(2)
+        },
+    }
+}
+
+// The struct `T` reads `--config` and `--print-config`.
+fn configured(comptime T: type) bool {
+    comptime { T.kind_of == .Struct and type_spec(T).config }
 }
 
 // The help (`full`) or the usage line of the command the words from `at`
@@ -290,6 +494,12 @@ fn command_word(comptime T: type, comptime S: type, src: &S, at: usize) ?usize {
         let w = src.at(i)
         i = i +% 1
         if w == "--" { return None }
+        comptime if configured(T) {
+            if w == "--config" {
+                i = i +% 1
+                continue
+            }
+        }
         if w.len > 1 and byte(w, 0) == b'-' {
             let hit = if byte(w, 1) == b'-' {
                 find_long(T, "", 0, 1, head(tail(w, 2), eq_at(tail(w, 2))))
@@ -325,6 +535,19 @@ pub fn try_parse(comptime T: type, argv: &Argv) Error!T {
     run(T, Argv, argv)
 }
 
+/// `try_parse` with the text of a TOML config file between the environment
+/// and the defaults (flag > env > config > default; D-1811).  The words may
+/// hold `--config FILE`: the caller has read FILE (`parse` does).
+pub fn try_with_config(comptime T: type, argv: &ConfigArgv) Error!T {
+    run(T, ConfigArgv, argv)
+}
+
+/// What `--print-config` prints for `argv` and `config`: one line per
+/// option, `name = value  (flag | env NAME | config | default)`.
+pub fn write_config(comptime T: type, argv: &ConfigArgv, w: dyn io.Writer) IoError!void {
+    write_config_of(T, ConfigArgv, argv, w)
+}
+
 fn run(comptime T: type, comptime S: type, src: &S) Error!T {
     comptime if T.kind_of == .Enum {
         commands(T, S, src, 1)
@@ -352,6 +575,14 @@ fn spec(comptime T: type, comptime name: []u8) arg {
                 if f.name == name and f.doc.len > 0 { a.help = Some(trim_end(f.doc)) }
             }
         }
+        // `@arg(all)` on the struct: a field of a group type needs no `flatten`
+        if type_spec(T).all and not (a.flatten or a.positional or a.subcommand) {
+            comptime for f in T.fields {
+                comptime if f.name == name and f.ty.kind_of == .Struct and not supported(f.ty) {
+                    a.flatten = true
+                }
+            }
+        }
         a
     }
 }
@@ -365,6 +596,12 @@ fn type_spec(comptime T: type) arg {
 // shown with `-`).
 fn canon(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
     comptime { text.concat(prefix, spec(T, name).long ?? name) }
+}
+
+// The key of the option in a config file: its name as written, without the
+// leading dashes (`log-level`).
+fn config_key(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
+    comptime { shown(prefix, T, name)[2..] }
 }
 
 // The option as the user writes it: `--log-level`.
@@ -560,7 +797,13 @@ fn is_switch(comptime F: type) bool {
 
 // What a value of `V` must look like, for errors and help.
 fn expected(comptime V: type) []u8 {
-    comptime if V == Duration {
+    comptime if custom(V) {
+        comptime if V.has("CLI_EXPECTED") {
+            comptime { V.CLI_EXPECTED }
+        } else {
+            comptime { text.fmt("is not a valid `{}`", text.name(V)) }
+        }
+    } else if V == Duration {
         "must be a duration such as 90s, 5m, 1h30m or 250ms (units d, h, m, s, ms, us, ns)"
     } else if V.kind_of == .Range {
         // typed bounds: an untyped integer in a tuple is an `i32` (D-003)
@@ -635,7 +878,9 @@ fn kebab_variant(comptime name: []u8) []u8 {
 const LOWER = "abcdefghijklmnopqrstuvwxyz"
 
 fn supported(comptime V: type) bool {
-    comptime if V.kind_of == .Enum {
+    comptime if custom(V) {
+        true
+    } else if V.kind_of == .Enum {
         all_unit(V)
     } else {
         comptime {
@@ -657,9 +902,19 @@ fn all_unit(comptime E: type) bool {
     ok
 }
 
+// A type that reads itself from command-line text (D-1811): a struct or
+// enum with `pub fn cli_parse(text: []u8) ?Self`, and optionally
+// `pub const CLI_EXPECTED: []u8` (what an error says is wrong, as in
+// "must be a ..") and `pub const CLI_VALUE_NAME: []u8` (`<SIZE>` in the help).
+fn custom(comptime V: type) bool {
+    comptime { (V.kind_of == .Struct or V.kind_of == .Enum) and V.has("cli_parse") }
+}
+
 // `t` as a `V`, or None.
 fn convert(comptime V: type, t: []u8) ?V {
-    comptime if V == bool {
+    comptime if custom(V) {
+        V.cli_parse(t)
+    } else if V == bool {
         if t == "true" or t == "1" or t == "yes" { return Some(true) }
         if t == "false" or t == "0" or t == "no" { return Some(false) }
         None
@@ -937,6 +1192,9 @@ fn has_subcommand(comptime T: type) bool {
     found
 }
 
+/// The id `--print-config` has in an `Item` (no option's id is this large).
+const PRINT_CONFIG: u64 = u64.MAX
+
 // One word (or option and its value) of a command line.
 const Item = struct {
     /// None for a positional word.
@@ -967,6 +1225,26 @@ const Cursor = struct {
             if w == "--" {
                 self.rest = true
                 continue
+            }
+            comptime if configured(T) {
+                if w == "--print-config" {
+                    return Ok(Some(Item { option: Some(PRINT_CONFIG), text: "", at: at }))
+                }
+                if w == "--config" {
+                    if self.i >= self.end {
+                        return Err(Error {
+                            kind: Kind.MissingValue,
+                            name: w,
+                            text: "",
+                            why: "it is the last word",
+                            hint: None
+                        })
+                    }
+                    // the file's name: the caller read it (`parse` does)
+                    self.i = self.i +% 1
+                    continue
+                }
+                if head(w, 9) == "--config=" { continue }
             }
             if byte(w, 1) == b'-' {
                 return Ok(Some(self.long(T, S, src, at)?))
@@ -1125,6 +1403,7 @@ fn check_words(comptime T: type, comptime S: type, src: &S, first: usize) Error!
     var n: usize = 0
     loop {
         let item = cur.next(T, S, src)? ?? break
+        if item.option == Some(PRINT_CONFIG) { return Err(stop(Kind.PrintConfig, "")) }
         if item.option.is_some() { continue }
         if n == positional_count(T) {
             comptime if has_subcommand(T) {
@@ -1410,7 +1689,7 @@ fn group(
         } else if not supported(value_type(f.ty)) {
             @compile_error(
                 text.fmt(
-                    "`cli.parse` cannot read `{}.{}: {}`; supported: bool, integers, Range, f32, f64, []u8, time.Duration, enums without payloads, and ?T of those",
+                    "`cli.parse` cannot read `{}.{}: {}`; supported: bool, integers, Range, f32, f64, []u8, time.Duration, cli.ByteSize, cli.Path, enums without payloads, types with `cli_parse`, and ?T of those (a group of options is `@arg(flatten)`)",
                     (G, f.name, f.ty),
                 ),
             )
@@ -1419,6 +1698,7 @@ fn group(
                 f.ty,
                 comptime { text.concat(text.concat("<", kebab(f.name)), ">") },
                 spec(G, f.name),
+                "",
                 positional_index(G, f.name),
                 T,
                 S,
@@ -1431,6 +1711,7 @@ fn group(
                 f.ty,
                 shown(prefix, G, f.name),
                 spec(G, f.name),
+                config_key(prefix, G, f.name),
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
@@ -1555,30 +1836,42 @@ fn plain_name(comptime name: []u8) bool {
     }
 }
 
-// The value of a field from the words `first..end` (`id`: the option's id,
-// or the positional field's index; `name`: as shown in errors), else `env`, `default`,
-// None or false; else the field is required.
-fn field_value(
+// Where a field's value came from.
+const Source = enum { Flag, Env, Config, Default, Nothing }
+
+// The text a field takes, where it came from, and what is wrong with a
+// bad value (saying where it came from).
+const Picked = struct {
+    text: ?[]u8,
+    source: Source,
+    why: []u8,
+}
+
+// The text of a field from the words `first..end` (`id`: the option's id, or
+// the positional field's index), else `env`, the config file's `key` (an
+// option only), else `default`; flag > env > config > default (D-1811).
+fn pick(
     comptime F: type,
-    comptime name: []u8,
     comptime a: arg,
+    comptime key: []u8,
     comptime id: u64,
     comptime T: type,
     comptime S: type,
     src: &S,
     first: usize,
     end: usize,
-) Error!F {
+) Error!Picked {
     var t = comptime if a.positional {
         positional_word(T, S, src, first, end, id)?
     } else {
         last_value(T, S, src, first, end, id)?
     }
-    // what is wrong with a bad value, saying where it came from
+    var source = if t.is_some() { Source.Flag } else { Source.Nothing }
     var why = expected(value_type(F))
     comptime if a.env is Some(_) {
         if t.is_none() {
             t = src.var_of(comptime { a.env ?? "" })
+            if t.is_some() { source = Source.Env }
             why = comptime {
                 text.fmt(
                     "{} (from the environment variable `{}`)",
@@ -1587,19 +1880,47 @@ fn field_value(
             }
         }
     }
+    comptime if key.len > 0 {
+        if t.is_none() {
+            t = src.config_value(key)
+            if t.is_some() { source = Source.Config }
+            why = comptime {
+                text.fmt("{} (from the config file, key `{}`)", (expected(value_type(F)), key))
+            }
+        }
+    }
     comptime if a.default is Some(_) {
         if t.is_none() {
             t = Some(comptime { a.default ?? "" })
+            source = Source.Default
             why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
         }
     }
-    match t {
+    Ok(Picked { text: t, source: source, why: why })
+}
+
+// The value of a field (`name`: as shown in errors); else None or false;
+// else the field is required.
+fn field_value(
+    comptime F: type,
+    comptime name: []u8,
+    comptime a: arg,
+    comptime key: []u8,
+    comptime id: u64,
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+) Error!F {
+    let p = pick(F, a, key, id, T, S, src, first, end)?
+    match p.text {
         Some(s) => {
             let v = convert(value_type(F), s) ?? return Err(Error {
                     kind: Kind.BadValue,
                     name: name,
                     text: s,
-                    why: why,
+                    why: p.why,
                     hint: None,
                 })
             Ok(v)
@@ -1710,6 +2031,90 @@ fn no_more(comptime S: type, src: &S, at: usize) Error!void {
     Err(Error { kind: Kind.Unexpected, name: w, text: "", why: "", hint: None })
 }
 
+// -- config --------------------------------------------------------------------------------
+
+// `--print-config`: the options of the program's struct and its groups with
+// the value each takes and where it came from.
+fn write_config_of(comptime T: type, comptime S: type, src: &S, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Struct {
+        let end = comptime if has_subcommand(T) {
+            command_word(T, S, src, 1) ?? src.count()
+        } else {
+            src.count()
+        }
+        config_group(T, T, "", 0, 1, S, src, 1, end, w)?
+    }
+    Ok()
+}
+
+fn config_group(
+    comptime G: type,
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime base: u64,
+    comptime step: u64,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in G.fields {
+        comptime if spec(G, f.name).flatten {
+            config_group(
+                f.ty,
+                T,
+                group_prefix(prefix, G, f.name),
+                option_id(base, step, field_index(G, f.name)),
+                step *% GROUP_STEP,
+                S,
+                src,
+                first,
+                end,
+                w,
+            )?
+        } else if not (spec(G, f.name).positional or spec(G, f.name).subcommand) {
+            let picked = pick(
+                f.ty,
+                spec(G, f.name),
+                config_key(prefix, G, f.name),
+                option_id(base, step, field_index(G, f.name)),
+                T,
+                S,
+                src,
+                first,
+                end,
+            )
+            match picked {
+                Ok(p) => {
+                    fmt("{} = ", config_key(prefix, G, f.name)).write_to(w)?
+                    match p.text {
+                        Some(t) => put(w, t)?,
+                        None => put(
+                            w,
+                            comptime if F_unset(f.ty) { "unset" } else { "(required)" },
+                        )?,
+                    }
+                    put(w, "  (")?
+                    match p.source {
+                        .Flag => put(w, "flag")?,
+                        .Env => fmt("env {}", comptime { spec(G, f.name).env ?? "" }).write_to(w)?,
+                        .Config => put(w, "config")?,
+                        .Default => put(w, "default")?,
+                        .Nothing => put(w, "not set")?,
+                    }
+                    put(w, ")\n")?
+                },
+                Err(_) => {},
+            }
+        }
+    }
+    Ok()
+}
+
+// A field that is fine without a value: `?T` or a switch.
+fn F_unset(comptime F: type) bool { comptime { is_option_type(F) or F == bool } }
+
 // -- help ----------------------------------------------------------------------------------
 
 /// The column the help texts start at.
@@ -1745,6 +2150,9 @@ fn write_help_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoEr
         }
         put(w, "\nOptions:\n")?
         write_options(T, "", w)?
+        comptime if configured(T) {
+            put(w, CONFIG_ROWS)?
+        }
         put(w, HELP_ROW)?
         write_groups(T, T, "", w)?
         comptime for f in T.fields {
@@ -1812,10 +2220,15 @@ fn value_name(comptime F: type, comptime field: []u8, comptime a: arg) []u8 {
         "X"
     } else if value_type(F) == Duration {
         "DURATION"
+    } else if custom(value_type(F)) and value_type(F).has("CLI_VALUE_NAME") {
+        comptime { value_type(F).CLI_VALUE_NAME }
     } else {
         upper(field)
     }
 }
+
+const CONFIG_ROWS =
+    "      --config <FILE>         Read option values from a TOML file\n      --print-config          Print each option's value and where it came from\n"
 
 const HELP_ROW = "  -h, --help                  Print help\n"
 
@@ -1893,7 +2306,7 @@ fn note(comptime what: []u8, comptime value: ?[]u8) []u8 {
 
 // An enum's values: `[possible values: debug, info]`.
 fn values_note(comptime V: type) []u8 {
-    comptime if V.kind_of == .Enum and V != bool {
+    comptime if V.kind_of == .Enum and V != bool and not custom(V) {
         comptime { text.fmt("[possible values: {}]", variant_list(V, ", ")) }
     } else {
         ""
@@ -2365,4 +2778,29 @@ test "try_parse names an unknown option, a bad value and a missing one" {
         Err(e) => testing.expect(e.kind == Kind.Required)?,
         Ok(_) => testing.expect(false)?,
     }
+}
+
+test "ByteSize reads plain, binary and decimal sizes in any case" {
+    testing.expect_eq(u64, 512, (ByteSize.cli_parse("512") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 512, (ByteSize.cli_parse("512B") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 65536, (ByteSize.cli_parse("64k") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 65536, (ByteSize.cli_parse("64KiB") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 2097152, (ByteSize.cli_parse("2MiB") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 10000000, (ByteSize.cli_parse("10MB") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 1000, (ByteSize.cli_parse("1kb") ?? ByteSize { bytes: 0 }).bytes)?
+    testing.expect_eq(u64, 1073741824, (ByteSize.cli_parse("1g") ?? ByteSize { bytes: 0 }).bytes)?
+}
+
+test "ByteSize refuses text without a number, unknown units and overflow" {
+    testing.expect(ByteSize.cli_parse("").is_none())?
+    testing.expect(ByteSize.cli_parse("MB").is_none())?
+    testing.expect(ByteSize.cli_parse("2X").is_none())?
+    testing.expect(ByteSize.cli_parse("2kix").is_none())?
+    testing.expect(ByteSize.cli_parse("-1").is_none())?
+    testing.expect(ByteSize.cli_parse("99999999999E").is_none())?
+}
+
+test "Path takes any text but an empty one" {
+    testing.expect_eq([]u8, "/tmp/x", (Path.cli_parse("/tmp/x") ?? Path { text: "" }).text)?
+    testing.expect(Path.cli_parse("").is_none())?
 }

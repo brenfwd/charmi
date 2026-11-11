@@ -168,6 +168,8 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 * `std.cli` (phase 11u, D-1800): command-line options derived from an
   annotated struct (`@arg(..)`), subcommands, library option groups, help
   and errors; see "Command lines" below.
+* `std.toml` (phase 11u, D-1811): `toml.get(text, "table.key")`, the scalar values of a TOML text as views; used
+  by `std.cli`'s config files.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 
@@ -1155,7 +1157,7 @@ a written packet is encoded straight into the output; with some, into the frame 
 framer errors count stream bytes, not the buffer's.  Still to come (D-1845): ciphers over `crypto.Secret(N)`, AEAD
 records with owned nonces, `@audited`, line / datagram framers and protocol upgrades.
 
-## Command lines: `std.cli` (phase 11u, D-1800..D-1806)
+## Command lines: `std.cli` (phase 11u, D-1800..D-1812)
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
 errors in the user's terms.  `@arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
@@ -1261,9 +1263,24 @@ pub fn main(env: Env) !void {
   `bool` values are `true`/`false`/`1`/`0`/`yes`/`no`; an empty value is an error except for text.
 * Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
   `Argv` given to `try_parse`.  Nothing is allocated.
-* Not yet (D-1806): `List(T)` for repeated
-  options, `ByteSize` values, a config file and `--print-config`,
-  bundled short switches (`-abc`).
+* **Sizes, paths and your own value types** (D-1811): `cli.ByteSize` reads `512`, `64k`, `2MiB`, `10MB` (a letter or
+  `KiB` spelling is a power of 1024, `kB` / `MB` with a `B` and no `i` a power of 1000, case is ignored; `.bytes` is a
+  `u64`), `cli.Path` any non-empty text (`.text`).  A struct or enum with `pub fn cli_parse(text: []u8) ?Self` is a
+  value type too; `pub const CLI_EXPECTED: []u8` is what an error says ("must be a colour: red, green, blue or
+  #rrggbb"; default "is not a valid `Color`") and `pub const CLI_VALUE_NAME: []u8` the help's `<COLOR>`.
+* **Config files and `--print-config`** (D-1811): `@arg(config = true)` on the program's struct adds `--config FILE`
+  (TOML, read by `cli.parse`) and `--print-config`.  Layering is flag > env > config file > default.  Keys are the
+  option as written without its dashes (`port`, `log-file` for `--log-file`); `[table]` headers and dotted keys work
+  through `std.toml` (`toml.get(text, "log.level")`), which reads scalars only (bare words, numbers, quoted strings
+  without escape translation; no arrays or inline tables).  `--print-config` prints `port = 9000  (env PORT)`,
+  `level = debug  (config)`, `name = unset  (not set)` and exits 0.  Without `parse`: `cli.try_with_config(T, &argv)`
+  with `argv: cli.ConfigArgv` (`words`, `env`, `config` text) and `cli.write_config(T, &argv, w)`.  An unreadable
+  file is "error: cannot read the config file `x`", status 2.
+* **`parse_all`** (D-1812): `@arg("..", all = true)` on a struct makes each field of a group type an option group
+  without `@arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
+  has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
+* Not yet (D-1806): `List(T)` for repeated options (D-1809: a linear field in `meta.build`), bundled short switches
+  (`-abc`).
 
 ## Portability (phase 6h)
 
