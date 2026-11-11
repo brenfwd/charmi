@@ -1,0 +1,122 @@
+// http.server: the loopback run `main` prints: a TCP listener on 127.0.0.1 (port 0) and a client on one thread.  The
+// client writes its whole request stream and closes its sending side; the server accepts (the connection is already
+// in the listener's backlog), serves until it reads the end of the stream, and closes; the client reads to the end.
+// Every blocking call has its data already coming, so nothing waits for a time.
+package http
+
+import http.app
+import http.parse.Limits
+import http.session
+import http.session.Session
+import std.collections.List
+import std.env.Env
+import std.io
+import std.io.IoError
+import std.mem
+import std.net.Shutdown
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+
+/// What the loopback run can fail with.
+pub const RunError = enum {
+    @from Serve(session.ServeError),
+    @from Io(IoError),
+    @from(mem.AllocError) OutOfMemory,
+}
+
+fn serve_one(listener: &mut TcpListener, lim: Limits, alloc: mem.Allocator) RunError!usize {
+    var conn = listener.accept()?
+    defer conn.close()
+    var s = Session.init(alloc, lim)
+    defer s.deinit()
+    Ok(session.serve_stream(&mut s, dyn io.Stream(&mut conn), app.route)?)
+}
+
+/// Send `request` (all of it, then end of stream) to the server on `listener`, serve the connection, and append the
+/// response bytes to `reply`.  Returns how many requests the handler answered.
+pub fn exchange(
+    env: &Env,
+    listener: &mut TcpListener,
+    lim: Limits,
+    request: []u8,
+    reply: &mut List(u8),
+    alloc: mem.Allocator,
+) RunError!usize {
+    var client = TcpStream.connect(env.net(), listener.local_addr()?)?
+    defer client.close()
+    client.write_all(request)?
+    client.shutdown(Shutdown.Write)?
+    let served = serve_one(listener, lim, alloc)?
+    var buf: [2048]u8 = [0u8] ** 2048
+    loop {
+        let got = client.read(&mut buf)?
+        if got == 0 { break }
+        reply.extend_from_slice(buf.slice(0, got) ?? "")?
+    }
+    Ok(served)
+}
+
+// Print `text` with each CRLF as a newline (and a visible `|` before every body line break is not needed: the
+// bodies of this demo end in a newline themselves).
+fn show(text: []u8, w: dyn io.Writer) IoError!void {
+    for c in text {
+        if c != b'\r' { w.write_all(&[c])? }
+    }
+    Ok()
+}
+
+fn session_of(
+    env: &Env,
+    listener: &mut TcpListener,
+    lim: Limits,
+    title: []u8,
+    request: []u8,
+    alloc: mem.Allocator,
+    w: dyn io.Writer,
+) RunError!void {
+    var reply = List(u8).init(alloc)
+    defer reply.deinit()
+    let n = exchange(env, listener, lim, request, &mut reply, alloc)?
+    fmt("== {}: {} request(s) answered\n", title, n).write_to(w)?
+    show(reply.as_slice(), w)?
+    w.print("\n")?
+    Ok()
+}
+
+pub fn run(env: &Env, alloc: mem.Allocator, w: dyn io.Writer) RunError!void {
+    let at = SocketAddr.parse("127.0.0.1:0") ?? return Err(RunError.Io(IoError.Os(22)))
+    var listener = TcpListener.bind_addr(env.net(), at)?
+    defer listener.close()
+    let lim = Limits { request_line: 256, headers: 16, header_bytes: 1024, body: 64 }
+    session_of(
+        env,
+        &mut listener,
+        lim,
+        "keep-alive, pipelined",
+        "GET /hello HTTP/1.1\r\nHost: demo\r\n\r\nPOST /echo HTTP/1.1\r\nhost: demo\r\nContent-Length: 12\r\n\r\nhello world\nGET /agent HTTP/1.1\r\nHOST: demo\r\nUSER-agent: curl-ish\r\nConnection: close\r\n\r\n",
+        alloc,
+        w,
+    )?
+    session_of(
+        env,
+        &mut listener,
+        lim,
+        "chunked body",
+        "POST /echo HTTP/1.1\r\nHost: demo\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nchunk\r\n7;ext=1\r\n ed bod\r\n2\r\ny\n\r\n0\r\nTrailer: ignored\r\n\r\n",
+        alloc,
+        w,
+    )?
+    session_of(
+        env,
+        &mut listener,
+        lim,
+        "a body over the limit",
+        "POST /echo HTTP/1.1\r\nHost: demo\r\nContent-Length: 65\r\n\r\n",
+        alloc,
+        w,
+    )?
+    session_of(env, &mut listener, lim, "no Host", "GET /hello HTTP/1.1\r\n\r\n", alloc, w)?
+    Ok()
+}

@@ -1,0 +1,487 @@
+// http.parse: the request head and chunked bodies of HTTP/1.1 (RFC 9112), parsed from a byte buffer with hard limits.
+//
+// Every function takes the bytes read so far and says one of three things: the thing is not complete yet
+// (`Incomplete`: read more and call again), it is (`Done`), or it breaks a rule or a limit (`Reject(status)`: the
+// response status, after which the connection is closed).  Nothing is allocated: the head's strings are views of the
+// buffer, the headers live in a fixed array, and no limit is checked after the fact: a line that runs past its limit
+// is rejected as soon as the limit's worth of bytes has arrived without a line end.
+//
+// Statuses on a broken rule or limit (decision D-1851):
+// * 400 malformed: a bare LF or CR, a bad method / target / version / header name, whitespace before the colon,
+//   an obsolete folded header, a bad Content-Length, a bad chunk size, Content-Length together with Transfer-Encoding
+//   (a smuggling vector), a request with no Host (HTTP/1.1);
+// * 414 the request line is longer than `Limits.request_line`;
+// * 431 more than `Limits.headers` header fields, or the header section is longer than `Limits.header_bytes`;
+// * 413 the body (Content-Length, or the sum of the chunks) is over `Limits.body`;
+// * 501 a Transfer-Encoding other than `chunked`; 505 an HTTP version other than 1.0 and 1.1.
+package http
+
+pub const STATUS_BAD_REQUEST: u16 = 400
+pub const STATUS_URI_TOO_LONG: u16 = 414
+pub const STATUS_HEADERS_TOO_LARGE: u16 = 431
+pub const STATUS_BODY_TOO_LARGE: u16 = 413
+pub const STATUS_NOT_IMPLEMENTED: u16 = 501
+pub const STATUS_VERSION: u16 = 505
+pub const STATUS_INTERNAL: u16 = 500
+
+/// The most header fields a `Head` can hold (`Limits.headers` is at most this).
+pub const MAX_HEADERS: usize = 64
+
+/// The limits: all in bytes except `headers` (a count).
+pub const Limits = struct {
+    /// The request line, without its CRLF.
+    pub request_line: usize,
+    /// The number of header fields.
+    pub headers: usize,
+    /// The header section: every field line with its CRLF (the request line and the empty line are not counted).
+    pub header_bytes: usize,
+    /// The body (decoded, for a chunked one).
+    pub body: usize,
+
+    pub fn standard() Limits {
+        Limits { request_line: 8192, headers: 64, header_bytes: 16384, body: 1048576 }
+    }
+
+    /// The most bytes a buffer holds before the request in it is complete: head and body, with the framing of a
+    /// chunked body: a chunk carries at least one byte of body and at most `MAX_CHUNK_LINE` + 2 bytes of size line and
+    /// 2 of CRLF after its data, so `body * (MAX_CHUNK_LINE + 5)` covers the body and its framing; then the final chunk
+    /// line, the trailers (limited by `header_bytes`) and the last CRLF.
+    pub fn buffered(self: &Self) usize {
+        self.request_line +%
+            2 +%
+            self.header_bytes +%
+            2 +%
+            self.body *% (MAX_CHUNK_LINE +% 5) +%
+            MAX_CHUNK_LINE +%
+            4 +%
+            self.header_bytes
+    }
+}
+
+pub const Header = struct {
+    pub name: []u8,
+    pub value: []u8,
+}
+
+/// How the body is framed.
+pub const BodyKind = enum { None, Length(usize), Chunked }
+
+/// A parsed request head: views of the buffer it was parsed from.
+pub const Head = struct {
+    pub method: []u8,
+    pub target: []u8,
+    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
+    pub minor: u8,
+    pub fields: [64]Header,
+    pub count: usize,
+    pub body: BodyKind,
+    /// The connection stays open after the response: HTTP/1.1 without `Connection: close`, HTTP/1.0 with
+    /// `Connection: keep-alive`.
+    pub keep_alive: bool,
+    /// Bytes of the buffer the head took (through the empty line).
+    pub len: usize,
+
+    /// The value of the first header named `name`, ignoring case (RFC 9110 5.1).
+    pub fn header(self: &Self, name: []u8) ?[]u8 {
+        for k in 0..self.count {
+            let h = self.fields.get(k) ?? return None
+            if eq_ignore_case(h.name, name) { return Some(h.value) }
+        }
+        None
+    }
+}
+
+pub const Parsed = enum {
+    Incomplete,
+    Done(Head),
+    Reject(u16),
+}
+
+/// ASCII case-insensitive equality.
+pub fn eq_ignore_case(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for k in 0..a.len {
+        let x = *(a.get(k) ?? return false)
+        let y = *(b.get(k) ?? return false)
+        if lower(x) != lower(y) { return false }
+    }
+    true
+}
+
+fn lower(c: u8) u8 { if c >= b'A' and c <= b'Z' { c +% 32 } else { c } }
+
+// ---- lines -------------------------------------------------------------------------------------------------
+
+/// Where a line ends.
+const Line = enum {
+    /// No line end in the bytes from `from` (at most `max` bytes of line are looked at).
+    Need,
+    /// A bare CR or LF, or a line over `max` bytes (`too_long`).
+    Bad(bool),
+    /// The CR of the CRLF is at this index: the line is `buf[from..at]`.
+    At(usize),
+}
+
+// The end of the line that starts at `from`: its CRLF.  A line over `max` bytes is `Bad(true)` as soon as `max + 1`
+// bytes of it are there without a CRLF; a bare LF (or a CR not followed by LF) is `Bad(false)`.
+fn find_line(buf: []u8, from: usize, max: usize) Line {
+    var i = from
+    while i < buf.len {
+        let c = *(buf.get(i) ?? return Line.Need)
+        if c == b'\n' { return Line.Bad(false) }
+        if c == b'\r' {
+            let next = buf.get(i +% 1) ?? return Line.Need
+            if *next != b'\n' { return Line.Bad(false) }
+            if i -% from > max { return Line.Bad(true) }
+            return Line.At(i)
+        }
+        if i -% from >= max +% 1 { return Line.Bad(true) }
+        i = i +% 1
+    }
+    Line.Need
+}
+
+fn is_tchar(c: u8) bool {
+    (c >= b'a' and c <= b'z') or
+        (c >= b'A' and c <= b'Z') or
+        (c >= b'0' and c <= b'9') or
+        c == b'!' or
+        c == b'#' or
+        c == b'$' or
+        c == b'%' or
+        c == b'&' or
+        c == b'\'' or
+        c == b'*' or
+        c == b'+' or
+        c == b'-' or
+        c == b'.' or
+        c == b'^' or
+        c == b'_' or
+        c == b'`' or
+        c == b'|' or
+        c == b'~'
+}
+
+fn all_tchar(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s { if not is_tchar(c) { return false } }
+    true
+}
+
+// A header value: visible characters, spaces, tabs and bytes >= 0x80 (obs-text); no controls.
+fn is_value_char(c: u8) bool { c == b'\t' or (c >= 0x20 and c != 0x7f) }
+
+// Strip optional whitespace (spaces and tabs) from both ends.
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b {
+        if not is_ows(*(s.get(a) ?? break)) { break }
+        a = a +% 1
+    }
+    while b > a {
+        if not is_ows(*(s.get(b -% 1) ?? break)) { break }
+        b = b -% 1
+    }
+    s.slice(a, b) ?? ""
+}
+
+fn is_ows(c: u8) bool { c == b' ' or c == b'\t' }
+
+// The position of the first `c` in `s`.
+fn index_of(s: []u8, c: u8) ?usize {
+    for k in 0..s.len {
+        if *(s.get(k) ?? return None) == c { return Some(k) }
+    }
+    None
+}
+
+/// A decimal number of at most 18 digits (no sign, no spaces): None for anything else (so `usize` never overflows).
+pub fn parse_decimal(s: []u8) ?usize {
+    if s.len == 0 or s.len > 18 { return None }
+    var n: usize = 0
+    for c in s {
+        if c < b'0' or c > b'9' { return None }
+        n = n *% 10 +% (c -% b'0') as usize
+    }
+    Some(n)
+}
+
+// Hexadecimal digits of at most 15 digits.
+fn parse_hex(s: []u8) ?usize {
+    if s.len == 0 or s.len > 15 { return None }
+    var n: usize = 0
+    for c in s {
+        let d = if c >= b'0' and c <= b'9' {
+            c -% b'0'
+        } else if c >= b'a' and c <= b'f' {
+            c -% b'a' +% 10
+        } else if c >= b'A' and c <= b'F' {
+            c -% b'A' +% 10
+        } else {
+            return None
+        }
+        n = n.shl_wrapping(4) | d as usize
+    }
+    Some(n)
+}
+
+// ---- the head ----------------------------------------------------------------------------------------------
+
+/// Parse a request head from the start of `buf`.
+pub fn parse_head(buf: []u8, lim: &Limits) Parsed {
+    // the request line
+    let line_at = match find_line(buf, 0, lim.request_line) {
+        Line.Need => return Parsed.Incomplete,
+        Line.Bad(too_long) => return Parsed.Reject(
+            if too_long { STATUS_URI_TOO_LONG } else { STATUS_BAD_REQUEST },
+        ),
+        Line.At(i) => i,
+    }
+    let line = buf.slice(0, line_at) ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+    let sp1 = index_of(line, b' ') ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+    let method = line.slice(0, sp1) ?? ""
+    let rest = line.slice(sp1 +% 1, line.len) ?? ""
+    let sp2 = index_of(rest, b' ') ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+    let target = rest.slice(0, sp2) ?? ""
+    let version = rest.slice(sp2 +% 1, rest.len) ?? ""
+    if not all_tchar(method) or target.len == 0 { return Parsed.Reject(STATUS_BAD_REQUEST) }
+    for c in target { if c <= 0x20 or c == 0x7f { return Parsed.Reject(STATUS_BAD_REQUEST) } }
+    var minor: u8 = 1
+    if version == "HTTP/1.1" {
+        minor = 1
+    } else if version == "HTTP/1.0" {
+        minor = 0
+    } else if version.len == 8 and (version.slice(0, 5) ?? "") == "HTTP/" {
+        return Parsed.Reject(STATUS_VERSION)
+    } else {
+        return Parsed.Reject(STATUS_BAD_REQUEST)
+    }
+    var head = Head {
+        method: method,
+        target: target,
+        minor: minor,
+        fields: [Header { name: "", value: "" }] ** 64,
+        count: 0,
+        body: BodyKind.None,
+        keep_alive: minor == 1,
+        len: 0
+    }
+    // the header fields, up to the empty line
+    var at = line_at +% 2
+    let section_start = at
+    var length: ?usize = None
+    var chunked = false
+    var bad_te = false
+    var hosts: usize = 0
+    loop {
+        // the section so far is over the limit: the field line may not be finished, so look at most `left` bytes
+        let used = at -% section_start
+        if used > lim.header_bytes { return Parsed.Reject(STATUS_HEADERS_TOO_LARGE) }
+        let left = lim.header_bytes -% used
+        let end = match find_line(buf, at, left) {
+            Line.Need => return Parsed.Incomplete,
+            Line.Bad(too_long) => return Parsed.Reject(
+                if too_long { STATUS_HEADERS_TOO_LARGE } else { STATUS_BAD_REQUEST },
+            ),
+            Line.At(i) => i,
+        }
+        if end == at {
+            at = at +% 2
+            break
+        }
+        if end -% section_start +% 2 > lim.header_bytes {
+            return Parsed.Reject(STATUS_HEADERS_TOO_LARGE)
+        }
+        let field = buf.slice(at, end) ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+        let first = *(field.get(0) ?? return Parsed.Reject(STATUS_BAD_REQUEST))
+        if is_ows(first) { return Parsed.Reject(STATUS_BAD_REQUEST) }      // an obsolete line fold
+        let colon = index_of(field, b':') ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+        let name = field.slice(0, colon) ?? ""
+        let value = trim(field.slice(colon +% 1, field.len) ?? "")
+        if not all_tchar(name) { return Parsed.Reject(STATUS_BAD_REQUEST) }  // also: no space before the colon
+        for c in value { if not is_value_char(c) { return Parsed.Reject(STATUS_BAD_REQUEST) } }
+        if head.count >= lim.headers or head.count >= MAX_HEADERS {
+            return Parsed.Reject(STATUS_HEADERS_TOO_LARGE)
+        }
+        head.fields[head.count] = Header { name: name, value: value }
+        head.count = head.count +% 1
+        if eq_ignore_case(name, "host") {
+            hosts = hosts +% 1
+            if hosts > 1 { return Parsed.Reject(STATUS_BAD_REQUEST) }  // RFC 9112 3.2: one Host only
+        }
+        if eq_ignore_case(name, "content-length") {
+            let n = parse_decimal(value) ?? return Parsed.Reject(STATUS_BAD_REQUEST)
+            match length {
+                Some(prev) => {
+                    if prev != n { return Parsed.Reject(STATUS_BAD_REQUEST) }
+                },
+                None => {
+                    length = Some(n)
+                },
+            }
+        } else if eq_ignore_case(name, "transfer-encoding") {
+            if eq_ignore_case(value, "chunked") { chunked = true } else { bad_te = true }
+        } else if eq_ignore_case(name, "connection") {
+            if has_token(value, "close") { head.keep_alive = false }
+            if has_token(value, "keep-alive") and minor == 0 { head.keep_alive = true }
+        }
+        at = end +% 2
+    }
+    head.len = at
+    if minor == 1 and head.header("host") is None { return Parsed.Reject(STATUS_BAD_REQUEST) }
+    if bad_te { return Parsed.Reject(STATUS_NOT_IMPLEMENTED) }
+    if chunked and length is Some(_) { return Parsed.Reject(STATUS_BAD_REQUEST) }
+    if chunked {
+        head.body = BodyKind.Chunked
+    } else if length is Some(n) {
+        if n > lim.body { return Parsed.Reject(STATUS_BODY_TOO_LARGE) }
+        head.body = BodyKind.Length(n)
+    }
+    Parsed.Done(head)
+}
+
+// Is `token` one of the comma-separated tokens of a header value (ignoring case)?
+pub fn has_token(value: []u8, token: []u8) bool {
+    var rest = value
+    loop {
+        let comma = index_of(rest, b',')
+        let item = trim(match comma { Some(i) => rest.slice(0, i) ?? "", None => rest })
+        if eq_ignore_case(item, token) { return true }
+        match comma {
+            Some(i) => {
+                rest = rest.slice(i +% 1, rest.len) ?? ""
+            },
+            None => return false,
+        }
+    }
+}
+
+// ---- chunked bodies ----------------------------------------------------------------------------------------
+
+/// A chunk line (size and extensions) is at most this many bytes.
+pub const MAX_CHUNK_LINE: usize = 64
+
+/// Where the chunked-body parse ended.
+pub const Chunked = enum {
+    Incomplete,
+    /// The body is complete; this many bytes of the buffer were used (through the trailers' empty line).
+    Done(usize),
+    Reject(u16),
+}
+
+/// Where `parse_chunked` is in a chunked body: it resumes here when more bytes arrive, so the work over a whole body is
+/// linear in its size (not re-parsed from the start on every read).  Offsets are into the buffer after the head.
+pub const ChunkState = struct {
+    /// Bytes of the buffer consumed so far.
+    pub at: usize,
+    /// Body bytes delivered to the sink so far.
+    pub total: usize,
+    /// A chunk-size line was read and its data (`size` bytes and a CRLF) is awaited.
+    pub in_data: bool,
+    pub size: usize,
+    /// The final zero-size chunk was read: trailers follow, they start at `trailers_at`.
+    pub trailers: bool,
+    pub trailers_at: usize,
+    /// The sink was cleared for this body.
+    pub begun: bool,
+    /// Bytes looked at (a measure of work, for tests: it stays within a small multiple of the body's wire size).
+    pub work: usize,
+
+    pub fn new() ChunkState {
+        ChunkState {
+            at: 0,
+            total: 0,
+            in_data: false,
+            size: 0,
+            trailers: false,
+            trailers_at: 0,
+            begun: false,
+            work: 0
+        }
+    }
+}
+
+// Count the (at most `cap`) bytes of the buffer past `at` that a line search looked at.
+fn looked(buf: []u8, at: usize, cap: usize) usize {
+    let left = buf.len -% at
+    if left < cap { left } else { cap }
+}
+
+/// Decode the chunked body in `buf` (just after the head), resuming at `st`: `sink.chunk(data)` (false when it cannot
+/// keep the data: 500) is called once for each chunk, when the whole chunk has arrived.  Chunk extensions are ignored,
+/// trailer fields are read and dropped (their total is limited by `Limits.header_bytes`).  The total body is limited by
+/// `Limits.body` as each chunk size is read, before its data arrives.
+pub fn parse_chunked(
+    buf: []u8,
+    lim: &Limits,
+    st: &mut ChunkState,
+    comptime Sink: type,
+    sink: &mut Sink,
+) Chunked {
+    loop {
+        if st.trailers {
+            // trailers: field lines up to an empty line
+            let used = st.at -% st.trailers_at
+            if used > lim.header_bytes { return Chunked.Reject(STATUS_HEADERS_TOO_LARGE) }
+            let left = lim.header_bytes -% used
+            let end = match find_line(buf, st.at, left) {
+                Line.Need => {
+                    st.work = st.work +% looked(buf, st.at, left +% 2)
+                    return Chunked.Incomplete
+                },
+                Line.Bad(too_long) => return Chunked.Reject(
+                    if too_long { STATUS_HEADERS_TOO_LARGE } else { STATUS_BAD_REQUEST },
+                ),
+                Line.At(i) => i,
+            }
+            st.work = st.work +% (end -% st.at +% 2)
+            if end == st.at { return Chunked.Done(st.at +% 2) }
+            st.at = end +% 2
+            continue
+        }
+        if st.in_data {
+            let data_end = st.at +% st.size
+            let data = match buf.slice(st.at, data_end) {
+                Some(d) => d,
+                None => return Chunked.Incomplete,
+            }
+            // the CRLF after the data
+            let cr = buf.get(data_end) ?? return Chunked.Incomplete
+            let lf = buf.get(data_end +% 1) ?? return Chunked.Incomplete
+            if *cr != b'\r' or *lf != b'\n' { return Chunked.Reject(STATUS_BAD_REQUEST) }
+            if not sink.chunk(data) { return Chunked.Reject(STATUS_INTERNAL) }
+            st.work = st.work +% st.size +% 2
+            st.total = st.total +% st.size
+            st.at = data_end +% 2
+            st.in_data = false
+            continue
+        }
+        let end = match find_line(buf, st.at, MAX_CHUNK_LINE) {
+            Line.Need => {
+                st.work = st.work +% looked(buf, st.at, MAX_CHUNK_LINE +% 2)
+                return Chunked.Incomplete
+            },
+            Line.Bad(_) => return Chunked.Reject(STATUS_BAD_REQUEST),
+            Line.At(i) => i,
+        }
+        let line = buf.slice(st.at, end) ?? return Chunked.Reject(STATUS_BAD_REQUEST)
+        let size_text = match index_of(line, b';') {
+            Some(i) => line.slice(0, i) ?? "",
+            None => line,
+        }
+        let size = parse_hex(size_text) ?? return Chunked.Reject(STATUS_BAD_REQUEST)
+        st.work = st.work +% (end -% st.at +% 2)
+        st.at = end +% 2
+        if size == 0 {
+            st.trailers = true
+            st.trailers_at = st.at
+            continue
+        }
+        if size > lim.body or st.total +% size > lim.body {
+            return Chunked.Reject(STATUS_BODY_TOO_LARGE)
+        }
+        st.in_data = true
+        st.size = size
+    }
+}

@@ -19,6 +19,8 @@ Usage (from the repo root):  uv run python examples/check.py
   examples/packages/*, and `charmc test` must pass in `runtime`, `gen` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
   generated code is current and interop with Google's protobuf.
+* NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
+  examples/packages/*, and `charmc test` must pass in each.
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
@@ -464,6 +466,10 @@ def check_application(app):
 # examples/protobuf: packages whose `charmc test` must pass.
 PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/gen", "protobuf/demo"]
 
+# The network demos on std.wire / std.pipe (docs/checklists/phase11z-network-demos.md): packages checked like
+# examples/packages/* (their `main` runs a loopback session and prints it) whose `charmc test` must pass too.
+NETWORK_DEMOS = ["dns", "http", "websocket"]
+
 
 def check_tests_pass(job):
     """`charmc test` in examples/REL must exit 0 with an "ok" result (job: (label, REL))."""
@@ -574,6 +580,9 @@ def check_all(workers):
             jobs.append((os.path.join(pkgs, name), check_package))
     jobs.append((os.path.join(HERE, "protobuf", "demo"), check_package))
     for rel in PROTOBUF_TESTED:
+        jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
+    for rel in NETWORK_DEMOS:
+        jobs.append((os.path.join(HERE, rel), check_package))
         jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
     for app in APPLICATIONS:
         jobs.append((app, check_application))

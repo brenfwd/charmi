@@ -1,0 +1,539 @@
+// Tests of the DNS demo: the codecs, the server over in-memory transports and over loopback sockets, hostile input.
+// No test waits for a time: every read is a blocking read of data that was written first (a datagram queued by the
+// kernel, a connection in the listener's backlog), so each runs the same way at any speed.
+package dns
+
+import dns.msg.*
+import dns.name.Name
+import dns.tcp
+import std.env.Env
+import std.mem
+import std.pipe
+import std.testing
+import std.wire
+import std.wire.*
+
+// ---- helpers --------------------------------------------------------------------------------------------------
+
+fn zone(alloc: mem.Allocator) !Zone {
+    var z = Zone.init(alloc, "example.com")
+    errdefer z.deinit()
+    let _ = z.add_a("www.example.com", [93u8, 184, 216, 34])?
+    let _ = z.add_aaaa("www.example.com", [
+        0x26u8,
+        0x06,
+        0x28,
+        0,
+        0x2,
+        0x20,
+        0,
+        1,
+        0x2,
+        0x48,
+        0x18,
+        0x93,
+        0x25,
+        0xc8,
+        0x19,
+        0x46,
+    ])?
+    let _ = z.add_a("mail.example.com", [10u8, 0, 0, 25])?
+    Ok(z)
+}
+
+// The query for `name` / `qtype` as bytes in `out`.
+fn query(out: &mut Out, id: u16, name: []u8, qtype: u16) !void {
+    let n = Name.parse(name) ?? return Err(testing.fail("bad name"))
+    out.clear()
+    write_query(out, id, &n, qtype)?
+    Ok()
+}
+
+// The same for a caller that wants only std.wire's errors (`name` must be valid).
+fn query_wire(out: &mut Out, id: u16, name: []u8, qtype: u16) Error!void {
+    out.clear()
+    match Name.parse(name) {
+        Some(n) => write_query(out, id, &n, qtype),
+        None => Err(invalid(0, 0)),
+    }
+}
+
+// Answer `q` and decode the header of the response.
+fn respond(z: &Zone, q: []u8, udp: bool, out: &mut Out) !Header {
+    let o = answer(z, q, udp, out)?
+    if o != Outcome.Replied { return Err(testing.fail("no reply")) }
+    var r = In { pos: 0 }
+    Ok(read(DNS, Header, out.as_slice(), &mut r)?)
+}
+
+fn is_invalid(r: Error!Name) bool {
+    match r {
+        Err(Error.Invalid(_)) => true,
+        _ => false,
+    }
+}
+
+test "an A answer, with the question's name compressed" (alloc: mem.Allocator) {
+    let z = zone(alloc)?
+    defer z.deinit()
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    query(&mut q, 7, "WWW.Example.COM", TYPE_A)?
+    let h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u16, 7, h.id)?
+    testing.expect(h.flags.qr and h.flags.aa and h.flags.rd and not h.flags.tc)?
+    testing.expect_eq(u8, RCODE_OK, h.flags.rcode)?
+    testing.expect_eq(u16, 1, h.an)?
+    let bytes = out.as_slice()
+    // header 12, question 17 + 4, then the answer: a pointer to offset 12, A, IN, ttl 300, 4 bytes
+    testing.expect_eq(usize, 12 + 21 + 2 + 10 + 4, bytes.len)?
+    testing.expect_eq(
+        []u8,
+        &[
+            0xc0u8,
+            0x0c,
+            0x00,
+            0x01,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x01,
+            0x2c,
+            0x00,
+            0x04,
+            0x5d,
+            0xb8,
+            0xd8,
+            0x22,
+        ],
+        bytes.slice(33, bytes.len) ?? "",
+    )?
+    Ok()
+}
+
+test "AAAA, ANY, no data and NXDOMAIN" (alloc: mem.Allocator) {
+    let z = zone(alloc)?
+    defer z.deinit()
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    query(&mut q, 1, "www.example.com", TYPE_AAAA)?
+    var h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u16, 1, h.an)?
+    testing.expect_eq(usize, 12 + 21 + 2 + 10 + 16, out.len())?
+    query(&mut q, 2, "www.example.com", TYPE_ANY)?
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u16, 2, h.an)?
+    query(&mut q, 3, "mail.example.com", TYPE_AAAA)?
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_OK, h.flags.rcode)?
+    testing.expect_eq(u16, 0, h.an)?
+    query(&mut q, 4, "nope.example.com", TYPE_A)?
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_NXDOMAIN, h.flags.rcode)?
+    testing.expect_eq(u16, 0, h.an)?
+    Ok()
+}
+
+test "names outside the zone are refused; names inside it that have no records exist" (
+    alloc: mem.Allocator,
+) {
+    let z = zone(alloc)?
+    defer z.deinit()
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    // another zone, the root, and a name that only ends like ours (`notexample.com`): REFUSED, not authoritative
+    let outside: [3][]u8 = ["google.com", ".", "notexample.com"]
+    for name in outside {
+        query(&mut q, 6, name, TYPE_A)?
+        let h = respond(&z, q.as_slice(), true, &mut out)?
+        testing.expect_eq(u8, RCODE_REFUSED, h.flags.rcode)?
+        testing.expect(not h.flags.aa)?
+    }
+    // the origin itself has no records but `www` is below it: NOERROR with no data, not NXDOMAIN; case is ignored
+    query(&mut q, 7, "Example.COM", TYPE_A)?
+    var h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_OK, h.flags.rcode)?
+    testing.expect(h.flags.aa)?
+    testing.expect_eq(u16, 0, h.an)?
+    query(&mut q, 8, "x.www.example.com", TYPE_A)?
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_NXDOMAIN, h.flags.rcode)?
+    Ok()
+}
+
+test "a name written after another shares its suffix" (alloc: mem.Allocator) {
+    var out = Out.init(alloc)
+    defer out.deinit()
+    var c = Compressor.new()
+    let a = Name.parse("www.example.com") ?? return Err(testing.fail("name"))
+    let b = Name.parse("mail.Example.com") ?? return Err(testing.fail("name"))
+    let d = Name.parse("example.com") ?? return Err(testing.fail("name"))
+    c.write(&mut out, &a)?
+    c.write(&mut out, &b)?
+    c.write(&mut out, &d)?
+    c.write(&mut out, &a)?
+    // www.example.com (17 bytes at 0; `example` at 4), mail + pointer to 4, a pointer to 4, a pointer to 0
+    testing.expect_eq(
+        []u8,
+        &[
+            0x03u8,
+            0x77,
+            0x77,
+            0x77,
+            0x07,
+            0x65,
+            0x78,
+            0x61,
+            0x6d,
+            0x70,
+            0x6c,
+            0x65,
+            0x03,
+            0x63,
+            0x6f,
+            0x6d,
+            0x00,
+            0x04,
+            0x6d,
+            0x61,
+            0x69,
+            0x6c,
+            0xc0,
+            0x04,
+            0xc0,
+            0x04,
+            0xc0,
+            0x00,
+        ],
+        out.as_slice(),
+    )?
+    // and it reads back
+    let m = out.as_slice()
+    var r = In { pos: 17 }
+    let back = Name.wire_decode(DNS, &mut r, m, Ctx.LATEST)?
+    testing.expect(back.eq(&b))?
+    testing.expect_eq(usize, 24, r.pos)?
+    Ok()
+}
+
+test "a response over 512 bytes is cut over UDP and whole over TCP" (alloc: mem.Allocator) {
+    var z = zone(alloc)?
+    defer z.deinit()
+    for k in 0usize..40 { let _ = z.add_a("big.example.com", [10u8, 1, 0, k.truncate(u8)])? }
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    query(&mut q, 9, "big.example.com", TYPE_A)?
+    let tcp_h = respond(&z, q.as_slice(), false, &mut out)?
+    testing.expect_eq(u16, 40, tcp_h.an)?
+    testing.expect(not tcp_h.flags.tc)?
+    testing.expect_eq(usize, 12 + 17 + 4 + 40 * 16, out.len())?
+    let udp_h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect(udp_h.flags.tc)?
+    testing.expect_eq(u16, 0, udp_h.an)?
+    testing.expect_eq(usize, 12 + 17 + 4, out.len())?
+    Ok()
+}
+
+test "names: compression pointers, loops, forward pointers, limits" (alloc: mem.Allocator) {
+    // a name that is a pointer into an earlier one: `mail` then a pointer to offset 2
+    let ok = &[0x00u8, 0x00, 0x03, 0x61, 0x62, 0x63, 0x00, 0x04, 0x6d, 0x61, 0x69, 0x6c, 0xc0, 0x02]
+    var r = In { pos: 7 }
+    let n = Name.wire_decode(DNS, &mut r, ok, Ctx.LATEST)?
+    testing.expect_eq([]u8, "\x04mail\x03abc\x00", n.bytes())?
+    testing.expect_eq(usize, ok.len, r.pos)?
+    // a pointer to itself, a pointer forward, a cycle of two pointers (each backward)
+    r = In { pos: 0 }
+    testing.expect(is_invalid(Name.wire_decode(DNS, &mut r, &[0xc0u8, 0x00], Ctx.LATEST)))?
+    r = In { pos: 0 }
+    testing.expect(is_invalid(Name.wire_decode(DNS, &mut r, &[0xc0u8, 0x02, 0x00], Ctx.LATEST)))?
+    r = In { pos: 2 }
+    testing.expect(
+        is_invalid(Name.wire_decode(DNS, &mut r, &[0x01u8, 0x61, 0xc0, 0x00], Ctx.LATEST)),
+    )?
+    r = In { pos: 4 }
+    testing.expect(
+        is_invalid(
+            Name.wire_decode(DNS, &mut r, &[0xc0u8, 0x04, 0x01, 0x61, 0xc0, 0x02], Ctx.LATEST),
+        ),
+    )?
+    // a reserved label type (01 and 10 in the top bits)
+    r = In { pos: 0 }
+    testing.expect(is_invalid(Name.wire_decode(DNS, &mut r, "\x41a\x00", Ctx.LATEST)))?
+    r = In { pos: 0 }
+    testing.expect(is_invalid(Name.wire_decode(DNS, &mut r, &[0x81u8, 0x61, 0x00], Ctx.LATEST)))?
+    // cut off inside a label and inside a pointer
+    r = In { pos: 0 }
+    testing.expect(
+        match Name.wire_decode(DNS, &mut r, "\x05ab", Ctx.LATEST) {
+            Err(Error.Truncated(_)) => true,
+            _ => false,
+        },
+    )?
+    r = In { pos: 0 }
+    testing.expect(
+        match Name.wire_decode(DNS, &mut r, &[0xc0u8], Ctx.LATEST) {
+            Err(Error.Truncated(_)) => true,
+            _ => false,
+        },
+    )?
+    // 255 bytes is the longest name: three labels of 63 bytes and one of 61 (four length bytes and the zero)
+    var text: [300]u8 = [0u8] ** 300
+    let longest = Name.parse(dotted(&mut text, 61)) ?? return Err(testing.fail("255"))
+    testing.expect_eq(usize, 255, longest.len)?
+    var out = Out.init(alloc)
+    defer out.deinit()
+    out.raw(longest.bytes())?
+    r = In { pos: 0 }
+    let back = Name.wire_decode(DNS, &mut r, out.as_slice(), Ctx.LATEST)?
+    testing.expect(back.eq(&longest))?
+    // one more byte: not a name (parse), and rejected on the wire
+    testing.expect(Name.parse(dotted(&mut text, 62)) is None)?
+    var long = Out.init(alloc)
+    defer long.deinit()
+    long.byte(63)?
+    long.raw(dotted(&mut text, 63).slice(0, 63) ?? "")?
+    long.byte(63)?
+    long.raw(dotted(&mut text, 63).slice(0, 63) ?? "")?
+    long.byte(63)?
+    long.raw(dotted(&mut text, 63).slice(0, 63) ?? "")?
+    long.byte(62)?
+    long.raw(dotted(&mut text, 63).slice(0, 62) ?? "")?
+    long.byte(0)?
+    r = In { pos: 0 }
+    testing.expect(is_invalid(Name.wire_decode(DNS, &mut r, long.as_slice(), Ctx.LATEST)))?
+    testing.expect_eq(usize, 1, (Name.parse(".") ?? return Err(testing.fail("root"))).len)?
+    testing.expect(Name.parse("a..b") is None)?
+    testing.expect(Name.parse(dotted(&mut text, 64)) is None)?
+    Ok()
+}
+
+// "aaaa...a.aaaa...a.aaaa...a.aa..a": three labels of 63 bytes and a last one of `last`, in `buf`.
+fn dotted(buf: &mut [300]u8, last: usize) []u8 {
+    var n: usize = 0
+    for label in 0usize..4 {
+        let l = if label == 3 { last } else { 63 }
+        for k in 0..l {
+            if n < 299 {
+                buf[n] = b'a'
+                n = n +% 1
+            }
+        }
+        if label < 3 and n < 299 {
+            buf[n] = b'.'
+            n = n +% 1
+        }
+    }
+    buf.slice(0, n) ?? ""
+}
+
+// std.wire's and std.pipe's errors share variant names: a function that meets both wraps each.
+const CaseError = enum {
+    @from Wire(wire.Error),
+    @from Pipe(pipe.Error),
+    @from Serve(tcp.ServeError),
+    @from(mem.AllocError) OutOfMemory,
+}
+
+/// What the TCP case saw.
+const TcpSeen = struct {
+    cut: usize,            // queries answered while the first was cut inside its header
+    whole: usize,          // queries answered after the rest arrived
+    prefix: [2]u8,         // the first two bytes on the wire: the length of the first message
+    ids: [3]u16,
+    rcodes: [3]u8,
+}
+
+test "DNS over TCP: framed queries across reads, several in one read" (alloc: mem.Allocator) {
+    var seen = TcpSeen {
+        cut: 9,
+        whole: 9,
+        prefix: [0u8] ** 2,
+        ids: [0u16] ** 3,
+        rcodes: [9u8] ** 3
+    }
+    match tcp_case(alloc, &mut seen) {
+        Ok(_) => {},
+        Err(_) => return Err(testing.fail("the TCP case failed")),
+    }
+    testing.expect_eq(usize, 0, seen.cut)?
+    testing.expect_eq(usize, 3, seen.whole)?
+    testing.expect_eq([]u8, &[0u8, 33], &seen.prefix)?  // a 2-byte big-endian length, then the message
+    testing.expect_eq([]u8, &[0u8, 0, 3], &seen.rcodes)?
+    testing.expect_eq(u16, 1, seen.ids[0])?
+    testing.expect_eq(u16, 2, seen.ids[1])?
+    testing.expect_eq(u16, 3, seen.ids[2])?
+    Ok()
+}
+
+fn tcp_case(alloc: mem.Allocator, seen: &mut TcpSeen) CaseError!void {
+    var z = Zone.init(alloc, "example.com")
+    defer z.deinit()
+    let _ = z.add_a("www.example.com", [93u8, 184, 216, 34])?
+    let _ = z.add_a("mail.example.com", [10u8, 0, 0, 25])?
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    var client = tcp.Link.init(alloc)
+    defer client.deinit()
+    var server = tcp.Link.init(alloc)
+    defer server.deinit()
+    // three queries written back to back
+    query_wire(&mut q, 1, "www.example.com", TYPE_A)?
+    client.write_frame(q.as_slice())?
+    query_wire(&mut q, 2, "mail.example.com", TYPE_A)?
+    client.write_frame(q.as_slice())?
+    query_wire(&mut q, 3, "nope.example.com", TYPE_A)?
+    client.write_frame(q.as_slice())?
+    let bytes = client.output()
+    seen.prefix[0] = *(bytes.get(0) ?? return Ok())
+    seen.prefix[1] = *(bytes.get(1) ?? return Ok())
+    // the first query arrives cut inside its header: nothing to answer yet
+    server.feed(bytes.slice(0, 5) ?? "")?
+    seen.cut = tcp.serve_buffered(&z, &mut server, &mut out)?
+    // the rest, with the other two queries behind it
+    server.feed(bytes.slice(5, bytes.len) ?? "")?
+    seen.whole = tcp.serve_buffered(&z, &mut server, &mut out)?
+    server.drain_to(&mut client)?
+    for k in 0usize..3 {
+        match client.next()? {
+            Some(resp) => {
+                var r = In { pos: 0 }
+                let h = read(DNS, Header, resp, &mut r)?
+                seen.ids[k] = h.id
+                seen.rcodes[k] = h.flags.rcode
+            },
+            None => {},
+        }
+    }
+    client.finish()?
+    Ok()
+}
+
+test "queries that are not plain queries" (alloc: mem.Allocator) {
+    let z = zone(alloc)?
+    defer z.deinit()
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    // a response is not answered
+    query(&mut q, 5, "www.example.com", TYPE_A)?
+    poke(&mut q, 2, 0x80)
+    testing.expect(answer(&z, q.as_slice(), true, &mut out)? == Outcome.Ignored)?
+    testing.expect_eq(usize, 0, out.len())?
+    // opcode 2 (STATUS): not implemented
+    query(&mut q, 5, "www.example.com", TYPE_A)?
+    poke(&mut q, 2, 0x10)
+    var h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_NOTIMP, h.flags.rcode)?
+    // two questions: format error; a question cut short: format error, only the header comes back
+    query(&mut q, 5, "www.example.com", TYPE_A)?
+    poke(&mut q, 5, 2)
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_FORMERR, h.flags.rcode)?
+    query(&mut q, 5, "www.example.com", TYPE_A)?
+    h = respond(&z, q.as_slice().slice(0, 20) ?? "", true, &mut out)?
+    testing.expect_eq(u8, RCODE_FORMERR, h.flags.rcode)?
+    testing.expect_eq(usize, 12, out.len())?
+    // class CH: refused
+    query(&mut q, 5, "www.example.com", TYPE_A)?
+    let last = q.len() -% 1
+    poke(&mut q, last, 3)
+    h = respond(&z, q.as_slice(), true, &mut out)?
+    testing.expect_eq(u8, RCODE_REFUSED, h.flags.rcode)?
+    // shorter than a header: an error, never a reply
+    testing.expect(
+        match answer(&z, q.as_slice().slice(0, 7) ?? "", true, &mut out) {
+            Err(Error.Truncated(_)) => true,
+            _ => false,
+        },
+    )?
+    Ok()
+}
+
+// Overwrite byte `at` of the message in `q` (a test's way of breaking one field).
+fn poke(q: &mut Out, at: usize, v: u8) void {
+    let m = q.as_mut_slice()
+    if at < m.len { m[at] = v }
+}
+
+// xorshift64: the fuzz inputs are the same on every run.
+fn next_random(state: &mut u64) u64 {
+    var x = *state
+    x = x ^ x.shl_wrapping(13)
+    x = x ^ x.shr_wrapping(7)
+    x = x ^ x.shl_wrapping(17)
+    *state = x
+    x
+}
+
+test "fuzz: the message decoder and the server on mutated and cut messages" (alloc: mem.Allocator) {
+    let z = zone(alloc)?
+    defer z.deinit()
+    var q = Out.init(alloc)
+    defer q.deinit()
+    var resp = Out.init(alloc)
+    defer resp.deinit()
+    var out = Out.init(alloc)
+    defer out.deinit()
+    var buf: [600]u8 = [0u8] ** 600
+    var state: u64 = 0x9e3779b97f4a7c15
+    var replied: usize = 0
+    var decoded: usize = 0
+    for round in 0usize..3000 {
+        // a valid query or a valid response (with compressed names) as the seed
+        let which = next_random(&mut state) % 3
+        if which == 0 {
+            query(&mut q, 1, "www.example.com", TYPE_ANY)?
+        } else {
+            query(&mut q, 2, "www.example.com", TYPE_ANY)?
+            let _ = answer(&z, q.as_slice(), false, &mut resp)?
+            q.clear()
+            q.raw(resp.as_slice())?
+        }
+        var n = q.len()
+        if n > 600 { n = 600 }
+        if n == 0 { continue }
+        for k in 0..n { buf[k] = *(q.as_slice().get(k) ?? break) }
+        // flip up to four bytes (a quarter of the flips make a pointer), then maybe cut
+        let flips = 1 + next_random(&mut state) % 4
+        for _ in 0..flips {
+            let at = (next_random(&mut state) % n as u64) as usize
+            let v = next_random(&mut state)
+            if at < buf.len { buf[at] = if v % 4 == 0 { 0xc0 } else { v.truncate(u8) } }
+        }
+        var len = n
+        if next_random(&mut state) % 3 == 0 { len = (next_random(&mut state) % n as u64) as usize }
+        let msg = buf.slice(0, len) ?? ""
+        // the server: an error value or a reply, never a panic or a loop
+        match answer(&z, msg, round % 2 == 0, &mut out) {
+            Ok(Outcome.Replied) => {
+                replied = replied +% 1
+                var r = In { pos: 0 }
+                let _ = read(DNS, Header, out.as_slice(), &mut r)?
+            },
+            _ => {},
+        }
+        // the decoder on the whole message: header, then what the header counts
+        var r = In { pos: 0 }
+        if read(DNS, Header, msg, &mut r) is Ok(h) {
+            var ok = true
+            for _ in 0..h.qd { if ok and read(DNS, Question, msg, &mut r) is Err(_) { ok = false } }
+            for _ in 0..h.an { if ok and read(DNS, Record, msg, &mut r) is Err(_) { ok = false } }
+            if ok { decoded = decoded +% 1 }
+        }
+    }
+    testing.expect(replied > 500)?
+    testing.expect(decoded > 500)?
+    Ok()
+}

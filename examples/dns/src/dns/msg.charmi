@@ -1,0 +1,362 @@
+// dns.msg: the DNS message (RFC 1035) on std.wire, and a server for a static zone.
+//
+// One protocol (`DNS`: big-endian, a 16-bit length prefix) and one message codec serve both transports: UDP carries
+// one message per datagram, TCP carries each message after a 2-byte big-endian length (RFC 1035 section 4.2.2; the
+// framer is std.pipe's `Framed(DNS, TCP_FRAME)`, see dns.tcp).  The header's flag word is a custom codec that
+// splits its bits into fields; names are dns.name's custom codec (compression pointers on decode); on encode the
+// `Compressor` here points a name at its earlier occurrences.
+package dns
+
+import dns.name
+import dns.name.Name
+import std.collections.List
+import std.env.Env
+import std.io
+import std.mem
+import std.wire.*
+
+pub const DNS = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U16,
+    max_len: 65535
+}
+
+/// A UDP response over this many bytes is cut (TC set, no answers): RFC 1035 section 4.2.1.
+pub const UDP_MAX: usize = 512
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_NS: u16 = 2
+pub const TYPE_AAAA: u16 = 28
+pub const TYPE_ANY: u16 = 255
+pub const CLASS_IN: u16 = 1
+
+pub const RCODE_OK: u8 = 0
+pub const RCODE_FORMERR: u8 = 1
+pub const RCODE_NXDOMAIN: u8 = 3
+pub const RCODE_NOTIMP: u8 = 4
+pub const RCODE_REFUSED: u8 = 5
+
+/// The second header word, bit by bit: `QR opcode(4) AA TC RD RA Z(3) RCODE(4)`.  The reserved bits are ignored on
+/// decode (the AD / CD bits of DNSSEC included) and written as zero.
+pub const Flags = struct {
+    pub qr: bool,
+    pub opcode: u8,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub rcode: u8,
+
+    pub fn query(rd: bool) Flags {
+        Flags { qr: false, opcode: 0, aa: false, tc: false, rd: rd, ra: false, rcode: 0 }
+    }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Flags {
+        let v = r.fixed("", data, u16, proto.endian)?
+        Ok(Flags {
+            qr: bit(v, 15),
+            opcode: ((v >> 11) & 0xf).truncate(u8),
+            aa: bit(v, 10),
+            tc: bit(v, 9),
+            rd: bit(v, 8),
+            ra: bit(v, 7),
+            rcode: (v & 0xf).truncate(u8)
+        })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        var v: u16 = ((self.opcode & 0xf) as u16) << 11 | (self.rcode & 0xf) as u16
+        if self.qr { v = v | 0x8000 }
+        if self.aa { v = v | 0x0400 }
+        if self.tc { v = v | 0x0200 }
+        if self.rd { v = v | 0x0100 }
+        if self.ra { v = v | 0x0080 }
+        out.fixed("", u16, proto.endian, v)
+    }
+}
+
+fn bit(v: u16, n: u16) bool { (v.shr_wrapping(n) & 1) == 1 }
+
+pub const Header = struct {
+    pub id: u16,
+    pub flags: Flags,
+    /// Counts of the question, answer, authority and additional sections.
+    pub qd: u16,
+    pub an: u16,
+    pub ns: u16,
+    pub ar: u16,
+}
+
+pub const Question = struct {
+    pub name: Name,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+/// A resource record; `rdata` is a view of the message.
+pub const Record = struct {
+    pub name: Name,
+    pub rtype: u16,
+    pub class: u16,
+    pub ttl: u32,
+    @wire(.Bytes, max = 65535, prefix = .U16) pub rdata: []u8,
+}
+
+// ---- encode: name compression -------------------------------------------------------------------------------
+
+const REMEMBER: usize = 16   // names remembered (the arrays below)
+
+/// The names a message holds so far, for compression: where each was written (`at`) and how many of its bytes were
+/// written literally (`lit`: the rest, if any, is a pointer), so every label start inside `lit` is a target.
+pub const Compressor = struct {
+    names: [16]Name,
+    at: [16]usize,
+    lit: [16]usize,
+    count: usize,
+
+    pub fn new() Compressor {
+        Compressor { names: [Name.root()] ** 16, at: [0usize] ** 16, lit: [0usize] ** 16, count: 0 }
+    }
+
+    /// The offset of an earlier occurrence of `n`'s labels from label `k` on, or None.
+    fn find(self: &Self, n: &Name, k: usize) ?usize {
+        let tail = n.wire.slice(k, n.len) ?? return None
+        for j in 0..self.count {
+            let other = self.names.get(j) ?? break
+            let lit = *(self.lit.get(j) ?? break)
+            let base = *(self.at.get(j) ?? break)
+            var s: usize = 0
+            while s < lit {
+                let rest = other.wire.slice(s, other.len) ?? break
+                if same(tail, rest) { return Some(base +% s) }
+                s = s +% 1 +% other.at(s) as usize
+            }
+        }
+        None
+    }
+
+    /// Write `n` at the end of `out`, ending in a pointer when a suffix was written before; remember it.
+    pub fn write(self: &mut Self, out: &mut Out, n: &Name) Error!void {
+        let start = out.len()
+        var k: usize = 0
+        var lit = n.len
+        var ptr: usize = 0
+        var pointed = false
+        while k +% 1 < n.len {
+            match self.find(n, k) {
+                Some(off) => {
+                    if off < 0x4000 {
+                        lit = k
+                        ptr = off
+                        pointed = true
+                        break
+                    }
+                },
+                None => {},
+            }
+            k = k +% 1 +% n.at(k) as usize
+        }
+        out.raw(n.wire.slice(0, lit) ?? "")?
+        if pointed {
+            out.fixed("name", u16, .Big, 0xc000 | ptr.truncate(u16))?
+        }
+        if self.count < REMEMBER and start < 0x4000 {
+            let slot = self.count
+            self.names[slot] = *n
+            self.at[slot] = start
+            self.lit[slot] = if pointed { lit } else { n.len -% 1 }
+            self.count = slot +% 1
+        }
+        Ok()
+    }
+}
+
+// Two suffixes of names in wire form are the same name (ASCII case aside).
+fn same(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for k in 0..a.len {
+        let x = *(a.get(k) ?? return false)
+        let y = *(b.get(k) ?? return false)
+        if dns.name.lower(x) != dns.name.lower(y) { return false }
+    }
+    true
+}
+
+// ---- the zone and the server --------------------------------------------------------------------------------
+
+/// One record of the zone: an A (4 bytes) or AAAA (16 bytes) address.
+pub const ZoneRec = struct {
+    pub name: Name,
+    pub rtype: u16,
+    pub ttl: u32,
+    pub data: [16]u8,
+    pub dlen: usize,
+}
+
+pub const Zone = struct {
+    pub origin: Name,
+    pub recs: List(ZoneRec),
+
+    /// A zone for `origin` (`example.com`): the server is authoritative for it and every name below it, and refuses
+    /// any other name (RFC 1035 section 4.3.2: a server that is not authoritative and does no recursion).
+    pub fn init(alloc: mem.Allocator, origin: []u8) Zone {
+        Zone { origin: Name.parse(origin) ?? Name.root(), recs: List(ZoneRec).init(alloc) }
+    }
+
+    pub fn deinit(self: Zone) void {
+        let Zone { origin, recs } = self
+        recs.deinit()
+    }
+
+    /// Add an A record; None when `name` is not a valid name.
+    pub fn add_a(self: &mut Self, name: []u8, ip: [4]u8) mem.AllocError!bool {
+        let n = Name.parse(name) ?? return Ok(false)
+        var d: [16]u8 = [0u8] ** 16
+        for k in 0usize..4 { d[k] = ip[k] }
+        self.recs.push(ZoneRec { name: n, rtype: TYPE_A, ttl: 300, data: d, dlen: 4 })?
+        Ok(true)
+    }
+
+    pub fn add_aaaa(self: &mut Self, name: []u8, ip: [16]u8) mem.AllocError!bool {
+        let n = Name.parse(name) ?? return Ok(false)
+        self.recs.push(ZoneRec { name: n, rtype: TYPE_AAAA, ttl: 300, data: ip, dlen: 16 })?
+        Ok(true)
+    }
+
+    /// `n` is the origin or below it.
+    fn contains(self: &Self, n: &Name) bool { is_suffix(&self.origin, n) }
+
+    /// Some record's name is `n` or below it (an empty non-terminal such as `example.com` over `www.example.com` exists:
+    /// NOERROR with no data, RFC 8020).
+    fn has_name(self: &Self, n: &Name) bool {
+        for r in self.recs.iter() {
+            if is_suffix(n, &r.name) { return true }
+        }
+        false
+    }
+}
+
+/// `suffix` is `whole` or a label-aligned tail of it (`example.com` of `www.example.com`), ignoring ASCII case.
+pub fn is_suffix(suffix: &Name, whole: &Name) bool {
+    var k: usize = 0
+    while k < whole.len {
+        let tail = whole.wire.slice(k, whole.len) ?? return false
+        if same(tail, suffix.bytes()) { return true }
+        k = k +% 1 +% whole.at(k) as usize
+    }
+    false
+}
+
+/// How `answer` reports what it did.
+pub const Outcome = enum {
+    /// A response was written to `out`.
+    Replied,
+    /// The message is not a query (a response, or shorter than a header): nothing is written, and nothing is
+    /// answered (answering a response would let two servers talk to each other for ever).
+    Ignored,
+}
+
+/// Answer the query in `query` into `out` (cleared first).  `udp` limits the response to 512 bytes (TC set and the
+/// answers dropped when it does not fit).  Decoding errors in the question are answered with FORMERR; an error
+/// returned is std.wire's (a header cut short) or an allocation failure.
+pub fn answer(zone: &Zone, query: []u8, udp: bool, out: &mut Out) Error!Outcome {
+    out.clear()
+    var r = In { pos: 0 }
+    let h = read(DNS, Header, query, &mut r)?
+    if h.flags.qr { return Ok(Outcome.Ignored) }
+    var flags = Flags {
+        qr: true,
+        opcode: h.flags.opcode,
+        aa: true,
+        tc: false,
+        rd: h.flags.rd,
+        ra: false,
+        rcode: RCODE_OK
+    }
+    if h.flags.opcode != 0 {
+        flags.rcode = RCODE_NOTIMP
+        flags.aa = false
+        write_header(out, h.id, &flags, 0, 0)?
+        return Ok(Outcome.Replied)
+    }
+    let q = match read(DNS, Question, query, &mut r) {
+        Ok(q) => q,
+        Err(_) => {
+            flags.rcode = RCODE_FORMERR
+            flags.aa = false
+            write_header(out, h.id, &flags, 0, 0)?
+            return Ok(Outcome.Replied)
+        },
+    }
+    if h.qd != 1 {
+        flags.rcode = RCODE_FORMERR
+        flags.aa = false
+        write_header(out, h.id, &flags, 0, 0)?
+        return Ok(Outcome.Replied)
+    }
+    if q.qclass != CLASS_IN {
+        flags.rcode = RCODE_REFUSED
+        flags.aa = false
+        write_header(out, h.id, &flags, 0, 0)?
+        return Ok(Outcome.Replied)
+    }
+    if not zone.contains(&q.name) {
+        flags.rcode = RCODE_REFUSED
+        flags.aa = false
+        write_header(out, h.id, &flags, 0, 0)?
+        return Ok(Outcome.Replied)
+    }
+    var matches: u16 = 0
+    for rec in zone.recs.iter() {
+        if rec.name.eq(&q.name) and (q.qtype == TYPE_ANY or q.qtype == rec.rtype) {
+            matches = matches +% 1
+        }
+    }
+    if matches == 0 and not zone.has_name(&q.name) { flags.rcode = RCODE_NXDOMAIN }
+    write_response(out, h.id, &flags, &q, zone, matches, true)?
+    if udp and out.len() > UDP_MAX {
+        out.clear()
+        flags.tc = true
+        write_response(out, h.id, &flags, &q, zone, 0, false)?
+    }
+    Ok(Outcome.Replied)
+}
+
+fn write_header(out: &mut Out, id: u16, flags: &Flags, qd: u16, an: u16) Error!void {
+    encode(DNS, &Header { id: id, flags: *flags, qd: qd, an: an, ns: 0, ar: 0 }, out)
+}
+
+// The header, the question and (with `answers`) the matching records, names compressed.
+fn write_response(
+    out: &mut Out,
+    id: u16,
+    flags: &Flags,
+    q: &Question,
+    zone: &Zone,
+    an: u16,
+    answers: bool,
+) Error!void {
+    write_header(out, id, flags, 1, an)?
+    var c = Compressor.new()
+    c.write(out, &q.name)?
+    out.fixed("Question.qtype", u16, .Big, q.qtype)?
+    out.fixed("Question.qclass", u16, .Big, q.qclass)?
+    if not answers { return Ok() }
+    for rec in zone.recs.iter() {
+        if not (rec.name.eq(&q.name) and (q.qtype == TYPE_ANY or q.qtype == rec.rtype)) { continue }
+        c.write(out, &rec.name)?
+        out.fixed("Record.rtype", u16, .Big, rec.rtype)?
+        out.fixed("Record.class", u16, .Big, CLASS_IN)?
+        out.fixed("Record.ttl", u32, .Big, rec.ttl)?
+        out.bytes("Record.rdata", DNS, .U16, 65535, rec.data.slice(0, rec.dlen) ?? "")?
+    }
+    Ok()
+}
+
+/// Encode a query for `name` and `qtype` (a client; tests).
+pub fn write_query(out: &mut Out, id: u16, name: &Name, qtype: u16) Error!void {
+    write_header(out, id, &Flags.query(true), 1, 0)?
+    encode(DNS, &Question { name: *name, qtype: qtype, qclass: CLASS_IN }, out)
+}
