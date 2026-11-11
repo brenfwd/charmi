@@ -15,6 +15,7 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
 import events
+import features
 import inputs
 import manifest_edit
 import manifest_edit.Edit
@@ -43,6 +44,9 @@ const ADD_USAGE: []u8 =
     \\  dependency) or the repository's (a git one): `import NAME` in your code.
     \\
     \\  --dev              add it to [dev-dependencies] (tests only)
+    \\  --optional         an optional dependency: built only when a feature of
+    \\                     yours names it (`tls = ["dep:NAME"]`)
+    \\  --features a,b     the dependency's features to turn on (`features = [..]`)
     \\  --tag T, --branch B, --rev COMMIT    the git ref to use
     \\  --package-cache DIR                  the package cache (default: $XDG_CACHE_HOME/charmi/pkg)
     \\
@@ -56,7 +60,7 @@ const REMOVE_USAGE: []u8 =
     \\
 
 const TREE_USAGE: []u8 =
-    \\usage: charmi tree [-p NAME]... [--workspace] [--depth N] [--json]
+    \\usage: charmi tree [-p NAME]... [--workspace] [--depth N] [--features] [--json]
     \\
     \\  The package's dependencies as a tree, from charmi.lock and the package
     \\  cache (no network): each with its version and source (a path, or a git
@@ -67,6 +71,9 @@ const TREE_USAGE: []u8 =
     \\                     workspace root that is not a package, or with
     \\                     --workspace, every member's
     \\  --depth N          show N levels (1: the direct dependencies only)
+    \\  --features         each package's selected features, `[a, b]`, and `(off)` for an
+    \\                     optional dependency no feature turns on; an optional
+    \\                     dependency is marked `(feature "tls")` either way
     \\  --json             one `package` event per line (NDJSON), then `finished`
     \\
 
@@ -249,6 +256,9 @@ const AddReq = struct {
     rev: []u8,
     cache: []u8,
     dev: bool,
+    /// `--optional` and `--features a,b` (D-2042): the entry's `optional` and `features`.
+    optional: bool,
+    features: []u8,
 }
 
 // `--opt VALUE` / `--opt=VALUE` at argv[i]: the value and the next index,
@@ -276,7 +286,9 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         branch: "",
         rev: "",
         cache: "",
-        dev: false
+        dev: false,
+        optional: false,
+        features: ""
     }
     var i: usize = 0
     while i < argv.len {
@@ -284,6 +296,28 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         if eq(a, "--dev") {
             req.dev = true
             i = i +% 1
+            continue
+        }
+        if eq(a, "--optional") {
+            req.optional = true
+            i = i +% 1
+            continue
+        }
+        if opt_value(argv, i, "--features") is Some(pair) {
+            let (v, next) = pair
+            if v.len == 0 {
+                return Ok(
+                    usage(
+                        env,
+                        "add",
+                        "`--features` needs a list, e.g. `--features tls,fast`",
+                        "",
+                        "",
+                    ),
+                )
+            }
+            req.features = v
+            i = next
             continue
         }
         var took = false
@@ -317,6 +351,31 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         return Ok(
             usage(env, "add", "`charmi add` needs a dependency, e.g. `charmi add ../util`", "", ""),
         )
+    }
+    if req.optional and req.dev {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "a dev-dependency cannot be `--optional`: features turn on dependencies of the package itself",
+                "",
+                "",
+            ),
+        )
+    }
+    var at: usize = 0
+    while features.next_item(req.features, &mut at) is Some(f) {
+        if not features.is_feature_name(f) {
+            return Ok(
+                usage(
+                    env,
+                    "add",
+                    "`--features` takes feature names (letters, digits, `_` and `-`), not `",
+                    f,
+                    "`",
+                ),
+            )
+        }
     }
     let refs = (if req.tag.len > 0 { 1u32 } else { 0u32 }) +%
         (if req.branch.len > 0 { 1u32 } else { 0u32 }) +%
@@ -360,6 +419,7 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         Source.Git => git_entry(env, req, &mut name, &mut source, &mut value, &mut shown)?,
     }
     if st != 0 { return Ok(st) }
+    add_entry_keys(&req, &mut value)?
     let table = table_of(req.dev)
     // An entry of that name: kept as written for the same path, replaced for
     // the same git URL (another ref), refused for another source.
@@ -394,7 +454,7 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             return Ok(refuse(env, m.as_slice(), hp.as_slice()))
         }
         keep = match kind {
-            Source.Path => true,
+            Source.Path => not req.optional and req.features.len == 0,
             Source.Git => false,
         }
     }
@@ -430,6 +490,29 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     put(&mut line, "]")?
     status(env, if same { "Unchanged" } else { "Adding" }, line.as_slice())
     lock_or_restore(env, ds, &h, req.cache, "add")
+}
+
+// `optional = true` and `features = [..]` at the end of the inline table
+// `value` (`{ path = "../util" }`), as `charmi add --optional --features a,b`
+// asks (D-2042).
+fn add_entry_keys(req: &AddReq, value: &mut List(u8)) Abort!void {
+    if not req.optional and req.features.len == 0 { return Ok() }
+    value.truncate(value.len() -% 2)
+    if req.optional { put(value, ", optional = true")? }
+    if req.features.len > 0 {
+        put(value, ", features = [")?
+        var at: usize = 0
+        var first = true
+        while features.next_item(req.features, &mut at) is Some(f) {
+            if not first { put(value, ", ")? }
+            first = false
+            put(value, "\"")?
+            put(value, f)?
+            put(value, "\"")?
+        }
+        put(value, "]")?
+    }
+    put(value, " }")
 }
 
 // Writes the lock; on failure puts charmi.toml back.
@@ -1029,9 +1112,12 @@ const Tree = linear struct {
     /// [dev-dependencies] are walked.
     json: bool,
     dev: bool,
+    /// `--features`: each package's selected set (default selection) and the
+    /// optional dependencies that are off.
+    sets: bool,
 
     fn deinit(self: Self) void {
-        let Tree { out, seen, prefix, depth: _, json: _, dev: _ } = self
+        let Tree { out, seen, prefix, depth: _, json: _, dev: _, sets: _ } = self
         out.deinit()
         seen.deinit()
         prefix.deinit()
@@ -1042,12 +1128,16 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var depth: u64 = 0
     var json = false
     var all = false
+    var sets = false
     var names = List([]u8).init(heap.page())
     defer names.deinit()
     var i: usize = 0
     while i < argv.len {
         let a = *(argv.get(i) ?? break)
-        if a == "--json" {
+        if a == "--features" {
+            sets = true
+            i = i +% 1
+        } else if a == "--json" {
             json = true
             i = i +% 1
         } else if a == "--workspace" {
@@ -1084,7 +1174,8 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         prefix: List(u8).init(heap.page()),
         depth: depth,
         json: json,
-        dev: false
+        dev: false,
+        sets: sets
     }
     defer t.deinit()
     // The packages: `-p NAME`, `--workspace`, else the one here, or every
@@ -1189,6 +1280,19 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
     defer g.deinit()
     if mi is Some(m) and not ds.has_errors() {
         deps.load_for_build(env, ds, &mut sp, m, "", &mut g)?
+        if g.ok and not ds.has_errors() and t.sets {
+            // The resolver leaves the root package without its manifest and edges:
+            // what the compile's project setup writes (project.setup_roots).
+            let rp = sp.root_pkg
+            if sp.pkg_mut(rp) is Some(p) {
+                p.manifest = Some(m)
+                if p.deps.len() == 0 { p.deps.extend_from_slice(g.root_deps.as_slice())? }
+                if p.dev_deps.len() == 0 {
+                    p.dev_deps.extend_from_slice(g.root_dev_deps.as_slice())?
+                }
+            }
+            let _ = features.resolve(ds, &mut sp, features.default_selection())?
+        }
         if g.ok and not ds.has_errors() {
             if sp.manifests.get(m as usize) is Some(man) {
                 let name = if man.name is Some(n) { ds.get_text(n) } else { "(package)" }
@@ -1210,14 +1314,17 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
                         put(&mut t.out, " v")?
                         put(&mut t.out, version)?
                     }
+                    if t.sets and sp.pkg_info(sp.root_pkg) is Some(rp) {
+                        put_set(ds, rp, &mut t.out)?
+                    }
                     put(&mut t.out, "\n")?
                 }
             }
-            branches(ds, &sp, g.root_deps.as_slice(), t, 1)?
+            branches(ds, &sp, g.root_deps.as_slice(), t, 1, mi)?
             if g.root_dev_deps.len() > 0 {
                 if not t.json { put(&mut t.out, "\n[dev-dependencies]\n")? }
                 t.dev = true
-                branches(ds, &sp, g.root_dev_deps.as_slice(), t, 1)?
+                branches(ds, &sp, g.root_dev_deps.as_slice(), t, 1, mi)?
             }
         }
     }
@@ -1290,6 +1397,7 @@ fn branches(
     xs: []u32,
     t: &mut Tree,
     level: u64,
+    parent: ?u32,
 ) Abort!void {
     var k: usize = 0
     while k < xs.len {
@@ -1309,6 +1417,8 @@ fn branches(
             put(&mut t.out, t.prefix.as_slice())?
             put(&mut t.out, if last { "└── " } else { "├── " })?
             describe(ds, p, &mut t.out)?
+            put_gate(ds, sp, p, parent, &mut t.out)?
+            if t.sets { put_set(ds, p, &mut t.out)? }
             if repeat and p.deps.len() > 0 { put(&mut t.out, " (*)")? }
             put(&mut t.out, "\n")?
         }
@@ -1319,10 +1429,47 @@ fn branches(
         var kids = List(u32).init(heap.page())
         defer kids.deinit()
         kids.extend_from_slice(p.deps.as_slice())?
-        branches(ds, sp, kids.as_slice(), t, level +% 1)?
+        branches(ds, sp, kids.as_slice(), t, level +% 1, p.manifest)?
         t.prefix.truncate(keep)
     }
     Ok()
+}
+
+// ` (feature "tls")` after an optional dependency: the feature of its
+// requirer (manifest `parent`) that turns it on, else ` (optional)`.
+fn put_gate(
+    ds: &Diagnostics,
+    sp: &project.SearchPath,
+    p: &PackageInfo,
+    parent: ?u32,
+    out: &mut List(u8),
+) Abort!void {
+    let s = p.spec ?? return Ok()
+    if not s.optional { return Ok() }
+    let pm = parent ?? return put(out, " (optional)")
+    let man = sp.manifests.get(pm as usize) ?? return put(out, " (optional)")
+    let f = features.turning_feature(ds, man, ds.get_text(s.name))
+    if f.len == 0 { return put(out, " (optional)") }
+    put(out, " (feature \"")?
+    put(out, ds.get_text(f))?
+    put(out, "\")")
+}
+
+// ` [a, b]`: the features this package's build turns on; ` (off)`: an
+// optional dependency no feature turns on (`tree --features`).
+fn put_set(ds: &Diagnostics, p: &PackageInfo, out: &mut List(u8)) Abort!void {
+    if p.off { return put(out, " (off)") }
+    let on = ds.get_text(p.features_on)
+    if on.len == 0 { return Ok() }
+    put(out, " [")?
+    var at: usize = 0
+    var first = true
+    while features.next_item(on, &mut at) is Some(f) {
+        if not first { put(out, ", ")? }
+        first = false
+        put(out, f)?
+    }
+    put(out, "]")
 }
 
 // `NAME vVERSION (SOURCE)`: a path as charmi.toml wrote it, or the git URL

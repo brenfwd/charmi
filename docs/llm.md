@@ -688,7 +688,7 @@ c_sources = ["src/*.c"]
 system_libs = ["sqlite3"]      # pkg-config --cflags --libs sqlite3
 ```
 - **Search order:** roots, `[source] path`, `-I`, std. A later duplicate is N013.
-- **Features (`std.build`, D-2042..D-2046).** `[features]` declares boolean features; `default` is on unless `--no-default-features`; select others with `--features tls` (or `--all-features`) on `build|run|check|test`. Code reads them at compile time with `std.build.feature("tls")` and `comptime if`; each package sees only its own features. A dependency entry takes `optional = true` (turn it on from a feature with `"dep:NAME"`), `features = ["x"]`, `default-features = false`. A name the package does not declare is D015 with "did you mean"; an optional dependency no feature names is W004. No `build.rs`: comptime is the build script.
+- **Features (`std.build`, D-2042..D-2046).** `[features]` declares boolean features; `default` is on unless `--no-default-features`; select others with `--features tls` (or `--all-features`) on `build|run|check|test`. Code reads them at compile time with `std.build.feature("tls")` and `comptime if`; each package sees only its own features. A dependency entry takes `optional = true` (turn it on from a feature with `"dep:NAME"`), `features = ["x"]`, `default-features = false`. A name the package does not declare is D015 with "did you mean"; an optional dependency no feature names is W004. An optional dependency that is off can be imported, but using it outside `comptime if build.feature("x") { .. }` is D015 (D-2047); `--features pkg/feat` selects a dependency's feature; `charmi tree --features` shows the sets; `charmi add ../util --optional --features loud`. No `build.rs`: comptime is the build script.
 
 ```
 # charmi.toml
