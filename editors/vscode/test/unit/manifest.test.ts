@@ -24,6 +24,7 @@ describe("package.json", () => {
     expect(props).toEqual([
       "charmi.audit.command",
       "charmi.server.args",
+      "charmi.server.bundled",
       "charmi.server.command",
       "charmi.server.cwd",
       "charmi.server.enable",

@@ -4,8 +4,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  type BundledServer,
+  bundledNote,
   buildServerLaunch,
   buildAuditCommand,
+  findBundledServer,
+  resolveServer,
+  wasiNodeArgs,
   buildTestCommand,
   DEFAULT_AUDIT_COMMAND,
   DEFAULT_ARGS,
@@ -175,6 +180,86 @@ describe("buildServerLaunch", () => {
     expect(launchProblem(badCwd)).toContain("does not exist");
     const notExec = buildServerLaunch({ command: path.join(tmp, "nope", "server") }, ctx);
     expect(launchProblem(notExec)).toContain("not an executable file");
+  });
+});
+
+// The bundled wasm server and the resolution order (decisions D-2110, D-2111).
+describe("resolveServer", () => {
+  const root = fakeCheckout("repo3");
+  const home = mkdirp("home3");
+  const ctx = { workspaceFolder: root, env: { PATH: "" }, home };
+  const ext = mkdirp("ext");
+  mkdirp("ext", "dist", "server", "std");
+  fs.writeFileSync(path.join(ext, "dist", "server", "charmc.wasm"), "\0asm");
+  fs.writeFileSync(path.join(ext, "dist", "wasm-host.js"), "");
+  fs.writeFileSync(path.join(ext, "dist", "server", "version.json"), JSON.stringify({ commit: "440a58cbcfa91543", dirty: false }));
+  const node = executable(mkdirp("nodebin"), "node");
+  const bundled = findBundledServer(ext, node) as BundledServer;
+
+  test("findBundledServer reads dist/server and its version", () => {
+    expect(bundled).toBeDefined();
+    expect(bundled.wasm).toBe(path.join(ext, "dist", "server", "charmc.wasm"));
+    expect(bundled.stdlib).toBe(path.join(ext, "dist", "server", "std"));
+    expect(bundled.version).toBe("440a58cb");
+    expect(findBundledServer(mkdirp("ext-empty"), node)).toBeUndefined();
+    expect(bundledNote(bundled)).toContain("using bundled charmi 440a58cb");
+    expect(bundledNote(bundled)).toContain("install charmi for full speed and matching diagnostics");
+  });
+  test("Node 18 needs the WASI flag, Node 20 does not", () => {
+    expect(wasiNodeArgs("18.15.0")).toContain("--experimental-wasi-unstable-preview1");
+    expect(wasiNodeArgs("20.9.0")).toEqual(["--no-warnings"]);
+  });
+  test("1. an explicit charmi.server.command wins and is never replaced", () => {
+    const r = resolveServer({ command: "/opt/x/charmc" }, ctx, bundled);
+    expect(r.source).toBe("setting");
+    expect(r.launch.command).toBe("/opt/x/charmc");
+    // even when missing: the user's setting is reported, not silently replaced
+    expect(resolveServer({ command: "nope-charmi" }, ctx, bundled, "always").source).toBe("setting");
+  });
+  test("2a. charmi on PATH", () => {
+    const onPath = executable(mkdirp("pathbin3"), "charmi");
+    const r = resolveServer({}, { ...ctx, env: { PATH: path.dirname(onPath) } }, bundled);
+    expect(r.source).toBe("path");
+    expect(r.launch.command).toBe(onPath);
+  });
+  test("2b. the charmi checkout's own build", () => {
+    const co = fakeCheckout("repo4");
+    const built = executable(path.join(co, "build", "dev"), "charmc");
+    const r = resolveServer({}, { ...ctx, workspaceFolder: co }, bundled);
+    expect(r.source).toBe("checkout");
+    expect(r.launch.command).toBe(built);
+  });
+  test("3. no native charmi: the bundled server under VS Code's Node", () => {
+    const r = resolveServer({}, ctx, bundled);
+    expect(r.source).toBe("bundled");
+    expect(r.launch.command).toBe(node);
+    expect(r.launch.args).toEqual([...bundled.nodeArgs, bundled.host, bundled.wasm, bundled.stdlib, "lsp"]);
+    expect(r.launch.env.ELECTRON_RUN_AS_NODE).toBe("1");
+    expect(r.launch.cwd).toBe(root);
+    expect(launchProblem(r.launch)).toBeUndefined();
+  });
+  test("a lone file (no workspace folder) runs the bundled server in the home directory", () => {
+    const r = resolveServer({}, { env: { PATH: "" }, home }, bundled);
+    expect(r.source).toBe("bundled");
+    expect(r.launch.cwd).toBe(home);
+    expect(launchProblem(r.launch)).toBeUndefined();
+  });
+  test("charmi.server.bundled: never reports the missing charmi; always skips the native one", () => {
+    const never = resolveServer({}, ctx, bundled, "never");
+    expect(never.source).toBe("path");
+    expect(launchProblem(never.launch)).toContain("cannot find `charmi` on PATH");
+    const onPath = executable(mkdirp("pathbin5"), "charmi");
+    expect(resolveServer({}, { ...ctx, env: { PATH: path.dirname(onPath) } }, bundled, "always").source).toBe("bundled");
+  });
+  test("no bundle in the .vsix, or custom args: no fallback", () => {
+    expect(resolveServer({}, ctx, undefined).source).toBe("path");
+    expect(resolveServer({ args: ["lsp", "--log-file=/tmp/x"] }, ctx, bundled).source).toBe("path");
+  });
+  test("package.json declares charmi.server.bundled with the same default", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "..", "..", "package.json"), "utf8"));
+    const prop = pkg.contributes.configuration.properties["charmi.server.bundled"];
+    expect(prop.default).toBe("fallback");
+    expect(prop.enum).toEqual(["fallback", "always", "never"]);
   });
 });
 

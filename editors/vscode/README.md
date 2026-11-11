@@ -100,13 +100,42 @@ requirement):
 ```sh
 cd editors/vscode
 bun install
-bun run package                         # builds dist/extension.js, writes charmi-0.1.0.vsix
+bun run package                         # builds dist/, the bundled server, writes charmi-0.1.0.vsix
 code --install-extension charmi-0.1.0.vsix
 ```
 
 (or *Extensions: Install from VSIX...* in the command palette). The language
-server is `charmc lsp`: put `charmc` on `PATH` (or in `~/.local/bin`), or open
-a charmi checkout in which charmc is built; nothing else is installed.
+server is `charmi lsp`: put `charmi` on `PATH` (or in `~/.local/bin`), or open
+a charmi checkout in which charmc is built. **Without a native charmi** the
+extension still works: it runs the bundled server (below).
+
+`bun run package` builds the bundled server with `bun run bundle-server`
+(`scripts/bundle_server.py`: charmc compiled for WebAssembly from this checkout,
+exactly as `tools/wasm_seed.py` builds the wasm seed, plus a copy of `std/`;
+about 3-6 minutes, it needs this checkout's charmc and the pinned WASI SDK,
+`uv run python tools/wasi_sdk.py`). For a quick package that reuses the checked-in
+seed instead (master's charmc as of `bootstrap/charmc.wasm.txt`'s commit):
+`cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`,
+then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
+
+### Without a native charmi: the bundled server
+
+When `charmi.server.command` is the default and no `charmi` is found (not on
+`PATH`, not in `~/.local/bin`, not built in the checkout), the extension runs
+its bundled server: charmc built for WebAssembly (`dist/server/charmc.wasm`,
+with its own copy of `std`), started by VS Code's own Node through Node's WASI
+support (`dist/wasm-host.js`); nothing else is installed. The status item reads
+*Charmi (bundled)* and its detail says "using bundled charmi X; install charmi
+for full speed and matching diagnostics"; a notification says so once.
+
+The bundled server is check only (no LLVM in WebAssembly): diagnostics, hover,
+go to definition, completion, symbols, rename and formatting all work, but it is
+about 1.5-3x slower than a native `-O2` charmi (decisions D-2110), its
+diagnostics are those of the charmc the `.vsix` was built from (not of the
+compiler you build with), and the *Run test* / audit lenses type `charmc test` /
+`charmc audit` into a terminal, which needs a native charmi. Set
+`charmi.server.bundled` to `never` to turn it off, or `always` to use it even
+when a native charmi is found.
 
 `bun run package` is the supported way to package: it builds
 `dist/extension.js` first and then runs `vsce package --no-dependencies
@@ -125,9 +154,11 @@ charmc lsp      # in ${workspaceFolder}
 
 where `charmc` is found on `PATH`, else in `~/.local/bin`, else as the newest
 build of the charmi checkout around the workspace (`build/dev/charmc` or
-`build/charmc/<hash>/charmc` or `build/chain/head/<hash>/charmc`; decisions D-1458). If none is found you get a
-notification and nothing is launched; set `charmi.server.command` to the
-binary's path.
+`build/charmc/<hash>/charmc` or `build/chain/head/<hash>/charmc`; decisions D-1458). If none is found, the
+bundled server runs (above); with `charmi.server.bundled: "never"`, or a `.vsix`
+built without one, you get a notification and nothing is launched. An explicit
+`charmi.server.command` is used as written and never replaced by the bundled
+server.
 
 ## Settings
 
@@ -135,6 +166,7 @@ binary's path.
 | --- | --- | --- |
 | `charmi.server.enable` | `true` | start the language server (highlighting and snippets work without it) |
 | `charmi.server.command` | `"charmi"` | executable; a bare name is looked up on `PATH`, and for `charmi` (or `charmc`, the same program) also in `~/.local/bin` and the checkout's builds (`build/bin/charmi`, ...) |
+| `charmi.server.bundled` | `"fallback"` | when the bundled WebAssembly server runs: `fallback` (only when no native charmi is found), `always`, `never` |
 | `charmi.server.args` | `["lsp"]` | its arguments |
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
