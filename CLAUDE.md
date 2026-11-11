@@ -149,3 +149,32 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   from both.  Name magic indices and slots (an enum or constants, the layout checked in one place).  No throwaway names
   (`s3`, `z5`) for values that mean something; when a two-line pattern repeats, write the helper.  Reviewers report an
   unreadable function as a finding, like a bug.
+
+## Process rules (user, collected 2026-11-11 from the coordinator's notes)
+
+- **Waves.**  Lanes work in parallel on their own branches and do not gate one by one.  When a wave's lanes are done
+  (or at their time box), one integration branch merges them all (`--no-ff`, one merge commit per lane so master-ci's
+  bisect can name a lane), conflicts and failures are fixed there, ONE full gate runs, and it lands on master; then the
+  next wave starts.  A migration that needs a seed goes in the wave after its feature lands (the seed is cut on the
+  feature's master commit).  An integration branch is brought up to date by merging master, never by a rebase.
+- **Models for subagents.**  Haiku for pure searches and log reading (find usages, count sites, the failing test in a
+  log).  Sonnet for mechanical or well-specified edits (re-landing branches, merges and conflicts, codemod migrations,
+  seed cuts, checklist and doc ticks, gate failures with a clear log) and for reviewers.  Opus for designing and
+  implementing a new language feature, deep compiler bugs, and work where a Sonnet attempt failed.
+- **Checklists.**  Every delegated task names its `- [ ]` checklist (docs/checklists/*.md); items are ticked only with
+  evidence, and the report gives per-item status.
+- **One report, once.**  A subagent's final answer is its report; it does not also message it, and does not repeat it
+  when a background job wakes it later.
+- **Monitors end with their job.**  A watcher on a log exits when the job ends (summary or crash line, or the PID); no
+  bare `tail -F | grep` that outlives the agent; stop every monitor before reporting.
+- **Always push** after a commit (`git push -u origin <branch>`; retry with backoff on network errors).
+- **Python through uv** (`uv sync`, `uv run ...`), never pip or a hand-made venv.
+- **Never block on a question.**  Do not use a blocking question tool; ask in plain text, state the default you are
+  proceeding with, record it in the decision, and keep working.
+- **Times:** US Pacific in chat with the user; UTC in tools, logs, commits, docs and schedules.
+- **Status and health checks:** one line when everything is nominal, detail only when something is abnormal; status
+  requests get a table (slice, status, ETA).  While work runs on the Mac (`ssh machost`), health checks include
+  `~/.local/bin/machost-health` (battery and charge rate; flag battery < 20%).
+- **Estimates:** agent work is far faster than human-calibrated intuition; measure the current rate and give the
+  optimistic figure as the estimate, the slow case as the risk.
+- **LLVM tracks tip of tree** through pinned, sha256-verified main commits and a bump tool, not release versions.
