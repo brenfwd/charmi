@@ -117,6 +117,57 @@ borrowed them and used `?`; that still works.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
 
+### Options and results (phase 11r, D-1771)
+
+Besides `??`, `?`, `is` and `match`, `?T` has `map(f)`, `ok_or(e)` and
+`ok_or_else(f)`, and `E!T` has `map(f)`, `map_err(f)`, `ok()` and `err()`:
+
+```charmi
+fn hp_of(ps: []Player, id: u32) LookupError!i32 {
+    let p = find(ps, id).ok_or(.NotFound)?   // `.NotFound`: this function's error enum
+    Ok(p.hp)
+}
+let digit = parse_digit(c).ok() ?? 0         // drops the error
+```
+
+`ok_or`'s error is evaluated first and must be free (T001 for a linear one:
+use `match`); `ok_or_else(fn () { .. })` builds it only for `None`; `ok()` /
+`err()` drop the other side, which must be free (L006).  The `.Name` / closure
+hint comes from the enclosing function's declared `E!T`; in a `!T` function
+(or a `let`) name the type: `ok_or(RegError.BadName)`,
+`ok_or_else(fn () RegError { .BadName })`.
+
+### Collections (phase 11r, D-1773)
+
+`List(T)` adds `find(pred) ?&T` and `position(pred) ?usize`, whose predicate
+may capture, and `push_n(n, v)` / `resize(n, v)` for copyable `T`:
+
+```charmi
+let id: u32 = 7                              // `|id|` captures this local
+let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
+buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
+```
+
+Every container over an allocator is made with `X.init(alloc)`, `String`
+too (`String.init(alloc)`; `String.new` is the old name, D-1774).
+
+### Strings and ASCII (phase 11r, D-1773)
+
+`std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
+`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, and reads a digit with
+`to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
+UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
+(`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
+
+```charmi
+import std.ascii
+import std.str.String                        // `String.init(alloc)`; `Str` is `std.str.Str`
+fn valid_name(s: []u8) bool {
+    for c in s { if not (ascii.is_alnum(c) or c == b'_') { return false } }
+    s.len >= 3 and s.len <= 16
+}
+```
+
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
 std is compiled: `io.Stdin` / `BufReader(R, N)` are `io.Reader`s,
@@ -297,10 +348,21 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `xor` / `max` / `min`, each with a constant `Ordering` (`.Relaxed`,
   `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`); `sync.fence(order)`.
 * `Mutex(T)`: `lock()` gives a linear `MutexGuard(T)` (`get`, `get_mut`,
-  `unlock`); `try_lock()` an `?MutexGuard(T)`; `m.with(R, f)` runs `f` on
-  `&mut T` under the lock.  A guard is linear, so a `defer g.unlock()` is
-  refused (L010): write `errdefer g.unlock()` after `lock()` and unlock on
-  the normal path.
+  `unlock`); `try_lock()` an `?MutexGuard(T)`; `m.with(f)` runs the closure
+  `f` on `&mut T` under the lock and returns its result (`f` may capture;
+  D-1772).  For a longer critical section write `var g = m.lock()` then
+  `defer g.unlock()` (11c).  On a fiber, `fiber.with_lock(T, &m, f)` waits
+  as `fiber.lock` does, letting other fibers run:
+
+  ```charmi
+  let stats = Mutex(Stats).init(Stats { total: 0 })
+  defer stats.deinit()
+  let n: u64 = 5                             // `|n|` captures this local
+  let total = stats.with(fn |n| (s: &mut Stats) u64 {
+      s.total = s.total +% n
+      s.total
+  })
+  ```
 * `RwLock(T)`: `read()` / `write()` (and `try_` forms) give linear read and
   write guards; waiting writers go before new readers.
 * `Channel(T)`: a bounded queue made with `Channel(T).init(alloc, cap)?`.
