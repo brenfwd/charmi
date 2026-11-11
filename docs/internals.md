@@ -535,7 +535,7 @@ resolve can reject them with a helpful N009.
   `charmi.lock` (`serialize_lock` / `parse_lock`, `hash_entries`):
   `fetch_graph` (`charmc fetch` / `update`, `deps.main`) writes it,
   `load_for_build` only reads it.  **The cache** (`--package-cache`,
-  default `$XDG_CACHE_HOME/charmc/pkg`): `git/db/<sha256(url)[:16]>.git`
+  default `$XDG_CACHE_HOME/charmi/pkg`): `git/db/<sha256(url)[:16]>.git`
   bare mirrors under `flock`, `git/src/<name>-<commit[:12]>/` read-only
   trees with a `.charmi-pkg` marker (`url`, `commit`, `hash`) made from
   `git ls-tree` / `cat-file` in a temporary directory and `os.replace`d;
@@ -2911,6 +2911,23 @@ a float-to-integer `Cast` (only lowered after a range test).
   passes the data pointer and the allocator (by pointer when it is
   indirect).  DWARF: a struct with `data`, `alloc` and `vtable`.
 
+## The charmi command
+
+`charmi` is charmc's binary under the language's name (D-2018; `argv[0]` decides nothing).  cli.run dispatches the
+tool's own commands first: the overview, `help CMD` (cli.help_for), `--version` (`--json`: cli.version_json),
+`new` / `init` (scaffold.charmi), `add` / `remove` / `tree` / `clean` (pkgcmd.charmi, editing charmi.toml with
+manifest_edit.charmi), then the compiler's (`fmt`, `audit`, `fix`, `lsp`, `bindgen`, `cache`, `fetch` / `update`,
+and `build|run|check|test` through parse_args).  usage.charmi holds the texts: OVERVIEW and one per build command
+(BUILD_USAGE, RUN_USAGE, CHECK_USAGE, TEST_USAGE; usage_of / usage_line); a usage error prints the error and
+cli.usage_hint (the usage line and ``run `charmi help CMD` ``).  A package's build passes a `Unit` (name, version,
+`target/` path) down run_file / cmd_build / cmd_run / cmd_check to compile_with, which writes the status lines
+(D-2023: `Compiling` when the `build_hits` counter did not move, `Finished`; only when cli.shows_status: not
+`-q` or `--json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
+events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
+`finished`) on stdout instead of rendering.  The caches are below `$XDG_CACHE_HOME/charmi` (buildcache.root_dir;
+deps.package_cache_dir is its `pkg/`).  scripts/bootstrap_chain.sh links `build/bin/charmi` and `build/bin/charmc`
+to HEAD's binary; driver.default_stdlib finds `std/` above the executable's real path.
+
 ## Driver and CLI
 
 ```
@@ -3334,7 +3351,7 @@ copy to see where -O0-level code spends its time, and compare against the -O2 bi
 
 **Build cache** (charmc, phase 12a, D-2000; relocatable entries 12a2, D-2006; spec 8.7; the `ast` and `check` namespaces and the checked std of
 charmi0's phase 7c, D-440..D-446, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
-Below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`): `obj/` and `build/`, `compiler/` (the memoized
+Below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`; `charmc/` before D-2023): `obj/` and `build/`, `compiler/` (the memoized
 identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
 `std-ast/` are counted and cleaned only.
 

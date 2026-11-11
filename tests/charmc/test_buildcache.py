@@ -18,7 +18,7 @@ private ``XDG_CACHE_HOME``.
   another directory hits, and no entry holds an absolute path, the user
   name or $HOME.
 
-Entries are ``$XDG_CACHE_HOME/charmc/<ns>/<xx>/<key>.entry``.  Whether a
+Entries are ``$XDG_CACHE_HOME/charmi/<ns>/<xx>/<key>.entry``.  Whether a
 compile hit is judged by ``cache_outcome`` alone (an entry created or
 replaced is a miss; see there), so it is one place to change when charmc
 reports hits itself.  The module is skipped when the compiler stores no
@@ -154,20 +154,20 @@ def entries(xdg: str, namespaces: tuple[str, ...] = NAMESPACES) -> dict[str, tup
     relative path -> (inode, size, mtime_ns)."""
     out: dict[str, tuple[int, int, int]] = {}
     for ns in namespaces:
-        d = os.path.join(xdg, "charmc", ns)
+        d = os.path.join(xdg, "charmi", ns)
         for dirpath, _dirs, files in os.walk(d):
             for f in files:
                 if f.endswith(".entry"):
                     p = os.path.join(dirpath, f)
                     st = os.stat(p)
-                    out[os.path.relpath(p, os.path.join(xdg, "charmc"))] = (st.st_ino, st.st_size, st.st_mtime_ns)
+                    out[os.path.relpath(p, os.path.join(xdg, "charmi"))] = (st.st_ino, st.st_size, st.st_mtime_ns)
     return out
 
 
 def all_files(xdg: str, namespaces: tuple[str, ...]) -> list[str]:
     got: list[str] = []
     for ns in namespaces:
-        for dirpath, _dirs, files in os.walk(os.path.join(xdg, "charmc", ns)):
+        for dirpath, _dirs, files in os.walk(os.path.join(xdg, "charmi", ns)):
             got.extend(os.path.relpath(os.path.join(dirpath, f), xdg) for f in files)
     return sorted(got)
 
@@ -320,7 +320,7 @@ def setUpModule() -> None:
         if p.returncode != 0:
             raise RuntimeError(f"the probe build failed ({p.returncode}):\n{p.stderr.decode()}")
         if not entries(env["XDG_CACHE_HOME"]):
-            no_cache("a build stored no entry below $XDG_CACHE_HOME/charmc/{obj,build}")
+            no_cache("a build stored no entry below $XDG_CACHE_HOME/charmi/{obj,build}")
     finally:
         shutil.rmtree(tmp, True)
 
@@ -537,7 +537,7 @@ class CorruptEntryTests(CacheCase):
         """Damages every entry of ``ns``; their sizes before."""
         sizes: dict[str, int] = {}
         for p, (_ino, size, _m) in entries(self.xdg, (ns,)).items():
-            full = os.path.join(self.xdg, "charmc", p)
+            full = os.path.join(self.xdg, "charmi", p)
             sizes[p] = size
             with open(full, "r+b") as f:
                 if how == "truncate":
@@ -720,7 +720,7 @@ class RelocationTests(CacheCase):
         got = entries(self.xdg)
         self.assertTrue(got, "no entries to look at")
         for rel in sorted(got):
-            with open(os.path.join(self.xdg, "charmc", rel), "rb") as f:
+            with open(os.path.join(self.xdg, "charmi", rel), "rb") as f:
                 data = f.read()
             for what, n in needles.items():
                 i = data.find(n)
@@ -861,7 +861,7 @@ class PhaseTimesTests(CacheCase):
 class CacheCommandTests(CacheCase):
     def test_dir(self) -> None:
         r = self.run_charmc(["cache", "dir"])
-        self.assertEqual((r.status, r.stdout.decode()), (0, os.path.join(self.xdg, "charmc") + "\n"), r.show())
+        self.assertEqual((r.status, r.stdout.decode()), (0, os.path.join(self.xdg, "charmi") + "\n"), r.show())
 
     def test_stats(self) -> None:
         args, outs = self.build_args()
@@ -870,7 +870,7 @@ class CacheCommandTests(CacheCase):
         self.assertEqual(r.status, 0, r.show())
         lines = {ln.split()[0]: ln.split() for ln in r.stdout.decode().splitlines() if ln.split()}
         self.assertIn("cache", lines, r.show())
-        self.assertIn(os.path.join(self.xdg, "charmc"), r.stdout.decode())
+        self.assertIn(os.path.join(self.xdg, "charmi"), r.stdout.decode())
         for ns in NAMESPACES:
             want = entries(self.xdg, (ns,))
             self.assertIn(ns, lines, r.show())
@@ -882,7 +882,7 @@ class CacheCommandTests(CacheCase):
         self.run_charmc(args, outs)
         n = len(entries(self.xdg))
         self.assertGreater(n, 0)
-        marker = os.path.join(self.xdg, "charmc", "pkg", "marker")
+        marker = os.path.join(self.xdg, "charmi", "pkg", "marker")
         write(marker, "kept")
         r = self.run_charmc(["cache", "clean"])
         self.assertEqual(r.status, 0, r.show())

@@ -16,7 +16,7 @@ the load and soak tests, and the write-up
 ## Run it
 
 ```
-cd examples/minecraft && charmc run -O2 -- --port 25565
+cd examples/minecraft && charmi run -O2 -- --port 25565
 ```
 
 Add `localhost:25565` in a 1.21.1 client's server list: it shows the MOTD
@@ -30,7 +30,7 @@ run it on a FIFO in the background:
 
 ```
 mkfifo /tmp/mc-console
-cd examples/minecraft && charmc run -O2 -- --port 25565 < /tmp/mc-console &
+cd examples/minecraft && charmi run -O2 -- --port 25565 < /tmp/mc-console &
 exec 3> /tmp/mc-console      # keep the FIFO open
 echo list >&3
 exec 3>&-                    # end of input: the server stops cleanly
@@ -39,7 +39,7 @@ exec 3>&-                    # end of input: the server stops cleanly
 ### Static build
 
 ```
-cd examples/minecraft && charmc build -O2 --static -o minecraft-server
+cd examples/minecraft && charmi build -O2 --static -o minecraft-server
 ```
 
 makes one self-contained executable (6.2 MB; the dynamic build is 0.37 MB and needs the
@@ -76,8 +76,8 @@ spawn, chat every 5 s and place or break a block every 2 s, then
 disconnect and print their counters:
 
 ```
-cd examples/minecraft && charmc run -O2 -- --port 25565 --max-players 100 &
-cd examples/minecraft/bot && charmc run -O2 -- --port 25565 --bots 10 --seconds 20
+cd examples/minecraft && charmi run -O2 -- --port 25565 --max-players 100 &
+cd examples/minecraft/bot && charmi run -O2 -- --port 25565 --bots 10 --seconds 20
 ```
 
 Options: `--host ADDR` (127.0.0.1), `--port N` (25565), `--bots N` (10;
@@ -98,7 +98,7 @@ SOAK_BOTS=10 SOAK_SECONDS=120 examples/minecraft/scripts/soak.sh
 Only someone with a Minecraft Java Edition 1.21.1 client can do this (the
 tests use an independent Python client); it was not done in slice 6.1b:
 
-1. `cd examples/minecraft && charmc run -O2 -- --port 25565 --world /tmp/mcworld`
+1. `cd examples/minecraft && charmi run -O2 -- --port 25565 --world /tmp/mcworld`
 2. In the 1.21.1 client: Multiplayer, Direct Connection, `localhost:25565`.
 3. Join (offline mode: any name), walk around (new chunks load, old ones
    unload), break a block (left click), place one from the hotbar (right
@@ -142,7 +142,7 @@ D-420 .. D-423 (6.1c).
 
 ## Tests
 
-* `charmc test` here: the modules' `test` blocks (codec vectors, NBT
+* `charmi test` here: the modules' `test` blocks (codec vectors, NBT
   vectors and depth 513, the key exchange, fibers and hand-backs).
 * `uv run python -m unittest discover -s tests/minecraft` from the
   repository root (the `minecraft` stage of `./ci.sh`): an independent

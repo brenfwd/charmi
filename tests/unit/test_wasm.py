@@ -304,7 +304,7 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 with open(out, "rb") as f:
                     outs.append(f.read())
-            self.assertTrue(os.listdir(os.path.join(tmp, "cache", "charmc", "build")), "the build cache stored nothing")
+            self.assertTrue(os.listdir(os.path.join(tmp, "cache", "charmi", "build")), "the build cache stored nothing")
             self.assertEqual(outs[0], outs[3])
 
     def test_hello_runs(self):

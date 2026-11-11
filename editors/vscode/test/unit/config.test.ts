@@ -9,6 +9,7 @@ import {
   buildTestCommand,
   DEFAULT_AUDIT_COMMAND,
   DEFAULT_ARGS,
+  DEFAULT_COMMAND,
   DEFAULT_TEST_COMMAND,
   describeLaunch,
   findCharmiCheckout,
@@ -116,6 +117,10 @@ describe("resolveCommand", () => {
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(dev);
     const local = executable(path.join(home, ".local", "bin"), "charmc");
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(local);
+    // `charmi` (the default, D-2023) finds the same program under its other name
+    expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(local);
+    const linked = executable(path.join(home, ".local", "bin"), "charmi");
+    expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(linked);
   });
   test("non-executable files are skipped", () => {
     const d = mkdirp("noexec");
@@ -128,16 +133,16 @@ describe("resolveCommand", () => {
 describe("buildServerLaunch", () => {
   const root = fakeCheckout("repo2");
   const ctx = { workspaceFolder: root, env: { PATH: "", KEEP: "1" }, home: mkdirp("emptyhome") };
-  test("defaults: charmc lsp in <root>", () => {
+  test("defaults: charmi lsp in <root>", () => {
     const l = buildServerLaunch({}, ctx);
-    expect(l.command).toBe("charmc"); // not on this PATH, not built in the checkout
+    expect(l.command).toBe("charmi"); // not on this PATH, not built in the checkout
     expect(l.args).toEqual(["lsp"]);
     expect(l.cwd).toBe(root);
     expect(l.env.KEEP).toBe("1");
     expect(launchProblem(l)).toBe(
-      "cannot find `charmc` on PATH; put charmc on PATH (or build it in the charmi checkout: build/dev/charmc) or set charmi.server.command",
+      "cannot find `charmi` on PATH; put charmi on PATH (`export PATH=$PWD/build/bin:$PATH` in the charmi checkout) or set charmi.server.command",
     );
-    expect(describeLaunch(l)).toBe(`charmc lsp  (cwd: ${root})`);
+    expect(describeLaunch(l)).toBe(`charmi lsp  (cwd: ${root})`);
     const charmc = executable(mkdirp("charmcbin"), "charmc");
     const found = buildServerLaunch({}, { ...ctx, env: { PATH: path.dirname(charmc) } });
     expect(found.command).toBe(charmc);
@@ -148,7 +153,7 @@ describe("buildServerLaunch", () => {
   test("the package.json defaults equal the built-in defaults", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "..", "..", "package.json"), "utf8"));
     const props = pkg.contributes.configuration.properties;
-    expect(props["charmi.server.command"].default).toBe("charmc");
+    expect(props["charmi.server.command"].default).toBe(DEFAULT_COMMAND);
     expect(props["charmi.server.args"].default).toEqual([...DEFAULT_ARGS]);
     expect(props["charmi.server.cwd"].default).toBe("${workspaceFolder}");
     expect(props["charmi.trace.server"].enum).toEqual(["off", "messages", "verbose"]);

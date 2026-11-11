@@ -6,10 +6,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// The server is `charmc lsp` (decisions D-1458): `charmc` on PATH, else in
-// ~/.local/bin, else the newest build in the charmi checkout around the
-// workspace (`build/dev/charmc`, `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`).
-export const DEFAULT_COMMAND = "charmc";
+// The server is `charmi lsp` (decisions D-1458, D-2023): `charmi` (else `charmc`, the
+// same program, D-2018) on PATH, else in ~/.local/bin, else the newest build in the
+// charmi checkout around the workspace (`build/bin/charmi`, `build/dev/charmc`,
+// `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`).
+export const DEFAULT_COMMAND = "charmi";
+/** The program's two names (D-2018): either one finds the other. */
+const SAME_PROGRAM: readonly string[] = ["charmi", "charmc"];
 export const DEFAULT_ARGS: readonly string[] = ["lsp"];
 export const DEFAULT_CWD = "${workspaceFolder}";
 
@@ -119,7 +122,7 @@ function isExecutableFile(p: string): boolean {
 
 /** The newest charmc binary built in the checkout `root`, if any. */
 export function checkoutCharmc(root: string): string | undefined {
-  const found: string[] = [path.join(root, "build", "dev", "charmc")];
+  const found: string[] = [path.join(root, "build", "bin", "charmi"), path.join(root, "build", "dev", "charmc")];
   try {
     for (const h of fs.readdirSync(path.join(root, "build", "charmc"))) found.push(path.join(root, "build", "charmc", h, "charmc"));
   } catch {
@@ -164,14 +167,18 @@ export function resolveCommand(
   const exts = platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter((e) => e !== "") : [""];
   const sep = platform === "win32" ? ";" : ":";
   const dirs = (env.PATH ?? env.Path ?? "").split(sep).filter((d) => d !== "");
-  if (command === DEFAULT_COMMAND) dirs.push(path.join(home, ".local", "bin"));
-  for (const d of dirs) {
-    for (const e of exts) {
-      const candidate = path.join(d, command + e);
-      if (isExecutableFile(candidate)) return candidate;
+  const ours = SAME_PROGRAM.includes(command);
+  if (ours) dirs.push(path.join(home, ".local", "bin"));
+  const names = ours ? [command, ...SAME_PROGRAM.filter((n) => n !== command)] : [command];
+  for (const name of names) {
+    for (const d of dirs) {
+      for (const e of exts) {
+        const candidate = path.join(d, name + e);
+        if (isExecutableFile(candidate)) return candidate;
+      }
     }
   }
-  if (command === DEFAULT_COMMAND && checkout !== undefined && isCharmiRoot(checkout)) {
+  if (ours && checkout !== undefined && isCharmiRoot(checkout)) {
     const built = checkoutCharmc(checkout);
     if (built !== undefined) return built;
   }
@@ -212,7 +219,9 @@ export function launchProblem(launch: ServerLaunch): string | undefined {
   const isPath = path.isAbsolute(launch.command) || launch.command.includes("/") || launch.command.includes("\\");
   if (!isPath) {
     const hint =
-      launch.command === DEFAULT_COMMAND ? "put charmc on PATH (or build it in the charmi checkout: build/dev/charmc) or " : "";
+      SAME_PROGRAM.includes(launch.command)
+        ? "put charmi on PATH (`export PATH=$PWD/build/bin:$PATH` in the charmi checkout) or "
+        : "";
     return `cannot find \`${launch.command}\` on PATH; ${hint}set charmi.server.command`;
   }
   if (!isExecutableFile(path.resolve(launch.cwd, launch.command))) {

@@ -94,7 +94,7 @@ class FixCommandTest(unittest.TestCase):
     def test_usage(self):
         r = run("fix")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("usage: charmc fix FILE... [--dry-run]", r.stderr)
+        self.assertIn("usage: charmi fix FILE... [--dry-run]", r.stderr)
         r = run("fix", "--frobnicate", self.path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option `--frobnicate`", r.stderr)

@@ -367,7 +367,7 @@ class CacheLab(Lab):
         return self.run(["check", "main.charmi", "--error-format=short"], **kw)
 
     def packs(self) -> list[str]:
-        top = os.path.join(self.xdg, "charmc", "check")
+        top = os.path.join(self.xdg, "charmi", "check")
         return [os.path.join(d, n) for d, _, names in os.walk(top) for n in names if n.endswith(".entry")]
 
 

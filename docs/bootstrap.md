@@ -55,6 +55,21 @@ Every stage runs inside a memory-capped systemd scope with a `timeout` (CLAUDE.m
 RSS of each stage go to `build/bootstrap/report.txt`. A stage that ends without its result was killed (memory
 cap, timeout, crash) and is reported as such; check `~/.local/state/charmi-rss-guard.log`.
 
+## Using the compiler
+
+`scripts/bootstrap_chain.sh` (or `uv run python tests/charmc/build.py`) links `build/bin/charmi` and `build/bin/charmc`
+to HEAD's binary (one program under both names, D-2018); put the directory on `PATH` once and use the language's
+name from then on (D-2023):
+
+```
+export PATH=$PWD/build/bin:$PATH           # before: CHARMC=$(uv run python tests/charmc/build.py)
+charmi new kv && cd kv && charmi run       # before: mkdir -p kv/src, a charmi.toml by hand, $CHARMC run src/main.charmi
+charmi test && charmi build -O2            # before: $CHARMC test src/main.charmi; $CHARMC build ... -O2 -o kv
+```
+
+The binary finds the standard library through the link (its real path has `std/` above it), so neither `--stdlib`
+nor `CHARMI_STDLIB` is needed.
+
 ## What makes the stages identical
 
 * The same source tree (`charmc/`, `std/`) and the same static LLVM.
