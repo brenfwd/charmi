@@ -3316,7 +3316,7 @@ code as an -O0 build, slightly slower.  The chain's HEAD charmc is -O2 since D-1
 still names functions (symbols are kept) but folds inlined callees into their callers; profile the frame-pointer
 copy to see where -O0-level code spends its time, and compare against the -O2 binary for what users pay.
 
-**Build cache** (charmc, phase 12a, D-2000; spec 8.7; the `ast` and `check` namespaces and the checked std of
+**Build cache** (charmc, phase 12a, D-2000; relocatable entries 12a2, D-2006; spec 8.7; the `ast` and `check` namespaces and the checked std of
 charmi0's phase 7c, D-440..D-446, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
 Below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`): `obj/` and `build/`, `compiler/` (the memoized
 identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
@@ -3342,14 +3342,27 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   not `--variants`): `build_key` = the entry path as given, the working directory, the front end's and the back end's
   flags (`--target`, `--cpu` and for `native` the host's CPU and features, `--target-features`, `--stdlib` and std's
   directory, the `-I` roots, the package cache, `--main-stack`, `--leak-check`, `--c-malloc`, `--pie`, check / test
-  flags and test files, `-O`, `-g`, the debug prefix maps, whether there is an output) and `ENV_NAMES` (`CC`, `PATH`,
-  `HOME`, `CHARMI_MAX_NESTING`, `CHARMI_STDLIB`, the C compiler's include-path variables).  `begin` starts the input
+  flags and test files, `-O`, `-g`, the debug prefix maps, whether there is an output), the anchors' order
+  (`order_words`), the C compiler by the program `PATH` finds (`tool_words`: real path and size) and `ENV_NAMES`
+  (`CHARMI_MAX_NESTING`, `CHARMI_STDLIB`, `PKG_CONFIG_PATH`, the C compiler's include-path variables), each path
+  word tokenized (below).  `begin` starts the input
   log; `store` writes, when the compile may be stored (spec 8.7's exclusions), the deduplicated log, the diagnostics
   (`Diagnostics.export_from`), success, the `obj` key, `@link` libraries, libm, the package link arguments, the
   `--emit-deps` list (asked with the log on) and the test names.  `replay` loads, replays the log
   (`inputs.replay`: every question asked again, any other answer is a miss), loads the `obj` entry when an output
   is wanted (one without the module text is a miss under `--emit-llvm`), imports the diagnostics
   (`import_from`) and finishes (`driver.finish_cached`: `--emit-llvm`, `--emit-obj`, the link, `--emit-deps`).
+* **Relocation** (phase 12a2, D-2006).  `buildstore.anchors_of` finds the anchors (`P` package root, `W` repository,
+  `S` std, `C` package cache, `H` `$HOME`; lower case: the real path when it differs); `buildcache.tokenize` /
+  `expand` turn an anchor directory that starts a path into byte 1 and the letter and back (a 1 of the text is
+  doubled); `mentions` finds an anchor directory anywhere.  The key words, the stored log (`relocate_log`, after
+  `dedupe`) and the `--emit-deps` list are tokenized; `inputs.replay` expands each argument, asks it and compares
+  the tokenized answer.  A compile is pinned (`pin` = the sha256 of its anchors list; a replay under other anchors
+  misses) when its diagnostics, link arguments, libraries, IR or object name an anchor directory, when a source
+  file's value path does (`files_mention`: `span.file` of an absolute path), or when a file it read does
+  (`inputs.note_content` sets `InputLog.pinned` against `InputLog.anchors`, set by `log_start_at`).  Each entry is
+  stored under the shared key and under `local_key` (the key and the anchors); `replay` tries the local one first.
+  `build` format 3.
 * **The input log** (charmc/src/inputs.charmi, `Diagnostics.log`: `InputLog`).  `project`, `resolve`, `embed`, `deps`,
   `csyms` and the codegen stage ask through `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
   `readlink` / `listdir` / `read_text` with the compile's `Diagnostics`; whole questions `embed`, `tree`, `csyms`,
