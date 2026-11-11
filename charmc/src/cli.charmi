@@ -137,6 +137,12 @@ pub const CliArgs = linear struct {
     shuffle: bool,
     seed: ?u32,
     jobs: u32,
+    /// `-j` / `--jobs` was given (else `CHARMI_JOBS`), as `auto` (CPUs, capped by memory); `build`,
+    /// `check` and `test` take it, `--keep-going` (build, check) finishes the members after a failure
+    /// (phase 12m unit 2, D-2180, D-2181).
+    jobs_given: bool,
+    jobs_auto: bool,
+    keep_going: bool,
     timeout: u32,
     /// `bench --time S` (in ms; 0: std.bench's 1 s), `--samples N`, `--save NAME`, `--compare
     /// NAME` (phase 12i, D-2070, D-2071).
@@ -234,6 +240,9 @@ pub const CliArgs = linear struct {
             shuffle: false,
             seed: None,
             jobs: 1,
+            jobs_given: false,
+            jobs_auto: false,
+            keep_going: false,
             timeout: DEFAULT_TEST_TIMEOUT,
             bench_time_ms: 0,
             bench_samples: 0,
@@ -339,7 +348,7 @@ fn usage3(ds: &mut Diagnostics, pre: []u8, x: []u8, post: []u8) Abort!Parsed {
 /// The long flags the command parser takes (what `unknown_option` suggests
 /// from), `,`-joined.
 const LONG_FLAGS: []u8 =
-    "--all-features,--c-malloc,--compare,--cpu,--debug-prefix-map,--emit-deps,--emit-llvm,--emit-obj,--error-format,--exact,--exclude,--fail-fast,--features,--filter,--help,--json,--leak-check,--link-arg,--list,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-run,--no-static,--package,--path,--pie,--profile,--quiet,--release,--samples,--save,--static,--stdlib,--target,--target-features,--time,--timeout,--variants,--verbose,--workspace"
+    "--all-features,--c-malloc,--compare,--cpu,--debug-prefix-map,--emit-deps,--emit-llvm,--emit-obj,--error-format,--exact,--exclude,--fail-fast,--features,--filter,--help,--jobs,--json,--keep-going,--leak-check,--link-arg,--list,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-run,--no-static,--package,--path,--pie,--profile,--quiet,--release,--samples,--save,--static,--stdlib,--target,--target-features,--time,--timeout,--variants,--verbose,--workspace"
 
 // `unknown option `X``, with the nearest flag when X (a `--` flag, up to a
 // `=`) is a typo of one (`--feature` for `--features`).
@@ -910,17 +919,31 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
                     ),
             )
             a.shuffle = true
-        } else if is(a, "test") and (x == "--jobs" or x == "-j" or starts(x, "--jobs=")) {
+        } else if (runs_tests(a) or is(a, "build") or is(a, "check")) and
+            (x == "--jobs" or x == "-j" or starts(x, "--jobs=")) {
             var r = tail(argv, i, 7)
             if x == "--jobs" or x == "-j" {
                 r = take_value(argv, i) ?? return needs_value(ds, x)
                 i = i +% 1
             }
             let text = val(argv, r)
-            a.jobs = timeout_ok(text) ?? 0
-            if a.jobs == 0 {
-                return usage3(ds, "invalid --jobs `", text, "` (expected a whole number above 0)")
+            a.jobs_given = true
+            a.jobs_auto = false
+            if text == "auto" {
+                a.jobs_auto = true
+            } else {
+                a.jobs = timeout_ok(text) ?? 0
+                if a.jobs == 0 {
+                    return usage3(
+                        ds,
+                        "invalid --jobs `",
+                        text,
+                        "` (expected a whole number above 0, or `auto`)",
+                    )
+                }
             }
+        } else if (is(a, "build") or is(a, "check")) and x == "--keep-going" {
+            a.keep_going = true
         } else if runs_tests(a) and (x == "--timeout" or starts(x, "--timeout=")) {
             var r = tail(argv, i, 10)
             if x == "--timeout" {
@@ -2076,11 +2099,49 @@ fn run_members(
     var jobs_tmp = List(u8).init(heap.page())
     defer jobs_tmp.deinit()
     var in_jobs = false
-    if is(a, "test") and a.jobs > 1 and chosen.len() > 1 and not a.json {
-        in_jobs = run_member_jobs(env, argv, a, &pre, &ws, chosen.as_slice(), &mut jobs_tmp)?
+    let jobs = member_jobs(env, a)
+    // The members whose command runs in a child: every one for `test`; the programs for `build` / `check`
+    // (a library is skipped or refused below, as without `--jobs`).
+    var job_set = List(usize).init(heap.page())
+    defer job_set.deinit()
+    if is_member_command(a) and jobs > 1 and chosen.len() > 1 and not a.json {
+        for c in chosen.as_slice() {
+            let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+            let here = match ws.here { Some(h) => h == c, None => false }
+            let dir = if here { "." } else { pre.get_text(m.dir) }
+            if runs_tests(a) or workspace.is_program(env, dir)? { job_set.push(c)? }
+        }
+        if job_set.len() > 1 {
+            in_jobs = run_member_jobs(
+                env,
+                argv,
+                a,
+                jobs,
+                &pre,
+                &ws,
+                job_set.as_slice(),
+                &mut jobs_tmp,
+            )?
+        }
     }
-    defer remove_member_jobs(env, &jobs_tmp, chosen.len())
+    defer remove_member_jobs(env, &jobs_tmp, job_set.len())
+    // `build` / `check` stop at the first failing member, `--keep-going` goes on (D-2181; `test` always
+    // reports every member).
+    let stops = (is(a, "build") or is(a, "check")) and not a.keep_going
+    var stopped = false
+    // The members a failure kept from starting; children that already ran still print, in member order.
+    var unrun = List(usize).init(heap.page())
+    defer unrun.deinit()
+    var next_job: usize = 0
     for c in chosen.as_slice() {
+        let in_child = in_jobs and contains_index(job_set.as_slice(), c)
+        let child_ran = in_child and testjobs.ran(env, jobs_tmp.as_slice(), next_job)
+        if in_child and not child_ran { stopped = true }
+        if stopped and not child_ran {
+            unrun.push(c)?
+            if in_child { next_job = next_job +% 1 }
+            continue
+        }
         let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
         let here = match ws.here { Some(h) => h == c, None => false }
         if a.json {
@@ -2097,8 +2158,9 @@ fn run_members(
             // Which package the test lines below belong to.
             status_line(&mut out.stdout, "Testing", pre.get_text(m.name), "")?
         }
-        if in_jobs {
-            let st = print_member_job(env, jobs_tmp.as_slice(), results.len(), out)?
+        if in_child {
+            let st = print_member_job(env, jobs_tmp.as_slice(), next_job, out)?
+            next_job = next_job +% 1
             results.push(st)?
             if status == 0 { status = st }
             continue
@@ -2140,6 +2202,10 @@ fn run_members(
         let st = got?
         results.push(st)?
         if status == 0 { status = st }
+        if st != 0 and stops { stopped = true }
+    }
+    if unrun.len() > 0 and not a.json {
+        say_stopped(&pre, &ws, unrun.as_slice(), command(a), &mut out.stderr)?
     }
     if runs_tests(a) and chosen.len() > 1 and not a.json {
         diagnostics.add(&mut out.stderr, "\ntest summary (")?
@@ -2277,24 +2343,81 @@ fn narrow_to_affected(
     Ok(if kept.len() == 0 { AFFECTED_NONE } else { AFFECTED_SOME })
 }
 
-// Starts every chosen member's `charmi test` in its own process, `--jobs` at a time (testjobs); false when
+// `build`, `check` and `test` work member by member, and take `--jobs`.
+fn is_member_command(a: &CliArgs) bool { is(a, "test") or is(a, "build") or is(a, "check") }
+
+// How many members run at once: `-j N` / `-j auto`, else `CHARMI_JOBS` (the same), else 1.  `auto` is the
+// CPU count, capped by the memory a compile takes (D-2180).
+fn member_jobs(env: &Env, a: &CliArgs) u32 {
+    var n = a.jobs
+    var auto = a.jobs_auto
+    if not a.jobs_given {
+        let v = env.vars().get("CHARMI_JOBS") ?? ""
+        if v == "auto" {
+            auto = true
+        } else if timeout_ok(v) is Some(k) and k > 0 {
+            n = k
+        }
+    }
+    if auto { return testjobs.auto_jobs(env, if is(a, "check") { 1536 } else { 3072 }) }
+    n
+}
+
+// The packages `say_stopped` names before it says `and N more`.
+const SHOWN_NAMES: usize = 5
+
+// One line when `build` / `check` left members unstarted after a failure.
+fn say_stopped(
+    pre: &Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: []usize,
+    cmd: []u8,
+    o: &mut List(u8),
+) Abort!void {
+    let first: usize = 0
+    let left = chosen.len -% first
+    if left == 0 { return Ok() }
+    diagnostics.add(o, "note: stopped after a failure; ")?
+    put_count(o, left)?
+    diagnostics.add(o, if left == 1 { " package" } else { " packages" })?
+    diagnostics.add(o, " not ")?
+    diagnostics.add(o, if cmd == "check" { "checked" } else { "built" })?
+    diagnostics.add(o, " (")?
+    var k = first
+    while k < chosen.len and k < first +% SHOWN_NAMES {
+        if k > first { diagnostics.add(o, ", ")? }
+        if ws.members.get(*(chosen.get(k) ?? break)) is Some(m) {
+            diagnostics.add(o, pre.get_text(m.name))?
+        }
+        k = k +% 1
+    }
+    if left > SHOWN_NAMES {
+        diagnostics.add(o, ", and ")?
+        put_count(o, left -% SHOWN_NAMES)?
+        diagnostics.add(o, " more")?
+    }
+    diagnostics.add(o, ")\n  = help: `--keep-going` finishes the rest\n")
+}
+
+// Starts every chosen member's command (`charmi test|build|check -p NAME`, from this directory, so the paths in
+// its output are the ones a serial run prints) in its own process, `--jobs` at a time (testjobs); false when
 // that cannot be done, and the members then run one after the other.
 fn run_member_jobs(
     env: &Env,
     argv: &List([]u8),
     a: &CliArgs,
+    jobs: u32,
     pre: &Diagnostics,
     ws: &workspace.Workspace,
     chosen: []usize,
     tmp: &mut List(u8),
 ) Abort!bool {
     if not driver.make_temp_dir(env, "charmc-jobs-", tmp) { return Ok(false) }
-    var dirs = List([]u8).init(heap.page())
-    defer dirs.deinit()
+    var names = List([]u8).init(heap.page())
+    defer names.deinit()
     for c in chosen {
         let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
-        let here = match ws.here { Some(h) => h == c, None => false }
-        dirs.push(if here { "." } else { pre.get_text(m.dir) })?
+        names.push(pre.get_text(m.name))?
     }
     var words = List(u8).init(heap.page())
     defer words.deinit()
@@ -2307,7 +2430,7 @@ fn run_member_jobs(
         put_count(&mut words, seed as usize)?
         words.push(0)?
     }
-    if testjobs.run(env, words.as_slice(), dirs.as_slice(), a.jobs, tmp.as_slice())? {
+    if testjobs.run(env, words.as_slice(), names.as_slice(), jobs, a.keep_going, tmp.as_slice())? {
         return Ok(true)
     }
     remove_member_jobs(env, tmp, chosen.len)
@@ -2342,7 +2465,7 @@ fn remove_member_jobs(env: &Env, tmp: &List(u8), members: usize) void {
         i += 1
     }
     p.clear()
-    if p.extend_from_slice(tmp.as_slice()).is_ok() and p.extend_from_slice("/dirs").is_ok() {
+    if p.extend_from_slice(tmp.as_slice()).is_ok() and p.extend_from_slice("/names").is_ok() {
         _ = env.fs().remove_file(p.as_slice())
     }
     _ = env.fs().remove_dir(tmp.as_slice())
