@@ -311,6 +311,29 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   values left, then `Closed`.  Senders and the receiver borrow the
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
+* `Shared(T)`: an immutable `T` shared by counted handles, on one thread
+  or many (Rust's `Arc`; D-1791).  `Shared(T).new(alloc, x)?` makes the
+  first handle (`try_new` hands `x` back on failure), `h.get()` gives `&T`,
+  `h.clone()` one more handle to the same value (no copy, cannot fail),
+  `h.count()` the number of handles.  Each handle is linear and released
+  by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
+  the block, or `h.into_inner()` gives it back (`None` while other handles
+  live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
+  `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
+  `heap.page()` moves into `thread.spawn` closures: encode a message once,
+  `clone()` it per receiver, and each receiver releases its handle.
+
+  ```charmi
+  let msg = Shared(List(u8)).new(heap.page(), encoded)?
+  errdefer msg.deinit()
+  let mine = msg.clone()
+  match thread.spawn(heap.page(), 64 * 1024, fn |mine| () usize {
+      let n = mine.get().len()
+      mine.deinit()
+      n
+  }) { .. }
+  msg.deinit()
+  ```
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call,
