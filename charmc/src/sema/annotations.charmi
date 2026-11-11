@@ -28,6 +28,7 @@ import sema.state.CtVal
 import sema.state.say
 import sema.state.take
 import sema.state.txt
+import types
 
 /// Where an annotation is written: on a field of `owner` or on the type.
 pub const Place = struct {
@@ -150,7 +151,7 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
             )
         }
     }
-    let lit = struct_literal(ck, a, sp, name_node, first_field)?
+    let lit = struct_literal(ck, a, sp, name_node, ann, first_field)?
     let value = evaluate(ck, lit, ann, sp, place)? ?? return Ok()
     ck.ctr.annotations.push(Annotation {
         owner: place.owner,
@@ -163,39 +164,49 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
 }
 
 /// `A { k: v, .. }` for `@A(p, k = v, ..)`: the positional argument `p`
-/// (at most one) fills the first field.
+/// (at most one) fills the first field; a field left out is `None` when it
+/// is a `?T` and `false` when it is a `bool` (Charmi has no field defaults;
+/// any other field left out is T008, as in a struct literal).
 fn struct_literal(
     ck: &mut Checker,
     a: Attribute,
     sp: Span,
     name_node: ast.NodeId,
+    ann: TypeId,
     first_field: ?ast.Sym,
 ) Abort!ast.NodeId {
     let mark = ck.ast.begin()
     if a.args.len == 1 {
         let arg = *(ck.ast.list(a.args).get(0) ?? return Err(Abort.Internal))
-        let asp = expr.node_span(ck, arg)
         let fname = first_field ?? return Err(Abort.Internal)
-        let fi = ck.ast.add(asp, Kind.FieldInit(ast.FieldInit {
-            name: fname,
-            name_span: asp,
-            value: arg
-        }))?
-        ck.ast.push_id(fi)?
+        let arg_span = expr.node_span(ck, arg)
+        push_field_init(ck, fname, arg_span, arg)?
     }
     var k: u32 = 0
     while k < a.kwargs.len {
         let kid = *(ck.ast.list(a.kwargs).get(k as usize) ?? return Err(Abort.Internal))
         k = k +% 1
-        let kn = ck.ast.get(kid) ?? return Err(Abort.Internal)
-        let ksp = kn.span
+        let kn = *(ck.ast.get(kid) ?? return Err(Abort.Internal))
         let Kind.KwArg(kw) = kn.kind else { return Err(Abort.Internal) }
-        let fi = ck.ast.add(ksp, Kind.FieldInit(ast.FieldInit {
-            name: kw.name,
-            name_span: ksp,
-            value: kw.value
-        }))?
-        ck.ast.push_id(fi)?
+        push_field_init(ck, kw.name, kn.span, kw.value)?
+    }
+    let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
+    var i: usize = 0
+    while i < n_fields {
+        let f = *((ck.ts.struct_of(ann) ?? return Err(Abort.Internal)).fields.get(i)
+            ?? return Err(Abort.Internal))
+        i = i +% 1
+        let fname = ck.ast.intern(ck.ts.text(f.name))?
+        if is_given(ck, a, fname, first_field) { continue }
+        let filler = if types.is_option(&ck.ts, f.ty) {
+            Kind.Name(ast.Name { ident: ck.ast.intern("None")?, hygiene: 0 })
+        } else if f.ty == types.BOOL {
+            Kind.BoolLit(ast.BoolLit { value: false })
+        } else {
+            continue
+        }
+        let value = ck.ast.add(sp, filler)?
+        push_field_init(ck, fname, sp, value)?
     }
     let fields = ck.ast.finish(mark)?
     ck.ast.add(sp, Kind.StructLit(ast.StructLit {
@@ -204,6 +215,22 @@ fn struct_literal(
         raw: None,
         expansion: 0
     }))
+}
+
+/// Pushes the `FieldInit` node `name: value` onto the AST's scratch list.
+fn push_field_init(ck: &mut Checker, name: ast.Sym, sp: Span, value: ast.NodeId) Abort!void {
+    let fi = ck.ast.add(sp, Kind.FieldInit(ast.FieldInit { name: name, name_span: sp, value: value }))?
+    ck.ast.push_id(fi)
+}
+
+/// The annotation `a` gives field `fname` (by name, or positionally as the
+/// first field `first_field`).
+fn is_given(ck: &Checker, a: Attribute, fname: ast.Sym, first_field: ?ast.Sym) bool {
+    if a.args.len == 1 and first_field is Some(ff) and ff.eq(fname) { return true }
+    for kid in ck.ast.list(a.kwargs) {
+        if ck.ast.get(kid) is Some(kn) and kn.kind is Kind.KwArg(kw) and kw.name.eq(fname) { return true }
+    }
+    false
 }
 
 /// The comptime value of the struct literal `lit` of type `ann` (None:

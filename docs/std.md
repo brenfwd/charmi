@@ -124,6 +124,10 @@ borrowed them and used `?`; that still works.
   shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
   value, and `{{` / `}}` are braces; anything else is C012 at the call.
   `name(T)` is `T.name` that a member of `T` named `name` cannot hide.
+  `std.meta.annotation` (phase 11q, D-1760): `of_type(T, A) ?A` and
+  `of_field(T, "field", A) ?A` read the user annotations written on a
+  struct, enum or union type and on struct fields (`@json(name = "x")`, a
+  value of the library's struct type `json`), at compile time.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
