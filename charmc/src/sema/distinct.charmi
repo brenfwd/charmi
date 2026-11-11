@@ -51,7 +51,10 @@ fn this_is(ck: &mut Checker, t: TypeId) Abort!Text {
 // `h` converted to `ty` with no change of bits (a distinct type and its
 // base have one kind, so the cast is a no-op below sema).
 fn convert(ck: &mut Checker, ty: TypeId, sp: Span, h: ExprId) Abort!ExprId {
-    if coerce.int_lit(ck, h) is Some((v, _)) { return coerce.mk_int_lit(ck, ty, sp, v, false) }
+    if coerce.int_lit(ck, h) is Some((v, _)) {
+        check_not_niche(ck, ty, types.Bound { neg: v.neg, mag: v.mag }, sp)?
+        return coerce.mk_int_lit(ck, ty, sp, v, false)
+    }
     if coerce.float_lit(ck, h) is Some(f) { return coerce.mk_float_lit(ck, ty, sp, f) }
     ck.hir.add_expr(ty, sp, HExprKind.Cast(hir.HCast { expr: h }))
 }
@@ -288,6 +291,38 @@ pub fn check_cast_into(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) 
     Ok(true)
 }
 
+/// `v` is the niche of the distinct type `t` (`.niche = N`, D-1710).
+pub fn is_niche_value(ck: &Checker, t: TypeId, v: types.Bound) bool {
+    match ck.ts.distinct_of(t) {
+        Some(d) => match d.niche {
+            Some(n) => n.neg == v.neg and n.mag == v.mag,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// T059 when the constant `v` entering the distinct type `t` is its niche:
+/// that value is `None` of a `?t`, never a `t` (D-1712).
+pub fn check_not_niche(ck: &mut Checker, t: TypeId, v: types.Bound, sp: Span) Abort!void {
+    if not is_niche_value(ck, t, v) { return Ok() }
+    say(ck, "`")?
+    types.put_bound(&mut ck.buf, v)?
+    say(ck, "` is the niche of `")?
+    say_ty(ck, t)?
+    say(ck, "` (it stands for `None`)")?
+    let m = take(ck)?
+    say(ck, "not a valid `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let lb = take(ck)?
+    say(ck, "use `None` of a `?")?
+    say_ty(ck, t)?
+    say(ck, "` for an absent value (decisions D-1712)")?
+    let help = take(ck)?
+    error_at(ck, "T059", m, sp, lb, &[], &[], Some(help))
+}
+
 /// The help of a T001 between a distinct type and another type.
 pub fn mismatch_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!?Text {
     if not (ck.ts.is_distinct(src) or ck.ts.is_distinct(target)) { return Ok(None) }
@@ -301,9 +336,12 @@ pub fn check_assoc_call(ck: &mut Checker, bc: &mut BodyChecker, e: u32, tp: Type
     let c = methods.mcall(ck, e)
     if not methods.text_is(ck, c.name, "from") {
         // The base's own conversions; reflection (`T.satisfies(I)`) stays.
+        // `NodeId.try_from(x)` enters from any integer (None out of range
+        // or at the niche, D-1712); `round_from` only on `.all` types.
+        let try_from = methods.text_is(ck, c.name, "try_from") and types.is_integer(&ck.ts, tp)
         let numeric = methods.text_is(ck, c.name, "try_from") or
             methods.text_is(ck, c.name, "round_from")
-        if d.ops == DistinctOps.All or not numeric { return Ok(None) }
+        if d.ops == DistinctOps.All or try_from or not numeric { return Ok(None) }
         member_error(ck, tp, d, c.name, c.name_span, "associated function")?
         variants.infer_unused_args(ck, bc, c.args)?
         return Ok(Some(expr.err_expr(ck, c.span)?))
@@ -321,7 +359,28 @@ pub fn check_assoc_call(ck: &mut Checker, bc: &mut BodyChecker, e: u32, tp: Type
     let a0 = variants.arg(ck, c.args, 0)
     let v = coerce.expr_to(ck, bc, a0, d.base)?
     if core.is_err(coerce.hty(ck, v)) { return Ok(Some(expr.err_expr(ck, c.span)?)) }
+    if d.niche.is_some() and coerce.int_lit(ck, v).is_none() {
+        from_runtime_error(ck, tp, c.span)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
     Ok(Some(convert(ck, tp, c.span, v)?))
+}
+
+// T059: `NodeId.from(x)` of a value not known at compile time, on a type with
+// a niche: `x` could be the niche, and Charmi does not panic (D-1712).
+fn from_runtime_error(ck: &mut Checker, t: TypeId, sp: Span) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, t)?
+    say(ck, ".from(x)` takes a constant: `")?
+    say_ty(ck, t)?
+    say(ck, "` has a niche, and `x` could be it")?
+    let m = take(ck)?
+    let lb = label(ck, "not known at compile time")?
+    say(ck, "use `")?
+    say_ty(ck, t)?
+    say(ck, ".try_from(x)`, which gives `None` for the niche or a value out of range (decisions D-1712)")?
+    let help = take(ck)?
+    error_at(ck, "T059", m, sp, lb, &[], &[], Some(help))
 }
 
 /// `n.raw()`: the base value of a distinct `n`.  Other methods exist only on

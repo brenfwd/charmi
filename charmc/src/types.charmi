@@ -223,6 +223,9 @@ pub const DistinctInfo = struct {
     pub base: TypeId,
     pub ops: DistinctOps,
     pub name: Text,
+    /// `.niche = N` (D-1710): the base value that is never a valid value of
+    /// the type, so `?T` stores `None` as it and needs no tag.
+    pub niche: ?Bound,
 }
 
 /// What a type is: one variant per class of types.py.  The nominal
@@ -471,7 +474,11 @@ pub const EnumInfo = linear struct {
     pub package_destructure: bool,
     pub package_exported: bool,
     pub args: Elems,
+    /// `?&T`, `?*T`, `?fn`: one pointer, null is `None` (D-067).
     pub niche: bool,
+    /// `?Id` of a `distinct(.niche = N)` type: laid out as the payload, the
+    /// value `N` is `None` (D-1711).
+    pub niche_value: ?Bound,
     pub layout_cache: ?EnumLayout,
     pub layout_known: bool,
     pub error_set: ?u32,
@@ -502,6 +509,7 @@ pub const EnumInfo = linear struct {
             package_exported: _,
             args: _,
             niche: _,
+            niche_value: _,
             layout_cache: _,
             layout_known: _,
             error_set: _,
@@ -1132,6 +1140,7 @@ pub const Types = linear struct {
             package_exported: false,
             args: Elems { start: 0, len: 0 },
             niche: false,
+            niche_value: None,
             layout_cache: None,
             layout_known: false,
             error_set: None,
@@ -1190,10 +1199,16 @@ pub const Types = linear struct {
 
     /// A new `distinct` type named `name` over `base` (D-1700): a fresh id
     /// with `base`'s kind.
-    pub fn new_distinct(self: &mut Self, name: []u8, base: TypeId, ops: DistinctOps) Abort!TypeId {
+    pub fn new_distinct(
+        self: &mut Self,
+        name: []u8,
+        base: TypeId,
+        ops: DistinctOps,
+        niche: ?Bound,
+    ) Abort!TypeId {
         let n = self.name(name)?
         let t = self.push_kind(self.kind(base))?
-        match self.distincts.insert(t, DistinctInfo { base: base, ops: ops, name: n }) {
+        match self.distincts.insert(t, DistinctInfo { base: base, ops: ops, name: n, niche: niche }) {
             Ok(_) => Ok(t),
             Err(_) => Err(Abort.Internal),
         }
@@ -2431,6 +2446,18 @@ pub fn is_niche(ts: &Types, t: TypeId) bool {
     }
 }
 
+/// The payload value that stands for `None` when `t` is `?Id` of a
+/// `distinct(.niche = N)` type (D-1711): `t` is laid out as the payload.
+pub fn int_niche(ts: &Types, t: TypeId) ?Bound {
+    match k(ts, t) {
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => e.niche_value,
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn default_tag_type(n_variants: u64) TypeId {
     if n_variants <= 256 { return U8 }
     if n_variants <= 65536 { return U16 }
@@ -2452,11 +2479,16 @@ pub fn make_option(ts: &mut Types, payload: TypeId) Abort!TypeId {
         Ty.Ref(_) => true,
         _ => is_c_fn(ts, payload),
     }
+    let niche_value = match ts.distinct_of(payload) {
+        Some(d) => d.niche,
+        None => None,
+    }
     let e = ts.enum_mut(t) ?? return Err(Abort.Internal)
     e.builtin = Builtin.Option
     e.args = args
     e.tag_type = Some(U8)
     e.niche = niche
+    e.niche_value = niche_value
     e.kind_complete = true
     ts.add_variant(t, "Some", Some(payload), None)?
     ts.add_variant(t, "None", None, None)?
@@ -4086,6 +4118,19 @@ fn compute_enum_layout(ts: &mut Types, t: TypeId) Abort!?EnumLayout {
     let (niche, n) = match ts.enum_of(t) {
         Some(e) => (e.niche, u32.try_from(e.variants.len()) ?? 0),
         None => return Ok(None),
+    }
+    if int_niche(ts, t).is_some() {
+        // `?Id`: the payload's own bytes (D-1711).
+        let p = ts.enum_payload(t, SOME_VARIANT) ?? return Ok(None)
+        let pl = layout_of(ts, p)?
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: pl.size,
+            align: pl.align
+        }))
     }
     if niche {
         return Ok(Some(EnumLayout {
