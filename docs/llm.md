@@ -680,6 +680,27 @@ pub fn main() i32 {
 - **Layout.** A package is a directory with `charmi.toml`; its root is `src/` (without one, the file's directory). `src/geo/point.charmi` is module `geo.point`; an optional first line `package geo` must match its directory (N010).
 - **`charmi.toml`**: `[package] name version main="app.cli" main-stack`; `[source] roots path`; `[build] leak_check (true|"all") link_args static llvm-libc c-malloc ("scudo"|"charmi")`; `[dependencies]` / `[dev-dependencies]`: `util = { path = "../util" }` or `http = { git = "URL", rev|tag|branch = "..", version = "1.2" }` (the key is the package name, `-` as `_`; modules are imported as `import http.client`). A bad value is D004. `charmi fetch` / `charmi update [NAME]` resolve git dependencies into `charmi.lock` and the package cache (`--package-cache DIR`, `--offline`, `--verify`); other commands never use the network. D008: dependency resolution failed (no name or version, two sources, a cycle, a name equal to a module of another root); D009: lockfile or package-cache problem (stale, missing, not cached, hash mismatch, git failure).
 - **Search order:** roots, `[source] path`, `-I`, std. A later duplicate is N013.
+- **Features (`std.build`, D-2042..D-2046).** `[features]` declares boolean features; `default` is on unless `--no-default-features`; select others with `--features tls` (or `--all-features`) on `build|run|check|test`. Code reads them at compile time with `std.build.feature("tls")` and `comptime if`; each package sees only its own features. A dependency entry takes `optional = true` (turn it on from a feature with `"dep:NAME"`), `features = ["x"]`, `default-features = false`. A name the package does not declare is D015 with "did you mean"; an optional dependency no feature names is W004. No `build.rs`: comptime is the build script.
+
+```
+# charmi.toml
+[features]
+default = ["color"]
+color = []
+tls = ["dep:mbed"]
+
+[dependencies]
+mbed = { path = "../mbed", optional = true }
+```
+```charmi
+import std.build
+
+fn banner() []u8 {
+    comptime if build.feature("color") { return "\x1b[1mready\x1b[0m\n" }
+    "ready\n"
+}
+```
+`charmi run` prints the colored banner; `charmi run --no-default-features` the plain one.
 - **Imports** (absolute): `import geo.point` (binds `point`), `import geo.util as u`, `import geo.point.Point` (one item visible to the importer), `import geo.point.*`; `pub import a.b` re-exports. Only imported names are in scope: `std.mem.Allocator` without `import std.mem` is N001. A name conflict is N011, an ambiguous use N012. Cycles are fine.
 - **Visibility.** Default module-private; `pub(package)` reaches the same directory (N007 outside); `pub` everywhere. Fields need `pub` (N008), and `pub mut` to be changed outside the module when the struct is linear.
 - **`@embed_file("rel")`** returns `&[N]u8`; path relative to the file, inside the package (C004), ≤ 16 MiB (D003).

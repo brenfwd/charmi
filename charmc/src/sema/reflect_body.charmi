@@ -21,6 +21,7 @@ import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
+import features
 import hir
 import hir.ExprId
 import hir.ExprId as HId
@@ -40,6 +41,7 @@ import sema.coerce
 import sema.core
 import sema.ct_for
 import sema.declare_fns
+import sema.embed_check
 import sema.expr
 import sema.fnbody
 import sema.iface_build
@@ -233,7 +235,7 @@ const NO4: [4][]u8 = ["", "", "", ""]
 
 /// The intrinsics of std.target, std.arch (and std.arch.x86 /
 /// std.arch.aarch64) and std.hint (phase 5.3, spec 3.6, D-326).
-const TYPED_INTRINSICS: [22]TypedSpec = [
+const TYPED_INTRINSICS: [25]TypedSpec = [
     TypedSpec {
         name: "target.arch",
         is_unsafe: false,
@@ -251,6 +253,30 @@ const TYPED_INTRINSICS: [22]TypedSpec = [
         ret: "TargetOs"
     },
     TypedSpec { name: "target.cpu", is_unsafe: false, params: NO4, types: NO4, n: 0, ret: "[]u8" },
+    TypedSpec {
+        name: "build.feature",
+        is_unsafe: false,
+        params: ["name", "", "", ""],
+        types: ["comptime []u8", "", "", ""],
+        n: 1,
+        ret: "bool",
+    },
+    TypedSpec {
+        name: "build.package_name",
+        is_unsafe: false,
+        params: NO4,
+        types: NO4,
+        n: 0,
+        ret: "[]u8"
+    },
+    TypedSpec {
+        name: "build.package_version",
+        is_unsafe: false,
+        params: NO4,
+        types: NO4,
+        n: 0,
+        ret: "[]u8"
+    },
     TypedSpec {
         name: "target.is_static",
         is_unsafe: false,
@@ -1509,15 +1535,26 @@ fn typed_in(
     }
     if name == "target.cpu" {
         let tgt = target_info(ck)?
-        let n = u64.try_from(ck.ds.get_text(tgt.cpu).len) ?? 0
-        let lt = core.str_lit_type(&mut ck.ts, n)?
-        let lit = ck.hir.add_expr(lt, sp, HExprKind.StrLit(hir.HStrLit {
-            value: tgt.cpu,
-            origin: EMPTY,
-            shared: hir.NO_TEXTS
-        }))?
+        return str_result(ck, bc, sp, tgt.cpu)
+    }
+    if name == "build.package_name" or name == "build.package_version" {
+        let pk = build_package(ck, sp)
+        return str_result(
+            ck,
+            bc,
+            sp,
+            if name == "build.package_name" { pk.name } else { pk.version },
+        )
+    }
+    if name == "build.feature" {
+        let a0 = arg_at(ck, c, 0)?
         let st = ck.ts.slice(types.U8, false)?
-        return coerce.coerce(ck, bc, lit, Some(st))
+        let what = txt(ck, "feature name")?
+        let h = comptime_arg_value(ck, bc, a0, st, what)?
+        if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+        if not lit_bytes(ck, h, fb)? { return Err(Abort.Internal) }
+        let argsp = hspan(ck, h)
+        return build_feature(ck, sp, argsp, fb.as_slice())
     }
     if name == "target.has_feature" or name == "arch.cpu_has" {
         let a0 = arg_at(ck, c, 0)?
@@ -1629,6 +1666,83 @@ pub fn comptime_arg_value(
     }
     w.deinit()
     r
+}
+
+// A string constant of text `t` as a `[]u8` (`target.cpu`, std.build's).
+fn str_result(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, t: Text) Abort!ExprId {
+    let n = u64.try_from(ck.ds.get_text(t).len) ?? 0
+    let lt = core.str_lit_type(&mut ck.ts, n)?
+    let lit = ck.hir.add_expr(lt, sp, HExprKind.StrLit(hir.HStrLit {
+        value: t,
+        origin: EMPTY,
+        shared: hir.NO_TEXTS
+    }))?
+    let st = ck.ts.slice(types.U8, false)?
+    coerce.coerce(ck, bc, lit, Some(st))
+}
+
+// The package whose source holds `sp` (D-2043: `std.build` answers for the
+// package that calls it, so a dependency sees its own features).
+fn build_package(ck: &Checker, sp: Span) state.EmbedPkg {
+    let none = state.EmbedPkg {
+        dir: EMPTY,
+        real: EMPTY,
+        name: EMPTY,
+        version: EMPTY,
+        features: EMPTY,
+        declared: EMPTY,
+        has_manifest: false
+    }
+    let m = embed_check.module_of_file(ck, sp.file)
+    let ms = ck.res.mods.get(m as usize) ?? return none
+    if ms.root == ids.NONE { return none }
+    let r = ck.emb.embed_roots.get(ms.root as usize) ?? return none
+    let p = r.pkg ?? return none
+    match ck.emb.embed_pkgs.get(p as usize) {
+        Some(pk) => *pk,
+        None => none,
+    }
+}
+
+// `std.build.feature("name")` at `sp` (D-2043): `true` when the calling
+// package's build turns `name` on; a name its manifest does not declare is
+// D015 with the declared ones (D-2045).
+fn build_feature(ck: &mut Checker, sp: Span, argsp: Span, fname: []u8) Abort!ExprId {
+    let pk = build_package(ck, sp)
+    var on = List(u8).init(ck.alloc)
+    defer on.deinit()
+    on.extend_from_slice(ck.ds.get_text(pk.features))?
+    if features.has_item(on.as_slice(), fname) { return bool_lit(ck, sp, true) }
+    var declared = List(u8).init(ck.alloc)
+    defer declared.deinit()
+    declared.extend_from_slice(ck.ds.get_text(pk.declared))?
+    if features.has_item(declared.as_slice(), fname) or fname == features.DEFAULT {
+        return bool_lit(ck, sp, false)
+    }
+    if pk.has_manifest {
+        say(ck, "package `")?
+        state.say_text(ck, pk.name)?
+        say(ck, "` has no feature `")?
+    } else {
+        say(ck, "there is no feature `")?
+    }
+    say(ck, fname)?
+    say(
+        ck,
+        if pk.has_manifest { "`" } else { "`: this file is not in a package (no charmi.toml)" },
+    )?
+    let m = take(ck)?
+    let l = txt(ck, "not in `[features]`")?
+    let hp = if pk.has_manifest {
+        features.help_for(&mut ck.ds, pk.declared, fname)?
+    } else {
+        txt(
+            ck,
+            "features are declared under `[features]` in a package's charmi.toml; `charmi new NAME` makes a package",
+        )?
+    }
+    expr.error(ck, features.CODE, m, Some(argsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
+    err_expr(ck, sp)
 }
 
 // `Checker.target`.
