@@ -121,7 +121,7 @@ class FixerTests(unittest.TestCase):
             "fn id(v: &mut u32) &mut u32 { v }\n"
             "pub fn main() i32 {\n"
             "    let m = Mutex(u32).init(4)\n"
-            "    let r = m.with(&mut u32, id)\n"
+            "    let r = m.with(id)\n"
             "    *r = 9\n"
             "    m.into_inner().truncate(i32)\n"
             "}\n")
@@ -140,7 +140,7 @@ class FixerTests(unittest.TestCase):
             "}\n"
             "pub fn main() i32 {\n"
             "    let m = Mutex(u32).init(4)\n"
-            "    let a = m.with(u32, bump)\n"
+            "    let a = m.with(bump)\n"
             "    (a +% m.into_inner()).truncate(i32)\n"
             "}\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -988,9 +988,9 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n"})
         warm, _ = lab.same(self)
         h, m = self.checked(warm)
-        # `twice` (three checkers); its caller `main` keeps its key (a callee's body is not part of it), and
-        # so do the others.
-        self.assertEqual(m, 3)
+        # `twice` (the two cached checkers: borrow_fn is not cached, D-1720); its caller `main` keeps its key (a
+        # callee's body is not part of it), and so do the others.
+        self.assertEqual(m, 2)
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 

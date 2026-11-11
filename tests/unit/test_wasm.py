@@ -496,10 +496,18 @@ class SeedTests(unittest.TestCase):
             tmp = os.path.realpath(tmp)
             seed = os.path.join(tmp, "charmc.wasm")
             seed_wasm(seed)
+            # The seed's own commit's std: HEAD's std may use what only a later charmc knows (std.meta.text).
+            with open(os.path.join(REPO, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
+                commit = re.search(r"^commit ([0-9a-f]{40})", f.read(), re.M).group(1)
+            archive = subprocess.run(["git", "archive", commit, "std"], cwd=REPO, capture_output=True,
+                                     timeout=scaled(120))
+            if archive.returncode != 0:
+                self.skipTest(f"no git history with the seed's commit {commit}")
+            subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
             src = os.path.join(tmp, "hello.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(HELLO)
-            args = ["build", src, "--stdlib", os.path.join(REPO, "std"), "--target", triple, "--stop-after=irbuild",
+            args = ["build", src, "--stdlib", os.path.join(tmp, "std"), "--target", triple, "--stop-after=irbuild",
                     f"--emit-llvm-raw={tmp}/hello.ll", "-o", f"{tmp}/unused"]
             p = run_seed(seed, args, tmp, [REPO, tmp], 600)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

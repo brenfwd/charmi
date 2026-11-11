@@ -195,7 +195,7 @@ describe("bundled client with a fake server", () => {
       await state.commands.get("charmi.restartServer")!();
       await waitFor("error message", () => state.errors.length > 0);
       expect(state.errors.length).toBe(1);
-      expect(state.errors[0]).toContain("cannot find `charmc` on PATH");
+      expect(state.errors[0]).toContain("cannot find `charmi` on PATH");
       await new Promise((r) => setTimeout(r, 500));
       // Nothing was spawned (earlier tests' servers have all exited: see exitedLines).
       expect(state.output.some((l) => l.includes("server process"))).toBe(false);
