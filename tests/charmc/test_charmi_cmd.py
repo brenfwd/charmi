@@ -397,6 +397,13 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
         r = self.charmi("tree", cwd=app)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.0.0 (path ../util)\n", ""))
+        r = self.charmi("tree", "--json", cwd=app)  # D-2026: one `package` event per line
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual([json.loads(line) for line in r.stdout.splitlines()], [
+            {"type": "package", "name": "app", "version": "0.0.0", "source": "root", "depth": 0, "dev": False, "repeat": False},
+            {"type": "package", "name": "util", "version": "0.0.0", "source": "path", "path": "../util", "depth": 1,
+             "dev": False, "repeat": False},
+            {"type": "finished", "status": "ok", "exit": 0}])
         r = self.charmi("remove", "util", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "    Removing util from [dependencies]\n")
@@ -467,6 +474,11 @@ class PackageCommandTests(CharmiTest):
                          f'[package]\nname = "app"\n\n[dependencies]\ngl = {{ git = "{repo.url}", tag = "v1.10.0" }}\n')
         r = self.charmi("tree", cwd=app)
         self.assertEqual(r.stdout, f"app\n└── gl v1.10.0 (git {repo.url}, tag v1.10.0 @ {c110[:7]})\n")
+        r = self.charmi("tree", "--json", "--depth", "1", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.splitlines()[1]),
+                         {"type": "package", "name": "gl", "version": "1.10.0", "source": "git", "url": repo.url,
+                          "tag": "v1.10.0", "commit": c110, "depth": 1, "dev": False, "repeat": False})
         # the same source with another ref replaces the entry; a branch follows `update`
         r = self.charmi("add", repo.url, "--branch", "main", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)

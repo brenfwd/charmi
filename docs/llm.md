@@ -846,7 +846,7 @@ charmi clean                            # removes target/ (--cache: the build ca
 
 **What it prints** (D-2023): on a terminal, Cargo-style status lines on stderr: `Compiling kv v0.1.0` (the version when charmi.toml has one; not printed on a build-cache hit), then `Finished dev [-O0] target/dev/kv in 1.24s` (`build`), `Finished dev [-O0] in 0.13s` and `Running kv` (`run`), `Finished check in 0.12s` (`check`). `test` prints its own per-test lines and summary instead. Piped (scripts, tests, CI) there are none, so the output is the same hit or miss; `-v` / `--verbose` shows them anyway, `-q` / `--quiet` never. A usage error is three lines: the error, the command's usage line, ``run `charmi help build` for its options``. The caches are below `~/.cache/charmi/` (`charmi cache dir`; the package cache is `pkg/`).
 
-**Machine-readable output** (`--json` on `build`, `check`, `run`, `test`, and `charmi --version --json`): NDJSON on stdout, one object per line, each with `"type"`; the human text and the status lines are not printed:
+**Machine-readable output** (`--json` on `build`, `check`, `run`, `test`, `tree`, and `charmi --version --json`): NDJSON on stdout, one object per line, each with `"type"`; the human text and the status lines are not printed:
 ```
 {"type":"diagnostic","code":"T001","level":"error","message":"mismatched types","file":"src/main.charmi","line":4,"column":17,"labels":[{"file":"src/main.charmi","line":4,"column":17,"message":"expected `i32`, found `bool`"}],"notes":[],"help":null}
 {"type":"artifact","path":"/home/me/kv/target/dev/kv"}
@@ -857,7 +857,7 @@ charmi clean                            # removes target/ (--cache: the build ca
 - `artifact`: `path`, the executable `build` wrote (an absolute path).
 - `finished`: last; `status` `ok` / `failed` and the `exit` code. With `run` it ends the build; what follows on stdout is the program's own output, not JSON.
 - `version`: `version`, `edition`, `compiler` (the binary's hash, 12 hex digits, or `null`).
-`tree --json` is not implemented yet.
+- `package` (`tree --json`): one per line of the drawing, root first (`"source":"root"`, depth 0): `name`, `version` (`0.0.0` when the manifest has none), `source` (`root` / `path` / `git`), for a path one `path` as written in charmi.toml, for a git one `url`, its ref (`tag`, `branch` or `rev`) and the locked `commit`; `depth` (1 for a direct dependency), `dev` (under `[dev-dependencies]`), `repeat` (shown before: `(*)`, not expanded again).
 
 `charmi` and `charmc` are the same binary (D-2018): every command below works under either name (`charmi --help`, `charmi help CMD`). `scripts/bootstrap_chain.sh` builds it and links `build/bin/charmi` and `build/bin/charmc` to it: `export PATH=$PWD/build/bin:$PATH`. Get it with `scripts/bootstrap_chain.sh` (builds HEAD's charmc from the Python seed through `bootstrap/chain.txt`; the last line names the binary, `build/chain/head/<hash>/charmc`; docs/bootstrap.md). Run it memory-capped in this repo (CLAUDE.md).
 - **`charmi fmt [--check] [FILE|DIR|-]...`**: the one style (width 100, no options); without a path, the package's roots and `tests/`; `-` filters stdin to stdout. `--check` writes nothing, prints a unified diff per file and exits 1 if any would change; a file that does not parse is left alone (exit 1, the syntax errors on stderr). `// fmt: ignore-file` as the first or last line skips a file. CI runs `charmi fmt --check` over std, examples, tests and charmc: format before committing.

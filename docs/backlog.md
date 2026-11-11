@@ -561,8 +561,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ## 12c part 3 (D-2023) left open (2026-11-11)
 
-- `tree --json`: not done (time box); pkgcmd.tree would emit one `package` event per node (name, version, source, ref,
-  commit, depth, dev).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
+- `tree --json`: done in 12d's lane (D-2026).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
 - `Compiling` is printed with the compile's diagnostics, not before the compile starts: whether a compile is a cache
   hit is known only after the lookup inside driver.compile_file.  A progress line needs a callback from the driver.
 - Ergonomics review (sonnet, part 3): unknown command / `help nope` still print the whole overview after the error

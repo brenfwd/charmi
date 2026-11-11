@@ -14,6 +14,7 @@ import deps.Graph
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
+import events
 import inputs
 import manifest_edit
 import manifest_edit.Edit
@@ -54,7 +55,7 @@ const REMOVE_USAGE: []u8 =
     \\
 
 const TREE_USAGE: []u8 =
-    \\usage: charmi tree [--depth N]
+    \\usage: charmi tree [--depth N] [--json]
     \\
     \\  The package's dependencies as a tree, from charmi.lock and the package
     \\  cache (no network): each with its version and source (a path, or a git
@@ -62,6 +63,7 @@ const TREE_USAGE: []u8 =
     \\  before is marked (*) and not expanded again.
     \\
     \\  --depth N          show N levels (1: the direct dependencies only)
+    \\  --json             one `package` event per line (NDJSON), then `finished`
     \\
 
 const CLEAN_USAGE: []u8 =
@@ -1018,9 +1020,13 @@ const Tree = linear struct {
     seen: List(u32),
     prefix: List(u8),
     depth: u64,
+    /// `--json`: `package` events instead of the drawing; `dev` while the
+    /// [dev-dependencies] are walked.
+    json: bool,
+    dev: bool,
 
     fn deinit(self: Self) void {
-        let Tree { out, seen, prefix, depth: _ } = self
+        let Tree { out, seen, prefix, depth: _, json: _, dev: _ } = self
         out.deinit()
         seen.deinit()
         prefix.deinit()
@@ -1029,10 +1035,14 @@ const Tree = linear struct {
 
 fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var depth: u64 = 0
+    var json = false
     var i: usize = 0
     while i < argv.len {
         let a = *(argv.get(i) ?? break)
-        if opt_value(argv, i, "--depth") is Some(pair) {
+        if a == "--json" {
+            json = true
+            i = i +% 1
+        } else if opt_value(argv, i, "--depth") is Some(pair) {
             let (v, next) = pair
             let n = project.parse_size(v) ?? 0
             if n == 0 or v.len == 0 or not all_digits(v) {
@@ -1075,7 +1085,9 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         out: List(u8).init(heap.page()),
         seen: List(u32).init(heap.page()),
         prefix: List(u8).init(heap.page()),
-        depth: depth
+        depth: depth,
+        json: json,
+        dev: false
     }
     defer t.deinit()
     var g = Graph.init()
@@ -1084,19 +1096,39 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         deps.load_for_build(env, ds, &mut sp, m, "", &mut g)?
         if g.ok and not ds.has_errors() {
             if sp.manifests.get(m as usize) is Some(man) {
-                put(&mut t.out, if man.name is Some(n) { ds.get_text(n) } else { "(package)" })?
-                if man.version is Some(v) {
-                    put(&mut t.out, " v")?
-                    put(&mut t.out, ds.get_text(v))?
+                let name = if man.name is Some(n) { ds.get_text(n) } else { "(package)" }
+                let version = if man.version is Some(v) { ds.get_text(v) } else { "" }
+                if json {
+                    // no `[package] version` is 0.0.0, as for a dependency
+                    package_event(name, if version.len > 0 { version } else { "0.0.0" }, &mut t.out)?
+                    put(&mut t.out, ",\"source\":\"root\",\"depth\":0,\"dev\":false,\"repeat\":false}\n")?
+                } else {
+                    put(&mut t.out, name)?
+                    if version.len > 0 {
+                        put(&mut t.out, " v")?
+                        put(&mut t.out, version)?
+                    }
+                    put(&mut t.out, "\n")?
                 }
-                put(&mut t.out, "\n")?
             }
             branches(ds, &sp, g.root_deps.as_slice(), &mut t, 1)?
             if g.root_dev_deps.len() > 0 {
-                put(&mut t.out, "\n[dev-dependencies]\n")?
+                if not json { put(&mut t.out, "\n[dev-dependencies]\n")? }
+                t.dev = true
                 branches(ds, &sp, g.root_dev_deps.as_slice(), &mut t, 1)?
             }
         }
+    }
+    let status: u8 = if ds.has_errors() or not g.ok { 1 } else { 0 }
+    if json {
+        var r = List(u8).init(heap.page())
+        defer r.deinit()
+        events.put_diagnostics(ds, &mut r)?
+        if status == 0 { put(&mut r, t.out.as_slice())? }
+        events.put_finished(status, &mut r)?
+        var o = env.stdout()
+        let _ = o.write_all(r.as_slice())
+        return Ok(status)
     }
     if ds.len() > 0 {
         var r = List(u8).init(heap.page())
@@ -1105,10 +1137,54 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         var e = env.stderr()
         let _ = e.write_all(r.as_slice())
     }
-    if ds.has_errors() or not g.ok { return Ok(1) }
+    if status != 0 { return Ok(status) }
     var o = env.stdout()
     let _ = o.write_all(t.out.as_slice())
     Ok(0)
+}
+
+// `{"type":"package","name":N,"version":V` (the caller closes the object).
+fn package_event(name: []u8, version: []u8, out: &mut List(u8)) Abort!void {
+    put(out, "{\"type\":\"package\",\"name\":")?
+    events.put_string(name, out)?
+    put(out, ",\"version\":")?
+    events.put_string(version, out)
+}
+
+// The rest of a dependency's `package` event (D-2026): its source (`path` and
+// the path as written, or `git`, the URL, the ref kind and value, the locked
+// commit), its depth, whether it is a dev-dependency, and whether it was
+// shown before (`(*)` in the drawing).
+fn package_event_rest(ds: &Diagnostics, p: &PackageInfo, t: &mut Tree, level: u64, repeat: bool) Abort!void {
+    if p.url.len != 0 {
+        put(&mut t.out, ",\"source\":\"git\",\"url\":")?
+        events.put_string(ds.get_text(p.url), &mut t.out)?
+        if p.spec is Some(s) {
+            let (kind, value) = project.dep_ref(s)
+            let k = match kind {
+                project.RefKind.Tag => "tag",
+                project.RefKind.Branch => "branch",
+                project.RefKind.Rev => "rev",
+                project.RefKind.NoRef => "",
+            }
+            if k.len > 0 {
+                put(&mut t.out, ",\"")?
+                put(&mut t.out, k)?
+                put(&mut t.out, "\":")?
+                events.put_string(ds.get_text(value), &mut t.out)?
+            }
+        }
+        put(&mut t.out, ",\"commit\":")?
+        events.put_string(ds.get_text(p.commit), &mut t.out)?
+    } else {
+        put(&mut t.out, ",\"source\":\"path\",\"path\":")?
+        let path = if p.spec is Some(s) and s.path is Some(x) { ds.get_text(x) } else { "" }
+        events.put_string(path, &mut t.out)?
+    }
+    put(&mut t.out, ",\"depth\":")?
+    events.put_number(level, &mut t.out)?
+    put(&mut t.out, if t.dev { ",\"dev\":true" } else { ",\"dev\":false" })?
+    put(&mut t.out, if repeat { ",\"repeat\":true}\n" } else { ",\"repeat\":false}\n" })
 }
 
 fn all_digits(s: []u8) bool {
@@ -1134,16 +1210,21 @@ fn branches(
         k = k +% 1
         let last = k == xs.len
         let p = sp.packages.get(i as usize) ?? continue
-        put(&mut t.out, t.prefix.as_slice())?
-        put(&mut t.out, if last { "└── " } else { "├── " })?
-        describe(ds, p, &mut t.out)?
         var repeat = false
         for s in t.seen.as_slice() {
             if s == i { repeat = true }
         }
         let more = p.deps.len() > 0 and (t.depth == 0 or level < t.depth)
-        if repeat and p.deps.len() > 0 { put(&mut t.out, " (*)")? }
-        put(&mut t.out, "\n")?
+        if t.json {
+            package_event(ds.get_text(p.name), ds.get_text(p.version), &mut t.out)?
+            package_event_rest(ds, p, t, level, repeat and p.deps.len() > 0)?
+        } else {
+            put(&mut t.out, t.prefix.as_slice())?
+            put(&mut t.out, if last { "└── " } else { "├── " })?
+            describe(ds, p, &mut t.out)?
+            if repeat and p.deps.len() > 0 { put(&mut t.out, " (*)")? }
+            put(&mut t.out, "\n")?
+        }
         if repeat or not more { continue }
         t.seen.push(i)?
         let keep = t.prefix.len()
