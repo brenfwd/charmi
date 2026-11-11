@@ -22,8 +22,8 @@ pub const Server = struct {
     }
 }
 
-// Writing and parsing both have a `TooDeep` error, with different payloads, so one inferred
-// `!T` set cannot hold both: name the errors in an enum and let `?` lift each one.
+// Writing has `WriteError.NestingTooDeep` and parsing has `ParseError.TooDeep`, different errors
+// with different payloads: name them in an enum and let `?` lift each one.
 const AppError = enum {
     @from Write(json.WriteError),
     @from Parse(json.ParseError),

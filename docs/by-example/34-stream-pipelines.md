@@ -6,6 +6,7 @@ layers (compression), and a codec for typed messages. Reading and writing both c
 ```charmi
 import std.io
 import std.pipe
+import std.wire
 import std.wire.*
 
 const MC = Protocol {
@@ -18,10 +19,10 @@ const MC = Protocol {
 const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
 
 @packet(0x00)
-pub const Login = struct { @wire(.Str, max = 16) pub name: []u8 }
+pub const Login = struct { @wire.field(.Str, max = 16) pub name: []u8 }
 
 @packet(0x01)
-pub const Chat = struct { @wire(.Str, max = 32) pub text: []u8 }
+pub const Chat = struct { @wire.field(.Str, max = 32) pub text: []u8 }
 
 pub const In = enum { Login(Login), Chat(Chat) }  // what the server reads, by packet id
 

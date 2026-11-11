@@ -1,13 +1,14 @@
 # 33. Binary protocols
 
 `std.wire` derives the binary form of a message from its struct. One `Protocol` value states the byte order,
-varint kind and length prefixes; `@wire(..)` marks fields that differ.
+varint kind and length prefixes; `@wire.field(..)` marks fields that differ.
 
 ```charmi
 import std.io
+import std.wire
 import std.wire.*
 
-// One value states the protocol's defaults; `@wire(..)` marks fields that differ.
+// One value states the protocol's defaults; `@wire.field(..)` marks fields that differ.
 pub const MC = Protocol {
     endian: .Big,
     varint: VarKind.LEB_LENIENT,
@@ -17,8 +18,8 @@ pub const MC = Protocol {
 }
 
 pub const Handshake = struct {
-    @wire(.Varint) pub version: i32,
-    @wire(.Str, max = 255) pub host: []u8,  // decoding gives a view into the input: no allocation
+    @wire.field(.Varint) pub version: i32,
+    @wire.field(.Str, max = 255) pub host: []u8,  // decoding gives a view into the input: no allocation
     pub port: u16,  // big-endian, as the protocol says
     pub secure: bool,
 }
@@ -63,7 +64,7 @@ error: `Handshake.host`: the input ends at byte 5 (7 more bytes needed)
 
 - Decoding never allocates and never panics: strings are views of the input and every length is checked.
 - Errors name the field path and the byte offset.
-- `@packet(id)` on structs and an enum of them give `dispatch` by packet id. Also `@wire(.Varint)`,
+- `@packet(id)` on structs and an enum of them give `dispatch` by packet id. Also `@wire.field(.Varint)`,
   `.Bytes`, `.Rest`, `.List`, `.Sub`, `?T` with `@since(v)`, and custom codecs (docs/std.md).
 
 Previous: [JSON](32-json.md) | [Index](README.md) | Next: [Stream pipelines](34-stream-pipelines.md)
