@@ -1037,7 +1037,7 @@ const FUZZ_DEFAULT_CASES: u64 = 256
 // Nesting of generated lists, options and structs.
 const FUZZ_DEPTH: u32 = 4
 // Runs of the body one shrink may spend.
-const FUZZ_SHRINK_RUNS: u64 = 4000
+const FUZZ_SHRINK_RUNS: u64 = 40000
 // Arena block size for generated lists.
 const FUZZ_ARENA_BLOCK: usize = 65536
 
@@ -1099,6 +1099,8 @@ const FuzzState = struct {
     rng: Rng,
     blocks: [256]FuzzBlock,
     nblocks: usize,
+    spans: [256]FuzzSpan,
+    nspans: usize,
     depth: u32,
     log: Text,
 
@@ -1142,6 +1144,7 @@ const FuzzState = struct {
         self.pos = 0
         if not replay { self.len = 0 }
         self.depth = 0
+        self.nspans = 0
         self.log = Text.new(DESC_CAP)
         self.release()
     }
@@ -1175,10 +1178,31 @@ pub const Fuzz = struct {
         let st = unsafe { @bit_cast(*mut FuzzState, self.addr) }
         let v = fuzz_gen(T, st)
         var line = Text.new(DESC_CAP)
-        render(T, &v, &mut line)
+        comptime if T == []u8 {
+            fuzz_bytes(&mut line, v)
+        } else {
+            render(T, &v, &mut line)
+        }
         fz(st).note(name, line.view())
         v
     }
+}
+
+// `b` as a string literal in which every byte outside printable ASCII is `\xHH`.
+fn fuzz_bytes(out: &mut Text, b: []u8) void {
+    out.push(34)
+    for c in b {
+        if c < 32 or c >= 127 {
+            out.push_all("\\x")
+            push_hex(out, c as u128, 2)
+        } else if c == 34 or c == 92 {
+            out.push(92)
+            out.push(c)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34)
 }
 
 // The address of `st`.
@@ -1217,18 +1241,20 @@ fn fuzz_gen(comptime T: type, st: *mut FuzzState) T {
 }
 
 fn fuzz_int(comptime T: type, st: *mut FuzzState) T {
-    let k = fz(st).draw() % 16
+    // One draw: its low 4 bits pick a boundary value (0 first, so a draw of 0 is 0), else the
+    // other bits are the value.
+    let d = fz(st).draw()
+    let k = d % 16
     if k == 0 { return 0 }
     if k == 1 { return 1 }
     if k == 2 { return T.MAX }
     if k == 3 { return T.MIN }
     if k == 4 { return (0 as T) -% 1 }
-    comptime if T.BITS > 64 {
-        let hi = fz(st).draw()
+    comptime if T.BITS > 60 {
         let lo = fz(st).draw()
-        return (((hi as u128) << 64) | (lo as u128)).truncate(T)
+        return (((d as u128) << 64) | (lo as u128)).truncate(T)
     }
-    fz(st).draw().truncate(T)
+    (d >> 4).truncate(T)
 }
 
 fn fuzz_float(comptime T: type, st: *mut FuzzState) T {
@@ -1283,6 +1309,7 @@ fn fuzz_struct(comptime T: type, st: *mut FuzzState) T {
 
 fn fuzz_slice(comptime U: type, st: *mut FuzzState) []U {
     // Lengths 0 to 24 are the draws themselves, so shrinking a draw shrinks the list.
+    let len_at = fz(st).pos
     let raw = fz(st).draw()
     var n = if raw < 25 { raw } else { raw % 25 }
     if fz(st).depth >= FUZZ_DEPTH or fz(st).nblocks >= 256 { n = 0 }
@@ -1303,7 +1330,13 @@ fn fuzz_slice(comptime U: type, st: *mut FuzzState) []U {
     fz(st).depth = fz(st).depth +% 1
     var i: usize = 0
     while i < (n as usize) {
+        let from = fz(st).pos
         let e = fuzz_gen(U, st)
+        let ns = fz(st).nspans
+        if ns < 256 {
+            fz(st).spans[ns] = FuzzSpan { len_at: len_at, from: from, to: fz(st).pos }
+            fz(st).nspans = ns +% 1
+        }
         // SAFETY: `p` has room for `n` elements and `i < n`; each slot is written once.
         unsafe { *p.add(i) = e }
         i += 1
@@ -1356,6 +1389,10 @@ fn fuzz_empty(comptime U: type) []U {
 // A list generated in the current case (address, size, alignment), freed when the case ends.
 const FuzzBlock = struct { addr: usize, bytes: usize, align: usize }
 
+// One element of a generated list: the draws `from..to` made it, and the draw `len_at` gave the list's
+// length.  Shrinking removes an element by cutting its draws and lowering that length.
+const FuzzSpan = struct { len_at: usize, from: usize, to: usize }
+
 const Shrunk = struct {
     best: [2048]u64,
     len: usize,
@@ -1363,6 +1400,8 @@ const Shrunk = struct {
     log: Text,
     desc: Text,
     runs: u64,
+    spans: [256]FuzzSpan,
+    nspans: usize,
 }
 
 // Runs the body on the stream `s.cand[0..n]`; a failure makes it the new best.
@@ -1384,6 +1423,8 @@ fn fuzz_try(st: *mut FuzzState, s: &mut Shrunk, n: usize, prop: fn(&mut Fuzz) Te
             let used = if pos < n { pos } else { n }
             s.best = s.cand
             s.len = used
+            s.spans = fz(st).spans
+            s.nspans = fz(st).nspans
             true
         },
     }
@@ -1431,6 +1472,22 @@ fn fuzz_shrink(st: *mut FuzzState, s: &mut Shrunk, prop: fn(&mut Fuzz) TestError
             }
             chunk = chunk / 2
         }
+        // Remove a list element: its draws go and the list gets one shorter.
+        var j = s.nspans
+        while j > 0 {
+            j -= 1
+            if j >= 256 or j >= s.nspans { continue }
+            let sp = s.spans[j]
+            if sp.to > s.len or sp.from >= sp.to or sp.len_at >= s.len or sp.len_at >= 2048 { continue }
+            let old_len = s.best[sp.len_at]
+            let n0 = if old_len < 25 { old_len } else { old_len % 25 }
+            if n0 == 0 { continue }
+            let n = fuzz_cut(s, sp.from, sp.to -% sp.from)
+            if sp.len_at < n and sp.len_at < 2048 {
+                s.cand[sp.len_at] = n0 -% 1
+                if fuzz_try(st, s, n, prop) { progress = true }
+            }
+        }
         // Make each draw smaller: 0 if the case still fails, else the least value that does.
         var i: usize = 0
         while i < s.len and i < 2048 {
@@ -1442,6 +1499,22 @@ fn fuzz_shrink(st: *mut FuzzState, s: &mut Shrunk, prop: fn(&mut Fuzz) TestError
                 if fuzz_try(st, s, keep0, prop) {
                     progress = true
                 } else {
+                    // A draw is read modulo a small number or truncated to a narrow integer: the
+                    // low bits alone are often as good, and a bisection is not monotone there.
+                    var shrunk = false
+                    let small = [v & 31, v & 255, v & 65535, v >> 32, v >> 16, v >> 8]
+                    for c in small {
+                        if not shrunk and c < v {
+                            s.cand = s.best
+                            s.cand[i] = c
+                            let keep1 = s.len
+                            if fuzz_try(st, s, keep1, prop) {
+                                shrunk = true
+                                progress = true
+                            }
+                        }
+                    }
+                    let v = s.best[i]
                     var lo: u64 = 0
                     var hi = v
                     while hi -% lo > 1 {
@@ -1525,6 +1598,8 @@ pub fn fuzz_run(name: []u8, prop: fn(&mut Fuzz) TestError!void) TestError!void {
             rng: Rng.new(0),
             blocks: [none] ** 256,
             nblocks: 0,
+            spans: [FuzzSpan { len_at: 0, from: 0, to: 0 }] ** 256,
+            nspans: 0,
             depth: 0,
             log: Text.new(DESC_CAP),
         }
@@ -1553,6 +1628,8 @@ fn fuzz_cases(st: *mut FuzzState, name: []u8, seed: u64, cases: u64, prop: fn(&m
                     log: fz(st).log,
                     desc: fuzz_desc(e),
                     runs: 0,
+                    spans: fz(st).spans,
+                    nspans: fz(st).nspans,
                 }
                 fuzz_shrink(st, &mut s, prop)
                 return Err(fuzz_failure(name, seed, &s))
