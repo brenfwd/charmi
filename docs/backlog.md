@@ -407,6 +407,25 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
   link's checks read the CIR).
 - **`ast` and `check` namespaces** and the checked-std cache: slice 12b.
+- **Incremental sema (proposed slice, D-2010, user's call).**  12b's measurements: a one-function edit of
+  examples/minecraft re-runs resolve, sema, comptime and lowering of the whole program (7-8 s of a 10.4 s `check` on
+  a loaded host); 12b's `check` namespace removes only the checkers' share (27%; 56% for charmc).  The planned "< 300 ms
+  after a one-function edit" needs sema and lowering per declaration, re-run only for what the edit reaches (rustc's
+  query system, Zig's `-fincremental`): sema's whole-program `Checker` made demand-driven.  Size it after 12b part C
+  has measured what is left.
+  Target: < 300 ms for a one-function body edit of minecraft with the release charmc; rough size 30-40 agent-hours
+  (refine after part C); risk high (sema's whole-program `Checker`, 77,000 lines).
+- **Language server: staged analysis (12b ergonomics review).**  Every analysis runs lowering and the three checkers
+  (4.9 of 10.3 s at -O0, 0.98 of 2.05 s at -O2 after an edit of minecraft) before a request on a stale document is
+  answered; hover, completion, definition and signature help read only the index (sema).  Answer requests after
+  resolve + sema, then run lowering and the checkers for diagnostics (check first that `index.build` needs no CIR);
+  an analysis cannot be cancelled once started.
+- **The editor launches an -O0 charmc** (editors/vscode/src/config.ts `checkoutCharmc`: build/dev, build/charmc,
+  build/chain/head, all -O0); the release (-O2) build is 3-4.5x faster on every check (D-2010).  The extension and
+  12c's `charmi` command should prefer a release charmc.
+- **`CHARMI_PHASE_TIMES` friction** (12b ergonomics review): no `total` (process start, the cache key and store are
+  not in any stage: hello's 30-50 ms show 1.5 ms of stages); the value is only a path (`=1` writes a file `1`); no
+  human-readable form (`-` for a sorted table on stderr); not in `--help`.
 - **Ergonomics review of 12a (2026-11-11), deferred.**  (1) A hit is silent and nothing says why a compile missed:
   right for scripts (spec 8.7 promises identical output), but a user cannot tell; Cargo's `Fresh` / `Compiling`
   status lines are slice 12c's, and a `--explain-cache` (which input changed) belongs with them.  The counters exist

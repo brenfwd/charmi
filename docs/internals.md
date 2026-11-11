@@ -3300,11 +3300,14 @@ reads it (`start_phases`; unset: no timers at all), `driver.run_stage` times eac
 (`phases.begin` / `end`, exclusive: a nested stage pauses its parent) and the compile appends one JSON line,
 `{"argv", "counters", "stages"}`, keys sorted.  The times are seconds of the monotonic clock (wall time, not CPU: std
 has no CPU clock, D-1040), so time a loaded host's runs with `/usr/bin/time` too.  Stages: `imports` (always 0.0),
-`stage_project`, `stage_parse` (the entry file; the other modules are parsed during `stage_resolve`),
-`stage_resolve`, `stage_sema`, `stage_lower`, `stage_linearity`, `stage_borrow`, `stage_ranges`, `stage_callgraph`,
-then for a build `stage_codegen`, `stage_stack`, `stage_object`, `stage_link`.  `counters` is empty: charmi0's
-counters (`std_parses`, the checkers' fixpoint visits, the cache hits, D-288) have no `phases.count` call in charmc
-yet (docs/backlog.md).  A self-check of charmc (D-1870, 2026-11-11):
+`stage_project`, `stage_parse` (lexing and parsing every source file, whichever stage reached it: the entry file
+in its own stage, the modules an import reaches during `stage_resolve`, whose time `driver.phase_end` moves to
+`stage_parse`, D-2010), `stage_resolve` (name resolution only), `stage_sema`, `stage_lower`, `stage_linearity`,
+`stage_borrow`, `stage_ranges`, `stage_callgraph`, then for a build `stage_codegen`, `stage_stack`, `stage_object`,
+`stage_link`.  `counters` (`diagnostics.COUNTER_NAMES`, slots `BUILD_HITS` ... `PARSED_FILES`): the build cache's
+`build_hits`, `build_misses`, `obj_hits` and `obj_misses` (D-2000) and `parsed_files`, the files lexed and parsed
+(none on a `build` hit); a counter that is 0 is left out.  charmi0's other counters (the checkers' fixpoint visits,
+D-288) have no `phases.count` call in charmc.  A self-check of charmc (D-1870, 2026-11-11):
 
 ```
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
