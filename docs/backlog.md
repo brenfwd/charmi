@@ -247,6 +247,17 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   (d) `cli`'s `default = ".."` is checked only at run time (a comptime `convert` would check it at the declaration).
   (e) a std `@compile_error` keeps its primary span in std (D-1807 adds a label at the user's call); moving the
   primary span to the user's call changes 114 reject expectations in 46 files (`C011 at fn .. in <std>/..`).
+- 11u unit 2 review (2026-11-11), deferred: (f) the program name given to `cli.write_completions` / `write_man` is
+  written as is: a name with spaces or quotes (`"my prog's"`) gives a broken bash function name, `#compdef` line and
+  `.TH`; it is a run-time value (often `argv[0]`'s base name), so the fix is quoting per shell plus a sanitized
+  function name (`_my_prog_s`), not a C011.  Real programs pass a plain command name; not done for lack of time.
+  (g) W003 has no "in the instance .." notes (C011 has them): `@compile_warning` in a generic user function used with
+  two types prints the same warning twice at one span; the notes would tell them apart (or identical ones could be
+  merged, as `iteration_notes` does for `comptime for`).  (h) an overflowing duration (`--t 99999999999999999999d`)
+  gets the generic "must be a duration such as 90s .." message; `duration()` returns `?Duration` and cannot say "too
+  long".  (i) `µs` is not a unit (Go takes it; `us` is).  (j) enum variants have no `.doc` row (subcommand help
+  still comes from the payload struct's `@arg`).  (k) completions leave out `--no-x` and nested subcommands' options
+  (D-1810).
 - ergonomics std #6 (§4; also 6.1c write-up, D-415), **a shared immutable buffer** for broadcasts (an `Arc`-like
   `Shared(List(u8))` or a refcounted slab entry): 168 million per-player copies in the soak.
 - ergonomics std #7 (§4), **packet metadata helper** (`pub const META = proto.packet(ids.X, .Login, .In)` instead of

@@ -900,12 +900,17 @@ pub fn main(env: Env) !void {
   own heading in `--help` (the group type's `@arg("..")` text, else its name).  Groups nest.
 * **Qualified names** (D-1808): every option also answers to `--<struct>.<option>`, the declaring struct's name as
   reflection gives it (`--LogFlags.level`, `--mylib.log.Flags.level` for a library's) plus its long name, whatever
-  `prefix` its group has; `--help` heads each group's options with it.
+  `prefix` its group has, `_` or `-` alike (`--LogFlags.log_file`); a switch's negation is `--LogFlags.no-verbose`.
+  `--help` heads each group's options with it, except for a struct flattened twice under two prefixes, whose qualified
+  names are one spelling for two options: its headings name the prefix (`Log (as `--a-<option>`)`), and an
+  ambiguous `--Log.verbose` suggests `--a-verbose` or `--b-verbose`.  A `long` name or `prefix` holds only letters,
+  digits, `-` and `_` (C011 otherwise: `.` belongs to qualified names, and `:` or spaces break completion scripts).
 * **Names are never picked silently**: when two option groups declare one name, the bare name is ambiguous: a W003
   warning at the `cli.parse` call names both qualified spellings, and on the command line `--verbose` is "error:
   `--verbose` is ambiguous: did you mean `--Config.verbose` or `--LogFlags.verbose`?" while each qualified spelling
   works.  Two options no spelling tells apart (two fields of one struct with one name, a switch `x` and a field
-  `no_x`, whose `--no-x` is the switch's) and one short form twice are C011 at compile time, naming the option.  `--help` and `-h` are
+  `no_x`, whose `--no-x` is the switch's, one group flattened twice without a `prefix`) and one short form twice are
+  C011 at compile time, naming the option.  `--help` and `-h` are
   the built-in help: a field named `help` or with `short = 'h'` is C011 too.  A field type `cli.parse` cannot read
   (a struct that is not flattened, a slice of numbers, ..) is C011 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
