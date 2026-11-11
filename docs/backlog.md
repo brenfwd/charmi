@@ -490,3 +490,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   a ranges obligation), `try_from` / `truncate` results keeping their input's facts, `xs.indices()`, and
   `mem.index_of`'s result `< s.len`.
 - A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
+- `xs[xs.len() - 1] = v` and `xs[f(&xs)] = v` on a `List` are B001: `xs[i] = v` is `xs.as_mut_slice()[i]`, and
+  the `&mut xs` borrow is taken before the index is evaluated (no two-phase borrow for it).  Bind the index first
+  (`let last = xs.len() - 1`).  Correctness review of 11n.
+- A `&mut self` method on a `List` element (`rows[i].push(x)`) borrows the element through `as_slice()` (shared),
+  so it is rejected; only assignment targets and `&mut` operands select `as_mut_slice()`.  Workaround:
+  `rows.as_mut_slice()[i].push(x)`.  Wanted: method receivers that need `&mut` mark the index (11n follow-up).
