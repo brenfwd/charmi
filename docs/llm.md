@@ -897,6 +897,26 @@ From an existing package `kv`: either add `[workspace]` with `members = ["crates
 
 **What it prints** (D-2023): on a terminal, Cargo-style status lines on stderr: `Compiling kv v0.1.0` (the version when charmi.toml has one; not printed on a build-cache hit), then `Finished dev [-O0] target/dev/kv in 1.24s` (`build`; the profile and its flags: `Finished bench [-O3 -g] target/bench/kv`), `Finished dev [-O0] in 0.13s` and `Running kv` (`run`), `Finished check in 0.12s` (`check`). `test` prints its own per-test lines and summary instead. Piped (scripts, tests, CI) there are none, so the output is the same hit or miss; `-v` / `--verbose` shows them anyway, `-q` / `--quiet` never. A usage error is three lines: the error, the command's usage line, ``run `charmi help build` for its options``. The caches are below `~/.cache/charmi/` (`charmi cache dir`; the package cache is `pkg/`).
 
+**Share a cache in CI** (remote cache, D-2090..D-2093; opt-in, nothing changes without it). CI on the protected branch writes, everyone else only reads; one URL, no Charmi server, `curl` on PATH:
+```
+# the server: any HTTPS server that returns what was PUT (nginx with its dav module shown), or a shared
+# directory (CHARMI_REMOTE_CACHE=file:///mnt/cache).  Reads are open to whoever reaches it; only CI may PUT.
+server { listen 443 ssl; ...
+  location /charmi/ { root /srv; dav_methods PUT; create_full_put_path on; client_max_body_size 256m;
+    limit_except GET { auth_request /check-token; } } }   # or: if ($http_authorization != "Bearer ...") { return 403; }
+
+# .github/workflows/ci.yml: main writes; run `charmi build` / `check` / `test` with an EMPTY local cache
+# (an entry restored from a CI cache is a local hit and is not uploaded)
+env:
+  CHARMI_REMOTE_CACHE_WRITE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
+  CHARMI_REMOTE_CACHE_TOKEN: ${{ secrets.CHARMI_CACHE_TOKEN }}
+
+# charmi.toml at the workspace root (committed: every laptop reads from it, no setup)
+[cache]
+remote = "https://cache.example.com/charmi"
+```
+Hits need the same charmi binary as CI (its hash is in every key) and the same flags and profile. A hit is checked (its key and content hash) before use; a remote that is down is one `warning:` and a local build. Credentials only from the environment (`CHARMI_REMOTE_CACHE_TOKEN`, or `Header: value` lines in the file `CHARMI_REMOTE_CACHE_HEADERS` names), never in charmi.toml or the URL. `--no-remote-cache` / `CHARMI_NO_REMOTE_CACHE=1` skip it, `--remote-cache-write` is the flag form of the write variable, `CHARMI_REMOTE_CACHE=URL` overrides the manifest; `charmi cache stats` shows the last command's remote hits.
+
 **Machine-readable output** (`--json` on `build`, `check`, `run`, `test`, `tree`, and `charmi --version --json`): NDJSON on stdout, one object per line, each with `"type"`; the human text and the status lines are not printed:
 ```
 {"type":"diagnostic","code":"T001","level":"error","message":"mismatched types","file":"src/main.charmi","line":4,"column":17,"labels":[{"file":"src/main.charmi","line":4,"column":17,"message":"expected `i32`, found `bool`"}],"notes":[],"help":null}

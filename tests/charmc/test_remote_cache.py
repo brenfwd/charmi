@@ -1,0 +1,564 @@
+"""charmc's remote build cache (spec 8.7 "Remote cache", phase 12l,
+D-2090..D-2093) from the outside, with no network: a ``file://`` directory
+in a temporary directory, or a stdlib HTTP server on 127.0.0.1 started and
+stopped by the test.
+
+* without ``CHARMI_REMOTE_CACHE`` nothing changes (no state file, nothing
+  printed);
+* a writer (``CHARMI_REMOTE_CACHE_WRITE=1``, what CI sets) uploads the
+  local entries byte for byte to ``<URL>/<ns>/<key>``; a reader in another
+  directory with its own empty cache gets them, and the same output;
+* reading is the default, writing is not: a reader never changes the remote;
+* an entry that does not match its key or content hash (flipped, truncated)
+  is a warning and a miss, and the build still succeeds;
+* a remote that is down is one warning per command and a local build;
+* ``CHARMI_NO_REMOTE_CACHE=1`` and ``--no-cache`` bypass the remote;
+* bad settings are refused before any compile, with a ``= help:`` line;
+* the bearer token reaches the server as a header and nowhere else (not in
+  messages, not in the cache);
+* concurrent writers leave whole entries.
+
+    uv run python -m unittest tests.charmc.test_remote_cache   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import http.server
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests.charmc.test_buildcache import EXPECTED, charmc, make_package  # noqa: E402
+
+TIMEOUT = 300.0
+REMOTE_ENV = ("CHARMI_REMOTE_CACHE", "CHARMI_REMOTE_CACHE_WRITE", "CHARMI_NO_REMOTE_CACHE",
+              "CHARMI_REMOTE_CACHE_TOKEN", "CHARMI_REMOTE_CACHE_HEADERS", "CHARMI_NO_CACHE",
+              "CHARMI_CACHE_MAX", "CHARMI_CACHE_ONLY")
+MAGIC = b"charmc-cache\0"
+
+
+def remote_entries(base: str) -> dict[str, bytes]:
+    """``ns/key`` -> bytes of every entry below a file:// remote."""
+    out: dict[str, bytes] = {}
+    for ns in ("obj", "build", "check"):
+        d = os.path.join(base, ns)
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                with open(os.path.join(d, f), "rb") as fh:
+                    out[f"{ns}/{f}"] = fh.read()
+    return out
+
+
+def local_entry(xdg: str, ns: str, key: str) -> bytes | None:
+    p = os.path.join(xdg, "charmi", ns, key[:2], key + ".entry")
+    if not os.path.exists(p):
+        return None
+    with open(p, "rb") as f:
+        return f.read()
+
+
+class Store(http.server.BaseHTTPRequestHandler):
+    """A remote cache server: PUT stores, GET / HEAD return, by path; it
+    records each request's method, path and Authorization header."""
+
+    def log_message(self, *args) -> None:  # quiet
+        pass
+
+    def _auth(self) -> None:
+        self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
+
+    def do_GET(self) -> None:
+        self._auth()
+        if self.server.fail:
+            self.send_response(getattr(self.server, "fail_code", 500))
+            self.end_headers()
+            return
+        body = self.server.blobs.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_HEAD(self) -> None:
+        self._auth()
+        body = self.server.blobs.get(self.path)
+        self.send_response(200 if body is not None else 404)
+        self.send_header("Content-Length", str(len(body or b"")))
+        self.end_headers()
+
+    def do_PUT(self) -> None:
+        self._auth()
+        n = int(self.headers.get("Content-Length", "0"))
+        self.server.blobs[self.path] = self.rfile.read(n)
+        self.send_response(201)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class Server:
+    def __init__(self) -> None:
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
+        self.httpd.blobs = {}
+        self.httpd.seen = []
+        self.httpd.fail = False
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/cache"
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class RemoteCase(unittest.TestCase):
+    """Two "machines": checkouts A and B of the package in different
+    directories, each with its own local cache, and one remote."""
+
+    def setUp(self) -> None:
+        if shutil.which("curl") is None:
+            self.skipTest("curl is not installed")
+        self.tmp = tempfile.mkdtemp(prefix="charmc-remote-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.remote = os.path.join(self.tmp, "remote")
+        os.mkdir(self.remote)
+        self.url = "file://" + self.remote
+        self.a = make_package(os.path.join(self.tmp, "a"))
+        self.b = make_package(os.path.join(self.tmp, "machine-b", "elsewhere"))
+        self.xa = os.path.join(self.tmp, "xdg-a")
+        self.xb = os.path.join(self.tmp, "xdg-b")
+        os.mkdir(self.xa)
+        os.mkdir(self.xb)
+
+    def run_on(self, pkg: str, xdg: str, extra: dict[str, str] | None = None,
+               args: list[str] | None = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in REMOTE_ENV}
+        env["XDG_CACHE_HOME"] = xdg
+        env.update(extra or {})
+        exe = os.path.join(pkg, "out", "app")
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        if os.path.exists(exe):
+            os.remove(exe)
+        argv = [charmc()] + (args if args is not None else ["build", "src/main.charmi", "-o", "out/app"])
+        p = subprocess.run(argv, cwd=pkg, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=TIMEOUT)
+        if p.returncode == 0 and args is None:
+            r = subprocess.run([exe], capture_output=True, timeout=60)
+            self.assertEqual(r.stdout.decode(), EXPECTED)
+        return p
+
+    def write_remote(self, extra: dict[str, str] | None = None) -> None:
+        """Machine A builds with writes on: the remote gets its entries."""
+        env = {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "1"}
+        env.update(extra or {})
+        p = self.run_on(self.a, self.xa, env)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(p.stderr, b"")
+
+
+class FileRemote(RemoteCase):
+    def test_no_remote_changes_nothing(self) -> None:
+        p = self.run_on(self.a, self.xa)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        self.assertFalse(os.path.exists(os.path.join(self.xa, "charmi", "remote-state")))
+        self.assertEqual(remote_entries(self.remote), {})
+
+    def test_writer_uploads_local_entries_byte_for_byte(self) -> None:
+        self.write_remote()
+        got = remote_entries(self.remote)
+        self.assertTrue(any(k.startswith("obj/") for k in got), sorted(got))
+        self.assertTrue(any(k.startswith("build/") for k in got), sorted(got))
+        for name, data in got.items():
+            ns, key = name.split("/")
+            self.assertTrue(data.startswith(MAGIC), name)
+            self.assertEqual(local_entry(self.xa, ns, key), data, name)
+        # Only the entries every checkout shares: one `build` entry (the
+        # checkout's own key stays local).
+        self.assertEqual(len([k for k in got if k.startswith("build/")]), 1, sorted(got))
+        self.assertFalse([f for f in os.listdir(os.path.join(self.remote, "obj")) if ".tmp-" in f])
+
+    def test_other_checkout_reads_and_keeps_entries(self) -> None:
+        self.write_remote()
+        before = remote_entries(self.remote)
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        # B's local cache now holds the remote's entries a build needs (its
+        # `build` entry hit, so no `check` entry), byte for byte, and B
+        # (read-only: no write flag) did not change the remote.
+        for name, data in before.items():
+            if name.startswith("check/"):
+                continue
+            ns, key = name.split("/")
+            self.assertEqual(local_entry(self.xb, ns, key), data, name)
+        self.assertEqual(remote_entries(self.remote), before)
+
+    def test_reader_never_writes(self) -> None:
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        self.assertEqual(remote_entries(self.remote), {})
+
+    def plant(self, change) -> list[str]:
+        """Machine A writes, then every remote entry is changed by
+        ``change(bytes) -> bytes``; the entries' names."""
+        self.write_remote()
+        names = sorted(remote_entries(self.remote))
+        for name in names:
+            path = os.path.join(self.remote, name)
+            with open(path, "rb") as f:
+                data = f.read()
+            with open(path, "wb") as f:
+                f.write(change(data))
+        return names
+
+    def assertBadEntryWarning(self, names: list[str]) -> None:
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        err = p.stderr.decode()
+        build = [n for n in names if n.startswith("build/")][0]
+        self.assertIn(
+            f"warning: remote cache {self.url}: entry {build} does not match its key or content hash; ignored\n"
+            "  = help: the entry was altered or its writer is broken: delete it on the server (CI writes it again), "
+            "or set CHARMI_NO_REMOTE_CACHE=1\n",
+            err)
+        self.assertEqual(err.count("warning:"), 1, err)
+        # Nothing bad was kept locally.
+        ns, key = build.split("/")
+        with open(os.path.join(self.remote, build), "rb") as f:
+            self.assertNotEqual(local_entry(self.xb, ns, key), f.read())
+
+    def test_flipped_byte_is_a_warning_and_a_miss(self) -> None:
+        self.assertBadEntryWarning(self.plant(lambda d: d[:-1] + bytes([d[-1] ^ 1])))
+
+    def test_truncated_entry_is_a_warning_and_a_miss(self) -> None:
+        self.assertBadEntryWarning(self.plant(lambda d: d[: len(d) // 2]))
+
+    def test_entry_under_another_key_is_refused(self) -> None:
+        self.write_remote()
+        got = remote_entries(self.remote)
+        objs = [k for k in got if k.startswith("obj/")]
+        build = [k for k in got if k.startswith("build/")][0]
+        # A valid entry renamed to another key (a lying remote): its header
+        # names the other key.
+        with open(os.path.join(self.remote, build), "wb") as f:
+            f.write(got[objs[0]])
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertIn(f"warning: remote cache {self.url}: entry {build} does not match its key or content hash",
+                      p.stderr.decode())
+
+    def test_missing_remote_is_one_warning(self) -> None:
+        gone = os.path.join(self.tmp, "no-such-dir")
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "file://" + gone})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache file://{gone} unavailable (no directory {gone}); continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+
+    def test_unreachable_remote_is_off_after_one_try(self) -> None:
+        gone = os.path.join(self.tmp, "no-such-dir")
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "file://" + gone})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        with open(os.path.join(self.xb, "charmi", "remote-state")) as f:
+            pid, failures, hits, misses, down, up = f.read().split()
+        # Off at the first failure: no further request was made (no miss).
+        self.assertEqual((failures, hits, misses, down, up), ("2", "0", "0", "0", "0"))
+
+    def test_programs_do_not_see_the_credentials(self) -> None:
+        prog = os.path.join(self.tmp, "env.charmi")
+        with open(prog, "w") as f:
+            f.write('extern "c" {\n    fn getenv(name: *u8) ?*u8\n    fn puts(s: *u8) i32\n}\n\n'
+                    'pub fn main() i32 {\n'
+                    '    let t = unsafe { getenv("CHARMI_REMOTE_CACHE_TOKEN".ptr) }\n'
+                    '    let o = unsafe { getenv("OTHER_VAR".ptr) }\n'
+                    '    unsafe { puts(if t.is_some() { "token: yes".ptr } else { "token: no".ptr }) }\n'
+                    '    unsafe { puts(if o.is_some() { "other: yes".ptr } else { "other: no".ptr }) }\n'
+                    '    0\n}\n')
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "s3cr3t",
+                                          "OTHER_VAR": "1"}, ["run", prog])
+        self.assertEqual((p.returncode, p.stdout.decode()), (0, "token: no\nother: yes\n"), p.stderr.decode())
+
+    def test_no_remote_cache_and_no_cache_bypass_it(self) -> None:
+        self.plant(lambda d: d[:-1] + bytes([d[-1] ^ 1]))
+        for extra, args in (({"CHARMI_NO_REMOTE_CACHE": "1"}, None),
+                            ({}, ["build", "src/main.charmi", "-o", "out/app", "--no-cache"]),
+                            ({"CHARMI_NO_CACHE": "1"}, None)):
+            env = {"CHARMI_REMOTE_CACHE": self.url}
+            env.update(extra)
+            p = self.run_on(self.b, self.xb, env, args)
+            self.assertEqual((p.returncode, p.stderr.decode()), (0, ""), (extra, args))
+
+    def test_cache_stats_shows_the_last_command(self) -> None:
+        self.write_remote()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0)
+        st = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, ["cache", "stats"])
+        lines = [l for l in st.stdout.decode().splitlines() if l.startswith("remote: ")]
+        self.assertEqual(len(lines), 1, st.stdout.decode())
+        self.assertRegex(lines[0], r"^remote: file://\S+; last command: [1-9][0-9]* hits, [0-9]+ misses, "
+                                   r"[0-9]+ \S+ down, 0 bytes up, 0 failures$")
+        # Without a remote and no record: no line.
+        st = self.run_on(self.a, os.path.join(self.tmp, "fresh-xdg"), {}, ["cache", "stats"])
+        self.assertNotIn("remote:", st.stdout.decode())
+
+    def test_concurrent_writers_leave_whole_entries(self) -> None:
+        c = make_package(os.path.join(self.tmp, "c"))
+        xc = os.path.join(self.tmp, "xdg-c")
+        os.mkdir(xc)
+        env = {k: v for k, v in os.environ.items() if k not in REMOTE_ENV}
+        env.update({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "1"})
+        procs = []
+        for pkg, xdg in ((self.a, self.xa), (c, xc)):
+            e = dict(env, XDG_CACHE_HOME=xdg)
+            os.makedirs(os.path.join(pkg, "out"), exist_ok=True)
+            procs.append(subprocess.Popen([charmc(), "build", "src/main.charmi", "-o", "out/app"], cwd=pkg,
+                                          env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE))
+        for p in procs:
+            _out, err = p.communicate(timeout=TIMEOUT)
+            self.assertEqual((p.returncode, err), (0, b""))
+        for name, data in remote_entries(self.remote).items():
+            self.assertTrue(data.startswith(MAGIC), name)
+            ns, key = name.split("/")
+            # The last writer's whole entry (a `build` entry's input log
+            # differs between checkouts; either is valid for the key).
+            self.assertIn(data, (local_entry(self.xa, ns, key), local_entry(xc, ns, key)), name)
+        for ns in ("obj", "build"):
+            self.assertFalse([f for f in os.listdir(os.path.join(self.remote, ns)) if ".tmp-" in f])
+
+
+class Settings(RemoteCase):
+    """`[cache] remote` in charmi.toml and the flags."""
+
+    def set_manifest(self, pkg: str, table: str) -> None:
+        path = os.path.join(pkg, "charmi.toml")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n[cache]\n" + table)
+
+    def test_manifest_remote_and_flags(self) -> None:
+        # CI: the URL from charmi.toml, writes from the flag.
+        self.set_manifest(self.a, f'remote = "{self.url}"\n')
+        p = self.run_on(self.a, self.xa, {}, ["build", "src/main.charmi", "-o", "out/app", "--remote-cache-write"])
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        got = remote_entries(self.remote)
+        self.assertTrue(any(k.startswith("build/") for k in got), sorted(got))
+        # A laptop: the same charmi.toml, nothing else; it reads.
+        self.set_manifest(self.b, f'remote = "{self.url}"\n')
+        p = self.run_on(self.b, self.xb)
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        for name, data in got.items():
+            ns, key = name.split("/")
+            if ns != "check":
+                self.assertEqual(local_entry(self.xb, ns, key), data, name)
+        self.assertEqual(remote_entries(self.remote), got)
+
+    def test_environment_wins_and_no_remote_cache_flag(self) -> None:
+        self.set_manifest(self.b, 'remote = "file:///no/such/charmi/remote"\n')
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        shutil.rmtree(os.path.join(self.xb, "charmi", "build"), True)
+        p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "-o", "out/app", "--no-remote-cache"])
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+
+    def test_credential_in_the_manifest_is_d004(self) -> None:
+        self.set_manifest(self.b, 'remote = "https://cache.example.com/c"\ntoken = "s3cr3t"\n')
+        p = self.run_on(self.b, self.xb)
+        err = p.stderr.decode()
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("error[D004]: `cache.token` in `charmi.toml` would put a credential in charmi.toml, which is "
+                      "committed", err)
+        self.assertIn("= help: set CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or CHARMI_REMOTE_CACHE_HEADERS (a "
+                      "header file) in the environment: a CI secret, or your shell profile", err)
+        self.assertNotIn("s3cr3t", err.replace('token = "s3cr3t"', ""))
+
+    def test_plain_http_in_the_manifest_is_d004(self) -> None:
+        self.set_manifest(self.b, 'remote = "http://cache.example.com/c"\n')
+        p = self.run_on(self.b, self.xb)
+        err = p.stderr.decode()
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("error[D004]: `cache.remote` in `charmi.toml` uses plain http to `cache.example.com`, which is "
+                      "not this machine", err)
+        self.assertIn("= help: use https://cache.example.com/c", err)
+
+
+class Refusals(RemoteCase):
+    def refused(self, extra: dict[str, str]) -> str:
+        p = self.run_on(self.b, self.xb, extra)
+        self.assertEqual(p.returncode, 2, p.stderr.decode())
+        self.assertFalse(os.path.exists(os.path.join(self.b, "out", "app")))
+        return p.stderr.decode()
+
+    def test_plain_http_to_a_public_host(self) -> None:
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": "http://cache.example.com/charmi"}),
+            "error: CHARMI_REMOTE_CACHE=`http://cache.example.com/charmi` uses plain http to `cache.example.com`, "
+            "which is not this machine\n"
+            "  = help: use https://cache.example.com/charmi\n")
+
+    def test_write_without_a_remote(self) -> None:
+        want = ("error: writing to the remote cache (--remote-cache-write, CHARMI_REMOTE_CACHE_WRITE=1) needs a "
+                "remote cache\n"
+                "  = help: set `[cache] remote = \"https://...\"` in the workspace's charmi.toml or "
+                "CHARMI_REMOTE_CACHE=URL\n")
+        self.assertEqual(self.refused({"CHARMI_REMOTE_CACHE_WRITE": "1"}), want)
+        p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "-o", "out/app", "--remote-cache-write"])
+        self.assertEqual((p.returncode, p.stderr.decode()), (2, want))
+
+    def test_password_after_a_slash_is_not_echoed(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "https://ci:pa/ss@cache.example.com/c"})
+        self.assertNotIn("pa/ss", err)
+        self.assertIn("holds a user name or password", err)
+
+    def test_password_in_the_url_is_not_echoed(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "https://ci:hunter2@cache.example.com/c"})
+        self.assertEqual(
+            err,
+            "error: CHARMI_REMOTE_CACHE=`https://cache.example.com/c` holds a user name or password\n"
+            "  = help: give the credential in CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or in a header file "
+            "named by CHARMI_REMOTE_CACHE_HEADERS\n")
+        self.assertNotIn("hunter2", err)
+
+    def test_not_a_url(self) -> None:
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": "s3://bucket/c"}),
+            "error: CHARMI_REMOTE_CACHE=`s3://bucket/c` is not a remote cache URL\n"
+            "  = help: give https://HOST/PATH, file:///DIRECTORY, or http://localhost:PORT/PATH\n")
+
+    def test_relative_file_url(self) -> None:
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": "file://cache"}),
+            "error: CHARMI_REMOTE_CACHE=`file://cache` is not an absolute file:// path\n"
+            "  = help: write file:///DIRECTORY (three slashes: an absolute path)\n")
+
+    def test_query_is_refused_without_echoing_it(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "https://b.example.com/c?X-Sig=secret"})
+        self.assertNotIn("secret", err)
+        self.assertTrue(err.startswith("error: CHARMI_REMOTE_CACHE=`https://b.example.com/c` has a query"), err)
+
+    def test_write_must_be_1(self) -> None:
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "false"}),
+            "error: CHARMI_REMOTE_CACHE_WRITE=`false` is not `1` or `0`\n"
+            "  = help: set CHARMI_REMOTE_CACHE_WRITE=1 to turn it on, or leave it unset\n")
+        self.assertIn("error: CHARMI_NO_REMOTE_CACHE=`yes` is not `1` or `0`",
+                      self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_NO_REMOTE_CACHE": "yes"}))
+
+    def test_missing_header_file(self) -> None:
+        gone = os.path.join(self.tmp, "no-headers")
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_HEADERS": gone}),
+            f"error: CHARMI_REMOTE_CACHE_HEADERS=`{gone}` names no readable file\n"
+            "  = help: name a file of `Header: value` lines, one per line, or unset CHARMI_REMOTE_CACHE_HEADERS\n")
+
+    def test_private_looking_names_are_not_private(self) -> None:
+        for host in ("10.1.evil.com", "192.168.evil.com", "127.0.0.1.evil.com", "localhost.evil.com",
+                     "10.0.0.5", "192.168.1.2", "127.0.0.256"):
+            err = self.refused({"CHARMI_REMOTE_CACHE": f"http://{host}/c"})
+            self.assertIn("which is not this machine\n", err)
+
+    def test_long_value_is_not_echoed_whole(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "ghp_" + "x" * 60})
+        self.assertIn("`ghp_xxxx...` is not a remote cache URL", err)
+
+    def test_no_remote_cache_wins_over_a_bad_setting(self) -> None:
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "s3://x", "CHARMI_NO_REMOTE_CACHE": "1"})
+        self.assertEqual((p.returncode, p.stderr.decode()), (0, ""))
+
+
+class HttpRemote(RemoteCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.server = Server()
+        self.addCleanup(self.server.stop)
+        self.url = self.server.url
+
+    def test_write_then_read_with_a_token(self) -> None:
+        self.write_remote({"CHARMI_REMOTE_CACHE_TOKEN": "s3cr3t-token"})
+        blobs = dict(self.server.httpd.blobs)
+        self.assertTrue(any(k.startswith("/cache/obj/") for k in blobs), sorted(blobs))
+        self.assertTrue(any(k.startswith("/cache/build/") for k in blobs), sorted(blobs))
+        self.assertTrue(all(auth == "Bearer s3cr3t-token" for _m, _p, auth in self.server.httpd.seen))
+        self.server.httpd.seen.clear()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        self.assertFalse([m for m, _p, _a in self.server.httpd.seen if m == "PUT"])
+        for path, data in blobs.items():
+            ns, key = path.split("/")[-2:]
+            if ns == "check":
+                continue
+            self.assertEqual(local_entry(self.xb, ns, key), data, path)
+        # The token is nowhere in either cache.
+        for xdg in (self.xa, self.xb):
+            for dirpath, _d, files in os.walk(xdg):
+                for f in files:
+                    with open(os.path.join(dirpath, f), "rb") as fh:
+                        self.assertNotIn(b"s3cr3t-token", fh.read(), f)
+
+    def test_a_writer_that_hits_uploads_nothing(self) -> None:
+        self.write_remote()
+        self.server.httpd.seen.clear()
+        shutil.rmtree(os.path.join(self.xa, "charmi"))
+        self.write_remote()
+        self.assertEqual([m for m, _p, _a in self.server.httpd.seen if m != "GET"], [])
+
+    def test_a_writer_uploads_only_what_it_compiled(self) -> None:
+        self.write_remote()
+        # The `build` entry gone from the remote: the compile runs, its
+        # objects come from the remote, only the `build` entry is uploaded.
+        for k in [k for k in self.server.httpd.blobs if "/build/" in k]:
+            del self.server.httpd.blobs[k]
+        self.server.httpd.seen.clear()
+        shutil.rmtree(os.path.join(self.xa, "charmi"))
+        self.write_remote()
+        puts = [p for m, p, _a in self.server.httpd.seen if m == "PUT"]
+        self.assertFalse([p for p in puts if "/obj/" in p], puts)
+        self.assertTrue([p for p in puts if "/build/" in p], puts)
+
+    def test_server_error_is_one_warning_then_off(self) -> None:
+        self.write_remote()
+        self.server.httpd.fail = True
+        self.server.httpd.seen.clear()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (HTTP 500); continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+        self.assertLessEqual(len(self.server.httpd.seen), 2)
+
+    def test_rejected_token_names_the_token(self) -> None:
+        self.server.httpd.fail = True
+        self.server.httpd.fail_code = 403
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "t"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (HTTP 403); continuing locally\n"
+            "  = help: the server refused the credential: check CHARMI_REMOTE_CACHE_TOKEN (or the "
+            "CHARMI_REMOTE_CACHE_HEADERS file); a reader needs no write permission\n")
+
+    def test_refused_connection_is_one_warning(self) -> None:
+        self.server.stop()
+        self.addCleanup(lambda: None)
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (could not connect); continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3373,6 +3373,21 @@ triple)` is false: the supported (arch, OS) pairs are `targets.SUPPORTED`
 unknown arch or OS is ""); `std.target`'s `os` / `arch` of such a target is
 D005 at the use.
 
+### The remote build cache (phase 12l, D-2090..D-2093)
+
+charmc/src/remotecache.charmi.  `buildcache.load` asks the remote after a local miss (`remotecache.fetch`), checks
+the bytes with `buildcache.open_entry` (the same check as a local entry: header, namespace, format, key, sha256) and
+only then writes them locally by the usual temporary-file rename; `buildcache.store` uploads after the local write
+when writes are on (`remotecache.upload`).  `load_here` / `store_here` never touch the remote: a checkout's own
+`build` key (buildstore.local_key) and a failing compile's entry.  The settings travel in `driver.Options.remote`
+(`remotecache.Settings`: the manifest URL and the two flags; the environment is read at each use and wins);
+`remotecache.none()` is the default, so the language server and anything not built by cli.flags_to_options never
+use the network.  `validate` runs before a compile (cli.run_args) and again at each use (`live`), so a bad URL
+from any path is never contacted.  HTTP is one `curl -q --globoff` per request: credentials on its stdin (`-H @-`),
+the body on its stdout with the status appended (`-w "\n%{http_code}"`), killed past the 256 MiB cap.  Per-command
+counts (failures, hits, misses, bytes down / up) are `<cache>/remote-state` (`PID` and five numbers), which turns
+the remote off after two failures and feeds `charmi cache stats`.
+
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
 `CHARMI_PHASE_TIMES=<file>` (charmc/src/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`

@@ -45,6 +45,7 @@ import phases
 import project
 import project.SearchPath
 import ranges_fn
+import remotecache
 import resolve
 import resolve.Resolve
 import sema.run
@@ -792,6 +793,9 @@ pub const Options = struct {
     /// The build cache's `build` namespace may serve this compile (D-440,
     /// D-2000).
     pub use_cache: bool,
+    /// The remote build cache's settings (phase 12l, D-2091): none unless
+    /// the command line set them (cli.flags_to_options).
+    pub remote: remotecache.Settings,
     /// Summarise every function's escapes (D-1720), for the language
     /// server's hover; a compile summarises only the ones a call uses.
     pub all_summaries: bool,
@@ -847,6 +851,7 @@ pub fn default_options() Options {
         test_files: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
         front_only: false,
         use_cache: false,
+        remote: remotecache.none(),
         all_summaries: false,
         llvm_libc_text: None,
         openssl_text: None,
@@ -1356,12 +1361,13 @@ fn open_checks(
     env: &Env,
     path: []u8,
     use_cache: bool,
+    rs: &remotecache.Settings,
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!void {
     if res.checks.is_some() { return Ok() }
     var s = checkcache.Session.init(ds.alloc(), checkcache.verify_enabled(env))
-    let r = if use_cache { s.start(env, path) } else { Ok() }
+    let r = if use_cache { s.start(env, rs, path) } else { Ok() }
     if mem.replace(?checkcache.Session, &mut res.checks, Some(s)) is Some(old) { old.deinit() }
     r
 }
@@ -1378,12 +1384,14 @@ pub fn check_and_finish(
     ds: &mut Diagnostics,
     front_ok: bool,
 ) Abort!bool {
-    open_checks(env, path, opts.use_cache, res, ds)?
+    open_checks(env, path, opts.use_cache, &opts.remote, res, ds)?
     let lin_ok = run_stage(env, "linearity", path, opts, res, ds)?
     let borrow_ok = run_stage(env, "borrow", path, opts, res, ds)?
     let ranges_ok = run_stage(env, "ranges", path, opts, res, ds)?
     // The pack holds what the three stages used or made (checkcache).
-    if mem.replace(?checkcache.Session, &mut res.checks, None) is Some(s) { s.close(env) }
+    if mem.replace(?checkcache.Session, &mut res.checks, None) is Some(s) {
+        s.close(env, &opts.remote)
+    }
     let calls_ok = run_stage(env, "callgraph", path, opts, res, ds)?
     if not (front_ok and lin_ok and borrow_ok and ranges_ok and calls_ok) { return Ok(false) }
     if opts.check_only {
@@ -1512,7 +1520,7 @@ fn checker_stage(
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    open_checks(env, path, false, res, ds)?
+    open_checks(env, path, false, &opts.remote, res, ds)?
     let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
     let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
     let cache = match &mut res.checks { Some(s) => s, None => return Err(Abort.Internal) }
@@ -3516,7 +3524,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     let keyed = opts.use_cache and buildcache.obj_key(env, res.ir.as_slice(), &inp, &mut key)?
     var out = backend.emit_out(alloc)
     var hit = false
-    if keyed { hit = buildcache.load_obj(env, key.as_slice(), &mut out) }
+    if keyed { hit = buildcache.load_obj(env, &opts.remote, key.as_slice(), &mut out) }
     if not hit {
         let er = backend.emit_object(alloc, res.ir.as_slice(), inp, &mut out)
         let ok = match er {
@@ -3531,7 +3539,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
             backend.emit_out_free(out)
             return r
         }
-        if key.len() > 0 { buildcache.store_obj(env, key.as_slice(), &out) }
+        if key.len() > 0 { buildcache.store_obj(env, &opts.remote, key.as_slice(), &out) }
     }
     if keyed { ds.count(if hit { diagnostics.OBJ_HITS } else { diagnostics.OBJ_MISSES }) }
     mem.replace(&mut res.obj_key, key).deinit()
@@ -4801,7 +4809,16 @@ pub fn run_executable_with(
     var argv = List([]u8).init(ds.alloc())
     errdefer argv.deinit()
     split_words(words.as_slice(), &mut argv)?
-    let c = Command.new(argv.as_slice())
+    var c = Command.new(argv.as_slice())
+    // The program does not see the remote cache's credentials (phase 12l).
+    var envb = List(u8).init(ds.alloc())
+    defer envb.deinit()
+    var envv = List([]u8).init(ds.alloc())
+    defer envv.deinit()
+    if remotecache.child_env_words(env, &mut envb) {
+        split_words(envb.as_slice(), &mut envv)?
+        c.env = Some(envv.as_slice())
+    }
     let r = match env.spawner().spawn(ds.alloc(), &c) {
         Ok(child) => match child.wait() {
             Ok(ExitStatus.Exited(n)) => Some(n),
@@ -4884,10 +4901,15 @@ pub fn result_reset_backend(res: &mut Result, marked: u32, alloc: mem.Allocator)
 
 /// The object, module text and frame sizes of `obj` entry `key` into `res`;
 /// false when it is not there.
-pub fn result_load_object(env: &Env, res: &mut Result, key: []u8) Abort!bool {
+pub fn result_load_object(
+    env: &Env,
+    rs: &remotecache.Settings,
+    res: &mut Result,
+    key: []u8,
+) Abort!bool {
     if key.len == 0 { return Ok(false) }
     var out = backend.emit_out(heap.page())
-    if not buildcache.load_obj(env, key, &mut out) {
+    if not buildcache.load_obj(env, rs, key, &mut out) {
         backend.emit_out_free(out)
         return Ok(false)
     }

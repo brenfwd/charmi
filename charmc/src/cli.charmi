@@ -25,6 +25,7 @@ import lsp.server
 import phases
 import pkgcmd
 import project
+import remotecache
 import scaffold
 import std.collections.List
 import std.heap
@@ -87,6 +88,9 @@ pub const CliArgs = linear struct {
     release: bool,
     /// The profile the command uses, once apply_profile chose it.
     profile_name: List(u8),
+    /// `[cache] remote` of the workspace root's charmi.toml, once
+    /// apply_profile read it (phase 12l).
+    remote_url: List(u8),
     /// The profile's `leak-check` when no `--leak-check` flag was given.
     profile_leak: project.LeakCheck,
     emit_llvm: bool,
@@ -127,6 +131,9 @@ pub const CliArgs = linear struct {
     no_cache: bool,
     /// `--locked-toolchain`: a toolchain mismatch is an error (D-2098).
     locked_toolchain: bool,
+    /// `--no-remote-cache`, `--remote-cache-write` (phase 12l, D-2091).
+    no_remote_cache: bool,
+    remote_cache_write: bool,
     /// The `--filter` texts and `--variants` sets, in order (the test command's).
     pub filter_list: List(Arg),
     pub variant_list: List(Arg),
@@ -168,6 +175,7 @@ pub const CliArgs = linear struct {
             profile: None,
             release: false,
             profile_name: List(u8).init(alloc),
+            remote_url: List(u8).init(alloc),
             profile_leak: project.LeakCheck.Unset,
             emit_llvm: false,
             emit_llvm_path: None,
@@ -203,6 +211,8 @@ pub const CliArgs = linear struct {
             emit_obj: None,
             no_cache: false,
             locked_toolchain: false,
+            no_remote_cache: false,
+            remote_cache_write: false,
             filter_list: List(Arg).init(alloc),
             variant_list: List(Arg).init(alloc),
             leak_all: false,
@@ -230,6 +240,7 @@ pub const CliArgs = linear struct {
             filter_list,
             variant_list,
             profile_name,
+            remote_url,
             packages,
             excludes,
             features,
@@ -239,6 +250,7 @@ pub const CliArgs = linear struct {
         packages.deinit()
         excludes.deinit()
         profile_name.deinit()
+        remote_url.deinit()
         prefix_map_list.deinit()
         filter_list.deinit()
         variant_list.deinit()
@@ -555,6 +567,10 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             a.no_cache = true
         } else if x == "--locked-toolchain" {
             a.locked_toolchain = true
+        } else if x == "--no-remote-cache" {
+            a.no_remote_cache = true
+        } else if x == "--remote-cache-write" {
+            a.remote_cache_write = true
         } else if x == "-q" or x == "--quiet" {
             a.quiet = true
         } else if x == "-v" or x == "--verbose" {
@@ -1337,6 +1353,15 @@ fn run_args(
     }
     if toolchain_gate(env, argv, a, out)? is Some(st) { return Ok(st) }
     if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
+    // The remote cache's settings (phase 12l, D-2093): refused before any
+    // compile.
+    let rs = remote_settings(a)
+    var bad = List(u8).init(ds.alloc())
+    defer bad.deinit()
+    if not remotecache.validate(env, &rs, &mut bad) {
+        diagnostics.add(&mut out.stderr, bad.as_slice())?
+        return Ok(2)
+    }
     let short = error_format(argv, a) == "short"
     if a.files.len() == 0 {
         return run_members(env, argv, a, short, ds, out)
@@ -1464,6 +1489,10 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
         },
     }
     a.profile_name.extend_from_slice(name)?
+    // `[cache] remote` is the workspace root's, like its profiles.
+    if pi is Some(i) and sp.manifests.get(i as usize) is Some(m) and m.cache_remote is Some(u) {
+        a.remote_url.extend_from_slice(pre.get_text(u))?
+    }
     if not a.level_given { a.opt_level = p.opt_level }
     if not a.debug_given { a.debug = p.debug }
     if not a.static_given {
@@ -1839,12 +1868,22 @@ fn one_member(
     run_package(env, argv, a, short, dir, ds, out)
 }
 
+// The remote cache's settings of the command line and the manifest.
+fn remote_settings(a: &CliArgs) remotecache.Settings {
+    remotecache.Settings {
+        manifest_url: a.remote_url.as_slice(),
+        write: a.remote_cache_write,
+        off: a.no_remote_cache,
+    }
+}
+
 // The flags every compile shares (what compile_with and
 // testrun.test_options copy from `args`); slices are views of argv.
 fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) void {
     opts.opt_level = a.opt_level
     // `--no-cache` (spec 8.7); `CHARMI_NO_CACHE=1` is buildcache's.
     opts.use_cache = not a.no_cache
+    opts.remote = remote_settings(a)
     opts.stop_after = a.stop_after
     if a.leak_check {
         opts.leak_check = if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }

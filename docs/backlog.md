@@ -905,3 +905,20 @@ path.  Left, with the unit that owns them:
   else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
 - **A corpus case with `--features`** (tests/run sidecar): the harness has no per-case flags file for package
   features; tests/charmc/test_features.py covers the behaviour (record: needs a harness change).
+## Phase 12l: remote build cache (unit 1 landed on branch 12l; owner: 12l unit 2)
+
+- **`charmi cache verify [--sample N|--all]`** (D-2092): needs a record of remote `build` hits (the command line and
+  directory) to rebuild them with the cache off and compare bytes; `obj` hits are verified through the `build` entry
+  that names them.
+- **Parallel prefetch** of a `build` entry's `obj` (and 12b's `check`) entries once the `build` entry is fetched, and
+  **uploads in the background** awaited at exit with a time cap (today: synchronous, one curl per entry).
+- **`-v` status line** `Downloaded 3 cache entries (1.4 MB)` (12c's status lines).
+- **`--cache-twice` remote leg** in tests/run_tests.py (12a's twice-judging with a `file://` remote).
+- **Measurements on examples/minecraft and charmc** (checklist items 10 and 11): only the small test package and
+  hello were measured in unit 1.
+- **Review notes kept (reasons)**: a reused pid can start a command with the previous command's failure count (at
+  most one request fewer; charmc has no per-process state to hold a nonce, and /proc's start time is Linux-only: fix
+  with 12l unit 2's settings value, which can carry a nonce made at start); a crash leaves a `.tmp-*` file in a
+  `file://` remote (needs a sweep on upload: unit 2 with the background uploader); the header file is read without a
+  size cap and may set any header (documented: it is the user's own file).
+- **`build --variants`** skips apply_profile and so the manifest's `[cache] remote` (the variable and flags work).
