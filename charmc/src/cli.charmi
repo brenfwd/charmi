@@ -37,6 +37,7 @@ import usage.VERSION
 import usage.usage_line
 import usage.usage_of
 import variants
+import workspace
 
 /// Every command charmc knows (the first five after `build` are
 /// dispatched before the build flags are parsed).
@@ -138,6 +139,11 @@ pub const CliArgs = linear struct {
     verbose: bool,
     /// `--json`: NDJSON events on stdout (events.charmi, D-2023).
     json: bool,
+    /// `-p NAME` / `--package NAME` (repeatable), `--workspace`,
+    /// `--exclude NAME`: the workspace members a command works on (D-2037).
+    packages: List(Arg),
+    all_members: bool,
+    excludes: List(Arg),
 
     pub fn init(alloc: mem.Allocator) CliArgs {
         CliArgs {
@@ -195,6 +201,9 @@ pub const CliArgs = linear struct {
             quiet: false,
             verbose: false,
             json: false,
+            packages: List(Arg).init(alloc),
+            all_members: false,
+            excludes: List(Arg).init(alloc),
         }
     }
 
@@ -207,8 +216,12 @@ pub const CliArgs = linear struct {
             filter_list,
             variant_list,
             profile_name,
+            packages,
+            excludes,
             ..
         } = self
+        packages.deinit()
+        excludes.deinit()
         profile_name.deinit()
         prefix_map_list.deinit()
         filter_list.deinit()
@@ -407,6 +420,18 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             a.debug_given = true
         } else if x == "--release" {
             a.release = true
+        } else if x == "-p" or x == "--package" {
+            a.packages.push(take_value(argv, i) ?? return needs_value(ds, x))?
+            i = i +% 1
+        } else if starts(x, "--package=") {
+            a.packages.push(tail(argv, i, 10))?
+        } else if x == "--workspace" {
+            a.all_members = true
+        } else if x == "--exclude" {
+            a.excludes.push(take_value(argv, i) ?? return needs_value(ds, x))?
+            i = i +% 1
+        } else if starts(x, "--exclude=") {
+            a.excludes.push(tail(argv, i, 10))?
         } else if x == "--profile" {
             a.profile = Some(take_value(argv, i) ?? return needs_value(ds, x))
             i = i +% 1
@@ -741,6 +766,9 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         if a.emit_llvm_path.is_some() { return usage(ds, "`--emit-llvm=PATH` needs a single FILE") }
         if a.emit_deps_path.is_some() { return usage(ds, "`--emit-deps` needs a single FILE") }
         if a.emit_obj.is_some() { return usage(ds, "`--emit-obj` needs a single FILE") }
+    }
+    if selects(a) and a.files.len() > 0 {
+        return usage(ds, "`-p`, `--workspace` and `--exclude` select packages: give them without a FILE")
     }
     if a.profile is Some(p) and empty(p) { return usage(ds, "`--profile` needs a name") }
     if a.release and a.profile is Some(p) {
@@ -1213,11 +1241,11 @@ fn run_args(
     }
     if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
     let short = error_format(argv, a) == "short"
-    if is(a, "test") {
-        return cmd_test(env, argv, a, short, ds, out)
-    }
     if a.files.len() == 0 {
-        return run_package(env, argv, a, short, ds, out)
+        return run_members(env, argv, a, short, ds, out)
+    }
+    if is(a, "test") {
+        return cmd_test(env, argv, a, short, None, ds, out)
     }
     if a.files.len() == 1 {
         let r = a.files.get(0)?
@@ -1288,8 +1316,22 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
         mp.extend_from_slice(pre.get_text(mpath))?
         mi = project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)?
     }
+    // A workspace member's profiles are its root's (D-2036).
+    var pi = mi
+    if mi is Some(i) and sp.manifests.get(i as usize) is Some(m) and not m.is_workspace and
+        m.workspace is Some(w) {
+        var rp = List(u8).init(heap.page())
+        defer rp.deinit()
+        let wd = pre.get_text(w)
+        if wd.len != 0 and wd != "." {
+            rp.extend_from_slice(wd)?
+            rp.extend_from_slice("/")?
+        }
+        rp.extend_from_slice(project.MANIFEST_NAME)?
+        pi = project.read_manifest(env, &mut pre, &mut sp, rp.as_slice(), false)?
+    }
     let none: [0]project.ProfileSpec = []
-    let specs: []project.ProfileSpec = match mi {
+    let specs: []project.ProfileSpec = match pi {
         Some(i) => match sp.manifests.get(i as usize) {
             Some(m) => m.profiles.as_slice(),
             None => &none,
@@ -1364,10 +1406,11 @@ fn run_package(
     argv: &List([]u8),
     a: &CliArgs,
     short: bool,
+    start: []u8,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
-    let found = project.find_manifest(env, ds, ".")?
+    let found = project.find_manifest(env, ds, start)?
     let mpath = match found {
         Some(t) => t,
         None => {
@@ -1404,6 +1447,8 @@ fn run_package(
     defer pkg_name.deinit()
     var pkg_version = List(u8).init(ds.alloc())
     defer pkg_version.deinit()
+    var out_dir = List(u8).init(ds.alloc())
+    defer out_dir.deinit()
     var failed = true
     if project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)? is Some(mi) and
         pre.error_count() == 0 {
@@ -1412,6 +1457,7 @@ fn run_package(
         if sp.manifests.get(mi as usize) is Some(m) {
             if m.name is Some(n) { pkg_name.extend_from_slice(pre.get_text(n))? }
             if m.version is Some(v) { pkg_version.extend_from_slice(pre.get_text(v))? }
+            out_dir.extend_from_slice(pre.get_text(project.lock_dir(m)))?
         }
         let (ok, t) = project.entry_module_file(env, &mut pre, &sp)?
         if ok {
@@ -1438,7 +1484,7 @@ fn run_package(
     pre.deinit()
     var pkg_out = List(u8).init(ds.alloc())
     defer pkg_out.deinit()
-    target_path(argv, a, ds.get_text(mpath), pkg_name.as_slice(), &mut pkg_out)?
+    target_path(argv, a, out_dir.as_slice(), pkg_name.as_slice(), &mut pkg_out)?
     let unit = Unit {
         name: pkg_name.as_slice(),
         version: pkg_version.as_slice(),
@@ -1446,6 +1492,177 @@ fn run_package(
     }
     let r = run_file(env, argv, a, entry.as_slice(), &unit, short, ds, out)
     r
+}
+
+// `-p NAME` / `--workspace` / `--exclude NAME` were given (D-2037).
+fn selects(a: &CliArgs) bool {
+    a.packages.len() > 0 or a.all_members or a.excludes.len() > 0
+}
+
+// `build` / `run` / `check` / `test` without FILE: the package around the
+// working directory, or the workspace members selected (D-2037).  Without
+// `-p` / `--workspace` / `--exclude`: inside a package (a member, or a root
+// that is a package) that package, exactly as without workspaces; at a
+// workspace root that is not a package, every member.
+fn run_members(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let found = workspace.load(env, &mut pre, ".", &mut ws)?
+    if ws.is_workspace and pre.has_errors() {
+        pre.render(short, &mut out.stderr)?
+        return Ok(1)
+    }
+    if not found or (not selects(a) and (ws.here.is_some() or not ws.is_workspace)) {
+        return one_member(env, argv, a, short, ".", ds, out)
+    }
+    var chosen = List(usize).init(heap.page())
+    defer chosen.deinit()
+    var msg = List(u8).init(heap.page())
+    defer msg.deinit()
+    for r in a.packages.as_slice() {
+        let name = val(argv, r)
+        match workspace.find(&pre, &ws, name) {
+            Some(k) => if not contains_index(chosen.as_slice(), k) { chosen.push(k)? },
+            None => {
+                workspace.unknown_package(&pre, &ws, name, &mut msg)?
+                diagnostics.add(&mut out.stderr, msg.as_slice())?
+                return Ok(1)
+            },
+        }
+    }
+    if a.packages.len() == 0 {
+        var k: usize = 0
+        while k < ws.members.len() {
+            chosen.push(k)?
+            k = k +% 1
+        }
+    }
+    for r in a.excludes.as_slice() {
+        let name = val(argv, r)
+        match workspace.find(&pre, &ws, name) {
+            Some(k) => {
+                var kept = List(usize).init(heap.page())
+                defer kept.deinit()
+                for c in chosen.as_slice() { if c != k { kept.push(c)? } }
+                chosen.clear()
+                chosen.extend_from_slice(kept.as_slice())?
+            },
+            None => {
+                workspace.unknown_package(&pre, &ws, name, &mut msg)?
+                diagnostics.add(&mut out.stderr, msg.as_slice())?
+                return Ok(1)
+            },
+        }
+    }
+    if chosen.len() == 0 {
+        diagnostics.add(&mut out.stderr, "error: no package is selected (")?
+        diagnostics.add(&mut out.stderr, if ws.members.len() == 0 { "the workspace has no members" } else { "every member is excluded" })?
+        diagnostics.add(&mut out.stderr, ")\n  = help: the members are listed in `[workspace] members` of the root charmi.toml\n")?
+        return Ok(1)
+    }
+    if is(a, "run") and chosen.len() > 1 {
+        diagnostics.add(&mut out.stderr, "error: `run` runs one package, and ")?
+        put_count(&mut out.stderr, chosen.len())?
+        diagnostics.add(&mut out.stderr, " are selected: ")?
+        var first = true
+        for c in chosen.as_slice() {
+            if not first { diagnostics.add(&mut out.stderr, ", ")? }
+            first = false
+            if ws.members.get(c) is Some(m) { diagnostics.add(&mut out.stderr, pre.get_text(m.name))? }
+        }
+        diagnostics.add(&mut out.stderr, "\n  = help: pick one: `charmi run -p NAME`\n")?
+        return Ok(1)
+    }
+    var status: u8 = 0
+    var results = List(u8).init(heap.page())
+    defer results.deinit()
+    for c in chosen.as_slice() {
+        let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+        let here = match ws.here { Some(h) => h == c, None => false }
+        if a.json {
+            diagnostics.add(&mut out.stdout, "{\"type\":\"package\",\"name\":")?
+            events.put_string(pre.get_text(m.name), &mut out.stdout)?
+            diagnostics.add(&mut out.stdout, ",\"dir\":")?
+            events.put_string(pre.get_text(m.dir), &mut out.stdout)?
+            diagnostics.add(&mut out.stdout, "}\n")?
+        }
+        var dir = List(u8).init(heap.page())
+        defer dir.deinit()
+        dir.extend_from_slice(if here { "." } else { pre.get_text(m.dir) })?
+        // Each member's diagnostics are its own, as each FILE's.
+        var mds = Diagnostics.init(ds.alloc())
+        let got = one_member(env, argv, a, short, dir.as_slice(), &mut mds, out)
+        ds.add_cache_counts(&mds.log.counts)
+        mds.deinit()
+        let st = got?
+        results.push(st)?
+        if status == 0 { status = st }
+    }
+    if is(a, "test") and chosen.len() > 1 and not a.json {
+        diagnostics.add(&mut out.stderr, "\ntest summary (")?
+        put_count(&mut out.stderr, chosen.len())?
+        diagnostics.add(&mut out.stderr, " packages):\n")?
+        var k: usize = 0
+        for c in chosen.as_slice() {
+            let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+            let st = *(results.get(k) ?? return Err(Abort.Internal))
+            diagnostics.add(&mut out.stderr, if st == 0 { "  ok      " } else { "  FAILED  " })?
+            diagnostics.add(&mut out.stderr, pre.get_text(m.name))?
+            diagnostics.add(&mut out.stderr, " (")?
+            diagnostics.add(&mut out.stderr, pre.get_text(m.rel))?
+            diagnostics.add(&mut out.stderr, ")\n")?
+            k = k +% 1
+        }
+    }
+    Ok(status)
+}
+
+fn contains_index(xs: []usize, k: usize) bool {
+    for x in xs { if x == k { return true } }
+    false
+}
+
+fn put_count(o: &mut List(u8), n: usize) Abort!void {
+    var digits = List(u8).init(heap.page())
+    defer digits.deinit()
+    var v = n
+    loop {
+        digits.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var k = digits.len()
+    while k > 0 {
+        k = k -% 1
+        o.push(*(digits.get(k) ?? break))?
+    }
+    Ok()
+}
+
+// One package: `test` of the package in `dir`, or `build` / `run` / `check`
+// of its entry module.
+fn one_member(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    dir: []u8,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    if is(a, "test") {
+        return cmd_test(env, argv, a, short, if dir == "." { None } else { Some(dir) }, ds, out)
+    }
+    run_package(env, argv, a, short, dir, ds, out)
 }
 
 // The flags every compile shares (what compile_with and
@@ -1541,20 +1758,22 @@ fn run_file(
 /// The default executable name: the package's name when built without
 /// FILE (D-107), else FILE's stem.
 /// A package's executable (D-2019): `target/<profile>/[<triple>/]<name>`
-/// beside its charmi.toml (`manifest`); the profile is the command's
+/// in `dir`, the directory of its charmi.toml or its workspace root's
+/// (D-2034: one `target/` for the workspace); the profile is the command's
 /// (D-2027: `dev` by default); a `--target` adds its triple.
 /// Empty when the package has no usable name.
 fn target_path(
     argv: &List([]u8),
     a: &CliArgs,
-    manifest: []u8,
+    dir: []u8,
     name: []u8,
     out: &mut List(u8),
 ) Abort!void {
     if name.len == 0 or mem.index_of(u8, name, 47).is_some() { return Ok() }
-    let base = driver.basename(manifest)
-    let dir = manifest.slice(0, manifest.len -% base.len) ?? ""
-    add_or(out, dir)?
+    if dir.len != 0 and dir != "." {
+        add_or(out, dir)?
+        if not mem.ends_with(u8, dir, "/") { add_or(out, "/")? }
+    }
     add_or(out, "target/")?
     add_or(out, profile_of(a))?
     add_or(out, "/")?
@@ -1995,12 +2214,15 @@ fn cmd_test(
     argv: &List([]u8),
     a: &CliArgs,
     short: bool,
+    member: ?[]u8,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
     var files = List([]u8).init(ds.alloc())
     defer files.deinit()
     for r in a.files.as_slice() { push_word(&mut files, val(argv, r))? }
+    // A workspace member's directory: `test DIR` (D-2037).
+    if member is Some(d) { push_word(&mut files, d)? }
     var filters = List([]u8).init(ds.alloc())
     defer filters.deinit()
     for r in a.filter_list.as_slice() { push_word(&mut filters, val(argv, r))? }

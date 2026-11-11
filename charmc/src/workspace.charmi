@@ -1,0 +1,393 @@
+// workspace: the packages of a workspace and the ones a command selects
+// (spec 7.6 "Workspaces", D-2034..D-2037).
+//
+// A workspace is the `[workspace]` table of a root charmi.toml: `members`
+// and `exclude` are paths or globs (`*` inside one segment) relative to the
+// root.  Its packages share one `charmi.lock` and one `target/` beside the
+// root manifest (project.lock_dir) and one profile set (the root's).  A
+// package outside any workspace is a workspace of one here, so `-p NAME`
+// works the same way for it.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import inputs
+import project
+import project.SearchPath
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+
+/// One package of the workspace: `name` its `[package] name`, `dir` its
+/// directory as the commands use it (relative to the working directory when
+/// the workspace root is), `rel` its path below the root (`.` for the root).
+pub const Member = struct {
+    pub name: Text,
+    pub dir: Text,
+    pub rel: Text,
+}
+
+/// The workspace around a directory.  `here`: the member whose directory
+/// holds the manifest found from it (None at a root without `[package]`).
+pub const Workspace = linear struct {
+    pub root: Text,
+    pub is_workspace: bool,
+    pub here: ?usize,
+    pub members: List(Member),
+
+    pub fn init() Workspace {
+        Workspace {
+            root: diagnostics.EMPTY,
+            is_workspace: false,
+            here: None,
+            members: List(Member).init(heap.page()),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Workspace { root: _, is_workspace: _, here: _, members } = self
+        members.deinit()
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// `a/b` normalized, as a text (`a` empty or `.`: `b`).
+fn join_text(ds: &mut Diagnostics, a: Text, b: Text) Abort!Text {
+    var j = List(u8).init(heap.page())
+    defer j.deinit()
+    let at = ds.get_text(a)
+    if at.len != 0 and at != "." {
+        put(&mut j, at)?
+        put(&mut j, "/")?
+    }
+    put(&mut j, ds.get_text(b))?
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    project.normpath(j.as_slice(), &mut o)?
+    ds.text(o.as_slice())
+}
+
+// `dir/charmi.toml`, as a text.
+fn manifest_in(ds: &mut Diagnostics, dir: Text) Abort!Text {
+    let mf = ds.text(project.MANIFEST_NAME)?
+    join_text(ds, dir, mf)
+}
+
+/// The workspace around `start` (a directory) into `ws`; false when there
+/// is no package there (no charmi.toml here or above) or its manifests
+/// have errors (in `ds`).  A package that no workspace lists is a workspace
+/// of one member (`is_workspace` false).
+pub fn load(env: &Env, ds: &mut Diagnostics, start: []u8, ws: &mut Workspace) Abort!bool {
+    let mpath = match project.find_manifest(env, ds, start)? {
+        Some(t) => t,
+        None => return Ok(false),
+    }
+    var sp = project.search_path_init(ds, ".")?
+    defer sp.deinit()
+    var mp = List(u8).init(heap.page())
+    defer mp.deinit()
+    put(&mut mp, ds.get_text(mpath))?
+    let before = ds.error_count()
+    let mi = match project.read_manifest(env, ds, &mut sp, mp.as_slice(), false)? {
+        Some(i) => i,
+        None => return Ok(false),
+    }
+    if ds.error_count() != before { return Ok(false) }
+    let (mdir, root, own, name) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.dir, m.workspace, m.is_workspace, m.name),
+        None => return Err(Abort.Internal),
+    }
+    let r = match root {
+        Some(r) => r,
+        None => {
+            // A package on its own.
+            let d = if ds.get_text(mdir).len == 0 { ds.text(".")? } else { mdir }
+            ws.root = d
+            if name is Some(n) {
+                let dot = ds.text(".")?
+                ws.members.push(Member { name: n, dir: d, rel: dot })?
+                ws.here = Some(0)
+            }
+            return Ok(true)
+        },
+    }
+    ws.root = r
+    ws.is_workspace = true
+    let ri = if own {
+        mi
+    } else {
+        var rp = List(u8).init(heap.page())
+        defer rp.deinit()
+        let rt = manifest_in(ds, r)?
+        put(&mut rp, ds.get_text(rt))?
+        match project.read_manifest(env, ds, &mut sp, rp.as_slice(), false)? {
+            Some(i) => i,
+            None => return Ok(false),
+        }
+    }
+    if ds.error_count() != before { return Ok(false) }
+    members_of(env, ds, &mut sp, ri, ws)?
+    if ds.error_count() != before { return Ok(false) }
+    // The member the start directory is in.
+    var here_real = List(u8).init(heap.page())
+    defer here_real.deinit()
+    var m_real = List(u8).init(heap.page())
+    defer m_real.deinit()
+    let hd = ds.get_text(mdir)
+    if inputs.realpath_now(if hd.len == 0 { "." } else { hd }, &mut here_real) {
+        var k: usize = 0
+        for m in ws.members.as_slice() {
+            m_real.clear()
+            if inputs.realpath_now(ds.get_text(m.dir), &mut m_real) and
+                m_real.as_slice() == here_real.as_slice() {
+                ws.here = Some(k)
+            }
+            k = k +% 1
+        }
+    }
+    Ok(true)
+}
+
+// The members of the workspace whose root manifest is `ri` (the root
+// package first, then `members` in order, globs sorted), into `ws`;
+// D004 / D008 in `ds`.
+fn members_of(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    ri: u32,
+    ws: &mut Workspace,
+) Abort!void {
+    var pats = List(Text).init(heap.page())
+    defer pats.deinit()
+    var excl = List(Text).init(heap.page())
+    defer excl.deinit()
+    let (root_name, root_path) = match sp.manifests.get(ri as usize) {
+        Some(m) => {
+            pats.extend_from_slice(m.ws_members.as_slice())?
+            excl.extend_from_slice(m.ws_exclude.as_slice())?
+            (m.name, m.path)
+        },
+        None => return Err(Abort.Internal),
+    }
+    if root_name is Some(n) {
+        let dot = ds.text(".")?
+        ws.members.push(Member { name: n, dir: ws.root, rel: dot })?
+    }
+    var rels = List(Text).init(heap.page())
+    defer rels.deinit()
+    for p in pats.as_slice() {
+        expand(env, ds, ws.root, p, root_path, &mut rels)?
+    }
+    var mp = List(u8).init(heap.page())
+    defer mp.deinit()
+    for rel in rels.as_slice() {
+        if project.matches_any(ds, excl.as_slice(), ds.get_text(rel))? { continue }
+        var dup = false
+        for m in ws.members.as_slice() {
+            if ds.get_text(m.rel) == ds.get_text(rel) { dup = true }
+        }
+        if dup { continue }
+        let dir = join_text(ds, ws.root, rel)?
+        mp.clear()
+        let mt = manifest_in(ds, dir)?
+        put(&mut mp, ds.get_text(mt))?
+        let mi = match project.read_manifest(env, ds, sp, mp.as_slice(), false)? {
+            Some(i) => i,
+            None => continue,
+        }
+        let (name, nested, mspan) = match sp.manifests.get(mi as usize) {
+            Some(m) => (m.name, m.is_workspace, project.key_span(ds, m.source, "", "workspace")),
+            None => return Err(Abort.Internal),
+        }
+        if nested {
+            let t = message(ds, "workspace member `", rel, "` is a workspace root itself")?
+            let h = ds.text(
+                "a member cannot be a workspace root: remove its `[workspace]` table, or list its members in the root's `[workspace] members`",
+            )?
+            let l = ds.text("nested workspace")?
+            let _ = ds.error_full("D004", t, mspan, l, &[], &[], Some(h))?
+            continue
+        }
+        let n = match name {
+            Some(n) => n,
+            None => {
+                let t = message(ds, "workspace member `", rel, "` has no `[package] name`")?
+                let h = ds.text("give it one: `[package]` then `name = \"...\"` in its charmi.toml")?
+                let _ = ds.error_full("D008", t, None, diagnostics.EMPTY, &[], &[], Some(h))?
+                continue
+            },
+        }
+        var clash: ?Text = None
+        for m in ws.members.as_slice() {
+            if ds.get_text(m.name) == ds.get_text(n) { clash = Some(m.rel) }
+        }
+        if clash is Some(other) {
+            let mk = ds.mark()
+            ds.push("two workspace members are named `")?
+            ds.push_text(n)?
+            ds.push("`: `")?
+            ds.push_text(other)?
+            ds.push("` and `")?
+            ds.push_text(rel)?
+            ds.push("`")?
+            let t = ds.since(mk)
+            let h = ds.text("rename one of them (`[package] name` in its charmi.toml): `-p NAME` picks a member by name")?
+            let _ = ds.error_full("D004", t, None, diagnostics.EMPTY, &[], &[], Some(h))?
+            continue
+        }
+        ws.members.push(Member { name: n, dir: dir, rel: rel })?
+    }
+    Ok()
+}
+
+fn message(ds: &mut Diagnostics, a: []u8, b: Text, c: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push(a)?
+    ds.push_text(b)?
+    ds.push(c)?
+    Ok(ds.since(m))
+}
+
+// The directories below `root` that the member pattern `pat` names, into
+// `out` (paths relative to `root`); a glob keeps only directories with a
+// charmi.toml, in name order; a plain path that is not a package is D008.
+fn expand(
+    env: &Env,
+    ds: &mut Diagnostics,
+    root: Text,
+    pat: Text,
+    manifest: Text,
+    out: &mut List(Text),
+) Abort!void {
+    var np = List(u8).init(heap.page())
+    defer np.deinit()
+    project.normpath(ds.get_text(pat), &mut np)?
+    let glob = mem.index_of(u8, np.as_slice(), 42).is_some()
+    var cur = List(Text).init(heap.page())
+    defer cur.deinit()
+    var next = List(Text).init(heap.page())
+    defer next.deinit()
+    cur.push(ds.text(".")?)?
+    let p = np.as_slice()
+    var i: usize = 0
+    var names = List(Text).init(heap.page())
+    defer names.deinit()
+    while i <= p.len {
+        var j = i
+        while j < p.len and not mem.starts_with(u8, p.slice(j, p.len) ?? "/", "/") { j = j +% 1 }
+        let seg = p.slice(i, j) ?? ""
+        next.clear()
+        for c in cur.as_slice() {
+            if mem.index_of(u8, seg, 42).is_none() {
+                let st = ds.text(seg)?
+                next.push(join_text(ds, c, st)?)?
+                continue
+            }
+            let full = join_text(ds, root, c)?
+            var fl = List(u8).init(heap.page())
+            defer fl.deinit()
+            put(&mut fl, ds.get_text(full))?
+            names.clear()
+            if not inputs.listdir(env, ds, fl.as_slice(), &mut names)? { continue }
+            project.sort_texts(ds, &mut names)
+            for nt in names.as_slice() {
+                let n = ds.get_text(nt)
+                if mem.starts_with(u8, n, ".") and not mem.starts_with(u8, seg, ".") { continue }
+                if not project.glob_segment(seg, n) { continue }
+                let rel = join_text(ds, c, nt)?
+                let abs = join_text(ds, root, rel)?
+                var al = List(u8).init(heap.page())
+                defer al.deinit()
+                put(&mut al, ds.get_text(abs))?
+                if inputs.isdir(env, ds, al.as_slice()) { next.push(rel)? }
+            }
+        }
+        cur.clear()
+        cur.extend_from_slice(next.as_slice())?
+        i = j +% 1
+    }
+    for rel in cur.as_slice() {
+        let dir = join_text(ds, root, rel)?
+        let mt = manifest_in(ds, dir)?
+        var ml = List(u8).init(heap.page())
+        defer ml.deinit()
+        put(&mut ml, ds.get_text(mt))?
+        if inputs.isfile(env, ds, ml.as_slice()) {
+            out.push(rel)?
+        } else if not glob {
+            ml.clear()
+            put(&mut ml, ds.get_text(dir))?
+            let exists = inputs.isdir(env, ds, ml.as_slice())
+            let t = message(
+                ds,
+                "workspace member `",
+                rel,
+                if exists { "` has no charmi.toml" } else { "` does not exist" },
+            )?
+            let m = ds.mark()
+            ds.push("make it a package (`charmi new ")?
+            ds.push_text(rel)?
+            ds.push("`), or remove it from `[workspace] members` in `")?
+            ds.push_text(manifest)?
+            ds.push("`")?
+            let h = ds.since(m)
+            let _ = ds.error_full("D008", t, None, diagnostics.EMPTY, &[], &[], Some(h))?
+        }
+    }
+    Ok()
+}
+
+/// The member named `name`, if any.
+pub fn find(ds: &Diagnostics, ws: &Workspace, name: []u8) ?usize {
+    var k: usize = 0
+    for m in ws.members.as_slice() {
+        if ds.get_text(m.name) == name { return Some(k) }
+        k = k +% 1
+    }
+    None
+}
+
+/// `error: package `NAME` is not a member of the workspace at ROOT` with the
+/// members in the help (or, for a package on its own, its name), into `out`.
+pub fn unknown_package(ds: &Diagnostics, ws: &Workspace, name: []u8, out: &mut List(u8)) Abort!void {
+    put(out, "error: package `")?
+    put(out, name)?
+    if ws.is_workspace {
+        put(out, "` is not a member of the workspace at ")?
+        var real = List(u8).init(heap.page())
+        defer real.deinit()
+        let r = ds.get_text(ws.root)
+        if inputs.realpath_now(r, &mut real) { put(out, real.as_slice())? } else { put(out, r)? }
+        put(out, "\n  = help: members are: ")?
+        names(ds, ws, out)?
+        put(out, "; add it to `[workspace] members`\n")
+    } else {
+        put(out, "` is not this package")?
+        if ws.members.get(0) is Some(m) {
+            put(out, " (`")?
+            put(out, ds.get_text(m.name))?
+            put(out, "`)")?
+        }
+        put(out, "\n  = help: to work on several packages together, make a workspace: `[workspace] members = [\"crates/*\"]` in the root charmi.toml\n")
+    }
+}
+
+/// The members' names, `, `-separated.
+pub fn names(ds: &Diagnostics, ws: &Workspace, out: &mut List(u8)) Abort!void {
+    var first = true
+    for m in ws.members.as_slice() {
+        if not first { put(out, ", ")? }
+        first = false
+        put(out, ds.get_text(m.name))?
+    }
+    Ok()
+}
