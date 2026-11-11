@@ -168,6 +168,13 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   when a background job wakes it later.
 - **Monitors end with their job.**  A watcher on a log exits when the job ends (summary or crash line, or the PID); no
   bare `tail -F | grep` that outlives the agent; stop every monitor before reporting.
+- **Branch cleanup after every wave (explicitly approved by the user, 2026-11-11, standing permission for every
+  wave):** once a wave is on master, delete from origin the branches it made redundant: `wip/*` snapshots and lane
+  branches whose tip is an ancestor of origin/master or of another branch that is kept, and branches whose every commit
+  is on master by patch id (`git cherry origin/master B` prints no `+` line).  Verify each one that way first; keep
+  anything with a commit found nowhere else.  Record the deleted names and tips in a file before deleting (any can be
+  pushed back), list the names explicitly in the `git push origin --delete ...` command, and clear the WIP pusher's
+  local markers (`git update-ref -d refs/wip/<lane>-head` and `-tree`) for deleted `wip/<lane>` branches.
 - **Always push** after a commit (`git push -u origin <branch>`; retry with backoff on network errors).
 - **Python through uv** (`uv sync`, `uv run ...`), never pip or a hand-made venv.
 - **Never block on a question.**  Do not use a blocking question tool; ask in plain text, state the default you are
@@ -176,6 +183,9 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
 - **Status and health checks:** one line when everything is nominal, detail only when something is abnormal; status
   requests get a table (slice, status, ETA).  While work runs on the Mac (`ssh machost`), health checks include
   `~/.local/bin/machost-health` (battery and charge rate; flag battery < 20%).
+- **Unactionable notices get an empty reply** (user, 2026-11-11): when a background notice needs nothing (an agent
+  waiting on its own background work, a lane's reviewer finished, a repeated report), end the turn with no text at all.
+  Write only when a notice needs action or carries a report.
 - **Estimates:** agent work is far faster than human-calibrated intuition; measure the current rate and give the
   optimistic figure as the estimate, the slow case as the risk.
 - **LLVM tracks tip of tree** through pinned, sha256-verified main commits and a bump tool, not release versions.
