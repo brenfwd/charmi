@@ -843,6 +843,8 @@ opt-level = 3           # 0, 1, 2, 3 or "s"; also debug, static, leak-check (tru
 ```
 A flag wins over the profile (`charmi build --release -O3 -g`), the profile over `[build]`; without `--profile`, `-O2` means `release` and `-Os` `small`. The build cache is keyed by the settings, not the name: two profiles with the same settings share their compiles. A dependency's profiles are ignored.
 
+**Test selection** (D-2072): `charmi test --filter parse` (repeatable; `--exact` for the whole label), `charmi test --list` (the labels, nothing runs), `charmi test --fail-fast` (stop at the first failure), `--timeout SECS` (default 60).
+
 **Watch** (D-2067): `charmi watch` runs `charmi check` now and again on every save; name another command with its own flags after it:
 ```
 charmi watch                        # check on every save (the fastest loop)
