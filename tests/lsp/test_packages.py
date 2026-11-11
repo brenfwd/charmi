@@ -223,7 +223,7 @@ class PackageFeatureTest(unittest.TestCase):
         # re-checks main.
         util = self.uri("src/util.charmi")
         self.c.open(util, self.texts["src/util.charmi"])
-        self.c.drain()
+        self.c.sync()
         broken = self.texts["src/util.charmi"].replace("pub fn helper", "fn helper")
         self.c.notify("textDocument/didChange", {"textDocument": {"uri": util, "version": 2},
                                                  "contentChanges": [{"text": broken}]})
@@ -366,13 +366,13 @@ class EmbedPackageTest(unittest.TestCase):
         self.c.change(main, 2, [{"text": self.texts["src/main.charmi"] + "\n"}])
         self.assertEqual([d["code"] for d in self.c.diagnostics_for(main, 2)], ["C004"])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": data_uri}})
-        self.c.drain()
+        self.c.sync()
         with open(os.path.join(self.tmp, "src/data/t.txt"), "w") as f:
             f.write("abcd")
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
         diags = self.c.diagnostics_for(main)
         self.assertEqual(sorted(d["code"] for d in diags), ["C004", "C011"], diags)
-        self.c.drain(0.5)
+        self.c.sync()
         others = [n for n in self.c.notifications if n.get("method") == "textDocument/publishDiagnostics"
                   and n["params"]["uri"] == other]
         self.assertEqual(others, [])  # other.charmi embeds nothing: not re-checked
@@ -421,7 +421,7 @@ class EmbedGlobTest(unittest.TestCase):
         self.assertEqual(watchers, [{"globPattern": {"baseUri": base, "pattern": "*"}},
                                     {"globPattern": {"baseUri": base, "pattern": "plain.txt"}}])
         # Another file of the directory: nothing to re-check.
-        c.drain(0.3)
+        c.sync()
 
         def published() -> int:
             return len([n for n in c.notifications if n.get("method") == "textDocument/publishDiagnostics"
@@ -430,7 +430,7 @@ class EmbedGlobTest(unittest.TestCase):
         before = published()
         c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": uri_of(os.path.join(self.tmp, "t1.txt")),
                                                                   "type": 2}]})
-        c.drain(0.5)
+        c.sync()
         self.assertEqual(published(), before)
         with open(os.path.join(self.tmp, "t[1].txt"), "w") as f:
             f.write("much longer now")

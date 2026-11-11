@@ -566,7 +566,7 @@ class DiagnosticsTest(unittest.TestCase):
             diags = c2.diagnostics_for(uri)
             self.assertEqual([d["code"] for d in diags], ["N001"])
             self.assertIn("nope4", diags[0]["message"])
-            c2.drain(0.4)
+            c2.sync()
             stale = [n for n in c2.notifications if n.get("method") == "textDocument/publishDiagnostics"]
             self.assertEqual(stale, [])
             self.assertEqual(c2.shutdown_and_exit(), 0)

@@ -222,8 +222,9 @@ class ServerHookTests(unittest.TestCase):
             c.change(uri, 2, [{"text": UGLY + "fn h()   u8 { 3 }\n"}])
             edits = c.request("textDocument/formatting", {"textDocument": {"uri": uri}, "options": OPTIONS})
             self.assertEqual(apply_edits(UGLY + "fn h()   u8 { 3 }\n", edits), PRETTY + "fn h() u8 { 3 }\n")
-            with self.assertRaises(TimeoutError):
-                c.diagnostics_for(uri, 2, timeout=0.5)
+            c.sync()
+            published = [n for n in c.notifications if n.get("method") == "textDocument/publishDiagnostics"]
+            self.assertEqual(published, [])  # the 60 s debounce has not fired and formatting analyzed nothing
         finally:
             c.close()
 
