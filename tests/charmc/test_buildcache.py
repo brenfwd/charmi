@@ -1,0 +1,542 @@
+"""charmc's build cache (spec 8.7, phase 12a) from the outside: the
+command-line contract, on small temporary packages, each test with a
+private ``XDG_CACHE_HOME``.
+
+* a second ``build`` / ``check`` / ``run`` of the same input is a hit with
+  the same exit status, stdout, stderr and output files (``-o``,
+  ``--emit-llvm``, ``--emit-obj``, ``--emit-deps``) as the first and as a
+  ``--no-cache`` compile;
+* a miss after editing a module, adding a module in an earlier root (N013),
+  creating a missing ``@embed_file`` target, editing ``charmi.toml``,
+  changing ``-O`` / ``-g`` and changing ``$CC``;
+* a failing compile replays its diagnostics and exit status;
+* ``--no-cache`` and ``CHARMI_NO_CACHE=1`` write no entry;
+* a truncated or corrupt entry is a miss and is written again;
+* ``CHARMI_CACHE_MAX`` evicts; ``charmc cache dir|stats|clean``.
+
+Entries are ``$XDG_CACHE_HOME/charmc/<ns>/<xx>/<key>.entry``.  Whether a
+compile hit is judged by ``cache_outcome`` alone (an entry created or
+replaced is a miss; see there), so it is one place to change when charmc
+reports hits itself.  The module is skipped when the compiler stores no
+entry (a charmc without the cache, D-625), unless
+``CHARMI_BUILDCACHE_REQUIRED=1`` (ci.sh's charmc stage) makes that a
+failure.
+
+    uv run python -m unittest tests.charmc.test_buildcache   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
+
+TIMEOUT = 300.0
+# The namespaces whose entries the tests look at (12a implements these two).
+NAMESPACES = ("obj", "build")
+# Environment variables of the cache that the caller's environment must not
+# leak into a test.
+CACHE_ENV = ("CHARMI_NO_CACHE", "CHARMI_CACHE_MAX", "CHARMI_CACHE_ONLY")
+
+TOML = '[package]\nname = "cachepkg"\nversion = "0.1.0"\n\n[source]\npath = ["extra"]\n'
+MAIN = """import helper
+import util
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+const DATA = @embed_file("../data.txt")
+
+pub fn main() i32 {
+    unsafe { printf("util %d helper %d embed %d\\n".ptr, util.value(), helper.value(), DATA.len.truncate(i32)) }
+    0
+}
+"""
+BROKEN = """extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+pub fn main() i32 {
+    let n: usize = 3
+    unsafe { printf("%d\\n".ptr, n as i32) }
+    0
+}
+"""
+EXPECTED = "util 41 helper 1 embed 3\n"
+
+
+def charmc() -> str:
+    return os.path.abspath(os.environ.get("CHARMC", "") or _compiler.charmc_binary())
+
+
+def write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def make_package(root: str) -> str:
+    """The test package below ``root``: src/main.charmi imports `util`
+    (src/) and `helper` (the `[source] path` root extra/) and embeds
+    data.txt.  Returns its directory."""
+    pkg = os.path.join(root, "pkg")
+    write(os.path.join(pkg, "charmi.toml"), TOML)
+    write(os.path.join(pkg, "src", "main.charmi"), MAIN)
+    write(os.path.join(pkg, "src", "util.charmi"), "pub fn value() i32 { 41 }\n")
+    write(os.path.join(pkg, "extra", "helper.charmi"), "pub fn value() i32 { 1 }\n")
+    write(os.path.join(pkg, "data.txt"), "abc")
+    return pkg
+
+
+class Result:
+    """One compile: its exit status, stdout, stderr and the bytes of the
+    output files it was asked for (None: not written)."""
+
+    def __init__(self, status: int, stdout: bytes, stderr: bytes, files: dict[str, bytes | None]) -> None:
+        self.status, self.stdout, self.stderr, self.files = status, stdout, stderr, files
+
+    def key(self) -> tuple:
+        return (self.status, self.stdout, self.stderr, sorted(self.files.items()))
+
+    def show(self) -> str:
+        return (f"exit {self.status}\n--- stdout\n{self.stdout.decode('utf-8', 'replace')}"
+                f"--- stderr\n{self.stderr.decode('utf-8', 'replace')}"
+                f"--- files {[(k, None if v is None else len(v)) for k, v in sorted(self.files.items())]}")
+
+
+def entries(xdg: str, namespaces: tuple[str, ...] = NAMESPACES) -> dict[str, tuple[int, int, int]]:
+    """Every ``.entry`` file of ``namespaces`` below ``xdg``/charmc:
+    relative path -> (inode, size, mtime_ns)."""
+    out: dict[str, tuple[int, int, int]] = {}
+    for ns in namespaces:
+        d = os.path.join(xdg, "charmc", ns)
+        for dirpath, _dirs, files in os.walk(d):
+            for f in files:
+                if f.endswith(".entry"):
+                    p = os.path.join(dirpath, f)
+                    st = os.stat(p)
+                    out[os.path.relpath(p, os.path.join(xdg, "charmc"))] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return out
+
+
+def all_files(xdg: str, namespaces: tuple[str, ...]) -> list[str]:
+    got: list[str] = []
+    for ns in namespaces:
+        for dirpath, _dirs, files in os.walk(os.path.join(xdg, "charmc", ns)):
+            got.extend(os.path.relpath(os.path.join(dirpath, f), xdg) for f in files)
+    return sorted(got)
+
+
+def cache_outcome(before: dict, after: dict, ns: str = "build") -> str:
+    """How a compile used namespace ``ns``, from the entries before and
+    after it: "miss" when it created or replaced an entry there (a store
+    writes a temporary file and renames it: a new inode), "hit" when an
+    entry was there and none changed, "none" when the namespace is empty.
+    A hit refreshes an entry's mtime at most once an hour, which a test
+    never sees.  The one place to change once charmc reports its hits."""
+    mine = [p for p in after if p.startswith(ns + os.sep)]
+    for p in mine:
+        if p not in before or before[p][:2] != after[p][:2] or before[p][2] != after[p][2]:
+            return "miss"
+    return "hit" if mine else "none"
+
+
+class CacheCase(unittest.TestCase):
+    """A temporary directory with the package, an output directory and a
+    private cache."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="charmc-buildcache-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.xdg = os.path.join(self.tmp, "xdg")
+        os.mkdir(self.xdg)
+        self.out = os.path.join(self.tmp, "out")
+        os.mkdir(self.out)
+        self.pkg = make_package(self.tmp)
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in CACHE_ENV}
+        env["XDG_CACHE_HOME"] = self.xdg
+        env.update(extra or {})
+        return env
+
+    def run_charmc(self, args: list[str], outputs: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
+                   cwd: str | None = None) -> Result:
+        """``charmc ARGS`` in the package (or ``cwd``); ``outputs`` (paths)
+        are removed first and read afterwards."""
+        for p in outputs:
+            if os.path.exists(p):
+                os.remove(p)
+        try:
+            p = subprocess.run([charmc()] + args, cwd=cwd or self.pkg, env=self.env(extra_env),
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.fail(f"charmc {' '.join(args)}: no answer in {TIMEOUT:.0f} s")
+        files: dict[str, bytes | None] = {}
+        for o in outputs:
+            if os.path.exists(o):
+                with open(o, "rb") as f:
+                    files[os.path.relpath(o, self.out)] = f.read()
+            else:
+                files[os.path.relpath(o, self.out)] = None
+        return Result(p.returncode, p.stdout, p.stderr, files)
+
+    def compile(self, args: list[str], outputs: tuple[str, ...] = (),
+                extra_env: dict[str, str] | None = None) -> tuple[Result, str]:
+        """A compile and how it used the `build` namespace."""
+        before = entries(self.xdg)
+        r = self.run_charmc(args, outputs, extra_env)
+        return r, cache_outcome(before, entries(self.xdg))
+
+    def assertSameResult(self, a: Result, b: Result, what: str) -> None:
+        if a.key() != b.key():
+            self.fail(f"{what}: the results differ\n=== first\n{a.show()}\n=== second\n{b.show()}")
+
+    def assertOutcome(self, got: str, want: str, what: str, r: Result | None = None) -> None:
+        if got != want:
+            self.fail(f"{what}: a {got}, expected a {want}" + (f"\n{r.show()}" if r is not None else ""))
+
+    def uncached(self, args: list[str], outputs: tuple[str, ...] = (),
+                 extra_env: dict[str, str] | None = None) -> Result:
+        """The same compile with the cache off (it must write no entry)."""
+        before = entries(self.xdg)
+        r = self.run_charmc(args + ["--no-cache"], outputs, extra_env)
+        self.assertEqual(entries(self.xdg), before, "a --no-cache compile changed the cache")
+        return r
+
+    def check_hit_twice(self, args: list[str], outputs: tuple[str, ...] = (),
+                        extra_env: dict[str, str] | None = None) -> Result:
+        """``args`` compiled three times: a miss that stores, a hit, and
+        ``--no-cache``; all three alike.  Returns the first."""
+        r1, o1 = self.compile(args, outputs, extra_env)
+        self.assertOutcome(o1, "miss", f"first `{' '.join(args)}`", r1)
+        r2, o2 = self.compile(args, outputs, extra_env)
+        self.assertOutcome(o2, "hit", f"second `{' '.join(args)}`", r2)
+        self.assertSameResult(r1, r2, f"`{' '.join(args)}` and its hit")
+        self.assertSameResult(r1, self.uncached(args, outputs, extra_env), f"`{' '.join(args)}` and --no-cache")
+        return r1
+
+    def build_args(self) -> tuple[list[str], tuple[str, ...]]:
+        o = lambda name: os.path.join(self.out, name)  # noqa: E731
+        args = ["build", "src/main.charmi", "-o", o("prog"), "--emit-llvm=" + o("prog.ll"),
+                "--emit-obj", o("prog.o"), "--emit-deps", o("prog.d")]
+        return args, (o("prog"), o("prog.ll"), o("prog.o"), o("prog.d"))
+
+    def run_prog(self) -> str:
+        p = subprocess.run([os.path.join(self.out, "prog")], capture_output=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.decode()
+
+    def miss_after(self, change, args: list[str] | None = None, outputs: tuple[str, ...] | None = None,
+                   env1: dict[str, str] | None = None, env2: dict[str, str] | None = None) -> tuple[Result, Result]:
+        """Compile, apply ``change``, compile again: the second must be a
+        miss that matches ``--no-cache``.  Returns both results."""
+        if args is None:
+            args, outputs = self.build_args()
+        r1, o1 = self.compile(args, outputs or (), env1)
+        self.assertOutcome(o1, "miss", "first compile", r1)
+        change()
+        r2, o2 = self.compile(args, outputs or (), env2)
+        self.assertOutcome(o2, "miss", "the compile after the change", r2)
+        self.assertSameResult(r2, self.uncached(args, outputs or (), env2), "after the change, and --no-cache")
+        return r1, r2
+
+
+_PROBED: list[str] = []
+
+
+def setUpModule() -> None:
+    """Skip unless this charmc has the cache: `charmc cache stats` works and
+    a build stores an entry."""
+    if _PROBED:
+        return
+    _PROBED.append("done")
+    required = os.environ.get("CHARMI_BUILDCACHE_REQUIRED", "") == "1"
+
+    def no_cache(why: str) -> None:
+        if required:
+            raise RuntimeError(f"CHARMI_BUILDCACHE_REQUIRED=1, but {why}")
+        raise unittest.SkipTest(f"{why} (a charmc without spec 8.7's build cache, D-625)")
+
+    tmp = tempfile.mkdtemp(prefix="charmc-buildcache-probe-")
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in CACHE_ENV}
+        env["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")
+        p = subprocess.run([charmc(), "cache", "stats"], env=env, capture_output=True, timeout=60)
+        if p.returncode != 0:
+            no_cache(f"`charmc cache stats` exits {p.returncode}")
+        pkg = make_package(tmp)
+        p = subprocess.run([charmc(), "build", "src/main.charmi", "-o", os.path.join(tmp, "prog")], cwd=pkg,
+                           env=env, capture_output=True, timeout=TIMEOUT)
+        if p.returncode != 0:
+            raise RuntimeError(f"the probe build failed ({p.returncode}):\n{p.stderr.decode()}")
+        if not entries(env["XDG_CACHE_HOME"]):
+            no_cache("a build stored no entry below $XDG_CACHE_HOME/charmc/{obj,build}")
+    finally:
+        shutil.rmtree(tmp, True)
+
+
+class HitTests(CacheCase):
+    def test_build_hit(self) -> None:
+        args, outs = self.build_args()
+        r = self.check_hit_twice(args, outs)
+        self.assertEqual(r.status, 0, r.show())
+        self.assertTrue(all(v for v in r.files.values()), r.show())
+        self.assertTrue(entries(self.xdg, ("obj",)), "no obj entry after a build")
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_package_build_hit(self) -> None:
+        # No FILE: the package around the working directory.
+        prog = os.path.join(self.out, "prog")
+        self.check_hit_twice(["build", "-o", prog], (prog,))
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_check_hit(self) -> None:
+        d = os.path.join(self.out, "check.d")
+        r = self.check_hit_twice(["check", "src/main.charmi", "--emit-deps", d], (d,))
+        self.assertEqual(r.status, 0, r.show())
+
+    def test_run_hit(self) -> None:
+        r = self.check_hit_twice(["run", "src/main.charmi"])
+        self.assertEqual((r.status, r.stdout.decode()), (0, EXPECTED), r.show())
+
+    def test_warning_replayed(self) -> None:
+        # A compile with a warning (N013) replays it on a hit.
+        write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n")
+        r = self.check_hit_twice(["run", "src/main.charmi"])
+        self.assertIn(b"warning[N013]", r.stderr)
+
+
+class MissTests(CacheCase):
+    def test_edited_module(self) -> None:
+        self.miss_after(lambda: write(os.path.join(self.pkg, "src", "util.charmi"), "pub fn value() i32 { 42 }\n"))
+        self.assertEqual(self.run_prog(), "util 42 helper 1 embed 3\n")
+
+    def test_module_added_in_earlier_root(self) -> None:
+        # src/ comes before extra/: a new src/helper.charmi shadows extra's (N013).
+        _, r2 = self.miss_after(
+            lambda: write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n"))
+        self.assertIn(b"warning[N013]", r2.stderr)
+        self.assertEqual(self.run_prog(), "util 41 helper 2 embed 3\n")
+
+    def test_embed_target_created(self) -> None:
+        os.remove(os.path.join(self.pkg, "data.txt"))
+        r1, r2 = self.miss_after(lambda: write(os.path.join(self.pkg, "data.txt"), "hello"))
+        self.assertNotEqual(r1.status, 0, r1.show())
+        self.assertIn(b"C004", r1.stderr)
+        self.assertEqual(r2.status, 0, r2.show())
+        self.assertEqual(self.run_prog(), "util 41 helper 1 embed 5\n")
+
+    def test_embed_target_edited(self) -> None:
+        self.miss_after(lambda: write(os.path.join(self.pkg, "data.txt"), "abcdefg"))
+        self.assertEqual(self.run_prog(), "util 41 helper 1 embed 7\n")
+
+    def test_charmi_toml_edited(self) -> None:
+        self.miss_after(lambda: write(os.path.join(self.pkg, "charmi.toml"), TOML.replace("0.1.0", "0.2.0")))
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_charmi_toml_root_changed(self) -> None:
+        write(os.path.join(self.pkg, "extra2", "helper.charmi"), "pub fn value() i32 { 3 }\n")
+        self.miss_after(lambda: write(os.path.join(self.pkg, "charmi.toml"), TOML.replace('"extra"', '"extra2"')))
+        self.assertEqual(self.run_prog(), "util 41 helper 3 embed 3\n")
+
+    def flags_case(self, flags: list[str]) -> None:
+        args, outs = self.build_args()
+        r0, o0 = self.compile(args, outs)
+        self.assertOutcome(o0, "miss", "the -O0 build", r0)
+        r1, o1 = self.compile(args + flags, outs)
+        self.assertOutcome(o1, "miss", f"the build with {' '.join(flags)} after -O0", r1)
+        self.assertSameResult(r1, self.uncached(args + flags, outs), f"{' '.join(flags)} and --no-cache")
+        self.assertNotEqual(r0.files["prog.ll"], r1.files["prog.ll"], f"{' '.join(flags)} made the same IR")
+        # Both entries stay usable.
+        r2, o2 = self.compile(args, outs)
+        self.assertOutcome(o2, "hit", "the -O0 build again", r2)
+        self.assertSameResult(r0, r2, "-O0 and its hit")
+        r3, o3 = self.compile(args + flags, outs)
+        self.assertOutcome(o3, "hit", f"the {' '.join(flags)} build again", r3)
+        self.assertSameResult(r1, r3, f"{' '.join(flags)} and its hit")
+
+    def test_opt_level(self) -> None:
+        self.flags_case(["-O2"])
+
+    def test_debug_info(self) -> None:
+        self.flags_case(["-g"])
+
+    def test_cc_changed(self) -> None:
+        log = os.path.join(self.tmp, "cc.log")
+        wrapper = os.path.join(self.tmp, "mycc")
+        real = shutil.which("clang") or shutil.which("cc") or "cc"
+        write(wrapper, f'#!/bin/sh\necho "$@" >> {log}\nexec {real} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        self.miss_after(lambda: None, env2={"CC": wrapper})
+        self.assertTrue(os.path.exists(log), "the build with CC=wrapper did not run it")
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+
+class FailureReplayTests(CacheCase):
+    def test_error_replayed(self) -> None:
+        write(os.path.join(self.pkg, "src", "main.charmi"), BROKEN)
+        r = self.check_hit_twice(["build", "src/main.charmi", "-o", os.path.join(self.out, "prog")],
+                                 (os.path.join(self.out, "prog"),))
+        self.assertEqual(r.status, 1, r.show())
+        self.assertIn(b"error[T012]", r.stderr)
+        self.assertIsNone(r.files["prog"])
+
+    def test_error_replayed_short(self) -> None:
+        write(os.path.join(self.pkg, "src", "main.charmi"), BROKEN)
+        r = self.check_hit_twice(["check", "src/main.charmi", "--error-format=short"])
+        self.assertEqual(r.status, 1, r.show())
+        self.assertIn(b"T012", r.stderr)
+
+    def test_missing_embed_replayed(self) -> None:
+        os.remove(os.path.join(self.pkg, "data.txt"))
+        r = self.check_hit_twice(["run", "src/main.charmi"])
+        self.assertNotEqual(r.status, 0, r.show())
+        self.assertIn(b"C004", r.stderr)
+
+
+class NoCacheTests(CacheCase):
+    def assertNothingWritten(self, what: str) -> None:
+        self.assertEqual(all_files(self.xdg, ("obj", "build", "ast", "check")), [], what)
+
+    def test_flag(self) -> None:
+        args, outs = self.build_args()
+        for a in (args, ["check", "src/main.charmi"], ["run", "src/main.charmi"]):
+            r = self.run_charmc(a + ["--no-cache"], outs if a is args else ())
+            self.assertEqual(r.status, 0, r.show())
+            self.assertNothingWritten(f"`{' '.join(a)} --no-cache`")
+
+    def test_env(self) -> None:
+        args, outs = self.build_args()
+        for a in (args, ["check", "src/main.charmi"], ["run", "src/main.charmi"]):
+            r = self.run_charmc(a, outs if a is args else (), {"CHARMI_NO_CACHE": "1"})
+            self.assertEqual(r.status, 0, r.show())
+            self.assertNothingWritten(f"`CHARMI_NO_CACHE=1 {' '.join(a)}`")
+
+
+class CorruptEntryTests(CacheCase):
+    def damage(self, ns: str, how: str) -> dict[str, int]:
+        """Damages every entry of ``ns``; their sizes before."""
+        sizes: dict[str, int] = {}
+        for p, (_ino, size, _m) in entries(self.xdg, (ns,)).items():
+            full = os.path.join(self.xdg, "charmc", p)
+            sizes[p] = size
+            with open(full, "r+b") as f:
+                if how == "truncate":
+                    f.truncate(size // 2)
+                elif how == "empty":
+                    f.truncate(0)
+                else:  # garbage of the same size
+                    f.write(bytes((i * 37 + 11) & 0xFF for i in range(size)))
+        self.assertTrue(sizes, f"no {ns} entry to damage")
+        return sizes
+
+    def damaged_case(self, ns: str, how: str) -> None:
+        args, outs = self.build_args()
+        r1, _ = self.compile(args, outs)
+        self.assertEqual(r1.status, 0, r1.show())
+        sizes = self.damage(ns, how)
+        before = entries(self.xdg)
+        r2 = self.run_charmc(args, outs)
+        self.assertSameResult(r1, r2, f"a build and the build after a {how} {ns} entry")
+        self.assertOutcome(cache_outcome(before, entries(self.xdg), ns), "miss", f"the {how} {ns} entry")
+        after = entries(self.xdg, (ns,))
+        for p, size in sizes.items():
+            self.assertEqual(after.get(p, (0, -1, 0))[1], size, f"the {how} {ns} entry {p} was not written again")
+        r3, o3 = self.compile(args, outs)
+        self.assertOutcome(o3, "hit", f"the build after the {ns} entry was repaired", r3)
+        self.assertSameResult(r1, r3, "a build and the hit after the repair")
+
+    def test_truncated_build_entry(self) -> None:
+        self.damaged_case("build", "truncate")
+
+    def test_empty_build_entry(self) -> None:
+        self.damaged_case("build", "empty")
+
+    def test_garbage_build_entry(self) -> None:
+        self.damaged_case("build", "garbage")
+
+    def test_truncated_obj_entry(self) -> None:
+        self.damaged_case("obj", "truncate")
+
+    def test_garbage_obj_entry(self) -> None:
+        self.damaged_case("obj", "garbage")
+
+
+class EvictionTests(CacheCase):
+    def total(self) -> int:
+        return sum(s for _i, s, _m in entries(self.xdg, ("ast", "check", "obj", "build")).values())
+
+    def test_limit_evicts(self) -> None:
+        args, outs = self.build_args()
+        r = self.run_charmc(args, outs, {"CHARMI_CACHE_MAX": "1K"})
+        self.assertEqual(r.status, 0, r.show())
+        self.assertEqual(self.run_prog(), EXPECTED)
+        # The process that stored evicts down to 75% of the limit.
+        self.assertLessEqual(self.total(), 768, f"CHARMI_CACHE_MAX=1K left {entries(self.xdg)}")
+        st = self.run_charmc(["cache", "stats"], extra_env={"CHARMI_CACHE_MAX": "1K"})
+        self.assertIn(b"limit: 1024 bytes", st.stdout, st.show())
+
+    def test_no_limit_keeps(self) -> None:
+        args, outs = self.build_args()
+        r = self.run_charmc(args, outs, {"CHARMI_CACHE_MAX": "0"})
+        self.assertEqual(r.status, 0, r.show())
+        self.assertGreater(self.total(), 1024, "the entries of one build are smaller than 1K: the eviction test proves nothing")
+        st = self.run_charmc(["cache", "stats"], extra_env={"CHARMI_CACHE_MAX": "0"})
+        self.assertIn(b"limit: none", st.stdout, st.show())
+
+
+class CacheCommandTests(CacheCase):
+    def test_dir(self) -> None:
+        r = self.run_charmc(["cache", "dir"])
+        self.assertEqual((r.status, r.stdout.decode()), (0, os.path.join(self.xdg, "charmc") + "\n"), r.show())
+
+    def test_stats(self) -> None:
+        args, outs = self.build_args()
+        self.run_charmc(args, outs)
+        r = self.run_charmc(["cache", "stats"])
+        self.assertEqual(r.status, 0, r.show())
+        lines = {ln.split()[0]: ln.split() for ln in r.stdout.decode().splitlines() if ln.split()}
+        self.assertIn("cache", lines, r.show())
+        self.assertIn(os.path.join(self.xdg, "charmc"), r.stdout.decode())
+        for ns in NAMESPACES:
+            want = entries(self.xdg, (ns,))
+            self.assertIn(ns, lines, r.show())
+            self.assertEqual(int(lines[ns][1]), len(want), f"{ns} files\n{r.show()}")
+            self.assertEqual(int(lines[ns][3]), sum(s for _i, s, _m in want.values()), f"{ns} bytes\n{r.show()}")
+
+    def test_clean(self) -> None:
+        args, outs = self.build_args()
+        self.run_charmc(args, outs)
+        n = len(entries(self.xdg))
+        self.assertGreater(n, 0)
+        marker = os.path.join(self.xdg, "charmc", "pkg", "marker")
+        write(marker, "kept")
+        r = self.run_charmc(["cache", "clean"])
+        self.assertEqual(r.status, 0, r.show())
+        self.assertTrue(r.stdout.decode().startswith("removed "), r.show())
+        self.assertEqual(entries(self.xdg), {}, "entries left after `cache clean`")
+        self.assertTrue(os.path.exists(marker), "`cache clean` removed the package cache")
+        # The next build is a miss and stores again.
+        r2, o2 = self.compile(args, outs)
+        self.assertOutcome(o2, "miss", "the build after `cache clean`", r2)
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_misuse(self) -> None:
+        for a in (["cache"], ["cache", "frob"], ["cache", "dir", "x"]):
+            r = self.run_charmc(a)
+            self.assertEqual(r.status, 2, r.show())
+            self.assertIn(b"usage:", r.stderr, r.show())
+
+
+if __name__ == "__main__":
+    unittest.main()
