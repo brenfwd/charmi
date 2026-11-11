@@ -2,8 +2,8 @@
 # ci.sh's charmc stages (phase 8b, decisions D-487):
 #
 #   tools/ci_charmc.sh build            the `charmc-build` stage: HEAD's charmc
-#                                       through the bootstrap chain
-#                                       (tests/charmc/build.py)
+#                                       from the wasm route (D-2040,
+#                                       tests/charmc/wasm_build.py)
 #   tools/ci_charmc.sh check RCFILE     the `charmc` stage: waits for the
 #                                       build stage's exit status in RCFILE
 #
@@ -18,7 +18,7 @@ scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 
 
 case "${1:-}" in
 build)
-    exec uv run python tests/charmc/build.py
+    exec uv run python tests/charmc/wasm_build.py
     ;;
 check)
     rcfile=${2:-}

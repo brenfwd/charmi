@@ -268,3 +268,41 @@ class BootstrapChainTests(unittest.TestCase):
         self.assertIn("unknown option", p.stderr)
         p = subprocess.run(["sh", self.CHAIN, "--level", "O3"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 2)
+
+
+class WasmRouteTests(unittest.TestCase):
+    """The tests' charmc from the wasm route (D-2040): tests/compiler.py's choice and keys, and
+    bootstrap/wasm_bootstrap.sh's `--stop-after` (nothing is built)."""
+
+    WASM = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
+
+    def compiler(self, **env: str) -> str:
+        e = {k: v for k, v in os.environ.items() if k not in ("CHARMC", "CHARMI_HEAD_ROUTE", "CHARMI_WASM_HEAD")}
+        e.update(env)
+        p = subprocess.run(["python3", "-I", os.path.join(ROOT, "tests", "compiler.py")], env=e, capture_output=True,
+                           text=True, timeout=60, check=True)
+        return p.stdout.strip()
+
+    def test_the_wasm_route_is_the_default_and_shared_by_checkouts(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            b = self.compiler(CHARMI_HEAD_ROUTE="wasm", CHARMI_WASM_HEAD=d)
+            self.assertEqual(os.path.dirname(os.path.dirname(b)), d)
+            self.assertRegex(os.path.basename(os.path.dirname(b)), r"^[0-9a-f]{16}$")
+            if os.uname().sysname != "Darwin":
+                self.assertEqual(self.compiler(CHARMI_WASM_HEAD=d), b)
+
+    def test_the_chain_route_and_charmc_override(self) -> None:
+        self.assertIn(os.path.join("build", "chain", "head"), self.compiler(CHARMI_HEAD_ROUTE="chain"))
+        self.assertEqual(self.compiler(CHARMC="/x/charmc"), "/x/charmc")
+
+    def test_the_wasm_key_names_the_seed_not_the_chain(self) -> None:
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import chain_hash
+        self.assertNotEqual(chain_hash.wasm_head_hash(), chain_hash.chain_hash())
+        self.assertNotEqual(chain_hash.wasm_head_hash("O0"), chain_hash.wasm_head_hash("O2"))
+
+    def test_stop_after_usage(self) -> None:
+        p = subprocess.run(["sh", self.WASM, "--stop-after", "2"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--stop-after takes 0, 1 or head", p.stderr)

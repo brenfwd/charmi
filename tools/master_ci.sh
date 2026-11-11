@@ -23,11 +23,19 @@
 #
 # Output, in ~/.cache/charmi-tmp/master-ci:
 #     <sha>.out       the summary: both tiers' tables and results, the bisect, the last line as in `latest`
-#     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the chain build;
+#     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the wasm route's
+#                     HEAD build; <sha>.audit.log the chain audit (below);
 #                     <sha>.bisect-<sha2>.log each bisect step
 #     latest          `<sha> GREEN|RED <failing stages> [culprit <sha>]` of the newest finished run
 #     culprit         `<sha> <lane-or-author> <stage> <first failing test>` of the newest red run's bisect
 #     running         `<sha> <start time>` while a run is in progress
+#     chain-audit.day the UTC day of the last chain audit
+#
+# The chain audit (D-2040), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
+# from the wasm route (tests/charmc/wasm_build.py); this run also builds it through the Python-rooted chain
+# (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt) and fails as `chain-audit` unless
+# the two are byte-identical.  It is not bisected: a failure means a chain link no longer builds HEAD, or the
+# wasm seed's commit and the chain's last link compile HEAD differently (docs/bootstrap.md "The chain").
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
 # a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting -- and a bisect yields
@@ -117,12 +125,29 @@ export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
 mkdir -p "$CHARMI_CHAIN_LINKS"
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
 
-# checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the chain); non-zero when that fails.
+# checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
     # shellcheck disable=SC2086
-    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/build.py > "$O/$1.build.log" 2>&1
+    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+}
+
+# chain_audit SHA: once a UTC day, HEAD's charmc through the chain must equal the wasm route's (above).
+chain_audit() {
+    day=$(date -u +%F)
+    [ "$(cat "$O/chain-audit.day" 2>/dev/null)" = "$day" ] && return 0
+    # shellcheck disable=SC2086
+    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/build.py > "$O/$1.audit.log" 2>&1 \
+        || { echo "chain-audit: FAIL: the chain did not build HEAD" >> "$O/$1.audit.log"; return 1; }
+    chain=$(CHARMI_HEAD_ROUTE=chain python3 -I tests/compiler.py)
+    wasm=$(CHARMI_HEAD_ROUTE=wasm python3 -I tests/compiler.py)
+    if ! cmp "$chain" "$wasm" >> "$O/$1.audit.log" 2>&1; then
+        echo "chain-audit: FAIL: the chain's HEAD charmc $chain differs from the wasm route's $wasm" >> "$O/$1.audit.log"
+        return 1
+    fi
+    echo "chain-audit: PASS: the chain's HEAD charmc == the wasm route's ($wasm)" >> "$O/$1.audit.log"
+    echo "$day" > "$O/chain-audit.day"
 }
 
 # failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
@@ -170,6 +195,7 @@ else
         fail="${stages:-ci.sh(exit-$a,no-table)}"
     fi
     [ "$b" -eq 0 ] || fail="$fail bootstrap"
+    chain_audit "$sha" || fail="$fail chain-audit"
 fi
 release_slots
 fail=$(echo $fail)
@@ -184,12 +210,12 @@ else
     # The bisect: the commits after `green` on master's first-parent line, newest first.
     git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
     good=$(git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
-    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g' | xargs)
+    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ chain-audit / /g' | xargs)
     case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
     if [ -z "$good" ]; then
         bisect_note="no green tag: no bisect"
     elif [ -z "$ci_stages" ] && [ -z "$bs" ]; then
-        bisect_note="the chain build failed: no bisect"
+        bisect_note="only the HEAD build or the chain audit failed: no bisect"
     else
         take_slots bisect
         echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
@@ -201,7 +227,7 @@ else
             log=$O/$sha.bisect-$c.log
             ok=1
             if ! checkout "$c"; then
-                ok=0; echo "chain build failed" > "$log"
+                ok=0; echo "the HEAD build failed" > "$log"
             else
                 if [ -n "$ci_stages" ]; then
                     # shellcheck disable=SC2086
@@ -232,6 +258,7 @@ fi
     sed -n '/^ci.sh stage/,$p' "$O/$sha.main.log" 2>/dev/null
     grep -E '^(bootstrap|stage[23]|bootstrap_corpus)' "$O/$sha.bs.log" 2>/dev/null | tail -8
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
+    grep '^chain-audit' "$O/$sha.audit.log" 2>/dev/null | tail -1
     [ -z "$culprit" ] || echo "culprit: $(cat "$O/culprit")"
     [ -z "$bisect_note" ] || echo "note: $bisect_note"
     echo "$line"
