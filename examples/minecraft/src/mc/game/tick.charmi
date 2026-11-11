@@ -294,28 +294,18 @@ pub fn chat_packet(text: []u8, alloc: Allocator) ProtoError!List(u8) {
     r
 }
 
-/// The game: the world, the players and the batch being built.
-pub const Game = linear struct {
-    pub world: World,
-    pub players: List(Player),
+/// The batch being built, the counters and the allocator its payloads use.
+/// A field of its own (not three of `Game`'s) so that a loop over
+/// `self.players` can queue packets: `self.outbox.push(..)` borrows only this
+/// field (D-1740).
+pub const Outbox = linear struct {
     out: List(Out),
-    kicks: List(Kick),
-    pub alloc: Allocator,
-    pub settings: Settings,
     pub stats: Stats,
-    next_entity: EntityId,
-    stopping: bool,
+    alloc: Allocator,
 
-    pub const DISPOSABLE: bool = true
-
-    pub fn init(alloc: Allocator, settings: Settings) Game {
-        Game {
-            world: World.init(alloc),
-            players: List(Player).init(alloc),
+    pub fn init(alloc: Allocator) Outbox {
+        Outbox {
             out: List(Out).init(alloc),
-            kicks: List(Kick).init(alloc),
-            alloc: alloc,
-            settings: settings,
             stats: Stats {
                 ticks: 0,
                 overruns: 0,
@@ -325,44 +315,12 @@ pub const Game = linear struct {
                 handed_back: 0,
                 saves: 0,
             },
-            next_entity: 1,
-            stopping: false,
+            alloc: alloc,
         }
     }
-
-    pub fn deinit(self: Self) void {
-        let Game {
-            world,
-            players,
-            out,
-            kicks,
-            alloc: _,
-            settings: _,
-            stats: _,
-            next_entity: _,
-            stopping: _,
-        } = self
-        world.deinit()
-        players.deinit()
-        out.deinit()
-        kicks.deinit()
-    }
-
-    /// The number of players (kicked ones included until they leave).
-    pub fn len(self: &Self) usize { self.players.len() }
 
     /// The payloads waiting to be sent.
     pub fn pending(self: &Self) usize { self.out.len() }
-
-    fn find(self: &Self, id: ConnId) ?usize {
-        var i: usize = 0
-        while i < self.players.len() {
-            let p = self.players.get(i) ?? return None
-            if same_conn(p.id, id) { return Some(i) }
-            i = i +% 1
-        }
-        None
-    }
 
     // Queues `bytes` for `to` (dropped when the batch cannot grow: the
     // connection then misses a packet; out of memory is not a panic).
@@ -387,22 +345,77 @@ pub const Game = linear struct {
             self.push(to, c)
         }
     }
+}
+
+/// The game: the world, the players and the batch being built.
+pub const Game = linear struct {
+    pub world: World,
+    pub players: List(Player),
+    pub outbox: Outbox,
+    kicks: List(Kick),
+    pub alloc: Allocator,
+    pub settings: Settings,
+    next_entity: EntityId,
+    stopping: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn init(alloc: Allocator, settings: Settings) Game {
+        Game {
+            world: World.init(alloc),
+            players: List(Player).init(alloc),
+            outbox: Outbox.init(alloc),
+            kicks: List(Kick).init(alloc),
+            alloc: alloc,
+            settings: settings,
+            next_entity: 1,
+            stopping: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Game {
+            world,
+            players,
+            outbox,
+            kicks,
+            alloc: _,
+            settings: _,
+            next_entity: _,
+            stopping: _,
+        } = self
+        world.deinit()
+        players.deinit()
+        let Outbox { out, stats: _, alloc: _ } = outbox
+        out.deinit()
+        kicks.deinit()
+    }
+
+    /// The number of players (kicked ones included until they leave).
+    pub fn len(self: &Self) usize { self.players.len() }
+
+    /// The payloads waiting to be sent.
+    pub fn pending(self: &Self) usize { self.outbox.pending() }
+
+    fn find(self: &Self, id: ConnId) ?usize {
+        var i: usize = 0
+        while i < self.players.len() {
+            let p = self.players.get(i) ?? return None
+            if same_conn(p.id, id) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
 
     // Copies `bytes` to every ready player (but `except`) that sees the
     // entity `entity` (any entity: None).
     fn to_viewers(self: &mut Self, bytes: &List(u8), entity: ?EntityId, except: ?EntityId) void {
-        self.stats.broadcasts = self.stats.broadcasts +% 1
-        var targets = List(ConnId).init(self.alloc)
+        self.outbox.stats.broadcasts = self.outbox.stats.broadcasts +% 1
         for p in self.players.as_slice() {
             if not p.ready or p.kicked or except == Some(p.entity) { continue }
             if entity is Some(e) and not p.sees(e) { continue }
-            match targets.push(p.id) {
-                Ok(_) => {},
-                Err(_) => {},
-            }
+            self.outbox.copy_to(p.id, bytes)
         }
-        for t in targets.as_slice() { self.copy_to(t, bytes) }
-        targets.deinit()
     }
 
     /// Kicks the player `id` (the fiber disconnects it and says `Left`).
@@ -493,7 +506,7 @@ pub const Game = linear struct {
             let _ = self.kicks.push(Kick { to: k, reason: Reason.Closed })
             return
         }
-        self.stats.joined = self.stats.joined +% 1
+        self.outbox.stats.joined = self.outbox.stats.joined +% 1
         self.send_login(id, entity, view)
     }
 
@@ -522,11 +535,15 @@ pub const Game = linear struct {
             portal_cooldown: VarInt.of(0),
             enforces_secure_chat: false,
         }
-        self.emit(id, play.LoginPlay, &login)
-        self.emit(id, play.GameEvent, &play.GameEvent { event: play.GAME_EVENT_CHUNKS, value: 0.0 })
+        self.outbox.emit(id, play.LoginPlay, &login)
+        self.outbox.emit(
+            id,
+            play.GameEvent,
+            &play.GameEvent { event: play.GAME_EVENT_CHUNKS, value: 0.0 },
+        )
         let cx = world.chunk_of(block_of(SPAWN_X))
         let cz = world.chunk_of(block_of(SPAWN_Z))
-        self.emit(
+        self.outbox.emit(
             id,
             play.SetCenterChunk,
             &play.SetCenterChunk { x: VarInt.of(cx), z: VarInt.of(cz) },
@@ -538,7 +555,7 @@ pub const Game = linear struct {
             location: position(block_of(SPAWN_X), block_of(SPAWN_Y), block_of(SPAWN_Z)),
             angle: 0.0,
         }
-        self.emit(id, play.SpawnPosition, &spawn)
+        self.outbox.emit(id, play.SpawnPosition, &spawn)
         let sync = play.SyncPosition {
             x: SPAWN_X,
             y: SPAWN_Y,
@@ -548,19 +565,15 @@ pub const Game = linear struct {
             flags: 0,
             teleport_id: VarInt.of(1),
         }
-        self.emit(id, play.SyncPosition, &sync)
+        self.outbox.emit(id, play.SyncPosition, &sync)
     }
 
     // After the first Confirm Teleportation: the tab list (every player to
     // the new one, the new one to everyone) and the hotbar.
     fn enter(self: &mut Self, i: usize) void {
-        let (id, entity) = match self.players.get_mut(i) {
-            Some(p) => {
-                p.ready = true
-                (p.id, p.entity)
-            },
-            None => return,
-        }
+        let p = self.players.get_mut(i) ?? return
+        p.ready = true
+        let (id, entity) = (p.id, p.entity)
         // every ready player to the new one (itself included)
         var others = List(EntityId).init(self.alloc)
         for q in self.players.as_slice() {
@@ -568,7 +581,7 @@ pub const Game = linear struct {
         }
         for e in others.as_slice() {
             if self.info_update(e) is Some(b) {
-                self.push(id, b)
+                self.outbox.push(id, b)
             }
         }
         others.deinit()
@@ -584,7 +597,7 @@ pub const Game = linear struct {
             slots: Prefixed(Slot, 64).of(&slots),
             carried: Slot.empty(),
         }
-        self.emit(id, play.SetContainerContent, &content)
+        self.outbox.emit(id, play.SetContainerContent, &content)
     }
 
     // Player Info Update for the player with entity `e` (one entry: its
@@ -720,7 +733,7 @@ pub const Game = linear struct {
                 text.deinit()
             },
             PlayIn.Command => match chat_packet("Unknown command", self.alloc) {
-                Ok(b) => self.push(id, b),
+                Ok(b) => self.outbox.push(id, b),
                 Err(_) => {},
             },
             PlayIn.Dig(d) => self.dig(i, &d),
@@ -797,27 +810,20 @@ pub const Game = linear struct {
     // A move over 100 blocks: Synchronize Player Position to where the
     // player was (decisions D-417).
     fn teleport_back(self: &mut Self, i: usize) void {
-        let (id, sync) = match self.players.get_mut(i) {
-            Some(p) => {
-                let t = p.next_teleport
-                p.next_teleport = p.next_teleport +% 1
-                p.teleport = Some(t)
-                (
-                    p.id,
-                    play.SyncPosition {
-                        x: p.x,
-                        y: p.y,
-                        z: p.z,
-                        yaw: p.yaw,
-                        pitch: p.pitch,
-                        flags: 0,
-                        teleport_id: VarInt.of(t),
-                    },
-                )
-            },
-            None => return,
+        let p = self.players.get_mut(i) ?? return
+        let t = p.next_teleport
+        p.next_teleport = p.next_teleport +% 1
+        p.teleport = Some(t)
+        let sync = play.SyncPosition {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            flags: 0,
+            teleport_id: VarInt.of(t),
         }
-        self.emit(id, play.SyncPosition, &sync)
+        self.outbox.emit(p.id, play.SyncPosition, &sync)
     }
 
     // A new center chunk (or view distance): Set Center Chunk and Unload
@@ -825,35 +831,28 @@ pub const Game = linear struct {
     fn recenter(self: &mut Self, i: usize) void {
         var unload = List(u64).init(self.alloc)
         defer unload.deinit()
-        let (id, moved, cx, cz) = match self.players.get_mut(i) {
-            Some(p) => {
-                let cx = world.chunk_of(block_of(p.x))
-                let cz = world.chunk_of(block_of(p.z))
-                let moved = cx != p.center_x or cz != p.center_z
-                p.center_x = cx
-                p.center_z = cz
-                for k in p.loaded.iter() {
-                    if chunk_distance(world.key_x(*k), world.key_z(*k), cx, cz) > (p.view as u64) {
-                        let _ = unload.push(*k)
-                    }
-                }
-                for k in unload.as_slice() { let _ = p.loaded.remove(&k) }
-                (p.id, moved, cx, cz)
-            },
-            None => {
-                return
-            },
+        let p = self.players.get_mut(i) ?? return
+        let cx = world.chunk_of(block_of(p.x))
+        let cz = world.chunk_of(block_of(p.z))
+        let moved = cx != p.center_x or cz != p.center_z
+        p.center_x = cx
+        p.center_z = cz
+        for k in p.loaded.iter() {
+            if chunk_distance(world.key_x(*k), world.key_z(*k), cx, cz) > (p.view as u64) {
+                let _ = unload.push(*k)
+            }
         }
+        for k in unload.as_slice() { let _ = p.loaded.remove(&k) }
         if moved {
-            self.emit(
-                id,
+            self.outbox.emit(
+                p.id,
                 play.SetCenterChunk,
                 &play.SetCenterChunk { x: VarInt.of(cx), z: VarInt.of(cz) },
             )
         }
         for k in unload.as_slice() {
-            self.emit(
-                id,
+            self.outbox.emit(
+                p.id,
                 play.UnloadChunk,
                 &play.UnloadChunk { z: world.key_z(k), x: world.key_x(k) },
             )
@@ -894,13 +893,13 @@ pub const Game = linear struct {
         if want.len() == 0 {
             return
         }
-        self.emit(id, play.ChunkBatchStart, &play.ChunkBatchStart.new())
+        self.outbox.emit(id, play.ChunkBatchStart, &play.ChunkBatchStart.new())
         var sent: i32 = 0
         for k in want.as_slice() {
             var b = List(u8).init(self.alloc)
             match self.world.encode_chunk(world.key_x(k), world.key_z(k), &mut b) {
                 Ok(_) => {
-                    self.push(id, b)
+                    self.outbox.push(id, b)
                     sent = sent +% 1
                     if self.players.get_mut(i) is Some(p) {
                         let _ = p.loaded.insert(k)
@@ -910,7 +909,11 @@ pub const Game = linear struct {
             }
         }
         want.deinit()
-        self.emit(id, play.ChunkBatchFinished, &play.ChunkBatchFinished { size: VarInt.of(sent) })
+        self.outbox.emit(
+            id,
+            play.ChunkBatchFinished,
+            &play.ChunkBatchFinished { size: VarInt.of(sent) },
+        )
     }
 
     fn chat(self: &mut Self, i: usize, text: []u8) void {
@@ -944,7 +947,11 @@ pub const Game = linear struct {
             Some(p) => p.id,
             None => return,
         }
-        self.emit(id, play.AckBlockChange, &play.AckBlockChange { sequence: VarInt.of(sequence) })
+        self.outbox.emit(
+            id,
+            play.AckBlockChange,
+            &play.AckBlockChange { sequence: VarInt.of(sequence) },
+        )
     }
 
     // A Block Update to every ready player that has the chunk.
@@ -961,14 +968,11 @@ pub const Game = linear struct {
             Ok(b) => b,
             Err(_) => return,
         }
-        self.stats.broadcasts = self.stats.broadcasts +% 1
+        self.outbox.stats.broadcasts = self.outbox.stats.broadcasts +% 1
         let k = world.chunk_key(world.chunk_of(x), world.chunk_of(z))
-        var targets = List(ConnId).init(self.alloc)
         for p in self.players.as_slice() {
-            if p.ready and not p.kicked and p.loaded.contains(&k) { let _ = targets.push(p.id) }
+            if p.ready and not p.kicked and p.loaded.contains(&k) { self.outbox.copy_to(p.id, &b) }
         }
-        for t in targets.as_slice() { self.copy_to(t, &b) }
-        targets.deinit()
         b.deinit()
     }
 
@@ -1024,7 +1028,7 @@ pub const Game = linear struct {
 
     /// One tick: keep-alives, chunks, entity movement and visibility.
     pub fn tick(self: &mut Self, clock: &Clock, rng: &crypto.Random) void {
-        self.stats.ticks = self.stats.ticks +% 1
+        self.outbox.stats.ticks = self.outbox.stats.ticks +% 1
         let now = clock.now()
         let every = Duration.from_millis(self.settings.keepalive_ms)
         let limit = Duration.from_millis(self.settings.keepalive_ms.saturating_mul(3))
@@ -1067,7 +1071,7 @@ pub const Game = linear struct {
         if since.lt(every) { return }
         let ka = match rng.next_u64() {
             Ok(v) => v.bit_cast(i64),
-            Err(_) => self.stats.ticks.bit_cast(i64),
+            Err(_) => self.outbox.stats.ticks.bit_cast(i64),
         }
         match self.players.get_mut(i) {
             Some(p) => {
@@ -1076,7 +1080,7 @@ pub const Game = linear struct {
             },
             None => return,
         }
-        self.emit(id, play.KeepAliveOut, &play.KeepAliveOut { id: ka })
+        self.outbox.emit(id, play.KeepAliveOut, &play.KeepAliveOut { id: ka })
     }
 
     // The moves since the last tick, encoded once per moving player and
@@ -1160,10 +1164,10 @@ pub const Game = linear struct {
         }
         for e in show.as_slice() {
             if self.info_update(e) is Some(b) {
-                self.push(id, b)
+                self.outbox.push(id, b)
             }
             if self.spawn_packet(e) is Some(b) {
-                self.push(id, b)
+                self.outbox.push(id, b)
             }
             if self.players.get_mut(v) is Some(me) {
                 let _ = me.visible.push(e)
@@ -1177,7 +1181,7 @@ pub const Game = linear struct {
                     me.forget(e)
                 }
             }
-            self.emit(
+            self.outbox.emit(
                 id,
                 play.RemoveEntities,
                 &play.RemoveEntities {
@@ -1236,21 +1240,21 @@ pub const Game = linear struct {
         kicks.deinit()
         let rest = mem.replace(List(Kick), &mut self.kicks, keep)
         rest.deinit()
-        if self.out.len() == 0 { return }
-        let batch = mem.replace(List(Out), &mut self.out, List(Out).init(self.alloc))
+        if self.outbox.out.len() == 0 { return }
+        let batch = mem.replace(List(Out), &mut self.outbox.out, List(Out).init(self.alloc))
         match net.try_send(ToNet.Batch(batch)) {
             Ok(_) => {},
             Err((SendError.Closed, back)) => back.deinit(),
             Err((_, back)) => {
                 // The inbox is full: the batch comes back and this tick's
                 // payloads stay at its front (decisions D-416).
-                self.stats.handed_back = self.stats.handed_back +% 1
+                self.outbox.stats.handed_back = self.outbox.stats.handed_back +% 1
                 match back {
                     ToNet.Batch(b) => {
-                        let newer = mem.replace(List(Out), &mut self.out, b)
+                        let newer = mem.replace(List(Out), &mut self.outbox.out, b)
                         let empty = for o in newer.drain() {
                             let Out { to, bytes } = o
-                            self.push(to, bytes)
+                            self.outbox.push(to, bytes)
                         }
                         empty.free_empty()
                     },
@@ -1407,7 +1411,7 @@ pub fn run(
         if stop { break }
         g.tick(clock, rng)
         g.flush(&net)
-        if settings.autosave_ticks > 0 and g.stats.ticks % settings.autosave_ticks == 0 {
+        if settings.autosave_ticks > 0 and g.outbox.stats.ticks % settings.autosave_ticks == 0 {
             save(&mut g, clock)
         }
         // the next deadline; more than 10 ticks behind skips to now
@@ -1416,7 +1420,7 @@ pub fn run(
         if now.since(next) is Some(behind) {
             let ticks = (behind.as_millis() / (TICK_MS as u128)).truncate(u64)
             if ticks > MAX_CATCH_UP {
-                g.stats.overruns = g.stats.overruns +% ticks
+                g.outbox.stats.overruns = g.outbox.stats.overruns +% ticks
                 next = now.checked_add(step) ?? now
                 if disk is Some(d) {
                     var w = d.out
@@ -1429,7 +1433,7 @@ pub fn run(
     }
     stop_path(&mut g, &mut r, &net, clock)
     r.close()
-    let stats = g.stats
+    let stats = g.outbox.stats
     let ws = g.world.stats
     g.deinit()
     (stats, ws)
@@ -1442,7 +1446,7 @@ pub fn save(g: &mut Game, clock: &Clock) void {
         None => 0,
     }
     let r = g.world.save(now)
-    if r.chunks > 0 { g.stats.saves = g.stats.saves +% 1 }
+    if r.chunks > 0 { g.outbox.stats.saves = g.outbox.stats.saves +% 1 }
 }
 
 // Kicks everyone, sends `Shutdown`, then drains `ToTick` until every
@@ -1507,7 +1511,7 @@ fn info(view: ViewDistance) ClientInfo { ClientInfo { view: view, skin_parts: 12
 // the batch.
 fn sent_to(g: &mut Game, to: ConnId, out: &mut List(i32)) void {
     out.clear()
-    for o in g.out.as_slice() {
+    for o in g.outbox.out.as_slice() {
         if not same_conn(o.to, to) { continue }
         var r = Reader.of(o.bytes.as_slice())
         if r.read_varint() is Ok(id) {
@@ -1542,7 +1546,7 @@ fn joined(g: &mut Game, name: []u8, index: u32, clock: &Clock) !ConnId {
 }
 
 fn clear_out(g: &mut Game) void {
-    let old = mem.replace(List(Out), &mut g.out, List(Out).init(g.alloc))
+    let old = mem.replace(List(Out), &mut g.outbox.out, List(Out).init(g.alloc))
     old.deinit()
 }
 
@@ -1597,14 +1601,14 @@ test "a broadcast is encoded once and copied per recipient" (env: Env) {
     let _ = joined(&mut g, "Bob", 1, env.clock())?
     let _ = joined(&mut g, "Cid", 2, env.clock())?
     clear_out(&mut g)
-    let b0 = g.stats.broadcasts
-    let c0 = g.stats.copies
+    let b0 = g.outbox.stats.broadcasts
+    let c0 = g.outbox.stats.copies
     var text = List(u8).init(alloc)
     errdefer text.deinit()
     text.extend_from_slice("hi")?
     let _ = g.handle(ToTick.Packet(a, PlayIn.Chat(text)), env.clock())
-    testing.expect_eq(u64, b0 +% 1, g.stats.broadcasts)?
-    testing.expect_eq(u64, c0 +% 3, g.stats.copies)?
+    testing.expect_eq(u64, b0 +% 1, g.outbox.stats.broadcasts)?
+    testing.expect_eq(u64, c0 +% 3, g.outbox.stats.copies)?
     testing.expect_eq(usize, 3, g.pending())?
     // a command is answered to its sender only
     let _ = g.handle(ToTick.Packet(a, PlayIn.Command), env.clock())
@@ -1726,13 +1730,13 @@ test "a full inbox hands the batch back: merged, never lost; drained at shutdown
         back.deinit()
     }
     let to = ConnId { index: 3, gen: 1 }
-    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 1 })
-    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 2 })
+    g.outbox.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 1 })
+    g.outbox.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 2 })
     g.flush(&tx)
-    testing.expect_eq(u64, 1, g.stats.handed_back)?
+    testing.expect_eq(u64, 1, g.outbox.stats.handed_back)?
     testing.expect_eq(usize, 2, g.pending())?
     // the next tick's payloads join the batch
-    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 3 })
+    g.outbox.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 3 })
     g.kick(to, Reason.KeepAlive)
     g.flush(&tx)
     testing.expect_eq(usize, 3, g.pending())?

@@ -539,9 +539,26 @@ fn add_time(self: &mut Self, name: u32, secs: f64) Abort!void {
 }
 ```
 
-*Awkward today:* a method cannot borrow only some fields of `self` (ergonomics #7).  From another module, name the
-fields (`ck.ds.add(ck.ts.name(t))`): declare the ones other modules write `pub mut` (A7) instead of adding `&mut`
-accessor methods, which borrow everything.
+*Sub-struct pattern (D-1740: disjoint-field receivers `self: &mut Self.{a, b}` were measured and rejected):* when a
+method must hold a borrow of one field (`for p in self.players.as_slice()`) while calling a `&mut self` helper that
+touches others, move the fields the helper uses into their own struct and call it through that field.  A method call
+on `self.outbox` borrows only `outbox`:
+
+```charmi
+// before: examples/minecraft tick.charmi: a target list just to end the borrow of self.players
+var targets = List(ConnId).init(self.alloc)
+for p in self.players.as_slice() { if sees(p) { let _ = targets.push(p.id) } }
+for t in targets.as_slice() { self.copy_to(t, bytes) }
+targets.deinit()
+
+// after: out, stats and alloc live in `Outbox`; push / emit / copy_to are its methods
+for p in self.players.as_slice() {
+    if sees(p) { self.outbox.copy_to(p.id, bytes) }
+}
+```
+
+From another module, name the fields (`ck.ds.add(ck.ts.name(t))`): declare the ones other modules write `pub mut`
+(A7) instead of adding `&mut` accessor methods, which borrow everything.
 
 ### L5. Long-lived structs hold ids; views are short-lived
 
@@ -1274,7 +1291,7 @@ only for loop indexes and the parameters of tiny closures.
 | L1 | linear iff it owns something | |
 | L2 | borrow by default | |
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
-| L4 | borrow fields, find-then-mutate | #7 partial borrows |
+| L4 | borrow fields, find-then-mutate, sub-struct | #7 closed (D-1740) |
 | L5 | long-lived data holds ids; views are short-lived | #6a `@noescape` |
 | L6 | the allocator you were given; no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
