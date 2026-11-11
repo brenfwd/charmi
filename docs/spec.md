@@ -602,6 +602,19 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 - `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.
 - `for x in xs`, `for (i, x) in xs.enumerate()`: `i` is in range by construction.
+- A `std.collections.List(T)` is indexed like its slice: `xs[i]` is `xs.as_slice()[i]`, and `xs.as_mut_slice()[i]` where it is written (`xs[i] = v`, `xs[i] += 1`) or borrowed `&mut` (D-1731).  `i < xs.len()` proves it: a call of an *accessor* (a method that only returns an integer field of its receiver, or a slice of that length, such as `len` and `as_slice`) is a copy of that field, and the fact lasts until the list may change (a `&mut` borrow of it, D-048, D-1730).  The list must be named (a local, field or dereference); a temporary list is T007.
+
+```charmi
+fn total(xs: &List(u32)) u32 {
+    var sum: u32 = 0
+    var i: usize = 0
+    while i < xs.len() {
+        sum = sum +% xs[i]  // proven: `i < xs.len()`, and nothing changed `xs`
+        i += 1
+    }
+    sum
+}
+```
 - `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.
 
 ### 5.4 Allocation

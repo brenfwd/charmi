@@ -643,3 +643,18 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
   calls, tests/run print boilerplate; then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
   tools/ergo_counts.py rows `Str\.lit\(`, `\.bytes\(\)`, `dyn io\.Writer\(`.
+### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
+- P005 after a kill does not say what killed the fact: `if i < xs.len() { xs.push(1); xs[i] }` gets the same note
+  as an unguarded index.  Wanted: a note "`xs` may have changed at `xs.push(1)`" with a secondary span (ranges would
+  record the instruction that killed a place's relational facts).  Ergonomics review of 11n; not done in phase A
+  (time box): needs kill provenance in the fact states.
+- Not in 11n phase A (docs/checklists/phase11n-flow-facts.md items 1c-1f): `x as usize` after `x >= 0` (sema T012 ->
+  a ranges obligation), `try_from` / `truncate` results keeping their input's facts, `xs.indices()`, and
+  `mem.index_of`'s result `< s.len`.
+- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
+- `xs[xs.len() - 1] = v` and `xs[f(&xs)] = v` on a `List` are B001: `xs[i] = v` is `xs.as_mut_slice()[i]`, and
+  the `&mut xs` borrow is taken before the index is evaluated (no two-phase borrow for it).  Bind the index first
+  (`let last = xs.len() - 1`).  Correctness review of 11n.
+- A `&mut self` method on a `List` element (`rows[i].push(x)`) borrows the element through `as_slice()` (shared),
+  so it is rejected; only assignment targets and `&mut` operands select `as_mut_slice()`.  Workaround:
+  `rows.as_mut_slice()[i].push(x)`.  Wanted: method receivers that need `&mut` mark the index (11n follow-up).

@@ -798,14 +798,15 @@ type query blocks every other use of the checker during the call).
 *Look for:* `var i = 0  while i < xs.len() { let x = xs.get(i) ?? ..  ..  i += 1 }` (222 `while i < xs.len()`
 loops in charmc; the `.get(i) ?? ..` inside is a fallback that is never taken).
 
-*Write:* `for x in xs.iter()` (`&T`), `for x in xs.iter_mut()` (`&mut T`), `for (i, x) in xs.as_slice().enumerate()`
+*Write:* `for x in xs.iter()` (`&T`), `for x in xs.iter_mut()` (`&mut T`), `for (i, x) in xs.enumerate()`
 when the index is needed, `for x in slice` for free elements.  When two neighbours are needed, take the slice once:
 `let s = xs.as_slice()` then `for i in 1..s.len { .. s[i] .. s[i - 1] .. }` (both indexes are proven).
 
 *Why:* the loop cannot run off the end, there is no fallback to invent, and the index variable cannot be
 mis-incremented.
 
-*Awkward today:* `List` has no `[]` and `if i < xs.len()` does not prove `xs.as_slice()[i]` (ergonomics #6).
+When the index itself is the point (two lists in step, a neighbour), index the list: `while i < xs.len() { ..
+xs[i] .. }` is proven (D-1730, D-1731), with no `.get(i) ?? ..`.
 
 ### I2. `for i in a..b` for counted loops
 
@@ -1230,8 +1231,9 @@ says why next to its `+%`").
 `Range` or `xs.Index` type (D6).  Use `xs.get(i)` when `i` really may be out of range (input), and handle `None` as
 the case it is.
 
-*Look for:* `xs.get(i) ?? return 0` where the line above proved `i < xs.len` (S2's before; the fallback is dead code
-that a reader must still check).
+*Look for:* `xs.get(i) ?? return 0` or `*(xs.get(i) ?? &0)` where the line above proved `i < xs.len` or
+`i < xs.len()` (S2's before; the fallback is dead code that a reader must still check).  On a `List`, write `xs[i]`
+under the test: the length fact holds until something may change the list (D-1730).
 
 ---
 
