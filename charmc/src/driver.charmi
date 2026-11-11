@@ -1534,10 +1534,10 @@ fn checker_stage(
     let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
     let cache = match &mut res.checks { Some(s) => s, None => return Err(Abort.Internal) }
     cache.begin_stage()
-    if mem.eql(u8, name, "linearity") {
+    if name == "linearity" {
         dump_check_keys(env, &res.cir, &sp.ts, ds, &p, checkkey.Checker.Linearity)?
         linearity.check_program(&mut res.cir, &mut sp.ts, ds, &p, cache)?
-    } else if mem.eql(u8, name, "borrow") {
+    } else if name == "borrow" {
         dump_check_keys(env, &res.cir, &sp.ts, ds, &p, checkkey.Checker.Borrow)?
         borrow_fn.check_program(&res.cir, &mut sp.ts, ds, &p, opts.all_summaries, &mut res.escapes)?
     } else {
@@ -1798,112 +1798,116 @@ pub fn do_stage(
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    if name == "project" { return stage_project(env, path, opts, res, ds) }
-    if name == "parse" {
-        if res.file == diagnostics.NONE {
-            res.file = match read_source(env, path, ds)? { Some(f) => f, None => return Ok(false) }
-        }
-        res.module = parse_into(env, ds, &mut res.ast, &mut res.tk, res.file)?
-        return Ok(res.module.is_some())
+    match name {
+        "project" => return stage_project(env, path, opts, res, ds),
+        "parse" => {
+            if res.file == diagnostics.NONE {
+                res.file = match read_source(env, path, ds)? {
+                    Some(f) => f,
+                    None => return Ok(false),
+                }
+            }
+            res.module = parse_into(env, ds, &mut res.ast, &mut res.tk, res.file)?
+            return Ok(res.module.is_some())
+        },
+        "resolve" => {
+            let m = res.module ?? return Ok(false)
+            let sp = match &res.search { Some(s) => s, None => return Err(Abort.Internal) }
+            let p = ds.text(path)?
+            // Implicit modules, loaded when they exist: std.testing runs the tests
+            // (D-215); std.heap.cexport defines C's malloc family (D-510).
+            var implicit = List([]u8).init(ds.alloc())
+            errdefer implicit.deinit()
+            if opts.test_runner { implicit.push("std.testing")? }
+            // std.bench runs `measure { .. }` (D-2069) in `charmi bench`.  A check that runs nothing
+            // (`check`, the language server) sees the benches of a program that imports std.bench.
+            if opts.tests and opts.bench { implicit.push("std.bench")? }
+            if uses_c_malloc(opts) { implicit.push("std.heap.cexport")? }
+            res.entry = Some(
+                resolve.resolve(
+                    env,
+                    &mut res.scope,
+                    ds,
+                    &mut res.ast,
+                    &mut res.tk,
+                    sp,
+                    m,
+                    p,
+                    opts.test_files,
+                    implicit.as_slice(),
+                )?,
+            )
+            implicit.deinit()
+            res.resolved = true
+            check_std_target(res, opts.target, ds)?
+            return Ok(true)
+        },
+        "sema" => {
+            let entry = res.entry ?? return Ok(false)
+            let tinfo = match sema_target(opts, ds)? { Some(t) => t, None => return Ok(false) }
+            var prog = sema.run.Program.init(ds.alloc())?
+            let search: ?&project.SearchPath = match &res.search {
+                Some(s) => Some(s),
+                None => None,
+            }
+            var roots = List(ModId).init(ds.alloc())
+            var rr: Abort!void = Ok()
+            if opts.tests { rr = test_roots(res, opts.test_scope, &mut roots) }
+            let leak: u8 = match choose_leak_check(res, opts) {
+                project.LeakCheck.On => 1,
+                project.LeakCheck.All => 2,
+                _ => 0,
+            }
+            let mode = sema.run.SemaMode {
+                tests: opts.tests,
+                test_roots: roots.as_slice(),
+                test_runner: opts.test_runner,
+                bench: opts.bench,
+                leak_check: leak,
+                target: tinfo,
+            }
+            let r = match rr {
+                Ok(_) => sema.run.check_program(
+                    ds,
+                    &mut res.ast,
+                    &mut res.tk,
+                    &mut res.scope,
+                    entry,
+                    search,
+                    mode,
+                    &mut prog,
+                ),
+                Err(e) => Err(e),
+            }
+            roots.deinit()
+            if mem.replace(?sema.run.Program, &mut res.sema, Some(prog)) is Some(o) {
+                o.deinit()
+            }
+            r?
+            check_reserved_exports(env, res, ds, tinfo)?
+            return Ok(true)
+        },
+        "lower" => return stage_lower(opts, res, ds),
+        "linearity" | "borrow" | "ranges" => {
+            return checker_stage(env, name, path, opts, res, ds)
+        },
+        "callgraph" => {
+            let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
+            let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
+            let al = ds.alloc()
+            callgraph.check_program(&mut res.cir, &mut sp.ts, ds, &p, al, &mut res.callgraph)?
+            return Ok(true)
+        },
+        "codegen" => {
+            return stage_codegen(env, opts, res, ds)
+        },
+        "stack" => return stage_stack(res, ds),
+        "object" => {
+            return stage_object(env, opts, res, ds)
+        },
+        "link" => return stage_link(env, opts, res, ds),
+        _ => {},
     }
-    if name == "resolve" {
-        let m = res.module ?? return Ok(false)
-        let sp = match &res.search { Some(s) => s, None => return Err(Abort.Internal) }
-        let p = ds.text(path)?
-        // Implicit modules, loaded when they exist: std.testing runs the tests
-        // (D-215); std.heap.cexport defines C's malloc family (D-510).
-        var implicit = List([]u8).init(ds.alloc())
-        errdefer implicit.deinit()
-        if opts.test_runner { implicit.push("std.testing")? }
-        // std.bench runs `measure { .. }` (D-2069) in `charmi bench`.  A check that runs nothing
-        // (`check`, the language server) sees the benches of a program that imports std.bench.
-        if opts.tests and opts.bench { implicit.push("std.bench")? }
-        if uses_c_malloc(opts) { implicit.push("std.heap.cexport")? }
-        res.entry = Some(
-            resolve.resolve(
-                env,
-                &mut res.scope,
-                ds,
-                &mut res.ast,
-                &mut res.tk,
-                sp,
-                m,
-                p,
-                opts.test_files,
-                implicit.as_slice(),
-            )?,
-        )
-        implicit.deinit()
-        res.resolved = true
-        check_std_target(res, opts.target, ds)?
-        return Ok(true)
-    }
-    if name == "sema" {
-        let entry = res.entry ?? return Ok(false)
-        let tinfo = match sema_target(opts, ds)? { Some(t) => t, None => return Ok(false) }
-        var prog = sema.run.Program.init(ds.alloc())?
-        let search: ?&project.SearchPath = match &res.search {
-            Some(s) => Some(s),
-            None => None,
-        }
-        var roots = List(ModId).init(ds.alloc())
-        var rr: Abort!void = Ok()
-        if opts.tests { rr = test_roots(res, opts.test_scope, &mut roots) }
-        let leak: u8 = match choose_leak_check(res, opts) {
-            project.LeakCheck.On => 1,
-            project.LeakCheck.All => 2,
-            _ => 0,
-        }
-        let mode = sema.run.SemaMode {
-            tests: opts.tests,
-            test_roots: roots.as_slice(),
-            test_runner: opts.test_runner,
-            bench: opts.bench,
-            leak_check: leak,
-            target: tinfo,
-        }
-        let r = match rr {
-            Ok(_) => sema.run.check_program(
-                ds,
-                &mut res.ast,
-                &mut res.tk,
-                &mut res.scope,
-                entry,
-                search,
-                mode,
-                &mut prog,
-            ),
-            Err(e) => Err(e),
-        }
-        roots.deinit()
-        if mem.replace(?sema.run.Program, &mut res.sema, Some(prog)) is Some(o) {
-            o.deinit()
-        }
-        r?
-        check_reserved_exports(env, res, ds, tinfo)?
-        return Ok(true)
-    }
-    if mem.eql(u8, name, "lower") { return stage_lower(opts, res, ds) }
-    if mem.eql(u8, name, "linearity") or
-        mem.eql(u8, name, "borrow") or
-        mem.eql(u8, name, "ranges") {
-        return checker_stage(env, name, path, opts, res, ds)
-    }
-    if name == "callgraph" {
-        let p = match &res.cprog { Some(p) => *p, None => return Ok(false) }
-        let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
-        let al = ds.alloc()
-        callgraph.check_program(&mut res.cir, &mut sp.ts, ds, &p, al, &mut res.callgraph)?
-        return Ok(true)
-    }
-    if name == "codegen" {
-        return stage_codegen(env, opts, res, ds)
-    }
-    if name == "stack" { return stage_stack(res, ds) }
-    if name == "object" {
-        return stage_object(env, opts, res, ds)
-    }
-    if name == "link" { return stage_link(env, opts, res, ds) }
     let _ = ds.error(
         "I001",
         ds.text("internal compiler error: unknown stage")?,
@@ -3192,7 +3196,7 @@ pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort
             "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
         )?
         ds.set_help(id, h)
-    } else if mem.starts_with(u8, t, "wasm") or mem.eql(u8, t, "wasi") {
+    } else if mem.starts_with(u8, t, "wasm") or t == "wasi" {
         let h = ds.text("did you mean `--target wasm32-wasi`? (WASI preview 1, decisions D-1940)")?
         ds.set_help(id, h)
     }
@@ -3381,32 +3385,35 @@ fn given_c_facts(given: []u8, errno_name: &mut List(u8), spawn_chdir: &mut List(
         let eq = mem.index_of(u8, w, 61) ?? continue
         let key = w.slice(0, eq) ?? ""
         let val = w.slice(eq +% 1, w.len) ?? ""
-        if mem.eql(u8, key, "errno") {
-            errno_name.clear()
-            errno_name.extend_from_slice(val)?
-        }
-        if mem.eql(u8, key, "spawn_chdir") {
-            spawn_chdir.clear()
-            spawn_chdir.extend_from_slice(val)?
-        }
-        if mem.eql(u8, key, "free_sized") { facts.free_sized = mem.eql(u8, val, "1") }
-        if mem.eql(u8, key, "layout") {
-            // codegen.C_LAYOUT_FIELDS out of cheaders.LAYOUT_FIELDS (as in `c_facts_of`)
-            let picks: [6]usize = [1, 3, 5, 7, 9, 10]
-            var n: usize = 0
-            var v: i64 = 0
-            var k: usize = 0
-            for ch in val {
-                if ch == 44 {
-                    k = pick_fact(&mut facts, &picks, n, v, k)
-                    n = n +% 1
-                    v = 0
-                } else if ch >= 48 and ch <= 57 {
-                    v = v *% 10 +% ((ch - 48) as i64)
+        match key {
+            "errno" => {
+                errno_name.clear()
+                errno_name.extend_from_slice(val)?
+            },
+            "spawn_chdir" => {
+                spawn_chdir.clear()
+                spawn_chdir.extend_from_slice(val)?
+            },
+            "free_sized" => { facts.free_sized = val == "1" },
+            "layout" => {
+                // codegen.C_LAYOUT_FIELDS out of cheaders.LAYOUT_FIELDS (as in `c_facts_of`)
+                let picks: [6]usize = [1, 3, 5, 7, 9, 10]
+                var n: usize = 0
+                var v: i64 = 0
+                var k: usize = 0
+                for ch in val {
+                    if ch == 44 {
+                        k = pick_fact(&mut facts, &picks, n, v, k)
+                        n = n +% 1
+                        v = 0
+                    } else if ch >= 48 and ch <= 57 {
+                        v = v *% 10 +% ((ch - 48) as i64)
+                    }
                 }
-            }
-            k = pick_fact(&mut facts, &picks, n, v, k)
-            facts.layout_ok = k == 6
+                k = pick_fact(&mut facts, &picks, n, v, k)
+                facts.layout_ok = k == 6
+            },
+            _ => {},
         }
     }
     Ok(facts)
