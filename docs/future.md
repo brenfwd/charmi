@@ -181,6 +181,22 @@ lapses or changes hands.  Sketch (Sigstore-like transparency, with DNS instead o
 - **Binaries too.**  `charmi build --sign` signs executables the same way; with reproducible builds (spec 8.6), anyone
   can rebuild from the signed source and compare, and the log can carry rebuilders' attestations.
 
+**Ease of adoption comes first (user 2026-11-11).**  None of this may stand between a newcomer and a working
+project; the cost appears only when publishing, and even then the default path takes one command:
+
+- **Ad hoc and local projects need nothing.**  `charmi new kv` writes `name = "kv"`, no `id`, no keys, no DNS;
+  path and git dependencies work as today (git ones pinned by commit and content hash in `charmi.lock`).  Signing is
+  never checked for path dependencies and only reported (not enforced) for git ones.
+- **`id` is optional until `charmi publish`,** which proposes one: "no id set; publish as io.github.alice.kv? [Y/n]"
+  after `charmi login` (GitHub OIDC).  That namespace is keyless: the signature is made with a short-lived key bound to
+  the login, so the publisher never handles a key or a DNS record.
+- **A domain namespace is an upgrade, done once:** `charmi namespace verify com.foo` prints the TXT record to add,
+  checks it, and from then on publishes under `com.foo.*` sign with the DNS-published key.
+- **Consumers see nothing when all is well:** verification is on by default and silent on success; a failure says
+  what changed and how to accept it, in one screen.
+- **Quality still holds where it matters:** the registry accepts only signed, logged releases (keyless counts), and
+  `charmi audit` lists any unsigned git dependencies so a team can decide to forbid them in CI.
+
 Prerequisites: the Phase 12 registry and publish slices (reverse-DNS ids, content-addressed archives, the index).
 Compare Sigstore (cosign, Rekor, Fulcio: OIDC identity, short-lived certs), Go's checksum database (sum.golang.org:
 transparency without publisher signatures), TUF (role keys, freshness), and Maven Central (PGP plus namespace
