@@ -8,7 +8,7 @@ import unittest
 
 from tests.lsp.lsp_client import LspClient, find, uri_for
 
-PROGRAM = """\\
+PROGRAM = """\
 fn keyword(s: []u8) u32 {
     match s {
         "fn" | "let" => 1,
@@ -22,7 +22,7 @@ pub fn main() i32 {
 }
 """
 
-BROKEN = """\\
+BROKEN = """\
 fn keyword(s: []u8) u32 {
     match s {
         "fn" => 1,
