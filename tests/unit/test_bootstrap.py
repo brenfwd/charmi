@@ -284,10 +284,19 @@ class WasmRouteTests(unittest.TestCase):
         return p.stdout.strip()
 
     def test_the_wasm_route_is_the_default_and_shared_by_checkouts(self) -> None:
+        # The tests run the checkout's link (build/wasm-bin/<key>/charmc, so that charmc finds this checkout's std);
+        # the binary it links to is shared in $CHARMI_WASM_HEAD/<key>/charmc.
         with tempfile.TemporaryDirectory() as d:
             b = self.compiler(CHARMI_HEAD_ROUTE="wasm", CHARMI_WASM_HEAD=d)
-            self.assertEqual(os.path.dirname(os.path.dirname(b)), d)
-            self.assertRegex(os.path.basename(os.path.dirname(b)), r"^[0-9a-f]{16}$")
+            key = os.path.basename(os.path.dirname(b))
+            self.assertRegex(key, r"^[0-9a-f]{16}$")
+            self.assertEqual(os.path.dirname(os.path.dirname(b)), os.path.join(ROOT, "build", "wasm-bin"))
+            e = {k: v for k, v in os.environ.items() if k != "CHARMI_HEAD_ROUTE"}
+            e["CHARMI_WASM_HEAD"] = d
+            shared = subprocess.run(["python3", "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                                     "from tests import compiler; print(compiler.wasm_binary())", ROOT],
+                                    env=e, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+            self.assertEqual(shared, os.path.join(d, key, "charmc"))
             if os.uname().sysname != "Darwin":
                 self.assertEqual(self.compiler(CHARMI_WASM_HEAD=d), b)
 
