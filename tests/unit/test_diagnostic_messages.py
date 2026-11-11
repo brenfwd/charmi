@@ -472,7 +472,6 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertTrue(d.notes[0].startswith("in the instance `G(c = Cfg { t: u8, n: 1 })`"), d.notes)
         self.assertIn("also reported for 1 more instance", d.notes)
 
-    @unittest.expectedFailure  # charmc gap (backlog, M4 port): no member note for a T004 in a constructed type's const
     def test_constructed_type_const_gets_a_member_note(self):
         src = ("fn W(comptime n: u8) type {\n"
                "    return struct {\n"

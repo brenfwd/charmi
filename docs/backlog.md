@@ -4,7 +4,6 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 
 
 - user 2026-11-01, `-O1` and `-O3` optimization levels: `charmc` accepts only `-O0` / `-O2` / `-Os` (charmc/src/cli.charmi flag parsing and `--variants`). Add `-O1` and `-O3` through the same optimisation-level path to `std.llvm.passes`' pass pipelines, in spec §8 / the CLI help, and in `--variants`; add at least one corpus run at each (not a full CI variant unless cheap). Repro (still open 2026-11-10): `charmc build -O3 examples/01_hello.charmi` is rejected as an unknown flag.
-- user 2026-11-01, std file tested by path is not treated as std: `charmc test std/testing.charmi` (also with an absolute path) checks the file as a user module, so type names print without the `std.` prefix (2 expect_eq tests in std/testing.charmi fail: "expected std.testing.Color.Red, actual Color.Red") and the D005 target check, which looks for the `std.sys` module, does not fire (on macOS the build reaches the linker and fails on `__errno_location` / `clock_nanosleep` instead of reporting D005). `charmc test std` passes. Fix: a file under the stdlib directory resolves as its `std.*` module. Repro (still open 2026-11-10): `charmc test std/testing.charmi`.
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
 - 5.1c (decisions D-294), language-server quick fix "add missing members" for a failed `@satisfies(I)`: the server has no code actions yet; a C005 at the attribute could offer stubs (`fn flush(self: &mut Self) IoError!void { .. }`) of the members its notes list, with `Self` kept as written. Repro: open examples/rejected/satisfies_missing.charmi; the C005 has no quick fix.
 - 5.1c review (pre-existing), a user method named `name` on an enum breaks `{:?}` of that enum: std/str/format.charmi:1141 `let n = T.name` resolves to the user's `fn name` instead of the type's reflected name, giving N007 / T014 / T001 inside std.str.format (the pre-5.1c compiler gives the same errors). Decide how a reflected property (`T.name`, `T.fields`, ..) and a same-named associated member are told apart (or give std a way to ask for the reflected one), record it, and fix format.charmi. Repro: tests/backlog/5.1c_enum_name_method.charmi (`fmt("{:?}", k)` should print `Kind.Line(21)`).
@@ -49,11 +48,7 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 - 7d (D-457), `errno` of a cross target comes from `zig cc`'s bundled headers when the C compiler has none (macOS and AArch64 glibc on a Linux host): a target zig does not know and the compiler has no sysroot for is D013.  Repro: `CC=/bin/false charmi0 build --target aarch64-apple-darwin x.charmi` with no zig on `PATH`.
 - 7e (D-459), libssl / TLS on LLVM-libc is not built (std has no TLS; `@link("ssl")` is D012 in static builds).  When `std.tls` arrives, add `libssl.a` to the OpenSSL entry (it needs the sockets BIOs `no-sock` removes, and probably `no-thread-pool`'s opposite).  Repro: `@link("ssl")` with `--static`.
 - 7e (D-459), a trimmed libcrypto (`no-deprecated no-dh no-dsa no-ec no-chacha ...`) would save 1.65 MB of the 4.8 MB stripped `examples/40_crypto` (3.17 MB) and all tests pass with it, but a user's own `@link("crypto")` calls into EC, DH, DSA or ChaCha would then be D012 in static builds only; decide when `std.crypto` grows (ECDSA, X25519) or a size budget exists.  Repro: `tools/openssl_build.py` with the extra options (see D-459).
-- 8a (decisions D-473), linking a std.llvm program without `tools/llvm_config.py --link static` words gives D002 with ld's raw undefined references to `LLVMContextCreate` etc. and no hint; the D002 text could name `tools/llvm_config.py --link static` / a `[build] link_args` entry when the undefined symbols start with `LLVM`.  Repro: `charmc build tests/backlog/8a_llvm_link_hint.charmi`.
 
-- **tools/llvm_libc_probe.py counts std.llvm's LLVM-C API as C-library symbols** (found 2026-11-07, D-500): since
-  8a, `extern "c"` blocks under std/llvm/ are read as libc needs, so `--archive` reports ~830 "missing" names
-  (`LLVMBuildAdd` ...) under `<unistd.h>`.  Exclude std/llvm/ (as std/sys/macos.charmi's names are) and list it apart.
 
 ### Compile speed (D-1870, D-1871, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
 After D-1870's comptime-name index and D-1871's indexes the self-check is flat: no charmc function above 2% of the
@@ -346,12 +341,15 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Concurrent `git init` of the package mirror (no flock, D-1043); entry file in a later
-  source root (resolution and N013 text); keyword directories are packages; closed stdout exits 0; s390x unknown target before the
-  big-endian error; aggregate constants emitted as 3 globals; P001 help for macro-made code; `--c-malloc=charmi` collision help;
-  D013; relative `[build] llvm-libc` of a manifest; no `CHARMI_PHASE_TIMES` counters (the stage times are written since
-  D-1870, but nothing calls `phases.count`, so the cache counters of 8zb item 7 cannot be observed); T004 member note in a constructed type's const; the
-  printed name of an instance's error set.
+- Concurrent `git init` of the package mirror (no flock, D-1043; tests/unit/test_deps.py skips it); entry file in a later
+  source root (resolution and N013 text); aggregate constants emitted as 3 globals; `--c-malloc=charmi` collision help;
+  `[build] llvm-libc` of a manifest: the relative directory is resolved, but `build --emit-obj` (no link) is D012
+  without that directory (charmi0 needed none); no `CHARMI_PHASE_TIMES` counters (the stage times are written since
+  D-1870, but nothing calls `phases.count`, so the cache counters of 8zb item 7 cannot be observed); the printed name
+  of an instance's error set (`parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`; cosmetic, the display rule of
+  D-124 holds).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
+  note.  Not
+  charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
 - (M4 port, 2026-11-09) With a fake LLVM-libc (tests/unit/test_static.make_fake_libc) and no / a fake OpenSSL, charmc's static link
   reports one D012 per libc symbol the libcrypto archive needs (50 errors) before it checks the OpenSSL directory; charmi0 gave
   the one "no OpenSSL" error.  tests/unit/test_openssl.py LinkTests (6 tests) are expectedFailure.

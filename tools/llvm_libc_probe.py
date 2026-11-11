@@ -24,7 +24,8 @@ else).
 
 The symbol list is built from the standard library: every ``extern "c"``
 block and one-line ``extern "c" fn`` of std/**/*.charmi, the OpenSSL file
-(std/crypto/openssl.charmi) listed apart, the names only std/sys/macos.charmi
+(std/crypto/openssl.charmi) and std.llvm's LLVM-C API (std/llvm.charmi, std/llvm/, linked from LLVM's
+own libraries, D-473) listed apart, the names only std/sys/macos.charmi
 declares dropped, plus the C functions the generated start-up calls
 (``staticlink.STARTUP_C_FUNCTIONS``) and the ones the compiler emits calls to
 (``staticlink.COMPILER_EMITTED``).  For ``--archive DIR`` (an LLVM-libc
@@ -51,6 +52,8 @@ import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 OPENSSL_FILE = os.path.join("crypto", "openssl.charmi")
 MACOS_FILE = os.path.join("sys", "macos.charmi")
+LLVM_DIR = "llvm" + os.sep
+LLVM_FILE = "llvm.charmi"
 
 # The header each function belongs to, for grouping the missing ones.
 HEADERS = {
@@ -159,9 +162,11 @@ def std_files(std: str) -> list[str]:
 
 def symbol_list(std: str) -> dict[str, list[str]]:
     """The probe's input: ``libc`` (what a Linux static build can reach),
-    ``openssl`` (libcrypto, kept apart) and ``macos`` (dropped)."""
+    ``openssl`` (libcrypto, kept apart), ``llvm`` (std.llvm's LLVM-C API, kept
+    apart: LLVM's libraries define it, D-473) and ``macos`` (dropped)."""
     libc: set[str] = set()
     openssl: set[str] = set()
+    llvm: set[str] = set()
     macos_only: set[str] = set()
     macos_all: set[str] = set()
     other: set[str] = set()
@@ -171,6 +176,8 @@ def symbol_list(std: str) -> dict[str, list[str]]:
             names = extern_names(f.read())
         if rel == OPENSSL_FILE:
             openssl |= set(names)
+        elif rel.startswith(LLVM_DIR) or rel == LLVM_FILE:
+            llvm |= set(names)
         elif rel == MACOS_FILE:
             macos_all |= set(names)
         else:
@@ -181,7 +188,8 @@ def symbol_list(std: str) -> dict[str, list[str]]:
         libc.add(n)
     for n in staticlink.COMPILER_EMITTED:
         libc.add(n)
-    return {"libc": sorted(libc), "openssl": sorted(openssl), "macos": sorted(macos_only)}
+    return {"libc": sorted(libc), "openssl": sorted(openssl), "llvm": sorted(llvm - libc),
+            "macos": sorted(macos_only)}
 
 
 def entrypoint_names(text: str) -> set[str]:
@@ -368,7 +376,7 @@ def main(argv: list[str]) -> int:
             sys.stdout.write(render(title, results[title]) + "\n")
         if len(results) == 0:
             sys.stdout.write(f"{len(lists['libc'])} libc symbols, {len(lists['openssl'])} OpenSSL, "
-                             f"{len(lists['macos'])} macOS-only (dropped)\n")
+                             f"{len(lists['llvm'])} LLVM-C (std.llvm), {len(lists['macos'])} macOS-only (dropped)\n")
     bad = False
     for title in results:
         if results[title]["missing"] > 0 and program:
