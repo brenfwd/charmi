@@ -598,7 +598,7 @@ is written with one name (`@wire`), and `import std.wire` alone binds that name 
 | `bool` | none | one byte, decoded per `bools` |
 | `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
-| `[]u8` | `.Rest` (last field only) | every remaining byte of the message |
+| `[]u8` | `.Rest` (last field only), `max = N` optional | every remaining byte of the message (at most `N`: `TooLong`) |
 | a struct | none | its fields in order (paths `Outer.inner.x`) |
 | a struct | `.Sub, max = N, prefix = ..` | a length prefix (bytes), then the struct, which must fill exactly that length |
 | an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`; `i64` for `enum(u32)` and wider); an unknown value is `BadEnum` |

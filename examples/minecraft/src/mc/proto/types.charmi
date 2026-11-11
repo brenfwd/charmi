@@ -1,23 +1,30 @@
-// mc.proto.types: the protocol's wire types and its one error enum.
+// mc.proto.types: the protocol's own wire types (std.wire custom codecs)
+// and its error enum.
 //
-// A packet is a plain struct whose fields have these types (or `bool`, the
-// big-endian integers `u8 i8 u16 i16 i32 i64 u64`, `f32`, `f64`, `?T` (a
-// `bool` then `T`), an owned `String` / `List(u8)`, or a nested struct);
-// mc.proto.codec walks the fields with `comptime for`.  Each wire type
-// names its kind in `WIRE` (a `WireKind`), and a bounded one
-// its bound in `MAX`.
-//
-// Decoded `[]u8` fields (`BoundedStr`, `Identifier`, `Prefixed(u8, N)`) are
-// views into the packet's payload: they live as long as the payload buffer
-// of the fiber that read it.  What crosses a thread is copied into a
-// `String` / `List(u8)` first (decisions D-402).
+// A packet is a plain struct (mc.proto.packets) whose wire form std.wire
+// derives from the field types and `@wire(..)` annotations under the
+// protocol `MC` (mc.proto.codec).  The types here are the ones std.wire has
+// no built-in form for: a packed block position, a validated identifier,
+// an inventory slot and pre-encoded NBT, each with `wire_decode` /
+// `wire_encode` (D-1763).  Decoded `[]u8` fields are views into the packet
+// buffer: they live as long as the payload buffer of the fiber that read
+// it.  What crosses a thread is copied into a `String` / `List(u8)` first
+// (decisions D-402).
 package mc.proto
 
 import std.mem.AllocError
 import std.testing
+import std.wire.Ctx
+import std.wire.Error
+import std.wire.In
+import std.wire.Out
+import std.wire.Protocol
+import std.wire.Unit
+import std.wire.invalid
 
 /// Everything decoding (and encoding into a bounded sink) can fail with.
-/// `UnknownPacket` carries the packet ID.
+/// `UnknownPacket` carries the packet ID; `Wire` is a std.wire error, which
+/// names the field and the byte offset.
 pub const ProtoError = enum {
     /// The payload ended inside a value.
     Truncated,
@@ -38,6 +45,8 @@ pub const ProtoError = enum {
     BadNbt,
     /// A frame, array or bounded output over its limit.
     TooLarge,
+    /// A packet that does not decode or encode (std.wire says which field).
+    @from Wire(Error),
     /// An allocation failed.
     @from(AllocError) OutOfMemory,
 }
@@ -45,45 +54,10 @@ pub const ProtoError = enum {
 /// The protocol's connection states, in order.
 pub const ProtoState = enum { Handshake, Status, Login, Configuration, Play }
 
-/// The kinds of wire type (each type's `WIRE`).
-pub const WireKind = enum {
-    Varint,
-    Varlong,
-    Uuid,
-    Angle,
-    Position,
-    String,
-    Identifier,
-    Prefixed,
-    Rest,
-    Nbt,
-    Fixed,
-    Slot,
-}
-
-/// A VarInt: an `i32` in 1..5 bytes, seven bits each, low groups first.
-pub const VarInt = struct {
-    pub v: i32,
-
-    pub const WIRE: WireKind = WireKind.Varint
-
-    pub fn of(v: i32) VarInt { VarInt { v: v } }
-}
-
-/// A VarLong: an `i64` in 1..10 bytes.
-pub const VarLong = struct {
-    pub v: i64,
-
-    pub const WIRE: WireKind = WireKind.Varlong
-
-    pub fn of(v: i64) VarLong { VarLong { v: v } }
-}
-
-/// A UUID: 16 bytes, most significant first.
+/// A UUID: 16 bytes, most significant first (on the wire: the `[16]u8`
+/// as it is).
 pub const Uuid = struct {
     pub bytes: [16]u8,
-
-    pub const WIRE: WireKind = WireKind.Uuid
 
     pub fn zero() Uuid { Uuid { bytes: [0u8] ** 16 } }
 
@@ -140,13 +114,6 @@ fn hex_value(c: u8) ?u8 {
     None
 }
 
-/// A rotation in 1/256 of a turn.
-pub const Angle = struct {
-    pub v: u8,
-
-    pub const WIRE: WireKind = WireKind.Angle
-}
-
 /// The range of a block position's x and z (26 bits, signed).
 pub const PosXZ = Range(i32, -33554432, 33554432)
 /// The range of its y (12 bits, signed).
@@ -159,7 +126,13 @@ pub const Position = struct {
     pub y: PosY,
     pub z: PosXZ,
 
-    pub const WIRE: WireKind = WireKind.Position
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Position {
+        Ok(Position.unpack(r.fixed("", data, u64, proto.endian)?))
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.fixed("", u64, proto.endian, self.pack())
+    }
 
     /// The packed form.
     pub fn pack(self: &Self) u64 {
@@ -196,30 +169,26 @@ fn signed12(u: u64) PosY {
     0
 }
 
-/// A string of at most `max` scalar values (so at most `3 * max` bytes of
-/// UTF-8, the bound checked before the bytes are read).  Vanilla counts
-/// UTF-16 units, which only differs for characters outside the BMP
-/// (decisions D-402).
-pub fn BoundedStr(comptime max: usize) type {
-    return struct {
-        pub s: []u8,
-
-        pub const WIRE: WireKind = WireKind.String
-        pub const MAX: usize = max
-
-        pub fn of(s: []u8) Self { Self { s: s } }
-    }
-}
-
 /// A namespaced identifier (`minecraft:stone`): a string of at most 32767
-/// scalars whose namespace is `[a-z0-9.-_]` and path `[a-z0-9.-_/]`.
+/// UTF-16 units whose namespace is `[a-z0-9.-_]` and path `[a-z0-9.-_/]`
+/// (decoding anything else is `Invalid`).
 pub const Identifier = struct {
     pub s: []u8,
 
-    pub const WIRE: WireKind = WireKind.Identifier
     pub const MAX: usize = 32767
 
     pub fn of(s: []u8) Identifier { Identifier { s: s } }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Identifier {
+        let at = r.pos
+        let s = r.str("", data, proto, proto.prefix, MAX, Unit.Utf16)?
+        if not Identifier.valid(s) { return Err(invalid(at, 0)) }
+        Ok(Identifier { s: s })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.str("", proto, proto.prefix, MAX, Unit.Utf16, self.s)
+    }
 
     /// `s` is a valid identifier: `namespace:path` or just a path.
     pub fn valid(s: []u8) bool {
@@ -248,43 +217,6 @@ pub const Identifier = struct {
     }
 }
 
-/// A VarInt count (at most `max`) then that many `T`s.  `Prefixed(u8, N)`
-/// is a byte array (decoded as a view); other element types are
-/// encode-only.
-pub fn Prefixed(comptime T: type, comptime max: usize) type {
-    return struct {
-        pub items: []T,
-
-        pub const WIRE: WireKind = WireKind.Prefixed
-        pub const MAX: usize = max
-
-        pub fn of(items: []T) Self { Self { items: items } }
-    }
-}
-
-/// The rest of the payload, unprefixed (at most `max` bytes).
-pub fn Rest(comptime max: usize) type {
-    return struct {
-        pub bytes: []u8,
-
-        pub const WIRE: WireKind = WireKind.Rest
-        pub const MAX: usize = max
-    }
-}
-
-/// Exactly `n` bytes, unprefixed (a chat signature, the acknowledged
-/// bit set); decoded as a view.  Encoding another length is `OutOfRange`.
-pub fn Fixed(comptime n: usize) type {
-    return struct {
-        pub bytes: []u8,
-
-        pub const WIRE: WireKind = WireKind.Fixed
-        pub const MAX: usize = n
-
-        pub fn of(bytes: []u8) Self { Self { bytes: bytes } }
-    }
-}
-
 /// An inventory slot: a VarInt count, then (count > 0) the item ID and
 /// the numbers of added and removed components, both 0 here (decoding
 /// refuses components: `OutOfRange`).
@@ -292,18 +224,38 @@ pub const Slot = struct {
     pub count: i32,
     pub item: i32,
 
-    pub const WIRE: WireKind = WireKind.Slot
-
     pub fn empty() Slot { Slot { count: 0, item: 0 } }
 
     pub fn of(item: i32, count: i32) Slot { Slot { count: count, item: item } }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Slot {
+        let count = r.varint("count", data, i32, proto.varint)?
+        if count <= 0 { return Ok(Slot.empty()) }
+        let item = r.varint("item", data, i32, proto.varint)?
+        let at = r.pos
+        let added = r.varint("added", data, i32, proto.varint)?
+        let removed = r.varint("removed", data, i32, proto.varint)?
+        if added != 0 or removed != 0 { return Err(invalid(at, 0)) }
+        Ok(Slot { count: count, item: item })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.varint("count", i32, proto.varint, self.count)?
+        if self.count <= 0 { return Ok() }
+        out.varint("item", i32, proto.varint, self.item)?
+        out.varint("added", i32, proto.varint, 0)?
+        out.varint("removed", i32, proto.varint, 0)
+    }
 }
 
-/// Encoded network NBT (mc.nbt), written as it is (encode-only).
+/// Encoded network NBT (mc.nbt), written as it is (encode-only: NBT has
+/// no length prefix, so only an NBT parser could find its end).
 pub const NbtBytes = struct {
     pub bytes: []u8,
 
-    pub const WIRE: WireKind = WireKind.Nbt
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.raw(self.bytes)
+    }
 }
 
 /// A short name for an error (logs and disconnect reasons).
@@ -318,7 +270,29 @@ pub fn error_name(e: ProtoError) []u8 {
         ProtoError.UnknownPacket(_) => "UnknownPacket",
         ProtoError.BadNbt => "BadNbt",
         ProtoError.TooLarge => "TooLarge",
+        ProtoError.Wire(w) => wire_name(&w),
         ProtoError.OutOfMemory => "OutOfMemory",
+    }
+    s
+}
+
+// The name of a std.wire error, in the words of the protocol's own
+// errors where one fits (logs and disconnect reasons).
+fn wire_name(e: &Error) []u8 {
+    let s: []u8 = match *e {
+        Error.Truncated(_) => "Truncated",
+        Error.TooLong(_) => "TooLarge",
+        Error.TooShort(_) => "OutOfRange",
+        Error.Negative(_) => "OutOfRange",
+        Error.VarIntTooLong(_) => "VarIntTooLong",
+        Error.BadUtf8(_) => "InvalidUtf8",
+        Error.BadBool(_) => "OutOfRange",
+        Error.BadEnum(_) => "OutOfRange",
+        Error.UnknownId(_) => "UnknownPacket",
+        Error.Invalid(_) => "OutOfRange",
+        Error.Missing(_) => "OutOfRange",
+        Error.TrailingBytes(_) => "TrailingBytes",
+        Error.OutOfMemory => "OutOfMemory",
     }
     s
 }
