@@ -522,6 +522,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends).
+- **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
+  inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
+  `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
+  i64` print).
 - **`String` inside another value in a pattern or `==`** (D-1829 (1), (2)): `Some("x")` on a `?String` is T016,
   `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8

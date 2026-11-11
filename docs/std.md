@@ -119,7 +119,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 
 Printing: `io.println(&mut env.stdout(), "{} = {}", k, v)?` and `io.print(..)` format like `fmt` (checked at
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
-`Stderr`) writes bytes (`"done"`) or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
+`Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
 
 ## Modules
