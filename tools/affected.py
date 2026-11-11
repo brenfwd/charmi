@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ./ci.sh's full-tier stages, in its order, then the --bootstrap tier's two parts: `bootstrap` (the chain's HEAD
 # charmc builds stage 2, which must equal it) and `bootstrap_full` (stage 3 and the stage-2 corpus: both implied by
 # `bootstrap` plus a deterministic charmc and the full tier's corpus stage, so only their own inputs select them).
-CI_STAGES = ("corpus", "cross", "static", "std", "std_opt", "examples", "minecraft", "minecraft_load", "fmt", "llvm",
+CI_STAGES = ("corpus", "cache_twice", "cross", "static", "std", "std_opt", "examples", "minecraft", "minecraft_load", "fmt", "llvm",
              "lsp", "vscode", "charmc", "performance")
 BOOTSTRAP_STAGES = ("bootstrap", "bootstrap_full")
 ALL = CI_STAGES + BOOTSTRAP_STAGES
@@ -79,7 +79,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # The corpus: tests/run_tests.py, the cross corpus (tests/run), the static stage's programs, fmt's trees,
     # tests/charmc/golden.py's dumps, the language server's corpus test, the fmt performance test.
     (("tests/run/*", "tests/reject/*", "tests/test/*"),
-     ("corpus", "cross", "static", "fmt", "charmc", "lsp", "performance"), "the test corpus"),
+     ("corpus", "cache_twice", "cross", "static", "fmt", "charmc", "lsp", "performance"), "the test corpus"),
     (("tests/fmt/*",), ("fmt", "corpus", "charmc", "lsp", "performance"), "the formatter's goldens"),
     # tests/unit: the corpus stage's shards; the cross and static stages run some of its classes; the
     # performance stage its @performance tests.

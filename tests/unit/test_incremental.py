@@ -919,7 +919,6 @@ class FuzzTests(unittest.TestCase):
     """30 random edits and flag flips of a six-module package, each compile compared with the same compile
     under ``CHARMI_NO_CACHE=1`` (tests/incremental_fuzz.py; tests/perf/incremental_fuzz.py sweeps more seeds)."""
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_warm_equals_off_after_every_step(self) -> None:
         from tests import incremental_fuzz
         lab = Lab(self, None)

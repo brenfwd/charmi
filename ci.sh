@@ -595,9 +595,10 @@ else
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
-    # Phase 7c (decisions D-440) judged every case twice, the second build from the build cache (spec 8.7).  charmc
-    # has no build cache yet (D-625, backlog), so that stage compared a compile with itself; it returns with the
-    # cache (`tests/run_tests.py --cache-twice`).
+    # Phase 7c (decisions D-440), back with charmc's build cache (phase 12a; D-1478 had dropped it while charmc had
+    # none): every run, reject and test case judged twice, the second build from the build cache (spec 8.7), at -O0
+    # (plus one run case with -g): a hit must report exactly what a miss reports.
+    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py --cache-twice -j "$jobs"
     # (The cross stage started first, above.)
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,

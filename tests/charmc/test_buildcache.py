@@ -364,7 +364,8 @@ class MissTests(CacheCase):
         r1, o1 = self.compile(args + flags, outs)
         self.assertOutcome(o1, "miss", f"the build with {' '.join(flags)} after -O0", r1)
         self.assertSameResult(r1, self.uncached(args + flags, outs), f"{' '.join(flags)} and --no-cache")
-        self.assertNotEqual(r0.files["prog.ll"], r1.files["prog.ll"], f"{' '.join(flags)} made the same IR")
+        # `--emit-llvm` is the IR before LLVM's passes, the same at -O0 and -O2: the object differs.
+        self.assertNotEqual(r0.files["prog.o"], r1.files["prog.o"], f"{' '.join(flags)} made the same object")
         # Both entries stay usable.
         r2, o2 = self.compile(args, outs)
         self.assertOutcome(o2, "hit", "the -O0 build again", r2)
