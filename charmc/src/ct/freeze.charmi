@@ -145,8 +145,8 @@ pub fn freeze(fz: &mut Freezer, v: Value, ty: TypeId) Abort!Value {
             freeze_slice(fz, s, et)
         },
         Value.Ptr(p) => {
-            if p.obj == NONE { return Ok(v) }
-            if fz.vs.obj(p.obj).has_data {
+            let Some(o) = p.obj else { return Ok(v) }
+            if fz.vs.obj(o).has_data {
                 error_s(
                     fz,
                     "a raw pointer computed at compile time cannot be used at run time, even one into a string literal",
@@ -243,7 +243,8 @@ fn freeze_ref(fz: &mut Freezer, r: VRef, pointee: TypeId) Abort!Value {
 }
 
 fn freeze_slice(fz: &mut Freezer, s: VSlice, elem: TypeId) Abort!Value {
-    let o = fz.vs.obj(s.obj)
+    let Some(so) = s.obj else { return Ok(Value.Slice(s)) }  // empty, of nothing
+    let o = fz.vs.obj(so)
     if o.has_data {
         if s.start == 0 and s.length == o.data_len as i64 {
             return Ok(Value.Slice(VSlice { obj: s.obj, path: ROOT, start: 0, length: s.length }))
@@ -270,8 +271,8 @@ fn freeze_slice(fz: &mut Freezer, s: VSlice, elem: TypeId) Abort!Value {
     if o.kind == value.KIND_STATIC and s.path.len == 0 and s.start == 0 and full {
         return Ok(Value.Slice(VSlice { obj: s.obj, path: ROOT, start: 0, length: s.length }))
     }
-    if not check_obj(fz, s.obj)? { return Ok(Value.Void) }
-    match find(fz, s.obj, s.path, s.start, s.length) {
+    if not check_obj(fz, so)? { return Ok(Value.Void) }
+    match find(fz, so, s.path, s.start, s.length) {
         Some(c) => return Ok(Value.Slice(VSlice {
             obj: c,
             path: ROOT,
@@ -280,11 +281,11 @@ fn freeze_slice(fz: &mut Freezer, s: VSlice, elem: TypeId) Abort!Value {
         })),
         None => {},
     }
-    let arr = memory.peek_quiet(fz.vs, s.obj, s.path)?
+    let arr = memory.peek_quiet(fz.vs, so, s.path)?
     let aty = fz.ts.array(elem, u64.try_from(s.length) ?? 0)?
     let st = memory.static_object(fz.ds, fz.vs, aty, Value.Uninit)?
     fz.memo.push(FreezeKey {
-        obj: s.obj,
+        obj: so,
         path: s.path,
         start: s.start,
         length: s.length,
@@ -299,7 +300,7 @@ fn freeze_slice(fz: &mut Freezer, s: VSlice, elem: TypeId) Abort!Value {
             _ => Value.Uninit,
         }
         if x is Value.Uninit {
-            uninit_error(fz, s.obj)?
+            uninit_error(fz, so)?
             return Ok(Value.Void)
         }
         let c = memory.copy_value(fz.vs, fz.ts, x)?
@@ -357,7 +358,7 @@ fn reaches_in(
                 work.push(Item { v: vs.enum_of(e).payload, behind: it.behind })?
             },
             Value.Ref(r) => { visit_static(vs, r.obj, seen, work)? },
-            Value.Slice(s) => { visit_static(vs, s.obj, seen, work)? },
+            Value.Slice(s) => { if s.obj is Some(o) { visit_static(vs, o, seen, work)? } },
             _ => {},
         }
     }
@@ -489,7 +490,14 @@ pub const Hx = struct {
     pub h: &mut Hir,
 }
 
-fn mo(o: ObjId) Opaque { Opaque { kind: OPAQUE_MEMOBJECT, i: o } }
+/// The `HStatic` handle of object `o`.
+pub fn mo(o: ObjId) Opaque { Opaque { kind: OPAQUE_MEMOBJECT, i: o as u32 } }
+
+/// The object an `HStatic` handle names (`None`: not a memory object).
+pub fn obj_of(o: Opaque) ?ObjId {
+    if o.kind != OPAQUE_MEMOBJECT { return None }
+    ObjId.try_from(o.i)
+}
 
 /// The `HStrLit` of the bytes of `o` (a string object), with all its
 /// origins (D-169).
@@ -628,7 +636,7 @@ pub fn to_hir(hx: &mut Hx, v: Value, ty: TypeId, span: Span, consts_static: bool
             // the element type, in `VectorExtra.Lanes` (the comptime
             // arena does not outlive the evaluation).
             let r = match v {
-                Value.Vector(i) => *hx.vs.vectors.get(i as usize)?,
+                Value.Vector(i) => *hx.vs.vectors.get(i)?,
                 _ => return Err(Abort.Internal),
             }
             var ids = List(u32).init(hx.ds.alloc())
@@ -688,23 +696,24 @@ pub fn to_hir(hx: &mut Hx, v: Value, ty: TypeId, span: Span, consts_static: bool
         },
         Ty.Slice(_) => {
             let Value.Slice(s) = v else { return Err(Abort.Internal) }
-            let r = hx.vs.obj(s.obj)
+            let so = s.obj?
+            let r = hx.vs.obj(so)
             if r.has_data {
                 let at = hx.ts.array(types.U8, r.data_len as u64)?
                 let rt = hx.ts.ref_to(at, false)?
-                let lit = str_lit_hir(hx, rt, span, s.obj)?
+                let lit = str_lit_hir(hx, rt, span, so)?
                 let ms = hir.HMakeSlice { ptr: lit, start: s.start, length: s.length }
                 return hx.h.add_expr(ty, span, HExprKind.MakeSlice(ms))
             }
             if hx.ts.kind(r.ty) is Ty.Array(_) {
                 let rt = hx.ts.ref_to(r.ty, false)?
                 let arr = hx.h.add_expr(rt, span, HExprKind.Static(hir.HStatic {
-                    obj: mo(s.obj)
+                    obj: mo(so)
                 }))?
                 let ms = hir.HMakeSlice { ptr: arr, start: s.start, length: s.length }
                 return hx.h.add_expr(ty, span, HExprKind.MakeSlice(ms))
             }
-            return hx.h.add_expr(ty, span, HExprKind.Static(hir.HStatic { obj: mo(s.obj) }))
+            return hx.h.add_expr(ty, span, HExprKind.Static(hir.HStatic { obj: mo(so) }))
         },
         _ => {},
     }

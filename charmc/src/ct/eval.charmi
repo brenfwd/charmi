@@ -115,6 +115,12 @@ pub const Binding = struct {
     pub obj: ObjId,
 }
 
+/// A `@recursive(max_depth)` function's live calls (`Ev.active`).
+pub const Active = struct {
+    pub f: FnId,
+    pub depth: u32,
+}
+
 /// A comptime local and its current value (`ev_type_expr`'s binds).
 pub const LocalValue = struct {
     pub local: LocalId,
@@ -142,7 +148,7 @@ pub const Evaluator = linear struct {
     pub objs: List(ObjId),
     pub defers: List(Defer),
     /// Live activations of each `@recursive` function: (fn, count).
-    pub active: List(Binding),
+    pub active: List(Active),
     pub flow: u8,
     pub flow_target: ExprId,
     pub flow_value: Value,
@@ -163,7 +169,7 @@ pub const Evaluator = linear struct {
             binds: List(Binding).init(alloc),
             objs: List(ObjId).init(alloc),
             defers: List(Defer).init(alloc),
-            active: List(Binding).init(alloc),
+            active: List(Active).init(alloc),
             flow: FLOW_NONE,
             flow_target: NONE,
             flow_value: Value.Void,
@@ -1222,7 +1228,7 @@ fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
             cx.ev.flow_error = r.error_exit
             Ok(Value.Void)
         },
-        HExprKind.Static(st) => Ok(ev_static(cx, x, st)),
+        HExprKind.Static(st) => ev_static(cx, x, st),
         HExprKind.ComptimeBuiltin(b) => ev_builtin(cx, x, b),
         HExprKind.TypeValue(t) => Ok(Value.Type(t.value)),
         HExprKind.TypeExpr(t) => ev_type_expr(cx, e, t),
@@ -1528,16 +1534,16 @@ fn type_expr_binds(
 
 /// A frozen constant: a slice over, or a reference to, its static object
 /// (`HStatic.obj` is the object's id).
-fn ev_static(cx: &mut Cx, x: &HExpr, st: hir.HStatic) Value {
-    let o = st.obj.i
+fn ev_static(cx: &mut Cx, x: &HExpr, st: hir.HStatic) Abort!Value {
+    let o = ObjId.try_from(st.obj.i)?
     if is_slice_ty(cx, x.ty) {
         let n: i64 = match cx.ts.kind(cx.ev.vals.obj(o).ty) {
             Ty.Array(a) => i64.try_from(a.length) ?? 0,
             _ => 0,
         }
-        return Value.Slice(VSlice { obj: o, path: ROOT, start: 0, length: n })
+        return Ok(Value.Slice(VSlice { obj: Some(o), path: ROOT, start: 0, length: n }))
     }
-    Value.Ref(VRef { obj: o, path: ROOT, mut_: false })
+    Ok(Value.Ref(VRef { obj: o, path: ROOT, mut_: false }))
 }
 
 fn ev_view(cx: &mut Cx, sp: Span) Abort!Value {
@@ -1658,9 +1664,10 @@ pub fn place(cx: &mut Cx, e: ExprId) Abort!?(ObjId, Path) {
                 if flowing(cx) { return Ok(None) }
                 let Value.Slice(sl) = s else { return Err(Abort.Internal) }
                 let k = index_ok(cx, int_of(i), sl.length, base.ty, Some(isp))? ?? return Ok(None)
-                if not check_alive(cx, sl.obj, Some(x.span))? { return Ok(None) }
+                let o = sl.obj?
+                if not check_alive(cx, o, Some(x.span))? { return Ok(None) }
                 let p2 = cx.ev.vals.path_add(sl.path, sl.start +% k)?
-                return Ok(Some((sl.obj, p2)))
+                return Ok(Some((o, p2)))
             }
             if hir.is_place(cx.h, cx.ts, ix.base) {
                 let (o, p) = place(cx, ix.base)? ?? return Ok(None)
@@ -1709,14 +1716,14 @@ fn plural(n: i64) []u8 { if n == 1 or n == -1 { "" } else { "s" } }
 /// The place a raw pointer dereference reaches (C009 for null, dead, freed
 /// or out-of-object pointers).
 fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
-    if p.obj == NONE {
+    let Some(o) = p.obj else {
         let m = cx.ds.text("this dereferences a null pointer")?
         _ = safety(cx, m, span, "null pointer", None)?
         return Ok(None)
     }
-    let r = cx.ev.vals.obj(p.obj)
+    let r = cx.ev.vals.obj(o)
     if not r.alive {
-        let m = dead_message(cx, p.obj)?
+        let m = dead_message(cx, o)?
         _ = safety(cx, m, span, "dangling pointer", None)?
         return Ok(None)
     }
@@ -1734,9 +1741,9 @@ fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
             _ = safety(cx, message, span, "out of its object", None)?
             return Ok(None)
         }
-        return Ok(Some((p.obj, p.path)))
+        return Ok(Some((o, p.path)))
     }
-    let target = peek(cx, p.obj, p.path, span)?
+    let target = peek(cx, o, p.path, span)?
     if flowing(cx) { return Ok(None) }
     let n: i64 = match target {
         Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
@@ -1757,7 +1764,7 @@ fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
         return Ok(None)
     }
     let p2 = cx.ev.vals.path_add(p.path, p.index)?
-    Ok(Some((p.obj, p2)))
+    Ok(Some((o, p2)))
 }
 
 /// A `&[N]T` / `[]T` value as a slice.
@@ -1787,7 +1794,7 @@ fn slice_of(cx: &mut Cx, v: Value) VSlice {
             }
             VSlice { obj: r.obj, path: r.path, start: 0, length: n }
         },
-        _ => VSlice { obj: NONE, path: ROOT, start: 0, length: 0 },
+        _ => VSlice { obj: None, path: ROOT, start: 0, length: 0 },
     }
 }
 
@@ -2072,20 +2079,20 @@ fn ev_call_indirect(cx: &mut Cx, x: &HExpr, c: hir.HCallIndirect) Abort!Value {
 }
 
 fn active_count(cx: &Cx, f: FnId) u32 {
-    for b in cx.ev.active.as_slice() { if b.local == f { return b.obj } }
+    for b in cx.ev.active.as_slice() { if b.f == f { return b.depth } }
     0
 }
 
 fn active_add(cx: &mut Cx, f: FnId, d: u32, up: bool) Abort!void {
     var i: usize = 0
     while i < cx.ev.active.len() {
-        if cx.ev.active.get_mut(i) is Some(b) and b.local == f {
-            b.obj = if up { b.obj +% d } else { b.obj -% d }
+        if cx.ev.active.get_mut(i) is Some(b) and b.f == f {
+            b.depth = if up { b.depth +% d } else { b.depth -% d }
             return Ok()
         }
         i = i +% 1
     }
-    Ok(cx.ev.active.push(Binding { local: f, obj: d })?)
+    Ok(cx.ev.active.push(Active { f: f, depth: d })?)
 }
 
 /// `ev_call_indirect` of a C function's address: C001.
@@ -2723,7 +2730,7 @@ fn values_equal(cx: &mut Cx, a: Value, b: Value, ty: TypeId) Abort!bool {
     match (a, b) {
         (Value.Type(x), Value.Type(y)) => Ok(x == y),
         (Value.Ptr(p), Value.Ptr(q)) => {
-            if p.obj == NONE or q.obj == NONE { return Ok(p.obj == NONE and q.obj == NONE) }
+            if p.obj == None or q.obj == None { return Ok(p.obj == None and q.obj == None) }
             Ok(p.obj == q.obj and cx.ev.vals.path_eq(p.path, q.path) and p.index == q.index)
         },
         (Value.Enum(x), Value.Enum(y)) => {
@@ -2792,8 +2799,8 @@ fn seq_equal(cx: &mut Cx, a: Value, b: Value, ty: TypeId) Abort!bool {
     while i < sa.length {
         let pa = cx.ev.vals.path_add(sa.path, sa.start +% i)?
         let pb = cx.ev.vals.path_add(sb.path, sb.start +% i)?
-        let va = peek(cx, sa.obj, pa, None)?
-        let vb = peek(cx, sb.obj, pb, None)?
+        let va = peek(cx, sa.obj?, pa, None)?
+        let vb = peek(cx, sb.obj?, pb, None)?
         if not values_equal(cx, va, vb, et)? { return Ok(false) }
         i = i +% 1
     }
@@ -3124,7 +3131,7 @@ fn ev_index_get(cx: &mut Cx, x: &HExpr, g: hir.HIndexGet) Abort!Value {
     if k >= 0 and k < s.length {
         let p = cx.ev.vals.path_add(s.path, s.start +% k)?
         return cx.ev.vals.enum_(x.ty, types.SOME_VARIANT as i64, Value.Ref(VRef {
-            obj: s.obj,
+            obj: s.obj?,
             path: p,
             mut_: false
         }))
@@ -3424,7 +3431,7 @@ fn match_pat(
             var sub_path = path
             match v {
                 Value.Ptr(q) => {
-                    k = if q.obj == NONE {
+                    k = if q.obj == None {
                         types.NONE_VARIANT as i64
                     } else {
                         types.SOME_VARIANT as i64
@@ -3467,18 +3474,16 @@ fn ev_match(cx: &mut Cx, x: &HExpr, m: hir.HMatch) Abort!Value {
     let (base_o, base_d) = lens(cx)
     let rm = cx.ds.get_text(m.ref_mode)
     let mode = if rm == "ref" { MODE_REF } else if rm == "mut" { MODE_MUT } else { MODE_VALUE }
-    var loc = (NONE, ROOT)
-    if rm.len == 0 and not hir.is_place(cx.h, cx.ts, m.scrutinee) {
+    let (o, path) = if rm.len == 0 and not hir.is_place(cx.h, cx.ts, m.scrutinee) {
         let v = eval(cx, m.scrutinee)?
         if flowing(cx) { return Ok(Value.Void) }
         let st = expr(cx, m.scrutinee)?.ty
         let name = cx.ds.text("a temporary")?
         let o = new_object(cx, st, v, name, Some(x.span))? ?? return Ok(Value.Void)
-        loc = (o, ROOT)
+        (o, ROOT)
     } else {
-        loc = place(cx, m.scrutinee)? ?? return Ok(Value.Void)
+        place(cx, m.scrutinee)? ?? return Ok(Value.Void)
     }
-    let (o, path) = loc
     var ai: u32 = 0
     while ai < m.arms.len {
         let a = arm(cx, run_id(cx, m.arms, ai))?
@@ -3635,8 +3640,8 @@ fn ev_for(cx: &mut Cx, e: ExprId, f: hir.HFor) Abort!Value {
         if flowing(cx) { return Ok(Value.Void) }
         return for_tokens(cx, e, f, tokens_id(tv)?)
     }
-    var holder: ObjId = NONE
-    var sl = VSlice { obj: NONE, path: ROOT, start: 0, length: 0 }
+    var holder: ?ObjId = None
+    var sl = VSlice { obj: None, path: ROOT, start: 0, length: 0 }
     var n: i64 = 0
     if k_array {
         let a = match it { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
@@ -3658,11 +3663,11 @@ fn ev_for(cx: &mut Cx, e: ExprId, f: hir.HFor) Abort!Value {
             bind_value(cx, ip, kv, Some(f.kw_span))?
         }
         if not flowing(cx) {
-            if holder != NONE {
+            if holder is Some(h) {
                 let p = cx.ev.vals.path(&[k])?
-                let v = read(cx, holder, p, Some(f.kw_span))?
+                let v = read(cx, h, p, Some(f.kw_span))?
                 bind_value(cx, f.pattern, v, Some(f.kw_span))?
-            } else if check_alive(cx, sl.obj, Some(f.kw_span))? {
+            } else if check_alive(cx, sl.obj?, Some(f.kw_span))? {
                 var binds = List(Binding2).init(cx.ds.alloc())
                 let r = for_elem(cx, f, sl, k, mode, &mut binds)
                 binds.deinit()
@@ -3675,14 +3680,14 @@ fn ev_for(cx: &mut Cx, e: ExprId, f: hir.HFor) Abort!Value {
             let r = loop_flow(cx, e)
             if r == 1 { break }
             if r == 2 {
-                if holder != NONE { kill_objects(cx, base_o -% 1) }
+                if holder != None { kill_objects(cx, base_o -% 1) }
                 return Ok(Value.Void)
             }
         }
         k = k +% 1
         if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
     }
-    if holder != NONE { kill_objects(cx, base_o -% 1) }
+    if holder != None { kill_objects(cx, base_o -% 1) }
     cx.ev.flow_value = Value.Void
     Ok(Value.Void)
 }
@@ -3696,7 +3701,7 @@ fn for_elem(
     binds: &mut List(Binding2),
 ) Abort!void {
     let p = cx.ev.vals.path_add(sl.path, sl.start +% k)?
-    if match_pat(cx, f.pattern, sl.obj, p, mode, binds)? {
+    if match_pat(cx, f.pattern, sl.obj?, p, mode, binds)? {
         bind_all(cx, binds.as_slice(), Some(f.kw_span))?
     }
     Ok()
@@ -3815,7 +3820,7 @@ fn ev_num_convert(cx: &mut Cx, x: &HExpr, c: hir.HNumConvert) Abort!Value {
 /// The bytes a `[]u8` value covers into `out` (false if a cell is not a
 /// byte).
 pub fn slice_bytes(cx: &mut Cx, v: VSlice, out: &mut List(u8)) Abort!bool {
-    let o = cx.ev.vals.obj(v.obj)
+    let o = cx.ev.vals.obj_at(v.obj)
     if o.has_data {
         var k = v.start
         while k < v.start +% v.length {
@@ -4033,23 +4038,26 @@ fn alloc(cx: &mut Cx, elem: TypeId, n: i64, span: ?Span) Abort!Value {
     Ok(Value.Ptr(VPtr { obj: o, path: ROOT, index: 0, single: false }))
 }
 
+/// The `@comptime_alloc` block `p` points to the start of.
+fn heap_block(cx: &Cx, p: VPtr) ?ObjId {
+    let o = p.obj?
+    if cx.ev.vals.obj(o).kind != value.KIND_HEAP or p.path.len != 0 or p.index != 0 { return None }
+    Some(o)
+}
+
 fn free(cx: &mut Cx, p: VPtr, span: ?Span) Abort!void {
-    let bad = p.obj == NONE or
-        cx.ev.vals.obj(p.obj).kind != value.KIND_HEAP or
-        p.path.len != 0 or
-        p.index != 0
-    if bad {
+    let Some(o) = heap_block(cx, p) else {
         let m = cx.ds.text("`@comptime_free` needs a pointer returned by `@comptime_alloc`")?
         _ = safety(cx, m, span, "not an allocation", None)?
         return Ok()
     }
-    if not cx.ev.vals.obj(p.obj).alive {
-        let m = dead_message(cx, p.obj)?
+    if not cx.ev.vals.obj(o).alive {
+        let m = dead_message(cx, o)?
         _ = safety(cx, m, span, "freed twice", None)?
         return Ok()
     }
-    release(cx, p.obj)
-    if cx.ev.vals.obj_mut(p.obj) is Some(r) {
+    release(cx, o)
+    if cx.ev.vals.obj_mut(o) is Some(r) {
         r.freed = true
     }
     Ok()
@@ -4057,26 +4065,26 @@ fn free(cx: &mut Cx, p: VPtr, span: ?Span) Abort!void {
 
 /// `@comptime_slice(p, n)`: a `[]T` over `n` written cells.
 fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
-    if p.obj == NONE {
+    let Some(o) = p.obj else {
         let m = cx.ds.text("`@comptime_slice` of a null pointer")?
         return safety(cx, m, span, "null pointer", None)
     }
-    let o = cx.ev.vals.obj(p.obj)
-    if not o.alive {
-        let m = dead_message(cx, p.obj)?
+    let r = cx.ev.vals.obj(o)
+    if not r.alive {
+        let m = dead_message(cx, o)?
         return safety(cx, m, span, "dangling pointer", None)
     }
-    if o.kind != value.KIND_HEAP {
+    if r.kind != value.KIND_HEAP {
         let m = cx.ds.mark()
         cx.ds.push("`@comptime_slice` needs a pointer into a `@comptime_alloc` block, not into ")?
-        cx.ds.push_text(o.name)?
+        cx.ds.push_text(r.name)?
         let message = cx.ds.since(m)
         let help = cx.ds.text(
             "a slice of a local or of static data is `xs[a..b]` or `&xs`; `@comptime_slice` only reaches the cells of a `@comptime_alloc` block (decisions D-138)",
         )?
         return safety(cx, message, span, "not a comptime allocation", Some(help))
     }
-    let target = peek(cx, p.obj, p.path, span)?
+    let target = peek(cx, o, p.path, span)?
     if flowing(cx) { return Ok(Value.Void) }
     var size: i64 = 1
     if not p.single {
@@ -4094,13 +4102,13 @@ fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
         cx.ds.push(" from element ")?
         push_i64(cx, p.index)?
         cx.ds.push(" leaves ")?
-        cx.ds.push_text(o.name)?
+        cx.ds.push_text(r.name)?
         cx.ds.push(", which has ")?
         push_i64(cx, size)?
         let message = cx.ds.since(m)
         return safety(cx, message, span, "out of its object", None)
     }
-    if p.single { return Ok(Value.Slice(VSlice { obj: p.obj, path: p.path, start: 0, length: n })) }
+    if p.single { return Ok(Value.Slice(VSlice { obj: o, path: p.path, start: 0, length: n })) }
     let Value.Agg(a) = target else { return Err(Abort.Internal) }
     var k = p.index
     while k < p.index +% n {
@@ -4109,14 +4117,14 @@ fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
             cx.ds.push("`@comptime_slice` covers the uninitialized element ")?
             push_i64(cx, k)?
             cx.ds.push(" of ")?
-            cx.ds.push_text(o.name)?
+            cx.ds.push_text(r.name)?
             let message = cx.ds.since(m)
             let help = cx.ds.text("write every cell before making a slice of it (decisions D-138)")?
             return safety(cx, message, span, "uninitialized", Some(help))
         }
         k = k +% 1
     }
-    Ok(Value.Slice(VSlice { obj: p.obj, path: p.path, start: p.index, length: n }))
+    Ok(Value.Slice(VSlice { obj: o, path: p.path, start: p.index, length: n }))
 }
 
 fn ev_bit_cast(cx: &mut Cx, x: &HExpr, bc: hir.HBitCast) Abort!Value {
@@ -4551,7 +4559,7 @@ fn vec_lanes(cx: &mut Cx, v: Value, out: &mut List(simdfold.Lane)) Abort!void {
 fn vec_values(cx: &mut Cx, v: Value, out: &mut List(Value)) Abort!void {
     match v {
         Value.Vector(id) => {
-            let r = *(cx.ev.vals.vectors.get(id as usize) ?? return Err(Abort.Internal))
+            let r = *(cx.ev.vals.vectors.get(id) ?? return Err(Abort.Internal))
             var i: u32 = 0
             while i < r.len {
                 let c = *(cx.ev.vals.cells.get((r.start +% i) as usize)
@@ -4592,7 +4600,7 @@ fn lanes_vector(cx: &mut Cx, ty: TypeId, lanes: []simdfold.Lane) Abort!Value {
 
 fn vector_type_of(cx: &Cx, v: Value) TypeId {
     match v {
-        Value.Vector(id) => match cx.ev.vals.vectors.get(id as usize) {
+        Value.Vector(id) => match cx.ev.vals.vectors.get(id) {
             Some(r) => r.ty,
             None => types.VOID,
         },
@@ -5006,13 +5014,14 @@ fn vector_load(cx: &mut Cx, x: &HExpr, op: []u8, xs: Value, at: Value) Abort!Val
         let message = cx.ds.since(m)
         return safety_s(cx, message, Some(x.span), "out of bounds", None)
     }
-    if not check_alive(cx, s.obj, Some(x.span))? { return Ok(Value.Void) }
+    let so = s.obj?
+    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
     var ls = List(Value).init(cx.ds.alloc())
     defer ls.deinit()
     var k: i64 = 0
     while k < n {
         let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
-        let v = read(cx, s.obj, p, Some(x.span))?
+        let v = read(cx, so, p, Some(x.span))?
         if flowing(cx) {
             return Ok(Value.Void)
         }
@@ -5056,12 +5065,13 @@ fn store_in(cx: &mut Cx, x: &HExpr, op: []u8, s: VSlice, at: i64, ls: []Value) A
         let message = cx.ds.since(m)
         return safety_s(cx, message, Some(x.span), "out of bounds", None)
     }
-    if not check_alive(cx, s.obj, Some(x.span))? { return Ok(Value.Void) }
+    let so = s.obj?
+    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
     var k: i64 = 0
     while k < n {
         let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
         let lv = *(ls.get(usize.try_from(k) ?? 0) ?? return Err(Abort.Internal))
-        write(cx, s.obj, p, lv, Some(x.span))?
+        write(cx, so, p, lv, Some(x.span))?
         if flowing(cx) { return Ok(Value.Void) }
         k = k +% 1
     }
@@ -5317,7 +5327,7 @@ fn repeat_in(
     while q < seqs.len() {
         let sq = *(seqs.get(q) ?? return Err(Abort.Internal))
         let el = run_id(cx, p.elems, u32.try_from(q) ?? 0)
-        if not check_alive(cx, sq.obj, Some(p.open_span))? or
+        if not check_alive(cx, sq.obj?, Some(p.open_span))? or
             not bind(cx, el, Value.Void, Some(p.open_span))? {
             return Ok(false)
         }
@@ -5331,7 +5341,7 @@ fn repeat_in(
         while q2 < seqs.len() {
             let sl = *(seqs.get(q2) ?? return Err(Abort.Internal))
             let path = cx.ev.vals.path_add(sl.path, sl.start +% i)?
-            let val = read(cx, sl.obj, path, Some(p.open_span))?
+            let val = read(cx, sl.obj?, path, Some(p.open_span))?
             if flowing(cx) {
                 return Ok(false)
             }
