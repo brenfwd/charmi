@@ -490,7 +490,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - `Shared(&T)` cannot be made: `new` / `try_new` are B004 inside std (the result would borrow `alloc` and `x`),
   reported at std/sync.charmi, not at the call.  `Shared(T)` is for owned values; a user-facing message would need
   the B004 report to move to the call of a std function.
-- Migration (phase B, next wave, no seed needed: the API is plain std): charmc's `heap.page()` scratch containers
-  that have an allocator in reach (charmc study 3.10: 395 sites), std's 30, the 79 `List(u8).init(out.alloc)`-like
-  sites to `new_like()` where the receiver has the same type, and examples/minecraft broadcasts (`to_viewers`,
-  chunk sends) encoded once into a `Shared(List(u8))`, with tests/minecraft/test_load.py RSS before/after.
+- Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
+  item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
+  type (cosmetic, no codemod yet).
