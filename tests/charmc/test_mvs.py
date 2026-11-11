@@ -332,8 +332,232 @@ class LockTests(MvsCase):
             f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D018]: `charmi.lock` records an older tag", r.stderr)
+        self.assertIn("error[D018]: `charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
         self.assertIn("run `charmi fetch`", r.stderr)
+
+
+def manifest_with(name: str, version: str, requires: dict[str, str]) -> dict[str, str]:
+    deps = "".join(f'{k} = "{v}"\n' for k, v in requires.items())
+    toml = f'[package]\nname = "{name}"\nversion = "{version}"\n'
+    if deps:
+        toml += "\n[dependencies]\n" + deps
+    return {"charmi.toml": toml, f"src/{name}.charmi": "pub fn f() i32 { 1 }\n"}
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class ReviewFixTests(MvsCase):
+    """Regressions of the 12g correctness, security and ergonomics reviews."""
+
+    def test_update_reads_the_manifest_of_the_tag_it_moves_to(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}})
+        a = self.package("a", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        a.commit(manifest_with("a", "1.1.0", {"lib": self.req("lib", "v1.2.0")}), "1.1", "v1.1.0")
+        a.push()
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "lib": "v1.2.0"})
+        self.assertEqual(self.charmi("fetch", "--locked", cwd=app).returncode, 0)
+
+    def test_a_locked_higher_tag_brings_its_requirements(self) -> None:
+        # the lock holds a v1.1.0 (whose manifest needs lib v1.2); the root still asks v1.0: the floor is walked
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}})
+        a = self.package("a", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        a.commit(manifest_with("a", "1.1.0", {"lib": self.req("lib", "v1.2.0")}), "1.1", "v1.1.0")
+        a.push()
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "lib": "v1.2.0"})
+
+    def test_a_pre_release_and_a_release_requirement_clash(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.1.0-rc1": {}, "v1.2.0": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.2.0")}})
+        app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.1.0-rc1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D019]", r.stderr)
+        self.assertIn("is required as the pre-release v1.1.0-rc1 and as v1.2.0", r.stderr)
+        self.assertIn("`app -> lib` needs exactly v1.1.0-rc1", r.stderr)
+        self.assertNotIn("D018", r.stderr)
+
+    def test_a_pre_release_requirement_above_a_release_one_does_not_leak(self) -> None:
+        self.package("lib", {"v1.2.0": {}, "v1.2.3-rc1": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.2.0")}})
+        app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.2.3-rc1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D019]", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+
+    def test_the_lock_of_another_repository_is_not_a_floor(self) -> None:
+        for name in ("one", "two"):  # two repositories of one package, `lib`
+            repo = gitrepo.Repo(self.repos, name)
+            for tag in ("v1.0.0", "v1.5.0"):
+                repo.commit(manifest_with("lib", tag[1:], {}), tag, tag)
+            repo.push()
+            self.remotes[name] = repo
+        app = self.app({"lib": self.req("one", "v1.5.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.5.0"})
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nlib = "{self.req("two", "v1.0")}"\n')
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.0.0"})  # not the other repository's v1.5.0
+
+    def test_a_locked_tag_that_was_deleted_is_not_kept(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"lib": self.req("lib", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.1.0"})
+        gitrepo.git(repo.work, "tag", "-d", "v1.1.0")
+        repo.push()
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.0.0"})
+
+    def test_leading_zeros_are_not_versions(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        repo.commit({"N": "1"}, "z", "v01.7.0")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v01.0")})
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D004]", r.stderr)
+        app2 = self.app({"lib": self.req("lib", "v1.0")}, "app2")
+        r = self.charmi("fetch", cwd=app2)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app2), {"lib": "v1.0.0"})
+
+    def test_a_deeply_nested_manifest_is_a_diagnostic_not_a_crash(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        deep = '[package]\nname = "lib"\nversion = "1.0.1"\nx = ' + "[" * 5000 + "]" * 5000 + "\n"
+        repo.commit({"charmi.toml": deep, "src/lib.charmi": "pub fn f() i32 { 1 }\n"}, "deep", "v1.0.1")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v1.0.1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("internal compiler error", r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("nested too deeply", r.stderr)
+
+    def test_an_oversized_manifest_is_refused(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        big = '[package]\nname = "lib"\nversion = "1.0.1"\n# ' + "x" * 1100000 + "\n"
+        repo.commit({"charmi.toml": big, "src/lib.charmi": "pub fn f() i32 { 1 }\n"}, "big", "v1.0.1")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v1.0.1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is larger than 1 MiB", r.stderr)
+
+    def test_ssh_never_prompts(self) -> None:
+        fake = os.path.join(self.tmp, "fakessh")
+        os.makedirs(fake)
+        log = os.path.join(self.tmp, "ssh-args")
+        script = os.path.join(fake, "ssh")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\necho \"$@\" >> {log}\nexit 255\n")
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        app = self.app({"lib": "ssh://git@example.invalid/x/lib.git@v1.0"})
+        r = self.charmi("fetch", cwd=app, path_dir=fake)
+        self.assertEqual(r.returncode, 1)
+        with open(log, encoding="utf-8") as f:
+            args = f.read()
+        self.assertIn("BatchMode=yes", args)
+        self.assertIn("ConnectTimeout=", args)
+        self.assertIn("without your git configuration", r.stderr)
+
+    def test_two_majors_name_both_requirers_the_tags_and_the_entry(self) -> None:
+        self.package("http", {"v1.4.0": {}, "v2.0.0": {}})
+        self.package("client", {"v1.0.0": {"http": self.req("http", "v2.0.0")}})
+        app = self.app({"http": self.req("http", "v1.4.0"), "client": self.req("client", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("two major versions of", r.stderr)
+        self.assertIn("are required (v1 and v2)", r.stderr)
+        self.assertIn("the repository has: v1.4.0, v2.0.0", r.stderr)
+        self.assertIn("change `http` to the other's major", r.stderr)
+        self.assertIn("charmi.toml:", r.stderr)
+
+    def test_a_major_above_the_newest_says_what_the_newest_is(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.4.2": {}})
+        app = self.app({"http": self.req("http", "v2.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("the newest release is v1.4.2, so `v2` is too high: ask for `@v1` or lower", r.stderr)
+        app = self.app({"http": self.req("http", "v1.9")}, "app2")
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("the newest `v1` release is v1.4.2", r.stderr)
+
+    def test_a_requirement_behind_a_pinned_dependency_names_the_line_to_add(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.2.0": {}})
+        client = self.package("client", {"v1.0.0": {"http": self.req("http", "v1.2.0")}})
+        app = self.app({"client": f'PLACEHOLDER'})
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nclient = {{ git = "{client.url}", tag = "v1.0.0" }}\n')
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D018]", r.stderr)
+        self.assertIn("pinned to a tag, revision or branch", r.stderr)
+        self.assertIn(f'`http = "{self.remotes["http"].url}@v1.2.0"`', r.stderr)
+        self.assertIn("charmi.toml:", r.stderr)
+        self.assertNotIn("D-2054", r.stderr)
+
+    def test_a_stale_lock_says_what_it_has(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
+        r = self.charmi("check", cwd=app)
+        self.assertIn("`charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
+
+    def test_fetch_locked_says_the_lock_is_up_to_date(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("fetch", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "charmi.lock is up to date (1 package)\n")
+
+    def test_update_notes_that_the_manifest_keeps_the_old_minimum(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        repo.commit({"N": "1"}, "n", "v1.1.0")
+        repo.push()
+        r = self.charmi("update", cwd=app)
+        self.assertIn("note: `charmi update` moves `charmi.lock` only", r.stderr)
+
+    def test_a_branch_in_the_string_form_points_at_the_table_form(self) -> None:
+        app = self.app({"http": "github.com/foo/http@main"})
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('`{ git = "URL", branch = "main" }`', r.stderr)
+
+    def test_an_unreachable_repository_puts_the_first_git_line_in_the_message(self) -> None:
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "nowhere.git") + "@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        first = [l for l in r.stderr.splitlines() if l.startswith("error[D009]")][0]
+        self.assertNotIn(" / ", first)
+
+    def test_add_says_when_it_replaces_an_entry(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v2.0.0": {}})
+        app = self.app({"http": self.req("http", "v2.0.0")})
+        r = self.charmi("add", self.remotes["http"].url, "--tag", "v1.0.0", cwd=app)
+        self.assertIn("Replacing", r.stderr + r.stdout)
+        self.assertIn("v2.0.0", r.stderr + r.stdout)
+
+    def test_add_refuses_a_ref_that_looks_like_an_option(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({})
+        r = self.charmi("add", self.remotes["http"].url, "--tag", "--upload-pack=x", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":

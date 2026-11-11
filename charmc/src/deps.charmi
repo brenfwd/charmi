@@ -180,8 +180,19 @@ pub fn git_env(env: &Env, out: &mut List(u8)) Abort!void {
         put(out, "\x00")?
     }
     put(out, "GIT_CONFIG_NOSYSTEM=1\x00GIT_CONFIG_GLOBAL=/dev/null\x00GIT_TERMINAL_PROMPT=0\x00")?
+    // git older than 2.32 ignores GIT_CONFIG_GLOBAL: the XDG file is dropped too.
+    put(out, "XDG_CONFIG_HOME=/dev/null\x00")?
+    // ssh never asks on the terminal (a prompt would hang a build), and a dead host fails in seconds.
+    put(out, "GIT_SSH_COMMAND=")?
+    put(out, GIT_SSH)?
+    put(out, "\x00")?
     put(out, "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh\x00LC_ALL=C\x00")
 }
+
+const GIT_SSH: []u8 =
+    "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+/// What one git run may print: more is a failure (a hostile repository cannot fill the memory).
+const GIT_OUT_MAX: usize = 67108864
 
 fn words(buf: []u8, out: &mut List([]u8)) Abort!void {
     var i: usize = 0
@@ -194,13 +205,15 @@ fn words(buf: []u8, out: &mut List([]u8)) Abort!void {
     Ok()
 }
 
-fn drain_out(r: &mut process.ChildStdout, out: &mut List(u8)) {
+/// Reads the child's output into `out`; false when it printed more than GIT_OUT_MAX (the rest is dropped).
+fn drain_out(r: &mut process.ChildStdout, out: &mut List(u8)) bool {
     var buf: [8192]u8 = [0u8] ** 8192
     loop {
-        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
-        if n == 0 { return }
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return true }
+        if n == 0 { return true }
         let s: []u8 = &buf
-        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+        if out.len() +% n > GIT_OUT_MAX { return false }
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return true }
     }
 }
 
@@ -217,9 +230,44 @@ fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
 /// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
 pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
+    run_git_with(env, "", args, cwd, out, why)
+}
+
+/// Runs `git ARGS` on the bare repository `mirror` of the package cache: `--git-dir` names it, so a mirror that is
+/// not a repository fails instead of git finding a repository above it.
+pub fn run_git_in_mirror(
+    env: &Env,
+    args: []u8,
+    mirror: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var pre = List(u8).init(out.alloc)
+    defer pre.deinit()
+    put(&mut pre, "--git-dir\x00")?
+    put(&mut pre, mirror)?
+    put(&mut pre, "\x00")?
+    run_git_with(env, pre.as_slice(), args, "", out, why)
+}
+
+fn run_git_with(
+    env: &Env,
+    pre: []u8,
+    args: []u8,
+    cwd: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
     var cmdb = List(u8).init(out.alloc)
     defer cmdb.deinit()
+    // Options before the command: the objects of a repository are checked on fetch (a malformed one is refused),
+    // and a stalled http transfer ends after a minute.
     put(&mut cmdb, "git\x00-c\x00gc.auto=0\x00-c\x00core.autocrlf=false\x00")?
+    put(
+        &mut cmdb,
+        "-c\x00transfer.fsckObjects=true\x00-c\x00http.lowSpeedLimit=1000\x00-c\x00http.lowSpeedTime=60\x00",
+    )?
+    put(&mut cmdb, pre)?
     put(&mut cmdb, args)?
     var envb = List(u8).init(out.alloc)
     defer envb.deinit()
@@ -240,12 +288,13 @@ pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut L
     defer err.deinit()
     let first = sub(args, 0, mem.index_of(u8, args, 0) ?? args.len)
     var result = Git.Ok
+    var too_big = false
     match env.spawner().spawn(heap.page(), &c) {
         Ok(ch) => {
             var child = ch
             if child.take_stdout() is Some(o) {
                 var so = o
-                drain_out(&mut so, out)
+                if not drain_out(&mut so, out) { too_big = true }
                 let _ = so.close()
             }
             if child.take_stderr() is Some(e) {
@@ -257,7 +306,12 @@ pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut L
                 Ok(ExitStatus.Exited(n)) => n == 0,
                 _ => false,
             }
-            if not good {
+            if too_big {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` printed more than 64 MiB (refused)")?
+                result = Git.Fail
+            } else if not good {
                 put(why, "`git ")?
                 put(why, first)?
                 put(why, "` failed: ")?
@@ -416,7 +470,7 @@ pub fn update_mirror(
         put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
         put(&mut args, url)?
         put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
-        g = run_git(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
+        g = run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
         if not is_ok(g) and created { remove_tree(env, mirror.as_slice())? }
     }
     args.deinit()
@@ -454,7 +508,7 @@ pub fn existing_mirror(
 fn git1(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
     var why = List(u8).init(out.alloc)
     defer why.deinit()
-    let g = run_git(env, args, cwd, out, &mut why)?
+    let g = run_git_in_mirror(env, args, cwd, out, &mut why)?
     Ok(is_ok(g))
 }
 
@@ -597,7 +651,7 @@ pub fn resolve_ref(
         put(&mut a, "for-each-ref\x00--count=1\x00--format=%(refname)\x00--contains\x00")?
         put(&mut a, commit.as_slice())?
         put(&mut a, "\x00refs/heads\x00refs/tags\x00")?
-        let g = run_git(env, a.as_slice(), mirror, &mut o, why)?
+        let g = run_git_in_mirror(env, a.as_slice(), mirror, &mut o, why)?
         if not is_ok(g) {
             return Ok(g)
         }
@@ -924,7 +978,7 @@ pub fn make_tree(
     put(&mut a, "ls-tree\x00-r\x00-z\x00--full-tree\x00")?
     put(&mut a, commit)?
     put(&mut a, "\x00")?
-    let g = run_git(env, a.as_slice(), mirror, &mut raw, why)?
+    let g = run_git_in_mirror(env, a.as_slice(), mirror, &mut raw, why)?
     if not is_ok(g) {
         return Ok(g)
     }
@@ -2322,7 +2376,7 @@ fn select_spec(
         return Ok(false)
     }
     let have = tag ?? {
-        stale_lock(ds, r, req, "has no entry for it")?
+        stale_lock(ds, sp, r, req, "has no entry for it")?
         return Ok(false)
     }
     var wb = List(u8).init(ds.alloc())
@@ -2333,7 +2387,7 @@ fn select_spec(
     put(&mut hb, ds.get_text(have))?
     let wv = mvs.parse_req(wb.as_slice()) ?? return Ok(true)
     let hv = mvs.parse_tag(hb.as_slice()) ?? {
-        stale_lock(ds, r, req, "records a tag that is not a version")?
+        stale_lock(ds, sp, r, req, "records a tag that is not a version")?
         return Ok(false)
     }
     if hv.major != wv.major {
@@ -2361,59 +2415,80 @@ fn select_spec(
     }
     let ok = if wv.pre.len != 0 { mvs.cmp(hv, wv) == 0 } else { mvs.cmp(hv, wv) >= 0 }
     if not ok {
-        let why: []u8 = if r.fetch {
-            "needs a version that only a requirement behind a pinned dependency asked for"
-        } else {
-            "records an older tag"
-        }
-        stale_lock(ds, r, req, why)?
+        var why = List(u8).init(ds.alloc())
+        defer why.deinit()
+        put(&mut why, "records ")?
+        put(&mut why, hb.as_slice())?
+        put(&mut why, ", older than")?
+        stale_lock(ds, sp, r, req, why.as_slice())?
         return Ok(false)
     }
     req.spec.tag = Some(have)
     Ok(true)
 }
 
-fn stale_lock(ds: &mut Diagnostics, r: &mut Resolver, req: &Request, why: []u8) Abort!void {
+/// The span of the root manifest's entry that leads to `req` (the entry of the first package of its chain), else
+/// the requirement's own.
+fn root_entry_span(sp: &SearchPath, r: &Resolver, ds: &Diagnostics, req: &Request) ?Span {
+    let chain = chain_of_req(r, req)
+    let first = *(chain.get(1) ?? return req.spec.span)
+    let m = sp.manifests.get(r.manifest as usize) ?? return req.spec.span
+    for d in m.dependencies.as_slice() {
+        if ds.text_eq(d.name, first) { return d.span ?? req.spec.span }
+    }
+    req.spec.span
+}
+
+fn stale_lock(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    why: []u8,
+) Abort!void {
     let m = ds.mark()
-    if r.fetch {
-        ds.push("the requirement `")?
-        ds.push_text(req.spec.name)?
-        ds.push("` (")?
-        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
-        ds.push(") of `")?
+    var help = List(u8).init(ds.alloc())
+    defer help.deinit()
+    var span = req.spec.span
+    let fetching = r.fetch
+    if fetching {
+        // Only a requirement behind a pinned (`tag` / `rev` / `branch`) dependency gets here: it is not followed.
+        chain_text(ds, chain_of_req(r, req), req.spec.name)?
+        ds.push(" asks for `")?
         ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
-        ds.push("` was not seen when the versions were chosen")?
+        ds.push("@")?
+        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
+        ds.push("`, behind a dependency that is pinned to a tag, revision or branch")?
+        span = root_entry_span(sp, r, ds, req)
+        put(&mut help, "name it in the root `[dependencies]` too: `")?
+        put(&mut help, ds.get_text(req.spec.name))?
+        put(&mut help, " = \"")?
+        put(&mut help, ds.get_text(req.spec.git ?? diagnostics.EMPTY))?
+        put(&mut help, "@")?
+        put(&mut help, ds.get_text(req.spec.req ?? diagnostics.EMPTY))?
+        put(&mut help, "\"` (requirements behind a pinned dependency are not followed)")?
     } else {
         ds.push("`charmi.lock` ")?
         ds.push(why)?
-        ds.push(": `")?
-        ds.push_text(req.spec.name)?
-        ds.push("` asks for ")?
+        ds.push(" `")?
         ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
-        ds.push(" of `")?
+        ds.push("`: `")?
+        ds.push_text(req.spec.name)?
+        ds.push("` of `")?
         ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
-        ds.push("`")?
+        ds.push("` needs it")?
+        put(
+            &mut help,
+            "run `charmi fetch` to choose the versions again and write `charmi.lock` (D-2054)",
+        )?
     }
     let t = ds.since(m)
     let m2 = ds.mark()
     ds.push("required by ")?
     chain_text(ds, chain_of_req(r, req), req.spec.name)?
     let n = ds.since(m2)
-    let fetching = r.fetch
-    fail(
-        r,
-        ds,
-        "D018",
-        t,
-        req.spec.span,
-        "not covered",
-        &[n],
-        if fetching {
-            "name it in the root `[dependencies]` too (a requirement behind a pinned `tag` / `rev` dependency is not walked yet, D-2054)"
-        } else {
-            "run `charmi fetch` to choose the versions again and write `charmi.lock` (D-2054)"
-        },
-    )
+    let label: []u8 = if fetching { "pinned here" } else { "not covered" }
+    fail(r, ds, "D018", t, span, label, &[n], help.as_slice())
 }
 
 fn resolve_request(
@@ -4377,6 +4452,11 @@ pub fn fetch_here(
     if moved.len() > 0 {
         var e = env.stderr()
         let _ = e.write_all(moved.as_slice())
+        if is_update and moved_to_a_tag(moved.as_slice()) {
+            let _ = e.write_all(
+                "note: `charmi update` moves `charmi.lock` only; `charmi.toml` still names the minimum versions (raise a requirement to make a moved version the minimum)\n",
+            )
+        }
     }
     if not q.locked_line { return Ok(0) }
     var o = env.stdout()
@@ -4385,14 +4465,30 @@ pub fn fetch_here(
     } else {
         var line = List(u8).init(ds.alloc())
         defer line.deinit()
-        put(&mut line, "locked ")?
-        pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false)?
-        put(&mut line, if count != 1 { " packages in " } else { " package in " })?
-        put(&mut line, lpath.as_slice())?
-        put(&mut line, "\n")?
+        if locked {
+            put(&mut line, "charmi.lock is up to date (")?
+            pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false)?
+            put(&mut line, if count != 1 { " packages)\n" } else { " package)\n" })?
+        } else {
+            put(&mut line, "locked ")?
+            pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false)?
+            put(&mut line, if count != 1 { " packages in " } else { " package in " })?
+            put(&mut line, lpath.as_slice())?
+            put(&mut line, "\n")?
+        }
         let _ = o.write_all(line.as_slice())
     }
     Ok(0)
+}
+
+/// Whether a line of `charmi update`'s report ends at a version tag (`-> v1.4.0 (abc1234)`).
+fn moved_to_a_tag(report: []u8) bool {
+    var i: usize = 0
+    while i +% 4 <= report.len {
+        if sub(report, i, i +% 4) == "-> v" { return true }
+        i = i +% 1
+    }
+    false
 }
 
 // A locked package's ref as `charmi update` prints it: the tag, the branch,
