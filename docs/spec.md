@@ -1578,7 +1578,7 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
 - [ ] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, the repository URL as identity (reverse-DNS form for flags and audit) used through short local names, `vendor`, `--locked`.
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
-- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
+- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test` (docs/checklists/phase12i-watch-bench.md, D-2066).  Unit 1: `charmi watch [CMD ARGS...]` repeats `check` (the default), `build`, `run`, `test` or `fmt` when a file under the package's directory changes (not `target/`, `.git/`, hidden or editors' temporary files); a run starts after 100 ms without changes; a change cancels a `run` / `test` in progress (the program too) and restarts it; polling, at most 1% of a core (D-2067, D-2068).
 - [ ] 12j. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
 - [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests.
 

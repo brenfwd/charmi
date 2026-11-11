@@ -843,6 +843,15 @@ opt-level = 3           # 0, 1, 2, 3 or "s"; also debug, static, leak-check (tru
 ```
 A flag wins over the profile (`charmi build --release -O3 -g`), the profile over `[build]`; without `--profile`, `-O2` means `release` and `-Os` `small`. The build cache is keyed by the settings, not the name: two profiles with the same settings share their compiles. A dependency's profiles are ignored.
 
+**Watch** (D-2067): `charmi watch` runs `charmi check` now and again on every save; name another command with its own flags after it:
+```
+charmi watch                        # check on every save (the fastest loop)
+charmi watch test --filter parse    # the tests whose name has "parse", on every save
+charmi watch run -- --port 8080     # restart the server on every save (the old one is stopped)
+charmi watch --no-clear -q build    # watch's own options go before the command
+```
+It watches every file under the package's directory (the nearest charmi.toml; `src/`, `tests/`, the manifest, embedded files) but not `target/`, `.git/`, hidden files or editors' temporary files (`*~`, `.#*`, `*.swp`). A burst of saves gives one run (100 ms quiet first); a save while `run` or `test` is running stops it and starts again, while `check`, `build` and `fmt` finish first. It prints `[Running charmi test]` before each run and `Waiting for changes...` after it, on stderr (`-q`: neither); Ctrl-C stops it and the program it runs. Do not redirect its output into a file inside the package (that file's changes start new runs): write it to `target/` or elsewhere.
+
 **Dependencies** (charmi.toml's `[dependencies]` is edited for you; comments and other lines are kept):
 ```
 charmi add ../util                      # util = { path = "../util" }  (the name is util's [package] name)

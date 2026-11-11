@@ -772,3 +772,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
+
+### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068; owner: 12i unit 2 unless noted)
+
+- **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
+  /proc; on macOS only the `charmi` child is signalled, so a `charmi watch run` server keeps running after a
+  restart there.  Fix: `proc_listchildpids` (libproc) in sys.child_pids.  Reason not now: no macOS host in this
+  lane's time box.
+- **watch: native notifications on macOS** (FSEvents or kqueue): macOS polls (50 ms ticks, walks bounded at 1% of
+  a core), Linux takes inotify as a hint.  Only latency on large trees gains; measure first.
+- **watch: path dependencies and workspace members** (12e) are not watched yet; only the package's own directory.
+- **watch: killed alone (`kill PID`, SIGTERM / SIGHUP), it leaves the run's program running.**  Ctrl-C works
+  (the terminal signals the whole process group).  Fix: signal handlers that set a flag the loop reads, then
+  watch.stop; std has no signal API yet (the slice that adds `std.os.signal` owns it).  Linux alternative:
+  `PR_SET_PDEATHSIG` needs a spawn hook in std.process.
+- **watch: `.gitignore` and `--ignore GLOB`.**  A `run` whose program writes files under the package (logs, a
+  database) restarts itself on every write; documented ("write it to target/").  Honour .gitignore when a
+  reviewer or user hits it.
+- **watch: `bench`** joins the watchable commands with 12i unit 2.

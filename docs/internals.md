@@ -2941,6 +2941,16 @@ that were not given (`level_given`, `debug_given`, `static_given`, `profile_leak
 cache see only flags; `profile_of` names `target/<profile>/`, the `Finished` line and the `--json` events.
 `tree --json` (D-2026) is pkgcmd.tree's `json` mode: package_event / package_event_rest per node.
 
+`charmi watch` (D-2067, D-2068) is watch.charmi, dispatched from cli.run before the compiler's commands.  It
+spawns this executable again (sys.exe_path_into) with CMD and its arguments, and polls the root (the manifest's
+directory made absolute, so a removed package is a failed `stat`): watch.fingerprint walks it with sys.list_dir and
+sys.stat_ids (lstat) and folds path, inode, size and mtime into an order-independent sum (`ignored` names the
+skipped entries).  watch_loop starts a run once `State.last_change` is DEBOUNCE_MS old; supervise polls the child
+(`try_wait`) and the tree, and for `run` / `test` stops the child on a change (watch.stop: SIGTERM through
+sys.signal_pid to the child and the descendants read from /proc/PID/task/*/children, SIGKILL after
+KILL_AFTER_MS).  poll keeps the interval at max(POLL_MIN_MS, POLL_FACTOR x the last walk).  Tests:
+tests/charmc/test_watch.py.
+
 ## Driver and CLI
 
 ```
