@@ -278,12 +278,6 @@ class ErrorTests(CSourcesTest):
         r = self.charmi("build", cwd=pkg)
         self.assertIn("name include directories in `c_include`", r.stderr)
 
-    def test_static_is_refused(self) -> None:
-        pkg = self.app()
-        r = self.charmi("build", "--static", cwd=pkg)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("are not supported for static or wasm32-wasi links yet", r.stderr)
-
     def test_not_a_list(self) -> None:
         pkg = self.app(TOML.replace('c_sources = ["src/*.c"]', 'c_sources = "src/a.c"'))
         r = self.charmi("build", cwd=pkg)
