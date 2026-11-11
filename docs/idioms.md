@@ -532,9 +532,9 @@ fn add_time(self: &mut Self, name: u32, secs: f64) Abort!void {
 }
 ```
 
-*Awkward today:* a method cannot borrow only some fields of `self` (ergonomics #7), and fields of a linear struct
-are read-only outside its module (D-086; ergonomics #13), which pushes code towards `&mut` accessor methods that
-borrow everything.
+*Awkward today:* a method cannot borrow only some fields of `self` (ergonomics #7).  From another module, name the
+fields (`ck.ds.add(ck.ts.name(t))`): declare the ones other modules write `pub mut` (A7) instead of adding `&mut`
+accessor methods, which borrow everything.
 
 ### L5. Long-lived structs hold ids; views are short-lived
 
@@ -1092,13 +1092,31 @@ llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
 
 *Write:* an enum per choice (`Case.Upper`) or a struct of named options with a constructor for the common case.
 
-### A7. Fields of linear types: accessors for what others read
+### A7. Fields of linear types: `pub mut` for shared state, methods for invariants
 
-*Write:* fields of a linear struct are read-only outside the module (D-086); give the type `pub fn` accessors for
-what other modules need, and keep the set small.  Do not hand out `&mut self.field` from a method when the caller
-could be given the operation instead (`ds.report(..)`, not `ds.errors_mut().push(..)`).
+*Look for:* one-line accessors `pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }`; a write through an
+accessor next to a read through the field (`bc.v().dead_foreign = bc.v.dead_foreign +% 1`).
 
-*Awkward today:* see ergonomics #13 (D-086) and #7 (partial borrows): accessor methods borrow all of `self`.
+*Write:* fields of a linear struct are read-only outside the module (D-086).  When other modules may change a field
+freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `pub mut` and let them use the field
+(D-1690); keep a method when a change must keep an invariant (`list.push`, `ds.report(..)` rather than
+`ds.errors.push(..)`), and keep the field plain `pub` (or private) then.
+
+```charmi
+// before: charmc/src/sema/state.charmi (203 accessors like this one) and sema/control.charmi
+    pub ds: Diagnostics,
+    pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
+    if dead { bc.v().dead_foreign = bc.v.dead_foreign +% 1 }
+    ck.ds().add(name)                  // `ck.ds().add(ck.ts.name(t))` would be B001: the accessor borrows all of `ck`
+
+// after
+    pub mut ds: Diagnostics,
+    if dead { bc.v.dead_foreign = bc.v.dead_foreign +% 1 }   // one place, read and write
+    ck.ds.add(ck.ts.name(t))           // two disjoint fields
+```
+
+*Why:* an accessor borrows all of `self`, so it cannot be used next to any other field of the same value, and it is
+a function per field that says nothing a `pub mut` does not.
 
 ---
 
@@ -1235,7 +1253,7 @@ only for loop indexes and the parameters of tiny closures.
 | L1 | linear iff it owns something | |
 | L2 | borrow by default | |
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
-| L4 | borrow fields, find-then-mutate | #7 partial borrows; #13 D-086 |
+| L4 | borrow fields, find-then-mutate | #7 partial borrows |
 | L5 | long-lived data holds ids; views are short-lived | #6a `@noescape` |
 | L6 | the allocator you were given; no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
@@ -1273,7 +1291,7 @@ only for loop indexes and the parameters of tiny closures.
 | A4 | receivers say ownership | |
 | A5 | return values; buffers only to save allocations | |
 | A6 | option structs / enums, not `bool` positions | |
-| A7 | accessors for linear types' fields | #13 D-086 |
+| A7 | `pub mut` for shared state, methods for invariants | |
 | N1 | plain operators where proven; `+%` with a reason | |
 | N2 | prove indexes by structure | |
 | T1 | test blocks with `expect_eq` / `expect_err` | |

@@ -286,6 +286,20 @@ S007 for `is` chained with a comparison.  Recorded, not fixed:
 - Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
   hint `*e` (a general T007 help, not `is`).
 
+### Found by the 11j ergonomics review (2026-11-10)
+Fixed in the slice: S001 for module-level `pub mut const` and for `mut pub x: T` (one error each, no cascade); the L011 help for a
+consuming method on a field behind a `&mut` and the L005 help for assigning over a linear value behind a reference now name
+`mem.replace(T, &mut place, new)`; llm.md shows that idiom.  Recorded, not fixed:
+- N008 for a *write* to a private field of another module (`srv.secret = 1`) helps "declare it `pub secret`", which leads straight into
+  T005; it should say `pub mut` when the use is an assignment or a `&mut` borrow (the N008 report does not know the use today).
+- A struct pattern matched through `&mut` outside the defining module binds every field `&mut`, so naming a plain-`pub` field there is
+  T006 even when the arm only reads it (`match s { Server { stats, name } => stats.hits = stats.hits +% *name }`).  Binding the
+  non-writable fields as `&T` (per-field binding modes) would fix it; until then read `s.name` before the match.
+- `let Server { stats, ticks } = s` with `s: &mut Server` is T001 "found struct pattern" with no help; only a one-arm `match` works.
+  Irrefutable `let` patterns through references (Rust's binding modes) or a help pointing at `match`.
+- There is no `+%=`, and `+=` on an unbounded counter needs a proof (P001), so `x = x +% 1` stays the wrapping counter (11j's `after`
+  for `bc.v().dead_foreign = bc.v.dead_foreign +% 1` is `bc.v.dead_foreign = bc.v.dead_foreign +% 1`, not `+= 1`).
+
 ### Found by the 11b ergonomics review (2026-11-10)
 
 * `&[1, 2]` where `[]u32` is expected is T001 (`&[2]i32`), while `&[]` is typed from the expected slice; the hint for a non-empty
