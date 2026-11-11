@@ -256,7 +256,7 @@ fn param_bit(i: usize) u64 {
 /// them back).  `summarizing`: the dataflow runs to compute this function's
 /// summary (D-1720) and reports nothing.
 pub const Fc = linear struct {
-    pub fid: u32,
+    pub fid: cir.FnId,
     pub f: Function,
     pub alloc: Allocator,
     pub memos: TypeMemos,
@@ -322,7 +322,13 @@ pub const Fc = linear struct {
     /// The `comptime for` errors reported already (D-161).
     unrolled_seen: List(diagnostics.IterKey),
 
-    pub fn init(alloc: Allocator, fid: u32, f: Function, memos: TypeMemos, sums: List(Summary)) Fc {
+    pub fn init(
+        alloc: Allocator,
+        fid: cir.FnId,
+        f: Function,
+        memos: TypeMemos,
+        sums: List(Summary),
+    ) Fc {
         Fc {
             fid: fid,
             f: f,
@@ -4553,7 +4559,7 @@ fn summarize(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
-    fid: u32,
+    fid: cir.FnId,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -4577,19 +4583,19 @@ fn summarize(
 
 /// A loan a call kept because the callee's summary says its parameter may be
 /// stored beyond the call (for the note of a later conflict, D-1720).
-/// `slot`: the call went through a `dyn` view (`callee` unused): no body to
+/// `slot`: the call went through a `dyn` view (`callee` None): no body to
 /// name, so the note suggests the member's `@noescape` promise (D-1721).
 const Kept = struct {
     lid: u32,
-    callee: u32,
+    callee: ?cir.FnId,
     param: u32,
     slot: ?cir.ViewSlot,
 }
 
 fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void {
-    let (callee, slot): (u32, ?cir.ViewSlot) = match call.callee {
-        Callee.Fn(f) => (f, None),
-        Callee.Slot(vs) => (NONE, Some(vs)),
+    let (callee, slot): (?cir.FnId, ?cir.ViewSlot) = match call.callee {
+        Callee.Fn(f) => (Some(f), None),
+        Callee.Slot(vs) => (None, Some(vs)),
         _ => return Ok(),
     }
     let pi = u32.try_from(param) ?? return Ok()
@@ -4654,13 +4660,14 @@ fn kept_note(
     }
     let x = found ?? return Ok(None)
     if x.slot is Some(vs) { return Ok(Some(slot_kept_note(c, ts, ds, vs, x.param)?)) }
-    let g = c.func(x.callee) ?? return Ok(None)
+    let callee = x.callee ?? return Ok(None)
+    let g = c.func(callee) ?? return Ok(None)
     let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
     let pname = match c.local(g, pid) {
         Some(loc) => loc.name,
         None => None,
     }
-    let site = store_site(k, c, ts, ds, x.callee, x.param)?
+    let site = store_site(k, c, ts, ds, callee, x.param)?
     let m = ds.mark()
     ds.push("`")?
     ds.push(c.bytes(g.name))?
@@ -4730,7 +4737,7 @@ fn store_site(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
-    fid: u32,
+    fid: cir.FnId,
     param: u32,
 ) Abort!?StoreSite {
     store_site_with(c, ts, ds, &mut k.memos, &mut k.sums, fid, param)
@@ -4743,7 +4750,7 @@ fn store_site_with(
     ds: &mut Diagnostics,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
-    fid: u32,
+    fid: cir.FnId,
     param: u32,
 ) Abort!?StoreSite {
     let g = *(c.func(fid) ?? return Ok(None))
@@ -4802,7 +4809,7 @@ fn store_site_in(
 }
 
 /// The direct callees (`Callee.Fn`) of `fid`, appended to `pool`.
-fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
+fn direct_callees(c: &Cir, fid: cir.FnId, pool: &mut List(cir.FnId)) Abort!Range {
     let start = u32.try_from(pool.len())?
     let f = *c.func(fid)?
     var b: u32 = 0
@@ -4829,16 +4836,16 @@ fn direct_call_graph(
     s_start: &mut List(u32),
     s_list: &mut List(u32),
 ) Abort!void {
-    var pool = List(u32).init(alloc)
+    var pool = List(cir.FnId).init(alloc)
     errdefer pool.deinit()
     var fid: u32 = 0
     for w in wanted {
         oom(s_start.push(u32.try_from(s_list.len())?))?
         if w {
             pool.clear()
-            let _ = direct_callees(c, fid, &mut pool)?
+            let _ = direct_callees(c, cir.FnId.try_from(fid)?, &mut pool)?
             for g in pool.as_slice() {
-                if *(wanted.get(g as usize) ?? continue) { oom(s_list.push(g))? }
+                if *(wanted.get(g as usize) ?? continue) { oom(s_list.push(g.raw()))? }
             }
         }
         fid = fid +% 1
@@ -4896,7 +4903,7 @@ fn summarize_component(
     sums: &mut List(Summary),
 ) Abort!void {
     if not recursive {
-        for fid in members { summarize(c, ts, ds, fid, memos, sums)? }
+        for v in members { summarize(c, ts, ds, cir.FnId.try_from(v)?, memos, sums)? }
         return Ok()
     }
     for fid in members {
@@ -4907,7 +4914,8 @@ fn summarize_component(
     var changed = true
     while changed {
         changed = false
-        for fid in members {
+        for v in members {
+            let fid = cir.FnId.try_from(v)?
             let before = *sums.get(fid as usize)?
             summarize(c, ts, ds, fid, memos, sums)?
             let x = sums.get_mut(fid as usize)?
@@ -5010,7 +5018,7 @@ fn used_summaries(
         }
         f = f +% 1
     }
-    var pool = List(u32).init(used.alloc)
+    var pool = List(cir.FnId).init(used.alloc)
     defer pool.deinit()
     for pc in c.fn_list(prog.prechecks) {
         pool.clear()
@@ -5110,7 +5118,7 @@ fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Sum
 /// Where a promise comes from: the function's own parameter attribute, the
 /// interface member it implements, or a `fn` type it is used as.
 const Promiser = struct {
-    fid: u32,
+    fid: cir.FnId,
     mask: u64,
     iface: ?TypeId,
     member: Text,
@@ -5306,7 +5314,7 @@ pub fn check_function(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
-    fid: u32,
+    fid: cir.FnId,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -5503,7 +5511,7 @@ pub fn check_cached(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
-    fid: u32,
+    fid: cir.FnId,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -5544,7 +5552,7 @@ pub fn check_program(
 /// A function's escape summary as the language server shows it (D-1720): the
 /// summary and the mask of the parameters that can hold a reference.
 pub const FnEscape = struct {
-    pub fid: u32,
+    pub fid: cir.FnId,
     pub sum: Summary,
     pub refs: u64,
 }
@@ -5554,7 +5562,7 @@ fn escapes_of(c: &Cir, ts: &mut Types, sums: []Summary, out: &mut List(FnEscape)
     out.clear()
     var fid: u32 = 0
     for sm in sums {
-        let f = fid
+        let f = cir.FnId.try_from(fid)?
         fid = fid +% 1
         if not sm.known { continue }
         let g = c.func(f) ?? continue
