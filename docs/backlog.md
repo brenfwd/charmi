@@ -80,6 +80,10 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   HEAD at -O2 against 177 s by HEAD's own charmc): the speed-up reaches the chain build when the next link is cut
   (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
 
+- **11m summary pass (D-1720 item 6): +20% user CPU on charmc's `check`.**  Skip the summary of a function no
+  `Callee.Fn` call reaches (entry points, functions only called through `fn` values or vtables), and of a callee whose
+  parameters hold no reference (its summary is empty by type); measure how many of charmc's functions that leaves.
+
 ### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
 
 Ranked as in the study's section 1.  Language-level first, then std, then docs.  Scheduled 2026-11-08 as Phase 11
