@@ -32,6 +32,11 @@ Test kinds:
   expects a warning (N013); the set of reported warnings must equal the
   expected set too, and warning lines carry ``// <- CODE`` markers like
   errors (decisions D-106).
+* ``// expect-error: CODE at fn NAME in <std>/FILE`` (D-1482): an error in the
+  standard library is anchored to the function whose body reports it
+  (``Box.new``, or a dotted suffix naming one function), not to its line, so
+  std edits above it move no test; ``at line N in <std>/FILE`` only for a line
+  outside every function.  tests/anchor_std_expectations.py rewrites pinned ones.
 * ``// expect-message: CODE at line N [in FILE]: TEXT`` (run and reject tests;
   phase 11a, D-1601) checks wording: once the case passes, ``charmc check`` (``build`` when a backend
   error is expected) renders the diagnostics in the human format and TEXT must be a substring of the
@@ -157,10 +162,12 @@ BACKEND_CODES = ("P007",)
 # A directive is a whole-line comment `// expect-<name>: <rest>` or (phase
 # 5f, D-263) `// run-<name>: <rest>`: how the run test's program is run.
 DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run|c)-[a-z]+)\s*:(.*)$")
-EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+(\S+))?\s*$")
+# `at line N`, or for a std file (D-1482) `at fn NAME`: group 2 is the line, group 3 the NAME.
+LOCATION = r"at\s+(?:line\s+([0-9]+)|fn\s+([A-Za-z_][\w.]*))"
+EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// expect-message: CODE at line N [in FILE]: TEXT` (phase 11a, D-1601).
-EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
+EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
@@ -182,6 +189,137 @@ STDLIB_NAME = "std"
 # `// <-` markers.
 STD_PREFIX = "<std>/"
 STD_DIR = os.path.join(ROOT, STDLIB_NAME)
+
+# ---------------------------------------------------------------------------
+# Std anchors (D-1482): `// expect-error: CODE at fn NAME in <std>/FILE` names the std function whose
+# body reports the error instead of its line, so an edit above it in the std file does not move the
+# expectation.  A std diagnostic's line is mapped to the chain of functions enclosing it (`Box.new`: `fn
+# new` inside the struct that `fn Box` returns); NAME is that chain or a dotted suffix of it that names one
+# function of the file.  Only lines outside every function keep `at line N`.  An expectation's location
+# is therefore an int (a line) or a str (a std function chain).
+
+STD_FN_RE = re.compile(r"^\s*(?:pub\s+)?(?:(?:unsafe|inline|extern|export|comptime|noinline)\s+)*fn\s+(\w+)")
+# A named block that encloses functions (`pub const Str = struct {`): part of the chain (`Str.lit`).
+STD_CONST_RE = re.compile(r"^\s*(?:pub\s+)?const\s+(\w+)\s*(?::[^=]*)?=")
+CLOSERS = ")]}"
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def is_code_line(line: str) -> bool:
+    s = line.strip()
+    return s != "" and not s.startswith("//") and not s.startswith("\\\\")
+
+
+def starts_with_closer(line: str) -> bool:
+    return line.lstrip()[:1] in CLOSERS and line.strip() != ""
+
+
+def block_opener(lines: list[str], i: int) -> int:
+    """``i``, or for a line that starts with a closer (`}`, `) T {`, `} else {`) the line that opened its
+    block: the nearest code line above at the same indentation (std is formatted, so indentation is
+    reliable)."""
+    if not starts_with_closer(lines[i]):
+        return i
+    k = i - 1
+    while k >= 0:
+        if is_code_line(lines[k]) and indent_of(lines[k]) <= indent_of(lines[i]) and not starts_with_closer(lines[k]):
+            return k
+        k -= 1
+    return i
+
+
+def enclosing_fns(lines: list[str], i: int) -> str:
+    """The dotted chain of the functions (and the named types around them) enclosing 0-based line ``i``
+    (``""`` outside every function); a function's header and closing lines belong to it."""
+    names: list[str] = []
+    j = block_opener(lines, i)
+    m = STD_FN_RE.match(lines[j])
+    if m is not None:
+        names.append(m.group(1))
+    t = indent_of(lines[j])
+    k = j - 1
+    while k >= 0 and t > 0:
+        if is_code_line(lines[k]) and indent_of(lines[k]) < t:
+            k = block_opener(lines, k)
+            m = STD_FN_RE.match(lines[k])
+            if m is None and len(names) > 0:  # a const inside the function is not part of its name
+                m = STD_CONST_RE.match(lines[k])
+            if m is not None:
+                names.append(m.group(1))
+            t = indent_of(lines[k])
+        k -= 1
+    return ".".join(reversed(names))
+
+
+class StdFile:
+    """A std file's lines, the function chain enclosing each, and the chains of its functions."""
+
+    def __init__(self, text: str) -> None:
+        self.lines = text.split("\n")
+        self.chains = [enclosing_fns(self.lines, i) for i in range(len(self.lines))]
+        self.fns = sorted({self.chains[i] for i in range(len(self.lines)) if STD_FN_RE.match(self.lines[i])})
+
+    def resolve(self, name: str) -> list[str]:
+        """The function chains that ``name`` (a chain or a dotted suffix of one) names."""
+        return [c for c in self.fns if c == name or c.endswith("." + name)]
+
+
+_STD_FILES: dict[str, StdFile | None] = {}
+
+
+def std_file(f: str) -> StdFile | None:
+    """The StdFile of ``<std>/F`` (None if the standard library has no such file)."""
+    if f not in _STD_FILES:
+        try:
+            _STD_FILES[f] = StdFile(read_source(os.path.join(STD_DIR, f[len(STD_PREFIX):])))
+        except OSError:
+            _STD_FILES[f] = None
+    return _STD_FILES[f]
+
+
+def normalize_location(f: str, line: int) -> int | str:
+    """A reported diagnostic's location as an expectation spells it: for a line inside a function of a
+    std file, the function chain; otherwise the line."""
+    if not f.startswith(STD_PREFIX):
+        return line
+    sf = std_file(f)
+    if sf is None or line < 1 or line > len(sf.lines) or sf.chains[line - 1] == "":
+        return line
+    return sf.chains[line - 1]
+
+
+def resolve_std_location(f: str, code: str, loc: int | str, what: str) -> tuple[int | str, str]:
+    """An expectation's location in std file ``f`` made canonical: ``fn NAME`` becomes the full chain,
+    and the problem (TEST BUG) if there is one, else ``""``: no such file, a line out of range, a pinned
+    line inside a function (it must be anchored), or a NAME that names no function or several."""
+    sf = std_file(f)
+    where = f"{what} {code} at {format_location(loc)} in {f}"
+    if sf is None:
+        return loc, f"{where}: no such file in the standard library"
+    if isinstance(loc, int):
+        if loc < 1 or loc > len(sf.lines):
+            return loc, f"{where}: line out of range"
+        chain = sf.chains[loc - 1]
+        if chain != "":
+            return loc, (f"{where}: the line is in a std function; anchor it so std edits do not move it "
+                         f"(D-1482): `{code} at fn {chain} in {f}`")
+        return loc, ""
+    found = sf.resolve(loc)
+    if len(found) == 1:
+        return found[0], ""
+    if len(found) == 0:
+        return loc, f"{where}: no function `{loc}` in that file"
+    return loc, f"{where}: `{loc}` names several functions; write one of " + ", ".join(found)
+
+
+def format_location(loc: int | str) -> str:
+    """``line 3`` or ``fn Box.new``."""
+    if isinstance(loc, int):
+        return f"line {loc}"
+    return f"fn {loc}"
 
 
 class Expectations:
@@ -375,10 +513,11 @@ def parse_expectations(text: str) -> Expectations:
                 exp.has_exit = True
         elif name == "message":
             mm = EXPECT_MESSAGE_RE.match(rest)
-            if mm is None or mm.group(4) == "":
-                exp.problems.append(f"line {lineno}: malformed `// expect-message: CODE at line N: TEXT`")
+            if mm is None or mm.group(5) == "" or not location_fits(mm, 4):
+                exp.problems.append(f"line {lineno}: malformed `// expect-message: CODE at line N: TEXT`"
+                                    " (`at fn NAME` only with `in <std>/FILE`)")
             else:
-                exp.messages.append((mm.group(3), mm.group(1), int(mm.group(2)), mm.group(4)))
+                exp.messages.append((mm.group(4), mm.group(1), parsed_location(mm), mm.group(5)))
         elif name == "error" or name == "warning":
             here = exp.errors
             elsewhere = exp.other_errors
@@ -386,20 +525,22 @@ def parse_expectations(text: str) -> Expectations:
                 here = exp.warnings
                 elsewhere = exp.other_warnings
             rm = EXPECT_ERROR_RE.match(rest)
-            if rm is None:
+            if rm is None or not location_fits(rm, 4):
                 exp.problems.append(
-                    f"line {lineno}: malformed `// expect-{name}: CODE at line N`"
+                    f"line {lineno}: malformed `// expect-{name}: CODE at line N` (`at fn NAME` only with "
+                    "`in <std>/FILE`)"
                 )
-            elif rm.group(3) is not None:
-                triple = (rm.group(3), rm.group(1), int(rm.group(2)))
+            elif rm.group(4) is not None:
+                triple = (rm.group(4), rm.group(1), parsed_location(rm))
                 if triple in elsewhere:
                     exp.problems.append(
-                        f"line {lineno}: duplicate expectation {triple[1]} at line {triple[2]} in {triple[0]}"
+                        f"line {lineno}: duplicate expectation {triple[1]} at {format_location(triple[2])} "
+                        f"in {triple[0]}"
                     )
                 else:
                     elsewhere.append(triple)
             else:
-                pair = (rm.group(1), int(rm.group(2)))
+                pair = (rm.group(1), int(rm.group(2)))  # `location_fits`: a line
                 if pair in here:
                     exp.problems.append(
                         f"line {lineno}: duplicate expectation {pair[0]} at line {pair[1]}"
@@ -409,7 +550,42 @@ def parse_expectations(text: str) -> Expectations:
         else:
             exp.problems.append(f"line {lineno}: unknown directive `{full}`")
         i += 1
+    exp.problems += resolve_std_expectations(exp)
     return exp
+
+
+def location_fits(m: re.Match[str], file_group: int) -> bool:
+    """`at fn NAME` names a std function, so it needs `in <std>/FILE` (D-1482)."""
+    return m.group(3) is None or (m.group(file_group) or "").startswith(STD_PREFIX)
+
+
+def parsed_location(m: re.Match[str]) -> int | str:
+    """The line (int) or std function NAME (str) of a matched `at line N` / `at fn NAME`."""
+    if m.group(2) is not None:
+        return int(m.group(2))
+    return m.group(3)
+
+
+def resolve_std_expectations(exp: Expectations) -> list[str]:
+    """Make the std locations of ``exp`` canonical (`at fn NAME` -> the full function chain) and return
+    their problems: see ``resolve_std_location``."""
+    problems: list[str] = []
+    for name, items in (("expect-error", exp.other_errors), ("expect-warning", exp.other_warnings)):
+        for k in range(len(items)):
+            f, code, loc = items[k]
+            if f.startswith(STD_PREFIX):
+                canon, problem = resolve_std_location(f, code, loc, name)
+                items[k] = (f, code, canon)
+                if problem != "":
+                    problems.append(problem)
+    for k in range(len(exp.messages)):
+        f, code, loc, text = exp.messages[k]
+        if f is not None and f.startswith(STD_PREFIX):
+            canon, problem = resolve_std_location(f, code, loc, "expect-message")
+            exp.messages[k] = (f, code, canon, text)
+            if problem != "":
+                problems.append(problem)
+    return problems
 
 
 def find_markers(line: str, lineno: int, exp: Expectations) -> None:
@@ -440,7 +616,6 @@ def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]
     if others > 0 or len(exp.other_warnings) > 0:
         problems.append(f"`expect-error/warning: ... in FILE` needs a package test (a directory with "
                         f"{MANIFEST_NAME})")
-    problems += lint_std_errors(exp)
     expected: set[tuple[str, str, int]] = set()
     for code, line in exp.errors:
         expected.add(("", code, line))
@@ -454,24 +629,6 @@ def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]
     for code, line in exp.markers:
         marked.add(("", code, line))
     return problems + lint_errors(kind, exp, expected, marked, {"": num_lines}, "", warned)
-
-
-def lint_std_errors(exp: Expectations) -> list[str]:
-    """Problems of the `in <std>/FILE` expectations: the file must exist in
-    the standard library and the line in range (no marker is needed)."""
-    problems: list[str] = []
-    for f, code, line in exp.other_errors:
-        if not f.startswith(STD_PREFIX):
-            continue
-        path = os.path.join(STD_DIR, f[len(STD_PREFIX):])
-        try:
-            n = len(read_source(path).split("\n"))
-        except OSError:
-            problems.append(f"expect-error {code} at line {line} in {f}: no such file in the standard library")
-            continue
-        if line < 1 or line > n:
-            problems.append(f"expect-error {code} at line {line} in {f}: line out of range")
-    return problems
 
 
 def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]],
@@ -535,7 +692,7 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
         problems.append("reject test has no `// expect-error: CODE at line N` line")
     for f, code, line in sorted(expected, key=triple_key):
         if f.startswith(STD_PREFIX):
-            continue  # checked by `lint_std_errors`; std files carry no markers
+            continue  # checked by `resolve_std_expectations`; std files carry no markers
         if f not in line_counts:
             problems.append(f"expect-error {describe_error(f, code, line, entry)}: no such file in this test")
         elif line < 1 or line > line_counts[f]:
@@ -557,17 +714,20 @@ def in_file(f: str, entry: str) -> str:
     return " in " + f
 
 
-def describe_error(f: str, code: str, line: int, entry: str) -> str:
-    """``L001 at line 3`` (in the entry file) or ``L007 at line 5 in util.charmi``."""
-    return f"{code} at line {line}{in_file(f, entry)}"
+def describe_error(f: str, code: str, line: int | str, entry: str) -> str:
+    """``L001 at line 3`` (in the entry file), ``L007 at line 5 in util.charmi`` or ``C011 at fn Box.new in
+    <std>/mem.charmi``."""
+    return f"{code} at {format_location(line)}{in_file(f, entry)}"
 
 
 def pair_key(pair: tuple[str, int]) -> tuple[int, str]:
     return (pair[1], pair[0])
 
 
-def triple_key(t: tuple[str, str, int]) -> tuple[str, int, str]:
-    return (t[0], t[2], t[1])
+def triple_key(t: tuple[str, str, int | str]) -> tuple[str, int, str, str]:
+    if isinstance(t[2], int):
+        return (t[0], t[2], "", t[1])
+    return (t[0], 0, t[2], t[1])
 
 
 # ---------------------------------------------------------------------------
@@ -637,14 +797,16 @@ def rel_file(path: str, root: str, cwd: str = ROOT) -> str:
 
 
 def error_triples(diags: list[ShortDiag], root: str, cwd: str = ROOT,
-                  severity: str = "error") -> set[tuple[str, str, int]]:
+                  severity: str = "error") -> set[tuple[str, str, int | str]]:
     """Distinct (file, code, line) of the diagnostics of ``severity``
     (errors by default); ``file`` relative to ``root``, a relative path in
-    the output relative to the compiler's working directory ``cwd``."""
-    out: set[tuple[str, str, int]] = set()
+    the output relative to the compiler's working directory ``cwd``; a std
+    line inside a function is its function chain (D-1482)."""
+    out: set[tuple[str, str, int | str]] = set()
     for d in diags:
         if d.severity == severity:
-            out.add((rel_file(d.path, root, cwd), d.code, d.line))
+            f = rel_file(d.path, root, cwd)
+            out.add((f, d.code, normalize_location(f, d.line)))
     return out
 
 
@@ -1600,8 +1762,8 @@ def message_problems(case: TestCase, spec: CaseSpec, shown: str) -> list[str]:
     msgs: list[str] = []
     for f, code, line, text in spec.exp.messages:
         want = f if f is not None else case.entry
-        there = [d for d in diags
-                 if d.code == code and d.line == line and rel_file(d.path, case.root, case.cwd) == want]
+        there = [d for d in diags if d.code == code and rel_file(d.path, case.root, case.cwd) == want
+                 and normalize_location(want, d.line) == line]
         if len(there) == 0:
             msgs.append(f"expect-message {describe_error(want, code, line, case.entry)}: no such diagnostic in the "
                         f"human output")

@@ -68,6 +68,7 @@ ROOT = os.path.dirname(HERE)
 COMPILER = []  # set by main: HEAD's charmc (tests/compiler.py)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
+import run_tests  # noqa: E402
 TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # D-1478
 
 # Extra `build` flags; each build of an example must print the expected output.
@@ -193,8 +194,10 @@ def check_tests(path, text):
 
 
 def expected_errors(text):
-    return {(m.group(1), int(m.group(2)))
-            for m in re.finditer(r"// expect-error: (\w+) at line (\d+)", text)}
+    """The `// expect-error:` lines as (file, code, location) the way tests/run_tests.py reads them: file
+    "" for the example itself, `<std>/F` with a std function anchor (D-1482); and the header's problems."""
+    exp = run_tests.parse_expectations(text)
+    return {("", code, line) for code, line in exp.errors} | set(exp.other_errors), exp.problems
 
 
 # The cross targets (phase 6h): the LLVM triple each `--emit-llvm` names,
@@ -474,7 +477,9 @@ def check_tests_pass(job):
 
 def check_rejected(path):
     text = open(path).read()
-    want = expected_errors(text)
+    want, problems = expected_errors(text)
+    if problems:
+        return "malformed header:\n" + "\n".join(problems)
     args = ["check", path, "--error-format=short"]
     # `// check-target: TRIPLE`: the rejection is that target's (a branch
     # only it takes), checked for it on every host (decisions D-518).
@@ -483,12 +488,15 @@ def check_rejected(path):
         args += ["--target", m.group(1)]
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         proc = compile(args, ROOT, TIMEOUT, tmp)
-    got = {(m.group(2), int(m.group(1)))
-           for m in re.finditer(r":(\d+):\d+: error\[(\w+)\]", proc.stderr)}
+    me = os.path.basename(path)
+    got = {("" if f == me else f, code, loc)
+           for f, code, loc in run_tests.error_triples(run_tests.parse_short_diagnostics(proc.stderr),
+                                                       os.path.dirname(os.path.abspath(path)))}
     if proc.returncode == 0:
         return "compiled, but it should have been rejected"
     if got != want:
-        return f"expected errors {sorted(want)}, got {sorted(got)}\n{proc.stderr}"
+        return (f"expected errors {sorted(want, key=run_tests.triple_key)}, "
+                f"got {sorted(got, key=run_tests.triple_key)}\n{proc.stderr}")
     return None
 
 

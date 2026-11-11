@@ -4330,16 +4330,30 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
   files are tests or modules.  Files a test must not commit (symbolic
   links, FIFOs, unreadable or huge files) are made by
   `tests/unit/test_embed.py` in temporary directories.
-* `// expect-error: CODE at line N in <std>/FILE` (phase 4e, D-178; also in
+* `// expect-error: CODE at fn NAME in <std>/FILE` (phase 4e, D-178; also in
   single-file tests) expects an error in a file of the repository's
   standard library, e.g. `std.meta.assert(false)`'s C011 at the
-  `@compile_error` of std/meta.charmi; std files carry no markers.
+  `@compile_error` of std/meta.charmi: `C011 at fn assert in
+  <std>/meta.charmi`; std files carry no markers.  The anchor (D-1482) is
+  the function whose body reports it, not its line, so an edit above it in
+  std moves no test: the harness maps a reported std line to the chain of
+  functions (and named types) around it, `Box.new` for `fn new` in the
+  struct `fn Box` returns, `Str.lit` for `fn lit` in `const Str = struct`.
+  NAME is that chain or a dotted suffix naming one function of the file
+  (`at fn push` is a TEST BUG when `List.push` and `PriorityQueue.push`
+  both exist).  `at line N in <std>/FILE` remains only for a line outside
+  every function; a pinned line inside one is a TEST BUG whose message
+  gives the anchored form.  Two errors with one code in one function are one
+  expectation; tell them apart with `expect-message` lines.  After merging a
+  branch that adds pinned std lines, `uv run python
+  tests/anchor_std_expectations.py --base MERGE_BASE` rewrites them (with
+  the std they were written against) and `--check` lists them.
 * `// expect-warning: N013 at line 4 [in FILE]` (run and reject tests,
   D-106): the reported warnings must equal the expected set (run tests are
   built with `--error-format=short`); warning lines carry `// <- N013`
   markers like errors.
 * `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests,
-  D-1601): the wording.  After the case passes, one more `charmc check` (or
+  D-1601; `CODE at fn NAME in <std>/FILE: TEXT` for std, D-1482): the wording.  After the case passes, one more `charmc check` (or
   `build`, for a backend error) prints the human format, and TEXT must be a
   substring of the diagnostic with that code at that line (message, label,
   note or help).  Several per case; each needs a matching expect-error or

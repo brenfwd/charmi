@@ -193,6 +193,106 @@ class ParseDirectiveTests(unittest.TestCase):
         self.assertEqual(exp.problems, [])
 
 
+class StdAnchorTests(unittest.TestCase):
+    """D-1482: `CODE at fn NAME in <std>/FILE` anchors a std expectation to a function, not a line."""
+
+    SRC = textwrap.dedent(
+        """\
+        //! a module
+        pub fn List(comptime T: type) type {
+            comptime if not ok(T) { @compile_error("bad") }
+            return struct {
+                const Self = @This()
+
+                pub fn push(self: &mut Self, x: T) void {
+                    if x {
+                        a()
+                    } else {
+                        @compile_error(
+                            "x",
+                        )
+                    }
+                }
+
+                pub unsafe fn grow(
+                    self: &mut Self,
+                ) void {
+                    b()
+                }
+            }
+        }
+
+        pub const Str = struct {
+            pub fn lit(s: []u8) Str {
+                c()
+            }
+        }
+
+        const TOP = 1
+        """
+    )
+
+    def chains(self) -> list[str]:
+        return rt.StdFile(self.SRC).chains
+
+    def test_enclosing_chains(self):
+        c = self.chains()
+        self.assertEqual(c[0], "")  # `//! a module`
+        self.assertEqual(c[2], "List")  # a guard of the type function
+        self.assertEqual(c[6], "List.push")  # the header belongs to the function
+        self.assertEqual(c[8], "List.push")
+        self.assertEqual(c[10], "List.push")  # inside `} else {` and a call's parentheses
+        self.assertEqual(c[12], "List.push")  # `)` of the call
+        self.assertEqual(c[14], "List.push")  # the closing `}`
+        self.assertEqual(c[18], "List.grow")  # `) void {` of a multi-line signature
+        self.assertEqual(c[19], "List.grow")  # the body after it
+        self.assertEqual(c[26], "Str.lit")  # a named struct is part of the chain
+        self.assertEqual(c[31], "")  # outside every function
+
+    def test_resolve(self):
+        sf = rt.StdFile(self.SRC)
+        self.assertEqual(sf.resolve("push"), ["List.push"])
+        self.assertEqual(sf.resolve("List.push"), ["List.push"])
+        self.assertEqual(sf.resolve("ush"), [])
+        self.assertEqual(sf.resolve("lit"), ["Str.lit"])
+
+    def box_new_line(self) -> int:
+        """A line inside `Box(T).new` of the real std/mem.charmi (its header's next line)."""
+        lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
+        return next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
+
+    def test_parse_anchor(self):
+        exp = rt.parse_expectations("// expect-error: C011 at fn Box.new in <std>/mem.charmi\n"
+                                    "// expect-message: C011 at fn Box.new in <std>/mem.charmi: cannot destroy\n")
+        self.assertEqual(exp.problems, [])
+        self.assertEqual(exp.other_errors, [("<std>/mem.charmi", "C011", "Box.new")])
+        self.assertEqual(exp.messages, [("<std>/mem.charmi", "C011", "Box.new", "cannot destroy")])
+
+    def test_pinned_std_line_in_a_function_is_a_test_bug(self):
+        exp = rt.parse_expectations(f"// expect-error: C011 at line {self.box_new_line()} in <std>/mem.charmi\n")
+        self.assertEqual(len(exp.problems), 1)
+        self.assertIn("`C011 at fn Box.new in <std>/mem.charmi`", exp.problems[0])
+
+    def test_bad_anchors(self):
+        for bad, why in (("// expect-error: C011 at fn no_such_fn in <std>/mem.charmi\n", "no function"),
+                         ("// expect-error: C011 at fn new in <std>/mem.charmi\n", "names several functions"),
+                         ("// expect-error: C011 at fn new\n", "malformed"),
+                         ("// expect-error: C011 at fn f in <std>/no_such_file.charmi\n", "no such file")):
+            exp = rt.parse_expectations(bad)
+            self.assertEqual(len(exp.problems), 1, bad)
+            self.assertIn(why, exp.problems[0], bad)
+
+    def test_reported_std_lines_are_anchored(self):
+        n = self.box_new_line()
+        diags = rt.parse_short_diagnostics(f"{rt.STD_DIR}/mem.charmi:{n}:5: error[C011]: x\n"
+                                           "t.charmi:3:1: error[L001]: y\n")
+        tests = os.path.join(rt.ROOT, "tests")
+        self.assertEqual(rt.error_triples(diags, tests, tests),
+                         {("<std>/mem.charmi", "C011", "Box.new"), ("t.charmi", "L001", 3)})
+        self.assertEqual(rt.describe_error("<std>/mem.charmi", "C011", "Box.new", "t.charmi"),
+                         "C011 at fn Box.new in <std>/mem.charmi")
+
+
 class MarkerTests(unittest.TestCase):
     def test_markers(self):
         src = textwrap.dedent(
@@ -522,6 +622,20 @@ class FakeCompilerTests(unittest.TestCase):
         path = os.path.join(self.dir, kind, name)
         write(path, text)
         return rt.TestCase(kind, path, self.dir)
+
+    def test_reject_std_anchor(self):
+        """D-1482: an error in a std function matches `at fn NAME` wherever the function's line is."""
+        lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
+        n = next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
+        c = self.case("reject", "std.charmi", "// expect-error: C011 at fn Box.new in <std>/mem.charmi\n"
+                      f"// fake-diag: {n} C011 {rt.STD_DIR}/mem.charmi\n")
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+        c = self.case("reject", "other.charmi", "// expect-error: C011 at fn Box.try_new in <std>/mem.charmi\n"
+                      f"// fake-diag: {n} C011 {rt.STD_DIR}/mem.charmi\n")
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("missing:    C011 at fn Box.try_new in <std>/mem.charmi", r.detail)
 
     def test_run_pass(self):
         c = self.case(
