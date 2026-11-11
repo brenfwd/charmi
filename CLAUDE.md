@@ -182,6 +182,9 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
 - **Status and health checks:** one line when everything is nominal, detail only when something is abnormal; status
   requests get a table (slice, status, ETA).  While work runs on the Mac (`ssh machost`), health checks include
   `~/.local/bin/machost-health` (battery and charge rate; flag battery < 20%).
+- **Unactionable notices get an empty reply** (user, 2026-11-11): when a background notice needs nothing (an agent
+  waiting on its own background work, a lane's reviewer finished, a repeated report), end the turn with no text at all.
+  Write only when a notice needs action or carries a report.
 - **Estimates:** agent work is far faster than human-calibrated intuition; measure the current rate and give the
   optimistic figure as the estimate, the slow case as the risk.
 - **LLVM tracks tip of tree** through pinned, sha256-verified main commits and a bump tool, not release versions.
