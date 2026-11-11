@@ -160,10 +160,12 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
 - **Never amend or edit a worktree whose gate is queued or running**: it voids the gate.
 - **Save expensive output to a file once** (`> log 2>&1`) and grep the file, instead of re-running the command to see
   another part of it.
-- **Compiler bugs you find are yours to fix** in your lane, with a regression test, unless the bug is pervasive (many
-  sites or a redesign): then a minimal repro in tests/backlog/ and docs/backlog.md, and the coordinator gives it a
-  fresh agent.  "Recorded in the backlog" is not an outcome for a bug.  A design limitation that a planned slice owns
-  is not a bug, but name the slice.
+- **Bugs are fixed immediately** (user, 2026-11-11): any bug you find or a reviewer reports -- in charmc, std, the
+  tools, the extension, or a lane you merged -- is fixed in your lane now, with a regression test, whenever the fix
+  is reasonable.  The backlog is only for a bug that is pervasive and needs a large code change (many sites or a
+  redesign): then a minimal repro in tests/backlog/ and docs/backlog.md, and the coordinator gives it a fresh agent.
+  "Recorded in the backlog" is not an outcome for a bug, and neither is "pre-existing" or "another lane's".  A
+  design limitation that a planned slice owns is not a bug, but name the slice.
 - **Readable code.**  Never copy a function to make a variant (a target, a mode): extract the shared part and call it
   from both.  Name magic indices and slots (an enum or constants, the layout checked in one place).  No throwaway names
   (`s3`, `z5`) for values that mean something; when a two-line pattern repeats, write the helper.  Reviewers report an
