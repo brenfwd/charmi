@@ -869,6 +869,7 @@ pub fn main(env: Env) !void {
   `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8` and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
+* **Help text**: a field's `///` doc comment, or `@arg("..")`'s text, which wins over it.
 * **`@arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it), `value_name = "N"` (the help's
   `<N>`), `positional = true` (positional, in field order), `flatten = true` with an optional `prefix = "log"` (a

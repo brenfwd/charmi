@@ -245,6 +245,8 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   `V` is T004 "4294967295 does not fit in `i32`" inside std (untyped integers in a tuple are `i32`, D-003); std.cli
   types the bounds first, but the error should say "untyped integer in a tuple" and suggest a typed `let`;
   (d) `cli`'s `default = ".."` is checked only at run time (a comptime `convert` would check it at the declaration).
+  (e) a std `@compile_error` keeps its primary span in std (D-1807 adds a label at the user's call); moving the
+  primary span to the user's call changes 114 reject expectations in 46 files (`C011 at fn .. in <std>/..`).
 - ergonomics std #6 (§4; also 6.1c write-up, D-415), **a shared immutable buffer** for broadcasts (an `Arc`-like
   `Shared(List(u8))` or a refcounted slab entry): 168 million per-player copies in the soak.
 - ergonomics std #7 (§4), **packet metadata helper** (`pub const META = proto.packet(ids.X, .Login, .In)` instead of
