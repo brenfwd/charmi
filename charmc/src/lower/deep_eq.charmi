@@ -1,0 +1,1164 @@
+// lower.deep_eq: split out of lower.charmi (pure move).
+
+import cir
+import cir.Cir
+import cir.Operand
+import cir.Place
+import cir.Rvalue
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import hir.Hir
+import ids.TypeId
+import lower.Fl
+import lower.LOWER_ERROR
+import lower.NONE
+import lower.Pending
+import lower.all_pure
+import lower.any_may_exit
+import lower.assign
+import lower.bind_local
+import lower.branch
+import lower.const_index
+import lower.copy_text
+import lower.dead_operand
+import lower.discard_if_value
+import lower.emit
+import lower.exit_scopes
+import lower.find_loop
+import lower.finish_pending
+import lower.goto
+import lower.has_dyn_index
+import lower.heq
+import lower.hold_in_scope
+import lower.hty
+import lower.hx
+import lower.is_pure
+import lower.is_stable
+import lower.loop_context
+import lower.lower_borrow_target
+import lower.lower_operand
+import lower.lower_place
+import lower.lower_rvalue
+import lower.name_internal_local
+import lower.new_temp
+import lower.no_value
+import lower.nopanic.base_length
+import lower.nopanic.bin_temp
+import lower.nopanic.binop
+import lower.nothing
+import lower.op_place
+import lower.op_site
+import lower.op_ty
+import lower.operand_to_temp_local
+import lower.patterns.Mode
+import lower.patterns.bind_pattern
+import lower.patterns.branch_on
+import lower.patterns.variant_name_text
+import lower.place_display
+import lower.place_ty
+import lower.ref_into_temp
+import lower.rvalue_to_temp
+import lower.scope_entry
+import lower.set_loop
+import lower.set_merge
+import lower.slice_operand
+import lower.span_text_of
+import lower.stabilize
+import lower.start_dead_block
+import lower.static_index
+import lower.terminate
+import lower.to_temp
+import lower.use_of
+import lower.use_place
+import std.collections.List
+import std.str.fmt_u64
+import types
+import types.Ty
+import types.Types
+
+// ---------------------------------------------------------------------------
+// `==` on enums, `?T`, slices and arrays (D-1672)
+
+/// `==` / `!=` whose operands lower through `lower_deep_eq`.
+pub fn is_deep_eq(h: &Hir, hp: &Pool, ts: &mut Types, b: hir.HBinary) Abort!bool {
+    if not (heq(hp, b.op, "eq") or heq(hp, b.op, "ne")) { return Ok(false) }
+    deep_eq_ty(ts, hty(h, b.lhs)?)
+}
+
+/// Types whose `==` is more than one `BinOp`: enums, slices, arrays, `&[N]T`
+/// and tuples with one of those.
+@recursive(max_depth = 256)
+fn deep_eq_ty(ts: &mut Types, t: TypeId) Abort!bool {
+    match ts.kind(t) {
+        Ty.Enum(_) => Ok(true),
+        Ty.Slice(_) => Ok(true),
+        Ty.Array(_) => Ok(true),
+        Ty.Ref(r) => Ok(ts.kind(r.to) is Ty.Array(_)),
+        Ty.Struct(_) => Ok(types.is_text_view(ts, t)),
+        Ty.Tuple(el) => {
+            var i: u32 = 0
+            while i < el.len {
+                let et = ts.elem(el, i)
+                if deep_eq_ty(ts, et)? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// `a == b` / `a != b` on enums, `?T`, slices and arrays: blocks that branch
+/// to a failure block at the first difference.
+@recursive(max_depth = 1024)
+pub fn lower_deep_eq(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let b = match x.kind {
+        HExprKind.Binary(b) => b,
+        _ => return Err(LOWER_ERROR),
+    }
+    let sp = Some(x.span)
+    let (l0, lt) = eq_operand(fl, h, hp, ts, c, b.lhs)?
+    let l1 = eq_stable(fl, c, ts, l0, lt, sp)?
+    let (r0, rt) = eq_operand(fl, h, hp, ts, c, b.rhs)?
+    let r1 = eq_stable(fl, c, ts, r0, rt, sp)?
+    let ne = heq(hp, b.op, "ne")
+    let result = new_temp(fl, c, types.BOOL, sp)?
+    let fail = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    eq_values(fl, c, ts, l1, r1, lt, rt, fail, sp)?
+    let yes = c.int_op(if ne { 0 } else { 1 }, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(yes), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(fail)
+    let no = c.int_op(if ne { 1 } else { 0 }, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(no), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// An operand of `==` and its type: a `[]mut T` place is read through a
+/// shared reborrow (`[]T`), so the comparison does not move it.
+fn eq_operand(fl: &mut Fl, h: &Hir, hp: &Pool, ts: &mut Types, c: &mut Cir, e: hir.ExprId) Abort!(
+    Operand,
+    TypeId,
+) {
+    let ty = hty(h, e)?
+    if ts.kind(ty) is Ty.Slice(s) and s.mut_ {
+        return Ok((slice_operand(fl, h, hp, ts, c, e, false)?, ts.slice(s.to, false)?))
+    }
+    Ok((lower_operand(fl, h, hp, ts, c, e)?, ty))
+}
+
+/// An operand of `==` that later evaluation cannot change (an array stays
+/// where it is: it is compared through a reference).
+fn eq_stable(
+    fl: &mut Fl,
+    c: &Cir,
+    ts: &mut Types,
+    op: Operand,
+    ty: TypeId,
+    sp: ?Span,
+) Abort!Operand {
+    if ts.kind(ty) is Ty.Array(_) { return Ok(op) }
+    stabilize(fl, c, ts, op, sp)
+}
+
+fn eq_place(fl: &mut Fl, c: &Cir, ts: &mut Types, op: Operand, sp: ?Span) Abort!Place {
+    match op_place(op) {
+        Some(p) => Ok(p),
+        None => Ok(cir.local_place(operand_to_temp_local(fl, c, ts, op, sp)?)),
+    }
+}
+
+/// Branch to `fail` unless `a` and `b` (of types `ta`, `tb`: they differ for
+/// `[]T` against `&[N]T`) are equal; the current block continues when they
+/// are.
+@recursive(max_depth = 1024)
+pub fn eq_values(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ta: TypeId,
+    tb: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    match ts.kind(ta) {
+        Ty.Slice(_) => return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp),
+        Ty.Array(_) => return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp),
+        Ty.Ref(r) => {
+            if ts.kind(r.to) is Ty.Array(_) {
+                return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp)
+            }
+        },
+        Ty.Enum(_) => return eq_enum(fl, c, ts, a, b, ta, fail, sp),
+        Ty.Struct(_) => {
+            if types.is_text_view(ts, ta) { return eq_text_view(fl, c, ts, a, b, fail, sp) }
+        },
+        Ty.Tuple(el) => {
+            let pa = eq_place(fl, c, ts, a, sp)?
+            let pb = eq_place(fl, c, ts, b, sp)?
+            var i: u32 = 0
+            while i < el.len {
+                let et = ts.elem(el, i)
+                var buf: [20]u8 = [0u8] ** 20
+                let nm = c.add_text(fmt_u64(&mut buf, i as u64))?
+                let fa = Operand.Copy(c.field(pa, i, nm)?)
+                let fb = Operand.Copy(c.field(pb, i, nm)?)
+                eq_values(fl, c, ts, fa, fb, et, et, fail, sp)?
+                i = i +% 1
+            }
+            return Ok()
+        },
+        _ => {},
+    }
+    let eq = bin_temp(fl, c, ts, "eq", a, b, ta, types.BOOL, sp)?
+    branch_on(fl, eq, fail, sp)
+}
+
+/// std's `Str` inside a tuple, array or option (D-1822): its bytes, field 0 (`b: []u8`), are equal.
+fn eq_text_view(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let pa = eq_place(fl, c, ts, a, sp)?
+    let pb = eq_place(fl, c, ts, b, sp)?
+    let nm = c.add_text("b")?
+    let fa = Operand.Copy(c.field(pa, types.TEXT_VIEW_BYTES, nm)?)
+    let fb = Operand.Copy(c.field(pb, types.TEXT_VIEW_BYTES, nm)?)
+    let bytes = ts.slice(types.U8, false)?
+    eq_seq(fl, c, ts, fa, fb, bytes, bytes, fail, sp)
+}
+
+/// An enum: the tags are equal and, for `?T`, so are the payloads.
+@recursive(max_depth = 1024)
+fn eq_enum(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ty: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let nv = types.variant_count(ts, ty)
+    if nv <= 1 { return Ok() }
+    let pa = eq_place(fl, c, ts, a, sp)?
+    let pb = eq_place(fl, c, ts, b, sp)?
+    let tag_ty = types.tag_type_of(ts, ty)
+    let da = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Discriminant(cir.Discriminant { place: pa }),
+        tag_ty,
+        sp,
+    )?
+    let db = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Discriminant(cir.Discriminant { place: pb }),
+        tag_ty,
+        sp,
+    )?
+    let same = bin_temp(fl, c, ts, "eq", da, db, tag_ty, types.BOOL, sp)?
+    branch_on(fl, same, fail, sp)?
+    if not types.is_option(ts, ty) { return Ok() }
+    let pt = types.variant_payload_mk(ts, ty, types.SOME_VARIANT)? ?? return Ok()
+    let some = c.int_op(types.SOME_VARIANT as i128, tag_ty)?
+    let is_some = bin_temp(fl, c, ts, "eq", da, some, tag_ty, types.BOOL, sp)?
+    let payload_bb = fl.b.new_block()?
+    let done = fl.b.new_block()?
+    set_merge(fl, done, sp)
+    branch(fl, is_some, payload_bb, done, sp)?
+    fl.b.switch_to(payload_bb)
+    let vn = variant_name_text(ts, c, ty, types.SOME_VARIANT)?
+    let qa = Operand.Copy(c.variant(pa, types.SOME_VARIANT, vn)?)
+    let qb = Operand.Copy(c.variant(pb, types.SOME_VARIANT, vn)?)
+    eq_values(fl, c, ts, qa, qb, pt, pt, fail, sp)?
+    goto(fl, done, sp)?
+    fl.b.switch_to(done)
+    Ok()
+}
+
+/// `[]T`, `[N]T` or `&[N]T` as something `IndexRef` and `base_length` take:
+/// a slice, or a reference to an array.
+fn eq_base(fl: &mut Fl, c: &mut Cir, ts: &mut Types, op: Operand, ty: TypeId, sp: ?Span) Abort!(
+    Operand,
+    TypeId,
+) {
+    match ts.kind(ty) {
+        Ty.Slice(s) => {
+            if s.mut_ {
+                // a shared reborrow: reading the elements does not move the `[]mut`
+                let p = c.deref(eq_place(fl, c, ts, op, sp)?)?
+                let shared = ts.slice(s.to, false)?
+                return Ok((ref_into_temp(fl, c, ts, p, false, shared, sp, false)?, s.to))
+            }
+            if op_place(op).is_none() { return Ok((to_temp(fl, c, ts, op, sp)?, s.to)) }
+            Ok((op, s.to))
+        },
+        Ty.Array(ar) => {
+            let p = eq_place(fl, c, ts, op, sp)?
+            Ok((ref_into_temp(fl, c, ts, p, false, NONE, sp, false)?, ar.elem))
+        },
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(ar) => Ok((op, ar.elem)),
+            _ => Err(LOWER_ERROR),
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+/// Slices and arrays: the lengths are equal and so are the elements, in order.
+@recursive(max_depth = 1024)
+fn eq_seq(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ta: TypeId,
+    tb: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let (ba, ea) = eq_base(fl, c, ts, a, ta, sp)?
+    let (bb, _) = eq_base(fl, c, ts, b, tb, sp)?
+    let (la, _) = base_length(fl, c, ts, ba, false)?
+    let (lb, _) = base_length(fl, c, ts, bb, false)?
+    let same = bin_temp(fl, c, ts, "eq", la, lb, types.USIZE, types.BOOL, sp)?
+    branch_on(fl, same, fail, sp)?
+    let i = fl.b.new_local(types.USIZE, cir.LocalKind.Temp, None, sp, false)?
+    let zero = c.int_op(0, types.USIZE)?
+    assign(fl, cir.local_place(i), use_of(zero), sp)?
+    let header = fl.b.new_block()?
+    let body = fl.b.new_block()?
+    let done = fl.b.new_block()?
+    set_loop(fl, header, sp)
+    set_merge(fl, done, sp)
+    goto(fl, header, sp)?
+    fl.b.switch_to(header)
+    let more = bin_temp(
+        fl,
+        c,
+        ts,
+        "lt",
+        Operand.Copy(cir.local_place(i)),
+        la,
+        types.USIZE,
+        types.BOOL,
+        sp,
+    )?
+    branch(fl, more, body, done, sp)?
+    fl.b.switch_to(body)
+    let ref_ty = ts.ref_to(ea, false)?
+    let idx = Operand.Copy(cir.local_place(i))
+    let xa = rvalue_to_temp(fl, c, ts, Rvalue.IndexRef(cir.IndexRef {
+            ty: ref_ty,
+            ptr: ba,
+            index: idx,
+            site: None
+        }), ref_ty, sp)?
+    let xb = rvalue_to_temp(fl, c, ts, Rvalue.IndexRef(cir.IndexRef {
+            ty: ref_ty,
+            ptr: bb,
+            index: idx,
+            site: None
+        }), ref_ty, sp)?
+    let pa = c.deref(op_place(xa)?)?
+    let pb = c.deref(op_place(xb)?)?
+    eq_values(fl, c, ts, Operand.Copy(pa), Operand.Copy(pb), ea, ea, fail, sp)?
+    let one = c.int_op(1, types.USIZE)?
+    let add = binop(c, "add", idx, one, types.USIZE)?
+    assign(fl, cir.local_place(i), add, sp)?
+    goto(fl, header, sp)?
+    fl.b.switch_to(done)
+    Ok()
+}
+
+/// `==` / `!=` on tuples: elementwise, combined without short-circuiting
+/// (D-059).
+@recursive(max_depth = 1024)
+pub fn tuple_compare(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    op: Text,
+    lhs: Operand,
+    rhs: Operand,
+    ty: TypeId,
+    span: ?Span,
+) Abort!Rvalue {
+    let lp = op_place(lhs)?
+    let rp = op_place(rhs)?
+    let combine = if heq(hp, op, "ne") { c.add_text("or")? } else { c.add_text("and")? }
+    let cop = copy_text(c, hp, op)?
+    let Ty.Tuple(elems) = ts.kind(ty) else { return Err(LOWER_ERROR) }
+    var parts = List(Operand).init(h.alloc)
+    defer parts.deinit()
+    var i: u32 = 0
+    while i < elems.len {
+        let et = ts.elem(elems, i)
+        var buf: [20]u8 = [0u8] ** 20
+        let nm = c.add_text(fmt_u64(&mut buf, i as u64))?
+        let a = Operand.Copy(c.field(lp, i, nm)?)
+        let b = Operand.Copy(c.field(rp, i, nm)?)
+        let is_tuple = match ts.kind(et) {
+            Ty.Tuple(_) => true,
+            _ => false,
+        }
+        let rv = if is_tuple {
+            tuple_compare(fl, h, hp, ts, c, op, a, b, et, span)?
+        } else {
+            Rvalue.BinOp(cir.BinOp { op: cop, lhs: a, rhs: b, ty: et, site: None })
+        }
+        if elems.len == 1 {
+            return Ok(rv)
+        }
+        parts.push(rvalue_to_temp(fl, c, ts, rv, types.BOOL, span)?)?
+        i = i +% 1
+    }
+    var acc = *parts.get(0)?
+    let n = parts.len()
+    var j: usize = 1
+    while j +% 1 < n {
+        let pj = *parts.get(j)?
+        acc = rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.BinOp(cir.BinOp { op: combine, lhs: acc, rhs: pj, ty: types.BOOL, site: None }),
+            types.BOOL,
+            span,
+        )?
+        j = j +% 1
+    }
+    let last = *parts.get(n -% 1)?
+    Ok(Rvalue.BinOp(cir.BinOp { op: combine, lhs: acc, rhs: last, ty: types.BOOL, site: None }))
+}
+
+/// D-006: a place holding `&mut T` passed for a `&mut T` parameter (or a
+/// variadic slot, `pty` NONE) is reborrowed instead of moved.
+pub fn is_reborrow_arg(h: &Hir, ts: &Types, e: hir.ExprId, pty: TypeId) Abort!bool {
+    if not hir.is_place(h, ts, e) { return Ok(false) }
+    let et = hty(h, e)?
+    match ts.kind(et) {
+        Ty.Dyn(d) => return Ok(d.mut_ and pty != NONE and match ts.kind(pty) {
+                Ty.Dyn(p) => p.mut_,
+                _ => false,
+            }),
+        Ty.Slice(s) => return Ok(s.mut_ and (pty == NONE or match ts.kind(pty) {
+                    Ty.Slice(_) => true,
+                    _ => false,
+                })),
+        Ty.Ref(r) => {
+            if not r.mut_ { return Ok(false) }
+            if pty == NONE { return Ok(true) }
+            match ts.kind(pty) {
+                Ty.Ref(p) => Ok(p.mut_),
+                _ => Ok(false),
+            }
+        },
+        _ => Ok(false),
+    }
+}
+
+/// Evaluate `exprs` left to right into operands that stay valid until the
+/// consuming instruction (into `out`); `param_tys` None: no reborrows.
+@recursive(max_depth = 1024)
+pub fn lower_args(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    exprs: []hir.ExprId,
+    param_tys: ?[]TypeId,
+    after: []hir.ExprId,
+    uniform: bool,
+    pending: &mut Pending,
+    receiver: bool,
+    out: &mut List(Operand),
+) Abort!void {
+    out.clear()
+    var later = List(hir.ExprId).init(c.u32s.alloc)
+    defer later.deinit()
+    let n = exprs.len
+    var i: usize = 0
+    while i < n {
+        let e = exprs[i]
+        later.clear()
+        later.extend_from_slice(exprs.slice(i +% 1, n) ?? &[])?
+        later.extend_from_slice(after)?
+        let x = hx(h, e)?
+        if param_tys is Some(pts) {
+            let pty = match pts.get(i) {
+                Some(t) => *t,
+                None => NONE,
+            }
+            if is_reborrow_arg(h, ts, e, pty)? {
+                var rmut = true
+                var rty = x.ty
+                match (ts.kind(x.ty), if pty == NONE { Ty.Void } else { ts.kind(pty) }) {
+                    (Ty.Slice(_), Ty.Slice(ps)) => if not ps.mut_ {
+                        rmut = false
+                        rty = pty
+                    },
+                    _ => {},
+                }
+                let p = lower_place(fl, h, hp, ts, c, e, rmut)?
+                let d = c.deref(p)?
+                out.push(
+                    ref_into_temp(
+                        fl,
+                        c,
+                        ts,
+                        d,
+                        rmut,
+                        rty,
+                        Some(x.span),
+                        receiver and i == 0 and rmut,
+                    )?,
+                )?
+                i = i + 1
+                continue
+            }
+        }
+        let op = match x.kind {
+            HExprKind.AddrOf(_) => lower_addr_of(
+                fl,
+                h,
+                hp,
+                ts,
+                c,
+                e,
+                later.as_slice(),
+                Some(&mut *pending),
+                receiver and i == 0,
+            )?,
+            _ => lower_operand(fl, h, hp, ts, c, e)?,
+        }
+        out.push(pend_operand(fl, h, hp, ts, c, op, e, later.as_slice(), uniform, pending)?)?
+        i = i + 1
+    }
+    Ok()
+}
+
+pub fn pend_operand(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    op: Operand,
+    e: hir.ExprId,
+    later: []hir.ExprId,
+    uniform: bool,
+    pending: &mut Pending,
+) Abort!Operand {
+    let place = op_place(op) ?? return Ok(op)
+    let ty = place_ty(fl, c, ts, place)?
+    let sp = (hx(h, e)?).span
+    if types.is_linear(ts, ty)? and any_may_exit(h, later)? {
+        if is_stable(fl, c, place) {
+            return hold_in_scope(fl, c, ts, op, Some(sp), pending, None, None)
+        }
+        let lspan = fl.b.local(place.local)?.span
+        let nm = place_display(fl, c, place)?
+        return hold_in_scope(fl, c, ts, op, Some(sp), pending, nm, lspan)
+    }
+    if is_stable(fl, c, place) { return Ok(op) }
+    if uniform or not all_pure(h, hp, later) { return to_temp(fl, c, ts, op, Some(sp)) }
+    Ok(op)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_addr_of(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    later: []hir.ExprId,
+    pending: ?&mut Pending,
+    two_phase: bool,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.AddrOf(a) = x.kind else { return Err(LOWER_ERROR) }
+    match pending {
+        Some(pd) => {
+            let p = lower_borrow_target(fl, h, hp, ts, c, a.place, later, pd, a.mut_)?
+            ref_into_temp(fl, c, ts, p, a.mut_, x.ty, Some(x.span), two_phase)
+        },
+        None => {
+            var own = Pending.init()
+            defer own.deinit()
+            let p = lower_borrow_target(fl, h, hp, ts, c, a.place, later, &mut own, a.mut_)?
+            let op = ref_into_temp(fl, c, ts, p, a.mut_, x.ty, Some(x.span), two_phase)?
+            finish_pending(fl, &mut own, Some(x.span))?
+            Ok(op)
+        },
+    }
+}
+
+/// `value.field` / `value[i]` where `value` is not a place.
+@recursive(max_depth = 1024)
+pub fn lower_field_of_value(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let base = match x.kind {
+        HExprKind.Field(f) => f.base,
+        HExprKind.Index(ix) => ix.base,
+        _ => return Err(LOWER_ERROR),
+    }
+    let bx = hx(h, base)?
+    let base_op = lower_operand(fl, h, hp, ts, c, base)?
+    if op_ty(fl, c, ts, base_op)? == types.NEVER { return dead_operand(fl, h, hp, ts, c, x.ty) }
+    let t = operand_to_temp_local(fl, c, ts, base_op, Some(bx.span))?
+    let tty = fl.b.local(t)?.ty
+    let fplace = match x.kind {
+        HExprKind.Field(f) => {
+            let idx = u32.try_from(f.index)?
+            let nm = copy_text(c, hp, f.name)?
+            c.field(cir.local_place(t), idx, nm)?
+        },
+        HExprKind.Index(ix) => if static_index(h, ts, &ix) {
+            c.index(cir.local_place(t), const_index(h, &ix)?)?
+        } else {
+            var site: ?cir.BoundsSite = None
+            if not ix.reported {
+                let isp = (hx(h, ix.index)?).span
+                let what = span_text_of(
+                    c,
+                    hp,
+                    fl.ctx.file_texts.as_slice(),
+                    Some(bx.span),
+                    "the array",
+                )?
+                site = Some(cir.BoundsSite {
+                    span: isp,
+                    text: what,
+                    lo_span: None,
+                    hi_span: None
+                })
+            }
+            let idx = lower_operand(fl, h, hp, ts, c, ix.index)?
+            let art = ts.ref_to(tty, false)?
+            let ptr = ref_into_temp(
+                fl,
+                c,
+                ts,
+                cir.local_place(t),
+                false,
+                art,
+                Some(bx.span),
+                false,
+            )?
+            let ref_ty = ts.ref_to(x.ty, false)?
+            let r = new_temp(fl, c, ref_ty, Some(x.span))?
+            assign(
+                fl,
+                cir.local_place(r),
+                Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: ptr, index: idx, site: site }),
+                Some(x.span),
+            )?
+            let fp = c.deref(cir.local_place(r))?
+            let fu = use_place(fl, c, ts, fp)?
+            let fop = to_temp(fl, c, ts, fu, Some(x.span))?
+            if types.is_linear(ts, tty)? {
+                emit(fl, cir.Inst.Discard(cir.Discard {
+                    operand: Operand.Move(cir.local_place(t)),
+                    span: Some(bx.span),
+                    errdefer_: false
+                }))?
+            }
+            return Ok(fop)
+        },
+        _ => return Err(LOWER_ERROR),
+    }
+    let fop = use_place(fl, c, ts, fplace)?
+    if not types.is_linear(ts, tty)? { return Ok(fop) }
+    let result = to_temp(fl, c, ts, fop, Some(x.span))?
+    match fop {
+        Operand.Move(_) => emit(fl, cir.Inst.Destructure(cir.Destructure {
+            place: cir.local_place(t),
+            span: Some(x.span),
+            variant: -1,
+            wild_spans: cir.EMPTY,
+            drain_item: false,
+        }))?,
+        _ => emit(fl, cir.Inst.Discard(cir.Discard {
+            operand: Operand.Move(cir.local_place(t)),
+            span: Some(bx.span),
+            errdefer_: false
+        }))?,
+    }
+    Ok(result)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_block(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Block(blk) = x.kind else { return Err(LOWER_ERROR) }
+    fl.scope_count = fl.scope_count +% 1
+    if blk.is_unsafe { fl.unsafe_depth = fl.unsafe_depth +% 1 }
+    for s in h.typed_ids(hir.StmtId, blk.stmts) {
+        lower_stmt(fl, h, hp, ts, c, s)?
+    }
+    var value = Operand.Const(0)
+    match blk.tail {
+        Some(t) => {
+            let v = lower_operand(fl, h, hp, ts, c, t)?
+            let ts_ = (hx(h, t)?).span
+            value = stabilize(fl, c, ts, v, Some(ts_))?
+        },
+        None => if x.ty == types.VOID {
+            value = nothing(c, types.VOID)?
+        } else {
+            value = dead_operand(fl, h, hp, ts, c, x.ty)?
+        },
+    }
+    if blk.is_unsafe { fl.unsafe_depth = fl.unsafe_depth -% 1 }
+    let lvl = fl.scope_count -% 1
+    exit_scopes(fl, h, hp, ts, c, lvl, Some(blk.end_span), false)?
+    pop_scope(fl)
+    Ok(value)
+}
+
+/// Drops the innermost scope's entries.
+pub fn pop_scope(fl: &mut Fl) void {
+    let lvl = fl.scope_count -% 1
+    while true {
+        let last = match fl.scopes.last() {
+            Some(e) => *e,
+            None => break,
+        }
+        if last.scope < lvl { break }
+        let _ = fl.scopes.pop()
+    }
+    fl.scope_count = lvl
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_stmt(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    s: hir.StmtId,
+) Abort!void {
+    let st = *h.stmt(s)?
+    let lvl = fl.scope_count -% 1
+    match st.kind {
+        hir.HStmtKind.Let(l) => lower_let(fl, h, hp, ts, c, l, st.span),
+        hir.HStmtKind.Assign(a) => lower_assign(fl, h, hp, ts, c, a, st.span),
+        hir.HStmtKind.ExprStmt(es) => {
+            let op = lower_operand(fl, h, hp, ts, c, es.expr)?
+            discard_if_value(fl, c, ts, op, Some(st.span))
+        },
+        hir.HStmtKind.Defer(_) => Ok(
+            fl.scopes.push(scope_entry(NONE, Some(s), fl.unsafe_depth, None, lvl))?,
+        ),
+        hir.HStmtKind.ErrDefer(_) => Ok(
+            fl.scopes.push(scope_entry(NONE, None, fl.unsafe_depth, Some(s), lvl))?,
+        ),
+    }
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_let(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    l: hir.HLet,
+    span: Span,
+) Abort!void {
+    let pat = *h.pat(l.pattern)?
+    let ix = hx(h, l.init)?
+    match pat.kind {
+        hir.HPatKind.Bind(b) => {
+            var pending = Pending.init()
+            defer pending.deinit()
+            let rv = lower_rvalue(fl, h, hp, ts, c, l.init, &mut pending)?
+            bind_local(fl, h, hp, ts, c, b.local, rv, Some(ix.span), Some(pat.span))?
+            let hl = *h.local(b.local)?
+            if hir.is_internal_local(hp.get(hl.name)) {
+                name_internal_local(fl, h, hp, ts, c, b.local, rv)?
+            }
+            finish_pending(fl, &mut pending, Some(ix.span))?
+            Ok()
+        },
+        hir.HPatKind.Wild => {
+            let op = lower_operand(fl, h, hp, ts, c, l.init)?
+            discard_if_value(fl, c, ts, op, Some(pat.span))
+        },
+        _ => {
+            let _ = span
+            var p = cir.local_place(0)
+            if hir.is_place(h, ts, l.init) and not has_dyn_index(h, ts, l.init) {
+                p = lower_place(fl, h, hp, ts, c, l.init, false)?
+            } else {
+                let op = lower_operand(fl, h, hp, ts, c, l.init)?
+                if op_ty(fl, c, ts, op)? == types.NEVER {
+                    p = cir.local_place(new_temp(fl, c, pat.ty, None)?)
+                } else {
+                    p = cir.local_place(operand_to_temp_local(fl, c, ts, op, Some(ix.span))?)
+                }
+            }
+            bind_pattern(fl, h, hp, ts, c, l.pattern, p, Mode.Value, true, None)
+        },
+    }
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_assign(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    a: hir.HAssign,
+    span: Span,
+) Abort!void {
+    let v = hx(h, a.value)?
+    var ops = List(Operand).init(h.alloc)
+    defer ops.deinit()
+    match v.kind {
+        HExprKind.Binary(b) => if a.compound and
+            not heq(hp, b.op, "land") and
+            not heq(hp, b.op, "lor") {
+            var cp = Pending.init()
+            defer cp.deinit()
+            let args = [b.rhs]
+            lower_args(fl, h, hp, ts, c, &args, None, &[], false, &mut cp, false, &mut ops)?
+            let rhs = *ops.get(0)?
+            let lhs = lower_operand(fl, h, hp, ts, c, b.lhs)?
+            let p = lower_place(fl, h, hp, ts, c, a.place, true)?
+            let site = op_site(h, hp, ts, c, a.value)?
+            let op = copy_text(c, hp, b.op)?
+            let lt = hty(h, b.lhs)?
+            assign(
+                fl,
+                p,
+                Rvalue.BinOp(cir.BinOp { op: op, lhs: lhs, rhs: rhs, ty: lt, site: site }),
+                Some(span),
+            )?
+            finish_pending(fl, &mut cp, Some(span))?
+            return Ok()
+        },
+        _ => {},
+    }
+    var pending = Pending.init()
+    defer pending.deinit()
+    var rv = use_of(Operand.Const(0))
+    if is_pure(h, hp, a.place) {
+        rv = lower_rvalue(fl, h, hp, ts, c, a.value, &mut pending)?
+    } else {
+        let args = [a.value]
+        let aft = [a.place]
+        lower_args(fl, h, hp, ts, c, &args, None, &aft, false, &mut pending, false, &mut ops)?
+        rv = use_of(*ops.get(0)?)
+    }
+    let p = lower_place(fl, h, hp, ts, c, a.place, true)?
+    emit(fl, cir.Inst.Assign(cir.Assign {
+        dest: p,
+        value: rv,
+        span: Some(span),
+        proven: false,
+        raw: a.raw_owned
+    }))?
+    finish_pending(fl, &mut pending, Some(span))?
+    Ok()
+}
+
+/// Store a branch's value into the construct's result temporary.
+pub fn branch_result(
+    fl: &mut Fl,
+    c: &Cir,
+    ts: &mut Types,
+    value: Operand,
+    result: u32,
+    span: ?Span,
+) Abort!void {
+    if op_ty(fl, c, ts, value)? == types.NEVER { return Ok() }
+    if result != NONE { return assign(fl, cir.local_place(result), use_of(value), span) }
+    discard_if_value(fl, c, ts, value, span)
+}
+
+pub fn result_operand(fl: &Fl, c: &mut Cir, ts: &mut Types, ty: TypeId, result: u32) Abort!Operand {
+    if result != NONE { return use_place(fl, c, ts, cir.local_place(result)) }
+    if ty == types.NEVER { return nothing(c, types.NEVER) }
+    nothing(c, types.VOID)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_if(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.If(i) = x.kind else { return Err(LOWER_ERROR) }
+    if i.dead_then {
+        match i.else_ {
+            None => return nothing(c, types.VOID),
+            Some(el) => return lower_operand(fl, h, hp, ts, c, el),
+        }
+    }
+    let cond = lower_operand(fl, h, hp, ts, c, i.cond)?
+    var result = NONE
+    if not no_value(ts, x.ty) { result = new_temp(fl, c, x.ty, Some(x.span))? }
+    let then_bb = fl.b.new_block()?
+    let else_bb = if i.else_.is_some() { Some(fl.b.new_block()?) } else { None }
+    let join = fl.b.new_block()?
+    set_merge(fl, join, Some(i.if_span))
+    branch(fl, cond, then_bb, else_bb ?? join, Some(i.if_span))?
+    fl.b.switch_to(then_bb)
+    let v = lower_block(fl, h, hp, ts, c, i.then)?
+    let tx = hx(h, i.then)?
+    branch_result(fl, c, ts, v, result, Some(tx.span))?
+    let tend = match tx.kind {
+        HExprKind.Block(bl) => bl.end_span,
+        _ => tx.span,
+    }
+    goto(fl, join, Some(tend))?
+    if i.else_ is Some(el) and else_bb is Some(eb) {
+        fl.b.switch_to(eb)
+        let v2 = lower_operand(fl, h, hp, ts, c, el)?
+        let es = (hx(h, el)?).span
+        branch_result(fl, c, ts, v2, result, Some(es))?
+        goto(fl, join, Some(es))?
+    }
+    fl.b.switch_to(join)
+    result_operand(fl, c, ts, x.ty, result)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_short_circuit(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Binary(b) = x.kind else { return Err(LOWER_ERROR) }
+    let op_span = b.op_span ?? x.span
+    let lhs = lower_operand(fl, h, hp, ts, c, b.lhs)?
+    let result = new_temp(fl, c, types.BOOL, Some(x.span))?
+    let rhs_bb = fl.b.new_block()?
+    let short_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, Some(op_span))
+    let land = heq(hp, b.op, "land")
+    if land {
+        branch(fl, lhs, rhs_bb, short_bb, Some(op_span))?
+    } else {
+        branch(fl, lhs, short_bb, rhs_bb, Some(op_span))?
+    }
+    fl.b.switch_to(rhs_bb)
+    let rhs = lower_operand(fl, h, hp, ts, c, b.rhs)?
+    let rs = (hx(h, b.rhs)?).span
+    branch_result(fl, c, ts, rhs, result, Some(rs))?
+    goto(fl, join, Some(op_span))?
+    fl.b.switch_to(short_bb)
+    let sv = c.int_op(if land { 0 } else { 1 }, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(sv), Some(op_span))?
+    goto(fl, join, Some(op_span))?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// The end span of the block expression `e`.
+pub fn block_end(h: &Hir, e: hir.ExprId) Abort!Span {
+    let x = hx(h, e)?
+    match x.kind {
+        HExprKind.Block(bl) => Ok(bl.end_span),
+        _ => Ok(x.span),
+    }
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_loop(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Loop(l) = x.kind else { return Err(LOWER_ERROR) }
+    var result = NONE
+    if not no_value(ts, x.ty) { result = new_temp(fl, c, x.ty, Some(x.span))? }
+    let header = fl.b.new_block()?
+    set_loop(fl, header, Some(l.kw_span))
+    let exit_block = fl.b.new_block()?
+    set_merge(fl, exit_block, Some(l.kw_span))
+    goto(fl, header, Some(l.kw_span))?
+    fl.b.switch_to(header)
+    fl.loops.push(loop_context(e, header, exit_block, result, fl.scope_count, -1))?
+    let v = lower_block(fl, h, hp, ts, c, l.body)?
+    let end = block_end(h, l.body)?
+    discard_if_value(fl, c, ts, v, Some(end))?
+    goto(fl, header, Some(end))?
+    let _ = fl.loops.pop()
+    fl.b.switch_to(exit_block)
+    result_operand(fl, c, ts, x.ty, result)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_while(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.While(w) = x.kind else { return Err(LOWER_ERROR) }
+    let header = fl.b.new_block()?
+    set_loop(fl, header, Some(w.kw_span))
+    goto(fl, header, Some(w.kw_span))?
+    fl.b.switch_to(header)
+    let cond = lower_operand(fl, h, hp, ts, c, w.cond)?
+    let body_bb = fl.b.new_block()?
+    let exit_block = fl.b.new_block()?
+    set_merge(fl, exit_block, Some(w.kw_span))
+    branch(fl, cond, body_bb, exit_block, Some(w.kw_span))?
+    fl.b.switch_to(body_bb)
+    fl.loops.push(loop_context(e, header, exit_block, NONE, fl.scope_count, -1))?
+    let v = lower_block(fl, h, hp, ts, c, w.body)?
+    let end = block_end(h, w.body)?
+    discard_if_value(fl, c, ts, v, Some(end))?
+    goto(fl, header, Some(end))?
+    let _ = fl.loops.pop()
+    fl.b.switch_to(exit_block)
+    nothing(c, types.VOID)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_break(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Break(b) = x.kind else { return Err(LOWER_ERROR) }
+    let lc = find_loop(fl, b.target)?
+    if b.value is Some(v) {
+        let op = lower_operand(fl, h, hp, ts, c, v)?
+        let vs = (hx(h, v)?).span
+        if lc.result != NONE {
+            branch_result(fl, c, ts, op, lc.result, Some(vs))?
+        } else {
+            discard_if_value(fl, c, ts, op, Some(vs))?
+        }
+    }
+    exit_scopes(fl, h, hp, ts, c, lc.depth, Some(x.span), false)?
+    goto(fl, lc.exit_block, Some(x.span))?
+    start_dead_block(fl)?
+    nothing(c, types.NEVER)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_continue(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let t = match x.kind {
+        HExprKind.Continue(k) => k.target,
+        _ => return Err(LOWER_ERROR),
+    }
+    let lc = find_loop(fl, t)?
+    exit_scopes(fl, h, hp, ts, c, lc.continue_depth, Some(x.span), false)?
+    goto(fl, lc.header, Some(x.span))?
+    start_dead_block(fl)?
+    nothing(c, types.NEVER)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_return(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Return(r) = x.kind else { return Err(LOWER_ERROR) }
+    var value: ?Operand = None
+    if r.value is Some(v) {
+        let op = lower_operand(fl, h, hp, ts, c, v)?
+        let vs = (hx(h, v)?).span
+        let vty = op_ty(fl, c, ts, op)?
+        if vty == types.NEVER {
+            value = None
+        } else if fl.ret == types.VOID {
+            discard_if_value(fl, c, ts, op, Some(vs))?
+        } else {
+            value = Some(stabilize(fl, c, ts, op, Some(vs))?)
+        }
+    }
+    exit_scopes(fl, h, hp, ts, c, 0, Some(x.span), r.error_exit)?
+    terminate(fl, cir.Terminator.Return(cir.Return { value: value, span: Some(x.span) }))?
+    start_dead_block(fl)?
+    nothing(c, types.NEVER)
+}
