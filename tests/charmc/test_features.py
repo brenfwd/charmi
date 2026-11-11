@@ -146,7 +146,7 @@ class ManifestTests(FeatureTest):
         pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", optional = true }\n')
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning[W003]: the optional dependency `util` is never built: no feature turns it on\n",
+        self.assertIn("warning[W004]: the optional dependency `util` is never built: no feature turns it on\n",
                       r.stderr)
         self.assertIn('= help: add a feature under `[features]`, e.g. `util = ["dep:util"]`', r.stderr)
 

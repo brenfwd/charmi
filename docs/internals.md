@@ -2961,7 +2961,7 @@ scaffold.join_workspace appends a new package to the first `[workspace]` above w
 Features (D-2042..D-2046): features.charmi.  project.read_doc hands `[features]` to features.read_features_table
 (`Manifest.features`, one `FeatureSpec` per entry, its items `,`-joined in one pool text) and a dependency entry's
 `optional` / `features` / `default-features` to read_dep_feature_key (`DepSpec`); features.check_features then checks
-the manifest (D015: unknown items, `dep:` rules, cycles; W003). driver.stage_project calls features.resolve after the
+the manifest (D015: unknown items, `dep:` rules, cycles; W004). driver.stage_project calls features.resolve after the
 search path is built: a work list over the packages from the root (`--features` / `--no-default-features` /
 `--all-features` as `features.Selection`), the requests of every built package to its dependencies repeated until
 nothing changes (Cargo's union), written to `PackageInfo.features_on` / `features_declared`.  sema copies them into
