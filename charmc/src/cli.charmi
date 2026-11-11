@@ -9,6 +9,7 @@ import affected
 import audit
 import bindgen
 import buildcache
+import cacheverify
 import deps
 import diagnostics
 import diagnostics.Abort
@@ -147,6 +148,8 @@ pub const CliArgs = linear struct {
     locked_toolchain: bool,
     /// `--no-remote-cache`, `--remote-cache-write` (phase 12l, D-2091).
     no_remote_cache: bool,
+    /// Made when the command starts (remotecache.Settings.nonce).
+    remote_nonce: u64,
     remote_cache_write: bool,
     /// The `--filter` texts and `--variants` sets, in order (the test command's).
     pub filter_list: List(Arg),
@@ -235,6 +238,7 @@ pub const CliArgs = linear struct {
             no_cache: false,
             locked_toolchain: false,
             no_remote_cache: false,
+            remote_nonce: 0,
             remote_cache_write: false,
             filter_list: List(Arg).init(alloc),
             variant_list: List(Arg).init(alloc),
@@ -1376,7 +1380,12 @@ fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
         // bindgen stays charmi0's (phase 8 plan), the rest are 8x's.
         let all = argv.as_slice()
         let rest: [][]u8 = all.slice(1, all.len) ?? all
-        if first == "cache" { return buildcache.cache_main(env, rest) }
+        if first == "cache" {
+            if rest.len > 0 and rest[0] == "verify" {
+                return cacheverify.main(env, rest)
+            }
+            return buildcache.cache_main(env, rest)
+        }
         if first == "fetch" or first == "update" { return deps.main(env, ds, first, rest) }
         let q: []u8 = if first == "cache" {
             "buildcache.cache_main"
@@ -1531,6 +1540,15 @@ fn version_json(env: &Env, o: &mut List(u8)) Abort!void {
     diagnostics.add(o, "}\n")
 }
 
+// The nanoseconds of the wall clock: what tells this command from another
+// that has the same pid (remotecache.Settings.nonce).
+fn clock_nonce(env: &Env) u64 {
+    match env.clock().wall().since_epoch() {
+        Some(d) => u64.try_from(d.as_nanos() % 1000000000000000000) ?? 1,
+        None => 1,
+    }
+}
+
 // `run` once the command is one that parses the build flags.
 fn run_args(
     env: &Env,
@@ -1547,12 +1565,19 @@ fn run_args(
         diagnostics.add(&mut out.stdout, usage_of(command(a)))?
         return Ok(0)
     }
+    a.remote_nonce = clock_nonce(env)
     match check_search_dirs(env, argv, a, ds)? {
         Parsed.Fine => {},
         Parsed.Usage(m) => return usage_error(ds, m, command(a), out),
     }
     if toolchain_gate(env, argv, a, out)? is Some(st) { return Ok(st) }
-    if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
+    if a.variants {
+        // No profile (the sets name the flags), but the workspace root's
+        // `[cache] remote` still applies (phase 12l).
+        manifest_remote(env, argv, a)?
+    } else if apply_profile(env, argv, a, out)? is Some(st) {
+        return Ok(st)
+    }
     // The remote cache's settings (phase 12l, D-2093): refused before any
     // compile.
     let rs = remote_settings(a)
@@ -1597,6 +1622,25 @@ fn run_args(
         k = k +% 1
     }
     Ok(status)
+}
+
+// `[cache] remote` of the workspace root's charmi.toml into `a`, for a
+// command that resolves no profile (`build --variants`).
+fn manifest_remote(env: &Env, argv: &List([]u8), a: &mut CliArgs) Abort!void {
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var dir = List(u8).init(heap.page())
+    defer dir.deinit()
+    manifest_start_dir(argv, a, &mut dir)?
+    var sp = project.search_path_init(&mut pre, ".")?
+    defer sp.deinit()
+    let found = workspace.root_manifest(env, &mut pre, &mut sp, dir.as_slice())?
+    if found.root is Some(i) and
+        sp.manifests.get(i as usize) is Some(m) and
+        m.cache_remote is Some(u) {
+        a.remote_url.extend_from_slice(pre.get_text(u))?
+    }
+    Ok()
 }
 
 // The profile of this command (D-2027): `--profile NAME` / `--release`,
@@ -2203,6 +2247,7 @@ fn remote_settings(a: &CliArgs) remotecache.Settings {
         manifest_url: a.remote_url.as_slice(),
         write: a.remote_cache_write,
         off: a.no_remote_cache,
+        nonce: a.remote_nonce,
     }
 }
 
@@ -2705,6 +2750,13 @@ fn finished_line(env: &Env, a: &CliArgs, output: ?[]u8, ns: u64, o: &mut List(u8
     }
     add_or(&mut rest, " in ")?
     seconds(ns, &mut rest)?
+    if a.verbose {
+        let rs = remote_settings(a)
+        var got = List(u8).init(heap.page())
+        defer got.deinit()
+        buildcache.remote_downloaded(env, &rs, &mut got)?
+        if got.len() > 0 { status_line(o, "Downloaded", got.as_slice(), "")? }
+    }
     status_line(o, "Finished", rest.as_slice(), "")
 }
 

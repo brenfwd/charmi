@@ -270,7 +270,7 @@ class FileRemote(RemoteCase):
         p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "file://" + gone})
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         with open(os.path.join(self.xb, "charmi", "remote-state")) as f:
-            pid, failures, hits, misses, down, up = f.read().split()
+            pid, failures, hits, misses, down, up, nonce = f.read().split()
         # Off at the first failure: no further request was made (no miss).
         self.assertEqual((failures, hits, misses, down, up), ("2", "0", "0", "0", "0"))
 
@@ -336,6 +336,95 @@ class FileRemote(RemoteCase):
         for ns in ("obj", "build"):
             self.assertFalse([f for f in os.listdir(os.path.join(self.remote, ns)) if ".tmp-" in f])
 
+    def test_verbose_names_the_downloaded_entries(self) -> None:
+        self.write_remote()
+        build = ["build", "src/main.charmi", "-o", "out/app", "-v"]
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, build)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertRegex(p.stderr.decode(), r"(?m)^ +Downloaded [1-9][0-9]* cache entr(y|ies) \([0-9]+ \S+\)$")
+        # A local hit downloads nothing: no line.
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, build)
+        self.assertNotIn("Downloaded", p.stderr.decode())
+        # Without -v the status is not shown (stderr is a pipe).
+        shutil.rmtree(self.xb)
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+
+    def test_state_names_the_command_by_a_nonce(self) -> None:
+        self.write_remote()
+        with open(os.path.join(self.xa, "charmi", "remote-state")) as f:
+            words = f.read().split()
+        self.assertEqual(len(words), 7, words)
+        self.assertTrue(all(w.isdigit() for w in words), words)
+        self.assertGreater(int(words[6]), 0)
+
+    def verify(self, xdg: str, extra: list[str] | None = None, pkg: str | None = None):
+        return self.run_on(pkg or self.b, xdg, {}, ["cache", "verify"] + (extra or []))
+
+    def read_through_b(self) -> None:
+        self.write_remote()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+
+    def test_verify_without_a_record(self) -> None:
+        p = self.verify(self.xb)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("nothing to verify", p.stdout.decode())
+        self.assertFalse(os.path.exists(os.path.join(self.xb, "charmi", "remote-hits")))
+
+    def test_no_remote_records_no_hits(self) -> None:
+        self.run_on(self.b, self.xb)
+        self.assertFalse(os.path.exists(os.path.join(self.xb, "charmi", "remote-hits")))
+
+    def test_verify_accepts_honest_entries(self) -> None:
+        self.read_through_b()
+        p = self.verify(self.xb, ["--all"])
+        self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
+        self.assertRegex(p.stdout.decode(), r"verified [1-9][0-9]* entries of 1 commands: [1-9][0-9]* identical, 0 different")
+        # The rebuild left nothing behind and did not touch the executable's path.
+        self.assertEqual([d for d in os.listdir(os.path.join(self.xb, "charmi")) if d.startswith("verify-")], [])
+        self.assertFalse(os.path.exists(os.path.join(self.b, "out", "app")))
+
+    def test_verify_samples(self) -> None:
+        self.read_through_b()
+        p = self.verify(self.xb, ["--sample", "1"])
+        self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
+        self.assertIn("of 1 commands", p.stdout.decode())
+
+    def test_verify_catches_a_planted_entry(self) -> None:
+        """A writer with a valid hash but another object: what the key check cannot see."""
+        import hashlib
+        self.write_remote()
+        planted = ""
+        for name in sorted(remote_entries(self.remote)):
+            if not name.startswith("obj/"):
+                continue
+            path = os.path.join(self.remote, name)
+            with open(path, "rb") as f:
+                data = f.read()
+            head = b"\0".join(data.split(b"\0", 4)[:4]) + b"\0"
+            payload = data.split(b"\0", 4)[4][65:]
+            # One letter of a message string the object holds: the object still links.
+            at = payload.find(b"cannot start the main thread")
+            self.assertGreaterEqual(at, 0)
+            payload = payload[:at] + b"k" + payload[at + 1:]
+            with open(path, "wb") as f:
+                f.write(head + hashlib.sha256(payload).hexdigest().encode() + b"\0" + payload)
+            planted = name
+        self.assertTrue(planted)
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, ["build", "src/main.charmi", "-o", "out/app"])
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        v = self.verify(self.xb, ["--all"])
+        self.assertEqual(v.returncode, 1, v.stdout.decode() + v.stderr.decode())
+        self.assertRegex(v.stderr.decode(), r"MISMATCH obj/[0-9a-f]{64}: the entry from the remote has sha256 [0-9a-f]{64}, "
+                                            r"a local rebuild made [0-9a-f]{64}\n")
+        self.assertIn("  = help: delete the entries named above on the remote", v.stderr.decode())
+
+    def test_verify_arguments(self) -> None:
+        p = self.verify(self.xb, ["--bogus"])
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("error: `cache verify` takes `--sample N` or `--all`", p.stderr.decode())
+
 
 class Settings(RemoteCase):
     """`[cache] remote` in charmi.toml and the flags."""
@@ -391,6 +480,15 @@ class Settings(RemoteCase):
         self.assertIn("error[D004]: `cache.remote` in `charmi.toml` uses plain http to `cache.example.com`, which is "
                       "not this machine", err)
         self.assertIn("= help: use https://cache.example.com/c", err)
+
+    def test_variants_read_the_manifest_remote(self) -> None:
+        self.write_remote()
+        self.set_manifest(self.b, f'remote = "{self.url}"\n')
+        out = os.path.join(self.b, "vout")
+        p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "--variants", "-O0;-O2", "-o", out])
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        st = self.run_on(self.b, self.xb, {}, ["cache", "stats"])
+        self.assertRegex(st.stdout.decode(), r"remote: [^\n]*last command: [1-9][0-9]* hits")
 
 
 class Refusals(RemoteCase):

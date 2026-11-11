@@ -3405,7 +3405,18 @@ use the network.  `validate` runs before a compile (cli.run_args) and again at e
 from any path is never contacted.  HTTP is one `curl -q --globoff` per request: credentials on its stdin (`-H @-`),
 the body on its stdout with the status appended (`-w "\n%{http_code}"`), killed past the 256 MiB cap.  Per-command
 counts (failures, hits, misses, bytes down / up) are `<cache>/remote-state` (`PID` and five numbers), which turns
-the remote off after two failures and feeds `charmi cache stats`.
+the remote off after two failures and feeds `charmi cache stats`.  Unit 2 (D-2130..D-2132): the line is `PID COUNTS...
+NONCE`, the nonce being `Settings.nonce` (the clock's nanoseconds, made once in cli.run_args), so a command that
+reuses a pid does not inherit the failure count of the last.  Every remote hit is appended to `<cache>/remote-hits`
+(`cmd TAB CWD TAB ARGS...` once per command, `hit TAB NS TAB KEY` per entry; a `build` or `check` command only is
+recorded for a rebuild; the file is dropped at 256 KiB): `charmi cache verify` (charmc/src/cacheverify.charmi) runs a
+random sample of those commands again with an empty `XDG_CACHE_HOME` below the cache root, no remote and the
+executable at a temporary `-o`, and compares each hit entry with the rebuild's byte for byte.  A `build` entry is
+compared from the part after its input log (`buildcache.build_tail`): the log probes every parent directory's
+charmi.toml, so its bytes depend on how deep the checkout is.  `build --variants` reads `[cache] remote` too
+(cli.manifest_remote); `-v` prints `Downloaded N cache entries (SIZE)` before `Finished`.  tests/run_tests.py
+`--cache-twice` builds one case in 16 (`--cache-twice-remote N`) also with a writer and a reader of a `file://`
+remote, each with an empty local cache.
 
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
