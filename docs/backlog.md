@@ -760,3 +760,15 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
+
+### std.pipe follow-ups (phase 11y unit 1, 2026-11-11; D-1845 "Reviews"; owner: 11y units 2-6 as noted)
+- **`Reject` with the expected value** (unit 2): "sum: frame 1: invalid value 209" does not say what was expected;
+  a two-value or message form.
+- **Stream offsets in framer errors** (unit 2): "(at byte N)" is the offset in the read-ahead after compaction;
+  count stream bytes per direction and report those.
+- **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
+  `check_levels`; the user's field needs `@compile_error_at` with a reflection-row span.
+- **User framers, lines, MQTT** (unit 6, D-1844): a framer interface (`find_frame(buf)`), `Lines`, `Delimited`,
+  and a fixed header before the length (MQTT's type byte) as a `Framing` option.
+- **Byte layers that cannot be copied** (unit 4): the prefix is read through a copy of the reading layers (D-1841);
+  a linear cipher clears eagerly or offers a state snapshot.

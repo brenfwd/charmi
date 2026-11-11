@@ -1,0 +1,222 @@
+// Phase 11y unit 1 (D-1841, D-1842): bounded fuzz of a stack (a switched byte layer, a 2-byte varint framer
+// with max 20, a checksum frame layer) on hostile input.  3,000 random streams of at most 64 bytes, fed in random
+// pieces of 1-8 bytes with the cipher on or off: no panic, every frame within the framer's max, and an error
+// stops the stream.  Then 1,000 round trips of 1-6 random frames, the cipher enabled at a random frame on both
+// sides and the stream fed in random pieces: every frame comes back exactly; the same streams with one byte
+// flipped never panic.
+// expect-output:
+// random: 3000 streams, 0 frames, 2899 errors, limits hold: true
+// round trips: 1000 streams, 3456 frames, all exact: true
+// flipped: 1000 streams, 1256 frames, 992 errors, limits hold: true
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 16
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(2), min: 1, max: 20 }
+
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 3
+        }
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+}
+
+pub const Sum = struct {
+    pub const LEVEL: pipe.Level = .Frames
+    pub const NAME: []u8 = "sum"
+
+    pub fn init() Sum { Sum {} }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let s = sum(frame.as_slice())
+        frame.push(s)?
+        Ok()
+    }
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let got = frame.pop() ?? return Err(pipe.Reject.Invalid(-1))
+        if got != sum(frame.as_slice()) { return Err(pipe.Reject.Invalid(got as i64)) }
+        Ok()
+    }
+}
+
+fn sum(b: []u8) u8 {
+    var s: u8 = 0
+    for x in b { s = s +% x }
+    s
+}
+
+const Io = pipe.Stack(
+    struct {
+        pub cipher: pipe.Switch(Xor),
+        pub framing: pipe.Framed(P, FRAME),
+        pub sum: Sum,
+    },
+)
+
+const Rng = struct {
+    state: u64,
+
+    fn next(self: &mut Self) u64 {
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        self.state >> 33
+    }
+
+    fn below(self: &mut Self, n: u64) u64 { if n == 0 { 0 } else { self.next() % n } }
+
+    fn byte(self: &mut Self) u8 { self.below(256).truncate(u8) }
+}
+
+const Tally = struct {
+    frames: usize,
+    errors: usize,
+    ok: bool,
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+// Feeds `data` in random pieces, taking every frame; the first error ends it.  Returns the frames.
+fn consume(
+    rx: &mut Io,
+    data: []u8,
+    rng: &mut Rng,
+    t: &mut Tally,
+    got: &mut List(u8),
+    enable_at: usize,
+) !void {
+    var at: usize = 0
+    var frames: usize = 0
+    if enable_at == 0 { rx.enable(Xor { key: 5 })? }
+    while at < data.len {
+        let piece = (rng.below(8) as usize) +% 1
+        let end = if at +% piece > data.len { data.len } else { at +% piece }
+        rx.feed(data.slice(at, end) ?? "")?
+        at = end
+        loop {
+            match rx.next() {
+                Ok(Some(f)) => {
+                    if f.len > FRAME.max { t.ok = false }
+                    got.extend_from_slice(f)?
+                    got.push(0xff)?
+                    t.frames = t.frames +% 1
+                    frames = frames +% 1
+                    if frames == enable_at {
+                        if not rx.at_boundary() { t.ok = false }
+                        rx.enable(Xor { key: 5 })?
+                    }
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    t.errors = t.errors +% 1
+                    return Ok()
+                },
+            }
+        }
+    }
+    Ok()
+}
+
+fn run(w: dyn io.Writer) !void {
+    var rng = Rng { state: 11 }
+    var got = List(u8).init(heap.page())
+    defer got.deinit()
+    var data = List(u8).init(heap.page())
+    defer data.deinit()
+
+    // Random streams.
+    var t = Tally { frames: 0, errors: 0, ok: true }
+    for _ in 0..3000 {
+        data.clear()
+        let n = rng.below(65) as usize
+        for _ in 0..n { data.push(rng.byte())? }
+        var rx = Io.init(heap.page())
+        defer rx.deinit()
+        let on: usize = if rng.below(2) == 0 { 0 } else { 1000 }
+        got.clear()
+        consume(&mut rx, data.as_slice(), &mut rng, &mut t, &mut got, on)?
+    }
+    fmt(
+        "random: 3000 streams, {} frames, {} errors, limits hold: {}\n",
+        t.frames,
+        t.errors,
+        t.ok,
+    ).write_to(w)?
+
+    // Round trips, then the same streams with one byte flipped.
+    var rt = Tally { frames: 0, errors: 0, ok: true }
+    var ft = Tally { frames: 0, errors: 0, ok: true }
+    var sent = List(u8).init(heap.page())
+    defer sent.deinit()
+    var body = List(u8).init(heap.page())
+    defer body.deinit()
+    for _ in 0..1000 {
+        var tx = Io.init(heap.page())
+        defer tx.deinit()
+        sent.clear()
+        let count = (rng.below(6) as usize) +% 1
+        let switch_at = rng.below(count as u64 +% 1) as usize
+        for k in 0..count {
+            if k == switch_at { tx.enable(Xor { key: 5 })? }
+            body.clear()
+            let len = (rng.below(19) as usize) +% 1
+            for _ in 0..len { body.push(rng.byte())? }
+            tx.write_frame(body.as_slice())?
+            sent.extend_from_slice(body.as_slice())?
+            sent.push(0xff)?
+        }
+        data.clear()
+        data.extend_from_slice(tx.output())?
+        var rx = Io.init(heap.page())
+        defer rx.deinit()
+        got.clear()
+        consume(&mut rx, data.as_slice(), &mut rng, &mut rt, &mut got, switch_at)?
+        if got.as_slice() != sent.as_slice() { rt.ok = false }
+
+        let flip = rng.below(data.len() as u64) as usize
+        let bit = 1u8.shl_wrapping(rng.below(8).truncate(u8))
+        match data.get_mut(flip) {
+            Some(b) => { *b = *b ^ bit },
+            None => {},
+        }
+        var ry = Io.init(heap.page())
+        defer ry.deinit()
+        got.clear()
+        consume(&mut ry, data.as_slice(), &mut rng, &mut ft, &mut got, switch_at)?
+    }
+    fmt(
+        "round trips: 1000 streams, {} frames, all exact: {}\n",
+        rt.frames,
+        rt.errors == 0 and rt.ok,
+    ).write_to(w)?
+    fmt(
+        "flipped: 1000 streams, {} frames, {} errors, limits hold: {}\n",
+        ft.frames,
+        ft.errors,
+        ft.ok,
+    ).write_to(w)
+}
