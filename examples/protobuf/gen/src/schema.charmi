@@ -1,0 +1,423 @@
+// schema: the parsed .proto files, as plain records in arenas.
+//
+// Records refer to each other by index (`msg: u32`) and to their text by `Text`
+// handles into one byte pool, so every record is plain data (idioms L5, D5) and the
+// parser, the checker and the emitter share them without borrowing each other.
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.String
+import std.str.fmt
+
+/// A piece of text in the schema's pool.
+pub const Text = struct {
+    pub start: u32,
+    pub len: u32,
+
+    /// No text.
+    pub const EMPTY: Text = Text { start: 0, len: 0 }
+
+    pub fn is_empty(self: &Self) bool { self.len == 0 }
+}
+
+/// Where something is in a .proto file (1-based line and column).
+pub const Pos = struct {
+    pub file: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// The scalar value types (protobuf.dev/programming-guides/proto3#scalar).
+pub const Scalar = enum {
+    Double,
+    Float,
+    Int32,
+    Int64,
+    UInt32,
+    UInt64,
+    SInt32,
+    SInt64,
+    Fixed32,
+    Fixed64,
+    SFixed32,
+    SFixed64,
+    Bool,
+    String,
+    Bytes,
+
+    /// Whether the value is a number (packable when repeated).
+    pub fn is_numeric(self: &Self) bool { not (self is .String) and not (self is .Bytes) }
+
+    /// Whether the type may be a map key (any integer, `bool` or `string`).
+    pub fn is_key(self: &Self) bool {
+        match *self {
+            .Double | .Float | .Bytes => false,
+            _ => true,
+        }
+    }
+}
+
+/// The scalar named `name`, if it is one.
+pub fn scalar_named(name: []u8) ?Scalar {
+    const NAMES: [15][]u8 = [
+        "double",
+        "float",
+        "int32",
+        "int64",
+        "uint32",
+        "uint64",
+        "sint32",
+        "sint64",
+        "fixed32",
+        "fixed64",
+        "sfixed32",
+        "sfixed64",
+        "bool",
+        "string",
+        "bytes",
+    ]
+    const ALL: [15]Scalar = [
+        .Double,
+        .Float,
+        .Int32,
+        .Int64,
+        .UInt32,
+        .UInt64,
+        .SInt32,
+        .SInt64,
+        .Fixed32,
+        .Fixed64,
+        .SFixed32,
+        .SFixed64,
+        .Bool,
+        .String,
+        .Bytes,
+    ]
+    for i in 0usize..15 {
+        if mem.eql(u8, NAMES[i], name) { return Some(ALL[i]) }
+    }
+    None
+}
+
+/// A field's cardinality.
+pub const Label = enum {
+    /// proto3's default: no presence, the zero value is not encoded.
+    Implicit,
+    /// `optional`: explicit presence (`?T`).
+    Optional,
+    Repeated,
+    /// proto2's `required`: always encoded.
+    Required,
+}
+
+/// A field's type: a scalar, or a name the checker resolves to a message or enum.
+pub const Type = enum {
+    Scalar(Scalar),
+    Named,
+    Message(u32),
+    Enum(u32),
+}
+
+pub const Syntax = enum { Proto2, Proto3 }
+
+pub const File = struct {
+    /// The path as given (or as found for an import).
+    pub path: Text,
+    /// The generated module's name (the file name without `.proto`).
+    pub stem: Text,
+    /// The `package` line ("" without one).
+    pub package_: Text,
+    pub syntax: Syntax,
+}
+
+pub const Import = struct {
+    pub from: u32,
+    pub path: Text,
+    pub pos: Pos,
+    /// The imported file, once loaded.
+    pub target: ?u32,
+}
+
+pub const Message = struct {
+    pub file: u32,
+    pub parent: ?u32,
+    pub name: Text,
+    /// The fully qualified proto name (`tutorial.Person.PhoneNumber`).
+    pub full: Text,
+    /// The Charmi path from module level (`Person.PhoneNumber`).
+    pub path: Text,
+    pub doc: Text,
+    pub pos: Pos,
+    /// The message can contain itself (its decode and encode recurse).
+    pub recursive: bool,
+}
+
+pub const Field = struct {
+    pub msg: u32,
+    pub name: Text,
+    /// The Charmi field name (the proto name, with `_` added after a keyword).
+    pub ident: Text,
+    pub number: u32,
+    pub label: Label,
+    pub ty: Type,
+    /// The type as written, for `Named`.
+    pub type_name: Text,
+    /// The key type of a `map<K, V>` field (`ty` is the value type).
+    pub key: ?Scalar,
+    pub oneof: ?u32,
+    /// `[packed = ..]` when written.
+    pub packed: ?bool,
+    pub doc: Text,
+    pub pos: Pos,
+    /// A singular message field whose type contains this message: held in a `Box`.
+    pub boxed: bool,
+}
+
+pub const Oneof = struct {
+    pub msg: u32,
+    pub name: Text,
+    /// The Charmi enum's name inside the message (`Contact`).
+    pub ident: Text,
+    pub doc: Text,
+    pub pos: Pos,
+}
+
+pub const Enum = struct {
+    pub file: u32,
+    pub parent: ?u32,
+    pub name: Text,
+    pub full: Text,
+    pub path: Text,
+    pub doc: Text,
+    pub pos: Pos,
+    /// `option allow_alias = true;`: two names may share a number.
+    pub allow_alias: bool,
+}
+
+pub const Value = struct {
+    pub en: u32,
+    pub name: Text,
+    /// The Charmi variant (`PHONE_TYPE_MOBILE` -> `Mobile`).
+    pub variant: Text,
+    pub number: i32,
+    pub doc: Text,
+    pub pos: Pos,
+    /// A second name for a number an earlier value has (`allow_alias`): no variant.
+    pub alias: bool,
+}
+
+/// A `reserved` field-number range (`hi` inclusive) or name of a message.
+pub const Reserved = struct {
+    pub msg: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub name: Text,
+}
+
+/// What generation stops with (the message is in `Schema.error`).
+pub const Fail = enum { Invalid, OutOfMemory, StackExhausted }
+
+/// The adapter for `map_err`.
+pub fn oom(_: AllocError) Fail { .OutOfMemory }
+
+/// Every file, message, field, enum and value parsed, and the text they use.
+pub const Schema = linear struct {
+    pool: List(u8),
+    pub files: List(File),
+    pub imports: List(Import),
+    pub messages: List(Message),
+    pub fields: List(Field),
+    pub oneofs: List(Oneof),
+    pub enums: List(Enum),
+    pub values: List(Value),
+    pub reserved: List(Reserved),
+    /// The first error, `path:line:col: message`.
+    pub error: String,
+
+    pub fn init(alloc: Allocator) Schema {
+        Schema {
+            pool: List(u8).init(alloc),
+            files: List(File).init(alloc),
+            imports: List(Import).init(alloc),
+            messages: List(Message).init(alloc),
+            fields: List(Field).init(alloc),
+            oneofs: List(Oneof).init(alloc),
+            enums: List(Enum).init(alloc),
+            values: List(Value).init(alloc),
+            reserved: List(Reserved).init(alloc),
+            error: String.new(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Schema {
+            pool,
+            files,
+            imports,
+            messages,
+            fields,
+            oneofs,
+            enums,
+            values,
+            reserved,
+            error,
+        } = self
+        pool.deinit()
+        files.deinit()
+        imports.deinit()
+        messages.deinit()
+        fields.deinit()
+        oneofs.deinit()
+        enums.deinit()
+        values.deinit()
+        reserved.deinit()
+        error.deinit()
+    }
+
+    /// The text `t` refers to.
+    pub fn get(self: &Self, t: Text) []u8 {
+        let start = t.start as usize
+        self.pool.as_slice().slice(start, start +% (t.len as usize)) ?? ""
+    }
+
+    /// Copies `b` into the pool.
+    pub fn add(self: &mut Self, b: []u8) Fail!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        let len = u32.try_from(b.len) ?? return Err(.OutOfMemory)
+        self.pool.extend_from_slice(b).map_err(oom)?
+        Ok(Text { start, len })
+    }
+
+    /// The text of `parts` joined with `sep` (skipping empty parts), in the pool.
+    pub fn join(self: &mut Self, a: Text, sep: u8, b: Text) Fail!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        self.copy(a)?
+        if not a.is_empty() and not b.is_empty() { self.pool.push(sep).map_err(oom)? }
+        self.copy(b)?
+        let len = u32.try_from(self.pool.len() -% (start as usize)) ?? return Err(.OutOfMemory)
+        Ok(Text { start, len })
+    }
+
+    // Appends a copy of pool text `t` (the pool may move while growing, so byte by byte
+    // from an index, not from a slice of itself).
+    fn copy(self: &mut Self, t: Text) Fail!void {
+        for i in 0..t.len {
+            let at = (t.start as usize) +% (i as usize)
+            let b = *(self.pool.get(at) ?? return Err(.OutOfMemory))
+            self.pool.push(b).map_err(oom)?
+        }
+        Ok()
+    }
+
+    // Appends `x` to `xs`; its index.
+    fn push_record(comptime T: type, xs: &mut List(T), x: T) Fail!u32 {
+        let id = u32.try_from(xs.len()) ?? return Err(.OutOfMemory)
+        xs.push(x).map_err(oom)?
+        Ok(id)
+    }
+
+    pub fn add_file(self: &mut Self, f: File) Fail!u32 {
+        Schema.push_record(File, &mut self.files, f)
+    }
+
+    pub fn add_import(self: &mut Self, i: Import) Fail!u32 {
+        Schema.push_record(Import, &mut self.imports, i)
+    }
+
+    pub fn add_message(self: &mut Self, m: Message) Fail!u32 {
+        Schema.push_record(Message, &mut self.messages, m)
+    }
+
+    pub fn add_field(self: &mut Self, f: Field) Fail!u32 {
+        Schema.push_record(Field, &mut self.fields, f)
+    }
+
+    pub fn add_oneof(self: &mut Self, o: Oneof) Fail!u32 {
+        Schema.push_record(Oneof, &mut self.oneofs, o)
+    }
+
+    pub fn add_enum(self: &mut Self, e: Enum) Fail!u32 {
+        Schema.push_record(Enum, &mut self.enums, e)
+    }
+
+    pub fn add_value(self: &mut Self, v: Value) Fail!u32 {
+        Schema.push_record(Value, &mut self.values, v)
+    }
+
+    pub fn add_reserved(self: &mut Self, r: Reserved) Fail!u32 {
+        Schema.push_record(Reserved, &mut self.reserved, r)
+    }
+
+    pub fn set_syntax(self: &mut Self, file: u32, syntax: Syntax) void {
+        if self.files.get_mut(file as usize) is Some(f) { f.syntax = syntax }
+    }
+
+    pub fn set_package(self: &mut Self, file: u32, package_: Text) void {
+        if self.files.get_mut(file as usize) is Some(f) { f.package_ = package_ }
+    }
+
+    pub fn set_allow_alias(self: &mut Self, en: u32, yes: bool) void {
+        if self.enums.get_mut(en as usize) is Some(e) { e.allow_alias = yes }
+    }
+
+    /// The records, for the checker to fill in what parsing leaves open (resolved
+    /// types, Charmi names): the fields are read-only outside this module (D-086).
+    pub fn messages_mut(self: &mut Self) []mut Message { self.messages.as_mut_slice() }
+
+    pub fn fields_mut(self: &mut Self) []mut Field { self.fields.as_mut_slice() }
+
+    pub fn oneofs_mut(self: &mut Self) []mut Oneof { self.oneofs.as_mut_slice() }
+
+    pub fn enums_mut(self: &mut Self) []mut Enum { self.enums.as_mut_slice() }
+
+    pub fn values_mut(self: &mut Self) []mut Value { self.values.as_mut_slice() }
+
+    pub fn imports_mut(self: &mut Self) []mut Import { self.imports.as_mut_slice() }
+
+    /// Records the first error, at `pos`; returns `Invalid` to propagate.
+    pub fn fail(self: &mut Self, pos: Pos, msg: []u8) Fail { self.fail_name(pos, msg, "", "") }
+
+    /// `fail` with the message `before` + `name` + `after` ("unknown type `" + .. + "`").
+    pub fn fail_name(self: &mut Self, pos: Pos, before: []u8, name: []u8, after: []u8) Fail {
+        self.fail_name3(pos, before, name, after, "")
+    }
+
+    /// `fail` with the message `a` + `b` + the pool text `t` + `d`.
+    pub fn fail_text(self: &mut Self, pos: Pos, a: []u8, b: []u8, t: Text, d: []u8) Fail {
+        let start = t.start as usize
+        let text = self.pool.as_slice().slice(start, start +% (t.len as usize)) ?? ""
+        if not self.error.is_empty() { return .Invalid }
+        let path = match self.files.get(pos.file as usize) {
+            Some(f) => f.path,
+            None => Text.EMPTY,
+        }
+        let pstart = path.start as usize
+        let file = self.pool.as_slice().slice(pstart, pstart +% (path.len as usize)) ?? ""
+        let r = fmt("{}:{}:{}: error: {}{}{}{}", file, pos.line, pos.col, a, b, text, d).append_to(
+            &mut self.error,
+        )
+        if r is Err(_) { return .OutOfMemory }
+        Fail.Invalid
+    }
+
+    /// The byte at pool offset `i` (0 past the end).
+    pub fn byte(self: &Self, i: usize) u8 { *(self.pool.get(i) ?? &0) }
+
+    /// `fail` with the message `a` + `b` + `c` + `d`.
+    pub fn fail_name3(self: &mut Self, pos: Pos, a: []u8, b: []u8, c: []u8, d: []u8) Fail {
+        if not self.error.is_empty() { return .Invalid }
+        let path = match self.files.get(pos.file as usize) {
+            Some(f) => f.path,
+            None => Text.EMPTY,
+        }
+        let start = path.start as usize
+        let file = self.pool.as_slice().slice(start, start +% (path.len as usize)) ?? ""
+        let r = fmt("{}:{}:{}: error: {}{}{}{}", file, pos.line, pos.col, a, b, c, d).append_to(
+            &mut self.error,
+        )
+        if r is Err(_) { return .OutOfMemory }
+        Fail.Invalid
+    }
+}

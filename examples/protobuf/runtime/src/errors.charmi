@@ -1,0 +1,246 @@
+// protobuf.errors: what decoding and encoding report.
+//
+// A decode error names the field it happened in ("tutorial.Person.phones.number")
+// and the byte offset.  The path is kept in a fixed buffer inside the error, not as
+// a slice of the field names: an error holding a `[]u8` is a view, and a decode
+// function taking an allocator and the input could then not return it (B004).
+
+import std.io
+import std.str.StrBuf
+import std.str.fmt
+import std.testing
+
+/// Longest field path an error keeps; a deeper path keeps its innermost part.
+pub const PATH_MAX: usize = 120
+
+/// Where a decode error happened: the dotted field path (outermost first) and the
+/// offset of the byte that was wrong, from the start of the input.
+pub const Location = struct {
+    // The path, right-aligned, 8 bytes per word.  Words, not `[PATH_MAX]u8`: a struct
+    // holding both a `[]u8` and a `[N]u8` (the reader holds a `Location`) makes every
+    // `u8` its methods return count as a loan on it (a charmc false positive, B001;
+    // docs/protobuf-findings.md).
+    words: [15]u64,
+    len: Range(usize, 0, 121),
+    /// The outer part of the path did not fit.
+    cut: bool,
+    pub offset: usize,
+
+    /// No path yet, at `offset`.
+    pub fn at(offset: usize) Location {
+        Location { words: [0u64] ** 15, len: 0, cut: false, offset }
+    }
+
+    /// The length of the path in bytes.
+    pub fn path_len(self: &Self) usize { self.len }
+
+    // Byte `i` of the buffer.
+    fn byte(self: &Self, i: usize) u8 {
+        let w = self.words.get(i / 8) ?? return 0
+        (*w).shr_wrapping(((i % 8) * 8).truncate(u32)).truncate(u8)
+    }
+
+    fn set_byte(self: &mut Self, i: usize, b: u8) void {
+        let shift = ((i % 8) * 8).truncate(u32)
+        let k = i / 8
+        if k < 15 {
+            let w = self.words[k]
+            self.words[k] = (w & ~(0xff_u64.shl_wrapping(shift))) | (b as u64).shl_wrapping(shift)
+        }
+    }
+
+    /// The path, outermost name first, copied into `out`.
+    pub fn path(self: &Self, out: &mut [PATH_MAX]u8) []u8 {
+        var n: usize = 0
+        for i in (PATH_MAX - self.len)..PATH_MAX {
+            if n < PATH_MAX {
+                out[n] = self.byte(i)
+                n += 1
+            }
+        }
+        let s: []u8 = out
+        s.slice(0, n) ?? s
+    }
+
+    // Prepends `part` and, when the path is not empty, a dot.  The path is stored
+    // right-aligned, so prepending writes to the left of it.
+    fn prepend(self: &mut Self, part: []u8) void {
+        let sep: usize = if self.len == 0 { 0 } else { 1 }
+        let need = part.len +% sep
+        if need > PATH_MAX - self.len {
+            self.cut = true
+            return
+        }
+        var at = PATH_MAX - self.len
+        if sep == 1 and at > 0 {
+            at -= 1
+            self.set_byte(at, b'.')
+        }
+        var i = part.len
+        while i > 0 and at > 0 {
+            i -= 1
+            at -= 1
+            self.set_byte(at, part[i])
+        }
+        self.len = PATH_MAX - at
+    }
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        if self.cut { w.write_all("...")? }
+        var buf: [PATH_MAX]u8 = [0u8] ** PATH_MAX
+        w.write_all(self.path(&mut buf))
+    }
+}
+
+/// What was wrong with the input.
+pub const Problem = enum {
+    /// The input ends inside a value.
+    Truncated,
+    /// A varint longer than 10 bytes.
+    VarintTooLong,
+    /// A 10-byte varint whose value does not fit in 64 bits.
+    VarintOverflow,
+    /// A field number of 0, or above 2^29 - 1.
+    InvalidFieldNumber,
+    /// Wire type 6 or 7, which protobuf does not define.
+    InvalidWireType(u8),
+    /// A wire type this field's declared type cannot have (the wire type seen).
+    WrongWireType(u8),
+    /// A group (wire types 3 and 4, proto2's deprecated encoding): not supported.
+    Group,
+    /// A `string` field that is not valid UTF-8.
+    InvalidUtf8,
+    /// A length beyond the bytes left, or an input over the size limit.
+    TooLarge,
+    /// Messages nested deeper than the depth limit.
+    TooDeep,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match *self {
+            .Truncated => w.write_all("truncated input"),
+            .VarintTooLong => w.write_all("varint longer than 10 bytes"),
+            .VarintOverflow => w.write_all("varint overflows 64 bits"),
+            .InvalidFieldNumber => w.write_all("invalid field number"),
+            .InvalidWireType(t) => fmt("invalid wire type {}", t).write_to(w),
+            .WrongWireType(t) => fmt("unexpected wire type {}", t).write_to(w),
+            .Group => w.write_all("groups are not supported"),
+            .InvalidUtf8 => w.write_all("invalid UTF-8 in a string field"),
+            .TooLarge => w.write_all("length exceeds the input or the size limit"),
+            .TooDeep => w.write_all("messages nested too deeply"),
+        }
+    }
+}
+
+/// Why `decode` failed.
+pub const DecodeError = enum {
+    /// The input is malformed: what, and where.
+    Invalid(Problem, Location),
+    OutOfMemory,
+    /// The decoder's own recursion bound (above the depth limit; not reached in
+    /// practice, since `TooDeep` comes first).
+    StackExhausted,
+
+    /// The same error, inside field `name` (number `number`; `name` is "" for a
+    /// field the schema does not declare, then the number is used).
+    pub fn in_field(self: Self, number: u32, name: []u8) DecodeError {
+        match self {
+            .Invalid(p, loc) => {
+                var l = loc
+                if name.len > 0 {
+                    l.prepend(name)
+                } else {
+                    var text = StrBuf(16).new()
+                    let _ = fmt("#{}", number).write_to(dyn io.Writer(&mut text))  // 11 bytes at most
+                    l.prepend(text.as_str().bytes())
+                }
+                DecodeError.Invalid(p, l)
+            },
+            _ => self,
+        }
+    }
+
+    /// The same error inside the message type `name` (the outermost step).
+    pub fn in_message(self: Self, name: []u8) DecodeError {
+        match self {
+            .Invalid(p, loc) => {
+                var l = loc
+                l.prepend(name)
+                DecodeError.Invalid(p, l)
+            },
+            _ => self,
+        }
+    }
+
+    /// The problem, when the input was malformed.
+    pub fn problem(self: &Self) ?Problem {
+        match *self {
+            .Invalid(p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match self {
+            .Invalid(p, loc) => {
+                if loc.path_len() > 0 { fmt("{}: ", loc).write_to(w)? }
+                fmt("{} at byte {}", p, loc.offset).write_to(w)
+            },
+            .OutOfMemory => w.write_all("out of memory"),
+            .StackExhausted => w.write_all("messages nested too deeply"),
+        }
+    }
+}
+
+/// Why `encode` failed.
+pub const EncodeError = enum {
+    OutOfMemory,
+    /// A message or field longer than 2 GiB - 1, protobuf's limit.
+    TooLarge,
+    /// Messages nested deeper than the depth limit (a hand-built recursive message).
+    TooDeep,
+    StackExhausted,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match *self {
+            .OutOfMemory => w.write_all("out of memory"),
+            .TooLarge => w.write_all("message larger than 2 GiB"),
+            .TooDeep | .StackExhausted => w.write_all("messages nested too deeply"),
+        }
+    }
+}
+
+test "a path is built from the innermost field outwards" {
+    let e = DecodeError.Invalid(.InvalidUtf8, Location.at(17))
+    let full = e.in_field(1, "number").in_field(4, "phones").in_message("tutorial.Person")
+    match full {
+        .Invalid(_, loc) => {
+            var buf: [PATH_MAX]u8 = [0u8] ** PATH_MAX
+            testing.expect_eq([]u8, "tutorial.Person.phones.number", loc.path(&mut buf))?
+            testing.expect_eq(usize, 17, loc.offset)?
+        },
+        _ => return Err(testing.fail("not Invalid")),
+    }
+}
+
+test "an unknown field is named by its number" {
+    let e = DecodeError.Invalid(.Group, Location.at(0)).in_field(1234, "").in_message("M")
+    match e {
+        .Invalid(_, loc) => {
+            var buf: [PATH_MAX]u8 = [0u8] ** PATH_MAX
+            testing.expect_eq([]u8, "M.#1234", loc.path(&mut buf))?
+        },
+        _ => return Err(testing.fail("not Invalid")),
+    }
+}
+
+test "a path that does not fit keeps its inner part" {
+    var e = DecodeError.Invalid(.Truncated, Location.at(0)).in_field(1, "inner")
+    for _ in 0..40 { e = e.in_field(2, "outer") }
+    match e {
+        .Invalid(_, loc) => {
+            testing.expect(loc.cut)?
+            testing.expect(loc.path_len() <= PATH_MAX)?
+        },
+        _ => return Err(testing.fail("not Invalid")),
+    }
+}

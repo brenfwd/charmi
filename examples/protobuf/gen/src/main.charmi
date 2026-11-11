@@ -1,0 +1,244 @@
+// protoc-gen-charmi: Charmi code from .proto files.
+//
+//     protoc-gen-charmi [--out DIR] [--module PATH] [--runtime NAME] [-I DIR]... FILE.proto...
+//
+// Parses each FILE and the files it imports (found beside the importing file or under
+// an `-I` directory), checks them, and writes DIR/<name>.charmi for every file (DIR
+// defaults to `.`).  `--module` is the module path DIR is at inside the package that
+// uses the code (`pb` for `src/pb`): imports between generated modules use it.
+// `--runtime` names the runtime package (default `protobuf`).  On an error it prints
+// `file:line:col: error: ...` and exits with status 1; on a usage error, status 2.
+
+import check
+import emit
+import parse
+import schema
+import schema.Fail
+import schema.File
+import schema.Pos
+import schema.Schema
+import schema.Text
+import std.collections.List
+import std.fs
+import std.fs.path
+import std.io
+import std.mem
+import std.process
+import std.str.Str
+import std.str.String
+import std.str.fmt
+
+const USAGE: []u8 =
+    "usage: protoc-gen-charmi [--out DIR] [--module PATH] [--runtime NAME] [-I DIR]... FILE.proto...\n"
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let code = run(&env)?
+    env.finish()
+    if code != 0 { process.exit(code) }
+    Ok()
+}
+
+/// The command line.
+const Command = struct {
+    out: []u8,
+    module: []u8,
+    runtime: []u8,
+}
+
+// The exit status: 0, 1 (an error in the .proto files) or 2 (usage).
+fn run(env: &Env) !u8 {
+    let alloc = env.allocator()
+    var err = env.stderr()
+    let args = env.args()
+    var cmd = Command { out: ".", module: "", runtime: "protobuf" }
+    var inputs = List([]u8).init(alloc)
+    errdefer inputs.deinit()
+    var includes = List([]u8).init(alloc)
+    errdefer includes.deinit()
+    var usage: ?[]u8 = None
+    var i: usize = 1
+    while i < args.len() {
+        let a = args.get(i) ?? break
+        i += 1
+        let takes_value = mem.eql(u8, a, "--out") or
+            mem.eql(u8, a, "--module") or
+            mem.eql(u8, a, "--runtime") or
+            mem.eql(u8, a, "-I")
+        if takes_value {
+            let v = args.get(i) ?? ""
+            i = i +% 1  // below args.len()
+            if v.len == 0 {
+                usage = Some(a)
+                break
+            }
+            if mem.eql(u8, a, "--out") {
+                cmd.out = v
+            } else if mem.eql(u8, a, "--module") {
+                cmd.module = v
+            } else if mem.eql(u8, a, "--runtime") {
+                cmd.runtime = v
+            } else {
+                includes.push(v)?
+            }
+        } else if mem.starts_with(u8, a, "-") {
+            usage = Some(a)
+            break
+        } else {
+            inputs.push(a)?
+        }
+    }
+    let bad = usage ?? ""
+    if bad.len > 0 or inputs.len() == 0 {
+        if bad.len > 0 and not mem.eql(u8, bad, "--help") {
+            fmt("protoc-gen-charmi: bad option {}\n", bad).write_to(dyn io.Writer(&mut err))?
+        }
+        err.print(USAGE)?
+        inputs.deinit()
+        includes.deinit()
+        return Ok(2)
+    }
+    var s = Schema.init(alloc)
+    errdefer s.deinit()
+    let opts = emit.Options { module: cmd.module, runtime: cmd.runtime }
+    let r = generate(env.fs(), &mut s, inputs.as_slice(), includes.as_slice(), cmd.out, &opts)
+    inputs.deinit()
+    includes.deinit()
+    var code: u8 = 0
+    if r is Err(e) {
+        code = 1
+        match e {
+            .Invalid => fmt("{}\n", s.error.as_bytes()).write_to(dyn io.Writer(&mut err))?,
+            .OutOfMemory => err.print("protoc-gen-charmi: out of memory\n")?,
+            .StackExhausted => err.print("protoc-gen-charmi: messages nested too deeply\n")?,
+        }
+    }
+    s.deinit()
+    Ok(code)
+}
+
+// Loads, checks and generates.
+fn generate(
+    fsys: &fs.Fs,
+    s: &mut Schema,
+    inputs: [][]u8,
+    includes: [][]u8,
+    out_dir: []u8,
+    opts: &emit.Options,
+) Fail!void {
+    for input in inputs {
+        let p = s.add(input)?
+        if find_file(s, p) is Some(_) { continue }
+        let none = Pos { file: 0, line: 0, col: 0 }
+        if load(fsys, s, p)? is None { return Err(s.fail_text(none, "cannot read `", "", p, "`")) }
+    }
+    // Imports, breadth first (the list grows while it is walked).
+    var k: usize = 0
+    while k < s.imports.len() {
+        let imp = *(s.imports.get(k) ?? break)
+        let found = resolve_import(fsys, s, imp.from, imp.path, includes)?
+        let target = found
+            ?? return Err(s.fail_text(imp.pos, "cannot find import `", "", imp.path, "`"))
+        if s.imports_mut().get_mut(k) is Some(r) { r.target = Some(target) }
+        k += 1
+    }
+    check.check(s)?
+    // One output per stem.
+    for a in 0..s.files.len() {
+        let fa = *(s.files.get(a) ?? break)
+        for b in 0..a {
+            let fb = *(s.files.get(b) ?? continue)
+            if mem.eql(u8, s.get(fa.stem), s.get(fb.stem)) {
+                let pos = Pos { file: a.truncate(u32), line: 1, col: 1 }
+                return Err(
+                    s.fail_text(pos, "two files would both generate `", "", fa.stem, ".charmi`"),
+                )
+            }
+        }
+    }
+    let _ = fsys.create_dir(out_dir)  // it may exist; a failure shows when writing
+    for i in 0..s.files.len() {
+        let f = *(s.files.get(i) ?? break)
+        var text = String.new(s.files.alloc)
+        errdefer text.deinit()
+        emit.emit_file(&mut text, s, i.truncate(u32), opts)?
+        var target = String.new(s.files.alloc)
+        errdefer target.deinit()
+        fmt("{}/{}.charmi", out_dir, s.get(f.stem)).append_to(&mut target).map_err(schema.oom)?
+        let written = fsys.write_file(target.as_bytes(), text.as_bytes())
+        if written is Err(_) {
+            let t = s.add(target.as_bytes())?
+            return Err(
+                s.fail_text(
+                    Pos { file: i.truncate(u32), line: 1, col: 1 },
+                    "cannot write `",
+                    "",
+                    t,
+                    "`",
+                ),
+            )
+        }
+        target.deinit()
+        text.deinit()
+    }
+    Ok()
+}
+
+// The file already loaded from `p`.
+fn find_file(s: &Schema, p: Text) ?u32 {
+    for (i, f) in s.files.as_slice().enumerate() {
+        if mem.eql(u8, s.get(f.path), s.get(p)) { return Some(i.truncate(u32)) }
+    }
+    None
+}
+
+// Reads the file at pool text `p` and parses it; `None` when it cannot be read.
+fn load(fsys: &fs.Fs, s: &mut Schema, p: Text) Fail!?u32 {
+    var data = match fsys.read_file(s.get(p), s.files.alloc) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    }
+    errdefer data.deinit()
+    let text = s.add(data.as_slice())?
+    data.deinit()
+    // The module's name: the file name without `.proto`, `-` and `.` as `_`.
+    var stem = List(u8).init(s.files.alloc)
+    errdefer stem.deinit()
+    let base = path.basename(s.get(p))
+    let cut = if mem.ends_with(u8, base, ".proto") { base.len -% 6 } else { base.len }
+    for c in base.slice(0, cut) ?? base {
+        stem.push(if c == b'-' or c == b'.' { b'_' } else { c }).map_err(schema.oom)?
+    }
+    let st = s.add(stem.as_slice())?
+    stem.deinit()
+    let id = s.add_file(File { path: p, stem: st, package_: Text.EMPTY, syntax: .Proto2 })?
+    if Str.from_utf8(s.get(text)) is Err(_) {
+        return Err(s.fail(Pos { file: id, line: 1, col: 1 }, "the file is not valid UTF-8"))
+    }
+    parse.parse_file(s, id, text)?
+    Ok(Some(id))
+}
+
+// The file `name` imported from file `from`: beside it, then under each `-I` directory.
+fn resolve_import(fsys: &fs.Fs, s: &mut Schema, from: u32, name: Text, includes: [][]u8) Fail!?u32 {
+    let from_path = match s.files.get(from as usize) {
+        Some(f) => f.path,
+        None => return Err(.Invalid),
+    }
+    var dirs = List(Text).init(s.files.alloc)
+    errdefer dirs.deinit()
+    // The directory part of the importer's path: a prefix of it in the pool.
+    let dir_len = (path.dirname(s.get(from_path)) ?? "").len
+    let here = Text { start: from_path.start, len: dir_len.truncate(u32) }
+    dirs.push(here).map_err(schema.oom)?
+    for inc in includes { dirs.push(s.add(inc)?).map_err(schema.oom)? }
+    var found: ?u32 = None
+    for dir in dirs.iter() {
+        let candidate = if dir.is_empty() { name } else { s.join(*dir, b'/', name)? }
+        found = find_file(s, candidate)
+        if found is None { found = load(fsys, s, candidate)? }
+        if found is Some(_) { break }
+    }
+    dirs.deinit()
+    Ok(found)
+}

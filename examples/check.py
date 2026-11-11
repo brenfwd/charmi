@@ -15,6 +15,10 @@ Usage (from the repo root):  uv run python examples/check.py
   --deny-unsafe --require-safety` run in its directory (phase 7b), and a
   package with a `test.expected.txt` must print exactly that for `charmc
   test` run in its directory (phase 7c).
+* examples/protobuf (its README.md) is three packages: `demo` is checked like
+  examples/packages/*, and `charmc test` must pass in `runtime`, `gen` and
+  `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
+  generated code is current and interop with Google's protobuf.
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
@@ -453,6 +457,20 @@ def check_application(app):
     return None
 
 
+# examples/protobuf: packages whose `charmc test` must pass.
+PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/gen", "protobuf/demo"]
+
+
+def check_tests_pass(job):
+    """`charmc test` in examples/REL must exit 0 with an "ok" result (job: (label, REL))."""
+    pkg_dir = os.path.join(HERE, job[1])
+    proc = subprocess.run(COMPILER + ["test"], cwd=pkg_dir, env=package_env(), capture_output=True, text=True,
+                          timeout=TIMEOUT)
+    if proc.returncode != 0 or "test result: ok." not in proc.stdout:
+        return f"[test] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+    return None
+
+
 def check_rejected(path):
     text = open(path).read()
     want = expected_errors(text)
@@ -545,6 +563,9 @@ def check_all(workers):
     for name in sorted(os.listdir(pkgs)):
         if os.path.isfile(os.path.join(pkgs, name, "charmi.toml")):
             jobs.append((os.path.join(pkgs, name), check_package))
+    jobs.append((os.path.join(HERE, "protobuf", "demo"), check_package))
+    for rel in PROTOBUF_TESTED:
+        jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
     for app in APPLICATIONS:
         jobs.append((app, check_application))
     failed = 0
