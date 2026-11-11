@@ -154,7 +154,7 @@ class LayoutTests(WorkspaceTest):
         self.assertLess(r.stdout.index("Testing app"), r.stdout.index("Testing util"))
         r = self.charmi("test", "--jobs", "0")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("invalid --jobs `0` (expected a whole number above 0)", r.stderr)
+        self.assertIn("invalid --jobs `0` (expected a whole number above 0, or `auto`)", r.stderr)
 
     def test_tree_and_clean(self) -> None:
         self.make_workspace()
