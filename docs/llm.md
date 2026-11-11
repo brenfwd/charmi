@@ -901,13 +901,15 @@ charmi watch --no-clear -q build    # watch's own options go before the command
 **Dependencies** (charmi.toml's `[dependencies]` is edited for you; comments and other lines are kept):
 ```
 charmi add ../util                      # util = { path = "../util" }  (the name is util's [package] name)
-charmi add github.com/foo/http          # http = { git = "https://github.com/foo/http", tag = "v1.4.2" }: the highest version tag
-charmi add github.com/foo/http@v1.4.1   # that tag (or --tag T / --branch B / --rev C); --dev: [dev-dependencies]
+charmi add github.com/foo/http          # http = "github.com/foo/http@v1.4.2": the highest version tag
+charmi add github.com/foo/http@v1.4.1   # that tag (--tag T / --branch B / --rev C pin with the table form); --dev: [dev-dependencies]
 charmi tree                             # app / └── http v1.4.1 (git https://github.com/foo/http, tag v1.4.1 @ 3f2a9c1)
 charmi update                           # Updating http main (3f2a9c1) -> main (9c1d0e4); Unchanged 2 packages
 charmi remove http                      # the entry and its lock entry gone
 charmi clean                            # removes target/ (--cache: the build cache too)
 ```
+A dependency can also be a requirement string, `http = "github.com/foo/http@v1.4"` (the lowest tag that works; `host/user/repo` or a full URL): `charmi fetch` takes, per repository, the lowest tag that satisfies the highest requirement in the whole graph (minimal version selection) and writes it to `charmi.lock`; `charmi fetch --locked` fails instead of changing the lock (CI); `charmi update [NAME]` moves to the newest tag of the same major, never to the next major. Two majors of one repository (`D016`, naming who needs which), a missing tag (`D017`) and a stale lock in a build (`D018`) say what to change; builds never run `git`.
+
 `add` and `remove` lock at once (as `charmi fetch`); if the dependency cannot be fetched, charmi.toml is put back as it was. A dependency is always named by its own `[package] name` (path or git), whatever the directory or repository is called. There is no package registry yet: give a path or a git URL. Then `import util` / `import http.client` in the code. A library made by `charmi new util --lib` (no `version`) is version 0.0.0.
 
 **Workspaces** (D-2034): several packages, one `charmi.lock`, one `target/`, one set of profiles. The root charmi.toml needs one table; `charmi new` inside it adds members:

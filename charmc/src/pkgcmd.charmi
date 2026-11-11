@@ -18,6 +18,7 @@ import events
 import inputs
 import manifest_edit
 import manifest_edit.Edit
+import mvs
 import project
 import project.PackageInfo
 import std.collections.List
@@ -375,8 +376,11 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             Source.Git => "git",
         }
         let path: [3][]u8 = [table, name.as_slice(), key]
-        let same = manifest_edit.lookup_str(h.text.as_slice(), &path, &mut old)? and
-            same_source(kind, old.as_slice(), source.as_slice())
+        var found = manifest_edit.lookup_str(h.text.as_slice(), &path, &mut old)?
+        if not found and key == "git" {
+            found = string_form_url(h.text.as_slice(), table, name.as_slice(), &mut old)?
+        }
+        let same = found and same_source(kind, old.as_slice(), source.as_slice())
         if not same {
             var m = List(u8).init(heap.page())
             defer m.deinit()
@@ -435,7 +439,7 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
 // Writes the lock; on failure puts charmi.toml back.
 fn lock_or_restore(env: &Env, ds: &mut Diagnostics, h: &Here, cache: []u8, command: []u8) Abort!u8 {
     let q = deps.Quiet { locked_line: false, update_lines: false }
-    let st = deps.fetch_here(env, ds, "fetch", cache, false, false, false, &[], q)?
+    let st = deps.fetch_here(env, ds, "fetch", cache, false, false, false, false, &[], q)?
     if st == 0 { return Ok(0) }
     let back = write_back(env, h.manifest.as_slice(), h.text.as_slice())
     var m = List(u8).init(heap.page())
@@ -493,6 +497,18 @@ fn strip_slash(s: []u8) []u8 {
     var n = s.len
     while n > 1 and byte(s, n -% 1) == 47 { n = n -% 1 }
     sub(s, 0, n)
+}
+
+// The URL of an entry written as `name = "host/user/repo@v1.4"` (D-2051) into `url`.
+fn string_form_url(manifest: []u8, table: []u8, name: []u8, url: &mut List(u8)) Abort!bool {
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    let path: [2][]u8 = [table, name]
+    if not manifest_edit.lookup_str(manifest, &path, &mut text)? { return Ok(false) }
+    var req = List(u8).init(heap.page())
+    defer req.deinit()
+    let (why, _) = project.split_dep_string(text.as_slice(), url, &mut req)?
+    Ok(why.len == 0)
 }
 
 fn same_source(kind: Source, old: []u8, new: []u8) bool {
@@ -649,6 +665,7 @@ fn git_entry(
 ) Abort!u8 {
     var req = req0
     var spec = req.spec
+    var from_at = false
     // `HOST/OWNER/REPO@TAG`: the tag after the last `/`'s `@`.
     let last_slash = last_index(spec, 47) ?? 0
     if last_index(spec, 64) is Some(at) and at > last_slash {
@@ -665,6 +682,7 @@ fn git_entry(
         }
         req.tag = sub(spec, at +% 1, spec.len)
         spec = sub(spec, 0, at)
+        from_at = true
     }
     if mem.index_of(u8, spec, 58) is Some(c) and
         mem.starts_with(u8, sub(spec, c, spec.len), "://") {
@@ -708,10 +726,28 @@ fn git_entry(
         let u = strip_git(source.as_slice())
         import_name(sub(u, (last_index(u, 47) ?? 0) +% 1, u.len), name)?
     }
-    put(value, "{ git = ")?
-    deps.toml_string(source.as_slice(), value)?
     put(shown, "git ")?
     put(shown, source.as_slice())?
+    // A version tag found or named after `@` is written as a requirement, `"github.com/foo/http@v1.4.2"` (D-2051);
+    // `--tag`, `--branch` and `--rev` keep the table form (a pin).
+    if k == "tag" and (tag_buf.len() > 0 or from_at) and mvs.parse_tag(v).is_some() {
+        var entry = List(u8).init(heap.page())
+        defer entry.deinit()
+        let https = "https://"
+        let src = source.as_slice()
+        put(
+            &mut entry,
+            if mem.starts_with(u8, src, https) { sub(src, https.len, src.len) } else { src },
+        )?
+        put(&mut entry, "@")?
+        put(&mut entry, v)?
+        deps.toml_string(entry.as_slice(), value)?
+        put(shown, ", tag ")?
+        put(shown, v)?
+        return Ok(0)
+    }
+    put(value, "{ git = ")?
+    deps.toml_string(source.as_slice(), value)?
     put(value, ", ")?
     put(value, k)?
     put(value, " = ")?

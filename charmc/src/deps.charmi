@@ -21,6 +21,7 @@ import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
 import inputs
+import mvs
 import project
 import project.DepSpec
 import project.Manifest
@@ -43,6 +44,7 @@ import std.testing
 import support.pyfmt
 import support.sort
 import toml
+import vsel
 
 pub const LOCK_NAME: []u8 = "charmi.lock"
 pub const LOCK_VERSION: i128 = 1
@@ -130,7 +132,7 @@ fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
 /// What a git operation gave.
 pub const Git = enum { Ok, Fail, Cache, Refused }
 
-fn is_ok(g: Git) bool { match g { Git.Ok => true, _ => false } }
+pub fn is_ok(g: Git) bool { match g { Git.Ok => true, _ => false } }
 
 fn wget(xs: &List([]u8), i: usize) []u8 {
     match xs.get(i) {
@@ -298,7 +300,7 @@ pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut L
     Ok(result)
 }
 
-fn strip(s: []u8) []u8 {
+pub fn strip(s: []u8) []u8 {
     var a: usize = 0
     var b = s.len
     while a < b and is_space(byte(s, a)) { a = a +% 1 }
@@ -1961,8 +1963,17 @@ fn spec_source_text(ds: &mut Diagnostics, spec: &DepSpec) Abort!void {
     ds.push("`)")
 }
 
+/// The tag chosen for a repository whose requirements are string-form (`"URL@v1.4"`, vsel.charmi).
+pub const Pick = struct {
+    pub url: Text,
+    pub tag: Text,
+}
+
 /// One run of the resolution (mode "build" or "fetch").
 pub const Resolver = linear struct {
+    /// The chosen tag per repository (a fetch: vsel.select; a build: the lock).
+    pub mut sel: List(Pick),
+    pub locked: bool,
     pub manifest: u32,
     pub fetch: bool,
     pub cache: Text,
@@ -1981,6 +1992,8 @@ pub const Resolver = linear struct {
 
     pub fn deinit(self: Self) Graph {
         let Resolver {
+            sel,
+            locked: _,
             manifest: _,
             fetch: _,
             cache: _,
@@ -1998,6 +2011,7 @@ pub const Resolver = linear struct {
             chains,
         } = self
         update_names.deinit()
+        sel.deinit()
         lock.deinit()
         fetched.deinit()
         chains.deinit()
@@ -2005,7 +2019,7 @@ pub const Resolver = linear struct {
     }
 }
 
-fn mdir(sp: &SearchPath, i: u32) Text {
+pub fn mdir(sp: &SearchPath, i: u32) Text {
     match sp.manifests.get(i as usize) {
         Some(m) => m.dir,
         None => diagnostics.EMPTY,
@@ -2069,6 +2083,8 @@ pub fn new_resolver(
     let rr = real_text(ds, b.as_slice())?
     b.deinit()
     Ok(Resolver {
+        sel: List(Pick).init(ds.alloc()),
+        locked: false,
         manifest: manifest,
         fetch: fetch,
         cache: cache,
@@ -2087,7 +2103,7 @@ pub fn new_resolver(
     })
 }
 
-fn fail(
+pub fn fail(
     r: &mut Resolver,
     ds: &mut Diagnostics,
     code: []u8,
@@ -2109,7 +2125,7 @@ fn lock_path(ds: &Diagnostics, sp: &SearchPath, r: &Resolver, out: &mut List(u8)
 }
 
 /// Reads the lock once; true if there is one (`r.lock`).
-fn get_lock(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, r: &mut Resolver) Abort!bool {
+pub fn get_lock(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, r: &mut Resolver) Abort!bool {
     if not r.lock_read {
         r.lock_read = true
         var p = List(u8).init(ds.alloc())
@@ -2143,6 +2159,10 @@ pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolve
     let root_name = match mname(sp, r.manifest) {
         Some(n) => n,
         None => ds.text("(root)")?,
+    }
+    if r.fetch {
+        vsel.select(env, ds, sp, r)?
+        if not r.graph.ok { return Ok() }
     }
     var queue = List(Request).init(ds.alloc())
     defer queue.deinit()
@@ -2269,13 +2289,143 @@ fn add_edge(sp: &mut SearchPath, r: &mut Resolver, req: &Request, pkg: u32) Abor
     }
 }
 
+/// The tag a string-form requirement (`"URL@v1.4"`) stands for: a fetch's selection (vsel.select), a build's lock.
+/// It becomes the spec's `tag`, so that everything below sees a dependency on a tag.  Errors (D016: another major
+/// than the one chosen; D018: the lock or the selection does not cover the requirement) are reported at the entry;
+/// false then.
+fn select_spec(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    req: &mut Request,
+) Abort!bool {
+    let want = req.spec.req ?? return Ok(true)
+    let url = req.spec.git ?? diagnostics.EMPTY
+    var tag: ?Text = None
+    if r.fetch {
+        for p in r.sel.as_slice() {
+            if ds.text_eq(p.url, url) { tag = Some(p.tag) }
+        }
+    } else if get_lock(env, ds, sp, r)? {
+        let e = lock_get(ds, &r.lock, ds.get_text(req.spec.name))
+        if e is Some(entry) {
+            var src = List(u8).init(ds.alloc())
+            defer src.deinit()
+            put(&mut src, "git+")?
+            put(&mut src, ds.get_text(url))?
+            if entry.tag.len != 0 and ds.get_text(entry.source) == src.as_slice() {
+                tag = Some(entry.tag)
+            }
+        }
+    } else if r.lock_failed {
+        return Ok(false)
+    }
+    let have = tag ?? {
+        stale_lock(ds, r, req, "has no entry for it")?
+        return Ok(false)
+    }
+    var wb = List(u8).init(ds.alloc())
+    defer wb.deinit()
+    put(&mut wb, ds.get_text(want))?
+    var hb = List(u8).init(ds.alloc())
+    defer hb.deinit()
+    put(&mut hb, ds.get_text(have))?
+    let wv = mvs.parse_req(wb.as_slice()) ?? return Ok(true)
+    let hv = mvs.parse_tag(hb.as_slice()) ?? {
+        stale_lock(ds, r, req, "records a tag that is not a version")?
+        return Ok(false)
+    }
+    if hv.major != wv.major {
+        let m = ds.mark()
+        ds.push("two major versions of `")?
+        ds.push_text(url)?
+        ds.push("`: `")?
+        chain_text(ds, chain_of_req(r, req), req.spec.name)?
+        ds.push("` needs ")?
+        ds.push_text(want)?
+        ds.push(" but the build uses ")?
+        ds.push_text(have)?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "D016",
+            t,
+            req.spec.span,
+            "one major per build",
+            &[],
+            "a build uses one major version of a repository: change one requirement, or update the package that asks for the other (D-2052)",
+        )?
+        return Ok(false)
+    }
+    let ok = if wv.pre.len != 0 { mvs.cmp(hv, wv) == 0 } else { mvs.cmp(hv, wv) >= 0 }
+    if not ok {
+        let why: []u8 = if r.fetch {
+            "needs a version that only a requirement behind a pinned dependency asked for"
+        } else {
+            "records an older tag"
+        }
+        stale_lock(ds, r, req, why)?
+        return Ok(false)
+    }
+    req.spec.tag = Some(have)
+    Ok(true)
+}
+
+fn stale_lock(ds: &mut Diagnostics, r: &mut Resolver, req: &Request, why: []u8) Abort!void {
+    let m = ds.mark()
+    if r.fetch {
+        ds.push("the requirement `")?
+        ds.push_text(req.spec.name)?
+        ds.push("` (")?
+        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
+        ds.push(") of `")?
+        ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
+        ds.push("` was not seen when the versions were chosen")?
+    } else {
+        ds.push("`charmi.lock` ")?
+        ds.push(why)?
+        ds.push(": `")?
+        ds.push_text(req.spec.name)?
+        ds.push("` asks for ")?
+        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
+        ds.push(" of `")?
+        ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
+        ds.push("`")?
+    }
+    let t = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("required by ")?
+    chain_text(ds, chain_of_req(r, req), req.spec.name)?
+    let n = ds.since(m2)
+    let fetching = r.fetch
+    fail(
+        r,
+        ds,
+        "D018",
+        t,
+        req.spec.span,
+        "not covered",
+        &[n],
+        if fetching {
+            "name it in the root `[dependencies]` too (a requirement behind a pinned `tag` / `rev` dependency is not walked yet, D-2054)"
+        } else {
+            "run `charmi fetch` to choose the versions again and write `charmi.lock` (D-2054)"
+        },
+    )
+}
+
 fn resolve_request(
     env: &Env,
     ds: &mut Diagnostics,
     sp: &mut SearchPath,
     r: &mut Resolver,
-    req: &Request,
+    requested: &Request,
 ) Abort!?u32 {
+    var chosen = *requested
+    if not select_spec(env, ds, sp, r, &mut chosen)? { return Ok(None) }
+    let req = &chosen
     if by_name(ds, sp, &r.graph, ds.get_text(req.spec.name)) is Some(e) {
         return merge_with_existing(env, ds, sp, r, req, e)
     }
@@ -3404,7 +3554,7 @@ fn git_fetch(
     Ok(done)
 }
 
-fn mirror_for(
+pub fn mirror_for(
     env: &Env,
     ds: &mut Diagnostics,
     r: &mut Resolver,
@@ -3739,6 +3889,7 @@ pub fn fetch_graph(
     package_cache: []u8,
     offline: bool,
     verify: bool,
+    locked: bool,
     update_all: bool,
     update_names: []Text,
     out: &mut Graph,
@@ -3758,7 +3909,7 @@ pub fn fetch_graph(
     g.deinit()
     res?
     mv?
-    fetch_rest(env, ds, sp, mi, out, verify, update_names)
+    fetch_rest(env, ds, sp, mi, out, verify, locked, update_names)
 }
 
 fn fetch_rest(
@@ -3768,6 +3919,7 @@ fn fetch_rest(
     mi: u32,
     g: &mut Graph,
     verify: bool,
+    locked: bool,
     update_names: []Text,
 ) Abort!void {
     for name in update_names {
@@ -3853,7 +4005,9 @@ fn fetch_rest(
                 keep_other_entries(ds, &old, &mut lock)?
             }
         }
-        if lock.packages.len() > 0 or inputs.exists(env, ds, path.as_slice()) {
+        if locked {
+            if not lock_unchanged(env, ds, path.as_slice(), &lock)? { g.ok = false }
+        } else if lock.packages.len() > 0 or inputs.exists(env, ds, path.as_slice()) {
             var why = List(u8).init(ds.alloc())
             defer why.deinit()
             if not write_lock(env, ds, path.as_slice(), &lock, &mut why)? {
@@ -3869,6 +4023,35 @@ fn fetch_rest(
         }
     }
     Ok()
+}
+
+/// `fetch --locked`: true when the lock file at `path` already holds `lock`; else D018 naming what would move.
+fn lock_unchanged(env: &Env, ds: &mut Diagnostics, path: []u8, lock: &Lock) Abort!bool {
+    var old = Lock.init()
+    defer old.deinit()
+    let had = inputs.exists(env, ds, path)
+    if had and read_lock(env, ds, path, &mut old)? != LockRead.Good { return Ok(false) }
+    var a = List(u8).init(ds.alloc())
+    defer a.deinit()
+    var b = List(u8).init(ds.alloc())
+    defer b.deinit()
+    serialize_lock(ds, &old, &mut a)?
+    serialize_lock(ds, lock, &mut b)?
+    if a.as_slice() == b.as_slice() { return Ok(true) }
+    if not had and lock.packages.len() == 0 { return Ok(true) }
+    var moves = List(u8).init(ds.alloc())
+    defer moves.deinit()
+    report_moves(ds, &old, lock, &mut moves)?
+    let m = ds.mark()
+    ds.push("`charmi.lock` is out of date, and `--locked` does not let it change")?
+    let t = ds.since(m)
+    let n = ds.text(strip(moves.as_slice()))?
+    let help = ds.text(
+        "run `charmi fetch` and commit the new `charmi.lock`, or leave out `--locked` (D-2054)",
+    )?
+    let l = ds.text("would change")?
+    let _ = ds.error_full("D018", t, None, l, &[], &[n], Some(help))?
+    Ok(false)
 }
 
 // -- roots: collisions and overlaps ---------------------------------------------------
@@ -4015,7 +4198,7 @@ pub fn check_roots(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!void 
 // -- command line: charmc fetch / update -----------------------------------------------
 
 pub const FETCH_USAGE: []u8 =
-    "usage:\n  charmi fetch [--offline] [--verify] [--package-cache DIR] [--error-format=human|short]\n  charmi update [NAME...] [--offline] [--package-cache DIR] [--error-format=human|short]\n"
+    "usage:\n  charmi fetch [--offline] [--locked] [--verify] [--package-cache DIR] [--error-format=human|short]\n  charmi update [NAME...] [--offline] [--package-cache DIR] [--error-format=human|short]\n"
 
 fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
     var e = env.stderr()
@@ -4030,6 +4213,7 @@ fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
 /// `charmc fetch` and `charmc update` (D-424); the exit status.
 pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!u8 {
     var offline = false
+    var locked = false
     var verify = false
     var cache: []u8 = ""
     var short = false
@@ -4041,6 +4225,8 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         let a = *(argv.get(i) ?? break)
         if a == "--offline" {
             offline = true
+        } else if a == "--locked" and command == "fetch" {
+            locked = true
         } else if a == "--verify" and command == "fetch" {
             verify = true
         } else if a == "--package-cache" or mem.starts_with(u8, a, "--package-cache=") {
@@ -4093,7 +4279,7 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         i = i +% 1
     }
     let q = Quiet { locked_line: true, update_lines: is_update }
-    fetch_here(env, ds, command, cache, offline, verify, short, names.as_slice(), q)
+    fetch_here(env, ds, command, cache, offline, locked, verify, short, names.as_slice(), q)
 }
 
 /// What `fetch_here` prints besides the diagnostics.
@@ -4113,6 +4299,7 @@ pub fn fetch_here(
     command: []u8,
     cache: []u8,
     offline: bool,
+    locked: bool,
     verify: bool,
     short: bool,
     names: []Text,
@@ -4161,7 +4348,7 @@ pub fn fetch_here(
     if mut_ok and mi is Ok(Some(m)) and not ds.has_errors() {
         var g = Graph.init()
         defer g.deinit()
-        fetch_graph(env, ds, &mut sp, m, cache, offline, verify, is_update, names, &mut g)?
+        fetch_graph(env, ds, &mut sp, m, cache, offline, verify, locked, is_update, names, &mut g)?
         ok = g.ok and not ds.has_errors()
         count = g.packages.len()
         if ok and q.update_lines {

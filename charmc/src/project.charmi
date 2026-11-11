@@ -22,6 +22,7 @@ import ids
 import inputs
 import inputs.ReadResult
 import lexer
+import mvs
 import remotecache
 import std.collections.List
 import std.heap
@@ -276,6 +277,9 @@ pub const DepSpec = struct {
     pub tag: ?Text,
     pub branch: ?Text,
     pub version: ?Text,
+    /// The string form `"github.com/foo/http@v1.4"` (D-2051): the requirement `v1.4` (at least v1.4.0, the same
+    /// major).  `git` holds the URL and no `tag` is written: the resolver selects the tag (deps.charmi).
+    pub req: ?Text,
     /// `optional = true` (D-2042): built only when a feature names it with
     /// `dep:NAME`.
     pub optional: bool,
@@ -3357,6 +3361,7 @@ pub fn dep_spec(name: Text, dev: bool, manifest: Text, span: ?Span) DepSpec {
         tag: None,
         branch: None,
         version: None,
+        req: None,
         optional: false,
         default_features: true,
         features: diagnostics.EMPTY,
@@ -3424,6 +3429,87 @@ fn dep_entries(
     r
 }
 
+/// `"URL@vX.Y"` (D-2051): splits the string form of a dependency into the repository URL (`host/user/repo` is read
+/// as `https://host/user/repo`; a URL with a scheme or `host:path` is kept) and the requirement after the last `@`.
+/// Returns (why, help), both empty when the string is good.
+pub fn split_dep_string(text: []u8, url: &mut List(u8), req: &mut List(u8)) Abort!([]u8, []u8) {
+    var at: usize = text.len
+    var i: usize = 0
+    for c in text {
+        if c == 64 { at = i }
+        i = i +% 1
+    }
+    let url_part = text.slice(0, at) ?? ""
+    let req_part = if at < text.len { text.slice(at +% 1, text.len) ?? "" } else { "" }
+    if at >= text.len {
+        return Ok(
+            (
+                "has no `@vX.Y` requirement",
+                "write `\"github.com/user/repo@v1.4\"`: the repository and the lowest tag that works (D-2051)",
+            ),
+        )
+    }
+    if mvs.parse_req(req_part).is_none() {
+        return Ok(
+            (
+                "has a requirement that is not a tag version",
+                "write `@v1`, `@v1.4` or `@v1.4.2` (digits after `v`), or `@v1.4.2-rc1` for exactly that pre-release (D-2051)",
+            ),
+        )
+    }
+    let why = url_problem(url_part)
+    if why.len > 0 {
+        return Ok((why, "write the repository as `host/user/repo` or a full URL (D-2051)"))
+    }
+    if not has_scheme(url_part) { put(url, "https://")? }
+    put(url, url_part)?
+    put(req, req_part)?
+    Ok(("", ""))
+}
+
+/// The string form in a manifest: D004 at the entry when it is not good; true when `spec` is filled.
+fn read_string_dependency(
+    ds: &mut Diagnostics,
+    cx: Ctx,
+    sub: []u8,
+    value: Text,
+    span: ?Span,
+    spec: &mut DepSpec,
+) Abort!bool {
+    var vb = List(u8).init(ds.alloc())
+    defer vb.deinit()
+    put(&mut vb, ds.get_text(value))?
+    var url = List(u8).init(ds.alloc())
+    defer url.deinit()
+    var req = List(u8).init(ds.alloc())
+    defer req.deinit()
+    let (why, help) = split_dep_string(vb.as_slice(), &mut url, &mut req)?
+    if why.len > 0 {
+        let ps: [6]Part = [
+            Part.L("the dependency `"),
+            Part.L(sub),
+            Part.L("` in `"),
+            Part.T(cx.path),
+            Part.L("` "),
+            Part.L(why),
+        ]
+        let m1 = cat(ds, &ps)?
+        err(ds, m1, span, "not a requirement", help)?
+        return Ok(false)
+    }
+    spec.git = Some(ds.text(url.as_slice())?)
+    spec.req = Some(ds.text(req.as_slice())?)
+    Ok(true)
+}
+
+/// `scheme://` or the scp-like `user@host:path` (a URL as git reads it, not a `host/user/repo` name).
+fn has_scheme(url: []u8) bool {
+    for c in url {
+        if c == 58 { return true }  // `://` or the `:` of `git@host:path`
+    }
+    false
+}
+
 fn dep_entries_in(
     ds: &mut Diagnostics,
     sp: &mut SearchPath,
@@ -3455,7 +3541,7 @@ fn dep_entries_in(
         if span.is_none() { span = key_span(ds, cx.file, sub.as_slice(), "") }
         if span.is_none() { span = key_span(ds, cx.file, "", tbl) }
         let x = doc.node(en.val)
-        if not kind_is(x.kind, Kind.Table) {
+        if not kind_is(x.kind, Kind.Table) and not kind_is(x.kind, Kind.Str) {
             let ps: [9]Part = [
                 Part.L("`"),
                 Part.L(tbl),
@@ -3519,6 +3605,14 @@ fn dep_entries_in(
             continue
         }
         var spec = dep_spec(name_t, dev, cx.path, span)
+        if kind_is(x.kind, Kind.Str) {
+            if read_string_dependency(ds, cx, sub.as_slice(), x.text, span, &mut spec)? {
+                if manifest_mut(sp, idx) is Some(m) {
+                    if dev { m.dev_dependencies.push(spec) } else { m.dependencies.push(spec) }?
+                }
+            }
+            continue
+        }
         var ok = true
         var ke = x.first
         while ke != NONE_ID {
