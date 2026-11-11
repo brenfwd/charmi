@@ -393,9 +393,22 @@ fn scan_delim(data: []u8, delim: []u8, max: usize) Reject!?Found {
 fn check_delim(body: []u8, delim: []u8, max: usize) Reject!void {
     if body.len > max { return Err(too_large(body.len, max)) }
     match find(body, delim) {
-        Some(i) => Err(Reject.Delimiter(i as u64)),
-        None => Ok(),
+        Some(i) => return Err(Reject.Delimiter(i as u64)),
+        None => {},
     }
+    // The reader searches the body and the terminator together: a tail of the
+    // body that starts the delimiter and finishes it with the terminator's own
+    // first bytes (`"\n\n"` after a body ending in `"\n"`) would end the frame early.
+    var m: usize = 1
+    while m < delim.len and m <= body.len {
+        let tail = body.slice(body.len -% m, body.len) ?? ""
+        let head = delim.slice(0, m) ?? ""
+        let rest = delim.slice(m, delim.len) ?? ""
+        let again = delim.slice(0, delim.len -% m) ?? ""
+        if tail == head and rest == again { return Err(Reject.Delimiter((body.len -% m) as u64)) }
+        m = m +% 1
+    }
+    Ok()
 }
 
 /// Frames end with the bytes `delim` (a zero-byte-terminated record
@@ -1160,7 +1173,7 @@ fn check_stack(comptime L: type) usize {
     comptime if is_scan(L.fields[framer_from(L, 0)].ty) and framer_from(L, 0) > 0 {
         @compile_error(
             text.fmt(
-                "the framer `{}` (`{}`) finds frame boundaries in the bytes the transport sent, so no byte layer (`{}`) may sit below it: frame by length (`pipe.Framed`) to put a byte layer below, or protect each frame with a frame layer (AEAD records)",
+                "the framer `{}` (`{}`) finds frame boundaries in the bytes the transport sent, so no byte layer (`{}`) may sit below it: frame by length (`pipe.Framed`) to put a byte layer below, or use `pipe.Datagrams` for a message transport (its frames may hold any byte)",
                 (
                     L.fields[framer_from(L, 0)].name,
                     L.fields[framer_from(L, 0)].ty,
@@ -1517,28 +1530,43 @@ pub fn Stack(comptime L: type) type {
                     "`feed_datagram` takes a datagram: the stack's framer must be `pipe.Datagrams(max)` (a stream stack is fed with `feed`)",
                 )
             }
-            if bytes.len > FRAMING.max {
+            if bytes.len > self.read_max {
                 return Err(
                     Error.Layer(
-                        fault(FRAMER_NAME, self.frames_in, too_large(bytes.len, FRAMING.max)),
+                        fault(FRAMER_NAME, self.frames_in, too_large(bytes.len, self.read_max)),
                     ),
                 )
             }
             self.make_room(DGRAM_HEAD +% bytes.len)?
+            var head: [DGRAM_HEAD]u8 = [0u8] ** DGRAM_HEAD
             var k: usize = 0
             while k < DGRAM_HEAD {
                 let shift = (k * 8).truncate(u32)
-                self.raw.push(((bytes.len >> shift) & 255).truncate(u8))?
+                head[k] = ((bytes.len >> shift) & 255).truncate(u8)
                 k = k +% 1
             }
-            self.raw.extend_from_slice(bytes)?
-            Ok()
+            let before = self.raw.len()
+            self.raw.extend_from_slice(&head)?
+            match self.raw.extend_from_slice(bytes) {
+                Ok(_) => Ok(),
+                Err(e) => {
+                    self.raw.truncate(before)
+                    Err(Error.OutOfMemory)
+                },
+            }
         }
 
         /// The next encoded datagram (a `pipe.Datagrams` stack), or None when
         /// every frame written has been taken: send it with the transport's
         /// datagram call.  The view lives until the next call on the stack.
         pub fn next_datagram(self: &mut Self) ?[]u8 {
+            let n = self.head_datagram()?.len
+            self.pop_datagram(n)
+            self.out.as_slice().slice(0, n)
+        }
+
+        // The first encoded datagram, not yet taken (drops the one handed out before).
+        fn head_datagram(self: &mut Self) ?[]u8 {
             comptime if not DGRAM {
                 @compile_error(
                     "`next_datagram` hands out datagrams: the stack's framer must be `pipe.Datagrams(max)` (a stream stack has `output`)",
@@ -1547,16 +1575,20 @@ pub fn Stack(comptime L: type) type {
             if self.taken > 0 {
                 let n = self.taken
                 self.taken = 0
-                self.consume_output(n)
+                self.shift_output(n)
             }
             let n = *(self.dgrams.get(self.dgram_head) ?? return None)
+            self.out.as_slice().slice(0, n)
+        }
+
+        // The first datagram (`n` bytes) is taken.
+        fn pop_datagram(self: &mut Self, n: usize) void {
             self.dgram_head = self.dgram_head +% 1
             if self.dgram_head >= self.dgrams.len() {
                 self.dgrams.clear()
                 self.dgram_head = 0
             }
             self.taken = n
-            self.out.as_slice().slice(0, n)
         }
 
         /// Reads once from `r` into the read-ahead (at most `READ_CHUNK`
@@ -1865,8 +1897,22 @@ pub fn Stack(comptime L: type) type {
                         return Err(Error.Layer(fault(FRAMER_NAME, index, e)))
                     },
                 }
-                raw_out(&mut self.out, SCAN_FRAMER.TERMINATOR)?
-                comptime if DGRAM { self.dgrams.push(n)? }
+                match raw_out(&mut self.out, SCAN_FRAMER.TERMINATOR) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        self.out.truncate(start)
+                        return Err(e)
+                    },
+                }
+                comptime if DGRAM {
+                    match self.dgrams.push(n) {
+                        Ok(_) => {},
+                        Err(_) => {
+                            self.out.truncate(start)
+                            return Err(Error.OutOfMemory)
+                        },
+                    }
+                }
                 self.frames_out = index +% 1
                 return Ok()
             }
@@ -1901,10 +1947,26 @@ pub fn Stack(comptime L: type) type {
         }
 
         /// The encoded bytes not yet taken by the transport.
-        pub fn output(self: &Self) []u8 { self.out.as_slice() }
+        pub fn output(self: &Self) []u8 {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack hands its output out one datagram at a time: use `next_datagram`",
+                )
+            }
+            self.out.as_slice()
+        }
 
         /// Forgets the first `n` output bytes (the transport took them).
         pub fn consume_output(self: &mut Self, n: usize) void {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack hands its output out one datagram at a time: use `next_datagram`",
+                )
+            }
+            self.shift_output(n)
+        }
+
+        fn shift_output(self: &mut Self, n: usize) void {
             let len = self.out.mark()
             let k = if n > len { len } else { n }
             shift_down(self.out.written_mut(0), k)
@@ -1933,11 +1995,16 @@ pub fn Stack(comptime L: type) type {
 
         // One datagram at a time: the boundaries are the messages.
         fn drain_datagrams(self: &mut Self, peer: &mut Self) Error!void {
+            // A datagram the peer refuses stays here (nothing of it is taken).
             loop {
-                match self.next_datagram() {
-                    Some(d) => peer.feed_datagram(d)?,
+                let n = match self.head_datagram() {
+                    Some(d) => {
+                        peer.feed_datagram(d)?
+                        d.len
+                    },
                     None => return Ok(),
                 }
+                self.pop_datagram(n)
             }
         }
 
@@ -2089,6 +2156,9 @@ pub fn Stack(comptime L: type) type {
             Ok()
         }
 
+        /// (The read-ahead must fit the new stack's `BUFFER_MAX`, else `Buffered`.
+        /// Byte layers of the old stack are not carried over: the pending output
+        /// is already encoded by them, and `to` decodes with its own state.)
         /// Takes the stream's raw bytes `ahead` (to read) and `pending` (already
         /// encoded, to send) from the stack it replaces (`upgrade_to`).
         pub fn adopt(self: &mut Self, ahead: []u8, pending: []u8) Error!void {
