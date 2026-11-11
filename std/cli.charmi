@@ -110,6 +110,9 @@ pub const Kind = enum {
     MissingCommand,
     /// A positional word with no positional field left to take it.
     Unexpected,
+    /// A name two options share (from two groups): `hint` and `text` are
+    /// their qualified names (D-1808).
+    Ambiguous,
 }
 
 /// A command-line error, in the user's terms.  `name` is the option as
@@ -154,6 +157,12 @@ pub const Error = struct {
             },
             .MissingCommand => fmt("error: a command is required: {}", self.why).write_to(w)?,
             .Unexpected => fmt("error: unexpected argument `{}`", self.name).write_to(w)?,
+            .Ambiguous => fmt(
+                "error: `{}` is ambiguous: did you mean `{}` or `{}`?",
+                self.name,
+                self.hint ?? "",
+                self.text,
+            ).write_to(w)?,
         }
         fmt("\n").write_to(w)
     }
@@ -717,7 +726,27 @@ fn option_id(comptime base: u64, comptime step: u64, comptime k: usize) u64 {
     comptime { base +% step *% ((k as u64) +% 1) }
 }
 
-// The option `--word` of `T`.
+// The options of `T` that `--word` names: how many, the first, and the
+// qualified names of the first two (D-1808).
+const Found = struct {
+    count: u32,
+    hit: ?Hit,
+    first: []u8,
+    second: []u8,
+
+    fn add(self: &mut Self, h: Hit, qualified: []u8) void {
+        if self.count == 0 {
+            self.hit = Some(h)
+            self.first = qualified
+        } else if self.count == 1 {
+            self.second = qualified
+        }
+        self.count = self.count +% 1
+    }
+}
+
+// The option `--word` of `T` when exactly one option has that name (its
+// name, `--no-name` of a switch, or its qualified name).
 fn find_long(
     comptime T: type,
     comptime prefix: []u8,
@@ -725,30 +754,51 @@ fn find_long(
     comptime step: u64,
     word: []u8,
 ) ?Hit {
+    var found = Found { count: 0, hit: None, first: "", second: "" }
+    find_all(T, prefix, base, step, word, &mut found)
+    if found.count == 1 { found.hit } else { None }
+}
+
+// Adds every option of `T` (and its groups) that `--word` names to `found`.
+fn find_all(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime base: u64,
+    comptime step: u64,
+    word: []u8,
+    found: &mut Found,
+) void {
     comptime for (k, f) in T.fields.enumerate() {
         comptime if spec(T, f.name).flatten {
-            let h = find_long(
+            find_all(
                 f.ty,
                 group_prefix(prefix, T, f.name),
                 option_id(base, step, k),
                 step *% GROUP_STEP,
                 word,
+                found,
             )
-            if h.is_some() { return h }
         } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
             let id = option_id(base, step, k)
-            if name_eq(word, canon(prefix, T, f.name)) {
-                return Some(hit_of(f.ty, id, false))
+            let q = qualified(T, f.name)
+            if name_eq(word, canon(prefix, T, f.name)) or tail(q, 2) == word {
+                found.add(hit_of(f.ty, id, false), q)
             }
             comptime if is_switch(f.ty) {
                 if name_eq(head(word, 3), "no_") and
                     name_eq(tail(word, 3), canon(prefix, T, f.name)) {
-                    return Some(hit_of(f.ty, id, true))
+                    found.add(hit_of(f.ty, id, true), q)
                 }
             }
         }
     }
-    None
+}
+
+// The option's qualified name: `--` + the declaring struct's name as
+// reflection gives it (`mylib.log.Flags`) + `.` + its long name, whatever
+// group prefix it has (D-1808).
+fn qualified(comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.fmt("--{}.{}", (text.name(T), kebab(spec(T, name).long ?? name))) }
 }
 
 // The option `-c` of `T`.
@@ -865,7 +915,18 @@ const Cursor = struct {
             }
         }
         if name == "help" { return Err(stop(Kind.Help, "")) }
-        let hit = find_long(T, "", 0, 1, name) ?? {
+        var found = Found { count: 0, hit: None, first: "", second: "" }
+        find_all(T, "", 0, 1, name, &mut found)
+        if found.count > 1 {
+            return Err(Error {
+                kind: Kind.Ambiguous,
+                name: head(w, 2 +% name.len),
+                text: found.second,
+                why: "",
+                hint: Some(found.first)
+            })
+        }
+        let hit = found.hit ?? {
             var near = Near { name: None, dist: usize.MAX }
             offer_all(T, "", head(w, 2 +% name.len), &mut near)
             return Err(Error {
@@ -1061,32 +1122,46 @@ fn option_names(comptime T: type, comptime prefix: []u8, comptime k: usize) []u8
     }
 }
 
-// The names of the field `name: F` of `T`.
+// The names of the field `name: F` of `T`: `--name=--T.name|` (its long
+// name and qualified name), `--no-name=--T.no-name|` for a switch,
+// `-c=-c|` for a short form.
 fn names_of(comptime T: type, comptime prefix: []u8, comptime name: []u8, comptime F: type) []u8 {
     comptime if spec(T, name).flatten {
         option_names(F, group_prefix(prefix, T, name), 0)
     } else if spec(T, name).positional or spec(T, name).subcommand {
         ""
     } else {
-        comptime {
-            text.concat(text.concat(long_names(prefix, T, name, F), "|"), short_names(T, name))
-        }
+        comptime { text.concat(long_names(prefix, T, name, F), short_names(T, name)) }
     }
 }
 
-// `--name`, and `--name|--no-name` for a switch.
 fn long_names(comptime prefix: []u8, comptime T: type, comptime name: []u8, comptime F: type) []u8 {
     comptime if is_switch(F) {
-        comptime { text.fmt("{}|--no-{}", (shown(prefix, T, name), kebab(canon(prefix, T, name)))) }
+        comptime {
+            text.fmt(
+                "{}={}|--no-{}=--{}.no-{}|",
+                (
+                    shown(prefix, T, name),
+                    qualified(T, name),
+                    kebab(canon(prefix, T, name)),
+                    text.name(T),
+                    kebab(spec(T, name).long ?? name),
+                ),
+            )
+        }
     } else {
-        shown(prefix, T, name)
+        comptime { text.fmt("{}={}|", (shown(prefix, T, name), qualified(T, name))) }
     }
 }
 
-// `-c|` for a field with `short = 'c'`, else "".
 fn short_names(comptime T: type, comptime name: []u8) []u8 {
     comptime if spec(T, name).short is Some(_) {
-        comptime { text.concat(short_text(spec(T, name).short ?? 0), "|") }
+        comptime {
+            text.fmt(
+                "{}={}|",
+                (short_text(spec(T, name).short ?? 0), short_text(spec(T, name).short ?? 0)),
+            )
+        }
     } else {
         ""
     }
@@ -1107,26 +1182,63 @@ fn short_text(comptime c: u32) []u8 {
 const PRINTABLE =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
-// The first name `a|b|..|` holds twice, or "".
+// The first name `a=qa|b=qb|..|` holds twice, or "".
 fn repeated(comptime names: []u8) []u8 {
     comptime {
         var found: []u8 = ""
         var i: usize = 0
         while i < names.len and found.len == 0 {
             var j = i
-            while names[j] != b'|' { j += 1 }
+            while names[j] != b'=' { j += 1 }
             let name = names[i..j]
-            // the same name further on, between bars
+            while names[j] != b'|' { j += 1 }
+            // the same name further on
             var k = j +% 1
             while k < names.len and found.len == 0 {
                 var m = k
-                while names[m] != b'|' { m += 1 }
+                while names[m] != b'=' { m += 1 }
                 if names[k..m] == name { found = name }
+                while names[m] != b'|' { m += 1 }
                 k = m +% 1
             }
             i = j +% 1
         }
         found
+    }
+}
+
+// The qualified names of the entries named `name` in `a=qa|..|`, as
+// "`q1` or `q2`"; "" when two of them are the same (no spelling tells them
+// apart).
+fn qualified_list(comptime names: []u8, comptime name: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var seen: []u8 = "|"
+        var same = false
+        var i: usize = 0
+        while i < names.len {
+            var j = i
+            while names[j] != b'=' { j += 1 }
+            var e = j
+            while names[e] != b'|' { e += 1 }
+            if names[i..j] == name {
+                let q = names[j +% 1..e]
+                let probe = text.fmt("|{}|", q)
+                var p: usize = 0
+                while p +% probe.len <= seen.len {
+                    if seen[p..p +% probe.len] == probe { same = true }
+                    p += 1
+                }
+                seen = text.fmt("{}{}|", (seen, q))
+                out = if out.len == 0 {
+                    text.fmt("`{}`", q)
+                } else {
+                    text.fmt("{} or `{}`", (out, q))
+                }
+            }
+            i = e +% 1
+        }
+        if same { "" } else { out }
     }
 }
 
@@ -1136,27 +1248,43 @@ fn collision_help(comptime name: []u8) []u8 {
         if name == "--help" or name == "-h" {
             " (`--help` and `-h` print the help); give the field another `long = ..` or `short = ..`"
         } else if name.len > 2 and name[1] == b'-' {
-            " (two fields or flattened groups use the name, or a switch `x` and a field `no_x`); give one a `long = ..` of its own, or its group a `prefix = ..`"
+            " (two fields of one struct use the name, or a switch `x` and a field `no_x`); give one a `long = ..` of its own"
         } else {
             " (two fields use the short form); give one of them another `short = ..`"
         }
     }
 }
 
+// Every name of `T`'s options with the built-in help's, `a=qa|..|`.
+fn all_names(comptime T: type) []u8 {
+    comptime { text.concat("--help=--help|-h=-h|", option_names(T, "", 0)) }
+}
+
 // The command line from word `first` on, read as the struct `T`.
 fn command(comptime T: type, comptime S: type, src: &S, first: usize) Error!T {
     check_fields(T, "")
-    comptime if repeated(text.concat("--help|-h|", option_names(T, "", 0))).len > 0 {
-        @compile_error(
-            text.fmt(
-                "`{}` declares the option `{}` twice{}",
-                (
-                    T,
-                    repeated(text.concat("--help|-h|", option_names(T, "", 0))),
-                    collision_help(repeated(text.concat("--help|-h|", option_names(T, "", 0)))),
+    comptime if repeated(all_names(T)).len > 0 {
+        comptime if repeated(all_names(T)) == "--help" or
+            repeated(all_names(T)) == "-h" or
+            qualified_list(all_names(T), repeated(all_names(T))).len == 0 {
+            @compile_error(
+                text.fmt(
+                    "`{}` declares the option `{}` twice{}",
+                    (T, repeated(all_names(T)), collision_help(repeated(all_names(T)))),
                 ),
-            ),
-        )
+            )
+        } else {
+            @compile_warning(
+                text.fmt(
+                    "`{}`: two option groups declare `{}`; on the command line it is ambiguous, write {}; give a group a `prefix = ..` or the field a `long = ..` to remove this warning",
+                    (
+                        T,
+                        repeated(all_names(T)),
+                        qualified_list(all_names(T), repeated(all_names(T))),
+                    ),
+                ),
+            )
+        }
     }
     let end = check_words(T, S, src, first)?
     group(T, T, "", 0, 1, S, src, first, end)
@@ -1682,7 +1810,11 @@ const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 fn write_groups(comptime T: type, comptime prefix: []u8, w: dyn io.Writer) IoError!void {
     comptime for f in T.fields {
         comptime if spec(T, f.name).flatten {
-            fmt("\n{}:\n", comptime { type_spec(f.ty).help ?? text.name(f.ty) }).write_to(w)?
+            fmt(
+                "\n{} (also `--{}.<option>`):\n",
+                comptime { type_spec(f.ty).help ?? text.name(f.ty) },
+                comptime { text.name(f.ty) },
+            ).write_to(w)?
             write_options(f.ty, group_prefix(prefix, T, f.name), w)?
             write_groups(f.ty, group_prefix(prefix, T, f.name), w)?
         }
