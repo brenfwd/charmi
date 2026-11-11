@@ -391,3 +391,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dry-run`.
 - **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
+
+### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
+
+- **Untyped parameters of a closure passed for a `comptime F: type`** (D-351: `spawn`, `apply`, `once`): `F` has no
+  `fn` signature to take parameter types from, so such closures (which have captures, and so never coerce to `fn`)
+  still write their parameter types.  Closing it needs a bound on `F` (`F: fn(&T) bool`-like), a design of its own.
+- **LSP hover on an untyped closure parameter** shows the name without the inferred type: the index reads types from
+  type expressions, and the inferred one is only in the HIR.  Next 11x unit.

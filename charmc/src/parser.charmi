@@ -2378,7 +2378,7 @@ fn parse_test_decl(
     var params = ast.NONE
     if at(p, "(") {
         // `test "x" (env: Env, alloc: Allocator) { ... }` (phase 5f, D-262).
-        let (ps, _) = parse_params(p, false)?
+        let (ps, _) = parse_params(p, ParamsOf.Function)?
         params = ps
     }
     let body = parse_block(p, false, false, None)?
@@ -2461,7 +2461,8 @@ fn parse_fn_decl(
     }
     _ = expect(p, "fn")?
     let name_tok = expect_ident(p, "function name")?
-    let (params, variadic) = parse_params(p, in_extern)?
+    let of = if in_extern { ParamsOf.ExternFunction } else { ParamsOf.Function }
+    let (params, variadic) = parse_params(p, of)?
     var ret: ?ExprId = None
     var body: ?ExprId = None
     if in_extern {
@@ -2518,7 +2519,12 @@ fn extern_ret_follows(p: &Parser) bool {
     true
 }
 
-fn parse_params(p: &mut Parser, allow_variadic: bool) PErr!(Range, bool) {
+/// Whose parameter list `parse_params` reads: a declared function's (every parameter typed), an `extern` function's
+/// (also `...`), or a closure's (a parameter may leave out `: Type`, D-1831).
+const ParamsOf = enum { Function, ExternFunction, Closure }
+
+fn parse_params(p: &mut Parser, of: ParamsOf) PErr!(Range, bool) {
+    let allow_variadic = of is ParamsOf.ExternFunction
     _ = expect(p, "(")?
     let saved = p.nl_sensitive
     p.nl_sensitive = false
@@ -2537,7 +2543,7 @@ fn parse_params(p: &mut Parser, allow_variadic: bool) PErr!(Range, bool) {
             if not at(p, ")") { return Err(fail_expected(p, "`)` after `...`")) }
             break
         }
-        let prm = parse_param(p)?
+        let prm = parse_param(p, of is ParamsOf.Closure)?
         push(p, prm)?
         if not accept(p, ",")? { break }
     }
@@ -2547,10 +2553,26 @@ fn parse_params(p: &mut Parser, allow_variadic: bool) PErr!(Range, bool) {
     Ok((params, variadic))
 }
 
-fn parse_param(p: &mut Parser) PErr!NodeId {
+/// One parameter `[comptime] name: Type`; with `type_optional` (a closure's), `name` alone, whose type comes from the
+/// closure's expected `fn` type (D-1831): its `ty` is then a `WildPat` node (`_`, "inferred") at the end of the name.
+fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
     let start = start_offset(p)
     let is_comptime = accept(p, "comptime")?
     let name_tok = expect_ident(p, "parameter name")?
+    if type_optional and not at(p, ":") {
+        let name = intern_tok(p, &name_tok)?
+        let end = name_tok.span.end
+        let hole = node(p, Span { file: name_tok.span.file, start: end, end: end, expansion: name_tok.span.expansion },
+            Kind.WildPat)?
+        return node_from(p, start, Kind.Param(ast.Param {
+            name: name,
+            name_span: name_tok.span,
+            ty: hole,
+            is_comptime: is_comptime,
+            hygiene: 0,
+            rest: false,
+        }))
+    }
     _ = expect(p, ":")?
     var rest = false
     if at(p, "..") {
@@ -3945,9 +3967,15 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
     if mem.eql(u8, w, "fn") {
         let n = peek(p, 1)
         if tok_is(p, &n, "|") { return parse_closure(p) }
-        if tok_is(p, &n, "(") { return parse_fn_type(p, start, false) }
+        if tok_is(p, &n, "(") {
+            if not no_struct and closure_body_follows(p) { return parse_closure(p) }
+            return parse_fn_type(p, start, false)
+        }
         _ = advance(p)?
-        return Err(fail_expected(p, "`(` (function type) or `|` (closure) after `fn`"))
+        return Err(fail_expected(
+            p,
+            "a function type `fn(T) R`, a closure `fn (a, b) { .. }` or a capturing closure `fn |x| (a) { .. }` after `fn`",
+        ))
     }
     if mem.eql(u8, w, "dyn") { return parse_dyn(p, start, false) }
     let n1 = peek(p, 1)
@@ -4469,8 +4497,51 @@ fn parse_comptime(p: &mut Parser, no_struct: bool) PErr!ExprId {
     }))
 }
 
+const OPENERS: [3][]u8 = ["(", "[", "{"]
+const CLOSERS: [3][]u8 = [")", "]", "}"]
+/// Tokens that end a function type `fn(..) R` where a closure's `{` could stand.
+const NOT_IN_RESULT_TYPE: [7][]u8 = [",", ")", "]", "}", "=", ";", "=>"]
+
+/// At `fn (`: whether a closure without captures follows (D-1831): the parameter list's closing `)`, then an optional
+/// result type, then `{` on the same line.  A function type never has a `{` there, and where one could follow a type
+/// (a declaration's result type, a condition) the parser is in a `no_struct` context, which never reaches here.
+fn closure_body_follows(p: &Parser) bool {
+    var depth: u32 = 0
+    var k: u32 = 1  // the `(`
+    let last = last_index(p)
+    while p.pos +% k <= last {
+        let t = peek(p, k)
+        if is_eof(&t) { return false }
+        let past_params = k > 1 and depth == 0
+        if past_params and tok_is(p, &t, "{") { return not t.nl_before }
+        if past_params and (t.nl_before or one_of_tok(p, &t, &NOT_IN_RESULT_TYPE)) {
+            return false
+        }
+        if one_of_tok(p, &t, &OPENERS) {
+            depth = depth +% 1
+        } else if one_of_tok(p, &t, &CLOSERS) {
+            if depth == 0 { return false }
+            depth = depth -% 1
+        }
+        k = k +% 1
+    }
+    false
+}
+
+/// `t` is one of the punctuation tokens or keywords `ss`.
+fn one_of_tok(p: &Parser, t: &Token, ss: [][]u8) bool {
+    (is_kind(t, TokKind.Punct) or is_kind(t, TokKind.Kw)) and one_of(text(p, t), ss)
+}
+
+/// `fn |captures| (params) Ret { body }`, or `fn (params) Ret { body }` without captures (D-1831): the empty capture
+/// list may be left out; `has_bars` records whether it was written (the formatter keeps it).
 fn parse_closure(p: &mut Parser) PErr!ExprId {
     let start = advance(p)?.span.start  // fn
+    let has_bars = at(p, "|")
+    if not has_bars {
+        let (params, _) = parse_params(p, ParamsOf.Closure)?
+        return finish_closure(p, start, ast.NONE, params, false)
+    }
     _ = expect(p, "|")?
     let mark = begin(p)
     while not at(p, "|") {
@@ -4492,7 +4563,12 @@ fn parse_closure(p: &mut Parser) PErr!ExprId {
     }
     _ = expect_close(p, "|", "`,` or `|`")?
     let captures = finish(p, mark)?
-    let (params, _) = parse_params(p, false)?
+    let (params, _) = parse_params(p, ParamsOf.Closure)?
+    finish_closure(p, start, captures, params, true)
+}
+
+/// A closure's optional result type and body, after its parameter list.
+fn finish_closure(p: &mut Parser, start: u32, captures: Range, params: Range, has_bars: bool) PErr!ExprId {
     var ret: ?ExprId = None
     if not at(p, "{") { ret = Some(parse_type(p)?) }
     let body = parse_block(p, false, false, None)?
@@ -4500,7 +4576,8 @@ fn parse_closure(p: &mut Parser) PErr!ExprId {
         captures: captures,
         params: params,
         ret: ret,
-        body: body
+        body: body,
+        has_bars: has_bars,
     }))
 }
 
@@ -5026,7 +5103,7 @@ fn parse_interface_fn(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
     }
     _ = expect(p, "fn")?
     let name_tok = expect_ident(p, "method name")?
-    let (params, _) = parse_params(p, false)?
+    let (params, _) = parse_params(p, ParamsOf.Function)?
     var ret: ?ExprId = None
     if not at(p, "{") and extern_ret_follows(p) { ret = Some(parse_type(p)?) }
     var body: ?ExprId = None
