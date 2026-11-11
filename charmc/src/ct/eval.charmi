@@ -13,18 +13,33 @@
 // charmi0's per-frame lists (`Frame.locals`, `.objects`, `.defers`) are
 // stacks shared by every frame here, each frame remembering its bases.
 
-import std.collections.List
-import std.heap
-import std.mem
-import std.mem.Allocator
-import std.target
-
 import ast.Ast
-import ct.canon
+import ct.eval.allocator.alloc
+import ct.eval.allocator.arg
+import ct.eval.allocator.ev_bit_cast
+import ct.eval.allocator.ev_builtin
+import ct.eval.allocator.ev_num_convert
+import ct.eval.intrinsics.ev_intrinsic_call
+import ct.eval.intrinsics.ev_vector_op
+import ct.eval.operators.binop
+import ct.eval.operators.ev_binary
+import ct.eval.operators.ev_cast
+import ct.eval.operators.ev_checked_arith
+import ct.eval.operators.ev_coerce
+import ct.eval.operators.ev_index_get
+import ct.eval.operators.ev_int_convert
+import ct.eval.operators.ev_int_op
+import ct.eval.operators.ev_slice_get
+import ct.eval.operators.ev_unary
+import ct.eval.operators.values_equal
+import ct.eval.quotes.ev_meta
+import ct.eval.quotes.ev_meta_value
+import ct.eval.quotes.ev_quote
+import ct.eval.quotes.for_tokens
+import ct.eval.quotes.tokens_id
 import ct.keys
 import ct.memory
 import ct.value
-import ct.value.AggId
 import ct.value.MemObject
 import ct.value.Memory
 import ct.value.ObjId
@@ -35,7 +50,6 @@ import ct.value.VRef
 import ct.value.VSlice
 import ct.value.Value
 import ct.value.Values
-import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.EMPTY
@@ -57,18 +71,32 @@ import hir.Opaque
 import hir.StmtId
 import ids.NONE
 import ids.TypeId
-import lexer
 import lexer.TokenArena
-import macros
 import macros.Code
-import macros.CodeVal
-import macros.Tree
-import simdfold
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.target
 import support.bigint.Int
-import support.pyfloat
 import types
 import types.Ty
 import types.Types
+
+// ct.eval: the comptime interpreter's evaluator core (charmi0/comptime.py
+// `Evaluator`, spec 6, 6.1, 8.1 step 4; phase 8p, checklist
+// docs/checklists/phase8p-comptime-eval.md).
+//
+// charmi0's `Evaluator` class becomes the state struct `Evaluator` plus
+// free functions over a `Cx` (the evaluator, the HIR, the types and the
+// diagnostics; charmc/CONVENTIONS.md "Structure").  `eval` is a `match`
+// over the HIR kinds in place of `EXPR_TABLE`.  Control flow and failures
+// are `Evaluator.flow` (`FLOW_*`) exactly as in charmi0; the Charmi error
+// `Abort` only carries what charmi0 raises (TooManyErrors, out of memory,
+// the `@recursive` depth of `eval`).
+//
+// charmi0's per-frame lists (`Frame.locals`, `.objects`, `.defers`) are
+// stacks shared by every frame here, each frame remembering its bases.
 
 pub const DEFAULT_QUOTA: i64 = 1000000
 pub const MAX_CELLS: i64 = 16777216
@@ -101,60 +129,60 @@ pub const FLOW_ABORT: u8 = 4
 /// bases on.
 pub const Frame = struct {
     /// None: a `comptime` block's frame.
-    pub func: ?FnId,
-    pub call_span: ?Span,
-    pub bind_base: u32,
-    pub obj_base: u32,
-    pub defer_base: u32,
+    pub mut func: ?FnId,
+    pub mut call_span: ?Span,
+    pub mut bind_base: u32,
+    pub mut obj_base: u32,
+    pub mut defer_base: u32,
     /// The memo entry of the call (NONE: none; 8q's MemoEntry ids).
-    pub memo: u32,
+    pub mut memo: u32,
 }
 
 /// A bound local of a frame (charmi0's `Frame.locals` entry).
 pub const Binding = struct {
-    pub local: LocalId,
-    pub obj: ObjId,
+    pub mut local: LocalId,
+    pub mut obj: ObjId,
 }
 
 /// A `@recursive(max_depth)` function's live calls (`Ev.active`).
 pub const Active = struct {
-    pub f: FnId,
-    pub depth: u32,
+    pub mut f: FnId,
+    pub mut depth: u32,
 }
 
 /// A comptime local and its current value (`ev_type_expr`'s binds).
 pub const LocalValue = struct {
-    pub local: LocalId,
-    pub value: Value,
+    pub mut local: LocalId,
+    pub mut value: Value,
 }
 
 /// A pending `defer` body or call (`is_err` false) or `errdefer` call.
 pub const Defer = struct {
-    pub id: u32,
-    pub is_err: bool,
+    pub mut id: u32,
+    pub mut is_err: bool,
 }
 
 /// One top-level evaluation (spec 6.1): quota, memory bound, frames.
 pub const Evaluator = linear struct {
-    pub site: Span,
-    pub site_label: Text,
-    pub quota: i64,
-    pub branches: i64,
-    pub work: i64,
-    pub depth: u32,
-    pub memory: Memory,
+    pub mut site: Span,
+    pub mut site_label: Text,
+    pub mut quota: i64,
+    pub mut branches: i64,
+    pub mut work: i64,
+    pub mut depth: u32,
+    pub mut memory: Memory,
     pub mut vals: Values,
-    pub frames: List(Frame),
-    pub binds: List(Binding),
-    pub objs: List(ObjId),
-    pub defers: List(Defer),
+    pub mut frames: List(Frame),
+    pub mut binds: List(Binding),
+    pub mut objs: List(ObjId),
+    pub mut defers: List(Defer),
     /// Live activations of each `@recursive` function: (fn, count).
-    pub active: List(Active),
-    pub flow: u8,
-    pub flow_target: ExprId,
-    pub flow_value: Value,
-    pub flow_error: bool,
-    pub scratch: List(u8),
+    pub mut active: List(Active),
+    pub mut flow: u8,
+    pub mut flow_target: ExprId,
+    pub mut flow_value: Value,
+    pub mut flow_error: bool,
+    pub mut scratch: List(u8),
 
     pub fn init(alloc: Allocator, site: Span, site_label: Text) Evaluator {
         Evaluator {
@@ -227,12 +255,12 @@ pub const MEMO_FAILED: u8 = 2
 /// What `Host.memo_entry` found (charmi0's MemoEntry fields the call reads).
 pub const MemoHit = struct {
     /// The entry's id (NONE: none; the call aborts, reported).
-    pub entry: u32,
-    pub state: u8,
-    pub value: Value,
-    pub partial: ?TypeId,
-    pub started: bool,
-    pub display: Text,
+    pub mut entry: u32,
+    pub mut state: u8,
+    pub mut value: Value,
+    pub mut partial: ?TypeId,
+    pub mut started: bool,
+    pub mut display: Text,
 }
 
 /// The compile's arenas an evaluation works on (`Cx`'s), lent back to sema
@@ -242,13 +270,13 @@ pub const MemoHit = struct {
 /// a host method swaps them back in for its duration, so sema and the
 /// evaluator never hold the same arena at once.
 pub const Lent = struct {
-    pub h: &mut Hir,
-    pub ts: &mut Types,
-    pub ds: &mut Diagnostics,
-    pub code: &mut Code,
-    pub tk: &mut TokenArena,
-    pub ar: &mut Ast,
-    pub vals: &mut Values,
+    pub mut h: &mut Hir,
+    pub mut ts: &mut Types,
+    pub mut ds: &mut Diagnostics,
+    pub mut code: &mut Code,
+    pub mut tk: &mut TokenArena,
+    pub mut ar: &mut Ast,
+    pub mut vals: &mut Values,
 }
 
 /// What the evaluator asks sema (charmi0's `Evaluator.host`, the
@@ -321,52 +349,52 @@ pub const Host = interface {
 /// the compile's HIR, types and diagnostics (lent to the evaluation, see
 /// `Lent`).
 pub const Cx = struct {
-    pub ev: &mut Evaluator,
-    pub host: dyn Host,
-    pub h: &mut Hir,
-    pub ts: &mut Types,
-    pub ds: &mut Diagnostics,
+    pub mut ev: &mut Evaluator,
+    pub mut host: dyn Host,
+    pub mut h: &mut Hir,
+    pub mut ts: &mut Types,
+    pub mut ds: &mut Diagnostics,
     /// Code values (8q's quotes and meta; macros.charmi).
-    pub code: &mut Code,
-    pub tk: &mut TokenArena,
-    pub ar: &mut Ast,
+    pub mut code: &mut Code,
+    pub mut tk: &mut TokenArena,
+    pub mut ar: &mut Ast,
 }
 
 // ---------------------------------------------------------------------------
 // Small helpers
 
-fn expr(cx: &Cx, e: ExprId) Abort!HExpr {
+pub fn expr(cx: &Cx, e: ExprId) Abort!HExpr {
     match cx.h.exprs.get(e as usize) {
         Some(x) => Ok(*x),
         None => Err(Abort.Internal),
     }
 }
 
-fn run_id(cx: &Cx, r: IdRun, k: u32) u32 {
+pub fn run_id(cx: &Cx, r: IdRun, k: u32) u32 {
     *(cx.h.ids.get((r.start +% k) as usize) ?? return NONE)
 }
 
 /// Entry `k` of run `r` as a local (`Internal` out of the run).
-fn run_local(cx: &Cx, r: IdRun, k: u32) Abort!LocalId {
+pub fn run_local(cx: &Cx, r: IdRun, k: u32) Abort!LocalId {
     Ok(LocalId.try_from(run_id(cx, r, k))?)
 }
 
 /// Pushes `source_text(span, fallback)` to the pool.
-fn push_source(cx: &mut Cx, span: Span, fallback: []u8) Abort!void {
+pub fn push_source(cx: &mut Cx, span: Span, fallback: []u8) Abort!void {
     cx.ev.scratch.clear()
     for c in source_text(cx.ds, Some(span), fallback) { cx.ev.scratch.push(c)? }
     cx.ds.push(cx.ev.scratch.as_slice())
 }
 
-fn flowing(cx: &Cx) bool { cx.ev.flow != FLOW_NONE }
+pub fn flowing(cx: &Cx) bool { cx.ev.flow != FLOW_NONE }
 
-fn msg(cx: &mut Cx, parts: [][]u8) Abort!Text {
+pub fn msg(cx: &mut Cx, parts: [][]u8) Abort!Text {
     let m = cx.ds.mark()
     for p in parts { cx.ds.push(p)? }
     Ok(cx.ds.since(m))
 }
 
-fn push_i64(cx: &mut Cx, n: i64) Abort!void {
+pub fn push_i64(cx: &mut Cx, n: i64) Abort!void {
     if n < 0 {
         cx.ds.push("-")?
         cx.ds.push_u64(u64.try_from(0 -% n) ?? 9223372036854775808)?
@@ -376,14 +404,14 @@ fn push_i64(cx: &mut Cx, n: i64) Abort!void {
     Ok()
 }
 
-fn push_type(cx: &mut Cx, t: TypeId) Abort!void {
+pub fn push_type(cx: &mut Cx, t: TypeId) Abort!void {
     cx.ev.scratch.clear()
     types.write_type(cx.ts, t, &mut cx.ev.scratch)?
     cx.ds.push(cx.ev.scratch.as_slice())?
     Ok()
 }
 
-fn push_int(cx: &mut Cx, v: Int) Abort!void {
+pub fn push_int(cx: &mut Cx, v: Int) Abort!void {
     cx.ev.scratch.clear()
     if cx.ev.vals.ints.write_dec(&mut cx.ev.scratch, v) is Err(_) {
         return Err(Abort.Internal)
@@ -392,21 +420,21 @@ fn push_int(cx: &mut Cx, v: Int) Abort!void {
     Ok()
 }
 
-fn int_of(v: Value) Int {
+pub fn int_of(v: Value) Int {
     match v {
         Value.Int(i) => i,
         _ => Int.of(0),
     }
 }
 
-fn bool_of(v: Value) bool {
+pub fn bool_of(v: Value) bool {
     match v {
         Value.Bool(b) => b,
         _ => false,
     }
 }
 
-fn bound_int(cx: &mut Cx, b: types.Bound) Abort!Int {
+pub fn bound_int(cx: &mut Cx, b: types.Bound) Abort!Int {
     let Ok(m) = cx.ev.vals.ints.from_u128(b.mag) else { return Err(Abort.Internal) }
     if not b.neg { return Ok(m) }
     match cx.ev.vals.ints.neg(m) {
@@ -424,8 +452,8 @@ fn aerr(r: mem.AllocError!Int) Abort!Int {
 
 fn frame_count(cx: &Cx) u32 { u32.try_from(cx.ev.frames.len()) ?? 0 }
 
-const NO_TEXTS: []Text = &[]
-const NO_LABELS: []Label = &[]
+pub const NO_TEXTS: []Text = &[]
+pub const NO_LABELS: []Label = &[]
 
 const TOP: Frame = Frame {
     func: None,
@@ -514,7 +542,7 @@ pub fn fail(
 }
 
 /// `fail` with a primary label and an optional help only.
-fn fail1(
+pub fn fail1(
     cx: &mut Cx,
     code: []u8,
     message: Text,
@@ -537,14 +565,14 @@ pub fn safety(cx: &mut Cx, message: Text, span: ?Span, label: []u8, help: ?Text)
 }
 
 /// "cannot be evaluated" C008 with a fixed message.
-fn not_evaluable(cx: &mut Cx, message: []u8, span: ?Span, label: []u8) Abort!Value {
+pub fn not_evaluable(cx: &mut Cx, message: []u8, span: ?Span, label: []u8) Abort!Value {
     let m = cx.ds.text(message)?
     fail1(cx, "C008", m, span, label, None)
 }
 
 /// I002 for an HIR kind a later slice evaluates (`qualname` the charmi0
 /// method), then a silent abort.
-fn later(cx: &mut Cx, qualname: []u8) Abort!Value {
+pub fn later(cx: &mut Cx, qualname: []u8) Abort!Value {
     driver.not_ported(cx.ds, qualname)?
     Ok(abort(cx))
 }
@@ -582,7 +610,7 @@ pub fn over_quota(cx: &mut Cx, span: ?Span) Abort!bool {
 
 fn sat_add(a: i64, b: i64) i64 { a.saturating_add(b) }
 
-fn sat_mul(a: i64, b: i64) i64 { a.saturating_mul(b) }
+pub fn sat_mul(a: i64, b: i64) i64 { a.saturating_mul(b) }
 
 /// The work of copying or creating a value of `ty`, in cells.
 // TEMP(8p): no memo (charmi0's `work_memo`); a recursive type (T019) stops
@@ -819,7 +847,7 @@ pub fn new_object(cx: &mut Cx, ty: TypeId, v: Value, name: Text, span: ?Span) Ab
     Ok(Some(o))
 }
 
-fn release(cx: &mut Cx, o: ObjId) void { memory.release(&mut cx.ev.memory, &mut cx.ev.vals, o) }
+pub fn release(cx: &mut Cx, o: ObjId) void { memory.release(&mut cx.ev.memory, &mut cx.ev.vals, o) }
 
 /// Kills the objects of the stack from `base` on and drops them.
 pub fn kill_objects(cx: &mut Cx, base: u32) void {
@@ -869,7 +897,7 @@ fn set_local(cx: &mut Cx, l: LocalId, o: ObjId) Abort!void {
     Ok(cx.ev.binds.push(Binding { local: l, obj: o })?)
 }
 
-fn get_local(cx: &Cx, l: LocalId) ?ObjId {
+pub fn get_local(cx: &Cx, l: LocalId) ?ObjId {
     let base = top_frame(cx).bind_base as usize
     var i = cx.ev.binds.len()
     while i > base {
@@ -1091,10 +1119,10 @@ fn zo(r: mem.AllocError!?Int) Abort!?Int {
     }
 }
 
-fn icmp(cx: &mut Cx, a: Int, b: Int) i32 { cx.ev.vals.ints.cmp(a, b) }
+pub fn icmp(cx: &mut Cx, a: Int, b: Int) i32 { cx.ev.vals.ints.cmp(a, b) }
 
 /// `ty.min` / `ty.max` of an integer type (or a Range's base) as `Int`s.
-fn int_limits(cx: &mut Cx, ty: TypeId) Abort!(Int, Int) {
+pub fn int_limits(cx: &mut Cx, ty: TypeId) Abort!(Int, Int) {
     let bl = types.int_min(cx.ts, ty)
     let bh = types.int_max(cx.ts, ty)
     let lo = bound_int(cx, bl)?
@@ -1102,19 +1130,19 @@ fn int_limits(cx: &mut Cx, ty: TypeId) Abort!(Int, Int) {
     Ok((lo, hi))
 }
 
-fn int_contains(cx: &mut Cx, ty: TypeId, v: Int) Abort!bool {
+pub fn int_contains(cx: &mut Cx, ty: TypeId, v: Int) Abort!bool {
     let (lo, hi) = int_limits(cx, ty)?
     Ok(icmp(cx, v, lo) >= 0 and icmp(cx, v, hi) <= 0)
 }
 
 /// `fold.wrap_int` for integer type `ty` (unchanged when not an integer).
-fn wrap_int(cx: &mut Cx, v: Int, ty: TypeId) Abort!Int {
+pub fn wrap_int(cx: &mut Cx, v: Int, ty: TypeId) Abort!Int {
     let (bits, signed) = types.int_info(cx.ts, ty) ?? return Ok(v)
     Ok(fold.wrap_int(&mut cx.ev.vals.ints, v, bits, signed)?)
 }
 
 /// The integer type of `ty` (a Range's base).
-fn int_base_of(cx: &Cx, ty: TypeId) TypeId { types.int_base(cx.ts, ty) ?? ty }
+pub fn int_base_of(cx: &Cx, ty: TypeId) TypeId { types.int_base(cx.ts, ty) ?? ty }
 
 // ---------------------------------------------------------------------------
 // Evaluation
@@ -1623,7 +1651,7 @@ fn ev_index(cx: &mut Cx, e: ExprId, x: &HExpr, ix: hir.HIndex) Abort!Value {
 }
 
 /// The index when `0 <= i < n`, else C009 and None.
-fn index_ok(cx: &mut Cx, i: Int, n: i64, ty: TypeId, span: ?Span) Abort!?i64 {
+pub fn index_ok(cx: &mut Cx, i: Int, n: i64, ty: TypeId, span: ?Span) Abort!?i64 {
     if i.to_i64() is Some(k) and k >= 0 and k < n { return Ok(Some(k)) }
     let m = cx.ds.mark()
     cx.ds.push("index ")?
@@ -1718,11 +1746,11 @@ pub fn place(cx: &mut Cx, e: ExprId) Abort!?(ObjId, Path) {
     Ok(Some((o, ROOT)))
 }
 
-fn plural(n: i64) []u8 { if n == 1 or n == -1 { "" } else { "s" } }
+pub fn plural(n: i64) []u8 { if n == 1 or n == -1 { "" } else { "s" } }
 
 /// The place a raw pointer dereference reaches (C009 for null, dead, freed
 /// or out-of-object pointers).
-fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
+pub fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
     let Some(o) = p.obj else {
         let m = cx.ds.text("this dereferences a null pointer")?
         _ = safety(cx, m, span, "null pointer", None)?
@@ -1775,7 +1803,7 @@ fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
 }
 
 /// A `&[N]T` / `[]T` value as a slice.
-fn slice_of(cx: &mut Cx, v: Value) VSlice {
+pub fn slice_of(cx: &mut Cx, v: Value) VSlice {
     match v {
         Value.Slice(s) => s,
         Value.Ref(r) => {
@@ -2008,7 +2036,7 @@ fn ev_make_enum(cx: &mut Cx, x: &HExpr, m: hir.HMakeEnum) Abort!Value {
 // ---------------------------------------------------------------------------
 // Calls
 
-fn func(cx: &Cx, f: FnId) Abort!hir.HFunction {
+pub fn func(cx: &Cx, f: FnId) Abort!hir.HFunction {
     match cx.h.fns.get(f) {
         Some(x) => Ok(*x),
         None => Err(Abort.Internal),
@@ -2364,7 +2392,7 @@ fn set_variant(cx: &mut Cx, ty: TypeId, name: Text, span: ?Span) Abort!i64 {
 
 /// An error value of a user enum or another set as a variant of the
 /// inferred set `target` (D-124).
-fn widen(cx: &mut Cx, v: Value, target: TypeId, span: ?Span) Abort!Value {
+pub fn widen(cx: &mut Cx, v: Value, target: TypeId, span: ?Span) Abort!Value {
     let r = match v {
         Value.Enum(e) => cx.ev.vals.enum_of(e),
         _ => return Err(Abort.Internal),
@@ -2419,765 +2447,6 @@ fn ev_error_name(cx: &mut Cx, x: &HExpr, n: hir.HErrorName) Abort!Value {
 }
 
 // ---------------------------------------------------------------------------
-// Operators
-
-fn ev_binary(cx: &mut Cx, x: &HExpr, b: hir.HBinary) Abort!Value {
-    let op = cx.ds.get_text(b.op)
-    let land = op == "land"
-    if land or op == "lor" {
-        let a = eval(cx, b.lhs)?
-        if flowing(cx) { return Ok(Value.Void) }
-        if land and not bool_of(a) { return Ok(Value.Bool(false)) }
-        if not land and bool_of(a) { return Ok(Value.Bool(true)) }
-        return eval(cx, b.rhs)
-    }
-    let a = eval(cx, b.lhs)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let lx = expr(cx, b.lhs)?
-    let held = hold(cx, lx.ty, Some(lx.span))?
-    if held < 0 { return Ok(Value.Void) }
-    let r = eval(cx, b.rhs)?
-    unhold(cx, held)
-    if flowing(cx) { return Ok(Value.Void) }
-    binop(cx, x, b, a, r)
-}
-
-fn overflow(
-    cx: &mut Cx,
-    x: &HExpr,
-    b: hir.HBinary,
-    ty: TypeId,
-    a: Int,
-    c: Int,
-    sym: []u8,
-) Abort!Value {
-    let m = cx.ds.mark()
-    cx.ds.push("`")?
-    if source_text(cx.ds, Some(x.span), "").len == 0 {
-        cx.ds.push("a ")?
-        cx.ds.push(sym)?
-        cx.ds.push(" b")?
-    } else {
-        push_source(cx, x.span, "")?
-    }
-    cx.ds.push("` overflows `")?
-    push_type(cx, ty)?
-    cx.ds.push("`: ")?
-    push_int(cx, a)?
-    cx.ds.push(" ")?
-    cx.ds.push(sym)?
-    cx.ds.push(" ")?
-    push_int(cx, c)?
-    let message = cx.ds.since(m)
-    let l = cx.ds.mark()
-    cx.ds.push("overflows `")?
-    push_type(cx, ty)?
-    cx.ds.push("`")?
-    let label = cx.ds.since(l)
-    let help = cx.ds.text(
-        "use the wrapping operators (`+%`, `-%`, `*%`), `checked_*` or `saturating_*` (spec 5.2)",
-    )?
-    let sp = b.op_span ?? x.span
-    fail(cx, "C009", message, Some(sp), label, NO_TEXTS, Some(help), NO_LABELS, true)
-}
-
-/// "`text`" or "`a SYM b`" into the pool (the start of a C009 message).
-fn push_src(cx: &mut Cx, sp: Span, sym: []u8) Abort!void {
-    cx.ds.push("`")?
-    if source_text(cx.ds, Some(sp), "").len == 0 {
-        cx.ds.push("a ")?
-        cx.ds.push(sym)?
-        cx.ds.push(" b")?
-    } else {
-        push_source(cx, sp, "")?
-    }
-    cx.ds.push("`")?
-    Ok()
-}
-
-// BINOP_TABLE
-fn binop(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let op = cx.ds.get_text(b.op)
-    if op == "add" or op == "sub" or op == "mul" { return op_arith(cx, x, b, a, c) }
-    if op == "add_wrap" or op == "sub_wrap" or op == "mul_wrap" {
-        return op_wrap(cx, x, b, a, c)
-    }
-    if op == "div" or op == "rem" { return op_div(cx, x, b, a, c) }
-    if op == "shl" or op == "shr" { return op_shift(cx, x, b, a, c) }
-    if op == "and" or op == "or" or op == "xor" { return op_bits(cx, b, a, c) }
-    if op == "eq" or op == "ne" {
-        let is_eq = op == "eq"
-        let lt = expr(cx, b.lhs)?.ty
-        let same = values_equal(cx, a, c, lt)?
-        return Ok(Value.Bool(if is_eq { same } else { not same }))
-    }
-    if op == "lt" or op == "le" or op == "gt" or op == "ge" { return op_cmp(cx, b, a, c) }
-    if op == "fadd" or op == "fsub" or op == "fmul" or op == "fdiv" {
-        return op_float(cx, x, b, a, c)
-    }
-    if op == "ptr_add" or op == "ptr_sub" { return op_ptr(cx, b, a, c) }
-    let m = cx.ds.mark()
-    cx.ds.push("operator `")?
-    cx.ds.push_text(b.op)?
-    cx.ds.push("` cannot be evaluated at compile time")?
-    let message = cx.ds.since(m)
-    fail1(cx, "C008", message, Some(x.span), "not evaluable", None)
-}
-
-fn op_arith(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let ia = int_of(a)
-    let ic = int_of(c)
-    let ty = int_base_of(cx, x.ty)
-    let op = cx.ds.get_text(b.op)
-    var sym: []u8 = "+"
-    var v = Int.of(0)
-    if op == "add" {
-        v = cx.ev.vals.ints.add(ia, ic)?
-    } else if op == "sub" {
-        v = cx.ev.vals.ints.sub(ia, ic)?
-        sym = "-"
-    } else {
-        v = cx.ev.vals.ints.mul(ia, ic)?
-        sym = "*"
-    }
-    if types.is_integer(cx.ts, ty) {
-        if not int_contains(cx, ty, v)? { return overflow(cx, x, b, ty, ia, ic, sym) }
-    } else if not big_int(cx, v, Some(x.span))? {
-        return Ok(Value.Void)
-    }
-    Ok(Value.Int(v))
-}
-
-fn op_wrap(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let ia = int_of(a)
-    let ic = int_of(c)
-    let op = cx.ds.get_text(b.op)
-    let v = if op == "add_wrap" {
-        cx.ev.vals.ints.add(ia, ic)?
-    } else if op == "sub_wrap" {
-        cx.ev.vals.ints.sub(ia, ic)?
-    } else {
-        cx.ev.vals.ints.mul(ia, ic)?
-    }
-    Ok(Value.Int(wrap_int(cx, v, x.ty)?))
-}
-
-fn op_div(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let ia = int_of(a)
-    let ic = int_of(c)
-    let ty = x.ty
-    let is_div = cx.ds.get_text(b.op) == "div"
-    let sym: []u8 = if is_div { "/" } else { "%" }
-    let sp = b.op_span ?? x.span
-    if cx.ev.vals.ints.sign(ic) == 0 {
-        let m = cx.ds.mark()
-        push_src(cx, x.span, sym)?
-        cx.ds.push(" divides by zero")?
-        let message = cx.ds.since(m)
-        let help = cx.ds.text(
-            "test the divisor first, or use `checked_div` / `checked_rem` (spec 5.2)",
-        )?
-        return safety(cx, message, Some(sp), "divisor is zero", Some(help))
-    }
-    if types.int_info(cx.ts, ty) is Some((_, true)) {
-        let (lo, _) = int_limits(cx, ty)?
-        if icmp(cx, ia, lo) == 0 and icmp(cx, ic, Int.of(-1)) == 0 {
-            let m = cx.ds.mark()
-            push_src(cx, x.span, sym)?
-            cx.ds.push(" overflows `")?
-            push_type(cx, ty)?
-            cx.ds.push("`: ")?
-            push_int(cx, ia)?
-            cx.ds.push(" ")?
-            cx.ds.push(sym)?
-            cx.ds.push(" -1")?
-            let message = cx.ds.since(m)
-            let help = cx.ds.text("use `checked_div` / `checked_rem` (spec 5.2)")?
-            return safety(cx, message, Some(sp), "MIN / -1 overflows", Some(help))
-        }
-    }
-    let r = if is_div { cx.ev.vals.ints.tdiv(ia, ic)? } else { cx.ev.vals.ints.trem(ia, ic)? }
-    Ok(Value.Int(r ?? Int.of(0)))
-}
-
-fn op_shift(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let ia = int_of(a)
-    let ic = int_of(c)
-    let shl = cx.ds.get_text(b.op) == "shl"
-    let sym: []u8 = if shl { "<<" } else { ">>" }
-    let sp = b.op_span ?? x.span
-    let ty = x.ty
-    if types.int_info(cx.ts, ty) is Some((bits, _)) {
-        let k = ic.to_i64() ?? -1
-        if k < 0 or k >= bits as i64 {
-            let m = cx.ds.mark()
-            push_src(cx, x.span, sym)?
-            cx.ds.push(" shifts `")?
-            push_type(cx, ty)?
-            cx.ds.push("` by ")?
-            push_int(cx, ic)?
-            cx.ds.push(", outside [0, ")?
-            push_i64(cx, bits as i64)?
-            cx.ds.push(")")?
-            let message = cx.ds.since(m)
-            let help = cx.ds.text(
-                if shl {
-                    "test the amount, or use `shl_wrapping` (spec 5.2)"
-                } else {
-                    "test the amount, or use `shr_wrapping` (spec 5.2)"
-                },
-            )?
-            return safety(cx, message, Some(sp), "shift amount out of range", Some(help))
-        }
-        let ku = u64.try_from(k) ?? 0
-        if shl {
-            let v = cx.ev.vals.ints.shl(ia, ku)?
-            return Ok(Value.Int(wrap_int(cx, v, ty)?))
-        }
-        return Ok(Value.Int(cx.ev.vals.ints.shr(ia, ku)?))
-    }
-    if cx.ev.vals.ints.sign(ic) < 0 {
-        let m = cx.ds.mark()
-        cx.ds.push("shift amount ")?
-        push_int(cx, ic)?
-        cx.ds.push(" is negative")?
-        let message = cx.ds.since(m)
-        return safety(cx, message, Some(sp), "negative shift amount", None)
-    }
-    let k = u64.try_from(ic.to_i64() ?? i64.MAX) ?? 0
-    if shl {
-        if cx.ev.vals.ints.sign(ia) != 0 and k > MAX_INT_BITS {
-            let big = cx.ev.vals.ints.shl(Int.of(1), MAX_INT_BITS +% 1)?
-            _ = big_int(cx, big, Some(x.span))?
-            return Ok(Value.Void)
-        }
-        let v = cx.ev.vals.ints.shl(ia, k)?
-        if not big_int(cx, v, Some(x.span))? { return Ok(Value.Void) }
-        return Ok(Value.Int(v))
-    }
-    Ok(Value.Int(cx.ev.vals.ints.shr(ia, k)?))
-}
-
-fn op_bits(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let op = cx.ds.get_text(b.op)
-    if a is Value.Bool(x) {
-        let y = bool_of(c)
-        if op == "and" { return Ok(Value.Bool(x and y)) }
-        if op == "or" { return Ok(Value.Bool(x or y)) }
-        return Ok(Value.Bool(x != y))
-    }
-    let ia = int_of(a)
-    let ic = int_of(c)
-    if op == "and" { return Ok(Value.Int(cx.ev.vals.ints.bit_and(ia, ic)?)) }
-    if op == "or" { return Ok(Value.Int(cx.ev.vals.ints.bit_or(ia, ic)?)) }
-    Ok(Value.Int(cx.ev.vals.ints.bit_xor(ia, ic)?))
-}
-
-fn op_cmp(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let o = cx.ds.get_text(b.op)
-    let op: []u8 = if o == "lt" {
-        "lt"
-    } else if o == "le" {
-        "le"
-    } else if o == "gt" {
-        "gt"
-    } else {
-        "ge"
-    }
-    let r: i32 = match a {
-        Value.Float(x) => {
-            let y = match c {
-                Value.Float(y) => y,
-                _ => 0.0,
-            }
-            if op == "lt" { return Ok(Value.Bool(x < y)) }
-            if op == "le" { return Ok(Value.Bool(x <= y)) }
-            if op == "gt" { return Ok(Value.Bool(x > y)) }
-            return Ok(Value.Bool(x >= y))
-        },
-        Value.Bool(x) => {
-            let xi: i32 = if x { 1 } else { 0 }
-            let yi: i32 = if bool_of(c) { 1 } else { 0 }
-            xi - yi
-        },
-        _ => icmp(cx, int_of(a), int_of(c)),
-    }
-    if op == "lt" { return Ok(Value.Bool(r < 0)) }
-    if op == "le" { return Ok(Value.Bool(r <= 0)) }
-    if op == "gt" { return Ok(Value.Bool(r > 0)) }
-    Ok(Value.Bool(r >= 0))
-}
-
-fn op_float(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let fa = match a {
-        Value.Float(f) => f,
-        _ => 0.0,
-    }
-    let fc = match c {
-        Value.Float(f) => f,
-        _ => 0.0,
-    }
-    let op = cx.ds.get_text(b.op)
-    let v = if op == "fadd" {
-        fa + fc
-    } else if op == "fsub" {
-        fa - fc
-    } else if op == "fmul" {
-        fa * fc
-    } else {
-        fa / fc
-    }
-    Ok(Value.Float(round_float(cx, v, x.ty)))
-}
-
-/// `fold.round_float` for float type `ty`.
-fn round_float(cx: &Cx, v: f64, ty: TypeId) f64 {
-    match cx.ts.kind(ty) {
-        Ty.Float(b) => fold.round_float(v, b),
-        _ => v,
-    }
-}
-
-fn op_ptr(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let Value.Ptr(p) = a else { return Err(Abort.Internal) }
-    let k = int_of(c).to_i64() ?? 0
-    let add = cx.ds.get_text(b.op) == "ptr_add"
-    let idx = if add { p.index +% k } else { p.index -% k }
-    Ok(Value.Ptr(VPtr { obj: p.obj, path: p.path, index: idx, single: p.single }))
-}
-
-@recursive(max_depth = MAX_MATCH_DEPTH)
-fn values_equal(cx: &mut Cx, a: Value, b: Value, ty: TypeId) Abort!bool {
-    match (a, b) {
-        (Value.Type(x), Value.Type(y)) => Ok(x == y),
-        (Value.Ptr(p), Value.Ptr(q)) => {
-            if p.obj == None or q.obj == None { return Ok(p.obj == None and q.obj == None) }
-            Ok(p.obj == q.obj and cx.ev.vals.path_eq(p.path, q.path) and p.index == q.index)
-        },
-        (Value.Enum(x), Value.Enum(y)) => {
-            let ex = cx.ev.vals.enum_of(x)
-            let ey = cx.ev.vals.enum_of(y)
-            if ex.variant != ey.variant { return Ok(false) }
-            if ex.payload is Value.Uninit and ey.payload is Value.Uninit { return Ok(true) }
-            let pt = types.variant_payload(cx.ts, ex.ty, u32.try_from(ex.variant) ?? 0)
-                ?? types.VOID
-            values_equal(cx, ex.payload, ey.payload, pt)
-        },
-        (Value.Slice(_), Value.Slice(_)) => seq_equal(cx, a, b, ty),
-        (Value.Slice(_), Value.Ref(_)) => seq_equal(cx, a, b, ty),
-        (Value.Ref(_), Value.Slice(_)) => seq_equal(cx, a, b, ty),
-        (Value.Ref(_), Value.Ref(_)) => seq_equal(cx, a, b, ty),
-        (Value.Agg(x), Value.Agg(y)) => {
-            let n = cx.ev.vals.agg_of(x).len
-            let el = match cx.ts.kind(ty) {
-                Ty.Tuple(el) => Some(el),
-                _ => None,
-            }
-            let arr_elem = match cx.ts.kind(ty) {
-                Ty.Array(ar) => ar.elem,
-                _ => types.VOID,
-            }
-            var i: u32 = 0
-            while i < n {
-                let et = match el {
-                    Some(e) => if i < e.len { cx.ts.elem(e, i) } else { types.VOID },
-                    None => arr_elem,
-                }
-                let xa = cx.ev.vals.elem(x, i as i64)
-                let ya = cx.ev.vals.elem(y, i as i64)
-                if not values_equal(cx, xa, ya, et)? { return Ok(false) }
-                i = i +% 1
-            }
-            Ok(true)
-        },
-        (Value.Int(x), Value.Int(y)) => Ok(icmp(cx, x, y) == 0),
-        (Value.Bool(x), Value.Bool(y)) => Ok(x == y),
-        (Value.Float(x), Value.Float(y)) => Ok(x == y),
-        (Value.Void, Value.Void) => Ok(true),
-        (Value.Fn(x), Value.Fn(y)) => Ok(x == y),
-        (Value.Extern(x), Value.Extern(y)) => Ok(x == y),
-        _ => Ok(false),
-    }
-}
-
-/// `[]T` / `&[N]T` operands of `==` at compile time: equal lengths, then
-/// elements (D-1670).
-@recursive(max_depth = 10000)
-fn seq_equal(cx: &mut Cx, a: Value, b: Value, ty: TypeId) Abort!bool {
-    let sa = slice_of(cx, a)
-    let sb = slice_of(cx, b)
-    if sa.length != sb.length { return Ok(false) }
-    let et = match cx.ts.kind(ty) {
-        Ty.Slice(s) => s.to,
-        Ty.Array(ar) => ar.elem,
-        Ty.Ref(r) => match cx.ts.kind(r.to) {
-            Ty.Array(ar) => ar.elem,
-            _ => types.VOID,
-        },
-        _ => types.VOID,
-    }
-    var i: i64 = 0
-    while i < sa.length {
-        let pa = cx.ev.vals.path_add(sa.path, sa.start +% i)?
-        let pb = cx.ev.vals.path_add(sb.path, sb.start +% i)?
-        let va = peek(cx, sa.obj?, pa, None)?
-        let vb = peek(cx, sb.obj?, pb, None)?
-        if not values_equal(cx, va, vb, et)? { return Ok(false) }
-        i = i +% 1
-    }
-    Ok(true)
-}
-
-fn ev_unary(cx: &mut Cx, x: &HExpr, u: hir.HUnary) Abort!Value {
-    let v = eval(cx, u.operand)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let op = cx.ds.get_text(u.op)
-    if op == "not" { return Ok(Value.Bool(not bool_of(v))) }
-    if op == "fneg" {
-        return Ok(
-            match v {
-                Value.Float(f) => Value.Float(-f),
-                _ => v,
-            },
-        )
-    }
-    let iv = int_of(v)
-    let ty = int_base_of(cx, x.ty)
-    if op == "bitnot" {
-        let inv = cx.ev.vals.ints.invert(iv)?
-        return Ok(Value.Int(wrap_int(cx, inv, ty)?))
-    }
-    let r = cx.ev.vals.ints.neg(iv)?
-    if types.is_integer(cx.ts, ty) and not int_contains(cx, ty, r)? {
-        let m = cx.ds.mark()
-        cx.ds.push("`")?
-        push_source(cx, x.span, "-x")?
-        cx.ds.push("` overflows `")?
-        push_type(cx, ty)?
-        cx.ds.push("`: -(")?
-        push_int(cx, iv)?
-        cx.ds.push(")")?
-        let message = cx.ds.since(m)
-        let l = cx.ds.mark()
-        cx.ds.push("overflows `")?
-        push_type(cx, ty)?
-        cx.ds.push("`")?
-        let label = cx.ds.since(l)
-        let help = cx.ds.text("use `0 -% x` or `checked_sub` (spec 5.2)")?
-        return fail(cx, "C009", message, Some(x.span), label, NO_TEXTS, Some(help), NO_LABELS, true)
-    }
-    Ok(Value.Int(r))
-}
-
-fn is_float_ty(cx: &Cx, t: TypeId) bool {
-    match cx.ts.kind(t) {
-        Ty.Float(_) => true,
-        Ty.ComptimeFloat => true,
-        _ => false,
-    }
-}
-
-fn ev_cast(cx: &mut Cx, x: &HExpr, c: hir.HCast) Abort!Value {
-    let v = eval(cx, c.expr)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let dst = x.ty
-    if is_float_ty(cx, dst) {
-        return Ok(
-            match v {
-                Value.Bool(b) => Value.Float(if b { 1.0 } else { 0.0 }),
-                Value.Float(f) => Value.Float(round_float(cx, f, dst)),
-                Value.Int(i) => {
-                    let f = match cx.ev.vals.ints.to_f64(i) {
-                        Ok(f) => f ?? 0.0,
-                        Err(_) => return Err(Abort.Internal),
-                    }
-                    Value.Float(round_float(cx, f, dst))
-                },
-                _ => v,
-            },
-        )
-    }
-    match cx.ts.kind(dst) {
-        Ty.Int(_) => return Ok(cast_int(cx, v)),
-        Ty.Range(_) => return Ok(cast_int(cx, v)),
-        Ty.ComptimeInt => return Ok(cast_int(cx, v)),
-        Ty.RawPtr(_) => {
-            match v {
-                Value.Ref(r) => return Ok(Value.Ptr(ref_to_ptr(cx, r))),
-                _ => return Ok(v),
-            }
-        },
-        _ => {},
-    }
-    Ok(v)
-}
-
-fn cast_int(cx: &Cx, v: Value) Value {
-    match v {
-        Value.Bool(b) => Value.Int(Int.of(if b { 1 } else { 0 })),
-        Value.Enum(e) => Value.Int(Int.of(cx.ev.vals.enum_of(e).variant)),
-        _ => v,
-    }
-}
-
-fn ref_to_ptr(cx: &mut Cx, r: VRef) VPtr {
-    if r.path.len > 0 {
-        let last = cx.ev.vals.step(r.path, r.path.len -% 1)
-        let pp = Path { start: r.path.start, len: r.path.len -% 1 }
-        let o = cx.ev.vals.obj(r.obj)
-        if o.has_data { return VPtr { obj: r.obj, path: pp, index: last, single: false } }
-        var parent = o.value
-        var i: u32 = 0
-        while i < pp.len {
-            let s = cx.ev.vals.step(pp, i)
-            match parent {
-                Value.Agg(a) => { parent = cx.ev.vals.elem(a, s) },
-                Value.Enum(e) => { parent = cx.ev.vals.enum_of(e).payload },
-                _ => {},
-            }
-            i = i +% 1
-        }
-        if parent is Value.Agg(a) {
-            let is_arr = match cx.ts.kind(cx.ev.vals.agg_of(a).ty) {
-                Ty.Array(_) => true,
-                _ => false,
-            }
-            if is_arr and last >= 0 {
-                return VPtr { obj: r.obj, path: pp, index: last, single: false }
-            }
-        }
-    }
-    VPtr { obj: r.obj, path: r.path, index: 0, single: true }
-}
-
-fn ev_coerce(cx: &mut Cx, x: &HExpr, c: hir.HCoerce) Abort!Value {
-    let v = eval(cx, c.expr)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let kind = cx.ds.get_text(c.kind)
-    if kind == "slice_shared" { return Ok(v) }
-    if kind == "mut_to_shared" {
-        return Ok(
-            match v {
-                Value.Ref(r) => Value.Ref(VRef { obj: r.obj, path: r.path, mut_: false }),
-                _ => v,
-            },
-        )
-    }
-    let ty = x.ty
-    let is_range = match cx.ts.kind(ty) {
-        Ty.Range(_) => true,
-        _ => false,
-    }
-    if (kind == "range" and c.checked and is_range) or
-        (kind == "comptime_int" and types.is_integer(cx.ts, ty)) {
-        let Value.Int(iv) = v else { return Ok(v) }
-        if is_range {
-            let Ty.Range(r) = cx.ts.kind(ty) else { return Ok(v) }
-            let lo = bound_int(cx, r.lo)?
-            let last = bound_int(cx, r.last)?
-            if icmp(cx, iv, lo) >= 0 and icmp(cx, iv, last) <= 0 { return Ok(v) }
-            let hi = cx.ev.vals.ints.add(last, Int.of(1))?
-            let ex = expr(cx, c.expr)?
-            let m = cx.ds.mark()
-            cx.ds.push("`")?
-            push_source(cx, ex.span, "the value")?
-            cx.ds.push("` is ")?
-            push_int(cx, iv)?
-            cx.ds.push(", outside `")?
-            push_type(cx, ty)?
-            cx.ds.push("`")?
-            let message = cx.ds.since(m)
-            let l = cx.ds.mark()
-            cx.ds.push("not in `")?
-            push_type(cx, ty)?
-            cx.ds.push("`")?
-            let label = cx.ds.since(l)
-            let h = cx.ds.mark()
-            cx.ds.push("test the value first: `")?
-            push_type(cx, ty)?
-            cx.ds.push("` holds ")?
-            push_int(cx, lo)?
-            cx.ds.push(" up to, not including, ")?
-            push_int(cx, hi)?
-            cx.ds.push(" (spec 5.2, decisions D-120)")?
-            let help = cx.ds.since(h)
-            return fail(
-                cx,
-                "C009",
-                message,
-                Some(x.span),
-                label,
-                NO_TEXTS,
-                Some(help),
-                NO_LABELS,
-                true,
-            )
-        }
-        if int_contains(cx, ty, iv)? { return Ok(v) }
-        let (lo, hi) = int_limits(cx, ty)?
-        let ex = expr(cx, c.expr)?
-        let m = cx.ds.mark()
-        cx.ds.push("`")?
-        push_source(cx, ex.span, "the value")?
-        cx.ds.push("` is ")?
-        push_int(cx, iv)?
-        cx.ds.push(", which does not fit in `")?
-        push_type(cx, ty)?
-        cx.ds.push("`")?
-        let message = cx.ds.since(m)
-        let l = cx.ds.mark()
-        cx.ds.push("out of range for `")?
-        push_type(cx, ty)?
-        cx.ds.push("`")?
-        let label = cx.ds.since(l)
-        let h = cx.ds.mark()
-        cx.ds.push("`")?
-        push_type(cx, ty)?
-        cx.ds.push("` holds ")?
-        push_int(cx, lo)?
-        cx.ds.push(" to ")?
-        push_int(cx, hi)?
-        cx.ds.push(" (spec 3.4, decisions D-137)")?
-        let help = cx.ds.since(h)
-        return fail(cx, "C009", message, Some(x.span), label, NO_TEXTS, Some(help), NO_LABELS, true)
-    }
-    if kind == "comptime_float" {
-        return Ok(
-            match v {
-                Value.Float(f) => Value.Float(round_float(cx, f, ty)),
-                _ => v,
-            },
-        )
-    }
-    Ok(v)
-}
-
-fn ev_int_convert(cx: &mut Cx, x: &HExpr, c: hir.HIntConvert) Abort!Value {
-    let v = eval(cx, c.expr)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let iv = int_of(v)
-    if cx.ds.get_text(c.kind) == "truncate" {
-        let ty = int_base_of(cx, x.ty)
-        return Ok(Value.Int(wrap_int(cx, iv, ty)?))
-    }
-    let target = int_base_of(cx, cx.ts.enum_payload(x.ty, types.SOME_VARIANT) ?? types.VOID)
-    if types.int_niche(cx.ts, x.ty) is Some(n) {
-        let niche = bound_int(cx, n)?
-        if icmp(cx, iv, niche) == 0 {
-            return cx.ev.vals.enum_(x.ty, types.NONE_VARIANT as i64, Value.Uninit)  // the niche (D-1712)
-        }
-    }
-    if types.is_integer(cx.ts, target) and int_contains(cx, target, iv)? {
-        return cx.ev.vals.enum_(x.ty, types.SOME_VARIANT as i64, v)
-    }
-    cx.ev.vals.enum_(x.ty, types.NONE_VARIANT as i64, Value.Uninit)
-}
-
-fn ev_checked_arith(cx: &mut Cx, x: &HExpr, c: hir.HCheckedArith) Abort!Value {
-    let a = eval(cx, c.lhs)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let b = eval(cx, c.rhs)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let ia = int_of(a)
-    let ib = int_of(b)
-    let opt = x.ty
-    let ty = int_base_of(cx, cx.ts.enum_payload(opt, types.SOME_VARIANT) ?? types.VOID)
-    let op = cx.ds.get_text(c.op)
-    let none = types.NONE_VARIANT as i64
-    var v = Int.of(0)
-    if op == "add" {
-        v = cx.ev.vals.ints.add(ia, ib)?
-    } else if op == "sub" {
-        v = cx.ev.vals.ints.sub(ia, ib)?
-    } else if op == "mul" {
-        v = cx.ev.vals.ints.mul(ia, ib)?
-    } else {
-        let is_div = op == "div"
-        if cx.ev.vals.ints.sign(ib) == 0 { return cx.ev.vals.enum_(opt, none, Value.Uninit) }
-        if types.int_info(cx.ts, ty) is Some((_, true)) {
-            let (lo, _) = int_limits(cx, ty)?
-            if icmp(cx, ia, lo) == 0 and icmp(cx, ib, Int.of(-1)) == 0 {
-                return cx.ev.vals.enum_(opt, none, Value.Uninit)
-            }
-        }
-        let r = if is_div {
-            cx.ev.vals.ints.tdiv(ia, ib)?
-        } else {
-            cx.ev.vals.ints.trem(ia, ib)?
-        }
-        v = r ?? Int.of(0)
-    }
-    if not int_contains(cx, ty, v)? { return cx.ev.vals.enum_(opt, none, Value.Uninit) }
-    cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Int(v))
-}
-
-fn ev_int_op(cx: &mut Cx, x: &HExpr, o: hir.HIntOp) Abort!Value {
-    var vals: [3]Int = [Int.of(0), Int.of(0), Int.of(0)]
-    var k: u32 = 0
-    while k < o.args.len and k < 3 {
-        let rid = run_id(cx, o.args, k)
-        let v = eval(cx, rid)?
-        if flowing(cx) { return Ok(Value.Void) }
-        vals[k as usize] = int_of(v)
-        k = k +% 1
-    }
-    let ty = int_base_of(cx, x.ty)
-    let op = cx.ds.get_text(o.op)
-    if op == "shl_wrapping" or op == "shr_wrapping" {
-        let bits = match types.int_info(cx.ts, ty) {
-            Some((b, _)) => b,
-            None => 64,
-        }
-        let amt = cx.ev.vals.ints.bit_and(vals[1], Int.of((bits -% 1) as i64))?
-        let ku = u64.try_from(amt.to_i64() ?? 0) ?? 0
-        if op == "shl_wrapping" {
-            let v = cx.ev.vals.ints.shl(vals[0], ku)?
-            return Ok(Value.Int(wrap_int(cx, v, ty)?))
-        }
-        return Ok(Value.Int(cx.ev.vals.ints.shr(vals[0], ku)?))
-    }
-    let (bits, signed) = types.int_info(cx.ts, ty) ?? (64, true)
-    let n = if o.args.len < 3 { o.args.len } else { 3 }
-    let r = fold.fold_int_op(&mut cx.ev.vals.ints, op, vals[0..n as usize], bits, signed)?
-    Ok(Value.Int(r))
-}
-
-fn ev_index_get(cx: &mut Cx, x: &HExpr, g: hir.HIndexGet) Abort!Value {
-    let b = eval(cx, g.base)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let i = eval(cx, g.index)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let s = slice_of(cx, b)
-    let k = int_of(i).to_i64() ?? -1
-    if k >= 0 and k < s.length {
-        let p = cx.ev.vals.path_add(s.path, s.start +% k)?
-        return cx.ev.vals.enum_(x.ty, types.SOME_VARIANT as i64, Value.Ref(VRef {
-            obj: s.obj?,
-            path: p,
-            mut_: false
-        }))
-    }
-    cx.ev.vals.enum_(x.ty, types.NONE_VARIANT as i64, Value.Uninit)
-}
-
-fn ev_slice_get(cx: &mut Cx, x: &HExpr, g: hir.HSliceGet) Abort!Value {
-    let b = eval(cx, g.base)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let lo = eval(cx, g.lo)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let hi = eval(cx, g.hi)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let s = slice_of(cx, b)
-    let l = int_of(lo).to_i64() ?? -1
-    let h = int_of(hi).to_i64() ?? -1
-    if 0 <= l and l <= h and h <= s.length {
-        let sl = VSlice { obj: s.obj, path: s.path, start: s.start +% l, length: h -% l }
-        return cx.ev.vals.enum_(x.ty, types.SOME_VARIANT as i64, Value.Slice(sl))
-    }
-    cx.ev.vals.enum_(x.ty, types.NONE_VARIANT as i64, Value.Uninit)
-}
-
-// ---------------------------------------------------------------------------
 // Blocks and control flow
 
 fn stmt(cx: &Cx, s: StmtId) Abort!hir.HStmt {
@@ -3187,7 +2456,7 @@ fn stmt(cx: &Cx, s: StmtId) Abort!hir.HStmt {
     }
 }
 
-fn lens(cx: &Cx) (u32, u32) {
+pub fn lens(cx: &Cx) (u32, u32) {
     (u32.try_from(cx.ev.objs.len()) ?? 0, u32.try_from(cx.ev.defers.len()) ?? 0)
 }
 
@@ -3214,7 +2483,7 @@ pub fn block_value(cx: &mut Cx, b: hir.HBlock, kill: bool) Abort!Value {
 }
 
 @recursive(max_depth = MAX_EVAL_DEPTH)
-fn ev_block_id(cx: &mut Cx, e: ExprId) Abort!Value {
+pub fn ev_block_id(cx: &mut Cx, e: ExprId) Abort!Value {
     let x = expr(cx, e)?
     match x.kind {
         HExprKind.Block(b) => block_value(cx, b, true),
@@ -3247,7 +2516,7 @@ fn run_defers(cx: &mut Cx, base: u32) Abort!void {
 }
 
 /// Ends a scope that is not a block (a `match` arm, a loop iteration).
-fn leave(cx: &mut Cx, base_o: u32, base_d: u32) Abort!void {
+pub fn leave(cx: &mut Cx, base_o: u32, base_d: u32) Abort!void {
     let (no, nd) = lens(cx)
     if nd > base_d { run_defers(cx, base_d)? }
     if no > base_o { kill_objects(cx, base_o) }
@@ -3335,7 +2604,7 @@ fn sub_pats(p: &hir.HPattern) ?IdRun {
 
 /// An irrefutable `let` pattern over the value `v`.
 @recursive(max_depth = 4096)
-fn bind_value(cx: &mut Cx, pid: hir.PatId, v: Value, span: ?Span) Abort!void {
+pub fn bind_value(cx: &mut Cx, pid: hir.PatId, v: Value, span: ?Span) Abort!void {
     let p = pat(cx, pid)?
     match p.kind {
         hir.HPatKind.Bind(b) => {
@@ -3553,7 +2822,7 @@ fn ev_if(cx: &mut Cx, i: hir.HIf) Abort!Value {
 }
 
 /// After a loop body: 0 go on, 1 leave the loop, 2 propagate.
-fn loop_flow(cx: &mut Cx, e: ExprId) u8 {
+pub fn loop_flow(cx: &mut Cx, e: ExprId) u8 {
     if cx.ev.flow == FLOW_NONE { return 0 }
     if cx.ev.flow == FLOW_CONTINUE and cx.ev.flow_target == e {
         cx.ev.flow = FLOW_NONE
@@ -3772,2586 +3041,4 @@ pub fn run(cx: &mut Cx, e: ExprId) Abort!?Value {
         return Ok(None)
     }
     Ok(Some(v))
-}
-
-// ---------------------------------------------------------------------------
-// Numeric conversions over floats (phase 5g, D-269)
-
-fn num_ty(cx: &Cx, t: TypeId) fold.NumTy {
-    match cx.ts.kind(t) {
-        Ty.Float(b) => fold.NumTy { float: true, bits: b, signed: true },
-        Ty.ComptimeFloat => fold.NumTy { float: true, bits: 64, signed: true },
-        _ => match types.int_info(cx.ts, int_base_of(cx, t)) {
-            Some((b, sg)) => fold.NumTy { float: false, bits: b, signed: sg },
-            None => fold.NumTy { float: false, bits: 128, signed: true },
-        },
-    }
-}
-
-fn float_bits(cx: &Cx, t: TypeId) u32 {
-    match cx.ts.kind(t) {
-        Ty.Float(b) => b,
-        _ => 64,
-    }
-}
-
-/// `U.try_from(x)` / `F.round_from(x)` over floats, bit for bit like the
-/// compiled code.
-fn ev_num_convert(cx: &mut Cx, x: &HExpr, c: hir.HNumConvert) Abort!Value {
-    let v = eval(cx, c.expr)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let src = expr(cx, c.expr)?.ty
-    if cx.ds.get_text(c.kind) == "round_from" {
-        let bits = float_bits(cx, x.ty)
-        return Ok(
-            match v {
-                Value.Float(f) => Value.Float(fold.round_float(f, bits)),
-                Value.Int(i) => {
-                    let Ok(f) = fold.int_to_float(&mut cx.ev.vals.ints, i, bits) else {
-                        return Err(Abort.Internal)
-                    }
-                    Value.Float(f)
-                },
-                _ => v,
-            },
-        )
-    }
-    let opt = x.ty
-    let dst = cx.ts.enum_payload(opt, types.SOME_VARIANT)?
-    let n = match v {
-        Value.Float(f) => fold.Num.F(f),
-        Value.Int(i) => fold.Num.I(i),
-        _ => return Err(Abort.Internal),
-    }
-    let st = num_ty(cx, src)
-    let dt = num_ty(cx, dst)
-    let Ok(r) = fold.num_try_from(&mut cx.ev.vals.ints, n, st, dt) else {
-        return Err(Abort.Internal)
-    }
-    match r {
-        None => cx.ev.vals.enum_(opt, types.NONE_VARIANT as i64, Value.Uninit),
-        Some(fold.Num.F(f)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Float(f)),
-        Some(fold.Num.I(i)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Int(i)),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The comptime allocator and @set_eval_quota (D-138, D-141)
-
-/// The bytes a `[]u8` value covers into `out` (false if a cell is not a
-/// byte).
-pub fn slice_bytes(cx: &mut Cx, v: VSlice, out: &mut List(u8)) Abort!bool {
-    let o = cx.ev.vals.obj_at(v.obj)
-    if o.has_data {
-        var k = v.start
-        while k < v.start +% v.length {
-            let b = cx.ev.vals.data_byte(&o, k) ?? return Ok(false)
-            out.push(b)?
-            k = k +% 1
-        }
-        return Ok(true)
-    }
-    // peek_quiet (8o's)
-    var arr = o.value
-    var i: u32 = 0
-    while i < v.path.len {
-        let s = cx.ev.vals.step(v.path, i)
-        match arr {
-            Value.Agg(a) => { arr = cx.ev.vals.elem(a, s) },
-            Value.Enum(e) => { arr = cx.ev.vals.enum_of(e).payload },
-            _ => {},
-        }
-        i = i +% 1
-    }
-    let Value.Agg(a) = arr else { return Ok(v.length == 0) }
-    var k = v.start
-    while k < v.start +% v.length {
-        let b = match cx.ev.vals.elem(a, k) {
-            Value.Int(n) => n.to_i64() ?? -1,
-            _ => -1,
-        }
-        if b < 0 or b > 255 { return Ok(false) }
-        out.push(u8.try_from(b) ?? 0)?
-        k = k +% 1
-    }
-    Ok(true)
-}
-
-/// The message bytes of a `@compile_error` argument into the pool ("?"
-/// when they are not bytes; invalid UTF-8 kept as bytes).
-// TEMP(8p): charmi0 decodes with "replace" (U+FFFD for invalid UTF-8).
-fn message_text(cx: &mut Cx, m: Value) Abort!Text {
-    let s = match m {
-        Value.Slice(s) => s,
-        Value.Ref(_) => slice_of(cx, m),
-        _ => return cx.ds.text("?"),
-    }
-    var out = List(u8).init(cx.ds.alloc())
-    defer out.deinit()
-    let ok = match slice_bytes(cx, s, &mut out) {
-        Ok(b) => b,
-        Err(e) => {
-            return Err(e)
-        },
-    }
-    if ok { cx.ds.text(out.as_slice()) } else { cx.ds.text("?") }
-}
-
-fn ev_builtin(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin) Abort!Value {
-    var args = List(Value).init(cx.ds.alloc())
-    let r = builtin_in(cx, x, b, &mut args)
-    args.deinit()
-    r
-}
-
-fn arg(args: &List(Value), i: usize) Value { *(args.get(i) ?? return Value.Void) }
-
-fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(Value)) Abort!Value {
-    var k: u32 = 0
-    while k < b.args.len {
-        let a = run_id(cx, b.args, k)
-        let v = eval(cx, a)?
-        if flowing(cx) { return Ok(Value.Void) }
-        args.push(v)?
-        k = k +% 1
-    }
-    let n = cx.ds.get_text(b.name)
-    let name: []u8 = if n == "compile_error" {
-        "compile_error"
-    } else if n == "compile_error_at" {
-        "compile_error_at"
-    } else if n == "set_eval_quota" {
-        "set_eval_quota"
-    } else if n == "compile_warning" {
-        "compile_warning"
-    } else if n == "comptime_alloc" {
-        "comptime_alloc"
-    } else if n == "comptime_free" {
-        "comptime_free"
-    } else if n == "comptime_slice" {
-        "comptime_slice"
-    } else if n == "assert_free" {
-        "assert_free"
-    } else {
-        ""
-    }
-    if name == "compile_error" {
-        if args.len() == 0 { return Ok(abort(cx)) }
-        let m = message_text(cx, arg(args, 0))?
-        return fail1(cx, "C011", m, Some(x.span), "`@compile_error` evaluated here", None)
-    }
-    if name == "compile_error_at" {
-        let m = message_text(cx, arg(args, 1))?
-        // C011 at the span comptime code computed (D-188).
-        var where_ = x.span
-        if arg(args, 0) is Value.Code(o) and
-            o.kind == OPQ_SPAN and
-            cx.code.spans.get(o.i as usize) is Some(sp) {
-            where_ = *sp
-        }
-        let l = cx.ds.text("`@compile_error_at` called here")?
-        let sec = [Label { span: x.span, message: l }]
-        let label = cx.ds.text("reported here by `@compile_error_at`")?
-        return fail(cx, "C011", m, Some(where_), label, NO_TEXTS, None, &sec, true)
-    }
-    if name == "compile_warning" { return Ok(Value.Void) }  // reported by sema (D-1807)
-    if name == "set_eval_quota" {
-        let nv = int_of(arg(args, 0))
-        let max = cx.ev.vals.ints.from_u128(18446744073709551615)?
-        if cx.ev.vals.ints.sign(nv) < 0 or icmp(cx, nv, max) > 0 {
-            let a0 = run_id(cx, b.args, 0)
-            let sp = expr(cx, a0)?.span
-            let m = cx.ds.mark()
-            cx.ds.push("the eval quota ")?
-            push_int(cx, nv)?
-            cx.ds.push(" is outside [0, 18446744073709551615]")?
-            let message = cx.ds.since(m)
-            return fail1(cx, "T004", message, Some(sp), "out of range", None)
-        }
-        let q = nv.to_i64() ?? i64.MAX
-        if q > cx.ev.quota { cx.ev.quota = q }
-        return Ok(Value.Void)
-    }
-    if name == "comptime_alloc" {
-        let t = b.type_arg?
-        let nv = int_of(arg(args, 0)).to_i64() ?? i64.MAX
-        return alloc(cx, t, nv, Some(x.span))
-    }
-    if name == "comptime_free" {
-        match arg(args, 0) {
-            Value.Ptr(p) => free(cx, p, Some(x.span))?,
-            _ => return Err(Abort.Internal),
-        }
-        return Ok(Value.Void)
-    }
-    if name == "comptime_slice" {
-        let Value.Ptr(p) = arg(args, 0) else { return Err(Abort.Internal) }
-        let nv = int_of(arg(args, 1)).to_i64() ?? i64.MAX
-        return heap_slice(cx, p, nv, Some(x.span))
-    }
-    if name == "assert_free" {
-        let Value.Type(t) = arg(args, 0) else { return Err(Abort.Internal) }
-        if not is_linear(cx, t)? { return Ok(Value.Void) }
-        let at = b.at ?? x.span
-        cx.ev.scratch.clear()
-        if b.args.len == 1 {
-            let a0 = run_id(cx, b.args, 0)
-            let sp = expr(cx, a0)?.span
-            let txt = cx.ds.file_text(sp.file)
-            let w = txt.slice(sp.start as usize, sp.end as usize) ?? "T"
-            for c in w { cx.ev.scratch.push(c)? }
-        } else {
-            cx.ev.scratch.push(b'T')?
-        }
-        let h = cx.ds.mark()
-        cx.ds.push("this generic copies or drops its `")?
-        cx.ds.push(cx.ev.scratch.as_slice())?
-        cx.ds.push(
-            "` values, so it accepts only free types; pass a free type, or consume the values explicitly (decisions D-149)",
-        )?
-        let help = cx.ds.since(h)
-        let m = cx.ds.mark()
-        cx.ds.push("type argument must be free: `")?
-        push_type(cx, t)?
-        cx.ds.push("` is linear")?
-        let message = cx.ds.since(m)
-        let l = cx.ds.text("required free by this `assert_free`")?
-        let sec = [Label { span: x.span, message: l }]
-        let label = cx.ds.text("a linear type")?
-        return fail(cx, "C010", message, Some(at), label, NO_TEXTS, Some(help), &sec, false)
-    }
-    let m = cx.ds.mark()
-    cx.ds.push("`@")?
-    cx.ds.push_text(b.name)?
-    cx.ds.push("` cannot be evaluated at compile time")?
-    let message = cx.ds.since(m)
-    fail1(cx, "C008", message, Some(x.span), "not evaluable", None)
-}
-
-/// `@comptime_alloc(T, n)`: a heap object of `n` uninitialized cells.
-fn alloc(cx: &mut Cx, elem: TypeId, n: i64, span: ?Span) Abort!Value {
-    let c = cells_of(cx, elem)?
-    let elem_cells: i64 = if c < 1 { 1 } else { c }
-    let cells = sat_mul(n, elem_cells)
-    if not reserve(cx, cells, span)? { return Ok(Value.Void) }
-    // Memory.alloc (8o's)
-    if n < 0 or not cx.ev.memory.fits(cells) or n > 4294967295 {
-        let m = cx.ds.mark()
-        cx.ds.push("`@comptime_alloc` of ")?
-        push_i64(cx, n)?
-        cx.ds.push(" cells")?
-        let message = cx.ds.since(m)
-        return safety(cx, message, span, "invalid size", None)
-    }
-    let ty = cx.ts.array(elem, u64.try_from(n) ?? 0)?
-    let v = cx.ev.vals.agg_fill(ty, u32.try_from(n) ?? 0, Value.Uninit)?
-    let name = cx.ds.text("a `@comptime_alloc` block")?
-    let o = cx.ev.vals.add_object(MemObject {
-        kind: value.KIND_HEAP,
-        ty: ty,
-        value: v,
-        has_data: false,
-        data_start: 0,
-        data_len: 0,
-        alive: true,
-        freed: false,
-        name: name,
-        cells: cells,
-    })?
-    cx.ev.memory.cells = cx.ev.memory.cells +% cells
-    Ok(Value.Ptr(VPtr { obj: o, path: ROOT, index: 0, single: false }))
-}
-
-/// The `@comptime_alloc` block `p` points to the start of.
-fn heap_block(cx: &Cx, p: VPtr) ?ObjId {
-    let o = p.obj?
-    if cx.ev.vals.obj(o).kind != value.KIND_HEAP or p.path.len != 0 or p.index != 0 { return None }
-    Some(o)
-}
-
-fn free(cx: &mut Cx, p: VPtr, span: ?Span) Abort!void {
-    let Some(o) = heap_block(cx, p) else {
-        let m = cx.ds.text("`@comptime_free` needs a pointer returned by `@comptime_alloc`")?
-        _ = safety(cx, m, span, "not an allocation", None)?
-        return Ok()
-    }
-    if not cx.ev.vals.obj(o).alive {
-        let m = dead_message(cx, o)?
-        _ = safety(cx, m, span, "freed twice", None)?
-        return Ok()
-    }
-    release(cx, o)
-    if cx.ev.vals.obj_mut(o) is Some(r) {
-        r.freed = true
-    }
-    Ok()
-}
-
-/// `@comptime_slice(p, n)`: a `[]T` over `n` written cells.
-fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
-    let Some(o) = p.obj else {
-        let m = cx.ds.text("`@comptime_slice` of a null pointer")?
-        return safety(cx, m, span, "null pointer", None)
-    }
-    let r = cx.ev.vals.obj(o)
-    if not r.alive {
-        let m = dead_message(cx, o)?
-        return safety(cx, m, span, "dangling pointer", None)
-    }
-    if r.kind != value.KIND_HEAP {
-        let m = cx.ds.mark()
-        cx.ds.push("`@comptime_slice` needs a pointer into a `@comptime_alloc` block, not into ")?
-        cx.ds.push_text(r.name)?
-        let message = cx.ds.since(m)
-        let help = cx.ds.text(
-            "a slice of a local or of static data is `xs[a..b]` or `&xs`; `@comptime_slice` only reaches the cells of a `@comptime_alloc` block (decisions D-138)",
-        )?
-        return safety(cx, message, span, "not a comptime allocation", Some(help))
-    }
-    let target = peek(cx, o, p.path, span)?
-    if flowing(cx) { return Ok(Value.Void) }
-    var size: i64 = 1
-    if not p.single {
-        size = match target {
-            Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
-            _ => 0,
-        }
-    }
-    if n < 0 or p.index < 0 or p.index +% n > size {
-        let m = cx.ds.mark()
-        cx.ds.push("`@comptime_slice` of ")?
-        push_i64(cx, n)?
-        cx.ds.push(" element")?
-        cx.ds.push(if n == 1 { "" } else { "s" })?
-        cx.ds.push(" from element ")?
-        push_i64(cx, p.index)?
-        cx.ds.push(" leaves ")?
-        cx.ds.push_text(r.name)?
-        cx.ds.push(", which has ")?
-        push_i64(cx, size)?
-        let message = cx.ds.since(m)
-        return safety(cx, message, span, "out of its object", None)
-    }
-    if p.single { return Ok(Value.Slice(VSlice { obj: o, path: p.path, start: 0, length: n })) }
-    let Value.Agg(a) = target else { return Err(Abort.Internal) }
-    var k = p.index
-    while k < p.index +% n {
-        if cx.ev.vals.elem(a, k) is Value.Uninit {
-            let m = cx.ds.mark()
-            cx.ds.push("`@comptime_slice` covers the uninitialized element ")?
-            push_i64(cx, k)?
-            cx.ds.push(" of ")?
-            cx.ds.push_text(r.name)?
-            let message = cx.ds.since(m)
-            let help = cx.ds.text("write every cell before making a slice of it (decisions D-138)")?
-            return safety(cx, message, span, "uninitialized", Some(help))
-        }
-        k = k +% 1
-    }
-    Ok(Value.Slice(VSlice { obj: o, path: p.path, start: p.index, length: n }))
-}
-
-fn ev_bit_cast(cx: &mut Cx, x: &HExpr, bc: hir.HBitCast) Abort!Value {
-    let v = eval(cx, bc.expr)?
-    if flowing(cx) { return Ok(Value.Void) }
-    let src = expr(cx, bc.expr)?.ty
-    let dst = x.ty
-    if (cx.ts.kind(src), cx.ts.kind(dst)) is (Ty.RawPtr(a), Ty.RawPtr(b)) and
-        a.pointee == b.pointee {
-        return Ok(v)
-    }
-    if memory.contains_ptr(cx.ts, src)? or memory.contains_ptr(cx.ts, dst)? {
-        let m = cx.ds.mark()
-        cx.ds.push("`@bit_cast` from `")?
-        push_type(cx, src)?
-        cx.ds.push("` to `")?
-        push_type(cx, dst)?
-        cx.ds.push("` cannot be evaluated at compile time")?
-        let message = cx.ds.since(m)
-        let help = cx.ds.text(
-            "comptime pointers are handles into comptime memory, not numbers: they convert only to pointers to the same type (decisions D-139)",
-        )?
-        return fail1(
-            cx,
-            "C008",
-            message,
-            Some(x.span),
-            "addresses are not known at compile time",
-            Some(help),
-        )
-    }
-    var data = List(u8).init(cx.ds.alloc())
-    let r = bit_cast_in(cx, v, src, dst, &mut data)
-    data.deinit()
-    r
-}
-
-fn bit_cast_in(cx: &mut Cx, v: Value, src: TypeId, dst: TypeId, data: &mut List(u8)) Abort!Value {
-    memory.value_bytes(&mut cx.ev.vals, cx.ts, v, src, data)?
-    memory.bytes_value(&mut cx.ev.vals, cx.ts, data.as_slice(), 0, dst)
-}
-
-// ---------------------------------------------------------------------------
-// Intrinsics and vector operations (phase 8q item 5; comptime.py 2587-2933)
-
-/// A short text copied out of the pool (an intrinsic or operation name),
-/// so that no borrow of `cx.ds` is held across evaluation.
-const Name = struct {
-    b: [64]u8,
-    n: usize,
-}
-
-fn name_of(cx: &Cx, t: Text) Name {
-    let src = cx.ds.get_text(t)
-    var nm = Name { b: [0u8] ** 64, n: 0 }
-    for c in src {
-        if nm.n < 64 {
-            nm.b[nm.n] = c
-            nm.n = nm.n +% 1
-        }
-    }
-    nm
-}
-
-fn nstr(nm: &Name) []u8 { nm.b.slice(0, nm.n) ?? "" }
-
-fn name_in(n: []u8, names: [][]u8) bool {
-    for x in names {
-        if n == x { return true }
-    }
-    false
-}
-
-fn starts(s: []u8, p: []u8) bool { s.len >= p.len and (s.slice(0, p.len) ?? "") == p }
-
-fn after(s: []u8, n: usize) []u8 { s.slice(n, s.len) ?? "" }
-
-/// The values of `args` (None when the evaluation stopped).
-fn arg_values(cx: &mut Cx, args: IdRun, out: &mut List(Value)) Abort!bool {
-    var k: u32 = 0
-    while k < args.len {
-        let id = run_id(cx, args, k)
-        let v = eval(cx, id)?
-        if flowing(cx) { return Ok(false) }
-        out.push(v)?
-        k = k +% 1
-    }
-    Ok(true)
-}
-
-fn msg3(cx: &mut Cx, a: []u8, b: []u8, c: []u8) Abort!Text {
-    let m = cx.ds.mark()
-    cx.ds.push(a)?
-    cx.ds.push(b)?
-    cx.ds.push(c)?
-    Ok(cx.ds.since(m))
-}
-
-fn runtime_op(cx: &mut Cx, name: []u8, span: Span) Abort!Value {
-    let m = msg3(
-        cx,
-        "`",
-        name,
-        "` is a run-time operation; it cannot be evaluated at compile time",
-    )?
-    fail1(cx, "C008", m, Some(span), "not evaluable at compile time", None)
-}
-
-fn ev_intrinsic_call(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
-    let nm = name_of(cx, c.name)
-    let name = nstr(&nm)
-    let is_int = name_in(name, &fold.MF_INT_NAMES)
-    let is_float = name_in(name, &fold.MF_FLOAT_NAMES)
-    if is_int or is_float {
-        var vals = List(Value).init(cx.ds.alloc())
-        let ok = arg_values(cx, c.args, &mut vals)
-        let r = match ok {
-            Ok(true) => mf_fold(cx, x, c, name, vals.as_slice(), is_int),
-            Ok(false) => Ok(Value.Void),
-            Err(e) => Err(e),
-        }
-        vals.deinit()
-        return r
-    }
-    if name_in(name, &fold.CT_ARCH_NAMES) { return ev_arch_intrinsic(cx, x, c) }
-    if starts(name, "atomic.") { return ev_atomic(cx, x, c) }
-    if starts(name, "fiber.") { return fail_fiber(cx, x, c) }
-    runtime_op(cx, name, x.span)
-}
-
-fn mf_fold(
-    cx: &mut Cx,
-    x: &HExpr,
-    c: hir.HIntrinsicCall,
-    name: []u8,
-    vals: []Value,
-    is_int: bool,
-) Abort!Value {
-    if is_int {
-        let ity = c.type_arg?
-        let (bits, signed) = types.int_info(cx.ts, ity)?
-        let Value.Int(v0) = val_at(vals, 0) else { return Err(Abort.Internal) }
-        let r = match fold.mf_fold_int(&mut cx.ev.vals.ints, name, v0, bits, signed) {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err(Abort.Internal),
-            Err(_) => return Err(Abort.Internal),
-        }
-        return Ok(Value.Int(r))
-    }
-    let bits = match cx.ts.kind(x.ty) {
-        Ty.Float(b) => b,
-        _ => 64,
-    }
-    var fs = List(f64).init(cx.ds.alloc())
-    for v in vals {
-        if v is Value.Float(f) and fs.push(f) is Err(_) {
-            fs.deinit()
-            return Err(Abort.Internal)
-        }
-    }
-    let r = fold.mf_fold_float(&mut cx.ev.vals.ints, name, fs.as_slice(), bits)
-    fs.deinit()
-    match r {
-        Ok(Some(f)) => Ok(Value.Float(f)),
-        _ => Err(Abort.Internal),
-    }
-}
-
-fn fail_fiber(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
-    var k: usize = 0
-    while k < cx.ev.frames.len() {
-        let fr = cx.ev.frames[k]
-        // A frame of no HIR function (a `comptime` block's): no name.
-        let fun = match cx.h.fn_of(fr.func) {
-            Some(x) => *x,
-            None => {
-                k = k +% 1
-                continue
-            },
-        }
-        let fnm = name_of(cx, fun.name)
-        let name = nstr(&fnm)
-        if fr.call_span is Some(cs) and (starts(name, "fiber.") or starts(name, "std.fiber.")) {
-            let shown = if starts(name, "std.") { after(name, 4) } else { name }
-            let m = msg3(
-                cx,
-                "`",
-                shown,
-                "` is a fiber operation; fibers do not exist at compile time",
-            )?
-            let l = cx.ds.text("not evaluable at compile time")?
-            let note = cx.ds.text(
-                "a fiber needs a run-time stack and scheduler (spec 7.4; decisions D-398)",
-            )?
-            // charmi0 hides the frames from k on while reporting.
-            var hidden = List(Frame).init(cx.ds.alloc())
-            var pushed = true
-            while cx.ev.frames.len() > k {
-                match cx.ev.frames.pop() {
-                    Some(f) => match hidden.push(f) {
-                        Ok(_) => {},
-                        Err(_) => { pushed = false },
-                    },
-                    None => break,
-                }
-            }
-            let notes = [note]
-            let r = fail(cx, "C008", m, Some(cs), l, &notes, None, NO_LABELS, true)
-            while hidden.len() > 0 {
-                match hidden.pop() {
-                    Some(f) => match cx.ev.frames.push(f) {
-                        Ok(_) => {},
-                        Err(_) => { pushed = false },
-                    },
-                    None => break,
-                }
-            }
-            hidden.deinit()
-            if not pushed { return Err(Abort.Internal) }
-            return r
-        }
-        k = k +% 1
-    }
-    let nm = name_of(cx, c.name)
-    runtime_op(cx, nstr(&nm), x.span)
-}
-
-fn ev_atomic(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
-    var vals = List(Value).init(cx.ds.alloc())
-    let ok = arg_values(cx, c.args, &mut vals)
-    let r = match ok {
-        Ok(true) => atomic_in(cx, x, c, vals.as_slice()),
-        Ok(false) => Ok(Value.Void),
-        Err(e) => Err(e),
-    }
-    vals.deinit()
-    r
-}
-
-fn val_at(vals: []Value, i: usize) Value {
-    match vals.get(i) {
-        Some(v) => *v,
-        None => Value.Void,
-    }
-}
-
-fn atomic_in(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall, vals: []Value) Abort!Value {
-    let nm = name_of(cx, c.name)
-    let name = nstr(&nm)
-    if name == "atomic.fence" { return Ok(Value.Void) }
-    let p = match val_at(vals, 0) {
-        Value.Ptr(p) => p,
-        _ => return not_evaluable(
-            cx,
-            "this atomic operation needs a pointer known at compile time",
-            Some(x.span),
-            "not evaluable at compile time",
-        ),
-    }
-    let (o, path) = match ptr_place(cx, p, Some(x.span))? {
-        Some(l) => l,
-        None => return Ok(Value.Void),
-    }
-    let old = read(cx, o, path, Some(x.span))?
-    if flowing(cx) { return Ok(Value.Void) }
-    let op = after(name, 7)
-    if op == "load" { return Ok(old) }
-    if op == "store" {
-        write(cx, o, path, val_at(vals, 1), Some(x.span))?
-        return Ok(Value.Void)
-    }
-    if op == "cmpxchg" or op == "cmpxchg_weak" {
-        if memory.ct_equal(&cx.ev.vals, old, val_at(vals, 1)) {
-            write(cx, o, path, val_at(vals, 2), Some(x.span))?
-        }
-        return Ok(old)
-    }
-    var new = val_at(vals, 1)
-    match (old, val_at(vals, 1)) {
-        (Value.Int(a), Value.Int(b)) => {
-            let ty = c.type_arg ?? x.ty
-            let is_int_ty = match types.int_info(cx.ts, ty) { Some(_) => true, None => false }
-            if is_int_ty {
-                let z = &mut cx.ev.vals.ints
-                let r = if op == "add" {
-                    z.add(a, b)?
-                } else if op == "sub" {
-                    z.sub(a, b)?
-                } else if op == "and" {
-                    z.bit_and(a, b)?
-                } else if op == "or" {
-                    z.bit_or(a, b)?
-                } else if op == "xor" {
-                    z.bit_xor(a, b)?
-                } else if op == "max" {
-                    if z.cmp(a, b) > 0 { a } else { b }
-                } else if op == "min" {
-                    if z.cmp(a, b) < 0 { a } else { b }
-                } else {
-                    b
-                }
-                new = Value.Int(wrap_int(cx, r, ty)?)
-            }
-        },
-        (Value.Bool(a), Value.Bool(b)) => {
-            if op == "and" {
-                new = Value.Bool(a and b)
-            } else if op == "or" {
-                new = Value.Bool(a or b)
-            } else if op == "xor" {
-                new = Value.Bool(a != b)
-            }
-        },
-        _ => {},
-    }
-    write(cx, o, path, new, Some(x.span))?
-    Ok(old)
-}
-
-fn ev_arch_intrinsic(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
-    var vals = List(Value).init(cx.ds.alloc())
-    let ok = arg_values(cx, c.args, &mut vals)
-    let r = match ok {
-        Ok(true) => arch_in(cx, x, c, vals.as_slice()),
-        Ok(false) => Ok(Value.Void),
-        Err(e) => Err(e),
-    }
-    vals.deinit()
-    r
-}
-
-fn arch_in(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall, vals: []Value) Abort!Value {
-    let nm = name_of(cx, c.name)
-    let name = nstr(&nm)
-    if name == "hint.likely" or name == "hint.unlikely" { return Ok(val_at(vals, 0)) }
-    if name == "hint.prefetch_at" { return Ok(Value.Void) }
-    if name == "hint.assume" {
-        if val_at(vals, 0) is Value.Bool(true) {
-            return Ok(Value.Void)
-        }
-        let m = cx.ds.text("`hint.assume` was given `false` at compile time")?
-        let h = cx.ds.text("a false assumption is undefined behavior at run time (spec 3.6)")?
-        return safety_s(cx, m, Some(x.span), "assumption is false", Some(h))
-    }
-    if name == "hint.unreachable" {
-        let m = cx.ds.text("`hint.unreachable` was reached at compile time")?
-        let h = cx.ds.text("reaching it is undefined behavior at run time (spec 3.6)")?
-        return safety_s(cx, m, Some(x.span), "reached", Some(h))
-    }
-    if name == "x86.pshufb" or name == "aarch64.tbl1" {
-        var a = List(simdfold.Lane).init(cx.ds.alloc())
-        var b = List(simdfold.Lane).init(cx.ds.alloc())
-        var out = List(simdfold.Lane).init(cx.ds.alloc())
-        let r1 = vec_lanes(cx, val_at(vals, 0), &mut a)
-        let r2 = vec_lanes(cx, val_at(vals, 1), &mut b)
-        let r3 = match (r1, r2) {
-            (Ok(_), Ok(_)) => {
-                let rr = if name == "x86.pshufb" {
-                    simdfold.pshufb(a.as_slice(), b.as_slice(), &mut out)
-                } else {
-                    simdfold.tbl1(a.as_slice(), b.as_slice(), &mut out)
-                }
-                match rr {
-                    Ok(_) => lanes_vector(cx, x.ty, out.as_slice()),
-                    Err(_) => Err(Abort.Internal),
-                }
-            },
-            _ => Err(Abort.Internal),
-        }
-        a.deinit()
-        b.deinit()
-        out.deinit()
-        return r3
-    }
-    let crc = small_u64(cx, val_at(vals, 0))
-    let xv = small_u64(cx, val_at(vals, 1))
-    let nbytes = fold.ct_crc_bytes(name)
-    let poly = if starts(name, "x86.") { simdfold.CRC32C_POLY } else { simdfold.CRC32_POLY }
-    let r = simdfold.crc_step(crc.truncate(u32), xv, nbytes, poly)
-    cx.ev.vals.int(r as i128)
-}
-
-fn small_u64(cx: &mut Cx, v: Value) u64 {
-    match v {
-        Value.Int(i) => match cx.ev.vals.ints.to_i128(i) {
-            Some(n) => n.truncate(u64),
-            None => 0,
-        },
-        _ => 0,
-    }
-}
-
-fn safety_s(cx: &mut Cx, m: Text, span: ?Span, label: []u8, help: ?Text) Abort!Value {
-    let l = cx.ds.text(label)?
-    fail(cx, "C009", m, span, l, NO_TEXTS, help, NO_LABELS, true)
-}
-
-/// A comptime scalar as a simdfold lane.
-fn to_lane(cx: &mut Cx, v: Value) simdfold.Lane {
-    match v {
-        Value.Int(i) => simdfold.Lane.I(cx.ev.vals.ints.to_i128(i) ?? 0),
-        Value.Float(f) => simdfold.Lane.F(f),
-        Value.Bool(b) => simdfold.Lane.B(b),
-        _ => simdfold.Lane.I(0),
-    }
-}
-
-fn from_lane(cx: &mut Cx, l: simdfold.Lane) Abort!Value {
-    match l {
-        simdfold.Lane.I(n) => cx.ev.vals.int(n),
-        simdfold.Lane.F(f) => Ok(Value.Float(f)),
-        simdfold.Lane.B(b) => Ok(Value.Bool(b)),
-    }
-}
-
-/// The lanes of a vector value (or the elements of an aggregate).
-fn vec_lanes(cx: &mut Cx, v: Value, out: &mut List(simdfold.Lane)) Abort!void {
-    var vs = List(Value).init(cx.ds.alloc())
-    defer vs.deinit()
-    let r = vec_values(cx, v, &mut vs)
-    if r is Ok(_) {
-        for x in vs.as_slice() {
-            let l = to_lane(cx, x)
-            if out.push(l) is Err(_) {
-                return Err(Abort.Internal)
-            }
-        }
-    }
-    r
-}
-
-fn vec_values(cx: &mut Cx, v: Value, out: &mut List(Value)) Abort!void {
-    match v {
-        Value.Vector(id) => {
-            let r = *cx.ev.vals.vectors.get(id)?
-            var i: u32 = 0
-            while i < r.len {
-                let c = *(cx.ev.vals.cells.get((r.start +% i) as usize)
-                    ?? return Err(Abort.Internal))
-                out.push(c)?
-                i = i +% 1
-            }
-        },
-        Value.Agg(a) => {
-            let r = cx.ev.vals.agg_of(a)
-            var i: u32 = 0
-            while i < r.len {
-                out.push(cx.ev.vals.elem(a, i as i64))?
-                i = i +% 1
-            }
-        },
-        _ => {},
-    }
-    Ok()
-}
-
-fn lanes_vector(cx: &mut Cx, ty: TypeId, lanes: []simdfold.Lane) Abort!Value {
-    var vs = List(Value).init(cx.ds.alloc())
-    defer vs.deinit()
-    for l in lanes {
-        let v = match from_lane(cx, l) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(e)
-            },
-        }
-        if vs.push(v) is Err(_) {
-            return Err(Abort.Internal)
-        }
-    }
-    cx.ev.vals.vector(ty, vs.as_slice())
-}
-
-fn vector_type_of(cx: &Cx, v: Value) TypeId {
-    match v {
-        Value.Vector(id) => match cx.ev.vals.vectors.get(id) {
-            Some(r) => r.ty,
-            None => types.VOID,
-        },
-        _ => types.VOID,
-    }
-}
-
-fn vec_elem(cx: &Cx, vt: TypeId) TypeId {
-    match cx.ts.kind(vt) {
-        Ty.Vector(v) => v.elem,
-        _ => types.VOID,
-    }
-}
-
-fn vec_lanes_n(cx: &Cx, vt: TypeId) u32 {
-    match cx.ts.kind(vt) {
-        Ty.Vector(v) => v.lanes,
-        _ => 0,
-    }
-}
-
-fn some_of(cx: &mut Cx, ty: TypeId, v: Value) Abort!Value {
-    cx.ev.vals.enum_(ty, types.SOME_VARIANT as i64, v)
-}
-
-fn none_of(cx: &mut Cx, ty: TypeId) Abort!Value {
-    cx.ev.vals.enum_(ty, types.NONE_VARIANT as i64, Value.Uninit)
-}
-
-fn ev_vector_op(cx: &mut Cx, x: &HExpr, o: hir.HVectorOp) Abort!Value {
-    match o.extra {
-        hir.VectorExtra.Const(_) => {
-            let cn = name_of(cx, o.op)
-            if nstr(&cn) == "const" {
-                // TEMP(8q): the constant vector value of 8g's HVectorOp.extra
-                // (an Opaque) has no Value form yet.
-                return later(cx, "comptime.Evaluator.ev_vector_op")
-            }
-        },
-        hir.VectorExtra.Lanes(run) => {
-            let cn = name_of(cx, o.op)
-            if nstr(&cn) == "const" {
-                // A vector constant: its lanes are lane literals (ct.freeze,
-                // sema.vec_const_of), `e.extra` in charmi0.
-                var ls = List(Value).init(cx.ds.alloc())
-                let ok = arg_values(cx, run, &mut ls)
-                let r = match ok {
-                    Ok(true) => cx.ev.vals.vector(x.ty, ls.as_slice()),
-                    Ok(false) => Ok(Value.Void),
-                    Err(e) => Err(e),
-                }
-                ls.deinit()
-                return r
-            }
-        },
-        _ => {},
-    }
-    var vals = List(Value).init(cx.ds.alloc())
-    let ok = arg_values(cx, o.args, &mut vals)
-    let r = match ok {
-        Ok(true) => vector_in(cx, x, o, vals.as_slice()),
-        Ok(false) => Ok(Value.Void),
-        Err(e) => Err(e),
-    }
-    vals.deinit()
-    r
-}
-
-fn vector_in(cx: &mut Cx, x: &HExpr, o: hir.HVectorOp, vals: []Value) Abort!Value {
-    let opn = name_of(cx, o.op)
-    let op = nstr(&opn)
-    let ty = x.ty
-    if op == "splat" {
-        let n = vec_lanes_n(cx, ty)
-        var ls = List(Value).init(cx.ds.alloc())
-        defer ls.deinit()
-        var k: u32 = 0
-        while k < n {
-            if ls.push(val_at(vals, 0)) is Err(_) {
-                return Err(Abort.Internal)
-            }
-            k = k +% 1
-        }
-        let r = cx.ev.vals.vector(ty, ls.as_slice())
-        return r
-    }
-    if op == "from_array" {
-        var ls = List(Value).init(cx.ds.alloc())
-        let r0 = vec_values(cx, val_at(vals, 0), &mut ls)
-        let r = match r0 {
-            Ok(_) => cx.ev.vals.vector(ty, ls.as_slice()),
-            Err(e) => Err(e),
-        }
-        ls.deinit()
-        return r
-    }
-    if op == "load" or op == "load_unchecked" {
-        return vector_load(cx, x, op, val_at(vals, 0), val_at(vals, 1))
-    }
-    if op == "store" or op == "store_unchecked" {
-        return vector_store(cx, x, op, val_at(vals, 0), val_at(vals, 1), val_at(vals, 2))
-    }
-    let v0 = val_at(vals, 0)
-    let vt = vector_type_of(cx, v0)
-    let elem = vec_elem(cx, vt)
-    let lt = simdfold.lane_ty(cx.ts, elem) ?? simdfold.LaneTy.Bool
-    var lanes = List(Value).init(cx.ds.alloc())
-    defer lanes.deinit()
-    vec_values(cx, v0, &mut lanes)?
-    vector_rest(cx, x, o, op, vals, vt, elem, lt, &mut lanes)
-}
-
-fn vector_rest(
-    cx: &mut Cx,
-    x: &HExpr,
-    o: hir.HVectorOp,
-    op: []u8,
-    vals: []Value,
-    vt: TypeId,
-    elem: TypeId,
-    lt: simdfold.LaneTy,
-    lanes: &mut List(Value),
-) Abort!Value {
-    let ty = x.ty
-    if op == "to_array" { return cx.ev.vals.agg(ty, lanes.as_slice()) }
-    if op == "extract" or op == "insert" or op == "get" {
-        let Value.Int(iv) = val_at(vals, 1) else { return Err(Abort.Internal) }
-        let nl = vec_lanes_n(cx, vt) as i64
-        if op == "get" {
-            if iv.to_i64() is Some(i) and i >= 0 and i < nl {
-                let l = *lanes.get(usize.try_from(i) ?? 0)?
-                return some_of(cx, ty, l)
-            }
-            return none_of(cx, ty)
-        }
-        let site = o.site ?? x.span
-        let i = match index_ok(cx, iv, nl, vt, Some(site))? {
-            Some(i) => i,
-            None => return Ok(Value.Void),
-        }
-        let iu = usize.try_from(i) ?? 0
-        if op == "extract" { return Ok(*lanes.get(iu)?) }
-        if lanes.get_mut(iu) is Some(c) {
-            *c = val_at(vals, 2)
-        }
-        return cx.ev.vals.vector(vt, lanes.as_slice())
-    }
-    let mut_ls = lanes
-    var la = List(simdfold.Lane).init(cx.ds.alloc())
-    for v in mut_ls.as_slice() {
-        let l = to_lane(cx, v)
-        if la.push(l) is Err(_) {
-            la.deinit()
-            return Err(Abort.Internal)
-        }
-    }
-    var lb = List(simdfold.Lane).init(cx.ds.alloc())
-    var lc = List(simdfold.Lane).init(cx.ds.alloc())
-    var out = List(simdfold.Lane).init(cx.ds.alloc())
-    let r = vector_lanes_op(cx, x, o, op, vals, vt, elem, lt, &mut la, &mut lb, &mut lc, &mut out)
-    la.deinit()
-    lb.deinit()
-    lc.deinit()
-    out.deinit()
-    r
-}
-
-fn int_lane(lt: simdfold.LaneTy) simdfold.IntLane {
-    match lt {
-        simdfold.LaneTy.Int(i) => i,
-        _ => simdfold.IntLane { bits: 64, signed: true },
-    }
-}
-
-fn aerr_b(r: mem.AllocError!bool) Abort!bool {
-    match r {
-        Ok(b) => Ok(b),
-        Err(_) => Err(Abort.Internal),
-    }
-}
-
-fn vector_lanes_op(
-    cx: &mut Cx,
-    x: &HExpr,
-    o: hir.HVectorOp,
-    op: []u8,
-    vals: []Value,
-    vt: TypeId,
-    elem: TypeId,
-    lt: simdfold.LaneTy,
-    la: &mut List(simdfold.Lane),
-    lb: &mut List(simdfold.Lane),
-    lc: &mut List(simdfold.Lane),
-    out: &mut List(simdfold.Lane),
-) Abort!Value {
-    let ty = x.ty
-    let site = o.site ?? x.span
-    if op == "shl" or op == "shr" {
-        let amt = match val_at(vals, 1) {
-            Value.Int(i) => i.to_i64() ?? -1,
-            _ => -1,
-        }
-        let bits = int_lane(lt).bits as i64
-        if amt < 0 or amt >= bits {
-            let m = cx.ds.mark()
-            cx.ds.push("shift amount ")?
-            push_i64(cx, amt)?
-            cx.ds.push(" is out of range for `")?
-            push_type(cx, vt)?
-            cx.ds.push("` lanes")?
-            let message = cx.ds.since(m)
-            let h = cx.ds.text("vector lanes shift by 0 to T.BITS - 1 (spec 3.6)")?
-            return safety_s(cx, message, Some(site), "invalid shift", Some(h))
-        }
-        var k: usize = 0
-        while k < la.len() {
-            lb.push(simdfold.Lane.I(amt as i128))?
-            k = k +% 1
-        }
-        _ = simdfold.lane_op(
-            &mut cx.ev.vals.ints,
-            op,
-            la.as_slice(),
-            Some(lb.as_slice()),
-            None,
-            lt,
-            out,
-        )?
-        return lanes_vector(cx, vt, out.as_slice())
-    }
-    var others: u32 = 1
-    var k2: usize = 1
-    while k2 < vals.len {
-        if val_at(vals, k2) is Value.Vector(_) {
-            if others == 1 {
-                vec_lanes(cx, val_at(vals, k2), lb)?
-            } else if others == 2 {
-                vec_lanes(cx, val_at(vals, k2), lc)?
-            }
-            others = others +% 1
-        }
-        k2 = k2 +% 1
-    }
-    let b: ?[]simdfold.Lane = if others > 1 { Some(lb.as_slice()) } else { None }
-    let c: ?[]simdfold.Lane = if others > 2 { Some(lc.as_slice()) } else { None }
-    if name_in(op, &simdfold.CMP_NAMES) {
-        _ = simdfold.lane_op(&mut cx.ev.vals.ints, op, la.as_slice(), b, c, lt, out)?
-        return lanes_vector(cx, ty, out.as_slice())
-    }
-    if op == "checked_add" or op == "checked_sub" or op == "checked_mul" {
-        if simdfold.overflows(op, la.as_slice(), lb.as_slice(), int_lane(lt)) {
-            return none_of(cx, ty)
-        }
-        var stem = List(u8).init(cx.ds.alloc())
-        errdefer stem.deinit()
-        stem.extend_from_slice(after(op, 8))?
-        stem.extend_from_slice("_wrap")?
-        let rr = simdfold.lane_op(
-            &mut cx.ev.vals.ints,
-            stem.as_slice(),
-            la.as_slice(),
-            b,
-            c,
-            lt,
-            out,
-        )
-        stem.deinit()
-        _ = rr?
-        let v = lanes_vector(cx, vt, out.as_slice())?
-        return some_of(cx, ty, v)
-    }
-    if op == "checked_div" or op == "checked_rem" {
-        if not simdfold.div_ok(la.as_slice(), lb.as_slice(), int_lane(lt)) {
-            return none_of(cx, ty)
-        }
-        _ = simdfold.lane_op(&mut cx.ev.vals.ints, after(op, 8), la.as_slice(), b, c, lt, out)?
-        let v = lanes_vector(cx, vt, out.as_slice())?
-        return some_of(cx, ty, v)
-    }
-    if op == "select" {
-        var av = List(Value).init(cx.ds.alloc())
-        defer av.deinit()
-        var bv = List(Value).init(cx.ds.alloc())
-        defer bv.deinit()
-        var sel = List(Value).init(cx.ds.alloc())
-        defer sel.deinit()
-        let r0 = vec_values(cx, val_at(vals, 1), &mut av)
-        let r1 = vec_values(cx, val_at(vals, 2), &mut bv)
-        var k3: usize = 0
-        while k3 < la.len() {
-            let on = match la.get(k3) {
-                Some(l) => match *l {
-                    simdfold.Lane.B(t) => t,
-                    _ => false,
-                },
-                None => false,
-            }
-            let pick = if on { av.get(k3) } else { bv.get(k3) }
-            if pick is Some(v) {
-                sel.push(*v)?
-            }
-            k3 = k3 +% 1
-        }
-        let r = match (r0, r1) {
-            (Ok(_), Ok(_)) => cx.ev.vals.vector(ty, sel.as_slice()),
-            _ => Err(Abort.Internal),
-        }
-        return r
-    }
-    if op == "all" or op == "any" or op == "count" {
-        var n: i64 = 0
-        for l in la.as_slice() {
-            if l is simdfold.Lane.B(true) {
-                n = n +% 1
-            }
-        }
-        let total = i64.try_from(la.len()) ?? 0
-        if op == "all" { return Ok(Value.Bool(n == total)) }
-        if op == "any" { return Ok(Value.Bool(n > 0)) }
-        return cx.ev.vals.int(n as i128)
-    }
-    if op == "to_bits" { return cx.ev.vals.int(simdfold.to_bits(la.as_slice()) as i128) }
-    if op == "shuffle" or op == "swizzle" {
-        var idx = List(u32).init(cx.ds.alloc())
-        errdefer idx.deinit()
-        if o.extra is hir.VectorExtra.Lanes(run) {
-            var i: u32 = 0
-            while i < run.len {
-                idx.push(run_id(cx, run, i))?
-                i = i +% 1
-            }
-        }
-        let second = if op == "shuffle" { lb.as_slice() } else { la.as_slice() }
-        let rr = simdfold.shuffle(la.as_slice(), second, idx.as_slice(), out)
-        idx.deinit()
-        if rr is Err(_) {
-            return Err(Abort.Internal)
-        }
-        return lanes_vector(cx, ty, out.as_slice())
-    }
-    if starts(op, "reduce_") {
-        return match simdfold.reduce(&mut cx.ev.vals.ints, op, la.as_slice(), lt) {
-            Some(l) => from_lane(cx, l),
-            None => Err(Abort.Internal),
-        }
-    }
-    if op == "widen" or op == "truncate" {
-        let dst = simdfold.lane_ty(cx.ts, vec_elem(cx, ty)) ?? lt
-        for l in la.as_slice() {
-            let r = if op == "widen" {
-                simdfold.widen(l, dst)
-            } else {
-                simdfold.truncate(l, int_lane(dst))
-            }
-            out.push(r)?
-        }
-        return lanes_vector(cx, ty, out.as_slice())
-    }
-    if op == "try_from" {
-        let dst = types.variant_payload(cx.ts, ty, types.SOME_VARIANT)?
-        let dl = simdfold.lane_ty(cx.ts, vec_elem(cx, dst)) ?? lt
-        for l in la.as_slice() {
-            match simdfold.try_lane(l, dl) {
-                Some(r) => out.push(r)?,
-                None => return none_of(cx, ty),
-            }
-        }
-        let v = lanes_vector(cx, dst, out.as_slice())?
-        return some_of(cx, ty, v)
-    }
-    if op == "bit_cast" {
-        var data = List(u8).init(cx.ds.alloc())
-        let r0 = memory.value_bytes(&mut cx.ev.vals, cx.ts, val_at(vals, 0), vt, &mut data)
-        let r = match r0 {
-            Ok(_) => memory.bytes_value(&mut cx.ev.vals, cx.ts, data.as_slice(), 0, ty),
-            Err(e) => Err(e),
-        }
-        data.deinit()
-        return r
-    }
-    let done = simdfold.lane_op(&mut cx.ev.vals.ints, op, la.as_slice(), b, c, lt, out)?
-    if not done {
-        let m = msg3(cx, "the vector operation `", op, "` cannot be evaluated at compile time")?
-        return fail1(cx, "C008", m, Some(x.span), "not evaluable at compile time", None)
-    }
-    lanes_vector(cx, vt, out.as_slice())
-}
-
-fn vector_load(cx: &mut Cx, x: &HExpr, op: []u8, xs: Value, at: Value) Abort!Value {
-    let Value.Slice(s) = xs else { return Err(Abort.Internal) }
-    let at = match at {
-        Value.Int(i) => i.to_i64()?,
-        _ => return Err(Abort.Internal),
-    }
-    let checked = op == "load"
-    let vt = if checked {
-        types.variant_payload(cx.ts, x.ty, types.SOME_VARIANT) ?? x.ty
-    } else {
-        x.ty
-    }
-    let n = vec_lanes_n(cx, vt) as i64
-    if at.saturating_add(n) > s.length {
-        if checked { return none_of(cx, x.ty) }
-        let m = cx.ds.mark()
-        cx.ds.push("`load_unchecked` of ")?
-        push_i64(cx, n)?
-        cx.ds.push(" lanes at ")?
-        push_i64(cx, at)?
-        cx.ds.push(" is out of bounds for a slice of length ")?
-        push_i64(cx, s.length)?
-        let message = cx.ds.since(m)
-        return safety_s(cx, message, Some(x.span), "out of bounds", None)
-    }
-    let so = s.obj?
-    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
-    var ls = List(Value).init(cx.ds.alloc())
-    defer ls.deinit()
-    var k: i64 = 0
-    while k < n {
-        let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
-        let v = read(cx, so, p, Some(x.span))?
-        if flowing(cx) {
-            return Ok(Value.Void)
-        }
-        ls.push(v)?
-        k = k +% 1
-    }
-    let v = cx.ev.vals.vector(vt, ls.as_slice())
-    ls.deinit()
-    let v = v?
-    if checked { return some_of(cx, x.ty, v) }
-    Ok(v)
-}
-
-fn vector_store(cx: &mut Cx, x: &HExpr, op: []u8, v: Value, xs: Value, at: Value) Abort!Value {
-    let Value.Slice(s) = xs else { return Err(Abort.Internal) }
-    let at = match at {
-        Value.Int(i) => i.to_i64()?,
-        _ => return Err(Abort.Internal),
-    }
-    var ls = List(Value).init(cx.ds.alloc())
-    let r0 = vec_values(cx, v, &mut ls)
-    let r = match r0 {
-        Ok(_) => store_in(cx, x, op, s, at, ls.as_slice()),
-        Err(e) => Err(e),
-    }
-    ls.deinit()
-    r
-}
-
-fn store_in(cx: &mut Cx, x: &HExpr, op: []u8, s: VSlice, at: i64, ls: []Value) Abort!Value {
-    let n = i64.try_from(ls.len) ?? 0
-    if at.saturating_add(n) > s.length {
-        if op == "store" { return Ok(Value.Bool(false)) }
-        let m = cx.ds.mark()
-        cx.ds.push("`store_unchecked` of ")?
-        push_i64(cx, n)?
-        cx.ds.push(" lanes at ")?
-        push_i64(cx, at)?
-        cx.ds.push(" is out of bounds for a slice of length ")?
-        push_i64(cx, s.length)?
-        let message = cx.ds.since(m)
-        return safety_s(cx, message, Some(x.span), "out of bounds", None)
-    }
-    let so = s.obj?
-    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
-    var k: i64 = 0
-    while k < n {
-        let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
-        let lv = *ls.get(usize.try_from(k) ?? 0)?
-        write(cx, so, p, lv, Some(x.span))?
-        if flowing(cx) { return Ok(Value.Void) }
-        k = k +% 1
-    }
-    if op == "store" { return Ok(Value.Bool(true)) }
-    Ok(Value.Void)
-}
-
-// ---------------------------------------------------------------------------
-// Quotes and code values (phase 8q item 2; comptime.py 2935-3424, META_TABLE)
-//
-// A code value is `Value.Code(Opaque { kind, i })`: kind OPQ_TOKENS (an
-// `MTokens` id of `cx.code`), OPQ_TOK (an `MTok` id), OPQ_GROUP (an `MGroup`
-// id), OPQ_AST (an index of `Code.asts`), OPQ_SPAN (an index of
-// `Code.spans`).
-
-pub const OPQ_TOKENS: u8 = 1
-pub const OPQ_TOK: u8 = 2
-pub const OPQ_GROUP: u8 = 3
-pub const OPQ_AST: u8 = 4
-pub const OPQ_SPAN: u8 = 5
-
-pub const TOKEN_CELLS: i64 = 16
-
-fn opq(kind: u8, i: u32) Value { Value.Code(hir.Opaque { kind: kind, i: i }) }
-
-/// The code value `v` as macros' `CodeVal`.
-pub fn code_val(cx: &Cx, v: Value) Abort!CodeVal {
-    let Value.Code(o) = v else { return Err(Abort.Internal) }
-    if o.kind == OPQ_TOKENS { return Ok(CodeVal.Tokens(o.i)) }
-    if o.kind == OPQ_TOK { return Ok(CodeVal.Tok(o.i)) }
-    if o.kind == OPQ_GROUP { return Ok(CodeVal.Group(o.i)) }
-    if o.kind == OPQ_AST {
-        return Ok(CodeVal.Ast(*cx.code.asts.get(o.i as usize)?))
-    }
-    if o.kind == OPQ_SPAN {
-        return Ok(CodeVal.Span(*cx.code.spans.get(o.i as usize)?))
-    }
-    Err(Abort.Internal)
-}
-
-fn ast_value(cx: &mut Cx, a: macros.MAst) Abort!Value {
-    Ok(opq(OPQ_AST, cx.code.add_ast(a)?))
-}
-
-fn span_value(cx: &mut Cx, sp: Span) Abort!Value {
-    Ok(opq(OPQ_SPAN, cx.code.add_span(sp)?))
-}
-
-fn tree_of(v: Value) Abort!Tree {
-    match v {
-        Value.Code(o) => {
-            if o.kind == OPQ_TOK { return Ok(macros.tok_tree(o.i)) }
-            if o.kind == OPQ_GROUP { return Ok(macros.group_tree(o.i)) }
-            Err(Abort.Internal)
-        },
-        _ => Err(Abort.Internal),
-    }
-}
-
-fn tree_code(t: Tree) Value { if t.group { opq(OPQ_GROUP, t.id) } else { opq(OPQ_TOK, t.id) } }
-
-fn tokens_id(v: Value) Abort!u32 {
-    match v {
-        Value.Code(o) => if o.kind == OPQ_TOKENS { Ok(o.i) } else { Err(Abort.Internal) },
-        _ => Err(Abort.Internal),
-    }
-}
-
-fn mast_of(cx: &Cx, v: Value) Abort!macros.MAst {
-    match code_val(cx, v)? {
-        CodeVal.Ast(a) => Ok(a),
-        _ => Err(Abort.Internal),
-    }
-}
-
-fn ev_meta_value(m: hir.HMetaValue) Value { Value.Code(m.value) }
-
-fn qpart(cx: &Cx, i: u32) Abort!hir.HQuotePart {
-    match cx.h.qparts.get(i as usize) {
-        Some(p) => Ok(*p),
-        None => Err(Abort.Internal),
-    }
-}
-
-fn ev_quote(cx: &mut Cx, x: &HExpr, q: hir.HQuote) Abort!Value {
-    let out = cx.code.new_list()?
-    if not emit_parts(cx, q.parts, out, x.span)? { return Ok(Value.Void) }
-    let v = macros.tokens_of_list(cx.code, out, true, x.span)?
-    Ok(opq(OPQ_TOKENS, v))
-}
-
-@recursive(max_depth = 4096)
-fn emit_parts(cx: &mut Cx, parts: IdRun, out: u32, span: Span) Abort!bool {
-    _ = charge(cx, parts.len as i64, Some(span))?
-    var k: u32 = 0
-    while k < parts.len {
-        let pid = run_id(cx, parts, k)
-        match qpart(cx, pid)? {
-            hir.HQuotePart.Tok(t) => cx.code.list_push(out, macros.tok_tree(t.tok.i))?,
-            hir.HQuotePart.Group(g) => {
-                let inner = cx.code.new_list()?
-                if not emit_parts(cx, g.parts, inner, span)? { return Ok(false) }
-                let ot = *cx.tk.get(g.open_tok.i)?
-                let ct = *cx.tk.get(g.close_tok.i)?
-                let toks = macros.tokens_of_list(cx.code, inner, true, ot.span)?
-                let dn = name_of(cx, g.delim)
-                let delim = macros.name_index(&macros.DELIM_NAMES, nstr(&dn))
-                let d = u8.try_from(delim) ?? 3
-                let gid = macros.new_group(
-                    cx.code,
-                    d,
-                    toks,
-                    g.open_tok.i,
-                    g.close_tok.i,
-                    ot.span,
-                    ct.span,
-                    ot.nl_before,
-                    EMPTY,
-                )?
-                cx.code.list_push(out, macros.group_tree(gid))?
-            },
-            hir.HQuotePart.Splice(sp) => {
-                let v = eval(cx, sp.expr)?
-                if flowing(cx) { return Ok(false) }
-                splice_into(cx, out, v, sp)?
-            },
-            hir.HQuotePart.Repeat(r) => {
-                if not emit_repeat(cx, r, out, span)? { return Ok(false) }
-            },
-        }
-        if flowing(cx) { return Ok(false) }
-        k = k +% 1
-    }
-    Ok(true)
-}
-
-fn splice_into(cx: &mut Cx, out: u32, v: Value, p: hir.HQuoteSplice) Abort!void {
-    let first = cx.code.list_len(out)
-    let kn = name_of(cx, p.kind)
-    let kind = nstr(&kn)
-    if kind == "tokens" {
-        let t = tokens_id(v)?
-        let n = cx.code.length(t)
-        _ = charge(cx, n as i64, Some(p.span))?
-        var k: u32 = 0
-        while k < n {
-            let tr = cx.code.tree(t, k)?
-            cx.code.list_push(out, tr)?
-            k = k +% 1
-        }
-    } else if kind == "tree" {
-        let pay = match v {
-            Value.Enum(e) => cx.ev.vals.enum_of(e).payload,
-            _ => return Err(Abort.Internal),
-        }
-        cx.code.list_push(out, tree_of(pay)?)?
-    } else if kind == "ast" {
-        var a = mast_of(cx, v)?
-        let g = macros.ast_group(cx.ds, cx.tk, cx.code, &mut a, p.span)?
-        let t = macros.with_nl(cx.tk, cx.code, macros.group_tree(g), p.nl_before)?
-        cx.code.list_push(out, t)?
-        return Ok()
-    } else {
-        cx.code.list_push(out, tree_of(v)?)?
-    }
-    if cx.code.list_len(out) > first {
-        let t0 = cx.code.list_at(out, first)?
-        let t1 = macros.with_nl(cx.tk, cx.code, t0, p.nl_before)?
-        cx.code.list_set(out, first, t1)?
-    }
-    Ok()
-}
-
-fn local_name(cx: &Cx, l: LocalId) Text {
-    match cx.h.locals.get(l) {
-        Some(x) => x.name,
-        None => EMPTY,
-    }
-}
-
-@recursive(max_depth = 4096)
-fn emit_repeat(cx: &mut Cx, p: hir.HQuoteRepeat, out: u32, span: Span) Abort!bool {
-    var seqs = List(VSlice).init(cx.ds.alloc())
-    defer seqs.deinit()
-    repeat_in(cx, p, out, span, &mut seqs)
-}
-
-@recursive(max_depth = 4096)
-fn repeat_in(
-    cx: &mut Cx,
-    p: hir.HQuoteRepeat,
-    out: u32,
-    span: Span,
-    seqs: &mut List(VSlice),
-) Abort!bool {
-    var k: u32 = 0
-    while k < p.drivers.len {
-        let d = run_id(cx, p.drivers, k)
-        let v = eval(cx, d)?
-        if flowing(cx) { return Ok(false) }
-        match v {
-            Value.Agg(a) => {
-                let dx = expr(cx, d)?
-                let name = cx.ds.text("the repeated array")?
-                let holder = match new_object(cx, dx.ty, v, name, Some(p.open_span))? {
-                    Some(o) => o,
-                    None => return Ok(false),
-                }
-                let n = cx.ev.vals.agg_of(a).len
-                seqs.push(VSlice { obj: holder, path: ROOT, start: 0, length: n as i64 })?
-            },
-            _ => {
-                let s = slice_of(cx, v)
-                seqs.push(s)?
-            },
-        }
-        k = k +% 1
-    }
-    let n = seqs.get(0)?.length
-    var j: usize = 1
-    while j < seqs.len() {
-        let sj = *seqs.get(j)?
-        if sj.length != n {
-            let a = local_name(cx, run_local(cx, p.elems, 0)?)
-            let b = local_name(cx, run_local(cx, p.elems, u32.try_from(j) ?? 0)?)
-            let m = cx.ds.text("the slices of this repetition have different lengths")?
-            let l = cx.ds.text("repeats over all of them at once")?
-            let mk = cx.ds.mark()
-            cx.ds.push("`")?
-            cx.ds.push_text(a)?
-            cx.ds.push("` has ")?
-            push_i64(cx, n)?
-            cx.ds.push(" element")?
-            cx.ds.push(plural(n))?
-            cx.ds.push(", `")?
-            cx.ds.push_text(b)?
-            cx.ds.push("` has ")?
-            push_i64(cx, sj.length)?
-            let note = cx.ds.since(mk)
-            let h = cx.ds.text(
-                "every comptime slice a `$( ... )*` names is iterated in step; give them one length, or repeat over one of them (decisions D-172)",
-            )?
-            let notes = [note]
-            _ = fail(cx, "M004", m, Some(p.open_span), l, &notes, Some(h), NO_LABELS, true)?
-            return Ok(false)
-        }
-        j = j +% 1
-    }
-    if n == 0 { return Ok(true) }
-    var objs = List(ObjId).init(cx.ds.alloc())
-    defer objs.deinit()
-    var q: usize = 0
-    while q < seqs.len() {
-        let sq = *seqs.get(q)?
-        let el = run_local(cx, p.elems, u32.try_from(q) ?? 0)?
-        if not check_alive(cx, sq.obj?, Some(p.open_span))? or
-            not bind(cx, el, Value.Void, Some(p.open_span))? {
-            return Ok(false)
-        }
-        objs.push(get_local(cx, el)?)?
-        q = q +% 1
-    }
-    let (base_o, base_d) = lens(cx)
-    var i: i64 = 0
-    while i < n {
-        var q2: usize = 0
-        while q2 < seqs.len() {
-            let sl = *seqs.get(q2)?
-            let path = cx.ev.vals.path_add(sl.path, sl.start +% i)?
-            let val = read(cx, sl.obj?, path, Some(p.open_span))?
-            if flowing(cx) {
-                return Ok(false)
-            }
-            let o = *objs.get(q2)?
-            if cx.ev.vals.obj_mut(o) is Some(mo) {
-                mo.value = val
-            }
-            q2 = q2 +% 1
-        }
-        let ok = emit_parts(cx, p.parts, out, span)?
-        leave(cx, base_o, base_d)?
-        if not ok or flowing(cx) {
-            return Ok(false)
-        }
-        i = i +% 1
-        if not tick(cx, Some(p.close_span))? {
-            return Ok(false)
-        }
-    }
-    Ok(true)
-}
-
-fn ev_meta(cx: &mut Cx, x: &HExpr, m: hir.HMeta) Abort!Value {
-    var vals = List(Value).init(cx.ds.alloc())
-    let ok = arg_values(cx, m.args, &mut vals)
-    let r = match ok {
-        Ok(true) => meta_dispatch(cx, x, m, vals.as_slice()),
-        Ok(false) => Ok(Value.Void),
-        Err(e) => Err(e),
-    }
-    vals.deinit()
-    r
-}
-
-fn meta_dispatch(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    let opn = name_of(cx, m.op)
-    let op = nstr(&opn)
-    if op == "tokens.len" { return meta_tokens_len(cx, vals) }
-    if op == "tokens.get" { return meta_tokens_get(cx, x, vals) }
-    if op == "tokens.slice" { return meta_tokens_slice(cx, x, vals) }
-    if op == "tokens.concat" { return meta_tokens_concat(cx, x, vals) }
-    if op == "tokens.push" { return meta_tokens_push(cx, x, vals) }
-    if op == "tokens.span" { return meta_tokens_span(cx, x, vals) }
-    if op == "tokens.parse" { return meta_tokens_parse(cx, x, m, vals) }
-    if op == "tokens.to_text" or
-        op == "token.to_text" or
-        op == "group.to_text" or
-        op == "ast.to_text" {
-        return meta_to_text(cx, x, vals)
-    }
-    if starts(op, "token.") { return meta_token_member(cx, x, op, vals) }
-    if starts(op, "group.") { return meta_group_member(cx, x, op, vals) }
-    if starts(op, "span.") { return meta_span_member(cx, op, vals) }
-    if starts(op, "ast.") { return meta_ast_member(cx, x, op, vals) }
-    if op == "meta.lit" { return meta_lit(cx, x, m, vals) }
-    if op == "meta.ast.lit" { return meta_ast_lit(cx, x, m, vals) }
-    if op == "meta.ast.binary" { return meta_ast_binary(cx, x, m, vals) }
-    if op == "meta.ast.field" { return meta_ast_field(cx, x, m, vals) }
-    if op == "meta.ident" { return meta_ident(cx, x, vals) }
-    if op == "meta.gensym" { return meta_gensym(cx, x, vals) }
-    if op == "meta.concat" { return meta_concat(cx, x, vals) }
-    if op == "meta.fmt" { return meta_fmt(cx, x, m, vals) }
-    if op == "meta.name" { return meta_name(cx, x, vals) }
-    if op == "meta.annotation.of_type" { return meta_annotation(cx, x, vals, false) }
-    if op == "meta.annotation.of_field" { return meta_annotation(cx, x, vals, true) }
-    let msg_t = msg3(cx, "`", op, "` cannot be evaluated at compile time")?
-    fail1(cx, "C008", msg_t, Some(x.span), "unknown operation", None)
-}
-
-fn meta_tokens_len(cx: &mut Cx, vals: []Value) Abort!Value {
-    let t = tokens_id(val_at(vals, 0))?
-    cx.ev.vals.int(cx.code.length(t) as i128)
-}
-
-fn enum_arg(cx: &Cx, ty: TypeId, k: u32) TypeId {
-    match cx.ts.enum_of(ty) {
-        Some(e) => if k < e.args.len { cx.ts.elem(e.args, k) } else { types.VOID },
-        None => types.VOID,
-    }
-}
-
-fn tree_value(cx: &mut Cx, tt: TypeId, t: Tree) Abort!Value {
-    cx.ev.vals.enum_(tt, if t.group { 1 } else { 0 }, tree_code(t))
-}
-
-fn int_arg(v: Value) ?i64 {
-    match v {
-        Value.Int(i) => i.to_i64(),
-        _ => None,
-    }
-}
-
-fn meta_tokens_get(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let t = tokens_id(val_at(vals, 0))?
-    let i = int_arg(val_at(vals, 1)) ?? -1
-    let n = cx.code.length(t) as i64
-    if i >= 0 and i < n {
-        let tr = cx.code.tree(t, u32.try_from(i) ?? 0)?
-        let tt = enum_arg(cx, x.ty, 0)
-        let tv = tree_value(cx, tt, tr)?
-        return some_of(cx, x.ty, tv)
-    }
-    none_of(cx, x.ty)
-}
-
-fn meta_tokens_slice(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let t = tokens_id(val_at(vals, 0))?
-    let a = int_arg(val_at(vals, 1)) ?? -1
-    let b = int_arg(val_at(vals, 2)) ?? -1
-    let n = cx.code.length(t) as i64
-    if 0 <= a and a <= b and b <= n {
-        let s = macros.sliced(cx.code, t, u32.try_from(a) ?? 0, u32.try_from(b) ?? 0, true, x.span)?
-        return some_of(cx, x.ty, opq(OPQ_TOKENS, s))
-    }
-    none_of(cx, x.ty)
-}
-
-fn meta_tokens_concat(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let a = tokens_id(val_at(vals, 0))?
-    let b = tokens_id(val_at(vals, 1))?
-    let cost = macros.concat_cost(cx.code, a, b) as i64
-    if not charge(cx, cost, Some(x.span))? { return Ok(Value.Void) }
-    let r = macros.concat(cx.code, a, b)?
-    if cx.code.length(r) == 0 {
-        let none: [0]Tree = []
-        return Ok(opq(OPQ_TOKENS, macros.tokens_of(cx.code, &none, true, x.span)?))
-    }
-    Ok(opq(OPQ_TOKENS, r))
-}
-
-fn meta_tokens_push(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let Value.Ref(r) = val_at(vals, 0) else { return Err(Abort.Internal) }
-    let pay = match val_at(vals, 1) {
-        Value.Enum(e) => cx.ev.vals.enum_of(e).payload,
-        _ => return Err(Abort.Internal),
-    }
-    if not check_alive(cx, r.obj, Some(x.span))? { return Ok(Value.Void) }
-    let cur = read(cx, r.obj, r.path, Some(x.span))?
-    if flowing(cx) { return Ok(Value.Void) }
-    let t = tokens_id(cur)?
-    let nv = macros.appended(cx.code, t, tree_of(pay)?)?
-    write(cx, r.obj, r.path, opq(OPQ_TOKENS, nv), Some(x.span))?
-    Ok(Value.Void)
-}
-
-fn meta_tokens_span(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let t = tokens_id(val_at(vals, 0))?
-    let sp = macros.tokens_span(cx.tk, cx.code, t, x.span)
-    span_value(cx, sp)
-}
-
-fn charge_walk(cx: &mut Cx, v: Value, span: Span) Abort!bool {
-    var cv = code_val(cx, v)?
-    let n = macros.value_size(cx.code, &mut cv)?
-    charge(cx, sat_mul(n, TOKEN_CELLS), Some(span))
-}
-
-fn bytes_val(cx: &mut Cx, data: []u8) Abort!Value {
-    let t = cx.ds.text(data)?
-    let o = string_obj(cx, t)?
-    Ok(Value.Slice(VSlice { obj: o, path: ROOT, start: 0, length: i64.try_from(data.len) ?? 0 }))
-}
-
-fn ast_kind_of(cx: &Cx, kind: Text) u8 {
-    let kn = name_of(cx, kind)
-    let i = macros.name_index(&types.AST_KIND_NAMES, nstr(&kn))
-    u8.try_from(i) ?? 0
-}
-
-fn meta_tokens_parse(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    let v = val_at(vals, 0)
-    let t = tokens_id(v)?
-    if not charge_walk(cx, v, x.span)? { return Ok(Value.Void) }
-    let kind = ast_kind_of(cx, m.kind)
-    match macros.parse_tokens(cx.ds, cx.tk, cx.code, t, kind, x.span, false, x.span)? {
-        macros.Parsed.Ok(a) => {
-            let av = ast_value(cx, a)?
-            cx.ev.vals.enum_(x.ty, types.OK_VARIANT as i64, av)
-        },
-        macros.Parsed.Fail(f) => {
-            let pe = enum_arg(cx, x.ty, 1)
-            let sv = span_value(cx, f.span)?
-            var mb = List(u8).init(cx.ds.alloc())
-            errdefer mb.deinit()
-            mb.extend_from_slice(cx.ds.get_text(f.message))?
-            let mv = bytes_val(cx, mb.as_slice())?
-            mb.deinit()
-            let elems = [sv, mv]
-            let agg = cx.ev.vals.agg(pe, &elems)?
-            cx.ev.vals.enum_(x.ty, types.ERR_VARIANT as i64, agg)
-        },
-    }
-}
-
-fn meta_to_text(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let v = val_at(vals, 0)
-    if not charge_walk(cx, v, x.span)? { return Ok(Value.Void) }
-    var text = List(u8).init(cx.ds.alloc())
-    defer text.deinit()
-    match code_val(cx, v)? {
-        CodeVal.Tokens(t) => macros.to_text(cx.ds, cx.tk, cx.code, t, &mut text)?,
-        CodeVal.Ast(a) => {
-            var a2 = a
-            let t = macros.ast_to_tokens(cx.code, &mut a2)?
-            macros.to_text(cx.ds, cx.tk, cx.code, t, &mut text)?
-        },
-        CodeVal.Tok(i) => macros.tree_text(cx.ds, cx.tk, cx.code, macros.tok_tree(i), &mut text)?,
-        CodeVal.Group(i) => macros.tree_text(
-            cx.ds,
-            cx.tk,
-            cx.code,
-            macros.group_tree(i),
-            &mut text,
-        )?,
-        CodeVal.Span(_) => {},
-    }
-    let n = i64.try_from(text.len()) ?? 0
-    if not charge(cx, n, Some(x.span))? {
-        return Ok(Value.Void)
-    }
-    bytes_val(cx, text.as_slice())
-}
-
-fn meta_token_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
-    let CodeVal.Tok(mid) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
-    let tok = macros.lex_tok(cx.tk, cx.code, mid)?
-    if op == "token.kind" {
-        let kname = macros.lexer_kind_name(tok.kind)
-        let i = macros.name_index(&macros.TOKEN_KIND_NAMES, kname)
-        return cx.ev.vals.enum_(x.ty, i, Value.Uninit)
-    }
-    if op == "token.text" {
-        var b = List(u8).init(cx.ds.alloc())
-        defer b.deinit()
-        b.extend_from_slice(cx.ds.get_text(tok.text))?
-        let r = bytes_val(cx, b.as_slice())
-        return r
-    }
-    if op == "token.span" { return span_value(cx, tok.span) }
-    Ok(Value.Bool(tok.escaped))
-}
-
-fn meta_group_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
-    let CodeVal.Group(gid) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
-    let g = *cx.code.group(gid)?
-    if op == "group.delim" { return cx.ev.vals.enum_(x.ty, g.delim as i64, Value.Uninit) }
-    if op == "group.tokens" { return Ok(opq(OPQ_TOKENS, g.tokens)) }
-    let gs = macros.group_span(cx.code, gid)
-    span_value(cx, gs)
-}
-
-fn meta_span_member(cx: &mut Cx, op: []u8, vals: []Value) Abort!Value {
-    let CodeVal.Span(sp) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
-    let (line, col) = cx.ds.line_col(sp.file, sp.start)
-    if op == "span.line" { return cx.ev.vals.int(line as i128) }
-    if op == "span.col" { return cx.ev.vals.int(col as i128) }
-    var b = List(u8).init(cx.ds.alloc())
-    defer b.deinit()
-    b.extend_from_slice(macros.file_name(cx.ds, sp.file))?
-    bytes_val(cx, b.as_slice())
-}
-
-fn mtok_value(cx: &mut Cx, x: &HExpr, t: ?u32) Abort!Value {
-    match t {
-        Some(i) => some_of(cx, x.ty, opq(OPQ_TOK, i)),
-        None => none_of(cx, x.ty),
-    }
-}
-
-fn meta_ast_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
-    var a = mast_of(cx, val_at(vals, 0))?
-    if op == "ast.kind_of" {
-        let kname = macros.node_kind_name(&cx.code.frag_ast, a.node)
-        let i = macros.name_index(&macros.NODE_KIND_NAMES, kname)
-        return cx.ev.vals.enum_(x.ty, i, Value.Uninit)
-    }
-    if op == "ast.span" {
-        let asp = macros.ast_span(cx.code, &a)
-        return span_value(cx, asp)
-    }
-    if op == "ast.children" {
-        let ac = match cx.ts.kind(x.ty) {
-            Ty.Slice(p) => p.to,
-            _ => return Err(Abort.Internal),
-        }
-        var kids = List(macros.MAst).init(cx.ds.alloc())
-        defer kids.deinit()
-        macros.children(&cx.code.frag_ast, cx.code, &a, &mut kids)?
-        let n = i64.try_from(kids.len()) ?? 0
-        if not charge(cx, sat_mul(n, TOKEN_CELLS), Some(x.span))? {
-            return Ok(Value.Void)
-        }
-        var values = List(Value).init(cx.ds.alloc())
-        defer values.deinit()
-        for c in kids.as_slice() {
-            let av = ast_value(cx, c)?
-            let ev = cx.ev.vals.enum_(ac, c.kind as i64, av)?
-            values.push(ev)?
-        }
-        kids.deinit()
-        let r = memory.static_slice(cx.ds, &mut cx.ev.vals, cx.ts, ac, values.as_slice())
-        return r
-    }
-    if op == "ast.to_tokens" {
-        return Ok(opq(OPQ_TOKENS, macros.ast_to_tokens(cx.code, &mut a)?))
-    }
-    if op == "ast.as_ident" {
-        let t = macros.as_ident(&cx.code.frag_ast, cx.code, &a)
-        return mtok_value(cx, x, t)
-    }
-    if op == "ast.as_lit" {
-        let t = macros.as_lit(cx.ds, cx.tk, &cx.code.frag_ast, cx.code, &a)
-        return mtok_value(cx, x, t)
-    }
-    let node_ty = enum_arg(cx, x.ty, 0)
-    if op == "ast.as_call" {
-        var callee = a
-        var args = List(macros.MAst).init(cx.ds.alloc())
-        defer args.deinit()
-        if not macros.as_call(&cx.code.frag_ast, cx.code, &a, &mut callee, &mut args)? {
-            return none_of(cx, x.ty)
-        }
-        let args_ty = cx.ts.field_ty(node_ty, 1)
-        let elem = match cx.ts.kind(args_ty) {
-            Ty.Slice(p) => p.to,
-            _ => types.VOID,
-        }
-        var vs = List(Value).init(cx.ds.alloc())
-        errdefer vs.deinit()
-        for c in args.as_slice() { vs.push(ast_value(cx, c)?)? }
-        args.deinit()
-        let sl = memory.static_slice(cx.ds, &mut cx.ev.vals, cx.ts, elem, vs.as_slice())?
-        vs.deinit()
-        let cv = ast_value(cx, callee)?
-        let fields = [cv, sl]
-        let agg = cx.ev.vals.agg(node_ty, &fields)?
-        return some_of(cx, x.ty, agg)
-    }
-    if op == "ast.as_binary" {
-        return match macros.as_binary(&cx.code.frag_ast, cx.code, &a)? {
-            Some((o, l, r)) => {
-                let lv = ast_value(cx, l)?
-                let rv = ast_value(cx, r)?
-                let fields = [opq(OPQ_TOK, o), lv, rv]
-                let agg = cx.ev.vals.agg(node_ty, &fields)?
-                some_of(cx, x.ty, agg)
-            },
-            None => none_of(cx, x.ty),
-        }
-    }
-    match macros.as_field(&cx.code.frag_ast, cx.code, &a)? {
-        Some((b, n)) => {
-            let bv = ast_value(cx, b)?
-            let fields = [bv, opq(OPQ_TOK, n)]
-            let agg = cx.ev.vals.agg(node_ty, &fields)?
-            some_of(cx, x.ty, agg)
-        },
-        None => none_of(cx, x.ty),
-    }
-}
-
-/// The bytes of a `[]u8` / `&[N]u8` argument (false: not bytes).
-fn arg_bytes(cx: &mut Cx, v: Value, out: &mut List(u8)) Abort!bool {
-    let s = match v {
-        Value.Slice(s) => s,
-        Value.Ref(_) => slice_of(cx, v),
-        _ => return Ok(false),
-    }
-    canon.slice_bytes(&mut cx.ev.vals, s, out)
-}
-
-// -- comptime strings (std.meta.concat / fmt / name, D-1751) ------------------
-
-/// `text` as a new comptime `[]u8`, charged to the evaluation's memory.
-fn ct_string(cx: &mut Cx, x: &HExpr, text: []u8) Abort!Value {
-    if not charge(cx, i64.try_from(text.len) ?? 0, Some(x.span))? { return Ok(Value.Void) }
-    bytes_val(cx, text)
-}
-
-/// `std.meta.concat(a, b)`: `a` then `b`.
-fn meta_concat(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    var out = List(u8).init(cx.ds.alloc())
-    defer out.deinit()
-    _ = arg_bytes(cx, val_at(vals, 0), &mut out)?
-    _ = arg_bytes(cx, val_at(vals, 1), &mut out)?
-    ct_string(cx, x, out.as_slice())
-}
-
-/// `std.meta.name(T)`: `T.name`, which a member of `T` named `name`
-/// cannot hide (D-1752).
-fn meta_name(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    let Value.Type(ty) = val_at(vals, 0) else { return Err(Abort.Internal) }
-    var out = List(u8).init(cx.ds.alloc())
-    defer out.deinit()
-    if not type_name(cx, x, ty, &mut out)? { return Ok(abort(cx)) }
-    ct_string(cx, x, out.as_slice())
-}
-
-/// `std.meta.annotation.of_type(T, A)` / `.of_field(T, name, A)`
-/// (D-1760): the `A` written on `T` or on its field `name`, as `?A`.
-fn meta_annotation(cx: &mut Cx, x: &HExpr, vals: []Value, on_field: bool) Abort!Value {
-    let Value.Type(owner) = val_at(vals, 0) else { return Err(Abort.Internal) }
-    var field = List(u8).init(cx.ds.alloc())
-    defer field.deinit()
-    var ann_at: usize = 1
-    if on_field {
-        if not arg_bytes(cx, val_at(vals, 1), &mut field)? { return Ok(abort(cx)) }
-        ann_at = 2
-    }
-    let Value.Type(ann) = val_at(vals, ann_at) else { return Err(Abort.Internal) }
-    if on_field and not has_field(cx, owner, field.as_slice()) {
-        // A misspelled name would read as "no annotation" (N003, D-1760).
-        var tn = List(u8).init(cx.ds.alloc())
-        defer tn.deinit()
-        if not type_name(cx, x, owner, &mut tn)? { return Ok(abort(cx)) }
-        tn.extend_from_slice("` has no field `")?
-        tn.extend_from_slice(field.as_slice())?
-        let msg = msg3(cx, "`", tn.as_slice(), "`")?
-        let help = cx.ds.text(
-            "pass a name from `T.fields`, or read a row's annotation with `f.annotation(A)` (decisions D-1760)",
-        )?
-        return fail1(cx, "N003", msg, Some(x.span), "no such field", Some(help))
-    }
-    match cx.host.annotation(owner, field.as_slice(), ann) {
-        Some(v) => some_of(cx, x.ty, v),
-        None => none_of(cx, x.ty),
-    }
-}
-
-/// `owner` is a struct with a field named `name`, or a tuple.
-fn has_field(cx: &Cx, owner: TypeId, name: []u8) bool {
-    match cx.ts.struct_of(owner) {
-        Some(st) => {
-            for f in st.fields.as_slice() {
-                if cx.ts.text(f.name) == name { return true }
-            }
-            false
-        },
-        // A tuple's rows are named `0`, `1`, ..: they carry no annotations.
-        None => cx.ts.kind(owner) is Ty.Tuple(_),
-    }
-}
-
-/// Appends the reflected name of `ty` (`T.name`) to `out`; false when
-/// reflection reported an error.
-fn type_name(cx: &mut Cx, x: &HExpr, ty: TypeId, out: &mut List(u8)) Abort!bool {
-    let member = cx.ds.text("name")?
-    let found = cx.host.reflect_dynamic(
-        &mut Lent {
-            h: &mut *cx.h,
-            ts: &mut *cx.ts,
-            ds: &mut *cx.ds,
-            code: &mut *cx.code,
-            tk: &mut *cx.tk,
-            ar: &mut *cx.ar,
-            vals: &mut cx.ev.vals
-        },
-        member,
-        ty,
-        None,
-        hir.NO_OPAQUE,
-        x.span,
-    )?
-    match found {
-        Some(v) => arg_bytes(cx, v, out),
-        None => Ok(false),
-    }
-}
-
-/// `std.meta.text.fmt(f, args)`: `f` with each `{}` replaced by the next value of
-/// `args` (a tuple, or one value), `{{` / `}}` by a brace.  A value shows as
-/// its bytes (`[]u8`), in decimal (integers), `true` / `false`, or its name
-/// (a `type`); anything else, a count mismatch or another `{..}` is C012.
-fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    var f = List(u8).init(cx.ds.alloc())
-    defer f.deinit()
-    _ = arg_bytes(cx, val_at(vals, 0), &mut f)?
-    let args = val_at(vals, 1)
-    // A tuple's own type: the static one can be wider in comptime-only code.
-    let args_ty = match args {
-        Value.Agg(a) => cx.ev.vals.agg_of(a).ty,
-        _ => expr(cx, run_id(cx, m.args, 1))?.ty,
-    }
-    // `(T,)` / `(u8, u16)` of types is a tuple type: its elements are the values.
-    let types_tuple: ?types.Elems = match args {
-        Value.Type(t) => match cx.ts.kind(t) {
-            Ty.Tuple(e) => Some(e),
-            _ => None,
-        },
-        _ => None,
-    }
-    let n_args: u32 = match types_tuple {
-        Some(e) => e.len,
-        None => match cx.ts.kind(args_ty) {
-            Ty.Tuple(e) => e.len,
-            Ty.Void => 0,
-            _ => 1,
-        },
-    }
-    var out = List(u8).init(cx.ds.alloc())
-    defer out.deinit()
-    var next: u32 = 0
-    var i: usize = 0
-    while i < f.len() {
-        let c = *(f.get(i) ?? break)
-        let d = match f.get(i +% 1) {
-            Some(b) => *b,
-            None => 0,
-        }
-        if (c == b'{' and d == b'{') or (c == b'}' and d == b'}') {
-            out.push(c)?
-            i = i +% 2
-        } else if c == b'{' and d == b'}' {
-            if next >= n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
-            let (ety, v) = match types_tuple {
-                Some(e) => (types.TYPE, Value.Type(cx.ts.elem(e, next))),
-                None => fmt_arg(cx, args_ty, args, next),
-            }
-            if not show_value(cx, x, ety, v, &mut out)? {
-                if flowing(cx) { return Ok(Value.Void) }
-                return fmt_value_error(cx, x, ety, next)
-            }
-            next = next +% 1
-            i = i +% 2
-        } else if c == b'{' or c == b'}' {
-            let brace: []u8 = if c == b'{' { "{" } else { "}" }
-            let mt = msg3(cx, "`std.meta.text.fmt`: a lone `", brace, "` in the format")?
-            let h = cx.ds.text(
-                "`text.fmt` knows only `{}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
-            )?
-            return fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
-        } else {
-            out.push(c)?
-            i = i +% 1
-        }
-    }
-    if next != n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
-    ct_string(cx, x, out.as_slice())
-}
-
-/// The type and value of argument `k` of `meta.fmt`'s `args`.
-fn fmt_arg(cx: &mut Cx, args_ty: TypeId, args: Value, k: u32) (TypeId, Value) {
-    match cx.ts.kind(args_ty) {
-        Ty.Tuple(e) => {
-            let v = match args {
-                Value.Agg(a) => cx.ev.vals.elem(a, k as i64),
-                _ => Value.Uninit,
-            }
-            (cx.ts.elem(e, k), v)
-        },
-        _ => (args_ty, args),
-    }
-}
-
-/// Appends `v` (of type `ty`) as `meta.fmt` shows it; false for a value it
-/// cannot show (or a failed reflection).
-fn show_value(cx: &mut Cx, x: &HExpr, ty: TypeId, v: Value, out: &mut List(u8)) Abort!bool {
-    match v {
-        Value.Bool(b) => {
-            out.extend_from_slice(if b { "true" } else { "false" })?
-            Ok(true)
-        },
-        Value.Int(iv) => {
-            let z = &mut cx.ev.vals.ints
-            if z.cmp(iv, Int.of(0)) < 0 {
-                out.push(b'-')?
-                let mag = z.neg(iv)?
-                z.write_dec(out, mag)?
-            } else {
-                z.write_dec(out, iv)?
-            }
-            Ok(true)
-        },
-        Value.Type(t) => type_name(cx, x, t, out),
-        _ => {
-            if not core_is_byte_string(cx, ty) { return Ok(false) }
-            arg_bytes(cx, v, out)
-        },
-    }
-}
-
-fn core_is_byte_string(cx: &Cx, ty: TypeId) bool {
-    match cx.ts.kind(ty) {
-        Ty.Slice(p) => p.to == types.U8,
-        Ty.Ref(p) => match cx.ts.kind(p.to) {
-            Ty.Array(a) => a.elem == types.U8,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn fmt_count_error(cx: &mut Cx, x: &HExpr, f: []u8, n_args: u32) Abort!Value {
-    let holes = count_holes(f)
-    let mk = cx.ds.mark()
-    cx.ds.push("`std.meta.text.fmt`: the format has ")?
-    push_count(cx, holes, "placeholder `{}`", "placeholders `{}`")?
-    cx.ds.push(" but ")?
-    push_count(cx, n_args, "value was", "values were")?
-    cx.ds.push(" given")?
-    let mt = cx.ds.since(mk)
-    let h = cx.ds.text(
-        "pass one value per `{}`, several as a tuple: `text.fmt(\"{}.{}\", (a, b))` (decisions D-1751)",
-    )?
-    fail1(cx, "C012", mt, Some(x.span), "in this call", Some(h))
-}
-
-/// The `{}` placeholders of a `meta.fmt` format (`{{` / `}}` are braces).
-fn count_holes(f: []u8) u32 {
-    var n: u32 = 0
-    var i: usize = 0
-    while i +% 1 < f.len {
-        let c = *(f.get(i) ?? break)
-        let d = *(f.get(i +% 1) ?? break)
-        if c == b'{' and d == b'}' { n = n +% 1 }
-        let pair = (c == b'{' and (d == b'{' or d == b'}')) or (c == b'}' and d == b'}')
-        i = i +% (if pair { 2 } else { 1 })
-    }
-    n
-}
-
-fn push_count(cx: &mut Cx, n: u32, one: []u8, many: []u8) Abort!void {
-    var digits = List(u8).init(cx.ds.alloc())
-    defer digits.deinit()
-    cx.ev.vals.ints.write_dec(&mut digits, Int.of(n as i64))?
-    cx.ds.push(digits.as_slice())?
-    cx.ds.push(" ")?
-    cx.ds.push(if n == 1 { one } else { many })?
-    Ok()
-}
-
-fn fmt_value_error(cx: &mut Cx, x: &HExpr, ty: TypeId, k: u32) Abort!Value {
-    var t = List(u8).init(cx.ds.alloc())
-    defer t.deinit()
-    types.write_type(cx.ts, ty, &mut t)?
-    let mt = msg3(cx, "`std.meta.text.fmt` cannot show a value of type `", t.as_slice(), "`")?
-    let h = cx.ds.text(
-        "`text.fmt` shows a `[]u8`, an integer, a `bool` or a `type` (its name); show other values with `std.str.fmt` at run time (decisions D-1751)",
-    )?
-    let _ = k
-    fail1(cx, "C012", mt, Some(x.span), "this value has no comptime text", Some(h))
-}
-
-fn meta_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    let v = val_at(vals, 0)
-    let a0 = expr(cx, run_id(cx, m.args, 0))?
-    let ty = a0.ty
-    var why = List(u8).init(cx.ds.alloc())
-    errdefer why.deinit()
-    var tree: ?Tree = None
-    match cx.ts.kind(ty) {
-        Ty.Bool => {
-            tree = Some(
-                macros.tok_tree(
-                    macros.lit_bool(cx.ds, cx.tk, cx.code, is_true_v(v), x.span, m.ctx)?,
-                ),
-            )
-        },
-        Ty.Int(_) => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
-        Ty.Range(_) => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
-        Ty.ComptimeInt => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
-        Ty.Float(bits) => {
-            let f = match v {
-                Value.Float(f) => f,
-                _ => 0.0,
-            }
-            var suf = List(u8).init(cx.ds.alloc())
-            errdefer suf.deinit()
-            types.write_type(cx.ts, ty, &mut suf)?
-            tree = macros.lit_float(cx.ds, cx.tk, cx.code, f, bits, suf.as_slice(), x.span, m.ctx)?
-            suf.deinit()
-            match tree {
-                None => float_why(cx, f, &mut why)?,
-                Some(_) => {},
-            }
-        },
-        Ty.ComptimeFloat => {
-            let f = match v {
-                Value.Float(f) => f,
-                _ => 0.0,
-            }
-            tree = macros.lit_float(cx.ds, cx.tk, cx.code, f, 64, "", x.span, m.ctx)?
-            match tree {
-                None => float_why(cx, f, &mut why)?,
-                Some(_) => {},
-            }
-        },
-        _ => {
-            var data = List(u8).init(cx.ds.alloc())
-            defer data.deinit()
-            if arg_bytes(cx, v, &mut data)? {
-                match macros.lit_str(cx.ds, cx.tk, cx.code, data.as_slice(), x.span, m.ctx)? {
-                    Some(t) => { tree = Some(macros.tok_tree(t)) },
-                    None => why.extend_from_slice(
-                        "the bytes are not valid UTF-8, so they have no string literal",
-                    )?,
-                }
-            } else {
-                why.extend_from_slice("a value of type `")?
-                types.write_type(cx.ts, ty, &mut why)?
-                why.extend_from_slice("` has no literal")?
-            }
-        },
-    }
-    let t = match tree {
-        Some(t) => t,
-        None => {
-            let mt = msg3(cx, "`std.meta.lit` cannot make a literal: ", why.as_slice(), "")?
-            why.deinit()
-            let h = cx.ds.text(
-                "`std.meta.lit(v)` makes one literal token from an integer, a finite float, a `bool` or a UTF-8 `[]u8` (decisions D-173)",
-            )?
-            return fail1(cx, "M004", mt, Some(x.span), "no literal for this value", Some(h))
-        },
-    }
-    why.deinit()
-    let one = [t]
-    Ok(opq(OPQ_TOKENS, macros.tokens_of(cx.code, &one, true, x.span)?))
-}
-
-fn is_true_v(v: Value) bool {
-    match v {
-        Value.Bool(b) => b,
-        _ => false,
-    }
-}
-
-fn float_why(cx: &mut Cx, f: f64, why: &mut List(u8)) Abort!void {
-    why.extend_from_slice("the float ")?
-    pyfloat.repr(why, f)?
-    Ok(why.extend_from_slice(" has no literal (it is not finite)")?)
-}
-
-fn lit_int_tree(cx: &mut Cx, x: &HExpr, m: hir.HMeta, v: Value, ty: TypeId) Abort!Tree {
-    let Value.Int(iv) = v else { return Err(Abort.Internal) }
-    var mag = List(u8).init(cx.ds.alloc())
-    defer mag.deinit()
-    let z = &mut cx.ev.vals.ints
-    let neg = z.cmp(iv, Int.of(0)) < 0
-    let absv = if neg { z.neg(iv)? } else { iv }
-    cx.ev.vals.ints.write_dec(&mut mag, absv)?
-    var suf = List(u8).init(cx.ds.alloc())
-    defer suf.deinit()
-    match cx.ts.kind(ty) {
-        Ty.Int(_) => types.write_type(cx.ts, ty, &mut suf)?,
-        Ty.Range(r) => types.write_type(cx.ts, r.base, &mut suf)?,
-        _ => {},
-    }
-    let t = macros.lit_int(
-        cx.ds,
-        cx.tk,
-        cx.code,
-        mag.as_slice(),
-        neg,
-        suf.as_slice(),
-        x.span,
-        m.ctx,
-    )?
-    Ok(t)
-}
-
-/// The identifier `std.meta.ident` / `gensym` takes, into `out` (false
-/// after M004).
-fn ident_name(cx: &mut Cx, x: &HExpr, what: []u8, text: []u8) Abort!bool {
-    var ok = text.len > 0 and not name_in(text, &lexer.KEYWORDS) and lexer.is_ident_start(text[0])
-    for c in text {
-        if not lexer.is_ident_char(c) { ok = false }
-    }
-    if not ok {
-        let mk = cx.ds.mark()
-        cx.ds.push("`std.meta.")?
-        cx.ds.push(what)?
-        cx.ds.push("` needs an identifier, not `")?
-        cx.ds.push(text)?
-        cx.ds.push("`")?
-        let m = cx.ds.since(mk)
-        let h = cx.ds.text(
-            "an identifier is `[A-Za-z_][A-Za-z0-9_]*` and no keyword (spec 2, decisions D-185)",
-        )?
-        _ = fail1(cx, "M004", m, Some(x.span), "not an identifier", Some(h))?
-        return Ok(false)
-    }
-    Ok(true)
-}
-
-fn ident_tok(cx: &mut Cx, x: &HExpr, text: []u8, ctx: Text) Abort!Value {
-    let t = cx.ds.text(text)?
-    let id = cx.tk.add(lexer.token(lexer.Kind.Ident, 0, t, x.span, lexer.Value.None, false))?
-    Ok(opq(OPQ_TOK, macros.new_tok(cx.code, id, ctx)?))
-}
-
-fn meta_ident(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    var b = List(u8).init(cx.ds.alloc())
-    defer b.deinit()
-    _ = arg_bytes(cx, val_at(vals, 0), &mut b)?
-    if not ident_name(cx, x, "ident", b.as_slice())? {
-        return Ok(Value.Void)
-    }
-    let ctx = cx.host.ident_ctx(
-        &mut Lent {
-            h: &mut *cx.h,
-            ts: &mut *cx.ts,
-            ds: &mut *cx.ds,
-            code: &mut *cx.code,
-            tk: &mut *cx.tk,
-            ar: &mut *cx.ar,
-            vals: &mut cx.ev.vals
-        },
-    )?
-    ident_tok(cx, x, b.as_slice(), ctx)
-}
-
-fn meta_gensym(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
-    var b = List(u8).init(cx.ds.alloc())
-    defer b.deinit()
-    _ = arg_bytes(cx, val_at(vals, 0), &mut b)?
-    if not ident_name(cx, x, "gensym", b.as_slice())? {
-        return Ok(Value.Void)
-    }
-    let ctx = cx.host.gensym_ctx(
-        &mut Lent {
-            h: &mut *cx.h,
-            ts: &mut *cx.ts,
-            ds: &mut *cx.ds,
-            code: &mut *cx.code,
-            tk: &mut *cx.tk,
-            ar: &mut *cx.ar,
-            vals: &mut cx.ev.vals
-        },
-        b.as_slice(),
-        x.span,
-    )?
-    ident_tok(cx, x, b.as_slice(), ctx)
-}
-
-fn parsed_expr(cx: &mut Cx, x: &HExpr, t: u32) Abort!Value {
-    if not charge_walk(cx, opq(OPQ_TOKENS, t), x.span)? { return Ok(Value.Void) }
-    match macros.parse_tokens(cx.ds, cx.tk, cx.code, t, macros.AK_EXPR, x.span, false, x.span)? {
-        macros.Parsed.Ok(a) => ast_value(cx, a),
-        macros.Parsed.Fail(f) => {
-            var mb = List(u8).init(cx.ds.alloc())
-            errdefer mb.deinit()
-            mb.extend_from_slice(cx.ds.get_text(f.message))?
-            let m = msg3(cx, "the code built here does not parse: ", mb.as_slice(), "")?
-            mb.deinit()
-            fail1(cx, "M004", m, Some(x.span), "built here", None)
-        },
-    }
-}
-
-fn meta_ast_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    let t = meta_lit(cx, x, m, vals)?
-    if flowing(cx) { return Ok(Value.Void) }
-    parsed_expr(cx, x, tokens_id(t)?)
-}
-
-fn meta_ast_binary(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    var data = List(u8).init(cx.ds.alloc())
-    defer data.deinit()
-    _ = arg_bytes(cx, val_at(vals, 0), &mut data)?
-    if not name_in(data.as_slice(), &macros.BINARY_OPS) {
-        var esc = List(u8).init(cx.ds.alloc())
-        errdefer esc.deinit()
-        _ = macros.escape_str(data.as_slice(), &mut esc)?
-        if esc.len() == 0 { esc.push(63)? }
-        let mk = cx.ds.mark()
-        cx.ds.push("`")?
-        cx.ds.push(esc.as_slice())?
-        cx.ds.push("` is not a binary operator")?
-        let msg_t = cx.ds.since(mk)
-        esc.deinit()
-        let hk = cx.ds.mark()
-        cx.ds.push("the binary operators are")?
-        for o in &macros.BINARY_OPS {
-            cx.ds.push(" `")?
-            cx.ds.push(o)?
-            cx.ds.push("`")?
-        }
-        cx.ds.push(" (spec 2; decisions D-176)")?
-        let h = cx.ds.since(hk)
-        return fail1(cx, "M004", msg_t, Some(x.span), "expected a binary operator", Some(h))
-    }
-    var l = mast_of(cx, val_at(vals, 1))?
-    var r = mast_of(cx, val_at(vals, 2))?
-    let text = data.as_slice()
-    let is_kw = text == "and" or text == "or"
-    let tt = cx.ds.text(text)?
-    let sym = if is_kw { 0u8 } else { lexer.punct_sym(text) }
-    let kind = if is_kw { lexer.Kind.Kw } else { lexer.Kind.Punct }
-    data.deinit()
-    let tok = macros.lit_token(
-        cx.tk,
-        cx.code,
-        kind,
-        sym,
-        tt,
-        lexer.Value.None,
-        x.span,
-        m.ctx,
-        EMPTY,
-    )?
-    let lg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut l, x.span)?
-    let rg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut r, x.span)?
-    let trees = [macros.group_tree(lg), macros.tok_tree(tok), macros.group_tree(rg)]
-    let t = macros.tokens_of(cx.code, &trees, true, x.span)?
-    parsed_expr(cx, x, t)
-}
-
-fn meta_ast_field(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
-    var base = mast_of(cx, val_at(vals, 0))?
-    let CodeVal.Tok(nid) = code_val(cx, val_at(vals, 1))? else { return Err(Abort.Internal) }
-    let tok = macros.lex_tok(cx.tk, cx.code, nid)?
-    var tb = List(u8).init(cx.ds.alloc())
-    errdefer tb.deinit()
-    tb.extend_from_slice(cx.ds.get_text(tok.text))?
-    let is_int = match tok.kind {
-        lexer.Kind.Int => true,
-        _ => false,
-    }
-    let is_ident = match tok.kind {
-        lexer.Kind.Ident => true,
-        _ => false,
-    }
-    var plain_index = is_int and tb.len() > 0
-    for ch in tb.as_slice() {
-        if ch < 48 or ch > 57 { plain_index = false }
-    }
-    if not is_ident and not plain_index {
-        let mt = msg3(cx, "`", tb.as_slice(), "` is not a field name")?
-        tb.deinit()
-        let h = cx.ds.text(
-            "`std.meta.ast.field(base, name)` takes an identifier token (`quote { name }`) or a decimal tuple index such as `0` (decisions D-176, D-179)",
-        )?
-        return fail1(
-            cx,
-            "M004",
-            mt,
-            Some(x.span),
-            "expected an identifier or a tuple index",
-            Some(h),
-        )
-    }
-    tb.deinit()
-    let dt = cx.ds.text(".")?
-    let dot = macros.lit_token(
-        cx.tk,
-        cx.code,
-        lexer.Kind.Punct,
-        lexer.punct_sym("."),
-        dt,
-        lexer.Value.None,
-        x.span,
-        m.ctx,
-        EMPTY,
-    )?
-    let bg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut base, x.span)?
-    let nt = macros.with_nl(cx.tk, cx.code, macros.tok_tree(nid), false)?
-    let trees = [macros.group_tree(bg), macros.tok_tree(dot), nt]
-    let t = macros.tokens_of(cx.code, &trees, true, x.span)?
-    parsed_expr(cx, x, t)
-}
-
-fn for_tokens(cx: &mut Cx, e: ExprId, f: hir.HFor, it: u32) Abort!Value {
-    let (base_o, base_d) = lens(cx)
-    let n = cx.code.length(it)
-    var k: u32 = 0
-    while k < n {
-        if f.index_pat is Some(ip) {
-            let kv = cx.ev.vals.int(k as i128)?
-            bind_value(cx, ip, kv, Some(f.kw_span))?
-        }
-        if not flowing(cx) {
-            let tr = cx.code.tree(it, k)?
-            let tv = tree_value(cx, f.elem, tr)?
-            bind_value(cx, f.pattern, tv, Some(f.kw_span))?
-        }
-        if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
-        leave(cx, base_o, base_d)?
-        if flowing(cx) {
-            let r = loop_flow(cx, e)
-            if r == 1 { break }
-            if r == 2 { return Ok(Value.Void) }
-        }
-        k = k +% 1
-        if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
-    }
-    cx.ev.flow_value = Value.Void
-    Ok(Value.Void)
 }

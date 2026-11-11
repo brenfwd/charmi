@@ -1,0 +1,954 @@
+// ct.eval.intrinsics: split out of eval.charmi (pure move).
+
+import ct.eval.Cx
+import ct.eval.Frame
+import ct.eval.NO_LABELS
+import ct.eval.NO_TEXTS
+import ct.eval.allocator.alloc
+import ct.eval.check_alive
+import ct.eval.eval
+import ct.eval.fail
+import ct.eval.fail1
+import ct.eval.flowing
+import ct.eval.func
+import ct.eval.index_ok
+import ct.eval.later
+import ct.eval.not_evaluable
+import ct.eval.ptr_place
+import ct.eval.push_i64
+import ct.eval.push_type
+import ct.eval.read
+import ct.eval.run
+import ct.eval.run_id
+import ct.eval.widen
+import ct.eval.wrap_int
+import ct.eval.write
+import ct.memory
+import ct.value.VSlice
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import fold
+import hir
+import hir.HExpr
+import hir.IdRun
+import ids.TypeId
+import simdfold
+import std.collections.List
+import std.mem
+import support.bigint.Int
+import types
+import types.Ty
+
+// ---------------------------------------------------------------------------
+// Intrinsics and vector operations (phase 8q item 5; comptime.py 2587-2933)
+
+/// A short text copied out of the pool (an intrinsic or operation name),
+/// so that no borrow of `cx.ds` is held across evaluation.
+const Name = struct {
+    b: [64]u8,
+    n: usize,
+}
+
+pub fn name_of(cx: &Cx, t: Text) Name {
+    let src = cx.ds.get_text(t)
+    var nm = Name { b: [0u8] ** 64, n: 0 }
+    for c in src {
+        if nm.n < 64 {
+            nm.b[nm.n] = c
+            nm.n = nm.n +% 1
+        }
+    }
+    nm
+}
+
+pub fn nstr(nm: &Name) []u8 { nm.b.slice(0, nm.n) ?? "" }
+
+pub fn name_in(n: []u8, names: [][]u8) bool {
+    for x in names {
+        if n == x { return true }
+    }
+    false
+}
+
+pub fn starts(s: []u8, p: []u8) bool { s.len >= p.len and (s.slice(0, p.len) ?? "") == p }
+
+fn after(s: []u8, n: usize) []u8 { s.slice(n, s.len) ?? "" }
+
+/// The values of `args` (None when the evaluation stopped).
+pub fn arg_values(cx: &mut Cx, args: IdRun, out: &mut List(Value)) Abort!bool {
+    var k: u32 = 0
+    while k < args.len {
+        let id = run_id(cx, args, k)
+        let v = eval(cx, id)?
+        if flowing(cx) { return Ok(false) }
+        out.push(v)?
+        k = k +% 1
+    }
+    Ok(true)
+}
+
+pub fn msg3(cx: &mut Cx, a: []u8, b: []u8, c: []u8) Abort!Text {
+    let m = cx.ds.mark()
+    cx.ds.push(a)?
+    cx.ds.push(b)?
+    cx.ds.push(c)?
+    Ok(cx.ds.since(m))
+}
+
+fn runtime_op(cx: &mut Cx, name: []u8, span: Span) Abort!Value {
+    let m = msg3(
+        cx,
+        "`",
+        name,
+        "` is a run-time operation; it cannot be evaluated at compile time",
+    )?
+    fail1(cx, "C008", m, Some(span), "not evaluable at compile time", None)
+}
+
+pub fn ev_intrinsic_call(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    let nm = name_of(cx, c.name)
+    let name = nstr(&nm)
+    let is_int = name_in(name, &fold.MF_INT_NAMES)
+    let is_float = name_in(name, &fold.MF_FLOAT_NAMES)
+    if is_int or is_float {
+        var vals = List(Value).init(cx.ds.alloc())
+        let ok = arg_values(cx, c.args, &mut vals)
+        let r = match ok {
+            Ok(true) => mf_fold(cx, x, c, name, vals.as_slice(), is_int),
+            Ok(false) => Ok(Value.Void),
+            Err(e) => Err(e),
+        }
+        vals.deinit()
+        return r
+    }
+    if name_in(name, &fold.CT_ARCH_NAMES) { return ev_arch_intrinsic(cx, x, c) }
+    if starts(name, "atomic.") { return ev_atomic(cx, x, c) }
+    if starts(name, "fiber.") { return fail_fiber(cx, x, c) }
+    runtime_op(cx, name, x.span)
+}
+
+fn mf_fold(
+    cx: &mut Cx,
+    x: &HExpr,
+    c: hir.HIntrinsicCall,
+    name: []u8,
+    vals: []Value,
+    is_int: bool,
+) Abort!Value {
+    if is_int {
+        let ity = c.type_arg?
+        let (bits, signed) = types.int_info(cx.ts, ity)?
+        let Value.Int(v0) = val_at(vals, 0) else { return Err(Abort.Internal) }
+        let r = match fold.mf_fold_int(&mut cx.ev.vals.ints, name, v0, bits, signed) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(Abort.Internal),
+            Err(_) => return Err(Abort.Internal),
+        }
+        return Ok(Value.Int(r))
+    }
+    let bits = match cx.ts.kind(x.ty) {
+        Ty.Float(b) => b,
+        _ => 64,
+    }
+    var fs = List(f64).init(cx.ds.alloc())
+    for v in vals {
+        if v is Value.Float(f) and fs.push(f) is Err(_) {
+            fs.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    let r = fold.mf_fold_float(&mut cx.ev.vals.ints, name, fs.as_slice(), bits)
+    fs.deinit()
+    match r {
+        Ok(Some(f)) => Ok(Value.Float(f)),
+        _ => Err(Abort.Internal),
+    }
+}
+
+fn fail_fiber(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    var k: usize = 0
+    while k < cx.ev.frames.len() {
+        let fr = cx.ev.frames[k]
+        // A frame of no HIR function (a `comptime` block's): no name.
+        let fun = match cx.h.fn_of(fr.func) {
+            Some(x) => *x,
+            None => {
+                k = k +% 1
+                continue
+            },
+        }
+        let fnm = name_of(cx, fun.name)
+        let name = nstr(&fnm)
+        if fr.call_span is Some(cs) and (starts(name, "fiber.") or starts(name, "std.fiber.")) {
+            let shown = if starts(name, "std.") { after(name, 4) } else { name }
+            let m = msg3(
+                cx,
+                "`",
+                shown,
+                "` is a fiber operation; fibers do not exist at compile time",
+            )?
+            let l = cx.ds.text("not evaluable at compile time")?
+            let note = cx.ds.text(
+                "a fiber needs a run-time stack and scheduler (spec 7.4; decisions D-398)",
+            )?
+            // charmi0 hides the frames from k on while reporting.
+            var hidden = List(Frame).init(cx.ds.alloc())
+            var pushed = true
+            while cx.ev.frames.len() > k {
+                match cx.ev.frames.pop() {
+                    Some(f) => match hidden.push(f) {
+                        Ok(_) => {},
+                        Err(_) => { pushed = false },
+                    },
+                    None => break,
+                }
+            }
+            let notes = [note]
+            let r = fail(cx, "C008", m, Some(cs), l, &notes, None, NO_LABELS, true)
+            while hidden.len() > 0 {
+                match hidden.pop() {
+                    Some(f) => match cx.ev.frames.push(f) {
+                        Ok(_) => {},
+                        Err(_) => { pushed = false },
+                    },
+                    None => break,
+                }
+            }
+            hidden.deinit()
+            if not pushed { return Err(Abort.Internal) }
+            return r
+        }
+        k = k +% 1
+    }
+    let nm = name_of(cx, c.name)
+    runtime_op(cx, nstr(&nm), x.span)
+}
+
+fn ev_atomic(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    var vals = List(Value).init(cx.ds.alloc())
+    let ok = arg_values(cx, c.args, &mut vals)
+    let r = match ok {
+        Ok(true) => atomic_in(cx, x, c, vals.as_slice()),
+        Ok(false) => Ok(Value.Void),
+        Err(e) => Err(e),
+    }
+    vals.deinit()
+    r
+}
+
+pub fn val_at(vals: []Value, i: usize) Value {
+    match vals.get(i) {
+        Some(v) => *v,
+        None => Value.Void,
+    }
+}
+
+fn atomic_in(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall, vals: []Value) Abort!Value {
+    let nm = name_of(cx, c.name)
+    let name = nstr(&nm)
+    if name == "atomic.fence" { return Ok(Value.Void) }
+    let p = match val_at(vals, 0) {
+        Value.Ptr(p) => p,
+        _ => return not_evaluable(
+            cx,
+            "this atomic operation needs a pointer known at compile time",
+            Some(x.span),
+            "not evaluable at compile time",
+        ),
+    }
+    let (o, path) = match ptr_place(cx, p, Some(x.span))? {
+        Some(l) => l,
+        None => return Ok(Value.Void),
+    }
+    let old = read(cx, o, path, Some(x.span))?
+    if flowing(cx) { return Ok(Value.Void) }
+    let op = after(name, 7)
+    if op == "load" { return Ok(old) }
+    if op == "store" {
+        write(cx, o, path, val_at(vals, 1), Some(x.span))?
+        return Ok(Value.Void)
+    }
+    if op == "cmpxchg" or op == "cmpxchg_weak" {
+        if memory.ct_equal(&cx.ev.vals, old, val_at(vals, 1)) {
+            write(cx, o, path, val_at(vals, 2), Some(x.span))?
+        }
+        return Ok(old)
+    }
+    var new = val_at(vals, 1)
+    match (old, val_at(vals, 1)) {
+        (Value.Int(a), Value.Int(b)) => {
+            let ty = c.type_arg ?? x.ty
+            let is_int_ty = match types.int_info(cx.ts, ty) { Some(_) => true, None => false }
+            if is_int_ty {
+                let z = &mut cx.ev.vals.ints
+                let r = if op == "add" {
+                    z.add(a, b)?
+                } else if op == "sub" {
+                    z.sub(a, b)?
+                } else if op == "and" {
+                    z.bit_and(a, b)?
+                } else if op == "or" {
+                    z.bit_or(a, b)?
+                } else if op == "xor" {
+                    z.bit_xor(a, b)?
+                } else if op == "max" {
+                    if z.cmp(a, b) > 0 { a } else { b }
+                } else if op == "min" {
+                    if z.cmp(a, b) < 0 { a } else { b }
+                } else {
+                    b
+                }
+                new = Value.Int(wrap_int(cx, r, ty)?)
+            }
+        },
+        (Value.Bool(a), Value.Bool(b)) => {
+            if op == "and" {
+                new = Value.Bool(a and b)
+            } else if op == "or" {
+                new = Value.Bool(a or b)
+            } else if op == "xor" {
+                new = Value.Bool(a != b)
+            }
+        },
+        _ => {},
+    }
+    write(cx, o, path, new, Some(x.span))?
+    Ok(old)
+}
+
+fn ev_arch_intrinsic(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    var vals = List(Value).init(cx.ds.alloc())
+    let ok = arg_values(cx, c.args, &mut vals)
+    let r = match ok {
+        Ok(true) => arch_in(cx, x, c, vals.as_slice()),
+        Ok(false) => Ok(Value.Void),
+        Err(e) => Err(e),
+    }
+    vals.deinit()
+    r
+}
+
+fn arch_in(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall, vals: []Value) Abort!Value {
+    let nm = name_of(cx, c.name)
+    let name = nstr(&nm)
+    if name == "hint.likely" or name == "hint.unlikely" { return Ok(val_at(vals, 0)) }
+    if name == "hint.prefetch_at" { return Ok(Value.Void) }
+    if name == "hint.assume" {
+        if val_at(vals, 0) is Value.Bool(true) {
+            return Ok(Value.Void)
+        }
+        let m = cx.ds.text("`hint.assume` was given `false` at compile time")?
+        let h = cx.ds.text("a false assumption is undefined behavior at run time (spec 3.6)")?
+        return safety_s(cx, m, Some(x.span), "assumption is false", Some(h))
+    }
+    if name == "hint.unreachable" {
+        let m = cx.ds.text("`hint.unreachable` was reached at compile time")?
+        let h = cx.ds.text("reaching it is undefined behavior at run time (spec 3.6)")?
+        return safety_s(cx, m, Some(x.span), "reached", Some(h))
+    }
+    if name == "x86.pshufb" or name == "aarch64.tbl1" {
+        var a = List(simdfold.Lane).init(cx.ds.alloc())
+        var b = List(simdfold.Lane).init(cx.ds.alloc())
+        var out = List(simdfold.Lane).init(cx.ds.alloc())
+        let r1 = vec_lanes(cx, val_at(vals, 0), &mut a)
+        let r2 = vec_lanes(cx, val_at(vals, 1), &mut b)
+        let r3 = match (r1, r2) {
+            (Ok(_), Ok(_)) => {
+                let rr = if name == "x86.pshufb" {
+                    simdfold.pshufb(a.as_slice(), b.as_slice(), &mut out)
+                } else {
+                    simdfold.tbl1(a.as_slice(), b.as_slice(), &mut out)
+                }
+                match rr {
+                    Ok(_) => lanes_vector(cx, x.ty, out.as_slice()),
+                    Err(_) => Err(Abort.Internal),
+                }
+            },
+            _ => Err(Abort.Internal),
+        }
+        a.deinit()
+        b.deinit()
+        out.deinit()
+        return r3
+    }
+    let crc = small_u64(cx, val_at(vals, 0))
+    let xv = small_u64(cx, val_at(vals, 1))
+    let nbytes = fold.ct_crc_bytes(name)
+    let poly = if starts(name, "x86.") { simdfold.CRC32C_POLY } else { simdfold.CRC32_POLY }
+    let r = simdfold.crc_step(crc.truncate(u32), xv, nbytes, poly)
+    cx.ev.vals.int(r as i128)
+}
+
+fn small_u64(cx: &mut Cx, v: Value) u64 {
+    match v {
+        Value.Int(i) => match cx.ev.vals.ints.to_i128(i) {
+            Some(n) => n.truncate(u64),
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn safety_s(cx: &mut Cx, m: Text, span: ?Span, label: []u8, help: ?Text) Abort!Value {
+    let l = cx.ds.text(label)?
+    fail(cx, "C009", m, span, l, NO_TEXTS, help, NO_LABELS, true)
+}
+
+/// A comptime scalar as a simdfold lane.
+fn to_lane(cx: &mut Cx, v: Value) simdfold.Lane {
+    match v {
+        Value.Int(i) => simdfold.Lane.I(cx.ev.vals.ints.to_i128(i) ?? 0),
+        Value.Float(f) => simdfold.Lane.F(f),
+        Value.Bool(b) => simdfold.Lane.B(b),
+        _ => simdfold.Lane.I(0),
+    }
+}
+
+fn from_lane(cx: &mut Cx, l: simdfold.Lane) Abort!Value {
+    match l {
+        simdfold.Lane.I(n) => cx.ev.vals.int(n),
+        simdfold.Lane.F(f) => Ok(Value.Float(f)),
+        simdfold.Lane.B(b) => Ok(Value.Bool(b)),
+    }
+}
+
+/// The lanes of a vector value (or the elements of an aggregate).
+fn vec_lanes(cx: &mut Cx, v: Value, out: &mut List(simdfold.Lane)) Abort!void {
+    var vs = List(Value).init(cx.ds.alloc())
+    defer vs.deinit()
+    let r = vec_values(cx, v, &mut vs)
+    if r is Ok(_) {
+        for x in vs.as_slice() {
+            let l = to_lane(cx, x)
+            if out.push(l) is Err(_) {
+                return Err(Abort.Internal)
+            }
+        }
+    }
+    r
+}
+
+fn vec_values(cx: &mut Cx, v: Value, out: &mut List(Value)) Abort!void {
+    match v {
+        Value.Vector(id) => {
+            let r = *cx.ev.vals.vectors.get(id)?
+            var i: u32 = 0
+            while i < r.len {
+                let c = *(cx.ev.vals.cells.get((r.start +% i) as usize)
+                    ?? return Err(Abort.Internal))
+                out.push(c)?
+                i = i +% 1
+            }
+        },
+        Value.Agg(a) => {
+            let r = cx.ev.vals.agg_of(a)
+            var i: u32 = 0
+            while i < r.len {
+                out.push(cx.ev.vals.elem(a, i as i64))?
+                i = i +% 1
+            }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+fn lanes_vector(cx: &mut Cx, ty: TypeId, lanes: []simdfold.Lane) Abort!Value {
+    var vs = List(Value).init(cx.ds.alloc())
+    defer vs.deinit()
+    for l in lanes {
+        let v = match from_lane(cx, l) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(e)
+            },
+        }
+        if vs.push(v) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    cx.ev.vals.vector(ty, vs.as_slice())
+}
+
+fn vector_type_of(cx: &Cx, v: Value) TypeId {
+    match v {
+        Value.Vector(id) => match cx.ev.vals.vectors.get(id) {
+            Some(r) => r.ty,
+            None => types.VOID,
+        },
+        _ => types.VOID,
+    }
+}
+
+fn vec_elem(cx: &Cx, vt: TypeId) TypeId {
+    match cx.ts.kind(vt) {
+        Ty.Vector(v) => v.elem,
+        _ => types.VOID,
+    }
+}
+
+fn vec_lanes_n(cx: &Cx, vt: TypeId) u32 {
+    match cx.ts.kind(vt) {
+        Ty.Vector(v) => v.lanes,
+        _ => 0,
+    }
+}
+
+pub fn some_of(cx: &mut Cx, ty: TypeId, v: Value) Abort!Value {
+    cx.ev.vals.enum_(ty, types.SOME_VARIANT as i64, v)
+}
+
+pub fn none_of(cx: &mut Cx, ty: TypeId) Abort!Value {
+    cx.ev.vals.enum_(ty, types.NONE_VARIANT as i64, Value.Uninit)
+}
+
+pub fn ev_vector_op(cx: &mut Cx, x: &HExpr, o: hir.HVectorOp) Abort!Value {
+    match o.extra {
+        hir.VectorExtra.Const(_) => {
+            let cn = name_of(cx, o.op)
+            if nstr(&cn) == "const" {
+                // TEMP(8q): the constant vector value of 8g's HVectorOp.extra
+                // (an Opaque) has no Value form yet.
+                return later(cx, "comptime.Evaluator.ev_vector_op")
+            }
+        },
+        hir.VectorExtra.Lanes(run) => {
+            let cn = name_of(cx, o.op)
+            if nstr(&cn) == "const" {
+                // A vector constant: its lanes are lane literals (ct.freeze,
+                // sema.vec_const_of), `e.extra` in charmi0.
+                var ls = List(Value).init(cx.ds.alloc())
+                let ok = arg_values(cx, run, &mut ls)
+                let r = match ok {
+                    Ok(true) => cx.ev.vals.vector(x.ty, ls.as_slice()),
+                    Ok(false) => Ok(Value.Void),
+                    Err(e) => Err(e),
+                }
+                ls.deinit()
+                return r
+            }
+        },
+        _ => {},
+    }
+    var vals = List(Value).init(cx.ds.alloc())
+    let ok = arg_values(cx, o.args, &mut vals)
+    let r = match ok {
+        Ok(true) => vector_in(cx, x, o, vals.as_slice()),
+        Ok(false) => Ok(Value.Void),
+        Err(e) => Err(e),
+    }
+    vals.deinit()
+    r
+}
+
+fn vector_in(cx: &mut Cx, x: &HExpr, o: hir.HVectorOp, vals: []Value) Abort!Value {
+    let opn = name_of(cx, o.op)
+    let op = nstr(&opn)
+    let ty = x.ty
+    if op == "splat" {
+        let n = vec_lanes_n(cx, ty)
+        var ls = List(Value).init(cx.ds.alloc())
+        defer ls.deinit()
+        var k: u32 = 0
+        while k < n {
+            if ls.push(val_at(vals, 0)) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            k = k +% 1
+        }
+        let r = cx.ev.vals.vector(ty, ls.as_slice())
+        return r
+    }
+    if op == "from_array" {
+        var ls = List(Value).init(cx.ds.alloc())
+        let r0 = vec_values(cx, val_at(vals, 0), &mut ls)
+        let r = match r0 {
+            Ok(_) => cx.ev.vals.vector(ty, ls.as_slice()),
+            Err(e) => Err(e),
+        }
+        ls.deinit()
+        return r
+    }
+    if op == "load" or op == "load_unchecked" {
+        return vector_load(cx, x, op, val_at(vals, 0), val_at(vals, 1))
+    }
+    if op == "store" or op == "store_unchecked" {
+        return vector_store(cx, x, op, val_at(vals, 0), val_at(vals, 1), val_at(vals, 2))
+    }
+    let v0 = val_at(vals, 0)
+    let vt = vector_type_of(cx, v0)
+    let elem = vec_elem(cx, vt)
+    let lt = simdfold.lane_ty(cx.ts, elem) ?? simdfold.LaneTy.Bool
+    var lanes = List(Value).init(cx.ds.alloc())
+    defer lanes.deinit()
+    vec_values(cx, v0, &mut lanes)?
+    vector_rest(cx, x, o, op, vals, vt, elem, lt, &mut lanes)
+}
+
+fn vector_rest(
+    cx: &mut Cx,
+    x: &HExpr,
+    o: hir.HVectorOp,
+    op: []u8,
+    vals: []Value,
+    vt: TypeId,
+    elem: TypeId,
+    lt: simdfold.LaneTy,
+    lanes: &mut List(Value),
+) Abort!Value {
+    let ty = x.ty
+    if op == "to_array" { return cx.ev.vals.agg(ty, lanes.as_slice()) }
+    if op == "extract" or op == "insert" or op == "get" {
+        let Value.Int(iv) = val_at(vals, 1) else { return Err(Abort.Internal) }
+        let nl = vec_lanes_n(cx, vt) as i64
+        if op == "get" {
+            if iv.to_i64() is Some(i) and i >= 0 and i < nl {
+                let l = *lanes.get(usize.try_from(i) ?? 0)?
+                return some_of(cx, ty, l)
+            }
+            return none_of(cx, ty)
+        }
+        let site = o.site ?? x.span
+        let i = match index_ok(cx, iv, nl, vt, Some(site))? {
+            Some(i) => i,
+            None => return Ok(Value.Void),
+        }
+        let iu = usize.try_from(i) ?? 0
+        if op == "extract" { return Ok(*lanes.get(iu)?) }
+        if lanes.get_mut(iu) is Some(c) {
+            *c = val_at(vals, 2)
+        }
+        return cx.ev.vals.vector(vt, lanes.as_slice())
+    }
+    let mut_ls = lanes
+    var la = List(simdfold.Lane).init(cx.ds.alloc())
+    for v in mut_ls.as_slice() {
+        let l = to_lane(cx, v)
+        if la.push(l) is Err(_) {
+            la.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    var lb = List(simdfold.Lane).init(cx.ds.alloc())
+    var lc = List(simdfold.Lane).init(cx.ds.alloc())
+    var out = List(simdfold.Lane).init(cx.ds.alloc())
+    let r = vector_lanes_op(cx, x, o, op, vals, vt, elem, lt, &mut la, &mut lb, &mut lc, &mut out)
+    la.deinit()
+    lb.deinit()
+    lc.deinit()
+    out.deinit()
+    r
+}
+
+fn int_lane(lt: simdfold.LaneTy) simdfold.IntLane {
+    match lt {
+        simdfold.LaneTy.Int(i) => i,
+        _ => simdfold.IntLane { bits: 64, signed: true },
+    }
+}
+
+fn aerr_b(r: mem.AllocError!bool) Abort!bool {
+    match r {
+        Ok(b) => Ok(b),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn vector_lanes_op(
+    cx: &mut Cx,
+    x: &HExpr,
+    o: hir.HVectorOp,
+    op: []u8,
+    vals: []Value,
+    vt: TypeId,
+    elem: TypeId,
+    lt: simdfold.LaneTy,
+    la: &mut List(simdfold.Lane),
+    lb: &mut List(simdfold.Lane),
+    lc: &mut List(simdfold.Lane),
+    out: &mut List(simdfold.Lane),
+) Abort!Value {
+    let ty = x.ty
+    let site = o.site ?? x.span
+    if op == "shl" or op == "shr" {
+        let amt = match val_at(vals, 1) {
+            Value.Int(i) => i.to_i64() ?? -1,
+            _ => -1,
+        }
+        let bits = int_lane(lt).bits as i64
+        if amt < 0 or amt >= bits {
+            let m = cx.ds.mark()
+            cx.ds.push("shift amount ")?
+            push_i64(cx, amt)?
+            cx.ds.push(" is out of range for `")?
+            push_type(cx, vt)?
+            cx.ds.push("` lanes")?
+            let message = cx.ds.since(m)
+            let h = cx.ds.text("vector lanes shift by 0 to T.BITS - 1 (spec 3.6)")?
+            return safety_s(cx, message, Some(site), "invalid shift", Some(h))
+        }
+        var k: usize = 0
+        while k < la.len() {
+            lb.push(simdfold.Lane.I(amt as i128))?
+            k = k +% 1
+        }
+        _ = simdfold.lane_op(
+            &mut cx.ev.vals.ints,
+            op,
+            la.as_slice(),
+            Some(lb.as_slice()),
+            None,
+            lt,
+            out,
+        )?
+        return lanes_vector(cx, vt, out.as_slice())
+    }
+    var others: u32 = 1
+    var k2: usize = 1
+    while k2 < vals.len {
+        if val_at(vals, k2) is Value.Vector(_) {
+            if others == 1 {
+                vec_lanes(cx, val_at(vals, k2), lb)?
+            } else if others == 2 {
+                vec_lanes(cx, val_at(vals, k2), lc)?
+            }
+            others = others +% 1
+        }
+        k2 = k2 +% 1
+    }
+    let b: ?[]simdfold.Lane = if others > 1 { Some(lb.as_slice()) } else { None }
+    let c: ?[]simdfold.Lane = if others > 2 { Some(lc.as_slice()) } else { None }
+    if name_in(op, &simdfold.CMP_NAMES) {
+        _ = simdfold.lane_op(&mut cx.ev.vals.ints, op, la.as_slice(), b, c, lt, out)?
+        return lanes_vector(cx, ty, out.as_slice())
+    }
+    if op == "checked_add" or op == "checked_sub" or op == "checked_mul" {
+        if simdfold.overflows(op, la.as_slice(), lb.as_slice(), int_lane(lt)) {
+            return none_of(cx, ty)
+        }
+        var stem = List(u8).init(cx.ds.alloc())
+        errdefer stem.deinit()
+        stem.extend_from_slice(after(op, 8))?
+        stem.extend_from_slice("_wrap")?
+        let rr = simdfold.lane_op(
+            &mut cx.ev.vals.ints,
+            stem.as_slice(),
+            la.as_slice(),
+            b,
+            c,
+            lt,
+            out,
+        )
+        stem.deinit()
+        _ = rr?
+        let v = lanes_vector(cx, vt, out.as_slice())?
+        return some_of(cx, ty, v)
+    }
+    if op == "checked_div" or op == "checked_rem" {
+        if not simdfold.div_ok(la.as_slice(), lb.as_slice(), int_lane(lt)) {
+            return none_of(cx, ty)
+        }
+        _ = simdfold.lane_op(&mut cx.ev.vals.ints, after(op, 8), la.as_slice(), b, c, lt, out)?
+        let v = lanes_vector(cx, vt, out.as_slice())?
+        return some_of(cx, ty, v)
+    }
+    if op == "select" {
+        var av = List(Value).init(cx.ds.alloc())
+        defer av.deinit()
+        var bv = List(Value).init(cx.ds.alloc())
+        defer bv.deinit()
+        var sel = List(Value).init(cx.ds.alloc())
+        defer sel.deinit()
+        let r0 = vec_values(cx, val_at(vals, 1), &mut av)
+        let r1 = vec_values(cx, val_at(vals, 2), &mut bv)
+        var k3: usize = 0
+        while k3 < la.len() {
+            let on = match la.get(k3) {
+                Some(l) => match *l {
+                    simdfold.Lane.B(t) => t,
+                    _ => false,
+                },
+                None => false,
+            }
+            let pick = if on { av.get(k3) } else { bv.get(k3) }
+            if pick is Some(v) {
+                sel.push(*v)?
+            }
+            k3 = k3 +% 1
+        }
+        let r = match (r0, r1) {
+            (Ok(_), Ok(_)) => cx.ev.vals.vector(ty, sel.as_slice()),
+            _ => Err(Abort.Internal),
+        }
+        return r
+    }
+    if op == "all" or op == "any" or op == "count" {
+        var n: i64 = 0
+        for l in la.as_slice() {
+            if l is simdfold.Lane.B(true) {
+                n = n +% 1
+            }
+        }
+        let total = i64.try_from(la.len()) ?? 0
+        if op == "all" { return Ok(Value.Bool(n == total)) }
+        if op == "any" { return Ok(Value.Bool(n > 0)) }
+        return cx.ev.vals.int(n as i128)
+    }
+    if op == "to_bits" { return cx.ev.vals.int(simdfold.to_bits(la.as_slice()) as i128) }
+    if op == "shuffle" or op == "swizzle" {
+        var idx = List(u32).init(cx.ds.alloc())
+        errdefer idx.deinit()
+        if o.extra is hir.VectorExtra.Lanes(run) {
+            var i: u32 = 0
+            while i < run.len {
+                idx.push(run_id(cx, run, i))?
+                i = i +% 1
+            }
+        }
+        let second = if op == "shuffle" { lb.as_slice() } else { la.as_slice() }
+        let rr = simdfold.shuffle(la.as_slice(), second, idx.as_slice(), out)
+        idx.deinit()
+        if rr is Err(_) {
+            return Err(Abort.Internal)
+        }
+        return lanes_vector(cx, ty, out.as_slice())
+    }
+    if starts(op, "reduce_") {
+        return match simdfold.reduce(&mut cx.ev.vals.ints, op, la.as_slice(), lt) {
+            Some(l) => from_lane(cx, l),
+            None => Err(Abort.Internal),
+        }
+    }
+    if op == "widen" or op == "truncate" {
+        let dst = simdfold.lane_ty(cx.ts, vec_elem(cx, ty)) ?? lt
+        for l in la.as_slice() {
+            let r = if op == "widen" {
+                simdfold.widen(l, dst)
+            } else {
+                simdfold.truncate(l, int_lane(dst))
+            }
+            out.push(r)?
+        }
+        return lanes_vector(cx, ty, out.as_slice())
+    }
+    if op == "try_from" {
+        let dst = types.variant_payload(cx.ts, ty, types.SOME_VARIANT)?
+        let dl = simdfold.lane_ty(cx.ts, vec_elem(cx, dst)) ?? lt
+        for l in la.as_slice() {
+            match simdfold.try_lane(l, dl) {
+                Some(r) => out.push(r)?,
+                None => return none_of(cx, ty),
+            }
+        }
+        let v = lanes_vector(cx, dst, out.as_slice())?
+        return some_of(cx, ty, v)
+    }
+    if op == "bit_cast" {
+        var data = List(u8).init(cx.ds.alloc())
+        let r0 = memory.value_bytes(&mut cx.ev.vals, cx.ts, val_at(vals, 0), vt, &mut data)
+        let r = match r0 {
+            Ok(_) => memory.bytes_value(&mut cx.ev.vals, cx.ts, data.as_slice(), 0, ty),
+            Err(e) => Err(e),
+        }
+        data.deinit()
+        return r
+    }
+    let done = simdfold.lane_op(&mut cx.ev.vals.ints, op, la.as_slice(), b, c, lt, out)?
+    if not done {
+        let m = msg3(cx, "the vector operation `", op, "` cannot be evaluated at compile time")?
+        return fail1(cx, "C008", m, Some(x.span), "not evaluable at compile time", None)
+    }
+    lanes_vector(cx, vt, out.as_slice())
+}
+
+fn vector_load(cx: &mut Cx, x: &HExpr, op: []u8, xs: Value, at: Value) Abort!Value {
+    let Value.Slice(s) = xs else { return Err(Abort.Internal) }
+    let at = match at {
+        Value.Int(i) => i.to_i64()?,
+        _ => return Err(Abort.Internal),
+    }
+    let checked = op == "load"
+    let vt = if checked {
+        types.variant_payload(cx.ts, x.ty, types.SOME_VARIANT) ?? x.ty
+    } else {
+        x.ty
+    }
+    let n = vec_lanes_n(cx, vt) as i64
+    if at.saturating_add(n) > s.length {
+        if checked { return none_of(cx, x.ty) }
+        let m = cx.ds.mark()
+        cx.ds.push("`load_unchecked` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" lanes at ")?
+        push_i64(cx, at)?
+        cx.ds.push(" is out of bounds for a slice of length ")?
+        push_i64(cx, s.length)?
+        let message = cx.ds.since(m)
+        return safety_s(cx, message, Some(x.span), "out of bounds", None)
+    }
+    let so = s.obj?
+    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
+    var ls = List(Value).init(cx.ds.alloc())
+    defer ls.deinit()
+    var k: i64 = 0
+    while k < n {
+        let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
+        let v = read(cx, so, p, Some(x.span))?
+        if flowing(cx) {
+            return Ok(Value.Void)
+        }
+        ls.push(v)?
+        k = k +% 1
+    }
+    let v = cx.ev.vals.vector(vt, ls.as_slice())
+    ls.deinit()
+    let v = v?
+    if checked { return some_of(cx, x.ty, v) }
+    Ok(v)
+}
+
+fn vector_store(cx: &mut Cx, x: &HExpr, op: []u8, v: Value, xs: Value, at: Value) Abort!Value {
+    let Value.Slice(s) = xs else { return Err(Abort.Internal) }
+    let at = match at {
+        Value.Int(i) => i.to_i64()?,
+        _ => return Err(Abort.Internal),
+    }
+    var ls = List(Value).init(cx.ds.alloc())
+    let r0 = vec_values(cx, v, &mut ls)
+    let r = match r0 {
+        Ok(_) => store_in(cx, x, op, s, at, ls.as_slice()),
+        Err(e) => Err(e),
+    }
+    ls.deinit()
+    r
+}
+
+fn store_in(cx: &mut Cx, x: &HExpr, op: []u8, s: VSlice, at: i64, ls: []Value) Abort!Value {
+    let n = i64.try_from(ls.len) ?? 0
+    if at.saturating_add(n) > s.length {
+        if op == "store" { return Ok(Value.Bool(false)) }
+        let m = cx.ds.mark()
+        cx.ds.push("`store_unchecked` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" lanes at ")?
+        push_i64(cx, at)?
+        cx.ds.push(" is out of bounds for a slice of length ")?
+        push_i64(cx, s.length)?
+        let message = cx.ds.since(m)
+        return safety_s(cx, message, Some(x.span), "out of bounds", None)
+    }
+    let so = s.obj?
+    if not check_alive(cx, so, Some(x.span))? { return Ok(Value.Void) }
+    var k: i64 = 0
+    while k < n {
+        let p = cx.ev.vals.path_add(s.path, s.start +% at +% k)?
+        let lv = *ls.get(usize.try_from(k) ?? 0)?
+        write(cx, so, p, lv, Some(x.span))?
+        if flowing(cx) { return Ok(Value.Void) }
+        k = k +% 1
+    }
+    if op == "store" { return Ok(Value.Bool(true)) }
+    Ok(Value.Void)
+}
