@@ -192,6 +192,8 @@ class MemberDirectoryTests(WorkspaceTest):
 
     def test_one_compile_from_the_root_and_from_the_member(self) -> None:
         self.make_workspace()
+        # the repository anchors `../util` (the cache holds no path outside an anchor)
+        os.makedirs(os.path.join(self.work, ".git"))
         app = os.path.join(self.work, "crates", "app")
         r = self.charmi("build", "-v", "-p", "app")
         self.assertEqual(r.returncode, 0, r.stderr)
