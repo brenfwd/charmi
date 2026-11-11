@@ -55,7 +55,7 @@ class MinecraftTest(unittest.TestCase):
         line, ch = find(text, "codec.encode_packet(", 0, len("codec."))
         r = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
         self.assertIsInstance(r, dict)
-        self.assertIn("Writes `P.ID` as a VarInt", str(r.get("contents")))
+        self.assertIn("Appends the packet `*p`: its id as a VarInt", str(r.get("contents")))
 
 
 if __name__ == "__main__":
