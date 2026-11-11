@@ -267,7 +267,9 @@ def corpus_file_results(path: str) -> tuple[object, object]:
             for loc in d.definition(s):
                 if loc[0] == d.uri and len(loc) == 3:
                     name = text[loc[1]:loc[2]]
-                    if t != name and t not in ("Self", "extern", "test", "_"):  # `_`: a topic goes to its pipeline's left side (D-133)
+                    # `_`: a topic goes to its pipeline's left side (D-133); a name a macro call declares goes to
+                    # the call (`make_error()`, tests/run/from_macro_quote.charmi)
+                    if t != name and t not in ("Self", "extern", "test", "_") and not re.fullmatch(r"\w+\(\)", name):
                         fails.append(f"`{t}` at {offset_to_pos(text, s)} goes to `{name}`")
         results.append(fails)
     except Exception as exc:
