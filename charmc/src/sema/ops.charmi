@@ -282,11 +282,7 @@ pub fn check_unary(
         },
         Op.Not => {
             let h = cond_value(ck, bc, u.operand, "not", false)?
-            if is_err(ety(ck, h)) { return expr.err_expr(ck, sp) }
-            match bool_lit_of(ck, h) {
-                Some(v) => mk_bool(ck, sp, not v),
-                None => mk_unary(ck, types.BOOL, sp, "not", h),
-            }
+            not_of(ck, sp, h)
         },
         Op.BitNot => {
             var h = rc.operand_value(ck, bc, u.operand.i, expected)?
@@ -334,6 +330,99 @@ pub fn check_unary(
 }
 
 // A literal with the span of the `-` before it.
+/// `not h` of a checked `bool` operand `h` (folded when it is a literal).
+fn not_of(ck: &mut Checker, sp: Span, h: ExprId) Abort!ExprId {
+    if is_err(ety(ck, h)) { return expr.err_expr(ck, sp) }
+    match bool_lit_of(ck, h) {
+        Some(v) => mk_bool(ck, sp, not v),
+        None => mk_unary(ck, types.BOOL, sp, "not", h),
+    }
+}
+
+/// `not a == b` (any comparison) parses as `(not a) == b`, since `not` binds tighter.  When `a` is not a `bool`, that
+/// is one T001 naming the fix, `a != b` or `not (a == b)`, instead of a T001 on `a` and a T007 on `==` (D-1674).
+fn check_not_cmp(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    op_span: Span,
+    nsp: Span,
+    u: ast.Unary,
+    b: ast.Binary,
+) Abort!ExprId {
+    let h = matching.check_expr(ck, bc, u.operand, Some(types.BOOL))?
+    let t = ety(ck, h)
+    let is_mask = match vecops.vector(ck, t) {
+        Some((el, _)) => el == types.BOOL,
+        None => false,
+    }
+    if not (is_err(t) or is_never(t) or is_mask or t == types.BOOL) {
+        // The right operand is still checked (its own errors, and the uses of its variables).
+        let _rhs = rc.operand_value(ck, bc, b.rhs.i, Some(t))?
+        let asp = nspan(&ck.ast, u.operand)?
+        let rsp = nspan(&ck.ast, b.rhs)?
+        state.say(ck, "`not` applies to `")?
+        state.say_source(ck, asp)?
+        state.say(ck, "` alone, which is a `")?
+        state.say_ty(ck, t)?
+        state.say(ck, "`, not a `bool`")?
+        let m = state.take(ck)?
+        state.say(ck, "`not` binds tighter than `")?
+        op_say(ck, b.op)?
+        state.say(ck, "`")?
+        let lb = state.take(ck)?
+        state.say(ck, "`not ")?
+        state.say_source(ck, asp)?
+        state.say(ck, " ")?
+        op_say(ck, b.op)?
+        state.say(ck, " ")?
+        state.say_source(ck, rsp)?
+        state.say(ck, "` is `(not ")?
+        state.say_source(ck, asp)?
+        state.say(ck, ") ")?
+        op_say(ck, b.op)?
+        state.say(ck, " ")?
+        state.say_source(ck, rsp)?
+        state.say(ck, "`: write ")?
+        if negated_cmp(b.op) is Some(inv) {
+            state.say(ck, "`")?
+            state.say_source(ck, asp)?
+            state.say(ck, " ")?
+            state.say(ck, inv)?
+            state.say(ck, " ")?
+            state.say_source(ck, rsp)?
+            state.say(ck, "`, or ")?
+        }
+        state.say(ck, "`not (")?
+        state.say_source(ck, asp)?
+        state.say(ck, " ")?
+        op_say(ck, b.op)?
+        state.say(ck, " ")?
+        state.say_source(ck, rsp)?
+        state.say(ck, ")` (decisions D-1674)")?
+        let hp = state.take(ck)?
+        expr.error(ck, "T001", m, Some(nsp), lb, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
+        return expr.err_expr(ck, sp)
+    }
+    let v = vecops.cond_value_of(ck, bc, h, "not", false)?
+    let lhs = not_of(ck, nsp, v)?
+    let rhs = rc.operand_value(ck, bc, b.rhs.i, Some(types.BOOL))?
+    binary_op(ck, bc, b.op, lhs, rhs, sp, op_span, None)
+}
+
+/// The comparison that is the negation of `op` (`==` and `!=`, `<` and `>=`, ...).
+fn negated_cmp(op: Op) ?[]u8 {
+    match op {
+        Op.Eq => Some("!="),
+        Op.Ne => Some("=="),
+        Op.Lt => Some(">="),
+        Op.Le => Some(">"),
+        Op.Gt => Some("<="),
+        Op.Ge => Some("<"),
+        _ => None,
+    }
+}
+
 fn respan(ck: &mut Checker, lit: ExprId, sp: Span) Abort!ExprId {
     match ck.hir.expr_mut(lit) {
         Some(x) => match x.kind {
@@ -500,6 +589,10 @@ pub fn check_binary(
         _ => {},
     }
     if cmp_name(op).is_some() {
+        if ck.ast.get(b.lhs) is Some(ln) and ln.kind is Kind.Unary(u) and u.op == Op.Not {
+            let nsp = nspan(&ck.ast, b.lhs)?
+            return check_not_cmp(ck, bc, sp, op_span, nsp, u, b)
+        }
         let (lhs, rhs) = cmp_operands(ck, bc, b.lhs, b.rhs, op, op_span)?
         return binary_op(ck, bc, op, lhs, rhs, sp, op_span, None)
     }
@@ -1180,7 +1273,12 @@ pub fn compare_op(
                 label = "a struct"
             },
             Ty.Enum(_) => {
-                if types.is_option(&ck.ts, ty) {
+                if not eqop and
+                    not types.is_option(&ck.ts, ty) and
+                    not types.is_result(&ck.ts, ty) {
+                    help =
+                        "enums compare with `==` and `!=` only; order them by their numbers, `a as u8 < b as u8`, or use `match` (decisions D-1670)"
+                } else if types.is_option(&ck.ts, ty) {
                     help =
                         "`?T` is comparable when `T` is: compare the contents, or test with `is Some(_)` (decisions D-1670)"
                 } else if types.is_result(&ck.ts, ty) {
@@ -1629,10 +1727,7 @@ pub fn int_iv(ck: &mut Checker, v: Int) Abort!?hir.IntVal {
 /// `is_builtin_variant` of the ast name `s`.
 pub fn is_builtin_sym(ck: &mut Checker, s: ast.Sym) bool {
     let n = ck.ast.name(s)
-    mem.eql(u8, n, "Some") or
-        mem.eql(u8, n, "None") or
-        mem.eql(u8, n, "Ok") or
-        mem.eql(u8, n, "Err")
+    (n == "Some") or n == "None" or n == "Ok" or n == "Err"
 }
 
 /// A HIR integer value as an 8c integer.
