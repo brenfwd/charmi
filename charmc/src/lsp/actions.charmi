@@ -1077,6 +1077,95 @@ fn list_fixes(an: &Analysis, text: []u8, id: u32, lo: u32, hi: u32, acts: &mut A
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: a two-arm `match` with an empty arm becomes `if .. is` (11d, item 5)
+
+fn node(i: u32) ast.NodeId { ast.NodeId { i: i } }
+
+/// The text of node `id` when it is in `an`'s file.
+fn span_text(an: &Analysis, text: []u8, id: ast.NodeId) ?[]u8 {
+    let sp = an.res.ast.span(id) ?? return None
+    if sp.file != an.file { return None }
+    text.slice(sp.start as usize, sp.end as usize)
+}
+
+/// Whether `[from, to)` of `text` holds a comment (the rewrite would drop it).
+fn has_comment(text: []u8, from: u32, to: u32) bool {
+    var i = from as usize
+    while i +% 1 < (to as usize) {
+        if byte(text, i) == SLASH and byte(text, i +% 1) == SLASH { return true }
+        i = i +% 1
+    }
+    false
+}
+
+/// Whether node `id` is a plain block; `empty`: one with no statements and no tail.
+fn is_block(a: &ast.Ast, id: u32, empty: bool) bool {
+    let n = a.get(node(id)) ?? return false
+    match &n.kind {
+        Kind.Block(b) => {
+            if b.is_unsafe or b.is_comptime { return false }
+            not empty or (b.stmts.len == 0 and b.tail is None)
+        },
+        _ => false,
+    }
+}
+
+/// The arm node `id` of a `match` (its pattern and body ids).
+fn arm_of(a: &ast.Ast, id: ast.NodeId) ?(u32, u32) {
+    let n = a.get(id) ?? return None
+    match &n.kind {
+        Kind.MatchArm(x) => Some((x.pattern.i, x.body.i)),
+        _ => None,
+    }
+}
+
+/// Offers "Replace `match` with `if .. is`" for each user-written `match` of
+/// two arms whose first body is a block and whose second is an empty block:
+/// `if scrutinee is PAT { .. }` is the same test (the other arm did nothing).
+/// Offered when `[lo, hi]` touches the `match` head (up to the first pattern).
+fn match_to_is(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let m = match &n.kind { Kind.Match(m) => m, _ => continue }
+        if m.origin != 0 { continue }
+        let arms = a.list(m.arms)
+        if arms.len != 2 { continue }
+        let (pat, body) = arm_of(a, arms[0]) ?? continue
+        let (_, other) = arm_of(a, arms[1]) ?? continue
+        if not is_block(a, body, false) or not is_block(a, other, true) { continue }
+        let sp = n.span
+        let ps = a.span(node(pat)) ?? continue
+        let bs = a.span(node(body)) ?? continue
+        if sp.file != an.file or sp.start > hi or ps.start < lo { continue }
+        if has_comment(text, sp.start, ps.start) or
+            has_comment(text, ps.end, bs.start) or
+            has_comment(text, bs.end, sp.end) {
+            continue
+        }
+        let scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
+        let pt = span_text(an, text, node(pat)) ?? continue
+        let bt = span_text(an, text, node(body)) ?? continue
+        if eq(pt, "_") { continue }
+        var r = List(u8).init(acts.buf.alloc)
+        errdefer r.deinit()
+        add(&mut r, "if ")?
+        add(&mut r, scrut)?
+        add(&mut r, " is ")?
+        add(&mut r, pt)?
+        add(&mut r, " ")?
+        add(&mut r, bt)?
+        acts.begin(ActionKind.Generate, "Replace `match` with `if .. is`", NONE)?
+        acts.edit(sp.start, sp.end, r.as_slice())?
+        r.deinit()
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -1475,6 +1564,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
         }
     }
     done.deinit()
+    match_to_is(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
     Ok()
