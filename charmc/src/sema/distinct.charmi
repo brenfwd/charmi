@@ -1,0 +1,388 @@
+// sema.distinct: the checks of `distinct` types (phase 11k, D-1700..D-1709).
+//
+// A distinct type has its base's `kind` (types.new_distinct), so every check
+// that goes by kind already treats it as the base; these are the places where
+// sema must tell it apart: operators by the declared set (T058), mixing with
+// the base or another distinct type (T057), `as` into it (T012), and the
+// conversions `NodeId.from(x)` / `n.raw()`.
+
+import ast
+import ast.Op
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import ids.NodeId
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.coerce
+import sema.coerce.ExprId
+import sema.core
+import sema.expr
+import sema.methods
+import sema.state
+import sema.state.Checker
+import sema.state.error_at
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.take
+import sema.variants
+import types
+import types.DistinctInfo
+import types.DistinctOps
+
+fn label(ck: &mut Checker, s: []u8) Abort!Text {
+    say(ck, s)?
+    take(ck)
+}
+
+// "this is `T`" for an operand's secondary label.
+fn this_is(ck: &mut Checker, t: TypeId) Abort!Text {
+    say(ck, "this is `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    take(ck)
+}
+
+// `h` converted to `ty` with no change of bits (a distinct type and its
+// base have one kind, so the cast is a no-op below sema).
+fn convert(ck: &mut Checker, ty: TypeId, sp: Span, h: ExprId) Abort!ExprId {
+    if coerce.int_lit(ck, h) is Some((v, _)) { return coerce.mk_int_lit(ck, ty, sp, v, false) }
+    if coerce.float_lit(ck, h) is Some(f) { return coerce.mk_float_lit(ck, ty, sp, f) }
+    ck.hir().add_expr(ty, sp, HExprKind.Cast(hir.HCast { expr: h }))
+}
+
+// " with comparison only" and the like: what `d`'s operator set allows.
+fn say_set(ck: &mut Checker, d: DistinctInfo) Abort!void {
+    say(ck, "`")?
+    match d.ops {
+        DistinctOps.Compare => say(ck, "distinct ")?,
+        DistinctOps.Additive => say(ck, "distinct(.additive) ")?,
+        DistinctOps.All => say(ck, "distinct(.all) ")?,
+    }
+    say_ty(ck, d.base)?
+    match d.ops {
+        DistinctOps.Compare => say(ck, "` with comparison only"),
+        DistinctOps.Additive => say(ck, "`: `+` and `-` of two values, `*` and `/` by the base"),
+        DistinctOps.All => say(ck, "`"),
+    }
+}
+
+// -- operators ---------------------------------------------------------------
+
+fn is_compare(op: Op) bool {
+    match op {
+        Op.Eq => true,
+        Op.Ne => true,
+        Op.Lt => true,
+        Op.Le => true,
+        Op.Gt => true,
+        Op.Ge => true,
+        _ => false,
+    }
+}
+
+fn is_additive(op: Op) bool {
+    match op {
+        Op.Add => true,
+        Op.Sub => true,
+        Op.AddWrap => true,
+        Op.SubWrap => true,
+        _ => false,
+    }
+}
+
+// `d * k`, `k * d` and `d / k`: scaling by the base (`.additive`, D-1701).
+fn is_scaling(op: Op, distinct_left: bool) bool {
+    match op {
+        Op.Mul => true,
+        Op.MulWrap => true,
+        Op.Div => distinct_left,
+        _ => false,
+    }
+}
+
+fn is_constant(t: TypeId) bool {
+    t == types.COMPTIME_INT or t == types.COMPTIME_FLOAT or t == types.NEVER
+}
+
+/// The operands of `l op r` when either is of a distinct type, the base
+/// operand of a scaling converted to it; `None` after reporting T057 (mixed
+/// types) or T058 (an operator outside the type's set).  Other operands
+/// are returned as they are.
+pub fn check_binary(
+    ck: &mut Checker,
+    op: Op,
+    l: ExprId,
+    r: ExprId,
+    op_span: Span,
+) Abort!?(ExprId, ExprId) {
+    let lt = coerce.hty(ck, l)
+    let rt = coerce.hty(ck, r)
+    let ld = ck.ts.distinct_of(lt)
+    let rd = ck.ts.distinct_of(rt)
+    let (d, dt, distinct_left) = match (ld, rd) {
+        (Some(x), _) => (x, lt, true),
+        (None, Some(y)) => (y, rt, false),
+        (None, None) => return Ok(Some((l, r))),
+    }
+    let other_t = if distinct_left { rt } else { lt }
+    if core.is_err(other_t) { return Ok(Some((l, r))) }
+    var l2 = l
+    var r2 = r
+    var scaled = false
+    if other_t != dt and is_constant(other_t) {
+        scaled = is_scaling(op, distinct_left)
+    } else if other_t != dt {
+        let scales = d.ops != DistinctOps.Compare and is_scaling(op, distinct_left)
+        if not scales or other_t != d.base {
+            mix_error(ck, l, r, lt, rt, op_span)?
+            return Ok(None)
+        }
+        if distinct_left {
+            let rsp = coerce.hspan(ck, r)
+            r2 = convert(ck, dt, rsp, r)?
+        } else {
+            let lsp = coerce.hspan(ck, l)
+            l2 = convert(ck, dt, lsp, l)?
+        }
+        scaled = true
+    }
+    if is_compare(op) { return Ok(Some((l2, r2))) }
+    let allowed = match d.ops {
+        DistinctOps.All => true,
+        DistinctOps.Additive => is_additive(op) or scaled,
+        DistinctOps.Compare => false,
+    }
+    if allowed { return Ok(Some((l2, r2))) }
+    op_error(ck, op, dt, d, other_t == dt, op_span)?
+    Ok(None)
+}
+
+// T057: `l op r` mixes a distinct type with its base or another type.
+fn mix_error(
+    ck: &mut Checker,
+    l: ExprId,
+    r: ExprId,
+    lt: TypeId,
+    rt: TypeId,
+    op_span: Span,
+) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, lt)?
+    say(ck, "` and `")?
+    say_ty(ck, rt)?
+    say(ck, "` are different types")?
+    let m = take(ck)?
+    let lb = label(ck, "the operands' types differ")?
+    let ll = this_is(ck, lt)?
+    let rl = this_is(ck, rt)?
+    let labels = [
+        Label { span: coerce.hspan(ck, l), message: ll },
+        Label { span: coerce.hspan(ck, r), message: rl },
+    ]
+    let help = convert_help(ck, rt, lt)?
+    error_at(ck, "T057", m, op_span, lb, &labels, &[], Some(help))
+}
+
+// How to turn a value of `src` into `target` (one of them distinct).
+fn convert_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!Text {
+    let sd = ck.ts.distinct_of(src)
+    let td = ck.ts.distinct_of(target)
+    say(ck, "convert explicitly: ")?
+    match (sd, td) {
+        (Some(_), Some(_)) => {
+            say(ck, "`")?
+            say_ty(ck, target)?
+            say(ck, ".from(x.raw())` if this is intended")?
+        },
+        (None, Some(_)) => {
+            say(ck, "`")?
+            say_ty(ck, target)?
+            say(ck, ".from(x)`, or take the base value with `.raw()`")?
+        },
+        _ => say(ck, "`x.raw()` takes the base value")?,
+    }
+    say(ck, " (decisions D-1703)")?
+    take(ck)
+}
+
+// T058: `op` is not in the operator set of distinct type `dt`.
+fn op_error(
+    ck: &mut Checker,
+    op: Op,
+    dt: TypeId,
+    d: DistinctInfo,
+    both: bool,
+    op_span: Span,
+) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, dt)?
+    say(ck, "` has no `")?
+    say(ck, ast.op_text(op))?
+    if both and d.ops == DistinctOps.Additive {
+        say(ck, "` of two `")?
+        say_ty(ck, dt)?
+        say(ck, "` values")?
+    } else {
+        say(ck, "`")?
+    }
+    say(ck, ": it is ")?
+    say_set(ck, d)?
+    let m = take(ck)?
+    let lb = label(ck, "not in the type's operator set")?
+    say(ck, "compute on the base value: `a.raw() ")?
+    say(ck, ast.op_text(op))?
+    say(ck, " b.raw()`")?
+    match d.ops {
+        DistinctOps.Compare => {
+            say(ck, ", or declare it `distinct(.additive) ")?
+            say_ty(ck, d.base)?
+            say(ck, "`")?
+        },
+        _ => {
+            say(ck, ", or declare it `distinct(.all) ")?
+            say_ty(ck, d.base)?
+            say(ck, "`")?
+        },
+    }
+    say(ck, " (decisions D-1701)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, op_span, lb, &[], &[], Some(help))
+}
+
+/// T058 for a unary operator on a distinct value: `-` needs `.additive`
+/// (a signed or float base), `~` needs `.all`.  True when reported.
+pub fn check_unary(ck: &mut Checker, op: Op, t: TypeId, sp: Span) Abort!bool {
+    let d = ck.ts.distinct_of(t) ?? return Ok(false)
+    let ok = match d.ops {
+        DistinctOps.All => true,
+        DistinctOps.Additive => op == Op.Neg,
+        DistinctOps.Compare => false,
+    }
+    if ok { return Ok(false) }
+    op_error(ck, op, t, d, false, sp)?
+    Ok(true)
+}
+
+// -- conversions -------------------------------------------------------------
+
+/// T012 for `x as NodeId` (D-1703): a distinct type is entered only with
+/// `NodeId.from(x)`, or from a literal where one is expected.
+pub fn check_cast_into(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) Abort!bool {
+    if src == target { return Ok(false) }
+    if not ck.ts.is_distinct(target) { return Ok(false) }
+    say(ck, "`as` cannot convert to the distinct type `")?
+    say_ty(ck, target)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let lb = label(ck, "invalid cast")?
+    say(ck, "write `")?
+    say_ty(ck, target)?
+    say(ck, ".from(x)`; a literal needs no conversion: `let n: ")?
+    say_ty(ck, target)?
+    say(ck, " = 3` (decisions D-1703)")?
+    let help = take(ck)?
+    error_at(ck, "T012", m, sp, lb, &[], &[], Some(help))?
+    Ok(true)
+}
+
+/// The help of a T001 between a distinct type and another type.
+pub fn mismatch_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!?Text {
+    if not (ck.ts.is_distinct(src) or ck.ts.is_distinct(target)) { return Ok(None) }
+    Ok(Some(convert_help(ck, src, target)?))
+}
+
+/// `NodeId.from(x)`: `x` of the base type (or a literal) as a `NodeId`.
+/// Other associated functions exist only on `.all` types (their base's).
+pub fn check_assoc_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: u32,
+    tp: TypeId,
+) Abort!?ExprId {
+    let d = ck.ts.distinct_of(tp) ?? return Ok(None)
+    let c = methods.mcall(ck, e)
+    if not methods.text_is(ck, c.name, "from") {
+        // The base's own conversions; reflection (`T.satisfies(I)`) stays.
+        let numeric = methods.text_is(ck, c.name, "try_from") or methods.text_is(ck, c.name, "round_from")
+        if d.ops == DistinctOps.All or not numeric { return Ok(None) }
+        member_error(ck, tp, d, c.name, c.name_span, "associated function")?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    if c.args.len != 1 {
+        say(ck, "`")?
+        say_ty(ck, tp)?
+        say(ck, ".from` takes 1 argument")?
+        let m = take(ck)?
+        let lb = label(ck, "expected 1 argument")?
+        error_at(ck, "T002", m, c.span, lb, &[], &[], None)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    let a0 = variants.arg(ck, c.args, 0)
+    let v = coerce.expr_to(ck, bc, a0, d.base)?
+    if core.is_err(coerce.hty(ck, v)) { return Ok(Some(expr.err_expr(ck, c.span)?)) }
+    Ok(Some(convert(ck, tp, c.span, v)?))
+}
+
+/// `n.raw()`: the base value of a distinct `n`.  Other methods exist only on
+/// `.all` types (their base's).
+pub fn check_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: u32,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let d = ck.ts.distinct_of(st) ?? return Ok(None)
+    let c = methods.mcall(ck, e)
+    if not methods.text_is(ck, c.name, "raw") {
+        if d.ops == DistinctOps.All { return Ok(None) }
+        member_error(ck, st, d, c.name, c.name_span, "method")?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    if c.args.len != 0 {
+        say(ck, "`raw` takes no arguments")?
+        let m = take(ck)?
+        let lb = label(ck, "expected no arguments")?
+        error_at(ck, "T002", m, c.span, lb, &[], &[], None)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return Ok(Some(expr.err_expr(ck, c.span)?))
+    }
+    let v = coerce.use_value(ck, bc, cur)?
+    Ok(Some(convert(ck, d.base, c.span, v)?))
+}
+
+// T058: `n.name(..)` / `NodeId.name(..)` on a distinct type without `.all`.
+fn member_error(
+    ck: &mut Checker,
+    t: TypeId,
+    d: DistinctInfo,
+    name: Text,
+    sp: Span,
+    what: []u8,
+) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, t)?
+    say(ck, "` has no ")?
+    say(ck, what)?
+    say(ck, " `")?
+    say_text(ck, name)?
+    say(ck, "`: it is ")?
+    say_set(ck, d)?
+    let m = take(ck)?
+    let lb = label(ck, "not a member of the distinct type")?
+    say(ck, "call it on the base value: `n.raw().")?
+    say_text(ck, name)?
+    say(ck, "(..)`, or declare it `distinct(.all) ")?
+    say_ty(ck, d.base)?
+    say(ck, "` (decisions D-1703)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))
+}

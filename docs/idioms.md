@@ -663,9 +663,9 @@ fallback); a forgotten `None` arm is a compile error.
 *Write:* `pub const FnId = u32` per arena (charmc/src/ids.charmi, D-660), the arena's accessor taking that id (E4),
 and conversion from a `usize` length to an id in one place (`u32.try_from(xs.len())`, at the push).
 
-*Awkward today:* Charmi has no newtype, so `FnId` and `TypeId` are the same type and can be mixed up silently; a
-struct wrapper (`ast.NodeId { i: u32 }`) loses `==` (ergonomics #12, typed ids; also 8zb item 4, text pools typed
-apart).
+*Awkward today:* charmc's ids are still `u32` aliases, so `FnId` and `TypeId` can be mixed up silently.  Since
+phase 11k the language has the fix -- `pub const FnId = distinct u32` keeps `==`, `<` and `Map` keys and makes a
+`TypeId` argument T057 (D-1700) -- and 11l migrates charmc's ids to it (rewrite this rule then).
 
 ### D6. Carry bounds in `Range` types instead of re-checking
 
