@@ -311,7 +311,7 @@ class GitFetchTests(GitCase):
         g, diags = self.resolve_deps()
         self.assertEqual([c for c, _ in codes(diags)], ["D009"])
         self.assertIn("different content hash", diags.items[0].message)
-        self.assertIn("charmc update gl", diags.items[0].help)
+        self.assertIn("charmi update gl", diags.items[0].help)
 
     def test_reserved_and_overlong_names_are_refused(self):
         cases = [(".charmi-pkg", "reserves"), (".charmi-pkg/x", "reserves"), (".CHARMI-PKG", "reserves"),
@@ -397,7 +397,7 @@ class GitFetchTests(GitCase):
         self.app_with(repo)
         g, diags = self.resolve_deps()
         self.assertEqual([c for c, _ in codes(diags)], ["D009"])
-        self.assertIn("charmc fetch", diags.items[0].help)
+        self.assertIn("charmi fetch", diags.items[0].help)
         self.assertEqual(diags.items[0].span.line, 6)
         self.resolve_deps(mode="fetch")
         g, diags = self.resolve_deps()

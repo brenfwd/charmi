@@ -30,8 +30,10 @@ import std.str
 import std.testing
 import targets
 import testrun
+import sys
+import usage.usage_line
+import usage.usage_of
 import usage.OVERVIEW
-import usage.USAGE
 import usage.VERSION
 import variants
 
@@ -118,6 +120,10 @@ pub const CliArgs = linear struct {
     pie: ?bool,
     /// `--openssl DIR` (D-459).
     openssl: ?Arg,
+    /// `-q`: no status lines; `-v`: status lines also when stderr is not a
+    /// terminal (D-2023).
+    quiet: bool,
+    verbose: bool,
 
     pub fn init(alloc: mem.Allocator) CliArgs {
         CliArgs {
@@ -166,6 +172,8 @@ pub const CliArgs = linear struct {
             c_malloc: project.CMalloc.Unset,
             pie: None,
             openssl: None,
+            quiet: false,
+            verbose: false,
         }
     }
 
@@ -190,6 +198,17 @@ pub const CliArgs = linear struct {
 
 /// The outcome of parsing: go on, or a usage error (its message).
 pub const Parsed = enum { Fine, Usage(Text) }
+
+/// What a command builds, for its paths and status lines (D-2019, D-2023):
+/// a package's `[package] name` and `version` and its `target/` path, or
+/// for a FILE all empty (the name is then FILE's stem).
+const Unit = struct {
+    name: []u8,
+    version: []u8,
+    target: []u8,
+
+    fn file() Unit { Unit { name: "", version: "", target: "" } }
+}
 
 fn starts(a: []u8, p: []u8) bool { mem.starts_with(u8, a, p) }
 
@@ -447,6 +466,10 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             if empty(p) { return usage(ds, "`--emit-obj` needs a path") }
         } else if x == "--no-cache" {
             a.no_cache = true
+        } else if x == "-q" or x == "--quiet" {
+            a.quiet = true
+        } else if x == "-v" or x == "--verbose" {
+            a.verbose = true
         } else if x == "--dump-cir" {
             a.dump_cir = true
         } else if x == "--dump-cir=lowered" {
@@ -926,12 +949,22 @@ pub const Out = linear struct {
     }
 }
 
-// The usage error `msg`: `error: MSG`, a blank line, the usage text; 2.
-fn usage_error(ds: &Diagnostics, msg: Text, out: &mut Out) Abort!u8 {
+// The usage error `msg` of `cmd`: `error: MSG`, a blank line, the
+// command's usage line and where its options are (D-2023); 2.
+fn usage_error(ds: &Diagnostics, msg: Text, cmd: []u8, out: &mut Out) Abort!u8 {
     diagnostics.add(&mut out.stderr, "error: ")?
     diagnostics.add(&mut out.stderr, ds.get_text(msg))?
     diagnostics.add(&mut out.stderr, "\n\n")?
-    diagnostics.add(&mut out.stderr, USAGE)?
+    usage_hint(cmd, &mut out.stderr)
+}
+
+/// `usage: charmi CMD ...` and `run `charmi help CMD` for its options`
+/// (build, run, check, test); 2.
+pub fn usage_hint(cmd: []u8, o: &mut List(u8)) Abort!u8 {
+    diagnostics.add(o, usage_line(usage_of(cmd)))?
+    diagnostics.add(o, "run `charmi help ")?
+    diagnostics.add(o, cmd)?
+    diagnostics.add(o, "` for its options\n")?
     Ok(2)
 }
 
@@ -1030,7 +1063,7 @@ fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
 fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let c = arg(argv, 1)
     if c == "build" or c == "run" or c == "check" or c == "test" {
-        diagnostics.add(&mut out.stdout, USAGE)?
+        diagnostics.add(&mut out.stdout, usage_of(c))?
         return Ok(0)
     }
     if c == "new" or c == "init" {
@@ -1091,15 +1124,15 @@ fn run_args(
 ) Abort!u8 {
     match parse_args(argv, a, ds)? {
         Parsed.Fine => {},
-        Parsed.Usage(m) => return usage_error(ds, m, out),
+        Parsed.Usage(m) => return usage_error(ds, m, command(a), out),
     }
     if a.help {
-        diagnostics.add(&mut out.stdout, USAGE)?
+        diagnostics.add(&mut out.stdout, usage_of(command(a)))?
         return Ok(0)
     }
     match check_search_dirs(env, argv, a, ds)? {
         Parsed.Fine => {},
-        Parsed.Usage(m) => return usage_error(ds, m, out),
+        Parsed.Usage(m) => return usage_error(ds, m, command(a), out),
     }
     let short = error_format(argv, a) == "short"
     if is(a, "test") {
@@ -1110,7 +1143,7 @@ fn run_args(
     }
     if a.files.len() == 1 {
         let r = a.files.get(0) ?? return Err(Abort.Internal)
-        return run_file(env, argv, a, val(argv, *r), "", "", short, ds, out)
+        return run_file(env, argv, a, val(argv, *r), &Unit.file(), short, ds, out)
     }
     var status: u8 = 0
     var k: usize = 0
@@ -1128,7 +1161,7 @@ fn run_args(
         }
         // Each file's diagnostics are its own (charmi0 makes a sink per file).
         var fds = Diagnostics.init(ds.alloc())
-        let got = run_file(env, argv, a, path, "", "", short, &mut fds, out)
+        let got = run_file(env, argv, a, path, &Unit.file(), short, &mut fds, out)
         ds.add_cache_counts(&fds.log.counts)
         fds.deinit()
         let st = got?
@@ -1156,10 +1189,11 @@ fn run_package(
             diagnostics.add(&mut out.stderr, command(a))?
             diagnostics.add(
                 &mut out.stderr,
-                "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n\n",
+                "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n  = help: make one with `charmi new NAME`, or name a file: `charmi ",
             )?
-            diagnostics.add(&mut out.stderr, USAGE)?
-            return Ok(2)
+            diagnostics.add(&mut out.stderr, command(a))?
+            diagnostics.add(&mut out.stderr, " FILE.charmi`\n\n")?
+            return usage_hint(command(a), &mut out.stderr)
         },
     }
     // The entry is looked up with diagnostics of its own: the driver reads
@@ -1182,13 +1216,16 @@ fn run_package(
     defer entry.deinit()
     var pkg_name = List(u8).init(ds.alloc())
     defer pkg_name.deinit()
+    var pkg_version = List(u8).init(ds.alloc())
+    defer pkg_version.deinit()
     var failed = true
     if project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)? is Some(mi) and
         pre.error_count() == 0 {
         let none: [0]Text = []
         project.make_search_path(&mut pre, Some(mi), &mut sp, "", &none)?
-        if sp.manifests.get(mi as usize) is Some(m) and m.name is Some(n) {
-            pkg_name.extend_from_slice(pre.get_text(n))?
+        if sp.manifests.get(mi as usize) is Some(m) {
+            if m.name is Some(n) { pkg_name.extend_from_slice(pre.get_text(n))? }
+            if m.version is Some(v) { pkg_version.extend_from_slice(pre.get_text(v))? }
         }
         let (ok, t) = project.entry_module_file(env, &mut pre, &sp)?
         if ok {
@@ -1216,17 +1253,12 @@ fn run_package(
     var pkg_out = List(u8).init(ds.alloc())
     defer pkg_out.deinit()
     target_path(argv, a, ds.get_text(mpath), pkg_name.as_slice(), &mut pkg_out)?
-    let r = run_file(
-        env,
-        argv,
-        a,
-        entry.as_slice(),
-        pkg_name.as_slice(),
-        pkg_out.as_slice(),
-        short,
-        ds,
-        out,
-    )
+    let unit = Unit {
+        name: pkg_name.as_slice(),
+        version: pkg_version.as_slice(),
+        target: pkg_out.as_slice(),
+    }
+    let r = run_file(env, argv, a, entry.as_slice(), &unit, short, ds, out)
     r
 }
 
@@ -1278,8 +1310,7 @@ fn run_file(
     argv: &List([]u8),
     a: &CliArgs,
     path: []u8,
-    package_name: []u8,
-    pkg_out: []u8,
+    unit: &Unit,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
@@ -1306,17 +1337,17 @@ fn run_file(
             &opts,
             vt,
             dir,
-            output_stem(path, package_name),
+            output_stem(path, unit.name),
             short,
             ds,
         )
         return st
     }
     if is(a, "build") {
-        return cmd_build(env, argv, a, path, package_name, pkg_out, short, ds, out)
+        return cmd_build(env, argv, a, path, unit, short, ds, out)
     }
-    if is(a, "run") { return cmd_run(env, argv, a, path, package_name, short, ds, out) }
-    cmd_check(env, argv, a, path, short, ds, out)
+    if is(a, "run") { return cmd_run(env, argv, a, path, unit, short, ds, out) }
+    cmd_check(env, argv, a, path, unit, short, ds, out)
 }
 
 /// The default executable name: the package's name when built without
@@ -1371,11 +1402,12 @@ fn cmd_check(
     argv: &List([]u8),
     a: &CliArgs,
     path: []u8,
+    unit: &Unit,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
-    let ok = compile_with(env, argv, a, path, None, None, true, short, ds, out)?
+    let ok = compile_with(env, argv, a, path, unit, None, None, true, short, ds, out)?
     let status = ds.exit_status()
     if status == 0 and not ok { return Ok(2) }
     Ok(status)
@@ -1386,8 +1418,7 @@ fn cmd_build(
     argv: &List([]u8),
     a: &CliArgs,
     path: []u8,
-    package_name: []u8,
-    pkg_out: []u8,
+    unit: &Unit,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
@@ -1396,7 +1427,7 @@ fn cmd_build(
     errdefer emit.deinit()
     var output = List(u8).init(ds.alloc())
     errdefer output.deinit()
-    let stem = output_stem(path, package_name)
+    let stem = output_stem(path, unit.name)
     var given_out = false
     if a.output is Some(o) {
         add_or(&mut output, val(argv, o))?
@@ -1414,7 +1445,7 @@ fn cmd_build(
             }
         }
         let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
-        let ok = compile_with(env, argv, a, path, None, ep, false, short, ds, out)?
+        let ok = compile_with(env, argv, a, path, unit, None, ep, false, short, ds, out)?
         emit.deinit()
         output.deinit()
         let st = ds.exit_status()
@@ -1423,9 +1454,9 @@ fn cmd_build(
     }
     if not given_out {
         // A package's executable goes to target/<profile>/ (D-2019), a FILE's to ./<stem>.
-        if pkg_out.len > 0 {
-            make_parent_dirs(env, pkg_out)
-            add_or(&mut output, pkg_out)?
+        if unit.target.len > 0 {
+            make_parent_dirs(env, unit.target)
+            add_or(&mut output, unit.target)?
         } else {
             add_or(&mut output, stem)?
         }
@@ -1440,7 +1471,7 @@ fn cmd_build(
         }
     }
     let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
-    let ok = compile_with(env, argv, a, path, Some(output.as_slice()), ep, false, short, ds, out)?
+    let ok = compile_with(env, argv, a, path, unit, Some(output.as_slice()), ep, false, short, ds, out)?
     emit.deinit()
     output.deinit()
     let st = ds.exit_status()
@@ -1464,12 +1495,12 @@ fn cmd_run(
     argv: &List([]u8),
     a: &CliArgs,
     path: []u8,
-    package_name: []u8,
+    unit: &Unit,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
-    let stem = output_stem(path, package_name)
+    let stem = output_stem(path, unit.name)
     var emit = List(u8).init(ds.alloc())
     defer emit.deinit()
     if a.emit_llvm {
@@ -1504,10 +1535,11 @@ fn cmd_run(
         },
     }
     let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
-    let ok = compile_with(env, argv, a, path, Some(exe.as_slice()), ep, false, short, ds, out)?
+    let ok = compile_with(env, argv, a, path, unit, Some(exe.as_slice()), ep, false, short, ds, out)?
     var status = ds.exit_status()
     if status == 0 and not ok { status = 2 }
     if status == 0 {
+        if shows_status(a) { status_line(&mut out.stderr, "Running", output_stem(path, unit.name), "")? }
         // The compiler's output first, then the program's (charmi0 flushes).
         _ = env.stdout().print(out.stdout.as_slice())
         _ = env.stderr().print(out.stderr.as_slice())
@@ -1542,6 +1574,7 @@ fn compile_with(
     argv: &List([]u8),
     a: &CliArgs,
     path: []u8,
+    unit: &Unit,
     output: ?[]u8,
     emit_llvm_path: ?[]u8,
     check_only: bool,
@@ -1549,6 +1582,8 @@ fn compile_with(
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!bool {
+    let t0 = env.clock().now()
+    let hits_before = ds.log.counts[diagnostics.BUILD_HITS]
     var las = List([]u8).init(ds.alloc())
     defer las.deinit()
     words_of(argv, &a.link_arg_list, &mut las)?
@@ -1595,8 +1630,101 @@ fn compile_with(
     // TEMP(8x): `--dump-cir` (cir.format_program of the checked program)
     // needs the driver's Result; only `--dump-cir=lowered` is printed.
     dumped.deinit()
+    let status = shows_status(a)
+    if status and ds.log.counts[diagnostics.BUILD_HITS] == hits_before {
+        // Not a whole-compile cache hit: Cargo's `Compiling`, before the
+        // compile's diagnostics.
+        compiling_line(path, unit, &mut out.stderr)?
+    }
     print_diagnostics(ds, short, out)?
+    if status and ok and ds.exit_status() == 0 {
+        finished_line(env, a, output, phases.elapsed_ns(env, t0), &mut out.stderr)?
+    }
     Ok(ok)
+}
+
+// -- status lines (D-2023) ------------------------------------------------------
+
+// The width the verbs are right-aligned to (Cargo's 12).
+const VERB_WIDTH: usize = 12
+
+/// Status lines are written: not `-q`, and stderr is a terminal or `-v`;
+/// so piped output (tests, the corpus) is the same hit or miss (spec 8.7).
+fn shows_status(a: &CliArgs) bool { not a.quiet and (a.verbose or sys.is_terminal(2)) }
+
+// `   VERB WHAT REST`, the verb right-aligned.
+fn status_line(o: &mut List(u8), verb: []u8, what: []u8, rest: []u8) Abort!void {
+    var k = verb.len
+    while k < VERB_WIDTH {
+        diagnostics.add(o, " ")?
+        k += 1
+    }
+    diagnostics.add(o, verb)?
+    diagnostics.add(o, " ")?
+    diagnostics.add(o, what)?
+    diagnostics.add(o, rest)?
+    diagnostics.add(o, "\n")
+}
+
+// `Compiling kv v0.1.0` (a package), `Compiling hello (hello.charmi)` (a FILE).
+fn compiling_line(path: []u8, unit: &Unit, o: &mut List(u8)) Abort!void {
+    var rest = List(u8).init(heap.page())
+    defer rest.deinit()
+    if unit.name.len > 0 {
+        if unit.version.len > 0 {
+            add_or(&mut rest, " v")?
+            add_or(&mut rest, unit.version)?
+        }
+    } else {
+        add_or(&mut rest, " (")?
+        add_or(&mut rest, path)?
+        add_or(&mut rest, ")")?
+    }
+    status_line(o, "Compiling", output_stem(path, unit.name), rest.as_slice())
+}
+
+// `Finished dev [-O0] target/dev/kv in 1.24s` (build), `Finished dev [-O0 -g] in 0.31s`
+// (run), `Finished check in 0.12s`.
+fn finished_line(env: &Env, a: &CliArgs, output: ?[]u8, ns: u64, o: &mut List(u8)) Abort!void {
+    var rest = List(u8).init(heap.page())
+    defer rest.deinit()
+    if is(a, "check") {
+        add_or(&mut rest, "check")?
+    } else {
+        add_or(&mut rest, profile_dir(a.opt_level))?
+        add_or(&mut rest, if a.opt_level == 2 { " [-O2" } else if a.opt_level == 4 { " [-Os" } else { " [-O0" })?
+        add_or(&mut rest, if a.debug { " -g]" } else { "]" })?
+        if is(a, "build") and output is Some(p) {
+            add_or(&mut rest, " ")?
+            add_or(&mut rest, relative_to_cwd(env, p))?
+        }
+    }
+    add_or(&mut rest, " in ")?
+    seconds(ns, &mut rest)?
+    status_line(o, "Finished", rest.as_slice(), "")
+}
+
+// `p` without the working directory's prefix (`target/dev/kv`, not `/home/.../kv/target/dev/kv`).
+fn relative_to_cwd(env: &Env, p: []u8) []u8 {
+    var cwd = List(u8).init(heap.page())
+    defer cwd.deinit()
+    if not sys.cwd_into(&mut cwd) { return p }
+    let c = cwd.as_slice()
+    if c.len > 0 and p.len > c.len + 1 and mem.starts_with(u8, p, c) and p.get(c.len) is Some(ch) and *ch == 47 {
+        return p.slice(c.len + 1, p.len) ?? p
+    }
+    p
+}
+
+// `ns` as seconds with two decimals: `1.24s`.
+fn seconds(ns: u64, o: &mut List(u8)) Abort!void {
+    let cs = ns / 10000000
+    var whole: [20]u8 = [0u8] ** 20
+    add_or(o, str.fmt_u64(&mut whole, cs / 100))?
+    add_or(o, if cs % 100 < 10 { ".0" } else { "." })?
+    var frac: [20]u8 = [0u8] ** 20
+    add_or(o, str.fmt_u64(&mut frac, cs % 100))?
+    add_or(o, "s")
 }
 
 fn print_diagnostics(ds: &mut Diagnostics, short: bool, out: &mut Out) Abort!void {
@@ -1673,12 +1801,15 @@ fn cmd_test(
         variant_links: vlinks.as_slice(),
         live: true,
     }
+    var hint = List(u8).init(ds.alloc())
+    defer hint.deinit()
+    let _ = usage_hint("test", &mut hint)?
     let r = testrun.run_tests(
         env,
         &ta,
         files.as_slice(),
         stdlib,
-        USAGE,
+        hint.as_slice(),
         ds,
         &mut out.stdout,
         &mut out.stderr,

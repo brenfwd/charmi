@@ -188,7 +188,7 @@ class CommandTests(GitCase):
         xdg = os.path.join(self.root, "xdg2")
         r = self.run_cli("fetch", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmc", "pkg", "git", "db")))
+        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi", "pkg", "git", "db")))
         r = self.run_cli("run", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 6, r.stderr)
         r = self.run_cli("update", "gl", "--offline", "--package-cache", self.cache)

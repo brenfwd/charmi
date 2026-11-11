@@ -720,13 +720,13 @@ class InteractionTests(unittest.TestCase):
         # `cache clean` leaves the package cache: the build still resolves offline.
         c = lab.charmi(["cache", "clean"], cwd=app)
         self.assertEqual(c.rc, 0, c.err)
-        self.assertTrue(os.path.isdir(os.path.join(lab.xdg, "charmc", "pkg")))
+        self.assertTrue(os.path.isdir(os.path.join(lab.xdg, "charmi", "pkg")))
         after = lab.build(cwd=app)
         self.assertEqual((after.rc, after.program), (0, "0\n10\n"), after.err)
         self.assertEqual(hits(after), (0, 1))
         # A corrupted checkout (a file of the cache edited) is D009, never a stale hit.
         found = 0
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", "pkg")):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi", "pkg")):
             if "g.charmi" in names:
                 src = os.path.join(dirpath, "g.charmi")
                 os.chmod(dirpath, 0o755)
@@ -840,7 +840,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([r.rc for r in results], [0, 0])
         self.assertEqual(results[0].err, results[1].err)
         left = []
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc")):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi")):
             left += [n for n in names if n.startswith(".tmp-")]
         self.assertEqual(left, [])
         # The same command hits (lab.build() adds --emit-llvm: an entry stored without it has no module text).
@@ -850,19 +850,19 @@ class StoreTests(unittest.TestCase):
         lab = Lab(self)
         lab.build()
         d = lab.charmi(["cache", "dir"])
-        self.assertEqual(d.out.strip(), os.path.join(lab.xdg, "charmc"))
+        self.assertEqual(d.out.strip(), os.path.join(lab.xdg, "charmi"))
         st = lab.charmi(["cache", "stats"])
         self.assertEqual(st.rc, 0)
         for ns in ("ast", "check", "obj", "build", "std-ast", "pkg"):
             self.assertIn(ns, st.out)
         # Entries of the old std-ast layout and a package cache.
-        os.makedirs(os.path.join(lab.xdg, "charmc", "std-ast"))
-        os.makedirs(os.path.join(lab.xdg, "charmc", "pkg", "git"))
-        lab.write({"xdg/charmi0/std-ast/x.pickle": "x", "xdg/charmc/pkg/git/keep": "keep"})
+        os.makedirs(os.path.join(lab.xdg, "charmi", "std-ast"))
+        os.makedirs(os.path.join(lab.xdg, "charmi", "pkg", "git"))
+        lab.write({"xdg/charmi0/std-ast/x.pickle": "x", "xdg/charmi/pkg/git/keep": "keep"})
         c = lab.charmi(["cache", "clean"])
         self.assertEqual(c.rc, 0)
-        self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmc", "pkg", "git")), ["keep"])
-        self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmc", "std-ast")))
+        self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmi", "pkg", "git")), ["keep"])
+        self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmi", "std-ast")))
         for ns in ("ast", "obj", "build"):
             self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmc", ns)))
         self.assertEqual(hits(lab.build()), (0, 1))
@@ -884,7 +884,7 @@ class StoreTests(unittest.TestCase):
     def test_a_cache_directory_with_open_permissions_is_made_private(self) -> None:
         lab = Lab(self)
         lab.build()
-        top = os.path.join(lab.xdg, "charmc")
+        top = os.path.join(lab.xdg, "charmi")
         os.chmod(top, 0o777)
         r = lab.build()
         self.assertEqual(hits(r), (1, 0))
@@ -900,7 +900,7 @@ class StoreTests(unittest.TestCase):
             os.chmod(target, mode)
             shutil.rmtree(lab.xdg, ignore_errors=True)
             os.makedirs(lab.xdg)
-            os.symlink(target, os.path.join(lab.xdg, "charmc"))
+            os.symlink(target, os.path.join(lab.xdg, "charmi"))
             first = lab.build()
             second = lab.build()
             self.assertEqual(os.stat(target).st_mode & 0o777, mode)
@@ -912,7 +912,7 @@ class StoreTests(unittest.TestCase):
     def test_directories_are_private(self) -> None:
         lab = Lab(self)
         lab.build()
-        top = os.path.join(lab.xdg, "charmc")
+        top = os.path.join(lab.xdg, "charmi")
         for dirpath, dirs, _names in os.walk(top):
             for d in dirs:
                 self.assertEqual(os.stat(os.path.join(dirpath, d)).st_mode & 0o077, 0, os.path.join(dirpath, d))

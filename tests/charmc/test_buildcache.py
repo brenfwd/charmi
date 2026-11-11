@@ -18,7 +18,7 @@ private ``XDG_CACHE_HOME``.
   another directory hits, and no entry holds an absolute path, the user
   name or $HOME.
 
-Entries are ``$XDG_CACHE_HOME/charmc/<ns>/<xx>/<key>.entry``.  Whether a
+Entries are ``$XDG_CACHE_HOME/charmi/<ns>/<xx>/<key>.entry``.  Whether a
 compile hit is judged by ``cache_outcome`` alone (an entry created or
 replaced is a miss; see there), so it is one place to change when charmc
 reports hits itself.  The module is skipped when the compiler stores no
@@ -160,7 +160,7 @@ def entries(xdg: str, namespaces: tuple[str, ...] = NAMESPACES) -> dict[str, tup
                 if f.endswith(".entry"):
                     p = os.path.join(dirpath, f)
                     st = os.stat(p)
-                    out[os.path.relpath(p, os.path.join(xdg, "charmc"))] = (st.st_ino, st.st_size, st.st_mtime_ns)
+                    out[os.path.relpath(p, os.path.join(xdg, "charmi"))] = (st.st_ino, st.st_size, st.st_mtime_ns)
     return out
 
 
@@ -320,7 +320,7 @@ def setUpModule() -> None:
         if p.returncode != 0:
             raise RuntimeError(f"the probe build failed ({p.returncode}):\n{p.stderr.decode()}")
         if not entries(env["XDG_CACHE_HOME"]):
-            no_cache("a build stored no entry below $XDG_CACHE_HOME/charmc/{obj,build}")
+            no_cache("a build stored no entry below $XDG_CACHE_HOME/charmi/{obj,build}")
     finally:
         shutil.rmtree(tmp, True)
 
@@ -861,7 +861,7 @@ class PhaseTimesTests(CacheCase):
 class CacheCommandTests(CacheCase):
     def test_dir(self) -> None:
         r = self.run_charmc(["cache", "dir"])
-        self.assertEqual((r.status, r.stdout.decode()), (0, os.path.join(self.xdg, "charmc") + "\n"), r.show())
+        self.assertEqual((r.status, r.stdout.decode()), (0, os.path.join(self.xdg, "charmi") + "\n"), r.show())
 
     def test_stats(self) -> None:
         args, outs = self.build_args()
@@ -870,7 +870,7 @@ class CacheCommandTests(CacheCase):
         self.assertEqual(r.status, 0, r.show())
         lines = {ln.split()[0]: ln.split() for ln in r.stdout.decode().splitlines() if ln.split()}
         self.assertIn("cache", lines, r.show())
-        self.assertIn(os.path.join(self.xdg, "charmc"), r.stdout.decode())
+        self.assertIn(os.path.join(self.xdg, "charmi"), r.stdout.decode())
         for ns in NAMESPACES:
             want = entries(self.xdg, (ns,))
             self.assertIn(ns, lines, r.show())
@@ -882,7 +882,7 @@ class CacheCommandTests(CacheCase):
         self.run_charmc(args, outs)
         n = len(entries(self.xdg))
         self.assertGreater(n, 0)
-        marker = os.path.join(self.xdg, "charmc", "pkg", "marker")
+        marker = os.path.join(self.xdg, "charmi", "pkg", "marker")
         write(marker, "kept")
         r = self.run_charmc(["cache", "clean"])
         self.assertEqual(r.status, 0, r.show())

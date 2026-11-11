@@ -168,7 +168,7 @@ class CliTests(Tmp):
     def test_usage(self) -> None:
         r = run(["--help"], self.dir)
         self.assertEqual(r.returncode, 0)
-        self.assertTrue(r.stdout.startswith("usage: charmc fmt [--check]"))
+        self.assertTrue(r.stdout.startswith("usage: charmi fmt [--check]"))
         self.write("a.charmi", UGLY)
         r = run(["-", "a.charmi"], self.dir, UGLY)
         self.assertEqual(r.returncode, 2)
