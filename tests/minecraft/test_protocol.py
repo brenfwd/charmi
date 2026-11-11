@@ -15,7 +15,6 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 import unittest
 import urllib.parse
 
@@ -129,11 +128,12 @@ class FakeSession:
     `hasJoined` (GET, the server's side) answers 200 with a profile when it
     matches, else 204."""
 
-    def __init__(self, delay=0.0, props=None):
+    def __init__(self, hold=False, props=None):
         self.joined = {}
         self.queries = []
         self.asked = threading.Event()  # set by the first hasJoined query
-        self.delay = delay
+        self.hold = hold  # `hasJoined` is not answered until close()
+        self.release = threading.Event()
         if props is None:
             props = [{"name": "textures", "value": "dGV4dHVyZXM=", "signature": "c2ln"}]
         self.props = props
@@ -157,8 +157,9 @@ class FakeSession:
                 sid = q.get("serverId", [""])[0]
                 fake.queries.append((url.path, name, sid))
                 fake.asked.set()
-                if fake.delay:
-                    time.sleep(fake.delay)
+                if fake.hold:
+                    fake.release.wait(60)  # hang guard: close() sets it; the asker is long gone
+                    return
                 if url.path == "/session/minecraft/hasJoined" and fake.joined.get(name) == sid:
                     body = json.dumps({
                         "id": "069a79f444e94726a5befca90e38aaf5",
@@ -187,6 +188,7 @@ class FakeSession:
         urllib.request.urlopen(req, timeout=5).read()
 
     def close(self):
+        self.release.set()
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -234,7 +236,7 @@ class OnlineLoginTest(unittest.TestCase):
 @unittest.skipIf(shutil.which("curl") is None, "online mode runs `curl`, which is not on PATH")
 class StopDuringSessionCheckTest(unittest.TestCase):
     def test_stop_kills_the_check(self):
-        fake = FakeSession(delay=5.0)
+        fake = FakeSession(hold=True)
         try:
             with _build.Server("--online", "--session-url", fake.url) as s:
                 result = {}
@@ -278,7 +280,7 @@ class SessionReplyTest(unittest.TestCase):
 
     def test_login_timeout_during_the_check(self):
         # 6.1a review #2: the deadline passing mid-check gave "Server closed".
-        fake = FakeSession(delay=5.0)
+        fake = FakeSession(hold=True)
         try:
             with _build.Server("--online", "--session-url", fake.url, "--login-timeout-ms", "1000") as s:
                 with self.assertRaises(Disconnected) as cm:
