@@ -305,7 +305,7 @@ class DependencyTests(FeatureTest):
         r = self.charmi("check", "-v", cwd=pkg)
         self.assertIn("Features app [default, fast], util (off)\n", r.stderr)
         r = self.charmi("check", "-v", "--features", "tls", cwd=pkg)
-        self.assertIn("Features app [default, fast, tls], util []\n", r.stderr)
+        self.assertIn("Features app [default, fast, tls], util [default]\n", r.stderr)
         r = self.charmi("check", cwd=pkg)
         self.assertNotIn("Features", r.stderr)
 
