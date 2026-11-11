@@ -24,7 +24,8 @@
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
 out=build/chain
-level=O2
+default_level=O2
+level=$default_level
 link_level=O2
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -174,6 +175,6 @@ else
     ls -1dt "$out"/head/*/ 2>/dev/null | tail -n +4 | xargs rm -rf
 fi
 # build/bin/charmi and build/bin/charmc: stable links to HEAD's binary for PATH (one program under both names,
-# D-2018; std is found through the link's target)
-[ "$level" != O0 ] || { mkdir -p "$ROOT/build/bin" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmi" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmc"; } || true
+# D-2018; std is found through the link's target), for a build at the default level
+[ "$level" != "$default_level" ] || { mkdir -p "$ROOT/build/bin" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmi" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmc"; } || true
 echo "chain: HEAD charmc $h/charmc"
