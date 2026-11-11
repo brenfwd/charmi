@@ -778,8 +778,8 @@ class PhaseTimesTests(CacheCase):
 
     def test_imported_modules_count_as_parse_not_resolve(self) -> None:
         cold = self.times(["check", "src/main.charmi"])
-        # main, util, helper and the std modules they import
-        self.assertGreater(cold["counters"].get("parsed_files", 0), 3, cold)
+        # main, util (src/) and helper (extra/); the package imports no std module
+        self.assertEqual(cold["counters"].get("parsed_files"), 3, cold)
         self.assertEqual(cold["counters"].get("build_misses"), 1, cold)
         stages = cold["stages"]
         self.assertGreater(stages["stage_parse"], 0.0, cold)
