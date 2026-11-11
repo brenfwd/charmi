@@ -7,6 +7,7 @@ CHARMI_BOOTSTRAP_LINK= passes no LLVM link words."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -261,6 +262,23 @@ class BootstrapChainTests(unittest.TestCase):
         self.assertEqual(refs[0], "charmi0-seed-1")
         for r in refs[1:]:
             self.assertRegex(r, r"^charmc-seed-[0-9]+$")
+
+    def test_the_wasm_seed_is_the_last_link(self) -> None:
+        # D-2029: a new construct refreshes the wasm seed instead of cutting a link, so the seed's commit comes at or
+        # after the chain's last tag; scripts/bootstrap_chain.sh then builds it as the last link and the wasm route
+        # builds no link after it.
+        with open(os.path.join(ROOT, "bootstrap", "chain.txt")) as f:
+            last = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")][-1]
+        with open(os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")) as f:
+            commit = re.search(r"(?m)^commit ([0-9a-f]{40})$", f.read()).group(1)
+        lsha = subprocess.run(["git", "rev-parse", "-q", "--verify", last + "^{commit}"], cwd=ROOT,
+                              capture_output=True, text=True).stdout.strip()
+        if not lsha or subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], cwd=ROOT,
+                                      capture_output=True).returncode != 0:
+            self.skipTest("no git history with the chain's last link or the seed's commit")
+        p = subprocess.run(["git", "merge-base", "--is-ancestor", lsha, commit], cwd=ROOT)
+        self.assertEqual(p.returncode, 0, f"the chain's last link {last} comes after the wasm seed's commit "
+                         f"{commit[:12]}: refresh the seed instead of cutting a link (docs/bootstrap.md)")
 
     def test_usage(self) -> None:
         p = subprocess.run(["sh", self.CHAIN, "--bogus"], capture_output=True, text=True, timeout=30)

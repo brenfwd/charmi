@@ -33,9 +33,11 @@
 #
 # The chain audit (D-1951), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
 # from the wasm route (tests/charmc/wasm_build.py); this run also builds it through the Python-rooted chain
-# (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt) and fails as `chain-audit` unless
-# the two are byte-identical.  It is not bisected: a failure means a chain link no longer builds HEAD, or the
-# wasm seed's commit and the chain's last link compile HEAD differently (docs/bootstrap.md "The chain").
+# (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt, then the wasm seed's commit when it
+# comes after them, D-2029) and fails as `chain-audit` unless the two are byte-identical.  It is not bisected: a
+# failure means the Python seed no longer reaches the wasm seed's commit through the links (a refresh that should
+# have tagged the outgoing seed's commit, docs/bootstrap.md "Refreshing the seed"), or the two routes' builds of
+# the seed's commit compile HEAD differently (docs/bootstrap.md "The chain").
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
 # a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting -- and a bisect yields

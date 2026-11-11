@@ -83,6 +83,34 @@ def manifest_sha() -> str:
     sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
 
 
+def manifest_commit() -> str:
+    with open(MANIFEST, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("commit "):
+                return line.split()[1]
+    return ""
+
+
+def git_ok(*args: str) -> bool:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True).returncode == 0
+
+
+def outgoing_needs_link(old: str) -> str:
+    """The chain's last tag when the outgoing seed's commit `old` comes after it, else "".
+
+    The audit chain (scripts/bootstrap_chain.sh) ends with the current seed's commit (D-2029); once the seed moves on,
+    the outgoing commit must stay in the chain as a tag, or the last tag may not build the new seed's commit."""
+    with open(os.path.join(ROOT, "bootstrap", "chain.txt"), encoding="utf-8") as f:
+        refs = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")]
+    if not old or not refs or not git_ok("cat-file", "-e", old + "^{commit}"):
+        return ""
+    last = subprocess.run(["git", "rev-parse", "-q", "--verify", refs[-1] + "^{commit}"], cwd=ROOT,
+                          capture_output=True, text=True).stdout.strip()
+    if last and last != old and git_ok("merge-base", "--is-ancestor", last, old):
+        return refs[-1]
+    return ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", action="store_true", help="compare a fresh build with the manifest")
@@ -114,6 +142,8 @@ def main() -> int:
             print("wasm_seed: charmc/ or std/ has uncommitted changes: commit them first", file=sys.stderr)
             return 1
         commit = head_commit()
+        old = manifest_commit()
+        last = outgoing_needs_link(old) if old != commit else ""
         with open(wasm, "rb") as f:
             data = f.read()
         # mtime 0 and no file name: the same module gives the same .gz with the same gzip.
@@ -132,6 +162,10 @@ def main() -> int:
                     f"flags {' '.join(FLAGS)}\n")
         print(f"wasm_seed: wrote {os.path.relpath(SEED, ROOT)} ({os.path.getsize(SEED)} bytes; "
               f"{len(data)} uncompressed) and {os.path.relpath(MANIFEST, ROOT)}")
+        if last:
+            print(f"wasm_seed: the outgoing seed's commit {old[:12]} comes after the chain's last link {last}: "
+                  "tag it as the next charmc-seed-N, push the tag and append it to bootstrap/chain.txt in the same "
+                  "commit as the seed (docs/bootstrap.md \"Refreshing the seed\")", file=sys.stderr)
     return 0
 
 

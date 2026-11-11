@@ -10,7 +10,8 @@
 #   stage 1: clang compiles and links that IR with LLVM   -> OUT/stage1/charmc
 #            (cached by the seed's sha256, the host and LLVM: CACHE/<key>/charmc)
 #   links:   stage 1 builds each link of bootstrap/chain.txt after the seed's
-#            commit, each the next (cached by commit)      -> LINKS/<commit>-O2/charmc
+#            commit, each the next (cached by commit; normally none: the seed
+#            is refreshed instead, D-2029)                 -> LINKS/<commit>-O2/charmc
 #   head:    the last of them builds this tree's charmc   -> OUT/head/charmc
 #   stage 2: head builds charmc                            -> OUT/stage2/charmc
 #   stage 3: stage 2 builds charmc                         -> OUT/stage3/charmc
@@ -243,11 +244,13 @@ if [ "$stop" = 1 ]; then
     exit 0
 fi
 
-# -- links: the chain's links after the seed's commit (D-1951) -------------------
-# The seed cannot always be refreshed to the newest compiler: run as wasm32 it has 4 GiB of memory, and charmc-seed-41's
-# charmc needs more to compile itself (memory.grow refused at 3,931 MiB, 2026-11-11).  So stage 1 builds, in order,
-# each link of bootstrap/chain.txt whose commit comes after the seed's (the same tags as the chain, cached by commit
-# in LINKS/<commit>-O2/charmc: $CHARMI_WASM_LINKS or ~/.cache/charmi-chain/wasm-links), and the last builds HEAD.
+# -- links: the chain's links after the seed's commit (D-1951, D-2029) ------------
+# Since D-2029 (the seed fits wasm32's 4 GiB again after D-1964) a new construct in charmc/ or std/ refreshes the
+# seed instead of cutting a link, so no link comes after the seed's commit and this step builds nothing.  It stays
+# for a seed older than the chain's last link (a checkout of an older tree, or a link cut for the audit): stage 1
+# builds, in order, each link of bootstrap/chain.txt whose commit comes after the seed's (the same tags as the chain,
+# cached by commit in LINKS/<commit>-O2/charmc: $CHARMI_WASM_LINKS or ~/.cache/charmi-chain/wasm-links), and the last
+# builds HEAD.
 link_args=""
 for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
 prev=$out/stage1/charmc

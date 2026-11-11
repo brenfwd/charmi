@@ -24,10 +24,11 @@ stage 1, cached host-wide per seed in ~/.cache/charmi-chain/wasm-stage1, builds 
 host-wide by the tree's hash in ~/.cache/charmi-chain/wasm-head, so a tree another worktree built costs nothing)
 takes nothing when any worktree on the host already built the same tree, about 2.5 minutes for a new tree (one
 build of HEAD), and about 11-13 minutes cold (once per seed and host: the interpreted stage 0 about 6.5 minutes,
-stage 1 2 minutes, the links after the seed 0.5-2.5 minutes each, then HEAD; measured 2026-11-11 at load 8-20),
+stage 1 2 minutes, then HEAD; measured 2026-11-11 at load 8-20),
 2.7-3.0 GB per step; wrap it in `charmc-slot` (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones
 thrashed the slice on 2026-11-07).  The Python-rooted chain (`tests/charmc/build.py`: the seed tree's charmc, then
-each link of bootstrap/chain.txt, then HEAD) is the audit path, run daily by tools/master_ci.sh.  For compile errors
+each link of bootstrap/chain.txt, then the wasm seed's commit, then HEAD) is the audit path, run daily by
+tools/master_ci.sh.  For compile errors
 while editing charmc, run HEAD's charmc: `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi`
 (about 10 s and 1.4 GB, no LLVM link, no slot).
 
@@ -100,12 +101,13 @@ as a crash to investigate (check that log), not as "still running".
 charmc (charmc/src, written in Charmi) is self-hosting: stage 2 == stage 3 at -O0, -O2 and -g (docs/bootstrap.md).
 The Python compiler charmi0 is gone from HEAD; it lives at the tag `charmi0-seed-1`, the first link of the bootstrap
 chain (bootstrap/chain.txt).  There are no freeze rules any more: language work, new error codes and new language
-decisions go to charmc.  `charmc/` and `std/` stay in the language the last chain link accepts until a later link is
-cut (docs/bootstrap.md "The chain"); a change to a name, symbol or byte of charmc's own build needs a new link
-(tag `charmc-seed-N`, append it to bootstrap/chain.txt); the wasm route builds the links after its seed's commit,
-so both routes follow.  The planned rule -- refresh the wasm seed (`tools/wasm_seed.py`) instead of cutting a link
--- waits until the seed fits in wasm32's 4 GiB again (since charmc-seed-41 it does not: docs/backlog.md
-"wasmswitch", D-1951).  Compiler tests run `charmc` (tests/compiler.py).
+decisions go to charmc.  `charmc/` and `std/` stay in the language the wasm seed's commit (bootstrap/charmc.wasm.txt)
+accepts until the seed is refreshed (D-2029; docs/bootstrap.md "Refreshing the seed"): refresh the seed with
+`tools/wasm_seed.py`, do not cut a `charmc-seed-N` link.  A feature that charmc or std will use lands in two phases:
+phase A adds it to charmc without using it; the seed is refreshed on A's master commit (a seed commit on top of it,
+merged `--no-ff`, never squashed: the manifest's commit must stay in master's history); phase B uses it.  Links are
+cut only for the daily chain audit, and only by a refresh (`tools/wasm_seed.py` says when the outgoing seed's commit
+must be tagged).  Compiler tests run `charmc` (tests/compiler.py).
 
 ## Language features must be ergonomic (user, 2026-11-07)
 
