@@ -35,6 +35,9 @@
 // that is `Error.Buffered`.  No layer allocates past the frame it is given.
 
 import std.collections.List
+import std.compress.deflate
+import std.compress.inflate
+import std.compress.zlib
 import std.heap
 import std.io
 import std.mem
@@ -75,8 +78,18 @@ pub const Reject = enum {
     /// A value the layer rejects (a bad checksum, a bad tag), as the layer
     /// says.
     Invalid(i64),
-    /// The framer's error (a bad prefix, a frame over `max`).
+    /// The framer's (or the codec's) error: a bad prefix, a frame over `max`.
     Wire(wire.Error),
+    /// A size (`value`) under its minimum (`min`), e.g. a data length below
+    /// the compression threshold.
+    TooSmall(Floor),
+    /// A value the frame carries (`value`) that is not the one it
+    /// should be (`expected`), e.g. a declared size that is not the
+    /// inflated size.
+    Mismatch(Expect),
+    /// Compressed data that does not inflate (`InflateError`, the zlib or
+    /// deflate layer).
+    Inflate(inflate.InflateError),
     @from(mem.AllocError) OutOfMemory,
 }
 
@@ -84,6 +97,18 @@ pub const Reject = enum {
 pub const Limit = struct {
     pub value: u64,
     pub max: u64,
+}
+
+/// `value` against its minimum `min`.
+pub const Floor = struct {
+    pub value: u64,
+    pub min: u64,
+}
+
+/// `value` where `expected` was required.
+pub const Expect = struct {
+    pub value: u64,
+    pub expected: u64,
 }
 
 /// The layer (by name) and frame (counted from 0 per direction) of an error.
@@ -161,7 +186,25 @@ fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
         Reject.TooLarge(l) => fmt("size {} exceeds max {}", l.value, l.max).write_to(w),
         Reject.Invalid(v) => fmt("invalid value {}", v).write_to(w),
         Reject.Wire(e) => fmt("{}", e).write_to(w),
+        Reject.TooSmall(f) => fmt("size {} is below the minimum {}", f.value, f.min).write_to(w),
+        Reject.Mismatch(x) => fmt("size {}, expected {}", x.value, x.expected).write_to(w),
+        Reject.Inflate(e) => fmt("{}", inflate_text(e)).write_to(w),
         Reject.OutOfMemory => fmt("out of memory").write_to(w),
+    }
+}
+
+fn inflate_text(e: inflate.InflateError) []u8 {
+    match e {
+        inflate.InflateError.Truncated => "corrupt compressed data: the stream ends early",
+        inflate.InflateError.BadBlockType => "corrupt compressed data: bad block type",
+        inflate.InflateError.BadStoredLength => "corrupt compressed data: bad stored block length",
+        inflate.InflateError.BadCodeLengths => "corrupt compressed data: bad code lengths",
+        inflate.InflateError.BadSymbol => "corrupt compressed data: bad symbol",
+        inflate.InflateError.BadDistance => "corrupt compressed data: bad distance",
+        inflate.InflateError.BadHeader => "corrupt compressed data: bad header or bytes after the stream",
+        inflate.InflateError.ChecksumMismatch => "corrupt compressed data: checksum mismatch",
+        inflate.InflateError.LimitExceeded => "the data inflates past its limit",
+        inflate.InflateError.OutOfMemory => "out of memory inflating",
     }
 }
 
@@ -306,6 +349,305 @@ pub fn Switch(comptime L: type) type {
     }
 }
 
+/// The compression level `Zlib` and `Deflate` encode at (zlib's fast level, what
+/// Minecraft's server uses: D-1849).
+pub const COMPRESS_LEVEL: u8 = 1
+
+// The data-length prefix of Minecraft's compressed format: a VarInt.
+const LENGTH_PROTO = wire.Protocol {
+    endian: .Big,
+    varint: wire.VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767,
+}
+
+/// Per-frame zlib compression in Minecraft's data-length format (D-1849),
+/// a frame layer:
+///
+///     [data length: VarInt][zlib stream]     the frame inflates to `data length` bytes
+///     [0][bytes]                             a frame below `threshold`, not compressed
+///
+/// Writing compresses a frame of at least `threshold` bytes and leaves a
+/// smaller one as it is (behind a 0).  Reading checks the declared size against
+/// `threshold` (below it is `TooSmall`) and `inflate_max` (over it is `TooLarge`,
+/// before inflating), and inflates at most the declared size, so a zlib bomb costs
+/// at most `inflate_max` bytes; an inflated size other than the declared one is
+/// `Mismatch`.  There is no default `inflate_max`: decompression needs a bound.
+///
+///     pub z: pipe.Switch(pipe.Zlib)              // off until `enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })`
+pub const Zlib = struct {
+    pub const LEVEL: Level = Level.Frames
+    pub const NAME: []u8 = "zlib"
+    pub const NO_INIT: []u8 =
+        "`pipe.Zlib` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Zlib { threshold: 256, inflate_max: 8 * MiB }`, or put the layer in a `pipe.Switch(pipe.Zlib)` and `enable` it"
+    /// Frames of at least this many bytes are compressed.
+    pub threshold: usize,
+    /// The most a frame may inflate to (and be written as).
+    pub inflate_max: usize,
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        var r = wire.In { pos: 0 }
+        let body = frame.as_slice()
+        let declared = match r.varint("data length", body, i32, LENGTH_PROTO.varint) {
+            Ok(n) => n,
+            Err(e) => return Err(Reject.Wire(e)),
+        }
+        if declared < 0 {
+            return Err(Reject.Invalid(declared as i64))
+        }
+        let size = (declared as i64).bit_cast(u64) as usize
+        if size > self.inflate_max { return Err(too_large(size, self.inflate_max)) }
+        if size == 0 {
+            // Not compressed: the rest is the frame.
+            shift_down(frame.as_mut_slice(), r.pos)
+            frame.truncate(frame.len() -% r.pos)
+            if frame.len() > self.inflate_max {
+                return Err(too_large(frame.len(), self.inflate_max))
+            }
+            return Ok()
+        }
+        if size < self.threshold {
+            return Err(Reject.TooSmall(Floor { value: size as u64, min: self.threshold as u64 }))
+        }
+        var out = List(u8).init(frame.alloc)
+        let rest = r.rest(body)
+        let result = inflate_exact(rest, &mut out, size)
+        match result {
+            Ok(_) => {
+                mem.swap(List(u8), frame, &mut out)
+                out.deinit()
+                Ok()
+            },
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        let n = frame.len()
+        if n > self.inflate_max { return Err(too_large(n, self.inflate_max)) }
+        if n < self.threshold {
+            match frame.insert(0, 0) {
+                Ok(_) => return Ok(),
+                Err(_) => return Err(Reject.OutOfMemory),
+            }
+        }
+        var out = List(u8).init(frame.alloc)
+        let r = compress_into(&mut out, frame.as_slice())
+        match r {
+            Ok(_) => {
+                mem.swap(List(u8), frame, &mut out)
+                out.deinit()
+                Ok()
+            },
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+}
+
+// `out` = the VarInt length of `data`, then its zlib stream.
+fn compress_into(out: &mut List(u8), data: []u8) Reject!void {
+    var rest = data.len
+    loop {
+        let low = (rest & 0x7F).truncate(u8)
+        rest = rest >> 7
+        if rest == 0 {
+            out.push(low)?
+            break
+        }
+        out.push(low | 0x80)?
+    }
+    zlib.compress(out.alloc, data, COMPRESS_LEVEL, out)?
+    Ok()
+}
+
+// The zlib stream `data` inflated into `out`, which must come to exactly `size`
+// bytes: never more is produced (the decoder stops at `size` + 1).
+fn inflate_exact(data: []u8, out: &mut List(u8), size: usize) Reject!void {
+    match zlib.decompress(data, out, size) {
+        Ok(_) => {},
+        Err(e) => return Err(Reject.Inflate(e)),
+    }
+    if out.len() != size {
+        return Err(Reject.Mismatch(Expect { value: out.len() as u64, expected: size as u64 }))
+    }
+    Ok()
+}
+
+/// Per-frame raw DEFLATE (RFC 1951, no header, no length: what WebSocket's
+/// permessage-deflate sends), a frame layer.  Reading inflates at most
+/// `inflate_max` bytes (`TooLarge` at `inflate_max` + 1: a bomb costs no more
+/// than the bound); writing refuses a frame over it.
+pub const Deflate = struct {
+    pub const LEVEL: Level = Level.Frames
+    pub const NAME: []u8 = "deflate"
+    pub const NO_INIT: []u8 =
+        "`pipe.Deflate` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Deflate { inflate_max: 1 * MiB }`, or put the layer in a `pipe.Switch(pipe.Deflate)` and `enable` it"
+    /// The most a frame may inflate to (and be written as).
+    pub inflate_max: usize,
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        var out = List(u8).init(frame.alloc)
+        let r = inflate_raw(frame.as_slice(), &mut out, self.inflate_max)
+        match r {
+            Ok(_) => {
+                mem.swap(List(u8), frame, &mut out)
+                out.deinit()
+                Ok()
+            },
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        if frame.len() > self.inflate_max { return Err(too_large(frame.len(), self.inflate_max)) }
+        var out = List(u8).init(frame.alloc)
+        match deflate.compress(frame.alloc, frame.as_slice(), COMPRESS_LEVEL, &mut out) {
+            Ok(_) => {
+                mem.swap(List(u8), frame, &mut out)
+                out.deinit()
+                Ok()
+            },
+            Err(e) => {
+                out.deinit()
+                Err(Reject.OutOfMemory)
+            },
+        }
+    }
+}
+
+// The raw deflate stream `data` (all of it) inflated into `out`, at most `max` bytes.
+fn inflate_raw(data: []u8, out: &mut List(u8), max: usize) Reject!void {
+    match inflate.decompress(data, out, max) {
+        Ok(used) => {
+            if used != data.len {
+                return Err(Reject.Inflate(inflate.InflateError.BadHeader))
+            }
+            Ok()
+        },
+        Err(inflate.InflateError.LimitExceeded) => Err(too_large(max +% 1, max)),
+        Err(e) => Err(Reject.Inflate(e)),
+    }
+}
+
+// -- message layers --------------------------------------------------------------
+//
+// A message layer sits above the codec and sees each message the application
+// reads (`decode`, after the codec) or writes (`encode`, before it), as the type
+// the application asked for (`read(E)` / `write(P, &p)`).  It rewrites the message
+// in place.  Its methods are generic over the message type:
+//
+//     pub const LEVEL: pipe.Level = .Messages
+//     pub const NAME: []u8 = "name"
+//     pub fn decode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void
+//     pub fn encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void
+
+/// Shows every message, read and written, to a sink `S`: `S` has
+/// `pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`, called with
+/// `"read"` or `"write"`, the message's number in that direction and its debug text
+/// (`Chat { text: "hi" }`, cut at `TAP_LINE` bytes: a tap never allocates).  The
+/// sink is a plain value (copied per direction): a file descriptor, a counter, a
+/// ring of recent lines.  `Tap(S).init()` uses `S.init()`; `Tap(S).to(sink)`.
+pub fn Tap(comptime S: type) type {
+    struct {
+        pub const LEVEL: Level = Level.Messages
+        pub const NAME: []u8 = "tap"
+        pub sink: S,
+        seen: u64,
+
+        pub fn init() Self { Self { sink: S.init(), seen: 0 } }
+
+        pub fn to(sink: S) Self { Self { sink: sink, seen: 0 } }
+
+        pub fn decode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
+            self.show("read", M, m)
+            Ok()
+        }
+
+        pub fn encode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
+            self.show("write", M, m)
+            Ok()
+        }
+
+        fn show(self: &mut Self, comptime dir: []u8, comptime M: type, m: &M) void {
+            let n = self.seen
+            self.seen = n +% 1
+            var line = TapLine { buf: [0u8] ** TAP_LINE, len: 0 }
+            let _ = fmt("{:?}", *m).write_to(dyn io.Writer(&mut line))
+            self.sink.line(dir, n, line.text())
+        }
+    }
+}
+
+/// The longest message text a `Tap` passes on.
+pub const TAP_LINE: usize = 256
+
+// A writer into a fixed buffer, dropping what does not fit.
+const TapLine = @satisfies(io.Writer) struct {
+    buf: [TAP_LINE]u8,
+    len: usize,
+
+    pub fn write(self: &mut Self, b: []u8) io.IoError!usize {
+        for x in b {
+            if self.len < TAP_LINE {
+                self.buf[self.len] = x
+                self.len = self.len + 1
+            }
+        }
+        Ok(b.len)
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+
+    fn text(self: &Self) []u8 { self.buf.slice(0, self.len) ?? "" }
+}
+
+/// Rewrites the messages of the type `E` (a dispatch enum or a packet): `on_read`
+/// is called with each `E` read, `on_write` with each `E` written; other message
+/// types pass.  Each takes `&mut E` and returns `Ok()` or a `Reject` (a message
+/// the layer refuses).  Protocol-version translation and packet rewriting:
+///
+///     pipe.Translate(In).new(
+///         fn (m) { if m is In.Chat(c) { c.text = c.text.upper() }; Ok() },
+///         fn (m) { Ok() },
+///     )
+pub fn Translate(comptime E: type) type {
+    struct {
+        pub const LEVEL: Level = Level.Messages
+        pub const NAME: []u8 = "translate"
+        on_read: fn(&mut E) Reject!void,
+        on_write: fn(&mut E) Reject!void,
+
+        /// Rewrites nothing.
+        pub fn init() Self { Self { on_read: keep(E), on_write: keep(E) } }
+
+        pub fn new(on_read: fn(&mut E) Reject!void, on_write: fn(&mut E) Reject!void) Self {
+            Self { on_read: on_read, on_write: on_write }
+        }
+
+        pub fn decode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
+            comptime if M == E { (self.on_read)(m) } else { Ok() }
+        }
+
+        pub fn encode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
+            comptime if M == E { (self.on_write)(m) } else { Ok() }
+        }
+    }
+}
+
+fn keep(comptime E: type) fn(&mut E) Reject!void {
+    fn (m: &mut E) Reject!void { Ok() }
+}
+
 // -- checking a stack ------------------------------------------------------------
 
 fn check_layer(comptime T: type) void {
@@ -340,6 +682,29 @@ fn level_name(comptime l: Level) []u8 {
 // `check_layer` reports).
 fn is_level(comptime T: type, comptime l: Level) bool {
     comptime if T.has("LEVEL") { comptime T.LEVEL == l } else { false }
+}
+
+// True when `T` is a codec (a message layer that turns frames into messages).
+fn is_codec(comptime T: type) bool {
+    comptime if is_level(T, Level.Messages) { comptime T.has("CODEC") } else { false }
+}
+
+// The index of `L`'s codec (`L.fields.len`: none).
+fn codec_at(comptime L: type) usize { codec_from(L, 0) }
+
+// How many message layers sit above the codec.
+fn message_layers(comptime L: type) usize {
+    comptime if codec_at(L) < L.fields.len { L.fields.len -% codec_at(L) -% 1 } else { 0 }
+}
+
+fn codec_from(comptime L: type, comptime k: usize) usize {
+    comptime if k >= L.fields.len {
+        k
+    } else if is_codec(L.fields[k].ty) {
+        k
+    } else {
+        codec_from(L, k + 1)
+    }
 }
 
 // The index of `L`'s first framer at or after `k` (`L.fields.len`: none).
@@ -401,23 +766,35 @@ fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) voi
                     (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
                 ),
             )
-        } else if is_level(L.fields[j].ty, Level.Frames) and j > level_from(L, 0, Level.Messages) {
+        } else if is_level(L.fields[j].ty, Level.Messages) and
+            not is_codec(L.fields[j].ty) and
+            j < codec_at(L) {
             @compile_error(
                 text.fmt(
-                    "layer `{}` (`{}`) is a frame layer; it must come before the message layer `{}`: frame layers transform frames before they are decoded",
+                    "layer `{}` (`{}`) is a message layer; it must come after the codec `{}` (a message layer rewrites or watches the messages the codec makes), or the stack has no `pipe.Codec(proto)`",
                     (
                         L.fields[j].name,
                         L.fields[j].ty,
-                        L.fields[level_from(L, 0, Level.Messages)].name,
+                        L.fields[if codec_at(L) < L.fields.len {
+                            codec_at(L)
+                        } else {
+                            framer
+                        }].name,
                     ),
                 ),
             )
-        } else if is_level(L.fields[j].ty, Level.Messages) and
-            j > level_from(L, 0, Level.Messages) {
+        } else if is_level(L.fields[j].ty, Level.Frames) and j > codec_at(L) {
+            @compile_error(
+                text.fmt(
+                    "layer `{}` (`{}`) is a frame layer; it must come before the message layer `{}`: frame layers transform frames before they are decoded",
+                    (L.fields[j].name, L.fields[j].ty, L.fields[codec_at(L)].name),
+                ),
+            )
+        } else if is_codec(L.fields[j].ty) and j > codec_at(L) {
             @compile_error(
                 text.fmt(
                     "the stack has two codecs, `{}` and `{}`: a frame is decoded into a message once",
-                    (L.fields[level_from(L, 0, Level.Messages)].name, L.fields[j].name),
+                    (L.fields[codec_at(L)].name, L.fields[j].name),
                 ),
             )
         } else if is_level(L.fields[j].ty, Level.Frames) and j < framer {
@@ -432,6 +809,78 @@ fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) voi
     }
 }
 
+// `e` with its offset moved `base` bytes on (from a position in the buffer to
+// one in the stream).
+fn shifted(e: wire.Error, base: usize) wire.Error {
+    match e.fault() {
+        Some(f) => e.at(f.offset +% base),
+        None => e,
+    }
+}
+
+// `e` with its offset counted from `start` (a position in the output) instead of
+// from the output's first byte: an offset within the message.
+fn unshifted(e: wire.Error, start: usize) wire.Error {
+    match e.fault() {
+        Some(f) => e.at(f.offset -% start),
+        None => e,
+    }
+}
+
+// The message layers above the codec at `codec`, lowest first, over the message `m`
+// just read.
+fn decode_messages(
+    comptime L: type,
+    comptime codec: usize,
+    layers: &mut L,
+    comptime M: type,
+    m: &mut M,
+    index: u64,
+) Error!void {
+    comptime if codec + 1 < L.fields.len {
+        match (&mut @field(*layers, L.fields[codec + 1].name)).decode(M, m) {
+            Ok(_) => {},
+            Err(e) => return Err(Error.Layer(fault(name_of(L.fields[codec + 1].ty), index, e))),
+        }
+        decode_messages(L, codec + 1, layers, M, m, index)
+    } else {
+        Ok()
+    }
+}
+
+// The message layers above `codec`, highest first, over the message `m` about
+// to be written.
+fn encode_messages(
+    comptime L: type,
+    comptime codec: usize,
+    layers: &mut L,
+    comptime M: type,
+    m: &mut M,
+    index: u64,
+) Error!void {
+    encode_messages_from(L, codec, L.fields.len, layers, M, m, index)
+}
+
+fn encode_messages_from(
+    comptime L: type,
+    comptime codec: usize,
+    comptime top: usize,
+    layers: &mut L,
+    comptime M: type,
+    m: &mut M,
+    index: u64,
+) Error!void {
+    comptime if top > codec + 1 {
+        match (&mut @field(*layers, L.fields[top - 1].name)).encode(M, m) {
+            Ok(_) => {},
+            Err(e) => return Err(Error.Layer(fault(name_of(L.fields[top - 1].ty), index, e))),
+        }
+        encode_messages_from(L, codec, top - 1, layers, M, m, index)
+    } else {
+        Ok()
+    }
+}
+
 fn proto_of(comptime F: type) wire.Protocol { F.PROTO }
 
 fn codec_of(comptime C: type) wire.Protocol { C.CODEC }
@@ -441,6 +890,28 @@ fn framing_of(comptime F: type) wire.Framing { F.FRAMING }
 fn prefix_max_of(comptime F: type) usize { F.PREFIX_MAX }
 
 fn name_of(comptime F: type) []u8 { F.NAME }
+
+// A layer made by its `init()`: a layer that needs values (a bound, a key) says so
+// with `NO_INIT`, and the stack is then made with `Stack.with`.
+fn make_layer(comptime T: type) T {
+    comptime if T.has("NO_INIT") {
+        @compile_error(
+            text.fmt(
+                "{}.  `Stack.init` makes layers with `init()`; build this stack with `Stack.with(alloc, layers)` or switch the layer on later",
+                T.NO_INIT,
+            ),
+        )
+    } else if not T.has("init") {
+        @compile_error(
+            text.fmt(
+                "`{}` has no `pub fn init() Self`: `Stack.init` makes layers with it; build this stack with `Stack.with(alloc, layers)`",
+                T,
+            ),
+        )
+    } else {
+        T.init()
+    }
+}
 
 // -- the stack ------------------------------------------------------------------
 
@@ -452,8 +923,10 @@ pub fn Stack(comptime L: type) type {
     let PROTO = comptime proto_of(L.fields[check_stack(L)].ty)
     let FRAMING = comptime framing_of(L.fields[check_stack(L)].ty)
     let FRAMER_NAME = comptime name_of(L.fields[check_stack(L)].ty)
-    let CODEC_AT = comptime level_from(L, 0, Level.Messages)
+    let CODEC_AT = comptime codec_at(L)
     let FRAME_LAYERS = comptime CODEC_AT - FRAMER - 1
+    // The message layers above the codec.
+    let MESSAGE_LAYERS = comptime message_layers(L)
     // The read-ahead bound: one whole frame with its prefix, plus one read.
     let PREFIX_MAX = comptime prefix_max_of(L.fields[check_stack(L)].ty)
     let BUFFER_MAX = comptime FRAMING.max + PREFIX_MAX + READ_CHUNK
@@ -469,14 +942,17 @@ pub fn Stack(comptime L: type) type {
         raw: List(u8),
         pos: usize,
         clear: usize,
-        // The frame being decoded by the frame layers (reused).
-        frame: List(u8),
+        // The frame being decoded or encoded by the frame layers (reused):
+        // `write` encodes a message straight into it.
+        frame: wire.Out,
         // Encoded bytes for the transport.
         out: wire.Out,
         frames_in: u64,
         frames_out: u64,
-        // The message being encoded by `write` (reused).
-        msg: wire.Out,
+        // Stream bytes dropped from the front of the read-ahead and of the
+        // output (so errors report offsets in the stream, not in the buffer).
+        dropped_in: usize,
+        dropped_out: usize,
         alloc: mem.Allocator,
         /// The protocol version the codec reads and writes (`wire.Ctx.LATEST`
         /// until set: `stack.cx = wire.Ctx.at(v)`).
@@ -488,7 +964,7 @@ pub fn Stack(comptime L: type) type {
 
         /// The stack with every layer's `init()` (switches off).
         pub fn init(alloc: mem.Allocator) Self {
-            Self.with(alloc, build(L, fn (comptime f) { f.ty.init() }))
+            Self.with(alloc, build(L, fn (comptime f) { make_layer(f.ty) }))
         }
 
         /// The stack with these layers (for layers that take arguments), one
@@ -505,11 +981,12 @@ pub fn Stack(comptime L: type) type {
                 raw: List(u8).init(alloc),
                 pos: 0,
                 clear: 0,
-                frame: List(u8).init(alloc),
+                frame: wire.Out.init(alloc),
                 out: wire.Out.init(alloc),
                 frames_in: 0,
                 frames_out: 0,
-                msg: wire.Out.init(alloc),
+                dropped_in: 0,
+                dropped_out: 0,
                 alloc: alloc,
                 cx: wire.Ctx.LATEST,
             }
@@ -526,14 +1003,14 @@ pub fn Stack(comptime L: type) type {
                 out,
                 frames_in,
                 frames_out,
-                msg,
+                dropped_in,
+                dropped_out,
                 alloc,
                 cx,
             } = self
             raw.deinit()
             frame.deinit()
             out.deinit()
-            msg.deinit()
         }
 
         // -- reading ---------------------------------------------------------
@@ -593,6 +1070,27 @@ pub fn Stack(comptime L: type) type {
         /// read-ahead does not hold a whole frame yet (feed or fill more).
         /// The view lives until the next call on the stack.
         pub fn next(self: &mut Self) Error!?[]u8 {
+            let at = match self.cut()? {
+                Some(a) => a,
+                None => return Ok(None),
+            }
+            Ok(Some(self.view(at)))
+        }
+
+        // The bytes `at` names.
+        fn view(self: &Self, at: Cut) []u8 {
+            if at.decoded {
+                self.frame.as_slice()
+            } else {
+                self.raw.as_slice().slice(at.from, at.to) ?? ""
+            }
+        }
+
+        // Cuts the next frame off the read-ahead and decodes it by the frame
+        // layers: where it is (`Cut`), or None while it is not whole.  Split from
+        // `next` so `read` can hold the frame (a field) while it runs the message
+        // layers (another field).
+        fn cut(self: &mut Self) Error!?Cut {
             self.compact()
             let end = match self.frame_end()? {
                 Some(e) => e,
@@ -606,14 +1104,24 @@ pub fn Stack(comptime L: type) type {
                     let index = self.frames_in
                     self.frames_in = index +% 1
                     self.pos = r.pos
-                    comptime if FRAME_LAYERS == 0 { return Ok(Some(body)) }
+                    comptime if FRAME_LAYERS == 0 {
+                        return Ok(Some(Cut { decoded: false, from: r.pos -% body.len, to: r.pos }))
+                    }
                     self.frame.clear()
-                    self.frame.extend_from_slice(body)?
+                    raw_out(&mut self.frame, body)?
                     self.decode_frame(index)?
-                    Ok(Some(self.frame.as_slice()))
+                    Ok(Some(Cut { decoded: true, from: 0, to: 0 }))
                 },
                 Ok(None) => Ok(None),
-                Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e)))),
+                Err(e) => Err(
+                    Error.Layer(
+                        fault(
+                            FRAMER_NAME,
+                            self.frames_in,
+                            Reject.Wire(shifted(e, self.dropped_in)),
+                        ),
+                    ),
+                ),
             }
         }
 
@@ -685,7 +1193,15 @@ pub fn Stack(comptime L: type) type {
                         Err(_) => Ok(None),
                     }
                 },
-                Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e)))),
+                Err(e) => Err(
+                    Error.Layer(
+                        fault(
+                            FRAMER_NAME,
+                            self.frames_in,
+                            Reject.Wire(shifted(e, self.dropped_in +% self.pos)),
+                        ),
+                    ),
+                ),
             }
         }
 
@@ -705,7 +1221,7 @@ pub fn Stack(comptime L: type) type {
         fn decode_frame(self: &mut Self, index: u64) Error!void {
             comptime for f in L.fields {
                 comptime if f.ty.LEVEL == Level.Frames {
-                    match (&mut @field(self.reading, f.name)).decode(&mut self.frame) {
+                    match (&mut @field(self.reading, f.name)).decode(&mut self.frame.buf) {
                         Ok(_) => {},
                         Err(e) => return Err(Error.Layer(fault(f.ty.NAME, index, e))),
                     }
@@ -723,6 +1239,7 @@ pub fn Stack(comptime L: type) type {
             shift_down(self.raw.as_mut_slice(), self.pos)
             self.raw.truncate(len -% self.pos)
             self.clear = self.clear -% self.pos
+            self.dropped_in = self.dropped_in +% self.pos
             self.pos = 0
         }
 
@@ -732,21 +1249,46 @@ pub fn Stack(comptime L: type) type {
         /// highest first, the framer, byte layers highest first) and appends
         /// it to the output.  On an error nothing is appended.
         pub fn write_frame(self: &mut Self, body: []u8) Error!void {
-            let index = self.frames_out
-            let start = self.out.mark()
             comptime if FRAME_LAYERS == 0 {
+                let start = self.out.mark()
                 raw_out(&mut self.out, body)?
+                self.close_frame(start)
             } else {
                 self.frame.clear()
-                self.frame.extend_from_slice(body)?
-                self.encode_frame(index)?
-                raw_out(&mut self.out, self.frame.as_slice())?
+                raw_out(&mut self.frame, body)?
+                self.send_frame()
             }
+        }
+
+        // The frame in `self.frame`, through the frame layers, into the
+        // output as one frame.
+        fn send_frame(self: &mut Self) Error!void {
+            let start = self.out.mark()
+            encode_frames(
+                L,
+                CODEC_AT,
+                FRAMER,
+                &mut self.writing,
+                &mut self.frame.buf,
+                self.frames_out,
+            )?
+            raw_out(&mut self.out, self.frame.as_slice())?
+            self.close_frame(start)
+        }
+
+        // The body written to the output since `start`: framed, then through
+        // the byte layers; counts the frame.  On an error nothing is kept.
+        fn close_frame(self: &mut Self, start: usize) Error!void {
+            let index = self.frames_out
             match wire.end_frame(PROTO, FRAMING, &mut self.out, start) {
                 Ok(_) => {},
                 Err(e) => {
                     self.out.truncate(start)
-                    return Err(Error.Layer(fault(FRAMER_NAME, index, Reject.Wire(e))))
+                    return Err(
+                        Error.Layer(
+                            fault(FRAMER_NAME, index, Reject.Wire(shifted(e, self.dropped_out))),
+                        ),
+                    )
                 },
             }
             comptime if FRAMER > 0 {
@@ -754,10 +1296,6 @@ pub fn Stack(comptime L: type) type {
             }
             self.frames_out = index +% 1
             Ok()
-        }
-
-        fn encode_frame(self: &mut Self, index: u64) Error!void {
-            encode_frames(L, CODEC_AT, FRAMER, &mut self.writing, &mut self.frame, index)
         }
 
         /// The encoded bytes not yet taken by the transport.
@@ -769,6 +1307,13 @@ pub fn Stack(comptime L: type) type {
             let k = if n > len { len } else { n }
             shift_down(self.out.written_mut(0), k)
             self.out.truncate(len -% k)
+            self.dropped_out = self.dropped_out +% k
+        }
+
+        /// Forgets all the output (the transport took it all).
+        pub fn consume_all_output(self: &mut Self) void {
+            let n = self.out.mark()
+            self.consume_output(n)
         }
 
         /// Moves the output into `peer`'s read-ahead (two stacks in one
@@ -818,40 +1363,76 @@ pub fn Stack(comptime L: type) type {
             }
             let index = self.frames_in
             let cx = self.cx
-            let frame = match self.next()? {
-                Some(f) => f,
+            let at = match self.cut()? {
+                Some(a) => a,
                 None => return Ok(None),
             }
-            match wire.dispatch(comptime codec_of(L.fields[CODEC_AT].ty), E, frame, cx) {
-                Ok(m) => Ok(Some(m)),
-                Err(e) => Err(Error.Layer(fault("codec", index, Reject.Wire(e)))),
+            // (Fields, not `self.view`: the message layers below borrow
+            // `self.reading` while the message still points into the frame.)
+            let frame = if at.decoded {
+                self.frame.as_slice()
+            } else {
+                self.raw.as_slice().slice(at.from, at.to) ?? ""
             }
+            var m = match wire.dispatch(comptime codec_of(L.fields[CODEC_AT].ty), E, frame, cx) {
+                Ok(m) => m,
+                Err(e) => return Err(Error.Layer(fault("codec", index, Reject.Wire(e)))),
+            }
+            comptime if MESSAGE_LAYERS > 0 {
+                decode_messages(L, CODEC_AT, &mut self.reading, E, &mut m, index)?
+            }
+            Ok(Some(m))
         }
 
         /// Encodes `p` (a `@packet` struct, or a value of a dispatch enum)
-        /// with the stack's `pipe.Codec` and writes it as one frame.
+        /// with the stack's `pipe.Codec` and writes it as one frame, after the
+        /// message layers (a copy of `*p` is what they see).  With no frame
+        /// layer the packet is encoded straight into the output; with some, into
+        /// the frame buffer they transform.
         pub fn write(self: &mut Self, comptime P: type, p: &P) Error!void {
             comptime if CODEC_AT >= L.fields.len {
                 @compile_error(
                     "`write` encodes messages: add a `pipe.Codec(proto)` layer to the stack",
                 )
             }
-            var m = wire.Out.init(self.alloc)
-            mem.swap(wire.Out, &mut m, &mut self.msg)
-            m.clear()
-            let r = match wire.encode_packet(
-                comptime codec_of(L.fields[CODEC_AT].ty),
-                P,
-                p,
-                &mut m,
-                self.cx,
-            ) {
-                Ok(_) => self.write_frame(m.as_slice()),
-                Err(e) => Err(Error.Layer(fault("codec", self.frames_out, Reject.Wire(e)))),
+            comptime if MESSAGE_LAYERS > 0 {
+                var m = *p
+                encode_messages(L, CODEC_AT, &mut self.writing, P, &mut m, self.frames_out)?
+                return self.write_message(P, &m)
             }
-            mem.swap(wire.Out, &mut m, &mut self.msg)
-            m.deinit()
-            r
+            self.write_message(P, p)
+        }
+
+        fn write_message(self: &mut Self, comptime P: type, p: &P) Error!void {
+            let index = self.frames_out
+            comptime if FRAME_LAYERS == 0 {
+                let start = self.out.mark()
+                match wire.encode_packet(
+                    comptime codec_of(L.fields[CODEC_AT].ty),
+                    P,
+                    p,
+                    &mut self.out,
+                    self.cx,
+                ) {
+                    Ok(_) => self.close_frame(start),
+                    Err(e) => {
+                        self.out.truncate(start)
+                        Err(Error.Layer(fault("codec", index, Reject.Wire(unshifted(e, start)))))
+                    },
+                }
+            } else {
+                self.frame.clear()
+                match wire.encode_packet(
+                    comptime codec_of(L.fields[CODEC_AT].ty),
+                    P,
+                    p,
+                    &mut self.frame,
+                    self.cx,
+                ) {
+                    Ok(_) => self.send_frame(),
+                    Err(e) => Err(Error.Layer(fault("codec", index, Reject.Wire(e)))),
+                }
+            }
         }
 
         // -- switching -------------------------------------------------------
@@ -898,6 +1479,14 @@ pub fn Stack(comptime L: type) type {
             Ok()
         }
     }
+}
+
+// Where a cut frame is: in the stack's frame buffer once the frame layers ran
+// (`decoded`), else bytes `from..to` of the read-ahead.
+const Cut = struct {
+    decoded: bool,
+    from: usize,
+    to: usize,
 }
 
 // The longest prefix any framing has (a 5-byte varint).
