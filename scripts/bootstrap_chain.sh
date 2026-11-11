@@ -106,4 +106,7 @@ else
     # keep the three newest HEAD builds
     ls -1dt "$out"/head/*/ 2>/dev/null | tail -n +4 | xargs rm -rf
 fi
+# build/bin/charmi and build/bin/charmc: stable links to HEAD's binary for PATH (one program under both names,
+# D-2018; std is found through the link's target)
+[ "$level" != O0 ] || { mkdir -p "$ROOT/build/bin" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmi" && ln -sfn "$h/charmc" "$ROOT/build/bin/charmc"; } || true
 echo "chain: HEAD charmc $h/charmc"

@@ -20,6 +20,7 @@ import fmt.cli
 import lsp.server
 import phases
 import project
+import scaffold
 import std.collections.List
 import std.heap
 import std.mem
@@ -27,7 +28,9 @@ import std.str
 import std.testing
 import targets
 import testrun
+import usage.OVERVIEW
 import usage.USAGE
+import usage.VERSION
 import variants
 
 /// Every command charmc knows (the first five after `build` are
@@ -937,6 +940,39 @@ fn usage_error(ds: &Diagnostics, msg: Text, out: &mut Out) Abort!u8 {
 /// output appended to `out`.
 pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let first = arg(argv, 0)
+    // The tool's own commands (phase 12c, D-2019): the overview, `help CMD`,
+    // the version, `new` / `init`.
+    if argv.len() == 0 or
+        eq(first, "-h") or
+        eq(first, "--help") or
+        (eq(first, "help") and argv.len() == 1) {
+        diagnostics.add(&mut out.stdout, OVERVIEW)?
+        return Ok(0)
+    }
+    if eq(first, "-V") or eq(first, "--version") or eq(first, "version") {
+        version_line(env, &mut out.stdout)?
+        return Ok(0)
+    }
+    if eq(first, "help") {
+        return help_for(env, argv, ds, out)
+    }
+    if eq(first, "new") or eq(first, "init") {
+        let all = argv.as_slice()
+        return scaffold.main(env, first, all.slice(1, all.len) ?? all)
+    }
+    if not is_command(first) and not eq(first, "lsp") and not mem.starts_with(u8, first, "-") {
+        diagnostics.add(&mut out.stderr, "error: unknown command `")?
+        diagnostics.add(&mut out.stderr, first)?
+        diagnostics.add(&mut out.stderr, "`\n\n")?
+        diagnostics.add(&mut out.stderr, OVERVIEW)?
+        return Ok(2)
+    }
+    run_cmd(env, argv, ds, out)
+}
+
+// The compiler's commands (everything but the tool's own, which `run` handles).
+fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
+    let first = arg(argv, 0)
     if argv.len() > 0 and eq(first, "fmt") {
         let all = argv.as_slice()
         let rest = all.slice(1, all.len) ?? all
@@ -982,6 +1018,58 @@ pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
     r
 }
 
+// `charmi help CMD`: the command's own usage text.
+fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
+    let c = arg(argv, 1)
+    if eq(c, "build") or eq(c, "run") or eq(c, "check") or eq(c, "test") {
+        diagnostics.add(&mut out.stdout, USAGE)?
+        return Ok(0)
+    }
+    if eq(c, "new") or eq(c, "init") {
+        let h: [1][]u8 = ["--help"]
+        return scaffold.main(env, c, &h)
+    }
+    if eq(c, "lsp") {
+        diagnostics.add(
+            &mut out.stdout,
+            "usage: charmi lsp [--stdio] [--log-file PATH] [--version]\n\n  the language server (LSP 3.17 on stdin/stdout; docs/lsp.md); editors start it\n",
+        )?
+        return Ok(0)
+    }
+    if is_command(c) {
+        var again = List([]u8).init(ds.alloc())
+        errdefer again.deinit()
+        oom(again.push(c))?
+        oom(again.push("--help"))?
+        let st = run_cmd(env, &again, ds, out)
+        again.deinit()
+        return st
+    }
+    diagnostics.add(&mut out.stderr, "error: no command `")?
+    diagnostics.add(&mut out.stderr, c)?
+    diagnostics.add(&mut out.stderr, "`\n\n")?
+    diagnostics.add(&mut out.stderr, OVERVIEW)?
+    Ok(2)
+}
+
+/// `charmi --version`: `charmi VERSION (edition E; charmc HASH)`, HASH the
+/// first 12 hex digits of the executable's sha256 (the build cache's
+/// compiler identity), left out when it cannot be read.
+fn version_line(env: &Env, o: &mut List(u8)) Abort!void {
+    diagnostics.add(o, "charmi ")?
+    diagnostics.add(o, VERSION)?
+    diagnostics.add(o, " (edition ")?
+    diagnostics.add(o, project.DEFAULT_EDITION)?
+    var id = List(u8).init(heap.page())
+    errdefer id.deinit()
+    if buildcache.compiler_id(env, &mut id) and id.len() >= 12 {
+        diagnostics.add(o, "; charmc ")?
+        diagnostics.add(o, id.as_slice().slice(0, 12) ?? "")?
+    }
+    id.deinit()
+    diagnostics.add(o, ")\n")
+}
+
 // `run` once the command is one that parses the build flags.
 fn run_args(
     env: &Env,
@@ -1011,7 +1099,7 @@ fn run_args(
     }
     if a.files.len() == 1 {
         let r = a.files.get(0) ?? return Err(Abort.Internal)
-        return run_file(env, argv, a, val(argv, *r), "", short, ds, out)
+        return run_file(env, argv, a, val(argv, *r), "", "", short, ds, out)
     }
     var status: u8 = 0
     var k: usize = 0
@@ -1029,7 +1117,7 @@ fn run_args(
         }
         // Each file's diagnostics are its own (charmi0 makes a sink per file).
         var fds = Diagnostics.init(ds.alloc())
-        let got = run_file(env, argv, a, path, "", short, &mut fds, out)
+        let got = run_file(env, argv, a, path, "", "", short, &mut fds, out)
         ds.add_cache_counts(&fds.log.counts)
         fds.deinit()
         let st = got?
@@ -1117,7 +1205,21 @@ fn run_package(
         return Ok(1)
     }
     pre.deinit()
-    let r = run_file(env, argv, a, entry.as_slice(), pkg_name.as_slice(), short, ds, out)
+    var pkg_out = List(u8).init(ds.alloc())
+    errdefer pkg_out.deinit()
+    target_path(argv, a, ds.get_text(mpath), pkg_name.as_slice(), &mut pkg_out)?
+    let r = run_file(
+        env,
+        argv,
+        a,
+        entry.as_slice(),
+        pkg_name.as_slice(),
+        pkg_out.as_slice(),
+        short,
+        ds,
+        out,
+    )
+    pkg_out.deinit()
     pkg_name.deinit()
     entry.deinit()
     r
@@ -1172,6 +1274,7 @@ fn run_file(
     a: &CliArgs,
     path: []u8,
     package_name: []u8,
+    pkg_out: []u8,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
@@ -1206,13 +1309,55 @@ fn run_file(
         las.deinit()
         return st
     }
-    if is(a, "build") { return cmd_build(env, argv, a, path, package_name, short, ds, out) }
+    if is(a, "build") {
+        return cmd_build(env, argv, a, path, package_name, pkg_out, short, ds, out)
+    }
     if is(a, "run") { return cmd_run(env, argv, a, path, package_name, short, ds, out) }
     cmd_check(env, argv, a, path, short, ds, out)
 }
 
 /// The default executable name: the package's name when built without
 /// FILE (D-107), else FILE's stem.
+/// A package's executable (D-2019): `target/<profile>/[<triple>/]<name>`
+/// beside its charmi.toml (`manifest`); the profile is `dev` (-O0, the
+/// default), `release` (-O2) or `small` (-Os); a `--target` adds its triple.
+/// Empty when the package has no usable name.
+fn target_path(
+    argv: &List([]u8),
+    a: &CliArgs,
+    manifest: []u8,
+    name: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    if name.len == 0 or mem.index_of(u8, name, 47).is_some() { return Ok() }
+    let base = driver.basename(manifest)
+    let dir = manifest.slice(0, manifest.len -% base.len) ?? ""
+    add_or(out, dir)?
+    add_or(out, "target/")?
+    add_or(out, profile_dir(a.opt_level))?
+    add_or(out, "/")?
+    if a.target is Some(t) {
+        add_or(out, val(argv, t))?
+        add_or(out, "/")?
+    }
+    add_or(out, name)
+}
+
+/// The `target/` subdirectory of an optimisation level (12d's profiles
+/// replace it).
+pub fn profile_dir(opt_level: u8) []u8 {
+    if opt_level == 2 { "release" } else if opt_level == 4 { "small" } else { "dev" }
+}
+
+// Every directory above the file `p`.
+fn make_parent_dirs(env: &Env, p: []u8) void {
+    var i: usize = 1
+    while i < p.len {
+        if p.get(i) is Some(c) and *c == 47 { let _ = env.fs().create_dir(p.slice(0, i) ?? p) }
+        i = i +% 1
+    }
+}
+
 fn output_stem(path: []u8, package_name: []u8) []u8 {
     if package_name.len > 0 and mem.index_of(u8, package_name, 47).is_none() { return package_name }
     file_stem(path)
@@ -1239,6 +1384,7 @@ fn cmd_build(
     a: &CliArgs,
     path: []u8,
     package_name: []u8,
+    pkg_out: []u8,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
@@ -1272,7 +1418,15 @@ fn cmd_build(
         if st == 0 and not ok { return Ok(2) }
         return Ok(st)
     }
-    if not given_out { add_or(&mut output, stem)? }
+    if not given_out {
+        // A package's executable goes to target/<profile>/ (D-2019), a FILE's to ./<stem>.
+        if pkg_out.len > 0 {
+            make_parent_dirs(env, pkg_out)
+            add_or(&mut output, pkg_out)?
+        } else {
+            add_or(&mut output, stem)?
+        }
+    }
     if a.emit_llvm {
         match a.emit_llvm_path {
             Some(e) => add_or(&mut emit, val(argv, e))?,

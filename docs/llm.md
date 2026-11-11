@@ -718,7 +718,17 @@ test "list" (alloc: Allocator) {
 - An incremental front end (phase 12b): an edited program is checked again whole; only unchanged compiles are served by the cache.
 
 ## 13. Tooling
-`charmc` is one binary for every command (`charmc --help`, `charmc CMD --help`). Get it with `scripts/bootstrap_chain.sh` (builds HEAD's charmc from the Python seed through `bootstrap/chain.txt`; the last line names the binary, `build/chain/head/<hash>/charmc`; docs/bootstrap.md). Run it memory-capped in this repo (CLAUDE.md).
+**Start a project** (no configuration, no network, no account):
+```
+charmi new hello        # hello/charmi.toml ([package] name = "hello"), hello/src/main.charmi, .gitignore, git init
+cd hello
+charmi run              # Hello, world!
+charmi test             # test main: "greeting" ... ok
+charmi build -O2        # target/release/hello (default -O0: target/dev/hello)
+```
+`charmi new kv --lib` makes a library (`src/kv.charmi`, imported as `import kv`); `charmi init` makes the package in an existing directory; `--name NAME` when the directory's name is not a package name; `--vcs none` skips `git init`. `charmi` alone lists the commands, `charmi help CMD` shows one, `charmi --version` prints `charmi 0.1.0 (edition 2026; charmc <hash>)`. `[package] edition = "2026"` is optional (the default). A single file needs no package: `charmi run hello.charmi`.
+
+`charmi` and `charmc` are the same binary (D-2018): every command below works under either name (`charmi --help`, `charmi help CMD`). `scripts/bootstrap_chain.sh` builds it and links `build/bin/charmi` and `build/bin/charmc` to it: `export PATH=$PWD/build/bin:$PATH`. Get it with `scripts/bootstrap_chain.sh` (builds HEAD's charmc from the Python seed through `bootstrap/chain.txt`; the last line names the binary, `build/chain/head/<hash>/charmc`; docs/bootstrap.md). Run it memory-capped in this repo (CLAUDE.md).
 - **`charmc fmt [--check] [FILE|DIR|-]...`**: the one style (width 100, no options); without a path, the package's roots and `tests/`; `-` filters stdin to stdout. `--check` writes nothing, prints a unified diff per file and exits 1 if any would change; a file that does not parse is left alone (exit 1, the syntax errors on stderr). `// fmt: ignore-file` as the first or last line skips a file. CI runs `charmc fmt --check` over std, examples, tests and charmc: format before committing.
 - **`charmc audit [FILE|DIR|std]`** lists every `unsafe` block / `unsafe fn` (with `[N instances]`, `[unchecked]`, `[made by macro ...]`, `[no SAFETY comment]`) and the FFI surface (externs, `@link`, `@export`, link args, std's `@send`/`@sync` overrides), then a per-package table. `--format=json` for tools; `--deny-unsafe` (D010 outside `[audit] allow_unsafe`, default `["std"]`) and `--require-safety` (D011: put `// SAFETY: why` on or above each `unsafe`) are the CI policy flags.
 - **`charmc bindgen HEADER [-o OUT.charmi] [--link LIB] [--pub] [--allow RE]... [--block RE]... [--clang-arg ARG]... [--target T]`** turns a C header into `extern "c"` declarations, `@repr(c)` types with `comptime` layout checks, and constants; it needs libclang at run time (`CHARMI_LIBCLANG`, else the bindgen wheel of `uv sync --group bindgen`, else the system's). The output is raw (every call `unsafe`) and already formatted; commit it and write safe wrappers by hand (examples/bindings).

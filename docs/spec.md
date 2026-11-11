@@ -1390,7 +1390,7 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 
 - [x] 12a. Build cache I: the `obj` and `build` namespaces of 8.7 in `charmc` (whole compiles and objects reused while every input is unchanged), `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
 - [ ] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
-- [ ] 12c. The `charmi` command: `--version`, `new`, `init`, `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `target/`.
+- [ ] 12c. The `charmi` command (charmc's binary under the language's name, D-2018): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1, D-2019); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md).
 - [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, `--release`, `-O1`, `-O3`) instead of flags.
 - [ ] 12e. Workspaces: several packages with one lock, one cache and one build directory.
 - [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).

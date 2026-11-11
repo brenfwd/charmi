@@ -65,6 +65,8 @@ check)
     # the build cache's command-line contract (spec 8.7, phase 12a): hits, misses, replayed errors, --no-cache,
     # corrupt entries, eviction, `charmc cache` (a charmc that stores no entry fails here instead of skipping)
     step env CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest tests.charmc.test_buildcache
+    # the `charmi` command (phase 12c): new / init, help, --version, target/, edition, in temporary directories
+    step uv run python -m unittest tests.charmc.test_charmi_cmd
     exit $status
     ;;
 *)

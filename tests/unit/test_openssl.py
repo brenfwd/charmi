@@ -819,7 +819,7 @@ pub fn main() i32 {{
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_help_documents_openssl(self):
-        r = charmi0(["--help"])
+        r = charmi0(["help", "build"])
         self.assertIn("--openssl DIR", r.stdout + r.stderr)
         self.assertIn("tools/openssl_build.py", r.stdout + r.stderr)
         r = charmi0(["build", "x.charmi", "--openssl"])

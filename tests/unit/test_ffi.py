@@ -150,7 +150,7 @@ class EmitObjTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "y.o")))
 
     def test_help_lists_the_ffi_options(self):
-        r = charmi0(["--help"], self.tmp)
+        r = charmi0(["help", "build"], self.tmp)
         self.assertIn("--link-arg FLAG", r.stdout + r.stderr)
         self.assertIn("--emit-obj PATH", r.stdout + r.stderr)
 

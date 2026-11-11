@@ -2,6 +2,12 @@
 
 Small, complete programs that compile with `charmc`, the compiler (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views + Phase 4i's revisions: `@embed_file` confined to the package, untaken `comptime if` branches name-resolved, P006 / P007 over what runs at run time + Phase 5a `test` blocks, `std.testing` and `charmc test` + Phase 5b `[]mut T`, `std.mem`, `std.heap` and `Box(T)` + Phase 5c `linear dyn I` and `std.io`'s interfaces + Phase 5d `std.collections`, `std.hash.fxhash` and `for` over iterators and drains + Phase 5e `std.str`, `String` and `fmt` + Phase 5f the `Env` capability, `std.io`, `std.fs`, `std.process` and `std.time` + Phase 5g `std.math`, `std.hash`, `x.bit_cast(U)` and the numeric conversions + Phase 5.1 `errdefer` + Phase 5.3 `Vector(N, T)`, `std.simd`, `std.arch`, `std.target` and `std.hint` + Phase 6a FFI: `@repr(c)` structs and unions by value, `extern "c" fn` pointers, `@export`, `--link-arg` + Phase 6b `charmc bindgen` + Phase 6c `std.net` and `std.event` + Phase 6d `std.thread`, `std.sync` and `Send` / `Sync` + Phase 6e `std.compress` + Phase 6h cross-platform targets + Phase 6i `std.fiber` + Phase 7a packages: path and git dependencies, `charmi.lock` + Phase 7b `charmc audit`: every `unsafe` (macro-made ones attributed to the macro) and the FFI surface, with an `[audit]` policy + Phase 7c the build cache).  Examples 24-31, 35-39 and 42-44 start at `pub fn main(env: Env) !void` and print through `env.stdout()`. Each file ends with its exact output in an `// expect-output:` block; a file with `test` blocks also has the exact `charmc test` report in an `// expect-test-output:` block.
 
+A project of your own starts with `charmi new` (`charmi` is `charmc` under the language's name, D-2018):
+
+```
+charmi new hello && cd hello && charmi run          # Hello, world!
+```
+
 ```
 charmc run examples/03_linear_handle.charmi        # build + run one
 uv run python examples/check.py                     # check them all (also part of ./ci.sh)
