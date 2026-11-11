@@ -3,7 +3,9 @@ checks clean, the name of `@json` is a reference to its struct type (hover
 shows it, go-to-definition reaches it), names in an annotation's arguments are
 indexed, and the formatter keeps a field's annotations on its line.  Unit 2:
 completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
-field's enum type."""
+field's enum type.  Dotted names (`@json.field(..)`, D-1760): each part is a
+reference (the module, then its struct type), and completion works inside
+`@json.field(` and after `@json.`."""
 
 from __future__ import annotations
 
@@ -88,6 +90,68 @@ class AnnotationsTest(unittest.TestCase):
         labels = self.completion_labels("@wire(.Varint", len("@wire(."))
         self.assertIn("Varint", labels)
         self.assertIn("Fixed", labels)
+
+
+DOTTED = """\
+import std.json
+
+pub const Status = struct {
+    @json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool,
+    @json.field(skip = true) pub cached: ?u64,
+}
+
+pub fn main() i32 {
+    let s = Status { enforces_secure_chat: false, cached: None }
+    if s.enforces_secure_chat { 1 } else { 0 }
+}
+"""
+
+
+class DottedAnnotationsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("dotted_annotations.charmi")
+        cls.diags = cls.c.open(cls.uri, DOTTED)
+
+    @classmethod
+    def tearDownClass(cls):
+        assert cls.c.shutdown_and_exit() == 0
+
+    def at(self, needle: str, nth: int = 0, delta: int = 0):
+        line, ch = find(DOTTED, needle, nth, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def definition(self, needle: str, delta: int):
+        r = self.c.request("textDocument/definition", self.at(needle, 0, delta))
+        return r[0] if isinstance(r, list) else r
+
+    def test_clean(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_on_type_part(self):
+        h = hover_text(self.c.request("textDocument/hover", self.at("@json.field(name", 0, len("@json.f"))))
+        self.assertIn("field", h)
+        self.assertIn("The annotation on a struct field", h)
+
+    def test_definition_of_type_part(self):
+        loc = self.definition("@json.field(skip", len("@json.f"))
+        self.assertTrue(loc["uri"].endswith("std/json.charmi"), loc["uri"])
+
+    def test_definition_of_module_part(self):
+        loc = self.definition("@json.field(skip", len("@js"))
+        self.assertTrue(loc["uri"].endswith("std/json.charmi"), loc["uri"])
+
+    def test_completion_of_fields(self):
+        r = self.c.request("textDocument/completion", self.at("@json.field(name", 0, len("@json.field(")))
+        items = r["items"] if isinstance(r, dict) else r
+        self.assertEqual([i["label"] for i in items][:2], ["name", "skip"])
+
+    def test_completion_after_module(self):
+        r = self.c.request("textDocument/completion", self.at("@json.field(skip", 0, len("@json.")))
+        items = r["items"] if isinstance(r, dict) else r
+        self.assertIn("field", [i["label"] for i in items])
 
 
 if __name__ == "__main__":
