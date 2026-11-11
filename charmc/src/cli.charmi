@@ -71,9 +71,20 @@ pub const CliArgs = linear struct {
     files: List(Arg),
     output: ?Arg,
     opt_given: bool,
-    /// `-O0` 0, `-O2` 2, `-Os` 4.
+    /// `-O0` .. `-O3` 0 .. 3, `-Os` project.OPT_SIZE.
     opt_level: u8,
     debug: bool,
+    /// An `-O` flag, a `-g` / `-g0` flag was given (they win over the
+    /// profile's settings, D-2027).
+    level_given: bool,
+    debug_given: bool,
+    /// `--profile NAME`, `--release` (D-2027).
+    profile: ?Arg,
+    release: bool,
+    /// The profile the command uses, once apply_profile chose it.
+    profile_name: List(u8),
+    /// The profile's `leak-check` when no `--leak-check` flag was given.
+    profile_leak: project.LeakCheck,
     emit_llvm: bool,
     emit_llvm_path: ?Arg,
     /// Hidden (phase 8v, D-982): `codegen.generate`'s raw text.
@@ -136,6 +147,12 @@ pub const CliArgs = linear struct {
             opt_given: false,
             opt_level: 0,
             debug: false,
+            level_given: false,
+            debug_given: false,
+            profile: None,
+            release: false,
+            profile_name: List(u8).init(alloc),
+            profile_leak: project.LeakCheck.Unset,
             emit_llvm: false,
             emit_llvm_path: None,
             emit_llvm_raw_path: None,
@@ -189,8 +206,10 @@ pub const CliArgs = linear struct {
             prefix_map_list,
             filter_list,
             variant_list,
+            profile_name,
             ..
         } = self
+        profile_name.deinit()
         prefix_map_list.deinit()
         filter_list.deinit()
         variant_list.deinit()
@@ -297,7 +316,7 @@ fn timeout_ok(text: []u8) ?u32 {
     Some(n)
 }
 
-// Checks `--variants "FLAGS;FLAGS..."`: each set's words are -O0, -O2,
+// Checks `--variants "FLAGS;FLAGS..."`: each set's words are -O0 .. -O3,
 // -Os (at most one), -g, -g0 or `--link-arg=FLAG`.
 fn check_variant_sets(ds: &mut Diagnostics, text: []u8) Abort!Parsed {
     var start: usize = 0
@@ -312,10 +331,9 @@ fn check_variant_sets(ds: &mut Diagnostics, text: []u8) Abort!Parsed {
             var j = i
             while j < part.len and not is_space(part.slice(j, j +% 1) ?? " ") { j = j +% 1 }
             let w = part.slice(i, j) ?? ""
+            let is_level = project.flag_level(w).is_some()
             if w.len > 0 {
-                if starts(w, "--link-arg=") and w.len > 11 {} else if w == "-O0" or
-                    w == "-O2" or
-                    w == "-Os" {
+                if starts(w, "--link-arg=") and w.len > 11 {} else if is_level {
                     if seen_opt {
                         return usage3(
                             ds,
@@ -330,7 +348,7 @@ fn check_variant_sets(ds: &mut Diagnostics, text: []u8) Abort!Parsed {
                         ds,
                         "`",
                         w,
-                        "` is not valid in `--variants` (only -O0, -O2, -Os, -g, -g0 and --link-arg=FLAG)",
+                        "` is not valid in `--variants` (only -O0, -O1, -O2, -O3, -Os, -g, -g0 and --link-arg=FLAG)",
                     )
                 }
             }
@@ -375,15 +393,25 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             i = i +% 1
         } else if starts(x, "-o") and x.len > 2 {
             a.output = Some(tail(argv, i, 2))
-        } else if x == "-O0" or x == "-O2" or x == "-Os" {
+        } else if project.flag_level(x) is Some(level) {
             if seen_opt { return usage(ds, "more than one optimization level given") }
             seen_opt = true
             a.opt_given = x != "-O0"
-            a.opt_level = if x == "-O2" { 2 } else if x == "-Os" { 4 } else { 0 }
+            a.level_given = true
+            a.opt_level = level
         } else if x == "-g" {
             a.debug = true
+            a.debug_given = true
         } else if x == "-g0" {
             a.debug = false
+            a.debug_given = true
+        } else if x == "--release" {
+            a.release = true
+        } else if x == "--profile" {
+            a.profile = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--profile=") {
+            a.profile = Some(tail(argv, i, 10))
         } else if x == "--emit-llvm" {
             a.emit_llvm = true
         } else if starts(x, "--emit-llvm=") {
@@ -707,6 +735,15 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         if a.emit_deps_path.is_some() { return usage(ds, "`--emit-deps` needs a single FILE") }
         if a.emit_obj.is_some() { return usage(ds, "`--emit-obj` needs a single FILE") }
     }
+    if a.profile is Some(p) and empty(p) { return usage(ds, "`--profile` needs a name") }
+    if a.release and a.profile is Some(p) {
+        return usage3(
+            ds,
+            "`--release` is `--profile release`: give one of them, not `--profile ",
+            val(argv, p),
+            "` too",
+        )
+    }
     if a.json and (not is_none(a.dump) or a.dump_cir or a.dump_cir_lowered or a.variants) {
         return usage(ds, "`--json` cannot be combined with a dump or `--variants`")
     }
@@ -856,8 +893,8 @@ fn check_variants_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
             "`--variants` cannot be combined with `--emit-llvm`, `--emit-deps` or `--dump-cir`",
         )
     }
-    if a.opt_given or a.debug {
-        return usage(ds, "give -O / -g inside the `--variants` sets, not next to them")
+    if a.opt_given or a.debug or a.release or a.profile.is_some() {
+        return usage(ds, "give -O / -g inside the `--variants` sets, not next to them (no profile)")
     }
     Ok(Parsed.Fine)
 }
@@ -1167,6 +1204,7 @@ fn run_args(
         Parsed.Fine => {},
         Parsed.Usage(m) => return usage_error(ds, m, command(a), out),
     }
+    if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
     let short = error_format(argv, a) == "short"
     if is(a, "test") {
         return cmd_test(env, argv, a, short, ds, out)
@@ -1202,6 +1240,94 @@ fn run_args(
         k = k +% 1
     }
     Ok(status)
+}
+
+// The profile of this command (D-2027): `--profile NAME` / `--release`,
+// else the one an `-O` flag names (`-O2` release, `-Os` small, 12c's
+// directories), else `dev`; resolved with the `[profile.*]` tables of the
+// package's charmi.toml (around FILE, else the working directory) into
+// the flags of `a` that were not given: a flag wins over its profile, a
+// profile over `[build]`.  So the driver and the build cache see only the
+// resolved settings, whatever profile named them.  Some(status) after an
+// error: an unknown profile names the ones there are.
+fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) Abort!?u8 {
+    let name: []u8 = if a.profile is Some(p) {
+        val(argv, p)
+    } else if a.release or (a.level_given and a.opt_level == 2) {
+        "release"
+    } else if a.level_given and a.opt_level == project.OPT_SIZE {
+        "small"
+    } else {
+        "dev"
+    }
+    // The manifest is read on diagnostics of its own: the driver reads it
+    // again and reports its problems once.
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var dir = List(u8).init(heap.page())
+    defer dir.deinit()
+    if a.files.get(0) is Some(r) and not is(a, "test") {
+        dir.extend_from_slice(val(argv, *r))?
+        driver.dirname(&mut dir)
+    }
+    var sp = project.search_path_init(&mut pre, ".")?
+    defer sp.deinit()
+    var mi: ?u32 = None
+    if project.find_manifest(env, &mut pre, dir.as_slice())? is Some(mpath) {
+        var mp = List(u8).init(heap.page())
+        defer mp.deinit()
+        mp.extend_from_slice(pre.get_text(mpath))?
+        mi = project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)?
+    }
+    let none: [0]project.ProfileSpec = []
+    let specs: []project.ProfileSpec = match mi {
+        Some(i) => match sp.manifests.get(i as usize) {
+            Some(m) => m.profiles.as_slice(),
+            None => &none,
+        },
+        None => &none,
+    }
+    let p = match project.resolve_profile(&pre, specs, name) {
+        Some(p) => p,
+        None => {
+            // A broken `inherits` was reported on the manifest: show that.
+            if pre.has_errors() {
+                pre.render(false, &mut out.stderr)?
+                return Ok(Some(1))
+            }
+            diagnostics.add(&mut out.stderr, "error: there is no profile `")?
+            diagnostics.add(&mut out.stderr, name)?
+            diagnostics.add(&mut out.stderr, "`\n  = help: the profiles are ")?
+            for b in &project.BUILTIN_PROFILES {
+                diagnostics.add(&mut out.stderr, b)?
+                diagnostics.add(&mut out.stderr, ", ")?
+            }
+            for sp_ in specs {
+                if project.builtin_profile(pre.get_text(sp_.name)).is_none() {
+                    diagnostics.add(&mut out.stderr, pre.get_text(sp_.name))?
+                    diagnostics.add(&mut out.stderr, ", ")?
+                }
+            }
+            diagnostics.add(&mut out.stderr, "or one you define: `[profile.")?
+            diagnostics.add(&mut out.stderr, name)?
+            diagnostics.add(&mut out.stderr, "]` in charmi.toml\n")?
+            return Ok(Some(1))
+        },
+    }
+    a.profile_name.extend_from_slice(name)?
+    if not a.level_given { a.opt_level = p.opt_level }
+    if not a.debug_given { a.debug = p.debug }
+    if not a.static_given {
+        match p.static {
+            project.Flag.Unset => {},
+            f => {
+                a.static_given = true
+                a.static_on = match f { project.Flag.Yes => true, _ => false }
+            },
+        }
+    }
+    a.profile_leak = p.leak_check
+    Ok(None)
 }
 
 // `build`/`run`/`check` without FILE: the package around the working
@@ -1304,6 +1430,8 @@ fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) v
     opts.stop_after = a.stop_after
     if a.leak_check {
         opts.leak_check = if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }
+    } else {
+        opts.leak_check = a.profile_leak
     }
     match a.cpu { Some(t) => { opts.cpu = Some(val(argv, t)) }, None => {} }
     match a.target_features { Some(t) => { opts.target_features = Some(val(argv, t)) }, None => {} }
@@ -1386,8 +1514,8 @@ fn run_file(
 /// The default executable name: the package's name when built without
 /// FILE (D-107), else FILE's stem.
 /// A package's executable (D-2019): `target/<profile>/[<triple>/]<name>`
-/// beside its charmi.toml (`manifest`); the profile is `dev` (-O0, the
-/// default), `release` (-O2) or `small` (-Os); a `--target` adds its triple.
+/// beside its charmi.toml (`manifest`); the profile is the command's
+/// (D-2027: `dev` by default); a `--target` adds its triple.
 /// Empty when the package has no usable name.
 fn target_path(
     argv: &List([]u8),
@@ -1401,7 +1529,7 @@ fn target_path(
     let dir = manifest.slice(0, manifest.len -% base.len) ?? ""
     add_or(out, dir)?
     add_or(out, "target/")?
-    add_or(out, profile_dir(a.opt_level))?
+    add_or(out, profile_of(a))?
     add_or(out, "/")?
     if a.target is Some(t) {
         add_or(out, val(argv, t))?
@@ -1410,10 +1538,10 @@ fn target_path(
     add_or(out, name)
 }
 
-/// The `target/` subdirectory of an optimisation level (12d's profiles
-/// replace it).
-pub fn profile_dir(opt_level: u8) []u8 {
-    if opt_level == 2 { "release" } else if opt_level == 4 { "small" } else { "dev" }
+/// The profile the command uses (D-2027): `target/`'s subdirectory, the
+/// status line's and the `--json` events' name.
+fn profile_of(a: &CliArgs) []u8 {
+    if a.profile_name.len() > 0 { a.profile_name.as_slice() } else { "dev" }
 }
 
 // Every directory above the file `p`.
@@ -1699,9 +1827,13 @@ fn compile_with(
             defer abs.deinit()
             if not mem.starts_with(u8, p, "/") and sys.cwd_into(&mut abs) { add_or(&mut abs, "/")? }
             add_or(&mut abs, p)?
-            events.put_artifact(abs.as_slice(), &mut out.stdout)?
+            events.put_artifact(abs.as_slice(), profile_of(a), &mut out.stdout)?
         }
-        events.put_finished(exit, &mut out.stdout)?
+        if check_only {
+            events.put_finished(exit, &mut out.stdout)?
+        } else {
+            events.put_finished_profile(exit, profile_of(a), &mut out.stdout)?
+        }
         return Ok(ok)
     }
     let status = shows_status(a)
@@ -1767,11 +1899,9 @@ fn finished_line(env: &Env, a: &CliArgs, output: ?[]u8, ns: u64, o: &mut List(u8
     if is(a, "check") {
         add_or(&mut rest, "check")?
     } else {
-        add_or(&mut rest, profile_dir(a.opt_level))?
-        add_or(
-            &mut rest,
-            if a.opt_level == 2 { " [-O2" } else if a.opt_level == 4 { " [-Os" } else { " [-O0" },
-        )?
+        add_or(&mut rest, profile_of(a))?
+        add_or(&mut rest, " [")?
+        add_or(&mut rest, project.level_flag(a.opt_level))?
         add_or(&mut rest, if a.debug { " -g]" } else { "]" })?
         if is(a, "build") and output is Some(p) {
             add_or(&mut rest, " ")?
@@ -1898,7 +2028,7 @@ fn cmd_test(
         &mut out.stdout,
         &mut out.stderr,
     )
-    if a.json and r is Ok(st) { events.put_finished(st, &mut out.stdout)? }
+    if a.json and r is Ok(st) { events.put_finished_profile(st, profile_of(a), &mut out.stdout)? }
     r
 }
 

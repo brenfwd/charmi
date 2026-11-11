@@ -10,7 +10,9 @@ drives the binary in a fresh temporary directory with a private
 * ``[package] edition``;
 * ``add`` / ``remove`` (path and git dependencies, the manifest kept byte for
   byte around the entry, put back when the fetch fails), ``tree``, ``update``'s
-  report, ``clean`` (part 2, D-2020 / D-2021).
+  report, ``clean`` (part 2, D-2020 / D-2021);
+* profiles: ``--release``, ``--profile``, ``[profile.*]``, ``-O1`` / ``-O3``,
+  ``target/<profile>/`` and the cache shared by equal settings (12d, D-2027).
 
     uv run python -m unittest tests.charmc.test_charmi_cmd   (CHARMC=path overrides the binary)
 """
@@ -249,8 +251,9 @@ class StatusAndJsonTests(CharmiTest):
         r = self.charmi("build", "--json", cwd=pkg)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         events = [json.loads(line) for line in r.stdout.splitlines()]
-        self.assertEqual(events, [{"type": "artifact", "path": os.path.realpath(os.path.join(pkg, "target", "dev", "hello"))},
-                                  {"type": "finished", "status": "ok", "exit": 0}])
+        self.assertEqual(events, [{"type": "artifact", "path": os.path.realpath(os.path.join(pkg, "target", "dev", "hello")),
+                                   "profile": "dev"},
+                                  {"type": "finished", "status": "ok", "exit": 0, "profile": "dev"}])
         with open(os.path.join(pkg, "src", "main.charmi"), "a", encoding="utf-8") as f:
             f.write("\nfn bad() i32 { true }\n")
         r = self.charmi("check", "--json", cwd=pkg)
@@ -277,7 +280,7 @@ class StatusAndJsonTests(CharmiTest):
         self.assertEqual(tests['main: "bad"']["result"], "failed")
         self.assertIsInstance(tests['main: "greeting"']["time"], float)
         self.assertIn("stderr", tests['main: "bad"'])
-        self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 1})
+        self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 1, "profile": "dev"})
         r = self.charmi("--version", "--json")
         v = json.loads(r.stdout)
         self.assertEqual((v["type"], v["edition"]), ("version", "2026"))
@@ -529,6 +532,147 @@ def _available() -> bool:
 
 if not _available():
     raise unittest.SkipTest("no charmc built (uv run python tests/charmc/wasm_build.py)")
+
+LEAKS = """import std.mem
+import std.mem.Box
+
+fn run(env: &Env) !void {
+    let b = Box(u32).new(env.allocator(), 7)?
+    // SAFETY: a deliberate leak, for the check to find.
+    unsafe { mem.leak(Box(u32), b) }
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}
+"""
+
+
+class ProfileTests(CharmiTest):
+    """Profiles (12d, D-2027): built-in and `[profile.*]`, flags over profiles, target/, the cache, --json, errors."""
+
+    def package(self, profiles: str = "", main: str | None = None) -> str:
+        r = self.charmi("new", "hello", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pkg = os.path.join(self.work, "hello")
+        with open(os.path.join(pkg, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write(profiles)
+        if main is not None:
+            with open(os.path.join(pkg, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write(main)
+        return pkg
+
+    def finished(self, pkg: str, *args: str) -> str:
+        """The `Finished` line of `build -v ARGS` (the build must succeed)."""
+        r = self.charmi("build", "-v", *args, cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = r.stderr.splitlines()[-1]
+        return re.sub(r" in \d+\.\d\ds$", "", line.strip())
+
+    def test_builtin_profiles(self) -> None:
+        pkg = self.package()
+        self.assertEqual(self.finished(pkg), "Finished dev [-O0] target/dev/hello")
+        self.assertEqual(self.finished(pkg, "--release"), "Finished release [-O2] target/release/hello")
+        self.assertEqual(self.finished(pkg, "--profile", "small"), "Finished small [-Os] target/small/hello")
+        self.assertEqual(self.finished(pkg, "-O2"), "Finished release [-O2] target/release/hello")  # 12c's spelling
+        self.assertEqual(self.finished(pkg, "-O3"), "Finished dev [-O3] target/dev/hello")
+        self.assertEqual(self.finished(pkg, "--release", "-O1", "-g"), "Finished release [-O1 -g] target/release/hello")
+        self.assertEqual(self.run_exe(os.path.join(pkg, "target", "release", "hello")).stdout, "Hello, world!\n")
+        r = self.charmi("run", "--release", "-v", cwd=pkg)
+        self.assertEqual((r.returncode, r.stdout), (0, "Hello, world!\n"), r.stderr)
+        self.assertIn("    Finished release [-O2] in ", r.stderr)
+        r = self.charmi("test", "--release", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_manifest_profiles(self) -> None:
+        pkg = self.package("\n[profile.release]\ndebug = true\n\n[profile.bench]\ninherits = \"release\"\nopt-level = 3\n"
+                           "\n[profile.tiny]\nopt-level = \"s\"\n")
+        self.assertEqual(self.finished(pkg), "Finished dev [-O0] target/dev/hello")  # dev unchanged
+        self.assertEqual(self.finished(pkg, "--release"), "Finished release [-O2 -g] target/release/hello")
+        self.assertEqual(self.finished(pkg, "--profile", "bench"), "Finished bench [-O3 -g] target/bench/hello")
+        self.assertEqual(self.finished(pkg, "--profile=bench", "-O1", "-g0"), "Finished bench [-O1] target/bench/hello")
+        self.assertEqual(self.finished(pkg, "--profile", "tiny"), "Finished tiny [-Os] target/tiny/hello")  # inherits dev
+        self.assertEqual(self.run_exe(os.path.join(pkg, "target", "bench", "hello")).stdout, "Hello, world!\n")
+        r = self.charmi("build", "--json", "--profile", "bench", cwd=pkg)
+        events = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(events, [{"type": "artifact", "path": os.path.realpath(os.path.join(pkg, "target", "bench", "hello")),
+                                   "profile": "bench"},
+                                  {"type": "finished", "status": "ok", "exit": 0, "profile": "bench"}])
+        r = self.charmi("check", "--profile", "bench", cwd=pkg)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_leak_check_order(self) -> None:
+        pkg = self.package("\n[profile.dev]\nleak-check = true\n", main=LEAKS)
+        r = self.charmi("run", cwd=pkg)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error: 1 allocations (4 bytes) still live at exit", r.stderr)
+        r = self.charmi("run", "--release", cwd=pkg)  # release does not inherit dev's table
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        # a profile over [build]: `leak-check = false` turns [build]'s off
+        with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "hello"\n\n[build]\nleak_check = true\n\n[profile.release]\nleak-check = false\n')
+        self.assertEqual(self.charmi("run", cwd=pkg).returncode, 1)
+        self.assertEqual(self.charmi("run", "--release", cwd=pkg).returncode, 0)
+        self.assertEqual(self.charmi("run", "--release", "--leak-check", cwd=pkg).returncode, 1)  # the flag wins
+
+    def test_cache_keyed_by_settings(self) -> None:
+        pkg = self.package("\n[profile.fast]\ninherits = \"release\"\n\n[profile.faster]\ninherits = \"release\"\nopt-level = 3\n")
+        r = self.charmi("build", "-v", "--release", cwd=pkg)
+        self.assertIn("Compiling hello", r.stderr)
+        r = self.charmi("build", "-v", "--profile", "fast", cwd=pkg)  # the same settings: a hit
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Compiling", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(pkg, "target", "fast", "hello")))
+        r = self.charmi("build", "-v", "--profile", "faster", cwd=pkg)  # -O3: its own entry
+        self.assertIn("Compiling hello", r.stderr)
+        r = self.charmi("build", "-v", "-O3", cwd=pkg)  # dev at -O3 is faster's settings in another directory
+        self.assertNotIn("Compiling", r.stderr)
+
+    def test_errors(self) -> None:
+        pkg = self.package("\n[profile.bench]\ninherits = \"release\"\n")
+        r = self.charmi("build", "--profile", "nope", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: there is no profile `nope`\n  = help: the profiles are dev, release, small, "
+                                   "bench, or one you define: `[profile.nope]` in charmi.toml\n")
+        r = self.charmi("build", "--release", "--profile", "bench", cwd=pkg)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--release` is `--profile release`: give one of them, not `--profile bench` too", r.stderr)
+        r = self.charmi("build", "--profile", cwd=pkg)
+        self.assertEqual(r.returncode, 2)
+        cases = [
+            ('[profile.release]\nopt-level = 5\n',
+             "`profile.release.opt-level` in `charmi.toml` must be 0, 1, 2, 3 or `\"s\"`", "opt-level = 3"),
+            ('[profile.release]\ndebug = "yes"\n',
+             "`profile.release.debug` in `charmi.toml` must be `true` or `false`", "debug = true"),
+            ('[profile.release]\ninherits = "dev"\n',
+             "`profile.release.inherits` in `charmi.toml`: a built-in profile inherits nothing", "[profile.bench]"),
+            ('[profile.bench]\ninherits = "fast"\n',
+             "`profile.bench.inherits` in `charmi.toml` names `fast`, which is not a profile", "inherit `dev`"),
+            ('[profile.a]\ninherits = "b"\n[profile.b]\ninherits = "a"\n',
+             "`profile.a.inherits` in `charmi.toml` makes a cycle", "inherit `dev`"),
+            ('[profile."a b"]\n',
+             "`[profile.a b]`: a profile name is a directory name of `target/`", "letters, digits"),
+            ('[profile.dev]\nleak-check = 1\n',
+             "`profile.dev.leak-check` in `charmi.toml` must be `true`, `false` or `\"all\"`", "leak-check = true"),
+        ]
+        for toml, message, help_text in cases:
+            with self.subTest(toml=toml):
+                with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
+                    f.write('[package]\nname = "hello"\n\n' + toml)
+                r = self.charmi("build", cwd=pkg)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("error[D004]: " + message, r.stderr)
+                self.assertIn(help_text, r.stderr)
+        with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "hello"\n\n[profile.release]\nopt_level = 3\n')
+        r = self.charmi("build", "--release", cwd=pkg)  # an unknown key is a note, as in [build]
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("`profile.release.opt_level` in `charmi.toml` is ignored", r.stderr)
+        self.assertIn("did you mean `opt-level`?", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
