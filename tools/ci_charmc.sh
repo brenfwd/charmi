@@ -67,6 +67,8 @@ check)
     step env CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest tests.charmc.test_buildcache
     # the `charmi` command (phase 12c): new / init, help, --version, target/, edition, in temporary directories
     step uv run python -m unittest tests.charmc.test_charmi_cmd
+    # `charmi doc` and doc examples (phase 12k): the site, escaping, links, search, `charmi test` running examples
+    step uv run python -m unittest tests.charmc.test_charmi_doc
     exit $status
     ;;
 *)
