@@ -791,8 +791,12 @@ class StartupTests(unittest.TestCase):
             self.assertIn("@munmap(", main)
             self.assertIn("@pthread_attr_setstack(", main)
             self.assertNotIn("pthread_attr_setstacksize", main)
-            for name in ("pthread_getattr_np", "pthread_attr_getstack", "pthread_self", "charmi:syscall"):
+            for name in ("pthread_getattr_np", "pthread_attr_getstack", "charmi:syscall"):
                 self.assertNotIn(name, text)
+            # std.sys.macos's pthread stack calls (D-1963) are declared on every target, like its other externs,
+            # but a Linux build never calls them
+            for name in ("pthread_self", "pthread_get_stackaddr_np", "pthread_attr_setstacksize"):
+                self.assertNotRegex(text, r"call [^\n]*@" + name + r"\(")
         # the same calls, but a static start-up first makes RELRO read-only
         # (phase 7f, D-505): no loader does it
         calls = [re.findall(r"call \S+ (@[\w\".:]+)\(", t.split("define i32 @main(")[1].split("\n}\n")[0])
