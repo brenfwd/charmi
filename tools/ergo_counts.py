@@ -95,6 +95,11 @@ ROWS: list[tuple[str, str, str]] = [
     ("sort-fn", r"\bfn [a-z_0-9]*sort[a-z_0-9]*\(", "hand-written sort functions"),
     ("String.new", r"String\.new\(", "`String.new(`"),
     ("unsafe", r"\bunsafe\b", "`unsafe`"),
+    ("closure-typed-params", r"\bfn (\|[^|]*\| *)?\([a-z_][a-z_0-9]*: [^)]*\) *[^{]*\{",
+     "closure literals with typed parameters (phase 11x: types from the expected `fn` type)"),
+    ("closure-empty-captures", r"\bfn \|\|", "`fn ||` (phase 11x: `fn (..)` without captures)"),
+    ("explicit-comptime-arg", r"\bmem\.(swap|replace)\(([A-Z]\w*(\([^)]*\))?|[iu](8|16|32|64|128|size)|bool|f32|f64), ",
+     "`mem.swap(T, ..)` / `mem.replace(T, ..)` with the type written (phase 11x: inferred)"),
 ]
 
 NAMES = [r[0] for r in ROWS]
