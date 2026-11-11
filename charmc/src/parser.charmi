@@ -771,8 +771,17 @@ fn looks_like_struct_body(p: &Parser, empty: bool) bool {
     is_ident(&n2) and (tok_is(p, &n3, ":") or tok_is(p, &n3, ","))
 }
 
-/// `test` or `bench` (D-2069): contextual words, a block only before a string literal.
-fn is_test_kw(p: &Parser, t: &Token) bool { ident_is(p, t, "test") or ident_is(p, t, "bench") }
+/// `test`, `bench` (D-2069) or `fuzz` (D-2074): contextual words, a block only before a string literal.
+fn is_test_kw(p: &Parser, t: &Token) bool {
+    ident_is(p, t, "test") or ident_is(p, t, "bench") or ident_is(p, t, "fuzz")
+}
+
+/// The keyword of the test-like block that starts at `t`, in backquotes for a message.
+fn test_kw_quoted(p: &Parser, t: &Token) []u8 {
+    if ident_is(p, t, "bench") { return "`bench`" }
+    if ident_is(p, t, "fuzz") { return "`fuzz`" }
+    "`test`"
+}
 
 fn cur(p: &Parser) Token { tok_at(p, p.pos) }
 
@@ -2425,7 +2434,8 @@ fn parse_test_decl(
     doc: ?Text,
 ) PErr!NodeId {
     let is_bench = ident_is(p, &cur(p), "bench")
-    let kw: []u8 = if is_bench { "bench" } else { "test" }
+    let is_fuzz = ident_is(p, &cur(p), "fuzz")
+    let kw: []u8 = if is_bench { "bench" } else if is_fuzz { "fuzz" } else { "test" }
     if is_pub or pub_package {
         clear(p)
         m(p, "a `")?
@@ -2457,7 +2467,7 @@ fn parse_test_decl(
         lab(p, "not allowed on a test")?
         report(p, "S008", sp)?
     }
-    _ = advance(p)?  // `test` / `bench`
+    _ = advance(p)?  // `test` / `bench` / `fuzz`
     let name_tok = advance(p)?
     let data_len = p.ds.get_text(tok_bytes(&name_tok)).len
     if name_tok.is_raw {
@@ -2490,6 +2500,19 @@ fn parse_test_decl(
         let (ps, _) = parse_params(p, ParamsOf.Function)?
         params = ps
     }
+    if is_fuzz and params.len == 0 {
+        clear(p)
+        m(p, "fuzz `")?
+        add_bytes(&mut p.mb, p.ds.get_text(tok_bytes(&name_tok)))?
+        m(p, "` has no inputs")?
+        lab(p, "nothing to generate")?
+        hlp(
+            p,
+            "name the generated values as parameters, `fuzz \"name\" (xs: []u8, n: u32) { .. }`, or write a `test` (decisions D-2074)",
+        )?
+        report(p, "S008", name_tok.span)?
+    }
+    if is_fuzz { check_fuzz_params(p, params)? }
     let saved = (p.in_bench, p.measures)
     p.in_bench = is_bench
     p.measures = 0
@@ -2518,7 +2541,49 @@ fn parse_test_decl(
         name_span: Some(name_tok.span),
         params: params,
         is_bench: is_bench,
+        is_fuzz: is_fuzz,
     }))
+}
+
+/// S008 for a fuzz parameter named like an earlier one: each is a generated value of its own name.
+fn check_fuzz_params(p: &mut Parser, params: Range) PErr!void {
+    var i: usize = 0
+    while i < (params.len as usize) {
+        let a = *(p.ast.list(params).get(i) ?? break)
+        var j: usize = 0
+        while j < i {
+            let b = *(p.ast.list(params).get(j) ?? break)
+            j += 1
+            let (sa, na) = match p.ast.get(a) {
+                Some(n) => match n.kind {
+                    Kind.Param(pp) => (pp.name_span, pp.name),
+                    _ => continue,
+                },
+                None => continue,
+            }
+            let nb = match p.ast.get(b) {
+                Some(n) => match n.kind {
+                    Kind.Param(pp) => pp.name,
+                    _ => continue,
+                },
+                None => continue,
+            }
+            if p.ast.names.get(na) == p.ast.names.get(nb) {
+                clear(p)
+                m(p, "the fuzz parameter `")?
+                add_bytes(&mut p.mb, p.ast.names.get(na))?
+                m(p, "` is declared twice")?
+                lab(p, "a second input of this name")?
+                hlp(
+                    p,
+                    "each parameter is one generated value: give this one another name (decisions D-2074)",
+                )?
+                report(p, "S008", sa)?
+            }
+        }
+        i += 1
+    }
+    Ok()
 }
 
 /// A doc example's `test` in a member of a file doctest.expand rewrote: parsed
@@ -3100,7 +3165,7 @@ fn parse_stmt(p: &mut Parser) PErr!?NodeId {
             lift_doc_test(p, start, &t, ast.NONE, None)?
             return Ok(None)
         }
-        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
+        let kw: []u8 = test_kw_quoted(p, &t)
         clear(p)
         m(p, kw)?
         m(p, " blocks are only allowed at module level")?
@@ -5415,7 +5480,7 @@ fn parse_interface_member(
         if p.ds.is_doc_file(p.file) {
             return lift_doc_test(p, mstart, &t, ast.NONE, doc)
         }
-        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
+        let kw: []u8 = test_kw_quoted(p, &t)
         clear(p)
         m(p, kw)?
         m(p, " blocks are only allowed at module level")?
@@ -5618,7 +5683,7 @@ fn parse_member(
         if p.ds.is_doc_file(p.file) {
             return lift_doc_test(p, mstart, &t, attrs, doc)
         }
-        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
+        let kw: []u8 = test_kw_quoted(p, &t)
         clear(p)
         m(p, kw)?
         m(p, " blocks are only allowed at module level")?

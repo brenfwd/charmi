@@ -569,9 +569,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   no did-you-mean against `E`'s variants.  (5) Signature help guesses whether a call leaves out its comptime type
   arguments from the first argument's text (`&x`, a literal, a local); a call or a field access as the first argument
   keeps `comptime T: type` highlighted until sema's view of the call is read instead.
-- **Comptime `T` from a generic struct argument** (D-1833 item 1): `xs: &mut List(T)` is not a source, so
-  `sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` cannot drop `u32` (nor `Indexes`, all-or-none).  Needs a record of
-  the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
 - **`mem.dispose(T, x)` on `?T`** (11r checklist item 1): not added in unit 2 (D-1776); `o.consume(fn (x) {
@@ -973,3 +970,10 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
   runner).  Cheap to move into the CLI; harmless.
 - **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.
+
+## 12j fuzz blocks: review findings left open (2026-11-11)
+
+- A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
+- A tuple parameter gives C011 (the stray C012 is fixed).
+- Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
+- Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.

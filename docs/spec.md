@@ -704,7 +704,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
       text.fmt("the field `{}` has type `{}`, which has no wire form", (path, F))
   }
   ```
-- **Comptime type arguments from arguments (D-351, D-1833).** A `comptime T: type` parameter may be left out of a call when a later run-time parameter's type is `T`, `&T`, `&mut T`, `[]T` / `[]mut T` or `*T` / `*mut T`: `T` is the type of that argument, read through the same shape (`&[N]T` gives `T` for `[]T`). A call leaves out all such parameters or none (`mem.swap(&mut a, &mut b)` or `mem.swap(i32, &mut a, &mut b)`). Several sources must agree, and an untyped literal (`1`, `2.0`, `null`) gives no type but follows a typed source (`larger(n, 3)`); otherwise T065. A generic struct applied to `T` (`&mut List(T)`) is not a source yet.
+- **Comptime type arguments from arguments (D-351, D-1833).** A `comptime T: type` parameter may be left out of a call when a later run-time parameter's type is `T`, `&T`, `&mut T`, `[]T` / `[]mut T` or `*T` / `*mut T`: `T` is the type of that argument, read through the same shape (`&[N]T` gives `T` for `[]T`). A call leaves out all such parameters or none (`mem.swap(&mut a, &mut b)` or `mem.swap(i32, &mut a, &mut b)`). Several sources must agree, and an untyped literal (`1`, `2.0`, `null`) gives no type but follows a typed source (`larger(n, 3)`); otherwise T065. A type constructor applied to `T` is a source too (`xs: &mut List(T)`, `p: &Pair(u8, T)`): `T` is that argument of the constructor call that made the argument's type.
 
 ### 6.2 Generic checking model
 
@@ -932,6 +932,7 @@ extern "c" {
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
 | `std.testing` | `test "name" { ... }` blocks (top-level item), `test "t" (env: Env)` / `test "t" (alloc: Allocator)`, `expect_eq` returning errors (tests are `!void`), an automatic per-test leak check |
+| `std.testing` fuzz | `fuzz "name" (xs: []u8, n: u32) { body }` blocks (a `test` whose parameters are generated from their types: integers with boundary values, floats, `bool`, payload-free enums, `?T`, `[]T`, structs with `pub` fields; 256 cases from a seed derived from the name, `CHARMI_FUZZ_SEED` / `CHARMI_FUZZ_CASES`; the first failure is shrunk and printed with its seed; no parameters is S008, an ungeneratable type C011; `fuzz` is a contextual word; D-2074..D-2076) |
 | `std.bench` | `bench "name" { setup; measure { body } }` blocks (top-level item, the parameters of a `test`; exactly one `measure`, S010; `bench` and `measure` are contextual words): `charmi bench` runs them, `charmi test` skips them; `keep(x)` returns `x` hidden from the optimizer (an empty `asm` with a memory clobber); the runner sizes batches (about 10 ms) and reports per iteration the median CPU time, its median absolute deviation, the minimum, the wall clock and the allocations (D-2069..D-2071) |
 | `std.llvm` | the LLVM-C API for the self-hosted compiler (phase 8): `init` (once per process); `std.llvm.ir` (linear `Context`, `MemoryBuffer`, `Module`, `Builder`; `parse_ir`), `std.llvm.target` (linear `TargetMachine`, `emit` with frame sizes, host CPU), `std.llvm.passes` (charmi0's pipelines); no `@link`: linked with `tools/llvm_config.py`'s words (decisions D-470..D-479) |
 

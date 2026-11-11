@@ -1011,5 +1011,841 @@ test "fail" {
 
 // For `expect_no_leaks` (last, so the lines above keep their numbers).
 import std.heap
+import std.mem
+import std.meta.build.build
+import std.meta.text
 // Float rendering (phase 5e, decisions D-251); it allocates nothing.
 import std.str.num
+
+// -- fuzz blocks (phase 12j, decisions D-2074..D-2081) ---------------------------
+//
+// `fuzz "name" (xs: []u8, n: u32) { body }` is checked as a `test` whose body is
+// `testing.fuzz_run("name", fn (st) { let xs = st.arg("xs", []u8); let n = st.arg("n", u32); body })?`.
+// The runner draws every random choice of a case from one recorded stream of `u64`s (`Fuzz.draws`);
+// a failing case is shrunk by editing that stream (removing runs of draws, making each draw
+// smaller) and running the body again on what the unchanged generators make of it, so shrinking
+// needs no per-type code and every generator shrinks toward its first value (0, false, the first
+// variant, the empty list).
+
+extern "c" {
+    fn getenv(name: *u8) ?*u8
+}
+
+// Draws one case may use; the generators read 0s past the end of a shorter replayed stream.
+const FUZZ_DRAWS: usize = 2048
+// Cases per fuzz block (`charmi test --fuzz-cases N`).
+const FUZZ_DEFAULT_CASES: u64 = 256
+// Nesting of generated lists, options and structs.
+const FUZZ_DEPTH: u32 = 4
+// Runs of the body one shrink may spend.
+const FUZZ_SHRINK_RUNS: u64 = 40000
+// Arena block size for generated lists.
+const FUZZ_ARENA_BLOCK: usize = 65536
+
+// The generator behind every fuzz case: xoshiro256** seeded through splitmix64.  The stream
+// of a seed is part of the contract (a printed seed must stay valid), and a test pins it.
+pub const Rng = struct {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+
+    pub fn new(seed: u64) Rng {
+        var x = seed
+        let a = splitmix(&mut x)
+        let b = splitmix(&mut x)
+        let c = splitmix(&mut x)
+        let d = splitmix(&mut x)
+        Rng { s0: a, s1: b, s2: c, s3: d }
+    }
+
+    pub fn next(self: &mut Rng) u64 {
+        let result = rotl7(self.s1 *% 5) *% 9
+        let t = self.s1 << 17
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl45(self.s3)
+        result
+    }
+}
+
+fn splitmix(x: &mut u64) u64 {
+    *x = *x +% 0x9E3779B97F4A7C15
+    var z = *x
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+fn rotl7(x: u64) u64 {
+    (x << 7) | (x >> 57)
+}
+
+fn rotl45(x: u64) u64 {
+    (x << 45) | (x >> 19)
+}
+
+// The state of a fuzz run.  It lives in a block of its own that `Fuzz` points to, because the
+// borrow checker takes a `[]u8` result of a method for a possible view of any `[N]u8` inside
+// the receiver: with the arrays here, two `st.arg(..)` calls whose results are both alive would
+// be B001.  The generators are free functions of the raw pointer for the same reason.
+const FuzzState = struct {
+    draws: [2048]u64,
+    len: usize,
+    pos: usize,
+    replay: bool,
+    rng: Rng,
+    blocks: [256]FuzzBlock,
+    nblocks: usize,
+    spans: [256]FuzzSpan,
+    nspans: usize,
+    depth: u32,
+    log: Text,
+
+    // The next random choice: replayed from the stream (0 past its end) or drawn and recorded.
+    fn draw(self: &mut FuzzState) u64 {
+        self.draw_biased(0, 0, false)
+    }
+
+    // `draw` for an integer: a fresh draw is 0, 1, -1, `mx` or `mn` (the bits of the type's largest
+    // and smallest value), a number in 0..32 or in -16..-1 one time in 8 each, else random.  A replayed draw is what the stream says.
+    fn draw_biased(self: &mut FuzzState, mx: u64, mn: u64, biased: bool) u64 {
+        let i = self.pos
+        self.pos = i +% 1
+        if self.replay {
+            if i < self.len and i < 2048 {
+                return self.draws[i]
+            }
+            return 0
+        }
+        var v = self.rng.next()
+        if biased {
+            let k = v % 8
+            if k == 0 { v = 0 }
+            if k == 1 { v = 1 }
+            if k == 2 { v = 18446744073709551615 }
+            if k == 3 { v = mx }
+            if k == 4 { v = mn }
+            if k == 5 { v = (v >> 3) % 33 }
+            if k == 6 { v = 0 -% ((v >> 3) % 16 +% 1) }
+        }
+        if i < 2048 {
+            self.draws[i] = v
+            self.len = i +% 1
+        }
+        v
+    }
+
+    // Adds `name = value` to the description of the case.
+    fn note(self: &mut FuzzState, name: []u8, value: []u8) void {
+        if self.log.len > 0 {
+            self.log.push_all(", ")
+        }
+        self.log.push_all(name)
+        self.log.push_all(" = ")
+        self.log.push_all(value)
+    }
+
+    // Starts case `c` of seed `seed`: the generator of that case alone, an empty log.
+    fn start(self: &mut FuzzState, seed: u64, c: u64) void {
+        var x = seed ^ (c *% 0xD1B54A32D192ED03)
+        self.rng = Rng.new(splitmix(&mut x))
+        self.begin(false)
+    }
+
+    fn begin(self: &mut FuzzState, replay: bool) void {
+        self.replay = replay
+        self.pos = 0
+        if not replay { self.len = 0 }
+        self.depth = 0
+        self.nspans = 0
+        self.log = Text.new(DESC_CAP)
+        self.release()
+    }
+
+    // Frees the lists of the case that ended.
+    fn release(self: &mut FuzzState) void {
+        let page = heap.page()
+        var k: usize = 0
+        while k < self.nblocks and k < 256 {
+            let b = self.blocks[k]
+            // SAFETY: `b` records a live block of the page allocator (see `fuzz_slice`), freed once.
+            unsafe { page.free_bytes(@bit_cast(*mut u8, b.addr), b.bytes, b.align) }
+            k += 1
+        }
+        self.nblocks = 0
+    }
+}
+
+/// The inputs of one fuzz case: a `fuzz` block's body calls `st.arg("name", T)` for each
+/// parameter.  Made by `fuzz_run`.
+pub const Fuzz = struct {
+    // The address of the `FuzzState` (an integer, so no borrow of the `Fuzz` reaches a result).
+    addr: usize,
+
+    /// The value of the next parameter `name` of type `T`, generated from the stream and written
+    /// to the case's description (`name = value`).  `T` may be an integer, a float, `bool`, an
+    /// enum without payloads, `?U`, `[]U` (up to 24 elements, kept until the case ends) or a
+    /// struct of these.
+    /// The success value of a fuzz body (the expansion's tail, so it names nothing a parameter could hide).
+    pub fn pass(self: &Fuzz) TestError!void { Ok() }
+
+    pub fn arg(self: &mut Fuzz, name: []u8, comptime T: type) T {
+        // SAFETY: `addr` is the address of the live `FuzzState` `fuzz_run` made.
+        let st = unsafe { @bit_cast(*mut FuzzState, self.addr) }
+        let v = fuzz_gen(T, st)
+        var line = Text.new(DESC_CAP)
+        comptime if T == []u8 {
+            fuzz_bytes(&mut line, v)
+        } else {
+            fuzz_render(T, &v, &mut line)
+        }
+        fz(st).note(name, line.view())
+        v
+    }
+}
+
+// `render` for a fuzz parameter: also structs (`Pt { x: 1, c: Color.Red }`), `?U` and lists of these.
+fn fuzz_render(comptime T: type, x: &T, out: &mut Text) void {
+    comptime if T.kind_of == .Slice {
+        comptime if not is_byte(T.child) {
+            out.push(91)
+            for (i, e) in (*x).enumerate() {
+                if i > 0 {
+                    out.push_all(", ")
+                }
+                if out.cut {
+                    break
+                }
+                fuzz_render(T.child, &e, out)
+            }
+            out.push(93)
+            return
+        }
+    }
+    comptime if T.kind_of == .Enum {
+        comptime if fuzz_is_option(T) {
+            match *x {
+                Some(v) => {
+                    out.push_all("Some(")
+                    fuzz_render(T.variants[0].payload, &v, out)
+                    out.push(41)
+                },
+                None => out.push_all("None"),
+            }
+            return
+        }
+    }
+    comptime if T.kind_of == .Struct {
+        comptime if not T.linear {
+            out.push_all(T.name)
+            out.push_all(" { ")
+            var first = true
+            comptime for f in T.fields {
+                if not first {
+                    out.push_all(", ")
+                }
+                first = false
+                out.push_all(f.name)
+                out.push_all(": ")
+                let fv = @field(*x, f.name)
+                fuzz_render(f.ty, &fv, out)
+            }
+            out.push_all(" }")
+            return
+        }
+    }
+    render(T, x, out)
+}
+
+// `b` as a string literal in which every byte outside printable ASCII is `\xHH`.
+fn fuzz_bytes(out: &mut Text, b: []u8) void {
+    out.push(34)
+    for c in b {
+        if c < 32 or c >= 127 {
+            out.push_all("\\x")
+            push_hex(out, c as u128, 2)
+        } else if c == 34 or c == 92 {
+            out.push(92)
+            out.push(c)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34)
+}
+
+// The address of `st`.
+fn fuzz_addr(st: *mut FuzzState) usize {
+    // SAFETY: the address as an integer; nothing is read through it.
+    unsafe { @bit_cast(usize, st) }
+}
+
+// The state behind `st`.
+fn fz(st: *mut FuzzState) &mut FuzzState {
+    // SAFETY: `st` is the live block `fuzz_run` made, used by one case at a time.
+    unsafe { &mut *st }
+}
+
+// A value of type `T` made from the stream: integers (0, 1, the extremes and -1 weighted), floats
+// (also NaN and the infinities), `bool`, payload-free enums, `?U`, `[]U` and structs of these.
+fn fuzz_gen(comptime T: type, st: *mut FuzzState) T {
+    comptime if fuzz_kind(T) == 1 {
+        return fuzz_int(T, st)
+    } else if fuzz_kind(T) == 2 {
+        return fz(st).draw() % 2 == 1
+    } else if fuzz_kind(T) == 3 {
+        return fuzz_float(T, st)
+    } else if fuzz_kind(T) == 4 {
+        return fuzz_slice(T.child, st)
+    } else if fuzz_kind(T) == 5 {
+        return fuzz_option(T, st)
+    } else if fuzz_kind(T) == 6 {
+        return fuzz_plain(T, st)
+    } else if fuzz_kind(T) == 7 {
+        return fuzz_struct(T, st)
+    } else {
+        @compile_error(
+            text.fmt(
+                "fuzz: cannot generate a `{}`: a fuzz parameter is an integer, float, `bool`, enum without payloads, `?T`, `[]T` or a struct of these with `pub` fields (generate other values inside the body from these)",
+                T,
+            ),
+        )
+    }
+}
+
+fn fuzz_int(comptime T: type, st: *mut FuzzState) T {
+    comptime if T.BITS > 64 {
+        let hi = fz(st).draw()
+        let lo = fz(st).draw()
+        return (((hi as u128) << 64) | (lo as u128)).truncate(T)
+    } else {
+        // One draw, the value's low bits: shrinking the draw shrinks the value.
+        let mx = (T.MAX as i128).truncate(u64)
+        let mn = (T.MIN as i128).truncate(u64)
+        return fz(st).draw_biased(mx, mn, true).truncate(T)
+    }
+}
+
+fn fuzz_float(comptime T: type, st: *mut FuzzState) T {
+    let k = fz(st).draw() % 16
+    if k == 0 { return 0.0 }
+    if k == 1 { return 1.0 }
+    if k == 2 { return -1.0 }
+    if k == 13 { return T.NAN }
+    if k == 14 { return T.INF }
+    if k == 15 { return -T.INF }
+    if k == 12 { return T.MAX }
+    let d = fz(st).draw()
+    let neg = fz(st).draw() % 2 == 1
+    comptime if T.size == 4 {
+        let u = ((d >> 48).truncate(u16) as f32) / 65536.0
+        let v = if k < 12 { u * 1000.0 } else { u * 1000000000.0 }
+        return if neg { -v } else { v }
+    } else {
+        let unit = ((d.truncate(u32) as f64) + ((d >> 43).truncate(u32) as f64) * 4294967296.0) /
+            9007199254740992.0
+        let v = if k < 12 { unit * 1000.0 } else { unit * 1000000000000.0 }
+        return if neg { -v } else { v }
+    }
+}
+
+fn fuzz_plain(comptime T: type, st: *mut FuzzState) T {
+    let n = T.variants.len as u64
+    let i = fz(st).draw() % n
+    comptime if T.size == 1 {
+        var tag: u8 = i.truncate(u8)
+        // SAFETY: a payload-free enum is its tag alone, the variant's index in 1 byte (see
+        // `tag_of`); `i < n` names a variant, and `tag` is a live byte of the size and alignment of `T`.
+        return unsafe { *@bit_cast(*T, &mut tag as *mut u8) }
+    }
+    comptime if T.size == 2 {
+        var tag: u16 = i.truncate(u16)
+        // SAFETY: as above, in 2 bytes.
+        return unsafe { *@bit_cast(*T, &mut tag as *mut u16) }
+    }
+    var tag: u32 = i.truncate(u32)
+    // SAFETY: as above, in 4 bytes.
+    unsafe { *@bit_cast(*T, &mut tag as *mut u32) }
+}
+
+fn fuzz_option(comptime T: type, st: *mut FuzzState) T {
+    // None first, so shrinking removes the payload.
+    if fz(st).draw() % 4 == 0 or fz(st).depth >= FUZZ_DEPTH {
+        return None
+    }
+    fz(st).depth = fz(st).depth +% 1
+    let inner = fuzz_gen(T.variants[0].payload, st)
+    fz(st).depth = fz(st).depth -% 1
+    Some(inner)
+}
+
+fn fuzz_struct(comptime T: type, st: *mut FuzzState) T {
+    fz(st).depth = fz(st).depth +% 1
+    let v = build(T, fn (comptime f) { fuzz_gen(f.ty, st) })
+    fz(st).depth = fz(st).depth -% 1
+    v
+}
+
+fn fuzz_slice(comptime U: type, st: *mut FuzzState) []U {
+    // Lengths 0 to 24 are the draws themselves, so shrinking a draw shrinks the list.
+    let len_at = fz(st).pos
+    let raw = fz(st).draw()
+    var n = if raw < 25 { raw } else { raw % 25 }
+    if fz(st).depth >= FUZZ_DEPTH or fz(st).nblocks >= 256 { n = 0 }
+    let page = heap.page()
+    let p = match page.alloc(U, n as usize) {
+        Ok(q) => q,
+        Err(_) => return fuzz_empty(U),
+    }
+    if n > 0 {
+        // SAFETY: the address as an integer; nothing is read through it.
+        let addr = unsafe { @bit_cast(usize, p) }
+        let k = fz(st).nblocks
+        if k < 256 {
+            fz(st).blocks[k] = FuzzBlock {
+                addr: addr,
+                bytes: (n as usize) *% U.size,
+                align: U.align
+            }
+        }
+        fz(st).nblocks = k +% 1
+    }
+    fz(st).depth = fz(st).depth +% 1
+    var i: usize = 0
+    while i < (n as usize) {
+        let from = fz(st).pos
+        let e = fuzz_gen(U, st)
+        let ns = fz(st).nspans
+        if ns < 256 {
+            fz(st).spans[ns] = FuzzSpan { len_at: len_at, from: from, to: fz(st).pos }
+            fz(st).nspans = ns +% 1
+        }
+        // SAFETY: `p` has room for `n` elements and `i < n`; each slot is written once.
+        unsafe { *p.add(i) = e }
+        i += 1
+    }
+    fz(st).depth = fz(st).depth -% 1
+    // SAFETY: the first `n` slots were written above; the block lives until the case ends
+    // (`release`).
+    unsafe { mem.from_raw_parts(U, p as *U, n as usize) }
+}
+
+// How `fuzz` generates a `T`: 1 integer, 2 `bool`, 3 float, 4 slice, 5 option, 6 enum without payloads,
+// 7 struct, 0 not at all.
+fn fuzz_kind(comptime T: type) comptime_int {
+    comptime if T.kind_of == .Int { return 1 }
+    comptime if T.kind_of == .Bool { return 2 }
+    comptime if T.kind_of == .Float { return 3 }
+    comptime if T.kind_of == .Slice {
+        comptime if not T.child.linear { return 4 }
+    }
+    comptime if T.kind_of == .Enum {
+        comptime if fuzz_is_option(T) { return 5 }
+        comptime if fuzz_is_plain(T) { return 6 }
+    }
+    comptime if T.kind_of == .Struct {
+        comptime if not T.linear { return 7 }
+    }
+    0
+}
+
+// `?U` (an enum of `Some` and `None`) / an enum whose variants carry nothing.
+fn fuzz_is_option(comptime T: type) bool {
+    comptime if T.variants.len == 2 {
+        return T.variants[0].name == "Some"
+    }
+    false
+}
+
+fn fuzz_is_plain(comptime T: type) bool {
+    comptime if T.variants.len > 0 {
+        return tag_only(T) == 1
+    }
+    false
+}
+
+fn fuzz_empty(comptime U: type) []U {
+    // SAFETY: a zero-length slice reads nothing.
+    unsafe { mem.from_raw_parts(U, mem.dangling(U) as *U, 0) }
+}
+
+// A list generated in the current case (address, size, alignment), freed when the case ends.
+const FuzzBlock = struct { addr: usize, bytes: usize, align: usize }
+
+// One element of a generated list: the draws `from..to` made it, and the draw `len_at` gave the list's
+// length.  Shrinking removes an element by cutting its draws and lowering that length.
+const FuzzSpan = struct { len_at: usize, from: usize, to: usize }
+
+const Shrunk = struct {
+    best: [2048]u64,
+    len: usize,
+    cand: [2048]u64,
+    log: Text,
+    desc: Text,
+    runs: u64,
+    spans: [256]FuzzSpan,
+    nspans: usize,
+}
+
+// Runs the body on the stream `s.cand[0..n]`; a failure makes it the new best.
+fn fuzz_try(comptime P: type, st: *mut FuzzState, s: &mut Shrunk, n: usize, prop: P) bool {
+    if s.runs >= FUZZ_SHRINK_RUNS or n > 2048 {
+        return false
+    }
+    s.runs = s.runs +% 1
+    fz(st).draws = s.cand
+    fz(st).len = n
+    fz(st).begin(true)
+    var f = Fuzz { addr: fuzz_addr(st) }
+    match prop(&mut f) {
+        Ok(_) => false,
+        Err(e) => {
+            s.desc = fuzz_desc(@type_of(e), e)
+            s.log = fz(st).log
+            let pos = fz(st).pos
+            let used = if pos < n { pos } else { n }
+            s.best = s.cand
+            s.len = used
+            s.spans = fz(st).spans
+            s.nspans = fz(st).nspans
+            true
+        },
+    }
+}
+
+// The text of a failure; consumes it.  `E` is the body's error set (an enum private to the user's module, so
+// it is read through `@tag_of` / `@payload_of`): a failed expectation is `TestFailed`, and any other error a `?`
+// in the body accepted is named like `error.Bad` (as a test's runner names it).
+fn fuzz_desc(comptime E: type, e: E) Text {
+    var t = Text.new(DESC_CAP)
+    let tag = tag_of_any(E, &e)
+    comptime for v in E.variants {
+        if tag == v.tag {
+            comptime if v.name == "TestFailed" {
+                if @payload_of(&e, v.tag) is Some(f) {
+                    t.push_all(f.text())
+                }
+            } else {
+                t.push_all("the body failed with error.")
+                t.push_all(v.name)
+            }
+        }
+    }
+    fuzz_forget(E, e)
+    t
+}
+
+// Drops the error `e` whose message was read: a `Failure` is plain bytes, so not consuming it leaks nothing.
+fn fuzz_forget(comptime E: type, e: E) void {
+    var spare: [(E.size + 7) / 8 + 1]u64 = [0u64] ** ((E.size + 7) / 8 + 1)
+    // SAFETY: `spare` is 8-aligned and holds at least `E.size` bytes; `e` moves into it and is never read.
+    unsafe {
+        let whole = &mut spare as *mut [(E.size + 7) / 8 + 1]u64
+        let slot = @bit_cast(*mut E, whole)
+        slot.write(e)
+    }
+}
+
+fn tag_of_any(comptime E: type, e: &E) usize {
+    @tag_of(e)
+}
+
+// `s.best` without the `chunk` draws at `at`, as the candidate.
+fn fuzz_cut(s: &mut Shrunk, at: usize, chunk: usize) usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < s.len and i < 2048 and n < 2048 {
+        if i < at or i >= at +% chunk {
+            s.cand[n] = s.best[i]
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+fn fuzz_shrink(comptime P: type, st: *mut FuzzState, s: &mut Shrunk, prop: P) void {
+    var progress = true
+    while progress and s.runs < FUZZ_SHRINK_RUNS {
+        progress = false
+        // Remove runs of draws (a dropped list element or field), longest first.
+        var chunk: usize = 8
+        while chunk >= 1 {
+            var at = s.len
+            while at > 0 {
+                at -= 1
+                if at +% chunk > s.len { continue }
+                let n = fuzz_cut(s, at, chunk)
+                if fuzz_try(P, st, s, n, prop) { progress = true }
+            }
+            chunk = chunk / 2
+        }
+        // Remove a list element: its draws go and the list gets one shorter.
+        var j = s.nspans
+        while j > 0 {
+            j -= 1
+            if j >= 256 or j >= s.nspans { continue }
+            let sp = s.spans[j]
+            if sp.to > s.len or sp.from >= sp.to or sp.len_at >= s.len or sp.len_at >= 2048 {
+                continue
+            }
+            let old_len = s.best[sp.len_at]
+            let n0 = if old_len < 25 { old_len } else { old_len % 25 }
+            if n0 == 0 { continue }
+            let n = fuzz_cut(s, sp.from, sp.to -% sp.from)
+            if sp.len_at < n and sp.len_at < 2048 {
+                s.cand[sp.len_at] = n0 -% 1
+                if fuzz_try(P, st, s, n, prop) { progress = true }
+            }
+        }
+        // Make each draw smaller: 0 if the case still fails, else the least value that does.
+        var i: usize = 0
+        while i < s.len and i < 2048 {
+            let v = s.best[i]
+            if v > 0 {
+                s.cand = s.best
+                s.cand[i] = 0
+                let keep0 = s.len
+                if fuzz_try(P, st, s, keep0, prop) {
+                    progress = true
+                } else {
+                    // A draw is read modulo a small number or truncated to a narrow integer: the
+                    // low bits alone are often as good, and a bisection is not monotone there.
+                    var shrunk = false
+                    let small = [v & 31, v & 255, v & 65535, v >> 32, v >> 16, v >> 8]
+                    for c in small {
+                        if not shrunk and c < v {
+                            s.cand = s.best
+                            s.cand[i] = c
+                            let keep1 = s.len
+                            if fuzz_try(P, st, s, keep1, prop) {
+                                shrunk = true
+                                progress = true
+                            }
+                        }
+                    }
+                    let v = s.best[i]
+                    var lo: u64 = 0
+                    var hi = v
+                    while hi -% lo > 1 {
+                        let mid = lo +% (hi -% lo) / 2
+                        s.cand = s.best
+                        s.cand[i] = mid
+                        let keep = s.len
+                        if fuzz_try(P, st, s, keep, prop) {
+                            hi = mid
+                            progress = true
+                        } else {
+                            lo = mid
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// `CHARMI_FUZZ_SEED` / `CHARMI_FUZZ_CASES`: decimal or `0x` hexadecimal.  The status is 0 when the variable
+// is unset, 1 with a value, 2 when it is not a number that fits a `u64`.
+fn fuzz_env(name: []u8) (u8, u64) {
+    // SAFETY: `name` ends in a NUL byte; `getenv` returns a NUL-terminated string or null, read
+    // here byte by byte up to the NUL or 40 bytes.
+    let p = unsafe { getenv(name.ptr) } ?? return (0, 0)
+    var v: u64 = 0
+    var base: u64 = 10
+    var n: usize = 0
+    var any = false
+    while n < 40 {
+        // SAFETY: `p` is NUL-terminated and `n` has passed no NUL yet.
+        let c = unsafe { p.add(n).read() }
+        n += 1
+        if c == 0 { break }
+        if n == 2 and (c == 120 or c == 88) and v == 0 and any {
+            base = 16
+            any = false
+            continue
+        }
+        var d: u64 = 99
+        if c >= 48 and c <= 57 { d = (c - 48) as u64 }
+        if c >= 97 and c <= 102 { d = (c - 87) as u64 }
+        if c >= 65 and c <= 70 { d = (c - 55) as u64 }
+        if d >= base { return (2, 0) }
+        let next = v *% base +% d
+        if next / base != v { return (2, 0) }
+        v = next
+        any = true
+    }
+    if any and n < 40 { (1, v) } else { (2, 0) }
+}
+
+// A failure for an unusable `CHARMI_FUZZ_*` value.
+fn fuzz_env_error(name: []u8, what: []u8) TestError {
+    var d = Text.new(DESC_CAP)
+    d.push_all(name)
+    d.push_all(what)
+    d.finish()
+    let none = Text.new(0)
+    TestError.TestFailed(Failure {
+        kind: KIND_FAIL,
+        message: Text.new(0),
+        expected: none,
+        actual: none,
+        desc: d
+    })
+}
+
+// The default seed of a fuzz block: FNV-1a of its name, so a run is the same in CI and locally.
+fn fuzz_seed(name: []u8) u64 {
+    var h: u64 = 0xCBF29CE484222325
+    for b in name {
+        h = (h ^ (b as u64)) *% 0x100000001B3
+    }
+    h
+}
+
+/// Runs the case generator of a `fuzz` block: 256 cases (`charmi test --fuzz-cases N`) from a
+/// seed derived from `name` (`--seed S` for another), shrinking the first failure.  The body
+/// `prop` draws its inputs from the `Fuzz` it is given.
+pub fn fuzz_run(comptime P: type, name: []u8, prop: P) TestError!void {
+    comptime assert_free(P)
+    let seed_env = fuzz_env("CHARMI_FUZZ_SEED\x00")
+    if seed_env.0 == 2 {
+        return Err(
+            fuzz_env_error(
+                "CHARMI_FUZZ_SEED",
+                " is not a number: write decimal or 0x followed by hexadecimal digits (at most 64 bits)",
+            ),
+        )
+    }
+    let cases_env = fuzz_env("CHARMI_FUZZ_CASES\x00")
+    if cases_env.0 == 2 or (cases_env.0 == 1 and cases_env.1 == 0) {
+        return Err(
+            fuzz_env_error("CHARMI_FUZZ_CASES", " must be a whole number of cases, at least 1"),
+        )
+    }
+    let seed = if seed_env.0 == 1 { seed_env.1 } else { fuzz_seed(name) }
+    let cases = if cases_env.0 == 1 { cases_env.1 } else { FUZZ_DEFAULT_CASES }
+    let page = heap.page()
+    let st = match page.alloc(FuzzState, 1) {
+        Ok(q) => q,
+        Err(_) => return Err(fail("fuzz: out of memory")),
+    }
+    let none = FuzzBlock { addr: 0, bytes: 0, align: 1 }
+    // SAFETY: `st` is a block for one `FuzzState`, written whole before any read.
+    unsafe {
+        *st = FuzzState {
+            draws: [0u64] ** 2048,
+            len: 0,
+            pos: 0,
+            replay: false,
+            rng: Rng.new(0),
+            blocks: [none] ** 256,
+            nblocks: 0,
+            spans: [FuzzSpan { len_at: 0, from: 0, to: 0 }] ** 256,
+            nspans: 0,
+            depth: 0,
+            log: Text.new(DESC_CAP),
+        }
+    }
+    let r = fuzz_cases(P, st, name, seed, cases, prop)
+    fz(st).release()
+    // SAFETY: `st` came from `page.alloc(FuzzState, 1)` and is not used again.
+    unsafe { page.free(FuzzState, st, 1) }
+    r
+}
+
+fn fuzz_cases(
+    comptime P: type,
+    st: *mut FuzzState,
+    name: []u8,
+    seed: u64,
+    cases: u64,
+    prop: P,
+) TestError!void {
+    var c: u64 = 0
+    while c < cases {
+        fz(st).start(seed, c)
+        var f = Fuzz { addr: fuzz_addr(st) }
+        match prop(&mut f) {
+            Ok(_) => {},
+            Err(e) => {
+                let rl = fz(st).len
+                let rp = fz(st).pos
+                var s = Shrunk {
+                    best: fz(st).draws,
+                    len: if rl < rp { rl } else { rp },
+                    cand: [0u64] ** 2048,
+                    log: fz(st).log,
+                    desc: fuzz_desc(@type_of(e), e),
+                    runs: 0,
+                    spans: fz(st).spans,
+                    nspans: fz(st).nspans,
+                }
+                fuzz_shrink(P, st, &mut s, prop)
+                return Err(fuzz_failure(name, seed, &s))
+            },
+        }
+        c += 1
+    }
+    Ok()
+}
+
+// `fuzz "name" failed with xs = [0, 255], n = 1 (--seed 0x..): the body's failure`.
+fn fuzz_failure(name: []u8, seed: u64, s: &Shrunk) TestError {
+    var d = Text.new(DESC_CAP)
+    d.push_all("fuzz \"")
+    d.push_all(name)
+    d.push_all("\" failed with ")
+    d.push_all(s.log.view())
+    d.push_all(" (reproduce: CHARMI_FUZZ_SEED=0x")
+    push_hex(&mut d, seed as u128, 1)
+    d.push_all("): ")
+    d.push_all(s.desc.view())
+    d.finish()
+    let none = Text.new(0)
+    TestError.TestFailed(Failure {
+        kind: KIND_FAIL,
+        message: Text.new(0),
+        expected: none,
+        actual: none,
+        desc: d
+    })
+}
+
+// The stream of a seed is part of the contract: a printed `CHARMI_FUZZ_SEED` must reproduce its case on
+// every version.  These are xoshiro256** seeded through splitmix64 (the reference outputs for seed 0).
+test "Rng stream is pinned" {
+    var r = Rng.new(0)
+    expect_eq(u64, 11091344671253066420, r.next())?
+    expect_eq(u64, 13793997310169335082, r.next())?
+    expect_eq(u64, 1900383378846508768, r.next())?
+}
+
+// Shrinking is exact: the least list and integer that still fail.
+test "fuzz_run shrinks to the least failing case" {
+    let r = fuzz_run("shrink", fn (st: &mut Fuzz) !void {
+        let n = st.arg("n", u32)
+        let xs = st.arg("xs", []u8)
+        {
+            expect(n < 100 or xs.len < 3)?
+        }
+        Ok()
+    })
+    match r {
+        Ok(_) => return Err(fail("the property should fail")),
+        Err(e) => match e {
+            .TestFailed(f) => {
+                defer f.dismiss()
+                let t = f.text()
+                let want =
+                    "fuzz \"shrink\" failed with n = 100, xs = \"\\x00\\x00\\x00\" (reproduce: CHARMI_FUZZ_SEED=0x"
+                expect(mem.starts_with(u8, t, want))?
+            },
+        },
+    }
+}
