@@ -4,20 +4,35 @@
 # wasm seed", decisions D-1949, D-1950):
 #
 #   seed:    gzip -dc bootstrap/charmc.wasm.gz (charmc for wasm32-wasi, no LLVM)
-#   stage 0: the seed, run by bootstrap/wasm.c (or wasmtime), compiles this
-#            tree's charmc to LLVM IR for the host        -> OUT/stage0/charmc.ll
+#   stage 0: the seed, run by bootstrap/wasm.c (or wasmtime), compiles its own
+#            source (charmc/ and std/ at the manifest's commit, from git) to
+#            LLVM IR for the host                         -> OUT/stage0/charmc.ll
 #   stage 1: clang compiles and links that IR with LLVM   -> OUT/stage1/charmc
-#   stage 2: stage 1 builds charmc                         -> OUT/stage2/charmc
+#            (cached by the seed's sha256, the host and LLVM: CACHE/<key>/charmc)
+#   head:    stage 1 builds this tree's charmc            -> OUT/head/charmc
+#   stage 2: head builds charmc                            -> OUT/stage2/charmc
 #   stage 3: stage 2 builds charmc                         -> OUT/stage3/charmc
 #
-# and exits 0 only when stages 2 and 3 are byte-identical.
+# and exits 0 only when stages 2 and 3 are byte-identical.  Stage 1 is the
+# seed's commit as a native compiler, so it plays the part of the chain's last
+# link (docs/bootstrap.md "The chain"): it only has to build HEAD.  When this
+# tree's charmc/ and std/ are the seed's commit's, `head` is stage 1 itself.
+# Outside a git checkout (or with --from-tree) stage 0 compiles this tree
+# instead, and stage 1 is not cached.
 #
 # Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime interp|wasmtime] [--level O0|O2] [--stop-after 0|1]
+#                                       [--from-tree] [--no-cache]
 #   --out        the output directory (default build/wasm-bootstrap)
 #   --runtime    what runs the seed: `interp` (default: bootstrap/wasm.c, the
-#                trust root; slow) or `wasmtime` (minutes; a third-party binary)
-#   --level      the level of stages 2 and 3 (default O0)
-#   --stop-after stop after stage 0 (the IR) or stage 1
+#                trust root; about 6 minutes) or `wasmtime` (seconds; a
+#                third-party binary)
+#   --level      the level of head and stages 2 and 3 (default O2, the
+#                chain's HEAD level, so stage 2 equals the chain's HEAD charmc)
+#   --stop-after stop after stage 0 (the IR) or stage 1 (neither reads nor
+#                fills the stage-1 cache)
+#   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
+#                (checks that the seed still compiles HEAD; never cached)
+#   --no-cache   rebuild stage 1 even when the cache has it
 # Environment: CC (default cc) builds the interpreter and runs the C probes;
 # CLANG (default: the clang beside llvm-config, else clang) compiles the IR; LLVM_CONFIG (default: llvm-config-22,
 # llvm-config, ~/.local/opt/llvm-22/bin/llvm-config) gives LLVM's libraries;
@@ -28,20 +43,27 @@ cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
 out=build/wasm-bootstrap
 runtime=interp
-level=O0
+level=O2
 stop=""
+from_tree=""
+use_cache=1
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) shift; out=${1:?--out needs a directory} ;;
     --runtime) shift; runtime=${1:?--runtime needs interp or wasmtime} ;;
     --level) shift; level=${1:?--level needs O0 or O2} ;;
     --stop-after) shift; stop=${1:?--stop-after needs 0 or 1} ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --from-tree) from_tree=1 ;;
+    --no-cache) use_cache="" ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "wasm_bootstrap: unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
-mkdir -p "$out/stage0" "$out/stage1" "$out/stage2" "$out/stage3" || exit 2
+case "$stop" in ""|0|1) ;; *) echo "wasm_bootstrap: --stop-after takes 0 or 1" >&2; exit 2 ;; esac
+case "$runtime" in interp|wasmtime) ;; *) echo "wasm_bootstrap: --runtime takes interp or wasmtime" >&2; exit 2 ;; esac
+case "$level" in O0|O2) ;; *) echo "wasm_bootstrap: --level takes O0 or O2" >&2; exit 2 ;; esac
+mkdir -p "$out/stage0" "$out/stage1" "$out/head" "$out/stage2" "$out/stage3" || exit 2
 out=$(cd "$out" && pwd)
 CC=${CC:-cc}
 say() { echo "wasm_bootstrap: $*" >&2; }
@@ -103,36 +125,27 @@ printf '#define _GNU_SOURCE 1\n#include <stdlib.h>\n' | $CC -E - 2>/dev/null | g
 facts="errno=$errno_fn spawn_chdir=$chdir_fn layout=$layout free_sized=$free_sized"
 say "C facts: $facts"
 
-# -- stage 0: the seed writes this tree's charmc as LLVM IR ----------------------
-# Every path is absolute and under a preopened directory: wasi-libc resolves
-# "/" and "." alike, so the longer preopens ROOT and OUT are what make the
-# absolute paths work (in both runtimes).
-args="build $ROOT/charmc/src/main.charmi -O0 --stdlib $ROOT/std --target $triple --emit-llvm-raw=$out/stage0/charmc.ll --stop-after=irbuild -o $out/stage0/unused"
-t0=$(now)
-case "$runtime" in
-interp)
-    interp=$out/wasm
-    $CC -std=c99 -O2 -o "$interp" bootstrap/wasm.c || die "cannot build bootstrap/wasm.c"
-    # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && "$interp" --dir "$ROOT" --dir "$out" --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
-        "$seed" $args) || die "stage 0 failed (the seed under bootstrap/wasm.c)"
-    ;;
-wasmtime)
-    command -v wasmtime > /dev/null || die "--runtime wasmtime: no wasmtime on PATH"
-    # shellcheck disable=SC2086
-    # wasmtime runs wasm calls on the native stack: raise its limit and
-    # wasmtime's own (deep recursion in the compiler, D-1950).
-    (ulimit -s unlimited 2> /dev/null; cd "$ROOT/charmc" && wasmtime run -W max-memory-size=4294967296 \
-        -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" \
-        --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) \
-        || die "stage 0 failed (the seed under wasmtime)"
-    ;;
-*) die "--runtime takes interp or wasmtime" ;;
-esac
-say "stage 0 (the seed, $runtime): $(( $(now) - t0 )) s"
-[ "$stop" = 0 ] && exit 0
+# -- which source stage 0 compiles: the seed's own commit, or this tree ---------
+commit=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
+src=$ROOT
+if [ -z "$from_tree" ]; then
+    if [ -n "$commit" ] && git cat-file -e "$commit^{commit}" 2> /dev/null; then
+        src=$out/seed-src
+        rm -rf "$src" && mkdir -p "$src" || die "cannot make $src"
+        git archive -o "$out/seed-src.tar" "$commit" charmc std && tar -x -C "$src" -f "$out/seed-src.tar" \
+            && [ -f "$src/charmc/src/main.charmi" ] || die "cannot extract charmc/ and std/ of $commit"
+    else
+        say "no git history with the seed's commit ${commit:-?}: stage 0 compiles this tree"
+        from_tree=1
+    fi
+fi
+same_as_seed=""
+if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/null)" ] \
+    && git diff --quiet "$commit" HEAD -- charmc std 2> /dev/null; then
+    same_as_seed=1
+fi
 
-# -- stage 1: the host's clang compiles the IR, LLVM is linked in ----------------
+# -- the LLVM of stage 1 -----------------------------------------------------------
 if [ -z "${LLVM_CONFIG:-}" ]; then
     for c in llvm-config-22 llvm-config "$HOME/.local/opt/llvm-22/bin/llvm-config"; do
         if command -v "$c" > /dev/null 2>&1 && "$c" --version | grep -q '^22\.'; then LLVM_CONFIG=$c; break; fi
@@ -143,6 +156,8 @@ if [ -z "${CLANG:-}" ]; then
     CLANG=clang
     [ -x "$($LLVM_CONFIG --bindir)/clang" ] && CLANG=$($LLVM_CONFIG --bindir)/clang
 fi
+
+# The LLVM link words: stage 1's link, and the --link-arg words of the later stages.
 components="core irreader target passes analysis bitwriter support x86codegen x86asmparser x86desc x86info aarch64codegen aarch64asmparser aarch64desc aarch64info webassemblycodegen webassemblydesc webassemblyinfo"
 if [ -n "${CHARMI_LLVM_LINK_ARGS:-}" ]; then
     llvm_link=$CHARMI_LLVM_LINK_ARGS
@@ -154,29 +169,89 @@ else
     # shellcheck disable=SC2086
     llvm_link="$($LLVM_CONFIG --ldflags) $($LLVM_CONFIG --link-static --libs $components) $($LLVM_CONFIG --link-static --system-libs) -lstdc++"
 fi
+link_os=""
+[ "$(uname -s)" = Linux ] && link_os="-Wl,-z,now -Wl,--build-id=none"
+
+# -- the stage-1 cache: a function of the seed, the host and LLVM -----------------
+# KEYVER names the recipe below (bump it when stage 0's or stage 1's commands change).
+KEYVER=1
+sha() { (sha256sum 2> /dev/null || shasum -a 256) | cut -d' ' -f1; }
+cache=""
+if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ -z "$stop" ]; then
+    key=$(printf '%s\n' "$KEYVER" "$want" "$triple" "$facts" "$($LLVM_CONFIG --version)" "$($LLVM_CONFIG --prefix)" \
+        "$CLANG" "$($CLANG --version | head -1)" "$llvm_link" "$link_os" | sha | cut -c1-16)
+    cache=${CHARMI_WASM_STAGE1_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-stage1}/$key
+    if [ -x "$cache/charmc" ]; then
+        cp "$cache/charmc" "$out/stage1/charmc" || die "cannot copy $cache/charmc"
+        say "stage 0 and stage 1: cached ($cache/charmc)"
+    fi
+fi
+
+# -- stage 0: the seed writes charmc as LLVM IR -----------------------------------
+# Every path is absolute and under a preopened directory: wasi-libc resolves
+# "/" and "." alike, so the longer preopens ROOT and OUT are what make the
+# absolute paths work (in both runtimes).
+args="build $src/charmc/src/main.charmi -O0 --stdlib $src/std --target $triple --emit-llvm-raw=$out/stage0/charmc.ll --stop-after=irbuild -o $out/stage0/unused"
+if [ -z "$cache" ] || [ ! -x "$cache/charmc" ]; then
+t0=$(now)
+case "$runtime" in
+interp)
+    interp=$out/wasm
+    $CC -std=c99 -O2 -o "$interp" bootstrap/wasm.c || die "cannot build bootstrap/wasm.c"
+    # shellcheck disable=SC2086
+    (cd "$src/charmc" && "$interp" --dir "$ROOT" --dir "$out" --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
+        "$seed" $args) || die "stage 0 failed (the seed under bootstrap/wasm.c)"
+    ;;
+wasmtime)
+    command -v wasmtime > /dev/null || die "--runtime wasmtime: no wasmtime on PATH"
+    # shellcheck disable=SC2086
+    # wasmtime runs wasm calls on the native stack: raise its limit and
+    # wasmtime's own (deep recursion in the compiler, D-1950).
+    (ulimit -s unlimited 2> /dev/null; cd "$src/charmc" && wasmtime run -W max-memory-size=4294967296 \
+        -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" \
+        --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) \
+        || die "stage 0 failed (the seed under wasmtime)"
+    ;;
+*) die "--runtime takes interp or wasmtime" ;;
+esac
+say "stage 0 (the seed, $runtime): $(( $(now) - t0 )) s"
+[ "$stop" = 0 ] && exit 0
+
+fi
+
+# -- stage 1: the host's clang compiles the IR, LLVM is linked in ----------------
+if [ -z "$cache" ] || [ ! -x "$cache/charmc" ]; then
 t0=$(now)
 $CLANG -c -O1 -Wno-override-module -Wno-frame-larger-than -o "$out/stage1/charmc.o" "$out/stage0/charmc.ll" \
     || die "clang cannot compile the seed's IR"
-link_os=""
-[ "$(uname -s)" = Linux ] && link_os="-Wl,-z,now -Wl,--build-id=none"
 # shellcheck disable=SC2086
 $CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" -pthread $link_os $llvm_link -lm \
     || die "the link of stage 1 failed"
 say "stage 1 (clang): $(( $(now) - t0 )) s"
 [ "$stop" = 1 ] && exit 0
+if [ -n "$cache" ]; then
+    mkdir -p "$cache" && cp "$out/stage1/charmc" "$cache/charmc.tmp" && mv "$cache/charmc.tmp" "$cache/charmc" \
+        || say "cannot cache stage 1 in $cache (going on)"
+fi
+fi
 
-# -- stages 2 and 3: charmc builds itself twice; the two must be identical -------
+# -- head, stages 2 and 3: stage 1 builds HEAD, which builds itself twice --------
 link_args=""
 for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
 prev=$out/stage1/charmc
-for n in 2 3; do
+stages="head 2 3"
+[ -n "$same_as_seed" ] && stages="2 3" && say "head: this tree's charmc/ and std/ are the seed's commit's: stage 1 is HEAD's charmc"
+for n in $stages; do
+    dir=$out/stage$n
+    [ "$n" = head ] && dir=$out/head
     t0=$(now)
     # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC \
-        "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$out/stage$n/charmc" $link_args) \
-        || die "stage $n failed"
-    say "stage $n: $(( $(now) - t0 )) s"
-    prev=$out/stage$n/charmc
+    # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC CHARMI_NO_CACHE=1 \
+        "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
+        || die "$n failed"
+    case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac
+    prev=$dir/charmc
 done
 if cmp "$out/stage2/charmc" "$out/stage3/charmc"; then
     say "stage 2 == stage 3: $out/stage2/charmc"

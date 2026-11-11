@@ -17,6 +17,10 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
+* SeedTests: bootstrap/charmc.wasm.gz matches its manifest; the seed builds a
+  program for the host and checks its own commit's charmc (D-2020);
+  `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
+  seed's commit's.
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
@@ -283,6 +287,26 @@ pub fn main() void {}
 
 
 class BuildTests(unittest.TestCase):
+    def test_cached_build_keeps_the_main_stack(self):
+        # A build-cache hit links like the compile that stored it: `--main-stack` reaches wasm-ld's
+        # `-z stack-size` (it once fell back to the 8 MiB default on a hit, so the wasm seed built warm differed).
+        need_sdk(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "hello.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(HELLO)
+            env = dict(os.environ, XDG_CACHE_HOME=os.path.join(tmp, "cache"))
+            env.pop("CHARMI_NO_CACHE", None)
+            outs = []
+            out = os.path.join(tmp, "hello.wasm")  # the module names its file: the same path both times
+            for _ in range(4):  # the first builds store the entries; here the fourth is a `build` hit
+                r = charmc(["build", src, "--target", TRIPLE, "--main-stack", "64M", "-o", out], env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with open(out, "rb") as f:
+                    outs.append(f.read())
+            self.assertTrue(os.listdir(os.path.join(tmp, "cache", "charmc", "build")), "the build cache stored nothing")
+            self.assertEqual(outs[0], outs[3])
+
     def test_hello_runs(self):
         need_sdk(self)
         with tempfile.TemporaryDirectory() as tmp:
@@ -394,6 +418,167 @@ pub fn main(env: Env) !void {
     process.exit(3)
 }
 """
+
+
+def seed_wasm(dst: str) -> str:
+    """bootstrap/charmc.wasm.gz uncompressed into `dst`; its sha256."""
+    import gzip
+    import hashlib
+    with gzip.open(os.path.join(REPO, "bootstrap", "charmc.wasm.gz"), "rb") as f:
+        data = f.read()
+    with open(dst, "wb") as f:
+        f.write(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def host_triple() -> str | None:
+    import platform
+    m = platform.machine()
+    if sys.platform.startswith("linux"):
+        return {"x86_64": "x86_64-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}.get(m)
+    if sys.platform == "darwin" and m in ("arm64", "aarch64"):
+        return "aarch64-apple-darwin"
+    return None
+
+
+_facts: list[str] = []
+
+
+def c_facts() -> str:
+    """The host's `$CHARMI_C_FACTS` (D-1949), measured with `$CC` as bootstrap/wasm_bootstrap.sh does."""
+    if _facts:
+        return _facts[0]
+    cc = os.environ.get("CC", "cc")
+
+    def pre(text: str) -> str:
+        return subprocess.run([cc, "-E", "-P", "-"], input=text, capture_output=True, text=True,
+                              timeout=scaled(60)).stdout
+
+    m = re.findall(r"^charmi_errno\W*([A-Za-z_]\w*)", pre("#include <errno.h>\ncharmi_errno errno\n"), re.M)
+    errno = m[-1] if m else "__errno_location"
+    spawn = pre("#define _GNU_SOURCE 1\n#include <spawn.h>\n")
+    chdir = "posix_spawn_file_actions_addchdir_np"
+    if not sys.platform.startswith("linux") and re.search(r"posix_spawn_file_actions_addchdir *\(", spawn):
+        chdir = "posix_spawn_file_actions_addchdir"
+    fs = 1 if re.search(r"free_sized *\(", pre("#define _GNU_SOURCE 1\n#include <stdlib.h>\n")) else 0
+    with open(os.path.join(REPO, "bootstrap", "wasm_bootstrap.sh"), encoding="utf-8") as f:
+        script = f.read()
+    probe = script.split("cat > \"$probe/layout.c\" <<'EOF'\n")[1].split("\nEOF\n")[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "layout.c"), "w", encoding="utf-8") as f:
+            f.write(probe)
+        subprocess.run([cc, "-o", os.path.join(tmp, "layout"), os.path.join(tmp, "layout.c")], check=True,
+                       timeout=scaled(120))
+        layout = subprocess.run([os.path.join(tmp, "layout")], capture_output=True, text=True, check=True).stdout.strip()
+    _facts.append(f"errno={errno} spawn_chdir={chdir} layout={layout} free_sized={fs}")
+    return _facts[0]
+
+
+class SeedTests(unittest.TestCase):
+    """The wasm seed (D-1949): its manifest, and that it compiles like HEAD's charmc."""
+
+    def test_manifest_names_the_seed(self):
+        with open(os.path.join(REPO, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
+            text = f.read()
+        want = re.search(r"^sha256 ([0-9a-f]{64})$", text, re.M)
+        self.assertIsNotNone(want, text)
+        self.assertRegex(text, r"(?m)^commit [0-9a-f]{40}$")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(seed_wasm(os.path.join(tmp, "charmc.wasm")), want.group(1))
+
+    def test_seed_builds_a_program(self):
+        # The seed (under the runner) writes HELLO as LLVM IR for the host; clang makes it an executable.
+        triple = host_triple()
+        clang = shutil.which(os.environ.get("CLANG", "clang"))
+        if triple is None or clang is None:
+            self.skipTest("no charmc target for this host, or no clang")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            seed = os.path.join(tmp, "charmc.wasm")
+            seed_wasm(seed)
+            src = os.path.join(tmp, "hello.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(HELLO)
+            args = ["build", src, "--stdlib", os.path.join(REPO, "std"), "--target", triple, "--stop-after=irbuild",
+                    f"--emit-llvm-raw={tmp}/hello.ll", "-o", f"{tmp}/unused"]
+            p = run_seed(seed, args, tmp, [REPO, tmp], 600)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            r = subprocess.run([clang, "-Wno-override-module", "-o", f"{tmp}/hello", f"{tmp}/hello.ll", "-pthread"],
+                               capture_output=True, text=True, timeout=scaled(300))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            q = subprocess.run([f"{tmp}/hello", "one"], capture_output=True, text=True, cwd=tmp, env={"GREETING": "x"},
+                               timeout=scaled(60))
+            self.assertEqual(q.returncode, 0, q.stderr)
+            self.assertEqual(q.stdout, "hello from wasm\none\nx\nwritten by wasm\n")
+
+    @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
+    def test_seed_checks_its_own_charmc(self):
+        # Stage 0 of the bootstrap in small: the seed (under wasmtime) runs the front end and the checkers over its
+        # own commit's charmc (D-2020: stage 1 is that commit; it, not the seed, must build HEAD).  About 20 s and
+        # 2 GiB; bootstrap/wasm_bootstrap.sh is the full test.
+        if shutil.which("wasmtime") is None:
+            self.skipTest("no wasmtime (bootstrap/wasm.c would take minutes)")
+        with open(os.path.join(REPO, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
+            commit = re.search(r"^commit ([0-9a-f]{40})", f.read(), re.M).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            seed = os.path.join(tmp, "charmc.wasm")
+            seed_wasm(seed)
+            archive = subprocess.run(["git", "archive", commit, "charmc", "std"], cwd=REPO, capture_output=True,
+                                     timeout=scaled(120))
+            if archive.returncode != 0:
+                self.skipTest(f"no git history with the seed's commit {commit}")
+            subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
+            args = ["check", os.path.join(tmp, "charmc", "src", "main.charmi"), "--stdlib", os.path.join(tmp, "std"),
+                    "--target", host_triple() or "x86_64-unknown-linux-gnu"]
+            p = run_seed(seed, args, os.path.join(tmp, "charmc"), [tmp], 900)
+            self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr[-3000:])
+
+    def test_manifest_records_the_tools_flags(self):
+        # The manifest says how the seed was made: tools/wasm_seed.py's flags at the recorded commit.
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import wasm_seed  # noqa: E402
+        with open(wasm_seed.MANIFEST, encoding="utf-8") as f:
+            text = f.read()
+        if self._seed_is_heads():
+            self.assertIn("flags " + " ".join(wasm_seed.FLAGS) + "\n", text)
+        self.assertRegex(text, r"(?m)^size \d+$")
+
+    @staticmethod
+    def _seed_is_heads() -> bool:
+        """Whether charmc/ and std/ are the seed's commit's (then `wasm_seed.py --check` must reproduce it here)."""
+        with open(os.path.join(REPO, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
+            m = re.search(r"^commit ([0-9a-f]{40})", f.read(), re.M)
+        if m is None:
+            return False
+        r = subprocess.run(["git", "diff", "--quiet", m.group(1), "--", "charmc", "std"], cwd=REPO,
+                           capture_output=True, timeout=scaled(60))
+        st = subprocess.run(["git", "status", "--porcelain", "--", "charmc", "std"], cwd=REPO, capture_output=True,
+                            text=True, timeout=scaled(60))
+        return r.returncode == 0 and st.returncode == 0 and st.stdout.strip() == ""
+
+    @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
+    def test_check_reproduces_the_seed(self):
+        # D-1950: the seed rebuilds bit for bit from the commit it records.  Here only when this tree's charmc/ and
+        # std/ are that commit's (right after a refresh); later `git checkout COMMIT && tools/wasm_seed.py --check`.
+        need_sdk(self)
+        if not self._seed_is_heads():
+            self.skipTest("charmc/ or std/ changed since the seed's commit")
+        p = subprocess.run([sys.executable, os.path.join(REPO, "tools", "wasm_seed.py"), "--check"],
+                           capture_output=True, text=True, timeout=scaled(1800))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("reproduced bit for bit", p.stdout)
+
+
+def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: float) -> subprocess.CompletedProcess:
+    argv = runner(dirs)
+    if os.path.basename(argv[0]) == "wasmtime":
+        # wasm calls run on the native stack under wasmtime (D-1950).
+        argv = ["sh", "-c", 'ulimit -s unlimited 2> /dev/null; exec "$@"', "sh", argv[0], "run",
+                "-W", "max-memory-size=4294967296", "-W", "max-wasm-stack=268435456"] + argv[2:]
+    if os.path.basename(argv[0]) in ("wasm", "sh"):
+        argv += ["--env", "CHARMI_C_FACTS=" + c_facts(), "--env", "HOME=" + dirs[-1]]
+    return subprocess.run(argv + [seed] + args, capture_output=True, text=True, cwd=cwd, timeout=scaled(timeout))
 
 
 def corpus_programs() -> list[str]:

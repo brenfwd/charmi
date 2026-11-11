@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Builds the wasm seed, bootstrap/charmc.wasm.gz, and its manifest
+bootstrap/charmc.wasm.txt (docs/bootstrap.md "The wasm seed"; decisions D-1949).
+
+    uv run python tools/wasm_seed.py           # build from this tree; write both files
+    uv run python tools/wasm_seed.py --check   # build; compare with the manifest's sha256
+    uv run python tools/wasm_seed.py --twice   # build twice; the two must be identical
+
+The seed is charmc/src/main_wasm.charmi built for wasm32-wasi by HEAD's charmc
+(tests/compiler.py, or $CHARMC) with FLAGS below, linked by the pinned WASI SDK
+(tools/wasi_sdk.py).  It has no LLVM: the LLVM calls left in the program
+(backend, debug info) become traps at the link (`--unresolved-symbols=ignore-all`),
+and the seed's one job, `--emit-llvm-raw=PATH --stop-after=irbuild`, reaches none
+of them.  The build is deterministic: the same tree, the same chain charmc and the
+same SDK give the same bytes, so `git checkout COMMIT && tools/wasm_seed.py --check`
+reproduces the checked-in seed bit for bit.  The manifest names the uncompressed
+module's sha256 (gzip's own bytes may differ between gzip versions).  stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SEED = os.path.join(ROOT, "bootstrap", "charmc.wasm.gz")
+MANIFEST = os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")
+# 576 MiB of stack: the deepest path's static bound with the comptime evaluator's
+# wasm32 depth (ct.eval MAX_EVAL_DEPTH 4096) is about 524 MiB; the rest of the
+# 4 GiB address space is heap (compiling charmc takes about 2.4 GiB).
+FLAGS = ["build", "src/main_wasm.charmi", "--target", "wasm32-wasi", "-O2", "--main-stack", "576M",
+         "--stdlib", "../std", "--link-arg=-Wl,--unresolved-symbols=ignore-all"]
+SDK_VERSION = "34.0"
+
+
+def compiler() -> str:
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import compiler as c  # noqa: E402
+    return c.charmc_binary()
+
+
+def build(out: str) -> None:
+    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "TMPDIR": tempfile.gettempdir(),
+           "LC_ALL": "C", "TZ": "UTC", "CHARMI_NO_CACHE": "1"}
+    for k in ("CHARMI_WASI_SDK", "XDG_CACHE_HOME"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    r = subprocess.run([compiler()] + FLAGS + ["-o", out], cwd=os.path.join(ROOT, "charmc"), env=env)
+    if r.returncode != 0 or not os.path.isfile(out):
+        sys.exit(f"wasm_seed: the build failed (exit {r.returncode})")
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def head_commit() -> str:
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def dirty() -> bool:
+    r = subprocess.run(["git", "status", "--porcelain", "--", "charmc", "std"], cwd=ROOT, capture_output=True,
+                       text=True, check=True)
+    return r.stdout.strip() != ""
+
+
+def manifest_sha() -> str:
+    with open(MANIFEST, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("sha256 "):
+                return line.split()[1]
+    sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--check", action="store_true", help="compare a fresh build with the manifest")
+    ap.add_argument("--twice", action="store_true", help="build twice and compare (determinism)")
+    a = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="charmi-wasm-seed-") as tmp:
+        wasm = os.path.join(tmp, "charmc.wasm")
+        build(wasm)
+        got = sha256(wasm)
+        if a.twice:
+            again = os.path.join(tmp, "again.wasm")
+            build(again)
+            if sha256(again) != got:
+                print("wasm_seed: two builds differ", file=sys.stderr)
+                return 1
+            print(f"wasm_seed: two builds are identical ({got})")
+        if a.check:
+            want = manifest_sha()
+            if got != want:
+                print(f"wasm_seed: the build's sha256 is {got}, {os.path.relpath(MANIFEST, ROOT)} says {want}",
+                      file=sys.stderr)
+                return 1
+            print(f"wasm_seed: reproduced bit for bit ({got})")
+            return 0
+        if a.twice:
+            return 0
+        if dirty():
+            # bootstrap/wasm_bootstrap.sh compiles the manifest's commit: the seed must be that commit's.
+            print("wasm_seed: charmc/ or std/ has uncommitted changes: commit them first", file=sys.stderr)
+            return 1
+        commit = head_commit()
+        with open(wasm, "rb") as f:
+            data = f.read()
+        # mtime 0 and no file name: the same module gives the same .gz with the same gzip.
+        with open(SEED, "wb") as f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=f, compresslevel=9, mtime=0) as z:
+                z.write(data)
+        with open(MANIFEST, "w", encoding="utf-8") as f:
+            f.write("# bootstrap/charmc.wasm.gz: charmc for wasm32-wasi, the wasm seed (docs/bootstrap.md\n"
+                    "# \"The wasm seed\", decisions D-1949).  Built by `uv run python tools/wasm_seed.py` from\n"
+                    "# `commit` with that commit's chain charmc and wasi-sdk " + SDK_VERSION + "; reproduce it with\n"
+                    "# `git checkout COMMIT && uv run python tools/wasm_seed.py --check`.\n"
+                    f"commit {commit}\n"
+                    f"sha256 {got}\n"
+                    f"size {len(data)}\n"
+                    f"gzip-size {os.path.getsize(SEED)}\n"
+                    f"flags {' '.join(FLAGS)}\n")
+        print(f"wasm_seed: wrote {os.path.relpath(SEED, ROOT)} ({os.path.getsize(SEED)} bytes; "
+              f"{len(data)} uncompressed) and {os.path.relpath(MANIFEST, ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
