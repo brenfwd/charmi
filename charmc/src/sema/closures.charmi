@@ -24,6 +24,7 @@ import sema.calls
 import sema.coerce
 import sema.coerce.ExprId
 import sema.core
+import sema.error_sets
 import sema.expr
 import sema.fnbody
 import sema.layout_checks
@@ -892,20 +893,35 @@ fn finish_closure(
     }
     pnames.deinit()
     pn_all.deinit()
+    say_closure_type_name(ck, esp)?
+    let tname = take(ck)?
     var ret = match want {
         Some(f) => f.ret,  // a left-out result is the expected one (D-1831)
         None => types.VOID,
     }
+    var own_set: TypeId = ids.NONE  // the set a `!T` result infers (D-1832)
     if cl.ret is Some(rn) {
         let rsp = sema.expr.node_span(ck, rn)
-        let r0 = fnbody.eval_type(ck, bc, rn)?
-        ret = sema.expr.runtime_type(ck, bc, r0, rsp, "a closure's result", true)?
+        match inferred_set_ok_node(ck, rn) {
+            Some(okn) => {
+                let ok0 = fnbody.eval_type(ck, bc, okn)?
+                let ok = sema.expr.runtime_type(ck, bc, ok0, rsp, "a closure's result", true)?
+                if error_sets.inferred_ok_type(ck, ok, rsp)? {
+                    own_set = error_sets.new_closure_set(ck, tname, rsp)?
+                    ret = sema.layout_checks.result_of(ck, ok, own_set)?
+                } else {
+                    ret = sema.core.ERR
+                }
+            },
+            None => {
+                let r0 = fnbody.eval_type(ck, bc, rn)?
+                ret = sema.expr.runtime_type(ck, bc, r0, rsp, "a closure's result", true)?
+            },
+        }
         let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
     }
     if not_inferred { ret = sema.core.ERR }
     // The struct of the captures.
-    say_closure_type_name(ck, esp)?
-    let tname = take(ck)?
     var nb = List(u8).init(ck.alloc)
     errdefer nb.deinit()
     nb.extend_from_slice(ck.ds.get_text(tname))?
@@ -1024,7 +1040,13 @@ fn finish_closure(
     // The body, in a checker of its own: no enclosing loops, defers or
     // locals; `unsafe` context is lexical.
     let root = closure_scope(ck, bc)?
+    if own_set != ids.NONE { error_sets.begin_closure_set(ck, own_set)? }
     var cb = BodyChecker.init(ck.alloc, ids.NONE, cfn, bc.v.owner, nparams)
+    cb.v().closure_set = own_set
+    if own_set != ids.NONE and want is Some(f) and types.is_result(&ck.ts, f.ret) {
+        cb.v().closure_expected_error = result_arg(ck, f.ret, 1) ?? ids.NONE
+    }
+    let errors_before = ck.ds.error_count()
     let r = closure_body(
         ck,
         bc,
@@ -1047,6 +1069,10 @@ fn finish_closure(
     cb.deinit()
     pnodes.deinit()
     plocals.deinit()
+    if own_set != ids.NONE {
+        let body_errors = ck.ds.error_count() > errors_before
+        error_sets.end_closure_set(ck, own_set, body_errors)?
+    }
     r?
     mk_struct_lit(ck, st, esp, values)
 }
@@ -1138,6 +1164,273 @@ pub fn set_ctor_body(ck: &mut Checker, cfn: u32, body: ExprId) Abort!void {
         None => return Err(Abort.Internal),
     }
     Ok()
+}
+
+/// The `T` of a closure result written `!T` (its error set is inferred, D-1832), else None.
+fn inferred_set_ok_node(ck: &mut Checker, rn: ast.NodeId) ?ast.NodeId {
+    match ck.ast.get(rn) {
+        Some(n) => match n.kind {
+            ast.Kind.ErrorUnionType(eu) => if eu.error.is_none() { Some(eu.ok) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// The parts of a `!T` closure used as a `fn(..) E!T` value (D-1832): its inferred set `S`, the expected `E` and the
+/// call function, when the parameters and `T` match.
+pub const SetFit = struct {
+    pub set: TypeId,
+    pub expected: TypeId,
+    pub call: u32,
+}
+
+/// The `SetFit` of closure `st` (no captures) as a value of `fn` type `target`, else None: then it is an ordinary
+/// mismatch.  Whether `S`'s errors are all `E`'s is `fitted_fn`'s check.
+pub fn set_fit(ck: &mut Checker, st: TypeId, target: TypeId) ?SetFit {
+    let (call0, params, ret) = match ck.ts.closure_of(st) {
+        Some(info) => (info.call, info.params, info.ret),
+        None => return None,
+    }
+    let call = call0 ?? return None
+    let want = match ck.ts.kind(target) {
+        Ty.Fn(f) => f,
+        _ => return None,
+    }
+    if want.c_abi or want.variadic or want.params.len != params.len { return None }
+    var k: u32 = 0
+    while k < params.len {
+        if ck.ts.elem(params, k) != ck.ts.elem(want.params, k) { return None }
+        k = k +% 1
+    }
+    let set = error_sets.closure_result_set(ck, ret) ?? return None
+    let ok = result_arg(ck, ret, 0) ?? return None
+    if not types.is_result(&ck.ts, want.ret) { return None }
+    if (result_arg(ck, want.ret, 0) ?? return None) != ok { return None }
+    let expected = result_arg(ck, want.ret, 1) ?? return None
+    if ck.ts.enum_of(expected).is_none() { return None }
+    Some(SetFit { set: set, expected: expected, call: call })
+}
+
+fn result_arg(ck: &mut Checker, t: TypeId, k: u32) ?TypeId {
+    let en = ck.ts.enum_of(t) ?? return None
+    if en.args.len <= k { return None }
+    Some(ck.ts.elem(en.args, k))
+}
+
+/// The function a `!T` closure is as a `fn(..) E!T` value `target` (D-1832): every variant of its inferred set must be
+/// a variant of `E` with the same payload (T001 at `sp` names the others; T031 if the set cannot be resolved yet), and
+/// the value is a function that calls the closure and widens its errors into `E` by name.  None when reported.
+pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!?u32 {
+    if not error_sets.ensure_error_set(ck, fit.expected, Some(sp), false)? { return Ok(None) }
+    if not error_sets.ensure_error_set(ck, fit.set, Some(sp), false)? { return Ok(None) }
+    var missing = List(types.EnumVariant).init(ck.alloc)
+    errdefer missing.deinit()
+    missing_variants(ck, fit.set, fit.expected, &mut missing)?
+    if missing.len() > 0 {
+        report_set_not_fitting(ck, missing.as_slice(), fit.expected, sp)?
+        missing.deinit()
+        return Ok(None)
+    }
+    missing.deinit()
+    if error_sets.closure_thunk(ck, fit.call, target) is Some(f) { return Ok(Some(f)) }
+    let f = widening_thunk(ck, fit, target, sp)?
+    error_sets.record_closure_thunk(ck, fit.call, target, f)?
+    Ok(Some(f))
+}
+
+/// The variants of set `s` that `e` lacks (by name and payload).
+fn missing_variants(
+    ck: &mut Checker,
+    s: TypeId,
+    e: TypeId,
+    out: &mut List(types.EnumVariant),
+) Abort!void {
+    var mine = List(types.EnumVariant).init(ck.alloc)
+    errdefer mine.deinit()
+    match ck.ts.enum_of(s) {
+        Some(en) => oom(mine.extend_from_slice(en.variants.as_slice()))?,
+        None => return Err(Abort.Internal),
+    }
+    for v in mine.as_slice() {
+        let theirs = match ck.ts.enum_of(e) {
+            Some(en) => en.variants.as_slice(),
+            None => return Err(Abort.Internal),
+        }
+        var found = false
+        for w in theirs {
+            if mem.eql(u8, ck.ts.text(v.name), ck.ts.text(w.name)) and
+                same_payload(v.payload, w.payload) {
+                found = true
+            }
+        }
+        if not found { oom(out.push(v))? }
+    }
+    mine.deinit()
+    Ok()
+}
+
+/// The thunk's symbol: the closure's call function's, then this and a number.
+const THUNK_SYMBOL_SUFFIX: []u8 = ".as_fn#"
+
+/// `fn(p1, .., pn) E!T { widen(call(p1, .., pn)) }`: the closure's call function with its `Result(T, S)` widened into
+/// `Result(T, E)` (lowered as a `match` mapping each variant by name, like `?`).
+fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!u32 {
+    let call_fn = *(ck.hir.func(fit.call) ?? return Err(Abort.Internal))
+    let ret = match ck.ts.kind(target) {
+        Ty.Fn(f) => f.ret,
+        _ => return Err(Abort.Internal),
+    }
+    var sb = List(u8).init(ck.alloc)
+    errdefer sb.deinit()
+    oom(sb.extend_from_slice(ck.ds.get_text(call_fn.symbol)))?
+    oom(sb.extend_from_slice(THUNK_SYMBOL_SUFFIX))?
+    types.put_bound(&mut sb, types.Bound {
+        neg: false,
+        mag: error_sets.closure_thunk_count(ck) as u128
+    })?
+    let symbol = ck.ds().text(sb.as_slice())?
+    sb.deinit()
+    var params = List(u32).init(ck.alloc)
+    errdefer params.deinit()
+    var args = List(ExprId).init(ck.alloc)
+    errdefer args.deinit()
+    thunk_params(ck, call_fn.params, sp, &mut params, &mut args)?
+    let prun = ck.hir().run(params.as_slice())?
+    params.deinit()
+    let inner_ret = call_fn.ret
+    let c = mk_call_fn(ck, inner_ret, sp, fit.call, args.as_slice())?
+    args.deinit()
+    let widened = coerce.mk_err_widen(ck, ret, sp, c)?
+    let body = coerce.mk_block_of(ck, ret, sp, &[], widened)?  // a function's body is a block
+    var tf = hir.new_function(call_fn.name, symbol, prun, ret, sp)
+    tf.locals = prun
+    tf.body = Some(body)
+    tf.precheck = call_fn.precheck  // compiled, and its errors noted, as the closure's own (D-148, D-150)
+    tf.instance_notes = call_fn.instance_notes
+    tf.foreign_target = call_fn.foreign_target
+    let f = ck.hir().add_fn(tf)?
+    oom(ck.scopes().closure_fns().push(f))?
+    Ok(f)
+}
+
+/// One parameter local per parameter of the call function (`call_params`), into `params`, and a reference to each,
+/// into `args`.
+fn thunk_params(
+    ck: &mut Checker,
+    call_params: hir.IdRun,
+    sp: Span,
+    params: &mut List(u32),
+    args: &mut List(ExprId),
+) Abort!void {
+    var types_of = List(TypeId).init(ck.alloc)
+    errdefer types_of.deinit()
+    for pl in ck.hir.ids_of(call_params) {
+        let l = ck.hir.local(pl) ?? return Err(Abort.Internal)
+        oom(types_of.push(l.ty))?
+    }
+    let nm = ck.ds().text("p")?
+    for pty in types_of.as_slice() {
+        let pl = ck.hir().add_local(hir.HLocal {
+                name: nm,
+                ty: pty,
+                mutable: false,
+                span: sp,
+                is_param: true,
+                id: i64.try_from(params.len()) ?? 0,
+                topic: false,
+                hygiene: 0,
+            })?
+        oom(params.push(pl))?
+        let r = ck.hir().add_expr(pty, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: pl }))?
+        oom(args.push(r))?
+    }
+    types_of.deinit()
+    Ok()
+}
+
+fn same_payload(a: ?TypeId, b: ?TypeId) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// T001: the errors a closure's `!T` infers that the expected error type `e` lacks (D-1832).
+fn report_set_not_fitting(
+    ck: &mut Checker,
+    missing: []types.EnumVariant,
+    e: TypeId,
+    rsp: Span,
+) Abort!void {
+    say(ck, "the closure can fail with ")?
+    var k: usize = 0
+    while k < missing.len {
+        if k > 0 { say(ck, if k + 1 == missing.len { " and " } else { ", " })? }
+        say_variant(ck, missing[k].name, missing[k].payload)?
+        k = k +% 1
+    }
+    say(ck, ", which the expected error type `")?
+    say_ty(ck, e)?
+    say(ck, "` does not have")?
+    let m = take(ck)?
+    let l = label(ck, "its error set is inferred from its body")?
+    // a variant `E` has under the same name with another payload: say which
+    var notes = List(Text).init(ck.alloc)
+    errdefer notes.deinit()
+    for v in missing {
+        let theirs = match ck.ts.enum_of(e) {
+            Some(en) => match ck.ts.variant_index(e, ck.ts.text(v.name)) {
+                Some(j) => match en.variants.get(j as usize) {
+                    Some(w) => Some(*w),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        }
+        if theirs is Some(w) {
+            say(ck, "`")?
+            say_ty(ck, e)?
+            say(ck, ".")?
+            state.say_ts_text(ck, w.name)?
+            say(ck, "` is ")?
+            say_variant(ck, w.name, w.payload)?
+            say(ck, ", not ")?
+            say_variant(ck, v.name, v.payload)?
+            oom(notes.push(take(ck)?))?
+        }
+    }
+    say(ck, "the expected `fn` type takes only the errors of `")?
+    say_ty(ck, e)?
+    if types.is_error_set(&ck.ts, e) {
+        say(
+            ck,
+            "`, which is inferred from its function's body: convert the errors in the closure (`map_err`, or a `match`), or give that function an error enum (decisions D-1832)",
+        )?
+    } else {
+        say(
+            ck,
+            "`: add these variants to it, or convert the errors in the closure (`map_err`, or a `match`) (decisions D-1832)",
+        )?
+    }
+    let hp = take(ck)?
+    let r = error_at(ck, "T001", m, rsp, l, &[], notes.as_slice(), Some(hp))
+    notes.deinit()
+    r
+}
+
+/// Appends `` `Name` `` or `` `Name(T)` ``.
+fn say_variant(ck: &mut Checker, name: Text, payload: ?TypeId) Abort!void {
+    say(ck, "`")?
+    state.say_ts_text(ck, name)?
+    if payload is Some(p) {
+        say(ck, "(")?
+        say_ty(ck, p)?
+        say(ck, ")")?
+    }
+    say(ck, "`")
 }
 
 fn closure_body(
