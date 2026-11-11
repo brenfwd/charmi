@@ -4124,6 +4124,18 @@ const PROT_READ_WRITE: i64 = 3
 const AT_PAGESZ: i64 = 6
 const PT_LOAD: i64 = 1
 const PT_GNU_RELRO: i64 = 0x6474E552
+// The ELF64 header's `e_phoff` and `e_phnum`; a program header's size and
+// its `p_type`, `p_offset`, `p_vaddr`, `p_memsz`.
+const E_PHOFF: i64 = 32
+const E_PHNUM: i64 = 56
+const PHDR_SIZE: i64 = 56
+const P_TYPE: i64 = 0
+const P_OFFSET: i64 = 8
+const P_VADDR: i64 = 16
+const P_MEMSZ: i64 = 40
+/// The page size when `getauxval(AT_PAGESZ)` gives none.
+const DEFAULT_PAGE: i64 = 4096
+const ASCII_ZERO: i64 = 48
 
 const STATUS_RAN: i64 = 0
 const STATUS_STACK_TOO_SMALL: i64 = 1
@@ -4147,7 +4159,8 @@ const Slot = enum(u8) {
     /// `argv` and `envp`, as addresses.
     Argv,
     Envp,
-    /// The lowest address of the stack `start` runs on.
+    /// The lowest address of the stack `start` runs on.  Stays last:
+    /// `SLOTS` counts up to it.
     StackLow,
 }
 
@@ -4194,6 +4207,16 @@ const FnBuilder = struct {
     /// Instructions go to the end of `blk` from here on.
     fn at(self: &mut Self, blk: llvmir.Val) Abort!void {
         self.g.m.position_at_end(&mut self.b, blk)
+    }
+
+    /// `getelementptr inbounds ty, base, idx..`.
+    fn gep(self: &mut Self, ty: llvmir.Ty, base: llvmir.Val, idx: []llvmir.Val) Abort!llvmir.Val {
+        self.g.m.gep(&mut self.b, ty, base, idx, true, "")
+    }
+    /// The null pointer.
+    fn null_ptr(self: &mut Self) Abort!llvmir.Val {
+        let p = self.g.ptr_type
+        self.g.m.const_null(p)
     }
 
     fn alloca(self: &mut Self, ty: llvmir.Ty, name: []u8) Abort!llvmir.Val {
@@ -4396,7 +4419,9 @@ fn thread_stack_size(main_stack: i64) i64 {
     (n +% STACK_ROUND -% 1) / STACK_ROUND *% STACK_ROUND
 }
 
-/// charmi0's `StartupGen` state.
+/// The start-up's state: the Charmi `main`, the test count (-1 in a
+/// program), whether `main` takes the OS arguments, the start context's
+/// and the pthread attribute's types.
 const Sg = struct {
     charmi_main: llvmir.Val,
     tests: i64,
@@ -4597,7 +4622,7 @@ fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
     let cx = StartCtx { ptr: fb.arg(0)?, ty: sg.ctx_ty }
     let sp_ptr = fb.call_fn(stacksave(fb.g)?, &[])?
     let sp = fb.ptr_to_i64(sp_ptr, "sp")?
-    let nul = fb.g.m.const_null(p)?
+    let nul = fb.null_ptr()?
     let lo = fb.get(cx, Slot.StackLow, "lo")?
     let need = fb.g.opts.main_stack +% STACK_RESERVE
     let above = fb.icmp_u(">", sp, lo)?
@@ -4611,8 +4636,7 @@ fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
     fb.branch_if(enough, run, small)?
 
     fb.at(small)?
-    let need_c2 = fb.const_i64(need)?
-    let deficit = fb.binop("sub", need_c2, room, "")?
+    let deficit = fb.binop("sub", need_c, room, "")?
     fb.set(cx, Slot.Deficit, deficit)?
     fb.set_i64(cx, Slot.Status, STATUS_STACK_TOO_SMALL)?
     fb.ret(nul)?
@@ -4694,7 +4718,7 @@ fn parse_test_index(fb: &mut FnBuilder, sg: &Sg, cx: StartCtx) Abort!void {
 
     fb.at(have)?
     let one = fb.const_i64(1)?
-    let argv1 = fb.g.m.gep(&mut fb.b, p, argv, &[one], true, "")?
+    let argv1 = fb.gep(p, argv, &[one])?
     let arg = fb.load(p, argv1, "")?
     let pos = fb.alloca(i64t, "pos")?
     let val = fb.alloca(i64t, "value")?
@@ -4705,17 +4729,17 @@ fn parse_test_index(fb: &mut FnBuilder, sg: &Sg, cx: StartCtx) Abort!void {
 
     fb.at(digit)?
     let at = fb.load_i64(pos, "")?
-    let chp = fb.g.m.gep(&mut fb.b, i8t, arg, &[at], true, "")?
+    let chp = fb.gep(i8t, arg, &[at])?
     let ch = fb.load(i8t, chp, "")?
     let end = fb.block("arg_end")?
     let more = fb.block("not_end")?
-    let nul = fb.g.m.const_int(i8t, 0)?
-    let is_nul = fb.icmp_u("==", ch, nul)?
+    let nul_char = fb.g.m.const_int(i8t, 0)?
+    let is_nul = fb.icmp_u("==", ch, nul_char)?
     fb.branch_if(is_nul, end, more)?
 
     fb.at(more)?
     let ch64 = fb.cast("zext", ch, i64t, "")?
-    let zero_char = fb.const_i64(48)?  // '0'
+    let zero_char = fb.const_i64(ASCII_ZERO)?
     let d = fb.binop("sub", ch64, zero_char, "")?
     let is_digit = fb.block("is_digit")?
     let ten = fb.const_i64(10)?
@@ -4724,12 +4748,10 @@ fn parse_test_index(fb: &mut FnBuilder, sg: &Sg, cx: StartCtx) Abort!void {
 
     fb.at(is_digit)?
     let so_far = fb.load_i64(val, "")?
-    let ten2 = fb.const_i64(10)?
-    let shifted = fb.binop("mul", so_far, ten2, "")?
+    let shifted = fb.binop("mul", so_far, ten, "")?
     let v = fb.binop("add", shifted, d, "")?
     fb.store(v, val)?
-    let one2 = fb.const_i64(1)?
-    let next = fb.binop("add", at, one2, "")?
+    let next = fb.binop("add", at, one, "")?
     fb.store(next, pos)?
     let count = fb.const_i64(if sg.tests > 0 { sg.tests } else { 0 })?
     let in_range = fb.icmp_u("<", v, count)?
@@ -4790,11 +4812,10 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     let getauxval = fb.c_fn("getauxval", i64t, &[i64t])?
     let p = fb.g.ptr_type
     let mprotect = fb.c_fn("mprotect", i32t, &[p, i64t, i32t])?
-    // The ELF header: `e_phoff` at 32, `e_phnum` at 56.
     let ehdr = fb.ptr_to_i64(ehdr_gv, "ehdr")?
-    let phoff = word(&mut fb, ehdr, 32, i64t)?
+    let phoff = word(&mut fb, ehdr, E_PHOFF, i64t)?
     let phdrs = fb.binop("add", ehdr, phoff, "phdrs")?
-    let phnum16 = word(&mut fb, ehdr, 56, i16t)?
+    let phnum16 = word(&mut fb, ehdr, E_PHNUM, i16t)?
     let phnum = fb.cast("zext", phnum16, i64t, "phnum")?
     let i = fb.alloca(i64t, "i")?
     let load_v = fb.alloca(i64t, "load_vaddr")?
@@ -4813,16 +4834,16 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     let more = fb.icmp_u("<", k, phnum)?
     fb.branch_if(more, body, after)?
 
-    // Program header `k` (56 bytes): the first PT_LOAD at offset 0 gives
+    // Program header `k`: the first PT_LOAD at offset 0 gives
     // the load address, PT_GNU_RELRO the segment.
     fb.at(body)?
-    let phdr_size = fb.const_i64(56)?
+    let phdr_size = fb.const_i64(PHDR_SIZE)?
     let k_off = fb.binop("mul", k, phdr_size, "")?
     let ph = fb.binop("add", phdrs, k_off, "")?
-    let p_type = word(&mut fb, ph, 0, i32t)?
-    let p_offset = word(&mut fb, ph, 8, i64t)?
-    let p_vaddr = word(&mut fb, ph, 16, i64t)?
-    let p_memsz = word(&mut fb, ph, 40, i64t)?
+    let p_type = word(&mut fb, ph, P_TYPE, i32t)?
+    let p_offset = word(&mut fb, ph, P_OFFSET, i64t)?
+    let p_vaddr = word(&mut fb, ph, P_VADDR, i64t)?
+    let p_memsz = word(&mut fb, ph, P_MEMSZ, i64t)?
     let pt_load = fb.const_i32(PT_LOAD)?
     let is_load = fb.icmp_u("==", p_type, pt_load)?
     let zero = fb.const_i64(0)?
@@ -4832,8 +4853,8 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     let unset = fb.const_i64(-1)?
     let lv_unset = fb.icmp_s("==", lv_now, unset)?
     first = fb.binop("and", first, lv_unset, "")?
-    let lv_now2 = fb.load_i64(load_v, "")?
-    let lv_new = fb.select(first, p_vaddr, lv_now2, "")?
+    let lv_again = fb.load_i64(load_v, "")?
+    let lv_new = fb.select(first, p_vaddr, lv_again, "")?
     fb.store(lv_new, load_v)?
     let pt_relro = fb.const_i32(PT_GNU_RELRO)?
     let relro = fb.icmp_u("==", p_type, pt_relro)?
@@ -4853,10 +4874,8 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     let size = fb.load_i64(rs, "")?
     let nb = fb.block("none")?
     let found = fb.block("found")?
-    let unset2 = fb.const_i64(-1)?
-    let no_load = fb.icmp_s("==", lv, unset2)?
-    let zero2 = fb.const_i64(0)?
-    let no_relro = fb.icmp_u("==", size, zero2)?
+    let no_load = fb.icmp_s("==", lv, unset)?
+    let no_relro = fb.icmp_u("==", size, zero)?
     let missing = fb.binop("or", no_load, no_relro, "")?
     fb.branch_if(missing, nb, found)?
     fb.at(nb)?
@@ -4870,12 +4889,10 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     let end = fb.binop("add", start, size, "relro_end")?
     let at_pagesz = fb.const_i64(AT_PAGESZ)?
     var page = fb.call(getauxval, &[at_pagesz], "page")?
-    let zero3 = fb.const_i64(0)?
-    let no_page = fb.icmp_u("==", page, zero3)?
-    let page_4k = fb.const_i64(4096)?
+    let no_page = fb.icmp_u("==", page, zero)?
+    let page_4k = fb.const_i64(DEFAULT_PAGE)?
     page = fb.select(no_page, page_4k, page, "")?
-    let zero4 = fb.const_i64(0)?
-    let mask = fb.binop("sub", zero4, page, "")?
+    let mask = fb.binop("sub", zero, page, "")?
     let lo = fb.binop("and", start, mask, "")?
     let hi = fb.binop("and", end, mask, "")?
     let whole = fb.block("whole_pages")?
@@ -4890,7 +4907,7 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
     Ok(f)
 }
 
-// `protect_relro`'s `word`: the `ty` at `addr + off`.
+/// `protect_relro`'s `word`: the `ty` at `addr + off`.
 fn word(fb: &mut FnBuilder, addr: llvmir.Val, off: i64, ty: llvmir.Ty) Abort!llvmir.Val {
     let o = fb.const_i64(off)?
     let s = fb.binop("add", addr, o, "")?
@@ -4970,7 +4987,7 @@ fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
     let total = fb.load_i64(size, "total")?
     let guard = fb.const_i64(STACK_ROUND)?
     let mapped_len = fb.binop("add", total, guard, "mapped_len")?
-    let nul = fb.g.m.const_null(p)?
+    let nul = fb.null_ptr()?
     let prot_none = fb.const_i32(PROT_NONE)?
     let flags = fb.const_i32(MAP_PRIVATE | anon)?
     let no_fd = fb.const_i32(-1)?
@@ -4984,14 +5001,12 @@ fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
 
     // The stack above the guard, readable and writable.
     fb.at(mapped)?
-    let guard2 = fb.const_i64(STACK_ROUND)?
-    let lo_bits = fb.binop("add", base_bits, guard2, "lo")?
+    let lo_bits = fb.binop("add", base_bits, guard, "lo")?
     let lo = fb.i64_to_ptr(lo_bits)?
     let prot_rw = fb.const_i32(PROT_READ_WRITE)?
     let rc = fb.call(mprotect, &[lo, total, prot_rw], "")?
     let protected = fb.block("protected")?
-    let zero1 = fb.const_i32(0)?
-    let rw = fb.icmp_s("==", rc, zero1)?
+    let rw = fb.icmp_s("==", rc, zero32)?
     fb.branch_if(rw, protected, unmap_fail)?
 
     fb.at(protected)?
@@ -5000,8 +5015,7 @@ fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
     let rc_stack = fb.call(attr_setstack, &[attr, lo, total], "")?
     let create = fb.block("create")?
     let bad_attr = fb.block("bad_attr")?
-    let zero2 = fb.const_i32(0)?
-    let stack_set = fb.icmp_s("==", rc_stack, zero2)?
+    let stack_set = fb.icmp_s("==", rc_stack, zero32)?
     fb.branch_if(stack_set, create, bad_attr)?
 
     fb.at(bad_attr)?
@@ -5014,17 +5028,14 @@ fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
     let rc_create = fb.call(pthread_create, &[tidp, attr, start, ctxp], "")?
     let _ = fb.call(attr_destroy, &[attr], "")?
     let join = fb.block("join")?
-    let zero3 = fb.const_i32(0)?
-    let created = fb.icmp_s("==", rc_create, zero3)?
+    let created = fb.icmp_s("==", rc_create, zero32)?
     fb.branch_if(created, join, unmap_fail)?
 
     fb.at(join)?
     let thread = fb.load_i64(tid, "")?
-    let nul2 = fb.g.m.const_null(p)?
-    let rc_join = fb.call(pthread_join, &[thread, nul2], "")?
+    let rc_join = fb.call(pthread_join, &[thread, nul], "")?
     let joined = fb.block("joined")?
-    let zero4 = fb.const_i32(0)?
-    let was_joined = fb.icmp_s("==", rc_join, zero4)?
+    let was_joined = fb.icmp_s("==", rc_join, zero32)?
     fb.branch_if(was_joined, joined, fail)?
 
     // `start`'s answer: ran, or the stack was too small (retry), or neither.
