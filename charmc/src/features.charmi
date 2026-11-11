@@ -43,8 +43,6 @@ const DEP_PREFIX: []u8 = "dep:"
 /// The feature a build turns on unless told not to.
 pub const DEFAULT: []u8 = "default"
 
-const NONE_ID: u32 = 4294967295
-
 /// A dependency entry's keys this module reads (D-2042).
 pub fn is_dep_feature_key(k: []u8) bool {
     k == "optional" or k == "features" or k == "default-features"
@@ -85,18 +83,23 @@ fn copy(ds: &Diagnostics, t: Text, out: &mut List(u8)) Abort!void {
     put(out, ds.get_text(t))
 }
 
-/// The next item of a `,`-joined list (spaces around items allowed, empty
-/// items skipped) from byte `at`; None at the end.
+/// The separator of joined lists, and the other one `--features` accepts.
+pub const COMMA: u8 = 44
+const SPACE: u8 = 32
+
+fn is_sep(c: u8) bool { c == COMMA or c == SPACE }
+
+/// The next item of a list joined with `,` or spaces (a joined manifest list
+/// or a `--features` text; empty items skipped) from byte `at`; None at the
+/// end.
 pub fn next_item(list: []u8, at: &mut usize) ?[]u8 {
     while *at < list.len {
         var start = *at
+        while start < list.len and is_sep(byte_at(list, start)) { start = start +% 1 }
         var end = start
-        while end < list.len and byte_at(list, end) != 44 { end = end +% 1 }
-        *at = end +% 1
-        while start < end and byte_at(list, start) == 32 { start = start +% 1 }
-        var stop = end
-        while stop > start and byte_at(list, stop -% 1) == 32 { stop = stop -% 1 }
-        if stop > start { return list.slice(start, stop) }
+        while end < list.len and not is_sep(byte_at(list, end)) { end = end +% 1 }
+        *at = end
+        if end > start { return list.slice(start, end) }
     }
     None
 }
@@ -129,7 +132,7 @@ fn string_items(ds: &mut Diagnostics, doc: &Doc, n: u32) Abort!?Text {
     var items = List(Text).init(ds.alloc())
     defer items.deinit()
     var e = x.first
-    while e != NONE_ID {
+    while e != diagnostics.NONE {
         let en = doc.entry(e) ?? break
         e = en.next
         let v = doc.node(en.val)
@@ -221,7 +224,7 @@ pub fn read_features_table(
     var name = List(u8).init(ds.alloc())
     defer name.deinit()
     var e = doc.node(t).first
-    while e != NONE_ID {
+    while e != diagnostics.NONE {
         let en = doc.entry(e) ?? break
         e = en.next
         copy(ds, en.key, &mut name)?
@@ -378,27 +381,28 @@ fn check_dep_item(
     sp: ?Span,
 ) Abort!void {
     let dname = item.slice(DEP_PREFIX.len, item.len) ?? ""
-    let d = find_dependency(ds, m, dname)
-    if d is Some(dep) and dep.optional { return Ok() }
+    let dep = find_dependency(ds, m, dname)
+    if dep is Some(d) and d.optional { return Ok() }
     let mk = ds.mark()
     ds.push("feature `")?
     ds.push(fname)?
     ds.push("` names `")?
     ds.push(item)?
-    if d.is_some() {
-        ds.push("`, but `")?
+    ds.push("`, but `")?
+    var label: []u8 = "not optional"
+    if dep.is_some() {
         ds.push(dname)?
         ds.push("` is not an optional dependency")?
     } else {
-        ds.push("`, but `")?
         ds.push_text(m.path)?
         ds.push("` has no dependency `")?
         ds.push(dname)?
         ds.push("`")?
+        label = "no such dependency"
     }
     let mt = ds.since(mk)
     let hm = ds.mark()
-    if d.is_some() {
+    if dep.is_some() {
         ds.push("write `optional = true` in its entry: `")?
         ds.push(dname)?
         ds.push(" = { ..., optional = true }` (a dependency every build needs needs no feature)")?
@@ -408,14 +412,7 @@ fn check_dep_item(
         ds.push(" = { path = \"...\", optional = true }`")?
     }
     let h = ds.since(hm)
-    report(
-        ds,
-        CODE,
-        mt,
-        sp,
-        if d.is_some() { "not optional" } else { "no such dependency" },
-        Some(h),
-    )
+    report(ds, CODE, mt, sp, label, Some(h))
 }
 
 // A feature that turns itself on through others is D015 (the first one in
@@ -720,7 +717,7 @@ fn select_root(
         while next_item(names.as_slice(), &mut at) is Some(n) { enable(ds, sp, w, root, n)? }
     }
     var at: usize = 0
-    while next_item_ws(sel.features, &mut at) is Some(n) {
+    while next_item(sel.features, &mut at) is Some(n) {
         let m2 = manifest_of(sp, root) ?? return Ok()
         if find_feature(ds, m2, n).is_some() {
             enable(ds, sp, w, root, n)?
@@ -734,21 +731,6 @@ fn select_root(
     Ok()
 }
 
-/// The next name of a `--features` text: separated by `,` or spaces.
-pub fn next_item_ws(list: []u8, at: &mut usize) ?[]u8 {
-    while *at < list.len {
-        var start = *at
-        while start < list.len and is_sep(byte_at(list, start)) { start = start +% 1 }
-        var end = start
-        while end < list.len and not is_sep(byte_at(list, end)) { end = end +% 1 }
-        *at = end
-        if end > start { return list.slice(start, end) }
-    }
-    None
-}
-
-fn is_sep(c: u8) bool { c == 44 or c == 32 }
-
 /// A `--features` text in one spelling (D-2046): the names sorted, each
 /// once, `,`-joined, so `--features b,a` and `--features a --features b`
 /// are one build cache entry.
@@ -756,7 +738,7 @@ pub fn canonical(alloc: Allocator, list: []u8, out: &mut List(u8)) Abort!void {
     var names = List([]u8).init(alloc)
     defer names.deinit()
     var at: usize = 0
-    while next_item_ws(list, &mut at) is Some(n) {
+    while next_item(list, &mut at) is Some(n) {
         // Insertion into sorted order; a repeat is dropped.
         var k = names.len()
         var dup = false
@@ -962,9 +944,9 @@ test "items of a joined list" {
     testing.expect(next_item("a, b,,c", &mut at).is_none())?
     testing.expect(has_item("dep:x,fast", "fast") and not has_item("dep:x,fast", "fas"))?
     var at2: usize = 0
-    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("tls"))?
-    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("fast"))?
-    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("x"))?
+    testing.expect(next_item("tls fast,x", &mut at2) == Some("tls"))?
+    testing.expect(next_item("tls fast,x", &mut at2) == Some("fast"))?
+    testing.expect(next_item("tls fast,x", &mut at2) == Some("x"))?
 }
 
 test "one spelling of a selection" {
