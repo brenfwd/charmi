@@ -61,6 +61,448 @@ const Prechecked = struct {
     h: ExprId,
 }
 
+/// `t` is a closure whose signature failed (T064, a bad parameter type): no instance is made from it, so the error
+/// does not cascade into the callee's body.
+fn failed_closure(ck: &Checker, t: TypeId) bool {
+    match ck.ts.closure_of(t) {
+        Some(info) => info.has_error,
+        None => false,
+    }
+}
+
+/// The type a left-out `comptime T: type` (`params[i]`) takes from its source arguments (D-1833), and the span of the
+/// argument that gave it; each source argument is checked here, once, into `prechecked`.  The first argument with a
+/// type of its own decides (an integer or float literal, or `null`, has none); a later one giving another type, an
+/// argument whose type has not the parameter's shape (`&T` given an `i32`), or only literals, is T065 and `ERR`.
+/// A left-out comptime type parameter's binding: its index, its type (`ERR` after a T065) and the argument that gave it.
+const Inferred = struct {
+    param: usize,
+    ty: TypeId,
+    at: Span,
+}
+
+fn inferred_at(xs: []Inferred, i: usize) (TypeId, Span) {
+    for x in xs {
+        if x.param == i { return (x.ty, x.at) }
+    }
+    (core.ERR, NO_SPAN)
+}
+
+const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
+
+/// Binds every left-out comptime type parameter of a call (argument None in `argmap`) from its source arguments, into
+/// `out`; false (nothing bound, nothing reported, the source arguments not checked) when one of them has no source
+/// argument with a type of its own (`pick(None, .Fast, [])`) or a source is a type (`id(i32)`, a forgotten argument):
+/// then the call is T002, as before D-1833.
+fn infer_type_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    params: []ast.NodeId,
+    n_pre: usize,
+    argmap: []?ast.NodeId,
+    prechecked: &mut List(Prechecked),
+    out: &mut List(Inferred),
+) Abort!bool {
+    let pre_mark = prechecked.len()
+    let diag_mark = ck.ds.len()
+    if type_for_value_param(ck, bc, params, n_pre, argmap)? { return Ok(false) }
+    var i = n_pre
+    while i < argmap.len {
+        if (*(argmap.get(i) ?? break)).is_none() {
+            match infer_type_arg(ck, bc, params, i, n_pre, argmap, prechecked)? {
+                Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at })?,
+                None => {
+                    // undo: the arguments are checked again, against their parameters, after the T002
+                    prechecked.truncate(pre_mark)
+                    ck.ds().truncate_items(diag_mark)
+                    out.clear()
+                    return Ok(false)
+                },
+            }
+        }
+        i = i +% 1
+    }
+    Ok(true)
+}
+
+/// A given argument for a comptime parameter that is not a `type` is itself a type (`g(i32, x)` for `fn g(comptime T:
+/// type, comptime n: usize, x: T)`): the call left out the wrong parameter, and is T002 (comptime-args help), not a
+/// `T` inferred with `i32` bound to `n`.  Only a name is tried (a type spelled `[]u8` is checked later as before).
+fn type_for_value_param(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    params: []ast.NodeId,
+    n_pre: usize,
+    argmap: []?ast.NodeId,
+) Abort!bool {
+    var i = n_pre
+    while i < argmap.len {
+        let p = param_at(ck, *(params.get(i) ?? break)) ?? return Ok(false)
+        if p.is_comptime and
+            not ct_for.is_type_param(ck, p) and
+            argmap.get(i) is Some(slot) and
+            slot.is_some() {
+            let a = (*slot) ?? break
+            if ck.ast.get(ct_for.unparen(ck, a)) is Some(n) and n.kind is Kind.Name(_) {
+                let mark = ck.ds.len()
+                let h = expr.check_expr(ck, bc, a, ids.NONE)?
+                let is_type = hty(ck, h) == types.TYPE or
+                    reported_at(ck, mark, "C008", node_span(ck, a))
+                ck.ds().truncate_items(mark)
+                if is_type { return Ok(true) }
+            }
+        }
+        i = i +% 1
+    }
+    Ok(false)
+}
+
+/// An argument whose type comes from its context, so it gives no `T`: a literal, `null`, `None`, `.Variant`, `Ok(..)` /
+/// `Err(..)` / `Some(..)`, an empty array.
+fn context_typed(ck: &Checker, a: ast.NodeId) bool {
+    let n = match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => n,
+        None => return false,
+    }
+    match n.kind {
+        Kind.IntLit(_) | Kind.FloatLit(_) | Kind.NullLit | Kind.DotName(_) => true,
+        Kind.Name(nm) => mem.eql(u8, ck.ast.names.get(nm.ident), "None"),
+        Kind.ArrayLit(al) => al.elems.len == 0,
+        Kind.Call(c) => match ck.ast.get(c.callee) {
+            Some(cn) => match cn.kind {
+                Kind.Name(nm) => {
+                    let w = ck.ast.names.get(nm.ident)
+                    mem.eql(u8, w, "Ok") or mem.eql(u8, w, "Err") or mem.eql(u8, w, "Some")
+                },
+                _ => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn infer_type_arg(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    params: []ast.NodeId,
+    i: usize,
+    n_pre: usize,
+    argmap: []?ast.NodeId,
+    prechecked: &mut List(Prechecked),
+) Abort!?(TypeId, Span) {
+    var srcs = List(ct_for.Source).init(ck.alloc)
+    errdefer srcs.deinit()
+    ct_for.sources_of(ck, params, i, &mut srcs)?
+    var found: ?(TypeId, Span, ast.Param) = None
+    var literal: ?Span = None
+    var result: (TypeId, Span) = (core.ERR, NO_SPAN)
+    var failed = false
+    var typed_sources: u32 = 0
+    var has_literal = false
+    for src in srcs.as_slice() {
+        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
+        match source_class(ck, a)? {
+            SourceClass.Typed => { typed_sources = typed_sources +% 1 },
+            SourceClass.Literal => { has_literal = true },
+            SourceClass.NoType => {},
+        }
+    }
+    if typed_sources == 0 and not has_literal {
+        srcs.deinit()
+        return Ok(None)
+    }
+    for src in srcs.as_slice() {
+        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
+        match source_class(ck, a)? {
+            SourceClass.NoType => continue,
+            SourceClass.Literal => {
+                if literal.is_none() { literal = Some(node_span(ck, a)) }
+                continue
+            },
+            SourceClass.Typed => {},
+        }
+        let q = param_at(ck, *(params.get(src.param) ?? continue)) ?? continue
+        let mark = ck.ds.len()
+        let h = match found_pre(prechecked.as_slice(), a) {
+            Some(h) => h,
+            None => {
+                let h = expr.check_expr(ck, bc, a, ids.NONE)?
+                prechecked.push(Prechecked { node: a, h: h })?
+                h
+            },
+        }
+        let at = node_span(ck, a)
+        let t = hty(ck, h)
+        if t == types.TYPE or reported_at(ck, mark, "C008", at) {
+            srcs.deinit()
+            return Ok(None)  // a type where a value goes: a forgotten argument, T002
+        }
+        if core.is_err(t) {
+            failed = true
+            continue
+        }
+        if core.is_comptime_int(t) or core.is_comptime_float(t) or core.is_null(t) {
+            if literal.is_none() { literal = Some(at) }
+            continue
+        }
+        let got = match from_shape(ck, t, src.shape) {
+            Some(g) => g,
+            None => {
+                report_not_shape(ck, params, i, n_pre, q, t, at)?
+                failed = true
+                continue
+            },
+        }
+        match found {
+            None => { found = Some((got, at, q)) },
+            Some((first, first_at, fq)) => if got != first and not failed {
+                report_conflict(ck, params, i, n_pre, (first, first_at, fq), (got, at, q))?
+                failed = true
+            },
+        }
+    }
+    srcs.deinit()
+    if failed { return Ok(Some(result)) }
+    match (found, literal) {
+        (Some((t, at, _)), _) => { result = (t, at) },
+        (None, Some(at)) => report_literal_only(ck, params, i, n_pre, at)?,
+        (None, None) => {},
+    }
+    Ok(Some(result))
+}
+
+/// A diagnostic with `code` on the span `at` was reported since the diagnostics numbered `mark` (C008: the argument
+/// itself is a type passed as a value; a C008 deeper inside it is its own error).
+fn reported_at(ck: &Checker, mark: u32, code: []u8, at: Span) bool {
+    var k = mark
+    while k < ck.ds.len() {
+        if ck.ds.get(ck.ds.item(k)) is Some(d) and
+            mem.eql(u8, d.code[0..4], code) and
+            d.has_span and
+            d.span.file == at.file and
+            d.span.start == at.start and
+            d.span.end == at.end {
+            return true
+        }
+        k = k +% 1
+    }
+    false
+}
+
+/// What an argument of a source parameter tells about `T`.
+const SourceClass = enum {
+    /// It has a type of its own: `T` comes from it.
+    Typed,
+    /// Its type comes from literals in it (`3`, `&[1, 2]`, `(3, 4)`, `if c { 1 } else { 2 }`): it gives no `T`, and
+    /// is checked against the `T` the other arguments gave.  A call with only such sources is T065 (pass `T`).
+    Literal,
+    /// Its type comes from its context (`None`, `.Fast`, `Ok(1)`) or it never returns (`return`, `break`): no `T`.
+    NoType,
+}
+
+fn source_class(ck: &Checker, a: ast.NodeId) Abort!SourceClass {
+    if literal_derived(ck, a)? { return Ok(SourceClass.Literal) }
+    if context_typed(ck, a) or diverges(ck, a) { return Ok(SourceClass.NoType) }
+    Ok(SourceClass.Typed)
+}
+
+/// `return ..`, `break ..` or `continue`: an expression of type `never`.
+fn diverges(ck: &Checker, a: ast.NodeId) bool {
+    match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => match n.kind {
+            Kind.Return(_) | Kind.Break(_) | Kind.Continue => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// An expression built from number literals alone, which would default to `i32` or `f64` when checked without an
+/// expected type: a literal, its negation or address, an array or tuple of such, `if c { 1 } else { 2 }`.  A worklist
+/// of the parts still to check (safe code may not recurse).
+fn literal_derived(ck: &Checker, a: ast.NodeId) Abort!bool {
+    var todo = List(ast.NodeId).init(ck.alloc)
+    errdefer todo.deinit()
+    todo.push(a)?
+    var ok = true
+    while ok and todo.len() > 0 {
+        let id = ct_for.unparen(ck, todo.pop() ?? break)
+        let n = match ck.ast.get(id) {
+            Some(n) => n,
+            None => {
+                ok = false
+                break
+            },
+        }
+        match n.kind {
+            Kind.IntLit(_) | Kind.FloatLit(_) => {},
+            Kind.Unary(u) => match u.op {
+                ast.Op.Neg | ast.Op.Ref | ast.Op.RefMut => todo.push(u.operand)?,
+                _ => { ok = false },
+            },
+            Kind.ArrayLit(al) => {
+                ok = al.elems.len > 0
+                todo.extend_from_slice(ck.ast.list(al.elems))?
+            },
+            Kind.Tuple(t) => {
+                ok = t.elems.len > 0
+                todo.extend_from_slice(ck.ast.list(t.elems))?
+            },
+            Kind.Block(b) => match b.tail {
+                Some(t) => {
+                    ok = b.stmts.len == 0
+                    todo.push(t)?
+                },
+                None => { ok = false },
+            },
+            Kind.If(f) => match f.else_ {
+                Some(e) => {
+                    todo.push(f.then)?
+                    todo.push(e)?
+                },
+                None => { ok = false },
+            },
+            _ => { ok = false },
+        }
+    }
+    todo.deinit()
+    Ok(ok)
+}
+
+/// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
+fn from_shape(ck: &Checker, t: TypeId, shape: ct_for.Shape) ?TypeId {
+    match shape {
+        ct_for.Shape.Whole => Some(t),
+        ct_for.Shape.Ref => match ck.ts.kind(t) {
+            Ty.Ref(r) => Some(r.to),
+            _ => None,
+        },
+        ct_for.Shape.Slice => match ck.ts.kind(t) {
+            Ty.Slice(sl) => Some(sl.to),
+            Ty.Ref(r) => match ck.ts.kind(r.to) {
+                Ty.Array(arr) => Some(arr.elem),  // `&[N]T` coerces to `[]T`
+                _ => None,
+            },
+            _ => None,
+        },
+        ct_for.Shape.Ptr => match ck.ts.kind(t) {
+            Ty.RawPtr(p) => Some(p.pointee),
+            _ => None,
+        },
+    }
+}
+
+/// "pass `T` explicitly as argument N" (the comptime parameter `params[i]` after `n_pre` receiver parameters).
+fn say_pass_explicitly(ck: &mut Checker, params: []ast.NodeId, i: usize, n_pre: usize) Abort!void {
+    let p = param_at(ck, *(params.get(i) ?? return Err(Abort.Internal)))
+        ?? return Err(Abort.Internal)
+    let name = state.sym_text(ck, p.name)?
+    say(ck, "pass `")?
+    say_text(ck, name)?
+    say(ck, "` explicitly as argument ")?
+    state.say_u64(ck, (i -% n_pre +% 1) as u64)
+}
+
+fn say_param_name(ck: &mut Checker, params: []ast.NodeId, i: usize) Abort!void {
+    let p = param_at(ck, *(params.get(i) ?? return Err(Abort.Internal)))
+        ?? return Err(Abort.Internal)
+    let name = state.sym_text(ck, p.name)?
+    say_text(ck, name)
+}
+
+/// T065: two arguments give a left-out `T` different types.
+fn report_conflict(
+    ck: &mut Checker,
+    params: []ast.NodeId,
+    i: usize,
+    n_pre: usize,
+    first: (TypeId, Span, ast.Param),
+    second: (TypeId, Span, ast.Param),
+) Abort!void {
+    let (t1, at1, q1) = first
+    let (t2, at2, q2) = second
+    let n1 = state.sym_text(ck, q1.name)?
+    let n2 = state.sym_text(ck, q2.name)?
+    say(ck, "`")?
+    say_param_name(ck, params, i)?
+    say(ck, "` is `")?
+    say_ty(ck, t1)?
+    say(ck, "` from `")?
+    say_text(ck, n1)?
+    say(ck, "` but `")?
+    say_ty(ck, t2)?
+    say(ck, "` from `")?
+    say_text(ck, n2)?
+    say(ck, "`")?
+    let m = take(ck)?
+    say(ck, "gives `")?
+    say_ty(ck, t2)?
+    say(ck, "`")?
+    let l = take(ck)?
+    say(ck, "gives `")?
+    say_ty(ck, t1)?
+    say(ck, "`")?
+    let l1 = take(ck)?
+    say_pass_explicitly(ck, params, i, n_pre)?
+    say(ck, ", or convert one argument (decisions D-1833)")?
+    let hp = take(ck)?
+    let sec: [1]diagnostics.Label = [diagnostics.Label { span: at1, message: l1 }]
+    state.error_full(ck, "T065", m, Some(at2), l, &sec, &[], Some(hp))
+}
+
+/// T065: the argument for a parameter `x: &T` (or `[]T`, `*T`) is not a reference (slice, pointer).
+fn report_not_shape(
+    ck: &mut Checker,
+    params: []ast.NodeId,
+    i: usize,
+    n_pre: usize,
+    q: ast.Param,
+    t: TypeId,
+    at: Span,
+) Abort!void {
+    let qn = state.sym_text(ck, q.name)?
+    say(ck, "cannot infer `")?
+    say_param_name(ck, params, i)?
+    say(ck, "`: the parameter `")?
+    say_text(ck, qn)?
+    say(ck, "` is `")?
+    let qsp = node_span(ck, q.ty)
+    state.say_source(ck, qsp)?
+    say(ck, "`, but this argument is `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let m = take(ck)?
+    say(ck, "`")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let l = take(ck)?
+    say_pass_explicitly(ck, params, i, n_pre)?
+    say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
+    let hp = take(ck)?
+    state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
+}
+
+/// T065: only literals (no type of their own) stand where `T` would be read from.
+fn report_literal_only(
+    ck: &mut Checker,
+    params: []ast.NodeId,
+    i: usize,
+    n_pre: usize,
+    at: Span,
+) Abort!void {
+    say(ck, "cannot infer `")?
+    say_param_name(ck, params, i)?
+    say(ck, "` from a literal")?
+    let m = take(ck)?
+    say(ck, "a literal has no type of its own")?
+    let l = take(ck)?
+    say_pass_explicitly(ck, params, i, n_pre)?
+    say(ck, ", or give the literal a type: `2 as u32` (decisions D-1833)")?
+    let hp = take(ck)?
+    state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
+}
+
 /// The per-parameter texts of the call: canonical, shown, short, link and
 /// signature parts.
 const Texts = struct {
@@ -329,7 +771,20 @@ fn call_in(
         state.error_full(ck, "T002", msg, Some(espan), label, &[], &[], None)?
         return expr.err_expr(ck, espan)
     }
-    let mapped = ct_for.closure_type_args(ck, d, pre.len, args.as_slice(), argmap)?  // phase 6d (D-351)
+    var inferred = List(Inferred).init(ck.alloc)
+    defer inferred.deinit()
+    var mapped = ct_for.inferred_type_args(ck, d, pre.len, args.as_slice(), argmap)?  // D-351, D-1833
+    if mapped {
+        mapped = infer_type_args(
+            ck,
+            bc,
+            params.as_slice(),
+            pre.len,
+            argmap.as_slice(),
+            prechecked,
+            &mut inferred,
+        )?
+    }
     if mapped { total = np }
     if total != np and rest.is_none() {
         let want = np -% pre.len
@@ -452,15 +907,10 @@ fn call_in(
         let a = match a0 {
             Some(a) => a,
             None => {
-                // `comptime F: type` left out for a closure literal (D-351):
-                // the closure is checked now, as run-time code, and `F` is
-                // bound to its type.
-                let ca = ct_for.closure_arg_of(ck, params.as_slice(), i, argmap.as_slice())
-                    ?? return Err(Abort.Internal)
-                let ch = expr.check_expr(ck, bc, ca, ids.NONE)?
-                prechecked.push(Prechecked { node: ca, h: ch })?
-                let cty = hty(ck, ch)
-                if core.is_err(cty) {
+                // `comptime T: type` left out (D-351, D-1833): bound to the type its source arguments gave
+                // (`infer_type_args`, before the arity check).
+                let (cty, at) = inferred_at(inferred.as_slice(), i)
+                if core.is_err(cty) or failed_closure(ck, cty) {
                     ok = false
                     i = i +% 1
                     continue
@@ -474,7 +924,7 @@ fn call_in(
                 binds.push(Binding {
                     name: name,
                     cv: cv,
-                    span: node_span(ck, ca),
+                    span: at,
                     constraint: ids.NONE
                 })?
                 define_last(ck, pscope, binds)?

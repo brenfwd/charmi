@@ -38,6 +38,7 @@ import sema.state.error_at
 import sema.state.say
 import sema.state.say_text
 import sema.state.say_ty
+import sema.state.say_u64
 import sema.state.take
 import sema.stmts
 import sema.trycoalesce
@@ -233,6 +234,58 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
         _ => return Err(Abort.Internal),
     }
     coerce.mk_deref(ck, pointee, sp, base)
+}
+
+/// The `fn` type a closure with `arity` parameters is checked against (D-1831): `expected` when it is a `fn(..)` type
+/// of that arity, else None (the closure's own types then stand alone, and a mismatch is reported where it is used).
+fn expected_signature(ck: &mut Checker, expected: ?TypeId, arity: u32) ?types.FnTy {
+    let t0 = expected ?? return None
+    let t = trycoalesce.option_payload(ck, t0) ?? t0  // `?fn(..)`: an optional callback
+    match ck.ts.kind(t) {
+        Ty.Fn(f) => if f.params.len == arity and not f.variadic { Some(f) } else { None },
+        _ => None,
+    }
+}
+
+/// T064: a closure parameter written without `: Type` where no `fn(..)` type of the closure's arity is expected.
+fn report_param_not_inferred(
+    ck: &mut Checker,
+    p: ast.Param,
+    expected: ?TypeId,
+    arity: u32,
+) Abort!void {
+    let name = state.sym_text(ck, p.name)?
+    say(ck, "cannot infer the type of `")?
+    say_text(ck, name)?
+    let fn_expected = match expected {
+        Some(t) => if ck.ts.kind(t) is Ty.Fn(_) { Some(t) } else { None },
+        None => None,
+    }
+    match fn_expected {
+        Some(t) => {
+            say(ck, "`: the expected type `")?
+            say_ty(ck, t)?
+            say(ck, "` does not take ")?
+            say_count(ck, arity)?
+        },
+        None => say(ck, "`: this closure has no expected `fn` type")?,
+    }
+    let m = take(ck)?
+    let l = label(ck, "type left out")?
+    say(ck, "write its type: `")?
+    say_text(ck, name)?
+    say(
+        ck,
+        ": Type`; a closure's parameter types may be left out only where a `fn(..)` type is expected, e.g. an argument to `sort_by` or a `let` with a `fn` type; a `comptime F: type` parameter gives none (decisions D-1831)",
+    )?
+    let hp = take(ck)?
+    error_at(ck, "T064", m, p.name_span, l, &[], &[], Some(hp))
+}
+
+/// "1 parameter" / "N parameters".
+fn say_count(ck: &mut Checker, n: u32) Abort!void {
+    say_u64(ck, n as u64)?
+    say(ck, if n == 1 { " parameter" } else { " parameters" })
 }
 
 pub fn report_uncaptured(ck: &mut Checker, entry: u32, sp: Span) Abort!void {
@@ -456,7 +509,14 @@ pub fn check_capture(
 /// value is a struct of the captures, the body the struct's call function.
 /// The capture loop is ported here; the rest (types, the call function,
 /// the body in its own checker) is `finish_closure` until 8h's state lands.
-pub fn check_closure(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
+/// `expected`, when the closure stands where a `fn(P1, .., Pn) R` value is expected, gives the types of its parameters
+/// written without `: Type` and its left-out result (D-1831).
+pub fn check_closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+) Abort!ExprId {
     let esp = coerce.node_span(ck, e)
     var keys = List(Text).init(ck.alloc)
     defer keys.deinit()
@@ -537,6 +597,7 @@ pub fn check_closure(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Ex
         ck,
         bc,
         e,
+        expected,
         esp,
         tys.as_slice(),
         spans.as_slice(),
@@ -730,6 +791,7 @@ fn finish_closure(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
+    expected: ?TypeId,
     esp: Span,
     tys: []TypeId,
     fspans: []Span,
@@ -755,7 +817,12 @@ fn finish_closure(
     var pn_all = List(ast.NodeId).init(ck.alloc)
     errdefer pn_all.deinit()
     for x in ck.ast.list(cl.params) { pn_all.push(x)? }
+    let want = expected_signature(ck, expected, cl.params.len)
+    var not_inferred = false  // a T064 parameter: the result is an error too, so nothing cascades from the closure
+    var pi: u32 = 0
     for pn in pn_all.as_slice() {
+        let index = pi
+        pi = pi +% 1
         let pspan = match ck.ast.get(pn) { Some(n) => n.span, None => return Err(Abort.Internal) }
         let p = match ck.ast.get(pn) {
             Some(n) => match n.kind {
@@ -774,16 +841,28 @@ fn finish_closure(
                 )?
             error_at(ck, "T015", m, pspan, l, &[], &[], Some(hp))?
         }
-        let tsp = sema.expr.node_span(ck, p.ty)
-        let t0 = fnbody.eval_type(ck, bc, p.ty)?
-        var w = List(u8).init(ck.alloc)
-        errdefer w.deinit()
-        w.extend_from_slice("the closure parameter `")?
-        w.extend_from_slice(ck.ast.name(p.name))?
-        w.extend_from_slice("`")?
-        let pt = sema.expr.runtime_type(ck, bc, t0, tsp, w.as_slice(), true)?
-        w.deinit()
-        let _ = sema.layout_checks.check_type_size(ck, pt, Some(tsp))?
+        let pt = if ast.param_type_left_out(&ck.ast, &p) {
+            match want {
+                Some(f) => ck.ts.elem(f.params, index),
+                None => {
+                    report_param_not_inferred(ck, p, expected, cl.params.len)?
+                    not_inferred = true
+                    sema.core.ERR
+                },
+            }
+        } else {
+            let tsp = sema.expr.node_span(ck, p.ty)
+            let t0 = fnbody.eval_type(ck, bc, p.ty)?
+            var w = List(u8).init(ck.alloc)
+            errdefer w.deinit()
+            w.extend_from_slice("the closure parameter `")?
+            w.extend_from_slice(ck.ast.name(p.name))?
+            w.extend_from_slice("`")?
+            let t1 = sema.expr.runtime_type(ck, bc, t0, tsp, w.as_slice(), true)?
+            w.deinit()
+            let _ = sema.layout_checks.check_type_size(ck, t1, Some(tsp))?
+            t1
+        }
         let pname = state.sym_text(ck, p.name)?
         var first: ?Span = None
         for x in pnames.as_slice() {
@@ -815,13 +894,17 @@ fn finish_closure(
     }
     pnames.deinit()
     pn_all.deinit()
-    var ret = types.VOID
+    var ret = match want {
+        Some(f) => f.ret,  // a left-out result is the expected one (D-1831)
+        None => types.VOID,
+    }
     if cl.ret is Some(rn) {
         let rsp = sema.expr.node_span(ck, rn)
         let r0 = fnbody.eval_type(ck, bc, rn)?
         ret = sema.expr.runtime_type(ck, bc, r0, rsp, "a closure's result", true)?
         let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
     }
+    if not_inferred { ret = sema.core.ERR }
     // The struct of the captures.
     say_closure_type_name(ck, esp)?
     let tname = take(ck)?
