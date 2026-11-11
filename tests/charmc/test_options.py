@@ -274,9 +274,16 @@ class WorkspaceTests(OptionTest):
         self.write("a/src/main.charmi", APP_MAIN)
         self.write("b/charmi.toml", '[package]\nname = "b"\n')
         self.write("b/src/main.charmi", 'pub fn main(env: Env) !void {\n    env.finish()\n    Ok()\n}\n')
-        for args in (("--workspace",), ("-p", "a"), ("-p", "b")):
+        for args in (("--workspace",), ("-p", "a")):
             r = self.charmi_std("check", *args, "--option", "max_players=7", "--option", "b/zzz=1", cwd=self.work)
             self.assertEqual(r.returncode, 0, (args, r.stderr))
+        # a name no selected member declares is an error, with the options of all of them
+        r = self.charmi_std("check", "--workspace", "--option", "max_playes=7", cwd=self.work)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D023]: no selected package has the option `max_playes`\n", r.stderr)
+        self.assertIn("= help: did you mean `max_players`?  options are: max_players, verbose, motd\n", r.stderr)
+        r = self.charmi_std("check", "-p", "b", "--option", "max_players=7", cwd=self.work)
+        self.assertEqual(r.returncode, 1, r.stderr)
         # a single package still rejects an unknown name
         r = self.charmi_std("check", "--option", "max_playes=7", cwd=os.path.join(self.work, "a"))
         self.assertEqual(r.returncode, 1, r.stderr)
