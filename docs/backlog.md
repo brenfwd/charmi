@@ -106,7 +106,17 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   linear value back stay explicit.  Evidence: 19 `Err(e) => return Err(X.Wrap(e))` arms, 33 `map_err`, 14 adapter fns
   (`oom`, `oom_box`, `oom_chunk`, `proto`, `ior`, `nbt_error`, ...) used 64+ times.  Checker (typing of `?`).  charmc:
   2,713 `oom(..)` calls through 43 module-private adapters, because `Abort` has no `OutOfMemory`; the opt-in should name
-  the source (`Internal @from(AllocError, None)`, shared with #9).  Combined rank 3.
+  the source (`Internal @from(AllocError, None)`, shared with #9).  Combined rank 3.  **Done in 11f (D-1650, D-1651).**
+  Left from its reviews (2026-11-10): (a) a whole `E2!T` is not an `E!T`, so a tail `oom(x)` became `Ok(x?)` (20 sites in
+  the Minecraft server, ~370 in charmc): consider lifting whole results at a function's tail (the T001 help says
+  `Ok(x?)`); (b) lifting cannot nest, so an enum that wrapped `AllocError` inside another variant
+  (`ConnError.Proto(ProtoError.OutOfMemory)`) needs its own `OutOfMemory`; (c) `.V` where a `fn(P) ?E` is expected is
+  T018 (unwrap the option like `check_dot_variant` does for values); (d) a multi-value variant `Pair(A, B)` as a
+  function is `fn((A, B)) E`, not `fn(A, B) E`; (e) constructor-value mismatches: `CE.W == e` (T007) has no `CE.W(..)`
+  help, `let f: fn(u32) u32 = Some` says "a value of `?T`", a wrong arity says "takes a payload"; (f) a bare `CE.W`
+  statement is a silently discarded function value (a "constructor value discarded" warning would catch `CE.W` for
+  `CE.W(x)`); (g) T055 for a linear source misses a source struct still being defined when the enum's body is checked
+  (uses are still L001/L006); (h) `Ok`/`Err` as functions without an expected type (generic `map`) stay T018.
 - ergonomics #3 (§3.3, very high), **pattern tests**: `let PAT = e else { <diverges> }`, `if PAT = e { }` and
   `while PAT = e { }`, desugared to `match`; the `else` must bind the non-matching value unless every other variant
   is a free value (linearity).  Evidence: 62 `None => {}`, 55 `Ok(_) => {}`, 15 `Err(_) => {}`, 8 `_ => return Err`

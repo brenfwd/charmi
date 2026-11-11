@@ -35,7 +35,7 @@
 | `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `?` with `From` / thiserror `#[from]` | `@from Io(IoError)` on the variant; `@from(AllocError) OutOfMemory` for a payload-free one; then `io()?` and `Err(io_err)` lift |
-| `.map_err(E::V)`, `.map(Some)` | `.map_err(E.V)` (a payload variant is a `fn(P) E`); `.V` / `Some` need an expected `fn` type |
+| `.map_err(E::V)`, `.map(Some)` | `.map_err(E.V)` (a payload variant is a `fn(P) E`), `.map_err(.V)` (the function's error enum), `opt.map(Some)`; elsewhere `.V` / `Some` / `Ok` / `Err` need an expected `fn` type (`let f: fn(u32) ?u32 = Some`) |
 | `undefined`, labels, `anytype`, `..=` | none |
 
 ## 3. Syntax
@@ -288,22 +288,29 @@ pub fn main() i32 {
 
 ## 6. Errors, defer, errdefer
 - **`?`.** `e?` (or `try e`) is checked **like a `return`**: a live linear value there is L001. `?` on `?T` works in a function returning `?U`; returning neither, `?` is T001. With an explicit `E!T`, `?` accepts `E` and every error type a variant of `E` lifts with `@from` (other errors T001; convert with `map_err`).
-- **`@from` lifting.** Mark the wrapping variant, and `?` / `Err(e)` wrap for you (a hand-back `(E2, T)!R` never lifts: L006):
+- **`@from` lifting.** Mark the wrapping variant, and `?` / `Err(e)` wrap for you:
   ```charmi
+  import std.collections.List
+  import std.mem.AllocError
+
+  const IoError = enum { Closed }
+  const ProtoError = enum { BadId(u8) }
   const ConnError = enum {
-      @from Io(IoError),               // `read()?` and `return Err(io_err)` become `Err(ConnError.Io(e))`
-      @from(AllocError) OutOfMemory,   // `buf.push(b)?`: payload-free, the AllocError is dropped
+      @from Io(IoError),               // `read(n)?` and `return Err(io_err)` give `Err(ConnError.Io(e))`
+      @from(AllocError) OutOfMemory,   // `out.push(b)?`: payload-free, the AllocError is dropped
       Proto(ProtoError),               // unmarked: converted where it is meant
       Closed,
   }
-  fn step(c: &mut Conn) ConnError!u32 {
-      let n = c.read(&mut buf)?          // IoError -> ConnError.Io
-      out.push(n)?                       // AllocError -> ConnError.OutOfMemory
-      let v = decode(n).map_err(ConnError.Proto)?   // a payload variant is a `fn(P) E` value
+  fn read(n: u8) IoError!u8 { if n == 0 { Err(IoError.Closed) } else { Ok(n) } }
+  fn decode(b: u8) ProtoError!u8 { if b > 9 { Err(ProtoError.BadId(b)) } else { Ok(b) } }
+  fn step(n: u8, out: &mut List(u8)) ConnError!u8 {
+      let b = read(n)?                              // IoError -> ConnError.Io
+      out.push(b)?                                  // AllocError -> ConnError.OutOfMemory
+      let v = decode(b).map_err(ConnError.Proto)?   // a payload variant is a `fn(P) E` value
       Ok(v)
   }
   ```
-  One variant per source type (T054); `@from(T)` needs payload `T` or none, a payload-free one a free `T` (T055). Only `?` and `Err(..)` lift: `let c: ConnError = io_err` is T001, and a whole `IoError!T` is not a `ConnError!T` (write `Ok(x?)`).
+  One variant per source type (T054); `@from(T)` needs payload `T` or none, a payload-free one a free `T`, and a tuple is no source (T055). Only `?` and `Err(..)` lift: `let c: ConnError = io_err` is T001 (wrap it: `ConnError.Io(io_err)`), and a whole `IoError!T` is not a `ConnError!T` (write `Ok(x?)`). A hand-back `(E2, T)!R` never lifts: `?` on it is L006 when `T` is linear, else T001 (use `push(x)?`, whose `AllocError` lifts, instead of `try_push(x)?`). An inferred set (`parse.Error`) cannot be named in `@from`. Hover on a `?` says what it lifts.
 - **Inferred `!T`** generates `fname.Error`: the union of the propagated enums and each `error.Name` or `.Name` written in an `Err(..)`. You can name it and match on it. The same variant name with different payloads is T030. It does not coerce into an explicit enum.
 - The `.V` shorthand works where the type is known (`Err(.Empty)`, `Err(.BadDigit(c)) =>`). `??` works only on `?T`; on `E!T` it is T028.
 - An `Err` reaching `main` prints `error: Variant` and exits 1.
