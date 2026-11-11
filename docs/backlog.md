@@ -787,3 +787,14 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **The language server** finds a member's lock through project.lock_dir; go-to-definition across members works as
   for any path dependency, but there is no test of it yet (owner: 12e follow-up).
 
+- **Review findings left (2026-11-11)**: (a) a member selected with `-p` from another member's directory prints
+  absolute paths in diagnostics and the `Finished` line (find_manifest returns an absolute path for a start
+  directory above the working directory; print paths relative to the working directory); (b) building one member from
+  the root and then from its own directory recompiles once (the build cache key includes how the entry path is
+  spelled; 12a2's relocation should key it relative to the package root); (c) `--profile nope` in a member says
+  "`[profile.nope]` in charmi.toml" without naming the root's file; (d) the note on a member's ignored `[profile.*]`
+  has no span (key_span finds no `profile` key for `[profile.X]` headers); (e) a symlinked member directory is a member
+  from the root but on its own from inside (find_workspace walks the real path); (f) `clean -p NAME` of a library
+  says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
+  inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
+  instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).

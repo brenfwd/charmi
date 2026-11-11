@@ -91,8 +91,17 @@ class LayoutTests(WorkspaceTest):
         self.assertEqual(r.stdout, "Hello, world!\n")
         r = self.charmi("run")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr, "error: `run` runs one package, and 3 are selected: app, util, lint\n"
+        self.assertEqual(r.stderr, "error: `run` runs one program, and 2 are selected: app, lint\n"
                                    "  = help: pick one: `charmi run -p NAME`\n")
+        r = self.charmi("run", "-p", "util")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: `util` is a library: `run` needs a program (a package with "
+                                   "`src/main.charmi` or `[package] main`)\n"
+                                   "  = help: test it with `charmi test -p util`\n")
+        r = self.charmi("build", "-p", "util")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: `util` is a library: `build` works on programs\n"
+                                   "  = help: `charmi test -p util` checks and tests it\n")
         r = self.charmi("build", "-p", "nope")
         self.assertEqual(r.returncode, 1)
         real = os.path.realpath(self.work)
@@ -121,6 +130,7 @@ class LayoutTests(WorkspaceTest):
         r = self.charmi("test")
         self.assertEqual(r.returncode, 1)
         self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
+        self.assertIn("Testing util", r.stdout)
 
     def test_tree_and_clean(self) -> None:
         self.make_workspace()
