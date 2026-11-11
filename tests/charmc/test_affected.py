@@ -279,6 +279,8 @@ class QueryTests(AffectedTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: package `nope` is not a member of the workspace", r.stderr)
         self.assertIn("members are: app, other, tools, util", r.stderr)
+        r = self.charmi("query", "why", "uti")
+        self.assertIn("  = help: did you mean `util`? members are: app, other, tools, util;", r.stderr)
 
     def test_cycle(self) -> None:
         self.make_repo()
