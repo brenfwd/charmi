@@ -1,0 +1,237 @@
+// toolchain: pinning the compiler a tree is built with (phase 12n, D-2098).
+//
+// `toolchain = "3f9a1c07b2e4"` in the workspace root's `[workspace]` (or a
+// lone package's `[package]`) names the compiler by the identity `charmi
+// --version` prints: the first hex digits (8 or more) of the executable's
+// sha256 (buildcache.compiler_id).  Every command that compiles compares the
+// pin with its own identity and, on a mismatch, warns once on stderr and goes
+// on; `--locked-toolchain` (or `CHARMI_LOCKED_TOOLCHAIN=1`) makes it an error
+// (exit 2).  Without the key nothing is read, checked or printed.
+// `charmi toolchain show` and `pin` are the only commands of its own.
+
+import buildcache
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import events
+import manifest_edit
+import manifest_edit.Edit
+import project
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import workspace
+
+/// The digits of the identity that `charmi --version` and `pin` use.
+const SHORT: usize = 12
+
+/// Usage text of `charmi toolchain`.
+pub const USAGE: []u8 =
+    \\usage: charmi toolchain show | pin
+    \\
+    \\  show   print this compiler's identity and the workspace's pin, one line each:
+    \\           compiler 9be01d44a8c0
+    \\           pin 3f9a1c07b2e4        (`pin none` without one)
+    \\  pin    write this compiler's identity as `toolchain = "..."` into the workspace
+    \\         root's charmi.toml (`[workspace]`, else `[package]`), comments kept
+    \\
+    \\A pin makes every other command say so when it is not the compiler running
+    \\(a warning; with --locked-toolchain or CHARMI_LOCKED_TOOLCHAIN=1 an error).
+    \\To get the pinned build, check out the commit it was built from (docs/bootstrap.md).
+    \\
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { diagnostics.add(out, s) }
+
+// This compiler's full identity into `id`; false when it cannot be told.
+fn identity(env: &Env, id: &mut List(u8)) bool {
+    buildcache.compiler_id(env, id) and id.len() >= SHORT
+}
+
+fn short(id: []u8) []u8 { id.slice(0, SHORT) ?? id }
+
+/// Whether the toolchain is locked: `--locked-toolchain` was given
+/// (`flag`) or `CHARMI_LOCKED_TOOLCHAIN=1`.
+pub fn is_locked(env: &Env, flag: bool) bool {
+    flag or mem.eql(u8, env.vars().get("CHARMI_LOCKED_TOOLCHAIN") ?? "", "1")
+}
+
+/// The check every compiling command makes: `pin` (the root manifest's
+/// `toolchain`, None without one) against this compiler.  A mismatch is a
+/// warning on `stderr` (a `diagnostic` event on `stdout` with `json`) and
+/// None, or with `locked` an error and `Some(2)`.
+pub fn check(
+    env: &Env,
+    pin: ?[]u8,
+    locked: bool,
+    json: bool,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!?u8 {
+    let want = pin ?? return Ok(None)
+    var id = List(u8).init(heap.page())
+    defer id.deinit()
+    // An unreadable executable cannot be compared: say nothing.
+    if not identity(env, &mut id) or mem.starts_with(u8, id.as_slice(), want) { return Ok(None) }
+    var msg = List(u8).init(heap.page())
+    defer msg.deinit()
+    put(&mut msg, "this workspace pins toolchain ")?
+    put(&mut msg, want)?
+    put(&mut msg, " but charmi is ")?
+    put(&mut msg, short(id.as_slice()))?
+    let help = if locked {
+        "use that build (see docs/bootstrap.md), or run `charmi toolchain pin` to pin this one (--locked-toolchain is on)"
+    } else {
+        "use that build (see docs/bootstrap.md), or run `charmi toolchain pin` to pin this one"
+    }
+    if json {
+        put(stdout, "{\"type\":\"diagnostic\",\"code\":\"\",\"level\":\"")?
+        put(stdout, if locked { "error" } else { "warning" })?
+        put(stdout, "\",\"message\":")?
+        events.put_string(msg.as_slice(), stdout)?
+        put(stdout, ",\"file\":null,\"line\":0,\"column\":0,\"labels\":[],\"notes\":[],\"help\":")?
+        events.put_string(help, stdout)?
+        put(stdout, "}\n")?
+    } else {
+        put(stderr, if locked { "error: " } else { "warning: " })?
+        put(stderr, msg.as_slice())?
+        put(stderr, "\n  = help: ")?
+        put(stderr, help)?
+        put(stderr, "\n")?
+    }
+    Ok(if locked { Some(2) } else { None })
+}
+
+fn refuse(env: &Env, msg: []u8, help: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all("error: ")
+    let _ = e.write_all(msg)
+    if help.len > 0 {
+        let _ = e.write_all("\n  = help: ")
+        let _ = e.write_all(help)
+    }
+    let _ = e.write_all("\n")
+    1
+}
+
+/// `charmi toolchain show | pin`, `argv` after `toolchain`: the exit status.
+pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    let sub = match argv.get(0) {
+        Some(s) => *s,
+        None => "",
+    }
+    var out = env.stdout()
+    if sub == "-h" or sub == "--help" {
+        let _ = out.write_all(USAGE)
+        return Ok(0)
+    }
+    if (sub != "show" and sub != "pin") or argv.len > 1 {
+        var e = env.stderr()
+        let _ = e.write_all("error: `charmi toolchain` takes `show` or `pin`\n\n")
+        let _ = e.write_all(USAGE)
+        return Ok(2)
+    }
+    var id = List(u8).init(heap.page())
+    defer id.deinit()
+    if not identity(env, &mut id) {
+        return Ok(
+            refuse(env, "cannot tell which compiler this is (its executable is unreadable)", ""),
+        )
+    }
+    var sp = project.search_path_init(ds, ".")?
+    defer sp.deinit()
+    let found = workspace.root_manifest(env, ds, &mut sp, ".")?
+    let ri = match found.root {
+        Some(i) => i,
+        None => {
+            if sub == "show" {
+                // No package here: the identity is still of use to a script.
+                put_show(env, short(id.as_slice()), "none")?
+                return Ok(0)
+            }
+            return Ok(
+                refuse(
+                    env,
+                    "`charmi toolchain pin` works on a package, and there is no charmi.toml here or above",
+                    "make a package with `charmi init`, or cd into one",
+                ),
+            )
+        },
+    }
+    let m = match sp.manifests.get(ri as usize) {
+        Some(m) => m,
+        None => return Err(Abort.Internal),
+    }
+    if sub == "show" {
+        let pin = match m.toolchain {
+            Some(t) => ds.get_text(t),
+            None => "none",
+        }
+        put_show(env, short(id.as_slice()), pin)?
+        return Ok(0)
+    }
+    pin_into(env, ds.get_text(m.path), m.is_workspace, short(id.as_slice()))
+}
+
+fn put_show(env: &Env, compiler: []u8, pin: []u8) Abort!void {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    put(&mut o, "compiler ")?
+    put(&mut o, compiler)?
+    put(&mut o, "\npin ")?
+    put(&mut o, pin)?
+    put(&mut o, "\n")?
+    var out = env.stdout()
+    let _ = out.write_all(o.as_slice())
+    Ok()
+}
+
+// `toolchain = "ID"` into the manifest at `path` (`[workspace]` of a
+// workspace root, else `[package]`), every other byte kept.
+fn pin_into(env: &Env, path: []u8, workspace_root: bool, id: []u8) Abort!u8 {
+    let bytes = match env.fs().read_file(path, heap.page()) {
+        Ok(b) => b,
+        Err(_) => return Ok(
+            refuse(env, "cannot read the manifest", "check the file's permissions"),
+        ),
+    }
+    defer bytes.deinit()
+    var value = List(u8).init(heap.page())
+    defer value.deinit()
+    put(&mut value, "\"")?
+    put(&mut value, id)?
+    put(&mut value, "\"")?
+    var edited = List(u8).init(heap.page())
+    defer edited.deinit()
+    let table: []u8 = if workspace_root { "workspace" } else { "package" }
+    match manifest_edit.upsert(
+        bytes.as_slice(),
+        table,
+        "toolchain",
+        value.as_slice(),
+        &mut edited,
+    )? {
+        Edit.Done => {},
+        _ => {
+            return Ok(
+                refuse(
+                    env,
+                    "this charmi.toml cannot be edited safely",
+                    "write `toolchain = \"ID\"` by hand (the id: `charmi toolchain show`)",
+                ),
+            )
+        },
+    }
+    if env.fs().write_file(path, edited.as_slice()).is_err() {
+        return Ok(refuse(env, "cannot write the manifest", "check the file's permissions"))
+    }
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    put(&mut o, path)?
+    put(&mut o, ": toolchain = ")?
+    put(&mut o, value.as_slice())?
+    put(&mut o, "\n")?
+    var out = env.stdout()
+    let _ = out.write_all(o.as_slice())
+    Ok(0)
+}

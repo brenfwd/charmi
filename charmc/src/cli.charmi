@@ -32,6 +32,7 @@ import std.testing
 import sys
 import targets
 import testrun
+import toolchain
 import usage.OVERVIEW
 import usage.VERSION
 import usage.usage_line
@@ -122,6 +123,8 @@ pub const CliArgs = linear struct {
     program_args_from: u32,
     emit_obj: ?Arg,
     no_cache: bool,
+    /// `--locked-toolchain`: a toolchain mismatch is an error (D-2098).
+    locked_toolchain: bool,
     /// The `--filter` texts and `--variants` sets, in order (the test command's).
     pub filter_list: List(Arg),
     pub variant_list: List(Arg),
@@ -192,6 +195,7 @@ pub const CliArgs = linear struct {
             program_args_from: 0,
             emit_obj: None,
             no_cache: false,
+            locked_toolchain: false,
             filter_list: List(Arg).init(alloc),
             variant_list: List(Arg).init(alloc),
             leak_all: false,
@@ -523,6 +527,8 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             if empty(p) { return usage(ds, "`--emit-obj` needs a path") }
         } else if x == "--no-cache" {
             a.no_cache = true
+        } else if x == "--locked-toolchain" {
+            a.locked_toolchain = true
         } else if x == "-q" or x == "--quiet" {
             a.quiet = true
         } else if x == "-v" or x == "--verbose" {
@@ -1080,6 +1086,10 @@ pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
         let all = argv.as_slice()
         return scaffold.main(env, first, all.slice(1, all.len) ?? all)
     }
+    if first == "toolchain" {
+        let all = argv.as_slice()
+        return toolchain.main(env, ds, all.slice(1, all.len) ?? all)
+    }
     if pkgcmd.is_command(first) {
         let all = argv.as_slice()
         return pkgcmd.main(env, ds, first, all.slice(1, all.len) ?? all)
@@ -1147,6 +1157,43 @@ fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
     r
 }
 
+// Where the manifest is looked for (project.find_manifest walks up from it):
+// FILE's directory, the working directory without FILE.
+fn manifest_start_dir(argv: &List([]u8), a: &CliArgs, dir: &mut List(u8)) Abort!void {
+    if a.files.get(0) is Some(r) {
+        dir.extend_from_slice(val(argv, *r))?
+        // `test DIR` names the package's directory itself; find_manifest
+        // walks up from a FILE's path as from its directory.
+        if not is(a, "test") { driver.dirname(dir) }
+    }
+    Ok()
+}
+
+// The toolchain pin of the workspace root (D-2098): a mismatch warns, or
+// with --locked-toolchain (CHARMI_LOCKED_TOOLCHAIN=1) is Some(2).  Without a
+// `toolchain` key nothing is checked.
+fn toolchain_gate(env: &Env, argv: &List([]u8), a: &CliArgs, out: &mut Out) Abort!?u8 {
+    // The manifest is read on diagnostics of its own, as apply_profile's.
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var dir = List(u8).init(heap.page())
+    defer dir.deinit()
+    manifest_start_dir(argv, a, &mut dir)?
+    var sp = project.search_path_init(&mut pre, ".")?
+    defer sp.deinit()
+    let found = workspace.root_manifest(env, &mut pre, &mut sp, dir.as_slice())?
+    let pin: ?Text = match found.root {
+        Some(i) => match sp.manifests.get(i as usize) {
+            Some(m) => m.toolchain,
+            None => None,
+        },
+        None => None,
+    }
+    let want = pin ?? return Ok(None)
+    let locked = toolchain.is_locked(env, a.locked_toolchain)
+    toolchain.check(env, Some(pre.get_text(want)), locked, a.json, &mut out.stdout, &mut out.stderr)
+}
+
 // `charmi help CMD`: the command's own usage text.
 fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let c = arg(argv, 1)
@@ -1157,6 +1204,10 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
     if c == "new" or c == "init" {
         let h: [1][]u8 = ["--help"]
         return scaffold.main(env, c, &h)
+    }
+    if c == "toolchain" {
+        diagnostics.add(&mut out.stdout, toolchain.USAGE)?
+        return Ok(0)
     }
     if pkgcmd.is_command(c) {
         diagnostics.add(&mut out.stdout, pkgcmd.usage_of(c))?
@@ -1242,6 +1293,7 @@ fn run_args(
         Parsed.Fine => {},
         Parsed.Usage(m) => return usage_error(ds, m, command(a), out),
     }
+    if toolchain_gate(env, argv, a, out)? is Some(st) { return Ok(st) }
     if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
     let short = error_format(argv, a) == "short"
     if a.files.len() == 0 {
@@ -1304,37 +1356,11 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
     defer pre.deinit()
     var dir = List(u8).init(heap.page())
     defer dir.deinit()
-    if a.files.get(0) is Some(r) {
-        dir.extend_from_slice(val(argv, *r))?
-        // `test DIR` names the package's directory itself; find_manifest
-        // walks up from a FILE's path as from its directory.
-        if not is(a, "test") { driver.dirname(&mut dir) }
-    }
+    manifest_start_dir(argv, a, &mut dir)?
     var sp = project.search_path_init(&mut pre, ".")?
     defer sp.deinit()
-    var mi: ?u32 = None
-    if project.find_manifest(env, &mut pre, dir.as_slice())? is Some(mpath) {
-        var mp = List(u8).init(heap.page())
-        defer mp.deinit()
-        mp.extend_from_slice(pre.get_text(mpath))?
-        mi = project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)?
-    }
-    // A workspace member's profiles are its root's (D-2036).
-    var pi = mi
-    if mi is Some(i) and
-        sp.manifests.get(i as usize) is Some(m) and
-        not m.is_workspace and
-        m.workspace is Some(w) {
-        var rp = List(u8).init(heap.page())
-        defer rp.deinit()
-        let wd = pre.get_text(w)
-        if wd.len != 0 and wd != "." {
-            rp.extend_from_slice(wd)?
-            rp.extend_from_slice("/")?
-        }
-        rp.extend_from_slice(project.MANIFEST_NAME)?
-        pi = project.read_manifest(env, &mut pre, &mut sp, rp.as_slice(), false)?
-    }
+    let found = workspace.root_manifest(env, &mut pre, &mut sp, dir.as_slice())?
+    let (mi, pi) = (found.here, found.root)
     let none: [0]project.ProfileSpec = []
     let specs: []project.ProfileSpec = match pi {
         Some(i) => match sp.manifests.get(i as usize) {

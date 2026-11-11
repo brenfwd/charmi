@@ -122,6 +122,9 @@ workspaces and features (12e, 12f).  This entry keeps what comes after v0:
   database makes the first use trustworthy too.
 - **Side-by-side major versions** (Go's `/vN` module paths): v0 allows one major version of a package per build and
   names who wants which when two are asked for.
+- **Installing a toolchain.**  The toolchain pin (12n, D-2098) only notices a different compiler.  Fetching the pinned
+  one (a release tag's binary, checked against the pin's hash; Go's `toolchain` download, rustup, bazelisk) belongs
+  with releases and the registry-free fetch of a tag; semver or edition labels join the same `toolchain` key then.
 - **Supply-chain checks.**  `audit` flagging dependencies that use `unsafe`, `extern` or `@link` (it already lists the
   program's own unsafe surface) and known-vulnerable versions, and lock diffs that show new transitive packages.
 - **Prebuilt packages**, through `.charmi.meta` (above).

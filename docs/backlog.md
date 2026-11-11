@@ -798,3 +798,4 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
   inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
   instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).
+- 12n (D-2098), the language server parses the `toolchain` key (a malformed one is D004) but does not warn once in its log when it differs from the server's compiler: the server has no log line for manifest-level notices yet.  Repro: pin another hash, open the package in an editor, see nothing.  Low value (the build says it).
