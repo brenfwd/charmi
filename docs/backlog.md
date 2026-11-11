@@ -730,10 +730,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
   hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
-- 11s (D-1781), C011 from a key guard is reported at the `@compile_error` inside `Map` / `Set` (the user's line is in
-  the "first instantiated at" note); the checklist wants the primary span at the user's `Map(K, V)`: a charmc rule for
-  C011 raised by a type constructor's guard.  Also the `@performance` test `(u32, u32)` vs packed `u64` keys, and
-  hover on `Map((u32, u32), V)` showing the key kind (11s items 4, 5).
+- 11s (D-1781, D-2202), C011 from a key guard on a tuple / array / primitive key is reported at the `@compile_error`
+  inside `std.collections.reject_key` (the user's `Map(K, V)` is the label); a user's struct or enum key is reported at
+  its declaration.  Left: a charmc rule for C011 raised by a type constructor's guard, so the primary span is the user's
+  `Map(K, V)` for tuples too.  Hover key kind (D-2201) covers tuple, `[]u8`, array, integer and `bool` keys; a named
+  struct / enum key needs the field walk (reflection member for `key_kind`, needs a seed).
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
 - 11s, migration (item 8) partly done by lane 11s-c (see the checklist): left are the other ~80 packed keys
