@@ -260,7 +260,7 @@ class ErrorTests(CSourcesTest):
         pkg = self.app(TOML.replace("src/*.c", "src/*.cc"))
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D016]: `src/*.cc` matches no file", r.stderr)
+        self.assertIn("error[D019]: `src/*.cc` matches no file", r.stderr)
         self.assertIn("help: check the path (relative to charmi.toml)", r.stderr)
 
     def test_path_outside_the_package(self) -> None:
@@ -294,15 +294,25 @@ class ErrorTests(CSourcesTest):
         self.write("app/src/add.c", "int add_c(int a, int b) { return a + ; }\n")
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D016]: cannot compile C source `src/add.c` of package `app` (exit status 1)", r.stderr)
+        self.assertIn("error[D019]: cannot compile C source `src/add.c` of package `app` (exit status 1)", r.stderr)
         self.assertIn("add.c:1", r.stderr)  # the C compiler's own line
+
+    def test_c_sources_refused_for_wasi(self) -> None:
+        pkg = self.app()
+        r = self.charmi("build", "--target", "wasm32-wasi", cwd=pkg)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(
+            "error[D019]: `[build] c_sources` and `system_libs` are not supported for static or wasm32-wasi links yet",
+            r.stderr,
+        )
+        self.assertIn("= help: link dynamically for the host or a native `--target` (decisions D-2059)", r.stderr)
 
     def test_system_lib_not_found(self) -> None:
         self.fake_pkg_config('echo "Package nope was not found" >&2; exit 1')
         pkg = self.app(TOML + 'system_libs = ["nope"]\n')
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D016]: system library `nope` not found", r.stderr)
+        self.assertIn("error[D019]: system library `nope` not found", r.stderr)
         self.assertIn("help: install its development package", r.stderr)
         self.assertIn("PKG_CONFIG_PATH", r.stderr)
 
