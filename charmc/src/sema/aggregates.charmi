@@ -31,6 +31,7 @@ import sema.ct_for
 import sema.expr
 import sema.fnbody
 import sema.helpers
+import sema.items
 import sema.layout_checks
 import sema.matching
 import sema.methods
@@ -44,6 +45,7 @@ import sema.untaken
 import sema.vecops
 import sema.vectors
 import std.collections.List
+import std.mem
 import types
 import types.Ty
 
@@ -403,6 +405,10 @@ pub fn check_index(
         let r = ct_for.static_hir(ck, bc, sv.value, sv.ty, sp, w.as_slice())
         return r
     }
+    // `xs[i] = v` / `&mut xs[i]`: the base of the written element is
+    // written too (`xs[i][j] = v`).
+    let want_mut = bc.v.mut_index_target == e0.i
+    if want_mut { bc.v.mut_index_target = index_head(ck, ix.base).i }
     let base = matching.check_expr(ck, bc, ix.base, None)?
     let bty = ty(ck, base)
     if is_err(bty) {
@@ -422,6 +428,7 @@ pub fn check_index(
         return expr.err_expr(ck, sp)  // phase 4g (D-196)
     }
     if vecops.is_vector(ck, bt) { return vecops.check_vector_index(ck, bc, e, ix, cur, bt) }
+    if is_std_list(ck, bt) { return check_list_index(ck, bc, ix, want_mut, sp) }
     let is_arr = array(ck, bt).is_some()
     if is_arr or slice(ck, bt).is_some() {
         if not (is_arr and not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt)) {
@@ -435,6 +442,104 @@ pub fn check_index(
         }
     }
     finish_index(ck, bc, e, ix, base, cur, bt, None)
+}
+
+/// The `Index` node a place expression writes through, past fields and
+/// parentheses (`xs[i].f` -> `xs[i]`), else `ids.NONE`.
+fn index_head(ck: &mut Checker, n: ast.NodeId) ast.NodeId {
+    var cur = helpers.unparen(&ck.ast, n)
+    var steps: u32 = 0
+    while steps < 10000 {
+        steps = steps +% 1
+        match kind(ck, cur) {
+            Some(Kind.Index(_)) => return cur,
+            Some(Kind.Field(f)) => { cur = helpers.unparen(&ck.ast, f.base) },
+            _ => break,
+        }
+    }
+    ast.NodeId { i: ids.NONE }
+}
+
+/// Marks the `xs[i]` that `target` writes (an assignment's left-hand side,
+/// the operand of `&mut`), so that a `List` index there borrows the list
+/// mutably (D-1731).  Returns the previous mark for `unmark_mut_index`.
+pub fn mark_mut_index(ck: &mut Checker, bc: &mut BodyChecker, target: ast.NodeId) u32 {
+    let old = bc.v.mut_index_target
+    bc.v.mut_index_target = index_head(ck, target).i
+    old
+}
+
+pub fn unmark_mut_index(bc: &mut BodyChecker, old: u32) void { bc.v.mut_index_target = old }
+
+/// `std.collections.List(T)`, which `xs[i]` indexes (D-1731).
+fn is_std_list(ck: &mut Checker, t: TypeId) bool {
+    let si = ck.ts.struct_of(t) ?? return false
+    let in_std = match si.module {
+        Some(m) => items.in_stdlib(ck, m),
+        None => false,
+    }
+    in_std and mem.starts_with(u8, ck.ts.nominal_name(t), "std.collections.List(")
+}
+
+/// A base `xs[i]` may name twice: a local, a field of one, a dereference.
+fn is_simple_path(ck: &mut Checker, n: ast.NodeId) bool {
+    var cur = helpers.unparen(&ck.ast, n)
+    var steps: u32 = 0
+    while steps < 10000 {
+        steps = steps +% 1
+        match kind(ck, cur) {
+            Some(Kind.Name(_)) => return true,
+            Some(Kind.Field(f)) => { cur = helpers.unparen(&ck.ast, f.base) },
+            Some(Kind.Unary(u)) => {
+                if not (u.op is Op.Deref) { return false }
+                cur = helpers.unparen(&ck.ast, u.operand)
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `xs[i]` on a `List` is `xs.as_slice()[i]`, or `xs.as_mut_slice()[i]`
+/// where it is written or borrowed `&mut`: the same proof obligation as a
+/// slice's index (P005), proven by `i < xs.len()` (D-1730, D-1731).
+fn check_list_index(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ix: ast.Index,
+    want_mut: bool,
+    sp: Span,
+) Abort!HId {
+    let bsp = expr.node_span(ck, ix.base)
+    if not is_simple_path(ck, ix.base) {
+        vectors.expr_infer(ck, bc, ix.index)?
+        state.say(ck, "a `List` is indexed through a name: this list is a temporary")?
+        let m = take(ck)
+        let hp = casts.txt(
+            ck,
+            "bind the list with `let` first, or index its slice: `....as_slice()[i]` (decisions D-1731)",
+        )?
+        casts.err(ck, "T007", m, bsp, "a temporary list", hp)?
+        return expr.err_expr(ck, sp)
+    }
+    let mname = ck.ast.intern(if want_mut { "as_mut_slice" } else { "as_slice" })?
+    let fld = ck.ast.add(bsp, Kind.Field(ast.Field {
+        base: ix.base,
+        name: mname,
+        name_span: bsp,
+        line_start: false
+    }))?
+    let call = ck.ast.add(bsp, Kind.Call(ast.Call {
+        callee: fld,
+        args: ast.NONE,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    let n = ck.ast.add(sp, Kind.Index(ast.Index { base: call, index: ix.index }))?
+    expr.check_expr(ck, bc, n, ids.NONE)
 }
 
 pub fn finish_index(

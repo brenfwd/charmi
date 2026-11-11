@@ -83,6 +83,25 @@ const Reborrow = struct {
     bad: bool,
 }
 
+/// What a call of an accessor reads (`accessor_of`, D-1730): the referent of
+/// parameter `param` at `path`, the callee's own place `(*param).f.g`.
+/// `slice`: the result is a slice whose `len` is that field (`as_slice`),
+/// else the result is the field itself (`len`).  `found` false: the callee
+/// is no accessor.
+const Accessor = struct {
+    found: bool,
+    param: u32,
+    path: cir.Place,
+    slice: bool,
+}
+
+const NO_ACCESSOR: Accessor = Accessor {
+    found: false,
+    param: 0,
+    path: cir.Place { local: 0, proj: cir.Range { start: 0, len: 0 } },
+    slice: false,
+}
+
 /// A report key `(code, span)`.
 const RKey = struct {
     code: [4]u8,
@@ -153,6 +172,7 @@ pub const Fr = linear struct {
     ref_origin: List(Origin),
     reported: List(RKey),
     reborrowed: List(Reborrow),
+    accessors: Map(u32, Accessor),
     cur_block: u32,
     unrolled_seen: List(IterKey),
     checking: bool,
@@ -218,6 +238,7 @@ pub const Fr = linear struct {
             ref_origin: List(Origin).init(alloc),
             reported: List(RKey).init(alloc),
             reborrowed: List(Reborrow).init(alloc),
+            accessors: Map(u32, Accessor).init(alloc),
             cur_block: NONE,
             unrolled_seen: List(IterKey).init(alloc),
             checking: false,
@@ -282,6 +303,7 @@ pub const Fr = linear struct {
             ref_origin,
             reported,
             reborrowed,
+            accessors,
             cur_block: _,
             unrolled_seen,
             checking: _,
@@ -337,6 +359,7 @@ pub const Fr = linear struct {
         ref_origin.deinit()
         reported.deinit()
         reborrowed.deinit()
+        accessors.deinit()
         unrolled_seen.deinit()
         items.deinit()
         notes.deinit()
@@ -1053,8 +1076,13 @@ fn key_of_ext(fr: &mut Fr, c: &Cir, ts: &mut Types, place: cir.Place, ext: bool)
     fr.tproj.clear()
     for p in c.proj_list(place) { fr.tproj.push(p)? }
     if ext { fr.tproj.push(cir.Proj.Deref)? }
+    key_of_tproj(fr, c, ts, place.local)
+}
+
+/// The key of `local` projected by `fr.tproj` (see `key_of`).
+fn key_of_tproj(fr: &mut Fr, c: &Cir, ts: &mut Types, local: u32) Abort!?Key {
     if fr.tproj.len() == 0 { return Ok(Some(ROOT)) }
-    let lty = local_ty(fr, c, place.local)?
+    let lty = local_ty(fr, c, local)?
     // through_union
     var ty = lty
     var i: usize = 0
@@ -2649,10 +2677,19 @@ fn transfer(
         i = i +% 1
         let inst = *(c.insts.get(at as usize) ?? return Err(Abort.Internal))
         match inst {
-            cir.Inst.Assign(a) => assign(fr, c, ts, ds, s, at, a)?,
+            cir.Inst.Assign(a) => {
+                let keep = borrow_for_accessor(fr, c, ts, &bb, i, a)?
+                assign(fr, c, ts, ds, s, at, a, not keep)?
+            },
             cir.Inst.Call(call) => {
-                // A `&mut` argument may change what it borrows (D-048).
+                // A `&mut` argument may change what it borrows (D-048),
+                // except in an accessor, which writes nothing (D-1730).
+                let reads_only = match call.callee {
+                    cir.Callee.Fn(fid) => accessor_of(fr, c, ts, fid)?.found,
+                    _ => false,
+                }
                 for arg in c.op_list(call.args) {
+                    if reads_only { break }
                     if ranges.op_place(arg) is Some(p) and p.proj.len == 0 {
                         var k: usize = 0
                         while k < fr.ref_origin.len() {
@@ -2664,6 +2701,8 @@ fn transfer(
                 }
                 if call.dest is Some(d) {
                     kill(fr, c, ts, s, d)?
+                    let prev = if i >= 2 { c.insts.get((at -% 1) as usize) } else { None }
+                    link_accessor(fr, c, ts, s, call, d, prev)?
                 }
             },
             cir.Inst.StorageLive(x) => kill(fr, c, ts, s, cir.local_place(x.local))?,
@@ -2785,11 +2824,12 @@ fn assign(
     s: StId,
     at: u32,
     a: cir.Assign,
+    kill_borrowed: bool,
 ) Abort!void {
     let rv = a.value
     let dest = a.dest
     match rv {
-        cir.Rvalue.Ref(r) => if r.mut_ { kill(fr, c, ts, s, r.place)? },
+        cir.Rvalue.Ref(r) => if r.mut_ and kill_borrowed { kill(fr, c, ts, s, r.place)? },
         cir.Rvalue.IndexRef(r) => if is_mut_ref(ts, r.ty) {
             if ranges.op_place(r.ptr) is Some(p) {
                 let k = key_of_ext(fr, c, ts, p, true)?
@@ -3320,6 +3360,184 @@ fn is_len_of(c: &Cir, op: cir.Operand, slice: cir.Place) bool {
         cir.Proj.Field(f) => f.index == 1 and mem.eql(u8, c.bytes(f.name), "len"),
         _ => false,
     }
+}
+
+/// A call of an accessor (`fn len(self: &Self) usize { self.len }`, or
+/// `as_slice`, whose result's `len` is such a field) reads a field of its
+/// receiver: `dest` (or `dest.len`) joins that field's class of copies, so
+/// `i < xs.len()` proves `xs.as_slice()[i]` (D-1730).  The field's facts
+/// die like any other when the receiver may change (D-048).  `prev`: the
+/// instruction before the call, which usually makes the receiver argument
+/// (`%t = &xs` or `%t = copy p`); the field is named through its source so
+/// that two calls on the same receiver agree.
+fn link_accessor(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    call: cir.Call,
+    dest: cir.Place,
+    prev: ?&cir.Inst,
+) Abort!void {
+    let cir.Callee.Fn(fid) = call.callee else { return Ok() }
+    let acc = accessor_of(fr, c, ts, fid)?
+    if not acc.found { return Ok() }
+    let arg = *(c.op_list(call.args).get(acc.param as usize) ?? return Ok())
+    let ap = ranges.op_place(arg) ?? return Ok()
+    if arg is cir.Operand.Const(_) { return Ok() }
+    // The receiver as `local` + projections, then the accessor's path
+    // (whose first projection is the dereference of the receiver).
+    var local = ap.local
+    var base = ap
+    var drop_deref = false
+    if ap.proj.len == 0 and prev is Some(pi) and *pi is cir.Inst.Assign(a) and
+        a.dest.local == ap.local and a.dest.proj.len == 0 {
+        match a.value {
+            cir.Rvalue.Use(u) => if ranges.op_place(u.operand) is Some(src) and
+                not (u.operand is cir.Operand.Const(_)) {
+                local = src.local
+                base = src
+            },
+            cir.Rvalue.Ref(r) => {
+                local = r.place.local
+                base = r.place
+                drop_deref = true
+            },
+            _ => {},
+        }
+    }
+    if escaped(fr, local) or escaped(fr, dest.local) or local == dest.local { return Ok() }
+    fr.tproj.clear()
+    for p in c.proj_list(base) { fr.tproj.push(p)? }
+    var first = true
+    for p in c.proj_list(acc.path) {
+        if not (first and drop_deref) { fr.tproj.push(p)? }
+        first = false
+    }
+    let fkey = key_of_tproj(fr, c, ts, local)? ?? return Ok()
+    let dk = key_of(fr, c, ts, dest)? ?? return Ok()
+    let dkey = if acc.slice { kpush(fr, dk, ranges.SLICE_LEN_CODE)? } else { dk }
+    link_same_root(fr, s, Place { local: dest.local, key: dkey }, Place { local: local, key: fkey })
+}
+
+/// `a` is `%t = &mut p` and the next instruction of `bb` (index `next`)
+/// passes `%t` to an accessor, which writes nothing: `p` keeps its facts
+/// (`xs.as_mut_slice()[i]` under `i < xs.len()`, D-1730).
+fn borrow_for_accessor(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    bb: &cir.BasicBlock,
+    next: u32,
+    a: cir.Assign,
+) Abort!bool {
+    let cir.Rvalue.Ref(r) = a.value else { return Ok(false) }
+    if not r.mut_ or a.dest.proj.len != 0 or next >= bb.insts.len { return Ok(false) }
+    let inst = *(c.insts.get((bb.insts.start +% next) as usize) ?? return Ok(false))
+    let cir.Inst.Call(call) = inst else { return Ok(false) }
+    let cir.Callee.Fn(fid) = call.callee else { return Ok(false) }
+    let acc = accessor_of(fr, c, ts, fid)?
+    if not acc.found { return Ok(false) }
+    let arg = *(c.op_list(call.args).get(acc.param as usize) ?? return Ok(false))
+    if arg is cir.Operand.Const(_) { return Ok(false) }
+    let ap = ranges.op_place(arg) ?? return Ok(false)
+    Ok(ap.local == a.dest.local and ap.proj.len == 0)
+}
+
+/// `fid`'s `Accessor`, computed once per function.
+fn accessor_of(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Accessor {
+    if fr.accessors.get(&fid) is Some(a) { return Ok(*a) }
+    let a = accessor_scan(fr, c, ts, fid)?
+    let _ = fr.accessors.insert(fid, a)?
+    Ok(a)
+}
+
+/// An accessor has one block that only computes into temporaries (no call,
+/// no write through a reference) and returns either an integer
+/// `(*param).f..` or a slice `make_slice p + 0, len (*param).f..` of a raw
+/// pointer `p`; `param` is a reference.
+fn accessor_scan(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Accessor {
+    let f = *(c.func(fid) ?? return Ok(NO_ACCESSOR))
+    if f.blocks.len != 1 { return Ok(NO_ACCESSOR) }
+    let bb = *(c.block(&f, 0) ?? return Ok(NO_ACCESSOR))
+    let ret = match bb.term {
+        Some(cir.Terminator.Return(r)) => r.value ?? return Ok(NO_ACCESSOR),
+        _ => return Ok(NO_ACCESSOR),
+    }
+    for inst in c.inst_list(&bb) {
+        match inst {
+            cir.Inst.Assign(a) => if a.dest.proj.len != 0 { return Ok(NO_ACCESSOR) },
+            cir.Inst.StorageLive(_) => {},
+            cir.Inst.StorageDead(_) => {},
+            _ => return Ok(NO_ACCESSOR),
+        }
+    }
+    let rv = single_def(c, &f, &bb, ret) ?? return Ok(NO_ACCESSOR)
+    match rv {
+        // An integer: nothing the caller tracks can alias it.
+        cir.Rvalue.Use(u) => if is_int_type(ts, f.ret) {
+            Ok(field_path(c, ts, &f, u.operand, false)?)
+        } else {
+            Ok(NO_ACCESSOR)
+        },
+        // The elements behind a raw pointer, which the analysis does not
+        // track, so a `[]mut T` result aliases no tracked place.
+        cir.Rvalue.MakeSlice(m) => {
+            let pty = c.operand_type(ts, &f, m.ptr)?
+            if m.end.is_some() or not is_raw(ts, pty) { return Ok(NO_ACCESSOR) }
+            let zero = match const_int(fr, c, op_of(m.start))? {
+                Some(v) => neqn(fr, v, n0(0)),
+                None => false,
+            }
+            if not zero { return Ok(NO_ACCESSOR) }
+            let len = match single_def(c, &f, &bb, m.len) {
+                Some(cir.Rvalue.Use(u)) => u.operand,
+                _ => m.len,
+            }
+            Ok(field_path(c, ts, &f, len, true)?)
+        },
+        _ => Ok(NO_ACCESSOR),
+    }
+}
+
+/// The value of the temporary `op` reads, when one assignment in `bb` makes it.
+fn single_def(c: &Cir, f: &cir.Function, bb: &cir.BasicBlock, op: cir.Operand) ?cir.Rvalue {
+    if op is cir.Operand.Const(_) { return None }
+    let p = ranges.op_place(op) ?? return None
+    if p.proj.len != 0 { return None }
+    let loc = c.local(f, p.local) ?? return None
+    if not (loc.kind is cir.LocalKind.Temp) { return None }
+    var out: ?cir.Rvalue = None
+    for inst in c.inst_list(bb) {
+        if inst is cir.Inst.Assign(a) and a.dest.local == p.local {
+            if out.is_some() { return None }
+            out = Some(a.value)
+        }
+    }
+    out
+}
+
+/// `op` copies `(*param).f..` (fields only) of a reference parameter.
+fn field_path(c: &Cir, ts: &mut Types, f: &cir.Function, op: cir.Operand, slice: bool) Abort!Accessor {
+    let cir.Operand.Copy(p) = op else { return Ok(NO_ACCESSOR) }
+    let projs = c.proj_list(p)
+    if projs.len < 2 or not (projs[0] is cir.Proj.Deref) { return Ok(NO_ACCESSOR) }
+    var k: usize = 1
+    while k < projs.len {
+        if not (projs[k] is cir.Proj.Field(_)) { return Ok(NO_ACCESSOR) }
+        k = k +% 1
+    }
+    let loc = c.local(f, p.local) ?? return Ok(NO_ACCESSOR)
+    if not (loc.kind is cir.LocalKind.Param) or not is_ref(ts, loc.ty) { return Ok(NO_ACCESSOR) }
+    let params = c.params(f)
+    var i: usize = 0
+    while i < params.len {
+        if params[i] == p.local {
+            return Ok(Accessor { found: true, param: i.truncate(u32), path: p, slice: slice })
+        }
+        i = i +% 1
+    }
+    Ok(NO_ACCESSOR)
 }
 
 /// `a + delta <= b` holds: by the intervals, a relational fact between
@@ -4326,23 +4544,82 @@ fn report_p005_index(
     iv: ?Iv,
 ) Abort!void {
     let site = rv.site ?? return Err(Abort.Internal)
+    let of_list = sliced_by_accessor(fr, c, ts, rv.ptr)?
     let m = ds.mark()
-    ds.push("range analysis: the index lies in ")?
-    put_opt_iv(fr, ds, iv)?
-    ds.push(", and `")?
-    put_what(c, ds, site.text, "the array")?
-    ds.push("` ")?
-    length_text(fr, c, ts, ds, s, length)?
+    let const_len = match length {
+        Some(l) => is_const(l),
+        None => true,
+    }
+    if const_len {
+        ds.push("range analysis: the index lies in ")?
+        put_opt_iv(fr, ds, iv)?
+        ds.push(", and `")?
+        put_what(c, ds, site.text, "the array")?
+        ds.push("` ")?
+        length_text(fr, c, ts, ds, s, length)?
+    } else {
+        // In the user's terms (D-1730): what the index may reach, and the
+        // interval only when it says more than "any `usize`".
+        ds.push("range analysis: the index may be `")?
+        put_len_expr(c, ds, site.text, of_list)?
+        ds.push("` or more here")?
+        if iv is Some(x) and not iempty(fr, x) and nle(fr, x.hi, n0(SMALL_BOUND)) {
+            ds.push(" (it lies in ")?
+            put_iv(fr, ds, x)?
+            ds.push(")")?
+        }
+    }
     let note = ds.since(m)
-    let help = ds.text(
-        "test the index first (`if i < xs.len { xs[i] }`), loop with `for i in 0..xs.len`, or use `xs.get(i)`, which returns a `?&T` (decisions D-119)",
-    )?
+    let help = if of_list {
+        ds.text(
+            "test the index first (`if i < xs.len() { xs[i] }`), iterate with `for x in xs.iter()`, or use `xs.get(i)`, which returns a `?&T` (decisions D-119, D-1730)",
+        )?
+    } else {
+        ds.text(
+            "test the index first (`if i < xs.len { xs[i] }`), loop with `for i in 0..xs.len`, or use `xs.get(i)`, which returns a `?&T` (decisions D-119)",
+        )?
+    }
     let m2 = ds.mark()
     ds.push("index into `")?
     put_what(c, ds, site.text, "the array")?
     ds.push("` is not proven in range")?
     let msg = ds.since(m2)
     report_at(fr, c, ds, "P005", site.span, msg, "may be out of bounds", help, note)
+}
+
+/// Index intervals up to this bound are printed in P005's note; past it
+/// the interval only says "any value" (D-1730).
+const SMALL_BOUND: i128 = 4294967296
+
+/// The length of the indexed thing as the source would spell it:
+/// `xs.len()` for a `List` (an accessor's slice, `xs[i]`), `s.len` for a
+/// slice.
+fn put_len_expr(c: &Cir, ds: &mut Diagnostics, t: Text, of_list: bool) Abort!void {
+    if t.len == 0 { return ds.push("its length") }
+    let text = c.bytes(t)
+    ds.push(text)?
+    let called = mem.ends_with(u8, text, ")")
+    ds.push(if of_list and not called { ".len()" } else { ".len" })
+}
+
+/// `ptr` is the result of an accessor that makes a slice (`as_slice`).
+fn sliced_by_accessor(fr: &mut Fr, c: &Cir, ts: &mut Types, ptr: cir.Operand) Abort!bool {
+    let p = ranges.op_place(ptr) ?? return Ok(false)
+    if p.proj.len != 0 or ptr is cir.Operand.Const(_) { return Ok(false) }
+    var b: u32 = 0
+    while b < fr.nb {
+        let bb = *(c.block(&fr.f, b) ?? return Err(Abort.Internal))
+        b = b +% 1
+        for inst in c.inst_list(&bb) {
+            let cir.Inst.Call(call) = inst else { continue }
+            let d = call.dest ?? continue
+            if d.local != p.local or d.proj.len != 0 { continue }
+            let cir.Callee.Fn(fid) = call.callee else { continue }
+            let acc = accessor_of(fr, c, ts, fid)?
+            if acc.found and acc.slice { return Ok(true) }
+        }
+    }
+    Ok(false)
 }
 
 fn put_what(c: &Cir, ds: &mut Diagnostics, t: Text, dflt: []u8) Abort!void {

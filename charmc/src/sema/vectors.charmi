@@ -16,6 +16,7 @@ import diagnostics.Text
 import hir
 import hir.ExprId as HId
 import ids.TypeId
+import sema.aggregates
 import sema.body.BodyChecker
 import sema.coerce as rc
 import sema.core
@@ -70,12 +71,71 @@ fn op_str(ck: &mut Checker, op: Op) Abort!void {
     state.say(ck, ast.op_text(op))
 }
 
+/// A place expression that names the same place when evaluated twice:
+/// names, fields, dereferences and indexes by such expressions or literals.
+fn readable_twice(ck: &mut Checker, n: ast.NodeId) bool {
+    var cur = n
+    var steps: u32 = 0
+    while steps < 10000 {
+        steps = steps +% 1
+        match node_kind(ck, cur) {
+            Some(ast.Kind.Name(_)) => return true,
+            Some(ast.Kind.IntLit(_)) => return true,
+            Some(ast.Kind.Paren(p)) => { cur = p.inner },
+            Some(ast.Kind.Field(f)) => { cur = f.base },
+            Some(ast.Kind.Unary(u)) => {
+                if not (u.op is Op.Deref) { return false }
+                cur = u.operand
+            },
+            Some(ast.Kind.Index(ix)) => {
+                if not index_readable_twice(ck, ix.index) { return false }
+                cur = ix.base
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// An index that is a literal, a name, or a field path of one.
+fn index_readable_twice(ck: &mut Checker, n: ast.NodeId) bool {
+    var cur = n
+    var steps: u32 = 0
+    while steps < 10000 {
+        steps = steps +% 1
+        match node_kind(ck, cur) {
+            Some(ast.Kind.Name(_)) => return true,
+            Some(ast.Kind.IntLit(_)) => return true,
+            Some(ast.Kind.Paren(p)) => { cur = p.inner },
+            Some(ast.Kind.Field(f)) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn check_assign(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     s: ast.NodeId,
     out: &mut List(HStmtId),
 ) Abort!void {
+    if check_assign_once(ck, bc, s, out, true)? is Some(spelled_out) {
+        let _ = check_assign_once(ck, bc, spelled_out, out, false)?
+    }
+    Ok()
+}
+
+/// `allow_spell_out`: a compound assignment to a computed place whose
+/// source can be read twice (`xs[i] += 1` on a `List`, D-1731) returns
+/// the statement `p = p op v` to check instead of failing (T015).
+fn check_assign_once(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s: ast.NodeId,
+    out: &mut List(HStmtId),
+    allow_spell_out: bool,
+) Abort!?ast.NodeId {
     let a = assign_of(ck, s) ?? return Err(Abort.Internal)
     let s_span = expr.node_span(ck, s)
     let tgt = a.target
@@ -123,30 +183,33 @@ pub fn check_assign(
                 control.error(ck, "T005", msg, h8_2, label, help)?
             }
             expr_infer(ck, bc, a.value)?
-            return Ok()
+            return Ok(None)
         }
         var h = matching.check_expr(ck, bc, a.value, None)?
         h = rc.use_value(ck, bc, h)?
         h = rc.materialize(ck, bc, h, None)?
         let st = stmts.mk_expr_stmt(ck, s_span, h)?
         push_stmt(out, st)?
-        return Ok()
+        return Ok(None)
     }
     let saved_union_target = swap_union_target(ck, bc, None)
     if is_set(a.op) {
         let h8_3 = Some(helpers.unparen(&ck.ast, a.target))
         _ = swap_union_target(ck, bc, h8_3)  // `u.m = x` writes a union member: safe (D-332)
     }
+    let saved_mut_index = aggregates.mark_mut_index(ck, bc, a.target)
     let target = matching.check_expr(ck, bc, a.target, None)?
+    aggregates.unmark_mut_index(bc, saved_mut_index)
     _ = swap_union_target(ck, bc, saved_union_target)
     let h8_4 = trycoalesce.hty_of(ck, target)
     if core.is_err(h8_4) {
         expr_infer(ck, bc, a.value)?
-        return Ok()
+        return Ok(None)
     }
     let h8_5 = helpers.unparen(&ck.ast, a.target)
     if vop_is(ck, target, "extract") and is_index(ck, h8_5) {
-        return check_lane_assign(ck, bc, s, target, out)  // `v[i] = x` (spec 3.6, D-321)
+        check_lane_assign(ck, bc, s, target, out)?  // `v[i] = x` (spec 3.6, D-321)
+        return Ok(None)
     }
     if not hir.is_place(&ck.hir, &ck.ts, target) {
         let mk = buf_mark(ck)
@@ -158,7 +221,7 @@ pub fn check_assign(
         let h8_6 = expr.node_span(ck, a.target)
         control.error(ck, "T005", msg, h8_6, label, EMPTY)?
         expr_infer(ck, bc, a.value)?
-        return Ok()
+        return Ok(None)
     }
     if methods.place_mutability(ck, bc, target)? is Some(reason) {
         let mk = buf_mark(ck)
@@ -230,7 +293,7 @@ pub fn check_assign(
         }
         let st = mk_assign(ck, s_span, target, value, false)?
         push_stmt(out, st)?
-        return Ok()
+        return Ok(None)
     }
     let op = match compound_op(a.op) {
         Some(o) => o,
@@ -242,10 +305,26 @@ pub fn check_assign(
             let msg = buf_take_from(ck, mk)
             control.error(ck, "T015", msg, s_span, EMPTY, EMPTY)?
             expr_infer(ck, bc, a.value)?
-            return Ok()
+            return Ok(None)
         },
     }
     if not hir_util.simple_place(&ck.hir, &ck.ds.pool, target) {
+        if allow_spell_out and readable_twice(ck, a.target) {
+            let sp = expr.node_span(ck, s)
+            let bin = ck.ast.add(sp, ast.Kind.Binary(ast.Binary {
+                op: op,
+                lhs: a.target,
+                rhs: a.value,
+                op_span: a.op_span,
+                hygiene: 0
+            }))?
+            return Ok(Some(ck.ast.add(sp, ast.Kind.Assign(ast.Assign {
+                target: a.target,
+                op: Op.Set,
+                value: bin,
+                op_span: a.op_span
+            }))?))
+        }
         let mk = buf_mark(ck)
         state.say(ck, "`")?
         op_str(ck, a.op)?
@@ -257,7 +336,7 @@ pub fn check_assign(
         let h8_8 = expr.node_span(ck, a.target)
         control.error(ck, "T015", msg, h8_8, EMPTY, help)?
         expr_infer(ck, bc, a.value)?
-        return Ok()
+        return Ok(None)
     }
     let cl = hir_util.clone_place(&mut ck.hir, target)?
     let used = rc.use_value(ck, bc, cl)?
@@ -278,7 +357,7 @@ pub fn check_assign(
     value = rc.coerce(ck, bc, value, Some(tty))?
     let st = mk_assign(ck, s_span, target, value, true)?
     push_stmt(out, st)?
-    Ok()
+    Ok(None)
 }
 
 fn push_stmt(out: &mut List(HStmtId), st: HStmtId) Abort!void {
