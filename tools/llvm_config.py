@@ -32,11 +32,13 @@ FALLBACK = (21, 1)
 # The LLVM components std.llvm needs (checklist item 4): IR, the IR
 # reader, target machines, the new pass manager, the verifier, bitcode
 # writing, support, and the x86-64 and aarch64 back ends with their
-# assembly parsers (inline asm), descriptions and target infos.
+# assembly parsers (inline asm), descriptions and target infos, and the
+# WebAssembly back end (wasm32-wasi, D-1940; no inline asm there).
 COMPONENTS = [
     "core", "irreader", "target", "passes", "analysis", "bitwriter", "support",
     "x86codegen", "x86asmparser", "x86desc", "x86info",
     "aarch64codegen", "aarch64asmparser", "aarch64desc", "aarch64info",
+    "webassemblycodegen", "webassemblydesc", "webassemblyinfo",
 ]
 
 SKIP_MESSAGE = "llvm: skipped (no LLVM 22.1; set CHARMI_LLVM_CONFIG)"

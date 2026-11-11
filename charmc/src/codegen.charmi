@@ -3066,12 +3066,22 @@ fn bit_cast(
         },
     }
     var value = operand(g, c, ts, fg, rv.operand)?
+    let narrow = ts.ptr_bytes != 8  // wasm32 (D-1941)
     if g.m.kind(g.m.type_of(value)) == llvmir.T_PTR {
         if ts.kind(rv.to_ty) is Ty.RawPtr(_) {
             return store(g, fg, value, dest, None)
         }
-        let it = g.m.int(types.POINTER_BITS)?
+        let it = if narrow and types.int_base(ts, rv.to_ty).is_some() {
+            mem_type(g, ts, rv.to_ty)?
+        } else {
+            g.m.int(types.POINTER_BITS)?
+        }
         value = g.m.cast(&mut fg.b, "ptrtoint", value, it, "")?
+    } else if narrow {
+        let to_ll = mem_type(g, ts, rv.to_ty)?
+        if g.m.kind(to_ll) == llvmir.T_PTR {
+            value = g.m.cast(&mut fg.b, "inttoptr", value, g.ptr_type, "")?
+        }
     }
     let vt = g.m.type_of(value)
     let tp = typed_ptr(g, fg, dest, vt)?
@@ -3754,6 +3764,44 @@ fn max3(a: i128, b: i128, c: i128) i128 {
     m
 }
 
+/// A 64-bit `usize` / `isize` that crosses as wasm32's C `size_t` /
+/// `ssize_t` (D-1942).
+fn is_c_size(a: &cabi.ArgABI) bool {
+    a.kind == cabi.A_DIRECT and (a.ext == cabi.EXT_SIZE_U or a.ext == cabi.EXT_SIZE_S)
+}
+
+/// `v` (i64) as C's 32-bit `size_t` (saturated: a size past 4 GiB becomes
+/// SIZE_MAX, which no allocation or I/O call accepts) or `ssize_t`
+/// (clamped), D-1942.
+fn narrow_c_size(
+    g: &mut Gen,
+    b: &mut llvmir.Builder,
+    v: llvmir.Val,
+    signed: bool,
+) Abort!llvmir.Val {
+    let i32t = g.m.int(32)?
+    var x = v
+    if signed {
+        let hi = i64c(g, 2147483647)?
+        let lo = i64c(g, -2147483648)?
+        let gt = g.m.icmp_signed(b, ">", x, hi, "")?
+        x = g.m.select(b, gt, hi, x, "")?
+        let lt = g.m.icmp_signed(b, "<", x, lo, "")?
+        x = g.m.select(b, lt, lo, x, "")?
+    } else {
+        let hi = i64c(g, 4294967295)?
+        let gt = g.m.icmp_unsigned(b, ">", x, hi, "")?
+        x = g.m.select(b, gt, hi, x, "")?
+    }
+    g.m.cast(b, "trunc", x, i32t, "")
+}
+
+/// C's 32-bit `size_t` / `ssize_t` as a 64-bit `usize` / `isize`.
+fn widen_c_size(g: &mut Gen, b: &mut llvmir.Builder, v: llvmir.Val, signed: bool) Abort!llvmir.Val {
+    let i64t = g.m.int(64)?
+    g.m.cast(b, if signed { "sext" } else { "zext" }, v, i64t, "")
+}
+
 /// A call with the C convention `sig` (aggregates through scratch slots).
 fn c_call(
     g: &mut Gen,
@@ -3786,6 +3834,11 @@ fn c_call(
         if a.kind == cabi.A_IGNORE { continue }
         if a.kind == cabi.A_DIRECT and a.parts[0].kind == cabi.C_MEM {
             args.push(operand(g, c, ts, fg, op)?)?
+            continue
+        }
+        if is_c_size(&a) {
+            let v = operand(g, c, ts, fg, op)?
+            oom(args.push(narrow_c_size(g, &mut fg.b, v, a.ext == cabi.EXT_SIZE_S)?))?
             continue
         }
         let src = value_address(g, c, ts, fg, op, p)?
@@ -3881,6 +3934,11 @@ fn c_call_emit(
     if r.kind == cabi.A_DIRECT and r.parts[0].kind == cabi.C_MEM {
         let dp = place_address(g, c, ts, fg, dest)?
         return store(g, fg, result, dp, None)
+    }
+    if is_c_size(&r) {
+        let w = widen_c_size(g, &mut fg.b, result, r.ext == cabi.EXT_SIZE_S)?
+        let dp = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, w, dp, None)
     }
     let sz = types.size_of(ts, ret)?
     let slot = bytes_slot(g, fg, coerce_bytes(sz, &r), 16)?
@@ -4106,8 +4164,98 @@ fn new_sg(g: &mut Gen, charmi_main: llvmir.Val, tests: i64) Abort!Sg {
 
 fn sg_run(g: &mut Gen, sg: &Sg) Abort!void {
     let start = gen_start(g, sg)?
+    if g.opts.target.arch == targets.WASM32 { return gen_main_wasi(g, sg, start) }
     gen_main(g, sg, start)
 }
+
+/// WASI's entry (D-1944): wasi-libc's `_start` calls `__main_argc_argv`,
+/// which runs `start` directly on the module's one stack (no threads, no
+/// mmap); its lowest address is wasm-ld's `__stack_low`, and the link sizes
+/// the stack for `main_stack` (`-z stack-size`, `wasi_stack_size`).
+fn gen_main_wasi(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
+    let i64t = g.m.int(64)?
+    let i32t = g.m.int(32)?
+    let i8t = g.m.int(8)?
+    let p = g.ptr_type
+    let ps: [2]llvmir.Ty = [i32t, p]
+    let fty = g.m.func(i32t, &ps, false)?
+    let f = g.m.function(fty, "__main_argc_argv")?
+    g.m.add_fn_raw_attr(f, "\"warn-stack-size\"=\"0\"")?
+    g.m.add_fn_attr(f, "nounwind")?
+    var b = sg_builder(g, f)?
+    let ctx = g.m.alloca(&mut b, sg.ctx_ty, None, "ctx")?
+    let z = i64c(g, 0)?
+    let s3 = sg_slot(g, sg, &mut b, ctx, 3)?
+    st(g, &mut b, z, s3)?
+    let a0 = g.m.arg(f, 0)?
+    let a0x = g.m.cast(&mut b, "sext", a0, i64t, "")?
+    let s4 = sg_slot(g, sg, &mut b, ctx, 4)?
+    st(g, &mut b, a0x, s4)?
+    let a1 = g.m.arg(f, 1)?
+    let a1x = g.m.cast(&mut b, "ptrtoint", a1, i64t, "")?
+    let s5 = sg_slot(g, sg, &mut b, ctx, 5)?
+    st(g, &mut b, a1x, s5)?
+    // wasi-libc fills `environ` when a program names it.
+    let env_gv = match g.m.get_global("environ")? {
+        Some(e) => e,
+        None => g.m.global_var(p, "environ")?,
+    }
+    let envp = g.m.load(&mut b, p, env_gv, None, "envp")?
+    let envx = g.m.cast(&mut b, "ptrtoint", envp, i64t, "")?
+    let s6 = sg_slot(g, sg, &mut b, ctx, 6)?
+    st(g, &mut b, envx, s6)?
+    if sg.tests >= 0 { parse_test_index(g, sg, f, &mut b, ctx)? }
+    let s0 = sg_slot(g, sg, &mut b, ctx, 0)?
+    st(g, &mut b, z, s0)?
+    let two = i64c(g, 2)?
+    let s1 = sg_slot(g, sg, &mut b, ctx, 1)?
+    st(g, &mut b, two, s1)?
+    let low = match g.m.get_global("__stack_low")? {
+        Some(e) => e,
+        None => {
+            let a0t = g.m.array(i8t, 0)?
+            g.m.global_var(a0t, "__stack_low")?
+        },
+    }
+    let lo = g.m.cast(&mut b, "ptrtoint", low, i64t, "lo")?
+    let s7 = sg_slot(g, sg, &mut b, ctx, 7)?
+    st(g, &mut b, lo, s7)?
+    let ctxp = g.m.cast(&mut b, "bitcast", ctx, p, "")?
+    let sa: [1]llvmir.Val = [ctxp]
+    let stf = (start, g.m.value_type(start)?)
+    let _ = ccall(g, &mut b, stf, &sa, "")?
+    let s1c = sg_slot(g, sg, &mut b, ctx, 1)?
+    let status = ld64(g, &mut b, s1c, "")?
+    let done = g.m.append_block(f, "done")?
+    let fail = g.m.append_block(f, "fail")?
+    let z5 = i64c(g, 0)?
+    let c5 = g.m.icmp_unsigned(&mut b, "==", status, z5, "")?
+    let _ = g.m.cbranch(&mut b, c5, done, fail)?
+    g.m.position_at_end(&mut b, done)?
+    let s2 = sg_slot(g, sg, &mut b, ctx, 2)?
+    let rv = ld64(g, &mut b, s2, "")?
+    let rt = g.m.cast(&mut b, "trunc", rv, i32t, "")?
+    let _ = g.m.ret(&mut b, rt)?
+    g.m.position_at_end(&mut b, fail)?
+    var text = List(u8).init(g.m.alloc)
+    errdefer text.deinit()
+    oom(text.extend_from_slice("charmi: cannot start: main needs a stack of "))?
+    var buf: [20]u8 = [0u8] ** 20
+    oom(
+        text.extend_from_slice(fmt_u64(&mut buf, wasi_stack_size(g.opts.main_stack).bit_cast(u64))),
+    )?
+    oom(text.extend_from_slice(" bytes; the module was linked with a smaller one\n"))?
+    let msg = message(g, "charmi:start_failed", text.as_slice())?
+    text.deinit()
+    write_stderr(g, &mut b, msg)?
+    let sf = i32c(g, START_FAILED)?
+    let _ = g.m.ret(&mut b, sf)?
+    Ok()
+}
+
+/// The stack a wasm32 module is linked with for `main_stack` (D-1944):
+/// `thread_stack_size`'s rounding, the wasm page (64 KiB) a multiple.
+pub fn wasi_stack_size(main_stack: i64) i64 { thread_stack_size(main_stack) }
 
 /// The C function `name` with this type, declared once (a cast of the
 /// program's own declaration of another type).
@@ -4319,7 +4467,8 @@ fn write_stderr(g: &mut Gen, b: &mut llvmir.Builder, msg: llvmir.Val) Abort!void
     if g.m.get_global("write")? is Some(e) and g.m.is_function(e) and g.m.has_blocks(e)? {
         return Ok()
     }
-    let i64t = g.m.int(64)?
+    // C's `ssize_t write(int, const void *, size_t)`: 32-bit sizes on wasm32.
+    let i64t = g.m.int(if g.opts.target.arch == targets.WASM32 { 32 } else { 64 })?
     let i32t = g.m.int(32)?
     let ps: [3]llvmir.Ty = [i32t, g.ptr_type, i64t]
     let w = c_fn(g, b, "write", i64t, &ps)?
@@ -4327,7 +4476,7 @@ fn write_stderr(g: &mut Gen, b: &mut llvmir.Builder, msg: llvmir.Val) Abort!void
     let two = i32c(g, 2)?
     let pty = g.ptr_type
     let mp = g.m.cast(b, "bitcast", msg, pty, "")?
-    let nn = i64c(g, n.bit_cast(i64))?
+    let nn = g.m.const_int(i64t, n.bit_cast(i64))?
     let args: [3]llvmir.Val = [two, mp, nn]
     let _ = ccall(g, b, w, &args, "")?
     Ok()
@@ -4933,6 +5082,12 @@ fn c_entry_in(
             k = k +% 1
             continue
         }
+        if is_c_size(&a) {
+            let av = g.m.arg(w, k)?
+            oom(args.push(widen_c_size(g, &mut b, av, a.ext == cabi.EXT_SIZE_S)?))?
+            k = k +% 1
+            continue
+        }
         var ptr = llvmir.NONE
         if a.kind == cabi.A_BYVAL or a.kind == cabi.A_REF {
             ptr = g.m.arg(w, k)?
@@ -4980,6 +5135,11 @@ fn c_entry_in(
     }
     if r.kind == cabi.A_DIRECT and r.parts[0].kind == cabi.C_MEM {
         let _ = g.m.ret(&mut b, result)?
+        return Ok()
+    }
+    if is_c_size(&r) {
+        let n = narrow_c_size(g, &mut b, result, r.ext == cabi.EXT_SIZE_S)?
+        let _ = g.m.ret(&mut b, n)?
         return Ok()
     }
     var out = *(slots.get(0) ?? return Err(Abort.Internal))
@@ -6775,7 +6935,7 @@ fn static_global(g: &mut Gen, ts: &mut types.Types, o: u32) Abort!llvmir.Val {
             let r = *(g.img_relocs.get((img.rstart +% k) as usize) ?? return Err(Abort.Internal))
             if r.off > pos { parts.push(g.m.array(i8t, (r.off -% pos).truncate(u64))?)? }
             parts.push(g.ptr_type)?
-            pos = r.off +% 8
+            pos = r.off +% ts.ptr_bytes
         }
         if pos < n { parts.push(g.m.array(i8t, (n -% pos).truncate(u64))?)? }
         llty = g.m.struct_ty(parts.as_slice(), true)?
@@ -6827,7 +6987,7 @@ fn static_global(g: &mut Gen, ts: &mut types.Types, o: u32) Abort!llvmir.Val {
         }
         let tgv = static_global(g, ts, r.obj)?
         vals.push(g.m.const_ref(g.ptr_type, tgv)?)?
-        pos = r.off +% 8
+        pos = r.off +% ts.ptr_bytes
     }
     if pos < n {
         chunk.clear()

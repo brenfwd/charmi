@@ -152,6 +152,11 @@ pub const A_SRET: u8 = 5
 pub const EXT_NONE: u8 = 0
 pub const EXT_ZERO: u8 = 1
 pub const EXT_SIGN: u8 = 2
+/// wasm32's C `size_t` / `ssize_t` for a 64-bit `usize` / `isize` (D-1942):
+/// the part is `i32`; an argument saturates to its range (`usize`) or clamps
+/// (`isize`), a result is zero- / sign-extended back to 64 bits.
+pub const EXT_SIZE_U: u8 = 3
+pub const EXT_SIZE_S: u8 = 4
 
 /// How one parameter or the result crosses (cabi.py's kinds).
 pub const ArgABI = struct {
@@ -301,6 +306,7 @@ pub fn ext_of(ts: &types.Types, t: TypeId) u8 {
 /// The C convention of a function with these (fixed) parameters and result
 /// on `triple`.
 pub fn classify(ts: &mut types.Types, params: []TypeId, ret: TypeId, triple: []u8) Abort!FnABI {
+    if starts(triple, "wasm32") { return classify_wasm32(ts, params, ret) }
     if is_aarch64(triple) {
         return classify_aarch64(
             ts,
@@ -751,6 +757,90 @@ fn aarch64_in(
             out.params.push(a)?
         } else {
             out.params.push(scalar_arg(ts, p, extend))?
+        }
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// wasm32 (clang's WebAssemblyABIInfo without multivalue; D-1942)
+
+/// A `usize` / `isize` scalar crosses as C's 32-bit `size_t` / `ssize_t`.
+fn wasm32_scalar(ts: &types.Types, t: TypeId) ArgABI {
+    let base = types.int_base(ts, t) ?? t
+    if base == types.USIZE or base == types.ISIZE {
+        var a = arg_abi(A_DIRECT, 1, ctype(C_INT, 32), none_ct(), 0)
+        a.ext = if base == types.USIZE { EXT_SIZE_U } else { EXT_SIZE_S }
+        return a
+    }
+    scalar_arg(ts, t, true)
+}
+
+/// An aggregate with exactly one scalar that fills it (clang's
+/// `isSingleElementStruct`) crosses as that scalar; None otherwise.
+fn wasm32_single(ts: &mut types.Types, t: TypeId, ls: &mut List(Leaf)) Abort!?CType {
+    ls.clear()
+    flat(ts, t, ls)?
+    if ls.len() != 1 { return Ok(None) }
+    let l = *(ls.get(0) ?? return Ok(None))
+    if l.size != types.size_of(ts, t)? { return Ok(None) }
+    if l.kind == L_FLOAT { return Ok(Some(ctype(C_FLOAT, 0))) }
+    if l.kind == L_DOUBLE { return Ok(Some(ctype(C_DOUBLE, 0))) }
+    if l.kind == L_PTR { return Ok(Some(ctype(C_PTR, 0))) }
+    Ok(Some(ctype(C_INT, (l.size *% 8).truncate(u32))))
+}
+
+/// Aggregates go by pointer (`byval` in, `sret` out) unless they hold one
+/// scalar; empty ones are ignored; small integers are extended; `usize` /
+/// `isize` are C's 32-bit `size_t` / `ssize_t`.
+pub fn classify_wasm32(ts: &mut types.Types, params: []TypeId, ret: TypeId) Abort!FnABI {
+    var ls = List(Leaf).init(ts.alloc)
+    var out = fn_abi(ts.alloc, simple_abi(A_IGNORE, 0))
+    let r = wasm32_in(ts, params, ret, &mut ls, &mut out)
+    ls.deinit()
+    match r {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn wasm32_in(
+    ts: &mut types.Types,
+    params: []TypeId,
+    ret: TypeId,
+    ls: &mut List(Leaf),
+    out: &mut FnABI,
+) Abort!void {
+    if is_novalue(ret) {
+        out.ret = simple_abi(A_IGNORE, 0)
+    } else if is_aggregate(ts, ret) {
+        out.ret = if types.size_of(ts, ret)? == 0 {
+            simple_abi(A_IGNORE, 0)
+        } else {
+            match wasm32_single(ts, ret, ls)? {
+                Some(c) => arg_abi(A_DIRECT, 1, c, none_ct(), 0),
+                None => simple_abi(A_SRET, types.align_of(ts, ret)?),
+            }
+        }
+    } else {
+        out.ret = wasm32_scalar(ts, ret)
+    }
+    for p in params {
+        if is_aggregate(ts, p) {
+            let a = if types.size_of(ts, p)? == 0 {
+                simple_abi(A_IGNORE, 0)
+            } else {
+                match wasm32_single(ts, p, ls)? {
+                    Some(c) => arg_abi(A_DIRECT, 1, c, none_ct(), 0),
+                    None => simple_abi(A_BYVAL, types.align_of(ts, p)?),
+                }
+            }
+            oom(out.params.push(a))?
+        } else {
+            oom(out.params.push(wasm32_scalar(ts, p)))?
         }
     }
     Ok()

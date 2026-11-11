@@ -1971,6 +1971,15 @@ fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
     if opts.static ?? false {
         ok = static_checks(env, opts, res, &mut libs, largs.as_slice(), &mut libc, &mut ossl, ds)?
     }
+    let tg = opts.target ?? ""
+    if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
+        ok = wasi_link(env, res, output, libs.as_slice(), largs.as_slice(), ds)?
+        ossl.deinit()
+        libc.deinit()
+        largs.deinit()
+        libs.deinit()
+        return Ok(ok)
+    }
     if ok {
         ok = link(
             env,
@@ -2053,10 +2062,18 @@ fn target_layout(
     layout: &mut List(u8),
     err: &mut List(u8),
 ) Abort!bool {
-    backend.init_llvm(false)
     if given.len > 0 {
         targets.llvm_triple(given, triple)?
-    } else {
+        // The known targets' layouts come from a table (D-1946), the same
+        // in a compiler without LLVM (the wasm seed, D-1949).
+        let dl = targets.data_layout(given)
+        if dl.len > 0 {
+            oom(layout.extend_from_slice(dl))?
+            return Ok(true)
+        }
+    }
+    backend.init_llvm(false)
+    if given.len == 0 {
         backend.host_triple(alloc, triple)?
     }
     var msg = String.new(alloc)
@@ -2915,6 +2932,17 @@ pub fn c_facts_of(
     spawn_chdir: &mut List(u8),
 ) Abort!CFacts {
     var facts = CFacts { layout_ok: false, layout: [0i64] ** 6, free_sized: false }
+    if targets.os_of_triple(triple) == targets.WASI {
+        // wasi-libc's facts are fixed by WASI preview 1 (D-1945): no C
+        // preprocessor runs for them (tests/unit/test_wasm.py checks them
+        // against the WASI SDK's headers).
+        errno_name.clear()
+        oom(errno_name.extend_from_slice("__errno_location"))?
+        spawn_chdir.clear()
+        facts.layout_ok = true
+        facts.layout = targets.WASI_C_LAYOUT
+        return Ok(facts)
+    }
     var words = List([]u8).init(heap.page())
     errdefer words.deinit()
     linker_command(env, &mut words)?
@@ -3311,6 +3339,127 @@ fn needs_libm_in(ir: []u8, pat: &mut List(u8)) bool {
 
 /// Python whitespace for `str.split()` / `str.strip()` on ASCII.
 fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+/// The WASI SDK a `wasm32-wasi` build links with (D-1943):
+/// `$CHARMI_WASI_SDK`, else `$XDG_CACHE_HOME/charmc/wasi-sdk`, else
+/// `~/.cache/charmc/wasi-sdk` (where `tools/wasi_sdk.py` installs wasi-sdk
+/// 34); false when it has no `bin/clang`.
+pub fn wasi_sdk(env: &Env, out: &mut List(u8)) Abort!bool {
+    out.clear()
+    let given = env.vars().get("CHARMI_WASI_SDK") ?? ""
+    if given.len > 0 {
+        put(out, given)?
+    } else {
+        let xdg = env.vars().get("XDG_CACHE_HOME") ?? ""
+        if xdg.len > 0 {
+            put(out, xdg)?
+        } else {
+            put(out, env.vars().get("HOME") ?? "")?
+            put(out, "/.cache")?
+        }
+        put(out, "/charmc/wasi-sdk")?
+    }
+    var cc = List(u8).init(heap.page())
+    errdefer cc.deinit()
+    put(&mut cc, out.as_slice())?
+    put(&mut cc, "/bin/clang")?
+    let ok = match env.fs().stat(cc.as_slice()) {
+        Ok(m) => m.kind().is(fs.FileKind.File),
+        Err(_) => false,
+    }
+    cc.deinit()
+    Ok(ok)
+}
+
+// Links a wasm32-wasi module with the WASI SDK's clang (which runs its
+// wasm-ld against its wasi-libc), the stack sized for `main` (D-1943, D-1944).
+fn wasi_link(
+    env: &Env,
+    res: &Result,
+    output: []u8,
+    libs: []u8,
+    link_args: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    var sdk = List(u8).init(ds.alloc())
+    errdefer sdk.deinit()
+    if not wasi_sdk(env, &mut sdk)? {
+        let m = ds.mark()
+        ds.push("no WASI SDK to link `wasm32-wasi` with: `")?
+        ds.push(sdk.as_slice())?
+        ds.push("/bin/clang` does not exist")?
+        let msg = ds.since(m)
+        let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        let h = ds.text(
+            "install it once with `uv run python tools/wasi_sdk.py` (wasi-sdk 34, about 190 MB, into ~/.cache/charmc/wasi-sdk), or name one with `$CHARMI_WASI_SDK` (decisions D-1943)",
+        )?
+        ds.set_help(id, h)
+        sdk.deinit()
+        return Ok(false)
+    }
+    var tmp = List(u8).init(ds.alloc())
+    errdefer tmp.deinit()
+    if not make_temp_dir(env, "charmc-", &mut tmp) {
+        tmp.deinit()
+        sdk.deinit()
+        let msg = ds.text("cannot create a temporary directory for linking")?
+        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        return Ok(false)
+    }
+    var obj = List(u8).init(ds.alloc())
+    errdefer obj.deinit()
+    put(&mut obj, tmp.as_slice())?
+    put(&mut obj, "/main.o")?
+    var ok = write_object(env, res.object.as_slice(), obj.as_slice(), ds)?
+    if ok {
+        var words = List(u8).init(ds.alloc())
+        errdefer words.deinit()
+        word2(&mut words, sdk.as_slice(), "/bin/clang")?
+        word2(&mut words, "--target=", targets.WASI_LLVM_TRIPLE)?
+        word(&mut words, obj.as_slice())?
+        word(&mut words, "-o")?
+        if mem.starts_with(u8, output, "-") {
+            word2(&mut words, "./", output)?
+        } else {
+            word(&mut words, output)?
+        }
+        put(&mut words, "-Wl,-z,stack-size=")?
+        let ss = codegen.wasi_stack_size(res.main_stack.bit_cast(i64))
+        oom(push_dec(&mut words, ss.bit_cast(u64)))?
+        oom(words.push(0))?
+        put(&mut words, link_args)?
+        var k: usize = 0
+        while k < cheaders.word_count(libs) {
+            word2(&mut words, "-l", cheaders.word_at(libs, k))?
+            k = k +% 1
+        }
+        var text = List(u8).init(ds.alloc())
+        errdefer text.deinit()
+        match run_capture(env, words.as_slice(), &mut text, ds)? {
+            Some(0) => {},
+            Some(code) => {
+                let _ = link_failed(
+                    env,
+                    ds,
+                    code,
+                    words.as_slice(),
+                    text.as_slice(),
+                    Some("wasm32-wasi"),
+                )?
+                ok = false
+            },
+            None => { ok = false },
+        }
+        text.deinit()
+        words.deinit()
+    }
+    _ = env.fs().remove_file(obj.as_slice())
+    _ = env.fs().remove_dir(tmp.as_slice())
+    obj.deinit()
+    tmp.deinit()
+    sdk.deinit()
+    Ok(ok)
+}
 
 /// The linker argv into `out` (words, NUL-separated): `$CC` if set and not
 /// blank, else `clang` if on PATH, else `cc`.

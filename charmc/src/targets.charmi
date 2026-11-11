@@ -20,19 +20,23 @@ import std.mem
 import std.target
 import std.testing
 
-pub const ARCHES: [2][]u8 = ["x86_64", "aarch64"]
-pub const OSES: [3][]u8 = ["linux", "macos", "windows"]
-pub const ARCH_VARIANTS: [2][]u8 = ["X86_64", "Aarch64"]
-pub const OS_VARIANTS: [3][]u8 = ["Linux", "Macos", "Windows"]
+pub const ARCHES: [3][]u8 = ["x86_64", "aarch64", "wasm32"]
+pub const OSES: [4][]u8 = ["linux", "macos", "windows", "wasi"]
+pub const ARCH_VARIANTS: [3][]u8 = ["X86_64", "Aarch64", "Wasm32"]
+pub const OS_VARIANTS: [4][]u8 = ["Linux", "Macos", "Windows", "Wasi"]
 
 /// An architecture or OS index ("": `NO_ARCH` / `NO_OS`).
 pub const X86_64: u8 = 0
 pub const AARCH64: u8 = 1
-pub const NO_ARCH: u8 = 2
+/// WebAssembly with 32-bit pointers (D-1940; `usize` stays 64 bits, D-1941).
+pub const WASM32: u8 = 2
+pub const NO_ARCH: u8 = 3
 pub const LINUX: u8 = 0
 pub const MACOS: u8 = 1
 pub const WINDOWS: u8 = 2
-pub const NO_OS: u8 = 3
+/// WASI preview 1 (D-1940).
+pub const WASI: u8 = 3
+pub const NO_OS: u8 = 4
 
 const X86_FEATURES: [27][]u8 = [
     "sse",
@@ -138,6 +142,9 @@ const ARM_CRC_AES_SHA2: u64 = 0x1c
 const ARM_N1: u64 = 0x3df
 const ARM_M1: u64 = 0x3ff
 
+// wasm32 has one CPU, LLVM's `generic` (no SIMD; D-1940).
+const WASM_CPUS: [1]Cpu = [Cpu { name: "generic", mask: 0 }]
+
 const X86_CPUS: [10]Cpu = [
     Cpu { name: "generic", mask: X86_BASE },
     Cpu { name: "x86-64", mask: X86_BASE },
@@ -161,6 +168,7 @@ const ARM_CPUS: [5]Cpu = [
 fn cpus_of(arch: u8) []Cpu {
     if arch == X86_64 { return &X86_CPUS }
     if arch == AARCH64 { return &ARM_CPUS }
+    if arch == WASM32 { return &WASM_CPUS }
     &[]
 }
 
@@ -174,13 +182,22 @@ pub fn abi_baseline(arch: u8) u64 {
 pub const STATIC_ENV: []u8 = "llvm"
 pub const MACOS_MIN: []u8 = "11.0"
 pub const MACOS_MIN_MAJOR: u32 = 11
-pub const SUPPORTED_TRIPLES: [5][]u8 = [
+pub const SUPPORTED_TRIPLES: [6][]u8 = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-llvm",
     "aarch64-unknown-linux-llvm",
+    "wasm32-wasi",
 ]
+
+/// wasi-libc's `struct stat` offsets (`st_mode`, `st_size`, `st_mtim.tv_sec`,
+/// `st_mtim.tv_nsec`) and its `pthread_mutex_t` / `pthread_cond_t` sizes,
+/// codegen's `c_layout` (D-1945; tests/unit/test_wasm.py checks them).
+pub const WASI_C_LAYOUT: [6]i64 = [24, 48, 88, 96, 24, 48]
+
+/// The triple LLVM, wasm-ld and the WASI sysroot use for `wasm32-wasi` (D-1940).
+pub const WASI_LLVM_TRIPLE: []u8 = "wasm32-unknown-wasip1"
 
 /// The resolved build target: `arch` / `os` indices of ARCHES / OSES
 /// (`NO_ARCH` / `NO_OS` for ""); `cpu` as given (`native` resolved);
@@ -226,6 +243,7 @@ fn starts(a: []u8, p: []u8) bool { mem.starts_with(u8, a, p) }
 fn arch_name(part: []u8) u8 {
     if eq(part, "x86_64") or eq(part, "amd64") or eq(part, "x86-64") { return X86_64 }
     if eq(part, "aarch64") or eq(part, "arm64") { return AARCH64 }
+    if eq(part, "wasm32") { return WASM32 }
     NO_ARCH
 }
 
@@ -236,6 +254,7 @@ fn os_name_of(part: []u8) u8 {
     if eq(part, "windows") or eq(part, "win32") or starts(part, "mingw") or starts(part, "cygwin") {
         return WINDOWS
     }
+    if eq(part, "wasi") or eq(part, "wasip1") { return WASI }
     NO_OS
 }
 
@@ -341,7 +360,8 @@ pub fn target_supported(triple: []u8) bool {
     }
     (t.arch == X86_64 and t.os == LINUX) or
         (t.arch == AARCH64 and t.os == LINUX) or
-        (t.arch == AARCH64 and t.os == MACOS)
+        (t.arch == AARCH64 and t.os == MACOS) or
+        (t.arch == WASM32 and t.os == WASI and env.len == 0)
 }
 
 pub fn is_static_triple(triple: []u8) bool {
@@ -388,7 +408,42 @@ pub fn llvm_triple(triple: []u8, out: &mut List(u8)) Abort!void {
         put(out, MACOS_MIN)?
         return put(out, ".0")
     }
+    if t.os == WASI and t.arch == WASM32 { return put(out, WASI_LLVM_TRIPLE) }
     put(out, triple)
+}
+
+/// The size of a pointer on `arch` in bytes (D-1941: 4 on wasm32, where
+/// `usize` stays 64 bits; 8 elsewhere).
+pub fn ptr_bytes(arch: u8) i128 { if arch == WASM32 { 4 } else { 8 } }
+
+/// `t` is a WebAssembly target (`wasm32-wasi`).
+pub fn is_wasm(t: TargetInfo) bool { t.arch == WASM32 }
+
+/// LLVM's data layout of `triple` (`TargetMachine.data_layout()`), from a
+/// table so that a compiler without LLVM (the wasm seed, D-1949) writes the
+/// same module header; `tests/unit/test_wasm.py` checks the table against
+/// LLVM (D-1946).  "" for a triple charmc does not know.
+pub fn data_layout(triple: []u8) []u8 {
+    let t = parse_triple(triple)
+    if t.arch == X86_64 {
+        if t.os == MACOS {
+            return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        }
+        if t.os == WINDOWS {
+            return "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        }
+        return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+    }
+    if t.arch == AARCH64 {
+        if t.os == MACOS {
+            return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+        }
+        return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+    }
+    if t.arch == WASM32 {
+        return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+    }
+    ""
 }
 
 /// The host triple, from the target charmc was built for (D-385).
@@ -412,6 +467,7 @@ pub fn arch_knows(arch: u8, name: []u8) bool { feature_index(arch, name).is_some
 pub fn arch_variant(arch: u8) i32 {
     if arch == X86_64 { return 0 }
     if arch == AARCH64 { return 1 }
+    if arch == WASM32 { return 2 }
     -1
 }
 
@@ -654,7 +710,10 @@ fn resolve_in(
     if arch == NO_ARCH {
         // Not a supported architecture: codegen reports it (D002).
         if cpu.len > 0 or feature_text.len > 0 {
-            put(err, "charmc supports the architectures x86_64 and aarch64, not the target `")?
+            put(
+                err,
+                "charmc supports the architectures x86_64, aarch64 and wasm32, not the target `",
+            )?
             put(err, t)?
             put(err, "`")?
             return Ok(None)

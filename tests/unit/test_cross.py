@@ -881,7 +881,7 @@ class InteractionTests(unittest.TestCase):
         path = os.path.join(REPO, "tests", "reject", "target_os_branch_leak.charmi")
         self.assertEqual(self.errors(path, "x86_64-unknown-linux-gnu"), [("L001", 23)])
         self.assertEqual(self.errors(path, "aarch64-unknown-linux-gnu"), [("L001", 23)])
-        self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L001", 33)])
+        self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L001", 34)])
 
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
