@@ -9,8 +9,9 @@
 #
 # The `charmc` stage: charmc's test blocks (`charmc test charmc`), the corpus
 # (run_tests.py), the dump goldens (tests/charmc/golden.py), the examples
-# (examples/check.py) and the tools' goldens (tests/charmc/tooling.py).  Each
-# step prints its seconds; the stage fails if any step fails.
+# (examples/check.py), the tools' goldens (tests/charmc/tooling.py) and the
+# build cache (tests/charmc/test_buildcache.py).  Each step prints its seconds;
+# the stage fails if any step fails.
 cd "$(dirname "$0")/.." || exit 2
 # scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
@@ -61,6 +62,9 @@ check)
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
     # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)
     step uv run python tests/charmc/tooling.py
+    # the build cache's command-line contract (spec 8.7, phase 12a): hits, misses, replayed errors, --no-cache,
+    # corrupt entries, eviction, `charmc cache` (a charmc that stores no entry fails here instead of skipping)
+    step env CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest tests.charmc.test_buildcache
     exit $status
     ;;
 *)
