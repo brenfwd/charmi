@@ -265,7 +265,7 @@ class DependencyTests(FeatureTest):
 
     def test_off_dependency_use_through_an_item_import(self) -> None:
         """`import util.word` then `word()` is a use of the off dependency too (D-2047)."""
-        main = APP_MAIN.replace("import std.build\n", "import std.build\nimport util.word\n").replace(
+        main = APP_MAIN.replace("import std.build\n", "import std.build\nimport util.util.word\n").replace(
             'comptime if build.feature("tls") { out.print("tls\\n")? }', "out.print(word())?")
         self.util()
         toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
@@ -303,9 +303,9 @@ class DependencyTests(FeatureTest):
             '\n[dependencies]\nutil = { path = "../util", optional = true }\n'
         pkg = self.app(toml)
         r = self.charmi("check", "-v", cwd=pkg)
-        self.assertIn("Features app [fast], util (off)\n", r.stderr)
+        self.assertIn("Features app [default, fast], util (off)\n", r.stderr)
         r = self.charmi("check", "-v", "--features", "tls", cwd=pkg)
-        self.assertIn("Features app [fast, tls], util []\n", r.stderr)
+        self.assertIn("Features app [default, fast, tls], util []\n", r.stderr)
         r = self.charmi("check", cwd=pkg)
         self.assertNotIn("Features", r.stderr)
 
@@ -331,15 +331,15 @@ class TreeAndAddTests(FeatureTest):
         pkg = self.app(toml)
         r = self.charmi("tree", cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'app v1.2.0\n└── util (path ../util) (feature "tls")\n')
+        self.assertEqual(r.stdout, 'app v1.2.0\n└── util v0.0.0 (path ../util) (feature "tls")\n')
         r = self.charmi("tree", "--features", cwd=pkg)
-        self.assertEqual(r.stdout, 'app v1.2.0 [fast]\n└── util (path ../util) (feature "tls") (off)\n')
+        self.assertEqual(r.stdout, 'app v1.2.0 [default, fast]\n└── util v0.0.0 (path ../util) (feature "tls") (off)\n')
 
     def test_tree_of_a_dependency_with_features(self) -> None:
         toml = APP_TOML + '\n[dependencies]\nutil = { path = "../util", features = ["loud"] }\n'
         pkg = self.app(toml)
         r = self.charmi("tree", "--features", cwd=pkg)
-        self.assertEqual(r.stdout, "app v1.2.0 [fast]\n└── util (path ../util) [loud]\n")
+        self.assertEqual(r.stdout, "app v1.2.0 [default, fast]\n└── util v0.0.0 (path ../util) [loud]\n")
 
     def test_add_optional_and_features(self) -> None:
         pkg = self.app()
