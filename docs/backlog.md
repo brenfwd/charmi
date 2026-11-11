@@ -810,9 +810,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`--cache-twice` remote leg** in tests/run_tests.py (12a's twice-judging with a `file://` remote).
 - **Measurements on examples/minecraft and charmc** (checklist items 10 and 11): only the small test package and
   hello were measured in unit 1.
-- **Review notes kept (reasons)**: the token stays in the environment of `charmi run` / `charmi test` children
-  (std's Command can only replace the whole environment; unit 2 passes a filtered one); a reused pid can start a
-  command with the previous command's failure count (at most one request fewer; add the start time to the line in
-  unit 2); the 30 s total limit also bounds a large upload on a slow link (scale it by size in unit 2); a crash leaves
-  a `.tmp-*` file in a `file://` remote (sweep files older than an hour on upload, unit 2); the header file is read
-  without a size cap and may set any header (documented: it is the user's own file).
+- **Review notes kept (reasons)**: a reused pid can start a command with the previous command's failure count (at
+  most one request fewer; charmc has no per-process state to hold a nonce, and /proc's start time is Linux-only: fix
+  with 12l unit 2's settings value, which can carry a nonce made at start); a crash leaves a `.tmp-*` file in a
+  `file://` remote (needs a sweep on upload: unit 2 with the background uploader); the header file is read without a
+  size cap and may set any header (documented: it is the user's own file).
+- **`build --variants`** skips apply_profile and so the manifest's `[cache] remote` (the variable and flags work).

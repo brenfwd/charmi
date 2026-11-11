@@ -216,6 +216,8 @@ inputs (its input log, 12a) are already an exact action description, so a worker
 cache; and a **shared build daemon** that keeps the parsed and checked std (12b) and the workspace's module graph in
 memory across commands and editors (the language server is a first user).  Both stay opt-in and invisible to a
 single-package project.
+12l's remote entries (`<URL>/<ns>/<key>`, D-2090) are the cache such a worker pool would read and write; a REAPI
+gRPC cache is deferred with it.
 
 
 ## Per-declaration type checking (user 2026-11-11: future work)

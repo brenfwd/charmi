@@ -42,12 +42,15 @@ pub const VAR_WRITE: []u8 = "CHARMI_REMOTE_CACHE_WRITE"
 pub const VAR_OFF: []u8 = "CHARMI_NO_REMOTE_CACHE"
 pub const VAR_TOKEN: []u8 = "CHARMI_REMOTE_CACHE_TOKEN"
 pub const VAR_HEADERS: []u8 = "CHARMI_REMOTE_CACHE_HEADERS"
+/// The variables that are switches (exactly `1` or `0`).
+const SWITCHES: [2][]u8 = [VAR_WRITE, VAR_OFF]
 /// The largest entry read from or written to a remote (charmc's own `obj`
 /// entry at -O0 -g is about 60 MB).
 pub const MAX_ENTRY: u64 = 268435456
 const MAX_ENTRY_TEXT: []u8 = "268435456"
 pub const CONNECT_SECONDS: []u8 = "5"
 pub const TOTAL_SECONDS: []u8 = "30"
+pub const UPLOAD_SECONDS: []u8 = "300"
 /// Failures after which the remote is off for the rest of the command.
 pub const FAILURES_OFF: u64 = 2
 
@@ -225,14 +228,13 @@ fn line(out: &mut List(u8), parts: []([]u8)) bool {
 /// Checks the remote cache's settings before a compile; false with the
 /// refusal (`error:` and `= help:` lines) in `out`.  Nothing set: true.
 pub fn validate(env: &Env, s: &Settings, out: &mut List(u8)) bool {
-    let wv = flag_given(env, VAR_WRITE)
-    if wv.len > 0 and wv != "1" and wv != "0" {
-        let _ = line(out, &["error: CHARMI_REMOTE_CACHE_WRITE=`", wv, "` is not `1` or `0`\n"])
-        let _ = put(
-            out,
-            "  = help: set CHARMI_REMOTE_CACHE_WRITE=1 to upload (CI on the protected branch), or leave it unset\n",
-        )
-        return false
+    for name in &SWITCHES {
+        let v = flag_given(env, name)
+        if v.len > 0 and v != "1" and v != "0" {
+            let _ = line(out, &["error: ", name, "=`", v, "` is not `1` or `0`\n"])
+            let _ = line(out, &["  = help: set ", name, "=1 to turn it on, or leave it unset\n"])
+            return false
+        }
     }
     let u = url(env, s)
     let hf = flag_given(env, VAR_HEADERS)
@@ -307,8 +309,9 @@ pub fn url_problem(u: []u8, shown: &mut List(u8), what: &mut List(u8), help: &mu
     let sch = match scheme_of(u) {
         Some(x) => x,
         None => {
-            if shown.len() > 40 {
-                shown.truncate(40)
+            // A long value may be a token pasted here: its first 8 bytes only.
+            if shown.len() > 24 {
+                shown.truncate(8)
                 let _ = put(shown, "...")
             }
             let _ = put(what, "is not a remote cache URL")
@@ -431,9 +434,13 @@ fn bump(env: &Env, root: []u8, which: Count, by: u64) u64 {
 // Counts one more failure of this command; the count.
 fn count_failure(env: &Env, root: []u8) u64 { bump(env, root, Count.Failures, 1) }
 
-// A failure: the first of the command prints the one warning.
-fn note_failure(env: &Env, root: []u8, u: []u8, reason: []u8) void {
-    if count_failure(env, root) != 1 { return }
+// A failure: the first of the command prints the one warning.  A remote
+// that cannot be reached at all (`down`: no connection, a timeout, a failed
+// TLS handshake, a missing directory) is off at once, so an unreachable
+// remote costs one connect timeout per command, not two.
+fn note_failure(env: &Env, root: []u8, u: []u8, reason: []u8, down: bool) void {
+    let n = bump(env, root, Count.Failures, if down { FAILURES_OFF } else { 1 })
+    if n != (if down { FAILURES_OFF } else { 1 }) { return }
     let help = if mem.starts_with(u8, reason, "HTTP 401") or
         mem.starts_with(u8, reason, "HTTP 403") {
         "  = help: the server refused the credential: check CHARMI_REMOTE_CACHE_TOKEN (or the CHARMI_REMOTE_CACHE_HEADERS file); a reader needs no write permission\n"
@@ -475,8 +482,14 @@ fn entry_url(u: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
     line(out, &[base, "/", ns, "/", key])
 }
 
-/// What the remote said for an entry.
-pub const Got = enum { Hit, Miss, Fail }
+/// What the remote said for an entry (`Down`: it could not be reached).
+pub const Got = enum { Hit, Miss, Fail, Down }
+
+// curl's exit statuses that mean the remote cannot be reached: no host, no
+// connection, a timeout, a TLS handshake or certificate failure.
+fn unreachable(st: ?u8) bool {
+    st == Some(6) or st == Some(7) or st == Some(28) or st == Some(35) or st == Some(60)
+}
 
 /// Fetches entry `key` of `ns` from the remote into `out` (the entry's
 /// bytes, unchecked: the caller verifies them); false on a miss, a
@@ -496,7 +509,8 @@ pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut
         fetch_http(env, where.as_slice(), out, &mut why)
     }
     match got {
-        Got.Fail => note_failure(env, root, u, why.as_slice()),
+        Got.Fail => note_failure(env, root, u, why.as_slice(), false),
+        Got.Down => note_failure(env, root, u, why.as_slice(), true),
         Got.Miss => { let _ = bump(env, root, Count.Misses, 1) },
         Got.Hit => {
             let _ = bump(env, root, Count.Hits, 1)
@@ -522,7 +536,7 @@ fn fetch_file(base: []u8, path: []u8, out: &mut List(u8), why: &mut List(u8)) Go
             // A missing entry is a miss; a missing remote directory is not.
             if sys.is_dir(base) { return Got.Miss }
             let _ = line(why, &["no directory ", base])
-            Got.Fail
+            Got.Down
         },
         sys.ReadOutcome.TooLarge(_) => too_large(why),
         sys.ReadOutcome.TooLargeRead(_) => too_large(why),
@@ -640,7 +654,6 @@ fn curl_reason(n: ?u8, why: &mut List(u8)) void {
         Some(7) => "could not connect",
         Some(28) => "timed out",
         Some(35) => "TLS handshake failed",
-        Some(47) => "the server redirected (redirects are not followed)",
         Some(60) => "the server's certificate is not trusted",
         Some(63) => "an entry is larger than the 256 MiB cap",
         Some(26) => "the CHARMI_REMOTE_CACHE_HEADERS file could not be read",
@@ -670,10 +683,18 @@ fn fetch_http(env: &Env, where: []u8, out: &mut List(u8), why: &mut List(u8)) Go
         got = Got.Hit
     } else if st == Some(0) and code == "404" {
         got = Got.Miss
+    } else if st == Some(0) and code.len == 0 {
+        let _ = put(why, "no HTTP status")
     } else if st == Some(0) {
-        let _ = line(why, &["HTTP ", code])
+        let tail = if mem.starts_with(u8, code, "3") {
+            " (a redirect: redirects are not followed)"
+        } else {
+            ""
+        }
+        let _ = line(why, &["HTTP ", code, tail])
     } else {
         curl_reason(st, why)
+        if unreachable(st) { got = Got.Down }
     }
     got
 }
@@ -704,15 +725,14 @@ pub fn upload(
     if not entry_url(u, ns, key, &mut where) { return }
     var why = List(u8).init(env.allocator())
     defer why.deinit()
-    let ok = if mem.starts_with(u8, u, "file://") {
-        put_file(env, where.as_slice(), a, b, &mut why)
+    let got = if mem.starts_with(u8, u, "file://") {
+        if put_file(env, where.as_slice(), a, b, &mut why) { Got.Hit } else { Got.Fail }
     } else {
         put_http(env, where.as_slice(), local, &mut why)
     }
-    if ok {
-        let _ = bump(env, root, Count.BytesUp, (a.len +% b.len) as u64)
-    } else {
-        note_failure(env, root, u, why.as_slice())
+    match got {
+        Got.Hit => { let _ = bump(env, root, Count.BytesUp, (a.len +% b.len) as u64) },
+        _ => note_failure(env, root, u, why.as_slice(), got == Got.Down),
     }
 }
 
@@ -750,19 +770,31 @@ fn put_file(env: &Env, path: []u8, a: []u8, b: []u8, why: &mut List(u8)) bool {
     ok
 }
 
-fn put_http(env: &Env, where: []u8, local: []u8, why: &mut List(u8)) bool {
+fn put_http(env: &Env, where: []u8, local: []u8, why: &mut List(u8)) Got {
     var code = List(u8).init(env.allocator())
     defer code.deinit()
-    let args: [7][]u8 = ["-T", local, "-o", "/dev/null", "-w", "%{http_code}", where]
+    // An upload may take longer than a read: 300 s (the later `--max-time`
+    // wins over the shared one).
+    let args: [9][]u8 = [
+        "-T",
+        local,
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "--max-time",
+        UPLOAD_SECONDS,
+        where,
+    ]
     let st = curl(env, &args, &mut code, STATUS_TAIL)
     let c = code.as_slice()
-    if st == Some(0) and (c == "200" or c == "201" or c == "204") { return true }
+    if st == Some(0) and (c == "200" or c == "201" or c == "204") { return Got.Hit }
     if st == Some(0) {
         let _ = line(why, &["HTTP ", c, " on upload"])
-    } else {
-        curl_reason(st, why)
+        return Got.Fail
     }
-    false
+    curl_reason(st, why)
+    if unreachable(st) { Got.Down } else { Got.Fail }
 }
 
 /// A remote entry that is not what its name says (wrong header, key or
@@ -783,6 +815,22 @@ pub fn bad_entry(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8) void 
     )
     var e = env.stderr()
     let _ = e.write_all(msg.as_slice())
+}
+
+/// The environment for a program charmi runs (`run`, `test`) without the
+/// remote cache's credentials, as NUL-ended `NAME=value` words into `buf`;
+/// false (inherit the environment) when it holds none.
+pub fn child_env_words(env: &Env, buf: &mut List(u8)) bool {
+    if env.vars().get(VAR_TOKEN).is_none() and env.vars().get(VAR_HEADERS).is_none() {
+        return false
+    }
+    var it = env.vars()
+    loop {
+        let (k, v) = it.next() ?? break
+        if k == VAR_TOKEN or k == VAR_HEADERS { continue }
+        if not (line(buf, &[k, "=", v]) and buf.push(0).is_ok()) { return false }
+    }
+    true
 }
 
 test "local_host" {

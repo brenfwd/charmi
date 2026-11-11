@@ -265,6 +265,29 @@ class FileRemote(RemoteCase):
             f"warning: remote cache file://{gone} unavailable (no directory {gone}); continuing locally\n"
             "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
 
+    def test_unreachable_remote_is_off_after_one_try(self) -> None:
+        gone = os.path.join(self.tmp, "no-such-dir")
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "file://" + gone})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        with open(os.path.join(self.xb, "charmi", "remote-state")) as f:
+            pid, failures, hits, misses, down, up = f.read().split()
+        # Off at the first failure: no further request was made (no miss).
+        self.assertEqual((failures, hits, misses, down, up), ("2", "0", "0", "0", "0"))
+
+    def test_programs_do_not_see_the_credentials(self) -> None:
+        prog = os.path.join(self.tmp, "env.charmi")
+        with open(prog, "w") as f:
+            f.write('extern "c" {\n    fn getenv(name: *u8) ?*u8\n    fn puts(s: *u8) i32\n}\n\n'
+                    'pub fn main() i32 {\n'
+                    '    let t = unsafe { getenv("CHARMI_REMOTE_CACHE_TOKEN".ptr) }\n'
+                    '    let o = unsafe { getenv("OTHER_VAR".ptr) }\n'
+                    '    unsafe { puts(if t.is_some() { "token: yes".ptr } else { "token: no".ptr }) }\n'
+                    '    unsafe { puts(if o.is_some() { "other: yes".ptr } else { "other: no".ptr }) }\n'
+                    '    0\n}\n')
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "s3cr3t",
+                                          "OTHER_VAR": "1"}, ["run", prog])
+        self.assertEqual((p.returncode, p.stdout.decode()), (0, "token: no\nother: yes\n"), p.stderr.decode())
+
     def test_no_remote_cache_and_no_cache_bypass_it(self) -> None:
         self.plant(lambda d: d[:-1] + bytes([d[-1] ^ 1]))
         for extra, args in (({"CHARMI_NO_REMOTE_CACHE": "1"}, None),
@@ -428,7 +451,9 @@ class Refusals(RemoteCase):
         self.assertEqual(
             self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "false"}),
             "error: CHARMI_REMOTE_CACHE_WRITE=`false` is not `1` or `0`\n"
-            "  = help: set CHARMI_REMOTE_CACHE_WRITE=1 to upload (CI on the protected branch), or leave it unset\n")
+            "  = help: set CHARMI_REMOTE_CACHE_WRITE=1 to turn it on, or leave it unset\n")
+        self.assertIn("error: CHARMI_NO_REMOTE_CACHE=`yes` is not `1` or `0`",
+                      self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_NO_REMOTE_CACHE": "yes"}))
 
     def test_missing_header_file(self) -> None:
         gone = os.path.join(self.tmp, "no-headers")
@@ -445,7 +470,7 @@ class Refusals(RemoteCase):
 
     def test_long_value_is_not_echoed_whole(self) -> None:
         err = self.refused({"CHARMI_REMOTE_CACHE": "ghp_" + "x" * 60})
-        self.assertNotIn("x" * 50, err)
+        self.assertIn("`ghp_xxxx...` is not a remote cache URL", err)
 
     def test_no_remote_cache_wins_over_a_bad_setting(self) -> None:
         p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "s3://x", "CHARMI_NO_REMOTE_CACHE": "1"})
