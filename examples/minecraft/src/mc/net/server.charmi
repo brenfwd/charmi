@@ -61,6 +61,7 @@ import mc.net.msg.ToNet
 import mc.net.msg.ToTick
 import mc.net.msg.ViewDistance
 import mc.proto.codec
+import mc.proto.codec.MC
 import mc.proto.packets.configuration
 import mc.proto.packets.configuration.ConfigIn
 import mc.proto.packets.configuration.KnownPack
@@ -72,14 +73,10 @@ import mc.proto.packets.play
 import mc.proto.packets.play.PlayRead
 import mc.proto.packets.status
 import mc.proto.packets.status.StatusIn
-import mc.proto.reader.Reader
-import mc.proto.types.BoundedStr
 import mc.proto.types.Identifier
-import mc.proto.types.Prefixed
 import mc.proto.types.ProtoError
 import mc.proto.types.ProtoState
 import mc.proto.types.Uuid
-import mc.proto.types.VarInt
 import mc.version
 import std.collections.List
 import std.collections.Map
@@ -105,6 +102,8 @@ import std.sync.Mutex
 import std.sync.Sender
 import std.time.Clock
 import std.time.Duration
+import std.wire
+import std.wire.In
 
 /// The stack of each connection fiber.  P007's bound of the handler's
 /// deepest path (the online login spawning `curl`: `posix_spawnp` has the
@@ -604,13 +603,12 @@ fn handshake(
     w: &Wait,
     buf: &mut List(u8),
 ) ConnError!Reason {
-    let pid = c.read_packet(w, buf)?
-    let hs = match codec.dispatch(HandshakeIn, pid, Reader.of(buf.as_slice()))? {
-        HandshakeIn.Intention(h) => h,
-        HandshakeIn.Skipped(_) => return Err(ProtoError.OutOfRange),
+    let _ = c.read_packet(w, buf)?
+    let Some(HandshakeIn.Intention(hs)) = codec.dispatch(HandshakeIn, buf.as_slice())? else {
+        return Err(ProtoError.OutOfRange)
     }
-    let next = hs.next.v
-    let protocol = hs.protocol.v
+    let next = hs.next
+    let protocol = hs.protocol
     if next == 1 {
         c.set_state(ProtoState.Status)
         return status_state(c, ctx, w, buf)
@@ -660,14 +658,14 @@ const StatusJson = struct {
 
 fn status_state(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnError!Reason {
     loop {
-        let pid = c.read_packet(w, buf)?
-        match codec.dispatch(StatusIn, pid, Reader.of(buf.as_slice()))? {
-            StatusIn.Request(_) => send_status(c, ctx, w)?,
-            StatusIn.Ping(p) => {
+        let _ = c.read_packet(w, buf)?
+        match codec.dispatch(StatusIn, buf.as_slice())? {
+            Some(StatusIn.Request(_)) => send_status(c, ctx, w)?,
+            Some(StatusIn.Ping(p)) => {
                 c.send_packet(status.PongResponse, &status.PongResponse { payload: p.payload }, w)?
                 return Ok(Reason.Done)
             },
-            StatusIn.Skipped(_) => {},
+            None => {},
         }
     }
 }
@@ -713,7 +711,7 @@ fn send_status(c: &mut Connection, ctx: Ctx, w: &Wait) ConnError!void {
     let r = match made {
         Ok(_) => c.send_packet(
             status.StatusResponse,
-            &status.StatusResponse { json: BoundedStr(32767).of(lw.bytes()) },
+            &status.StatusResponse { json: lw.bytes() },
             w,
         ),
         Err(_) => Err(ConnError.OutOfMemory),
@@ -730,22 +728,23 @@ fn encode_status(doc: &StatusJson, lw: &mut ListWriter) json.WriteError!void {
 
 // -- login ---------------------------------------------------------------------
 
-// Reads login packets until one that is not skipped (a plugin or cookie
-// response); its ID, the payload in `buf`.  (Returning the decoded packet
-// would be a view of both `c` and `buf`, B004: the caller decodes.)
-fn next_login_id(c: &mut Connection, w: &Wait, buf: &mut List(u8)) ConnError!i32 {
+// Reads into `buf` the next login packet that is not skipped (a plugin or
+// cookie response).  (Returning the decoded packet would be a view of both
+// `c` and `buf`, B004: the caller decodes with `login_in`.)
+fn read_login(c: &mut Connection, w: &Wait, buf: &mut List(u8)) ConnError!void {
     loop {
         let pid = c.read_packet(w, buf)?
         var skip = false
         for s in LoginIn.SKIP {
             if s == pid { skip = true }
         }
-        if not skip { return Ok(pid) }
+        if not skip { return Ok() }
     }
 }
 
-fn login_in(pid: i32, buf: &List(u8)) ConnError!LoginIn {
-    Ok(codec.dispatch(LoginIn, pid, Reader.of(buf.as_slice()))?)
+// The login packet in `buf` (read by `read_login`).
+fn login_in(buf: &List(u8)) ConnError!LoginIn {
+    Ok(codec.dispatch(LoginIn, buf.as_slice())? ?? return Err(ProtoError.OutOfRange))
 }
 
 fn login_state(
@@ -756,16 +755,16 @@ fn login_state(
     w: &Wait,
     buf: &mut List(u8),
 ) ConnError!Reason {
-    let pid = next_login_id(c, w, buf)?
-    let LoginIn.Start(start) = login_in(pid, buf)? else {
+    read_login(c, w, buf)?
+    let LoginIn.Start(start) = login_in(buf)? else {
         return Err(ConnError.Proto(ProtoError.OutOfRange))
     }
     // The name, copied out of the payload buffer (read again below).
     var name: [16]u8 = [0u8] ** 16
-    let nlen = start.name.s.len
-    if not offline.valid_name(start.name.s) { return Ok(Reason.BadName) }
+    let nlen = start.name.len
+    if not offline.valid_name(start.name) { return Ok(Reason.BadName) }
     for i in 0usize..16usize {
-        if i < nlen { name[i] = *(start.name.s.get(i) ?? &0) }
+        if i < nlen { name[i] = *(start.name.get(i) ?? &0) }
     }
     let nm: []u8 = &name
     let player = nm.slice(0, nlen) ?? nm
@@ -795,14 +794,14 @@ fn online_login(
     var token: [4]u8 = [0u8] ** 4
     ctx.rng.fill(&mut token)?
     let req = login.EncryptionRequest {
-        server_id: BoundedStr(20).of(""),
-        public_key: Prefixed(u8, 1024).of(key.der.as_slice()),
-        token: Prefixed(u8, 16).of(&token),
+        server_id: "",
+        public_key: key.der.as_slice(),
+        token: &token,
         authenticate: true,
     }
     c.send_packet(login.EncryptionRequest, &req, w)?
-    let pid = next_login_id(c, w, buf)?
-    let LoginIn.Encryption(resp) = login_in(pid, buf)? else {
+    read_login(c, w, buf)?
+    let LoginIn.Encryption(resp) = login_in(buf)? else {
         return Err(ConnError.Proto(ProtoError.OutOfRange))
     }
     let (secret, token_ok) = match key.open(&resp, &token, ctx.alloc) {
@@ -875,8 +874,8 @@ fn login_success(
     // The profile's properties as packet fields, viewing its strings.
     var props: [16]login.Property = [
         login.Property {
-            name: BoundedStr(64).of(""),
-            value: BoundedStr(32767).of(""),
+            name: "",
+            value: "",
             signature: None
         }
     ] **
@@ -887,13 +886,13 @@ fn login_success(
         let p = &profile.props[i]
         i += 1
         if n < 16 {
-            let sig: ?BoundedStr(1024) = match &p.signature {
-                Some(s) => Some(BoundedStr(1024).of(s.as_bytes())),
+            let sig: ?[]u8 = match &p.signature {
+                Some(s) => Some(s.as_bytes()),
                 None => None,
             }
             props[n] = login.Property {
-                name: BoundedStr(64).of(p.name.as_bytes()),
-                value: BoundedStr(32767).of(p.value.as_bytes()),
+                name: p.name.as_bytes(),
+                value: p.value.as_bytes(),
                 signature: sig,
             }
             n += 1
@@ -902,14 +901,14 @@ fn login_success(
     let all: []login.Property = &props
     if ctx.cfg.threshold is Some(t) {
         let v = i32.try_from(t) ?? i32.MAX
-        c.send_packet(login.SetCompression, &login.SetCompression { threshold: VarInt.of(v) }, w)?
+        c.send_packet(login.SetCompression, &login.SetCompression { threshold: v }, w)?
         c.set_compression(t)
     }
     let player = profile.name.as_bytes()
     let ok = login.LoginSuccess {
         uuid: profile.uuid,
-        name: BoundedStr(16).of(player),
-        properties: Prefixed(login.Property, 16).of(all.slice(0, n) ?? all),
+        name: player,
+        properties: all.slice(0, n) ?? all,
         strict_error_handling: true,
     }
     c.send_packet(login.LoginSuccess, &ok, w)?
@@ -927,8 +926,8 @@ fn login_success(
     var g = fiber.lock(Roster, ctx.roster)
     g.get_mut().add(id, copy, len, u)
     g.unlock()
-    let pid = next_login_id(c, w, buf)?
-    match login_in(pid, buf)? {
+    read_login(c, w, buf)?
+    match login_in(buf)? {
         LoginIn.Acknowledged(_) => {},
         _ => return Err(ProtoError.OutOfRange),
     }
@@ -951,30 +950,22 @@ fn info_of(ci: &configuration.ClientInformation) ClientInfo {
     ClientInfo {
         view: msg.clamp_view(ci.view_distance),
         skin_parts: ci.skin_parts,
-        main_hand: ci.main_hand.v,
+        main_hand: ci.main_hand,
     }
-}
-
-fn config_in(pid: i32, buf: &List(u8)) ConnError!ConfigIn {
-    Ok(codec.dispatch(ConfigIn, pid, Reader.of(buf.as_slice()))?)
 }
 
 // True if the serverbound Known Packs `packs` (the payload) list
 // `minecraft:core` (any version: the client then has the registries'
 // data, decisions D-412).
 fn has_core(packs: []u8) ConnError!bool {
-    var r = Reader.of(packs)
-    let n = r.read_len(64, ProtoError.TooLarge)?
+    var r = In { pos: 0 }
+    let n = r.length("KnownPacks.packs", packs, MC, MC.prefix, 64)?
     var found = false
-    var k: usize = 0
-    while k < n {
-        let ns = r.read_string(32767)?
-        let pid = r.read_string(32767)?
-        let _ = r.read_string(32767)?
-        if ns == version.PACK_NAMESPACE and pid == version.PACK_ID { found = true }
-        k = k +% 1
+    for _ in 0..n {
+        let p = wire.read(MC, KnownPack, packs, &mut r)?
+        if p.namespace == version.PACK_NAMESPACE and p.id == version.PACK_ID { found = true }
     }
-    r.finish()?
+    if r.remaining(packs) != 0 { return Err(ProtoError.TrailingBytes) }
     Ok(found)
 }
 
@@ -984,53 +975,45 @@ fn has_core(packs: []u8) ConnError!bool {
 // keep-alives and pongs may come at any point (decisions D-412).
 fn configure(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnError!Configured {
     let flags: [1]Identifier = [Identifier.of(version.FEATURE_VANILLA)]
-    c.send_packet(
-        configuration.FeatureFlags,
-        &configuration.FeatureFlags { features: Prefixed(Identifier, 64).of(&flags) },
-        w,
-    )?
+    c.send_packet(configuration.FeatureFlags, &configuration.FeatureFlags { features: &flags }, w)?
     let packs: [1]KnownPack = [
         KnownPack {
-            namespace: BoundedStr(32767).of(version.PACK_NAMESPACE),
-            id: BoundedStr(32767).of(version.PACK_ID),
-            version: BoundedStr(32767).of(version.PACK_VERSION),
+            namespace: version.PACK_NAMESPACE,
+            id: version.PACK_ID,
+            version: version.PACK_VERSION,
         }
     ]
-    c.send_packet(
-        configuration.KnownPacksOut,
-        &configuration.KnownPacksOut { packs: Prefixed(KnownPack, 64).of(&packs) },
-        w,
-    )?
+    c.send_packet(configuration.KnownPacksOut, &configuration.KnownPacksOut { packs: &packs }, w)?
     var info = default_info()
     loop {
-        let pid = c.read_packet(w, buf)?
-        match config_in(pid, buf)? {
-            ConfigIn.Information(ci) => { info = info_of(&ci) },
-            ConfigIn.KnownPacks(kp) => {
-                if not has_core(kp.packs.bytes)? {
+        let _ = c.read_packet(w, buf)?
+        match codec.dispatch(ConfigIn, buf.as_slice())? {
+            Some(ConfigIn.Information(ci)) => { info = info_of(&ci) },
+            Some(ConfigIn.KnownPacks(kp)) => {
+                if not has_core(kp.packs)? {
                     return Ok(Configured.Refused(Reason.NoCorePack))
                 }
                 break
             },
-            ConfigIn.Finished(_) => return Err(ProtoError.OutOfRange),
-            ConfigIn.Plugin(_) => {},
-            ConfigIn.KeepAlive(_) => {},
-            ConfigIn.Pong(_) => {},
-            ConfigIn.Skipped(_) => {},
+            Some(ConfigIn.Finished(_)) => return Err(ProtoError.OutOfRange),
+            Some(ConfigIn.Plugin(_)) => {},
+            Some(ConfigIn.KeepAlive(_)) => {},
+            Some(ConfigIn.Pong(_)) => {},
+            None => {},
         }
     }
     send_registries(c, w)?
     c.send_packet(configuration.FinishConfiguration, &configuration.FinishConfiguration.new(), w)?
     loop {
-        let pid = c.read_packet(w, buf)?
-        match config_in(pid, buf)? {
-            ConfigIn.Information(ci) => { info = info_of(&ci) },
-            ConfigIn.Finished(_) => break,
-            ConfigIn.KnownPacks(_) => {},
-            ConfigIn.Plugin(_) => {},
-            ConfigIn.KeepAlive(_) => {},
-            ConfigIn.Pong(_) => {},
-            ConfigIn.Skipped(_) => {},
+        let _ = c.read_packet(w, buf)?
+        match codec.dispatch(ConfigIn, buf.as_slice())? {
+            Some(ConfigIn.Information(ci)) => { info = info_of(&ci) },
+            Some(ConfigIn.Finished(_)) => break,
+            Some(ConfigIn.KnownPacks(_)) => {},
+            Some(ConfigIn.Plugin(_)) => {},
+            Some(ConfigIn.KeepAlive(_)) => {},
+            Some(ConfigIn.Pong(_)) => {},
+            None => {},
         }
     }
     c.set_state(ProtoState.Play)
@@ -1055,7 +1038,7 @@ fn send_registries(c: &mut Connection, w: &Wait) ConnError!void {
         let all: []RegistryEntry = &es
         let rd = configuration.RegistryData {
             registry: Identifier.of(g.id),
-            entries: Prefixed(RegistryEntry, 4096).of(all.slice(0, k) ?? all),
+            entries: all.slice(0, k) ?? all,
         }
         c.send_packet(configuration.RegistryData, &rd, w)?
     }
@@ -1157,11 +1140,7 @@ fn play_loop(
 ) ConnError!Reason {
     loop {
         match c.poll_packet(w, buf)? {
-            Some(pid) => match decode_play(pid, Reader {
-                data: buf.as_slice(),
-                pos: 0,
-                alloc: ctx.alloc
-            })? {
+            Some(_) => match decode_play(buf.as_slice(), ctx.alloc)? {
                 Some(m) => {
                     let packet = ToTick.Packet(key, m)
                     if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
@@ -1227,11 +1206,10 @@ fn drain(
 
 // Sends each payload of `stash` (a 4-byte length, then the bytes).
 fn send_stash(c: &mut Connection, stash: []u8, w: &Wait) ConnError!void {
-    var r = Reader.of(stash)
-    while r.remaining() > 0 {
-        let n = r.read_u32()?
-        let p = r.read_bytes(n as usize)?
-        c.send_payload(p, w)?
+    var r = In { pos: 0 }
+    while r.remaining(stash) > 0 {
+        let n = r.fixed("length", stash, u32, MC.endian)?
+        c.send_payload(r.take("payload", stash, n as usize)?, w)?
     }
     Ok()
 }
@@ -1244,11 +1222,10 @@ fn copy_bytes(alloc: mem.Allocator, s: []u8) ConnError!List(u8) {
 
 // A play packet as an owned message for the tick thread (None: nothing for
 // it, a skipped packet).
-fn decode_play(pid: i32, rd: Reader) ConnError!?PlayIn {
-    let alloc = rd.alloc
-    let p = codec.dispatch(PlayRead, pid, rd)?
+fn decode_play(packet: []u8, alloc: mem.Allocator) ConnError!?PlayIn {
+    let Some(p) = codec.dispatch(PlayRead, packet)? else { return Ok(None) }
     let m: PlayIn = match p {
-        PlayRead.ConfirmTeleport(t) => PlayIn.TeleportConfirm(t.id.v),
+        PlayRead.ConfirmTeleport(t) => PlayIn.TeleportConfirm(t.id),
         PlayRead.KeepAlive(k) => PlayIn.KeepAlive(k.id),
         PlayRead.Position(m) => PlayIn.Move(Move {
             has_pos: true,
@@ -1280,30 +1257,29 @@ fn decode_play(pid: i32, rd: Reader) ConnError!?PlayIn {
             pitch: m.pitch,
             on_ground: m.on_ground,
         }),
-        PlayRead.Chat(m) => PlayIn.Chat(copy_bytes(alloc, m.message.s)?),
+        PlayRead.Chat(m) => PlayIn.Chat(copy_bytes(alloc, m.message)?),
         PlayRead.Command(_) => PlayIn.Command,
         PlayRead.Information(ci) => PlayIn.Info(ClientInfo {
             view: msg.clamp_view(ci.view_distance),
             skin_parts: ci.skin_parts,
-            main_hand: ci.main_hand.v,
+            main_hand: ci.main_hand,
         }),
         PlayRead.Action(a) => PlayIn.Dig(Dig {
-            status: a.status.v,
+            status: a.status,
             x: a.location.x,
             y: a.location.y,
             z: a.location.z,
-            sequence: a.sequence.v,
+            sequence: a.sequence,
         }),
         PlayRead.HeldItem(h) => PlayIn.HeldSlot(h.slot),
         PlayRead.UseItemOn(u) => PlayIn.Place(Place {
-            hand: u.hand.v,
+            hand: u.hand,
             x: u.location.x,
             y: u.location.y,
             z: u.location.z,
-            face: u.face.v,
-            sequence: u.sequence.v,
+            face: u.face,
+            sequence: u.sequence,
         }),
-        PlayRead.Skipped(_) => return Ok(None),
     }
     Ok(Some(m))
 }
