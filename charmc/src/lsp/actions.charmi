@@ -25,8 +25,12 @@ import lsp.index.Index
 import lsp.jsonrpc
 import lsp.server
 import lsp.server.Server
+import lsp.server.Verdict
+import resolve
 import std.collections.List
 import std.env.Env
+import std.hash.fxhash.FxHasher
+import std.json
 import std.json.JsonRef
 import std.mem
 
@@ -44,16 +48,29 @@ const NEWLINE: u8 = 10
 const CARRIAGE_RETURN: u8 = 13
 const SPACE: u8 = 32
 const COMMA: u8 = 44
+const DOT: u8 = 46
 const SLASH: u8 = 47
+const QUOTE: u8 = 34
+const APOSTROPHE: u8 = 39
+const BACKSLASH: u8 = 92
+const DIGIT_0: u8 = 48
+const DIGIT_9: u8 = 57
 const QUESTION: u8 = 63
 const LBRACKET: u8 = 91
 const RBRACKET: u8 = 93
+const BACKQUOTE: u8 = 96
+const LOWER_I: u8 = 105
+const LOWER_U: u8 = 117
 const LBRACE: u8 = 123
 const RBRACE: u8 = 125
 
 /// At most this many actions are checked per request (each check is one
-/// analysis of the document, D-1862), in document order; the rest are not offered.
+/// analysis of the document, D-1862), in document order; the rest are not
+/// offered.  A verdict the server remembers (D-1863) costs no check.
 const MAX_CHECKED: usize = 4
+
+/// The server remembers at most this many verdicts; a full list starts again.
+const MAX_VERDICTS: usize = 64
 
 /// What an action is to the editor (the LSP `CodeActionKind`).
 const ActionKind = enum { QuickFix, Generate }
@@ -75,7 +92,8 @@ const Edit = struct {
 
 /// One action: its title is `buf[title_from..title_to]`, its edits
 /// `edits[first..first + count]`; `diag` is the diagnostic it fixes (NONE:
-/// a generator).
+/// a generator); `placeholders`: it writes values the user replaces (D-1864),
+/// so `charmc fix` does not apply it.
 const Action = struct {
     kind: ActionKind,
     title_from: usize,
@@ -84,6 +102,7 @@ const Action = struct {
     count: usize,
     diag: u32,
     preferred: bool,
+    placeholders: bool,
 }
 
 /// The actions of one request, built before any is checked.
@@ -111,6 +130,17 @@ const Actions = linear struct {
 
     /// Starts an action titled `title` (its edits follow with `edit`).
     fn begin(self: &mut Self, kind: ActionKind, title: []u8, diag: u32) Abort!void {
+        self.begin_with(kind, title, diag, false)
+    }
+
+    /// `begin` for an action that writes placeholders (D-1864).
+    fn begin_with(
+        self: &mut Self,
+        kind: ActionKind,
+        title: []u8,
+        diag: u32,
+        placeholders: bool,
+    ) Abort!void {
         let from = self.buf.len()
         add(&mut self.buf, title)?
         let a = Action {
@@ -121,6 +151,7 @@ const Actions = linear struct {
             count: 0,
             diag: diag,
             preferred: false,
+            placeholders: placeholders,
         }
         Ok(self.acts.push(a)?)
     }
@@ -770,6 +801,382 @@ fn free_lists(a: List(u32), b: List(u8), c: List(u8)) Abort!void {
 }
 
 // ---------------------------------------------------------------------------
+// T008 missing fields, T022 missing arms (D-1864)
+
+/// The `n`-th backquoted part of `msg` ("" if there is none).
+fn quoted(msg: []u8, n: usize) []u8 {
+    var k: usize = 0
+    var i: usize = 0
+    while i < msg.len {
+        if byte(msg, i) == BACKQUOTE {
+            var e = i +% 1
+            while e < msg.len and byte(msg, e) != BACKQUOTE { e = e +% 1 }
+            if e >= msg.len { return "" }
+            if k == n { return msg.slice(i +% 1, e) ?? "" }
+            k = k +% 1
+            i = e
+        }
+        i = i +% 1
+    }
+    ""
+}
+
+/// The number of backquoted parts of `msg`.
+fn quoted_count(msg: []u8) usize {
+    var n: usize = 0
+    for c in msg { if c == BACKQUOTE { n = n +% 1 } }
+    n / 2
+}
+
+/// Adds to the last action begun the edits that append `items` (list
+/// elements, each one complete: `a: 0`, `P => {}`) to the brace list whose `}`
+/// is at `close`: one per line, indented one level deeper than the `}`, when the
+/// `}` is first on its line; else on the same line, comma-separated.
+fn append_to_list(text: []u8, close: u32, items: [][]u8, acts: &mut Actions) Abort!void {
+    let q = last_token_end(text, close) as usize
+    let last = byte(text, q -% 1)
+    var put = List(u8).init(acts.buf.alloc)
+    errdefer put.deinit()
+    if first_on_line(text, close) {
+        if last != LBRACE and last != COMMA { acts.edit(u32_of(q), u32_of(q), ",")? }
+        let ind = indent_at(text, close)
+        let nl = line_break(text, close)
+        for it in items {
+            add(&mut put, ind)?
+            add(&mut put, indent_unit(ind))?
+            add(&mut put, it)?
+            add(&mut put, ",")?
+            add(&mut put, nl)?
+        }
+        let ls = line_start(text, close)
+        acts.edit(ls, ls, put.as_slice())?
+    } else {
+        add(&mut put, if last == LBRACE or last == COMMA { " " } else { ", " })?
+        var first = true
+        for it in items {
+            if not first { add(&mut put, ", ")? }
+            first = false
+            add(&mut put, it)?
+        }
+        add(&mut put, " ")?
+        acts.edit(u32_of(q), close, put.as_slice())?
+    }
+    put.deinit()
+    Ok()
+}
+
+fn is_blank(c: u8) bool { c == SPACE or c == TAB or c == NEWLINE or c == CARRIAGE_RETURN }
+
+/// The end of the last code before `off`: blanks and `//` comments skipped
+/// (a `//` inside a string on that line is taken for a comment: the check
+/// drops what that breaks).
+fn last_token_end(text: []u8, off: u32) u32 {
+    var q = off as usize
+    loop {
+        while q > 0 and is_blank(byte(text, q - 1)) { q = q - 1 }
+        let ls = line_start(text, u32_of(q)) as usize
+        var c = ls
+        while c +% 1 < q and not (byte(text, c) == SLASH and byte(text, c +% 1) == SLASH) {
+            c = c +% 1
+        }
+        if c +% 1 >= q { return u32_of(q) }
+        q = c
+    }
+}
+
+/// The line break before the line holding `off` (`\r\n` or `\n`); one level
+/// of indentation in the style of `indent` (a tab or four spaces).
+fn line_break(text: []u8, off: u32) []u8 {
+    let ls = line_start(text, off) as usize
+    if ls >= 2 and byte(text, ls - 2) == CARRIAGE_RETURN { "\r\n" } else { "\n" }
+}
+
+fn indent_unit(indent: []u8) []u8 {
+    for c in indent { if c == TAB { return "\t" } }
+    "    "
+}
+
+/// A value of the type written `w` that compiles wherever the type is
+/// expected: the zero of a number, `false`, `None`, `""` ("" when there is
+/// none).  The user replaces it (the fix fills in placeholders).
+fn zero_value(w: []u8) []u8 {
+    if w.len == 0 { return "" }
+    if byte(w, 0) == QUESTION { return "None" }
+    if eq(w, "bool") { return "false" }
+    if eq(w, "[]u8") { return "\"\"" }
+    if eq(w, "f32") or eq(w, "f64") { return "0.0" }
+    if eq(w, "usize") or eq(w, "isize") { return "0" }
+    let c = byte(w, 0)
+    if (c == LOWER_U or c == LOWER_I) and w.len >= 2 {
+        for d in w.slice(1, w.len) ?? "" { if d < DIGIT_0 or d > DIGIT_9 { return "" } }
+        return "0"
+    }
+    ""
+}
+
+/// The struct def named `name` (its last `.` part), the document's first.
+fn struct_named(ix: &Index, name: []u8) u32 {
+    var short = name
+    var i = name.len
+    while i > 0 {
+        if byte(name, i - 1) == DOT {
+            short = name.slice(i, name.len) ?? name
+            break
+        }
+        i = i - 1
+    }
+    var found = NONE
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if x.kind == index.K_STRUCT and eq(ix.name(d), short) {
+            if x.file == ix.file { return d }
+            if found == NONE { found = d }
+        }
+        d = d +% 1
+    }
+    found
+}
+
+/// T008 "missing fields `a`, `b` in literal of `S`": "Add the missing fields
+/// `a: 0`, `b: None`", each field's zero (none: no action).
+fn t008_fix(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    msg: []u8,
+    close: u32,
+    acts: &mut Actions,
+) Abort!void {
+    if not mem.starts_with(u8, msg, "missing field") { return Ok() }
+    let n = quoted_count(msg)
+    if n < 2 { return Ok() }
+    let ix = &an.ix
+    let st = struct_named(ix, quoted(msg, n - 1))
+    if st == NONE { return Ok() }
+    var fields = List(u32).init(acts.buf.alloc)
+    errdefer fields.deinit()
+    members_by_kind(ix, st, index.K_FIELD, &mut fields)?
+    var buf = List(u8).init(acts.buf.alloc)
+    errdefer buf.deinit()
+    var cuts = List(usize).init(acts.buf.alloc)
+    errdefer cuts.deinit()
+    // In declaration order; a field whose type has no zero is left to the user.
+    for f in fields.as_slice() {
+        let name = ix.name(f)
+        var missing = false
+        var k: usize = 0
+        while k +% 1 < n {
+            if eq(quoted(msg, k), name) { missing = true }
+            k = k +% 1
+        }
+        let value = match ix.def(f) { Some(x) => zero_value(node_src(an, x.type_node)), None => "" }
+        if not missing or value.len == 0 { continue }
+        add(&mut buf, name)?
+        add(&mut buf, ": ")?
+        add(&mut buf, value)?
+        cuts.push(buf.len())?
+    }
+    if cuts.len() > 0 {
+        put_items(text, close, buf.as_slice(), cuts.as_slice(), "Add the missing ", id, acts)?
+    }
+    cuts.deinit()
+    buf.deinit()
+    fields.deinit()
+    Ok()
+}
+
+/// Begins a quick fix titled `prefix` + the items (`buf` cut at `cuts`) and
+/// appends them to the list closing at `close`.
+fn put_items(
+    text: []u8,
+    close: u32,
+    buf: []u8,
+    cuts: []usize,
+    prefix: []u8,
+    id: u32,
+    acts: &mut Actions,
+) Abort!void {
+    var items = List([]u8).init(acts.buf.alloc)
+    errdefer items.deinit()
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(&mut title, prefix)?
+    var from: usize = 0
+    for c in cuts {
+        let it = buf.slice(from, c) ?? ""
+        if from > 0 { add(&mut title, ", ")? }
+        add(&mut title, "`")?
+        add(&mut title, it)?
+        add(&mut title, "`")?
+        items.push(it)?
+        from = c
+    }
+    acts.begin_with(ActionKind.QuickFix, title.as_slice(), id, true)?
+    append_to_list(text, close, items.as_slice(), acts)?
+    title.deinit()
+    items.deinit()
+    Ok()
+}
+
+/// T022 "`match` is not exhaustive: pattern `P` is not covered": "Add the arm
+/// `P => {}`" (offered only where an empty arm compiles: a `match` used as a
+/// statement; the check decides).
+fn t022_fix(text: []u8, id: u32, msg: []u8, close: u32, acts: &mut Actions) Abort!void {
+    if not mem.starts_with(u8, msg, "`match` is not exhaustive") { return Ok() }
+    let pat = quoted(msg, 1)
+    if pat.len == 0 { return Ok() }
+    var arm = List(u8).init(acts.buf.alloc)
+    errdefer arm.deinit()
+    add(&mut arm, pat)?
+    add(&mut arm, " => {}")?
+    let cuts = [arm.len()]
+    put_items(text, close, arm.as_slice(), &cuts, "Add the arm ", id, acts)?
+    arm.deinit()
+    Ok()
+}
+
+/// The closing `}` of the `match` expression of the document that starts at
+/// `start` (NONE: none): the end of its AST node, so a `{` in the scrutinee
+/// (`match P { a: 1 }.kind() {`) is not taken for the arms'.
+fn match_close(an: &Analysis, text: []u8, start: u32) u32 {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = ast.NodeId { i: i }
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        if not (n.kind is Kind.Match(_)) { continue }
+        let sp = a.span(id) ?? continue
+        if sp.file == an.file and
+            sp.start == start and
+            sp.end > 0 and
+            byte(text, (sp.end - 1) as usize) == RBRACE {
+            return sp.end - 1
+        }
+    }
+    NONE
+}
+
+/// The quick fixes of item-4 diagnostic `id` (T008, T022) when `[lo, hi]`
+/// touches its list: the struct literal (the diagnostic's span ends at its
+/// `}`), the `match` (from the `match` keyword the span covers to its `}`).
+fn list_fixes(an: &Analysis, text: []u8, id: u32, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let d = *(an.ds.get(id) ?? return Ok())
+    let code: []u8 = &d.code
+    let close = if eq(code, "T022") {
+        match_close(an, text, d.span.start)
+    } else if d.span.end > 0 and byte(text, (d.span.end - 1) as usize) == RBRACE {
+        d.span.end - 1
+    } else {
+        NONE
+    }
+    if close == NONE or d.span.start > hi or close < lo { return Ok() }
+    let msg = an.ds.get_text(d.message)
+    if eq(code, "T008") { return t008_fix(an, text, id, msg, close, acts) }
+    t022_fix(text, id, msg, close, acts)
+}
+
+// ---------------------------------------------------------------------------
+// N001: "Import `m.X`" (D-1865)
+
+fn exportable(k: &resolve.SymKind) bool {
+    match k {
+        resolve.SymKind.Fn(_) => true,
+        resolve.SymKind.ExternFn(_) => true,
+        resolve.SymKind.Const(_) => true,
+        _ => false,
+    }
+}
+
+/// The one module the analysis loaded, other than the document's, that
+/// declares a `pub` fn, type or const named `name` (NONE: none, or several).
+fn sole_exporter(an: &Analysis, name: []u8) u32 {
+    let sc = &an.res.scope
+    let own: u32 = an.res.entry ?? NONE
+    var found = NONE
+    var m: u32 = 0
+    while (m as usize) < sc.mods.len() {
+        if m != own and
+            sc.lookup(m, name) is Some(sid) and
+            sc.sym(sid) is Some(x) and
+            x.module == m and
+            x.is_pub and
+            exportable(&x.kind) {
+            if found != NONE { return NONE }
+            found = m
+        }
+        m = m +% 1
+    }
+    found
+}
+
+/// Whether `a` sorts before `b` (bytes).
+fn less(a: []u8, b: []u8) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if byte(a, i) != byte(b, i) { return byte(a, i) < byte(b, i) }
+        i = i +% 1
+    }
+    a.len < b.len
+}
+
+/// Where the line `line` (`import ..`) goes among the document's imports: before
+/// the first one that sorts after it, else after the last; with no import, at
+/// the top (`blank`: a blank line follows it).
+fn import_at(an: &Analysis, text: []u8, line: []u8) (u32, bool) {
+    let a = &an.res.ast
+    let m = an.res.module ?? return (0, true)
+    let n = a.get(m) ?? return (0, true)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return (0, true) }
+    var after: u32 = NONE
+    for it in a.list(items) {
+        let x = a.get(it) ?? continue
+        if not (x.kind is Kind.ImportDecl(_)) { continue }
+        let sp = a.span(it) ?? continue
+        if sp.file != an.file { continue }
+        let ls = line_start(text, sp.start)
+        if less(line, text.slice(ls as usize, sp.end as usize) ?? "") { return (ls, false) }
+        after = match line_rest_end(text, sp.end) { Some(e) => e +% 1, None => sp.end }
+    }
+    if after == NONE { (0, true) } else { (after, false) }
+}
+
+/// N001 "cannot find value `X` in this scope" where exactly one loaded module
+/// exports `X`: "Import `m.X`", the import in sorted place.
+fn n001_fix(an: &Analysis, text: []u8, id: u32, msg: []u8, acts: &mut Actions) Abort!void {
+    if not mem.starts_with(u8, msg, "cannot find ") or
+        not mem.ends_with(u8, msg, "` in this scope") {
+        return Ok()
+    }
+    let name = quoted(msg, 0)
+    if name.len == 0 { return Ok() }
+    let m = sole_exporter(an, name)
+    let ms = an.res.scope.mods.get(m as usize) ?? return Ok()
+    var path = List(u8).init(acts.buf.alloc)
+    errdefer path.deinit()
+    add(&mut path, an.ds.get_text(ms.module_path))?
+    add(&mut path, ".")?
+    add(&mut path, name)?
+    var line = List(u8).init(acts.buf.alloc)
+    errdefer line.deinit()
+    add(&mut line, "import ")?
+    add(&mut line, path.as_slice())?
+    let (at_, blank) = import_at(an, text, line.as_slice())
+    add(&mut line, if blank { "\n\n" } else { "\n" })?
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(&mut title, "Import `")?
+    add(&mut title, path.as_slice())?
+    add(&mut title, "`")?
+    acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
+    acts.edit(at_, at_, line.as_slice())?
+    title.deinit()
+    line.deinit()
+    path.deinit()
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // The check (D-1862)
 
 /// The errors of `an`'s published diagnostics, counted per code.
@@ -867,8 +1274,8 @@ const Reanalyze = struct {
 
 fn analyze_edited(env: &Env, how: &Reanalyze, text: []u8, an: &mut Analysis) Abort!void {
     match how.srv {
-        Some(srv) => server.analyze_text(env, srv, how.doc, text, an),
-        None => analysis.analyze(env, an, how.path, text, None),
+        Some(srv) => server.analyze_text(env, srv, how.doc, text, false, an),
+        None => analysis.diagnose(env, an, how.path, text, None),
     }
 }
 
@@ -882,24 +1289,109 @@ fn passes(
     a: &Action,
     text: []u8,
 ) Abort!bool {
-    let alloc = acts.buf.alloc
-    var edited = List(u8).init(alloc)
+    var edited = List(u8).init(acts.buf.alloc)
     errdefer edited.deinit()
     apply(acts, a, text, &mut edited)?
+    let ok = edited_passes(
+        env,
+        acts.buf.alloc,
+        how,
+        before,
+        a.diag != NONE,
+        "",
+        0,
+        edited.as_slice(),
+    )?
+    edited.deinit()
+    Ok(ok)
+}
+
+/// `passes` on the edited text: no error the document did not have, and
+/// when the action is a quick fix (`fixes`), fewer errors or fewer errors with
+/// the fixed diagnostic's message (`fixed`, "" for none; the document has
+/// `fixed_count` of them):
+/// a `match` missing two arms has as many T022s after one is added, each
+/// naming the next pattern (D-1864).
+fn edited_passes(
+    env: &Env,
+    alloc: mem.Allocator,
+    how: &Reanalyze,
+    before: []CodeCount,
+    fixes: bool,
+    fixed: []u8,
+    fixed_count: u64,
+    edited: []u8,
+) Abort!bool {
     var an = Analysis.init(alloc)
     errdefer an.deinit()
-    analyze_edited(env, how, edited.as_slice(), &mut an)?
+    analyze_edited(env, how, edited, &mut an)?
     var after = List(CodeCount).init(alloc)
     errdefer after.deinit()
     error_counts(&an, &mut after)?
     var ok = true
     let xs = after.as_slice()
     for c in xs { if c.count > count_of(before, c.code) { ok = false } }
-    if a.diag != NONE and total(xs) >= total(before) { ok = false }
+    if fixes and
+        total(xs) >= total(before) and
+        (fixed.len == 0 or with_message(&an, fixed) >= fixed_count) {
+        ok = false
+    }
     after.deinit()
     an.deinit()
-    edited.deinit()
     Ok(ok)
+}
+
+/// How many errors `an` publishes whose message is `msg`.
+fn with_message(an: &Analysis, msg: []u8) u64 {
+    var n: u64 = 0
+    var i: u32 = 0
+    while i < published(an) {
+        let id = an.ds.item(i)
+        i = i +% 1
+        let d = *(an.ds.get(id) ?? continue)
+        if d.severity is Severity.Error and eq(an.ds.get_text(d.message), msg) { n = n +% 1 }
+    }
+    n
+}
+
+/// The message of diagnostic `id` of `an` ("" for NONE: a generator).
+fn message_of(an: &Analysis, id: u32) []u8 {
+    if id == NONE { return "" }
+    match an.ds.get(id) { Some(d) => an.ds.get_text(d.message), None => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Remembered verdicts (D-1863)
+
+/// What a check of document `i` depends on besides the edited text: the open
+/// documents' paths and texts (the overlay; document `i`'s text gives the
+/// errors the check compares with) and the target.
+fn context_key(s: &Server, i: usize) u64 {
+    var h = FxHasher.init()
+    h.update_u64(i as u64)
+    for o in s.docs.as_slice() {
+        h.update(o.path.as_slice())
+        h.update_u64(o.text.len() as u64)
+        h.update(o.text.as_slice())
+    }
+    h.update(s.target.as_slice())
+    h.finish()
+}
+
+/// The key of action `a`'s verdict: the context, the diagnostic it fixes
+/// (the check differs for a quick fix) and the edited text.
+fn text_key(context: u64, a: &Action, edited: []u8) u64 {
+    var h = FxHasher.init()
+    h.update_u64(context)
+    h.update_u64(a.diag as u64)
+    h.update(edited)
+    h.finish()
+}
+
+/// The remembered verdict for `key` (None: not checked yet).
+fn recall(xs: []Verdict, key: u64, len: usize) ?bool {
+    for v in xs { if v.key == key and v.len == len { return Some(v.ok) } }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -958,6 +1450,16 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
         let d = *(an.ds.get(id) ?? continue)
         if not d.has_span or d.span.file != an.file { continue }
         let code: []u8 = &d.code
+        if eq(code, "N001") {
+            if d.span.start <= hi and d.span.end >= lo {
+                n001_fix(an, text, id, an.ds.get_text(d.message), acts)?
+            }
+            continue
+        }
+        if eq(code, "T008") or eq(code, "T022") {
+            list_fixes(an, text, id, lo, hi, acts)?
+            continue
+        }
         if not eq(code, "L001") { continue }
         // Offered at the exit the diagnostic names and on the binding that created the value.
         let v = created_local(an, id)?
@@ -989,8 +1491,26 @@ fn checked_fixes(acts: &Actions, ok: []bool, diag: u32) u32 {
     n
 }
 
+/// Whether `context.only` (the kinds the client asks for; absent: all) takes
+/// actions of kind `k`: a kind is taken by itself and by its prefixes
+/// (`refactor` takes `refactor.rewrite`).
+fn wanted(only: ?JsonRef, k: ActionKind) bool {
+    let xs = only ?? return true
+    match xs.kind() { json.NodeKind.Array => {}, _ => return true }
+    let name = kind_name(k)
+    var it = xs.items()
+    loop {
+        let x = it.next() ?? break
+        let w = server.str_of(Some(x)) ?? continue
+        if eq(w, name) or (mem.starts_with(u8, name, w) and byte(name, w.len) == DOT) {
+            return true
+        }
+    }
+    false
+}
+
 /// `textDocument/codeAction` on open document `i` (analysed): the checked
-/// actions as a `CodeAction[]`.
+/// actions as a `CodeAction[]`; the verdicts of the checks run are remembered.
 pub fn on_code_action(
     env: &Env,
     srv: &mut Server,
@@ -1007,7 +1527,27 @@ pub fn on_code_action(
         Some(o) => o,
         None => return Ok(),
     }
-    let s: &Server = srv
+    let only = server.get(server.get(params, "context"), "only")
+    var fresh = List(Verdict).init(srv.alloc)
+    errdefer fresh.deinit()
+    respond(env, srv, i, lo, hi, only, &mut fresh, out)?
+    srv.remember(fresh.as_slice(), MAX_VERDICTS)?
+    fresh.deinit()
+    Ok()
+}
+
+/// The actions of `[lo, hi]` in document `i` that pass their check, into
+/// `out`; the checks run (not remembered by `s`) into `fresh`.
+fn respond(
+    env: &Env,
+    s: &Server,
+    i: usize,
+    lo: u32,
+    hi: u32,
+    only: ?JsonRef,
+    fresh: &mut List(Verdict),
+    out: &mut List(u8),
+) Abort!void {
     let d = s.docs.get(i) ?? return add(out, "[]")
     let an = match &d.analysis { Some(a) => a, None => return add(out, "[]") }
     let text = d.text.as_slice()
@@ -1019,19 +1559,47 @@ pub fn on_code_action(
     error_counts(an, &mut before)?
     // The checked actions; the only fix of its diagnostic is preferred.
     let how = Reanalyze { srv: Some(s), doc: i, path: "" }
+    let context = context_key(s, i)
+    var edited = List(u8).init(s.alloc)
+    errdefer edited.deinit()
     var ok = List(bool).init(s.alloc)
     errdefer ok.deinit()
+    var checks: usize = 0
     var k: usize = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
-        let checked = k < MAX_CHECKED and passes(env, &how, before.as_slice(), &acts, &a, text)?
-        ok.push(checked)?
         k = k +% 1
+        var pass = false
+        if wanted(only, a.kind) {
+            apply(&acts, &a, text, &mut edited)?
+            let key = text_key(context, &a, edited.as_slice())
+            let len = edited.len()
+            if recall(s.verdicts.as_slice(), key, len) is Some(v) {
+                pass = v
+            } else if checks < MAX_CHECKED {
+                checks = checks +% 1
+                pass = edited_passes(
+                    env,
+                    s.alloc,
+                    &how,
+                    before.as_slice(),
+                    a.diag != NONE,
+                    message_of(an, a.diag),
+                    with_message(an, message_of(an, a.diag)),
+                    edited.as_slice(),
+                )?
+                fresh.push(Verdict { key: key, len: len, ok: pass })?
+            }
+        }
+        ok.push(pass)?
     }
+    edited.deinit()
     k = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
-        if a.diag != NONE and checked_fixes(&acts, ok.as_slice(), a.diag) == 1 {
+        if a.diag != NONE and
+            not a.placeholders and
+            checked_fixes(&acts, ok.as_slice(), a.diag) == 1 {
             if acts.acts.get_mut(k) is Some(am) { am.preferred = true }
         }
         k = k +% 1
@@ -1063,7 +1631,8 @@ pub fn on_code_action(
 const MAX_FIXES: u32 = 200
 
 /// The machine-applicable fix of `acts`: a quick fix that is the only one of
-/// its diagnostic (one release method, one obvious edit), and passes the check.
+/// its diagnostic (one release method, one obvious edit), writes no
+/// placeholder (D-1864), and passes the check.
 fn machine_applicable(
     env: &Env,
     how: &Reanalyze,
@@ -1075,7 +1644,7 @@ fn machine_applicable(
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
         k = k +% 1
-        if a.diag == NONE { continue }
+        if a.diag == NONE or a.placeholders { continue }
         var same: u32 = 0
         for b in acts.acts.as_slice() { if b.diag == a.diag { same = same +% 1 } }
         if same != 1 { continue }

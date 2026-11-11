@@ -183,6 +183,15 @@ pub const Doc = linear struct {
     }
 }
 
+/// A code action's check result (D-1862), kept so the same request at the
+/// same texts does not analyse again (D-1863): `key` and `len` identify the
+/// edited text, the document's path and the other open documents' texts.
+pub const Verdict = struct {
+    pub key: u64,
+    pub len: usize,
+    pub ok: bool,
+}
+
 const ItemKind = enum { Body, Framing }
 
 const Item = struct {
@@ -234,6 +243,8 @@ pub const Server = linear struct {
     pub broad_dirs: List(u8),
     pub broad_trees: List(u8),
     pub registrations: u64,
+    /// The code actions' recent check results (D-1863), oldest first.
+    pub verdicts: List(Verdict),
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -271,7 +282,9 @@ pub const Server = linear struct {
             broad_dirs,
             broad_trees,
             registrations: _,
+            verdicts,
         } = self
+        verdicts.deinit()
         watched.deinit()
         patterns.deinit()
         broad_dirs.deinit()
@@ -285,6 +298,12 @@ pub const Server = linear struct {
         client_name.deinit()
         target.deinit()
         err_msg.deinit()
+    }
+
+    /// Remembers code action verdicts (D-1863); a full list starts again.
+    pub fn remember(self: &mut Self, fresh: []Verdict, max: usize) Abort!void {
+        if self.verdicts.len() +% fresh.len > max { self.verdicts.clear() }
+        Ok(self.verdicts.extend_from_slice(fresh)?)
     }
 }
 
@@ -1345,6 +1364,8 @@ fn recheck_file_readers(env: &Env, srv: &mut Server, exclude: ?usize) Abort!void
 fn on_watched_files(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     let changes = get(params, "changes") ?? return Ok()
     match changes.kind() { json.NodeKind.Array => {}, _ => return Ok() }
+    // A file on disk changed: no code action verdict holds any more.
+    srv.verdicts.clear()
     // Open documents are owned by the editor (their saves arrive as
     // didSave); only a change to another file can affect an open one.  A
     // file `@embed_file` read re-checks exactly the documents that embed it
@@ -1612,12 +1633,20 @@ fn broadly_watched(srv: &Server, real: []u8) bool {
 
 fn run_analysis(env: &Env, srv: &Server, i: usize, an: &mut Analysis) Abort!void {
     let d = srv.docs.get(i) ?? return Err(Abort.Internal)
-    analyze_text(env, srv, i, d.text.as_slice(), an)
+    analyze_text(env, srv, i, d.text.as_slice(), true, an)
 }
 
 /// Analyses `text` as document `i` (the other open documents as the
-/// overlay): the document's analysis, or a code action's check (D-1862).
-pub fn analyze_text(env: &Env, srv: &Server, i: usize, text: []u8, an: &mut Analysis) Abort!void {
+/// overlay): the document's analysis, or with `with_index` false a code action's
+/// check, which needs only the diagnostics (D-1862, D-1863).
+pub fn analyze_text(
+    env: &Env,
+    srv: &Server,
+    i: usize,
+    text: []u8,
+    with_index: bool,
+    an: &mut Analysis,
+) Abort!void {
     // The other open documents' texts replace their files (the overlay, D-1460).
     var k: usize = 0
     for o in srv.docs.as_slice() {
@@ -1628,7 +1657,11 @@ pub fn analyze_text(env: &Env, srv: &Server, i: usize, text: []u8, an: &mut Anal
     }
     let d = srv.docs.get(i) ?? return Err(Abort.Internal)
     let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
-    analysis.analyze(env, an, d.path.as_slice(), text, target)
+    if with_index {
+        analysis.analyze(env, an, d.path.as_slice(), text, target)
+    } else {
+        analysis.diagnose(env, an, d.path.as_slice(), text, target)
+    }
 }
 
 // Stores `an` as document `i`'s analysis; true if its compiler failures
@@ -1790,6 +1823,7 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         broad_dirs: List(u8).init(alloc),
         broad_trees: List(u8).init(alloc),
         registrations: 0,
+        verdicts: List(Verdict).init(alloc),
     }
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms
