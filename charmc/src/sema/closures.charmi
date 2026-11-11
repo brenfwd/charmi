@@ -1255,23 +1255,13 @@ fn missing_variants(
         None => return Err(Abort.Internal),
     }
     for v in mine.as_slice() {
-        let theirs = match ck.ts.enum_of(e) {
-            Some(en) => en.variants.as_slice(),
-            None => return Err(Abort.Internal),
-        }
-        var found = false
-        for w in theirs {
-            if mem.eql(u8, ck.ts.text(v.name), ck.ts.text(w.name)) and
-                same_payload(v.payload, w.payload) {
-                found = true
-            }
-        }
-        if not found {
-            let fit = ck.ts.set_lift(e, ck.ts.text(v.name), v.payload)
-            match fit.unique() {
-                Some(l) => variants.check_lift_visible(ck, e, l.variant, sp)?,
-                None => oom(out.push(v))?,
-            }
+        match ck.ts.widen_target(e, ck.ts.text(v.name), v.payload) {
+            types.WidenTarget.ByName(_) => {},
+            types.WidenTarget.Lifted(fit) => {
+                let l = fit.lift ?? return Err(Abort.Internal)
+                variants.check_lift_visible(ck, e, l.variant, sp)?
+            },
+            _ => oom(out.push(v))?,
         }
     }
     mine.deinit()
@@ -1357,21 +1347,55 @@ fn thunk_params(
     Ok()
 }
 
-fn same_payload(a: ?TypeId, b: ?TypeId) bool {
-    match (a, b) {
-        (Some(x), Some(y)) => x == y,
-        (None, None) => true,
-        _ => false,
+/// The enum a missing variant came from that a new `@from` on `e` would lift: that of the first missing variant no
+/// `@from` of `e` has yet (not an ambiguous one); None when a missing variant comes from no enum (an `error.Name`) or
+/// `e` cannot be marked (an inferred set, std's).
+fn first_liftable_source(
+    ck: &mut Checker,
+    missing: []types.EnumVariant,
+    set: TypeId,
+    e: TypeId,
+) ?TypeId {
+    if not trycoalesce.markable_enum(ck, e) { return None }
+    var found: ?TypeId = None
+    for v in missing {
+        // an `error.Name` no enum gives: adding the variant is the fix, so the generic help
+        let q = error_sets.source_enum_with(ck, set, ck.ts.text(v.name)) ?? return None
+        if found.is_none() and ck.ts.set_lift(e, ck.ts.text(v.name), v.payload).count == 0 {
+            found = Some(q)
+        }
     }
+    found
+}
+
+/// Every missing variant is one that two `@from` sources of `e` have (adding it to `e` is not the fix).
+fn all_lift_twice(ck: &Checker, missing: []types.EnumVariant, e: TypeId) bool {
+    for v in missing {
+        if not (ck.ts.widen_target(
+            e,
+            ck.ts.text(v.name),
+            v.payload,
+        ) is types.WidenTarget.Ambiguous) {
+            return false
+        }
+    }
+    true
 }
 
 /// A note when two `@from` sources of `e` have variant `v`: the closure's error does not say which one it came from.
-fn note_two_lifts(ck: &mut Checker, e: TypeId, v: types.EnumVariant, notes: &mut List(Text)) Abort!void {
+fn note_two_lifts(
+    ck: &mut Checker,
+    e: TypeId,
+    v: types.EnumVariant,
+    notes: &mut List(Text),
+) Abort!void {
     if ck.ts.set_lift(e, ck.ts.text(v.name), v.payload).count < 2 { return Ok() }
     var srcs = List(TypeId).init(ck.alloc)
     errdefer srcs.deinit()
     for l in ck.ts.lifts.as_slice() {
-        if l.owner == e and ck.ts.variant_index(l.src, ck.ts.text(v.name)).is_some() { oom(srcs.push(l.src))? }
+        if l.owner == e and ck.ts.variant_index(l.src, ck.ts.text(v.name)).is_some() {
+            oom(srcs.push(l.src))?
+        }
     }
     say(ck, "`")?
     state.say_ts_text(ck, v.name)?
@@ -1435,13 +1459,15 @@ fn report_set_not_fitting(
     for v in missing { note_two_lifts(ck, e, v, &mut notes)? }
     say(ck, "the expected `fn` type takes only the errors of `")?
     say_ty(ck, e)?
-    let src = match missing.get(0) {
-        Some(v) => error_sets.source_enum_with(ck, set, ck.ts.text(v.name)),
-        None => None,
-    }
-    if src is Some(q) and trycoalesce.markable_enum(ck, e) and ck.ts.set_lift(e, ck.ts.text(missing[0].name), missing[0].payload).count == 0 {
+    let liftable = first_liftable_source(ck, missing, set, e)
+    if liftable is Some(q) {
         say(ck, "`: ")?
         trycoalesce.say_from_help(ck, e, q)?  // `@from(ParseError)` lifts it (D-1832 point 7)
+    } else if all_lift_twice(ck, missing, e) {
+        say(
+            ck,
+            "`: convert these errors in the closure into the variant you mean (`.map_err(..)`, or a `match`) (decisions D-1832)",
+        )?
     } else if types.is_error_set(&ck.ts, e) {
         say(
             ck,

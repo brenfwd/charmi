@@ -461,8 +461,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **Untyped parameters of a closure passed for a `comptime F: type`** (D-351: `spawn`, `apply`, `once`): `F` has no
   `fn` signature to take parameter types from, so such closures (which have captures, and so never coerce to `fn`)
   still write their parameter types.  Closing it needs a bound on `F` (`F: fn(&T) bool`-like), a design of its own.
-- **LSP hover on an untyped closure parameter** shows the name without the inferred type: the index reads types from
-  type expressions, and the inferred one is only in the HIR.  Next 11x unit.
 - **11x review friction (2026-11-11), deferred.**  (1) A left-out result with no expected type is `void` and a
   non-void tail is dropped silently (`let c = fn (x: i32) { x }`): infer `R` from the tail, or a note at the use's
   T001 (a declared `fn g(x: i32) void { x }` is accepted too, so a wider rule).  (2) In an `if` / `while` head `fn (`
@@ -483,6 +481,14 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   and the help should say "give it a type: `const N: u32 = 3`".  (3) A `fn(T) R` parameter is not a source of `T`
   (`apply(x, f)` with a typed closure still needs `T`).  (4) When only some comptime arguments are given the T002 help
   names the missing parameter but not which of the given ones was meant for which parameter.
+- **11x unit 4 review friction (2026-11-11), deferred.**  (1) D-1832's T001 names the missing errors bare (`Closed`,
+  `BadId(u8)`); `IoError.Closed` would say where each came from, but the set keeps no per-variant source (unit 3 (1)).
+  (2) T055 "`@from` needs a source type here" always suggests `@from(AllocError)`; an error enum of the file would read
+  better (11f).  (3) After a malformed `@from` (T055), the closure's T001 also suggests "mark a variant with `@from(..)`":
+  suppress it for a source whose `@from` was refused.  (4) `return Err(.Typo)` in a `!T` closure gets the generic help:
+  no did-you-mean against `E`'s variants.  (5) Signature help guesses whether a call leaves out its comptime type
+  arguments from the first argument's text (`&x`, a literal, a local); a call or a field access as the first argument
+  keeps `comptime T: type` highlighted until sema's view of the call is read instead.
 - **Comptime `T` from a generic struct argument** (D-1833 item 1): `xs: &mut List(T)` is not a source, so
   `sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` cannot drop `u32` (nor `Indexes`, all-or-none).  Needs a record of
   the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
