@@ -158,7 +158,7 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   literal of `P` with the closure's body checked per field (C013 when
   misused); generic decoders and defaults need no `quote` macro.
 * `std.wire` (phase 11q, D-1761, D-1762, D-1766): binary protocols derived
-  from structs: `Protocol`, `VarKind`, the `@wire(..)` annotation,
+  from structs: `Protocol`, `VarKind`, the `@wire.field(..)` annotation,
   `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
   see "Binary protocols" below.
 * `std.pipe` (phase 11y, D-1840..D-1845): stream pipelines: a declared stack
@@ -166,7 +166,7 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   directions, with layers switched on mid-stream; see "Stream pipelines"
   below.
 * `std.cli` (phase 11u, D-1800): command-line options derived from an
-  annotated struct (`@arg(..)`), subcommands, library option groups, help
+  annotated struct (`@cli.arg(..)`), subcommands, library option groups, help
   and errors; see "Command lines" below.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
@@ -771,22 +771,23 @@ doc.deinit()                                                       // after the 
 ## Binary protocols: `std.wire` (phase 11q)
 
 `std.wire` (decisions D-1761, D-1762, D-1766) derives the wire form of a message from its struct: the field types,
-one `Protocol` value that states every default, and `@wire(..)` annotations where a field differs.  Decoding never
+one `Protocol` value that states every default, and `@wire.field(..)` annotations where a field differs.  Decoding never
 panics and never allocates: strings and byte strings are views of the input, every length is checked against its
 limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
 path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
 appends to an `Out` buffer.
 
 ```
+import std.wire
 import std.wire.*
 
 pub const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
 
 pub const Handshake = struct {
-    @wire(.Varint) pub version: i32,
-    @wire(.Str, max = 255, unit = .Utf16) pub host: []u8,   // a view into the payload
+    @wire.field(.Varint) pub version: i32,
+    @wire.field(.Str, max = 255, unit = .Utf16) pub host: []u8,   // a view into the payload
     pub port: u16,                                          // big-endian: the protocol says so
-    @wire(.Varint) pub next: i32,
+    @wire.field(.Varint) pub next: i32,
 }
 
 let h = decode(MC, Handshake, payload)?        // Error!Handshake; bytes left over are TrailingBytes
@@ -804,22 +805,22 @@ match decode(MC, Handshake, bytes.slice(0, 5) ?? "") {
 Test inputs are byte arrays or strings: `&[0x02u8, 0xc3, 0xa9]` (the `u8` on the first element types the array) or
 `"\x03abc"`; a truncated input is `bytes.slice(0, n) ?? ""` (indexing a range is not bounds-checked away).
 
-`import std.wire.*` brings `wire` (the annotation's type), `Protocol`, `decode` and the rest into scope: an annotation
-is written with one name (`@wire`), and `import std.wire` alone binds that name to the module (D-1766).
+`import std.wire.*` brings `Protocol`, `decode` and the rest into scope; `import std.wire` binds the module, so the
+annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`, `@wire.until`; D-1760, D-1766).
 
 **The protocol** (no field has a default; each is stated):
 
 | field | values | meaning |
 | --- | --- | --- |
 | `endian` | `.Big`, `.Little` | byte order of fixed-width integers and floats |
-| `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire(.Varint)` fields and `.Varint` length prefixes use |
+| `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire.field(.Varint)` fields and `.Varint` length prefixes use |
 | `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
 | `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` fields without their own |
 | `max_len` | a `usize` | the limit of every length without its own `max` |
 
 **Representations** (each has a test in tests/run/wire_*.charmi):
 
-| field type | `@wire` | wire form |
+| field type | `@wire.field` | wire form |
 | --- | --- | --- |
 | integer up to 64 bits | none or `.Fixed` / `.Be` / `.Le` | `T.size` bytes in the protocol's / the given byte order |
 | integer up to 64 bits | `.Varint` / `.Leb` / `.Sleb` / `.Zigzag` | a varint (below) |
@@ -832,23 +833,23 @@ is written with one name (`@wire`), and `import std.wire` alone binds that name 
 | a struct | `.Sub, max = N, prefix = ..` | a length prefix (bytes), then the struct, which must fill exactly that length |
 | an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`; `i64` for `enum(u32)` and wider); an unknown value is `BadEnum` |
 | `?T` | `T`'s annotation | a presence `bool` (per `bools`), then `T` when present |
-| `?T` with `@since(v)` / `@until(v)` | `T`'s annotation | no presence byte: `T` exactly when the version is in range |
+| `?T` with `@wire.since(v)` / `@wire.until(v)` | `T`'s annotation | no presence byte: `T` exactly when the version is in range |
 | `[N]u8` | none | `N` raw bytes |
 | `[N]T` (`N` > 0) | the elements' annotation | `N` elements, one after the other (no count) |
 | `[]T` (encode) | `.List, max = N, prefix = .., item = <kind>` | a count prefix (items, at most `N`), then each item (`item`: the items' kind, e.g. `.Varint`) |
 | a type with `wire_decode` / `wire_encode` | none | whatever its codec reads and writes (custom codecs, below) |
 
-`@wire` on an enum *type* (`@wire(.Varint) pub const GameMode = enum { .. }`) is the default of every field of that
-type; a field's own `@wire` wins.  `max_bytes = K` on a varint field caps it below its type's `ceil(bits / 7)` bytes
+`@wire.field` on an enum *type* (`@wire.field(.Varint) pub const GameMode = enum { .. }`) is the default of every field of that
+type; a field's own `@wire.field` wins.  `max_bytes = K` on a varint field caps it below its type's `ceil(bits / 7)` bytes
 (Minecraft's 3-byte frame length); on `.Sub` it caps the length prefix (MQTT's 4-byte "remaining length":
-`@wire(.Sub, max = 268435455, max_bytes = 4)`).  A longer varint is `VarIntTooLong` on decode, and encoding a value
+`@wire.field(.Sub, max = 268435455, max_bytes = 4)`).  A longer varint is `VarIntTooLong` on decode, and encoding a value
 that needs more is `VarIntTooLong` too (nothing is written).  Decoding a `[]T` list (`T` not `u8`)
 is a compile error: it would need storage, and std.wire decodes without allocating; decode a fixed count as `[N]T`,
 or take `.Rest` and `read` the items in a loop (`r.remaining(data) > 0`).
 
 A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.  Any
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
-`.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@since` on a field that is not `?T`, `.Rest`
+`.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@wire.since` on a field that is not `?T`, `.Rest`
 before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
 (one C011 each; its span is still inside std/wire.charmi, the instance note points at the user's call: docs/backlog.md
 "std.wire follow-ups").
@@ -896,7 +897,7 @@ a comptime string naming the part in errors):
 | `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
 | | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
 | | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.clear()`, `out.into_list() List(u8)` |
-| `wire.packet_id(P) i32` (a `@packet` struct's id) | |
+| `wire.packet_id(P) i32` (a `@wire.packet` struct's id) | |
 
 (`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
 
@@ -938,7 +939,7 @@ lets a codec change form by protocol version.  A view (`[]u8` of the input) can 
 tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
 positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
 
-**Packets, dispatch and versions** (D-1764).  `@packet(id)` on a message struct gives its id; a *dispatch enum* is an
+**Packets, dispatch and versions** (D-1764).  `@wire.packet(id)` on a message struct gives its id; a *dispatch enum* is an
 ordinary enum whose every variant carries one packet struct.  `dispatch(proto, E, data, cx)` reads the id (a varint
 of the protocol's kind), decodes the packet with that id from the rest of `data` (all of it: left-over bytes are
 `TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
@@ -947,16 +948,16 @@ both.  `dispatch` decodes every packet of its enum, so an enum holding an encode
 field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`, so a protocol that ignores some packets matches it:
 
 ```
-@packet(0x00)
+@wire.packet(0x00)
 pub const Hello = struct {
-    @wire(.Str, max = 16, unit = .Utf16) pub name: []u8,
-    @since(5) @wire(.Varint) pub level: ?i32,     // only from version 5 on; no presence byte
-    @until(3) pub legacy: ?u8,                     // only below version 3
+    @wire.field(.Str, max = 16, unit = .Utf16) pub name: []u8,
+    @wire.since(5) @wire.field(.Varint) pub level: ?i32,     // only from version 5 on; no presence byte
+    @wire.until(3) pub legacy: ?u8,                     // only below version 3
 }
 
-@packet(0x03)
-@since(4)                                          // the packet exists from version 4 on
-pub const Cookie = struct { @wire(.Bytes, max = 8) pub data: []u8 }
+@wire.packet(0x03)
+@wire.since(4)                                          // the packet exists from version 4 on
+pub const Cookie = struct { @wire.field(.Bytes, max = 8) pub data: []u8 }
 
 pub const ServerIn = enum { Hello(Hello), Cookie(Cookie) }
 
@@ -968,10 +969,10 @@ match dispatch(MC, ServerIn, payload, Ctx.at(conn.version)) {
 }
 ```
 
-`Ctx { version }` is the run-time context (`Ctx.at(765)`; `Ctx.LATEST`, every `@since` field present and every
-`@until` one absent, is what `decode`, `read` and `encode` use; `decode_with`, `read_with` and `encode_with` take
+`Ctx { version }` is the run-time context (`Ctx.at(765)`; `Ctx.LATEST`, every `@wire.since` field present and every
+`@wire.until` one absent, is what `decode`, `read` and `encode` use; `decode_with`, `read_with` and `encode_with` take
 one).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
-`None` is `Missing`.  `@since(a)` is "version >= a", `@until(b)` "version < b".  A packet's own `@since` / `@until`
+`None` is `Missing`.  `@wire.since(a)` is "version >= a", `@wire.until(b)` "version < b".  A packet's own `@wire.since` / `@wire.until`
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
 
@@ -994,8 +995,8 @@ end_frame(MC, FRAME, &mut out, at)?
 ```
 
 A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
-`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@since` /
-`@until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
+`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
+`@wire.until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
 bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 
 `next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
@@ -1018,6 +1019,7 @@ it (decisions D-1840..D-1845):
 import std.collections.List
 import std.io
 import std.pipe
+import std.wire
 import std.wire.*
 
 const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
@@ -1158,22 +1160,21 @@ records with owned nonces, `@audited`, line / datagram framers and protocol upgr
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1806)
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
-errors in the user's terms.  `@arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
+errors in the user's terms.  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
 and type cannot say:
 
 ```charmi
 import std.cli
-import std.cli.arg
 
 pub const Level = enum { Debug, Info, Warn }
 
-@arg("A small web server.")
+@cli.arg("A small web server.")
 const Config = struct {
-    @arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
-    @arg("Directory to serve", positional = true) pub root: []u8,
-    @arg("Log level", default = "info") pub level: Level,
-    @arg("Print every request", short = 'v') pub verbose: bool,
-    @arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
+    @cli.arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
+    @cli.arg("Directory to serve", positional = true) pub root: []u8,
+    @cli.arg("Log level", default = "info") pub level: Level,
+    @cli.arg("Print every request", short = 'v') pub verbose: bool,
+    @cli.arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
 }
 
 pub fn main(env: Env) !void {
@@ -1188,20 +1189,20 @@ pub fn main(env: Env) !void {
   `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us, ns, summed) and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
-* **Help text**: a field's `///` doc comment, or `@arg("..")`'s text, which wins over it.
-* **`@arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
+* **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.
+* **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it), `value_name = "N"` (the help's
   `<N>`), `positional = true` (positional, in field order), `flatten = true` with an optional `prefix = "log"` (a
-  library's option group, below), `subcommand = true` (below).  `@arg("..")` on the struct type is the program's (or
+  library's option group, below), `subcommand = true` (below).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
 * **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
   a `bool`; a field with none of these is required (`error: `<root>` is required`).
 * **Subcommands** are an enum whose variants carry each command's struct; the caller matches it exhaustively.  For
-  global options beside them, a struct with `@arg(subcommand = true) pub cmd: Command`:
+  global options beside them, a struct with `@cli.arg(subcommand = true) pub cmd: Command`:
 
   ```charmi
-  @arg("Serve a directory") const Serve = struct { @arg("Port", short = 'p', default = "8080") pub port: u16 }
-  @arg("Convert a file") const Convert = struct { @arg("Input", positional = true) pub input: []u8 }
+  @cli.arg("Serve a directory") const Serve = struct { @cli.arg("Port", short = 'p', default = "8080") pub port: u16 }
+  @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional = true) pub input: []u8 }
   const Command = enum { Serve(Serve), Convert(Convert), Status }
 
   match cli.parse(Command, &env) {
@@ -1213,9 +1214,9 @@ pub fn main(env: Env) !void {
   `tool serve --help` prints `Serve`'s help; an error prints the usage line of the command it is in.  Global
   options go before the command word (`tool -v serve`); after it they are an error that says so.
 * **Library option groups, without globals.**  A library exports a struct of its options (`pub const LogFlags =
-  struct { .. }`); a program composes it with `@arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
+  struct { .. }`); a program composes it with `@cli.arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
   `cfg.log` to the library.  Its options are `--log-level`, .. (without `prefix`, `--level`), listed under the group's
-  own heading in `--help` (the group type's `@arg("..")` text, else its name).  Groups nest.
+  own heading in `--help` (the group type's `@cli.arg("..")` text, else its name).  Groups nest.
 * **Qualified names** (D-1808): every option also answers to `--<struct>.<option>`, the declaring struct's name as
   reflection gives it (`--LogFlags.level`, `--mylib.log.Flags.level` for a library's) plus its long name, whatever
   `prefix` its group has, `_` or `-` alike (`--LogFlags.log_file`); a switch's negation is `--LogFlags.no-verbose`.
@@ -1254,7 +1255,7 @@ pub fn main(env: Env) !void {
 * `cli.write_help(T, prog, w)` and `cli.write_usage(T, prog, w)` write the help and the usage line;
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
   help, short forms and enum values, subcommands and their options.  A program offers it as it likes, e.g. a
-  `Completions(CompletionsArgs)` command whose struct has `@arg(positional = true) pub shell: cli.Shell`.
+  `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional = true) pub shell: cli.Shell`.
   `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
   starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);

@@ -207,7 +207,7 @@ emits calls to it), so it can be ported piece by piece:
 | unknown fields | `skip(key)` returns the raw field (key and value) as a view; messages keep them in `unknown: List(u8)` | skipping by wire type is protobuf-specific; the general part is "skip one value of kind K" |
 | limits | `Limits { max_size, max_depth }`; every length checked against the bytes left before allocation; varints bounded | the same, as reader configuration; per-field max lengths from annotations |
 | errors | `DecodeError.Invalid(Problem, Location)`: problem, field path, byte offset | a field path built by the derived decoder (needs F7) |
-| messages | generated `read`/`write` per message | derived from annotations: `@wire(.varint) pub id: i32`, `@proto(field = 3, kind = .sint32)`; decode needs 11q's reflective constructor (`meta.build`) or `pub mut` (F2) to fill a value field by field |
+| messages | generated `read`/`write` per message | derived from annotations: `@wire.field(.varint) pub id: i32`, `@proto(field = 3, kind = .sint32)`; decode needs 11q's reflective constructor (`meta.build`) or `pub mut` (F2) to fill a value field by field |
 | streams | whole buffers only | 11y: a reader over a byte stream, length-delimited message streams (`writeDelimitedTo`), backpressure |
 
 Language prerequisites for std.wire to be generic code instead of a generator: field annotations and the reflective

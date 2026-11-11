@@ -315,7 +315,7 @@ The *design* of the codec is excellent: packets are plain structs and encode/dec
 (c) A reflective constructor: `@init(P, |f| expr_for_field(f))` or `meta.build(P, values_tuple)`, so `decode` is an
     ordinary generic function; the macro remains available for genuinely syntactic tasks.
 (d) **User field / type annotations readable by reflection**: `@json(name = "enforcesSecureChat") pub enforces:
-    bool`, `@packet(id = ids.LOGIN_SB_START, state = .Login, dir = .In)`.  Generalises write-up proposal 4 to all
+    bool`, `@wire.packet(id = ids.LOGIN_SB_START, state = .Login, dir = .In)`.  Generalises write-up proposal 4 to all
     derives (JSON, wire, NBT, CLI options).
 (e) `@compile_error` typed `never` (write-up proposal 6) so `drop` needs no `unsafe`.
 
