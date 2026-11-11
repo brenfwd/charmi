@@ -39,6 +39,23 @@ fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
 
 fn u32_of(n: usize) u32 { u32.try_from(n) ?? 0xffffffff }
 
+// The bytes the edits look for.
+const TAB: u8 = 9
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
+const SPACE: u8 = 32
+const COMMA: u8 = 44
+const SLASH: u8 = 47
+const QUESTION: u8 = 63
+const LBRACKET: u8 = 91
+const RBRACKET: u8 = 93
+const LBRACE: u8 = 123
+const RBRACE: u8 = 125
+
+/// At most this many actions are checked per request (each check is one
+/// analysis of the document, D-1862), in document order; the rest are not offered.
+const MAX_CHECKED: usize = 4
+
 /// What an action is to the editor (the LSP `CodeActionKind`).
 const ActionKind = enum { QuickFix, Generate }
 
@@ -134,7 +151,7 @@ fn node_src(an: &Analysis, node: u32) []u8 {
 fn line_start(text: []u8, off: u32) u32 {
     var i = off as usize
     if i > text.len { i = text.len }
-    while i > 0 and byte(text, i - 1) != 10 { i = i - 1 }
+    while i > 0 and byte(text, i - 1) != NEWLINE { i = i - 1 }
     u32_of(i)
 }
 
@@ -142,8 +159,22 @@ fn line_start(text: []u8, off: u32) u32 {
 fn indent_at(text: []u8, off: u32) []u8 {
     let s = line_start(text, off) as usize
     var e = s
-    while e < text.len and (byte(text, e) == 32 or byte(text, e) == 9) { e = e +% 1 }
+    while e < text.len and (byte(text, e) == SPACE or byte(text, e) == TAB) { e = e +% 1 }
     text.slice(s, e) ?? ""
+}
+
+/// The end of the line holding `off` if only spaces, tabs or a `//` comment
+/// follow `off` on it; None when code follows.
+fn line_rest_end(text: []u8, off: u32) ?u32 {
+    var i = off as usize
+    while i < text.len and (byte(text, i) == SPACE or byte(text, i) == TAB) { i = i +% 1 }
+    if i < text.len and byte(text, i) != NEWLINE and byte(text, i) != CARRIAGE_RETURN {
+        if not (byte(text, i) == SLASH and byte(text, i +% 1) == SLASH) { return None }
+    }
+    while i < text.len and byte(text, i) != NEWLINE and byte(text, i) != CARRIAGE_RETURN {
+        i = i +% 1
+    }
+    Some(u32_of(i))
 }
 
 /// Whether only spaces and tabs precede `off` on its line.
@@ -152,7 +183,7 @@ fn first_on_line(text: []u8, off: u32) bool {
     var i = s
     while i < (off as usize) {
         let c = byte(text, i)
-        if c != 32 and c != 9 { return false }
+        if c != SPACE and c != TAB { return false }
         i = i +% 1
     }
     true
@@ -181,13 +212,14 @@ fn value_type_def(an: &Analysis, ix: &Index, d: u32) u32 {
     let x = *(ix.def(d) ?? return NONE)
     if x.ty_def != NONE { return x.ty_def }
     var w = node_src(an, x.type_node)
-    if w.len > 0 and byte(w, 0) == 63 { w = w.slice(1, w.len) ?? "" }
+    if w.len > 0 and byte(w, 0) == QUESTION { w = w.slice(1, w.len) ?? "" }
     type_def_named(ix, w)
 }
 
 /// Whether method def `m` releases its receiver: `fn name(self: Self) void`
-/// (or the type's own name for `Self`), with no other parameter.
-fn is_release(an: &Analysis, ix: &Index, m: u32, type_name: []u8) bool {
+/// (or the type's own name for `Self`), with no other parameter; with
+/// `fallible`, also one returning `!void` / `E!void` (`close() !void`).
+fn is_release(an: &Analysis, ix: &Index, m: u32, type_name: []u8, fallible: bool) bool {
     let x = *(ix.def(m) ?? return false)
     if x.kind != index.K_METHOD { return false }
     let n = *(an.res.ast.get(ast.NodeId { i: x.node }) ?? return false)
@@ -201,13 +233,23 @@ fn is_release(an: &Analysis, ix: &Index, m: u32, type_name: []u8) bool {
     let t = node_src(an, pp.ty.i)
     if not (eq(t, "Self") or eq(t, type_name)) { return false }
     match f.ret {
-        Some(r) => eq(node_src(an, r.i), "void"),
+        Some(r) => {
+            let w = node_src(an, r.i)
+            eq(w, "void") or (fallible and mem.ends_with(u8, w, "!void"))
+        },
         None => true,
     }
 }
 
-/// The release methods of type def `t`, `deinit` first, into `out`.
-fn release_methods(an: &Analysis, ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+/// The release methods of type def `t` (the fallible ones too with
+/// `fallible`), `deinit` first, into `out`.
+fn release_methods(
+    an: &Analysis,
+    ix: &Index,
+    t: u32,
+    fallible: bool,
+    out: &mut List(u32),
+) Abort!void {
     out.clear()
     if t == NONE { return Ok() }
     var ms = List(u32).init(out.alloc)
@@ -215,30 +257,47 @@ fn release_methods(an: &Analysis, ix: &Index, t: u32, out: &mut List(u32)) Abort
     index.members_of(ix, t, &mut ms)?
     let tn = ix.name(t)
     for m in ms.as_slice() {
-        if is_release(an, ix, m, tn) and eq(ix.name(m), "deinit") { oom(out.push(m))? }
+        if is_release(an, ix, m, tn, fallible) and eq(ix.name(m), "deinit") { oom(out.push(m))? }
     }
     for m in ms.as_slice() {
-        if is_release(an, ix, m, tn) and not eq(ix.name(m), "deinit") { oom(out.push(m))? }
+        if is_release(an, ix, m, tn, fallible) and not eq(ix.name(m), "deinit") {
+            oom(out.push(m))?
+        }
     }
     ms.deinit()
     Ok()
 }
 
-/// Whether struct def `t` is declared in the document as a `linear struct`.
-fn own_linear_struct(an: &Analysis, ix: &Index, t: u32) bool {
+/// Whether type def `t` is a `linear struct` or `linear enum` the document declares.
+fn own_linear_type(an: &Analysis, ix: &Index, t: u32) bool {
     let x = *(ix.def(t) ?? return false)
-    if x.kind != index.K_STRUCT or x.file != ix.file { return false }
-    match an.res.ast.get(ast.NodeId { i: struct_node(an, ix, t) }) {
+    if x.file != ix.file { return false }
+    match an.res.ast.get(ast.NodeId { i: type_node(an, ix, t) }) {
         Some(n) => match &n.kind {
-            Kind.StructType(s) => s.is_linear and not s.is_union,
+            Kind.StructType(s) => x.kind == index.K_STRUCT and s.is_linear and not s.is_union,
+            Kind.EnumType(e) => x.kind == index.K_ENUM and e.is_linear,
             _ => false,
         },
         None => false,
     }
 }
 
-/// The `struct { .. }` node of type def `t` (its initializer without parentheses).
-fn struct_node(an: &Analysis, ix: &Index, t: u32) u32 {
+/// Whether type def `t` is a linear type of the document with no release
+/// method, fallible ones included (a `close() !void` must not be bypassed by a
+/// generated `deinit` that never calls it).
+fn needs_deinit(an: &Analysis, ix: &Index, t: u32) Abort!bool {
+    if t == NONE or not own_linear_type(an, ix, t) { return Ok(false) }
+    var rel = List(u32).init(ix.pool.alloc)
+    errdefer rel.deinit()
+    release_methods(an, ix, t, true, &mut rel)?
+    let none = rel.len() == 0
+    rel.deinit()
+    Ok(none)
+}
+
+/// The `struct { .. }` / `enum { .. }` node of type def `t` (its initializer
+/// without parentheses).
+fn type_node(an: &Analysis, ix: &Index, t: u32) u32 {
     let x = *(ix.def(t) ?? return NONE)
     var v = x.init_node
     var n: u32 = 0
@@ -262,20 +321,21 @@ fn at(xs: []u32, k: usize) u32 { *(xs.get(k) ?? &NONE) }
 
 fn at_usize(xs: []usize, k: usize) usize { *(xs.get(k) ?? &0) }
 
-fn is_linear_field(ix: &Index, f: u32) bool { match ix.def(f) { Some(x) => x.lin, None => false } }
+fn is_linear_member(ix: &Index, f: u32) bool { match ix.def(f) { Some(x) => x.lin, None => false } }
 
 fn start_of(ix: &Index, d: u32) u32 { match ix.def(d) { Some(x) => x.name_start, None => 0 } }
 
-/// The fields of struct def `t` in declaration order.
-fn fields_of(ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+/// The members of type def `t` of kind `kind` (fields, variants) in
+/// declaration order.
+fn members_by_kind(ix: &Index, t: u32, kind: u8, out: &mut List(u32)) Abort!void {
     var ms = List(u32).init(out.alloc)
     errdefer ms.deinit()
     index.members_of(ix, t, &mut ms)?
     for m in ms.as_slice() {
-        if ix.def(m) is Some(x) and x.kind == index.K_FIELD { oom(out.push(m))? }
+        if ix.def(m) is Some(x) and x.kind == kind { oom(out.push(m))? }
     }
     ms.deinit()
-    // Insertion sort by position (a handful of fields).
+    // Insertion sort by position (a handful of members).
     var i: usize = 1
     while i < out.len() {
         var j = i
@@ -289,44 +349,210 @@ fn fields_of(ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
     Ok()
 }
 
-/// The release call of field def `f` (bound to a local of the same name),
-/// one line into `out`; false when no release is known for its type.
-fn field_release(an: &Analysis, ix: &Index, f: u32, indent: []u8, out: &mut List(u8)) Abort!bool {
-    let x = *(ix.def(f) ?? return Ok(false))
-    let name = ix.name(f)
-    let written = node_src(an, x.type_node)
-    let optional = written.len > 0 and byte(written, 0) == 63
-    let td = value_type_def(an, ix, f)
-    var rel = List(u32).init(out.alloc)
-    errdefer rel.deinit()
-    release_methods(an, ix, td, &mut rel)?
-    // A type the document does not declare (a std container, a generic
-    // parameter's instance): its `deinit`, which the check confirms.
-    let method = match rel.get(0) { Some(m) => ix.name(*m), None => "deinit" }
-    let known = rel.len() > 0 or td == NONE
-    rel.deinit()
-    if not known { return Ok(false) }
-    add(out, indent)?
-    if optional {
-        add(out, "if ")?
-        add(out, name)?
-        add(out, " is Some(v) { v.")?
-        add(out, method)?
-        add(out, "() }\n")?
-    } else {
-        add(out, name)?
-        add(out, ".")?
-        add(out, method)?
-        add(out, "()\n")?
-    }
-    Ok(true)
+/// Adds `t` to the types still to generate a `deinit` for, once.
+fn add_pending(types: &mut List(u32), t: u32) Abort!void {
+    for x in types.as_slice() { if x == t { return Ok() } }
+    oom(types.push(t))
 }
 
-/// Adds "Generate `deinit`" for linear struct def `t` (no release method
-/// yet): one destructuring of `self`, then the linear fields' releases in
-/// reverse declaration order (D-1861).  `extra` ends the title; `diag` is
-/// the diagnostic the action fixes (NONE: a generator).  False if a field has
-/// no known release.
+/// Appends the release method name for a value of the type written `w` (a
+/// name); false when it has none.  A type the document does not declare (a
+/// std type, a generic instance) gets `deinit`, which the check confirms; a
+/// linear type of the document without one gets a generated one (`pending`).
+fn put_release(
+    an: &Analysis,
+    ix: &Index,
+    w: []u8,
+    pending: &mut List(u32),
+    out: &mut List(u8),
+) Abort!bool {
+    let td = type_def_named(ix, w)
+    if td == NONE {
+        add(out, "deinit")?
+        return Ok(true)
+    }
+    var rel = List(u32).init(out.alloc)
+    errdefer rel.deinit()
+    release_methods(an, ix, td, false, &mut rel)?
+    var ok = true
+    match rel.get(0) {
+        Some(m) => add(out, ix.name(*m))?,
+        None => if needs_deinit(an, ix, td)? {
+            add_pending(pending, td)?
+            add(out, "deinit")?
+        } else {
+            ok = false
+        },
+    }
+    rel.deinit()
+    Ok(ok)
+}
+
+/// The containers whose elements `deinit` releases only when disposable,
+/// and which `drain_each(f)` empties otherwise (std.collections).
+const DRAINABLE: [3][]u8 = ["List(", "Deque(", "PriorityQueue("]
+
+/// The element type written in `w` if it is a drainable container of one
+/// (`List(Buf)`: `Buf`), else "".
+fn drained_element(w: []u8) []u8 {
+    for c in &DRAINABLE {
+        if mem.starts_with(u8, w, c) and mem.ends_with(u8, w, ")") {
+            return w.slice(c.len, w.len -% 1) ?? ""
+        }
+    }
+    ""
+}
+
+/// Whether type def `t` declares `DISPOSABLE` (containers then release
+/// its values with `deinit`, spec 4.8).
+fn disposable(ix: &Index, t: u32) Abort!bool {
+    var ms = List(u32).init(ix.pool.alloc)
+    errdefer ms.deinit()
+    index.members_of(ix, t, &mut ms)?
+    var yes = false
+    for m in ms.as_slice() { if eq(ix.name(m), "DISPOSABLE") { yes = true } }
+    ms.deinit()
+    Ok(yes)
+}
+
+/// The release of the value bound to `name`, of the type written `w`, as one
+/// line into `out` (D-1861): `?T` when present, an array element by element,
+/// a container of non-disposable values of the document drained, else the
+/// type's release method.  False when no release is known.
+fn put_value_release(
+    an: &Analysis,
+    ix: &Index,
+    name: []u8,
+    w: []u8,
+    indent: []u8,
+    pending: &mut List(u32),
+    out: &mut List(u8),
+) Abort!bool {
+    var call = List(u8).init(out.alloc)
+    errdefer call.deinit()
+    var ok = true
+    let elem = drained_element(w)
+    let elem_def = if elem.len > 0 { type_def_named(ix, elem) } else { NONE }
+    if w.len > 0 and byte(w, 0) == QUESTION {
+        add(&mut call, "if ")?
+        add(&mut call, name)?
+        add(&mut call, " is Some(v) { v.")?
+        ok = put_release(an, ix, w.slice(1, w.len) ?? "", pending, &mut call)?
+        add(&mut call, "() }")?
+    } else if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
+        // `[N]T`: each element.
+        let close = mem.index_of(u8, w, RBRACKET) ?? 0
+        add(&mut call, "for x in ")?
+        add(&mut call, name)?
+        add(&mut call, " { x.")?
+        ok = put_release(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
+        add(&mut call, "() }")?
+    } else if elem_def != NONE and not disposable(ix, elem_def)? {
+        add(&mut call, name)?
+        add(&mut call, ".drain_each(")?
+        add(&mut call, elem)?
+        add(&mut call, ".")?
+        ok = put_release(an, ix, elem, pending, &mut call)?
+        add(&mut call, ").free_empty()")?
+    } else {
+        add(&mut call, name)?
+        add(&mut call, ".")?
+        ok = put_release(an, ix, w, pending, &mut call)?
+        add(&mut call, "()")?
+    }
+    if ok {
+        add(out, indent)?
+        add(out, call.as_slice())?
+        add(out, "\n")?
+    }
+    call.deinit()
+    Ok(ok)
+}
+
+/// The body of a struct's generated `deinit`: one destructuring of `self`
+/// (free and `&` fields bound to `_`), then the linear fields' releases in
+/// reverse declaration order.
+fn struct_deinit_body(
+    an: &Analysis,
+    ix: &Index,
+    t: u32,
+    inner: []u8,
+    pending: &mut List(u32),
+    body: &mut List(u8),
+) Abort!bool {
+    var fs = List(u32).init(body.alloc)
+    errdefer fs.deinit()
+    members_by_kind(ix, t, index.K_FIELD, &mut fs)?
+    add(body, inner)?
+    add(body, "let ")?
+    add(body, ix.name(t))?
+    add(body, " { ")?
+    var first = true
+    for f in fs.as_slice() {
+        if not first { add(body, ", ")? }
+        first = false
+        add(body, ix.name(f))?
+        if not is_linear_member(ix, f) { add(body, ": _")? }
+    }
+    add(body, " } = self\n")?
+    var ok = true
+    var k = fs.len()
+    while k > 0 {
+        k = k - 1
+        let f = at(fs.as_slice(), k)
+        if not is_linear_member(ix, f) { continue }
+        let w = match ix.def(f) { Some(x) => node_src(an, x.type_node), None => "" }
+        if not put_value_release(an, ix, ix.name(f), w, inner, pending, body)? { ok = false }
+    }
+    fs.deinit()
+    Ok(ok)
+}
+
+/// The body of an enum's generated `deinit`: a `match` with one arm per
+/// variant in declaration order, a linear payload released, the others `{}`
+/// (no `_` arm: it would discard a linear payload, L006).
+fn enum_deinit_body(
+    an: &Analysis,
+    ix: &Index,
+    t: u32,
+    inner: []u8,
+    pending: &mut List(u32),
+    body: &mut List(u8),
+) Abort!bool {
+    var vs = List(u32).init(body.alloc)
+    errdefer vs.deinit()
+    members_by_kind(ix, t, index.K_VARIANT, &mut vs)?
+    add(body, inner)?
+    add(body, "match self {\n")?
+    var ok = true
+    for v in vs.as_slice() {
+        let w = match ix.def(v) { Some(x) => node_src(an, x.type_node), None => "" }
+        add(body, inner)?
+        add(body, "    .")?
+        add(body, ix.name(v))?
+        if w.len == 0 {
+            add(body, " => {},\n")?
+        } else if not is_linear_member(ix, v) {
+            add(body, "(_) => {},\n")?
+        } else if mem.index_of(u8, w, COMMA).is_some() {
+            ok = false  // a tuple payload: not generated yet
+        } else {
+            add(body, "(x) => x.")?
+            if not put_release(an, ix, w, pending, body)? { ok = false }
+            add(body, "(),\n")?
+        }
+    }
+    add(body, inner)?
+    add(body, "}\n")?
+    vs.deinit()
+    Ok(ok)
+}
+
+/// Adds "Generate `deinit`" for linear type def `t` (no release method yet):
+/// a struct's or enum's body as in D-1861, and the same for every linear
+/// type of the document it holds that has none (one action, one edit per
+/// type).  `extra` ends the title; `diag` is the diagnostic the action fixes
+/// (NONE: a generator).  False if some value has no known release.
 fn gen_deinit(
     an: &Analysis,
     ix: &Index,
@@ -336,84 +562,103 @@ fn gen_deinit(
     diag: u32,
     acts: &mut Actions,
 ) Abort!bool {
-    let sn = struct_node(an, ix, t)
-    let sp = an.res.ast.span(ast.NodeId { i: sn }) ?? return Ok(false)
-    if sp.end == 0 or sp.file != an.file { return Ok(false) }
-    let close = sp.end - 1
-    if byte(text, close as usize) != 125 or not first_on_line(text, close) { return Ok(false) }
-    let x = *(ix.def(t) ?? return Ok(false))
-    let ind = indent_at(text, x.start)
-    var fs = List(u32).init(acts.buf.alloc)
-    errdefer fs.deinit()
-    fields_of(ix, t, &mut fs)?
-    var body = List(u8).init(acts.buf.alloc)
-    errdefer body.deinit()
-    var inner = List(u8).init(acts.buf.alloc)
-    errdefer inner.deinit()
-    add(&mut inner, ind)?
-    add(&mut inner, "        ")?
-    add(&mut body, "\n")?
-    add(&mut body, ind)?
-    add(&mut body, "    pub fn deinit(self: Self) void {\n")?
-    add(&mut body, inner.as_slice())?
-    add(&mut body, "let ")?
-    add(&mut body, ix.name(t))?
-    add(&mut body, " { ")?
-    var first = true
-    for f in fs.as_slice() {
-        if not first { add(&mut body, ", ")? }
-        first = false
-        add(&mut body, ix.name(f))?
-        if not is_linear_field(ix, f) { add(&mut body, ": _")? }
-    }
-    add(&mut body, " } = self\n")?
+    var pending = List(u32).init(acts.buf.alloc)
+    errdefer pending.deinit()
+    oom(pending.push(t))?
+    // The bodies, then their insertion offsets: all built before the action begins.
+    var bodies = List(u8).init(acts.buf.alloc)
+    errdefer bodies.deinit()
+    var cuts = List(usize).init(acts.buf.alloc)
+    errdefer cuts.deinit()
+    var ats = List(u32).init(acts.buf.alloc)
+    errdefer ats.deinit()
     var ok = true
-    var k = fs.len()
-    while k > 0 {
-        k = k - 1
-        let f = *(fs.get(k) ?? break)
-        if not is_linear_field(ix, f) { continue }
-        if not field_release(an, ix, f, inner.as_slice(), &mut body)? { ok = false }
+    var k: usize = 0
+    while ok and k < pending.len() and k < 16 {
+        let u = at(pending.as_slice(), k)
+        k = k +% 1
+        let sp = match an.res.ast.span(ast.NodeId { i: type_node(an, ix, u) }) {
+            Some(sp) => sp,
+            None => {
+                ok = false
+                break
+            },
+        }
+        let close = if sp.end > 0 { sp.end - 1 } else { 0 }
+        if sp.file != an.file or
+            byte(text, close as usize) != RBRACE or
+            not first_on_line(text, close) {
+            ok = false
+            break
+        }
+        let x = *(ix.def(u) ?? break)
+        let ind = indent_at(text, x.start)
+        var inner = List(u8).init(acts.buf.alloc)
+        errdefer inner.deinit()
+        add(&mut inner, ind)?
+        add(&mut inner, "        ")?
+        add(&mut bodies, "\n")?
+        add(&mut bodies, ind)?
+        add(&mut bodies, "    pub fn deinit(self: Self) void {\n")?
+        ok = if x.kind == index.K_ENUM {
+            enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
+        } else {
+            struct_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
+        }
+        add(&mut bodies, ind)?
+        add(&mut bodies, "    }\n")?
+        inner.deinit()
+        oom(cuts.push(bodies.len()))?
+        oom(ats.push(line_start(text, close)))?
     }
-    add(&mut body, ind)?
-    add(&mut body, "    }\n")?
     if ok {
         var title = List(u8).init(acts.buf.alloc)
         errdefer title.deinit()
-        add(&mut title, "Generate `deinit` for `")?
-        add(&mut title, ix.name(t))?
-        add(&mut title, "`")?
+        add(&mut title, "Generate `deinit` for ")?
+        var j: usize = 0
+        for u in pending.as_slice() {
+            if j > 0 { add(&mut title, if j +% 1 == pending.len() { " and " } else { ", " })? }
+            add(&mut title, "`")?
+            add(&mut title, ix.name(u))?
+            add(&mut title, "`")?
+            j = j +% 1
+        }
         add(&mut title, extra)?
         let kind = if diag == NONE { ActionKind.Generate } else { ActionKind.QuickFix }
         acts.begin(kind, title.as_slice(), diag)?
         title.deinit()
-        let at = line_start(text, close)
-        acts.edit(at, at, body.as_slice())?
+        var from: usize = 0
+        j = 0
+        while j < cuts.len() {
+            let to = at_usize(cuts.as_slice(), j)
+            let off = at(ats.as_slice(), j)
+            acts.edit(off, off, bodies.as_slice().slice(from, to) ?? "")?
+            from = to
+            j = j +% 1
+        }
     }
-    inner.deinit()
-    body.deinit()
-    fs.deinit()
+    pending.deinit()
+    bodies.deinit()
+    cuts.deinit()
+    ats.deinit()
     Ok(ok)
 }
 
-/// The linear struct def whose declaration holds `[lo, hi]` and has no
+/// The linear type def whose declaration holds `[lo, hi]` and has no
 /// release method (NONE: none).
-fn struct_without_release(an: &Analysis, ix: &Index, lo: u32, hi: u32) Abort!u32 {
+fn type_without_release(an: &Analysis, ix: &Index, lo: u32, hi: u32) Abort!u32 {
     var d: u32 = 0
     var found = NONE
     for x in ix.defs.as_slice() {
-        if x.kind == index.K_STRUCT and x.file == ix.file and x.start <= lo and hi <= x.end {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and
+            x.file == ix.file and
+            x.start <= lo and
+            hi <= x.end {
             found = d
         }
         d = d +% 1
     }
-    if found == NONE or not own_linear_struct(an, ix, found) { return Ok(NONE) }
-    var rel = List(u32).init(ix.pool.alloc)
-    errdefer rel.deinit()
-    release_methods(an, ix, found, &mut rel)?
-    let has = rel.len() > 0
-    rel.deinit()
-    Ok(if has { NONE } else { found })
+    Ok(if needs_deinit(an, ix, found)? { found } else { NONE })
 }
 
 // ---------------------------------------------------------------------------
@@ -456,28 +701,41 @@ fn l001_fixes(an: &Analysis, text: []u8, id: u32, d: u32, acts: &mut Actions) Ab
     let td = value_type_def(an, ix, d)
     var rel = List(u32).init(acts.buf.alloc)
     errdefer rel.deinit()
-    release_methods(an, ix, td, &mut rel)?
+    release_methods(an, ix, td, false, &mut rel)?
     var line = List(u8).init(acts.buf.alloc)
     errdefer line.deinit()
     var title = List(u8).init(acts.buf.alloc)
     errdefer title.deinit()
     // After the `let` / `var`; for a parameter, first in the function's body.
     let param = x.kind == index.K_PARAM
-    if param and byte(text, x.vis_from as usize) != 123 { return clean3(rel, line, title) }
-    let at = if param { x.vis_from +% 1 } else { x.end }
+    if param and byte(text, x.vis_from as usize) != LBRACE { return free_lists(rel, line, title) }
+    let after = if param { x.vis_from +% 1 } else { x.end }
+    // The `defer` goes on its own line: after a trailing comment, and not at all
+    // when code follows on the line (a one-line block).
+    let insert_at = match line_rest_end(text, after) {
+        Some(e) => e,
+        None => return free_lists(rel, line, title),
+    }
     let ind = indent_at(text, if param { x.vis_from } else { x.start })
     var generated = false
-    if rel.len() == 0 and td != NONE and own_linear_struct(an, ix, td) {
+    // A type of the document whose only releases are fallible: no fix yet (D-1861).
+    if rel.len() == 0 and td != NONE and not needs_deinit(an, ix, td)? {
+        return free_lists(rel, line, title)
+    }
+    if rel.len() == 0 and needs_deinit(an, ix, td)? {
         // The type has no release method yet: generate it, and the `defer`.
         title.clear()
         add(&mut title, " and add `defer ")?
         add(&mut title, name)?
         add(&mut title, ".deinit()`")?
         generated = gen_deinit(an, ix, text, td, title.as_slice(), id, acts)?
-        if not generated { return clean3(rel, line, title) }
+        if not generated { return free_lists(rel, line, title) }
     }
     var k: usize = 0
-    let n: usize = if generated or rel.len() == 0 { 1 } else { rel.len() }
+    // `deinit` when the type has one (another by-value `void` method, `send`, is
+    // rarely the release meant); else one action per release method.
+    let has_deinit = match rel.get(0) { Some(m) => eq(ix.name(*m), "deinit"), None => false }
+    let n: usize = if generated or rel.len() == 0 or has_deinit { 1 } else { rel.len() }
     while k < n {
         let m = match rel.get(k) { Some(m) => ix.name(*m), None => "deinit" }
         line.clear()
@@ -498,13 +756,14 @@ fn l001_fixes(an: &Analysis, text: []u8, id: u32, d: u32, acts: &mut Actions) Ab
             add(&mut title, "()`")?
             acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
         }
-        acts.edit(at, at, line.as_slice())?
+        acts.edit(insert_at, insert_at, line.as_slice())?
         k = k +% 1
     }
-    clean3(rel, line, title)
+    free_lists(rel, line, title)
 }
 
-fn clean3(a: List(u32), b: List(u8), c: List(u8)) Abort!void {
+// Frees l001_fixes' lists (charmc's seed has no `defer <call>` yet).
+fn free_lists(a: List(u32), b: List(u8), c: List(u8)) Abort!void {
     a.deinit()
     b.deinit()
     c.deinit()
@@ -676,8 +935,15 @@ fn put_action(
     add(out, "]}}}")
 }
 
+fn has_value(xs: []u32, x: u32) bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
 /// The candidate actions for `[lo, hi]` of document `an`.
 fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    var done = List(u32).init(acts.buf.alloc)
+    errdefer done.deinit()
     let n = an.ds.len()
     let upto = if an.upto != 0xffffffff { u32_of(an.upto) } else { n }
     var i: u32 = 0
@@ -695,9 +961,14 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
             Some(x) => x.start <= hi and x.end >= lo,
             None => false,
         }
-        if at_exit or at_binding { l001_fixes(an, text, id, v, acts)? }
+        if (at_exit or at_binding) and not has_value(done.as_slice(), v) {
+            // One set of fixes per value, however many exits miss its release.
+            oom(done.push(v))?
+            l001_fixes(an, text, id, v, acts)?
+        }
     }
-    let t = struct_without_release(an, &an.ix, lo, hi)?
+    done.deinit()
+    let t = type_without_release(an, &an.ix, lo, hi)?
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
     Ok()
 }
@@ -747,7 +1018,8 @@ pub fn on_code_action(
     var k: usize = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
-        oom(ok.push(passes(env, s, i, before.as_slice(), &acts, &a, text)?))?
+        let checked = k < MAX_CHECKED and passes(env, s, i, before.as_slice(), &acts, &a, text)?
+        oom(ok.push(checked))?
         k = k +% 1
     }
     k = 0

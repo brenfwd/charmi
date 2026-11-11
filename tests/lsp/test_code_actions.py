@@ -15,6 +15,7 @@ from tests.lsp.lsp_client import LspClient, offset_to_pos, pos_to_offset, uri_fo
 
 PROGRAM = """\
 import std.collections.List
+import std.sync.Mutex
 
 const Conn = linear struct {
     fd: i32,
@@ -35,6 +36,10 @@ const Session = linear struct {
 
 const Bag = linear struct {
     items: List(Buf),
+}
+
+const Guarded = linear struct {
+    lock: Mutex(Buf),
 }
 
 fn open(fd: i32) Conn { Conn { fd: fd } }
@@ -170,9 +175,15 @@ class CodeActionTest(unittest.TestCase):
     def test_no_generator_where_a_release_exists(self):
         self.assertEqual(self.actions_at("const Buf", 6), [])
 
+    def test_a_list_of_non_disposable_values_is_drained(self):
+        acts = self.actions_at("const Bag", 6)
+        self.assertEqual(self.titles(acts), ["Generate `deinit` for `Bag`"])
+        text, _ = self.after(acts[0])
+        self.assertIn("        items.drain_each(Buf.deinit).free_empty()\n", text)
+
     def test_an_action_that_would_not_compile_is_not_offered(self):
-        # `List(Buf).deinit()` needs a disposable element type: the check rejects it.
-        self.assertEqual(self.actions_at("const Bag", 6), [])
+        # `Mutex(Buf).deinit()` needs a disposable `Buf`: the check rejects the generated body.
+        self.assertEqual(self.actions_at("const Guarded", 6), [])
 
 
 if __name__ == "__main__":
