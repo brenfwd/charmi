@@ -1379,7 +1379,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 
 ### Phase 12: The build tool
 
-A first-party build tool as pleasant as Cargo (user request 2026-11-10; an independent review folded in, decisions D-2001). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), caches that never change what a command reports (8.7), and no code from a dependency running at build time. The first measure of success is latency: an unchanged `check` or `build` reuses the whole compile, and an edited one re-checks only what changed. It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes, reserved numbers and the defaults chosen for the user's questions (the tool's name, minimal version selection, registry hosting): `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
+A first-party build tool as pleasant as Cargo (user request 2026-11-10; an independent review folded in, decisions D-2001). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), caches that never change what a command reports (8.7), and no code from a dependency running at build time. The first measure of success is latency: an unchanged `check` or `build` reuses the whole compile, and an edited one re-checks only what changed. It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes, reserved numbers and the defaults chosen for the user's questions (the tool's name; v0 is Go-style git dependencies with no registry, D-2004): `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
 
 - [ ] 12a. Build cache I: the `obj` and `build` namespaces of 8.7 in `charmc` (whole compiles and objects reused while every input is unchanged), `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
 - [ ] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
@@ -1387,9 +1387,10 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, `--release`, `-O1`, `-O3`) instead of flags.
 - [ ] 12e. Workspaces: several packages with one lock, one cache and one build directory.
 - [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
-- [ ] 12g. Package ids (reverse DNS, `[package] id`) used through short local names, minimal version selection, registry dependencies from a static index, `outdated`, `vendor`, `--locked`.
+- [ ] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, the repository URL as identity (reverse-DNS form for flags and audit) used through short local names, `vendor`, `--locked`.
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
 - [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
-- [ ] 12j. `charmi doc`: static HTML documentation from doc comments, examples run as tests.
-- [ ] 12k. `publish` (one command after `charmi login`; nothing to configure before it) with a public-API diff that enforces semver, keyless signatures, `install`.
-- [ ] 12l. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
+- [ ] 12j. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
+- [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests.
+
+A registry, publishing, signing and side-by-side major versions come after Phase 12 (`docs/future.md` "Registry, publishing and signing"; D-2004).

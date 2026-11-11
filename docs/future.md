@@ -98,67 +98,40 @@ Pieces:
   the old seed cannot compile; CI checks it rebuilds bit-for-bit from the commit it records.
 Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility".
 
-## A better package management system (user 2026-11-07: future work)
+## Registry, publishing and signing (user 2026-11-07, 2026-11-11: future work)
 
-Planned as Phase 12 (spec §11, docs/checklists/phase12-build-tool.md, slices 12d-12g and 12j), 2026-11-10.
+**Status (user decision 2026-11-11, D-2004).**  Phase 12's v0 is Go-style: dependencies are git repositories (or
+paths), versions are semver git tags, minimal version selection picks one version per package, `charmi.lock` pins
+commit and content hash, `charmi vendor` copies everything into the tree, private repositories use git's own
+authentication, and there is no registry and no server (docs/checklists/phase12-build-tool.md, slices 12c and 12g).
+What the 2026-11-07 entry asked for and v0 delivers: everyday commands (`add`, `remove`, `update`, `tree`, `vendor`,
+`new` / `init`), version resolution across the graph (MVS over tags instead of first-source-wins and `D008`),
+workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 
-Today's system (spec 7.6, Phase 7a/7b) is deliberately minimal: dependencies by `path` or `git` URL with a `rev`, `tag`
-or `branch`, `charmi.lock` pinning commits and content hashes, a read-only hash-checked package cache, `fetch` /
-`update`, and builds that never touch the network. It has no version resolution: `version = "1.2"` is only checked
-against the one source a build picks (breadth first, the root's direct entries win, any other conflict is `D008`).
-Gaps a better system should close:
-
-- **Version resolution.** Semver ranges across the whole graph, solved once into `charmi.lock` (a SAT/PubGrub-style
-  solver with good conflict explanations, in the user's terms: which packages want which ranges), instead of
-  first-source-wins plus `D008`.
-- **A registry.** Publish, search and fetch by name and version (`http = "1.2"` with no URL); immutable releases,
-  yanking, checksums in an index, private and mirror registries, and `--offline` from a local mirror. Git and path
-  sources stay.
-- **Everyday commands.** `charmi add NAME[@VER]`, `remove`, `update --precise`, `tree` (why is this package here),
-  `outdated`, `vendor` (copy every dependency into the tree for hermetic builds), `publish`, `new` / `init`.
-- **Workspaces.** Several packages in one repository sharing one lock and one cache, building and testing together.
-- **Build features.** Optional dependencies and feature flags in `charmi.toml`, kept additive and visible in the lock,
-  so a package can offer optional parts (TLS, compression) without forking.
-- **Supply-chain checks.** Signed releases or a transparency log, `audit` flagging dependencies that use `unsafe`,
-  `extern` or `@link` (it already lists the program's own unsafe surface) and known-vulnerable versions, and lock
-  diffs that show new transitive packages.
-- **Prebuilt packages** come later, through `.charmi.meta` (above).
+- **A registry.**  Hosting (an index of small files keyed by package id, immutable archives addressed by content
+  hash, the domain, a publish service, the transparency log below), its policy (names, yanking, takedowns), private
+  and mirror registries, `--offline` from a mirror.  Git and path sources stay.
+- **`charmi publish` / `install`.**  Publishing from a clean checkout after `charmi test`; the compiler's public-API
+  diff refusing a breaking change under a minor version bump; `install` / `uninstall` of a package's binaries.
+- **Identity beyond the repository URL.**  In v0 a package's identity is its repository URL, mapped mechanically to
+  the reverse-DNS convention (`github.com/foo/bar` is `com.github.foo.bar`, D-2004); a registry adds `[package] id`
+  ownership: namespace verification for a domain (`charmi namespace verify com.foo`, a DNS TXT record) and
+  `io.github.<user>.*` through the GitHub account (D-2002, D-2003).
+- **A checksum database or module proxy** (Go's sum.golang.org / proxy.golang.org): v0 trusts on first use
+  knowingly (a warning when a tag's content differs from a hash seen before); a transparency-backed checksum
+  database makes the first use trustworthy too.
+- **Side-by-side major versions** (Go's `/vN` module paths): v0 allows one major version of a package per build and
+  names who wants which when two are asked for.
+- **Supply-chain checks.**  `audit` flagging dependencies that use `unsafe`, `extern` or `@link` (it already lists the
+  program's own unsafe surface) and known-vulnerable versions, and lock diffs that show new transitive packages.
+- **Prebuilt packages**, through `.charmi.meta` (above).
 
 Constraints to keep: builds stay offline and reproducible from `charmi.lock` and the cache; a dependency still cannot
-see the root's modules or its other dependencies; one copy of each package per build unless a design for multiple
-major versions proves worth its cost. Compare Cargo (the closest model: lock, registry, features, workspaces), Go
-modules (minimal version selection: simple, reproducible, no solver), Zig's `build.zig.zon` (URL + hash, no registry)
-and Swift Package Manager. Choosing between a PubGrub-style solver and minimal version selection is the first decision.
+see the root's modules or its other dependencies; ad hoc projects need no id, key or account (D-2003).  Compare Cargo
+(crates.io), Go modules (the proxy and the checksum database), Zig's `build.zig.zon` (URL + hash, no registry),
+SwiftPM, Maven Central (namespace verification).
 
-## An HTML documentation generator (user 2026-11-10: future work)
-
-Planned as Phase 12 slice 12h (docs/checklists/phase12-build-tool.md), 2026-11-10.
-
-`///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
-documentation. A `charmc doc` command (a tool in the style of `charmc fmt` and `charmc audit`, written in Charmi on
-top of the compiler's own parse and type information) should produce a static HTML site:
-
-- **Per package and module.** An index of modules, then one page per module listing its public items (functions,
-  types, constants, interfaces, macros) with signatures printed as the compiler prints types, and the doc comment
-  rendered as Markdown. Private items are left out unless `--private` is given.
-- **Cross-links.** Types in signatures and `[`name`]` references in doc comments link to the item's page, including
-  items of dependencies and of `std`; a reference that resolves to nothing is a warning, not a silent dead link.
-- **Examples that are tests.** Fenced code blocks in doc comments are compiled and run by `charmc test` (or
-  `charmc doc --check`), so examples cannot rot; a block can be marked to be shown only.
-- **Search.** A client-side index (a small JSON file and a few lines of script, no server), plus a source view that
-  links each item to its definition line.
-- **Language-specific facts.** Show what readers need and other generators omit: which parameters are linear (must be
-  released), which errors a function returns (the inferred error set, spec 5), whether it allocates (takes an
-  `Allocator`), whether it is `unsafe`, and the `@comptime` parameters.
-- **Reproducible and offline.** The output is a pure function of the sources and `charmi.lock` (deterministic, no
-  network, no timestamps), so a docs build can be checked in CI and diffed; the std reference (docs/std.md) can
-  then be generated from the source instead of written by hand.
-
-Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
-field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
-`zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
-
-## Package and binary signing without a CA (user 2026-11-11: future work)
+### Package and binary signing without a CA (user 2026-11-11: future work)
 
 Packages are identified by reverse-DNS ids (`com.foo.example`, Phase 12).  Signing should prove "whoever controlled
 foo.com at the time of publishing signed this", with no certificate authority, and keep proving it after the domain
@@ -206,3 +179,31 @@ Compare Sigstore (cosign, Rekor, Fulcio: OIDC identity, short-lived certs), Go's
 transparency without publisher signatures), TUF (role keys, freshness), and Maven Central (PGP plus namespace
 verification by DNS TXT).  The first decision: whether the log is run by the registry (simple) or is an independent
 service with witnesses from day one (stronger, more to operate).
+
+## An HTML documentation generator (user 2026-11-10: future work)
+
+Planned as Phase 12 slice 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.
+
+`///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
+documentation. A `charmc doc` command (a tool in the style of `charmc fmt` and `charmc audit`, written in Charmi on
+top of the compiler's own parse and type information) should produce a static HTML site:
+
+- **Per package and module.** An index of modules, then one page per module listing its public items (functions,
+  types, constants, interfaces, macros) with signatures printed as the compiler prints types, and the doc comment
+  rendered as Markdown. Private items are left out unless `--private` is given.
+- **Cross-links.** Types in signatures and `[`name`]` references in doc comments link to the item's page, including
+  items of dependencies and of `std`; a reference that resolves to nothing is a warning, not a silent dead link.
+- **Examples that are tests.** Fenced code blocks in doc comments are compiled and run by `charmc test` (or
+  `charmc doc --check`), so examples cannot rot; a block can be marked to be shown only.
+- **Search.** A client-side index (a small JSON file and a few lines of script, no server), plus a source view that
+  links each item to its definition line.
+- **Language-specific facts.** Show what readers need and other generators omit: which parameters are linear (must be
+  released), which errors a function returns (the inferred error set, spec 5), whether it allocates (takes an
+  `Allocator`), whether it is `unsafe`, and the `@comptime` parameters.
+- **Reproducible and offline.** The output is a pure function of the sources and `charmi.lock` (deterministic, no
+  network, no timestamps), so a docs build can be checked in CI and diffed; the std reference (docs/std.md) can
+  then be generated from the source instead of written by hand.
+
+Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
+field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
+`zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
