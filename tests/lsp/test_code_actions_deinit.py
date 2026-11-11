@@ -119,7 +119,9 @@ class GeneratedDeinitTest(unittest.TestCase):
 
     def test_enum_alone(self):
         acts = self.actions_at("const Shape", 6)
-        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Shape`"])
+        # (the file-wide action is offered beside it: Msg, Shape and Session all lack a release)
+        self.assertEqual([a["title"] for a in acts],
+                         ["Generate `deinit` for `Shape`", "Generate `deinit` for every linear type in this file"])
         text, errors = self.after(acts[0])
         self.assertEqual(errors, [])
         self.assertIn(SHAPE_DEINIT, text)
