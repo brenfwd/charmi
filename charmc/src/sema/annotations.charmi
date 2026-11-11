@@ -9,18 +9,27 @@ import ast
 import ast.Attribute
 import ast.Kind
 import ct.value.Value
+import diagnostics
 import diagnostics.Abort
 import diagnostics.Span
 import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
 import ids
 import ids.TypeId
+import reflect as rf
 import sema.body.BodyChecker
 import sema.coerce
 import sema.core
 import sema.ct_state.Annotation
 import sema.expr
+import sema.fnbody
 import sema.helpers
 import sema.items
+import sema.layout_checks
+import sema.macro_body
+import sema.methods
 import sema.sigb
 import sema.state
 import sema.state.Checker
@@ -28,6 +37,9 @@ import sema.state.CtVal
 import sema.state.say
 import sema.state.take
 import sema.state.txt
+import sema.untaken
+import sema.variants
+import std.collections.List
 import types
 
 /// Where an annotation is written: on a field of `owner` or on the type.
@@ -83,8 +95,12 @@ fn compiler_attr_on_field(ck: &mut Checker, a: Attribute, sp: Span) Abort!void {
 /// The annotation `a`: its type, its struct literal, its value.
 fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
     let name_node = ck.ast.add(sp, Kind.Name(ast.Name { ident: a.name, hygiene: place.hygiene }))?
+    let first = ck.ds.len()
     let ann = sigb.eval_type_in(ck, name_node, ids.NONE, place.env)?
-    if core.is_err(ann) { return Ok() }
+    if core.is_err(ann) {
+        help_unknown(ck, a, first)?
+        return Ok()
+    }
     let st = match ck.ts.struct_of(ann) {
         Some(s) => s,
         None => {
@@ -151,6 +167,7 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
             )
         }
     }
+    if not required_given(ck, a, sp, ann, first_field)? { return Ok() }
     let lit = struct_literal(ck, a, sp, name_node, ann, first_field)?
     let value = evaluate(ck, lit, ann, sp, place)? ?? return Ok()
     let name_start = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
@@ -165,6 +182,108 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
         value: value,
         span: sp,
     })?
+    Ok()
+}
+
+/// The help of an N001 for an annotation name reported since diagnostic
+/// `first`: what an annotation is, and the compiler's own attributes (a
+/// misspelled `@inline` lands here).
+fn help_unknown(ck: &mut Checker, a: Attribute, first: u32) Abort!void {
+    var i = first
+    while i < ck.ds.len() {
+        let id = ck.ds.item(i)
+        i = i +% 1
+        let d = *(ck.ds.get(id) ?? continue)
+        if &d.code != "N001" or d.has_help { continue }
+        say(ck, "`@")?
+        state.say_sym(ck, a.name)?
+        say(
+            ck,
+            "` is neither a compiler attribute nor an annotation type in scope: declare `pub const ",
+        )?
+        state.say_sym(ck, a.name)?
+        say(ck, " = struct { .. }` or import the module that does; ")?
+        say_compiler_attrs(ck)?
+        say(ck, " (decisions D-1760)")?
+        let h = take(ck)?
+        ck.ds.set_help(id, h)
+    }
+    Ok()
+}
+
+/// "the compiler's own attributes are `@link`, .." from `ast.KNOWN_ATTRS`
+/// (one list for the parser, sema and the LSP).
+pub fn say_compiler_attrs(ck: &mut Checker) Abort!void {
+    say(ck, "the compiler's own attributes are ")?
+    var k: usize = 0
+    for name in &ast.KNOWN_ATTRS {
+        if k > 0 { say(ck, if k +% 1 == ast.KNOWN_ATTRS.len { " and " } else { ", " })? }
+        say(ck, "`@")?
+        say(ck, name)?
+        say(ck, "`")?
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// Every field of the annotation type `ann` that is neither `?T` nor `bool`
+/// is given; T008 with a help naming the missing fields otherwise (the
+/// struct literal's own T008 would not say how to write an annotation).
+fn required_given(
+    ck: &mut Checker,
+    a: Attribute,
+    sp: Span,
+    ann: TypeId,
+    first_field: ?ast.Sym,
+) Abort!bool {
+    let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
+    var missing = List(ast.Sym).init(ck.alloc)
+    defer missing.deinit()
+    var i: usize = 0
+    while i < n_fields {
+        let f = *((ck.ts.struct_of(ann) ?? return Err(Abort.Internal)).fields.get(i)
+            ?? return Err(Abort.Internal))
+        i = i +% 1
+        let fname = ck.ast.intern(ck.ts.text(f.name))?
+        if is_given(ck, a, fname, first_field) { continue }
+        if types.is_option(&ck.ts, f.ty) or f.ty == types.BOOL { continue }
+        missing.push(fname)?
+    }
+    if missing.len() == 0 { return Ok(true) }
+    say(ck, "`@")?
+    state.say_sym(ck, a.name)?
+    say(ck, if missing.len() == 1 { "` needs the field " } else { "` needs the fields " })?
+    say_names(ck, missing.as_slice())?
+    let msg = take(ck)?
+    let l = txt(ck, "missing a value")?
+    say(ck, "write `@")?
+    state.say_sym(ck, a.name)?
+    say(ck, "(")?
+    var k: usize = 0
+    for m in missing.as_slice() {
+        if k > 0 { say(ck, ", ")? }
+        state.say_sym(ck, m)?
+        say(ck, " = ..")?
+        k = k +% 1
+    }
+    say(
+        ck,
+        ")`; one positional argument fills the first field, and only `?T` and `bool` fields may be left out (decisions D-1760)",
+    )?
+    let h = take(ck)?
+    state.error_full(ck, "T008", msg, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(h))?
+    Ok(false)
+}
+
+fn say_names(ck: &mut Checker, names: []ast.Sym) Abort!void {
+    var k: usize = 0
+    for m in names {
+        if k > 0 { say(ck, ", ")? }
+        say(ck, "`")?
+        state.say_sym(ck, m)?
+        say(ck, "`")?
+        k = k +% 1
+    }
     Ok()
 }
 
@@ -276,4 +395,199 @@ fn evaluate_in(
         CtVal.V(v) => Ok(Some(v)),
         _ => Ok(None),
     }
+}
+
+/// `base.annotation(A)` where `base` is a `T.fields` row: the row sugar,
+/// else None.  `base` is checked as comptime code (a row exists only at
+/// compile time, D-144) when it is a plain path such as `f` or
+/// `T.fields[0]`, whose check has no effects, so a `base` that is no row is
+/// checked again as usual.
+pub fn row_annotation_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: u32,
+    base: u32,
+    name: Text,
+) Abort!?ExprId {
+    let exact = ck.ds.get_text(name) == "annotation"
+    let near = not exact and near_annotation(ck.ds.get_text(name))
+    if not (exact or near) or not plain_path(ck, ast.NodeId { i: base }) {
+        return Ok(None)
+    }
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let row = coerce.check_expr(ck, bc, base, None)
+    expr.leave_ct_region(bc, saved)
+    let row = row?
+    let is_row = ck.rb.field != ids.NONE and coerce.hty(ck, row) == ck.rb.field
+    if ck.ds.error_count() == errors_before and is_row {
+        if near { return Ok(Some(misspelled_row_method(ck, bc, e, name)?)) }
+        return Ok(Some(check_row_annotation(ck, bc, e, row)?))
+    }
+    while ck.ds.len() > first {
+        let id = ck.ds.item(first)
+        diagnostics.forget_seen(&mut ck.ds, id)
+        ck.ds.remove_at(first)
+    }
+    Ok(None)
+}
+
+/// `name` is one or two edits away from `annotation` (a likely typo of the
+/// row sugar, which would otherwise read as a run-time use of the row).
+fn near_annotation(name: []u8) bool {
+    let want = "annotation"
+    if name.len +% 2 < want.len or name.len > want.len +% 2 { return false }
+    // Edits counted as the bytes outside the longest common prefix and
+    // suffix: exact for one substitution, insertion or deletion, and for two
+    // such edits next to each other.
+    var pre: usize = 0
+    while pre < name.len and pre < want.len and byte_at(name, pre) == byte_at(want, pre) {
+        pre = pre +% 1
+    }
+    var suf: usize = 0
+    while suf < name.len -% pre and
+        suf < want.len -% pre and
+        byte_at(name, name.len -% 1 -% suf) == byte_at(want, want.len -% 1 -% suf) {
+        suf = suf +% 1
+    }
+    let left = name.len -% pre -% suf
+    let right = want.len -% pre -% suf
+    (if left > right { left } else { right }) <= 2
+}
+
+/// `s[i]`, or 0 past the end.
+fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? &0u8) }
+
+/// N003 for `f.annotaton(A)` on a `T.fields` row.
+fn misspelled_row_method(ck: &mut Checker, bc: &mut BodyChecker, e: u32, name: Text) Abort!ExprId {
+    let c = methods.mcall(ck, e)
+    say(ck, "no method `")?
+    state.say_text(ck, name)?
+    say(ck, "` on a `Field` row")?
+    let msg = take(ck)?
+    let l = txt(ck, "unknown method")?
+    let h = txt(
+        ck,
+        "did you mean `f.annotation(A)`? It reads the annotation of type `A` on this field (decisions D-1760)",
+    )?
+    state.error_full(
+        ck,
+        "N003",
+        msg,
+        Some(c.name_span),
+        l,
+        &expr.NO_LABELS,
+        &expr.NO_NOTES,
+        Some(h),
+    )?
+    variants.infer_unused_args(ck, bc, c.args)?
+    expr.err_expr(ck, c.span)
+}
+
+/// `e` is a name, or a field or an index (a literal or a name) of a plain
+/// path.
+fn plain_path(ck: &Checker, e: ast.NodeId) bool {
+    var cur = e
+    loop {
+        let n = ck.ast.get(cur) ?? return false
+        match n.kind {
+            Kind.Name(_) => return true,
+            Kind.Paren(p) => { cur = p.inner },
+            Kind.Field(f) => { cur = f.base },
+            Kind.Index(x) => {
+                let simple = match ck.ast.get(x.index) {
+                    Some(k) => match k.kind {
+                        Kind.IntLit(_) => true,
+                        Kind.Name(_) => true,
+                        _ => false,
+                    },
+                    None => false,
+                }
+                if not simple { return false }
+                cur = x.base
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The row sugar `f.annotation(A)` on a `T.fields` row `row` (D-1760):
+/// `std.meta.annotation.of_field(f.owner, f.name, A)`, a `?A` evaluated at
+/// compile time wherever it is written.
+pub fn check_row_annotation(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: u32,
+    row: ExprId,
+) Abort!ExprId {
+    let c = methods.mcall(ck, e)
+    if c.args.len != 1 {
+        say(ck, "`annotation` takes one argument (the annotation type) but ")?
+        state.say_u64(ck, c.args.len as u64)?
+        say(ck, if c.args.len == 1 { " was" } else { " were" })?
+        say(ck, " given")?
+        let msg = take(ck)?
+        let l = txt(ck, "expected `f.annotation(A)`")?
+        let h = txt(
+            ck,
+            "pass the annotation type: `f.annotation(json)` is a `?json` (decisions D-1760)",
+        )?
+        state.error_full(
+            ck,
+            "T002",
+            msg,
+            Some(c.span),
+            l,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(h),
+        )?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    let a = ast.NodeId { i: variants.arg(ck, c.args, 0) }
+    let ann = fnbody.eval_type(ck, bc, a)?
+    if core.is_err(ann) { return expr.err_expr(ck, c.span) }
+    let ret = layout_checks.option_of(ck, ann)?
+    let in_ct = expr.in_comptime(bc)
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let owner = ck.hir.add_expr(types.TYPE, c.span, HExprKind.Field(hir.HField {
+        base: row,
+        index: rf.FIELD_COL_OWNER,
+        name: txt(ck, "owner")?
+    }))?
+    let name_ty = ck.ts.slice(types.U8, false)?
+    let name = ck.hir.add_expr(name_ty, c.span, HExprKind.Field(hir.HField {
+        base: row,
+        index: rf.FIELD_COL_NAME,
+        name: txt(ck, "name")?
+    }))?
+    let tv = ck.hir.add_expr(types.TYPE, c.span, HExprKind.TypeValue(hir.HTypeValue {
+        value: ann
+    }))?
+    let run = ck.hir.run(&[owner, name, tv])?
+    let op = txt(ck, "meta.annotation.of_field")?
+    let ctx = macro_body.hygiene_ctx(ck, bc)
+    let call = ck.hir.add_expr(ret, c.span, HExprKind.Meta(hir.HMeta {
+        op: op,
+        args: run,
+        kind: diagnostics.EMPTY,
+        ctx: ctx
+    }))?
+    expr.leave_ct_region(bc, saved)
+    if in_ct { return Ok(call) }
+    let res = untaken.finish_comptime(
+        ck,
+        call,
+        first,
+        errors_before,
+        c.span,
+        "evaluating this annotation",
+    )?
+    if not res.ok { return expr.err_expr(ck, c.span) }
+    untaken.runtime_value_hir(ck, bc, res, c.span, "the annotation")
 }

@@ -699,3 +699,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (bootstrap/wasm_bootstrap.sh "links"; today charmc-seed-41), so links are still cut.  Repro: build the seed at
   charmc-seed-41 (`git worktree add W charmc-seed-41`, `CHARMC=<that link's charmc> uv run python
   tools/wasm_seed.py` in W), copy bootstrap/charmc.wasm.{gz,txt} here, `sh bootstrap/wasm_bootstrap.sh --stop-after 0`.
+
+### Annotations and `build` follow-ups (phase 11q unit 2, 2026-11-11; D-1760 "Reviews of unit 2")
+- `build(P, ..)` cannot drop the linear fields it built when a later field's value fails (`?`): L001, exactly as a
+  hand-written literal (tests/reject/l001_build_linear_partial.charmi).  Decoders with linear fields keep
+  errdefer-guarded locals.  Fix: `build` reads fields into hidden locals with an `errdefer` that disposes each
+  (`mem.dispose`) when a later one fails; owner: 11q unit 5 (Minecraft migration, which needs it for `gen_decode`).
+- `f.annotation(A)` / `of_field` accept any struct `A`, also one never used as an annotation: a typo of `json` for an
+  unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
+- T008 for an unknown annotation argument (`@json(nme = ..)`) has no "did you mean `name`" (nor does any struct
+  literal's T008).
