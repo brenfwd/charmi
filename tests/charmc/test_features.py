@@ -188,6 +188,16 @@ class DependencyTests(FeatureTest):
                        self.main_using_util())
         self.assertEqual(self.run_ok(pkg), "fast\nquiet\n")
 
+    def test_dev_dependency_features(self) -> None:
+        """A dev-dependency gets its default features in the package's tests."""
+        self.util('["loud"]')
+        pkg = self.app(APP_TOML + '\n[dev-dependencies]\nutil = { path = "../util" }\n')
+        self.write("app/tests/word_test.charmi", 'import std.testing\nimport util\n\n'
+                   'test "loud" {\n    testing.expect(util.word() == "LOUD")?\n}\n')
+        r = self.charmi("test", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 passed", r.stdout)
+
     def test_unknown_feature_of_a_dependency(self) -> None:
         self.util()
         pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", features = ["lowd"] }\n',
@@ -196,6 +206,25 @@ class DependencyTests(FeatureTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
         self.assertIn("= help: did you mean `loud`?  features are: loud\n", r.stderr)
+
+    def test_requests_checked_when_off(self) -> None:
+        """A typo in an optional dependency's `features` shows before a feature turns it on."""
+        self.util()
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true, features = ["lowd"] }\n'
+        pkg = self.app(toml)
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+
+    def test_bare_dependency_name_in_a_feature(self) -> None:
+        self.util()
+        pkg = self.app(APP_TOML.replace('tls = []', 'tls = ["util"]') +
+                       '\n[dependencies]\nutil = { path = "../util", optional = true }\n')
+        r = self.charmi("check", cwd=pkg)
+        self.assertIn("error[D015]: feature `tls` turns on `util`, which `charmi.toml` does not declare\n", r.stderr)
+        self.assertIn('= help: `util` is a dependency: write `"dep:util"` to turn it on (it needs `optional = true`)\n',
+                      r.stderr)
 
     def test_optional_dependency_turned_on(self) -> None:
         self.util()

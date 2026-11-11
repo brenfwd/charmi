@@ -798,3 +798,25 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
   inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
   instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).
+
+## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
+
+- **`[options]` and `std.build.option(T, "name")`** (checklist items 2, 6): typed per-build values with a default in
+  the manifest, `--option NAME=VALUE` (spelling to decide), `error: option `max_players` is not declared in
+  charmi.toml` + `= help: add it under [options]`; the build cache keys the values.  The intrinsic needs a type
+  argument (`comptime T: type`), unlike `build.feature`.
+- **`std.build.profile()`** exposes the profile's settings (opt level, debug), not its name (D-2043): the cache keys
+  settings (12d), so a name would split entries for nothing.
+- **A disabled optional dependency is still mounted** (unit 1 resolves and fetches it like any dependency; only its
+  features depend on `dep:`).  Planned rule (D-2047, unit 2): its `import` resolves, but every use outside an untaken
+  `comptime if build.feature(..)` branch is an error naming the feature that turns it on; no `@cfg` needed.  This is
+  what makes a feature able to drop a dependency (and, for examples/minecraft, OpenSSL from an offline-only build).
+- **`charmi tree`** marks feature-gated edges (`http v1.4.2 (feature "tls")`) and `tree --features` lists each
+  package's set; **`charmi add NAME --optional` / `--features a,b`** (12c's editor); **`--features app/tls`** (a
+  member's or a dependency's feature on the command line); the language server's hover and completion of feature
+  names in `std.build.feature("..")` (the server reads manifests only for roots: a dependency's file needs its own
+  manifest read, about one TOML parse per package per analysis).
+- **Weak dependency features** (Cargo's `serde?/derive`, turn on a feature of an optional dependency only if something
+  else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
+- **A corpus case with `--features`** (tests/run sidecar): the harness has no per-case flags file for package
+  features; tests/charmc/test_features.py covers the behaviour (record: needs a harness change).

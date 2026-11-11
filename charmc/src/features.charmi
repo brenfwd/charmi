@@ -316,7 +316,11 @@ pub fn check_features(ds: &mut Diagnostics, m: &Manifest) Abort!void {
                 ds.push_text(m.path)?
                 ds.push("` does not declare")?
                 let mt = ds.since(mk)
-                let h = unknown_help(ds, m, item)?
+                let h = if find_dependency(ds, m, item).is_some() {
+                    dep_help(ds, item)?
+                } else {
+                    unknown_help(ds, m, item)?
+                }
                 report(ds, CODE, mt, f.span, "unknown feature", Some(h))?
             }
         }
@@ -351,6 +355,18 @@ pub fn check_features(ds: &mut Diagnostics, m: &Manifest) Abort!void {
         ds.close(id)?
     }
     Ok()
+}
+
+// The help for a feature item that names dependency `dname` without `dep:`
+// (Cargo's implicit features, which Charmi does not have: D-2042).
+fn dep_help(ds: &mut Diagnostics, dname: []u8) Abort!Text {
+    let mk = ds.mark()
+    ds.push("`")?
+    ds.push(dname)?
+    ds.push("` is a dependency: write `\"dep:")?
+    ds.push(dname)?
+    ds.push("\"` to turn it on (it needs `optional = true`)")?
+    Ok(ds.since(mk))
 }
 
 // `dep:NAME` in feature `fname`: NAME must be an optional dependency.
@@ -664,6 +680,7 @@ pub fn resolve(ds: &mut Diagnostics, sp: &mut SearchPath, sel: Selection) Abort!
             request_dependencies(ds, sp, &mut w, p)?
         }
     }
+    check_requests(ds, sp)?
     write_sets(ds, sp, &w)?
     Ok(ds.error_count() == before)
 }
@@ -709,25 +726,10 @@ fn select_root(
             enable(ds, sp, w, root, n)?
             continue
         }
-        let pname = package_name(ds, sp, root)?
-        let mk = ds.mark()
-        ds.push("package `")?
-        ds.push_text(pname)?
-        ds.push("` has no feature `")?
-        ds.push(n)?
-        ds.push("`")?
-        let mt = ds.since(mk)
-        let h = unknown_help(ds, m2, n)?
         // At the `[features]` header: where a new one is declared.
         let at_table = project.key_span(ds, m2.source, "features", "")
-        report(
-            ds,
-            CODE,
-            mt,
-            at_table,
-            if at_table.is_some() { "the features it declares" } else { "" },
-            Some(h),
-        )?
+        let label = if at_table.is_some() { "the features it declares" } else { "" }
+        no_such_feature(ds, sp, root, n, at_table, label)?
     }
     Ok()
 }
@@ -795,60 +797,124 @@ fn package_name(ds: &mut Diagnostics, sp: &SearchPath, pkg: u32) Abort!Text {
     }
 }
 
-// The requests of active package `p` to its dependencies.
+// The requests of active package `p` to its dependencies, and for the root
+// package also to its dev-dependencies (its tests are built with them).
 fn request_dependencies(ds: &mut Diagnostics, sp: &SearchPath, w: &mut Work, p: u32) Abort!void {
     let m = manifest_of(sp, p) ?? return Ok()
     let info = sp.pkg_info(p) ?? return Ok()
+    for d in m.dependencies.as_slice() { request(ds, sp, w, p, d, info.deps.as_slice())? }
+    if p != sp.root_pkg { return Ok() }
+    for d in m.dev_dependencies.as_slice() { request(ds, sp, w, p, d, info.dev_deps.as_slice())? }
+    Ok()
+}
+
+// Entry `d` of package `p` (`built`: `p`'s dependency packages): the
+// dependency is built (unless it is optional and no `dep:` turned it on)
+// with its `default` (unless `default-features = false`) and the features
+// `d` names.
+fn request(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    w: &mut Work,
+    p: u32,
+    d: DepSpec,
+    built: []u32,
+) Abort!void {
     var key = List(u8).init(ds.alloc())
     defer key.deinit()
     var items = List(u8).init(ds.alloc())
     defer items.deinit()
-    for d in m.dependencies.as_slice() {
-        copy(ds, d.name, &mut key)?
-        if d.optional {
-            items.clear()
-            put(&mut items, DEP_PREFIX)?
-            put(&mut items, key.as_slice())?
-            if not is_on(ds, w, p, items.as_slice()) { continue }
-        }
-        var q: ?u32 = None
-        for c in info.deps.as_slice() {
-            if sp.pkg_info(c) is Some(ci) and ds.get_text(ci.name) == key.as_slice() { q = Some(c) }
-        }
-        let dep = q ?? continue
-        if not is_active(w, dep) {
-            w.active.push(dep)?
-            w.changed = true
-        }
-        let dm = manifest_of(sp, dep) ?? continue
-        if d.default_features and find_feature(ds, dm, DEFAULT).is_some() {
-            enable(ds, sp, w, dep, DEFAULT)?
-        }
-        copy(ds, d.features, &mut items)?
-        var at: usize = 0
-        while next_item(items.as_slice(), &mut at) is Some(n) {
-            let dm2 = manifest_of(sp, dep) ?? break
-            if find_feature(ds, dm2, n).is_some() {
-                enable(ds, sp, w, dep, n)?
-                continue
-            }
-            if is_on(ds, w, dep, n) { continue }
-            // Reported once: mark it on so the next pass does not repeat it.
-            let t = ds.text(n)?
-            w.on.push(On { pkg: dep, name: t })?
-            let pname = package_name(ds, sp, dep)?
-            let mk = ds.mark()
-            ds.push("package `")?
-            ds.push_text(pname)?
-            ds.push("` has no feature `")?
-            ds.push(n)?
-            ds.push("`")?
-            let mt = ds.since(mk)
-            let h = unknown_help(ds, dm2, n)?
-            report(ds, CODE, mt, d.span, "asked for here", Some(h))?
+    copy(ds, d.name, &mut key)?
+    if d.optional {
+        put(&mut items, DEP_PREFIX)?
+        put(&mut items, key.as_slice())?
+        if not is_on(ds, w, p, items.as_slice()) { return Ok() }
+    }
+    let dep = dependency_package(ds, sp, d, built) ?? return Ok()
+    if not is_active(w, dep) {
+        w.active.push(dep)?
+        w.changed = true
+    }
+    let dm = manifest_of(sp, dep) ?? return Ok()
+    if d.default_features and find_feature(ds, dm, DEFAULT).is_some() {
+        enable(ds, sp, w, dep, DEFAULT)?
+    }
+    copy(ds, d.features, &mut items)?
+    var at: usize = 0
+    while next_item(items.as_slice(), &mut at) is Some(n) {
+        let dm2 = manifest_of(sp, dep) ?? break
+        if find_feature(ds, dm2, n).is_some() {
+            enable(ds, sp, w, dep, n)?
         }
     }
     Ok()
+}
+
+// Every dependency entry's `features = [..]` names features the dependency
+// declares, whether the entry is built or not (an optional dependency that
+// is off is checked too, so a typo shows before a feature turns it on).
+fn check_requests(ds: &mut Diagnostics, sp: &SearchPath) Abort!void {
+    var pkg: u32 = 0
+    while (pkg as usize) < sp.packages.len() {
+        let p = pkg
+        pkg = pkg +% 1
+        let m = manifest_of(sp, p) ?? continue
+        let info = sp.pkg_info(p) ?? continue
+        for d in m.dependencies.as_slice() { check_request(ds, sp, d, info.deps.as_slice())? }
+        if p != sp.root_pkg { continue }
+        for d in m.dev_dependencies.as_slice() {
+            check_request(ds, sp, d, info.dev_deps.as_slice())?
+        }
+    }
+    Ok()
+}
+
+// Entry `d`'s requested features against its package among `built`.
+fn check_request(ds: &mut Diagnostics, sp: &SearchPath, d: DepSpec, built: []u32) Abort!void {
+    if d.features.len == 0 { return Ok() }
+    let dep = dependency_package(ds, sp, d, built) ?? return Ok()
+    let dm = manifest_of(sp, dep) ?? return Ok()
+    var items = List(u8).init(ds.alloc())
+    defer items.deinit()
+    copy(ds, d.features, &mut items)?
+    var at: usize = 0
+    while next_item(items.as_slice(), &mut at) is Some(n) {
+        if find_feature(ds, dm, n).is_none() {
+            no_such_feature(ds, sp, dep, n, d.span, "asked for here")?
+        }
+    }
+    Ok()
+}
+
+// The package of entry `d` among `built` (its requirer's dependency packages).
+fn dependency_package(ds: &Diagnostics, sp: &SearchPath, d: DepSpec, built: []u32) ?u32 {
+    let name = ds.get_text(d.name)
+    for c in built {
+        if sp.pkg_info(c) is Some(ci) and ds.get_text(ci.name) == name { return Some(c) }
+    }
+    None
+}
+
+// D015 "package `NAME` has no feature `n`" with the declared ones (D-2045).
+fn no_such_feature(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    pkg: u32,
+    n: []u8,
+    at: ?Span,
+    label: []u8,
+) Abort!void {
+    let m = manifest_of(sp, pkg) ?? return Ok()
+    let pname = package_name(ds, sp, pkg)?
+    let mk = ds.mark()
+    ds.push("package `")?
+    ds.push_text(pname)?
+    ds.push("` has no feature `")?
+    ds.push(n)?
+    ds.push("`")?
+    let mt = ds.since(mk)
+    let h = unknown_help(ds, m, n)?
+    report(ds, CODE, mt, at, label, Some(h))
 }
 
 // Each package's `features_on` (sorted, `,`-joined, no `dep:` entries) and
