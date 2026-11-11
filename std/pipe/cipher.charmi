@@ -9,7 +9,8 @@
 //         pub crypt: pipe.Switch(cipher.Aes128Cfb8),    // byte level: Minecraft's cipher
 //         pub framing: pipe.Framed(MC, FRAME),
 //     })
-//     link.enable_key(cipher.Aes128Cfb8, crypto.Secret(16).take(&mut shared))?
+//     link.enable_key(cipher.Aes128Cfb8, crypto.Secret(16).take(&mut shared))?   // shared: [16]u8, wiped
+//     // from a slice (network input): crypto.Secret(16).take_slice(bytes) ?? return Err(..)
 //
 //     pub seal: pipe.Switch(cipher.ChaCha20Poly1305(.Client)),   // frame level: AEAD records
 //     link.enable_key(cipher.ChaCha20Poly1305(.Client), key)?
@@ -18,9 +19,14 @@
 // it lives in a `pipe.Switch` and is switched on with `stack.enable_key(T,
 // secret)`, which consumes the `crypto.Secret` and wipes it.  The AEAD layers
 // own their nonces: a counter per direction, never passed in, never wrapped.
+// Key sizes: `Aes128Cfb8.KEY` is `Secret(16)`; the AEADs' is `Secret(32)`.  A key
+// used twice (a side and its peer in one process) is `defer key.deinit()` plus
+// `key.duplicate()` per use.  A keyed layer that is on cannot be switched on again
+// (`AlreadyOn`: a new key restarts the nonces; `disable` it first, on purpose).
 
 import std.collections.List
 import std.crypto.aes
+import std.crypto.ct
 import std.crypto.secret.Secret
 import std.heap
 import std.pipe
@@ -31,7 +37,8 @@ import std.testing
 
 /// Which end of the connection a stack is.  The AEAD layers seal with a
 /// nonce space per direction (client to server, server to client), so one key
-/// serves both directions: each side declares its role.
+/// serves both directions: each side declares its role, and the two ends must
+/// differ (two `.Client`s fail authentication on the first frame).
 pub const Role = enum {
     /// The side that connects.
     Client,
@@ -118,13 +125,16 @@ pub const Aes128Cfb8 = @send(true) linear struct {
 
     /// Decrypts `buf` as `decode_in_place` would, without advancing.
     pub fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-        let iv = match self.c.current_iv() {
+        var iv = match self.c.current_iv() {
             Ok(iv) => iv,
             Err(e) => return Err(crypto_reject(e)),
         }
         match &mut self.peeker {
             Some(p) => {
-                checked(p.restart(&iv))?
+                // The register starts as the IV, which is the key here: wipe the copy.
+                let r = p.restart(&iv)
+                ct.zero(&mut iv)
+                checked(r)?
                 checked(p.update_in_place(buf))
             },
             None => Err(Reject.Cipher(0)),
@@ -148,10 +158,10 @@ pub const Aes128Cfb8 = @send(true) linear struct {
 ///
 ///     pub seal: pipe.Switch(cipher.Aes256Gcm(.Server)),
 ///     link.enable_key(cipher.Aes256Gcm(.Server), key)?     // key: crypto.Secret(32)
-pub fn Aes256Gcm(comptime role: Role) type { Sealed(aes.AeadAlgo.Aes256Gcm, role) }
+pub fn Aes256Gcm(comptime role: Role) type { Records(aes.AeadAlgo.Aes256Gcm, role) }
 
 /// ChaCha20-Poly1305 records (RFC 8439), as `Aes256Gcm`.
-pub fn ChaCha20Poly1305(comptime role: Role) type { Sealed(aes.AeadAlgo.ChaCha20Poly1305, role) }
+pub fn ChaCha20Poly1305(comptime role: Role) type { Records(aes.AeadAlgo.ChaCha20Poly1305, role) }
 
 fn algo_name(comptime algo: aes.AeadAlgo) []u8 {
     comptime if algo == aes.AeadAlgo.Aes256Gcm { "aes-256-gcm" } else { "chacha20-poly1305" }
@@ -169,7 +179,7 @@ fn prefix(comptime role: Role, sealing: bool) u32 {
 
 /// The AEAD record layer of `algo` for the side `role` (`Aes256Gcm(role)`,
 /// `ChaCha20Poly1305(role)`).
-pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
+pub fn Records(comptime algo: aes.AeadAlgo, comptime role: Role) type {
     @send(true) linear struct {
         pub const LEVEL: Level = Level.Frames
         pub const NAME: []u8 = algo_name(algo)
@@ -179,6 +189,10 @@ pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
         // The direction's nonce prefix and the next counter.
         prefix: u32,
         next: u64,
+        // A frame failed to open: every later one is refused too (a frame layer's
+        // refusal otherwise lets the stream read on, which would let an attacker
+        // delete a frame by corrupting it).
+        failed: bool,
 
         /// The opening (reading) layer for `key`.
         pub fn reading(key: &Secret(32)) Reject!Self { Self.make(key, prefix(role, false)) }
@@ -188,17 +202,24 @@ pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
 
         fn make(key: &Secret(32), p: u32) Reject!Self {
             match aes.Aead(algo).with_secret(key) {
-                Ok(a) => Ok(Self { aead: a, prefix: p, next: 0 }),
+                Ok(a) => Ok(Self { aead: a, prefix: p, next: 0, failed: false }),
                 Err(e) => Err(crypto_reject(e)),
             }
         }
 
         /// Checks and decrypts a frame in place; the tag is cut off.  Under
         /// `TAG_LEN` bytes is `TooSmall`; a bad tag is `AuthFailed`, and the
-        /// frame is wiped.
+        /// frame is wiped.  After either, every later frame is `AuthFailed`:
+        /// the stream cannot recover (a frame cannot be deleted by corrupting
+        /// it).
         pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            if self.failed {
+                frame.truncate(0)
+                return Err(Reject.AuthFailed)
+            }
             let n = frame.len()
             if n < TAG_LEN {
+                self.failed = true
                 return Err(Reject.TooSmall(Floor { value: n as u64, min: TAG_LEN as u64 }))
             }
             let nonce = self.take_nonce()?
@@ -212,6 +233,7 @@ pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
             match self.aead.open_in_place(&nonce, "", body, &tag) {
                 Ok(_) => {},
                 Err(e) => {
+                    self.failed = true
                     frame.truncate(0)
                     return Err(crypto_reject(e))
                 },
@@ -248,7 +270,7 @@ pub fn Sealed(comptime algo: aes.AeadAlgo, comptime role: Role) type {
 
         /// Wipes the key and frees the cipher context.
         pub fn deinit(self: Self) void {
-            let Self { aead, prefix: _, next: _ } = self
+            let Self { aead, prefix: _, next: _, failed: _ } = self
             aead.deinit()
         }
     }

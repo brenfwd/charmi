@@ -4,9 +4,9 @@
 // over the same bytes; the AEAD record layers (`ChaCha20Poly1305(role)`, `Aes256Gcm(role)`) with Zlib above
 // them, both directions over one key; a flipped tag byte, a flipped ciphertext byte, a replayed frame, a
 // swapped pair of frames, a short frame and two sides that both claim to be the client all refused with the
-// layer's error; a layer switched on twice (the first released) and off again;
+// layer's error; a keyed layer switched on twice refused (`AlreadyOn`), off and on again;
 // and a fuzz run: random frames, random switch points and feed sizes round-trip exactly, and a flipped bit in
-// a sealed stream is always a `Layer` error, never a wrong frame.
+// a sealed stream is always a `Layer` error, never a wrong frame; after a refused frame every later one is refused.
 // expect-output:
 // cfb8 all at once: [hi] [login] [secret1] [secret2] | none
 // cfb8 one byte at a time: [hi] [login] [secret1] [secret2] | none
@@ -14,12 +14,14 @@
 // chacha20-poly1305: server got [one] [two] [three] | none; client got [ack one] [ack two] [ack three] | none
 // aes-256-gcm: server got [one] [two] [three] | none; client got [ack one] [ack two] [ack three] | none
 // sealed frame: 3 + 16 tag bytes, plaintext not on the wire: true
-// tag: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key
-// body: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key
-// replay: [one] | chacha20-poly1305: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key
-// swap: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key
+// tag: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// body: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// replay: [one] | chacha20-poly1305: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// after a bad frame: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role) | chacha20-poly1305: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// swap: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
 // short: chacha20-poly1305: frame 0: size 5 is below the minimum 16
-// two clients: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key
+// two clients: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// twice: aes-128-cfb8: already on before frame 0: switching it on again with a key restarts its nonces; `disable` it first
 // replaced: [again] | none
 // off again: [plain] | none
 // fuzz: 400 round trips exact, 400 flipped bits refused
@@ -309,6 +311,25 @@ fn attacks(w: dyn io.Writer) !void {
     bad.extend_from_slice(sent)?
     read_as_server("replay", bad.as_slice(), w)?
 
+    // A corrupted first frame, then a good second one: the stream stays refused (no frame can be deleted).
+    var pair = List(u8).init(heap.page())
+    defer pair.deinit()
+    sealed(&["aaa", "bbb"], &mut pair)?
+    flip(&mut pair, 2, 4)
+    var s2 = ChaServer.init(heap.page())
+    defer s2.deinit()
+    s2.enable_key(cipher.ChaCha20Poly1305(.Server), key32(1))?
+    s2.feed(pair.as_slice())?
+    fmt("after a bad frame:").write_to(w)?
+    for k in 0..2 {
+        match s2.next() {
+            Ok(Some(f)) => fmt(" [{}]", f).write_to(w)?,
+            Ok(None) => fmt(" none").write_to(w)?,
+            Err(e) => fmt("{}{}", if k == 0 { " " } else { " | " }, e).write_to(w)?,
+        }
+    }
+    fmt("\n").write_to(w)?
+
     // Two frames swapped.
     var two = List(u8).init(heap.page())
     defer two.deinit()
@@ -336,10 +357,15 @@ fn attacks(w: dyn io.Writer) !void {
 }
 
 fn switching(w: dyn io.Writer) !void {
-    // Switched on twice (the first cipher is released), then the peer's key: frames round-trip.
+    // Switched on twice: refused (a new key would restart the nonces); off, then on with the peer's key.
     var ta = Mc.init(heap.page())
     defer ta.deinit()
     ta.enable_key(cipher.Aes128Cfb8, key32_16(9))?
+    match ta.enable_key(cipher.Aes128Cfb8, key16()) {
+        Ok(_) => fmt("twice: on\n").write_to(w)?,
+        Err(e) => fmt("twice: {}\n", e).write_to(w)?,
+    }
+    ta.disable(cipher.Aes128Cfb8)?
     ta.enable_key(cipher.Aes128Cfb8, key16())?
     ta.write_frame("again")?
     var rb = Mc.init(heap.page())

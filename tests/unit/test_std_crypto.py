@@ -637,7 +637,7 @@ class Signatures(unittest.TestCase):
         with open(os.path.join(CRYPTO_DIR, "openssl.charmi")) as fh:
             text = fh.read()
         consts = dict(re.findall(r"pub\(package\) const (\w+): i32 = (0x[0-9a-f]+|\d+)", text))
-        self.assertEqual(set(consts), {"EVP_CTRL_GCM_SET_IVLEN", "EVP_CTRL_GCM_GET_TAG", "EVP_CTRL_GCM_SET_TAG",
+        self.assertEqual(set(consts), {"EVP_CTRL_AEAD_SET_IVLEN", "EVP_CTRL_AEAD_GET_TAG", "EVP_CTRL_AEAD_SET_TAG",
                                        "EVP_PKEY_RSA", "RSA_PKCS1_PADDING"})
         cc = shutil.which("cc")
         if cc is None:

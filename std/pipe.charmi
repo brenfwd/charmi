@@ -38,6 +38,7 @@ import std.collections.List
 import std.compress.deflate
 import std.compress.inflate
 import std.compress.zlib
+import std.crypto.ct
 import std.heap
 import std.io
 import std.mem
@@ -146,6 +147,9 @@ pub const Error = enum {
     NotAtBoundary(Fault),
     /// `feed` past the read-ahead bound (`why`: `TooLarge`).
     Buffered(Fault),
+    /// `enable_key` of a keyed layer that is on (a new key would restart its
+    /// nonces): `disable` it first.
+    AlreadyOn(Fault),
     @from Io(io.IoError),
     @from(mem.AllocError) OutOfMemory,
 
@@ -156,6 +160,7 @@ pub const Error = enum {
             Error.Truncated(f) => Some(f),
             Error.NotAtBoundary(f) => Some(f),
             Error.Buffered(f) => Some(f),
+            Error.AlreadyOn(f) => Some(f),
             Error.Io(_) => None,
             Error.OutOfMemory => None,
         }
@@ -176,6 +181,11 @@ pub const Error = enum {
             ).write_to(w),
             Error.NotAtBoundary(f) => fmt(
                 "{}: cannot switch inside frame {}: switch between frames, after `next` returns one",
+                f.layer(),
+                f.frame,
+            ).write_to(w),
+            Error.AlreadyOn(f) => fmt(
+                "{}: already on before frame {}: switching it on again with a key restarts its nonces; `disable` it first",
                 f.layer(),
                 f.frame,
             ).write_to(w),
@@ -201,7 +211,7 @@ fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
         Reject.Mismatch(x) => fmt("size {}, expected {}", x.value, x.expected).write_to(w),
         Reject.Inflate(e) => fmt("{}", inflate_text(e)).write_to(w),
         Reject.AuthFailed => fmt(
-            "authentication failed: the frame was altered, replayed or reordered, or not sealed with this key",
+            "authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)",
         ).write_to(w),
         Reject.Cipher(code) => fmt("cipher failure (OpenSSL error {:x})", code).write_to(w),
         Reject.NonceExhausted => fmt(
@@ -385,6 +395,8 @@ pub fn Switch(comptime L: type) type {
         }
 
         fn clear(self: &mut Self, alloc: mem.Allocator) void { self.on = None }
+
+        fn forget(self: &mut Self) void {}
     }
 }
 
@@ -454,12 +466,13 @@ fn Owned(comptime L: type) type {
             }
         }
 
-        // Puts `l` in the slot (None: off), releasing what was there.
+        // Puts `l` in the slot (None: off), releasing what was there.  The new
+        // block is made first, so on `OutOfMemory` the slot is as it was.
         fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
-            self.clear(alloc)
             match l {
                 Some(x) => match alloc.create(L) {
                     Ok(p) => {
+                        self.clear(alloc)
                         // SAFETY: `p` is a fresh block for one `L`.
                         unsafe { p.write(x) }
                         // SAFETY: reading a pointer's bits.
@@ -471,9 +484,17 @@ fn Owned(comptime L: type) type {
                         Err(Error.OutOfMemory)
                     },
                 },
-                None => Ok(),
+                None => {
+                    self.clear(alloc)
+                    Ok()
+                },
             }
         }
+
+        // Forgets the address without releasing it: a slot given to
+        // `Stack.with` / `with_each` (a copy of another stack's layers) owns
+        // nothing.
+        fn forget(self: &mut Self) void { self.h = 0 }
 
         // Releases the layer (its `deinit`) and frees its block (`alloc` is the
         // stack's, which `put` was given).
@@ -485,6 +506,9 @@ fn Owned(comptime L: type) type {
             // SAFETY: the block holds an `L`, read once; then it is freed through
             // the allocator it came from, and `h` no longer names it.
             let x = unsafe { p.read() }
+            // SAFETY: the block is `L.size` bytes, no longer read; the wipe takes
+            // the key copies a cipher layer holds off the freed heap.
+            unsafe { ct.zero(mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, p), L.size)) }
             unsafe { alloc.destroy(L, p) }
             x.deinit()
         }
@@ -1163,9 +1187,16 @@ pub fn Stack(comptime L: type) type {
         /// whose directions differ, such as a cipher's decryptor and
         /// encryptor).
         pub fn with_each(alloc: mem.Allocator, reading: L, writing: L) Self {
+            // A cipher slot in `reading` / `writing` may be a copy of another
+            // stack's (`Io.with(alloc, other.reading)`): it must not own that
+            // stack's layer, so every such slot starts off.
+            var r = reading
+            var w = writing
+            forget_switches(L, &mut r)
+            forget_switches(L, &mut w)
             Self {
-                reading: reading,
-                writing: writing,
+                reading: r,
+                writing: w,
                 raw: List(u8).init(alloc),
                 pos: 0,
                 clear: 0,
@@ -1662,8 +1693,13 @@ pub fn Stack(comptime L: type) type {
         /// state per direction, at a frame boundary.  The key is consumed:
         /// the stack wipes it once both directions are made, so the same
         /// key cannot be enabled twice by accident (`key.duplicate()` says
-        /// so explicitly).
+        /// so explicitly).  `AlreadyOn` when the layer is on: a new key would
+        /// restart its nonces, so `disable` it first.
         pub fn enable_key(self: &mut Self, comptime T: type, key: T.KEY) Error!void {
+            if (&@field(self.writing, comptime L.fields[switch_slot(L, T)].name)).is_on() {
+                key.deinit()
+                return Err(Error.AlreadyOn(fault(T.NAME, self.frames_out, Reject.Cipher(0))))
+            }
             match self.check_boundary(T) {
                 Ok(_) => {},
                 Err(e) => {
@@ -1711,10 +1747,20 @@ pub fn Stack(comptime L: type) type {
                     return Err(e)
                 },
             }
-            (&mut @field(self.writing, comptime L.fields[switch_slot(L, T)].name)).put(
+            match (&mut @field(self.writing, comptime L.fields[switch_slot(L, T)].name)).put(
                 Some(writing),
                 self.alloc,
-            )
+            ) {
+                Ok(_) => Ok(),
+                Err(e) => {
+                    // Fail closed: the directions never disagree, and the error
+                    // (OutOfMemory) says the stream is lost.
+                    (&mut @field(self.reading, comptime L.fields[switch_slot(L, T)].name)).clear(
+                        self.alloc,
+                    )
+                    Err(e)
+                },
+            }
         }
 
         /// Turns the `pipe.Switch(T)` layer off (the identity) from the next
@@ -1781,6 +1827,13 @@ fn peek_bytes(comptime L: type, layers: &mut L, buf: []mut u8, index: u64) Error
         }
     }
     Ok()
+}
+
+// Turns off the linear layers' slots without releasing them (copies).
+fn forget_switches(comptime L: type, layers: &mut L) void {
+    comptime for f in L.fields {
+        comptime if is_owned(f.ty) { (&mut @field(*layers, f.name)).forget() }
+    }
 }
 
 // Releases the linear layers of one direction (`Switch` slots that are on).
