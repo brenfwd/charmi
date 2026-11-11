@@ -57,7 +57,7 @@ check)
     # The corpus and the examples: in the full tier the parallel `corpus` and `examples` stages already ran them
     # with this charmc (CHARMI_CHARMC_FULL_TIER=1), so only the charmc-only tier runs them here.
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python tests/run_tests.py
-    # the token / AST / module / CIR dumps of the corpus against tests/charmc/goldens.txt (D-1476)
+    # the token / AST / module / CIR dumps of the corpus against tests/charmc/goldens/dumps/ (D-1476)
     step uv run python tests/charmc/golden.py
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
     # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)
