@@ -360,19 +360,41 @@ pub const Error = enum {
     /// `outer` when the inner path is empty): how a custom codec's error,
     /// written with its own short path or "", names the user's field.
     fn under(self: Self, comptime outer: []u8) Error {
+        match self.fault() {
+            Some(f) => self.with_fault(f.under(outer)),
+            None => self,
+        }
+    }
+
+    /// The same error reported at byte `offset`.
+    fn at(self: Self, offset: usize) Error {
+        match self.fault() {
+            Some(f) => self.with_fault(Fault {
+                path: f.path,
+                path_len: f.path_len,
+                offset: offset,
+                value: f.value,
+                max: f.max
+            }),
+            None => self,
+        }
+    }
+
+    // The same variant carrying `f`.
+    fn with_fault(self: Self, f: Fault) Error {
         match self {
-            Error.Truncated(f) => Error.Truncated(f.under(outer)),
-            Error.TooLong(f) => Error.TooLong(f.under(outer)),
-            Error.TooShort(f) => Error.TooShort(f.under(outer)),
-            Error.Negative(f) => Error.Negative(f.under(outer)),
-            Error.VarIntTooLong(f) => Error.VarIntTooLong(f.under(outer)),
-            Error.BadUtf8(f) => Error.BadUtf8(f.under(outer)),
-            Error.BadBool(f) => Error.BadBool(f.under(outer)),
-            Error.BadEnum(f) => Error.BadEnum(f.under(outer)),
-            Error.UnknownId(f) => Error.UnknownId(f.under(outer)),
-            Error.Invalid(f) => Error.Invalid(f.under(outer)),
-            Error.Missing(f) => Error.Missing(f.under(outer)),
-            Error.TrailingBytes(f) => Error.TrailingBytes(f.under(outer)),
+            Error.Truncated(_) => Error.Truncated(f),
+            Error.TooLong(_) => Error.TooLong(f),
+            Error.TooShort(_) => Error.TooShort(f),
+            Error.Negative(_) => Error.Negative(f),
+            Error.VarIntTooLong(_) => Error.VarIntTooLong(f),
+            Error.BadUtf8(_) => Error.BadUtf8(f),
+            Error.BadBool(_) => Error.BadBool(f),
+            Error.BadEnum(_) => Error.BadEnum(f),
+            Error.UnknownId(_) => Error.UnknownId(f),
+            Error.Invalid(_) => Error.Invalid(f),
+            Error.Missing(_) => Error.Missing(f),
+            Error.TrailingBytes(_) => Error.TrailingBytes(f),
             Error.OutOfMemory => Error.OutOfMemory,
         }
     }
@@ -799,7 +821,10 @@ pub const Out = struct {
     ) Error!void {
         let body = self.buf.len() -% start
         let end = self.buf.len()
-        self.length_capped(field, proto, p, comptime max_bytes ?? 0, body, max)?
+        match self.length_capped(field, proto, p, comptime max_bytes ?? 0, body, max) {
+            Ok(_) => {},
+            Err(e) => return Err(e.at(start)),
+        }
         // Rotate the prefix (written at the end) in front of the body.
         let len = self.buf.len()
         reverse(&mut self.buf, start, end)
@@ -1079,6 +1104,13 @@ pub fn encode_packet(
         }
         Ok()
     } else {
+        if not (comptime packet_versions(P)).has(cx.version) {
+            return Err(
+                Error.UnknownId(
+                    fault(comptime short_name(P), out.mark(), comptime packet_id(P) as i64, 0),
+                ),
+            )
+        }
         out.varint(comptime short_name(P), i32, proto.varint, comptime packet_id(P))?
         write_struct(proto, P, p, out, cx, comptime short_name(P))
     }
@@ -1354,7 +1386,7 @@ fn read_field(
             r.varint_capped(
                 path,
                 data,
-                i32,
+                enum_var_type(T),
                 comptime var_kind(proto, enum_kind(T, a)),
                 comptime max_bytes(a),
             )? as i64
@@ -1464,10 +1496,10 @@ fn write_field(
         comptime if is_var(enum_kind(T, a)) {
             out.varint_capped(
                 path,
-                i32,
+                enum_var_type(T),
                 comptime var_kind(proto, enum_kind(T, a)),
                 comptime max_bytes(a),
-                n.truncate(i32),
+                from_bits(enum_var_type(T), n.bit_cast(u64)),
             )
         } else {
             out.fixed(
@@ -1645,6 +1677,13 @@ fn enum_kind(comptime T: type, comptime a: ?wire) Kind {
     }
 }
 
+// The integer an enum's varint is read as: `i32` (Minecraft's VarInt) for
+// enums up to 2 bytes, `i64` for `enum(u32)` and wider (their values may
+// not fit an `i32`).
+fn enum_var_type(comptime T: type) type {
+    comptime if T.size >= 4 { i64 } else { i32 }
+}
+
 fn array_len(comptime T: type) usize {
     comptime if T.child.size == 0 { 0 } else { T.size / T.child.size }
 }
@@ -1800,7 +1839,8 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
                     ),
                 )
             }
-            comptime if ends_in_rest(f.ty) {
+            // A `.Sub` bounds the `.Rest` inside it.
+            comptime if kind(f.annotation(wire)) != Kind.Sub and ends_in_rest(f.ty) {
                 @compile_error(
                     text.fmt(
                         "std.wire: `{}` ends in a `.Rest` field, so it must be the last field of `{}`",
@@ -1819,6 +1859,7 @@ fn ends_in_rest(comptime T: type) bool {
         comptime for f in T.fields {
             comptime if f.name == T.fields[T.fields.len - 1].name {
                 comptime if kind(f.annotation(wire)) == Kind.Rest { return true }
+                comptime if kind(f.annotation(wire)) == Kind.Sub { return false }
                 return ends_in_rest(f.ty)
             }
         }
@@ -1877,6 +1918,12 @@ fn field_problem(comptime T: type, comptime a: ?wire, comptime path: []u8) []u8 
             )
         }
     } else if T.kind_of == TypeKind.Array {
+        comptime if array_len(T) == 0 {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`, which has nothing on the wire: remove the field",
+                (path, T),
+            )
+        }
         comptime if T.child == u8 {
             comptime if a.is_some() {
                 return text.fmt(
@@ -1978,6 +2025,25 @@ fn field_problem(comptime T: type, comptime a: ?wire, comptime path: []u8) []u8 
     ""
 }
 
+// -- common custom types -----------------------------------------------------
+
+/// A UUID: 16 bytes, the most significant first (RFC 9562 byte order;
+/// Minecraft's two big-endian longs), whatever the protocol's `endian`.
+pub const Uuid = struct {
+    pub hi: u64,
+    pub lo: u64,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Uuid {
+        let hi = r.fixed("", data, u64, Endian.Big)?
+        Ok(Uuid { hi: hi, lo: r.fixed("", data, u64, Endian.Big)? })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.fixed("", u64, Endian.Big, self.hi)?
+        out.fixed("", u64, Endian.Big, self.lo)
+    }
+}
+
 // -- tests -------------------------------------------------------------------------
 
 const TEST_PROTO: Protocol = Protocol {
@@ -2007,6 +2073,38 @@ test "a handshake round-trips and a cut one names its field" {
     testing.expect_eq(u16, 25565, d.port)?
     match decode(TEST_PROTO, TestHandshake, out.as_slice().slice(0, 5) ?? "") {
         Err(Error.Truncated(f)) => testing.expect_eq([]u8, "TestHandshake.host", f.field())?,
+        _ => testing.expect(false)?,
+    }
+}
+
+const TestLogin = struct {
+    @wire(.Str, max = 16, unit = .Utf16) name: []u8,
+    id: Uuid,
+}
+
+const TEST_LE: Protocol = Protocol {
+    endian: Endian.Little,
+    varint: VarKind.LEB,
+    bools: Bools.Strict,
+    prefix: Prefix.Varint,
+    max_len: 64,
+}
+
+test "a Uuid is 16 big-endian bytes under a little-endian protocol" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    encode(
+        TEST_LE,
+        &TestLogin { name: "ann", id: Uuid { hi: 0x0102030405060708, lo: 9 } },
+        &mut out,
+    )?
+    testing.expect_eq(usize, 20, out.as_slice().len)?
+    testing.expect_eq(u8, 1, *(out.as_slice().get(4) ?? &0))?
+    testing.expect_eq(u8, 9, *(out.as_slice().get(19) ?? &0))?
+    let d = decode(TEST_LE, TestLogin, out.as_slice())?
+    testing.expect_eq(u64, 0x0102030405060708, d.id.hi)?
+    match decode(TEST_LE, TestLogin, out.as_slice().slice(0, 10) ?? "") {
+        Err(Error.Truncated(f)) => testing.expect_eq([]u8, "TestLogin.id", f.field())?,
         _ => testing.expect(false)?,
     }
 }

@@ -601,11 +601,11 @@ is written with one name (`@wire`), and `import std.wire` alone binds that name 
 | `[]u8` | `.Rest` (last field only) | every remaining byte of the message |
 | a struct | none | its fields in order (paths `Outer.inner.x`) |
 | a struct | `.Sub, max = N, prefix = ..` | a length prefix (bytes), then the struct, which must fill exactly that length |
-| an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`); an unknown value is `BadEnum` |
+| an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`; `i64` for `enum(u32)` and wider); an unknown value is `BadEnum` |
 | `?T` | `T`'s annotation | a presence `bool` (per `bools`), then `T` when present |
 | `?T` with `@since(v)` / `@until(v)` | `T`'s annotation | no presence byte: `T` exactly when the version is in range |
 | `[N]u8` | none | `N` raw bytes |
-| `[N]T` | the elements' annotation | `N` elements, one after the other (no count) |
+| `[N]T` (`N` > 0) | the elements' annotation | `N` elements, one after the other (no count) |
 | `[]T` (encode) | `.List, max = N, prefix = .., item = <kind>` | a count prefix (items, at most `N`), then each item (`item`: the items' kind, e.g. `.Varint`) |
 | a type with `wire_decode` / `wire_encode` | none | whatever its codec reads and writes (custom codecs, below) |
 
@@ -745,7 +745,7 @@ makes its id unknown outside the range.  An id that changes between versions is 
 packet; a version table is slice 11y's translation layer).
 
 **Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
-(`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`), then that many bytes, at least `min`
+(`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
 and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame's body as a view, or `None` while
 `data` holds only part of one (the position stays: read more bytes, append, call again); a prefix over its cap,
 negative, over `max` or under `min` is an error as soon as the prefix is complete, before the body arrives.  To send,
@@ -761,6 +761,11 @@ let at = out.mark()
 encode_packet(MC, Chat, &msg, &mut out, cx)?
 end_frame(MC, FRAME, &mut out, at)?
 ```
+
+A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
+`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@since` /
+`@until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
+bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 
 `next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
 `buf[r.pos..]` to the front and set `r.pos = 0`) before appending more, so a long connection's buffer stays as small
