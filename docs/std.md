@@ -116,6 +116,14 @@ borrowed them and used `?`; that still works.
   `take_stderr`), `ExitStatus`.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
+* `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
+  `std.meta.ast` builds `Ast(.Expr)` nodes.  `std.meta.text` (phase 11p,
+  D-1751, D-1752): `concat(a, b)`, `fmt("{} at {}", (F, path))` and
+  `name(T)` build `[]u8`s at compile time (no `@comptime_alloc`, no
+  `unsafe`); a call runs at compile time wherever it is written.  `fmt`
+  shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
+  value, and `{{` / `}}` are braces; anything else is C012 at the call.
+  `name(T)` is `T.name` that a member of `T` named `name` cannot hide.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 

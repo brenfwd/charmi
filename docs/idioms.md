@@ -1072,7 +1072,24 @@ does the work; `std.str.fmt` (std/str.charmi:48) expands to a tuple, one `compti
 ### M3. Report misuse in the user's terms, at the user's span
 
 *Write:* `@compile_error_at(tok.span, "identifiers only")` pointing at the offending argument, with a message that
-names what was written and what is expected (CLAUDE.md, "Diagnostics are part of the feature").
+names what was written and what is expected (CLAUDE.md, "Diagnostics are part of the feature").  Build the message
+with `std.meta.text.fmt`, which shows types by name (D-1751):
+
+```charmi
+// before (examples/minecraft mc.proto.codec, with a private `cat` writing comptime memory in `unsafe`)
+@compile_error(
+    cat(
+        cat(cat("mc.proto.codec: `", v.payload.name).0, "` is not a serverbound packet of the state of `").0,
+        cat(E.name, "`").0,
+    ).0,
+)
+// after
+@compile_error(text.fmt("mc.proto.codec: `{}` is not a serverbound packet of the state of `{}`", (v.payload, E)))
+```
+
+*Look for:* a private `cat` / `concat` over `@comptime_alloc`, `.0` on a string helper, `same(A, B)` / `is(T, .K)`
+helpers (write `A == B`, `T.kind_of == .K` in the `comptime if`), and `unsafe { mem.leak(..) }` after
+`@compile_error` (it is `never`: nothing after it runs).
 
 ---
 
