@@ -13,6 +13,9 @@
 # Host setup (once): ~/.config/charmi/ci-remote.env, sourced first, puts the toolchain on PATH (uv, zig, bun, the
 # pinned LLVM: CHARMI_LLVM_CONFIG); `flock` and `timeout` (Homebrew's util-linux and coreutils on macOS).
 set -u
+# The script arrives on stdin and bash reads stdin as it runs: everything is in main, parsed before it runs, and ci.sh
+# gets /dev/null, so no child of ci.sh can swallow the rest of the script.
+main() {
 D=$HOME/charmi-ci
 R=$D/repo.git
 W=$D/wt
@@ -29,6 +32,8 @@ run) ;;
 *) echo "usage: ci_remote_host.sh init | run SHA STAGES SCALE" >&2; exit 2 ;;
 esac
 sha=${2:?SHA}; stages=${3:?STAGES}; scale=${4:-1}
+# tools/ci_remote.sh's push; the worktree below holds the commit once it is checked out
+trap 'git -C "$R" update-ref -d "refs/heads/ci/$sha" 2>/dev/null' EXIT
 wait_s=${CHARMI_CI_REMOTE_WAIT:-900}
 for tool in flock timeout git uv; do
     command -v "$tool" > /dev/null || refuse "no $tool on PATH (set it in ~/.config/charmi/ci-remote.env)"
@@ -44,7 +49,6 @@ if [ ! -e "$W/.git" ]; then
 fi
 cd "$W" || refuse "no worktree $W"
 git checkout -q -f --detach "$sha" && git clean -q -fd || refuse "checkout of $sha failed"
-git -C "$R" update-ref -d "refs/heads/ci/$sha" 2>/dev/null  # tools/ci_remote.sh's push; the worktree holds the commit
 uv sync -q > /dev/null 2>&1 || refuse "uv sync failed"
 # Linux caps every build with systemd-run (CLAUDE.md); a host without it runs the builds unscoped.
 command -v systemd-run > /dev/null || export CHARMI_BOOTSTRAP_SCOPE=
@@ -53,6 +57,9 @@ mkdir -p "$CHARMI_CHAIN_LINKS"
 echo "ci-remote: ran $sha on $(hostname -s) ($(uname -sm), $(sysctl -n hw.ncpu 2>/dev/null || nproc) CPUs," \
     "load $(uptime | sed 's/.*load averages*: //'))"
 t0=$(date +%s)
-timeout "$(awk -v s="$scale" 'BEGIN { if (s + 0 < 1) s = 1; print int(3600 * s) }')" ./ci.sh "--only=$stages"
+timeout "$(awk -v s="$scale" 'BEGIN { if (s + 0 < 1) s = 1; print int(3600 * s) }')" ./ci.sh "--only=$stages" < /dev/null
 rc=$?
 echo "ci-remote: exit $rc ($(( $(date +%s) - t0 )) s)"
+}
+main "$@" < /dev/null
+exit

@@ -514,7 +514,7 @@ if [ -n "$remote" ] && [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     for s in $(echo "${remote#*:}" | tr ',' ' '); do
         case " $REMOTE_OK " in
             *" $s "*) want "$s" && remote_stages="$remote_stages $s" ;;
-            *) echo "ci.sh: --remote: the stage $s runs here (only $REMOTE_OK run remotely)" ;;
+            *) echo "ci.sh: --remote: $s is not offloaded (only $REMOTE_OK run remotely)" ;;
         esac
     done
     if [ -n "$remote_stages" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -533,7 +533,8 @@ fi
 # remote did not run it.
 remote_stage() {
     waited=0
-    while [ ! -e "$logs/remote/done" ] && [ "$waited" -lt "$((CHARMI_CI_REMOTE_TIMEOUT + 120))" ]; do
+    # (the driver writes done in every case; this bound only covers a driver that died: its connect, push and run)
+    while [ ! -e "$logs/remote/done" ] && [ "$waited" -lt "$((CHARMI_CI_REMOTE_TIMEOUT + 1200))" ]; do
         sleep 5; waited=$((waited + 5))
     done
     hdr=$(grep -m1 -F "==== ci.sh: $2 (" "$logs/remote/out" 2>/dev/null)
@@ -762,14 +763,14 @@ for name in $stages; do
         continue
     fi
     why=$(sed -n 's/^CI-SKIP: //p' "$logs/$name.log" 2>/dev/null | head -1)
+    where=$(cat "$logs/$name.where" 2>/dev/null)
+    where=${where:+ $where}  # a remote stage's host (--remote)
     if [ "$rc" -eq 0 ] && [ -n "$why" ]; then
-        printf '  %-24s SKIP (%s) %s %s\n' "$label" "$why" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" \
-            "$(cat "$logs/$name.where" 2>/dev/null)"
+        printf '  %-24s SKIP (%s) %s%s\n' "$label" "$why" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" "$where"
         continue
     fi
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
-    printf '  %-24s %-7s %s %s\n' "$label" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" \
-        "$(cat "$logs/$name.where" 2>/dev/null)"
+    printf '  %-24s %-7s %s%s\n' "$label" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" "$where"
 done
 if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ] && \
         [ ! -e "$logs/corpus.skip" ] && [ ! -e "$logs/charmc.skip" ]; then

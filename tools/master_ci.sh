@@ -146,11 +146,11 @@ else
             && echo "$table" | grep -q 'performance (serial) *FAIL'; then
         for try in 1 2; do
             # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
-            # drop below 6, as gate.sh does
-            w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
+            # drop below 6, as gate.sh does (not when the stage runs on the remote: ./ci.sh --only below sends it there)
+            w=0; while [ -z "$CHARMI_CI_REMOTE" ] && [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
             echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.main.log"
             # shellcheck disable=SC2086
-            ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$T/perf.lock" \
+            ( flock 7; $SCOPE timeout 1800 ./ci.sh --only=performance ) 7>"$T/perf.lock" \
                 > "$O/$sha.perf$try.log" 2>&1 && { a=0; echo "PERF RETRY $try PASS" >> "$O/$sha.main.log"; break; }
         done
     fi
