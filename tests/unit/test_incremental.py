@@ -361,7 +361,8 @@ class InvalidationTests(unittest.TestCase):
         lab = Lab(self)
         lab.build()
         # `--link-arg`, the output path and `--emit-llvm` do not make a new entry.
-        r = lab.build(["--link-arg=-Wl,--as-needed"])
+        # (-x, discard local symbols: GNU ld and ld64 both take it; --as-needed is GNU only)
+        r = lab.build(["--link-arg=-Wl,-x"])
         self.assertEqual(hits(r), (1, 0))
         self.assertEqual(r.program, "0\n" + EXPECT)
         out2 = lab.path("out2")
@@ -548,6 +549,8 @@ exec cc "$@" -L{dir} -Wl,-rpath,{dir}
 
 
 class InteractionTests(unittest.TestCase):
+    # ld64 does not reject an @export that a linked dylib also defines (N002 is a GNU ld duplicate-symbol finding).
+    @unittest.skipIf(sys.platform == "darwin", "the fake library is a GNU ld duplicate-symbol scenario")
     @have_cc
     def test_link_library_gains_a_symbol_so_an_export_becomes_n002(self) -> None:
         lab = Lab(self)
