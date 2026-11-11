@@ -1387,9 +1387,9 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, `--release`, `-O1`, `-O3`) instead of flags.
 - [ ] 12e. Workspaces: several packages with one lock, one cache and one build directory.
 - [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
-- [ ] 12g. Minimal version selection, registry dependencies from a static index, `outdated`, `vendor`, `--locked`.
+- [ ] 12g. Package ids (reverse DNS, `[package] id`) used through short local names, minimal version selection, registry dependencies from a static index, `outdated`, `vendor`, `--locked`.
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
 - [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
 - [ ] 12j. `charmi doc`: static HTML documentation from doc comments, examples run as tests.
-- [ ] 12k. `publish` with a public-API diff that enforces semver, signatures, `install`.
+- [ ] 12k. `publish` (one command after `charmi login`; nothing to configure before it) with a public-API diff that enforces semver, keyless signatures, `install`.
 - [ ] 12l. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
