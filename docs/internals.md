@@ -4481,7 +4481,7 @@ charmc (charmc/, the compiler in Charmi; conventions in charmc/CONVENTIONS.md) w
 by a differential harness (`tests/charmc/harness.py`, the reference runs, the parity and divergence ratchets,
 `port_map.txt`, `check_port.py`, `PORTED.md`, the reached-stages log, the fork server); all of it was deleted with
 charmi0 (D-1477).  What replaced it is `tests/charmc/golden.py`: one digest per `MODE CASE` in
-tests/charmc/goldens.txt for the dumps below, over the corpus and std, so a change in any dump shows as a digest that
+tests/charmc/goldens/dumps/CASE.txt (one small file per case, `MODE DIGEST` lines) for the dumps below, over the corpus and std, so a change in any dump shows as a digest that
 differs.  `tests/charmc/build.py` builds HEAD's charmc through the chain; `tests/compiler.py` names it.
 
 * **Dumps** (`charmc check`; stdout, then the diagnostics as usual; several
@@ -4517,6 +4517,6 @@ differs.  `tests/charmc/build.py` builds HEAD's charmc through the chain; `tests
   default; locals `name#id` (a function's `locals` in full), `fn:NAME` /
   `extern:NAME` / `vtable:NAME`, `Kind@line:col` for a reference to a node
   printed elsewhere (`break` targets, unsafe blocks), `#Class` for comptime
-  objects. Goldens: tests/charmc/goldens/ and goldens.txt (tests/charmc/golden.py).
+  objects. Goldens: tests/charmc/goldens/ and goldens/dumps/ (tests/charmc/golden.py).
 
 

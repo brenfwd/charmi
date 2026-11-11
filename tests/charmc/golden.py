@@ -1,10 +1,11 @@
 """charmc's own dump goldens (M4, D-1475/D-1476): the token, AST, module-graph and lowered-CIR dumps of every corpus
-case (tests/run, tests/reject, tests/test, package tests) and of every std module, as one digest per `MODE CASE` in
-tests/charmc/goldens.txt.  They replace the comparison with charmi0's dumps: a change in any dump shows up as a
+case (tests/run, tests/reject, tests/test, package tests) and of every std module, as one digest per `MODE CASE`, one small file
+per case under tests/charmc/goldens/dumps/ (`CASE.txt` holding that case's `MODE DIGEST` lines, so lanes that change
+different cases touch different files and do not conflict).  They replace the comparison with charmi0's dumps: a change in any dump shows up as a
 digest that differs, and the failing case names the mode; `--show CASE MODE` prints the dump to diff by hand.
 
     uv run python tests/charmc/golden.py                # check (exit 1 on a difference or a missing / extra case)
-    uv run python tests/charmc/golden.py --update       # rewrite goldens.txt from charmc's current output
+    uv run python tests/charmc/golden.py --update       # rewrite goldens/dumps/ from charmc's current output
     uv run python tests/charmc/golden.py -k NAME        # only cases whose name contains NAME
     uv run python tests/charmc/golden.py --show NAME MODE
 
@@ -28,7 +29,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 import run_tests  # noqa: E402
 from tests import compiler, jobserver  # noqa: E402
 
-GOLDENS = os.path.join(HERE, "goldens.txt")
+GOLDENS = os.path.join(HERE, "goldens", "dumps")  # one CASE.txt per case
 MODES = {
     "tokens": ["check", "--emit-tokens"],
     "ast": ["check", "--emit-ast"],
@@ -98,15 +99,48 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def golden_file(case: str) -> str:
+    return os.path.join(GOLDENS, case + ".txt")
+
+
 def read_goldens() -> dict[str, str]:
+    """`MODE CASE` -> digest, from every file under GOLDENS."""
     out: dict[str, str] = {}
-    if os.path.exists(GOLDENS):
-        for line in open(GOLDENS, encoding="utf-8"):
-            if line.startswith("#") or not line.strip():
+    for d, _, files in os.walk(GOLDENS):
+        for fn in files:
+            if not fn.endswith(".txt"):
                 continue
-            key, _, h = line.rstrip("\n").rpartition(" ")
-            out[key] = h
+            path = os.path.join(d, fn)
+            case = os.path.relpath(path, GOLDENS)[: -len(".txt")]
+            for line in open(path, encoding="utf-8"):
+                if line.strip():
+                    mode, _, h = line.rstrip("\n").partition(" ")
+                    out[f"{mode} {case}"] = h
     return out
+
+
+def write_goldens(digests: dict[str, str]) -> None:
+    """Rewrite GOLDENS from `MODE CASE` -> digest: one file per case, files of cases no longer present removed."""
+    by_case: dict[str, list[str]] = {}
+    for key, h in sorted(digests.items()):
+        mode, _, case = key.partition(" ")
+        by_case.setdefault(case, []).append(f"{mode} {h}")
+    keep = set()
+    for case, lines in by_case.items():
+        path = golden_file(case)
+        keep.add(path)
+        text = "\n".join(lines) + "\n"
+        if os.path.exists(path) and open(path, encoding="utf-8").read() == text:
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    for d, dirs, files in os.walk(GOLDENS, topdown=False):
+        for fn in files:
+            if fn.endswith(".txt") and os.path.join(d, fn) not in keep:
+                os.remove(os.path.join(d, fn))
+        if d != GOLDENS and not os.listdir(d):
+            os.rmdir(d)
 
 
 def main(argv: list[str]) -> int:
@@ -134,10 +168,7 @@ def main(argv: list[str]) -> int:
         if a.k:
             old.update(now)
             now = old
-        lines = ["# charmc's dump goldens (tests/charmc/golden.py): `MODE CASE DIGEST`, sorted."]
-        lines += [f"{k} {v}" for k, v in sorted(now.items())]
-        with open(GOLDENS, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        write_goldens(now)
         print(f"golden: {len(now)} digests written")
         return 0
     bad = [k for k, v in now.items() if k in old and old[k] != v and not (k in LINUX_HOST_ONLY and not linux_host())]
