@@ -60,7 +60,7 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("command line", self.hover("plain_field: bool"))
 
     def test_completion_of_arg_fields(self):
-        line, ch = find(PROGRAM, "@cli.arg(long", 0, 5)
+        line, ch = find(PROGRAM, "@cli.arg(long", 0, 9)
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
         items = r["items"] if isinstance(r, dict) else r
         labels = [i["label"] for i in items]
