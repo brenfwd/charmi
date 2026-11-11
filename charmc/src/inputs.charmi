@@ -1,43 +1,83 @@
 // inputs: the file-system questions a compile asks (charmi0's inputs.py,
-// phase 8d).  charmi0 records them for its build cache; charmc has no build
-// cache (its flags are accepted and ignored, phase 8 plan), so only the
-// plain questions are ported (D-625): `read_text` (shared by the driver's
-// D001, resolve's D001 and project's D004), `isfile`, `isdir`, `exists`,
-// `islink`, `readlink`, `realpath`, `listdir`, `exact_case`.
+// phase 8d; the recording and replay of the build cache, phase 12a,
+// D-2000).
+//
+// A cached compile (buildcache namespace `build`) is valid only while every
+// question the compile put to the file system still has the answer it had.
+// The front end asks them through these functions: `isfile`, `isdir`,
+// `exists`, `islink`, `realpath`, `readlink`, `listdir` (and `exact_case`
+// through it), `read_text`, plus the whole questions `embed` (what reading
+// an `@embed_file` target gave), `tree` (whether a package-cache checkout
+// still hashes to its locked hash) and `csyms` (the symbols of an `@link`
+// library).  While the compile's `Diagnostics` log is on, each question is
+// recorded with its answer (`Diagnostics.log_note`): "1" / "0", the real
+// path, the sha256 of a file's bytes or of a directory's sorted names, "!"
+// and the errno for a failure.  `replay` asks every recorded question again
+// and says whether each answer is unchanged.
 
+import csyms
+import deps
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
 import driver
+import embed
 import std.collections.List
 import std.fs
 import std.fs.Dir
 import std.fs.File
+import std.hash.sha256
 import std.heap
 import std.io.IoError
 import std.mem
 import std.testing
 import sys
 
-// (The recording and replay of the build cache: charmc has no build cache,
-// D-625.  Every question below is the plain call charmi0 makes outside a
-// recording.)
+pub const OP_ISFILE: u8 = 1
+pub const OP_ISDIR: u8 = 2
+pub const OP_EXISTS: u8 = 3
+pub const OP_ISLINK: u8 = 4
+pub const OP_REALPATH: u8 = 5
+pub const OP_READLINK: u8 = 6
+pub const OP_LISTDIR: u8 = 7
+pub const OP_READ: u8 = 8
+pub const OP_EMBED: u8 = 9
+pub const OP_TREE: u8 = 10
+pub const OP_CSYMS: u8 = 11
 
-/// `"1"` or `"0"` (the answers charmi0 records).
+/// `"1"` or `"0"` (the answers recorded).
 pub fn bool_answer(b: bool) []u8 { if b { "1" } else { "0" } }
 
 /// `os.path.isfile`: a regular file after symbolic links.
-pub fn isfile(env: &Env, path: []u8) bool { driver.is_file(env, path) }
+pub fn isfile(env: &Env, ds: &mut Diagnostics, path: []u8) bool {
+    let got = driver.is_file(env, path)
+    ds.log_note(OP_ISFILE, path, bool_answer(got))
+    got
+}
 
 /// `os.path.isdir`.
-pub fn isdir(env: &Env, path: []u8) bool { driver.is_dir(env, path) }
+pub fn isdir(env: &Env, ds: &mut Diagnostics, path: []u8) bool {
+    let got = driver.is_dir(env, path)
+    ds.log_note(OP_ISDIR, path, bool_answer(got))
+    got
+}
 
 /// `os.path.exists`: `stat` succeeds.
-pub fn exists(env: &Env, path: []u8) bool { env.fs().stat(path).is_ok() }
+pub fn exists(env: &Env, ds: &mut Diagnostics, path: []u8) bool {
+    let got = env.fs().stat(path).is_ok()
+    ds.log_note(OP_EXISTS, path, bool_answer(got))
+    got
+}
 
 /// `os.path.islink`: a symbolic link (one `readlink` can read).
-pub fn islink(path: []u8) bool {
+pub fn islink(ds: &mut Diagnostics, path: []u8) bool {
+    let got = islink_now(path)
+    ds.log_note(OP_ISLINK, path, bool_answer(got))
+    got
+}
+
+fn islink_now(path: []u8) bool {
     var out = List(u8).init(heap.page())
     let ok = sys.readlink_into(path, &mut out)
     out.deinit()
@@ -45,38 +85,134 @@ pub fn islink(path: []u8) bool {
 }
 
 /// `os.readlink(path)` appended to `out`; false where charmi0 raises.
-pub fn readlink(path: []u8, out: &mut List(u8)) bool { sys.readlink_into(path, out) }
+pub fn readlink(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) bool {
+    var got = List(u8).init(heap.page())
+    let ok = sys.readlink_into(path, &mut got)
+    ds.log_note(OP_READLINK, path, if ok { got.as_slice() } else { "!" })
+    let r = ok and out.extend_from_slice(got.as_slice()).is_ok()
+    got.deinit()
+    r
+}
+
+/// `os.path.realpath(path)` (`realpath_now`), recorded, into `out`.
+pub fn realpath(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) bool {
+    var got = List(u8).init(heap.page())
+    let ok = realpath_now(path, &mut got)
+    ds.log_note(OP_REALPATH, path, if ok { got.as_slice() } else { "!" })
+    let r = ok and out.extend_from_slice(got.as_slice()).is_ok()
+    got.deinit()
+    r
+}
 
 /// The names of directory `path` (`os.listdir`, in directory order) as
-/// texts of the pool appended to `out`; false where charmi0 raises.
+/// texts of the pool appended to `out`; false where charmi0 raises.  The
+/// answer recorded is the digest of the sorted names.
 pub fn listdir(env: &Env, ds: &mut Diagnostics, path: []u8, out: &mut List(Text)) Abort!bool {
+    var names = List(u8).init(heap.page())
+    errdefer names.deinit()
+    let ok = names_now(env, path, &mut names)
+    if ds.logging() {
+        var dg = List(u8).init(heap.page())
+        errdefer dg.deinit()
+        if ok { names_digest(names.as_slice(), &mut dg)? } else { put(&mut dg, "!")? }
+        ds.log_note(OP_LISTDIR, path, dg.as_slice())
+        dg.deinit()
+    }
+    if ok {
+        let all = names.as_slice()
+        var a: usize = 0
+        while a < all.len {
+            var b = a
+            while b < all.len and all[b] != 0 { b += 1 }
+            let t = ds.text(all.slice(a, b) ?? "")?
+            if out.push(t) is Err(_) { return Err(Abort.Internal) }
+            a = b +% 1
+        }
+    }
+    names.deinit()
+    Ok(ok)
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// The names of directory `path` in directory order, each followed by a NUL,
+// into `out`; false when it cannot be listed.
+fn names_now(env: &Env, path: []u8, out: &mut List(u8)) bool {
     var d = match Dir.open(env.fs(), path) {
         Ok(d) => d,
-        Err(_) => return Ok(false),
+        Err(_) => return false,
     }
+    var ok = true
     loop {
-        let name = match d.next() {
-            Ok(Some(e)) => e.name(),
+        match d.next() {
+            Ok(Some(e)) => {
+                if out.extend_from_slice(e.name()).is_err() or out.push(0).is_err() {
+                    ok = false
+                    break
+                }
+            },
             Ok(None) => break,
             Err(_) => {
-                let _ = d.close()
-                return Ok(false)
+                ok = false
+                break
             },
-        }
-        let t = match ds.text(name) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = d.close()
-                return Err(e)
-            },
-        }
-        if out.push(t) is Err(_) {
-            let _ = d.close()
-            return Err(Abort.Internal)
         }
     }
     let _ = d.close()
-    Ok(true)
+    ok
+}
+
+// The sha256 hex of NUL-ended `names` sorted (as bytes), into `out`.
+fn names_digest(names: []u8, out: &mut List(u8)) Abort!void {
+    var starts = List(usize).init(heap.page())
+    errdefer starts.deinit()
+    var a: usize = 0
+    while a < names.len {
+        if starts.push(a) is Err(_) { return Err(Abort.Internal) }
+        while a < names.len and names[a] != 0 { a += 1 }
+        a = a +% 1
+    }
+    // Insertion sort: a directory of a module tree has few entries.
+    var i: usize = 1
+    while i < starts.len() {
+        var j = i
+        while j > 0 {
+            let x = *(starts.get(j -% 1) ?? break)
+            let y = *(starts.get(j) ?? break)
+            if diagnostics.compare_bytes(word_at(names, y), word_at(names, x)) >= 0 { break }
+            let _ = starts.swap(j -% 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    var h = sha256.Sha256.init()
+    for st in starts.iter() {
+        h.update(word_at(names, *st))
+        h.update("\x00")
+    }
+    starts.deinit()
+    hex(&h.finish(), out)
+}
+
+fn word_at(names: []u8, a: usize) []u8 {
+    var b = a
+    while b < names.len and names[b] != 0 { b += 1 }
+    names.slice(a, b) ?? ""
+}
+
+/// A sha256 digest as hex, appended to `out`.
+pub fn hex(d: &[32]u8, out: &mut List(u8)) Abort!void {
+    let digits = "0123456789abcdef"
+    for b in d {
+        if out.push(*(digits.get((b >> 4) as usize) ?? &48u8)).is_err() { return Err(Abort.Internal) }
+        if out.push(*(digits.get((b & 15) as usize) ?? &48u8)).is_err() { return Err(Abort.Internal) }
+    }
+    Ok()
 }
 
 /// Whether `base/parts[0]/.../parts[-1]` names its entries with exactly
@@ -170,6 +306,13 @@ pub fn read_text(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!ReadResult {
     var data = List(u8).init(ds.alloc())
     errdefer data.deinit()
     let errno = read_bytes(env, path, &mut data)?
+    if ds.logging() {
+        var a = List(u8).init(heap.page())
+        errdefer a.deinit()
+        read_answer(errno, data.as_slice(), &mut a)?
+        ds.log_note(OP_READ, path, a.as_slice())
+        a.deinit()
+    }
     if errno != 0 {
         data.deinit()
         let m = ds.mark()
@@ -370,7 +513,8 @@ const SeenLink = struct {
 /// `os.path.realpath(path)` (non-strict: a missing component is kept as
 /// written; posixpath's `_joinrealpath` with an explicit work stack instead
 /// of its recursion) into `out`; false if the working directory is unknown.
-pub fn realpath(path: []u8, out: &mut List(u8)) bool {
+/// Not recorded (`realpath` is).
+pub fn realpath_now(path: []u8, out: &mut List(u8)) bool {
     var store = List(u8).init(heap.page())
     var steps = List(Step).init(heap.page())
     var seen = List(SeenLink).init(heap.page())
@@ -533,4 +677,188 @@ fn realpath_steps(
         if not push_components(store, ts, store.len(), steps) { return false }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// Answers and the replay (phase 12a, D-2000)
+
+// The answer of a read: the sha256 hex of the bytes, or `!` and the errno.
+fn read_answer(errno: i32, data: []u8, out: &mut List(u8)) Abort!void {
+    if errno != 0 {
+        put(out, "!")?
+        return errno_name(errno, out)
+    }
+    hex(&sha256.digest(data), out)
+}
+
+/// The answer of whole question `embed`: what reading the embedded file
+/// `real` (limit `limit`) gives -- the sha256 hex of its bytes, or `!` and
+/// the failure's code -- recorded as (`<limit> NUL <real>`, answer).
+pub fn note_embed(ds: &mut Diagnostics, real: []u8, limit: u64, ok: bool, data: []u8, code: []u8) Abort!void {
+    if not ds.logging() { return Ok() }
+    var arg = List(u8).init(heap.page())
+    errdefer arg.deinit()
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    diagnostics.add_u64(&mut arg, limit)?
+    put(&mut arg, "\x00")?
+    put(&mut arg, real)?
+    if ok { hex(&sha256.digest(data), &mut a)? } else {
+        put(&mut a, "!")?
+        put(&mut a, code)?
+    }
+    ds.log_note(OP_EMBED, arg.as_slice(), a.as_slice())
+    a.deinit()
+    arg.deinit()
+    Ok()
+}
+
+/// Records whole question `tree` (`<real> NUL <expected>`, "1" / "0").
+pub fn note_tree(ds: &mut Diagnostics, real: []u8, expected: []u8, ok: bool) Abort!void {
+    if not ds.logging() { return Ok() }
+    var arg = List(u8).init(heap.page())
+    errdefer arg.deinit()
+    put(&mut arg, real)?
+    put(&mut arg, "\x00")?
+    put(&mut arg, expected)?
+    ds.log_note(OP_TREE, arg.as_slice(), bool_answer(ok))
+    arg.deinit()
+    Ok()
+}
+
+/// A log record: its op, and the bounds of its argument and answer.
+pub const Record = struct {
+    pub op: u8,
+    pub a0: u32,
+    pub a1: u32,
+    pub b0: u32,
+    pub b1: u32,
+}
+
+fn get32(b: []u8, at: usize) ?u32 {
+    if at +% 4 > b.len or at +% 4 < at { return None }
+    let v = (b[at] as u32) | ((b[at +% 1] as u32) << 8) | ((b[at +% 2] as u32) << 16) | ((b[at +% 3] as u32) << 24)
+    Some(v)
+}
+
+/// The records of `log` (`Diagnostics.log`'s bytes) into `out`; false when
+/// it is malformed.
+pub fn records(log: []u8, out: &mut List(Record)) bool {
+    var at: usize = 0
+    while at < log.len {
+        let op = log[at]
+        let n = get32(log, at +% 1) ?? return false
+        let a0 = at +% 5
+        let a1 = a0 +% (n as usize)
+        let m = get32(log, a1) ?? return false
+        let b0 = a1 +% 4
+        let b1 = b0 +% (m as usize)
+        if b1 > log.len or b1 < b0 { return false }
+        let r = Record {
+            op: op,
+            a0: u32.try_from(a0) ?? return false,
+            a1: u32.try_from(a1) ?? return false,
+            b0: u32.try_from(b0) ?? return false,
+            b1: u32.try_from(b1) ?? return false,
+        }
+        if out.push(r).is_err() { return false }
+        at = b1
+    }
+    true
+}
+
+/// `log[a..b]`.
+pub fn part(log: []u8, a: u32, b: u32) []u8 { log.slice(a as usize, b as usize) ?? "" }
+
+/// The answer to question (`op`, `arg`) now, without recording, into `out`.
+pub fn answer_now(env: &Env, ds: &mut Diagnostics, op: u8, arg: []u8, out: &mut List(u8)) Abort!void {
+    if op == OP_ISFILE { return put(out, bool_answer(driver.is_file(env, arg))) }
+    if op == OP_ISDIR { return put(out, bool_answer(driver.is_dir(env, arg))) }
+    if op == OP_EXISTS { return put(out, bool_answer(env.fs().stat(arg).is_ok())) }
+    if op == OP_ISLINK { return put(out, bool_answer(islink_now(arg))) }
+    if op == OP_REALPATH {
+        var got = List(u8).init(heap.page())
+        errdefer got.deinit()
+        let ok = realpath_now(arg, &mut got)
+        put(out, if ok { got.as_slice() } else { "!" })?
+        got.deinit()
+        return Ok()
+    }
+    if op == OP_READLINK {
+        var got = List(u8).init(heap.page())
+        errdefer got.deinit()
+        let ok = sys.readlink_into(arg, &mut got)
+        put(out, if ok { got.as_slice() } else { "!" })?
+        got.deinit()
+        return Ok()
+    }
+    if op == OP_LISTDIR {
+        var names = List(u8).init(heap.page())
+        errdefer names.deinit()
+        if names_now(env, arg, &mut names) { names_digest(names.as_slice(), out)? } else { put(out, "!")? }
+        names.deinit()
+        return Ok()
+    }
+    if op == OP_READ {
+        var data = List(u8).init(heap.page())
+        errdefer data.deinit()
+        let errno = read_bytes(env, arg, &mut data)?
+        read_answer(errno, data.as_slice(), out)?
+        data.deinit()
+        return Ok()
+    }
+    if op == OP_EMBED {
+        let sep = mem.index_of(u8, arg, 0) ?? return put(out, "?")
+        let limit = parse_u64(arg.slice(0, sep) ?? "")
+        let real = arg.slice(sep +% 1, arg.len) ?? ""
+        let m = ds.mark()
+        let rd = embed.read_file(env, ds, real, limit)?
+        if rd.ok {
+            hex(&sha256.digest(ds.get_text(rd.data)), out)?
+        } else {
+            put(out, "!")?
+            put(out, &rd.code)?
+        }
+        ds.reset(m)
+        return Ok()
+    }
+    if op == OP_TREE {
+        let sep = mem.index_of(u8, arg, 0) ?? return put(out, "?")
+        let ok = deps.content_matches_now(env, ds, arg.slice(0, sep) ?? "", arg.slice(sep +% 1, arg.len) ?? "")?
+        return put(out, bool_answer(ok))
+    }
+    if op == OP_CSYMS { return csyms.symbols_answer(env, ds, arg, out) }
+    put(out, "?")
+}
+
+fn parse_u64(s: []u8) u64 {
+    var v: u64 = 0
+    for b in s {
+        if b < 48 or b > 57 { return 0 }
+        v = v *% 10 +% ((b -% 48) as u64)
+    }
+    v
+}
+
+/// True iff every question of `log` still has its recorded answer.  The
+/// log must be off (`ds.logging()` false): nothing is recorded.
+pub fn replay(env: &Env, ds: &mut Diagnostics, log: []u8) Abort!bool {
+    var recs = List(Record).init(heap.page())
+    errdefer recs.deinit()
+    var now = List(u8).init(heap.page())
+    errdefer now.deinit()
+    var ok = records(log, &mut recs)
+    if ok {
+        for r in recs.iter() {
+            now.clear()
+            answer_now(env, ds, r.op, part(log, r.a0, r.a1), &mut now)?
+            if not mem.eql(u8, now.as_slice(), part(log, r.b0, r.b1)) {
+                ok = false
+                break
+            }
+        }
+    }
+    now.deinit()
+    recs.deinit()
+    Ok(ok)
 }

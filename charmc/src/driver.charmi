@@ -10,6 +10,7 @@ import ast.Ast
 import ast.NodeId
 import astprint
 import backend
+import buildcache
 import borrow_fn
 import callgraph
 import cheaders
@@ -918,6 +919,9 @@ pub const Result = linear struct {
     pub stack_bound: i128,
     /// `CHARMI_PHASE_TIMES`: the stage timers of this compile (None: not set).
     pub phases: ?phases.Phases,
+    /// The `obj` key of the object (empty: not from or into the build
+    /// cache), which a `build` entry names.
+    pub obj_key: List(u8),
 
     /// The source file the `parse` stage parses instead of reading the
     /// path (the language server's in-memory document, D-1453).
@@ -986,6 +990,7 @@ pub const Result = linear struct {
             c_fact_failed: false,
             stack_bound: 0,
             phases: None,
+            obj_key: List(u8).init(alloc),
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -1010,9 +1015,11 @@ pub const Result = linear struct {
             ir_out,
             frames,
             phases: ph,
+            obj_key,
             ..
         } = self
         match ph { Some(p) => p.deinit(), None => {} }
+        obj_key.deinit()
         ir_out.deinit()
         stack.frames_free(frames)
         cg.deinit()
@@ -2992,20 +2999,33 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         ir_only: false,
         no_passes: false,
     }
+    // The `obj` namespace of the build cache (spec 8.7, D-2000): LLVM runs
+    // only when this IR text and these flags have no entry.
+    var key = List(u8).init(alloc)
+    errdefer key.deinit()
+    let keyed = opts.use_cache and buildcache.obj_key(env, res.ir.as_slice(), &inp, &mut key)?
     var out = backend.emit_out(alloc)
-    let er = backend.emit_object(alloc, res.ir.as_slice(), inp, &mut out)
-    let ok = match er {
-        Ok(b) => b,
-        Err(e) => {
+    var hit = false
+    if keyed { hit = buildcache.load_obj(env, key.as_slice(), &mut out) }
+    if not hit {
+        let er = backend.emit_object(alloc, res.ir.as_slice(), inp, &mut out)
+        let ok = match er {
+            Ok(b) => b,
+            Err(e) => {
+                backend.emit_out_free(out)
+                key.deinit()
+                return Err(e)
+            },
+        }
+        if not ok {
+            let r = d002(ds, "LLVM failure: ", out.err_text.as_slice())
             backend.emit_out_free(out)
-            return Err(e)
-        },
+            key.deinit()
+            return r
+        }
+        if key.len() > 0 { buildcache.store_obj(env, key.as_slice(), &out) }
     }
-    if not ok {
-        let r = d002(ds, "LLVM failure: ", out.err_text.as_slice())
-        backend.emit_out_free(out)
-        return r
-    }
+    mem.replace(List(u8), &mut res.obj_key, key).deinit()
     let backend.EmitOut { object, ir, frames, leftover, err_text } = out
     mem.replace(List(u8), &mut res.object, object).deinit()
     mem.replace(List(u8), &mut res.ir_out, ir).deinit()
@@ -4063,6 +4083,7 @@ pub fn result_reset_backend(res: &mut Result, marked: u32, alloc: mem.Allocator)
     res.object.clear()
     res.libs.clear()
     res.ir_out.clear()
+    res.obj_key.clear()
     stack.frames_free(mem.replace(stack.Frames, &mut res.frames, stack.frames_init(alloc)))
     res.needs_libm = false
     res.main_stack = DEFAULT_MAIN_STACK

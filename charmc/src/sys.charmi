@@ -187,3 +187,155 @@ fn read_fd(fd: i32, limit: u64, out: &mut List(u8)) ReadOutcome {
     }
     ReadOutcome.Read
 }
+
+// ---------------------------------------------------------------------------
+// The build cache's file facts (phase 12a, D-2000): who owns a directory, the
+// identity of a file (the compiler's executable), permissions and times.
+// std.fs's `Metadata` has the size, mode and mtime only.
+
+extern "c" {
+    @stack_hint(16384)
+    fn stat(path: *u8, buf: *mut u8) i32
+    @stack_hint(16384)
+    fn lstat(path: *u8, buf: *mut u8) i32
+    @stack_hint(1024)
+    fn geteuid() u32
+    @stack_hint(1024)
+    fn getpid() i32
+    @stack_hint(16384)
+    fn chmod(path: *u8, mode: u32) i32
+    @stack_hint(16384)
+    fn mkdir(path: *u8, mode: u32) i32
+    @stack_hint(16384)
+    fn utimes(path: *u8, times: ?*u8) i32
+}
+
+/// What `stat_ids` reads of a `struct stat`.
+pub const StatIds = struct {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+// The offsets of (dev, ino, mode, uid, size, mtime, ctime) in `struct stat`
+// (glibc x86-64, the generic Linux layout of AArch64, macOS AArch64 with
+// 64-bit inodes); None where charmc knows no layout (the cache is then off).
+fn stat_offsets() ?[7]usize {
+    match target.os {
+        .Linux => match target.arch {
+            .X86_64 => Some([0, 8, 24, 28, 48, 88, 104]),
+            .Aarch64 => Some([0, 8, 16, 24, 48, 88, 104]),
+        },
+        .Macos => match target.arch {
+            .X86_64 => None,
+            .Aarch64 => Some([0, 8, 4, 16, 96, 48, 64]),
+        },
+        .Windows => None,
+    }
+}
+
+fn le(buf: []u8, at: usize, n: usize) u64 {
+    var v: u64 = 0
+    var i = n
+    while i > 0 {
+        i -= 1
+        let b = match buf.get(at +% i) { Some(x) => *x, None => 0 }
+        v = (v << 8) | (b as u64)
+    }
+    v
+}
+
+fn c_path(path: []u8, cpath: &mut [4097]u8) bool {
+    if path.len > 4096 or mem.index_of(u8, path, 0).is_some() { return false }
+    var i: usize = 0
+    while i < path.len and i < 4096 {
+        cpath[i] = path[i]
+        i += 1
+    }
+    true
+}
+
+/// The identity facts of `path` (`stat`, or `lstat` when `nofollow`), None
+/// when it cannot be read or charmc knows no `struct stat` layout here.
+pub fn stat_ids(path: []u8, nofollow: bool) ?StatIds {
+    let off = stat_offsets() ?? return None
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return None }
+    var buf: [256]u8 = [0u8] ** 256
+    let cview: []u8 = &cpath
+    let view: []mut u8 = &mut buf
+    // SAFETY: `cpath` is NUL-terminated; `buf` holds 256 writable bytes, more
+    // than any of the layouts above (144 bytes at most).
+    let r = unsafe { if nofollow { lstat(cview.ptr, view.ptr) } else { stat(cview.ptr, view.ptr) } }
+    if r != 0 { return None }
+    let b: []u8 = &buf
+    let mode_n: usize = if target.is_macos() { 2 } else { 4 }
+    let dev_n: usize = if target.is_macos() { 4 } else { 8 }
+    let msec = le(b, off[5], 8) as i128
+    let mns = le(b, off[5] +% 8, 8) as i128
+    let csec = le(b, off[6], 8) as i128
+    let cns = le(b, off[6] +% 8, 8) as i128
+    Some(StatIds {
+        dev: le(b, off[0], dev_n),
+        ino: le(b, off[1], 8),
+        mode: le(b, off[2], mode_n).truncate(u32),
+        uid: le(b, off[3], 4).truncate(u32),
+        size: le(b, off[4], 8),
+        mtime_ns: msec *% 1000000000 +% mns,
+        ctime_ns: csec *% 1000000000 +% cns,
+    })
+}
+
+/// The effective user id of this process.
+pub fn euid() u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { geteuid() }
+}
+
+/// This process's id.
+pub fn pid() i32 {
+    // SAFETY: getpid has no preconditions.
+    unsafe { getpid() }
+}
+
+/// `chmod(path, mode)`; false on failure.
+pub fn chmod_to(path: []u8, mode: u32) bool {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated.
+    unsafe { chmod(cview.ptr, mode) } == 0
+}
+
+/// `mkdir(path, mode)`; true when it made the directory.
+pub fn mkdir_mode(path: []u8, mode: u32) bool {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated.
+    unsafe { mkdir(cview.ptr, mode) } == 0
+}
+
+/// Sets the access and modification times of `path` to now; false on
+/// failure.
+pub fn touch(path: []u8) bool {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated; a null `times` means now.
+    unsafe { utimes(cview.ptr, None) } == 0
+}
+
+test "stat_ids reads this directory" {
+    let got = stat_ids(".", false)
+    if stat_offsets().is_some() {
+        let ids = got ?? return testing.expect(false)
+        testing.expect(ids.uid == euid())?
+        testing.expect((ids.mode & 61440) == 16384)?
+        testing.expect(ids.ino != 0)?
+    }
+}

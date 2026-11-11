@@ -1,31 +1,48 @@
-// buildcache: the build cache (phase 8x port of charmi0/buildcache.py;
-// decisions D-440.., D-625).
+// buildcache: the build cache of spec 8.7 (phase 12a, decisions D-2000..;
+// a port of charmi0/buildcache.py, D-440..D-446).
 //
-// charmc has no build cache (D-625): charmi0's entries are Python pickles
-// keyed by the hash of charmi0's own sources, which charmc can neither read
-// nor write.  So every namespace is off (`enabled` is false, every `load`
-// a miss, every `store` nothing) and a charmc compile behaves as charmi0's
-// with `--no-cache`, which spec 8.7 makes observably identical.  What does
-// not depend on the pickles is ported whole: the locations, the size limit,
-// the keys' digest, and `charmc cache dir|stats|clean` (charmc manages the
-// same directory, ~/.cache/charmc).
-// Divergence (D-1044): `evict` takes no flock (std has none; TEMP(8x)).
+// Two namespaces are read and written, below `$XDG_CACHE_HOME/charmc/`
+// (default `~/.cache/charmc/`): `obj` (the object LLVM made from one IR
+// text: driver.stage_codegen) and `build` (a whole compile and the input
+// log it depends on: buildstore.charmi).  `ast` and `check` are not
+// implemented yet (D-2000): `stats` and `clean` count and remove their
+// directories, nothing reads or writes them.
+//
+// An entry is the file `<ns>/<key[:2]>/<key>.entry`: the header
+// `charmc-cache NUL <ns> NUL <format> NUL <key> NUL`, then the payload (the
+// `w_*` records below).  A key is the sha256 hex of NUL words that start
+// with the namespace, its format and the compiler's identity
+// (`compiler_id`).  Nothing here reports anything: a cache that cannot be
+// used is a miss, and a store that fails is skipped.
+// Divergence (D-1044): `evict` takes no flock (std has none): an O_EXCL
+// lock file instead (`maybe_evict`).
 
+import backend
 import diagnostics.Abort
 import std.collections.List
 import std.env.Env
 import std.fs
+import std.fs.File
+import std.hash.sha256
 import std.heap
 import std.mem
 import std.mem.AllocError
 import std.testing
 import support.pyfmt
 import support.sort
+import stack as fstack
+import sys
 
 pub const NAMESPACES: [4][]u8 = ["ast", "check", "obj", "build"]
 pub const DEFAULT_LIMIT: i64 = 1073741824
 pub const REFRESH_SECONDS: u64 = 3600
 pub const SCAN_SECONDS: u64 = 30
+/// A lock file older than this is left over from a process that died.
+pub const STALE_LOCK_SECONDS: u64 = 600
+const REFRESH_I64: i64 = 3600
+const SCAN_I64: i64 = 30
+const STALE_I64: i64 = 600
+pub const MAGIC: []u8 = "charmc-cache"
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     match out.extend_from_slice(s) {
@@ -47,13 +64,28 @@ fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
     put(out, b)
 }
 
-/// False: charmc has no build cache (D-625).
-pub fn enabled() bool { false }
+/// The format word of namespace `ns` (bumped when its payload changes);
+/// empty for a namespace charmc does not implement.
+pub fn format_of(ns: []u8) []u8 {
+    if mem.eql(u8, ns, "obj") { return "1" }
+    if mem.eql(u8, ns, "build") { return "1" }
+    ""
+}
 
-/// `--no-cache`: nothing to do (the cache is always off).
-pub fn disable() void {}
+/// `CHARMI_NO_CACHE=1`: the environment's `--no-cache`.
+pub fn env_disabled(env: &Env) bool {
+    mem.eql(u8, strip(env.vars().get("CHARMI_NO_CACHE") ?? ""), "1")
+}
 
-/// `CHARMI_CACHE_ONLY=ast,obj` restricts the cache to those namespaces.
+/// Whether namespace `ns` is read and written: implemented, not switched
+/// off by `CHARMI_NO_CACHE` / `CHARMI_CACHE_ONLY`, and the directory usable.
+/// (`--no-cache` is the caller's: `Options.use_cache`.)
+pub fn active(env: &Env, ns: []u8) bool {
+    if format_of(ns).len == 0 or env_disabled(env) or not namespace_enabled(env, ns) { return false }
+    usable(env)
+}
+
+/// `CHARMI_CACHE_ONLY=obj,build` restricts the cache to those namespaces.
 pub fn namespace_enabled(env: &Env, ns: []u8) bool {
     let text = strip(env.vars().get("CHARMI_CACHE_ONLY") ?? "")
     if text.len == 0 { return true }
@@ -66,10 +98,6 @@ pub fn namespace_enabled(env: &Env, ns: []u8) bool {
     }
     false
 }
-
-pub fn build_enabled() bool { enabled() }
-
-pub fn check_enabled() bool { enabled() }
 
 fn strip(s: []u8) []u8 {
     var a: usize = 0
@@ -99,9 +127,49 @@ pub fn ns_dir(env: &Env, ns: []u8, out: &mut List(u8)) Abort!void {
     put(out, ns)
 }
 
-pub fn usable() bool { false }
+const S_IFMT: u32 = 61440
+const S_IFDIR: u32 = 16384
+const S_IFLNK: u32 = 40960
 
-pub fn reset() void {}
+/// The cache directory exists (made mode 0700 when missing, and made 0700
+/// when it is ours with more) and is owned by this user: a directory of
+/// anyone else is neither read nor written; a root that is a symbolic link
+/// is the user's choice of a directory, never chmod'ed, and used only when
+/// nobody else can write to it (charmi0's rules, D-440).
+pub fn usable(env: &Env) bool {
+    var r = List(u8).init(heap.page())
+    let ok = match root_dir(env, &mut r) {
+        Ok(_) => usable_at(env, r.as_slice()),
+        Err(_) => false,
+    }
+    r.deinit()
+    ok
+}
+
+fn usable_at(env: &Env, r: []u8) bool {
+    if sys.stat_ids(r, true).is_none() {
+        make_parents(env, r)
+        let _ = sys.mkdir_mode(r, 448)
+    }
+    let l = sys.stat_ids(r, true) ?? return false
+    let me = sys.euid()
+    if (l.mode & S_IFMT) == S_IFLNK {
+        let t = sys.stat_ids(r, false) ?? return false
+        return (t.mode & S_IFMT) == S_IFDIR and t.uid == me and (t.mode & 18) == 0
+    }
+    if (l.mode & S_IFMT) != S_IFDIR or l.uid != me { return false }
+    if (l.mode & 63) != 0 { return sys.chmod_to(r, 448) }
+    true
+}
+
+// Every directory above `p` (with the umask), as `os.makedirs` of its parent.
+fn make_parents(env: &Env, p: []u8) void {
+    var i: usize = 1
+    while i < p.len {
+        if byte(p, i) == 47 { let _ = env.fs().create_dir(p.slice(0, i) ?? p) }
+        i = i +% 1
+    }
+}
 
 /// The size limit in bytes (`CHARMI_CACHE_MAX`; 0 unlimited).
 pub fn limit(env: &Env) i64 {
@@ -135,19 +203,348 @@ pub fn parse_size(text: []u8) i64 {
 /// sha256 hex of `parts` (NUL words: each part followed by a NUL).
 pub fn digest(parts: []u8, out: &mut List(u8)) AllocError!void { pyfmt.sha256_hex(out, parts, 64) }
 
-/// `<ns dir>/<key[:2]>/<key>.pickle`.
+/// `parts` words: `w` and a NUL.
+pub fn push_word(parts: &mut List(u8), w: []u8) Abort!void {
+    put(parts, w)?
+    put(parts, "\x00")
+}
+
+/// `n` in decimal and a NUL.
+pub fn word_u64(parts: &mut List(u8), n: u64) Abort!void {
+    match pyfmt.fmt_i64(parts, i64.try_from(n) ?? -1, 10, false, 0, false) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    put(parts, "\x00")
+}
+
+/// The key of an entry of `ns`: the digest of `ns`, its format, the
+/// compiler's identity and `parts` (NUL words).
+pub fn key_of(ns: []u8, compiler: []u8, parts: []u8, out: &mut List(u8)) Abort!void {
+    var all = List(u8).init(heap.page())
+    errdefer all.deinit()
+    push_word(&mut all, ns)?
+    push_word(&mut all, format_of(ns))?
+    push_word(&mut all, compiler)?
+    put(&mut all, parts)?
+    let r = digest(all.as_slice(), out)
+    all.deinit()
+    match r {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// `<ns dir>/<key[:2]>/<key>.entry`.
 pub fn entry_path(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) Abort!void {
     ns_dir(env, ns, out)?
     put(out, "/")?
     put(out, key.slice(0, if key.len < 2 { key.len } else { 2 }) ?? "")?
     put(out, "/")?
     put(out, key)?
-    put(out, ".pickle")
+    put(out, ".entry")
 }
 
-pub fn load() bool { false }
+fn header(ns: []u8, key: []u8, out: &mut List(u8)) Abort!void {
+    push_word(out, MAGIC)?
+    push_word(out, ns)?
+    push_word(out, format_of(ns))?
+    push_word(out, key)
+}
 
-pub fn store() bool { false }
+/// The compiler's identity: the sha256 of the running executable (which
+/// links its LLVM statically, so the LLVM version is part of it), memoized
+/// in `<root>/compiler/<digest of the executable's path, device, inode,
+/// size, mtime and ctime>` so that only the first compile of a new charmc
+/// reads it whole.  Appended to `out`; false when it cannot be told (no
+/// cache then).
+pub fn compiler_id(env: &Env, out: &mut List(u8)) bool {
+    var exe = List(u8).init(heap.page())
+    var memo = List(u8).init(heap.page())
+    var got = List(u8).init(heap.page())
+    let ok = match compiler_id_in(env, &mut exe, &mut memo, &mut got) {
+        Ok(b) => b and out.extend_from_slice(got.as_slice()).is_ok(),
+        Err(_) => false,
+    }
+    got.deinit()
+    memo.deinit()
+    exe.deinit()
+    ok
+}
+
+fn compiler_id_in(env: &Env, exe: &mut List(u8), memo: &mut List(u8), got: &mut List(u8)) Abort!bool {
+    if not sys.readlink_into("/proc/self/exe", exe) { return Ok(false) }
+    let ids = sys.stat_ids(exe.as_slice(), false) ?? return Ok(false)
+    var parts = List(u8).init(heap.page())
+    errdefer parts.deinit()
+    push_word(&mut parts, "compiler")?
+    push_word(&mut parts, exe.as_slice())?
+    word_u64(&mut parts, ids.dev)?
+    word_u64(&mut parts, ids.ino)?
+    word_u64(&mut parts, ids.size)?
+    word_u64(&mut parts, u64.try_from(ids.mtime_ns) ?? 0)?
+    word_u64(&mut parts, u64.try_from(ids.ctime_ns) ?? 0)?
+    var name = List(u8).init(heap.page())
+    errdefer name.deinit()
+    if digest(parts.as_slice(), &mut name).is_err() { return Err(Abort.Internal) }
+    parts.deinit()
+    root_dir(env, memo)?
+    put(memo, "/compiler")?
+    let dl = memo.len()
+    put(memo, "/")?
+    put(memo, name.as_slice())?
+    name.deinit()
+    if env.fs().read_into(memo.as_slice(), got).is_ok() and got.len() == 64 and is_hex(got.as_slice()) {
+        return Ok(true)
+    }
+    got.clear()
+    if not hash_file(env, exe.as_slice(), got) { return Ok(false) }
+    // The memo, written as an entry is (a whole file or none).
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    put(&mut d, memo.as_slice().slice(0, dl) ?? "")?
+    let _ = sys.mkdir_mode(d.as_slice(), 448)
+    d.deinit()
+    let _ = write_atomic(env, memo.as_slice(), got.as_slice(), "")
+    Ok(true)
+}
+
+fn is_hex(s: []u8) bool {
+    for b in s {
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) { return false }
+    }
+    true
+}
+
+/// The sha256 hex of the file `path`, read in 64 KiB pieces, into `out`.
+pub fn hash_file(env: &Env, path: []u8, out: &mut List(u8)) bool {
+    var f = match File.open(env.fs(), path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    var h = sha256.Sha256.init()
+    var buf: [65536]u8 = [0u8] ** 65536
+    var ok = true
+    loop {
+        let view: []mut u8 = &mut buf
+        match f.read(view) {
+            Ok(0) => break,
+            Ok(n) => {
+                let all: []u8 = &buf
+                h.update(all.slice(0, n) ?? "")
+            },
+            Err(_) => {
+                ok = false
+                break
+            },
+        }
+    }
+    let _ = f.close()
+    if ok { hex_into(&h.finish(), out) } else { false }
+}
+
+/// A sha256 digest as hex, appended to `out`.
+pub fn hex_into(d: &[32]u8, out: &mut List(u8)) bool {
+    let hex = "0123456789abcdef"
+    for b in d {
+        if out.push(*(hex.get((b >> 4) as usize) ?? &48u8)).is_err() { return false }
+        if out.push(*(hex.get((b & 15) as usize) ?? &48u8)).is_err() { return false }
+    }
+    true
+}
+
+/// The payload of entry `key` of `ns`, appended to `out`; false (a miss)
+/// when the cache is off for `ns` or the entry is missing, unreadable, or
+/// not of this format and key (silently: the compile that missed writes it
+/// again).  A hit whose modification time is over an hour old is touched
+/// (the eviction is least recently used first).
+pub fn load(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    if not active(env, ns) { return false }
+    var p = List(u8).init(heap.page())
+    var data = List(u8).init(heap.page())
+    var hdr = List(u8).init(heap.page())
+    var ok = entry_path(env, ns, key, &mut p).is_ok() and header(ns, key, &mut hdr).is_ok()
+    if ok { ok = env.fs().read_into(p.as_slice(), &mut data).is_ok() }
+    if ok { ok = mem.starts_with(u8, data.as_slice(), hdr.as_slice()) }
+    if ok {
+        let body = data.as_slice().slice(hdr.len(), data.len()) ?? ""
+        ok = out.extend_from_slice(body).is_ok()
+    }
+    if ok { refresh(env, p.as_slice()) }
+    hdr.deinit()
+    data.deinit()
+    p.deinit()
+    ok
+}
+
+/// The seconds since the Unix epoch, now.
+fn now_secs(env: &Env) i64 {
+    let t = env.clock().wall()
+    match t.since_epoch() {
+        Some(d) => i64.try_from(d.as_nanos() / 1000000000) ?? 0,
+        None => 0,
+    }
+}
+
+fn mtime_secs(env: &Env, p: []u8) ?i64 {
+    match env.fs().stat(p) {
+        Ok(m) => match m.modified().since_epoch() {
+            Some(d) => i64.try_from(d.as_nanos() / 1000000000),
+            None => Some(0),
+        },
+        Err(_) => None,
+    }
+}
+
+fn refresh(env: &Env, p: []u8) void {
+    let t = mtime_secs(env, p) ?? return
+    if now_secs(env) -% t > REFRESH_I64 { let _ = sys.touch(p) }
+}
+
+/// Writes entry `key` of `ns` (to a temporary file in its directory, then
+/// renamed over the entry, so concurrent compiles each leave a whole
+/// entry); false when it could not be (silently).
+pub fn store(env: &Env, ns: []u8, key: []u8, payload: []u8) bool {
+    if not active(env, ns) or key.len < 2 { return false }
+    var p = List(u8).init(heap.page())
+    var hdr = List(u8).init(heap.page())
+    var ok = entry_path(env, ns, key, &mut p).is_ok() and header(ns, key, &mut hdr).is_ok()
+    if ok {
+        // `<root>/<ns>` and `<root>/<ns>/<xx>`, each 0700.
+        let sub = p.as_slice().slice(0, p.len() -% key.len -% 7) ?? ""
+        let top = sub.slice(0, sub.len -% 3) ?? ""
+        let _ = sys.mkdir_mode(top, 448)
+        let _ = sys.mkdir_mode(sub, 448)
+        ok = write_atomic(env, p.as_slice(), hdr.as_slice(), payload)
+    }
+    hdr.deinit()
+    p.deinit()
+    ok
+}
+
+// `a` then `b` into `path` through `path.tmp-<pid>`, renamed.
+fn write_atomic(env: &Env, path: []u8, a: []u8, b: []u8) bool {
+    var tmp = List(u8).init(heap.page())
+    let named = put(&mut tmp, path).is_ok() and put(&mut tmp, ".tmp-").is_ok() and
+        word_u64(&mut tmp, u64.try_from(sys.pid()) ?? 0).is_ok()
+    // `word_u64` ends the number with a NUL: drop it.
+    if named { tmp.truncate(tmp.len() -% 1) }
+    var ok = named
+    if ok {
+        ok = match File.create(env.fs(), tmp.as_slice()) {
+            Ok(f) => {
+                var g = f
+                let w = g.write_all(a).is_ok() and g.write_all(b).is_ok()
+                g.close().is_ok() and w
+            },
+            Err(_) => false,
+        }
+        if ok { ok = env.fs().rename(tmp.as_slice(), path).is_ok() }
+        if not ok { let _ = env.fs().remove_file(tmp.as_slice()) }
+    }
+    tmp.deinit()
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Payload records: little-endian words and byte strings (a u32 length, then
+// the bytes).  `Rd` reads them back; any read past the end sets `bad`, and
+// a payload with `bad` set is a miss.
+
+pub fn w_u8(out: &mut List(u8), v: u8) Abort!void {
+    match out.push(v) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+pub fn w_u32(out: &mut List(u8), v: u32) Abort!void { w_le(out, v as u64, 4) }
+
+pub fn w_u64(out: &mut List(u8), v: u64) Abort!void { w_le(out, v, 8) }
+
+pub fn w_i128(out: &mut List(u8), v: i128) Abort!void {
+    // SAFETY: reinterpreting the bits of an `i128` as a `u128` is defined.
+    let u: u128 = unsafe { @bit_cast(u128, v) }
+    w_le(out, u.truncate(u64), 8)?
+    w_le(out, (u >> 64).truncate(u64), 8)
+}
+
+fn w_le(out: &mut List(u8), v: u64, n: usize) Abort!void {
+    var i: usize = 0
+    var x = v
+    while i < n {
+        w_u8(out, x.truncate(u8))?
+        x = x >> 8
+        i = i +% 1
+    }
+    Ok()
+}
+
+pub fn w_bytes(out: &mut List(u8), s: []u8) Abort!void {
+    w_u32(out, u32.try_from(s.len) ?? return Err(Abort.Internal))?
+    put(out, s)
+}
+
+pub fn w_bool(out: &mut List(u8), b: bool) Abort!void { w_u8(out, if b { 1 } else { 0 }) }
+
+/// A reader of `w_*` records over a payload the caller passes to each call.
+pub const Rd = struct {
+    pub at: usize,
+    pub bad: bool,
+
+    pub fn init() Rd { Rd { at: 0, bad: false } }
+
+    fn le(self: &mut Self, data: []u8, n: usize) u64 {
+        if self.bad or data.len < self.at or data.len -% self.at < n {
+            self.bad = true
+            return 0
+        }
+        var v: u64 = 0
+        var i = n
+        while i > 0 {
+            i = i -% 1
+            v = (v << 8) | (byte(data, self.at +% i) as u64)
+        }
+        self.at = self.at +% n
+        v
+    }
+
+    pub fn r_u8(self: &mut Self, data: []u8) u8 { self.le(data, 1).truncate(u8) }
+
+    pub fn r_u32(self: &mut Self, data: []u8) u32 { self.le(data, 4).truncate(u32) }
+
+    pub fn r_u64(self: &mut Self, data: []u8) u64 { self.le(data, 8) }
+
+    pub fn r_bool(self: &mut Self, data: []u8) bool { self.le(data, 1) != 0 }
+
+    pub fn r_i128(self: &mut Self, data: []u8) i128 {
+        let lo = self.le(data, 8) as u128
+        let hi = self.le(data, 8) as u128
+        // SAFETY: reinterpreting the bits of a `u128` as an `i128` is defined.
+        unsafe { @bit_cast(i128, lo | (hi << 64)) }
+    }
+
+    /// A byte string: its bounds in `data` ((0, 0) once `bad`).
+    pub fn bytes(self: &mut Self, data: []u8) (usize, usize) {
+        let n = self.le(data, 4) as usize
+        if self.bad or data.len -% self.at < n {
+            self.bad = true
+            return (0, 0)
+        }
+        let a = self.at
+        self.at = self.at +% n
+        (a, self.at)
+    }
+
+    /// Whether every byte was read and nothing was missing.
+    pub fn done(self: &Self, data: []u8) bool { not self.bad and self.at == data.len }
+}
+
+/// `data[a..b]` for `Rd.bytes`'s bounds.
+pub fn at(data: []u8, ab: (usize, usize)) []u8 {
+    let (a, b) = ab
+    data.slice(a, b) ?? ""
+}
 
 /// An entry file: its path (in `Files.buf`), size and mtime (ns).
 const FileEnt = struct {
@@ -384,7 +781,42 @@ pub fn evict(env: &Env, max_bytes: i64) Abort!u64 {
     Ok(removed)
 }
 
-pub fn maybe_evict() void {}
+/// After a process stored something: `evict(limit)`, at most every
+/// `SCAN_SECONDS` (the modification time of `<root>/.evict-stamp`) and not
+/// while another process evicts (`<root>/.evict-lock`, created exclusively;
+/// one older than `STALE_LOCK_SECONDS` was left by a process that died and
+/// is removed).
+pub fn maybe_evict(env: &Env) void {
+    let max = limit(env)
+    if max <= 0 or not usable(env) { return }
+    var stamp = List(u8).init(heap.page())
+    var lock = List(u8).init(heap.page())
+    let named = root_dir(env, &mut stamp).is_ok() and root_dir(env, &mut lock).is_ok() and
+        put(&mut stamp, "/.evict-stamp").is_ok() and put(&mut lock, "/.evict-lock").is_ok()
+    if named { evict_locked(env, stamp.as_slice(), lock.as_slice(), max) }
+    lock.deinit()
+    stamp.deinit()
+}
+
+fn evict_locked(env: &Env, stamp: []u8, lock: []u8, max: i64) void {
+    let now = now_secs(env)
+    if mtime_secs(env, stamp) is Some(t) and now >= t and now -% t < SCAN_I64 { return }
+    var o = fs.OpenOptions.new()
+    o.write = true
+    o.create_new = true
+    match File.open_with(env.fs(), lock, o) {
+        Ok(f) => { let _ = f.close() },
+        Err(_) => {
+            if mtime_secs(env, lock) is Some(t) and now -% t > STALE_I64 {
+                let _ = env.fs().remove_file(lock)
+            }
+            return
+        },
+    }
+    if not sys.touch(stamp) { let _ = env.fs().write_file(stamp, "") }
+    let _ = evict(env, max)
+    let _ = env.fs().remove_file(lock)
+}
 
 fn remove_tree(env: &Env, d: []u8) Abort!void {
     var files = List(u8).init(heap.page())
@@ -566,8 +998,6 @@ pub fn cache_main(env: &Env, argv: [][]u8) Abort!u8 {
 
 const ALL_NS: [6][]u8 = ["ast", "check", "obj", "build", "std-ast", "pkg"]
 
-/// None: charmc never keys a compile (D-625).
-pub fn build_key() ?u32 { None }
 
 test "sizes parse as charmi0's" {
     testing.expect(parse_size("123") == 123)?
@@ -575,4 +1005,106 @@ test "sizes parse as charmi0's" {
     testing.expect(parse_size("1g") == 1073741824)?
     testing.expect(parse_size("x") == -1)?
     testing.expect(parse_size("") == -1)?
+}
+
+// ---------------------------------------------------------------------------
+// `obj`: the object LLVM made from one IR text (spec 8.7), with the frame
+// sizes it reported (the stack check, 5.5, is judged from them) and the
+// verified module text `--emit-llvm` writes.
+
+/// The `obj` key of IR text `ir` emitted with `inp` (everything LLVM's
+/// output depends on: the text, the triple, CPU and features, the
+/// optimisation level, `-g`, what is asked for, and the compiler, whose
+/// LLVM is linked in), into `out`; false when the namespace is off.
+pub fn obj_key(env: &Env, ir: []u8, inp: &backend.EmitIn, out: &mut List(u8)) Abort!bool {
+    if not active(env, "obj") { return Ok(false) }
+    var comp = List(u8).init(heap.page())
+    errdefer comp.deinit()
+    if not compiler_id(env, &mut comp) {
+        comp.deinit()
+        return Ok(false)
+    }
+    var parts = List(u8).init(heap.page())
+    errdefer parts.deinit()
+    push_word(&mut parts, inp.triple)?
+    push_word(&mut parts, inp.cpu)?
+    push_word(&mut parts, inp.features)?
+    word_u64(&mut parts, (inp.level as usize) as u64)?
+    push_word(&mut parts, if inp.debug { "g" } else { "g0" })?
+    push_word(&mut parts, if inp.want_ir { "ir" } else { "-" })?
+    push_word(&mut parts, if inp.ir_only { "ir-only" } else { "-" })?
+    push_word(&mut parts, if inp.no_passes { "no-passes" } else { "-" })?
+    var ih = List(u8).init(heap.page())
+    errdefer ih.deinit()
+    if not hex_into(&sha256.digest(ir), &mut ih) { return Err(Abort.Internal) }
+    push_word(&mut parts, ih.as_slice())?
+    ih.deinit()
+    key_of("obj", comp.as_slice(), parts.as_slice(), out)?
+    parts.deinit()
+    comp.deinit()
+    Ok(true)
+}
+
+/// Entry `key` of `obj` into `out` (fresh from `backend.emit_out`); false
+/// (a miss, `out` untouched) when it is not there or not whole.
+pub fn load_obj(env: &Env, key: []u8, out: &mut backend.EmitOut) bool {
+    var data = List(u8).init(heap.page())
+    var ok = load(env, "obj", key, &mut data)
+    if ok { ok = obj_from(data.as_slice(), out) }
+    data.deinit()
+    ok
+}
+
+fn obj_from(d: []u8, out: &mut backend.EmitOut) bool {
+    var rd = Rd.init()
+    var frames = fstack.frames_init(heap.page())
+    let n = rd.r_u32(d)
+    var i: u32 = 0
+    var ok = true
+    while i < n and not rd.bad {
+        let name = at(d, rd.bytes(d))
+        let size = rd.r_i128(d)
+        if rd.bad { break }
+        if fstack.frames_add(&mut frames, name, size).is_err() {
+            ok = false
+            break
+        }
+        i = i +% 1
+    }
+    let obj = rd.bytes(d)
+    let ir = rd.bytes(d)
+    ok = ok and rd.done(d)
+    var o = List(u8).init(heap.page())
+    var t = List(u8).init(heap.page())
+    if ok { ok = o.extend_from_slice(at(d, obj)).is_ok() and t.extend_from_slice(at(d, ir)).is_ok() }
+    if ok {
+        backend.emit_out_set(out, o, t, frames)
+    } else {
+        o.deinit()
+        t.deinit()
+        fstack.frames_free(frames)
+    }
+    ok
+}
+
+/// Stores what LLVM made (`out`) as entry `key` of `obj`; then evicts if
+/// it is time (`maybe_evict`).
+pub fn store_obj(env: &Env, key: []u8, out: &backend.EmitOut) void {
+    var p = List(u8).init(heap.page())
+    if obj_payload(out, &mut p).is_ok() and store(env, "obj", key, p.as_slice()) { maybe_evict(env) }
+    p.deinit()
+}
+
+fn obj_payload(out: &backend.EmitOut, p: &mut List(u8)) Abort!void {
+    let n = fstack.frames_count(&out.frames)
+    w_u32(p, n)?
+    var i: u32 = 0
+    while i < n {
+        let (name, size) = fstack.frames_entry(&out.frames, i)
+        w_bytes(p, name)?
+        w_i128(p, size)?
+        i = i +% 1
+    }
+    w_bytes(p, out.object.as_slice())?
+    w_bytes(p, out.ir.as_slice())
 }
