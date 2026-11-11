@@ -121,11 +121,15 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   commit, rebase, run the cheap checks, queue the gate (the coordinator's gate script lands it), write the lane's
   `scratch/STATE.md` (what is queued, what is left, the exact next steps), report, and end.  A gate failure goes to a
   fresh, short agent with the failure and STATE.md.
-- **Never wait in the shell** on a gate, another lane or master (`until grep ...; do sleep ...; done`, loops of
-  `git fetch` waiting for master to move).  Run your own long build in the background and keep working, or end your
-  turn and carry on when it finishes.  A foreground command over 5 minutes is a smell.  But do not over-correct:
-  ending after every small step and leaving the rest "for the next agent" is also wrong.  End when the work is
-  queued, done, or blocked on someone else.
+- **Never wait in the shell**, for any length of time: no `until grep ...; do sleep ...; done`, no loops of
+  `git fetch` waiting for master to move, not even short ones.  Start your own long job with the Bash tool's
+  `run_in_background`; a subagent that ends its turn IS woken again when that job finishes, so ending the turn is
+  safe.  To watch for a condition, use the Monitor tool, not a Bash loop (the Bash tool's hint about "an until-loop"
+  means inside Monitor).  Meanwhile do independent work, or end your turn.  But do not over-correct: ending after
+  every small step and leaving the rest "for the next agent" is also wrong.  End when the work is queued, done, or
+  blocked on someone else.
+- **Cheap checks before the gate are fmt --check, the goldens and the targeted tests your change touches.**  Do not
+  run `./ci.sh --quick` before queueing: the smoke gate runs that tier itself.
 - **Inner loop for charmc work: no chain build per edit.**  `tests/charmc/build.py` rebuilds HEAD through every seed
   link (minutes).  Use `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi` for compile errors
   (seconds), and one -O0 compile of your tree with your previous build for a binary to test
