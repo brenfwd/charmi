@@ -480,3 +480,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
+### 11ab findings (charmc code generation readability, 2026-11-11; D-1883)
+
+- **A method cannot be named after a built-in type** (11w naming table): `fn i64(self: &mut Self, v: i64)` on
+  `FnBuilder` is N002 "`i64` is a built-in type and cannot be redefined", although `fb.i64(0)` (the slice's target
+  spelling, like Cranelift's `ins().iconst(types::I64, 0)`) is unambiguous after a `.`; charmc spells it
+  `fb.const_i64(0)`.  Repro: any struct with `fn i64(self: &Self) i64 { 0 }`.
+- **Reading a Copy field of a base passed `&mut` in the same call is B001** (borrow checker, two-phase borrows):
+  `global_or_declare(fb.g, "environ", fb.g.ptr_type)` and `message_with(fb.g, .., wasi_stack_size(fb.g.opts.main_stack), ..)`
+  (charmc/src/codegen.charmi `gen_main_wasi`, `gen_main`, `protect_relro`: 4 sites) need the field in a `let` first,
+  while `fb.store_i64(thread_stack_size(fb.g.opts.main_stack), size)` (a method receiver) is accepted.  Rust evaluates
+  the arguments before activating the `&mut` (two-phase borrows).  Repro: `fn f(a: &mut S, n: i64) {}` called as
+  `f(x.s, x.s.n)` with `x.s: &mut S`.
+- **No default arguments** (11x): `fb.binop(op, l, r, "")`, `fb.ptr_to_i64(v, "")`, `fb.load_i64(p, "")` pass an empty
+  IR name at nearly every call (FnBuilder could grow `_named` variants, which is the copy-a-variant pattern the
+  conventions forbid).
+- **A message with a number known at generation time** still takes `List(u8)` + `[20]u8` + `fmt_u64` + `deinit` in
+  charmc (now once, in `message_with`); std's `fmt(..)` gives a `Formatted` that still needs an allocator and a release
+  to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line).

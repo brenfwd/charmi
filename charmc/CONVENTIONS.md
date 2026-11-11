@@ -71,3 +71,25 @@ charmi0, since deleted).
   addresses (charmi0's `id()`-keyed dicts were reproduced by insertion order).
 - Output is deterministic (spec 8.6) and is checked against the goldens
   (tests/charmc/golden.py) and the bootstrap (stage 2 == stage 3).
+
+## Code generation
+
+- Build a hand-written LLVM function (an entry point, a start-up helper)
+  with `FnBuilder` (codegen.charmi, D-1880): `var fb = FnBuilder.new(g, f)?`,
+  then one method per instruction, named after it (`fb.store(v, p)?`,
+  `fb.load_i64(p, "")?`, `fb.branch_if(c, then, other)?`, `fb.at(blk)?`),
+  constants with `fb.const_i64(n)?`.  No hidden IR: every instruction is
+  still one call, in the order it is emitted (the IR's numbering follows
+  it), and errors still propagate with `?`.
+- Name slots, indices and status values: an enum (`Slot`, the start
+  context's words, `slot as i64` its index) or constants
+  (`STATUS_NOT_RUN`), the layout taken from it in one place (`SLOTS`).
+  Never `sg_slot(.., 3)`.
+- Never copy a function to make a variant (a target, an OS, a mode):
+  extract the shared part and call it from both (`start_ctx` is every
+  entry's start context; `ret_result`, `startup_fn`).  "Get the global or
+  declare it" is `global_or_declare`; a message with a number in it is
+  `message_with`.
+- A refactor of codegen must leave the IR byte-identical: compare
+  `--emit-llvm` of the corpus (every target the change touches) before and
+  after (slice 11ab's scratch `ircmp.sh`, tools/irhash.py).
