@@ -553,7 +553,9 @@ class SeedTests(unittest.TestCase):
             return False
         r = subprocess.run(["git", "diff", "--quiet", m.group(1), "--", "charmc", "std"], cwd=REPO,
                            capture_output=True, timeout=scaled(60))
-        return r.returncode == 0
+        st = subprocess.run(["git", "status", "--porcelain", "--", "charmc", "std"], cwd=REPO, capture_output=True,
+                            text=True, timeout=scaled(60))
+        return r.returncode == 0 and st.returncode == 0 and st.stdout.strip() == ""
 
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_check_reproduces_the_seed(self):

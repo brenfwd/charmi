@@ -102,42 +102,62 @@ link is found on the commit that needs it.
 ## The wasm seed
 
 A second path from source to HEAD's charmc that needs no Python and no chain: a checked-in WebAssembly build of
-charmc and a small C interpreter (decisions D-1948..D-1950).
+charmc and a small C interpreter (decisions D-1948..D-1950, D-2020).
 
 ```
 sh bootstrap/wasm_bootstrap.sh                      # the interpreter runs the seed (the trust root)
 sh bootstrap/wasm_bootstrap.sh --runtime wasmtime   # the same with wasmtime, when it is installed
 ```
 
-It needs a C compiler (`$CC`, default `cc`), `sh`, `gzip`, clang (`$CLANG`, default the one beside llvm-config) and
-LLVM 22's static libraries (`$LLVM_CONFIG`).  Run it in a memory-capped scope (CLAUDE.md): stage 0 takes about
-3 GB.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
+It needs a C compiler (`$CC`, default `cc`), `sh`, `gzip`, `git`, clang (`$CLANG`, default the one beside
+llvm-config) and LLVM 22's static libraries (`$LLVM_CONFIG`).  Run it in a memory-capped scope (CLAUDE.md): stage 0
+takes about 3 GB.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
 
 1. `gzip -dc bootstrap/charmc.wasm.gz` and check its sha256 against `bootstrap/charmc.wasm.txt`.
 2. Measure the host's C facts the seed cannot ask a preprocessor for (`errno`, the `addchdir` file action,
    `struct stat`, `free_sized`) with `$CC`, and pass them as `$CHARMI_C_FACTS`.
 3. Stage 0: build `bootstrap/wasm.c` (one C99 file, the interpreter) with `$CC`; the seed, under it (or wasmtime),
-   compiles this tree's `charmc/src` for the host triple to LLVM IR (`--emit-llvm-raw=PATH --stop-after=irbuild`;
-   the seed has no LLVM, D-1949).  The IR is byte-identical to what HEAD's native charmc writes.
-4. Stage 1: clang compiles the IR (`-O1`) and links it with LLVM.
-5. Stages 2 and 3: stage 1 builds charmc (`--level`, default -O0), stage 2 builds it again; they must be
-   byte-identical.
+   compiles its own source (`charmc/` and `std/` at the manifest's `commit`, taken with `git archive`) for the host
+   triple to LLVM IR (`--emit-llvm-raw=PATH --stop-after=irbuild`; the seed has no LLVM, D-1949).
+4. Stage 1: clang compiles the IR (`-O1`) and links it with LLVM: the seed's commit as a native charmc.  Stages 0
+   and 1 depend only on the seed, the host's C facts and LLVM, so stage 1 is cached under that key in
+   `~/.cache/charmi-chain/wasm-stage1/<key>/charmc` (`$CHARMI_WASM_STAGE1_CACHE`; `--no-cache` rebuilds it).
+5. Head: stage 1 builds this tree's charmc (`--level`, default -O2, the chain's HEAD level).  Stage 1 plays the
+   part of the chain's last link.  When `charmc/` and `std/` are the seed's commit's, stage 1 already is HEAD's
+   charmc and this step is skipped.
+6. Stages 2 and 3: head builds charmc, stage 2 builds it again; they must be byte-identical.  Stage 2 is the same
+   file as the chain's HEAD charmc (`tests/charmc/build.py`) at the same level.
 
-Wall time on the 16-core development host: stage 0 379 s under bootstrap/wasm.c (3.0 GB RSS), 21 s under wasmtime;
-stage 1 83 s; stages 2 and 3 about a minute each (about 11 minutes in all with the interpreter).
+`--from-tree` makes stage 0 compile this tree instead of the seed's commit (no cache, no head step): it checks
+that the seed can still compile HEAD directly.  Outside a git checkout the script does that by itself.
+
+Wall time on the 16-core development host (2026-11-11, seed of 1c6d0a11, -O2): stage 0 212-413 s under
+bootstrap/wasm.c (the high end with other builds running; 2.9 GB peak RSS), 16 s under wasmtime; stage 1
+(clang -O1 and the LLVM link) 65-147 s; stages 2 and 3 about 150 s each.  The whole interpreted route took 14.5
+minutes; with stage 1 cached it is about 5 minutes (stages 2 and 3 only: 114 and 195 s).
 
 The seed is `charmc/src/main_wasm.charmi` (the pipeline on the module's own stack: WASI has no threads) built for
-`wasm32-wasi` at -O2: 8.4 MB, 2.8 MB gzipped.  `bootstrap/charmc.wasm.txt` records the commit it was built from,
-the sha256 and size of the `.wasm`, and the flags.  `uv run python tools/wasm_seed.py` writes both files from the
-current tree with HEAD's charmc (the chain's) and the pinned WASI SDK (`tools/wasi_sdk.py`); `git checkout COMMIT
-&& uv run python tools/wasm_seed.py --check` rebuilds the recorded seed bit for bit.
+`wasm32-wasi` at -O2: 8,992,713 bytes, 2,986,804 gzipped.  `bootstrap/charmc.wasm.txt` records the commit it was built from, the sha256 and
+size of the `.wasm`, the size of the `.gz`, and the flags.  `uv run python tools/wasm_seed.py` writes both files
+from the current tree with HEAD's charmc (the chain's) and the pinned WASI SDK (`tools/wasi_sdk.py`); it is
+deterministic (`--twice` builds twice and compares), and `git checkout COMMIT && uv run python tools/wasm_seed.py
+--check` rebuilds the recorded seed bit for bit.
 
-**When to refresh the seed.**  The seed must compile HEAD's charmc.  When a change makes charmc's source use
-something the seed cannot compile (new syntax, a new builtin, a std API the seed's std lacks: the same changes that
-need a chain link), land it, then rebuild the seed from that commit with `tools/wasm_seed.py` and commit the seed
-and its manifest next.  tests/unit/test_wasm.py's SeedTests (`./ci.sh`'s `cross` stage) fail when the seed can no
-longer check HEAD's charmc or build and run a small program; `sh bootstrap/wasm_bootstrap.sh --runtime wasmtime`
-is the full check.
+**When to refresh the seed.**  Stage 1 is the seed's commit, so the seed has to compile only its own source; what
+must keep working is stage 1 building HEAD, the same condition as the chain's last link (above).  Refresh the seed
+whenever a chain link would be cut, or whenever you like: regenerate charmc.wasm from master and commit it.
+
+```
+git checkout master && git pull
+uv run python tools/wasm_seed.py      # in the memory cap and charmc-slot (CLAUDE.md); writes the .gz and the manifest
+uv run python tools/wasm_seed.py --check
+git add bootstrap/charmc.wasm.gz bootstrap/charmc.wasm.txt && git commit -m "wasm seed: refresh from <sha>"
+```
+
+The manifest names the commit the seed was built from; it must stay in master's history (stage 0 takes that commit's
+source with `git archive`), so commit the seed on top of it, with no change under `charmc/` or `std/`.  tests/unit/test_wasm.py's SeedTests (`./ci.sh`'s `cross` stage) check the
+manifest, that the seed builds and runs a small program and checks its own commit's charmc, and, while `charmc/` and
+`std/` are the seed's commit's, that `--check` reproduces it; `sh bootstrap/wasm_bootstrap.sh` is the full check.
 
 ## The seed tag
 

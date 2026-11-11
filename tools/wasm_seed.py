@@ -45,8 +45,9 @@ def compiler() -> str:
 
 
 def build(out: str) -> None:
+    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "TMPDIR": tempfile.gettempdir(),
-           "LC_ALL": "C", "TZ": "UTC"}
+           "LC_ALL": "C", "TZ": "UTC", "CHARMI_NO_CACHE": "1"}
     for k in ("CHARMI_WASI_SDK", "XDG_CACHE_HOME"):
         if k in os.environ:
             env[k] = os.environ[k]
@@ -108,7 +109,11 @@ def main() -> int:
             return 0
         if a.twice:
             return 0
-        commit = head_commit() + (" (with uncommitted changes under charmc/ or std/)" if dirty() else "")
+        if dirty():
+            # bootstrap/wasm_bootstrap.sh compiles the manifest's commit: the seed must be that commit's.
+            print("wasm_seed: charmc/ or std/ has uncommitted changes: commit them first", file=sys.stderr)
+            return 1
+        commit = head_commit()
         with open(wasm, "rb") as f:
             data = f.read()
         # mtime 0 and no file name: the same module gives the same .gz with the same gzip.
