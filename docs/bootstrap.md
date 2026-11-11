@@ -78,7 +78,8 @@ scripts/bootstrap_chain.sh
 `bootstrap/chain.txt` lists git tags, oldest first.  The first, `charmi0-seed-1`, is the Python seed: the charmi0
 in that tag's tree (a `git archive` of the tag, never HEAD's charmi0/) builds that tree's charmc.  Each later tag's
 charmc is built by the previous link's charmc, and the last link builds HEAD's charmc.  Links are cached in
-`build/chain/links/<commit>/` (a tag never changes) and HEAD's charmc in `build/chain/head/<hash>/`.  A cold run
+`~/.cache/charmi-chain/links/<commit>/` (`$CHARMI_CHAIN_LINKS`, shared by every worktree; `CHARMI_CHAIN_LINKS=local`
+keeps them in `build/chain/links/`; a tag never changes) and HEAD's charmc in `build/chain/head/<hash>/`.  A cold run
 takes about 11.5 minutes (measured 2026-11-09, 11a: the seed 100 s, charmc-seed-2 295 s, HEAD 295 s at -O0, memory-capped, alone on the host); a warm one only rebuilds HEAD.  The charmc the chain
 builds for HEAD is byte-identical to stage 2 of `scripts/bootstrap.sh`, and `./ci.sh --bootstrap` checks that.
 
@@ -113,8 +114,9 @@ The exact sequence for one seed (11a item 5; the commit `C` is the last one the 
 the one that starts using the new construct is its child):
 
 Seeds are cut only from green commits (D-1480): `C` must be origin's `green` tag (the newest master whose full
-tier passed in the post-push master run) or a first-parent ancestor of it; `scripts/seed_check.sh C` checks it, and
-gate.sh refuses a change that appends a link whose commit is not green.
+tier passed in the post-push master run) or a first-parent ancestor of it -- or a commit of the change that appends
+the link (a lane's own implementation commit, which that change's full gate validates by building the chain
+through it); `scripts/seed_check.sh C [BASE HEAD]` checks it, and gate.sh refuses any other link.
 
 ```
 scripts/seed_check.sh C                             # C is green (exit 0), else wait for the master run

@@ -12,7 +12,7 @@
 #   --level  the level of HEAD's charmc (default O0; the links are always -O0)
 #
 # Prints `chain: HEAD charmc OUT/head/<hash>/charmc` last.  Links are cached in
-# OUT/links/<commit>/charmc (a tag never changes), HEAD's charmc in
+# $CHARMI_CHAIN_LINKS/<commit>/charmc (default ~/.cache/charmi-chain/links; a tag never changes), HEAD's charmc in
 # OUT/head/<hash of charmc/ and std/, uncommitted changes included>/charmc.
 # Every build runs in a memory-capped scope with a timeout (CLAUDE.md):
 # ${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G ...}.
@@ -47,9 +47,12 @@ extract() {
     git -C "$ROOT" archive "$1" | tar -x -C "$2"
 }
 
-# Links are cached in CHARMI_CHAIN_LINKS (default OUT/links); several worktrees may share one directory: a
-# link is built under a per-link lock and appears only when complete.
-links=${CHARMI_CHAIN_LINKS:-$out/links}
+# Links are cached in CHARMI_CHAIN_LINKS, by default the one directory every worktree shares,
+# ${XDG_CACHE_HOME:-~/.cache}/charmi-chain/links (a link is built under a per-link lock and appears only when
+# complete; a tag never changes, so a link is built once per host, not once per worktree: a worktree without the
+# variable used to rebuild every link from charmi0, D-1480); CHARMI_CHAIN_LINKS=local keeps them in OUT/links.
+links=${CHARMI_CHAIN_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/links}
+[ "$links" = local ] && links=$out/links
 mkdir -p "$links" || exit 2
 prev=""
 first=1

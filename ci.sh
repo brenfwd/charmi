@@ -382,6 +382,14 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
     export ZIG_GLOBAL_CACHE_DIR
 fi
 
+# The bootstrap chain's links (scripts/bootstrap_chain.sh): the host's shared
+# directory, which (like zig's cache) would otherwise be below this run's
+# private XDG_CACHE_HOME and so rebuilt from charmi0 by every run (D-1480).
+if [ -z "${CHARMI_CHAIN_LINKS:-}" ]; then
+    CHARMI_CHAIN_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/links
+    export CHARMI_CHAIN_LINKS
+fi
+
 # The LLVM-libc cache (phase 7d): the compiler and the tests look in
 # $CHARMI_LLVM_LIBC_CACHE, which (like zig's) would otherwise be below this
 # run's private XDG_CACHE_HOME and so always empty.
