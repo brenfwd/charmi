@@ -1,6 +1,7 @@
 """The language server and phase 11r's option / result conversions (D-1771): after `o.` on a `?T` value completion
-lists `ok_or` and `ok_or_else` (not `ok`), after `r.` on an `E!T` value `ok`, `err` and `map_err`; hover on
-`ok_or` shows its signature and linear rule."""
+lists `ok_or`, `ok_or_else` and `consume` (not `ok`), after `r.` on an `E!T` value `ok`, `err`, `map_err` and the
+hand-back helpers (D-1776); a `let` bound to `o.ok_or(..)` completes too; hover on `ok_or` / `or_dispose` shows its
+signature."""
 
 from __future__ import annotations
 
@@ -63,14 +64,14 @@ class StdHelpersFeatureTest(unittest.TestCase):
 
     def test_option_methods(self):
         labels = self.complete("    let v = r\n", "    let v = r\n    let q = o.\n", "let q = o.", 10)
-        for m in ("is_some", "is_none", "map", "ok_or", "ok_or_else", "as_ref", "as_mut"):
+        for m in ("is_some", "is_none", "map", "ok_or", "ok_or_else", "as_ref", "as_mut", "consume"):
             self.assertIn(m, labels)
         self.assertNotIn("ok", labels)
         self.assertNotIn("map_err", labels)
 
     def test_result_methods(self):
         labels = self.complete("    let v = r\n", "    let v = r\n    let w = hp(1)\n    let q = w.\n", "let q = w.", 20)
-        for m in ("is_ok", "is_err", "map", "map_err", "ok", "err"):
+        for m in ("is_ok", "is_err", "map", "map_err", "ok", "err", "or_dispose", "or_else_back"):
             self.assertIn(m, labels)
         self.assertNotIn("ok_or", labels)
 
@@ -79,6 +80,24 @@ class StdHelpersFeatureTest(unittest.TestCase):
         h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
         self.assertIn("ok_or(e) E!T", h)
         self.assertIn("must be free", h)
+
+    def test_let_of_desugared_call(self):
+        # `let r = o.ok_or(..)`: the index takes `r`'s type from sema's local, so `r.` completes (D-1776).
+        labels = self.complete("    let v = r\n", "    let v = r\n    let q = r.\n", "let q = r.", 30)
+        for m in ("is_ok", "map_err", "ok"):
+            self.assertIn(m, labels)
+
+    def test_hover_or_dispose(self):
+        text = PROGRAM.replace("    let v = r\n", "    let v = r\n    let z = hp(1).or_dispose\n")
+        self.c.change(self.uri, 40, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 40)
+        try:
+            line, ch = find(text, "or_dispose", 0, 3)
+            h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+            self.assertIn("or_dispose() E!T", h)
+        finally:
+            self.c.change(self.uri, 41, [{"text": PROGRAM}])
+            self.c.diagnostics_for(self.uri, 41)
 
 
 if __name__ == "__main__":
