@@ -704,7 +704,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
       text.fmt("the field `{}` has type `{}`, which has no wire form", (path, F))
   }
   ```
-- **Comptime type arguments from arguments (D-351, D-1833).** A `comptime T: type` parameter may be left out of a call when a later run-time parameter's type is `T`, `&T`, `&mut T`, `[]T` / `[]mut T` or `*T` / `*mut T`: `T` is the type of that argument, read through the same shape (`&[N]T` gives `T` for `[]T`). A call leaves out all such parameters or none (`mem.swap(&mut a, &mut b)` or `mem.swap(i32, &mut a, &mut b)`). Several sources must agree, and an untyped literal (`1`, `2.0`, `null`) gives no type but follows a typed source (`larger(n, 3)`); otherwise T065. A generic struct applied to `T` (`&mut List(T)`) is not a source yet.
+- **Comptime type arguments from arguments (D-351, D-1833).** A `comptime T: type` parameter may be left out of a call when a later run-time parameter's type is `T`, `&T`, `&mut T`, `[]T` / `[]mut T` or `*T` / `*mut T`: `T` is the type of that argument, read through the same shape (`&[N]T` gives `T` for `[]T`). A call leaves out all such parameters or none (`mem.swap(&mut a, &mut b)` or `mem.swap(i32, &mut a, &mut b)`). Several sources must agree, and an untyped literal (`1`, `2.0`, `null`) gives no type but follows a typed source (`larger(n, 3)`); otherwise T065. A type constructor applied to `T` is a source too (`xs: &mut List(T)`, `p: &Pair(u8, T)`): `T` is that argument of the constructor call that made the argument's type.
 
 ### 6.2 Generic checking model
 
