@@ -286,6 +286,32 @@ class CliTests(unittest.TestCase):
         self.assertIn('DISubprogram(name: "test \\22passes\\22"', text)
         self.assertIn('DISubprogram(name: "charmi:test_main"', text)
 
+    def test_fuzz_env_values(self):
+        """A bad CHARMI_FUZZ_SEED / CHARMI_FUZZ_CASES fails the fuzz block and names the variable (D-2074)."""
+        path = self.write("fuzz_env.charmi", """\
+            import std.testing
+
+            fuzz "env" (n: u8) {
+                testing.expect(n >= 0)?
+            }
+            """)
+        proc = run_cli(["test", path])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for name, value, why in [
+            ("CHARMI_FUZZ_SEED", "banana", "is not a number: write decimal"),
+            ("CHARMI_FUZZ_SEED", "0x1FFFFFFFFFFFFFFFF", "is not a number: write decimal or 0x followed by hexadecimal digits (at most 64 bits)"),
+            ("CHARMI_FUZZ_CASES", "lots", "must be a whole number of cases, at least 1"),
+            ("CHARMI_FUZZ_CASES", "0", "must be a whole number of cases, at least 1"),
+            ("CHARMI_FUZZ_CASES", "0x1FFFFFFFFFFFFFFFF", "must be a whole number of cases, at least 1"),
+        ]:
+            with self.subTest(name=name, value=value):
+                proc = run_cli(["test", path], env_extra={name: value})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn('"env" ... FAILED', proc.stdout)
+                self.assertIn(f"{name} {why}", proc.stdout)
+        good = run_cli(["test", path], env_extra={"CHARMI_FUZZ_SEED": "0x10", "CHARMI_FUZZ_CASES": "3"})
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
