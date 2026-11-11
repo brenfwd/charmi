@@ -3355,8 +3355,10 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   cheaders' cache (`cheaders/<sha>.json`) keys a fact by the command, the C compiler's include-path variables and the
   stamps of the user's include directories (`search_inputs`), so a header created where the compiler looks first is
   a new key.
-* **Counters.**  `CHARMI_PHASE_TIMES=FILE` gets one line per command with `build_hits`, `build_misses`, `obj_hits`,
-  `obj_misses` (`InputLog.counts`, summed over a command's compiles; phases.write_counters).  tests/unit/
+* **Counters.**  `CHARMI_PHASE_TIMES=FILE`: each compile's line (D-1870's stage times; `driver.flush_phases`) also
+  counts `build_hits`, `build_misses`, `obj_hits` and `obj_misses` (`InputLog.counts`); a command whose compiles
+  wrote no line through its own `Diagnostics` (`test`, `build --variants`) ends with a line of the sums
+  (phases.write_counters).  tests/unit/
   test_incremental.py reads them; `test_buildcache.py` judges hits by the entries alone.
 
 ./ci.sh points `XDG_CACHE_HOME` at its own temporary directory (`UV_CACHE_DIR` keeps uv's cache; the VS Code stage
