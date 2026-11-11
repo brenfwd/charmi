@@ -64,7 +64,7 @@ pub const Point = struct {
     fn secret(self: &Self) i32 { self.hidden }
 }
 
-/// The distance of `a` from the origin, along the grid.  Uses [`nowhere`].
+/// The distance of `a` from the origin, along the grid.  Uses [`nowhere`], again [`nowhere`].
 pub fn dist(a: Point, alloc: Allocator) i32 { a.sum() }
 
 /// A greeting with "quotes" and <tags> in its value.
@@ -158,10 +158,34 @@ class DocTest(unittest.TestCase):
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("warning: unresolved link to `nowhere`", r.stderr)
-        self.assertIn("--> " , r.stderr)
+        # once per name in a comment, with a path that does not start with `./`
+        self.assertEqual(r.stderr.count("unresolved link to `nowhere`"), 1, r.stderr)
+        self.assertIn("--> src/geo.charmi:", r.stderr)
+        self.assertNotIn("--> ./", r.stderr)
         self.assertIn("geo.charmi:36", r.stderr)
         self.assertIn("1 warning", r.stderr)
         self.assertIn("[<code>nowhere</code>]", self.page("m", "geo.html"))
+
+    def test_long_fences(self) -> None:
+        """A four-backtick fence closes only on four or more (CommonMark), in the page and in the test."""
+        with open(os.path.join(self.pkg, "src", "geo.charmi"), "a") as f:
+            f.write("\n/// Shows a fence.\n///\n/// ````text\n/// ```\n/// inner\n/// ````\n/// after\npub fn fenced() void {}\n")
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("no closing", r.stderr)
+        g = self.page("m", "geo.html")
+        self.assertIn("<pre><code>```\ninner\n</code></pre>\n<p>after</p>", g)
+
+    def test_syntax_error_skips_the_module(self) -> None:
+        """A module that does not parse is warned about and left out; the others are documented (D-2082)."""
+        with open(os.path.join(self.pkg, "src", "broken.charmi"), "w") as f:
+            f.write("/// Broken.\npub fn oops( {\n")
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: the modules above do not parse and are not documented", r.stderr)
+        self.assertIn("2 warnings", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.pkg, "target", "doc", "m", "geo.html")))
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "target", "doc", "m", "broken.html")))
 
     def test_deterministic(self) -> None:
         self.assertEqual(self.charmi("doc").returncode, 0)

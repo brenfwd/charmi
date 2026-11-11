@@ -833,7 +833,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 Fixed in unit 1: members on the type's line took its doc (one-line `enum { X, Y }`); the summary column ignored
 links; an unclosed fence was silent in `charmi doc` (now a warning); examples got a "runs in charmi test" label; an
 example in a comment inside a body was S008 (now lifted); `//host` and `\host` links; files whose name is no module
-path.  Left, with the unit that owns them:
+path; (bug-fix lane) longer backtick fences close only on one at least as long, an unresolved link is warned once
+per comment with a `src/..` path, a module that does not parse is warned about and left out instead of stopping
+`charmi doc`.  Left, with the unit that owns them:
 * Diagnostics on a fence line show the rewritten text (`test "doc: X (line N)" {`, the C011 of an unclosed fence)
   instead of the user's `/// ```` line; an error inside an example has no note naming the example; a failing
   example's report names the test (with the fence line) but not the failing line (rustdoc does).  Unit 2: a note
@@ -844,10 +846,9 @@ path.  Left, with the unit that owns them:
 * Examples that run but are not shown: before a `test` block, a private item, `extern` blocks (not documented),
   a dangling `///` at the end of a body, members of nested types (the nested type is listed, its members are not).
   Unit 2 (`--private`, nested members, extern fns).
-* Fences of four or more backticks and `~~~` fences are not CommonMark's (a longer fence should close only on one at
-  least as long); unit 3 with the renderer's CommonMark tests.
-* Unresolved-link warnings carry a line, not a column, and repeat per occurrence; their path is `./src/..`.  Unit 3
-  (`--check` through the compiler's diagnostic renderer).
+* `~~~` fences are not recognised (CommonMark has them; four-or-more-backtick fences are handled); unit 3 with the
+  renderer's CommonMark tests.
+* Unresolved-link warnings carry a line, not a column; unit 3 (`--check` through the compiler's diagnostic renderer).
 * The side bar lists every std module flat on every page; nest submodules and collapse std.  A type's signature
   is its header only (`pub const E = enum`); show a short one-line body.  The module summary takes the first
   paragraph, so it can show raw `#` / `-` Markdown.  Unit 2.
