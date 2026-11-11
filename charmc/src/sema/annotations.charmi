@@ -94,11 +94,11 @@ fn compiler_attr_on_field(ck: &mut Checker, a: Attribute, sp: Span) Abort!void {
 
 /// The annotation `a`: its type, its struct literal, its value.
 fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
-    let name_node = ck.ast.add(sp, Kind.Name(ast.Name { ident: a.name, hygiene: place.hygiene }))?
+    let name_node = name_path(ck, a.name, sp, place.hygiene)?
     let first = ck.ds.len()
     let ann = sigb.eval_type_in(ck, name_node, ids.NONE, place.env)?
     if core.is_err(ann) {
-        help_unknown(ck, a, first)?
+        help_unknown(ck, a, sp, first)?
         return Ok()
     }
     let st = match ck.ts.struct_of(ann) {
@@ -169,7 +169,10 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
     }
     if not required_given(ck, a, sp, ann, first_field)? { return Ok() }
     let lit = struct_literal(ck, a, sp, name_node, ann, first_field)?
-    let value = evaluate(ck, lit, ann, sp, place)? ?? return Ok()
+    let before_eval = ck.ds.len()
+    let evaluated = evaluate(ck, lit, ann, sp, place)?
+    help_arguments(ck, a, ann, before_eval)?
+    let value = evaluated ?? return Ok()
     let name_start = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
     if place.field is Some(f) { ck.ctr.annotation_names.extend_from_slice(ck.ast.name(f))? }
     let name_end = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
@@ -185,26 +188,115 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
     Ok()
 }
 
+/// The type expression the annotation name `name` stands for: `json` is a
+/// name, `json.field` the field `field` of the name `json` (a type path, as
+/// in a field's type).  `sp` is the attribute's span, from its `@`.
+fn name_path(ck: &mut Checker, name: ast.Sym, sp: Span, hygiene: u32) Abort!ast.NodeId {
+    var path = List(u8).init(ck.alloc)
+    defer path.deinit()
+    path.extend_from_slice(ck.ast.name(name))?
+    let text = path.as_slice()
+    var start: usize = 0
+    var end = ast.name_part_end(text, 0)
+    let first = ck.ast.intern(text.slice(0, end) ?? return Err(Abort.Internal))?
+    var node = ck.ast.add(ast.attr_part_span(sp, 0, end), Kind.Name(ast.Name {
+        ident: first,
+        hygiene: hygiene
+    }))?
+    while end < text.len {
+        start = end +% 1
+        end = ast.name_part_end(text, start)
+        let part = ck.ast.intern(text.slice(start, end) ?? return Err(Abort.Internal))?
+        node = ck.ast.add(ast.attr_part_span(sp, 0, end), Kind.Field(ast.Field {
+            base: node,
+            name: part,
+            name_span: ast.attr_part_span(sp, start, end),
+            line_start: false
+        }))?
+    }
+    Ok(node)
+}
+
 /// The help of an N001 for an annotation name reported since diagnostic
 /// `first`: what an annotation is, and the compiler's own attributes (a
 /// misspelled `@inline` lands here).
-fn help_unknown(ck: &mut Checker, a: Attribute, first: u32) Abort!void {
+fn help_unknown(ck: &mut Checker, a: Attribute, sp: Span, first: u32) Abort!void {
     var i = first
     while i < ck.ds.len() {
         let id = ck.ds.item(i)
         i = i +% 1
         let d = *(ck.ds.get(id) ?? continue)
         if &d.code != "N001" or d.has_help { continue }
+        let name = ck.ast.name(a.name)
+        let dotted = ast.is_dotted_name(name)
+        let first_end = ast.name_part_end(name, 0)
+        let first_known = dotted and ast.is_known_attr(name.slice(0, first_end) ?? "")
+        let first_unknown = dotted and d.span.start == ast.attr_part_span(sp, 0, first_end).start
         say(ck, "`@")?
         state.say_sym(ck, a.name)?
+        if first_known {
+            say(
+                ck,
+                "` starts with a compiler attribute, which takes no `.`: write it alone, or name an annotation type through its module, as `@json.field(..)`",
+            )?
+        } else if first_unknown {
+            // The first part is unknown: a module not imported.
+            say(
+                ck,
+                "` names an annotation type through a module, and the first part is no module or type in scope: import the module, as `import std.json` for `@json.field(..)`",
+            )?
+        } else if dotted {
+            say(
+                ck,
+                "` names a struct type the module does not declare: check the spelling (std.json's annotation is `@json.field(..)`, std.cli's `@cli.arg(..)`)",
+            )?
+        } else {
+            say(
+                ck,
+                "` is neither a compiler attribute nor an annotation type in scope: name it through its module (`@json.field(..)` after `import std.json`) or declare `pub const ",
+            )?
+            state.say_sym(ck, a.name)?
+            say(ck, " = struct { .. }`; ")?
+            say_compiler_attrs(ck)?
+        }
+        say(ck, " (decisions D-1760)")?
+        let h = take(ck)?
+        ck.ds.set_help(id, h)
+    }
+    Ok()
+}
+
+/// The help of a T008 (unknown argument) or T001 (wrong type) reported
+/// since diagnostic `first` in the arguments of the annotation `a` of type
+/// `ann`: the fields it takes, with their types as written.
+fn help_arguments(ck: &mut Checker, a: Attribute, ann: TypeId, first: u32) Abort!void {
+    var i = first
+    while i < ck.ds.len() {
+        let id = ck.ds.item(i)
+        i = i +% 1
+        let d = *(ck.ds.get(id) ?? continue)
+        if (&d.code != "T008" and &d.code != "T001") or d.has_help { continue }
+        say(ck, "`@")?
+        state.say_sym(ck, a.name)?
+        say(ck, "` takes ")?
+        let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
+        var k: usize = 0
+        while k < n_fields {
+            let f = *((ck.ts.struct_of(ann) ?? return Err(Abort.Internal)).fields.get(k)
+                ?? return Err(Abort.Internal))
+            if k > 0 { say(ck, if k +% 1 == n_fields { " and " } else { ", " })? }
+            let fname = ck.ast.intern(ck.ts.text(f.name))?
+            say(ck, "`")?
+            state.say_sym(ck, fname)?
+            say(ck, ": ")?
+            state.say_ty(ck, f.ty)?
+            say(ck, "`")?
+            k = k +% 1
+        }
         say(
             ck,
-            "` is neither a compiler attribute nor an annotation type in scope: declare `pub const ",
+            " (a `?T` or `bool` field may be left out; one positional argument fills the first) (decisions D-1760)",
         )?
-        state.say_sym(ck, a.name)?
-        say(ck, " = struct { .. }` or import the module that does; ")?
-        say_compiler_attrs(ck)?
-        say(ck, " (decisions D-1760)")?
         let h = take(ck)?
         ck.ds.set_help(id, h)
     }
