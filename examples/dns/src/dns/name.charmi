@@ -1,0 +1,152 @@
+// dns.name: a domain name on the wire (RFC 1035 section 3.1 and 4.1.4), as a std.wire custom codec.
+//
+// A name is a sequence of labels (a length byte of at most 63, then that many bytes) ended by a zero byte, or by a
+// two-byte *compression pointer* (the top two bits of the first byte set, then a 14-bit offset into the whole
+// message) to the rest of the name.  Decoding therefore needs the whole message, not just the bytes at the cursor:
+// the codec's `data` argument is that message.  The decoded name is kept in its uncompressed wire form in a fixed
+// buffer (at most 255 bytes), so decoding allocates nothing; a hostile message cannot grow it past that.
+//
+// Bounds (each rejection is `Error.Invalid` naming the field and the byte offset):
+// * a pointer must point *before* the pointer's own position (so never to itself or forward), and after one jump
+//   the reading must stay before that pointer: a pointer cycle would have to read forward past one;
+// * a label length byte with the top bits `01` or `10` (reserved) is rejected;
+// * the uncompressed name is at most 255 bytes (including the length bytes and the final zero): that also bounds
+//   the label count and the number of jumps.
+package dns
+
+import std.io
+import std.io.IoError
+import std.wire.Ctx
+import std.wire.Error
+import std.wire.In
+import std.wire.Out
+import std.wire.Protocol
+import std.wire.invalid
+
+pub const MAX_NAME: usize = 255
+pub const MAX_LABEL: usize = 63
+
+pub const Name = struct {
+    /// The uncompressed wire form: `3www7example3com0`.
+    pub wire: [255]u8,
+    /// Bytes of `wire` in use (1 for the root name).
+    pub len: usize,
+
+    pub fn root() Name { Name { wire: [0u8] ** 255, len: 1 } }
+
+    /// `www.example.com` (a trailing dot is allowed; `""` and `"."` are the root): None for an empty label, a label
+    /// over 63 bytes or a name over 255 bytes.
+    pub fn parse(text: []u8) ?Name {
+        var n = Name.root()
+        n.len = 0
+        var mark: usize = 0       // where the current label's length byte is
+        var count: usize = 0      // bytes in the current label
+        var open = false
+        for c in text {
+            if c == b'.' {
+                if not open or not n.close(mark, count) { return None }
+                open = false
+                continue
+            }
+            if not open {
+                mark = n.len
+                count = 0
+                open = true
+                if not n.push(0) { return None }
+            }
+            count = count +% 1
+            if count > MAX_LABEL or not n.push(c) { return None }
+        }
+        if open and not n.close(mark, count) { return None }
+        if not n.push(0) { return None }
+        Some(n)
+    }
+
+    // Append one byte; false when the name is full.
+    fn push(self: &mut Self, v: u8) bool {
+        if self.len >= MAX_NAME { return false }
+        self.wire[self.len] = v
+        self.len = self.len +% 1
+        true
+    }
+
+    // Write the finished label's length at `mark`; false for an empty one.
+    fn close(self: &mut Self, mark: usize, count: usize) bool {
+        if count == 0 or mark >= MAX_NAME { return false }
+        self.wire[mark] = count.truncate(u8)
+        true
+    }
+
+    /// Byte `i` of the wire form (0 past the end).
+    pub fn at(self: &Self, i: usize) u8 { *(self.wire.get(i) ?? return 0) }
+
+    /// The wire bytes.
+    pub fn bytes(self: &Self) []u8 { self.wire.slice(0, self.len) ?? "" }
+
+    /// Names are equal ignoring ASCII case (RFC 4343).
+    pub fn eq(self: &Self, other: &Name) bool {
+        if self.len != other.len { return false }
+        for k in 0..self.len {
+            if lower(self.at(k)) != lower(other.at(k)) { return false }
+        }
+        true
+    }
+
+    /// `www.example.com.`: dotted, with the final dot; `.` for the root.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        if self.len <= 1 { return w.print(".") }
+        var k: usize = 0
+        while k < self.len and self.at(k) != 0 {
+            let l = self.at(k) as usize
+            w.write_all(self.wire.slice(k +% 1, k +% 1 +% l) ?? "")?
+            w.print(".")?
+            k = k +% 1 +% l
+        }
+        Ok()
+    }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Name {
+        var n = Name.root()
+        n.len = 0
+        var q = In { pos: r.pos }
+        var jumped = false
+        var bound = data.len    // once a pointer was followed: reading must stay before the last pointer
+        loop {
+            let at = q.pos
+            if jumped and at >= bound { return Err(invalid(at, at.truncate(i64))) }
+            let b = q.byte("name", data)?
+            if b == 0 {
+                if not n.push(0) { return Err(invalid(at, MAX_NAME.truncate(i64))) }
+                break
+            }
+            if (b & 0xc0) == 0xc0 {
+                let lo = q.byte("name", data)?
+                let target = (((b & 0x3f) as usize) << 8) | lo as usize
+                if target >= at { return Err(invalid(at, target.truncate(i64))) }    // itself, or forward
+                if not jumped {
+                    r.pos = q.pos
+                    jumped = true
+                }
+                bound = at
+                q.pos = target
+                continue
+            }
+            if (b & 0xc0) != 0 { return Err(invalid(at, b as i64)) }          // reserved label types
+            let label = q.take("name", data, b as usize)?
+            if jumped and q.pos > bound { return Err(invalid(at, q.pos.truncate(i64))) }
+            var ok = n.push(b)
+            for c in label { ok = ok and n.push(c) }
+            if not ok { return Err(invalid(at, MAX_NAME.truncate(i64))) }       // over 255 bytes
+        }
+        if not jumped { r.pos = q.pos }
+        Ok(n)
+    }
+
+    /// Uncompressed; `dns.msg` compresses names it writes with its `Compressor`.
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.raw(self.bytes())
+    }
+}
+
+/// ASCII lower case.
+pub fn lower(c: u8) u8 { if c >= b'A' and c <= b'Z' { c +% 32 } else { c } }
