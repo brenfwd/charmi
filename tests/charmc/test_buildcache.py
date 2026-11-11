@@ -513,6 +513,75 @@ class FailureReplayTests(CacheCase):
         self.assertIn(b"C004", r.stderr)
 
 
+class SpellingTests(CacheCase):
+    """The key of a compile is the same from every directory (bugs-12en), but
+    a compile with messages stores its entry under a key that also holds the
+    entry's spelling and the working directory: its diagnostics name files as
+    the command line did, so a replay from another directory must show the
+    paths of that invocation (integ10)."""
+
+    def src(self) -> str:
+        return os.path.join(self.pkg, "src")
+
+    def check_spelled(self, root_args: list[str], sub_args: list[str], root_path: bytes, sub_path: bytes) -> None:
+        """``check`` from the package root, then from src/ (another spelling
+        of the same entry): both miss (their messages differ), each replays
+        from its own directory, and each equals an uncached run."""
+        r1, o1 = self.compile(root_args)
+        self.assertOutcome(o1, "miss", "check from the package root", r1)
+        self.assertIn(root_path, r1.stderr, r1.show())
+        r2, o2 = self.compile(sub_args, cwd=self.src())
+        self.assertOutcome(o2, "miss", "check from src/ (its messages name other paths)", r2)
+        self.assertIn(sub_path, r2.stderr, r2.show())
+        self.assertNotIn(root_path, r2.stderr, "paths spelled for the first directory were replayed\n" + r2.show())
+        r2u = self.run_charmc(sub_args + ["--no-cache"], cwd=self.src())
+        self.assertSameResult(r2, r2u, "src/ miss and --no-cache")
+        # Both entries now hit, each with its own spelling.
+        r3, o3 = self.compile(sub_args, cwd=self.src())
+        self.assertOutcome(o3, "hit", "second check from src/", r3)
+        self.assertSameResult(r3, r2u, "src/ hit and --no-cache")
+        r4, o4 = self.compile(root_args)
+        self.assertOutcome(o4, "hit", "second check from the root", r4)
+        self.assertSameResult(r4, r1, "root hit and the first root run")
+        self.assertSameResult(r4, self.run_charmc(root_args + ["--no-cache"]), "root hit and --no-cache")
+
+    def test_error_spelled_for_each_directory(self) -> None:
+        write(os.path.join(self.pkg, "src", "main.charmi"), BROKEN)
+        self.check_spelled(["check", "src/main.charmi"], ["check", "main.charmi"],
+                           b"--> src/main.charmi:", b"--> main.charmi:")
+        r = self.run_charmc(["check", "main.charmi"], cwd=self.src())
+        self.assertEqual(r.status, 1, r.show())
+        self.assertIn(b"error[T012]", r.stderr)
+
+    def test_error_by_absolute_path(self) -> None:
+        # The absolute spelling and the relative one do not share messages.
+        write(os.path.join(self.pkg, "src", "main.charmi"), BROKEN)
+        absolute = os.path.join(self.pkg, "src", "main.charmi")
+        self.check_spelled(["check", "src/main.charmi"], ["check", absolute],
+                           b"--> src/main.charmi:", b"--> " + absolute.encode() + b":")
+
+    def test_warning_spelled_for_each_directory(self) -> None:
+        write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n")
+        r = self.run_charmc(["check", "src/main.charmi", "--no-cache"])
+        self.assertIn(b"warning[N013]", r.stderr, r.show())
+        self.check_spelled(["check", "src/main.charmi"], ["check", "main.charmi"],
+                           b"--> src/main.charmi", b"--> main.charmi")
+
+    def test_clean_compile_hits_from_a_subdirectory(self) -> None:
+        # No messages: one entry for every directory and spelling.
+        prog = os.path.join(self.out, "prog")
+        r1, o1 = self.compile(["build", "-o", prog], (prog,))
+        self.assertOutcome(o1, "miss", "build from the package root", r1)
+        self.assertEqual(r1.status, 0, r1.show())
+        self.assertNotIn(b"warning", r1.stderr)
+        r2, o2 = self.compile(["build", "-o", prog], (prog,), cwd=self.src())
+        self.assertOutcome(o2, "hit", "build from src/", r2)
+        self.assertSameResult(r1, r2, "root build and src/ build")
+        r3, o3 = self.compile(["build", "main.charmi", "-o", prog], (prog,), cwd=self.src())
+        self.assertOutcome(o3, "hit", "build of main.charmi from src/", r3)
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+
 class NoCacheTests(CacheCase):
     def assertNothingWritten(self, what: str) -> None:
         self.assertEqual(all_files(self.xdg, ("obj", "build", "ast", "check")), [], what)
