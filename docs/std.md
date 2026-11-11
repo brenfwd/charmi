@@ -866,7 +866,8 @@ pub fn main(env: Env) !void {
 ```
 
 * **Options.**  Each field is `--field-name` (`_` in the field is `-` on the command line; both are accepted).
-  `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8` and
+  `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8`,
+  `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us, ns, summed) and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
 * **Help text**: a field's `///` doc comment, or `@arg("..")`'s text, which wins over it.
