@@ -553,6 +553,7 @@ pub fn main() i32 {
 """
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (decisions D-447)")
 class LinkTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-ossl-link-")

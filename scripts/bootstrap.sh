@@ -91,8 +91,9 @@ run() {
         # shellcheck disable=SC2086
         $scope /usr/bin/time -f '%M' -o "$timef" timeout "$limit" "$@"
     elif [ "$timekind" = bsd ]; then
+        # (through `sh -c`: BSD time cannot re-raise a SIGKILL it sees and would exit 1)
         # shellcheck disable=SC2086
-        $scope /usr/bin/time -l -o "$timef.l" timeout "$limit" "$@"
+        $scope /usr/bin/time -l -o "$timef.l" sh -c '"$@"; exit $?' sh timeout "$limit" "$@"
         rc=$?
         [ ! -s "$timef.l" ] || awk '/maximum resident set size/ { print int($1 / 1024) }' "$timef.l" > "$timef"
         rm -f "$timef.l"

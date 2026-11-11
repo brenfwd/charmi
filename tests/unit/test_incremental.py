@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -616,6 +617,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual((f2.rc, f2.out, f2.err), (f1.rc, f1.out, f1.err))
         self.assertEqual(hits(lab.build()), (0, 1))  # the build ignores `test` blocks, but its sources changed
 
+    @unittest.skipUnless(platform.machine().lower() in ("x86_64", "amd64"), "avx2 and x86-64-v3 are x86-64's")
     def test_comptime_if_on_the_target_with_cpu_and_features(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src/util.charmi": "import std.target\n\npub fn twice(x: i32) i32 {\n"

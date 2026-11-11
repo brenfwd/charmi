@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -116,7 +117,9 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll) as f:
                 ir = f.read()
-            self.assertRegex(ir, r'@"charmi:fiber_switch" = internal constant \[70 x i8\] .*section "\.text"')
+            size = "70" if platform.machine().lower() in ("x86_64", "amd64") else "140"  # the host's switch
+            self.assertRegex(ir, r'@"charmi:fiber_switch" = internal constant \[' + size
+                             + r' x i8\] .*section "(\.text|__TEXT,__text,[a-z_,]*)"')
             depth = sorted(set(re.findall(r'@"(charmi:depth:[^"]+)"', ir)))
             self.assertEqual(len(depth), 2, depth)
             # Every function that switches loads the stack's state before the

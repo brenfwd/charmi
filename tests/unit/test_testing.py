@@ -26,6 +26,8 @@ from tests import compiler
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# a target of another OS than the host's
+FOREIGN = "x86_64-linux-gnu" if sys.platform == "darwin" else "aarch64-apple-darwin"
 
 
 def run_cli(args: list[str], cwd: str | None = None, env_extra: dict[str, str] | None = None
@@ -194,9 +196,10 @@ class CliTests(unittest.TestCase):
         self.assertIn("4 passed", proc.stdout)
 
     def test_usage_errors(self):
+        # `--target` of another OS than the host's needs `--no-run`
         path = self.write("u.charmi", 'test "u" {}\n')
         for argv in (["test", path, "-o", "x"], ["test", path, "--nope"], ["test", self.tmp],
-                     ["test", path, "--exact"], ["test", path, "--target", "aarch64-apple-darwin"],
+                     ["test", path, "--exact"], ["test", path, "--target", FOREIGN],
                      ["test", path, "--timeout", "x"], ["test", path, "--timeout=-1"], ["test", path, "--timeout"]):
             proc = run_cli(argv)
             self.assertEqual(proc.returncode, 2, argv)

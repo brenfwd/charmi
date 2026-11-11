@@ -25,6 +25,11 @@ import unittest
 
 from tests import compiler
 
+# Mach-O prefixes C symbols with `_`; ld64 has neither `-z now` nor `--as-needed`
+C_SYM = "_" if sys.platform == "darwin" else ""
+LINK_FLAGS = ("-Wl,-dead_strip", "-Wl,-headerpad_max_install_names") if sys.platform == "darwin" else \
+    ("-Wl,-z,now", "-Wl,--as-needed")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from tests.procs import performance  # noqa: E402
@@ -106,8 +111,8 @@ class EmitObjTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "lib.o")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "lib")))  # no executable
         nm = subprocess.run(["nm", "lib.o"], cwd=self.tmp, stdout=subprocess.PIPE, text=True, timeout=60)
-        self.assertNotIn(" T main", nm.stdout)  # no start-up without `main`
-        self.assertIn(" T lib_scale", nm.stdout)
+        self.assertNotIn(" T " + C_SYM + "main", nm.stdout)  # no start-up without `main`
+        self.assertIn(" T " + C_SYM + "lib_scale", nm.stdout)
         link = subprocess.run([c_compiler(), "main.c", "lib.o", "-pthread", "-o", "app"], cwd=self.tmp,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         self.assertEqual(link.returncode, 0, link.stdout)
@@ -120,7 +125,7 @@ class EmitObjTests(unittest.TestCase):
         r = charmi0(["build", "prog.charmi", "--emit-obj", "prog.o"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", "prog.o"], cwd=self.tmp, stdout=subprocess.PIPE, text=True, timeout=60)
-        self.assertIn(" T main", nm.stdout)
+        self.assertIn(" T " + C_SYM + "main", nm.stdout)
         link = subprocess.run([c_compiler(), "prog.o", "-pthread", "-o", "prog"], cwd=self.tmp,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         self.assertEqual(link.returncode, 0, link.stdout)
@@ -181,16 +186,17 @@ class LinkTests(unittest.TestCase):
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT
             env["CC"] = fake
-            r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg", "-Wl,-z,now",
-                                "--link-arg=-Wl,--as-needed"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            first, second = LINK_FLAGS
+            r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg", first,
+                                "--link-arg=" + second], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, env=env, timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(log, encoding="utf-8") as f:
                 args = f.read().split("\n")
             obj = [k for k, a in enumerate(args) if a.endswith(".o")]
             self.assertEqual(len(obj), 1)
-            now = args.index("-Wl,-z,now")
-            needed = args.index("-Wl,--as-needed")
+            now = args.index(first)
+            needed = args.index(second)
             libs = [a for a in args if a.startswith("-l")]
             self.assertEqual(libs, ["-lm", "-lpthread"])
             self.assertLess(obj[0], now)

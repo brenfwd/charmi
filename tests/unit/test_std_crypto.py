@@ -595,6 +595,16 @@ def extern_signatures(text: str) -> dict[str, tuple[list[str], str]]:
     return out
 
 
+def openssl_include_args() -> list[str]:
+    """`-I` for Homebrew's keg-only OpenSSL 3 on macOS (not on the default search path)."""
+    if sys.platform != "darwin":
+        return []
+    for d in ("/opt/homebrew/opt/openssl@3/include", "/usr/local/opt/openssl@3/include"):
+        if os.path.isfile(os.path.join(d, "openssl", "evp.h")):
+            return ["-I" + d]
+    return []
+
+
 class Signatures(unittest.TestCase):
     def test_extern_block_matches_the_headers(self) -> None:
         with open(os.path.join(CRYPTO_DIR, "openssl.charmi")) as fh:
@@ -610,7 +620,8 @@ class Signatures(unittest.TestCase):
                 fh.write("#include <openssl/evp.h>\n#include <openssl/err.h>\n#include <openssl/rsa.h>\n"
                          "#include <openssl/x509.h>\n#include <openssl/crypto.h>\n")
             allow = "|".join(sorted(ours))
-            p = subprocess.run([*compiler.command(), "bindgen", hdr, "--allow", allow],
+            clang_args = [w for a in openssl_include_args() for w in ("--clang-arg", a)]
+            p = subprocess.run([*compiler.command(), "bindgen", hdr, "--allow", allow, *clang_args],
                                cwd=ROOT, capture_output=True, text=True, timeout=300)
             if p.returncode == 2:
                 self.skipTest("no libclang: " + p.stderr.strip()[:200])
@@ -640,7 +651,8 @@ class Signatures(unittest.TestCase):
                     fh.write('printf("%%s %%d\\n", "%s", (int)(%s));\n' % (n, n))
                 fh.write("return 0;}\n")
             exe = os.path.join(tmp, "c")
-            r = subprocess.run([cc, src, "-o", exe], capture_output=True, text=True, timeout=120)
+            r = subprocess.run([cc, *openssl_include_args(), src, "-o", exe], capture_output=True, text=True,
+                               timeout=120)
             self.assertEqual(r.returncode, 0, r.stderr)
             out = subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout
         finally:
@@ -794,7 +806,8 @@ class Source(unittest.TestCase):
             r = subprocess.run([*compiler.command(), "build", path, "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            ld = subprocess.run(["readelf", "-d", exe], capture_output=True, text=True, timeout=60)
+            tool = ["otool", "-L", exe] if sys.platform == "darwin" else ["readelf", "-d", exe]
+            ld = subprocess.run(tool, capture_output=True, text=True, timeout=60)
             if ld.returncode == 0:
                 self.assertNotIn("libcrypto", ld.stdout)
         finally:

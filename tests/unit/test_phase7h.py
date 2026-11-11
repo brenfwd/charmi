@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -57,6 +58,9 @@ class ProcessAllocatorTests(unittest.TestCase):
         return exe
 
     def imports(self, exe: str) -> set[str]:
+        if sys.platform == "darwin":  # Mach-O: `nm -u`, C names with a leading `_`
+            out = subprocess.run(["nm", "-u", exe], capture_output=True, text=True).stdout
+            return {ln.strip()[1:] for ln in out.splitlines() if ln.strip().startswith("_")}
         out = subprocess.run(["nm", "-D", "--undefined-only", exe], capture_output=True, text=True).stdout
         return {ln.split()[-1].split("@")[0] for ln in out.splitlines() if ln.strip()}
 

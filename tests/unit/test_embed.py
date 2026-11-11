@@ -214,6 +214,7 @@ class DepfileTests(EmbedCase):
         self.assertFalse(os.path.exists(self.path("new.d")))
 
 
+    @unittest.skipIf(sys.platform == "darwin", "APFS refuses file names that are not UTF-8")
     def test_non_utf8_path(self):
         # Review 4d #2 (D-169): a path that is not UTF-8 is written as its
         # bytes; no internal error, no temporary file left.

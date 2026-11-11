@@ -15,6 +15,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -39,6 +40,11 @@ class RelocationReaderTests(unittest.TestCase):
         subprocess.run([str(clang()), "--target=" + arch + "-linux-gnu", "-O1", "-c", "-mcmodel=small", "-o", o, c]
                        + flags, check=True, timeout=120)
         return o
+
+
+def setUpModule() -> None:
+    if not sys.platform.startswith("linux"):
+        raise unittest.SkipTest("static executables are Linux-only (decisions D-447)")
 
 
 class StubTests(unittest.TestCase):
