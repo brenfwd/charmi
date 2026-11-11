@@ -1,0 +1,933 @@
+// codegen.vectors: split out of codegen.charmi (pure move).
+
+import cir
+import cir.Cir
+import codegen.Fg
+import codegen.Gen
+import codegen.atomics.arg_n
+import codegen.atomics.args_of
+import codegen.atomics.starts_with
+import codegen.atomics.vec_float_intrinsic
+import codegen.bound_i128
+import codegen.call_v
+import codegen.const_i
+import codegen.gep
+import codegen.gep_t
+import codegen.int_bits
+import codegen.int_const_i128
+import codegen.is_indirect
+import codegen.is_signed
+import codegen.llvm_intrinsic
+import codegen.load
+import codegen.mem_type
+import codegen.normalize_int
+import codegen.op_at
+import codegen.operand
+import codegen.operand_address
+import codegen.operand_ty
+import codegen.place_address
+import codegen.place_ty
+import codegen.store
+import codegen.typed_ptr
+import codegen.views.binop
+import codegen.views.cast
+import codegen.views.float_bits
+import diagnostics.Abort
+import ids.TypeId
+import llvmir
+import std.collections.List
+import std.str.fmt_u64
+import types
+import types.Ty
+
+// ---------------------------------------------------------------------------
+// Vectors (spec 3.6, 8.3; phase 5.3, D-319)
+
+fn vec_info(ts: &types.Types, vt: TypeId) Abort!(u32, TypeId) {
+    match ts.kind(vt) {
+        Ty.Vector(v) => Ok((v.lanes, v.elem)),
+        _ => Err(Abort.Internal),
+    }
+}
+
+/// `v4i32`, `v8f32`, `v16i1`.
+fn vector_suffix(ts: &types.Types, vt: TypeId, out: &mut List(u8)) Abort!void {
+    let (lanes, elem) = vec_info(ts, vt)?
+    var buf: [20]u8 = [0u8] ** 20
+    out.push(118)?
+    out.extend_from_slice(fmt_u64(&mut buf, lanes as u64))?
+    let fb = float_bits(ts, elem)
+    if fb > 0 {
+        out.push(102)?
+        return Ok(out.extend_from_slice(fmt_u64(&mut buf, fb as u64))?)
+    }
+    out.push(105)?
+    Ok(out.extend_from_slice(fmt_u64(&mut buf, types.lane_bits(ts, vt) as u64))?)
+}
+
+fn int_resize(
+    g: &mut Gen,
+    fg: &mut Fg,
+    v: llvmir.Val,
+    src_bits: u32,
+    dst_bits: u32,
+) Abort!llvmir.Val {
+    let t = g.m.int(dst_bits)?
+    if dst_bits > src_bits { return g.m.cast(&mut fg.b, "zext", v, t, "") }
+    if dst_bits < src_bits { return g.m.cast(&mut fg.b, "trunc", v, t, "") }
+    Ok(v)
+}
+
+fn vec_llty(g: &mut Gen, ts: &mut types.Types, t: TypeId) Abort!llvmir.Ty { mem_type(g, ts, t) }
+
+// A constant vector of `n` lanes of `elem` all `v` (`ir.Constant(vty, [v] * n)`).
+fn splat_const(g: &mut Gen, vty: llvmir.Ty, lane: llvmir.Val) Abort!llvmir.Val {
+    let n = g.m.count(vty)?
+    var xs = List(llvmir.Val).init(g.m.alloc)
+    defer xs.deinit()
+    for _ in 0u64..n { xs.push(lane)? }
+    g.m.const_agg(vty, xs.as_slice())
+}
+
+fn i32_vec_const(g: &mut Gen, vals: []u32) Abort!llvmir.Val {
+    let i32t = g.m.int(32)?
+    let vt = g.m.vector(i32t, vals.len as u64)?
+    var xs = List(llvmir.Val).init(g.m.alloc)
+    defer xs.deinit()
+    for v in vals { xs.push(g.m.const_int(i32t, v as i64)?)? }
+    g.m.const_agg(vt, xs.as_slice())
+}
+
+/// Every lane `x`: insertelement into zeroes, shufflevector with a zero mask.
+fn vec_splat(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    x: llvmir.Val,
+    vt: TypeId,
+) Abort!llvmir.Val {
+    let (lanes, _) = vec_info(ts, vt)?
+    let vty = vec_llty(g, ts, vt)?
+    let z = g.m.const_null(vty)?
+    let i0 = const_i(g, 32, 0)?
+    let v = g.m.insert_element(&mut fg.b, z, x, i0, "")?
+    let z2 = g.m.const_null(vty)?
+    var zs = List(u32).init(g.m.alloc)
+    errdefer zs.deinit()
+    for _ in 0u32..lanes { zs.push(0)? }
+    let mask = i32_vec_const(g, zs.as_slice())?
+    zs.deinit()
+    g.m.shuffle_vector(&mut fg.b, v, z2, mask, "")
+}
+
+/// `llvm.<name>.<suffix>` over the vector type `vt`.
+fn vec_intrinsic(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    name: []u8,
+    vt: TypeId,
+    args: []llvmir.Val,
+    ret: llvmir.Ty,
+) Abort!llvmir.Val {
+    let vty = vec_llty(g, ts, vt)?
+    var ps = List(llvmir.Ty).init(g.m.alloc)
+    errdefer ps.deinit()
+    for a in args { ps.push(g.m.type_of(a))? }
+    let rty = if ret == llvmir.NONE { vty } else { ret }
+    var nm = List(u8).init(g.m.alloc)
+    errdefer nm.deinit()
+    nm.extend_from_slice("llvm.")?
+    nm.extend_from_slice(name)?
+    nm.push(46)?
+    vector_suffix(ts, vt, &mut nm)?
+    let f = llvm_intrinsic(g, nm.as_slice(), rty, ps.as_slice())?
+    nm.deinit()
+    ps.deinit()
+    call_v(g, fg, f, args)
+}
+
+fn vec_reduce(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    name: []u8,
+    vt: TypeId,
+    v: llvmir.Val,
+) Abort!llvmir.Val {
+    let (_, elem) = vec_info(ts, vt)?
+    let lty = mem_type(g, ts, elem)?
+    var nm = List(u8).init(g.m.alloc)
+    errdefer nm.deinit()
+    nm.extend_from_slice("llvm.vector.reduce.")?
+    nm.extend_from_slice(name)?
+    nm.push(46)?
+    vector_suffix(ts, vt, &mut nm)?
+    let one: [1]llvmir.Ty = [g.m.type_of(v)]
+    let f = llvm_intrinsic(g, nm.as_slice(), lty, &one)?
+    nm.deinit()
+    let a: [1]llvmir.Val = [v]
+    call_v(g, fg, f, &a)
+}
+
+fn vec_all(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    m: llvmir.Val,
+    lanes: u32,
+) Abort!llvmir.Val {
+    let mt = ts.vector(lanes, types.BOOL)?
+    vec_reduce(g, ts, fg, "and", mt, m)
+}
+
+fn vec_cmp(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: []u8,
+    vt: TypeId,
+    a: llvmir.Val,
+    b2: llvmir.Val,
+) Abort!llvmir.Val {
+    let sym: []u8 = match op {
+        "eq" => {
+            "=="
+        },
+        "ne" => {
+            "!="
+        },
+        "lt" => {
+            "<"
+        },
+        "le" => {
+            "<="
+        },
+        "gt" => {
+            ">"
+        },
+        _ => {
+            ">="
+        },
+    }
+    let (_, elem) = vec_info(ts, vt)?
+    if float_bits(ts, elem) > 0 {
+        if op == "ne" { return g.m.fcmp_unordered(&mut fg.b, "!=", a, b2, "") }
+        return g.m.fcmp_ordered(&mut fg.b, sym, a, b2, "")
+    }
+    if elem != types.BOOL and is_signed(ts, elem) {
+        return g.m.icmp_signed(&mut fg.b, sym, a, b2, "")
+    }
+    g.m.icmp_unsigned(&mut fg.b, sym, a, b2, "")
+}
+
+fn vec_select_cmp(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: []u8,
+    vt: TypeId,
+    a: llvmir.Val,
+    b2: llvmir.Val,
+) Abort!llvmir.Val {
+    let cnd = vec_cmp(g, ts, fg, op, vt, a, b2)?
+    g.m.select(&mut fg.b, cnd, a, b2, "")
+}
+
+fn vec_const_int(g: &mut Gen, ts: &mut types.Types, vt: TypeId, v: i128) Abort!llvmir.Val {
+    let (_, elem) = vec_info(ts, vt)?
+    let bits = int_bits(ts, elem)?
+    let vty = vec_llty(g, ts, vt)?
+    let et = g.m.element(vty)?
+    let lane = int_const_i128(g, et, normalize_int(v, bits))?
+    splat_const(g, vty, lane)
+}
+
+fn vec_elem_ptr(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    slice_v: llvmir.Val,
+    at: llvmir.Val,
+    elem: TypeId,
+) Abort!llvmir.Val {
+    let k0: [1]u32 = [0]
+    let base = g.m.extract_value(&mut fg.b, slice_v, &k0, "")?
+    let et = mem_type(g, ts, elem)?
+    byte_gep(g, fg, base, at, et)
+}
+
+/// `base + idx` elements of `ety` (no `inbounds`).
+pub fn byte_gep(
+    g: &mut Gen,
+    fg: &mut Fg,
+    base: llvmir.Val,
+    idx: llvmir.Val,
+    ety: llvmir.Ty,
+) Abort!llvmir.Val {
+    let ix: [1]llvmir.Val = [idx]
+    if g.m.is_opaque(g.m.type_of(base)) { return gep(g, fg, ety, base, &ix, false) }
+    let tp = typed_ptr(g, fg, base, ety)?
+    gep_t(g, fg, tp, &ix, false)
+}
+
+pub fn vector_op(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.VectorOp,
+    dest: cir.Place,
+) Abort!void {
+    let op = c.bytes(rv.op)
+    if op == "to_array" { return vec_to_array(g, c, ts, fg, rv, dest) }
+    if op == "store_unchecked" { return vec_store(g, c, ts, fg, rv) }
+    let out = if op == "from_array" {
+        vec_from_array(g, c, ts, fg, rv)?
+    } else {
+        vec_value(g, c, ts, fg, rv)?
+    }
+    let dty = place_ty(c, ts, fg, dest)?
+    let pa = place_address(g, c, ts, fg, dest)?
+    let mt = mem_type(g, ts, dty)?
+    let ptr = typed_ptr(g, fg, pa, mt)?
+    match ts.kind(dty) {
+        Ty.Vector(_) => {
+            let al = types.align_of(ts, dty)?
+            store(g, fg, out, ptr, Some(al.truncate(u32)))
+        },
+        _ => store(g, fg, out, ptr, None),
+    }
+}
+
+fn vec_to_array(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.VectorOp,
+    dest: cir.Place,
+) Abort!void {
+    let a0 = op_at(c, rv.args, 0)?
+    let v = operand(g, c, ts, fg, a0)?
+    let vt = operand_ty(c, ts, fg, a0)?
+    let (lanes, elem) = vec_info(ts, vt)?
+    let at = ts.array(elem, lanes as u64)?
+    let aty = mem_type(g, ts, at)?
+    let pa = place_address(g, c, ts, fg, dest)?
+    let base = typed_ptr(g, fg, pa, aty)?
+    if g.m.is_opaque(g.m.type_of(base)) { return Err(Abort.Internal) }
+    for k in 0u32..lanes {
+        let kc = const_i(g, 32, k as i64)?
+        let x = g.m.extract_element(&mut fg.b, v, kc, "")?
+        let z = const_i(g, 32, 0)?
+        let kk = const_i(g, 32, k as i64)?
+        let idx: [2]llvmir.Val = [z, kk]
+        let p = gep_t(g, fg, base, &idx, true)?
+        store(g, fg, x, p, None)?
+    }
+    Ok()
+}
+
+fn vec_from_array(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.VectorOp,
+) Abort!llvmir.Val {
+    let vt = rv.ty
+    let (lanes, elem) = vec_info(ts, vt)?
+    let a = op_at(c, rv.args, 0)?
+    let at = ts.array(elem, lanes as u64)?
+    let aty = mem_type(g, ts, at)?
+    let vty = vec_llty(g, ts, vt)?
+    var out = g.m.const_null(vty)?
+    var direct = true
+    match a {
+        cir.Operand.Const(_) => {},
+        _ => {
+            let at2 = operand_ty(c, ts, fg, a)?
+            direct = not is_indirect(ts, at2)?
+        },
+    }
+    if direct {
+        let arr = operand(g, c, ts, fg, a)?
+        for k in 0u32..lanes {
+            let kk: [1]u32 = [k]
+            let x = g.m.extract_value(&mut fg.b, arr, &kk, "")?
+            let kc = const_i(g, 32, k as i64)?
+            out = g.m.insert_element(&mut fg.b, out, x, kc, "")?
+        }
+        return Ok(out)
+    }
+    let oa = operand_address(g, c, ts, fg, a)?
+    let base = typed_ptr(g, fg, oa, aty)?
+    if g.m.is_opaque(g.m.type_of(base)) { return Err(Abort.Internal) }
+    let et = mem_type(g, ts, elem)?
+    for k in 0u32..lanes {
+        let z = const_i(g, 32, 0)?
+        let kk = const_i(g, 32, k as i64)?
+        let idx: [2]llvmir.Val = [z, kk]
+        let p = gep_t(g, fg, base, &idx, true)?
+        let x = load(g, fg, et, p, None)?
+        let kc = const_i(g, 32, k as i64)?
+        out = g.m.insert_element(&mut fg.b, out, x, kc, "")?
+    }
+    Ok(out)
+}
+
+fn vec_store(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, rv: cir.VectorOp) Abort!void {
+    let a0 = op_at(c, rv.args, 0)?
+    let v = operand(g, c, ts, fg, a0)?
+    let vt = operand_ty(c, ts, fg, a0)?
+    let (lanes, elem) = vec_info(ts, vt)?
+    let sv = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+    let at = operand(g, c, ts, fg, op_at(c, rv.args, 2)?)?
+    let p = vec_elem_ptr(g, ts, fg, sv, at, elem)?
+    if elem == types.BOOL {
+        let i1 = g.m.int(1)?
+        for k in 0u32..lanes {
+            let kc = const_i(g, 32, k as i64)?
+            let x = g.m.extract_element(&mut fg.b, v, kc, "")?
+            let kk = const_i(g, 64, k as i64)?
+            let bp = byte_gep(g, fg, p, kk, i1)?
+            store(g, fg, x, bp, None)?
+        }
+        return Ok()
+    }
+    let vty = vec_llty(g, ts, vt)?
+    let tp = typed_ptr(g, fg, p, vty)?
+    let al = types.align_of(ts, elem)?
+    store(g, fg, v, tp, Some(al.truncate(u32)))
+}
+
+fn sym_op(op: []u8, names: [][]u8) bool {
+    for n in names {
+        if op == n { return true }
+    }
+    false
+}
+
+fn vec_value(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.VectorOp,
+) Abort!llvmir.Val {
+    var args = List(llvmir.Val).init(ts.alloc)
+    defer args.deinit()
+    args_of(g, c, ts, fg, rv.args, &mut args)?
+    vec_value_in(g, c, ts, fg, rv, &args)
+}
+
+fn vec_value_in(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.VectorOp,
+    args: &List(llvmir.Val),
+) Abort!llvmir.Val {
+    let op = c.bytes(rv.op)
+    let i32t = g.m.int(32)?
+    let i1 = g.m.int(1)?
+    if op == "load_unchecked" {
+        let vt = rv.ty
+        let (lanes, elem) = vec_info(ts, vt)?
+        let p = vec_elem_ptr(g, ts, fg, arg_n(args, 0)?, arg_n(args, 1)?, elem)?
+        let vty = vec_llty(g, ts, vt)?
+        if elem == types.BOOL {
+            var out = g.m.const_null(vty)?
+            for k in 0u32..lanes {
+                let kk = const_i(g, 64, k as i64)?
+                let bp = byte_gep(g, fg, p, kk, i1)?
+                let x = load(g, fg, i1, bp, None)?
+                let kc = const_i(g, 32, k as i64)?
+                out = g.m.insert_element(&mut fg.b, out, x, kc, "")?
+            }
+            return Ok(out)
+        }
+        let tp = typed_ptr(g, fg, p, vty)?
+        let al = types.align_of(ts, elem)?
+        return load(g, fg, vty, tp, Some(al.truncate(u32)))
+    }
+    if op == "splat" { return vec_splat(g, ts, fg, arg_n(args, 0)?, rv.ty) }
+    let vt = if rv.args.len > 0 { operand_ty(c, ts, fg, op_at(c, rv.args, 0)?)? } else { rv.ty }
+    let (lanes, elem) = vec_info(ts, vt)?
+    let isf = float_bits(ts, elem) > 0
+    let signed = not isf and elem != types.BOOL and is_signed(ts, elem)
+    let a0 = arg_n(args, 0)?
+    if op == "extract" { return g.m.extract_element(&mut fg.b, a0, arg_n(args, 1)?, "") }
+    if op == "insert" {
+        return g.m.insert_element(&mut fg.b, a0, arg_n(args, 2)?, arg_n(args, 1)?, "")
+    }
+    let cmps: [6][]u8 = ["eq", "ne", "lt", "le", "gt", "ge"]
+    if sym_op(op, &cmps) { return vec_cmp(g, ts, fg, op, vt, a0, arg_n(args, 1)?) }
+    match op {
+        "add" | "add_wrap" => {
+            return g.m.binop(
+                &mut fg.b,
+                if isf { "fadd" } else { "add" },
+                a0,
+                arg_n(args, 1)?,
+                "",
+                "",
+            )
+        },
+        "sub" | "sub_wrap" => {
+            return g.m.binop(
+                &mut fg.b,
+                if isf { "fsub" } else { "sub" },
+                a0,
+                arg_n(args, 1)?,
+                "",
+                "",
+            )
+        },
+        "mul" | "mul_wrap" => {
+            return g.m.binop(
+                &mut fg.b,
+                if isf { "fmul" } else { "mul" },
+                a0,
+                arg_n(args, 1)?,
+                "",
+                "",
+            )
+        },
+        "div" => {
+            let o: []u8 = if isf { "fdiv" } else if signed { "sdiv" } else { "udiv" }
+            return g.m.binop(&mut fg.b, o, a0, arg_n(args, 1)?, "", "")
+        },
+        "rem" => {
+            return g.m.binop(
+                &mut fg.b,
+                if signed { "srem" } else { "urem" },
+                a0,
+                arg_n(args, 1)?,
+                "",
+                "",
+            )
+        },
+        "and" | "or" | "xor" => {
+            return g.m.binop(&mut fg.b, op, a0, arg_n(args, 1)?, "", "")
+        },
+        "neg" => return g.m.fneg(&mut fg.b, a0, ""),
+        "bitnot" => {
+            let ones = if elem == types.BOOL {
+                let vty = vec_llty(g, ts, vt)?
+                let one = g.m.const_int(i1, 1)?
+                splat_const(g, vty, one)?
+            } else {
+                vec_const_int(g, ts, vt, -1)?
+            }
+            return g.m.binop(&mut fg.b, "xor", a0, ones, "", "")
+        },
+        "shl" | "shr" => {
+            let bits = types.lane_bits(ts, vt)
+            var amt = arg_n(args, 1)?
+            let aw = g.m.width(g.m.type_of(amt))
+            let lt = g.m.int(bits)?
+            if aw > bits {
+                amt = g.m.cast(&mut fg.b, "trunc", amt, lt, "")?
+            } else if aw < bits {
+                amt = g.m.cast(&mut fg.b, "zext", amt, lt, "")?
+            }
+            let sp = vec_splat(g, ts, fg, amt, vt)?
+            if op == "shl" { return g.m.binop(&mut fg.b, "shl", a0, sp, "", "") }
+            return g.m.binop(&mut fg.b, if signed { "ashr" } else { "lshr" }, a0, sp, "", "")
+        },
+        "shl_wrapping" | "shr_wrapping" => {
+            let lb = types.lane_bits(ts, vt)
+            let mk = vec_const_int(g, ts, vt, (lb -% 1) as i128)?
+            let m = g.m.binop(&mut fg.b, "and", arg_n(args, 1)?, mk, "", "")?
+            if op == "shl_wrapping" { return g.m.binop(&mut fg.b, "shl", a0, m, "", "") }
+            return g.m.binop(&mut fg.b, if signed { "ashr" } else { "lshr" }, a0, m, "", "")
+        },
+        "min" => return vec_select_cmp(g, ts, fg, "le", vt, a0, arg_n(args, 1)?),
+        "max" => return vec_select_cmp(g, ts, fg, "ge", vt, a0, arg_n(args, 1)?),
+        "clamp" => {
+            let low = vec_select_cmp(g, ts, fg, "ge", vt, a0, arg_n(args, 1)?)?
+            return vec_select_cmp(g, ts, fg, "le", vt, low, arg_n(args, 2)?)
+        },
+        "saturating_add" | "saturating_sub" => {
+            let nm: []u8 = if op == "saturating_add" {
+                if signed { "sadd.sat" } else { "uadd.sat" }
+            } else {
+                if signed { "ssub.sat" } else { "usub.sat" }
+            }
+            let two: [2]llvmir.Val = [a0, arg_n(args, 1)?]
+            return vec_intrinsic(g, ts, fg, nm, vt, &two, llvmir.NONE)
+        },
+        "saturating_mul" => {
+            return vec_saturating_mul(g, ts, fg, vt, a0, arg_n(args, 1)?)
+        },
+        "overflows_add" | "overflows_sub" | "overflows_mul" => {
+            let kind = op.slice(10, op.len)?
+            let vty = vec_llty(g, ts, vt)?
+            let mv = g.m.vector(i1, lanes as u64)?
+            let pp: [2]llvmir.Ty = [vty, mv]
+            let pair = g.m.struct_ty(&pp, false)?
+            var nm = List(u8).init(ts.alloc)
+            errdefer nm.deinit()
+            nm.push(if signed { 115u8 } else { 117u8 })?
+            nm.extend_from_slice(kind)?
+            nm.extend_from_slice(".with.overflow")?
+            let two: [2]llvmir.Val = [a0, arg_n(args, 1)?]
+            let r = vec_intrinsic(g, ts, fg, nm.as_slice(), vt, &two, pair)?
+            nm.deinit()
+            let k1: [1]u32 = [1]
+            let flags = g.m.extract_value(&mut fg.b, r, &k1, "")?
+            let mt = ts.vector(lanes, types.BOOL)?
+            return vec_reduce(g, ts, fg, "or", mt, flags)
+        },
+        "div_ok" => {
+            let a1 = arg_n(args, 1)?
+            let z = vec_const_int(g, ts, vt, 0)?
+            var nz = g.m.icmp_unsigned(&mut fg.b, "!=", a1, z, "")?
+            if signed {
+                let mn = bound_i128(types.int_min(ts, elem))?
+                let mc = vec_const_int(g, ts, vt, mn)?
+                let not_min = g.m.icmp_signed(&mut fg.b, "!=", a0, mc, "")?
+                let m1 = vec_const_int(g, ts, vt, -1)?
+                let not_m1 = g.m.icmp_signed(&mut fg.b, "!=", a1, m1, "")?
+                let either = g.m.binop(&mut fg.b, "or", not_min, not_m1, "", "")?
+                nz = g.m.binop(&mut fg.b, "and", nz, either, "", "")?
+            }
+            return vec_all(g, ts, fg, nz, lanes)
+        },
+        "byte_swap" => {
+            if types.lane_bits(ts, vt) == 8 { return Ok(a0) }
+            let one: [1]llvmir.Val = [a0]
+            return vec_intrinsic(g, ts, fg, "bswap", vt, &one, llvmir.NONE)
+        },
+        "reverse_bits" | "count_ones" => {
+            let one: [1]llvmir.Val = [a0]
+            return vec_intrinsic(
+                g,
+                ts,
+                fg,
+                if op == "count_ones" { "ctpop" } else { "bitreverse" },
+                vt,
+                &one,
+                llvmir.NONE,
+            )
+        },
+        "leading_zeros" | "trailing_zeros" => {
+            let z = g.m.const_int(i1, 0)?
+            let two: [2]llvmir.Val = [a0, z]
+            return vec_intrinsic(
+                g,
+                ts,
+                fg,
+                if op == "leading_zeros" { "ctlz" } else { "cttz" },
+                vt,
+                &two,
+                llvmir.NONE,
+            )
+        },
+        _ => {},
+    }
+    if vec_float_intrinsic(op) is Some(n) {
+        return vec_intrinsic(g, ts, fg, n, vt, args.as_slice(), llvmir.NONE)
+    }
+    match op {
+        "select" => {
+            return g.m.select(&mut fg.b, a0, arg_n(args, 1)?, arg_n(args, 2)?, "")
+        },
+        "all" => return vec_reduce(g, ts, fg, "and", vt, a0),
+        "any" => return vec_reduce(g, ts, fg, "or", vt, a0),
+        "count" | "to_bits" => {
+            let lt = g.m.int(lanes)?
+            let bits_v = g.m.cast(&mut fg.b, "bitcast", a0, lt, "")?
+            if op == "count" {
+                var nm = List(u8).init(ts.alloc)
+                errdefer nm.deinit()
+                nm.extend_from_slice("llvm.ctpop.i")?
+                var buf: [20]u8 = [0u8] ** 20
+                nm.extend_from_slice(fmt_u64(&mut buf, lanes as u64))?
+                let one: [1]llvmir.Ty = [lt]
+                let f = llvm_intrinsic(g, nm.as_slice(), lt, &one)?
+                nm.deinit()
+                let a: [1]llvmir.Val = [bits_v]
+                let cn = call_v(g, fg, f, &a)?
+                return int_resize(g, fg, cn, lanes, 32)
+            }
+            let rt = mem_type(g, ts, rv.ty)?
+            let rbits = g.m.width(rt)
+            return int_resize(g, fg, bits_v, lanes, rbits)
+        },
+        "shuffle" | "swizzle" => {
+            let idx = match rv.extra {
+                cir.VectorExtra.Lanes(r) => c.u32_list(r),
+                _ => return Err(Abort.Internal),
+            }
+            let other = if op == "shuffle" { arg_n(args, 1)? } else { a0 }
+            let mask = i32_vec_const(g, idx)?
+            return g.m.shuffle_vector(&mut fg.b, a0, other, mask, "")
+        },
+        _ => {},
+    }
+    if starts_with(op, "reduce_") { return vec_reduction(g, ts, fg, op, vt, a0) }
+    match op {
+        "widen" | "truncate" | "convert" => {
+            return vec_convert(g, ts, fg, vt, rv.ty, a0)
+        },
+        "bit_cast" => {
+            let t = mem_type(g, ts, rv.ty)?
+            return g.m.cast(&mut fg.b, "bitcast", a0, t, "")
+        },
+        "convert_ok" => {
+            let cir.VectorExtra.Ty(dl) = rv.extra else { return Err(Abort.Internal) }
+            return vec_convert_ok(g, ts, fg, vt, dl, a0)
+        },
+        _ => {},
+    }
+    Err(Abort.Internal)
+}
+
+/// `llvm.vector.reduce.*`; ordered float sum / product from -0.0 / 1.0.
+fn vec_reduction(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    op: []u8,
+    vt: TypeId,
+    v: llvmir.Val,
+) Abort!llvmir.Val {
+    let (_, elem) = vec_info(ts, vt)?
+    if float_bits(ts, elem) > 0 {
+        let fty = mem_type(g, ts, elem)?
+        var nm = List(u8).init(ts.alloc)
+        errdefer nm.deinit()
+        if op == "reduce_add" or op == "reduce_mul" {
+            let add = op == "reduce_add"
+            nm.extend_from_slice(
+                if add { "llvm.vector.reduce.fadd." } else { "llvm.vector.reduce.fmul." },
+            )?
+            vector_suffix(ts, vt, &mut nm)?
+            let start = g.m.const_float(fty, if add { -0.0 } else { 1.0 })?
+            let ps: [2]llvmir.Ty = [fty, g.m.type_of(v)]
+            let f = llvm_intrinsic(g, nm.as_slice(), fty, &ps)?
+            nm.deinit()
+            let a: [2]llvmir.Val = [start, v]
+            return call_v(g, fg, f, &a)
+        }
+        nm.extend_from_slice(
+            if op == "reduce_minimum" {
+                "llvm.vector.reduce.fminimum."
+            } else {
+                "llvm.vector.reduce.fmaximum."
+            },
+        )?
+        vector_suffix(ts, vt, &mut nm)?
+        let ps: [1]llvmir.Ty = [g.m.type_of(v)]
+        let f = llvm_intrinsic(g, nm.as_slice(), fty, &ps)?
+        nm.deinit()
+        let a: [1]llvmir.Val = [v]
+        return call_v(g, fg, f, &a)
+    }
+    let signed = elem != types.BOOL and is_signed(ts, elem)
+    let n: []u8 = match op {
+        "reduce_add_wrapping" => {
+            "add"
+        },
+        "reduce_mul_wrapping" => {
+            "mul"
+        },
+        "reduce_and" => {
+            "and"
+        },
+        "reduce_or" => {
+            "or"
+        },
+        "reduce_xor" => {
+            "xor"
+        },
+        "reduce_min" => {
+            if signed { "smin" } else { "umin" }
+        },
+        "reduce_max" => {
+            if signed { "smax" } else { "umax" }
+        },
+        _ => {
+            return Err(Abort.Internal)
+        },
+    }
+    vec_reduce(g, ts, fg, n, vt, v)
+}
+
+/// Widen each lane to twice its width, multiply, clamp, narrow.
+fn vec_saturating_mul(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    vt: TypeId,
+    a: llvmir.Val,
+    b2: llvmir.Val,
+) Abort!llvmir.Val {
+    let (lanes, elem) = vec_info(ts, vt)?
+    let bits = int_bits(ts, elem)?
+    let signed = is_signed(ts, elem)
+    let wt = g.m.int(2 *% bits)?
+    let wide = g.m.vector(wt, lanes as u64)?
+    let ext: []u8 = if signed { "sext" } else { "zext" }
+    let wa = g.m.cast(&mut fg.b, ext, a, wide, "")?
+    let wb = g.m.cast(&mut fg.b, ext, b2, wide, "")?
+    var p = g.m.binop(&mut fg.b, "mul", wa, wb, "", "")?
+    let mx = bound_i128(types.int_max(ts, elem))?
+    let mn = bound_i128(types.int_min(ts, elem))?
+    let hl = int_const_i128(g, wt, mx)?
+    let hi = splat_const(g, wide, hl)?
+    let ll = int_const_i128(g, wt, normalize_int(mn, 2 *% bits))?
+    let lo = splat_const(g, wide, ll)?
+    if signed {
+        let c1 = g.m.icmp_signed(&mut fg.b, ">", p, hi, "")?
+        p = g.m.select(&mut fg.b, c1, hi, p, "")?
+        let c2 = g.m.icmp_signed(&mut fg.b, "<", p, lo, "")?
+        p = g.m.select(&mut fg.b, c2, lo, p, "")?
+    } else {
+        let c1 = g.m.icmp_unsigned(&mut fg.b, ">", p, hi, "")?
+        p = g.m.select(&mut fg.b, c1, hi, p, "")?
+    }
+    let vty = vec_llty(g, ts, vt)?
+    g.m.cast(&mut fg.b, "trunc", p, vty, "")
+}
+
+/// A lane-wise numeric conversion.
+fn vec_convert(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    src: TypeId,
+    dst: TypeId,
+    v: llvmir.Val,
+) Abort!llvmir.Val {
+    let (_, a) = vec_info(ts, src)?
+    let (_, d) = vec_info(ts, dst)?
+    let dty = vec_llty(g, ts, dst)?
+    let af = float_bits(ts, a)
+    let df = float_bits(ts, d)
+    if af == 0 and df == 0 {
+        let ab = int_bits(ts, a)?
+        let db = int_bits(ts, d)?
+        if db < ab { return g.m.cast(&mut fg.b, "trunc", v, dty, "") }
+        if db > ab {
+            return g.m.cast(&mut fg.b, if is_signed(ts, a) { "sext" } else { "zext" }, v, dty, "")
+        }
+        return Ok(v)
+    }
+    if af == 0 {
+        return g.m.cast(&mut fg.b, if is_signed(ts, a) { "sitofp" } else { "uitofp" }, v, dty, "")
+    }
+    if df == 0 {
+        return g.m.cast(&mut fg.b, if is_signed(ts, d) { "fptosi" } else { "fptoui" }, v, dty, "")
+    }
+    if df < af { return g.m.cast(&mut fg.b, "fptrunc", v, dty, "") }
+    if df > af { return g.m.cast(&mut fg.b, "fpext", v, dty, "") }
+    Ok(v)
+}
+
+fn bound_f64(b: types.Bound) f64 {
+    let m = f64.round_from(b.mag)
+    if b.neg { 0.0 - m } else { m }
+}
+
+// 2^n as f64 (`float(1 << n)`).
+fn pow2(n: u32) f64 {
+    var x: f64 = 1.0
+    for _ in 0u32..n { x = x * 2.0 }
+    x
+}
+
+fn fsplat(g: &mut Gen, vty: llvmir.Ty, x: f64) Abort!llvmir.Val {
+    let et = g.m.element(vty)?
+    let lane = g.m.const_float(et, x)?
+    splat_const(g, vty, lane)
+}
+
+/// Every lane converts to `d` exactly (the vector `try_from` test, D-322).
+fn vec_convert_ok(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    src: TypeId,
+    d: TypeId,
+    v: llvmir.Val,
+) Abort!llvmir.Val {
+    let (n, a) = vec_info(ts, src)?
+    let dst = ts.vector(n, d)?
+    let af = float_bits(ts, a)
+    let df = float_bits(ts, d)
+    if af == 0 and df == 0 {
+        let i1 = g.m.int(1)?
+        let mv = g.m.vector(i1, n as u64)?
+        let one = g.m.const_int(i1, 1)?
+        var ok = splat_const(g, mv, one)?
+        let a_signed = is_signed(ts, a)
+        let dmin = types.int_min(ts, d)
+        let amin = types.int_min(ts, a)
+        if not types.bound_le(dmin, amin) {
+            let lo = vec_const_int(g, ts, src, bound_i128(dmin)?)?
+            let cmp = if a_signed {
+                g.m.icmp_signed(&mut fg.b, ">=", v, lo, "")?
+            } else {
+                g.m.icmp_unsigned(&mut fg.b, ">=", v, lo, "")?
+            }
+            ok = g.m.binop(&mut fg.b, "and", ok, cmp, "", "")?
+        }
+        let dmax = types.int_max(ts, d)
+        let amax = types.int_max(ts, a)
+        if not types.bound_le(amax, dmax) {
+            let hi = vec_const_int(g, ts, src, bound_i128(dmax)?)?
+            let cmp = if a_signed {
+                g.m.icmp_signed(&mut fg.b, "<=", v, hi, "")?
+            } else {
+                g.m.icmp_unsigned(&mut fg.b, "<=", v, hi, "")?
+            }
+            ok = g.m.binop(&mut fg.b, "and", ok, cmp, "", "")?
+        }
+        return vec_all(g, ts, fg, ok, n)
+    }
+    let sty = vec_llty(g, ts, src)?
+    if af > 0 and df == 0 {
+        let lo_f = bound_f64(types.int_min(ts, d))
+        let db = int_bits(ts, d)?
+        let hi_f = if is_signed(ts, d) { pow2(db -% 1) } else { pow2(db) }
+        let lov = fsplat(g, sty, lo_f)?
+        let c1 = g.m.fcmp_ordered(&mut fg.b, ">=", v, lov, "")?
+        let hiv = fsplat(g, sty, hi_f)?
+        let c2 = g.m.fcmp_ordered(&mut fg.b, "<", v, hiv, "")?
+        let inr = g.m.binop(&mut fg.b, "and", c1, c2, "", "")?
+        let z = g.m.const_null(sty)?
+        let guarded = g.m.select(&mut fg.b, inr, v, z, "")?
+        let cv = vec_convert(g, ts, fg, src, dst, guarded)?
+        let back = vec_convert(g, ts, fg, dst, src, cv)?
+        let eq = g.m.fcmp_ordered(&mut fg.b, "==", back, v, "")?
+        let both = g.m.binop(&mut fg.b, "and", inr, eq, "", "")?
+        return vec_all(g, ts, fg, both, n)
+    }
+    if af == 0 and df > 0 {
+        let c2v = vec_convert(g, ts, fg, src, dst, v)?
+        let cty = vec_llty(g, ts, dst)?
+        let lo2 = bound_f64(types.int_min(ts, a))
+        let ab = int_bits(ts, a)?
+        let hi2 = if is_signed(ts, a) { pow2(ab -% 1) } else { pow2(ab) }
+        let lov = fsplat(g, cty, lo2)?
+        let c1 = g.m.fcmp_ordered(&mut fg.b, ">=", c2v, lov, "")?
+        let hiv = fsplat(g, cty, hi2)?
+        let c2 = g.m.fcmp_ordered(&mut fg.b, "<", c2v, hiv, "")?
+        let inr = g.m.binop(&mut fg.b, "and", c1, c2, "", "")?
+        let z = g.m.const_null(cty)?
+        let guarded = g.m.select(&mut fg.b, inr, c2v, z, "")?
+        let back = vec_convert(g, ts, fg, dst, src, guarded)?
+        let eq = g.m.icmp_unsigned(&mut fg.b, "==", back, v, "")?
+        let both = g.m.binop(&mut fg.b, "and", inr, eq, "", "")?
+        return vec_all(g, ts, fg, both, n)
+    }
+    let c3 = vec_convert(g, ts, fg, src, dst, v)?
+    let back3 = vec_convert(g, ts, fg, dst, src, c3)?
+    let eq = g.m.fcmp_unordered(&mut fg.b, "==", back3, v, "")?
+    vec_all(g, ts, fg, eq, n)
+}

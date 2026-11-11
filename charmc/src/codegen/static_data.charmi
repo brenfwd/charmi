@@ -1,0 +1,188 @@
+// codegen.static_data: split out of codegen.charmi (pure move).
+
+import cir
+import cir.Cir
+import codegen.Gen
+import codegen.string_global
+import ct.image
+import ct.memory
+import ct.value
+import diagnostics.Abort
+import ids.TypeId
+import llvmir
+import std.collections.List
+import std.str.fmt_u64
+import types
+import types.Ty
+
+// ---------------------------------------------------------------------------
+// Static data (phase 4a, D-140, D-144)
+
+pub const StaticImg = struct {
+    pub mut has_data: bool,
+    pub mut ty: TypeId,
+    pub mut start: u32,     // bytes in `Gen.img_bytes`
+    pub mut len: u32,
+    pub mut rstart: u32,    // relocations in `Gen.img_relocs`
+    pub mut nrel: u32,
+}
+
+pub const ImgReloc = struct {
+    pub mut off: i128,
+    pub mut obj: u32,
+}
+
+/// The images of every static object the program's constants reach
+/// (`comptime.static_image`), made before codegen so `static_global` needs
+/// no `Values`.  `cir.StaticRef` is a `ct.value.ObjId`.
+pub fn static_images(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    vs: &mut ct.value.Values,
+) Abort!void {
+    var work = List(ct.value.ObjId).init(ts.alloc)
+    defer work.deinit()
+    for k in c.consts.as_slice() {
+        if k.value is cir.ConstValue.Static(o) {
+            work.push(ct.value.ObjId.try_from(o)?)?
+        }
+    }
+    var buf = List(u8).init(ts.alloc)
+    defer buf.deinit()
+    var rel = List(ct.image.Reloc).init(ts.alloc)
+    defer rel.deinit()
+    loop {
+        let o = work.pop() ?? break
+        if g.imgs.contains(&(o as u32)) { continue }
+        let r = vs.obj(o)
+        var img = StaticImg { has_data: r.has_data, ty: r.ty, start: 0, len: 0, rstart: 0, nrel: 0 }
+        buf.clear()
+        rel.clear()
+        if r.has_data {
+            for i in 0u32..r.data_len {
+                buf.push(vs.data_byte(&r, i as i64) ?? 0)?
+            }
+        } else {
+            ct.image.static_image(vs, ts, o, &mut buf, &mut rel)?
+        }
+        img.start = g.img_bytes.len().truncate(u32)
+        img.len = buf.len().truncate(u32)
+        g.img_bytes.extend_from_slice(buf.as_slice())?
+        img.rstart = g.img_relocs.len().truncate(u32)
+        img.nrel = rel.len().truncate(u32)
+        for x in rel.as_slice() {
+            let t = match x.target {
+                ct.memory.Target.Bytes(t) => t,
+                ct.memory.Target.Object(t) => t,
+            }
+            g.img_relocs.push(ImgReloc { off: x.off, obj: t as u32 })?
+            work.push(t)?
+        }
+        if g.imgs.insert(o as u32, img) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+fn img_slice(g: &Gen, img: &StaticImg, from: u32, to: u32) Abort![]u8 {
+    let a = (img.start +% from) as usize
+    let b = (img.start +% to) as usize
+    Ok(g.img_bytes.as_slice().slice(a, b)?)
+}
+
+/// The private constant global of static object `o` (D-140): its bytes as
+/// the layout of its type, a packed struct of byte runs and `ptr`
+/// relocations when it points to other static data; never `unnamed_addr`
+/// (D-144).
+@recursive(max_depth = 4096)
+pub fn static_global(g: &mut Gen, ts: &mut types.Types, o: u32) Abort!llvmir.Val {
+    let img = *g.imgs.get(&o)?
+    if img.has_data {
+        var data = List(u8).init(ts.alloc)
+        defer data.deinit()
+        data.extend_from_slice(img_slice(g, &img, 0, img.len)?)?
+        let r = string_global(g, data.as_slice())
+        return r
+    }
+    if g.statics.get(&o) is Some(v) {
+        return Ok(*v)
+    }
+    let i8t = g.m.int(8)?
+    let n = img.len as i128
+    var llty = llvmir.NONE
+    if img.nrel == 0 {
+        llty = g.m.array(i8t, img.len as u64)?
+    } else {
+        var parts = List(llvmir.Ty).init(ts.alloc)
+        defer parts.deinit()
+        var pos: i128 = 0
+        for k in 0u32..img.nrel {
+            let r = *g.img_relocs.get((img.rstart +% k) as usize)?
+            if r.off > pos { parts.push(g.m.array(i8t, (r.off -% pos).truncate(u64))?)? }
+            parts.push(g.ptr_type)?
+            pos = r.off +% ts.ptr_bytes
+        }
+        if pos < n { parts.push(g.m.array(i8t, (n -% pos).truncate(u64))?)? }
+        llty = g.m.struct_ty(parts.as_slice(), true)?
+    }
+    var nm = List(u8).init(ts.alloc)
+    errdefer nm.deinit()
+    nm.extend_from_slice(".static.")?
+    var buf: [20]u8 = [0u8] ** 20
+    nm.extend_from_slice(fmt_u64(&mut buf, g.statics.len() as u64))?
+    let gv = g.m.global_var(llty, nm.as_slice())?
+    nm.deinit()
+    g.m.set_linkage(gv, "private")?
+    g.m.set_unnamed_addr(gv, false)?
+    g.m.set_constant(gv, true)?
+    var align = types.align_of(ts, img.ty)?
+    if align < 1 { align = 1 }
+    g.m.set_align(gv, align.truncate(u32))?
+    if g.statics.insert(o, gv) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if img.nrel == 0 {
+        if img.len == 0 {
+            let z = g.m.const_null(llty)?
+            g.m.set_initializer(gv, z)?
+        } else {
+            var data = List(u8).init(ts.alloc)
+            errdefer data.deinit()
+            data.extend_from_slice(img_slice(g, &img, 0, img.len)?)?
+            let init = g.m.const_bytes(llty, data.as_slice())?
+            data.deinit()
+            g.m.set_initializer(gv, init)?
+        }
+        return Ok(gv)
+    }
+    var vals = List(llvmir.Val).init(ts.alloc)
+    errdefer vals.deinit()
+    var chunk = List(u8).init(ts.alloc)
+    errdefer chunk.deinit()
+    var pos: i128 = 0
+    for k in 0u32..img.nrel {
+        let r = *g.img_relocs.get((img.rstart +% k) as usize)?
+        if r.off > pos {
+            chunk.clear()
+            chunk.extend_from_slice(img_slice(g, &img, pos.truncate(u32), r.off.truncate(u32))?)?
+            let at = g.m.array(i8t, (r.off -% pos).truncate(u64))?
+            vals.push(g.m.const_bytes(at, chunk.as_slice())?)?
+        }
+        let tgv = static_global(g, ts, r.obj)?
+        vals.push(g.m.const_ref(g.ptr_type, tgv)?)?
+        pos = r.off +% ts.ptr_bytes
+    }
+    if pos < n {
+        chunk.clear()
+        chunk.extend_from_slice(img_slice(g, &img, pos.truncate(u32), img.len)?)?
+        let at = g.m.array(i8t, (n -% pos).truncate(u64))?
+        vals.push(g.m.const_bytes(at, chunk.as_slice())?)?
+    }
+    chunk.deinit()
+    let init = g.m.const_agg(llty, vals.as_slice())?
+    vals.deinit()
+    g.m.set_initializer(gv, init)?
+    Ok(gv)
+}

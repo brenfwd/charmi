@@ -1,0 +1,905 @@
+// lower.nopanic: split out of lower.charmi (pure move).
+
+import cir
+import cir.Cir
+import cir.Operand
+import cir.Place
+import cir.Range
+import cir.Rvalue
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import hir.Hir
+import ids.TypeId
+import lower.Fl
+import lower.LOWER_ERROR
+import lower.NONE
+import lower.Pending
+import lower.assign
+import lower.branch
+import lower.copy_text
+import lower.dead_operand
+import lower.deep_eq.lower_args
+import lower.finish_pending
+import lower.goto
+import lower.heq
+import lower.hty
+import lower.hx
+import lower.int_type
+import lower.lower_operand
+import lower.new_temp
+import lower.op_place
+import lower.op_ty
+import lower.place_ty
+import lower.rvalue_to_temp
+import lower.set_merge
+import lower.slice_base_tys
+import lower.span_text_of
+import lower.stabilize
+import lower.use_of
+import std.collections.List
+import types
+import types.Ty
+import types.Types
+
+// ---------------------------------------------------------------------------
+// No-panic helpers: get, slice, subslice, conversions, checked and int ops
+
+pub fn binop(c: &mut Cir, op: []u8, lhs: Operand, rhs: Operand, ty: TypeId) Abort!Rvalue {
+    Ok(Rvalue.BinOp(cir.BinOp { op: c.add_text(op)?, lhs: lhs, rhs: rhs, ty: ty, site: None }))
+}
+
+pub fn bin_temp(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    op: []u8,
+    lhs: Operand,
+    rhs: Operand,
+    ty: TypeId,
+    out_ty: TypeId,
+    span: ?Span,
+) Abort!Operand {
+    let rv = binop(c, op, lhs, rhs, ty)?
+    rvalue_to_temp(fl, c, ts, rv, out_ty, span)
+}
+
+fn cast_temp(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    x: Operand,
+    from: TypeId,
+    to: TypeId,
+    span: ?Span,
+) Abort!Operand {
+    rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Cast(cir.Cast { operand: x, from_ty: from, to_ty: to, site: None }),
+        to,
+        span,
+    )
+}
+
+fn make_enum_rv(ty: TypeId, k: u32, payload: ?Operand) Rvalue {
+    Rvalue.MakeEnum(cir.MakeEnum { ty: ty, variant: k, payload: payload })
+}
+
+/// The `len` of a `&[N]T` (a constant) or slice operand `base`, and the
+/// slice's `ptr` (the operand itself for an array reference).
+pub fn base_length(fl: &Fl, c: &mut Cir, ts: &mut Types, base: Operand, with_ptr: bool) Abort!(
+    Operand,
+    Operand,
+) {
+    let bty = op_ty(fl, c, ts, base)?
+    match ts.kind(bty) {
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(a) => return Ok((c.int_op(a.length as i128, types.USIZE)?, base)),
+            _ => {},
+        },
+        Ty.Slice(_) => {
+            let p = op_place(base)?
+            let ln = c.add_text("len")?
+            let len = Operand.Copy(c.field(p, 1, ln)?)
+            if with_ptr {
+                let pn = c.add_text("ptr")?
+                return Ok((len, Operand.Copy(c.field(p, 0, pn)?)))
+            }
+            return Ok((len, base))
+        },
+        _ => {},
+    }
+    Err(LOWER_ERROR)
+}
+
+/// The start of charmi0's `option_result`: the result temporary, then a
+/// branch on `cond_none` with the `Some` block current.  Returns (result,
+/// none block, join).
+pub fn option_begin(fl: &mut Fl, c: &Cir, ty: TypeId, cond_none: Operand, span: ?Span) Abort!(
+    u32,
+    cir.BlockId,
+    cir.BlockId,
+) {
+    let result = new_temp(fl, c, ty, span)?
+    let some_bb = fl.b.new_block()?
+    let none_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, span)
+    branch(fl, cond_none, none_bb, some_bb, span)?
+    fl.b.switch_to(some_bb)
+    Ok((result, none_bb, join))
+}
+
+/// The end of `option_result`: `Some(v)` here, `None` in the none block.
+pub fn option_end(
+    fl: &mut Fl,
+    ty: TypeId,
+    st: (u32, cir.BlockId, cir.BlockId),
+    v: Operand,
+    span: ?Span,
+) Abort!Operand {
+    let (result, none_bb, join) = st
+    assign(fl, cir.local_place(result), make_enum_rv(ty, types.SOME_VARIANT, Some(v)), span)?
+    goto(fl, join, span)?
+    fl.b.switch_to(none_bb)
+    assign(fl, cir.local_place(result), make_enum_rv(ty, types.NONE_VARIANT, None), span)?
+    goto(fl, join, span)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+pub fn opt_list(b: bool, xs: &List(TypeId)) ?[]TypeId { if b { Some(xs.as_slice()) } else { None } }
+
+/// `xs.get(i)`: `if i < len { Some(&xs[i]) } else { None }`.
+@recursive(max_depth = 1024)
+pub fn lower_index_get(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.IndexGet(g) = x.kind else { return Err(LOWER_ERROR) }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var pts = List(TypeId).init(h.alloc)
+    errdefer pts.deinit()
+    var ops = List(Operand).init(h.alloc)
+    errdefer ops.deinit()
+    let has = slice_base_tys(fl, h, hp, ts, c, g.base, x.ty, 1, &mut pts)?
+    let args = [g.base, g.index]
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        &args,
+        opt_list(has, &pts),
+        &[],
+        false,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    let base = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, g.base)?).span))?
+    let idx = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, g.index)?).span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    pts.deinit()
+    ops.deinit()
+    let (length, _) = base_length(fl, c, ts, base, false)?
+    let ref_ty = (types.variant_payload_mk(ts, x.ty, types.SOME_VARIANT)?)?
+    let cond = bin_temp(fl, c, ts, "lt", idx, length, types.USIZE, types.BOOL, Some(x.span))?
+    let result = new_temp(fl, c, x.ty, Some(x.span))?
+    let some_bb = fl.b.new_block()?
+    let none_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, Some(x.span))
+    branch(fl, cond, some_bb, none_bb, Some(x.span))?
+    fl.b.switch_to(some_bb)
+    let r = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: base, index: idx, site: None }),
+        ref_ty,
+        Some(x.span),
+    )?
+    assign(
+        fl,
+        cir.local_place(result),
+        make_enum_rv(x.ty, types.SOME_VARIANT, Some(r)),
+        Some(x.span),
+    )?
+    goto(fl, join, Some(x.span))?
+    fl.b.switch_to(none_bb)
+    assign(fl, cir.local_place(result), make_enum_rv(x.ty, types.NONE_VARIANT, None), Some(x.span))?
+    goto(fl, join, Some(x.span))?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// `xs.slice(a, b)`: `if a > b or b > len { None } else { Some(xs[a..b]) }`.
+@recursive(max_depth = 1024)
+pub fn lower_slice_get(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.SliceGet(g) = x.kind else { return Err(LOWER_ERROR) }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var pts = List(TypeId).init(h.alloc)
+    errdefer pts.deinit()
+    var ops = List(Operand).init(h.alloc)
+    errdefer ops.deinit()
+    let has = slice_base_tys(fl, h, hp, ts, c, g.base, x.ty, 2, &mut pts)?
+    let args = [g.base, g.lo, g.hi]
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        &args,
+        opt_list(has, &pts),
+        &[],
+        false,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    let base = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, g.base)?).span))?
+    let lo = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, g.lo)?).span))?
+    let hi = stabilize(fl, c, ts, *ops.get(2)?, Some((hx(h, g.hi)?).span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    pts.deinit()
+    ops.deinit()
+    let (length, ptr) = base_length(fl, c, ts, base, true)?
+    let sty = (types.variant_payload_mk(ts, x.ty, types.SOME_VARIANT)?)?
+    let sp = Some(x.span)
+    let c1 = bin_temp(fl, c, ts, "gt", lo, hi, types.USIZE, types.BOOL, sp)?
+    let c2 = bin_temp(fl, c, ts, "gt", hi, length, types.USIZE, types.BOOL, sp)?
+    let bad = bin_temp(fl, c, ts, "or", c1, c2, types.BOOL, types.BOOL, sp)?
+    let st = option_begin(fl, c, x.ty, bad, sp)?
+    let n = bin_temp(fl, c, ts, "sub_wrap", hi, lo, types.USIZE, types.USIZE, sp)?
+    let v = rvalue_to_temp(fl, c, ts, Rvalue.MakeSlice(cir.MakeSlice {
+            ty: sty,
+            ptr: ptr,
+            start: lo,
+            len: n,
+            end: None,
+            site: None
+        }), sty, sp)?
+    option_end(fl, x.ty, st, v, sp)
+}
+
+/// The slice a `[]mut` base temp reborrows (just emitted in this block),
+/// else `p`.
+pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Place {
+    if p.proj.len != 0 { return Ok(p) }
+    var found: ?Rvalue = None
+    var dest_whole = false
+    let cur = fl.b.block(fl.b.current) ?? return Ok(p)
+    var i = cur.first
+    while i != NONE {
+        let link = fl.b.link(i) ?? break
+        if link.inst is cir.Inst.Assign(a) and a.dest.local == p.local {
+            found = Some(a.value)
+            dest_whole = a.dest.proj.len == 0
+        }
+        i = link.next
+    }
+    let rv = found ?? return Ok(p)
+    if not dest_whole { return Ok(p) }
+    match rv {
+        Rvalue.Ref(r) => {
+            let n = r.place.proj.len
+            if n == 0 { return Ok(p) }
+            let last = *(c.projs.get((r.place.proj.start +% n -% 1) as usize) ?? return Ok(p))
+            match last {
+                cir.Proj.Deref => {
+                    let src = Place {
+                        local: r.place.local,
+                        proj: Range { start: r.place.proj.start, len: n -% 1 }
+                    }
+                    let st = place_ty(fl, c, ts, src)?
+                    match ts.kind(st) {
+                        Ty.Slice(_) => Ok(src),
+                        _ => Ok(p),
+                    }
+                },
+                _ => Ok(p),
+            }
+        },
+        _ => Ok(p),
+    }
+}
+
+/// `xs[a..b]` with bounds to prove (D-119).
+@recursive(max_depth = 1024)
+pub fn lower_subslice(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Subslice(ss) = x.kind else { return Err(LOWER_ERROR) }
+    var pending = Pending.init()
+    defer pending.deinit()
+    var exprs = List(hir.ExprId).init(h.alloc)
+    defer exprs.deinit()
+    exprs.push(ss.base)?
+    if ss.lo is Some(l) {
+        exprs.push(l)?
+    }
+    if ss.hi is Some(hh) {
+        exprs.push(hh)?
+    }
+    var pts = List(TypeId).init(h.alloc)
+    defer pts.deinit()
+    var ops = List(Operand).init(h.alloc)
+    defer ops.deinit()
+    let nidx = u32.try_from(exprs.len() -% 1) ?? 0
+    let has = slice_base_tys(fl, h, hp, ts, c, ss.base, x.ty, nidx, &mut pts)?
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        exprs.as_slice(),
+        opt_list(has, &pts),
+        &[],
+        false,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    var dead = false
+    for op in ops.as_slice() {
+        if op_ty(fl, c, ts, op)? == types.NEVER { dead = true }
+    }
+    if dead {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let base = *ops.get(0)?
+    var k: usize = 1
+    var lo = c.int_op(0, types.USIZE)?
+    var lo_zero = true
+    if ss.lo.is_some() {
+        lo = *ops.get(k)?
+        k = k + 1
+        lo_zero = false
+    }
+    let bty = op_ty(fl, c, ts, base)?
+    let is_slice = match ts.kind(bty) {
+        Ty.Slice(_) => true,
+        _ => false,
+    }
+    var length = Operand.Const(0)
+    if is_slice {
+        let bp = op_place(base)?
+        let rp = reborrowed_slice(fl, c, ts, bp)?
+        let ln = c.add_text("len")?
+        length = Operand.Copy(c.field(rp, 1, ln)?)
+    } else {
+        let (l, _) = base_length(fl, c, ts, base, false)?
+        length = l
+    }
+    var end = length
+    if ss.hi.is_some() { end = *ops.get(k)? }
+    var n = end
+    // charmi0 tests `lo.value == 0` for a constant lo: a literal 0 too.
+    match lo {
+        Operand.Const(kc) => match c.konst(kc)?.value {
+            cir.ConstValue.Int(b) => { lo_zero = b.mag == 0 },
+            _ => { lo_zero = false },
+        },
+        _ => { lo_zero = false },
+    }
+    if not lo_zero {
+        n = bin_temp(fl, c, ts, "sub_wrap", end, lo, types.USIZE, types.USIZE, Some(x.span))?
+    }
+    var lo_span: ?Span = None
+    if ss.lo is Some(l) {
+        lo_span = Some((hx(h, l)?).span)
+    }
+    var hi_span: ?Span = None
+    if ss.hi is Some(hh) {
+        hi_span = Some((hx(h, hh)?).span)
+    }
+    let bx = hx(h, ss.base)?
+    var text_span = bx.span
+    if bx.kind is HExprKind.AddrOf(a) {
+        text_span = (hx(h, a.place)?).span
+    }
+    let txt = span_text_of(
+        c,
+        hp,
+        fl.ctx.file_texts.as_slice(),
+        Some(text_span),
+        if is_slice { "the slice" } else { "the array" },
+    )?
+    let site = cir.BoundsSite { span: x.span, text: txt, lo_span: lo_span, hi_span: hi_span }
+    let op = rvalue_to_temp(fl, c, ts, Rvalue.MakeSlice(cir.MakeSlice {
+            ty: x.ty,
+            ptr: base,
+            start: lo,
+            len: n,
+            end: Some(end),
+            site: Some(site)
+        }), x.ty, Some(x.span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    Ok(op)
+}
+
+fn bound_lt(a: types.Bound, b: types.Bound) bool { not types.bound_le(b, a) }
+
+fn bound_i128(b: types.Bound) i128 {
+    let m = b.mag.truncate(i128)
+    if b.neg { 0 -% m } else { m }
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_int_convert(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.IntConvert(ic) = x.kind else { return Err(LOWER_ERROR) }
+    let ix = hx(h, ic.expr)?
+    let v0 = lower_operand(fl, h, hp, ts, c, ic.expr)?
+    let v = stabilize(fl, c, ts, v0, Some(ix.span))?
+    if op_ty(fl, c, ts, v)? == types.NEVER { return dead_operand(fl, h, hp, ts, c, x.ty) }
+    let src = int_type(ts, ix.ty)?
+    let sp = Some(x.span)
+    if heq(hp, ic.kind, "truncate") { return cast_temp(fl, c, ts, v, src, x.ty, sp) }
+    let payload = (types.variant_payload_mk(ts, x.ty, types.SOME_VARIANT)?)?
+    let dst = int_type(ts, payload)?
+    let smin = types.int_min(ts, src)
+    let smax = types.int_max(ts, src)
+    var lo = types.int_min(ts, dst)
+    if bound_lt(lo, smin) { lo = smin }
+    var hi = types.int_max(ts, dst)
+    if bound_lt(smax, hi) { hi = smax }
+    var checks = List(Operand).init(h.alloc)
+    errdefer checks.deinit()
+    if bound_lt(smin, lo) {
+        let k = c.const_op(cir.ConstValue.Int(lo), src)?
+        checks.push(bin_temp(fl, c, ts, "lt", v, k, src, types.BOOL, sp)?)?
+    }
+    if bound_lt(hi, smax) {
+        let k = c.const_op(cir.ConstValue.Int(hi), src)?
+        checks.push(bin_temp(fl, c, ts, "gt", v, k, src, types.BOOL, sp)?)?
+    }
+    if types.int_niche(ts, x.ty) is Some(n) and not bound_lt(n, lo) and not bound_lt(hi, n) {
+        // `Id.try_from(x)` of a `distinct(.niche = N)` type: `N` is `None` (D-1712).
+        let k = c.const_op(cir.ConstValue.Int(n), src)?
+        checks.push(bin_temp(fl, c, ts, "eq", v, k, src, types.BOOL, sp)?)?
+    }
+    if checks.len() == 0 {
+        checks.deinit()
+        let pv = cast_temp(fl, c, ts, v, src, dst, sp)?
+        return rvalue_to_temp(fl, c, ts, make_enum_rv(x.ty, types.SOME_VARIANT, Some(pv)), x.ty, sp)
+    }
+    var bad = *(checks.get(0) ?? return Err(Abort.Internal))
+    for more in checks.as_slice().slice(1, checks.len()) ?? &[] {
+        bad = bin_temp(fl, c, ts, "or", bad, more, types.BOOL, types.BOOL, sp)?
+    }
+    checks.deinit()
+    let st = option_begin(fl, c, x.ty, bad, sp)?
+    let pv = cast_temp(fl, c, ts, v, src, dst, sp)?
+    option_end(fl, x.ty, st, pv, sp)
+}
+
+/// 2^n as an f64 (exact).
+fn pow2(n: u32) f64 {
+    var v: f64 = 1.0
+    var i: u32 = 0
+    while i < n {
+        v = v * 2.0
+        i = i +% 1
+    }
+    v
+}
+
+fn float_bits(ts: &Types, t: TypeId) u32 {
+    match ts.kind(t) {
+        Ty.Float(b) => b,
+        _ => 64,
+    }
+}
+
+/// The exclusive upper bound 2^n as a constant of the float type `fty`:
+/// infinity when an f32 cannot hold it.
+fn float_bound(ts: &Types, n: u32, fty: TypeId) f64 {
+    if float_bits(ts, fty) == 32 and n >= 128 { return 1.0 / 0.0 }
+    pow2(n)
+}
+
+fn fconst(c: &mut Cir, v: f64, ty: TypeId) Abort!Operand {
+    c.const_op(cir.ConstValue.Float(v.bit_cast(u64)), ty)
+}
+
+/// The tail of the two-test conversions of `lower_num_convert`: branch on
+/// `in_range`, run `range` (returns the candidate and its back conversion
+/// test), `Some` / `None`.
+fn convert_tail(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    ty: TypeId,
+    in_range: Operand,
+    cand: Operand,
+    x: Operand,
+    src: TypeId,
+    cand_ty: TypeId,
+    sp: ?Span,
+    cast_in_range: bool,
+) Abort!Operand {
+    let result = new_temp(fl, c, ty, sp)?
+    let range_bb = fl.b.new_block()?
+    let some_bb = fl.b.new_block()?
+    let none_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    branch(fl, in_range, range_bb, none_bb, sp)?
+    fl.b.switch_to(range_bb)
+    var value = cand
+    if cast_in_range { value = cast_temp(fl, c, ts, x, src, cand_ty, sp)? }
+    let back = cast_temp(fl, c, ts, value, cand_ty, src, sp)?
+    let same = bin_temp(fl, c, ts, "eq", back, x, src, types.BOOL, sp)?
+    branch(fl, same, some_bb, none_bb, sp)?
+    fl.b.switch_to(some_bb)
+    assign(fl, cir.local_place(result), make_enum_rv(ty, types.SOME_VARIANT, Some(value)), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(none_bb)
+    assign(fl, cir.local_place(result), make_enum_rv(ty, types.NONE_VARIANT, None), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// `U.try_from(x)` / `F.round_from(x)` over floats (D-269).
+@recursive(max_depth = 1024)
+pub fn lower_num_convert(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.NumConvert(nc) = x.kind else { return Err(LOWER_ERROR) }
+    let ix = hx(h, nc.expr)?
+    let v0 = lower_operand(fl, h, hp, ts, c, nc.expr)?
+    let v = stabilize(fl, c, ts, v0, Some(ix.span))?
+    if op_ty(fl, c, ts, v)? == types.NEVER { return dead_operand(fl, h, hp, ts, c, x.ty) }
+    var src = op_ty(fl, c, ts, v)?
+    if ts.kind(src) is Ty.Range(r) {
+        src = r.base
+    }
+    let sp = Some(x.span)
+    if heq(hp, nc.kind, "round_from") {
+        if src == x.ty { return Ok(v) }
+        return cast_temp(fl, c, ts, v, src, x.ty, sp)
+    }
+    let dst = (types.variant_payload_mk(ts, x.ty, types.SOME_VARIANT)?)?
+    let src_float = types.is_float(ts, src)
+    let dst_float = types.is_float(ts, dst)
+    if src_float and dst_float {
+        if float_bits(ts, dst) >= float_bits(ts, src) {
+            let pv = if dst != src { cast_temp(fl, c, ts, v, src, dst, sp)? } else { v }
+            return rvalue_to_temp(
+                fl,
+                c,
+                ts,
+                make_enum_rv(x.ty, types.SOME_VARIANT, Some(pv)),
+                x.ty,
+                sp,
+            )
+        }
+        let g = cast_temp(fl, c, ts, v, src, dst, sp)?
+        let back = cast_temp(fl, c, ts, g, dst, src, sp)?
+        let same = bin_temp(fl, c, ts, "eq", back, v, src, types.BOOL, sp)?
+        let nan = bin_temp(fl, c, ts, "ne", v, v, src, types.BOOL, sp)?
+        let ok = bin_temp(fl, c, ts, "or", same, nan, types.BOOL, types.BOOL, sp)?
+        let nt = c.add_text("not")?
+        let bad = rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.UnOp(cir.UnOp { op: nt, operand: ok, ty: types.BOOL, site: None }),
+            types.BOOL,
+            sp,
+        )?
+        let st = option_begin(fl, c, x.ty, bad, sp)?
+        return option_end(fl, x.ty, st, g, sp)
+    }
+    if src_float {
+        let (bits, signed) = types.int_info(ts, dst)?
+        let lo_f = if signed { 0.0 - pow2(bits -% 1) } else { 0.0 }
+        let lo_c = fconst(c, lo_f, src)?
+        let hi_c = fconst(c, float_bound(ts, if signed { bits -% 1 } else { bits }, src), src)?
+        let ge = bin_temp(fl, c, ts, "ge", v, lo_c, src, types.BOOL, sp)?
+        let lt = bin_temp(fl, c, ts, "lt", v, hi_c, src, types.BOOL, sp)?
+        let in_range = bin_temp(fl, c, ts, "and", ge, lt, types.BOOL, types.BOOL, sp)?
+        return convert_tail(fl, c, ts, x.ty, in_range, v, v, src, dst, sp, true)
+    }
+    let sint = types.int_base(ts, src)?
+    let (sbits, ssigned) = types.int_info(ts, sint)?
+    let mant: u32 = if float_bits(ts, dst) == 32 { 24 } else { 53 }
+    let f = cast_temp(fl, c, ts, v, src, dst, sp)?
+    if sbits <= mant {
+        return rvalue_to_temp(fl, c, ts, make_enum_rv(x.ty, types.SOME_VARIANT, Some(f)), x.ty, sp)
+    }
+    let top = if ssigned { sbits -% 1 } else { sbits }
+    let hi_c = fconst(c, float_bound(ts, top, dst), dst)?
+    let in_range = bin_temp(fl, c, ts, "lt", f, hi_c, dst, types.BOOL, sp)?
+    convert_tail(fl, c, ts, x.ty, in_range, f, v, src, dst, sp, false)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_checked(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.CheckedArith(ca) = x.kind else { return Err(LOWER_ERROR) }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(h.alloc)
+    errdefer ops.deinit()
+    let args = [ca.lhs, ca.rhs]
+    lower_args(fl, h, hp, ts, c, &args, None, &[], false, &mut pending, false, &mut ops)?
+    let a = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, ca.lhs)?).span))?
+    let b = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, ca.rhs)?).span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    ops.deinit()
+    if op_ty(fl, c, ts, a)? == types.NEVER or op_ty(fl, c, ts, b)? == types.NEVER {
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let ty = int_type(ts, hty(h, ca.lhs)?)?
+    let sp = Some(x.span)
+    let opn = hp.get(ca.op)
+    match opn {
+        "add" | "sub" | "mul" => {
+            let tys = [ty, types.BOOL]
+            let pair_ty = ts.tuple(&tys)?
+            let pair = new_temp(fl, c, pair_ty, sp)?
+            let o = copy_text(c, hp, ca.op)?
+            assign(
+                fl,
+                cir.local_place(pair),
+                Rvalue.OverflowOp(cir.OverflowOp { op: o, lhs: a, rhs: b, ty: ty }),
+                sp,
+            )?
+            let n1 = c.add_text("1")?
+            let flag = Operand.Copy(c.field(cir.local_place(pair), 1, n1)?)
+            let st = option_begin(fl, c, x.ty, flag, sp)?
+            let n0 = c.add_text("0")?
+            let w = Operand.Copy(c.field(cir.local_place(pair), 0, n0)?)
+            return option_end(fl, x.ty, st, w, sp)
+        },
+        _ => {},
+    }
+    if opn != "div" and opn != "rem" { return Err(LOWER_ERROR) }
+    let zero = c.int_op(0, ty)?
+    var bad = bin_temp(fl, c, ts, "eq", b, zero, ty, types.BOOL, sp)?
+    let (_, signed) = types.int_info(ts, ty)?
+    if signed {
+        let mn = c.const_op(cir.ConstValue.Int(types.int_min(ts, ty)), ty)?
+        let am = bin_temp(fl, c, ts, "eq", a, mn, ty, types.BOOL, sp)?
+        let m1 = c.int_op(-1, ty)?
+        let bm = bin_temp(fl, c, ts, "eq", b, m1, ty, types.BOOL, sp)?
+        let ov = bin_temp(fl, c, ts, "and", am, bm, types.BOOL, types.BOOL, sp)?
+        bad = bin_temp(fl, c, ts, "or", bad, ov, types.BOOL, types.BOOL, sp)?
+    }
+    let st = option_begin(fl, c, x.ty, bad, sp)?
+    let q = bin_temp(fl, c, ts, opn, a, b, ty, ty, sp)?
+    option_end(fl, x.ty, st, q, sp)
+}
+
+/// `if a <cmp> b { a } else { b }` into a new temporary.
+pub fn select_by(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    cmp: []u8,
+    a: Operand,
+    b: Operand,
+    ty: TypeId,
+    span: ?Span,
+) Abort!Operand {
+    let cond = bin_temp(fl, c, ts, cmp, a, b, ty, types.BOOL, span)?
+    let result = new_temp(fl, c, ty, span)?
+    let then_bb = fl.b.new_block()?
+    let else_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, span)
+    branch(fl, cond, then_bb, else_bb, span)?
+    fl.b.switch_to(then_bb)
+    assign(fl, cir.local_place(result), use_of(a), span)?
+    goto(fl, join, span)?
+    fl.b.switch_to(else_bb)
+    assign(fl, cir.local_place(result), use_of(b), span)?
+    goto(fl, join, span)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// `HIntOp` (D-116) as explicit control flow.
+@recursive(max_depth = 1024)
+pub fn lower_int_op(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.IntOp(io) = x.kind else { return Err(LOWER_ERROR) }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(h.alloc)
+    errdefer ops.deinit()
+    let args = h.exprs_of(io.args)
+    lower_args(fl, h, hp, ts, c, args, None, &[], false, &mut pending, false, &mut ops)?
+    var vals = List(Operand).init(h.alloc)
+    defer vals.deinit()
+    var i: usize = 0
+    while i < ops.len() {
+        let a = *ops.get(i)?
+        let asp = (hx(h, *args.get(i)?)?).span
+        vals.push(stabilize(fl, c, ts, a, Some(asp))?)?
+        i = i + 1
+    }
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    ops.deinit()
+    var dead = false
+    for v in vals.as_slice() {
+        if op_ty(fl, c, ts, v)? == types.NEVER { dead = true }
+    }
+    if dead {
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let out = int_op_body(fl, hp, ts, c, io.op, x.ty, vals.as_slice(), Some(x.span))?
+    Ok(out)
+}
+
+fn int_op_body(
+    fl: &mut Fl,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    opt: Text,
+    xty: TypeId,
+    vals: []Operand,
+    sp: ?Span,
+) Abort!Operand {
+    let ty = int_type(ts, xty)?
+    let op = hp.get(opt)
+    let v0 = *vals.get(0)?
+    let v1 = *vals.get(1)?
+    let (bits, signed) = types.int_info(ts, ty)?
+    match op {
+        "shl_wrapping" | "shr_wrapping" => {
+            let v1t = op_ty(fl, c, ts, v1)?
+            let amount_ty = int_type(ts, v1t)?
+            let mk = c.int_op((bits -% 1) as i128, amount_ty)?
+            let mask = bin_temp(fl, c, ts, "and", v1, mk, amount_ty, amount_ty, sp)?
+            let name = if op == "shr_wrapping" { "shr" } else { "shl" }
+            return bin_temp(fl, c, ts, name, v0, mask, ty, ty, sp)
+        },
+        "min" => return select_by(fl, c, ts, "le", v0, v1, ty, sp),
+        "max" => return select_by(fl, c, ts, "ge", v0, v1, ty, sp),
+        "clamp" => {
+            let v2 = *vals.get(2)?
+            let low = select_by(fl, c, ts, "ge", v0, v1, ty, sp)?
+            return select_by(fl, c, ts, "le", low, v2, ty, sp)
+        },
+        _ => {},
+    }
+    let kind: []u8 = match op {
+        "saturating_add" => {
+            "add"
+        },
+        "saturating_sub" => {
+            "sub"
+        },
+        "saturating_mul" => {
+            "mul"
+        },
+        _ => {
+            return Err(LOWER_ERROR)
+        },
+    }
+    let tys = [ty, types.BOOL]
+    let pair_ty = ts.tuple(&tys)?
+    let pair = new_temp(fl, c, pair_ty, sp)?
+    let kt = c.add_text(kind)?
+    assign(
+        fl,
+        cir.local_place(pair),
+        Rvalue.OverflowOp(cir.OverflowOp { op: kt, lhs: v0, rhs: v1, ty: ty }),
+        sp,
+    )?
+    let result = new_temp(fl, c, ty, sp)?
+    let ok_bb = fl.b.new_block()?
+    let over_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    let n1 = c.add_text("1")?
+    let flag = Operand.Copy(c.field(cir.local_place(pair), 1, n1)?)
+    branch(fl, flag, over_bb, ok_bb, sp)?
+    fl.b.switch_to(ok_bb)
+    let n0 = c.add_text("0")?
+    let w = Operand.Copy(c.field(cir.local_place(pair), 0, n0)?)
+    assign(fl, cir.local_place(result), use_of(w), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(over_bb)
+    let mn = c.const_op(cir.ConstValue.Int(types.int_min(ts, ty)), ty)?
+    let mx = c.const_op(cir.ConstValue.Int(types.int_max(ts, ty)), ty)?
+    let is_sub = kind == "sub"
+    if not signed {
+        assign(fl, cir.local_place(result), use_of(if is_sub { mn } else { mx }), sp)?
+        goto(fl, join, sp)?
+    } else {
+        let z = c.int_op(0, ty)?
+        var below = bin_temp(fl, c, ts, "lt", v1, z, ty, types.BOOL, sp)?
+        if kind == "mul" {
+            let z2 = c.int_op(0, ty)?
+            let aneg = bin_temp(fl, c, ts, "lt", v0, z2, ty, types.BOOL, sp)?
+            below = bin_temp(fl, c, ts, "xor", aneg, below, types.BOOL, types.BOOL, sp)?
+        }
+        let min_bb = fl.b.new_block()?
+        let max_bb = fl.b.new_block()?
+        if is_sub {
+            branch(fl, below, max_bb, min_bb, sp)?
+        } else {
+            branch(fl, below, min_bb, max_bb, sp)?
+        }
+        fl.b.switch_to(min_bb)
+        assign(fl, cir.local_place(result), use_of(mn), sp)?
+        goto(fl, join, sp)?
+        fl.b.switch_to(max_bb)
+        // charmi0 makes the two bound constants where it uses them; the
+        // constants carry no identity, so one each is the same CIR.
+        let mx2 = c.const_op(cir.ConstValue.Int(types.int_max(ts, ty)), ty)?
+        assign(fl, cir.local_place(result), use_of(mx2), sp)?
+        goto(fl, join, sp)?
+    }
+    let _ = mx
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}

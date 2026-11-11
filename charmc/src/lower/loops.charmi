@@ -1,0 +1,538 @@
+// lower.loops: split out of lower.charmi (pure move).
+
+import cir
+import cir.Cir
+import cir.Operand
+import cir.Rvalue
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import hir.Hir
+import ids.TypeId
+import lower.Fl
+import lower.LOWER_ERROR
+import lower.NONE
+import lower.assign
+import lower.bind_local
+import lower.branch
+import lower.copy_text
+import lower.deep_eq.block_end
+import lower.deep_eq.lower_block
+import lower.deep_eq.pop_scope
+import lower.deep_eq.result_operand
+import lower.discard_if_value
+import lower.emit
+import lower.exit_scopes
+import lower.goto
+import lower.heq
+import lower.hx
+import lower.local_id
+import lower.loop_context
+import lower.lower_operand
+import lower.new_temp
+import lower.no_value
+import lower.nopanic.bin_temp
+import lower.nopanic.binop
+import lower.nothing
+import lower.op_place
+import lower.op_ty
+import lower.operand_to_temp_local
+import lower.patterns.Mode
+import lower.patterns.bind_pattern
+import lower.patterns.mode_of
+import lower.patterns.pat_of
+import lower.place_display
+import lower.ref_into_temp
+import lower.scope_entry
+import lower.set_loop
+import lower.set_merge
+import lower.stabilize
+import lower.use_of
+import std.collections.List
+import std.heap
+import types
+import types.Ty
+import types.Types
+
+// ---------------------------------------------------------------------------
+// for loops and unrolled `comptime for`
+
+pub fn open_scope(fl: &mut Fl) u32 {
+    fl.scope_count = fl.scope_count +% 1
+    fl.scope_count -% 1
+}
+
+/// `for` (D-079, D-080).
+@recursive(max_depth = 1024)
+pub fn lower_for(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.For(fr) = x.kind else { return Err(LOWER_ERROR) }
+    let kind = hp.get(fr.kind)
+    if kind == "iter" or kind == "drain" {
+        return lower_for_protocol(fl, h, hp, ts, c, e)
+    }
+    let kw = Some(fr.kw_span)
+    let outer = open_scope(fl)
+    var ctr_ty = types.USIZE
+    var holder = NONE
+    var src = NONE
+    var length = c.int_op(0, types.USIZE)?
+    var cur = NONE
+    if kind == "range" {
+        let lo_e = fr.lo?
+        let hi_e = fr.hi?
+        ctr_ty = fr.elem
+        let lo0 = lower_operand(fl, h, hp, ts, c, lo_e)?
+        let lo = stabilize(fl, c, ts, lo0, Some((hx(h, lo_e)?).span))?
+        let hi0 = lower_operand(fl, h, hp, ts, c, hi_e)?
+        let hi = stabilize(fl, c, ts, hi0, Some((hx(h, hi_e)?).span))?
+        if op_ty(fl, c, ts, lo)? == types.NEVER or op_ty(fl, c, ts, hi)? == types.NEVER {
+            pop_scope(fl)
+            return nothing(c, types.NEVER)
+        }
+        cur = new_temp(fl, c, ctr_ty, kw)?
+        assign(fl, cir.local_place(cur), use_of(lo), kw)?
+        length = hi
+    } else {
+        let it = fr.iterable?
+        let ix = hx(h, it)?
+        let ity = ix.ty
+        let op = lower_operand(fl, h, hp, ts, c, it)?
+        if op_ty(fl, c, ts, op)? == types.NEVER {
+            pop_scope(fl)
+            return nothing(c, types.NEVER)
+        }
+        match kind {
+            "array" => {
+                let alen = match ts.kind(ity) {
+                    Ty.Array(a) => a.length,
+                    _ => return Err(LOWER_ERROR),
+                }
+                if types.is_copyable(ts, ity)? {
+                    holder = operand_to_temp_local(fl, c, ts, op, Some(ix.span))?
+                } else {
+                    holder = for_holder(fl, h, hp, ts, c, op, ity, Some(ix.span))?
+                }
+                length = c.int_op(alen as i128, types.USIZE)?
+            },
+            "tokens" => {
+                if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+                discard_if_value(fl, c, ts, op, Some(ix.span))?
+                length = nothing(c, types.USIZE)?
+            },
+            "view" | "mut" => {
+                src = operand_to_temp_local(fl, c, ts, op, Some(ix.span))?
+                name_referent(fl, c, src)?
+                let mut_kind = kind == "mut"
+                match ts.kind(ity) {
+                    Ty.Slice(_) => if not mut_kind {
+                        let n = new_temp(fl, c, types.USIZE, Some(ix.span))?
+                        let ln = c.add_text("len")?
+                        let lp = c.field(cir.local_place(src), 1, ln)?
+                        assign(fl, cir.local_place(n), use_of(Operand.Copy(lp)), Some(ix.span))?
+                        length = Operand.Copy(cir.local_place(n))
+                    } else {
+                        return Err(LOWER_ERROR)
+                    },
+                    Ty.Ref(r) => match ts.kind(r.to) {
+                        Ty.Array(a) => { length = c.int_op(a.length as i128, types.USIZE)? },
+                        _ => return Err(LOWER_ERROR),
+                    },
+                    _ => return Err(LOWER_ERROR),
+                }
+            },
+            _ => {
+                return Err(LOWER_ERROR)
+            },
+        }
+        cur = new_temp(fl, c, types.USIZE, kw)?
+        let z = c.int_op(0, types.USIZE)?
+        assign(fl, cir.local_place(cur), use_of(z), kw)?
+    }
+    let header = fl.b.new_block()?
+    set_loop(fl, header, kw)
+    let body_bb = fl.b.new_block()?
+    let latch = fl.b.new_block()?
+    let done = fl.b.new_block()?
+    let exit_block = fl.b.new_block()?
+    set_merge(fl, exit_block, kw)
+    goto(fl, header, kw)?
+    fl.b.switch_to(header)
+    let cond = bin_temp(
+        fl,
+        c,
+        ts,
+        "lt",
+        Operand.Copy(cir.local_place(cur)),
+        length,
+        ctr_ty,
+        types.BOOL,
+        kw,
+    )?
+    branch(fl, cond, body_bb, done, kw)?
+    fl.b.switch_to(body_bb)
+    fl.loops.push(loop_context(e, latch, exit_block, NONE, outer, (outer +% 1) as i64))?
+    let inner = open_scope(fl)
+    match fr.index_pat {
+        Some(ip) => bind_for_value(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            ip,
+            use_of(Operand.Copy(cir.local_place(cur))),
+            types.USIZE,
+        )?,
+        None => {},
+    }
+    bind_for_element(fl, h, hp, ts, c, &fr, holder, src, cur)?
+    let v = lower_block(fl, h, hp, ts, c, fr.body)?
+    let end = block_end(h, fr.body)?
+    discard_if_value(fl, c, ts, v, Some(end))?
+    exit_scopes(fl, h, hp, ts, c, inner, Some(end), false)?
+    pop_scope(fl)
+    goto(fl, latch, Some(end))?
+    let _ = fl.loops.pop()
+    fl.b.switch_to(latch)
+    let one = c.int_op(1, ctr_ty)?
+    let add = binop(c, "add", Operand.Copy(cir.local_place(cur)), one, ctr_ty)?
+    assign(fl, cir.local_place(cur), add, kw)?
+    goto(fl, header, kw)?
+    fl.b.switch_to(done)
+    if holder != NONE {
+        let is_user = match fl.b.local(holder)?.kind {
+            cir.LocalKind.User => true,
+            _ => false,
+        }
+        if is_user {
+            emit(fl, cir.Inst.IterEnd(cir.IterEnd { place: cir.local_place(holder), span: kw }))?
+        }
+    }
+    exit_scopes(fl, h, hp, ts, c, outer, kw, false)?
+    pop_scope(fl)
+    goto(fl, exit_block, kw)?
+    fl.b.switch_to(exit_block)
+    nothing(c, types.VOID)
+}
+
+/// An `iter` / `drain` `for` (D-244).
+@recursive(max_depth = 1024)
+pub fn lower_for_protocol(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.For(fr) = x.kind else { return Err(LOWER_ERROR) }
+    let kw = Some(fr.kw_span)
+    let it = fr.iterable?
+    let hidden = fr.hidden?
+    let step = fr.step?
+    let outer = open_scope(fl)
+    let op = lower_operand(fl, h, hp, ts, c, it)?
+    if op_ty(fl, c, ts, op)? == types.NEVER {
+        pop_scope(fl)
+        return nothing(c, types.NEVER)
+    }
+    let isp = (hx(h, it)?).span
+    bind_local(fl, h, hp, ts, c, hidden, use_of(op), Some(isp), Some(isp))?
+    let lid = local_id(fl, hidden)?
+    let drain = heq(hp, fr.kind, "drain")
+    let nm = c.add_text(if drain { "the drain" } else { "the iterator" })?
+    var note: ?Text = None
+    if drain {
+        note = Some(
+            c.add_text(
+                "a drain `for` takes every element: leaving it early (`break`, `return`, `?`) keeps the rest of the drain alive; to keep some elements, take them with `pop()` / `remove()` instead, or hand each one to a function with `drain_each(f)` (decisions D-244)",
+            )?,
+        )
+    }
+    match fl.b.local_mut(lid) {
+        Some(l) => {
+            l.name = Some(nm)
+            if drain { l.note = note }
+        },
+        None => return Err(Abort.Internal),
+    }
+    var result = NONE
+    if not no_value(ts, x.ty) { result = new_temp(fl, c, x.ty, Some(x.span))? }
+    let header = fl.b.new_block()?
+    set_loop(fl, header, kw)
+    let exit_block = fl.b.new_block()?
+    set_merge(fl, exit_block, kw)
+    goto(fl, header, kw)?
+    fl.b.switch_to(header)
+    fl.loops.push(loop_context(e, header, exit_block, result, outer, (outer +% 1) as i64))?
+    let v = lower_operand(fl, h, hp, ts, c, step)?
+    let end = block_end(h, fr.body)?
+    discard_if_value(fl, c, ts, v, Some(end))?
+    goto(fl, header, kw)?
+    let _ = fl.loops.pop()
+    fl.b.switch_to(exit_block)
+    // charmi0 pops the hidden scope without StorageDead: every exit of the
+    // loop already left it.
+    pop_scope(fl)
+    result_operand(fl, c, ts, x.ty, result)
+}
+
+/// Give the hidden reference of a view or `&mut` loop the name of what it
+/// points to (D-080): recorded here, rendered with linearity's
+/// `place_name` once the function is in the arena.
+pub fn name_referent(fl: &mut Fl, c: &Cir, local: u32) Abort!void {
+    var found: ?cir.Assign = None
+    let cur = fl.b.block(fl.b.current) ?? return Ok()
+    var i = cur.first
+    while i != NONE {
+        let link = fl.b.link(i) ?? break
+        if link.inst is cir.Inst.Assign(a) and a.dest.local == local and a.dest.proj.len == 0 {
+            found = Some(a)
+        }
+        i = link.next
+    }
+    let a = found ?? return Ok()
+    let Rvalue.Ref(r) = a.value else { return Ok() }
+    let base = *fl.b.local(r.place.local)?
+    let named = match base.kind {
+        cir.LocalKind.Temp => false,
+        _ => base.name.is_some(),
+    }
+    if named or base.referent.is_some() or pending_referent(fl, r.place.local) {
+        fl.referents.push((local, r.place))?
+    }
+    let _ = c
+    Ok()
+}
+
+fn pending_referent(fl: &Fl, local: u32) bool {
+    for x in fl.referents.as_slice() {
+        let (l, _) = x
+        if l == local { return true }
+    }
+    false
+}
+
+/// The scoped local a by-value `for` over a non-copyable array moves the
+/// array into (D-080).
+pub fn for_holder(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    op: Operand,
+    ty: TypeId,
+    span: ?Span,
+) Abort!u32 {
+    var name: ?Text = None
+    var decl = span
+    if op_place(op) is Some(p) {
+        name = place_display(fl, c, p)?
+        if name.is_some() { decl = fl.b.local(p.local)?.span }
+    }
+    let id = fl.b.new_local(ty, cir.LocalKind.User, name, decl, false)?
+    var note = List(u8).init(h.alloc)
+    errdefer note.deinit()
+    note.extend_from_slice("a `for` loop over ")?
+    match name {
+        Some(n) => {
+            note.push(96)?
+            note.extend_from_slice(c.bytes(n))?
+            note.push(96)?
+        },
+        None => note.extend_from_slice("the array")?,
+    }
+    note.extend_from_slice(
+        " by value takes its elements one at a time and must take all of them: leaving the loop early (`break`, `return`, `?`) would drop the elements not taken yet; to stop early, iterate by reference (`for x in &xs`) and consume the array after the loop (decisions D-080)",
+    )?
+    let nt = c.add_text(note.as_slice())?
+    note.deinit()
+    if fl.b.local_mut(id) is Some(l) {
+        l.note = Some(nt)
+    }
+    emit(fl, cir.Inst.StorageLive(cir.StorageLive { local: id, span: span }))?
+    assign(fl, cir.local_place(id), use_of(op), span)?
+    let lvl = fl.scope_count -% 1
+    fl.scopes.push(scope_entry(id, None, 0, None, lvl))?
+    Ok(id)
+}
+
+/// Bind a by-value loop pattern to the value `rv` computes, like a `let`.
+@recursive(max_depth = 1024)
+pub fn bind_for_value(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    pid: hir.PatId,
+    rv: Rvalue,
+    ty: TypeId,
+) Abort!void {
+    let pat = pat_of(h, pid)?
+    match pat.kind {
+        hir.HPatKind.Bind(b) => return bind_local(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            b.local,
+            rv,
+            Some(pat.span),
+            Some(pat.span),
+        ),
+        hir.HPatKind.Wild => if types.is_copyable(ts, ty)? { return Ok() },
+        _ => {},
+    }
+    let t = new_temp(fl, c, ty, Some(pat.span))?
+    assign(fl, cir.local_place(t), rv, Some(pat.span))?
+    bind_pattern(fl, h, hp, ts, c, pid, cir.local_place(t), Mode.Value, true, None)
+}
+
+@recursive(max_depth = 1024)
+pub fn bind_for_element(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    fr: &hir.HFor,
+    holder: u32,
+    src: u32,
+    cur: u32,
+) Abort!void {
+    let pid = fr.pattern
+    let idx = Operand.Copy(cir.local_place(cur))
+    let kind = hp.get(fr.kind)
+    match kind {
+        "range" => {
+            if fr.var_ty is Some(vt) and vt != fr.elem {
+                return bind_for_value(
+                    fl,
+                    h,
+                    hp,
+                    ts,
+                    c,
+                    pid,
+                    Rvalue.Cast(cir.Cast { operand: idx, from_ty: fr.elem, to_ty: vt, site: None }),
+                    vt,
+                )
+            }
+            return bind_for_value(fl, h, hp, ts, c, pid, use_of(idx), fr.elem)
+        },
+        "array" => {
+            return bind_for_value(
+                fl,
+                h,
+                hp,
+                ts,
+                c,
+                pid,
+                Rvalue.TakeElem(cir.TakeElem { place: cir.local_place(holder), index: idx }),
+                fr.elem,
+            )
+        },
+        "tokens" => {
+            let k = nothing(c, fr.elem)?
+            return bind_for_value(fl, h, hp, ts, c, pid, use_of(k), fr.elem)
+        },
+        _ => {},
+    }
+    let is_mut = kind == "mut"
+    let pspan = (pat_of(h, pid)?).span
+    let ref_ty = ts.ref_to(fr.elem, is_mut)?
+    var ptr = Operand.Copy(cir.local_place(src))
+    if is_mut {
+        let sty = fl.b.local(src)?.ty
+        let d = c.deref(cir.local_place(src))?
+        ptr = ref_into_temp(fl, c, ts, d, true, sty, Some(pspan), false)?
+    }
+    let r = new_temp(fl, c, ref_ty, Some(pspan))?
+    assign(
+        fl,
+        cir.local_place(r),
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: ptr, index: idx, site: None }),
+        Some(pspan),
+    )?
+    let d = c.deref(cir.local_place(r))?
+    bind_pattern(fl, h, hp, ts, c, pid, d, mode_of(hp, fr.mode), true, None)
+}
+
+/// An unrolled `comptime for` (D-156, D-161).
+@recursive(max_depth = 1024)
+pub fn lower_unrolled(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.Unrolled(u) = x.kind else { return Err(LOWER_ERROR) }
+    let kw = Some(u.kw_span)
+    let exit_block = fl.b.new_block()?
+    set_merge(fl, exit_block, kw)
+    let start = fl.b.new_block()?
+    goto(fl, start, kw)?
+    fl.b.switch_to(start)
+    let blocks = h.exprs_of(u.blocks)
+    let labels = h.texts_of(u.labels)
+    var k: usize = 0
+    while k < blocks.len {
+        let blk = blocks[k]
+        let label = match labels.get(k) {
+            Some(t) => *t,
+            None => diagnostics.EMPTY,
+        }
+        let entry = fl.b.current
+        let nxt = fl.b.new_block()?  // the blocks after it are this iteration's
+        fl.loops.push(loop_context(e, nxt, exit_block, NONE, fl.scope_count, -1))?
+        let v = lower_block(fl, h, hp, ts, c, blk)?
+        let end = block_end(h, blk)?
+        discard_if_value(fl, c, ts, v, Some(end))?
+        goto(fl, nxt, Some(end))?
+        let _ = fl.loops.pop()
+        if label.len > 0 {
+            let lt = copy_text(c, hp, label)?
+            add_iteration(fl, c, entry, lt)?
+            for b in fl.b.blocks.ids() {
+                if b > nxt and b != entry { add_iteration(fl, c, b, lt)? }
+            }
+        }
+        fl.b.switch_to(nxt)
+        k = k + 1
+    }
+    goto(fl, exit_block, kw)?
+    fl.b.switch_to(exit_block)
+    nothing(c, types.VOID)
+}
+
+/// Appends the label `t` to block `b`'s `iterations`.
+fn add_iteration(fl: &mut Fl, c: &mut Cir, b: cir.BlockId, t: Text) Abort!void {
+    let old = fl.b.block(b)?.iterations
+    var xs = List(Text).init(heap.page())
+    errdefer xs.deinit()
+    xs.extend_from_slice(c.name_list(old))?
+    xs.push(t)?
+    let r = c.add_names(xs.as_slice())?
+    xs.deinit()
+    let bb = fl.b.block_mut(b)?
+    bb.iterations = r
+    Ok()
+}

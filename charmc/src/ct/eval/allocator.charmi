@@ -1,0 +1,483 @@
+// ct.eval.allocator: split out of eval.charmi (pure move).
+
+import ct.eval.Cx
+import ct.eval.NO_TEXTS
+import ct.eval.abort
+import ct.eval.cells_of
+import ct.eval.dead_message
+import ct.eval.eval
+import ct.eval.expr
+import ct.eval.fail
+import ct.eval.fail1
+import ct.eval.flowing
+import ct.eval.icmp
+import ct.eval.int_base_of
+import ct.eval.int_of
+import ct.eval.is_linear
+import ct.eval.operators.round_float
+import ct.eval.peek
+import ct.eval.push_i64
+import ct.eval.push_int
+import ct.eval.push_type
+import ct.eval.quotes.OPQ_SPAN
+import ct.eval.release
+import ct.eval.reserve
+import ct.eval.run_expr
+import ct.eval.safety
+import ct.eval.sat_mul
+import ct.eval.slice_of
+import ct.memory
+import ct.value
+import ct.value.MemObject
+import ct.value.ObjId
+import ct.value.ROOT
+import ct.value.VPtr
+import ct.value.VSlice
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import fold
+import hir
+import hir.HExpr
+import ids.TypeId
+import macros.Code
+import std.collections.List
+import std.target
+import support.bigint.Int
+import types
+import types.Ty
+
+// ---------------------------------------------------------------------------
+// Numeric conversions over floats (phase 5g, D-269)
+
+fn num_ty(cx: &Cx, t: TypeId) fold.NumTy {
+    match cx.ts.kind(t) {
+        Ty.Float(b) => fold.NumTy { float: true, bits: b, signed: true },
+        Ty.ComptimeFloat => fold.NumTy { float: true, bits: 64, signed: true },
+        _ => match types.int_info(cx.ts, int_base_of(cx, t)) {
+            Some((b, sg)) => fold.NumTy { float: false, bits: b, signed: sg },
+            None => fold.NumTy { float: false, bits: 128, signed: true },
+        },
+    }
+}
+
+fn float_bits(cx: &Cx, t: TypeId) u32 {
+    match cx.ts.kind(t) {
+        Ty.Float(b) => b,
+        _ => 64,
+    }
+}
+
+/// `U.try_from(x)` / `F.round_from(x)` over floats, bit for bit like the
+/// compiled code.
+pub fn ev_num_convert(cx: &mut Cx, x: &HExpr, c: hir.HNumConvert) Abort!Value {
+    let v = eval(cx, c.expr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let src = expr(cx, c.expr)?.ty
+    if cx.ds.get_text(c.kind) == "round_from" {
+        let bits = float_bits(cx, x.ty)
+        return Ok(
+            match v {
+                Value.Float(f) => Value.Float(fold.round_float(f, bits)),
+                Value.Int(i) => {
+                    let Ok(f) = fold.int_to_float(&mut cx.ev.vals.ints, i, bits) else {
+                        return Err(Abort.Internal)
+                    }
+                    Value.Float(f)
+                },
+                _ => v,
+            },
+        )
+    }
+    let opt = x.ty
+    let dst = cx.ts.enum_payload(opt, types.SOME_VARIANT)?
+    let n = match v {
+        Value.Float(f) => fold.Num.F(f),
+        Value.Int(i) => fold.Num.I(i),
+        _ => return Err(Abort.Internal),
+    }
+    let st = num_ty(cx, src)
+    let dt = num_ty(cx, dst)
+    let Ok(r) = fold.num_try_from(&mut cx.ev.vals.ints, n, st, dt) else {
+        return Err(Abort.Internal)
+    }
+    match r {
+        None => cx.ev.vals.enum_(opt, types.NONE_VARIANT as i64, Value.Uninit),
+        Some(fold.Num.F(f)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Float(f)),
+        Some(fold.Num.I(i)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Int(i)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The comptime allocator and @set_eval_quota (D-138, D-141)
+
+/// The bytes a `[]u8` value covers into `out` (false if a cell is not a
+/// byte).
+pub fn slice_bytes(cx: &mut Cx, v: VSlice, out: &mut List(u8)) Abort!bool {
+    let o = cx.ev.vals.obj_at(v.obj)
+    if o.has_data {
+        var k = v.start
+        while k < v.start +% v.length {
+            let b = cx.ev.vals.data_byte(&o, k) ?? return Ok(false)
+            out.push(b)?
+            k = k +% 1
+        }
+        return Ok(true)
+    }
+    // peek_quiet (8o's)
+    var arr = o.value
+    var i: u32 = 0
+    while i < v.path.len {
+        let s = cx.ev.vals.step(v.path, i)
+        match arr {
+            Value.Agg(a) => { arr = cx.ev.vals.elem(a, s) },
+            Value.Enum(e) => { arr = cx.ev.vals.enum_of(e).payload },
+            _ => {},
+        }
+        i = i +% 1
+    }
+    let Value.Agg(a) = arr else { return Ok(v.length == 0) }
+    var k = v.start
+    while k < v.start +% v.length {
+        let b = match cx.ev.vals.elem(a, k) {
+            Value.Int(n) => n.to_i64() ?? -1,
+            _ => -1,
+        }
+        if b < 0 or b > 255 { return Ok(false) }
+        out.push(u8.try_from(b) ?? 0)?
+        k = k +% 1
+    }
+    Ok(true)
+}
+
+/// The message bytes of a `@compile_error` argument into the pool ("?"
+/// when they are not bytes; invalid UTF-8 kept as bytes).
+// TEMP(8p): charmi0 decodes with "replace" (U+FFFD for invalid UTF-8).
+fn message_text(cx: &mut Cx, m: Value) Abort!Text {
+    let s = match m {
+        Value.Slice(s) => s,
+        Value.Ref(_) => slice_of(cx, m),
+        _ => return cx.ds.text("?"),
+    }
+    var out = List(u8).init(cx.ds.alloc())
+    defer out.deinit()
+    let ok = match slice_bytes(cx, s, &mut out) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    if ok { cx.ds.text(out.as_slice()) } else { cx.ds.text("?") }
+}
+
+pub fn ev_builtin(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin) Abort!Value {
+    var args = List(Value).init(cx.ds.alloc())
+    let r = builtin_in(cx, x, b, &mut args)
+    args.deinit()
+    r
+}
+
+pub fn arg(args: &List(Value), i: usize) Value { *(args.get(i) ?? return Value.Void) }
+
+fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(Value)) Abort!Value {
+    var k: u32 = 0
+    while k < b.args.len {
+        let a = run_expr(cx, b.args, k)?
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        args.push(v)?
+        k = k +% 1
+    }
+    let n = cx.ds.get_text(b.name)
+    let name: []u8 = match n {
+        "compile_error" => {
+            "compile_error"
+        },
+        "compile_error_at" => {
+            "compile_error_at"
+        },
+        "set_eval_quota" => {
+            "set_eval_quota"
+        },
+        "compile_warning" => {
+            "compile_warning"
+        },
+        "comptime_alloc" => {
+            "comptime_alloc"
+        },
+        "comptime_free" => {
+            "comptime_free"
+        },
+        "comptime_slice" => {
+            "comptime_slice"
+        },
+        "assert_free" => {
+            "assert_free"
+        },
+        _ => {
+            ""
+        },
+    }
+    match name {
+        "compile_error" => {
+            if args.len() == 0 { return Ok(abort(cx)) }
+            let m = message_text(cx, arg(args, 0))?
+            return fail1(cx, "C011", m, Some(x.span), "`@compile_error` evaluated here", None)
+        },
+        "compile_error_at" => {
+            let m = message_text(cx, arg(args, 1))?
+            // C011 at the span comptime code computed (D-188).
+            var where_ = x.span
+            if arg(args, 0) is Value.Code(o) and
+                o.kind == OPQ_SPAN and
+                cx.code.spans.get(o.i as usize) is Some(sp) {
+                where_ = *sp
+            }
+            let l = cx.ds.text("`@compile_error_at` called here")?
+            let sec = [Label { span: x.span, message: l }]
+            let label = cx.ds.text("reported here by `@compile_error_at`")?
+            return fail(cx, "C011", m, Some(where_), label, NO_TEXTS, None, &sec, true)
+        },
+        "compile_warning" => return Ok(Value.Void),
+        _ => {},
+    }  // reported by sema (D-1807)
+    match name {
+        "set_eval_quota" => {
+            let nv = int_of(arg(args, 0))
+            let max = cx.ev.vals.ints.from_u128(18446744073709551615)?
+            if cx.ev.vals.ints.sign(nv) < 0 or icmp(cx, nv, max) > 0 {
+                let a0 = run_expr(cx, b.args, 0)?
+                let sp = expr(cx, a0)?.span
+                let m = cx.ds.mark()
+                cx.ds.push("the eval quota ")?
+                push_int(cx, nv)?
+                cx.ds.push(" is outside [0, 18446744073709551615]")?
+                let message = cx.ds.since(m)
+                return fail1(cx, "T004", message, Some(sp), "out of range", None)
+            }
+            let q = nv.to_i64() ?? i64.MAX
+            if q > cx.ev.quota { cx.ev.quota = q }
+            return Ok(Value.Void)
+        },
+        "comptime_alloc" => {
+            let t = b.type_arg?
+            let nv = int_of(arg(args, 0)).to_i64() ?? i64.MAX
+            return alloc(cx, t, nv, Some(x.span))
+        },
+        "comptime_free" => {
+            match arg(args, 0) {
+                Value.Ptr(p) => free(cx, p, Some(x.span))?,
+                _ => return Err(Abort.Internal),
+            }
+            return Ok(Value.Void)
+        },
+        "comptime_slice" => {
+            let Value.Ptr(p) = arg(args, 0) else { return Err(Abort.Internal) }
+            let nv = int_of(arg(args, 1)).to_i64() ?? i64.MAX
+            return heap_slice(cx, p, nv, Some(x.span))
+        },
+        "assert_free" => {
+            let Value.Type(t) = arg(args, 0) else { return Err(Abort.Internal) }
+            if not is_linear(cx, t)? { return Ok(Value.Void) }
+            let at = b.at ?? x.span
+            cx.ev.scratch.clear()
+            if b.args.len == 1 {
+                let a0 = run_expr(cx, b.args, 0)?
+                let sp = expr(cx, a0)?.span
+                let txt = cx.ds.file_text(sp.file)
+                let w = txt.slice(sp.start as usize, sp.end as usize) ?? "T"
+                for c in w { cx.ev.scratch.push(c)? }
+            } else {
+                cx.ev.scratch.push(b'T')?
+            }
+            let h = cx.ds.mark()
+            cx.ds.push("this generic copies or drops its `")?
+            cx.ds.push(cx.ev.scratch.as_slice())?
+            cx.ds.push(
+                "` values, so it accepts only free types; pass a free type, or consume the values explicitly (decisions D-149)",
+            )?
+            let help = cx.ds.since(h)
+            let m = cx.ds.mark()
+            cx.ds.push("type argument must be free: `")?
+            push_type(cx, t)?
+            cx.ds.push("` is linear")?
+            let message = cx.ds.since(m)
+            let l = cx.ds.text("required free by this `assert_free`")?
+            let sec = [Label { span: x.span, message: l }]
+            let label = cx.ds.text("a linear type")?
+            return fail(cx, "C010", message, Some(at), label, NO_TEXTS, Some(help), &sec, false)
+        },
+        _ => {},
+    }
+    let m = cx.ds.mark()
+    cx.ds.push("`@")?
+    cx.ds.push_text(b.name)?
+    cx.ds.push("` cannot be evaluated at compile time")?
+    let message = cx.ds.since(m)
+    fail1(cx, "C008", message, Some(x.span), "not evaluable", None)
+}
+
+/// `@comptime_alloc(T, n)`: a heap object of `n` uninitialized cells.
+pub fn alloc(cx: &mut Cx, elem: TypeId, n: i64, span: ?Span) Abort!Value {
+    let c = cells_of(cx, elem)?
+    let elem_cells: i64 = if c < 1 { 1 } else { c }
+    let cells = sat_mul(n, elem_cells)
+    if not reserve(cx, cells, span)? { return Ok(Value.Void) }
+    // Memory.alloc (8o's)
+    if n < 0 or not cx.ev.memory.fits(cells) or n > 4294967295 {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_alloc` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" cells")?
+        let message = cx.ds.since(m)
+        return safety(cx, message, span, "invalid size", None)
+    }
+    let ty = cx.ts.array(elem, u64.try_from(n) ?? 0)?
+    let v = cx.ev.vals.agg_fill(ty, u32.try_from(n) ?? 0, Value.Uninit)?
+    let name = cx.ds.text("a `@comptime_alloc` block")?
+    let o = cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_HEAP,
+        ty: ty,
+        value: v,
+        has_data: false,
+        data_start: 0,
+        data_len: 0,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: cells,
+    })?
+    cx.ev.memory.cells = cx.ev.memory.cells +% cells
+    Ok(Value.Ptr(VPtr { obj: o, path: ROOT, index: 0, single: false }))
+}
+
+/// The `@comptime_alloc` block `p` points to the start of.
+fn heap_block(cx: &Cx, p: VPtr) ?ObjId {
+    let o = p.obj?
+    if cx.ev.vals.obj(o).kind != value.KIND_HEAP or p.path.len != 0 or p.index != 0 { return None }
+    Some(o)
+}
+
+fn free(cx: &mut Cx, p: VPtr, span: ?Span) Abort!void {
+    let Some(o) = heap_block(cx, p) else {
+        let m = cx.ds.text("`@comptime_free` needs a pointer returned by `@comptime_alloc`")?
+        _ = safety(cx, m, span, "not an allocation", None)?
+        return Ok()
+    }
+    if not cx.ev.vals.obj(o).alive {
+        let m = dead_message(cx, o)?
+        _ = safety(cx, m, span, "freed twice", None)?
+        return Ok()
+    }
+    release(cx, o)
+    if cx.ev.vals.obj_mut(o) is Some(r) {
+        r.freed = true
+    }
+    Ok()
+}
+
+/// `@comptime_slice(p, n)`: a `[]T` over `n` written cells.
+fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
+    let Some(o) = p.obj else {
+        let m = cx.ds.text("`@comptime_slice` of a null pointer")?
+        return safety(cx, m, span, "null pointer", None)
+    }
+    let r = cx.ev.vals.obj(o)
+    if not r.alive {
+        let m = dead_message(cx, o)?
+        return safety(cx, m, span, "dangling pointer", None)
+    }
+    if r.kind != value.KIND_HEAP {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_slice` needs a pointer into a `@comptime_alloc` block, not into ")?
+        cx.ds.push_text(r.name)?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "a slice of a local or of static data is `xs[a..b]` or `&xs`; `@comptime_slice` only reaches the cells of a `@comptime_alloc` block (decisions D-138)",
+        )?
+        return safety(cx, message, span, "not a comptime allocation", Some(help))
+    }
+    let target = peek(cx, o, p.path, span)?
+    if flowing(cx) { return Ok(Value.Void) }
+    var size: i64 = 1
+    if not p.single {
+        size = match target {
+            Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
+            _ => 0,
+        }
+    }
+    if n < 0 or p.index < 0 or p.index +% n > size {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_slice` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" element")?
+        cx.ds.push(if n == 1 { "" } else { "s" })?
+        cx.ds.push(" from element ")?
+        push_i64(cx, p.index)?
+        cx.ds.push(" leaves ")?
+        cx.ds.push_text(r.name)?
+        cx.ds.push(", which has ")?
+        push_i64(cx, size)?
+        let message = cx.ds.since(m)
+        return safety(cx, message, span, "out of its object", None)
+    }
+    if p.single { return Ok(Value.Slice(VSlice { obj: o, path: p.path, start: 0, length: n })) }
+    let Value.Agg(a) = target else { return Err(Abort.Internal) }
+    var k = p.index
+    while k < p.index +% n {
+        if cx.ev.vals.elem(a, k) is Value.Uninit {
+            let m = cx.ds.mark()
+            cx.ds.push("`@comptime_slice` covers the uninitialized element ")?
+            push_i64(cx, k)?
+            cx.ds.push(" of ")?
+            cx.ds.push_text(r.name)?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text("write every cell before making a slice of it (decisions D-138)")?
+            return safety(cx, message, span, "uninitialized", Some(help))
+        }
+        k = k +% 1
+    }
+    Ok(Value.Slice(VSlice { obj: o, path: p.path, start: p.index, length: n }))
+}
+
+pub fn ev_bit_cast(cx: &mut Cx, x: &HExpr, bc: hir.HBitCast) Abort!Value {
+    let v = eval(cx, bc.expr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let src = expr(cx, bc.expr)?.ty
+    let dst = x.ty
+    if (cx.ts.kind(src), cx.ts.kind(dst)) is (Ty.RawPtr(a), Ty.RawPtr(b)) and
+        a.pointee == b.pointee {
+        return Ok(v)
+    }
+    if memory.contains_ptr(cx.ts, src)? or memory.contains_ptr(cx.ts, dst)? {
+        let m = cx.ds.mark()
+        cx.ds.push("`@bit_cast` from `")?
+        push_type(cx, src)?
+        cx.ds.push("` to `")?
+        push_type(cx, dst)?
+        cx.ds.push("` cannot be evaluated at compile time")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "comptime pointers are handles into comptime memory, not numbers: they convert only to pointers to the same type (decisions D-139)",
+        )?
+        return fail1(
+            cx,
+            "C008",
+            message,
+            Some(x.span),
+            "addresses are not known at compile time",
+            Some(help),
+        )
+    }
+    var data = List(u8).init(cx.ds.alloc())
+    let r = bit_cast_in(cx, v, src, dst, &mut data)
+    data.deinit()
+    r
+}
+
+fn bit_cast_in(cx: &mut Cx, v: Value, src: TypeId, dst: TypeId, data: &mut List(u8)) Abort!Value {
+    memory.value_bytes(&mut cx.ev.vals, cx.ts, v, src, data)?
+    memory.bytes_value(&mut cx.ev.vals, cx.ts, data.as_slice(), 0, dst)
+}
