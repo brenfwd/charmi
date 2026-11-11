@@ -16,6 +16,7 @@
 import borrow
 import borrow.Loan
 import borrow.TypeMemos
+import callgraph
 import cir
 import cir.BasicBlock
 import cir.Callee
@@ -4601,18 +4602,6 @@ fn kept_note(k: &Fc, c: &Cir, ds: &mut Diagnostics, lid: u32) Abort!?Text {
     Ok(None)
 }
 
-/// One frame of `summary_order`'s depth-first walk: a function and the next of
-/// its direct callees (a run of the callee pool) to visit.
-const Visit = struct {
-    fid: u32,
-    callees: Range,
-    next: u32,
-}
-
-const UNSEEN: u8 = 0
-const ON_PATH: u8 = 1
-const DONE: u8 = 2
-
 /// The direct callees (`Callee.Fn`) of `fid`, appended to `pool`.
 fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
     let start = u32.try_from(pool.len()) ?? return Err(Abort.Internal)
@@ -4631,67 +4620,108 @@ fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
     Ok(Range { start: start, len: n })
 }
 
-/// The program's functions callees first (a depth-first postorder over direct
-/// calls); a call back into a function on the current path (recursion) is
-/// summarised before its callee, so it keeps the type-based rule (D-1720).
-fn summary_order(c: &Cir, prog: &cir.Program, alloc: Allocator, out: &mut List(u32)) Abort!void {
-    var mark = List(u8).init(alloc)
-    errdefer mark.deinit()
-    var wanted = List(bool).init(alloc)
-    errdefer wanted.deinit()
-    for _ in c.functions.as_slice() {
-        oom(mark.push(UNSEEN))?
-        oom(wanted.push(false))?
-    }
-    for fid in c.fn_list(prog.functions) {
-        if wanted.get_mut(fid as usize) is Some(w) {
-            *w = true
-        }
-    }
+/// The direct call graph of the program's functions (`wanted`) as successor
+/// runs for `callgraph.sccs`: `succ[f]` is `s_list[s_start[f] .. s_start[f + 1]]`;
+/// a function outside the program has none.
+fn direct_call_graph(
+    c: &Cir,
+    alloc: Allocator,
+    wanted: []bool,
+    s_start: &mut List(u32),
+    s_list: &mut List(u32),
+) Abort!void {
     var pool = List(u32).init(alloc)
     errdefer pool.deinit()
-    var stack = List(Visit).init(alloc)
-    errdefer stack.deinit()
-    for root in c.fn_list(prog.functions) {
-        if *(mark.get(root as usize) ?? continue) != UNSEEN { continue }
-        let r0 = direct_callees(c, root, &mut pool)?
-        oom(stack.push(Visit { fid: root, callees: r0, next: 0 }))?
-        if mark.get_mut(root as usize) is Some(m) {
-            *m = ON_PATH
-        }
-        while stack.len() > 0 {
-            let top = stack.len() -% 1
-            let v = *(stack.get(top) ?? break)
-            if v.next >= v.callees.len {
-                let _ = stack.pop()
-                if mark.get_mut(v.fid as usize) is Some(m) {
-                    *m = DONE
-                }
-                oom(out.push(v.fid))?
-                continue
-            }
-            if stack.get_mut(top) is Some(x) {
-                x.next = x.next +% 1
-            }
-            let g = *(pool.get((v.callees.start +% v.next) as usize) ?? return Err(Abort.Internal))
-            let unseen = *(mark.get(g as usize) ?? continue) == UNSEEN
-            let in_prog = *(wanted.get(g as usize) ?? continue)
-            if not unseen or not in_prog { continue }
-            let rg = direct_callees(c, g, &mut pool)?
-            oom(stack.push(Visit { fid: g, callees: rg, next: 0 }))?
-            if mark.get_mut(g as usize) is Some(m) {
-                *m = ON_PATH
+    var fid: u32 = 0
+    for w in wanted {
+        oom(s_start.push(u32.try_from(s_list.len()) ?? return Err(Abort.Internal)))?
+        if w {
+            pool.clear()
+            let _ = direct_callees(c, fid, &mut pool)?
+            for g in pool.as_slice() {
+                if *(wanted.get(g as usize) ?? continue) { oom(s_list.push(g))? }
             }
         }
+        fid = fid +% 1
     }
-    stack.deinit()
+    oom(s_start.push(u32.try_from(s_list.len()) ?? return Err(Abort.Internal)))?
     pool.deinit()
-    wanted.deinit()
-    mark.deinit()
     Ok()
 }
 
-/// The summary pass (D-1720): every function of the program, callees first.
+/// The least upper bound of two summaries: every bit of either; an unknown
+/// summary absorbs the other.
+fn join_summaries(a: Summary, b: Summary) Summary {
+    if not a.known or not b.known { return UNKNOWN_SUMMARY }
+    Summary {
+        known: true,
+        result: a.result | b.result,
+        stored: a.stored | b.stored,
+        fabricates: a.fabricates or b.fabricates,
+        laundered: a.laundered | b.laundered,
+    }
+}
+
+fn same_summary(a: Summary, b: Summary) bool {
+    a.known == b.known and
+        a.result == b.result and
+        a.stored == b.stored and
+        a.fabricates == b.fabricates and
+        a.laundered == b.laundered
+}
+
+/// The summary of a member of a recursive cycle before its first round:
+/// nothing escapes (the fixpoint only adds what the bodies show).
+const NOTHING_ESCAPES: Summary = Summary {
+    known: true,
+    result: 0,
+    stored: 0,
+    fabricates: false,
+    laundered: 0
+}
+
+/// Summarises the functions `members` of one strongly connected component of
+/// the call graph (their callees outside it already summarised).  A component
+/// that calls back into itself (recursion, direct or mutual) starts from
+/// `NOTHING_ESCAPES` and is summarised round by round, each summary joined
+/// with the last, until a round changes none: every summary then covers what
+/// its body does with the others' final summaries (D-1720).  Joining makes the
+/// rounds grow only, so they end (at most 2 x 64 + 2 changes per member).
+fn summarize_component(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    members: []u32,
+    recursive: bool,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    if not recursive {
+        for fid in members { summarize(c, ts, ds, fid, memos, sums)? }
+        return Ok()
+    }
+    for fid in members {
+        if sums.get_mut(fid as usize) is Some(x) {
+            *x = NOTHING_ESCAPES
+        }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for fid in members {
+            let before = *(sums.get(fid as usize) ?? return Err(Abort.Internal))
+            summarize(c, ts, ds, fid, memos, sums)?
+            let x = sums.get_mut(fid as usize) ?? return Err(Abort.Internal)
+            let now = join_summaries(before, *x)
+            *x = now
+            if not same_summary(now, before) { changed = true }
+        }
+    }
+    Ok()
+}
+
+/// The summary pass (D-1720): the program's functions callees first, one
+/// strongly connected component of the direct call graph at a time.
 fn summarize_program(
     c: &Cir,
     ts: &mut Types,
@@ -4700,40 +4730,54 @@ fn summarize_program(
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    for _ in c.functions.as_slice() { oom(sums.push(UNKNOWN_SUMMARY))? }
-    var order = List(u32).init(memos.alloc)
-    errdefer order.deinit()
-    summary_order(c, prog, memos.alloc, &mut order)?
-    var pool = List(u32).init(memos.alloc)
-    errdefer pool.deinit()
-    for fid in order.as_slice() {
-        pool.clear()
-        let _ = direct_callees(c, fid, &mut pool)?
-        if not contains_u32(pool.as_slice(), fid) {
-            summarize(c, ts, ds, fid, memos, sums)?
-            continue
-        }
-        // Direct recursion: iterate from the empty summary to a fixpoint (each
-        // round only adds bits, so at most 2 x 64 + 1 rounds).
-        let empty = Summary { known: true, result: 0, stored: 0, fabricates: false, laundered: 0 }
-        if sums.get_mut(fid as usize) is Some(x) {
-            *x = empty
-        }
-        var prev = empty
-        while true {
-            summarize(c, ts, ds, fid, memos, sums)?
-            let now = *(sums.get(fid as usize) ?? return Err(Abort.Internal))
-            let same = now.result == prev.result and
-                now.stored == prev.stored and
-                now.fabricates == prev.fabricates and
-                now.laundered == prev.laundered
-            if not now.known or same { break }
-            prev = now
+    let alloc = memos.alloc
+    var wanted = List(bool).init(alloc)
+    errdefer wanted.deinit()
+    for _ in c.functions.as_slice() {
+        oom(sums.push(UNKNOWN_SUMMARY))?
+        oom(wanted.push(false))?
+    }
+    for fid in c.fn_list(prog.functions) {
+        if wanted.get_mut(fid as usize) is Some(w) {
+            *w = true
         }
     }
-    pool.deinit()
-    order.deinit()
+    var s_start = List(u32).init(alloc)
+    errdefer s_start.deinit()
+    var s_list = List(u32).init(alloc)
+    errdefer s_list.deinit()
+    direct_call_graph(c, alloc, wanted.as_slice(), &mut s_start, &mut s_list)?
+    var c_start = List(u32).init(alloc)
+    errdefer c_start.deinit()
+    var c_list = List(u32).init(alloc)
+    errdefer c_list.deinit()
+    let n = u32.try_from(wanted.len()) ?? return Err(Abort.Internal)
+    callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    // components come callees first (reverse topological order)
+    var ci: usize = 0
+    while ci +% 1 < c_start.len() {
+        let a = *(c_start.get(ci) ?? break) as usize
+        let e = *(c_start.get(ci +% 1) ?? break) as usize
+        ci = ci +% 1
+        let members = c_list.as_slice().slice(a, e) ?? return Err(Abort.Internal)
+        let first = *(members.get(0) ?? continue)
+        if not *(wanted.get(first as usize) ?? continue) { continue }
+        let recursive = members.len > 1 or calls_itself(&s_start, &s_list, first)
+        summarize_component(c, ts, ds, members, recursive, memos, sums)?
+    }
+    c_list.deinit()
+    c_start.deinit()
+    s_list.deinit()
+    s_start.deinit()
+    wanted.deinit()
     Ok()
+}
+
+/// `fid` calls itself directly (an edge of the successor runs).
+fn calls_itself(s_start: &List(u32), s_list: &List(u32), fid: u32) bool {
+    let a = *(s_start.get(fid as usize) ?? return false) as usize
+    let e = *(s_start.get((fid as usize) +% 1) ?? return false) as usize
+    contains_u32(s_list.as_slice().slice(a, e) ?? return false, fid)
 }
 
 /// `x` is in the unsorted `xs`.
