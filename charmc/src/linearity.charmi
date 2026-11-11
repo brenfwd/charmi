@@ -635,6 +635,16 @@ pub const States = linear struct {
     }
 
     fn fill(self: &mut Self, slots: u32) Abort!void {
+        // One allocation per list (D-1871), not a doubling per push.
+        let per = self.nodes as usize
+        let total = (slots as usize).checked_mul(per) ?? return Err(Abort.Internal)
+        let ctotal = (slots as usize).checked_mul(self.tracked as usize)
+            ?? return Err(Abort.Internal)
+        oom(self.status.reserve(total))?
+        oom(self.moved_at.reserve(total))?
+        oom(self.conflict.reserve(ctotal))?
+        oom(self.skipping.reserve(slots as usize))?
+        oom(self.has.reserve(slots as usize))?
         var i: u32 = 0
         while i < slots {
             var k: u32 = 0
@@ -726,6 +736,43 @@ pub const States = linear struct {
 
     /// Slot `to` becomes a copy of slot `from`.
     pub fn copy(self: &mut Self, from: u32, to: u32) void {
+        if self.rows_in(from) and self.rows_in(to) {
+            // Both slots exist: copy their rows through slices (D-1871).
+            let n = self.nodes as usize
+            let f0 = self.ni(from, 0)
+            let t0 = self.ni(to, 0)
+            let sv = self.status.as_mut_slice()
+            var j: usize = 0
+            while j < n {
+                let x = f0 +% j
+                let y = t0 +% j
+                if x < sv.len and y < sv.len { sv[y] = sv[x] }
+                j = j +% 1
+            }
+            let mv = self.moved_at.as_mut_slice()
+            j = 0
+            while j < n {
+                let x = f0 +% j
+                let y = t0 +% j
+                if x < mv.len and y < mv.len { mv[y] = mv[x] }
+                j = j +% 1
+            }
+            let nt = self.tracked as usize
+            let fc = self.ti(from, 0)
+            let tc = self.ti(to, 0)
+            let cv = self.conflict.as_mut_slice()
+            j = 0
+            while j < nt {
+                let x = fc +% j
+                let y = tc +% j
+                if x < cv.len and y < cv.len { cv[y] = cv[x] }
+                j = j +% 1
+            }
+            let s = self.skip(from)
+            self.set_skip(to, s)
+            self.set_holds(to, true)
+            return
+        }
         var k: u32 = 0
         while k < self.nodes {
             let v = self.st(from, k)
@@ -745,8 +792,44 @@ pub const States = linear struct {
         self.set_holds(to, true)
     }
 
+    /// Whether slot `slot`'s rows are all inside the lists.
+    fn rows_in(self: &Self, slot: u32) bool {
+        let n = self.nodes as usize
+        let nt = self.tracked as usize
+        let s = slot as usize
+        let ok_n = match s.checked_add(1) {
+            Some(s1) => match s1.checked_mul(n) {
+                Some(end) => end <= self.status.len() and end <= self.moved_at.len(),
+                None => false,
+            },
+            None => false,
+        }
+        let ok_t = match (s +% 1).checked_mul(nt) {
+            Some(end) => end <= self.conflict.len(),
+            None => false,
+        }
+        ok_n and ok_t
+    }
+
     /// The lattice parts of the slots are equal (moved-at spans ignored).
     pub fn equals(self: &Self, a: u32, b: u32) bool {
+        if self.rows_in(a) and self.rows_in(b) {
+            let n = self.nodes as usize
+            let a0 = self.ni(a, 0)
+            let b0 = self.ni(b, 0)
+            let sv = self.status.as_slice()
+            let sa = sv.slice(a0, a0 +% n) ?? return false
+            let sb = sv.slice(b0, b0 +% n) ?? return false
+            if not mem.eql(u8, sa, sb) { return false }
+            let nt = self.tracked as usize
+            let ac = self.ti(a, 0)
+            let bc = self.ti(b, 0)
+            let cv = self.conflict.as_slice()
+            let ca = cv.slice(ac, ac +% nt) ?? return false
+            let cb = cv.slice(bc, bc +% nt) ?? return false
+            if not mem.eql(bool, ca, cb) { return false }
+            return self.skip(a) == self.skip(b)
+        }
         var k: u32 = 0
         while k < self.nodes {
             if self.st(a, k) != self.st(b, k) { return false }
@@ -983,6 +1066,7 @@ pub const Checker = linear struct {
     /// ancestors, 2: overlapping) into `out`.
     fn nodes_rel(self: &Self, tr: &Tracked, path: []u32, rel: u8, out: &mut List(u32)) Abort!void {
         out.clear()
+        oom(out.reserve(tr.count as usize))?  // one allocation (D-1871)
         var k: u32 = 0
         while k < tr.count {
             let n = self.nodes.get((tr.first +% k) as usize) ?? return Err(Abort.Internal)

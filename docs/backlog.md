@@ -57,19 +57,29 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
   8a, `extern "c"` blocks under std/llvm/ are read as libc needs, so `--archive` reports ~830 "missing" names
   (`LLVMBuildAdd` ...) under `<unistd.h>`.  Exclude std/llvm/ (as std/sys/macos.charmi's names are) and list it apart.
 
-### Compile speed (D-1870, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
-After the comptime-name index charmc's self-check is flat: no function above 3% of the time.  Phase times (wall,
-`CHARMI_PHASE_TIMES`, load ~30 on 16 cores): sema 34.6 s, lower 31.4 s, linearity 26.6 s, ranges 11.1 s, borrow
-9.3 s, resolve 5.5 s, callgraph 1.0 s (117 s of CPU at that load, 76 s at load 13).  Libc (memmove, malloc) is about 11% of the samples and
-the kernel (page faults, munmap) about 14%: allocation churn, not one algorithm.  Left to do, measured:
-- `sema.templates.comptime_binds` / `copy_arg_spans` and five more readers scan all of `insts.inst_binds` for one
-  template symbol (the same quadratic shape as D-1870's scans): 1.6% of the self-check, 3.5% of a program with
-  2,000 generic functions.  Index `inst_binds` by symbol (three push sites: generics, templates, defaults).
+### Compile speed (D-1870, D-1871, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
+After D-1870's comptime-name index and D-1871's indexes the self-check is flat: no charmc function above 2% of the
+self time, the phases (wall, load 5, `CHARMI_PHASE_TIMES`) ranges 8.8 s, linearity 7.3 s, borrow 7.2 s, sema
+5.8 s, lower 4.8 s, resolve 2.9 s (37 s of CPU; 55 s before D-1871).  What is left is the cost of
+`-O0` code itself (every `List.get`, `Map.get`, accessor and `?`/`oom` is a call) spread over the checkers, and
+allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
+- **HEAD's charmc is built at -O0** (`chain_hash("O0")`, tests/compiler.py): the tests and every user build run the
+  -O0 binary.  An -O2 HEAD build (the chain's `$level`) would be the largest single gain left; it is a chain and
+  test-tier decision (build time, stage-2 == stage-3 at -O2 is already checked), not a code change.
+- **Toy programs take 2-5 s per build** (examples 41_json, 44_fibers, 29_env_io, 2026-11-11): every build re-checks
+  and re-generates the std code the program reaches (codegen about 1.2 s, the checkers the rest), and charmc's build
+  cache stores nothing yet (`charmc cache stats` stays at 0 files, D-625), so an unchanged rebuild costs the same:
+  phase 12a/12b (the build cache).  `hello` builds in 0.2-0.5 s.
+- `heap.page()` scratch lists: about 900 sites (90 in lower.charmi) take a fresh `mmap` per list and an `munmap` per
+  free (1.36M of each in one self-check); D-1871 moved the hottest six to the caller's allocator.  The rest (lower's
+  `Fl` and `Ctx` lists, `lower_call`, `lower_rvalue`, `Fl.finish`) need an allocator threaded through; std has no
+  public malloc-backed allocator outside `env.allocator()`.
+- `lower.lower_for_checks` still builds the `HErrWiden` matches of the whole program for each comptime body it
+  lowers (D-1871 only stopped the scan of every expression); a per-`Hir` cache of the check-only matches would
+  drop the rest, if the new expression ids it saves change no output (needs the oracle).
 - `generics.set_comptime_params` still scans all of `insts.cparams` per template to find a replaced entry (D-1870
   removed the two copies); a `Set(SymId)` of templates with records would make it O(1).
-- `lower.widen_all` (2.1%) and `lower.check_link_names` (1.1%): lower is 27% of the self-check; profile it with
-  call graphs (charmc has no frame pointers, so `perf record -g` gives no callers; use `--call-graph dwarf`).
-- `linearity.States` copies (`copy`, `ni`, `at`, `set_at`: about 5% together) and the fixpoints of ranges.
+- `support.intern.Interner.intern` hashes a new name twice (`find`, then the insert): 7% of the codegen stage.
 - HEAD's charmc is still built by `charmc-seed-5` (about 700-800 s of CPU, the old quadratic lookups): the speed-up
   reaches the chain build only when a new link is cut (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
 

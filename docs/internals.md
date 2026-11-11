@@ -3304,6 +3304,16 @@ cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
 The equivalence oracle of a performance change: every corpus file's `check` output and every buildable one's
 `--emit-llvm` sha256, before and after (D-1870 lists the files), plus the bootstrap's stage 2 == stage 3.
 
+**Profiling charmc** (D-1871).  charmc's functions carry neither frame pointers nor unwind tables (`nounwind`, no
+`uwtable`), so `perf record -g` and `--call-graph dwarf` stop at the first charmc frame and show self time only.  For
+call graphs build a profiling copy from charmc's own IR: `charmc build src/main.charmi -O0 --emit-llvm=c.ll ...`, add
+`"frame-pointer"="all" uwtable` to the function attribute groups (`sed -E '/^attributes #[0-9]+ = \{ (noreturn
+|noinline )*nounwind( "warn-stack-size"="0")? \}/ s/\{ /{ "frame-pointer"="all" uwtable /'`), compile it with the
+pinned LLVM's `llc -O0 -filetype=obj --relocation-model=static` and link as `driver.link_in` does (`clang c.o -o
+charmc-fp -pthread -Wl,-z,now -no-pie` plus the chain's `--link-arg` words without the prefix).  Then `perf record
+-F 499 -g charmc-fp check ...` gives full stacks (a self-check: about 50,000 samples, 18 MB).  The copy runs the same
+code as the -O0 build, slightly slower.
+
 **Build cache** (charmi0's design; charmc has none, D-625, spec 8.7).  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
 (D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
 (the store, the keys, the size limit, `charmc cache`) and
