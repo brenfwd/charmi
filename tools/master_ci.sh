@@ -34,7 +34,7 @@
 # only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
-# Environment: CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
+# Environment: CHARMI_CI_REMOTE (default machost:performance), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
 # CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
@@ -110,6 +110,10 @@ cd "$W" || exit 1
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
+# The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
+# on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
+# full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
+export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
 mkdir -p "$CHARMI_CHAIN_LINKS"
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
 
@@ -153,11 +157,11 @@ else
             && echo "$table" | grep -q 'performance (serial) *FAIL'; then
         for try in 1 2; do
             # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
-            # drop below 6, as gate.sh does
-            w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
+            # drop below 6, as gate.sh does (not when the stage runs on the remote: ./ci.sh --only below sends it there)
+            w=0; while [ -z "$CHARMI_CI_REMOTE" ] && [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
             echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.main.log"
             # shellcheck disable=SC2086
-            ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$T/perf.lock" \
+            ( flock 7; $SCOPE timeout 1800 ./ci.sh --only=performance ) 7>"$T/perf.lock" \
                 > "$O/$sha.perf$try.log" 2>&1 && { a=0; echo "PERF RETRY $try PASS" >> "$O/$sha.main.log"; break; }
         done
     fi

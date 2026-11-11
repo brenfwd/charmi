@@ -47,6 +47,15 @@ stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier ru
 fixed or reverted at once.  Seeds and checkpoint tags only from green commits (`scripts/seed_check.sh`).  When a
 change's reach is unusual, run the full `./ci.sh` by hand before landing it.
 
+Remote stages (D-1481): `./ci.sh --remote=HOST:STAGE,...` (or `CHARMI_CI_REMOTE`; the full tier only) pushes HEAD
+over ssh to `HOST:charmi-ci/repo.git` and runs those stages there (`tools/ci_remote.sh`; the host side,
+`tools/ci_remote_host.sh`, builds charmc through the chain and runs `./ci.sh --only=...`), beside the local stages;
+their logs and rows come back, marked `@HOST`.  A stage the remote does not run (unreachable, on battery, busy,
+its chain build failed) runs locally afterwards with a WARN, never a silent skip; a dirty tree runs everything
+locally.  Full gates offload `performance,examples,lsp,minecraft,minecraft_load` to `machost` (the idle M4 Mac),
+master-ci only `performance`.  `CHARMI_CI_REMOTE=` turns it off.  Host setup: `~/.config/charmi/ci-remote.env`
+there puts uv, zig, bun, `flock`, `timeout` and the pinned LLVM (`CHARMI_LLVM_CONFIG`) on PATH.
+
 Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
 `./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few
 minutes instead of ~22.  The script refuses (exit 2, listing the files) when anything else changed (std, the corpus,
