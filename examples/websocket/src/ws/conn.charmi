@@ -1,0 +1,349 @@
+// ws.conn: one WebSocket connection as a state machine over bytes, apart from any socket.
+//
+// The connection starts as HTTP and *switches protocol in the middle of the byte stream*: `feed` appends whatever
+// arrived to one buffer; in the `Handshake` phase the HTTP demo's parser (http.parse) reads the Upgrade request off the
+// front of it, the 101 response is queued, and the same buffer, with whatever followed the request in the same read,
+// becomes the input of the frame decoder (`Open`).  Nothing is copied or re-read at the switch.  (std.pipe's `Switch`
+// swaps byte layers under one framer; swapping the framer itself is not expressible there: docs/backlog.md.)
+//
+// Open phase, per RFC 6455: every client frame must be masked (else close 1002), no RSV bits, opcodes 0-2 and 8-10,
+// control frames at most 125 bytes and never fragmented, minimal length forms; a frame over 1 MiB is refused from its
+// header alone (1009).  Messages are reassembled from fragments (control frames may arrive between them), capped by
+// `max_message` (1009), and text is checked to be UTF-8 (1007).  The server echoes every data message, answers a ping
+// with a pong and a close with a close; any violation sends a close frame with the status code and ends the session.
+package ws
+
+import http.http.parse.*
+import std.collections.List
+import std.hash.sha1
+import std.mem
+import std.str.Str
+import std.wire.*
+import ws.base64
+import ws.frame.*
+
+pub const GUID: []u8 = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_PROTOCOL: u16 = 1002
+pub const CLOSE_NO_STATUS: u16 = 1005
+pub const CLOSE_BAD_DATA: u16 = 1007
+pub const CLOSE_TOO_BIG: u16 = 1009
+
+pub const Phase = enum { Handshake, Open, Closed }
+
+/// `Sec-WebSocket-Accept` for a key: base64(SHA-1(key + GUID)).
+pub fn accept_for(key: []u8, out: &mut List(u8)) mem.AllocError!void {
+    var sha = sha1.Sha1.init()
+    sha.update(key)
+    sha.update(GUID)
+    let digest = sha.finish()
+    base64.encode(&digest, out)
+}
+
+pub const Conn = struct {
+    alloc: mem.Allocator,
+    pub phase: Phase,
+    inbuf: List(u8),
+    out: Out,
+    msg: List(u8),
+    msg_text: bool,
+    in_msg: bool,
+    max_message: usize,
+    /// The status code of the close this session ended with (0 while open).
+    pub close_code: u16,
+    pub messages: usize,
+
+    pub fn init(alloc: mem.Allocator, max_message: usize) Conn {
+        Conn {
+            alloc: alloc,
+            phase: Phase.Handshake,
+            inbuf: List(u8).init(alloc),
+            out: Out.init(alloc),
+            msg: List(u8).init(alloc),
+            msg_text: false,
+            in_msg: false,
+            max_message: max_message,
+            close_code: 0,
+            messages: 0
+        }
+    }
+
+    pub fn deinit(self: Conn) void {
+        let Conn {
+            alloc,
+            phase,
+            inbuf,
+            out,
+            msg,
+            msg_text,
+            in_msg,
+            max_message,
+            close_code,
+            messages,
+        } = self
+        inbuf.deinit()
+        out.deinit()
+        msg.deinit()
+    }
+
+    pub fn feed(self: &mut Self, bytes: []u8) mem.AllocError!void {
+        if self.phase == Phase.Closed { return Ok() }
+        self.inbuf.extend_from_slice(bytes)
+    }
+
+    pub fn output(self: &Self) []u8 { self.out.as_slice() }
+
+    pub fn closed(self: &Self) bool { self.phase == Phase.Closed }
+
+    pub fn consume_output(self: &mut Self, n: usize) void {
+        let rest = self.out.as_slice().slice(n, self.out.len()) ?? ""
+        var keep = List(u8).init(self.alloc)
+        match keep.extend_from_slice(rest) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        self.out.clear()
+        match self.out.raw(keep.as_slice()) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        keep.deinit()
+    }
+
+    /// Handle everything the buffer holds that is whole.
+    pub fn process(self: &mut Self) Error!void {
+        loop {
+            if self.phase == Phase.Closed { break }
+            let before = self.inbuf.len()
+            if self.phase == Phase.Handshake {
+                if not self.handshake()? { break }
+            } else {
+                if not self.frame()? { break }
+            }
+            if self.inbuf.len() == 0 and before == 0 { break }
+        }
+        Ok()
+    }
+
+    // ---- handshake --------------------------------------------------------------------------------------
+
+    // True when a request was consumed (go on), false when more bytes are needed or the session ended.
+    fn handshake(self: &mut Self) Error!bool {
+        let lim = Limits { request_line: 1024, headers: 32, header_bytes: 8192, body: 0 }
+        let head = match parse_head(self.inbuf.as_slice(), &lim) {
+            Parsed.Incomplete => return Ok(false),
+            Parsed.Reject(status) => {
+                self.refuse(status, "")?
+                return Ok(false)
+            },
+            Parsed.Done(h) => h,
+        }
+        let key = head.header("sec-websocket-key") ?? ""
+        let upgrade = head.header("upgrade") ?? ""
+        let connection = head.header("connection") ?? ""
+        let version = head.header("sec-websocket-version") ?? ""
+        if head.method != "GET" or head.minor != 1 or has_body(&head) {
+            self.refuse(400, "")?
+            return Ok(false)
+        }
+        if not eq_ignore_case(upgrade, "websocket") or
+            not has_token(connection, "upgrade") or
+            not base64.is_key(key) {
+            self.refuse(400, "")?
+            return Ok(false)
+        }
+        if version != "13" {
+            self.refuse(426, "Sec-WebSocket-Version: 13\r\n")?
+            return Ok(false)
+        }
+        var accept = List(u8).init(self.alloc)
+        defer accept.deinit()
+        accept_for(key, &mut accept)?
+        self.out.raw(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+        )?
+        self.out.raw(accept.as_slice())?
+        self.out.raw("\r\n\r\n")?
+        let used = head.len
+        self.drop_front(used)?
+        self.phase = Phase.Open
+        Ok(true)
+    }
+
+    // An HTTP error response and the end of the session.
+    fn refuse(self: &mut Self, status: u16, extra: []u8) Error!void {
+        self.out.raw("HTTP/1.1 ")?
+        self.out.raw(
+            match status {
+                400 => "400 Bad Request",
+                426 => "426 Upgrade Required",
+                414 => "414 URI Too Long",
+                431 => "431 Request Header Fields Too Large",
+                501 => "501 Not Implemented",
+                505 => "505 HTTP Version Not Supported",
+                _ => "400 Bad Request",
+            },
+        )?
+        self.out.raw("\r\n")?
+        self.out.raw(extra)?
+        self.out.raw("Content-Length: 0\r\nConnection: close\r\n\r\n")?
+        self.phase = Phase.Closed
+        Ok()
+    }
+
+    // ---- frames -----------------------------------------------------------------------------------------
+
+    // One frame off the front of the buffer: true when one was consumed.
+    fn frame(self: &mut Self) Error!bool {
+        var r = In { pos: 0 }
+        let data = self.inbuf.as_slice()
+        let f = match read(WS, Frame, data, &mut r) {
+            Ok(f) => f,
+            Err(Error.Truncated(_)) => return Ok(false),     // not whole yet
+            Err(Error.Invalid(fault)) => {
+                self.fail(if fault.value > 0 { CLOSE_TOO_BIG } else { CLOSE_PROTOCOL })?
+                return Ok(false)
+            },
+            Err(e) => return Err(e),
+        }
+        let used = r.pos
+        let opcode = f.opcode
+        let fin = f.fin
+        let masked = f.masked
+        // the unmasked payload, so that the input buffer can go
+        var body = List(u8).init(self.alloc)
+        defer body.deinit()
+        unmask_into(f.payload, &f.key, &mut body)?
+        if not masked {
+            self.fail(CLOSE_PROTOCOL)?                          // RFC 6455 5.1: a client must mask
+            return Ok(false)
+        }
+        self.drop_front(used)?
+        if opcode >= 8 {
+            self.control(opcode, body.as_slice())?
+        } else {
+            self.data(opcode, fin, body.as_slice())?
+        }
+        Ok(true)
+    }
+
+    // A ping, pong or close (its unmasked payload `p`).
+    fn control(self: &mut Self, opcode: u8, p: []u8) Error!void {
+        if opcode == OP_PING { return emit(&mut self.out, OP_PONG, p) }
+        if opcode == OP_PONG { return Ok() }
+        // close: nothing, or a 2-byte status and a UTF-8 reason
+        if p.len == 0 {
+            self.send_close(CLOSE_NO_STATUS)?
+            return Ok()
+        }
+        if p.len == 1 {
+            self.fail(CLOSE_PROTOCOL)?
+            return Ok()
+        }
+        let code = ((*(p.get(0) ?? return Ok()) as u16) << 8) | *(p.get(1) ?? return Ok()) as u16
+        if not valid_close_code(code) {
+            self.fail(CLOSE_PROTOCOL)?
+            return Ok()
+        }
+        if not is_utf8(p.slice(2, p.len) ?? "") {
+            self.fail(CLOSE_BAD_DATA)?
+            return Ok()
+        }
+        self.send_close(code)?
+        Ok()
+    }
+
+    // A text, binary or continuation frame with its unmasked payload `p`.
+    fn data(self: &mut Self, opcode: u8, fin: bool, p: []u8) Error!void {
+        if opcode == OP_CONTINUATION {
+            if not self.in_msg {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok()
+            }
+        } else {
+            if self.in_msg {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok()
+            }
+            self.msg.clear()
+            self.msg_text = opcode == OP_TEXT
+            self.in_msg = true
+        }
+        if self.msg.len() +% p.len > self.max_message {
+            self.fail(CLOSE_TOO_BIG)?
+            return Ok()
+        }
+        self.msg.extend_from_slice(p)?
+        if not fin { return Ok() }
+        self.in_msg = false
+        if self.msg_text and not is_utf8(self.msg.as_slice()) {
+            self.fail(CLOSE_BAD_DATA)?
+            return Ok()
+        }
+        self.messages = self.messages +% 1
+        emit(&mut self.out, if self.msg_text { OP_TEXT } else { OP_BINARY }, self.msg.as_slice())?  // the echo
+        Ok()
+    }
+
+    // ---- output -----------------------------------------------------------------------------------------
+
+    // A close frame with `code` (none for 1005) and the end of the session.
+    fn send_close(self: &mut Self, code: u16) Error!void {
+        if code == CLOSE_NO_STATUS {
+            emit(&mut self.out, OP_CLOSE, "")?
+        } else {
+            let body: [2]u8 = [(code >> 8).truncate(u8), code.truncate(u8)]
+            emit(&mut self.out, OP_CLOSE, &body)?
+        }
+        self.close_code = code
+        self.phase = Phase.Closed
+        self.inbuf.clear()
+        Ok()
+    }
+
+    // A protocol failure: close with the status code.
+    fn fail(self: &mut Self, code: u16) Error!void { self.send_close(code) }
+
+    fn drop_front(self: &mut Self, n: usize) mem.AllocError!void {
+        let all = self.inbuf.as_slice()
+        let rest = all.slice(n, all.len) ?? ""
+        var keep = List(u8).init(self.alloc)
+        errdefer keep.deinit()
+        keep.extend_from_slice(rest)?
+        self.inbuf.clear()
+        self.inbuf.extend_from_slice(keep.as_slice())?
+        keep.deinit()
+        Ok()
+    }
+}
+
+fn has_body(head: &Head) bool {
+    match head.body {
+        BodyKind.None => false,
+        _ => true,
+    }
+}
+
+// Append an unmasked server frame.
+fn emit(out: &mut Out, opcode: u8, payload: []u8) Error!void {
+    encode(
+        WS,
+        &Frame { fin: true, opcode: opcode, masked: false, key: [0u8] ** 4, payload: payload },
+        out,
+    )
+}
+
+// RFC 6455 7.4: the status codes a peer may send in a close frame.
+fn valid_close_code(code: u16) bool {
+    (code >= 1000 and code <= 1003) or
+        (code >= 1007 and code <= 1011) or
+        (code >= 3000 and code <= 4999)
+}
+
+fn is_utf8(b: []u8) bool {
+    match Str.from_utf8(b) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
