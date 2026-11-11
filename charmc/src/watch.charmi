@@ -53,9 +53,15 @@ pub const USAGE: []u8 =
     \\  A change while `run` or `test` is running stops it and starts again;
     \\  `check`, `build` and `fmt` finish first.  Stop watching with Ctrl-C.
     \\
+    \\  It prints `[Running charmi CMD]` before each run, `[Finished: ok in 0.82s]`
+    \\  (or `failed (exit 1)`) and `Waiting for changes...` after it, on stderr.
+    \\
     \\  --no-clear         do not clear the screen before each run (it is cleared
     \\                     only when the output is a terminal)
-    \\  -q, --quiet        no `Waiting for changes...` lines
+    \\  -q, --quiet        none of watch's own lines (only the command's output)
+    \\
+    \\  Watch's options come before CMD: an option after CMD is CMD's own
+    \\  (`charmi watch test -q` quiets the tests, not watch).
     \\
 
 /// The commands `watch` repeats.
@@ -90,8 +96,8 @@ const TICK_MS: u64 = 20
 /// checked until they are gone.
 const REAP_TICK_MS: u64 = 10
 
-/// Clears the terminal and its scrollback, the cursor home.
-const CLEAR_SCREEN: []u8 = "\x1b[H\x1b[2J\x1b[3J"
+/// Clears the terminal (its scrollback kept), the cursor home.
+const CLEAR_SCREEN: []u8 = "\x1b[H\x1b[2J"
 
 const SLASH: u8 = 47
 const CLOSE_PAREN: u8 = 41
@@ -152,6 +158,11 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             let _ = o.write_all(USAGE)
             return Ok(0)
         }
+        if eq(a, "--") {
+            // cargo-watch's spelling: `charmi watch -- test`.
+            k += 1
+            break
+        }
         if eq(a, "--no-clear") {
             clear = false
         } else if eq(a, "-q") or eq(a, "--quiet") {
@@ -202,13 +213,34 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var child_argv = List([]u8).init(heap.page())
     defer child_argv.deinit()
     driver.split_words(words.as_slice(), &mut child_argv)?
+    // `charmi watch test --help`: the command's help, once.
+    var wants_help = false
+    var has_path = false
+    var h = k +% 1
+    while h < argv.len {
+        if eq(argv[h], "--help") or eq(argv[h], "-h") { wants_help = true }
+        if eq(argv[h], "--") { break }
+        if not mem.starts_with(u8, argv[h], "-") { has_path = true }
+        h += 1
+    }
+    if wants_help { return Ok(run_once(env, child_argv.as_slice())) }
     // The root, absolute: a removed directory is then one stat cannot find
     // (the working directory itself stays readable after `rm -r`).
     var root = List(u8).init(heap.page())
     defer root.deinit()
     let rel: []u8 = match project.find_manifest(env, ds, ".")? {
         Some(f) => dir_of(ds.get_text(f)),
-        None => ".",
+        None => {
+            if not has_path {
+                error_help(
+                    env,
+                    "`charmi watch` works on a package, and there is no charmi.toml here or above",
+                    "make a package with `charmi init`, or name a file: `charmi watch run hello.charmi`",
+                )
+                return Ok(2)
+            }
+            "."
+        },
     }
     if not mem.starts_with(u8, rel, "/") {
         if not sys.cwd_into(&mut root) {
@@ -369,12 +401,14 @@ fn supervise(
     st: &mut State,
     opts: Options,
 ) WalkError!void {
+    let started = env.clock().now()
     var ch = child
     loop {
         env.clock().sleep(ms(TICK_MS))
         match ch.try_wait() {
             Ok(Waited.Running(c)) => { ch = c },
-            Ok(Waited.Exited(_)) => {
+            Ok(Waited.Exited(status)) => {
+                if not opts.quiet { say_finished(env, status, elapsed_ms(env, started)) }
                 if opts.rescan_after {
                     let _ = sys.notify_drain(st.notify)
                     if scan(root, st.notify) is Ok(f) { st.fp = f }
@@ -399,6 +433,46 @@ fn supervise(
             if not opts.quiet { say(env, "Files changed: restarting\n") }
             return Ok()
         }
+    }
+}
+
+// `[Finished: ok in 0.82s]` or `[Finished: failed (exit 1) in 0.91s]`.
+fn say_finished(env: &Env, status: ExitStatus, took_ms: u64) void {
+    var m = List(u8).init(heap.page())
+    defer m.deinit()
+    var ok = m.extend_from_slice("[Finished: ").is_ok()
+    match status {
+        ExitStatus.Exited(0) => { ok = ok and m.extend_from_slice("ok").is_ok() },
+        ExitStatus.Exited(n) => {
+            ok = ok and m.extend_from_slice("failed (exit ").is_ok()
+            ok = ok and put_dec(&mut m, n as u64).is_ok()
+            ok = ok and m.extend_from_slice(")").is_ok()
+        },
+        ExitStatus.Signaled(n) => {
+            ok = ok and m.extend_from_slice("killed by signal ").is_ok()
+            ok = ok and put_dec(&mut m, u64.try_from(n) ?? 0).is_ok()
+        },
+    }
+    ok = ok and m.extend_from_slice(" in ").is_ok()
+    ok = ok and put_dec(&mut m, took_ms / 1000).is_ok()
+    ok = ok and m.push(46).is_ok()
+    let cs = (took_ms % 1000) / 10
+    if cs < 10 { ok = ok and m.push(48).is_ok() }
+    ok = ok and put_dec(&mut m, cs).is_ok()
+    ok = ok and m.extend_from_slice("s]\n").is_ok()
+    if ok { say(env, m.as_slice()) }
+}
+
+// Runs `argv` once and waits: its exit status (1 when it cannot start).
+fn run_once(env: &Env, argv: [][]u8) u8 {
+    let c = Command.new(argv)
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(ch) => match ch.wait() {
+            Ok(ExitStatus.Exited(n)) => n,
+            Ok(ExitStatus.Signaled(_)) => 1,
+            Err(_) => 1,
+        },
+        Err(_) => 1,
     }
 }
 

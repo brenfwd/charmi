@@ -789,4 +789,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **watch: `.gitignore` and `--ignore GLOB`.**  A `run` whose program writes files under the package (logs, a
   database) restarts itself on every write; documented ("write it to target/").  Honour .gitignore when a
   reviewer or user hits it.
+- **watch: which file changed, a run counter** (ergonomics review): `[Running charmi test] (src/main.charmi
+  changed)` needs the walk to remember per-file hashes; worth it with the `.gitignore` work.
+- **watch: every file triggers a run** (README.md, notes): honour `.gitignore` / watch sources, manifest and
+  embedded files only; see the `.gitignore` item above.
 - **watch: `bench`** joins the watchable commands with 12i unit 2.

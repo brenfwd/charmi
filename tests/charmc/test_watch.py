@@ -135,7 +135,9 @@ class WatchTest(unittest.TestCase):
     def test_runs_again_on_save(self) -> None:
         w = self.watch("fmt", "--check")
         w.wait_for(WAITING)
-        self.assertEqual(w.seen, ["[Running charmi fmt --check]", WAITING])
+        self.assertEqual(w.seen[0], "[Running charmi fmt --check]")
+        self.assertRegex(w.seen[1], r"^\[Finished: ok in \d+\.\d\ds\]$")
+        self.assertEqual(w.seen[2:], [WAITING])
         self.write("src/main.charmi", MAIN + "\n// edited\n")
         w.wait_for(WAITING, 10)
         # From a subdirectory: the package's root is watched (the nearest charmi.toml).
@@ -253,6 +255,22 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(r.stdout.startswith("usage: charmi watch [--no-clear] [-q] [CMD [ARGS...]]"), r.stdout)
         self.assertEqual(self.charmi("watch", "--help").stdout, r.stdout)
         self.assertIn("watch [CMD]", self.charmi("help").stdout)
+        # cargo-watch's `--` before the command.
+        r = self.charmi("watch", "--", "fetch")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot repeat `fetch`", r.stderr)
+        # `--help` after the command: the command's help, once.
+        r = self.charmi("watch", "test", "--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(r.stdout.startswith("usage: charmi test"), r.stdout)
+        # Outside a package with no FILE: refused, not a watch of the directory.
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty)
+        r = subprocess.run([*_compiler.command(), "watch"], cwd=empty, env=self.env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual((r.returncode, r.stderr), (2, "error: `charmi watch` works on a package, and there is no "
+                                                        "charmi.toml here or above\n = help: make a package with "
+                                                        "`charmi init`, or name a file: `charmi watch run hello.charmi`\n"))
 
 
 if __name__ == "__main__":
