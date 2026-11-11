@@ -37,7 +37,7 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 
 ### Tokens
 
-- **Comments:** `//` to end of line; `///` doc comments attach to the next item. No block comments.
+- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module, D-2083; `charmi doc` renders them, D-2082). No block comments.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants are `PascalCase` by convention only.
 - **Integer literals:** `123`, `0x7f`, `0b1010`, `0o17`, `1_000_000`, optional suffix `u8 i32 usize` etc. Unsuffixed literals have type `comptime_int` until coerced.
 - **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
@@ -1581,6 +1581,6 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
 - [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
 - [ ] 12j. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
-- [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests.
+- [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests (unit 1: the package's and std's site, Markdown, cross-links, search, `--open`, doc examples in `charmi test`; D-2082, D-2083; docs/checklists/phase12k-doc.md).
 
 A registry, publishing, signing and side-by-side major versions come after Phase 12 (`docs/future.md` "Registry, publishing and signing"; D-2004).

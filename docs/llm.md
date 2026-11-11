@@ -872,6 +872,18 @@ charmi clean                            # removes target/ (--cache: the build ca
 - `version`: `version`, `edition`, `compiler` (the binary's hash, 12 hex digits, or `null`).
 - `package` (`tree --json`): one per line of the drawing, root first (`"source":"root"`, depth 0): `name`, `version` (`0.0.0` when the manifest has none), `source` (`root` / `path` / `git`), for a path one `path` as written in charmi.toml, for a git one `url`, its ref (`tag`, `branch` or `rev`) and the locked `commit`; `depth` (1 for a direct dependency), `dev` (under `[dev-dependencies]`), `repeat` (shown before: `(*)`, not expanded again).
 
+**Documentation** (D-2082, D-2083): `charmi doc` writes the package's and std's docs as HTML into `target/doc/` (`--open` opens it; `charmi doc std` std alone; `-o DIR`); no configuration, no network. Every `pub` item is shown with its signature as written and its `///` comment as Markdown (paragraphs, `# headings`, lists, `code`, **bold**, *em*, `[text](https://...)`; raw HTML is shown as text); a module's doc is the file's leading `//` comment. Link items with [`name`], [`Type.member`] or [`module.name`] (an unresolved one is a warning). A ```` ``` ```` (or ```` ```charmi ````) block in `///` is an example that `charmi test` runs as a test of its module, named `doc: ITEM (line N)`, with the module's imports in scope; ```` ```text ```` is shown only:
+```charmi
+/// Copies `src` into the prefix of `dst`.
+///
+/// ```
+/// var buf: [4]u8 = [0u8] ** 4
+/// copy(u8, &mut buf, "hi")?
+/// testing.expect_eq([]u8, "hi\x00\x00", &buf)?
+/// ```
+pub fn copy(comptime T: type, dst: []mut T, src: []T) MemError!void { .. }
+```
+
 `charmi` and `charmc` are the same binary (D-2018): every command below works under either name (`charmi --help`, `charmi help CMD`). `scripts/bootstrap_chain.sh` builds it and links `build/bin/charmi` and `build/bin/charmc` to it: `export PATH=$PWD/build/bin:$PATH`. Get it with `scripts/bootstrap_chain.sh` (builds HEAD's charmc from the Python seed through `bootstrap/chain.txt`; the last line names the binary, `build/chain/head/<hash>/charmc`; docs/bootstrap.md). Run it memory-capped in this repo (CLAUDE.md).
 - **`charmi fmt [--check] [FILE|DIR|-]...`**: the one style (width 100, no options); without a path, the package's roots and `tests/`; `-` filters stdin to stdout. `--check` writes nothing, prints a unified diff per file and exits 1 if any would change; a file that does not parse is left alone (exit 1, the syntax errors on stderr). `// fmt: ignore-file` as the first or last line skips a file. CI runs `charmi fmt --check` over std, examples, tests and charmc: format before committing.
 - **`charmi audit [FILE|DIR|std]`** lists every `unsafe` block / `unsafe fn` (with `[N instances]`, `[unchecked]`, `[made by macro ...]`, `[no SAFETY comment]`) and the FFI surface (externs, `@link`, `@export`, link args, std's `@send`/`@sync` overrides), then a per-package table. `--format=json` for tools; `--deny-unsafe` (D010 outside `[audit] allow_unsafe`, default `["std"]`) and `--require-safety` (D011: put `// SAFETY: why` on or above each `unsafe`) are the CI policy flags.

@@ -815,3 +815,28 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   and a fixed header before the length (MQTT's type byte) as a `Framing` option.
 - **Byte layers that cannot be copied** (unit 4): the prefix is read through a copy of the reading layers (D-1841);
   a linear cipher clears eagerly or offers a state snapshot.
+## 12k unit 1 (`charmi doc`, doc examples) review findings left for units 2-3 (2026-11-11)
+
+Fixed in unit 1: members on the type's line took its doc (one-line `enum { X, Y }`); the summary column ignored
+links; an unclosed fence was silent in `charmi doc` (now a warning); examples got a "runs in charmi test" label; an
+example in a comment inside a body was S008 (now lifted); `//host` and `\host` links; files whose name is no module
+path.  Left, with the unit that owns them:
+* Diagnostics on a fence line show the rewritten text (`test "doc: X (line N)" {`, the C011 of an unclosed fence)
+  instead of the user's `/// ```` line; an error inside an example has no note naming the example; a failing
+  example's report names the test (with the fence line) but not the failing line (rustdoc does).  Unit 2: a note
+  "in doc example ITEM (line N)" and the source line restored in the snippet.
+* Examples see the module's imports; the page does not show them, so a reader copying an example may miss an
+  import.  Unit 2: show the module's imports at the top of its page (D-2083 records the trade-off).
+* Lifted member examples run after the module's items, not in source order.  Unit 2 (sort the lifted tests in).
+* Examples that run but are not shown: before a `test` block, a private item, `extern` blocks (not documented),
+  a dangling `///` at the end of a body, members of nested types (the nested type is listed, its members are not).
+  Unit 2 (`--private`, nested members, extern fns).
+* Fences of four or more backticks and `~~~` fences are not CommonMark's (a longer fence should close only on one at
+  least as long); unit 3 with the renderer's CommonMark tests.
+* Unresolved-link warnings carry a line, not a column, and repeat per occurrence; their path is `./src/..`.  Unit 3
+  (`--check` through the compiler's diagnostic renderer).
+* The side bar lists every std module flat on every page; nest submodules and collapse std.  A type's signature
+  is its header only (`pub const E = enum`); show a short one-line body.  The module summary takes the first
+  paragraph, so it can show raw `#` / `-` Markdown.  Unit 2.
+* `charmi doc` stops on a syntax error in the package (D-2082 says a package that does not type-check still gets
+  docs, which holds; a syntax error stops it).  Unit 2: document the modules that parse, warn for the others.

@@ -1,0 +1,343 @@
+// doctest: the examples of `///` doc comments as `test` blocks (phase 12k, D-2083).
+//
+// A fenced block in a `///` comment whose info string is empty or `charmi` is
+// an example that `charmi test` compiles and runs.  `expand` rewrites a module's
+// text in place before it is parsed: the opening fence line becomes
+// `test "doc: NAME (line N)" {`, each code line loses its `///` (three spaces in
+// its place, so every line and column of the example is the comment's own), and
+// the closing fence becomes `}`.  The number of lines never changes, so a
+// diagnostic in an example points at the line the user wrote.  A test made from
+// a member's comment (a method, a field, a variant) is lifted to module level by
+// the parser (parser.lift_doc_test).  Any other info string (```` ```text ````)
+// is shown only.  The text of other lines is unchanged.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+
+/// The prefix of every doc-example test's name.
+pub const TEST_PREFIX: []u8 = "doc: "
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+pub fn add_dec(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    loop {
+        if k == 0 { break }
+        k -= 1
+        buf[k] = 48 + (v % 10).truncate(u8)
+        v = v / 10
+        if v == 0 { break }
+    }
+    let s: []u8 = &buf
+    add(out, s.slice(k, 20) ?? "")
+}
+
+fn is_blank(c: u8) bool { c == 32 or c == 9 }
+
+fn is_ident(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+/// The offset of a doc line's text (just after `///`), or None when `line`
+/// is not a `///` comment (`////` is a plain comment, as for the lexer).
+pub fn doc_text_at(line: []u8) ?usize {
+    var i: usize = 0
+    while i < line.len and is_blank(byte(line, i)) { i = i +% 1 }
+    let rest = line.slice(i, line.len) ?? return None
+    if not mem.starts_with(u8, rest, "///") { return None }
+    if byte(rest, 3) == b'/' { return None }
+    Some(i +% 3)
+}
+
+/// The leading blanks of `line`.
+fn indent_of(line: []u8) []u8 {
+    var i: usize = 0
+    while i < line.len and is_blank(byte(line, i)) { i = i +% 1 }
+    line.slice(0, i) ?? ""
+}
+
+/// `s` without leading and trailing blanks (and a trailing `\r`).
+pub fn trim(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and is_blank(byte(s, lo)) { lo = lo +% 1 }
+    while hi > lo and (is_blank(byte(s, hi - 1)) or byte(s, hi - 1) == 13) { hi = hi -% 1 }
+    s.slice(lo, hi) ?? ""
+}
+
+/// What a doc line is to the fence parser.
+pub const Fence = enum { NotFence, Example, Shown }
+
+/// Whether the text of a doc line (after `///`) is a fence: an opening one
+/// is an `Example` for the info strings `` and `charmi`, else `Shown`; a
+/// closing fence (no info string) reads as `Example`.
+pub fn fence_of(text: []u8) Fence {
+    let t = trim(text)
+    if not mem.starts_with(u8, t, "```") { return Fence.NotFence }
+    let info = trim(t.slice(3, t.len) ?? "")
+    if info.len == 0 or info == "charmi" { Fence.Example } else { Fence.Shown }
+}
+
+// The lines of `text`: [start, end) per line, the newline excluded.
+fn split_lines(text: []u8, out: &mut List(usize)) Abort!void {
+    var start: usize = 0
+    var i: usize = 0
+    while i < text.len {
+        if byte(text, i) == 10 {
+            out.push(start)?
+            out.push(i)?
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    if start < text.len {
+        out.push(start)?
+        out.push(text.len)?
+    }
+    Ok()
+}
+
+fn line_at(text: []u8, ls: []usize, k: usize) []u8 {
+    let a = *(ls.get(k *% 2) ?? return "")
+    let b = *(ls.get(k *% 2 +% 1) ?? return "")
+    text.slice(a, b) ?? ""
+}
+
+const SKIP_WORDS: [8][]u8 = [
+    "pub",
+    "package",
+    "unsafe",
+    "extern",
+    "linear",
+    "mut",
+    "inline",
+    "comptime",
+]
+
+fn skipped_word(w: []u8) bool {
+    for s in &SKIP_WORDS {
+        if s == w { return true }
+    }
+    false
+}
+
+/// The name of the item a doc comment documents, from the item's first line:
+/// the word after `fn` / `const` / `macro` / `let` / `var`, else the first word that is not
+/// a modifier (a field or a variant); `item` when there is none.
+pub fn item_name(line: []u8) []u8 {
+    var i: usize = 0
+    var after_kw = false
+    while i < line.len {
+        let c = byte(line, i)
+        if c == b'/' and byte(line, i +% 1) == b'/' { break }
+        if c == b'"' { break }
+        if is_ident(c) {
+            let s = i
+            while i < line.len and is_ident(byte(line, i)) { i = i +% 1 }
+            let w = line.slice(s, i) ?? ""
+            if after_kw { return w }
+            if w == "fn" or w == "const" or w == "macro" or w == "let" or w == "var" {
+                after_kw = true
+            } else if not skipped_word(w) and not (byte(w, 0) >= b'0' and byte(w, 0) <= b'9') {
+                return w
+            }
+        } else {
+            i = i +% 1
+        }
+    }
+    "item"
+}
+
+// The first line after doc line `k` that is not a doc line, an attribute line
+// or blank: the documented item's line (empty at the end of the text).
+fn item_line_after(text: []u8, ls: []usize, k: usize, n: usize) []u8 {
+    var j = k +% 1
+    while j < n {
+        let l = line_at(text, ls, j)
+        let t = trim(l)
+        let skip = doc_text_at(l) is Some(_) or t.len == 0 or byte(t, 0) == b'@'
+        if not skip { return l }
+        j = j +% 1
+    }
+    ""
+}
+
+// The closing fence of the example opened at doc line `k`: its line, or None
+// when the doc comment ends first.
+fn closing_fence(text: []u8, ls: []usize, k: usize, n: usize) ?usize {
+    var j = k +% 1
+    while j < n {
+        let l = line_at(text, ls, j)
+        let off = doc_text_at(l) ?? return None
+        let body = l.slice(off, l.len) ?? ""
+        if trim(body) == "```" { return Some(j) }
+        j = j +% 1
+    }
+    None
+}
+
+// `test "doc: NAME (line N)" {` for the fence at line `k` (0-based).
+fn open_test(out: &mut List(u8), indent: []u8, name: []u8, k: usize) Abort!void {
+    add(out, indent)?
+    add(out, "test \"")?
+    add(out, TEST_PREFIX)?
+    add(out, name)?
+    add(out, " (line ")?
+    add_dec(out, (k +% 1) as u64)?
+    add(out, ")\" {")?
+    Ok()
+}
+
+/// Rewrites `text` with its doc examples as `test` blocks (see the module
+/// comment) into `out`; false, and `out` untouched, when it has none.
+pub fn expand(text: []u8, out: &mut List(u8)) Abort!bool {
+    var ls = List(usize).init(out.alloc)
+    defer ls.deinit()
+    split_lines(text, &mut ls)?
+    let n = ls.len() / 2
+    let mark = out.len()
+    var any = false
+    var k: usize = 0
+    // 0: prose; 1: inside an example; 2: inside a shown-only block.
+    var state: u8 = 0
+    var close_at: usize = 0
+    while k < n {
+        let line = line_at(text, ls.as_slice(), k)
+        let end = *(ls.get(k *% 2 +% 1) ?? break)
+        match doc_text_at(line) {
+            None => {
+                state = 0
+                add(out, line)?
+            },
+            Some(off) => {
+                let body = line.slice(off, line.len) ?? ""
+                if state == 1 {
+                    if k == close_at {
+                        add(out, indent_of(line))?
+                        add(out, "}")?
+                        state = 0
+                    } else {
+                        add(out, line.slice(0, off -% 3) ?? "")?
+                        add(out, "   ")?
+                        add(out, body)?
+                    }
+                } else if state == 2 {
+                    add(out, line)?
+                    if trim(body) == "```" { state = 0 }
+                } else {
+                    match fence_of(body) {
+                        Fence.NotFence => add(out, line)?,
+                        Fence.Shown => {
+                            add(out, line)?
+                            state = 2
+                        },
+                        Fence.Example => {
+                            any = true
+                            let name = item_name(item_line_after(text, ls.as_slice(), k, n))
+                            match closing_fence(text, ls.as_slice(), k, n) {
+                                Some(c) => {
+                                    open_test(out, indent_of(line), name, k)?
+                                    close_at = c
+                                    state = 1
+                                },
+                                None => {
+                                    // An unclosed example fails where it starts; the
+                                    // rest of the comment is shown only.
+                                    open_test(out, indent_of(line), name, k)?
+                                    add(
+                                        out,
+                                        " @compile_error(\"this doc example has no closing ``` line\") }",
+                                    )?
+                                    state = 2
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        // the line's own terminator, as it was
+        if end < text.len { out.push(10)? }
+        k = k +% 1
+    }
+    if not any { out.truncate(mark) }
+    Ok(any)
+}
+
+/// Module text `text` with its doc examples as tests (a new text of `ds`), or
+/// None when it has none.
+pub fn rewrite(ds: &mut Diagnostics, text: Text) Abort!?Text {
+    var buf = List(u8).init(ds.alloc())
+    defer buf.deinit()
+    if not expand(ds.get_text(text), &mut buf)? { return Ok(None) }
+    Ok(Some(ds.text(buf.as_slice())?))
+}
+
+/// Reads as a module of the doc-test scope `scope` (diagnostics.DOC_TESTS_*):
+/// a module of `root_is_package` (the package's roots or `tests/`) or
+/// `root_is_std`.
+pub fn in_scope(scope: u8, root_is_package: bool, root_is_std: bool) bool {
+    if scope == diagnostics.DOC_TESTS_PACKAGE { return root_is_package }
+    if scope == diagnostics.DOC_TESTS_STD { return root_is_std }
+    false
+}
+
+fn expect_expand(src: []u8, want: []u8) !void {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    _ = expand(src, &mut out)?
+    testing.expect_eq([]u8, want, out.as_slice())?
+    Ok()
+}
+
+test "expand: an example becomes a test on the same lines" {
+    expect_expand(
+        "/// Adds.\n///\n/// ```\n/// let x = add(1, 2)\n/// ```\npub fn add(a: u32, b: u32) u32 { a + b }\n",
+        "/// Adds.\n///\ntest \"doc: add (line 3)\" {\n    let x = add(1, 2)\n}\npub fn add(a: u32, b: u32) u32 { a + b }\n",
+    )?
+}
+
+test "expand: members keep their indent; text blocks are shown only" {
+    expect_expand(
+        "    /// ```text\n    /// not code\n    /// ```\n    /// ```charmi\n    /// f()\n    /// ```\n    pub mut x: u32,\n",
+        "    /// ```text\n    /// not code\n    /// ```\n    test \"doc: x (line 4)\" {\n        f()\n    }\n    pub mut x: u32,\n",
+    )?
+}
+
+test "expand: no example, no change" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    let any = expand("/// just prose\n//// ```\nfn f() {}\n", &mut out)?
+    testing.expect(not any)?
+    testing.expect_eq(usize, 0, out.len())?
+}
+
+test "expand: an unclosed example is an error at its line" {
+    expect_expand(
+        "/// ```\n/// f()\nconst A = 1",
+        "test \"doc: A (line 1)\" { @compile_error(\"this doc example has no closing ``` line\") }\n/// f()\nconst A = 1",
+    )?
+}
+
+test "item_name" {
+    testing.expect_eq([]u8, "List", item_name("pub fn List(comptime T: type) type {"))?
+    testing.expect_eq([]u8, "Point", item_name("pub(package) const Point = struct {"))?
+    testing.expect_eq([]u8, "alloc", item_name("    pub mut alloc: Allocator,"))?
+    testing.expect_eq([]u8, "Red", item_name("    Red,"))?
+    testing.expect_eq([]u8, "item", item_name(""))?
+}

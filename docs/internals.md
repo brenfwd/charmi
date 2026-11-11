@@ -2946,6 +2946,19 @@ that were not given (`level_given`, `debug_given`, `static_given`, `profile_leak
 cache see only flags; `profile_of` names `target/<profile>/`, the `Finished` line and the `--json` events.
 `tree --json` (D-2026) is pkgcmd.tree's `json` mode: package_event / package_event_rest per node.
 
+## charmi doc and doc examples
+
+`charmi doc` (charmc/src/docgen.charmi, D-2082) lexes and parses each module of the package and of std (driver.read_source
+and driver.parse_into; no sema), walks the module's items and the members of types (also the type a `fn ... type`
+returns), and copies names, signatures (source text up to the body, dedented), `///` texts (fields and variants:
+scraped from the lines above, as the language server does) and line numbers into one byte pool (`Site`).  Only
+when the pool is complete are pages rendered from views of it: docmd.render turns the Markdown into escaped HTML,
+`LinkSet` gives each page its links (the module's own items, then full paths, then unique type names), and the
+site is written to target/doc.  Doc examples (D-2083): when a test runner is compiled, driver.doc_test_scope sets
+`Diagnostics.doc_tests`; driver.read_source (the entry) and resolve.load_module (a module of the tested scope) run
+doctest.rewrite on the text before parsing, mark the file (`mark_doc_file`), and the parser lifts a `test` found in
+a member list of a marked file to module level (`lift_doc_test`).  The rewrite keeps every line and column.
+
 ## Driver and CLI
 
 ```

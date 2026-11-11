@@ -182,7 +182,9 @@ service with witnesses from day one (stronger, more to operate).
 
 ## An HTML documentation generator (user 2026-11-10: future work)
 
-Planned as Phase 12 slice 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.
+Planned as Phase 12 slice 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.  Unit 1
+landed the site and doc examples as tests (docs/checklists/phase12k-doc.md, D-2082, D-2083); what follows is the
+whole plan, its remaining parts are units 2 and 3 there.
 
 `///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
 documentation. A `charmc doc` command (a tool in the style of `charmc fmt` and `charmc audit`, written in Charmi on
