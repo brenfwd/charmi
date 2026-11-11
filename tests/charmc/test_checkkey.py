@@ -250,6 +250,23 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(len(apply_keys(before)), len(CHECKERS), sorted(before.keys))
         self.assertEqual(apply_keys(before), apply_keys(after))
 
+    def test_types_of_one_shape_keep_their_identity(self) -> None:
+        # Review of C2: two closures of one shape have one structural digest; an instance that gets the same
+        # closure twice (`same(C1, C1)`) and one that gets two (`same(C1, C2)`) have the same text and the
+        # same digests, but the checkers compare `TypeId`s, so their keys must differ.
+        prog = ("pub fn same(comptime F: type, comptime G: type, t: &(F, i32), g: &G) i32 { t.1 }\n\n"
+                "pub fn main() i32 {\n    let a = fn || () i32 { 1 }\n    let b = fn || () i32 { 2 }\n"
+                "    let t = (a, 1)\n    same(&t, &t.0) +% same(&t, &b)\n}\n")
+        keys = Lab(self, {"main.charmi": prog}).keys()
+        inst = {}
+        for (chk, sym), key in keys.keys.items():
+            if ".same(" in sym:
+                inst.setdefault(sym, {})[chk] = key
+        self.assertEqual(len(inst), 2, sorted(keys.keys))
+        one, two = inst.values()
+        for chk in CHECKERS:
+            self.assertNotEqual(one[chk], two[chk], chk)
+
     def test_thread_entries_are_keyed(self) -> None:
         # The stack size of a spawn is a `thread_entries` field of the spawned entry function: changing
         # it at the call changes that entry's keys (std's `Packet(F).run` instance), not only the caller's.
@@ -375,7 +392,7 @@ class CacheTests(unittest.TestCase):
         first = lab.check()
         self.assertEqual(first.rc, 0, first.err)
         self.assertEqual(first.hits, 0)
-        self.assertGreater(first.misses, 3 * len(USER))
+        self.assertGreaterEqual(first.misses, 3 * len(USER))
         self.assertEqual(len(lab.packs()), 1)
         second = lab.check()
         self.assertEqual((second.rc, second.err), (0, first.err))
@@ -403,8 +420,9 @@ class CacheTests(unittest.TestCase):
             shutil.copy(os.path.join(ROOT, rel), os.path.join(lab.dir, "main.charmi"))
 
             def ir(name: str, **kw) -> tuple[Cached, str]:
+                # -g: debug info describes every type codegen meets (a hit skips the checkers' interning).
                 out = os.path.join(lab.dir, name)
-                r = lab.run(["build", "main.charmi", "-o", out, "--emit-llvm=" + out + ".ll"], **kw)
+                r = lab.run(["build", "main.charmi", "-g", "-o", out, "--emit-llvm=" + out + ".ll"], **kw)
                 with open(out + ".ll") as f:
                     return r, f.read()
             cold, cold_ir = ir("cold")
