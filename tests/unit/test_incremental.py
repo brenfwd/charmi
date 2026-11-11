@@ -938,7 +938,6 @@ class FuzzTests(unittest.TestCase):
             n += len(names)
         self.assertGreater(n, 5)
 
-    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_checkers_from_check_equal_off_after_every_step(self) -> None:
         # The same with the `build` namespace off: every warm compile runs the front end, and the CIR checkers'
         # results of the functions an edit left alone come from `check` (D-446).
@@ -983,7 +982,6 @@ class CheckCacheBuildTests(unittest.TestCase):
     def checked(self, r: Run) -> tuple[int, int]:
         return r.count("check_hits"), r.count("check_misses")
 
-    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_leaf_body_edit_reuses_every_other_function(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -996,7 +994,6 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 
-    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_an_edit_that_is_reverted_hits_again(self) -> None:
         # Review finding 7c #5: A, B, A -- the third compile finds A's entries (the pack keeps what a compile did
         # not use for a few writes).
@@ -1039,7 +1036,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertIn("L001", warm.err)
         self.assertIn("user.charmi", warm.err)
 
-    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
+    @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (D-2010 "Part C2", docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
         # Instance notes (D-150), pre-check C003 (D-148), `comptime for` iterations (D-161): the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
@@ -1054,7 +1051,6 @@ class CheckCacheBuildTests(unittest.TestCase):
             self.assertGreater(second.count("check_hits"), 0, rel)
             self.assertEqual(second.count("check_misses"), 0, rel)
 
-    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_combined_features_edit_by_edit(self) -> None:
         # Generics with a linear parameter, a macro-made function, errdefer, a dyn view, a range-proven loop,
         # a `test` block and an untaken `comptime if`, in modules; each edit compared with the cache off, with

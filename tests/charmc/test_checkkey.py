@@ -16,6 +16,17 @@ when the function's checker input changes:
 * every field of the type records the key walks (types.charmi's linear structs) is keyed or named as
   not read in checkkey.charmi's module comment.
 
+The `check` cache (part C2, checkcache.charmi) stores what each checker did to a function under its
+key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and read the counters
+`check_hits` / `check_misses` of `CHARMI_PHASE_TIMES`:
+
+* a second compile of the same program replays every function; an edit misses exactly the functions
+  whose keys changed;
+* what a hit replays (linearity's errdefer rewrite, ranges' proven flags) gives the same IR as a check
+  (`--emit-llvm` with `CHARMI_CACHE_ONLY=check` against `CHARMI_NO_CACHE=1`);
+* `CHARMI_CHECK_VERIFY=1` checks every hit again and agrees; a corrupt pack is a miss;
+* a function whose check reported anything is not stored: its report comes back on every compile.
+
     CHARMC=build/dev/charmc uv run python -m unittest tests.charmc.test_checkkey
 """
 
@@ -26,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import json
 import tempfile
 import unittest
 
@@ -197,6 +209,99 @@ class FingerprintTests(unittest.TestCase):
         lab.write({"util.charmi": UTIL.replace("x *% 2", "x *% 2 +% 0")})
         self.assert_changed(before, lab.keys(), ("leaf",))
 
+    def test_unrelated_additions_keep_the_keys(self) -> None:
+        # New types and closures in a module compiled before the others renumber `TypeId`s and the
+        # program-wide closure counter (`{closure#N}`); neither is keyed, so no other function moves.
+        cl = UTIL + "\npub fn twice(x: i32) i32 {\n    let f = fn |x| (y: i32) i32 { x +% y }\n    f(x)\n}\n"
+        prog = MAIN.replace("report(x +%", "report(util.twice(x) +%")
+        lab = Lab(self, {"main.charmi": prog, "util.charmi": cl, "res.charmi": RES})
+        before = lab.keys()
+        extra = ("const Extra = struct { a: u64, b: bool }\n\n"
+                 "fn extra(n: u64) u64 {\n    let e = Extra { a: n, b: true }\n"
+                 "    let g = fn |e| (k: u64) u64 { e.a +% k }\n    g(1)\n}\n\n")
+        lab.write({"main.charmi": prog.replace("pub fn report", extra + "pub fn report").replace(
+            "    0\n}\n", "    let _ = extra(1)\n    0\n}\n")})
+        after = lab.keys()
+        # `twice`'s closure is renumbered (`{closure#N}` counts over the program): its symbol may
+        # change, its key must not (the cache finds entries by key, never by symbol).
+        def closure_keys(keys: Keys) -> dict[str, str]:
+            return {chk: key for (chk, sym), key in keys.keys.items() if "twice.{closure#" in sym}
+        self.assertEqual(sorted(closure_keys(before)), sorted(CHECKERS))
+        self.assertEqual(closure_keys(before), closure_keys(after))
+        changed = {s for s in before.changed(after) if "{closure#" not in s}
+        main_syms = {sym for (_, sym) in before.user("main")}
+        self.assertTrue(main_syms <= changed, "main kept its key")
+        self.assertEqual(changed - main_syms, set(), "an unrelated addition changed other keys")
+
+    def test_types_of_one_shape_keep_their_identity(self) -> None:
+        # Review of C2: two closures of one shape have one structural digest; an instance that gets the same
+        # closure twice (`same(C1, C1)`) and one that gets two (`same(C1, C2)`) have the same text and the
+        # same digests, but the checkers compare `TypeId`s, so their keys must differ.
+        # (The instances also differ in what else the key holds; this guards the outcome, not only the
+        # part numbers.)
+        prog = ("pub fn same(comptime T: type, comptime G: type, t: &T, g: &G) i32 { 1 }\n\n"
+                "pub fn main() i32 {\n    let a = fn || () i32 { 1 }\n    let b = fn || () i32 { 2 }\n"
+                "    let t = (a, 1)\n    same(&t, &t.0) +% same(&t, &b)\n}\n")
+        keys = Lab(self, {"main.charmi": prog}).keys()
+        inst = {}
+        for (chk, sym), key in keys.keys.items():
+            if ".same(" in sym and "precheck" not in sym:
+                inst.setdefault(sym, {})[chk] = key
+        self.assertEqual(len(inst), 2, sorted(keys.keys))
+        one, two = inst.values()
+        for chk in CHECKERS:
+            self.assertNotEqual(one[chk], two[chk], chk)
+
+    def test_thread_entries_are_keyed(self) -> None:
+        # The stack size of a spawn is a `thread_entries` field of the spawned entry function: changing
+        # it at the call changes that entry's keys (std's `Packet(F).run` instance), not only the caller's.
+        prog = ("import std.heap\nimport std.thread\n\n"
+                "fn work() u64 {\n    match thread.spawn(heap.page(), 65536, fn || () u64 { 7 }) {\n"
+                "        Ok(h) => h.join(),\n        Err((_, f)) => f(),\n    }\n}\n\n"
+                "pub fn main() i32 {\n    if work() == 7 { 0 } else { 1 }\n}\n")
+        lab = Lab(self, {"main.charmi": prog})
+        before = lab.keys()
+        lab.write({"main.charmi": prog.replace("65536", "131072")})
+        changed = before.changed(lab.keys())
+        others = {s for s in changed if not re.search(r"(^|[^A-Za-z0-9_])work($|[^A-Za-z0-9_])", s)}
+        self.assertTrue(others, f"only `work` changed: {sorted(changed)}")
+
+    def test_not_send_changes_its_users(self) -> None:
+        lab = Lab(self)
+        before = lab.keys()
+        lab.write({"res.charmi": RES.replace("pub const R = struct", "pub const R = @not_send struct")})
+        self.assert_changed(before, lab.keys(), ("make", "value", "main"))
+
+    def test_macro_edit_changes_its_callers(self) -> None:
+        # The expansion's tokens are spans in the macro's module (keyed absolutely), its link by content.
+        mac = ("pub fn ensure(comptime cond: Ast(.Expr), comptime err: Ast(.Expr)) Tokens {\n"
+               "    return quote { if not ($cond) { return Err($err) } }\n}\n")
+        util = UTIL + "\n" + mac + "\npub fn checked(x: u32) !u32 {\n    ensure({ x > 0 }, { error.Zero })\n    Ok(x)\n}\n"
+        prog = MAIN.replace("    0\n}\n", "    let _ = match util.checked(3) { Ok(v) => v, Err(_) => 0u32 }\n    0\n}\n")
+        lab = Lab(self, {"main.charmi": prog, "util.charmi": util, "res.charmi": RES})
+        before = lab.keys()
+        checked = {sym for (_, sym) in before.user("checked")}
+        self.assertTrue(checked, sorted(before.keys)[:40])
+        lab.write({"util.charmi": util.replace("    return quote {", "    // the guard\n    return quote {")})
+        changed = before.changed(lab.keys())
+        self.assertTrue(checked <= changed, "the macro's caller kept its key")
+        for name in ("leaf", "main", "report", "make", "value"):
+            self.assertFalse({sym for (_, sym) in before.user(name)} & changed, name)
+
+    def test_moved_std_keeps_every_key(self) -> None:
+        # Spans of std are keyed by value path (`<std>/...`), not by where std lies: a std copied
+        # elsewhere gives the same keys, and borrow_fn's `in_std_file` still sees std.
+        std = os.environ.get("CHARMI_STDLIB") or os.path.join(ROOT, "std")
+        copy = tempfile.mkdtemp(prefix="checkkey-std-")
+        self.addCleanup(shutil.rmtree, copy, True)
+        shutil.copytree(std, os.path.join(copy, "std"))
+        prog = MAIN.replace("import res\n", "import res\nimport std.mem\n").replace(
+            "    0\n}\n", "    if mem.eql(u8, \"a\", \"b\") { return 1 }\n    0\n}\n")
+        lab = Lab(self, dict(FILES, **{"main.charmi": prog}))
+        before = lab.keys()
+        lab.std = os.path.join(copy, "std")
+        self.assertEqual(before.keys, lab.keys().keys)
+
     def test_std_edit_changes_the_std_function(self) -> None:
         std = os.environ.get("CHARMI_STDLIB") or os.path.join(ROOT, "std")
         copy = tempfile.mkdtemp(prefix="checkkey-std-")
@@ -222,6 +327,134 @@ class FingerprintTests(unittest.TestCase):
         self.assertTrue(eql <= changed, "std.mem.eql kept its key")
         for name in USER:
             self.assertFalse({sym for (_, sym) in before.user(name)} & changed, name)
+
+
+class Cached:
+    """One compile with the cache on: exit status, stderr and the `check_*` counters."""
+
+    def __init__(self, rc: int, err: str, counters: dict[str, int]) -> None:
+        self.rc = rc
+        self.err = err
+        self.hits = counters.get("check_hits", 0)
+        self.misses = counters.get("check_misses", 0)
+
+
+class CacheLab(Lab):
+    def __init__(self, test: unittest.TestCase, files: dict[str, str] | None = None) -> None:
+        super().__init__(test, files)
+        self.xdg = os.path.join(self.dir, "xdg")
+        self.runs = 0
+
+    def run(self, args: list[str], cache: bool = True, extra: dict[str, str] | None = None) -> Cached:
+        self.runs += 1
+        times = os.path.join(self.dir, f"times-{self.runs}.jsonl")
+        env = dict(os.environ, XDG_CACHE_HOME=self.xdg, CHARMI_STDLIB=self.std, CHARMI_PHASE_TIMES=times,
+                   CHARMI_CACHE_ONLY="check")
+        for var in ("CHARMI_NO_CACHE", "CHARMI_CHECK_VERIFY", "CHARMI_CHECK_KEYS"):
+            env.pop(var, None)
+        if not cache:
+            env["CHARMI_NO_CACHE"] = "1"
+        env.update(extra or {})
+        r = subprocess.run(_compiler.command() + args, cwd=self.dir, env=env, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        counters: dict[str, int] = {}
+        if os.path.exists(times):
+            with open(times) as f:
+                counters = json.loads(f.read().strip().split("\n")[-1]).get("counters", {})
+        return Cached(r.returncode, r.stderr, counters)
+
+    def check(self, **kw) -> Cached:
+        return self.run(["check", "main.charmi", "--error-format=short"], **kw)
+
+    def packs(self) -> list[str]:
+        top = os.path.join(self.xdg, "charmc", "check")
+        return [os.path.join(d, n) for d, _, names in os.walk(top) for n in names if n.endswith(".entry")]
+
+
+class CacheTests(unittest.TestCase):
+    def test_second_compile_replays_every_function(self) -> None:
+        lab = CacheLab(self)
+        first = lab.check()
+        self.assertEqual(first.rc, 0, first.err)
+        self.assertEqual(first.hits, 0)
+        self.assertGreaterEqual(first.misses, 3 * len(USER))
+        self.assertEqual(len(lab.packs()), 1)
+        second = lab.check()
+        self.assertEqual((second.rc, second.err), (0, first.err))
+        self.assertEqual((second.hits, second.misses), (first.misses, 0))
+
+    def test_an_edit_misses_exactly_the_changed_keys(self) -> None:
+        lab = CacheLab(self)
+        lab.check()
+        before = lab.keys()
+        lab.write({"util.charmi": UTIL.replace("x *% 2", "x *% 5")})
+        changed = len([1 for (chk, sym), key in lab.keys().keys.items() if before.keys.get((chk, sym)) != key])
+        self.assertEqual(changed, 3)
+        warm = lab.check()
+        self.assertEqual(warm.rc, 0, warm.err)
+        # borrow_fn is keyed but not cached: it reads its callees' inferred escape summaries (D-1720).
+        self.assertEqual(warm.misses, changed - 1)
+        self.assertGreater(warm.hits, 0)
+        # Undone: the edit's records were kept beside the new ones, the original ones carried over.
+        lab.write({"util.charmi": UTIL})
+        self.assertEqual(lab.check().misses, 0)
+
+    def test_replayed_rewrites_give_the_same_ir(self) -> None:
+        # errdefer markers (linearity's rewrite) and proven index / arithmetic operations (ranges' flags).
+        for rel in ("tests/run/errdefer_exits.charmi", "tests/run/for_ranges.charmi", "examples/12_closures.charmi"):
+            lab = CacheLab(self, {})
+            shutil.copy(os.path.join(ROOT, rel), os.path.join(lab.dir, "main.charmi"))
+
+            def ir(name: str, **kw) -> tuple[Cached, str]:
+                # -g: debug info describes every type codegen meets (a hit skips the checkers' interning).
+                out = os.path.join(lab.dir, name)
+                r = lab.run(["build", "main.charmi", "-g", "-o", out, "--emit-llvm=" + out + ".ll"], **kw)
+                with open(out + ".ll") as f:
+                    return r, f.read()
+            cold, cold_ir = ir("cold")
+            warm, warm_ir = ir("warm")
+            off, off_ir = ir("off", cache=False)
+            self.assertEqual(cold.rc, 0, rel + cold.err)
+            self.assertGreater(warm.hits, 0, rel)
+            self.assertEqual(warm.misses, 0, rel)
+            self.assertEqual(warm_ir, off_ir, rel)
+            self.assertEqual(cold_ir, off_ir, rel)
+
+    def test_verify_agrees_with_every_hit(self) -> None:
+        lab = CacheLab(self)
+        lab.check()
+        v = lab.check(extra={"CHARMI_CHECK_VERIFY": "1"})
+        self.assertEqual(v.rc, 0, v.err)
+        self.assertNotIn("I001", v.err)
+        self.assertEqual(v.hits, 0)
+
+    def test_a_corrupt_pack_is_a_miss(self) -> None:
+        lab = CacheLab(self)
+        first = lab.check()
+        [pack] = lab.packs()
+        with open(pack, "r+b") as f:
+            f.seek(-10, os.SEEK_END)
+            f.write(b"\xff" * 4)
+        again = lab.check()
+        self.assertEqual((again.rc, again.hits, again.misses), (0, 0, first.misses))
+
+    def test_a_reported_check_is_not_stored(self) -> None:
+        # `value` leaks a linear value: L001 on every compile, the other functions replayed.
+        res = RES.replace("pub const R = struct", "pub const R = linear struct").replace(
+            "pub fn value(r: &R) i32 { r.v }",
+            "pub fn value(r: &R) i32 { r.v }\n\npub fn drop(r: R) void { let R { v: _ } = r }\n\n"
+            "pub fn leak() i32 {\n    let r = make()\n    1\n}\n")
+        prog = MAIN.replace("    report(", "    res.drop(r)\n    let _ = res.leak()\n    report(").replace(
+            "res.value(&r))", "0)")
+        prog = prog.replace("    let r = res.make()\n", "    let r = res.make()\n    let _ = res.value(&r)\n")
+        lab = CacheLab(self, {"main.charmi": prog, "util.charmi": UTIL, "res.charmi": res})
+        first = lab.check()
+        self.assertEqual(first.rc, 1)
+        self.assertIn("L001", first.err)
+        second = lab.check()
+        self.assertEqual((second.rc, second.err), (first.rc, first.err))
+        self.assertGreater(second.hits, 0)
+        self.assertGreaterEqual(second.misses, 1)
 
 
 # Struct name -> the checkkey function that keys it.
@@ -251,6 +484,49 @@ class FieldListTests(unittest.TestCase):
                 keyed = re.search(r"\." + field + r"\b", body.group(0))
                 named = f"{record}.{field}" in header
                 self.assertTrue(keyed or named, f"{record}.{field} is neither keyed in `{fn}` nor named as not read")
+
+    def test_destructurings_name_every_field(self) -> None:
+        # Every `let S { ... } = ...` in checkkey.charmi names exactly the fields of S (none missing, no
+        # `..`), and every CIR struct a checker reads of an instruction, operand or function is
+        # destructured that way, so a new field is a compile error in the walk (or a failure here).
+        src = os.path.join(ROOT, "charmc", "src")
+        structs: dict[str, list[str]] = {}
+        for mod in ("cir", "types"):
+            with open(os.path.join(src, mod + ".charmi")) as f:
+                text = f.read()
+            lines = text.split("\n")
+            for i, line in enumerate(lines):
+                m = re.match(r"pub const (\w+) = (?:linear )?struct \{(.*)$", line)
+                if not m:
+                    continue
+                if m.group(2).endswith("}"):  # `pub const Use = struct { pub operand: Operand }`
+                    body = [m.group(2)]
+                else:
+                    body = lines[i + 1:lines.index("}", i)]
+                structs[f"{mod}.{m.group(1)}"] = [f for b in body for f in re.findall(r"^\s*pub (\w+):", b)]
+        with open(os.path.join(src, "checkkey.charmi")) as f:
+            key_src = re.sub(r"//[^\n]*", "", f.read())
+        seen = set()
+        for m in re.finditer(r"\blet (?:(cir|types)\.)?([A-Z]\w*) \{(.*?)\} = ", key_src, re.S):
+            mod = m.group(1) or ("cir" if f"cir.{m.group(2)}" in structs else "local")
+            name = f"{mod}.{m.group(2)}"
+            if name not in structs:
+                continue
+            self.assertNotIn("..", m.group(3), name)
+            named = re.findall(r"(\w+)\s*(?::\s*\w+)?\s*(?:,|$)", m.group(3).strip())
+            self.assertEqual(sorted(named), sorted(structs[name]), f"{name}: destructured fields")
+            seen.add(name)
+        required = {"cir.Const", "cir.ExternFn", "cir.OpSite", "cir.BoundsSite", "cir.ViewSlot", "cir.Ref",
+                    "cir.RawAddr", "cir.BinOp", "cir.UnOp", "cir.Cast", "cir.BitCast", "cir.MakeStruct",
+                    "cir.MakeAggregate", "cir.RepeatArray", "cir.MakeSlice", "cir.MakeEnum", "cir.IndexRef",
+                    "cir.OverflowOp", "cir.TakeElem", "cir.MakeView", "cir.ViewConst", "cir.Upcast",
+                    "cir.Intrinsic", "cir.VectorOp", "cir.Assign", "cir.Call", "cir.StorageLive",
+                    "cir.StorageDead", "cir.Discard", "cir.Destructure", "cir.WildSpan", "cir.IterEnd",
+                    "cir.Forget", "cir.ErrDeferBegin", "cir.ErrDeferEnd", "cir.Goto", "cir.Branch",
+                    "cir.Return", "cir.Unreachable", "cir.BasicBlock", "cir.Local", "cir.Function",
+                    "cir.ThreadEntry", "types.ClosureInfo", "types.StructField", "types.ErrorSource",
+                    "types.EnumVariant", "types.InterfaceMember", "types.ParamInfo"}
+        self.assertEqual(required - seen, set(), "not destructured in checkkey.charmi")
 
 
 if __name__ == "__main__":
