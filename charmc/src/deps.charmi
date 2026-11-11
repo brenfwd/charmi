@@ -2557,7 +2557,7 @@ const GitPkg = struct {
 }
 
 // `os.path.relpath(path, start)` for normalized absolute paths.
-fn relpath(path: []u8, start: []u8, out: &mut List(u8)) Abort!void {
+pub fn relpath(path: []u8, start: []u8, out: &mut List(u8)) Abort!void {
     var pc = List([]u8).init(heap.page())
     defer pc.deinit()
     var sc = List([]u8).init(heap.page())
@@ -2722,15 +2722,16 @@ fn make_package(
         Some(m) => (m.name, m.version),
         None => return Ok(None),
     }
-    let (Some(n), Some(v)) = (name, version) else {
+    // A package without `[package] version` (what `charmi new` makes, D-2019)
+    // is version 0.0.0 (D-2020).
+    let unversioned = ds.text("0.0.0")?
+    let Some(n) = name else {
         let m = ds.mark()
         ds.push("the dependency `")?
         ds.push_text(spec.name)?
         ds.push("` in `")?
         ds.push_text(pkg_dir)?
-        ds.push("` has no `[package] ")?
-        ds.push(if name.is_none() { "name" } else { "version" })?
-        ds.push("`")?
+        ds.push("` has no `[package] name`")?
         let t = ds.since(m)
         fail(
             r,
@@ -2740,10 +2741,11 @@ fn make_package(
             spec.span,
             "not a package",
             &[where_],
-            "a dependency needs `name` and `version` in `[package]` (decisions D-424)",
+            "a dependency needs `[package] name` (decisions D-424, D-2020)",
         )?
         return Ok(None)
     }
+    let v = version ?? unversioned
     var norm = List(u8).init(heap.page())
     defer norm.deinit()
     for b in ds.get_text(n) { norm.push(if b == 45 { 95 } else { b })? }
@@ -4052,6 +4054,33 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         }
         i = i +% 1
     }
+    let q = Quiet { locked_line: true, update_lines: is_update }
+    fetch_here(env, ds, command, cache, offline, verify, short, names.as_slice(), q)
+}
+
+/// What `fetch_here` prints besides the diagnostics.
+pub const Quiet = struct {
+    /// `locked N packages in DIR/charmi.lock` on stdout.
+    pub locked_line: bool,
+    /// One stderr line per locked package that moved (`charmi update`, D-2021).
+    pub update_lines: bool,
+}
+
+/// `fetch` (`update` when `command` is `update`) in the package around the
+/// working directory: resolve, fill the cache, write the lock; the exit
+/// status (`charmi add` / `remove` call it after their edit, D-2020).
+pub fn fetch_here(
+    env: &Env,
+    ds: &mut Diagnostics,
+    command: []u8,
+    cache: []u8,
+    offline: bool,
+    verify: bool,
+    short: bool,
+    names: []Text,
+    q: Quiet,
+) Abort!u8 {
+    let is_update = eq(command, "update")
     let found = match project.find_manifest(env, ds, ".")? {
         Some(f) => f,
         None => {
@@ -4078,23 +4107,28 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
     }
     var ok = false
     var count: usize = 0
+    var old = Lock.init()
+    defer old.deinit()
+    var lpath = List(u8).init(heap.page())
+    defer lpath.deinit()
+    join(&mut lpath, dirname(fpath.as_slice()), LOCK_NAME)?
+    if q.update_lines and mut_ok and not ds.has_errors() {
+        let _ = read_lock(env, ds, lpath.as_slice(), &mut old)?
+    }
+    var moved = List(u8).init(heap.page())
+    defer moved.deinit()
     if mut_ok and mi is Ok(Some(m)) and not ds.has_errors() {
         var g = Graph.init()
         defer g.deinit()
-        fetch_graph(
-            env,
-            ds,
-            &mut sp,
-            m,
-            cache,
-            offline,
-            verify,
-            is_update,
-            names.as_slice(),
-            &mut g,
-        )?
+        fetch_graph(env, ds, &mut sp, m, cache, offline, verify, is_update, names, &mut g)?
         ok = g.ok and not ds.has_errors()
         count = g.packages.len()
+        if ok and q.update_lines {
+            var now = Lock.init()
+            defer now.deinit()
+            lock_of(ds, &sp, &g, &mut now)?
+            report_moves(ds, &old, &now, &mut moved)?
+        }
     }
     if ds.len() > 0 {
         var out = List(u8).init(heap.page())
@@ -4109,6 +4143,11 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
     if not ok {
         return Ok(1)
     }
+    if moved.len() > 0 {
+        var e = env.stderr()
+        let _ = e.write_all(moved.as_slice())
+    }
+    if not q.locked_line { return Ok(0) }
     var o = env.stdout()
     if count == 0 {
         let _ = o.write_all("no dependencies\n")
@@ -4118,11 +4157,87 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         put(&mut line, "locked ")?
         pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false)?
         put(&mut line, if count != 1 { " packages in " } else { " package in " })?
-        join(&mut line, dirname(fpath.as_slice()), LOCK_NAME)?
+        put(&mut line, lpath.as_slice())?
         put(&mut line, "\n")?
         let _ = o.write_all(line.as_slice())
     }
     Ok(0)
+}
+
+// A locked package's ref as `charmi update` prints it: the tag, the branch,
+// else `v` and the version; and the commit's first 7 digits.
+fn ref_label(ds: &Diagnostics, p: &LockedPackage, out: &mut List(u8)) Abort!void {
+    if p.tag.len != 0 {
+        put(out, ds.get_text(p.tag))?
+    } else if p.branch.len != 0 {
+        put(out, ds.get_text(p.branch))?
+    } else {
+        put(out, "v")?
+        put(out, ds.get_text(p.version))?
+    }
+    let c = ds.get_text(p.commit)
+    if c.len != 0 {
+        put(out, " (")?
+        put(out, sub(c, 0, if c.len < 7 { c.len } else { 7 }))?
+        put(out, ")")?
+    }
+    Ok()
+}
+
+fn status(out: &mut List(u8), verb: []u8) Abort!void {
+    var n = verb.len
+    while n < 12 {
+        put(out, " ")?
+        n = n +% 1
+    }
+    put(out, verb)?
+    put(out, " ")
+}
+
+/// The lines of `charmi update` (D-2021): `Updating NAME OLD -> NEW` per
+/// package whose commit or version moved, `Adding` / `Removing` for a
+/// package that came or went, then `Unchanged N packages`.
+pub fn report_moves(ds: &Diagnostics, old: &Lock, now: &Lock, out: &mut List(u8)) Abort!void {
+    var same: usize = 0
+    for p in now.packages.as_slice() {
+        match lock_get(ds, old, ds.get_text(p.name)) {
+            Some(o) => {
+                if eq(ds.get_text(o.commit), ds.get_text(p.commit)) and
+                    eq(ds.get_text(o.version), ds.get_text(p.version)) {
+                    same = same +% 1
+                    continue
+                }
+                status(out, "Updating")?
+                put(out, ds.get_text(p.name))?
+                put(out, " ")?
+                ref_label(ds, &o, out)?
+                put(out, " -> ")?
+                ref_label(ds, &p, out)?
+            },
+            None => {
+                status(out, "Adding")?
+                put(out, ds.get_text(p.name))?
+                put(out, " ")?
+                ref_label(ds, &p, out)?
+            },
+        }
+        put(out, "\n")?
+    }
+    for o in old.packages.as_slice() {
+        if lock_get(ds, now, ds.get_text(o.name)).is_none() {
+            status(out, "Removing")?
+            put(out, ds.get_text(o.name))?
+            put(out, " ")?
+            ref_label(ds, &o, out)?
+            put(out, "\n")?
+        }
+    }
+    if same > 0 {
+        status(out, "Unchanged")?
+        oom(pyfmt.fmt_i64(out, i64.try_from(same) ?? 0, 10, false, 0, false))?
+        put(out, if same != 1 { " packages\n" } else { " package\n" })?
+    }
+    Ok()
 }
 
 test "unsafe tree paths" {

@@ -839,7 +839,7 @@ hello/
 
 **Cycles.** Import cycles between modules are allowed: names resolve lazily. Only cycles in constant evaluation are errors (`T018`).
 
-**Dependencies.** `charmi.toml` lists them by path or git URL; the key is the package's `[package] name` with `-` written `_`, and it is the first segment of the module paths of its modules (`import http.client`). A dependency must have `name` and `version`; `version = "1.2"` on the entry is a caret requirement on it. `[dev-dependencies]` have the same form and are visible only to modules of the package's own `tests/` root (also when such a file is built, checked or tested on its own); a name cannot be in both tables.
+**Dependencies.** `charmi.toml` lists them by path or git URL; the key is the package's `[package] name` with `-` written `_`, and it is the first segment of the module paths of its modules (`import http.client`). A dependency whose root holds a module of the package's own name (`src/http.charmi`, what `charmi new http --lib` makes) is imported by the name alone: `import http` is module `http.http`, as `import http` is in the package itself (D-2022). A dependency must have `name` (a missing `version` is `0.0.0`, D-2020); `version = "1.2"` on the entry is a caret requirement on it. `[dev-dependencies]` have the same form and are visible only to modules of the package's own `tests/` root (also when such a file is built, checked or tested on its own); a name cannot be in both tables.
 
 ```toml
 [package]
