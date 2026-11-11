@@ -1,0 +1,172 @@
+// Phase 11y unit 6 (D-2192): the same message layer over a datagram transport (`pipe.Datagrams`: every datagram is a
+// frame, `feed_datagram` / `next_datagram`) and over a stream with a 2-byte length prefix (`pipe.Framed`).  The
+// packets and the dispatch enum are shared; only the framer line of the stack differs.  A datagram over the bound is
+// refused whole, `drain_to` moves datagram by datagram, and the stream version reads the same messages when its
+// bytes arrive one at a time.
+// expect-output:
+// datagrams out: [01 02 68 69] [01 02 79 6f]
+// datagrams in: chat "hi" chat "yo" | none
+// stream out: 00 04 01 02 68 69 00 04 01 02 79 6f
+// stream in: chat "hi" chat "yo" | none
+// one byte at a time: chat "hi" chat "yo"
+// too big: datagrams: frame 0: size 70 exceeds max 64
+// empty datagram: codec: frame 0: `In`: the input ends at byte 0 (1 more bytes needed)
+// drained: chat "hi" chat "yo"
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+@wire.packet(0x01)
+pub const Chat = struct {
+    @wire.field(.Str, max = 32) pub text: []u8,
+}
+
+pub const In = enum {
+    Chat(Chat),
+}
+
+const OverDatagrams = pipe.Stack(
+    struct {
+        pub framing: pipe.Datagrams(64),
+        pub codec: pipe.Codec(MC),
+    },
+)
+
+const OverStream = pipe.Stack(
+    struct {
+        pub framing: pipe.Framed(MC, Framing { prefix: .U16, max_bytes: None, min: 1, max: 64 }),
+        pub codec: pipe.Codec(MC),
+    },
+)
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+fn show(m: In, w: dyn io.Writer) !void {
+    match m {
+        In.Chat(c) => fmt(" chat \"{}\"", c.text).write_to(w),
+    }
+}
+
+fn read_all(comptime S: type, s: &mut S, w: dyn io.Writer) !void {
+    loop {
+        match s.read(In)? {
+            Some(m) => show(m, w)?,
+            None => return fmt(" | none\n").write_to(w),
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    var tx = OverDatagrams.init(heap.page())
+    defer tx.deinit()
+    tx.write(Chat, &Chat { text: "hi" })?
+    tx.write(Chat, &Chat { text: "yo" })?
+    var rx = OverDatagrams.init(heap.page())
+    defer rx.deinit()
+    fmt("datagrams out:").write_to(w)?
+    // Take them one by one, as a UDP socket would send them.
+    var n: usize = 0
+    loop {
+        match tx.next_datagram() {
+            Some(d) => {
+                fmt(" [").write_to(w)?
+                hex(d, w)?
+                fmt("]").write_to(w)?
+                rx.feed_datagram(d)?
+                n = n +% 1
+            },
+            None => break,
+        }
+    }
+    fmt("\n").write_to(w)?
+    fmt("datagrams in:").write_to(w)?
+    read_all(OverDatagrams, &mut rx, w)?
+
+    var st = OverStream.init(heap.page())
+    defer st.deinit()
+    st.write(Chat, &Chat { text: "hi" })?
+    st.write(Chat, &Chat { text: "yo" })?
+    fmt("stream out: ").write_to(w)?
+    hex(st.output(), w)?
+    fmt("\n").write_to(w)?
+    var sr = OverStream.init(heap.page())
+    defer sr.deinit()
+    sr.feed(st.output())?
+    fmt("stream in:").write_to(w)?
+    read_all(OverStream, &mut sr, w)?
+    var s1 = OverStream.init(heap.page())
+    defer s1.deinit()
+    fmt("one byte at a time:").write_to(w)?
+    for k in 0..st.output().len {
+        s1.feed(st.output().slice(k, k +% 1) ?? "")?
+        loop {
+            match s1.read(In)? {
+                Some(m) => show(m, w)?,
+                None => break,
+            }
+        }
+    }
+    fmt("\n").write_to(w)?
+
+    var big = OverDatagrams.init(heap.page())
+    defer big.deinit()
+    var blob: [70]u8 = [0u8] ** 70
+    let all: []u8 = &blob
+    match big.feed_datagram(all) {
+        Err(e) => fmt("too big: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("too big: accepted\n").write_to(w)?,
+    }
+    big.feed_datagram("")?
+    match big.read(In) {
+        Err(e) => fmt("empty datagram: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("empty datagram: accepted\n").write_to(w)?,
+    }
+
+    var a = OverDatagrams.init(heap.page())
+    defer a.deinit()
+    var b = OverDatagrams.init(heap.page())
+    defer b.deinit()
+    a.write(Chat, &Chat { text: "hi" })?
+    a.write(Chat, &Chat { text: "yo" })?
+    a.drain_to(&mut b)?
+    fmt("drained:").write_to(w)?
+    loop {
+        match b.read(In)? {
+            Some(m) => show(m, w)?,
+            None => break,
+        }
+    }
+    fmt("\n").write_to(w)?
+    Ok()
+}

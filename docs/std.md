@@ -1093,6 +1093,38 @@ from the socket.  Enabling a byte layer while a frame is partly read is `Error.N
 tells).  On the write side every `write_frame` is encoded completely before it returns, so a switch applies from
 the next frame written.
 
+**Other framers (D-2192).**  `pipe.Framed(proto, framing)` cuts by a length prefix; three more cut by looking at the
+bytes, and each is the stack's first layer (finding a boundary needs the bytes as the transport sent them, so a byte
+layer below one is a compile error):
+
+```
+const Http = pipe.Stack(struct { pub lines: pipe.Lines(8192) })               // LF or CRLF in, CRLF out
+const Rec  = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 4096) })       // frames end with these bytes
+const Udp  = pipe.Stack(struct { pub dg: pipe.Datagrams(1200), pub codec: pipe.Codec(P) })
+```
+
+`Lines(max)` and `Delimited(delim, max)` end a frame at the terminator (a `\r` before a `\n` is not part of a
+line), refuse a frame over `max` before it is buffered whole (`Error.Layer`, `TooLarge`), and refuse to write a body that
+contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `Datagrams(max)` is for a transport that
+keeps message boundaries (UDP, a queue): `link.feed_datagram(bytes)?` takes one datagram as one frame,
+`link.next_datagram()` hands the next encoded one out (a view until the next call); `drain_to` moves them one by one.
+The layers above (frame layers, `Codec`) are the same over every framer, so one message layer serves a datagram
+transport and a 2-byte length prefix (tests/run/pipe_datagram).  A framer of your own declares `SCAN = true`, `scan(data,
+max) Reject!?Found`, `check(body, max)`, `TERMINATOR`, `DGRAM`, `PROTO`, `FRAMING` and `PREFIX_MAX` (std/pipe.charmi
+"scanning framers").
+
+**Upgrading (D-2192).**  A protocol that changes framing mid-stream (HTTP to WebSocket, a text handshake to binary
+frames) ends one stack and starts another: after the last frame of the old protocol, `old.upgrade_to(New, &mut new)?`
+moves the bytes the transport already delivered but `old` has not cut (the first frames of the new protocol often come
+in the same read as the request that asked for it) and the output not yet sent (the `101` response) into `new`, in
+order, and empties `old`.  `NotAtBoundary` while a byte layer has already decoded part of the next frame.
+
+```
+let head = lines.next()? ?? return Ok()            // "UPGRADE binary"
+lines.write_frame("OK")?                           // goes out first, from `bin.output()`
+lines.upgrade_to(Binary, &mut bin)?                // `bin` reads the rest, whole or half a frame in
+```
+
 **Bounds.**  The framer's `max` bounds a frame and is checked as soon as the prefix is complete; the read-ahead
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
