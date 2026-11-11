@@ -811,6 +811,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **Compression allocates per frame** (unit 4, D-1849): `Zlib` / `Deflate` make a decoder (zlib.decompress) and an
   output list per compressed frame, bounded by `inflate_max`; keeping one `Inflater` / `Deflater` per direction needs
   linear layers in `Switch`.  Compression level is fixed at 1 (`Zlib.at(level)` constructor later).
+- **Ergonomics review of units 2b/3** (unit 6): `Stack.with` needs a named layers struct with every field repeated
+  (a `from(.{..})` that fills `init()` layers); Translate/Tap do not descend into a dispatch enum's payloads (documented);
+  a linear or borrowing field in a layer cascades T006/B004/L011 errors from std (one C011 at the field is wanted);
+  `main` returning a `pipe.Error` prints only the variant; `make_layer`'s C011 points into std, not at the user's field
+  (same span need as the order error).
+- **Message layers run before a failing lower layer** (write side): a `Tap` counter or stateful layer has advanced when
+  the frame then fails (`TooLarge`); documented in `write`.
 - **`pipe.TapStderr`** (unit 6): a std sink for `Tap` that writes to stderr; std has no fd writer without an `Env`.
 - **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
   `check_levels`; the user's field needs `@compile_error_at` with a reflection-row span.

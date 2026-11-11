@@ -1115,7 +1115,16 @@ on_write)` rewrites the messages of type `E` (two `fn(&mut E) pipe.Reject!void`;
 text to a sink `S` (`pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`; `Tap(S).to(sink)`, or `init()`
 with `S.init()`), and a layer of your own declares `LEVEL = .Messages`, a `NAME` and
 `decode` / `encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void`.  A refusal is `Error.Layer`
-naming the layer and the frame ("quota: frame 4: size 3 exceeds max 2") and the stream reads on.  With no frame layer
+naming the layer and the frame ("quota: frame 4: size 3 exceeds max 2") and the stream reads on.  A layer sees the type the
+application asks for: with `link.read(In)` (the dispatch enum) a `Translate(Chat)` or an `if M == Chat` never fires,
+use `Translate(In)` and `match` inside.  `decode` is generic, so test the type with `comptime if M == In { .. }` (a plain
+`if` is checked for every `M`: T014).  Strings are views of the frame: rewrite by assigning a new slice
+(`c.text = "[redacted]"`), not by writing into it.  Tap sinks and counters are plain copyable values (no `List`, no
+`dyn`, no stdout): read them from `link.reading.tap.sink` (messages read) and `link.writing.tap.sink` (written).
+`Reject` is `TooLarge(Limit { value, max })`, `TooSmall(Floor { value, min })`, `Mismatch(Expect { value, expected })`,
+`Invalid(i64)`, `Inflate(e)`, `Wire(e)`, `OutOfMemory`.  Only a framer error is final; a refusal by a frame or
+message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
+`Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  Still to come (D-1845): ciphers over `crypto.Secret(N)`, AEAD
 records with owned nonces, `@audited`, line / datagram framers and protocol upgrades.
