@@ -834,6 +834,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
     hand-written for the same reason (`pipe.Switch` swaps byte layers only).
   * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
     inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
+  * Review findings left open (11z): chunked bodies are re-parsed from byte 0 on every read and `drop_front` copies the buffer per request/frame (quadratic CPU within the limits; needs a resumable parse state and a consume-able buffer type); the DNS server answers NXDOMAIN/AA for names outside its zone (should be REFUSED), empty non-terminals should be NOERROR, qclass ANY is refused; WebSocket duplicate Sec-WebSocket-Key/Version are not rejected; Transfer-Encoding on HTTP/1.0 is accepted; `Limits.buffered` assumes 18 bytes of chunk framing (up to 70 with extensions).
   * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
   * A path dependency's modules are `DEP.<file path under its src>`: examples/websocket imports the HTTP demo's
     `src/http/parse.charmi` as `http.http.parse`.
