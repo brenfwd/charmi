@@ -567,9 +567,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   no did-you-mean against `E`'s variants.  (5) Signature help guesses whether a call leaves out its comptime type
   arguments from the first argument's text (`&x`, a literal, a local); a call or a field access as the first argument
   keeps `comptime T: type` highlighted until sema's view of the call is read instead.
-- **Comptime `T` from a generic struct argument** (D-1833 item 1): `xs: &mut List(T)` is not a source, so
-  `sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` cannot drop `u32` (nor `Indexes`, all-or-none).  Needs a record of
-  the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
 - **`mem.dispose(T, x)` on `?T`** (11r checklist item 1): not added in unit 2 (D-1776); `o.consume(fn (x) {

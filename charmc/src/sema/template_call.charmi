@@ -21,6 +21,7 @@ import ids.TypeId
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.body.NO_SCOPE
 import sema.body.ScopeId
 import sema.calls
 import sema.coerce
@@ -98,6 +99,7 @@ const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.N
 fn infer_type_args(
     ck: &mut Checker,
     bc: &mut BodyChecker,
+    sym: ids.SymId,
     params: []ast.NodeId,
     n_pre: usize,
     argmap: []?ast.NodeId,
@@ -110,7 +112,7 @@ fn infer_type_args(
     var i = n_pre
     while i < argmap.len {
         if (*(argmap.get(i) ?? break)).is_none() {
-            match infer_type_arg(ck, bc, params, i, n_pre, argmap, prechecked)? {
+            match infer_type_arg(ck, bc, sym, params, i, n_pre, argmap, prechecked)? {
                 Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at })?,
                 None => {
                     // undo: the arguments are checked again, against their parameters, after the T002
@@ -186,6 +188,7 @@ fn context_typed(ck: &Checker, a: ast.NodeId) bool {
 fn infer_type_arg(
     ck: &mut Checker,
     bc: &mut BodyChecker,
+    sym: ids.SymId,
     params: []ast.NodeId,
     i: usize,
     n_pre: usize,
@@ -247,10 +250,10 @@ fn infer_type_arg(
             if literal.is_none() { literal = Some(at) }
             continue
         }
-        let got = match from_shape(ck, t, src.shape) {
+        let got = match from_source(ck, sym, t, src)? {
             Some(g) => g,
             None => {
-                report_not_shape(ck, params, i, n_pre, q, t, at)?
+                report_not_shape(ck, params, i, n_pre, q, t, at, src.applied.is_some())?
                 failed = true
                 continue
             },
@@ -371,6 +374,121 @@ fn literal_derived(ck: &Checker, a: ast.NodeId) Abort!bool {
     Ok(ok)
 }
 
+/// `T` from an argument of type `t` for the source parameter `src`: through its shape, then, when the parameter's type
+/// applies a type constructor to `T`, out of the call that made that type.  None when `t` has not that form.
+fn from_source(ck: &mut Checker, sym: ids.SymId, t: TypeId, src: ct_for.Source) Abort!?TypeId {
+    let inner = match from_shape(ck, t, src.shape) {
+        Some(x) => x,
+        None => return Ok(None),
+    }
+    match src.applied {
+        Some(ap) => applied_type(ck, sym, inner, ap),
+        None => Ok(Some(inner)),
+    }
+}
+
+/// A parameter of `sym` has the name the constructor call `call` calls: inside `sym` it denotes that parameter, not a
+/// constructor of the module.
+fn param_named_like_callee(ck: &Checker, sym: ids.SymId, call: ast.NodeId) bool {
+    let name = match ck.ast.get(call) {
+        Some(n) => match n.kind {
+            Kind.Call(c) => match ck.ast.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    Kind.Name(nm) => nm.ident,
+                    _ => return false,
+                },
+                None => return false,
+            },
+            _ => return false,
+        },
+        None => return false,
+    }
+    let decl = match ck.res.sym(sym) {
+        Some(x) => x.decl,
+        None => return false,
+    }
+    let d = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(fd) => fd,
+            _ => return false,
+        },
+        None => return false,
+    }
+    for pn in ck.ast.list(d.params) {
+        if param_at(ck, pn) is Some(p) and p.name.i == name.i { return true }
+    }
+    false
+}
+
+/// The instance of the constructor `want` that made `t`, None when another constructor made it.
+fn made_by_template(ck: &Checker, t: TypeId, want: ids.SymId) ?ids.SymId {
+    let first = ck.insts.made_by.get(&t)?
+    if state.fn_sema(ck, first).template == want { Some(first) } else { None }
+}
+
+/// The type argument number `ap.arg` of the constructor call that made `t`, when that constructor is the one the
+/// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`).  The call is read
+/// in the module that declares `sym`: the caller may not even import the constructor.
+fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied) Abort!?TypeId {
+    let module = match ck.res.sym(sym) {
+        Some(x) => x.module,
+        None => return Err(Abort.Internal),
+    }
+    if param_named_like_callee(ck, sym, ap.call) { return Ok(None) }  // `List` is the callee's parameter here
+    let prev = state.enter(ck, module)
+    let env = state.fn_sema(ck, sym).env
+    let scope: ?ScopeId = if env == NO_SCOPE { None } else { Some(env) }
+    let ctor = type_eval.ctor_symbol(ck, ap.call, None, scope)
+    state.leave(ck, prev)
+    let want = ctor? ?? return Ok(None)
+    let inst = match made_by_template(ck, t, want) {
+        Some(i) => i,
+        None => return Ok(None),
+    }
+    // The binds are the constructor's comptime parameters only: `ap.arg` counts every parameter.
+    let decl = match ck.res.sym(want) {
+        Some(x) => x.decl,
+        None => return Ok(None),
+    }
+    let d = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(fd) => fd,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    var ordinal: usize = 0
+    var at: usize = 0
+    var found = false
+    for pn in ck.ast.list(d.params) {
+        let cp = param_at(ck, pn) ?? return Ok(None)
+        if at == ap.arg {
+            if not cp.is_comptime { return Ok(None) }
+            found = true
+            break
+        }
+        if cp.is_comptime { ordinal = ordinal +% 1 }
+        at = at +% 1
+    }
+    if not found { return Ok(None) }
+    var bi = state.inst_bind_first(ck, inst)
+    var k: usize = 0
+    while bi != ids.NONE {
+        let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
+        if k == ordinal {
+            return Ok(
+                match ib.cv.value {
+                    CtVal.Type(x) => Some(x),
+                    _ => None,
+                },
+            )
+        }
+        k = k +% 1
+        bi = state.inst_bind_next(ck, bi)
+    }
+    Ok(None)
+}
+
 /// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
 fn from_shape(ck: &Checker, t: TypeId, shape: ct_for.Shape) ?TypeId {
     match shape {
@@ -459,6 +577,7 @@ fn report_not_shape(
     q: ast.Param,
     t: TypeId,
     at: Span,
+    applied: bool,
 ) Abort!void {
     let qn = state.sym_text(ck, q.name)?
     say(ck, "cannot infer `")?
@@ -478,6 +597,12 @@ fn report_not_shape(
     let l = take(ck)?
     say_pass_explicitly(ck, params, i, n_pre)?
     say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
+    if applied {
+        say(
+            ck,
+            "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
+        )?
+    }
     let hp = take(ck)?
     state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
 }
@@ -777,6 +902,7 @@ fn call_in(
         mapped = infer_type_args(
             ck,
             bc,
+            sym,
             params.as_slice(),
             pre.len,
             argmap.as_slice(),

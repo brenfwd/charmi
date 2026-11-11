@@ -290,8 +290,7 @@ fn valid_name(s: []u8) bool {
 Generic std functions whose `comptime T: type` a later parameter names as `T`, `&T`, `&mut T`, `[]T` or `*T` take it
 from that argument (phase 11x, decisions D-1833): `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
 `mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
-(`mem.swap(u32, &mut a, &mut b)`).  A generic struct argument (`&mut List(T)`) is not a source yet, so
-`sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` keeps its types.
+(`mem.swap(u32, &mut a, &mut b)`).  A type constructor applied to `T` is a source too (`xs: &mut List(T)`): `sort.sort_ctx(&mut idx, ix, less)`.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
@@ -753,7 +752,7 @@ doc.deinit()                                                       // after the 
   `null_value`, `bool_value`, `int(T, x)`, `float(x)`, `string(s)`, `raw_number(s)`, `finish()`.  Calling them in an
   order that is not one JSON value is `WriteError.Misuse`, never a panic.  `json.write.stringify(&doc, &mut w)` writes
   a parsed document.
-* **Derived.** `json.encode(T, &x, &mut w)` (structs as objects of their public fields, `?T`, enums, `List`, `Map(String,
+* **Derived.** `json.encode(&x, &mut w)` (structs as objects of their public fields, `?T`, enums, `List`, `Map(String,
   V)`, strings, numbers; a `to_json` method overrides; pointers and recursive types are `C011`, naming the field
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
@@ -777,7 +776,7 @@ doc.deinit()                                                       // after the 
 
   var lw = ListWriter.init(alloc)
   var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
-  json.encode(Status, &s, &mut w)?            // {"enforcesSecureChat":false}
+  json.encode(&s, &mut w)?            // {"enforcesSecureChat":false}
   w.finish()?
   let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
   let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status

@@ -31,7 +31,7 @@
 | `Drop` | none: `defer x.deinit()` right after creating it (skipped where `x` is returned or moved on) |
 | `x as u8` (truncating) | `as` widens only (T012); `x.truncate(u8)`; `u8.try_from(x)` gives `?u8` |
 | `wrapping_add` | `a +% b` (also `-%`, `*%`) |
-| `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`, or `f(x)` when a later parameter is `T`/`&T`/`[]T`/`*T` and the argument has a type (T065 if two disagree or only literals) |
+| `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`, or `f(x)` when a later parameter is `T`/`&T`/`[]T`/`*T`/`&mut List(T)` and the argument has a type (T065 if two disagree or only literals) |
 | `println!` | `io.println(&mut env.stdout(), "x = {}", x)?` (`io.print` without the newline; any writer reference: `&mut out`, `&mut strbuf`); `out.println(fmt("x = {}", x))?` / `out.println("done")?` on `Stdout` / `Stderr` |
 | `&str` parameter taking `"lit"`; `s == "GET"` | `fn f(s: Str)` takes `f("lit")` (a literal coerces to `Str`, UTF-8 checked; T063); `s == "GET"` on a `Str` or `String`; `match s { "GET" => .. }` on a `Str` or `String` |
 | `macro_rules!` | comptime fn over `Tokens`/`Ast(K)` with `quote { $x }` |
