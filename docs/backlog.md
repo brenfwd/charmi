@@ -86,10 +86,9 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   language server offers no completion of `@noescape` inside a `fn` type's parentheses.  A B005 for a function used as a
   promised `fn` type points at the keeping line in the function, not at the coercion that made the promise (review
   2026-11-11, minor); a `const` table of promised `fn`s nothing uses is not checked (nothing calls it).
-- **11m summary pass (D-1720 item 6): +20-40% user CPU on charmc's `check`** (2026-11-11 unit 4: 34.7/38.4 s without
-  the pass vs 51.7/51.9 s with it, -O0 dev builds, load 5-11; the host was too loaded for a clean A/B of unit 4's skip
-  of unread summaries and has no hardware counters).  Next ideas: share the CFG and liveness between a function's
-  summary run and its check run; skip functions whose callers pass no loan-carrying argument.
+- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Next ideas:
+  share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
+  a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
 - **11m phase B blockers (std `@noescape`):** with `@noescape` on `io.Writer.write/write_all`, `io.Reader.read/
   read_exact` and `Hasher.update` (patch: `scratch/11m-b-std.patch` in the 11m-4 worktree), std's own implementations
   break the promise by inference: `Stdout.write` passes `buf` to an extern (`os.write_fd`: every extern argument
