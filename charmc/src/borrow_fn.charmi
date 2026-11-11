@@ -211,14 +211,70 @@ const Opaque = struct {
     len: u32,
 }
 
+/// A function's inferred escape summary (D-1720).  Bit `i` of a mask is the
+/// function's `i`-th parameter.  `result`: a loan entering through it may be
+/// part of the return value.  `stored`: it may be kept beyond the call (stored
+/// in memory reached through a parameter, a static or a pointer the checker
+/// cannot follow, or handed to an extern function or a thread).  A parameter
+/// in neither mask is borrowed for the call only.  `fabricates`: a returned
+/// reference may point to memory the checker cannot trace (made from an
+/// integer or a raw pointer); `result` then holds every reference parameter.
+/// `known` false: no summary (the call keeps the type-based rule).
+pub const Summary = struct {
+    pub known: bool,
+    pub result: u64,
+    pub stored: u64,
+    pub fabricates: bool,
+    /// The parameters whose loans reached a value the checker does not follow
+    /// (an integer address): a caller untracks their arguments too.
+    pub laundered: u64,
+}
+
+/// The summary of a function the summary pass has not reached.
+pub const UNKNOWN_SUMMARY: Summary = Summary {
+    known: false,
+    result: 0,
+    stored: 0,
+    fabricates: false,
+    laundered: 0,
+}
+
+/// A function with more parameters than a mask has bits is not summarised.
+const SUMMARY_PARAMS: usize = 64
+
+/// The mask bit of parameter `i` (beyond the mask: every bit, so a test
+/// against it keeps the type-based rule).
+fn param_bit(i: usize) u64 {
+    if i >= SUMMARY_PARAMS { return 18446744073709551615 }
+    (1 as u64) << (i as u64)
+}
+
 /// One function's borrow check.  It holds no reference: the CIR, types and
 /// diagnostics are passed to each function; it owns the program's
-/// `TypeMemos` while it runs (`check_function` hands them back).
+/// `TypeMemos` and escape summaries while it runs (`check_function` hands
+/// them back).  `summarizing`: the dataflow runs to compute this function's
+/// summary (D-1720) and reports nothing.
 pub const Fc = linear struct {
     pub fid: u32,
     pub f: Function,
     pub alloc: Allocator,
     pub memos: TypeMemos,
+    pub sums: List(Summary),
+    pub summarizing: bool,
+    /// Summary mode: the parameters' pseudo-loans that reached a value the
+    /// checker does not follow (they may be in the result and kept).
+    untracked: List(u32),
+    /// Summary mode: the subset of `untracked` turned into an integer (an
+    /// address that may come back as a reference anywhere: `Summary.laundered`),
+    /// and whether the value being untracked now is such an integer.
+    laundered: List(u32),
+    launder_now: bool,
+    /// Summary mode: the pseudo-loan of a reference made up from memory the
+    /// checker cannot trace (`forges`; an EXTERNAL loan of no parameter, so
+    /// it flows into SINK like a parameter's).  NONE outside summary mode.
+    forged_loan: u32,
+    /// Loans summarised calls kept (`note_kept`).
+    kept: List(Kept),
     loans: List(Loan),
     /// `(block << 32) | inst index` -> loan id.
     loan_at: Map(u64, u32),
@@ -265,12 +321,19 @@ pub const Fc = linear struct {
     /// The `comptime for` errors reported already (D-161).
     unrolled_seen: List(diagnostics.IterKey),
 
-    pub fn init(alloc: Allocator, fid: u32, f: Function, memos: TypeMemos) Fc {
+    pub fn init(alloc: Allocator, fid: u32, f: Function, memos: TypeMemos, sums: List(Summary)) Fc {
         Fc {
             fid: fid,
             f: f,
             alloc: alloc,
             memos: memos,
+            sums: sums,
+            summarizing: false,
+            untracked: List(u32).init(alloc),
+            laundered: List(u32).init(alloc),
+            launder_now: false,
+            forged_loan: NONE,
+            kept: List(Kept).init(alloc),
             loans: List(Loan).init(alloc),
             loan_at: Map(u64, u32).init(alloc),
             local_ref: Map(u32, u32).init(alloc),
@@ -309,13 +372,20 @@ pub const Fc = linear struct {
         }
     }
 
-    /// Releases the checker and hands back the memos.
-    pub fn finish(self: Self) TypeMemos {
+    /// Releases the checker and hands back the memos and summaries.
+    pub fn finish(self: Self) (TypeMemos, List(Summary)) {
         let Fc {
             fid: _,
             f: _,
             alloc: _,
             memos,
+            sums,
+            summarizing: _,
+            untracked,
+            laundered,
+            launder_now: _,
+            forged_loan: _,
+            kept,
             loans,
             loan_at,
             local_ref,
@@ -384,7 +454,10 @@ pub const Fc = linear struct {
         gk_kill.deinit()
         gk_pool.deinit()
         unrolled_seen.deinit()
-        memos
+        untracked.deinit()
+        laundered.deinit()
+        kept.deinit()
+        (memos, sums)
     }
 }
 
@@ -913,6 +986,9 @@ fn write_holds(
             add_hold(h, dest.local, l)?
             note_self_store(k, c, dest, l)?
         }
+        if k.summarizing and stores_outside(k, c, h.as_slice(), base.as_slice())? {
+            escape_loans(k, h, new)?
+        }
         return Ok()
     }
     if dest.proj.len == 0 { return set_holds(h, dest.local, new) }
@@ -966,21 +1042,70 @@ fn transfer_holds(
             defer new.deinit()
             let nl = loan_at(k, block_id, idx)
             rvalue_loans(k, c, ts, h.as_slice(), &a.value, nl, &mut new)?
+            if k.summarizing {
+                let dty = ptype(k, c, ts, a.dest)?
+                k.launder_now = not carries_loans(k, ts, dty)? and not reaches_raw(k, ts, dty)?
+                escape_untracked(k, c, ts, h.as_slice(), &a.value)?
+                k.launder_now = false
+                if forges(k, c, ts, h.as_slice(), &a, new.as_slice())? {
+                    sadd(&mut new, k.forged_loan)?
+                }
+            }
             write_holds(k, c, ts, h, a.dest, new.as_slice())?
             if a.dest.proj.len == 0 { kill_deref_loans(k, h, a.dest.local) }
         },
         Inst.Call(call) => {
+            let sum = callee_summary(k, c, &call)
             var arg_loans = List(u32).init(k.alloc)
             defer arg_loans.deinit()
+            var ai: usize = 0
             for a in c.op_list(call.args) {
-                operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
+                let kept = match sum {
+                    Some(sm) => (sm.stored & param_bit(ai)) != 0,
+                    None => true,
+                }
+                let pi = ai
+                ai = ai +% 1
+                if not kept { continue }
+                if sum.is_none() or k.summarizing {
+                    operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
+                    continue
+                }
+                var one = List(u32).init(k.alloc)
+                errdefer one.deinit()
+                operand_loans(k, c, ts, h.as_slice(), a, &mut one)?
+                // Name the callee only when it keeps the argument without returning it
+                // (`as_slice` both returns and, untracked, keeps its receiver).
+                let returned = match sum {
+                    Some(sm) => (sm.result & param_bit(pi)) != 0,
+                    None => true,
+                }
+                if not returned { note_kept(k, &call, pi, one.as_slice())? }
+                sunion(&mut arg_loans, one.as_slice())?
+                one.deinit()
+            }
+            if k.summarizing {
+                if hands_off(c, &call) { escape_loans(k, h, arg_loans.as_slice())? }
+                untrack_operands(k, c, ts, h.as_slice(), c.op_list(call.args), false)?
+                note_call_laundering(k, c, ts, h.as_slice(), &call, sum)?
+                if call.dest is Some(d) {
+                    let dty = ptype(k, c, ts, d)?
+                    // A raw pointer result (`Buf.at`) may point into any argument.
+                    if reaches_raw(k, ts, dty)? and not carries_loans(k, ts, dty)? {
+                        untrack_operands(k, c, ts, h.as_slice(), c.op_list(call.args), true)?
+                    }
+                }
             }
             var new = List(u32).init(k.alloc)
             defer new.deinit()
             if call.dest is Some(d) {
                 let rty = ptype(k, c, ts, d)?
                 if carries_loans(k, ts, rty)? {
-                    call_result_loans(k, c, ts, h.as_slice(), &call, rty, &mut new)?
+                    call_result_loans(k, c, ts, h.as_slice(), &call, sum, rty, &mut new)?
+                    // A made-up result tied to no argument (`mem.from_raw_parts`).
+                    if k.summarizing and call_fabricates(k, c, &call) and new.len() == 0 {
+                        sadd(&mut new, k.forged_loan)?
+                    }
                 }
             }
             call_stores(k, c, ts, h, &call, arg_loans.as_slice())?
@@ -1018,6 +1143,7 @@ fn call_result_loans(
     ts: &mut Types,
     h: []u64,
     call: &cir.Call,
+    sum: ?Summary,
     rty: TypeId,
     out: &mut List(u32),
 ) Abort!void {
@@ -1030,8 +1156,12 @@ fn call_result_loans(
     var ai: usize = 0
     for a in c.op_list(call.args) {
         let first = ai == 0
+        let returned = match sum {
+            Some(sm) => (sm.result & param_bit(ai)) != 0,
+            None => true,
+        }
         ai = ai +% 1
-        if op_place(a).is_none() { continue }
+        if op_place(a).is_none() or not returned { continue }
         let aty = otype(k, c, ts, a)?
         if not carries_loans(k, ts, aty)? { continue }
         if unfiltered or (is_slot and first) {
@@ -1261,6 +1391,7 @@ fn call_stores_in(
         // `self.held(h, a.place.local)`: the targets, as of before the stores.
         s.tmp.clear()
         held(h.as_slice(), ap.local, &mut s.tmp)?
+        if k.summarizing and s.tmp.len() == 0 { escape_loans(k, h, s.stored.as_slice())? }
         var ti: usize = 0
         while ti < s.tmp.len() {
             let tl = *(s.tmp.get(ti) ?? break)
@@ -1339,6 +1470,9 @@ fn store_into(
         return Ok()
     }
     let target = tloan.place
+    if k.summarizing and stores_outside(k, c, h.as_slice(), &[tl])? {
+        escape_loans(k, h, s.stored.as_slice())?
+    }
     let tty = ptype(k, c, ts, target)?
     if dyn_arg and not view_stores(k, ts, aty, tty)? { return Ok() }
     let shared_only = not tloan.mut_ and
@@ -2019,6 +2153,7 @@ fn check_packed_ref(
     place: Place,
     span0: ?Span,
 ) Abort!void {
+    if k.summarizing { return Ok() }
     let (st, fi) = borrow.packed_field_on(c, ts, &k.f, place)? ?? return Ok()
     let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
     if not first_report(k, "T051", place.local as i64, span)? {
@@ -2647,6 +2782,23 @@ fn report_conflict(
     }
     let lt = ds.text(label)?
     let note = ds.text("the borrow is used later")?
+    if kept_note(k, c, ds, l.id)? is Some(kn) {
+        let notes = [note, kn]
+        return error(
+            k,
+            c,
+            ds,
+            code,
+            place.local as i64,
+            span,
+            msg,
+            lt,
+            Some(l),
+            loan_label,
+            &notes,
+            help,
+        )
+    }
     let notes = [note]
     error(k, c, ds, code, place.local as i64, span, msg, lt, Some(l), loan_label, &notes, help)
 }
@@ -4018,22 +4170,595 @@ fn join_holds(st: []u64, live: []u32, out: &mut List(u64)) Abort!void {
     Ok()
 }
 
-/// Checks function `fid` with the program's memos.
+// -- escape summaries (D-1720) -----------------------------------------------------
+
+/// The summary of `call`'s callee when its body was summarised and its
+/// arguments line up with its parameters (D-1720).
+fn callee_summary(k: &Fc, c: &Cir, call: &cir.Call) ?Summary {
+    let fid = match call.callee {
+        Callee.Fn(f) => f,
+        _ => return None,
+    }
+    let g = c.func(fid) ?? return None
+    if g.thread_spawn.len > 0 { return None }
+    let sm = *(k.sums.get(fid as usize) ?? return None)
+    if not sm.known { return None }
+    if c.params(g).len != c.op_list(call.args).len { return None }
+    Some(sm)
+}
+
+/// The holder `local` may hold a parameter's EXTERNAL pseudo-loan.
+fn holds_external(k: &Fc, h: []u64, local: u32) bool {
+    var i = lower64(h, hkey(local, 0))
+    while i < h.len {
+        let x = *(h.get(i) ?? break)
+        if hlocal(x) != local { break }
+        if is_ext(k, hloan(x)) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+/// A write through a pointer whose loans are `base` reaches memory outside
+/// the frame: the pointer holds no loan the checker can follow (a static, an
+/// address made from an integer or by an intrinsic), a parameter's pseudo-loan,
+/// or a borrow of a place behind a pointer that may point outside.
+fn stores_outside(k: &Fc, c: &Cir, h: []u64, base: []u32) Abort!bool {
+    if base.len == 0 { return Ok(true) }
+    for lid in base {
+        let l = loan(k, lid)?
+        if l.external() { return Ok(true) }
+        if c.has_deref(l.place) and holds_external(k, h, l.place.local) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// Summary mode: the parameters' pseudo-loans among `loans` escape (SINK
+/// holds them; `summarize` reads SINK at the end).
+fn escape_loans(k: &Fc, h: &mut List(u64), loans: []u32) Abort!void {
+    for lid in loans {
+        if is_ext(k, lid) { add_hold(h, SINK, lid)? }
+    }
+    Ok()
+}
+
+/// Summary mode: the parameters' pseudo-loans of `op`'s place join
+/// `k.untracked` when the value read is one the checker does not follow: any
+/// value when `any` (the operand of a cast, a bit cast, an intrinsic or vector
+/// operation), else a raw pointer that carries no loan (how `List.as_slice`
+/// reads `self.buf.ptr`).  Such a parameter may reach the result and be kept
+/// (D-1720: the summary does not trust untracked values).
+fn untrack_operand(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    op: Operand,
+    any: bool,
+) Abort!void {
+    let p = op_place(op) ?? return Ok()
+    untrack_place(k, c, ts, h, p, any)
+}
+
+fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: bool) Abort!void {
+    if not any {
+        let ty = ptype(k, c, ts, p)?
+        if carries_loans(k, ts, ty)? or not reaches_raw(k, ts, ty)? { return Ok() }
+    }
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    held(h, p.local, &mut hl)?
+    for lid in hl.as_slice() {
+        if not is_ext(k, lid) { continue }
+        sadd(&mut k.untracked, lid)?
+        if any and k.launder_now { sadd(&mut k.laundered, lid)? }
+    }
+    hl.deinit()
+    Ok()
+}
+
+fn untrack_operands(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    ops: []Operand,
+    any: bool,
+) Abort!void {
+    for op in ops { untrack_operand(k, c, ts, h, op, any)? }
+    Ok()
+}
+
+/// `untrack_operand` for every value `rv` reads.
+fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rvalue) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => untrack_operand(k, c, ts, h, u.operand, false),
+        Rvalue.BinOp(b) => {
+            untrack_operand(k, c, ts, h, b.lhs, false)?
+            untrack_operand(k, c, ts, h, b.rhs, false)
+        },
+        Rvalue.UnOp(u) => untrack_operand(k, c, ts, h, u.operand, false),
+        Rvalue.Cast(x) => {
+            let to_ref = types.contains_ref(ts, x.to_ty)?
+            untrack_operand(k, c, ts, h, x.operand, not to_ref)
+        },
+        Rvalue.BitCast(x) => untrack_operand(k, c, ts, h, x.operand, true),
+        Rvalue.RawAddr(r) => untrack_place(k, c, ts, h, r.place, true),
+        Rvalue.MakeStruct(m) => untrack_operands(k, c, ts, h, c.op_list(m.fields), false),
+        Rvalue.MakeAggregate(m) => untrack_operands(k, c, ts, h, c.op_list(m.fields), false),
+        Rvalue.RepeatArray(r) => untrack_operand(k, c, ts, h, r.operand, false),
+        Rvalue.MakeSlice(m) => untrack_operand(k, c, ts, h, m.ptr, false),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(pl) => untrack_operand(k, c, ts, h, pl, false),
+            None => Ok(),
+        },
+        Rvalue.IndexRef(x) => untrack_operand(k, c, ts, h, x.ptr, false),
+        Rvalue.TakeElem(t) => untrack_place(k, c, ts, h, t.place, false),
+        Rvalue.MakeView(m) => untrack_operand(k, c, ts, h, m.ref_, false),
+        Rvalue.Upcast(u) => untrack_operand(k, c, ts, h, u.operand, false),
+        Rvalue.Intrinsic(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
+        Rvalue.VectorOp(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
+        _ => Ok(),
+    }
+}
+
+/// A call that may keep its arguments beyond any frame: an extern function or
+/// a `@thread_spawn` function (a thread, a scoped thread or a fiber; D-1720).
+/// A spawn keeps the type-based rule at its call sites too (`callee_summary`).
+fn hands_off(c: &Cir, call: &cir.Call) bool {
+    match call.callee {
+        Callee.Extern(_) => true,
+        Callee.Fn(fid) => match c.func(fid) {
+            Some(g) => g.thread_spawn.len > 0,
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// The parameter index of the EXTERNAL pseudo-loan `lid` (NONE: not one).
+fn ext_param_index(k: &Fc, c: &Cir, lid: u32) Abort!u32 {
+    let l = loan(k, lid)?
+    if not l.external() { return Ok(NONE) }
+    var i: u32 = 0
+    for pid in c.params(&k.f) {
+        if pid == l.param { return Ok(i) }
+        i = i +% 1
+    }
+    Ok(NONE)
+}
+
+fn mask_of(k: &Fc, c: &Cir, loans: []u32) Abort!u64 {
+    var m: u64 = 0
+    for lid in loans {
+        let i = ext_param_index(k, c, lid)?
+        if i != NONE { m = m | param_bit(i as usize) }
+    }
+    Ok(m)
+}
+
+/// Summary mode: the assignment `a` makes a reference to memory the checker
+/// cannot trace: a borrow through a pointer that holds no loan (`&*Buf.at(..)`),
+/// a slice, element or view made from such a pointer, or a cast, bit cast,
+/// intrinsic or vector result of a reference type holding no loan (an address
+/// from an integer).  `new` is the loans the assignment writes.
+fn forges(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, a: &cir.Assign, new: []u32) Abort!bool {
+    let dty = ptype(k, c, ts, a.dest)?
+    if not carries_loans(k, ts, dty)? { return Ok(false) }
+    let untraced = match a.value {
+        Rvalue.Use(u) => match op_place(u.operand) {
+            Some(p) => c.has_deref(p) and not holds_any(h, p.local) and new.len == 0,
+            None => false,
+        },
+        Rvalue.Ref(r) => c.has_deref(r.place) and not holds_any(h, r.place.local),
+        Rvalue.MakeSlice(m) => op_place(m.ptr).is_some() and new.len == 0,
+        Rvalue.IndexRef(x) => op_place(x.ptr).is_some() and new.len == 0,
+        Rvalue.MakeView(m) => op_place(m.ref_).is_some() and new.len == 0,
+        Rvalue.Cast(_) => new.len == 0,
+        Rvalue.BitCast(_) => new.len == 0,
+        Rvalue.Intrinsic(_) => new.len == 0,
+        Rvalue.VectorOp(_) => new.len == 0,
+        _ => false,
+    }
+    Ok(untraced)
+}
+
+/// Summary mode, at a call: an argument the callee's summary launders, or
+/// returns when the result carries no loan (an address laundered through an
+/// integer), is untracked.
+fn note_call_laundering(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    sum: ?Summary,
+) Abort!void {
+    let dest_carries = match call.dest {
+        Some(d) => {
+            let dty = ptype(k, c, ts, d)?
+            carries_loans(k, ts, dty)?
+        },
+        None => false,
+    }
+    var ai: usize = 0
+    for a in c.op_list(call.args) {
+        let bit = param_bit(ai)
+        ai = ai +% 1
+        let p = op_place(a) ?? continue
+        let (returned, laundered) = match sum {
+            Some(sm) => ((sm.result & bit) != 0, (sm.laundered & bit) != 0),
+            None => (false, false),
+        }
+        if laundered or (returned and not dest_carries) {
+            k.launder_now = true
+            untrack_place(k, c, ts, h, p, true)?
+            k.launder_now = false
+        }
+    }
+    Ok()
+}
+
+fn holds_any(h: []u64, local: u32) bool {
+    match h.get(lower64(h, hkey(local, 0))) {
+        Some(x) => hlocal(*x) == local,
+        None => false,
+    }
+}
+
+/// Summary mode: a call whose reference result may be made up (an extern
+/// function, or a callee whose summary `fabricates`).
+fn call_fabricates(k: &Fc, c: &Cir, call: &cir.Call) bool {
+    match call.callee {
+        Callee.Extern(_) => true,
+        Callee.Fn(_) => match callee_summary(k, c, call) {
+            Some(sm) => sm.fabricates,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn has_external(k: &Fc, loans: []u32) bool {
+    for lid in loans {
+        if is_ext(k, lid) { return true }
+    }
+    false
+}
+
+/// The mask of the parameters that carry loans the dataflow does not trace: their
+/// type holds none by `contains_ref` but reaches memory that may (a fiber's
+/// `JoinHandle` carries its closure's loans through a raw pointer, D-400), so
+/// they have no EXTERNAL pseudo-loan to follow.
+fn untraced_params_mask(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    let f = k.f
+    for pid in c.params(&f) {
+        let pty = local_of(k, c, pid)?.ty
+        if not k.ext_loan.contains(&pid) and carries_loans(k, ts, pty)? { m = m | param_bit(i) }
+        i = i +% 1
+    }
+    Ok(m)
+}
+
+/// The mask of every parameter that can hold a reference.
+fn ref_params_mask(k: &Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    for pid in c.params(&k.f) {
+        let pty = local_of(k, c, pid)?.ty
+        if types.contains_ref(ts, pty)? { m = m | param_bit(i) }
+        i = i +% 1
+    }
+    Ok(m)
+}
+
+/// The summary of the function `k` checks: the dataflow of `run` without its
+/// reports; SINK's loans at any block's end are `stored`, the returned
+/// values' loans `result` (D-1720).
+fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!Summary {
+    if (c.params(&k.f).len as usize) > SUMMARY_PARAMS or k.f.blocks.len == 0 {
+        return Ok(UNKNOWN_SUMMARY)
+    }
+    k.summarizing = true
+    make_cfg(k, c)?
+    collect_loans(k, c, ts, ds)?
+    k.forged_loan = u32.try_from(k.loans.len()) ?? return Err(Abort.Internal)
+    let sink = Place { local: SINK, proj: cir.EMPTY }
+    oom(k.loans.push(Loan.new(k.forged_loan, sink, true, None, false, NONE, NONE)))?
+    liveness(k, c)?
+    may_hold(k, c, ts)?
+    var stored: u64 = 0
+    var result: u64 = 0
+    var fabricates = false
+    var forged_stored = false
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        hl.clear()
+        held(outs_of(k, bid) ?? continue, SINK, &mut hl)?
+        stored = stored | mask_of(k, c, hl.as_slice())?
+        if shas(hl.as_slice(), k.forged_loan) { forged_stored = true }
+        let bb = block_of(k, c, bid)?
+        let v = match bb.term {
+            Some(Terminator.Return(r)) => r.value ?? continue,
+            _ => continue,
+        }
+        h.clear()
+        oom(h.extend_from_slice(outs_of(k, bid) ?? continue))?
+        hl.clear()
+        operand_loans(k, c, ts, h.as_slice(), v, &mut hl)?
+        result = result | mask_of(k, c, hl.as_slice())?
+        if shas(hl.as_slice(), k.forged_loan) {
+            // The returned value holds a made-up reference (D-1720).
+            fabricates = true
+            result = result | ref_params_mask(k, c, ts)?
+        }
+    }
+    h.deinit()
+    hl.deinit()
+    let laundered = mask_of(k, c, k.laundered.as_slice())?
+    var untracked = mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
+    // A made-up reference stored outside may point into any parameter.
+    if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
+    Ok(Summary {
+        known: true,
+        result: result | untracked,
+        stored: stored | untracked,
+        fabricates: fabricates,
+        laundered: laundered,
+    })
+}
+
+/// Summarises function `fid` into `sums` (D-1720).
+fn summarize(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    let f = *(c.func(fid) ?? return Err(Abort.Internal))
+    let alloc = memos.alloc
+    let taken = mem.replace(TypeMemos, memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(List(Summary), sums, List(Summary).init(alloc))
+    var k = Fc.init(alloc, fid, f, taken, taken_sums)
+    let r = summarize_in(&mut k, c, ts, ds)
+    let (back, back_sums) = k.finish()
+    let empty = mem.replace(TypeMemos, memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(List(Summary), sums, back_sums)
+    empty_sums.deinit()
+    let sm = r?
+    if sums.get_mut(fid as usize) is Some(x) {
+        *x = sm
+    }
+    Ok()
+}
+
+/// A loan a call kept because the callee's summary says its parameter may be
+/// stored beyond the call (for the note of a later conflict, D-1720).
+const Kept = struct {
+    lid: u32,
+    callee: u32,
+    param: u32,
+}
+
+fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void {
+    let callee = match call.callee {
+        Callee.Fn(f) => f,
+        _ => return Ok(),
+    }
+    let pi = u32.try_from(param) ?? return Ok()
+    for lid in loans {
+        if is_ext(k, lid) { continue }
+        var seen = false
+        for x in k.kept.as_slice() {
+            if x.lid == lid { seen = true }
+        }
+        if not seen { oom(k.kept.push(Kept { lid: lid, callee: callee, param: pi }))? }
+    }
+    Ok()
+}
+
+/// The note "`f` may keep its argument `p` beyond the call" for a conflict
+/// with loan `lid`, when a summarised call kept it (D-1720).
+fn kept_note(k: &Fc, c: &Cir, ds: &mut Diagnostics, lid: u32) Abort!?Text {
+    for x in k.kept.as_slice() {
+        if x.lid != lid { continue }
+        let g = c.func(x.callee) ?? return Ok(None)
+        let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
+        let pname = match c.local(g, pid) {
+            Some(loc) => loc.name,
+            None => None,
+        }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(c.bytes(g.name))?
+        ds.push("` may keep its argument")?
+        if pname is Some(n) {
+            ds.push(" `")?
+            ds.push(c.bytes(n))?
+            ds.push("`")?
+        }
+        ds.push(
+            " beyond the call (its body stores it, or passes it on to a call that may), so the borrow lasts as long as what it was stored in (decisions D-1720)",
+        )?
+        return Ok(Some(ds.since(m)))
+    }
+    Ok(None)
+}
+
+/// One frame of `summary_order`'s depth-first walk: a function and the next of
+/// its direct callees (a run of the callee pool) to visit.
+const Visit = struct {
+    fid: u32,
+    callees: Range,
+    next: u32,
+}
+
+const UNSEEN: u8 = 0
+const ON_PATH: u8 = 1
+const DONE: u8 = 2
+
+/// The direct callees (`Callee.Fn`) of `fid`, appended to `pool`.
+fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
+    let start = u32.try_from(pool.len()) ?? return Err(Abort.Internal)
+    let f = *(c.func(fid) ?? return Err(Abort.Internal))
+    var b: u32 = 0
+    while b < f.blocks.len {
+        let bb = *(c.block(&f, b) ?? return Err(Abort.Internal))
+        b = b +% 1
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) {
+                if call.callee is Callee.Fn(g) { oom(pool.push(g))? }
+            }
+        }
+    }
+    let n = (u32.try_from(pool.len()) ?? return Err(Abort.Internal)) -% start
+    Ok(Range { start: start, len: n })
+}
+
+/// The program's functions callees first (a depth-first postorder over direct
+/// calls); a call back into a function on the current path (recursion) is
+/// summarised before its callee, so it keeps the type-based rule (D-1720).
+fn summary_order(c: &Cir, prog: &cir.Program, alloc: Allocator, out: &mut List(u32)) Abort!void {
+    var mark = List(u8).init(alloc)
+    errdefer mark.deinit()
+    var wanted = List(bool).init(alloc)
+    errdefer wanted.deinit()
+    for _ in c.functions.as_slice() {
+        oom(mark.push(UNSEEN))?
+        oom(wanted.push(false))?
+    }
+    for fid in c.fn_list(prog.functions) {
+        if wanted.get_mut(fid as usize) is Some(w) {
+            *w = true
+        }
+    }
+    var pool = List(u32).init(alloc)
+    errdefer pool.deinit()
+    var stack = List(Visit).init(alloc)
+    errdefer stack.deinit()
+    for root in c.fn_list(prog.functions) {
+        if *(mark.get(root as usize) ?? continue) != UNSEEN { continue }
+        let r0 = direct_callees(c, root, &mut pool)?
+        oom(stack.push(Visit { fid: root, callees: r0, next: 0 }))?
+        if mark.get_mut(root as usize) is Some(m) {
+            *m = ON_PATH
+        }
+        while stack.len() > 0 {
+            let top = stack.len() -% 1
+            let v = *(stack.get(top) ?? break)
+            if v.next >= v.callees.len {
+                let _ = stack.pop()
+                if mark.get_mut(v.fid as usize) is Some(m) {
+                    *m = DONE
+                }
+                oom(out.push(v.fid))?
+                continue
+            }
+            if stack.get_mut(top) is Some(x) {
+                x.next = x.next +% 1
+            }
+            let g = *(pool.get((v.callees.start +% v.next) as usize) ?? return Err(Abort.Internal))
+            let unseen = *(mark.get(g as usize) ?? continue) == UNSEEN
+            let in_prog = *(wanted.get(g as usize) ?? continue)
+            if not unseen or not in_prog { continue }
+            let rg = direct_callees(c, g, &mut pool)?
+            oom(stack.push(Visit { fid: g, callees: rg, next: 0 }))?
+            if mark.get_mut(g as usize) is Some(m) {
+                *m = ON_PATH
+            }
+        }
+    }
+    stack.deinit()
+    pool.deinit()
+    wanted.deinit()
+    mark.deinit()
+    Ok()
+}
+
+/// The summary pass (D-1720): every function of the program, callees first.
+fn summarize_program(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    for _ in c.functions.as_slice() { oom(sums.push(UNKNOWN_SUMMARY))? }
+    var order = List(u32).init(memos.alloc)
+    errdefer order.deinit()
+    summary_order(c, prog, memos.alloc, &mut order)?
+    var pool = List(u32).init(memos.alloc)
+    errdefer pool.deinit()
+    for fid in order.as_slice() {
+        pool.clear()
+        let _ = direct_callees(c, fid, &mut pool)?
+        if not contains_u32(pool.as_slice(), fid) {
+            summarize(c, ts, ds, fid, memos, sums)?
+            continue
+        }
+        // Direct recursion: iterate from the empty summary to a fixpoint (each
+        // round only adds bits, so at most 2 x 64 + 1 rounds).
+        let empty = Summary { known: true, result: 0, stored: 0, fabricates: false, laundered: 0 }
+        if sums.get_mut(fid as usize) is Some(x) {
+            *x = empty
+        }
+        var prev = empty
+        while true {
+            summarize(c, ts, ds, fid, memos, sums)?
+            let now = *(sums.get(fid as usize) ?? return Err(Abort.Internal))
+            let same = now.result == prev.result and
+                now.stored == prev.stored and
+                now.fabricates == prev.fabricates and
+                now.laundered == prev.laundered
+            if not now.known or same { break }
+            prev = now
+        }
+    }
+    pool.deinit()
+    order.deinit()
+    Ok()
+}
+
+/// `x` is in the unsorted `xs`.
+fn contains_u32(xs: []u32, x: u32) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// Checks function `fid` with the program's memos and escape summaries.
 pub fn check_function(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     fid: u32,
     memos: &mut TypeMemos,
+    sums: &mut List(Summary),
 ) Abort!void {
     let f = *(c.func(fid) ?? return Err(Abort.Internal))
     let alloc = memos.alloc
     let taken = mem.replace(TypeMemos, memos, TypeMemos.init(alloc))
-    var k = Fc.init(alloc, fid, f, taken)
+    let taken_sums = mem.replace(List(Summary), sums, List(Summary).init(alloc))
+    var k = Fc.init(alloc, fid, f, taken, taken_sums)
     let r = run(&mut k, c, ts, ds)
-    let back = k.finish()
+    let (back, back_sums) = k.finish()
     let empty = mem.replace(TypeMemos, memos, back)
     empty.deinit()
+    let empty_sums = mem.replace(List(Summary), sums, back_sums)
+    empty_sums.deinit()
     r
 }
 
@@ -4224,8 +4949,9 @@ pub fn check_cached(
     ds: &mut Diagnostics,
     fid: u32,
     memos: &mut TypeMemos,
+    sums: &mut List(Summary),
 ) Abort!void {
-    check_function(c, ts, ds, fid, memos)
+    check_function(c, ts, ds, fid, memos, sums)
 }
 
 // The pre-check's linearity errors as C003 (D-148), the instance notes (D-150).
@@ -4241,7 +4967,9 @@ fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function)
 /// `TypeMemos` for the program (D-288).
 pub fn check_program(c: &Cir, ts: &mut Types, ds: &mut Diagnostics, prog: &cir.Program) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
-    let r = check_program_in(c, ts, ds, prog, &mut memos)
+    var sums = List(Summary).init(ds.alloc())
+    let r = check_program_in(c, ts, ds, prog, &mut memos, &mut sums)
+    sums.deinit()
     memos.deinit()
     r
 }
@@ -4252,14 +4980,16 @@ fn check_program_in(
     ds: &mut Diagnostics,
     prog: &cir.Program,
     memos: &mut TypeMemos,
+    sums: &mut List(Summary),
 ) Abort!void {
+    summarize_program(c, ts, ds, prog, memos, sums)?
     var i: u32 = 0
     while i < prog.prechecks.len {
         let fid = *(c.fn_list(prog.prechecks).get(i as usize) ?? return Err(Abort.Internal))
         let first = ds.len()
         ds.suspend_limit()
         ds.precheck_step(true)
-        let r = check_cached(c, ts, ds, fid, memos)
+        let r = check_cached(c, ts, ds, fid, memos, sums)
         ds.precheck_step(false)
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
         precheck_errors(c, ds, first, &f)?
@@ -4272,7 +5002,7 @@ fn check_program_in(
     while i < prog.functions.len {
         let fid = *(c.fn_list(prog.functions).get(i as usize) ?? return Err(Abort.Internal))
         let first = ds.len()
-        check_cached(c, ts, ds, fid, memos)?
+        check_cached(c, ts, ds, fid, memos, sums)?
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
         note_stored_reference(c, ts, ds, &f, first)?
         if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
