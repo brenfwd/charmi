@@ -315,7 +315,7 @@ export function resolveServer(
 
 /** The status item's note for a bundled server (D-2110). */
 export function bundledNote(bundled: BundledServer): string {
-  return `using bundled charmi ${bundled.version} (WebAssembly, check only); install charmi for full speed and matching diagnostics`;
+  return `using bundled charmi ${bundled.version} (WebAssembly, check only: the Run test and audit lenses need a native charmi); install charmi for full speed and matching diagnostics`;
 }
 
 /** A problem that makes launching pointless, phrased for the user; undefined if none. */

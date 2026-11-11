@@ -286,8 +286,8 @@ async function startClient(): Promise<void> {
   s.client = c;
   c.onDidChangeState((e) => {
     if (e.newState === State.Running && runningBundled !== undefined) {
-      setStatus("$(check) Charmi (bundled)", vscode.LanguageStatusSeverity.Information, bundledNote(runningBundled));
-      void showBundledNotice(runningBundled);
+      setStatus("$(check) Charmi (bundled, check only)", vscode.LanguageStatusSeverity.Information, bundledNote(runningBundled));
+      void showBundledNotice(runningBundled, settings.bundled);
     } else if (e.newState === State.Running) {
       setStatus("$(check) Charmi", vscode.LanguageStatusSeverity.Information, "language server running");
     } else if (e.newState === State.Starting) {
@@ -321,12 +321,15 @@ async function startClient(): Promise<void> {
 }
 
 /** Once per installation: say that the bundled server is in use and why a native charmi is better (D-2110). */
-async function showBundledNotice(bundled: BundledServer): Promise<void> {
+async function showBundledNotice(bundled: BundledServer, mode: BundledMode): Promise<void> {
   if (globalState === undefined || globalState.get<boolean>(BUNDLED_NOTICE_KEY, false)) return;
   await globalState.update(BUNDLED_NOTICE_KEY, true);
+  const why = mode === "always"
+    ? "charmi.server.bundled is \"always\", so"
+    : "no charmi was found (on PATH, in ~/.local/bin or built in the charmi checkout), so";
   const choice = await vscode.window.showInformationMessage(
-    `Charmi: no charmi found on PATH, so the language server is the bundled WebAssembly charmi ${bundled.version}. ` +
-      "Install charmi (or set charmi.server.command) for full speed, diagnostics matching your compiler, and the Run test lenses.",
+    `Charmi: ${why} the language server is the bundled WebAssembly charmi ${bundled.version} (check only). ` +
+      "Install charmi (or set charmi.server.command) for full speed, diagnostics matching your compiler, and the Run test and audit lenses.",
     "Open Settings",
   );
   if (choice === "Open Settings") await vscode.commands.executeCommand("workbench.action.openSettings", "charmi.server");

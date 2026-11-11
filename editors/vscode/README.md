@@ -93,8 +93,21 @@ language of this repository:
 
 ## Install
 
-There is no Marketplace release; build a `.vsix` from this directory and
-install it. Packaging needs [Bun](https://bun.sh) (there is no Node.js
+There is no Marketplace release yet: install a `.vsix`. A prebuilt `.vsix`
+contains everything, including the bundled language server, so it works on a
+machine with no charmi at all (below). Building one needs this repository
+(Bun, uv, and the charmc this checkout builds).
+
+The server is chosen in this order (decisions D-1458, D-2110):
+
+1. `charmi.server.command`, when you set it to anything but `charmi`: used as written, never replaced;
+2. `charmi` (or `charmc`) on `PATH`, then in `~/.local/bin`;
+3. the newest build of the charmi checkout around the workspace (`build/bin/charmi`, `build/dev/charmc`,
+   `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`);
+4. the bundled WebAssembly server, unless `charmi.server.bundled` is `never` or `charmi.server.args` is not the
+   default `["lsp"]` (custom args are meant for a native server).
+
+To build and install a `.vsix`: Packaging needs [Bun](https://bun.sh) (there is no Node.js
 requirement):
 
 ```sh
@@ -136,8 +149,12 @@ about 1.2-1.5x slower than a native `-O2` charmi (decisions D-2110), its
 diagnostics are those of the charmc the `.vsix` was built from (not of the
 compiler you build with), and the *Run test* / audit lenses type `charmc test` /
 `charmc audit` into a terminal, which needs a native charmi. Set
-`charmi.server.bundled` to `never` to turn it off, or `always` to use it even
-when a native charmi is found.
+`charmi.server.bundled` to `never` to turn it off (a missing charmi is then
+reported), or `always` to use it even when a native charmi is found. The
+version in the status item's detail is the commit the `.vsix` was built from;
+compare it with `charmi --version` when diagnostics differ. The host preopens
+the whole file system (the server reads files as you can, like a native one).
+Windows is untested: the host maps only the working directory's drive.
 
 `bun run package` is the supported way to package: it builds
 `dist/extension.js` first and then runs `vsce package --no-dependencies
@@ -148,19 +165,10 @@ is a build output (not committed), there is deliberately no
 not need), and without `--no-dependencies` vsce calls npm to list
 dependencies (vscode-languageclient is bundled, so there are none to ship).
 
-Then open a `.charmi` file. The extension starts the server with
-
-```sh
-charmc lsp      # in ${workspaceFolder}
-```
-
-where `charmc` is found on `PATH`, else in `~/.local/bin`, else as the newest
-build of the charmi checkout around the workspace (`build/dev/charmc` or
-`build/charmc/<hash>/charmc` or `build/chain/head/<hash>/charmc`; decisions D-1458). If none is found, the
-bundled server runs (above); with `charmi.server.bundled: "never"`, or a `.vsix`
-built without one, you get a notification and nothing is launched. An explicit
-`charmi.server.command` is used as written and never replaced by the bundled
-server.
+Then open a `.charmi` file. The extension starts `charmi lsp` in
+`${workspaceFolder}`, found in the order listed under *Install*; with
+`charmi.server.bundled: "never"` (or a `.vsix` built without a bundled server)
+and no charmi found, you get a notification and nothing is launched.
 
 ## Settings
 

@@ -234,7 +234,7 @@ describe("bundled client with a fake server", () => {
       await waitFor("the bundled server running", () => (state.status?.text ?? "").includes("bundled"));
       expect(state.errors).toEqual([]);
       expect(state.output.some((l) => l.includes("starting: ") && l.includes("wasm-host.js") && l.includes("[bundled]"))).toBe(true);
-      expect(state.status!.text).toBe("$(check) Charmi (bundled)");
+      expect(state.status!.text).toBe("$(check) Charmi (bundled, check only)");
       expect(state.status!.detail).toContain("using bundled charmi abcdef01");
       expect(state.status!.detail).toContain("install charmi for full speed and matching diagnostics");
       await waitFor("the one-time notice", () => (state.infos ?? []).length > 0);
