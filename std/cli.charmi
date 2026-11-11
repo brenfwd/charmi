@@ -130,8 +130,11 @@ pub const Error = struct {
     /// One line: `error: --port: `70000` must be 1..65535`.
     pub fn write_to(self: &Self, w: dyn io.Writer) IoError!void {
         match self.kind {
-            .Help => fmt("help requested").write_to(w)?,
+            .Help => fmt("help requested (`write_help` prints it)").write_to(w)?,
             .Unknown => {
+                if self.why == "misplaced" {
+                    return fmt("error: `{}` is an option of the program: write it before `{}`\n", self.name, self.text).write_to(w)
+                }
                 fmt("error: unknown option `{}`", self.name).write_to(w)?
                 if self.hint is Some(h) { fmt(" (did you mean `{}`?)", h).write_to(w)? }
             },
@@ -476,9 +479,18 @@ fn is_switch(comptime F: type) bool {
 // What a value of `V` must look like, for errors and help.
 fn expected(comptime V: type) []u8 {
     comptime if V.kind_of == .Range {
-        comptime { text.fmt("must be {}..{}", (V.MIN, V.MAX)) }
+        // typed bounds: an untyped integer in a tuple is an `i32` (D-003)
+        comptime {
+            let lo: V.child = V.MIN
+            let hi: V.child = V.MAX
+            text.fmt("must be {}..{}", (lo, hi))
+        }
     } else if V.kind_of == .Int {
-        comptime { text.fmt("must be an integer in {}..{}", (V.MIN, V.MAX)) }
+        comptime {
+            let lo: V = V.MIN
+            let hi: V = V.MAX
+            text.fmt("must be an integer in {}..{}", (lo, hi))
+        }
     } else if V.kind_of == .Float {
         "must be a number"
     } else if V == bool {
@@ -944,7 +956,15 @@ fn group(
         comptime if spec(G, f.name).flatten {
             group(f.ty, T, group_prefix(prefix, G, f.name), option_id(base, step, field_index(G, f.name)), step *% GROUP_STEP, S, src, first, end)?
         } else if spec(G, f.name).subcommand {
-            commands(f.ty, S, src, end)?
+            match commands(f.ty, S, src, end) {
+                Ok(c) => c,
+                Err(e) => {
+                    if misplaced(T, &e) {
+                        return Err(Error { kind: Kind.Unknown, name: e.name, text: src.at(end), why: "misplaced", hint: None })
+                    }
+                    return Err(e)
+                },
+            }
         } else if not supported(value_type(f.ty)) {
             @compile_error(text.fmt(
                 "`cli.parse` cannot read `{}.{}: {}`; supported: bool, integers, Range, f32, f64, []u8, enums without payloads, and ?T of those",
@@ -1022,6 +1042,20 @@ fn field_value(
             }
         },
     }
+}
+
+// `e` is an option of the command `T` written after its subcommand's
+// word: said so, instead of "unknown".
+fn misplaced(comptime T: type, e: &Error) bool {
+    if e.kind != Kind.Unknown or byte(e.name, 1) != b'-' { return false }
+    var name = tail(e.name, 2)
+    for k in 0..name.len {
+        if byte(name, k) == b'=' {
+            name = head(name, k)
+            break
+        }
+    }
+    find_long(T, "", 0, 1, name).is_some()
 }
 
 // -- subcommands ---------------------------------------------------------------------------
@@ -1103,7 +1137,8 @@ fn write_help_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoEr
         put(w, "\nCommands:\n")?
         write_commands(T, w)?
         put(w, "\nOptions:\n")?
-        put(w, HELP_ROW)
+        put(w, HELP_ROW)?
+        fmt("\nRun `{} <COMMAND> --help` for a command's options.\n", prog).write_to(w)
     } else {
         comptime if positional_count(T) > 0 {
             put(w, "\nArguments:\n")?
@@ -1125,6 +1160,7 @@ fn write_help_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoEr
             comptime if spec(T, f.name).subcommand {
                 put(w, "\nCommands:\n")?
                 write_commands(f.ty, w)?
+                fmt("\nRun `{} <COMMAND> --help` for a command's options.\n", prog).write_to(w)?
             }
         }
         Ok()
@@ -1151,10 +1187,35 @@ fn usage_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!v
                 put(w, if optional { "]" } else { ">" })?
             } else if spec(T, f.name).subcommand {
                 put(w, " <COMMAND>")?
+            } else if not spec(T, f.name).flatten and required(f.ty, spec(T, f.name)) {
+                fmt(" {} <{}>", shown("", T, f.name), value_name(f.ty, f.name, spec(T, f.name))).write_to(w)?
             }
         }
     }
     put(w, "\n")
+}
+
+// A field with no value unless the command line gives one.
+fn required(comptime F: type, comptime a: arg) bool {
+    comptime if is_option_type(F) or F == bool {
+        false
+    } else {
+        comptime { a.default.is_none() and a.env.is_none() }
+    }
+}
+
+// The name of an option's value in the help: `value_name`, else `N` for
+// a number, else the field's name in capitals.
+fn value_name(comptime F: type, comptime field: []u8, comptime a: arg) []u8 {
+    comptime if a.value_name is Some(_) {
+        comptime { a.value_name ?? "" }
+    } else if value_type(F).kind_of == .Int or value_type(F).kind_of == .Range {
+        "N"
+    } else if value_type(F).kind_of == .Float {
+        "X"
+    } else {
+        upper(field)
+    }
 }
 
 const HELP_ROW = "  -h, --help                  Print help\n"
@@ -1185,7 +1246,7 @@ fn write_doc(comptime F: type, comptime a: arg, w: dyn io.Writer) IoError!void {
     comptime if a.env is Some(_) {
         fmt(" [env: {}]", comptime { a.env ?? "" }).write_to(w)?
     }
-    comptime if not (is_option_type(F) or F == bool or a.default.is_some() or a.env.is_some()) {
+    comptime if required(F, a) and not a.positional {
         put(w, " [required]")?
     }
     put(w, "\n")
@@ -1214,7 +1275,7 @@ fn write_option(comptime F: type, comptime field: []u8, comptime name: []u8, com
     put(w, name)?
     var width: usize = 6 +% name.len
     comptime if not is_switch(F) {
-        let value = comptime { a.value_name ?? upper(field) }
+        let value = value_name(F, field, a)
         fmt(" <{}>", value).write_to(w)?
         width = width +% 3 +% value.len
     }
