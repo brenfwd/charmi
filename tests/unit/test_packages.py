@@ -104,7 +104,8 @@ class CliTests(PackageTestCase):
         self.assertIn("note: `extra` in", proc.stderr)
         proc = charmi0(["build"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(os.path.isfile(os.path.join(self.root, "demo")))  # named after the package
+        # named after the package, in target/dev (12c, D-2019)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "target", "dev", "demo")))
         proc = charmi0(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -247,10 +248,13 @@ class ReviewRegressionTests(PackageTestCase):
             self.assertEqual(proc.returncode, 1, name)
             self.assertEqual(proc.stderr, "charmi.toml:2:1: error[D004]: `package.name` in `charmi.toml` must be "
                                           f"usable as the executable's file name, found `{name}`\n")
-        write_tree(self.root, {"charmi.toml": '[package]\nname = "src"\n'})
+        # the executable goes to target/dev/<name> (12c, D-2019): a directory there is D002
+        write_tree(self.root, {"charmi.toml": '[package]\nname = "out"\n'})
+        os.makedirs(os.path.join(self.root, "target", "dev", "out"))
         proc = charmi0(["build", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[D002]: cannot write the executable `src`: it is a directory", proc.stderr)
+        self.assertIn("error[D002]: cannot write the executable `", proc.stderr)
+        self.assertIn("out`: it is a directory", proc.stderr)
         self.assertNotIn("linking failed", proc.stderr)
         proc = charmi0(["build", "-o", "-x"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
