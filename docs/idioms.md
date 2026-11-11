@@ -395,7 +395,9 @@ a free struct holding a raw handle (`fd: i32`) that must be closed.
 *Write:* make a type linear when dropping it would leak or lose something: heap memory (`List`, `Box`), an OS
 handle, a lock guard, an unanswered request (`linear struct { id: u32 }`, spec 4.5).  Plain data (ids, spans,
 numbers, views) stays free.  A linear type that std containers may destroy declares `pub const DISPOSABLE = true`
-with `deinit(self: Self) void` (spec 4.8).
+with `deinit(self: Self) void` (spec 4.8).  The canonical `deinit` is the one the language server generates
+(D-1861: "Generate `deinit`"): one `let T { a, b: _, c } = self` (free and `&` fields bound to `_`), then the linear
+fields released in reverse declaration order, so a field added later fails to compile until it is released.
 
 *Why:* linearity is a promise to the reader that the value must be handed on or released; on plain data it is
 pure ceremony at every use.

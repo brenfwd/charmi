@@ -1,0 +1,778 @@
+// lsp.actions: code actions (decisions D-1860..D-1862): the quick fixes of
+// the linearity diagnostics and the generators, as `textDocument/codeAction`
+// results.  A fix is the diagnostic's help made executable: it is computed on
+// request from the diagnostic's spans and the document's index, never stored
+// with the diagnostic (D-1860).  Every action is checked before it is offered:
+// the document is analysed again with the action's edits applied, and the
+// action is offered only if that analysis has no error the document did not
+// have already, and (for a quick fix) fewer errors (D-1862).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.NONE
+import diagnostics.Severity
+import lsp.analysis
+import lsp.analysis.Analysis
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.index
+import lsp.index.Index
+import lsp.jsonrpc
+import lsp.server
+import lsp.server.Server
+import std.collections.List
+import std.env.Env
+import std.json.JsonRef
+import std.mem
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? 0xffffffff }
+
+/// What an action is to the editor (the LSP `CodeActionKind`).
+const ActionKind = enum { QuickFix, Generate }
+
+fn kind_name(k: ActionKind) []u8 {
+    match k {
+        ActionKind.QuickFix => "quickfix",
+        ActionKind.Generate => "refactor.rewrite",
+    }
+}
+
+/// One replacement of the document's bytes `[start, end)` by `buf[from..to]`.
+const Edit = struct {
+    start: u32,
+    end: u32,
+    from: usize,
+    to: usize,
+}
+
+/// One action: its title is `buf[title_from..title_to]`, its edits
+/// `edits[first..first + count]`; `diag` is the diagnostic it fixes (NONE:
+/// a generator).
+const Action = struct {
+    kind: ActionKind,
+    title_from: usize,
+    title_to: usize,
+    first: usize,
+    count: usize,
+    diag: u32,
+    preferred: bool,
+}
+
+/// The actions of one request, built before any is checked.
+const Actions = linear struct {
+    buf: List(u8),
+    edits: List(Edit),
+    acts: List(Action),
+
+    fn init(alloc: mem.Allocator) Actions {
+        Actions {
+            buf: List(u8).init(alloc),
+            edits: List(Edit).init(alloc),
+            acts: List(Action).init(alloc)
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Actions { buf, edits, acts } = self
+        buf.deinit()
+        edits.deinit()
+        acts.deinit()
+    }
+
+    fn text(self: &Self, from: usize, to: usize) []u8 { self.buf.as_slice().slice(from, to) ?? "" }
+
+    /// Starts an action titled `title` (its edits follow with `edit`).
+    fn begin(self: &mut Self, kind: ActionKind, title: []u8, diag: u32) Abort!void {
+        let from = self.buf.len()
+        add(&mut self.buf, title)?
+        let a = Action {
+            kind: kind,
+            title_from: from,
+            title_to: self.buf.len(),
+            first: self.edits.len(),
+            count: 0,
+            diag: diag,
+            preferred: false,
+        }
+        oom(self.acts.push(a))
+    }
+
+    /// Adds an edit to the last action begun.
+    fn edit(self: &mut Self, start: u32, end: u32, text: []u8) Abort!void {
+        let from = self.buf.len()
+        add(&mut self.buf, text)?
+        oom(self.edits.push(Edit { start: start, end: end, from: from, to: self.buf.len() }))?
+        let n = self.acts.len()
+        if n > 0 and self.acts.get_mut(n - 1) is Some(a) { a.count = a.count +% 1 }
+        Ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source helpers
+
+/// The source bytes of AST node `node` ("" if it has none).
+fn node_src(an: &Analysis, node: u32) []u8 {
+    if node == NONE { return "" }
+    let sp = an.res.ast.span(ast.NodeId { i: node }) ?? return ""
+    an.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+/// The offset of the first byte of the line holding `off`.
+fn line_start(text: []u8, off: u32) u32 {
+    var i = off as usize
+    if i > text.len { i = text.len }
+    while i > 0 and byte(text, i - 1) != 10 { i = i - 1 }
+    u32_of(i)
+}
+
+/// The leading spaces and tabs of the line holding `off`.
+fn indent_at(text: []u8, off: u32) []u8 {
+    let s = line_start(text, off) as usize
+    var e = s
+    while e < text.len and (byte(text, e) == 32 or byte(text, e) == 9) { e = e +% 1 }
+    text.slice(s, e) ?? ""
+}
+
+/// Whether only spaces and tabs precede `off` on its line.
+fn first_on_line(text: []u8, off: u32) bool {
+    let s = line_start(text, off) as usize
+    var i = s
+    while i < (off as usize) {
+        let c = byte(text, i)
+        if c != 32 and c != 9 { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Types and their release methods
+
+/// The struct or enum def named `name` in the document (NONE: none).
+fn type_def_named(ix: &Index, name: []u8) u32 {
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and
+            x.file == ix.file and
+            eq(ix.name(d), name) {
+            return d
+        }
+        d = d +% 1
+    }
+    NONE
+}
+
+/// The def of the type of value def `d`: sema's link, else the type's name
+/// as written (`T`, `?T`) looked up in the document.
+fn value_type_def(an: &Analysis, ix: &Index, d: u32) u32 {
+    let x = *(ix.def(d) ?? return NONE)
+    if x.ty_def != NONE { return x.ty_def }
+    var w = node_src(an, x.type_node)
+    if w.len > 0 and byte(w, 0) == 63 { w = w.slice(1, w.len) ?? "" }
+    type_def_named(ix, w)
+}
+
+/// Whether method def `m` releases its receiver: `fn name(self: Self) void`
+/// (or the type's own name for `Self`), with no other parameter.
+fn is_release(an: &Analysis, ix: &Index, m: u32, type_name: []u8) bool {
+    let x = *(ix.def(m) ?? return false)
+    if x.kind != index.K_METHOD { return false }
+    let n = *(an.res.ast.get(ast.NodeId { i: x.node }) ?? return false)
+    let f = match n.kind { Kind.FnDecl(f) => f, _ => return false }
+    let ps = an.res.ast.list(f.params)
+    if ps.len != 1 { return false }
+    let pn = *(ps.get(0) ?? return false)
+    let p = *(an.res.ast.get(pn) ?? return false)
+    let pp = match p.kind { Kind.Param(pp) => pp, _ => return false }
+    if not eq(an.res.ast.name(pp.name), "self") { return false }
+    let t = node_src(an, pp.ty.i)
+    if not (eq(t, "Self") or eq(t, type_name)) { return false }
+    match f.ret {
+        Some(r) => eq(node_src(an, r.i), "void"),
+        None => true,
+    }
+}
+
+/// The release methods of type def `t`, `deinit` first, into `out`.
+fn release_methods(an: &Analysis, ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+    out.clear()
+    if t == NONE { return Ok() }
+    var ms = List(u32).init(out.alloc)
+    errdefer ms.deinit()
+    index.members_of(ix, t, &mut ms)?
+    let tn = ix.name(t)
+    for m in ms.as_slice() {
+        if is_release(an, ix, m, tn) and eq(ix.name(m), "deinit") { oom(out.push(m))? }
+    }
+    for m in ms.as_slice() {
+        if is_release(an, ix, m, tn) and not eq(ix.name(m), "deinit") { oom(out.push(m))? }
+    }
+    ms.deinit()
+    Ok()
+}
+
+/// Whether struct def `t` is declared in the document as a `linear struct`.
+fn own_linear_struct(an: &Analysis, ix: &Index, t: u32) bool {
+    let x = *(ix.def(t) ?? return false)
+    if x.kind != index.K_STRUCT or x.file != ix.file { return false }
+    match an.res.ast.get(ast.NodeId { i: struct_node(an, ix, t) }) {
+        Some(n) => match &n.kind {
+            Kind.StructType(s) => s.is_linear and not s.is_union,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The `struct { .. }` node of type def `t` (its initializer without parentheses).
+fn struct_node(an: &Analysis, ix: &Index, t: u32) u32 {
+    let x = *(ix.def(t) ?? return NONE)
+    var v = x.init_node
+    var n: u32 = 0
+    while n < 64 and v != NONE {
+        match an.res.ast.get(ast.NodeId { i: v }) {
+            Some(node) => match &node.kind {
+                Kind.Paren(p) => { v = p.inner.i },
+                _ => return v,
+            },
+            None => return NONE,
+        }
+        n = n +% 1
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Generate `deinit` (D-1861)
+
+fn at(xs: []u32, k: usize) u32 { *(xs.get(k) ?? &NONE) }
+
+fn at_usize(xs: []usize, k: usize) usize { *(xs.get(k) ?? &0) }
+
+fn is_linear_field(ix: &Index, f: u32) bool { match ix.def(f) { Some(x) => x.lin, None => false } }
+
+fn start_of(ix: &Index, d: u32) u32 { match ix.def(d) { Some(x) => x.name_start, None => 0 } }
+
+/// The fields of struct def `t` in declaration order.
+fn fields_of(ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+    var ms = List(u32).init(out.alloc)
+    errdefer ms.deinit()
+    index.members_of(ix, t, &mut ms)?
+    for m in ms.as_slice() {
+        if ix.def(m) is Some(x) and x.kind == index.K_FIELD { oom(out.push(m))? }
+    }
+    ms.deinit()
+    // Insertion sort by position (a handful of fields).
+    var i: usize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 and
+            start_of(ix, at(out.as_slice(), j - 1)) > start_of(ix, at(out.as_slice(), j)) {
+            let _ = out.swap(j - 1, j)
+            j = j - 1
+        }
+        i = i +% 1
+    }
+    Ok()
+}
+
+/// The release call of field def `f` (bound to a local of the same name),
+/// one line into `out`; false when no release is known for its type.
+fn field_release(an: &Analysis, ix: &Index, f: u32, indent: []u8, out: &mut List(u8)) Abort!bool {
+    let x = *(ix.def(f) ?? return Ok(false))
+    let name = ix.name(f)
+    let written = node_src(an, x.type_node)
+    let optional = written.len > 0 and byte(written, 0) == 63
+    let td = value_type_def(an, ix, f)
+    var rel = List(u32).init(out.alloc)
+    errdefer rel.deinit()
+    release_methods(an, ix, td, &mut rel)?
+    // A type the document does not declare (a std container, a generic
+    // parameter's instance): its `deinit`, which the check confirms.
+    let method = match rel.get(0) { Some(m) => ix.name(*m), None => "deinit" }
+    let known = rel.len() > 0 or td == NONE
+    rel.deinit()
+    if not known { return Ok(false) }
+    add(out, indent)?
+    if optional {
+        add(out, "if ")?
+        add(out, name)?
+        add(out, " is Some(v) { v.")?
+        add(out, method)?
+        add(out, "() }\n")?
+    } else {
+        add(out, name)?
+        add(out, ".")?
+        add(out, method)?
+        add(out, "()\n")?
+    }
+    Ok(true)
+}
+
+/// Adds "Generate `deinit`" for linear struct def `t` (no release method
+/// yet): one destructuring of `self`, then the linear fields' releases in
+/// reverse declaration order (D-1861).  `extra` ends the title; `diag` is
+/// the diagnostic the action fixes (NONE: a generator).  False if a field has
+/// no known release.
+fn gen_deinit(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    t: u32,
+    extra: []u8,
+    diag: u32,
+    acts: &mut Actions,
+) Abort!bool {
+    let sn = struct_node(an, ix, t)
+    let sp = an.res.ast.span(ast.NodeId { i: sn }) ?? return Ok(false)
+    if sp.end == 0 or sp.file != an.file { return Ok(false) }
+    let close = sp.end - 1
+    if byte(text, close as usize) != 125 or not first_on_line(text, close) { return Ok(false) }
+    let x = *(ix.def(t) ?? return Ok(false))
+    let ind = indent_at(text, x.start)
+    var fs = List(u32).init(acts.buf.alloc)
+    errdefer fs.deinit()
+    fields_of(ix, t, &mut fs)?
+    var body = List(u8).init(acts.buf.alloc)
+    errdefer body.deinit()
+    var inner = List(u8).init(acts.buf.alloc)
+    errdefer inner.deinit()
+    add(&mut inner, ind)?
+    add(&mut inner, "        ")?
+    add(&mut body, "\n")?
+    add(&mut body, ind)?
+    add(&mut body, "    pub fn deinit(self: Self) void {\n")?
+    add(&mut body, inner.as_slice())?
+    add(&mut body, "let ")?
+    add(&mut body, ix.name(t))?
+    add(&mut body, " { ")?
+    var first = true
+    for f in fs.as_slice() {
+        if not first { add(&mut body, ", ")? }
+        first = false
+        add(&mut body, ix.name(f))?
+        if not is_linear_field(ix, f) { add(&mut body, ": _")? }
+    }
+    add(&mut body, " } = self\n")?
+    var ok = true
+    var k = fs.len()
+    while k > 0 {
+        k = k - 1
+        let f = *(fs.get(k) ?? break)
+        if not is_linear_field(ix, f) { continue }
+        if not field_release(an, ix, f, inner.as_slice(), &mut body)? { ok = false }
+    }
+    add(&mut body, ind)?
+    add(&mut body, "    }\n")?
+    if ok {
+        var title = List(u8).init(acts.buf.alloc)
+        errdefer title.deinit()
+        add(&mut title, "Generate `deinit` for `")?
+        add(&mut title, ix.name(t))?
+        add(&mut title, "`")?
+        add(&mut title, extra)?
+        let kind = if diag == NONE { ActionKind.Generate } else { ActionKind.QuickFix }
+        acts.begin(kind, title.as_slice(), diag)?
+        title.deinit()
+        let at = line_start(text, close)
+        acts.edit(at, at, body.as_slice())?
+    }
+    inner.deinit()
+    body.deinit()
+    fs.deinit()
+    Ok(ok)
+}
+
+/// The linear struct def whose declaration holds `[lo, hi]` and has no
+/// release method (NONE: none).
+fn struct_without_release(an: &Analysis, ix: &Index, lo: u32, hi: u32) Abort!u32 {
+    var d: u32 = 0
+    var found = NONE
+    for x in ix.defs.as_slice() {
+        if x.kind == index.K_STRUCT and x.file == ix.file and x.start <= lo and hi <= x.end {
+            found = d
+        }
+        d = d +% 1
+    }
+    if found == NONE or not own_linear_struct(an, ix, found) { return Ok(NONE) }
+    var rel = List(u32).init(ix.pool.alloc)
+    errdefer rel.deinit()
+    release_methods(an, ix, found, &mut rel)?
+    let has = rel.len() > 0
+    rel.deinit()
+    Ok(if has { NONE } else { found })
+}
+
+// ---------------------------------------------------------------------------
+// L001: "Add `defer x.<release>()`" (D-1861)
+
+/// The local def named by label "`x` created here" of diagnostic `id`
+/// (NONE: none): a `let`, `var` or parameter of the document.
+fn created_local(an: &Analysis, id: u32) Abort!u32 {
+    var labels = List(Label).init(an.ix.pool.alloc)
+    errdefer labels.deinit()
+    an.ds.labels_of(id, &mut labels)?
+    var found = NONE
+    for l in labels.as_slice() {
+        let msg = an.ds.get_text(l.message)
+        if not mem.ends_with(u8, msg, "` created here") { continue }
+        if l.span.file != an.file { continue }
+        var d: u32 = 0
+        for x in an.ix.defs.as_slice() {
+            if (x.kind == index.K_LET or x.kind == index.K_VAR or x.kind == index.K_PARAM) and
+                x.file == an.ix.file and
+                x.name_start == l.span.start {
+                found = d
+            }
+            d = d +% 1
+        }
+    }
+    labels.deinit()
+    Ok(found)
+}
+
+/// The quick fixes of L001 diagnostic `id` about local def `d`: one "Add `defer x.m()`" per
+/// release method `m` of the value's type (`deinit` preferred); for a linear
+/// struct of the document with none, the generated `deinit` and its `defer`
+/// as one action.
+fn l001_fixes(an: &Analysis, text: []u8, id: u32, d: u32, acts: &mut Actions) Abort!void {
+    let ix = &an.ix
+    if d == NONE { return Ok() }
+    let x = *(ix.def(d) ?? return Ok())
+    let name = ix.name(d)
+    let td = value_type_def(an, ix, d)
+    var rel = List(u32).init(acts.buf.alloc)
+    errdefer rel.deinit()
+    release_methods(an, ix, td, &mut rel)?
+    var line = List(u8).init(acts.buf.alloc)
+    errdefer line.deinit()
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    // After the `let` / `var`; for a parameter, first in the function's body.
+    let param = x.kind == index.K_PARAM
+    if param and byte(text, x.vis_from as usize) != 123 { return clean3(rel, line, title) }
+    let at = if param { x.vis_from +% 1 } else { x.end }
+    let ind = indent_at(text, if param { x.vis_from } else { x.start })
+    var generated = false
+    if rel.len() == 0 and td != NONE and own_linear_struct(an, ix, td) {
+        // The type has no release method yet: generate it, and the `defer`.
+        title.clear()
+        add(&mut title, " and add `defer ")?
+        add(&mut title, name)?
+        add(&mut title, ".deinit()`")?
+        generated = gen_deinit(an, ix, text, td, title.as_slice(), id, acts)?
+        if not generated { return clean3(rel, line, title) }
+    }
+    var k: usize = 0
+    let n: usize = if generated or rel.len() == 0 { 1 } else { rel.len() }
+    while k < n {
+        let m = match rel.get(k) { Some(m) => ix.name(*m), None => "deinit" }
+        line.clear()
+        add(&mut line, "\n")?
+        add(&mut line, ind)?
+        if param { add(&mut line, "    ")? }
+        add(&mut line, "defer ")?
+        add(&mut line, name)?
+        add(&mut line, ".")?
+        add(&mut line, m)?
+        add(&mut line, "()")?
+        if not generated {
+            title.clear()
+            add(&mut title, "Add `defer ")?
+            add(&mut title, name)?
+            add(&mut title, ".")?
+            add(&mut title, m)?
+            add(&mut title, "()`")?
+            acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
+        }
+        acts.edit(at, at, line.as_slice())?
+        k = k +% 1
+    }
+    clean3(rel, line, title)
+}
+
+fn clean3(a: List(u32), b: List(u8), c: List(u8)) Abort!void {
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// The check (D-1862)
+
+/// The errors of `an`'s published diagnostics, counted per code.
+fn error_counts(an: &Analysis, out: &mut List(u64)) Abort!void {
+    out.clear()
+    let n = an.ds.len()
+    let upto = if an.upto != 0xffffffff { u32_of(an.upto) } else { n }
+    var i: u32 = 0
+    while i < n and i < upto {
+        let id = an.ds.item(i)
+        i = i +% 1
+        let d = *(an.ds.get(id) ?? continue)
+        if not (d.severity is Severity.Error) { continue }
+        let key = ((d.code[0] as u64) << 24) |
+            ((d.code[1] as u64) << 16) |
+            ((d.code[2] as u64) << 8) |
+            (d.code[3] as u64)
+        var hit = false
+        var j: usize = 0
+        while j +% 1 < out.len() {
+            if *(out.get(j) ?? break) == key {
+                if out.get_mut(j +% 1) is Some(c) { *c = *c +% 1 }
+                hit = true
+                break
+            }
+            j = j +% 2
+        }
+        if not hit {
+            oom(out.push(key))?
+            oom(out.push(1))?
+        }
+    }
+    Ok()
+}
+
+fn count_of(counts: []u64, key: u64) u64 {
+    var j: usize = 0
+    while j +% 1 < counts.len {
+        if *(counts.get(j) ?? break) == key { return *(counts.get(j +% 1) ?? &0) }
+        j = j +% 2
+    }
+    0
+}
+
+fn total(counts: []u64) u64 {
+    var t: u64 = 0
+    var j: usize = 1
+    while j < counts.len {
+        t = t +% *(counts.get(j) ?? break)
+        j = j +% 2
+    }
+    t
+}
+
+/// `text` with action `a`'s edits applied (they do not overlap; insertions
+/// at one offset keep their order).
+fn apply(acts: &Actions, a: &Action, text: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var order = List(usize).init(out.alloc)
+    errdefer order.deinit()
+    for k in a.first..a.first +% a.count { oom(order.push(k))? }
+    var i: usize = 1
+    while i < order.len() {
+        var j = i
+        while j > 0 and
+            edit_start(acts, at_usize(order.as_slice(), j - 1)) >
+                edit_start(acts, at_usize(order.as_slice(), j)) {
+            let _ = order.swap(j - 1, j)
+            j = j - 1
+        }
+        i = i +% 1
+    }
+    var at: u32 = 0
+    for k in order.as_slice() {
+        let e = *(acts.edits.get(k) ?? continue)
+        if e.start >= at { add(out, text.slice(at as usize, e.start as usize) ?? "")? }
+        add(out, acts.text(e.from, e.to))?
+        if e.end > at { at = e.end }
+        if e.start > at { at = e.start }
+    }
+    add(out, text.slice(at as usize, text.len) ?? "")?
+    order.deinit()
+    Ok()
+}
+
+fn edit_start(acts: &Actions, k: usize) u32 {
+    match acts.edits.get(k) { Some(e) => e.start, None => 0 }
+}
+
+/// Whether action `a` keeps the document's errors (and, for a quick fix,
+/// removes at least one): the document re-analysed with its edits.
+fn passes(
+    env: &Env,
+    srv: &Server,
+    i: usize,
+    before: []u64,
+    acts: &Actions,
+    a: &Action,
+    text: []u8,
+) Abort!bool {
+    var edited = List(u8).init(srv.alloc)
+    errdefer edited.deinit()
+    apply(acts, a, text, &mut edited)?
+    var an = Analysis.init(srv.alloc)
+    errdefer an.deinit()
+    server.analyze_text(env, srv, i, edited.as_slice(), &mut an)?
+    var after = List(u64).init(srv.alloc)
+    errdefer after.deinit()
+    error_counts(&an, &mut after)?
+    var ok = true
+    var j: usize = 0
+    let xs = after.as_slice()
+    while j +% 1 < xs.len {
+        let key = *(xs.get(j) ?? break)
+        if *(xs.get(j +% 1) ?? break) > count_of(before, key) { ok = false }
+        j = j +% 2
+    }
+    if a.diag != NONE and total(xs) >= total(before) { ok = false }
+    after.deinit()
+    an.deinit()
+    edited.deinit()
+    Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// The request
+
+fn put_action(
+    an: &Analysis,
+    uri: []u8,
+    path: []u8,
+    li: &LineIndex,
+    text: []u8,
+    acts: &Actions,
+    a: &Action,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"title\":")?
+    jsonrpc.put_str(out, acts.text(a.title_from, a.title_to))?
+    add(out, ",\"kind\":")?
+    jsonrpc.put_str(out, kind_name(a.kind))?
+    if a.diag != NONE {
+        add(out, ",\"diagnostics\":[")?
+        analysis.put_diagnostic(an, a.diag, path, li, text, out)?
+        add(out, "]")?
+    }
+    if a.preferred { add(out, ",\"isPreferred\":true")? }
+    add(out, ",\"edit\":{\"changes\":{")?
+    jsonrpc.put_str(out, uri)?
+    add(out, ":[")?
+    var k = a.first
+    while k < a.first +% a.count {
+        let e = *(acts.edits.get(k) ?? break)
+        if k != a.first { add(out, ",")? }
+        add(out, "{\"range\":")?
+        documents.put_range(li, text, e.start, e.end, out)?
+        add(out, ",\"newText\":")?
+        jsonrpc.put_str(out, acts.text(e.from, e.to))?
+        add(out, "}")?
+        k = k +% 1
+    }
+    add(out, "]}}}")
+}
+
+/// The candidate actions for `[lo, hi]` of document `an`.
+fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let n = an.ds.len()
+    let upto = if an.upto != 0xffffffff { u32_of(an.upto) } else { n }
+    var i: u32 = 0
+    while i < n and i < upto {
+        let id = an.ds.item(i)
+        i = i +% 1
+        let d = *(an.ds.get(id) ?? continue)
+        if not d.has_span or d.span.file != an.file { continue }
+        let code: []u8 = &d.code
+        if not eq(code, "L001") { continue }
+        // Offered at the exit the diagnostic names and on the binding that created the value.
+        let v = created_local(an, id)?
+        let at_exit = d.span.start <= hi and d.span.end >= lo
+        let at_binding = match an.ix.def(v) {
+            Some(x) => x.start <= hi and x.end >= lo,
+            None => false,
+        }
+        if at_exit or at_binding { l001_fixes(an, text, id, v, acts)? }
+    }
+    let t = struct_without_release(an, &an.ix, lo, hi)?
+    if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
+    Ok()
+}
+
+/// The checked actions that fix diagnostic `diag`.
+fn checked_fixes(acts: &Actions, ok: []bool, diag: u32) u32 {
+    var n: u32 = 0
+    var k: usize = 0
+    while k < acts.acts.len() {
+        if acts.acts.get(k) is Some(b) and b.diag == diag and *(ok.get(k) ?? &false) { n = n +% 1 }
+        k = k +% 1
+    }
+    n
+}
+
+/// `textDocument/codeAction` on open document `i` (analysed): the checked
+/// actions as a `CodeAction[]`.
+pub fn on_code_action(
+    env: &Env,
+    srv: &mut Server,
+    i: usize,
+    params: ?JsonRef,
+    out: &mut List(u8),
+) Abort!void {
+    let rng = server.get(params, "range")
+    let lo = match server.offset_of(srv, i, server.get(rng, "start"))? {
+        Some(o) => o,
+        None => return Ok(),
+    }
+    let hi = match server.offset_of(srv, i, server.get(rng, "end"))? {
+        Some(o) => o,
+        None => return Ok(),
+    }
+    let s: &Server = srv
+    let d = s.docs.get(i) ?? return add(out, "[]")
+    let an = match &d.analysis { Some(a) => a, None => return add(out, "[]") }
+    let text = d.text.as_slice()
+    var acts = Actions.init(s.alloc)
+    errdefer acts.deinit()
+    collect(an, text, lo, hi, &mut acts)?
+    var before = List(u64).init(s.alloc)
+    errdefer before.deinit()
+    error_counts(an, &mut before)?
+    // The checked actions; the only fix of its diagnostic is preferred.
+    var ok = List(bool).init(s.alloc)
+    errdefer ok.deinit()
+    var k: usize = 0
+    while k < acts.acts.len() {
+        let a = *(acts.acts.get(k) ?? break)
+        oom(ok.push(passes(env, s, i, before.as_slice(), &acts, &a, text)?))?
+        k = k +% 1
+    }
+    k = 0
+    while k < acts.acts.len() {
+        let a = *(acts.acts.get(k) ?? break)
+        if a.diag != NONE and checked_fixes(&acts, ok.as_slice(), a.diag) == 1 {
+            if acts.acts.get_mut(k) is Some(am) { am.preferred = true }
+        }
+        k = k +% 1
+    }
+    add(out, "[")?
+    var first = true
+    k = 0
+    while k < acts.acts.len() {
+        let a = *(acts.acts.get(k) ?? break)
+        if *(ok.get(k) ?? &false) {
+            if not first { add(out, ",")? }
+            first = false
+            put_action(an, d.uri.as_slice(), d.path.as_slice(), &d.li, text, &acts, &a, out)?
+        }
+        k = k +% 1
+    }
+    add(out, "]")?
+    ok.deinit()
+    before.deinit()
+    acts.deinit()
+    Ok()
+}
