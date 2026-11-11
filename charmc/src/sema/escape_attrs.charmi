@@ -1,0 +1,268 @@
+// sema.escape_attrs: the parameter attributes `@noescape` and `@escapes`
+// (phase 11m, D-1721).  The compiler infers what a function keeps of its
+// arguments (D-1720); these attributes state it where no body is visible (an
+// interface member, called through a `dyn` view) or pin it for a function's
+// callers (a checked promise).  Validated here (T060); the borrow stage checks
+// a body against `@noescape` (B005) and forces `@escapes` into the summary.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.oom
+import hir.FnId
+import ids.TypeId
+import sema.state
+import sema.state.Checker
+import std.collections.List
+import std.mem
+import types
+
+/// The two parameter attributes.
+pub const NOESCAPE: []u8 = "noescape"
+pub const ESCAPES: []u8 = "escapes"
+
+/// The masks of a parameter list: bit `i` is the `i`-th run-time parameter
+/// (`self` included, `comptime` ones skipped).
+pub const Masks = struct {
+    pub noescape: u64,
+    pub escapes: u64,
+}
+
+const NO_MASKS: Masks = Masks { noescape: 0, escapes: 0 }
+
+/// A parameter mask has one bit per run-time parameter; later ones get none.
+const MASK_BITS: u32 = 64
+
+/// One attribute of a parameter: its name and span.
+fn attr_at(a: &ast.Ast, n: NodeId) ?(ast.Attribute, Span) {
+    let x = a.get(n) ?? return None
+    match &x.kind {
+        Kind.Attribute(at) => Some((*at, x.span)),
+        _ => None,
+    }
+}
+
+fn param_at(a: &ast.Ast, n: NodeId) ?ast.Param {
+    let x = a.get(n) ?? return None
+    match &x.kind {
+        Kind.Param(p) => Some(*p),
+        _ => None,
+    }
+}
+
+/// The masks `params` (a range of `Param` nodes) declare, without checking
+/// them: an interface member's promise (`InterfaceMember.noescape`).
+pub fn declared_masks(a: &ast.Ast, params: ast.Range) Masks {
+    var out = NO_MASKS
+    var i: u32 = 0
+    for id in a.list(params) {
+        let p = param_at(a, id) ?? continue
+        if p.is_comptime { continue }
+        if i < MASK_BITS {
+            let bit = (1 as u64) << (i as u64)
+            for an in a.list(p.attrs) {
+                let (at, _) = attr_at(a, an) ?? continue
+                let name = a.name(at.name)
+                if mem.eql(u8, name, NOESCAPE) { out.noescape = out.noescape | bit }
+                if mem.eql(u8, name, ESCAPES) { out.escapes = out.escapes | bit }
+            }
+        }
+        i = i +% 1
+    }
+    out
+}
+
+/// Checks the parameter attributes of `params` (T060): known names, at most
+/// one per parameter, on a run-time parameter, and not on an extern function
+/// (`extern_fn`), whose body the compiler cannot check.
+pub fn check_params(ck: &mut Checker, params: ast.Range, extern_fn: bool) Abort!void {
+    var ps = List(ast.Param).init(ck.alloc)
+    defer ps.deinit()
+    for id in ck.ast.list(params) {
+        if param_at(&ck.ast, id) is Some(p) { oom(ps.push(p))? }
+    }
+    var ats = List(NodeId).init(ck.alloc)
+    defer ats.deinit()
+    for p in ps.as_slice() {
+        ats.clear()
+        oom(ats.extend_from_slice(ck.ast.list(p.attrs)))?
+        var first: ?ast.Attribute = None
+        for an in ats.as_slice() {
+            let (at, span) = attr_at(&ck.ast, an) ?? continue
+            check_attr(ck, at, span, p, extern_fn, first)?
+            if first.is_none() { first = Some(at) }
+        }
+    }
+    Ok()
+}
+
+/// T060 for one attribute `at` of parameter `p` (`first`: an earlier one).
+fn check_attr(
+    ck: &mut Checker,
+    at: ast.Attribute,
+    span: Span,
+    p: ast.Param,
+    extern_fn: bool,
+    first: ?ast.Attribute,
+) Abort!void {
+    let known = mem.eql(u8, ck.ast.name(at.name), NOESCAPE) or mem.eql(u8, ck.ast.name(at.name), ESCAPES)
+    if not known { return unknown_attr(ck, at, span) }
+    if at.args.len > 0 or at.kwargs.len > 0 {
+        return misplaced(ck, at, span, p, "takes no arguments", "write it bare: `@noescape name: T`")
+    }
+    if extern_fn {
+        return misplaced(
+            ck,
+            at,
+            span,
+            p,
+            "cannot be checked on an extern function",
+            "remove it: the compiler cannot see an extern function's body, so a call to it keeps its reference arguments",
+        )
+    }
+    if p.is_comptime {
+        return misplaced(
+            ck,
+            at,
+            span,
+            p,
+            "applies to run-time parameters",
+            "remove it: a `comptime` parameter is a compile-time value, never borrowed",
+        )
+    }
+    let other = first ?? return Ok()
+    misplaced(
+        ck,
+        at,
+        span,
+        p,
+        if other.name.i == at.name.i { "is given twice" } else { "contradicts the other attribute" },
+        "keep one: `@noescape` (the function does not keep the argument) or `@escapes` (it may)",
+    )
+}
+
+/// "unknown parameter attribute `@NAME`".
+fn unknown_attr(ck: &mut Checker, at: ast.Attribute, span: Span) Abort!void {
+    let mk = ck.ds.mark()
+    ck.ds().push("unknown parameter attribute `@")?
+    state.push_sym(ck, at.name)?
+    ck.ds().push("`")?
+    let msg = ck.ds.since(mk)
+    let label = state.txt(ck, "not a parameter attribute")?
+    let help = state.txt(
+        ck,
+        "a parameter takes `@noescape` (the function does not keep the argument beyond the call) or `@escapes` (it may) (spec 4.4, decisions D-1721)",
+    )?
+    let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
+    Ok()
+}
+
+/// "`@noescape` on `p` WHAT".
+fn misplaced(
+    ck: &mut Checker,
+    at: ast.Attribute,
+    span: Span,
+    p: ast.Param,
+    what: []u8,
+    help: []u8,
+) Abort!void {
+    let mk = ck.ds.mark()
+    ck.ds().push("`@")?
+    state.push_sym(ck, at.name)?
+    ck.ds().push("` on `")?
+    state.push_sym(ck, p.name)?
+    ck.ds().push("` ")?
+    ck.ds().push(what)?
+    let msg = ck.ds.since(mk)
+    let label = state.txt(ck, "misplaced parameter attribute")?
+    let mh = ck.ds.mark()
+    ck.ds().push(help)?
+    ck.ds().push(" (spec 4.4, decisions D-1721)")?
+    let h = ck.ds.since(mh)
+    let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(h))?
+    Ok()
+}
+
+/// Checks `d`'s parameter attributes and records them on its HIR function
+/// `hfn` (`noescape` / `escapes`, D-1721).  `generic`: an instance, whose
+/// parameter types come from its arguments: `@noescape x: T` with a `T`
+/// that holds no reference is not an error there.
+pub fn declare(ck: &mut Checker, hfn: FnId, d: &ast.FnDecl, generic: bool) Abort!void {
+    if not has_param_attrs(&ck.ast, d.params) { return Ok() }
+    check_params(ck, d.params, d.is_extern)?
+    if d.is_extern { return Ok() }
+    let masks = declared_masks(&ck.ast, d.params)
+    let h = *(ck.hir.func(hfn) ?? return Err(Abort.Internal))
+    var locals = List(u32).init(ck.alloc)
+    defer locals.deinit()
+    oom(locals.extend_from_slice(ck.hir.ids_of(h.params)))?
+    var ps = List(ast.Param).init(ck.alloc)
+    defer ps.deinit()
+    for id in ck.ast.list(d.params) {
+        if param_at(&ck.ast, id) is Some(p) and not p.is_comptime { oom(ps.push(p))? }
+    }
+    if ps.len() != locals.len() { return Ok() }  // a macro's parameters (D-170)
+    var noescape: u64 = 0
+    var escapes: u64 = 0
+    var i: u32 = 0
+    for p in ps.as_slice() {
+        let bit = if i < MASK_BITS { (1 as u64) << (i as u64) } else { 0 }
+        let l = *(locals.get(i as usize) ?? break)
+        i = i +% 1
+        if bit & (masks.noescape | masks.escapes) == 0 { continue }
+        let ty = (ck.hir.local(l) ?? return Err(Abort.Internal)).ty
+        if not types.contains_ref(ck.ts(), ty)? {
+            if not generic { no_reference(ck, p, ty)? }
+            continue
+        }
+        noescape = noescape | (bit & masks.noescape)
+        escapes = escapes | (bit & masks.escapes)
+    }
+    // Two contradicting attributes (T060 above): neither holds.
+    let both = noescape & escapes
+    match ck.hir().func_mut(hfn) {
+        Some(f) => {
+            f.noescape = noescape & ~both
+            f.escapes = escapes & ~both
+        },
+        None => return Err(Abort.Internal),
+    }
+    Ok()
+}
+
+/// "`@noescape` applies to parameters that can hold a reference; `n: u32`
+/// holds none".
+fn no_reference(ck: &mut Checker, p: ast.Param, ty: TypeId) Abort!void {
+    var ats = List(NodeId).init(ck.alloc)
+    defer ats.deinit()
+    oom(ats.extend_from_slice(ck.ast.list(p.attrs)))?
+    for an in ats.as_slice() {
+        let (at, span) = attr_at(&ck.ast, an) ?? continue
+        let mk = ck.ds.mark()
+        ck.ds().push("`@")?
+        state.push_sym(ck, at.name)?
+        ck.ds().push("` applies to parameters that can hold a reference; `")?
+        state.push_sym(ck, p.name)?
+        ck.ds().push(": ")?
+        state.push_type(ck, ty)?
+        ck.ds().push("` holds none")?
+        let msg = ck.ds.since(mk)
+        let label = state.txt(ck, "nothing to borrow")?
+        let help = state.txt(
+            ck,
+            "remove it: only a reference, a slice, a `dyn` view or a value holding one can be kept borrowed (spec 4.4, decisions D-1721)",
+        )?
+        let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
+    }
+    Ok()
+}
+
+/// Some parameter of `params` has an attribute.
+pub fn has_param_attrs(a: &ast.Ast, params: ast.Range) bool {
+    for id in a.list(params) {
+        if param_at(a, id) is Some(p) and p.attrs.len > 0 { return true }
+    }
+    false
+}

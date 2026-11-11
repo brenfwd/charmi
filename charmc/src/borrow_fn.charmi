@@ -1061,11 +1061,16 @@ fn transfer_holds(
         },
         Inst.Call(call) => {
             let sum = callee_summary(k, c, &call)
+            // A summarised body, else an interface member's `@noescape` promise (D-1721).
+            let keeps = match sum {
+                Some(sm) => Some(sm),
+                None => slot_promise(c, ts, &call),
+            }
             var arg_loans = List(u32).init(k.alloc)
             defer arg_loans.deinit()
             var ai: usize = 0
             for a in c.op_list(call.args) {
-                let kept = match sum {
+                let kept = match keeps {
                     Some(sm) => (sm.stored & param_bit(ai)) != 0,
                     None => true,
                 }
@@ -1106,7 +1111,7 @@ fn transfer_holds(
             if call.dest is Some(d) {
                 let rty = ptype(k, c, ts, d)?
                 if carries_loans(k, ts, rty)? {
-                    call_result_loans(k, c, ts, h.as_slice(), &call, sum, rty, &mut new)?
+                    call_result_loans(k, c, ts, h.as_slice(), &call, keeps, rty, &mut new)?
                     // A made-up result tied to no argument (`mem.from_raw_parts`).
                     if k.summarizing and call_fabricates(k, c, &call) and new.len() == 0 {
                         sadd(&mut new, k.forged_loan)?
@@ -4513,10 +4518,12 @@ fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort
     var untracked = mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
     // A made-up reference stored outside may point into any parameter.
     if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
+    // `@escapes` reserves the right to keep the argument (D-1721).
+    let reserved = k.f.escapes
     Ok(Summary {
         known: true,
-        result: result | untracked,
-        stored: stored | untracked,
+        result: result | untracked | reserved,
+        stored: stored | untracked | reserved,
         fabricates: fabricates,
         laundered: laundered,
     })
@@ -4672,15 +4679,29 @@ fn store_site(
     fid: u32,
     param: u32,
 ) Abort!?StoreSite {
+    store_site_with(c, ts, ds, &mut k.memos, &mut k.sums, fid, param)
+}
+
+/// `store_site` with the program's memos and summaries.
+fn store_site_with(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+    fid: u32,
+    param: u32,
+) Abort!?StoreSite {
     let g = *(c.func(fid) ?? return Ok(None))
-    let memos = mem.replace(TypeMemos, &mut k.memos, TypeMemos.init(k.alloc))
-    let sums = mem.replace(List(Summary), &mut k.sums, List(Summary).init(k.alloc))
-    var sub = Fc.init(k.alloc, fid, g, memos, sums)
+    let alloc = memos.alloc
+    let taken = mem.replace(TypeMemos, memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(List(Summary), sums, List(Summary).init(alloc))
+    var sub = Fc.init(alloc, fid, g, taken, taken_sums)
     let r = store_site_in(&mut sub, c, ts, ds, param)
     let (back, back_sums) = sub.finish()
-    let empty = mem.replace(TypeMemos, &mut k.memos, back)
+    let empty = mem.replace(TypeMemos, memos, back)
     empty.deinit()
-    let empty_sums = mem.replace(List(Summary), &mut k.sums, back_sums)
+    let empty_sums = mem.replace(List(Summary), sums, back_sums)
     empty_sums.deinit()
     r
 }
@@ -4910,6 +4931,172 @@ fn contains_u32(xs: []u32, x: u32) bool {
         if y == x { return true }
     }
     false
+}
+
+// -- boundary promises: `@noescape` / `@escapes` (D-1721) -------------------------
+
+/// The `@noescape` mask of member `name` of interface `iface` (0: none).
+fn member_promise(ts: &Types, iface: TypeId, name: []u8) u64 {
+    let m = ts.member(iface, name) ?? return 0
+    match ts.members.get(m as usize) {
+        Some(mb) => mb.noescape,
+        None => 0,
+    }
+}
+
+/// At a call through a `dyn` view (`Callee.Slot`): the member's `@noescape`
+/// promise as a summary that keeps every other argument (the type-based
+/// rule) and none of the promised ones; None without a promise (D-1721).
+fn slot_promise(c: &Cir, ts: &Types, call: &cir.Call) ?Summary {
+    let vs = match call.callee {
+        Callee.Slot(x) => x,
+        _ => return None,
+    }
+    let promised = member_promise(ts, vs.iface, c.bytes(vs.name))
+    if promised == 0 { return None }
+    Some(Summary {
+        known: true,
+        result: ~promised,
+        stored: ~promised,
+        fabricates: false,
+        laundered: 0,
+    })
+}
+
+/// Where a promise comes from: the function's own parameter attribute, or
+/// the interface member it implements.
+const Promiser = struct {
+    fid: u32,
+    mask: u64,
+    iface: ?TypeId,
+    member: Text,
+}
+
+/// B005: every `@noescape` promise holds.  A function's own promise is
+/// checked against its summary; an interface member's against the summary of
+/// every implementation in a function table (D-1721).
+fn check_promises(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    var todo = List(Promiser).init(memos.alloc)
+    defer todo.deinit()
+    for fid in c.fn_list(prog.functions) {
+        let g = c.func(fid) ?? continue
+        if g.noescape != 0 {
+            oom(todo.push(Promiser { fid: fid, mask: g.noescape, iface: None, member: diagnostics.EMPTY }))?
+        }
+    }
+    for vt in c.vtables.as_slice() {
+        let fns = c.fn_list(vt.methods)
+        let names = c.name_list(vt.method_names)
+        var i: usize = 0
+        while i < fns.len and i < names.len {
+            let fid = fns[i]
+            let name = names[i]
+            i = i +% 1
+            let mask = member_promise(ts, vt.iface, c.bytes(name))
+            if mask == 0 { continue }
+            oom(todo.push(Promiser { fid: fid, mask: mask, iface: Some(vt.iface), member: name }))?
+        }
+    }
+    // One report per (function, parameter): a default method is both.
+    var seen = List(u64).init(memos.alloc)
+    defer seen.deinit()
+    for pr in todo.as_slice() {
+        let sm = *(sums.get(pr.fid as usize) ?? continue)
+        if not sm.known { continue }
+        let broken = pr.mask & (sm.stored | sm.result)
+        var pi: u32 = 0
+        while (pi as usize) < SUMMARY_PARAMS {
+            let bit = param_bit(pi as usize)
+            let key = ((pr.fid as u64) << 32) | (pi as u64)
+            pi = pi +% 1
+            if broken & bit == 0 or contains_u64(seen.as_slice(), key) { continue }
+            oom(seen.push(key))?
+            let kept = sm.stored & bit != 0
+            report_broken_promise(c, ts, ds, memos, sums, pr, pi -% 1, kept)?
+        }
+    }
+    Ok()
+}
+
+fn contains_u64(xs: []u64, x: u64) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// B005 "`Buf.write` promises `@noescape buf`, but stores it here".
+fn report_broken_promise(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+    pr: Promiser,
+    param: u32,
+    kept: bool,
+) Abort!void {
+    let g = *(c.func(pr.fid) ?? return Err(Abort.Internal))
+    let pid = *(c.params(&g).get(param as usize) ?? return Ok())
+    let pname = match c.local(&g, pid) {
+        Some(loc) => loc.name,
+        None => None,
+    }
+    let site = if kept { store_site_with(c, ts, ds, memos, sums, pr.fid, param)? } else { None }
+    let span = match site {
+        Some(st) => Some(st.span),
+        None => if g.name_span.is_some() { g.name_span } else { g.span },
+    }
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` ")?
+    if pr.iface is Some(it) {
+        ds.push("implements `")?
+        push_type(ds, ts, it)?
+        ds.push(".")?
+        ds.push(c.bytes(pr.member))?
+        ds.push("`, which promises")?
+    } else {
+        ds.push("promises")?
+    }
+    ds.push(" `@noescape")?
+    if pname is Some(n) {
+        ds.push(" ")?
+        ds.push(c.bytes(n))?
+    }
+    ds.push("`, but ")?
+    ds.push(if kept { "keeps it beyond the call" } else { "may return it" })?
+    let msg = ds.since(m)
+    let lm = ds.mark()
+    match site {
+        Some(st) => match st.passed_to {
+            Some(h) => {
+                ds.push("passes it to `")?
+                ds.push(c.bytes(h))?
+                ds.push("`, which may keep it")?
+            },
+            None => ds.push("stores it here")?,
+        },
+        None => ds.push(if kept { "keeps the argument" } else { "the result may borrow the argument" })?,
+    }
+    let label = ds.since(lm)
+    let help = ds.text(
+        if pr.iface.is_some() {
+            "copy what the implementation keeps (e.g. `List(u8).from_slice`) instead of keeping the borrow; callers through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+        } else {
+            "copy what the function keeps (e.g. `List(u8).from_slice`), or drop the promise: `@escapes` (or no attribute) lets callers keep the argument borrowed (spec 4.4, decisions D-1721)"
+        },
+    )?
+    let _ = ds.error_full("B005", msg, span, label, &[], &[], Some(help))?
+    Ok()
 }
 
 /// Checks function `fid` with the program's memos and escape summaries.
@@ -5199,6 +5386,7 @@ fn check_program_in(
     sums: &mut List(Summary),
 ) Abort!void {
     summarize_program(c, ts, ds, prog, memos, sums)?
+    check_promises(c, ts, ds, prog, memos, sums)?
     var i: u32 = 0
     while i < prog.prechecks.len {
         let fid = *(c.fn_list(prog.prechecks).get(i as usize) ?? return Err(Abort.Internal))
