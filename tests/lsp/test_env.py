@@ -145,9 +145,14 @@ class StdModuleHoverTest(unittest.TestCase):
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
             # std/env.charmi is module std.env, its imports std.* (D-1961)
             self.assertIn("fn stdout_of(t: &std.io.StdioToken) std.io.Stdout", h)
+            line, ch = find(text, "pub fn stdout(self", 0, 8)
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn("fn stdout(self: &Env) std.io.Stdout", h)
             line, ch = find(text, "pub fn finish", 0, 7)
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
-            self.assertIn("pub fn finish(self: std.env.Env) void", h)  # D-1961, as above
+            # inside its own module a type prints by its short name; other modules' stay qualified
+            self.assertIn("pub fn finish(self: Env) void", h)
+            self.assertNotIn("std.env.Env", h)
         finally:
             c.shutdown_and_exit()
 

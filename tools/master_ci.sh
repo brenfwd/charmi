@@ -57,10 +57,21 @@ fi
 
 # blocking MODE: the lane gates this run waits for -- every gate.sh (MODE run), or all but smoke ones (MODE bisect).
 blocking() {
-    for p in $(pgrep -f '/gate\.sh '); do
-        args=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
-        case "$1:$args" in
-            bisect:*"gate.sh smoke"*) ;;
+    for p in $(pgrep -f '/gate\.sh'); do
+        # a lane gate is a shell running a gate script: argv[1] ends in /gate.sh (a shell whose command text merely
+        # mentions gate.sh does not count)
+        argv1=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 2p)
+        argv2=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 3p)
+        case "$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 1p)" in
+            sh|bash|*/sh|*/bash|dash|*/dash) ;;
+            *) continue ;;
+        esac
+        case "$argv1" in
+            */gate.sh|gate.sh) ;;
+            *) continue ;;
+        esac
+        case "$1:$argv2" in
+            bisect:smoke) ;;
             *) echo "$p" ;;
         esac
     done
