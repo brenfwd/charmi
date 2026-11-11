@@ -179,10 +179,14 @@ fn nanos_of(ns: i64) Nanos {
 // OS clocks, so a scoped thread may borrow it -- a fiber scheduler made in
 // another thread reads its timers through such a `&Clock`.
 pub const Clock = @sync(true) pub(package) destructure linear struct {
-    unused: u8,
+    // A manual clock (D-2120) reads `ns`, which only `advance`, `sleep` and
+    // the fiber scheduler's idle jump move; the real one ignores both fields.
+    manual: bool,
+    ns: u64,
 
     /// Now, on the monotonic clock.
     pub fn now(self: &Self) Instant {
+        if self.manual { return Instant { ns: self.virtual_ns() } }
         let (s, n) = sys.clock_now(sys.CLOCK_MONOTONIC)
         let su = u64.try_from(s) ?? 0
         let nu = u64.try_from(n) ?? 0
@@ -195,10 +199,39 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
         SystemTime { secs: s, nanos: nanos_of(n) }
     }
 
+    // The manual clock's reading (`Acquire`: `advance_to` stores with `Release`).
+    fn virtual_ns(self: &Self) u64 {
+        // SAFETY: `ns` is this clock's own `u64`, which every thread reaches
+        // only through atomic operations once the clock is shared.
+        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.ns as *u64), 1) }
+    }
+
+    /// Moves a manual clock forward by `d` (a real clock is not moved).
+    pub fn advance(self: &Self, d: Duration) void {
+        let now = Instant { ns: self.virtual_ns() }
+        match now.checked_add(d) {
+            Some(at) => self.advance_to(at),
+            None => self.advance_to(Instant { ns: 18446744073709551615 }),
+        }
+    }
+
+    /// Moves a manual clock to `t` if that is later than now (never back).
+    pub fn advance_to(self: &Self, t: Instant) void {
+        if not self.manual { return }
+        if t.ns > self.virtual_ns() {
+            // SAFETY: as in `virtual_ns`.
+            unsafe { sys.atomic_store(u64, @bit_cast(*mut u64, &self.ns as *u64), t.ns, 2) }
+        }
+    }
+
+    /// True for a clock made by `manual_clock`.
+    pub fn is_manual(self: &Self) bool { self.manual }
+
     /// Sleeps for `d` (at once for zero; a duration beyond `time_t`
     /// saturates; resumes with the remaining time after a signal).
     pub fn sleep(self: &Self, d: Duration) void {
         if d.is_zero() { return }
+        if self.manual { return self.advance(d) }
         var req: [2]i64 = [i64.try_from(d.secs) ?? i64.MAX, d.nanos as i64]
         var rem: [2]i64 = [0, 0]
         loop {
@@ -219,6 +252,7 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
     /// a signal does not end it early: Linux sleeps to the absolute
     /// deadline, macOS recomputes what is left after each wake-up).
     pub fn sleep_until(self: &Self, t: Instant) void {
+        if self.manual { return self.advance_to(t) }
         let su = t.ns / NANOS_PER_SEC
         let nu = t.ns % NANOS_PER_SEC
         sys.sleep_until(i64.try_from(su) ?? i64.MAX, i64.try_from(nu) ?? 0)
@@ -226,12 +260,23 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
 }
 
 /// The one clock token (std.env's `from_os` makes it).
-pub(package) fn make_clock() Clock { Clock { unused: 0 } }
+pub(package) fn make_clock() Clock { Clock { manual: false, ns: 0 } }
 
 /// Consumes the clock token (`env.finish()`).
 pub(package) fn retire_clock(c: Clock) void {
-    let Clock { unused: _ } = c
+    let Clock { manual: _, ns: _ } = c
 }
+
+/// A clock a test drives (D-2120): `now` stays where it is until `advance`,
+/// `sleep` (which advances by the duration instead of waiting) or a
+/// `fiber.Scheduler` with nothing left to run (it jumps to its first
+/// timer's deadline) moves it, so a timer's order and expiry do not depend
+/// on how fast the machine runs.  `fiber.Scheduler.init` takes it as it
+/// takes `env.clock()`.
+pub fn manual_clock() Clock { Clock { manual: true, ns: 0 } }
+
+/// Consumes a clock made by `manual_clock`.
+pub fn retire_manual_clock(c: Clock) void { retire_clock(c) }
 
 // -- tests ----------------------------------------------------------------------
 
@@ -282,6 +327,19 @@ test "Instant and SystemTime" {
         ?? return Err(testing.fail("wall add"))
     testing.expect(later.secs == 1 and later.nanos == 500000000)?
     testing.expect(SystemTime.from_parts(0, 1000000000).is_none())?
+}
+
+test "a manual clock moves only when told" {
+    let c = manual_clock()
+    defer retire_manual_clock(c)
+    let t0 = c.now()
+    testing.expect(c.now().saturating_since(t0).is_zero())?
+    c.advance(Duration.from_millis(1500))
+    testing.expect(c.now().saturating_since(t0).as_millis() == 1500)?
+    c.sleep(Duration.from_secs(3600))   // advances, does not wait
+    testing.expect(c.now().saturating_since(t0).secs() == 3601)?
+    c.advance_to(t0)                    // never back
+    testing.expect(c.now().saturating_since(t0).secs() == 3601)?
 }
 
 test "nanos_of clamps out-of-range fields" {

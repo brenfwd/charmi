@@ -22,12 +22,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from tests import compiler
 
-from tests.procs import performance  # noqa: E402
+from tests.procs import run_cpu, performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -51,15 +50,13 @@ def more_descriptors() -> None:
 
 class StressTests(unittest.TestCase):
     @performance
-    def test_stress_under_five_seconds(self):
+    def test_stress_under_five_cpu_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = os.path.join(tmp, "stress")
             r = charmi0(["build", os.path.join(REPO, "tests", "run", "net_stress.charmi"), "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
-            start = time.monotonic()
-            p = subprocess.run([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
-                               preexec_fn=more_descriptors)
-            took = time.monotonic() - start
+            p, took = run_cpu([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                              preexec_fn=more_descriptors)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("fds before == after: true", p.stdout)
             self.assertLess(took, 5.0)

@@ -175,6 +175,14 @@ class LspClient:
         while self._pump(quiet):
             pass
 
+    def sync(self) -> None:
+        """A round trip: the server answers requests in order, so everything it sent before the
+        answer has been read when this returns.  Use it instead of waiting for a quiet window."""
+        try:
+            self.request("charmi/sync")
+        except ResponseError:  # method not found: the answer is all that matters
+            pass
+
     # -- LSP helpers --------------------------------------------------------------
 
     def initialize(self, options: dict | None = None, capabilities: dict | None = None) -> dict:

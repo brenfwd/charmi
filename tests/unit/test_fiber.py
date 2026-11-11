@@ -24,12 +24,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from tests import compiler
 
-from tests.procs import performance  # noqa: E402
+from tests.procs import run_cpu, performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -503,7 +502,7 @@ pub fn main(env: Env) !void {
 
 
 class StressTests(unittest.TestCase):
-    def build_and_run(self, text: str, name: str) -> tuple[str, float]:
+    def build_and_run(self, text: str, name: str) -> tuple[str, float]:  # (stdout, CPU seconds)
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, name + ".charmi")
             with open(src, "w") as f:
@@ -511,9 +510,7 @@ class StressTests(unittest.TestCase):
             exe = os.path.join(d, name)
             r = charmi0(["build", src, "-O2", "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
-            t0 = time.monotonic()
-            out = subprocess.run([exe], capture_output=True, text=True, timeout=60, preexec_fn=more_descriptors)
-            dt = time.monotonic() - t0
+            out, dt = run_cpu([exe], capture_output=True, text=True, timeout=60, preexec_fn=more_descriptors)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stderr, "")
             return out.stdout, dt

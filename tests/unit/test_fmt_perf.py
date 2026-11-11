@@ -9,7 +9,6 @@ import os
 import resource
 import subprocess
 import sys
-import time
 import unittest
 
 from tests import compiler
@@ -21,29 +20,19 @@ TREES = ["std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fm
 
 
 def child_cpu(args: list[str], stdin: str | None = None) -> tuple[float, float, int]:
-    """(child CPU seconds, wall seconds, exit status) of ``charmc fmt ARGS``."""
+    """(child CPU seconds, exit status) of ``charmc fmt ARGS``."""
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    t0 = time.monotonic()
     r = subprocess.run([*compiler.command(), "fmt"] + args, cwd=ROOT, input=stdin, capture_output=True,
                        text=True, env=env, timeout=300)
-    wall = time.monotonic() - t0
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-    return cpu, wall, r.returncode
+    return cpu, r.returncode
 
 
-def best(args: list[str], stdin: str | None = None, wall_clock: bool = False) -> float:
-    out = float("inf")
-    for _ in range(3):
-        cpu, wall, _st = child_cpu(args, stdin)
-        v = cpu
-        if wall_clock:
-            v = wall
-        if v < out:
-            out = v
-    return out
+def best(args: list[str], stdin: str | None = None) -> float:
+    return min(child_cpu(args, stdin)[0] for _ in range(3))
 
 
 def generated(n_fns: int) -> str:
@@ -65,7 +54,7 @@ class PerfTests(unittest.TestCase):
 
 
     def test_stdin_hello_world_starts_fast(self) -> None:
-        self.assertLess(best(["-"], 'pub fn main() i32 { 0 }\n', True), 0.8)
+        self.assertLess(best(["-"], 'pub fn main() i32 { 0 }\n'), 0.8)
 
 
 if __name__ == "__main__":

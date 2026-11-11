@@ -63,26 +63,22 @@ async function until(cond: () => boolean, ms: number): Promise<void> {
 }
 
 const ext = require(path.join(ROOT, "dist", "extension.js"));
-let t0 = Date.now();
 await ext.activate({ subscriptions: [] });
-const activateMs = Date.now() - t0;
-await until(() => pids().length >= 1, 5000);
-await sleep(300);
+// activate() returned while the server still hangs in its handshake: the giving-up message is not out yet
+const stoppedAtActivate = state.output.some((l: string) => l.includes("did not finish starting; stopping it"));
+await until(() => pids().length >= 1, 30000);
 // The restart command and a settings change while the server hangs.
 let restartResolved = false;
 void state.commands.get("charmi.restartServer")!().then(() => (restartResolved = true));
 state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" });
-await until(() => pids().length >= 2 && restartResolved, 15000);
+await until(() => pids().length >= 2 && restartResolved, 30000);
 const pidsAfterRestart = pids().length;
-t0 = Date.now();
 await ext.deactivate();
-const deactivateMs = Date.now() - t0;
-await sleep(2500); // SIGTERM grace
+await until(() => pids().filter(alive).length === 0, 30000); // SIGTERM grace: until every hung server is gone
 const result = {
-  activateMs,
+  stoppedAtActivate,
   pidsAfterRestart,
   restartResolved,
-  deactivateMs,
   alive: pids().filter(alive),
   errors: state.errors,
   output: state.output,

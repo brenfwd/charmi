@@ -115,11 +115,19 @@ const TickResult = struct {
     merged: bool,
 }
 
-// The tick thread: slow (a 5 ms pause per message, so the channel fills),
-// it answers the first `Joined` with two batches -- the second one while
-// the inbox (capacity 1) is still full, so it is handed back and merged.
+// What the threads wait for in place of pauses.  `stage` only grows: SEEN once
+// the net thread saw its connection fiber parked in `fiber.send` (the tick
+// thread takes no message before), MERGED once the tick thread's second batch
+// was handed back (the router reads the inbox only after).  `routed` counts
+// the batches the router delivered.
+const STAGE_SEEN: u32 = 1
+const STAGE_MERGED: u32 = 2
+
+// The tick thread: slow (it takes no message until the net thread has seen the
+// channel full), it answers the first `Joined` with two batches -- the second
+// one while the inbox (capacity 1) is still full, so it is handed back and merged.
 fn tick(
-    clock: &Clock,
+    stage: &Atomic(u32),
     rx: Receiver(ToTick),
     net: InboxSender(ToNet),
     alloc: mem.Allocator,
@@ -128,6 +136,7 @@ fn tick(
     var res = TickResult { packets: 0, bytes: 0, joined: 0, left: 0, stopped: false, merged: false }
     var pending = List(Out).init(alloc)
     var waited: u32 = 0
+    while stage.load(.Acquire) < STAGE_SEEN { thread.yield_now() }
     loop {
         // a batch handed back is retried before each receive (the server's
         // tick retries it each tick)
@@ -164,6 +173,7 @@ fn tick(
                     Err((_, back)) => match back {
                         ToNet.Batch(l) => {
                             res.merged = true
+                            stage.store(STAGE_MERGED, .Release)
                             let none = mem.replace(List(Out), &mut pending, l)
                             none.deinit()
                         },
@@ -175,7 +185,6 @@ fn tick(
                 res.packets = res.packets +% 1
                 res.bytes = res.bytes +% b.len()
                 b.deinit()
-                clock.sleep(Duration.from_millis(1))
             },
             Ok(ToTick.Left(_)) => { res.left = res.left +% 1 },
             Ok(ToTick.Stop) => {
@@ -199,7 +208,7 @@ fn tick(
                 ToNet.Batch(l) => {
                     let none = mem.replace(List(Out), &mut pending, l)
                     none.deinit()
-                    clock.sleep(Duration.from_millis(2))
+                    thread.yield_now()
                 },
                 other => other.deinit(),
             },
@@ -220,15 +229,21 @@ const RouterResult = struct {
     stale: u32,
 }
 
-fn route(rx: InboxReceiver(ToNet), queues: &Mutex(Slab(Queue))) RouterResult {
+fn route(
+    rx: InboxReceiver(ToNet),
+    queues: &Mutex(Slab(Queue)),
+    stage: &Atomic(u32),
+    routed: &Atomic(u32),
+) RouterResult {
     var r = rx
     var res = RouterResult { batches: 0, delivered: 0, stale: 0 }
     // late to read: the tick thread's second batch finds the inbox full
-    fiber.sleep(Duration.from_millis(100))
+    while stage.load(.Acquire) < STAGE_MERGED { fiber.yield_now() }
     loop {
         match r.recv() {
             Ok(ToNet.Batch(b)) => {
                 res.batches = res.batches +% 1
+                let _ = routed.fetch_add(1, .Release)
                 var g = fiber.lock(Slab(Queue), queues)
                 let empty = for o in b.drain() {
                     let Out { to, bytes } = o
@@ -266,6 +281,7 @@ fn connection(
     tick: &Sender(ToTick),
     queues: &Mutex(Slab(Queue)),
     parked: &Atomic(bool),
+    routed: &Atomic(u32),
     alloc: mem.Allocator,
 ) void {
     var g = fiber.lock(Slab(Queue), queues)
@@ -295,7 +311,7 @@ fn connection(
         i += 1
     }
     // wait for the router to have both batches before leaving
-    fiber.sleep(Duration.from_millis(300))
+    while routed.load(.Acquire) < 2 { fiber.yield_now() }
     var g2 = fiber.lock(Slab(Queue), queues)
     match g2.get_mut().remove(id) {
         Some(q) => q.deinit(),
@@ -308,11 +324,14 @@ fn connection(
     }
 }
 
-fn net_thread(clock: &Clock, rx: InboxReceiver(ToNet), tick: Sender(ToTick), alloc: mem.Allocator) (
-    RouterResult,
-    bool,
-    u32,
-) {
+fn net_thread(
+    clock: &Clock,
+    stage: &Atomic(u32),
+    routed: &Atomic(u32),
+    rx: InboxReceiver(ToNet),
+    tick: Sender(ToTick),
+    alloc: mem.Allocator,
+) (RouterResult, bool, u32) {
     let s = match Scheduler.init(heap.page(), clock) {
         Ok(s) => s,
         Err(_) => {
@@ -322,20 +341,19 @@ fn net_thread(clock: &Clock, rx: InboxReceiver(ToNet), tick: Sender(ToTick), all
     }
     let queues = Mutex(Slab(Queue)).init(Slab(Queue).init(alloc))
     let parked = Atomic(bool).init(false)
-    let saw = Atomic(bool).init(false)
-    let conn = s.spawn(65536, fn |&tick, &queues, &parked, alloc| () void {
-        connection(&tick, &queues, &parked, alloc)
+    let conn = s.spawn(65536, fn |&tick, &queues, &parked, routed, alloc| () void {
+        connection(&tick, &queues, &parked, routed, alloc)
     })
     // another fiber keeps running while the connection is parked
-    let other = s.spawn(65536, fn |&parked, &saw| () void {
-        var k: u32 = 0
-        while k < 200 {
-            if parked.load(.Acquire) { saw.store(true, .Release) }
-            fiber.sleep(Duration.from_millis(1))
-            k += 1
-        }
+    let other = s.spawn(65536, fn |&parked, stage| () void {
+        // the connection sets `parked` just before each send and runs on
+        // until one parks, so seeing it set means another fiber ran meanwhile
+        while not parked.load(.Acquire) { fiber.yield_now() }
+        stage.store(STAGE_SEEN, .Release)
     })
-    let router = s.spawn(65536, fn |rx, &queues| () RouterResult { route(rx, &queues) })
+    let router = s.spawn(65536, fn |rx, &queues, stage, routed| () RouterResult {
+        route(rx, &queues, stage, routed)
+    })
     match conn { Ok(h) => h.join(), Err((_, f)) => f() }
     match other { Ok(h) => h.join(), Err((_, f)) => f() }
     let rr = match router {
@@ -366,7 +384,7 @@ fn net_thread(clock: &Clock, rx: InboxReceiver(ToNet), tick: Sender(ToTick), all
     s.close()
     queues.into_inner().deinit()
     parked.deinit()
-    (rr, saw.into_inner(), back_n)
+    (rr, stage.load(.Acquire) >= STAGE_SEEN, back_n)
 }
 
 pub fn main(env: Env) !void {
@@ -391,11 +409,13 @@ pub fn main(env: Env) !void {
     let ntx = inbox.sender()
     let ttx = ch.sender()
     let e = &env
-    let t = sc.spawn(STACK, fn |e, trx, ntx| () TickResult {
-        tick(e.clock(), trx, ntx, e.allocator())
+    let stage = Atomic(u32).init(0)
+    let routed = Atomic(u32).init(0)
+    let t = sc.spawn(STACK, fn |&stage, trx, ntx, e| () TickResult {
+        tick(&stage, trx, ntx, e.allocator())
     })
-    let n = sc.spawn(STACK, fn |e, irx, ttx| () (RouterResult, bool, u32) {
-        net_thread(e.clock(), irx, ttx, e.allocator())
+    let n = sc.spawn(STACK, fn |e, &stage, &routed, irx, ttx| () (RouterResult, bool, u32) {
+        net_thread(e.clock(), &stage, &routed, irx, ttx, e.allocator())
     })
     let (rr, saw, back_n) = match n {
         Ok(h) => h.join(),
@@ -412,6 +432,8 @@ pub fn main(env: Env) !void {
         },
     }
     sc.close()
+    stage.deinit()
+    routed.deinit()
     // what is left in the channel is disposed with it (as the server's
     // main does); the inbox may still hold the Shutdown
     let drained = ch.len().truncate(u32)

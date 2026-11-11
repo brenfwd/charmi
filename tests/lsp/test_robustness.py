@@ -175,9 +175,8 @@ class HugeDelayTest(ServerCase):
         uri = uri_for("delay.charmi")
         self.c.open(uri, "pub fn main() i32 { 0 }\n")
         self.c.change(uri, 2, [{"text": "pub fn main() i32 { 1 }\n"}])
-        time.sleep(0.5)
-        self.assert_alive()  # used to abort: queue.get(timeout=1e10) overflows time_t
-        # A request analyzes the stale document at once.
+        # (used to abort: queue.get(timeout=1e10) overflows time_t.)  A request analyzes the stale
+        # document at once, and its answer shows the server is alive.
         self.assertTrue(self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}))
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
@@ -214,7 +213,7 @@ class ParamsTest(ServerCase):
         with self.assertRaises(ResponseError) as cm:
             self.c.request("textDocument/hover", {"textDocument": "not an object", "position": {}})
         self.assertEqual(cm.exception.code, INVALID_PARAMS)
-        self.c.drain(0.2)
+        self.c.sync()
         self.assertEqual(self.error_logs(), [])  # no tracebacks for bad input
 
     def test_malformed_changes_are_ignored(self):
@@ -231,7 +230,7 @@ class ParamsTest(ServerCase):
         self.assertEqual([s["name"] for s in syms], ["main"])
         hover = self.c.request("textDocument/hover", self.c.pos(uri, 2, 4))
         self.assertIn("x: i32", hover["contents"]["value"])  # text unchanged
-        self.c.drain(0.2)
+        self.c.sync()
         self.assertEqual(self.error_logs(), [])
 
     def test_malformed_initialize_params(self):
@@ -252,10 +251,13 @@ class ShutdownTest(ServerCase):
         self.c.change(uri, 2, [{"text": "pub fn main() i32 { 1 + }\n"}])
         self.assertIsNone(self.c.request("shutdown"))
         before = len(self.c.notifications)
-        self.c.drain(0.8)
-        self.assertEqual(self.c.notifications[before:], [])
         self.c.notify("exit")
         self.assertEqual(self.c.wait_exit(), 0)
+        # Whatever the server sent before it exited is in the pipe: read it to EOF (no quiet window).
+        with self.assertRaises(EOFError):
+            while True:
+                self.c._pump(30)
+        self.assertEqual(self.c.notifications[before:], [])
 
 
 SAVE_DOC = "pub fn f{i}(a: i32) i32 {{\n    let b = a +% {i}\n    b\n}}\n"
@@ -263,11 +265,17 @@ SAVE_DOC = "pub fn f{i}(a: i32) i32 {{\n    let b = a +% {i}\n    b\n}}\n"
 
 class SaveTest(ServerCase):
     def publishes(self) -> list[str]:
-        self.c.drain(0.5)
+        self.c.sync()
         out = [n["params"]["uri"] for n in self.c.notifications
                if n.get("method") == "textDocument/publishDiagnostics"]
         self.c.notifications.clear()
         return out
+
+    def reanalyzed(self, importer: str) -> None:
+        """Waits for the importer's publish, then checks that this was the only one (the server
+        answers in order, so the sync has read everything sent before it)."""
+        self.c.diagnostics_for(importer)
+        self.assertEqual(self.publishes(), [])
 
     def test_save_reanalyzes_only_documents_that_read_files(self):
         plain = [uri_for(f"save{i}.charmi") for i in range(3)]
@@ -275,18 +283,22 @@ class SaveTest(ServerCase):
             self.c.open(u, "".join(SAVE_DOC.format(i=i * 100 + k) for k in range(50)))
         importer = uri_for("importer.charmi")
         self.c.open(importer, "import save0\npub fn main() i32 { 0 }\n")
-        self.publishes()
+        self.c.sync()
+        self.c.notifications.clear()
         # What VS Code sends for a save of save0 with a **/*.charmi watcher.
         self.c.notify("textDocument/didSave", {"textDocument": {"uri": plain[0]}})
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": plain[0], "type": 2}]})
-        self.assertEqual(self.publishes(), [importer])
+        self.reanalyzed(importer)
         # A file that is not open changed on disk: only the importer again.
         self.c.notify("workspace/didChangeWatchedFiles",
                       {"changes": [{"uri": uri_for("closed.charmi"), "type": 2}]})
-        self.assertEqual(self.publishes(), [importer])
-        # Saving the importer itself (unchanged) re-analyzes nothing.
+        self.reanalyzed(importer)
+        # Saving the importer itself (unchanged) re-analyzes nothing: it is followed by a change that
+        # does re-analyze the importer, and the importer is published once, for that change only.
         self.c.notify("textDocument/didSave", {"textDocument": {"uri": importer}})
-        self.assertEqual(self.publishes(), [])
+        self.c.notify("textDocument/didSave", {"textDocument": {"uri": plain[0]}})
+        self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": plain[0], "type": 2}]})
+        self.reanalyzed(importer)
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
 
@@ -407,7 +419,7 @@ class DeepNestingTest(unittest.TestCase):
             self.assertLess(c.server_cpu_time() - t0, 10.0)
             self.assertEqual([d["code"] for d in diags], ["D003"])
             self.assertLess(len(diags[0]["message"]), 10000)
-            c.drain(0.3)
+            c.sync()
             logs = [n["params"]["message"] for n in c.notifications if n.get("method") == "window/logMessage"]
             # (charmi0 logged its Python `RecursionError`; charmc's stack
             # exhaustion has no exception name, only the bounds below.)

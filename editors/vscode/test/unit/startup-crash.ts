@@ -38,6 +38,10 @@ process.on("unhandledRejection", (reason: unknown) => {
 });
 const ext = require(path.join(ROOT, "dist", "extension.js"));
 await ext.activate({ subscriptions: [] });
-await new Promise((r) => setTimeout(r, 800));
+// until the failure and the server stderr are both in the output (a hang is stopped by the caller's timeout)
+const reported = (t: string) => state.output.some((l: string) => l.includes(t));
+while (!(reported("failed to start: the server exited during startup") && reported("error: charmc lsp failed to start"))) {
+  await new Promise((r) => setTimeout(r, 25));
+}
 await ext.deactivate();
 console.log(JSON.stringify({ errors: state.errors, output: state.output, unexpected }));

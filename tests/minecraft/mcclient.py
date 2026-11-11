@@ -676,6 +676,9 @@ def known_packs(packs):
     return out
 
 
+SYNC_PREFIX = b"~sync"  # the chat text of Player.sync()'s sentinel starts with it
+
+
 class Player:
     """A client that logs in (offline unless `online` gives a `join`
     callback), configures and enters play.  `config` records the
@@ -692,6 +695,7 @@ class Player:
         self.feature_flags = None
         self.known_packs = None
         self.keep_alive = True
+        self.sync_token = b"\0"
         self.log = []
         self.res = login_on(self.c, name, secret=secret, join=join)
         self.uuid = self.res.uuid
@@ -757,6 +761,8 @@ class Player:
             if n == "kick_disconnect":
                 self.disconnect, _ = text_of(payload)
                 raise Disconnected(self.disconnect)
+            if n == "system_chat" and SYNC_PREFIX in payload and self.sync_token not in payload:
+                continue  # another player's sync() sentinel: not part of any test's story
             self.log.append(n)
             return n, payload
 
@@ -806,26 +812,45 @@ class Player:
         elif n == "login":
             self.login_play = parse_login_play(payload)
 
-    def drain(self, seconds):
-        """Reads (and handles) everything for `seconds`; the names."""
-        import time
-        end = time.time() + seconds
+    def sync(self):
+        """A round trip through the server: sends a chat message nobody else
+        sends and reads (handling everything) until it comes back.  Packets
+        arrive in the order the server queued them, so the result, [(name,
+        payload)] with the sentinel last, holds everything the server had sent
+        this player for what it had been sent before: "nothing arrives" is
+        checked without waiting a while (CLAUDE.md "No wall-clock tests").
+        Another player's request counts as handled only once that player has
+        synced as well, so `b.sync()` before `a.sync()`."""
+        self.syncs = getattr(self, "syncs", 0) + 1
+        token = SYNC_PREFIX + self.uuid.hex()[:8].encode() + str(self.syncs).encode() + b"."  # unique per player and call
+        self.sync_token = token
+        self.chat(token.decode())
         got = []
-        old = self.c.sock.gettimeout()
-        try:
-            while True:
-                left = end - time.time()
-                if left <= 0:
-                    break
-                self.c.sock.settimeout(left)
-                try:
-                    n, payload = self.recv_play()
-                except socket.timeout:
-                    break
-                self.handle(n, payload)
-                got.append((n, payload))
-        finally:
-            self.c.sock.settimeout(old)
+        while True:
+            n, payload = self.recv_play()
+            self.handle(n, payload)
+            got.append((n, payload))
+            if n == "system_chat" and token in payload:
+                self.sync_token = b"\0"
+                return got
+
+    def wait_for(self, done):
+        """Reads (and handles) packets until `done()` is true; the packets
+        read, [(name, payload)].  The socket's timeout is the only bound."""
+        got = []
+        while not done():
+            n, payload = self.recv_play()
+            self.handle(n, payload)
+            got.append((n, payload))
+        return got
+
+    def collect_until(self, want):
+        """Reads until a packet named `want`; everything read, `want` last."""
+        got = []
+        while not got or got[-1][0] != want:
+            n, payload = self.recv_play()
+            self.handle(n, payload)
+            got.append((n, payload))
         return got
 
     def move(self, x, y, z, on_ground=True):

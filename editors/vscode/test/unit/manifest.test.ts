@@ -103,12 +103,11 @@ describe("language-configuration.json", () => {
       "(".repeat(n) + ")", "{".repeat(n) + "}", "[".repeat(n) + "]", "{" + " ".repeat(n) + "}",
       "({[ ".repeat(n / 4) + ")}]", "\t".repeat(n / 2) + "{" + "\t".repeat(n / 2) + "}",
     ];
-    const t0 = performance.now();
+    // No time bound: a quadratic rule would take minutes here, and bun's test timeout reports that as hung.
     for (const l of lines) {
       inc.test(l);
       dec.test(l);
     }
-    expect(performance.now() - t0).toBeLessThan(200);
     // Same answers as before for the bracket/comment/string cases.
     expect(inc.test("foo({ // {")).toBe(true);
     expect(inc.test("a ( b ) (")).toBe(true);
