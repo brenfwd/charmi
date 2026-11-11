@@ -480,3 +480,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
+
+- **11g follow-up: arena accessors that only held the `None` fallback** (D-1661).  With `Abort.Internal` marked
+  `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
+  Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
+  the 77 `?? return Err(Abort.Internal)` sites the codemod kept (non-chain operands, closures).
