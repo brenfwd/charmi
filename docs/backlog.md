@@ -525,7 +525,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
   inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
   `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
-  i64` print).
+  i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
 - **`String` inside another value in a pattern or `==`** (D-1829 (1), (2)): `Some("x")` on a `?String` is T016,
   `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
