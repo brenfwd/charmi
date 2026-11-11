@@ -25,8 +25,11 @@ import lsp.index.Index
 import lsp.jsonrpc
 import lsp.server
 import lsp.server.Server
+import lsp.server.Verdict
 import std.collections.List
 import std.env.Env
+import std.hash.fxhash.FxHasher
+import std.json
 import std.json.JsonRef
 import std.mem
 
@@ -52,8 +55,12 @@ const LBRACE: u8 = 123
 const RBRACE: u8 = 125
 
 /// At most this many actions are checked per request (each check is one
-/// analysis of the document, D-1862), in document order; the rest are not offered.
+/// analysis of the document, D-1862), in document order; the rest are not
+/// offered.  A verdict the server remembers (D-1863) costs no check.
 const MAX_CHECKED: usize = 4
+
+/// The server remembers at most this many verdicts; a full list starts again.
+const MAX_VERDICTS: usize = 64
 
 /// What an action is to the editor (the LSP `CodeActionKind`).
 const ActionKind = enum { QuickFix, Generate }
@@ -867,8 +874,8 @@ const Reanalyze = struct {
 
 fn analyze_edited(env: &Env, how: &Reanalyze, text: []u8, an: &mut Analysis) Abort!void {
     match how.srv {
-        Some(srv) => server.analyze_text(env, srv, how.doc, text, an),
-        None => analysis.analyze(env, an, how.path, text, None),
+        Some(srv) => server.analyze_text(env, srv, how.doc, text, false, an),
+        None => analysis.diagnose(env, an, how.path, text, None),
     }
 }
 
@@ -882,24 +889,71 @@ fn passes(
     a: &Action,
     text: []u8,
 ) Abort!bool {
-    let alloc = acts.buf.alloc
-    var edited = List(u8).init(alloc)
+    var edited = List(u8).init(acts.buf.alloc)
     errdefer edited.deinit()
     apply(acts, a, text, &mut edited)?
+    let ok = edited_passes(env, acts.buf.alloc, how, before, a.diag != NONE, edited.as_slice())?
+    edited.deinit()
+    Ok(ok)
+}
+
+/// `passes` on the edited text: no error the document did not have, and
+/// fewer errors when the action is a quick fix (`fixes`).
+fn edited_passes(
+    env: &Env,
+    alloc: mem.Allocator,
+    how: &Reanalyze,
+    before: []CodeCount,
+    fixes: bool,
+    edited: []u8,
+) Abort!bool {
     var an = Analysis.init(alloc)
     errdefer an.deinit()
-    analyze_edited(env, how, edited.as_slice(), &mut an)?
+    analyze_edited(env, how, edited, &mut an)?
     var after = List(CodeCount).init(alloc)
     errdefer after.deinit()
     error_counts(&an, &mut after)?
     var ok = true
     let xs = after.as_slice()
     for c in xs { if c.count > count_of(before, c.code) { ok = false } }
-    if a.diag != NONE and total(xs) >= total(before) { ok = false }
+    if fixes and total(xs) >= total(before) { ok = false }
     after.deinit()
     an.deinit()
-    edited.deinit()
     Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// Remembered verdicts (D-1863)
+
+/// What a check of document `i` depends on besides its own edited text: the
+/// open documents' paths, the other documents' texts (the overlay) and the target.
+fn context_key(s: &Server, i: usize) u64 {
+    var h = FxHasher.init()
+    var k: usize = 0
+    for o in s.docs.as_slice() {
+        h.update_u64(k as u64)
+        h.update(o.path.as_slice())
+        if k != i {
+            h.update_u64(o.text.len() as u64)
+            h.update(o.text.as_slice())
+        }
+        k = k +% 1
+    }
+    h.update(s.target.as_slice())
+    h.finish()
+}
+
+fn text_key(context: u64, edited: []u8) u64 {
+    var h = FxHasher.init()
+    h.update_u64(context)
+    h.update(edited)
+    h.finish()
+}
+
+/// The remembered verdict for `key` (None: not checked yet).
+fn recall(xs: []Verdict, key: u64, len: usize) ?bool {
+    for v in xs { if v.key == key and v.len == len { return Some(v.ok) } }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -989,8 +1043,24 @@ fn checked_fixes(acts: &Actions, ok: []bool, diag: u32) u32 {
     n
 }
 
+/// Whether `context.only` (the kinds the client asks for; absent: all) takes
+/// actions of kind `k`: a kind is taken by itself and by its prefixes
+/// (`refactor` takes `refactor.rewrite`).
+fn wanted(only: ?JsonRef, k: ActionKind) bool {
+    let xs = only ?? return true
+    match xs.kind() { json.NodeKind.Array => {}, _ => return true }
+    let name = kind_name(k)
+    var it = xs.items()
+    loop {
+        let x = it.next() ?? break
+        let w = server.str_of(Some(x)) ?? continue
+        if eq(w, name) or (mem.starts_with(u8, name, w) and byte(name, w.len) == 46) { return true }
+    }
+    false
+}
+
 /// `textDocument/codeAction` on open document `i` (analysed): the checked
-/// actions as a `CodeAction[]`.
+/// actions as a `CodeAction[]`; the verdicts of the checks run are remembered.
 pub fn on_code_action(
     env: &Env,
     srv: &mut Server,
@@ -1007,7 +1077,27 @@ pub fn on_code_action(
         Some(o) => o,
         None => return Ok(),
     }
-    let s: &Server = srv
+    let only = server.get(server.get(params, "context"), "only")
+    var fresh = List(Verdict).init(srv.alloc)
+    errdefer fresh.deinit()
+    respond(env, srv, i, lo, hi, only, &mut fresh, out)?
+    srv.remember(fresh.as_slice(), MAX_VERDICTS)?
+    fresh.deinit()
+    Ok()
+}
+
+/// The actions of `[lo, hi]` in document `i` that pass their check, into
+/// `out`; the checks run (not remembered by `s`) into `fresh`.
+fn respond(
+    env: &Env,
+    s: &Server,
+    i: usize,
+    lo: u32,
+    hi: u32,
+    only: ?JsonRef,
+    fresh: &mut List(Verdict),
+    out: &mut List(u8),
+) Abort!void {
     let d = s.docs.get(i) ?? return add(out, "[]")
     let an = match &d.analysis { Some(a) => a, None => return add(out, "[]") }
     let text = d.text.as_slice()
@@ -1019,15 +1109,39 @@ pub fn on_code_action(
     error_counts(an, &mut before)?
     // The checked actions; the only fix of its diagnostic is preferred.
     let how = Reanalyze { srv: Some(s), doc: i, path: "" }
+    let context = context_key(s, i)
+    var edited = List(u8).init(s.alloc)
+    errdefer edited.deinit()
     var ok = List(bool).init(s.alloc)
     errdefer ok.deinit()
+    var checks: usize = 0
     var k: usize = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
-        let checked = k < MAX_CHECKED and passes(env, &how, before.as_slice(), &acts, &a, text)?
-        ok.push(checked)?
         k = k +% 1
+        var pass = false
+        if wanted(only, a.kind) {
+            apply(&acts, &a, text, &mut edited)?
+            let key = text_key(context, edited.as_slice())
+            let len = edited.len()
+            if recall(s.verdicts.as_slice(), key, len) is Some(v) {
+                pass = v
+            } else if checks < MAX_CHECKED {
+                checks = checks +% 1
+                pass = edited_passes(
+                    env,
+                    s.alloc,
+                    &how,
+                    before.as_slice(),
+                    a.diag != NONE,
+                    edited.as_slice(),
+                )?
+                fresh.push(Verdict { key: key, len: len, ok: pass })?
+            }
+        }
+        ok.push(pass)?
     }
+    edited.deinit()
     k = 0
     while k < acts.acts.len() {
         let a = *(acts.acts.get(k) ?? break)
