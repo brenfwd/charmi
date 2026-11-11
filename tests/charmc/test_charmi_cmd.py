@@ -17,6 +17,7 @@ drives the binary in a fresh temporary directory with a private
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -209,6 +210,112 @@ class HelpTests(CharmiTest):
             r = self.charmi(*args)
             self.assertEqual(r.returncode, 0, args)
             self.assertRegex(r.stdout, r"^charmi \d+\.\d+\.\d+ \(edition 2026; charmc [0-9a-f]{12}\)\n$")
+
+
+class StatusAndJsonTests(CharmiTest):
+    """Part 3 (D-2023): status lines, --json, per-command usage, the cache directory, the PATH link."""
+
+    def new_package(self, name: str = "hello") -> str:
+        r = self.charmi("new", name, "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return os.path.join(self.work, name)
+
+    def test_status_lines(self) -> None:
+        pkg = self.new_package()
+        with open(os.path.join(pkg, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write('version = "0.2.0"\n')
+        # piped stderr: no status line, hit or miss (spec 8.7)
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        r = self.charmi("build", "-v", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stderr.splitlines()
+        self.assertEqual(lines[0], "   Compiling hello v0.2.0")
+        self.assertRegex(lines[1], r"^    Finished dev \[-O0\] target/dev/hello in \d+\.\d\ds$")
+        r = self.charmi("build", "-v", cwd=pkg)  # a cache hit: no Compiling
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r"^    Finished dev \[-O0\] target/dev/hello in \d+\.\d\ds\n$")
+        r = self.charmi("run", "--verbose", "-O2", cwd=pkg)
+        self.assertEqual(r.stdout, "Hello, world!\n")
+        self.assertIn("    Finished release [-O2] in ", r.stderr)
+        self.assertTrue(r.stderr.endswith("     Running hello\n"), r.stderr)
+        r = self.charmi("check", "-v", "-q", cwd=pkg)  # -q wins
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        r = self.charmi("check", "-v", "src/main.charmi", cwd=pkg)
+        self.assertRegex(r.stderr, r"^(   Compiling main \(src/main.charmi\)\n)?    Finished check in ")
+
+    def test_json(self) -> None:
+        pkg = self.new_package()
+        r = self.charmi("build", "--json", cwd=pkg)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        events = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(events, [{"type": "artifact", "path": os.path.join(pkg, "target", "dev", "hello")},
+                                  {"type": "finished", "status": "ok", "exit": 0}])
+        with open(os.path.join(pkg, "src", "main.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn bad() i32 { true }\n")
+        r = self.charmi("check", "--json", cwd=pkg)
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
+        events = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 1})
+        d = events[0]
+        self.assertEqual((d["type"], d["level"], d["file"]), ("diagnostic", "error", "src/main.charmi"))
+        self.assertRegex(d["code"], r"^[A-Z]\d{3}$")
+        self.assertIsInstance(d["line"], int)
+        self.assertIsInstance(d["column"], int)
+        self.assertIsInstance(d["labels"], list)
+        self.assertIsInstance(d["notes"], list)
+        self.assertIn("help", d)
+        r = self.charmi("--version", "--json")
+        v = json.loads(r.stdout)
+        self.assertEqual((v["type"], v["edition"]), ("version", "2026"))
+        self.assertRegex(v["compiler"], r"^[0-9a-f]{12}$")
+        r = self.charmi("check", "--json", "--dump-hir", cwd=pkg)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--json` cannot be combined with a dump", r.stderr)
+
+    def test_usage_per_command(self) -> None:
+        r = self.charmi("build", "--frob")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "error: unknown option `--frob`\n\n"
+                                   "usage: charmi build [FILE...] [options]   (`charmc` is the same program)\n"
+                                   "run `charmi help build` for its options\n")
+        r = self.charmi("test", "--frob")
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.endswith("run `charmi help test` for its options\n"), r.stderr)
+        self.assertLess(len(r.stderr.splitlines()), 5)
+        r = self.charmi("run")  # outside a package
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("= help: make one with `charmi new NAME`, or name a file: `charmi run FILE.charmi`", r.stderr)
+        for cmd, first in (("run", "usage: charmi run "), ("check", "usage: charmi check "),
+                           ("test", "usage: charmi test ")):
+            r = self.charmi("help", cmd)
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(r.stdout.startswith(first), r.stdout)
+            self.assertNotIn("--emit-obj PATH (build)", r.stdout)
+        r = self.charmi("check", "--help")
+        self.assertTrue(r.stdout.startswith("usage: charmi check "))
+        r = self.charmi("help", "fetch")
+        self.assertIn("charmi fetch [--offline]", r.stdout)
+        self.assertNotIn("charmc fetch", r.stdout)
+
+    def test_cache_dir_is_charmi(self) -> None:
+        r = self.charmi("cache", "dir")
+        self.assertEqual((r.returncode, r.stdout), (0, os.path.join(self.home, ".cache", "charmi") + "\n"))
+
+    def test_path_link_finds_std(self) -> None:
+        # build/bin/charmi is a symlink to HEAD's charmc (scripts/bootstrap_chain.sh): std is found through it.
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_dir)
+        os.symlink(os.path.realpath(_compiler.command()[0]), os.path.join(bin_dir, "charmi"))
+        pkg = self.new_package()
+        env = dict(os.environ)
+        env.pop("CHARMI_STDLIB", None)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        r = subprocess.run(["charmi", "run"], cwd=pkg, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=TIMEOUT)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "Hello, world!\n", ""))
 
 
 class EditionTests(CharmiTest):

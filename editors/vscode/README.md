@@ -134,7 +134,7 @@ binary's path.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `charmi.server.enable` | `true` | start the language server (highlighting and snippets work without it) |
-| `charmi.server.command` | `"charmc"` | executable; a bare name is looked up on `PATH`, and for `charmc` also in `~/.local/bin` and the checkout's builds |
+| `charmi.server.command` | `"charmi"` | executable; a bare name is looked up on `PATH`, and for `charmi` (or `charmc`, the same program) also in `~/.local/bin` and the checkout's builds (`build/bin/charmi`, ...) |
 | `charmi.server.args` | `["lsp"]` | its arguments |
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
