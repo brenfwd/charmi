@@ -1,27 +1,302 @@
-import pb.addressbook
+// The protobuf example's demo (examples/protobuf/README.md): an address book and a
+// key-value RPC message set, generated from proto/ into src/pb/ by protoc-gen-charmi.
+//
+// Without arguments it builds an address book, encodes it, decodes it back, merges a
+// second encoding into it, shows that unknown fields and unknown enum values survive
+// a round trip, and shows what malformed input reports.
+//
+// For tests/unit/test_protobuf_example.py (interop with Google's Python runtime):
+//   --roundtrip TYPE   decode stdin as TYPE, encode it again to stdout (an error goes
+//                      to stderr, with exit status 1)
+//   --samples          print `TYPE HEX` for every message in `samples`
+
+import pb.addressbook.AddressBook
 import pb.addressbook.Person
+import pb.alltypes.Composite
+import pb.alltypes.Scalars
+import pb.alltypes.Tree
+import pb.kv.Request
+import pb.kv.Response
+import pb.legacy.Record
+import protobuf.errors.DecodeError
+import protobuf.errors.EncodeError
 import protobuf.wire
+import samples
+import std.collections.List
 import std.io
+import std.mem
+import std.mem.Allocator
+import std.process
 import std.str.Str
 import std.str.fmt
 
 pub fn main(env: Env) !void {
     errdefer env.finish()
-    let a = env.allocator()
-    var p = Person.init(a)
-    errdefer p.deinit()
-    p.set_name(Str.lit("Alice"))?
-    p.set_id(150)
-    let bytes = p.encode()?
-    errdefer bytes.deinit()
-    var o = env.stdout()
-    fmt("{} bytes\n", bytes.len()).write_to(dyn io.Writer(&mut o))?
-    let q = Person.decode(wire.Input { data: bytes.as_slice(), alloc: a })?
-    errdefer q.deinit()
-    fmt("{} {}\n", q.name.as_bytes(), q.id).write_to(dyn io.Writer(&mut o))?
-    q.deinit()
-    bytes.deinit()
-    p.deinit()
+    let mode = env.args().get(1) ?? ""
+    var status: u8 = 0
+    if mem.eql(u8, mode, "--roundtrip") {
+        status = roundtrip(&env, env.args().get(2) ?? "")?
+    } else if mem.eql(u8, mode, "--samples") {
+        print_samples(&env)?
+    } else {
+        demo(&env)?
+    }
     env.finish()
+    if status != 0 { process.exit(status) }
     Ok()
 }
+
+// -- the demo -----------------------------------------------------------------------
+
+fn demo(env: &Env) !void {
+    let a = env.allocator()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+
+    // Build, encode, decode.
+    var book = samples.book(a)?
+    errdefer book.deinit()
+    let bytes = book.encode()?
+    errdefer bytes.deinit()
+    fmt("address book: {} people, {} bytes\n", book.people.len(), bytes.len()).write_to(w)?
+    hex(w, bytes.as_slice().slice(0, 24) ?? "")?
+    let back = AddressBook.decode(wire.Input { data: bytes.as_slice(), alloc: a })?
+    errdefer back.deinit()
+    for p in back.people.iter() { show(w, p)? }
+
+    // Encoding is deterministic: the decoded copy encodes to the same bytes.
+    let again = back.encode()?
+    errdefer again.deinit()
+    fmt("re-encoded identically: {}\n", mem.eql(u8, bytes.as_slice(), again.as_slice())).write_to(w)?
+    again.deinit()
+    back.deinit()
+
+    // Two encodings back to back decode as one merged message (protobuf's rule):
+    // the people lists are concatenated.
+    var twice = List(u8).init(a)
+    errdefer twice.deinit()
+    twice.extend_from_slice(bytes.as_slice())?
+    twice.extend_from_slice(bytes.as_slice())?
+    let merged = AddressBook.decode(wire.Input { data: twice.as_slice(), alloc: a })?
+    errdefer merged.deinit()
+    fmt("two encodings concatenated: {} people\n", merged.people.len()).write_to(w)?
+    merged.deinit()
+    twice.deinit()
+    bytes.deinit()
+    book.deinit()
+
+    unknowns(a, w)?
+    rpc(a, w)?
+    malformed(a, w)
+}
+
+// A person on one line, phones on the next.
+fn show(w: dyn io.Writer, p: &Person) !void {
+    fmt("person {} \"{}\" <{}>", p.id, p.name.as_bytes(), p.email.as_bytes()).write_to(w)?
+    if &p.last_updated is Some(t) { fmt(", updated at {}.{:09}", t.seconds, t.nanos).write_to(w)? }
+    w.write_all("\n")?
+    for ph in p.phones.iter() { fmt("  {} ({})\n", ph.number.as_bytes(), ph.type_.proto_name()).write_to(w)? }
+    Ok()
+}
+
+// The first bytes in hex.
+fn hex(w: dyn io.Writer, b: []u8) !void {
+    for (i, x) in b.enumerate() {
+        if i > 0 { w.write_all(" ")? }
+        fmt("{:02x}", x).write_to(w)?
+    }
+    w.write_all(" ...\n")
+}
+
+// Fields and enum values a newer schema added survive a decode and encode by an older
+// one: a `PhoneNumber` with an extra field 9 and a phone type 7 this schema lacks.
+fn unknowns(a: Allocator, w: dyn io.Writer) !void {
+    // number = "1", type = 7, field 9 = 300 (varint).
+    let newer: [8]u8 = [0x0a, 0x01, b'1', 0x10, 0x07, 0x48, 0xac, 0x02]
+    let n = Person.PhoneNumber.decode(wire.Input { data: &newer, alloc: a })?
+    errdefer n.deinit()
+    let kept = n.encode()?
+    errdefer kept.deinit()
+    fmt("unknown field kept: {} bytes, type {}, same bytes back: {}\n", n.unknown.len(), n.type_.to_i32(), mem.eql(u8, &newer, kept.as_slice())).write_to(w)?
+    kept.deinit()
+    n.deinit()
+    Ok()
+}
+
+// The key-value protocol: a request with a oneof, a response with a map.
+fn rpc(a: Allocator, w: dyn io.Writer) !void {
+    let req = samples.put_request(a)?
+    errdefer req.deinit()
+    let wire_bytes = req.encode()?
+    errdefer wire_bytes.deinit()
+    let got = Request.decode(wire.Input { data: wire_bytes.as_slice(), alloc: a })?
+    errdefer got.deinit()
+    fmt("request {}: {} bytes, ", got.id, wire_bytes.len()).write_to(w)?
+    match &got.call {
+        Some(Request.Call.Get(g)) => fmt("get {}\n", g.key.as_bytes()).write_to(w)?,
+        Some(Request.Call.Put(p)) => fmt("put {} ({} bytes, ttl {} s)\n", p.key.as_bytes(), p.value.len(), p.ttl_seconds).write_to(w)?,
+        None => w.write_all("no call\n")?,
+    }
+    got.deinit()
+    wire_bytes.deinit()
+    req.deinit()
+    let resp = samples.response(a)?
+    errdefer resp.deinit()
+    let rb = resp.encode()?
+    errdefer rb.deinit()
+    let back = Response.decode(wire.Input { data: rb.as_slice(), alloc: a })?
+    errdefer back.deinit()
+    let server = match back.metadata.get_str(Str.lit("server")) {
+        Some(v) => v.as_bytes(),
+        None => "?",
+    }
+    fmt("response {}: {}, server {}\n", back.id, back.status.proto_name(), server).write_to(w)?
+    back.deinit()
+    rb.deinit()
+    resp.deinit()
+    Ok()
+}
+
+// What malformed input reports: the field path, the problem and the byte offset.
+fn malformed(a: Allocator, w: dyn io.Writer) !void {
+    // A person whose second phone's number is not UTF-8.
+    let bad_utf8: [14]u8 = [0x0a, 0x0c, 0x22, 0x02, 0x0a, 0x00, 0x22, 0x04, 0x0a, 0x02, 0xc3, 0x28, 0x10, 0x01]
+    report(a, w, &bad_utf8)?
+    // A length that runs past the end.
+    let truncated: [4]u8 = [0x0a, 0x05, 0x0a, 0x01]
+    report(a, w, &truncated)?
+    // A group (wire type 3) where a person's id should be.
+    let group: [4]u8 = [0x0a, 0x02, 0x13, 0x14]
+    report(a, w, &group)?
+    // An eleven-byte varint.
+    let long: [14]u8 = [0x0a, 0x0c, 0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    report(a, w, &long)
+}
+
+fn report(a: Allocator, w: dyn io.Writer, data: []u8) !void {
+    match AddressBook.decode(wire.Input { data, alloc: a }) {
+        Ok(b) => {
+            b.deinit()
+            w.write_all("decoded (unexpectedly)\n")
+        },
+        Err(e) => fmt("error: {}\n", e).write_to(w),
+    }
+}
+
+// -- interop modes ------------------------------------------------------------------
+
+/// Why a round trip failed.
+const Failure = enum {
+    Decode(DecodeError),
+    Encode(EncodeError),
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match self {
+            .Decode(e) => e.format(w),
+            .Encode(e) => e.format(w),
+        }
+    }
+}
+
+fn decode_failed(e: DecodeError) Failure { .Decode(e) }
+
+fn encode_failed(e: EncodeError) Failure { .Encode(e) }
+
+// Decodes `input` as an `M` and encodes it again.
+fn again(comptime M: type, input: wire.Input) Failure!List(u8) {
+    let m = M.decode(input).map_err(decode_failed)?
+    let out = m.encode()
+    m.deinit()
+    out.map_err(encode_failed)
+}
+
+// `--roundtrip TYPE`: the exit status.
+fn roundtrip(env: &Env, name: []u8) !u8 {
+    let a = env.allocator()
+    var input = List(u8).init(a)
+    errdefer input.deinit()
+    var sin = env.stdin()
+    let _ = io.read_to_end(io.Stdin, &mut sin, &mut input)?
+    let i = wire.Input { data: input.as_slice(), alloc: a }
+    let r = if mem.eql(u8, name, "Person") {
+        again(Person, i)
+    } else if mem.eql(u8, name, "AddressBook") {
+        again(AddressBook, i)
+    } else if mem.eql(u8, name, "Scalars") {
+        again(Scalars, i)
+    } else if mem.eql(u8, name, "Composite") {
+        again(Composite, i)
+    } else if mem.eql(u8, name, "Tree") {
+        again(Tree, i)
+    } else if mem.eql(u8, name, "Request") {
+        again(Request, i)
+    } else if mem.eql(u8, name, "Response") {
+        again(Response, i)
+    } else if mem.eql(u8, name, "Record") {
+        again(Record, i)
+    } else {
+        input.deinit()
+        var err = env.stderr()
+        fmt("unknown type {}\n", name).write_to(dyn io.Writer(&mut err))?
+        return Ok(2)
+    }
+    input.deinit()
+    match r {
+        Ok(bytes) => {
+            var o = env.stdout()
+            let written = o.write_all(bytes.as_slice())
+            bytes.deinit()
+            written?
+            Ok(0)
+        },
+        Err(e) => {
+            var err = env.stderr()
+            fmt("{}\n", e).write_to(dyn io.Writer(&mut err))?
+            Ok(1)
+        },
+    }
+}
+
+// `--samples`: `TYPE HEX` lines.
+fn print_samples(env: &Env) !void {
+    let a = env.allocator()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    sample(AddressBook, w, "AddressBook", samples.book(a)?)?
+    sample(Scalars, w, "Scalars", samples.scalars(a)?)?
+    sample(Composite, w, "Composite", samples.composite(a)?)?
+    sample(Tree, w, "Tree", samples.tree(a, 4)?)?
+    sample(Request, w, "Request", samples.put_request(a)?)?
+    sample(Response, w, "Response", samples.response(a)?)?
+    sample(Record, w, "Record", samples.record(a)?)
+}
+
+// Prints `name` and the encoding of `m`, and releases `m`.
+fn sample(comptime M: type, w: dyn io.Writer, name: []u8, m: M) !void {
+    let encoded = m.encode()
+    m.deinit()
+    let bytes = encoded?
+    errdefer bytes.deinit()
+    fmt("{} ", name).write_to(w)?
+    for x in bytes.as_slice() { fmt("{:02x}", x).write_to(w)? }
+    w.write_all("\n")?
+    bytes.deinit()
+    Ok()
+}
+
+// expect-output:
+// address book: 2 people, 96 bytes
+// 0a 49 0a 05 41 6c 69 63 65 10 96 01 1a 11 61 6c 69 63 65 40 65 78 61 6d ...
+// person 150 "Alice" <alice@example.com>, updated at 1700000000.000000005
+//   +1-555-0100 (PHONE_TYPE_MOBILE)
+//   +1-555-0199 (PHONE_TYPE_WORK)
+// person -2 "Björn" <>
+// re-encoded identically: true
+// two encodings concatenated: 4 people
+// unknown field kept: 3 bytes, type 7, same bytes back: true
+// request 7: 18 bytes, put color (3 bytes, ttl 60 s)
+// response 7: STATUS_NOT_FOUND, server charmi
+// error: tutorial.AddressBook.people.phones.number: invalid UTF-8 in a string field at byte 10
+// error: tutorial.AddressBook.people: length exceeds the input or the size limit at byte 1
+// error: tutorial.AddressBook.people: groups are not supported at byte 2
+// error: tutorial.AddressBook.people.id: varint longer than 10 bytes at byte 13
