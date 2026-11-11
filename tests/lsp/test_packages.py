@@ -724,7 +724,8 @@ class DependencyPackageTest(unittest.TestCase):
                       {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
         self.assertEqual(self.c.diagnostics_for(main), [])
         with open(os.path.join(self.tmp, "ws/deps/util/charmi.toml"), "w", encoding="utf-8") as f:
-            f.write('[package]\nname = "util"\n')
+            # (a missing version is 0.0.0 since D-2020; a package that depends on itself is D008)
+            f.write('[package]\nname = "util"\nversion = "1.0.0"\n\n[dependencies]\nutil = { path = "." }\n')
         self.c.notify("workspace/didChangeWatchedFiles",
                       {"changes": [{"uri": self.uri("ws/deps/util/charmi.toml"), "type": 2}]})
         diags = self.c.diagnostics_for(main)

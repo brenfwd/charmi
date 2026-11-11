@@ -95,6 +95,7 @@ function acceptable(k: LexToken, t: TmToken): boolean {
         "storage.modifier.inline.",
         "storage.modifier.destructure.",
         "keyword.operator.is.",
+        "storage.type.distinct.", // `distinct` is a contextual keyword (D-1700)
       );
     case "int":
       return lastIs(t, "constant.numeric.integer.", "entity.name.type.numeric.");
