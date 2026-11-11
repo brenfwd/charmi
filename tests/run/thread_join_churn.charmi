@@ -1,0 +1,99 @@
+// Spawn / join churn (decisions D-2006): 3,000 short scoped threads in
+// rounds of 16 and 1,000 plain spawns each joined at once.  On macOS
+// libpthread still runs on a thread's stack after `pthread_join` returns
+// (`_pthread_terminate` unlocks a lock there); std.thread used to map each
+// stack itself and unmap it in `join`, so the ending thread faulted in the
+// unmapped page now and then (thread_robust: about 1 run in 300 at 5-way
+// parallel).  pthread now allocates the stacks on macOS; this test made
+// several faults per 100 runs before.  Each round's last thread also
+// recurses 1,000 deep, so `@recursive`'s limit (set from the stack's low
+// bound, D-458) is checked on pthread's stacks too.
+// expect-output:
+// scoped: 3000 threads, sum 3000
+// plain: 1000 threads, sum 500500
+// recursion: 1000 in each of 187 rounds
+import std.collections.List
+import std.heap
+import std.io
+import std.str.fmt
+import std.sync.Atomic
+import std.thread
+
+const STACK: usize = 64 * 1024
+const ROUNDS: u32 = 187
+const WIDTH: u32 = 16
+
+@recursive(max_depth = 2000)
+fn depth(n: u32) !u32 {
+    if n == 0 { return Ok(0) }
+    let d = depth(n - 1)?
+    Ok(d +% 1)
+}
+
+fn join_all(hs: List(thread.ScopedHandle(void))) void {
+    let e = for h in hs.drain() { h.join() }
+    e.free_empty()
+}
+
+fn scoped(env: &Env) !(u64, u32) {
+    let n = Atomic(u64).init(0)
+    errdefer n.deinit()
+    let deep = Atomic(u64).init(0)
+    errdefer deep.deinit()
+    var r: u32 = 0
+    var started: u32 = 0
+    while r < ROUNDS + 1 {
+        var s = thread.Scope.init(env.allocator())
+        var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+        let width = if r < ROUNDS { WIDTH } else { 3000 - ROUNDS * WIDTH }
+        var i: u32 = 0
+        while i < width {
+            let last = r < ROUNDS and i + 1 == width
+            match s.spawn(512 * 1024, fn |&n, &deep, last| () void {
+                let _ = n.fetch_add(1, .Relaxed)
+                if last {
+                    if depth(1000) is Ok(d) and d == 1000 { let _ = deep.fetch_add(1, .Relaxed) }
+                }
+            }) {
+                Ok(h) => match hs.try_push(h) {
+                    Ok(_) => {},
+                    Err((_, h2)) => h2.join(),
+                },
+                Err((_, f)) => f(),
+            }
+            started += 1
+            i += 1
+        }
+        join_all(hs)
+        s.close()
+        r += 1
+    }
+    let d = deep.into_inner()
+    if started != 3000 { return Err(error.Count) }
+    Ok((n.into_inner(), u32.try_from(d) ?? 0))
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let (sum, deep) = scoped(env)?
+    fmt("scoped: 3000 threads, sum {}\n", sum).write_to(w)?
+    var total: u64 = 0
+    var k: u64 = 1
+    while k <= 1000 {
+        let got = match thread.spawn(heap.page(), STACK, fn |k| () u64 { k }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+        total += got
+        k += 1
+    }
+    fmt("plain: 1000 threads, sum {}\n", total).write_to(w)?
+    fmt("recursion: 1000 in each of {} rounds\n", deep).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
