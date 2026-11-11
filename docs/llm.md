@@ -866,6 +866,38 @@ opt-level = 3           # 0, 1, 2, 3 or "s"; also debug, static, leak-check (tru
 ```
 A flag wins over the profile (`charmi build --release -O3 -g`), the profile over `[build]`; without `--profile`, `-O2` means `release` and `-Os` `small`. The build cache is keyed by the settings, not the name: two profiles with the same settings share their compiles. A dependency's profiles are ignored.
 
+**Test selection** (D-2072): `charmi test --filter parse` (repeatable; `--exact` for the whole label), `charmi test --list` (the labels, nothing runs), `charmi test --fail-fast` (stop at the first failure), `--timeout SECS` (default 60).
+
+**Benchmarks** (D-2069..D-2071): a `bench` block sits beside the `test` blocks; the code before `measure { .. }` is setup (run once), the block is what is timed, and the runner decides how many times it runs. Pass a result the optimizer could delete to `bench.keep`:
+```charmi
+import std.bench
+import std.collections.List
+import std.mem.Allocator
+
+fn sum(xs: []u64) u64 {
+    var t: u64 = 0
+    for x in xs { t = t +% x }
+    t
+}
+
+bench "sum 1000" (alloc: Allocator) {
+    var xs = List(u64).init(alloc)           // setup: not timed
+    defer xs.deinit()
+    for i in 0u64..1000 { xs.push(i)? }
+    measure { _ = bench.keep(sum(xs.as_slice())) }
+}
+```
+`charmi bench` builds the `bench` blocks with the `release` profile (`-O0` / `--profile dev` print a warning) and runs each in its own process: warm-up, then batches of about 10 ms for 1 s (`--time 0.2`, `--samples 20`). It prints `bench main: "sum 1000" ... 412 ns/iter (+- 0.6%, min 409 ns, wall 415 ns, 0 allocs, 98 samples)`: the median CPU time per iteration, the spread (median absolute deviation), the fastest batch, the wall clock and the allocations per iteration (those of the process allocator: the `alloc` parameter, `env.allocator()`; `heap.page()` is not counted). `--save base` writes `target/bench/base.json`; a later `--compare base` adds `-12.3% faster`, `+6.0% slower` or `(within the spread)` to each line (a change counts when it is larger than both spreads and at least 5%; `--save` with `--filter` replaces only the benchmarks it timed) (never a failure: a CI gate is a script over `--json`, one `{"type":"bench",...}` record per benchmark, times in picoseconds). `--filter`, `--exact`, `--list` work as for `test`; `charmi test` skips `bench` blocks and `charmi bench` skips `test` blocks. A bench needs exactly one `measure` block (S010), reached once: a `break` or `return` inside it, or a `measure` inside a loop, fails the bench. A result about as fast as an empty `measure` loop (std.bench times one) warns that the optimizer probably removed the work: `keep` it; when the input is a constant the optimizer can see (a literal array), `keep` it too (`sum(bench.keep(&xs))`), or the work is done once outside the loop. `charmi watch bench --filter sum` re-times on every save.
+
+**Watch** (D-2067): `charmi watch` runs `charmi check` now and again on every save; name another command with its own flags after it:
+```
+charmi watch                        # check on every save (the fastest loop)
+charmi watch test --filter parse    # the tests whose name has "parse", on every save
+charmi watch run -- --port 8080     # restart the server on every save (the old one is stopped)
+charmi watch --no-clear -q build    # watch's own options go before the command
+```
+`charmi watch bench` re-runs benchmarks the same way.  It watches every file under the package's directory (the nearest charmi.toml; `src/`, `tests/`, the manifest, embedded files) but not `target/`, `.git/`, hidden files, editors' temporary files (`*~`, `.#*`, `*.swp`) or what the package's root `.gitignore` excludes. A burst of saves gives one run (100 ms quiet first); a save while `run` or `test` is running stops it and starts again, while `check`, `build` and `fmt` finish first. It prints `[Running charmi test]` before each run, `[Finished: ok in 0.82s]` (or `failed (exit 1)`) and `Waiting for changes...` after it, on stderr (`-q`: none of them; `charmi watch test -q` quiets the tests instead); Ctrl-C stops it and the program it runs. Outside a package, name the file: `charmi watch run hello.charmi`. Do not redirect its output into a file inside the package (that file's changes start new runs): write it to `target/` or elsewhere.
+
 **Dependencies** (charmi.toml's `[dependencies]` is edited for you; comments and other lines are kept):
 ```
 charmi add ../util                      # util = { path = "../util" }  (the name is util's [package] name)

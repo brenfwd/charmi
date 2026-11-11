@@ -1,0 +1,946 @@
+// watch: `charmi watch [CMD ARGS...]` (phase 12i, D-2067, D-2068): runs CMD
+// (default `check`), then runs it again each time a file of the package
+// changes.
+//
+// The watcher walks (D-2068): a walk of the watched root (the directory of
+// the nearest charmi.toml, else the working directory) folds every file's
+// path, inode, size and modification time into one fingerprint; a change is
+// a fingerprint that differs from the last one.  The walk sees editors'
+// atomic-rename saves (a new inode) and new directories the same way on
+// every host.  On Linux, inotify events say when to walk (a hint: without
+// one the tree is still walked every NOTIFY_WALK_MS); elsewhere a walk is
+// due every POLL_MIN_MS.  Walks stay POLL_FACTOR times their own time apart
+// (at most 1% of a core), capped at WALK_MAX_MS.  A run starts once the tree
+// has been quiet for DEBOUNCE_MS, so a burst of saves gives one run.
+//
+// A change while `run` or `test` is running cancels it: SIGTERM to the
+// child and its descendants (Linux: /proc), SIGKILL after KILL_AFTER.
+// `check`, `build` and `fmt` finish first (their outputs are written
+// whole) and then run again.
+
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import project
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Waited
+import std.target
+import std.testing
+import std.time.Duration
+import std.time.Instant
+import support.pyfmt
+import sys
+
+pub const USAGE: []u8 =
+    \\usage: charmi watch [--no-clear] [-q] [CMD [ARGS...]]
+    \\
+    \\  Runs `charmi CMD ARGS` (default: `charmi check`), then again each time a
+    \\  file of the package changes: every file under the directory of the
+    \\  nearest charmi.toml (the current directory without one), except target/,
+    \\  .git/, hidden files and editors' temporary files (*~, .#*, *.swp).
+    \\  CMD is check, build, run, test, bench or fmt, with any of its own options:
+    \\
+    \\      charmi watch                  check on every save
+    \\      charmi watch test --filter parse
+    \\      charmi watch run -- --port 8080
+    \\
+    \\  A change while `run` or `test` is running stops it and starts again;
+    \\  `check`, `build` and `fmt` finish first.  Stop watching with Ctrl-C.
+    \\
+    \\  It prints `[Running charmi CMD]` before each run, `[Finished: ok in 0.82s]`
+    \\  (or `failed (exit 1)`) and `Waiting for changes...` after it, on stderr.
+    \\
+    \\  --no-clear         do not clear the screen before each run (it is cleared
+    \\                     only when the output is a terminal)
+    \\  -q, --quiet        none of watch's own lines (only the command's output)
+    \\
+    \\  Watch's options come before CMD: an option after CMD is CMD's own
+    \\  (`charmi watch test -q` quiets the tests, not watch).
+    \\
+
+/// The commands `watch` repeats.
+const WATCHABLE: [6][]u8 = ["check", "build", "run", "test", "bench", "fmt"]
+
+/// A run starts once no file has changed for this long.
+const DEBOUNCE_MS: u64 = 100
+
+/// The shortest time between two polls.
+const POLL_MIN_MS: u64 = 50
+
+/// Walks are at least this many times as far apart as one walk takes (the
+/// watcher uses at most 1% of a core).
+const POLL_FACTOR: u64 = 100
+
+/// With inotify (Linux): its events are read this often, a walk follows
+/// an event at once, and without events the tree is walked anyway every
+/// NOTIFY_WALK_MS (a missed event costs latency, never a run).
+const NOTIFY_WALK_MS: u64 = 1000
+
+/// A cancelled run gets this long to exit after SIGTERM before SIGKILL.
+const KILL_AFTER_MS: u64 = 2000
+
+/// The cap on the time between two walks without an event: one slow walk
+/// (a cold cache) must not blind the watcher for long.
+const WALK_MAX_MS: u64 = 2000
+
+/// How often a running command and the event queue are looked at.
+const TICK_MS: u64 = 20
+
+/// After a cancelled run's child exited: how often its descendants are
+/// checked until they are gone.
+const REAP_TICK_MS: u64 = 10
+
+/// Clears the terminal (its scrollback kept), the cursor home.
+const CLEAR_SCREEN: []u8 = "\x1b[H\x1b[2J"
+
+const SLASH: u8 = 47
+const CLOSE_PAREN: u8 = 41
+/// /proc/PID/stat's state letter of a zombie, `Z`.
+const ZOMBIE: u8 = 90
+
+/// More files than this under the root: refuse (a home directory, not a
+/// package).
+const MAX_FILES: u64 = 20000
+// The most of a .gitignore read (a larger one is read up to here).
+const GITIGNORE_MAX: u64 = 1000000
+
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+
+/// `st_mode`'s file type bits and the types the walk tells apart.
+const S_IFMT: u32 = 61440
+const S_IFDIR: u32 = 16384
+const S_IFLNK: u32 = 40960
+
+/// The FNV-1a 64-bit offset basis and prime.
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn say(env: &Env, s: []u8) void {
+    var e = env.stderr()
+    let _ = e.write_all(s)
+}
+
+fn error_help(env: &Env, msg: []u8, help: []u8) void {
+    say(env, "error: ")
+    say(env, msg)
+    say(env, "\n = help: ")
+    say(env, help)
+    say(env, "\n")
+}
+
+/// Whether `command` can be watched.
+pub fn is_watchable(command: []u8) bool {
+    for c in &WATCHABLE {
+        if eq(c, command) { return true }
+    }
+    false
+}
+
+/// `charmi watch ARGV`: runs until interrupted; 2 for a usage error, 1 when
+/// the watched directory cannot be read.
+pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var clear = true
+    var quiet = false
+    var k: usize = 0
+    while k < argv.len {
+        let a = argv[k]
+        if eq(a, "-h") or eq(a, "--help") {
+            var o = env.stdout()
+            let _ = o.write_all(USAGE)
+            return Ok(0)
+        }
+        if eq(a, "--") {
+            // cargo-watch's spelling: `charmi watch -- test`.
+            k += 1
+            break
+        }
+        if eq(a, "--no-clear") {
+            clear = false
+        } else if eq(a, "-q") or eq(a, "--quiet") {
+            quiet = true
+        } else if mem.starts_with(u8, a, "-") {
+            say(env, "error: unknown option `")
+            say(env, a)
+            say(env, "` of `charmi watch` (its own options come before the command)\n\n")
+            say(
+                env,
+                "usage: charmi watch [--no-clear] [-q] [CMD [ARGS...]]\nrun `charmi help watch` for its options\n",
+            )
+            return Ok(2)
+        } else {
+            break
+        }
+        k += 1
+    }
+    let command: []u8 = if k < argv.len { argv[k] } else { "check" }
+    if not is_watchable(command) {
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        put(&mut m, "`charmi watch` cannot repeat `")?
+        put(&mut m, command)?
+        put(&mut m, "`")?
+        error_help(env, m.as_slice(), "watch repeats check, build, run, test, bench and fmt")
+        return Ok(2)
+    }
+    // The child's command line: this executable, CMD, its arguments.
+    var words = List(u8).init(heap.page())
+    defer words.deinit()
+    if not sys.exe_path_into(&mut words) {
+        error_help(env, "cannot find this program's own executable", "run the command by hand")
+        return Ok(1)
+    }
+    // A rebuilt charmc: /proc/self/exe reads `PATH (deleted)`; the new file
+    // is at PATH.
+    if mem.ends_with(u8, words.as_slice(), " (deleted)") { words.truncate(words.len() -% 10) }
+    words.push(0)?
+    put(&mut words, command)?
+    words.push(0)?
+    var j = k +% 1
+    while j < argv.len {
+        put(&mut words, argv[j])?
+        words.push(0)?
+        j += 1
+    }
+    var child_argv = List([]u8).init(heap.page())
+    defer child_argv.deinit()
+    driver.split_words(words.as_slice(), &mut child_argv)?
+    // `charmi watch test --help`: the command's help, once.
+    var wants_help = false
+    var has_path = false
+    var h = k +% 1
+    while h < argv.len {
+        if eq(argv[h], "--help") or eq(argv[h], "-h") { wants_help = true }
+        if eq(argv[h], "--") { break }
+        if not mem.starts_with(u8, argv[h], "-") { has_path = true }
+        h += 1
+    }
+    if wants_help { return Ok(run_once(env, child_argv.as_slice())) }
+    // The root, absolute: a removed directory is then one stat cannot find
+    // (the working directory itself stays readable after `rm -r`).
+    var root = List(u8).init(heap.page())
+    defer root.deinit()
+    let rel: []u8 = match project.find_manifest(env, ds, ".")? {
+        Some(f) => dir_of(ds.get_text(f)),
+        None => {
+            if not has_path {
+                error_help(
+                    env,
+                    "`charmi watch` works on a package, and there is no charmi.toml here or above",
+                    "make a package with `charmi init`, or name a file: `charmi watch run hello.charmi`",
+                )
+                return Ok(2)
+            }
+            "."
+        },
+    }
+    if not mem.starts_with(u8, rel, "/") {
+        if not sys.cwd_into(&mut root) {
+            error_help(env, "cannot read the current directory", "cd into the package again")
+            return Ok(1)
+        }
+        if not eq(rel, ".") {
+            root.push(SLASH)?
+            put(&mut root, rel)?
+        }
+    } else {
+        put(&mut root, rel)?
+    }
+    let cancel = eq(command, "run") or eq(command, "test") or eq(command, "bench")
+    var label = List(u8).init(heap.page())
+    defer label.deinit()
+    put(&mut label, "charmi")?
+    var w = k
+    while w < argv.len {
+        put(&mut label, " ")?
+        put(&mut label, argv[w])?
+        w += 1
+    }
+    if k >= argv.len { put(&mut label, " check")? }
+    let opts = Options {
+        clear: clear and sys.is_terminal(1),
+        quiet: quiet,
+        cancel: cancel,
+        rescan_after: eq(command, "fmt"),
+        label: label.as_slice(),
+    }
+    watch_loop(env, root.as_slice(), child_argv.as_slice(), opts)
+}
+
+/// How `watch_loop` behaves.
+const Options = struct {
+    /// Clear the screen before each run.
+    clear: bool,
+    /// No status lines.
+    quiet: bool,
+    /// A change cancels a run in progress (`run`, `test`).
+    cancel: bool,
+    /// The command writes the watched files (`fmt`): its own writes do not
+    /// start another run.
+    rescan_after: bool,
+    /// `charmi CMD ARGS`, for the `[Running ...]` line.
+    label: []u8,
+}
+
+// The directory of manifest path `p` (`.` for a bare name).
+fn dir_of(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and p[k -% 1] != SLASH { k = k -% 1 }
+    if k == 0 { return "." }
+    if k == 1 { return "/" }
+    p.slice(0, k -% 1) ?? "."
+}
+
+fn ms(d: u64) Duration { Duration.from_millis(d) }
+
+fn elapsed_ms(env: &Env, since: Instant) u64 {
+    match env.clock().now().since(since) {
+        Some(d) => u64.try_from(d.as_millis()) ?? 0,
+        None => 0,
+    }
+}
+
+/// What the loop knows between polls.
+const State = struct {
+    /// The tree as last seen.
+    fp: Fingerprint,
+    /// A change not run yet.
+    pending: bool,
+    /// When the last change was seen.
+    last_change: Instant,
+    /// The inotify descriptor (-1: none, every poll walks).
+    notify: i32,
+    /// When the tree was last walked, and the time a walk must wait after
+    /// it without an event.
+    last_walk: Instant,
+    walk_every: u64,
+}
+
+// The loop: run, poll, run again; returns only when the root goes away.
+fn watch_loop(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
+    let notify = sys.notify_open()
+    defer sys.close_fd(notify)
+    let fp = match scan(root, notify) {
+        Ok(f) => f,
+        Err(why) => return Ok(walk_failed(env, root, why)),
+    }
+    var st = State {
+        fp: fp,
+        pending: true,
+        last_change: env.clock().now(),
+        notify: notify,
+        last_walk: env.clock().now(),
+        walk_every: if notify >= 0 { NOTIFY_WALK_MS } else { POLL_MIN_MS },
+    }
+    loop {
+        if st.pending and elapsed_ms(env, st.last_change) >= DEBOUNCE_MS {
+            st.pending = false
+            if opts.clear { say_out(env, CLEAR_SCREEN) }
+            if not opts.quiet {
+                say(env, "[Running ")
+                say(env, opts.label)
+                say(env, "]\n")
+            }
+            let c = Command.new(argv)
+            match env.spawner().spawn(heap.page(), &c) {
+                Ok(ch) => {
+                    if supervise(env, root, ch, &mut st, opts) is Err(why) {
+                        return Ok(walk_failed(env, root, why))
+                    }
+                },
+                Err(_) => {
+                    error_help(env, "cannot start the command", "run it by hand to see why")
+                    return Ok(1)
+                },
+            }
+            continue
+        }
+        env.clock().sleep(ms(TICK_MS))
+        if poll(env, root, &mut st) is Err(why) { return Ok(walk_failed(env, root, why)) }
+    }
+}
+
+// One poll: a walk of the tree when inotify reported an event, when there
+// is no inotify, or when `walk_every` has passed; a change sets `pending`
+// and `last_change`.  The walks stay POLL_FACTOR times their own time
+// apart.  True when the tree changed.
+fn poll(env: &Env, root: []u8, st: &mut State) WalkError!bool {
+    let hinted = sys.notify_drain(st.notify)
+    if not hinted and elapsed_ms(env, st.last_walk) < st.walk_every { return Ok(false) }
+    let walk_start = env.clock().now()
+    let now_fp = scan(root, st.notify)?
+    st.last_walk = env.clock().now()
+    let walk_ms = elapsed_ms(env, walk_start)
+    let floor = if st.notify >= 0 { NOTIFY_WALK_MS } else { POLL_MIN_MS }
+    let spaced = if walk_ms *% POLL_FACTOR > floor { walk_ms *% POLL_FACTOR } else { floor }
+    st.walk_every = if spaced > WALK_MAX_MS { WALK_MAX_MS } else { spaced }
+    if now_fp.same(&st.fp) { return Ok(false) }
+    st.fp = now_fp
+    st.pending = true
+    st.last_change = env.clock().now()
+    Ok(true)
+}
+
+// Waits for run `child` to end, polling the tree meanwhile: a change
+// cancels a `run` / `test` (`opts.cancel`) and is otherwise run once the
+// child has finished.  A `fmt` run is not polled: its own writes are no
+// change, so the tree after it is the new base (an edit saved while it ran
+// is seen at the next save).
+fn supervise(
+    env: &Env,
+    root: []u8,
+    child: process.Child,
+    st: &mut State,
+    opts: Options,
+) WalkError!void {
+    let started = env.clock().now()
+    var ch = child
+    loop {
+        env.clock().sleep(ms(TICK_MS))
+        match ch.try_wait() {
+            Ok(Waited.Running(c)) => { ch = c },
+            Ok(Waited.Exited(status)) => {
+                if not opts.quiet { say_finished(env, status, elapsed_ms(env, started)) }
+                if opts.rescan_after {
+                    let _ = sys.notify_drain(st.notify)
+                    if scan(root, st.notify) is Ok(f) { st.fp = f }
+                }
+                if not opts.quiet and not st.pending { say(env, "Waiting for changes...\n") }
+                return Ok()
+            },
+            // `waitpid` failed (impossible for our own unreaped child): the
+            // child is consumed, nothing left to wait for.
+            Err(_) => return Ok(),
+        }
+        if opts.rescan_after { continue }
+        let changed = match poll(env, root, st) {
+            Ok(c) => c,
+            Err(why) => {
+                stop(env, ch)
+                return Err(why)
+            },
+        }
+        if changed and opts.cancel {
+            stop(env, ch)
+            if not opts.quiet { say(env, "Files changed: restarting\n") }
+            return Ok()
+        }
+    }
+}
+
+// `[Finished: ok in 0.82s]` or `[Finished: failed (exit 1) in 0.91s]`.
+fn say_finished(env: &Env, status: ExitStatus, took_ms: u64) void {
+    var m = List(u8).init(heap.page())
+    defer m.deinit()
+    var ok = m.extend_from_slice("[Finished: ").is_ok()
+    match status {
+        ExitStatus.Exited(0) => { ok = ok and m.extend_from_slice("ok").is_ok() },
+        ExitStatus.Exited(n) => {
+            ok = ok and m.extend_from_slice("failed (exit ").is_ok()
+            ok = ok and put_dec(&mut m, n as u64).is_ok()
+            ok = ok and m.extend_from_slice(")").is_ok()
+        },
+        ExitStatus.Signaled(n) => {
+            ok = ok and m.extend_from_slice("killed by signal ").is_ok()
+            ok = ok and put_dec(&mut m, u64.try_from(n) ?? 0).is_ok()
+        },
+    }
+    ok = ok and m.extend_from_slice(" in ").is_ok()
+    ok = ok and put_dec(&mut m, took_ms / 1000).is_ok()
+    ok = ok and m.push(46).is_ok()
+    let cs = (took_ms % 1000) / 10
+    if cs < 10 { ok = ok and m.push(48).is_ok() }
+    ok = ok and put_dec(&mut m, cs).is_ok()
+    ok = ok and m.extend_from_slice("s]\n").is_ok()
+    if ok { say(env, m.as_slice()) }
+}
+
+// Runs `argv` once and waits: its exit status (1 when it cannot start).
+fn run_once(env: &Env, argv: [][]u8) u8 {
+    let c = Command.new(argv)
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(ch) => match ch.wait() {
+            Ok(ExitStatus.Exited(n)) => n,
+            Ok(ExitStatus.Signaled(_)) => 1,
+            Err(_) => 1,
+        },
+        Err(_) => 1,
+    }
+}
+
+fn say_out(env: &Env, s: []u8) void {
+    var o = env.stdout()
+    let _ = o.write_all(s)
+}
+
+// The message for a root that can no longer be walked; 1.
+fn walk_failed(env: &Env, root: []u8, why: WalkError) u8 {
+    var m = List(u8).init(heap.page())
+    defer m.deinit()
+    var ok = m.extend_from_slice("the watched directory `").is_ok()
+    ok = ok and m.extend_from_slice(root).is_ok()
+    match why {
+        WalkError.Gone => {
+            ok = ok and m.extend_from_slice("` is gone").is_ok()
+            if ok {
+                error_help(
+                    env,
+                    m.as_slice(),
+                    "nothing is left to watch; start `charmi watch` again in the package",
+                )
+            }
+        },
+        WalkError.TooMany => {
+            ok = ok and m.extend_from_slice("` holds more than ").is_ok()
+            ok = ok and put_dec(&mut m, MAX_FILES).is_ok()
+            ok = ok and m.extend_from_slice(" files").is_ok()
+            if ok {
+                error_help(
+                    env,
+                    m.as_slice(),
+                    "run `charmi watch` inside a package (a directory with charmi.toml, `charmi init` makes one)",
+                )
+            }
+        },
+        WalkError.NoMemory => say(env, "error: out of memory while reading the watched files\n"),
+        WalkError.Unsupported => error_help(
+            env,
+            "`charmi watch` cannot read file metadata on this system",
+            "run the command by hand after each change",
+        ),
+    }
+    1
+}
+
+// Stops a run: SIGTERM to the child and its descendants, SIGKILL to those
+// still there after KILL_AFTER_MS, then waits for the child.
+fn stop(env: &Env, child: process.Child) void {
+    var tree = List(i32).init(heap.page())
+    defer tree.deinit()
+    let pid = i32.try_from(child.pid()) ?? 0
+    descendants(env, pid, &mut tree)
+    for p in tree.as_slice() { sys.signal_pid(p, SIGTERM) }
+    sys.signal_pid(pid, SIGTERM)
+    let start = env.clock().now()
+    var ch = child
+    loop {
+        match ch.try_wait() {
+            Ok(Waited.Exited(_)) => break,
+            Ok(Waited.Running(c)) => { ch = c },
+            Err(_) => break,
+        }
+        if elapsed_ms(env, start) >= KILL_AFTER_MS {
+            _ = ch.kill()
+            let _ = ch.wait()
+            break
+        }
+        env.clock().sleep(ms(REAP_TICK_MS))
+    }
+    // `charmi run` exits at once on SIGTERM; its program may take longer
+    // (or ignore it): wait for the descendants too, then SIGKILL them.
+    loop {
+        var left = false
+        for p in tree.as_slice() {
+            if is_running(env, p) { left = true }
+        }
+        if not left { return }
+        if elapsed_ms(env, start) >= KILL_AFTER_MS {
+            for p in tree.as_slice() { sys.signal_pid(p, SIGKILL) }
+            return
+        }
+        env.clock().sleep(ms(REAP_TICK_MS))
+    }
+}
+
+// Whether process `pid` still runs: it exists and (Linux) its
+// /proc/PID/stat state is not Z (a zombie its new parent has not reaped).
+fn is_running(env: &Env, pid: i32) bool {
+    if not sys.pid_exists(pid) { return false }
+    comptime if not target.is_linux() { return true }
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    if path.extend_from_slice("/proc/").is_err() or
+        put_dec(&mut path, u64.try_from(pid) ?? 0).is_err() {
+        return true
+    }
+    if path.extend_from_slice("/stat").is_err() { return true }
+    let _ = env.fs().read_into(path.as_slice(), &mut text)
+    // `PID (COMM) S ...`: the state follows the last `)`.
+    let t = text.as_slice()
+    var i = t.len
+    while i > 0 and t[i -% 1] != CLOSE_PAREN { i = i -% 1 }
+    match t.get(i +% 1) {
+        Some(c) => *c != ZOMBIE,
+        None => true,
+    }
+}
+
+// The descendants of `pid` (Linux: /proc/PID/task/*/children, recursively),
+// appended to `out`; nothing elsewhere (the child alone is signalled).
+fn descendants(env: &Env, pid: i32, out: &mut List(i32)) void {
+    var todo = List(i32).init(heap.page())
+    defer todo.deinit()
+    if todo.push(pid).is_err() { return }
+    loop {
+        let p = todo.pop() ?? break
+        var kids = List(i32).init(heap.page())
+        defer kids.deinit()
+        child_pids(env, p, &mut kids)
+        for c in kids.as_slice() {
+            if out.push(c).is_err() or todo.push(c).is_err() { return }
+        }
+    }
+}
+
+// The children of process `pid` appended to `out` (Linux: every thread's
+// /proc/PID/task/TID/children); nothing where that is not known (macOS).
+fn child_pids(env: &Env, pid: i32, out: &mut List(i32)) void {
+    comptime if not target.is_linux() { return }
+    var dir = List(u8).init(heap.page())
+    defer dir.deinit()
+    var tasks = List(u8).init(heap.page())
+    defer tasks.deinit()
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    if dir.extend_from_slice("/proc/").is_err() or
+        put_dec(&mut dir, u64.try_from(pid) ?? 0).is_err() {
+        return
+    }
+    if dir.extend_from_slice("/task").is_err() { return }
+    if sys.list_dir(dir.as_slice(), &mut tasks) != 0 { return }
+    let ts = tasks.as_slice()
+    var i: usize = 0
+    while i < ts.len {
+        var j = i
+        while j < ts.len and ts[j] != 0 { j += 1 }
+        let tid = ts.slice(i, j) ?? ""
+        i = j +% 1
+        path.clear()
+        if path.extend_from_slice(dir.as_slice()).is_err() or path.push(SLASH).is_err() { return }
+        if path.extend_from_slice(tid).is_err() or path.extend_from_slice("/children").is_err() {
+            return
+        }
+        text.clear()
+        let _ = env.fs().read_into(path.as_slice(), &mut text)
+        parse_pids(text.as_slice(), out)
+    }
+}
+
+// The space-separated decimal pids of `text` appended to `out`.
+fn parse_pids(text: []u8, out: &mut List(i32)) void {
+    var n: i32 = 0
+    var digits = false
+    for c in text {
+        if c >= 48 and c <= 57 {
+            n = n *% 10 +% ((c -% 48) as i32)
+            digits = true
+        } else {
+            if digits and out.push(n).is_err() { return }
+            n = 0
+            digits = false
+        }
+    }
+    if digits { let _ = out.push(n) }
+}
+
+fn put_dec(out: &mut List(u8), v: u64) Abort!void {
+    Ok(pyfmt.fmt_i64(out, i64.try_from(v) ?? 0, 10, false, 0, false)?)
+}
+
+/// Why a walk failed.
+const WalkError = enum {
+    /// The root is gone (removed, or no longer a directory).
+    Gone,
+    /// More than MAX_FILES files.
+    TooMany,
+    /// Out of memory.
+    NoMemory,
+    /// charmc knows no `struct stat` layout for this system.
+    Unsupported,
+}
+
+/// The state of a tree: an order-independent sum of every file's hash and
+/// the number of files.
+const Fingerprint = struct {
+    sum: u64,
+    files: u64,
+
+    fn same(self: &Self, other: &Fingerprint) bool {
+        self.sum == other.sum and self.files == other.files
+    }
+}
+
+/// Whether directory entry `name` is skipped: hidden files and directories
+/// (`.git`, `.#x` lock files, `.x.swp`), editors' backups and temporary
+/// files (`x~`, `x.swp`, `x.swx`, vim's `4913` probe) and, at the root,
+/// `target`.
+pub fn ignored(name: []u8, at_root: bool) bool {
+    if name.len == 0 or name[0] == 46 { return true }
+    if mem.ends_with(u8, name, "~") { return true }
+    if mem.ends_with(u8, name, ".swp") or mem.ends_with(u8, name, ".swx") { return true }
+    if eq(name, "4913") { return true }
+    at_root and eq(name, "target")
+}
+
+/// Whether the root's .gitignore `text` excludes `rel` (a path under the root, `/`-separated; `is_dir`
+/// for a directory).  The common subset: `#` comments, `name`, `*.log` and `?` (in any directory),
+/// `/x` and `a/b` (from the root), `dir/` (directories only), `**/`; later lines win, `!pat`
+/// re-includes.  Only the root's file is read (a nested .gitignore is not).
+pub fn gitignored(text: []u8, rel: []u8, is_dir: bool) bool {
+    var b = rel.len
+    while b > 0 and rel[b -% 1] != SLASH { b = b -% 1 }
+    let base = rel.slice(b, rel.len) ?? rel
+    var out = false
+    var rest = text
+    while rest.len > 0 {
+        let end = mem.index_of(u8, rest, 10) ?? rest.len
+        var line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end +% 1, rest.len) ?? ""
+        while mem.ends_with(u8, line, " ") or mem.ends_with(u8, line, "\r") {
+            line = line.slice(0, line.len -% 1) ?? ""
+        }
+        if line.len == 0 or line[0] == 35 { continue }
+        var neg = false
+        if line[0] == 33 {
+            neg = true
+            line = line.slice(1, line.len) ?? ""
+        }
+        var dir_only = false
+        if mem.ends_with(u8, line, "/") {
+            dir_only = true
+            line = line.slice(0, line.len -% 1) ?? ""
+        }
+        if line.len == 0 or (dir_only and not is_dir) { continue }
+        if mem.starts_with(u8, line, "**/") { line = line.slice(3, line.len) ?? "" }
+        let anchored = mem.index_of(u8, line, SLASH).is_some()
+        if mem.starts_with(u8, line, "/") { line = line.slice(1, line.len) ?? "" }
+        let hit = if anchored { glob(line, rel) } else { glob(line, base) }
+        if hit { out = not neg }
+    }
+    out
+}
+
+/// `*` (any run of bytes but `/`), `**` (any run) and `?` (one byte but `/`) against `s`.
+fn glob(pat: []u8, s: []u8) bool {
+    var p: usize = 0
+    var i: usize = 0
+    var star_p: usize = 0
+    var star_i: usize = 0
+    var star = false
+    var star_slash = false
+    while i < s.len {
+        let c = s[i]
+        if p < pat.len and pat[p] == 42 {
+            star_slash = match pat.get(p +% 1) {
+                Some(n) => *n == 42,
+                None => false,
+            }
+            p = if star_slash { p +% 2 } else { p +% 1 }
+            star = true
+            star_p = p
+            star_i = i
+            continue
+        }
+        if p < pat.len and (pat[p] == c or (pat[p] == 63 and c != SLASH)) {
+            p = p +% 1
+            i = i +% 1
+            continue
+        }
+        let star_byte = match s.get(star_i) {
+            Some(x) => *x,
+            None => SLASH,
+        }
+        if star and (star_slash or star_byte != SLASH) {
+            star_i = star_i +% 1
+            i = star_i
+            p = star_p
+            continue
+        }
+        return false
+    }
+    while p < pat.len and pat[p] == 42 { p = p +% 1 }
+    p == pat.len
+}
+
+// FNV-1a over `bytes`, continuing from `h`.
+fn fnv(h: u64, bytes: []u8) u64 {
+    var x = h
+    for b in bytes {
+        x = (x ^ (b as u64)) *% FNV_PRIME
+    }
+    x
+}
+
+fn fnv_u64(h: u64, v: u64) u64 {
+    var x = h
+    var k: u64 = 0
+    while k < 8 {
+        x = (x ^ ((v >> (k *% 8)) & 255)) *% FNV_PRIME
+        k += 1
+    }
+    x
+}
+
+// `fingerprint`, out of memory as a WalkError.
+fn scan(root: []u8, notify: i32) WalkError!Fingerprint {
+    match fingerprint(root, notify) {
+        Ok(r) => r,
+        Err(_) => Err(WalkError.NoMemory),
+    }
+}
+
+/// The fingerprint of the tree under `root` (symbolic links are not
+/// followed into directories); each directory read is watched on inotify
+/// descriptor `notify` (when not -1), so a new one is watched from its
+/// first walk on.
+fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
+    let top = match sys.stat_ids(root, false) {
+        Some(t) => t,
+        None => return Ok(
+            Err(if sys.stat_known() { WalkError.Gone } else { WalkError.Unsupported }),
+        ),
+    }
+    if (top.mode & S_IFMT) != S_IFDIR { return Ok(Err(WalkError.Gone)) }
+    var fp = Fingerprint { sum: 0, files: 0 }
+    // Directories still to read: their paths, NUL-separated.
+    var todo = List(u8).init(heap.page())
+    defer todo.deinit()
+    var names = List(u8).init(heap.page())
+    defer names.deinit()
+    var dir = List(u8).init(heap.page())
+    defer dir.deinit()
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    // The root's .gitignore (D-2067 "Reviews"): read on every walk, so an edit to it applies at once.
+    var gi = List(u8).init(heap.page())
+    defer gi.deinit()
+    path.clear()
+    put(&mut path, root)?
+    put(&mut path, "/.gitignore")?
+    let _ = sys.read_regular(path.as_slice(), GITIGNORE_MAX, &mut gi)
+    put(&mut todo, root)?
+    todo.push(0)?
+    while todo.len() > 0 {
+        // Pop the last path.
+        let all = todo.as_slice()
+        var s = all.len -% 1
+        while s > 0 and all[s -% 1] != 0 { s = s -% 1 }
+        dir.clear()
+        put(&mut dir, all.slice(s, all.len -% 1) ?? "")?
+        todo.truncate(s)
+        let at_root = eq(dir.as_slice(), root)
+        names.clear()
+        let _ = sys.notify_add(notify, dir.as_slice())
+        if sys.list_dir(dir.as_slice(), &mut names) != 0 {
+            if at_root { return Ok(Err(WalkError.Gone)) }
+            continue
+        }
+        let ns = names.as_slice()
+        var i: usize = 0
+        while i < ns.len {
+            var j = i
+            while j < ns.len and ns[j] != 0 { j += 1 }
+            let name = ns.slice(i, j) ?? ""
+            i = j +% 1
+            if ignored(name, at_root) { continue }
+            path.clear()
+            put(&mut path, dir.as_slice())?
+            path.push(SLASH)?
+            put(&mut path, name)?
+            let ids = sys.stat_ids(path.as_slice(), true) ?? continue
+            let kind = ids.mode & S_IFMT
+            let rel = path.as_slice().slice(root.len +% 1, path.len()) ?? ""
+            if gitignored(gi.as_slice(), rel, kind == S_IFDIR) { continue }
+            if kind == S_IFDIR {
+                put(&mut todo, path.as_slice())?
+                todo.push(0)?
+                continue
+            }
+            // A symbolic link: the file it names (a link to a directory is
+            // not walked).
+            // A link to a directory counts as the link itself.
+            var f = ids
+            if kind == S_IFLNK {
+                if sys.stat_ids(path.as_slice(), false) is Some(t) {
+                    if (t.mode & S_IFMT) != S_IFDIR { f = t }
+                }
+            }
+            var h = fnv(FNV_OFFSET, path.as_slice())
+            h = fnv_u64(h, f.ino)
+            h = fnv_u64(h, f.size)
+            h = fnv_u64(h, u64.try_from(f.mtime_ns) ?? 0)
+            fp.sum = fp.sum +% h
+            fp.files = fp.files +% 1
+            if fp.files > MAX_FILES { return Ok(Err(WalkError.TooMany)) }
+        }
+    }
+    Ok(Ok(fp))
+}
+
+test "watch ignores editors' temporary files, hidden files and target/" {
+    testing.expect(ignored(".git", false))?
+    testing.expect(ignored(".#main.charmi", false))?
+    testing.expect(ignored(".main.charmi.swp", false))?
+    testing.expect(ignored("main.charmi~", false))?
+    testing.expect(ignored("main.charmi.swp", false))?
+    testing.expect(ignored("4913", false))?
+    testing.expect(ignored("target", true))?
+    testing.expect(not ignored("target", false))?
+    testing.expect(not ignored("main.charmi", true))?
+    testing.expect(not ignored("charmi.toml", true))?
+}
+
+test "watch honours the root's .gitignore" {
+    let gi = "# logs\n*.log\n/build\ndata/\nnotes/*.md\n!keep.log\n"
+    testing.expect(gitignored(gi, "server.log", false))?
+    testing.expect(gitignored(gi, "src/deep/x.log", false))?
+    testing.expect(not gitignored(gi, "keep.log", false))?
+    testing.expect(gitignored(gi, "build", true))?
+    testing.expect(not gitignored(gi, "src/build", true))?
+    testing.expect(gitignored(gi, "data", true))?
+    testing.expect(not gitignored(gi, "data", false))?
+    testing.expect(gitignored(gi, "notes/a.md", false))?
+    testing.expect(not gitignored(gi, "notes/sub/a.md", false))?
+    testing.expect(not gitignored(gi, "src/main.charmi", false))?
+    testing.expect(gitignored("**/gen\n", "a/b/gen", true))?
+    testing.expect(gitignored("a/**/z\n", "a/b/c/z", false))?
+}
+
+test "watch repeats the build commands only" {
+    testing.expect(is_watchable("check"))?
+    testing.expect(is_watchable("test"))?
+    testing.expect(is_watchable("bench"))?
+    testing.expect(not is_watchable("fetch"))?
+    testing.expect(not is_watchable("watch"))?
+}
+
+test "the pids of /proc's children file" {
+    var got = List(i32).init(heap.page())
+    defer got.deinit()
+    parse_pids("12 345 6\n", &mut got)
+    testing.expect(got.len() == 3)?
+    testing.expect(got.as_slice() == [12, 345, 6])?
+    parse_pids("", &mut got)
+    testing.expect(got.len() == 3)?
+}
+
+test "a manifest's directory" {
+    testing.expect(eq(dir_of("charmi.toml"), "."))?
+    testing.expect(eq(dir_of("../charmi.toml"), ".."))?
+    testing.expect(eq(dir_of("/charmi.toml"), "/"))?
+    testing.expect(eq(dir_of("a/b/charmi.toml"), "a/b"))?
+}

@@ -946,3 +946,30 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   `file://` remote (needs a sweep on upload: unit 2 with the background uploader); the header file is read without a
   size cap and may set any header (documented: it is the user's own file).
 - **`build --variants`** skips apply_profile and so the manifest's `[cache] remote` (the variable and flags work).
+### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
+
+- **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
+  /proc; on macOS only the `charmi` child is signalled, so a `charmi watch run` server keeps running after a
+  restart there.  Fix: `proc_listchildpids` (libproc) in sys.child_pids.  Reason not now: no macOS host in this
+  lane's time box.
+- **watch: native notifications on macOS** (FSEvents or kqueue): macOS polls (50 ms ticks, walks bounded at 1% of
+  a core), Linux takes inotify as a hint.  Only latency on large trees gains; measure first.
+- **watch: path dependencies and workspace members** (12e) are not watched yet; only the package's own directory.
+- **watch: killed alone (`kill PID`, SIGTERM / SIGHUP), it leaves the run's program running.**  Ctrl-C works
+  (the terminal signals the whole process group).  Fix: signal handlers that set a flag the loop reads, then
+  watch.stop; std has no signal API yet (the slice that adds `std.os.signal` owns it).  Linux alternative:
+  `PR_SET_PDEATHSIG` needs a spawn hook in std.process.
+- **watch: `--ignore GLOB` and nested .gitignore files.**  The root's .gitignore is honoured since 12i unit 2
+  (common subset: names, globs, `/anchored`, `dir/`, `**`, `!`); a nested .gitignore and a command-line
+  `--ignore` are not.  Add when someone needs them.
+- **watch: which file changed, a run counter** (ergonomics review): `[Running charmi test] (src/main.charmi
+  changed)` needs the walk to keep per-file hashes (a map of up to 20000 paths per walk, a redesign of the
+  fingerprint); not a bug.
+
+### `charmi bench` follow-ups (phase 12i unit 2, 2026-11-11; D-2069..D-2071)
+
+- **`charmi test` on a package whose only blocks are benches** prints `0 passed`; a line naming `charmi bench`
+  would help.  Needs sema to count the benches it skipped into the test list (small); not a bug.
+- **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
+  runner).  Cheap to move into the CLI; harmless.
+- **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.

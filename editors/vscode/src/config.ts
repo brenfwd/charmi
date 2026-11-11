@@ -357,6 +357,9 @@ export function describeLaunch(launch: ServerLaunch): string {
 /** The default `charmi.test.command`: `charmc test`. */
 export const DEFAULT_TEST_COMMAND = "charmc test";
 
+/** The "Run bench" code lens's command (phase 12i, D-2069): `buildTestCommand` with this base. */
+export const DEFAULT_BENCH_COMMAND = "charmc bench";
+
 /** A word for a POSIX shell: quoted unless it is plainly safe. */
 export function shellQuote(s: string): string {
   return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;

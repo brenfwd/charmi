@@ -2987,6 +2987,16 @@ nothing changes (Cargo's union), written to `PackageInfo.features_on` / `feature
 call's file (module -> root -> package, as `@embed_file` does) and folds to a `bool` literal or reports D015.
 buildstore.build_key adds the canonical selection (features.canonical: sorted, deduplicated) and the two flags.
 
+`charmi watch` (D-2067, D-2068) is watch.charmi, dispatched from cli.run before the compiler's commands.  It
+spawns this executable again (sys.exe_path_into) with CMD and its arguments, and polls the root (the manifest's
+directory made absolute, so a removed package is a failed `stat`): watch.fingerprint walks it with sys.list_dir and
+sys.stat_ids (lstat) and folds path, inode, size and mtime into an order-independent sum (`ignored` names the
+skipped entries).  watch_loop starts a run once `State.last_change` is DEBOUNCE_MS old; supervise polls the child
+(`try_wait`) and the tree, and for `run` / `test` stops the child on a change (watch.stop: SIGTERM through
+sys.signal_pid to the child and the descendants read from /proc/PID/task/*/children, SIGKILL after
+KILL_AFTER_MS).  poll keeps the interval at max(POLL_MIN_MS, POLL_FACTOR x the last walk).  Tests:
+tests/charmc/test_watch.py.
+
 ## Driver and CLI
 
 ```
@@ -3010,6 +3020,15 @@ does the same) makes the process neither read nor write the cache
 `cir` -- and so codegen and llvmlite -- only inside the functions that
 compile (`compile_with`, `build_front`, `cmd_build_variants`, `cmd_run`), so
 `charmc fmt` starts without them (D-309).
+
+`bench` (phase 12i, D-2069..D-2071) is `test` with `Options.bench`: the parser makes a `bench "x" { .. }` a
+`TestDecl` with `is_bench` and `measure { .. }` an `ast.Measure` (S010 for none or two); `sema.tests.collect_mods`
+keeps only the benches in bench mode and skips them in test mode; `control.check_measure` checks the block as
+`while std.bench.measure_next() { .. }` (`tests.measure_next_call`; the driver loads std.bench implicitly).
+`testrun.run_benches` runs each with `CHARMI_BENCH="BUDGET_NS SAMPLES"` (`run_one_in`), splits the `sample` records
+off the verdict (`benchrun.split_record`) and reports, saves and compares with `benchrun` (statistics on the
+records, no clock).  The intrinsics `bench.state` (a 1 KiB zeroed global) and `bench.keep_addr` (an empty `asm`
+with a memory clobber) are std.bench's.
 
 `test` (`charmi0/testrun.py`; `__main__.cmd_test`, `check_test_args`):
 `select_targets` turns the arguments into executables (`testrun.Target`:

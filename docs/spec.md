@@ -932,6 +932,7 @@ extern "c" {
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
 | `std.testing` | `test "name" { ... }` blocks (top-level item), `test "t" (env: Env)` / `test "t" (alloc: Allocator)`, `expect_eq` returning errors (tests are `!void`), an automatic per-test leak check |
+| `std.bench` | `bench "name" { setup; measure { body } }` blocks (top-level item, the parameters of a `test`; exactly one `measure`, S010; `bench` and `measure` are contextual words): `charmi bench` runs them, `charmi test` skips them; `keep(x)` returns `x` hidden from the optimizer (an empty `asm` with a memory clobber); the runner sizes batches (about 10 ms) and reports per iteration the median CPU time, its median absolute deviation, the minimum, the wall clock and the allocations (D-2069..D-2071) |
 | `std.llvm` | the LLVM-C API for the self-hosted compiler (phase 8): `init` (once per process); `std.llvm.ir` (linear `Context`, `MemoryBuffer`, `Module`, `Builder`; `parse_ir`), `std.llvm.target` (linear `TargetMachine`, `emit` with frame sizes, host CPU), `std.llvm.passes` (charmi0's pipelines); no `@link`: linked with `tools/llvm_config.py`'s words (decisions D-470..D-479) |
 
 ### 7.6 Packages, directories and imports
@@ -1599,7 +1600,7 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
 - [ ] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, the repository URL as identity (reverse-DNS form for flags and audit) used through short local names, `vendor`, `--locked`.
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
-- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test`.
+- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test` (docs/checklists/phase12i-watch-bench.md, D-2066).  Unit 1: `charmi watch [CMD ARGS...]` repeats `check` (the default), `build`, `run`, `test` or `fmt` when a file under the package's directory changes (not `target/`, `.git/`, hidden or editors' temporary files); a run starts after 100 ms without changes; a change cancels a `run` / `test` in progress (the program too) and restarts it; polling, at most 1% of a core (D-2067, D-2068).
 - [ ] 12j. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
 - [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests (unit 1: the package's and std's site, Markdown, cross-links, search, `--open`, doc examples in `charmi test`; D-2082, D-2083; docs/checklists/phase12k-doc.md).
 - [x] 12n. Toolchain pinning: `toolchain = "HASH"` in the workspace root (or a lone package) names the compiler by the identity `charmi --version` prints; a different compiler warns once (an error with `--locked-toolchain` / `CHARMI_LOCKED_TOOLCHAIN=1`), `charmi toolchain show|pin` (7.6, D-2098).

@@ -4,6 +4,8 @@
 // a `/bin/sh` wrapper writing to files until std.process gets extra child
 // fds (TEMP(8x), phase8x checklist item 5).
 
+import benchrun
+import buildcache
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -82,7 +84,8 @@ pub fn file_stem(path: []u8) []u8 {
 }
 
 /// `--filter` / `--exact` (D-216): any filter selects; a filter is
-/// contained in `module: name` (`--exact`: equal to the name or to it).
+/// contained in `module: name` or the printed label `module: "name"`
+/// (`--exact`: equal to the name or to either).
 pub fn selected(module: []u8, name: []u8, filters: [][]u8, exact: bool) Abort!bool {
     if filters.len == 0 { return Ok(true) }
     var q = List(u8).init(heap.page())
@@ -90,11 +93,15 @@ pub fn selected(module: []u8, name: []u8, filters: [][]u8, exact: bool) Abort!bo
     add(&mut q, module)?
     add(&mut q, ": ")?
     add(&mut q, name)?
+    // The label the report and `--list` print (`module: "name"`) selects too (D-2072).
+    var l = List(u8).init(heap.page())
+    defer l.deinit()
+    add_label(&mut l, module, name)?
     var hit = false
     for f in filters {
         if exact {
-            if f == name or f == q.as_slice() { hit = true }
-        } else if driver.contains(q.as_slice(), f) {
+            if f == name or f == q.as_slice() or f == l.as_slice() { hit = true }
+        } else if driver.contains(q.as_slice(), f) or driver.contains(l.as_slice(), f) {
             hit = true
         }
     }
@@ -304,6 +311,13 @@ const SH_WORDS: [3][]u8 = [
     "exec \"$0\" \"$1\" 3>\"$2\" >\"$3\" 2>\"$4\" </dev/null",
 ]
 
+// A benchmark's: std.bench reads its budget and sample count from `CHARMI_BENCH` (D-2070).
+const SH_BENCH_WORDS: [3][]u8 = [
+    "/bin/sh",
+    "-c",
+    "CHARMI_BENCH=\"$5\"; export CHARMI_BENCH; exec \"$0\" \"$1\" 3>\"$2\" >\"$3\" 2>\"$4\" </dev/null",
+]
+
 /// Runs test `index` of `exe` in its own process (stdin empty, output
 /// captured, the verdict on fd 3), killed after `timeout` s (0: none).
 /// The verdict and output are appended to `text`.
@@ -314,6 +328,23 @@ pub fn run_one(
     timeout: u32,
     tmp: []u8,
     text: &mut List(u8),
+) Abort!TestResult {
+    var none = List(u8).init(text.alloc)
+    defer none.deinit()
+    run_one_in(env, exe, index, timeout, tmp, None, text, &mut none)
+}
+
+/// `run_one` of a benchmark when `bench_env` (`CHARMI_BENCH`'s value) is given: the `sample`
+/// records of its verdict go to `samples` (D-2070).
+pub fn run_one_in(
+    env: &Env,
+    exe: []u8,
+    index: u64,
+    timeout: u32,
+    tmp: []u8,
+    bench_env: ?[]u8,
+    text: &mut List(u8),
+    samples: &mut List(u8),
 ) Abort!TestResult {
     var words = List(u8).init(text.alloc)
     errdefer words.deinit()
@@ -331,7 +362,7 @@ pub fn run_one(
     let pv = *ps.get(0)?
     let po = *ps.get(1)?
     let pe = *ps.get(2)?
-    for w in &SH_WORDS {
+    for w in if bench_env.is_some() { &SH_BENCH_WORDS } else { &SH_WORDS } {
         add(&mut words, w)?
         words.push(0)?
     }
@@ -341,6 +372,10 @@ pub fn run_one(
     words.push(0)?
     for p in &[pv, po, pe] {
         add(&mut words, p)?
+        words.push(0)?
+    }
+    if bench_env is Some(be) {
+        add(&mut words, be)?
         words.push(0)?
     }
     var argv = List([]u8).init(text.alloc)
@@ -390,7 +425,10 @@ pub fn run_one(
             add_dec(text, timeout as u64)?
             add(text, " s (`--timeout SECS`)")?
         } else {
-            r.passed = verdict_of(status, rec.as_slice(), text)?
+            var verdict = List(u8).init(text.alloc)
+            defer verdict.deinit()
+            benchrun.split_record(rec.as_slice(), &mut verdict, samples)?
+            r.passed = verdict_of(status, verdict.as_slice(), text)?
         }
         r.v_to = text.len()
     }
@@ -806,6 +844,10 @@ pub const TestArgs = struct {
     pub filters: [][]u8,
     pub exact: bool,
     pub no_run: bool,
+    /// `--list`: print the selected tests' names, run nothing (D-2072).
+    pub list: bool,
+    /// `--fail-fast`: stop after the first failure (D-2072).
+    pub fail_fast: bool,
     pub timeout: u32,
     /// `--error-format short`.
     pub short: bool,
@@ -823,6 +865,14 @@ pub const TestArgs = struct {
     /// `--json` (D-2023): `diagnostic` and `test` events on stdout instead
     /// of the human text.
     pub json: bool,
+    /// `charmi bench` (D-2069..D-2071): run the `bench` blocks and report their timings.
+    pub bench: bool,
+    /// `--time S` in ms (0: std.bench's default), `--samples N` (0: by time).
+    pub bench_time_ms: u64,
+    pub bench_samples: u32,
+    /// `--save NAME`, `--compare NAME`: target/bench/NAME.json.
+    pub bench_save: ?[]u8,
+    pub bench_compare: ?[]u8,
 }
 
 fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) }
@@ -974,6 +1024,7 @@ pub fn run_built(
     let status = ds.exit_status()
     if status != 0 { return Ok(status) }
     if not built { return Ok(2) }
+    if args.list { return list_selected(env, args, tests, ds, stdout, stderr) }
     if args.no_run and args.json { return Ok(0) }
     if args.no_run {
         // `--no-run` (phase 6h, D-387): built and linked, nothing run.
@@ -990,7 +1041,310 @@ pub fn run_built(
     defer text.deinit()
     var failures = List(Failure).init(ds.alloc())
     defer failures.deinit()
+    if args.bench {
+        return run_benches(env, args, exe, tmp, tests, ds, stdout, stderr, &mut text, &mut failures)
+    }
     run_selected(env, args, exe, tmp, tests, ds, stdout, stderr, &mut text, &mut failures)
+}
+
+// `target/bench/NAME.json` of the package around the current directory (else of the current
+// directory itself).
+fn baseline_path(env: &Env, name: []u8, out: &mut List(u8)) Abort!void {
+    var pre = Diagnostics.init(out.alloc)
+    defer pre.deinit()
+    if project.find_manifest(env, &mut pre, ".")? is Some(m) {
+        let at = out.len()
+        add(out, pre.get_text(m))?
+        driver.dirname(out)
+        // The current directory's own manifest: a relative path (`target/bench/NAME.json`).
+        let dir = out.as_slice().slice(at, out.len()) ?? ""
+        if dir.len == 0 or dir == "." {
+            out.truncate(at)
+        } else {
+            add(out, "/")?
+        }
+    }
+    add(out, "target/bench/")?
+    add(out, name)?
+    add(out, ".json")
+}
+
+// This machine's name (for a baseline's `host`): /proc/sys/kernel/hostname, else /etc/hostname.
+fn host_name(env: &Env, out: &mut List(u8)) void {
+    let paths: [2][]u8 = ["/proc/sys/kernel/hostname", "/etc/hostname"]
+    for p in &paths {
+        let _ = env.fs().read_into(p, out)
+        while out.len() > 0 and (out[out.len() - 1] == 10 or out[out.len() - 1] == 32) {
+            let _ = out.pop()
+        }
+        if out.len() > 0 { return }
+    }
+}
+
+// `charmi bench` (D-2069..D-2071): each selected benchmark in its own process, its timings
+// reported (or `--json` records), saved (`--save`) and compared (`--compare`).
+fn run_benches(
+    env: &Env,
+    args: &TestArgs,
+    exe: []u8,
+    tmp: []u8,
+    tests: &List(driver.TestEntry),
+    ds: &Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    text: &mut List(u8),
+    failures: &mut List(Failure),
+) Abort!u8 {
+    let alloc = text.alloc
+    var cfg = List(u8).init(alloc)
+    defer cfg.deinit()
+    add_dec(&mut cfg, args.bench_time_ms.saturating_mul(1000000))?
+    add(&mut cfg, " ")?
+    add_dec(&mut cfg, args.bench_samples as u64)?
+    if args.base.opt_level == 0 {
+        add(
+            stderr,
+            "warning: timing an unoptimized build (-O0): the numbers say little about optimized code\n",
+        )?
+        add(
+            stderr,
+            "  = help: drop -O0 / --profile dev; `charmi bench` builds with the release profile by default\n",
+        )?
+    }
+    var host = List(u8).init(alloc)
+    defer host.deinit()
+    host_name(env, &mut host)
+    var base_text = List(u8).init(alloc)
+    defer base_text.deinit()
+    if args.bench_compare is Some(name) {
+        var path = List(u8).init(alloc)
+        defer path.deinit()
+        baseline_path(env, name, &mut path)?
+        if env.fs().read_into(path.as_slice(), &mut base_text) is Err(_) {
+            add(stderr, "error: there are no saved results `")?
+            add(stderr, name)?
+            add(stderr, "` (")?
+            add(stderr, path.as_slice())?
+            add(stderr, ")\n  = help: save them first: `charmi bench --save ")?
+            add(stderr, name)?
+            add(stderr, "`\n")?
+            flush_live(env, args, stdout, stderr)
+            return Ok(2)
+        }
+        var bh = List(u8).init(alloc)
+        defer bh.deinit()
+        benchrun.baseline_host(base_text.as_slice(), alloc, &mut bh)?
+        var ours = List(u8).init(alloc)
+        defer ours.deinit()
+        events.put_string(host.as_slice(), &mut ours)?
+        if bh.len() > 0 and bh.as_slice() != ours.as_slice() {
+            add(stderr, "note: `")?
+            add(stderr, name)?
+            add(stderr, "` was saved on ")?
+            add(stderr, bh.as_slice())?
+            add(stderr, ", this is ")?
+            add(stderr, ours.as_slice())?
+            add(stderr, ": the changes compare two machines\n")?
+        }
+    }
+    var compiler = List(u8).init(alloc)
+    defer compiler.deinit()
+    var saved = List(u8).init(alloc)
+    defer saved.deinit()
+    if args.bench_save.is_some() { let _ = buildcache.compiler_id(env, &mut compiler) }
+    let target = args.base.target ?? "host"
+    var ran: usize = 0
+    var filtered: u64 = 0
+    var k: usize = 0
+    while k < tests.len() {
+        let te = tests[k]
+        k += 1
+        let module = ds.get_text(te.module)
+        let name = ds.get_text(te.name)
+        if not te.is_bench { continue }
+        if not selected(module, name, args.filters, args.exact)? {
+            filtered = filtered +% 1
+            continue
+        }
+        let l_from = text.len()
+        add_label(text, module, name)?
+        let l_to = text.len()
+        var samples = List(u8).init(alloc)
+        defer samples.deinit()
+        let r = run_one_in(
+            env,
+            exe,
+            (k -% 1) as u64,
+            args.timeout,
+            tmp,
+            Some(cfg.as_slice()),
+            text,
+            &mut samples,
+        )?
+        ran = ran +% 1
+        let label = text.as_slice().slice(l_from, l_to) ?? ""
+        let problem = if r.passed { benchrun.timing_problem(samples.as_slice()) } else { None }
+        let st = if r.passed and problem.is_none() {
+            benchrun.stats_of(samples.as_slice(), alloc)?
+        } else {
+            None
+        }
+        if not args.json {
+            add(stdout, "bench ")?
+            add(stdout, label)?
+            add(stdout, " ... ")?
+        }
+        match st {
+            Some(s) => {
+                var base: ?benchrun.Stats = None
+                if base_text.len() > 0 {
+                    if benchrun.baseline_of(base_text.as_slice(), label, alloc)? is Some(b) {
+                        base = Some(b.0)
+                    }
+                }
+                if args.json {
+                    benchrun.put_record(stdout, label, &s, "", "", "")?
+                } else {
+                    benchrun.report_line(stdout, &s, base)?
+                    add(stdout, "\n")?
+                }
+                if args.bench_save.is_some() {
+                    benchrun.put_record(
+                        &mut saved,
+                        label,
+                        &s,
+                        compiler.as_slice(),
+                        host.as_slice(),
+                        target,
+                    )?
+                }
+                if benchrun.looks_empty(&s) {
+                    add(stderr, "warning: bench `")?
+                    add(stderr, name)?
+                    add(
+                        stderr,
+                        "` takes about as long as an empty `measure` loop; the optimizer probably removed the work\n",
+                    )?
+                    add(
+                        stderr,
+                        "  = help: pass the result to bench.keep (`measure { _ = bench.keep(f(x)) }`), and the input too when it is a constant (`f(bench.keep(x))`)\n",
+                    )?
+                }
+            },
+            None => {
+                var fr = r
+                if r.passed {
+                    fr.passed = false
+                    fr.v_from = text.len()
+                    add(
+                        text,
+                        problem ?? "it never reached its `measure { .. }` block (no timings)",
+                    )?
+                    fr.v_to = text.len()
+                }
+                if args.json {
+                    // A gate over --json sees which benchmark failed and why (the correctness review).
+                    add(stdout, "{\"type\":\"bench\",\"name\":")?
+                    events.put_string(text.as_slice().slice(l_from, l_to) ?? "", stdout)?
+                    add(stdout, ",\"result\":\"failed\",\"error\":")?
+                    events.put_string(text.as_slice().slice(fr.v_from, fr.v_to) ?? "", stdout)?
+                    add(stdout, "}\n")?
+                } else {
+                    add(stdout, "FAILED\n")?
+                }
+                failures.push(Failure { l_from: l_from, l_to: l_to, r: fr })?
+            },
+        }
+        flush_live(env, args, stdout, stderr)
+    }
+    if not args.json {
+        write_failures(stdout, text.as_slice(), failures.as_slice())?
+        if ran == 0 and filtered == 0 {
+            add(stdout, "no `bench` blocks to run\n")?
+        } else if ran == 0 {
+            add(stdout, "no benchmark matched the filter (")?
+            add_dec(stdout, filtered)?
+            add(stdout, " filtered out; `charmi bench --list` names them)\n")?
+        } else if failures.len() > 0 or filtered > 0 {
+            // The per-benchmark lines are the result; a summary only when something is missing.
+            add(stdout, "\nbench result: ")?
+            add(stdout, if failures.len() > 0 { "FAILED. " } else { "ok. " })?
+            add_dec(stdout, ran as u64)?
+            add(stdout, if ran == 1 { " benchmark run; " } else { " benchmarks run; " })?
+            add_dec(stdout, failures.len() as u64)?
+            add(stdout, " failed; ")?
+            add_dec(stdout, filtered)?
+            add(stdout, " filtered out\n")?
+        }
+    }
+    if args.bench_save is Some(name) and saved.len() > 0 {
+        var path = List(u8).init(alloc)
+        defer path.deinit()
+        baseline_path(env, name, &mut path)?
+        // The records of benchmarks this run did not time (filtered out, failed) stay (the
+        // correctness review: a `--filter` run must not drop the rest of a baseline).
+        var old = List(u8).init(alloc)
+        defer old.deinit()
+        let _ = env.fs().read_into(path.as_slice(), &mut old)
+        benchrun.merge_records(old.as_slice(), &mut saved)?
+        var dir = List(u8).init(alloc)
+        defer dir.deinit()
+        add(&mut dir, path.as_slice())?
+        driver.dirname(&mut dir)
+        if make_dirs(env, dir.as_slice()) is Err(_) or
+            env.fs().write_file(path.as_slice(), saved.as_slice()) is Err(_) {
+            add(stderr, "error: cannot write ")?
+            add(stderr, path.as_slice())?
+            add(stderr, "\n")?
+            flush_live(env, args, stdout, stderr)
+            return Ok(1)
+        }
+        if not args.json {
+            add(stdout, "saved to ")?
+            add(stdout, path.as_slice())?
+            add(stdout, "\n")?
+        }
+    }
+    if args.bench_save is Some(name) and saved.len() == 0 and not args.json {
+        add(stdout, "nothing saved to `")?
+        add(stdout, name)?
+        add(stdout, "`: no benchmark was timed\n")?
+    }
+    flush_live(env, args, stdout, stderr)
+    Ok(if failures.len() > 0 { 1 } else { 0 })
+}
+
+// `--list`: each selected test's `module: "name"`, one per line, then
+// `N tests`; nothing runs.
+fn list_selected(
+    env: &Env,
+    args: &TestArgs,
+    tests: &List(driver.TestEntry),
+    ds: &Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    var n: u64 = 0
+    var k: usize = 0
+    while k < tests.len() {
+        let te = tests[k]
+        k += 1
+        let module = ds.get_text(te.module)
+        let name = ds.get_text(te.name)
+        if not selected(module, name, args.filters, args.exact)? { continue }
+        add_label(stdout, module, name)?
+        add(stdout, "\n")?
+        n = n +% 1
+    }
+    add(stdout, "\n")?
+    add_dec(stdout, n)?
+    if args.bench {
+        add(stdout, if n == 1 { " benchmark\n" } else { " benchmarks\n" })?
+    } else {
+        add(stdout, if n == 1 { " test\n" } else { " tests\n" })?
+    }
+    flush_live(env, args, stdout, stderr)
+    Ok(0)
 }
 
 // The loop of `run_built`: every selected test in its own process.
@@ -1010,6 +1364,7 @@ fn run_selected(
     var filtered: u64 = 0
     var k: usize = 0
     while k < tests.len() {
+        if args.fail_fast and failures.len() > 0 { break }
         let te = tests[k]
         let module = ds.get_text(te.module)
         let name = ds.get_text(te.name)
@@ -1041,7 +1396,23 @@ fn run_selected(
         }
         k += 1
     }
-    if not args.json { write_report(stdout, ran, text.as_slice(), failures.as_slice(), filtered)? }
+    // `--fail-fast`: the selected tests after the failure did not run.
+    var skipped: u64 = 0
+    while k < tests.len() {
+        let te = tests[k]
+        k += 1
+        if selected(ds.get_text(te.module), ds.get_text(te.name), args.filters, args.exact)? {
+            skipped = skipped +% 1
+        }
+    }
+    if not args.json {
+        write_report(stdout, ran, text.as_slice(), failures.as_slice(), filtered)?
+        if skipped > 0 {
+            add_dec(stdout, skipped)?
+            add(stdout, if skipped == 1 { " test" } else { " tests" })?
+            add(stdout, " not run: stopped at the first failure (--fail-fast)\n")?
+        }
+    }
     flush_live(env, args, stdout, stderr)
     Ok(if failures.len() > 0 { 1 } else { 0 })
 }
