@@ -785,21 +785,21 @@ pub const Out = struct {
     pub fn mark(self: &Self) usize { self.buf.len() }
 
     /// Puts the length of the bytes written since `start` (a `mark`) in
-    /// front of them as prefix `p` (a varint of at most `bytes` bytes, 0:
-    /// five): `TooLong` over `max`.  For frames and sub-messages whose size
-    /// is known only once written.
+    /// front of them as prefix `p` (a varint of at most `max_bytes` bytes
+    /// when given, as in `Framing`): `TooLong` over `max`.  For frames and
+    /// sub-messages whose size is known only once written.
     pub fn prefix_from(
         self: &mut Self,
         comptime field: []u8,
         comptime proto: Protocol,
         comptime p: Prefix,
-        comptime bytes: usize,
+        comptime max_bytes: ?usize,
         start: usize,
         max: usize,
     ) Error!void {
         let body = self.buf.len() -% start
         let end = self.buf.len()
-        self.length_capped(field, proto, p, bytes, body, max)?
+        self.length_capped(field, proto, p, comptime max_bytes ?? 0, body, max)?
         // Rotate the prefix (written at the end) in front of the body.
         let len = self.buf.len()
         reverse(&mut self.buf, start, end)
@@ -1098,8 +1098,11 @@ pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx)
     comptime for v in E.variants {
         // (A variant without a packet is `check_dispatch`'s error.)
         comptime if v.has_payload and is_packet(v.payload) {
-            if id == (comptime packet_id(v.payload)) and (comptime packet_versions(v.payload)).has(cx.version) {
-                let p = read_struct(proto, v.payload, data, &mut r, cx, comptime short_name(v.payload))?
+            if id == (comptime packet_id(v.payload)) and
+                (comptime packet_versions(v.payload)).has(cx.version) {
+                let p = read_struct(proto, v.payload, data, &mut r, cx, comptime short_name(
+                    v.payload,
+                ))?
                 if r.remaining(data) != 0 {
                     return Err(
                         Error.TrailingBytes(
@@ -1134,9 +1137,21 @@ pub const Framing = struct {
 /// does not hold a whole frame yet (`r` is left where it was: read more and
 /// call again).  A prefix over its byte cap, negative, over `max` or under
 /// `min` is an error even when the body has not arrived.
-pub fn next_frame(comptime proto: Protocol, comptime f: Framing, data: []u8, r: &mut In) Error!?[]u8 {
+pub fn next_frame(
+    comptime proto: Protocol,
+    comptime f: Framing,
+    data: []u8,
+    r: &mut In,
+) Error!?[]u8 {
     let start = r.pos
-    let n = match r.length_capped("frame", data, proto, f.prefix, comptime f.max_bytes ?? 0, f.max) {
+    let n = match r.length_capped(
+        "frame",
+        data,
+        proto,
+        f.prefix,
+        comptime f.max_bytes ?? 0,
+        f.max,
+    ) {
         Ok(n) => n,
         Err(Error.Truncated(_)) => {
             // A prefix or body still arriving.
@@ -1144,7 +1159,9 @@ pub fn next_frame(comptime proto: Protocol, comptime f: Framing, data: []u8, r: 
                 Some(len) => {
                     if len < f.min {
                         r.pos = start
-                        return Err(Error.TooShort(fault("frame", start, len.bit_cast(i64), f.min as u64)))
+                        return Err(
+                            Error.TooShort(fault("frame", start, len.bit_cast(i64), f.min as u64)),
+                        )
                     }
                 },
                 None => {},
@@ -1178,10 +1195,17 @@ fn prefix_complete(comptime proto: Protocol, comptime f: Framing, data: []u8, st
 
 /// Closes a frame begun at `start` (an `out.mark()`): puts its length in
 /// front of it; `TooLong` over `f.max`, `TooShort` under `f.min`.
-pub fn end_frame(comptime proto: Protocol, comptime f: Framing, out: &mut Out, start: usize) Error!void {
+pub fn end_frame(
+    comptime proto: Protocol,
+    comptime f: Framing,
+    out: &mut Out,
+    start: usize,
+) Error!void {
     let n = out.mark() -% start
-    if n < f.min { return Err(Error.TooShort(fault("frame", start, n.bit_cast(i64), f.min as u64))) }
-    out.prefix_from("frame", proto, f.prefix, comptime f.max_bytes ?? 0, start, f.max)
+    if n < f.min {
+        return Err(Error.TooShort(fault("frame", start, n.bit_cast(i64), f.min as u64)))
+    }
+    out.prefix_from("frame", proto, f.prefix, f.max_bytes, start, f.max)
 }
 
 // -- deriving (internal) ----------------------------------------------------------
@@ -1305,9 +1329,17 @@ fn read_field(
         Ok(Some(read_field(proto, option_inner(T), a, data, r, cx, path)?))
     } else if T.kind_of == TypeKind.Struct {
         comptime if kind(a) == Kind.Sub {
-            let n = r.length(path, data, proto, comptime prefix(proto, a), comptime limit(proto, a))?
+            let n = r.length_capped(
+                path,
+                data,
+                proto,
+                comptime prefix(proto, a),
+                comptime max_bytes(a),
+                comptime limit(proto, a),
+            )?
             let end = r.pos +% n
-            let part = data.slice(0, end) ?? return Err(Error.Truncated(fault(path, data.len, 0, 0)))
+            let part = data.slice(0, end)
+                ?? return Err(Error.Truncated(fault(path, data.len, 0, 0)))
             let v = read_struct(proto, T, part, r, cx, path)?
             if r.pos != end {
                 return Err(Error.TrailingBytes(fault(path, r.pos, (end -% r.pos).bit_cast(i64), 0)))
@@ -1331,7 +1363,11 @@ fn read_field(
         }
         // A fixed discriminant is read unsigned; an `enum(i8)` value -1 is
         // the byte 0xff, so a miss tries the sign-extended value too.
-        let back = comptime if is_var(enum_kind(T, a)) { n } else { sign_extend(n, width(bits_type(T))) }
+        let back = comptime if is_var(enum_kind(T, a)) {
+            n
+        } else {
+            sign_extend(n, width(bits_type(T)))
+        }
         Ok(T.try_from(n) ?? T.try_from(back) ?? return Err(Error.BadEnum(fault(path, at, n, 0))))
     } else if T.kind_of == TypeKind.Array {
         comptime if T.child == u8 {
@@ -1350,7 +1386,14 @@ fn read_field(
     } else if T == bool {
         r.boolean(path, data, proto.bools)
     } else if kind(a) == Kind.Str {
-        r.str(path, data, proto, comptime prefix(proto, a), comptime limit(proto, a), comptime unit(a))
+        r.str(
+            path,
+            data,
+            proto,
+            comptime prefix(proto, a),
+            comptime limit(proto, a),
+            comptime unit(a),
+        )
     } else if kind(a) == Kind.Bytes {
         r.bytes(path, data, proto, comptime prefix(proto, a), comptime limit(proto, a))
     } else if kind(a) == Kind.Rest {
@@ -1405,7 +1448,14 @@ fn write_field(
         comptime if kind(a) == Kind.Sub {
             let start = out.mark()
             write_struct(proto, T, v, out, cx, path)?
-            out.prefix_from(path, proto, comptime prefix(proto, a), 0, start, comptime limit(proto, a))
+            out.prefix_from(
+                path,
+                proto,
+                comptime prefix(proto, a),
+                comptime sub_cap(a),
+                start,
+                comptime limit(proto, a),
+            )
         } else {
             write_struct(proto, T, v, out, cx, path)
         }
@@ -1435,7 +1485,14 @@ fn write_field(
     } else if T == bool {
         out.boolean(path, *v)
     } else if kind(a) == Kind.Str {
-        out.str(path, proto, comptime prefix(proto, a), comptime limit(proto, a), comptime unit(a), *v)
+        out.str(
+            path,
+            proto,
+            comptime prefix(proto, a),
+            comptime limit(proto, a),
+            comptime unit(a),
+            *v,
+        )
     } else if kind(a) == Kind.Bytes {
         out.bytes(path, proto, comptime prefix(proto, a), comptime limit(proto, a), *v)
     } else if kind(a) == Kind.Rest {
@@ -1445,7 +1502,15 @@ fn write_field(
         out.length(path, proto, comptime prefix(proto, a), items.len, comptime limit(proto, a))?
         for k in 0..items.len {
             let x = items.get(k) ?? break
-            write_field(proto, T.child, comptime item_wire(a), x, out, cx, comptime item_path(path))?
+            write_field(
+                proto,
+                T.child,
+                comptime item_wire(a),
+                x,
+                out,
+                cx,
+                comptime item_path(path),
+            )?
         }
         Ok()
     } else if is_var(kind(a)) {
@@ -1510,6 +1575,11 @@ fn endian_of(comptime proto: Protocol, comptime k: Kind) Endian {
     }
 }
 
+// `max_bytes` as `prefix_from` takes it.
+fn sub_cap(comptime a: ?wire) ?usize {
+    match a { Some(w) => w.max_bytes, None => None }
+}
+
 fn max_bytes(comptime a: ?wire) usize {
     match a { Some(w) => w.max_bytes ?? 0, None => 0 }
 }
@@ -1518,9 +1588,14 @@ fn max_bytes(comptime a: ?wire) usize {
 fn item_wire(comptime a: ?wire) ?wire {
     match a {
         Some(w) => match w.item {
-            Some(k) => Some(
-                wire { kind: k, max: None, unit: None, prefix: None, max_bytes: None, item: None },
-            ),
+            Some(k) => Some(wire {
+                kind: k,
+                max: None,
+                unit: None,
+                prefix: None,
+                max_bytes: None,
+                item: None
+            }),
             None => None,
         },
         None => None,
@@ -1707,7 +1782,8 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
     }
     comptime if P.linear { @compile_error(linear_message(P)) }
     comptime for f in P.fields {
-        comptime if versions(f.annotation(since), f.annotation(until)).given() and not is_option(f.ty) {
+        comptime if versions(f.annotation(since), f.annotation(until)).given() and
+            not is_option(f.ty) {
             @compile_error(
                 text.fmt(
                     "std.wire: `{}` has `@since` / `@until`, so it is absent at some versions: make it `?{}`",
@@ -1887,9 +1963,9 @@ fn field_problem(comptime T: type, comptime a: ?wire, comptime path: []u8) []u8 
             (path, kind_name(kind(a))),
         )
     }
-    comptime if not is_var(kind(a)) and max_bytes(a) > 0 {
+    comptime if not is_var(kind(a)) and kind(a) != Kind.Sub and max_bytes(a) > 0 {
         return text.fmt(
-            "std.wire: `{}`: `max_bytes` goes with a varint kind, not `.{}`",
+            "std.wire: `{}`: `max_bytes` goes with a varint kind or `.Sub` (its varint prefix), not `.{}`",
             (path, kind_name(kind(a))),
         )
     }
