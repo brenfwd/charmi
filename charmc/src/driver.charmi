@@ -20,6 +20,7 @@ import checkkey
 import cir
 import cir.Cir
 import codegen
+import csources
 import csyms
 import ct.value
 import deps
@@ -2147,20 +2148,63 @@ fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
     var largs = List(u8).init(ds.alloc())
     defer largs.deinit()
     link_args_of(res, opts, ds, &mut largs)?
+    if not csources.has_native(largs.as_slice()) {
+        return link_with(env, opts, res, ds, output, libs.as_slice(), largs.as_slice())
+    }
+    // `[build] c_sources` / `system_libs` (12h): compiled and looked up at
+    // every link, the objects in a directory of their own.
+    let tg0 = opts.target ?? ""
+    if (opts.static ?? false) or (tg0.len > 0 and targets.os_of_triple(tg0) == targets.WASI) {
+        let msg = ds.text("`[build] c_sources` and `system_libs` are not supported for static or wasm32-wasi links yet")?
+        let id = ds.error(csources.CODE, msg, None, diagnostics.EMPTY)?
+        let h = ds.text("link dynamically for the host or a native `--target` (decisions D-2059)")?
+        ds.set_help(id, h)
+        return Ok(false)
+    }
+    var tmp = List(u8).init(ds.alloc())
+    defer tmp.deinit()
+    if not make_temp_dir(env, "charmc-c-", &mut tmp) {
+        let msg = ds.text("cannot create a temporary directory for compiling C sources")?
+        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        return Ok(false)
+    }
+    var made = List(u8).init(ds.alloc())
+    defer made.deinit()
+    var full = List(u8).init(ds.alloc())
+    defer full.deinit()
+    let built = csources.resolve(env, opts, ds, largs.as_slice(), tmp.as_slice(), &mut full, &mut made)?
+    let ok = built and link_with(env, opts, res, ds, output, libs.as_slice(), full.as_slice())?
+    csources.remove_made(env, tmp.as_slice(), made.as_slice())
+    Ok(ok)
+}
+
+// The rest of `stage_link`: the static checks, then the link, with the
+// library words `libs` and the link arguments `largs`.
+fn link_with(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+    output: []u8,
+    libs0: []u8,
+    largs: []u8,
+) Abort!bool {
+    var libs = List(u8).init(ds.alloc())
+    defer libs.deinit()
+    put(&mut libs, libs0)?
     var libc = List(u8).init(ds.alloc())
     defer libc.deinit()
     var ossl = List(u8).init(ds.alloc())
     defer ossl.deinit()
     var ok = true
     if opts.static ?? false {
-        ok = static_checks(env, opts, res, &mut libs, largs.as_slice(), &mut libc, &mut ossl, ds)?
+        ok = static_checks(env, opts, res, &mut libs, largs, &mut libc, &mut ossl, ds)?
     }
     let tg = opts.target ?? ""
     if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
-        ok = wasi_link(env, res, output, libs.as_slice(), largs.as_slice(), ds)?
+        ok = wasi_link(env, res, output, libs.as_slice(), largs, ds)?
         ossl.deinit()
         libc.deinit()
-        largs.deinit()
         libs.deinit()
         return Ok(ok)
     }
@@ -2171,7 +2215,7 @@ fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
             output,
             libs.as_slice(),
             opts.target,
-            largs.as_slice(),
+            largs,
             libc.as_slice(),
             ossl.as_slice(),
             opts.pie ?? true,
@@ -2981,6 +3025,7 @@ pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) 
     let sp = match &res.search { Some(s) => s, None => return Ok() }
     if manifest_of(sp) is Some(m) {
         manifest_link_args(ds, m, out)?
+        csources.manifest_words(ds, m, out)?
     }
     // TEMP(8x): project.SearchPath.dependency_link_args (8f).
     var deps_args = List(u8).init(ds.alloc())
@@ -2997,6 +3042,7 @@ pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) 
             if flag and cheaders.word_in(deps_args.as_slice(), a) { continue }
             word(&mut deps_args, a)?
         }
+        csources.manifest_words(ds, m, &mut deps_args)?
     }
     put(out, deps_args.as_slice())?
     Ok()
@@ -3919,7 +3965,7 @@ fn which_in(env: &Env, path: []u8, name: []u8, cand: &mut List(u8)) bool {
 }
 
 // The note `command: ` + `shlex.join(cmd)` (`cmd` NUL words).
-fn command_note(ds: &mut Diagnostics, id: u32, cmd: []u8) Abort!void {
+pub fn command_note(ds: &mut Diagnostics, id: u32, cmd: []u8) Abort!void {
     var j = List(u8).init(ds.alloc())
     errdefer j.deinit()
     put(&mut j, "command: ")?
@@ -4235,6 +4281,19 @@ fn link_in(
 // (128+N.. as Python's negative status: -N becomes 256-N), or None after
 // D002 `cannot run linker`.
 fn run_capture(env: &Env, cmd_words: []u8, out: &mut List(u8), ds: &mut Diagnostics) Abort!?i64 {
+    run_tool(env, cmd_words, "linker", out, ds)
+}
+
+/// `run_capture` for a tool that is not the linker (`what` names it in the
+/// D002 `cannot run WHAT `CMD``: the C compiler of a `[build] c_sources`,
+/// `pkg-config`; phase 12h).
+pub fn run_tool(
+    env: &Env,
+    cmd_words: []u8,
+    what: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!?i64 {
     var cmd = List([]u8).init(ds.alloc())
     errdefer cmd.deinit()
     split_words(cmd_words, &mut cmd)?
@@ -4247,7 +4306,9 @@ fn run_capture(env: &Env, cmd_words: []u8, out: &mut List(u8), ds: &mut Diagnost
         Err(_) => {
             // TEMP(8x): the spawn error's text (Python's `[Errno N] ...: 'cc'`).
             let m = ds.mark()
-            ds.push("cannot run linker `")?
+            ds.push("cannot run ")?
+            ds.push(what)?
+            ds.push(" `")?
             ds.push(cc0)?
             ds.push("`")?
             let msg = ds.since(m)

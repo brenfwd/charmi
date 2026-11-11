@@ -1,0 +1,732 @@
+// csources: C sources and system libraries of `[build]` (phase 12h, D-2058..).
+//
+// `[build] c_sources = ["src/*.c"]` names C files (paths and `*` / `**` globs
+// relative to charmi.toml) that the link's C compiler (`$CC`, else clang, else
+// cc: the compiler the program is linked with) compiles to objects and links
+// into the program; `c_include` adds `-I` directories, `c_flags` a short
+// checked list of flags; `system_libs = ["sqlite3"]` runs `pkg-config --cflags
+// --libs NAME` for each name (its `-I` / `-D` go to the C compiler, the rest to
+// the link).
+//
+// The manifest's keys travel with the other link arguments as marker words
+// (first byte 1, `manifest_words`), so a `build` hit that replays the link
+// arguments replays them too; `resolve` turns the markers into object paths and
+// libraries at every link, so nothing is stale: the glob, the files and
+// `pkg-config` are asked again each time.  What is cached is the work: one
+// object per C file in the build cache's `obj` namespace, keyed by the file's
+// path and hash, the flags (the `pkg-config` answer included), the target, the
+// optimization level and the C compiler; the entry also lists the headers the
+// compiler read (`-MMD`) with their hashes, so a header edit is a miss and a
+// compile with an unchanged set of files a hit.
+
+import buildcache
+import buildcache.Rd
+import buildstore
+import cheaders
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import driver.Options
+import inputs
+import project
+import std.collections.List
+import std.env.Env
+import std.mem
+
+pub const CODE: []u8 = "D016"
+
+const W_DIR: []u8 = "\x01dir="
+const W_PKG: []u8 = "\x01pkg="
+const W_SRC: []u8 = "\x01src="
+const W_INC: []u8 = "\x01inc="
+const W_FLAG: []u8 = "\x01flag="
+const W_LIB: []u8 = "\x01lib="
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+// `w` and its NUL.
+fn word(out: &mut List(u8), w: []u8) Abort!void {
+    put(out, w)?
+    match out.push(0) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+// `a` + `b` and a NUL.
+fn word2(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    put(out, a)?
+    word(out, b)
+}
+
+fn push_slice(out: &mut List([]u8), s: []u8) Abort!void {
+    match out.push(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+// -- the manifest's words ------------------------------------------------------------------------
+
+/// The marker words of manifest `m`'s `c_sources`, `c_include`, `c_flags` and
+/// `system_libs` into `out` (nothing for a manifest without `c_sources` and
+/// `system_libs`, so the common case's link arguments do not change).
+pub fn manifest_words(ds: &Diagnostics, m: &project.Manifest, out: &mut List(u8)) Abort!void {
+    if m.c_sources.len() == 0 and m.system_libs.len() == 0 { return Ok() }
+    var abs = List(u8).init(ds.alloc())
+    defer abs.deinit()
+    let dir = ds.get_text(m.dir)
+    word2(out, W_DIR, if driver.abspath(dir, &mut abs) { abs.as_slice() } else { dir })?
+    word2(out, W_PKG, ds.get_text(m.name ?? diagnostics.EMPTY))?
+    for t in m.c_sources.as_slice() { word2(out, W_SRC, ds.get_text(t))? }
+    for t in m.c_include.as_slice() { word2(out, W_INC, ds.get_text(t))? }
+    for t in m.c_flags.as_slice() { word2(out, W_FLAG, ds.get_text(t))? }
+    for t in m.system_libs.as_slice() { word2(out, W_LIB, ds.get_text(t))? }
+    Ok()
+}
+
+/// Whether `words` (link arguments) hold marker words.
+pub fn has_native(words: []u8) bool {
+    var i: usize = 0
+    while i < words.len {
+        if words[i] == 1 { return true }
+        while i < words.len and words[i] != 0 { i += 1 }
+        i += 1
+    }
+    false
+}
+
+/// Replaces the marker words of `words` in `out` by what they stand for: the
+/// objects of the C files (compiled into `tmp`, or taken from the cache) and
+/// the libraries `pkg-config` names; other words pass through.  Every file
+/// made in `tmp` is appended (NUL words) to `made` for `remove_made`.  False
+/// after a diagnostic (D016).
+pub fn resolve(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    words: []u8,
+    tmp: []u8,
+    out: &mut List(u8),
+    made: &mut List(u8),
+) Abort!bool {
+    var all = List([]u8).init(ds.alloc())
+    defer all.deinit()
+    driver.split_words(words, &mut all)?
+    // A package's marker words run from its `dir=` word to the next one.
+    let ws = all.as_slice()
+    var start: usize = 0
+    var ok = true
+    var i: usize = 0
+    while i < ws.len and ok {
+        let w = *(ws.get(i) ?? break)
+        i += 1
+        if w.len == 0 or w[0] != 1 {
+            word(out, w)?
+            start = i
+            continue
+        }
+        let next_dir = match ws.get(i) {
+            Some(n) => mem.starts_with(u8, *n, W_DIR),
+            None => true,
+        }
+        if next_dir {
+            let group = ws.slice(start, i) ?? &[]
+            ok = build_group(env, opts, ds, group, tmp, out, made)?
+            start = i
+        }
+    }
+    Ok(ok)
+}
+
+/// Removes the files `resolve` made in `tmp`, then `tmp`.
+pub fn remove_made(env: &Env, tmp: []u8, made: []u8) void {
+    var i: usize = 0
+    while i < made.len {
+        var j = i
+        while j < made.len and made[j] != 0 { j += 1 }
+        _ = env.fs().remove_file(made.slice(i, j) ?? "")
+        i = j + 1
+    }
+    _ = env.fs().remove_dir(tmp)
+}
+
+// -- one package ---------------------------------------------------------------------------------
+
+// The value of the marker word `w` when it starts with `key`.
+fn value_of(w: []u8, key: []u8) ?[]u8 {
+    if mem.starts_with(u8, w, key) { w.slice(key.len, w.len) } else { None }
+}
+
+// One package's marker words (`dir=` first): its system libraries, then its
+// C files: objects appended to `out` as link words, the libraries' link flags
+// too.
+fn build_group(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    group: [][]u8,
+    tmp: []u8,
+    out: &mut List(u8),
+    made: &mut List(u8),
+) Abort!bool {
+    var dir: []u8 = ""
+    var pkg: []u8 = ""
+    for w in group {
+        if value_of(w, W_DIR) is Some(v) { dir = v }
+        if value_of(w, W_PKG) is Some(v) { pkg = v }
+    }
+    var cflags = List(u8).init(ds.alloc())
+    defer cflags.deinit()
+    for w in group {
+        if value_of(w, W_LIB) is Some(lib) {
+            if not pkg_config(env, ds, lib, &mut cflags, out)? { return Ok(false) }
+        }
+    }
+    var files = List(u8).init(ds.alloc())
+    defer files.deinit()
+    for w in group {
+        if value_of(w, W_SRC) is Some(pat) {
+            if not expand(env, ds, dir, pat, &mut files)? { return Ok(false) }
+        }
+    }
+    if files.len() == 0 { return Ok(true) }
+    for w in group {
+        if value_of(w, W_INC) is Some(inc) {
+            var d = List(u8).init(ds.alloc())
+            defer d.deinit()
+            if not inside(ds, dir, inc, "c_include")? { return Ok(false) }
+            put(&mut d, "-I")?
+            join(&mut d, dir, inc)?
+            word(&mut cflags, d.as_slice())?
+        }
+    }
+    for w in group {
+        if value_of(w, W_FLAG) is Some(f) { word(&mut cflags, f)? }
+    }
+    var n: usize = 0
+    while n < cheaders.word_count(files.as_slice()) {
+        let src = cheaders.word_at(files.as_slice(), n)
+        if not compile_one(env, opts, ds, dir, pkg, src, cflags.as_slice(), tmp, out, made)? {
+            return Ok(false)
+        }
+        n += 1
+    }
+    Ok(true)
+}
+
+// `dir/rel` into `out` (rel not absolute: `inside` checked it).
+fn join(out: &mut List(u8), dir: []u8, rel: []u8) Abort!void {
+    put(out, dir)?
+    if not mem.ends_with(u8, dir, "/") { put(out, "/")? }
+    put(out, rel)
+}
+
+// D016 naming `what` and a help.
+fn report(ds: &mut Diagnostics, msg: diagnostics.Text, help: []u8) Abort!u32 {
+    let id = ds.error(CODE, msg, None, diagnostics.EMPTY)?
+    if help.len > 0 {
+        let h = ds.text(help)?
+        ds.set_help(id, h)
+    }
+    Ok(id)
+}
+
+// The paths of a package's C stay inside its directory: not absolute, no
+// `..` segment (a dependency's manifest must not make the build read
+// elsewhere, D-2062).  D016 and false otherwise.
+fn inside(ds: &mut Diagnostics, dir: []u8, rel: []u8, key: []u8) Abort!bool {
+    var bad = mem.starts_with(u8, rel, "/")
+    var i: usize = 0
+    while i <= rel.len and not bad {
+        var j = i
+        while j < rel.len and rel[j] != 47 { j += 1 }
+        if mem.eql(u8, rel.slice(i, j) ?? "", "..") { bad = true }
+        i = j + 1
+    }
+    if not bad { return Ok(true) }
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(rel)?
+    ds.push("` in `[build] ")?
+    ds.push(key)?
+    ds.push("` is outside the package `")?
+    ds.push(dir)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let _ = report(
+        ds,
+        msg,
+        "write a path below the directory of charmi.toml (no leading `/`, no `..`); files of another directory belong to a package of their own, added under `[dependencies]`",
+    )?
+    Ok(false)
+}
+
+// -- globs ---------------------------------------------------------------------------------------
+
+// The names of directory `path`, sorted, as NUL words into `out`; false when
+// it cannot be read.
+fn sorted_names(env: &Env, path: []u8, out: &mut List(u8)) Abort!bool {
+    var raw = List(u8).init(out.alloc)
+    defer raw.deinit()
+    if not inputs.names_now(env, path, &mut raw) { return Ok(false) }
+    var starts = List(usize).init(out.alloc)
+    defer starts.deinit()
+    let r = raw.as_slice()
+    var a: usize = 0
+    while a < r.len {
+        match starts.push(a) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        while a < r.len and r[a] != 0 { a += 1 }
+        a += 1
+    }
+    var i: usize = 1
+    while i < starts.len() {
+        var j = i
+        while j > 0 {
+            let x = *(starts.get(j - 1) ?? break)
+            let y = *(starts.get(j) ?? break)
+            if diagnostics.compare_bytes(cheaders.word_at(r, y), cheaders.word_at(r, x)) >= 0 { break }
+            let _ = starts.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    for st in starts.iter() { word(out, cheaders.word_at(r, *st))? }
+    Ok(true)
+}
+
+fn has_star(s: []u8) bool { mem.index_of(u8, s, 42).is_some() }
+
+// `d` and every directory below it (symbolic links not followed; level by
+// level, each level sorted), into `out` as NUL words.
+fn all_dirs(env: &Env, ds: &Diagnostics, d: []u8, out: &mut List(u8)) Abort!void {
+    let from = cheaders.word_count(out.as_slice())
+    word(out, d)?
+    var at: usize = from
+    while at < cheaders.word_count(out.as_slice()) and at < from +% 4096 {
+        var names = List(u8).init(ds.alloc())
+        defer names.deinit()
+        var cur = List(u8).init(ds.alloc())
+        defer cur.deinit()
+        put(&mut cur, cheaders.word_at(out.as_slice(), at))?
+        at += 1
+        if not sorted_names(env, cur.as_slice(), &mut names)? { continue }
+        var k: usize = 0
+        while k < cheaders.word_count(names.as_slice()) {
+            let n = cheaders.word_at(names.as_slice(), k)
+            k += 1
+            if mem.starts_with(u8, n, ".") { continue }
+            var p = List(u8).init(ds.alloc())
+            defer p.deinit()
+            join(&mut p, cur.as_slice(), n)?
+            if driver.is_dir(env, p.as_slice()) and not inputs.islink_now(p.as_slice()) {
+                word(out, p.as_slice())?
+            }
+        }
+    }
+    Ok()
+}
+
+// The files of `dir` that the C-source pattern `pat` names, sorted by
+// segment, appended to `files` as NUL words (absolute paths); `*` matches
+// within a segment, `**` any number of directories.  D016 when it names no
+// file.
+fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut List(u8)) Abort!bool {
+    if not inside(ds, dir, pat, "c_sources")? { return Ok(false) }
+    var cur = List(u8).init(ds.alloc())
+    defer cur.deinit()
+    word(&mut cur, dir)?
+    let before = cheaders.word_count(files.as_slice())
+    var i: usize = 0
+    while i <= pat.len {
+        var j = i
+        while j < pat.len and pat[j] != 47 { j += 1 }
+        let seg = pat.slice(i, j) ?? ""
+        let last = j >= pat.len
+        i = j + 1
+        if seg.len == 0 or mem.eql(u8, seg, ".") { continue }
+        var next = List(u8).init(ds.alloc())
+        defer next.deinit()
+        var k: usize = 0
+        while k < cheaders.word_count(cur.as_slice()) {
+            let base = cheaders.word_at(cur.as_slice(), k)
+            k += 1
+            if mem.eql(u8, seg, "**") and not last {
+                all_dirs(env, ds, base, &mut next)?
+                continue
+            }
+            if not has_star(seg) {
+                var p = List(u8).init(ds.alloc())
+                defer p.deinit()
+                join(&mut p, base, seg)?
+                let want = if last { driver.is_file(env, p.as_slice()) } else { driver.is_dir(env, p.as_slice()) }
+                if want and last { word(files, p.as_slice())? }
+                if want and not last { word(&mut next, p.as_slice())? }
+                continue
+            }
+            var names = List(u8).init(ds.alloc())
+            defer names.deinit()
+            if not sorted_names(env, base, &mut names)? { continue }
+            var m: usize = 0
+            while m < cheaders.word_count(names.as_slice()) {
+                let n = cheaders.word_at(names.as_slice(), m)
+                m += 1
+                if mem.starts_with(u8, n, ".") and not mem.starts_with(u8, seg, ".") { continue }
+                if not project.glob_segment(seg, n) { continue }
+                var p = List(u8).init(ds.alloc())
+                defer p.deinit()
+                join(&mut p, base, n)?
+                if last {
+                    if driver.is_file(env, p.as_slice()) { word(files, p.as_slice())? }
+                } else if driver.is_dir(env, p.as_slice()) {
+                    word(&mut next, p.as_slice())?
+                }
+            }
+        }
+        if last { break }
+        cur.clear()
+        put(&mut cur, next.as_slice())?
+    }
+    if cheaders.word_count(files.as_slice()) > before { return Ok(true) }
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(pat)?
+    ds.push("` matches no file")?
+    let msg = ds.since(m)
+    let _ = report(ds, msg, "check the path (relative to charmi.toml)")?
+    Ok(false)
+}
+
+// -- system libraries ----------------------------------------------------------------------------
+
+// A library name pkg-config takes: letters, digits and `._+-`, not starting
+// with `-` (so it is never an option).
+fn lib_name_ok(n: []u8) bool {
+    if n.len == 0 or n[0] == 45 { return false }
+    for b in n {
+        let ok = (b >= 48 and b <= 57) or
+            (b >= 65 and b <= 90) or
+            (b >= 97 and b <= 122) or
+            b == 46 or
+            b == 95 or
+            b == 43 or
+            b == 45
+        if not ok { return false }
+    }
+    true
+}
+
+// `pkg-config --cflags --libs NAME`: its `-I`, `-D` and `-isystem` words
+// into `cflags` (for the C compiler), the others into `link` (for the
+// link).  D016 when pkg-config or the library is missing.
+fn pkg_config(
+    env: &Env,
+    ds: &mut Diagnostics,
+    lib: []u8,
+    cflags: &mut List(u8),
+    link: &mut List(u8),
+) Abort!bool {
+    if not lib_name_ok(lib) {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(lib)?
+        ds.push("` in `[build] system_libs` is not a pkg-config package name")?
+        let msg = ds.since(m)
+        let _ = report(ds, msg, "write the name of a `.pc` file (letters, digits and `._+-`, no version), e.g. `system_libs = [\"sqlite3\"]`; `pkg-config --list-all` lists them")?
+        return Ok(false)
+    }
+    if not driver.which(env, "pkg-config") {
+        let m = ds.mark()
+        ds.push("system library `")?
+        ds.push(lib)?
+        ds.push("` cannot be looked up: `pkg-config` is not installed")?
+        let msg = ds.since(m)
+        let _ = report(
+            ds,
+            msg,
+            "install it (apt: pkg-config, brew: pkgconf), or give the library's flags in `[build] link_args`",
+        )?
+        return Ok(false)
+    }
+    var cmd = List(u8).init(ds.alloc())
+    defer cmd.deinit()
+    word(&mut cmd, "pkg-config")?
+    word(&mut cmd, "--cflags")?
+    word(&mut cmd, "--libs")?
+    word(&mut cmd, lib)?
+    var text = List(u8).init(ds.alloc())
+    defer text.deinit()
+    let st = driver.run_tool(env, cmd.as_slice(), "pkg-config", &mut text, ds)? ?? return Ok(false)
+    if st != 0 {
+        let m = ds.mark()
+        ds.push("system library `")?
+        ds.push(lib)?
+        ds.push("` not found")?
+        let msg = ds.since(m)
+        let id = report(
+            ds,
+            msg,
+            "install its development package (for example apt: libsqlite3-dev) or point PKG_CONFIG_PATH at the directory of its `.pc` file; without pkg-config, name the library in `link_args = [\"-lNAME\"]`",
+        )?
+        let t = ds.text(text.as_slice())?
+        if text.len() > 0 { ds.add_note(id, t)? }
+        return Ok(false)
+    }
+    let s = text.as_slice()
+    var i: usize = 0
+    var pending: bool = false
+    while i < s.len {
+        while i < s.len and s[i] <= 32 { i += 1 }
+        var j = i
+        while j < s.len and s[j] > 32 { j += 1 }
+        let tok = s.slice(i, j) ?? ""
+        i = j
+        if tok.len == 0 { continue }
+        if pending {
+            word(cflags, tok)?
+            pending = false
+        } else if mem.eql(u8, tok, "-I") or mem.eql(u8, tok, "-isystem") {
+            word(cflags, tok)?
+            pending = true
+        } else if mem.starts_with(u8, tok, "-I") or
+            mem.starts_with(u8, tok, "-D") or
+            mem.starts_with(u8, tok, "-isystem") {
+            word(cflags, tok)?
+        } else {
+            word(link, tok)?
+        }
+    }
+    Ok(true)
+}
+
+// -- one C file ----------------------------------------------------------------------------------
+
+// The make-style dependency file `dep` (`obj: src hdr \` ...) as NUL words of
+// the headers, appended to `out`.
+fn headers_of(dep: []u8, src: []u8, out: &mut List(u8)) Abort!void {
+    var tok = List(u8).init(out.alloc)
+    defer tok.deinit()
+    var first = true
+    var i: usize = 0
+    while i <= dep.len {
+        let c: u8 = if i < dep.len { dep[i] } else { 32 }
+        if c == 92 and i + 1 < dep.len {
+            let nx = *(dep.get(i + 1) ?? &0u8)
+            if nx == 10 or nx == 13 {
+                i += 2
+                continue
+            }
+            if nx == 32 {
+                match tok.push(32) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+                i += 2
+                continue
+            }
+        }
+        if c == 32 or c == 10 or c == 9 or c == 13 {
+            if tok.len() > 0 {
+                let t = tok.as_slice()
+                if first {
+                    first = false
+                } else if not mem.eql(u8, t, src) {
+                    word(out, t)?
+                }
+                tok.clear()
+            }
+        } else {
+            match tok.push(c) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        }
+        i += 1
+    }
+    Ok()
+}
+
+// The object of C file `src`, into `tmp/cN.o` (N the count of files made so
+// far), appended to `out` as a link word: from the cache when the file, its
+// flags and its headers are as the entry says, else compiled and stored.
+fn compile_one(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    pkg: []u8,
+    src: []u8,
+    cflags: []u8,
+    tmp: []u8,
+    out: &mut List(u8),
+    made: &mut List(u8),
+) Abort!bool {
+    var obj = List(u8).init(ds.alloc())
+    defer obj.deinit()
+    var dep = List(u8).init(ds.alloc())
+    defer dep.deinit()
+    var stem = List(u8).init(ds.alloc())
+    defer stem.deinit()
+    join(&mut stem, tmp, "c")?
+    push_dec(&mut stem, cheaders.word_count(made.as_slice()) as u64 / 2)?
+    put(&mut obj, stem.as_slice())?
+    put(&mut obj, ".o")?
+    put(&mut dep, stem.as_slice())?
+    put(&mut dep, ".d")?
+    word(made, obj.as_slice())?
+    word(made, dep.as_slice())?
+    // The C compiler and its flags: clang gets the target, the rest what the
+    // link would do (driver.linker_words).
+    var argv = List(u8).init(ds.alloc())
+    defer argv.deinit()
+    driver.linker_words(env, &mut argv)?
+    let tg = opts.target ?? ""
+    if tg.len > 0 and mem.ends_with(u8, cheaders.word_at(argv.as_slice(), 0), "clang") {
+        word2(&mut argv, "--target=", tg)?
+    }
+    word(&mut argv, "-fPIC")?
+    word(&mut argv, if opts.debug { "-g" } else { "-O2" })?
+    put(&mut argv, cflags)?
+    // The key: everything the object depends on but the headers.
+    var hash = List(u8).init(ds.alloc())
+    defer hash.deinit()
+    var parts = List(u8).init(ds.alloc())
+    defer parts.deinit()
+    var key = List(u8).init(ds.alloc())
+    defer key.deinit()
+    let cacheable = opts.use_cache and buildcache.active(env, "obj") and buildcache.hash_file(env, src, &mut hash)
+    if cacheable {
+        buildcache.push_word(&mut parts, "csrc")?
+        buildcache.push_word(&mut parts, src)?
+        buildcache.push_word(&mut parts, hash.as_slice())?
+        buildcache.push_word(&mut parts, argv.as_slice())?
+        buildstore.tool_words(env, "", &mut parts)?
+        buildcache.key_of("obj", "csrc", parts.as_slice(), &mut key)?
+        if from_cache(env, ds, key.as_slice(), obj.as_slice())? {
+            word(out, obj.as_slice())?
+            return Ok(true)
+        }
+    }
+    word(&mut argv, "-c")?
+    word(&mut argv, src)?
+    word(&mut argv, "-o")?
+    word(&mut argv, obj.as_slice())?
+    word(&mut argv, "-MMD")?
+    word(&mut argv, "-MF")?
+    word(&mut argv, dep.as_slice())?
+    var text = List(u8).init(ds.alloc())
+    defer text.deinit()
+    let st = driver.run_tool(env, argv.as_slice(), "C compiler", &mut text, ds)? ?? return Ok(false)
+    if st != 0 {
+        let m = ds.mark()
+        ds.push("cannot compile C source `")?
+        ds.push(src.slice(if mem.starts_with(u8, src, dir) { dir.len + 1 } else { 0 }, src.len) ?? src)?
+        ds.push("`")?
+        if pkg.len > 0 {
+            ds.push(" of package `")?
+            ds.push(pkg)?
+            ds.push("`")?
+        }
+        ds.push(" (exit status ")?
+        var sbuf = List(u8).init(ds.alloc())
+        defer sbuf.deinit()
+        push_dec(&mut sbuf, (if st < 0 { 0 -% st } else { st }).truncate(u64))?
+        ds.push(if st < 0 { "-" } else { "" })?
+        ds.push(sbuf.as_slice())?
+        ds.push(")")?
+        let msg = ds.since(m)
+        let id = report(
+            ds,
+            msg,
+            "fix the C error shown below, or check `c_include` and `c_flags` in `[build]`",
+        )?
+        driver.command_note(ds, id, argv.as_slice())?
+        if text.len() > 0 {
+            let n = ds.text(text.as_slice())?
+            ds.add_note(id, n)?
+        }
+        return Ok(false)
+    }
+    if cacheable { to_cache(env, ds, key.as_slice(), obj.as_slice(), dep.as_slice(), src)? }
+    word(out, obj.as_slice())?
+    Ok(true)
+}
+
+fn push_dec(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    loop {
+        k -= 1
+        if k < 20 { buf[k] = 48 + (v % 10).truncate(u8) }
+        v = v / 10
+        if v == 0 or k == 0 { break }
+    }
+    let s: []u8 = &buf
+    put(out, s.slice(k, 20) ?? "")
+}
+
+// Writes the cached object of `key` to `obj` when the entry's headers still
+// hash as recorded.  Entry: object bytes, the header count, then each
+// header's path and sha256.
+fn from_cache(env: &Env, ds: &mut Diagnostics, key: []u8, obj: []u8) Abort!bool {
+    var data = List(u8).init(ds.alloc())
+    defer data.deinit()
+    if not buildcache.load_here(env, "obj", key, &mut data) { return Ok(false) }
+    let d = data.as_slice()
+    var rd = Rd.init()
+    let ob = rd.bytes(d)
+    let n = rd.r_u32(d)
+    let deps_at = rd.at
+    var k: u32 = 0
+    while k < n and not rd.bad {
+        let _ = rd.bytes(d)
+        let _ = rd.bytes(d)
+        k += 1
+    }
+    if not rd.done(d) { return Ok(false) }
+    var dr = Rd { at: deps_at, bad: false }
+    var h = List(u8).init(ds.alloc())
+    defer h.deinit()
+    k = 0
+    while k < n {
+        let p = buildcache.at(d, dr.bytes(d))
+        let want = buildcache.at(d, dr.bytes(d))
+        h.clear()
+        if not buildcache.hash_file(env, p, &mut h) or not mem.eql(u8, h.as_slice(), want) {
+            return Ok(false)
+        }
+        k += 1
+    }
+    match env.fs().write_file(obj, buildcache.at(d, ob)) { Ok(_) => Ok(true), Err(_) => Ok(false) }
+}
+
+fn to_cache(
+    env: &Env,
+    ds: &mut Diagnostics,
+    key: []u8,
+    obj: []u8,
+    dep: []u8,
+    src: []u8,
+) Abort!void {
+    var bytes = List(u8).init(ds.alloc())
+    defer bytes.deinit()
+    var depf = List(u8).init(ds.alloc())
+    defer depf.deinit()
+    if env.fs().read_into(obj, &mut bytes).is_err() or env.fs().read_into(dep, &mut depf).is_err() {
+        return Ok()
+    }
+    var hdrs = List(u8).init(ds.alloc())
+    defer hdrs.deinit()
+    headers_of(depf.as_slice(), src, &mut hdrs)?
+    var p = List(u8).init(ds.alloc())
+    defer p.deinit()
+    buildcache.w_bytes(&mut p, bytes.as_slice())?
+    let n = cheaders.word_count(hdrs.as_slice())
+    buildcache.w_u32(&mut p, n.truncate(u32))?
+    var h = List(u8).init(ds.alloc())
+    defer h.deinit()
+    var k: usize = 0
+    while k < n {
+        let hp = cheaders.word_at(hdrs.as_slice(), k)
+        k += 1
+        h.clear()
+        // A header that cannot be read is not cached (the entry would never hit).
+        if not buildcache.hash_file(env, hp, &mut h) { return Ok() }
+        buildcache.w_bytes(&mut p, hp)?
+        buildcache.w_bytes(&mut p, h.as_slice())?
+    }
+    let _ = buildcache.store_here(env, "obj", key, p.as_slice())
+    Ok()
+}

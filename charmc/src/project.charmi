@@ -336,6 +336,12 @@ pub const Manifest = linear struct {
     /// only the workspace root's is used.
     pub cache_remote: ?Text,
     pub link_args: List(Text),
+    /// `[build] c_sources` (globs), `c_include`, `c_flags`, `system_libs`
+    /// (phase 12h, D-2058): C compiled and linked, libraries by name.
+    pub c_sources: List(Text),
+    pub c_include: List(Text),
+    pub c_flags: List(Text),
+    pub system_libs: List(Text),
     pub dependencies: List(DepSpec),
     pub dev_dependencies: List(DepSpec),
     pub unknown_tables: List(Text),
@@ -386,6 +392,10 @@ pub const Manifest = linear struct {
             openssl: None,
             cache_remote: None,
             link_args: List(Text).init(alloc),
+            c_sources: List(Text).init(alloc),
+            c_include: List(Text).init(alloc),
+            c_flags: List(Text).init(alloc),
+            system_libs: List(Text).init(alloc),
             dependencies: List(DepSpec).init(alloc),
             dev_dependencies: List(DepSpec).init(alloc),
             unknown_tables: List(Text).init(alloc),
@@ -428,6 +438,10 @@ pub const Manifest = linear struct {
             openssl: _,
             cache_remote: _,
             link_args,
+            c_sources,
+            c_include,
+            c_flags,
+            system_libs,
             dependencies,
             dev_dependencies,
             unknown_tables,
@@ -448,6 +462,10 @@ pub const Manifest = linear struct {
         roots.deinit()
         path_entries.deinit()
         link_args.deinit()
+        c_sources.deinit()
+        c_include.deinit()
+        c_flags.deinit()
+        system_libs.deinit()
         dependencies.deinit()
         dev_dependencies.deinit()
         unknown_tables.deinit()
@@ -2756,6 +2774,8 @@ fn read_build_table(
                 }
                 a = ae.next
             }
+        } else if c_key_index(k) is Some(ci) {
+            read_c_key(ds, sp, idx, doc, cx, key, ci, en.val)?
         } else if k == "leak_check" {
             let lc = leak_check_of(ds, doc, cx, "build", key, en.val)?
             match lc {
@@ -2854,6 +2874,124 @@ fn read_build_table(
         } else {
             ignored(ds, cx, "build", key)?
         }
+    }
+    Ok()
+}
+
+/// The `-f` flags `c_flags` may hold (D-2063: a short, checked list).
+const C_FLAGS_F: [10][]u8 = [
+    "-fPIC",
+    "-fno-PIC",
+    "-fno-strict-aliasing",
+    "-fwrapv",
+    "-fno-omit-frame-pointer",
+    "-fvisibility=hidden",
+    "-fno-common",
+    "-fno-builtin",
+    "-ffunction-sections",
+    "-fdata-sections",
+]
+
+/// Whether `f` is a `c_flags` entry charmc accepts: `-DNAME[=V]`,
+/// `-UNAME`, `-std=...`, `-O...`, `-g`, `-W...` or one of `C_FLAGS_F`.
+/// `-I` is `c_include`'s, so that its paths are relative to charmi.toml.
+pub fn c_flag_ok(f: []u8) bool {
+    if f.len < 2 { return false }
+    if mem.starts_with(u8, f, "-D") or mem.starts_with(u8, f, "-U") { return f.len > 2 }
+    if mem.starts_with(u8, f, "-std=") or mem.starts_with(u8, f, "-O") { return true }
+    if mem.starts_with(u8, f, "-W") and not mem.starts_with(u8, f, "-Wl,") { return true }
+    if mem.eql(u8, f, "-g") { return true }
+    for a in &C_FLAGS_F {
+        if mem.eql(u8, f, a) { return true }
+    }
+    false
+}
+
+const C_KEYS: [4][]u8 = ["c_sources", "c_include", "c_flags", "system_libs"]
+
+const C_KEY_HELPS: [4][]u8 = [
+    "write e.g. `c_sources = [\"src/*.c\"]` (paths and `*` globs relative to charmi.toml; decisions D-2058)",
+    "write e.g. `c_include = [\"include\"]` (directories relative to charmi.toml; decisions D-2058)",
+    "write e.g. `c_flags = [\"-DFAST=1\", \"-std=c11\"]` (decisions D-2063)",
+    "write e.g. `system_libs = [\"sqlite3\"]`: names pkg-config knows (decisions D-2064)",
+]
+
+fn c_key_index(k: []u8) ?usize {
+    for i in 0..C_KEYS.len {
+        if mem.eql(u8, k, C_KEYS[i]) { return Some(i) }
+    }
+    None
+}
+
+// `[build] c_sources | c_include | c_flags | system_libs` (D-2058), key `ci`
+// of `C_KEYS`: a list of non-empty strings, each flag of `c_flags` one
+// `c_flag_ok` accepts, into the manifest's list of that name; D004 with a
+// help otherwise.
+fn read_c_key(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    key: Text,
+    ci: usize,
+    n: u32,
+) Abort!void {
+    var items = List(Text).init(ds.alloc())
+    defer items.deinit()
+    var ok = true
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Array) {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            e = en.next
+            match str_of(doc, en.val) {
+                Some(t) => if t.len == 0 { ok = false } else { items.push(t)? },
+                None => { ok = false },
+            }
+        }
+    } else {
+        ok = false
+    }
+    let kname = *(C_KEYS.get(ci) ?? return Ok())
+    let khelp = *(C_KEY_HELPS.get(ci) ?? return Ok())
+    let s = key_span(ds, cx.file, "build", kname)
+    if not ok {
+        let m1 = key_msg(ds, cx, "build", key, "` must be a list of non-empty strings")?
+        err(ds, m1, s, "not a list of strings", khelp)?
+        return Ok()
+    }
+    if ci == 2 {
+        for t in items.as_slice() {
+            if c_flag_ok(ds.get_text(t)) { continue }
+            let mm = ds.mark()
+            ds.push("`")?
+            ds.push_text(t)?
+            ds.push("` in `[build] c_flags` is not an accepted C flag")?
+            let m1 = ds.since(mm)
+            let h: []u8 = if mem.starts_with(u8, ds.get_text(t), "-I") {
+                "name include directories in `c_include`, e.g. `c_include = [\"include\"]` (relative to charmi.toml)"
+            } else if mem.starts_with(u8, ds.get_text(t), "-l") or mem.starts_with(u8, ds.get_text(t), "-L") {
+                "libraries go in `system_libs = [\"NAME\"]` (found with pkg-config) or `link_args = [\"-lNAME\"]`"
+            } else {
+                "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and a short list of `-f` flags (`-fPIC`, `-fwrapv`, `-fvisibility=hidden`, ...)"
+            }
+            err(ds, m1, s, "a flag that is not accepted", h)?
+            return Ok()
+        }
+    }
+    if manifest_mut(sp, idx) is Some(m) {
+        let dest = if ci == 0 {
+            &mut m.c_sources
+        } else if ci == 1 {
+            &mut m.c_include
+        } else if ci == 2 {
+            &mut m.c_flags
+        } else {
+            &mut m.system_libs
+        }
+        for t in items.as_slice() { dest.push(t)? }
     }
     Ok()
 }
