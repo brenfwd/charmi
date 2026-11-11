@@ -16,6 +16,7 @@
 import borrow
 import borrow.Loan
 import borrow.TypeMemos
+import callgraph
 import cir
 import cir.BasicBlock
 import cir.Callee
@@ -2782,7 +2783,7 @@ fn report_conflict(
     }
     let lt = ds.text(label)?
     let note = ds.text("the borrow is used later")?
-    if kept_note(k, c, ds, l.id)? is Some(kn) {
+    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) {
         let notes = [note, kn]
         return error(
             k,
@@ -4569,44 +4570,156 @@ fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void
 }
 
 /// The note "`f` may keep its argument `p` beyond the call" for a conflict
-/// with loan `lid`, when a summarised call kept it (D-1720).
-fn kept_note(k: &Fc, c: &Cir, ds: &mut Diagnostics, lid: u32) Abort!?Text {
+/// with loan `lid`, when a summarised call kept it, naming the line of `f`
+/// that stores it or passes it on (D-1720).
+fn kept_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    lid: u32,
+    at: ?Span,
+) Abort!?Text {
+    var found: ?Kept = None
     for x in k.kept.as_slice() {
-        if x.lid != lid { continue }
-        let g = c.func(x.callee) ?? return Ok(None)
-        let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
-        let pname = match c.local(g, pid) {
-            Some(loc) => loc.name,
-            None => None,
+        if x.lid == lid {
+            found = Some(x)
+            break
         }
-        let m = ds.mark()
+    }
+    let x = found ?? return Ok(None)
+    let g = c.func(x.callee) ?? return Ok(None)
+    let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
+    let pname = match c.local(g, pid) {
+        Some(loc) => loc.name,
+        None => None,
+    }
+    let site = store_site(k, c, ts, ds, x.callee, x.param)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` may keep its argument")?
+    if pname is Some(n) {
+        ds.push(" `")?
+        ds.push(c.bytes(n))?
         ds.push("`")?
-        ds.push(c.bytes(g.name))?
-        ds.push("` may keep its argument")?
-        if pname is Some(n) {
-            ds.push(" `")?
-            ds.push(c.bytes(n))?
-            ds.push("`")?
+    }
+    ds.push(" beyond the call (")?
+    match site {
+        Some(st) => {
+            push_line_of(ds, st.span, at)?
+            match st.passed_to {
+                Some(h) => {
+                    ds.push(" passes it to `")?
+                    ds.push(c.bytes(h))?
+                    ds.push("`, which may keep it")?
+                },
+                None => ds.push(" stores it")?,
+            }
+        },
+        None => ds.push("its body stores it, or passes it on to a call that may")?,
+    }
+    ds.push("), so the borrow lasts as long as what it was stored in (decisions D-1720)")?
+    Ok(Some(ds.since(m)))
+}
+
+/// "line N" of `span`, or "path:N" when it is in another file than `at`.
+fn push_line_of(ds: &mut Diagnostics, span: Span, at: ?Span) Abort!void {
+    let (line, _) = ds.line_col(span.file, span.start)
+    let same_file = match at {
+        Some(a) => a.file == span.file,
+        None => false,
+    }
+    if same_file {
+        ds.push("line ")?
+    } else {
+        let path = match ds.file(span.file) {
+            Some(f) => f.value_path,
+            None => diagnostics.EMPTY,
         }
-        ds.push(
-            " beyond the call (its body stores it, or passes it on to a call that may), so the borrow lasts as long as what it was stored in (decisions D-1720)",
+        // `./modb.charmi` as `modb.charmi`, as the error's own location prints it
+        let dotted = mem.starts_with(u8, ds.get_text(path), "./")
+        ds.push_text(
+            if dotted { Text { start: path.start +% 2, len: path.len -% 2 } } else { path },
         )?
-        return Ok(Some(ds.since(m)))
+        ds.push(":")?
+    }
+    ds.push_u64(line as u64)
+}
+
+/// Where a function keeps a parameter: the instruction's span, and the callee
+/// it passes the parameter to when that instruction is a call.
+const StoreSite = struct {
+    span: Span,
+    passed_to: ?Text,
+}
+
+/// The first instruction of `fid`'s body after which memory outside it (SINK)
+/// may hold parameter `param`'s pseudo-loan: a replay of its summary dataflow
+/// with the program's summaries (D-1720).  None when the summary keeps the
+/// parameter for another reason (it turns into an integer, or reaches a raw
+/// pointer the checker cannot follow).
+fn store_site(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    param: u32,
+) Abort!?StoreSite {
+    let g = *(c.func(fid) ?? return Ok(None))
+    let memos = mem.replace(TypeMemos, &mut k.memos, TypeMemos.init(k.alloc))
+    let sums = mem.replace(List(Summary), &mut k.sums, List(Summary).init(k.alloc))
+    var sub = Fc.init(k.alloc, fid, g, memos, sums)
+    let r = store_site_in(&mut sub, c, ts, ds, param)
+    let (back, back_sums) = sub.finish()
+    let empty = mem.replace(TypeMemos, &mut k.memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(List(Summary), &mut k.sums, back_sums)
+    empty_sums.deinit()
+    r
+}
+
+fn store_site_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    param: u32,
+) Abort!?StoreSite {
+    let _ = summarize_in(k, c, ts, ds)?
+    let pid = *(c.params(&k.f).get(param as usize) ?? return Ok(None))
+    let lid = *(k.ext_loan.get(&pid) ?? return Ok(None))
+    var h = List(u64).init(k.alloc)
+    defer h.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let before = holds_loan(h.as_slice(), SINK, lid)
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+            if before or not holds_loan(h.as_slice(), SINK, lid) { continue }
+            let span = linearity.inst_span(&inst) ?? continue
+            let passed_to = match inst {
+                Inst.Call(call) => match call.callee {
+                    Callee.Fn(callee) => match c.func(callee) {
+                        Some(cf) => Some(cf.name),
+                        None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+            return Ok(Some(StoreSite { span: span, passed_to: passed_to }))
+        }
     }
     Ok(None)
 }
-
-/// One frame of `summary_order`'s depth-first walk: a function and the next of
-/// its direct callees (a run of the callee pool) to visit.
-const Visit = struct {
-    fid: u32,
-    callees: Range,
-    next: u32,
-}
-
-const UNSEEN: u8 = 0
-const ON_PATH: u8 = 1
-const DONE: u8 = 2
 
 /// The direct callees (`Callee.Fn`) of `fid`, appended to `pool`.
 fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
@@ -4626,67 +4739,108 @@ fn direct_callees(c: &Cir, fid: u32, pool: &mut List(u32)) Abort!Range {
     Ok(Range { start: start, len: n })
 }
 
-/// The program's functions callees first (a depth-first postorder over direct
-/// calls); a call back into a function on the current path (recursion) is
-/// summarised before its callee, so it keeps the type-based rule (D-1720).
-fn summary_order(c: &Cir, prog: &cir.Program, alloc: Allocator, out: &mut List(u32)) Abort!void {
-    var mark = List(u8).init(alloc)
-    errdefer mark.deinit()
-    var wanted = List(bool).init(alloc)
-    errdefer wanted.deinit()
-    for _ in c.functions.as_slice() {
-        oom(mark.push(UNSEEN))?
-        oom(wanted.push(false))?
-    }
-    for fid in c.fn_list(prog.functions) {
-        if wanted.get_mut(fid as usize) is Some(w) {
-            *w = true
-        }
-    }
+/// The direct call graph of the program's functions (`wanted`) as successor
+/// runs for `callgraph.sccs`: `succ[f]` is `s_list[s_start[f] .. s_start[f + 1]]`;
+/// a function outside the program has none.
+fn direct_call_graph(
+    c: &Cir,
+    alloc: Allocator,
+    wanted: []bool,
+    s_start: &mut List(u32),
+    s_list: &mut List(u32),
+) Abort!void {
     var pool = List(u32).init(alloc)
     errdefer pool.deinit()
-    var stack = List(Visit).init(alloc)
-    errdefer stack.deinit()
-    for root in c.fn_list(prog.functions) {
-        if *(mark.get(root as usize) ?? continue) != UNSEEN { continue }
-        let r0 = direct_callees(c, root, &mut pool)?
-        oom(stack.push(Visit { fid: root, callees: r0, next: 0 }))?
-        if mark.get_mut(root as usize) is Some(m) {
-            *m = ON_PATH
-        }
-        while stack.len() > 0 {
-            let top = stack.len() -% 1
-            let v = *(stack.get(top) ?? break)
-            if v.next >= v.callees.len {
-                let _ = stack.pop()
-                if mark.get_mut(v.fid as usize) is Some(m) {
-                    *m = DONE
-                }
-                oom(out.push(v.fid))?
-                continue
-            }
-            if stack.get_mut(top) is Some(x) {
-                x.next = x.next +% 1
-            }
-            let g = *(pool.get((v.callees.start +% v.next) as usize) ?? return Err(Abort.Internal))
-            let unseen = *(mark.get(g as usize) ?? continue) == UNSEEN
-            let in_prog = *(wanted.get(g as usize) ?? continue)
-            if not unseen or not in_prog { continue }
-            let rg = direct_callees(c, g, &mut pool)?
-            oom(stack.push(Visit { fid: g, callees: rg, next: 0 }))?
-            if mark.get_mut(g as usize) is Some(m) {
-                *m = ON_PATH
+    var fid: u32 = 0
+    for w in wanted {
+        oom(s_start.push(u32.try_from(s_list.len()) ?? return Err(Abort.Internal)))?
+        if w {
+            pool.clear()
+            let _ = direct_callees(c, fid, &mut pool)?
+            for g in pool.as_slice() {
+                if *(wanted.get(g as usize) ?? continue) { oom(s_list.push(g))? }
             }
         }
+        fid = fid +% 1
     }
-    stack.deinit()
+    oom(s_start.push(u32.try_from(s_list.len()) ?? return Err(Abort.Internal)))?
     pool.deinit()
-    wanted.deinit()
-    mark.deinit()
     Ok()
 }
 
-/// The summary pass (D-1720): every function of the program, callees first.
+/// The least upper bound of two summaries: every bit of either; an unknown
+/// summary absorbs the other.
+fn join_summaries(a: Summary, b: Summary) Summary {
+    if not a.known or not b.known { return UNKNOWN_SUMMARY }
+    Summary {
+        known: true,
+        result: a.result | b.result,
+        stored: a.stored | b.stored,
+        fabricates: a.fabricates or b.fabricates,
+        laundered: a.laundered | b.laundered,
+    }
+}
+
+fn same_summary(a: Summary, b: Summary) bool {
+    a.known == b.known and
+        a.result == b.result and
+        a.stored == b.stored and
+        a.fabricates == b.fabricates and
+        a.laundered == b.laundered
+}
+
+/// The summary of a member of a recursive cycle before its first round:
+/// nothing escapes (the fixpoint only adds what the bodies show).
+const NOTHING_ESCAPES: Summary = Summary {
+    known: true,
+    result: 0,
+    stored: 0,
+    fabricates: false,
+    laundered: 0
+}
+
+/// Summarises the functions `members` of one strongly connected component of
+/// the call graph (their callees outside it already summarised).  A component
+/// that calls back into itself (recursion, direct or mutual) starts from
+/// `NOTHING_ESCAPES` and is summarised round by round, each summary joined
+/// with the last, until a round changes none: every summary then covers what
+/// its body does with the others' final summaries (D-1720).  Joining makes the
+/// rounds grow only, so they end (at most 2 x 64 + 2 changes per member).
+fn summarize_component(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    members: []u32,
+    recursive: bool,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    if not recursive {
+        for fid in members { summarize(c, ts, ds, fid, memos, sums)? }
+        return Ok()
+    }
+    for fid in members {
+        if sums.get_mut(fid as usize) is Some(x) {
+            *x = NOTHING_ESCAPES
+        }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for fid in members {
+            let before = *(sums.get(fid as usize) ?? return Err(Abort.Internal))
+            summarize(c, ts, ds, fid, memos, sums)?
+            let x = sums.get_mut(fid as usize) ?? return Err(Abort.Internal)
+            let now = join_summaries(before, *x)
+            *x = now
+            if not same_summary(now, before) { changed = true }
+        }
+    }
+    Ok()
+}
+
+/// The summary pass (D-1720): the program's functions callees first, one
+/// strongly connected component of the direct call graph at a time.
 fn summarize_program(
     c: &Cir,
     ts: &mut Types,
@@ -4695,40 +4849,54 @@ fn summarize_program(
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    for _ in c.functions.as_slice() { oom(sums.push(UNKNOWN_SUMMARY))? }
-    var order = List(u32).init(memos.alloc)
-    errdefer order.deinit()
-    summary_order(c, prog, memos.alloc, &mut order)?
-    var pool = List(u32).init(memos.alloc)
-    errdefer pool.deinit()
-    for fid in order.as_slice() {
-        pool.clear()
-        let _ = direct_callees(c, fid, &mut pool)?
-        if not contains_u32(pool.as_slice(), fid) {
-            summarize(c, ts, ds, fid, memos, sums)?
-            continue
-        }
-        // Direct recursion: iterate from the empty summary to a fixpoint (each
-        // round only adds bits, so at most 2 x 64 + 1 rounds).
-        let empty = Summary { known: true, result: 0, stored: 0, fabricates: false, laundered: 0 }
-        if sums.get_mut(fid as usize) is Some(x) {
-            *x = empty
-        }
-        var prev = empty
-        while true {
-            summarize(c, ts, ds, fid, memos, sums)?
-            let now = *(sums.get(fid as usize) ?? return Err(Abort.Internal))
-            let same = now.result == prev.result and
-                now.stored == prev.stored and
-                now.fabricates == prev.fabricates and
-                now.laundered == prev.laundered
-            if not now.known or same { break }
-            prev = now
+    let alloc = memos.alloc
+    var wanted = List(bool).init(alloc)
+    errdefer wanted.deinit()
+    for _ in c.functions.as_slice() {
+        oom(sums.push(UNKNOWN_SUMMARY))?
+        oom(wanted.push(false))?
+    }
+    for fid in c.fn_list(prog.functions) {
+        if wanted.get_mut(fid as usize) is Some(w) {
+            *w = true
         }
     }
-    pool.deinit()
-    order.deinit()
+    var s_start = List(u32).init(alloc)
+    errdefer s_start.deinit()
+    var s_list = List(u32).init(alloc)
+    errdefer s_list.deinit()
+    direct_call_graph(c, alloc, wanted.as_slice(), &mut s_start, &mut s_list)?
+    var c_start = List(u32).init(alloc)
+    errdefer c_start.deinit()
+    var c_list = List(u32).init(alloc)
+    errdefer c_list.deinit()
+    let n = u32.try_from(wanted.len()) ?? return Err(Abort.Internal)
+    callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    // components come callees first (reverse topological order)
+    var ci: usize = 0
+    while ci +% 1 < c_start.len() {
+        let a = *(c_start.get(ci) ?? break) as usize
+        let e = *(c_start.get(ci +% 1) ?? break) as usize
+        ci = ci +% 1
+        let members = c_list.as_slice().slice(a, e) ?? return Err(Abort.Internal)
+        let first = *(members.get(0) ?? continue)
+        if not *(wanted.get(first as usize) ?? continue) { continue }
+        let recursive = members.len > 1 or calls_itself(&s_start, &s_list, first)
+        summarize_component(c, ts, ds, members, recursive, memos, sums)?
+    }
+    c_list.deinit()
+    c_start.deinit()
+    s_list.deinit()
+    s_start.deinit()
+    wanted.deinit()
     Ok()
+}
+
+/// `fid` calls itself directly (an edge of the successor runs).
+fn calls_itself(s_start: &List(u32), s_list: &List(u32), fid: u32) bool {
+    let a = *(s_start.get(fid as usize) ?? return false) as usize
+    let e = *(s_start.get((fid as usize) +% 1) ?? return false) as usize
+    contains_u32(s_list.as_slice().slice(a, e) ?? return false, fid)
 }
 
 /// `x` is in the unsorted `xs`.
@@ -4964,14 +5132,54 @@ fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function)
 }
 
 /// The pre-check functions first (D-148), then every function; one
-/// `TypeMemos` for the program (D-288).
-pub fn check_program(c: &Cir, ts: &mut Types, ds: &mut Diagnostics, prog: &cir.Program) Abort!void {
+/// `TypeMemos` for the program (D-288); `escapes`: the functions' escape
+/// summaries (D-1720) for the language server's hover.
+pub fn check_program(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    escapes: &mut List(FnEscape),
+) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
     var sums = List(Summary).init(ds.alloc())
     let r = check_program_in(c, ts, ds, prog, &mut memos, &mut sums)
+    // Even after errors: the hover still shows what the pass inferred.
+    let r2 = escapes_of(c, ts, sums.as_slice(), escapes)
     sums.deinit()
     memos.deinit()
-    r
+    r?
+    r2
+}
+
+/// A function's escape summary as the language server shows it (D-1720): the
+/// summary and the mask of the parameters that can hold a reference.
+pub const FnEscape = struct {
+    pub fid: u32,
+    pub sum: Summary,
+    pub refs: u64,
+}
+
+/// The known summaries of `sums` (indexed by function) into `out`.
+fn escapes_of(c: &Cir, ts: &mut Types, sums: []Summary, out: &mut List(FnEscape)) Abort!void {
+    out.clear()
+    var fid: u32 = 0
+    for sm in sums {
+        let f = fid
+        fid = fid +% 1
+        if not sm.known { continue }
+        let g = c.func(f) ?? continue
+        var refs: u64 = 0
+        var i: usize = 0
+        for pid in c.params(g) {
+            if c.local(g, pid) is Some(loc) {
+                if types.contains_ref(ts, loc.ty)? { refs = refs | param_bit(i) }
+            }
+            i = i +% 1
+        }
+        oom(out.push(FnEscape { fid: f, sum: sm, refs: refs }))?
+    }
+    Ok()
 }
 
 fn check_program_in(
