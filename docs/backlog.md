@@ -521,3 +521,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 11p (D-1750 item 6), `meta.TypeSet`: generators that walk nested types keep the visited set as a byte string of
   names (codec: `|`-separated `seen_has` / `seen_add`; std.json.derive: length-prefixed); a comptime set of types
   needs comptime `[]type` values.  Repro: `seen_has` in examples/minecraft/src/mc/proto/codec.charmi.
+- 11p review (D-1755 items 2, 6), comptime string builders: a recursive function that returns a `[]u8` built from a
+  value computed inside a `comptime { }` block (`header(f.ty, text.concat(p, "."))` inside `comptime { for f in .. }`)
+  is C008 "`f` is not known when this call is checked"; and C012 points at the whole `text.fmt` call, not at the
+  tuple element it cannot show.  Repro: a nested CSV header generator over `T.fields` returning `[]u8`.
