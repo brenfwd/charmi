@@ -414,6 +414,15 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
 - Lexical-plus-liveness rule (simplified NLL): a borrow is live from creation until its last use. While a shared borrow is live, `x` cannot be moved or mutably borrowed. While a mutable borrow is live, `x` cannot be used at all.
 - References cannot be stored in structs that outlive the function, **except** through explicit lifetime parameters, which v1 does not have. Instead, v1 allows references inside structs only as comptime-marked view types: `struct` with a `&T` field is a **view type** that cannot be returned from a function unless every reference field was derived from a parameter (checked conservatively: returning a view requires that all of its borrows originate from the same single reference parameter). This covers iterators and slices-of-buffers.
 - A value never holds a reference into itself: storing a borrow of memory behind `*p` into the value behind the same `*p` (`self.data = self.path[0..2]`) is `B003`, since the value's owner may move it (decisions D-1960).
+- **Calls borrow their arguments for the call only, unless the callee keeps them** (decisions D-1720).  The compiler summarises every function body: for each parameter, whether a reference passed through it may be part of the result, or may be kept beyond the call (stored in memory reached through a parameter, a static or an untracked pointer, or handed to an extern function or a thread).  At a call, an argument whose parameter is in neither set stays borrowed only while the call runs, whatever the parameter and receiver types are; otherwise the call keeps the type-based rule (a `&mut` argument may receive any argument whose type fits in it; the result may borrow from any argument whose type it can point to).  Calls through `dyn` values, `fn` values and extern functions use the type-based rule (so a function that passes its parameter to one keeps it).  The summary does not look inside containers or unsafe code: a parameter whose value is written through a raw pointer (as `List.push` does, even into a local list) or turned into one counts as kept and returned.
+
+  ```
+  const Lexer = struct { src: []u8, pos: usize,
+      fn skip(self: &mut Self, chars: []u8) void { .. }   // reads `chars`, never stores it
+  }
+  lx.skip(seps.as_slice())
+  seps.push(b';')?          // fine: the loan on `seps` ended with the call
+  ```
 - Error codes `B001` (use while mutably borrowed), `B002` (move while borrowed), `B003` (borrow outlives value), `B004` (returned reference not derived from parameter).
 
 ### 4.5 Free type rules
