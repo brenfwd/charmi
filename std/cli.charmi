@@ -447,9 +447,10 @@ const Near = struct {
 
     fn offer(self: &mut Self, word: []u8, name: []u8) void {
         let d = distance(word, name)
-        // close enough to be a typo: at most a third of the name, at least 2
+        // close enough to be a typo: a third of the name without its
+        // dashes, at least 1 (2 from 6 letters on)
         var limit = name.len / 3
-        if limit < 2 { limit = 2 }
+        if limit < 1 { limit = 1 }
         if d <= limit and d < self.dist {
             self.name = Some(name)
             self.dist = d
@@ -619,6 +620,13 @@ const Hit = struct {
     takes_value: bool,
     /// `--no-x` of a switch.
     negated: bool,
+    /// The value is text: it may be empty.
+    text: bool,
+}
+
+// What finding the option `f: F` gives.
+fn hit_of(comptime F: type, id: u64, negated: bool) Hit {
+    Hit { id: id, takes_value: not is_switch(F), negated: negated, text: comptime { value_type(F) == []u8 } }
 }
 
 /// The id step between nesting levels: at most 63 fields per struct.
@@ -638,11 +646,11 @@ fn find_long(comptime T: type, comptime prefix: []u8, comptime base: u64, compti
         } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
             let id = option_id(base, step, k)
             if name_eq(word, canon(prefix, T, f.name)) {
-                return Some(Hit { id: id, takes_value: not is_switch(f.ty), negated: false })
+                return Some(hit_of(f.ty, id, false))
             }
             comptime if is_switch(f.ty) {
                 if name_eq(head(word, 3), "no_") and name_eq(tail(word, 3), canon(prefix, T, f.name)) {
-                    return Some(Hit { id: id, takes_value: false, negated: true })
+                    return Some(hit_of(f.ty, id, true))
                 }
             }
         }
@@ -658,7 +666,7 @@ fn find_short(comptime T: type, comptime base: u64, comptime step: u64, c: u8) ?
             if h.is_some() { return h }
         } else if spec(T, f.name).short is Some(_) {
             if (c as u32) == (comptime { spec(T, f.name).short ?? 0 }) {
-                return Some(Hit { id: option_id(base, step, k), takes_value: not is_switch(f.ty), negated: false })
+                return Some(hit_of(f.ty, option_id(base, step, k), false))
             }
         }
     }
@@ -767,7 +775,7 @@ const Cursor = struct {
         let hit = find_long(T, "", 0, 1, name) ?? {
             var near = Near { name: None, dist: usize.MAX }
             offer_all(T, "", head(w, 2 +% name.len), &mut near)
-            return Err(Error { kind: Kind.Unknown, name: w, text: "", why: "", hint: near.name })
+            return Err(Error { kind: Kind.Unknown, name: head(w, 2 +% name.len), text: "", why: "", hint: near.name })
         }
         self.value(S, src, hit, eq, at)
     }
@@ -793,8 +801,20 @@ const Cursor = struct {
     // The option's value: in its own word from byte `eq` on, the next
     // word, or a switch's own.
     fn value(self: &mut Self, comptime S: type, src: &S, hit: Hit, eq: ?usize, at: usize) Error!Item {
-        let shown = head(src.at(at), eq ?? src.at(at).len)
+        let w = src.at(at)
+        // the option as written, without its value
+        let shown = if byte(w, 1) != b'-' {
+            head(w, 2)
+        } else {
+            match eq {
+                Some(k) => head(w, k -% 1),
+                None => w,
+            }
+        }
         if not hit.takes_value {
+            if eq is Some(k) and k >= w.len {
+                return Err(Error { kind: Kind.MissingValue, name: shown, text: "", why: "`=` is followed by nothing", hint: None })
+            }
             let t = match eq {
                 Some(k) => tail(src.at(at), k),
                 None => if hit.negated { "false" } else { "true" },
@@ -815,7 +835,7 @@ const Cursor = struct {
                 v
             },
         }
-        if v.len == 0 {
+        if v.len == 0 and not hit.text {
             return Err(Error { kind: Kind.MissingValue, name: shown, text: "", why: "the value is empty", hint: None })
         }
         Ok(Item { option: Some(hit.id), text: v, at: at })
@@ -886,17 +906,38 @@ fn names_of(comptime T: type, comptime prefix: []u8, comptime name: []u8, compti
         option_names(F, group_prefix(prefix, T, name), 0)
     } else if spec(T, name).positional or spec(T, name).subcommand {
         ""
-    } else if spec(T, name).short is Some(_) {
-        comptime { text.fmt("{}|{}|", (shown(prefix, T, name), short_text(spec(T, name).short ?? 0))) }
     } else {
-        comptime { text.concat(shown(prefix, T, name), "|") }
+        comptime { text.concat(text.concat(long_names(prefix, T, name, F), "|"), short_names(T, name)) }
     }
 }
 
+// `--name`, and `--name|--no-name` for a switch.
+fn long_names(comptime prefix: []u8, comptime T: type, comptime name: []u8, comptime F: type) []u8 {
+    comptime if is_switch(F) {
+        comptime { text.fmt("{}|--no-{}", (shown(prefix, T, name), kebab(canon(prefix, T, name)))) }
+    } else {
+        shown(prefix, T, name)
+    }
+}
+
+// `-c|` for a field with `short = 'c'`, else "".
+fn short_names(comptime T: type, comptime name: []u8) []u8 {
+    comptime if spec(T, name).short is Some(_) {
+        comptime { text.concat(short_text(spec(T, name).short ?? 0), "|") }
+    } else {
+        ""
+    }
+}
+
+// `-c` (a short form outside ASCII is C011 in `check_fields`).
 fn short_text(comptime c: u32) []u8 {
-    comptime {
-        let i = (c -% 32).truncate(usize)
-        text.concat("-", PRINTABLE[i..i +% 1])
+    comptime if c < 32 or c > 126 {
+        "-?"
+    } else {
+        comptime {
+            let i = (c -% 32).truncate(usize)
+            text.concat("-", PRINTABLE[i..i +% 1])
+        }
     }
 }
 
@@ -925,13 +966,26 @@ fn repeated(comptime names: []u8) []u8 {
     }
 }
 
+// How to resolve a repeated name, by its kind.
+fn collision_help(comptime name: []u8) []u8 {
+    comptime {
+        if name == "--help" or name == "-h" {
+            " (`--help` and `-h` print the help); give the field another `long = ..` or `short = ..`"
+        } else if name.len > 2 and name[1] == b'-' {
+            " (two fields or flattened groups use the name, or a switch `x` and a field `no_x`); give one a `long = ..` of its own, or its group a `prefix = ..`"
+        } else {
+            " (two fields use the short form); give one of them another `short = ..`"
+        }
+    }
+}
+
 // The command line from word `first` on, read as the struct `T`.
 fn command(comptime T: type, comptime S: type, src: &S, first: usize) Error!T {
     check_fields(T, "")
-    comptime if repeated(text.concat("--help|", option_names(T, "", 0))).len > 0 {
+    comptime if repeated(text.concat("--help|-h|", option_names(T, "", 0))).len > 0 {
         @compile_error(text.fmt(
-            "`{}` declares the option `{}` twice (two fields or flattened groups use the name); give one a `long = ..` or `short = ..` of its own, or its group a `prefix = ..`",
-            (T, repeated(text.concat("--help|", option_names(T, "", 0)))),
+            "`{}` declares the option `{}` twice{}",
+            (T, repeated(text.concat("--help|-h|", option_names(T, "", 0))), collision_help(repeated(text.concat("--help|-h|", option_names(T, "", 0))))),
         ))
     }
     let end = check_words(T, S, src, first)?
@@ -990,6 +1044,9 @@ fn check_fields(comptime T: type, comptime prefix: []u8) void {
             comptime if f.ty.kind_of != .Enum or prefix.len > 0 {
                 @compile_error(text.fmt("`@arg(subcommand)` needs an enum of commands, in the command's own struct: `{}.{}`", (T, f.name)))
             }
+        } else if (spec(T, f.name).short ?? 65) < 33 or (spec(T, f.name).short ?? 65) > 126 or
+            spec(T, f.name).short == Some('-') or spec(T, f.name).short == Some('=') {
+            @compile_error(text.fmt("`{}.{}`: a `short` form is one ASCII letter, digit or sign other than `-` and `=`", (T, f.name)))
         } else if spec(T, f.name).positional and prefix.len > 0 {
             @compile_error(text.fmt("`{}.{}`: a flattened group cannot have positional arguments", (T, f.name)))
         }
@@ -1015,11 +1072,19 @@ fn field_value(
     } else {
         last_value(T, S, src, first, end, id)?
     }
+    // what is wrong with a bad value, saying where it came from
+    var why = expected(value_type(F))
     comptime if a.env is Some(_) {
-        if t.is_none() { t = src.var_of(comptime { a.env ?? "" }) }
+        if t.is_none() {
+            t = src.var_of(comptime { a.env ?? "" })
+            why = comptime { text.fmt("{} (from the environment variable `{}`)", (expected(value_type(F)), a.env ?? "")) }
+        }
     }
     comptime if a.default is Some(_) {
-        if t.is_none() { t = Some(comptime { a.default ?? "" }) }
+        if t.is_none() {
+            t = Some(comptime { a.default ?? "" })
+            why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
+        }
     }
     match t {
         Some(s) => {
@@ -1027,7 +1092,7 @@ fn field_value(
                 kind: Kind.BadValue,
                 name: name,
                 text: s,
-                why: expected(value_type(F)),
+                why: why,
                 hint: None,
             })
             Ok(v)
@@ -1112,8 +1177,10 @@ fn gen_commands(comptime E: type) Tokens {
 
 // Nothing after a command without options but `--help`.
 fn no_more(comptime S: type, src: &S, at: usize) Error!void {
-    if at >= src.count() { return Ok() }
-    let w = src.at(at)
+    var i = at
+    if i < src.count() and src.at(i) == "--" { i = i +% 1 }
+    if i >= src.count() { return Ok() }
+    let w = src.at(i)
     if w == "--help" or w == "-h" { return Err(stop(Kind.Help, "")) }
     Err(Error { kind: Kind.Unexpected, name: w, text: "", why: "", hint: None })
 }
@@ -1147,8 +1214,7 @@ fn write_help_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoEr
                     put(w, "  <")?
                     put_kebab(w, f.name)?
                     put(w, ">")?
-                    pad(w, 4 +% (comptime { f.name.len }))?
-                    write_doc(f.ty, spec(T, f.name), w)?
+                    write_doc(f.ty, spec(T, f.name), 4 +% (comptime { f.name.len }), w)?
                 }
             }
         }
@@ -1234,22 +1300,49 @@ fn pad(w: dyn io.Writer, width: usize) IoError!void {
     Ok()
 }
 
-// The help text of a field and its notes, ending the row.
-fn write_doc(comptime F: type, comptime a: arg, w: dyn io.Writer) IoError!void {
-    put(w, comptime { a.help ?? "" })?
-    comptime if value_type(F).kind_of == .Enum and value_type(F) != bool {
-        fmt(" [possible values: {}]", variant_list(value_type(F), ", ")).write_to(w)?
-    }
-    comptime if a.default is Some(_) {
-        fmt(" [default: {}]", comptime { a.default ?? "" }).write_to(w)?
-    }
-    comptime if a.env is Some(_) {
-        fmt(" [env: {}]", comptime { a.env ?? "" }).write_to(w)?
-    }
-    comptime if required(F, a) and not a.positional {
-        put(w, " [required]")?
+// The help text of a field and its notes, padded to the help column from
+// `width`, ending the row.
+fn write_doc(comptime F: type, comptime a: arg, width: usize, w: dyn io.Writer) IoError!void {
+    let doc = doc_text(F, a)
+    if doc.len > 0 {
+        pad(w, width)?
+        put(w, doc)?
     }
     put(w, "\n")
+}
+
+// A field's help text and notes: `Port [default: 80] [env: PORT]`.
+fn doc_text(comptime F: type, comptime a: arg) []u8 {
+    comptime {
+        join(join(join(join(a.help ?? "", values_note(value_type(F))), note("default", a.default)), note("env", a.env)),
+            if required(F, a) and not a.positional { "[required]" } else { "" })
+    }
+}
+
+// `a b`, or the one that is not empty.
+fn join(comptime a: []u8, comptime b: []u8) []u8 {
+    comptime {
+        if a.len == 0 { b } else if b.len == 0 { a } else { text.concat(text.concat(a, " "), b) }
+    }
+}
+
+// `[what: value]`, or "" for None.
+fn note(comptime what: []u8, comptime value: ?[]u8) []u8 {
+    comptime {
+        match value {
+            Some(v) => text.fmt("[{}: {}]", (what, v)),
+            None => "",
+        }
+    }
+}
+
+// An enum's values: `[possible values: debug, info]`.
+fn values_note(comptime V: type) []u8 {
+    comptime if V.kind_of == .Enum and V != bool {
+        comptime { text.fmt("[possible values: {}]", variant_list(V, ", ")) }
+    } else {
+        ""
+    }
 }
 
 // The rows of `T`'s own options (not its flattened groups').
@@ -1279,8 +1372,7 @@ fn write_option(comptime F: type, comptime field: []u8, comptime name: []u8, com
         fmt(" <{}>", value).write_to(w)?
         width = width +% 3 +% value.len
     }
-    pad(w, width)?
-    write_doc(F, a, w)
+    write_doc(F, a, width, w)
 }
 
 // `idle_timeout` as `IDLE-TIMEOUT`, at compile time.
