@@ -33,6 +33,38 @@ const Holder = struct {
     n: u32,
 }
 
+const Mixed = struct {
+    a: u8,
+    p: Point,
+    b: bool,
+}
+
+fn mixed() Mixed {
+    Mixed { b: true }
+}
+
+fn commented() Point {
+    Point {
+        x: 1,
+        y: 2 // the height
+    }
+}
+
+fn mk(p: Point) Color { Color.Red }
+
+fn scrutinee() void {
+    match mk(Point { x: 0, y: 0, label: None, on: false }) {
+        Color.Red => {},
+        Color.Blue => {},
+    }
+}
+
+fn two_missing(c: Color) void {
+    match c {
+        Color.Red => {},
+    }
+}
+
 fn origin() Point {
     Point { x: 0 }
 }
@@ -69,6 +101,20 @@ fn value(c: Color) u32 {
 pub fn main() void {}
 """
 
+IMPORTS = """\
+import std.collections.List
+import std.mem
+
+fn count(a: mem.Allocator) usize {
+    var m = Map(u32, u32).init(a)
+    let n = m.len()
+    m.deinit()
+    n + nowhere
+}
+
+pub fn main() void {}
+"""
+
 
 class GenerateTest(unittest.TestCase):
     @classmethod
@@ -99,19 +145,19 @@ class GenerateTest(unittest.TestCase):
         return sorted(d.get("code") for d in self.diags if d.get("severity") == 1)
 
     def test_before(self):
-        self.assertEqual(self.codes(), ["T008", "T008", "T008", "T008", "T022", "T022"])
+        self.assertEqual(self.codes(), ["T008"] * 6 + ["T022"] * 4)
 
     def test_missing_fields_one_line(self):
         acts = self.actions_at("Point { x: 0 }", 3)
         self.assertEqual([a["title"] for a in acts],
                          ["Add the missing `y: 0`, `label: None`, `on: false`"])
-        self.assertTrue(acts[0].get("isPreferred"))
+        self.assertFalse(acts[0].get("isPreferred"))  # placeholders: never applied silently
         text, errors = self.after(acts[0])
         self.assertIn("    Point { x: 0, y: 0, label: None, on: false }\n", text)
-        self.assertEqual(sorted(errors), ["T008", "T008", "T008", "T022", "T022"])
+        self.assertEqual(sorted(errors), ["T008"] * 5 + ["T022"] * 4)
 
     def test_missing_fields_multi_line(self):
-        acts = self.actions_at("        y: 2", 4)
+        acts = self.actions_at("        y: 2\n    }", 4)
         self.assertEqual([a["title"] for a in acts], ["Add the missing `label: None`, `on: false`"])
         text, _ = self.after(acts[0])
         self.assertIn("    Point {\n        x: 1,\n        y: 2,\n        label: None,\n        on: false,\n    }\n",
@@ -126,16 +172,83 @@ class GenerateTest(unittest.TestCase):
         text, _ = self.after(acts[0])
         self.assertIn("Holder { p: p, n: 0 }", text)
 
+    def test_partial_fill_in_declaration_order(self):
+        # `p: Point` has no zero: left to the user; `a` and `b`... `b` is given, `a` filled.
+        acts = self.actions_at("Mixed { b: true }", 3)
+        self.assertEqual([a["title"] for a in acts], ["Add the missing `a: 0`"])
+        text, _ = self.after(acts[0])
+        self.assertIn("Mixed { b: true, a: 0 }", text)
+
+    def test_comment_after_last_field(self):
+        acts = self.actions_at("        y: 2 // the height", 4)
+        self.assertEqual([a["title"] for a in acts], ["Add the missing `label: None`, `on: false`"])
+        text, _ = self.after(acts[0])
+        self.assertIn("        y: 2, // the height\n        label: None,\n        on: false,\n    }\n", text)
+
+    def test_literal_in_scrutinee(self):
+        acts = self.actions_at("match mk(Point", 2)
+        self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`"])
+        text, _ = self.after(acts[0])
+        self.assertIn("        Color.Blue => {},\n        Color.Green => {},\n    }\n", text)
+
+    def test_two_missing_arms_one_at_a_time(self):
+        acts = self.actions_at("    match c {\n        Color.Red => {},\n    }", 6)
+        self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`"])
+        text, errors = self.after(acts[0])
+        self.assertIn("        Color.Red => {},\n        Color.Green => {},\n    }\n", text)
+
     def test_missing_arm(self):
-        acts = self.actions_at("    match c {\n        Color.Red => {},", 6)
+        acts = self.actions_at("Color.Green => {},\n    }")
         self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Blue => {}`"])
         text, errors = self.after(acts[0])
         self.assertIn("        Color.Green => {},\n        Color.Blue => {},\n    }\n", text)
-        self.assertEqual(errors.count("T022"), 1)
+        self.assertEqual(errors.count("T022"), 3)
 
     def test_missing_arm_with_value_not_offered(self):
         # An empty arm in a `match` that yields a `u32` would not compile: the check drops it.
         self.assertEqual(self.actions_at("    match c {\n        Color.Red => 1,", 6), [])
+
+    def test_crlf_and_tabs_kept(self):
+        text = "const P = struct {\r\n\ta: u8,\r\n\tb: bool,\r\n}\r\n\r\nfn f() P {\r\n\tP {\r\n\t\ta: 1\r\n\t}\r\n}\r\n\r\npub fn main() void {}\r\n"
+        uri = uri_for("code_actions_generate_crlf.charmi")
+        self.c.open(uri, text)
+        pos = offset_to_pos(text, text.index("\t\ta: 1"))
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Add the missing `b: false`"])
+        after = apply_edits(text, acts[0]["edit"]["changes"][uri])
+        self.assertIn("\t\ta: 1,\r\n\t\tb: false,\r\n\t}\r\n", after)
+
+    def test_import_unknown_name(self):
+        text = IMPORTS
+        uri = uri_for("code_actions_generate_import.charmi")
+        self.c.open(uri, text)
+        pos = offset_to_pos(text, text.index("Map(") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Import `std.collections.Map`"])
+        self.assertTrue(acts[0].get("isPreferred"))
+        after = apply_edits(text, acts[0]["edit"]["changes"][uri])
+        self.assertTrue(after.startswith(
+            "import std.collections.List\nimport std.collections.Map\nimport std.mem\n"), after)
+        diags = self.c.open(uri_for("code_actions_generate_import_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["N001"])  # `nowhere` stays
+        # A name no loaded module exports: nothing to import.
+        pos = offset_to_pos(text, text.index("nowhere") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
+        self.assertEqual(acts, [])
+
+    def test_charmc_fix_imports(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "imp.charmi")
+            with open(path, "w") as f:
+                f.write(IMPORTS)
+            r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
+                               timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("+import std.collections.Map\n", r.stdout)
+            self.assertIn("would apply 1 fix to", r.stderr)
 
     def test_charmc_fix_leaves_placeholders_to_the_user(self):
         with tempfile.TemporaryDirectory() as d:
