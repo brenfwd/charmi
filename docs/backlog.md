@@ -462,6 +462,15 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   about 220 sites, one file at a time); std.cli's `@arg` becomes `@cli.arg` in the docs and examples (no rename).
   Not done in unit 6: a migration of other lanes' files, kept out of the dotted-names change to bound its merge.
 
+- `@json.field(skip = true)` on a field decoding cannot fill (not `?T` / `bool`) is C011 whose primary span is
+  std.json's `@compile_error`, with the user's `decode` call as the secondary and the field only named in the text
+  (ergonomics review of unit 6).  Pointing at the annotated field needs `@compile_error` with a user span (C014,
+  D-1760) or an annotation-time check hook for library annotation types; both are language work of their own.
+- std.json has no one-call encode to bytes / decode from text (`ListWriter` + `json.Writer.init(dyn io.Writer(..))`
+  + `finish` to encode; `parse` + `decode` + `deinit` to decode); a `json.to_bytes(T, alloc, &x)` /
+  `json.decode_text(T, alloc, text)` pair would make the common case one line (ergonomics review of unit 6; std API
+  work outside the dotted-names change).
+
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
 - **`check` namespace, after 12b C2** (D-2010 "Part C2").  *Closed: the user stopped 12b at C2 (D-2010, 2026-11-11);

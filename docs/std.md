@@ -745,7 +745,28 @@ doc.deinit()                                                       // after the 
   field: `@json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool` writes and reads the key
   `enforcesSecureChat` (the field's own name is then an unknown key); `@json.field(skip = true)` leaves the field out
   of the JSON, and decoding gives it `None` (a `?T` field) or `false` (a `bool`); a skipped field of any other type is
-  `C011` at the `decode`, naming the field and the fix.
+  `C011` at the `decode`, naming the field and the fix (only when the type is decoded).  The shortest rename is
+  positional (`@json.field("enforcesSecureChat")`: the first field is `name`), and the path follows the import
+  (`import std.json as js` gives `@js.field(..)`).  Encoding and decoding such a struct:
+
+  ```
+  import std.json
+  import std.json.write.ListWriter
+
+  pub const Status = struct {
+      @json.field("enforcesSecureChat") pub enforces_secure_chat: bool,
+      @json.field(skip = true) pub cached: ?u64,
+  }
+
+  var lw = ListWriter.init(alloc)
+  var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+  json.encode(Status, &s, &mut w)?            // {"enforcesSecureChat":false}
+  w.finish()?
+  let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+  let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status
+  doc.deinit()
+  lw.into_list().deinit()
+  ```
 
 ## Binary protocols: `std.wire` (phase 11q)
 

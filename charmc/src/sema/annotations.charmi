@@ -169,7 +169,10 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
     }
     if not required_given(ck, a, sp, ann, first_field)? { return Ok() }
     let lit = struct_literal(ck, a, sp, name_node, ann, first_field)?
-    let value = evaluate(ck, lit, ann, sp, place)? ?? return Ok()
+    let before_eval = ck.ds.len()
+    let evaluated = evaluate(ck, lit, ann, sp, place)?
+    help_arguments(ck, a, ann, before_eval)?
+    let value = evaluated ?? return Ok()
     let name_start = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
     if place.field is Some(f) { ck.ctr.annotation_names.extend_from_slice(ck.ast.name(f))? }
     let name_end = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
@@ -187,41 +190,29 @@ fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
 
 /// The type expression the annotation name `name` stands for: `json` is a
 /// name, `json.field` the field `field` of the name `json` (a type path, as
-/// in a field's type).  `sp` is the attribute's span, from its `@`; the
-/// parser joins the segments only when they are written without spaces, so
-/// each segment's span is its offset in `name`.
+/// in a field's type).  `sp` is the attribute's span, from its `@`.
 fn name_path(ck: &mut Checker, name: ast.Sym, sp: Span, hygiene: u32) Abort!ast.NodeId {
     var path = List(u8).init(ck.alloc)
     defer path.deinit()
     path.extend_from_slice(ck.ast.name(name))?
-    var node = ast.NodeId { i: 0 }
-    var seg_start: usize = 0
-    var k: usize = 0
-    while k <= path.len() {
-        let at_end = k == path.len()
-        if not at_end and *(path.get(k) ?? return Err(Abort.Internal)) != 46 {
-            k = k +% 1
-            continue
-        }
-        let seg = path.as_slice().slice(seg_start, k) ?? return Err(Abort.Internal)
-        let ident = ck.ast.intern(seg)?
-        var seg_span = sp
-        seg_span.start = sp.start +% 1 +% (u32.try_from(seg_start) ?? 0)
-        seg_span.end = sp.start +% 1 +% (u32.try_from(k) ?? 0)
-        node = if seg_start == 0 {
-            ck.ast.add(seg_span, Kind.Name(ast.Name { ident: ident, hygiene: hygiene }))?
-        } else {
-            var whole = seg_span
-            whole.start = sp.start +% 1
-            ck.ast.add(whole, Kind.Field(ast.Field {
-                base: node,
-                name: ident,
-                name_span: seg_span,
-                line_start: false
-            }))?
-        }
-        seg_start = k +% 1
-        k = k +% 1
+    let text = path.as_slice()
+    var start: usize = 0
+    var end = ast.name_part_end(text, 0)
+    let first = ck.ast.intern(text.slice(0, end) ?? return Err(Abort.Internal))?
+    var node = ck.ast.add(ast.attr_part_span(sp, 0, end), Kind.Name(ast.Name {
+        ident: first,
+        hygiene: hygiene
+    }))?
+    while end < text.len {
+        start = end +% 1
+        end = ast.name_part_end(text, start)
+        let part = ck.ast.intern(text.slice(start, end) ?? return Err(Abort.Internal))?
+        node = ck.ast.add(ast.attr_part_span(sp, 0, end), Kind.Field(ast.Field {
+            base: node,
+            name: part,
+            name_span: ast.attr_part_span(sp, start, end),
+            line_start: false
+        }))?
     }
     Ok(node)
 }
@@ -236,15 +227,25 @@ fn help_unknown(ck: &mut Checker, a: Attribute, sp: Span, first: u32) Abort!void
         i = i +% 1
         let d = *(ck.ds.get(id) ?? continue)
         if &d.code != "N001" or d.has_help { continue }
+        let name = ck.ast.name(a.name)
+        let dotted = ast.is_dotted_name(name)
+        let first_end = ast.name_part_end(name, 0)
+        let first_known = dotted and ast.is_known_attr(name.slice(0, first_end) ?? "")
+        let first_unknown = dotted and d.span.start == ast.attr_part_span(sp, 0, first_end).start
         say(ck, "`@")?
         state.say_sym(ck, a.name)?
-        if is_dotted(ck, a.name) and d.span.start == sp.start +% 1 {
-            // The first segment is unknown: a module not imported.
+        if first_known {
+            say(
+                ck,
+                "` starts with a compiler attribute, which takes no `.`: write it alone, or name an annotation type through its module, as `@json.field(..)`",
+            )?
+        } else if first_unknown {
+            // The first part is unknown: a module not imported.
             say(
                 ck,
                 "` names an annotation type through a module, and the first part is no module or type in scope: import the module, as `import std.json` for `@json.field(..)`",
             )?
-        } else if is_dotted(ck, a.name) {
+        } else if dotted {
             say(
                 ck,
                 "` names a struct type the module does not declare: check the spelling (std.json's annotation is `@json.field(..)`, std.cli's `@cli.arg(..)`)",
@@ -265,12 +266,41 @@ fn help_unknown(ck: &mut Checker, a: Attribute, sp: Span, first: u32) Abort!void
     Ok()
 }
 
-/// The annotation name `name` is a dotted path (`json.field`).
-fn is_dotted(ck: &Checker, name: ast.Sym) bool {
-    for c in ck.ast.name(name) {
-        if c == 46 { return true }
+/// The help of a T008 (unknown argument) or T001 (wrong type) reported
+/// since diagnostic `first` in the arguments of the annotation `a` of type
+/// `ann`: the fields it takes, with their types as written.
+fn help_arguments(ck: &mut Checker, a: Attribute, ann: TypeId, first: u32) Abort!void {
+    var i = first
+    while i < ck.ds.len() {
+        let id = ck.ds.item(i)
+        i = i +% 1
+        let d = *(ck.ds.get(id) ?? continue)
+        if (&d.code != "T008" and &d.code != "T001") or d.has_help { continue }
+        say(ck, "`@")?
+        state.say_sym(ck, a.name)?
+        say(ck, "` takes ")?
+        let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
+        var k: usize = 0
+        while k < n_fields {
+            let f = *((ck.ts.struct_of(ann) ?? return Err(Abort.Internal)).fields.get(k)
+                ?? return Err(Abort.Internal))
+            if k > 0 { say(ck, if k +% 1 == n_fields { " and " } else { ", " })? }
+            let fname = ck.ast.intern(ck.ts.text(f.name))?
+            say(ck, "`")?
+            state.say_sym(ck, fname)?
+            say(ck, ": ")?
+            state.say_ty(ck, f.ty)?
+            say(ck, "`")?
+            k = k +% 1
+        }
+        say(
+            ck,
+            " (a `?T` or `bool` field may be left out; one positional argument fills the first) (decisions D-1760)",
+        )?
+        let h = take(ck)?
+        ck.ds.set_help(id, h)
     }
-    false
+    Ok()
 }
 
 /// "the compiler's own attributes are `@link`, .." from `ast.KNOWN_ATTRS`
