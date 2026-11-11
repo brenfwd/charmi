@@ -95,6 +95,7 @@ function acceptable(k: LexToken, t: TmToken): boolean {
         "storage.modifier.inline.",
         "storage.modifier.destructure.",
         "keyword.operator.is.",
+        "keyword.control.measure.", // `measure { .. }` in a bench block (D-2069)
         "storage.type.distinct.", // `distinct` is a contextual keyword (D-1700)
       );
     case "int":

@@ -450,12 +450,13 @@ class InvalidationTests(unittest.TestCase):
         lab.build()
         a = lab.build()
         self.assertEqual(hits(a), (1, 0))
-        # The entry given as a path: its cwd-relative spelling is part of the key and of the messages.
-        # charmc: the package's entry named as charmi.toml names it is the same compile (same key, a hit).
+        # The entry given as a path: a compile without messages is the same compile whatever the directory it ran in
+        # and however the entry was spelled (the key holds the absolute entry; 12e, D-2034); one with messages keeps
+        # the spelling in its key (`buildstore.spelled_key`), its messages name files as the command line did.
         e1, _ = lab.same(self, entry=["src/main.charmi"], cwd=lab.pkg)
         e2 = lab.build(entry=[lab.path("pkg/src/main.charmi")], cwd=lab.root)
         self.assertEqual(hits(e1), (1, 0))
-        self.assertEqual(hits(e2), (0, 1))
+        self.assertEqual(hits(e2), (1, 0))
         self.assertEqual(hits(lab.build(entry=["src/main.charmi"], cwd=lab.pkg)), (1, 0))
 
 
