@@ -170,6 +170,15 @@ class ToolchainTests(CharmiTest):
         r = self.charmi("check", "--workspace", cwd=d)
         self.assertEqual(r.stderr.count("warning: this workspace pins"), 1, r.stderr)
 
+    def test_short_error_format_is_one_line(self) -> None:
+        d = self.package(OTHER)
+        r = self.charmi("check", "--error-format=short", cwd=d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, f"<unknown>:0:0: warning: this workspace pins toolchain {OTHER} but charmi is {self.me}\n")
+        r = self.charmi("check", "--error-format=short", "--locked-toolchain", cwd=d)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, f"<unknown>:0:0: error: this workspace pins toolchain {OTHER} but charmi is {self.me}\n")
+
     def test_json_is_a_diagnostic_event(self) -> None:
         d = self.package(OTHER)
         r = self.charmi("check", "--json", cwd=d)
@@ -206,6 +215,8 @@ class ToolchainTests(CharmiTest):
         # Pinning again changes nothing; an old pin is replaced.
         self.charmi("toolchain", "pin", cwd=d)
         self.assertEqual(self.read("p", "charmi.toml"), after)
+        r = self.charmi("toolchain", "pin", cwd=d)
+        self.assertEqual(r.stdout, f'charmi.toml: toolchain = "{self.me}" (unchanged)\n')
 
     def test_pin_with_crlf(self) -> None:
         d = os.path.join(self.work, "p")

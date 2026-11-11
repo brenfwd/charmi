@@ -1760,7 +1760,11 @@ pub fn key_span(ds: &Diagnostics, file: u32, table: []u8, key: []u8) ?Span {
         if mem.starts_with(u8, t, "[") and not mem.starts_with(u8, t, "[[") {
             if mem.index_of(u8, t, 93) is Some(close) and close > 0 {
                 cur = strip(t.slice(1, close) ?? "")
-                if key.len == 0 and cur == table { return Some(line_span(ds, file, line)) }
+                // The table's own header, or the first of its `[table.NAME]` ones.
+                let child = mem.starts_with(u8, cur, table) and byte(cur, table.len) == 46
+                if key.len == 0 and (cur == table or (table.len > 0 and child)) {
+                    return Some(line_span(ds, file, line))
+                }
             }
         } else if key.len > 0 and cur == table {
             if mem.index_of(u8, t, 61) is Some(e) and
@@ -1835,15 +1839,24 @@ pub fn read_manifest(
         }
         let ws = if own { Some(mdir) } else { find_workspace(env, ds, mdir)? }
         var member_profiles = false
+        var member_pin = false
         if sp.manifests.get_mut(idx as usize) is Some(m) {
             m.workspace = ws
             member_profiles = ws.is_some() and not own and m.profiles.len() > 0
+            member_pin = ws.is_some() and not own and m.toolchain.is_some()
+        }
+        if member_pin {
+            let t = ds.text(
+                "the `toolchain` of a workspace member is ignored: a workspace's pin is its root's (`toolchain` in the root charmi.toml's `[workspace]`; `charmi toolchain pin` writes it)",
+            )?
+            let s = key_span(ds, file, "package", "toolchain")
+            ds.note(t, s, None)?
         }
         if member_profiles {
             let t = ds.text(
                 "the `[profile.*]` tables of a workspace member are ignored: a workspace's profiles are its root's (`[profile.NAME]` in the root charmi.toml)",
             )?
-            let s = key_span(ds, file, "", "profile")
+            let s = key_span(ds, file, "profile", "")
             ds.note(t, s, None)?
         }
     }
@@ -2094,7 +2107,37 @@ pub fn workspace_above(env: &Env, ds: &mut Diagnostics, mdir: Text, link: &mut W
         defer pats.deinit()
         var excl = List(Text).init(ds.alloc())
         defer excl.deinit()
-        if not workspace_patterns(ds, text, &mut pats, &mut excl)? { continue }
+        match workspace_patterns(ds, text, &mut pats, &mut excl)? {
+            WsDoc.NoTable => continue,
+            WsDoc.Invalid => {
+                // Not valid TOML: report it as reading it from the root would,
+                // not as "no workspace here" (the path as a member spells it).
+                var rel_path = List(u8).init(ds.alloc())
+                defer rel_path.deinit()
+                put(&mut rel_path, steps.as_slice())?
+                put(&mut rel_path, "/")?
+                put(&mut rel_path, MANIFEST_NAME)?
+                var shown = List(u8).init(ds.alloc())
+                defer shown.deinit()
+                normpath(rel_path.as_slice(), &mut shown)?
+                var scratch = search_path_init(ds, ".")?
+                defer scratch.deinit()
+                let pt = ds.text(shown.as_slice())?
+                let file = ds.add_file(pt, text)?
+                var bad = Doc.init(ds.alloc())
+                defer bad.deinit()
+                let _ = read_doc(
+                    ds,
+                    &mut scratch,
+                    &mut bad,
+                    Ctx { file: file, path: pt },
+                    text,
+                    false,
+                )?
+                continue
+            },
+            WsDoc.Table => {},
+        }
         // The package's path below the root, `/`-separated.
         let base = up.as_slice().len
         let r = real.as_slice()
@@ -2113,14 +2156,17 @@ pub fn workspace_above(env: &Env, ds: &mut Diagnostics, mdir: Text, link: &mut W
     }
 }
 
+// What `workspace_patterns` found in a manifest.
+const WsDoc = enum { NoTable, Table, Invalid }
+
 // The `[workspace]` `members` / `exclude` strings of the manifest `text`;
-// false when it has no `[workspace]` table (or is not valid TOML).
+// NoTable when it has no `[workspace]` table, Invalid when it is not valid TOML.
 fn workspace_patterns(
     ds: &mut Diagnostics,
     text: Text,
     pats: &mut List(Text),
     excl: &mut List(Text),
-) Abort!bool {
+) Abort!WsDoc {
     var doc = Doc.init(ds.alloc())
     defer doc.deinit()
     var src = List(u8).init(ds.alloc())
@@ -2129,7 +2175,7 @@ fn workspace_patterns(
     let root = match toml.loads(&mut doc, &mut ds.pool, src.as_slice()) {
         Ok(r) => r,
         Err(toml.TomlError.StackExhausted) => return Err(Abort.StackExhausted),
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(WsDoc.Invalid),
     }
     var found = false
     var e = doc.node(root).first
@@ -2158,7 +2204,7 @@ fn workspace_patterns(
             }
         }
     }
-    Ok(found)
+    Ok(if found { WsDoc.Table } else { WsDoc.NoTable })
 }
 
 fn read_doc(
@@ -3641,8 +3687,8 @@ fn add_root(
 }
 
 /// The `charmi.toml` in `start_dir` or above, as a text: relative to the
-/// working directory when below it and `start_dir` is relative, else
-/// absolute.
+/// working directory (with `..` steps when it is not below it) when
+/// `start_dir` is relative, else absolute.
 pub fn find_manifest(env: &Env, ds: &mut Diagnostics, start_dir: []u8) Abort!?Text {
     let sd: []u8 = if start_dir.len == 0 { "." } else { start_dir }
     var cur = List(u8).init(ds.alloc())
@@ -3653,6 +3699,29 @@ pub fn find_manifest(env: &Env, ds: &mut Diagnostics, start_dir: []u8) Abort!?Te
     cand.deinit()
     cwd.deinit()
     r
+}
+
+// `path` (absolute, normalized) as a path from the directory `from`
+// (absolute, normalized): `..` steps up to the common ancestor, then the rest.
+fn relative_from(from: []u8, path: []u8, out: &mut List(u8)) Abort!void {
+    // The length of the common prefix that ends at a component boundary.
+    var common: usize = 0
+    var i: usize = 0
+    while i < from.len and i < path.len and byte(from, i) == byte(path, i) {
+        i = i +% 1
+        let at_end_from = i == from.len or byte(from, i) == 47
+        let at_end_path = i == path.len or byte(path, i) == 47
+        if at_end_from and at_end_path { common = i }
+    }
+    var k = common
+    while k < from.len {
+        if byte(from, k) == 47 and k +% 1 < from.len { put(out, "../")? }
+        k = k +% 1
+    }
+    // "/a/b" from "/a/b/c" is "../" per component of `from` past `common`.
+    var rest = common
+    while rest < path.len and byte(path, rest) == 47 { rest = rest +% 1 }
+    put(out, path.slice(rest, path.len) ?? "")
 }
 
 fn find_in(
@@ -3688,7 +3757,12 @@ fn find_in(
             if mem.starts_with(u8, s, c) and byte(s, c.len) == 47 {
                 return Ok(Some(ds.text(s.slice(c.len +% 1, s.len) ?? s)?))
             }
-            return Ok(Some(ds.text(s)?))
+            // Beside or above the working directory: `../m/charmi.toml`, as
+            // the user spelled the start (not an absolute path in diagnostics).
+            var rel = List(u8).init(ds.alloc())
+            defer rel.deinit()
+            relative_from(c, s, &mut rel)?
+            return Ok(Some(ds.text(rel.as_slice())?))
         }
         let before = cur.len()
         // dirname

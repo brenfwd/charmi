@@ -162,6 +162,68 @@ class LayoutTests(WorkspaceTest):
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("the `[profile.*]` tables of a workspace member are ignored", r.stderr)
+        # the note points at the first `[profile.NAME]` header
+        self.assertRegex(r.stderr, r"--> charmi\.toml:\d+:1\n")
+        r = self.charmi("build", "--profile", "nope", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("or one you define: `[profile.nope]` in ../../charmi.toml\n", r.stderr)
+
+    def test_clean_of_a_library_says_nothing_was_built(self) -> None:
+        self.make_workspace()
+        r = self.charmi("clean", "-p", "util")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "       Clean util (nothing built)\n")
+
+
+class MemberDirectoryTests(WorkspaceTest):
+    """Commands run from inside a member (12e/12n review findings)."""
+
+    def test_p_from_another_member_prints_relative_paths(self) -> None:
+        self.make_workspace()
+        self.charmi("new", "tools/lint", "--vcs", "none")
+        self.write("tools/lint/src/main.charmi", "pub fn main(env: Env) !void {\n    let x: u8 = true\n    Ok()\n}\n")
+        app = os.path.join(self.work, "crates", "app")
+        r = self.charmi("check", "-p", "lint", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--> ../../tools/lint/src/main.charmi:2:", r.stderr)
+        self.assertNotIn(self.work, r.stderr)
+        r = self.charmi("check", "-p", "lint", "--error-format=short", cwd=app)
+        self.assertTrue(r.stderr.startswith("../../tools/lint/src/main.charmi:2:"), r.stderr)
+
+    def test_one_compile_from_the_root_and_from_the_member(self) -> None:
+        self.make_workspace()
+        app = os.path.join(self.work, "crates", "app")
+        r = self.charmi("build", "-v", "-p", "app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Compiling app", r.stderr)
+        r = self.charmi("build", "-v", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Compiling app", r.stderr)
+
+    def test_invalid_root_manifest_is_reported_from_a_member(self) -> None:
+        self.make_workspace()
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\nmembers = []\n')
+        root = self.charmi("check")
+        self.assertEqual(root.returncode, 1)
+        app = os.path.join(self.work, "crates", "app")
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not valid TOML", root.stderr)
+        self.assertIn("is not valid TOML", r.stderr)
+        self.assertIn("../../charmi.toml", r.stderr)
+
+    def test_member_toolchain_pin_is_a_note(self) -> None:
+        self.make_workspace()
+        app = os.path.join(self.work, "crates", "app")
+        manifest = os.path.join(app, "charmi.toml")
+        with open(manifest, encoding="utf-8") as f:
+            text = f.read()
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(text.replace("[package]\n", '[package]\ntoolchain = "deadbeefcafe"\n', 1))
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: the `toolchain` of a workspace member is ignored: a workspace's pin is its root's "
+                      "(`toolchain` in the root charmi.toml's `[workspace]`; `charmi toolchain pin` writes it)", r.stderr)
 
 
 class ErrorTests(WorkspaceTest):

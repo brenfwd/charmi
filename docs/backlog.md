@@ -787,16 +787,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **The language server** finds a member's lock through project.lock_dir; go-to-definition across members works as
   for any path dependency, but there is no test of it yet (owner: 12e follow-up).
 
-- **Review findings left (2026-11-11)**: (a) a member selected with `-p` from another member's directory prints
-  absolute paths in diagnostics and the `Finished` line (find_manifest returns an absolute path for a start
-  directory above the working directory; print paths relative to the working directory); (b) building one member from
-  the root and then from its own directory recompiles once (the build cache key includes how the entry path is
-  spelled; 12a2's relocation should key it relative to the package root); (c) `--profile nope` in a member says
-  "`[profile.nope]` in charmi.toml" without naming the root's file; (d) the note on a member's ignored `[profile.*]`
-  has no span (key_span finds no `profile` key for `[profile.X]` headers); (e) a symlinked member directory is a member
-  from the root but on its own from inside (find_workspace walks the real path); (f) `clean -p NAME` of a library
-  says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
-  inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
-  instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).
+- **Review findings left (2026-11-11)**: fixed in bugs-12en: (a) `-p` from another member printed absolute paths
+  (find_manifest now spells a manifest beside or above the working directory with `..`); (b) the build cache's key
+  depended on the invoking directory (the entry path is keyed absolute, the working directory only when a relative
+  `-I` / `--stdlib` / ... exists, and the input log records relative paths absolute); (c) `--profile nope` in a member
+  names the root's file; (d) the ignored-profile note has a span; (f) `clean -p LIB` says "Clean LIB (nothing
+  built)".  Still open: (e) a symlinked member directory is a member from the root but on its own from inside
+  (find_workspace walks the real path; design: which spelling wins); (g) D004 / D008 for members have no span on the
+  `members` line (the TOML tree keeps no spans of array items; owner: 12g's manifest rewrite); (h) `charmi new`
+  inside a workspace still writes a member `.gitignore` with `/target/` (harmless, the scaffold text is documented in
+  `charmi help new`; no owner); (i) `--exclude` without `--workspace` is accepted (documented: it implies
+  `--workspace`; not a bug).
 - 12n (D-2098), the language server parses the `toolchain` key (a malformed one is D004) but does not warn once in its log when it differs from the server's compiler: the server has no log line for manifest-level notices yet.  Repro: pin another hash, open the package in an editor, see nothing.  Low value (the build says it).
-- 12n ergonomics review (D-2098), open after the fixes: a workspace root whose charmi.toml is not valid TOML (a duplicate key) is silently not a workspace when a command runs from a member (12e behavior, project.workspace_above; from the root the D004 shows); (6) a pin in a workspace member's `[package]` is silently ignored; (8) `-q` and `--error-format=short` do not change the warning; (9) `pin` twice prints the same line, no "unchanged"; (12) no way to find the commit of a hash; the language server does not warn once in its log about a different compiler (no manifest-level log notice exists in the server yet).
+- 12n ergonomics review (D-2098), fixed in bugs-12en: a root charmi.toml that is not valid TOML is reported from a
+  member as from the root; a `toolchain` in a member's `[package]` is a note; `--error-format=short` makes the
+  mismatch warning one line; `toolchain pin` twice says "(unchanged)".  `-q` stays as it is (status lines only, as
+  for every other warning; not a bug).  Open: (12) no way to find the commit of a hash (a feature: needs a hash to
+  commit index, owner: the release/seed tooling); the language server does not warn once in its log about a different
+  compiler (no manifest-level log notice exists in the server yet)
