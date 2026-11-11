@@ -1993,6 +1993,7 @@ fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
             libc.as_slice(),
             ossl.as_slice(),
             opts.pie ?? true,
+            opts.debug,
             ds,
         )?
     }
@@ -3487,6 +3488,7 @@ pub fn link(
     libc_dir: []u8,
     openssl_dir: []u8,
     pie: bool,
+    debug: bool,
     ds: &mut Diagnostics,
 ) Abort!bool {
     if is_dir(env, output) {
@@ -3537,6 +3539,9 @@ pub fn link(
         &mut stub,
         ds,
     )
+    if debug and libc_dir.len == 0 and ok is Ok(true) {
+        macos_dsym(env, triple, tmp.as_slice(), outp.as_slice(), ds)?
+    }
     _ = env.fs().remove_file(obj.as_slice())
     if stub.len() > 0 { _ = env.fs().remove_file(stub.as_slice()) }
     _ = env.fs().remove_dir(tmp.as_slice())
@@ -3545,6 +3550,55 @@ pub fn link(
     tmp.deinit()
     outp.deinit()
     ok
+}
+
+// macOS keeps a `-g` build's DWARF in the object, which the executable's
+// debug map names (`-oso_prefix`: relative to the temporary directory):
+// `dsymutil` copies it into OUTPUT.dSYM before the object is removed.  Only
+// on a macOS host linking for macOS, with dsymutil on PATH (Xcode's tools).
+fn macos_dsym(
+    env: &Env,
+    triple: ?[]u8,
+    tmpdir: []u8,
+    output: []u8,
+    ds: &mut Diagnostics,
+) Abort!void {
+    let host = targets.host_triple_guess()
+    if targets.os_of_triple(host) != targets.MACOS { return Ok() }
+    if targets.os_of_triple(triple ?? host) != targets.MACOS { return Ok() }
+    var tool = List(u8).init(ds.alloc())
+    errdefer tool.deinit()
+    let have = match cheaders.which_path(env, "dsymutil", &mut tool) { Ok(b) => b, Err(_) => false }
+    if have {
+        var words = List(u8).init(ds.alloc())
+        errdefer words.deinit()
+        word(&mut words, tool.as_slice())?
+        word2(&mut words, "--oso-prepend-path=", tmpdir)?
+        word(&mut words, output)?
+        word(&mut words, "-o")?
+        put(&mut words, output)?
+        word(&mut words, ".dSYM")?
+        var text = List(u8).init(ds.alloc())
+        errdefer text.deinit()
+        // a failure leaves the executable without its debug information, nothing worse
+        let _ = run_capture(env, words.as_slice(), &mut text, ds)?
+        text.deinit()
+        words.deinit()
+    }
+    tool.deinit()
+    Ok()
+}
+
+/// Removes the `.dSYM` that macos_dsym made beside `exe`, if any (a
+/// temporary executable of `charmc run` / `charmc test`).
+pub fn remove_dsym(env: &Env, exe: []u8) Abort!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    put(&mut p, exe)?
+    put(&mut p, ".dSYM")?
+    deps.remove_tree(env, p.as_slice())?
+    p.deinit()
+    Ok()
 }
 
 fn push_word(cmd: &mut List([]u8), w: []u8) Abort!void {
@@ -3629,6 +3683,7 @@ fn link_in(
         // Every darwin build targets macOS 11 (D-383).
         word2(&mut words, "-mmacosx-version-min=", targets.MACOS_MIN)?
     }
+    let zig = cheaders.is_zig_cc(cc.as_slice())
     cc.deinit()
     word(&mut words, obj_path)?
     word(&mut words, "-o")?
@@ -3647,6 +3702,16 @@ fn link_in(
             let w = cheaders.word_at(link_args, j)
             if not mem.starts_with(u8, w, "-Wl,--build-id") { word(&mut words, w)? }
             j = j +% 1
+        }
+        if not zig {
+            // ld64's debug map names the object (`-g`): relative to the temporary directory and with no
+            // modification time (`-reproducible`), so the same program links to the same bytes
+            // (scripts/bootstrap.sh -g); macos_dsym then finds the object.
+            // (the path as the object was named: ld64 does not resolve symbolic links in it)
+            put(&mut words, "-Wl,-oso_prefix,")?
+            put(&mut words, tmpdir)?
+            word(&mut words, "/")?
+            word(&mut words, "-Wl,-reproducible")?
         }
     }
     let crypto = cheaders.word_in(libs, "crypto")

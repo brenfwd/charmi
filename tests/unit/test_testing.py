@@ -195,6 +195,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("4 passed", proc.stdout)
 
+    def test_std_is_found_from_any_directory(self):
+        # charmc finds the std beside its executable (Linux: /proc/self/exe; macOS: _NSGetExecutablePath),
+        # not only in the working directory: without --stdlib, from a directory outside the checkout.
+        path = self.write("here.charmi", 'import std.mem\n\ntest "here" { }\n')
+        env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
+        proc = subprocess.run(compiler.command() + ["test", path], cwd=self.tmp, capture_output=True, text=True,
+                              timeout=300, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("1 passed", proc.stdout)
+
     def test_usage_errors(self):
         # `--target` of another OS than the host's needs `--no-run`
         path = self.write("u.charmi", 'test "u" {}\n')

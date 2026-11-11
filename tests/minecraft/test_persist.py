@@ -283,8 +283,11 @@ class FatalPathTest(unittest.TestCase):
             p = join(s.port, "Doomed")
             place_stone(p, 5, -61, 5)
             socks = []
+            # XNU drops the pending connection an `accept` that fails with EMFILE took (Linux leaves it queued and
+            # fails again), so on macOS each of the 101 failures needs a connection of its own (backlog 128).
+            n = 40 if sys.platform.startswith("linux") else 125
             try:
-                for _ in range(40):
+                for _ in range(n):
                     socks.append(socket.create_connection(("127.0.0.1", s.port), timeout=5))
             except OSError:
                 pass

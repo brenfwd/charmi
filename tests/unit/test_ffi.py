@@ -170,6 +170,65 @@ class EmitObjTests(unittest.TestCase):
 
 
 class LinkTests(unittest.TestCase):
+    def test_debug_build_links_the_same_bytes(self):
+        # A `-g` executable is the same bytes from two builds (each links from its own temporary directory):
+        # on macOS ld64's debug map names the object relative to it, with no time (`-oso_prefix`,
+        # `-reproducible`), and dsymutil copies the DWARF into OUT.dSYM before the object is removed.
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "p.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("fn twice(x: i32) i32 { x *% 2 }\npub fn main() i32 { twice(3) }\n")
+            outs = []
+            for d in ("a", "b"):
+                os.makedirs(os.path.join(tmp, d))
+                out = os.path.join(tmp, d, "p")
+                r = subprocess.run([*compiler.command(), "build", path, "-g", "-o", out], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(out, "rb") as f:
+                    outs.append(f.read())
+                if sys.platform == "darwin" and shutil.which("dsymutil"):
+                    self.assertTrue(os.path.isdir(out + ".dSYM"), "no " + out + ".dSYM")
+            self.assertEqual(outs[0], outs[1])
+            self.assertEqual(subprocess.run([os.path.join(tmp, "a", "p")], timeout=60).returncode, 6)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_run_and_test_with_g_leave_no_temporary_files(self):
+        # `charmc run -g` / `charmc test -g` remove their executable's directory, the macOS .dSYM included.
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "p.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('pub fn main() i32 { 0 }\n\ntest "t" { }\n')
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            env = dict(os.environ, TMPDIR=scratch)
+            for cmd in ("run", "test"):
+                r = subprocess.run([*compiler.command(), cmd, path, "-g"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(os.listdir(scratch), [], cmd)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_build_id_link_arg_on_every_host(self):
+        # charmc's own charmi.toml passes `-Wl,--build-id=none` (D-1363); ld64 has no build-id note and refuses
+        # the flag, so a macOS link leaves it out.  The program links and runs on every host.
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "p.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 7 }\n")
+            out = os.path.join(tmp, "p")
+            r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg=-Wl,--build-id=none"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(subprocess.run([out], timeout=60).returncode, 7)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_link_arg_order_and_dedup(self):
         tmp = tempfile.mkdtemp()
         try:
