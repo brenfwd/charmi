@@ -50,7 +50,7 @@ pub const IntVal = struct {
 pub const ExprId = u32
 
 /// A statement of the `Hir` arena.
-pub const StmtId = u32
+pub const StmtId = distinct(.niche = u32.MAX) u32
 
 /// A pattern of the `Hir` arena.
 pub const PatId = u32
@@ -835,7 +835,7 @@ pub const HProgram = struct {
 pub const Hir = linear struct {
     pub alloc: Allocator,
     pub exprs: List(HExpr),
-    pub stmts: List(HStmt),
+    pub stmts: Arena(HStmt, StmtId),
     pub pats: List(HPattern),
     pub arms: List(HMatchArm),
     pub qparts: List(HQuotePart),
@@ -862,7 +862,7 @@ pub const Hir = linear struct {
         Hir {
             alloc: alloc,
             exprs: List(HExpr).init(alloc),
-            stmts: List(HStmt).init(alloc),
+            stmts: Arena(HStmt, StmtId).init(alloc),
             pats: List(HPattern).init(alloc),
             arms: List(HMatchArm).init(alloc),
             qparts: List(HQuotePart).init(alloc),
@@ -889,7 +889,7 @@ pub const Hir = linear struct {
     pub fn release_bodies(self: &mut Self) void {
         let a = self.alloc
         mem.replace(List(HExpr), &mut self.exprs, List(HExpr).init(a)).deinit()
-        mem.replace(List(HStmt), &mut self.stmts, List(HStmt).init(a)).deinit()
+        mem.replace(Arena(HStmt, StmtId), &mut self.stmts, Arena(HStmt, StmtId).init(a)).deinit()
         mem.replace(List(HPattern), &mut self.pats, List(HPattern).init(a)).deinit()
         mem.replace(List(HMatchArm), &mut self.arms, List(HMatchArm).init(a)).deinit()
         mem.replace(List(HQuotePart), &mut self.qparts, List(HQuotePart).init(a)).deinit()
@@ -968,9 +968,7 @@ pub const Hir = linear struct {
 
     /// Adds a statement.
     pub fn add_stmt(self: &mut Self, span: Span, kind: HStmtKind) Abort!StmtId {
-        let i = next_id(self.stmts.len())?
-        self.stmts.push(HStmt { span: span, kind: kind })?
-        Ok(i)
+        Ok(self.stmts.push(HStmt { span: span, kind: kind })?)
     }
 
     /// Adds a pattern.
@@ -1052,6 +1050,19 @@ pub const Hir = linear struct {
         self.ids.as_slice().slice(a, a + (r.len as usize)) ?? &NO_U32
     }
 
+    /// Run `r` of the shared id pool read as `Id`s (`StmtId`, ...): the pool stores every id type as `u32`.
+    pub fn typed_ids(self: &Self, comptime Id: type, r: IdRun) RunIds(Id) {
+        RunIds(Id) { xs: self.ids_of(r), i: 0 }
+    }
+
+    /// `xs` (typed ids) as a run of the shared id pool.
+    pub fn typed_run(self: &mut Self, comptime Id: type, xs: []Id) Abort!IdRun {
+        let start = next_id(self.ids.len())?
+        let n = u32.try_from(xs.len) ?? return Err(Abort.Internal)
+        for x in xs { self.ids.push(x as u32)? }
+        Ok(IdRun { start: start, len: n })
+    }
+
     /// The texts of run `r`.
     pub fn texts_of(self: &Self, r: TextRun) []Text {
         let a = r.start as usize
@@ -1092,7 +1103,7 @@ pub const Hir = linear struct {
     /// `break`s naming it).
     pub fn expr_mut(self: &mut Self, e: ExprId) ?&mut HExpr { self.exprs.get_mut(e as usize) }
 
-    pub fn stmt_mut(self: &mut Self, s: StmtId) ?&mut HStmt { self.stmts.get_mut(s as usize) }
+    pub fn stmt_mut(self: &mut Self, s: StmtId) ?&mut HStmt { self.stmts.get_mut(s) }
 
     pub fn pat_mut(self: &mut Self, p: PatId) ?&mut HPattern { self.pats.get_mut(p as usize) }
 
@@ -1104,7 +1115,7 @@ pub const Hir = linear struct {
         self.vtables.get_mut(t)
     }
 
-    pub fn stmt(self: &Self, s: StmtId) ?&HStmt { self.stmts.get(s as usize) }
+    pub fn stmt(self: &Self, s: StmtId) ?&HStmt { self.stmts.get(s) }
 
     pub fn pat(self: &Self, p: PatId) ?&HPattern { self.pats.get(p as usize) }
 
@@ -1126,6 +1137,20 @@ pub const Hir = linear struct {
 }
 
 /// The id the next element of a list of `n` gets (`Internal` past u32).
+/// `Hir.typed_ids`' iterator: the ids of a run as `Id`s.
+pub fn RunIds(comptime Id: type) type {
+    return struct {
+        xs: []u32,
+        i: usize,
+
+        pub fn next(self: &mut Self) ?Id {
+            let x = *(self.xs.get(self.i) ?? return None)
+            self.i = self.i +% 1
+            Id.try_from(x)  // every pooled id was minted by its arena, so never the niche
+        }
+    }
+}
+
 fn next_id(n: usize) Abort!u32 {
     match u32.try_from(n) {
         Some(i) => Ok(i),
@@ -1402,7 +1427,7 @@ pub fn expr_children(h: &Hir, e: ExprId, out: &mut List(u32)) Abort!void {
             put_run(h, out, o.moves)
         },
         HExprKind.Block(b) => {
-            for s in h.ids_of(b.stmts) {
+            for s in h.typed_ids(StmtId, b.stmts) {
                 stmt_children(h, s, out)?
             }
             put_opt(out, b.tail)
@@ -2056,7 +2081,7 @@ fn dump_stmts(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!
     let _ = w
     let _ = pool
     t.open()?
-    for s in h.ids_of(r) { t.pending(PendKind.Stmt(s))? }
+    for s in h.typed_ids(StmtId, r) { t.pending(PendKind.Stmt(s))? }
     t.close()
 }
 
