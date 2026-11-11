@@ -22,8 +22,10 @@ unrelated builds on the same host, so time budgets in the tests are not failed b
 Building HEAD's charmc through the wasm route (`tests/charmc/wasm_build.py`, D-1951: the checked-in wasm seed's
 stage 1, cached host-wide per seed in ~/.cache/charmi-chain/wasm-stage1, builds HEAD at -O2; the result is cached
 host-wide by the tree's hash in ~/.cache/charmi-chain/wasm-head, so a tree another worktree built costs nothing)
-takes @WARM@ warm and @COLD@ cold (a new seed: the interpreted stage 0 and stage 1 once per host), 2.7-3.0 GB per
-step; wrap it in `charmc-slot` (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones
+takes nothing when any worktree on the host already built the same tree, about 2.5 minutes for a new tree (one
+build of HEAD), and about 11-13 minutes cold (once per seed and host: the interpreted stage 0 about 6.5 minutes,
+stage 1 2 minutes, the links after the seed 0.5-2.5 minutes each, then HEAD; measured 2026-11-11 at load 8-20),
+2.7-3.0 GB per step; wrap it in `charmc-slot` (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones
 thrashed the slice on 2026-11-07).  The Python-rooted chain (`tests/charmc/build.py`: the seed tree's charmc, then
 each link of bootstrap/chain.txt, then HEAD) is the audit path, run daily by tools/master_ci.sh.  For compile errors
 while editing charmc, run HEAD's charmc: `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi`

@@ -169,17 +169,16 @@ Stage 1 is the seed's commit, so the seed has to compile only its own source; wh
 the seed to a newer commit shortens the route (fewer links to build on a new host).  It is limited by wasm32's 4
 GiB: since charmc-seed-41 the seed runs out of memory compiling itself (stage 0 ends with `Internal` and
 bootstrap/wasm.c's `memory.grow ... refused`; docs/backlog.md "wasmswitch"), so today's seed stays at 1c6d0a11 and
-the route builds charmc-seed-41 after it.  Once a seed fits again, refresh it from a link's commit:
+the route builds charmc-seed-41 after it.  Once a seed fits again, refresh it from master (or a link's commit `C`):
 
 ```
-git checkout master && git pull
+git checkout master && git pull       # or C
 uv run python tools/wasm_seed.py      # in the memory cap and charmc-slot (CLAUDE.md); writes the .gz and the manifest
 uv run python tools/wasm_seed.py --check
 git add bootstrap/charmc.wasm.gz bootstrap/charmc.wasm.txt && git commit -m "wasm seed: refresh from <sha>"
 ```
 
-The manifest names the commit the seed was built from (`C` above: commit the seed on top of it, then the change
-that uses the construct); it must stay in master's history (stage 0 takes that commit's
+The manifest names the commit the seed was built from; it must stay in master's history (stage 0 takes that commit's
 source with `git archive`), so commit the seed on top of it, with no change under `charmc/` or `std/`.  tests/unit/test_wasm.py's SeedTests (`./ci.sh`'s `cross` stage) check the
 manifest, that the seed builds and runs a small program and checks its own commit's charmc, and, while `charmc/` and
 `std/` are the seed's commit's, that `--check` reproduces it; `sh bootstrap/wasm_bootstrap.sh` is the full check.
