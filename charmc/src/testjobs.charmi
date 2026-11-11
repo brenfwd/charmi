@@ -1,0 +1,160 @@
+// `charmi test --jobs N` across a workspace's members (phase 12i unit 3, D-2073): every member's
+// `charmi test` runs as a child process of this executable in the member's directory, at most N at
+// once, its stdout and stderr captured in files; the caller prints them in member order, so the output
+// does not depend on which member finished first.
+
+import diagnostics.Abort
+import driver
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.process
+import std.process.Command
+import std.testing
+import sys
+import testrun
+
+// `sh -c SCRIPT sh EXE JOBS TMP FLAGS...`: the members' directories are the lines of `TMP/dirs`; member
+// `i` leaves `TMP/i.out`, `TMP/i.err` and `TMP/i.st` (its exit status).  A batch of JOBS members starts,
+// then the script waits for the batch: no timing decides anything.
+const SCRIPT: []u8 =
+    \\exe=$1; jobs=$2; tmp=$3; shift 3
+    \\i=0; k=0
+    \\while IFS= read -r d; do
+    \\  ( ( cd "$d" && exec "$exe" "$@" ) >"$tmp/$i.out" 2>"$tmp/$i.err" </dev/null; echo $? >"$tmp/$i.st" ) &
+    \\  i=$((i+1)); k=$((k+1))
+    \\  if [ "$k" -ge "$jobs" ]; then wait; k=0; fi
+    \\done <"$tmp/dirs"
+    \\wait
+
+/// The words of a member's `charmi test` command line, from the parent's: `argv[0]` (the command) and
+/// every other flag, minus the ones that select members or set the job count.  Each word ends in NUL.
+pub fn child_flags(argv: &List([]u8), words: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < argv.len() {
+        let x = argv[i]
+        i += 1
+        if i > 1 and takes_value(x) {
+            i = i +% 1
+            continue
+        }
+        if i > 1 and is_dropped(x) { continue }
+        put(words, x)?
+        words.push(0)?
+    }
+    Ok()
+}
+
+fn takes_value(x: []u8) bool {
+    x == "-p" or x == "--package" or x == "--exclude" or x == "--jobs" or x == "-j"
+}
+
+fn is_dropped(x: []u8) bool {
+    x == "--workspace" or
+        mem.starts_with(u8, x, "--package=") or
+        mem.starts_with(u8, x, "--exclude=") or
+        mem.starts_with(u8, x, "--jobs=")
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// The path of `TMP/<i><ext>`.
+pub fn member_file(tmp: []u8, i: usize, ext: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, tmp)?
+    put(out, "/")?
+    testrun.add_dec(out, i as u64)?
+    put(out, ext)
+}
+
+/// Runs `charmi <flags>` in each of `dirs` (relative to the working directory), `jobs` at a time, with
+/// the captures in `tmp`.  False when the helper shell cannot start.
+pub fn run(env: &Env, flags: []u8, dirs: [][]u8, jobs: u32, tmp: []u8) Abort!bool {
+    var list = List(u8).init(heap.page())
+    defer list.deinit()
+    for d in dirs {
+        put(&mut list, d)?
+        list.push(10)?
+    }
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    put(&mut path, tmp)?
+    put(&mut path, "/dirs")?
+    if env.fs().write_file(path.as_slice(), list.as_slice()).is_err() { return Ok(false) }
+    var words = List(u8).init(heap.page())
+    defer words.deinit()
+    let shell: [4][]u8 = ["/bin/sh", "-c", SCRIPT, "sh"]
+    for w in &shell {
+        put(&mut words, w)?
+        words.push(0)?
+    }
+    if not sys.exe_path_into(&mut words) { return Ok(false) }
+    // A rebuilt charmc: /proc/self/exe reads `PATH (deleted)`; the new file is at PATH.
+    if mem.ends_with(u8, words.as_slice(), " (deleted)") { words.truncate(words.len() -% 10) }
+    words.push(0)?
+    testrun.add_dec(&mut words, jobs as u64)?
+    words.push(0)?
+    put(&mut words, tmp)?
+    words.push(0)?
+    put(&mut words, flags)?
+    var argv = List([]u8).init(heap.page())
+    defer argv.deinit()
+    driver.split_words(words.as_slice(), &mut argv)?
+    let c = Command.new(argv.as_slice())
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(child) => {
+            _ = child.wait()
+            Ok(true)
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+/// The member's recorded exit status (2 when none was written).
+pub fn status_of(env: &Env, tmp: []u8, i: usize) u8 {
+    var p = List(u8).init(heap.page())
+    defer p.deinit()
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    if member_file(tmp, i, ".st", &mut p).is_err() { return 2 }
+    if env.fs().read_into(p.as_slice(), &mut text).is_err() { return 2 }
+    var n: u32 = 0
+    var seen = false
+    for b in text.as_slice() {
+        if b < 48 or b > 57 { break }
+        n = n *% 10 +% ((b -% 48) as u32)
+        seen = true
+    }
+    if not seen { return 2 }
+    if n > 255 { 1 } else { n.truncate(u8) }
+}
+
+test "child flags drop the member selection and the job count" {
+    var argv = List([]u8).init(heap.page())
+    defer argv.deinit()
+    let given: [11][]u8 = [
+        "test",
+        "--filter",
+        "x",
+        "-p",
+        "a",
+        "--workspace",
+        "--jobs",
+        "3",
+        "--exclude=b",
+        "--seed",
+        "7",
+    ]
+    for w in &given {
+        argv.push(w)?
+    }
+    var words = List(u8).init(heap.page())
+    defer words.deinit()
+    child_flags(&argv, &mut words)?
+    var got = List([]u8).init(heap.page())
+    defer got.deinit()
+    driver.split_words(words.as_slice(), &mut got)?
+    let want: [5][]u8 = ["test", "--filter", "x", "--seed", "7"]
+    testing.expect(got.as_slice() == &want)?
+}

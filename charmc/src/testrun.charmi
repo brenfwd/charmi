@@ -54,7 +54,7 @@ pub fn new_result(passed: bool) TestResult {
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
-fn add_dec(out: &mut List(u8), n: u64) Abort!void {
+pub fn add_dec(out: &mut List(u8), n: u64) Abort!void {
     var buf: [20]u8 = [0u8] ** 20
     var k: usize = 20
     var v = n
@@ -848,6 +848,8 @@ pub const TestArgs = struct {
     pub list: bool,
     /// `--fail-fast`: stop after the first failure (D-2072).
     pub fail_fast: bool,
+    /// `--shuffle` / `--seed N`: the seed that orders the selected tests (D-2073); None: declaration order.
+    pub shuffle: ?u32,
     pub timeout: u32,
     /// `--error-format short`.
     pub short: bool,
@@ -1314,6 +1316,43 @@ fn run_benches(
     Ok(if failures.len() > 0 { 1 } else { 0 })
 }
 
+// The order the tests run (and `--list` prints) in: positions in `tests`, as declared, or shuffled by
+// `seed` (D-2073): a Fisher-Yates shuffle whose draws are SplitMix64's, so the order depends on the seed and the
+// number of tests only.
+pub fn run_order(n: usize, seed: ?u32, alloc: mem.Allocator) Abort!List(usize) {
+    var order = List(usize).init(alloc)
+    errdefer order.deinit()
+    var k: usize = 0
+    while k < n {
+        order.push(k)?
+        k += 1
+    }
+    if seed is Some(s) {
+        var state: u64 = s as u64
+        var i = n
+        while i > 1 {
+            i -= 1
+            state = state +% 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            let j = (z % ((i + 1) as u64)) as usize
+            _ = order.swap(i, j)
+        }
+    }
+    Ok(order)
+}
+
+// `shuffle seed: N` and how to repeat the order; stdout for a run, stderr when stdout is a list or events.
+fn say_seed(args: &TestArgs, seed: u32, to: &mut List(u8)) Abort!void {
+    add(to, "shuffle seed: ")?
+    add_dec(to, seed as u64)?
+    add(to, " (repeat the order with --seed ")?
+    add_dec(to, seed as u64)?
+    add(to, ")\n")
+}
+
 // `--list`: each selected test's `module: "name"`, one per line, then
 // `N tests`; nothing runs.
 fn list_selected(
@@ -1325,10 +1364,14 @@ fn list_selected(
     stderr: &mut List(u8),
 ) Abort!u8 {
     var n: u64 = 0
-    var k: usize = 0
-    while k < tests.len() {
-        let te = tests[k]
-        k += 1
+    var order = run_order(tests.len(), args.shuffle, ds.alloc())?
+    defer order.deinit()
+    if args.shuffle is Some(seed) { say_seed(args, seed, stderr)? }
+    var p: usize = 0
+    while p < order.len() {
+        let te = *(tests.get(*(order.get(p) ?? return Err(Abort.Internal)))
+            ?? return Err(Abort.Internal))
+        p += 1
         let module = ds.get_text(te.module)
         let name = ds.get_text(te.name)
         if not selected(module, name, args.filters, args.exact)? { continue }
@@ -1362,15 +1405,23 @@ fn run_selected(
 ) Abort!u8 {
     var ran: usize = 0
     var filtered: u64 = 0
-    var k: usize = 0
-    while k < tests.len() {
+    var order = run_order(tests.len(), args.shuffle, ds.alloc())?
+    defer order.deinit()
+    if args.shuffle is Some(seed) {
+        // The seed is printed first, so a failure can be repeated (stderr under --json: stdout is events).
+        if args.json { say_seed(args, seed, stderr)? } else { say_seed(args, seed, stdout)? }
+        flush_live(env, args, stdout, stderr)
+    }
+    var p: usize = 0
+    while p < order.len() {
         if args.fail_fast and failures.len() > 0 { break }
-        let te = tests[k]
+        let k = *(order.get(p) ?? return Err(Abort.Internal))
+        let te = *(tests.get(k) ?? return Err(Abort.Internal))
         let module = ds.get_text(te.module)
         let name = ds.get_text(te.name)
         if not selected(module, name, args.filters, args.exact)? {
             filtered = filtered +% 1
-            k += 1
+            p += 1
             continue
         }
         let l_from = text.len()
@@ -1384,7 +1435,7 @@ fn run_selected(
             test_event(text.as_slice(), l_from, l_to, &r, ns, stdout)?
             flush_live(env, args, stdout, stderr)
             if not r.passed { failures.push(Failure { l_from: l_from, l_to: l_to, r: r })? }
-            k += 1
+            p += 1
             continue
         }
         add(stdout, "test ")?
@@ -1394,13 +1445,14 @@ fn run_selected(
         if not r.passed {
             failures.push(Failure { l_from: l_from, l_to: l_to, r: r })?
         }
-        k += 1
+        p += 1
     }
     // `--fail-fast`: the selected tests after the failure did not run.
     var skipped: u64 = 0
-    while k < tests.len() {
-        let te = tests[k]
-        k += 1
+    while p < order.len() {
+        let te = *(tests.get(*(order.get(p) ?? return Err(Abort.Internal)))
+            ?? return Err(Abort.Internal))
+        p += 1
         if selected(ds.get_text(te.module), ds.get_text(te.name), args.filters, args.exact)? {
             skipped = skipped +% 1
         }
@@ -1972,4 +2024,19 @@ fn run_tests_in(
         if status == 0 { status = st }
     }
     Ok(status)
+}
+
+test "run_order: declaration order, and a fixed seed's shuffle" {
+    var plain = run_order(5, None, heap.page())?
+    defer plain.deinit()
+    testing.expect(plain.as_slice() == [0usize, 1, 2, 3, 4])?
+    var a = run_order(8, Some(1), heap.page())?
+    defer a.deinit()
+    testing.expect(a.as_slice() == [4usize, 3, 2, 7, 5, 6, 0, 1])?
+    var b = run_order(8, Some(2), heap.page())?
+    defer b.deinit()
+    testing.expect(b.as_slice() == [5usize, 2, 7, 4, 1, 3, 0, 6])?
+    var c = run_order(0, Some(9), heap.page())?
+    defer c.deinit()
+    testing.expect(c.len() == 0)?
 }

@@ -95,10 +95,43 @@ class TestFlags(unittest.TestCase):
         r = self.test()
         self.assertIn("test result: FAILED. 2 passed; 2 failed; 0 filtered out\n", r.stdout)
 
+    def test_shuffle_with_a_fixed_seed(self) -> None:
+        # D-2073: the order depends on the seed (and the test count) only; the seed is printed.
+        r = self.test("--list", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "shuffle seed: 1 (repeat the order with --seed 1)\n")
+        order = r.stdout
+        self.assertEqual(self.test("--list", "--seed", "1").stdout, order)
+        self.assertEqual(self.test("--list", "--seed=1").stdout, order)
+        self.assertEqual(sorted(order.splitlines()[:4]), ['main: "a passes"', 'main: "b fails"', 'main: "c passes"',
+                                                           'main: "d fails"'])
+        self.assertEqual(order.splitlines()[-1], "4 tests")
+        # Seeds 1 and 2 give different orders over four tests (checked once, fixed by the algorithm).
+        self.assertNotEqual(self.test("--list", "--seed", "2").stdout, order)
+
+    def test_shuffle_run_prints_the_seed(self) -> None:
+        r = self.test("--seed", "7")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("shuffle seed: 7 (repeat the order with --seed 7)\n"), r.stdout)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("test ") and " ... " in ln]
+        again = [ln for ln in self.test("--seed", "7").stdout.splitlines() if ln.startswith("test ") and " ... " in ln]
+        self.assertEqual(lines, again)
+        self.assertEqual(len(lines), 4)
+        # --shuffle alone draws a seed and prints it, a nine-digit number at most.
+        r = self.test("--shuffle", "--list")
+        self.assertRegex(r.stderr, r"^shuffle seed: \d{1,9} \(repeat the order with --seed \d{1,9}\)\n$")
+
+    def test_seed_errors(self) -> None:
+        r = self.test("--seed", "x")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid --seed `x` (expected a whole number below 1000000000)", r.stderr)
+
     def test_help(self) -> None:
         r = subprocess.run([*_compiler.command(), "help", "test"], capture_output=True, text=True, timeout=TIMEOUT)
         self.assertIn("--list prints the selected tests' names", r.stdout)
         self.assertIn("--fail-fast stops at the first failing test", r.stdout)
+        self.assertIn("--shuffle runs the tests in a", r.stdout)
+        self.assertIn("--jobs N (-j N) runs a workspace's members N at", r.stdout)
 
 
 if __name__ == "__main__":
