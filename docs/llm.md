@@ -712,6 +712,26 @@ In the package directory, `charmc run` prints `5 42 3` (`data/msg.txt` = `hi\n`)
 - `run FILE [-- args]` exits with the program's status. `check FILE` does everything except codegen and P007. `test FILE|DIR [--filter S] [--exact] [--timeout SECS]` (default 60) runs each test in its own process, with a leak check.
 - **Exit codes:** 0 ok, 1 errors, 2 usage. At most 50 errors shown; warnings never fail. Short format: `file:line:col: error[CODE]: msg`.
 - **Stages:** S, then sema (N/T/C/M), then L/B/P only if sema passed. Fixing errors can reveal new ones.
+- **WebAssembly (WASI preview 1).** `charmc build hello.charmi --target wasm32-wasi -o hello.wasm`, then `wasmtime run --dir . hello.wasm a b`. `charmc run --target wasm32-wasi` builds and runs it under wasmtime (or `$CHARMI_WASM_RUNNER`). The link needs the WASI SDK once: `uv run python tools/wasi_sdk.py` installs it into `$CHARMI_WASI_SDK` (default `~/.cache/charmc/wasi-sdk`). Pointers are 4 bytes but `usize` stays 64 bits (it crosses to C as `size_t`). A file path works only under a directory the runtime preopens (`--dir`); without one every open fails with `Os(44)`, WASI's ENOENT (its errno numbers are not Linux's), so test `e.kind().is(ErrorKind.NotFound)`, never the number. Importing `std.thread`, `std.net`, `std.event`, `std.fiber` or `std.crypto` is D005 at the import; `std.process` spawning fails with `Os(ENOSYS)`. Branch with `comptime if target.is_wasi() { .. }` (or `match target.os { .Wasi => .., _ => .. }`):
+
+```charmi
+import std.target
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let where = comptime if target.is_wasi() { "wasm" } else { "a native target" }
+    out.print("hello from ")?
+    out.print(where)?
+    out.print("\n")?
+    for a in env.args() {
+        out.print(a)?
+        out.print("\n")?
+    }
+    env.finish()
+    Ok()
+}
+```
 - **Tests** take no params, `(env: Env)`, `(alloc: Allocator)` or both (T037). The body is `!void`; with no tail it is `Ok({})`. A test error cannot hold a linear value (T036).
 
 ```charmi
@@ -755,7 +775,7 @@ test "list" (alloc: Allocator) {
 
 ## 12. Not yet implemented (do not use; absent std modules are N009)
 - Methods on primitive types such as `x.add_unchecked(y)` (T015); slice `get_unchecked` (N004; `List.get_unchecked` exists).
-- Targets: Linux x86-64 and AArch64; macOS AArch64 builds and links, but its behaviour is unverified on a Mac; no Windows or WebAssembly target.
+- Targets: Linux x86-64 and AArch64; macOS AArch64 builds and links, but its behaviour is unverified on a Mac; no Windows target. WebAssembly is WASI preview 1 only (`wasm32-wasi`; no preview 2 / components, no browser target).
 - An incremental front end (phase 12b): an edited program is checked again whole; only unchanged compiles are served by the cache.
 
 ## 13. Tooling

@@ -15,6 +15,7 @@ import std.mem
 import std.mem.Allocator
 import std.os
 import std.sys
+import std.target
 import std.testing
 
 /// Ends the process with status `code`, at once, from any thread (spec
@@ -31,11 +32,15 @@ pub unsafe fn abort() never {
     unsafe { sys.abort() }
 }
 
-/// This process's id.
+/// This process's id (1 on WASI, which has no process ids, D-1945).
 pub fn id() u32 {
-    // SAFETY: getpid() has no preconditions and cannot fail.
-    let p = unsafe { sys.getpid() }
-    u32.try_from(p) ?? 0
+    comptime if target.is_wasi() {
+        1
+    } else {
+        // SAFETY: getpid() has no preconditions and cannot fail.
+        let p = unsafe { sys.getpid() }
+        u32.try_from(p) ?? 0
+    }
 }
 
 // -- arguments and variables ------------------------------------------------------
@@ -65,7 +70,7 @@ pub(package) fn retire_os(o: OsInfo) void {
 // slot is in range and not NULL.
 fn c_slot(base: usize, i: usize, bound: usize) ?[]u8 {
     if base == 0 or i >= bound { return None }
-    let off = i.checked_mul(8)?
+    let off = i.checked_mul(sys.PTR_SIZE)?
     let at = base.checked_add(off)?
     // SAFETY: `base` is the OS's argv or envp array, which holds at least
     // `bound` readable slots (argc for argv; envp is scanned up to its
@@ -184,8 +189,17 @@ pub const Spawner = pub(package) destructure linear struct {
     /// on every path.  An empty `argv` (or a NUL inside a string) is of
     /// kind `InvalidInput`, a missing program `NotFound`.  The child
     /// starts with SIGPIPE at its default action, and every pipe is made
-    /// close-on-exec.
+    /// close-on-exec.  On WASI, which cannot start processes, it fails with
+    /// ENOSYS (D-1945).
     pub fn spawn(self: &Self, alloc: Allocator, cmd: &Command) !Child {
+        comptime if target.is_wasi() {
+            Err(IoError.Os(sys.ENOSYS))
+        } else {
+            self.spawn_os(alloc, cmd)
+        }
+    }
+
+    fn spawn_os(self: &Self, alloc: Allocator, cmd: &Command) !Child {
         if cmd.argv.len == 0 { return Err(IoError.Os(sys.EINVAL)) }
         let nargs = cmd.argv.len
         var nenv: usize = 0
@@ -512,10 +526,14 @@ pub const Child = linear struct {
 
     /// Sends SIGKILL.
     pub fn kill(self: &mut Self) IoError!void {
-        // SAFETY: the pid is our unreaped child's, so it names no other process.
-        let r = unsafe { sys.kill(self.pid, sys.SIGKILL) }
-        if r < 0 { return Err(os.last_err()) }
-        Ok()
+        comptime if target.is_wasi() {
+            Err(IoError.Os(sys.ENOSYS))  // no child exists on WASI
+        } else {
+            // SAFETY: the pid is our unreaped child's, so it names no other process.
+            let r = unsafe { sys.kill(self.pid, sys.SIGKILL) }
+            if r < 0 { return Err(os.last_err()) }
+            Ok()
+        }
     }
 
     /// Closes the pipe ends not taken, then waits for the child to exit.
@@ -536,7 +554,7 @@ pub const Child = linear struct {
         var st: i32 = 0
         loop {
             // SAFETY: `st` is a writable int; the pid is our child's.
-            let r = unsafe { sys.waitpid(pid, &mut st as *mut i32, sys.WNOHANG) }
+            let r = unsafe { waitpid(pid, &mut st as *mut i32, sys.WNOHANG) }
             if r == 0 {
                 return Ok(Waited.Running(Child {
                     pid: pid,
@@ -563,11 +581,23 @@ fn close_ends(i: ?ChildStdin, o: ?ChildStdout, e: ?ChildStderr) void {
     match e { Some(p) => { let _ = p.close() }, None => {} }
 }
 
+// `waitpid`, or ECHILD on WASI (no child exists there, D-1945).
+// SAFETY: as for `sys.waitpid`
+unsafe fn waitpid(pid: i32, st: *mut i32, flags: i32) i32 {
+    comptime if target.is_wasi() {
+        sys.set_errno(sys.ECHILD)
+        0 - 1
+    } else {
+        // SAFETY: the caller's guarantee.
+        unsafe { sys.waitpid(pid, st, flags) }
+    }
+}
+
 fn wait_pid(pid: i32, flags: i32) IoError!ExitStatus {
     var st: i32 = 0
     loop {
         // SAFETY: `st` is a writable int; the pid is our child's.
-        let r = unsafe { sys.waitpid(pid, &mut st as *mut i32, flags) }
+        let r = unsafe { waitpid(pid, &mut st as *mut i32, flags) }
         if r < 0 {
             let e = sys.errno()
             if e == sys.EINTR { continue }

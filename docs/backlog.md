@@ -470,3 +470,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **Comptime `T` from a generic struct argument** (D-1833 item 1): `xs: &mut List(T)` is not a source, so
   `sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` cannot drop `u32` (nor `Indexes`, all-or-none).  Needs a record of
   the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
+### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
+
+- **The wasm seed (part c).**  bootstrap/charmc.wasm.gz and its manifest, tools/wasm_seed.py and test_wasm's
+  `SeedTests` land in a commit after the target, rebuilt from the landed commit (`--twice` for determinism).
+- **Ergonomics review, deferred.**  (F2) `charmc test --target wasm32-wasi` needs `--no-run`: it could run the test
+  binary under the WASI runner as `charmc run` does (wasmtime or `$CHARMI_WASM_RUNNER`).  (F3) D005 is reported at
+  the `import`, so a portable program cannot import std.thread at all, even behind `comptime if target.is_wasi()`;
+  better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
+  `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
+  error kind).  (F8, the WASI SDK's location, is in llm.md.)

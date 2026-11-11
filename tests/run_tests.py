@@ -221,8 +221,11 @@ class Expectations:
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
         self.bindgens: list[list[str]] = []
         # `// run-hosts: NAME...` (decisions D-518): the test is about these
-        # architectures or OSes (`x86_64`, `aarch64`, `linux`, `macos`) and is
-        # skipped (reported as passing, saying so) on a host that is none.
+        # architectures or OSes (`x86_64`, `aarch64`, `linux`, `macos`,
+        # `wasm32`, `wasi`) and is skipped (reported as passing, saying so) on
+        # a host that is none.  The wasm corpus (tests/unit/test_wasm.py, D-1947)
+        # runs a test whose list names neither `wasm32` nor `wasi` only when
+        # it has no list: `// run-hosts: linux macos` keeps a test off wasm.
         self.hosts: list[str] = []
         # `// expect-compiler: charmc` (phase 8za, D-1366): None for every
         # compiler.
@@ -1289,7 +1292,7 @@ def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[lis
     return out, ""
 
 
-HOST_NAMES = ("x86_64", "aarch64", "linux", "macos")
+HOST_NAMES = ("x86_64", "aarch64", "linux", "macos", "wasm32", "wasi")
 
 
 def host_names() -> tuple[str, str]:
