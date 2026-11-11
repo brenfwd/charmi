@@ -472,9 +472,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
-- **`as_ref` / `as_mut` on `?T`** (ergonomics std #1): the desugaring needs a `match` on a borrowed place with
-  reference bindings; `if o is Some(x)` on a place already borrows, so the sites (examples/minecraft `key_ref`) have a
-  spelling.  Next unit of 11r.
 - **`opt.consume(f)`, `r.or_dispose()`, `r.or_else_back(f)`** for linear payloads and hand-backs (43
   `Err((_, back)) => back.deinit()` arms): want the linearity checker to see the desugared arms as consuming; design
   with 11c's disposal rules.  `mem.dispose(T, x)` on `?T` belongs with them.

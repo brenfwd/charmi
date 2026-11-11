@@ -63,7 +63,7 @@ class StdHelpersFeatureTest(unittest.TestCase):
 
     def test_option_methods(self):
         labels = self.complete("    let v = r\n", "    let v = r\n    let q = o.\n", "let q = o.", 10)
-        for m in ("is_some", "is_none", "map", "ok_or", "ok_or_else"):
+        for m in ("is_some", "is_none", "map", "ok_or", "ok_or_else", "as_ref", "as_mut"):
             self.assertIn(m, labels)
         self.assertNotIn("ok", labels)
         self.assertNotIn("map_err", labels)

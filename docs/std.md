@@ -119,8 +119,8 @@ borrowed them and used `?`; that still works.
 
 ### Options and results (phase 11r, D-1771)
 
-Besides `??`, `?`, `is` and `match`, `?T` has `map(f)`, `ok_or(e)` and
-`ok_or_else(f)`, and `E!T` has `map(f)`, `map_err(f)`, `ok()` and `err()`:
+Besides `??`, `?`, `is` and `match`, `?T` has `map(f)`, `ok_or(e)`,
+`ok_or_else(f)`, `as_ref()` and `as_mut()`, and `E!T` has `map(f)`, `map_err(f)`, `ok()` and `err()`:
 
 ```charmi
 fn hp_of(ps: []Player, id: u32) LookupError!i32 {
@@ -128,6 +128,7 @@ fn hp_of(ps: []Player, id: u32) LookupError!i32 {
     Ok(p.hp)
 }
 let digit = parse_digit(c).ok() ?? 0         // drops the error
+let key = self.key.as_ref() ?? return        // ?&Key: borrows the field, works for a linear Key
 ```
 
 `ok_or`'s error is evaluated first and must be free (T001 for a linear one:

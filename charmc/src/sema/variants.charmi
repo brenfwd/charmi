@@ -1789,6 +1789,10 @@ pub const ConvertMethod = enum {
     Ok,
     /// `r.err()`: `Err(e)` to `Some(e)`, the value dropped.
     Err,
+    /// `o.as_ref()`: `?&T` borrowing the payload of the place `o`.
+    AsRef,
+    /// `o.as_mut()`: `?&mut T`, `o` a mutable place.
+    AsMut,
 }
 
 /// The conversion method `name` of `st`, if it is one.
@@ -1796,6 +1800,8 @@ pub fn convert_method(ck: &mut Checker, name: []u8, st: TypeId) ?ConvertMethod {
     if types.is_option(&ck.ts, st) {
         if mem.eql(u8, name, "ok_or") { return Some(ConvertMethod.OkOr) }
         if mem.eql(u8, name, "ok_or_else") { return Some(ConvertMethod.OkOrElse) }
+        if mem.eql(u8, name, "as_ref") { return Some(ConvertMethod.AsRef) }
+        if mem.eql(u8, name, "as_mut") { return Some(ConvertMethod.AsMut) }
     } else if types.is_result(&ck.ts, st) {
         if mem.eql(u8, name, "ok") { return Some(ConvertMethod.Ok) }
         if mem.eql(u8, name, "err") { return Some(ConvertMethod.Err) }
@@ -1826,6 +1832,11 @@ pub fn check_convert(
         t002_count(ck, name, want, args.len, esp)?
         infer_unused_args(ck, bc, args)?
         return expr.err_expr(ck, esp)
+    }
+    match method {
+        ConvertMethod.AsRef => return check_as_ref(ck, bc, esp, name, false, cur, st),
+        ConvertMethod.AsMut => return check_as_ref(ck, bc, esp, name, true, cur, st),
+        _ => {},
     }
     let csp = coerce.hspan(ck, cur)
     let v = match receiver_value(ck, bc, args, cur, st)? {
@@ -2007,6 +2018,61 @@ pub fn check_convert(
             )
         },
     }
+}
+
+/// `o.as_ref()` / `o.as_mut()` (D-1771): `match &o { Some(x) => Some(x),
+/// None => None }` (`&mut o` for `as_mut`), a by-reference match on the
+/// place `o`, so the result borrows `o` as the written `match` would.
+fn check_as_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    name: []u8,
+    mut_: bool,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let csp = coerce.hspan(ck, cur)
+    if not hir.is_place(&ck.hir, &ck.ts, cur) {
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "()` borrows its receiver, but this option is a temporary")?
+        let m = take(ck)?
+        let l = label(ck, "dropped at the end of the statement")?
+        let hp = label(
+            ck,
+            "bind the option with `let` first, then borrow the name (decisions D-1771)",
+        )?
+        report(ck, "B003", m, csp, l, Some(hp))?
+        return expr.err_expr(ck, esp)
+    }
+    if mut_ {
+        if methods.place_mutability(ck, bc, cur)? is Some(reason) {
+            let what = ck.ds.text(name)?
+            methods.t006_borrow(ck, bc, cur, what, esp, reason)?
+            return expr.err_expr(ck, esp)
+        }
+    }
+    let ref_t = ck.ts.ref_to(st, mut_)?
+    let borrowed = control.mk_addr_of(ck, ref_t, csp, cur, mut_)?
+    let place = ck.hir.add_expr(st, csp, hir.HExprKind.Deref(hir.HDeref {
+        base: borrowed,
+        raw_owned: false
+    }))?
+    let payload_t = targ(ck, st, 0)
+    let bind_t = ck.ts.ref_to(payload_t, mut_)?
+    let new_ty = layout_checks.option_of(ck, bind_t)?
+    let bound = new_local(ck, bc, "$as_ref", bind_t, false, esp)?
+    let bpb = mk_pat_bind(ck, esp, payload_t, bound)?
+    let some_pat = mk_pat_variant(ck, esp, st, types.SOME_VARIANT, Some(bpb))?
+    let bref = mk_local_ref(ck, bind_t, esp, bound)?
+    let some_v = variant_value(ck, new_ty, types.SOME_VARIANT, Some(bref), esp)?
+    let arm1 = mk_arm(ck, some_pat, some_v, esp)?
+    let none_pat = mk_pat_variant(ck, esp, st, types.NONE_VARIANT, None)?
+    let none_v = variant_value(ck, new_ty, types.NONE_VARIANT, None, esp)?
+    let arm2 = mk_arm(ck, none_pat, none_v, esp)?
+    let arms: [2]ArmId = [arm1, arm2]
+    mk_match(ck, new_ty, esp, place, arms[0..2], esp, if mut_ { "mut" } else { "ref" })
 }
 
 /// The error type an `ok_or` argument is checked against: the error enum of

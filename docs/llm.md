@@ -22,7 +22,7 @@
 | `()` | `void`, value `{}`; `Ok()` (same as `Ok({})`) |
 | `Option<T>` / `Result<T,E>` | `?T` (`Some(x)`/`None`; `T` coerces) / `E!T` (`Ok`/`Err`); `!T` = inferred error set |
 | `unwrap_or`, Zig `orelse` | `opt ?? alt` (`?T` only; `alt` may be `?T`, `return ..`, `break`) |
-| `ok_or(E::X)?`, `.ok()`, `.err()` | `opt.ok_or(.NotFound)?` (`.X` = the function's error enum; the error must be free), `opt.ok_or_else(fn () { .. })`, `r.ok() ?T`, `r.err() ?E` (the dropped side must be free) |
+| `ok_or(E::X)?`, `.ok()`, `.err()`, `.as_ref()` | `opt.ok_or(.NotFound)?` (`.X` = the function's error enum; the error must be free), `opt.ok_or_else(fn () { .. })`, `r.ok() ?T`, `r.err() ?E` (the dropped side must be free), `o.as_ref() ?&T` / `as_mut()` on a place |
 | `let g = m.lock(); ..` (scope drop), Swift `withLock` | `m.with(fn \|n\| (c: &mut u32) void { *c = *c +% n })` (may capture; returns the closure's result), or `var g = m.lock()` + `defer g.unlock()`; on a fiber `fiber.with_lock(T, &m, f)` |
 | `T: Trait` | `comptime T: Iface` (structural, no `impl`) |
 | `&dyn T` / `&mut dyn T` / `Box<dyn T>` | `dyn &I` from `dyn I(&x)` / `dyn I` from `dyn I(&mut x)` / `linear dyn I(box)` |
@@ -121,7 +121,7 @@ pub fn main() i32 {
 - Tuples `(A, B)`, `(A,)`; literals `(a, b)`, `(a,)` (`.{a, b}` is S001); fields `.0`. Arrays `[N]T`, `[0] ** N` (`[0u8; 16]` is S001).
 - Slices: `[]T` is shared and free, from `&[N]T`, `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]`. `[]mut T` is affine, from `&mut arr`. `arr[a..b]` is shared even when `arr` is a `var`.
 - References `&T`/`&mut T` are never null. Raw `*T`, `*mut T`, `?*T` (value `null`) are dereferenced or `.add`ed only in `unsafe`. Function types: `fn(i32) i32`.
-- `?T`/`E!T` methods: `is_some is_none map ok_or ok_or_else` / `is_ok is_err map map_err ok err`. No `unwrap`, no `as_ref` (use `if o is Some(x)` on the place: `x` borrows). `union`, `@repr`, `@export` are T015.
+- `?T`/`E!T` methods: `is_some is_none map ok_or ok_or_else as_ref as_mut` / `is_ok is_err map map_err ok err`. No `unwrap`. `o.as_ref() ?&T` borrows the place `o` (a temporary is B003; `as_mut` needs a `var`). `union`, `@repr`, `@export` are T015.
 - Implicit coercions (the only ones): `comptime_int` to an int type that fits (T004 if not); `comptime_float` to `f32`/`f64`; `never` to anything; `&[N]T` to `[]T`; `&mut [N]T` to `[]mut T`; `[]mut T` to `[]T`; `&mut T` to `&T`; `*mut T` to `*T`; `T` to `?T`; `null` to `?*T`; a Range to its `T`; `dyn I` to `dyn &I`; a non-capturing closure to `fn(..)`; an enum into an inferred error set. `u8 +% u16` is T007.
 - `as` is decided **by type, not by range**, lossless widening only: u→u or i→i with at least as many bits; u→strictly wider i; int→float when exact; `f32`→`f64`; `bool` and payload-free enums→ints; a Range→any type that holds it. Everything else is T012, including `(n % 1000) as u32` on a `u64`.
 - To narrow: `U.try_from(x) ?U` (exact values only; NaN gives None), `x.truncate(U)` (wraps), `f64.round_from(x)`, `x.bit_cast(U)` (the `@bit_cast` builtin needs `unsafe`).
