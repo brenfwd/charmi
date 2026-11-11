@@ -21,6 +21,7 @@ import ids
 import inputs
 import inputs.ReadResult
 import lexer
+import remotecache
 import std.collections.List
 import std.heap
 import std.mem
@@ -313,6 +314,9 @@ pub const Manifest = linear struct {
     pub pie: Flag,
     pub llvm_libc: ?Text,
     pub openssl: ?Text,
+    /// `[cache] remote` (phase 12l, D-2093): the remote build cache's URL;
+    /// only the workspace root's is used.
+    pub cache_remote: ?Text,
     pub link_args: List(Text),
     pub dependencies: List(DepSpec),
     pub dev_dependencies: List(DepSpec),
@@ -357,6 +361,7 @@ pub const Manifest = linear struct {
             pie: Flag.Unset,
             llvm_libc: None,
             openssl: None,
+            cache_remote: None,
             link_args: List(Text).init(alloc),
             dependencies: List(DepSpec).init(alloc),
             dev_dependencies: List(DepSpec).init(alloc),
@@ -396,6 +401,7 @@ pub const Manifest = linear struct {
             pie: _,
             llvm_libc: _,
             openssl: _,
+            cache_remote: _,
             link_args,
             dependencies,
             dev_dependencies,
@@ -2169,12 +2175,18 @@ fn read_doc(
             read_profiles(ds, sp, idx, doc, cx, en.val)?
         } else if k == "audit" and is_table {
             read_audit_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "cache" and dependency {
+            // A dependency's remote cache is not used (the root's is).
+            continue
+        } else if k == "cache" and is_table {
+            read_cache_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "workspace" and dependency {
             // A dependency's workspace is its own business (Cargo's too).
             continue
         } else if k == "workspace" and is_table {
             read_workspace_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "workspace" or
+            k == "cache" or
             k == "audit" or
             k == "profile" or
             k == "package" or
@@ -2970,6 +2982,100 @@ pub fn join_text(ds: &mut Diagnostics, a: Text, b: Text) Abort!Text {
     let sep: []u8 = if mem.ends_with(u8, at, "/") { "" } else { "/" }
     let x = append(ds, a, diagnostics.EMPTY, sep)?
     append(ds, x, b, "")
+}
+
+// Whether a `[cache]` key names a credential (which must not be committed).
+fn credential_key(k: []u8) bool {
+    k == "token" or
+        k == "password" or
+        k == "secret" or
+        k == "auth" or
+        k == "headers" or
+        k == "credentials"
+}
+
+// `[cache]` (phase 12l, D-2093): `remote = "URL"`.  Credentials never go in
+// charmi.toml (it is committed): a key that names one, and a URL with a user,
+// password or query, are D004 (the URL itself is never printed).
+fn read_cache_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        let at = key_span(ds, cx.file, "cache", k)
+        if k != "remote" {
+            if credential_key(k) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "cache",
+                    key,
+                    "` would put a credential in charmi.toml, which is committed",
+                )?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "a credential",
+                    "set CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or CHARMI_REMOTE_CACHE_HEADERS (a header file) in the environment: a CI secret, or your shell profile",
+                )?
+            } else {
+                let m1 = key_msg(ds, cx, "cache", key, "` is not a known key")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "unknown key",
+                    "`[cache]` has one key, `remote = \"https://cache.example.com/charmi\"` (decisions D-2093)",
+                )?
+            }
+            continue
+        }
+        let v = match str_of(doc, en.val) {
+            Some(x) => if x.len > 0 { Some(x) } else { None },
+            None => None,
+        }
+        match v {
+            Some(x) => {
+                var shown = List(u8).init(ds.alloc())
+                defer shown.deinit()
+                var what = List(u8).init(ds.alloc())
+                defer what.deinit()
+                var help = List(u8).init(ds.alloc())
+                defer help.deinit()
+                if remotecache.url_problem(ds.get_text(x), &mut shown, &mut what, &mut help) {
+                    var rest = List(u8).init(ds.alloc())
+                    defer rest.deinit()
+                    rest.extend_from_slice("` ")?
+                    rest.extend_from_slice(what.as_slice())?
+                    let m1 = key_msg(ds, cx, "cache", key, rest.as_slice())?
+                    err(ds, m1, at, "not a usable remote cache URL", help.as_slice())?
+                } else if manifest_mut(sp, idx) is Some(m) {
+                    m.cache_remote = Some(x)
+                }
+            },
+            None => {
+                let m1 = key_msg(ds, cx, "cache", key, "` must be a URL")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "not a non-empty string",
+                    "write e.g. `remote = \"https://cache.example.com/charmi\"` or `\"file:///mnt/cache\"` (decisions D-2093)",
+                )?
+            },
+        }
+    }
+    Ok()
 }
 
 fn read_audit_table(

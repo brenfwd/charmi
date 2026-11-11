@@ -377,17 +377,18 @@ pub fn hex_into(d: &[32]u8, out: &mut List(u8)) bool {
 /// remote cache, if one is set (remotecache.charmi, phase 12l): an entry
 /// that verifies is stored here and used, one that does not is a warning
 /// and a miss.
-pub fn load(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
-    load_in(env, ns, key, out, true)
+pub fn load(env: &Env, rs: &remotecache.Settings, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    load_in(env, rs, ns, key, out)
 }
 
 /// `load` of an entry no other machine has (a checkout's own key): never
 /// asks the remote.
 pub fn load_here(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
-    load_in(env, ns, key, out, false)
+    let off = remotecache.none()
+    load_in(env, &off, ns, key, out)
 }
 
-fn load_in(env: &Env, ns: []u8, key: []u8, out: &mut List(u8), remote: bool) bool {
+fn load_in(env: &Env, rs: &remotecache.Settings, ns: []u8, key: []u8, out: &mut List(u8)) bool {
     if not active(env, ns) { return false }
     var p = List(u8).init(out.alloc)
     defer p.deinit()
@@ -399,16 +400,16 @@ fn load_in(env: &Env, ns: []u8, key: []u8, out: &mut List(u8), remote: bool) boo
         refresh(env, p.as_slice())
         return true
     }
-    if not remote { return false }
+    if rs.off { return false }
     var root = List(u8).init(out.alloc)
     defer root.deinit()
     data.clear()
     if root_dir(env, &mut root).is_err() or
-        not remotecache.fetch(env, root.as_slice(), ns, key, &mut data) {
+        not remotecache.fetch(env, rs, root.as_slice(), ns, key, &mut data) {
         return false
     }
     if not open_entry(ns, key, data.as_slice(), out) {
-        remotecache.bad_entry(env, root.as_slice(), ns, key)
+        remotecache.bad_entry(env, rs, root.as_slice(), ns, key)
         return false
     }
     // Kept here, byte for byte (the next compile is a local hit).
@@ -466,17 +467,18 @@ fn refresh(env: &Env, p: []u8) void {
 /// renamed over the entry, so concurrent compiles each leave a whole
 /// entry); false when it could not be (silently).  With
 /// `CHARMI_REMOTE_CACHE_WRITE=1` it is also uploaded to the remote cache.
-pub fn store(env: &Env, ns: []u8, key: []u8, payload: []u8) bool {
-    store_in(env, ns, key, payload, true)
+pub fn store(env: &Env, rs: &remotecache.Settings, ns: []u8, key: []u8, payload: []u8) bool {
+    store_in(env, rs, ns, key, payload)
 }
 
 /// `store` of an entry no other machine wants (a checkout's own key): never
 /// uploaded.
 pub fn store_here(env: &Env, ns: []u8, key: []u8, payload: []u8) bool {
-    store_in(env, ns, key, payload, false)
+    let off = remotecache.none()
+    store_in(env, &off, ns, key, payload)
 }
 
-fn store_in(env: &Env, ns: []u8, key: []u8, payload: []u8, remote: bool) bool {
+fn store_in(env: &Env, rs: &remotecache.Settings, ns: []u8, key: []u8, payload: []u8) bool {
     if not active(env, ns) or key.len < 2 { return false }
     var p = List(u8).init(env.allocator())
     defer p.deinit()
@@ -490,11 +492,20 @@ fn store_in(env: &Env, ns: []u8, key: []u8, payload: []u8, remote: bool) bool {
         make_entry_dirs(p.as_slice(), key)
         ok = write_atomic(env, p.as_slice(), hdr.as_slice(), payload)
     }
-    if ok and remote {
+    if ok and not rs.off {
         var root = List(u8).init(env.allocator())
         defer root.deinit()
         if root_dir(env, &mut root).is_ok() {
-            remotecache.upload(env, root.as_slice(), ns, key, p.as_slice(), hdr.as_slice(), payload)
+            remotecache.upload(
+                env,
+                rs,
+                root.as_slice(),
+                ns,
+                key,
+                p.as_slice(),
+                hdr.as_slice(),
+                payload,
+            )
         }
     }
     ok
@@ -1313,7 +1324,8 @@ pub fn cache_main(env: &Env, argv: [][]u8) Abort!u8 {
 // used it fetched and uploaded (nothing without a remote and no record).
 fn remote_stats(env: &Env, root: []u8, out: &mut List(u8)) Abort!void {
     let (pid, c) = remotecache.last_counts(env, root)
-    let u = remotecache.url(env)
+    let env_only = remotecache.from_env()
+    let u = remotecache.url(env, &env_only)
     if u.len == 0 and pid == 0 { return Ok() }
     put(out, "remote: ")?
     if u.len == 0 {
@@ -1419,9 +1431,9 @@ pub fn obj_key(env: &Env, ir: []u8, inp: &backend.EmitIn, out: &mut List(u8)) Ab
 
 /// Entry `key` of `obj` into `out` (fresh from `backend.emit_out`); false
 /// (a miss, `out` untouched) when it is not there or not whole.
-pub fn load_obj(env: &Env, key: []u8, out: &mut backend.EmitOut) bool {
+pub fn load_obj(env: &Env, rs: &remotecache.Settings, key: []u8, out: &mut backend.EmitOut) bool {
     var data = List(u8).init(env.allocator())
-    var ok = load(env, "obj", key, &mut data)
+    var ok = load(env, rs, "obj", key, &mut data)
     if ok { ok = obj_from(data.as_slice(), out) }
     data.deinit()
     ok
@@ -1463,9 +1475,9 @@ fn obj_from(d: []u8, out: &mut backend.EmitOut) bool {
 
 /// Stores what LLVM made (`out`) as entry `key` of `obj`; then evicts if
 /// it is time (`maybe_evict`).
-pub fn store_obj(env: &Env, key: []u8, out: &backend.EmitOut) void {
+pub fn store_obj(env: &Env, rs: &remotecache.Settings, key: []u8, out: &backend.EmitOut) void {
     var p = List(u8).init(env.allocator())
-    if obj_payload(out, &mut p).is_ok() and store(env, "obj", key, p.as_slice()) {
+    if obj_payload(out, &mut p).is_ok() and store(env, rs, "obj", key, p.as_slice()) {
         maybe_evict(env)
     }
     p.deinit()

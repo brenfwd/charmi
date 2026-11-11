@@ -801,10 +801,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ## Phase 12l: remote build cache (unit 1 landed on branch 12l; owner: 12l unit 2)
 
-- **Settings beyond the environment**: `[cache] remote` in the workspace root manifest (a token-looking value D004),
-  `--remote-cache-write` and `--no-remote-cache`.  The cache layer (buildcache.load/store) sees only `env`; unit 2
-  threads one settings value (resolved per command, the variable wins) from cli's Options to every load and store
-  (buildstore, checkcache, driver's obj sites).
 - **`charmi cache verify [--sample N|--all]`** (D-2092): needs a record of remote `build` hits (the command line and
   directory) to rebuild them with the cache off and compare bytes; `obj` hits are verified through the `build` entry
   that names them.

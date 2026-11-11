@@ -79,15 +79,43 @@ fn flag_set(env: &Env, name: []u8) bool { strip(env.vars().get(name) ?? "") == "
 
 fn flag_given(env: &Env, name: []u8) []u8 { strip(env.vars().get(name) ?? "") }
 
-/// The remote's URL as configured (empty: none, or `CHARMI_NO_REMOTE_CACHE=1`).
-pub fn url(env: &Env) []u8 {
-    let u = strip(env.vars().get(VAR_URL) ?? "")
-    if u.len == 0 or flag_set(env, VAR_OFF) { return "" }
-    u
+/// A command's remote cache settings from its command line and the
+/// workspace root's charmi.toml (cli.flags_to_options); the environment is
+/// read at each use and wins over the manifest.  A compile that is not a
+/// command's (the language server) has `none()`: no remote.
+pub const Settings = struct {
+    /// `[cache] remote` of the workspace root's charmi.toml (empty: none).
+    pub manifest_url: []u8,
+    /// `--remote-cache-write`.
+    pub write: bool,
+    /// `--no-remote-cache`, or not a command's compile.
+    pub off: bool,
 }
 
-/// Whether entries a compile stores are also uploaded.
-pub fn writes(env: &Env) bool { flag_set(env, VAR_WRITE) and url(env).len > 0 }
+/// No remote.
+pub fn none() Settings { Settings { manifest_url: "", write: false, off: true } }
+
+/// The environment's settings alone (no flags, no manifest).
+pub fn from_env() Settings { Settings { manifest_url: "", write: false, off: false } }
+
+/// The remote's URL (empty: none, `--no-remote-cache` or
+/// `CHARMI_NO_REMOTE_CACHE=1`): `CHARMI_REMOTE_CACHE`, else `[cache] remote`.
+pub fn url(env: &Env, s: &Settings) []u8 {
+    if s.off or flag_set(env, VAR_OFF) { return "" }
+    let u = strip(env.vars().get(VAR_URL) ?? "")
+    if u.len > 0 { u } else { s.manifest_url }
+}
+
+// Whether stored entries are also uploaded (a remote aside).
+fn write_on(env: &Env, s: &Settings) bool { s.write or flag_set(env, VAR_WRITE) }
+
+// How messages name where the URL came from.
+fn subject(env: &Env, shown: []u8, out: &mut List(u8)) bool {
+    if strip(env.vars().get(VAR_URL) ?? "").len > 0 {
+        return line(out, &["CHARMI_REMOTE_CACHE=`", shown, "`"])
+    }
+    line(out, &["`[cache] remote = \"", shown, "\"` in charmi.toml"])
+}
 
 fn scheme_of(u: []u8) ?Scheme {
     if mem.starts_with(u8, u, "file://") { return Some(Scheme.File) }
@@ -196,7 +224,7 @@ fn line(out: &mut List(u8), parts: []([]u8)) bool {
 
 /// Checks the remote cache's settings before a compile; false with the
 /// refusal (`error:` and `= help:` lines) in `out`.  Nothing set: true.
-pub fn validate(env: &Env, out: &mut List(u8)) bool {
+pub fn validate(env: &Env, s: &Settings, out: &mut List(u8)) bool {
     let wv = flag_given(env, VAR_WRITE)
     if wv.len > 0 and wv != "1" and wv != "0" {
         let _ = line(out, &["error: CHARMI_REMOTE_CACHE_WRITE=`", wv, "` is not `1` or `0`\n"])
@@ -206,8 +234,9 @@ pub fn validate(env: &Env, out: &mut List(u8)) bool {
         )
         return false
     }
+    let u = url(env, s)
     let hf = flag_given(env, VAR_HEADERS)
-    if hf.len > 0 and url(env).len > 0 and sys.stat_ids(hf, false).is_none() {
+    if hf.len > 0 and u.len > 0 and sys.stat_ids(hf, false).is_none() {
         let _ = line(
             out,
             &["error: CHARMI_REMOTE_CACHE_HEADERS=`", hf, "` names no readable file\n"],
@@ -218,129 +247,30 @@ pub fn validate(env: &Env, out: &mut List(u8)) bool {
         )
         return false
     }
-    let u = url(env)
     if u.len == 0 {
-        if flag_set(env, VAR_WRITE) and not flag_set(env, VAR_OFF) {
+        if write_on(env, s) and not s.off and not flag_set(env, VAR_OFF) {
             let _ = put(
                 out,
-                "error: CHARMI_REMOTE_CACHE_WRITE=1 needs a remote cache to write to\n",
+                "error: writing to the remote cache (--remote-cache-write, CHARMI_REMOTE_CACHE_WRITE=1) needs a remote cache\n",
             )
             let _ = put(
                 out,
-                "  = help: set CHARMI_REMOTE_CACHE=URL (an https:// server or a file:// directory), or drop CHARMI_REMOTE_CACHE_WRITE\n",
+                "  = help: set `[cache] remote = \"https://...\"` in the workspace's charmi.toml or CHARMI_REMOTE_CACHE=URL\n",
             )
             return false
         }
         return true
     }
+    var what = List(u8).init(out.alloc)
+    defer what.deinit()
+    var help = List(u8).init(out.alloc)
+    defer help.deinit()
     var shown = List(u8).init(out.alloc)
     defer shown.deinit()
-    let _ = display(u, &mut shown)
-    var i: usize = 0
-    while i < u.len {
-        let b = byte(u, i)
-        if b <= 32 or b == 127 or b == 34 or b == 92 {
-            let _ = line(
-                out,
-                &[
-                    "error: CHARMI_REMOTE_CACHE=`",
-                    shown.as_slice(),
-                    "` holds a space, quote or control character\n",
-                ],
-            )
-            let _ = put(
-                out,
-                "  = help: give the URL alone (a file:// directory without spaces; %20 in an https:// path)\n",
-            )
-            return false
-        }
-        i = i +% 1
-    }
-    let sch = match scheme_of(u) {
-        Some(s) => s,
-        None => {
-            // At most 40 bytes of it (a token pasted here is not printed whole).
-            let head = shown.as_slice().slice(0, if shown.len() > 40 { 40 } else { shown.len() })
-                ?? ""
-            let more = if shown.len() > 40 { "..." } else { "" }
-            let _ = line(
-                out,
-                &["error: CHARMI_REMOTE_CACHE=`", head, more, "` is not a remote cache URL\n"],
-            )
-            let _ = put(
-                out,
-                "  = help: give https://HOST/PATH, file:///DIRECTORY, or http://localhost:PORT/PATH\n",
-            )
-            return false
-        },
-    }
-    if mem.index_of(u8, u, 63).is_some() or mem.index_of(u8, u, 35).is_some() {
-        let _ = line(
-            out,
-            &[
-                "error: CHARMI_REMOTE_CACHE=`",
-                shown.as_slice(),
-                "` has a query or fragment (`?` or `#`)\n",
-            ],
-        )
-        let _ = put(
-            out,
-            "  = help: entries are fetched from URL/NAMESPACE/KEY; give credentials in CHARMI_REMOTE_CACHE_TOKEN or a header file named by CHARMI_REMOTE_CACHE_HEADERS\n",
-        )
-        return false
-    }
-    if sch == Scheme.File {
-        if not mem.starts_with(u8, after_scheme(u), "/") {
-            let _ = line(
-                out,
-                &[
-                    "error: CHARMI_REMOTE_CACHE=`",
-                    shown.as_slice(),
-                    "` is not an absolute file:// path\n",
-                ],
-            )
-            let _ = put(
-                out,
-                "  = help: write file:///DIRECTORY (three slashes: an absolute path)\n",
-            )
-            return false
-        }
-        return true
-    }
-    let auth = authority(u)
-    if mem.index_of(u8, u, 64).is_some() {
-        let _ = line(
-            out,
-            &[
-                "error: CHARMI_REMOTE_CACHE=`",
-                shown.as_slice(),
-                "` holds a user name or password\n",
-            ],
-        )
-        let _ = put(
-            out,
-            "  = help: give the credential in CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or in a header file named by CHARMI_REMOTE_CACHE_HEADERS\n",
-        )
-        return false
-    }
-    let host = host_of(auth)
-    if host.len == 0 {
-        let _ = line(out, &["error: CHARMI_REMOTE_CACHE=`", shown.as_slice(), "` names no host\n"])
-        let _ = put(out, "  = help: give https://HOST/PATH\n")
-        return false
-    }
-    if mem.starts_with(u8, u, "http://") and not local_host(host) {
-        let _ = line(
-            out,
-            &[
-                "error: CHARMI_REMOTE_CACHE=`",
-                shown.as_slice(),
-                "` uses plain http to `",
-                host,
-                "`, which is not this machine\n",
-            ],
-        )
-        let _ = line(out, &["  = help: use https://", after_scheme(shown.as_slice()), "\n"])
+    if url_problem(u, &mut shown, &mut what, &mut help) {
+        let _ = put(out, "error: ")
+        let _ = subject(env, shown.as_slice(), out)
+        let _ = line(out, &[" ", what.as_slice(), "\n  = help: ", help.as_slice(), "\n"])
         return false
     }
     let tok = strip(env.vars().get(VAR_TOKEN) ?? "")
@@ -353,6 +283,76 @@ pub fn validate(env: &Env, out: &mut List(u8)) bool {
         return false
     }
     true
+}
+
+/// Whether `u` is not a usable remote URL: then how to show it (without a
+/// user, password or query; a value that is no URL at most 40 bytes, a token
+/// pasted here is not printed whole), what is wrong and the help.  Shared by
+/// `validate` and the manifest's `[cache] remote` (project.charmi, D004).
+pub fn url_problem(u: []u8, shown: &mut List(u8), what: &mut List(u8), help: &mut List(u8)) bool {
+    let _ = display(u, shown)
+    var i: usize = 0
+    while i < u.len {
+        let b = byte(u, i)
+        if b <= 32 or b == 127 or b == 34 or b == 92 {
+            let _ = put(what, "holds a space, quote or control character")
+            let _ = put(
+                help,
+                "give the URL alone (a file:// directory without spaces; %20 in an https:// path)",
+            )
+            return true
+        }
+        i = i +% 1
+    }
+    let sch = match scheme_of(u) {
+        Some(x) => x,
+        None => {
+            if shown.len() > 40 {
+                shown.truncate(40)
+                let _ = put(shown, "...")
+            }
+            let _ = put(what, "is not a remote cache URL")
+            let _ = put(
+                help,
+                "give https://HOST/PATH, file:///DIRECTORY, or http://localhost:PORT/PATH",
+            )
+            return true
+        },
+    }
+    if mem.index_of(u8, u, 63).is_some() or mem.index_of(u8, u, 35).is_some() {
+        let _ = put(what, "has a query or fragment (`?` or `#`)")
+        let _ = put(
+            help,
+            "entries are fetched from URL/NAMESPACE/KEY; give credentials in CHARMI_REMOTE_CACHE_TOKEN or a header file named by CHARMI_REMOTE_CACHE_HEADERS",
+        )
+        return true
+    }
+    if sch == Scheme.File {
+        if mem.starts_with(u8, after_scheme(u), "/") { return false }
+        let _ = put(what, "is not an absolute file:// path")
+        let _ = put(help, "write file:///DIRECTORY (three slashes: an absolute path)")
+        return true
+    }
+    if mem.index_of(u8, u, 64).is_some() {
+        let _ = put(what, "holds a user name or password")
+        let _ = put(
+            help,
+            "give the credential in CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or in a header file named by CHARMI_REMOTE_CACHE_HEADERS",
+        )
+        return true
+    }
+    let host = host_of(authority(u))
+    if host.len == 0 {
+        let _ = put(what, "names no host")
+        let _ = put(help, "give https://HOST/PATH")
+        return true
+    }
+    if mem.starts_with(u8, u, "http://") and not local_host(host) {
+        let _ = line(what, &["uses plain http to `", host, "`, which is not this machine"])
+        let _ = line(help, &["use https://", after_scheme(shown.as_slice())])
+        return true
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -456,12 +456,12 @@ fn note_failure(env: &Env, root: []u8, u: []u8, reason: []u8) void {
 // The remote, unless unset, refused by `validate` (the commands that do not
 // check it first, such as the language server, never use a bad one) or
 // turned off for this command.
-fn live(env: &Env, root: []u8) []u8 {
-    let u = url(env)
+fn live(env: &Env, s: &Settings, root: []u8) []u8 {
+    let u = url(env, s)
     if u.len == 0 or failures(env, root) >= FAILURES_OFF { return "" }
     var why = List(u8).init(env.allocator())
     defer why.deinit()
-    if not validate(env, &mut why) { return "" }
+    if not validate(env, s, &mut why) { return "" }
     u
 }
 
@@ -482,8 +482,8 @@ pub const Got = enum { Hit, Miss, Fail }
 /// bytes, unchecked: the caller verifies them); false on a miss, a
 /// failure (reported, counted) or without a remote.  `root` is the local
 /// cache's directory.
-pub fn fetch(env: &Env, root: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
-    let u = live(env, root)
+pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    let u = live(env, s, root)
     if u.len == 0 or key.len < 2 { return false }
     var where = List(u8).init(env.allocator())
     defer where.deinit()
@@ -685,9 +685,18 @@ fn fetch_http(env: &Env, where: []u8, out: &mut List(u8), why: &mut List(u8)) Go
 /// `build` or `check` entry replaces the remote's (their keys are a
 /// command's, not their content's: D-2090).  Failures are warnings
 /// (counted like a read's).
-pub fn upload(env: &Env, root: []u8, ns: []u8, key: []u8, local: []u8, a: []u8, b: []u8) void {
-    if not flag_set(env, VAR_WRITE) { return }
-    let u = live(env, root)
+pub fn upload(
+    env: &Env,
+    s: &Settings,
+    root: []u8,
+    ns: []u8,
+    key: []u8,
+    local: []u8,
+    a: []u8,
+    b: []u8,
+) void {
+    if not write_on(env, s) { return }
+    let u = live(env, s, root)
     if u.len == 0 or key.len < 2 { return }
     if a.len +% b.len > MAX_ENTRY as usize { return }
     var where = List(u8).init(env.allocator())
@@ -758,12 +767,12 @@ fn put_http(env: &Env, where: []u8, local: []u8, why: &mut List(u8)) bool {
 
 /// A remote entry that is not what its name says (wrong header, key or
 /// content hash): a failure, and the command's one warning naming it.
-pub fn bad_entry(env: &Env, root: []u8, ns: []u8, key: []u8) void {
+pub fn bad_entry(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8) void {
     if count_failure(env, root) != 1 { return }
     var msg = List(u8).init(env.allocator())
     defer msg.deinit()
     let _ = put(&mut msg, "warning: remote cache ")
-    let _ = display(url(env), &mut msg)
+    let _ = display(url(env, s), &mut msg)
     let _ = line(
         &mut msg,
         &[": entry ", ns, "/", key, " does not match its key or content hash; ignored\n"],

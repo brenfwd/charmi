@@ -883,14 +883,14 @@ server { listen 443 ssl; ...
 # .github/workflows/ci.yml: main writes; run `charmi build` / `check` / `test` with an EMPTY local cache
 # (an entry restored from a CI cache is a local hit and is not uploaded)
 env:
-  CHARMI_REMOTE_CACHE: https://cache.example.com/charmi
   CHARMI_REMOTE_CACHE_WRITE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
   CHARMI_REMOTE_CACHE_TOKEN: ${{ secrets.CHARMI_CACHE_TOKEN }}
 
-# a laptop: reads only (put it in your shell profile; `[cache] remote` in charmi.toml is planned)
-export CHARMI_REMOTE_CACHE=https://cache.example.com/charmi
+# charmi.toml at the workspace root (committed: every laptop reads from it, no setup)
+[cache]
+remote = "https://cache.example.com/charmi"
 ```
-Hits need the same charmi binary as CI (its hash is in every key) and the same flags and profile. A hit is checked (its key and content hash) before use; a remote that is down is one `warning:` and a local build. Credentials only from the environment (`CHARMI_REMOTE_CACHE_TOKEN`, or `Header: value` lines in the file `CHARMI_REMOTE_CACHE_HEADERS` names), never in charmi.toml or the URL. `CHARMI_NO_REMOTE_CACHE=1` skips the remote; `charmi cache stats` shows the last command's remote hits.
+Hits need the same charmi binary as CI (its hash is in every key) and the same flags and profile. A hit is checked (its key and content hash) before use; a remote that is down is one `warning:` and a local build. Credentials only from the environment (`CHARMI_REMOTE_CACHE_TOKEN`, or `Header: value` lines in the file `CHARMI_REMOTE_CACHE_HEADERS` names), never in charmi.toml or the URL. `--no-remote-cache` / `CHARMI_NO_REMOTE_CACHE=1` skip it, `--remote-cache-write` is the flag form of the write variable, `CHARMI_REMOTE_CACHE=URL` overrides the manifest; `charmi cache stats` shows the last command's remote hits.
 
 **Machine-readable output** (`--json` on `build`, `check`, `run`, `test`, `tree`, and `charmi --version --json`): NDJSON on stdout, one object per line, each with `"type"`; the human text and the status lines are not printed:
 ```

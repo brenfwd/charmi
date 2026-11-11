@@ -314,6 +314,62 @@ class FileRemote(RemoteCase):
             self.assertFalse([f for f in os.listdir(os.path.join(self.remote, ns)) if ".tmp-" in f])
 
 
+class Settings(RemoteCase):
+    """`[cache] remote` in charmi.toml and the flags."""
+
+    def set_manifest(self, pkg: str, table: str) -> None:
+        path = os.path.join(pkg, "charmi.toml")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n[cache]\n" + table)
+
+    def test_manifest_remote_and_flags(self) -> None:
+        # CI: the URL from charmi.toml, writes from the flag.
+        self.set_manifest(self.a, f'remote = "{self.url}"\n')
+        p = self.run_on(self.a, self.xa, {}, ["build", "src/main.charmi", "-o", "out/app", "--remote-cache-write"])
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        got = remote_entries(self.remote)
+        self.assertTrue(any(k.startswith("build/") for k in got), sorted(got))
+        # A laptop: the same charmi.toml, nothing else; it reads.
+        self.set_manifest(self.b, f'remote = "{self.url}"\n')
+        p = self.run_on(self.b, self.xb)
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        for name, data in got.items():
+            ns, key = name.split("/")
+            if ns != "check":
+                self.assertEqual(local_entry(self.xb, ns, key), data, name)
+        self.assertEqual(remote_entries(self.remote), got)
+
+    def test_environment_wins_and_no_remote_cache_flag(self) -> None:
+        self.set_manifest(self.b, 'remote = "file:///no/such/charmi/remote"\n')
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        shutil.rmtree(os.path.join(self.xb, "charmi", "build"), True)
+        p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "-o", "out/app", "--no-remote-cache"])
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+
+    def test_credential_in_the_manifest_is_d004(self) -> None:
+        self.set_manifest(self.b, 'remote = "https://cache.example.com/c"\ntoken = "s3cr3t"\n')
+        p = self.run_on(self.b, self.xb)
+        err = p.stderr.decode()
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("error[D004]: `cache.token` in `charmi.toml` would put a credential in charmi.toml, which is "
+                      "committed", err)
+        self.assertIn("= help: set CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or CHARMI_REMOTE_CACHE_HEADERS (a "
+                      "header file) in the environment: a CI secret, or your shell profile", err)
+        self.assertNotIn("s3cr3t", err.replace('token = "s3cr3t"', ""))
+
+    def test_plain_http_in_the_manifest_is_d004(self) -> None:
+        self.set_manifest(self.b, 'remote = "http://cache.example.com/c"\n')
+        p = self.run_on(self.b, self.xb)
+        err = p.stderr.decode()
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("error[D004]: `cache.remote` in `charmi.toml` uses plain http to `cache.example.com`, which is "
+                      "not this machine", err)
+        self.assertIn("= help: use https://cache.example.com/c", err)
+
+
 class Refusals(RemoteCase):
     def refused(self, extra: dict[str, str]) -> str:
         p = self.run_on(self.b, self.xb, extra)
@@ -329,11 +385,13 @@ class Refusals(RemoteCase):
             "  = help: use https://cache.example.com/charmi\n")
 
     def test_write_without_a_remote(self) -> None:
-        self.assertEqual(
-            self.refused({"CHARMI_REMOTE_CACHE_WRITE": "1"}),
-            "error: CHARMI_REMOTE_CACHE_WRITE=1 needs a remote cache to write to\n"
-            "  = help: set CHARMI_REMOTE_CACHE=URL (an https:// server or a file:// directory), "
-            "or drop CHARMI_REMOTE_CACHE_WRITE\n")
+        want = ("error: writing to the remote cache (--remote-cache-write, CHARMI_REMOTE_CACHE_WRITE=1) needs a "
+                "remote cache\n"
+                "  = help: set `[cache] remote = \"https://...\"` in the workspace's charmi.toml or "
+                "CHARMI_REMOTE_CACHE=URL\n")
+        self.assertEqual(self.refused({"CHARMI_REMOTE_CACHE_WRITE": "1"}), want)
+        p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "-o", "out/app", "--remote-cache-write"])
+        self.assertEqual((p.returncode, p.stderr.decode()), (2, want))
 
     def test_password_after_a_slash_is_not_echoed(self) -> None:
         err = self.refused({"CHARMI_REMOTE_CACHE": "https://ci:pa/ss@cache.example.com/c"})
