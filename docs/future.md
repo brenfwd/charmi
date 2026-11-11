@@ -153,3 +153,36 @@ top of the compiler's own parse and type information) should produce a static HT
 Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
 field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
 `zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
+
+## Package and binary signing without a CA (user 2026-11-11: future work)
+
+Packages are identified by reverse-DNS ids (`com.foo.example`, Phase 12).  Signing should prove "whoever controlled
+foo.com at the time of publishing signed this", with no certificate authority, and keep proving it after the domain
+lapses or changes hands.  Sketch (Sigstore-like transparency, with DNS instead of a CA as the identity root):
+
+- **Key in DNS.**  The publisher puts an Ed25519 public key in a TXT record, e.g.
+  `_charmi.foo.com TXT "v=charmi1; k=ed25519; p=<base64>"` (several keys allowed, for rotation).  DNSSEC-signed
+  answers are recorded as proof when the zone has them; otherwise the observation is made from several independent
+  network vantage points (as multi-perspective domain validation does), so one spoofed resolver is not enough.
+- **Signature plus a timestamped observation.**  `charmi publish` signs the archive's content hash.  A transparency log
+  (an append-only Merkle log, Rekor / Certificate Transparency style) records the signature, the DNS observation (the
+  TXT answer, DNSSEC chain if any, vantage points) and its time, and returns a signed inclusion proof.  The time comes
+  from the log's signed tree head, optionally also from an RFC 3161 timestamp server; independent witnesses cosign
+  tree heads so the log cannot fork its history unseen.
+- **Verification needs no CA and no live DNS.**  `charmi fetch` checks the signature, the inclusion proof, the
+  timestamp, and that the recorded observation at that time named this key for this domain.  A release stays valid
+  after the domain expires or is sold; a new owner's key is valid only from its own first observation on.
+- **Pinning and rotation.**  `charmi.lock` records each dependency's id and key fingerprint (trust on first use, like
+  SSH known_hosts).  A new key for the same id is accepted silently only with a rotation statement signed by the old
+  key; otherwise the tool shows the change (new DNS observation, its date, the gap) and asks.  Revocation is a log
+  entry ("key K compromised since T"): releases signed with K after T are rejected, earlier ones flagged.
+- **Namespaces without a domain** (`io.github.<user>.*`): an OIDC identity (the GitHub account) replaces the DNS
+  observation, as in Sigstore's keyless flow; same log and timestamps.
+- **Binaries too.**  `charmi build --sign` signs executables the same way; with reproducible builds (spec 8.6), anyone
+  can rebuild from the signed source and compare, and the log can carry rebuilders' attestations.
+
+Prerequisites: the Phase 12 registry and publish slices (reverse-DNS ids, content-addressed archives, the index).
+Compare Sigstore (cosign, Rekor, Fulcio: OIDC identity, short-lived certs), Go's checksum database (sum.golang.org:
+transparency without publisher signatures), TUF (role keys, freshness), and Maven Central (PGP plus namespace
+verification by DNS TXT).  The first decision: whether the log is run by the registry (simple) or is an independent
+service with witnesses from day one (stronger, more to operate).
