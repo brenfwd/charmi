@@ -204,6 +204,9 @@ pub const FnTy = struct {
     pub ret: TypeId,
     pub variadic: bool,
     pub c_abi: bool,
+    /// Bit `i`: parameter `i` is promised `@noescape` (D-1721): every function
+    /// stored as this type keeps the argument for the call only.
+    pub noescape: u64,
 }
 
 /// `linear dyn I`: `alloc` (std.mem's `Allocator`) is not part of the key.
@@ -901,7 +904,13 @@ pub const Types = linear struct {
             Ty.Tuple(_) => Ty.Tuple(self.push_elems(xs)?),
             Ty.Fn(f) => {
                 let ps = self.push_elems(xs)?
-                Ty.Fn(FnTy { params: ps, ret: f.ret, variadic: f.variadic, c_abi: f.c_abi })
+                Ty.Fn(FnTy {
+                    params: ps,
+                    ret: f.ret,
+                    variadic: f.variadic,
+                    c_abi: f.c_abi,
+                    noescape: f.noescape,
+                })
             },
             _ => t,
         }
@@ -954,6 +963,7 @@ pub const Types = linear struct {
                 a.ret == b.ret and
                     a.variadic == b.variadic and
                     a.c_abi == b.c_abi and
+                    a.noescape == b.noescape and
                     mem.eql(u32, self.elems(a.params), xs)
             },
             (Ty.Dyn(a), Ty.Dyn(b)) => a.to == b.to and a.mut_ == b.mut_,
@@ -1001,13 +1011,39 @@ pub const Types = linear struct {
         variadic: bool,
         c_abi: bool,
     ) Abort!TypeId {
+        self.promised_fn_type(params, ret, variadic, c_abi, 0)
+    }
+
+    /// `fn(@noescape A, B) R`: `noescape` has bit `i` for parameter `i` (D-1721).
+    pub fn promised_fn_type(
+        self: &mut Self,
+        params: []TypeId,
+        ret: TypeId,
+        variadic: bool,
+        c_abi: bool,
+        noescape: u64,
+    ) Abort!TypeId {
         let f = FnTy {
             params: Elems { start: 0, len: 0 },
             ret: ret,
             variadic: variadic,
-            c_abi: c_abi
+            c_abi: c_abi,
+            noescape: noescape,
         }
         self.intern(Ty.Fn(f), params)
+    }
+
+    /// `t` without its `@noescape` promises (a `fn` type), else `t`.
+    pub fn unpromised(self: &mut Self, t: TypeId) Abort!TypeId {
+        let f = match self.kind(t) {
+            Ty.Fn(f) => f,
+            _ => return Ok(t),
+        }
+        if f.noescape == 0 { return Ok(t) }
+        var ps = List(TypeId).init(self.alloc)
+        defer ps.deinit()
+        for x in self.elems(f.params) { oom(ps.push(x))? }
+        self.fn_type(ps.as_slice(), f.ret, f.variadic, f.c_abi)
     }
 
     pub fn dyn_type(self: &mut Self, iface: TypeId, mut_: bool) Abort!TypeId {
@@ -1866,6 +1902,7 @@ fn key_hash(t: Ty, xs: []TypeId) u64 {
             h.update_u64(8)
             h.update_u64(f.ret as u64)
             h.update_u64((if f.variadic { 1 } else { 0 }) +% (if f.c_abi { 2 } else { 0 }))
+            h.update_u64(f.noescape)
             for x in xs { h.update_u64(x as u64) }
         },
         Ty.Dyn(p) => {
@@ -2433,7 +2470,10 @@ fn put_u128(out: &mut List(u8), n: u128) Abort!void {
 
 /// A piece of the printer's work stack: a type, or literal text.
 // The literal texts of `Piece.S`.
-const LITS: [8][]u8 = [")", ", ", ",)", ") ", ", ...", "...", "!(", "!"]
+const LITS: [9][]u8 = [")", ", ", ",)", ") ", ", ...", "...", "!(", "!", "@noescape "]
+
+/// The `LITS` entry written before a `@noescape` parameter of a `fn` type.
+const LIT_NOESCAPE: u32 = 8
 
 const Piece = enum { T(TypeId), S(u32), Name(Text), Num(u64), Lo(Bound), Hi(Bound) }
 
@@ -2590,7 +2630,7 @@ fn write_one(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Ab
             if f.variadic {
                 spush(st, Piece.S(if f.params.len > 0 { 4 } else { 5 }))?
             }
-            push_list(ts, f.params, st)?
+            push_fn_params(ts, f.params, f.noescape, st)?
         },
         Ty.Dyn(p) => {
             put(out, if p.mut_ { "dyn " } else { "dyn &" })?
@@ -2621,6 +2661,18 @@ fn at(n: ?&[]u8) []u8 {
 }
 
 // Pushes the types of `e` joined by ", " (in reverse, for the stack).
+/// A `fn` type's parameters, `@noescape` before the promised ones (D-1721).
+fn push_fn_params(ts: &Types, e: Elems, noescape: u64, st: &mut List(Piece)) Abort!void {
+    var i = e.len
+    while i > 0 {
+        i = i -% 1
+        spush(st, Piece.T(ts.elem(e, i)))?
+        if i < 64 and noescape & ((1 as u64) << (i as u64)) != 0 { spush(st, Piece.S(LIT_NOESCAPE))? }
+        if i > 0 { spush(st, Piece.S(1))? }
+    }
+    Ok()
+}
+
 fn push_list(ts: &Types, e: Elems, st: &mut List(Piece)) Abort!void {
     var i = e.len
     while i > 0 {

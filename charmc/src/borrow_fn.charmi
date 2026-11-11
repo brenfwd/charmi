@@ -1061,10 +1061,11 @@ fn transfer_holds(
         },
         Inst.Call(call) => {
             let sum = callee_summary(k, c, &call)
-            // A summarised body, else an interface member's `@noescape` promise (D-1721).
+            // A summarised body, else a `dyn` member's or a `fn` type's `@noescape`
+            // promise (D-1721).
             let keeps = match sum {
                 Some(sm) => Some(sm),
-                None => slot_promise(c, ts, &call),
+                None => boundary_promise(k, c, ts, &call)?,
             }
             var arg_loans = List(u32).init(k.alloc)
             defer arg_loans.deinit()
@@ -4995,32 +4996,45 @@ fn member_promise(ts: &Types, iface: TypeId, name: []u8) u64 {
     }
 }
 
-/// At a call through a `dyn` view (`Callee.Slot`): the member's `@noescape`
-/// promise as a summary that keeps every other argument (the type-based
-/// rule) and none of the promised ones; None without a promise (D-1721).
-fn slot_promise(c: &Cir, ts: &Types, call: &cir.Call) ?Summary {
-    let vs = match call.callee {
-        Callee.Slot(x) => x,
-        _ => return None,
+/// The `@noescape` mask of a `fn` type (0: none, or not a `fn` type).
+fn fn_type_promise(ts: &Types, t: TypeId) u64 {
+    match ts.kind(t) {
+        Ty.Fn(f) => if f.c_abi { 0 } else { f.noescape },
+        _ => 0,
     }
-    let promised = member_promise(ts, vs.iface, c.bytes(vs.name))
-    if promised == 0 { return None }
-    Some(Summary {
+}
+
+/// At a call through a `dyn` view (`Callee.Slot`) or a `fn` value
+/// (`Callee.Indirect`): the member's or the `fn` type's `@noescape` promise
+/// as a summary that keeps every other argument (the type-based rule) and
+/// none of the promised ones; None without a promise (D-1721).
+fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Summary {
+    let promised = match call.callee {
+        Callee.Slot(vs) => member_promise(ts, vs.iface, c.bytes(vs.name)),
+        Callee.Indirect(op) => {
+            let t = otype(k, c, ts, op)?
+            fn_type_promise(ts, t)
+        },
+        _ => 0,
+    }
+    if promised == 0 { return Ok(None) }
+    Ok(Some(Summary {
         known: true,
         result: ~promised,
         stored: ~promised,
         fabricates: false,
         laundered: 0,
-    })
+    }))
 }
 
-/// Where a promise comes from: the function's own parameter attribute, or
-/// the interface member it implements.
+/// Where a promise comes from: the function's own parameter attribute, the
+/// interface member it implements, or a `fn` type it is used as.
 const Promiser = struct {
     fid: u32,
     mask: u64,
     iface: ?TypeId,
     member: Text,
+    fn_type: ?TypeId,
 }
 
 /// B005: every `@noescape` promise holds.  A function's own promise is
@@ -5052,7 +5066,8 @@ fn check_promises(
                 fid: fid,
                 mask: g.noescape,
                 iface: None,
-                member: diagnostics.EMPTY
+                member: diagnostics.EMPTY,
+                fn_type: None,
             }))?
         }
     }
@@ -5066,8 +5081,30 @@ fn check_promises(
             i = i +% 1
             let mask = member_promise(ts, vt.iface, c.bytes(name))
             if mask == 0 { continue }
-            oom(todo.push(Promiser { fid: fid, mask: mask, iface: Some(vt.iface), member: name }))?
+            oom(todo.push(Promiser {
+                fid: fid,
+                mask: mask,
+                iface: Some(vt.iface),
+                member: name,
+                fn_type: None,
+            }))?
         }
+    }
+    // A function used as a promised `fn` type (`fn(@noescape []u8) void`).
+    for k in c.consts.as_slice() {
+        let fid = match k.value {
+            cir.ConstValue.Fn(f) => f,
+            _ => continue,
+        }
+        let mask = fn_type_promise(ts, k.ty)
+        if mask == 0 { continue }
+        oom(todo.push(Promiser {
+            fid: fid,
+            mask: mask,
+            iface: None,
+            member: diagnostics.EMPTY,
+            fn_type: Some(k.ty),
+        }))?
     }
     // One report per (function, parameter): a default method is both.
     var seen = List(u64).init(memos.alloc)
@@ -5132,6 +5169,10 @@ fn report_broken_promise(
         ds.push(".")?
         ds.push(c.bytes(pr.member))?
         ds.push("`, which promises")?
+    } else if pr.fn_type is Some(ft) {
+        ds.push("is used as `")?
+        push_type(ds, ts, ft)?
+        ds.push("`, which promises")?
     } else {
         ds.push("promises")?
     }
@@ -5169,6 +5210,8 @@ fn report_broken_promise(
     ds.push(
         if pr.iface.is_some() {
             "; calls through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+        } else if pr.fn_type.is_some() {
+            ", or pass it as a `fn` type without `@noescape`; calls through the `fn` value rely on the promise (spec 4.4, decisions D-1721)"
         } else {
             ", or remove `@noescape`: callers then treat the argument as kept, and the result as borrowing from it (spec 4.4, decisions D-1721)"
         },
