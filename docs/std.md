@@ -1274,8 +1274,9 @@ pub fn main(env: Env) !void {
   through `std.toml` (`toml.get(text, "log.level")`), which reads scalars only (bare words, numbers, quoted strings
   without escape translation; no arrays or inline tables).  `--print-config` prints `port = 9000  (env PORT)`,
   `level = debug  (config)`, `name = unset  (not set)` and exits 0.  Without `parse`: `cli.try_with_config(T, &argv)`
-  with `argv: cli.ConfigArgv` (`words`, `env`, `config` text) and `cli.write_config(T, &argv, w)`.  `--config` and `--print-config` belong to the program's struct and go before a subcommand's word; `--print-config`
-  lists the program's options, not the chosen subcommand's, and a subcommand's option reads the same flat key as a
+  with `argv: cli.ConfigArgv` (`words`, `env`, `config` text) and `cli.write_config(T, &argv, w)`.  `--config` and `--print-config` belong to the program's struct and go before a subcommand's word (after it: an
+  error saying so); `--print-config` lists the program's options, not the chosen subcommand's, marks a value that does
+  not read with `[invalid: ..]`, and a subcommand's option reads the same flat key as a
   top-level one (`[table]` keys for groups and commands are not read).  An unreadable
   file is "error: cannot read the config file `x`", status 2.
 * **`parse_all`** (D-1812): `@arg("..", all = true)` on a struct makes each field of a group type an option group
