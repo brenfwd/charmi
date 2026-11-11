@@ -154,7 +154,7 @@ def entries(xdg: str, namespaces: tuple[str, ...] = NAMESPACES) -> dict[str, tup
     relative path -> (inode, size, mtime_ns)."""
     out: dict[str, tuple[int, int, int]] = {}
     for ns in namespaces:
-        d = os.path.join(xdg, "charmc", ns)
+        d = os.path.join(xdg, "charmi", ns)
         for dirpath, _dirs, files in os.walk(d):
             for f in files:
                 if f.endswith(".entry"):
@@ -167,7 +167,7 @@ def entries(xdg: str, namespaces: tuple[str, ...] = NAMESPACES) -> dict[str, tup
 def all_files(xdg: str, namespaces: tuple[str, ...]) -> list[str]:
     got: list[str] = []
     for ns in namespaces:
-        for dirpath, _dirs, files in os.walk(os.path.join(xdg, "charmc", ns)):
+        for dirpath, _dirs, files in os.walk(os.path.join(xdg, "charmi", ns)):
             got.extend(os.path.relpath(os.path.join(dirpath, f), xdg) for f in files)
     return sorted(got)
 
@@ -537,7 +537,7 @@ class CorruptEntryTests(CacheCase):
         """Damages every entry of ``ns``; their sizes before."""
         sizes: dict[str, int] = {}
         for p, (_ino, size, _m) in entries(self.xdg, (ns,)).items():
-            full = os.path.join(self.xdg, "charmc", p)
+            full = os.path.join(self.xdg, "charmi", p)
             sizes[p] = size
             with open(full, "r+b") as f:
                 if how == "truncate":
@@ -720,7 +720,7 @@ class RelocationTests(CacheCase):
         got = entries(self.xdg)
         self.assertTrue(got, "no entries to look at")
         for rel in sorted(got):
-            with open(os.path.join(self.xdg, "charmc", rel), "rb") as f:
+            with open(os.path.join(self.xdg, "charmi", rel), "rb") as f:
                 data = f.read()
             for what, n in needles.items():
                 i = data.find(n)

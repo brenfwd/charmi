@@ -497,6 +497,20 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
 
+## 12c part 3 (D-2023) left open (2026-11-11)
+
+- `tree --json`: not done (time box); pkgcmd.tree would emit one `package` event per node (name, version, source, ref,
+  commit, depth, dev).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
+- `Compiling` is printed with the compile's diagnostics, not before the compile starts: whether a compile is a cache
+  hit is known only after the lookup inside driver.compile_file.  A progress line needs a callback from the driver.
+- Ergonomics review (sonnet, part 3): unknown command / `help nope` still print the whole overview after the error
+  (the overview is one screen, which part 1 chose, D-2019); `test` outside a package lacks the `= help: charmi new`
+  line that build/run have, and `tree` / `clean` outside a package exit 1 with ` = help:` (one space) while the
+  build commands exit 2: one shared "not in a package" helper for pkgcmd, testrun and cli.  `charmi test` with no
+  tests says `0 passed` without "no tests found".  `clean --cache` is not in the overview.  D-numbers in user-facing
+  helps (L001's `(decisions D-1620)`, D008/D009's D-424): a sweep over every help text, not this slice.
+- Part 2's F6 (a help naming `charmi add` when an import's first segment names no package) is not done.
+
 ## 12c part 2 review findings left for part 3 (2026-11-11)
 
 - Ergonomics (F5, F7, F11, F12): messages that name a decision (`(decisions D-424)`) in D008/D009 helps; `build`/`run`

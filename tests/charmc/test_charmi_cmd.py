@@ -259,12 +259,25 @@ class StatusAndJsonTests(CharmiTest):
         self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 1})
         d = events[0]
         self.assertEqual((d["type"], d["level"], d["file"]), ("diagnostic", "error", "src/main.charmi"))
+        self.assertNotIn("[", d["level"])  # the code is its own field
         self.assertRegex(d["code"], r"^[A-Z]\d{3}$")
         self.assertIsInstance(d["line"], int)
         self.assertIsInstance(d["column"], int)
         self.assertIsInstance(d["labels"], list)
         self.assertIsInstance(d["notes"], list)
         self.assertIn("help", d)
+        tj = self.new_package("tj")
+        with open(os.path.join(tj, "src", "main.charmi"), "a", encoding="utf-8") as f:
+            f.write('\ntest "bad" {\n    testing.expect(false)?\n}\n')
+        r = self.charmi("test", "--json", cwd=tj)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = [json.loads(line) for line in r.stdout.splitlines()]
+        tests = {e["name"]: e for e in events if e["type"] == "test"}
+        self.assertEqual(tests['main: "greeting"']["result"], "ok")
+        self.assertEqual(tests['main: "bad"']["result"], "failed")
+        self.assertIsInstance(tests['main: "greeting"']["time"], float)
+        self.assertIn("stderr", tests['main: "bad"'])
+        self.assertEqual(events[-1], {"type": "finished", "status": "failed", "exit": 1})
         r = self.charmi("--version", "--json")
         v = json.loads(r.stdout)
         self.assertEqual((v["type"], v["edition"]), ("version", "2026"))

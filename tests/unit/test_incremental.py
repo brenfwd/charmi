@@ -778,7 +778,7 @@ class InteractionTests(unittest.TestCase):
 class StoreTests(unittest.TestCase):
     def entries(self, lab: Lab, ns: str) -> list[str]:
         out: list[str] = []
-        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", ns)):
+        for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi", ns)):
             for n in names:
                 if n.endswith(".pickle"):
                     out.append(os.path.join(dirpath, n))
@@ -864,7 +864,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmi", "pkg", "git")), ["keep"])
         self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmi", "std-ast")))
         for ns in ("ast", "obj", "build"):
-            self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmc", ns)))
+            self.assertFalse(os.path.exists(os.path.join(lab.xdg, "charmi", ns)))
         self.assertEqual(hits(lab.build()), (0, 1))
         # Misuse is a usage error.
         for bad in ([], ["frobnicate"], ["dir", "extra"], ["clean", "--all"]):
@@ -934,7 +934,7 @@ class FuzzTests(unittest.TestCase):
         incremental_fuzz.run_seed(7, 30, lab.root, runner)
         # Something was reused on the way: the cache has `build` entries.
         n = 0
-        for _dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc", "build")):
+        for _dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi", "build")):
             n += len(names)
         self.assertGreater(n, 5)
 
@@ -1188,7 +1188,7 @@ class SpeedTests(unittest.TestCase):
             shutil.rmtree(lab.xdg, ignore_errors=True)
             children_cpu(["build", "-O2", "-o", out], cwd, env)  # fills every namespace
             for ns in ("build", "obj", "check"):
-                shutil.rmtree(os.path.join(lab.xdg, "charmc", ns), ignore_errors=True)
+                shutil.rmtree(os.path.join(lab.xdg, "charmi", ns), ignore_errors=True)
             cold.append(children_cpu(["build", "-O2", "-o", out], cwd, env))  # only `ast` is warm
             noop.append(children_cpu(["build", "-O2", "-o", out], cwd, env))
             with open(lab.path("p/src/leaf.charmi"), "a", encoding="utf-8") as f:
@@ -1212,7 +1212,7 @@ class SpeedTests(unittest.TestCase):
         for k in range(3):
             children_cpu(["build", "-o", out], cwd, env)
             for ns in ("build", "obj", "check"):
-                shutil.rmtree(os.path.join(lab.xdg, "charmc", ns), ignore_errors=True)
+                shutil.rmtree(os.path.join(lab.xdg, "charmi", ns), ignore_errors=True)
             cold.append(children_cpu(["build", "-o", out], cwd, env))
             with open(lab.path("p/src/leaf.charmi"), "w", encoding="utf-8") as f:
                 f.write(f"pub fn one() i32 {{ {k + 2} }}\n")

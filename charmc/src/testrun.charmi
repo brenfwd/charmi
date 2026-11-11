@@ -10,6 +10,7 @@ import diagnostics.Diagnostics
 import diagnostics.Text
 import diagnostics.oom
 import driver
+import events
 import inputs
 import project
 import sema.embed_tests
@@ -809,6 +810,9 @@ pub const TestArgs = struct {
     /// Write output to the standard streams as it is produced (not into
     /// the caller's buffers only), so a long run shows its progress.
     pub live: bool,
+    /// `--json` (D-2023): `diagnostic` and `test` events on stdout instead
+    /// of the human text.
+    pub json: bool,
 }
 
 fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) }
@@ -892,6 +896,18 @@ pub fn print_diagnostics(ds: &Diagnostics, short: bool, stderr: &mut List(u8)) A
     Ok()
 }
 
+// The diagnostics so far: `diagnostic` events on stdout with `--json`, else
+// rendered into `stderr`.
+fn report_diagnostics(
+    ds: &Diagnostics,
+    args: &TestArgs,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!void {
+    if args.json { return events.put_diagnostics(ds, stdout) }
+    print_diagnostics(ds, args.short, stderr)
+}
+
 /// Each failure: its description, then the output it captured.
 pub fn write_failures(out: &mut List(u8), text: []u8, failures: []Failure) Abort!void {
     for f in failures {
@@ -948,10 +964,11 @@ pub fn run_built(
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
-    print_diagnostics(ds, args.short, stderr)?
+    report_diagnostics(ds, args, stdout, stderr)?
     let status = ds.exit_status()
     if status != 0 { return Ok(status) }
     if not built { return Ok(2) }
+    if args.no_run and args.json { return Ok(0) }
     if args.no_run {
         // `--no-run` (phase 6h, D-387): built and linked, nothing run.
         let n = tests.len()
@@ -998,8 +1015,17 @@ fn run_selected(
         let l_from = text.len()
         add_label(text, module, name)?
         let l_to = text.len()
+        let t0 = env.clock().now()
         let r = run_one(env, exe, k as u64, args.timeout, tmp, text)?
         ran = ran +% 1
+        if args.json {
+            let ns = env.clock().now().saturating_since(t0).as_nanos()
+            test_event(text.as_slice(), l_from, l_to, &r, ns, stdout)?
+            flush_live(env, args, stdout, stderr)
+            if not r.passed { failures.push(Failure { l_from: l_from, l_to: l_to, r: r })? }
+            k += 1
+            continue
+        }
         add(stdout, "test ")?
         add(stdout, text.as_slice().slice(l_from, l_to) ?? "")?
         add(stdout, if r.passed { " ... ok\n" } else { " ... FAILED\n" })?
@@ -1009,9 +1035,43 @@ fn run_selected(
         }
         k += 1
     }
-    write_report(stdout, ran, text.as_slice(), failures.as_slice(), filtered)?
+    if not args.json { write_report(stdout, ran, text.as_slice(), failures.as_slice(), filtered)? }
     flush_live(env, args, stdout, stderr)
     Ok(if failures.len() > 0 { 1 } else { 0 })
+}
+
+// `{"type":"test","name":"module: \"name\"","result":"ok"|"failed","time":0.012}`, a failed
+// test also with the `stdout` and `stderr` it captured (D-2023).
+fn test_event(
+    text: []u8,
+    l_from: usize,
+    l_to: usize,
+    r: &TestResult,
+    ns: u128,
+    o: &mut List(u8),
+) Abort!void {
+    add(o, "{\"type\":\"test\",\"name\":")?
+    events.put_string(text.slice(l_from, l_to) ?? "", o)?
+    add(
+        o,
+        if r.passed { ",\"result\":\"ok\",\"time\":" } else { ",\"result\":\"failed\",\"time\":" },
+    )?
+    let us = u64.try_from(ns / 1000) ?? 0
+    add_dec(o, us / 1000000)?
+    add(o, ".")?
+    let frac = us % 1000000
+    var scale: u64 = 100000
+    while scale > 0 {
+        add_dec(o, (frac / scale) % 10)?
+        scale = scale / 10
+    }
+    if not r.passed {
+        add(o, ",\"stdout\":")?
+        events.put_string(text.slice(r.o_from, r.o_to) ?? "", o)?
+        add(o, ",\"stderr\":")?
+        events.put_string(text.slice(r.e_from, r.e_to) ?? "", o)?
+    }
+    add(o, "}\n")
 }
 
 // -- building and running a target ---------------------------------------------------------
@@ -1115,7 +1175,7 @@ pub fn test_target(
     }
     if t.empty {
         let none: [0]Failure = []
-        write_report(stdout, 0, "", &none, 0)?
+        if not args.json { write_report(stdout, 0, "", &none, 0)? }
         flush_live(env, args, stdout, stderr)
         return Ok(0)
     }
@@ -1468,7 +1528,7 @@ fn run_tests_in(
             return Ok(2)
         },
         Selected.Stop => {
-            print_diagnostics(ds, args.short, stderr)?
+            report_diagnostics(ds, args, stdout, stderr)?
             var st = ds.exit_status()
             if st == 0 { st = 1 }
             return Ok(st)
@@ -1496,7 +1556,7 @@ fn run_tests_in(
         )
         return r
     }
-    print_diagnostics(ds, args.short, stderr)?
+    report_diagnostics(ds, args, stdout, stderr)?
     if targets.len() == 0 {
         var st = ds.exit_status()
         if st == 0 { st = 1 }
@@ -1508,7 +1568,7 @@ fn run_tests_in(
     while k < targets.len() {
         let t = *(targets.get(k) ?? break)
         k += 1
-        if many {
+        if many and not args.json {
             add(stdout, "==> ")?
             add(stdout, ds.get_text(t.header))?
             add(stdout, " <==\n")?
