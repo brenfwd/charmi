@@ -127,31 +127,36 @@ returning it (`let r = oom(xs.push(x))`, cleanup after) keeps the one shared ada
 *Why:* `?` is checked like a `return` (a live linear value there is L001), so it is not less safe than the `match`,
 and it keeps the happy path in one column.
 
-### E4. Absence that is a bug: put the fallback in the accessor, once
+### E4. Absence that is a bug: mark `Internal` with `@from(None)`, then `?`
 
 *Look for:* `?? return Err(Abort.Internal)` (1,629 in charmc; 575 of them after `.get(..)`), `*(c.func(fid) ??
 return Err(Abort.Internal))`: id lookups that cannot fail unless the compiler has a bug, each with its own
-fallback.
+fallback; arena accessors returning `E!&T` that exist only to hold that fallback.
 
-*Write:* the arena's accessor returns `E!&T`, so callers write `?`:
+*Write:* mark the error enum's internal-error variant `@from(None)` once, and write `?` on the `?T` lookup (D-1660):
 
 ```charmi
 // before: charmc/src/borrow_fn.charmi:4172
 let f = *(c.func(fid) ?? return Err(Abort.Internal))
 
-// after
-const Ast = linear struct {
-    nodes: List(Node),
-
-    /// The node `id`; an id this arena did not make is a compiler bug.
-    pub fn node(self: &Self, id: NodeId) Abort!&Node {
-        match self.nodes.get(id as usize) {
-            Some(n) => Ok(n),
-            None => Err(.Internal),
-        }
+// before: an accessor written only to hold the fallback
+pub fn node(self: &Self, id: NodeId) Abort!&Node {
+    match self.nodes.get(id as usize) {
+        Some(n) => Ok(n),
+        None => Err(.Internal),
     }
 }
 
+// after
+const Abort = enum { @from(AllocError, None) Internal, StackExhausted }
+
+const Ast = linear struct {
+    nodes: List(Node),
+
+    pub fn node(self: &Self, id: NodeId) ?&Node { self.nodes.get(id as usize) }
+}
+
+let f = *c.func(fid)?
 match ast.node(id)?.kind {
     .Lit(v) => Ok(v),
     .Add(a, b) => Ok(eval(ast, a)? +% eval(ast, b)?),
@@ -159,13 +164,11 @@ match ast.node(id)?.kind {
 }
 ```
 
-Keep `?T` accessors (`get`) for lookups whose absence is a normal outcome (a name not in scope).
+Keep the plain `?T` accessor (`get`): callers whose absence is a normal outcome (a name not in scope) use `??` or
+`match` on it, callers for whom absence is a bug use `?`.
 
-*Why:* the decision "missing id means internal error" is made in one place; call sites read as the data access
-they are.
-
-*Awkward today:* `?` on a `?T` inside an `E!T` function is T001, so the accessor needs the four-line `match`
-(ergonomics #9, `?` lifting `None` into a designated variant).
+*Why:* the decision "missing id means internal error" is made in one place, the error type's declaration; call
+sites read as the data access they are.
 
 ### E5. `defer x.deinit()` right after acquiring; `errdefer` only when success must not release
 
@@ -243,6 +246,8 @@ that every failure is visible at its source.
 
 *Write:* lookups and parsers of optional things return `?T` (`List.get`, `Map.get`, `str.parse_int`); operations
 that can fail for reasons return `E!T`.  `??` works only on `?T` (T028 on `E!T`), which keeps the two apart.
+`?` on a `?T` in an `E!T` function is the one bridge, and only through a variant marked `@from(None)` (E4): use it
+where absence is a bug, never to give `None` a meaning the caller should see (`?? return Err(.NotFound)` names it).
 
 *Why:* the type tells the caller whether there is anything to report.
 
@@ -1243,7 +1248,7 @@ only for loop indexes and the parameters of tiny closures.
 | E1 | one error enum per API boundary; lower errors as payloads; `OutOfMemory` | |
 | E2 | `@from` on the variant, then `?`; `.map_err(E.V)?` for the rest | |
 | E3 | `?`, not `Err(e) => return Err(e)` | |
-| E4 | arena accessor returns `E!&T`; callers `?` | #9 `?` on Option |
+| E4 | `@from(None) Internal`; callers `?` on the `?T` lookup | |
 | E5 | `defer x.deinit()` after acquiring; `errdefer` only for rollbacks | |
 | E6 | never drop an error silently | |
 | E7 | `?T` for absence, `E!T` for failure | |
