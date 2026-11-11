@@ -32,6 +32,14 @@ fn tidy(n: u32) Oops!u32 {
     Ok(k)
 }
 
+fn commented(n: u32) Oops!u32 {
+    let b = make()
+    errdefer b.deinit()
+    let k = step(n)?
+    b.deinit() // release it
+    Ok(k)
+}
+
 fn moved(n: u32) Oops!Buf {
     let b = make()
     errdefer b.deinit()
@@ -57,8 +65,9 @@ class ErrdeferTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.c.shutdown_and_exit()
 
-    def actions_at(self, needle: str) -> list:
-        pos = offset_to_pos(PROGRAM, PROGRAM.index(needle) + 2)
+    def actions_at(self, needle: str, anchor: str = "") -> list:
+        base = PROGRAM.index(anchor) if anchor else 0
+        pos = offset_to_pos(PROGRAM, PROGRAM.index(needle, base) + 2)
         acts = self.c.request("textDocument/codeAction", {
             "textDocument": {"uri": self.uri}, "range": {"start": pos, "end": pos},
             "context": {"diagnostics": []}})
@@ -72,6 +81,9 @@ class ErrdeferTest(unittest.TestCase):
         self.assertEqual(len(acts), 1)
         text = apply_edits(PROGRAM, acts[0]["edit"]["changes"][self.uri])
         self.assertIn("    defer b.deinit()\n    let k = step(n)?\n    Ok(k)\n}", text)
+
+    def test_a_comment_on_the_cut_line_is_not_lost(self):
+        self.assertEqual(self.actions_at("errdefer", "fn commented"), [])
 
     def test_moved_out_is_not_offered(self):
         self.assertEqual(self.actions_at("errdefer b.deinit()\n    step"), [])

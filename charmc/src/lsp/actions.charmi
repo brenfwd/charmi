@@ -1347,6 +1347,15 @@ fn eql_context(w: []u8) bool {
     last == 40 or last == 44
 }
 
+/// Whether the first non-blank text at `off` is the whole word `w`.
+fn word_follows(text: []u8, off: u32, w: []u8) bool {
+    var i = off as usize
+    while i < text.len and byte(text, i) == SPACE { i = i +% 1 }
+    if not eq(text.slice(i, i +% w.len) ?? "", w) { return false }
+    let c = byte(text, i +% w.len)
+    not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= DIGIT_0 and c <= DIGIT_9) or c == 95)
+}
+
 /// Offers "Replace `mem.eql(u8, a, b)` with `a == b`" (`!=` after `not`) at each such call
 /// that `[lo, hi]` touches and whose operands and surroundings need no parentheses.
 fn eql_to_eq(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
@@ -1382,7 +1391,8 @@ fn eql_to_eq(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Ab
         if not eql_context(w) { continue }
         let after = next_byte(text, sp.end)
         if not (after == 0 or after == NEWLINE or after == CARRIAGE_RETURN or after == 41 or
-            after == LBRACE or after == RBRACE or after == COMMA or after == 97 or after == 111) {
+            after == LBRACE or after == RBRACE or after == COMMA or word_follows(text, sp.end, "and") or
+            word_follows(text, sp.end, "or")) {
             continue
         }
         var out = List(u8).init(acts.buf.alloc)
@@ -1415,35 +1425,49 @@ fn statement_cut(text: []u8, start: u32, end: u32) (u32, u32) {
     (start, end)
 }
 
-/// The statements of the block that holds statement `id` after it, whose expression reads `call`
-/// (any depth, so releases before early returns are found); appends their cuts to `acts` and
-/// returns how many.
+/// The statements directly in `block` after `after` whose expression reads `call` (a release in a
+/// nested `if` or loop is not an exit of this block, so it stays: the check then refuses a double
+/// release); their cuts go to `acts`.  The scan stops at a `let` that rebinds the value's name.
+/// Returns how many were cut, or `NONE_CUT` when a cut line ends in a comment (it would be lost).
 fn cut_releases(
     an: &Analysis,
     text: []u8,
     after: Span,
-    block: Span,
+    block: ast.NodeId,
     call: []u8,
     acts: &mut Actions,
 ) Abort!usize {
     let a = &an.res.ast
+    let bn = a.get(block) ?? return Ok(0)
+    let b = match &bn.kind { Kind.Block(b) => b, _ => return Ok(0) }
+    var name = call
+    var k: usize = 0
+    while k < call.len and byte(call, k) != DOT and byte(call, k) != 40 { k = k +% 1 }
+    name = call.slice(0, k) ?? call
     var n: usize = 0
-    var i: u32 = 0
-    while i < a.len() {
-        let id = node(i)
-        i = i +% 1
-        let st = a.get(id) ?? continue
-        let e = match &st.kind { Kind.ExprStmt(e) => e, _ => continue }
+    for sid in a.list(b.stmts) {
+        let st = a.get(sid) ?? continue
         let sp = st.span
-        if sp.file != an.file or sp.start < after.end or sp.end > block.end { continue }
-        let body = span_text(an, text, node(e.expr.i)) ?? continue
-        if not eq(body, call) { continue }
-        let (from, to) = statement_cut(text, sp.start, sp.end)
-        acts.edit(from, to, "")?
-        n = n +% 1
+        if sp.file != an.file or sp.start < after.end { continue }
+        match &st.kind {
+            Kind.Let(l) => {
+                if eq(span_text(an, text, node(l.pattern.i)) ?? "", name) { break }
+            },
+            Kind.ExprStmt(e) => {
+                let body = span_text(an, text, node(e.expr.i)) ?? continue
+                if not eq(body, call) { continue }
+                let (from, to) = statement_cut(text, sp.start, sp.end)
+                if has_comment(text, sp.end, to) { return Ok(NONE_CUT) }
+                acts.edit(from, to, "")?
+                n = n +% 1
+            },
+            _ => {},
+        }
     }
     Ok(n)
 }
+
+const NONE_CUT: usize = 0xffffffff
 
 /// Offers "Replace `errdefer` and the releases after it with one `defer`" at an `errdefer` the
 /// range touches, when the same call is released as a statement later in its block.  The check
@@ -1467,22 +1491,23 @@ fn errdefer_to_defer(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Act
         acts.begin(ActionKind.Generate, "Replace `errdefer` and the releases after it with one `defer`", NONE)?
         acts.edit(sp.start, sp.start +% ERRDEFER_LEN, "defer")?
         let cuts = cut_releases(an, text, sp, block, call, acts)?
-        if cuts == 0 { acts.drop_last() }
+        if cuts == 0 or cuts == NONE_CUT { acts.drop_last() }
     }
     Ok()
 }
 
-/// The span of the innermost block whose statement list holds node `id`.
-fn enclosing_block(an: &Analysis, id: ast.NodeId) ?Span {
+/// The innermost block whose statement list holds node `id`.
+fn enclosing_block(an: &Analysis, id: ast.NodeId) ?ast.NodeId {
     let a = &an.res.ast
-    var best: ?Span = None
+    var best: ?ast.NodeId = None
     var i: u32 = 0
     while i < a.len() {
         let n = a.get(node(i)) ?? return best
+        let at_block = node(i)
         i = i +% 1
         let b = match &n.kind { Kind.Block(b) => b, _ => continue }
         for s in a.list(b.stmts) {
-            if s.i == id.i { best = Some(n.span) }
+            if s.i == id.i { best = Some(at_block) }
         }
     }
     best
@@ -1532,7 +1557,7 @@ fn match_to_let_else(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Act
         let pt2 = span_text(an, text, node(p2)) ?? continue
         let et = span_text(an, text, node(b2)) ?? continue
         let scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
-        if not eq(bt, name) or not binds_nothing(pt2) { continue }
+        if not eq(bt, name) or not binds_nothing(pt2) or mem.index_of(u8, et, NEWLINE) is Some(_) { continue }
         // The pattern is `Variant(x)` with the let's own name: the match returns that binding.
         if pt.len < name.len +% 2 or byte(pt, pt.len - 1) != 41 { continue }
         let inner = pt.slice(pt.len -% 1 -% name.len, pt.len -% 1) ?? continue
