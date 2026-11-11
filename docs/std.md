@@ -97,6 +97,27 @@ at the same exit is L012.  Before Phase 5.1 such code was split into an
 *owner*, which created and released the values, and a *worker*, which
 borrowed them and used `?`; that still works.
 
+## Strings and printing (phase 11w, D-1820..D-1825)
+
+`[]u8` is bytes, `Str` a free view of valid UTF-8, `String` the linear owner.  A string literal (or `@embed_file`)
+is a `Str` where one is expected, checked at compile time (T063); run-time bytes go through `Str.from_utf8(b)?`.
+`==` compares a `Str` or `String` by its bytes; string patterns match a `Str` (a `String`: `match s.as_str()`).
+
+| Operation | `[]u8` | `Str` | `String` |
+|---|---|---|---|
+| length | `.len` | `.len` (or `len()`) | `.len` (or `len()`) |
+| bytes | itself | `as_bytes()` | `as_bytes()` |
+| view | `Str.from_utf8(b)` | `as_str()` | `as_str()` |
+| equality | `==` | `==` | `==` |
+| trim | `str.trim(b)` (ASCII) | `trim()`, `trim_start()`, `trim_end()` | same |
+| prefix / suffix | `mem.starts_with` | `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` | same |
+| find | `mem.index_of` (one element) | `find`, `rfind`, `contains` | same |
+| split | — | `split_once("=")`, `split(u32)`, `lines()` | `split_once`, `lines()` |
+| parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
+
+Printing: `io.println(&mut env.stdout(), "{} = {}", k, v)?` and `io.print(..)` format like `fmt` (checked at
+compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).
+
 ## Modules
 
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
