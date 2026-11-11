@@ -234,7 +234,9 @@ class MemoryTests(CodegenTestCase):
         self.assertIn("error[T013]", proc.stderr)
 
     def test_mem_stats_lines(self):
-        proc = run_cli(["check", "tests/run/hello.charmi"], extra_env={"CHARMI_MEM_STATS": "1"})
+        # No build cache: a hit replays the compile and runs no stage.
+        proc = run_cli(["check", "tests/run/hello.charmi"],
+                       extra_env={"CHARMI_MEM_STATS": "1", "CHARMI_NO_CACHE": "1"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertRegex(proc.stderr, r"charmc mem: sema live \d+ MiB, peak \d+ MiB\n")
 
