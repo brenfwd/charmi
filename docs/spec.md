@@ -826,7 +826,7 @@ So `f({ a + b })` with a normal parameter is still an ordinary block argument; o
 
 **Hygiene:** identifiers created by `quote` carry the macro definition's hygiene context, so they cannot capture or be captured by caller variables. Identifiers that came in through the argument keep the caller's context. `std.meta.ident("name")` creates an unhygienic identifier when capture is intended; `std.meta.gensym("tmp")` makes a fresh one.
 
-**Errors from macros:** `@compile_error_at(span, msg)` reports at a token's or node's span so users see errors in their own code.
+**Errors from macros:** `@compile_error_at(at, msg)` reports at a token's or node's span so users see errors in their own code. `at` may also be a `T.fields` row (the field's declaration) or a type (its declaration), so comptime library code that rejects a user's field reports at that field: `for f in T.fields { if bad(f.ty) { @compile_error_at(f, "`" ++ T.name ++ "." ++ f.name ++ "` cannot be encoded") } }` (decisions D-1897). The error carries a label at the `@compile_error_at` call.
 
 ```
 import std.meta
