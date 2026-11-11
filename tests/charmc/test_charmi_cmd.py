@@ -249,7 +249,7 @@ class StatusAndJsonTests(CharmiTest):
         r = self.charmi("build", "--json", cwd=pkg)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         events = [json.loads(line) for line in r.stdout.splitlines()]
-        self.assertEqual(events, [{"type": "artifact", "path": os.path.join(pkg, "target", "dev", "hello")},
+        self.assertEqual(events, [{"type": "artifact", "path": os.path.realpath(os.path.join(pkg, "target", "dev", "hello"))},
                                   {"type": "finished", "status": "ok", "exit": 0}])
         with open(os.path.join(pkg, "src", "main.charmi"), "a", encoding="utf-8") as f:
             f.write("\nfn bad() i32 { true }\n")

@@ -823,7 +823,7 @@ charmi clean                            # removes target/ (--cache: the build ca
 {"type":"finished","status":"failed","exit":1}
 ```
 - `diagnostic`: `code` (`T001`), `level` (`error` / `warning` / `note`), `message`, `file` / `line` / `column` (1-based; `null` / 0 / 0 without a place), `labels` (each `file`, `line`, `column`, `message`; the first is the primary span's), `notes` (strings), `help` (string or `null`).
-- `artifact`: `path`, the executable `build` wrote (absolute for a package).
+- `artifact`: `path`, the executable `build` wrote (an absolute path).
 - `finished`: last; `status` `ok` / `failed` and the `exit` code. With `run` it ends the build; the program's own output follows on the same streams.
 - `version`: `version`, `edition`, `compiler` (the binary's hash, 12 hex digits, or `null`).
 `test --json` and `tree --json` are not implemented yet.
