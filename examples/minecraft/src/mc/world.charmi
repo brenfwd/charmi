@@ -22,14 +22,12 @@ package mc
 
 import mc.nbt
 import mc.proto.codec
+import mc.proto.codec.MC
 import mc.proto.packets.play.ChunkData
 import mc.proto.packets.play.LightArray
 import mc.proto.packets.play.NoBlockEntity
 import mc.proto.types.NbtBytes
-import mc.proto.types.Prefixed
 import mc.proto.types.ProtoError
-import mc.proto.writer.ListSink
-import mc.proto.writer.Sink
 import mc.version
 import mc.world.anvil
 import std.collections.List
@@ -40,6 +38,7 @@ import std.mem.AllocError
 import std.mem.Allocator
 import std.mem.Box
 import std.str.fmt
+import std.wire.Out
 
 /// Block states in a section.
 pub const SECTION_VOLUME: usize = 4096
@@ -518,12 +517,12 @@ pub const World = linear struct {
 
     /// Appends the payload (ID and fields) of Chunk Data and Update Light
     /// for chunk (x, z) to `out`.
-    pub fn encode_chunk(self: &mut Self, x: i32, z: i32, out: &mut List(u8)) ProtoError!void {
+    pub fn encode_chunk(self: &mut Self, x: i32, z: i32, out: &mut Out) ProtoError!void {
         self.ensure(x, z)?
         let k = chunk_key(x, z)
         let c = self.chunks.get(&k) ?? return Err(ProtoError.OutOfMemory)
         var heights = List(u8).init(self.alloc)
-        var data = List(u8).init(self.alloc)
+        var data = Out.init(self.alloc)
         let r = encode_with(c, x, z, &mut heights, &mut data, out)
         heights.deinit()
         data.deinit()
@@ -542,15 +541,14 @@ fn encode_with(
     x: i32,
     z: i32,
     heights: &mut List(u8),
-    data: &mut List(u8),
-    out: &mut List(u8),
+    data: &mut Out,
+    out: &mut Out,
 ) ProtoError!void {
     heightmap(c, heights)?
-    var ds = ListSink.of(data)
     var si: usize = 0
     while si < c.sections.len() {
         let s = c.sections.get(si) ?? return Err(ProtoError.OutOfRange)
-        put_section(s, &mut ds)?
+        put_section(s, data)?
         si = si +% 1
     }
     let lights: [26]LightArray = [LightArray { data: &FULL_LIGHT }] ** 26
@@ -571,8 +569,7 @@ fn encode_with(
         sky_light: &lights,
         block_light: &no_light,
     }
-    var s = ListSink.of(out)
-    codec.encode_packet(ChunkData, &p, ListSink, &mut s)
+    codec.encode_packet(ChunkData, &p, out)
 }
 
 /// The MOTION_BLOCKING heightmap as network NBT: 256 values of 9 bits,
@@ -603,11 +600,11 @@ pub fn heightmap_longs(c: &Chunk) [37]i64 {
 
 /// One section: its non-air block count, the block states' paletted
 /// container and the biomes' (single-valued plains).
-pub fn put_section(s: &SectionStore, w: &mut ListSink) ProtoError!void {
+pub fn put_section(s: &SectionStore, w: &mut Out) ProtoError!void {
     match s {
         SectionStore.Uniform(v) => {
             let count: i16 = if *v == version.STATE_AIR { 0 } else { 4096 }
-            Sink.put_i16(w, count)?
+            w.fixed("count", i16, MC.endian, count)?
             put_single(w, *v as i32)?
         },
         SectionStore.Full(b) => put_full(b.get(), w)?,
@@ -616,15 +613,15 @@ pub fn put_section(s: &SectionStore, w: &mut ListSink) ProtoError!void {
 }
 
 // A single-valued paletted container: 0 bits, the value, no data.
-fn put_single(w: &mut ListSink, v: i32) ProtoError!void {
-    Sink.put_u8(w, 0)?
-    Sink.put_varint(w, v)?
-    Sink.put_varint(w, 0)
+fn put_single(w: &mut Out, v: i32) ProtoError!void {
+    w.byte(0)?
+    w.varint("value", i32, MC.varint, v)?
+    Ok(w.varint("data", i32, MC.varint, 0)?)
 }
 
 // The block count and the indirect (at most 256 states) or direct
 // container of a full section.
-fn put_full(cells: &[4096]u16, w: &mut ListSink) ProtoError!void {
+fn put_full(cells: &[4096]u16, w: &mut Out) ProtoError!void {
     var palette: [256]u16 = [0u16] ** 256
     var n: usize = 0
     var direct = false
@@ -654,19 +651,19 @@ fn put_full(cells: &[4096]u16, w: &mut ListSink) ProtoError!void {
             }
         }
     }
-    Sink.put_i16(w, count)?
+    w.fixed("count", i16, MC.endian, count)?
     let bits: u8 = if direct {
         version.DIRECT_BITS
     } else {
         let b = version.bits_for((n -% 1).truncate(u32))
         if b < 4 { 4 } else { b }
     }
-    Sink.put_u8(w, bits)?
+    w.byte(bits)?
     if not direct {
-        Sink.put_len(w, n)?
+        w.length("palette", MC, MC.prefix, n, 256)?
         var k: usize = 0
         while k < n and k < 256 {
-            Sink.put_varint(w, palette[k] as i32)?
+            w.varint("value", i32, MC.varint, palette[k] as i32)?
             k = k +% 1
         }
     }
@@ -680,12 +677,12 @@ fn put_packed(
     index: &[4096]u8,
     direct: bool,
     bits: u8,
-    w: &mut ListSink,
+    w: &mut Out,
 ) ProtoError!void {
     let b: Range(u32, 1, 16) = if bits >= 1 and bits <= 15 { bits as u32 } else { 15 }
     let per = 64 / b
     let longs = (4096 + per - 1) / per
-    Sink.put_len(w, longs as usize)?
+    w.length("data", MC, MC.prefix, longs as usize, 4096)?
     var i: usize = 0
     var l: u32 = 0
     while l < longs {
@@ -701,7 +698,7 @@ fn put_packed(
             i = i +% 1
             j = j +% 1
         }
-        Sink.put_u64(w, word)?
+        w.fixed("data", u64, MC.endian, word)?
         l = l +% 1
     }
     Ok()
@@ -709,7 +706,8 @@ fn put_packed(
 
 // -- tests ---------------------------------------------------------------------
 
-import mc.proto.reader.Reader
+import std.wire.In
+import std.wire.packet_id
 import std.testing
 
 test "the flat chunk's layers and a set block" (alloc: Allocator) {
@@ -748,26 +746,24 @@ test "chunk keys pack negative coordinates" {
 }
 
 // Reads one paletted container of blocks; (bits, palette length, longs).
-fn read_container(r: &mut Reader) ProtoError!(u8, usize, usize) {
-    let bits = r.read_u8()?
+fn read_container(r: &mut In, data: []u8) ProtoError!(u8, usize, usize) {
+    let bits = r.byte("bits", data)?
     var pal: usize = 0
     if bits == 0 {
-        let _ = r.read_varint()?
+        let _ = r.varint("value", data, i32, MC.varint)?
         pal = 1
     } else if bits <= 8 {
-        pal = r.read_len(256, ProtoError.TooLarge)?
-        var k: usize = 0
-        while k < pal {
-            let _ = r.read_varint()?
-            k = k +% 1
-        }
+        pal = r.length("palette", data, MC, MC.prefix, 256)?
+        for _ in 0..pal { let _ = r.varint("palette", data, i32, MC.varint)? }
     }
-    let longs = r.read_len(4096, ProtoError.TooLarge)?
-    let _ = r.read_bytes(longs *% 8)?
+    let longs = r.length("data", data, MC, MC.prefix, 4096)?
+    let _ = r.take("data", data, longs *% 8)?
     Ok((bits, pal, longs))
 }
 
-test "a chunk's sections: indirect at 4 bits, single-valued, direct at 15" (alloc: Allocator) {
+// Encodes chunk (0, 0) of a world whose section 22 holds 300 states and
+// checks its sections (one error type: see packets/configuration's tests).
+fn sections_ok(alloc: Allocator) ProtoError!bool {
     var world = World.init(alloc)
     defer world.deinit()
     // 300 different states in section 23 make it direct
@@ -777,43 +773,40 @@ test "a chunk's sections: indirect at 4 bits, single-valued, direct at 15" (allo
         let _ = world.set_block(i % 16, 300 + i / 256, (i / 16) % 16, st)?
         i += 1
     }
-    var out = List(u8).init(alloc)
+    var out = Out.init(alloc)
     defer out.deinit()
     world.encode_chunk(0, 0, &mut out)?
-    var r = Reader.of(out.as_slice())
-    let id = r.read_varint()?
-    testing.expect_eq(i32, ChunkData.ID, id)?
-    testing.expect(r.read_i32()? == 0 and r.read_i32()? == 0)?
-    let (doc, used) = nbt.parse(
-        alloc,
-        out.as_slice().slice(r.position(), out.len()) ?? "",
-        nbt.Form.Network,
-    )?
+    let packet = out.as_slice()
+    var r = In { pos: 0 }
+    var ok = r.varint("id", packet, i32, MC.varint)? == packet_id(ChunkData)
+    ok = ok and r.fixed("x", packet, i32, MC.endian)? == 0 and r.fixed("z", packet, i32, MC.endian)? == 0
+    let (doc, used) = nbt.parse(alloc, packet.slice(r.pos, packet.len) ?? "", nbt.Form.Network)?
     doc.deinit()
-    let _ = r.read_bytes(used)?
-    let n = r.read_len(2097151, ProtoError.TooLarge)?
-    var sec = Reader.of(r.read_bytes(n)?)
-    let c0 = sec.read_i16()?
-    let (b0, p0, l0) = read_container(&mut sec)?
-    testing.expect(c0 == 1024 and b0 == 4 and p0 == 4 and l0 == 256)?
-    let _ = read_container(&mut sec)?
-    var k: usize = 1
+    let _ = r.take("heightmaps", packet, used)?
+    let data = r.bytes("data", packet, MC, MC.prefix, 2097151)?
+    var sec = In { pos: 0 }
+    let c0 = sec.fixed("count", data, i16, MC.endian)?
+    let (b0, p0, l0) = read_container(&mut sec, data)?
+    ok = ok and c0 == 1024 and b0 == 4 and p0 == 4 and l0 == 256
+    let _ = read_container(&mut sec, data)?
     var direct_seen = false
-    while k < 24 {
-        let cnt = sec.read_i16()?
-        let (bits, _, longs) = read_container(&mut sec)?
+    for k in 1usize..24usize {
+        let cnt = sec.fixed("count", data, i16, MC.endian)?
+        let (bits, _, longs) = read_container(&mut sec, data)?
         if k == 22 {
-            testing.expect(cnt == 300 and bits == 15 and longs == 1024)?
+            ok = ok and cnt == 300 and bits == 15 and longs == 1024
             direct_seen = true
         } else {
-            testing.expect(cnt == 0 and bits == 0 and longs == 0)?
+            ok = ok and cnt == 0 and bits == 0 and longs == 0
         }
-        let (bb, _, _) = read_container(&mut sec)?
-        testing.expect(bb == 0)?
-        k = k +% 1
+        let (bb, _, _) = read_container(&mut sec, data)?
+        ok = ok and bb == 0
     }
-    sec.finish()?
-    testing.expect(direct_seen)?
+    Ok(ok and direct_seen and sec.remaining(data) == 0)
+}
+
+test "a chunk's sections: indirect at 4 bits, single-valued, direct at 15" (alloc: Allocator) {
+    testing.expect(sections_ok(alloc)?)?
 }
 
 test "the heightmap holds 37 longs" (alloc: Allocator) {

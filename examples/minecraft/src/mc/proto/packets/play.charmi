@@ -441,65 +441,39 @@ pub const PlayRead = enum {
 // -- tests ---------------------------------------------------------------------
 
 import mc.proto.codec
-import mc.proto.reader.Reader
 import mc.proto.types.ProtoError
-import mc.proto.writer.ArraySink
-import mc.proto.writer.ListSink
-import std.collections.List
 import std.mem
 import std.testing
+import std.wire.packet_id
+import std.wire.Error
+import std.wire.Out
 
-// A Keep Alive encoded while the program is compiled, by the run-time code.
-const KEEP_ALIVE: ([16]u8, usize) = comptime {
-    var s = ArraySink(16).new()
-    match codec.encode_packet(KeepAliveOut, &KeepAliveOut { id: 258 }, ArraySink(16), &mut s) {
-        Ok(_) => (s.buf, s.len),
-        Err(_) => ([0u8] ** 16, 0),
-    }
-}
-
-test "a comptime clientbound packet equals the run-time bytes" {
-    var s = ArraySink(16).new()
-    codec.encode_packet(KeepAliveOut, &KeepAliveOut { id: 258 }, ArraySink(16), &mut s)?
-    let c: []u8 = &KEEP_ALIVE.0
-    testing.expect_eq([]u8, s.bytes(), c.slice(0, KEEP_ALIVE.1) ?? "")?
-    testing.expect_eq(usize, 9, s.len)?
+test "a clientbound packet's bytes" (alloc: mem.Allocator) {
+    var out = Out.init(alloc)
+    defer out.deinit()
+    codec.encode_packet(KeepAliveOut, &KeepAliveOut { id: 258 }, &mut out)?
+    let want: [9]u8 = [0x26, 0, 0, 0, 0, 0, 0, 1, 2]
+    testing.expect_eq(i32, 0x26, packet_id(KeepAliveOut))?
+    testing.expect_eq([]u8, &want, out.as_slice())?
 }
 
 // Encodes `*p`, decodes it through `PlayRead`, encodes the result again:
 // the same bytes (a generic instance per packet type).
 fn round(comptime P: type, p: &P, alloc: mem.Allocator) !bool {
-    var a = List(u8).init(alloc)
+    var a = Out.init(alloc)
     defer a.deinit()
-    var sa = ListSink.of(&mut a)
-    codec.encode(P, p, ListSink, &mut sa)?
-    var b = List(u8).init(alloc)
+    codec.encode_packet(P, p, &mut a)?
+    var b = Out.init(alloc)
     defer b.deinit()
-    var sb = ListSink.of(&mut b)
-    let r = Reader { data: a.as_slice(), pos: 0, alloc: alloc }
-    match codec.dispatch(PlayRead, P.ID, r)? {
-        PlayRead.ConfirmTeleport(x) => codec.encode(ConfirmTeleport, &x, ListSink, &mut sb)?,
-        PlayRead.Command(x) => codec.encode(ChatCommand, &x, ListSink, &mut sb)?,
-        PlayRead.Chat(x) => codec.encode(ChatMessage, &x, ListSink, &mut sb)?,
-        PlayRead.Information(x) => codec.encode(PlayClientInformation, &x, ListSink, &mut sb)?,
-        PlayRead.KeepAlive(x) => codec.encode(KeepAliveIn, &x, ListSink, &mut sb)?,
-        PlayRead.Position(x) => codec.encode(SetPosition, &x, ListSink, &mut sb)?,
-        PlayRead.PositionRotation(x) => codec.encode(SetPositionRotation, &x, ListSink, &mut sb)?,
-        PlayRead.Rotation(x) => codec.encode(SetRotation, &x, ListSink, &mut sb)?,
-        PlayRead.Action(x) => codec.encode(PlayerAction, &x, ListSink, &mut sb)?,
-        PlayRead.HeldItem(x) => codec.encode(SetHeldItem, &x, ListSink, &mut sb)?,
-        PlayRead.UseItemOn(x) => codec.encode(UseItemOn, &x, ListSink, &mut sb)?,
-        PlayRead.Skipped(_) => {},
+    if codec.dispatch(PlayRead, a.as_slice())? is Some(x) {
+        codec.encode_packet(PlayRead, &x, &mut b)?
     }
-    let same = a.as_slice() == b.as_slice() and a.len() > 0
-    Ok(same)
+    Ok(a.as_slice() == b.as_slice() and a.as_slice().len > 1)
 }
 
 test "every handled serverbound play packet decodes and re-encodes" (alloc: mem.Allocator) {
     let pos = Position { x: -5, y: -61, z: 33554431 }
-    let sig: [256]u8 = [7u8] ** 256
-    let ack: [3]u8 = [1, 2, 3]
-    testing.expect(round(ConfirmTeleport, &ConfirmTeleport { id: 300 }, alloc)?)?
+            testing.expect(round(ConfirmTeleport, &ConfirmTeleport { id: 300 }, alloc)?)?
     testing.expect(
         round(ChatCommand, &ChatCommand { command: "help me" }, alloc)?,
     )?
@@ -510,9 +484,9 @@ test "every handled serverbound play packet decodes and re-encodes" (alloc: mem.
                 message: "hé",
                 timestamp: -1,
                 salt: 2,
-                signature: Some(sig),
+                signature: Some([7u8] ** 256),
                 offset: 3,
-                acknowledged: ack,
+                acknowledged: [1, 2, 3],
             },
             alloc,
         )?,
@@ -582,38 +556,31 @@ test "every handled serverbound play packet decodes and re-encodes" (alloc: mem.
 
 test "skipped and unknown play packets" {
     for id in PlayRead.SKIP {
-        let ok = match codec.dispatch(PlayRead, id, Reader.of("anything")) {
-            Ok(PlayRead.Skipped(k)) => k == id,
-            _ => false,
-        }
-        testing.expect(ok)?
+        let one: [1]u8 = [id.truncate(u8)]
+        testing.expect(match codec.dispatch(PlayRead, &one) { Ok(None) => true, _ => false })?
     }
     testing.expect(
-        match codec.dispatch(PlayRead, 0x7F, Reader.of("")) {
+        match codec.dispatch(PlayRead, "\x7f") {
             Err(ProtoError.UnknownPacket(0x7F)) => true,
             _ => false,
         },
     )?
-    // a signature of 255 bytes is truncated, one of 257 trailing
-    let short: [5]u8 = [1, 0x68, 0, 0, 0]
+    // a signature of 255 bytes is truncated
+    let short: [6]u8 = [0x06, 1, 0x68, 0, 0, 0]
     testing.expect(
-        match codec.dispatch(PlayRead, ChatMessage.ID, Reader.of(&short)) {
-            Err(ProtoError.Truncated) => true,
+        match codec.dispatch(PlayRead, &short) {
+            Err(ProtoError.Wire(Error.Truncated(_))) => true,
             _ => false,
         },
     )?
 }
 
-test "a slot: empty, an item, components refused" {
-    var s = ArraySink(16).new()
+test "a slot: empty, an item" (alloc: mem.Allocator) {
+    var out = Out.init(alloc)
+    defer out.deinit()
     let slots: [2]Slot = [Slot.empty(), Slot.of(27, 64)]
-    let c = SetContainerContent {
-        window: 0,
-        state: 0,
-        slots: &slots,
-        carried: Slot.empty()
-    }
-    codec.encode(SetContainerContent, &c, ArraySink(16), &mut s)?
-    let want: [9]u8 = [0, 0, 2, 0, 64, 27, 0, 0, 0]
-    testing.expect_eq([]u8, &want, s.bytes())?
+    let c = SetContainerContent { window: 0, state: 0, slots: &slots, carried: Slot.empty() }
+    codec.encode_packet(SetContainerContent, &c, &mut out)?
+    let want: [10]u8 = [0x13, 0, 0, 2, 0, 64, 27, 0, 0, 0]
+    testing.expect_eq([]u8, &want, out.as_slice())?
 }

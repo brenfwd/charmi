@@ -120,99 +120,78 @@ pub const ConfigIn = enum {
 // -- tests ---------------------------------------------------------------------
 
 import mc.proto.codec
-import mc.proto.reader.Reader
+import mc.proto.codec.MC
 import mc.proto.types.ProtoError
-import mc.proto.writer.ListSink
 import mc.version
-import std.collections.List
 import std.mem
 import std.testing
+import std.wire.packet_id
+import std.wire.Error
+import std.wire.In
+import std.wire.Out
 
-test "Registry Data for the biomes: 64 entries without data, plains at 39" (alloc: mem.Allocator) {
+// Encodes the biomes' Registry Data (64 entries without data) and reads it
+// back: the index of `minecraft:plains`, or None when the bytes are not as
+// expected.  (A helper with one error type: `ProtoError` and std.wire's
+// `Error` share variant names, so one inferred set cannot hold both.)
+fn biomes_plains(alloc: mem.Allocator) ProtoError!?usize {
     let g = version.REGISTRIES[0]
     var es: [64]RegistryEntry = [RegistryEntry { id: Identifier.of("a:b"), data: None }] ** 64
     var k: usize = 0
     while k < g.count and k < 64 {
         es[k] = RegistryEntry {
-            id: Identifier.of(*(version.ENTRIES.get(g.first +% k) ?? return Err(error.Short))),
+            id: Identifier.of(*(version.ENTRIES.get(g.first +% k) ?? return Ok(None))),
             data: None
         }
         k += 1
     }
-    let rd = RegistryData {
-        registry: Identifier.of(g.id),
-        entries: &es
+    let rd = RegistryData { registry: Identifier.of(g.id), entries: &es }
+    var out = Out.init(alloc)
+    defer out.deinit()
+    codec.encode_packet(RegistryData, &rd, &mut out)?
+    let b = out.as_slice()
+    var r = In { pos: 0 }
+    if r.varint("id", b, i32, MC.varint)? != packet_id(RegistryData) { return Ok(None) }
+    if r.str("registry", b, MC, MC.prefix, 32767, .Utf16)? != "minecraft:worldgen/biome" { return Ok(None) }
+    if r.length("entries", b, MC, MC.prefix, 4096)? != 64 { return Ok(None) }
+    var plains: ?usize = None
+    for i in 0usize..64usize {
+        if r.str("id", b, MC, MC.prefix, 32767, .Utf16)? == "minecraft:plains" { plains = Some(i) }
+        if r.boolean("data", b, MC.bools)? { return Ok(None) }
     }
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
-    var s = ListSink.of(&mut out)
-    codec.encode_packet(RegistryData, &rd, ListSink, &mut s)?
-    var r = Reader.of(out.as_slice())
-    testing.expect_eq(i32, RegistryData.ID, r.read_varint()?)?
-    testing.expect_eq([]u8, "minecraft:worldgen/biome", r.read_string(32767)?)?
-    testing.expect_eq(usize, 64, r.read_len(4096, ProtoError.TooLarge)?)?
-    var i: usize = 0
-    var plains: usize = 99
-    while i < 64 {
-        let name = r.read_string(32767)?
-        if name == "minecraft:plains" { plains = i }
-        testing.expect(not r.read_bool()?)?
-        i += 1
-    }
-    r.finish()?
-    out.deinit()
-    testing.expect_eq(usize, 39, plains)?
+    if r.remaining(b) != 0 { return Ok(None) }
+    Ok(plains)
+}
+
+test "Registry Data for the biomes: 64 entries without data, plains at 39" (alloc: mem.Allocator) {
+    testing.expect(biomes_plains(alloc)? == Some(39))?
 }
 
 test "the configuration packets the client sends" {
     // Client Information: "en_us", view 12, chat 0, colors, skin 127, right hand, no filtering, listed
-    let ci: [14]u8 = [5, 101, 110, 95, 117, 115, 12, 0, 1, 127, 1, 0, 1, 99]
+    let ci: [15]u8 = [0x00, 5, 101, 110, 95, 117, 115, 12, 0, 1, 127, 1, 0, 1, 99]
     testing.expect(
-        match codec.dispatch(ConfigIn, ClientInformation.ID, Reader.of(&ci)) {
-            Err(ProtoError.TrailingBytes) => true,
+        match codec.dispatch(ConfigIn, &ci) {
+            Err(ProtoError.Wire(Error.TrailingBytes(_))) => true,
             _ => false,
         },
     )?
     let c: []u8 = &ci
-    match codec.dispatch(ConfigIn, ClientInformation.ID, Reader.of(c.slice(0, 13) ?? c))? {
-        ConfigIn.Information(x) => testing.expect(x.view_distance == 12 and x.main_hand.v == 1)?,
+    match codec.dispatch(ConfigIn, c.slice(0, 14) ?? c)? {
+        Some(ConfigIn.Information(x)) => testing.expect(x.view_distance == 12 and x.main_hand == 1)?,
         _ => return Err(error.Wrong),
     }
     // the brand: the rest of the payload is its data
-    let brand: [23]u8 = [
-        15,
-        109,
-        105,
-        110,
-        101,
-        99,
-        114,
-        97,
-        102,
-        116,
-        58,
-        98,
-        114,
-        97,
-        110,
-        100,
-        7,
-        118,
-        97,
-        110,
-        105,
-        108,
-        108,
-    ]
-    match codec.dispatch(ConfigIn, PluginMessage.ID, Reader.of(&brand))? {
-        ConfigIn.Plugin(p) => testing.expect(p.data.bytes.len == 7)?,
+    match codec.dispatch(ConfigIn, "\x02\x0fminecraft:brand\x07vanilla")? {
+        Some(ConfigIn.Plugin(p)) => testing.expect(p.data.len == 8)?,
         _ => return Err(error.Wrong),
     }
-    match codec.dispatch(ConfigIn, FinishAck.ID, Reader.of(""))? {
-        ConfigIn.Finished(_) => {},
+    match codec.dispatch(ConfigIn, "\x03")? {
+        Some(ConfigIn.Finished(_)) => {},
         _ => return Err(error.Wrong),
     }
     for id in ConfigIn.SKIP {
-        testing.expect(codec.dispatch(ConfigIn, id, Reader.of("x")).is_ok())?
+        let one: [2]u8 = [id.truncate(u8), 0x78]
+        testing.expect(match codec.dispatch(ConfigIn, &one) { Ok(None) => true, _ => false })?
     }
 }
