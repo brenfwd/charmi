@@ -772,3 +772,18 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
+
+## 12e workspaces (D-2034..D-2037) left open (2026-11-11)
+
+- **Prune a workspace lock**: a member's resolution keeps the lock entries it did not reach (D-2035), so an entry no
+  member needs stays until a whole-workspace resolve; 12g's MVS resolves every member in one pass and should write
+  the exact union (owner: 12g).
+- **One compile of a shared dependency**: two members that use one path dependency each compile it inside their own
+  whole-program compile (12a caches whole compiles); per-module entries are 12b's (owner: 12b).
+- **`charmi fetch` / `update` at a virtual root** resolve only the root manifest (no dependencies), so they do not
+  refresh the members' entries; with 12g's whole-workspace resolve they should resolve every member (owner: 12g).
+- **`check` of a library member** is skipped by `build` / `check` of several members (it needs an entry module);
+  `charmi check` of a library should check its modules as `test --no-run` does (owner: 12i's test additions).
+- **The language server** finds a member's lock through project.lock_dir; go-to-definition across members works as
+  for any path dependency, but there is no test of it yet (owner: 12e follow-up).
+

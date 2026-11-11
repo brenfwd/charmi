@@ -2941,6 +2941,23 @@ that were not given (`level_given`, `debug_given`, `static_given`, `profile_leak
 cache see only flags; `profile_of` names `target/<profile>/`, the `Finished` line and the `--json` events.
 `tree --json` (D-2026) is pkgcmd.tree's `json` mode: package_event / package_event_rest per node.
 
+Workspaces (D-2034..D-2037): project.read_workspace_table reads `[workspace] members` / `exclude` into
+`Manifest.ws_members` / `ws_exclude` (`is_workspace`); a dependency's table is skipped.  project.read_manifest of a
+root manifest (not a dependency's) sets `Manifest.workspace`: its own directory for a root, else
+project.find_workspace (workspace_above: walk up to the first `charmi.toml` with `[workspace]`, parse just that table
+with workspace_patterns, match the package's path with member_matches / glob_segment; the reads go through
+inputs.isfile / read_text so the build cache's input log sees them).  project.lock_dir (workspace ?? dir) is where
+deps.charmi reads and writes `charmi.lock` (lockdir; path sources relative to it; keep_other_entries keeps the other
+members' entries), where cli.target_path puts `target/`, and what driver.build_inputs and the language server list.
+workspace.charmi turns a start directory into a `Workspace` (load: the root, the members in order, `here`; D004 /
+D008 for bad members; a package on its own is a workspace of one) and answers `find`, `unknown_package` and
+`is_program`.  cli.run_members (build / run / check / test without FILE) keeps today's path (one_member on ".")
+unless `-p` / `--workspace` / `--exclude` were given or it runs at a virtual root, then runs run_package (start
+directory = the member's) or cmd_test (the member's directory as `test DIR`) per member on diagnostics of its own,
+with the test summary at the end.  cli.apply_profile reads the root manifest's profiles for a member.  pkgcmd.tree
+loops tree_of over the selected members; pkgcmd.clean removes the root's `target/` (clean_members for `-p`).
+scaffold.join_workspace appends a new package to the first `[workspace]` above with manifest_edit.add_member.
+
 ## Driver and CLI
 
 ```

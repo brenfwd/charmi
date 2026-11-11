@@ -1,0 +1,221 @@
+"""Workspaces (phase 12e, D-2034..D-2037) from the outside: a root charmi.toml
+with ``[workspace] members``, one ``charmi.lock`` and one ``target/`` at the
+root, ``-p`` / ``--workspace`` / ``--exclude``, ``charmi new`` adding a member,
+``tree`` and ``clean`` across the members, profiles from the root, and the
+errors (exact text).  A single package is unchanged (test_charmi_cmd covers it
+byte for byte; here: no lock or ``target/`` moves and no new output).
+
+    uv run python -m unittest tests.charmc.test_workspace   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests.charmc.test_charmi_cmd import CharmiTest  # noqa: E402
+
+
+class WorkspaceTest(CharmiTest):
+    def write(self, rel: str, text: str) -> None:
+        path = os.path.join(self.work, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def exists(self, *parts: str) -> bool:
+        return os.path.exists(os.path.join(self.work, *parts))
+
+    def make_workspace(self) -> None:
+        """crates/app (a program using crates/util), crates/util (a library),
+        tools/lint (a program, added by `charmi new`)."""
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        for args in (("new", "crates/app"), ("new", "--lib", "crates/util")):
+            r = self.charmi(*args, "--vcs", "none")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.charmi("add", "../util", cwd=os.path.join(self.work, "crates", "app"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main = self.read("crates", "app", "src", "main.charmi")
+        self.write("crates/app/src/main.charmi", main.replace(
+            "pub fn main(env: Env) !void {", "import util\n\npub fn main(env: Env) !void {"))
+
+
+class LayoutTests(WorkspaceTest):
+    def test_new_adds_a_member(self) -> None:
+        self.make_workspace()
+        # a glob covers crates/*: nothing written
+        self.assertEqual(self.read("charmi.toml"), '[workspace]\nmembers = ["crates/*"]\n')
+        r = self.charmi("new", "tools/lint", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "     Created program package `lint` in tools/lint/\n"
+                                   "       Added tools/lint to `[workspace] members` in charmi.toml\n"
+                                   "        Next: cd tools/lint && charmi run\n")
+        self.assertEqual(self.read("charmi.toml"), '[workspace]\nmembers = ["crates/*", "tools/lint"]\n')
+
+    def test_one_lock_one_target(self) -> None:
+        self.make_workspace()
+        self.charmi("new", "tools/lint", "--vcs", "none")
+        r = self.charmi("build")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Skipping util (a library: `charmi test` checks it)", r.stderr)
+        self.assertTrue(self.exists("target", "dev", "app"))
+        self.assertTrue(self.exists("target", "dev", "lint"))
+        self.assertFalse(self.exists("crates", "app", "target"))
+        self.assertTrue(self.exists("charmi.lock"))
+        self.assertFalse(self.exists("crates", "app", "charmi.lock"))
+        lock = self.read("charmi.lock")
+        self.assertIn('name = "util"', lock)
+        self.assertIn('source = "path+crates/util"', lock)
+        # a member built from its own directory uses the root's target/ and lock
+        os.remove(os.path.join(self.work, "target", "dev", "app"))
+        app = os.path.join(self.work, "crates", "app")
+        r = self.charmi("run", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "Hello, world!\n")
+        self.assertTrue(self.exists("target", "dev", "app"))
+        self.assertFalse(self.exists("crates", "app", "target"))
+        self.assertFalse(self.exists("crates", "app", "charmi.lock"))
+        self.assertEqual(self.read("charmi.lock"), lock)
+
+    def test_select(self) -> None:
+        self.make_workspace()
+        self.charmi("new", "tools/lint", "--vcs", "none")
+        r = self.charmi("run", "-p", "app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "Hello, world!\n")
+        r = self.charmi("run")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: `run` runs one package, and 3 are selected: app, util, lint\n"
+                                   "  = help: pick one: `charmi run -p NAME`\n")
+        r = self.charmi("build", "-p", "nope")
+        self.assertEqual(r.returncode, 1)
+        real = os.path.realpath(self.work)
+        self.assertEqual(r.stderr, f"error: package `nope` is not a member of the workspace at {real}\n"
+                                   "  = help: members are: app, util, lint; add it to `[workspace] members`\n")
+        r = self.charmi("build", "--workspace", "--exclude", "app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.exists("target", "dev", "lint"))
+        self.assertFalse(self.exists("target", "dev", "app"))
+        r = self.charmi("build", "-p", "app", "src/main.charmi")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`-p`, `--workspace` and `--exclude` select packages: give them without a FILE", r.stderr)
+        # -p from inside a member picks another member
+        r = self.charmi("check", "-p", "lint", cwd=os.path.join(self.work, "crates", "app"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_test_summary(self) -> None:
+        self.make_workspace()
+        r = self.charmi("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stderr.endswith("test summary (2 packages):\n"
+                                          "  ok      app (crates/app)\n"
+                                          "  ok      util (crates/util)\n"), r.stderr)
+        self.write("crates/util/src/util.charmi", self.read("crates", "util", "src", "util.charmi")
+                   .replace("testing.expect_eq(u32, 5,", "testing.expect_eq(u32, 6,"))
+        r = self.charmi("test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
+
+    def test_tree_and_clean(self) -> None:
+        self.make_workspace()
+        self.charmi("new", "tools/lint", "--vcs", "none")
+        r = self.charmi("tree")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "app\n└── util (crates/util)\n\nutil\n\nlint\n")
+        r = self.charmi("tree", "-p", "lint")
+        self.assertEqual(r.stdout, "lint\n")
+        self.assertEqual(self.charmi("build").returncode, 0)
+        r = self.charmi("clean", "-p", "app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.exists("target", "dev", "app"))
+        self.assertTrue(self.exists("target", "dev", "lint"))
+        r = self.charmi("clean", cwd=os.path.join(self.work, "tools", "lint"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.exists("target"))
+
+    def test_profiles_from_the_root(self) -> None:
+        self.make_workspace()
+        with open(os.path.join(self.work, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write('\n[profile.fast]\ninherits = "release"\n')
+        app = os.path.join(self.work, "crates", "app")
+        r = self.charmi("build", "--profile", "fast", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.exists("target", "fast", "app"))
+        with open(os.path.join(app, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write('\n[profile.mine]\ninherits = "dev"\n')
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the `[profile.*]` tables of a workspace member are ignored", r.stderr)
+
+
+class ErrorTests(WorkspaceTest):
+    def test_missing_member(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["app"]\n')
+        r = self.charmi("build")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D008]: workspace member `app` does not exist", r.stderr)
+        self.assertIn("= help: make it a package (`charmi new app`), or remove it from `[workspace] members`"
+                      " in `charmi.toml`", r.stderr)
+
+    def test_duplicate_names_and_entries(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["a", "b"]\n')
+        self.write("a/charmi.toml", '[package]\nname = "x"\n')
+        self.write("b/charmi.toml", '[package]\nname = "x"\n')
+        r = self.charmi("build")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D004]: two workspace members are named `x`: `a` and `b`", r.stderr)
+        self.write("charmi.toml", '[workspace]\nmembers = ["a", "a"]\n')
+        r = self.charmi("build")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D004]: `a` is listed twice in `[workspace] members`", r.stderr)
+
+    def test_nested_workspace_and_no_name(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["a", "b"]\n')
+        self.write("a/charmi.toml", '[package]\nname = "a"\n\n[workspace]\nmembers = []\n')
+        self.write("b/charmi.toml", '[package]\nversion = "1.0.0"\n')
+        r = self.charmi("build")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D004]: workspace member `a` is a workspace root itself", r.stderr)
+        self.assertIn("a member cannot be a workspace root", r.stderr)
+        self.assertIn("error[D008]: workspace member `b` has no `[package] name`", r.stderr)
+
+    def test_bad_members_value(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = "crates"\n')
+        r = self.charmi("build")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`workspace.members` in `charmi.toml` must be a list of directory names", r.stderr)
+        self.assertIn('write e.g. `members = ["crates/*"]`', r.stderr)
+
+
+class SinglePackageTests(WorkspaceTest):
+    def test_unlisted_package_is_on_its_own(self) -> None:
+        # a package below a workspace root that does not list it keeps its own lock and target/
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/old"]\n')
+        r = self.charmi("new", "crates/old", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Added", r.stderr)
+        r = self.charmi("build", cwd=os.path.join(self.work, "crates", "old"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.exists("crates", "old", "target", "dev", "old"))
+        self.assertFalse(self.exists("target"))
+
+    def test_p_on_a_single_package(self) -> None:
+        r = self.charmi("new", "kv", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kv = os.path.join(self.work, "kv")
+        r = self.charmi("build", "-p", "kv", cwd=kv)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.exists("kv", "target", "dev", "kv"))
+        r = self.charmi("build", "-p", "other", cwd=kv)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: package `other` is not this package (`kv`)\n"
+                                   "  = help: to work on several packages together, make a workspace: "
+                                   "`[workspace] members = [\"crates/*\"]` in the root charmi.toml\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

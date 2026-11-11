@@ -855,6 +855,21 @@ charmi clean                            # removes target/ (--cache: the build ca
 ```
 `add` and `remove` lock at once (as `charmi fetch`); if the dependency cannot be fetched, charmi.toml is put back as it was. A dependency is always named by its own `[package] name` (path or git), whatever the directory or repository is called. There is no package registry yet: give a path or a git URL. Then `import util` / `import http.client` in the code. A library made by `charmi new util --lib` (no `version`) is version 0.0.0.
 
+**Workspaces** (D-2034): several packages, one `charmi.lock`, one `target/`, one set of profiles. The root charmi.toml needs one table; `charmi new` inside it adds members:
+```
+mkdir mono && cd mono && printf '[workspace]\nmembers = ["crates/*"]\n' > charmi.toml
+charmi new crates/app && charmi new crates/util --lib    # a glob covers both: nothing else to edit
+charmi new tools/lint                                     # Added tools/lint to `[workspace] members` in charmi.toml
+cd crates/app && charmi add ../util && cd ../..          # util = { path = "../util" } in app's charmi.toml
+charmi build                    # every program member -> target/dev/app, target/dev/lint (libraries are skipped)
+charmi run -p app               # one member; `charmi run` at the root with several programs is an error naming them
+charmi test                     # every member's tests, then a summary naming any failing member
+charmi build --workspace --exclude lint
+charmi tree                     # each member as a root;  charmi tree -p app
+charmi clean -p app             # only app's outputs; plain `charmi clean` (from anywhere inside) removes target/
+```
+Inside `crates/app`, `charmi run` works on app alone and still uses the root's lock, `target/` and `[profile.*]` (a member's own `[profile.*]` is ignored with a note). The root may also have a `[package]`. `exclude = ["crates/old"]` leaves a directory out; a package the root does not list keeps its own lock and `target/`. `--json` adds `{"type":"member","name":"app","dir":"crates/app"}` before each member's events.
+
 **What it prints** (D-2023): on a terminal, Cargo-style status lines on stderr: `Compiling kv v0.1.0` (the version when charmi.toml has one; not printed on a build-cache hit), then `Finished dev [-O0] target/dev/kv in 1.24s` (`build`; the profile and its flags: `Finished bench [-O3 -g] target/bench/kv`), `Finished dev [-O0] in 0.13s` and `Running kv` (`run`), `Finished check in 0.12s` (`check`). `test` prints its own per-test lines and summary instead. Piped (scripts, tests, CI) there are none, so the output is the same hit or miss; `-v` / `--verbose` shows them anyway, `-q` / `--quiet` never. A usage error is three lines: the error, the command's usage line, ``run `charmi help build` for its options``. The caches are below `~/.cache/charmi/` (`charmi cache dir`; the package cache is `pkg/`).
 
 **Machine-readable output** (`--json` on `build`, `check`, `run`, `test`, `tree`, and `charmi --version --json`): NDJSON on stdout, one object per line, each with `"type"`; the human text and the status lines are not printed:
