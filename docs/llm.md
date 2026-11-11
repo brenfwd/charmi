@@ -718,7 +718,7 @@ test "list" (alloc: Allocator) {
 - **No-panic proofs:** `s += x` in a loop and `xs[xs.len - 1]` fail. `xs.get(i) ?? 0` is T001 (`get` gives `?&T`): write `*(xs.get(i) ?? &zero)` or `match`.
 - **Linear values:** a `?` while one is live is L001 (put `defer x.deinit()` right after creating it); `env.finish()` while a container or stream is alive is L008; a consuming call inside `and`/`or` is L003.
 - **Collections/defaults:** `List(Linear).push`/`.deinit` is C011; a default method called on a concrete type is N004 (write `io.Writer.write_all(&mut bw, ..)`).
-- **Operators:** structs and enums *with payloads* have no `==` (T007: test a variant with `e is .V(_)`, compare fields, or write an `eql`); enums without payloads, `?T`, slices and arrays do (`o == Op.Add`, `x == Some(3)`, `s == "fn"`); `??` on `E!T` is T028; `not a == b` is `(not a) == b` (T001/T007): write `a != b` or `not (a == b)`; `x /= 2` is S001.
+- **Operators:** structs and enums *with payloads* have no `==` (T007: test a variant with `e is .V(_)`, compare fields, or write an `eql`); enums without payloads, `?T`, slices and arrays do (`o == Op.Add`, `x == Some(3)`, `s == "fn"`); `??` on `E!T` is T028; `not a == b` is `(not a) == b` (one T001 whose help names the fix): write `a != b` or `not (a == b)`; `&[Some(1), None]` takes its element type from an expected `[]?u32`; `x /= 2` is S001.
 - A bare `E!T` statement is W001 (a warning). Write `?` or `_ = e`.
 
 ## 12. Not yet implemented (do not use; absent std modules are N009)

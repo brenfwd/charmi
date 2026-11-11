@@ -274,8 +274,6 @@ S007 for `is` chained with a comparison.  Recorded, not fixed:
 * A hand-back closure bound by a pattern (`Err((_, f)) => f()`) cannot be called when it mutates its captures (T006); `var g = f; g()` stays in
   examples/minecraft (9 sites).  A `var` binding in patterns (`Err((_, var f))`) would remove it.
 
-- 11h review: `not a == b` is `(not a) == b` with T001 and no help naming `a != b` / `not (a == b)` (llm.md documents it); `x == &[Some(1), None]` (an `&[..]` literal of options on the right of `==`) is T018 because the left slice type is not used as the literal's expected type: write a typed array.
-
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
 - An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14
