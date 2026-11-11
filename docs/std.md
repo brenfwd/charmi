@@ -322,6 +322,10 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
   `heap.page()` moves into `thread.spawn` closures: encode a message once,
   `clone()` it per receiver, and each receiver releases its handle.
+  Threads of a `thread.Scope` and fibers can borrow `&x` instead; a
+  `Shared` is for detached threads and values that outlive their maker.
+  A failed spawn hands the closure (and the handle in it) back:
+  `Err((_, f)) => { let _ = f() }` runs the work inline, releasing it.
 
   ```charmi
   let msg = Shared(List(u8)).new(heap.page(), encoded)?
@@ -331,7 +335,10 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
       let n = mine.get().len()
       mine.deinit()
       n
-  }) { .. }
+  }) {
+      Ok(j) => { let _ = j.join() },
+      Err((_, f)) => { let _ = f() },
+  }
   msg.deinit()
   ```
 
