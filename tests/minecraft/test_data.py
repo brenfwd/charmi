@@ -202,7 +202,7 @@ class TablesTest(unittest.TestCase):
         handled = set()
         with open(os.path.join(SRC, "mc", "proto", "packets", "play.charmi"), encoding="utf-8") as f:
             text = f.read()
-        for c in re.findall(r"pub const ID: i32 = ids\.(PLAY_SB_\w+)", text):
+        for c in re.findall(r"^@packet\(ids\.(PLAY_SB_\w+)\)", text, re.M):
             handled.add(c)
         with open(IDS, encoding="utf-8") as f:
             ids = f.read()
@@ -220,7 +220,7 @@ class VersionNumbersTest(unittest.TestCase):
                 rel = os.path.relpath(path, SRC)
                 for i, line in enumerate(code_lines(path), 1):
                     if rel != os.path.join("mc", "proto", "ids.charmi"):
-                        self.assertNotRegex(line, r"pub const ID: i32 = [-0-9]", f"{rel}:{i}: an ID outside ids.charmi")
+                        self.assertNotRegex(line, r"@packet\(\s*[-0-9]", f"{rel}:{i}: an ID outside ids.charmi")
                     if rel != os.path.join("mc", "version.charmi"):
                         self.assertNotRegex(line, r"\b(767|3955|26684|1333)\b",
                                             f"{rel}:{i}: a version number outside version.charmi")

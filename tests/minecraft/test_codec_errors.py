@@ -1,9 +1,9 @@
-"""The comptime codec's compile-time errors (examples/minecraft's
-mc.proto.codec, decisions D-403): a packet field with no wire form, a packet
-type that reaches itself, and a dispatch enum naming a packet of another
-state are each one C011 naming the struct and the field (no cascade, no
-internal names), checked by compiling small programs against the package's
-source root (`-I`)."""
+"""The packet codec's compile-time errors (examples/minecraft's
+mc.proto.codec on std.wire, decisions D-403, D-1767): a packet field with no
+wire form, a packet type that reaches itself, a dispatch enum carrying a
+struct that is no packet, and two packets with one id are each a C011 naming
+the struct and the field (no cascade, no internal names), checked by
+compiling small programs against the package's source root (`-I`)."""
 
 import os
 import re
@@ -18,10 +18,11 @@ SRC = os.path.join(ROOT, "examples", "minecraft", "src")
 
 PRELUDE = """\
 import mc.proto.codec
-import mc.proto.writer.ArraySink
-import mc.proto.reader.Reader
-import mc.proto.types.ProtoState
-import mc.proto.types.VarInt
+import mc.proto.types.ProtoError
+import std.wire.Out
+import std.wire.packet
+import std.wire.wire
+import std.heap
 """
 
 
@@ -43,15 +44,85 @@ def check(body):
 class CodecErrorTest(unittest.TestCase):
     def test_a_field_with_no_wire_form(self):
         rc, errors, text = check("""
+@packet(0x01)
 const Bad = struct {
-    pub ok: VarInt,
+    @wire(.Varint) pub ok: i32,
     pub p: *u8,
 }
 
 pub fn main() i32 {
-    var s = ArraySink(8).new()
-    let b = Bad { ok: VarInt.of(1), p: "x".ptr }
-    match codec.encode(Bad, &b, ArraySink(8), &mut s) {
+    var out = Out.init(heap.page())
+    let b = Bad { ok: 1, p: "x".ptr }
+    let r = codec.encode_packet(Bad, &b, &mut out)
+    out.deinit()
+    if r.is_ok() { 0 } else { 1 }
+}
+""")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(errors), 1, text)
+        self.assertIn("C011", errors[0])
+        self.assertIn("`Bad.p` is a `*u8`, which has no wire form", text)
+        self.assertNotIn("$", errors[0])
+
+    def test_a_recursive_packet_type(self):
+        rc, errors, text = check("""
+@packet(0x01)
+const Node = struct {
+    @wire(.List, max = 4) pub kids: []Node,
+}
+
+pub fn main() i32 {
+    var out = Out.init(heap.page())
+    let n = Node { kids: &[] }
+    let r = codec.encode_packet(Node, &n, &mut out)
+    out.deinit()
+    if r.is_ok() { 0 } else { 1 }
+}
+""")
+        self.assertNotEqual(rc, 0)
+        self.assertGreaterEqual(len(errors), 1, text)
+        # std.wire stops at the instantiation limit (no hang, no run-time
+        # recursion); a "recursive packet type" message is a std.wire
+        # follow-up (docs/backlog.md).
+        self.assertIn("exceeds the limit of 128 nested instantiations", text)
+        self.assertIn("Node.kids[]", text)
+
+    def test_a_dispatch_of_a_struct_that_is_no_packet(self):
+        rc, errors, text = check("""
+const NotAPacket = struct { pub x: u8 }
+
+const Wrong = enum {
+    Thing(NotAPacket),
+
+    pub const SKIP: [0]i32 = []
+}
+
+pub fn main() i32 {
+    match codec.dispatch(Wrong, "\\x01") {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+""")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(errors), 1, text)
+        self.assertIn("`Wrong.Thing` carries a `NotAPacket`, which has no `@packet(id)`", text)
+
+    def test_two_packets_with_one_id(self):
+        rc, errors, text = check("""
+import mc.proto.packets.status.PingRequest
+import mc.proto.packets.login.LoginAcknowledged
+
+const Wrong = enum {
+    Ping(PingRequest),
+    Ack(LoginAcknowledged),
+    Ping2(PingRequest),
+
+    pub const SKIP: [0]i32 = []
+}
+
+pub fn main() i32 {
+    match codec.dispatch(Wrong, "\\x01") {
         Ok(_) => 0,
         Err(_) => 1,
     }
@@ -60,50 +131,7 @@ pub fn main() i32 {
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
         self.assertIn("C011", errors[0])
-        self.assertIn("the field `Bad.p` has type `*u8`, which has no wire form", text)
-        self.assertNotIn("$", errors[0])
-
-    def test_a_recursive_packet_type(self):
-        rc, errors, text = check("""
-const Node = struct {
-    pub kids: mc.proto.types.Prefixed(Node, 4),
-}
-
-pub fn main() i32 {
-    var s = ArraySink(8).new()
-    let n = Node { kids: mc.proto.types.Prefixed(Node, 4).of(&[]) }
-    match codec.encode(Node, &n, ArraySink(8), &mut s) {
-        Ok(_) => 0,
-        Err(_) => 1,
-    }
-}
-""".replace("mc.proto.types.Prefixed", "Prefixed").replace("const Node", "import mc.proto.types.Prefixed\n\nconst Node"))
-        self.assertNotEqual(rc, 0)
-        self.assertGreaterEqual(len(errors), 1, text)
-        self.assertIn("recursive packet type `Node` at `Node.kids[]`", text)
-
-    def test_a_dispatch_of_another_states_packet(self):
-        rc, errors, text = check("""
-import mc.proto.packets.status.PingRequest
-
-const Wrong = enum {
-    Ping(PingRequest),
-    Skipped(i32),
-
-    pub const STATE: ProtoState = ProtoState.Login
-    pub const SKIP: [0]i32 = []
-}
-
-pub fn main() i32 {
-    match codec.dispatch(Wrong, 1, Reader.of("")) {
-        Ok(_) => 0,
-        Err(_) => 1,
-    }
-}
-""")
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(len(errors), 1, text)
-        self.assertIn("`mc.proto.packets.status.PingRequest` is not a serverbound packet of the state of `Wrong`", text)
+        self.assertIn("in `Wrong` both have packet id 1", text)
 
 
 if __name__ == "__main__":
