@@ -111,3 +111,37 @@ not only correct.  A slice that adds or changes one is not done until:
 - **Reviewed for ergonomics.**  Slice reviews include an ergonomics reviewer who writes a small program with the
   feature from the docs alone and reports friction; friction findings are fixed or recorded in docs/backlog.md
   with a reason.
+
+## Working as a lane agent (user, 2026-11-11)
+
+Many agents work in parallel, each in its own worktree, and land through a shared gate.  These rules come from
+reading their transcripts: the long-running lanes spent 85-97% of their wall time blocked in a shell command.
+
+- **Time box: 2 hours of wall time per agent.**  Plan so a landable unit is done well inside it.  When it is ready:
+  commit, rebase, run the cheap checks, queue the gate (the coordinator's gate script lands it), write the lane's
+  `scratch/STATE.md` (what is queued, what is left, the exact next steps), report, and end.  A gate failure goes to a
+  fresh, short agent with the failure and STATE.md.
+- **Never wait in the shell** on a gate, another lane or master (`until grep ...; do sleep ...; done`, loops of
+  `git fetch` waiting for master to move).  Run your own long build in the background and keep working, or end your
+  turn and carry on when it finishes.  A foreground command over 5 minutes is a smell.  But do not over-correct:
+  ending after every small step and leaving the rest "for the next agent" is also wrong.  End when the work is
+  queued, done, or blocked on someone else.
+- **Inner loop for charmc work: no chain build per edit.**  `tests/charmc/build.py` rebuilds HEAD through every seed
+  link (minutes).  Use `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi` for compile errors
+  (seconds), and one -O0 compile of your tree with your previous build for a binary to test
+  (`cd charmc && $PREV build src/main.charmi -O0 -o ../build/dev/charmc $(uv run python tools/llvm_config.py --link
+  static)` inside the memory cap and `charmc-slot`), then `export CHARMC=$PWD/build/dev/charmc` so the tests use it
+  (tests/compiler.py).  The chain build is the gate's job.
+- **Kill only processes you started** (record their PIDs).  Never `pkill -f <pattern>`: a broad pattern kills other
+  lanes' work and the coordinator's own shell.  Never kill a gate you do not own.
+- **Never amend or edit a worktree whose gate is queued or running**: it voids the gate.
+- **Save expensive output to a file once** (`> log 2>&1`) and grep the file, instead of re-running the command to see
+  another part of it.
+- **Compiler bugs you find are yours to fix** in your lane, with a regression test, unless the bug is pervasive (many
+  sites or a redesign): then a minimal repro in tests/backlog/ and docs/backlog.md, and the coordinator gives it a
+  fresh agent.  "Recorded in the backlog" is not an outcome for a bug.  A design limitation that a planned slice owns
+  is not a bug, but name the slice.
+- **Readable code.**  Never copy a function to make a variant (a target, a mode): extract the shared part and call it
+  from both.  Name magic indices and slots (an enum or constants, the layout checked in one place).  No throwaway names
+  (`s3`, `z5`) for values that mean something; when a two-line pattern repeats, write the helper.  Reviewers report an
+  unreadable function as a finding, like a bug.
