@@ -203,15 +203,15 @@ class PathGraphTests(TmpCase):
         self.assertEqual(codes(diags), [("D008", 6)])
         self.assertIn("is the package `other`", diags.items[0].message)
 
-    def test_missing_name_or_version(self):
+    def test_missing_name_or_unversioned(self):
         self.write({**app('u = { path = "../u" }\n'), "u/charmi.toml": pkg_toml(None), "u/src/u.charmi": ""})
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("D008", 6)])
         self.assertIn("`[package] name`", diags.items[0].message)
+        # no version: 0.0.0 (what `charmi new --lib` makes, D-2020)
         self.write({"u/charmi.toml": pkg_toml("u", None)})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
-        self.assertIn("`[package] version`", diags.items[0].message)
+        self.assertEqual(codes(diags), [])
         self.write({"u/charmi.toml": pkg_toml("u", "one")})
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("D008", 6)])

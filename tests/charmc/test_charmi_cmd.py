@@ -7,7 +7,10 @@ drives the binary in a fresh temporary directory with a private
   package with no other step;
 * ``build`` in a package writes ``target/<profile>/<name>`` beside charmi.toml;
 * ``charmi`` / ``help`` / ``help CMD`` / ``--version``; an unknown command;
-* ``[package] edition``.
+* ``[package] edition``;
+* ``add`` / ``remove`` (path and git dependencies, the manifest kept byte for
+  byte around the entry, put back when the fetch fails), ``tree``, ``update``'s
+  report, ``clean`` (part 2, D-2020 / D-2021).
 
     uv run python -m unittest tests.charmc.test_charmi_cmd   (CHARMC=path overrides the binary)
 """
@@ -26,6 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests import compiler as _compiler  # noqa: E402
+from tests import gitrepo  # noqa: E402
 
 TIMEOUT = 300.0
 
@@ -227,6 +231,160 @@ class EditionTests(CharmiTest):
         self.assertIn("names no edition this charmi knows: `2030`", r.stderr)
         r = self.charmi("check", cwd=self.package("2030"))
         self.assertIn('write `edition = "2026"`, or leave the key out', r.stderr)
+
+
+class PackageCommandTests(CharmiTest):
+    """add, remove, tree, update, clean (D-2020, D-2021)."""
+
+    def tearDown(self) -> None:
+        gitrepo.rmtree_force(self.tmp)  # the package cache is read-only
+
+    def write(self, rel: str, text: str) -> None:
+        full = os.path.join(self.work, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    def app(self, manifest: str = '[package]\nname = "app"\n') -> str:
+        self.write("app/charmi.toml", manifest)
+        self.write("app/src/main.charmi", "pub fn main() i32 { 0 }\n")
+        return os.path.join(self.work, "app")
+
+    def test_add_path_tree_remove(self) -> None:
+        self.assertEqual(self.charmi("new", "util", "--lib", "--vcs", "none").returncode, 0)
+        original = '[package]\nname = "app"   # the app\n\n# what it needs\n[dependencies]\n'
+        app = self.app(original)
+        self.write("app/src/main.charmi",
+                   "import util\npub fn main() i32 { if util.add(2, 3) == Some(5) { 0 } else { 1 } }\n")
+        r = self.charmi("add", "../util", cwd=app)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual(r.stderr, "      Adding util (path ../util) to [dependencies]\n")
+        self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
+        self.assertIn('name = "util"', self.read("app", "charmi.lock"))
+        r = self.charmi("run", cwd=app)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        # from a subdirectory: the same entry (re-adding the same source is no error)
+        os.makedirs(os.path.join(app, "src", "deep"))
+        r = self.charmi("add", "../../../util", cwd=os.path.join(app, "src", "deep"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "   Unchanged util (path ../util) is already in [dependencies]\n")
+        r = self.charmi("add", "../util", "--tag", "v1", cwd=app)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--tag`, `--branch` and `--rev` are for a git dependency, and `../util` is a directory", r.stderr)
+        r = self.charmi("add", "lib", "--path", "../util", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: the package in `../util` is `util`, not `lib`", r.stderr)
+        self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
+        r = self.charmi("tree", cwd=app)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.0.0 (path ../util)\n", ""))
+        r = self.charmi("remove", "util", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "    Removing util from [dependencies]\n")
+        self.assertEqual(self.read("app", "charmi.toml"), original)
+        r = self.charmi("remove", "util", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "error: `util` is not in [dependencies]\n = help: [dependencies] is empty\n")
+
+    def test_add_refusals(self) -> None:
+        r = self.charmi("add", "../x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: `charmi add` works on a package, and there is no charmi.toml here or above", r.stderr)
+        app = self.app()
+        r = self.charmi("add", cwd=app)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("usage: charmi add PATH", r.stderr)
+        r = self.charmi("add", "nothere", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: `nothere` is not a package: it has no charmi.toml", r.stderr)
+        self.assertIn("charmi add github.com/OWNER/REPO", r.stderr)
+        self.assertIn("there is no package registry yet", r.stderr)
+        r = self.charmi("add", "x", "--tag", "a", "--rev", "b", cwd=app)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("give one of `--tag`, `--branch` and `--rev`", r.stderr)
+        r = self.charmi("help", "add")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(r.stdout.startswith("usage: charmi add PATH"))
+        r = self.charmi("remove", "x", "--frob", cwd=app)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown option `--frob`", r.stderr)
+
+    def test_failed_fetch_restores_the_manifest(self) -> None:
+        original = '[package]\r\nname = "app"\r\n# keep me\r\n[dependencies]\r\nx = { path = "x" } # odd   spacing'
+        app = self.app(original)
+        self.write("app/x/charmi.toml", '[package]\nname = "x"\n')
+        self.write("app/x/src/x.charmi", "pub fn f() i32 { 1 }\n")
+        r = self.charmi("add", "file://" + os.path.join(self.tmp, "nope.git"), "--tag", "v1", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: cannot fetch `file://", r.stderr)  # before charmi.toml is touched
+        with open(os.path.join(app, "charmi.toml"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), original)
+        # written, then the resolver fails (a dependency of the dependency is missing): put back
+        self.write("bad/charmi.toml", '[package]\nname = "bad"\n[dependencies]\nnone = { path = "../none" }\n')
+        self.write("bad/src/bad.charmi", "pub fn f() i32 { 1 }\n")
+        r = self.charmi("add", "../bad", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("      Adding bad (path ../bad) to [dependencies]", r.stderr)
+        self.assertIn("error: `charmi add` failed: charmi.toml is as it was", r.stderr)
+        with open(os.path.join(app, "charmi.toml"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), original)
+
+    @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+    def test_add_git_tree_update(self) -> None:
+        repos = os.path.join(self.tmp, "repos")
+        os.makedirs(repos)
+        files = {"charmi.toml": '[package]\nname = "gl"\nversion = "1.0.0"\n',
+                 "src/gl.charmi": "pub fn triple(x: i32) i32 { x *% 3 }\n"}
+        repo = gitrepo.make_bare_repo(repos, "gl-repo", files, "v1.0.0")  # named by its package, not the repo
+        files["charmi.toml"] = files["charmi.toml"].replace("1.0.0", "1.10.0")
+        c110 = repo.commit(files, "1.10", "v1.10.0")
+        repo.commit({"README": "x"}, "pre", "v2.0.0-rc1")
+        repo.push()
+        app = self.app()
+        r = self.charmi("add", repo.url, cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, f"      Adding gl (git {repo.url}, tag v1.10.0) to [dependencies]\n")
+        self.assertEqual(self.read("app", "charmi.toml"),
+                         f'[package]\nname = "app"\n\n[dependencies]\ngl = {{ git = "{repo.url}", tag = "v1.10.0" }}\n')
+        r = self.charmi("tree", cwd=app)
+        self.assertEqual(r.stdout, f"app\n└── gl v1.10.0 (git {repo.url}, tag v1.10.0 @ {c110[:7]})\n")
+        # the same source with another ref replaces the entry; a branch follows `update`
+        r = self.charmi("add", repo.url, "--branch", "main", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'gl = {{ git = "{repo.url}", branch = "main" }}\n', self.read("app", "charmi.toml"))
+        head = gitrepo.git(repo.work, "rev-parse", "HEAD")
+        new = repo.commit({"NEWS": "y"}, "more")
+        repo.push()
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, f"    Updating gl main ({head[:7]}) -> main ({new[:7]})\n")
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.stderr, "   Unchanged 1 package\n")
+        # another source under the same name is refused
+        self.write("other/charmi.toml", '[package]\nname = "gl"\n')
+        r = self.charmi("add", "../other", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: `gl` is already in [dependencies] with another source", r.stderr)
+        self.assertIn("`charmi remove gl`", r.stderr)
+        # a repository without a version tag
+        bare = gitrepo.make_bare_repo(repos, "plain", files)
+        r = self.charmi("add", bare.url, cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"error: `{bare.url}` has no version tag (like v1.2.3)", r.stderr)
+        self.assertIn("`--tag T`, `--branch B` or `--rev COMMIT`", r.stderr)
+
+    def test_clean(self) -> None:
+        app = self.app()
+        r = self.charmi("build", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(app, "target", "dev", "app")))
+        self.write("app/keep.txt", "x")
+        r = self.charmi("clean", cwd=app)
+        self.assertEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"^     Removed target/ \(1 file, \d+ (KiB|MiB|bytes)\)\n$")
+        self.assertFalse(os.path.exists(os.path.join(app, "target")))
+        self.assertTrue(os.path.isfile(os.path.join(app, "keep.txt")))
+        r = self.charmi("clean", cwd=os.path.join(app, "src"))
+        self.assertEqual((r.returncode, r.stderr), (0, "       Clean ../target/ (there is none)\n"))
 
 
 def _available() -> bool:
