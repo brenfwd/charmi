@@ -6,6 +6,7 @@
 
 import ast
 import ast.Kind
+import build_options
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.NONE
@@ -5459,7 +5460,7 @@ fn embed_path_completion(
 
 // `"name"` of `build.feature("name")` around `off` (D-2043): the bytes between
 // the quotes, as (start, end), when the cursor is in or at the ends of them.
-fn feature_arg_at(text: []u8, off: u32) ?(usize, usize) {
+fn feature_arg_at(text: []u8, off: u32) ?(usize, usize, bool) {
     let o = if (off as usize) > text.len { text.len } else { off as usize }
     var ls = o
     while ls > 0 and byte(text, ls - 1) != 10 { ls = ls - 1 }
@@ -5479,7 +5480,8 @@ fn feature_arg_at(text: []u8, off: u32) ?(usize, usize) {
         }
         if c > le { c = le }
         if open < o and o <= c {
-            if call_of_feature(text, open) { return Some((open +% 1, c)) }
+            if call_of_feature(text, open) { return Some((open +% 1, c, false)) }
+            if call_of_option(text, open) { return Some((open +% 1, c, true)) }
             return None
         }
         q = c +% 1
@@ -5494,6 +5496,20 @@ fn call_of_feature(text: []u8, open: usize) bool {
     if k == 0 or byte(text, k - 1) != 40 { return false }
     k = k - 1
     let name = "feature"
+    k >= name.len and (text.slice(k - name.len, k) ?? "") == name
+}
+
+// Whether the string opening at `open` is the name argument of `option(T, `
+// (D-2151): a comma after a type, in the parentheses of `option`.
+fn call_of_option(text: []u8, open: usize) bool {
+    var k = open
+    while k > 0 and (byte(text, k - 1) == 32 or byte(text, k - 1) == 9) { k = k - 1 }
+    if k == 0 or byte(text, k - 1) != 44 { return false }
+    k = k - 1
+    while k > 0 and byte(text, k - 1) != 40 and byte(text, k - 1) != 10 { k = k - 1 }
+    if k == 0 or byte(text, k - 1) != 40 { return false }
+    k = k - 1
+    let name = "option"
     k >= name.len and (text.slice(k - name.len, k) ?? "") == name
 }
 
@@ -5523,13 +5539,20 @@ fn feature_completion(
     off: u32,
     out: &mut List(u8),
 ) Abort!bool {
-    let (s, _) = feature_arg_at(text, off) ?? return Ok(false)
+    let (s, _, is_option) = feature_arg_at(text, off) ?? return Ok(false)
     let p = document_package(an) ?? return Ok(false)
     let typed = text.slice(s, off as usize) ?? ""
     add(out, "{\"isIncomplete\":false,\"items\":[")?
     var at: usize = 0
     var first = true
-    let names = an.ds.get_text(p.features_declared)
+    var option_names = List(u8).init(out.alloc)
+    defer option_names.deinit()
+    if is_option { build_options.names_of(an.ds.get_text(p.options_on), &mut option_names)? }
+    let names = if is_option {
+        option_names.as_slice()
+    } else {
+        an.ds.get_text(p.features_declared)
+    }
     while pkg_features.next_item(names, &mut at) is Some(n) {
         if not mem.starts_with(u8, n, typed) { continue }
         if not first { add(out, ",")? }
@@ -5555,12 +5578,13 @@ fn feature_hover(
     off: u32,
     out: &mut List(u8),
 ) Abort!bool {
-    let (s, e) = feature_arg_at(text, off) ?? return Ok(false)
+    let (s, e, is_option) = feature_arg_at(text, off) ?? return Ok(false)
     let name = text.slice(s, e) ?? return Ok(false)
     let p = document_package(an) ?? return Ok(false)
     let sp = match &an.res.search { Some(x) => x, None => return Ok(false) }
     let mi = p.manifest ?? return Ok(false)
     let m = sp.manifests.get(mi as usize) ?? return Ok(false)
+    if is_option { return option_hover(an, li, text, s, e, name, p, m, out) }
     let f = pkg_features.find_feature(&an.ds, m, name) ?? return Ok(false)
     var code = List(u8).init(out.alloc)
     defer code.deinit()
@@ -5586,6 +5610,45 @@ fn feature_hover(
             "off in this build"
         },
     )?
+    hover_markdown(code.as_slice(), notes.as_slice(), None, &mut md)?
+    put_hover(md.as_slice(), li, text, s.truncate(u32), e.truncate(u32), out)?
+    Ok(true)
+}
+
+// Hover of the name in `build.option(T, "name")`: its type, its default and
+// the value this analysis builds with.
+fn option_hover(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    s: usize,
+    e: usize,
+    name: []u8,
+    p: &project.PackageInfo,
+    m: &project.Manifest,
+    out: &mut List(u8),
+) Abort!bool {
+    var default: ?project.OptionSpec = None
+    for o in m.options.as_slice() {
+        if an.ds.get_text(o.name) == name { default = Some(o) }
+    }
+    let o = default ?? return Ok(false)
+    var code = List(u8).init(out.alloc)
+    defer code.deinit()
+    var notes = List(u8).init(out.alloc)
+    defer notes.deinit()
+    var md = List(u8).init(out.alloc)
+    defer md.deinit()
+    add(&mut code, "option \"")?
+    add(&mut code, name)?
+    add(&mut code, "\": ")?
+    add(&mut code, build_options.kind_noun(o.kind))?
+    add(&mut notes, "default: ")?
+    add(&mut notes, an.ds.get_text(o.value))?
+    if build_options.find(an.ds.get_text(p.options_on), name) is Some((_, v)) {
+        note(&mut notes, "in this build: ")?
+        add(&mut notes, v)?
+    }
     hover_markdown(code.as_slice(), notes.as_slice(), None, &mut md)?
     put_hover(md.as_slice(), li, text, s.truncate(u32), e.truncate(u32), out)?
     Ok(true)

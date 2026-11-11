@@ -27,7 +27,8 @@ Test kinds:
   an error in another file of the test (``FILE`` relative to the test
   directory, e.g. ``src/util.charmi``), whose offending line carries the
   ``// <- CODE`` marker.  If the directory has a ``std`` subdirectory the
-  compiler gets ``--stdlib std``.
+  compiler gets ``--stdlib std``.  A ``charmc.flags`` file there holds extra compiler
+  words (``--features tls``, ``--option max_players=3``; D-2156).
 * ``// expect-warning: CODE at line N [in FILE]`` (run and reject tests)
   expects a warning (N013); the set of reported warnings must equal the
   expected set too, and warning lines carry ``// <- CODE`` markers like
@@ -188,6 +189,7 @@ COMPILER_VALUES = ("charmc",)
 MANIFEST_NAME = "charmi.toml"
 ENTRY_NAME = "src/main.charmi"  # the default entry module of a package test
 STDLIB_NAME = "std"
+FLAGS_SIDECAR = "charmc.flags"  # extra compiler words of a package test (D-2156)
 # `// expect-error: CODE at line N in <std>/meta.charmi` expects an error in a
 # file of the repository's standard library (an instance of a std generic
 # reporting `@compile_error`, phase 4e, decisions D-178): std files carry no
@@ -907,11 +909,17 @@ class TestCase:
         return [self.path]
 
     def compiler_flags(self) -> list[str]:
-        """``--stdlib std`` for a package test with a ``std`` directory."""
+        """``--stdlib std`` for a package test with a ``std`` directory, and the words of a ``charmc.flags``
+        sidecar (``--features tls --option max_players=3``: a package test's own build selection, 12f)."""
+        flags: list[str] = []
         stdlib = os.path.join(self.root, STDLIB_NAME)
         if self.multi and os.path.isdir(stdlib):
-            return ["--stdlib", STDLIB_NAME]
-        return []
+            flags += ["--stdlib", STDLIB_NAME]
+        sidecar = os.path.join(self.root, FLAGS_SIDECAR)
+        if self.multi and os.path.isfile(sidecar):
+            with open(sidecar, encoding="utf-8") as f:
+                flags += f.read().split()
+        return flags
 
 
 def module_files(root: str, entry: str) -> list[str]:
