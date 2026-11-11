@@ -586,38 +586,6 @@ fn render(comptime T: type, x: &T, out: &mut Text) void {
             return
         }
     }
-    comptime if T.kind_of == .Enum {
-        comptime if fuzz_is_option(T) {
-            match *x {
-                Some(v) => {
-                    out.push_all("Some(")
-                    render(T.variants[0].payload, &v, out)
-                    out.push(41)
-                },
-                None => out.push_all("None"),
-            }
-            return
-        }
-    }
-    comptime if T.kind_of == .Struct {
-        comptime if not T.linear {
-            out.push_all(T.name)
-            out.push_all(" { ")
-            var first = true
-            comptime for f in T.fields {
-                if not first {
-                    out.push_all(", ")
-                }
-                first = false
-                out.push_all(f.name)
-                out.push_all(": ")
-                let fv = @field(*x, f.name)
-                render(f.ty, &fv, out)
-            }
-            out.push_all(" }")
-            return
-        }
-    }
     out.push(60)
     out.push_all(T.name)
     out.push(62)
@@ -1045,6 +1013,7 @@ test "fail" {
 import std.heap
 import std.mem
 import std.meta.build.build
+import std.meta.text
 // Float rendering (phase 5e, decisions D-251); it allocates nothing.
 import std.str.num
 
@@ -1227,11 +1196,64 @@ pub const Fuzz = struct {
         comptime if T == []u8 {
             fuzz_bytes(&mut line, v)
         } else {
-            render(T, &v, &mut line)
+            fuzz_render(T, &v, &mut line)
         }
         fz(st).note(name, line.view())
         v
     }
+}
+
+// `render` for a fuzz parameter: also structs (`Pt { x: 1, c: Color.Red }`), `?U` and lists of these.
+fn fuzz_render(comptime T: type, x: &T, out: &mut Text) void {
+    comptime if T.kind_of == .Slice {
+        comptime if not is_byte(T.child) {
+            out.push(91)
+            for (i, e) in (*x).enumerate() {
+                if i > 0 {
+                    out.push_all(", ")
+                }
+                if out.cut {
+                    break
+                }
+                fuzz_render(T.child, &e, out)
+            }
+            out.push(93)
+            return
+        }
+    }
+    comptime if T.kind_of == .Enum {
+        comptime if fuzz_is_option(T) {
+            match *x {
+                Some(v) => {
+                    out.push_all("Some(")
+                    fuzz_render(T.variants[0].payload, &v, out)
+                    out.push(41)
+                },
+                None => out.push_all("None"),
+            }
+            return
+        }
+    }
+    comptime if T.kind_of == .Struct {
+        comptime if not T.linear {
+            out.push_all(T.name)
+            out.push_all(" { ")
+            var first = true
+            comptime for f in T.fields {
+                if not first {
+                    out.push_all(", ")
+                }
+                first = false
+                out.push_all(f.name)
+                out.push_all(": ")
+                let fv = @field(*x, f.name)
+                fuzz_render(f.ty, &fv, out)
+            }
+            out.push_all(" }")
+            return
+        }
+    }
+    render(T, x, out)
 }
 
 // `b` as a string literal in which every byte outside printable ASCII is `\xHH`.
@@ -1263,7 +1285,6 @@ fn fz(st: *mut FuzzState) &mut FuzzState {
     unsafe { &mut *st }
 }
 
-
 // A value of type `T` made from the stream: integers (0, 1, the extremes and -1 weighted), floats
 // (also NaN and the infinities), `bool`, payload-free enums, `?U`, `[]U` and structs of these.
 fn fuzz_gen(comptime T: type, st: *mut FuzzState) T {
@@ -1282,7 +1303,12 @@ fn fuzz_gen(comptime T: type, st: *mut FuzzState) T {
     } else if fuzz_kind(T) == 7 {
         return fuzz_struct(T, st)
     } else {
-        @compile_error("fuzz: this parameter's type cannot be generated: use integers, floats, `bool`, enums without payloads, `?T`, `[]T` or structs of these (generate other values inside the body)")
+        @compile_error(
+            text.fmt(
+                "fuzz: cannot generate a `{}`: a fuzz parameter is an integer, float, `bool`, enum without payloads, `?T`, `[]T` or a struct of these with `pub` fields (generate other values inside the body from these)",
+                T,
+            ),
+        )
     }
 }
 
@@ -1315,7 +1341,8 @@ fn fuzz_float(comptime T: type, st: *mut FuzzState) T {
         let v = if k < 12 { u * 1000.0 } else { u * 1000000000.0 }
         return if neg { -v } else { v }
     } else {
-        let unit = ((d.truncate(u32) as f64) + ((d >> 43).truncate(u32) as f64) * 4294967296.0) / 9007199254740992.0
+        let unit = ((d.truncate(u32) as f64) + ((d >> 43).truncate(u32) as f64) * 4294967296.0) /
+            9007199254740992.0
         let v = if k < 12 { unit * 1000.0 } else { unit * 1000000000000.0 }
         return if neg { -v } else { v }
     }
@@ -1374,7 +1401,11 @@ fn fuzz_slice(comptime U: type, st: *mut FuzzState) []U {
         let addr = unsafe { @bit_cast(usize, p) }
         let k = fz(st).nblocks
         if k < 256 {
-            fz(st).blocks[k] = FuzzBlock { addr: addr, bytes: (n as usize) *% U.size, align: U.align }
+            fz(st).blocks[k] = FuzzBlock {
+                addr: addr,
+                bytes: (n as usize) *% U.size,
+                align: U.align
+            }
         }
         fz(st).nblocks = k +% 1
     }
@@ -1529,7 +1560,9 @@ fn fuzz_shrink(st: *mut FuzzState, s: &mut Shrunk, prop: fn(&mut Fuzz) TestError
             j -= 1
             if j >= 256 or j >= s.nspans { continue }
             let sp = s.spans[j]
-            if sp.to > s.len or sp.from >= sp.to or sp.len_at >= s.len or sp.len_at >= 2048 { continue }
+            if sp.to > s.len or sp.from >= sp.to or sp.len_at >= s.len or sp.len_at >= 2048 {
+                continue
+            }
             let old_len = s.best[sp.len_at]
             let n0 = if old_len < 25 { old_len } else { old_len % 25 }
             if n0 == 0 { continue }
@@ -1662,7 +1695,13 @@ pub fn fuzz_run(name: []u8, prop: fn(&mut Fuzz) TestError!void) TestError!void {
     r
 }
 
-fn fuzz_cases(st: *mut FuzzState, name: []u8, seed: u64, cases: u64, prop: fn(&mut Fuzz) TestError!void) TestError!void {
+fn fuzz_cases(
+    st: *mut FuzzState,
+    name: []u8,
+    seed: u64,
+    cases: u64,
+    prop: fn(&mut Fuzz) TestError!void,
+) TestError!void {
     var c: u64 = 0
     while c < cases {
         fz(st).start(seed, c)
@@ -1698,11 +1737,50 @@ fn fuzz_failure(name: []u8, seed: u64, s: &Shrunk) TestError {
     d.push_all(name)
     d.push_all("\" failed with ")
     d.push_all(s.log.view())
-    d.push_all(" (--seed 0x")
+    d.push_all(" (reproduce: CHARMI_FUZZ_SEED=0x")
     push_hex(&mut d, seed as u128, 1)
     d.push_all("): ")
     d.push_all(s.desc.view())
     d.finish()
     let none = Text.new(0)
-    TestError.TestFailed(Failure { kind: KIND_FAIL, message: Text.new(0), expected: none, actual: none, desc: d })
+    TestError.TestFailed(Failure {
+        kind: KIND_FAIL,
+        message: Text.new(0),
+        expected: none,
+        actual: none,
+        desc: d
+    })
+}
+
+// The stream of a seed is part of the contract: a printed `CHARMI_FUZZ_SEED` must reproduce its case on
+// every version.  These are xoshiro256** seeded through splitmix64 (the reference outputs for seed 0).
+test "Rng stream is pinned" {
+    var r = Rng.new(0)
+    expect_eq(u64, 11091344671253066420, r.next())?
+    expect_eq(u64, 13793997310169335082, r.next())?
+    expect_eq(u64, 1900383378846508768, r.next())?
+}
+
+// Shrinking is exact: the least list and integer that still fail.
+test "fuzz_run shrinks to the least failing case" {
+    let r = fuzz_run("shrink", fn (st) !void {
+        let n = st.arg("n", u32)
+        let xs = st.arg("xs", []u8)
+        {
+            expect(n < 100 or xs.len < 3)?
+        }
+        Ok()
+    })
+    match r {
+        Ok(_) => return Err(fail("the property should fail")),
+        Err(e) => match e {
+            .TestFailed(f) => {
+                defer f.dismiss()
+                let t = f.text()
+                let want =
+                    "fuzz \"shrink\" failed with n = 100, xs = \"\\x00\\x00\\x00\" (reproduce: CHARMI_FUZZ_SEED=0x"
+                expect(mem.starts_with(u8, t, want))?
+            },
+        },
+    }
 }

@@ -889,6 +889,17 @@ bench "sum 1000" (alloc: Allocator) {
 ```
 `charmi bench` builds the `bench` blocks with the `release` profile (`-O0` / `--profile dev` print a warning) and runs each in its own process: warm-up, then batches of about 10 ms for 1 s (`--time 0.2`, `--samples 20`). It prints `bench main: "sum 1000" ... 412 ns/iter (+- 0.6%, min 409 ns, wall 415 ns, 0 allocs, 98 samples)`: the median CPU time per iteration, the spread (median absolute deviation), the fastest batch, the wall clock and the allocations per iteration (those of the process allocator: the `alloc` parameter, `env.allocator()`; `heap.page()` is not counted). `--save base` writes `target/bench/base.json`; a later `--compare base` adds `-12.3% faster`, `+6.0% slower` or `(within the spread)` to each line (a change counts when it is larger than both spreads and at least 5%; `--save` with `--filter` replaces only the benchmarks it timed) (never a failure: a CI gate is a script over `--json`, one `{"type":"bench",...}` record per benchmark, times in picoseconds). `--filter`, `--exact`, `--list` work as for `test`; `charmi test` skips `bench` blocks and `charmi bench` skips `test` blocks. A bench needs exactly one `measure` block (S010), reached once: a `break` or `return` inside it, or a `measure` inside a loop, fails the bench. A result about as fast as an empty `measure` loop (std.bench times one) warns that the optimizer probably removed the work: `keep` it; when the input is a constant the optimizer can see (a literal array), `keep` it too (`sum(bench.keep(&xs))`), or the work is done once outside the loop. `charmi watch bench --filter sum` re-times on every save.
 
+**Property tests** (D-2074): `fuzz "name" (xs: []u8, n: u32) { body }` is a `test` whose parameters are generated: the body runs 256 times (`CHARMI_FUZZ_CASES=N`) on inputs made from the parameter types by a fixed seed derived from the name (`CHARMI_FUZZ_SEED=0x..` for another; a failure prints the seed that reproduces it), asserts with `testing.expect*(..)?` like a test, and a failing case is shrunk before it is printed: `fuzz "x" failed with xs = "\xFF\xFF\xFF\xFF", n = 1 (reproduce: CHARMI_FUZZ_SEED=0x..): expect failed`. Needs `import std.testing` (the expansion names `testing`). A parameter is an integer (0, 1, -1, the extremes weighted), float (also NaN, infinities), `bool`, an enum without payloads, `?T`, `[]T` (0 to 24 elements, freed when the case ends) or a struct of these whose fields are `pub`; anything else is C011 naming the type (generate it in the body from smaller values). A fuzz block with no parameters is S008 (write a `test`). Shrinking works on the recorded random choices, so every type shrinks toward 0, `false`, the first variant and the empty list with no code of its own; `[]u8` prints as a string literal.
+```charmi
+import std.testing
+
+fn clamp100(n: u32) u32 { if n >= 100 { 99 } else { n } }   // bug: 100 should stay 100
+
+fuzz "clamp keeps what is in range" (n: u32) {
+    testing.expect(n < 100 or clamp100(n) == 100)?          // fails with n = 100
+}
+```
+
 **Watch** (D-2067): `charmi watch` runs `charmi check` now and again on every save; name another command with its own flags after it:
 ```
 charmi watch                        # check on every save (the fastest loop)
