@@ -588,10 +588,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
 
+## 12d profiles (D-2027) review findings left open (2026-11-11)
+
+- Ergonomics: `--profile benc` lists the profiles but has no "did you mean `bench`?" (no edit-distance helper in
+  cli yet; the list is short); `--profile "a b"` says "no profile" rather than "not a profile name".
+- Ergonomics / correctness: a D004 in any `[profile.*]` table (even one the command does not use) fails every
+  command, as any manifest error does (Cargo's rule too).  Kept: a manifest is valid or not.
+- Correctness: D014 for `leak-check = "all"` from a profile says "`--leak-check=all` needs `--c-malloc=charmi`",
+  naming the flag the user did not write; the driver does not know where the setting came from.  Needs the
+  setting's origin in driver.Options (one more field); small, next profile-touching slice (12f).
+- `charmi check --release` is accepted and changes nothing (check generates no code); Cargo's check does switch
+  profile, which matters only once 12f's `std.build` exposes the profile at comptime.
+
 ## 12c part 3 (D-2023) left open (2026-11-11)
 
-- `tree --json`: not done (time box); pkgcmd.tree would emit one `package` event per node (name, version, source, ref,
-  commit, depth, dev).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
+- `tree --json`: done in 12d's lane (D-2026).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
 - `Compiling` is printed with the compile's diagnostics, not before the compile starts: whether a compile is a cache
   hit is known only after the lookup inside driver.compile_file.  A progress line needs a callback from the driver.
 - Ergonomics review (sonnet, part 3): unknown command / `help nope` still print the whole overview after the error

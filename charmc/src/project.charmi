@@ -137,6 +137,130 @@ pub const CMalloc = enum { Unset, Scudo, Charmi }
 /// A three-way `bool | None` of the manifest (`static`, `pie`).
 pub const Flag = enum { Unset, No, Yes }
 
+/// `-Os`'s level among `-O0` .. `-O3` (driver.Options.opt_level).
+pub const OPT_SIZE: u8 = 4
+
+/// The `-O` flag of a level: `-O0` .. `-O3`, `-Os`.
+pub fn level_flag(level: u8) []u8 {
+    match level { 0 => "-O0", 1 => "-O1", 2 => "-O2", 3 => "-O3", _ => "-Os" }
+}
+
+/// The level of an `-O` flag (`-O0` .. `-O3`, `-Os`), None for another word.
+pub fn flag_level(w: []u8) ?u8 {
+    if w == "-O0" {
+        Some(0)
+    } else if w == "-O1" {
+        Some(1)
+    } else if w == "-O2" {
+        Some(2)
+    } else if w == "-O3" {
+        Some(3)
+    } else if w == "-Os" {
+        Some(OPT_SIZE)
+    } else {
+        None
+    }
+}
+
+/// One `[profile.NAME]` table (D-2027): only the settings it writes.
+pub const ProfileSpec = struct {
+    pub name: Text,
+    pub inherits: ?Text,
+    pub opt_level: ?u8,
+    pub debug: ?bool,
+    pub static: Flag,
+    pub leak_check: LeakCheck,
+}
+
+/// A profile's settings once resolved (D-2027): what the flags `-O`, `-g`,
+/// `--static` and `--leak-check` would say.  Unset: the `[build]` table's
+/// (or the default) applies.
+pub const Profile = struct {
+    pub opt_level: u8,
+    pub debug: bool,
+    pub static: Flag,
+    pub leak_check: LeakCheck,
+}
+
+/// The built-in profiles, in the order help lists them (D-2019, D-2027).
+pub const BUILTIN_PROFILES: [3][]u8 = ["dev", "release", "small"]
+
+/// A built-in profile's settings: `dev` -O0, `release` -O2, `small` -Os.
+pub fn builtin_profile(name: []u8) ?Profile {
+    let level: u8 = if name == "dev" {
+        0
+    } else if name == "release" {
+        2
+    } else if name == "small" {
+        OPT_SIZE
+    } else {
+        return None
+    }
+    Some(Profile {
+        opt_level: level,
+        debug: false,
+        static: Flag.Unset,
+        leak_check: LeakCheck.Unset
+    })
+}
+
+// The longest `inherits` chain followed; a longer one is a cycle.
+const MAX_INHERITS: u32 = 64
+
+/// Profile `name` of `specs` (a manifest's `[profile.*]`) resolved: a
+/// built-in with its table's changes, or a custom one on top of what it
+/// `inherits` (`dev` when it does not say).  None: no such profile, or its
+/// `inherits` chain does not end in a built-in (read_profiles reported it).
+pub fn resolve_profile(ds: &Diagnostics, specs: []ProfileSpec, name: []u8) ?Profile {
+    // The chain name -> inherits -> ... -> a built-in: its length.
+    var n: u32 = 0
+    var cur = name
+    while builtin_profile(cur).is_none() {
+        if n >= MAX_INHERITS { return None }
+        let own = find_profile(ds, specs, cur) ?? return None
+        cur = parent_of(ds, own)
+        n = n +% 1
+    }
+    var p = builtin_profile(cur) ?? return None
+    // The tables from the built-in's (step n) out to `name`'s (step 0).
+    var step = n +% 1
+    while step > 0 {
+        step = step -% 1
+        if find_profile(ds, specs, nth_in_chain(ds, specs, name, step)) is Some(sp) {
+            if sp.opt_level is Some(l) { p.opt_level = l }
+            if sp.debug is Some(d) { p.debug = d }
+            match sp.static { Flag.Unset => {}, f => { p.static = f } }
+            match sp.leak_check { LeakCheck.Unset => {}, l => { p.leak_check = l } }
+        }
+    }
+    Some(p)
+}
+
+// What profile `sp` inherits: its `inherits`, else `dev`.
+fn parent_of(ds: &Diagnostics, sp: ProfileSpec) []u8 {
+    if sp.inherits is Some(t) { ds.get_text(t) } else { "dev" }
+}
+
+// The profile `k` steps up `name`'s `inherits` chain.
+fn nth_in_chain(ds: &Diagnostics, specs: []ProfileSpec, name: []u8, k: u32) []u8 {
+    var cur = name
+    var i: u32 = 0
+    while i < k {
+        let own = find_profile(ds, specs, cur) ?? return cur
+        cur = parent_of(ds, own)
+        i = i +% 1
+    }
+    cur
+}
+
+/// The `[profile.NAME]` table of `specs`, if written.
+pub fn find_profile(ds: &Diagnostics, specs: []ProfileSpec, name: []u8) ?ProfileSpec {
+    for sp in specs {
+        if ds.get_text(sp.name) == name { return Some(sp) }
+    }
+    None
+}
+
 /// One `[dependencies]` / `[dev-dependencies]` entry (D-424): `table` is
 /// `dev` for `[dev-dependencies]`.
 pub const DepSpec = struct {
@@ -195,6 +319,8 @@ pub const Manifest = linear struct {
     pub unknown_tables: List(Text),
     pub has_audit_allow: bool,
     pub audit_allow: List(Text),
+    /// `[profile.*]` (D-2027); only the root package's are used.
+    pub profiles: List(ProfileSpec),
 
     /// The defaults for the manifest at `path` (directory `dir`); `main` is
     /// the text `main` of the pool.
@@ -229,6 +355,7 @@ pub const Manifest = linear struct {
             unknown_tables: List(Text).init(alloc),
             has_audit_allow: false,
             audit_allow: List(Text).init(alloc),
+            profiles: List(ProfileSpec).init(alloc),
         }
         match m.roots.push(src_root) {
             Ok(_) => Ok(m),
@@ -263,7 +390,9 @@ pub const Manifest = linear struct {
             unknown_tables,
             has_audit_allow: _,
             audit_allow,
+            profiles,
         } = self
+        profiles.deinit()
         roots.deinit()
         path_entries.deinit()
         link_args.deinit()
@@ -1735,9 +1864,15 @@ fn read_doc(
             read_dependency_table(ds, sp, idx, doc, cx, key, en.val)?
         } else if k == "audit" and dependency {
             continue
+        } else if k == "profile" and dependency {
+            // A dependency's profiles are not used (Cargo's rule too, D-2027).
+            continue
+        } else if k == "profile" and is_table {
+            read_profiles(ds, sp, idx, doc, cx, en.val)?
         } else if k == "audit" and is_table {
             read_audit_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "audit" or
+            k == "profile" or
             k == "package" or
             k == "source" or
             k == "build" or
@@ -2138,36 +2273,9 @@ fn read_build_table(
                 a = ae.next
             }
         } else if k == "leak_check" {
-            let lc = match bool_of(doc, en.val) {
-                Some(true) => LeakCheck.On,
-                Some(false) => LeakCheck.Off,
-                None => match str_of(doc, en.val) {
-                    Some(s) => if ds.get_text(s) == "all" {
-                        LeakCheck.All
-                    } else {
-                        LeakCheck.Unset
-                    },
-                    None => LeakCheck.Unset,
-                },
-            }
+            let lc = leak_check_of(ds, doc, cx, "build", key, en.val)?
             match lc {
-                LeakCheck.Unset => {
-                    let m1 = key_msg(
-                        ds,
-                        cx,
-                        "build",
-                        key,
-                        "` must be `true`, `false` or `\"all\"`",
-                    )?
-                    let s = key_span(ds, cx.file, "build", "leak_check")
-                    err(
-                        ds,
-                        m1,
-                        s,
-                        "not a boolean or \"all\"",
-                        "write `leak_check = true`, or `leak_check = \"all\"` to check the C allocator of `c-malloc = \"charmi\"` too (decisions D-255, D-512)",
-                    )?
-                },
+                LeakCheck.Unset => {},
                 _ => match manifest_mut(sp, idx) {
                     Some(m) => { m.leak_check = lc },
                     None => {},
@@ -2264,6 +2372,275 @@ fn read_build_table(
         }
     }
     Ok()
+}
+
+// A `leak_check` / `leak-check` value of `[table]` (D-255, D-512):
+// `true`, `false` or `"all"`; Unset after a D004 for anything else.
+fn leak_check_of(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!LeakCheck {
+    let lc = match bool_of(doc, n) {
+        Some(true) => LeakCheck.On,
+        Some(false) => LeakCheck.Off,
+        None => match str_of(doc, n) {
+            Some(s) => if ds.get_text(s) == "all" { LeakCheck.All } else { LeakCheck.Unset },
+            None => LeakCheck.Unset,
+        },
+    }
+    if match lc { LeakCheck.Unset => true, _ => false } {
+        let m1 = key_msg(ds, cx, table, key, "` must be `true`, `false` or `\"all\"`")?
+        let s = key_span(ds, cx.file, table, ds.get_text(key))
+        let mark = ds.mark()
+        ds.push("write `")?
+        ds.push_text(key)?
+        ds.push(" = true`, or `")?
+        ds.push_text(key)?
+        ds.push(
+            " = \"all\"` to check the C allocator of `c-malloc = \"charmi\"` too (decisions D-255, D-512)",
+        )?
+        let h = ds.since(mark)
+        let l = ds.text("not a boolean or \"all\"")?
+        let no_labels: [0]diagnostics.Label = []
+        let no_notes: [0]Text = []
+        ds.error_full("D004", m1, s, l, &no_labels, &no_notes, Some(h))?
+    }
+    Ok(lc)
+}
+
+// `[profile.NAME]` tables (D-2027) into the manifest's `profiles`: each
+// key checked; then every `inherits` must name a profile and end in a
+// built-in one.
+fn read_profiles(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name = en.key
+        var table = List(u8).init(ds.alloc())
+        defer table.deinit()
+        table.extend_from_slice("profile.")?
+        table.extend_from_slice(ds.get_text(name))?
+        let tn = table.as_slice()
+        if not kind_is(doc.node(en.val).kind, Kind.Table) {
+            let m1 = msg3(ds, "`profile.", name, "` must be a table (`[profile.")?
+            let m2 = append(ds, m1, name, "]`)")?
+            let at = key_span(ds, cx.file, "profile", ds.get_text(name))
+            err(ds, m2, at, "not a table", "")?
+            continue
+        }
+        if not is_profile_name(ds.get_text(name)) {
+            let m1 = msg3(
+                ds,
+                "`[profile.",
+                name,
+                "]`: a profile name is a directory name of `target/`",
+            )?
+            let at = key_span(ds, cx.file, tn, "")
+            err(
+                ds,
+                m1,
+                at,
+                "not a profile name",
+                "use letters, digits, `-` and `_`, e.g. `[profile.bench]`",
+            )?
+            continue
+        }
+        var spec = ProfileSpec {
+            name: name,
+            inherits: None,
+            opt_level: None,
+            debug: None,
+            static: Flag.Unset,
+            leak_check: LeakCheck.Unset,
+        }
+        let builtin = builtin_profile(ds.get_text(name)).is_some()
+        var k = doc.node(en.val).first
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let key = ke.key
+            var kbuf = List(u8).init(ds.alloc())
+            defer kbuf.deinit()
+            kbuf.extend_from_slice(ds.get_text(key))?
+            let kt = kbuf.as_slice()
+            let at = key_span(ds, cx.file, tn, kt)
+            let x = doc.node(ke.val)
+            if kt == "opt-level" {
+                var level: ?u8 = None
+                if kind_is(x.kind, Kind.Int) and not x.big and x.int >= 0 and x.int <= 3 {
+                    level = Some(x.int.truncate(u8))
+                } else if kind_is(x.kind, Kind.Str) and ds.get_text(x.text) == "s" {
+                    level = Some(OPT_SIZE)
+                }
+                if level.is_none() {
+                    let m1 = key_msg(ds, cx, tn, key, "` must be 0, 1, 2, 3 or `\"s\"`")?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not an optimization level",
+                        "write `opt-level = 3` for the fastest code or `opt-level = \"s\"` for the smallest",
+                    )?
+                }
+                spec.opt_level = level
+            } else if kt == "debug" or kt == "static" {
+                match bool_of(doc, ke.val) {
+                    Some(b) => if kt == "debug" {
+                        spec.debug = Some(b)
+                    } else {
+                        spec.static = if b { Flag.Yes } else { Flag.No }
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be `true` or `false`")?
+                        let h: []u8 = if kt == "debug" {
+                            "write `debug = true` for debug information (`-g`)"
+                        } else {
+                            "write `static = true` for a static executable linked against LLVM-libc (decisions D-447)"
+                        }
+                        err(ds, m1, at, "not a boolean", h)?
+                    },
+                }
+            } else if kt == "leak-check" {
+                spec.leak_check = leak_check_of(ds, doc, cx, tn, key, ke.val)?
+            } else if kt == "inherits" {
+                let v = str_of(doc, ke.val)
+                if builtin {
+                    let m1 = key_msg(ds, cx, tn, key, "`: a built-in profile inherits nothing")?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not allowed here",
+                        "remove the line; to start from another profile, make a profile of your own, e.g. `[profile.bench]` with `inherits = \"release\"`",
+                    )?
+                } else if v.is_none() {
+                    let m1 = key_msg(ds, cx, tn, key, "` must be a profile's name")?
+                    err(ds, m1, at, "not a string", "write e.g. `inherits = \"release\"`")?
+                } else {
+                    spec.inherits = v
+                }
+            } else {
+                let m1 = key_msg(ds, cx, tn, key, "` is ignored")?
+                let mark = ds.mark()
+                if kt == "opt_level" or kt == "leak_check" or kt == "opt" {
+                    ds.push("did you mean `")?
+                    ds.push(if kt == "leak_check" { "leak-check" } else { "opt-level" })?
+                    ds.push("`? ")?
+                }
+                ds.push(
+                    "a profile sets `opt-level`, `debug`, `static`, `leak-check` and `inherits`",
+                )?
+                let h = ds.since(mark)
+                ds.note(m1, at, Some(h))?
+            }
+        }
+        if manifest_mut(sp, idx) is Some(m) { m.profiles.push(spec)? }
+    }
+    // Every `inherits` names a profile, and the chain ends in a built-in.
+    let specs = match sp.manifests.get(idx as usize) {
+        Some(m) => m.profiles.as_slice(),
+        None => return Ok(),
+    }
+    var cycle_reported = false
+    for spec in specs {
+        let parent = spec.inherits ?? continue
+        if resolve_profile(ds, specs, ds.get_text(spec.name)).is_some() { continue }
+        var table = List(u8).init(ds.alloc())
+        defer table.deinit()
+        table.extend_from_slice("profile.")?
+        table.extend_from_slice(ds.get_text(spec.name))?
+        let inh = ds.text("inherits")?
+        let at = key_span(ds, cx.file, table.as_slice(), "inherits")
+        let known = find_profile(ds, specs, ds.get_text(parent)).is_some() or
+            builtin_profile(ds.get_text(parent)).is_some()
+        if not known {
+            let m0 = key_msg(ds, cx, table.as_slice(), inh, "` names `")?
+            let m1 = append(ds, m0, parent, "`, which is not a profile")?
+            err(
+                ds,
+                m1,
+                at,
+                "no such profile",
+                "inherit `dev`, `release`, `small` or a `[profile.NAME]` of this file",
+            )?
+            continue
+        }
+        // The parent exists but does not resolve: `spec` is on a cycle
+        // (reported once, at its first profile), or inherits from a broken
+        // profile (reported there).
+        if cycle_reported or not on_cycle(ds, specs, spec) { continue }
+        cycle_reported = true
+        // `a` inherits `b` inherits `a`, while ds is only read.
+        var chain = List(u8).init(ds.alloc())
+        defer chain.deinit()
+        chain.extend_from_slice(ds.get_text(spec.name))?
+        var cur = parent_of(ds, spec)
+        var steps: u32 = 0
+        while steps < MAX_INHERITS {
+            chain.extend_from_slice("` inherits `")?
+            chain.extend_from_slice(cur)?
+            if cur == ds.get_text(spec.name) { break }
+            let own = find_profile(ds, specs, cur) ?? break
+            cur = parent_of(ds, own)
+            steps = steps +% 1
+        }
+        let mark = ds.mark()
+        ds.push("`")?
+        ds.push(table.as_slice())?
+        ds.push(".inherits` in `")?
+        ds.push_text(cx.path)?
+        ds.push("` makes a cycle: `")?
+        ds.push(chain.as_slice())?
+        ds.push("`")?
+        let m1 = ds.since(mark)
+        err(
+            ds,
+            m1,
+            at,
+            "a cycle",
+            "make one profile of the cycle inherit a built-in one (`dev`, `release` or `small`), or remove its `inherits`",
+        )?
+    }
+    Ok()
+}
+
+// Whether `spec`'s `inherits` chain comes back to it.
+fn on_cycle(ds: &Diagnostics, specs: []ProfileSpec, spec: ProfileSpec) bool {
+    var cur = parent_of(ds, spec)
+    var steps: u32 = 0
+    while steps < MAX_INHERITS {
+        if cur == ds.get_text(spec.name) { return true }
+        let own = find_profile(ds, specs, cur) ?? return false
+        cur = parent_of(ds, own)
+        steps = steps +% 1
+    }
+    false
+}
+
+/// A profile's name is one directory of `target/`: letters, digits, `-`, `_`.
+pub fn is_profile_name(n: []u8) bool {
+    if n.len == 0 { return false }
+    for c in n {
+        let ok = (c >= 97 and c <= 122) or
+            (c >= 65 and c <= 90) or
+            (c >= 48 and c <= 57) or
+            c == 45 or
+            c == 95
+        if not ok { return false }
+    }
+    true
 }
 
 /// `os.path.join(a, b)` of pool texts (b relative).
