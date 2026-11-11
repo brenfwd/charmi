@@ -1181,6 +1181,100 @@ fn match_to_is(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) 
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: `mem.eql(u8, a, b)` becomes `a == b` (11h, item 5)
+
+/// Whether operand text `t` can stand beside `==` unparenthesised: names, fields, calls, indexes, literals.
+fn plain_operand(t: []u8) bool {
+    if t.len == 0 { return false }
+    for c in t {
+        let word = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= DIGIT_0 and c <= DIGIT_9) or c == 95
+        let punct = c == DOT or c == QUOTE or c == LBRACKET or c == RBRACKET or c == 40 or c == 41 or c == 38
+        if not (word or punct) { return false }
+    }
+    true
+}
+
+/// The last word before `off` on its line (empty: none), and whether only blanks lie between.
+fn word_before(text: []u8, off: u32) []u8 {
+    var e = off as usize
+    while e > 0 and byte(text, e - 1) == SPACE { e = e - 1 }
+    var b = e
+    while b > 0 and byte(text, b - 1) != SPACE and byte(text, b - 1) != NEWLINE and byte(text, b - 1) != TAB {
+        b = b - 1
+    }
+    text.slice(b, e) ?? ""
+}
+
+/// The first byte at or after `off` that is not a blank (0: end of text).
+fn next_byte(text: []u8, off: u32) u8 {
+    var i = off as usize
+    while i < text.len and byte(text, i) == SPACE { i = i +% 1 }
+    byte(text, i)
+}
+
+const EQL_BEFORE: [9][]u8 = ["(", "{", ",", "=", "if", "while", "and", "or", "return"]
+
+/// Whether `w` is a token after which `a == b` may stand where `mem.eql(..)` did.
+fn eql_context(w: []u8) bool {
+    if w.len == 0 { return true }
+    for ok in EQL_BEFORE {
+        if eq(w, ok) { return true }
+    }
+    let last = byte(w, w.len - 1)
+    last == 40 or last == 44
+}
+
+/// Offers "Replace `mem.eql(u8, a, b)` with `a == b`" (`!=` after `not`) at each such call
+/// that `[lo, hi]` touches and whose operands and surroundings need no parentheses.
+fn eql_to_eq(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let c = match &n.kind { Kind.Call(c) => c, _ => continue }
+        let sp = n.span
+        if sp.file != an.file or sp.start > hi or sp.end < lo { continue }
+        let args = a.list(c.args)
+        if args.len != 3 { continue }
+        let callee = span_text(an, text, node(c.callee.i)) ?? continue
+        if not eq(callee, "mem.eql") { continue }
+        let ty = span_text(an, text, args[0]) ?? continue
+        let l = span_text(an, text, args[1]) ?? continue
+        let r = span_text(an, text, args[2]) ?? continue
+        if not eq(ty, "u8") or not plain_operand(l) or not plain_operand(r) { continue }
+        if has_comment(text, sp.start, sp.end) { continue }
+        var start = sp.start
+        var op: []u8 = " == "
+        var w = word_before(text, sp.start)
+        if eq(w, "not") {
+            // `not mem.eql(..)` is `a != b`: the `not` goes too.
+            var e = sp.start as usize
+            while e > 0 and byte(text, e - 1) == SPACE { e = e - 1 }
+            start = u32_of(e -% w.len)
+            op = " != "
+            w = word_before(text, start)
+        }
+        if not eql_context(w) { continue }
+        let after = next_byte(text, sp.end)
+        if not (after == 0 or after == NEWLINE or after == CARRIAGE_RETURN or after == 41 or
+            after == LBRACE or after == RBRACE or after == COMMA or after == 97 or after == 111) {
+            continue
+        }
+        var out = List(u8).init(acts.buf.alloc)
+        errdefer out.deinit()
+        add(&mut out, l)?
+        add(&mut out, op)?
+        add(&mut out, r)?
+        acts.begin(ActionKind.Generate, "Replace `mem.eql(u8, a, b)` with `a == b`", NONE)?
+        acts.edit(start, sp.end, out.as_slice())?
+        out.deinit()
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -1580,6 +1674,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     }
     done.deinit()
     match_to_is(an, text, lo, hi, acts)?
+    eql_to_eq(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
     Ok()
