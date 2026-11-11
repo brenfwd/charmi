@@ -270,6 +270,10 @@ pub const Fc = linear struct {
     /// and whether the value being untracked now is such an integer.
     laundered: List(u32),
     launder_now: bool,
+    /// Summary mode: the raw-pointer temporaries (`p = buf.ptr`) whose every use
+    /// copies bytes (`mem.copy`, `mem.set`) or is an `@noescape` extern argument:
+    /// reading them from a parameter's memory keeps nothing (D-1722).  Sorted.
+    byte_ptrs: List(u32),
     /// Summary mode: the pseudo-loan of a reference made up from memory the
     /// checker cannot trace (`forges`; an EXTERNAL loan of no parameter, so
     /// it flows into SINK like a parameter's).  NONE outside summary mode.
@@ -339,6 +343,7 @@ pub const Fc = linear struct {
             untracked: List(u32).init(alloc),
             laundered: List(u32).init(alloc),
             launder_now: false,
+            byte_ptrs: List(u32).init(alloc),
             forged_loan: NONE,
             kept: List(Kept).init(alloc),
             loans: List(Loan).init(alloc),
@@ -389,6 +394,7 @@ pub const Fc = linear struct {
         self.untracked.clear()
         self.laundered.clear()
         self.launder_now = false
+        self.byte_ptrs.clear()
         self.forged_loan = NONE
         self.kept.clear()
         self.loans.clear()
@@ -440,6 +446,7 @@ pub const Fc = linear struct {
             untracked,
             laundered,
             launder_now: _,
+            byte_ptrs,
             forged_loan: _,
             kept,
             loans,
@@ -512,6 +519,7 @@ pub const Fc = linear struct {
         unrolled_seen.deinit()
         untracked.deinit()
         laundered.deinit()
+        byte_ptrs.deinit()
         kept.deinit()
         (memos, sums)
     }
@@ -1183,7 +1191,9 @@ fn transfer_holds(
             if k.summarizing {
                 let dty = ptype(k, c, ts, a.dest)?
                 k.launder_now = not carries_loans(k, ts, dty)? and not reaches_raw(k, ts, dty)?
-                escape_untracked(k, c, ts, h.as_slice(), &a.value)?
+                if not reads_into_byte_ptr(k, &a) {
+                    escape_untracked(k, c, ts, h.as_slice(), &a.value)?
+                }
                 k.launder_now = false
                 if forges(k, c, ts, h.as_slice(), &a, new.as_slice())? {
                     sadd(&mut new, k.forged_loan)?
@@ -1231,13 +1241,13 @@ fn transfer_holds(
             }
             if k.summarizing {
                 if hands_off(c, &call) { escape_loans(k, h, arg_loans.as_slice())? }
-                untrack_operands(k, c, ts, h.as_slice(), c.op_list(call.args), false)?
+                untrack_call_args(k, c, ts, h.as_slice(), &call, false)?
                 note_call_laundering(k, c, ts, h.as_slice(), &call, sum)?
                 if call.dest is Some(d) {
                     let dty = ptype(k, c, ts, d)?
                     // A raw pointer result (`Buf.at`) may point into any argument.
                     if reaches_raw(k, ts, dty)? and not carries_loans(k, ts, dty)? {
-                        untrack_operands(k, c, ts, h.as_slice(), c.op_list(call.args), true)?
+                        untrack_call_args(k, c, ts, h.as_slice(), &call, true)?
                     }
                 }
             }
@@ -4429,6 +4439,126 @@ fn untrack_operands(
     Ok()
 }
 
+/// `untrack_operands` for the arguments of `call` that its extern function
+/// does not promise `@noescape` (D-1722).
+fn untrack_call_args(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    any: bool,
+) Abort!void {
+    let promised = extern_promise(c, call)
+    var i: usize = 0
+    for op in c.op_list(call.args) {
+        let bit = param_bit(i)
+        i = i +% 1
+        if promised & bit == 0 { untrack_operand(k, c, ts, h, op, any)? }
+    }
+    Ok()
+}
+
+/// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
+/// found harmless: no loan is lost by reading it (D-1722).
+fn reads_into_byte_ptr(k: &Fc, a: &cir.Assign) bool {
+    a.dest.proj.len == 0 and a.value is Rvalue.Use(_) and shas(k.byte_ptrs.as_slice(), a.dest.local)
+}
+
+/// A raw-pointer temporary read from memory (`p = buf.ptr`) whose every use
+/// copies bytes through it (`mem.copy`, `mem.set` of a type holding no
+/// reference) or passes it to an `@noescape` extern parameter cannot carry
+/// `buf`'s loan anywhere: reading it is not an untracked flow (D-1722).
+/// Fills `k.byte_ptrs`.  Every other use (a store, a call, a cast, a
+/// return) keeps the conservative rule.
+fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
+    var cands = List(u32).init(k.alloc)
+    defer cands.deinit()
+    var total = List(u32).init(k.alloc)
+    defer total.deinit()
+    var safe = List(u32).init(k.alloc)
+    defer safe.deinit()
+    var defs = List(u32).init(k.alloc)
+    defer defs.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            inst_uses_defs(c, &inst, &mut total, &mut defs)?
+            match inst {
+                Inst.Assign(a) => {
+                    if a.dest.proj.len == 0 and a.value is Rvalue.Use(u) and
+                        op_place(u.operand) is Some(src) and src.proj.len > 0 and
+                        is_plain_raw_ptr(k, c, ts, a.dest)? {
+                        sadd(&mut cands, a.dest.local)?
+                    }
+                    if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
+                        plain_locals(c.op_list(x.args), &mut safe)?
+                    }
+                },
+                Inst.Call(call) => {
+                    let promised = extern_promise(c, &call)
+                    var i: usize = 0
+                    for op in c.op_list(call.args) {
+                        if promised & param_bit(i) != 0 { plain_locals(&[op], &mut safe)? }
+                        i = i +% 1
+                    }
+                },
+                Inst.Discard(d) => plain_locals(&[d.operand], &mut safe)?,
+                _ => {},
+            }
+        }
+        term_uses(&bb.term, &mut total)?
+    }
+    total.sort_unstable()
+    safe.sort_unstable()
+    for d in cands.as_slice() {
+        if count_of(total.as_slice(), d) == count_of(safe.as_slice(), d) {
+            sadd(&mut k.byte_ptrs, d)?
+        }
+    }
+    Ok()
+}
+
+/// The locals of the operands that are whole locals (no projection).
+fn plain_locals(ops: []Operand, out: &mut List(u32)) Abort!void {
+    for op in ops {
+        if op_place(op) is Some(p) and p.proj.len == 0 { out.push(p.local)? }
+    }
+    Ok()
+}
+
+/// How often `x` occurs in the sorted `xs`.
+fn count_of(xs: []u32, x: u32) usize {
+    var i = lower32(xs, x)
+    var n: usize = 0
+    while xs.get(i) is Some(v) and *v == x {
+        n = n +% 1
+        i = i +% 1
+    }
+    n
+}
+
+/// `dest` is a raw pointer to memory holding no reference.
+fn is_plain_raw_ptr(k: &mut Fc, c: &Cir, ts: &mut Types, dest: Place) Abort!bool {
+    let ty = ptype(k, c, ts, dest)?
+    Ok(ts.kind(ty) is Ty.RawPtr(_) and not carries_loans(k, ts, ty)?)
+}
+
+/// `mem.copy` of elements holding no reference, or `mem.set`: the arguments'
+/// pointers are only dereferenced for bytes.
+fn copies_bytes(k: &mut Fc, c: &Cir, ts: &mut Types, x: &cir.Intrinsic) Abort!bool {
+    let name = c.bytes(x.name)
+    if mem.eql(u8, name, "mem.set") { return Ok(true) }
+    if not mem.eql(u8, name, "mem.copy") { return Ok(false) }
+    match x.type_arg {
+        Some(t) => Ok(not carries_loans(k, ts, t)?),
+        None => Ok(false),
+    }
+}
+
 /// `untrack_operand` for every value `rv` reads.
 fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rvalue) Abort!void {
     match *rv {
@@ -4638,6 +4768,7 @@ fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort
     if not carries_any_loan(k, c, ts)? { return Ok(NOTHING_ESCAPES) }
     k.summarizing = true
     make_cfg(k, c)?
+    find_byte_ptrs(k, c, ts)?
     collect_loans(k, c, ts, ds)?
     k.forged_loan = u32.try_from(k.loans.len())?
     let sink = Place { local: SINK, proj: cir.EMPTY }
@@ -5298,8 +5429,21 @@ fn fn_type_promise(ts: &Types, t: TypeId) u64 {
     }
 }
 
-/// At a call through a `dyn` view (`Callee.Slot`) or a `fn` value
-/// (`Callee.Indirect`): the member's or the `fn` type's `@noescape` promise
+/// The `@noescape` mask of an extern function's declaration (0: none, or not
+/// a call to an extern function): a trusted promise (D-1722).
+fn extern_promise(c: &Cir, call: &cir.Call) u64 {
+    match call.callee {
+        Callee.Extern(e) => match c.extern_fn(e) {
+            Some(x) => x.noescape,
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// At a call through a `dyn` view (`Callee.Slot`), a `fn` value
+/// (`Callee.Indirect`) or to an extern function: the member's, the `fn`
+/// type's or the extern's `@noescape` promise
 /// as a summary that keeps every other argument (the type-based rule) and
 /// none of the promised ones; None without a promise (D-1721).
 fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Summary {
@@ -5309,6 +5453,7 @@ fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Sum
             let t = otype(k, c, ts, op)?
             fn_type_promise(ts, t)
         },
+        Callee.Extern(_) => extern_promise(c, call),
         _ => 0,
     }
     if promised == 0 { return Ok(None) }

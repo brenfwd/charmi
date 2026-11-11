@@ -1,0 +1,69 @@
+// Trusted `@noescape` on an extern function's pointer parameter, and byte
+// copies through a raw pointer (D-1722).  `Fd.put` passes `buf.ptr` to a C
+// function that promises not to keep it, `Mem.put` copies with `mem.copy`:
+// both implement an interface whose member promises `@noescape buf`
+// (checked: B005 otherwise), so a `dyn` call lets the caller reuse its list
+// right after (before: B002 at `stage.push`).
+// expect-output:
+// hi!
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+
+extern "c" {
+    fn write(fd: i32, @noescape buf: *u8, n: usize) isize
+}
+
+const Sink = interface {
+    fn put(self: &mut Self, @noescape buf: []u8) io.IoError!usize
+}
+
+const Fd = @satisfies(Sink) struct {
+    fd: i32,
+
+    pub fn put(self: &mut Self, buf: []u8) io.IoError!usize {
+        // SAFETY: `buf.ptr` points to `buf.len` readable bytes.
+        let n = unsafe { write(self.fd, buf.ptr, buf.len) }
+        Ok(usize.try_from(n) ?? 0)
+    }
+}
+
+const Mem = @satisfies(Sink) struct {
+    out: [8]u8,
+    len: usize,
+
+    pub fn put(self: &mut Self, buf: []u8) io.IoError!usize {
+        let all: []mut u8 = &mut self.out
+        let room = all.slice_mut(self.len, 8) ?? return Err(io.IoError.Short)
+        match mem.copy(u8, room, buf) {
+            Ok(_) => {},
+            Err(_) => return Err(io.IoError.Short),
+        }
+        self.len += buf.len
+        Ok(buf.len)
+    }
+}
+
+fn send(s: dyn Sink, bytes: []u8) io.IoError!usize { s.put(bytes) }
+
+fn run() io.IoError!i32 {
+    var stage = List(u8).init(heap.page())
+    defer stage.deinit()
+    var fd = Fd { fd: 1 }
+    var m = Mem { out: [0u8] ** 8, len: 0 }
+    if stage.extend_from_slice("hi!\n").is_err() { return Ok(1) }
+    let a = send(dyn Sink(&mut fd), stage.as_slice())?
+    stage.clear()
+    if stage.push(b'x').is_err() { return Ok(3) }
+    let b = send(dyn Sink(&mut m), stage.as_slice())?
+    if stage.push(b'y').is_err() { return Ok(5) }
+    if a == 4 and b == 1 and m.len == 1 { Ok(0) } else { Ok(6) }
+}
+
+pub fn main() i32 {
+    match run() {
+        Ok(n) => n,
+        Err(_) => 9,
+    }
+}
