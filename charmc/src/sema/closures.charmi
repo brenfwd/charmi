@@ -173,7 +173,7 @@ pub fn call_closure(
         ),
         None => return Err(Abort.Internal),
     }
-    let hfn = call?
+    let hfn = hir.FnId.try_from(call?)?
     var ps = List(TypeId).init(ck.alloc)
     defer ps.deinit()
     var args = List(ExprId).init(ck.alloc)
@@ -970,9 +970,9 @@ fn finish_closure(
     cmodes.deinit()
     // The call function and its symbol.
     let (symbol, enclosing) = closure_symbol(ck, bc)?
-    var params = List(u32).init(ck.alloc)
+    var params = List(hir.LocalId).init(ck.alloc)
     errdefer params.deinit()
-    var self_local: u32 = ids.NONE
+    var self_local: ?hir.LocalId = None
     match kind {
         types.SelfKind.NoSelf => {},
         _ => {
@@ -982,7 +982,7 @@ fn finish_closure(
                 _ => ck.ts.ref_to(st, false)?,
             }
             let nm = ck.ds.text("self")?
-            self_local = ck.hir.add_local(hir.HLocal {
+            let sl = ck.hir.add_local(hir.HLocal {
                 name: nm,
                 ty: sty,
                 mutable: false,
@@ -992,10 +992,11 @@ fn finish_closure(
                 topic: false,
                 hygiene: 0,
             })?
-            params.push(self_local)?
+            params.push(sl)?
+            self_local = Some(sl)
         },
     }
-    var plocals = List(u32).init(ck.alloc)
+    var plocals = List(hir.LocalId).init(ck.alloc)
     errdefer plocals.deinit()
     var pi: usize = 0
     while pi < pnodes.len() {
@@ -1021,7 +1022,7 @@ fn finish_closure(
         if sema.core.is_err(pt) { has_error = true }
     }
     ptypes.deinit()
-    let prun = ck.hir.run(params.as_slice())?
+    let prun = ck.hir.typed_run(hir.LocalId, params.as_slice())?
     let nparams = u32.try_from(params.len()) ?? 0
     params.deinit()
     var cf = hir.new_function(tname, symbol, prun, ret, esp)
@@ -1038,14 +1039,14 @@ fn finish_closure(
     }
     if bc.v.unsafe_depth > 0 { cf.unsafe_context = true }  // its calls are written in `unsafe` code (D-127)
     let cfn = ck.hir.add_fn(cf)?
-    ck.ts.set_closure_call(st, cfn, has_error)?
+    ck.ts.set_closure_call(st, cfn as u32, has_error)?
     ck.syms.structs.push(st)?
     ck.scopes.closure_fns.push(cfn)?
     // The body, in a checker of its own: no enclosing loops, defers or
     // locals; `unsafe` context is lexical.
     let root = closure_scope(ck, bc)?
     if own_set != ids.NONE { error_sets.begin_closure_set(ck, own_set)? }
-    var cb = BodyChecker.init(ck.alloc, ids.NONE, cfn, bc.v.owner, nparams)
+    var cb = BodyChecker.init(ck.alloc, ids.NONE, Some(cfn), bc.v.owner, nparams)
     cb.v.closure_set = own_set
     if own_set != ids.NONE and want is Some(f) and types.is_result(&ck.ts, f.ret) {
         cb.v.closure_expected_error = result_arg(ck, f.ret, 1) ?? ids.NONE
@@ -1088,8 +1089,8 @@ pub fn closure_symbol(ck: &mut Checker, bc: &mut BodyChecker) Abort!(Text, ?hir.
     var sb = List(u8).init(ck.alloc)
     errdefer sb.deinit()
     var enclosing: ?hir.HFunction = None
-    if bc.v.hfn != ids.NONE {
-        enclosing = match ck.hir.func(bc.v.hfn) { Some(f) => Some(*f), None => None }
+    if bc.v.hfn is Some(_) {
+        enclosing = match ck.hir.fn_of(bc.v.hfn) { Some(f) => Some(*f), None => None }
     }
     match enclosing {
         Some(f) => {
@@ -1120,7 +1121,7 @@ pub fn ctor_closure(
     ret: TypeId,
     sp: Span,
     tname: Text,
-) Abort!(ExprId, u32, ExprId) {
+) Abort!(ExprId, hir.FnId, ExprId) {
     var nb = List(u8).init(ck.alloc)
     errdefer nb.deinit()
     nb.extend_from_slice(ck.ds.get_text(tname))?
@@ -1141,8 +1142,7 @@ pub fn ctor_closure(
         topic: false,
         hygiene: 0,
     })?
-    let pls: [1]u32 = [pl]
-    let prun = ck.hir.run(pls[0..1])?
+    let prun = ck.hir.typed_run(hir.LocalId, &[pl])?
     var cf = hir.new_function(tname, symbol, prun, ret, sp)
     cf.closure_of = Some(st)
     cf.locals = prun
@@ -1152,7 +1152,7 @@ pub fn ctor_closure(
         cf.foreign_target = f.foreign_target
     }
     let cfn = ck.hir.add_fn(cf)?
-    ck.ts.set_closure_call(st, cfn, false)?
+    ck.ts.set_closure_call(st, cfn as u32, false)?
     ck.syms.structs.push(st)?
     ck.scopes.closure_fns.push(cfn)?
     let pref = ck.hir.add_expr(p, sp, hir.HExprKind.LocalRef(hir.HLocalRef { local: pl }))?
@@ -1162,7 +1162,7 @@ pub fn ctor_closure(
 }
 
 /// Sets the body of the call function `cfn` a `ctor_closure` made.
-pub fn set_ctor_body(ck: &mut Checker, cfn: u32, body: ExprId) Abort!void {
+pub fn set_ctor_body(ck: &mut Checker, cfn: hir.FnId, body: ExprId) Abort!void {
     match ck.hir.func_mut(cfn) {
         Some(f) => { f.body = Some(body) },
         None => return Err(Abort.Internal),
@@ -1186,7 +1186,7 @@ fn inferred_set_ok_node(ck: &mut Checker, rn: ast.NodeId) ?ast.NodeId {
 pub const SetFit = struct {
     pub set: TypeId,
     pub expected: TypeId,
-    pub call: u32,
+    pub call: hir.FnId,
 }
 
 /// The `SetFit` of closure `st` (no captures) as a value of `fn` type `target`, else None: then it is an ordinary
@@ -1196,7 +1196,7 @@ pub fn set_fit(ck: &mut Checker, st: TypeId, target: TypeId) ?SetFit {
         Some(info) => (info.call, info.params, info.ret),
         None => return None,
     }
-    let call = call0 ?? return None
+    let call = hir.FnId.try_from(call0 ?? return None) ?? return None
     let want = match ck.ts.kind(target) {
         Ty.Fn(f) => f,
         _ => return None,
@@ -1225,7 +1225,7 @@ fn result_arg(ck: &mut Checker, t: TypeId, k: u32) ?TypeId {
 /// The function a `!T` closure is as a `fn(..) E!T` value `target` (D-1832): every variant of its inferred set must be
 /// a variant of `E` with the same payload (T001 at `sp` names the others; T031 if the set cannot be resolved yet), and
 /// the value is a function that calls the closure and widens its errors into `E` by name.  None when reported.
-pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!?u32 {
+pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!?hir.FnId {
     if not error_sets.ensure_error_set(ck, fit.expected, Some(sp), false)? { return Ok(None) }
     if not error_sets.ensure_error_set(ck, fit.set, Some(sp), false)? { return Ok(None) }
     var missing = List(types.EnumVariant).init(ck.alloc)
@@ -1277,7 +1277,7 @@ const THUNK_SYMBOL_SUFFIX: []u8 = ".as_fn#"
 
 /// `fn(p1, .., pn) E!T { widen(call(p1, .., pn)) }`: the closure's call function with its `Result(T, S)` widened into
 /// `Result(T, E)` (lowered as a `match` mapping each variant by name, like `?`).
-fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!u32 {
+fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!hir.FnId {
     let call_fn = *ck.hir.func(fit.call)?
     let ret = match ck.ts.kind(target) {
         Ty.Fn(f) => f.ret,
@@ -1293,12 +1293,12 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     })?
     let symbol = ck.ds.text(sb.as_slice())?
     sb.deinit()
-    var params = List(u32).init(ck.alloc)
+    var params = List(hir.LocalId).init(ck.alloc)
     errdefer params.deinit()
     var args = List(ExprId).init(ck.alloc)
     errdefer args.deinit()
     thunk_params(ck, call_fn.params, sp, &mut params, &mut args)?
-    let prun = ck.hir.run(params.as_slice())?
+    let prun = ck.hir.typed_run(hir.LocalId, params.as_slice())?
     params.deinit()
     let inner_ret = call_fn.ret
     let c = mk_call_fn(ck, inner_ret, sp, fit.call, args.as_slice())?
@@ -1322,12 +1322,12 @@ fn thunk_params(
     ck: &mut Checker,
     call_params: hir.IdRun,
     sp: Span,
-    params: &mut List(u32),
+    params: &mut List(hir.LocalId),
     args: &mut List(ExprId),
 ) Abort!void {
     var types_of = List(TypeId).init(ck.alloc)
     errdefer types_of.deinit()
-    for pl in ck.hir.ids_of(call_params) {
+    for pl in ck.hir.typed_ids(hir.LocalId, call_params) {
         let l = ck.hir.local(pl)?
         oom(types_of.push(l.ty))?
     }
@@ -1510,7 +1510,7 @@ fn closure_body(
     st: TypeId,
     kind: types.SelfKind,
     root: ScopeId,
-    self_local: u32,
+    self_local: ?hir.LocalId,
     tys: []TypeId,
     fspans: []Span,
     modes: []u32,
@@ -1518,9 +1518,9 @@ fn closure_body(
     cap_keys: []Text,
     caps: []Capture,
     pnodes: []ast.Param,
-    plocals: []u32,
+    plocals: []hir.LocalId,
 ) Abort!void {
-    let cfn = cb.v.hfn
+    let cfn = cb.v.hfn?
     let ret = match ck.hir.func(cfn) { Some(f) => f.ret, None => return Err(Abort.Internal) }
     // A closure is a fn value, which may reach code without the enclosing
     // function's features: compiled with the build's (D-329).
@@ -1544,7 +1544,7 @@ fn closure_body(
     }
     cb.v.scope = root
     let is_value = match kind { types.SelfKind.Value => true, _ => false }
-    var binds = List(u32).init(ck.alloc)
+    var binds = List(hir.PatId).init(ck.alloc)
     errdefer binds.deinit()
     var k: usize = 0
     while k < tys.len {
@@ -1553,16 +1553,17 @@ fn closure_body(
         let fname = *(cap_keys.get(k) ?? return Err(Abort.Internal))
         let fmode = *(modes.get(k) ?? return Err(Abort.Internal))
         let fcap = *(caps.get(k) ?? return Err(Abort.Internal))
-        var local: u32 = ids.NONE
+        var local: ?hir.LocalId = None
         var via_self = self_local
         if is_value {
-            local = sema.expr.new_local(ck, cb, fname, fty, false, fsp)?
-            if cb.capture_locals.insert(local) is Err(_) {
+            let l = sema.expr.new_local(ck, cb, fname, fty, false, fsp)?
+            if cb.capture_locals.insert(l) is Err(_) {
                 return Err(Abort.Internal)
             }
-            let pb = ck.hir.add_pat(fsp, fty, hir.HPatKind.Bind(hir.HPatBind { local: local }))?
+            let pb = ck.hir.add_pat(fsp, fty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
             binds.push(pb)?
-            via_self = ids.NONE
+            local = Some(l)
+            via_self = None
         }
         let idx = u32.try_from(ck.scopes.cap_recs.len()) ?? return Err(Abort.Internal)
         ck.scopes.cap_recs.push(state.CapRec {
@@ -1602,18 +1603,18 @@ fn closure_body(
         pk = pk +% 1
     }
     var body = check_block(ck, cb, cl.body.i, Some(ret), None, None)?
-    if is_value and self_local != ids.NONE {
+    if is_value and self_local is Some(sl) {
         // A linear closure owns its captures: the call first takes the
         // closure apart into one local per capture, so each linear capture
         // must be consumed by the body like a parameter (L001 at the
         // closing `}` otherwise).
-        let fr = ck.hir.run(binds.as_slice())?
+        let fr = ck.hir.typed_run(hir.PatId, binds.as_slice())?
         let pat = ck.hir.add_pat(esp, st, hir.HPatKind.Struct(hir.HPatStruct {
             struct_: st,
             fields: fr
         }))?
         let sref = ck.hir.add_expr(st, esp, hir.HExprKind.LocalRef(hir.HLocalRef {
-            local: self_local
+            local: sl
         }))?
         let let_ = ck.hir.add_stmt(esp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: sref }))?
         let bty = match ck.hir.expr(body) { Some(x) => x.ty, None => ret }
@@ -1624,11 +1625,11 @@ fn closure_body(
     binds.deinit()
     // `hfn.locals`: the parameters, then the body's locals.
     let old = (ck.hir.func(cfn) ?? return Err(Abort.Internal)).locals
-    var all = List(u32).init(ck.alloc)
+    var all = List(hir.LocalId).init(ck.alloc)
     errdefer all.deinit()
-    for l in ck.hir.ids_of(old) { all.push(l)? }
+    for l in ck.hir.typed_ids(hir.LocalId, old) { all.push(l)? }
     for l in cb.fn_locals.as_slice() { all.push(l)? }
-    let lr = ck.hir.run(all.as_slice())?
+    let lr = ck.hir.typed_run(hir.LocalId, all.as_slice())?
     all.deinit()
     if ck.hir.func_mut(cfn) is Some(f) {
         f.body = Some(body)
@@ -1804,7 +1805,13 @@ pub fn mk_field(
 }
 
 /// TEMP(8g): `hir.HCall(ty, span, fn, args)` of a closure's call function.
-pub fn mk_call_fn(ck: &mut Checker, ty: TypeId, sp: Span, cfn: u32, args: []ExprId) Abort!ExprId {
+pub fn mk_call_fn(
+    ck: &mut Checker,
+    ty: TypeId,
+    sp: Span,
+    cfn: hir.FnId,
+    args: []ExprId,
+) Abort!ExprId {
     let r = ck.hir.run(args)?
     ck.hir.add_expr(ty, sp, hir.HExprKind.Call(hir.HCall { func: hir.Callee.Fn(cfn), args: r }))
 }
@@ -1818,13 +1825,13 @@ pub fn local_ty(ck: &mut Checker, l: LocalId) TypeId {
 }
 
 /// TEMP(8g): the type of the first parameter of HIR function `cfn`.
-pub fn fn_param0_ty(ck: &mut Checker, cfn: u32) TypeId {
+pub fn fn_param0_ty(ck: &mut Checker, cfn: hir.FnId) TypeId {
     let ps = match ck.hir.func(cfn) {
         Some(f) => f.params,
         None => return 0,
     }
-    let l = match ck.hir.ids_of(ps).get(0) {
-        Some(x) => *x,
+    let l = match ck.hir.typed_at(hir.LocalId, ps, 0) {
+        Some(x) => x,
         None => return 0,
     }
     match ck.hir.local(l) {
@@ -1851,8 +1858,8 @@ pub fn capture_info(ck: &mut Checker, id: u32) CaptureInfo {
             mode: r.mode as u32,
             index: r.index,
             ty: r.ty,
-            self_local: if r.self_local == ids.NONE { None } else { Some(r.self_local) },
-            local: if r.local == ids.NONE { None } else { Some(r.local) }
+            self_local: r.self_local,
+            local: r.local
         },
         None => CaptureInfo {
             name: Text { start: 0, len: 0 },
@@ -2026,7 +2033,7 @@ pub fn mk_block_full(
     is_unsafe: bool,
     blk: NodeId,
 ) Abort!ExprId {
-    let run = ck.hir.run(stmts)?
+    let run = ck.hir.typed_run(StmtId, stmts)?
     // For `charmi audit` (phase 4f, D-188): the macro whose `quote` made
     // the `unsafe` keyword, if one did.
     var origin: ?hir.OriginId = None
@@ -2051,8 +2058,8 @@ pub fn mk_block_full(
     }
     let h = ck.hir.add_expr(ty, sp, hir.HExprKind.Block(b))?
     if is_unsafe {
-        if bc.v.hfn != ids.NONE {
-            ck.ctr.fn_unsafe.push((bc.v.hfn, h))?
+        if bc.v.hfn is Some(hf) {
+            ck.ctr.fn_unsafe.push((hf, h))?
         } else if origin.is_some() {
             ck.ctr.const_unsafe.push(h)?
         }
