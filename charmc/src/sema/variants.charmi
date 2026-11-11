@@ -1602,14 +1602,9 @@ pub fn check_map(
         return expr.err_expr(ck, esp)
     }
     let csp = coerce.hspan(ck, cur)
-    var v = cur
-    if hir.is_place(&ck.hir, &ck.ts, v) and not types.is_copyable(&mut ck.ts, st)? {
-        if not coerce.check_move_out(ck, bc, v, true)? {
-            infer_unused_args(ck, bc, args)?
-            return expr.err_expr(ck, esp)
-        }
-    } else if not hir.is_place(&ck.hir, &ck.ts, v) {
-        v = coerce.use_value(ck, bc, v)?
+    let v = match receiver_value(ck, bc, args, cur, st)? {
+        Some(x) => x,
+        None => return expr.err_expr(ck, esp),
     }
     let a0 = arg(ck, args, 0)
     let hint = map_fn_hint(ck, bc, a0, name, st)?
@@ -1788,6 +1783,396 @@ pub fn check_map(
     let scrut = mk_local_ref(ck, st, span, recv_local)?
     let m = mk_match(ck, new_ty, span, scrut, arms[0..2], name_span, "")?
     mk_block(ck, new_ty, span, stmts.as_slice(), m)
+}
+
+/// The receiver of a desugared `?T` / `E!T` method as a value: a
+/// non-copyable place is moved out (None if it may not be: reported, and
+/// `args` inferred).
+fn receiver_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: Args,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    if hir.is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
+        if not coerce.check_move_out(ck, bc, cur, true)? {
+            infer_unused_args(ck, bc, args)?
+            return Ok(None)
+        }
+        return Ok(Some(cur))
+    }
+    if hir.is_place(&ck.hir, &ck.ts, cur) { return Ok(Some(cur)) }
+    Ok(Some(coerce.use_value(ck, bc, cur)?))
+}
+
+/// The conversions between `?T` and `E!T` (D-1771).
+pub const ConvertMethod = enum {
+    /// `o.ok_or(e)`: `Some(x)` to `Ok(x)`, `None` to `Err(e)` (`e` evaluated first).
+    OkOr,
+    /// `o.ok_or_else(f)`: `None` to `Err(f())`.
+    OkOrElse,
+    /// `r.ok()`: `Ok(x)` to `Some(x)`, the error dropped.
+    Ok,
+    /// `r.err()`: `Err(e)` to `Some(e)`, the value dropped.
+    Err,
+    /// `o.as_ref()`: `?&T` borrowing the payload of the place `o`.
+    AsRef,
+    /// `o.as_mut()`: `?&mut T`, `o` a mutable place.
+    AsMut,
+}
+
+/// The conversion method `name` of `st`, if it is one.
+pub fn convert_method(ck: &mut Checker, name: []u8, st: TypeId) ?ConvertMethod {
+    if types.is_option(&ck.ts, st) {
+        if mem.eql(u8, name, "ok_or") { return Some(ConvertMethod.OkOr) }
+        if mem.eql(u8, name, "ok_or_else") { return Some(ConvertMethod.OkOrElse) }
+        if mem.eql(u8, name, "as_ref") { return Some(ConvertMethod.AsRef) }
+        if mem.eql(u8, name, "as_mut") { return Some(ConvertMethod.AsMut) }
+    } else if types.is_result(&ck.ts, st) {
+        if mem.eql(u8, name, "ok") { return Some(ConvertMethod.Ok) }
+        if mem.eql(u8, name, "err") { return Some(ConvertMethod.Err) }
+    }
+    None
+}
+
+/// `o.ok_or(e)`, `o.ok_or_else(f)`, `r.ok()` and `r.err()` (D-1771),
+/// desugared as `map` is: `{ let $conv_value = o; let $conv_arg = e;
+/// match $conv_value { Some(x) => Ok(x), None => Err($conv_arg) } }`.
+pub fn check_convert(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    method: ConvertMethod,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let takes_arg = match method {
+        ConvertMethod.OkOr => true,
+        ConvertMethod.OkOrElse => true,
+        _ => false,
+    }
+    let want: u32 = if takes_arg { 1 } else { 0 }
+    if args.len != want {
+        t002_count(ck, name, want, args.len, esp)?
+        infer_unused_args(ck, bc, args)?
+        return expr.err_expr(ck, esp)
+    }
+    match method {
+        ConvertMethod.AsRef => return check_as_ref(ck, bc, esp, name, false, cur, st),
+        ConvertMethod.AsMut => return check_as_ref(ck, bc, esp, name, true, cur, st),
+        _ => {},
+    }
+    let csp = coerce.hspan(ck, cur)
+    let v = match receiver_value(ck, bc, args, cur, st)? {
+        Some(x) => x,
+        None => return expr.err_expr(ck, esp),
+    }
+    var stmts = List(StmtId).init(ck.alloc)
+    defer stmts.deinit()
+    let recv_local = new_local(ck, bc, "$conv_value", st, false, csp)?
+    let rpb = mk_pat_bind(ck, csp, st, recv_local)?
+    stmts.push(mk_let(ck, csp, rpb, v)?)?
+    let some_t = targ(ck, st, 0)
+    match method {
+        ConvertMethod.OkOr => {
+            let a0 = arg(ck, args, 0)
+            let hint = convert_err_hint(ck, bc, a0)?
+            var eh = coerce.check_expr(ck, bc, a0, hint)?
+            if core.is_err(coerce.hty(ck, eh)) { return expr.err_expr(ck, esp) }
+            eh = coerce.materialize(ck, bc, eh, hint)?
+            let esp0 = coerce.hspan(ck, eh)
+            let et = coerce.hty(ck, eh)
+            if et == types.NEVER or types.is_linear(&mut ck.ts, et)? {
+                ok_or_needs_free(ck, et, esp0)?
+                return expr.err_expr(ck, esp)
+            }
+            let new_ty = layout_checks.result_of(ck, some_t, et)?
+            let err_local = new_local(ck, bc, "$conv_arg", et, false, esp0)?
+            let epb = mk_pat_bind(ck, esp0, et, err_local)?
+            let ev = coerce.use_value(ck, bc, eh)?
+            stmts.push(mk_let(ck, esp0, epb, ev)?)?
+            let eref = mk_local_ref(ck, et, esp, err_local)?
+            let none_v = variant_value(ck, new_ty, types.ERR_VARIANT, Some(eref), esp)?
+            convert_match(
+                ck,
+                bc,
+                esp,
+                stmts.as_slice(),
+                recv_local,
+                st,
+                new_ty,
+                types.SOME_VARIANT,
+                types.OK_VARIANT,
+                none_v,
+            )
+        },
+        ConvertMethod.OkOrElse => {
+            let a0 = arg(ck, args, 0)
+            let hint = match convert_err_hint(ck, bc, a0)? {
+                Some(e) => {
+                    let ps: [0]TypeId = []
+                    Some(ck.ts.fn_type(ps[0..0], e, false, false)?)
+                },
+                None => None,
+            }
+            var fh = coerce.check_expr(ck, bc, a0, hint)?
+            if core.is_err(coerce.hty(ck, fh)) { return expr.err_expr(ck, esp) }
+            fh = coerce.materialize(ck, bc, fh, hint)?
+            let fsp = coerce.hspan(ck, fh)
+            let fty = coerce.hty(ck, fh)
+            let (params, out_t) = match callable_sig(ck, fh)? {
+                Some(sig) => sig,
+                None => {
+                    say(
+                        ck,
+                        "`ok_or_else` needs a function or closure that makes the error, found `",
+                    )?
+                    say_ty(ck, fty)?
+                    say(ck, "`")?
+                    let m = take(ck)?
+                    let l = label(ck, "not callable")?
+                    let hp = label(
+                        ck,
+                        "write `ok_or_else(fn () { .. })`, or `ok_or(e)` for an error value",
+                    )?
+                    report(ck, "T001", m, fsp, l, Some(hp))?
+                    return expr.err_expr(ck, esp)
+                },
+            }
+            if core.is_err(out_t) { return expr.err_expr(ck, esp) }
+            let nparams = match ck.ts.kind(params) {
+                Ty.Tuple(el) => el.len,
+                _ => 0,
+            }
+            if nparams != 0 {
+                say(
+                    ck,
+                    "the function passed to `ok_or_else` must take no arguments, but it takes ",
+                )?
+                put_u32(ck, nparams)?
+                let m = take(ck)?
+                let l = label(ck, "called with no arguments when the option is `None`")?
+                report(ck, "T002", m, fsp, l, None)?
+                return expr.err_expr(ck, esp)
+            }
+            if map_receiver_error(ck, fh, name)? { return expr.err_expr(ck, esp) }
+            if types.is_linear(&mut ck.ts, fty)? {
+                let m = label(
+                    ck,
+                    "linear closure passed to `ok_or_else`, which calls it only if the value is `None`",
+                )?
+                let l = label(ck, "a linear closure must be called exactly once")?
+                let hp = label(
+                    ck,
+                    "`match` on the option and use the moved value in the `None` arm (decisions D-092, D-1771)",
+                )?
+                report(ck, "L009", m, fsp, l, Some(hp))?
+                return expr.err_expr(ck, esp)
+            }
+            if out_t == types.NEVER or types.is_linear(&mut ck.ts, out_t)? {
+                ok_or_needs_free(ck, out_t, fsp)?
+                return expr.err_expr(ck, esp)
+            }
+            let new_ty = layout_checks.result_of(ck, some_t, out_t)?
+            var target = fh
+            if not is_fn_ref(ck, fh) {
+                let f_local = new_local(ck, bc, "$conv_fn", fty, true, fsp)?
+                let fpb = mk_pat_bind(ck, fsp, fty, f_local)?
+                let fv = coerce.use_value(ck, bc, fh)?
+                stmts.push(mk_let(ck, fsp, fpb, fv)?)?
+                target = mk_local_ref(ck, fty, fsp, f_local)?
+            }
+            let noargs: [0]ExprId = []
+            let called = calls.call_hir(ck, bc, target, noargs[0..0], esp, fsp)?
+            let none_v = variant_value(ck, new_ty, types.ERR_VARIANT, Some(called), esp)?
+            convert_match(
+                ck,
+                bc,
+                esp,
+                stmts.as_slice(),
+                recv_local,
+                st,
+                new_ty,
+                types.SOME_VARIANT,
+                types.OK_VARIANT,
+                none_v,
+            )
+        },
+        _ => {
+            let is_ok = match method {
+                ConvertMethod.Ok => true,
+                _ => false,
+            }
+            let keep_k = if is_ok { types.OK_VARIANT } else { types.ERR_VARIANT }
+            let drop_k = 1 -% keep_k
+            let keep_t = types.variant_payload_mk(&mut ck.ts, st, keep_k)?
+                ?? return Err(Abort.Internal)
+            if types.variant_payload_mk(&mut ck.ts, st, drop_k)? is Some(dt) {
+                if types.is_linear(&mut ck.ts, dt)? {
+                    say(ck, "`")?
+                    say(ck, name)?
+                    say(ck, "()` drops the `")?
+                    say_variant_name(ck, st, drop_k)?
+                    say(ck, "` payload, but `")?
+                    say_ty(ck, dt)?
+                    say(ck, "` is linear")?
+                    let m = take(ck)?
+                    let l = label(ck, "the dropped payload must be consumed")?
+                    let hp = label(
+                        ck,
+                        "`match` on the result and consume the payload in its arm (decisions D-092, D-1771)",
+                    )?
+                    report(ck, "L006", m, esp, l, Some(hp))?
+                    return expr.err_expr(ck, esp)
+                }
+            }
+            let new_ty = layout_checks.option_of(ck, keep_t)?
+            let none_v = variant_value(ck, new_ty, types.NONE_VARIANT, None, esp)?
+            convert_match(
+                ck,
+                bc,
+                esp,
+                stmts.as_slice(),
+                recv_local,
+                st,
+                new_ty,
+                keep_k,
+                types.SOME_VARIANT,
+                none_v,
+            )
+        },
+    }
+}
+
+/// `o.as_ref()` / `o.as_mut()` (D-1771): `match &o { Some(x) => Some(x),
+/// None => None }` (`&mut o` for `as_mut`), a by-reference match on the
+/// place `o`, so the result borrows `o` as the written `match` would.
+fn check_as_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    name: []u8,
+    mut_: bool,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let csp = coerce.hspan(ck, cur)
+    if not hir.is_place(&ck.hir, &ck.ts, cur) {
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "()` borrows its receiver, but this option is a temporary")?
+        let m = take(ck)?
+        let l = label(ck, "dropped at the end of the statement")?
+        let hp = label(
+            ck,
+            "bind the option with `let` first, then borrow the name (decisions D-1771)",
+        )?
+        report(ck, "B003", m, csp, l, Some(hp))?
+        return expr.err_expr(ck, esp)
+    }
+    if mut_ {
+        if methods.place_mutability(ck, bc, cur)? is Some(reason) {
+            let what = ck.ds.text(name)?
+            methods.t006_borrow(ck, bc, cur, what, esp, reason)?
+            return expr.err_expr(ck, esp)
+        }
+    }
+    let ref_t = ck.ts.ref_to(st, mut_)?
+    let borrowed = control.mk_addr_of(ck, ref_t, csp, cur, mut_)?
+    let place = ck.hir.add_expr(st, csp, hir.HExprKind.Deref(hir.HDeref {
+        base: borrowed,
+        raw_owned: false
+    }))?
+    let payload_t = targ(ck, st, 0)
+    let bind_t = ck.ts.ref_to(payload_t, mut_)?
+    let new_ty = layout_checks.option_of(ck, bind_t)?
+    let bound = new_local(ck, bc, "$as_ref", bind_t, false, esp)?
+    let bpb = mk_pat_bind(ck, esp, payload_t, bound)?
+    let some_pat = mk_pat_variant(ck, esp, st, types.SOME_VARIANT, Some(bpb))?
+    let bref = mk_local_ref(ck, bind_t, esp, bound)?
+    let some_v = variant_value(ck, new_ty, types.SOME_VARIANT, Some(bref), esp)?
+    let arm1 = mk_arm(ck, some_pat, some_v, esp)?
+    let none_pat = mk_pat_variant(ck, esp, st, types.NONE_VARIANT, None)?
+    let none_v = variant_value(ck, new_ty, types.NONE_VARIANT, None, esp)?
+    let arm2 = mk_arm(ck, none_pat, none_v, esp)?
+    let arms: [2]ArmId = [arm1, arm2]
+    mk_match(ck, new_ty, esp, place, arms[0..2], esp, if mut_ { "mut" } else { "ref" })
+}
+
+/// The error type an `ok_or` argument is checked against: the error enum of
+/// the enclosing function's `E!T` result, so that `o.ok_or(.NotFound)`
+/// needs no type name; only for a `.Name` argument or a closure (D-1771).
+fn convert_err_hint(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId) Abort!?TypeId {
+    let n = helpers.unparen(&ck.ast, ast.NodeId { i: a0 })
+    let kind = match ck.ast.get(n) { Some(x) => x.kind, None => return Ok(None) }
+    let wanted = match kind {
+        ast.Kind.DotName(_) => true,
+        ast.Kind.Closure(_) => true,
+        _ => false,
+    }
+    if not wanted { return Ok(None) }
+    let ret = trycoalesce.hfn_ret(ck, bc)
+    if not types.is_result(&ck.ts, ret) { return Ok(None) }
+    let e = targ(ck, ret, 1)
+    // An inferred error set (`!T`) widens from any enum: no hint.
+    if ck.ts.enum_of(e).is_none() or ck.ts.error_set_of(e).is_some() { return Ok(None) }
+    Ok(Some(e))
+}
+
+/// T001: the error of `ok_or` / `ok_or_else` is linear (or `never`).
+fn ok_or_needs_free(ck: &mut Checker, et: TypeId, sp: Span) Abort!void {
+    say(ck, "`ok_or` takes a free error value; `")?
+    say_ty(ck, et)?
+    say(ck, "` is ")?
+    say(ck, if et == types.NEVER { "`never`" } else { "linear" })?
+    let m = take(ck)?
+    let l = label(ck, "kept only when the option is `None`")?
+    let hp = label(
+        ck,
+        "`match` on the option and build the error in the `None` arm (decisions D-1771)",
+    )?
+    report(ck, "T001", m, sp, l, Some(hp))
+}
+
+/// `{ stmts; match $conv_value { K(x) => K'(x), _ => other } }`: the payload
+/// of variant `keep_k` of `st` moves into variant `keep_into` of
+/// `new_ty`; the other variant (its payload, if any, free) gives `other`.
+fn convert_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    stmts: []StmtId,
+    recv_local: LocalId,
+    st: TypeId,
+    new_ty: TypeId,
+    keep_k: u32,
+    keep_into: u32,
+    other: ExprId,
+) Abort!ExprId {
+    let keep_t = types.variant_payload_mk(&mut ck.ts, st, keep_k)? ?? return Err(Abort.Internal)
+    let keep_local = new_local(ck, bc, "$conv_in", keep_t, false, sp)?
+    let keep_ref = mk_local_ref(ck, keep_t, sp, keep_local)?
+    let kpb = mk_pat_bind(ck, sp, keep_t, keep_local)?
+    let keep_pat = mk_pat_variant(ck, sp, st, keep_k, Some(kpb))?
+    let kv = variant_value(ck, new_ty, keep_into, Some(keep_ref), sp)?
+    let arm1 = mk_arm(ck, keep_pat, kv, sp)?
+    let other_k = 1 -% keep_k
+    let other_bind = match types.variant_payload_mk(&mut ck.ts, st, other_k)? {
+        Some(other_t) => {
+            let other_local = new_local(ck, bc, "$conv_other", other_t, false, sp)?
+            Some(mk_pat_bind(ck, sp, other_t, other_local)?)
+        },
+        None => None,
+    }
+    let other_pat = mk_pat_variant(ck, sp, st, other_k, other_bind)?
+    let arm2 = mk_arm(ck, other_pat, other, sp)?
+    let arms: [2]ArmId = [arm1, arm2]
+    let scrut = mk_local_ref(ck, st, sp, recv_local)?
+    let m = mk_match(ck, new_ty, sp, scrut, arms[0..2], sp, "")?
+    mk_block(ck, new_ty, sp, stmts, m)
 }
 
 /// The receiver adjustment the desugared call of `fh` needs, checked up

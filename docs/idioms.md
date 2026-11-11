@@ -268,7 +268,9 @@ let k = match nkids.last() {
 let k = *(nkids.last() ?? &0)
 ```
 
-For an owned `?T` it is just `opt ?? 0`; with `?&T`, borrow the default (`?? &0`) or match.
+For an owned `?T` it is just `opt ?? 0`; with `?&T`, borrow the default (`?? &0`) or match.  When absence is an
+error, `opt.ok_or(.NotFound)?` turns the option into the function's `E!T` (11r, D-1771); `r.ok() ?? d` drops a free
+error.
 
 *Why:* one line, and `??` evaluates its right side only when needed (so the default may be a call or a
 diverging expression).
@@ -843,7 +845,9 @@ A linear container of linear elements is emptied with `for t in xs.drain() {..}`
 (`mem.eql`), cut (`truncate`), or sort (11 hand-written sorts and `support/sort.charmi` in charmc); a `List` scanned
 linearly as a set or map.
 
-*Write:* `xs.extend_from_slice(s)?`, `xs.truncate(n)`, `xs.last()`, `xs.sort()?` (stable) / `sort_unstable()`,
+*Write:* `xs.extend_from_slice(s)?`, `xs.push_n(n, v)?` / `xs.resize(n, v)?` (not `extend_from_slice(&[v] ** N)`),
+`xs.find(fn |id| (p: &P) bool { p.id == id })` / `xs.position(..)` (11r), `xs.truncate(n)`, `xs.last()`,
+`xs.sort()?` (stable) / `sort_unstable()`,
 `Set(T)` for membership and deduplication, `Map(K, V)` (`get`, `entry(k, d)`) for lookup.  Output order must not
 depend on hashing (`Map` iteration order is unspecified): sort, or use an insertion-ordered container (charmc's
 `support.omap`).
@@ -1121,10 +1125,11 @@ is none) or for `heap.page()` (L6).
 
 | Meaning | Name |
 |---|---|
-| make an empty owner / release it | `init(alloc)` / `deinit(self: Self)`; `with_capacity(alloc, n)` |
+| make an empty owner / release it | `init(alloc)` / `deinit(self: Self)`; `with_capacity(alloc, n)` (`String.init` too; `new()` only for values without an allocator) |
 | make from a value, may fail | `from(alloc, x)`, `from_utf8(b)`, `T.try_from(x)` |
 | take ownership, hand it back on failure | `try_push`, `try_insert`, `Box.try_new` (`(E, T)!R`) |
-| look up | `get(k) ?&V`, `get_mut(k) ?&mut V`, `first()`, `last()` |
+| look up | `get(k) ?&V`, `get_mut(k) ?&mut V`, `first()`, `last()`, `find(pred) ?&T`, `position(pred) ?usize` |
+| convert an option / result | `ok_or(e)`, `ok_or_else(f)`, `ok()`, `err()`, `map(f)`, `map_err(f)` |
 | predicate | `is_empty()`, `is_some()`, `starts_with(p)`, `contains(&x)` |
 | cheap borrowed view | `as_slice()`, `as_str()`, `as_bytes()` |
 | converting, may allocate | `to_string(alloc)`, `to_hex` |
