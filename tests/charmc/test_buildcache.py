@@ -12,7 +12,10 @@ private ``XDG_CACHE_HOME``.
 * a failing compile replays its diagnostics and exit status;
 * ``--no-cache`` and ``CHARMI_NO_CACHE=1`` write no entry;
 * a truncated or corrupt entry is a miss and is written again;
-* ``CHARMI_CACHE_MAX`` evicts; ``charmc cache dir|stats|clean``.
+* ``CHARMI_CACHE_MAX`` evicts; ``charmc cache dir|stats|clean``;
+* the cache is relocatable (shareable across machines): the same package in
+  another directory hits, and no entry holds an absolute path, the user
+  name or $HOME.
 
 Entries are ``$XDG_CACHE_HOME/charmc/<ns>/<xx>/<key>.entry``.  Whether a
 compile hit is judged by ``cache_outcome`` alone (an entry created or
@@ -27,6 +30,7 @@ failure.
 
 from __future__ import annotations
 
+import getpass
 import os
 import shutil
 import subprocess
@@ -171,30 +175,34 @@ class CacheCase(unittest.TestCase):
 
     def run_charmc(self, args: list[str], outputs: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
                    cwd: str | None = None) -> Result:
-        """``charmc ARGS`` in the package (or ``cwd``); ``outputs`` (paths)
-        are removed first and read afterwards."""
-        for p in outputs:
-            if os.path.exists(p):
-                os.remove(p)
+        """``charmc ARGS`` in the package (or ``cwd``); ``outputs`` (paths,
+        absolute or relative to the run's directory) are removed first and
+        read afterwards."""
+        cwd = cwd or self.pkg
+        for o in outputs:
+            if os.path.exists(os.path.join(cwd, o)):
+                os.remove(os.path.join(cwd, o))
         try:
-            p = subprocess.run([charmc()] + args, cwd=cwd or self.pkg, env=self.env(extra_env),
+            p = subprocess.run([charmc()] + args, cwd=cwd, env=self.env(extra_env),
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             self.fail(f"charmc {' '.join(args)}: no answer in {TIMEOUT:.0f} s")
         files: dict[str, bytes | None] = {}
         for o in outputs:
-            if os.path.exists(o):
-                with open(o, "rb") as f:
-                    files[os.path.relpath(o, self.out)] = f.read()
+            full = os.path.join(cwd, o)
+            name = os.path.relpath(o, self.out) if os.path.isabs(o) else o
+            if os.path.exists(full):
+                with open(full, "rb") as f:
+                    files[name] = f.read()
             else:
-                files[os.path.relpath(o, self.out)] = None
+                files[name] = None
         return Result(p.returncode, p.stdout, p.stderr, files)
 
     def compile(self, args: list[str], outputs: tuple[str, ...] = (),
-                extra_env: dict[str, str] | None = None) -> tuple[Result, str]:
+                extra_env: dict[str, str] | None = None, cwd: str | None = None) -> tuple[Result, str]:
         """A compile and how it used the `build` namespace."""
         before = entries(self.xdg)
-        r = self.run_charmc(args, outputs, extra_env)
+        r = self.run_charmc(args, outputs, extra_env, cwd)
         return r, cache_outcome(before, entries(self.xdg))
 
     def assertSameResult(self, a: Result, b: Result, what: str) -> None:
@@ -493,6 +501,79 @@ class EvictionTests(CacheCase):
         self.assertGreater(self.total(), 1024, "the entries of one build are smaller than 1K: the eviction test proves nothing")
         st = self.run_charmc(["cache", "stats"], extra_env={"CHARMI_CACHE_MAX": "0"})
         self.assertIn(b"limit: none", st.stdout, st.show())
+
+
+class RelocationTests(CacheCase):
+    """The cache is shareable across machines (a monorepo's remote cache,
+    later): the same package in another directory hits the entries the
+    first one wrote, and no entry holds an absolute path, the user name or
+    $HOME."""
+
+    REL_ARGS = ["build", "src/main.charmi", "-o", "out/prog", "--emit-llvm=out/prog.ll",
+                "--emit-obj", "out/prog.o", "--emit-deps", "out/prog.d"]
+    REL_OUTS = ("out/prog", "out/prog.ll", "out/prog.o", "out/prog.d")
+
+    def copies(self) -> tuple[str, str]:
+        # Different absolute paths, of different lengths.
+        a = os.path.join(self.tmp, "a", "pkg")
+        b = os.path.join(self.tmp, "bb", "deeper", "pkg")
+        for d in (a, b):
+            shutil.copytree(self.pkg, d)
+            os.mkdir(os.path.join(d, "out"))
+        return a, b
+
+    def test_other_directory_hits(self) -> None:
+        a, b = self.copies()
+        for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ()),
+                           (["check", "src/main.charmi"], ())):
+            ra, oa = self.compile(args, outs, cwd=a)
+            self.assertOutcome(oa, "miss", f"`{' '.join(args)}` in {a}", ra)
+            rb, ob = self.compile(args, outs, cwd=b)
+            self.assertOutcome(ob, "hit", f"`{' '.join(args)}` in {b} after {a}", rb)
+            self.assertSameResult(ra, rb, f"`{' '.join(args)}` in two directories")
+            rn = self.run_charmc(args + ["--no-cache"], outs, cwd=b)
+            self.assertSameResult(rb, rn, f"`{' '.join(args)}` in {b} and --no-cache")
+
+    def test_other_directory_edit_misses(self) -> None:
+        # The hit across directories still sees the copy's own files.
+        a, b = self.copies()
+        self.compile(self.REL_ARGS, self.REL_OUTS, cwd=a)
+        write(os.path.join(b, "src", "util.charmi"), "pub fn value() i32 { 42 }\n")
+        rb, ob = self.compile(self.REL_ARGS, self.REL_OUTS, cwd=b)
+        self.assertOutcome(ob, "miss", "the edited copy", rb)
+        p = subprocess.run([os.path.join(b, "out", "prog")], capture_output=True, timeout=60)
+        self.assertEqual(p.stdout.decode(), "util 42 helper 1 embed 3\n")
+
+    def test_no_machine_paths_in_entries(self) -> None:
+        a, b = self.copies()
+        for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ())):
+            self.run_charmc(args, outs, cwd=a)
+        needles: dict[str, bytes] = {}
+        for what, text in (("the temporary root", self.tmp), ("its real path", os.path.realpath(self.tmp)),
+                           ("$HOME", os.environ.get("HOME", "")), ("the cache directory", self.xdg),
+                           ("the compiler's path", os.path.dirname(charmc()))):
+            if len(text) > 1:
+                needles[f"{what} ({text})"] = text.encode()
+        try:
+            user = getpass.getuser()
+        except (KeyError, OSError):
+            user = ""
+        if len(user) >= 4:
+            needles[f"the user name ({user})"] = user.encode()
+        found: list[str] = []
+        got = entries(self.xdg)
+        self.assertTrue(got, "no entries to look at")
+        for rel in sorted(got):
+            with open(os.path.join(self.xdg, "charmc", rel), "rb") as f:
+                data = f.read()
+            for what, n in needles.items():
+                i = data.find(n)
+                if i >= 0:
+                    ctx = data[max(0, i - 40):i + len(n) + 40]
+                    found.append(f"{rel}: {what} at byte {i}: {ctx!r}")
+        if found:
+            self.fail("entries hold machine-specific paths (a cache shared across machines needs none):\n"
+                      + "\n".join(found))
 
 
 class CacheCommandTests(CacheCase):
