@@ -271,7 +271,7 @@ class BootstrapChainTests(unittest.TestCase):
 
 
 class WasmRouteTests(unittest.TestCase):
-    """The tests' charmc from the wasm route (D-2040): tests/compiler.py's choice and keys, and
+    """The tests' charmc from the wasm route (D-1951): tests/compiler.py's choice and keys, and
     bootstrap/wasm_bootstrap.sh's `--stop-after` (nothing is built)."""
 
     WASM = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")

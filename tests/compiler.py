@@ -1,4 +1,4 @@
-"""The compiler the test drivers run (decisions D-1374, D-2040): `$CHARMC` when ci.sh exported it, else HEAD's charmc
+"""The compiler the test drivers run (decisions D-1374, D-1951): `$CHARMC` when ci.sh exported it, else HEAD's charmc
 as the wasm route builds it (`uv run python tests/charmc/wasm_build.py`: the checked-in wasm seed's stage 1, then
 HEAD; cached host-wide by the hash of charmc/, std/, the level and the seed's manifest), or, with
 CHARMI_HEAD_ROUTE=chain (the default on macOS), as the Python-rooted chain builds it (`uv run python

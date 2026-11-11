@@ -2212,7 +2212,7 @@ def main(argv: list[str]) -> int:
         return run_perf_tests(args.verbose)
     if args.compiler in ("", "charmc") and not args.lint:
         # charmc, the compiler (D-1374): HEAD's charmc as the wasm route builds
-        # it (D-2040), against the expectations; its known failures are listed.
+        # it (D-1951), against the expectations; its known failures are listed.
         import compiler as charmc_compiler
         binary = charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):

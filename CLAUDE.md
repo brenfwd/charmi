@@ -4,7 +4,7 @@
 
 Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_tests.py`,
 `examples/check.py`, any built `charmc` binary
-(`build/chain/head/<hash>/charmc`, bootstrap stages), `scripts/bootstrap.sh`, the unit and LSP
+(`~/.cache/charmi-chain/wasm-head/<hash>/charmc`, `build/chain/head/<hash>/charmc`, bootstrap stages), `scripts/bootstrap.sh`, the unit and LSP
 test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
 
 ```
@@ -19,12 +19,15 @@ the rss-guard and ended the session. With the shared slice, overcommit kills a b
 `CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
 unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
-Building HEAD's charmc through the bootstrap chain (`tests/charmc/build.py`: the seed tree's charmc, then each
-recorded link, then HEAD, all -O2 since D-1872; the links are cached host-wide in ~/.cache/charmi-chain/links, so a
-warm chain builds only HEAD) takes 3-7 minutes and 2.7-2.9 GB per step; wrap it in `charmc-slot`
-(`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones thrashed the slice on
-2026-11-07). For compile errors while editing charmc, run the chain's charmc: `cd charmc && "$(uv run python
-tests/compiler.py)" check src/main.charmi` (about 10 s and 1.4 GB, no LLVM link, no slot).
+Building HEAD's charmc through the wasm route (`tests/charmc/wasm_build.py`, D-1951: the checked-in wasm seed's
+stage 1, cached host-wide per seed in ~/.cache/charmi-chain/wasm-stage1, builds HEAD at -O2; the result is cached
+host-wide by the tree's hash in ~/.cache/charmi-chain/wasm-head, so a tree another worktree built costs nothing)
+takes @WARM@ warm and @COLD@ cold (a new seed: the interpreted stage 0 and stage 1 once per host), 2.7-3.0 GB per
+step; wrap it in `charmc-slot` (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones
+thrashed the slice on 2026-11-07).  The Python-rooted chain (`tests/charmc/build.py`: the seed tree's charmc, then
+each link of bootstrap/chain.txt, then HEAD) is the audit path, run daily by tools/master_ci.sh.  For compile errors
+while editing charmc, run HEAD's charmc: `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi`
+(about 10 s and 1.4 GB, no LLVM link, no slot).
 
 `./ci.sh` runs its stages and test shards in parallel (the cross and charmc stages first; the charmc test compile
 holds two job tokens), then the performance stage alone; the full tier fits one `MemoryMax=8G` run (D-1479).
@@ -34,8 +37,8 @@ raising the cap on a smaller machine.
 ## Test tiers
 
 The pre-push gate (D-1479, D-1480): `gatepush.sh` picks it from the paths (`tools/affected.py --gate`).
-`gate.sh smoke` (about five minutes) is the default: the chain's build of HEAD's charmc, `./ci.sh --bootstrap
---affected` (stage 2 must equal the chain's HEAD charmc: self-hosting is never skipped) and `./ci.sh --smoke
+`gate.sh smoke` (about five minutes) is the default: the wasm route's build of HEAD's charmc, `./ci.sh --bootstrap
+--affected` (stage 2 must equal the wasm route's HEAD charmc: self-hosting is never skipped) and `./ci.sh --smoke
 --affected` (the quick tier, `fmt --check`, charmc's goldens, the VS Code snapshots, and the lane's own tests named
 in `GATE_TESTS="tests.unit.test_x NAME ..."`).  `gate.sh full` (`./ci.sh --affected` beside `./ci.sh --bootstrap
 --affected`) is required for ci.sh, tools/, scripts/, bootstrap/ (seed links), the test harness and charmc's target,
@@ -95,9 +98,12 @@ as a crash to investigate (check that log), not as "still running".
 charmc (charmc/src, written in Charmi) is self-hosting: stage 2 == stage 3 at -O0, -O2 and -g (docs/bootstrap.md).
 The Python compiler charmi0 is gone from HEAD; it lives at the tag `charmi0-seed-1`, the first link of the bootstrap
 chain (bootstrap/chain.txt).  There are no freeze rules any more: language work, new error codes and new language
-decisions go to charmc.  `charmc/` and `std/` stay in the language the last chain link accepts until a later link is
-cut (docs/bootstrap.md "The chain"); a change to a name, symbol or byte of charmc's own build needs a new link
-(tag `charmc-seed-N`, append it to bootstrap/chain.txt).  Compiler tests run `charmc` (tests/compiler.py).
+decisions go to charmc.  `charmc/` and `std/` stay in the language the wasm seed's commit accepts
+(bootstrap/charmc.wasm.txt): when charmc or std start using a feature the seed's compiler does not accept, refresh
+the seed (`uv run python tools/wasm_seed.py` on the commit that adds the feature, then the change that uses it;
+docs/bootstrap.md "Refreshing the seed") instead of cutting a `charmc-seed-N` link.  A chain link is cut only when
+the daily chain audit fails (docs/bootstrap.md "Cutting a chain link").  Compiler tests run `charmc`
+(tests/compiler.py).
 
 ## Language features must be ergonomic (user, 2026-11-07)
 
@@ -140,12 +146,11 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   blocked on someone else.
 - **Cheap checks before the gate are fmt --check, the goldens and the targeted tests your change touches.**  Do not
   run `./ci.sh --quick` before queueing: the smoke gate runs that tier itself.
-- **Inner loop for charmc work: no chain build per edit.**  `tests/charmc/build.py` rebuilds HEAD through every seed
-  link (minutes).  Use `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi` for compile errors
+- **Inner loop for charmc work: no HEAD build per edit.**  `tests/charmc/wasm_build.py` rebuilds HEAD (minutes).  Use `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi` for compile errors
   (seconds), and one -O0 compile of your tree with your previous build for a binary to test
   (`cd charmc && $PREV build src/main.charmi -O0 -o ../build/dev/charmc $(uv run python tools/llvm_config.py --link
   static)` inside the memory cap and `charmc-slot`), then `export CHARMC=$PWD/build/dev/charmc` so the tests use it
-  (tests/compiler.py).  The chain build is the gate's job.
+  (tests/compiler.py).  The HEAD build is the gate's job.
 - **Kill only processes you started** (record their PIDs).  Never `pkill -f <pattern>`: a broad pattern kills other
   lanes' work and the coordinator's own shell.  Never kill a gate you do not own.
 - **Never amend or edit a worktree whose gate is queued or running**: it voids the gate.

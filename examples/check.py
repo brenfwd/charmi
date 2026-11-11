@@ -515,7 +515,7 @@ def main(argv=()):
         which = argv[1]
         argv = argv[2:]
     if which == "charmc":
-        # charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-2040).
+        # charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-1951).
         import compiler as charmc_compiler
         binary = os.environ.get("CHARMC") or charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):

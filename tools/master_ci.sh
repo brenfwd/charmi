@@ -31,7 +31,7 @@
 #     running         `<sha> <start time>` while a run is in progress
 #     chain-audit.day the UTC day of the last chain audit
 #
-# The chain audit (D-2040), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
+# The chain audit (D-1951), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
 # from the wasm route (tests/charmc/wasm_build.py); this run also builds it through the Python-rooted chain
 # (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt) and fails as `chain-audit` unless
 # the two are byte-identical.  It is not bisected: a failure means a chain link no longer builds HEAD, or the

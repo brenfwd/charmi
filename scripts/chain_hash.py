@@ -47,7 +47,7 @@ def chain_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
 
 
 def wasm_head_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
-    """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py, D-2040): the sources and level as
+    """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py, D-1951): the sources and level as
     above, and the seed's manifest bootstrap/charmc.wasm.txt in place of the chain."""
     return _tree_hash(level, root, os.path.join("bootstrap", "charmc.wasm.txt"))
 

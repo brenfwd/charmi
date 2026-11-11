@@ -31,7 +31,7 @@
 #   --stop-after stop after stage 0 (the IR; no cache), stage 1 or head (both
 #                read and fill the stage-1 cache; `head` always builds
 #                OUT/head/charmc, even when the tree is the seed's commit:
-#                tests/charmc/wasm_build.py, the tests' charmc, D-2040)
+#                tests/charmc/wasm_build.py, the tests' charmc, D-1951)
 #   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
 #                (checks that the seed still compiles HEAD; never cached)
 #   --no-cache   rebuild stage 1 even when the cache has it

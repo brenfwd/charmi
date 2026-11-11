@@ -2,7 +2,7 @@
 # scripts/bootstrap.sh -- the self-hosting bootstrap (spec 8.6 steps 3-5;
 # phase 8z, docs/checklists/phase8z-bootstrap.md):
 #
-#   stage 1: HEAD's charmc (the wasm route)   -> charmc1 (tests/charmc/wasm_build.py, D-2040)
+#   stage 1: HEAD's charmc (the wasm route)   -> charmc1 (tests/charmc/wasm_build.py, D-1951)
 #   stage 2: charmc1 builds charmc            -> OUT/stage2/charmc (+ charmc.ll)
 #   stage 3: charmc2 builds charmc            -> OUT/stage3/charmc (+ charmc.ll)
 #

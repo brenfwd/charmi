@@ -2,7 +2,7 @@
 # ci.sh's charmc stages (phase 8b, decisions D-487):
 #
 #   tools/ci_charmc.sh build            the `charmc-build` stage: HEAD's charmc
-#                                       from the wasm route (D-2040,
+#                                       from the wasm route (D-1951,
 #                                       tests/charmc/wasm_build.py)
 #   tools/ci_charmc.sh check RCFILE     the `charmc` stage: waits for the
 #                                       build stage's exit status in RCFILE

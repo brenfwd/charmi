@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """HEAD's charmc from the Python-rooted bootstrap chain (scripts/bootstrap_chain.sh, D-1374), cached in
-build/chain/head/<hash>/charmc.  `uv run python tests/charmc/build.py` prints its path.  Since D-2040 this is the audit
+build/chain/head/<hash>/charmc.  `uv run python tests/charmc/build.py` prints its path.  Since D-1951 this is the audit
 path (tools/master_ci.sh runs it nightly and compares it with the wasm route's HEAD charmc); the tests' charmc comes
 from tests/charmc/wasm_build.py (tests/compiler.py; on macOS, or with CHARMI_HEAD_ROUTE=chain, from here)."""
 

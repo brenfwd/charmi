@@ -208,7 +208,7 @@ want() {
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O2, the level of the HEAD charmc that the tests use
 # (D-1872; scripts/bootstrap.sh: stage 1 is the wasm route's HEAD charmc,
-# D-2040, built from the checked-in wasm seed's cached stage 1; stages 2 and 3 built
+# D-1951, built from the checked-in wasm seed's cached stage 1; stages 2 and 3 built
 # by charmc, which must be byte-identical, binaries and IR), then the corpus
 # (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
 # failures must be exactly tests/known_failures.txt (D-1374).  A tier of
@@ -228,7 +228,7 @@ if [ -n "$bootstrap" ]; then
         stage2_only=--stage2-only
     fi
     mkdir -p build
-    # Stage 1 is HEAD's charmc from the wasm route (D-2040: the checked-in seed's
+    # Stage 1 is HEAD's charmc from the wasm route (D-1951: the checked-in seed's
     # stage 1, cached host-wide, builds this tree; tests/charmc/wasm_build.py, the
     # charmc the tests use): stage 2, HEAD built by HEAD, must equal it.  The
     # Python-rooted chain (scripts/bootstrap_chain.sh) is the nightly audit
@@ -402,7 +402,7 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
 fi
 
 # The bootstrap chain's links (scripts/bootstrap_chain.sh) and the wasm route's
-# stage 1 and HEAD builds (D-2040): the host's shared directories, which (like
+# stage 1 and HEAD builds (D-1951): the host's shared directories, which (like
 # zig's cache) would otherwise be below this run's private XDG_CACHE_HOME and so
 # rebuilt by every run (D-1480).
 if [ -z "${CHARMI_CHAIN_LINKS:-}" ]; then
@@ -569,7 +569,7 @@ remote_stage() {
     "$@"
 }
 
-# charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-2040:
+# charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-1951:
 # the checked-in wasm seed's stage 1, cached host-wide, builds this tree; the
 # result is cached host-wide by the tree's hash), before any stage that
 # compiles Charmi.  tests/run_tests.py and the std stages use it.
