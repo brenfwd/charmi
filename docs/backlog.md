@@ -641,19 +641,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
 
-- **`String` patterns and `Str` inside composite `==`** (D-1822, D-1823): `match owned { "x" => .. }` needs the
-  scrutinee's `as_bytes()`; `ts == ("x", 1)` with `ts: (Str, u32)` and `?Str == Some("x")` need a struct case in
-  `eq_comparable` / `lower_deep_eq`.  Today `s.as_str()` / `match` on the element.
 - **11w review leftovers** (D-1827): C011 of a malformed `io.println(..)` points into std/io.charmi instead of the
   call; N001 for `Str` could suggest `import std.str.Str`; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
-  help names the annotation); LSP hover on a literal coerced to `Str` shows `&[N]u8`, and completion after `xs.` does
-  not offer `len` as a field (D-1828).
-- **`out.println("x = {}", x)?` as a method** (D-1824): a macro method, or a `Stdout.println(Formatted)` taking
-  `fmt(..)`.  Also a static `Formatted.write_to(&mut W)` with `W: io.Writer` inferred, and `String` as an
-  `io.Writer` (so `io.print(&mut s, ..)` appends).
+  help names the annotation).  (LSP hover on a coerced literal and `len` in completion after `xs.`: done, D-1829.)
+- **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
+  resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
+  `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends).
+- **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
+  inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
+  `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
+  i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
+- **`String` inside another value in a pattern or `==`** (D-1829 (1), (2)): `Some("x")` on a `?String` is T016,
+  `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
   `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
-  calls, tests/run print boilerplate; then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
+  calls, tests/run print boilerplate (`write_to(dyn io.Writer(&mut o))` is now `write_to(&mut o)`, D-1829); then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
   tools/ergo_counts.py rows `Str\.lit\(`, `\.bytes\(\)`, `dyn io\.Writer\(`.
 ### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
 - P005 after a kill does not say what killed the fact: `if i < xs.len() { xs.push(1); xs[i] }` gets the same note

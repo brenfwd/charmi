@@ -2226,12 +2226,25 @@ const FMT_SIGNATURE: []u8 = "pub fn fmt(comptime f: []u8, comptime args: ..Ast(.
 /// A macro call (D-189): the macro's signature and the code its expansion
 /// spliced here (cut); for `std.str.fmt`, its placeholders and their
 /// argument types too (D-252).
-fn macro_hover(ix: &Index, m: index.ToolRec, md: &mut List(u8)) Abort!void {
+/// The doc comment of the macro a call names (its callee's last name: `println` of `io.println`).
+fn macro_doc(ix: &Index, m: index.ToolRec) ?[]u8 {
+    if m.end <= m.start { return None }
+    let oi = index.occurrence_at(ix, m.end -% 1)
+    if oi == NONE { return None }
+    let o = ix.occs.get(oi as usize) ?? return None
+    ix.doc(follow(ix, o.def))
+}
+
+fn macro_hover(ix: &Index, m: index.ToolRec, doc: ?[]u8, md: &mut List(u8)) Abort!void {
     let sig = index.tool_text(ix, m.a)
     let text = index.tool_text(ix, m.b)
     add(md, "```charmi\n")?
     add(md, sig)?
     add(md, "\n```\n\n")?
+    if doc is Some(d) {
+        add(md, d)?
+        add(md, "\n\n")?
+    }
     if sig == FMT_SIGNATURE { fmt_hover_notes(ix, m, text, md)? }
     add(md, "expands to:\n\n```charmi\n")?
     if text.len > 300 {
@@ -2567,7 +2580,7 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     defer md.deinit()
     for r in ix.tools.as_slice() {
         if r.kind == index.TL_MACRO and r.start <= off and off < r.end {
-            macro_hover(ix, r, &mut md)?
+            macro_hover(ix, r, macro_doc(ix, r), &mut md)?
             put_hover(md.as_slice(), li, text, r.start, r.end, out)?
             return Ok()
         }
@@ -2749,6 +2762,12 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
             var notes = List(u8).init(out.alloc)
             errdefer notes.deinit()
             if lin { note(&mut notes, "linear value: must be consumed exactly once")? }
+            if is_len_call(an, ix, text, s, e) {
+                note(
+                    &mut notes,
+                    "`x.len` on a container calls its `len()` method (decisions D-1828)",
+                )?
+            }
             if iter_rec(ix, index.TL_ITER_SPAN, s, e) is Some(r) {
                 // Inside an unrolled `comptime for` (phase 4c, D-156).
                 iterations_note(index.tool_text(ix, r.a), &mut notes)?
@@ -3906,6 +3925,7 @@ fn dot_items(
                 types.Ty.Vector(v) => return vector_method_items(an, v.elem, out),
                 types.Ty.Int(_) => return numeric_items("int", false, "", true, out),
                 types.Ty.Float(_) => return numeric_items("float", false, "", true, out),
+                types.Ty.Struct(_) => return instance_member_items(an, &p.ts, hty, out),
                 _ => {},
             }
         }
@@ -3966,6 +3986,43 @@ fn dot_items(
         }
     }
     Ok()
+}
+
+/// `xs.` on a value of a type that another module's type constructor made (`List(u32)`, whose `struct` the
+/// index has no def for): the public fields and methods sema knows (`len`, `push`, ..; D-1828).
+fn instance_member_items(an: &Analysis, ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
+    let si = ts.struct_of(t) ?? return Ok()
+    var first = true
+    for f in si.fields.as_slice() {
+        if not f.is_pub { continue }
+        put_doc_item(ts.text(f.name), 5, "field", "", "0", first, out)?
+        first = false
+    }
+    for a in si.assoc.as_slice() {
+        let s = an.res.scope.sym(a.sym) ?? continue
+        if not s.is_pub or not index.is_method_decl(an, s.decl) { continue }
+        put_doc_item(ts.text(a.name), 2, "method", "", "1", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+/// `text[s..e]` is `x.len` without parentheses on a struct `x` (a `List`, a `Str`): sema made it the call
+/// `x.len()` (D-1828).
+fn is_len_call(an: &Analysis, ix: &Index, text: []u8, s: u32, e: u32) bool {
+    if e < s +% 5 or (text.slice((e -% 4) as usize, e as usize) ?? "") != ".len" { return false }
+    let p = match &an.res.sema {
+        Some(x) => x,
+        None => return false,
+    }
+    for x in ix.expr_types.as_slice() {
+        if x.start == s and x.end == e -% 4 {
+            var t = x.ty
+            if p.ts.kind(t) is types.Ty.Ref(r) { t = r.to }
+            return p.ts.struct_of(t).is_some()
+        }
+    }
+    false
 }
 
 /// The members of interface `t` usable through a view (`mode` 1: `dyn &I`,

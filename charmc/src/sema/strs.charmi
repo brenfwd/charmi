@@ -41,9 +41,6 @@ pub const StdStr = enum {
     Owned,
 }
 
-/// The index of `Str`'s one field, `b: []u8` (std/str.charmi); `str_field_ok` checks it.
-const STR_BYTES_FIELD: u32 = 0
-
 /// `t` as one of std's string types, or None (a user's `Str` is None).
 pub fn std_str(ck: &Checker, t: TypeId) ?StdStr {
     let st = ck.ts.struct_of(t) ?? return None
@@ -63,13 +60,7 @@ pub fn std_str(ck: &Checker, t: TypeId) ?StdStr {
 
 /// True for std's `Str` whose field 0 is `b: []u8` (the layout this file relies on).
 pub fn is_std_str_view(ck: &Checker, t: TypeId) bool {
-    if not (std_str(ck, t) is Some(StdStr.View)) { return false }
-    let st = ck.ts.struct_of(t) ?? return false
-    let f = st.fields.get(STR_BYTES_FIELD as usize) ?? return false
-    if st.fields.len() == 1 and ck.ts.kind(f.ty) is Ty.Slice(s) {
-        return s.to == types.U8 and not s.mut_
-    }
-    false
+    std_str(ck, t) is Some(StdStr.View) and types.is_text_view(&ck.ts, t)
 }
 
 /// The bytes of `h` when it is a string the compiler knows (a literal, a string
@@ -153,23 +144,46 @@ pub fn eq_operand(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!ExprI
             let v = if is_ref { coerce.mk_deref(ck, base, sp, h)? } else { h }
             let slice_ty = ck.ts.slice(types.U8, false)?
             let name = ck.ds.text("b")?
-            closures.mk_field(ck, slice_ty, sp, v, STR_BYTES_FIELD, name)
+            closures.mk_field(ck, slice_ty, sp, v, types.TEXT_VIEW_BYTES, name)
         },
-        Some(StdStr.Owned) => owned_bytes(ck, bc, h, base, sp),
+        Some(StdStr.Owned) => owned_call(ck, bc, h, base, "as_bytes", sp),
         None => Ok(h),
     }
 }
 
-// `h.as_bytes()` of a `String` (or `&String`) `h`: the call a user would write, its receiver
-// borrowed shared (a temporary `String` is reported like `make().as_bytes()`).
-fn owned_bytes(
+// `h.name()` of a `String` (or a reference to one) `h` (`as_bytes`, `as_str`): the call a user would write,
+// its receiver `*h` for a reference (so a `&mut String` is read through, not reborrowed as itself) and borrowed
+// shared (a temporary `String` is reported like `make().as_bytes()`).
+fn owned_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     h: ExprId,
     st: TypeId,
+    name: []u8,
     sp: Span,
 ) Abort!ExprId {
-    Ok(calls.call_self_only(ck, bc, h, h, st, "as_bytes", sp)? ?? h)
+    let recv = deref_all(ck, h, sp)?
+    Ok(calls.call_self_only(ck, bc, recv, recv, st, name, sp)? ?? h)
+}
+
+/// `h.as_str()` when `h` is a `String` or a reference to one, else `h`: the scrutinee of a `match` / `is` with
+/// a string-literal pattern (D-1829), so the arms match the `Str` view and a binding arm binds it.
+pub fn owned_view(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!ExprId {
+    var base = coerce.hty(ck, h)
+    while ck.ts.kind(base) is Ty.Ref(r) { base = r.to }  // `c is ".."` with `c: &String` matches `&c`
+    if not (std_str(ck, base) is Some(StdStr.Owned)) { return Ok(h) }
+    let sp = coerce.hspan(ck, h)
+    owned_call(ck, bc, h, base, "as_str", sp)
+}
+
+// `h` read through every reference it is (`**h` for a `&&String`).
+fn deref_all(ck: &mut Checker, h: ExprId, sp: Span) Abort!ExprId {
+    var cur = h
+    loop {
+        let t = coerce.hty(ck, cur)
+        let Ty.Ref(r) = ck.ts.kind(t) else { return Ok(cur) }
+        cur = coerce.mk_deref(ck, r.to, sp, cur)?
+    }
 }
 
 /// The associated function `name` of the struct `st`.
