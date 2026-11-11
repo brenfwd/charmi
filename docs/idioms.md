@@ -747,7 +747,7 @@ type query blocks every other use of the checker during the call).
 *Look for:* `var i = 0  while i < xs.len() { let x = xs.get(i) ?? ..  ..  i += 1 }` (222 `while i < xs.len()`
 loops in charmc; the `.get(i) ?? ..` inside is a fallback that is never taken).
 
-*Write:* `for x in xs.iter()` (`&T`), `for x in xs.iter_mut()` (`&mut T`), `for (i, x) in xs.as_slice().enumerate()`
+*Write:* `for x in xs.iter()` (`&T`), `for x in xs.iter_mut()` (`&mut T`), `for (i, x) in xs.enumerate()`
 when the index is needed, `for x in slice` for free elements.  When two neighbours are needed, take the slice once:
 `let s = xs.as_slice()` then `for i in 1..s.len { .. s[i] .. s[i - 1] .. }` (both indexes are proven).
 
