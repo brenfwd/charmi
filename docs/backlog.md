@@ -525,3 +525,20 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   value computed inside a `comptime { }` block (`header(f.ty, text.concat(p, "."))` inside `comptime { for f in .. }`)
   is C008 "`f` is not known when this call is checked"; and C012 points at the whole `text.fmt` call, not at the
   tuple element it cannot show.  Repro: a nested CSV header generator over `T.fields` returning `[]u8`.
+
+- 11s (D-1782, user decision default), `sort_by` with a capturing closure: a closure passed for a `comptime F: type`
+  parameter gets no expected `fn` type (T064 for `fn (a, b) {..}`), so 11s kept `sort_by(fn(&T, &T) bool)` and added
+  `sort_by_ctx(&ctx, ..)`.  A capturing form needs a compiler rule giving a closure literal an expected shape from the
+  callee (a bound such as `comptime F: fn(&T, &T) bool`).  Repro: `fn run(comptime F: type, f: F) .. run(fn (p, q) {
+  *p < *q })` is T064.
+- 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
+  private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
+  hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
+- 11s (D-1781), C011 from a key guard is reported at the `@compile_error` inside `Map` / `Set` (the user's line is in
+  the "first instantiated at" note); the checklist wants the primary span at the user's `Map(K, V)`: a charmc rule for
+  C011 raised by a type constructor's guard.  Also the `@performance` test `(u32, u32)` vs packed `u64` keys, and
+  hover on `Map((u32, u32), V)` showing the key kind (11s items 4, 5).
+- 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
+  cannot test whether a name exists).
+- 11s, migration (item 8) not done: charmc's packed keys, `support/sort.charmi` + three `sort_texts`, the 260 name
+  arms, the hand formatters and `push_hex_width` (charmc branch 11s-b), examples/minecraft `proto_name`.

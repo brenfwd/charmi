@@ -837,8 +837,9 @@ while i < xs.len() {
 
 After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-A closure that captures state cannot be passed to `sort_by` (its parameter is a plain `fn`); pass the state as the
-context instead.
+A closure that captures state cannot be passed to `sort_by` or `sort_by_key` (their parameters are plain `fn`s,
+T027 names the capture); pass the state as the context instead, through a context type with an infallible accessor
+(`scores.of(i)`), so the closure stays one comparison.
 
 ### I6. Composite keys: a tuple, a small struct or an enum
 

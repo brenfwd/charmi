@@ -166,6 +166,12 @@ allocator):
 | `drop(v)` | `v.deinit()` |
 | `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
 | `v.sort_unstable()` | `v.sort_unstable()` |
+| `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(u32, fn (r) { r.id })?` |
+| `ids.sort_by(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_by_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |
+| `HashMap<(u32, u32), V>` / `#[derive(Hash, Eq)] struct K` | `Map((u32, u32), V)` / `struct { pub a: u32, pub b: u32 }`, no derive |
+| `write!(buf, "{}:{}", h, p)?` (`buf: Vec<u8>`) | `fmt("{}:{}", h, p).append_to_bytes(&mut buf)?` |
+| `format!("{:>w$}", x)` | `fmt("{:>w$}", x)` (`w: usize` in scope) |
+| `strum`'s `e.as_ref()` / Zig `@tagName(e)` | `meta.tag_name(E, &e)` |
 | `Box::new(x)` | `Box(T).new(a, x)?` |
 | `fs::read_to_string(p)?` | `env.fs().read_to_string(p, &mut s)?` |
 | `f.lock()?` ... `drop(f)` (Rust 1.89 `File::lock`) | `f.lock()?` ... `f.close()?` (the lock goes with the file) |
@@ -719,3 +725,28 @@ everything.
 A C input that defines `malloc` itself collides with the export: the link fails (D002,
 help: drop the C definition or use `--c-malloc=scudo`).  With `scudo` such a definition
 wins over Scudo's weak one, as before.
+
+## Collections and formatting conveniences (phase 11s)
+
+Keys hash part by part with no code of yours: tuples (`Map((u32, u32), V)`), payload-free enums, arrays, and structs
+whose fields are all `pub` keys and fill the struct (no private field, no padding: order fields widest first, or
+use a tuple).  Floats are not keys; the C011 names the part that is not (`element 1 of (u32, f64)`), and its help
+says how to fix that part.  Enums with payloads and structs with private fields implement
+`collections.Hashable` (D-1781).
+
+`List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_by(fn (a,
+b) { .. })`, `sort_by_key(K, fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
+comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` takes a plain `fn`, so state a
+closure would capture goes in the context (D-1782).
+
+```charmi
+recs.sort_by_key(u32, fn (r) { r.id })?
+ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
+var out = List(u8).init(a)
+fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize` in scope
+let shown = meta.tag_name(Shape, &shape)                           // "Circle"
+```
+
+`fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
+run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C011 with the fix (D-1784,
+D-1785).
