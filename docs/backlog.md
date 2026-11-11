@@ -83,10 +83,21 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
 - **11m `@noescape` limits left after unit 4 (D-1721):** a type that satisfies a promised interface without declaring
   `@satisfies(I)` and is never made into a `dyn` view is not checked (it is never called through the promise);
   generic inference does not look through a `fn` type's promise (`fn(T) void` vs `fn(@noescape []u8) void`); the
-  language server offers no completion of `@noescape` inside a `fn` type's parentheses.
-- **11m summary pass (D-1720 item 6): +20% user CPU on charmc's `check`.**  Skip the summary of a function no
-  `Callee.Fn` call reaches (entry points, functions only called through `fn` values or vtables), and of a callee whose
-  parameters hold no reference (its summary is empty by type); measure how many of charmc's functions that leaves.
+  language server offers no completion of `@noescape` inside a `fn` type's parentheses.  A B005 for a function used as a
+  promised `fn` type points at the keeping line in the function, not at the coercion that made the promise (review
+  2026-11-11, minor); a `const` table of promised `fn`s nothing uses is not checked (nothing calls it).
+- **11m summary pass (D-1720 item 6): +20-40% user CPU on charmc's `check`** (2026-11-11 unit 4: 34.7/38.4 s without
+  the pass vs 51.7/51.9 s with it, -O0 dev builds, load 5-11; the host was too loaded for a clean A/B of unit 4's skip
+  of unread summaries and has no hardware counters).  Next ideas: share the CFG and liveness between a function's
+  summary run and its check run; skip functions whose callers pass no loan-carrying argument.
+- **11m phase B blockers (std `@noescape`):** with `@noescape` on `io.Writer.write/write_all`, `io.Reader.read/
+  read_exact` and `Hasher.update` (patch: `scratch/11m-b-std.patch` in the 11m-4 worktree), std's own implementations
+  break the promise by inference: `Stdout.write` passes `buf` to an extern (`os.write_fd`: every extern argument
+  is kept), `ListWriter` / `FmtSink` copy through raw pointers (`extend_from_slice`), `Stdin.read` likewise.  Needed
+  first: a trusted `@noescape` on extern parameters (an `unsafe` promise; D-1721 item 4 refuses it today), and a
+  summary rule for a raw-pointer copy (`mem.copy`) of the pointee's bytes and for re-slicing (`rest.slice(n, len)` in
+  the default `write_all` / `read_exact` keeps `buf` today).  (`FxHasher.update`'s byte reads were a blocker too;
+  fixed in unit 4.)  The patch is not on a branch: phase B cannot compile std until these land.
 
 ### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
 
