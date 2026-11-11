@@ -4918,12 +4918,15 @@ fn summarize_component(
 }
 
 /// The summary pass (D-1720): the program's functions callees first, one
-/// strongly connected component of the direct call graph at a time.
+/// strongly connected component of the direct call graph at a time.  Only
+/// the summaries something reads are computed (`used_summaries`), unless
+/// `all` (the language server's hover shows every function's).
 fn summarize_program(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all: bool,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -4950,6 +4953,9 @@ fn summarize_program(
     errdefer c_list.deinit()
     let n = u32.try_from(wanted.len()) ?? return Err(Abort.Internal)
     callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    var used = List(bool).init(alloc)
+    errdefer used.deinit()
+    if not all { used_summaries(c, ts, prog, wanted.as_slice(), &s_start, &s_list, &mut used)? }
     // components come callees first (reverse topological order)
     var ci: usize = 0
     while ci +% 1 < c_start.len() {
@@ -4959,14 +4965,85 @@ fn summarize_program(
         let members = c_list.as_slice().slice(a, e) ?? return Err(Abort.Internal)
         let first = *(members.get(0) ?? continue)
         if not *(wanted.get(first as usize) ?? continue) { continue }
+        // A function no summarised call reaches and no promise names: its
+        // summary would never be read (it keeps UNKNOWN_SUMMARY).
+        if not all and members.len == 1 and not *(used.get(first as usize) ?? continue) { continue }
         let recursive = members.len > 1 or calls_itself(&s_start, &s_list, first)
         summarize_component(c, ts, ds, members, recursive, memos, sums)?
     }
+    used.deinit()
     c_list.deinit()
     c_start.deinit()
     s_list.deinit()
     s_start.deinit()
     wanted.deinit()
+    Ok()
+}
+
+/// The functions whose summary something reads (`used[f]`): the callee of a
+/// direct call (`Callee.Fn`) from another function of the program or a
+/// pre-check, and every
+/// function checked against a `@noescape` promise (its own, an interface
+/// member's in a function table, a promised `fn` type's).  Entry points,
+/// tests and functions only called through `dyn` views or `fn` values have
+/// no reader (measured on charmc's own check: D-1720 item 6).
+fn used_summaries(
+    c: &Cir,
+    ts: &Types,
+    prog: &cir.Program,
+    wanted: []bool,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    used: &mut List(bool),
+) Abort!void {
+    for _ in wanted { oom(used.push(false))? }
+    var f: usize = 0
+    while f < wanted.len {
+        let a = *(s_start.get(f) ?? break) as usize
+        let e = *(s_start.get(f +% 1) ?? break) as usize
+        for g in s_list.as_slice().slice(a, e) ?? return Err(Abort.Internal) {
+            if (g as usize) != f and used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+        f = f +% 1
+    }
+    var pool = List(u32).init(used.alloc)
+    defer pool.deinit()
+    for pc in c.fn_list(prog.prechecks) {
+        pool.clear()
+        let _ = direct_callees(c, pc, &mut pool)?
+        for g in pool.as_slice() {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
+    var fid: u32 = 0
+    for g in c.functions.as_slice() {
+        if g.noescape != 0 and used.get_mut(fid as usize) is Some(x) {
+            *x = true
+        }
+        fid = fid +% 1
+    }
+    for vt in c.vtables.as_slice() {
+        let fns = c.fn_list(vt.methods)
+        let names = c.name_list(vt.method_names)
+        var i: usize = 0
+        while i < fns.len and i < names.len {
+            if member_promise(ts, vt.iface, c.bytes(names[i])) != 0 and used.get_mut(fns[i] as usize) is Some(x) {
+                *x = true
+            }
+            i = i +% 1
+        }
+    }
+    for k in c.consts.as_slice() {
+        if k.value is cir.ConstValue.Fn(g) and fn_type_promise(ts, k.ty) != 0 {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
     Ok()
 }
 
@@ -5456,11 +5533,12 @@ pub fn check_program(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all_summaries: bool,
     escapes: &mut List(FnEscape),
 ) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
     var sums = List(Summary).init(ds.alloc())
-    let r = check_program_in(c, ts, ds, prog, &mut memos, &mut sums)
+    let r = check_program_in(c, ts, ds, prog, all_summaries, &mut memos, &mut sums)
     // Even after errors: the hover still shows what the pass inferred.
     let r2 = escapes_of(c, ts, sums.as_slice(), escapes)
     sums.deinit()
@@ -5504,10 +5582,11 @@ fn check_program_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all_summaries: bool,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    summarize_program(c, ts, ds, prog, memos, sums)?
+    summarize_program(c, ts, ds, prog, all_summaries, memos, sums)?
     check_promises(c, ts, ds, prog, memos, sums)?
     var i: u32 = 0
     while i < prog.prechecks.len {

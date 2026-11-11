@@ -79,6 +79,8 @@ postfix     = primary { call | "." IDENT | "[" expr "]" | "?" } ;
 primary     = literal | IDENT | "(" expr ")" | struct_lit | type_expr | "comptime" block ;
 struct_lit  = expr "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
 type_expr   = struct_type | enum_type | union_type | fn_type | ptr_type | slice_type | array_type ;
+fn_type     = [ "extern" STRING ] "fn" "(" [ fn_type_param { "," fn_type_param } [ "," ] ] ")" [ expr ] ;
+fn_type_param = [ "@noescape" | "@escapes" ] expr ;                 (* 4.4 *)
 struct_type = [ "linear" ] "struct" "{" { IDENT ":" expr "," } { fn_decl } "}" ;
 enum_type   = [ "linear" ] "enum" [ "(" expr ")" ] "{" { IDENT [ "(" expr ")" ] [ "=" expr ] "," } { fn_decl } "}" ;
 pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats "}" | "(" pattern { "," pattern } ")" ;
@@ -415,26 +417,31 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
 - Lexical-plus-liveness rule (simplified NLL): a borrow is live from creation until its last use. While a shared borrow is live, `x` cannot be moved or mutably borrowed. While a mutable borrow is live, `x` cannot be used at all.
 - References cannot be stored in structs that outlive the function, **except** through explicit lifetime parameters, which v1 does not have. Instead, v1 allows references inside structs only as comptime-marked view types: `struct` with a `&T` field is a **view type** that cannot be returned from a function unless every reference field was derived from a parameter (checked conservatively: returning a view requires that all of its borrows originate from the same single reference parameter). This covers iterators and slices-of-buffers.
 - A value never holds a reference into itself: storing a borrow of memory behind `*p` into the value behind the same `*p` (`self.data = self.path[0..2]`) is `B003`, since the value's owner may move it (decisions D-1960).
-- **Calls borrow their arguments for the call only, unless the callee keeps them** (decisions D-1720).  The compiler summarises every function body: for each parameter, whether a reference passed through it may be part of the result, or may be kept beyond the call (stored in memory reached through a parameter, a static or an untracked pointer, or handed to an extern function or a thread).  At a call, an argument whose parameter is in neither set stays borrowed only while the call runs, whatever the parameter and receiver types are; otherwise the call keeps the type-based rule (a `&mut` argument may receive any argument whose type fits in it; the result may borrow from any argument whose type it can point to).  Calls through `dyn` values, `fn` values and extern functions use the type-based rule (so a function that passes its parameter to one keeps it).  Recursive functions, directly or mutually, are summarised together: their summaries are the smallest that cover every body of the cycle.  When a call that keeps an argument causes a borrow error, a note names the callee and the line of its body that stores the argument or passes it on.  The summary does not look inside containers or unsafe code: a parameter whose value is written through a raw pointer (as `List.push` does, even into a local list) or turned into one counts as kept and returned. Example: with `fn skip(self: &mut Self, chars: []u8) void` on a struct holding `src: []u8`, where `skip` only reads `chars`, `lx.skip(seps.as_slice()); seps.push(b';')?` is fine: the loan on `seps` ends with the call.
+- **Calls borrow their arguments for the call only, unless the callee keeps them** (decisions D-1720).  The compiler summarises every function body: for each parameter, whether a reference passed through it may be part of the result, or may be kept beyond the call (stored in memory reached through a parameter, a static or an untracked pointer, or handed to an extern function or a thread).  At a call, an argument whose parameter is in neither set stays borrowed only while the call runs, whatever the parameter and receiver types are; otherwise the call keeps the type-based rule (a `&mut` argument may receive any argument whose type fits in it; the result may borrow from any argument whose type it can point to).  Calls through `dyn` values, `fn` values and extern functions use the type-based rule, except for the arguments an interface member or a `fn` type promises `@noescape` (below) (so a function that passes its parameter to one keeps it).  Recursive functions, directly or mutually, are summarised together: their summaries are the smallest that cover every body of the cycle.  When a call that keeps an argument causes a borrow error, a note names the callee and the line of its body that stores the argument or passes it on.  The summary does not look inside containers or unsafe code: a parameter whose value is written through a raw pointer (as `List.push` does, even into a local list) or turned into one counts as kept and returned. Example: with `fn skip(self: &mut Self, chars: []u8) void` on a struct holding `src: []u8`, where `skip` only reads `chars`, `lx.skip(seps.as_slice()); seps.push(b';')?` is fine: the loan on `seps` ends with the call.
 - **Boundary annotations: `@noescape` / `@escapes`** (decisions D-1721).  Inference is the common case and needs no
   syntax; an annotation goes where no body is visible, or pins a function's summary for its callers.  Written before
   the parameter's name: `fn put(self: &mut Self, @noescape bytes: []u8) void`.
   - On an **interface member** (`@noescape` only): a promise that no implementation keeps the argument beyond the call
     or returns it.  A call through a `dyn` view then borrows that argument for the call only (without it, a `dyn` call
     keeps every fitting argument, and a borrow error it causes carries a note suggesting the promise).  Every
-    implementation that is made into a `dyn` view of the interface somewhere in the program (so is in a function
-    table), default methods included, is checked against it (an implementation never viewed as `dyn` is not called
-    through the promise, so it is not checked): `B005` "`Keeper.put` implements `Sink.put`, which promises `@noescape bytes`, but keeps it beyond the
-    call", at the line that stores the argument.
+    implementation, default methods included, is checked against it: every type that declares `@satisfies(Sink)` and
+    every type made into a `dyn` view of it somewhere in the program: `B005` "`Keeper.put` implements `Sink.put`, which
+    promises `@noescape bytes`, but keeps it beyond the call", at the line that stores the argument.
   - On a **function's** parameter: `@noescape` is a checked promise (`B005` if the body may keep or return the
     argument), so a later edit of the body cannot silently tie callers' arguments; `@escapes` reserves the right to
     keep it: callers use the type-based rule for that argument whatever the body does now.
   - `T060`: an unknown parameter attribute, both or a repeated one on one parameter, one on a `comptime` parameter, on
     an extern function (its body cannot be checked), on a closure's or a test's parameter (closures are always
     inferred), or on a function parameter whose type holds no reference ("`@noescape` applies to parameters that can
-    hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none;
-    an interface member's parameter types are not checked for this yet: there the attribute has no effect).
-  - Not yet: `fn` types (`fn(@noescape []u8) void`): calls through `fn` values keep the type-based rule.
+    hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none,
+    and an interface member's parameter whose type depends on `Self`), and on a C function pointer type.
+  - On a **`fn` type's** parameter, before its type: `fn(&mut Tally, @noescape []u8) void`.  A call through a value of
+    that type borrows the promised argument for the call only.  The promise is part of the type: a function named
+    directly (`count`) or a closure without captures coerces to it and its body is checked against the promise
+    (`B005` "`keep` is used as `fn(&mut Tally, @noescape []u8) void`, which promises `@noescape bytes`, but keeps it
+    beyond the call"); a promised value coerces to the same type without the promise, but a `fn` value without it does
+    not gain one (`T001`: nothing shows that its function keeps the argument for the call only).  `@escapes` there is
+    accepted and changes nothing (it is what a call through a `fn` value assumes).
 
   ```
   const Sink = interface {
