@@ -22,8 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # fails: generous, since ./ci.sh runs the lsp shards alongside the corpus and
 # a std-heavy analysis (5f's test_env imports std.env, io, fs, process) took
 # over 20 s at load ~70.  Only a hang reaches it; a test that expects no
-# message passes its own short timeout.
-DEFAULT_TIMEOUT = 120.0 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # D-1478
+# message passes its own short timeout.  CHARMI_TIMEOUT_SCALE multiplies it as
+# it does run_tests.py's and examples/check.py's (D-1478): a gate at load 40
+# timed out on test_minecraft's whole-server diagnostics, which pass alone.
+DEFAULT_TIMEOUT = 120.0 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
 
 
 def server_argv() -> list[str]:

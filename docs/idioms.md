@@ -318,7 +318,8 @@ match (a, b) {
 `if c.kind == C_INT {..} if c.kind == C_PTR or ..` chains over integer tags (D1).
 
 *Write:* `match` on the real enum where the decision is made; if the same test is needed in many places, give the
-enum a predicate method once.
+enum a predicate method once.  For a payload-free enum a one-off test is `a == b` (D-1670): `if o == Op.Add {..}`,
+`k == .Int`; an enum with payloads is tested with `is` (below).
 
 ```charmi
 // before (charmc/src/sema/stmts.charmi:1214, its HKind and hkind_of)
@@ -336,8 +337,12 @@ match ck.hir.expr(cur)?.kind {
 
 *Why:* the shadow enum must be kept in sync by hand, and the cast comparison is not checked for exhaustiveness.
 
-*Awkward today:* payload-free enums have no `==` (T007), so a one-off test of a payload-free enum is a `match` or
-`(a as u8) == (b as u8)` (ergonomics #4).
+Comparing two payload-free enum values is `a == b`, never `(a as u32) == (b as u32)`:
+
+```charmi
+// before (charmc/src/sema/stmts.charmi)          // after
+(untaken.hkind_of(ck, bc, h) as u32) == (k as u32)   untaken.hkind_of(ck, bc, h) == k
+```
 
 A yes/no test is an `is` test (D-1630), not a `match` that returns `true` / `false`:
 
@@ -603,19 +608,22 @@ that forgot it (T022), and the codes no longer need comments.
 *Look for:* `u8` / `u32` constants used as a protocol's or file format's codes, compared all over the code
 (`W_VARINT: u32 = 1` .. `W_SLOT`, examples/minecraft/src/mc/proto/types.charmi:43-54; NBT `TAG_*`).
 
-*Write:* an enum (`enum(u8)` sets the tag type) and two functions at the boundary: `fn from_byte(b: u8) ?Op`
-(a `match` with `_ => None`) and `fn to_byte(self) u8`; the rest of the program sees only the enum.
+*Write:* an enum with explicit discriminants (`enum(u8)` sets the tag type, D-1671); `op as u8` is the wire byte and
+`Op.try_from(b)` (an `?Op`) is the inverse; the rest of the program sees only the enum.
 
 ```charmi
+// before: the numbers live in two hand-written conversion matches
 const Op = enum(u8) { Add, Sub, Neg }
-
 fn op_from(b: u8) ?Op {
     match b { 1 => Some(.Add), 2 => Some(.Sub), 7 => Some(.Neg), _ => None }
 }
-```
+fn to_byte(o: Op) u8 { match o { .Add => 1, .Sub => 2, .Neg => 7 } }
 
-*Awkward today:* explicit discriminants (`enum(u8) { Add = 1 }`) are S001, so the numbers are written in the two
-conversion matches instead of on the variants (ergonomics #15).
+// after: the numbers are on the variants, both directions are built in
+const Op = enum(u8) { Add = 1, Sub = 2, Neg = 7 }
+let b = Op.Neg as u8                          // 7
+if Op.try_from(b) is Some(op) { .. }          // None for a byte no variant has
+```
 
 ### D3. Build records with a struct literal, not a positional constructor function
 
@@ -642,16 +650,11 @@ acceptable inside a large, packed table where the extra tag would cost real memo
 ```charmi
 const Loan = struct { id: u32, origin: ?u32 }
 
-fn owned_by(l: &Loan, t: u32) bool {
-    match l.origin { Some(o) => o == t, None => false }
-}
+fn owned_by(l: &Loan, t: u32) bool { l.origin == Some(t) }
 ```
 
 *Why:* a forgotten `!= NONE` test is a silent wrong answer (an index of 4294967295 falls through to some
 fallback); a forgotten `None` arm is a compile error.
-
-*Awkward today:* `?u32` has no `==` (T007), so `l.origin == Some(t)` is the `match` above (ergonomics #4, which
-should cover `?T` of `==` types).
 
 ### D5. Ids name things in arenas; one id type per arena
 
@@ -855,7 +858,8 @@ early proves `name[0]` and `name[1]`: no `get(..) ?? return false` is needed.
 *Look for:* hand-written trims, prefix tests, splits, searches and character classes.
 charmc/src/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
 
-*Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of`, `mem.eql` on slices; on
+*Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of` on slices, and `==` for equality
+(`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on
 `Str`: `trim`, `split`, `split_once`, `strip_prefix`, `find`, `lines`, `chars`; `str.parse_int` / `parse_uint`;
 `std.str.parse.is_ascii_digit/alpha/whitespace`.
 
@@ -1186,7 +1190,7 @@ only for loop indexes and the parameters of tiny closures.
 | O1 | `opt ?? default` | |
 | O2 | `?? return / break / continue` | |
 | O3 | nested patterns, tuple scrutinees, or-patterns | |
-| O4 | match the real enum; no shadow tag enums, no tag casts; `e is PAT` for a yes/no test | #4 enum `==` |
+| O4 | match the real enum; no shadow tag enums, no tag casts; `==` on payload-free enums; `e is PAT` for a yes/no test | |
 | O5 | `if e is PAT { .. }`, not an empty arm | |
 | L1 | linear iff it owns something | |
 | L2 | borrow by default | |
@@ -1195,9 +1199,9 @@ only for loop indexes and the parameters of tiny closures.
 | L5 | long-lived data holds ids; views are short-lived | #6a `@noescape` |
 | L6 | the allocator you were given; no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
-| D2 | wire codes: enum + `from_byte`/`to_byte` | #15 explicit discriminants |
+| D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |
 | D3 | struct literals, not positional constructors | |
-| D4 | `?Id`, not `NONE` sentinels | #4 `==` on `?T` |
+| D4 | `?Id`, not `NONE` sentinels; `l.origin == Some(t)` | |
 | D5 | one id alias per arena | #12 typed ids |
 | D6 | `Range` types carry bounds | |
 | D7 | methods on small types | |

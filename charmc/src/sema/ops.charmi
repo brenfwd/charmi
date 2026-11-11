@@ -614,7 +614,11 @@ pub fn cmp_operands(
         Ty.Tuple(_) => true,
         _ => false,
     }
-    let rhint = if is_int(ck, lt) or is_float(ck, lt) or is_tup or types.is_enum_like(&ck.ts, lt) {
+    let rhint = if is_int(ck, lt) or
+        is_float(ck, lt) or
+        is_tup or
+        types.is_enum_like(&ck.ts, lt) or
+        seq_elem(ck, lt).is_some() {
         Some(lt)
     } else {
         None
@@ -813,6 +817,13 @@ pub fn unify_operands(
         )
     }
     if lt == rt { return Ok((l, r, lt)) }
+    if cmp_name(op).is_some() and
+        seq_elem(ck, lt) is Some(le) and
+        seq_elem(ck, rt) is Some(re) and
+        le == re {
+        // `[]T` against `&[N]T`, `[N]T` or `[]mut T`: the contents (D-1670).
+        return Ok((l, r, lt))
+    }
     var chelp: ?Text = None
     if is_int(ck, rt) { chelp = rco.char_lit_help(ck, l, rt)? }
     if chelp.is_none() and is_int(ck, lt) { chelp = rco.char_lit_help(ck, r, lt)? }
@@ -829,10 +840,14 @@ pub fn unify_operands(
         expr.error(ck, "T007", m, Some(op_span), lb, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
         return Ok((l, r, ERR))
     }
-    let help: []u8 = if is_int(ck, lt) and is_int(ck, rt) {
+    var help: []u8 = if is_int(ck, lt) and is_int(ck, rt) {
         "there are no implicit integer conversions; widen with `as` (decisions D-020)"
     } else {
         ""
+    }
+    if cmp_name(op).is_some() and (is_option_of(ck, lt, rt) or is_option_of(ck, rt, lt)) {
+        help =
+            "an optional is compared with another optional: write `x == Some(v)`, or `x is Some(v)` (decisions D-1670)"
     }
     simple(ck, "T007", op_span, "operand types differ", help)?
     Ok((l, r, ERR))
@@ -1144,35 +1159,100 @@ pub fn compare_op(
         match ck.ts.kind(ty) {
             Ty.Bool => { ok = true },
             Ty.RawPtr(_) => { ok = true },
-            Ty.Tuple(_) => if eq_comparable(ck, ty)? { ok = true },
+            Ty.Tuple(_) | Ty.Enum(_) | Ty.Slice(_) | Ty.Array(_) | Ty.Ref(_) => {
+                if eq_comparable(ck, ty)? { ok = true }
+            },
             _ => {},
         }
     }
     if not ok {
         var help: []u8 =
-            "integers and floats support all comparisons; `bool`, raw pointers and tuples of comparable types support `==` and `!=` (decisions D-025, D-059)"
+            "integers and floats support all comparisons; `bool`, raw pointers, enums without payloads, `?T`, slices, arrays and tuples of comparable types support `==` and `!=` (decisions D-025, D-059, D-1670)"
+        var label: []u8 = "not comparable"
+        var first_msg = true
         match ck.ts.kind(ty) {
             Ty.Dyn(_) => {
                 help =
                     "views have no `==`: they erase the type behind them; compare the values through a method of the interface (decisions D-200)"
             },
+            Ty.Struct(_) => {
+                state.say(ck, "`==` does not compare structs: `")?
+                state.say_ty(ck, ty)?
+                state.say(ck, "` is a struct")?
+                first_msg = false
+                help =
+                    "compare the fields, or give the struct a `fn eql(self: &Self, o: &Self) bool` and call it (decisions D-1670)"
+                label = "a struct"
+            },
             Ty.Enum(_) => {
-                help = if types.is_option(&ck.ts, ty) {
-                    "enums have no `==`: use `match`, `is_some()` or `is_none()` (decisions D-067)"
+                if types.is_option(&ck.ts, ty) {
+                    help =
+                        "`?T` is comparable when `T` is: compare the contents, or test with `is Some(_)` (decisions D-1670)"
                 } else if types.is_result(&ck.ts, ty) {
-                    "enums have no `==`: use `match`, `is_ok()` or `is_err()` (decisions D-067)"
+                    help =
+                        "results have no `==`: use `match`, `is_ok()` or `is_err()` (decisions D-1670)"
+                } else if ck.ts.error_set_of(ty).is_some() {
+                    help =
+                        "an inferred error set can still grow; use `match`, or name the error type as an `enum` (decisions D-1670)"
                 } else {
-                    "enums have no `==`: use `match` (decisions D-067)"
+                    var pk: u32 = 0
+                    let nv = types.variant_count(&ck.ts, ty)
+                    while pk < nv and types.variant_payload(&ck.ts, ty, pk).is_none() {
+                        pk = pk +% 1
+                    }
+                    if pk < nv {
+                        let pt = types.variant_payload(&ck.ts, ty, pk) ?? ty
+                        state.say(ck, "`")?
+                        op_say(ck, op)?
+                        state.say(ck, "` compares enums without payloads; `")?
+                        state.say_ty(ck, ty)?
+                        state.say(ck, "` has payloads")?
+                        first_msg = false
+                        let m = state.take(ck)?
+                        state.say(ck, "`")?
+                        state.say_ty(ck, ty)?
+                        state.say(ck, ".")?
+                        state.say_variant_name(ck, ty, pk)?
+                        state.say(ck, "` carries a `")?
+                        state.say_ty(ck, pt)?
+                        state.say(ck, "`")?
+                        let lb = state.take(ck)?
+                        state.say(ck, "test the variant with `e is .")?
+                        state.say_variant_name(ck, ty, pk)?
+                        state.say(
+                            ck,
+                            "(_)`, or compare the payloads in a `match` (decisions D-1670)",
+                        )?
+                        let hp = state.take(ck)?
+                        expr.error(
+                            ck,
+                            "T007",
+                            m,
+                            Some(op_span),
+                            lb,
+                            &expr.NO_LABELS,
+                            &expr.NO_NOTES,
+                            Some(hp),
+                        )?
+                        return expr.err_expr(ck, sp)
+                    }
+                    help =
+                        "this enum has a variant of a type that cannot be compared (decisions D-1670)"
                 }
+            },
+            Ty.Slice(_) | Ty.Array(_) => {
+                help = "slices and arrays are comparable when their elements are (decisions D-1670)"
             },
             _ => {},
         }
-        state.say(ck, "operator `")?
-        op_say(ck, op)?
-        state.say(ck, "` cannot be applied to `")?
-        state.say_ty(ck, ty)?
-        state.say(ck, "`")?
-        simple(ck, "T007", op_span, "not comparable", help)?
+        if first_msg {
+            state.say(ck, "operator `")?
+            op_say(ck, op)?
+            state.say(ck, "` cannot be applied to `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`")?
+        }
+        simple(ck, "T007", op_span, label, help)?
         return expr.err_expr(ck, sp)
     }
     if (int_lit_of(ck, l), int_lit_of(ck, r)) is (Some(x), Some(y)) {
@@ -1484,6 +1564,28 @@ pub fn check_repeat(
     match aggregates.kind(ck, e) {
         Some(ast.Kind.Binary(b)) => aggregates.check_repeat(ck, bc, e, b, expected),
         _ => Err(Abort.Internal),
+    }
+}
+
+/// The element type of `[]T`, `[N]T` and `&[N]T`.
+fn seq_elem(ck: &Checker, t: TypeId) ?TypeId {
+    match ck.ts.kind(t) {
+        Ty.Slice(s) => Some(s.to),
+        Ty.Array(a) => Some(a.elem),
+        Ty.Ref(r) => match ck.ts.kind(r.to) {
+            Ty.Array(a) => Some(a.elem),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `opt` is `?T` and `v` is that `T`.
+fn is_option_of(ck: &Checker, opt: TypeId, v: TypeId) bool {
+    if not types.is_option(&ck.ts, opt) { return false }
+    match types.variant_payload(&ck.ts, opt, types.SOME_VARIANT) {
+        Some(p) => p == v,
+        None => false,
     }
 }
 

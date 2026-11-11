@@ -110,7 +110,7 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   arms; Option matches nested 3-4 deep (tick.charmi:726-736).  Parser + desugar.  charmc: 1,518 `None => {}`, 641 `_ =>
   {}`, 320 `Ok(_) => {}`, 897 `_ => return` arms (let-else shapes), 778 nested `=> match`; suggested spelling `e is PAT`
   (with #10).  Combined rank 2.
-- ergonomics #4 (§3.4, high), **`==` on payload-free enums and on slices** (`[]u8` with `mem.eql` semantics, or at
+- ergonomics #4 (§3.4, high; **done in 11h, D-1670**; remaining here: the integer tag constants that are not yet enums and the `NONE` sentinels (11l), the lint for numeric ASCII is won't-do), **`==` on payload-free enums and on slices** (`[]u8` with `mem.eql` semantics, or at
   least a lint pointing at `mem.eql`).  Evidence: `(a as usize) == (b as usize)`, `WIRE: u32` magic tags instead of an
   enum (types.charmi:43-54), 3 hand-written `mem_eq`/`eq`.  Also a lint for numeric ASCII where `b'x'` would do.
   charmc: 1,036 `mem.eql(u8, ..)` (720 against a literal), 251 integer tag constants standing in for enums, `kind_is(a,
@@ -191,7 +191,7 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   This is the first porting-friction item below.  Evidence: charmc's 159 `const NO_X: [0]T = []`, 44 copies of
   `fn no_labels() []Label { NO_LABELS[0..0] }`.  Low cost.
 - ergonomics #15 (§3.11, small batch): (a) a variant constructor as a function value, `r.map_err(CE.Proto)?` (T002
-  today); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (S001 today; charmc has 251 integer tag constants);
+  today); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (**done in 11h, D-1671**; the stored tag is still the variant index, so a C-compatible enum layout, `@bit_cast` of such an enum to its discriminant and an `extern "c"` enum parameter are a separate feature: D-330 refuses `@repr` on enums);
   (c) branches of string literals of different lengths unify to `[]u8` without an expected type (`fmt(.., if n == 1
   { "" } else { "s" })` is T001 `&[0]u8` vs `&[1]u8`); (d) one constructor name across std containers
   (`List.init(alloc)` vs `String.new(alloc)`).

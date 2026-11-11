@@ -17,7 +17,7 @@
 | Rust / Zig | Charmi |
 |---|---|
 | `struct P {..}` + `impl P {..}` | `const P = struct { pub x: i32,  pub fn m(self: &Self) R {..} }` (`impl` S008) |
-| `enum E { A, B(u8) }` | `const E = enum { A, B(u8), C(X, Y) }`; `enum(u8)` sets the tag type |
+| `enum E { A, B(u8) }` | `const E = enum { A, B(u8), C(X, Y) }`; `enum(u8)` sets the tag type; `enum(u8) { Add = 1, Sub = 2 }` numbers the variants (`e as u8`, `E.try_from(n)` is `?E`) |
 | `let mut x`, `;`, `&&`, `\|\|`, `!b` | `var x = e` (initializer required); none; `and`, `or`, `not b` |
 | `()` | `void`, value `{}`; `Ok()` (same as `Ok({})`) |
 | `Option<T>` / `Result<T,E>` | `?T` (`Some(x)`/`None`; `T` coerces) / `E!T` (`Ok`/`Err`); `!T` = inferred error set |
@@ -33,6 +33,7 @@
 | `macro_rules!` | comptime fn over `Tokens`/`Ast(K)` with `quote { $x }` |
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |
 | `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
+| `a == b` on enums, `Option<T>`, `&[T]`; `mem::eq` / `std.mem.eql` on slices | `a == b` on enums without payloads, `?T`, slices and arrays: `o == Op.Add`, `x == Some(3)`, `s == "fn"`; enums with payloads and structs: `is` / `match`, fields, or an `eql` method |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `undefined`, labels, `anytype`, `..=` | none |
 
@@ -53,6 +54,7 @@
   - Float patterns are T016; `let` patterns must be irrefutable (T016). Exhaustiveness is required (T022); an unreachable arm is an **error** (T023).
   - A bare name is a binding; when it equals a variant name it is T016, so write `.Red`, not `Red`.
   - `match r` on `r: &T` binds references and consumes nothing.
+  - **Equality and discriminants (D-1670, D-1671).** `==` / `!=` work on payload-free enums, `?T`, `[]T`, `[N]T`, `&[N]T` and tuples of comparable types: `if k == Kind.Int {}`, `if x == Some(3) {}`, `if s == "fn" {}` (contents, never pointers; lengths first). An enum with payloads or a struct is T007: use `e is .V(_)`, compare fields, or write an `eql` method. `enum(u8) { Add = 1, Sub = 2, Mul }` numbers the variants (next = previous + 1; T056 if it does not fit, repeats, is not constant, or the enum has payloads or no tag type): `op as u8` is the discriminant, `Op.try_from(b)` is the `?Op` inverse, `@tag_of(&op)` stays the variant index.
   - **Pattern tests (D-1630).** `e is PAT` is a `bool` (level of `==`; `is` stays a usable name elsewhere): `if tok.kind is .Kw { }`, `not (o is None)`, `n > 0 and o is Some(_)`; it borrows a place and binds nothing (T052). In an `if`/`while` condition, `and`-joined `e is PAT` conjuncts bind for the later conjuncts and the body: `if o is Some(c) { c.close() } else { .. }`, `while it.next() is Some(x) { .. }`. By-value scrutinees move as `match` does; a linear enum whose other variant carries a linear payload cannot be tested by value (L014: use `match` or `&r is Ok(c)`). A struct pattern in a head needs parentheses (S001).
 - **Newlines (D-002, D-038, D-075)**, inside `{}` and at module level (inside `()`/`[]` newlines are ignored):
   - A line starting with `( [ - * &` **starts a new statement**. To continue, end the previous line with the operator. Other binary operators, `.f`, `?`, `as`, `else`, `??` and `|>` continue.
@@ -716,7 +718,7 @@ test "list" (alloc: Allocator) {
 - **No-panic proofs:** `s += x` in a loop and `xs[xs.len - 1]` fail. `xs.get(i) ?? 0` is T001 (`get` gives `?&T`): write `*(xs.get(i) ?? &zero)` or `match`.
 - **Linear values:** a `?` while one is live is L001 (put `defer x.deinit()` right after creating it); `env.finish()` while a container or stream is alive is L008; a consuming call inside `and`/`or` is L003.
 - **Collections/defaults:** `List(Linear).push`/`.deinit` is C011; a default method called on a concrete type is N004 (write `io.Writer.write_all(&mut bw, ..)`).
-- **Operators:** structs, enums and arrays have no `==` (T007); `??` on `E!T` is T028; `not a == b` is `(not a) == b` (T001/T007): write `a != b` or `not (a == b)`; `x /= 2` is S001.
+- **Operators:** structs and enums *with payloads* have no `==` (T007: test a variant with `e is .V(_)`, compare fields, or write an `eql`); enums without payloads, `?T`, slices and arrays do (`o == Op.Add`, `x == Some(3)`, `s == "fn"`); `??` on `E!T` is T028; `not a == b` is `(not a) == b` (T001/T007): write `a != b` or `not (a == b)`; `x /= 2` is S001.
 - A bare `E!T` statement is W001 (a warning). Write `?` or `_ = e`.
 
 ## 12. Not yet implemented (do not use; absent std modules are N009)

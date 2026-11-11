@@ -2167,6 +2167,7 @@ pub fn lower_operand(
             if heq(hp, b.op, "land") or heq(hp, b.op, "lor") {
                 return lower_short_circuit(fl, h, hp, ts, c, e)
             }
+            if is_deep_eq(h, hp, ts, b)? { return lower_deep_eq(fl, h, hp, ts, c, e) }
             lower_rvalue_expr(fl, h, hp, ts, c, e)
         },
         HExprKind.Unary(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
@@ -2391,7 +2392,7 @@ pub fn lower_rvalue(
     errdefer ops.deinit()
     let rv = match x.kind {
         HExprKind.Binary(b) => {
-            if heq(hp, b.op, "land") or heq(hp, b.op, "lor") {
+            if heq(hp, b.op, "land") or heq(hp, b.op, "lor") or is_deep_eq(h, hp, ts, b)? {
                 use_of(lower_operand(fl, h, hp, ts, c, e)?)
             } else {
                 let args = [b.lhs, b.rhs]
@@ -2563,6 +2564,286 @@ pub fn lower_rvalue(
     }
     ops.deinit()
     Ok(rv)
+}
+
+// ---------------------------------------------------------------------------
+// `==` on enums, `?T`, slices and arrays (D-1672)
+
+/// `==` / `!=` whose operands lower through `lower_deep_eq`.
+fn is_deep_eq(h: &Hir, hp: &Pool, ts: &mut Types, b: hir.HBinary) Abort!bool {
+    if not (heq(hp, b.op, "eq") or heq(hp, b.op, "ne")) { return Ok(false) }
+    deep_eq_ty(ts, hty(h, b.lhs)?)
+}
+
+/// Types whose `==` is more than one `BinOp`: enums, slices, arrays, `&[N]T`
+/// and tuples with one of those.
+@recursive(max_depth = 256)
+fn deep_eq_ty(ts: &mut Types, t: TypeId) Abort!bool {
+    match ts.kind(t) {
+        Ty.Enum(_) => Ok(true),
+        Ty.Slice(_) => Ok(true),
+        Ty.Array(_) => Ok(true),
+        Ty.Ref(r) => Ok(ts.kind(r.to) is Ty.Array(_)),
+        Ty.Tuple(el) => {
+            var i: u32 = 0
+            while i < el.len {
+                let et = ts.elem(el, i)
+                if deep_eq_ty(ts, et)? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// `a == b` / `a != b` on enums, `?T`, slices and arrays: blocks that branch
+/// to a failure block at the first difference.
+@recursive(max_depth = 1024)
+pub fn lower_deep_eq(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let b = match x.kind {
+        HExprKind.Binary(b) => b,
+        _ => return Err(LOWER_ERROR),
+    }
+    let sp = Some(x.span)
+    let lt = hty(h, b.lhs)?
+    let rt = hty(h, b.rhs)?
+    let l0 = lower_operand(fl, h, hp, ts, c, b.lhs)?
+    let l1 = eq_stable(fl, c, ts, l0, lt, sp)?
+    let r0 = lower_operand(fl, h, hp, ts, c, b.rhs)?
+    let r1 = eq_stable(fl, c, ts, r0, rt, sp)?
+    let ne = heq(hp, b.op, "ne")
+    let result = new_temp(fl, c, types.BOOL, sp)?
+    let fail = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    eq_values(fl, c, ts, l1, r1, lt, rt, fail, sp)?
+    let yes = c.int_op(if ne { 0 } else { 1 }, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(yes), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(fail)
+    let no = c.int_op(if ne { 1 } else { 0 }, types.BOOL)?
+    assign(fl, cir.local_place(result), use_of(no), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(cir.local_place(result)))
+}
+
+/// An operand of `==` that later evaluation cannot change (an array stays
+/// where it is: it is compared through a reference).
+fn eq_stable(
+    fl: &mut Fl,
+    c: &Cir,
+    ts: &mut Types,
+    op: Operand,
+    ty: TypeId,
+    sp: ?Span,
+) Abort!Operand {
+    if ts.kind(ty) is Ty.Array(_) { return Ok(op) }
+    stabilize(fl, c, ts, op, sp)
+}
+
+fn eq_place(fl: &mut Fl, c: &Cir, ts: &mut Types, op: Operand, sp: ?Span) Abort!Place {
+    match op_place(op) {
+        Some(p) => Ok(p),
+        None => Ok(cir.local_place(operand_to_temp_local(fl, c, ts, op, sp)?)),
+    }
+}
+
+/// Branch to `fail` unless `a` and `b` (of types `ta`, `tb`: they differ for
+/// `[]T` against `&[N]T`) are equal; the current block continues when they
+/// are.
+@recursive(max_depth = 1024)
+fn eq_values(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ta: TypeId,
+    tb: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    match ts.kind(ta) {
+        Ty.Slice(_) => return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp),
+        Ty.Array(_) => return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp),
+        Ty.Ref(r) => {
+            if ts.kind(r.to) is Ty.Array(_) {
+                return eq_seq(fl, c, ts, a, b, ta, tb, fail, sp)
+            }
+        },
+        Ty.Enum(_) => return eq_enum(fl, c, ts, a, b, ta, fail, sp),
+        Ty.Tuple(el) => {
+            let pa = eq_place(fl, c, ts, a, sp)?
+            let pb = eq_place(fl, c, ts, b, sp)?
+            var i: u32 = 0
+            while i < el.len {
+                let et = ts.elem(el, i)
+                var buf: [20]u8 = [0u8] ** 20
+                let nm = c.add_text(fmt_u64(&mut buf, i as u64))?
+                let fa = Operand.Copy(c.field(pa, i, nm)?)
+                let fb = Operand.Copy(c.field(pb, i, nm)?)
+                eq_values(fl, c, ts, fa, fb, et, et, fail, sp)?
+                i = i +% 1
+            }
+            return Ok()
+        },
+        _ => {},
+    }
+    let eq = bin_temp(fl, c, ts, "eq", a, b, ta, types.BOOL, sp)?
+    branch_on(fl, eq, fail, sp)
+}
+
+/// An enum: the tags are equal and, for `?T`, so are the payloads.
+@recursive(max_depth = 1024)
+fn eq_enum(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ty: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let nv = types.variant_count(ts, ty)
+    if nv <= 1 { return Ok() }
+    let pa = eq_place(fl, c, ts, a, sp)?
+    let pb = eq_place(fl, c, ts, b, sp)?
+    let tag_ty = types.tag_type_of(ts, ty)
+    let da = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Discriminant(cir.Discriminant { place: pa }),
+        tag_ty,
+        sp,
+    )?
+    let db = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Discriminant(cir.Discriminant { place: pb }),
+        tag_ty,
+        sp,
+    )?
+    let same = bin_temp(fl, c, ts, "eq", da, db, tag_ty, types.BOOL, sp)?
+    branch_on(fl, same, fail, sp)?
+    if not types.is_option(ts, ty) { return Ok() }
+    let pt = types.variant_payload_mk(ts, ty, types.SOME_VARIANT)? ?? return Ok()
+    let some = c.int_op(types.SOME_VARIANT as i128, tag_ty)?
+    let is_some = bin_temp(fl, c, ts, "eq", da, some, tag_ty, types.BOOL, sp)?
+    let payload_bb = fl.b.new_block()?
+    let done = fl.b.new_block()?
+    set_merge(fl, done, sp)
+    branch(fl, is_some, payload_bb, done, sp)?
+    fl.b.switch_to(payload_bb)
+    let vn = variant_name_text(ts, c, ty, types.SOME_VARIANT)?
+    let qa = Operand.Copy(c.variant(pa, types.SOME_VARIANT, vn)?)
+    let qb = Operand.Copy(c.variant(pb, types.SOME_VARIANT, vn)?)
+    eq_values(fl, c, ts, qa, qb, pt, pt, fail, sp)?
+    goto(fl, done, sp)?
+    fl.b.switch_to(done)
+    Ok()
+}
+
+/// `[]T`, `[N]T` or `&[N]T` as something `IndexRef` and `base_length` take:
+/// a slice, or a reference to an array.
+fn eq_base(fl: &mut Fl, c: &mut Cir, ts: &mut Types, op: Operand, ty: TypeId, sp: ?Span) Abort!(
+    Operand,
+    TypeId,
+) {
+    match ts.kind(ty) {
+        Ty.Slice(s) => {
+            if op_place(op).is_none() { return Ok((to_temp(fl, c, ts, op, sp)?, s.to)) }
+            Ok((op, s.to))
+        },
+        Ty.Array(ar) => {
+            let p = eq_place(fl, c, ts, op, sp)?
+            Ok((ref_into_temp(fl, c, ts, p, false, NONE, sp, false)?, ar.elem))
+        },
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(ar) => Ok((op, ar.elem)),
+            _ => Err(LOWER_ERROR),
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+/// Slices and arrays: the lengths are equal and so are the elements, in order.
+@recursive(max_depth = 1024)
+fn eq_seq(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ta: TypeId,
+    tb: TypeId,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let (ba, ea) = eq_base(fl, c, ts, a, ta, sp)?
+    let (bb, _) = eq_base(fl, c, ts, b, tb, sp)?
+    let (la, _) = base_length(fl, c, ts, ba, false)?
+    let (lb, _) = base_length(fl, c, ts, bb, false)?
+    let same = bin_temp(fl, c, ts, "eq", la, lb, types.USIZE, types.BOOL, sp)?
+    branch_on(fl, same, fail, sp)?
+    let i = fl.b.new_local(types.USIZE, cir.LocalKind.Temp, None, sp, false)?
+    let zero = c.int_op(0, types.USIZE)?
+    assign(fl, cir.local_place(i), use_of(zero), sp)?
+    let header = fl.b.new_block()?
+    let body = fl.b.new_block()?
+    let done = fl.b.new_block()?
+    set_loop(fl, header, sp)
+    set_merge(fl, done, sp)
+    goto(fl, header, sp)?
+    fl.b.switch_to(header)
+    let more = bin_temp(
+        fl,
+        c,
+        ts,
+        "lt",
+        Operand.Copy(cir.local_place(i)),
+        la,
+        types.USIZE,
+        types.BOOL,
+        sp,
+    )?
+    branch(fl, more, body, done, sp)?
+    fl.b.switch_to(body)
+    let ref_ty = ts.ref_to(ea, false)?
+    let idx = Operand.Copy(cir.local_place(i))
+    let xa = rvalue_to_temp(fl, c, ts, Rvalue.IndexRef(cir.IndexRef {
+            ty: ref_ty,
+            ptr: ba,
+            index: idx,
+            site: None
+        }), ref_ty, sp)?
+    let xb = rvalue_to_temp(fl, c, ts, Rvalue.IndexRef(cir.IndexRef {
+            ty: ref_ty,
+            ptr: bb,
+            index: idx,
+            site: None
+        }), ref_ty, sp)?
+    let pa = c.deref(op_place(xa) ?? return Err(LOWER_ERROR))?
+    let pb = c.deref(op_place(xb) ?? return Err(LOWER_ERROR))?
+    eq_values(fl, c, ts, Operand.Copy(pa), Operand.Copy(pb), ea, ea, fail, sp)?
+    let one = c.int_op(1, types.USIZE)?
+    let add = binop(c, "add", idx, one, types.USIZE)?
+    assign(fl, cir.local_place(i), add, sp)?
+    goto(fl, header, sp)?
+    fl.b.switch_to(done)
+    Ok()
 }
 
 /// `==` / `!=` on tuples: elementwise, combined without short-circuiting
