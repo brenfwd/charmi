@@ -1376,7 +1376,6 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [ ] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [ ] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
 
-
 ### Phase 12: The build tool
 
 A first-party build tool as pleasant as Cargo (user request 2026-11-10; an independent review folded in, decisions D-2001). It turns the compiler-shaped command line into a package workflow without giving up what builds guarantee today: offline and reproducible from `charmi.lock` (8.6), caches that never change what a command reports (8.7), and no code from a dependency running at build time. The first measure of success is latency: an unchanged `check` or `build` reuses the whole compile, and an edited one re-checks only what changed. It absorbs `docs/future.md` "A better package management system" and "An HTML documentation generator". Index, dependencies, sizes, reserved numbers and the defaults chosen for the user's questions (the tool's name; v0 is Go-style git dependencies with no registry, D-2004): `docs/checklists/phase12-build-tool.md`; one checklist per slice beside it.
