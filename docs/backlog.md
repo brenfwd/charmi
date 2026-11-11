@@ -56,9 +56,11 @@ self time, the phases (wall, load 5, `CHARMI_PHASE_TIMES`) ranges 8.8 s, lineari
 5.8 s, lower 4.8 s, resolve 2.9 s (37 s of CPU; 55 s before D-1871).  What is left is the cost of
 `-O0` code itself (every `List.get`, `Map.get`, accessor and `?`/`oom` is a call) spread over the checkers, and
 allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
-- **HEAD's charmc is built at -O0** (`chain_hash("O0")`, tests/compiler.py): the tests and every user build run the
-  -O0 binary.  An -O2 HEAD build (the chain's `$level`) would be the largest single gain left; it is a chain and
-  test-tier decision (build time, stage-2 == stage-3 at -O2 is already checked), not a code change.
+- Done (D-1872): the chain builds its links and HEAD's charmc at -O2, and the tests, the tools and the bootstrap's
+  comparison use that binary.  What is left of a charmc build is LLVM: an -O2 build of charmc spends about 170 s of
+  its 185 s in `codegen` (the checkers about 11 s), one thread optimizing and emitting a 200 MB module.  Splitting
+  the module for parallel code generation (LLVM's `SplitModule`, as `-flto-jobs`/`codegen-units` do) would cut the
+  chain's HEAD build and the bootstrap's stages; the output must stay deterministic (stage 2 == stage 3).
 - **Toy programs take 2-5 s per build** (examples 41_json, 44_fibers, 29_env_io, 2026-11-11): every build re-checks
   and re-generates the std code the program reaches (codegen about 1.2 s, the checkers the rest), and charmc's build
   cache stores nothing yet (`charmc cache stats` stays at 0 files, D-625), so an unchanged rebuild costs the same:
@@ -71,10 +73,12 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   lowers (D-1871 only stopped the scan of every expression); a per-`Hir` cache of the check-only matches would
   drop the rest, if the new expression ids it saves change no output (needs the oracle).
 - `generics.set_comptime_params` still scans all of `insts.cparams` per template to find a replaced entry (D-1870
-  removed the two copies); a `Set(SymId)` of templates with records would make it O(1).
+  removed the two copies), and `comptime_params` scans it per read; a `Map(SymId, u64)` of each template's records
+  would make both O(1) (patch drafted with D-1872, not yet through the oracle).
 - `support.intern.Interner.intern` hashes a new name twice (`find`, then the insert): 7% of the codegen stage.
-- HEAD's charmc is still built by `charmc-seed-5` (about 700-800 s of CPU, the old quadratic lookups): the speed-up
-  reaches the chain build only when a new link is cut (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
+- HEAD's charmc is still built by `charmc-seed-5` (the old quadratic lookups; at -O2 since D-1872, 412 s of CPU for
+  HEAD at -O2 against 177 s by HEAD's own charmc): the speed-up reaches the chain build when the next link is cut
+  (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
 
 ### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
 

@@ -23,7 +23,7 @@ byte-identical: the output no longer depends on which compiler produced the comp
 * A C compiler for the link: `$CC`, else `clang`, else `cc`.  `zig cc` also works as `$CC`.
 * Verified on x86_64 Linux.  aarch64 Linux is expected to work but has not been verified; macOS is deferred.
 * About 8 GB of memory: the seed link (`charmi0` building the seed tree's `charmc`) peaks at 6.2 GB, and every later
-  stage at 2.4-2.8 GB (-O0).
+  stage at 2.7-2.9 GB (-O0 or -O2).
 
 ## From a clean clone
 
@@ -34,8 +34,8 @@ scripts/bootstrap.sh --level O0
 ```
 
 The first command installs the test drivers' dependencies.  The second builds the three stages and compares stages 2 and 3
-with `cmp`.  The third does the same at -O0 and then runs tests/run, tests/reject and tests/test under the stage-2
-`charmc`.
+with `cmp`.  The third does the same at -O2 (the level of the chain's HEAD charmc, D-1872) and then runs tests/run,
+tests/reject and tests/test under the stage-2 `charmc`.
 
 `scripts/bootstrap.sh` takes stage 1 from the chain (`tests/charmc/build.py`: `build/chain/head/<hash>/charmc`), then stages 2 and 3 into `build/bootstrap/stage2` and
 `build/bootstrap/stage3`, and compares them with `cmp`. It exits 0 only when they are identical. Options:
@@ -77,10 +77,16 @@ scripts/bootstrap_chain.sh
 
 `bootstrap/chain.txt` lists git tags, oldest first.  The first, `charmi0-seed-1`, is the Python seed: the charmi0
 in that tag's tree (a `git archive` of the tag, never HEAD's charmi0/) builds that tree's charmc.  Each later tag's
-charmc is built by the previous link's charmc, and the last link builds HEAD's charmc.  Links are cached in
-`~/.cache/charmi-chain/links/<commit>/` (`$CHARMI_CHAIN_LINKS`, shared by every worktree; `CHARMI_CHAIN_LINKS=local`
-keeps them in `build/chain/links/`; a tag never changes) and HEAD's charmc in `build/chain/head/<hash>/`.  A cold run
-takes about 11.5 minutes (measured 2026-11-09, 11a: the seed 100 s, charmc-seed-2 295 s, HEAD 295 s at -O0, memory-capped, alone on the host); a warm one only rebuilds HEAD.  The charmc the chain
+charmc is built by the previous link's charmc, and the last link builds HEAD's charmc.  The charmc links and HEAD's charmc are built at -O2 (D-1872: the tests,
+the tools and the next build in the chain run several times faster than an -O0 charmc; the Python seed's charmc
+stays at its own -O0).  Links are cached in `~/.cache/charmi-chain/links/<commit>-O2/` (the seed's in
+`<commit>/`; a tag never changes; `$CHARMI_CHAIN_LINKS` moves them; every checkout on the host shares them; `CHARMI_CHAIN_LINKS=local` keeps them in
+`build/chain/links/`) and
+HEAD's charmc in `build/chain/head/<hash>/` (the hash covers the level: `--level O0` builds an -O0 HEAD
+beside it).  A cold run
+takes about 35 minutes on a busy host (measured 2026-11-11, D-1872, at load 20-25: the seed about 100 s at -O0,
+charmc-seed-2 846 s, charmc-seed-3 323 s, charmc-seed-5 249 s and HEAD 401 s at -O2, memory-capped); a warm one only
+rebuilds HEAD (3-7 minutes).  The charmc the chain
 builds for HEAD is byte-identical to stage 2 of `scripts/bootstrap.sh`, and `./ci.sh --bootstrap` checks that.
 
 The rule: before charmc's source first uses a construct that the last link cannot compile (new syntax, a new

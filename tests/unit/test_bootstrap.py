@@ -17,7 +17,8 @@ SCRIPT = os.path.join(ROOT, "scripts", "bootstrap.sh")
 
 # Writes its arguments to the `-o` file (so every stage's output is the same)
 # and the IR file; mode "differ" makes the output depend on the compiler's
-# own path, mode "kill" makes it die by SIGKILL.
+# own path, mode "irdiffer" only the IR (D-1872), mode "kill" makes it die by
+# SIGKILL.
 FAKE = """#!/bin/sh
 case "@MODE@" in kill) kill -9 $$ ;; esac
 out=""; ll=""; prev=""
@@ -26,7 +27,7 @@ for a in "$@"; do
     [ "$prev" = "-o" ] && out=$a
     prev=$a
 done
-echo "fake compiler $1 $2 $3" > "$ll"
+if [ "@MODE@" = irdiffer ]; then echo "fake compiler $1 $2 $3 $0" > "$ll"; else echo "fake compiler $1 $2 $3" > "$ll"; fi
 if [ "@MODE@" = differ ]; then { cat "$0"; echo "# $0"; } > "$out"; else cat "$0" > "$out"; fi
 chmod +x "$out"
 """
@@ -68,6 +69,13 @@ class BootstrapScriptTests(unittest.TestCase):
         p, out = self.run_script("differ", "--level=Os")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("stage 2 and stage 3 differ", self.report(out))
+
+    def test_ir_mismatch(self) -> None:
+        # identical binaries, different unoptimized IR: at -O2 LLVM could hide such a difference (D-1872)
+        p, out = self.run_script("irdiffer")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("stage 2 and stage 3 differ", self.report(out))
+        self.assertIn("charmc.ll", self.report(out))
 
     def test_killed_stage(self) -> None:
         p, out = self.run_script("kill")
