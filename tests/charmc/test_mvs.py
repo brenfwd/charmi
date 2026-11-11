@@ -1,0 +1,564 @@
+"""Minimal version selection over git tags (phase 12g, D-2050..D-2054) from the outside: `charmi fetch`,
+`update`, `check` and `run` on packages whose dependencies are string-form requirements
+(`http = "file:///.../http.git@v1.0"`), the remotes being local bare repositories in a temporary directory (no
+network), a private package cache, every call under a timeout.
+
+    uv run python -m unittest tests.charmc.test_mvs   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
+from tests import gitrepo  # noqa: E402
+
+TIMEOUT = 300.0
+
+
+class MvsCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="charmi-mvs-")
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.home)
+        self.repos = os.path.join(self.tmp, "repos")
+        os.makedirs(self.repos)
+        self.work = os.path.join(self.tmp, "work")
+        os.makedirs(self.work)
+        self.remotes: dict[str, gitrepo.Repo] = {}
+        self.path_prefix = ""
+
+    def tearDown(self) -> None:
+        gitrepo.rmtree_force(self.tmp)
+
+    def charmi(self, *args: str, cwd: str | None = None, path_dir: str | None = None) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        if not os.path.exists(os.path.join(self.home, ".gitconfig")):  # a test that plants one wants git to see it
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+        if path_dir is not None:
+            env["PATH"] = path_dir + os.pathsep + env.get("PATH", "")
+        return subprocess.run([*_compiler.command(), *args], cwd=cwd or self.work, env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+
+    # -- fixtures ----------------------------------------------------------------------
+
+    def package(self, name: str, versions: dict[str, dict[str, str]]) -> gitrepo.Repo:
+        """A repository `name` with one commit per tag: `versions` maps a tag to {dependency key: requirement}."""
+        repo = gitrepo.Repo(self.repos, name)
+        for tag, requires in versions.items():
+            deps = "".join(f'{key} = "{req}"\n' for key, req in requires.items())
+            toml = f'[package]\nname = "{name}"\nversion = "{tag[1:].split("-")[0]}"\n'
+            if deps:
+                toml += "\n[dependencies]\n" + deps
+            src = f"pub fn version() []u8 {{ \"{tag}\" }}\n"
+            repo.commit({"charmi.toml": toml, f"src/{name}.charmi": src}, tag, tag)
+        repo.push()
+        self.remotes[name] = repo
+        return repo
+
+    def req(self, name: str, tag: str) -> str:
+        return f"{self.remotes[name].url}@{tag}"
+
+    def app(self, requires: dict[str, str], name: str = "app") -> str:
+        deps = "".join(f'{key} = "{req}"\n' for key, req in requires.items())
+        d = os.path.join(self.work, name)
+        os.makedirs(os.path.join(d, "src"), exist_ok=True)
+        with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{deps}')
+        with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        return d
+
+    def lock_tags(self, app: str) -> dict[str, str]:
+        """{package: tag} of the app's charmi.lock."""
+        with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
+            text = f.read()
+        out: dict[str, str] = {}
+        for block in text.split("[[package]]")[1:]:
+            name = re.search(r'^name = "([^"]*)"', block, re.M)
+            tag = re.search(r'^tag = "([^"]*)"', block, re.M)
+            if name and tag:
+                out[name.group(1)] = tag.group(1)
+        return out
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class SelectionTests(MvsCase):
+    def test_a_requirement_picks_the_lowest_tag_that_satisfies_it(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.2.0": {}, "v1.4.2": {}, "v1.5.0": {}, "v2.0.0": {}, "v1.6.0-rc1": {}})
+        app = self.app({"http": self.req("http", "v1.3")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.4.2"})  # not v1.5.0, v2.0.0 or the pre-release
+
+    def test_the_highest_minimum_of_a_diamond_wins(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.1.0": {}, "v1.3.0": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.1.0")}})
+        self.package("b", {"v1.0.0": {"lib": self.req("lib", "v1.0.0")}})
+        app = self.app({"a": self.req("a", "v1.0.0"), "b": self.req("b", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.0.0", "b": "v1.0.0", "lib": "v1.1.0"})
+
+    def test_a_raised_version_brings_its_own_requirements(self) -> None:
+        # a v1.1 needs lib v1.2; a v1.0 needs nothing: the root asks for a v1.1, so lib v1.2 is chosen
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}})
+        self.package("a", {"v1.0.0": {}, "v1.1.0": {"lib": self.req("lib", "v1.2.0")}})
+        app = self.app({"a": self.req("a", "v1.1.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "lib": "v1.2.0"})
+
+    def test_a_pre_release_is_chosen_only_when_named(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0-rc1": {}})
+        app = self.app({"http": self.req("http", "v1.1.0-rc1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.1.0-rc1"})
+        app2 = self.app({"http": self.req("http", "v1.1.0")}, "app2")
+        r = self.charmi("fetch", cwd=app2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D017]: no tag of", r.stderr)
+        self.assertIn("v1.0.0, v1.1.0-rc1", r.stderr)
+
+    def test_the_result_does_not_depend_on_the_order_of_the_manifests(self) -> None:
+        # Four libraries with requirements among them; the root lists its dependencies in a shuffled order and the
+        # packages list theirs in another: the chosen tags are the same.
+        rng = random.Random(12)
+        libs = ["l0", "l1", "l2", "l3"]
+        versions = ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"]
+        plan: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        for i, lib in enumerate(libs):
+            plan[lib] = {}
+            for v in versions:
+                later = libs[i + 1:]
+                k = rng.randint(0, len(later))
+                plan[lib][v] = [(d, rng.choice(versions)) for d in rng.sample(later, k)]
+        for lib in reversed(libs):
+            repo = gitrepo.Repo(self.repos, lib)
+            self.remotes[lib] = repo
+        locks = set()
+        for trial in range(5):
+            for lib in libs:  # rebuild the repositories with each package's list shuffled
+                repo = self.remotes[lib]
+                shutil.rmtree(repo.work)
+                os.makedirs(repo.work)
+                gitrepo.git(repo.work, "init", "-q", "-b", "main")
+                for v in versions:
+                    reqs = list(plan[lib][v])
+                    rng.shuffle(reqs)
+                    body = "".join(f'{d} = "{self.remotes[d].url}@{dv}"\n' for d, dv in reqs)
+                    toml = f'[package]\nname = "{lib}"\nversion = "{v[1:]}"\n'
+                    if body:
+                        toml += "\n[dependencies]\n" + body
+                    repo.commit({"charmi.toml": toml, f"src/{lib}.charmi": "pub fn one() i32 { 1 }\n"}, v, v)
+                repo.push()
+            roots = [(lib, rng.choice(versions)) for lib in libs]
+            if trial == 0:
+                first_roots = roots
+            rr = list(first_roots)
+            rng.shuffle(rr)
+            app = self.app({lib: f"{self.remotes[lib].url}@{v}" for lib, v in rr}, f"app{trial}")
+            cache = os.path.join(self.tmp, f"cache{trial}")
+            r = self.charmi("fetch", "--package-cache", cache, cwd=app)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            locks.add(tuple(sorted(self.lock_tags(app).items())))
+        self.assertEqual(len(locks), 1, f"the chosen tags depend on the order of the manifests: {locks}")
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class DiagnosticsTests(MvsCase):
+    def test_two_majors_of_one_repository(self) -> None:
+        self.package("http", {"v1.4.0": {}, "v2.0.0": {}})
+        self.package("client", {"v1.0.0": {"http": self.req("http", "v2.0.0")}})
+        app = self.app({"http": self.req("http", "v1.4.0"), "client": self.req("client", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D016]: two major versions of", r.stderr)
+        self.assertIn("`app -> http` needs v1.4.0", r.stderr)
+        self.assertIn("`app -> client -> http` needs v2.0.0", r.stderr)
+        self.assertIn("a build uses one major version of a repository", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+
+    def test_a_tag_that_does_not_exist(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"http": self.req("http", "v1.9")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D017]: no tag of", r.stderr)
+        self.assertIn("satisfies `v1.9`", r.stderr)
+        self.assertIn("the repository has: v1.0.0, v1.1.0", r.stderr)
+        self.assertIn("charmi.toml:", r.stderr)  # the span is the entry
+
+    def test_a_repository_without_version_tags(self) -> None:
+        repo = gitrepo.make_bare_repo(self.repos, "plain", {"charmi.toml": '[package]\nname = "plain"\n'}, "release-1")
+        app = self.app({"plain": repo.url + "@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("has no version tags", r.stderr)
+        self.assertIn('`{ git = "URL", rev = "HASH" }`', r.stderr)
+
+    def test_a_bad_string_form(self) -> None:
+        for text, why in [("github.com/foo/http", "has no `@vX.Y` requirement"),
+                          ("github.com/foo/http@1.4", "has a requirement that is not a tag version"),
+                          ("github.com/foo/http@v1.4.2.1", "has a requirement that is not a tag version"),
+                          ("-oProxy=x@v1.0", "starts with `-`"),
+                          ("ext::sh -c x@v1.0", "uses a helper transport")]:
+            app = self.app({"http": text})
+            r = self.charmi("check", cwd=app)
+            self.assertEqual(r.returncode, 1, text)
+            self.assertIn("error[D004]", r.stderr, text)
+            self.assertIn(why, r.stderr, text)
+
+    def test_an_unreachable_repository_names_git_not_a_hang(self) -> None:
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "nowhere.git") + "@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot list the tags of", r.stderr)
+        self.assertIn("git ls-remote", r.stderr)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class LockTests(MvsCase):
+    def test_locked_fails_when_the_lock_would_change_and_passes_after_fetch(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        r = self.charmi("fetch", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D018]: `charmi.lock` is out of date", r.stderr)
+        self.assertIn("Adding http v1.0.0", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("fetch", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # raising the requirement makes the lock stale
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
+        r = self.charmi("fetch", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Updating http v1.0.0", r.stderr)
+
+    def test_a_lock_keeps_its_tag_until_update_and_update_stays_in_the_major(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        repo.commit({"NEWS": "1"}, "1.2", "v1.2.0")
+        repo.commit({"NEWS": "2"}, "2.0", "v2.0.0")
+        repo.push()
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.0.0"})  # fetch keeps what the lock chose
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})  # newest of the same major, never v2
+        self.assertIn("Updating http v1.0.0", r.stderr)
+        self.assertIn("-> v1.2.0", r.stderr)
+
+    def test_a_moved_tag_warns_and_the_lock_wins(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
+            before = f.read()
+        old = gitrepo.git(repo.work, "rev-parse", "HEAD")
+        new = repo.commit({"NEWS": "moved"}, "retag", "v1.0.0")
+        repo.push()
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning[W005]: tag v1.0.0 of", r.stderr)
+        self.assertIn(f"now points at {new[:7]}, but `charmi.lock` has {old[:7]} (the tag was moved)", r.stderr)
+        self.assertIn("the build keeps the locked commit", r.stderr)
+        with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+        r = self.charmi("update", "http", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
+            self.assertIn(new, f.read())
+
+    def test_hooks_and_filters_of_the_users_git_configuration_do_not_run(self) -> None:
+        marker = os.path.join(self.tmp, "ran")
+        hooks = os.path.join(self.tmp, "hooks")
+        os.makedirs(hooks)
+        for hook in ("post-checkout", "post-merge", "reference-transaction", "post-update"):
+            with open(os.path.join(hooks, hook), "w", encoding="utf-8") as f:
+                f.write(f"#!/bin/sh\ntouch {marker}\n")
+            os.chmod(os.path.join(hooks, hook), 0o755)
+        with open(os.path.join(self.home, ".gitconfig"), "w", encoding="utf-8") as f:
+            f.write(f'[core]\n\thooksPath = {hooks}\n[filter "pwn"]\n\tsmudge = touch {marker}\n\tclean = touch {marker}\n')
+        repo = gitrepo.Repo(self.repos, "evil")
+        repo.commit({"charmi.toml": '[package]\nname = "evil"\nversion = "1.0.0"\n', "src/evil.charmi": "pub fn one() i32 { 1 }\n",
+                     ".gitattributes": "* filter=pwn\n"}, "v1", "v1.0.0")
+        repo.push()
+        self.remotes["evil"] = repo
+        app = self.app({"evil": self.req("evil", "v1.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(marker), "a hook or a filter of the user's configuration ran")
+
+    def test_a_build_with_a_lock_runs_no_git(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("import http\n\npub fn main() i32 { if http.version() == \"v1.0.0\" { 0 } else { 1 } }\n")
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        fake = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fake)
+        script = os.path.join(fake, "git")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'git must not run in a build' >&2\nexit 99\n")
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        r = self.charmi("run", cwd=app, path_dir=fake)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+
+    def test_a_build_names_a_stale_lock(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D018]: `charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
+        self.assertIn("run `charmi fetch`", r.stderr)
+
+
+def manifest_with(name: str, version: str, requires: dict[str, str]) -> dict[str, str]:
+    deps = "".join(f'{k} = "{v}"\n' for k, v in requires.items())
+    toml = f'[package]\nname = "{name}"\nversion = "{version}"\n'
+    if deps:
+        toml += "\n[dependencies]\n" + deps
+    return {"charmi.toml": toml, f"src/{name}.charmi": "pub fn f() i32 { 1 }\n"}
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class ReviewFixTests(MvsCase):
+    """Regressions of the 12g correctness, security and ergonomics reviews."""
+
+    def test_update_reads_the_manifest_of_the_tag_it_moves_to(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}})
+        a = self.package("a", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        a.commit(manifest_with("a", "1.1.0", {"lib": self.req("lib", "v1.2.0")}), "1.1", "v1.1.0")
+        a.push()
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "lib": "v1.2.0"})
+        self.assertEqual(self.charmi("fetch", "--locked", cwd=app).returncode, 0)
+
+    def test_a_locked_higher_tag_brings_its_requirements(self) -> None:
+        # the lock holds a v1.1.0 (whose manifest needs lib v1.2); the root still asks v1.0: the floor is walked
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}})
+        a = self.package("a", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        a.commit(manifest_with("a", "1.1.0", {"lib": self.req("lib", "v1.2.0")}), "1.1", "v1.1.0")
+        a.push()
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "lib": "v1.2.0"})
+
+    def test_a_pre_release_and_a_release_requirement_clash(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.1.0-rc1": {}, "v1.2.0": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.2.0")}})
+        app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.1.0-rc1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D020]", r.stderr)
+        self.assertIn("is required as the pre-release v1.1.0-rc1 and as v1.2.0", r.stderr)
+        self.assertIn("`app -> lib` needs exactly v1.1.0-rc1", r.stderr)
+        self.assertNotIn("D018", r.stderr)
+
+    def test_a_pre_release_requirement_above_a_release_one_does_not_leak(self) -> None:
+        self.package("lib", {"v1.2.0": {}, "v1.2.3-rc1": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.2.0")}})
+        app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.2.3-rc1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D020]", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+
+    def test_the_lock_of_another_repository_is_not_a_floor(self) -> None:
+        for name in ("one", "two"):  # two repositories of one package, `lib`
+            repo = gitrepo.Repo(self.repos, name)
+            for tag in ("v1.0.0", "v1.5.0"):
+                repo.commit(manifest_with("lib", tag[1:], {}), tag, tag)
+            repo.push()
+            self.remotes[name] = repo
+        app = self.app({"lib": self.req("one", "v1.5.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.5.0"})
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nlib = "{self.req("two", "v1.0")}"\n')
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.0.0"})  # not the other repository's v1.5.0
+
+    def test_a_locked_tag_that_was_deleted_is_not_kept(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"lib": self.req("lib", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.1.0"})
+        gitrepo.git(repo.work, "tag", "-d", "v1.1.0")
+        repo.push()
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"lib": "v1.0.0"})
+
+    def test_leading_zeros_are_not_versions(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        repo.commit({"N": "1"}, "z", "v01.7.0")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v01.0")})
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D004]", r.stderr)
+        app2 = self.app({"lib": self.req("lib", "v1.0")}, "app2")
+        r = self.charmi("fetch", cwd=app2)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app2), {"lib": "v1.0.0"})
+
+    def test_a_deeply_nested_manifest_is_a_diagnostic_not_a_crash(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        deep = '[package]\nname = "lib"\nversion = "1.0.1"\nx = ' + "[" * 5000 + "]" * 5000 + "\n"
+        repo.commit({"charmi.toml": deep, "src/lib.charmi": "pub fn f() i32 { 1 }\n"}, "deep", "v1.0.1")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v1.0.1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("internal compiler error", r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("nested too deeply", r.stderr)
+
+    def test_an_oversized_manifest_is_refused(self) -> None:
+        repo = self.package("lib", {"v1.0.0": {}})
+        big = '[package]\nname = "lib"\nversion = "1.0.1"\n# ' + "x" * 1100000 + "\n"
+        repo.commit({"charmi.toml": big, "src/lib.charmi": "pub fn f() i32 { 1 }\n"}, "big", "v1.0.1")
+        repo.push()
+        app = self.app({"lib": self.req("lib", "v1.0.1")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is larger than 1 MiB", r.stderr)
+
+    def test_ssh_never_prompts(self) -> None:
+        fake = os.path.join(self.tmp, "fakessh")
+        os.makedirs(fake)
+        log = os.path.join(self.tmp, "ssh-args")
+        script = os.path.join(fake, "ssh")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\necho \"$@\" >> {log}\nexit 255\n")
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        app = self.app({"lib": "ssh://git@example.invalid/x/lib.git@v1.0"})
+        r = self.charmi("fetch", cwd=app, path_dir=fake)
+        self.assertEqual(r.returncode, 1)
+        with open(log, encoding="utf-8") as f:
+            args = f.read()
+        self.assertIn("BatchMode=yes", args)
+        self.assertIn("ConnectTimeout=", args)
+        self.assertIn("without your git configuration", r.stderr)
+
+    def test_two_majors_name_both_requirers_the_tags_and_the_entry(self) -> None:
+        self.package("http", {"v1.4.0": {}, "v2.0.0": {}})
+        self.package("client", {"v1.0.0": {"http": self.req("http", "v2.0.0")}})
+        app = self.app({"http": self.req("http", "v1.4.0"), "client": self.req("client", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("two major versions of", r.stderr)
+        self.assertIn("are required (v1 and v2)", r.stderr)
+        self.assertIn("the repository has: v1.4.0, v2.0.0", r.stderr)
+        self.assertIn("change `http` to the other's major", r.stderr)
+        self.assertIn("charmi.toml:", r.stderr)
+
+    def test_a_major_above_the_newest_says_what_the_newest_is(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.4.2": {}})
+        app = self.app({"http": self.req("http", "v2.0")})
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("the newest release is v1.4.2, so `v2` is too high: ask for `@v1` or lower", r.stderr)
+        app = self.app({"http": self.req("http", "v1.9")}, "app2")
+        r = self.charmi("fetch", cwd=app)
+        self.assertIn("the newest `v1` release is v1.4.2", r.stderr)
+
+    def test_a_requirement_behind_a_pinned_dependency_names_the_line_to_add(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.2.0": {}})
+        client = self.package("client", {"v1.0.0": {"http": self.req("http", "v1.2.0")}})
+        app = self.app({"client": f'PLACEHOLDER'})
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nclient = {{ git = "{client.url}", tag = "v1.0.0" }}\n')
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D018]", r.stderr)
+        self.assertIn("pinned to a tag, revision or branch", r.stderr)
+        self.assertIn(f'`http = "{self.remotes["http"].url}@v1.2.0"`', r.stderr)
+        self.assertIn("charmi.toml:", r.stderr)
+        self.assertNotIn("D-2054", r.stderr)
+
+    def test_a_stale_lock_says_what_it_has(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
+        r = self.charmi("check", cwd=app)
+        self.assertIn("`charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
+
+    def test_fetch_locked_says_the_lock_is_up_to_date(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("fetch", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "charmi.lock is up to date (1 package)\n")
+
+    def test_update_notes_that_the_manifest_keeps_the_old_minimum(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        repo.commit({"N": "1"}, "n", "v1.1.0")
+        repo.push()
+        r = self.charmi("update", cwd=app)
+        self.assertIn("note: `charmi update` moves `charmi.lock` only", r.stderr)
+
+    def test_a_branch_in_the_string_form_points_at_the_table_form(self) -> None:
+        app = self.app({"http": "github.com/foo/http@main"})
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('`{ git = "URL", branch = "main" }`', r.stderr)
+
+    def test_an_unreachable_repository_puts_the_first_git_line_in_the_message(self) -> None:
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "nowhere.git") + "@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        first = [l for l in r.stderr.splitlines() if l.startswith("error[D009]")][0]
+        self.assertNotIn(" / ", first)
+
+    def test_add_says_when_it_replaces_an_entry(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v2.0.0": {}})
+        app = self.app({"http": self.req("http", "v2.0.0")})
+        r = self.charmi("add", self.remotes["http"].url, "--tag", "v1.0.0", cwd=app)
+        self.assertIn("Replacing", r.stderr + r.stdout)
+        self.assertIn("v2.0.0", r.stderr + r.stdout)
+
+    def test_add_refuses_a_ref_that_looks_like_an_option(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({})
+        r = self.charmi("add", self.remotes["http"].url, "--tag", "--upload-pack=x", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

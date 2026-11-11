@@ -474,7 +474,7 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, f"      Adding gl (git {repo.url}, tag v1.10.0) to [dependencies]\n")
         self.assertEqual(self.read("app", "charmi.toml"),
-                         f'[package]\nname = "app"\n\n[dependencies]\ngl = {{ git = "{repo.url}", tag = "v1.10.0" }}\n')
+                         f'[package]\nname = "app"\n\n[dependencies]\ngl = "{repo.url}@v1.10.0"\n')
         r = self.charmi("tree", cwd=app)
         self.assertEqual(r.stdout, f"app\n└── gl v1.10.0 (git {repo.url}, tag v1.10.0 @ {c110[:7]})\n")
         r = self.charmi("tree", "--json", "--depth", "1", cwd=app)

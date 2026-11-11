@@ -1,0 +1,1114 @@
+// vsel: minimal version selection over git tags (phase 12g, D-2050..D-2054).
+//
+// `charmi fetch` and `update` call `select` before they load a package.  It walks the requirements that the root
+// manifest and every manifest below it make (`http = "github.com/foo/http@v1.4"`), reading each required version's
+// own manifest from the repository's tags (`git show TAG:charmi.toml` in the package cache's mirror: no checkout),
+// and picks per repository the highest of the minimum versions asked for (`Resolver.sel`).  The walk is a closure
+// over every (repository, tag) some manifest asks for, so the result is a function of the set of requirements,
+// not of the order of the manifests.  Everything past this point (fetching the chosen commit, hashing, the lock)
+// is deps.charmi's and sees a plain `tag = "..."` dependency.
+
+import deps
+import deps.Pick
+import deps.Resolver
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import mvs
+import project
+import project.SearchPath
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.pyfmt
+import toml
+
+const NO_ENTRY: u32 = 4294967295
+const REFS_TAGS: []u8 = "refs/tags/"
+/// The walk reads at most this many repositories, and a manifest at a tag may be this long (a hostile repository
+/// cannot make `charmi fetch` list thousands of repositories or read a huge file).
+const MAX_REPOS: usize = 256
+const MAX_MANIFEST: usize = 1048576
+
+/// One requirement: `by` (a chain such as `app -> client`) asks for `req` of the repository `url`, calling it `name`.
+const Need = struct {
+    url: Text,
+    req: Text,
+    name: Text,
+    by: Text,
+    span: ?Span,
+}
+
+/// A directory of a local package whose manifest is still to be read (a path dependency).
+const PathJob = struct {
+    dir: Text,
+    by: Text,
+}
+
+/// The release tags of one repository (`names`: one per line), listed once.  `ok` is false when the listing failed
+/// (already reported).
+const RepoTags = struct {
+    url: Text,
+    names: Text,
+    ok: bool,
+}
+
+/// A (repository, tag) whose manifest was read.
+const Explored = struct {
+    url: Text,
+    tag: Text,
+}
+
+const Walk = struct {
+    needs: List(Need),
+    jobs: List(PathJob),
+    repos: List(RepoTags),
+    explored: List(Explored),
+}
+
+fn new_walk(ds: &mut Diagnostics) Walk {
+    Walk {
+        needs: List(Need).init(ds.alloc()),
+        jobs: List(PathJob).init(ds.alloc()),
+        repos: List(RepoTags).init(ds.alloc()),
+        explored: List(Explored).init(ds.alloc()),
+    }
+}
+
+fn free_walk(w: Walk) void {
+    let Walk { needs, jobs, repos, explored } = w
+    needs.deinit()
+    jobs.deinit()
+    repos.deinit()
+    explored.deinit()
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn at(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// `by -> name` (or `name` for the root's own entry).
+fn chain(ds: &mut Diagnostics, by: Text, name: Text) Abort!Text {
+    let m = ds.mark()
+    if by.len != 0 {
+        ds.push_text(by)?
+        ds.push(" -> ")?
+    }
+    ds.push_text(name)?
+    Ok(ds.since(m))
+}
+
+fn add_need(w: &mut Walk, n: Need) Abort!void {
+    Ok(w.needs.push(n)?)
+}
+
+/// Every string-form requirement of `[dependencies]` (and `[dev-dependencies]` when `dev`) of the manifest `text`,
+/// and, with `dir` (a local package), the path dependencies to read next.  A manifest that does not parse asks for
+/// nothing here: loading the package reports it.
+fn scan_manifest(
+    ds: &mut Diagnostics,
+    w: &mut Walk,
+    text: []u8,
+    dir: []u8,
+    by: Text,
+    dev: bool,
+) Abort!void {
+    var doc = toml.Doc.init(ds.alloc())
+    defer doc.deinit()
+    let root = match toml.loads(&mut doc, &mut ds.pool, text) {
+        Ok(r) => r,
+        Err(_) => return Ok(),  // too deeply nested or not TOML: loading the package reports it (D004)
+    }
+    var e = doc.node(root).first
+    while e != NO_ENTRY {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let table = ds.get_text(en.key)
+        if table != "dependencies" and not (dev and table == "dev-dependencies") { continue }
+        if doc.node(en.val).kind != toml.Kind.Table { continue }
+        var f = doc.node(en.val).first
+        while f != NO_ENTRY {
+            let fe = doc.entry(f) ?? break
+            f = fe.next
+            let x = doc.node(fe.val)
+            if x.kind == toml.Kind.Str {
+                var url = List(u8).init(ds.alloc())
+                defer url.deinit()
+                var req = List(u8).init(ds.alloc())
+                defer req.deinit()
+                let (why, _) = project.split_dep_string(ds.get_text(x.text), &mut url, &mut req)?
+                if why.len != 0 { continue }
+                add_need(w, Need {
+                    url: ds.text(url.as_slice())?,
+                    req: ds.text(req.as_slice())?,
+                    name: fe.key,
+                    by: by,
+                    span: None,
+                })?
+            } else if x.kind == toml.Kind.Table and dir.len != 0 {
+                let p = toml.lookup(&doc, &ds.pool, fe.val, "path") ?? continue
+                if doc.node(p).kind != toml.Kind.Str { continue }
+                var joined = List(u8).init(ds.alloc())
+                defer joined.deinit()
+                put(&mut joined, dir)?
+                put(&mut joined, "/")?
+                put(&mut joined, ds.get_text(doc.node(p).text))?
+                var norm = List(u8).init(ds.alloc())
+                defer norm.deinit()
+                project.normpath(joined.as_slice(), &mut norm)?
+                w.jobs.push(PathJob { dir: ds.text(norm.as_slice())?, by: chain(ds, by, fe.key)? })?
+            }
+        }
+    }
+    Ok()
+}
+
+/// The root manifest's own requirements, with their lines.
+fn seed(ds: &mut Diagnostics, sp: &SearchPath, r: &Resolver, w: &mut Walk) Abort!void {
+    let m = sp.manifests.get(r.manifest as usize) ?? return Ok()
+    let by = m.name ?? ds.text("(root)")?
+    var specs = List(project.DepSpec).init(ds.alloc())
+    defer specs.deinit()
+    specs.extend_from_slice(m.dependencies.as_slice())?
+    specs.extend_from_slice(m.dev_dependencies.as_slice())?
+    let dir = deps.mdir(sp, r.manifest)
+    for s in specs.as_slice() {
+        if s.req is Some(req) {
+            add_need(w, Need {
+                url: s.git ?? diagnostics.EMPTY,
+                req: req,
+                name: s.name,
+                by: by,
+                span: s.span
+            })?
+        } else if s.path is Some(p) {
+            var joined = List(u8).init(ds.alloc())
+            defer joined.deinit()
+            put(&mut joined, ds.get_text(dir))?
+            put(&mut joined, "/")?
+            put(&mut joined, ds.get_text(p))?
+            var norm = List(u8).init(ds.alloc())
+            defer norm.deinit()
+            project.normpath(joined.as_slice(), &mut norm)?
+            w.jobs.push(PathJob { dir: ds.text(norm.as_slice())?, by: chain(ds, by, s.name)? })?
+        }
+    }
+    Ok()
+}
+
+/// Reads the manifest of a local package and queues what it asks for.
+fn read_job(env: &Env, ds: &mut Diagnostics, w: &mut Walk, job: PathJob) Abort!void {
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    put(&mut path, ds.get_text(job.dir))?
+    put(&mut path, "/")?
+    put(&mut path, project.MANIFEST_NAME)?
+    let text = match env.fs().read_file(path.as_slice(), ds.alloc()) {
+        Ok(t) => t,
+        Err(_) => return Ok(),
+    }
+    defer text.deinit()
+    var dir = List(u8).init(ds.alloc())
+    defer dir.deinit()
+    put(&mut dir, ds.get_text(job.dir))?
+    scan_manifest(ds, w, text.as_slice(), dir.as_slice(), job.by, false)
+}
+
+// -- tags -----------------------------------------------------------------------------
+
+fn repo_index(w: &Walk, ds: &Diagnostics, url: Text) ?usize {
+    var i: usize = 0
+    for x in w.repos.as_slice() {
+        if ds.text_eq(x.url, url) { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+fn git_failed(ds: &mut Diagnostics, r: &mut Resolver, n: &Need, why: []u8) Abort!void {
+    // `why` is git's last lines joined with " / ": the first goes in the message, the rest become notes.
+    var cut = why.len
+    var k: usize = 0
+    while k +% 3 <= why.len {
+        if (why.slice(k, k +% 3) ?? "") == " / " {
+            cut = k
+            break
+        }
+        k = k +% 1
+    }
+    let m = ds.mark()
+    ds.push("cannot list the tags of `")?
+    ds.push_text(n.url)?
+    ds.push("`: ")?
+    ds.push(why.slice(0, cut) ?? why)?
+    let t = ds.since(m)
+    var notes = List(Text).init(ds.alloc())
+    defer notes.deinit()
+    var rest = if cut < why.len { why.slice(cut +% 3, why.len) ?? "" } else { "" }
+    while rest.len > 0 {
+        var e: usize = rest.len
+        var j: usize = 0
+        while j +% 3 <= rest.len {
+            if (rest.slice(j, j +% 3) ?? "") == " / " {
+                e = j
+                break
+            }
+            j = j +% 1
+        }
+        notes.push(ds.text(rest.slice(0, e) ?? "")?)?
+        rest = if e < rest.len { rest.slice(e +% 3, rest.len) ?? "" } else { "" }
+    }
+    let help = if r.offline {
+        "the package cache has no copy of it: run `charmi fetch` without `--offline` (D-2053)"
+    } else {
+        "charmi runs git without your git configuration (no credential helpers or `url.insteadOf`; ssh keys and the ssh agent work, and ssh never prompts): check `git ls-remote URL` with `GIT_CONFIG_GLOBAL=/dev/null` set (D-2053)"
+    }
+    deps.fail(r, ds, "D009", t, n.span, "here", notes.as_slice(), help)
+}
+
+/// The release tags of `n.url` (listed once through the package cache's mirror, which `fetch` updates).
+fn tags_of(env: &Env, ds: &mut Diagnostics, r: &mut Resolver, w: &mut Walk, n: &Need) Abort!?usize {
+    if repo_index(w, ds, n.url) is Some(i) {
+        let ok = match w.repos.get(i) { Some(x) => x.ok, None => false }
+        return Ok(if ok { Some(i) } else { None })
+    }
+    if w.repos.len() >= MAX_REPOS {
+        let m = ds.mark()
+        ds.push("the requirements reach more than 256 repositories, at `")?
+        ds.push_text(n.url)?
+        ds.push("`")?
+        let t = ds.since(m)
+        deps.fail(
+            r,
+            ds,
+            "D009",
+            t,
+            n.span,
+            "here",
+            &[],
+            "a dependency graph this wide is probably not intended: check the requirements of the packages above (D-2053)",
+        )?
+        return Ok(None)
+    }
+    var url = List(u8).init(ds.alloc())
+    defer url.deinit()
+    put(&mut url, ds.get_text(n.url))?
+    var mirror = List(u8).init(ds.alloc())
+    defer mirror.deinit()
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    var ok = false
+    let g = deps.mirror_for(env, ds, r, url.as_slice(), &mut mirror, &mut why)?
+    if deps.is_ok(g) {
+        var out = List(u8).init(ds.alloc())
+        defer out.deinit()
+        let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
+        let g2 = deps.run_git_in_mirror(env, args, mirror.as_slice(), &mut out, &mut why)?
+        if deps.is_ok(g2) {
+            ok = true
+            release_tags(out.as_slice(), &mut names)?
+        }
+    }
+    if not ok { git_failed(ds, r, n, why.as_slice())? }
+    w.repos.push(RepoTags { url: n.url, names: ds.text(names.as_slice())?, ok: ok })?
+    let i = w.repos.len() -% 1
+    Ok(if ok { Some(i) } else { None })
+}
+
+/// The tag names among `refs` (one `refs/tags/NAME` per line) that are release or pre-release versions.
+fn release_tags(refs: []u8, names: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < refs.len {
+        var j = i
+        while j < refs.len and at(refs, j) != 10 { j = j +% 1 }
+        let line = refs.slice(i, j) ?? ""
+        i = j +% 1
+        if not mem.starts_with(u8, line, REFS_TAGS) { continue }
+        let name = line.slice(REFS_TAGS.len, line.len) ?? continue
+        if mvs.parse_tag(name).is_none() { continue }
+        put(names, name)?
+        put(names, "\n")?
+    }
+    Ok()
+}
+
+/// What to choose in a repository's tags (`names`, one per line).
+const Want = enum {
+    /// The lowest release at least the requirement and of its major (a pre-release requirement: that tag).
+    Lowest,
+    /// The highest release of the requirement's major (`charmi update`).
+    Highest,
+}
+
+/// The tag `req` selects among `names` into `out`; false when there is none.
+fn choose(names: []u8, req: mvs.Ver, want: Want, out: &mut List(u8)) Abort!bool {
+    var vers = List(?mvs.Ver).init(out.alloc)
+    defer vers.deinit()
+    var starts = List(usize).init(out.alloc)
+    defer starts.deinit()
+    var i: usize = 0
+    while i < names.len {
+        var j = i
+        while j < names.len and at(names, j) != 10 { j = j +% 1 }
+        starts.push(i)?
+        vers.push(mvs.parse_tag(names.slice(i, j) ?? ""))?
+        i = j +% 1
+    }
+    let found = match want {
+        Want.Lowest => mvs.lowest_at_least(vers.as_slice(), req),
+        Want.Highest => mvs.highest_of_major(vers.as_slice(), req.major),
+    }
+    let k = found ?? return Ok(false)
+    let a = *(starts.get(k) ?? return Ok(false))
+    var b = a
+    while b < names.len and at(names, b) != 10 { b = b +% 1 }
+    put(out, names.slice(a, b) ?? "")?
+    Ok(true)
+}
+
+fn newest_tags(names: []u8, out: &mut List(u8)) Abort!void {
+    // The last few tags listed, for a help line (git lists refs in name order).
+    var lines: usize = 0
+    for c in names { if c == 10 { lines = lines +% 1 } }
+    var skip = if lines > 5 { lines -% 5 } else { 0 }
+    var i: usize = 0
+    var first = true
+    while i < names.len {
+        var j = i
+        while j < names.len and at(names, j) != 10 { j = j +% 1 }
+        if skip > 0 {
+            skip = skip -% 1
+        } else {
+            if not first { put(out, ", ")? }
+            first = false
+            put(out, names.slice(i, j) ?? "")?
+        }
+        i = j +% 1
+    }
+    Ok()
+}
+
+/// The highest release tag among `names` (a Ver that points into `names`).
+fn newest_release(names: []u8) ?mvs.Ver {
+    var best: ?mvs.Ver = None
+    var i: usize = 0
+    while i < names.len {
+        var j = i
+        while j < names.len and at(names, j) != 10 { j = j +% 1 }
+        let v = mvs.parse_tag(names.slice(i, j) ?? "")
+        i = j +% 1
+        if v is Some(x) {
+            if x.pre.len > 0 { continue }
+            if best is Some(b) {
+                if mvs.cmp(x, b) > 0 { best = Some(x) }
+            } else {
+                best = Some(x)
+            }
+        }
+    }
+    best
+}
+
+/// The help of D017: what the repository's newest tag of the requested major is, or that the major is too high.
+fn newest_hint(ds: &mut Diagnostics, n: &Need, names: []u8, help: &mut List(u8)) Abort!void {
+    var req_text = List(u8).init(ds.alloc())
+    defer req_text.deinit()
+    put(&mut req_text, ds.get_text(n.req))?
+    let req = mvs.parse_req(req_text.as_slice()) ?? return Ok()
+    var same = List(u8).init(ds.alloc())
+    defer same.deinit()
+    if choose(names, req, Want.Highest, &mut same)? {
+        put(help, "the newest `v")?
+        put_u64(help, req.major)?
+        put(help, "` release is ")?
+        put(help, same.as_slice())?
+        put(help, ": ask for it or an older one (`charmi add` picks the newest) (D-2051)")?
+    } else if newest_release(names) is Some(top) {
+        put(help, "the newest release is v")?
+        put_u64(help, top.major)?
+        put(help, ".")?
+        put_u64(help, top.minor)?
+        put(help, ".")?
+        put_u64(help, top.patch)?
+        put(help, ", so `v")?
+        put_u64(help, req.major)?
+        put(help, "` is too high: ask for `@v")?
+        put_u64(help, top.major)?
+        put(help, "` or lower (D-2051)")?
+    } else {
+        put(
+            help,
+            "the repository has only pre-releases: name one exactly (`@v1.0.0-rc1`) (D-2051)",
+        )?
+    }
+    Ok()
+}
+
+fn put_u64(out: &mut List(u8), x: u64) Abort!void {
+    Ok(pyfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)?)
+}
+
+fn no_tag(ds: &mut Diagnostics, r: &mut Resolver, n: &Need, names: []u8) Abort!void {
+    let who = chain(ds, n.by, n.name)?
+    let m = ds.mark()
+    if names.len == 0 {
+        ds.push("`")?
+        ds.push_text(n.url)?
+        ds.push("` has no version tags (`vX.Y.Z`)")?
+    } else {
+        ds.push("no tag of `")?
+        ds.push_text(n.url)?
+        ds.push("` satisfies `")?
+        ds.push_text(n.req)?
+        ds.push("`")?
+    }
+    let t = ds.since(m)
+    var notes = List(Text).init(ds.alloc())
+    defer notes.deinit()
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(who)?
+    ds.push("` asks for it")?
+    notes.push(ds.since(m2))?
+    var have = List(u8).init(ds.alloc())
+    defer have.deinit()
+    newest_tags(names, &mut have)?
+    if have.len() > 0 {
+        let m3 = ds.mark()
+        ds.push("the repository has: ")?
+        ds.push(have.as_slice())?
+        notes.push(ds.since(m3))?
+    }
+    var help = List(u8).init(ds.alloc())
+    defer help.deinit()
+    if names.len == 0 {
+        put(
+            &mut help,
+            "tag a release (`git tag v1.0.0`), or depend on a commit or branch: `{ git = \"URL\", rev = \"HASH\" }` or `branch = \"main\"` (D-2051)",
+        )?
+    } else {
+        newest_hint(ds, n, names, &mut help)?
+    }
+    deps.fail(r, ds, "D017", t, n.span, "no such tag", notes.as_slice(), help.as_slice())
+}
+
+// -- the walk -------------------------------------------------------------------------
+
+fn explored(w: &Walk, ds: &Diagnostics, url: Text, tag: []u8) bool {
+    for x in w.explored.as_slice() {
+        if ds.text_eq(x.url, url) and ds.get_text(x.tag) == tag { return true }
+    }
+    false
+}
+
+/// Reads the manifest of the tag `req` selects, queues its requirements.
+fn explore(env: &Env, ds: &mut Diagnostics, r: &mut Resolver, w: &mut Walk, n: Need) Abort!void {
+    let ri = tags_of(env, ds, r, w, &n)? ?? return Ok()
+    var req_text = List(u8).init(ds.alloc())
+    defer req_text.deinit()
+    put(&mut req_text, ds.get_text(n.req))?
+    let req = mvs.parse_req(req_text.as_slice()) ?? return Ok()
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    put(&mut names, match w.repos.get(ri) { Some(x) => ds.get_text(x.names), None => "" })?
+    var tag = List(u8).init(ds.alloc())
+    defer tag.deinit()
+    if not choose(names.as_slice(), req, Want.Lowest, &mut tag)? {
+        return no_tag(ds, r, &n, names.as_slice())
+    }
+    explore_tag(env, ds, r, w, &n, tag.as_slice())
+}
+
+/// The number `git cat-file -s` printed, or the size cap plus one when it is not a number.
+fn blob_size(text: []u8) usize {
+    let t = deps.strip(text)
+    if t.len == 0 or t.len > 12 { return MAX_MANIFEST +% 1 }
+    var x: usize = 0
+    for c in t {
+        if c < 48 or c > 57 { return MAX_MANIFEST +% 1 }
+        x = x *% 10 +% ((c -% 48) as usize)
+    }
+    x
+}
+
+/// `refs/tags/TAG:charmi.toml` into `out`.
+fn manifest_ref(tag: []u8, out: &mut List(u8)) Abort!void {
+    put(out, REFS_TAGS)?
+    put(out, tag)?
+    put(out, ":")?
+    put(out, project.MANIFEST_NAME)
+}
+
+/// Reads the manifest of `tag` of `n.url` (once per tag) and queues its requirements.  `n` is the requirement that
+/// led here (the chain of the new requirements, and the span of an error).
+fn explore_tag(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    w: &mut Walk,
+    n: &Need,
+    tag: []u8,
+) Abort!void {
+    if explored(w, ds, n.url, tag) { return Ok() }
+    w.explored.push(Explored { url: n.url, tag: ds.text(tag)? })?
+    var url = List(u8).init(ds.alloc())
+    defer url.deinit()
+    put(&mut url, ds.get_text(n.url))?
+    var mirror = List(u8).init(ds.alloc())
+    defer mirror.deinit()
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    let g = deps.mirror_for(env, ds, r, url.as_slice(), &mut mirror, &mut why)?
+    if not deps.is_ok(g) { return Ok() }
+    var args = List(u8).init(ds.alloc())
+    defer args.deinit()
+    put(&mut args, "cat-file\x00-s\x00")?
+    manifest_ref(tag, &mut args)?
+    put(&mut args, "\x00")?
+    var size = List(u8).init(ds.alloc())
+    defer size.deinit()
+    let g1 = deps.run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut size, &mut why)?
+    if not deps.is_ok(g1) { return Ok() }  // no manifest at that tag: loading the package says so
+    if blob_size(size.as_slice()) > MAX_MANIFEST {
+        let m = ds.mark()
+        ds.push("`charmi.toml` of `")?
+        ds.push_text(n.url)?
+        ds.push("` at ")?
+        ds.push(tag)?
+        ds.push(" is larger than 1 MiB")?
+        let t = ds.since(m)
+        return deps.fail(
+            r,
+            ds,
+            "D009",
+            t,
+            n.span,
+            "here",
+            &[],
+            "a manifest is a few lines: ask for another tag, or tell the owner of the repository (D-2053)",
+        )
+    }
+    args.clear()
+    put(&mut args, "show\x00")?
+    manifest_ref(tag, &mut args)?
+    put(&mut args, "\x00")?
+    var blob = List(u8).init(ds.alloc())
+    defer blob.deinit()
+    let g2 = deps.run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut blob, &mut why)?
+    if not deps.is_ok(g2) { return Ok() }
+    let by = chain(ds, n.by, n.name)?
+    scan_manifest(ds, w, blob.as_slice(), "", by, false)
+}
+
+// -- the verdict ----------------------------------------------------------------------
+
+fn earlier(a: []u8, b: []u8) bool { mem.compare(u8, a, b) == mem.Order.Less }
+
+fn major_of(ds: &Diagnostics, t: Text) u64 {
+    (mvs.parse_req(ds.get_text(t)) ?? mvs.Ver { major: 0, minor: 0, patch: 0, pre: "" }).major
+}
+
+/// D016: the needs of `url` span several majors.  Names the requirer of the lowest and of the highest major (the
+/// smallest chain text of each, so that the message does not depend on the order of the manifests), the tags the
+/// repository has and the entry to change.
+fn two_majors(ds: &mut Diagnostics, r: &mut Resolver, w: &Walk, url: Text, names: []u8) Abort!void {
+    var lo: ?Need = None
+    var hi: ?Need = None
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        let mj = major_of(ds, n.req)
+        match lo {
+            Some(l) => {
+                let lm = major_of(ds, l.req)
+                if mj < lm or (mj == lm and earlier(ds.get_text(n.by), ds.get_text(l.by))) {
+                    lo = Some(n)
+                }
+            },
+            None => { lo = Some(n) },
+        }
+        match hi {
+            Some(h) => {
+                let hm = major_of(ds, h.req)
+                if mj > hm or (mj == hm and earlier(ds.get_text(n.by), ds.get_text(h.by))) {
+                    hi = Some(n)
+                }
+            },
+            None => { hi = Some(n) },
+        }
+    }
+    let a = lo ?? return Ok()
+    let b = hi ?? return Ok()
+    let ca = chain(ds, a.by, a.name)?
+    let cb = chain(ds, b.by, b.name)?
+    let m = ds.mark()
+    ds.push("two major versions of `")?
+    ds.push_text(url)?
+    ds.push("` are required (v")?
+    ds.push_u64(major_of(ds, a.req))?
+    ds.push(" and v")?
+    ds.push_u64(major_of(ds, b.req))?
+    ds.push(")")?
+    let t = ds.since(m)
+    var notes = List(Text).init(ds.alloc())
+    defer notes.deinit()
+    let m1 = ds.mark()
+    ds.push("`")?
+    ds.push_text(ca)?
+    ds.push("` needs ")?
+    ds.push_text(a.req)?
+    notes.push(ds.since(m1))?
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(cb)?
+    ds.push("` needs ")?
+    ds.push_text(b.req)?
+    notes.push(ds.since(m2))?
+    var have = List(u8).init(ds.alloc())
+    defer have.deinit()
+    newest_tags(names, &mut have)?
+    if have.len() > 0 {
+        let m3 = ds.mark()
+        ds.push("the repository has: ")?
+        ds.push(have.as_slice())?
+        notes.push(ds.since(m3))?
+    }
+    // The entry to change is the one of the root manifest when one of the two is (it has a span).
+    var help = List(u8).init(ds.alloc())
+    defer help.deinit()
+    put(&mut help, "a build uses one major version of a repository: change `")?
+    put(&mut help, ds.get_text(if a.span.is_some() { a.name } else { b.name }))?
+    put(
+        &mut help,
+        "` to the other's major, or update the package that asks for the other, then run `charmi fetch` (D-2052)",
+    )?
+    deps.fail(
+        r,
+        ds,
+        "D016",
+        t,
+        a.span ?? b.span,
+        "one major per build",
+        notes.as_slice(),
+        help.as_slice(),
+    )
+}
+
+fn url_done(ds: &Diagnostics, done: &List(Text), url: Text) bool {
+    for d in done.as_slice() {
+        if ds.text_eq(d, url) { return true }
+    }
+    false
+}
+
+fn named_for_update(ds: &Diagnostics, r: &Resolver, w: &Walk, url: Text) bool {
+    if r.update_all { return true }
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        for u in r.update_names.as_slice() {
+            if ds.text_eq(u, n.name) { return true }
+        }
+    }
+    false
+}
+
+/// The tag `charmi.lock` records for one of the dependencies that name `url` (and whose entry is of that repository),
+/// when it is of the major `major`, higher than `now` and one of the repository's tags: a lock keeps what it chose
+/// (D-2054) until `charmi update` or a higher requirement moves it.  A locked tag that was deleted is not kept.
+fn locked_floor(
+    ds: &Diagnostics,
+    r: &Resolver,
+    w: &Walk,
+    url: Text,
+    names: []u8,
+    now: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let nowv = mvs.parse_tag(now) ?? return Ok()
+    var source = List(u8).init(out.alloc)
+    defer source.deinit()
+    put(&mut source, "git+")?
+    put(&mut source, ds.get_text(url))?
+    // The highest such tag over every dependency that names the repository (not the first found: the order of the
+    // manifests must not matter).
+    var best: ?mvs.Ver = None
+    var best_text = List(u8).init(out.alloc)
+    defer best_text.deinit()
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        let e = deps.lock_get(ds, &r.lock, ds.get_text(n.name)) ?? continue
+        if e.tag.len == 0 or ds.get_text(e.source) != source.as_slice() { continue }
+        let t = mvs.parse_tag(ds.get_text(e.tag)) ?? continue
+        if t.major != nowv.major or mvs.cmp(t, nowv) <= 0 { continue }
+        if not has_line(names, ds.get_text(e.tag)) { continue }
+        let higher = match best {
+            Some(b) => mvs.cmp(t, b) > 0,
+            None => true,
+        }
+        if higher {
+            best = Some(t)
+            best_text.clear()
+            put(&mut best_text, ds.get_text(e.tag))?
+        }
+    }
+    if best.is_some() {
+        out.clear()
+        put(out, best_text.as_slice())?
+    }
+    Ok()
+}
+
+/// Whether `names` (one per line) has the line `tag`.
+fn has_line(names: []u8, tag: []u8) bool {
+    var i: usize = 0
+    while i < names.len {
+        var j = i
+        while j < names.len and at(names, j) != 10 { j = j +% 1 }
+        if (names.slice(i, j) ?? "") == tag { return true }
+        i = j +% 1
+    }
+    false
+}
+
+/// The highest requirement among the needs of `url` into `out`.
+fn highest_req(ds: &Diagnostics, w: &Walk, url: Text, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var best: ?mvs.Ver = None
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        let v = mvs.parse_req(ds.get_text(n.req)) ?? continue
+        let better = match best {
+            Some(b) => mvs.cmp(v, b) > 0,
+            None => true,
+        }
+        if better {
+            best = Some(v)
+            out.clear()
+            put(out, ds.get_text(n.req))?
+        }
+    }
+    Ok()
+}
+
+/// The tag the needs of `url` select among `names` into `out` (false: none, reported by `explore`).  A pre-release
+/// requirement names its tag exactly; a release requirement takes the lowest tag at least that, or, with `charmi
+/// update`, the highest of its major, or what the lock chose when that is higher.
+fn pick_tag(
+    ds: &mut Diagnostics,
+    r: &Resolver,
+    w: &Walk,
+    url: Text,
+    names: []u8,
+    out: &mut List(u8),
+) Abort!bool {
+    var top = List(u8).init(ds.alloc())
+    defer top.deinit()
+    highest_req(ds, w, url, &mut top)?
+    let req = mvs.parse_req(top.as_slice()) ?? return Ok(false)
+    out.clear()
+    if not choose(names, req, Want.Lowest, out)? { return Ok(false) }
+    if req.pre.len > 0 { return Ok(true) }
+    if named_for_update(ds, r, w, url) {
+        var newest = List(u8).init(ds.alloc())
+        defer newest.deinit()
+        if choose(names, req, Want.Highest, &mut newest)? {
+            out.clear()
+            put(out, newest.as_slice())?
+        }
+    } else {
+        var floor = List(u8).init(ds.alloc())
+        defer floor.deinit()
+        locked_floor(ds, r, w, url, names, out.as_slice(), &mut floor)?
+        if floor.len() > 0 {
+            out.clear()
+            put(out, floor.as_slice())?
+        }
+    }
+    Ok(true)
+}
+
+fn names_of(w: &Walk, ds: &Diagnostics, url: Text, out: &mut List(u8)) Abort!bool {
+    let ri = repo_index(w, ds, url) ?? return Ok(false)
+    let x = w.repos.get(ri) ?? return Ok(false)
+    if not x.ok { return Ok(false) }
+    put(out, ds.get_text(x.names))?
+    Ok(true)
+}
+
+fn majors_differ(ds: &Diagnostics, w: &Walk, url: Text) bool {
+    var first: ?u64 = None
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        let mj = major_of(ds, n.req)
+        if first is Some(f) {
+            if f != mj { return true }
+        } else {
+            first = Some(mj)
+        }
+    }
+    false
+}
+
+fn is_pre(ds: &Diagnostics, n: &Need) bool {
+    match mvs.parse_req(ds.get_text(n.req)) {
+        Some(v) => v.pre.len > 0,
+        None => false,
+    }
+}
+
+/// `a` comes before `b` in the order that makes a message independent of the order of the manifests.
+fn need_before(ds: &Diagnostics, a: Need, b: Need) bool {
+    let ra = ds.get_text(a.req)
+    let rb = ds.get_text(b.req)
+    if ra != rb { return earlier(ra, rb) }
+    let ba = ds.get_text(a.by)
+    let bb = ds.get_text(b.by)
+    if ba != bb { return earlier(ba, bb) }
+    earlier(ds.get_text(a.name), ds.get_text(b.name))
+}
+
+/// A pre-release requirement names one tag: it conflicts with any requirement of the repository that asks for
+/// anything else (a release, or another pre-release).  Returns the pre-release need and a differing one.
+fn pre_conflict(ds: &Diagnostics, w: &Walk, url: Text) ?(Need, Need) {
+    var pre: ?Need = None
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) or not is_pre(ds, &n) { continue }
+        if pre is Some(p) {
+            if need_before(ds, n, p) { pre = Some(n) }
+        } else {
+            pre = Some(n)
+        }
+    }
+    let p = pre ?? return None
+    var other: ?Need = None
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) or ds.get_text(n.req) == ds.get_text(p.req) { continue }
+        if other is Some(o) {
+            if need_before(ds, n, o) { other = Some(n) }
+        } else {
+            other = Some(n)
+        }
+    }
+    let o = other ?? return None
+    Some((p, o))
+}
+
+/// D020: one repository asked for as a pre-release and as something else.
+fn pre_clash(ds: &mut Diagnostics, r: &mut Resolver, url: Text, p: Need, o: Need) Abort!void {
+    let cp = chain(ds, p.by, p.name)?
+    let co = chain(ds, o.by, o.name)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(url)?
+    ds.push("` is required as the pre-release ")?
+    ds.push_text(p.req)?
+    ds.push(" and as ")?
+    ds.push_text(o.req)?
+    let t = ds.since(m)
+    var notes = List(Text).init(ds.alloc())
+    defer notes.deinit()
+    let m1 = ds.mark()
+    ds.push("`")?
+    ds.push_text(cp)?
+    ds.push("` needs exactly ")?
+    ds.push_text(p.req)?
+    notes.push(ds.since(m1))?
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(co)?
+    ds.push("` needs ")?
+    ds.push_text(o.req)?
+    notes.push(ds.since(m2))?
+    deps.fail(
+        r,
+        ds,
+        "D020",
+        t,
+        p.span ?? o.span,
+        "pre-release",
+        notes.as_slice(),
+        "a pre-release requirement names exactly one tag and no release satisfies it: make every requirement of the repository name that pre-release, or ask for a release everywhere (D-2052)",
+    )
+}
+
+/// W005: the lock records another commit for `tag` than the repository's tag names now.  The fetch keeps the
+/// locked commit (a moved tag never moves a build, D-2054); `charmi update NAME` takes the new one.
+fn warn_if_moved(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    w: &Walk,
+    url: Text,
+    tag: []u8,
+) Abort!void {
+    for n in w.needs.as_slice() {
+        if not ds.text_eq(n.url, url) { continue }
+        let e = deps.lock_get(ds, &r.lock, ds.get_text(n.name)) ?? continue
+        if e.commit.len == 0 or ds.get_text(e.tag) != tag { continue }
+        var locked = List(u8).init(ds.alloc())
+        defer locked.deinit()
+        put(&mut locked, ds.get_text(e.commit))?
+        var u = List(u8).init(ds.alloc())
+        defer u.deinit()
+        put(&mut u, ds.get_text(url))?
+        var mirror = List(u8).init(ds.alloc())
+        defer mirror.deinit()
+        var why = List(u8).init(ds.alloc())
+        defer why.deinit()
+        if not deps.is_ok(deps.mirror_for(env, ds, r, u.as_slice(), &mut mirror, &mut why)?) {
+            return Ok()
+        }
+        var args = List(u8).init(ds.alloc())
+        defer args.deinit()
+        put(&mut args, "rev-parse\x00--verify\x00--quiet\x00")?
+        put(&mut args, REFS_TAGS)?
+        put(&mut args, tag)?
+        put(&mut args, "^{commit}\x00")?
+        var now = List(u8).init(ds.alloc())
+        defer now.deinit()
+        if not deps.is_ok(
+            deps.run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut now, &mut why)?,
+        ) {
+            return Ok()
+        }
+        let cur = deps.strip(now.as_slice())
+        if cur.len < 7 or cur == locked.as_slice() { return Ok() }
+        let m = ds.mark()
+        ds.push("tag ")?
+        ds.push(tag)?
+        ds.push(" of `")?
+        ds.push_text(url)?
+        ds.push("` now points at ")?
+        ds.push(cur.slice(0, 7) ?? cur)?
+        ds.push(", but `charmi.lock` has ")?
+        ds.push(locked.as_slice().slice(0, 7) ?? "")?
+        ds.push(" (the tag was moved)")?
+        let t = ds.since(m)
+        let l = ds.text("moved tag")?
+        let id = ds.warning("W005", t, n.span, l)?
+        let help = ds.text(
+            "the build keeps the locked commit; run `charmi update` for this package to take the moved tag, or ask its owner not to move tags (D-2054)",
+        )?
+        ds.set_help(id, help)
+        return Ok()
+    }
+    Ok()
+}
+
+fn verdict(env: &Env, ds: &mut Diagnostics, r: &mut Resolver, w: &mut Walk) Abort!void {
+    var done = List(Text).init(ds.alloc())
+    defer done.deinit()
+    var i: usize = 0
+    while i < w.needs.len() {
+        let n = *(w.needs.get(i) ?? break)
+        i = i +% 1
+        if url_done(ds, &done, n.url) { continue }
+        done.push(n.url)?
+        var names = List(u8).init(ds.alloc())
+        defer names.deinit()
+        if not names_of(w, ds, n.url, &mut names)? { continue }
+        if majors_differ(ds, w, n.url) {
+            two_majors(ds, r, w, n.url, names.as_slice())?
+            continue
+        }
+        if pre_conflict(ds, w, n.url) is Some((p, o)) {
+            pre_clash(ds, r, n.url, p, o)?
+            continue
+        }
+        var tag = List(u8).init(ds.alloc())
+        defer tag.deinit()
+        if not pick_tag(ds, r, w, n.url, names.as_slice(), &mut tag)? { continue }  // reported by explore
+        if not named_for_update(ds, r, w, n.url) {
+            warn_if_moved(env, ds, r, w, n.url, tag.as_slice())?
+        }
+        r.sel.push(Pick { url: n.url, tag: ds.text(tag.as_slice())? })?
+    }
+    Ok()
+}
+
+/// Reads, for each repository, the manifest of the tag the requirements so far select (not only of the lowest
+/// tag some manifest asked for: `update`, the lock and a raised requirement choose higher ones, and their manifests
+/// bring requirements of their own).  True when it read one, so that the walk goes on.
+fn settle(env: &Env, ds: &mut Diagnostics, r: &mut Resolver, w: &mut Walk) Abort!bool {
+    var progress = false
+    var done = List(Text).init(ds.alloc())
+    defer done.deinit()
+    let count = w.needs.len()
+    var i: usize = 0
+    while i < count {
+        let n = *(w.needs.get(i) ?? break)
+        i = i +% 1
+        if url_done(ds, &done, n.url) { continue }
+        done.push(n.url)?
+        var names = List(u8).init(ds.alloc())
+        defer names.deinit()
+        if not names_of(w, ds, n.url, &mut names)? { continue }
+        if majors_differ(ds, w, n.url) or pre_conflict(ds, w, n.url).is_some() { continue }  // the verdict reports it
+        var tag = List(u8).init(ds.alloc())
+        defer tag.deinit()
+        if not pick_tag(ds, r, w, n.url, names.as_slice(), &mut tag)? { continue }
+        if explored(w, ds, n.url, tag.as_slice()) { continue }
+        explore_tag(env, ds, r, w, &n, tag.as_slice())?
+        progress = true
+    }
+    Ok(progress)
+}
+
+/// Fills `r.sel` with the tag chosen per repository.  Errors (D016, D017, a repository that cannot be listed) are
+/// reported and leave `r.graph.ok` false.
+pub fn select(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, r: &mut Resolver) Abort!void {
+    var w = new_walk(ds)
+    let res = walk(env, ds, sp, r, &mut w)
+    free_walk(w)
+    res
+}
+
+/// Drains the queued path jobs and requirements.
+fn drain(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    w: &mut Walk,
+    done_jobs: &mut usize,
+    done_needs: &mut usize,
+) Abort!void {
+    loop {
+        if *done_jobs < w.jobs.len() {
+            let j = *(w.jobs.get(*done_jobs) ?? break)
+            *done_jobs = *done_jobs +% 1
+            read_job(env, ds, w, j)?
+        } else if *done_needs < w.needs.len() {
+            let n = *(w.needs.get(*done_needs) ?? break)
+            *done_needs = *done_needs +% 1
+            explore(env, ds, r, w, n)?
+        } else {
+            break
+        }
+    }
+    Ok()
+}
+
+fn walk(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    w: &mut Walk,
+) Abort!void {
+    let _ = deps.get_lock(env, ds, sp, r)?  // what the lock chose before
+    if r.lock_failed { return Ok() }
+    seed(ds, sp, r, w)?
+    var done_jobs: usize = 0
+    var done_needs: usize = 0
+    // To a fixed point: the manifest of the tag that is selected may ask for more (and so may raise the selection).
+    loop {
+        drain(env, ds, r, w, &mut done_jobs, &mut done_needs)?
+        if not r.graph.ok { return Ok() }
+        if not settle(env, ds, r, w)? { break }
+    }
+    if not r.graph.ok { return Ok() }
+    verdict(env, ds, r, w)
+}

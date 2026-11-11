@@ -1,0 +1,284 @@
+// mvs: versions of git tags and minimal version selection (phase 12g, D-2050..D-2052).
+//
+// Only the pure part: parsing a tag (`vX.Y.Z` or `vX.Y.Z-pre`) or a requirement (`vX`, `vX.Y`, `vX.Y.Z`), the
+// semver order, and the choice among a repository's tags.  The graph walk (manifests at tags, the fixed point)
+// is deps.charmi's, which reads the repositories.
+
+import std.mem
+import std.testing
+
+/// A parsed tag or requirement.  `pre` is the text after `-` (empty: a release); it points into the input.
+pub const Ver = struct {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: []u8,
+}
+
+const MAX_DIGITS: usize = 9
+
+fn byte(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// The digits of `s` (1 to 9, no sign) as a number.
+fn number(s: []u8) ?u64 {
+    if s.len == 0 or s.len > MAX_DIGITS { return None }
+    if s.len > 1 and byte(s, 0) == 48 { return None }  // no leading zeros (`v01.7.0`)
+    var x: u64 = 0
+    for c in s {
+        if c < 48 or c > 57 { return None }
+        x = x *% 10 +% ((c -% 48) as u64)
+    }
+    Some(x)
+}
+
+fn ident_ok(c: u8) bool {
+    (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45
+}
+
+fn all_digits(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s {
+        if c < 48 or c > 57 { return false }
+    }
+    true
+}
+
+/// A pre-release text: dot-separated identifiers of letters, digits and `-`, none empty, a numeric one without
+/// leading zeros (semver).
+fn pre_ok(s: []u8) bool {
+    if s.len == 0 { return false }
+    var seg: usize = 0
+    var start: usize = 0
+    var i: usize = 0
+    while i <= s.len {
+        if i == s.len or byte(s, i) == 46 {
+            if seg == 0 { return false }
+            let id = s.slice(start, i) ?? return false
+            if all_digits(id) and id.len > 1 and byte(id, 0) == 48 { return false }
+            seg = 0
+            start = i +% 1
+        } else if ident_ok(byte(s, i)) {
+            seg = seg +% 1
+        } else {
+            return false
+        }
+        i = i +% 1
+    }
+    true
+}
+
+/// `v1`, `v1.2`, `v1.2.3` and `v1.2.3-pre`; `full` asks for all three numbers (a tag).  A pre-release needs
+/// all three numbers.  Anything else (no `v`, `V1`, `1.2`, a fourth number, `+build`, an empty part) is None.
+fn parse(text: []u8, full: bool) ?Ver {
+    if byte(text, 0) != 118 { return None }  // 'v'
+    let rest = text.slice(1, text.len) ?? return None
+    var core = rest
+    var pre: []u8 = ""
+    var i: usize = 0
+    for c in rest {
+        if c == 45 {
+            core = rest.slice(0, i) ?? return None
+            pre = rest.slice(i +% 1, rest.len) ?? return None
+            if not pre_ok(pre) { return None }
+            break
+        }
+        i = i +% 1
+    }
+    var nums: [3]u64 = [0u64] ** 3
+    var n: usize = 0
+    var start: usize = 0
+    var j: usize = 0
+    while j <= core.len {
+        if j == core.len or byte(core, j) == 46 {
+            if n >= 3 { return None }
+            nums[n] = number(core.slice(start, j) ?? return None) ?? return None
+            n = n +% 1
+            start = j +% 1
+        }
+        j = j +% 1
+    }
+    if (full or pre.len > 0) and n != 3 { return None }
+    Some(Ver { major: nums[0], minor: nums[1], patch: nums[2], pre: pre })
+}
+
+/// A tag name: `vX.Y.Z` or `vX.Y.Z-pre`.  Every other tag is ignored by the resolver.
+pub fn parse_tag(text: []u8) ?Ver { parse(text, true) }
+
+/// A requirement: `vX`, `vX.Y`, `vX.Y.Z` (at least that, the same major) or `vX.Y.Z-pre` (exactly that tag).
+pub fn parse_req(text: []u8) ?Ver { parse(text, false) }
+
+fn cmp_u64(a: u64, b: u64) i32 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    0
+}
+
+/// Semver's order of two pre-release texts (`alpha.2` < `alpha.10` < `beta`).
+fn cmp_pre(a: []u8, b: []u8) i32 {
+    if a.len == 0 and b.len == 0 { return 0 }
+    if a.len == 0 { return 1 }  // a release is above its pre-releases
+    if b.len == 0 { return -1 }
+    var i: usize = 0
+    var j: usize = 0
+    loop {
+        if i >= a.len and j >= b.len { return 0 }
+        if i >= a.len { return -1 }
+        if j >= b.len { return 1 }
+        var ie = i
+        while ie < a.len and byte(a, ie) != 46 { ie = ie +% 1 }
+        var je = j
+        while je < b.len and byte(b, je) != 46 { je = je +% 1 }
+        let x = a.slice(i, ie) ?? ""
+        let y = b.slice(j, je) ?? ""
+        let xn = all_digits(x)
+        let yn = all_digits(y)
+        var c: i32 = 0
+        if xn and yn {
+            // numeric identifiers: by value (no leading zeros, so by length, then by text), however long
+            if x.len != y.len {
+                c = if x.len < y.len { -1 } else { 1 }
+            } else if x == y {
+                c = 0
+            } else if mem.compare(u8, x, y) == mem.Order.Less {
+                c = -1
+            } else {
+                c = 1
+            }
+        } else if xn {
+            c = -1  // numbers sort before words
+        } else if yn {
+            c = 1
+        } else if x == y {
+            c = 0
+        } else if mem.compare(u8, x, y) == mem.Order.Less {
+            c = -1
+        } else {
+            c = 1
+        }
+        if c != 0 { return c }
+        i = ie +% 1
+        j = je +% 1
+    }
+}
+
+/// -1, 0 or 1.
+pub fn cmp(a: Ver, b: Ver) i32 {
+    var c = cmp_u64(a.major, b.major)
+    if c != 0 { return c }
+    c = cmp_u64(a.minor, b.minor)
+    if c != 0 { return c }
+    c = cmp_u64(a.patch, b.patch)
+    if c != 0 { return c }
+    cmp_pre(a.pre, b.pre)
+}
+
+/// The tag `req` selects among `tags` (index): the lowest release tag that is at least `req` and of its major; a
+/// pre-release requirement selects exactly that tag.  None when no tag does.
+pub fn lowest_at_least(tags: []?Ver, req: Ver) ?usize {
+    var best: ?(usize, Ver) = None
+    var i: usize = 0
+    while i < tags.len {
+        let t = (tags[i]) ?? {
+            i = i +% 1
+            continue
+        }
+        let at = i
+        i = i +% 1
+        if t.major != req.major { continue }
+        let c = cmp(t, req)
+        if req.pre.len > 0 {
+            if c == 0 { return Some(at) }
+            continue
+        }
+        if t.pre.len > 0 or c < 0 { continue }
+        if best is Some((_, bv)) {
+            if cmp(t, bv) < 0 { best = Some((at, t)) }
+        } else {
+            best = Some((at, t))
+        }
+    }
+    if best is Some((b, _)) { Some(b) } else { None }
+}
+
+/// The highest release tag of `major` (index): what `charmi update` moves to.
+pub fn highest_of_major(tags: []?Ver, major: u64) ?usize {
+    var best: ?(usize, Ver) = None
+    var i: usize = 0
+    while i < tags.len {
+        let t = (tags[i]) ?? {
+            i = i +% 1
+            continue
+        }
+        let at = i
+        i = i +% 1
+        if t.major != major or t.pre.len > 0 { continue }
+        if best is Some((_, bv)) {
+            if cmp(t, bv) > 0 { best = Some((at, t)) }
+        } else {
+            best = Some((at, t))
+        }
+    }
+    if best is Some((b, _)) { Some(b) } else { None }
+}
+
+fn v(text: []u8) Ver { parse_tag(text) ?? Ver { major: 0, minor: 0, patch: 0, pre: "?" } }
+
+test "tags and requirements" {
+    testing.expect(parse_tag("v1.4.2").is_some())?
+    testing.expect(parse_tag("v1.4").is_none())?
+    testing.expect(parse_tag("1.4.2").is_none())?
+    testing.expect(parse_tag("v1.4.2-rc.1").is_some())?
+    testing.expect(parse_tag("v1.4.2-").is_none())?
+    testing.expect(parse_tag("v1.4.2-a..b").is_none())?
+    testing.expect(parse_tag("v1.4.2+b").is_none())?
+    testing.expect(parse_tag("v1.4.2.1").is_none())?
+    testing.expect(parse_tag("v1.-2.3").is_none())?
+    testing.expect(parse_tag("v1.4.1234567890").is_none())?
+    testing.expect(parse_req("v1").is_some())?
+    testing.expect(parse_req("v1.4").is_some())?
+    testing.expect(parse_req("v1.4-rc1").is_none())?
+    testing.expect(parse_req("../v1").is_none())?
+    testing.expect(parse_tag("v01.7.0").is_none())?
+    testing.expect(parse_tag("v1.07.0").is_none())?
+    testing.expect(parse_req("v01.0").is_none())?
+    testing.expect(parse_tag("v0.0.0").is_some())?
+    testing.expect(parse_tag("v1.8.0-rc.01").is_none())?
+    testing.expect(parse_tag("v1.8.0-rc.0").is_some())?
+    testing.expect(parse_tag("v1.8.0-0a").is_some())?
+}
+
+test "semver order" {
+    testing.expect(cmp(v("v1.2.3"), v("v1.2.3")) == 0)?
+    testing.expect(cmp(v("v1.2.3"), v("v1.10.0")) < 0)?
+    testing.expect(cmp(v("v2.0.0"), v("v1.99.99")) > 0)?
+    testing.expect(cmp(v("v1.0.0-rc.1"), v("v1.0.0")) < 0)?
+    testing.expect(cmp(v("v1.0.0-alpha.2"), v("v1.0.0-alpha.10")) < 0)?
+    testing.expect(cmp(v("v1.0.0-alpha"), v("v1.0.0-alpha.1")) < 0)?
+    testing.expect(cmp(v("v1.0.0-1"), v("v1.0.0-a")) < 0)?
+    testing.expect(cmp(v("v1.0.0-beta"), v("v1.0.0-alpha")) > 0)?
+    // numeric identifiers longer than 9 digits still order by value, and before words
+    testing.expect(cmp(v("v1.0.0-rc.9999999999"), v("v1.0.0-rc.10000000000")) < 0)?
+    testing.expect(cmp(v("v1.0.0-rc.10000000000"), v("v1.0.0-rc.a")) < 0)?
+}
+
+test "selection" {
+    let tags: [5]?Ver = [
+        Some(v("v1.4.2")),
+        Some(v("v1.4.0")),
+        Some(v("v2.0.0")),
+        Some(v("v1.5.0-rc1")),
+        None,
+    ]
+    let ts: []?Ver = &tags
+    let r14 = parse_req("v1.4") ?? v("v0.0.0")
+    testing.expect(lowest_at_least(ts, r14) == Some(1))?
+    let r141 = parse_req("v1.4.1") ?? v("v0.0.0")
+    testing.expect(lowest_at_least(ts, r141) == Some(0))?
+    let r15 = parse_req("v1.5") ?? v("v0.0.0")
+    testing.expect(lowest_at_least(ts, r15).is_none())?  // the pre-release is not chosen by a release requirement
+    let rc = parse_req("v1.5.0-rc1") ?? v("v0.0.0")
+    testing.expect(lowest_at_least(ts, rc) == Some(3))?
+    testing.expect(highest_of_major(ts, 1) == Some(0))?
+    testing.expect(highest_of_major(ts, 2) == Some(2))?
+    testing.expect(highest_of_major(ts, 3).is_none())?
+}
