@@ -262,7 +262,8 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
 
 - **borrow_fn is not served from the `check` cache.**  Since D-1720 a function's borrow check reads its callees'
   inferred escape summaries, which come from their bodies, and checkkey keys only callee headers; integ6 keeps
-  linearity and ranges cached and runs borrow_fn always.  To cache it again, key the callee summaries (12b).
+  linearity and ranges cached and runs borrow_fn always.  Signed off by the user (D-2010, 2026-11-11): borrow_fn
+  stays uncached.
 
 ### Found by the 11c reviews (2026-11-10)
 Fixed in the slice: `defer unsafe { .. }` / `defer comptime { .. }` (accepted, then a formatter I001) are S001 again; the T024 help names
@@ -430,9 +431,16 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
+### Annotations (phase 11q, 2026-11-11)
+
+- **Dotted annotation names, then std.json's `@json` (phase B of 11q, a later 11q unit; D-1760).**  The user chose
+  dotted names (`@json.field(name = ..)`, resolved like a type path) so `@json` does not clash with the `json`
+  module; first the parser and sema change in charmc, then std.json's `@json` annotations on it.
+
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
-- **`check` namespace, after 12b C2** (D-2010 "Part C2"): (1) a check that reported anything is not stored, so a
+- **`check` namespace, after 12b C2** (D-2010 "Part C2").  *Closed: the user stopped 12b at C2 (D-2010, 2026-11-11);
+  kept as the record of what C3 would have done:* (1) a check that reported anything is not stored, so a
   function with a warning or an error is checked every compile; replaying reports needs spans relative to the
   function and expansion links by content (D-2010's plan; test_incremental's `test_reports_with_notes_are_replayed`
   stays an expected failure until then); (2) a span outside the function is keyed absolutely, so an instance whose
