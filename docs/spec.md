@@ -421,16 +421,19 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
   the parameter's name: `fn put(self: &mut Self, @noescape bytes: []u8) void`.
   - On an **interface member** (`@noescape` only): a promise that no implementation keeps the argument beyond the call
     or returns it.  A call through a `dyn` view then borrows that argument for the call only (without it, a `dyn` call
-    keeps every fitting argument).  Every implementation in a function table, default methods included, is checked
-    against it: `B005` "`Keeper.put` implements `Sink.put`, which promises `@noescape bytes`, but keeps it beyond the
+    keeps every fitting argument, and a borrow error it causes carries a note suggesting the promise).  Every
+    implementation that is made into a `dyn` view of the interface somewhere in the program (so is in a function
+    table), default methods included, is checked against it (an implementation never viewed as `dyn` is not called
+    through the promise, so it is not checked): `B005` "`Keeper.put` implements `Sink.put`, which promises `@noescape bytes`, but keeps it beyond the
     call", at the line that stores the argument.
   - On a **function's** parameter: `@noescape` is a checked promise (`B005` if the body may keep or return the
     argument), so a later edit of the body cannot silently tie callers' arguments; `@escapes` reserves the right to
     keep it: callers use the type-based rule for that argument whatever the body does now.
   - `T060`: an unknown parameter attribute, both or a repeated one on one parameter, one on a `comptime` parameter, on
     an extern function (its body cannot be checked), on a closure's or a test's parameter (closures are always
-    inferred), or on a parameter whose type holds no reference ("`@noescape` applies to parameters that can hold a
-    reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none).
+    inferred), or on a function parameter whose type holds no reference ("`@noescape` applies to parameters that can
+    hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none;
+    an interface member's parameter types are not checked for this yet: there the attribute has no effect).
   - Not yet: `fn` types (`fn(@noescape []u8) void`): calls through `fn` values keep the type-based rule.
 
   ```

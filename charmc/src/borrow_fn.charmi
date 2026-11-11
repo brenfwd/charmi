@@ -1077,7 +1077,8 @@ fn transfer_holds(
                 let pi = ai
                 ai = ai +% 1
                 if not kept { continue }
-                if sum.is_none() or k.summarizing {
+                let through_dyn = pi > 0 and call.callee is Callee.Slot(_)
+                if (sum.is_none() and not through_dyn) or k.summarizing {
                     operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
                     continue
                 }
@@ -1090,7 +1091,7 @@ fn transfer_holds(
                     Some(sm) => (sm.result & param_bit(pi)) != 0,
                     None => true,
                 }
-                if not returned { note_kept(k, &call, pi, one.as_slice())? }
+                if not returned or through_dyn { note_kept(k, &call, pi, one.as_slice())? }
                 sunion(&mut arg_loans, one.as_slice())?
                 one.deinit()
             }
@@ -4465,6 +4466,20 @@ fn ref_params_mask(k: &Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     Ok(m)
 }
 
+/// No parameter and not the result can carry a loan: nothing can escape, and
+/// the dataflow would find exactly that (no pseudo-loan to follow, and a
+/// made-up reference cannot be returned), so the summary pass skips it.
+fn carries_any_loan(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!bool {
+    let ret = k.f.ret
+    if carries_loans(k, ts, ret)? { return Ok(true) }
+    let f = k.f
+    for pid in c.params(&f) {
+        let pty = local_of(k, c, pid)?.ty
+        if carries_loans(k, ts, pty)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
 /// The summary of the function `k` checks: the dataflow of `run` without its
 /// reports; SINK's loans at any block's end are `stored`, the returned
 /// values' loans `result` (D-1720).
@@ -4472,6 +4487,7 @@ fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort
     if (c.params(&k.f).len as usize) > SUMMARY_PARAMS or k.f.blocks.len == 0 {
         return Ok(UNKNOWN_SUMMARY)
     }
+    if not carries_any_loan(k, c, ts)? { return Ok(NOTHING_ESCAPES) }
     k.summarizing = true
     make_cfg(k, c)?
     collect_loans(k, c, ts, ds)?
@@ -4558,15 +4574,19 @@ fn summarize(
 
 /// A loan a call kept because the callee's summary says its parameter may be
 /// stored beyond the call (for the note of a later conflict, D-1720).
+/// `slot`: the call went through a `dyn` view (`callee` unused): no body to
+/// name, so the note suggests the member's `@noescape` promise (D-1721).
 const Kept = struct {
     lid: u32,
     callee: u32,
     param: u32,
+    slot: ?cir.ViewSlot,
 }
 
 fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void {
-    let callee = match call.callee {
-        Callee.Fn(f) => f,
+    let (callee, slot): (u32, ?cir.ViewSlot) = match call.callee {
+        Callee.Fn(f) => (f, None),
+        Callee.Slot(vs) => (NONE, Some(vs)),
         _ => return Ok(),
     }
     let pi = u32.try_from(param) ?? return Ok()
@@ -4576,9 +4596,29 @@ fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void
         for x in k.kept.as_slice() {
             if x.lid == lid { seen = true }
         }
-        if not seen { oom(k.kept.push(Kept { lid: lid, callee: callee, param: pi }))? }
+        if not seen { oom(k.kept.push(Kept { lid: lid, callee: callee, param: pi, slot: slot }))? }
     }
     Ok()
+}
+
+/// The note for a loan a call through a `dyn` view kept: "the call to
+/// `Sink.put` goes through a `dyn` view, so ... assumes it keeps its `[]u8`
+/// argument ...; if no implementation keeps it, write `@noescape` ..." (D-1721).
+fn slot_kept_note(c: &Cir, ts: &Types, ds: &mut Diagnostics, vs: cir.ViewSlot, param: u32) Abort!Text {
+    let m = ds.mark()
+    ds.push("the call to `")?
+    push_type(ds, ts, vs.iface)?
+    ds.push(".")?
+    ds.push(c.bytes(vs.name))?
+    ds.push("` goes through a `dyn` view, so the compiler cannot see the body and assumes it keeps its ")?
+    // `vs.params` are the member's parameters after the receiver.
+    if c.ty_list(vs.params).get((param as usize) -% 1) is Some(pt) {
+        ds.push("`")?
+        push_type(ds, ts, *pt)?
+        ds.push("` ")?
+    }
+    ds.push("argument beyond the call; if no implementation keeps it, write `@noescape` before that parameter in the interface (spec 4.4, decisions D-1721)")?
+    Ok(ds.since(m))
 }
 
 /// The note "`f` may keep its argument `p` beyond the call" for a conflict
@@ -4600,6 +4640,7 @@ fn kept_note(
         }
     }
     let x = found ?? return Ok(None)
+    if x.slot is Some(vs) { return Ok(Some(slot_kept_note(c, ts, ds, vs, x.param)?)) }
     let g = c.func(x.callee) ?? return Ok(None)
     let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
     let pname = match c.local(g, pid) {
@@ -5100,13 +5141,22 @@ fn report_broken_promise(
         None => ds.push(if kept { "keeps the argument" } else { "the result may borrow the argument" })?,
     }
     let label = ds.since(lm)
-    let help = ds.text(
-        if pr.iface.is_some() {
-            "copy what the implementation keeps (e.g. `List(u8).from_slice`) instead of keeping the borrow; callers through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+    let hm = ds.mark()
+    ds.push(
+        if kept {
+            "copy what it keeps (e.g. `List(u8).from_slice`) instead of keeping the borrow"
         } else {
-            "copy what the function keeps (e.g. `List(u8).from_slice`), or drop the promise: `@escapes` (or no attribute) lets callers keep the argument borrowed (spec 4.4, decisions D-1721)"
+            "return an owned copy instead of a borrow of the argument"
         },
     )?
+    ds.push(
+        if pr.iface.is_some() {
+            "; calls through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+        } else {
+            ", or remove `@noescape`: callers then treat the argument as kept, and the result as borrowing from it (spec 4.4, decisions D-1721)"
+        },
+    )?
+    let help = ds.since(hm)
     let _ = ds.error_full("B005", msg, span, label, &[], &[], Some(help))?
     Ok()
 }
