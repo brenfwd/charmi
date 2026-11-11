@@ -144,14 +144,17 @@ if [ -n "$debug" ]; then
     maps="--debug-prefix-map=$ROOT/std=<std> --debug-prefix-map=$ROOT=."
 fi
 
-# stage N PREV: PREV builds charmc into OUT/stageN in a scrubbed environment.
+# stage N PREV: PREV builds charmc into OUT/stageN in a scrubbed environment,
+# without the build cache (CHARMI_NO_CACHE=1, D-2000): when stage 2 equals the
+# compiler that built it, stage 3 would otherwise be a hit of stage 2's entry,
+# and the comparison would not show a compile that is not deterministic.
 stage() {
     n=$1; prev=$2
     d=$out/stage$n
     rm -rf "$d"
     mkdir -p "$d" || return 2
     # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && run "stage$n" "$limit" env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" CC="$cc_path" LC_ALL=C TZ=UTC \
+    (cd "$ROOT/charmc" && run "stage$n" "$limit" env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" CC="$cc_path" LC_ALL=C TZ=UTC CHARMI_NO_CACHE=1 \
         "$prev" build src/main.charmi "-$level" $debug $maps --emit-llvm="$d/charmc.ll" -o "$d/charmc" $link) \
         > "$d/build.log" 2>&1
     rc=$?
