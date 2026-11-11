@@ -976,10 +976,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 ## 12j fuzz blocks: review findings left open (2026-11-11)
 
-- A `?` on an error other than `TestError` in a fuzz body is T001 (a plain `test` accepts it): `fuzz_run` needs a generic error type or a wrapper.
-- A struct with a non-`pub` field reaches `build` and gets N008 inside std/testing.charmi instead of C011 (field rows have no visibility to test in `fuzz_kind`).
-- A tuple parameter gives C011 plus a stray C012 (`text.fmt` of a tuple type).
-- Duplicate fuzz parameter names are accepted; bad `CHARMI_FUZZ_CASES` / `CHARMI_FUZZ_SEED` values are ignored silently.
-- A missing `import std.testing` gives N001 plus T064 with no help line.
-- Integers rarely draw small non-boundary values (e.g. 7); consider -16..16 one time in 8.
-- A param named `Ok` collides with the synthesized `Ok()` (needs hygiene on generated names).
+- A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
+- A tuple parameter gives C011 (the stray C012 is fixed).
+- Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
+- Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
