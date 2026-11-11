@@ -535,3 +535,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **A message with a number known at generation time** still takes `List(u8)` + `[20]u8` + `fmt_u64` + `deinit` in
   charmc (now once, in `message_with`); std's `fmt(..)` gives a `Formatted` that still needs an allocator and a release
   to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line).
+- **11g follow-up: arena accessors that only held the `None` fallback** (D-1661).  With `Abort.Internal` marked
+  `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
+  Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
+  the 77 `?? return Err(Abort.Internal)` sites the codemod kept (non-chain operands, closures).
