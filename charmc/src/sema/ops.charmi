@@ -9,6 +9,7 @@ import ast.Ast
 import ast.Kind
 import ast.NodeId
 import ast.Op
+import ct.value.Value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Span
@@ -39,6 +40,7 @@ import sema.ct_for
 import sema.distinct
 import sema.expr
 import sema.fnbody
+import sema.helpers
 import sema.layout_checks
 import sema.literals
 import sema.matching
@@ -50,6 +52,7 @@ import sema.type_eval
 import sema.type_expr
 import sema.vecops
 import sema.vectors
+import sema.visibility
 import std.collections.List
 import std.mem
 import std.mem.AllocError
@@ -597,6 +600,9 @@ pub fn check_binary(
             let nsp = nspan(&ck.ast, b.lhs)?
             return check_not_cmp(ck, bc, sp, op_span, nsp, u, b)
         }
+        if type_comparison(ck, bc, op, b)? {
+            return type_cmp_at_compile_time(ck, bc, op, b, sp, op_span)
+        }
         let (lhs, rhs) = cmp_operands(ck, bc, b.lhs, b.rhs, op, op_span)?
         return binary_op(ck, bc, op, lhs, rhs, sp, op_span, None)
     }
@@ -619,6 +625,71 @@ pub fn check_binary(
     state.say(ck, ast.op_text(op))?
     state.say(ck, "` is not supported")?
     simple(ck, "T015", op_span, "", "")?
+    expr.err_expr(ck, sp)
+}
+
+/// `a == b` / `a != b` of types in run-time code: the types are known at
+/// compile time, so the comparison is too (`T.child == u8` in a `return`).
+fn type_comparison(ck: &mut Checker, bc: &mut BodyChecker, op: Op, b: ast.Binary) Abort!bool {
+    if expr.in_comptime(bc) or not (op == Op.Eq or op == Op.Ne) { return Ok(false) }
+    Ok(names_type(ck, bc, b.lhs)? and names_type(ck, bc, b.rhs)?)
+}
+
+/// The operand `e` names a type: type syntax, or a path (`u8`, `T`,
+/// `T.child`) that does not start at a local.  No calls: resolving one as a
+/// type constructor would report on a run-time call (`xs.len()`).
+fn names_type(ck: &mut Checker, bc: &mut BodyChecker, e0: NodeId) Abort!bool {
+    let e = unparen(&ck.ast, e0)
+    var head = e
+    var guard: usize = 0
+    while guard < 64 {
+        match ck.ast.get(head) {
+            Some(n) => match n.kind {
+                Kind.Field(f) => { head = unparen(&ck.ast, f.base) },
+                Kind.Name(x) => {
+                    if visibility.scope_entry(ck, bc, bc.v.scope, x.ident.i, x.hygiene) {
+                        return Ok(false)
+                    }
+                    break
+                },
+                Kind.Call(_) | Kind.BuiltinCall(_) => return Ok(false),
+                _ => break,
+            },
+            None => return Ok(false),
+        }
+        guard += 1
+    }
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let env_ = calls.body_env(ck, bc)
+    type_eval.is_type_like(ck, e, owner, env_)
+}
+
+/// Checks the type comparison `b` as a comptime region and replaces it by
+/// its `bool` (D-145).
+fn type_cmp_at_compile_time(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: Op,
+    b: ast.Binary,
+    sp: Span,
+    op_span: Span,
+) Abort!ExprId {
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let (lhs, rhs) = cmp_operands(ck, bc, b.lhs, b.rhs, op, op_span)?
+    let h = binary_op(ck, bc, op, lhs, rhs, sp, op_span, None)?
+    expr.leave_ct_region(bc, saved)
+    if is_err(ety(ck, h)) { return Ok(h) }
+    if bool_lit_of(ck, h) is Some(v) and ck.ds.error_count() == errors_before {
+        return mk_bool(ck, sp, v)
+    }
+    if bc.v.precheck { return Ok(h) }  // an opaque type: known per instance
+    let label = ck.ds.text("this type comparison")?
+    let res = helpers.finish_comptime(ck, h, first, errors_before, sp, label)?
+    if res.ok and res.value is state.CtVal.V(Value.Bool(v)) {
+        return mk_bool(ck, sp, v)
+    }
     expr.err_expr(ck, sp)
 }
 
