@@ -26,6 +26,7 @@ import std.heap
 import std.mem
 import std.testing
 import support.pyfmt
+import workspace
 
 const ADD_USAGE: []u8 =
     \\usage: charmi add PATH                      a path dependency: the package in directory PATH
@@ -1036,12 +1037,21 @@ const Tree = linear struct {
 fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var depth: u64 = 0
     var json = false
+    var all = false
+    var names = List([]u8).init(heap.page())
+    defer names.deinit()
     var i: usize = 0
     while i < argv.len {
         let a = *(argv.get(i) ?? break)
         if a == "--json" {
             json = true
             i = i +% 1
+        } else if a == "--workspace" {
+            all = true
+            i = i +% 1
+        } else if (a == "-p" or a == "--package") and i +% 1 < argv.len {
+            names.push(*(argv.get(i +% 1) ?? break))?
+            i = i +% 2
         } else if opt_value(argv, i, "--depth") is Some(pair) {
             let (v, next) = pair
             let n = project.parse_size(v) ?? 0
@@ -1064,23 +1074,6 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             return Ok(usage(env, "tree", "unexpected argument `", a, "`"))
         }
     }
-    let found = match project.find_manifest(env, ds, ".")? {
-        Some(f) => f,
-        None => return Ok(
-            refuse(
-                env,
-                "`charmi tree` works on a package, and there is no charmi.toml here or above",
-                "make a package with `charmi init`, or cd into one",
-            ),
-        ),
-    }
-    var fpath = List(u8).init(heap.page())
-    defer fpath.deinit()
-    put(&mut fpath, ds.get_text(found))?
-    let st = ds.text("")?
-    var sp = project.new_search_path(ds.alloc(), &mut ds.pool, st, st)?
-    defer sp.deinit()
-    let mi = project.read_manifest(env, ds, &mut sp, fpath.as_slice(), false)?
     var t = Tree {
         out: List(u8).init(heap.page()),
         seen: List(u32).init(heap.page()),
@@ -1090,43 +1083,64 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         dev: false
     }
     defer t.deinit()
-    var g = Graph.init()
-    defer g.deinit()
-    if mi is Some(m) and not ds.has_errors() {
-        deps.load_for_build(env, ds, &mut sp, m, "", &mut g)?
-        if g.ok and not ds.has_errors() {
-            if sp.manifests.get(m as usize) is Some(man) {
-                let name = if man.name is Some(n) { ds.get_text(n) } else { "(package)" }
-                let version = if man.version is Some(v) { ds.get_text(v) } else { "" }
-                if json {
-                    // no `[package] version` is 0.0.0, as for a dependency
-                    package_event(
-                        name,
-                        if version.len > 0 { version } else { "0.0.0" },
-                        &mut t.out,
-                    )?
-                    put(
-                        &mut t.out,
-                        ",\"source\":\"root\",\"depth\":0,\"dev\":false,\"repeat\":false}\n",
-                    )?
-                } else {
-                    put(&mut t.out, name)?
-                    if version.len > 0 {
-                        put(&mut t.out, " v")?
-                        put(&mut t.out, version)?
-                    }
-                    put(&mut t.out, "\n")?
-                }
-            }
-            branches(ds, &sp, g.root_deps.as_slice(), &mut t, 1)?
-            if g.root_dev_deps.len() > 0 {
-                if not json { put(&mut t.out, "\n[dev-dependencies]\n")? }
-                t.dev = true
-                branches(ds, &sp, g.root_dev_deps.as_slice(), &mut t, 1)?
+    // The packages: `-p NAME`, `--workspace`, else the one here, or every
+    // member at a workspace root that is not a package (D-2037).
+    // The workspace is read on diagnostics of its own: each package's
+    // manifest is read again below and reports its notes once.
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    if project.find_manifest(env, &mut pre, ".")?.is_none() {
+        return Ok(
+            refuse(
+                env,
+                "`charmi tree` works on a package, and there is no charmi.toml here or above",
+                "make a package with `charmi init`, or cd into one",
+            ),
+        )
+    }
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let found_ws = workspace.load(env, &mut pre, ".", &mut ws)?
+    if ws.is_workspace and pre.has_errors() {
+        var r = List(u8).init(heap.page())
+        defer r.deinit()
+        pre.render(false, &mut r)?
+        var e = env.stderr()
+        let _ = e.write_all(r.as_slice())
+        return Ok(1)
+    }
+    var dirs = List([]u8).init(heap.page())
+    defer dirs.deinit()
+    if not found_ws {
+        dirs.push(".")?
+    } else if names.len() > 0 {
+        for n in names.as_slice() {
+            match workspace.find(&pre, &ws, n) {
+                Some(k) => dirs.push(pre.get_text((ws.members.get(k) ?? return Err(Abort.Internal)).dir))?,
+                None => {
+                    var m = List(u8).init(heap.page())
+                    defer m.deinit()
+                    workspace.unknown_package(&pre, &ws, n, &mut m)?
+                    var e = env.stderr()
+                    let _ = e.write_all(m.as_slice())
+                    return Ok(1)
+                },
             }
         }
+    } else if ws.is_workspace and (all or ws.here.is_none()) {
+        for m in ws.members.as_slice() { dirs.push(pre.get_text(m.dir))? }
+    } else {
+        dirs.push(".")?
     }
-    let status: u8 = if ds.has_errors() or not g.ok { 1 } else { 0 }
+    var ok = true
+    var first = true
+    for d in dirs.as_slice() {
+        if not first and not json { put(&mut t.out, "\n")? }
+        first = false
+        t.seen.clear()
+        if not tree_of(env, ds, d, &mut t)? { ok = false }
+    }
+    let status: u8 = if ds.has_errors() or not ok { 1 } else { 0 }
     if json {
         var r = List(u8).init(heap.page())
         defer r.deinit()
@@ -1148,6 +1162,60 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var o = env.stdout()
     let _ = o.write_all(t.out.as_slice())
     Ok(0)
+}
+
+// One package's tree (the manifest found from `dir`) into `t`; false when
+// its dependencies could not be loaded (the errors are in `ds`).
+fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool {
+    t.dev = false
+    let found = match project.find_manifest(env, ds, dir)? {
+        Some(f) => f,
+        None => return Ok(false),
+    }
+    var fpath = List(u8).init(heap.page())
+    defer fpath.deinit()
+    put(&mut fpath, ds.get_text(found))?
+    let st = ds.text("")?
+    var sp = project.new_search_path(ds.alloc(), &mut ds.pool, st, st)?
+    defer sp.deinit()
+    let mi = project.read_manifest(env, ds, &mut sp, fpath.as_slice(), false)?
+    var g = Graph.init()
+    defer g.deinit()
+    if mi is Some(m) and not ds.has_errors() {
+        deps.load_for_build(env, ds, &mut sp, m, "", &mut g)?
+        if g.ok and not ds.has_errors() {
+            if sp.manifests.get(m as usize) is Some(man) {
+                let name = if man.name is Some(n) { ds.get_text(n) } else { "(package)" }
+                let version = if man.version is Some(v) { ds.get_text(v) } else { "" }
+                if t.json {
+                    // no `[package] version` is 0.0.0, as for a dependency
+                    package_event(
+                        name,
+                        if version.len > 0 { version } else { "0.0.0" },
+                        &mut t.out,
+                    )?
+                    put(
+                        &mut t.out,
+                        ",\"source\":\"root\",\"depth\":0,\"dev\":false,\"repeat\":false}\n",
+                    )?
+                } else {
+                    put(&mut t.out, name)?
+                    if version.len > 0 {
+                        put(&mut t.out, " v")?
+                        put(&mut t.out, version)?
+                    }
+                    put(&mut t.out, "\n")?
+                }
+            }
+            branches(ds, &sp, g.root_deps.as_slice(), t, 1)?
+            if g.root_dev_deps.len() > 0 {
+                if not t.json { put(&mut t.out, "\n[dev-dependencies]\n")? }
+                t.dev = true
+                branches(ds, &sp, g.root_dev_deps.as_slice(), t, 1)?
+            }
+        }
+    }
+    Ok(g.ok)
 }
 
 // `{"type":"package","name":N,"version":V` (the caller closes the object).
@@ -1315,8 +1383,16 @@ fn shown_path(p: []u8, out: &mut List(u8)) Abort!void {
 
 fn clean(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var cache = false
-    for a in argv {
-        if eq(a, "--cache") {
+    var names = List([]u8).init(heap.page())
+    defer names.deinit()
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        i = i +% 1
+        if (eq(a, "-p") or eq(a, "--package")) and i < argv.len {
+            names.push(*(argv.get(i) ?? break))?
+            i = i +% 1
+        } else if eq(a, "--cache") {
             cache = true
         } else if mem.starts_with(u8, a, "-") {
             return Ok(usage(env, "clean", "unknown option `", a, "`"))
@@ -1327,14 +1403,39 @@ fn clean(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var h = new_here()
     defer h.deinit()
     if not here(env, ds, "clean", &mut h)? { return Ok(1) }
+    // A workspace has one `target/`, beside its root manifest (D-2034).
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let in_ws = workspace.load(env, &mut pre, ".", &mut ws)?
     var target = List(u8).init(heap.page())
     defer target.deinit()
-    let d = h.dir()
-    if not eq(d, ".") {
+    let d = if in_ws { pre.get_text(ws.root) } else { h.dir() }
+    if not eq(d, ".") and d.len != 0 {
         put(&mut target, d)?
         put(&mut target, "/")?
     }
     put(&mut target, "target")?
+    if names.len() > 0 {
+        for n in names.as_slice() {
+            if not in_ws or workspace.find(&pre, &ws, n).is_none() {
+                var m = List(u8).init(heap.page())
+                defer m.deinit()
+                if in_ws {
+                    workspace.unknown_package(&pre, &ws, n, &mut m)?
+                } else {
+                    put(&mut m, "error: no package `")?
+                    put(&mut m, n)?
+                    put(&mut m, "` here\n")?
+                }
+                var e = env.stderr()
+                let _ = e.write_all(m.as_slice())
+                return Ok(1)
+            }
+        }
+        return clean_members(env, target.as_slice(), names.as_slice())
+    }
     var line = List(u8).init(heap.page())
     defer line.deinit()
     shown_path(target.as_slice(), &mut line)?
@@ -1369,6 +1470,107 @@ fn clean(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         status(env, "Removed", line.as_slice())
     }
     Ok(0)
+}
+
+// `clean -p NAME`: the outputs of those members only, `target/<profile>/NAME`
+// and `target/<profile>/<triple>/NAME` (with the files beside them that
+// start with `NAME.`).
+fn clean_members(env: &Env, target: []u8, names: [][]u8) Abort!u8 {
+    var count: u64 = 0
+    var profiles = List(u8).init(heap.page())
+    defer profiles.deinit()
+    // `target/<profile>` and `target/<profile>/<triple>` directories, each
+    // followed by a NUL.
+    var dirs = List(u8).init(heap.page())
+    defer dirs.deinit()
+    var level1 = List(u8).init(heap.page())
+    defer level1.deinit()
+    subdirs(env, target, &mut level1)?
+    let l1 = level1.as_slice()
+    var la: usize = 0
+    while la < l1.len {
+        var lb = la
+        while lb < l1.len and byte(l1, lb) != 0 { lb = lb +% 1 }
+        let p1 = sub(l1, la, lb)
+        la = lb +% 1
+        put(&mut dirs, p1)?
+        dirs.push(0)?
+        subdirs(env, p1, &mut dirs)?
+    }
+    let dl = dirs.as_slice()
+    var da: usize = 0
+    while da < dl.len {
+        var db = da
+        while db < dl.len and byte(dl, db) != 0 { db = db +% 1 }
+        let dir = sub(dl, da, db)
+        da = db +% 1
+        var names_here = List(u8).init(heap.page())
+        defer names_here.deinit()
+        if not driver_names(env, dir, &mut names_here) { continue }
+        var a: usize = 0
+        let all = names_here.as_slice()
+        while a < all.len {
+            var b = a
+            while b < all.len and byte(all, b) != 0 { b = b +% 1 }
+            let entry = sub(all, a, b)
+            a = b +% 1
+            for n in names {
+                let mine = eq(entry, n) or (mem.starts_with(u8, entry, n) and entry.len > n.len and
+                    byte(entry, n.len) == 46)
+                if not mine { continue }
+                var p = List(u8).init(heap.page())
+                defer p.deinit()
+                put(&mut p, dir)?
+                put(&mut p, "/")?
+                put(&mut p, entry)?
+                if not inputs.isdir_now(env, p.as_slice()) and env.fs().remove_file(p.as_slice()).is_ok() {
+                    count = count +% 1
+                }
+            }
+        }
+    }
+    var line = List(u8).init(heap.page())
+    defer line.deinit()
+    for n in names {
+        if line.len() > 0 { put(&mut line, ", ")? }
+        put(&mut line, n)?
+    }
+    put(&mut line, " (")?
+    put_num(&mut line, count)?
+    put(&mut line, if count == 1 { " file)" } else { " files)" })?
+    status(env, "Removed", line.as_slice())
+    Ok(0)
+}
+
+// The directories in `dir`, each followed by a NUL, into `out`.
+fn subdirs(env: &Env, dir: []u8, out: &mut List(u8)) Abort!void {
+    var names = List(u8).init(heap.page())
+    defer names.deinit()
+    if not driver_names(env, dir, &mut names) { return Ok() }
+    let all = names.as_slice()
+    var a: usize = 0
+    while a < all.len {
+        var b = a
+        while b < all.len and byte(all, b) != 0 { b = b +% 1 }
+        let entry = sub(all, a, b)
+        a = b +% 1
+        if entry.len == 0 or eq(entry, ".") or eq(entry, "..") { continue }
+        var p = List(u8).init(heap.page())
+        defer p.deinit()
+        put(&mut p, dir)?
+        put(&mut p, "/")?
+        put(&mut p, entry)?
+        if inputs.isdir_now(env, p.as_slice()) {
+            put(out, p.as_slice())?
+            out.push(0)?
+        }
+    }
+    Ok()
+}
+
+// The names in directory `dir`, each followed by a NUL.
+fn driver_names(env: &Env, dir: []u8, out: &mut List(u8)) bool {
+    inputs.names_now(env, dir, out)
 }
 
 test "pick the highest version tag" {
