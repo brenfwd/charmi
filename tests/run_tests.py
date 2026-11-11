@@ -89,8 +89,8 @@ Usage::
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
 ``--cache-twice`` (phase 7c, D-440, D-446) judges every run, reject and test case
 three times at -O0: the second time served by the build cache (spec 8.7), the
-third with ``CHARMI_CACHE_ONLY=ast,check,obj`` (the front end runs, the CIR
-checkers' results come from the ``check`` namespace); the results must be the
+third with ``CHARMI_CACHE_ONLY=ast,check,obj`` (the front end runs, LLVM's
+output comes from ``obj``; 12b adds ``ast`` and ``check``); the results must be the
 same, so that the directives -- ``// expect-error: CODE at line N``,
 ``// <- CODE``, ``// expect-output:`` -- hold on a hit exactly as on a miss; one
 run case (the first, by name) is also built with ``-g`` each time.  Under
@@ -1094,8 +1094,9 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     """The result of ``case``, and for a run/test case with
     ``opts.also_variants`` its result over those flag sets (else None).
     With ``--cache-twice`` the case is judged three times and the results must
-    agree: the second build is served by the build cache, the third takes the
-    CIR checkers' results from its ``check`` namespace, so everything the
+    agree: the second build is served by the build cache, the third runs the
+    front end again and takes LLVM's output from ``obj`` (and, once phase 12b
+    has it, the CIR checkers' results from ``check``), so everything the
     test's directives check (``expect-error``, ``// <-``, ``expect-output``)
     must hold on a hit exactly as on a miss."""
     if not opts.cache_twice:
@@ -1106,14 +1107,15 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     first, first_more = run_case_once(case, opts)
     second, second_more = run_case_once(case, opts)
     # The third build runs the front end again with the `build` namespace off:
-    # the CIR checkers' results come from the `check` namespace (D-446).
+    # the object comes from `obj` (and the CIR checkers' results from `check`
+    # once phase 12b has it, D-446).
     third_opts = copy.copy(opts)
     third_opts.compiler_env = dict(opts.compiler_env)
     third_opts.compiler_env["CHARMI_CACHE_ONLY"] = "ast,check,obj"
     third, third_more = run_case_once(case, third_opts)
     for a, b, what in ((first, second, "second build"), (first_more, second_more, "second build (variants)"),
-                       (first, third, "third build (checkers from `check`)"),
-                       (first_more, third_more, "third build (variants, checkers from `check`)")):
+                       (first, third, "third build (front end again, object from `obj`)"),
+                       (first_more, third_more, "third build (variants, object from `obj`)")):
         if a is None or b is None:
             continue
         if a.status != b.status or same_tmp(a.detail) != same_tmp(b.detail):

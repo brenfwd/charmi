@@ -3314,131 +3314,55 @@ charmc-fp -pthread -Wl,-z,now -no-pie` plus the chain's `--link-arg` words witho
 -F 499 -g charmc-fp check ...` gives full stacks (a self-check: about 50,000 samples, 18 MB).  The copy runs the same
 code as the -O0 build, slightly slower.
 
-**Build cache** (charmi0's design; charmc has none, D-625, spec 8.7).  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
-(D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
-(the store, the keys, the size limit, `charmc cache`) and
-`charmi0/inputs.py` (the log of what a compile read) replace it.  Four
-namespaces below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`,
-a relative `XDG_CACHE_HOME` ignored): `ast`, `check` (the CIR checkers'
-results per function, `charmi0/checkcache.py`, D-446), `obj` and
-`build`; `pkg/` is the package cache (deps.py), never touched.  A
-`std-ast/` of phase 5i is ignored (`cache clean` removes it).
+**Build cache** (charmc, phase 12a, D-2000; spec 8.7; the `ast` and `check` namespaces and the checked std of
+charmi0's phase 7c, D-440..D-446, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
+Below `$XDG_CACHE_HOME/charmc/` (default `~/.cache/charmc/`): `obj/` and `build/`, `compiler/` (the memoized
+identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
+`std-ast/` are counted and cleaned only.
 
-* **Store** (`buildcache.load` / `store`).  An entry is
-  `<ns>/<key[:2]>/<key>.pickle`, the pickle of `(FORMATS[ns], key,
-  payload)`; `key_of(ns, parts)` is the sha256 of the namespace, its format
-  number, `compiler_hash()` (sha256 of `charmi0/*.py`), `sys.version` and
-  the parts.  A load returns a fresh copy or None (unreadable, not that
-  triple, other format or key: silent); hits refresh the file's mtime when it
-  is over an hour old.  Writes: `mkstemp` in the entry's directory, then
-  `os.replace`.  Directories are mode 0700; the root is used only when this
-  user owns it (`usable`: an own directory with wider permissions is made
-  0700, another user's is not used; a root that is a symlink is never
-  chmod'ed and is used only when its target is not group- or
-  other-writable).  Counters (`phases.count`):
-  `<ns>_hits`, `<ns>_misses` (`build_*` at the lookup; `ast_*` per file).
-* **Limit** (`limit`, `evict`, `maybe_evict`).  1 GiB (`CHARMI_CACHE_MAX`);
-  `main` calls `maybe_evict` last: when the process stored an entry and the
-  `.scanned` stamp is over `CHARMI_CACHE_SCAN` (30) seconds old, `evict`
-  removes the oldest entries (mtime, then path) of the four namespaces down
-  to 75% under a non-blocking `flock` of `.lock`.
-* **`ast`** (`buildcache.parse_cached`, called by `resolve.load_module` for
-  every module and by the driver's parse stage for the entry file): key =
-  path as given and text; payload `(SourceFile, ast.Module)`, stored only
-  when the parse reported nothing and the source is not `volatile` (the
-  language server's overlay text that differs from the file on disk,
-  `resolve.read_module_source`).  A hit replaces the `SourceFile`; its
-  `value_path` (D-179) is set by `load_module` afterwards, as for a parse.
-* **`obj`** (`driver.object_for`, in the codegen stage): key = the IR text's
-  sha256 and what LLVM's output depends on (llvmlite's version and library,
-  `opt_level`, `debug`, the triple, the `TargetInfo`'s CPU and features);
-  payload = the object (zlib), LLVM's frame sizes, anything else it printed
-  (`codegen.emit_object(..., leftover=)`, replayed on standard error) and
-  the IR text (zlib; a `build` hit with `--emit-llvm` writes the file from it,
-  `codegen.write_ir_file`).
-* **`build`** (`driver.begin_build` / `replay_build` / `store_build`;
-  `compile_file`, `cached_variant` and `compile_front` / `compile_variant`
-  use them when `Options.use_cache`, which the command-line drivers set and
-  `--dump-cir` clears; the unit tests that read the stages' results get the
-  default False).  `buildcache.build_key(path, opts)` is `front_parts`
-  (compiler hash, Python, llvmlite, the resolved `TargetInfo`, `--stdlib`
-  as given and its realpath, the `-I` roots, a CLI-read manifest's text,
-  the package-cache directory, `--target`, `--leak-check`, `--main-stack`,
-  the test flags, `entry_main`, `check_only`, `front_only`, the entry path
-  as given and its realpath, the working directory, `$CC`,
-  `CHARMI_DATAFLOW_CHECK`, the platform) plus `opt_level`, `debug` and
-  whether there is an output (T013).  `OPTION_KEYED` / `OPTION_EXCLUDED`
-  classify every `driver.Options` attribute (a unit test fails for one in
-  neither).  The payload: the input log (`inputs.Log.items()`), the
-  diagnostics up to `Result.cache_mark` (set once the stack check passed, or
-  at the end of a `check`; the link, `--emit-obj` and `--emit-deps` come
-  after and are done again on a hit), the `obj` key, the `@link` libraries,
-  the packages' `link_args`, `needs_libm`, the frame sizes, the stack bound,
-  `Result.extern_spans` (each `extern "c"` function's declaring span, which a
-  static build's D012 points at on a hit too, D-455),
-  the names of the `test` blocks (a `driver.CachedProgram` stands for the
-  `HProgram` of `testrun.run_built`) and the `--emit-deps` list.  A compile
-  with an `I001`, `D001`, `D002` or `D003` before the mark, one whose log is
-  `unstable` (a question answered two ways) or `tainted` (it ran git), or
-  one that ended without errors and without reaching the mark, is not
-  stored.  A variant (`--variants`) has an entry of its own, with the front
-  end's log: `cached_variant` looks each up before any front end runs.
-* **`check`** (`charmi0/checkcache.py`, D-446; `driver.check_and_finish`
-  makes a `checkcache.Session` when `Options.use_cache`, the namespace is on
-  (`buildcache.check_enabled`: not under `--no-cache`, a `CHARMI_CACHE_ONLY`
-  without it or the corpus hooks), `CHARMI_DATAFLOW_CHECK` is unset and
-  there is no `embed_cache` (the language server); `linearity` / `borrow` /
-  `ranges.check_program(prog, diags, cache)` take it and check each
-  function through their `check_cached`).  One *pack* per compile: the
-  entry `check/<key>` with `key = key_of("check", front_parts(...))` holds a
-  dict fingerprint -> entry, read at the first lookup and written at the end
-  of the checkers (when it made an entry) with the entries the compile used
-  or made and the old pack's unused entries, kept for `KEEP_WRITES` (8)
-  writes so that a reverted edit hits again.  The
-  fingerprint of a function for a checker is the sha256 of the checker's
-  name and `Session.body_digest(fn)`: a pickle (`Fingerprint`, protocol 4,
-  `dispatch_table` = `ReduceTable`) of `function_shadow(fn)` -- every field,
-  the blocks listed with their `BasicBlock`s cut to `("bb", id)` -- then the
-  shadows of the functions (`callee_shadow`: no body, no spans) and nominal
-  types (`nominal_shadow`: the fields of `SHADOWED`; `NOT_READ` gives each
-  left-out field's reason) it reached, numbered in first-reach order.
-  `ALLOWED` classes (CIR, structural types, comptime static data, `sema.ErrorType`) are
-  pickled whole; a `Span` is `(path, value_path, start, end, text,
-  expansion)`, any other `SourceFile` its path and text hash; any other
-  class makes the function uncacheable (`check_uncacheable`).  Linearity
-  computes the digest; borrow and ranges reuse it when linearity left the
-  function unchanged (no `errdefer` markers).  An entry is `(records,
-  extra)`: `records` the `Diagnostics.error` / `warning` / `note` calls of
-  the check (`Diagnostics.recording`), pickled with each `SourceFile` as its
-  path and rebound to this compile's file of that path on a hit
-  (`RecordUnpickler`), replayed through the same calls (`replay`);
-  `extra` linearity's running `errdefer` markers (`finish_errdefers(fn,
-  runs)`), nothing for borrow, ranges' `proven` positions (`proven_of`,
-  `set_proven`).  A check that raised stores nothing.  Counters
-  `check_hits` / `check_misses` / `check_uncacheable`.
-  `CHARMI_CHECK_VERIFY=1` (tests) checks on a hit anyway and fails (I001)
-  when the entry differs; tests/unit/test_incremental.py's `CheckCacheTests`
-  classify every field of each cut class, perturb every shadowed field and
-  compare warm with cold on a corpus slice; `--cache-twice` builds each case
-  a third time with `CHARMI_CACHE_ONLY=ast,check,obj`.
-* **The input log** (`inputs.py`).  `project`, `resolve`, `embed`, `sema`
-  and the build side of `deps` ask the file system through
-  `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
-  `listdir` / `readlink` / `read_text`; `EmbedSession.read` records
-  `embed` (what reading the embedded file gave: the sha256 or the C004 /
-  D003 failure), `deps.content_matches` records `tree`, `csyms.library_symbols`
-  records `csyms` (a digest of the symbols the C compiler's library has).
-  Outside a recording they are the plain calls.  `inputs.replay(items)`
-  asks every question again.
-* **Corpus hooks.**  tests/corpus_hooks.py sets `STATE["no_build"]` so that
-  the front-end digests and the trap audit see real compiles.
+* **Store** (charmc/src/buildcache.charmi).  An entry is `<ns>/<key[:2]>/<key>.entry`: `charmc-cache NUL ns NUL
+  format NUL key NUL`, the payload's sha256 (hex) and a NUL, then the payload (little-endian records, `w_*` / `Rd`).
+  `key_of(ns, compiler, parts)` is the sha256 of the namespace, its format word, `compiler_id` (the sha256 of
+  `/proc/self/exe`, memoized in `compiler/<digest of path, device, inode, size, mtime, ctime>`; sys.charmi
+  `stat_ids` knows `struct stat` on Linux x86-64 / AArch64 and macOS AArch64, elsewhere there is no cache) and the
+  parts.  `load` is a miss for a missing, short, misfiled, other-format or corrupt (sha256) entry, and refreshes the
+  mtime of a hit once an hour; `store` writes `<entry>.tmp-<pid>` and renames.  Directories are 0700 (`usable`: an
+  own root is chmod'ed, another user's is never used, a symlinked root only when its target is not group- or
+  other-writable).  `--no-cache` / `CHARMI_NO_CACHE=1` clear `Options.use_cache`; `CHARMI_CACHE_ONLY=a,b` (tests)
+  limits the namespaces (`active`).
+* **Limit** (`limit`, `evict`, `maybe_evict`).  `CHARMI_CACHE_MAX` (default 1 GiB, `0` none; a value that is not a
+  size is the default and `cache stats` says so).  After each store: when `.evict-stamp` is older than 30 s or holds
+  this process's id, under `.evict-lock` (created exclusively; stale after 10 minutes), `evict` removes the oldest
+  entries of `ast`..`build` to 75 %.
+* **`obj`** (driver.stage_codegen): key = the IR text, triple, CPU, features, `-O`, `-g`, whether the IR is wanted
+  (`--emit-llvm`); payload = the frame sizes (P007), the object and the module text when wanted.
+* **`build`** (charmc/src/buildstore.charmi; driver.compile_cached for every compile without a dump; not `--static`,
+  not `--variants`): `build_key` = the entry path as given, the working directory, the front end's and the back end's
+  flags (`--target`, `--cpu` and for `native` the host's CPU and features, `--target-features`, `--stdlib` and std's
+  directory, the `-I` roots, the package cache, `--main-stack`, `--leak-check`, `--c-malloc`, `--pie`, check / test
+  flags and test files, `-O`, `-g`, the debug prefix maps, whether there is an output) and `ENV_NAMES` (`CC`, `PATH`,
+  `HOME`, `CHARMI_MAX_NESTING`, `CHARMI_STDLIB`, the C compiler's include-path variables).  `begin` starts the input
+  log; `store` writes, when the compile may be stored (spec 8.7's exclusions), the deduplicated log, the diagnostics
+  (`Diagnostics.export_from`), success, the `obj` key, `@link` libraries, libm, the package link arguments, the
+  `--emit-deps` list (asked with the log on) and the test names.  `replay` loads, replays the log
+  (`inputs.replay`: every question asked again, any other answer is a miss), loads the `obj` entry when an output
+  is wanted (one without the module text is a miss under `--emit-llvm`), imports the diagnostics
+  (`import_from`) and finishes (`driver.finish_cached`: `--emit-llvm`, `--emit-obj`, the link, `--emit-deps`).
+* **The input log** (charmc/src/inputs.charmi, `Diagnostics.log`: `InputLog`).  `project`, `resolve`, `embed`, `deps`,
+  `csyms` and the codegen stage ask through `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
+  `readlink` / `listdir` / `read_text` with the compile's `Diagnostics`; whole questions `embed`, `tree`, `csyms`,
+  `cfacts` (`answer_now` recomputes each); `log_pause` around a whole question's own reads, `log_taint` when git ran.
+  cheaders' cache (`cheaders/<sha>.json`) keys a fact by the command, the C compiler's include-path variables and the
+  stamps of the user's include directories (`search_inputs`), so a header created where the compiler looks first is
+  a new key.
+* **Counters.**  `CHARMI_PHASE_TIMES=FILE` gets one line per command with `build_hits`, `build_misses`, `obj_hits`,
+  `obj_misses` (`InputLog.counts`, summed over a command's compiles; phases.write_counters).  tests/unit/
+  test_incremental.py reads them; `test_buildcache.py` judges hits by the entries alone.
 
-Phase times (`phases.py`) also count `ast_hits` ... as above; `std_parses` /
-`std_cache_hits` still count the std files.  ./ci.sh points `XDG_CACHE_HOME`
-at its own temporary directory (`UV_CACHE_DIR` keeps uv's cache; the VS Code
-stage gets the caller's) and runs the corpus once more with `tests/run_tests.py
---cache-twice` (each case three times: the third with the `build` namespace
-off, so the checkers' results come from `check`); every unit-test process gets a cache of its own
+./ci.sh points `XDG_CACHE_HOME` at its own temporary directory (`UV_CACHE_DIR` keeps uv's cache; the VS Code stage
+gets the caller's) and runs the corpus once more with `tests/run_tests.py --cache-twice` (each case three times: the
+second from `build`, the third with `CHARMI_CACHE_ONLY=ast,check,obj`, so the front end runs and LLVM's output comes
+from `obj`); every unit-test process gets a cache of its own
 (tests/unit/__init__.py).
 
 The driver imports `codegen` (and llvmlite) only in the build paths

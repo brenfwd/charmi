@@ -449,9 +449,10 @@ class InvalidationTests(unittest.TestCase):
         a = lab.build()
         self.assertEqual(hits(a), (1, 0))
         # The entry given as a path: its cwd-relative spelling is part of the key and of the messages.
-        e1 = lab.build(entry=["src/main.charmi"], cwd=lab.pkg)
+        # charmc: the package's entry named as charmi.toml names it is the same compile (same key, a hit).
+        e1, _ = lab.same(self, entry=["src/main.charmi"], cwd=lab.pkg)
         e2 = lab.build(entry=[lab.path("pkg/src/main.charmi")], cwd=lab.root)
-        self.assertEqual(hits(e1), (0, 1))
+        self.assertEqual(hits(e1), (1, 0))
         self.assertEqual(hits(e2), (0, 1))
         self.assertEqual(hits(lab.build(entry=["src/main.charmi"], cwd=lab.pkg)), (1, 0))
 
@@ -460,7 +461,6 @@ have_cc = unittest.skipUnless(shutil.which("cc") is not None, "needs a C compile
 
 
 class ObjectTests(unittest.TestCase):
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_a_comment_edit_reuses_the_object(self) -> None:
         lab = Lab(self)
         first = lab.build()
@@ -472,7 +472,6 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual((second.count("obj_hits"), second.count("obj_misses")), (1, 0))
         self.assertEqual(second.ll, first.ll)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_g_makes_a_new_object_for_a_comment_edit(self) -> None:
         lab = Lab(self)
         lab.build(["-g"])
@@ -651,7 +650,7 @@ class InteractionTests(unittest.TestCase):
             f.write("\n// edited\n")
         d, _ = lab.same(self, ["--stdlib", lab.path("std")])
         self.assertEqual(hits(d), (0, 1))
-        self.assertEqual(d.count("ast_misses"), 1)  # only the edited std file is parsed again
+        self.assertEqual(hits(d), (0, 1))  # (charmi0 also counted `ast` misses: one, the edited file; 12b)
 
     def test_variants_cold_then_warm(self) -> None:
         lab = Lab(self)
@@ -663,8 +662,10 @@ class InteractionTests(unittest.TestCase):
         warm = lab.charmi(["build", "--variants", sets, "-o", out2, "--error-format=short"])
         off = lab.charmi(["build", "--variants", sets, "-o", out3, "--error-format=short"], cache=False)
         self.assertEqual(cold.rc, 0, cold.err)
-        self.assertEqual(hits(cold), (0, 4))
-        self.assertEqual(hits(warm), (4, 0))
+        # 12a: `--variants` sets store no `build` entry (docs/backlog.md); each set's object comes from `obj`.
+        self.assertEqual(hits(cold), (0, 0))
+        self.assertEqual((cold.count("obj_hits"), cold.count("obj_misses")), (0, 4))
+        self.assertEqual((warm.count("obj_hits"), warm.count("obj_misses")), (4, 0))
         self.assertEqual(warm.count("stage_sema") if "stage_sema" in warm.counters else 0, 0)
         for k in range(4):
             for ext in ("stdout", "stderr", "status"):
@@ -778,7 +779,7 @@ class StoreTests(unittest.TestCase):
                     out.append(os.path.join(dirpath, n))
         return sorted(out)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # charmi0's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests (12a, D-2000)
     def test_corrupt_truncated_and_other_format_entries_are_misses(self) -> None:
         lab = Lab(self)
         want = lab.build()
@@ -874,7 +875,6 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(r.rc, 0)
         self.assertFalse(os.path.exists(lab.xdg))
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_a_cache_directory_with_open_permissions_is_made_private(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -884,7 +884,6 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(hits(r), (1, 0))
         self.assertEqual(os.stat(top).st_mode & 0o777, 0o700)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_a_symlinked_root_is_never_chmoded(self) -> None:
         # Review finding 7c #7: $XDG_CACHE_HOME/charmc a symlink to a directory of the user's: its mode is left
         # alone; used when only the user can write to it, not used (no entry written) when others can.
@@ -904,7 +903,6 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(os.listdir(target) != [], used, mode)
 
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
     def test_directories_are_private(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -934,7 +932,7 @@ class FuzzTests(unittest.TestCase):
             n += len(names)
         self.assertGreater(n, 5)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_checkers_from_check_equal_off_after_every_step(self) -> None:
         # The same with the `build` namespace off: every warm compile runs the front end, and the CIR checkers'
         # results of the functions an edit left alone come from `check` (D-446).
@@ -979,7 +977,7 @@ class CheckCacheBuildTests(unittest.TestCase):
     def checked(self, r: Run) -> tuple[int, int]:
         return r.count("check_hits"), r.count("check_misses")
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_leaf_body_edit_reuses_every_other_function(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -992,7 +990,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_an_edit_that_is_reverted_hits_again(self) -> None:
         # Review finding 7c #5: A, B, A -- the third compile finds A's entries (the pack keeps what a compile did
         # not use for a few writes).
@@ -1035,7 +1033,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertIn("L001", warm.err)
         self.assertIn("user.charmi", warm.err)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
         # Instance notes (D-150), pre-check C003 (D-148), `comptime for` iterations (D-161): the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
@@ -1050,7 +1048,7 @@ class CheckCacheBuildTests(unittest.TestCase):
             self.assertGreater(second.count("check_hits"), 0, rel)
             self.assertEqual(second.count("check_misses"), 0, rel)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): charmc's build cache has another layout and writes no phase-times counters (entries, object reuse, permissions)
+    @unittest.expectedFailure  # the `check` namespace (the CIR checkers' results per function, D-446) is phase 12b's (docs/backlog.md)
     def test_combined_features_edit_by_edit(self) -> None:
         # Generics with a linear parameter, a macro-made function, errdefer, a dyn view, a range-proven loop,
         # a `test` block and an untaken `comptime if`, in modules; each edit compared with the cache off, with

@@ -444,6 +444,11 @@ class CorruptEntryTests(CacheCase):
                     f.truncate(size // 2)
                 elif how == "empty":
                     f.truncate(0)
+                elif how == "flip":  # one byte of the payload, near its end
+                    f.seek(size - 7)
+                    b = f.read(1)
+                    f.seek(size - 7)
+                    f.write(bytes([b[0] ^ 0x20]))
                 else:  # garbage of the same size
                     f.write(bytes((i * 37 + 11) & 0xFF for i in range(size)))
         self.assertTrue(sizes, f"no {ns} entry to damage")
@@ -479,6 +484,53 @@ class CorruptEntryTests(CacheCase):
 
     def test_garbage_obj_entry(self) -> None:
         self.damaged_case("obj", "garbage")
+
+    def test_flipped_byte_build_entry(self) -> None:
+        self.damaged_case("build", "flip")
+
+    def test_flipped_byte_obj_entry(self) -> None:
+        self.damaged_case("obj", "flip")
+
+
+class ReviewTests(CacheCase):
+    """Stale hits the 12a correctness review found (D-2000)."""
+
+    def test_emit_llvm_after_an_entry_stored_without_it(self) -> None:
+        args, outs = self.build_args()
+        plain = [a for a in args if not a.startswith("--emit-llvm")]
+        r0, o0 = self.compile(plain, outs)
+        self.assertOutcome(o0, "miss", "the build without --emit-llvm", r0)
+        r1, _ = self.compile(args, outs)
+        self.assertTrue(r1.files["prog.ll"], f"--emit-llvm wrote an empty file\n{r1.show()}")
+        self.assertSameResult(r1, self.uncached(args, outs), "--emit-llvm after a build without it, and --no-cache")
+        r2, o2 = self.compile(args, outs)
+        self.assertOutcome(o2, "hit", "the second build with --emit-llvm", r2)
+        self.assertSameResult(r1, r2, "--emit-llvm and its hit")
+
+    def test_header_created_in_an_include_directory_of_cc(self) -> None:
+        # The C header facts (the `errno` function, D-457) come from the headers $CC finds: a header created in
+        # one of its -I directories changes them.
+        inc = os.path.join(self.tmp, "inc")
+        os.makedirs(inc)
+        real = shutil.which("clang") or shutil.which("cc") or "cc"
+        env = {"CC": f"{real} -I{inc}"}
+        # std.io's writes read errno
+        main = os.path.join(self.tmp, "errno_main.charmi")
+        write(main, 'import std.io\n\npub fn main(env: Env) !void {\n    let r = env.stdout().print("hi\\n")\n'
+                    '    env.finish()\n    r\n}\n')
+        o = lambda name: os.path.join(self.out, name)  # noqa: E731
+        args, outs = ["build", main, "-o", o("e"), "--emit-llvm=" + o("e.ll")], (o("e"), o("e.ll"))
+        r1, o1 = self.compile(args, outs, env)
+        self.assertOutcome(o1, "miss", "the first build", r1)
+        self.assertEqual(r1.status, 0, r1.show())
+        write(os.path.join(inc, "errno.h"), "#define errno (*__charmi_test_errno_location ())\n")
+        r2 = self.run_charmc(args, outs, env)
+        r3 = self.uncached(args, outs, env)
+        # (stderr names a temporary object when the link fails: compared without it)
+        self.assertEqual((r2.status, r2.files["e.ll"]), (r3.status, r3.files["e.ll"]),
+                         f"after errno.h appeared in -I {inc}\n=== cached\n{r2.show()}\n=== --no-cache\n{r3.show()}")
+        self.assertNotEqual((r1.status, r1.files["e.ll"]), (r3.status, r3.files["e.ll"]),
+                            "the header changed nothing: the test proves nothing")
 
 
 class EvictionTests(CacheCase):

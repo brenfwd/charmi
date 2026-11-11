@@ -344,7 +344,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   the one "no OpenSSL" error.  tests/unit/test_openssl.py LinkTests (6 tests) are expectedFailure.
 - 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
 - audit 2026-11-10, 9a `@embed_dir` (user 2026-11-07): an embedded read-only file tree for static web assets, planned in docs/checklists/phase9a-embed-dir.md (all 14 items open, queued after 7h) but never started and in no spec box (Phase 9 is "removed"); only its live-reload follow-up is in docs/future.md.  Decide: schedule it after Phase 11 or drop the checklist.
-- audit 2026-11-10, charmc has no build cache (D-625): `charmc build` / `check` / `test` always compile in full, so spec 8.7's design (ast, obj, build, check namespaces; key = compiler identity, LLVM version and flags) is unimplemented for charmc, and ci.sh's `cache_twice` stage compares a compile with itself.  `charmc cache dir|stats|clean` work on an always-empty directory.  Repro: any second `charmc build` takes as long as the first.
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
@@ -360,5 +359,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
   link's checks read the CIR).
 - **`ast` and `check` namespaces** and the checked-std cache: slice 12b.
+- **Ergonomics review of 12a (2026-11-11), deferred.**  (1) A hit is silent and nothing says why a compile missed:
+  right for scripts (spec 8.7 promises identical output), but a user cannot tell; Cargo's `Fresh` / `Compiling`
+  status lines are slice 12c's, and a `--explain-cache` (which input changed) belongs with them.  The counters exist
+  (`CHARMI_PHASE_TIMES`: `build_hits`, `build_misses`, `obj_hits`, `obj_misses`).  (2) A `CHARMI_CACHE_MAX` that is
+  not a size means the default silently during a compile (`cache stats` says so; a compile warning would change
+  every compile's output); decimals (`1.5G`) are not sizes.  (3) `CHARMI_NO_CACHE` turns the cache off only when it is
+  exactly `1` (charmi0's rule, documented).  (4) `cache clean` reports files removed, not bytes freed, and has no
+  `--dry-run`.
 - **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.

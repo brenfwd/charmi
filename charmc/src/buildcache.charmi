@@ -9,8 +9,9 @@
 // directories, nothing reads or writes them.
 //
 // An entry is the file `<ns>/<key[:2]>/<key>.entry`: the header
-// `charmc-cache NUL <ns> NUL <format> NUL <key> NUL`, then the payload (the
-// `w_*` records below).  A key is the sha256 hex of NUL words that start
+// `charmc-cache NUL <ns> NUL <format> NUL <key> NUL`, the payload's sha256
+// (hex) and a NUL, then the payload (the `w_*` records below); an entry
+// whose payload does not match its sha256 is a miss.  A key is the sha256 hex of NUL words that start
 // with the namespace, its format and the compiler's identity
 // (`compiler_id`).  Nothing here reports anything: a cache that cannot be
 // used is a miss, and a store that fails is skipped.
@@ -67,8 +68,8 @@ fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
 /// The format word of namespace `ns` (bumped when its payload changes);
 /// empty for a namespace charmc does not implement.
 pub fn format_of(ns: []u8) []u8 {
-    if mem.eql(u8, ns, "obj") { return "1" }
-    if mem.eql(u8, ns, "build") { return "1" }
+    if mem.eql(u8, ns, "obj") { return "2" }
+    if mem.eql(u8, ns, "build") { return "2" }
     ""
 }
 
@@ -367,8 +368,15 @@ pub fn load(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
     if ok { ok = env.fs().read_into(p.as_slice(), &mut data).is_ok() }
     if ok { ok = mem.starts_with(u8, data.as_slice(), hdr.as_slice()) }
     if ok {
-        let body = data.as_slice().slice(hdr.len(), data.len()) ?? ""
-        ok = out.extend_from_slice(body).is_ok()
+        // The header, the payload's sha256 (hex, a NUL), the payload: a
+        // flipped byte is a miss like a truncated entry.
+        let rest = data.as_slice().slice(hdr.len(), data.len()) ?? ""
+        let sum = rest.slice(0, 64) ?? ""
+        let body = rest.slice(65, rest.len) ?? ""
+        var got = List(u8).init(heap.page())
+        ok = sum.len == 64 and digest(body, &mut got).is_ok() and mem.eql(u8, got.as_slice(), sum) and
+            out.extend_from_slice(body).is_ok()
+        got.deinit()
     }
     if ok { refresh(env, p.as_slice()) }
     hdr.deinit()
@@ -408,7 +416,8 @@ pub fn store(env: &Env, ns: []u8, key: []u8, payload: []u8) bool {
     if not active(env, ns) or key.len < 2 { return false }
     var p = List(u8).init(heap.page())
     var hdr = List(u8).init(heap.page())
-    var ok = entry_path(env, ns, key, &mut p).is_ok() and header(ns, key, &mut hdr).is_ok()
+    var ok = entry_path(env, ns, key, &mut p).is_ok() and header(ns, key, &mut hdr).is_ok() and
+        digest(payload, &mut hdr).is_ok() and hdr.push(0).is_ok()
     if ok {
         // `<root>/<ns>` and `<root>/<ns>/<xx>`, each 0700.
         let sub = p.as_slice().slice(0, p.len() -% key.len -% 7) ?? ""
@@ -932,7 +941,7 @@ pub fn clean(env: &Env) Abort!u64 {
 }
 
 pub const CACHE_USAGE: []u8 =
-    "usage:\n  charmc cache dir      print the cache directory ($XDG_CACHE_HOME/charmc)\n  charmc cache stats    entries and bytes per namespace (ast, check, obj, build; std-ast and pkg too)\n  charmc cache clean    remove the compiler cache (ast, check, obj, build, std-ast, cheaders, compiler), never pkg\n"
+    "usage:\n  charmc cache dir      print the cache directory ($XDG_CACHE_HOME/charmc)\n  charmc cache stats    the limit; files and bytes per namespace (ast, check, obj, build, std-ast, pkg); the total the limit counts (ast to build)\n  charmc cache clean    remove everything but the package cache pkg (also cheaders, the C header facts, and compiler, the compiler's hash)\n\nCHARMI_CACHE_MAX=SIZE limits the cache (default 1G; K, M or G; 0 for none); --no-cache or CHARMI_NO_CACHE=1 turns it off.\n"
 
 fn pad_left(out: &mut List(u8), v: u64, w: usize) Abort!void {
     match pyfmt.fmt_i64(out, i64.try_from(v) ?? 0, 10, false, w, false) {
@@ -988,25 +997,32 @@ pub fn cache_main(env: &Env, argv: [][]u8) Abort!u8 {
             put(&mut out, "none")?
         } else {
             pad_left(&mut out, u64.try_from(lim) ?? 0, 0)?
-            put(&mut out, " bytes")?
+            put(&mut out, " bytes (")?
+            human(&mut out, u64.try_from(lim) ?? 0)?
+            put(&mut out, ")")?
+        }
+        // A value that is not a size is the default: say so here, where the
+        // user looks (a compile stays silent, spec 8.7).
+        let given = strip(env.vars().get("CHARMI_CACHE_MAX") ?? "")
+        if given.len > 0 and parse_size(given) < 0 {
+            put(&mut out, "; CHARMI_CACHE_MAX=`")?
+            put(&mut out, given)?
+            put(&mut out, "` is not a size (a whole number, optionally with K, M or G; 0 for none), so the default")?
         }
         put(&mut out, "\n")?
         var k: usize = 0
+        var files: u64 = 0
+        var bytes: u64 = 0
         for ns in &ALL_NS {
             let (count, size) = match got.get(k) { Some(x) => *x, None => (0, 0) }
             k = k +% 1
-            put(&mut out, ns)?
-            var w = ns.len
-            while w < 8 {
-                put(&mut out, " ")?
-                w = w +% 1
+            if k <= 4 {
+                files = files +% count
+                bytes = bytes +% size
             }
-            put(&mut out, " ")?
-            pad_left(&mut out, count, 8)?
-            put(&mut out, " files ")?
-            pad_left(&mut out, size, 12)?
-            put(&mut out, " bytes\n")?
+            stats_row(&mut out, ns, count, size)?
         }
+        stats_row(&mut out, "total", files, bytes)?
         got.deinit()
     } else {
         let n = clean(env)?
@@ -1024,6 +1040,41 @@ pub fn cache_main(env: &Env, argv: [][]u8) Abort!u8 {
 }
 
 const ALL_NS: [6][]u8 = ["ast", "check", "obj", "build", "std-ast", "pkg"]
+
+// One line of `cache stats`: name, files, bytes and the bytes readably.
+fn stats_row(out: &mut List(u8), ns: []u8, count: u64, size: u64) Abort!void {
+    put(out, ns)?
+    var w = ns.len
+    while w < 8 {
+        put(out, " ")?
+        w = w +% 1
+    }
+    put(out, " ")?
+    pad_left(out, count, 8)?
+    put(out, " files ")?
+    pad_left(out, size, 12)?
+    put(out, " bytes  (")?
+    human(out, size)?
+    put(out, ")\n")
+}
+
+// `n` bytes in the largest binary unit that keeps a whole number at least 1
+// (rounded down): `206 KiB`, `1 GiB`, `512 bytes`.
+fn human(out: &mut List(u8), n: u64) Abort!void {
+    if n >= 1073741824 {
+        pad_left(out, n / 1073741824, 0)?
+        put(out, " GiB")
+    } else if n >= 1048576 {
+        pad_left(out, n / 1048576, 0)?
+        put(out, " MiB")
+    } else if n >= 1024 {
+        pad_left(out, n / 1024, 0)?
+        put(out, " KiB")
+    } else {
+        pad_left(out, n, 0)?
+        put(out, " bytes")
+    }
+}
 
 
 test "sizes parse as charmi0's" {

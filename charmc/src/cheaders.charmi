@@ -25,6 +25,7 @@ import std.process.Stdio
 import std.testing
 import support.pyfmt
 import support.pyrepr
+import sys
 
 pub const MARKER: []u8 = "charmi_errno_expansion"
 pub const PROBE: []u8 = "#include <errno.h>\ncharmi_errno_expansion errno\n"
@@ -1205,6 +1206,73 @@ fn kind_name(k: Kind) []u8 {
     }
 }
 
+/// The environment variables of the C compiler that change where it looks
+/// for headers (clang's and GCC's).
+pub const SEARCH_ENV: [7][]u8 = [
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "SDKROOT",
+]
+
+// Into `out`: each of `SEARCH_ENV` that is set (name, value), and each
+// user include directory (`-I`, `-isystem`, `-iquote`, `-idirafter` words
+// of `cmd`, the entries of CPATH and C_INCLUDE_PATH) with its stamp: a
+// header created in one changes the directory's modification time.
+fn search_inputs(env: &Env, cmd: []u8, out: &mut List(u8)) AllocError!void {
+    for name in &SEARCH_ENV {
+        if env.vars().get(name) is Some(v) {
+            out.extend_from_slice(name)?
+            out.push(61)?
+            out.extend_from_slice(v)?
+            out.push(10)?
+            if mem.eql(u8, name, "CPATH") or mem.eql(u8, name, "C_INCLUDE_PATH") {
+                var a: usize = 0
+                var i: usize = 0
+                while i <= v.len {
+                    if i == v.len or at(v, i) == 58 {
+                        if i > a { dir_stamp(env, sub(v, a, i), out)? }
+                        a = i +% 1
+                    }
+                    i = i +% 1
+                }
+            }
+        }
+    }
+    var ws = List([]u8).init(heap.page())
+    errdefer ws.deinit()
+    words_of(cmd, &mut ws)?
+    var k: usize = 0
+    while k < ws.len() {
+        let w = *(ws.get(k) ?? break)
+        k = k +% 1
+        var given = false
+        for flag in &INCLUDE_FLAGS {
+            if given { continue }
+            if mem.eql(u8, w, flag) {
+                if ws.get(k) is Some(d) { dir_stamp(env, *d, out)? }
+                k = k +% 1
+                given = true
+            } else if w.len > flag.len and mem.starts_with(u8, w, flag) {
+                dir_stamp(env, sub(w, flag.len, w.len), out)?
+                given = true
+            }
+        }
+    }
+    ws.deinit()
+    Ok()
+}
+
+const INCLUDE_FLAGS: [4][]u8 = ["-isystem", "-iquote", "-idirafter", "-I"]
+
+fn dir_stamp(env: &Env, d: []u8, out: &mut List(u8)) AllocError!void {
+    let st = file_stamp(env, d)
+    out.extend_from_slice("dir ")?
+    out.extend_from_slice(d)?
+    out.push(0)?
+    pyfmt.fmt_i64(out, st.size, 10, false, 0, false)?
+    out.push(32)?
+    pyfmt.fmt_i64(out, st.mtime_ns, 10, false, 0, false)?
+    out.push(10)
+}
+
 pub fn cache_path(
     cache_dir: []u8,
     triple: []u8,
@@ -1438,7 +1506,8 @@ pub fn makedirs(env: &Env, p: []u8) AllocError!void {
     while i <= p.len {
         if i == p.len or at(p, i) == 47 {
             let d = sub(p, 0, i)
-            if not is_dir(env, d) { let _ = env.fs().create_dir(d) }
+            // 0700, as every directory of the build cache (spec 8.7)
+            if not is_dir(env, d) and not sys.mkdir_mode(d, 448) { let _ = env.fs().create_dir(d) }
         }
         i = i +% 1
     }
@@ -1564,7 +1633,23 @@ fn answer_with(
     for c in cmds.as_slice() {
         let cmd = c.as_slice()
         path.clear()
-        if cache_dir.len != 0 { cache_path(cache_dir, triple, cmd, kind, &mut path)? }
+        if cache_dir.len != 0 {
+            cache_path(cache_dir, triple, cmd, kind, &mut path)?
+            // What else decides which headers the C compiler finds (D-2000):
+            // its environment and the user's include directories, so a header
+            // created where the compiler looks first is a new key.
+            var extra = List(u8).init(heap.page())
+            errdefer extra.deinit()
+            search_inputs(env, cmd, &mut extra)?
+            if extra.len() > 0 {
+                extra.extend_from_slice(path.as_slice())?
+                path.clear()
+                path_join(&mut path, cache_dir, "cheaders/")?
+                pyfmt.sha256_hex(&mut path, extra.as_slice(), 32)?
+                path.extend_from_slice(".json")?
+            }
+            extra.deinit()
+        }
         if path.len() != 0 and load_cached(env, path.as_slice(), cmd, kind, fact)? {
             result = true
             break
