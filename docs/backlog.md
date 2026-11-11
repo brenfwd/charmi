@@ -809,6 +809,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
 
+- From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
+  `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
+  all need them); a public `negative` / `truncated` / `bad_value` beside `too_long` (document `too_long`; `fault` is private,
+  `invalid` prints "invalid value -2"); no way to decode a `[]T` list or recurse with a depth limit (`@recursive` needs a
+  `StackExhausted` error, conflicting with `wire.Error`: add `Error.TooDeep`); a custom `wire_encode` must end in a bare
+  `out.raw(..)` (an `Ok()` tail gives T001); a `Protocol.prefix = .Decimal` text length.
+
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields (`.bits(n)`): examples/dns `Flags` (QR, opcode, AA, TC, RD, RA, RCODE in one u16) and examples/websocket
     `Frame` (FIN, RSV, opcode, MASK, 7-bit length) are custom codecs with shifts and masks.  Two demos, same need.
