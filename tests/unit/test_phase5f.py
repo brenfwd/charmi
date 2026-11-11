@@ -49,7 +49,6 @@ import std.fs.File
 import std.fs.OpenOptions
 import std.process
 import std.process.Command
-import std.time.Duration
 import std.collections.List
 import std.mem
 import std.str.fmt
@@ -167,7 +166,10 @@ fn spawns(env: &Env, n: u32) !void {
         k += 1
     }
     say(env, "spawned", "")
-    env.clock().sleep(Duration.from_millis(1500))      // the test lists our children now
+    // The test lists our children now, then closes our stdin (a pipe): wait for that.
+    var input = env.stdin()
+    var buf: [16]u8 = [0u8] ** 16
+    let _ = input.read(&mut buf)?
     Ok({})
 }
 
@@ -204,9 +206,9 @@ fn run(env: &Env) !void {
     if mem.eql(u8, what, "stdout") {
         let out = env.stdout()
         var k: u32 = 0
-        while k < 100 {
+        // more than a pipe holds (64 KiB): once the reader has gone, a write fails with EPIPE
+        while k < 20000 {
             out.print("a line for a reader that is gone\n")?
-            env.clock().sleep(Duration.from_millis(5))
             k += 1
         }
     }
@@ -327,7 +329,7 @@ class RuntimeTests(unittest.TestCase):
         if shutil.which("ps") is None:
             self.skipTest("no ps")
         p = subprocess.Popen([self.exe, "spawns"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             stdin=subprocess.DEVNULL, text=True)
+                             stdin=subprocess.PIPE, text=True)
         try:
             assert p.stderr is not None
             line = p.stderr.readline()
@@ -336,6 +338,8 @@ class RuntimeTests(unittest.TestCase):
                                 timeout=30)
             self.assertEqual(ps.stdout.strip(), "", ps.stdout)
         finally:
+            if p.stdin is not None:
+                p.stdin.close()  # the program was waiting for this
             p.wait(timeout=60)
             if p.stderr is not None:
                 p.stderr.close()
