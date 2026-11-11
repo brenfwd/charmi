@@ -51,6 +51,7 @@
 - **Precedence**, tightest first: postfix `() .f [i] ?` > prefix `- not ~ & &mut * try` > `as` > `* / % *% **` > `+ - +% -%` > `<< >>` > `&` > `^` > `|` > comparisons (a chain is S007) > `and` > `or` > `??` (right-assoc) > `|>` (`x |> f(_, y)`; right side needs `_`) > `..`.
 - **Closures**: `fn |a, &b, &mut c| (x: i32) i32 {..}`. Captures are explicit; a closure with a `&mut` capture must be a `var`. A non-capturing closure coerces to `fn(i32) i32` and can be returned as one; a capturing closure's type is unnameable, so it cannot be returned.
 - **Patterns**: `_`, bindings, literals, negative ints, constants, `.V(p)`, `E.V(p)`, `Some/None/Ok/Err`, tuples, `P { x, y: py }` (missing fields mean `_`), `p | q`.
+  - **String patterns (D-1680).** A string literal matches a `[]u8`, `[]mut u8`, `[N]u8` or `&[N]u8` by bytes: `match cmd { "help" | "-h" => usage(), "run" => run(args), _ => unknown(cmd) }`, `if arg is "--verbose" | "-v" { .. }`, also nested (`Some("a")`, `("help" | "-h", _)`) and in comptime code (`const LEVEL: u32 = level("warn")`). A `match` on strings needs a final `_` arm (T022); a repeated literal is T023. `Str` and `String` are not matched directly: `match s.bytes()` / `match s.as_bytes()` (T016 otherwise).
   - Float patterns are T016; `let` patterns must be irrefutable (T016). Exhaustiveness is required (T022); an unreachable arm is an **error** (T023).
   - A bare name is a binding; when it equals a variant name it is T016, so write `.Red`, not `Red`.
   - `match r` on `r: &T` binds references and consumes nothing.

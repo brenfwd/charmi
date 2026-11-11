@@ -601,6 +601,9 @@ const CType = enum {
 *Why:* each kind carries exactly its data (no `count` on an `Int`), a new kind is a compile error at every `match`
 that forgot it (T022), and the codes no longer need comments.
 
+A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`,
+D-1680), not a table of names searched with `mem.eql`.
+
 *Awkward today:* see D2 for kinds that are also wire numbers.
 
 ### D2. Wire codes: still an enum, plus one pair of conversion functions
@@ -865,8 +868,19 @@ charmc/src/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for b
 
 *Why:* fewer lines to review, and the edge cases (empty input, all-whitespace) are tested once, in std.
 
-*Awkward today:* string literals are not `match` patterns (ergonomics #11), so a keyword table is an
-`if mem.eql(u8, s, "a") {..} else if ..` chain or a `const` array searched in a `for`.
+A keyword or command table is a `match` on the bytes (D-1680), not an if-chain:
+
+```
+// before                                            // after
+if mem.eql(u8, s, "fn") { return .Fn }               return match s {
+if mem.eql(u8, s, "let") { return .Let }                 "fn" => .Fn,
+if mem.eql(u8, s, "match") { return .Match }             "let" => .Let,
+.Ident                                                   "match" => .Match,
+                                                         _ => .Ident,
+                                                     }
+```
+
+and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.
 
 ### S4. Own text as `String`, borrow it as `[]u8` or `Str`
 
@@ -1214,7 +1228,7 @@ only for loop indexes and the parameters of tiny closures.
 | I6 | one packing helper for composite keys | std #9 composite keys |
 | S1 | `fmt` + `format` views, not append chains | std #12 fmt into `List(u8)`, run-time width |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
-| S3 | std text functions | #11 string patterns |
+| S3 | std text functions | |
 | S4 | `String` owns, `[]u8`/`Str` borrow | |
 | G1 | enum, then comptime, then `dyn` | |
 | G2 | generic only with two users | |

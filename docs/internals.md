@@ -183,7 +183,8 @@ listed there may be emitted. The **line** of the primary span is part of the tes
 | N014 | sema | the module name used as a value or type (D-085; N010 before phase 2.1, D-102) |
 | N015 | resolve (`resolve.check_item_name`: module items, import aliases) / sema (associated items, enum variants, local constants) | the name `_` of the declaration (D-134) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
-| T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
+| T022 | sema | the `match` keyword (the message names a missing pattern, D-068; when only `_` is missing, as for strings, `matching.t022_open_set`: "`match` on `T` is not exhaustive: add `_ => ..`", D-1680) |
+| T016 (string pattern) | sema (`pattern.str_pattern_mismatch`) | the string literal pattern whose scrutinee is no `[]u8`, `[]mut u8`, `[N]u8` or `&[N]u8`; the help names `s.bytes()` for `Str`, `s.as_bytes()` for `String` (D-1680) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
 | T016 (refutable `let`) | sema | the `let` pattern |
 | P001–P004 (phase 3a) | ranges (sema for a constant zero divisor, constant `MIN / -1`, a constant shift amount out of range, D-114) | the operator token (binary, also `+=` / `-=` / `*=`) / the whole `-x` (negation), with a note giving the intervals (D-113) |
