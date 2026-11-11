@@ -22,6 +22,7 @@ import mc.auth.session.Profile
 import mc.version
 import std.collections.List
 import std.collections.Slab
+import std.sync.Shared
 import std.str.String
 
 /// The most bytes queued for one connection (its queue plus the frames
@@ -115,7 +116,7 @@ pub const Reason = enum {
 /// tick thread made, which the connection's fiber frames, compresses,
 /// encrypts and writes; and the kick waiting for it.
 pub const OutQueue = pub destructure linear struct {
-    pub packets: List(List(u8)),
+    pub packets: List(Payload),
     /// The bytes in `packets`.
     pub bytes: usize,
     /// The bytes the fiber took and has not written yet.
@@ -125,7 +126,7 @@ pub const OutQueue = pub destructure linear struct {
     pub const DISPOSABLE: bool = true
 
     pub fn new(alloc: mem.Allocator) OutQueue {
-        OutQueue { packets: List(List(u8)).init(alloc), bytes: 0, writing: 0, kick: None }
+        OutQueue { packets: List(Payload).init(alloc), bytes: 0, writing: 0, kick: None }
     }
 
     /// Frees the queued payloads (a kicked connection's).
@@ -137,12 +138,12 @@ pub const OutQueue = pub destructure linear struct {
     /// Appends a payload (freed if the queue is kicked or cannot grow).
     /// Past `QUEUE_LIMIT` (with the bytes being written) the queue is
     /// kicked "too slow" and emptied: true then.
-    pub fn append(self: &mut Self, bytes: List(u8)) bool {
+    pub fn append(self: &mut Self, bytes: Payload) bool {
         if self.kick.is_some() {
             bytes.deinit()
             return false
         }
-        let n = bytes.len()
+        let n = bytes.get().len()
         match self.packets.try_push(bytes) {
             Ok(_) => { self.bytes = self.bytes.saturating_add(n) },
             Err((_, back)) => back.deinit(),
@@ -166,13 +167,13 @@ pub const OutQueue = pub destructure linear struct {
     /// borrowed): they are freed and count as `writing` until `written`.
     pub fn taken(self: &mut Self, k: usize) void {
         let alloc = self.packets.alloc
-        var rest = List(List(u8)).init(alloc)
+        var rest = List(Payload).init(alloc)
         var moved: usize = 0
         var i: usize = 0
-        let old = mem.replace(List(List(u8)), &mut self.packets, List(List(u8)).init(alloc))
+        let old = mem.replace(List(Payload), &mut self.packets, List(Payload).init(alloc))
         let empty = for p in old.drain() {
             if i < k {
-                moved = moved.saturating_add(p.len())
+                moved = moved.saturating_add(p.get().len())
                 p.deinit()
             } else {
                 if rest.try_push(p) is Err((_, back)) {
@@ -182,7 +183,7 @@ pub const OutQueue = pub destructure linear struct {
             i = i +% 1
         }
         empty.free_empty()
-        let none = mem.replace(List(List(u8)), &mut self.packets, rest)
+        let none = mem.replace(List(Payload), &mut self.packets, rest)
         none.deinit()
         self.writing = moved
         self.bytes = self.bytes.saturating_sub(moved)
@@ -311,10 +312,15 @@ pub const ToTick = pub destructure enum {
     }
 }
 
+/// An encoded payload, shared by every connection it goes to: a broadcast
+/// is encoded once and each recipient's queue holds a handle, not a copy
+/// (decisions D-1791).
+pub const Payload = Shared(List(u8))
+
 /// One payload for one connection.
 pub const Out = pub destructure linear struct {
     pub to: ConnId,
-    pub bytes: List(u8),
+    pub bytes: Payload,
 
     pub const DISPOSABLE: bool = true
 
@@ -377,9 +383,8 @@ test "a stale key finds None and its payload is freed" (alloc: mem.Allocator) {
     let k2 = qs.insert(OutQueue.new(alloc))?
     // the slot is reused with a new generation
     testing.expect(k2.index == k.index and not same_conn(k, k2))?
-    var payload = List(u8).init(alloc)
+    let payload = Payload.new(alloc, List(u8).from_slice(alloc, &[1u8])?)?
     errdefer payload.deinit()
-    payload.push(1)?
     let found = match qs.get_mut(k) {
         Some(q) => {
             if q.packets.try_push(payload) is Err((_, back)) {

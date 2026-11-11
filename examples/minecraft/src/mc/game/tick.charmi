@@ -31,6 +31,7 @@ import mc.net.msg.ConnId
 import mc.net.msg.Dig
 import mc.net.msg.Move
 import mc.net.msg.Out
+import mc.net.msg.Payload
 import mc.net.msg.Place
 import mc.net.msg.PlayIn
 import mc.net.msg.Reason
@@ -108,7 +109,8 @@ pub const Stats = struct {
     /// Ticks skipped because the thread fell more than 10 behind.
     pub overruns: u64,
     pub joined: u64,
-    /// Payloads encoded once for several players, and the copies made.
+    /// Payloads encoded once for several players, and the copies made (one
+    /// per broadcast into its shared payload, D-1791).
     pub broadcasts: u64,
     pub copies: u64,
     /// Batches handed back by a full inbox (merged into the next).
@@ -362,6 +364,11 @@ pub const Game = linear struct {
     // Queues `bytes` for `to` (dropped when the batch cannot grow: the
     // connection then misses a packet; out of memory is not a panic).
     fn push(self: &mut Self, to: ConnId, bytes: List(u8)) void {
+        if Payload.new(self.alloc, bytes) is Ok(p) { self.push_payload(to, p) }
+    }
+
+    // Queues a handle of a shared payload for `to` (as `push`).
+    fn push_payload(self: &mut Self, to: ConnId, bytes: Payload) void {
         match self.out.try_push(Out { to: to, bytes: bytes }) {
             Ok(_) => {},
             Err((_, back)) => back.deinit(),
@@ -375,12 +382,15 @@ pub const Game = linear struct {
         }
     }
 
-    // A copy of `bytes` for `to`.
-    fn copy_to(self: &mut Self, to: ConnId, bytes: &List(u8)) void {
-        if List(u8).from_slice(self.alloc, bytes.as_slice()) is Ok(c) {
-            self.stats.copies = self.stats.copies +% 1
-            self.push(to, c)
-        }
+    // `bytes` for every connection of `targets`: one copy into a shared
+    // payload, then a handle per connection (decisions D-1791).
+    fn share_to(self: &mut Self, targets: &List(ConnId), bytes: &List(u8)) void {
+        if targets.is_empty() { return }
+        let Ok(c) = List(u8).from_slice(self.alloc, bytes.as_slice()) else { return }
+        let Ok(p) = Payload.new(self.alloc, c) else { return }
+        self.stats.copies = self.stats.copies +% 1
+        for t in targets.as_slice() { self.push_payload(t, p.clone()) }
+        p.deinit()
     }
 
     // Copies `bytes` to every ready player (but `except`) that sees the
@@ -396,7 +406,7 @@ pub const Game = linear struct {
                 Err(_) => {},
             }
         }
-        for t in targets.as_slice() { self.copy_to(t, bytes) }
+        self.share_to(&targets, bytes)
         targets.deinit()
     }
 
@@ -962,7 +972,7 @@ pub const Game = linear struct {
         for p in self.players.as_slice() {
             if p.ready and not p.kicked and p.loaded.contains(&k) { let _ = targets.push(p.id) }
         }
-        for t in targets.as_slice() { self.copy_to(t, &b) }
+        self.share_to(&targets, &b)
         targets.deinit()
         b.deinit()
     }
@@ -1245,7 +1255,7 @@ pub const Game = linear struct {
                         let newer = mem.replace(List(Out), &mut self.out, b)
                         let empty = for o in newer.drain() {
                             let Out { to, bytes } = o
-                            self.push(to, bytes)
+                            self.push_payload(to, bytes)
                         }
                         empty.free_empty()
                     },
@@ -1504,7 +1514,7 @@ fn sent_to(g: &mut Game, to: ConnId, out: &mut List(i32)) void {
     out.clear()
     for o in g.out.as_slice() {
         if not same_conn(o.to, to) { continue }
-        var r = Reader.of(o.bytes.as_slice())
+        var r = Reader.of(o.bytes.get().as_slice())
         if r.read_varint() is Ok(id) {
             let _ = out.push(id)
         }
@@ -1583,7 +1593,7 @@ test "a join's packets in order, then the tab list and the hotbar" (env: Env) {
     env.finish()
 }
 
-test "a broadcast is encoded once and copied per recipient" (env: Env) {
+test "a broadcast is encoded once and shared by its recipients" (env: Env) {
     errdefer env.finish()
     let alloc = env.allocator()
     var g = Game.init(alloc, test_settings())
@@ -1599,7 +1609,7 @@ test "a broadcast is encoded once and copied per recipient" (env: Env) {
     text.extend_from_slice("hi")?
     let _ = g.handle(ToTick.Packet(a, PlayIn.Chat(text)), env.clock())
     testing.expect_eq(u64, b0 +% 1, g.stats.broadcasts)?
-    testing.expect_eq(u64, c0 +% 3, g.stats.copies)?
+    testing.expect_eq(u64, c0 +% 1, g.stats.copies)?
     testing.expect_eq(usize, 3, g.pending())?
     // a command is answered to its sender only
     let _ = g.handle(ToTick.Packet(a, PlayIn.Command), env.clock())
