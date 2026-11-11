@@ -252,7 +252,7 @@ async function startClient(): Promise<void> {
   const bundled = extensionDir !== undefined ? findBundledServer(extensionDir) : undefined;
   const ctx = { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() };
   const { launch, source } = resolveServer(settings, ctx, bundled, settings.bundled);
-  log(`starting (${source}): ${describeLaunch(launch)}`);
+  log(`starting: ${describeLaunch(launch)} [${source}]`);
   const runningBundled = source === "bundled" && bundled !== undefined ? bundled : undefined;
   if (runningBundled !== undefined) log(bundledNote(runningBundled));
   const problem = launchProblem(launch);

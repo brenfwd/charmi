@@ -602,13 +602,14 @@ by the wasm seed's recipe when the `.vsix` is packaged (`bun run bundle-server`,
 `editors/vscode/scripts/bundle_server.py`; `dist/server/charmc.wasm` + `std` +
 `version.json`), run by VS Code's own Node through `node:wasi`
 (`dist/wasm-host.js`, the whole file system preopened at `/` so the client's
-`file://` paths are charmc's paths). It is check only and 1.5-3x slower than native
+`file://` paths are charmc's paths). It is check only and 1.2-1.5x slower than native
 -O2 (the numbers are in D-2110); the status item says *Charmi (bundled)* with "install charmi
 for full speed and matching diagnostics". `charmi.server.bundled` (`fallback` /
 `always` / `never`) controls it; an explicit `charmi.server.command` is never
 replaced. Under WASI the server skips the client-process check (no `kill`; the
-host ends when the client closes stdin) and declares `poll`'s `nfds_t` as `usize`
-(32 bits on wasm32). vscode.dev / github.dev (`@vscode/wasm-wasi`) is the next unit
+host ends when the client closes stdin), declares `poll`'s `nfds_t` as `usize`
+(32 bits on wasm32), and under wasm32 frees a document's old analysis before building
+the new one (4 GiB in all). vscode.dev / github.dev (`@vscode/wasm-wasi`) is the next unit
 (D-2111). The extension spawns the server process itself and does not wait for
 its handshake: a server that never answers `initialize` is killed after 2 seconds
 when the server is restarted, its settings change, or the window closes.

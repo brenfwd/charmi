@@ -244,6 +244,9 @@ export interface MockState {
   /** formatting providers registered through `languages` (phase 5.2) */
   formatProviders?: any[];
   rangeFormatProviders?: any[];
+  /** the language status item (createLanguageStatusItem) and the information messages shown (D-2110) */
+  status?: { text: string; detail: string; severity: number };
+  infos?: string[];
   /** text sent to terminals created with `window.createTerminal` (phase 5a's test lenses) */
   terminalText?: string[];
   /** number of terminals created */
@@ -324,7 +327,10 @@ export function createVscodeMock(state: MockState): any {
     },
     showErrorMessage: message,
     showWarningMessage: message,
-    showInformationMessage: async () => undefined,
+    showInformationMessage: async (m: string) => {
+      (state.infos = state.infos ?? []).push(m);
+      return undefined;
+    },
     onDidChangeActiveTextEditor: event(),
     onDidChangeVisibleTextEditors: event(),
     onDidChangeTextEditorSelection: event(),
@@ -362,17 +368,18 @@ export function createVscodeMock(state: MockState): any {
       (state.rangeFormatProviders = state.rangeFormatProviders ?? []).push(provider);
       return new Disposable(() => {});
     },
-    createLanguageStatusItem: (id: string, selector: unknown) => ({
-      id,
-      selector,
-      name: "",
-      text: "",
-      detail: "",
-      severity: 0,
-      busy: false,
-      command: undefined,
-      dispose: () => {},
-    }),
+    createLanguageStatusItem: (id: string, selector: unknown) =>
+      (state.status = {
+        id,
+        selector,
+        name: "",
+        text: "",
+        detail: "",
+        severity: 0,
+        busy: false,
+        command: undefined,
+        dispose: () => {},
+      } as { text: string; detail: string; severity: number }),
   };
   const commands = {
     registerCommand: (id: string, cb: (...a: any[]) => any) => {

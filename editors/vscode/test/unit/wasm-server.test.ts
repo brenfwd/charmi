@@ -2,8 +2,8 @@
 // bundle-server`) under dist/wasm-host.js answers diagnostics and hover on a
 // small file, launched exactly as the extension launches it (resolveServer's
 // bundled launch; decisions D-2110, D-2111).  Skipped when dist/server is not
-// built or no Node is found ($CHARMI_NODE, else `node` on PATH): the host needs
-// Node's WASI, which VS Code's own Node provides.
+// built or no Node is found (findNode): the host needs Node's WASI, which VS
+// Code's own Node provides.
 import { describe, expect, test } from "bun:test";
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
@@ -12,8 +12,22 @@ import * as path from "node:path";
 import { findBundledServer, resolveCommand, resolveServer, wasiNodeArgs } from "../../src/config";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
-const nodeCmd = process.env.CHARMI_NODE ?? resolveCommand("node", process.env);
-const node = path.isAbsolute(nodeCmd) ? nodeCmd : undefined;
+/** A Node with `node:wasi` (Bun's WASI cannot poll stdin): $CHARMI_NODE, `node` on PATH, else uv's Node wheel. */
+function findNode(): string | undefined {
+  if (process.env.CHARMI_NODE) return process.env.CHARMI_NODE;
+  // (`bun run` puts a `node` shim on PATH that is Bun: it fails `node --version`.)
+  const onPath = resolveCommand("node", process.env);
+  if (path.isAbsolute(onPath) && /^v\d/.test(cp.spawnSync(onPath, ["--version"], { encoding: "utf8" }).stdout ?? "")) return onPath;
+  const r = cp.spawnSync(
+    "uv",
+    ["run", "--no-project", "--with", "nodejs-wheel-binaries==22.12.0", "python", "-c",
+      "import nodejs_wheel, os; print(os.path.join(os.path.dirname(nodejs_wheel.__file__), 'bin', 'node'))"],
+    { encoding: "utf8", timeout: 120000 },
+  );
+  const p = r.status === 0 ? r.stdout.trim() : "";
+  return p !== "" && fs.existsSync(p) ? p : undefined;
+}
+const node = fs.existsSync(path.join(ROOT, "dist", "server", "charmc.wasm")) ? findNode() : undefined;
 const nodeVersion = node !== undefined ? cp.execFileSync(node, ["--version"], { encoding: "utf8" }).trim().slice(1) : "";
 const found = node !== undefined ? findBundledServer(ROOT, node) : undefined;
 // The flags are those of the Node that runs the host, not of the test runner's.

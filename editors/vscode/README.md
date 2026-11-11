@@ -117,6 +117,8 @@ about 3-6 minutes, it needs this checkout's charmc and the pinned WASI SDK,
 seed instead (master's charmc as of `bootstrap/charmc.wasm.txt`'s commit):
 `cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`,
 then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
+(The seed serves only once it includes charmc's WASI fixes, decisions D-2113, i.e.
+after the next seed refresh; the script warns when the seed is older than the tree.)
 
 ### Without a native charmi: the bundled server
 
@@ -130,7 +132,7 @@ for full speed and matching diagnostics"; a notification says so once.
 
 The bundled server is check only (no LLVM in WebAssembly): diagnostics, hover,
 go to definition, completion, symbols, rename and formatting all work, but it is
-about 1.5-3x slower than a native `-O2` charmi (decisions D-2110), its
+about 1.2-1.5x slower than a native `-O2` charmi (decisions D-2110), its
 diagnostics are those of the charmc the `.vsix` was built from (not of the
 compiler you build with), and the *Run test* / audit lenses type `charmc test` /
 `charmc audit` into a terminal, which needs a native charmi. Set
