@@ -2788,7 +2788,7 @@ fn report_conflict(
     }
     let lt = ds.text(label)?
     let note = ds.text("the borrow is used later")?
-    if kept_note(k, c, ds, l.id)? is Some(kn) {
+    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) {
         let notes = [note, kn]
         return error(
             k,
@@ -4575,29 +4575,149 @@ fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void
 }
 
 /// The note "`f` may keep its argument `p` beyond the call" for a conflict
-/// with loan `lid`, when a summarised call kept it (D-1720).
-fn kept_note(k: &Fc, c: &Cir, ds: &mut Diagnostics, lid: u32) Abort!?Text {
+/// with loan `lid`, when a summarised call kept it, naming the line of `f`
+/// that stores it or passes it on (D-1720).
+fn kept_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    lid: u32,
+    at: ?Span,
+) Abort!?Text {
+    var found: ?Kept = None
     for x in k.kept.as_slice() {
-        if x.lid != lid { continue }
-        let g = c.func(x.callee) ?? return Ok(None)
-        let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
-        let pname = match c.local(g, pid) {
-            Some(loc) => loc.name,
-            None => None,
+        if x.lid == lid {
+            found = Some(x)
+            break
         }
-        let m = ds.mark()
+    }
+    let x = found ?? return Ok(None)
+    let g = c.func(x.callee) ?? return Ok(None)
+    let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
+    let pname = match c.local(g, pid) {
+        Some(loc) => loc.name,
+        None => None,
+    }
+    let site = store_site(k, c, ts, ds, x.callee, x.param)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` may keep its argument")?
+    if pname is Some(n) {
+        ds.push(" `")?
+        ds.push(c.bytes(n))?
         ds.push("`")?
-        ds.push(c.bytes(g.name))?
-        ds.push("` may keep its argument")?
-        if pname is Some(n) {
-            ds.push(" `")?
-            ds.push(c.bytes(n))?
-            ds.push("`")?
+    }
+    ds.push(" beyond the call (")?
+    match site {
+        Some(st) => {
+            push_line_of(ds, st.span, at)?
+            match st.passed_to {
+                Some(h) => {
+                    ds.push(" passes it to `")?
+                    ds.push(c.bytes(h))?
+                    ds.push("`, which may keep it")?
+                },
+                None => ds.push(" stores it")?,
+            }
+        },
+        None => ds.push("its body stores it, or passes it on to a call that may")?,
+    }
+    ds.push("), so the borrow lasts as long as what it was stored in (decisions D-1720)")?
+    Ok(Some(ds.since(m)))
+}
+
+/// "line N" of `span`, or "path:N" when it is in another file than `at`.
+fn push_line_of(ds: &mut Diagnostics, span: Span, at: ?Span) Abort!void {
+    let (line, _) = ds.line_col(span.file, span.start)
+    let same_file = match at {
+        Some(a) => a.file == span.file,
+        None => false,
+    }
+    if same_file {
+        ds.push("line ")?
+    } else {
+        let path = match ds.file(span.file) {
+            Some(f) => f.value_path,
+            None => diagnostics.EMPTY,
         }
-        ds.push(
-            " beyond the call (its body stores it, or passes it on to a call that may), so the borrow lasts as long as what it was stored in (decisions D-1720)",
-        )?
-        return Ok(Some(ds.since(m)))
+        ds.push_text(path)?
+        ds.push(":")?
+    }
+    ds.push_u64(line as u64)
+}
+
+/// Where a function keeps a parameter: the instruction's span, and the callee
+/// it passes the parameter to when that instruction is a call.
+const StoreSite = struct {
+    span: Span,
+    passed_to: ?Text,
+}
+
+/// The first instruction of `fid`'s body after which memory outside it (SINK)
+/// may hold parameter `param`'s pseudo-loan: a replay of its summary dataflow
+/// with the program's summaries (D-1720).  None when the summary keeps the
+/// parameter for another reason (it turns into an integer, or reaches a raw
+/// pointer the checker cannot follow).
+fn store_site(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    param: u32,
+) Abort!?StoreSite {
+    let g = *(c.func(fid) ?? return Ok(None))
+    let memos = mem.replace(TypeMemos, &mut k.memos, TypeMemos.init(k.alloc))
+    let sums = mem.replace(List(Summary), &mut k.sums, List(Summary).init(k.alloc))
+    var sub = Fc.init(k.alloc, fid, g, memos, sums)
+    let r = store_site_in(&mut sub, c, ts, ds, param)
+    let (back, back_sums) = sub.finish()
+    let empty = mem.replace(TypeMemos, &mut k.memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(List(Summary), &mut k.sums, back_sums)
+    empty_sums.deinit()
+    r
+}
+
+fn store_site_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    param: u32,
+) Abort!?StoreSite {
+    let _ = summarize_in(k, c, ts, ds)?
+    let pid = *(c.params(&k.f).get(param as usize) ?? return Ok(None))
+    let lid = *(k.ext_loan.get(&pid) ?? return Ok(None))
+    var h = List(u64).init(k.alloc)
+    defer h.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let before = holds_loan(h.as_slice(), SINK, lid)
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+            if before or not holds_loan(h.as_slice(), SINK, lid) { continue }
+            let span = linearity.inst_span(&inst) ?? continue
+            let passed_to = match inst {
+                Inst.Call(call) => match call.callee {
+                    Callee.Fn(callee) => match c.func(callee) {
+                        Some(cf) => Some(cf.name),
+                        None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+            return Ok(Some(StoreSite { span: span, passed_to: passed_to }))
+        }
     }
     Ok(None)
 }
