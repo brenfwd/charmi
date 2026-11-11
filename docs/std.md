@@ -935,7 +935,7 @@ pub fn main(env: Env) !void {
 * Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
   `Argv` given to `try_parse`.  Nothing is allocated.
 * Not yet (D-1806): `List(T)` for repeated
-  options, `Duration` / `ByteSize` values, a config file and `--print-config`, man pages and shell completions,
+  options, `ByteSize` values, a config file and `--print-config`, man pages and shell completions,
   bundled short switches (`-abc`).
 
 ## Portability (phase 6h)
