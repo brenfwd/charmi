@@ -1,0 +1,1289 @@
+// emit: one Charmi module per .proto file.
+//
+// Per message: a `linear struct` with one owned field per proto field (scalars as
+// Charmi integers and floats, `string` as `String`, `bytes` as `List(u8)`, `repeated`
+// as `List(T)`, `map<K, V>` as `Map(K, V)`, a message as `?M` (`?Box(M)` when it
+// contains itself), `optional` as `?T`, a oneof as `?` of an enum), the fields the
+// schema does not know (`unknown`), and `init`, `deinit`, setters, `decode`,
+// `decode_from`, `encode`, `write`, `merge_from` and `field_name`.  Per enum: a Charmi
+// enum plus `Unrecognized(i32)` (proto3 enums are open), `from_i32`, `to_i32`,
+// `proto_name`.  Nested messages and enums are declarations inside their message
+// (`Person.PhoneNumber`).  The output depends only on the input.
+
+import check
+import schema
+import schema.Fail
+import schema.Field
+import schema.Label
+import schema.Scalar
+import schema.Schema
+import schema.Text
+import schema.Type
+import std.collections.List
+import std.str.String
+import std.str.fmt
+
+/// What the command line chose.
+pub const Options = struct {
+    /// The module path the generated modules live under (`pb` for `src/pb/`; "" for
+    /// the package root).
+    pub module: []u8,
+    /// The runtime package's name.
+    pub runtime: []u8,
+}
+
+// -- text -------------------------------------------------------------------------
+
+fn put(out: &mut String, text: []u8) Fail!void { fmt("{}", text).append_to(out).map_err(schema.oom) }
+
+fn indent(out: &mut String, depth: u32) Fail!void {
+    for _ in 0..depth { put(out, "    ")? }
+    Ok()
+}
+
+// One line at `depth`.
+fn line(out: &mut String, depth: u32, text: []u8) Fail!void {
+    indent(out, depth)?
+    put(out, text)?
+    put(out, "\n")
+}
+
+// `text` as `///` lines.
+fn doc(out: &mut String, depth: u32, text: []u8) Fail!void {
+    if text.len == 0 { return Ok() }
+    var start: usize = 0
+    for (i, c) in text.enumerate() {
+        if c == b'\n' {
+            doc_line(out, depth, text.slice(start, i) ?? "")?
+            start = i +% 1
+        }
+    }
+    doc_line(out, depth, text.slice(start, text.len) ?? "")
+}
+
+fn doc_line(out: &mut String, depth: u32, piece: []u8) Fail!void {
+    indent(out, depth)?
+    if piece.len == 0 { return put(out, "///\n") }
+    fmt("/// {}\n", piece).append_to(out).map_err(schema.oom)
+}
+
+// -- types ------------------------------------------------------------------------
+
+/// How a field is held, which decides every piece of code for it.
+const Shape = enum {
+    /// A value with no presence (proto3 implicit, or proto2 `required`).
+    Plain,
+    /// `optional`: `?T`.
+    Opt,
+    /// A singular message: `?M`.
+    Msg,
+    /// A singular message of a type that contains this one: `?Box(M)`.
+    Boxed,
+    List,
+    Map,
+    /// A member of the oneof with this index.
+    Member(u32),
+}
+
+fn shape(f: &Field) Shape {
+    if f.oneof is Some(o) { return .Member(o) }
+    if f.key is Some(_) { return .Map }
+    if f.label is .Repeated { return .List }
+    if f.ty is .Message(_) { return if f.boxed { Shape.Boxed } else { Shape.Msg } }
+    if f.label is .Optional { return .Opt }
+    Shape.Plain
+}
+
+/// What a field's values are.
+const Cat = enum { Num, Text, Bytes, Message }
+
+fn cat(f: &Field) Cat {
+    match f.ty {
+        .Scalar(.String) => .Text,
+        .Scalar(.Bytes) => .Bytes,
+        .Message(_) => .Message,
+        _ => .Num,
+    }
+}
+
+fn scalar_type(sc: Scalar) []u8 {
+    match sc {
+        .Double => "f64",
+        .Float => "f32",
+        .Int32 | .SInt32 | .SFixed32 => "i32",
+        .Int64 | .SInt64 | .SFixed64 => "i64",
+        .UInt32 | .Fixed32 => "u32",
+        .UInt64 | .Fixed64 => "u64",
+        .Bool => "bool",
+        .String => "String",
+        .Bytes => "List(u8)",
+    }
+}
+
+fn scalar_kind(sc: Scalar) []u8 {
+    match sc {
+        .Double => "wire.Double",
+        .Float => "wire.Float",
+        .Int32 => "wire.Int32",
+        .SInt32 => "wire.SInt32",
+        .SFixed32 => "wire.SFixed32",
+        .Int64 => "wire.Int64",
+        .SInt64 => "wire.SInt64",
+        .SFixed64 => "wire.SFixed64",
+        .UInt32 => "wire.UInt32",
+        .Fixed32 => "wire.Fixed32",
+        .UInt64 => "wire.UInt64",
+        .Fixed64 => "wire.Fixed64",
+        .Bool => "wire.Bool",
+        .String | .Bytes => "",
+    }
+}
+
+fn scalar_zero(sc: Scalar) []u8 {
+    match sc {
+        .Double | .Float => "0.0",
+        .Bool => "false",
+        _ => "0",
+    }
+}
+
+// The Charmi path of a message or enum, qualified by its module when it is in
+// another file.
+fn type_path(out: &mut String, s: &Schema, file: u32, ty: Type) Fail!void {
+    let (f, path) = match ty {
+        .Message(m) => match s.messages.get(m as usize) {
+            Some(r) => (r.file, r.path),
+            None => return Err(.Invalid),
+        },
+        .Enum(e) => match s.enums.get(e as usize) {
+            Some(r) => (r.file, r.path),
+            None => return Err(.Invalid),
+        },
+        _ => return Err(.Invalid),
+    }
+    if f != file {
+        let other = s.files.get(f as usize) ?? return Err(.Invalid)
+        put(out, s.get(other.stem))?
+        put(out, ".")?
+    }
+    put(out, s.get(path))
+}
+
+// The element type: `i32`, `String`, `Person.PhoneNumber`, ...
+fn base(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match f.ty {
+        .Scalar(sc) => put(out, scalar_type(sc)),
+        _ => type_path(out, s, file, f.ty),
+    }
+}
+
+// The kind for `wire.Reader.read` / `Writer.put`: `wire.Int32`, `wire.Enum(E)`.
+fn kind(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match f.ty {
+        .Scalar(sc) => put(out, scalar_kind(sc)),
+        .Enum(_) => {
+            put(out, "wire.Enum(")?
+            type_path(out, s, file, f.ty)?
+            put(out, ")")
+        },
+        _ => Err(.Invalid),
+    }
+}
+
+// The map codecs: `wire.Text`, `wire.Scalar(wire.Int32)`, `wire.Msg(M)`, ...
+fn key_codec(out: &mut String, sc: Scalar) Fail!void {
+    if sc is .String { return put(out, "wire.Text") }
+    put(out, "wire.Scalar(")?
+    put(out, scalar_kind(sc))?
+    put(out, ")")
+}
+
+fn value_codec(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match cat(f) {
+        .Text => put(out, "wire.Text"),
+        .Bytes => put(out, "wire.Bytes"),
+        .Message => {
+            put(out, "wire.Msg(")?
+            base(out, s, file, f)?
+            put(out, ")")
+        },
+        .Num => {
+            put(out, "wire.Scalar(")?
+            kind(out, s, file, f)?
+            put(out, ")")
+        },
+    }
+}
+
+// The struct field's type.
+fn field_type(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match shape(f) {
+        .Plain => base(out, s, file, f),
+        .Opt | .Msg => {
+            put(out, "?")?
+            base(out, s, file, f)
+        },
+        .Boxed => {
+            put(out, "?Box(")?
+            base(out, s, file, f)?
+            put(out, ")")
+        },
+        .List => {
+            put(out, "List(")?
+            base(out, s, file, f)?
+            put(out, ")")
+        },
+        .Map => {
+            put(out, "Map(")?
+            put(out, scalar_type(f.key ?? .Int32))?
+            put(out, ", ")?
+            base(out, s, file, f)?
+            put(out, ")")
+        },
+        .Member(_) => Err(.Invalid),
+    }
+}
+
+// The value `init` gives the field.
+fn default_value(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match shape(f) {
+        .Plain => match f.ty {
+            .Scalar(.String) => put(out, "String.new(alloc)"),
+            .Scalar(.Bytes) => put(out, "List(u8).init(alloc)"),
+            .Scalar(sc) => put(out, scalar_zero(sc)),
+            .Enum(e) => {
+                type_path(out, s, file, f.ty)?
+                put(out, ".")?
+                put(out, s.get(first_variant(s, e)))
+            },
+            _ => Err(.Invalid),
+        },
+        .Opt | .Msg | .Boxed | .Member(_) => put(out, "None"),
+        .List | .Map => {
+            field_type(out, s, file, f)?
+            put(out, ".init(alloc)")
+        },
+    }
+}
+
+fn first_variant(s: &Schema, en: u32) Text {
+    for v in s.values.iter() { if v.en == en and not v.alias { return v.variant } }
+    Text.EMPTY
+}
+
+// The path of oneof `o`'s enum: `Person.Contact`.
+fn oneof_path(out: &mut String, s: &Schema, o: u32) Fail!void {
+    let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
+    let m = s.messages.get(one.msg as usize) ?? return Err(.Invalid)
+    put(out, s.get(m.path))?
+    put(out, ".")?
+    put(out, s.get(one.ident))
+}
+
+// A oneof's field name in the struct (the proto name, `_` after a keyword).
+fn oneof_field(out: &mut String, s: &Schema, o: u32) Fail!void {
+    let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
+    put(out, s.get(one.name))?
+    if check.taken(s.get(one.name)) { put(out, "_")? }
+    Ok()
+}
+
+// Whether `f` is a member of oneof `o`.
+fn member_of(f: &Field, o: u32) bool {
+    match f.oneof {
+        Some(x) => x == o,
+        None => false,
+    }
+}
+
+// Whether a oneof holds anything linear (then its enum gets `deinit`).
+fn oneof_linear(s: &Schema, o: u32) bool {
+    for f in s.fields.iter() {
+        if member_of(f, o) and not (cat(f) is .Num) { return true }
+    }
+    false
+}
+
+// The oneof variant of a member: `email` -> `Email`.
+fn variant(out: &mut String, s: &Schema, f: &Field) Fail!void {
+    var buf = List(u8).init(s.files.alloc)
+    errdefer buf.deinit()
+    check.pascal(s.get(f.name), &mut buf).map_err(schema.oom)?
+    let r = put(out, buf.as_slice())
+    buf.deinit()
+    r
+}
+
+// A member's payload type: `String`, `i32`, `Box(Tree)`, ...
+fn payload_type(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    if f.boxed {
+        put(out, "Box(")?
+        base(out, s, file, f)?
+        return put(out, ")")
+    }
+    base(out, s, file, f)
+}
+
+// -- files ------------------------------------------------------------------------
+
+/// What a file's generated code imports beyond the runtime.
+const Uses = struct {
+    string: bool,
+    map: bool,
+    boxed: bool,
+    setters_fail: bool,
+}
+
+fn uses_of(s: &Schema, file: u32) Uses {
+    var u = Uses { string: false, map: false, boxed: false, setters_fail: false }
+    for f in s.fields.iter() {
+        let m = s.messages.get(f.msg as usize) ?? continue
+        if m.file != file { continue }
+        let c = cat(f)
+        let sh = shape(f)
+        if c is .Text { u.string = true }
+        if sh is .Map { u.map = true }
+        if f.boxed { u.boxed = true }
+        if not (sh is .List) and not (sh is .Map) and (c is .Text or c is .Bytes or f.boxed) { u.setters_fail = true }
+    }
+    u
+}
+
+/// The generated module for file `file`.
+pub fn emit_file(out: &mut String, s: &Schema, file: u32, opt: &Options) Fail!void {
+    let fr = s.files.get(file as usize) ?? return Err(.Invalid)
+    let path = s.get(fr.path)
+    let syntax = if fr.syntax is .Proto2 { "proto2" } else { "proto3" }
+    fmt("// Code generated by protoc-gen-charmi from {}; DO NOT EDIT.\n", path).append_to(out).map_err(schema.oom)?
+    if fr.package_.is_empty() {
+        fmt("// Syntax {}, no package.\n", syntax).append_to(out).map_err(schema.oom)?
+    } else {
+        fmt("// Syntax {}, package {}.\n", syntax, s.get(fr.package_)).append_to(out).map_err(schema.oom)?
+    }
+    line(out, 0, "")?
+    var has_messages = false
+    for m in s.messages.iter() { if m.file == file { has_messages = true } }
+    // Imports, sorted.
+    var imports = List(String).init(s.files.alloc)
+    errdefer imports.deinit()
+    if has_messages {
+        let u = uses_of(s, file)
+        let runtime_names: [3][]u8 = ["errors.DecodeError", "errors.EncodeError", "wire"]
+        for name in runtime_names {
+            imports.push(fmt("import {}.{}", opt.runtime, name).to_string(s.files.alloc).map_err(schema.oom)?).map_err(schema.oom)?
+        }
+        let std_names: [8][]u8 = [
+            "std.collections.List",
+            if u.map { "std.collections.Map" } else { "" },
+            if u.setters_fail { "std.mem.AllocError" } else { "" },
+            "std.mem.Allocator",
+            if u.boxed { "std.mem.Box" } else { "" },
+            if u.string { "std.str.Str" } else { "" },
+            if u.string { "std.str.String" } else { "" },
+            "",
+        ]
+        for name in std_names {
+            if name.len > 0 { imports.push(fmt("import {}", name).to_string(s.files.alloc).map_err(schema.oom)?).map_err(schema.oom)? }
+        }
+    }
+    for (i, other) in s.files.as_slice().enumerate() {
+        let o = i.truncate(u32)
+        if o == file or not refers_to(s, file, o) { continue }
+        let line_text = if opt.module.len == 0 {
+            fmt("import {}", s.get(other.stem)).to_string(s.files.alloc)
+        } else {
+            fmt("import {}.{}", opt.module, s.get(other.stem)).to_string(s.files.alloc)
+        }
+        imports.push(line_text.map_err(schema.oom)?).map_err(schema.oom)?
+    }
+    imports.sort().map_err(schema.oom)?
+    for imp in imports.iter() {
+        put(out, imp.as_bytes())?
+        put(out, "\n")?
+    }
+    imports.deinit()
+    // Top-level enums, then messages, in the order of the file.
+    for (i, e) in s.enums.as_slice().enumerate() {
+        if e.file == file and e.parent is None {
+            line(out, 0, "")?
+            emit_enum(out, s, i.truncate(u32), 0)?
+        }
+    }
+    for (i, m) in s.messages.as_slice().enumerate() {
+        if m.file == file and m.parent is None {
+            line(out, 0, "")?
+            emit_message(out, s, file, i.truncate(u32), 0)?
+        }
+    }
+    // Last line: generated code is not reformatted (charmc fmt cannot be run as a library).
+    line(out, 0, "")?
+    line(out, 0, "// fmt: ignore-file")
+}
+
+// Whether `file` uses a type declared in `other`.
+fn refers_to(s: &Schema, file: u32, other: u32) bool {
+    for f in s.fields.iter() {
+        let m = s.messages.get(f.msg as usize) ?? continue
+        if m.file != file { continue }
+        let target = match f.ty {
+            .Message(t) => s.messages.get(t as usize) ?? continue,
+            _ => continue,
+        }
+        if target.file == other { return true }
+    }
+    for f in s.fields.iter() {
+        let m = s.messages.get(f.msg as usize) ?? continue
+        if m.file != file { continue }
+        let target = match f.ty {
+            .Enum(t) => s.enums.get(t as usize) ?? continue,
+            _ => continue,
+        }
+        if target.file == other { return true }
+    }
+    false
+}
+
+// -- enums ------------------------------------------------------------------------
+
+fn emit_enum(out: &mut String, s: &Schema, en: u32, d: u32) Fail!void {
+    let e = s.enums.get(en as usize) ?? return Err(.Invalid)
+    doc(out, d, s.get(e.doc))?
+    indent(out, d)?
+    fmt("pub const {} = enum {{\n", s.get(e.name)).append_to(out).map_err(schema.oom)?
+    for v in s.values.iter() {
+        if v.en != en or v.alias { continue }
+        doc(out, d +% 1, s.get(v.doc))?
+        indent(out, d +% 1)?
+        fmt("{},\n", s.get(v.variant)).append_to(out).map_err(schema.oom)?
+    }
+    line(out, d +% 1, "/// A number this schema does not name, kept so that it is encoded back unchanged.")?
+    line(out, d +% 1, "Unrecognized(i32),")?
+    line(out, 0, "")?
+    line(out, d +% 1, "/// The variant for the wire value `v`.")?
+    line(out, d +% 1, "pub fn from_i32(v: i32) Self {")?
+    line(out, d +% 2, "match v {")?
+    for v in s.values.iter() {
+        if v.en != en or v.alias { continue }
+        indent(out, d +% 3)?
+        fmt("{} => .{},\n", v.number, s.get(v.variant)).append_to(out).map_err(schema.oom)?
+    }
+    line(out, d +% 3, "_ => .Unrecognized(v),")?
+    line(out, d +% 2, "}")?
+    line(out, d +% 1, "}")?
+    line(out, 0, "")?
+    line(out, d +% 1, "/// The wire value.")?
+    line(out, d +% 1, "pub fn to_i32(self: &Self) i32 {")?
+    line(out, d +% 2, "match *self {")?
+    for v in s.values.iter() {
+        if v.en != en or v.alias { continue }
+        indent(out, d +% 3)?
+        fmt(".{} => {},\n", s.get(v.variant), v.number).append_to(out).map_err(schema.oom)?
+    }
+    line(out, d +% 3, ".Unrecognized(v) => v,")?
+    line(out, d +% 2, "}")?
+    line(out, d +% 1, "}")?
+    line(out, 0, "")?
+    line(out, d +% 1, "/// The value's name in the .proto file (\"\" for `Unrecognized`).")?
+    line(out, d +% 1, "pub fn proto_name(self: &Self) []u8 {")?
+    line(out, d +% 2, "match *self {")?
+    for v in s.values.iter() {
+        if v.en != en or v.alias { continue }
+        indent(out, d +% 3)?
+        fmt(".{} => \"{}\",\n", s.get(v.variant), s.get(v.name)).append_to(out).map_err(schema.oom)?
+    }
+    line(out, d +% 3, ".Unrecognized(_) => \"\",")?
+    line(out, d +% 2, "}")?
+    line(out, d +% 1, "}")?
+    line(out, d, "}")
+}
+
+// -- messages ---------------------------------------------------------------------
+
+/// The fields of a message, in field-number order (the order they are encoded in).
+const ByNumber = struct {
+    number: u32,
+    index: u32,
+    pub fn less(self: &Self, other: &Self) bool { self.number < other.number }
+}
+
+@recursive(max_depth = 32)
+fn emit_message(out: &mut String, s: &Schema, file: u32, id: u32, d: u32) Fail!void {
+    let m = s.messages.get(id as usize) ?? return Err(.Invalid)
+    let path = s.get(m.path)
+    let full = s.get(m.full)
+    doc(out, d, s.get(m.doc))?
+    indent(out, d)?
+    fmt("pub const {} = linear struct {{\n", s.get(m.name)).append_to(out).map_err(schema.oom)?
+    let d1 = d +% 1
+    let d2 = d +% 2
+    let d3 = d +% 3
+    let d4 = d +% 4
+    // Fields, in declaration order; a oneof where its first member is.
+    for f in s.fields.iter() {
+        if f.msg != id { continue }
+        if f.oneof is Some(o) {
+            if not first_member(s, f) { continue }
+            let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
+            doc(out, d1, s.get(one.doc))?
+            indent(out, d1)?
+            put(out, "pub ")?
+            oneof_field(out, s, o)?
+            put(out, ": ?")?
+            oneof_path(out, s, o)?
+            put(out, ",\n")?
+            continue
+        }
+        doc(out, d1, s.get(f.doc))?
+        indent(out, d1)?
+        fmt("pub {}: ", s.get(f.ident)).append_to(out).map_err(schema.oom)?
+        field_type(out, s, file, f)?
+        put(out, ",\n")?
+    }
+    line(out, d1, "/// Fields this schema does not declare, as their wire bytes; `encode` writes them back.")?
+    line(out, d1, "pub unknown: List(u8),")?
+    line(out, 0, "")?
+    line(out, d1, "pub const DISPOSABLE = true")?
+    // Nested enums, messages and oneof enums.
+    for (i, e) in s.enums.as_slice().enumerate() {
+        if e.parent is Some(p) and p == id {
+            line(out, 0, "")?
+            emit_enum(out, s, i.truncate(u32), d1)?
+        }
+    }
+    for (i, n) in s.messages.as_slice().enumerate() {
+        if n.parent is Some(p) and p == id {
+            line(out, 0, "")?
+            emit_message(out, s, file, i.truncate(u32), d1)?
+        }
+    }
+    for (i, one) in s.oneofs.as_slice().enumerate() {
+        if one.msg != id { continue }
+        let o = i.truncate(u32)
+        line(out, 0, "")?
+        doc(out, d1, s.get(one.doc))?
+        indent(out, d1)?
+        fmt("pub const {} = enum {{\n", s.get(one.ident)).append_to(out).map_err(schema.oom)?
+        for f in s.fields.iter() {
+            if not member_of(f, o) { continue }
+            doc(out, d2, s.get(f.doc))?
+            indent(out, d2)?
+            variant(out, s, f)?
+            put(out, "(")?
+            payload_type(out, s, file, f)?
+            put(out, "),\n")?
+        }
+        if oneof_linear(s, o) {
+            line(out, 0, "")?
+            line(out, d2, "pub const DISPOSABLE = true")?
+            line(out, 0, "")?
+            line(out, d2, "pub fn deinit(self: Self) void {")?
+            line(out, d3, "match self {")?
+            for f in s.fields.iter() {
+                if not member_of(f, o) { continue }
+                indent(out, d4)?
+                put(out, ".")?
+                variant(out, s, f)?
+                if cat(f) is .Num { put(out, "(_) => {},\n")? } else { put(out, "(v) => v.deinit(),\n")? }
+            }
+            line(out, d3, "}")?
+            line(out, d2, "}")?
+        }
+        line(out, d1, "}")?
+    }
+    // The fields in number order.
+    var order = List(ByNumber).init(s.files.alloc)
+    errdefer order.deinit()
+    for (i, f) in s.fields.as_slice().enumerate() {
+        if f.msg == id { order.push(ByNumber { number: f.number, index: i.truncate(u32) }).map_err(schema.oom)? }
+    }
+    order.sort().map_err(schema.oom)?
+    let ctx = Ctx { file, id, path, full, recursive: m.recursive }
+    emit_init(out, s, &ctx, d1)?
+    emit_deinit(out, s, &ctx, d1)?
+    emit_setters(out, s, &ctx, d1)?
+    emit_decode(out, s, &ctx, d1)?
+    emit_encode(out, s, &ctx, order.as_slice(), d1)?
+    emit_merge(out, s, &ctx, d1)?
+    emit_field_name(out, s, &ctx, order.as_slice(), d1)?
+    order.deinit()
+    line(out, d, "}")
+}
+
+/// The message being emitted.
+const Ctx = struct {
+    file: u32,
+    id: u32,
+    /// The Charmi path (`Person.PhoneNumber`).
+    path: []u8,
+    /// The proto name (`tutorial.Person.PhoneNumber`).
+    full: []u8,
+    recursive: bool,
+}
+
+fn first_member(s: &Schema, f: &Field) bool {
+    let o = f.oneof ?? return false
+    for g in s.fields.iter() {
+        if g.oneof is Some(x) and x == o { return g.number == f.number }
+    }
+    false
+}
+
+// Every struct field, with what releasing it takes: `.deinit()`, `wire.drop(T, ..)`
+// or nothing.  Calls `each(out, name, how)`.
+const Release = enum { Nothing, Deinit, Drop }
+
+fn release_of(s: &Schema, f: &Field) Release {
+    match shape(f) {
+        .Plain => if cat(f) is .Num { Release.Nothing } else { Release.Deinit },
+        .Opt => if cat(f) is .Num { Release.Nothing } else { Release.Drop },
+        .Msg | .Boxed => .Drop,
+        .List | .Map => .Deinit,
+        .Member(o) => if oneof_linear(s, o) { Release.Drop } else { Release.Nothing },
+    }
+}
+
+// The type `wire.drop` needs for a field: `String`, `Box(T)`, the oneof's enum, ...
+fn drop_type(out: &mut String, s: &Schema, file: u32, f: &Field) Fail!void {
+    match shape(f) {
+        .Boxed => {
+            put(out, "Box(")?
+            base(out, s, file, f)?
+            put(out, ")")
+        },
+        .Member(o) => oneof_path(out, s, o),
+        _ => base(out, s, file, f),
+    }
+}
+
+// The struct's field name for `f` (its oneof's for a member).
+fn field_name_of(out: &mut String, s: &Schema, f: &Field) Fail!void {
+    match f.oneof {
+        Some(o) => oneof_field(out, s, o),
+        None => put(out, s.get(f.ident)),
+    }
+}
+
+fn emit_init(out: &mut String, s: &Schema, c: &Ctx, d: u32) Fail!void {
+    line(out, 0, "")?
+    indent(out, d)?
+    fmt("/// An empty `{}`: every field its default.\n", c.full).append_to(out).map_err(schema.oom)?
+    line(out, d, "pub fn init(alloc: Allocator) Self {")?
+    line(out, d +% 1, "Self {")?
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        if f.oneof is Some(_) and not first_member(s, f) { continue }
+        indent(out, d +% 2)?
+        field_name_of(out, s, f)?
+        put(out, ": ")?
+        default_value(out, s, c.file, f)?
+        put(out, ",\n")?
+    }
+    line(out, d +% 2, "unknown: List(u8).init(alloc),")?
+    line(out, d +% 1, "}")?
+    line(out, d, "}")
+}
+
+// `let P { a, b: _, .. } = self`: the destructuring of every field (`skip_free`: free
+// fields are not bound).
+fn destructure(out: &mut String, s: &Schema, c: &Ctx, d: u32, what: []u8, skip_free: bool) Fail!void {
+    indent(out, d)?
+    fmt("let {} {{ ", c.path).append_to(out).map_err(schema.oom)?
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        if f.oneof is Some(_) and not first_member(s, f) { continue }
+        field_name_of(out, s, f)?
+        if skip_free and release_of(s, f) is .Nothing { put(out, ": _")? }
+        put(out, ", ")?
+    }
+    fmt("unknown }} = {}\n", what).append_to(out).map_err(schema.oom)
+}
+
+fn emit_deinit(out: &mut String, s: &Schema, c: &Ctx, d: u32) Fail!void {
+    line(out, 0, "")?
+    line(out, d, "/// Releases the message and everything it owns.")?
+    line(out, d, "pub fn deinit(self: Self) void {")?
+    destructure(out, s, c, d +% 1, "self", true)?
+    var body = d +% 1
+    if c.recursive {
+        line(out, body, "// SAFETY: a message that contains itself is released recursively; the depth is the")?
+        line(out, body, "// value's nesting depth, which the decoder bounds by its depth limit (wire.Limits).")?
+        line(out, body, "unsafe {")?
+        body = body +% 1
+    }
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        if f.oneof is Some(_) and not first_member(s, f) { continue }
+        match release_of(s, f) {
+            .Nothing => {},
+            .Deinit => {
+                indent(out, body)?
+                field_name_of(out, s, f)?
+                put(out, ".deinit()\n")?
+            },
+            .Drop => {
+                indent(out, body)?
+                put(out, "wire.drop(")?
+                drop_type(out, s, c.file, f)?
+                put(out, ", ")?
+                field_name_of(out, s, f)?
+                put(out, ")\n")?
+            },
+        }
+    }
+    line(out, body, "unknown.deinit()")?
+    if c.recursive { line(out, d +% 1, "}")? }
+    line(out, d, "}")
+}
+
+fn emit_setters(out: &mut String, s: &Schema, c: &Ctx, d: u32) Fail!void {
+    let d1 = d +% 1
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        let name = s.get(f.ident)
+        line(out, 0, "")?
+        match shape(f) {
+            .Plain | .Opt => {
+                let opt = shape(f) is .Opt
+                indent(out, d)?
+                fmt("/// Sets `{}`.\n", s.get(f.name)).append_to(out).map_err(schema.oom)?
+                indent(out, d)?
+                match cat(f) {
+                    .Num => {
+                        fmt("pub fn set_{}(self: &mut Self, v: ", name).append_to(out).map_err(schema.oom)?
+                        base(out, s, c.file, f)?
+                        put(out, ") void {\n")?
+                        indent(out, d1)?
+                        if opt { fmt("self.{} = Some(v)\n", name).append_to(out).map_err(schema.oom)? } else { fmt("self.{} = v\n", name).append_to(out).map_err(schema.oom)? }
+                    },
+                    .Text => {
+                        fmt("pub fn set_{}(self: &mut Self, v: Str) AllocError!void {{\n", name).append_to(out).map_err(schema.oom)?
+                        if opt {
+                            line(out, d1, "let s = String.from(self.unknown.alloc, v)?")?
+                            indent(out, d1)?
+                            fmt("wire.set(String, &mut self.{}, s)\n", name).append_to(out).map_err(schema.oom)?
+                            line(out, d1, "Ok()")?
+                        } else {
+                            indent(out, d1)?
+                            fmt("self.{}.clear()\n", name).append_to(out).map_err(schema.oom)?
+                            indent(out, d1)?
+                            fmt("self.{}.push_str(v)\n", name).append_to(out).map_err(schema.oom)?
+                        }
+                    },
+                    .Bytes => {
+                        fmt("pub fn set_{}(self: &mut Self, v: []u8) AllocError!void {{\n", name).append_to(out).map_err(schema.oom)?
+                        if opt {
+                            line(out, d1, "let b = List(u8).from_slice(self.unknown.alloc, v)?")?
+                            indent(out, d1)?
+                            fmt("wire.set(List(u8), &mut self.{}, b)\n", name).append_to(out).map_err(schema.oom)?
+                            line(out, d1, "Ok()")?
+                        } else {
+                            indent(out, d1)?
+                            fmt("self.{}.clear()\n", name).append_to(out).map_err(schema.oom)?
+                            indent(out, d1)?
+                            fmt("self.{}.extend_from_slice(v)\n", name).append_to(out).map_err(schema.oom)?
+                        }
+                    },
+                    .Message => return Err(.Invalid),
+                }
+                line(out, d, "}")?
+                if opt { emit_clear(out, s, c, f, d)? }
+            },
+            .Msg | .Boxed => {
+                indent(out, d)?
+                fmt("/// Sets `{}`.\n", s.get(f.name)).append_to(out).map_err(schema.oom)?
+                indent(out, d)?
+                fmt("pub fn set_{}(self: &mut Self, v: ", name).append_to(out).map_err(schema.oom)?
+                base(out, s, c.file, f)?
+                if f.boxed {
+                    put(out, ") AllocError!void {\n")?
+                    indent(out, d1)?
+                    put(out, "let b = Box(")?
+                    base(out, s, c.file, f)?
+                    put(out, ").new(self.unknown.alloc, v)?\n")?
+                    indent(out, d1)?
+                    put(out, "wire.set(Box(")?
+                    base(out, s, c.file, f)?
+                    fmt("), &mut self.{}, b)\n", name).append_to(out).map_err(schema.oom)?
+                    line(out, d1, "Ok()")?
+                } else {
+                    put(out, ") void {\n")?
+                    indent(out, d1)?
+                    put(out, "wire.set(")?
+                    base(out, s, c.file, f)?
+                    fmt(", &mut self.{}, v)\n", name).append_to(out).map_err(schema.oom)?
+                }
+                line(out, d, "}")?
+                emit_clear(out, s, c, f, d)?
+            },
+            .List | .Map => {
+                indent(out, d)?
+                fmt("/// `{}`, to add to or change.\n", s.get(f.name)).append_to(out).map_err(schema.oom)?
+                indent(out, d)?
+                fmt("pub fn {}_mut(self: &mut Self) &mut ", name).append_to(out).map_err(schema.oom)?
+                field_type(out, s, c.file, f)?
+                fmt(" {{ &mut self.{} }}\n", name).append_to(out).map_err(schema.oom)?
+            },
+            .Member(o) => {
+                indent(out, d)?
+                fmt("/// Sets the oneof to `{}`.\n", s.get(f.name)).append_to(out).map_err(schema.oom)?
+                indent(out, d)?
+                fmt("pub fn set_{}(self: &mut Self, v: ", name).append_to(out).map_err(schema.oom)?
+                match cat(f) {
+                    .Text => put(out, "Str")?,
+                    .Bytes => put(out, "[]u8")?,
+                    _ => base(out, s, c.file, f)?,
+                }
+                let fails = not (cat(f) is .Num) and not (cat(f) is .Message and not f.boxed)
+                if fails { put(out, ") AllocError!void {\n")? } else { put(out, ") void {\n")? }
+                indent(out, d1)?
+                put(out, "let x = ")?
+                match cat(f) {
+                    .Text => put(out, "String.from(self.unknown.alloc, v)?")?,
+                    .Bytes => put(out, "List(u8).from_slice(self.unknown.alloc, v)?")?,
+                    .Message => {
+                        if f.boxed {
+                            put(out, "Box(")?
+                            base(out, s, c.file, f)?
+                            put(out, ").new(self.unknown.alloc, v)?")?
+                        } else {
+                            put(out, "v")?
+                        }
+                    },
+                    .Num => put(out, "v")?,
+                }
+                put(out, "\n")?
+                indent(out, d1)?
+                put(out, "wire.set(")?
+                oneof_path(out, s, o)?
+                put(out, ", &mut self.")?
+                oneof_field(out, s, o)?
+                put(out, ", ")?
+                oneof_path(out, s, o)?
+                put(out, ".")?
+                variant(out, s, f)?
+                put(out, "(x))\n")?
+                if fails { line(out, d1, "Ok()")? }
+                line(out, d, "}")?
+                if first_member(s, f) {
+                    line(out, 0, "")?
+                    indent(out, d)?
+                    let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
+                    fmt("/// Unsets the oneof `{}`.\n", s.get(one.name)).append_to(out).map_err(schema.oom)?
+                    indent(out, d)?
+                    put(out, "pub fn clear_")?
+                    oneof_field(out, s, o)?
+                    put(out, "(self: &mut Self) void { wire.clear(")?
+                    oneof_path(out, s, o)?
+                    put(out, ", &mut self.")?
+                    oneof_field(out, s, o)?
+                    put(out, ") }\n")?
+                }
+            },
+        }
+    }
+    Ok()
+}
+
+fn emit_clear(out: &mut String, s: &Schema, c: &Ctx, f: &Field, d: u32) Fail!void {
+    line(out, 0, "")?
+    indent(out, d)?
+    fmt("/// Unsets `{}`.\n", s.get(f.name)).append_to(out).map_err(schema.oom)?
+    indent(out, d)?
+    fmt("pub fn clear_{}(self: &mut Self) void {{ wire.clear(", s.get(f.ident)).append_to(out).map_err(schema.oom)?
+    drop_type(out, s, c.file, f)?
+    fmt(", &mut self.{}) }}\n", s.get(f.ident)).append_to(out).map_err(schema.oom)
+}
+
+fn emit_decode(out: &mut String, s: &Schema, c: &Ctx, d: u32) Fail!void {
+    let d1 = d +% 1
+    let d2 = d +% 2
+    let d3 = d +% 3
+    let d4 = d +% 4
+    line(out, 0, "")?
+    indent(out, d)?
+    fmt("/// Decodes a `{}` from `input.data`, allocating from `input.alloc`; an error names\n", c.full).append_to(out).map_err(schema.oom)?
+    line(out, d, "/// the field (`DecodeError.format`).")?
+    line(out, d, "pub fn decode(input: wire.Input) DecodeError!Self {")?
+    line(out, d1, "var r = wire.Reader.of(input)?")?
+    indent(out, d1)?
+    fmt("match {}.read(&mut r) {{\n", c.path).append_to(out).map_err(schema.oom)?
+    line(out, d2, "Ok(m) => Ok(m),")?
+    indent(out, d2)?
+    fmt("Err(e) => Err(r.locate(e, \"{}\")),\n", c.full).append_to(out).map_err(schema.oom)?
+    line(out, d1, "}")?
+    line(out, d, "}")?
+    line(out, 0, "")?
+    line(out, d, "/// Decodes the embedded message that `key` starts (`wire.Msg` and other messages call it).")?
+    line(out, d, "pub fn decode_from(r: &mut wire.Reader, key: wire.Key) DecodeError!Self {")?
+    line(out, d1, "let mark = r.enter(key)?")?
+    indent(out, d1)?
+    fmt("let m = {}.read(r)?\n", c.path).append_to(out).map_err(schema.oom)?
+    line(out, d1, "r.leave(mark)")?
+    line(out, d1, "Ok(m)")?
+    line(out, d, "}")?
+    line(out, 0, "")?
+    line(out, d, "// The fields up to the end of the reader's current message.")?
+    if c.recursive { line(out, d, "@recursive(max_depth = 128)")? }
+    line(out, d, "fn read(r: &mut wire.Reader) DecodeError!Self {")?
+    indent(out, d1)?
+    fmt("var m = {}.init(r.alloc)\n", c.path).append_to(out).map_err(schema.oom)?
+    line(out, d1, "errdefer m.deinit()")?
+    line(out, d1, "var field: u32 = 0")?
+    indent(out, d1)?
+    fmt("errdefer r.blame(field, {}.field_name(field))\n", c.path).append_to(out).map_err(schema.oom)?
+    line(out, d1, "while r.next_key()? is Some(key) {")?
+    line(out, d2, "field = key.field")?
+    line(out, d2, "match key.field {")?
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        let name = s.get(f.ident)
+        indent(out, d3)?
+        fmt("{} => ", f.number).append_to(out).map_err(schema.oom)?
+        match shape(f) {
+            .Plain | .Opt => {
+                let opt = shape(f) is .Opt
+                match cat(f) {
+                    .Num => {
+                        if opt { fmt("{{ m.{} = Some(r.read(", name).append_to(out).map_err(schema.oom)? } else { fmt("{{ m.{} = r.read(", name).append_to(out).map_err(schema.oom)? }
+                        kind(out, s, c.file, f)?
+                        if opt { put(out, ", key)?) },\n")? } else { put(out, ", key)? },\n")? }
+                    },
+                    .Text => {
+                        if opt { fmt("wire.set_opt_string(&mut m.{}, r.alloc, r.text(key)?)?,\n", name).append_to(out).map_err(schema.oom)? } else { fmt("wire.set_string(&mut m.{}, r.text(key)?)?,\n", name).append_to(out).map_err(schema.oom)? }
+                    },
+                    .Bytes => {
+                        if opt { fmt("wire.set_opt_bytes(&mut m.{}, r.alloc, r.bytes(key)?)?,\n", name).append_to(out).map_err(schema.oom)? } else { fmt("wire.set_bytes(&mut m.{}, r.bytes(key)?)?,\n", name).append_to(out).map_err(schema.oom)? }
+                    },
+                    .Message => return Err(.Invalid),
+                }
+            },
+            .Msg | .Boxed => {
+                if f.boxed { put(out, "wire.merge_boxed(")? } else { put(out, "wire.merge_message(")? }
+                base(out, s, c.file, f)?
+                fmt(", &mut m.{}, ", name).append_to(out).map_err(schema.oom)?
+                base(out, s, c.file, f)?
+                put(out, ".decode_from(r, key)?)?,\n")?
+            },
+            .List => {
+                match cat(f) {
+                    .Num => {
+                        put(out, "{\n")?
+                        indent(out, d4)?
+                        put(out, "var it = r.elements(")?
+                        kind(out, s, c.file, f)?
+                        put(out, ", key)?\n")?
+                        indent(out, d4)?
+                        fmt("while it.next()? is Some(v) {{ m.{}.push(v).map_err(wire.oom)? }}\n", name).append_to(out).map_err(schema.oom)?
+                        line(out, d3, "},")?
+                    },
+                    .Text => fmt("wire.push_string(&mut m.{}, r.text(key)?)?,\n", name).append_to(out).map_err(schema.oom)?,
+                    .Bytes => fmt("wire.push_bytes(&mut m.{}, r.bytes(key)?)?,\n", name).append_to(out).map_err(schema.oom)?,
+                    .Message => {
+                        fmt("m.{}.push(", name).append_to(out).map_err(schema.oom)?
+                        base(out, s, c.file, f)?
+                        put(out, ".decode_from(r, key)?).map_err(wire.oom)?,\n")?
+                    },
+                }
+            },
+            .Map => {
+                put(out, "{\n")?
+                indent(out, d4)?
+                put(out, "let (k, v) = r.entry(")?
+                key_codec(out, f.key ?? .Int32)?
+                put(out, ", ")?
+                value_codec(out, s, c.file, f)?
+                put(out, ", key)?\n")?
+                indent(out, d4)?
+                put(out, "wire.insert(")?
+                put(out, scalar_type(f.key ?? .Int32))?
+                put(out, ", ")?
+                base(out, s, c.file, f)?
+                fmt(", &mut m.{}, k, v)?\n", name).append_to(out).map_err(schema.oom)?
+                line(out, d3, "},")?
+            },
+            .Member(o) => {
+                put(out, "wire.set(")?
+                oneof_path(out, s, o)?
+                put(out, ", &mut m.")?
+                oneof_field(out, s, o)?
+                put(out, ", ")?
+                oneof_path(out, s, o)?
+                put(out, ".")?
+                variant(out, s, f)?
+                put(out, "(")?
+                match cat(f) {
+                    .Num => {
+                        put(out, "r.read(")?
+                        kind(out, s, c.file, f)?
+                        put(out, ", key)?")?
+                    },
+                    .Text => put(out, "wire.string_of(r.alloc, r.text(key)?)?")?,
+                    .Bytes => put(out, "wire.bytes_of(r.alloc, r.bytes(key)?)?")?,
+                    .Message => {
+                        if f.boxed {
+                            put(out, "wire.boxed(")?
+                            base(out, s, c.file, f)?
+                            put(out, ", r.alloc, ")?
+                            base(out, s, c.file, f)?
+                            put(out, ".decode_from(r, key)?)?")?
+                        } else {
+                            base(out, s, c.file, f)?
+                            put(out, ".decode_from(r, key)?")?
+                        }
+                    },
+                }
+                put(out, ")),\n")?
+            },
+        }
+    }
+    line(out, d3, "_ => m.unknown.extend_from_slice(r.skip(key)?).map_err(wire.oom)?,")?
+    line(out, d2, "}")?
+    line(out, d2, "field = 0")?
+    line(out, d1, "}")?
+    line(out, d1, "Ok(m)")?
+    line(out, d, "}")
+}
+
+fn emit_encode(out: &mut String, s: &Schema, c: &Ctx, order: []ByNumber, d: u32) Fail!void {
+    let d1 = d +% 1
+    line(out, 0, "")?
+    line(out, d, "/// The wire encoding (the fields in number order, then the unknown fields), in a list")?
+    line(out, d, "/// allocated like the message.")?
+    line(out, d, "pub fn encode(self: &Self) EncodeError!List(u8) {")?
+    line(out, d1, "var out = List(u8).init(self.unknown.alloc)")?
+    line(out, d1, "errdefer out.deinit()")?
+    line(out, d1, "var w = wire.Writer.of(&mut out)")?
+    line(out, d1, "self.write(&mut w)?")?
+    line(out, d1, "Ok(out)")?
+    line(out, d, "}")?
+    line(out, 0, "")?
+    line(out, d, "/// Writes the fields, without a length prefix (`wire.Writer.message` embeds it).")?
+    if c.recursive { line(out, d, "@recursive(max_depth = 128)")? }
+    line(out, d, "pub fn write(self: &Self, w: &mut wire.Writer) EncodeError!void {")?
+    for by in order {
+        let f = s.fields.get(by.index as usize) ?? return Err(.Invalid)
+        let name = s.get(f.ident)
+        let n = f.number
+        indent(out, d1)?
+        match shape(f) {
+            .Plain => {
+                let required = f.label is .Required
+                match cat(f) {
+                    .Num => {
+                        if required { put(out, "w.put(")? } else { put(out, "w.scalar(")? }
+                        kind(out, s, c.file, f)?
+                        fmt(", {}, self.{})?\n", n, name).append_to(out).map_err(schema.oom)?
+                    },
+                    .Text => {
+                        let call = if required { "put_bytes" } else { "bytes" }
+                        fmt("w.{}({}, self.{}.as_bytes())?\n", call, n, name).append_to(out).map_err(schema.oom)?
+                    },
+                    .Bytes => {
+                        let call = if required { "put_bytes" } else { "bytes" }
+                        fmt("w.{}({}, self.{}.as_slice())?\n", call, n, name).append_to(out).map_err(schema.oom)?
+                    },
+                    .Message => return Err(.Invalid),
+                }
+            },
+            .Opt => {
+                match cat(f) {
+                    .Num => {
+                        fmt("if self.{} is Some(v) {{ w.put(", name).append_to(out).map_err(schema.oom)?
+                        kind(out, s, c.file, f)?
+                        fmt(", {}, v)? }}\n", n).append_to(out).map_err(schema.oom)?
+                    },
+                    .Text => fmt("if &self.{} is Some(v) {{ w.put_bytes({}, v.as_bytes())? }}\n", name, n).append_to(out).map_err(schema.oom)?,
+                    .Bytes => fmt("if &self.{} is Some(v) {{ w.put_bytes({}, v.as_slice())? }}\n", name, n).append_to(out).map_err(schema.oom)?,
+                    .Message => return Err(.Invalid),
+                }
+            },
+            .Msg | .Boxed => {
+                fmt("if &self.{} is Some(v) {{ w.message(", name).append_to(out).map_err(schema.oom)?
+                base(out, s, c.file, f)?
+                if f.boxed { fmt(", {}, v.get())? }}\n", n).append_to(out).map_err(schema.oom)? } else { fmt(", {}, v)? }}\n", n).append_to(out).map_err(schema.oom)? }
+            },
+            .List => {
+                match cat(f) {
+                    .Num => {
+                        if is_packed(s, f) { put(out, "w.packed(")? } else { put(out, "w.repeated(")? }
+                        kind(out, s, c.file, f)?
+                        fmt(", {}, self.{}.as_slice())?\n", n, name).append_to(out).map_err(schema.oom)?
+                    },
+                    .Text => fmt("for v in self.{}.iter() {{ w.put_bytes({}, v.as_bytes())? }}\n", name, n).append_to(out).map_err(schema.oom)?,
+                    .Bytes => fmt("for v in self.{}.iter() {{ w.put_bytes({}, v.as_slice())? }}\n", name, n).append_to(out).map_err(schema.oom)?,
+                    .Message => {
+                        fmt("for v in self.{}.iter() {{ w.message(", name).append_to(out).map_err(schema.oom)?
+                        base(out, s, c.file, f)?
+                        fmt(", {}, v)? }}\n", n).append_to(out).map_err(schema.oom)?
+                    },
+                }
+            },
+            .Map => {
+                put(out, "w.map(")?
+                key_codec(out, f.key ?? .Int32)?
+                put(out, ", ")?
+                value_codec(out, s, c.file, f)?
+                fmt(", {}, &self.{})?\n", n, name).append_to(out).map_err(schema.oom)?
+            },
+            .Member(o) => {
+                put(out, "if &self.")?
+                oneof_field(out, s, o)?
+                put(out, " is Some(")?
+                oneof_path(out, s, o)?
+                put(out, ".")?
+                variant(out, s, f)?
+                put(out, "(v)) { ")?
+                match cat(f) {
+                    .Num => {
+                        put(out, "w.put(")?
+                        kind(out, s, c.file, f)?
+                        fmt(", {}, *v)?", n).append_to(out).map_err(schema.oom)?
+                    },
+                    .Text => fmt("w.put_bytes({}, v.as_bytes())?", n).append_to(out).map_err(schema.oom)?,
+                    .Bytes => fmt("w.put_bytes({}, v.as_slice())?", n).append_to(out).map_err(schema.oom)?,
+                    .Message => {
+                        put(out, "w.message(")?
+                        base(out, s, c.file, f)?
+                        if f.boxed { fmt(", {}, v.get())?", n).append_to(out).map_err(schema.oom)? } else { fmt(", {}, v)?", n).append_to(out).map_err(schema.oom)? }
+                    },
+                }
+                put(out, " }\n")?
+            },
+        }
+    }
+    line(out, d1, "w.raw(self.unknown.as_slice())")?
+    line(out, d, "}")
+}
+
+// proto3 packs repeated numbers unless `[packed = false]`; proto2 only with `[packed = true]`.
+fn is_packed(s: &Schema, f: &Field) bool {
+    if f.packed is Some(p) { return p }
+    let m = s.messages.get(f.msg as usize) ?? return true
+    match s.files.get(m.file as usize) {
+        Some(file) => file.syntax is .Proto3,
+        None => true,
+    }
+}
+
+fn emit_merge(out: &mut String, s: &Schema, c: &Ctx, d: u32) Fail!void {
+    let d1 = d +% 1
+    line(out, 0, "")?
+    line(out, d, "/// Merges `other` into this message (protobuf's MergeFrom): the scalars, strings and oneof")?
+    line(out, d, "/// `other` sets replace these, lists and maps are appended to, messages are merged.")?
+    line(out, d, "pub fn merge_from(self: &mut Self, other: Self) DecodeError!void {")?
+    destructure(out, s, c, d1, "other", false)?
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        if f.oneof is Some(_) and not first_member(s, f) { continue }
+        match release_of(s, f) {
+            .Nothing => {},
+            .Deinit => {
+                indent(out, d1)?
+                put(out, "errdefer ")?
+                field_name_of(out, s, f)?
+                put(out, ".deinit()\n")?
+            },
+            .Drop => {
+                indent(out, d1)?
+                put(out, "errdefer wire.drop(")?
+                drop_type(out, s, c.file, f)?
+                put(out, ", ")?
+                field_name_of(out, s, f)?
+                put(out, ")\n")?
+            },
+        }
+    }
+    line(out, d1, "errdefer unknown.deinit()")?
+    var body = d1
+    if c.recursive {
+        line(out, body, "// SAFETY: merging a message that contains itself recurses over `other`'s nesting depth,")?
+        line(out, body, "// which the decoder bounds by its depth limit (wire.Limits).")?
+        line(out, body, "unsafe {")?
+        body = body +% 1
+    }
+    for f in s.fields.iter() {
+        if f.msg != c.id { continue }
+        let name = s.get(f.ident)
+        indent(out, body)?
+        match shape(f) {
+            .Plain => {
+                match cat(f) {
+                    .Num => {
+                        if f.label is .Required {
+                            fmt("self.{} = {}\n", name, name).append_to(out).map_err(schema.oom)?
+                        } else {
+                            put(out, "if not ")?
+                            kind(out, s, c.file, f)?
+                            fmt(".is_zero({}) {{ self.{} = {} }}\n", name, name, name).append_to(out).map_err(schema.oom)?
+                        }
+                    },
+                    .Text => fmt("wire.merge_string(&mut self.{}, {})\n", name, name).append_to(out).map_err(schema.oom)?,
+                    .Bytes => fmt("wire.merge_bytes(&mut self.{}, {})\n", name, name).append_to(out).map_err(schema.oom)?,
+                    .Message => return Err(.Invalid),
+                }
+            },
+            .Opt => {
+                put(out, "wire.merge_opt(")?
+                base(out, s, c.file, f)?
+                fmt(", &mut self.{}, {})\n", name, name).append_to(out).map_err(schema.oom)?
+            },
+            .Msg => {
+                fmt("if {} is Some(v) {{ wire.merge_message(", name).append_to(out).map_err(schema.oom)?
+                base(out, s, c.file, f)?
+                fmt(", &mut self.{}, v)? }}\n", name).append_to(out).map_err(schema.oom)?
+            },
+            .Boxed => {
+                fmt("if {} is Some(v) {{ wire.merge_boxed(", name).append_to(out).map_err(schema.oom)?
+                base(out, s, c.file, f)?
+                fmt(", &mut self.{}, v.unbox())? }}\n", name).append_to(out).map_err(schema.oom)?
+            },
+            .List => {
+                put(out, "wire.append(")?
+                base(out, s, c.file, f)?
+                fmt(", &mut self.{}, {})?\n", name, name).append_to(out).map_err(schema.oom)?
+            },
+            .Map => {
+                put(out, "wire.merge_map(")?
+                put(out, scalar_type(f.key ?? .Int32))?
+                put(out, ", ")?
+                base(out, s, c.file, f)?
+                fmt(", &mut self.{}, {})?\n", name, name).append_to(out).map_err(schema.oom)?
+            },
+            .Member(o) => {
+                if not first_member(s, f) {
+                    put(out, "// (")?
+                    put(out, name)?
+                    put(out, ": merged with its oneof)\n")?
+                    continue
+                }
+                put(out, "if ")?
+                oneof_field(out, s, o)?
+                put(out, " is Some(v) { wire.set(")?
+                oneof_path(out, s, o)?
+                put(out, ", &mut self.")?
+                oneof_field(out, s, o)?
+                put(out, ", v) }\n")?
+            },
+        }
+    }
+    if c.recursive { line(out, d1, "}")? }
+    line(out, d1, "self.unknown.extend_from_slice(unknown.as_slice()).map_err(wire.oom)?")?
+    line(out, d1, "unknown.deinit()")?
+    line(out, d1, "Ok()")?
+    line(out, d, "}")
+}
+
+fn emit_field_name(out: &mut String, s: &Schema, c: &Ctx, order: []ByNumber, d: u32) Fail!void {
+    line(out, 0, "")?
+    line(out, d, "/// The name of field `number` in the .proto file (\"\" for a number it does not declare).")?
+    line(out, d, "pub fn field_name(number: u32) []u8 {")?
+    line(out, d +% 1, "match number {")?
+    for by in order {
+        let f = s.fields.get(by.index as usize) ?? return Err(.Invalid)
+        indent(out, d +% 2)?
+        fmt("{} => \"{}\",\n", f.number, s.get(f.name)).append_to(out).map_err(schema.oom)?
+    }
+    line(out, d +% 2, "_ => \"\",")?
+    line(out, d +% 1, "}")?
+    line(out, d, "}")
+}

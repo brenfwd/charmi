@@ -1,0 +1,671 @@
+// parse: a hand-written parser for .proto files (proto3, and the parts of proto2 that
+// map onto it), into the records of `schema`.
+//
+// Accepted: `syntax`, `package`, `import` (also `public` / `weak`), `option` (skipped),
+// `message` (nested), `enum` (with `allow_alias`), fields of every scalar type and of
+// message and enum types, `repeated`, `optional`, `required` (proto2), `oneof`,
+// `map<K, V>`, `reserved` numbers, ranges and names, field options (only `packed` is
+// used; `default`, `json_name`, `deprecated`, ... are skipped), `service` (skipped) and
+// `extensions` (skipped).  Rejected with a message: groups, `extend`, editions.
+//
+// `//` comments directly above a declaration become its doc comment.
+
+import schema
+import schema.Enum
+import schema.Fail
+import schema.Field
+import schema.Label
+import schema.Message
+import schema.Oneof
+import schema.Pos
+import schema.Reserved
+import schema.Schema
+import schema.Syntax
+import schema.Text
+import schema.Type
+import schema.Value
+import std.mem
+import std.str
+import std.collections.List
+
+/// The kinds of token.
+const Kind = enum { Ident, Int, Float, Str, Punct(u8), End }
+
+const Token = struct {
+    kind: Kind,
+    start: usize,
+    end: usize,
+    line: u32,
+    col: u32,
+    /// The `//` comment block right above the token (offsets; empty when none).
+    doc_start: usize,
+    doc_end: usize,
+}
+
+/// The parser's position in one file, whose text is in the schema's pool (offsets are
+/// pool offsets).  It holds no reference: each method takes the schema, so that a
+/// method call does not leave the parser borrowed by what the schema might store
+/// (the B001 cascade, phase 11m).
+const Parser = struct {
+    file: u32,
+    pos: usize,
+    end: usize,
+    line: u32,
+    col: u32,
+    tok: Token,
+    syntax: Syntax,
+
+    fn at(self: &Self) Pos { Pos { file: self.file, line: self.tok.line, col: self.tok.col } }
+
+    fn here(self: &Self) Pos { Pos { file: self.file, line: self.line, col: self.col } }
+
+    fn peek_byte(self: &Self, s: &Schema, ahead: usize) u8 {
+        let i = self.pos +% ahead
+        if i >= self.end { return 0 }
+        s.byte(i)
+    }
+
+    fn bump(self: &mut Self, s: &mut Schema) void {
+        if self.peek_byte(s, 0) == b'\n' {
+            self.line = self.line +% 1
+            self.col = 1
+        } else {
+            self.col = self.col +% 1
+        }
+        self.pos = self.pos +% 1
+    }
+
+    // Skips white space and comments; the offsets of the last `//` block, when it ends
+    // on the line before the next token.
+    fn skip_space(self: &mut Self, s: &mut Schema) Fail!(usize, usize) {
+        var doc_start: usize = 0
+        var doc_end: usize = 0
+        var doc_line: u32 = 0
+        loop {
+            let c = self.peek_byte(s, 0)
+            if self.pos >= self.end { break }
+            if c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' {
+                self.bump(s)
+            } else if c == b'/' and self.peek_byte(s, 1) == b'/' {
+                let start = self.pos
+                let line = self.line
+                while self.pos < self.end and self.peek_byte(s, 0) != b'\n' { self.bump(s) }
+                // A block continues while each comment starts on the next line.
+                if doc_end == 0 or line != doc_line +% 1 { doc_start = start }
+                doc_end = self.pos
+                doc_line = line
+            } else if c == b'/' and self.peek_byte(s, 1) == b'*' {
+                let p = self.here()
+                self.bump(s)
+                self.bump(s)
+                loop {
+                    if self.pos >= self.end { return Err(s.fail(p, "unterminated comment")) }
+                    if self.peek_byte(s, 0) == b'*' and self.peek_byte(s, 1) == b'/' {
+                        self.bump(s)
+                        self.bump(s)
+                        break
+                    }
+                    self.bump(s)
+                }
+                doc_end = 0
+            } else {
+                break
+            }
+        }
+        if doc_end == 0 or doc_line +% 1 != self.line { return Ok((0, 0)) }
+        Ok((doc_start, doc_end))
+    }
+
+    /// Reads the next token into `tok`.
+    fn advance(self: &mut Self, s: &mut Schema) Fail!void {
+        let doc = self.skip_space(s)?
+        let start = self.pos
+        let line = self.line
+        let col = self.col
+        let c = self.peek_byte(s, 0)
+        var kind = Kind.End
+        if self.pos >= self.end {
+            kind = .End
+        } else if is_alpha(c) or c == b'_' {
+            while is_alpha(self.peek_byte(s, 0)) or is_digit(self.peek_byte(s, 0)) or self.peek_byte(s, 0) == b'_' { self.bump(s) }
+            kind = .Ident
+        } else if is_digit(c) or (c == b'.' and is_digit(self.peek_byte(s, 1))) {
+            let hex = c == b'0' and (self.peek_byte(s, 1) == b'x' or self.peek_byte(s, 1) == b'X')
+            var float = false
+            while is_alpha(self.peek_byte(s, 0)) or is_digit(self.peek_byte(s, 0)) or self.peek_byte(s, 0) == b'.' {
+                let d = self.peek_byte(s, 0)
+                if d == b'.' { float = true }
+                // An exponent sign: 1e-5.
+                if (d == b'e' or d == b'E') and not hex {
+                    float = true
+                    self.bump(s)
+                    if self.peek_byte(s, 0) == b'-' or self.peek_byte(s, 0) == b'+' { self.bump(s) }
+                } else {
+                    self.bump(s)
+                }
+            }
+            kind = if float { Kind.Float } else { Kind.Int }
+        } else if c == b'"' or c == b'\'' {
+            let p = self.here()
+            self.bump(s)
+            loop {
+                if self.pos >= self.end or self.peek_byte(s, 0) == b'\n' {
+                    return Err(s.fail(p, "unterminated string"))
+                }
+                let d = self.peek_byte(s, 0)
+                self.bump(s)
+                if d == b'\\' {
+                    self.bump(s)
+                } else if d == c {
+                    break
+                }
+            }
+            kind = .Str
+        } else {
+            self.bump(s)
+            kind = .Punct(c)
+        }
+        self.tok = Token { kind, start, end: self.pos, line, col, doc_start: doc.0, doc_end: doc.1 }
+        Ok()
+    }
+
+    fn is_punct(self: &Self, p: u8) bool {
+        match self.tok.kind {
+            .Punct(c) => c == p,
+            _ => false,
+        }
+    }
+
+    fn is_word(self: &Self, s: &Schema, w: []u8) bool {
+        self.tok.kind is .Ident and mem.eql(u8, s.get(self.text()), w)
+    }
+
+    fn expect_punct(self: &mut Self, s: &mut Schema, p: u8, what: []u8) Fail!void {
+        if not self.is_punct(p) { return Err(self.unexpected(s, what)) }
+        self.advance(s)
+    }
+
+    // The current token's text.
+    fn text(self: &Self) Text { span(self.tok.start, self.tok.end) }
+
+    // "expected `;`, found `x`".
+    fn unexpected(self: &mut Self, s: &mut Schema, what: []u8) Fail {
+        let pos = self.at()
+        if self.tok.kind is .End { return s.fail_name(pos, what, ", found end of file", "") }
+        s.fail_text(pos, what, ", found `", self.text(), "`")
+    }
+
+    /// An identifier, as pool text.
+    fn ident(self: &mut Self, s: &mut Schema, what: []u8) Fail!Text {
+        if not (self.tok.kind is .Ident) { return Err(self.unexpected(s, what)) }
+        let t = self.text()
+        self.advance(s)?
+        Ok(t)
+    }
+
+    /// A dotted name (`a.b.C`, or `.a.b.C` fully qualified), as pool text.
+    fn dotted(self: &mut Self, s: &mut Schema, what: []u8) Fail!Text {
+        let start = self.tok.start
+        if self.is_punct(b'.') { self.advance(s)? }
+        if not (self.tok.kind is .Ident) { return Err(self.unexpected(s, what)) }
+        var end = self.tok.end
+        self.advance(s)?
+        while self.is_punct(b'.') {
+            self.advance(s)?
+            if not (self.tok.kind is .Ident) { return Err(self.unexpected(s, "expected a name after `.`")) }
+            end = self.tok.end
+            self.advance(s)?
+        }
+        Ok(span(start, end))
+    }
+
+    /// A string literal's value (escapes decoded), as pool text.
+    fn string(self: &mut Self, s: &mut Schema, what: []u8) Fail!Text {
+        if not (self.tok.kind is .Str) { return Err(self.unexpected(s, what)) }
+        var out = List(u8).init(s.files.alloc)
+        errdefer out.deinit()
+        let b = s.get(span(self.tok.start +% 1, self.tok.end -% 1))
+        var i: usize = 0
+        while i < b.len {
+            var c = b[i]
+            let j = i +% 1
+            if c == b'\\' and j < b.len {
+                i = j
+                c = match b[j] {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'0' => 0,
+                    x => x,
+                }
+            }
+            out.push(c).map_err(schema.oom)?
+            i += 1
+        }
+        let t = s.add(out.as_slice())?
+        out.deinit()
+        self.advance(s)?
+        Ok(t)
+    }
+
+    /// An integer literal (decimal, `0x` hex or `0` octal).
+    fn integer(self: &mut Self, s: &mut Schema, what: []u8) Fail!u64 {
+        if not (self.tok.kind is .Int) { return Err(self.unexpected(s, what)) }
+        let v = parse_int(s.get(self.text())) ?? return Err(s.fail_text(self.at(), "invalid integer `", "", self.text(), "`"))
+        self.advance(s)?
+        Ok(v)
+    }
+
+    /// The doc comment of the current token, cleaned (`// ` removed), as pool text.
+    fn doc(self: &mut Self, s: &mut Schema) Fail!Text {
+        if self.tok.doc_end == 0 { return Ok(Text.EMPTY) }
+        let block = s.get(span(self.tok.doc_start, self.tok.doc_end))
+        let text_of = match str.Str.from_utf8(block) {
+            Ok(t) => t,
+            Err(_) => return Ok(Text.EMPTY),
+        }
+        var out = List(u8).init(s.files.alloc)
+        errdefer out.deinit()
+        for line in text_of.lines() {
+            let t = line.trim().bytes()
+            var text = if mem.starts_with(u8, t, "//") { t.slice(2, t.len) ?? "" } else { t }
+            if mem.starts_with(u8, text, "/") { text = text.slice(1, text.len) ?? "" }
+            if mem.starts_with(u8, text, " ") { text = text.slice(1, text.len) ?? "" }
+            if out.len() > 0 { out.push(b'\n').map_err(schema.oom)? }
+            out.extend_from_slice(str.trim(text)).map_err(schema.oom)?
+        }
+        let t = s.add(out.as_slice())?
+        out.deinit()
+        Ok(t)
+    }
+
+    // Skips one option value: a name, number, string or `{ .. }` aggregate.
+    fn skip_constant(self: &mut Self, s: &mut Schema) Fail!void {
+        if self.is_punct(b'-') or self.is_punct(b'+') { self.advance(s)? }
+        if self.is_punct(b'{') {
+            var depth: u32 = 0
+            loop {
+                if self.tok.kind is .End { return Err(self.unexpected(s, "expected `}`")) }
+                if self.is_punct(b'{') { depth = depth +% 1 }
+                if self.is_punct(b'}') {
+                    depth = depth -% 1
+                    if depth == 0 { return self.advance(s) }
+                }
+                self.advance(s)?
+            }
+        }
+        if self.tok.kind is .End { return Err(self.unexpected(s, "expected a value")) }
+        self.advance(s)
+    }
+
+    // `option name = value;` (the keyword already read).
+    fn option(self: &mut Self, s: &mut Schema) Fail!bool {
+        var allow_alias = false
+        if self.is_word(s, "allow_alias") { allow_alias = true }
+        while not self.is_punct(b'=') {
+            if self.tok.kind is .End or self.is_punct(b';') { return Err(self.unexpected(s, "expected `=`")) }
+            self.advance(s)?
+        }
+        self.advance(s)?
+        let yes = self.is_word(s, "true")
+        self.skip_constant(s)?
+        self.expect_punct(s, b';', "expected `;`")?
+        Ok(allow_alias and yes)
+    }
+
+    /// The whole file.
+    fn file(self: &mut Self, s: &mut Schema) Fail!void {
+        self.advance(s)?
+        if self.is_word(s, "edition") {
+            return Err(s.fail(self.at(), "editions are not supported; use `syntax = \"proto3\";`"))
+        }
+        if self.is_word(s, "syntax") {
+            self.advance(s)?
+            self.expect_punct(s, b'=', "expected `=`")?
+            let p = self.at()
+            let t = self.string(s, "expected \"proto2\" or \"proto3\"")?
+            let v = s.get(t)
+            if mem.eql(u8, v, "proto3") {
+                self.syntax = .Proto3
+            } else if mem.eql(u8, v, "proto2") {
+                self.syntax = .Proto2
+            } else {
+                return Err(s.fail_text(p, "unknown syntax \"", "", t, "\"; expected \"proto2\" or \"proto3\""))
+            }
+            self.expect_punct(s, b';', "expected `;`")?
+        }
+        s.set_syntax(self.file, self.syntax)
+        loop {
+            if self.tok.kind is .End { return Ok() }
+            if self.is_punct(b';') {
+                self.advance(s)?
+            } else if self.is_word(s, "import") {
+                let pos = self.at()
+                self.advance(s)?
+                if self.is_word(s, "public") or self.is_word(s, "weak") { self.advance(s)? }
+                let path = self.string(s, "expected the imported file's name")?
+                self.expect_punct(s, b';', "expected `;`")?
+                s.add_import(schema.Import { from: self.file, path, pos, target: None })?
+            } else if self.is_word(s, "package") {
+                self.advance(s)?
+                let p = self.dotted(s, "expected a package name")?
+                self.expect_punct(s, b';', "expected `;`")?
+                s.set_package(self.file, p)
+            } else if self.is_word(s, "option") {
+                self.advance(s)?
+                let _ = self.option(s)?
+            } else if self.is_word(s, "message") {
+                self.message(s, None)?
+            } else if self.is_word(s, "enum") {
+                self.enumeration(s, None)?
+            } else if self.is_word(s, "service") {
+                self.skip_block(s)?
+            } else if self.is_word(s, "extend") {
+                return Err(s.fail(self.at(), "`extend` is not supported (extensions are proto2-only)"))
+            } else {
+                return Err(self.unexpected(s, "expected `message`, `enum`, `import`, `package`, `option` or `service`"))
+            }
+        }
+    }
+
+    // `service S { .. }` and other declarations whose contents are not used: the name,
+    // then a balanced `{ .. }`.
+    fn skip_block(self: &mut Self, s: &mut Schema) Fail!void {
+        while not self.is_punct(b'{') {
+            if self.tok.kind is .End { return Err(self.unexpected(s, "expected `{`")) }
+            self.advance(s)?
+        }
+        self.skip_constant(s)
+    }
+
+    /// `message Name { .. }`, inside `parent` when nested.
+    @recursive(max_depth = 32)
+    fn message(self: &mut Self, s: &mut Schema, parent: ?u32) Fail!void {
+        let doc = self.doc(s)?
+        self.advance(s)?
+        let pos = self.at()
+        let name = self.ident(s, "expected the message's name")?
+        let id = s.add_message(Message {
+            file: self.file,
+            parent,
+            name,
+            full: Text.EMPTY,
+            path: Text.EMPTY,
+            doc,
+            pos,
+            recursive: false,
+        })?
+        self.expect_punct(s, b'{', "expected `{`")?
+        loop {
+            if self.is_punct(b'}') { return self.advance(s) }
+            if self.tok.kind is .End { return Err(self.unexpected(s, "expected `}`")) }
+            if self.is_punct(b';') {
+                self.advance(s)?
+            } else if self.is_word(s, "message") {
+                self.message(s, Some(id))?
+            } else if self.is_word(s, "enum") {
+                self.enumeration(s, Some(id))?
+            } else if self.is_word(s, "option") {
+                self.advance(s)?
+                let _ = self.option(s)?
+            } else if self.is_word(s, "reserved") {
+                self.reserved(s, id)?
+            } else if self.is_word(s, "extensions") {
+                while not self.is_punct(b';') {
+                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
+                    self.advance(s)?
+                }
+                self.advance(s)?
+            } else if self.is_word(s, "extend") {
+                return Err(s.fail(self.at(), "`extend` is not supported (extensions are proto2-only)"))
+            } else if self.is_word(s, "oneof") {
+                self.oneof(s, id)?
+            } else {
+                self.field(s, id, None)?
+            }
+        }
+    }
+
+    /// `oneof name { fields }`.
+    fn oneof(self: &mut Self, s: &mut Schema, msg: u32) Fail!void {
+        let doc = self.doc(s)?
+        self.advance(s)?
+        let pos = self.at()
+        let name = self.ident(s, "expected the oneof's name")?
+        let id = s.add_oneof(Oneof { msg, name, ident: Text.EMPTY, doc, pos })?
+        self.expect_punct(s, b'{', "expected `{`")?
+        loop {
+            if self.is_punct(b'}') { return self.advance(s) }
+            if self.tok.kind is .End { return Err(self.unexpected(s, "expected `}`")) }
+            if self.is_punct(b';') {
+                self.advance(s)?
+            } else if self.is_word(s, "option") {
+                self.advance(s)?
+                let _ = self.option(s)?
+            } else {
+                if self.is_word(s, "repeated") or self.is_word(s, "optional") or self.is_word(s, "required") {
+                    return Err(s.fail(self.at(), "a oneof field takes no label"))
+                }
+                self.field(s, msg, Some(id))?
+            }
+        }
+    }
+
+    /// One field: `[label] type name = number [options];`, or `map<K, V> name = n;`.
+    fn field(self: &mut Self, s: &mut Schema, msg: u32, oneof: ?u32) Fail!void {
+        let doc = self.doc(s)?
+        let pos = self.at()
+        var label = Label.Implicit
+        if self.is_word(s, "repeated") {
+            label = .Repeated
+            self.advance(s)?
+        } else if self.is_word(s, "optional") {
+            label = .Optional
+            self.advance(s)?
+        } else if self.is_word(s, "required") {
+            if self.syntax is .Proto3 { return Err(s.fail(pos, "`required` is not allowed in proto3")) }
+            label = .Required
+            self.advance(s)?
+        } else if self.syntax is .Proto2 and oneof is None and not self.is_word(s, "map") {
+            return Err(s.fail(pos, "a proto2 field needs a label: `optional`, `required` or `repeated`"))
+        }
+        if self.is_word(s, "group") {
+            return Err(s.fail(self.at(), "groups are not supported (a deprecated proto2 encoding); use a nested message"))
+        }
+        var key: ?schema.Scalar = None
+        var ty = Type.Named
+        var type_name = Text.EMPTY
+        if self.is_word(s, "map") and label is .Implicit {
+            self.advance(s)?
+            self.expect_punct(s, b'<', "expected `<` after `map`")?
+            let kp = self.at()
+            let kt = self.dotted(s, "expected the map's key type")?
+            let k = schema.scalar_named(s.get(kt)) ?? return Err(s.fail(kp, "a map key must be an integer, `bool` or `string`"))
+            if not k.is_key() { return Err(s.fail(kp, "a map key must be an integer, `bool` or `string`")) }
+            key = Some(k)
+            self.expect_punct(s, b',', "expected `,`")?
+            type_name = self.dotted(s, "expected the map's value type")?
+            self.expect_punct(s, b'>', "expected `>`")?
+            label = .Repeated
+        } else {
+            type_name = self.dotted(s, "expected a type")?
+        }
+        if schema.scalar_named(s.get(type_name)) is Some(sc) { ty = .Scalar(sc) }
+        let name = self.ident(s, "expected the field's name")?
+        self.expect_punct(s, b'=', "expected `=`")?
+        let np = self.at()
+        let number = self.integer(s, "expected the field number")?
+        if number == 0 or number > 536870911 {
+            return Err(s.fail(np, "a field number must be between 1 and 536870911"))
+        }
+        if number >= 19000 and number <= 19999 {
+            return Err(s.fail(np, "field numbers 19000 to 19999 are reserved for the protobuf implementation"))
+        }
+        var packed: ?bool = None
+        if self.is_punct(b'[') {
+            self.advance(s)?
+            loop {
+                let is_packed = self.is_word(s, "packed")
+                while not self.is_punct(b'=') {
+                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `=`")) }
+                    self.advance(s)?
+                }
+                self.advance(s)?
+                if is_packed { packed = Some(self.is_word(s, "true")) }
+                self.skip_constant(s)?
+                if self.is_punct(b']') { break }
+                self.expect_punct(s, b',', "expected `,` or `]`")?
+            }
+            self.advance(s)?
+        }
+        self.expect_punct(s, b';', "expected `;`")?
+        s.add_field(Field {
+            msg,
+            name,
+            ident: Text.EMPTY,
+            number: number.truncate(u32),
+            label,
+            ty,
+            type_name,
+            key,
+            oneof,
+            packed,
+            doc,
+            pos,
+            boxed: false,
+        })?
+        Ok()
+    }
+
+    /// `reserved 2, 15, 9 to 11, 40 to max;` or `reserved "foo", "bar";`.
+    fn reserved(self: &mut Self, s: &mut Schema, msg: u32) Fail!void {
+        self.advance(s)?
+        loop {
+            if self.tok.kind is .Str {
+                let name = self.string(s, "expected a name")?
+                s.add_reserved(Reserved { msg, lo: 0, hi: 0, name })?
+            } else if self.tok.kind is .Ident {
+                // Editions spell reserved names without quotes.
+                let name = self.ident(s, "expected a name")?
+                s.add_reserved(Reserved { msg, lo: 0, hi: 0, name })?
+            } else {
+                let lo = self.integer(s, "expected a field number")?
+                var hi = lo
+                if self.is_word(s, "to") {
+                    self.advance(s)?
+                    if self.is_word(s, "max") {
+                        hi = 536870911
+                        self.advance(s)?
+                    } else {
+                        hi = self.integer(s, "expected a field number or `max`")?
+                    }
+                }
+                s.add_reserved(Reserved {
+                    msg,
+                    lo: lo.truncate(u32),
+                    hi: hi.truncate(u32),
+                    name: Text.EMPTY,
+                })?
+            }
+            if self.is_punct(b';') { return self.advance(s) }
+            self.expect_punct(s, b',', "expected `,` or `;`")?
+        }
+    }
+
+    /// `enum Name { VALUE = n; .. }`.
+    fn enumeration(self: &mut Self, s: &mut Schema, parent: ?u32) Fail!void {
+        let doc = self.doc(s)?
+        self.advance(s)?
+        let pos = self.at()
+        let name = self.ident(s, "expected the enum's name")?
+        let id = s.add_enum(Enum {
+            file: self.file,
+            parent,
+            name,
+            full: Text.EMPTY,
+            path: Text.EMPTY,
+            doc,
+            pos,
+            allow_alias: false,
+        })?
+        self.expect_punct(s, b'{', "expected `{`")?
+        var allow_alias = false
+        loop {
+            if self.is_punct(b'}') { break }
+            if self.tok.kind is .End { return Err(self.unexpected(s, "expected `}`")) }
+            if self.is_punct(b';') {
+                self.advance(s)?
+            } else if self.is_word(s, "option") {
+                self.advance(s)?
+                if self.option(s)? { allow_alias = true }
+            } else if self.is_word(s, "reserved") {
+                // Reserved enum numbers and names only constrain the schema's author.
+                while not self.is_punct(b';') {
+                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
+                    self.advance(s)?
+                }
+                self.advance(s)?
+            } else {
+                let vdoc = self.doc(s)?
+                let vpos = self.at()
+                let vname = self.ident(s, "expected an enum value's name")?
+                self.expect_punct(s, b'=', "expected `=`")?
+                var neg = false
+                if self.is_punct(b'-') {
+                    neg = true
+                    self.advance(s)?
+                }
+                let np = self.at()
+                let n = self.integer(s, "expected the value's number")?
+                if (neg and n > 2147483648) or (not neg and n > 2147483647) {
+                    return Err(s.fail(np, "an enum value must fit in int32"))
+                }
+                let number = if neg { (0 -% n).truncate(u32).bit_cast(i32) } else { n.truncate(u32).bit_cast(i32) }
+                if self.is_punct(b'[') {
+                    self.advance(s)?
+                    while not self.is_punct(b']') {
+                        if self.tok.kind is .End { return Err(self.unexpected(s, "expected `]`")) }
+                        self.advance(s)?
+                    }
+                    self.advance(s)?
+                }
+                self.expect_punct(s, b';', "expected `;`")?
+                s.add_value(Value { en: id, name: vname, variant: Text.EMPTY, number, doc: vdoc, pos: vpos, alias: false })?
+            }
+        }
+        self.advance(s)?
+        s.set_allow_alias(id, allow_alias)
+        Ok()
+    }
+}
+
+// Pool offsets `start..end` as text.
+fn span(start: usize, end: usize) Text { Text { start: start.truncate(u32), len: (end -% start).truncate(u32) } }
+
+fn is_alpha(c: u8) bool { (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') }
+
+fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
+
+// A decimal, `0x` hexadecimal or `0`-prefixed octal integer.
+fn parse_int(b: []u8) ?u64 {
+    if mem.starts_with(u8, b, "0x") or mem.starts_with(u8, b, "0X") {
+        return str.parse_uint(b.slice(2, b.len) ?? "", 16)
+    }
+    if b.len > 1 and b[0] == b'0' { return str.parse_uint(b.slice(1, b.len) ?? "", 8) }
+    str.parse_uint(b, 10)
+}
+
+/// Parses file `file`, whose text is `text` in the schema's pool.
+pub fn parse_file(s: &mut Schema, file: u32, text: Text) Fail!void {
+    let start = text.start as usize
+    var p = Parser {
+        file,
+        pos: start,
+        end: start +% (text.len as usize),
+        line: 1,
+        col: 1,
+        tok: Token { kind: .End, start, end: start, line: 1, col: 1, doc_start: 0, doc_end: 0 },
+        syntax: .Proto2,
+    }
+    p.file(s)
+}

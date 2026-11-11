@@ -1,0 +1,1092 @@
+// protobuf.wire: the protobuf binary wire format (protobuf.dev/programming-guides/encoding).
+//
+// A message is a sequence of fields; each is a key (`field number << 3 | wire type`, a
+// varint) and a value: a varint (wire type 0), 8 little-endian bytes (1), a length and
+// that many bytes (2: strings, bytes, embedded messages, packed repeated scalars) or
+// 4 little-endian bytes (5).  Wire types 3 and 4 (groups) are rejected.
+//
+// The scalar types are *kinds*: small structs (`Int32`, `SInt64`, `Double`, ...,
+// `Enum(E)`) that say how a value maps to its wire bits.  `Reader.read(Int32, key)`
+// and `Writer.put(Int32, 1, v)` are generic over them, so one varint and one fixed
+// codec serve every type.
+//
+// Decoding never panics, allocates at most a constant times the input size and always
+// advances: every length is checked against the bytes left before anything is
+// allocated or sliced, varints stop after 10 bytes, nesting is bounded by `Limits`.
+
+import errors.DecodeError
+import errors.EncodeError
+import errors.Location
+import errors.Problem
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.AllocError
+import std.mem.Box
+import std.str.Str
+import std.str.String
+import std.testing
+
+// -- keys -----------------------------------------------------------------------
+
+/// Wire type 0: a base-128 varint.
+pub const VARINT: u8 = 0
+/// Wire type 1: 8 bytes, little endian.
+pub const I64: u8 = 1
+/// Wire type 2: a varint length, then that many bytes.
+pub const LEN: u8 = 2
+/// Wire type 5: 4 bytes, little endian.
+pub const I32: u8 = 5
+
+/// The largest field number (2^29 - 1).
+pub const MAX_FIELD: u32 = 536870911
+/// The largest length of a message or of a length-delimited field (2 GiB - 1).
+pub const MAX_LEN: usize = 2147483647
+
+/// A field's key, as read: its number, its wire type, and where it starts in the input.
+pub const Key = struct {
+    pub field: u32,
+    pub wire: u8,
+    /// Offset of the key's first byte (for keeping an unknown field's bytes).
+    pub at: usize,
+}
+
+// -- kinds ----------------------------------------------------------------------
+//
+// Each kind has `Value` (the Charmi type), `WIDTH` (0 for a varint, else the fixed
+// byte count), `to_raw` / `from_raw` (the value as the 64 wire bits) and `is_zero`
+// (the proto3 default, which an implicit-presence field does not encode).
+
+/// `int32`: a varint; a negative value is sign-extended to 64 bits (10 bytes), and a
+/// decoded varint is truncated to 32 bits, as the encoding guide specifies.
+pub const Int32 = struct {
+    pub const Value = i32
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: i32) u64 { (v as i64).bit_cast(u64) }
+    pub fn from_raw(raw: u64) i32 { raw.truncate(u32).bit_cast(i32) }
+    pub fn is_zero(v: i32) bool { v == 0 }
+}
+
+/// `int64`: a varint, two's complement (a negative value takes 10 bytes).
+pub const Int64 = struct {
+    pub const Value = i64
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: i64) u64 { v.bit_cast(u64) }
+    pub fn from_raw(raw: u64) i64 { raw.bit_cast(i64) }
+    pub fn is_zero(v: i64) bool { v == 0 }
+}
+
+/// `uint32`: a varint, truncated to 32 bits when decoded.
+pub const UInt32 = struct {
+    pub const Value = u32
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: u32) u64 { v as u64 }
+    pub fn from_raw(raw: u64) u32 { raw.truncate(u32) }
+    pub fn is_zero(v: u32) bool { v == 0 }
+}
+
+/// `uint64`: a varint.
+pub const UInt64 = struct {
+    pub const Value = u64
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: u64) u64 { v }
+    pub fn from_raw(raw: u64) u64 { raw }
+    pub fn is_zero(v: u64) bool { v == 0 }
+}
+
+/// `sint32`: a ZigZag varint (-1 is 1, 1 is 2, -2 is 3, ...).
+pub const SInt32 = struct {
+    pub const Value = i32
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: i32) u64 { zigzag32(v) as u64 }
+    pub fn from_raw(raw: u64) i32 { unzigzag32(raw.truncate(u32)) }
+    pub fn is_zero(v: i32) bool { v == 0 }
+}
+
+/// `sint64`: a ZigZag varint.
+pub const SInt64 = struct {
+    pub const Value = i64
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: i64) u64 { zigzag64(v) }
+    pub fn from_raw(raw: u64) i64 { unzigzag64(raw) }
+    pub fn is_zero(v: i64) bool { v == 0 }
+}
+
+/// `fixed32`: 4 bytes, little endian.
+pub const Fixed32 = struct {
+    pub const Value = u32
+    pub const WIDTH: u32 = 4
+    pub fn to_raw(v: u32) u64 { v as u64 }
+    pub fn from_raw(raw: u64) u32 { raw.truncate(u32) }
+    pub fn is_zero(v: u32) bool { v == 0 }
+}
+
+/// `fixed64`: 8 bytes, little endian.
+pub const Fixed64 = struct {
+    pub const Value = u64
+    pub const WIDTH: u32 = 8
+    pub fn to_raw(v: u64) u64 { v }
+    pub fn from_raw(raw: u64) u64 { raw }
+    pub fn is_zero(v: u64) bool { v == 0 }
+}
+
+/// `sfixed32`: 4 bytes, two's complement.
+pub const SFixed32 = struct {
+    pub const Value = i32
+    pub const WIDTH: u32 = 4
+    pub fn to_raw(v: i32) u64 { v.bit_cast(u32) as u64 }
+    pub fn from_raw(raw: u64) i32 { raw.truncate(u32).bit_cast(i32) }
+    pub fn is_zero(v: i32) bool { v == 0 }
+}
+
+/// `sfixed64`: 8 bytes, two's complement.
+pub const SFixed64 = struct {
+    pub const Value = i64
+    pub const WIDTH: u32 = 8
+    pub fn to_raw(v: i64) u64 { v.bit_cast(u64) }
+    pub fn from_raw(raw: u64) i64 { raw.bit_cast(i64) }
+    pub fn is_zero(v: i64) bool { v == 0 }
+}
+
+/// `float`: IEEE 754 single, 4 bytes.  Only +0.0 is the default: -0.0 is encoded.
+pub const Float = struct {
+    pub const Value = f32
+    pub const WIDTH: u32 = 4
+    pub fn to_raw(v: f32) u64 { v.bit_cast(u32) as u64 }
+    pub fn from_raw(raw: u64) f32 { raw.truncate(u32).bit_cast(f32) }
+    pub fn is_zero(v: f32) bool { v.bit_cast(u32) == 0 }
+}
+
+/// `double`: IEEE 754 double, 8 bytes.
+pub const Double = struct {
+    pub const Value = f64
+    pub const WIDTH: u32 = 8
+    pub fn to_raw(v: f64) u64 { v.bit_cast(u64) }
+    pub fn from_raw(raw: u64) f64 { raw.bit_cast(f64) }
+    pub fn is_zero(v: f64) bool { v.bit_cast(u64) == 0 }
+}
+
+/// `bool`: a varint 0 or 1; any non-zero varint decodes as `true`.
+pub const Bool = struct {
+    pub const Value = bool
+    pub const WIDTH: u32 = 0
+    pub fn to_raw(v: bool) u64 { v as u64 }
+    pub fn from_raw(raw: u64) bool { raw != 0 }
+    pub fn is_zero(v: bool) bool { not v }
+}
+
+/// A generated enum `E` (it has `from_i32` and `to_i32`): an `int32` varint.  Values
+/// the schema does not name decode to `E.Unrecognized(n)` and encode back unchanged.
+pub fn Enum(comptime E: type) type {
+    struct {
+        pub const Value = E
+        pub const WIDTH: u32 = 0
+        pub fn to_raw(v: E) u64 { (v.to_i32() as i64).bit_cast(u64) }
+        pub fn from_raw(raw: u64) E { E.from_i32(raw.truncate(u32).bit_cast(i32)) }
+        pub fn is_zero(v: E) bool { v.to_i32() == 0 }
+    }
+}
+
+/// ZigZag-encodes `v` (sint32).
+pub fn zigzag32(v: i32) u32 { v.bit_cast(u32).shl_wrapping(1) ^ (v >> 31).bit_cast(u32) }
+
+/// ZigZag-decodes `z`.
+pub fn unzigzag32(z: u32) i32 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i32) }
+
+/// ZigZag-encodes `v` (sint64).
+pub fn zigzag64(v: i64) u64 { v.bit_cast(u64).shl_wrapping(1) ^ (v >> 63).bit_cast(u64) }
+
+/// ZigZag-decodes `z`.
+pub fn unzigzag64(z: u64) i64 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i64) }
+
+/// The number of bytes `v` takes as a varint (1..10).
+pub fn varint_len(v: u64) usize {
+    var n: usize = 1
+    var rest = v >> 7
+    while rest != 0 and n < 10 {
+        n += 1
+        rest = rest >> 7
+    }
+    n
+}
+
+// -- decoding -------------------------------------------------------------------
+//
+// The reader's methods return values (scalars, or views of the input for strings and
+// bytes) and never take another `&mut` argument: a call passing the reader, which
+// holds a slice, together with a `&mut` to a message would make the borrow checker
+// assume the message keeps a loan on the reader (the B001 "cascade", phase 11m), and
+// the decode loop would not compile.  Generated code stores the values itself.
+
+/// Bounds on what a decoder accepts.
+pub const Limits = struct {
+    /// The largest input (bytes).
+    pub max_size: usize,
+    /// The deepest nesting of embedded messages.
+    pub max_depth: u32,
+
+    /// 64 MiB and 100 levels (the C++ implementation's historical defaults).
+    pub const DEFAULT: Limits = Limits { max_size: 67108864, max_depth: 100 }
+}
+
+/// What a reader reads: the input and the allocator decoded messages own memory from.
+/// (One parameter holding both: a constructor taking them separately would return a
+/// view of two parameters, B004.)
+pub const Input = struct {
+    pub data: []u8,
+    pub alloc: mem.Allocator,
+}
+
+/// Where a nested message's reading resumes (`Reader.enter` / `leave`).
+pub const Mark = struct { end: usize }
+
+/// A decoder over one input buffer: a position, the end of the message being read
+/// (an embedded message narrows it), the nesting depth, and the field path of the
+/// error being reported.
+pub const Reader = struct {
+    data: []u8,
+    pos: usize,
+    end: usize,
+    depth: u32,
+    max_depth: u32,
+    path: Location,
+    /// The allocator decoded messages own their memory from.
+    pub alloc: mem.Allocator,
+
+    /// A reader over `input` with `Limits.DEFAULT`.
+    pub fn of(input: Input) DecodeError!Reader { Reader.with_limits(input, Limits.DEFAULT) }
+
+    /// A reader over `input`; `TooLarge` when the data is longer than `limits.max_size`.
+    pub fn with_limits(input: Input, limits: Limits) DecodeError!Reader {
+        let r = Reader {
+            data: input.data,
+            pos: 0,
+            end: input.data.len,
+            depth: 0,
+            max_depth: limits.max_depth,
+            path: Location.at(0),
+            alloc: input.alloc,
+        }
+        if input.data.len > limits.max_size or input.data.len > MAX_LEN { return Err(r.fail(.TooLarge)) }
+        Ok(r)
+    }
+
+    /// Offset of the next byte.
+    pub fn position(self: &Self) usize { self.pos }
+
+    /// The error for `p` at the current position.
+    pub fn fail(self: &Self, p: Problem) DecodeError { DecodeError.Invalid(p, Location.at(self.pos)) }
+
+    /// Records that the error being returned happened inside field `field` (named
+    /// `name`; "" for an unknown field).  Generated code calls it from an `errdefer`,
+    /// so the innermost field is recorded first; 0 records nothing.
+    pub fn blame(self: &mut Self, field: u32, name: []u8) void {
+        if field == 0 { return }
+        let e = DecodeError.Invalid(.Truncated, self.path).in_field(field, name)
+        if e is .Invalid(_, loc) { self.path = loc }
+    }
+
+    /// `e` with the path the reader recorded, inside the message type `message`.
+    pub fn locate(self: &Self, e: DecodeError, message: []u8) DecodeError {
+        match e {
+            .Invalid(p, loc) => {
+                var l = self.path
+                l.offset = loc.offset
+                DecodeError.Invalid(p, l).in_message(message)
+            },
+            _ => e,
+        }
+    }
+
+    fn byte(self: &mut Self) DecodeError!u8 {
+        if self.pos >= self.end { return Err(self.fail(.Truncated)) }
+        let b = self.data.get(self.pos) ?? return Err(self.fail(.Truncated))
+        self.pos += 1
+        Ok(*b)
+    }
+
+    /// A base-128 varint: at most 10 bytes, and the 10th may only hold bit 63.
+    pub fn varint(self: &mut Self) DecodeError!u64 {
+        var v: u64 = 0
+        for i in 0u32..10 {
+            let b = self.byte()?
+            if i == 9 and b > 1 {
+                return Err(if b & 0x80 != 0 { self.fail(.VarintTooLong) } else { self.fail(.VarintOverflow) })
+            }
+            v = v | ((b & 0x7f) as u64).shl_wrapping(i * 7)
+            if b & 0x80 == 0 { return Ok(v) }
+        }
+        Err(self.fail(.VarintTooLong))
+    }
+
+    // `n` (4 or 8) bytes, little endian.
+    fn fixed(self: &mut Self, n: Range(u32, 1, 9)) DecodeError!u64 {
+        var v: u64 = 0
+        for i in 0u32..n {
+            let b = self.byte()?
+            v = v | (b as u64).shl_wrapping(i * 8)
+        }
+        Ok(v)
+    }
+
+    // A length prefix, checked against the bytes left in the current message.
+    fn length(self: &mut Self) DecodeError!usize {
+        let at = self.pos
+        let n = self.varint()?
+        let left = if self.end > self.pos { self.end - self.pos } else { 0 }
+        if n > (left as u64) {
+            return Err(DecodeError.Invalid(.TooLarge, Location.at(at)))
+        }
+        Ok(n.truncate(usize))
+    }
+
+    // The next `n` bytes (already checked by `length`) as a view.
+    fn take(self: &mut Self, n: usize) DecodeError![]u8 {
+        let stop = self.pos.checked_add(n) ?? return Err(self.fail(.TooLarge))
+        if stop > self.end { return Err(self.fail(.Truncated)) }
+        let s = self.data.slice(self.pos, stop) ?? return Err(self.fail(.Truncated))
+        self.pos = stop
+        Ok(s)
+    }
+
+    /// The next field's key, or `None` at the end of the current message.
+    pub fn next_key(self: &mut Self) DecodeError!?Key {
+        if self.pos >= self.end { return Ok(None) }
+        let at = self.pos
+        let k = self.varint()?
+        let field = k >> 3
+        let wire = (k & 7).truncate(u8)
+        if field == 0 or field > (MAX_FIELD as u64) {
+            return Err(DecodeError.Invalid(.InvalidFieldNumber, Location.at(at)))
+        }
+        if wire == 3 or wire == 4 { return Err(DecodeError.Invalid(.Group, Location.at(at))) }
+        if wire > 5 { return Err(DecodeError.Invalid(.InvalidWireType(wire), Location.at(at))) }
+        Ok(Some(Key { field: field.truncate(u32), wire, at }))
+    }
+
+    fn wrong(self: &Self, key: Key) DecodeError {
+        DecodeError.Invalid(.WrongWireType(key.wire), Location.at(key.at))
+    }
+
+    // A value of kind `K` from the current position (no key).
+    fn value(self: &mut Self, comptime K: type) DecodeError!K.Value {
+        let raw = comptime if K.WIDTH == 0 { self.varint()? } else { self.fixed(K.WIDTH)? }
+        Ok(K.from_raw(raw))
+    }
+
+    /// A scalar of kind `K` (`Int32`, `Double`, `Enum(E)`, ...), whose key is `key`.
+    pub fn read(self: &mut Self, comptime K: type, key: Key) DecodeError!K.Value {
+        if key.wire != wire_type(K) { return Err(self.wrong(key)) }
+        self.value(K)
+    }
+
+    /// The elements of a repeated scalar field in this occurrence: all those of a
+    /// packed run, or the one of an unpacked element (a parser must accept both
+    /// encodings whatever the schema says).  `while it.next()? is Some(v) { .. }`.
+    pub fn elements(self: &mut Self, comptime K: type, key: Key) DecodeError!Elements(K) {
+        if key.wire != LEN {
+            let v = self.read(K, key)?
+            return Ok(Elements(K) { r: *self, single: Some(v) })
+        }
+        let n = self.length()?
+        var run = *self
+        run.end = self.pos +% n  // `length` checked `n <= end - pos`
+        self.pos = run.end
+        Ok(Elements(K) { r: run, single: None })
+    }
+
+    /// The bytes of a length-delimited field (`bytes`), a view of the input.
+    pub fn bytes(self: &mut Self, key: Key) DecodeError![]u8 {
+        if key.wire != LEN { return Err(self.wrong(key)) }
+        let n = self.length()?
+        self.take(n)
+    }
+
+    /// The text of a `string` field, checked to be UTF-8; a view of the input.
+    pub fn text(self: &mut Self, key: Key) DecodeError!Str {
+        let at = self.pos
+        let b = self.bytes(key)?
+        match Str.from_utf8(b) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(DecodeError.Invalid(.InvalidUtf8, Location.at(at))),
+        }
+    }
+
+    /// Starts an embedded message (the value of `key`): the reader stops at its end
+    /// until `leave`.  `TooDeep` past the depth limit.
+    pub fn enter(self: &mut Self, key: Key) DecodeError!Mark {
+        if key.wire != LEN { return Err(self.wrong(key)) }
+        let n = self.length()?
+        if self.depth >= self.max_depth { return Err(DecodeError.Invalid(.TooDeep, Location.at(key.at))) }
+        let m = Mark { end: self.end }
+        self.end = self.pos +% n  // `length` checked `n <= end - pos`
+        self.depth = self.depth +% 1  // below `max_depth`
+        Ok(m)
+    }
+
+    /// Ends the embedded message `enter` started.
+    pub fn leave(self: &mut Self, m: Mark) void {
+        self.end = m.end
+        if self.depth > 0 { self.depth -= 1 }
+    }
+
+    /// One entry of a `map<K, V>` field: a message with the key as field 1 and the
+    /// value as field 2 (either may be missing: it is then the default).  `KC` and
+    /// `VC` are codecs: `Scalar(K)`, `Text`, `Bytes` or `Msg(M)`.
+    pub fn entry(self: &mut Self, comptime KC: type, comptime VC: type, key: Key) DecodeError!(KC.Value, VC.Value) {
+        let m = self.enter(key)?
+        var k = KC.fresh(self.alloc)
+        errdefer mem.dispose(KC.Value, k)
+        var v = VC.fresh(self.alloc)
+        errdefer mem.dispose(VC.Value, v)
+        while self.next_key()? is Some(ek) {
+            match ek.field {
+                1 => mem.dispose(KC.Value, mem.replace(KC.Value, &mut k, KC.read(self, ek)?)),
+                2 => mem.dispose(VC.Value, mem.replace(VC.Value, &mut v, VC.read(self, ek)?)),
+                _ => {
+                    let _ = self.skip(ek)?
+                },
+            }
+        }
+        self.leave(m)
+        Ok((k, v))
+    }
+
+    /// Skips the value of a field the schema does not declare; the whole field (key
+    /// and value) as a view, for the message's unknown fields.
+    pub fn skip(self: &mut Self, key: Key) DecodeError![]u8 {
+        match key.wire {
+            VARINT => {
+                let _ = self.varint()?
+            },
+            I64 => {
+                let _ = self.fixed(8)?
+            },
+            I32 => {
+                let _ = self.fixed(4)?
+            },
+            LEN => {
+                let n = self.length()?
+                let _ = self.take(n)?
+            },
+            _ => return Err(self.wrong(key)),
+        }
+        match self.data.slice(key.at, self.pos) {
+            Some(s) => Ok(s),
+            None => Err(self.fail(.Truncated)),
+        }
+    }
+}
+
+/// The wire type of kind `K`.
+pub fn wire_type(comptime K: type) u8 {
+    comptime if K.WIDTH == 0 { VARINT } else { comptime if K.WIDTH == 4 { I32 } else { I64 } }
+}
+
+/// The elements of one occurrence of a repeated scalar field (`Reader.elements`).
+pub fn Elements(comptime K: type) type {
+    struct {
+        r: Reader,
+        single: ?K.Value,
+
+        /// The next element, `None` after the last.
+        pub fn next(self: &mut Self) DecodeError!?K.Value {
+            if self.single is Some(v) {
+                self.single = None
+                return Ok(Some(v))
+            }
+            if self.r.pos >= self.r.end { return Ok(None) }
+            Ok(Some(self.r.value(K)?))
+        }
+    }
+}
+
+// -- storing decoded values ---------------------------------------------------
+//
+// Free functions, so that a decode loop stores a value with the reader no longer
+// borrowed (see "decoding").
+
+/// The adapter for `map_err`: out of memory while decoding.
+pub fn oom(_: AllocError) DecodeError { .OutOfMemory }
+
+/// Replaces the text of `out` with `s` (a singular `string` field: the last wins).
+pub fn set_string(out: &mut String, s: Str) DecodeError!void {
+    out.clear()
+    out.push_str(s).map_err(oom)
+}
+
+/// Replaces the contents of `out` with `b` (a singular `bytes` field).
+pub fn set_bytes(out: &mut List(u8), b: []u8) DecodeError!void {
+    out.clear()
+    out.extend_from_slice(b).map_err(oom)
+}
+
+/// Sets an `optional string` field to `s`, allocating from `alloc` when it is unset.
+pub fn set_opt_string(out: &mut ?String, alloc: mem.Allocator, s: Str) DecodeError!void {
+    if out is Some(cur) { return set_string(cur, s) }
+    set(String, out, String.from(alloc, s).map_err(oom)?)
+    Ok()
+}
+
+/// Sets an `optional bytes` field to `b`.
+pub fn set_opt_bytes(out: &mut ?List(u8), alloc: mem.Allocator, b: []u8) DecodeError!void {
+    if out is Some(cur) { return set_bytes(cur, b) }
+    set(List(u8), out, List(u8).from_slice(alloc, b).map_err(oom)?)
+    Ok()
+}
+
+/// Appends `s` to a `repeated string` field.
+pub fn push_string(out: &mut List(String), s: Str) DecodeError!void {
+    let v = String.from(out.alloc, s).map_err(oom)?
+    out.push(v).map_err(oom)
+}
+
+/// Appends `b` to a `repeated bytes` field.
+pub fn push_bytes(out: &mut List(List(u8)), b: []u8) DecodeError!void {
+    let v = List(u8).from_slice(out.alloc, b).map_err(oom)?
+    out.push(v).map_err(oom)
+}
+
+/// Stores `v` in `slot`, disposing of what was there.
+pub fn set(comptime T: type, slot: &mut ?T, v: T) void {
+    let old = mem.replace(?T, slot, Some(v))
+    if old is Some(o) { mem.dispose(T, o) }
+}
+
+/// Puts `k -> v` into a map field, disposing of a value it replaces (the last
+/// entry with a key wins).
+pub fn insert(comptime K: type, comptime V: type, m: &mut Map(K, V), k: K, v: V) DecodeError!void {
+    if m.insert(k, v).map_err(oom)? is Some(old) { mem.dispose(V, old) }
+    Ok()
+}
+
+/// Unsets `slot`, disposing of what was there.
+pub fn clear(comptime T: type, slot: &mut ?T) void {
+    let old = mem.replace(?T, slot, None)
+    drop(T, old)
+}
+
+/// A new `String` holding `s` (a oneof member).
+pub fn string_of(alloc: mem.Allocator, s: Str) DecodeError!String { String.from(alloc, s).map_err(oom) }
+
+/// A new byte list holding `b` (a oneof member).
+pub fn bytes_of(alloc: mem.Allocator, b: []u8) DecodeError!List(u8) { List(u8).from_slice(alloc, b).map_err(oom) }
+
+/// `v` in a new `Box` (a recursive oneof member).
+pub fn boxed(comptime T: type, alloc: mem.Allocator, v: T) DecodeError!Box(T) { Box(T).new(alloc, v).map_err(oom) }
+
+/// Merges `v` into the singular message field `into` (protobuf merges a message
+/// field that occurs twice), or sets it.
+pub fn merge_message(comptime T: type, into: &mut ?T, v: T) DecodeError!void {
+    if into is Some(cur) { return cur.merge_from(v) }
+    set(T, into, v)
+    Ok()
+}
+
+/// `merge_message` for a field held in a `Box` (a recursive message).
+pub fn merge_boxed(comptime T: type, into: &mut ?Box(T), v: T) DecodeError!void {
+    if into is Some(cur) { return cur.get_mut().merge_from(v) }
+    set(Box(T), into, Box(T).new(alloc_of(T, &v), v).map_err(oom)?)
+    Ok()
+}
+
+// The allocator a message owns its memory from (every generated message keeps its
+// unknown fields in a list, which remembers it).
+fn alloc_of(comptime T: type, v: &T) mem.Allocator { v.unknown.alloc }
+
+/// Inserts every entry of `from` into `into` (a map field: `from`'s values win).
+pub fn merge_map(comptime K: type, comptime V: type, into: &mut Map(K, V), from: Map(K, V)) DecodeError!void {
+    var failed = false
+    let rest = for (k, v) in from.drain() {
+        match into.try_insert(k, v) {
+            Ok(old) => drop((K, V), old),
+            Err((_, k2, v2)) => {
+                mem.dispose(K, k2)
+                mem.dispose(V, v2)
+                failed = true
+            },
+        }
+    }
+    rest.free_empty()
+    if failed { return Err(.OutOfMemory) }
+    Ok()
+}
+
+/// Disposes of an optional value (an `errdefer` over a message's parts).
+pub fn drop(comptime T: type, x: ?T) void {
+    if x is Some(v) { mem.dispose(T, v) }
+}
+
+// -- merging (protobuf's MergeFrom) --------------------------------------------
+
+/// `from` replaces `into` unless it is empty (a singular `string` field).
+pub fn merge_string(into: &mut String, from: String) void {
+    if from.is_empty() {
+        from.deinit()
+        return
+    }
+    let old = mem.replace(String, into, from)
+    old.deinit()
+}
+
+/// `from` replaces `into` unless it is empty (a singular `bytes` field).
+pub fn merge_bytes(into: &mut List(u8), from: List(u8)) void {
+    if from.is_empty() {
+        from.deinit()
+        return
+    }
+    let old = mem.replace(List(u8), into, from)
+    old.deinit()
+}
+
+/// `from`, when set, replaces `into` (an explicit-presence scalar, string or bytes).
+pub fn merge_opt(comptime T: type, into: &mut ?T, from: ?T) void {
+    if from is Some(v) { set(T, into, v) }
+}
+
+/// Appends the elements of `from` to `into` (a repeated field).
+pub fn append(comptime T: type, into: &mut List(T), from: List(T)) DecodeError!void {
+    comptime if not T.linear {
+        let r = into.extend_from_slice(from.as_slice())
+        from.deinit()
+        return r.map_err(oom)
+    }
+    var failed = false
+    let rest = for x in from.drain() {
+        if into.try_push(x) is Err((_, back)) {
+            mem.dispose(T, back)
+            failed = true
+        }
+    }
+    rest.free_empty()
+    if failed { return Err(.OutOfMemory) }
+    Ok()
+}
+
+// -- codecs for map keys and values -------------------------------------------
+
+/// A scalar kind as a map key or value.
+pub fn Scalar(comptime K: type) type {
+    struct {
+        pub const Value = K.Value
+        pub fn fresh(_: mem.Allocator) K.Value { K.from_raw(0) }
+        pub fn read(r: &mut Reader, key: Key) DecodeError!K.Value { r.read(K, key) }
+        pub fn encode(w: &mut Writer, field: u32, v: &K.Value) EncodeError!void { w.put(K, field, *v) }
+        pub fn less(a: &K.Value, b: &K.Value) bool {
+            comptime if K.Value.kind_of.is_numeric() { *a < *b } else { (*a as u8) < (*b as u8) }
+        }
+    }
+}
+
+/// A `string` map key or value.
+pub const Text = struct {
+    pub const Value = String
+    pub fn fresh(alloc: mem.Allocator) String { String.new(alloc) }
+    pub fn read(r: &mut Reader, key: Key) DecodeError!String {
+        let s = r.text(key)?
+        String.from(r.alloc, s).map_err(oom)
+    }
+    pub fn encode(w: &mut Writer, field: u32, v: &String) EncodeError!void { w.put_bytes(field, v.as_bytes()) }
+    pub fn less(a: &String, b: &String) bool { a.less(b) }
+}
+
+/// A `bytes` map value.
+pub const Bytes = struct {
+    pub const Value = List(u8)
+    pub fn fresh(alloc: mem.Allocator) List(u8) { List(u8).init(alloc) }
+    pub fn read(r: &mut Reader, key: Key) DecodeError!List(u8) {
+        let b = r.bytes(key)?
+        List(u8).from_slice(r.alloc, b).map_err(oom)
+    }
+    pub fn encode(w: &mut Writer, field: u32, v: &List(u8)) EncodeError!void { w.put_bytes(field, v.as_slice()) }
+}
+
+/// A message map value (a generated message type `M`).
+pub fn Msg(comptime M: type) type {
+    struct {
+        pub const Value = M
+        pub fn fresh(alloc: mem.Allocator) M { M.init(alloc) }
+        pub fn read(r: &mut Reader, key: Key) DecodeError!M { M.decode_from(r, key) }
+        pub fn encode(w: &mut Writer, field: u32, v: &M) EncodeError!void { w.message(M, field, v) }
+    }
+}
+
+// -- encoding -------------------------------------------------------------------
+
+/// The deepest nesting `Writer.begin` allows.
+pub const MAX_DEPTH: u32 = 100
+
+/// A length-delimited field being written (`Writer.begin` / `end`).
+pub const Open = struct { at: usize }
+
+/// An encoder appending to a borrowed byte list.
+pub const Writer = struct {
+    out: &mut List(u8),
+    depth: u32,
+
+    /// A writer appending to `out`.
+    pub fn of(out: &mut List(u8)) Writer { Writer { out, depth: 0 } }
+
+    /// Appends `b` as is (the bytes of unknown fields).
+    pub fn raw(self: &mut Self, b: []u8) EncodeError!void { self.out.extend_from_slice(b).map_err(eoom) }
+
+    fn byte(self: &mut Self, b: u8) EncodeError!void { self.out.push(b).map_err(eoom) }
+
+    /// `v` as a varint.
+    pub fn varint(self: &mut Self, v: u64) EncodeError!void {
+        var buf: [10]u8 = [0u8] ** 10
+        let n = varint_into(v, &mut buf)
+        let s: []u8 = &buf
+        self.raw(s.slice(0, n) ?? s)
+    }
+
+    fn fixed(self: &mut Self, v: u64, n: Range(u32, 1, 9)) EncodeError!void {
+        for i in 0u32..n { self.byte(v.shr_wrapping(i * 8).truncate(u8))? }
+        Ok()
+    }
+
+    /// A field key.
+    pub fn key(self: &mut Self, field: u32, wire: u8) EncodeError!void {
+        self.varint((field as u64).shl_wrapping(3) | (wire as u64))
+    }
+
+    fn value(self: &mut Self, comptime K: type, v: K.Value) EncodeError!void {
+        comptime if K.WIDTH == 0 { self.varint(K.to_raw(v)) } else { self.fixed(K.to_raw(v), K.WIDTH) }
+    }
+
+    /// Field `field` of kind `K` with value `v`, always (explicit presence, list
+    /// elements, map entries).
+    pub fn put(self: &mut Self, comptime K: type, field: u32, v: K.Value) EncodeError!void {
+        comptime if K.WIDTH == 0 {
+            self.key(field, VARINT)?
+        } else {
+            comptime if K.WIDTH == 4 { self.key(field, I32)? } else { self.key(field, I64)? }
+        }
+        self.value(K, v)
+    }
+
+    /// Field `field` of kind `K`, unless `v` is the default (proto3 implicit presence).
+    pub fn scalar(self: &mut Self, comptime K: type, field: u32, v: K.Value) EncodeError!void {
+        if K.is_zero(v) { return Ok() }
+        self.put(K, field, v)
+    }
+
+    /// A repeated scalar field, one key per element (proto2's default).
+    pub fn repeated(self: &mut Self, comptime K: type, field: u32, xs: []K.Value) EncodeError!void {
+        for x in xs { self.put(K, field, x)? }
+        Ok()
+    }
+
+    /// A packed repeated scalar field (proto3's default): one key, the byte length,
+    /// the values.  Nothing for an empty list.
+    pub fn packed(self: &mut Self, comptime K: type, field: u32, xs: []K.Value) EncodeError!void {
+        if xs.len == 0 { return Ok() }
+        var n: usize = 0
+        comptime if K.WIDTH == 0 {
+            for x in xs { n = n +% varint_len(K.to_raw(x)) }  // at most 10 * xs.len
+        } else {
+            n = xs.len.checked_mul(K.WIDTH as usize) ?? return Err(.TooLarge)
+        }
+        if n > MAX_LEN { return Err(.TooLarge) }
+        self.key(field, LEN)?
+        self.varint(n as u64)?
+        for x in xs { self.value(K, x)? }
+        Ok()
+    }
+
+    /// A length-delimited field (`string`, `bytes`), always.
+    pub fn put_bytes(self: &mut Self, field: u32, b: []u8) EncodeError!void {
+        if b.len > MAX_LEN { return Err(.TooLarge) }
+        self.key(field, LEN)?
+        self.varint(b.len as u64)?
+        self.raw(b)
+    }
+
+    /// A `string` or `bytes` field, unless empty (proto3 implicit presence).
+    pub fn bytes(self: &mut Self, field: u32, b: []u8) EncodeError!void {
+        if b.len == 0 { return Ok() }
+        self.put_bytes(field, b)
+    }
+
+    /// Starts a length-delimited field whose length is not known yet; `end` patches
+    /// the length in.
+    pub fn begin(self: &mut Self, field: u32) EncodeError!Open {
+        if self.depth >= MAX_DEPTH { return Err(.TooDeep) }
+        self.key(field, LEN)?
+        let at = self.out.len()
+        self.byte(0)?  // room for a one-byte length, the common case
+        self.depth = self.depth +% 1  // below MAX_DEPTH
+        Ok(Open { at })
+    }
+
+    /// Ends the field `begin` started: writes its length, moving the contents up when
+    /// the length needs more than one byte.
+    pub fn end(self: &mut Self, o: Open) EncodeError!void {
+        if self.depth > 0 { self.depth -= 1 }
+        let total = self.out.len()
+        if total <= o.at { return Err(.TooLarge) }
+        let after = total - o.at
+        if after == 0 { return Err(.TooLarge) }
+        let n = after - 1
+        if n > MAX_LEN { return Err(.TooLarge) }
+        var buf: [10]u8 = [0u8] ** 10
+        let count = varint_into(n as u64, &mut buf)
+        let s = self.out.as_mut_slice()
+        if o.at < s.len { s[o.at] = buf[0] }
+        for i in 1usize..count {
+            let at = o.at.checked_add(i) ?? return Err(.TooLarge)
+            match self.out.insert(at, buf[i]) {
+                Ok(_) => {},
+                Err(_) => return Err(.OutOfMemory),
+            }
+        }
+        Ok()
+    }
+
+    /// A singular or repeated element embedded message of type `M`, always.
+    pub fn message(self: &mut Self, comptime M: type, field: u32, m: &M) EncodeError!void {
+        let o = self.begin(field)?
+        m.write(&mut *self)?
+        self.end(o)
+    }
+
+    /// A `repeated` message field.
+    pub fn messages(self: &mut Self, comptime M: type, field: u32, ms: []M) EncodeError!void {
+        for m in ms { self.message(M, field, &m)? }
+        Ok()
+    }
+
+    /// A `map<K, V>` field, one entry message per key in ascending key order, so the
+    /// output is deterministic (the order `protobuf`'s deterministic mode uses).
+    pub fn map(
+        self: &mut Self,
+        comptime KC: type,
+        comptime VC: type,
+        field: u32,
+        m: &Map(KC.Value, VC.Value),
+    ) EncodeError!void {
+        if m.len() == 0 { return Ok() }
+        var entries = List(Entry(KC, VC)).with_capacity(m.alloc, m.len()).map_err(eoom)?
+        errdefer entries.deinit()
+        for (k, v) in m.iter() { entries.push(Entry(KC, VC) { k, v }).map_err(eoom)? }
+        entries.sort().map_err(eoom)?
+        for e in entries.iter() {
+            let o = self.begin(field)?
+            KC.encode(self, 1, e.k)?
+            VC.encode(self, 2, e.v)?
+            self.end(o)?
+        }
+        entries.deinit()
+        Ok()
+    }
+}
+
+// A map entry being sorted by key.
+fn Entry(comptime KC: type, comptime VC: type) type {
+    struct {
+        k: &KC.Value,
+        v: &VC.Value,
+        pub fn less(self: &Self, other: &Self) bool { KC.less(self.k, other.k) }
+    }
+}
+
+/// Writes `v` as a varint into `buf`; the number of bytes (1..10).
+pub fn varint_into(v: u64, buf: &mut [10]u8) Range(usize, 1, 11) {
+    var rest = v
+    for i in 0usize..10 {
+        let low = (rest & 0x7f).truncate(u8)
+        rest = rest >> 7
+        if rest == 0 {
+            buf[i] = low
+            return i + 1
+        }
+        buf[i] = low | 0x80
+    }
+    10
+}
+
+fn eoom(_: AllocError) EncodeError { .OutOfMemory }
+
+// -- tests ----------------------------------------------------------------------
+
+// The bytes `f` writes into a fresh list.
+fn encoded(alloc: mem.Allocator, f: fn(&mut Writer) EncodeError!void) EncodeError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var w = Writer.of(&mut out)
+    f(&mut w)?
+    Ok(out)
+}
+
+fn expect_bytes(want: []u8, got: List(u8)) testing.TestError!void {
+    let r = testing.expect_eq([]u8, want, got.as_slice())
+    got.deinit()
+    r
+}
+
+test "the encoding guide's examples" (alloc: mem.Allocator) {
+    // "A simple message": field 1 = 150 is 08 96 01.
+    let a: [3]u8 = [0x08, 0x96, 0x01]
+    expect_bytes(&a, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.scalar(Int32, 1, 150) })?)?
+    // Field 2 = "testing" is 12 07 74 65 73 74 69 6e 67.
+    let b: [9]u8 = [0x12, 0x07, 0x74, 0x65, 0x73, 0x74, 0x69, 0x6e, 0x67]
+    expect_bytes(&b, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.bytes(2, "testing") })?)?
+    // Packed field 4 = [3, 270, 86942] is 22 06 03 8e 02 9e a7 05.
+    let c: [8]u8 = [0x22, 0x06, 0x03, 0x8e, 0x02, 0x9e, 0xa7, 0x05]
+    let xs: [3]i32 = [3, 270, 86942]
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var w = Writer.of(&mut out)
+    w.packed(Int32, 4, &xs)?
+    expect_bytes(&c, out)?
+}
+
+test "int32 -1 is ten bytes; sint32 -1 is one" (alloc: mem.Allocator) {
+    let ten: [11]u8 = [0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    expect_bytes(&ten, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.scalar(Int32, 1, -1) })?)?
+    let one: [2]u8 = [0x08, 0x01]
+    expect_bytes(&one, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.scalar(SInt32, 1, -1) })?)?
+}
+
+test "zigzag" {
+    let cases: [6](i32, u32) = [(0, 0), (-1, 1), (1, 2), (-2, 3), (2147483647, 4294967294), (-2147483648, 4294967295)]
+    for c in cases {
+        testing.expect_eq(u32, c.1, zigzag32(c.0))?
+        testing.expect_eq(i32, c.0, unzigzag32(c.1))?
+    }
+    testing.expect_eq(u64, 18446744073709551615, zigzag64(-9223372036854775808))?
+    testing.expect_eq(i64, -9223372036854775808, unzigzag64(18446744073709551615))?
+}
+
+test "fixed-width values are little endian" (alloc: mem.Allocator) {
+    let f: [5]u8 = [0x0d, 0x01, 0x02, 0x03, 0x04]
+    expect_bytes(&f, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.put(Fixed32, 1, 0x04030201) })?)?
+    let d: [9]u8 = [0x11, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f]
+    expect_bytes(&d, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.put(Double, 2, 1.0) })?)?
+    // -0.0 is not the default: it is written.
+    let z: [5]u8 = [0x1d, 0, 0, 0, 0x80]
+    expect_bytes(&z, encoded(alloc, fn | | (w: &mut Writer) EncodeError!void { w.scalar(Float, 3, -0.0) })?)?
+}
+
+test "varints: limits and round trips" (alloc: mem.Allocator) {
+    let max: [10]u8 = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    var r = Reader.of(Input { data: &max, alloc })?
+    testing.expect_eq(u64, 18446744073709551615, r.varint()?)?
+    // An 11-byte varint, and a 10th byte with bits beyond 64.
+    let long: [11]u8 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    var l = Reader.of(Input { data: &long, alloc })?
+    testing.expect(l.varint() is Err(.Invalid(.VarintTooLong, _)))?
+    let over: [10]u8 = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]
+    var o = Reader.of(Input { data: &over, alloc })?
+    testing.expect(o.varint() is Err(.Invalid(.VarintOverflow, _)))?
+    let cut: [2]u8 = [0x96, 0x81]
+    var c = Reader.of(Input { data: &cut, alloc })?
+    testing.expect(c.varint() is Err(.Invalid(.Truncated, _)))?
+    for v in [0u64, 1, 127, 128, 300, 16383, 16384, 4294967295, 18446744073709551615] {
+        var buf: [10]u8 = [0u8] ** 10
+        let n = varint_into(v, &mut buf)
+        testing.expect_eq(usize, varint_len(v), n)?
+        let s: []u8 = &buf
+        var back = Reader.of(Input { data: s.slice(0, n) ?? s, alloc })?
+        testing.expect_eq(u64, v, back.varint()?)?
+    }
+}
+
+test "keys: bad field numbers, wire types and groups are errors" (alloc: mem.Allocator) {
+    let zero: [2]u8 = [0x00, 0x01]
+    var a = Reader.of(Input { data: &zero, alloc })?
+    testing.expect(a.next_key() is Err(.Invalid(.InvalidFieldNumber, _)))?
+    let six: [1]u8 = [0x0e]
+    var b = Reader.of(Input { data: &six, alloc })?
+    testing.expect(b.next_key() is Err(.Invalid(.InvalidWireType(6), _)))?
+    let group: [1]u8 = [0x0b]
+    var g = Reader.of(Input { data: &group, alloc })?
+    testing.expect(g.next_key() is Err(.Invalid(.Group, _)))?
+    // Field 2^29 is one past the largest.
+    let big: [5]u8 = [0x80, 0x80, 0x80, 0x80, 0x20]
+    var h = Reader.of(Input { data: &big, alloc })?
+    testing.expect(h.next_key() is Err(.Invalid(.InvalidFieldNumber, _)))?
+}
+
+test "int32 reads a 64-bit varint and keeps the low 32 bits" (alloc: mem.Allocator) {
+    let ten: [11]u8 = [0x08, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    var r = Reader.of(Input { data: &ten, alloc })?
+    let k = r.next_key()? ?? return Err(testing.fail("no key"))
+    testing.expect_eq(i32, -2, r.read(Int32, k)?)?
+    testing.expect(r.next_key()? is None)?
+}
+
+test "a wrong wire type names the offset of the key" (alloc: mem.Allocator) {
+    let b: [2]u8 = [0x0d, 0x01]
+    var r = Reader.of(Input { data: &b, alloc })?
+    let k = r.next_key()? ?? return Err(testing.fail("no key"))
+    match r.read(Int32, k) {
+        Err(.Invalid(.WrongWireType(5), loc)) => testing.expect_eq(usize, 0, loc.offset)?,
+        _ => return Err(testing.fail("expected WrongWireType")),
+    }
+}
+
+test "lengths beyond the input are rejected before allocating" (alloc: mem.Allocator) {
+    // Field 1, length 2^31 - 1, then two bytes.
+    let b: [8]u8 = [0x0a, 0xff, 0xff, 0xff, 0xff, 0x07, 0x61, 0x62]
+    var r = Reader.of(Input { data: &b, alloc })?
+    let k = r.next_key()? ?? return Err(testing.fail("no key"))
+    testing.expect(r.text(k) is Err(.Invalid(.TooLarge, _)))?
+}
+
+test "strings are checked to be UTF-8" (alloc: mem.Allocator) {
+    let b: [4]u8 = [0x0a, 0x02, 0xc3, 0x28]
+    var r = Reader.of(Input { data: &b, alloc })?
+    let k = r.next_key()? ?? return Err(testing.fail("no key"))
+    testing.expect(r.text(k) is Err(.Invalid(.InvalidUtf8, _)))?
+}
+
+test "repeated scalars accept packed and unpacked elements" (alloc: mem.Allocator) {
+    // [1, 2] packed, then 3 unpacked, then a packed run of fixed32 with a short tail.
+    let b: [6]u8 = [0x0a, 0x02, 0x01, 0x02, 0x08, 0x03]
+    var r = Reader.of(Input { data: &b, alloc })?
+    var xs = List(u32).init(alloc)
+    errdefer xs.deinit()
+    while r.next_key()? is Some(k) {
+        var it = r.elements(UInt32, k)?
+        while it.next()? is Some(v) { xs.push(v).map_err(oom)? }
+    }
+    let want: [3]u32 = [1, 2, 3]
+    testing.expect_eq([]u32, &want, xs.as_slice())?
+    let short: [5]u8 = [0x0a, 0x03, 0x01, 0x02, 0x03]
+    var s = Reader.of(Input { data: &short, alloc })?
+    let k = s.next_key()? ?? return Err(testing.fail("no key"))
+    var it = s.elements(Fixed32, k)?
+    xs.deinit()
+    testing.expect(it.next() is Err(.Invalid(.Truncated, _)))?
+}
+
+test "unknown fields are kept byte for byte" (alloc: mem.Allocator) {
+    let b: [14]u8 = [0x08, 0x96, 0x01, 0x11, 1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 0x00]
+    var r = Reader.of(Input { data: &b, alloc })?
+    var unknown = List(u8).init(alloc)
+    errdefer unknown.deinit()
+    while r.next_key()? is Some(k) { unknown.extend_from_slice(r.skip(k)?)? }
+    testing.expect_eq([]u8, &b, unknown.as_slice())?
+    unknown.deinit()
+}
+
+test "begin and end move the contents when the length takes two bytes" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var w = Writer.of(&mut out)
+    let o = w.begin(1)?
+    for _ in 0..200 { w.raw("x")? }
+    w.end(o)?
+    testing.expect_eq(usize, 203, out.len())?
+    let head = out.as_slice().slice(0, 4) ?? ""
+    let want: [4]u8 = [0x0a, 0xc8, 0x01, b'x']
+    testing.expect_eq([]u8, &want, head)?
+    out.deinit()
+}
+
+test "the size limit" (alloc: mem.Allocator) {
+    let b: [4]u8 = [0x08, 0x01, 0x08, 0x02]
+    let res = Reader.with_limits(Input { data: &b, alloc }, Limits { max_size: 3, max_depth: 100 })
+    testing.expect(res is Err(.Invalid(.TooLarge, _)))?
+}
