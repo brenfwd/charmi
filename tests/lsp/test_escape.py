@@ -5,7 +5,7 @@ borrows it for the call only or the function may keep or return it; a
 function whose parameters hold no reference and a generic get no such line.
 Boundary annotations (D-1721): a parameter declared `@noescape` / `@escapes`
 says so in the hover, hover on the attribute explains it, and completion after
-`@` before a parameter offers both.
+`@` before a parameter offers both."""
 
 from __future__ import annotations
 
