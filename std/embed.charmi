@@ -1,0 +1,387 @@
+// std.embed: the value of `@embed_dir("path")`, a read-only file tree
+// compiled into the program (spec 6.1; phase 9a, decisions D-1900..D-1919).
+//
+// The compiler reads the directory while it checks the call and makes one
+// constant `Dir`: every file's path, bytes and sha256, sorted bytewise by
+// path (`/` on every host).  Nothing here touches the file system: `get`,
+// `entry` and `dir` are lookups in that constant, safe at run time and in
+// comptime code.  `Dir` is plain data (`Copy`, no allocator, no `deinit`).
+//
+// The constant is one byte table: a header (the number of entries, u32 LE,
+// and a version word), then 48-byte records (path offset, path length, data
+// offset, data length, all u32 LE, and the 32-byte sha256), then the bytes
+// of the paths and files.  `dir("sub")` is a view of a run of records that
+// share the prefix `sub/`; paths in the view are relative to it.  The
+// layout is the compiler's; a program only uses the API below.
+
+import std.testing
+
+/// One embedded file.  All three slices point into the compiled-in table:
+/// nothing is copied.
+pub const Entry = struct {
+    /// The path below the embedded directory, `/`-separated, with no leading `/`.
+    pub path: []u8,
+    /// The file's bytes.
+    pub bytes: []u8,
+    /// `bytes.len`.
+    pub size: usize,
+    /// The sha256 of `bytes`, computed by the compiler (an ETag for free).
+    pub hash: [32]u8,
+
+    /// `hash` as 64 lowercase hex digits.
+    pub fn hash_hex(self: &Self) [64]u8 {
+        var out: [64]u8 = [48u8] ** 64
+        var i: usize = 0
+        while i < 32 {
+            let b = self.hash[i]
+            out[2 * i] = hex_digit(b >> 4)
+            out[2 * i + 1] = hex_digit(b & 15)
+            i = i + 1
+        }
+        out
+    }
+}
+
+fn hex_digit(d: u8) u8 { if d < 10 { 48 +% d } else { 87 +% d } }
+
+const HEADER: usize = 8
+const RECORD: usize = 48
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn rd32(b: []u8, at: usize) usize {
+    let v = (byte(b, at) as u32) |
+        ((byte(b, at +% 1) as u32) << 8) |
+        ((byte(b, at +% 2) as u32) << 16) |
+        ((byte(b, at +% 3) as u32) << 24)
+    v as usize
+}
+
+/// Bytewise order of two paths: negative, zero or positive.
+fn cmp(a: []u8, b: []u8) i32 {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i = i + 1
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    0
+}
+
+/// `vis` against the directory prefix `sub` + "/": 0 when `vis` starts
+/// with it, else the order of `vis` and that prefix.
+fn cmp_dir(vis: []u8, sub: []u8) i32 {
+    let n = sub.len +% 1
+    var i: usize = 0
+    while i < n {
+        if i >= vis.len { return -1 }
+        let c: u8 = if i < sub.len { sub[i] } else { 47 }
+        if vis[i] < c { return -1 }
+        if vis[i] > c { return 1 }
+        i = i +% 1
+    }
+    0
+}
+
+/// A path that never names an entry: absolute, with a `\`, or with a `..`
+/// segment (no traversal; such a path is `None`, never a panic).
+fn bad_path(p: []u8) bool {
+    if p.len == 0 or byte(p, 0) == 47 or mem_has(p, 92) { return true }
+    var start: usize = 0
+    var i: usize = 0
+    while i <= p.len {
+        if i == p.len or byte(p, i) == 47 {
+            if i -% start == 2 and byte(p, start) == 46 and byte(p, start +% 1) == 46 {
+                return true
+            }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    false
+}
+
+fn mem_has(p: []u8, c: u8) bool {
+    for x in p {
+        if x == c { return true }
+    }
+    false
+}
+
+/// An embedded directory (or a subtree of one): `@embed_dir("path")` has
+/// this type.  Entries are sorted bytewise by path.
+pub const Dir = struct {
+    blob: []u8,
+    lo: usize,
+    hi: usize,
+    strip: usize,
+
+    /// The number of files.
+    pub fn len(self: &Self) usize { self.hi -% self.lo }
+
+    /// True when there are no files.
+    pub fn is_empty(self: &Self) bool { self.hi <= self.lo }
+
+    fn path_of(self: &Self, i: usize) []u8 {
+        let base = HEADER +% i *% RECORD
+        let off = rd32(self.blob, base) +% self.strip
+        let end = rd32(self.blob, base +% 4) +% rd32(self.blob, base)
+        self.blob.slice(off, end) ?? &[]
+    }
+
+    /// Entry number `i` of the view, in path order (`None` past the end).
+    pub fn at(self: &Self, i: usize) ?Entry {
+        let r = self.lo +% i
+        if r < self.lo or r >= self.hi { return None }
+        let base = HEADER +% r *% RECORD
+        let d = rd32(self.blob, base +% 8)
+        let n = rd32(self.blob, base +% 12)
+        let bytes = self.blob.slice(d, d +% n) ?? &[]
+        var h: [32]u8 = [0u8] ** 32
+        var k: usize = 0
+        while k < 32 {
+            h[k] = byte(self.blob, base +% 16 +% k)
+            k = k + 1
+        }
+        Some(Entry { path: self.path_of(r), bytes: bytes, size: bytes.len, hash: h })
+    }
+
+    /// The index in the view of the entry at `path`.
+    fn find(self: &Self, path: []u8) ?usize {
+        if bad_path(path) { return None }
+        var lo = self.lo
+        var hi = self.hi
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) / 2)
+            let c = cmp(self.path_of(mid), path)
+            if c == 0 { return Some(mid -% self.lo) }
+            if c < 0 { lo = mid +% 1 } else { hi = mid }
+        }
+        None
+    }
+
+    /// True when the tree has a file at `path`.
+    pub fn contains(self: &Self, path: []u8) bool { self.find(path).is_some() }
+
+    /// The bytes of the file at `path` (`/`-separated, relative to this
+    /// directory); `None` when there is none, also for a path with `..`, a
+    /// leading `/` or a `\`.
+    pub fn get(self: &Self, path: []u8) ?[]u8 {
+        let i = self.find(path) ?? return None
+        let e = self.at(i) ?? return None
+        Some(e.bytes)
+    }
+
+    /// The entry at `path`: its bytes, size and sha256.
+    pub fn entry(self: &Self, path: []u8) ?Entry {
+        let i = self.find(path) ?? return None
+        self.at(i)
+    }
+
+    /// The files in path order: `for e in site.entries() { .. }`.
+    pub fn entries(self: &Self) Entries { Entries { dir: *self, i: 0 } }
+
+    /// The files below `sub` (`"css"`, `"a/b"`) as a directory of their
+    /// own: its paths are relative to `sub`.  Empty when `sub` holds no file.
+    pub fn dir(self: &Self, sub: []u8) Dir {
+        var s = sub
+        while s.len > 0 and byte(s, s.len -% 1) == 47 { s = s.slice(0, s.len -% 1) ?? &[] }
+        if bad_path(s) {
+            return Dir { blob: self.blob, lo: self.lo, hi: self.lo, strip: self.strip }
+        }
+        // The first entry at or after the prefix, then the first past it.
+        var lo = self.lo
+        var hi = self.hi
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) / 2)
+            if cmp_dir(self.path_of(mid), s) < 0 { lo = mid +% 1 } else { hi = mid }
+        }
+        let first = lo
+        hi = self.hi
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) / 2)
+            if cmp_dir(self.path_of(mid), s) <= 0 { lo = mid +% 1 } else { hi = mid }
+        }
+        Dir { blob: self.blob, lo: first, hi: lo, strip: self.strip +% s.len +% 1 }
+    }
+}
+
+/// The bytes of the file at the literal `path` of `d`, checked at compile time:
+/// `embed.file(SITE, "index.html")` is `SITE.get("index.html")` without the `?`,
+/// and a path with no file stops the build (C011) naming the closest path that
+/// exists.  (A method could not do it: the table and the path must both be
+/// comptime parameters, which a method's `self` cannot be.)
+pub fn file(comptime d: Dir, comptime path: []u8) []u8 {
+    comptime if not d.contains(path) {
+        const M = missing(d, path)
+        @compile_error(M.buf[0..M.len])
+    }
+    d.get(path) ?? &[]
+}
+
+/// `Dir.entries()`.
+pub const Entries = struct {
+    dir: Dir,
+    i: usize,
+
+    pub fn next(self: &mut Self) ?Entry {
+        let e = self.dir.at(self.i) ?? return None
+        self.i = self.i +% 1
+        Some(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The message of `Dir.file` for a path that is not there.
+
+const MSG_MAX: usize = 400
+
+/// A fixed buffer for the message (comptime code builds it without an allocator).
+const Msg = struct {
+    buf: [400]u8,
+    len: usize,
+}
+
+fn put(m: &mut Msg, s: []u8) {
+    for c in s {
+        let at = m.len
+        if at < 400 {
+            m.buf[at] = c
+            m.len = at +% 1
+        }
+    }
+}
+
+/// The number of single-byte edits between `a` and `b` (the first 64 bytes of each).
+fn edit_distance(a: []u8, b: []u8) usize {
+    var prev: [65]usize = [0usize] ** 65
+    var cur: [65]usize = [0usize] ** 65
+    let p: []mut usize = &mut prev
+    let c: []mut usize = &mut cur
+    let n = if a.len < 64 { a.len } else { 64 }
+    let m = if b.len < 64 { b.len } else { 64 }
+    var j: usize = 0
+    while j <= m {
+        match p.get_mut(j) {
+            Some(x) => { *x = j },
+            None => {},
+        }
+        j = j +% 1
+    }
+    var i: usize = 0
+    while i < n {
+        match c.get_mut(0) {
+            Some(x) => { *x = i +% 1 },
+            None => {},
+        }
+        j = 0
+        while j < m {
+            let same = byte(a, i) == byte(b, j)
+            let up = *(p.get(j +% 1) ?? &0) +% 1
+            let left = *(c.get(j) ?? &0) +% 1
+            let diag = *(p.get(j) ?? &0) +% (if same { 0 } else { 1 })
+            var best = up
+            if left < best { best = left }
+            if diag < best { best = diag }
+            match c.get_mut(j +% 1) {
+                Some(x) => { *x = best },
+                None => {},
+            }
+            j = j +% 1
+        }
+        j = 0
+        while j <= m {
+            let v = *(c.get(j) ?? &0)
+            match p.get_mut(j) {
+                Some(x) => { *x = v },
+                None => {},
+            }
+            j = j +% 1
+        }
+        i = i +% 1
+    }
+    *(p.get(m) ?? &0)
+}
+
+fn missing(d: Dir, path: []u8) Msg {
+    var m = Msg { buf: [0u8] ** 400, len: 0 }
+    put(&mut m, "there is no embedded file `")
+    put(&mut m, path)
+    put(&mut m, "`")
+    var best: []u8 = ""
+    var best_d: usize = 1000000
+    var i: usize = 0
+    while i < d.len() {
+        let e = d.at(i) ?? break
+        let dist = edit_distance(e.path, path)
+        if dist < best_d {
+            best_d = dist
+            best = e.path
+        }
+        i = i +% 1
+    }
+    if best.len > 0 {
+        put(&mut m, "; the closest path is `")
+        put(&mut m, best)
+        put(&mut m, "` (paths are relative to the embedded directory and use `/`)")
+    } else {
+        put(&mut m, "; the embedded directory has no files")
+    }
+    m
+}
+
+const TREE = @embed_dir("embed_testdata")
+
+test "entries are sorted and complete" {
+    testing.expect_eq(usize, 3, TREE.len())?
+    var i: usize = 0
+    var prev: []u8 = ""
+    while i < TREE.len() {
+        let e = TREE.at(i) ?? return Err(error.Missing)
+        testing.expect(i == 0 or cmp(prev, e.path) < 0)?
+        prev = e.path
+        i = i +% 1
+    }
+    testing.expect(TREE.at(3).is_none())?
+}
+
+test "get, entry and contains" {
+    testing.expect(cmp("alpha\n", TREE.get("a.txt") ?? "") == 0)?
+    testing.expect(TREE.contains("sub/c.txt"))?
+    testing.expect(not TREE.contains("sub"))?
+    testing.expect(not TREE.contains(".hidden"))?
+    let e = TREE.entry("sub/b.txt") ?? return Err(error.Missing)
+    testing.expect_eq(usize, 5, e.size)?
+    testing.expect_eq(usize, 64, e.hash_hex().len)?
+}
+
+test "paths with traversal are None" {
+    testing.expect(TREE.get("../a.txt").is_none())?
+    testing.expect(TREE.get("/a.txt").is_none())?
+    testing.expect(TREE.get("sub/../a.txt").is_none())?
+    testing.expect(TREE.get("sub\\b.txt").is_none())?
+}
+
+test "dir views" {
+    let sub = TREE.dir("sub")
+    testing.expect_eq(usize, 2, sub.len())?
+    testing.expect(sub.contains("b.txt"))?
+    testing.expect(TREE.dir("su").is_empty())?
+    testing.expect(TREE.dir("sub/").len() == 2)?
+}
+
+test "file checks a literal path" {
+    testing.expect_eq(usize, 6, file(TREE, "a.txt").len)?
+}
+
+test "edit distance picks the closest path" {
+    testing.expect_eq(usize, 0, edit_distance("abc", "abc"))?
+    testing.expect_eq(usize, 1, edit_distance("abc", "abd"))?
+    testing.expect_eq(usize, 3, edit_distance("", "abc"))?
+    let m = missing(TREE, "sub/bb.txt")
+    let text: []u8 = &m.buf
+    testing.expect(cmp(text.slice(0, 5) ?? "", "there") == 0)?
+    testing.expect(mem_has(text.slice(0, m.len) ?? "", 96))?
+}

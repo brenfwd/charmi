@@ -7,9 +7,11 @@
 // The front end asks them through these functions: `isfile`, `isdir`,
 // `exists`, `islink`, `realpath`, `readlink`, `listdir` (and `exact_case`
 // through it), `read_text`, plus the whole questions `embed` (what reading
-// an `@embed_file` target gave), `tree` (whether a package-cache checkout
-// still hashes to its locked hash) and `csyms` (the symbols of an `@link`
-// library).  While the compile's `Diagnostics` log is on, each question is
+// an `@embed_file` target or a file of an `@embed_dir` tree gave), `tree`
+// (whether a package-cache checkout still hashes to its locked hash),
+// `csyms` (the symbols of an `@link` library), and `@embed_dir`'s walk
+// through sema's C calls: `dirnames` (a directory's names) and `kind` (what
+// is at a path).  While the compile's `Diagnostics` log is on, each question is
 // recorded with its answer (`Diagnostics.log_note`): "1" / "0", the real
 // path, the sha256 of a file's bytes or of a directory's sorted names, "!"
 // and the errno for a failure.  `replay` asks every recorded question again
@@ -47,6 +49,8 @@ pub const OP_EMBED: u8 = 9
 pub const OP_TREE: u8 = 10
 pub const OP_CSYMS: u8 = 11
 pub const OP_CFACTS: u8 = 12
+pub const OP_DIRNAMES: u8 = 13
+pub const OP_KIND: u8 = 14
 
 /// `"1"` or `"0"` (the answers recorded).
 pub fn bool_answer(b: bool) []u8 { if b { "1" } else { "0" } }
@@ -208,6 +212,73 @@ fn names_digest(names: []u8, out: &mut List(u8)) Abort!void {
     }
     starts.deinit()
     hex(&h.finish(), out)
+}
+
+/// The names of directory `path` through sema's C calls (`sys.list_dir`:
+/// `@embed_dir`'s walk, D-1905), appended NUL-ended to `out`, recorded
+/// (whole question `dirnames`: the digest of the sorted names, or `!` and the
+/// errno).  0, or the errno.
+pub fn list_dir_sys(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) Abort!i32 {
+    let start = out.len()
+    let ec = sys.list_dir(path, out)
+    if ds.logging() {
+        var a = List(u8).init(heap.page())
+        errdefer a.deinit()
+        dirnames_answer(ec, out.as_slice().slice(start, out.len()) ?? "", &mut a)?
+        ds.log_note(OP_DIRNAMES, path, a.as_slice())
+        a.deinit()
+    }
+    Ok(ec)
+}
+
+fn dirnames_answer(ec: i32, names: []u8, out: &mut List(u8)) Abort!void {
+    if ec != 0 {
+        put(out, "!")?
+        return errno_name(ec, out)
+    }
+    names_digest(names, out)
+}
+
+/// What is at `path` as `@embed_dir` sees it, through sema's C calls: `Dir`
+/// for a directory, else what reading it with limit 0 gives (the size of a
+/// file that is not empty, `probe` takes the bytes of one that is).
+/// Recorded (whole question `kind`: `d`, `f`, `o`, `t` and the size, or `!`
+/// and the errno).
+pub fn kind_sys(ds: &mut Diagnostics, path: []u8, probe: &mut List(u8)) Abort!sys.ReadOutcome {
+    let k = kind_now(path, probe)
+    if ds.logging() {
+        var a = List(u8).init(heap.page())
+        errdefer a.deinit()
+        kind_answer(k, &mut a)?
+        ds.log_note(OP_KIND, path, a.as_slice())
+        a.deinit()
+    }
+    Ok(k)
+}
+
+fn kind_now(path: []u8, probe: &mut List(u8)) sys.ReadOutcome {
+    if sys.is_dir(path) { return sys.ReadOutcome.Dir }
+    sys.read_regular(path, 0, probe)
+}
+
+fn kind_answer(k: sys.ReadOutcome, out: &mut List(u8)) Abort!void {
+    match k {
+        sys.ReadOutcome.Dir => put(out, "d"),
+        sys.ReadOutcome.Read => put(out, "f"),
+        sys.ReadOutcome.NotRegular => put(out, "o"),
+        sys.ReadOutcome.TooLarge(n) => {
+            put(out, "t")?
+            diagnostics.add_u64(out, n)
+        },
+        sys.ReadOutcome.TooLargeRead(n) => {
+            put(out, "t")?
+            diagnostics.add_u64(out, n)
+        },
+        sys.ReadOutcome.Errno(e) => {
+            put(out, "!")?
+            errno_name(e, out)
+        },
+    }
 }
 
 fn word_at(names: []u8, a: usize) []u8 {
@@ -866,6 +937,21 @@ pub fn answer_now(
         return put(out, bool_answer(ok))
     }
     if op == OP_CSYMS { return csyms.symbols_answer(env, ds, arg, out) }
+    if op == OP_DIRNAMES {
+        var names = List(u8).init(heap.page())
+        errdefer names.deinit()
+        let ec = sys.list_dir(arg, &mut names)
+        dirnames_answer(ec, names.as_slice(), out)?
+        names.deinit()
+        return Ok()
+    }
+    if op == OP_KIND {
+        var probe = List(u8).init(heap.page())
+        errdefer probe.deinit()
+        kind_answer(kind_now(arg, &mut probe), out)?
+        probe.deinit()
+        return Ok()
+    }
     if op == OP_CFACTS {
         let sep = mem.index_of(u8, arg, 0) ?? return put(out, "?")
         var cdir = List(u8).init(heap.page())

@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # a std-heavy analysis (5f's test_env imports std.env, io, fs, process) took
 # over 20 s at load ~70.  Only a hang reaches it; a test that expects no
 # message passes its own short timeout.
-DEFAULT_TIMEOUT = 120.0
+DEFAULT_TIMEOUT = 120.0 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # D-1478
 
 
 def server_argv() -> list[str]:

@@ -365,7 +365,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   reports one D012 per libc symbol the libcrypto archive needs (50 errors) before it checks the OpenSSL directory; charmi0 gave
   the one "no OpenSSL" error.  tests/unit/test_openssl.py LinkTests (6 tests) are expectedFailure.
 - 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
-- audit 2026-11-10, 9a `@embed_dir` (user 2026-11-07): an embedded read-only file tree for static web assets, planned in docs/checklists/phase9a-embed-dir.md (all 14 items open, queued after 7h) but never started and in no spec box (Phase 9 is "removed"); only its live-reload follow-up is in docs/future.md.  Decide: schedule it after Phase 11 or drop the checklist.
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
@@ -391,3 +390,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dry-run`.
 - **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
+
+## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)
+* The C011 of `embed.file(SITE, "typo")` points at the `@compile_error` in std/embed.charmi and shows the instantiating
+  call only in a note that prints the start of the table (`Dir { blob: "\x03..."`).  The span should be the user's call and
+  the blob should not be printed.  Needs `@compile_error_at` with the caller's span from a plain function (or the instance
+  note abbreviating long comptime arguments); not done because both are compiler-wide changes outside this slice.
+* `hash_hex()` returns `[64]u8` by value, so comparing it with a header takes a binding and a slice; a `Entry.etag()` helper
+  or slice-returning API waits for how `std.str` wants to spell small fixed strings.
+* A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".
