@@ -1359,7 +1359,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 
 - [x] 11a. Infrastructure: the error-code table owned by charmc, message-text checks in the test corpus, `tools/ergo_counts.py` and its baseline.
 - [x] 11b. Small sugar: `Ok()` for `E!void`, `&[]` typed from the expected type, string-literal branches joined to `[]u8`, constructor arms typed from sibling arms, linear closure calls, warning W002 for a local shadowing an import alias.
-- [ ] 11c. `defer x.deinit()` for linear values, with `errdefer`'s named-value disarm rule on every exit.
+- [x] 11c. `defer x.deinit()` for linear values, with `errdefer`'s named-value disarm rule on every exit.
 - [x] 11d. Pattern tests: `e is PAT` as a boolean, and binding in `if` / `while` conditions with `and` chains.
 - [ ] 11e. `let PAT = e else { .. }`.
 - [ ] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
