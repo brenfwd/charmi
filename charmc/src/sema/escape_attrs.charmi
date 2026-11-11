@@ -296,3 +296,98 @@ pub fn refuse(ck: &mut Checker, p: ast.Param, what: []u8) Abort!void {
     let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
     Ok()
 }
+
+/// The `@noescape` mask of a `fn` type `fn(@noescape []u8) void` whose
+/// parameter types are `params` (D-1721); T060 on an `extern "c"` function
+/// type (no body to check) and on a parameter that holds no reference.
+/// `@escapes` is what a call through a `fn` value assumes anyway: accepted,
+/// no effect.
+pub fn fn_type_promise(ck: &mut Checker, ft: ast.FnTypeExpr, params: []TypeId) Abort!u64 {
+    let marked = ft.noescape | ft.escapes
+    if marked == 0 { return Ok(0) }
+    var nodes = List(NodeId).init(ck.alloc)
+    defer nodes.deinit()
+    oom(nodes.extend_from_slice(ck.ast.list(ft.params)))?
+    var noescape: u64 = 0
+    var i: u32 = 0
+    for pt in params {
+        let bit = if i < MASK_BITS { (1 as u64) << (i as u64) } else { 0 }
+        let node = *(nodes.get(i as usize) ?? break)
+        i = i +% 1
+        if bit & marked == 0 { continue }
+        let span = (ck.ast.get(node) ?? return Err(Abort.Internal)).span
+        let name = if bit & ft.noescape != 0 { NOESCAPE } else { ESCAPES }
+        if ft.is_extern_c {
+            let mk = ck.ds.mark()
+            ck.ds().push("`@")?
+            ck.ds().push(name)?
+            ck.ds().push("` cannot be checked on a C function pointer")?
+            let msg = ck.ds.since(mk)
+            let label = state.txt(ck, "no body to check")?
+            let help = state.txt(
+                ck,
+                "remove it: the compiler cannot see a C function's body, so a call through it keeps its reference arguments (spec 4.4, decisions D-1721)",
+            )?
+            let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
+            continue
+        }
+        if not types.contains_ref(ck.ts, pt)? {
+            if types.contains_param(&ck.ts, pt)? { continue }  // a generic's `T`: per instance
+            let mk = ck.ds.mark()
+            ck.ds().push("`@")?
+            ck.ds().push(name)?
+            ck.ds().push("` applies to parameters that can hold a reference; `")?
+            state.push_type(ck, pt)?
+            ck.ds().push("` holds none")?
+            let msg = ck.ds.since(mk)
+            let label = state.txt(ck, "nothing to borrow")?
+            let help = state.txt(
+                ck,
+                "remove it: only a reference, a slice, a `dyn` view or a value holding one can be kept borrowed (spec 4.4, decisions D-1721)",
+            )?
+            let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
+            continue
+        }
+        noescape = noescape | (bit & ft.noescape)
+    }
+    Ok(noescape)
+}
+
+/// T060 for each `@noescape` parameter of the interface member `decl` whose
+/// type in `params` (the signature's, `self` excluded: AST parameter
+/// `first + k` is `params[k]`) holds no reference and does not depend on
+/// `Self`.  Returns `noescape` without those parameters' bits.
+pub fn check_member_types(
+    ck: &mut Checker,
+    decl: NodeId,
+    noescape: u64,
+    first: u32,
+    params: []TypeId,
+) Abort!u64 {
+    let f = match ck.ast.get(decl) {
+        Some(n) => match &n.kind {
+            Kind.FnDecl(f) => *f,
+            _ => return Ok(noescape),
+        },
+        None => return Ok(noescape),
+    }
+    var ps = List(ast.Param).init(ck.alloc)
+    defer ps.deinit()
+    for id in ck.ast.list(f.params) {
+        if param_at(&ck.ast, id) is Some(p) { oom(ps.push(p))? }
+    }
+    var out = noescape
+    var k: u32 = 0
+    for pt in params {
+        let i = first +% k
+        k = k +% 1
+        if i >= MASK_BITS { break }
+        let bit = (1 as u64) << (i as u64)
+        if noescape & bit == 0 { continue }
+        if types.contains_ref(ck.ts, pt)? or types.contains_param(&ck.ts, pt)? { continue }
+        let p = *(ps.get(i as usize) ?? continue)
+        no_reference(ck, p, pt)?
+        out = out & ~bit
+    }
+    Ok(out)
+}

@@ -428,6 +428,9 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         (Ty.Struct(_), Ty.Fn(_)) => if ck.ts.closure_of(src).is_some() {
             return closure_to_fn(ck, h, src, target)
         },
+        (Ty.Fn(_), Ty.Fn(_)) => if fn_promise_coerces(ck, h, src, target)? {
+            return fn_to_promised(ck, h, target)
+        },
         _ => {},
     }
     var help: ?Text = None
@@ -474,6 +477,11 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                         "a C function pointer is called only inside `unsafe`, so it is no safe `fn` value: wrap the call in a Charmi function and pass that (decisions D-333)",
                     )?
                 }
+            } else if t.noescape & ~s.noescape != 0 {
+                help = help_text(
+                    ck,
+                    "a `fn` value may keep its arguments, and nothing here shows that it does not: name the function itself (`f`, checked against the promise), or drop `@noescape` from the type (spec 4.4, decisions D-1721)",
+                )?
             },
             _ => {
                 let tres = types.is_result(&ck.ts, target)
@@ -672,6 +680,9 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
         let p = targ(ck, target, 0)
         if coerces_to(ck, bc, h, p)? { return Ok(true) }
     }
+    if (ck.ts.kind(src), ck.ts.kind(target)) is (Ty.Fn(_), Ty.Fn(_)) {
+        return fn_promise_coerces(ck, h, src, target)
+    }
     match ck.ts.kind(src) {
         Ty.Range(s) => return Ok(
             match ck.ts.kind(target) {
@@ -724,13 +735,51 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
                 let ret = info.ret
                 let sig = closure_sig(ck, params, ret)?
                 // a `!T` closure as a `fn(..) E!T`: `closure_to_fn` checks its errors (D-1832)
-                return Ok(sig == target or closures.set_fit(ck, src, target).is_some())
+                let bare = ck.ts.unpromised(target)?
+                return Ok(sig == bare or closures.set_fit(ck, src, target).is_some())
             },
             None => {},
         },
         _ => {},
     }
     Ok(false)
+}
+
+/// A function named directly (`HFnRef`): its body is visible, so the borrow
+/// stage can check it against a `fn` type's `@noescape` promises (D-1721).
+fn named_fn(ck: &mut Checker, h: ExprId) ?u32 {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.FnRef(r) => Some(r.func),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// `fn` type `src` coerces to `target`, which differs at most in its
+/// `@noescape` promises (D-1721): a function named directly coerces to any
+/// promise (the borrow stage checks its body, B005); any other `fn` value
+/// only drops promises, never adds one.
+fn fn_promise_coerces(ck: &mut Checker, h: ExprId, src: TypeId, target: TypeId) Abort!bool {
+    let (s, t) = match (ck.ts.kind(src), ck.ts.kind(target)) {
+        (Ty.Fn(s), Ty.Fn(t)) => (s, t),
+        _ => return Ok(false),
+    }
+    if s.noescape == t.noescape { return Ok(false) }
+    if ck.ts.unpromised(src)? != ck.ts.unpromised(target)? { return Ok(false) }
+    Ok(named_fn(ck, h).is_some() or t.noescape & ~s.noescape == 0)
+}
+
+/// The `fn` value `h` as the promised type `target` (`fn_promise_coerces`):
+/// a function named directly is referred to again with the promised type
+/// (the borrow stage finds the promise there); another value is cast.
+fn fn_to_promised(ck: &mut Checker, h: ExprId, target: TypeId) Abort!ExprId {
+    let sp = hspan(ck, h)
+    match named_fn(ck, h) {
+        Some(f) => mk_fn_ref(ck, target, sp, f),
+        None => mk_coerce(ck, target, sp, h, "ptr", false),
+    }
 }
 
 /// `T.FnType(info.params, info.ret, False)`.
@@ -795,14 +844,15 @@ pub fn closure_to_fn(ck: &mut Checker, h: ExprId, st: TypeId, target: TypeId) Ab
         return Ok(h)
     }
     if self_none {
-        if sig != target and closures.set_fit(ck, st, target) is Some(fit) {
+        let bare = ck.ts.unpromised(target)?
+        if sig != bare and closures.set_fit(ck, st, target) is Some(fit) {
             // a `!T` closure as a `fn(..) E!T` (D-1832)
             let f = closures.fitted_fn(ck, fit, target, sp)? ?? return Ok(h)
             let r = mk_fn_ref(ck, target, sp, f)?
             if is_empty_struct_lit(ck, h) { return Ok(r) }
             return mk_block_then(ck, target, sp, h, r)
         }
-        if sig != target {
+        if sig != bare {
             say(ck, "mismatched types: expected `")?
             say_ty(ck, target)?
             say(ck, "`, found closure `")?

@@ -1057,10 +1057,11 @@ fn transfer_holds(
         },
         Inst.Call(call) => {
             let sum = callee_summary(k, c, &call)
-            // A summarised body, else an interface member's `@noescape` promise (D-1721).
+            // A summarised body, else a `dyn` member's or a `fn` type's `@noescape`
+            // promise (D-1721).
             let keeps = match sum {
                 Some(sm) => Some(sm),
-                None => slot_promise(c, ts, &call),
+                None => boundary_promise(k, c, ts, &call)?,
             }
             var arg_loans = List(u32).init(k.alloc)
             defer arg_loans.deinit()
@@ -4248,9 +4249,16 @@ fn untrack_operand(
 }
 
 fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: bool) Abort!void {
+    let ty = ptype(k, c, ts, p)?
     if not any {
-        let ty = ptype(k, c, ts, p)?
         if carries_loans(k, ts, ty)? or not reaches_raw(k, ts, ty)? { return Ok() }
+    } else if deref_shape(c, p).0 > 0 and
+        not types.contains_ref(ts, ty)? and
+        not reaches_raw(k, ts, ty)? {
+        // A plain value read through a pointer (`*b as u64` of a byte of the
+        // argument) copies the pointee's bytes, not the pointer's address:
+        // nothing of the loan the pointer holds reaches the result.
+        return Ok()
     }
     var hl = List(u32).init(k.alloc)
     errdefer hl.deinit()
@@ -4912,12 +4920,15 @@ fn summarize_component(
 }
 
 /// The summary pass (D-1720): the program's functions callees first, one
-/// strongly connected component of the direct call graph at a time.
+/// strongly connected component of the direct call graph at a time.  Only
+/// the summaries something reads are computed (`used_summaries`), unless
+/// `all` (the language server's hover shows every function's).
 fn summarize_program(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all: bool,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -4944,6 +4955,9 @@ fn summarize_program(
     errdefer c_list.deinit()
     let n = u32.try_from(wanted.len())?
     callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    var used = List(bool).init(alloc)
+    errdefer used.deinit()
+    if not all { used_summaries(c, ts, prog, wanted.as_slice(), &s_start, &s_list, &mut used)? }
     // components come callees first (reverse topological order)
     var ci: usize = 0
     while ci +% 1 < c_start.len() {
@@ -4953,14 +4967,86 @@ fn summarize_program(
         let members = c_list.as_slice().slice(a, e)?
         let first = *(members.get(0) ?? continue)
         if not *(wanted.get(first as usize) ?? continue) { continue }
+        // A function no summarised call reaches and no promise names: its
+        // summary would never be read (it keeps UNKNOWN_SUMMARY).
+        if not all and members.len == 1 and not *(used.get(first as usize) ?? continue) { continue }
         let recursive = members.len > 1 or calls_itself(&s_start, &s_list, first)
         summarize_component(c, ts, ds, members, recursive, memos, sums)?
     }
+    used.deinit()
     c_list.deinit()
     c_start.deinit()
     s_list.deinit()
     s_start.deinit()
     wanted.deinit()
+    Ok()
+}
+
+/// The functions whose summary something reads (`used[f]`): the callee of a
+/// direct call (`Callee.Fn`) from another function of the program or a
+/// pre-check, and every
+/// function checked against a `@noescape` promise (its own, an interface
+/// member's in a function table, a promised `fn` type's).  Entry points,
+/// tests and functions only called through `dyn` views or `fn` values have
+/// no reader (measured on charmc's own check: D-1720 item 6).
+fn used_summaries(
+    c: &Cir,
+    ts: &Types,
+    prog: &cir.Program,
+    wanted: []bool,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    used: &mut List(bool),
+) Abort!void {
+    for _ in wanted { oom(used.push(false))? }
+    var f: usize = 0
+    while f < wanted.len {
+        let a = *(s_start.get(f) ?? break) as usize
+        let e = *(s_start.get(f +% 1) ?? break) as usize
+        for g in s_list.as_slice().slice(a, e) ?? return Err(Abort.Internal) {
+            if (g as usize) != f and used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+        f = f +% 1
+    }
+    var pool = List(u32).init(used.alloc)
+    defer pool.deinit()
+    for pc in c.fn_list(prog.prechecks) {
+        pool.clear()
+        let _ = direct_callees(c, pc, &mut pool)?
+        for g in pool.as_slice() {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
+    var fid: u32 = 0
+    for g in c.functions.as_slice() {
+        if g.noescape != 0 and used.get_mut(fid as usize) is Some(x) {
+            *x = true
+        }
+        fid = fid +% 1
+    }
+    for vt in c.vtables.as_slice() {
+        let fns = c.fn_list(vt.methods)
+        let names = c.name_list(vt.method_names)
+        var i: usize = 0
+        while i < fns.len and i < names.len {
+            if member_promise(ts, vt.iface, c.bytes(names[i])) != 0 and
+                used.get_mut(fns[i] as usize) is Some(x) {
+                *x = true
+            }
+            i = i +% 1
+        }
+    }
+    for k in c.consts.as_slice() {
+        if k.value is cir.ConstValue.Fn(g) and fn_type_promise(ts, k.ty) != 0 {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
     Ok()
 }
 
@@ -4990,32 +5076,45 @@ fn member_promise(ts: &Types, iface: TypeId, name: []u8) u64 {
     }
 }
 
-/// At a call through a `dyn` view (`Callee.Slot`): the member's `@noescape`
-/// promise as a summary that keeps every other argument (the type-based
-/// rule) and none of the promised ones; None without a promise (D-1721).
-fn slot_promise(c: &Cir, ts: &Types, call: &cir.Call) ?Summary {
-    let vs = match call.callee {
-        Callee.Slot(x) => x,
-        _ => return None,
+/// The `@noescape` mask of a `fn` type (0: none, or not a `fn` type).
+fn fn_type_promise(ts: &Types, t: TypeId) u64 {
+    match ts.kind(t) {
+        Ty.Fn(f) => if f.c_abi { 0 } else { f.noescape },
+        _ => 0,
     }
-    let promised = member_promise(ts, vs.iface, c.bytes(vs.name))
-    if promised == 0 { return None }
-    Some(Summary {
+}
+
+/// At a call through a `dyn` view (`Callee.Slot`) or a `fn` value
+/// (`Callee.Indirect`): the member's or the `fn` type's `@noescape` promise
+/// as a summary that keeps every other argument (the type-based rule) and
+/// none of the promised ones; None without a promise (D-1721).
+fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Summary {
+    let promised = match call.callee {
+        Callee.Slot(vs) => member_promise(ts, vs.iface, c.bytes(vs.name)),
+        Callee.Indirect(op) => {
+            let t = otype(k, c, ts, op)?
+            fn_type_promise(ts, t)
+        },
+        _ => 0,
+    }
+    if promised == 0 { return Ok(None) }
+    Ok(Some(Summary {
         known: true,
         result: ~promised,
         stored: ~promised,
         fabricates: false,
         laundered: 0,
-    })
+    }))
 }
 
-/// Where a promise comes from: the function's own parameter attribute, or
-/// the interface member it implements.
+/// Where a promise comes from: the function's own parameter attribute, the
+/// interface member it implements, or a `fn` type it is used as.
 const Promiser = struct {
     fid: u32,
     mask: u64,
     iface: ?TypeId,
     member: Text,
+    fn_type: ?TypeId,
 }
 
 /// B005: every `@noescape` promise holds.  A function's own promise is
@@ -5047,7 +5146,8 @@ fn check_promises(
                 fid: fid,
                 mask: g.noescape,
                 iface: None,
-                member: diagnostics.EMPTY
+                member: diagnostics.EMPTY,
+                fn_type: None,
             }))?
         }
     }
@@ -5061,8 +5161,30 @@ fn check_promises(
             i = i +% 1
             let mask = member_promise(ts, vt.iface, c.bytes(name))
             if mask == 0 { continue }
-            oom(todo.push(Promiser { fid: fid, mask: mask, iface: Some(vt.iface), member: name }))?
+            oom(todo.push(Promiser {
+                fid: fid,
+                mask: mask,
+                iface: Some(vt.iface),
+                member: name,
+                fn_type: None,
+            }))?
         }
+    }
+    // A function used as a promised `fn` type (`fn(@noescape []u8) void`).
+    for k in c.consts.as_slice() {
+        let fid = match k.value {
+            cir.ConstValue.Fn(f) => f,
+            _ => continue,
+        }
+        let mask = fn_type_promise(ts, k.ty)
+        if mask == 0 { continue }
+        oom(todo.push(Promiser {
+            fid: fid,
+            mask: mask,
+            iface: None,
+            member: diagnostics.EMPTY,
+            fn_type: Some(k.ty),
+        }))?
     }
     // One report per (function, parameter): a default method is both.
     var seen = List(u64).init(memos.alloc)
@@ -5127,6 +5249,10 @@ fn report_broken_promise(
         ds.push(".")?
         ds.push(c.bytes(pr.member))?
         ds.push("`, which promises")?
+    } else if pr.fn_type is Some(ft) {
+        ds.push("is used as `")?
+        push_type(ds, ts, ft)?
+        ds.push("`, which promises")?
     } else {
         ds.push("promises")?
     }
@@ -5164,6 +5290,8 @@ fn report_broken_promise(
     ds.push(
         if pr.iface.is_some() {
             "; calls through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+        } else if pr.fn_type.is_some() {
+            ", or pass it as a `fn` type without `@noescape`; calls through the `fn` value rely on the promise (spec 4.4, decisions D-1721)"
         } else {
             ", or remove `@noescape`: callers then treat the argument as kept, and the result as borrowing from it (spec 4.4, decisions D-1721)"
         },
@@ -5399,11 +5527,12 @@ pub fn check_program(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all_summaries: bool,
     escapes: &mut List(FnEscape),
 ) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
     var sums = List(Summary).init(ds.alloc())
-    let r = check_program_in(c, ts, ds, prog, &mut memos, &mut sums)
+    let r = check_program_in(c, ts, ds, prog, all_summaries, &mut memos, &mut sums)
     // Even after errors: the hover still shows what the pass inferred.
     let r2 = escapes_of(c, ts, sums.as_slice(), escapes)
     sums.deinit()
@@ -5447,10 +5576,11 @@ fn check_program_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    all_summaries: bool,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    summarize_program(c, ts, ds, prog, memos, sums)?
+    summarize_program(c, ts, ds, prog, all_summaries, memos, sums)?
     check_promises(c, ts, ds, prog, memos, sums)?
     var i: u32 = 0
     while i < prog.prechecks.len {
