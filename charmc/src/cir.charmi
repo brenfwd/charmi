@@ -60,7 +60,7 @@ import types.Types
 /// A local of a function (function-local: `Local.id`).
 pub const LocalId = u32
 /// A block of a function (function-local: `BasicBlock.id`).
-pub const BlockId = u32
+pub const BlockId = distinct(.niche = u32.MAX) u32
 /// A function of `Cir.functions`.
 pub const FnId = distinct(.niche = u32.MAX) u32
 /// An extern of `Cir.externs`.
@@ -494,15 +494,15 @@ pub const Forget = struct {
     pub span: ?Span,
 }
 
-/// `places` a range of `Cir.places`; `region` / `after` block ids (NONE:
+/// `places` a range of `Cir.places`; `region` / `after` block ids (None:
 /// not set).
 pub const ErrDeferBegin = struct {
     pub id: u32,
     pub places: Range,
     pub span: ?Span,
     pub exit_span: ?Span,
-    pub region: BlockId,
-    pub after: BlockId,
+    pub region: ?BlockId,
+    pub after: ?BlockId,
     /// A copy of a `defer <call>` (D-1620), not of an `errdefer`.
     pub every_exit: bool,
 }
@@ -1127,8 +1127,9 @@ pub const Cir = linear struct {
 
     /// Block `b` of `f`.
     pub fn block(self: &Self, f: &Function, b: BlockId) ?&BasicBlock {
-        if b >= f.blocks.len { return None }
-        self.blocks.get((f.blocks.start +% b) as usize)
+        let i = b as u32
+        if i >= f.blocks.len { return None }
+        self.blocks.get((f.blocks.start +% i) as usize)
     }
 
     /// Local `i` of `f`.
@@ -1199,6 +1200,27 @@ pub const Cir = linear struct {
 
     /// The program's functions.
     pub fn program_fns(self: &Self, p: &Program) []FnId { self.fn_list(p.functions) }
+}
+
+/// The block ids of `f`, `0 .. f.blocks.len` in order.
+pub fn block_ids(f: &Function) BlockIds { BlockIds { i: 0, n: f.blocks.len } }
+
+/// The block ids `from .. to` (an `ErrDeferBegin`'s region: the blocks lowered between two markers).
+pub fn blocks_between(from: BlockId, to: BlockId) BlockIds {
+    BlockIds { i: from as u32, n: to as u32 }
+}
+
+/// `block_ids`' iterator.
+pub const BlockIds = struct {
+    i: u32,
+    n: u32,
+
+    pub fn next(self: &mut Self) ?BlockId {
+        if self.i >= self.n { return None }
+        let b = BlockId.try_from(self.i) ?? return None  // i < n < u32.MAX
+        self.i = self.i +% 1
+        Some(b)
+    }
 }
 
 /// The predecessors of each block of `f` (reachable ones only), as
@@ -1341,7 +1363,7 @@ pub const FunctionBuilder = linear struct {
     pub fn_id: FnId,
     pub locals: List(Local),
     pub params: List(u32),
-    pub blocks: List(BlockBuild),
+    pub blocks: Arena(BlockBuild, BlockId),
     chain: List(InstLink),
     /// The block instructions are emitted into.
     pub current: BlockId,
@@ -1352,7 +1374,7 @@ pub const FunctionBuilder = linear struct {
             fn_id: fn_id,
             locals: List(Local).init(alloc),
             params: List(u32).init(alloc),
-            blocks: List(BlockBuild).init(alloc),
+            blocks: Arena(BlockBuild, BlockId).init(alloc),
             chain: List(InstLink).init(alloc),
             current: 0,
         }
@@ -1419,26 +1441,24 @@ pub const FunctionBuilder = linear struct {
     }
 
     pub fn new_block(self: &mut Self) Abort!BlockId {
-        let id = u32.try_from(self.blocks.len())?
-        self.blocks.push(BlockBuild {
-            first: NONE,
-            last: NONE,
-            count: 0,
-            term: None,
-            merge_span: None,
-            loop_span: None,
-            iterations: EMPTY,
-        })?
-        Ok(id)
+        Ok(self.blocks.push(BlockBuild {
+                first: NONE,
+                last: NONE,
+                count: 0,
+                term: None,
+                merge_span: None,
+                loop_span: None,
+                iterations: EMPTY,
+            })?)
     }
 
     /// Block `b` under construction.
     pub fn block_mut(self: &mut Self, b: BlockId) ?&mut BlockBuild {
-        self.blocks.get_mut(b as usize)
+        self.blocks.get_mut(b)
     }
 
     /// Block `b` under construction.
-    pub fn block(self: &Self, b: BlockId) ?&BlockBuild { self.blocks.get(b as usize) }
+    pub fn block(self: &Self, b: BlockId) ?&BlockBuild { self.blocks.get(b) }
 
     /// Link `i` of the builder's chain (an instruction and the next one).
     pub fn link(self: &Self, i: u32) ?&InstLink { self.chain.get(i as usize) }
@@ -1458,7 +1478,7 @@ pub const FunctionBuilder = linear struct {
         let i = u32.try_from(self.chain.len())?
         let cur = self.current
         let last = {
-            let b = self.blocks.get(cur as usize)?
+            let b = self.blocks.get(cur)?
             if b.term.is_some() { return Err(Abort.Internal) }
             b.last
         }
@@ -1467,7 +1487,7 @@ pub const FunctionBuilder = linear struct {
             let l = self.chain.get_mut(last as usize)?
             l.next = i
         }
-        let b = self.blocks.get_mut(cur as usize)?
+        let b = self.blocks.get_mut(cur)?
         if b.first == NONE { b.first = i }
         b.last = i
         b.count = b.count +% 1
@@ -1475,14 +1495,14 @@ pub const FunctionBuilder = linear struct {
     }
 
     pub fn terminate(self: &mut Self, term: Terminator) Abort!void {
-        let b = self.blocks.get_mut(self.current as usize)?
+        let b = self.blocks.get_mut(self.current)?
         if b.term.is_some() { return Err(Abort.Internal) }
         b.term = Some(term)
         Ok()
     }
 
     pub fn terminated(self: &Self) bool {
-        match self.blocks.get(self.current as usize) {
+        match self.blocks.get(self.current) {
             Some(b) => b.term.is_some(),
             None => true,
         }
@@ -1500,9 +1520,8 @@ pub const FunctionBuilder = linear struct {
         let params = c.add_u32s(me.params.as_slice())?
         let bstart = u32.try_from(c.blocks.len())?
         let nb = u32.try_from(me.blocks.len())?
-        var k: u32 = 0
-        while k < nb {
-            let bb = *me.blocks.get(k as usize)?
+        for (k, b) in me.blocks.iter() {
+            let bb = *b
             let istart = u32.try_from(c.insts.len())?
             var i = bb.first
             while i != NONE {
@@ -1518,7 +1537,6 @@ pub const FunctionBuilder = linear struct {
                 loop_span: bb.loop_span,
                 iterations: bb.iterations,
             })?
-            k = k + 1
         }
         let f = c.func_mut(fid)?
         f.locals = Range { start: lstart, len: nl }

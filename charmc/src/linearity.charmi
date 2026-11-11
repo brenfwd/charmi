@@ -413,7 +413,7 @@ pub fn fallback_span(c: &Cir, f: &Function, block: ?&BasicBlock) ?Span {
 
 /// Reachable blocks are terminated, and `Unreachable` only follows a call
 /// to a never-returning function (I001 otherwise: a contract violation).
-pub fn check_terminators(c: &Cir, ts: &mut Types, f: &Function, order: []u32) Abort!void {
+pub fn check_terminators(c: &Cir, ts: &mut Types, f: &Function, order: []cir.BlockId) Abort!void {
     for bid in order {
         let b = c.block(f, bid)?
         let t = b.term?
@@ -433,13 +433,24 @@ pub fn check_terminators(c: &Cir, ts: &mut Types, f: &Function, order: []u32) Ab
 }
 
 /// `reverse_postorder(fn)` over 8m's CIR: the reachable block ids.
-pub fn block_order(c: &Cir, f: &Function, alloc: Allocator, out: &mut List(u32)) Abort!void {
+pub fn block_order(
+    c: &Cir,
+    f: &Function,
+    alloc: Allocator,
+    out: &mut List(cir.BlockId),
+) Abort!void {
     var starts = List(u32).init(alloc)
+    defer starts.deinit()
     var succs = List(u32).init(alloc)
-    let r = block_order_in(c, f, alloc, &mut starts, &mut succs, out)
-    starts.deinit()
-    succs.deinit()
-    r
+    defer succs.deinit()
+    var order = List(u32).init(alloc)  // `dataflow` numbers nodes with plain `u32`s
+    defer order.deinit()
+    block_order_in(c, f, alloc, &mut starts, &mut succs, &mut order)?
+    out.clear()
+    for b in order.as_slice() {
+        out.push(cir.BlockId.try_from(b) ?? return Err(Abort.Internal))?
+    }
+    Ok()
 }
 
 fn block_order_in(
@@ -450,14 +461,12 @@ fn block_order_in(
     succs: &mut List(u32),
     out: &mut List(u32),
 ) Abort!void {
-    var b: u32 = 0
-    while b < f.blocks.len {
+    for b in cir.block_ids(f) {
         starts.push(u32.try_from(succs.len())?)?
         let bb = c.block(f, b)?
         let (n, x, y) = cir.successors(&bb.term)
-        if n >= 1 { succs.push(x)? }
-        if n >= 2 { succs.push(y)? }
-        b = b +% 1
+        if n >= 1 { succs.push(x as u32)? }
+        if n >= 2 { succs.push(y as u32)? }
     }
     starts.push(u32.try_from(succs.len())?)?
     if f.blocks.len == 0 { return Ok() }
@@ -923,7 +932,7 @@ pub const Checker = linear struct {
     pub report: bool,
     pub raw_assign: bool,
     /// The block being transferred (`cir.NONE`: none).
-    pub cur_block: u32,
+    pub cur_block: ?cir.BlockId,
     reported: List(ReportKey),
     pub tracked: List(Tracked),
     pub nodes: List(Node),
@@ -949,7 +958,7 @@ pub const Checker = linear struct {
             alloc: alloc,
             report: false,
             raw_assign: false,
-            cur_block: cir.NONE,
+            cur_block: None,
             reported: List(ReportKey).init(alloc),
             tracked: List(Tracked).init(alloc),
             nodes: List(Node).init(alloc),
@@ -1144,34 +1153,28 @@ fn func(c: &Cir, fid: cir.FnId) Abort!&Function {
 /// Builds the tracked locals and the `errdefer` / pipeline tables.
 pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
     let f = func(c, k.fid)?
-    var b: u32 = 0
-    while b < f.blocks.len {
+    for _ in cir.block_ids(f) {
         k.copy_exit.push(None)?
         k.copy_every.push(false)?
-        b = b +% 1
     }
-    b = 0
-    while b < f.blocks.len {
+    for b in cir.block_ids(f) {
         let bb = c.block(f, b)?
         for inst in c.inst_list(bb) {
             if inst is Inst.ErrDeferBegin(e) and
                 e.exit_span is Some(x) and
-                e.region != cir.NONE and
-                e.after != cir.NONE {
-                var j = e.region
-                while j < e.after {
+                e.region is Some(region) and
+                e.after is Some(after) {
+                for j in cir.blocks_between(region, after) {
                     if k.copy_exit.get_mut(j as usize) is Some(s) {
                         *s = Some(x)
                     }
                     if k.copy_every.get_mut(j as usize) is Some(v) {
                         *v = e.every_exit
                     }
-                    j = j +% 1
                 }
                 if e.every_exit and e.span is Some(kw) {
                     var r = kw
-                    var m = e.region
-                    while m < e.after {
+                    for m in cir.blocks_between(region, after) {
                         if c.block(f, m) is Some(rb) {
                             for x in c.inst_list(rb) {
                                 if inst_span(&x) is Some(sp) and
@@ -1181,13 +1184,11 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
                                 }
                             }
                         }
-                        m = m +% 1
                     }
                     k.defer_ranges.push(r)?
                 }
             }
         }
-        b = b +% 1
     }
     var i: u32 = 0
     while i < f.locals.len {
@@ -1432,7 +1433,7 @@ fn error(
     k.reported.push(key)?
     var more = List(Text).init(k.alloc)
     defer more.deinit()
-    if c.block(f, k.cur_block) is Some(b) {
+    if k.cur_block is Some(cb) and c.block(f, cb) is Some(b) {
         var its = List(Text).init(k.alloc)
         errdefer its.deinit()
         for t in c.name_list(b.iterations) {
@@ -1503,11 +1504,11 @@ fn error_in(
     if x.extra is Some(e) {
         secondary.push(e)?
     }
-    if k.cur_block != cir.NONE {
-        match k.copy_exit.get(k.cur_block as usize) {
+    if k.cur_block is Some(cb) {
+        match k.copy_exit.get(cb as usize) {
             Some(ce) => match *ce {
                 Some(exit) => if not span_eq(Some(exit), span) {
-                    let every = *(k.copy_every.get(k.cur_block as usize) ?? &false)
+                    let every = *(k.copy_every.get(cb as usize) ?? &false)
                     let t = ds.text(
                         if every {
                             "the `defer` runs at this exit"
@@ -3032,7 +3033,7 @@ fn transfer_term(
     ds: &mut Diagnostics,
     sts: &mut States,
     s: u32,
-    bid: u32,
+    bid: cir.BlockId,
 ) Abort!void {
     let f = func(c, k.fid)?
     let b = c.block(f, bid)?
@@ -3097,9 +3098,9 @@ fn transfer_block(
     ds: &mut Diagnostics,
     sts: &mut States,
     s: u32,
-    bid: u32,
+    bid: cir.BlockId,
 ) Abort!void {
-    k.cur_block = bid
+    k.cur_block = Some(bid)
     let f = func(c, k.fid)?
     let b = c.block(f, bid)?
     for inst in c.inst_list(b) {
@@ -3127,7 +3128,7 @@ fn join(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
-    bid: u32,
+    bid: cir.BlockId,
     incoming: []Edge,
     out: u32,
 ) Abort!void {
@@ -3198,7 +3199,7 @@ fn report_join(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &States,
-    bid: u32,
+    bid: cir.BlockId,
     tr: &Tracked,
     n: u32,
     incoming: []Edge,
@@ -3301,12 +3302,12 @@ fn report_join(
 
 /// The function's block order and predecessor table.
 const Cfg = linear struct {
-    order: List(u32),
+    order: List(cir.BlockId),
     /// Block id -> position in `order` (`cir.NONE`: unreachable).
     rpo: List(u32),
     /// Predecessors of block b: `preds[pstart[b] .. pstart[b + 1]]`.
     pstart: List(u32),
-    preds: List(u32),
+    preds: List(cir.BlockId),
 
     fn deinit(self: Self) void {
         let Cfg { order, rpo, pstart, preds } = self
@@ -3319,11 +3320,7 @@ const Cfg = linear struct {
 
 fn make_cfg(c: &Cir, f: &Function, alloc: Allocator, g: &mut Cfg) Abort!void {
     block_order(c, f, alloc, &mut g.order)?
-    var b: u32 = 0
-    while b < f.blocks.len {
-        g.rpo.push(cir.NONE)?
-        b = b +% 1
-    }
+    for _ in cir.block_ids(f) { g.rpo.push(cir.NONE)? }
     var i: u32 = 0
     for x in g.order.as_slice() {
         if g.rpo.get_mut(x as usize) is Some(r) {
@@ -3331,29 +3328,31 @@ fn make_cfg(c: &Cir, f: &Function, alloc: Allocator, g: &mut Cfg) Abort!void {
         }
         i = i +% 1
     }
-    var pairs = List((u32, u32)).init(alloc)
+    var pairs = List((cir.BlockId, cir.BlockId)).init(alloc)
     let r = cir.predecessors(c, f, &mut pairs)
-    b = 0
-    while b <= f.blocks.len and r.is_ok() {
-        let _ = g.pstart.push(u32.try_from(g.preds.len()) ?? 0)
-        if b < f.blocks.len {
+    if r.is_ok() {
+        for b in cir.block_ids(f) {
+            let _ = g.pstart.push(u32.try_from(g.preds.len()) ?? 0)
             for (blk, p) in pairs.as_slice() {
                 if blk == b { let _ = g.preds.push(p) }
             }
         }
-        b = b +% 1
+        let _ = g.pstart.push(u32.try_from(g.preds.len()) ?? 0)
     }
     pairs.deinit()
     r
 }
 
-fn preds_of(g: &Cfg, b: u32) []u32 {
+fn preds_of(g: &Cfg, b: cir.BlockId) []cir.BlockId {
     let s = *(g.pstart.get(b as usize) ?? return &[])
-    let e = *(g.pstart.get((b +% 1) as usize) ?? return &[])
+    let e = *(g.pstart.get(((b as u32) +% 1) as usize) ?? return &[])
     g.preds.as_slice().slice(s as usize, e as usize) ?? &[]
 }
 
-fn rpo_of(g: &Cfg, b: u32) u32 { *(g.rpo.get(b as usize) ?? return cir.NONE) }
+/// The state slot of block `b`: slots `0 .. nb` are the blocks' out-states (then S_INIT, S_WORK, S_TMP).
+fn bslot(b: cir.BlockId) u32 { b as u32 }
+
+fn rpo_of(g: &Cfg, b: cir.BlockId) u32 { *(g.rpo.get(b as usize) ?? return cir.NONE) }
 
 /// The in-state of block `b` into slot `out`.
 fn block_in(
@@ -3364,7 +3363,7 @@ fn block_in(
     sts: &mut States,
     g: &Cfg,
     nb: u32,
-    b: u32,
+    b: cir.BlockId,
     out: u32,
 ) Abort!void {
     var edges = List(Edge).init(k.alloc)
@@ -3381,14 +3380,14 @@ fn block_in_in(
     sts: &mut States,
     g: &Cfg,
     nb: u32,
-    b: u32,
+    b: cir.BlockId,
     out: u32,
     edges: &mut List(Edge),
 ) Abort!void {
     if b == 0 { edges.push(Edge { slot: slot(nb, S_INIT), back: false })? }
     for p in preds_of(g, b) {
-        if not sts.holds(p) { continue }
-        edges.push(Edge { slot: p, back: rpo_of(g, p) >= rpo_of(g, b) })?
+        if not sts.holds(bslot(p)) { continue }
+        edges.push(Edge { slot: bslot(p), back: rpo_of(g, p) >= rpo_of(g, b) })?
     }
     if edges.len() == 0 {
         sts.copy(slot(nb, S_INIT), out)
@@ -3434,8 +3433,8 @@ fn fixpoint_in(
         let b = *g.order.get(pos as usize)?
         block_in(k, c, ts, ds, sts, g, nb, b, work)?
         transfer_block(k, c, ts, ds, sts, work, b)?
-        if not sts.holds(b) or not sts.equals(b, work) {
-            sts.copy(work, b)
+        if not sts.holds(bslot(b)) or not sts.equals(bslot(b), work) {
+            sts.copy(work, bslot(b))
             let bb = c.block(f, b)?
             let (cnt, x, y) = cir.successors(&bb.term)
             if cnt >= 1 { q.push(rpo_of(g, x))? }
@@ -3447,10 +3446,10 @@ fn fixpoint_in(
 
 fn run(k: &mut Checker, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     var g = Cfg {
-        order: List(u32).init(k.alloc),
+        order: List(cir.BlockId).init(k.alloc),
         rpo: List(u32).init(k.alloc),
         pstart: List(u32).init(k.alloc),
-        preds: List(u32).init(k.alloc),
+        preds: List(cir.BlockId).init(k.alloc),
     }
     let r = run_cfg(k, c, ts, ds, &mut g)
     g.deinit()
@@ -3485,7 +3484,7 @@ fn run_states(
     k.report = true
     let tmp = slot(nb, S_TMP)
     for b in g.order.as_slice() {
-        k.cur_block = b
+        k.cur_block = Some(b)
         block_in(k, c, ts, ds, sts, g, nb, b, tmp)?
         transfer_block(k, c, ts, ds, sts, tmp, b)?
     }
@@ -3496,7 +3495,7 @@ fn run_states(
 pub fn finish_errdefers(c: &mut Cir, fid: cir.FnId, runs: []ErrRun) Abort!void {
     let f = *c.func(fid)?
     var kept = List(Inst).init(c.insts.alloc)
-    var dead = List(u32).init(c.insts.alloc)
+    var dead = List(cir.BlockId).init(c.insts.alloc)
     let r = finish_in(c, &f, runs, &mut kept, &mut dead)
     kept.deinit()
     dead.deinit()
@@ -3519,7 +3518,7 @@ fn finish_in(
     f: &Function,
     runs: []ErrRun,
     kept: &mut List(Inst),
-    dead: &mut List(u32),
+    dead: &mut List(cir.BlockId),
 ) Abort!void {
     var b: u32 = 0
     while b < f.blocks.len {
@@ -3543,13 +3542,11 @@ fn finish_in(
         for inst in c.inst_list(&bb) {
             match inst {
                 Inst.ErrDeferBegin(e) => {
-                    if not runs_of(runs, e.id) and e.region != cir.NONE and e.after != cir.NONE {
-                        term = Some(Terminator.Goto(cir.Goto { target: e.after, span: e.span }))
-                        var j = e.region
-                        while j < e.after {
-                            dead.push(j)?
-                            j = j +% 1
-                        }
+                    if not runs_of(runs, e.id) and
+                        e.region is Some(region) and
+                        e.after is Some(after) {
+                        term = Some(Terminator.Goto(cir.Goto { target: after, span: e.span }))
+                        for j in cir.blocks_between(region, after) { dead.push(j)? }
                     }
                 },
                 Inst.ErrDeferEnd(_) => {},
@@ -3562,7 +3559,7 @@ fn finish_in(
                 compile_error: false,
                 hint: false
             }))
-            set_block_code(c, (f.blocks.start +% j) as usize, &[], un)?
+            set_block_code(c, (f.blocks.start +% (j as u32)) as usize, &[], un)?
         }
         set_block_code(c, bi, kept.as_slice(), term)?
         b = b +% 1
