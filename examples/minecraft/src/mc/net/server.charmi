@@ -240,47 +240,41 @@ pub fn run(
     tick: Sender(ToTick),
 ) NetError!void {
     let alloc = env.allocator()
+    defer rx.close()                   // disarmed once the router closure takes `rx`
     var l = match Listener.from(listener) {
         Ok(l) => l,
         Err((_, back)) => {
             back.close()
-            rx.close()
             return Err(NetError.Init)
         },
     }
+    defer l.close()
     let wake = match l.local_addr() {
         Ok(a) => wake_addr(&a),
-        Err(_) => {
-            l.close()
-            rx.close()
-            return Err(NetError.Init)
-        },
+        Err(_) => return Err(NetError.Init),
     }
     let key: ?ServerKey = if cfg.online {
         match ServerKey.generate(env.random(), alloc) {
             Ok(k) => Some(k),
-            Err(_) => {
-                l.close()
-                rx.close()
-                return Err(NetError.Init)
-            },
+            Err(_) => return Err(NetError.Init),
         }
     } else {
         None
     }
+    defer drop_key(key)
     let s = match Scheduler.init(alloc, env.clock()) {
         Ok(s) => s,
-        Err(_) => {
-            drop_key(key)
-            l.close()
-            rx.close()
-            return Err(NetError.Init)
-        },
+        Err(_) => return Err(NetError.Init),
     }
+    defer s.close()
     let roster = Mutex(Roster).init(Roster.new())
+    defer roster.deinit()
     let rejected = Atomic(u64).init(0)
+    defer rejected.deinit()
     let queues = Mutex(Queues).init(Queues.init(alloc))
+    defer queues.into_inner().deinit()
     let kicks = Mutex(KickTable).init(KickTable.new())
+    defer kicks.deinit()
     let ctx = Ctx {
         cfg: cfg,
         stop: stop,
@@ -319,13 +313,6 @@ pub fn run(
             g()
         },
     }
-    s.close()
-    l.close()
-    roster.deinit()
-    rejected.deinit()
-    queues.into_inner().deinit()
-    kicks.deinit()
-    drop_key(key)
     ra?
     if fatal { return Err(NetError.Init) }
     Ok()
@@ -425,6 +412,7 @@ fn route(
 // "too slow" and emptied (decisions D-415).
 fn deliver(b: List(Out), queues: &Mutex(Queues), kicks: &Mutex(KickTable)) void {
     var g = fiber.lock(Queues, queues)
+    defer g.unlock()
     let empty = for o in b.drain() {
         let Out { to, bytes } = o
         let too_slow = match g.get_mut().get_mut(to) {
@@ -437,14 +425,13 @@ fn deliver(b: List(Out), queues: &Mutex(Queues), kicks: &Mutex(KickTable)) void 
         if too_slow { mark_kicked(kicks, to) }
     }
     empty.free_empty()
-    g.unlock()
 }
 
 // Marks `id` in the kick table (a fiber stalled in a write sees it).
 fn mark_kicked(kicks: &Mutex(KickTable), id: ConnId) void {
     var g = fiber.lock(KickTable, kicks)
+    defer g.unlock()
     g.get_mut().mark(id)
-    g.unlock()
 }
 
 // Marks the connection's queue kicked (its fiber sees it at its next
@@ -616,8 +603,8 @@ fn serve(c: fiber.Conn, ctx: Ctx, id: u64) void {
     if seat.online {
         let _ = ctx.online.fetch_sub(1, .AcqRel)
         var g = fiber.lock(Roster, ctx.roster)
+        defer g.unlock()
         g.get_mut().remove(id)
-        g.unlock()
     }
     conn.disconnect(reason, ctx.counters, ctx.clock)
 }
@@ -1194,6 +1181,7 @@ fn play_state(
 // Removes the queue of `key` (freeing what it holds); its kick reason.
 fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
     var g = fiber.lock(Queues, ctx.queues)
+    defer g.unlock()
     let k: ?Reason = match g.get_mut().remove(key) {
         Some(x) => {
             let k = x.kick
@@ -1202,7 +1190,6 @@ fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
         },
         None => None,
     }
-    g.unlock()
     k
 }
 
@@ -1622,7 +1609,7 @@ test "the queue mutex lent to every fiber: batches, a stale key, a kick" (env: E
 
 test "a queue past 4 MiB is kicked too slow and emptied" (alloc: mem.Allocator) {
     var q = OutQueue.new(alloc)
-    errdefer q.deinit()
+    defer q.deinit()
     var big = List(u8).init(alloc)
     errdefer big.deinit()
     big.reserve(msg.QUEUE_LIMIT)?
@@ -1642,5 +1629,4 @@ test "a queue past 4 MiB is kicked too slow and emptied" (alloc: mem.Allocator) 
     errdefer two.deinit()
     two.push(0)?
     testing.expect(not q.append(two))?
-    q.deinit()
 }
