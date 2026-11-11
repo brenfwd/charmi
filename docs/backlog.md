@@ -236,7 +236,13 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
 ### Found by the 11c reviews (2026-11-10)
 Fixed in the slice: `defer unsafe { .. }` / `defer comptime { .. }` (accepted, then a formatter I001) are S001 again; the T024 help names
 `defer f.close()` (not `?`); the T038 help for a `defer` in a deferred call; the L001 "already moved into an operand" help also at a
-`break` / `continue`; the docs say that a deferred call's result is dropped and how a one-branch hand-off is written.  Recorded, not fixed:
+`break` / `continue`; the docs say that a deferred call's result is dropped and how a one-branch hand-off is written.  Fixed after the
+reviews (2026-11-11, each with a test): `defer drop1({ a })` then `return a` was L002 (a block argument names its tail's value now,
+run/defer_block_argument); L012 says "consumed by another `defer`" when a later `defer` consumed the value at the same exit
+(reject/l012_defer_consumed_by_defer); the L010 help for a value made inside a `defer` block no longer suggests a `defer` there
+(reject/l010_defer_block_value_made_inside); `defer t.redeem` is one T038 that names `defer t.redeem()`, without the N003
+(reject/t038_defer_method_without_call); the L001 help for a parameter says "at the top of the body" (reject/l001_param_defer_help);
+std.sync is in llm.md §8.  Friction and design, not bugs (the diagnostics are right):
 - L003 at the join after a one-branch hand-off of a value a `defer` names (`if n > 0 { insert(key, ..)? }`): the message does not point
   at the `defer` nor suggest `else { key.deinit() }` (the docs do).  Needs linearity to know which copies name the joined local.
 - One forgotten release gives one L001 per `?` exit (6 for one value in the review program); report once per value with "and N other
@@ -244,14 +250,10 @@ Fixed in the slice: `defer unsafe { .. }` / `defer comptime { .. }` (accepted, t
 - `defer f.close()` drops `close()`'s error silently (no W001; documented in spec 4.6, llm.md §6, idioms E5).  A lint for a deferred call
   whose result is an `E!T` of a type the program otherwise checks could follow.
 - L001 help names `defer <a call consuming env>` for `Env` (it knows `deinit` only for disposable types); a table of consuming methods
-  (`finish`, `close`, `unlock`) would name them.  For a parameter it says "right after it is created" (better: "at the top of the body").
-- L010 help inside a `defer { }` block for a value created there, or for a call-form `defer` inside the block, suggests
-  `defer t.deinit()`, which is also L010 there.
-- `defer drop1({ a })` then `return a` is L002: named-value collection does not look into a block argument (a macro argument does).
+  (`finish`, `close`, `unlock`) would name them.
 - A call-form `defer` inside a block argument of a deferred call is T038, a block-form one is accepted (D-1620 item 4).
-- L012 says "consumed before this exit" when the consumer is another defer running at the same exit (the label points at it).
-- `defer t.redeem` (no call) gives T038 and an N003 for the same mistake; `defer { r }.drop()` gives L010 and a T018.
-- std.sync.Mutex is not in llm.md §8's digest.
+- `defer { r }.drop()` parses as `defer { r }` and a statement `.drop()`: L010 and a T018; a help for a `.` right after a `defer` block
+  could name `defer r.drop()`.
 
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
