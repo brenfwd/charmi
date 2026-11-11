@@ -539,3 +539,16 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
   Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
   the 77 `?? return Err(Abort.Internal)` sites the codemod kept (non-chain operands, closures).
+
+## wasmswitch: the wasm seed no longer fits in wasm32's 4 GiB (2026-11-11, D-1951)
+
+- **The seed cannot be refreshed past 1c6d0a11.**  A seed built by tools/wasm_seed.py at 9f2a3aa6 (charmc-seed-41;
+  9,311,471 B, `--check` reproduced it) fails stage 0 with `error[I001]: internal compiler error in the command-line
+  driver: Internal` after about 4 minutes: bootstrap/wasm.c now prints `wasm: memory.grow by 4096 pages refused: 3931
+  MiB in use, the limit is 4096 MiB` (the allocation failure that `Internal` hides).  The native IR-only compile of the
+  same tree peaks at 2.29 GB (64-bit); the seed's 576 MiB `--main-stack` (tools/wasm_seed.py) is part of the 4 GiB.
+  Until it fits (a smaller main stack with a measured comptime depth, freeing per-phase data in the seed's IR-only
+  pipeline, or wasm64/memory64 in the interpreter), the wasm route builds the chain's links after the seed's commit
+  (bootstrap/wasm_bootstrap.sh "links"; today charmc-seed-41), so links are still cut.  Repro: build the seed at
+  charmc-seed-41 (`git worktree add W charmc-seed-41`, `CHARMC=<that link's charmc> uv run python
+  tools/wasm_seed.py` in W), copy bootstrap/charmc.wasm.{gz,txt} here, `sh bootstrap/wasm_bootstrap.sh --stop-after 0`.

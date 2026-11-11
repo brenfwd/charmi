@@ -9,7 +9,9 @@
 #            LLVM IR for the host                         -> OUT/stage0/charmc.ll
 #   stage 1: clang compiles and links that IR with LLVM   -> OUT/stage1/charmc
 #            (cached by the seed's sha256, the host and LLVM: CACHE/<key>/charmc)
-#   head:    stage 1 builds this tree's charmc            -> OUT/head/charmc
+#   links:   stage 1 builds each link of bootstrap/chain.txt after the seed's
+#            commit, each the next (cached by commit)      -> LINKS/<commit>-O2/charmc
+#   head:    the last of them builds this tree's charmc   -> OUT/head/charmc
 #   stage 2: head builds charmc                            -> OUT/stage2/charmc
 #   stage 3: stage 2 builds charmc                         -> OUT/stage3/charmc
 #
@@ -241,10 +243,41 @@ if [ "$stop" = 1 ]; then
     exit 0
 fi
 
-# -- head, stages 2 and 3: stage 1 builds HEAD, which builds itself twice --------
+# -- links: the chain's links after the seed's commit (D-1951) -------------------
+# The seed cannot always be refreshed to the newest compiler: run as wasm32 it has 4 GiB of memory, and charmc-seed-41's
+# charmc needs more to compile itself (memory.grow refused at 3,931 MiB, 2026-11-11).  So stage 1 builds, in order,
+# each link of bootstrap/chain.txt whose commit comes after the seed's (the same tags as the chain, cached by commit
+# in LINKS/<commit>-O2/charmc: $CHARMI_WASM_LINKS or ~/.cache/charmi-chain/wasm-links), and the last builds HEAD.
 link_args=""
 for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
 prev=$out/stage1/charmc
+if [ -z "$from_tree" ]; then
+    links=${CHARMI_WASM_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-links}
+    for ref in $(sed 's/#.*//' bootstrap/chain.txt | awk 'NF { print $1 }'); do
+        lsha=$(git rev-parse -q --verify "$ref^{commit}") || die "no commit for the chain's $ref (git fetch --tags)"
+        [ "$lsha" != "$commit" ] && git merge-base --is-ancestor "$commit" "$lsha" || continue
+        d=$links/$lsha-O2
+        if [ ! -x "$d/charmc" ]; then
+            t0=$(now)
+            lsrc=$out/link-src
+            rm -rf "$lsrc" && mkdir -p "$lsrc" "$d" || die "cannot make $lsrc"
+            git archive "$lsha" charmc std | tar -x -C "$lsrc" || die "cannot extract charmc/ and std/ of $ref"
+            # shellcheck disable=SC2086
+            (cd "$lsrc/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC \
+                "$prev" build src/main.charmi -O2 --stdlib "$lsrc/std" -o "$d/charmc.part.$$" $link_args) \
+                || die "link $ref: the previous compiler cannot build it"
+            mv "$d/charmc.part.$$" "$d/charmc" || die "cannot move $d/charmc into place"
+            rm -rf "$lsrc"
+            say "link $ref ($lsha): $(( $(now) - t0 )) s"
+        else
+            say "link $ref: cached ($d/charmc)"
+        fi
+        prev=$d/charmc
+        same_as_seed=""
+    done
+fi
+
+# -- head, stages 2 and 3: the last link builds HEAD, which builds itself twice ---
 nocache=CHARMI_NO_CACHE=1
 [ "$stop" = head ] && nocache=""
 stages="head 2 3"

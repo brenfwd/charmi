@@ -98,12 +98,12 @@ as a crash to investigate (check that log), not as "still running".
 charmc (charmc/src, written in Charmi) is self-hosting: stage 2 == stage 3 at -O0, -O2 and -g (docs/bootstrap.md).
 The Python compiler charmi0 is gone from HEAD; it lives at the tag `charmi0-seed-1`, the first link of the bootstrap
 chain (bootstrap/chain.txt).  There are no freeze rules any more: language work, new error codes and new language
-decisions go to charmc.  `charmc/` and `std/` stay in the language the wasm seed's commit accepts
-(bootstrap/charmc.wasm.txt): when charmc or std start using a feature the seed's compiler does not accept, refresh
-the seed (`uv run python tools/wasm_seed.py` on the commit that adds the feature, then the change that uses it;
-docs/bootstrap.md "Refreshing the seed") instead of cutting a `charmc-seed-N` link.  A chain link is cut only when
-the daily chain audit fails (docs/bootstrap.md "Cutting a chain link").  Compiler tests run `charmc`
-(tests/compiler.py).
+decisions go to charmc.  `charmc/` and `std/` stay in the language the last chain link accepts until a later link is
+cut (docs/bootstrap.md "The chain"); a change to a name, symbol or byte of charmc's own build needs a new link
+(tag `charmc-seed-N`, append it to bootstrap/chain.txt); the wasm route builds the links after its seed's commit,
+so both routes follow.  The planned rule -- refresh the wasm seed (`tools/wasm_seed.py`) instead of cutting a link
+-- waits until the seed fits in wasm32's 4 GiB again (since charmc-seed-41 it does not: docs/backlog.md
+"wasmswitch", D-1951).  Compiler tests run `charmc` (tests/compiler.py).
 
 ## Language features must be ergonomic (user, 2026-11-07)
 

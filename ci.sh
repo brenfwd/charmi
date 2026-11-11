@@ -402,7 +402,7 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
 fi
 
 # The bootstrap chain's links (scripts/bootstrap_chain.sh) and the wasm route's
-# stage 1 and HEAD builds (D-1951): the host's shared directories, which (like
+# stage 1, links and HEAD builds (D-1951): the host's shared directories, which (like
 # zig's cache) would otherwise be below this run's private XDG_CACHE_HOME and so
 # rebuilt by every run (D-1480).
 if [ -z "${CHARMI_CHAIN_LINKS:-}" ]; then
@@ -412,6 +412,10 @@ fi
 if [ -z "${CHARMI_WASM_STAGE1_CACHE:-}" ]; then
     CHARMI_WASM_STAGE1_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-stage1
     export CHARMI_WASM_STAGE1_CACHE
+fi
+if [ -z "${CHARMI_WASM_LINKS:-}" ]; then
+    CHARMI_WASM_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-links
+    export CHARMI_WASM_LINKS
 fi
 if [ -z "${CHARMI_WASM_HEAD:-}" ]; then
     CHARMI_WASM_HEAD=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-head

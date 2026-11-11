@@ -97,10 +97,12 @@ rebuilds HEAD (3-7 minutes; seconds when charmc's build cache already holds that
 builds for HEAD is byte-identical to the wasm route's and to stage 2 of `scripts/bootstrap.sh`; the daily audit
 checks the first.
 
-The day-to-day rule is the wasm seed's ("Refreshing the seed" below).  A chain link is cut only to keep the audit
-green: when the last link can no longer build HEAD, tag the last commit it can still build as `charmc-seed-N` (the
-next number; "Cutting a chain link" below) and append it to `bootstrap/chain.txt`, in the change that starts
-using the construct or in the next wave.
+The rule: before charmc's source first uses a construct that the last link cannot compile (new syntax, a new
+builtin, a std API the link's std lacks), tag the last commit that the last link can still build as
+`charmc-seed-N` (the next number; "Cutting a chain link" below), push the tag and append it to
+`bootstrap/chain.txt` in the same change that starts using the construct.  The wasm route builds the links after
+the seed's commit too ("The wasm seed", step 5), so both paths follow.  `./ci.sh --bootstrap` fails as soon as the
+last link cannot build HEAD, so a missing link is found on the commit that needs it.
 
 ## The wasm seed
 
@@ -125,8 +127,10 @@ takes about 3 GB.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
 4. Stage 1: clang compiles the IR (`-O1`) and links it with LLVM: the seed's commit as a native charmc.  Stages 0
    and 1 depend only on the seed, the host's C facts and LLVM, so stage 1 is cached under that key in
    `~/.cache/charmi-chain/wasm-stage1/<key>/charmc` (`$CHARMI_WASM_STAGE1_CACHE`; `--no-cache` rebuilds it).
-5. Head: stage 1 builds this tree's charmc (`--level`, default -O2, the chain's HEAD level).  Stage 1 plays the
-   part of the chain's last link.  When `charmc/` and `std/` are the seed's commit's, stage 1 already is HEAD's
+5. Links and head: stage 1 builds each link of `bootstrap/chain.txt` whose commit comes after the seed's (cached
+   by commit in `~/.cache/charmi-chain/wasm-links/<commit>-O2/charmc`, `$CHARMI_WASM_LINKS`; D-1951), and the last
+   of them (or stage 1, when there is none) builds this tree's charmc (`--level`, default -O2, the chain's HEAD
+   level).  When `charmc/` and `std/` are the seed's commit's, stage 1 already is HEAD's
    charmc and this step is skipped.
 6. Stages 2 and 3: head builds charmc, stage 2 builds it again; they must be byte-identical.  Stage 2 is the same
    file as the chain's HEAD charmc (`tests/charmc/build.py`) at the same level.
@@ -142,7 +146,7 @@ minutes; with stage 1 cached it is about 5 minutes (stages 2 and 3 only: 114 and
 ### The tests' charmc
 
 `uv run python tests/charmc/wasm_build.py` (ci.sh's `charmc-build` stage) runs `bootstrap/wasm_bootstrap.sh
---stop-after head --out build/wasm-head`: the cached stage 1 builds this tree's charmc at -O2 (with charmc's build
+--stop-after head --out build/wasm-head`: the cached stage 1, through the cached links after the seed, builds this tree's charmc at -O2 (with charmc's build
 cache, as the chain's HEAD build), and the result is kept in `~/.cache/charmi-chain/wasm-head/<key>/charmc`
 (`$CHARMI_WASM_HEAD`; the key is `scripts/chain_hash.py`'s `wasm_head_hash`: charmc/, std/, the level and the
 seed's manifest), shared by every checkout on the host.  `tests/compiler.py` names the same file; `$CHARMC`
@@ -152,7 +156,7 @@ interpreted stage 0 plus stage 1 plus one build; warm, one build of HEAD, or not
 the same tree (measured times: docs/checklists/wasm.md item 9).
 
 The seed is `charmc/src/main_wasm.charmi` (the pipeline on the module's own stack: WASI has no threads) built for
-`wasm32-wasi` at -O2: 9,311,471 bytes, 3,094,621 gzipped (the seed of 9f2a3aa6, charmc-seed-41; D-1951).  `bootstrap/charmc.wasm.txt` records the commit it was built from, the sha256 and
+`wasm32-wasi` at -O2: 8,992,713 bytes, 2,986,804 gzipped.  `bootstrap/charmc.wasm.txt` records the commit it was built from, the sha256 and
 size of the `.wasm`, the size of the `.gz`, and the flags.  `uv run python tools/wasm_seed.py` writes both files
 from the current tree with HEAD's charmc (tests/compiler.py's) and the pinned WASI SDK (`tools/wasi_sdk.py`); it is
 deterministic (`--twice` builds twice and compares), and `git checkout COMMIT && uv run python tools/wasm_seed.py
@@ -161,11 +165,11 @@ deterministic (`--twice` builds twice and compares), and `git checkout COMMIT &&
 ### Refreshing the seed
 
 Stage 1 is the seed's commit, so the seed has to compile only its own source; what must keep working is stage 1
-building HEAD.  So before charmc/ or std/ first use a construct that the seed's commit's charmc cannot compile (new
-syntax, a new builtin, a std API its std lacks, a renamed symbol), refresh the seed from the last commit it can
-still build -- the commit that adds the construct to the compiler -- in the same change that starts using it.  This
-replaces cutting a `charmc-seed-N` link for day-to-day work (D-1951).  `./ci.sh --bootstrap` and every gate fail
-as soon as stage 1 cannot build HEAD, so a stale seed is found on the commit that needs the new one.
+(and the links after it) building HEAD, which the chain's link rule ("The chain") already guarantees.  Refreshing
+the seed to a newer commit shortens the route (fewer links to build on a new host).  It is limited by wasm32's 4
+GiB: since charmc-seed-41 the seed runs out of memory compiling itself (stage 0 ends with `Internal` and
+bootstrap/wasm.c's `memory.grow ... refused`; docs/backlog.md "wasmswitch"), so today's seed stays at 1c6d0a11 and
+the route builds charmc-seed-41 after it.  Once a seed fits again, refresh it from a link's commit:
 
 ```
 git checkout master && git pull
@@ -190,19 +194,20 @@ when they need more, refresh the seed ("Refreshing the seed" above).
 
 ## Cutting a later seed
 
-Day to day, a later seed is a refreshed wasm seed ("Refreshing the seed" above; D-1951):
+Two kinds (D-1951).  A refreshed wasm seed ("Refreshing the seed" above), when it fits in wasm32's memory:
 
 ```
 uv run python tools/wasm_seed.py                    # on C, in the memory cap and charmc-slot; writes the .gz and the manifest
 uv run python tools/wasm_seed.py --check
 git add bootstrap/charmc.wasm.gz bootstrap/charmc.wasm.txt && git commit -m "wasm seed: refresh from <C>"
-uv run python tests/charmc/wasm_build.py            # the new seed's stage 1 (cold: the interpreted stage 0) builds HEAD
+sh bootstrap/wasm_bootstrap.sh --stop-after 0       # the new seed must get through stage 0 under bootstrap/wasm.c
+uv run python tests/charmc/wasm_build.py            # its stage 1 (and the links after it) build HEAD
 ```
 
 ### Cutting a chain link
 
-The chain (the audit path) needs a link when its last link can no longer build HEAD.  Once `charmc` uses a feature
-that the last link of the chain lacks, cut a new link from a `charmc` that built itself:
+A chain link, needed once `charmc` must use a feature that the last link lacks (both routes then build it); cut
+it from a `charmc` that built itself:
 
 ```
 scripts/bootstrap.sh --level O2 --stage1 PATH/TO/previous-seed-charmc --out build/seed-N
