@@ -268,6 +268,18 @@ Functions declared inside a struct/enum body are associated functions. If the fi
 
 For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u8`, `T.kind_of: TypeKind` (enum: Int, Float, Struct, Enum, ...), `T.fields: []Field` for structs, `T.variants: []Variant` for enums, `T.decls` for associated functions and constants, `T.has(name): bool`; `T.lanes: usize` for vectors (3.6).
 
+**Annotations** (decisions D-1760). A struct field and a `struct`, `enum` or `union` type expression (or the `const` that binds one, as for `@repr`) may carry user annotations: `@name`, `@name(arg)` or `@name(arg, k = v, ..)`, where `name` is not one of the compiler's attributes (`@link`, `@recursive`, `@intrinsic`, `@target_features`, `@export`, `@thread_spawn`, `@thread_start`, `@stack_hint`, `@satisfies`, `@send`, `@sync`, `@not_send`, `@repr`, `@from`). `name` resolves like a type name in the declaring scope and must be a struct type `A` (an unknown name is `N001`; any other type is `T062`); the annotation is the struct literal `A { k: v, .. }`, in which a field left out is `None` when its type is `?T` and `false` when it is `bool` (any other field must be given: `T008`), and at most one positional argument fills `A`'s first field. It is type-checked and evaluated at compile time once, when the annotated type is created, so its errors are reported at the annotation. The same annotation type twice on one place, a compiler attribute on a field, and an annotation on a function, a plain `const` or a module are `T062`. Annotations change nothing in the program; comptime code reads them with `std.meta.annotation.of_type(T, A)` and `.of_field(T, "f", A)`, each `?A`:
+
+```
+pub const json = struct { name: ?[]u8, skip: bool }
+
+pub const Status = struct {
+    @json(name = "enforcesSecureChat") pub enforces_secure_chat: bool,
+    @json(skip = true) pub cached: u64,
+}
+// annotation.of_field(Status, "enforces_secure_chat", json) == Some(json { name: Some("enforcesSecureChat"), skip: false })
+```
+
 An associated item of `T` named like a reflection member wins over it (`T.name` is a user's `fn name` when `T` has one), so generic code that must name any type uses `std.meta.text.name(T)`, which no member hides (decisions D-1752). Types compare with `==` / `!=` in comptime code: `comptime if F == u8 { .. } else if F.kind_of == .Struct { .. }`.
 
 ### 3.3 Closures

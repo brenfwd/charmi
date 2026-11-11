@@ -145,6 +145,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).
   shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
   value, and `{{` / `}}` are braces; anything else is C012 at the call.
   `name(T)` is `T.name` that a member of `T` named `name` cannot hide.
+  `std.meta.annotation` (phase 11q, D-1760): `of_type(T, A) ?A` and
+  `of_field(T, "field", A) ?A` read the user annotations written on a
+  struct, enum or union type and on struct fields (`@json(name = "x")`, a
+  value of the library's struct type `json`), at compile time.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 

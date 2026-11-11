@@ -1,0 +1,279 @@
+// sema.annotations: user annotations on struct fields and type declarations
+// (phase 11q, decisions D-1760).  `@json(name = "x")` is the struct literal
+// `json { name: "x" }` of a library's annotation type, evaluated once at
+// comptime when the annotated type is created, in the declaring module;
+// `std.meta.annotation.of_type` / `.of_field` read the values from
+// `ck.ctr.annotations`.
+
+import ast
+import ast.Attribute
+import ast.Kind
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.coerce
+import sema.core
+import sema.ct_state.Annotation
+import sema.expr
+import sema.helpers
+import sema.items
+import sema.sigb
+import sema.state
+import sema.state.Checker
+import sema.state.CtVal
+import sema.state.say
+import sema.state.take
+import sema.state.txt
+import types
+
+/// Where an annotation is written: on a field of `owner` or on the type.
+pub const Place = struct {
+    pub owner: TypeId,
+    /// The field's name; None for the type itself.
+    pub field: ?ast.Sym,
+    /// The constructor's bindings (a constructed type, D-146), or NONE.
+    pub env: u32,
+    /// The type expression's hygiene context (names in the annotation
+    /// resolve as written there).
+    pub hygiene: u32,
+}
+
+/// T062 at `sp` with `msg`, a label and a help.
+fn t062(ck: &mut Checker, msg: Text, sp: Span, label: []u8, help: []u8) Abort!void {
+    let l = txt(ck, label)?
+    let h = txt(ck, help)?
+    state.error_full(ck, "T062", msg, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(h))
+}
+
+/// Evaluates the user annotations among `attrs` written at `place`; a
+/// compiler attribute on a field is T062 (the type's own are checked by
+/// `items.check_attrs`).
+pub fn eval_all(ck: &mut Checker, attrs: ast.Range, place: Place) Abort!void {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = items.attr_at(ck, attrs, i) ?? return Ok()
+        i = i +% 1
+        if ast.is_known_attr(ck.ast.name(a.name)) {
+            if place.field.is_some() { compiler_attr_on_field(ck, a, sp)? }
+            continue
+        }
+        eval_one(ck, a, sp, place)?
+    }
+    Ok()
+}
+
+fn compiler_attr_on_field(ck: &mut Checker, a: Attribute, sp: Span) Abort!void {
+    say(ck, "`@")?
+    state.say_sym(ck, a.name)?
+    say(ck, "` does not apply to a field")?
+    let msg = take(ck)?
+    t062(
+        ck,
+        msg,
+        sp,
+        "a compiler attribute",
+        "a field takes only annotations: values of a library's annotation type such as `@json(name = \"x\")` (decisions D-1760)",
+    )
+}
+
+/// The annotation `a`: its type, its struct literal, its value.
+fn eval_one(ck: &mut Checker, a: Attribute, sp: Span, place: Place) Abort!void {
+    let name_node = ck.ast.add(sp, Kind.Name(ast.Name { ident: a.name, hygiene: place.hygiene }))?
+    let ann = sigb.eval_type_in(ck, name_node, ids.NONE, place.env)?
+    if core.is_err(ann) { return Ok() }
+    let st = match ck.ts.struct_of(ann) {
+        Some(s) => s,
+        None => {
+            say(ck, "`@")?
+            state.say_sym(ck, a.name)?
+            say(ck, "` is not an annotation: `")?
+            state.say_sym(ck, a.name)?
+            say(ck, "` is `")?
+            state.say_ty(ck, ann)?
+            say(ck, "`, not a struct type")?
+            let msg = take(ck)?
+            return t062(
+                ck,
+                msg,
+                sp,
+                "not a struct type",
+                "an annotation is a value of a struct type: `pub const name = struct { .. }` (decisions D-1760)",
+            )
+        },
+    }
+    if a.args.len > 1 {
+        say(ck, "`@")?
+        state.say_sym(ck, a.name)?
+        say(ck, "` takes at most one positional argument")?
+        let msg = take(ck)?
+        return t062(
+            ck,
+            msg,
+            sp,
+            "more than one positional argument",
+            "one positional argument fills the first field; name the others: `@name(first, field = value)` (decisions D-1760)",
+        )
+    }
+    if a.args.len == 1 and st.fields.len() == 0 {
+        say(ck, "`@")?
+        state.say_sym(ck, a.name)?
+        say(ck, "` takes no positional argument: `")?
+        state.say_ty(ck, ann)?
+        say(ck, "` has no fields")?
+        let msg = take(ck)?
+        return t062(ck, msg, sp, "unexpected argument", "write `@name` alone (decisions D-1760)")
+    }
+    let first_field: ?ast.Sym = match st.fields.get(0) {
+        Some(f) => Some(ck.ast.intern(ck.ts.text(f.name))?),
+        None => None,
+    }
+    for prev in ck.ctr.annotations.as_slice() {
+        let same_place = match (prev.field, place.field) {
+            (Some(x), Some(y)) => x.eq(y),
+            (None, None) => true,
+            _ => false,
+        }
+        if prev.owner == place.owner and prev.ty == ann and same_place {
+            say(ck, "`@")?
+            state.say_sym(ck, a.name)?
+            say(ck, "` is written twice here")?
+            let msg = take(ck)?
+            return t062(
+                ck,
+                msg,
+                sp,
+                "a second annotation of the same type",
+                "merge the two into one: `@name(a = .., b = ..)` (decisions D-1760)",
+            )
+        }
+    }
+    let lit = struct_literal(ck, a, sp, name_node, ann, first_field)?
+    let value = evaluate(ck, lit, ann, sp, place)? ?? return Ok()
+    let name_start = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
+    if place.field is Some(f) { ck.ctr.annotation_names.extend_from_slice(ck.ast.name(f))? }
+    let name_end = u32.try_from(ck.ctr.annotation_names.len()) ?? return Err(Abort.Internal)
+    ck.ctr.annotations.push(Annotation {
+        owner: place.owner,
+        field: place.field,
+        name_start: name_start,
+        name_end: name_end,
+        ty: ann,
+        value: value,
+        span: sp,
+    })?
+    Ok()
+}
+
+/// `A { k: v, .. }` for `@A(p, k = v, ..)`: the positional argument `p`
+/// (at most one) fills the first field; a field left out is `None` when it
+/// is a `?T` and `false` when it is a `bool` (Charmi has no field defaults;
+/// any other field left out is T008, as in a struct literal).
+fn struct_literal(
+    ck: &mut Checker,
+    a: Attribute,
+    sp: Span,
+    name_node: ast.NodeId,
+    ann: TypeId,
+    first_field: ?ast.Sym,
+) Abort!ast.NodeId {
+    let mark = ck.ast.begin()
+    if a.args.len == 1 {
+        let arg = *(ck.ast.list(a.args).get(0) ?? return Err(Abort.Internal))
+        let fname = first_field ?? return Err(Abort.Internal)
+        let arg_span = expr.node_span(ck, arg)
+        push_field_init(ck, fname, arg_span, arg)?
+    }
+    var k: u32 = 0
+    while k < a.kwargs.len {
+        let kid = *(ck.ast.list(a.kwargs).get(k as usize) ?? return Err(Abort.Internal))
+        k = k +% 1
+        let kn = *(ck.ast.get(kid) ?? return Err(Abort.Internal))
+        let Kind.KwArg(kw) = kn.kind else { return Err(Abort.Internal) }
+        push_field_init(ck, kw.name, kn.span, kw.value)?
+    }
+    let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
+    var i: usize = 0
+    while i < n_fields {
+        let f = *((ck.ts.struct_of(ann) ?? return Err(Abort.Internal)).fields.get(i)
+            ?? return Err(Abort.Internal))
+        i = i +% 1
+        let fname = ck.ast.intern(ck.ts.text(f.name))?
+        if is_given(ck, a, fname, first_field) { continue }
+        let filler = if types.is_option(&ck.ts, f.ty) {
+            Kind.Name(ast.Name { ident: ck.ast.intern("None")?, hygiene: 0 })
+        } else if f.ty == types.BOOL {
+            Kind.BoolLit(ast.BoolLit { value: false })
+        } else {
+            continue
+        }
+        let value = ck.ast.add(sp, filler)?
+        push_field_init(ck, fname, sp, value)?
+    }
+    let fields = ck.ast.finish(mark)?
+    ck.ast.add(sp, Kind.StructLit(ast.StructLit {
+        ty: name_node,
+        fields: fields,
+        raw: None,
+        expansion: 0
+    }))
+}
+
+/// Pushes the `FieldInit` node `name: value` onto the AST's scratch list.
+fn push_field_init(ck: &mut Checker, name: ast.Sym, sp: Span, value: ast.NodeId) Abort!void {
+    let fi = ck.ast.add(sp, Kind.FieldInit(ast.FieldInit {
+        name: name,
+        name_span: sp,
+        value: value
+    }))?
+    ck.ast.push_id(fi)
+}
+
+/// The annotation `a` gives field `fname` (by name, or positionally as the
+/// first field `first_field`).
+fn is_given(ck: &Checker, a: Attribute, fname: ast.Sym, first_field: ?ast.Sym) bool {
+    if a.args.len == 1 and first_field is Some(ff) and ff.eq(fname) { return true }
+    for kid in ck.ast.list(a.kwargs) {
+        if ck.ast.get(kid) is Some(kn) and kn.kind is Kind.KwArg(kw) and kw.name.eq(fname) {
+            return true
+        }
+    }
+    false
+}
+
+/// The comptime value of the struct literal `lit` of type `ann` (None:
+/// reported), checked like a constant's initializer (D-143).
+fn evaluate(ck: &mut Checker, lit: ast.NodeId, ann: TypeId, sp: Span, place: Place) Abort!?Value {
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, ids.NONE, 0)
+    let r = evaluate_in(ck, &mut bc, lit, ann, sp, place)
+    bc.deinit()
+    r
+}
+
+fn evaluate_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    lit: ast.NodeId,
+    ann: TypeId,
+    sp: Span,
+    place: Place,
+) Abort!?Value {
+    let sc = expr.new_scope(ck, bc, place.env)?
+    bc.v.scope = sc
+    bc.v.ct_floor = sc
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let h = coerce.expr_to(ck, bc, lit.i, ann)?
+    expr.leave_ct_region(bc, saved)
+    let label = txt(ck, "evaluating this annotation")?
+    let res = helpers.finish_comptime(ck, h, first, errors_before, sp, label)?
+    if not res.ok { return Ok(None) }
+    match res.value {
+        CtVal.V(v) => Ok(Some(v)),
+        _ => Ok(None),
+    }
+}
