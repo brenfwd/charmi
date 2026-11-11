@@ -746,8 +746,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   hover on `Map((u32, u32), V)` showing the key kind (11s items 4, 5).
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
-- 11s, migration (item 8) not done: charmc's packed keys, `support/sort.charmi` + three `sort_texts`, the 260 name
-  arms, the hand formatters and `push_hex_width` (charmc branch 11s-b), examples/minecraft `proto_name`.
+- 11s, migration (item 8) partly done by lane 11s-c (see the checklist): left are the other ~80 packed keys
+  (`Map(u64`, borrow_fn `hkey`, loan keys), the 17 stable `sort.sort_ctx` callers (-> `sort_by_ctx`), the irregular name
+  arms (`sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`: a local fn `meta` clashes), and the decimal
+  formatters.
 
 ## wasmswitch: the wasm seed no longer fits in wasm32's 4 GiB (2026-11-11, D-1951)
 
