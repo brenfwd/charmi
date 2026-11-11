@@ -1010,7 +1010,9 @@ loop {
 ```
 
 `link.feed(bytes)?` and `link.next()?` are the same without a reader (tests, datagrams, your own event loop): `next`
-returns the next whole frame, decoded by every layer, or None when more input is needed.  A frame is a view that
+returns the next whole frame, decoded by every layer, or None when more input is needed.  At the end of such input,
+`link.finish()?` reports a frame cut short ("framing: the stream ends inside frame 1"); `a.drain_to(&mut b)?`
+moves `a`'s output into `b`'s read-ahead (two stacks in one process).  A frame is a view that
 lives until the next call on the stack.
 
 **Messages.**  Put `pub codec: pipe.Codec(MC)` last and read and write std.wire packets instead of frames:

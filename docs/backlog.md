@@ -752,12 +752,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   bytes".
 
 ### std.pipe follow-ups (phase 11y unit 1, 2026-11-11; D-1845 "Reviews"; owner: 11y units 2-6 as noted)
-- **In-memory transfer between stacks** (unit 2): `let n = a.output().len; b.feed(a.output())?; a.consume_output(n)`
-  needs the length in a local (B002 otherwise).  Add `a.drain_to(&mut b)` or `take_output`.
 - **`Reject` with the expected value** (unit 2): "sum: frame 1: invalid value 209" does not say what was expected;
   a two-value or message form.
-- **`finish()` on the feed path** (unit 2): `next` returning None says nothing about a stream that ended inside a
-  frame; `read_frame` reports it, `feed` users need `link.finish()?` ("the stream ends inside frame N").
 - **Stream offsets in framer errors** (unit 2): "(at byte N)" is the offset in the read-ahead after compaction;
   count stream bytes per direction and report those.
 - **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
