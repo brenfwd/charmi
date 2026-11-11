@@ -555,6 +555,147 @@ pub fn WriteGuard(comptime T: type) type {
     }
 }
 
+// -- Shared(T) ------------------------------------------------------------------------
+
+// The block every handle of a `Shared(T)` points at: the number of live
+// handles, then the value.
+fn SharedCell(comptime T: type) type {
+    return linear struct {
+        handles: Atomic(usize),
+        value: T,
+    }
+}
+
+/// An immutable `T` shared by counted handles, on one thread or many (std's
+/// `Arc`; spec 4.8, decisions D-1791).  `Shared(T).new(alloc, x)` moves `x`
+/// into one block of `alloc`; `h.clone()` makes one more handle to the same
+/// `T` (no copy); `h.deinit()` drops one handle, and the last one destroys
+/// the `T` (`mem.dispose`) and frees the block.  Each handle is linear, so
+/// each is released explicitly (`defer h.deinit()`), and `--leak-check`
+/// reports a leaked one as the one block.  `get()` reaches the value; there
+/// is no mutable access.  `Send` and `Sync` iff `T` is both: handles on
+/// several threads read the one `T` at the same time.
+pub fn Shared(comptime T: type) type {
+    return @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
+        cell: *mut SharedCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        // For the borrow checker each handle holds the value inline (D-233):
+        // `get()` borrows the handle, and a `clone()` borrows nothing of
+        // `self` that `T` itself does not hold.  Every handle reaches the
+        // value only through `&T`, so no handle can see another one's
+        // writes: there are none (decisions D-1791).
+        const OWNS_POINTEE: bool = true
+
+        /// A handle to a disposable `T` is disposable.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+
+        /// The first handle to `x`; on failure `x` is destroyed
+        /// (`mem.dispose`), so `T` must be disposable (C011 otherwise: use
+        /// `try_new`).
+        pub fn new(alloc: Allocator, x: T) AllocError!Self {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Shared(T).new() cannot destroy a T it fails to store; use try_new(), which hands it back",
+                )
+            }
+            match Self.try_new(alloc, x) {
+                Ok(h) => Ok(h),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// The first handle to `x`; on failure `x` comes back with the
+        /// error (spec 4.7).
+        pub fn try_new(alloc: Allocator, x: T) (AllocError, T)!Self {
+            match alloc.create(SharedCell(T)) {
+                Ok(p) => {
+                    // SAFETY: `p` is a fresh block for one cell.
+                    unsafe { p.write(SharedCell(T) { handles: Atomic(usize).init(1), value: x }) }
+                    Ok(Self { cell: p, alloc: alloc })
+                },
+                Err(e) => Err((e, x)),
+            }
+        }
+
+        /// The shared value.
+        pub fn get(self: &Self) &T {
+            // SAFETY: the block lives while any handle does, and no handle
+            // writes the value.
+            unsafe { &(*self.cell).value }
+        }
+
+        /// One more handle to the same value (the count goes up by one).
+        pub fn clone(self: &Self) Self {
+            // Relaxed: `self` keeps the count above zero, so no thread can
+            // free the block meanwhile, and the new handle reaches the value
+            // through whatever made `self` reach it (as Rust's `Arc`).
+            let _ = self.handles().fetch_add(1, .Relaxed)
+            Self { cell: self.cell, alloc: self.alloc }
+        }
+
+        /// The number of live handles (a snapshot: other threads may change
+        /// it at once).
+        pub fn count(self: &Self) usize { self.handles().load(.Acquire) }
+
+        /// Drops this handle; the last one destroys the value
+        /// (`mem.dispose`) and frees the block.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Shared(T).deinit() would discard a linear value that is not disposable; use into_inner()",
+                )
+            }
+            let alloc = self.alloc
+            let Some(p) = self.release() else { return }
+            comptime if T.linear {
+                // SAFETY: the last handle is gone: the value is read once,
+                // then its block is freed.
+                mem.dispose(T, unsafe { (&mut (*p).value as *mut T).read() })
+            }
+            // SAFETY: the last handle is gone; the block came from `alloc`.
+            unsafe { alloc.destroy(SharedCell(T), p) }
+        }
+
+        /// Drops this handle; the last one hands the value back (and frees
+        /// the block), any other gives `None`.
+        pub fn into_inner(self: Self) ?T {
+            let alloc = self.alloc
+            let Some(p) = self.release() else { return None }
+            // SAFETY: the last handle is gone: the value is read once, then
+            // its block is freed through the allocator it came from.
+            unsafe {
+                let x = (&mut (*p).value as *mut T).read()
+                alloc.destroy(SharedCell(T), p)
+                Some(x)
+            }
+        }
+
+        fn handles(self: &Self) &Atomic(usize) {
+            // SAFETY: the block lives while any handle does.
+            unsafe { &(*self.cell).handles }
+        }
+
+        // Consumes this handle and drops the count: the block when this was
+        // the last handle, else `None`.  `Release` publishes this thread's
+        // reads of the value before the count falls; the last handle's
+        // `Acquire` fence orders them all before the value is destroyed.
+        fn release(self: Self) ?*mut SharedCell(T) {
+            let Self { cell, alloc: _ } = self
+            // SAFETY: the block lives until this decrement.
+            let before = unsafe { (*cell).handles.fetch_sub(1, .Release) }
+            if before != 1 { return None }
+            fence(.Acquire)
+            Some(cell)
+        }
+    }
+}
+
 // -- Channel(T) -----------------------------------------------------------------------
 
 /// Why a send failed; the value comes back with it (4.7).
