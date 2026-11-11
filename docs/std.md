@@ -1013,7 +1013,14 @@ loop {
 returns the next whole frame, decoded by every layer, or None when more input is needed.  A frame is a view that
 lives until the next call on the stack.
 
-**Order is checked.**  `Bytes* Framer Frames*`: a byte layer above the framer, a frame layer below it, two framers,
+**Messages.**  Put `pub codec: pipe.Codec(MC)` last and read and write std.wire packets instead of frames:
+`link.write(Login, &Login { name: "steve" })?` encodes one packet (or a dispatch enum value) as one frame, and
+`link.read(In)?` decodes the next frame into your dispatch enum (`Some(In.Login(l))`; None while no whole frame has
+arrived; strings are views of the frame, valid until the next call).  The protocol version is `link.cx`
+(`wire.Ctx.LATEST` until you set it).  A bad packet names the codec, the frame and the field: "codec: frame 2:
+`Chat.text`: length 40 exceeds max 32 (at byte 1)".
+
+**Order is checked.**  `Bytes* Framer Frames* Codec`: a byte layer above the framer, a frame layer below it, two framers,
 no framer, or a field that is not a layer is a compile error naming the layer by its field ("layer `rot` (`Rot`) is
 a byte layer; it must come before the framer `framing`").  The fields must be `pub` (std.pipe reads them).
 
@@ -1081,8 +1088,8 @@ pub const Sum = struct {
 `pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is always
 `pipe.Framed(proto, framing)` for now (a length prefix): a type of your own declaring `.Framer` is a compile error,
 and line- or delimiter-framed protocols (RESP, HTTP heads) and prefixes after a type byte (MQTT) wait for unit 6's
-framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.  Still to come (D-1845): the
-message level (`link.read(Packet)` with the std.wire codec, taps, translation), `pipe.Zlib` with a required
+framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.  Still to come (D-1845): taps and
+translation at the message level, `pipe.Zlib` with a required
 `inflate_max`, ciphers over `crypto.Secret(N)`, AEAD records with owned nonces, `@audited`, line / datagram framers
 and protocol upgrades.
 

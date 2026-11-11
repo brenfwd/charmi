@@ -55,6 +55,9 @@ pub const Level = enum {
     /// `decode(frame: &mut List(u8))` / `encode(frame: &mut List(u8))`,
     /// both `Reject!void`.
     Frames,
+    /// Frames as typed messages: `pipe.Codec(proto)` (std.wire packets),
+    /// used through `stack.read(E)` / `stack.write(P, &p)`.
+    Messages,
 }
 
 /// How much the read-ahead takes from a reader at a time.
@@ -223,6 +226,20 @@ pub fn Framed(comptime proto: wire.Protocol, comptime framing: wire.Framing) typ
     }
 }
 
+/// The codec: each frame is one std.wire packet of protocol `proto` (a
+/// varint id, then the packet): `stack.read(E)` decodes a frame into the
+/// dispatch enum `E`, `stack.write(P, &p)` encodes a packet (or a dispatch
+/// enum value) as one frame.  The protocol version is `stack.cx`.
+pub fn Codec(comptime proto: wire.Protocol) type {
+    struct {
+        pub const LEVEL: Level = Level.Messages
+        pub const NAME: []u8 = "codec"
+        pub const CODEC: wire.Protocol = proto
+
+        pub fn init() Self { Self {} }
+    }
+}
+
 fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Framing) usize {
     comptime if f.prefix == wire.Prefix.Varint {
         f.max_bytes ?? 5
@@ -324,13 +341,17 @@ fn is_level(comptime T: type, comptime l: Level) bool {
 }
 
 // The index of `L`'s first framer at or after `k` (`L.fields.len`: none).
-fn framer_from(comptime L: type, comptime k: usize) usize {
+fn framer_from(comptime L: type, comptime k: usize) usize { level_from(L, k, Level.Framer) }
+
+// The index of `L`'s first layer at `level` at or after `k` (`L.fields.len`:
+// none).
+fn level_from(comptime L: type, comptime k: usize, comptime level: Level) usize {
     comptime if k >= L.fields.len {
         k
-    } else if is_level(L.fields[k].ty, Level.Framer) {
+    } else if is_level(L.fields[k].ty, level) {
         k
     } else {
-        framer_from(L, k + 1)
+        level_from(L, k + 1, level)
     }
 }
 
@@ -371,6 +392,32 @@ fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) voi
                     (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
                 ),
             )
+        } else if is_level(L.fields[j].ty, Level.Messages) and j < framer {
+            @compile_error(
+                text.fmt(
+                    "layer `{}` (`{}`) is a message layer; it must come after the framer `{}` and the frame layers: messages are made from whole frames",
+                    (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
+                ),
+            )
+        } else if is_level(L.fields[j].ty, Level.Frames) and j > level_from(L, 0, Level.Messages) {
+            @compile_error(
+                text.fmt(
+                    "layer `{}` (`{}`) is a frame layer; it must come before the message layer `{}`: frame layers transform frames before they are decoded",
+                    (
+                        L.fields[j].name,
+                        L.fields[j].ty,
+                        L.fields[level_from(L, 0, Level.Messages)].name,
+                    ),
+                ),
+            )
+        } else if is_level(L.fields[j].ty, Level.Messages) and
+            j > level_from(L, 0, Level.Messages) {
+            @compile_error(
+                text.fmt(
+                    "the stack has two codecs, `{}` and `{}`: a frame is decoded into a message once",
+                    (L.fields[level_from(L, 0, Level.Messages)].name, L.fields[j].name),
+                ),
+            )
         } else if is_level(L.fields[j].ty, Level.Frames) and j < framer {
             @compile_error(
                 text.fmt(
@@ -384,6 +431,8 @@ fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) voi
 }
 
 fn proto_of(comptime F: type) wire.Protocol { F.PROTO }
+
+fn codec_of(comptime C: type) wire.Protocol { C.CODEC }
 
 fn framing_of(comptime F: type) wire.Framing { F.FRAMING }
 
@@ -401,7 +450,8 @@ pub fn Stack(comptime L: type) type {
     let PROTO = comptime proto_of(L.fields[check_stack(L)].ty)
     let FRAMING = comptime framing_of(L.fields[check_stack(L)].ty)
     let FRAMER_NAME = comptime name_of(L.fields[check_stack(L)].ty)
-    let FRAME_LAYERS = comptime L.fields.len - FRAMER - 1
+    let CODEC_AT = comptime level_from(L, 0, Level.Messages)
+    let FRAME_LAYERS = comptime CODEC_AT - FRAMER - 1
     // The read-ahead bound: one whole frame with its prefix, plus one read.
     let PREFIX_MAX = comptime prefix_max_of(L.fields[check_stack(L)].ty)
     let BUFFER_MAX = comptime FRAMING.max + PREFIX_MAX + READ_CHUNK
@@ -423,6 +473,12 @@ pub fn Stack(comptime L: type) type {
         out: wire.Out,
         frames_in: u64,
         frames_out: u64,
+        // The message being encoded by `write` (reused).
+        msg: wire.Out,
+        alloc: mem.Allocator,
+        /// The protocol version the codec reads and writes (`wire.Ctx.LATEST`
+        /// until set: `stack.cx = wire.Ctx.at(v)`).
+        pub cx: wire.Ctx,
 
         /// The read-ahead bound: the framer's `max`, its longest prefix and
         /// `READ_CHUNK`.
@@ -451,14 +507,31 @@ pub fn Stack(comptime L: type) type {
                 out: wire.Out.init(alloc),
                 frames_in: 0,
                 frames_out: 0,
+                msg: wire.Out.init(alloc),
+                alloc: alloc,
+                cx: wire.Ctx.LATEST,
             }
         }
 
         pub fn deinit(self: Self) void {
-            let Self { reading, writing, raw, pos, clear, frame, out, frames_in, frames_out } = self
+            let Self {
+                reading,
+                writing,
+                raw,
+                pos,
+                clear,
+                frame,
+                out,
+                frames_in,
+                frames_out,
+                msg,
+                alloc,
+                cx,
+            } = self
             raw.deinit()
             frame.deinit()
             out.deinit()
+            msg.deinit()
         }
 
         // -- reading ---------------------------------------------------------
@@ -682,7 +755,7 @@ pub fn Stack(comptime L: type) type {
         }
 
         fn encode_frame(self: &mut Self, index: u64) Error!void {
-            encode_frames(L, L.fields.len, FRAMER, &mut self.writing, &mut self.frame, index)
+            encode_frames(L, CODEC_AT, FRAMER, &mut self.writing, &mut self.frame, index)
         }
 
         /// The encoded bytes not yet taken by the transport.
@@ -707,6 +780,57 @@ pub fn Stack(comptime L: type) type {
             }
             w.flush()?
             Ok()
+        }
+
+        // -- messages --------------------------------------------------------
+
+        /// The next frame decoded as the dispatch enum `E` by the stack's
+        /// `pipe.Codec`, or None while no whole frame has arrived.  Strings in
+        /// the message are views of the frame: they live until the next call
+        /// on the stack.  A bad packet is `Error.Layer` naming the codec, the
+        /// frame and the field ("codec: frame 2: `Chat.text`: ...").
+        pub fn read(self: &mut Self, comptime E: type) Error!?E {
+            comptime if CODEC_AT >= L.fields.len {
+                @compile_error(
+                    "`read` decodes messages: add a `pipe.Codec(proto)` layer to the stack",
+                )
+            }
+            let index = self.frames_in
+            let cx = self.cx
+            let frame = match self.next()? {
+                Some(f) => f,
+                None => return Ok(None),
+            }
+            match wire.dispatch(comptime codec_of(L.fields[CODEC_AT].ty), E, frame, cx) {
+                Ok(m) => Ok(Some(m)),
+                Err(e) => Err(Error.Layer(fault("codec", index, Reject.Wire(e)))),
+            }
+        }
+
+        /// Encodes `p` (a `@packet` struct, or a value of a dispatch enum)
+        /// with the stack's `pipe.Codec` and writes it as one frame.
+        pub fn write(self: &mut Self, comptime P: type, p: &P) Error!void {
+            comptime if CODEC_AT >= L.fields.len {
+                @compile_error(
+                    "`write` encodes messages: add a `pipe.Codec(proto)` layer to the stack",
+                )
+            }
+            var m = wire.Out.init(self.alloc)
+            mem.swap(wire.Out, &mut m, &mut self.msg)
+            m.clear()
+            let r = match wire.encode_packet(
+                comptime codec_of(L.fields[CODEC_AT].ty),
+                P,
+                p,
+                &mut m,
+                self.cx,
+            ) {
+                Ok(_) => self.write_frame(m.as_slice()),
+                Err(e) => Err(Error.Layer(fault("codec", self.frames_out, Reject.Wire(e)))),
+            }
+            mem.swap(wire.Out, &mut m, &mut self.msg)
+            m.deinit()
+            r
         }
 
         // -- switching -------------------------------------------------------

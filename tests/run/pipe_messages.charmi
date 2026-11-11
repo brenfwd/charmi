@@ -1,0 +1,155 @@
+// Phase 11y unit 2 (D-1840, D-1847): the message level.  A stack with a switched cipher, std.wire's framing and
+// `pipe.Codec(MC)`: the client writes typed packets (`write(P, &p)`), the server reads them as its dispatch enum
+// (`read(E)`), enables the cipher on both sides after `Login`, and the rest arrives ciphered.  Then the codec's
+// errors name the codec, the frame and the field: an unknown packet id and a string over its limit.
+// expect-output:
+// server: login "steve"
+// server: chat "hello" | chat "again" |
+// client: welcome 7
+// unknown: codec: frame 0: `In`: unknown packet id 9 (at byte 0)
+// too long: codec: frame 0: `Chat.text`: length 40 exceeds max 32 (at byte 1)
+// write too long: codec: frame 0: `Chat.text`: length 40 exceeds max 32 (at byte 1)
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+@packet(0x00)
+pub const Login = struct {
+    @wire(.Str, max = 16) pub name: []u8,
+}
+
+@packet(0x01)
+pub const Chat = struct {
+    @wire(.Str, max = 32) pub text: []u8,
+}
+
+@packet(0x02)
+pub const Welcome = struct {
+    @wire(.Varint) pub id: i32,
+}
+
+pub const In = enum {
+    Login(Login),
+    Chat(Chat),
+}
+
+pub const ClientIn = enum {
+    Welcome(Welcome),
+}
+
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+}
+
+const Link = pipe.Stack(
+    struct {
+        pub cipher: pipe.Switch(Xor),
+        pub framing: pipe.Framed(MC, FRAME),
+        pub codec: pipe.Codec(MC),
+    },
+)
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+// Moves what `from` wrote into `to`'s read-ahead.
+fn carry(from: &mut Link, to: &mut Link) !void {
+    let n = from.output().len
+    to.feed(from.output())?
+    from.consume_output(n)
+    Ok()
+}
+
+fn run(w: dyn io.Writer) !void {
+    var client = Link.init(heap.page())
+    defer client.deinit()
+    var server = Link.init(heap.page())
+    defer server.deinit()
+
+    client.write(Login, &Login { name: "steve" })?
+    client.enable(Xor { key: 3 })?
+    client.write(Chat, &Chat { text: "hello" })?
+    client.write(In, &In.Chat(Chat { text: "again" }))?
+    carry(&mut client, &mut server)?
+
+    match server.read(In)? {
+        Some(In.Login(l)) => fmt("server: login \"{}\"\n", l.name).write_to(w)?,
+        Some(_) => fmt("server: not a login\n").write_to(w)?,
+        None => fmt("server: nothing\n").write_to(w)?,
+    }
+    server.enable(Xor { key: 3 })?
+    fmt("server:").write_to(w)?
+    loop {
+        match server.read(In)? {
+            Some(In.Chat(c)) => fmt(" chat \"{}\"", c.text).write_to(w)?,
+            Some(In.Login(_)) => fmt(" login again?").write_to(w)?,
+            None => break,
+        }
+        // Between messages.
+        if server.at_boundary() { fmt(" |").write_to(w)? }
+    }
+    fmt("\n").write_to(w)?
+
+    server.write(Welcome, &Welcome { id: 7 })?
+    carry(&mut server, &mut client)?
+    match client.read(ClientIn)? {
+        Some(ClientIn.Welcome(m)) => fmt("client: welcome {}\n", m.id).write_to(w)?,
+        None => fmt("client: nothing\n").write_to(w)?,
+    }
+    errors(w)
+}
+
+fn errors(w: dyn io.Writer) !void {
+    var a = Link.init(heap.page())
+    defer a.deinit()
+    a.feed(&[0x01u8, 0x09])?
+    match a.read(In) {
+        Ok(_) => fmt("unknown: read?\n").write_to(w)?,
+        Err(e) => fmt("unknown: {}\n", e).write_to(w)?,
+    }
+    var b = Link.init(heap.page())
+    defer b.deinit()
+    // Packet 1 (Chat) with a 40-byte string: the frame is 42 bytes.
+    b.feed(&[42u8, 0x01, 40])?
+    var pad: [40]u8 = [0x61u8] ** 40
+    b.feed(&pad)?
+    match b.read(In) {
+        Ok(_) => fmt("too long: read?\n").write_to(w)?,
+        Err(e) => fmt("too long: {}\n", e).write_to(w)?,
+    }
+    var c = Link.init(heap.page())
+    defer c.deinit()
+    match c.write(Chat, &Chat { text: &pad }) {
+        Ok(_) => fmt("write too long: written?\n").write_to(w)?,
+        Err(e) => fmt("write too long: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}
