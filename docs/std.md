@@ -796,12 +796,29 @@ is written with one name (`@wire`), and `import std.wire` alone binds that name 
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
 | `[]u8` | `.Rest` (last field only) | every remaining byte of the message |
 | a struct | none | its fields in order (paths `Outer.inner.x`) |
+| a struct | `.Sub, max = N, prefix = ..` | a length prefix (bytes), then the struct, which must fill exactly that length |
+| an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`; `i64` for `enum(u32)` and wider); an unknown value is `BadEnum` |
+| `?T` | `T`'s annotation | a presence `bool` (per `bools`), then `T` when present |
+| `?T` with `@since(v)` / `@until(v)` | `T`'s annotation | no presence byte: `T` exactly when the version is in range |
+| `[N]u8` | none | `N` raw bytes |
+| `[N]T` (`N` > 0) | the elements' annotation | `N` elements, one after the other (no count) |
+| `[]T` (encode) | `.List, max = N, prefix = .., item = <kind>` | a count prefix (items, at most `N`), then each item (`item`: the items' kind, e.g. `.Varint`) |
+| a type with `wire_decode` / `wire_encode` | none | whatever its codec reads and writes (custom codecs, below) |
 
-A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.
-Enums, optionals, arrays, lists and custom codecs (`wire_encode` / `wire_decode`) follow in unit 4 of 11q; any other
-field type, a parameter a kind does not take (`max` on an integer, `unit` on `.Bytes`), `.Rest` before the last
-field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path (one error, its
-span still inside std.wire until unit 4).
+`@wire` on an enum *type* (`@wire(.Varint) pub const GameMode = enum { .. }`) is the default of every field of that
+type; a field's own `@wire` wins.  `max_bytes = K` on a varint field caps it below its type's `ceil(bits / 7)` bytes
+(Minecraft's 3-byte frame length); on `.Sub` it caps the length prefix (MQTT's 4-byte "remaining length":
+`@wire(.Sub, max = 268435455, max_bytes = 4)`).  A longer varint is `VarIntTooLong` on decode, and encoding a value
+that needs more is `VarIntTooLong` too (nothing is written).  Decoding a `[]T` list (`T` not `u8`)
+is a compile error: it would need storage, and std.wire decodes without allocating; decode a fixed count as `[N]T`,
+or take `.Rest` and `read` the items in a loop (`r.remaining(data) > 0`).
+
+A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.  Any
+other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
+`.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@since` on a field that is not `?T`, `.Rest`
+before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
+(one C011 each; its span is still inside std/wire.charmi, the instance note points at the user's call: docs/backlog.md
+"std.wire follow-ups").
 
 **Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
 7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
@@ -823,16 +840,137 @@ first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaini
 own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
 
 **Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
-`value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit), `Negative`, `VarIntTooLong`, `BadUtf8`,
-`BadBool` (`value` the byte), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `format` prints
-"`Login.name`: length 70000 exceeds max 1024 (at byte 3)".  An `Error` holds no reference (the path is copied, at most
-`PATH_MAX` = 64 bytes), so `?` can carry it out of the function that owns the input or the `Out`.
+`value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit),
+`TooShort` (a frame under its `min`), `Negative`, `VarIntTooLong`, `BadUtf8`, `BadBool` (`value` the byte),
+`BadEnum` (`value` the discriminant), `UnknownId` (`value` the packet id), `Invalid` (a custom codec's rejection,
+`value` what it says), `Missing` (encode: a versioned field is `None` where the version has it), `TrailingBytes`
+(`value` the count), and `OutOfMemory` (encode only).  `format` prints "`Login.name`: length 70000 exceeds max 1024
+(at byte 3)".  An `Error` holds no reference (the path is copied, at most `PATH_MAX` = 64 bytes), so `?` can carry it
+out of the function that owns the input or the `Out`.
 
-**Primitives** for hand-written parts and custom codecs: `In { pos: 0 }` is a read position; every read takes the
-message (`r.fixed("Hdr.len", data, u16, .Big)`, `r.varint(field, data, T, kind)`, `r.boolean`, `r.length`,
+**Primitives** (signatures: an `In` read takes `field, data` first, an `Out` write takes the value last; `field` is
+a comptime string naming the part in errors):
+
+| `In` (decode) | `Out` (encode) |
+| --- | --- |
+| `r.byte(field, data) Error!u8` | `out.byte(b)`, `out.raw(bytes)` |
+| `r.take(field, data, n) Error![]u8` (a view), `r.rest(data) []u8`, `r.remaining(data) usize` | |
+| `r.fixed(field, data, T, endian) Error!T` | `out.fixed(field, T, endian, v)` |
+| `r.boolean(field, data, bools) Error!bool` | `out.boolean(field, v)` |
+| `r.varint(field, data, T, kind) Error!T`; `r.varint_capped(field, data, T, kind, max_bytes)` | `out.varint(field, T, kind, v)`; `out.varint_capped(field, T, kind, max_bytes, v)` |
+| `r.length(field, data, proto, prefix, max) Error!usize`; `r.length_capped(.., prefix, max_bytes, max)` | `out.length(field, proto, prefix, n, max)` |
+| `r.bytes(field, data, proto, prefix, max) Error![]u8` | `out.bytes(field, proto, prefix, max, b)` |
+| `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
+| | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
+
+(`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
+
+In prose: `In { pos: 0 }` is a read position; every read takes the
+message (`r.fixed("Hdr.len", data, u16, .Big)`, `r.varint(field, data, T, kind)`, `r.boolean`, `r.byte`, `r.length`,
 `r.bytes`, `r.str`, `r.take`, `r.rest`, `r.remaining(data)`), so a slice it returns borrows `data` alone and the
 reader can go on.  `Out` has the mirror methods (`fixed`, `varint`, `boolean`, `length`, `bytes`, `str`, `raw`,
-`byte`).  `read(proto, P, data, &mut r)` decodes one message and leaves the rest of the input.
+`byte`), plus `mark()` and `prefix_from(field, proto, prefix, max_bytes, start, max)`, which puts the length of
+everything written since a mark in front of it.  `read(proto, P, data, &mut r)` decodes one message and leaves the
+rest of the input.
+
+**Custom codecs** (D-1763).  A struct or enum that defines its own wire form has two methods, found by reflection
+(no interface to implement; a type may have only one, e.g. a decode-only inbound type):
+
+```
+pub const Position = struct {          // Minecraft: x 26 bits, z 26, y 12 in one big-endian u64
+    pub x: i32, pub y: i32, pub z: i32,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Position {
+        let v = r.fixed("", data, u64, .Big)?
+        Ok(Position { x: signed(v >> 38, 26), y: signed(v & 0xfff, 12), z: signed((v >> 12) & 0x3ffffff, 26) })
+    }   // signed(v, bits): the low `bits` bits sign-extended (tests/run/wire_custom.charmi)
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        let x = self.x.bit_cast(u32) as u64 & 0x3ffffff
+        let z = self.z.bit_cast(u32) as u64 & 0x3ffffff
+        let y = self.y.bit_cast(u32) as u64 & 0xfff
+        out.fixed("", u64, .Big, (x << 38) | (z << 12) | y)
+    }
+}
+```
+
+A custom type is then used like a built-in: as a field, as `?Position`, `[4]Position`, or `.List` items.  The codec
+uses the primitives with a field name of `""` (or its own part name, `"count"`): std.wire puts the user's field path
+in front, so an error reads "`Spawn.at`: the input ends at byte 3 (8 more bytes needed)" or "`Inv.held.count`: ...".
+A value the codec rejects is `Err(invalid(offset, value))` ("`Spawn.dim`: invalid value 66 (at byte 17)").
+`proto` is the protocol (comptime, so `proto.varint` works as a kind) and `cx` the run-time context: `cx.version`
+lets a codec change form by protocol version.  A view (`[]u8` of the input) can be kept in the result.
+tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
+positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
+
+**Packets, dispatch and versions** (D-1764).  `@packet(id)` on a message struct gives its id; a *dispatch enum* is an
+ordinary enum whose every variant carries one packet struct.  `dispatch(proto, E, data, cx)` reads the id (a varint
+of the protocol's kind), decodes the packet with that id from the rest of `data` (all of it: left-over bytes are
+`TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
+for a packet struct or a dispatch enum value.  Two packets of one enum with the same id are a compile error naming
+both.  `dispatch` decodes every packet of its enum, so an enum holding an encode-only packet (one with a `.List`
+field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`, so a protocol that ignores some packets matches it:
+
+```
+@packet(0x00)
+pub const Hello = struct {
+    @wire(.Str, max = 16, unit = .Utf16) pub name: []u8,
+    @since(5) @wire(.Varint) pub level: ?i32,     // only from version 5 on; no presence byte
+    @until(3) pub legacy: ?u8,                     // only below version 3
+}
+
+@packet(0x03)
+@since(4)                                          // the packet exists from version 4 on
+pub const Cookie = struct { @wire(.Bytes, max = 8) pub data: []u8 }
+
+pub const ServerIn = enum { Hello(Hello), Cookie(Cookie) }
+
+match dispatch(MC, ServerIn, payload, Ctx.at(conn.version)) {
+    Ok(ServerIn.Hello(h)) => greet(h.name, h.level ?? 0),
+    Ok(ServerIn.Cookie(c)) => store(c.data),
+    Err(Error.UnknownId(f)) => if not skipped(f.value) { return Err(Error.UnknownId(f)) },   // your list
+    Err(e) => return Err(e),
+}
+```
+
+`Ctx { version }` is the run-time context (`Ctx.at(765)`; `Ctx.LATEST`, every `@since` field present and every
+`@until` one absent, is what `decode`, `read` and `encode` use; `decode_with`, `read_with` and `encode_with` take
+one).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
+`None` is `Missing`.  `@since(a)` is "version >= a", `@until(b)` "version < b".  A packet's own `@since` / `@until`
+makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
+packet; a version table is slice 11y's translation layer).
+
+**Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
+(`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
+and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame's body as a view, or `None` while
+`data` holds only part of one (the position stays: read more bytes, append, call again); a prefix over its cap,
+negative, over `max` or under `min` is an error as soon as the prefix is complete, before the body arrives.  To send,
+`let at = out.mark()`, write the message, then `end_frame(proto, f, &mut out, at)` puts the length in front:
+
+```
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+var r = In { pos: 0 }
+while next_frame(MC, FRAME, buffered, &mut r)? is Some(body) { handle(dispatch(MC, PlayIn, body, cx)?) }
+
+let at = out.mark()
+encode_packet(MC, Chat, &msg, &mut out, cx)?
+end_frame(MC, FRAME, &mut out, at)?
+```
+
+A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
+`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@since` /
+`@until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
+bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
+
+`next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
+`buf[r.pos..]` to the front and set `r.pos = 0`) before appending more, so a long connection's buffer stays as small
+as its largest frame.  (A stream adapter that owns the buffer, with compression and ciphers, is slice 11y.)
+
+The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimited part inside a message (MQTT's
+remaining length, protobuf's embedded messages).  A field that is present only when an earlier field says so (MQTT's
+packet id when `qos > 0`) has no declarative form yet: write the message's `wire_decode` / `wire_encode` by hand with
+the primitives (docs/backlog.md "std.wire follow-ups": conditional fields).
 
 ## Portability (phase 6h)
 

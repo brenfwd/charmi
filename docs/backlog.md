@@ -728,13 +728,23 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
   fails (the entry above); then lift the check (std/wire.charmi `linear_message`).
-- Schema errors (C011 through `@compile_error`) point into std/wire.charmi, not at the user's field (the text names
-  the field path): C014 or a user span for `@compile_error` (D-1764).
-- Length-delimited sub-messages (MQTT "remaining length", any frame whose length prefix covers a struct): today
-  encode the body into a second `Out`, then the header, then `out.raw(body)`; decode with `read`, `r.take`, and a
-  second `decode`.  Wanted: a `Framed` field or `Out` length back-patching (D-1764's `Framed`).
-- A per-field varint byte cap (`@wire(.Varint, max_bytes = 4)`, MQTT); bit fields (`.bits(n)`, D-1761); conditional
-  fields (`present_if`, D-1765).
+- Done in unit 4 (D-1767): length-delimited sub-messages (`.Sub`, `out.mark()` / `out.prefix_from`), a per-field
+  varint byte cap (`max_bytes`).  Still open: bit fields (`.bits(n)`, D-1761; DNS / WebSocket headers, slice 11z's
+  demos are the first users) and conditional fields (`present_if`, D-1765): a custom codec covers both today.
+- Decoding a `[]T` list (T not `u8`) is a compile error (decode never allocates): a lazily decoded view type
+  (`wire.Seq(T)`: validated at decode, items decoded again on iteration) or an allocator-taking `decode_alloc`; the
+  Minecraft codec needs neither (its non-byte lists are clientbound).
+- Schema errors (C011) still point into std/wire.charmi: reflection rows (`T.fields`, `T.variants`) carry no span for
+  `@compile_error_at`.  A `f.span` row member (charmc) would let every std.wire / std.json schema error point at the
+  user's field.  Owner: a charmc lane (C014 stays spare).
+- Annotations on enum variants (11f's `@from` path in parser.charmi `parse_member`): no std.wire form needs them since
+  dispatch enums carry `@packet` structs; wanted by std.json / std.cli variant renames.
+- From the unit 4 ergonomics review (D-1767 "Reviews"): `invalid(offset, value)` takes only a number (a reason
+  string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
+  `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
+  prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
+- `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
+  caller matches `Error.UnknownId(f)` and checks `f.value`.
 - `import std.wire.*` brings generic names (`Kind`, `Unit`, `Prefix`, `read`, `In`, `Out`): decide with D-1760's
   annotation-name question (dotted `@wire.field(..)` would let users `import std.wire` instead).
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
