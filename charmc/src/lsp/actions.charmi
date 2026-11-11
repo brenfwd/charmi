@@ -1375,6 +1375,75 @@ fn enclosing_block(an: &Analysis, id: ast.NodeId) ?Span {
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: `let x = match e { P(x) => x, _ => return .. }` becomes `let P(x) = e else { return .. }` (11e, item 5)
+
+/// Whether pattern text `p` names no binding (`_`, `None`, `Err(_)`, `Color.Red`), so the
+/// `else` block loses nothing by not seeing the second arm's pattern.
+fn binds_nothing(p: []u8) bool {
+    if eq(p, "_") or eq(p, "None") { return true }
+    var i: usize = 0
+    while i < p.len {
+        let c = byte(p, i)
+        if c == DOT { return true }
+        if c == 40 { return mem.ends_with(u8, p, "(_)") }
+        i = i +% 1
+    }
+    false
+}
+
+/// Offers "Replace `match` with `let .. else`" at a `let x = match e { P(x) => x, Q => <diverges> }`.
+fn match_to_let_else(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let l = match &n.kind { Kind.Let(l) => l, _ => continue }
+        let sp = n.span
+        if sp.file != an.file or sp.start > hi or sp.end < lo { continue }
+        if l.else_ is Some(_) or l.ty is Some(_) { continue }
+        let name = match &(a.get(node(l.pattern.i)) ?? continue).kind {
+            Kind.BindPat(_) => span_text(an, text, node(l.pattern.i)) ?? continue,
+            _ => continue,
+        }
+        let m = match &(a.get(node(l.value.i)) ?? continue).kind { Kind.Match(m) => m, _ => continue }
+        if m.origin != 0 { continue }
+        let arms = a.list(m.arms)
+        if arms.len != 2 { continue }
+        let (p1, b1) = arm_of(a, arms[0]) ?? continue
+        let (p2, b2) = arm_of(a, arms[1]) ?? continue
+        let pt = span_text(an, text, node(p1)) ?? continue
+        let bt = span_text(an, text, node(b1)) ?? continue
+        let pt2 = span_text(an, text, node(p2)) ?? continue
+        let et = span_text(an, text, node(b2)) ?? continue
+        let scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
+        if not eq(bt, name) or not binds_nothing(pt2) { continue }
+        // The pattern is `Variant(x)` with the let's own name: the match returns that binding.
+        if pt.len < name.len +% 2 or byte(pt, pt.len - 1) != 41 { continue }
+        let inner = pt.slice(pt.len -% 1 -% name.len, pt.len -% 1) ?? continue
+        if not eq(inner, name) or byte(pt, pt.len -% 2 -% name.len) != 40 { continue }
+        if has_comment(text, sp.start, sp.end) { continue }
+        var r = List(u8).init(acts.buf.alloc)
+        errdefer r.deinit()
+        add(&mut r, "let ")?
+        add(&mut r, pt)?
+        add(&mut r, " = ")?
+        add(&mut r, scrut)?
+        add(&mut r, " else ")?
+        if byte(et, 0) == LBRACE { add(&mut r, et)? } else {
+            add(&mut r, "{ ")?
+            add(&mut r, et)?
+            add(&mut r, " }")?
+        }
+        acts.begin(ActionKind.Generate, "Replace `match` with `let .. else`", NONE)?
+        acts.edit(sp.start, sp.end, r.as_slice())?
+        r.deinit()
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -1775,6 +1844,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     done.deinit()
     match_to_is(an, text, lo, hi, acts)?
     eql_to_eq(an, text, lo, hi, acts)?
+    match_to_let_else(an, text, lo, hi, acts)?
     errdefer_to_defer(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
