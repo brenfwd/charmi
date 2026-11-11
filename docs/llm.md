@@ -841,6 +841,7 @@ test "list" (alloc: Allocator) {
 - **Newlines:** a line starting with `- * & ( [` starts a new statement (and on one line, such a statement joins the previous one). A `;` is S001.
 - **Arrays:** `["ab", "c"]` is T001 (each literal is its own `&[N]u8`; only `if`/`match` branches join, D-1610); write `let xs: [2][]u8 = ["ab", "c"]`.
 - **Integers:** `0..n` with literal bounds is `i32` (use `0usize..N` or `xs.len`); `usize as u32` is T012; `let c: u8 = 'a'` is T001.
+- **Signed index casts:** after `if i >= 0`, `i as usize` is accepted (range analysis proves it); without the test it is P008, and a narrowing or a negative literal is T012. `for i in 0..xs.len()` (a `List` too) proves `xs[i]`, so there is no `indices()`.
 - **No-panic proofs:** `s += x` in a loop and `xs[xs.len - 1]` fail. `xs.get(i) ?? 0` is T001 (`get` gives `?&T`); when the line above proved `i < xs.len()`, write `xs[i]` (a `List` too), not `*(xs.get(i) ?? &0)`: the fallback is never taken.
 - **Linear values:** a `?` while one is live is L001 (put `defer x.deinit()` right after creating it); `env.finish()` while a container or stream is alive is L008; a consuming call inside `and`/`or` is L003.
 - **Collections/defaults:** `List(Linear).push`/`.deinit` is C011; a default method called on a concrete type is N004 (write `io.Writer.write_all(&mut bw, ..)`).

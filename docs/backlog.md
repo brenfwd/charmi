@@ -710,9 +710,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   as an unguarded index.  Wanted: a note "`xs` may have changed at `xs.push(1)`" with a secondary span (ranges would
   record the instruction that killed a place's relational facts).  Ergonomics review of 11n; not done in phase A
   (time box): needs kill provenance in the fact states.
-- Not in 11n phase A (docs/checklists/phase11n-flow-facts.md items 1c-1f): `x as usize` after `x >= 0` (sema T012 ->
-  a ranges obligation), `try_from` / `truncate` results keeping their input's facts, `xs.indices()`, and
-  `mem.index_of`'s result `< s.len`.
+- 11n-c (D-1733): done: `x as usize` after `x >= 0` (a P008 obligation, sema T012 only for narrowing and negative
+  literals), `try_from` keeping its input's facts (a test), `xs.indices()` (decided against: `0..xs.len()` is proven).
+  Still open: `mem.index_of`'s result `< s.len` (needs a fact on an `Option` payload from a loop function; either an
+  attribute std puts on the function, which needs a seed link before std may use it, or a summary of the callee's body).
 - A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
 - `xs[xs.len() - 1] = v` and `xs[f(&xs)] = v` on a `List` are B001: `xs[i] = v` is `xs.as_mut_slice()[i]`, and
   the `&mut xs` borrow is taken before the index is evaluated (no two-phase borrow for it).  Bind the index first

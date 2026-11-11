@@ -2740,6 +2740,7 @@ fn transfer(
                     kill(fr, c, ts, s, d)?
                     let prev = if i >= 2 { c.insts.get((at -% 1) as usize) } else { None }
                     link_accessor(fr, c, ts, s, call, d, prev)?
+                    link_index_of(fr, c, ts, s, call, d)?
                 }
             },
             cir.Inst.StorageLive(x) => kill(fr, c, ts, s, cir.local_place(x.local))?,
@@ -3461,6 +3462,40 @@ fn link_accessor(
     // A copy: the field's interval (`xs.len() > 0` tested earlier) and its class.
     if lookup_p(fr, c, ts, s, field)? is Some(iv) { set_val(fr, c, ts, s, dest.local, dkey, iv)? }
     link_same_root(fr, s, Place { local: dest.local, key: dkey }, field)
+}
+
+/// A call of a function declared `@result_below(s)` (`std.mem.index_of`)
+/// returns `Some(i)` with `i < s.len` for its slice argument `s`: record `s.len - i >= 1` between the payload of `dest`
+/// and the argument's length, so a later `s[i]` is proven (D-1734).  The
+/// fact dies like any other when `s` may change (D-048).
+fn link_index_of(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    call: cir.Call,
+    dest: cir.Place,
+) Abort!void {
+    let cir.Callee.Fn(fid) = call.callee else { return Ok() }
+    let f = *(c.func(fid) ?? return Ok())
+    if f.result_below == 0 or not types.is_option(ts, f.ret) { return Ok() }
+    let arg = *(c.op_list(call.args).get((f.result_below -% 1) as usize) ?? return Ok())
+    if arg is cir.Operand.Const(_) { return Ok() }
+    let ap = ranges.op_place(arg) ?? return Ok()
+    if escaped(fr, ap.local) or escaped(fr, dest.local) or ap.local == dest.local { return Ok() }
+    fr.tproj.clear()
+    for p in c.proj_list(dest) { fr.tproj.push(p)? }
+    fr.tproj.push(cir.Proj.Variant(cir.ProjVariant {
+        index: types.SOME_VARIANT as u32,
+        name: f.name
+    }))?
+    let pk = key_of_tproj(fr, c, ts, dest.local)? ?? return Ok()
+    let ak = key_of(fr, c, ts, ap)? ?? return Ok()
+    let lk = kpush(fr, ak, ranges.SLICE_LEN_CODE)?
+    let rk = rel_key(fr, pk, Place { local: ap.local, key: lk })?
+    let ub = ranges.type_bounds(&mut fr.z, ts, types.USIZE)? ?? return Ok()
+    set_val(fr, c, ts, s, dest.local, rk, Iv { lo: n0(1), hi: ub.hi })?
+    Ok()
 }
 
 /// `a` is `%t = &mut p` and the next instruction of `bb` (index `next`)
@@ -4740,6 +4775,9 @@ fn report_p008(
     let site = rv.site?
     var what: []u8 = "the value"
     if site.text.len > 0 { what = c.bytes(site.text) }
+    if not ranges.is_range(ts, rv.to_ty) {
+        return report_negative_cast(fr, c, ts, ds, rv, iv, what)
+    }
     let m = ds.mark()
     ds.push("range analysis: the value lies in ")?
     put_opt_iv(fr, ds, iv)?
@@ -4792,6 +4830,55 @@ fn report_p008(
     ds.push("`")?
     let msg = ds.since(m3)
     report_at(fr, c, ds, "P008", site.span, msg, "may be out of range", help, note)
+}
+
+/// P008 for `x as usize` of a signed `x` that may be negative (D-1733): the
+/// cast is exact only for `x >= 0`.
+fn report_negative_cast(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.Cast,
+    iv: ?Iv,
+    what: []u8,
+) Abort!void {
+    let site = rv.site?
+    var x: []u8 = what
+    var has_space = false
+    for ch in what { if ch == b' ' { has_space = true } }
+    if has_space or what == "the value" { x = "x" }
+    let m = ds.mark()
+    ds.push("range analysis: the value lies in ")?
+    put_opt_iv(fr, ds, iv)?
+    let note = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("test `")?
+    ds.push(x)?
+    ds.push(" >= 0` first (`if ")?
+    ds.push(x)?
+    ds.push(" >= 0 { ")?
+    ds.push(x)?
+    ds.push(" as ")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push(" }`), or use `")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push(".try_from(")?
+    ds.push(x)?
+    ds.push(")`, a `?")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("` (spec 5.2, decisions D-1733)")?
+    let help = ds.since(m2)
+    let m3 = ds.mark()
+    ds.push("`")?
+    ds.push(what)?
+    ds.push("` may be negative here, so `")?
+    ds.push(what)?
+    ds.push(" as ")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("` may change its value")?
+    let msg = ds.since(m3)
+    report_at(fr, c, ds, "P008", site.span, msg, "may be negative", help, note)
 }
 
 /// `OP_TEXT.get(op, site.text)`.
