@@ -106,13 +106,15 @@ class VariantsCliTests(unittest.TestCase):
     def test_usage_errors(self):
         p = self.write("u.charmi", "pub fn main() i32 { 0 }\n")
         for argv in (["build", p, "--variants", "-O2"],
-                     ["build", p, "--variants", "-O3", "-o", self.tmp],
+                     ["build", p, "--variants", "-O4", "-o", self.tmp],
                      ["build", p, "-O2", "--variants", "-Os", "-o", self.tmp],
                      ["build", p, "--variants", "-O2", "--emit-llvm", "-o", self.tmp],
                      ["check", p, "--variants", "-O2"]):
             status, _o, err = run_cli(argv, self.tmp)
             self.assertEqual(status, 2, argv)
             self.assertIn("error:", err)
+            if "-O4" in argv:
+                self.assertIn("`-O4` is not valid in `--variants` (only -O0, -O1, -O2, -O3, -Os,", err)
 
 
 if __name__ == "__main__":
