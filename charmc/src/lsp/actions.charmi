@@ -14,6 +14,7 @@ import diagnostics.Diagnostics
 import diagnostics.Label
 import diagnostics.NONE
 import diagnostics.Severity
+import diagnostics.Span
 import fmt.cli
 import fmt.diff
 import lsp.analysis
@@ -154,6 +155,14 @@ const Actions = linear struct {
             placeholders: placeholders,
         }
         Ok(self.acts.push(a)?)
+    }
+
+    /// Forgets the last action begun and its edits.
+    fn drop_last(self: &mut Self) void {
+        match self.acts.pop() {
+            Some(a) => self.edits.truncate(a.first),
+            None => {},
+        }
     }
 
     /// Adds an edit to the last action begun.
@@ -1275,6 +1284,97 @@ fn eql_to_eq(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Ab
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: an `errdefer x.release()` and the releases at the exits become one `defer` (11c, item 5)
+
+const ERRDEFER: []u8 = "errdefer"
+const ERRDEFER_LEN: u32 = 8
+
+/// The end of the statement `[start, end)` as an edit to delete: its whole line when it is alone on it
+/// (the line break included), else just the statement.
+fn statement_cut(text: []u8, start: u32, end: u32) (u32, u32) {
+    if first_on_line(text, start) and line_rest_end(text, end) is Some(e) {
+        var stop = e as usize
+        if byte(text, stop) == CARRIAGE_RETURN { stop = stop +% 1 }
+        if byte(text, stop) == NEWLINE { stop = stop +% 1 }
+        return (line_start(text, start), u32_of(stop))
+    }
+    (start, end)
+}
+
+/// The statements of the block that holds statement `id` after it, whose expression reads `call`
+/// (any depth, so releases before early returns are found); appends their cuts to `acts` and
+/// returns how many.
+fn cut_releases(
+    an: &Analysis,
+    text: []u8,
+    after: Span,
+    block: Span,
+    call: []u8,
+    acts: &mut Actions,
+) Abort!usize {
+    let a = &an.res.ast
+    var n: usize = 0
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let st = a.get(id) ?? continue
+        let e = match &st.kind { Kind.ExprStmt(e) => e, _ => continue }
+        let sp = st.span
+        if sp.file != an.file or sp.start < after.end or sp.end > block.end { continue }
+        let body = span_text(an, text, node(e.expr.i)) ?? continue
+        if not eq(body, call) { continue }
+        let (from, to) = statement_cut(text, sp.start, sp.end)
+        acts.edit(from, to, "")?
+        n = n +% 1
+    }
+    Ok(n)
+}
+
+/// Offers "Replace `errdefer` and the releases after it with one `defer`" at an `errdefer` the
+/// range touches, when the same call is released as a statement later in its block.  The check
+/// (D-1862) rejects it where the value is moved out on success (a `defer` would release it too).
+fn errdefer_to_defer(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let ed = match &n.kind { Kind.ErrDefer(ed) => ed, _ => continue }
+        let sp = n.span
+        if sp.file != an.file or sp.start > hi or sp.end < lo { continue }
+        if not mem.starts_with(u8, text.slice(sp.start as usize, sp.end as usize) ?? "", ERRDEFER) {
+            continue
+        }
+        let call = span_text(an, text, node(ed.call.i)) ?? continue
+        let block = enclosing_block(an, id) ?? continue
+        if has_comment(text, sp.start, sp.end) { continue }
+        acts.begin(ActionKind.Generate, "Replace `errdefer` and the releases after it with one `defer`", NONE)?
+        acts.edit(sp.start, sp.start +% ERRDEFER_LEN, "defer")?
+        let cuts = cut_releases(an, text, sp, block, call, acts)?
+        if cuts == 0 { acts.drop_last() }
+    }
+    Ok()
+}
+
+/// The span of the innermost block whose statement list holds node `id`.
+fn enclosing_block(an: &Analysis, id: ast.NodeId) ?Span {
+    let a = &an.res.ast
+    var best: ?Span = None
+    var i: u32 = 0
+    while i < a.len() {
+        let n = a.get(node(i)) ?? return best
+        i = i +% 1
+        let b = match &n.kind { Kind.Block(b) => b, _ => continue }
+        for s in a.list(b.stmts) {
+            if s.i == id.i { best = Some(n.span) }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -1675,6 +1775,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     done.deinit()
     match_to_is(an, text, lo, hi, acts)?
     eql_to_eq(an, text, lo, hi, acts)?
+    errdefer_to_defer(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, t, "", NONE, acts)? }
     Ok()
