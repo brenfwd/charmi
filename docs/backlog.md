@@ -971,3 +971,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
 - The server and bot `Layers` differ by one `crypt` line; a stack-composition helper is not worth it for two uses.
 - A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).
+## 12j fuzz blocks: review findings left open (2026-11-11)
+
+- A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
+- A tuple parameter gives C011 (the stray C012 is fixed).
+- Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
+- Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.

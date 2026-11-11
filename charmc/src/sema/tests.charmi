@@ -38,6 +38,7 @@ import sema.expr
 import sema.intrinsics
 import sema.state
 import sema.state.Checker
+import sema.stmts
 import sema.type_eval
 import std.collections.List
 import std.heap
@@ -190,6 +191,19 @@ fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void
                 error: None,
                 ok: ok
             }))?
+            // A `fuzz` block's function takes no parameter: its parameters are drawn in the body.
+            if td.is_fuzz and lookup_in(ck, m, "testing")?.is_none() {
+                let msg = ck.ds.text(
+                    "`fuzz` blocks need `std.testing`, which is not imported here",
+                )?
+                let help = ck.ds.text(
+                    "add `import std.testing` at the top of the file (the same import the `testing.expect*` calls of a test need)",
+                )?
+                n009(ck, name_span, msg, "no `testing` in scope", help)?
+                continue
+            }
+            let fn_params = if td.is_fuzz { ast.NONE } else { td.params }
+            let fn_body = if td.is_fuzz { fuzz_body(ck, &td, name_span)? } else { td.body }
             let d = ck.ast.add(node.span, Kind.FnDecl(ast.FnDecl {
                 head: ast.ItemHead {
                     is_pub: false,
@@ -199,9 +213,9 @@ fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void
                 },
                 name: dsym,
                 name_span: name_span,
-                params: td.params,
+                params: fn_params,
                 ret: Some(ret),
-                body: Some(td.body),
+                body: Some(fn_body),
                 is_unsafe: false,
                 is_extern: false,
                 is_variadic: false,
@@ -238,6 +252,167 @@ fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void
         }
     }
     Ok()
+}
+
+/// The AST of `testing.NAME(args)` (the call node, the path and the arguments).
+fn testing_call(ck: &mut Checker, sp: Span, name: []u8, args: ast.Range) Abort!ast.NodeId {
+    let t = ck.ast.intern("testing")?
+    let f = ck.ast.intern(name)?
+    let base = ck.ast.add(sp, Kind.Name(ast.Name { ident: t, hygiene: 0 }))?
+    let callee = ck.ast.add(sp, Kind.Field(ast.Field {
+        base: base,
+        name: f,
+        name_span: sp,
+        line_start: false
+    }))?
+    ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))
+}
+
+/// The body of the test function of `fuzz "name" (xs: T, n: U) { body }` (D-2074):
+///
+///     testing.fuzz_run("name", fn (st) !void {
+///         let xs = st.arg("xs", T)
+///         let n = st.arg("n", U)
+///         { body }
+///         Ok()
+///     })?
+///
+/// The block the user wrote is kept as it is (the formatter and the language server see it);
+/// only the test function checks this form.
+fn fuzz_body(ck: &mut Checker, td: &ast.TestDecl, sp: Span) Abort!ast.NodeId {
+    var params = List(ast.NodeId).init(ck.alloc)
+    defer params.deinit()
+    for ap in ck.ast.list(td.params) {
+        if params.push(ap) is Err(_) { return Err(Abort.Internal) }
+    }
+    let st_sym = ck.ast.intern("__fuzz_st")?
+    let arg_sym = ck.ast.intern("arg")?
+    let mark = ck.ast.begin()
+    for ap in params.as_slice() {
+        let pn = *ck.ast.get(ap)?
+        let Kind.Param(pp) = pn.kind else { continue }
+        let st_ref = ck.ast.add(pn.span, Kind.Name(ast.Name { ident: st_sym, hygiene: 0 }))?
+        let callee = ck.ast.add(pn.span, Kind.Field(ast.Field {
+            base: st_ref,
+            name: arg_sym,
+            name_span: pn.span,
+            line_start: false
+        }))?
+        var nb = List(u8).init(ck.alloc)
+        defer nb.deinit()
+        if nb.extend_from_slice(ck.ast.name(pp.name)) is Err(_) { return Err(Abort.Internal) }
+        let text = ck.ast.add_text(nb.as_slice())?
+        let name_lit = ck.ast.add(pn.span, Kind.StrLit(ast.StrLit { value: text, is_raw: false }))?
+        let am = ck.ast.begin()
+        ck.ast.push_id(name_lit)?
+        ck.ast.push_id(pp.ty)?
+        let args = ck.ast.finish(am)?
+        let call = ck.ast.add(pn.span, Kind.Call(ast.Call {
+            callee: callee,
+            args: args,
+            trailing_group: false,
+            paren_less: false,
+            expansion: 0,
+            code_frag: 0,
+            arg_slots: None,
+        }))?
+        let l = stmts.mk_ast_let(ck, pn.span, pp.name_span, pp.name, pp.hygiene, None, call)?
+        ck.ast.push_id(l)?
+    }
+    let user = stmts.mk_ast_expr_stmt(ck, td.body)?
+    ck.ast.push_id(user)?
+    let stmts_r = ck.ast.finish(mark)?
+    // `__fuzz_st.pass()`: the success value, through the reserved name only.
+    let pass_sym = ck.ast.intern("pass")?
+    let st_ref = ck.ast.add(sp, Kind.Name(ast.Name { ident: st_sym, hygiene: 0 }))?
+    let ok_name = ck.ast.add(sp, Kind.Field(ast.Field {
+        base: st_ref,
+        name: pass_sym,
+        name_span: sp,
+        line_start: false
+    }))?
+    let ok_call = ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: ok_name,
+        args: ast.NONE,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    let end = match ck.ast.get(td.body) {
+        Some(b) => b.span,
+        None => sp,
+    }
+    let inner = ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: stmts_r,
+        tail: Some(ok_call),
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    // `fn (st) !void { .. }`
+    // `st: &mut testing.Fuzz`
+    let tn = ck.ast.intern("testing")?
+    let fz_sym = ck.ast.intern("Fuzz")?
+    let tbase = ck.ast.add(sp, Kind.Name(ast.Name { ident: tn, hygiene: 0 }))?
+    let fuzz_ty = ck.ast.add(sp, Kind.Field(ast.Field {
+        base: tbase,
+        name: fz_sym,
+        name_span: sp,
+        line_start: false
+    }))?
+    let wild = ck.ast.add(sp, Kind.Unary(ast.Unary { op: ast.Op.RefMut, operand: fuzz_ty }))?
+    let st_param = ck.ast.add(sp, Kind.Param(ast.Param {
+        attrs: ast.NONE,
+        name: st_sym,
+        name_span: sp,
+        ty: wild,
+        is_comptime: false,
+        hygiene: 0,
+        rest: false,
+    }))?
+    let pm = ck.ast.begin()
+    ck.ast.push_id(st_param)?
+    let cparams = ck.ast.finish(pm)?
+    let void_sym = ck.ast.intern("void")?
+    let void_name = ck.ast.add(sp, Kind.Name(ast.Name { ident: void_sym, hygiene: 0 }))?
+    let ret = ck.ast.add(sp, Kind.ErrorUnionType(ast.ErrorUnionType {
+        error: None,
+        ok: void_name
+    }))?
+    let closure = ck.ast.add(sp, Kind.Closure(ast.Closure {
+        captures: ast.NONE,
+        params: cparams,
+        ret: Some(ret),
+        body: inner,
+    }))?
+    let test_name = ck.ast.add(sp, Kind.StrLit(ast.StrLit { value: td.name, is_raw: false }))?
+    let am = ck.ast.begin()
+    ck.ast.push_id(test_name)?
+    ck.ast.push_id(closure)?
+    let args = ck.ast.finish(am)?
+    let call = testing_call(ck, sp, "fuzz_run", args)?
+    let tried = ck.ast.add(sp, Kind.Try(ast.Try { operand: call }))?
+    ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: Some(tried),
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
 }
 
 /// The loaded top-level std module `std.<name>`.
@@ -597,7 +772,7 @@ pub fn check_test_params(ck: &mut Checker) Abort!void {
             },
             None => continue,
         }
-        if td.params.len == 0 { continue }
+        if td.params.len == 0 or td.is_fuzz { continue }
         var i: usize = 0
         while i < (td.params.len as usize) {
             let ap = *(ck.ast.list(td.params).get(i) ?? break)
