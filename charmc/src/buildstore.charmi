@@ -1,0 +1,462 @@
+// buildstore: the build cache's `build` namespace (spec 8.7, phase 12a,
+// decisions D-2000; a port of the "build cache" section of charmi0's
+// driver.py, D-440).
+//
+// A `build` entry is a whole compile: the diagnostics it reported, what the
+// back end needs to finish (the `obj` key of its object, the `@link`
+// libraries, libm, the package link arguments, the `--emit-deps` list, the
+// test names) and its input log (inputs.charmi).  Its key is everything the
+// command line and the environment say (`build_key`).  A hit replays the
+// log first -- any changed answer is a miss -- then adds the diagnostics,
+// writes `--emit-llvm` / `--emit-obj` from the cached object and links,
+// exactly as the compile did after its last cached stage.
+//
+// Never stored: a compile that reported I001, D001, D002 or D003, whose log
+// is tainted (it ran git) or unstable (a question answered two ways), that
+// was aborted (the error limit, an internal abort), that ended without an
+// error and without succeeding, a static build (12a: its link checks read
+// the CIR), and anything under `--dump-*`, `--emit-llvm-raw` or
+// `--stop-after` (`use_cache` is off then).
+
+import buildcache
+import buildcache.Rd
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import diagnostics.oom
+import driver
+import driver.Options
+import driver.Result
+import driver.TestEntry
+import inputs
+import inputs.Record
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import sys
+
+/// Diagnostics that make a compile uncacheable: an internal error, a file
+/// that could not be read or written, an LLVM failure, the recursion limit.
+const UNCACHEABLE: [4][]u8 = ["I001", "D001", "D002", "D003"]
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+fn flag(parts: &mut List(u8), b: bool) Abort!void { buildcache.push_word(parts, if b { "1" } else { "0" }) }
+
+fn opt_word(parts: &mut List(u8), v: ?[]u8) Abort!void {
+    match v {
+        Some(x) => {
+            buildcache.push_word(parts, "1")?
+            buildcache.push_word(parts, x)
+        },
+        None => buildcache.push_word(parts, "0"),
+    }
+}
+
+/// The key of the `build` entry of compiling `path` with `opts` (settled),
+/// into `out`; false when this compile is not served by the namespace.
+pub fn build_key(env: &Env, ds: &mut Diagnostics, path: []u8, opts: &Options, out: &mut List(u8)) Abort!bool {
+    if not opts.use_cache or opts.front_only or opts.dump_cir_lowered or opts.stop_after != 0 or
+        opts.emit_llvm_raw_path.is_some() or (opts.static ?? false) {
+        return Ok(false)
+    }
+    if not buildcache.active(env, "build") { return Ok(false) }
+    var comp = List(u8).init(heap.page())
+    errdefer comp.deinit()
+    if not buildcache.compiler_id(env, &mut comp) {
+        comp.deinit()
+        return Ok(false)
+    }
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    let w = &mut p
+    // The entry file as given, and where the compile ran.
+    buildcache.push_word(w, "path")?
+    buildcache.push_word(w, path)?
+    var cwd = List(u8).init(heap.page())
+    errdefer cwd.deinit()
+    if not sys.cwd_into(&mut cwd) {
+        cwd.deinit()
+        comp.deinit()
+        p.deinit()
+        return Ok(false)
+    }
+    buildcache.push_word(w, cwd.as_slice())?
+    cwd.deinit()
+    // The front end's flags.
+    buildcache.push_word(w, "front")?
+    opt_word(w, opts.target)?
+    opt_word(w, opts.cpu)?
+    opt_word(w, opts.target_features)?
+    opt_word(w, opts.stdlib)?
+    var std_dir = List(u8).init(heap.page())
+    errdefer std_dir.deinit()
+    driver.default_stdlib(env, &mut std_dir)?
+    buildcache.push_word(w, std_dir.as_slice())?
+    std_dir.deinit()
+    buildcache.push_word(w, "roots")?
+    buildcache.word_u64(w, opts.search_paths.len as u64)?
+    for d in opts.search_paths { buildcache.push_word(w, d)? }
+    opt_word(w, opts.package_cache)?
+    var pkg = List(u8).init(heap.page())
+    errdefer pkg.deinit()
+    driver.package_cache_of(env, opts, &mut pkg)?
+    buildcache.push_word(w, pkg.as_slice())?
+    pkg.deinit()
+    buildcache.word_u64(w, match opts.main_stack { Some(n) => n +% 1, None => 0 })?
+    buildcache.word_u64(w, (opts.leak_check as usize) as u64)?
+    buildcache.word_u64(w, (opts.c_malloc as usize) as u64)?
+    flag(w, opts.pie ?? true)?
+    flag(w, opts.pie.is_some())?
+    flag(w, opts.check_only)?
+    flag(w, opts.tests)?
+    flag(w, opts.test_runner)?
+    buildcache.word_u64(w, (opts.test_scope as usize) as u64)?
+    flag(w, opts.entry_main)?
+    buildcache.push_word(w, "test_files")?
+    buildcache.word_u64(w, opts.test_files.len as u64)?
+    for f in opts.test_files { buildcache.push_word(w, f)? }
+    // The back end's.
+    buildcache.push_word(w, "back")?
+    buildcache.word_u64(w, opts.opt_level as u64)?
+    flag(w, opts.debug)?
+    flag(w, opts.output.is_some())?
+    buildcache.word_u64(w, opts.debug_prefix_maps.len as u64)?
+    for m in opts.debug_prefix_maps { buildcache.push_word(w, m)? }
+    // The environment: the C compiler (the C facts, N002's symbol tables,
+    // the link) and how it is found, the parser's nesting limit, std's
+    // location.
+    buildcache.push_word(w, "env")?
+    for name in &ENV_NAMES { opt_word(w, env.vars().get(name))? }
+    let _ = ds
+    buildcache.key_of("build", comp.as_slice(), p.as_slice(), out)?
+    p.deinit()
+    comp.deinit()
+    Ok(true)
+}
+
+const ENV_NAMES: [5][]u8 = ["CC", "PATH", "CHARMI_MAX_NESTING", "CHARMI_STDLIB", "HOME"]
+
+/// A compile that may store a `build` entry: its key and how many
+/// diagnostics the caller had before it.  `begin` starts the input log.
+pub const Session = linear struct {
+    pub key: List(u8),
+    pub start: u32,
+
+    pub fn deinit(self: Self) void {
+        let Session { key, .. } = self
+        key.deinit()
+    }
+}
+
+/// A session for compiling `path` with `opts` if the compile uses the
+/// `build` namespace (the log is started), else None.
+pub fn begin(env: &Env, ds: &mut Diagnostics, path: []u8, opts: &Options) Abort!?Session {
+    var key = List(u8).init(heap.page())
+    errdefer key.deinit()
+    if not build_key(env, ds, path, opts, &mut key)? {
+        key.deinit()
+        return Ok(None)
+    }
+    ds.log_start()
+    Ok(Some(Session { key: key, start: ds.len() }))
+}
+
+// The records of `log` sorted by (op, argument), one per question; false
+// when a question was answered two ways (the log is unstable) or the log is
+// malformed.
+fn dedupe(log: []u8, out: &mut List(u8)) Abort!bool {
+    var recs = List(Record).init(heap.page())
+    errdefer recs.deinit()
+    if not inputs.records(log, &mut recs) {
+        recs.deinit()
+        return Ok(false)
+    }
+    // A merge sort by (op, argument) would do; the logs are a few thousand
+    // records: sort an index with the library's insertion-free sort.
+    var idx = List(u32).init(heap.page())
+    errdefer idx.deinit()
+    var k: u32 = 0
+    while (k as usize) < recs.len() {
+        oom(idx.push(k))?
+        k = k +% 1
+    }
+    sort_records(log, &recs, &mut idx)?
+    var ok = true
+    var prev: ?Record = None
+    for i in idx.iter() {
+        let r = *(recs.get(*i as usize) ?? return Err(Abort.Internal))
+        if prev is Some(q) and q.op == r.op and
+            mem.eql(u8, inputs.part(log, q.a0, q.a1), inputs.part(log, r.a0, r.a1)) {
+            if not mem.eql(u8, inputs.part(log, q.b0, q.b1), inputs.part(log, r.b0, r.b1)) {
+                ok = false
+                break
+            }
+            continue
+        }
+        put(out, log.slice((r.a0 as usize) -% 5, r.b1 as usize) ?? "")?
+        prev = Some(r)
+    }
+    idx.deinit()
+    recs.deinit()
+    Ok(ok)
+}
+
+// Bottom-up merge sort of `idx` by (op, argument bytes).
+fn sort_records(log: []u8, recs: &List(Record), idx: &mut List(u32)) Abort!void {
+    let n = idx.len()
+    var tmp = List(u32).init(heap.page())
+    errdefer tmp.deinit()
+    for x in idx.iter() { oom(tmp.push(*x))? }
+    var width: usize = 1
+    while width < n {
+        var lo: usize = 0
+        var o: usize = 0
+        while lo < n {
+            let mid = if lo +% width < n { lo +% width } else { n }
+            let hi = if mid +% width < n { mid +% width } else { n }
+            var a = lo
+            var b = mid
+            while a < mid or b < hi {
+                let take_a = if a >= mid { false } else if b >= hi { true } else {
+                    not rec_less(log, recs, *(idx.get(b) ?? &0u32), *(idx.get(a) ?? &0u32))
+                }
+                let v = if take_a { *(idx.get(a) ?? &0u32) } else { *(idx.get(b) ?? &0u32) }
+                if take_a { a = a +% 1 } else { b = b +% 1 }
+                if tmp.get_mut(o) is Some(slot) { *slot = v }
+                o = o +% 1
+            }
+            lo = hi
+        }
+        var i: usize = 0
+        while i < n {
+            let v = *(tmp.get(i) ?? &0u32)
+            if idx.get_mut(i) is Some(slot) { *slot = v }
+            i = i +% 1
+        }
+        width = width *% 2
+    }
+    tmp.deinit()
+    Ok()
+}
+
+fn rec_less(log: []u8, recs: &List(Record), x: u32, y: u32) bool {
+    let a = *(recs.get(x as usize) ?? return false)
+    let b = *(recs.get(y as usize) ?? return false)
+    if a.op != b.op { return a.op < b.op }
+    diagnostics.compare_bytes(inputs.part(log, a.a0, a.a1), inputs.part(log, b.a0, b.a1)) < 0
+}
+
+/// Stores the `build` entry of the compile that just ended (`compiled`:
+/// what it returned, None when it was aborted), if it ended where the
+/// cache can replay it.  Stops the log either way.
+pub fn store(
+    env: &Env,
+    ds: &mut Diagnostics,
+    s: Session,
+    path: []u8,
+    opts: &Options,
+    res: &Result,
+    compiled: ?bool,
+) Abort!void {
+    ds.log_stop()
+    let r = store_in(env, ds, &s, path, opts, res, compiled)
+    s.deinit()
+    r
+}
+
+fn store_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    s: &Session,
+    path: []u8,
+    opts: &Options,
+    res: &Result,
+    compiled: ?bool,
+) Abort!void {
+    let ok = compiled ?? return Ok()
+    if ds.log.tainted { return Ok() }
+    var has_error = false
+    var i = s.start
+    while i < ds.len() {
+        let d = *(ds.get(ds.item(i)) ?? return Ok())
+        for c in &UNCACHEABLE {
+            if mem.eql(u8, &d.code, c) { return Ok() }
+        }
+        if d.severity is diagnostics.Severity.Error { has_error = true }
+        i = i +% 1
+    }
+    if not ok and not has_error { return Ok() }
+    // Code generation ran (its object exists): a hit must write what it
+    // wrote (`--emit-llvm`), from the `obj` entry.
+    let codegen_ran = not opts.check_only and res.object.len() > 0
+    if codegen_ran and res.obj_key.len() == 0 { return Ok() }
+    if ok and not opts.check_only and res.obj_key.len() == 0 { return Ok() }
+    // The `--emit-deps` list, asked with the log on (the lock's presence is
+    // one of its questions), before the log is written.
+    var deps = List(Text).init(heap.page())
+    errdefer deps.deinit()
+    if ok {
+        ds.log_continue()
+        let got = driver.build_inputs(env, path, res, ds, &mut deps)
+        ds.log_stop()
+        got?
+    }
+    if ds.log.tainted {
+        deps.deinit()
+        return Ok()
+    }
+    var payload = List(u8).init(heap.page())
+    errdefer payload.deinit()
+    var log = List(u8).init(heap.page())
+    errdefer log.deinit()
+    if not dedupe(ds.log.bytes.as_slice(), &mut log)? {
+        log.deinit()
+        payload.deinit()
+        deps.deinit()
+        return Ok()
+    }
+    buildcache.w_bytes(&mut payload, log.as_slice())?
+    log.deinit()
+    var dx = List(u8).init(heap.page())
+    errdefer dx.deinit()
+    ds.export(s.start, &mut dx)?
+    buildcache.w_bytes(&mut payload, dx.as_slice())?
+    dx.deinit()
+    buildcache.w_bool(&mut payload, ok)?
+    buildcache.w_bytes(&mut payload, if codegen_ran or (ok and not opts.check_only) { res.obj_key.as_slice() } else { "" })?
+    buildcache.w_bytes(&mut payload, res.libs.as_slice())?
+    buildcache.w_bool(&mut payload, res.needs_libm)?
+    var la = List(u8).init(heap.page())
+    errdefer la.deinit()
+    if ok { driver.package_link_args_of(res, ds, &mut la)? }
+    buildcache.w_bytes(&mut payload, la.as_slice())?
+    la.deinit()
+    buildcache.w_u32(&mut payload, u32.try_from(deps.len()) ?? 0)?
+    for t in deps.iter() { buildcache.w_bytes(&mut payload, ds.get_text(*t))? }
+    deps.deinit()
+    var tests = List(TestEntry).init(heap.page())
+    errdefer tests.deinit()
+    if ok { driver.collect_tests(res, &mut tests)? }
+    buildcache.w_u32(&mut payload, u32.try_from(tests.len()) ?? 0)?
+    for t in tests.iter() {
+        buildcache.w_bytes(&mut payload, ds.get_text(t.module))?
+        buildcache.w_bytes(&mut payload, ds.get_text(t.name))?
+    }
+    tests.deinit()
+    if buildcache.store(env, "build", s.key.as_slice(), payload.as_slice()) { buildcache.maybe_evict(env) }
+    payload.deinit()
+    Ok()
+}
+
+/// The compile of `path` with `opts` from its `build` entry, if it is there
+/// and every input of its log is unchanged: the diagnostics are added to
+/// `ds`, the test names to `tests`, the `--emit-llvm`, `--emit-obj`,
+/// `--emit-deps` files and the executable written as the compile writes
+/// them; Some(whether it succeeded).  None: a miss (nothing changed).
+pub fn replay(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    tests: &mut List(TestEntry),
+) Abort!?bool {
+    var key = List(u8).init(heap.page())
+    errdefer key.deinit()
+    if not build_key(env, ds, path, opts, &mut key)? {
+        key.deinit()
+        return Ok(None)
+    }
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    let found = buildcache.load(env, "build", key.as_slice(), &mut data)
+    key.deinit()
+    var got: ?bool = None
+    if found { got = replay_in(env, ds, path, opts, data.as_slice(), tests)? }
+    data.deinit()
+    Ok(got)
+}
+
+fn replay_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    d: []u8,
+    tests: &mut List(TestEntry),
+) Abort!?bool {
+    var rd = Rd.init()
+    let log = buildcache.at(d, rd.bytes(d))
+    let dx = buildcache.at(d, rd.bytes(d))
+    let ok = rd.r_bool(d)
+    let obj_key = buildcache.at(d, rd.bytes(d))
+    let libs = buildcache.at(d, rd.bytes(d))
+    let needs_libm = rd.r_bool(d)
+    let link_args = buildcache.at(d, rd.bytes(d))
+    let ndeps = rd.r_u32(d)
+    let deps_at = rd.at
+    var k: u32 = 0
+    while k < ndeps and not rd.bad {
+        let _ = rd.bytes(d)
+        k = k +% 1
+    }
+    let ntests = rd.r_u32(d)
+    let tests_at = rd.at
+    k = 0
+    while k < ntests and not rd.bad {
+        let _ = rd.bytes(d)
+        let _ = rd.bytes(d)
+        k = k +% 1
+    }
+    if not rd.done(d) { return Ok(None) }
+    if ds.logging() { return Ok(None) }
+    if not inputs.replay(env, ds, log)? { return Ok(None) }
+    let alloc = ds.alloc()
+    var res = Result.init(alloc)
+    errdefer res.deinit()
+    let wants_obj = obj_key.len > 0 and not opts.check_only and
+        (opts.output.is_some() or opts.emit_obj_path.is_some() or opts.emit_llvm_path.is_some())
+    if wants_obj and not driver.result_load_object(env, &mut res, obj_key)? {
+        res.deinit()
+        return Ok(None)
+    }
+    // A hit: from here on it is the compile's output.
+    let n0 = ds.len()
+    if not ds.import(dx)? {
+        ds.truncate_items(n0)
+        res.deinit()
+        return Ok(None)
+    }
+    var tr = Rd { at: tests_at, bad: false }
+    k = 0
+    while k < ntests {
+        let m = ds.text(buildcache.at(d, tr.bytes(d)))?
+        let nm = ds.text(buildcache.at(d, tr.bytes(d)))?
+        oom(tests.push(TestEntry { module: m, name: nm }))?
+        k = k +% 1
+    }
+    if not ok {
+        // A compile that failed after code generation wrote `--emit-llvm`.
+        if obj_key.len > 0 { let _ = driver.write_cached_ir(env, opts, &res, ds)? }
+        res.deinit()
+        return Ok(Some(false))
+    }
+    driver.result_set_cached(&mut res, libs, needs_libm, link_args)?
+    var fine = driver.finish_cached(env, path, opts, &mut res, ds)?
+    if fine and opts.emit_deps_path.is_some() {
+        var deps = List(Text).init(heap.page())
+        errdefer deps.deinit()
+        var dr = Rd { at: deps_at, bad: false }
+        k = 0
+        while k < ndeps {
+            oom(deps.push(ds.text(buildcache.at(d, dr.bytes(d)))?))?
+            k = k +% 1
+        }
+        fine = driver.write_depfile_of(env, path, deps.as_slice(), opts, ds)?
+        deps.deinit()
+    }
+    res.deinit()
+    Ok(Some(fine))
+}

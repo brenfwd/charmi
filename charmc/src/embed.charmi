@@ -557,7 +557,7 @@ fn resolve_in(
         return Ok(res)
     }
     a.clear()
-    if not inputs.realpath(ds.get_text(res.lexical), a) { return Err(Abort.Internal) }
+    if not inputs.realpath(ds, ds.get_text(res.lexical), a) { return Err(Abort.Internal) }
     res.real = ds.text(a.as_slice())?
     if not boundary.contains(ds, ds.get_text(res.real)) {
         a.clear()
@@ -594,7 +594,7 @@ pub const EmbedRead = struct {
 /// The message of a failed read for the call that resolved to `res`:
 /// ``cannot embed `PRINTED`: WHAT``.
 pub fn failure_message(
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     res: &Resolved,
     rd: &EmbedRead,
     out: &mut List(u8),
@@ -602,17 +602,24 @@ pub fn failure_message(
     add(out, "cannot embed ")?
     add_shown(out, ds.get_text(res.printed))?
     add(out, ": ")?
-    let lexical = ds.get_text(res.lexical)
-    if rd.missing and inputs.islink(lexical) {
+    var lexical = List(u8).init(heap.page())
+    if lexical.extend_from_slice(ds.get_text(res.lexical)).is_err() {
+        lexical.deinit()
+        return Err(Abort.Internal)
+    }
+    // Recorded: the message depends on the link (the build cache, D-2000).
+    if rd.missing and inputs.islink(ds, lexical.as_slice()) {
         var target = List(u8).init(heap.page())
-        if not inputs.readlink(lexical, &mut target) {
+        if not inputs.readlink(ds, lexical.as_slice(), &mut target) {
             target.clear()
             _ = target.extend_from_slice("?")
         }
         let r = failure_link(out, target.as_slice())
         target.deinit()
+        lexical.deinit()
         return r
     }
+    lexical.deinit()
     add(out, ds.get_text(rd.what))
 }
 
@@ -854,6 +861,45 @@ pub fn read_file_sys(ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRe
 
 // (The build cache's input log: charmc has no build cache, D-625.)
 
+// The build cache's whole question `embed` for a read of `real` (D-2000):
+// the bytes' digest, or the failure's code and text.
+fn note_read(ds: &mut Diagnostics, sys_read: bool, real: []u8, limit: u64, got: &EmbedRead) Abort!void {
+    if not ds.logging() { return Ok() }
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    if got.ok {
+        if data.extend_from_slice(ds.get_text(got.data)).is_err() { return Err(Abort.Internal) }
+    } else {
+        if data.extend_from_slice(&got.code).is_err() or data.push(58).is_err() or
+            data.extend_from_slice(ds.get_text(got.what)).is_err() {
+            return Err(Abort.Internal)
+        }
+    }
+    inputs.note_embed(ds, sys_read, real, limit, got.ok, data.as_slice())?
+    data.deinit()
+    Ok()
+}
+
+/// What reading `real` gives now, as `note_read` records it (inputs.replay).
+pub fn read_answer(env: &Env, ds: &mut Diagnostics, sys_read: bool, real: []u8, limit: u64, out: &mut List(u8)) Abort!void {
+    let m = ds.mark()
+    let got = if sys_read { read_file_sys(ds, real, limit)? } else { read_file(env, ds, real, limit)? }
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    var ok = true
+    if got.ok {
+        ok = data.extend_from_slice(ds.get_text(got.data)).is_ok()
+    } else {
+        ok = data.extend_from_slice(&got.code).is_ok() and data.push(58).is_ok() and
+            data.extend_from_slice(ds.get_text(got.what)).is_ok()
+    }
+    ds.reset(m)
+    if not ok { return Err(Abort.Internal) }
+    inputs.embed_answer(got.ok, data.as_slice(), out)?
+    data.deinit()
+    Ok()
+}
+
 /// One memoized read: the real path and its result.
 const SessionEntry = struct {
     real: Text,
@@ -908,8 +954,16 @@ pub const EmbedSession = linear struct {
             return Err(Abort.Internal)
         }
         let r = read_file(env, ds, path.as_slice(), self.limit)
+        let got = match r {
+            Ok(g) => g,
+            Err(e) => {
+                path.deinit()
+                return Err(e)
+            },
+        }
+        let n = note_read(ds, false, path.as_slice(), self.limit, &got)
         path.deinit()
-        let got = r?
+        n?
         if self.results.push(SessionEntry { real: res.real, read: got }).is_err() {
             return Err(Abort.Internal)
         }
@@ -928,8 +982,16 @@ pub const EmbedSession = linear struct {
             return Err(Abort.Internal)
         }
         let r = read_file_sys(ds, path.as_slice(), self.limit)
+        let got = match r {
+            Ok(g) => g,
+            Err(e) => {
+                path.deinit()
+                return Err(e)
+            },
+        }
+        let n = note_read(ds, true, path.as_slice(), self.limit, &got)
         path.deinit()
-        let got = r?
+        n?
         if self.results.push(SessionEntry { real: res.real, read: got }).is_err() {
             return Err(Abort.Internal)
         }

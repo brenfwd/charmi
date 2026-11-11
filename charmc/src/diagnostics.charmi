@@ -461,6 +461,9 @@ pub const Diagnostics = linear struct {
         self.log.tainted = false
     }
 
+    /// Records again into the log as it is (`buildstore`'s last questions).
+    pub fn log_continue(self: &mut Self) void { self.log.on = true }
+
     /// Stops recording (the records stay until the next `log_start`).
     pub fn log_stop(self: &mut Self) void { self.log.on = false }
 
@@ -1234,6 +1237,195 @@ pub const Diagnostics = linear struct {
             add(out, "\n")?
         }
         Ok()
+    }
+
+    // -- the build cache's `build` entries (spec 8.7, D-2000) --------------
+
+    /// The live diagnostics from item `from` on, as bytes `import` reads
+    /// back (the build cache's `build` entries): each one's fields, labels
+    /// and notes, the expansion links its spans reach and the source files
+    /// they point into (path, value path and text, so it renders alone).
+    pub fn export(self: &Self, from: u32, out: &mut List(u8)) Abort!void {
+        var fmap = List(u32).init(self.alloc())
+        errdefer fmap.deinit()
+        var lmap = List(u32).init(self.alloc())
+        errdefer lmap.deinit()
+        var files = List(u32).init(self.alloc())
+        errdefer files.deinit()
+        var links = List(u32).init(self.alloc())
+        errdefer links.deinit()
+        var labs = List(Label).init(self.alloc())
+        errdefer labs.deinit()
+        while fmap.len() < self.files.len() { oom(fmap.push(NONE))? }
+        while lmap.len() < self.links.len() { oom(lmap.push(NONE))? }
+        // Every span's file and link chain, numbered in first-seen order.
+        var i = from
+        while (i as usize) < self.items.len() {
+            let d = *(self.all.get(self.item(i) as usize) ?? return Err(Abort.Internal))
+            if d.has_span { self.reach(&d.span, &mut fmap, &mut lmap, &mut files, &mut links)? }
+            labs.clear()
+            self.labels_of(self.item(i), &mut labs)?
+            for l in labs.iter() { self.reach(&l.span, &mut fmap, &mut lmap, &mut files, &mut links)? }
+            i = i +% 1
+        }
+        x_u32(out, u32.try_from(files.len()) ?? 0)?
+        for f in files.iter() {
+            let sf = *(self.files.get(*f as usize) ?? return Err(Abort.Internal))
+            x_bytes(out, self.pool.get(sf.path))?
+            x_bytes(out, self.pool.get(sf.value_path))?
+            x_bytes(out, self.pool.get(sf.text))?
+            x_u32(out, if sf.volatile { 1 } else { 0 })?
+        }
+        x_u32(out, u32.try_from(links.len()) ?? 0)?
+        for k in links.iter() {
+            let l = *(self.links.get(*k as usize) ?? return Err(Abort.Internal))
+            x_bytes(out, self.pool.get(l.macro))?
+            x_span(out, &l.origin, &fmap, &lmap)?
+        }
+        x_u32(out, u32.try_from(self.items.len() -% (from as usize)) ?? 0)?
+        var notes = List(Text).init(self.alloc())
+        errdefer notes.deinit()
+        i = from
+        while (i as usize) < self.items.len() {
+            let id = self.item(i)
+            let d = *(self.all.get(id as usize) ?? return Err(Abort.Internal))
+            x_bytes(out, &d.code)?
+            x_u32(out, match d.severity { Severity.Error => 0, Severity.Warning => 1, Severity.Note => 2 })?
+            x_bytes(out, self.pool.get(d.message))?
+            x_u32(out, if d.has_span { 1 } else { 0 })?
+            x_span(out, &d.span, &fmap, &lmap)?
+            x_bytes(out, self.pool.get(d.label))?
+            x_u32(out, if d.has_help { 1 } else { 0 })?
+            x_bytes(out, self.pool.get(d.help))?
+            x_u32(out, (if d.precheck { 1 } else { 0 }) | (if d.artefact { 2 } else { 0 }))?
+            x_u32(out, d.stage as u32)?
+            labs.clear()
+            self.labels_of(id, &mut labs)?
+            x_u32(out, u32.try_from(labs.len()) ?? 0)?
+            for l in labs.iter() {
+                x_span(out, &l.span, &fmap, &lmap)?
+                x_bytes(out, self.pool.get(l.message))?
+            }
+            self.notes_of(id, &mut notes)?
+            x_u32(out, u32.try_from(notes.len()) ?? 0)?
+            for t in notes.iter() { x_bytes(out, self.pool.get(*t))? }
+            i = i +% 1
+        }
+        notes.deinit()
+        labs.deinit()
+        links.deinit()
+        files.deinit()
+        lmap.deinit()
+        fmap.deinit()
+        Ok()
+    }
+
+    // Numbers `sp`'s file and its expansion links (and their origins'
+    // files), transitively.
+    fn reach(
+        self: &Self,
+        sp: &Span,
+        fmap: &mut List(u32),
+        lmap: &mut List(u32),
+        files: &mut List(u32),
+        links: &mut List(u32),
+    ) Abort!void {
+        var cur = *sp
+        var steps: u32 = 0
+        loop {
+            if fmap.get_mut(cur.file as usize) is Some(m) and *m == NONE {
+                *m = u32.try_from(files.len()) ?? return Err(Abort.Internal)
+                oom(files.push(cur.file))?
+            }
+            if cur.expansion == NONE { break }
+            let slot = lmap.get_mut(cur.expansion as usize) ?? break
+            if *slot != NONE { break }
+            *slot = u32.try_from(links.len()) ?? return Err(Abort.Internal)
+            oom(links.push(cur.expansion))?
+            cur = (self.links.get(cur.expansion as usize) ?? break).origin
+            steps = steps +% 1
+            if steps > 100000 { return Err(Abort.Internal) }
+        }
+        Ok()
+    }
+
+    /// Adds the diagnostics `export` wrote (live, counted, after the ones
+    /// there); false (nothing added) when `data` is not a whole export.
+    pub fn import(self: &mut Self, data: []u8) Abort!bool {
+        // A first pass checks the bytes without changing anything.
+        var rd = XRd { at: 0, bad: false }
+        if not import_ok(&mut rd, data) { return Ok(false) }
+        rd = XRd { at: 0, bad: false }
+        let nfiles = rd.u32(data)
+        var fids = List(u32).init(self.alloc())
+        errdefer fids.deinit()
+        var k: u32 = 0
+        while k < nfiles {
+            let p = rd.bytes(data)
+            let vp = rd.bytes(data)
+            let t = rd.bytes(data)
+            let vol = rd.u32(data)
+            let id = self.add_file_bytes(p, t)?
+            let vpt = self.pool.text(vp)?
+            if self.files.get_mut(id as usize) is Some(f) {
+                f.value_path = vpt
+                f.volatile = vol != 0
+            }
+            oom(fids.push(id))?
+            k = k +% 1
+        }
+        let nlinks = rd.u32(data)
+        let base = u32.try_from(self.links.len()) ?? return Err(Abort.Internal)
+        k = 0
+        while k < nlinks {
+            let m = self.pool.text(rd.bytes(data))?
+            let sp = rd.span(data, &fids, base)
+            let _ = self.add_link(ExpansionLink { macro: m, origin: sp })?
+            k = k +% 1
+        }
+        let n = rd.u32(data)
+        var notes = List(Text).init(self.alloc())
+        errdefer notes.deinit()
+        k = 0
+        while k < n {
+            let code = rd.bytes(data)
+            let sev = match rd.u32(data) { 0 => Severity.Error, 1 => Severity.Warning, _ => Severity.Note }
+            let msg = self.pool.text(rd.bytes(data))?
+            let has_span = rd.u32(data) != 0
+            let sp = rd.span(data, &fids, base)
+            let label = self.pool.text(rd.bytes(data))?
+            let has_help = rd.u32(data) != 0
+            let help = self.pool.text(rd.bytes(data))?
+            let flags = rd.u32(data)
+            let stage = rd.u32(data)
+            let id = self.make(code, sev, msg, if has_span { Some(sp) } else { None }, label,
+                if has_help { Some(help) } else { None })?
+            if self.all.get_mut(id as usize) is Some(d) {
+                d.precheck = (flags & 1) != 0
+                d.artefact = (flags & 2) != 0
+                d.stage = stage.truncate(u8)
+            }
+            let nl = rd.u32(data)
+            var j: u32 = 0
+            while j < nl {
+                let lsp = rd.span(data, &fids, base)
+                let lm = self.pool.text(rd.bytes(data))?
+                self.add_secondary(id, lsp, lm)?
+                j = j +% 1
+            }
+            let nn = rd.u32(data)
+            j = 0
+            while j < nn {
+                let t = self.pool.text(rd.bytes(data))?
+                self.add_note(id, t)?
+                j = j +% 1
+            }
+            self.push_item(id)?
+            k = k +% 1
+        }
+        notes.deinit()
+        fids.deinit()
+        Ok(not rd.bad)
     }
 
     /// 2 after an internal error (I001, or I002: not ported yet), 1 after
@@ -2055,4 +2247,122 @@ test "the fiftieth error stops the compile" {
     let after = ds.error_count()
     ds.deinit()
     testing.expect(stopped and n == MAX_ERRORS and after == MAX_ERRORS - 1)?
+}
+
+// -- the export's records (`Diagnostics.export` / `import`) -----------------
+
+fn x_u32(out: &mut List(u8), n: u32) Abort!void {
+    if log_put32(out, n) { Ok() } else { Err(Abort.Internal) }
+}
+
+fn x_bytes(out: &mut List(u8), b: []u8) Abort!void {
+    x_u32(out, u32.try_from(b.len) ?? return Err(Abort.Internal))?
+    oom(out.extend_from_slice(b))
+}
+
+// A span with its file and link renumbered (NONE stays NONE).
+fn x_span(out: &mut List(u8), sp: &Span, fmap: &List(u32), lmap: &List(u32)) Abort!void {
+    x_u32(out, if sp.file == NONE { NONE } else { *(fmap.get(sp.file as usize) ?? &NONE) })?
+    x_u32(out, sp.start)?
+    x_u32(out, sp.end)?
+    x_u32(out, if sp.expansion == NONE { NONE } else { *(lmap.get(sp.expansion as usize) ?? &NONE) })
+}
+
+const XRd = struct {
+    at: usize,
+    bad: bool,
+
+    fn u32(self: &mut Self, d: []u8) u32 {
+        if self.bad or d.len < self.at or d.len -% self.at < 4 {
+            self.bad = true
+            return 0
+        }
+        let a = self.at
+        self.at = self.at +% 4
+        (*(d.get(a) ?? &0u8) as u32) | ((*(d.get(a +% 1) ?? &0u8) as u32) << 8) |
+            ((*(d.get(a +% 2) ?? &0u8) as u32) << 16) | ((*(d.get(a +% 3) ?? &0u8) as u32) << 24)
+    }
+
+    fn bytes(self: &mut Self, d: []u8) []u8 {
+        let n = self.u32(d) as usize
+        if self.bad or d.len -% self.at < n {
+            self.bad = true
+            return ""
+        }
+        let a = self.at
+        self.at = self.at +% n
+        d.slice(a, self.at) ?? ""
+    }
+
+    // A span, its file through `fids` and its link offset by `base`.
+    fn span(self: &mut Self, d: []u8, fids: &List(u32), base: u32) Span {
+        let f = self.u32(d)
+        let s = self.u32(d)
+        let e = self.u32(d)
+        let x = self.u32(d)
+        Span {
+            file: if f == NONE { NONE } else { *(fids.get(f as usize) ?? &NONE) },
+            start: s,
+            end: e,
+            expansion: if x == NONE { NONE } else { base +% x },
+        }
+    }
+}
+
+// Whether `d` reads as a whole export (counts and lengths in range, file and
+// link numbers within their tables, nothing left over).
+fn import_ok(rd: &mut XRd, d: []u8) bool {
+    let nf = rd.u32(d)
+    var k: u32 = 0
+    while k < nf and not rd.bad {
+        let _ = rd.bytes(d)
+        let _ = rd.bytes(d)
+        let _ = rd.bytes(d)
+        let _ = rd.u32(d)
+        k = k +% 1
+    }
+    let nl = rd.u32(d)
+    k = 0
+    while k < nl and not rd.bad {
+        let _ = rd.bytes(d)
+        if not span_ok(rd, d, nf, nl) { return false }
+        k = k +% 1
+    }
+    let n = rd.u32(d)
+    k = 0
+    while k < n and not rd.bad {
+        if rd.bytes(d).len != 4 { return false }
+        let _ = rd.u32(d)
+        let _ = rd.bytes(d)
+        let _ = rd.u32(d)
+        if not span_ok(rd, d, nf, nl) { return false }
+        let _ = rd.bytes(d)
+        let _ = rd.u32(d)
+        let _ = rd.bytes(d)
+        let _ = rd.u32(d)
+        let _ = rd.u32(d)
+        let nlab = rd.u32(d)
+        var j: u32 = 0
+        while j < nlab and not rd.bad {
+            if not span_ok(rd, d, nf, nl) { return false }
+            let _ = rd.bytes(d)
+            j = j +% 1
+        }
+        let nn = rd.u32(d)
+        j = 0
+        while j < nn and not rd.bad {
+            let _ = rd.bytes(d)
+            j = j +% 1
+        }
+        k = k +% 1
+    }
+    not rd.bad and rd.at == d.len
+}
+
+fn span_ok(rd: &mut XRd, d: []u8, nf: u32, nl: u32) bool {
+    let f = rd.u32(d)
+    let _ = rd.u32(d)
+    let _ = rd.u32(d)
+    let x = rd.u32(d)
+    not rd.bad and (f == NONE or f < nf) and (x == NONE or x < nl)
 }

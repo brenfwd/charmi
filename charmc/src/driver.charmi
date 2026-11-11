@@ -179,7 +179,7 @@ pub fn compile_file_tests(
 // TEMP(8xd): `HProgram.tests` is empty until 8t fills it (sema.run.build_hprogram);
 // the HIR's own test list is in the same order (`Hir.add_test`).
 /// The `test` blocks of the program sema checked, into `out`.
-fn collect_tests(res: &Result, out: &mut List(TestEntry)) Abort!void {
+pub fn collect_tests(res: &Result, out: &mut List(TestEntry)) Abort!void {
     if &res.sema is Some(sp) {
         for t in sp.hir.tests.as_slice() {
             match out.push(TestEntry { module: t.module, name: t.name }) {
@@ -218,7 +218,7 @@ pub fn build_inputs(
                 oom(lock.extend_from_slice("/"))?
             }
             oom(lock.extend_from_slice("charmi.lock"))?
-            if is_file(env, lock.as_slice()) {
+            if inputs.isfile(env, ds, lock.as_slice()) {
                 let t = ds.text(lock.as_slice())?
                 oom(out.push(t))?
             }
@@ -246,16 +246,29 @@ pub fn write_depfile(
     opts: &Options,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    let dp = opts.emit_deps_path ?? return Ok(true)
+    if opts.emit_deps_path.is_none() { return Ok(true) }
     if not res.ok { return Ok(true) }
-    let target = opts.output ?? path
     var deps = List(Text).init(ds.alloc())
     errdefer deps.deinit()
     build_inputs(env, path, res, ds, &mut deps)?
+    let r = write_depfile_of(env, path, deps.as_slice(), opts, ds)
+    deps.deinit()
+    r
+}
+
+/// `write_depfile` given the list (`build_inputs`; a `build` hit's).
+pub fn write_depfile_of(
+    env: &Env,
+    path: []u8,
+    deps: []Text,
+    opts: &Options,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let dp = opts.emit_deps_path ?? return Ok(true)
+    let target = opts.output ?? path
     var text = List(u8).init(ds.alloc())
     errdefer text.deinit()
-    let fine = embed.depfile_text(ds, target, deps.as_slice(), &mut text)?
-    deps.deinit()
+    let fine = embed.depfile_text(ds, target, deps, &mut text)?
     var why = List(u8).init(ds.alloc())
     errdefer why.deinit()
     if fine {
@@ -308,10 +321,10 @@ fn dump_modules(
     let sp = match &res.search { Some(s) => s, None => return Err(Abort.Internal) }
     var std_real = List(u8).init(ds.alloc())
     errdefer std_real.deinit()
-    let _ = inputs.realpath(ds.get_text(sp.stdlib), &mut std_real)
+    let _ = inputs.realpath(ds, ds.get_text(sp.stdlib), &mut std_real)
     var cwd_real = List(u8).init(ds.alloc())
     errdefer cwd_real.deinit()
-    let _ = inputs.realpath(".", &mut cwd_real)
+    let _ = inputs.realpath(ds, ".", &mut cwd_real)
     let r = resolve.format_modules(
         &res.scope,
         &res.ast,
@@ -383,7 +396,7 @@ pub fn default_stdlib(env: &Env, out: &mut List(u8)) Abort!void {
     var start = List(u8).init(heap.page())
     errdefer start.deinit()
     for from in &STD_FROM {
-        if inputs.realpath(from, &mut start) {
+        if inputs.realpath_now(from, &mut start) {
             if find_std_above(env, &mut start, out) {
                 start.deinit()
                 return Ok()
@@ -922,6 +935,9 @@ pub const Result = linear struct {
     /// The `obj` key of the object (empty: not from or into the build
     /// cache), which a `build` entry names.
     pub obj_key: List(u8),
+    /// A `build` hit's package link arguments (`package_link_args_of`).
+    pub pkg_link_args: List(u8),
+    pub pkg_link_cached: bool,
 
     /// The source file the `parse` stage parses instead of reading the
     /// path (the language server's in-memory document, D-1453).
@@ -991,6 +1007,8 @@ pub const Result = linear struct {
             stack_bound: 0,
             phases: None,
             obj_key: List(u8).init(alloc),
+            pkg_link_args: List(u8).init(alloc),
+            pkg_link_cached: false,
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -1016,9 +1034,11 @@ pub const Result = linear struct {
             frames,
             phases: ph,
             obj_key,
+            pkg_link_args,
             ..
         } = self
         match ph { Some(p) => p.deinit(), None => {} }
+        pkg_link_args.deinit()
         obj_key.deinit()
         ir_out.deinit()
         stack.frames_free(frames)
@@ -1153,6 +1173,8 @@ fn check_reserved_exports(
         if r.is_ok() and why.len() > 0 { r = reserved_error(ds, e.span, e.text, why.as_slice()) }
     }
     why.deinit()
+    // The build cache's whole question `csyms` per library read (D-2000).
+    if r.is_ok() { r = csyms.note_libraries(&cs, ds) }
     cs.deinit()
     libs.deinit()
     lbytes.deinit()
@@ -1745,7 +1767,7 @@ fn add_tests_root_for_file(
     errdefer real_t.deinit()
     var real_p = List(u8).init(ds.alloc())
     errdefer real_p.deinit()
-    let ok = inputs.realpath(t.as_slice(), &mut real_t) and inputs.realpath(path, &mut real_p)
+    let ok = inputs.realpath(ds, t.as_slice(), &mut real_t) and inputs.realpath(ds, path, &mut real_p)
     var below = false
     if ok {
         put(&mut real_t, "/")?
@@ -2704,6 +2726,7 @@ pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut Li
 /// The link arguments charmi.toml files give: the root's, then the
 /// dependencies' (a self-contained `-L` / `-l` / `-Wl,` flag once).
 pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+    if res.pkg_link_cached { return put(out, res.pkg_link_args.as_slice()) }
     let sp = match &res.search { Some(s) => s, None => return Ok() }
     if manifest_of(sp) is Some(m) {
         manifest_link_args(ds, m, out)?
@@ -2811,7 +2834,27 @@ fn push_triples(ds: &mut Diagnostics) Abort!void {
 // The C facts codegen's options carry (D-457, D-458): from the link's C
 // compiler's headers; the unresolved values when a probe fails.
 // TEMP(8x): charmi0 asks lazily and reports D013 for a fact the program uses.
-fn c_facts(env: &Env, c: &mut Cir, triple: []u8, libc: []u8, cg: &mut codegen.Options) Abort!void {
+/// The C facts of the target's headers (D-457): the function behind
+/// `errno`, the `posix_spawn_file_actions_addchdir` variant, the layout of
+/// `struct stat` and the mutexes, and whether `free_sized` exists.
+pub const CFacts = struct {
+    pub layout_ok: bool,
+    pub layout: [6]i64,
+    pub free_sized: bool,
+}
+
+/// The C facts for `triple` / `libc` (cheaders, through its cache in
+/// `cache_dir` when not empty); the two function names into `errno_name` /
+/// `spawn_chdir` ("" when unresolved).
+pub fn c_facts_of(
+    env: &Env,
+    triple: []u8,
+    libc: []u8,
+    cache_dir: []u8,
+    errno_name: &mut List(u8),
+    spawn_chdir: &mut List(u8),
+) Abort!CFacts {
+    var facts = CFacts { layout_ok: false, layout: [0i64] ** 6, free_sized: false }
     var words = List([]u8).init(heap.page())
     errdefer words.deinit()
     linker_command(env, &mut words)?
@@ -2819,47 +2862,83 @@ fn c_facts(env: &Env, c: &mut Cir, triple: []u8, libc: []u8, cg: &mut codegen.Op
     errdefer cc.deinit()
     for w in words.as_slice() { oom(cheaders.add_word(&mut cc, w))? }
     words.deinit()
-    var name = List(u8).init(heap.page())
-    errdefer name.deinit()
     var why = List(u8).init(heap.page())
     errdefer why.deinit()
     let cmd = cc.as_slice()
-    if oom_b(cheaders.errno_function(env, triple, cmd, libc, "", &mut name, &mut why))? {
-        cg.errno_name = c.add_text(name.as_slice())?
-    } else {
-        cg.errno_name = c.add_text("charmi.errno.unresolved")?
+    if not oom_b(cheaders.errno_function(env, triple, cmd, libc, cache_dir, errno_name, &mut why))? {
+        errno_name.clear()
     }
-    name.clear()
     why.clear()
-    if oom_b(cheaders.spawn_chdir_function(env, triple, cmd, libc, "", &mut name, &mut why))? {
-        cg.spawn_chdir = c.add_text(name.as_slice())?
-    } else {
-        cg.spawn_chdir = c.add_text("charmi.spawn_chdir.unresolved")?
+    if not oom_b(cheaders.spawn_chdir_function(env, triple, cmd, libc, cache_dir, spawn_chdir, &mut why))? {
+        spawn_chdir.clear()
     }
     var vals = List(u64).init(heap.page())
     errdefer vals.deinit()
     why.clear()
-    if oom_b(cheaders.c_layout(env, triple, cmd, libc, "", &mut vals, &mut why))? {
+    if oom_b(cheaders.c_layout(env, triple, cmd, libc, cache_dir, &mut vals, &mut why))? {
         // codegen.C_LAYOUT_FIELDS (mode_at, size_at, mtime_at,
         // mtime_nsec_at, mutex_size, cond_size) out of cheaders.LAYOUT_FIELDS
+        facts.layout_ok = true
         let picks: [6]usize = [1, 3, 5, 7, 9, 10]
         var k: usize = 0
         while k < 6 {
             let at = picks[k]
             let v = *(vals.get(at) ?? break)
-            cg.c_layout[k] = v.truncate(i64)
+            facts.layout[k] = v.truncate(i64)
             k += 1
         }
     }
     vals.clear()
     why.clear()
-    if oom_b(cheaders.malloc_facts(env, triple, cmd, libc, "", &mut vals, &mut why))? {
-        cg.free_sized = match vals.get(1) { Some(v) => *v != 0, None => false }
+    if oom_b(cheaders.malloc_facts(env, triple, cmd, libc, cache_dir, &mut vals, &mut why))? {
+        facts.free_sized = match vals.get(1) { Some(v) => *v != 0, None => false }
     }
     vals.deinit()
     why.deinit()
-    name.deinit()
     cc.deinit()
+    Ok(facts)
+}
+
+/// The C facts as one text (the build cache's whole question `cfacts`,
+/// D-2000): `c_facts_of` and its two names.
+pub fn c_facts_answer(env: &Env, triple: []u8, libc: []u8, cache_dir: []u8, out: &mut List(u8)) Abort!void {
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    let f = c_facts_of(env, triple, libc, cache_dir, &mut a, &mut b)?
+    put(out, a.as_slice())?
+    put(out, "\x00")?
+    put(out, b.as_slice())?
+    put(out, if f.layout_ok { "\x00layout" } else { "\x00-" })?
+    for v in &f.layout {
+        put(out, " ")?
+        oom(diagnostics.add_u64(out, u64.try_from(*v) ?? 0))?
+    }
+    put(out, if f.free_sized { "\x00free_sized" } else { "\x00-" })?
+    b.deinit()
+    a.deinit()
+    Ok()
+}
+
+fn c_facts(env: &Env, c: &mut Cir, triple: []u8, libc: []u8, cache_dir: []u8, cg: &mut codegen.Options) Abort!void {
+    var a = List(u8).init(heap.page())
+    errdefer a.deinit()
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    let f = c_facts_of(env, triple, libc, cache_dir, &mut a, &mut b)?
+    cg.errno_name = c.add_text(if a.len() > 0 { a.as_slice() } else { "charmi.errno.unresolved" })?
+    cg.spawn_chdir = c.add_text(if b.len() > 0 { b.as_slice() } else { "charmi.spawn_chdir.unresolved" })?
+    if f.layout_ok {
+        var k: usize = 0
+        while k < 6 {
+            cg.c_layout[k] = f.layout[k]
+            k += 1
+        }
+    }
+    cg.free_sized = f.free_sized
+    b.deinit()
+    a.deinit()
     Ok()
 }
 
@@ -2930,7 +3009,27 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         let lt = static_libc(env, res, opts, ds)?
         put(&mut libc, ds.get_text(lt))?
     }
-    c_facts(env, &mut res.cir, triple.as_slice(), libc.as_slice(), &mut cg)?
+    // The C facts, through cheaders' cache below the build cache's directory
+    // when that is in use; the build cache's log records them as one whole
+    // question (D-2000).
+    var cdir = List(u8).init(alloc)
+    errdefer cdir.deinit()
+    if opts.use_cache and buildcache.active(env, "build") { buildcache.root_dir(env, &mut cdir)? }
+    c_facts(env, &mut res.cir, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut cg)?
+    if ds.logging() {
+        var arg = List(u8).init(alloc)
+        errdefer arg.deinit()
+        var ans = List(u8).init(alloc)
+        errdefer ans.deinit()
+        put(&mut arg, triple.as_slice())?
+        put(&mut arg, "\x00")?
+        put(&mut arg, libc.as_slice())?
+        c_facts_answer(env, triple.as_slice(), libc.as_slice(), cdir.as_slice(), &mut ans)?
+        ds.log_note(inputs.OP_CFACTS, arg.as_slice(), ans.as_slice())
+        ans.deinit()
+        arg.deinit()
+    }
+    cdir.deinit()
     libc.deinit()
     var missing = List(u8).init(alloc)
     errdefer missing.deinit()
@@ -4092,4 +4191,66 @@ pub fn result_reset_backend(res: &mut Result, marked: u32, alloc: mem.Allocator)
     res.marked = marked
     res.libc_dir = None
     res.c_fact_failed = false
+}
+
+// -- the build cache's `build` hits (buildstore.charmi, D-2000) --------------
+
+/// The object, module text and frame sizes of `obj` entry `key` into `res`;
+/// false when it is not there.
+pub fn result_load_object(env: &Env, res: &mut Result, key: []u8) Abort!bool {
+    if key.len == 0 { return Ok(false) }
+    var out = backend.emit_out(heap.page())
+    if not buildcache.load_obj(env, key, &mut out) {
+        backend.emit_out_free(out)
+        return Ok(false)
+    }
+    let backend.EmitOut { object, ir, frames, leftover, err_text } = out
+    mem.replace(List(u8), &mut res.object, object).deinit()
+    mem.replace(List(u8), &mut res.ir_out, ir).deinit()
+    stack.frames_free(mem.replace(stack.Frames, &mut res.frames, frames))
+    leftover.deinit()
+    err_text.deinit()
+    oom(res.obj_key.extend_from_slice(key))?
+    Ok(true)
+}
+
+/// What a `build` hit restores for the link: the `@link` libraries (NUL
+/// words), libm, the package link arguments.
+pub fn result_set_cached(res: &mut Result, libs: []u8, needs_libm: bool, link_args: []u8) Abort!void {
+    res.libs.clear()
+    put(&mut res.libs, libs)?
+    res.needs_libm = needs_libm
+    res.pkg_link_args.clear()
+    put(&mut res.pkg_link_args, link_args)?
+    res.pkg_link_cached = true
+    Ok()
+}
+
+/// The end of a compile from a `build` hit: `--emit-llvm` (written where
+/// codegen writes it), `--emit-obj` and the link, as `finish_backend` runs
+/// them after codegen; false once an error was reported.
+pub fn finish_cached(env: &Env, path: []u8, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    if opts.check_only {
+        res.ok = true
+        return Ok(true)
+    }
+    if not write_cached_ir(env, opts, res, ds)? { return Ok(false) }
+    if opts.emit_obj_path.is_some() {
+        if not run_stage(env, "object", path, opts, res, ds)? or ds.error_count() > 0 {
+            return Ok(false)
+        }
+    }
+    if opts.output.is_some() {
+        if not run_stage(env, "link", path, opts, res, ds)? { return Ok(false) }
+    }
+    res.ok = true
+    Ok(true)
+}
+
+/// `--emit-llvm` from a `build` hit's object entry, where codegen writes it;
+/// false (D002 reported) when it cannot be written.
+pub fn write_cached_ir(env: &Env, opts: &Options, res: &Result, ds: &mut Diagnostics) Abort!bool {
+    let lp = opts.emit_llvm_path ?? return Ok(true)
+    ds.set_stage(diag_stage("codegen"))
+    write_object(env, res.ir_out.as_slice(), lp, ds)
 }

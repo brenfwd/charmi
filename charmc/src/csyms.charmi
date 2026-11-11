@@ -6,12 +6,16 @@
 // per-process caches of charmi0 are the `Csyms` state the caller keeps
 // for the compile.
 
+import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.Pool
 import diagnostics.Text
+import driver
 import inputs
 import std.collections.List
 import std.fs
+import std.hash.sha256
 import std.heap
 import std.mem
 import std.process
@@ -262,7 +266,7 @@ pub fn find_library(env: &Env, lib: []u8, out: &mut List(u8)) bool {
     let _ = out.extend_from_slice(tmp.as_slice())
     tmp.deinit()
     let _ = start
-    n > 0 and mem.starts_with(u8, out.as_slice(), "/") and inputs.isfile(env, out.as_slice())
+    n > 0 and mem.starts_with(u8, out.as_slice(), "/") and driver.is_file(env, out.as_slice())
 }
 
 fn drop_bytes(b: List(u8)) void { b.deinit() }
@@ -476,7 +480,7 @@ fn symbols_of(env: &Env, cs: &mut Csyms, data: []u8, depth: u32, seen: &mut List
         var b = w.len
         while b > 0 and byte(w, b -% 1) != 47 { b = b -% 1 }
         let base = w.slice(b, w.len) ?? ""
-        if not contains(base, ".so") or not inputs.isfile(env, w) { continue }
+        if not contains(base, ".so") or not driver.is_file(env, w) { continue }
         var copy = List(u8).init(heap.page())
         let _ = copy.extend_from_slice(w)
         let r = file_symbols(env, cs, copy.as_slice(), depth +% 1, seen)
@@ -609,4 +613,72 @@ fn byte(s: []u8, i: usize) u32 {
         Some(c) => *c as u32,
         None => 256,
     }
+}
+
+// The digest of library entry `e`'s symbols (sorted, NUL-ended), into `out`.
+fn entry_digest(cs: &Csyms, e: LibEntry, out: &mut List(u8)) Abort!void {
+    var names = List(u8).init(heap.page())
+    errdefer names.deinit()
+    var starts = List(usize).init(heap.page())
+    errdefer starts.deinit()
+    let a = e.start as usize
+    for t in cs.syms.as_slice().slice(a, a +% (e.len as usize)) ?? &[] {
+        if starts.push(names.len()) is Err(_) { return Err(Abort.Internal) }
+        put(&mut names, cs.pool.get(t))?
+        put(&mut names, "\x00")?
+    }
+    var i: usize = 1
+    while i < starts.len() {
+        var j = i
+        while j > 0 {
+            let x = *(starts.get(j -% 1) ?? break)
+            let y = *(starts.get(j) ?? break)
+            if diagnostics.compare_bytes(word_at(names.as_slice(), y), word_at(names.as_slice(), x)) >= 0 { break }
+            let _ = starts.swap(j -% 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    var h = sha256.Sha256.init()
+    for st in starts.iter() {
+        h.update(word_at(names.as_slice(), *st))
+        h.update("\x00")
+    }
+    starts.deinit()
+    names.deinit()
+    inputs.hex(&h.finish(), out)
+}
+
+fn word_at(names: []u8, a: usize) []u8 {
+    var b = a
+    while b < names.len and *(names.get(b) ?? &0u8) != 0 { b += 1 }
+    names.slice(a, b) ?? ""
+}
+
+/// Records the whole question `csyms` (a digest of the symbols the library
+/// defines, as found now) for every library `cs` read (the build cache's
+/// input log, D-2000).
+pub fn note_libraries(cs: &Csyms, ds: &mut Diagnostics) Abort!void {
+    if not ds.logging() { return Ok() }
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    for e in cs.libs.as_slice() {
+        d.clear()
+        entry_digest(cs, *e, &mut d)?
+        ds.log_note(inputs.OP_CSYMS, cs.pool.get(e.lib), d.as_slice())
+    }
+    d.deinit()
+    Ok()
+}
+
+/// The answer of question `csyms` for `lib` now (inputs.replay).
+pub fn symbols_answer(env: &Env, ds: &mut Diagnostics, lib: []u8, out: &mut List(u8)) Abort!void {
+    let _ = ds
+    var cs = Csyms.init(heap.page())
+    let r = match library_symbols(env, &mut cs, lib) {
+        Ok(e) => entry_digest(&cs, e, out),
+        Err(e) => Err(e),
+    }
+    cs.deinit()
+    r
 }
