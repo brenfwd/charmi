@@ -988,7 +988,7 @@ def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, st
             if p.returncode != 0:
                 return ("build", "c-source: " + p.stdout + p.stderr)
             args.append("--link-arg=" + obj)
-        exe = os.path.join(tmp, "prog")
+        exe = os.path.join(tmp, "a.out")  # the corpus harness names programs a.out too (usage lines print argv[0])
         code, out = cross_build(["build", path, "--target", triple, "-o", exe, "--error-format=short"] + args, cc,
                                 tmp)
         if code != 0 or not os.path.exists(exe):
