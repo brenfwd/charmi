@@ -1,0 +1,125 @@
+// Phase 11q (D-1760): the reflective constructor `build(P, fn (comptime f) { .. })` and the row sugar
+// `f.annotation(A)`.  A generic decoder builds any packet struct field by field (`?` in the closure leaves
+// `decode`, so a truncated input is an error, not a half-built value); a struct with a linear field is built
+// and consumed as if its literal were written by hand; a JSON-style writer reads `@json(name = ..)` through
+// the row sugar.
+// expect-output:
+// login: version 763, port 25565, flag true
+// truncated: Truncated
+// handle 7 for "log"
+// {"protocolVersion": 763, "port": 25565, "flag": true}
+// defaults: 0 0 false
+import std.env.Env
+import std.io
+import std.meta.build.build
+import std.str.fmt
+
+pub const Error = enum { Truncated }
+
+pub const Reader = struct {
+    pub data: []u8,
+    pub pos: usize,
+
+    pub fn byte(self: &mut Self) Error!u8 {
+        let b = *(self.data.get(self.pos) ?? return Err(Error.Truncated))
+        self.pos = self.pos +% 1
+        Ok(b)
+    }
+
+    /// A big-endian integer or a bool.
+    pub fn read(self: &mut Self, comptime T: type) Error!T {
+        comptime if T == bool {
+            Ok(self.byte()? != 0)
+        } else {
+            var v: T = 0
+            var i: usize = 0
+            while i < T.size {
+                v = (v << 8) | (self.byte()? as T)
+                i = i +% 1
+            }
+            Ok(v)
+        }
+    }
+}
+
+pub const json = struct { name: ?[]u8, skip: bool }
+
+pub const Login = struct {
+    @json(name = "protocolVersion") pub version: u32,
+    pub port: u16,
+    pub flag: bool,
+}
+
+/// Any struct of integers and bools, in field order.
+fn decode(comptime P: type, r: &mut Reader) Error!P {
+    Ok(build(P, fn (comptime f) { r.read(f.ty)? }))
+}
+
+pub const Handle = linear struct {
+    pub fd: i32,
+}
+
+fn close(h: Handle) i32 {
+    let Handle { fd } = h
+    fd
+}
+
+pub const Owned = linear struct {
+    pub handle: Handle,
+    pub name: []u8,
+}
+
+fn write_json(comptime P: type, p: &P, w: dyn io.Writer) !void {
+    fmt("{{").write_to(w)?
+    var first = true
+    comptime for f in P.fields {
+        let key = comptime {
+            match f.annotation(json) {
+                Some(j) => j.name ?? f.name,
+                None => f.name,
+            }
+        }
+        if not first { fmt(", ").write_to(w)? }
+        first = false
+        fmt("\"{}\": {}", key, @field(*p, f.name)).write_to(w)?
+    }
+    fmt("}}\n").write_to(w)?
+    Ok()
+}
+
+fn zero(comptime P: type) P {
+    build(P, fn (comptime f: Field) f.ty {
+        comptime if f.ty == bool { false } else { 0 }
+    })
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    let r = run(w)
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer) !void {
+    var r = Reader { data: &[0u8, 0, 2, 251, 99, 221, 1], pos: 0 }
+    match decode(Login, &mut r) {
+        Ok(l) => fmt("login: version {}, port {}, flag {}\n", l.version, l.port, l.flag).write_to(w)?,
+        Err(_) => fmt("login: failed\n").write_to(w)?,
+    }
+    var short = Reader { data: &[0u8, 0, 2], pos: 0 }
+    match decode(Login, &mut short) {
+        Ok(_) => fmt("truncated: decoded?\n").write_to(w)?,
+        Err(Error.Truncated) => fmt("truncated: Truncated\n").write_to(w)?,
+    }
+    let o = build(Owned, fn (comptime f) {
+        comptime if f.ty == Handle { Handle { fd: 7 } } else { "log" }
+    })
+    let Owned { handle, name } = o
+    fmt("handle {} for \"{}\"\n", close(handle), name).write_to(w)?
+    let l = Login { version: 763, port: 25565, flag: true }
+    write_json(Login, &l, w)?
+    let z = zero(Login)
+    fmt("defaults: {} {} {}\n", z.version, z.port, z.flag).write_to(w)?
+    Ok()
+}

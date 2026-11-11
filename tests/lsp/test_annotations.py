@@ -1,7 +1,9 @@
 """The language server and user annotations (phase 11q, D-1760): the program
 checks clean, the name of `@json` is a reference to its struct type (hover
 shows it, go-to-definition reaches it), names in an annotation's arguments are
-indexed, and the formatter keeps a field's annotations on its line."""
+indexed, and the formatter keeps a field's annotations on its line.  Unit 2:
+completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
+field's enum type."""
 
 from __future__ import annotations
 
@@ -18,10 +20,16 @@ pub const json = struct { name: ?[]u8, skip: bool }
 
 const KEY: []u8 = "enforcesSecureChat"
 
+pub const Kind = enum { Varint, Fixed }
+
+/// How a field is encoded.
+pub const wire = struct { kind: Kind, max: ?u32 }
+
 @json(name = "status")
 pub const Status = struct {
     @json(name = KEY) pub enforces_secure_chat: bool,
     pub max_players: u32,
+    @wire(.Varint, max = 5) pub protocol: u32,
 }
 
 pub fn main() i32 {
@@ -66,6 +74,20 @@ class AnnotationsTest(unittest.TestCase):
         loc = r[0] if isinstance(r, list) else r
         line, _ = find(PROGRAM, "const KEY")
         self.assertEqual(loc["range"]["start"]["line"], line)
+
+    def completion_labels(self, needle: str, delta: int) -> list[str]:
+        r = self.c.request("textDocument/completion", self.at(needle, 0, delta))
+        items = r["items"] if isinstance(r, dict) else r
+        return [i["label"] for i in items]
+
+    def test_completion_of_annotation_fields(self):
+        labels = self.completion_labels("@json(name = KEY)", len("@json("))
+        self.assertEqual(labels[:2], ["name", "skip"])
+
+    def test_completion_of_positional_enum_argument(self):
+        labels = self.completion_labels("@wire(.Varint", len("@wire(."))
+        self.assertIn("Varint", labels)
+        self.assertIn("Fixed", labels)
 
 
 if __name__ == "__main__":

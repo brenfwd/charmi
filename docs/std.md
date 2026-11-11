@@ -127,7 +127,11 @@ borrowed them and used `?`; that still works.
   `std.meta.annotation` (phase 11q, D-1760): `of_type(T, A) ?A` and
   `of_field(T, "field", A) ?A` read the user annotations written on a
   struct, enum or union type and on struct fields (`@json(name = "x")`, a
-  value of the library's struct type `json`), at compile time.
+  value of the library's struct type `json`), at compile time; on a
+  `T.fields` row, `f.annotation(A)` is the same read.  `std.meta.build`
+  (D-1760): `build(P, fn (comptime f) { r.read(f.ty)? })` is the struct
+  literal of `P` with the closure's body checked per field (C013 when
+  misused); generic decoders and defaults need no `quote` macro.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when

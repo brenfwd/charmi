@@ -278,6 +278,16 @@ pub const Status = struct {
 // annotation.of_field(Status, "enforces_secure_chat", json) == Some(json { name: Some("enforcesSecureChat"), skip: false })
 ```
 
+A `T.fields` row `f` also has `f.owner: type` (the type it was read from), and `f.annotation(A)` is `of_field(f.owner, f.name, A)`. Both are evaluated at compile time wherever they are written. A name that `T` does not have is `N003`.
+
+**Reflective construction** (decisions D-1760). `std.meta.build.build(P, fn (comptime f) { e })` is the struct literal of `P` whose value for each field is `e` with `f` bound to that field's `P.fields` row; the closure must be written in place, with one parameter (left untyped or typed `Field`) and an optional result type that must be the field's (`f.ty`). `e` is checked once per field against the field's type, and an error in it carries a note naming the field. Like a `comptime for` body, `e` is expanded where the call is written: `?` and `return` in it leave the enclosing function, and the enclosing function's names are in scope without a capture list. Fields are evaluated in declaration order, and linearity, `errdefer` and visibility apply as to a literal written by hand (a field not visible at the call is `N008`). A `P` that is not a struct type, a second argument that is not such a closure, or a parameter of another type is `C013`:
+
+```
+fn decode(comptime P: type, r: &mut Reader) Error!P {
+    Ok(build(P, fn (comptime f) { r.read(f.ty)? }))
+}
+```
+
 An associated item of `T` named like a reflection member wins over it (`T.name` is a user's `fn name` when `T` has one), so generic code that must name any type uses `std.meta.text.name(T)`, which no member hides (decisions D-1752). Types compare with `==` / `!=` in comptime code: `comptime if F == u8 { .. } else if F.kind_of == .Struct { .. }`.
 
 ### 3.3 Closures
