@@ -1,6 +1,6 @@
 """The language server and std.cli (phase 11u, D-1807): hover on a field shows its `///` doc text and, for a field
-with `@arg(..)`, its command-line spelling (`-p`, `--port`, the env name; `<root>` for a positional); a field without
-`@arg` shows no spelling.  Completion inside `@arg(` offers `arg`'s fields (11q-2's annotation completion)."""
+with `@cli.arg(..)`, its command-line spelling (`-p`, `--port`, the env name; `<root>` for a positional); a field without
+`@cli.arg` shows no spelling.  Completion inside `@cli.arg(` offers `arg`'s fields (11q-2's annotation completion)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,12 @@ from tests.lsp.test_features import hover_text
 PROGRAM = """\
 import std.cli
 import std.cli.Argv
-import std.cli.arg
 
 const Config = struct {
     /// Port to listen on.
-    @arg(short = 'p', default = "80", env = "PORT") pub port: u16,
-    @arg("Directory", positional = true) pub web_root: []u8,
-    @arg(long = "dry-run") pub dry: bool,
+    @cli.arg(short = 'p', default = "80", env = "PORT") pub port: u16,
+    @cli.arg("Directory", positional = true) pub web_root: []u8,
+    @cli.arg(long = "dry-run") pub dry: bool,
     pub plain_field: bool,
 }
 
@@ -61,7 +60,7 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("command line", self.hover("plain_field: bool"))
 
     def test_completion_of_arg_fields(self):
-        line, ch = find(PROGRAM, "@arg(long", 0, 5)
+        line, ch = find(PROGRAM, "@cli.arg(long", 0, 5)
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
         items = r["items"] if isinstance(r, dict) else r
         labels = [i["label"] for i in items]

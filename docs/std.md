@@ -1329,7 +1329,7 @@ pub fn main(env: Env) !void {
   `u64`), `cli.Path` any non-empty text (`.text`).  A struct or enum with `pub fn cli_parse(text: []u8) ?Self` is a
   value type too; `pub const CLI_EXPECTED: []u8` is what an error says ("must be a colour: red, green, blue or
   #rrggbb"; default "is not a valid `Color`") and `pub const CLI_VALUE_NAME: []u8` the help's `<COLOR>`.
-* **Config files and `--print-config`** (D-1811): `@arg(config = true)` on the program's struct adds `--config FILE`
+* **Config files and `--print-config`** (D-1811): `@cli.arg(config = true)` on the program's struct adds `--config FILE`
   (TOML, read by `cli.parse`) and `--print-config`.  Layering is flag > env > config file > default.  Keys are the
   option as written without its dashes (`port`, `log-file` for `--log-file`); `[table]` headers and dotted keys work
   through `std.toml` (`toml.get(text, "log.level")`), which reads scalars only (bare words, numbers, quoted strings
@@ -1340,8 +1340,8 @@ pub fn main(env: Env) !void {
   not read with `[invalid: ..]`, and a subcommand's option reads the same flat key as a
   top-level one (`[table]` keys for groups and commands are not read).  An unreadable
   file is "error: cannot read the config file `x`", status 2.
-* **`parse_all`** (D-1812): `@arg("..", all = true)` on a struct makes each field of a group type an option group
-  without `@arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
+* **`parse_all`** (D-1812): `@cli.arg("..", all = true)` on a struct makes each field of a group type an option group
+  without `@cli.arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
   has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
 * Not yet (D-1806): `List(T)` for repeated options (D-1809: a linear field in `meta.build`), bundled short switches
   (`-abc`).
