@@ -1211,6 +1211,8 @@ message (`why: &mut List(u8)`, cheaders.charmi) where an error enum would do.
 llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
 
 *Write:* an enum per choice (`Case.Upper`) or a struct of named options with a constructor for the common case.
+A program's own options are such a struct too: `std.cli` reads it from the command line (`cli.parse(Config,
+&env)`, docs/std.md "Command lines", D-1800) instead of an `if a == "--x"` chain.
 
 ### A7. Fields of linear types: `pub mut` for shared state, methods for invariants
 

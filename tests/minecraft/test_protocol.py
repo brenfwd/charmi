@@ -304,17 +304,17 @@ class UsageTest(unittest.TestCase):
         for args in (["--bogus"], ["--bogus", "x"], ["--online", "--bogus"]):
             p = self.run_server(*args)
             self.assertEqual(p.returncode, 2, args)
-            self.assertTrue(p.stderr.startswith("error: unknown option\n"), (args, p.stderr))
+            self.assertTrue(p.stderr.startswith("error: unknown option `--bogus`\n"), (args, p.stderr))
         p = self.run_server("--motd")
         self.assertEqual(p.returncode, 2)
-        self.assertTrue(p.stderr.startswith("error: an option is missing its value\n"), p.stderr)
+        self.assertTrue(p.stderr.startswith("error: `--motd` needs a value (it is the last word)\n"), p.stderr)
 
     def test_long_motd(self):
         # 6.1a review #3: a MOTD making the status response too long was
         # accepted, and every status request was then closed unanswered.
         p = self.run_server("--motd", "x" * 1025)
         self.assertEqual(p.returncode, 2)
-        self.assertTrue(p.stderr.startswith("error: --motd is longer than 1024 bytes\n"), p.stderr)
+        self.assertTrue(p.stderr.startswith("error: `--motd` is longer than 1024 bytes\n"), p.stderr)
         with _build.Server("--motd", "\x01" * 1024) as s:
             st, ok = mcclient.status(s.port)
             self.assertTrue(ok)

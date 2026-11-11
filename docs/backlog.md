@@ -234,8 +234,17 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   private `is`, `same`, `eq`, `cat`); the library half of #5.
 - ergonomics std #4 (§4), **byte / ASCII helpers**: `ascii.is_alpha/is_digit/is_alnum`, `str.trim_bytes` where it is
   found, `List.resize(n, v)` / `push_n`, `List.put_be(at, x)` / `Writer.put_be32`.
-- ergonomics std #5 (§4), **a small CLI argument parser** (`std.cli`; a reflective `args.parse(Config)` once field
-  annotations exist).  main.charmi:85-150 is an 11-way `if mem_eq(a, "--x")` chain with a separate `takes_value` list.
+- ergonomics std #5 (§4), **a small CLI argument parser**: unit 1 done (`std.cli`, phase 11u, D-1800..D-1806;
+  examples/minecraft migrated).  Open (D-1806): W003 / `@compile_warning` and `@compile_error` at the user's span,
+  `doc` on `Field` rows (so `///` is the help), qualified names, `List(T)`, `Duration` / `ByteSize`, config file and
+  `--print-config`, man page and completions, `-abc`, charmc's driver (phase B, needs a seed).
+- 11u findings (2026-11-11): (a) an annotation's `bool` field cannot be named alone (`@arg(positional)` is T062;
+  clap's `#[arg(short)]`): a bare name of a `bool` field could mean `= true` for every annotation (11q's parser);
+  (b) no reflective enum constructor: std.cli builds subcommand variants with a `quote` macro (`gen_commands`), as
+  std.json does; a `meta.build` for a variant would remove both; (c) `text.fmt("{}", (V.MIN, V.MAX))` with a `u32`
+  `V` is T004 "4294967295 does not fit in `i32`" inside std (untyped integers in a tuple are `i32`, D-003); std.cli
+  types the bounds first, but the error should say "untyped integer in a tuple" and suggest a typed `let`;
+  (d) `cli`'s `default = ".."` is checked only at run time (a comptime `convert` would check it at the declaration).
 - ergonomics std #6 (§4; also 6.1c write-up, D-415), **a shared immutable buffer** for broadcasts (an `Arc`-like
   `Shared(List(u8))` or a refcounted slab entry): 168 million per-player copies in the soak.
 - ergonomics std #7 (§4), **packet metadata helper** (`pub const META = proto.packet(ids.X, .Login, .In)` instead of
