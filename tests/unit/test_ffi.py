@@ -20,7 +20,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from tests import compiler
@@ -32,7 +31,7 @@ LINK_FLAGS = ("-Wl,-dead_strip", "-Wl,-headerpad_max_install_names") if sys.plat
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from tests.procs import performance  # noqa: E402
+from tests.procs import cpu_of, performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -292,9 +291,8 @@ class ScaleTests(unittest.TestCase):
                     f.write(wide_program(n, 10))
                 best = float("inf")
                 for _ in range(2):
-                    t0 = time.monotonic()
-                    r = charmi0(["check", path], tmp)
-                    best = min(best, time.monotonic() - t0)
+                    r, cpu = cpu_of(lambda: charmi0(["check", path], tmp))
+                    best = min(best, cpu)
                     self.assertEqual(r.returncode, 0, r.stderr)
                 times[n] = best
             self.assertLess(times[200], 2.0 + times[50])  # the process start-up is in both

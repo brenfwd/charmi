@@ -38,6 +38,8 @@ import functools
 import multiprocessing
 import os
 import queue
+import resource
+import subprocess
 import threading
 import unittest
 from collections.abc import Callable, Iterator
@@ -75,6 +77,23 @@ def full_tier(kind: str) -> Callable[[T], T]:
                                   "performance stage)")(obj)
         return obj
     return mark
+
+
+def cpu_of(fn: Callable[[], T]) -> tuple[T, float]:
+    """``fn()`` and the CPU seconds (user + system, all threads) of the child
+    processes it waited for: the budget of a performance test, which does not
+    move with the machine's load the way elapsed time does (CLAUDE.md "No
+    wall-clock tests").  Serial only: it reads the process's children-usage
+    counter, so nothing else may spawn meanwhile."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    r = fn()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r, (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+
+
+def run_cpu(args: list[str], **kw) -> tuple[subprocess.CompletedProcess, float]:
+    """``subprocess.run(args, **kw)`` and its CPU seconds (see ``cpu_of``)."""
+    return cpu_of(lambda: subprocess.run(args, **kw))
 
 
 def tier_of(test: unittest.TestCase) -> str | None:

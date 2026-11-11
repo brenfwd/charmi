@@ -49,7 +49,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from tests import compiler
@@ -58,7 +57,7 @@ from decimal import Decimal
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 sys.path.insert(0, ROOT)
-from tests.procs import performance  # noqa: E402
+from tests.procs import run_cpu, performance  # noqa: E402
 
 HARNESS = r"""
 import std.collections.List
@@ -636,9 +635,8 @@ class Performance(unittest.TestCase):
         def timed(reps: int) -> float:
             best = 1e9
             for _ in range(3):
-                t0 = time.perf_counter()
-                subprocess.run(["timeout", "300", exe, "perf", inp, str(reps)], check=True, capture_output=True)
-                best = min(best, time.perf_counter() - t0)
+                _, cpu = run_cpu(["timeout", "300", exe, "perf", inp, str(reps)], check=True, capture_output=True)
+                best = min(best, cpu)
             return best
 
         base, one, five = timed(0), timed(1), timed(5)
