@@ -66,8 +66,14 @@ class CSourcesTest(CharmiTest):
         # A C compiler that logs each compile (`-c`) before running the real one.
         real = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
         wrapper = os.path.join(self.bin, "cc-wrap")
+        self.args_log = os.path.join(self.tmp, "cc-args.log")
         with open(wrapper, "w") as f:
-            f.write('#!/bin/sh\ncase " $* " in *" -c "*) echo compile >> "%s";; esac\nexec %s "$@"\n' % (self.log, real))
+            f.write('#!/bin/sh\n'
+                    'case " $* " in *" -c "*)\n'
+                    '  echo compile >> "%s"\n'
+                    '  echo "$*" >> "%s"\n'
+                    '  prev=; for a in "$@"; do [ "$prev" = -o ] && echo "mode $(stat -c %%a "$(dirname "$a")")" >> "%s"; prev=$a; done;;\n'
+                    'esac\nexec %s "$@"\n' % (self.log, self.args_log, self.args_log, real))
         os.chmod(wrapper, 0o755)
         self.cc = wrapper
         self.path = self.bin + os.pathsep + os.environ.get("PATH", "")
@@ -207,6 +213,43 @@ class RobustnessTests(CSourcesTest):
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is not an accepted C flag", r.stderr)
+
+
+class ToolTests(CSourcesTest):
+    def test_object_directory_is_private(self) -> None:
+        pkg = self.app()
+        self.run_ok(pkg)
+        with open(self.args_log) as f:
+            self.assertIn("mode 700", f.read())
+
+    def test_optimization_level_follows_charmi(self) -> None:
+        pkg = self.app()
+        self.run_ok(pkg)  # dev: -O0
+        with open(self.args_log) as f:
+            self.assertIn(" -O0 ", f.read())
+        os.remove(self.args_log)
+        r = self.charmi("run", "-O2", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.args_log) as f:
+            self.assertIn(" -O2 ", f.read())
+        os.remove(self.args_log)
+        r = self.charmi("run", "-Os", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.args_log) as f:
+            self.assertIn(" -Os ", f.read())
+
+    def test_pkg_config_warnings_on_stderr_are_not_flags(self) -> None:
+        self.fake_pkg_config('echo "warning: noisy .pc" >&2; echo "-lm"')
+        toml = '[package]\nname = "app"\n\n[build]\nsystem_libs = ["fake"]\n'
+        pkg = self.app(toml)
+        self.write("app/src/main.charmi", MAIN.replace("unsafe { add_c(40, 2) }", "42").replace('extern "c" {\n    fn add_c(a: i32, b: i32) i32\n}\n', ""))
+        self.assertEqual(self.run_ok(pkg), "42\n")
+
+    def test_pkg_config_failure_shows_its_stderr(self) -> None:
+        self.fake_pkg_config('echo "Package nope was not found in the pkg-config search path" >&2; exit 1')
+        pkg = self.app(TOML + 'system_libs = ["nope"]\n')
+        r = self.charmi("build", cwd=pkg)
+        self.assertIn("Package nope was not found in the pkg-config search path", r.stderr)
 
 
 class ErrorTests(CSourcesTest):
