@@ -2012,6 +2012,42 @@ fn mdir(sp: &SearchPath, i: u32) Text {
     }
 }
 
+// The directory of manifest `i`'s `charmi.lock`: its workspace root's, else
+// its own (D-2034).
+fn lockdir(sp: &SearchPath, i: u32) Text {
+    match sp.manifests.get(i as usize) {
+        Some(m) => project.lock_dir(m),
+        None => diagnostics.EMPTY,
+    }
+}
+
+// Manifest `i` is in a workspace (its lock is shared with other packages).
+fn in_workspace(sp: &SearchPath, i: u32) bool {
+    match sp.manifests.get(i as usize) {
+        Some(m) => m.workspace.is_some(),
+        None => false,
+    }
+}
+
+/// The packages of `old` that `now` does not have, appended to `now` (with
+/// their dependency names): a workspace's lock is shared, so resolving one
+/// member keeps the other members' entries (D-2035).
+pub fn keep_other_entries(ds: &Diagnostics, old: &Lock, now: &mut Lock) Abort!void {
+    for p in old.packages.as_slice() {
+        if lock_get(ds, now, ds.get_text(p.name)).is_some() { continue }
+        var q = p
+        q.dep0 = u32.try_from(now.dep_names.len()) ?? return Err(Abort.Internal)
+        var k = p.dep0
+        while k < p.dep1 {
+            if old.dep_names.get(k as usize) is Some(n) { now.dep_names.push(*n)? }
+            k = k +% 1
+        }
+        q.dep1 = u32.try_from(now.dep_names.len()) ?? return Err(Abort.Internal)
+        now.packages.push(q)?
+    }
+    Ok()
+}
+
 fn mname(sp: &SearchPath, i: u32) ?Text {
     match sp.manifests.get(i as usize) {
         Some(m) => m.name,
@@ -2069,7 +2105,7 @@ fn fail(
 }
 
 fn lock_path(ds: &Diagnostics, sp: &SearchPath, r: &Resolver, out: &mut List(u8)) Abort!void {
-    join(out, ds.get_text(mdir(sp, r.manifest)), LOCK_NAME)
+    join(out, ds.get_text(lockdir(sp, r.manifest)), LOCK_NAME)
 }
 
 /// Reads the lock once; true if there is one (`r.lock`).
@@ -2791,7 +2827,8 @@ fn make_package(
         errdefer rel.deinit()
         var rd = List(u8).init(ds.alloc())
         errdefer rd.deinit()
-        put(&mut rd, ds.get_text(mdir(sp, r.manifest)))?
+        // Relative to the lock's directory (a workspace's root, D-2035).
+        put(&mut rd, ds.get_text(lockdir(sp, r.manifest)))?
         var pd = List(u8).init(ds.alloc())
         errdefer pd.deinit()
         put(&mut pd, ds.get_text(pkg_dir))?
@@ -3805,10 +3842,17 @@ fn fetch_rest(
     if g.ok and ds.error_count() == 0 {
         var path = List(u8).init(ds.alloc())
         defer path.deinit()
-        join(&mut path, ds.get_text(mdir(sp, mi)), LOCK_NAME)?
+        join(&mut path, ds.get_text(lockdir(sp, mi)), LOCK_NAME)?
         var lock = Lock.init()
         defer lock.deinit()
         lock_of(ds, sp, g, &mut lock)?
+        if in_workspace(sp, mi) and inputs.exists(env, ds, path.as_slice()) {
+            var old = Lock.init()
+            defer old.deinit()
+            if read_lock(env, ds, path.as_slice(), &mut old)? == LockRead.Good {
+                keep_other_entries(ds, &old, &mut lock)?
+            }
+        }
         if lock.packages.len() > 0 or inputs.exists(env, ds, path.as_slice()) {
             var why = List(u8).init(ds.alloc())
             defer why.deinit()
@@ -4105,7 +4149,10 @@ pub fn fetch_here(
     defer old.deinit()
     var lpath = List(u8).init(ds.alloc())
     defer lpath.deinit()
-    join(&mut lpath, dirname(fpath.as_slice()), LOCK_NAME)?
+    match mi {
+        Ok(Some(m)) => join(&mut lpath, ds.get_text(lockdir(&sp, m)), LOCK_NAME)?,
+        _ => join(&mut lpath, dirname(fpath.as_slice()), LOCK_NAME)?,
+    }
     if q.update_lines and mut_ok and not ds.has_errors() {
         let _ = read_lock(env, ds, lpath.as_slice(), &mut old)?
     }
@@ -4121,6 +4168,9 @@ pub fn fetch_here(
             var now = Lock.init()
             defer now.deinit()
             lock_of(ds, &sp, &g, &mut now)?
+            // A workspace's lock keeps the other members' entries (D-2035):
+            // report only what is written.
+            if in_workspace(&sp, m) { keep_other_entries(ds, &old, &mut now)? }
             report_moves(ds, &old, &now, &mut moved)?
         }
     }

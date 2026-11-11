@@ -840,3 +840,35 @@ path.  Left, with the unit that owns them:
   paragraph, so it can show raw `#` / `-` Markdown.  Unit 2.
 * `charmi doc` stops on a syntax error in the package (D-2082 says a package that does not type-check still gets
   docs, which holds; a syntax error stops it).  Unit 2: document the modules that parse, warn for the others.
+## 12e workspaces (D-2034..D-2037) left open (2026-11-11)
+
+- **Prune a workspace lock**: a member's resolution keeps the lock entries it did not reach (D-2035), so an entry no
+  member needs stays until a whole-workspace resolve; 12g's MVS resolves every member in one pass and should write
+  the exact union (owner: 12g).
+- **One compile of a shared dependency**: two members that use one path dependency each compile it inside their own
+  whole-program compile (12a caches whole compiles); per-module entries are 12b's (owner: 12b).
+- **`charmi fetch` / `update` at a virtual root** resolve only the root manifest (no dependencies), so they do not
+  refresh the members' entries; with 12g's whole-workspace resolve they should resolve every member (owner: 12g).
+- **`check` of a library member** is skipped by `build` / `check` of several members (it needs an entry module);
+  `charmi check` of a library should check its modules as `test --no-run` does (owner: 12i's test additions).
+- **The language server** finds a member's lock through project.lock_dir; go-to-definition across members works as
+  for any path dependency, but there is no test of it yet (owner: 12e follow-up).
+
+- **Review findings left (2026-11-11)**: fixed in bugs-12en: (a) `-p` from another member printed absolute paths
+  (find_manifest now spells a manifest beside or above the working directory with `..`); (b) the build cache's key
+  depended on the invoking directory (the entry path is keyed absolute, the working directory only when a relative
+  `-I` / `--stdlib` / ... exists, and the input log records relative paths absolute); (c) `--profile nope` in a member
+  names the root's file; (d) the ignored-profile note has a span; (f) `clean -p LIB` says "Clean LIB (nothing
+  built)".  Still open: (e) a symlinked member directory is a member from the root but on its own from inside
+  (find_workspace walks the real path; design: which spelling wins); (g) D004 / D008 for members have no span on the
+  `members` line (the TOML tree keeps no spans of array items; owner: 12g's manifest rewrite); (h) `charmi new`
+  inside a workspace still writes a member `.gitignore` with `/target/` (harmless, the scaffold text is documented in
+  `charmi help new`; no owner); (i) `--exclude` without `--workspace` is accepted (documented: it implies
+  `--workspace`; not a bug).
+- 12n (D-2098), the language server parses the `toolchain` key (a malformed one is D004) but does not warn once in its log when it differs from the server's compiler: the server has no log line for manifest-level notices yet.  Repro: pin another hash, open the package in an editor, see nothing.  Low value (the build says it).
+- 12n ergonomics review (D-2098), fixed in bugs-12en: a root charmi.toml that is not valid TOML is reported from a
+  member as from the root; a `toolchain` in a member's `[package]` is a note; `--error-format=short` makes the
+  mismatch warning one line; `toolchain pin` twice says "(unchanged)".  `-q` stays as it is (status lines only, as
+  for every other warning; not a bug).  Open: (12) no way to find the commit of a hash (a feature: needs a hash to
+  commit index, owner: the release/seed tooling); the language server does not warn once in its log about a different
+  compiler (no manifest-level log notice exists in the server yet)

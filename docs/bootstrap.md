@@ -71,6 +71,11 @@ charmi test && charmi build -O2            # before: $CHARMC test src/main.charm
 The binary finds the standard library through the link (its real path has `std/` above it), so neither `--stdlib`
 nor `CHARMI_STDLIB` is needed.
 
+A project that pins its compiler (`charmi toolchain pin`, `toolchain = "HASH"` in its charmi.toml, D-2098) says which
+build it wants by the 12 hex digits `charmi --version` prints after `charmc`.  Today the way to get that build is to
+check out the commit of this repository it was built from (or the chain link tag whose binary prints it) and run the
+command above; installing a toolchain by itself is future work (docs/future.md).
+
 ## What makes the stages identical
 
 * The same source tree (`charmc/`, `std/`) and the same static LLVM.
