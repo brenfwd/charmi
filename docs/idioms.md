@@ -151,13 +151,11 @@ pub fn node(self: &Self, id: NodeId) Abort!&Node {
 const Abort = enum { @from(AllocError, None) Internal, StackExhausted }
 
 const Ast = linear struct {
-    nodes: List(Node),
-
-    pub fn node(self: &Self, id: NodeId) ?&Node { self.nodes.get(id as usize) }
+    nodes: Arena(Node, NodeId),   // D5: the arena's `get(id)` is the accessor
 }
 
-let f = *c.func(fid)?
-match ast.node(id)?.kind {
+let f = *c.functions.get(fid)?
+match ast.nodes.get(id)?.kind {
     .Lit(v) => Ok(v),
     .Add(a, b) => Ok(eval(ast, a)? +% eval(ast, b)?),
     .Neg(a) => Ok(0 -% eval(ast, a)?),
@@ -688,19 +686,25 @@ Keep a named constructor only when it computes something or enforces an invarian
 *Why:* `proto(a, b, c, d)` with four `TypeId`s can be called with two swapped, silently; the literal names every
 field.
 
-### D4. `?Id` for an absent id; a sentinel only in packed tables
+### D4. `?Id` for an absent id, never a sentinel
 
-*Look for:* `const NONE: u32 = 4294967295` sentinels (579 `== NONE` / `!= NONE` tests in charmc), with a doc
+*Look for:* `const NONE: u32 = 4294967295` sentinels (482 `== NONE` / `!= NONE` tests in charmc), with a doc
 comment saying "(`cir.NONE`: none)" (borrow.charmi:65 `origin: u32`).
 
-*Write:* `origin: ?u32`.  The compiler then forces every reader to handle the absent case.  A sentinel is
-acceptable inside a large, packed table where the extra tag would cost real memory, behind accessors that return
-`?Id`.
+*Write:* give the id type a niche (D5) and store `origin: ?LoanId`.  The niche makes `?LoanId` exactly as big as
+the sentinel was (D-1711), so even a large, packed table has no reason to keep one.  The compiler then forces every
+reader to handle the absent case.
 
 ```charmi
-const Loan = struct { id: u32, origin: ?u32 }
+// before
+const NONE: u32 = 4294967295
+const Loan = struct { id: u32, origin: u32 }   // `NONE`: no origin
+fn owned_by(l: &Loan, t: u32) bool { l.origin != NONE and l.origin == t }
 
-fn owned_by(l: &Loan, t: u32) bool { l.origin == Some(t) }
+// after
+const LoanId = distinct(.niche = u32.MAX) u32
+const Loan = struct { id: LoanId, origin: ?LoanId }   // 8 bytes, as before
+fn owned_by(l: &Loan, t: LoanId) bool { l.origin == Some(t) }
 ```
 
 *Why:* a forgotten `!= NONE` test is a silent wrong answer (an index of 4294967295 falls through to some
@@ -710,12 +714,25 @@ fallback); a forgotten `None` arm is a compile error.
 
 *Look for:* references or slices stored in long-lived records (L5); one id type used for two arenas.
 
-*Write:* `pub const FnId = u32` per arena (charmc/src/ids.charmi, D-660), the arena's accessor taking that id (E4),
-and conversion from a `usize` length to an id in one place (`u32.try_from(xs.len())`, at the push).
+*Write:* one distinct id type per arena with a niche, and the arena as `Arena(T, Id)` (D-1710, D-1713): `push`
+mints the id, `get(id)` needs no `as usize`, and passing a `TypeId` where a `FnId` is expected is a type error.
 
-*Awkward today:* charmc's ids are still `u32` aliases, so `FnId` and `TypeId` can be mixed up silently.  Since
-phase 11k the language has the fix -- `pub const FnId = distinct u32` keeps `==`, `<` and `Map` keys and makes a
-`TypeId` argument T057 (D-1700) -- and 11l migrates charmc's ids to it (rewrite this rule then).
+```charmi
+// before (charmc/src/cir.charmi:851, ast.charmi:1266)
+pub const FnId = u32
+pub fn func(self: &Self, f: FnId) ?&Function { self.functions.get(f as usize) }
+let id = u32.try_from(self.functions.len()) ?? return Err(Abort.Internal)
+self.functions.push(f)?
+
+// after
+pub const FnId = distinct(.niche = u32.MAX) u32
+functions: Arena(Function, FnId),
+let id = self.functions.push(f)?          // the accessor is gone: `c.functions.get(fid)?`
+```
+
+Keep ids comparison-only (a niche type has no arithmetic, T059); when an id must be computed, compute on
+`id.raw()` and come back with `FnId.try_from(x)`.  charmc itself still uses `u32` aliases until its migration
+lane (D-1714).
 
 ### D6. Carry bounds in `Range` types instead of re-checking
 
@@ -1207,8 +1224,8 @@ iteration; pass it down as `&mut List(T)`.
 
 ### P3. Borrow records out of arenas instead of copying them
 
-See L2: `*(c.func(fid) ?? ..)` copies the whole record; `let f = c.func(fid)?` (an `&CFunction`) does not, as long as
-`c` is not modified while `f` is in use.
+See L2: `*(c.functions.get(fid) ?? ..)` copies the whole record; `let f = c.functions.get(fid)?` (an `&CFunction`
+from an `Arena`, D5) does not, as long as `c` is not modified while `f` is in use.
 
 ### P4. Bound recursion by the data, or use a work list
 
@@ -1280,8 +1297,8 @@ only for loop indexes and the parameters of tiny closures.
 | D1 | closed set of kinds = enum with payloads | |
 | D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |
 | D3 | struct literals, not positional constructors | |
-| D4 | `?Id`, not `NONE` sentinels; `l.origin == Some(t)` | |
-| D5 | one id alias per arena | #12 typed ids |
+| D4 | `?Id` (a niche id), not `NONE` sentinels; `l.origin == Some(t)` | |
+| D5 | one niche id type per arena: `Arena(T, Id)` | |
 | D6 | `Range` types carry bounds | |
 | D7 | methods on small types | |
 | D8 | pass the narrowest state | |

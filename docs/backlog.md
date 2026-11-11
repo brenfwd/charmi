@@ -343,13 +343,20 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
 **`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
-- `NodeId.MAX` / `MIN` on a distinct int: today the base's constant arrives as an untyped `comptime_int` (T004 "does
-  not fit in `i32`" without context).  Decide: `NodeId.MAX` typed `NodeId`, or T058 with help `u32.MAX`.  (11l owns
-  ids and `.niche`, so it settles this.)
-- An index with a distinct `usize` is T001 even for `.all`; `xs[i.raw()]` works.  11l's `Arena(T, Id)` is the
-  intended way to index by id; until then document `list.get(id.raw() as usize)`.
-- `usize` to an id takes two steps (`NodeId.from(u32.try_from(len)?)`).  A `NodeId.try_from(x)` that converts any
-  integer and wraps would be the arena-push spelling; 11l.
+- `NodeId.MAX` / `MIN` on a distinct int: the base's constant arrives as an untyped `comptime_int` (T004 "does
+  not fit in `i32`" without context).  11l kept that (D-1713 (5)): on a niche type `NodeId.MAX` is usually the niche,
+  and using it as a `NodeId` is T059; a typed `NodeId.MAX` (the largest valid id) is still open.
+- An index with a distinct `usize` is T001 even for `.all`; `xs[i.raw()]` works.  Done for ids by 11l:
+  `Arena(T, Id).get(id)` (D-1713).
+- Done (11l, D-1712): `NodeId.try_from(x)` converts any integer in one step (`None` out of range or at the niche).
+- `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
+  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`); it should be false for a niche-0 type (needs a
+  reflection member for the niche).  The range analysis ignores niches (a precision loss, not a hole).  (D-1715)
+- T014 "type `?&Node` has no fields" after `arena.get(id).field` gives no help; it should suggest `?` (with
+  `@from(None)`) or `?? return Err(..)`.  A linear local without `defer` gives one L001 per scope exit (21 in one
+  program); collapse to one at the declaration.  (11l ergonomics review, D-1715)
+- `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
+  needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 - `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
   it to the base automatically, so it waits for them.
 
