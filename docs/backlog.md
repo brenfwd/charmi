@@ -480,3 +480,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
+
+### Allocate-like and `Shared(T)` follow-ups (phase 11t, 2026-11-11; D-1790..D-1792)
+
+- A user `linear struct` is never `Sync` (D-350: only std overrides), so `Shared(MyStruct)` cannot cross threads;
+  share std containers / `String` / free types, or `Shared` per field.  A user-declarable "immutable through `&`"
+  marker (or `Sync` derived for linear structs of `Sync` parts with no raw pointers or fds) would lift it; it needs
+  a design (sockets are linear structs of an `i32` whose `&self` methods do I/O).
+- `Shared(&T)` cannot be made: `new` / `try_new` are B004 inside std (the result would borrow `alloc` and `x`),
+  reported at std/sync.charmi, not at the call.  `Shared(T)` is for owned values; a user-facing message would need
+  the B004 report to move to the call of a std function.
+- Migration (phase B, next wave, no seed needed: the API is plain std): charmc's `heap.page()` scratch containers
+  that have an allocator in reach (charmc study 3.10: 395 sites), std's 30, the 79 `List(u8).init(out.alloc)`-like
+  sites to `new_like()` where the receiver has the same type, and examples/minecraft broadcasts (`to_viewers`,
+  chunk sends) encoded once into a `Shared(List(u8))`, with tests/minecraft/test_load.py RSS before/after.
