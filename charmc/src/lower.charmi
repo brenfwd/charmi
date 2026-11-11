@@ -78,7 +78,7 @@ pub const Ctx = linear struct {
     /// names, rendered by `fix_referents` once every function is lowered.
     pub referents: List((cir.FnId, u32, Place)),
     /// `HErrWiden` id -> the `HMatch` built for it (`widen_all`).
-    pub widened: Map(u32, u32),
+    pub widened: Map(hir.ExprId, ?hir.ExprId),
     /// The text (diagnostics pool) of each source file, by file id: what
     /// `span_text` quotes in a P005 / P008 message.
     pub file_texts: List(Text),
@@ -94,7 +94,7 @@ pub const Ctx = linear struct {
             vtables: List(?cir.VTableId).init(heap.page()),
             vtable_list: List(cir.VTableId).init(heap.page()),
             referents: List((cir.FnId, u32, Place)).init(heap.page()),
-            widened: Map(u32, u32).init(heap.page()),
+            widened: Map(hir.ExprId, ?hir.ExprId).init(heap.page()),
             file_texts: List(Text).init(heap.page()),
         }
     }
@@ -109,7 +109,7 @@ pub const Ctx = linear struct {
             vtables: List(?cir.VTableId).init(h.alloc),
             vtable_list: List(cir.VTableId).init(h.alloc),
             referents: List((cir.FnId, u32, Place)).init(h.alloc),
-            widened: Map(u32, u32).init(h.alloc),
+            widened: Map(hir.ExprId, ?hir.ExprId).init(h.alloc),
             file_texts: List(Text).init(h.alloc),
         }
         errdefer c.deinit()
@@ -193,7 +193,7 @@ pub fn ctx_vtable(
     let method_names = copy_texts(c, h, hp, t.method_names)?
     let cstart = u32.try_from(c.consts.len())?
     var consts_n: u32 = 0
-    for he in h.ids_of(t.consts) {
+    for he in h.exprs_of(t.consts) {
         // The constants must be contiguous in `Cir.consts`; table_const
         // adds exactly one each.
         let _ = table_const(ctx, h, hp, c, he)?
@@ -623,9 +623,9 @@ fn is_pure_walk(h: &Hir, hp: &Pool, root: hir.ExprId, work: &mut List(hir.ExprId
     while true {
         let id = work.pop() ?? break
         let e = h.expr(id) ?? return false
-        var push_one: u32 = NONE
-        var push_run: ?hir.IdRun = None
-        var second: u32 = NONE
+        var push_one: ?hir.ExprId = None
+        var push_run: ?hir.ExprRun = None
+        var second: ?hir.ExprId = None
         match &e.kind {
             HExprKind.IntLit(_) => {},
             HExprKind.BoolLit(_) => {},
@@ -665,14 +665,14 @@ fn is_pure_walk(h: &Hir, hp: &Pool, root: hir.ExprId, work: &mut List(hir.ExprId
             },
             _ => return false,
         }
-        if push_one != NONE and work.push(push_one) is Err(_) {
-            return false
+        if push_one is Some(x) {
+            if work.push(x) is Err(_) { return false }
         }
-        if second != NONE and work.push(second) is Err(_) {
-            return false
+        if second is Some(x) {
+            if work.push(x) is Err(_) { return false }
         }
         match push_run {
-            Some(r) => for x in h.ids_of(r) {
+            Some(r) => for x in h.exprs_of(r) {
                 if work.push(x) is Err(_) {
                     return false
                 }
@@ -723,15 +723,15 @@ pub fn has_dyn_index(h: &Hir, ts: &Types, e: hir.ExprId) bool {
     false
 }
 
-pub fn expr_children(h: &Hir, e: hir.ExprId, out: &mut List(u32)) Abort!void {
+pub fn expr_children(h: &Hir, e: hir.ExprId, out: &mut List(hir.ExprId)) Abort!void {
     hir.expr_children(h, e, out)
 }
 
 /// `e` contains a `return` / `break` / `continue` (an explicit work stack).
 pub fn may_exit(h: &Hir, e: hir.ExprId) Abort!bool {
-    var work = List(u32).init(h.alloc)
+    var work = List(hir.ExprId).init(h.alloc)
     defer work.deinit()
-    var kids = List(u32).init(h.alloc)
+    var kids = List(hir.ExprId).init(h.alloc)
     defer kids.deinit()
     work.push(e)?
     var found = false
@@ -1761,7 +1761,7 @@ pub fn lower_errdeferred(
     let hir.HStmtKind.ErrDefer(d) = st.kind else { return Err(LOWER_ERROR) }
     var places = List(Place).init(h.alloc)
     errdefer places.deinit()
-    for n in h.ids_of(d.named) {
+    for n in h.exprs_of(d.named) {
         places.push(lower_place(fl, h, hp, ts, c, n, false)?)?
     }
     let pr = c.add_places(places.as_slice())?
@@ -2149,8 +2149,7 @@ pub fn lower_operand(
         HExprKind.MakeEnum(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.ErrorName(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.ErrWiden(_) => {
-            let m = *fl.ctx.widened.get(&e)?
-            if m == NONE { return Err(LOWER_ERROR) }
+            let m = (*fl.ctx.widened.get(&e)?) ?? return Err(LOWER_ERROR)
             lower_match(fl, h, hp, ts, c, m)
         },
         HExprKind.Match(_) => lower_match(fl, h, hp, ts, c, e),
@@ -2230,7 +2229,7 @@ fn lower_opaque_children(
 ) Abort!Operand {
     if not fl.ctx.check_only { return Err(LOWER_ERROR) }
     let x = hx(h, e)?
-    var kids = List(u32).init(h.alloc)
+    var kids = List(hir.ExprId).init(h.alloc)
     errdefer kids.deinit()
     expr_children(h, e, &mut kids)?
     for k in kids.as_slice() {
@@ -2441,7 +2440,7 @@ pub fn lower_rvalue(
                 hp,
                 ts,
                 c,
-                h.ids_of(sl.fields),
+                h.exprs_of(sl.fields),
                 None,
                 &[],
                 true,
@@ -2460,7 +2459,7 @@ pub fn lower_rvalue(
                 hp,
                 ts,
                 c,
-                h.ids_of(t.elems),
+                h.exprs_of(t.elems),
                 None,
                 &[],
                 true,
@@ -2477,7 +2476,7 @@ pub fn lower_rvalue(
                 hp,
                 ts,
                 c,
-                h.ids_of(t.elems),
+                h.exprs_of(t.elems),
                 None,
                 &[],
                 true,
@@ -3858,7 +3857,7 @@ pub fn lower_call(
     defer pending.deinit()
     var ops = List(Operand).init(h.alloc)
     defer ops.deinit()
-    let args = h.ids_of(call.args)
+    let args = h.exprs_of(call.args)
     let once = match cal {
         cir.Callee.Fn(f) => c.func(f)?.callable_once,
         _ => false,
@@ -3928,7 +3927,7 @@ pub fn lower_call_indirect(
     var exprs = List(hir.ExprId).init(h.alloc)
     defer exprs.deinit()
     exprs.push(ci.callee)?
-    exprs.extend_from_slice(h.ids_of(ci.args))?
+    exprs.extend_from_slice(h.exprs_of(ci.args))?
     var pending = Pending.init()
     defer pending.deinit()
     var ops = List(Operand).init(h.alloc)
@@ -4070,7 +4069,7 @@ pub fn lower_call_view(
     defer pending.deinit()
     var ops = List(Operand).init(h.alloc)
     defer ops.deinit()
-    let args = h.ids_of(cv.args)
+    let args = h.exprs_of(cv.args)
     var recv = Operand.Const(0)
     if cv.consumes {
         let vs = [cv.view]
@@ -4148,7 +4147,7 @@ pub fn lower_intrinsic(
     defer pending.deinit()
     var ops = List(Operand).init(h.alloc)
     defer ops.deinit()
-    lower_args(fl, h, hp, ts, c, h.ids_of(ic.args), None, &[], true, &mut pending, false, &mut ops)?
+    lower_args(fl, h, hp, ts, c, h.exprs_of(ic.args), None, &[], true, &mut pending, false, &mut ops)?
     var dead = false
     for op in ops.as_slice() {
         if op_ty(fl, c, ts, op)? == types.NEVER { dead = true }
@@ -5447,7 +5446,7 @@ pub fn lower_int_op(
     errdefer pending.deinit()
     var ops = List(Operand).init(h.alloc)
     errdefer ops.deinit()
-    let args = h.ids_of(io.args)
+    let args = h.exprs_of(io.args)
     lower_args(fl, h, hp, ts, c, args, None, &[], false, &mut pending, false, &mut ops)?
     var vals = List(Operand).init(h.alloc)
     defer vals.deinit()
@@ -5996,7 +5995,7 @@ pub fn lower_unrolled(
     let start = fl.b.new_block()?
     goto(fl, start, kw)?
     fl.b.switch_to(start)
-    let blocks = h.ids_of(u.blocks)
+    let blocks = h.exprs_of(u.blocks)
     let labels = h.texts_of(u.labels)
     var k: usize = 0
     while k < blocks.len {
@@ -6111,7 +6110,7 @@ pub fn widen_match(
     ds: &mut Diagnostics,
     e: hir.ExprId,
     check_only: bool,
-) Abort!u32 {
+) Abort!?hir.ExprId {
     let x = *h.expr(e)?
     let inner = match x.kind {
         HExprKind.ErrWiden(w) => w.expr,
@@ -6122,7 +6121,7 @@ pub fn widen_match(
     let dst = x.ty
     let (src_args, dst_args) = match (ts.enum_of(src), ts.enum_of(dst)) {
         (Some(a), Some(b)) => (a.args, b.args),
-        _ => return Ok(NONE),
+        _ => return Ok(None),
     }
     var arms = List(u32).init(h.alloc)
     defer arms.deinit()
@@ -6174,7 +6173,7 @@ pub fn widen_match(
             }
             let body = widened_variant(h, ts, span, dst, ts.text(vname), payload, pr, check_only)?
                 ?? {
-                    return Ok(NONE)
+                    return Ok(None)
                 }
             arms.push(arm(h, pat, body, span)?)?
             k = k +% 1
@@ -6182,22 +6181,23 @@ pub fn widen_match(
     }
     let r = h.run(arms.as_slice())?
     arms.deinit()
-    h.add_expr(dst, span, HExprKind.Match(hir.HMatch {
+    let m = h.add_expr(dst, span, HExprKind.Match(hir.HMatch {
         scrutinee: inner,
         arms: r,
         match_span: span,
         ref_mode: diagnostics.EMPTY
-    }))
+    }))?
+    Ok(Some(m))
 }
 
 /// Builds the `match` of every `HErrWiden` of `h` (including those the
-/// built matches contain) into `out` (ErrWiden id -> HMatch id or NONE).
+/// built matches contain) into `out` (ErrWiden id -> HMatch id or None).
 pub fn widen_all(
     h: &mut Hir,
     ts: &Types,
     ds: &mut Diagnostics,
     check_only: bool,
-    out: &mut Map(u32, u32),
+    out: &mut Map(hir.ExprId, ?hir.ExprId),
 ) Abort!void {
     var k: usize = 0
     while k < h.widens.len() {
@@ -6221,11 +6221,11 @@ fn widen_body(
     ts: &Types,
     ds: &mut Diagnostics,
     root: hir.ExprId,
-    out: &mut Map(u32, u32),
+    out: &mut Map(hir.ExprId, ?hir.ExprId),
 ) Abort!void {
-    var work = List(u32).init(h.alloc)
+    var work = List(hir.ExprId).init(h.alloc)
     defer work.deinit()
-    var found = List(u32).init(h.alloc)
+    var found = List(hir.ExprId).init(h.alloc)
     defer found.deinit()
     work.push(root)?
     while work.pop() is Some(id) {
@@ -6296,7 +6296,7 @@ pub fn lower_vector(
         let hir.VectorExtra.Lanes(run) = v.extra else { return Err(LOWER_ERROR) }
         var lanes = List(cir.Const).init(h.alloc)
         errdefer lanes.deinit()
-        for le in h.ids_of(run) {
+        for le in h.typed_ids(hir.ExprId, run) {
             let lx = hx(h, le)?
             let val = match lx.kind {
                 HExprKind.IntLit(l) => cir.ConstValue.Int(int_value(l.value)),
@@ -6319,7 +6319,7 @@ pub fn lower_vector(
         )?
         return Ok(Operand.Const(k))
     }
-    let args = h.ids_of(v.args)
+    let args = h.exprs_of(v.args)
     var ptys = List(TypeId).init(h.alloc)
     errdefer ptys.deinit()
     var has = false
@@ -6581,7 +6581,7 @@ pub fn lower_quote_parts(
             },
             hir.HQuotePart.Group(g) => lower_quote_parts(fl, h, hp, ts, c, g.parts)?,
             hir.HQuotePart.Repeat(r) => {
-                for d in h.ids_of(r.drivers) {
+                for d in h.exprs_of(r.drivers) {
                     let v = lower_operand(fl, h, hp, ts, c, d)?
                     let sp = (hx(h, d)?).span
                     discard_if_value(fl, c, ts, v, Some(sp))?
@@ -6628,7 +6628,7 @@ pub fn lower_opaque(
     let HExprKind.Opaque(o) = x.kind else { return Err(LOWER_ERROR) }
     var ops = List(Operand).init(h.alloc)
     errdefer ops.deinit()
-    for r in h.ids_of(o.reads) {
+    for r in h.exprs_of(o.reads) {
         let rs = (hx(h, r)?).span
         if hir.is_place(h, ts, r) {
             let p = lower_place(fl, h, hp, ts, c, r, false)?
@@ -6638,7 +6638,7 @@ pub fn lower_opaque(
             ops.push(stabilize(fl, c, ts, v, Some(rs))?)?
         }
     }
-    for m in h.ids_of(o.moves) {
+    for m in h.exprs_of(o.moves) {
         let ms = (hx(h, m)?).span
         let v = lower_operand(fl, h, hp, ts, c, m)?
         ops.push(stabilize(fl, c, ts, v, Some(ms))?)?
@@ -6706,7 +6706,7 @@ pub fn lower_comptime_builtin(
     let ends = name == "compile_error"
     if not fl.ctx.check_only { return Err(LOWER_ERROR) }
     if not ends {
-        for a in h.ids_of(b.args) {
+        for a in h.exprs_of(b.args) {
             let v = lower_operand(fl, h, hp, ts, c, a)?
             let sp = (hx(h, a)?).span
             discard_if_value(fl, c, ts, v, Some(sp))?
