@@ -28,7 +28,7 @@
 | `Drop` | none: `defer x.deinit()` right after creating it (skipped where `x` is returned or moved on) |
 | `x as u8` (truncating) | `as` widens only (T012); `x.truncate(u8)`; `u8.try_from(x)` gives `?u8` |
 | `wrapping_add` | `a +% b` (also `-%`, `*%`) |
-| `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`; no inference (T002) |
+| `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`, or `f(x)` when a later parameter is `T`/`&T`/`[]T`/`*T` and the argument has a type (T065 if two disagree or only literals) |
 | `println!` | `fmt("{}\n", a).write_to(dyn io.Writer(&mut out))?` |
 | `macro_rules!` | comptime fn over `Tokens`/`Ast(K)` with `quote { $x }` |
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |

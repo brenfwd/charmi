@@ -145,16 +145,15 @@ class FixerTests(unittest.TestCase):
             "}\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_closure_type_help_names_d351(self):
+    def test_closure_type_inferred_from_any_argument(self):
+        # D-1833 widened D-351: `F` follows from any argument of type `F`, not only a closure literal.
         r = self.check(
             "fn apply(comptime F: type, x: u32, f: F) u32 { f(x) }\n"
             "pub fn main() i32 {\n"
             "    let f = fn || (v: u32) u32 { v }\n"
             "    apply(3, f).truncate(i32)\n"
             "}\n")
-        out = r.stdout + r.stderr
-        self.assertIn("error[T002]", out)
-        self.assertIn("only when that argument is a closure literal, decisions D-351", out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_recursive_send_is_greatest_fixpoint(self):
         # Mutually recursive std overrides resolve to the greatest fixpoint

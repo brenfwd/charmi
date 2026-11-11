@@ -233,49 +233,66 @@ fn rest_index(ck: &Checker, params: []NodeId) i64 {
     -1
 }
 
-/// The index of the first run-time parameter after `i` whose whole type is
-/// the comptime parameter `params[i]` (D-351), else -1.
-pub fn closure_param_of(ck: &mut Checker, params: []NodeId, i: usize) i64 {
-    let p = match params.get(i) {
-        Some(pn) => param_at(ck, *pn),
+/// How a run-time parameter's type names a comptime type parameter `T` that a call may leave out (D-351, D-1833):
+/// `T` itself, `&T` / `&mut T`, `[]T` / `[]mut T`, or `*T` / `*mut T`.  The argument's type gives `T` by the same shape.
+pub const Shape = enum { Whole, Ref, Slice, Ptr }
+
+/// One run-time parameter that gives a left-out `T`: its index and how its type names `T`.
+pub const Source = struct {
+    pub param: usize,
+    pub shape: Shape,
+}
+
+/// How the type expression `ty` names the type parameter `name`, None when it does not in one of the `Shape`s.
+fn shape_of(ck: &Checker, ty: NodeId, name: ast.Sym) ?Shape {
+    if name_of(ck, ty) is Some(s) and s.i == name.i { return Some(Shape.Whole) }
+    let n = ck.ast.get(unparen(ck, ty))?
+    let (inner, shape) = match n.kind {
+        Kind.Unary(u) => match u.op {
+            ast.Op.Ref | ast.Op.RefMut => (u.operand, Shape.Ref),
+            _ => return None,
+        },
+        Kind.SliceType(st) => (st.elem, Shape.Slice),
+        Kind.PtrType(pt) => (pt.pointee, Shape.Ptr),
+        _ => return None,
+    }
+    match name_of(ck, inner) {
+        Some(s) => if s.i == name.i { Some(shape) } else { None },
         None => None,
     }
-    let name = match p {
-        Some(x) => x.name,
-        None => return -1,
+}
+
+/// The run-time parameters after `i` whose types name the comptime parameter `params[i]` in a `Shape`, into `out`.
+pub fn sources_of(ck: &Checker, params: []NodeId, i: usize, out: &mut List(Source)) Abort!void {
+    out.clear()
+    let name = match params.get(i) {
+        Some(pn) => (param_at(ck, *pn) ?? return Ok()).name,
+        None => return Ok(),
     }
     var j = i +% 1
     while j < params.len {
         let q = param_at(ck, *(params.get(j) ?? break))
-        if q is Some(x) and not x.is_comptime and name_of(ck, x.ty) is Some(s) and s.i == name.i {
-            return j.truncate(i64)
+        if q is Some(x) and not x.is_comptime and shape_of(ck, x.ty, name) is Some(sh) {
+            oom(out.push(Source { param: j, shape: sh }))?
         }
         j = j +% 1
     }
-    -1
+    Ok()
 }
 
-/// The closure literal passed for the parameter typed by the left-out
-/// `params[i]` (D-351), None when that argument is no closure.
-pub fn closure_arg_of(ck: &mut Checker, params: []NodeId, i: usize, argmap: []?NodeId) ?NodeId {
-    let j = closure_param_of(ck, params, i)
-    if j < 0 or j >= argmap.len.truncate(i64) { return None }
-    let a = (*(argmap.get(j.truncate(usize)) ?? return None))?
-    match ck.ast.get(unparen(ck, a)) {
-        Some(n) => match n.kind {
-            Kind.Closure(_) => Some(a),
-            _ => None,
-        },
-        None => None,
-    }
+fn has_source(ck: &Checker, params: []NodeId, i: usize) Abort!bool {
+    var srcs = List(Source).init(ck.alloc)
+    errdefer srcs.deinit()
+    sources_of(ck, params, i, &mut srcs)?
+    let found = srcs.len() > 0
+    srcs.deinit()
+    Ok(found)
 }
 
-/// D-351: a `comptime F: type` parameter used as the whole type of a later
-/// run-time parameter may be left out of a call when that argument is a
-/// closure literal.  The argument of each parameter (None for a receiver
-/// or such a left-out `F`) into `out`; false when the call leaves out
-/// nothing (or something else: T002 as before).
-pub fn closure_type_args(
+/// D-351, D-1833: a `comptime T: type` parameter that a later run-time parameter's type names in a `Shape` may be left
+/// out of a call: a call leaves out all such parameters or none.  The argument of each parameter (None for a receiver
+/// or a left-out `T`) into `out`; false when the call leaves out nothing (or something else: T002 as before).
+pub fn inferred_type_args(
     ck: &mut Checker,
     d: ast.FnDecl,
     n_pre: usize,
@@ -285,12 +302,12 @@ pub fn closure_type_args(
     var params = List(NodeId).init(ck.alloc)
     errdefer params.deinit()
     oom(params.extend_from_slice(ck.ast.list(d.params)))?
-    let r = closure_type_args_in(ck, params.as_slice(), n_pre, args, out)
+    let r = inferred_type_args_in(ck, params.as_slice(), n_pre, args, out)
     params.deinit()
     r
 }
 
-fn closure_type_args_in(
+fn inferred_type_args_in(
     ck: &mut Checker,
     params: []NodeId,
     n_pre: usize,
@@ -309,7 +326,7 @@ fn closure_type_args_in(
             Some(s) => mem.eql(u8, ck.ast.names.get(s), "type"),
             None => false,
         }
-        if p.is_comptime and is_type and closure_param_of(ck, params, i) >= 0 {
+        if p.is_comptime and is_type and has_source(ck, params, i)? {
             oom(omit.push(i))?
         }
         i = i +% 1
@@ -333,12 +350,6 @@ fn closure_type_args_in(
             k = k +% 1
         }
         i = i +% 1
-    }
-    for j in omit.as_slice() {  // ascending already (D-605)
-        if closure_arg_of(ck, params, j, out.as_slice()).is_none() {
-            omit.deinit()
-            return Ok(false)
-        }
     }
     omit.deinit()
     Ok(true)
