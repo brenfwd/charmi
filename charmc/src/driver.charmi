@@ -207,14 +207,14 @@ fn compile_cached(
     start_phases(env, &mut res)?
     let c0 = ds.log.counts
     if buildstore.replay(env, ds, path, opts, tests)? is Some(b) {
-        ds.count_cache(0)
+        ds.count(diagnostics.BUILD_HITS)
         flush_phases(env, &mut res, ds, &c0)?
         res.deinit()
         return Ok(b)
     }
     var key = List(u8).init(heap.page())
     errdefer key.deinit()
-    if buildstore.begin(env, ds, path, opts, &mut key)? { ds.count_cache(1) }
+    if buildstore.begin(env, ds, path, opts, &mut key)? { ds.count(diagnostics.BUILD_MISSES) }
     let start = ds.len()
     let r = compile_miss(env, path, opts, ds, dump_out, tests, &mut res)
     let compiled: ?bool = match r {
@@ -232,11 +232,16 @@ fn compile_cached(
 
 // The `CHARMI_PHASE_TIMES` line of a compile through the build cache: its
 // stages and its cache counters (this compile's, from `c0` on).
-fn flush_phases(env: &Env, res: &mut Result, ds: &mut Diagnostics, c0: &[4]u32) Abort!void {
+fn flush_phases(
+    env: &Env,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+    c0: &[diagnostics.COUNTERS]u32,
+) Abort!void {
     match &mut res.phases {
         Some(ph) => {
             var k: usize = 0
-            while k < 4 {
+            while k < diagnostics.COUNTERS {
                 let n = ds.log.counts[k] -% c0[k]
                 if n > 0 { phases.count(ph, diagnostics.COUNTER_NAMES[k], n as i64)? }
                 k = k +% 1
@@ -445,6 +450,7 @@ pub fn parse_into(
 ) Abort!?NodeId {
     let alloc = ds.alloc()
     let before = ds.error_count()
+    let started = env.clock().now()
     let toks = lexer.lex(ds, tk, file)?
     let limit = parser.nesting_limit(env.vars().get("CHARMI_MAX_NESTING"))
     let owned = mem.replace(Diagnostics, ds, Diagnostics.init(alloc))
@@ -456,6 +462,7 @@ pub fn parse_into(
     mem.replace(Diagnostics, ds, d2).deinit()
     mem.replace(Ast, a, a2).deinit()
     mem.replace(TokenArena, tk, t2).deinit()
+    ds.count_parse(phases.elapsed_ns(env, started))
     match r {
         Ok(m) => Ok(Some(m)),
         Err(Abort.CompileError) => Ok(None),
@@ -1383,10 +1390,11 @@ pub fn run_stage(
 ) Abort!bool {
     ds.set_stage(diag_stage(name))
     let before = ds.error_count()
+    let parse0 = ds.log.parse_ns
     if res.phases.is_some() { phase_begin(env, res, name)? }
     // `CompileError`: the stage reported its errors and stopped.
     let r = do_stage(env, name, path, opts, res, ds)
-    match &mut res.phases { Some(ph) => phases.end(ph, env)?, None => {} }
+    if res.phases.is_some() { phase_end(env, res, name, ds.log.parse_ns -% parse0)? }
     mark_dependency_diagnostics(res, ds)?
     let done = match r {
         Ok(d) => d,
@@ -1433,20 +1441,42 @@ fn start_phases(env: &Env, res: &mut Result) Abort!void {
     Ok()
 }
 
+/// The `CHARMI_PHASE_TIMES` timer of stage `name`: `stage_<name>`.
+fn stage_timer(name: []u8, key: &mut List(u8)) Abort!void {
+    if key.extend_from_slice("stage_") is Err(_) or key.extend_from_slice(name) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok()
+}
+
 /// Starts the `CHARMI_PHASE_TIMES` timer `stage_<name>`.
 fn phase_begin(env: &Env, res: &mut Result, name: []u8) Abort!void {
     var key = List(u8).init(env.allocator())
-    if key.extend_from_slice("stage_") is Err(_) {
-        key.deinit()
-        return Err(Abort.Internal)
+    let r = match stage_timer(name, &mut key) {
+        Ok(_) => match &mut res.phases {
+            Some(ph) => phases.begin(ph, env, key.as_slice()),
+            None => Ok(),
+        },
+        Err(e) => Err(e),
     }
-    if key.extend_from_slice(name) is Err(_) {
-        key.deinit()
-        return Err(Abort.Internal)
-    }
-    let r = match &mut res.phases {
-        Some(ph) => phases.begin(ph, env, key.as_slice()),
-        None => Ok(),
+    key.deinit()
+    r
+}
+
+/// Stops the timer of stage `name`, whose files took `parse_ns` to lex and
+/// parse: that time is `stage_parse`'s (D-2010: the modules an import
+/// reaches are parsed during `resolve`).
+fn phase_end(env: &Env, res: &mut Result, name: []u8, parse_ns: u64) Abort!void {
+    var key = List(u8).init(env.allocator())
+    let r = match stage_timer(name, &mut key) {
+        Ok(_) => match &mut res.phases {
+            Some(ph) => match phases.end(ph, env) {
+                Ok(_) => phases.move_time(ph, key.as_slice(), "stage_parse", parse_ns),
+                Err(e) => Err(e),
+            },
+            None => Ok(),
+        },
+        Err(e) => Err(e),
     }
     key.deinit()
     r
@@ -3238,7 +3268,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         }
         if key.len() > 0 { buildcache.store_obj(env, key.as_slice(), &out) }
     }
-    if keyed { ds.count_cache(if hit { 2 } else { 3 }) }
+    if keyed { ds.count(if hit { diagnostics.OBJ_HITS } else { diagnostics.OBJ_MISSES }) }
     mem.replace(List(u8), &mut res.obj_key, key).deinit()
     let backend.EmitOut { object, ir, frames, leftover, err_text } = out
     mem.replace(List(u8), &mut res.object, object).deinit()

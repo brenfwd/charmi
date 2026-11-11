@@ -31,6 +31,7 @@ failure.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import shutil
 import subprocess
@@ -752,6 +753,40 @@ class RelocationTests(CacheCase):
             outs.append(r.stdout.decode())
             self.assertEqual(r.stdout.decode(), f"len {len(os.path.join(d, 'src', 'flen.charmi'))}\n", r.show())
         self.assertNotEqual(outs[0], outs[1])
+
+
+class PhaseTimesTests(CacheCase):
+    """`CHARMI_PHASE_TIMES` splits the front end (D-2010): every file lexed and parsed counts in `parsed_files`
+    and its time in `stage_parse`, whichever stage parsed it (an imported module is parsed during `resolve`)."""
+
+    def times(self, args: list[str], extra_env: dict[str, str] | None = None) -> dict:
+        path = os.path.join(self.tmp, "times.jsonl")
+        if os.path.exists(path):
+            os.remove(path)
+        r = self.run_charmc(args, extra_env={"CHARMI_PHASE_TIMES": path, **(extra_env or {})})
+        self.assertEqual(r.status, 0, r.show())
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        return json.loads(lines[0])
+
+    def test_a_lone_file_parses_once(self) -> None:
+        write(os.path.join(self.tmp, "lone.charmi"), "pub fn main() void {}\n")
+        rec = self.times(["check", os.path.join(self.tmp, "lone.charmi"), "--no-cache"])
+        self.assertEqual(rec["counters"].get("parsed_files"), 1, rec)
+        self.assertGreater(rec["stages"]["stage_parse"], 0.0, rec)
+
+    def test_imported_modules_count_as_parse_not_resolve(self) -> None:
+        cold = self.times(["check", "src/main.charmi"])
+        # main, util, helper and the std modules they import
+        self.assertGreater(cold["counters"].get("parsed_files", 0), 3, cold)
+        self.assertEqual(cold["counters"].get("build_misses"), 1, cold)
+        stages = cold["stages"]
+        self.assertGreater(stages["stage_parse"], 0.0, cold)
+        self.assertGreaterEqual(stages["stage_resolve"], 0.0, cold)
+        warm = self.times(["check", "src/main.charmi"])
+        self.assertEqual(warm["counters"].get("build_hits"), 1, warm)
+        self.assertNotIn("parsed_files", warm["counters"], "a hit parses nothing")
 
 
 class CacheCommandTests(CacheCase):
