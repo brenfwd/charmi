@@ -42,7 +42,6 @@ const ADD_USAGE: []u8 =
     \\  dependency) or the repository's (a git one): `import NAME` in your code.
     \\
     \\  --dev              add it to [dev-dependencies] (tests only)
-    \\  --name NAME        the name to import it by, when it is not the repository's
     \\  --tag T, --branch B, --rev COMMIT    the git ref to use
     \\  --package-cache DIR                  the package cache (default: $XDG_CACHE_HOME/charmc/pkg)
     \\
@@ -77,7 +76,7 @@ const CLEAN_USAGE: []u8 =
     \\
 
 // `add`'s options that take a value.
-const ADD_OPTIONS: [6][]u8 = ["--path", "--name", "--tag", "--branch", "--rev", "--package-cache"]
+const ADD_OPTIONS: [5][]u8 = ["--path", "--tag", "--branch", "--rev", "--package-cache"]
 
 fn put(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
 
@@ -239,7 +238,6 @@ const Source = enum { Path, Git }
 const AddReq = struct {
     spec: []u8,
     path: []u8,
-    name: []u8,
     tag: []u8,
     branch: []u8,
     rev: []u8,
@@ -268,7 +266,6 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var req = AddReq {
         spec: "",
         path: "",
-        name: "",
         tag: "",
         branch: "",
         rev: "",
@@ -289,7 +286,6 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
                 let (v, next) = pair
                 if v.len == 0 { return Ok(usage(env, "add", "`", opt, "` needs a value")) }
                 if eq(opt, "--path") { req.path = v }
-                if eq(opt, "--name") { req.name = v }
                 if eq(opt, "--tag") { req.tag = v }
                 if eq(opt, "--branch") { req.branch = v }
                 if eq(opt, "--rev") { req.rev = v }
@@ -334,6 +330,17 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var source = List(u8).init(heap.page())
     defer source.deinit()
     let kind = source_kind(&req)
+    if refs > 0 and (kind as u8) == (Source.Path as u8) {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "`--tag`, `--branch` and `--rev` are for a git dependency, and `",
+                req.spec,
+                "` is a directory",
+            ),
+        )
+    }
     let st = match kind {
         Source.Path => path_entry(
             env,
@@ -348,7 +355,9 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     }
     if st != 0 { return Ok(st) }
     let table = table_of(req.dev)
-    // An entry of that name: the same source is replaced (another ref), another one refused.
+    // An entry of that name: kept as written for the same path, replaced for
+    // the same git URL (another ref), refused for another source.
+    var keep = false
     var listed = List(u8).init(heap.page())
     defer listed.deinit()
     manifest_edit.names(h.text.as_slice(), table, &mut listed)?
@@ -375,36 +384,45 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             put(&mut hp, "to change its source, remove it first: `charmi remove ")?
             put(&mut hp, name.as_slice())?
             if req.dev { put(&mut hp, " --dev")? }
-            put(&mut hp, "`; to add another package under a different name use `--name`")?
+            put(&mut hp, "`")?
             return Ok(refuse(env, m.as_slice(), hp.as_slice()))
+        }
+        keep = match kind {
+            Source.Path => true,
+            Source.Git => false,
         }
     }
     var edited = List(u8).init(heap.page())
     defer edited.deinit()
-    match manifest_edit.upsert(
-        h.text.as_slice(),
-        table,
-        name.as_slice(),
-        value.as_slice(),
-        &mut edited,
-    )? {
-        Edit.Done => {},
-        _ => return Ok(
-            cannot_edit(env, h.manifest.as_slice(), table, name.as_slice(), value.as_slice())?,
-        ),
+    if keep {
+        put(&mut edited, h.text.as_slice())?
+    } else {
+        match manifest_edit.upsert(
+            h.text.as_slice(),
+            table,
+            name.as_slice(),
+            value.as_slice(),
+            &mut edited,
+        )? {
+            Edit.Done => {},
+            _ => return Ok(
+                cannot_edit(env, h.manifest.as_slice(), table, name.as_slice(), value.as_slice())?,
+            ),
+        }
     }
     if not write_back(env, h.manifest.as_slice(), edited.as_slice()) {
         return Ok(refuse(env, "cannot write charmi.toml", "check the file's permissions"))
     }
+    let same = eq(edited.as_slice(), h.text.as_slice())
     var line = List(u8).init(heap.page())
     defer line.deinit()
     put(&mut line, name.as_slice())?
     put(&mut line, " (")?
     put(&mut line, shown.as_slice())?
-    put(&mut line, ") to [")?
+    put(&mut line, if same { ") is already in [" } else { ") to [" })?
     put(&mut line, table)?
     put(&mut line, "]")?
-    status(env, "Adding", line.as_slice())
+    status(env, if same { "Unchanged" } else { "Adding" }, line.as_slice())
     lock_or_restore(env, ds, &h, req.cache, "add")
 }
 
@@ -444,12 +462,13 @@ fn cannot_edit(env: &Env, manifest: []u8, table: []u8, name: []u8, value: []u8) 
     )?
     var hp = List(u8).init(heap.page())
     defer hp.deinit()
-    put(&mut hp, "add the line by hand under [")?
+    put(&mut hp, "add the dependency by hand, in the form the file uses (under [")?
     put(&mut hp, table)?
     put(&mut hp, "]: ")?
     manifest_edit.key_text(name, &mut hp)?
     put(&mut hp, " = ")?
     put(&mut hp, value)?
+    put(&mut hp, ")")?
     Ok(refuse(env, m.as_slice(), hp.as_slice()))
 }
 
@@ -487,8 +506,8 @@ fn strip_git(url: []u8) []u8 {
 fn source_kind(req: &AddReq) Source {
     let s = req.spec
     if req.path.len > 0 { return Source.Path }
-    if req.tag.len > 0 or req.branch.len > 0 or req.rev.len > 0 { return Source.Git }
     if mem.starts_with(u8, s, ".") or mem.starts_with(u8, s, "/") { return Source.Path }
+    if req.tag.len > 0 or req.branch.len > 0 or req.rev.len > 0 { return Source.Git }
     if is_git_spec(s) { return Source.Git }
     Source.Path
 }
@@ -548,7 +567,7 @@ fn path_entry(
             not mem.starts_with(u8, dir, "/") {
             put(
                 &mut hp,
-                "a git dependency is a URL or HOST/OWNER/REPO (`charmi add github.com/OWNER/REPO`); ",
+                "there is no package registry yet: a git dependency is a URL or HOST/OWNER/REPO (`charmi add github.com/OWNER/REPO`); ",
             )?
         }
         put(
@@ -576,12 +595,25 @@ fn path_entry(
             ),
         )
     }
-    if req.name.len > 0 and req.path.len == 0 {
-        put(name, req.name)?
-    } else if req.path.len > 0 {
-        put(name, req.spec)?
-    } else {
-        import_name(pname.as_slice(), name)?
+    import_name(pname.as_slice(), name)?
+    if req.path.len > 0 and not eq(req.spec, name.as_slice()) {
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        put(&mut m, "the package in `")?
+        put(&mut m, dir)?
+        put(&mut m, "` is `")?
+        put(&mut m, name.as_slice())?
+        put(&mut m, "`, not `")?
+        put(&mut m, req.spec)?
+        put(&mut m, "`: a dependency is imported by its package name")?
+        var hp = List(u8).init(heap.page())
+        defer hp.deinit()
+        put(&mut hp, "add it as `charmi add ")?
+        put(&mut hp, dir)?
+        put(&mut hp, "` and write `import ")?
+        put(&mut hp, name.as_slice())?
+        put(&mut hp, "`")?
+        return Ok(refuse(env, m.as_slice(), hp.as_slice()))
     }
     // The path as charmi.toml's directory sees it.
     var real_dep = List(u8).init(heap.page())
@@ -637,13 +669,15 @@ fn git_entry(
         put(source, "https://")?
         put(source, spec)?
     }
-    let u = strip_git(source.as_slice())
-    let base = sub(u, (last_index(u, 47) ?? 0) +% 1, u.len)
-    if req.name.len > 0 { put(name, req.name)? } else { import_name(base, name)? }
+    // The repository into the package cache's mirror (the resolver reuses it).
+    var mirror = List(u8).init(heap.page())
+    defer mirror.deinit()
+    let fst = fetch_mirror(env, req.cache, source.as_slice(), &mut mirror)?
+    if fst != 0 { return Ok(fst) }
     var tag_buf = List(u8).init(heap.page())
     defer tag_buf.deinit()
     if req.tag.len == 0 and req.branch.len == 0 and req.rev.len == 0 {
-        let st = highest_tag(env, source.as_slice(), &mut tag_buf)?
+        let st = highest_tag(env, mirror.as_slice(), source.as_slice(), &mut tag_buf)?
         if st != 0 { return Ok(st) }
     }
     var k: []u8 = "rev"
@@ -657,6 +691,16 @@ fn git_entry(
     } else if req.branch.len > 0 {
         k = "branch"
         v = req.branch
+    }
+    // The name: the package's own (its charmi.toml at that ref), else the repository's.
+    var pname = List(u8).init(heap.page())
+    defer pname.deinit()
+    package_name_at(env, mirror.as_slice(), k, v, &mut pname)?
+    if pname.len() > 0 {
+        import_name(pname.as_slice(), name)?
+    } else {
+        let u = strip_git(source.as_slice())
+        import_name(sub(u, (last_index(u, 47) ?? 0) +% 1, u.len), name)?
     }
     put(value, "{ git = ")?
     deps.toml_string(source.as_slice(), value)?
@@ -683,13 +727,81 @@ fn last_index(s: []u8, c: u8) ?usize {
     None
 }
 
+// `url` fetched into its mirror in the package cache (path into `mirror`);
+// the exit status.
+fn fetch_mirror(env: &Env, explicit_cache: []u8, url: []u8, mirror: &mut List(u8)) Abort!u8 {
+    var cache = List(u8).init(heap.page())
+    defer cache.deinit()
+    deps.package_cache_dir(env, explicit_cache, &mut cache)?
+    var why = List(u8).init(heap.page())
+    defer why.deinit()
+    match deps.update_mirror(env, cache.as_slice(), url, mirror, &mut why)? {
+        deps.Git.Ok => Ok(0),
+        _ => {
+            var m = List(u8).init(heap.page())
+            defer m.deinit()
+            put(&mut m, "cannot fetch `")?
+            put(&mut m, url)?
+            put(&mut m, "`: ")?
+            put(&mut m, why.as_slice())?
+            Ok(
+                refuse(
+                    env,
+                    m.as_slice(),
+                    "check the URL and the network; a private or missing repository asks for a login, which charmi cannot answer",
+                ),
+            )
+        },
+    }
+}
+
+// The `[package] name` of the repository's charmi.toml at ref `kind`
+// `value` into `out` (nothing when it cannot be read).
+fn package_name_at(
+    env: &Env,
+    mirror: []u8,
+    kind: []u8,
+    value: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let rk = if eq(kind, "tag") {
+        project.RefKind.Tag
+    } else if eq(kind, "branch") {
+        project.RefKind.Branch
+    } else {
+        project.RefKind.Rev
+    }
+    var commit = List(u8).init(heap.page())
+    defer commit.deinit()
+    var why = List(u8).init(heap.page())
+    defer why.deinit()
+    match deps.resolve_ref(env, mirror, rk, value, &mut commit, &mut why)? {
+        deps.Git.Ok => {},
+        _ => return Ok(),
+    }
+    var args = List(u8).init(heap.page())
+    defer args.deinit()
+    put(&mut args, "show\x00")?
+    put(&mut args, commit.as_slice())?
+    put(&mut args, ":charmi.toml\x00")?
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    match deps.run_git(env, args.as_slice(), mirror, &mut text, &mut why)? {
+        deps.Git.Ok => {},
+        _ => return Ok(),
+    }
+    let key: [2][]u8 = ["package", "name"]
+    let _ = manifest_edit.lookup_str(text.as_slice(), &key, out)?
+    Ok()
+}
+
 // The repository's highest version tag (`v1.2.3` / `1.2.3`, no pre-release)
 // from `git ls-remote --tags`, into `out`; the exit status.
-fn highest_tag(env: &Env, url: []u8, out: &mut List(u8)) Abort!u8 {
+fn highest_tag(env: &Env, mirror: []u8, url: []u8, out: &mut List(u8)) Abort!u8 {
     var args = List(u8).init(heap.page())
     defer args.deinit()
     put(&mut args, "ls-remote\x00--tags\x00--refs\x00")?
-    put(&mut args, url)?
+    put(&mut args, mirror)?
     put(&mut args, "\x00")?
     var got = List(u8).init(heap.page())
     defer got.deinit()

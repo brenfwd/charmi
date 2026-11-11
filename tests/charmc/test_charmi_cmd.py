@@ -267,6 +267,13 @@ class PackageCommandTests(CharmiTest):
         os.makedirs(os.path.join(app, "src", "deep"))
         r = self.charmi("add", "../../../util", cwd=os.path.join(app, "src", "deep"))
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "   Unchanged util (path ../util) is already in [dependencies]\n")
+        r = self.charmi("add", "../util", "--tag", "v1", cwd=app)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--tag`, `--branch` and `--rev` are for a git dependency, and `../util` is a directory", r.stderr)
+        r = self.charmi("add", "lib", "--path", "../util", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: the package in `../util` is `util`, not `lib`", r.stderr)
         self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
         r = self.charmi("tree", cwd=app)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.0.0 (path ../util)\n", ""))
@@ -290,6 +297,7 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: `nothere` is not a package: it has no charmi.toml", r.stderr)
         self.assertIn("charmi add github.com/OWNER/REPO", r.stderr)
+        self.assertIn("there is no package registry yet", r.stderr)
         r = self.charmi("add", "x", "--tag", "a", "--rev", "b", cwd=app)
         self.assertEqual(r.returncode, 2)
         self.assertIn("give one of `--tag`, `--branch` and `--rev`", r.stderr)
@@ -307,7 +315,15 @@ class PackageCommandTests(CharmiTest):
         self.write("app/x/src/x.charmi", "pub fn f() i32 { 1 }\n")
         r = self.charmi("add", "file://" + os.path.join(self.tmp, "nope.git"), "--tag", "v1", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("      Adding nope (git file://", r.stderr)
+        self.assertIn("error: cannot fetch `file://", r.stderr)  # before charmi.toml is touched
+        with open(os.path.join(app, "charmi.toml"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), original)
+        # written, then the resolver fails (a dependency of the dependency is missing): put back
+        self.write("bad/charmi.toml", '[package]\nname = "bad"\n[dependencies]\nnone = { path = "../none" }\n')
+        self.write("bad/src/bad.charmi", "pub fn f() i32 { 1 }\n")
+        r = self.charmi("add", "../bad", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("      Adding bad (path ../bad) to [dependencies]", r.stderr)
         self.assertIn("error: `charmi add` failed: charmi.toml is as it was", r.stderr)
         with open(os.path.join(app, "charmi.toml"), encoding="utf-8", newline="") as f:
             self.assertEqual(f.read(), original)
@@ -318,7 +334,7 @@ class PackageCommandTests(CharmiTest):
         os.makedirs(repos)
         files = {"charmi.toml": '[package]\nname = "gl"\nversion = "1.0.0"\n',
                  "src/gl.charmi": "pub fn triple(x: i32) i32 { x *% 3 }\n"}
-        repo = gitrepo.make_bare_repo(repos, "gl", files, "v1.0.0")
+        repo = gitrepo.make_bare_repo(repos, "gl-repo", files, "v1.0.0")  # named by its package, not the repo
         files["charmi.toml"] = files["charmi.toml"].replace("1.0.0", "1.10.0")
         c110 = repo.commit(files, "1.10", "v1.10.0")
         repo.commit({"README": "x"}, "pre", "v2.0.0-rc1")

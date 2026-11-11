@@ -480,3 +480,20 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
+
+## 12c part 2 review findings left for part 3 (2026-11-11)
+
+- Ergonomics (F5, F7, F11, F12): messages that name a decision (`(decisions D-424)`) in D008/D009 helps; `build`/`run`
+  outside a package and a one-flag usage error print the whole long usage: both are item 16's per-command usage split;
+  `build` prints no `Finished ... target/dev/app` line: item 12's status lines.
+- Ergonomics (F6): after `charmi remove util`, `import util` gives N009 with a help pointing at the spec; a help "add
+  the package with `charmi add`" when the first segment names no root (resolve.not_found_error).  Not done in part 2:
+  the help needs to know the import is a package name, part 3 with item 16's messages.
+- Correctness (nit 4): removing a `[dependencies.x]` sub-table leaves its trailing comment and blank lines (only
+  statements are cut, D-2020); replacing one in place leaves two blank lines.  Cosmetic; the result re-parses equal.
+- Correctness (nit 6): keys are compared as written, so `"a\"b"` and `a"b` differ: a re-add is then refused
+  (Unsupported, file unchanged) and `remove` says not found.  Unescape key segments in manifest_edit.key_path.
+- Correctness (nit 7): `update` without a lock reports every package as `Adding`, and a source change with the same
+  commit and version is not reported.
+- `charmi add URL` with the same URL replaces the entry with the table form, dropping other keys of it (a
+  re-add of the same path keeps the entry as written).
