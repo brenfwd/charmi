@@ -536,10 +536,15 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
     argument), so a later edit of the body cannot silently tie callers' arguments; `@escapes` reserves the right to
     keep it: callers use the type-based rule for that argument whatever the body does now.
   - `T060`: an unknown parameter attribute, both or a repeated one on one parameter, one on a `comptime` parameter, on
-    an extern function (its body cannot be checked), on a closure's or a test's parameter (closures are always
+    an extern function (`@escapes`, and `@noescape` on a parameter that is not a pointer), on a closure's or a test's parameter (closures are always
     inferred), or on a function parameter whose type holds no reference ("`@noescape` applies to parameters that can
     hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none,
     and an interface member's parameter whose type depends on `Self`), and on a C function pointer type.
+  - On an **extern function's** pointer parameter (decisions D-1722): `fn write(fd: i32, @noescape buf: *u8, n: usize)
+    isize` is a trusted promise that the C function does not keep the pointer after it returns.  Nothing checks it (the
+    body is C), like `unsafe`; without it a call keeps every pointer argument (do not write it on a function that stores the pointer, like `putenv`).  A safe function that reads `buf.ptr`
+    and passes it only to such a parameter, or copies bytes through it (`mem.copy` and `mem.set` of a type with no
+    reference), keeps nothing, so `@noescape` on its own parameter holds.
   - On a **`fn` type's** parameter, before its type: `fn(&mut Tally, @noescape []u8) void`.  A call through a value of
     that type borrows the promised argument for the call only.  The promise is part of the type: a function named
     directly (`count`) or a closure without captures coerces to it and its body is checked against the promise

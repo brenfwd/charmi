@@ -19,6 +19,7 @@ import sema.state.Checker
 import std.collections.List
 import std.mem
 import types
+import types.Ty
 
 /// The two parameter attributes.
 pub const NOESCAPE: []u8 = "noescape"
@@ -121,14 +122,16 @@ fn check_attr(
             "write it bare: `@noescape name: T`",
         )
     }
-    if extern_fn {
+    // An extern function has no body to check: `@noescape` is a trusted promise
+    // (D-1722); `@escapes` is what a call to one assumes anyway.
+    if extern_fn and mem.eql(u8, ck.ast.name(at.name), ESCAPES) {
         return misplaced(
             ck,
             at,
             span,
             p,
-            "cannot be checked on an extern function",
-            "remove it: the compiler cannot see an extern function's body, so a call to it keeps its reference arguments",
+            "is what a call to an extern function assumes anyway",
+            "remove it: a call to an extern function keeps its pointer arguments unless the parameter says `@noescape`",
         )
     }
     if p.is_comptime {
@@ -195,6 +198,63 @@ fn misplaced(
     ck.ds.push(" (spec 4.4, decisions D-1721)")?
     let h = ck.ds.since(mh)
     let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(h))?
+    Ok()
+}
+
+/// The `@noescape` mask of an extern function `d` whose parameter types are
+/// `params` (D-1722): a trusted promise that the C function does not keep the
+/// pointer after it returns, so the borrow checker lets the caller's
+/// reference stay available.  T060 on any other attribute, and on a parameter
+/// that is not a pointer.
+pub fn extern_promise(ck: &mut Checker, d: &ast.FnDecl, params: []TypeId) Abort!u64 {
+    if not has_param_attrs(&ck.ast, d.params) { return Ok(0) }
+    check_params(ck, d.params, true)?
+    let masks = declared_masks(&ck.ast, d.params)
+    var ps = List(ast.Param).init(ck.alloc)
+    defer ps.deinit()
+    for id in ck.ast.list(d.params) {
+        if param_at(&ck.ast, id) is Some(p) { oom(ps.push(p))? }
+    }
+    var out: u64 = 0
+    var i: u32 = 0
+    for pt in params {
+        let bit = if i < MASK_BITS { (1 as u64) << (i as u64) } else { 0 }
+        let p = *(ps.get(i as usize) ?? break)
+        i = i +% 1
+        if bit & masks.noescape == 0 { continue }
+        if ck.ts.kind(pt) is Ty.RawPtr(_) {
+            out = out | bit
+        } else {
+            not_a_pointer(ck, p, pt)?
+        }
+    }
+    Ok(out & ~masks.escapes)
+}
+
+/// "`@noescape` on an extern function applies to pointer parameters; `n: i32`
+/// is not one".
+fn not_a_pointer(ck: &mut Checker, p: ast.Param, ty: TypeId) Abort!void {
+    var ats = List(NodeId).init(ck.alloc)
+    defer ats.deinit()
+    oom(ats.extend_from_slice(ck.ast.list(p.attrs)))?
+    for an in ats.as_slice() {
+        let (at, span) = attr_at(&ck.ast, an) ?? continue
+        let mk = ck.ds.mark()
+        ck.ds.push("`@")?
+        state.push_sym(ck, at.name)?
+        ck.ds.push("` on an extern function applies to pointer parameters; `")?
+        state.push_sym(ck, p.name)?
+        ck.ds.push(": ")?
+        state.push_type(ck, ty)?
+        ck.ds.push("` is not one")?
+        let msg = ck.ds.since(mk)
+        let label = state.txt(ck, "not a pointer")?
+        let help = state.txt(
+            ck,
+            "remove it: only a pointer can be kept by the C function after the call (spec 4.4, decisions D-1722)",
+        )?
+        let _ = state.report_once_full(ck, "T060", msg, span, label, &[], Some(help))?
+    }
     Ok()
 }
 
