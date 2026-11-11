@@ -1,0 +1,871 @@
+// features: a package's features (spec 7.6, phase 12f; decisions D-2042 ..
+// D-2045).
+//
+// `[features]` in charmi.toml names boolean features: `tls = ["dep:rustls",
+// "fast"]` turns on the optional dependency `rustls` and the feature `fast`
+// with `tls`; `default = [..]` is what a build turns on unless it says
+// `--no-default-features` (or a requirer `default-features = false`).  A
+// dependency entry takes `optional = true`, `features = [..]` and
+// `default-features = false`.  `resolve` unifies the requests of one
+// compile: each package gets ONE feature set, the union of what the command
+// line and every requirer ask for (Cargo's rule, D-2044), written to its
+// `PackageInfo.features_on`; sema reads it through `std.build.feature`
+// (D-2043), so code sees only its own package's features.
+//
+// Texts live in the compile's pool, which moves when it grows: every list
+// is copied into a local buffer before more texts are made.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import project
+import project.DepSpec
+import project.FeatureSpec
+import project.Manifest
+import project.SearchPath
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+import toml.Doc
+import toml.Kind
+
+/// The code of a feature error in charmi.toml or on the command line.
+pub const CODE: []u8 = "D015"
+/// The warning for an optional dependency no feature turns on.
+pub const NEVER_BUILT: []u8 = "W003"
+
+/// The prefix of an item that turns on an optional dependency.
+const DEP_PREFIX: []u8 = "dep:"
+/// The feature a build turns on unless told not to.
+pub const DEFAULT: []u8 = "default"
+
+const NONE_ID: u32 = 4294967295
+
+/// A dependency entry's keys this module reads (D-2042).
+pub fn is_dep_feature_key(k: []u8) bool {
+    k == "optional" or k == "features" or k == "default-features"
+}
+
+/// A feature name: ASCII letters, digits, `_` and `-`, starting with a
+/// letter (Cargo's names without `+`; a `-` reads well in `--features`).
+pub fn is_feature_name(s: []u8) bool {
+    if s.len == 0 { return false }
+    var i: usize = 0
+    for c in s {
+        let letter = (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+        let other = (c >= 48 and c <= 57) or c == 95 or c == 45
+        if not letter and not (i > 0 and other) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// Byte `i` of `s`, 0 past its end.
+fn byte_at(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(c) => *c,
+        None => 0,
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// A copy of text `t` in `out` (the pool may move while `out` is read).
+fn copy(ds: &Diagnostics, t: Text, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, ds.get_text(t))
+}
+
+/// The next item of a `,`-joined list (spaces around items allowed, empty
+/// items skipped) from byte `at`; None at the end.
+pub fn next_item(list: []u8, at: &mut usize) ?[]u8 {
+    while *at < list.len {
+        var start = *at
+        var end = start
+        while end < list.len and byte_at(list, end) != 44 { end = end +% 1 }
+        *at = end +% 1
+        while start < end and byte_at(list, start) == 32 { start = start +% 1 }
+        var stop = end
+        while stop > start and byte_at(list, stop -% 1) == 32 { stop = stop -% 1 }
+        if stop > start { return list.slice(start, stop) }
+    }
+    None
+}
+
+/// Whether the `,`-joined `list` has `item`.
+pub fn has_item(list: []u8, item: []u8) bool {
+    var at: usize = 0
+    while next_item(list, &mut at) is Some(x) {
+        if x == item { return true }
+    }
+    false
+}
+
+// `items` as one `,`-joined text.
+fn join_items(ds: &mut Diagnostics, items: []Text) Abort!Text {
+    var b = List(u8).init(ds.alloc())
+    defer b.deinit()
+    for t in items {
+        if b.len() > 0 { put(&mut b, ",")? }
+        put(&mut b, ds.get_text(t))?
+    }
+    ds.text(b.as_slice())
+}
+
+// The strings of TOML array `n`, None unless it is an array of non-empty
+// strings.
+fn string_items(ds: &mut Diagnostics, doc: &Doc, n: u32) Abort!?Text {
+    let x = doc.node(n)
+    if x.kind != Kind.Array { return Ok(None) }
+    var items = List(Text).init(ds.alloc())
+    defer items.deinit()
+    var e = x.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let v = doc.node(en.val)
+        if v.kind != Kind.Str or v.text.len == 0 { return Ok(None) }
+        items.push(v.text)?
+    }
+    Ok(Some(join_items(ds, items.as_slice())?))
+}
+
+// One D015 (or D004 when `code` says so) with a label and a help.
+fn report(
+    ds: &mut Diagnostics,
+    code: []u8,
+    message: Text,
+    sp: ?Span,
+    label: []u8,
+    help: ?Text,
+) Abort!void {
+    let l = ds.text(label)?
+    let no_labels: [0]diagnostics.Label = []
+    let no_notes: [0]Text = []
+    ds.error_full(code, message, sp, l, &no_labels, &no_notes, help)?
+    Ok()
+}
+
+/// Reads `optional`, `default-features` or `features` of dependency entry
+/// `sub` (`dependencies.http`) into `spec`; false after a D004.
+pub fn read_dep_feature_key(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    path: Text,
+    sub: []u8,
+    key: Text,
+    val: u32,
+    sp: ?Span,
+    spec: &mut DepSpec,
+) Abort!bool {
+    var k = List(u8).init(ds.alloc())
+    defer k.deinit()
+    copy(ds, key, &mut k)?
+    let x = doc.node(val)
+    if k.as_slice() == "features" {
+        if string_items(ds, doc, val)? is Some(t) {
+            spec.features = t
+            return Ok(true)
+        }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(sub)?
+        ds.push(".features` in `")?
+        ds.push_text(path)?
+        ds.push("` must be a list of feature names")?
+        let mt = ds.since(m)
+        let h = ds.text("write e.g. `features = [\"tls\"]` (decisions D-2042)")?
+        report(ds, "D004", mt, sp, "not a list of strings", Some(h))?
+        return Ok(false)
+    }
+    if x.kind != Kind.Bool {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(sub)?
+        ds.push(".")?
+        ds.push(k.as_slice())?
+        ds.push("` in `")?
+        ds.push_text(path)?
+        ds.push("` must be `true` or `false`")?
+        let mt = ds.since(m)
+        report(ds, "D004", mt, sp, "not a boolean", None)?
+        return Ok(false)
+    }
+    if k.as_slice() == "optional" {
+        spec.optional = x.b
+    } else {
+        spec.default_features = x.b
+    }
+    Ok(true)
+}
+
+/// Reads `[features]` (table node `t`) of the manifest at `path` into
+/// `m.features`; a malformed entry is D004 at its line.
+pub fn read_features_table(
+    ds: &mut Diagnostics,
+    m: &mut Manifest,
+    doc: &Doc,
+    file: u32,
+    path: Text,
+    t: u32,
+) Abort!void {
+    var name = List(u8).init(ds.alloc())
+    defer name.deinit()
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        copy(ds, en.key, &mut name)?
+        let sp = project.key_span(ds, file, "features", name.as_slice())
+        if not is_feature_name(name.as_slice()) {
+            let mk = ds.mark()
+            ds.push("the feature name `")?
+            ds.push(name.as_slice())?
+            ds.push("` in `")?
+            ds.push_text(path)?
+            ds.push("` is not a name")?
+            let mt = ds.since(mk)
+            let h = ds.text(
+                "a feature name is letters, digits, `_` and `-`, starting with a letter (decisions D-2042)",
+            )?
+            report(ds, "D004", mt, sp, "not a feature name", Some(h))?
+            continue
+        }
+        let items = match string_items(ds, doc, en.val)? {
+            Some(x) => x,
+            None => {
+                let mk = ds.mark()
+                ds.push("`features.")?
+                ds.push(name.as_slice())?
+                ds.push("` in `")?
+                ds.push_text(path)?
+                ds.push("` must be a list of features and `dep:NAME` entries")?
+                let mt = ds.since(mk)
+                let h = ds.text(
+                    "write e.g. `tls = [\"dep:rustls\", \"fast\"]`, or `fast = []` for a feature of its own (decisions D-2042)",
+                )?
+                report(ds, "D004", mt, sp, "not a list of strings", Some(h))?
+                continue
+            },
+        }
+        m.features.push(FeatureSpec { name: en.key, items: items, span: sp })?
+    }
+    Ok()
+}
+
+/// The `[features]` entry `name` of `m`.
+pub fn find_feature(ds: &Diagnostics, m: &Manifest, name: []u8) ?FeatureSpec {
+    for f in m.features.as_slice() {
+        if ds.get_text(f.name) == name { return Some(f) }
+    }
+    None
+}
+
+/// `m`'s feature names, `,`-joined in the file's order (`default` left out:
+/// it is a set of features, not one to ask for).
+pub fn declared_names(ds: &mut Diagnostics, m: &Manifest) Abort!Text {
+    var names = List(Text).init(ds.alloc())
+    defer names.deinit()
+    for f in m.features.as_slice() {
+        if ds.get_text(f.name) != DEFAULT { names.push(f.name)? }
+    }
+    join_items(ds, names.as_slice())
+}
+
+// The `[dependencies]` entry `name` of `m` (not a dev-dependency: those are
+// never optional).
+fn find_dependency(ds: &Diagnostics, m: &Manifest, name: []u8) ?DepSpec {
+    for d in m.dependencies.as_slice() {
+        if ds.get_text(d.name) == name { return Some(d) }
+    }
+    None
+}
+
+/// Checks `m.features` (D-2042): every item names a feature of `m` or
+/// `dep:NAME` of an optional dependency, no feature turns itself on through
+/// others, and every optional dependency is turned on by some feature (a
+/// W003 warning otherwise).  Errors are D015 at the feature's line.
+pub fn check_features(ds: &mut Diagnostics, m: &Manifest) Abort!void {
+    var items = List(u8).init(ds.alloc())
+    defer items.deinit()
+    var fname = List(u8).init(ds.alloc())
+    defer fname.deinit()
+    for f in m.features.as_slice() {
+        copy(ds, f.name, &mut fname)?
+        copy(ds, f.items, &mut items)?
+        var at: usize = 0
+        while next_item(items.as_slice(), &mut at) is Some(item) {
+            if mem.starts_with(u8, item, DEP_PREFIX) {
+                check_dep_item(ds, m, fname.as_slice(), item, f.span)?
+            } else if find_feature(ds, m, item).is_none() {
+                let mk = ds.mark()
+                ds.push("feature `")?
+                ds.push(fname.as_slice())?
+                ds.push("` turns on `")?
+                ds.push(item)?
+                ds.push("`, which `")?
+                ds.push_text(m.path)?
+                ds.push("` does not declare")?
+                let mt = ds.since(mk)
+                let h = unknown_help(ds, m, item)?
+                report(ds, CODE, mt, f.span, "unknown feature", Some(h))?
+            }
+        }
+    }
+    check_cycles(ds, m)?
+    for d in m.dependencies.as_slice() {
+        if not d.optional { continue }
+        var on = false
+        for f in m.features.as_slice() {
+            copy(ds, f.items, &mut items)?
+            fname.clear()
+            put(&mut fname, DEP_PREFIX)?
+            put(&mut fname, ds.get_text(d.name))?
+            if has_item(items.as_slice(), fname.as_slice()) { on = true }
+        }
+        if on { continue }
+        let mk = ds.mark()
+        ds.push("the optional dependency `")?
+        ds.push_text(d.name)?
+        ds.push("` is never built: no feature turns it on")?
+        let mt = ds.since(mk)
+        let l = ds.text("optional, but no `dep:` entry names it")?
+        let id = ds.open_warning(NEVER_BUILT, mt, d.span, l)?
+        let hm = ds.mark()
+        ds.push("add a feature under `[features]`, e.g. `")?
+        ds.push_text(d.name)?
+        ds.push(" = [\"dep:")?
+        ds.push_text(d.name)?
+        ds.push("\"]`, or drop `optional = true` (decisions D-2042)")?
+        let h = ds.since(hm)
+        ds.set_help(id, h)
+        ds.close(id)?
+    }
+    Ok()
+}
+
+// `dep:NAME` in feature `fname`: NAME must be an optional dependency.
+fn check_dep_item(ds: &mut Diagnostics, m: &Manifest, fname: []u8, item: []u8, sp: ?Span) Abort!void {
+    let dname = item.slice(DEP_PREFIX.len, item.len) ?? ""
+    let d = find_dependency(ds, m, dname)
+    if d is Some(dep) and dep.optional { return Ok() }
+    let mk = ds.mark()
+    ds.push("feature `")?
+    ds.push(fname)?
+    ds.push("` names `")?
+    ds.push(item)?
+    if d.is_some() {
+        ds.push("`, but `")?
+        ds.push(dname)?
+        ds.push("` is not an optional dependency")?
+    } else {
+        ds.push("`, but `")?
+        ds.push_text(m.path)?
+        ds.push("` has no dependency `")?
+        ds.push(dname)?
+        ds.push("`")?
+    }
+    let mt = ds.since(mk)
+    let hm = ds.mark()
+    if d.is_some() {
+        ds.push("write `optional = true` in its entry: `")?
+        ds.push(dname)?
+        ds.push(" = { ..., optional = true }` (a dependency every build needs needs no feature)")?
+    } else {
+        ds.push("add it under `[dependencies]` with `optional = true`: `")?
+        ds.push(dname)?
+        ds.push(" = { path = \"...\", optional = true }`")?
+    }
+    let h = ds.since(hm)
+    report(ds, CODE, mt, sp, if d.is_some() { "not optional" } else { "no such dependency" }, Some(h))
+}
+
+// A feature that turns itself on through others is D015 (the first one in
+// the file's order; the others of its cycle are not reported again).
+fn check_cycles(ds: &mut Diagnostics, m: &Manifest) Abort!void {
+    var seen = List(Text).init(ds.alloc())
+    defer seen.deinit()
+    var work = List(Text).init(ds.alloc())
+    defer work.deinit()
+    var items = List(u8).init(ds.alloc())
+    defer items.deinit()
+    for f in m.features.as_slice() {
+        seen.clear()
+        work.clear()
+        work.push(f.items)?
+        var through: ?Text = None
+        var looped = false
+        while work.pop() is Some(list) {
+            copy(ds, list, &mut items)?
+            var at: usize = 0
+            while next_item(items.as_slice(), &mut at) is Some(item) {
+                let g = find_feature(ds, m, item) ?? continue
+                if ds.get_text(g.name) == ds.get_text(f.name) {
+                    looped = true
+                    break
+                }
+                var again = false
+                for s in seen.as_slice() {
+                    if ds.get_text(s) == item { again = true }
+                }
+                if again { continue }
+                if through.is_none() { through = Some(g.name) }
+                seen.push(g.name)?
+                work.push(g.items)?
+            }
+            if looped { break }
+        }
+        if not looped { continue }
+        let mk = ds.mark()
+        ds.push("feature `")?
+        ds.push_text(f.name)?
+        ds.push("` turns itself on")?
+        if through is Some(t) {
+            ds.push(" through `")?
+            ds.push_text(t)?
+            ds.push("`")?
+        }
+        let mt = ds.since(mk)
+        let h = ds.text(
+            "a feature lists the features it needs; remove the entry that leads back to it (decisions D-2042)",
+        )?
+        report(ds, CODE, mt, f.span, "a cycle of features", Some(h))?
+        return Ok()
+    }
+    Ok()
+}
+
+/// The help for an unknown feature `want` of package manifest `m`:
+/// "did you mean `tls`?  features are: tls, fast" (D-2045).
+pub fn unknown_help(ds: &mut Diagnostics, m: &Manifest, want: []u8) Abort!Text {
+    let names = declared_names(ds, m)?
+    help_for(ds, names, want)
+}
+
+/// The help for an unknown feature `want` among the `,`-joined `names`.
+pub fn help_for(ds: &mut Diagnostics, names: Text, want: []u8) Abort!Text {
+    var list = List(u8).init(ds.alloc())
+    defer list.deinit()
+    copy(ds, names, &mut list)?
+    let mk = ds.mark()
+    if list.len() == 0 {
+        ds.push("the package declares no features; add one under `[features]`, e.g. `")?
+        ds.push(want)?
+        ds.push(" = []`")?
+        return Ok(ds.since(mk))
+    }
+    if closest(ds.alloc(), list.as_slice(), want)? is Some(c) {
+        ds.push("did you mean `")?
+        ds.push(c)?
+        ds.push("`?  ")?
+    }
+    ds.push("features are: ")?
+    var at: usize = 0
+    var first = true
+    while next_item(list.as_slice(), &mut at) is Some(n) {
+        if not first { ds.push(", ")? }
+        first = false
+        ds.push(n)?
+    }
+    Ok(ds.since(mk))
+}
+
+/// The name of the `,`-joined `names` nearest to `want` (edit distance at
+/// most a third of its length, and at least 1), if any.
+pub fn closest(alloc: Allocator, names: []u8, want: []u8) Abort!?[]u8 {
+    var best: ?[]u8 = None
+    let third = want.len / 3
+    var best_d: usize = (if third > 1 { third } else { 1 }) +% 1
+    var at: usize = 0
+    while next_item(names, &mut at) is Some(n) {
+        let d = distance(alloc, n, want)?
+        if d < best_d {
+            best = Some(n)
+            best_d = d
+        }
+    }
+    Ok(best)
+}
+
+fn smallest(a: usize, b: usize) usize { if a < b { a } else { b } }
+
+fn put_at(rows: &mut List(usize), k: usize, v: usize) void {
+    if rows.get_mut(k) is Some(x) { *x = v }
+}
+
+// Levenshtein distance with a swap of two neighbours counted as one edit
+// (`tsl` is one edit from `tls`): rows `i - 2`, `i - 1` and `i` of the table.
+fn distance(alloc: Allocator, a: []u8, b: []u8) Abort!usize {
+    let w = b.len +% 1
+    var rows = List(usize).init(alloc)
+    defer rows.deinit()
+    var k: usize = 0
+    let row2 = w *% 2
+    while k < w *% 3 {
+        rows.push(if k >= w and k < row2 { k -% w } else { 0 })?
+        k = k +% 1
+    }
+    // rows[0..w] is row i - 2, rows[w..2w] row i - 1, rows[2w..3w] row i.
+    var i: usize = 1
+    while i <= a.len {
+        put_at(&mut rows, row2, i)
+        var j: usize = 1
+        while j <= b.len {
+            let ca = byte_at(a, i -% 1)
+            let cb = byte_at(b, j -% 1)
+            let cost: usize = if ca == cb { 0 } else { 1 }
+            let up = *rows.get(w +% j)?
+            let left = *rows.get(row2 +% j -% 1)?
+            let diag = *rows.get(w +% j -% 1)?
+            var d = smallest(smallest(up +% 1, left +% 1), diag +% cost)
+            if i > 1 and j > 1 and ca == byte_at(b, j -% 2) and byte_at(a, i -% 2) == cb {
+                d = smallest(d, *rows.get(j -% 2)? +% 1)
+            }
+            put_at(&mut rows, row2 +% j, d)
+            j = j +% 1
+        }
+        var c: usize = 0
+        while c < w {
+            let older = *rows.get(w +% c)?
+            let newer = *rows.get(row2 +% c)?
+            put_at(&mut rows, c, older)
+            put_at(&mut rows, w +% c, newer)
+            c = c +% 1
+        }
+        i = i +% 1
+    }
+    Ok(*rows.get(w +% b.len)?)
+}
+
+// ---- resolution (D-2044) ----
+
+/// What the command line selects for the root package.
+pub const Selection = struct {
+    /// `--features`: names `,`- or space-separated (all the flags joined).
+    pub features: []u8,
+    pub no_default: bool,
+    pub all: bool,
+}
+
+/// The selection of a command that names none: the default features.
+pub fn default_selection() Selection { Selection { features: "", no_default: false, all: false } }
+
+// One turned-on feature (or `dep:NAME`) of package `pkg`.
+const On = struct {
+    pkg: u32,
+    name: Text,
+}
+
+// The resolver's state: what is on, which packages are built.
+const Work = linear struct {
+    on: List(On),
+    active: List(u32),
+    changed: bool,
+
+    fn deinit(self: Self) void {
+        let Work { on, active, changed: _ } = self
+        on.deinit()
+        active.deinit()
+    }
+}
+
+fn is_on(ds: &Diagnostics, w: &Work, pkg: u32, name: []u8) bool {
+    for o in w.on.as_slice() {
+        if o.pkg == pkg and ds.get_text(o.name) == name { return true }
+    }
+    false
+}
+
+fn is_active(w: &Work, pkg: u32) bool {
+    for p in w.active.as_slice() {
+        if p == pkg { return true }
+    }
+    false
+}
+
+fn manifest_of(sp: &SearchPath, pkg: u32) ?&Manifest {
+    let p = sp.pkg_info(pkg) ?? return None
+    let mi = p.manifest ?? return None
+    sp.manifests.get(mi as usize)
+}
+
+// Turns on feature `name` of package `pkg` and what its list names (a
+// work list: the lists may nest deeply).
+fn enable(ds: &mut Diagnostics, sp: &SearchPath, w: &mut Work, pkg: u32, name: []u8) Abort!void {
+    var todo = List(Text).init(ds.alloc())
+    defer todo.deinit()
+    var cur = List(u8).init(ds.alloc())
+    defer cur.deinit()
+    var items = List(u8).init(ds.alloc())
+    defer items.deinit()
+    todo.push(ds.text(name)?)?
+    while todo.pop() is Some(t) {
+        copy(ds, t, &mut cur)?
+        if is_on(ds, w, pkg, cur.as_slice()) { continue }
+        w.on.push(On { pkg: pkg, name: t })?
+        w.changed = true
+        let m = manifest_of(sp, pkg) ?? continue
+        let f = find_feature(ds, m, cur.as_slice()) ?? continue
+        copy(ds, f.items, &mut items)?
+        var at: usize = 0
+        while next_item(items.as_slice(), &mut at) is Some(item) { todo.push(ds.text(item)?)? }
+    }
+    Ok()
+}
+
+/// Resolves the features of every package of `sp` for `sel` (D-2044): the
+/// root package gets its defaults (unless `--no-default-features`), the
+/// named ones and with `--all-features` all; each dependency built gets the
+/// union of what its requirers ask for (`features = [..]`, its `default`
+/// unless every requirer says `default-features = false`); an optional
+/// dependency is built when a feature of its requirer names `dep:NAME`.
+/// Writes `features_on` and `features_declared` of every package; false
+/// after a D015 (an unknown feature).
+pub fn resolve(ds: &mut Diagnostics, sp: &mut SearchPath, sel: Selection) Abort!bool {
+    let before = ds.error_count()
+    var w = Work { on: List(On).init(ds.alloc()), active: List(u32).init(ds.alloc()), changed: false }
+    defer w.deinit()
+    let root = sp.root_pkg
+    w.active.push(root)?
+    select_root(ds, sp, &mut w, root, sel)?
+    w.changed = true
+    while w.changed {
+        w.changed = false
+        var k: usize = 0
+        while k < w.active.len() {
+            let p = *w.active.get(k)?
+            k = k +% 1
+            request_dependencies(ds, sp, &mut w, p)?
+        }
+    }
+    write_sets(ds, sp, &w)?
+    Ok(ds.error_count() == before)
+}
+
+// The command line's selection for the root package.
+fn select_root(ds: &mut Diagnostics, sp: &SearchPath, w: &mut Work, root: u32, sel: Selection) Abort!void {
+    let m = match manifest_of(sp, root) {
+        Some(m) => m,
+        None => {
+            if sel.features.len > 0 or sel.all {
+                let mt = ds.text("`--features` and `--all-features` need a package: there is no `charmi.toml` here")?
+                let h = ds.text("run the command in a package's directory, or `charmi new NAME` to make one")?
+                report(ds, CODE, mt, None, "", Some(h))?
+            }
+            return Ok()
+        },
+    }
+    if not sel.no_default and find_feature(ds, m, DEFAULT).is_some() { enable(ds, sp, w, root, DEFAULT)? }
+    if sel.all {
+        var names = List(u8).init(ds.alloc())
+        defer names.deinit()
+        let t = declared_names(ds, m)?
+        copy(ds, t, &mut names)?
+        var at: usize = 0
+        while next_item(names.as_slice(), &mut at) is Some(n) { enable(ds, sp, w, root, n)? }
+    }
+    var at: usize = 0
+    while next_item_ws(sel.features, &mut at) is Some(n) {
+        let m2 = manifest_of(sp, root) ?? return Ok()
+        if find_feature(ds, m2, n).is_some() {
+            enable(ds, sp, w, root, n)?
+            continue
+        }
+        let pname = package_name(ds, sp, root)?
+        let mk = ds.mark()
+        ds.push("package `")?
+        ds.push_text(pname)?
+        ds.push("` has no feature `")?
+        ds.push(n)?
+        ds.push("`")?
+        let mt = ds.since(mk)
+        let h = unknown_help(ds, m2, n)?
+        report(ds, CODE, mt, None, "", Some(h))?
+    }
+    Ok()
+}
+
+/// The next name of a `--features` text: separated by `,` or spaces.
+pub fn next_item_ws(list: []u8, at: &mut usize) ?[]u8 {
+    while *at < list.len {
+        var start = *at
+        while start < list.len and is_sep(byte_at(list, start)) { start = start +% 1 }
+        var end = start
+        while end < list.len and not is_sep(byte_at(list, end)) { end = end +% 1 }
+        *at = end
+        if end > start { return list.slice(start, end) }
+    }
+    None
+}
+
+fn is_sep(c: u8) bool { c == 44 or c == 32 }
+
+/// A `--features` text in one spelling (D-2046): the names sorted, each
+/// once, `,`-joined, so `--features b,a` and `--features a --features b`
+/// are one build cache entry.
+pub fn canonical(alloc: Allocator, list: []u8, out: &mut List(u8)) Abort!void {
+    var names = List([]u8).init(alloc)
+    defer names.deinit()
+    var at: usize = 0
+    while next_item_ws(list, &mut at) is Some(n) {
+        // Insertion into sorted order; a repeat is dropped.
+        var k = names.len()
+        var dup = false
+        while k > 0 {
+            let prev = *names.get(k -% 1)?
+            if prev == n { dup = true }
+            if not before(n, prev) { break }
+            k = k -% 1
+        }
+        if not dup and names.insert(k, n).is_err() { return Err(Abort.Internal) }
+    }
+    out.clear()
+    for n in names.as_slice() {
+        if out.len() > 0 { put(out, ",")? }
+        put(out, n)?
+    }
+    Ok()
+}
+
+// `a` sorts before `b` (bytes, then length).
+fn before(a: []u8, b: []u8) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        let x = byte_at(a, i)
+        let y = byte_at(b, i)
+        if x != y { return x < y }
+        i = i +% 1
+    }
+    a.len < b.len
+}
+
+// The name of package `pkg` (its `[package] name`, else its key).
+fn package_name(ds: &mut Diagnostics, sp: &SearchPath, pkg: u32) Abort!Text {
+    if manifest_of(sp, pkg) is Some(m) and m.name is Some(n) { return Ok(n) }
+    match sp.pkg_info(pkg) {
+        Some(p) => Ok(p.name),
+        None => ds.text("?"),
+    }
+}
+
+// The requests of active package `p` to its dependencies.
+fn request_dependencies(ds: &mut Diagnostics, sp: &SearchPath, w: &mut Work, p: u32) Abort!void {
+    let m = manifest_of(sp, p) ?? return Ok()
+    let info = sp.pkg_info(p) ?? return Ok()
+    var key = List(u8).init(ds.alloc())
+    defer key.deinit()
+    var items = List(u8).init(ds.alloc())
+    defer items.deinit()
+    for d in m.dependencies.as_slice() {
+        copy(ds, d.name, &mut key)?
+        if d.optional {
+            items.clear()
+            put(&mut items, DEP_PREFIX)?
+            put(&mut items, key.as_slice())?
+            if not is_on(ds, w, p, items.as_slice()) { continue }
+        }
+        var q: ?u32 = None
+        for c in info.deps.as_slice() {
+            if sp.pkg_info(c) is Some(ci) and ds.get_text(ci.name) == key.as_slice() { q = Some(c) }
+        }
+        let dep = q ?? continue
+        if not is_active(w, dep) {
+            w.active.push(dep)?
+            w.changed = true
+        }
+        let dm = manifest_of(sp, dep) ?? continue
+        if d.default_features and find_feature(ds, dm, DEFAULT).is_some() { enable(ds, sp, w, dep, DEFAULT)? }
+        copy(ds, d.features, &mut items)?
+        var at: usize = 0
+        while next_item(items.as_slice(), &mut at) is Some(n) {
+            let dm2 = manifest_of(sp, dep) ?? break
+            if find_feature(ds, dm2, n).is_some() {
+                enable(ds, sp, w, dep, n)?
+                continue
+            }
+            if is_on(ds, w, dep, n) { continue }
+            // Reported once: mark it on so the next pass does not repeat it.
+            let t = ds.text(n)?
+            w.on.push(On { pkg: dep, name: t })?
+            let pname = package_name(ds, sp, dep)?
+            let mk = ds.mark()
+            ds.push("package `")?
+            ds.push_text(pname)?
+            ds.push("` has no feature `")?
+            ds.push(n)?
+            ds.push("`")?
+            let mt = ds.since(mk)
+            let h = unknown_help(ds, dm2, n)?
+            report(ds, CODE, mt, d.span, "asked for here", Some(h))?
+        }
+    }
+    Ok()
+}
+
+// Each package's `features_on` (sorted, `,`-joined, no `dep:` entries) and
+// `features_declared`.
+fn write_sets(ds: &mut Diagnostics, sp: &mut SearchPath, w: &Work) Abort!void {
+    var names = List(Text).init(ds.alloc())
+    defer names.deinit()
+    var pkg: u32 = 0
+    while (pkg as usize) < sp.packages.len() {
+        names.clear()
+        for o in w.on.as_slice() {
+            if o.pkg == pkg and not mem.starts_with(u8, ds.get_text(o.name), DEP_PREFIX) { names.push(o.name)? }
+        }
+        project.sort_texts(ds, &mut names)
+        let on = join_items(ds, names.as_slice())?
+        let declared = match manifest_of(sp, pkg) {
+            Some(m) => declared_names(ds, m)?,
+            None => diagnostics.EMPTY,
+        }
+        if sp.pkg_mut(pkg) is Some(p) {
+            p.features_on = on
+            p.features_declared = declared
+        }
+        pkg = pkg +% 1
+    }
+    Ok()
+}
+
+test "feature names" {
+    testing.expect(is_feature_name("tls") and is_feature_name("fast-math") and is_feature_name("v2_api"))?
+    testing.expect(not is_feature_name("") and not is_feature_name("2x") and not is_feature_name("a+b"))?
+}
+
+test "items of a joined list" {
+    var at: usize = 0
+    testing.expect(next_item("a, b,,c", &mut at) == Some("a"))?
+    testing.expect(next_item("a, b,,c", &mut at) == Some("b"))?
+    testing.expect(next_item("a, b,,c", &mut at) == Some("c"))?
+    testing.expect(next_item("a, b,,c", &mut at).is_none())?
+    testing.expect(has_item("dep:x,fast", "fast") and not has_item("dep:x,fast", "fas"))?
+    var at2: usize = 0
+    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("tls"))?
+    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("fast"))?
+    testing.expect(next_item_ws("tls fast,x", &mut at2) == Some("x"))?
+}
+
+test "one spelling of a selection" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    canonical(heap.page(), "tls, fast tls,a", &mut out)?
+    testing.expect(out.as_slice() == "a,fast,tls")?
+}
+
+test "the nearest feature name" {
+    let a = heap.page()
+    testing.expect(closest(a, "tls,fast", "tsl")? == Some("tls"))?
+    testing.expect(closest(a, "tls,fast", "fsat")? == Some("fast"))?
+    testing.expect(closest(a, "tls,fast", "zzzzzz")?.is_none())?
+    testing.expect(distance(a, "kitten", "sitting")? == 3)?
+}

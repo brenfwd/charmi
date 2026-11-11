@@ -10,6 +10,7 @@
 // (`std` or a dependency's name; empty for the others), as in charmi0.
 
 import deps
+import features
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -274,6 +275,23 @@ pub const DepSpec = struct {
     pub tag: ?Text,
     pub branch: ?Text,
     pub version: ?Text,
+    /// `optional = true` (D-2042): built only when a feature names it with
+    /// `dep:NAME`.
+    pub optional: bool,
+    /// `default-features = false` (D-2042): this requirer does not ask for the
+    /// dependency's `default` feature.
+    pub default_features: bool,
+    /// `features = [..]` (D-2042): the dependency's features this requirer
+    /// turns on, `,`-joined (EMPTY: none).
+    pub features: Text,
+}
+
+/// One `[features]` entry (D-2042): `name = ["other", "dep:x"]`; `items` are
+/// the list's strings `,`-joined (EMPTY: an empty list), `span` the key's line.
+pub const FeatureSpec = struct {
+    pub name: Text,
+    pub items: Text,
+    pub span: ?Span,
 }
 
 /// The kind of a git ref (`DepSpec.ref`): none (a path dependency), `rev`,
@@ -321,6 +339,8 @@ pub const Manifest = linear struct {
     pub audit_allow: List(Text),
     /// `[profile.*]` (D-2027); only the root package's are used.
     pub profiles: List(ProfileSpec),
+    /// `[features]` (D-2042), in the file's order.
+    pub mut features: List(FeatureSpec),
     /// The workspace root's directory (D-2034) when this package is in a
     /// workspace (its root or a member it lists); else None.
     pub workspace: ?Text,
@@ -364,6 +384,7 @@ pub const Manifest = linear struct {
             has_audit_allow: false,
             audit_allow: List(Text).init(alloc),
             profiles: List(ProfileSpec).init(alloc),
+            features: List(FeatureSpec).init(alloc),
             workspace: None,
             is_workspace: false,
             ws_members: List(Text).init(alloc),
@@ -403,11 +424,13 @@ pub const Manifest = linear struct {
             has_audit_allow: _,
             audit_allow,
             profiles,
+            features,
             workspace: _,
             is_workspace: _,
             ws_members,
             ws_exclude,
         } = self
+        features.deinit()
         ws_members.deinit()
         ws_exclude.deinit()
         profiles.deinit()
@@ -777,6 +800,11 @@ pub const PackageInfo = linear struct {
     pub subdir: Text,
     pub checkout: Text,
     pub mut roots: List(Text),
+    /// The features this compile turns on (`features.resolve`, D-2044),
+    /// sorted and `,`-joined; EMPTY: none.
+    pub mut features_on: Text,
+    /// The features its manifest declares, `,`-joined (for diagnostics).
+    pub mut features_declared: Text,
 
     pub fn init(
         alloc: Allocator,
@@ -805,6 +833,8 @@ pub const PackageInfo = linear struct {
             subdir: diagnostics.EMPTY,
             checkout: diagnostics.EMPTY,
             roots: List(Text).init(alloc),
+            features_on: diagnostics.EMPTY,
+            features_declared: diagnostics.EMPTY,
         }
     }
 
@@ -862,6 +892,8 @@ pub const PackageInfo = linear struct {
             subdir: _,
             checkout: _,
             roots,
+            features_on: _,
+            features_declared: _,
         } = self
         deps.deinit()
         dev_deps.deinit()
@@ -2160,6 +2192,8 @@ fn read_doc(
             read_build_table(ds, sp, idx, doc, cx, en.val)?
         } else if (k == "dependencies" or k == "dev-dependencies") and is_table {
             read_dependency_table(ds, sp, idx, doc, cx, key, en.val)?
+        } else if k == "features" and is_table {
+            features.read_features_table(ds, manifest_mut(sp, idx) ?? continue, doc, cx.file, cx.path, en.val)?
         } else if k == "audit" and dependency {
             continue
         } else if k == "profile" and dependency {
@@ -2181,6 +2215,7 @@ fn read_doc(
             k == "source" or
             k == "build" or
             k == "dependencies" or
+            k == "features" or
             k == "dev-dependencies" {
             let mt = msg3(ds, "`", key, "` in `")?
             let mt2 = append(ds, mt, cx.path, "` must be a table (`[")?
@@ -2213,6 +2248,7 @@ fn read_doc(
             ds.note(nt, wh, None)?
         }
     }
+    if manifest_mut(sp, idx) is Some(m) { features.check_features(ds, m)? }
     Ok(Some(idx))
 }
 
@@ -3099,6 +3135,9 @@ pub fn dep_spec(name: Text, dev: bool, manifest: Text, span: ?Span) DepSpec {
         tag: None,
         branch: None,
         version: None,
+        optional: false,
+        default_features: true,
+        features: diagnostics.EMPTY,
     }
 }
 
@@ -3272,7 +3311,8 @@ fn dep_entries_in(
                 key == "rev" or
                 key == "tag" or
                 key == "branch" or
-                key == "version"
+                key == "version" or
+                features.is_dep_feature_key(key)
             if not known {
                 let ps: [7]Part = [
                     Part.L("unknown key `"),
@@ -3289,9 +3329,15 @@ fn dep_entries_in(
                     m1,
                     kspan,
                     "unknown dependency key",
-                    "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch`, and `version` (decisions D-424)",
+                    "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch`, `version`, `optional`, `features` and `default-features` (decisions D-424, D-2042)",
                 )?
                 ok = false
+                continue
+            }
+            if features.is_dep_feature_key(key) {
+                if not features.read_dep_feature_key(ds, doc, cx.path, sub.as_slice(), kn.key, kn.val, kspan, &mut spec)? {
+                    ok = false
+                }
                 continue
             }
             let v = match str_of(doc, kn.val) {
