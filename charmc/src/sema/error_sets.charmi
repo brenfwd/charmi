@@ -575,6 +575,9 @@ fn try_resolve_in(
             Some(i) => i.owner,
             None => return Err(Abort.Internal),
         }
+        if owner == ids.NONE and closure_set_checking(ck, cur) {
+            return Ok(None)  // a closure's set: its body is still being checked (D-1832)
+        }
         if owner != ids.NONE {
             if owner_body_state(ck, owner) == resolve.BODY_UNCHECKED {
                 let at = ck.v.resolve_at
@@ -985,15 +988,105 @@ pub fn inferred_result_type(
         _ => return Err(Abort.Internal),
     }
     let ok = type_eval.eval_type(ck, ok_node, owner, scope)?
-    if core.is_err(ok) { return Ok(core.ERR) }
+    if not inferred_ok_type(ck, ok, span)? { return Ok(core.ERR) }
+    let es = get_error_set(ck, sym)?
+    layout_checks.result_of(ck, ok, es)
+}
+
+/// The `T` of a `!T` result (a function's or a closure's) can be the success type of the inferred `Result`: not an
+/// error type and not `never` (T015 at `span`).
+pub fn inferred_ok_type(ck: &mut Checker, ok: TypeId, span: Span) Abort!bool {
+    if core.is_err(ok) { return Ok(false) }
     if ok == types.NEVER {
         let msg = ck.ds().text("`never` cannot be the success type of an error union")?
         let label = ck.ds().text("no value of type `never` exists")?
         let _ = ck.ds().error("T015", msg, Some(span), label)?
-        return Ok(core.ERR)
+        return Ok(false)
     }
-    let es = get_error_set(ck, sym)?
-    layout_checks.result_of(ck, ok, es)
+    Ok(true)
+}
+
+// ---- closures' inferred error sets (D-1832) ----
+
+/// A new inferred error set for a closure whose result is written `!T`, named `{closure@f.charmi:3:13}.Error`.  It has
+/// no owning function: the closure's body is checked where the closure stands, between `begin_closure_set` and
+/// `end_closure_set`.
+pub fn new_closure_set(ck: &mut Checker, closure_name: Text, span: Span) Abort!TypeId {
+    var base = List(u8).init(ck.alloc)
+    errdefer base.deinit()
+    oom(base.extend_from_slice(ck.ds.pool.get(closure_name)))?
+    var name = List(u8).init(ck.alloc)
+    errdefer name.deinit()
+    oom(name.extend_from_slice(base.as_slice()))?
+    oom(name.extend_from_slice(".Error"))?
+    let et = ck.ts().new_enum(name.as_slice())?
+    ck.ts().new_error_set(et, ids.NONE, base.as_slice())?
+    name.deinit()
+    base.deinit()
+    let sid = state.span_id(ck, span)?
+    let module = ck.v.module
+    ck.ts().init_set_enum(et, Some(sid), Some(module), false, false)?
+    oom(ck.esets().error_sets().push(et))?
+    oom(ck.syms().enums().push(et))?
+    Ok(et)
+}
+
+/// The closure owning set `s` is being checked: nothing may resolve `s` before its body is done.
+pub fn begin_closure_set(ck: &mut Checker, s: TypeId) Abort!void {
+    oom(ck.esets().closure_sets_checking().push(s))
+}
+
+/// The closure's body is done: resolve `s` (a set it takes errors from whose function body is being checked, such as
+/// the enclosing function's own, leaves it to `resolve_all_error_sets`).
+pub fn end_closure_set(ck: &mut Checker, s: TypeId, body_errors: bool) Abort!void {
+    let _ = ck.esets().closure_sets_checking().pop()
+    if body_errors { ck.ts().mark_set_error(s) }
+    let _ = try_resolve(ck, s)?
+    Ok()
+}
+
+fn closure_set_checking(ck: &Checker, s: TypeId) bool {
+    for x in ck.esets.closure_sets_checking.as_slice() { if x == s { return true } }
+    false
+}
+
+/// The function made for closure call function `call` as a `fn` value of type `target`, if made (D-1832).
+pub fn closure_thunk(ck: &Checker, call: u32, target: TypeId) ?u32 {
+    for t in ck.esets.closure_thunks.as_slice() {
+        if t.call == call and t.target == target { return Some(t.thunk) }
+    }
+    None
+}
+
+pub fn record_closure_thunk(ck: &mut Checker, call: u32, target: TypeId, thunk: u32) Abort!void {
+    oom(ck.esets().closure_thunks().push(ClosureThunk { call: call, target: target, thunk: thunk }))
+}
+
+pub fn closure_thunk_count(ck: &Checker) usize { ck.esets.closure_thunks.len() }
+
+/// The inferred set `S` of a closure result `Result(T, S)` written `!T` (D-1832), else None.
+pub fn closure_result_set(ck: &Checker, ret: TypeId) ?TypeId {
+    if not types.is_result(&ck.ts, ret) { return None }
+    let en = ck.ts.enum_of(ret) ?? return None
+    if en.args.len < 2 { return None }
+    let e = ck.ts.elem(en.args, 1)
+    match ck.ts.error_set_of(e) {
+        Some(es) => if es.owner == ids.NONE { Some(e) } else { None },
+        None => None,
+    }
+}
+
+/// The inferred error set of a closure type `t` written `!T` (`@type_of(f).Error`, D-1832).
+pub fn closure_type_error_set(ck: &Checker, t: TypeId) ?TypeId {
+    let info = ck.ts.closure_of(t) ?? return None
+    closure_result_set(ck, info.ret)
+}
+
+/// A closure's call function made a `fn` value of type `target` by `thunk` (D-1832).
+pub const ClosureThunk = struct {
+    pub call: u32,
+    pub target: TypeId,
+    pub thunk: u32,
 }
 
 /// The function a path names (`parse`, `util.parse`, `Parser.next`), or
@@ -1134,6 +1227,9 @@ pub const ErrorSets = linear struct {
     pub checking_needed_at: List(Span),
     pub block_chain: List(TypeId),
     pub block_via: List(?Span),
+    /// The `!T` closures whose bodies are being checked, innermost last (D-1832).
+    pub closure_sets_checking: List(TypeId),
+    pub closure_thunks: List(ClosureThunk),
 
     pub fn init(alloc: Allocator) ErrorSets {
         ErrorSets {
@@ -1147,6 +1243,8 @@ pub const ErrorSets = linear struct {
             checking_needed_at: List(Span).init(alloc),
             block_chain: List(TypeId).init(alloc),
             block_via: List(?Span).init(alloc),
+            closure_sets_checking: List(TypeId).init(alloc),
+            closure_thunks: List(ClosureThunk).init(alloc),
         }
     }
 
@@ -1162,6 +1260,10 @@ pub const ErrorSets = linear struct {
     pub fn checking_needed_at(self: &mut Self) &mut List(Span) { &mut self.checking_needed_at }
     pub fn block_chain(self: &mut Self) &mut List(TypeId) { &mut self.block_chain }
     pub fn block_via(self: &mut Self) &mut List(?Span) { &mut self.block_via }
+    pub fn closure_sets_checking(self: &mut Self) &mut List(TypeId) {
+        &mut self.closure_sets_checking
+    }
+    pub fn closure_thunks(self: &mut Self) &mut List(ClosureThunk) { &mut self.closure_thunks }
 
     pub fn deinit(self: Self) void {
         let ErrorSets {
@@ -1175,6 +1277,8 @@ pub const ErrorSets = linear struct {
             checking_needed_at,
             block_chain,
             block_via,
+            closure_sets_checking,
+            closure_thunks,
         } = self
         error_sets.deinit()
         recursive_results.deinit()
@@ -1186,5 +1290,7 @@ pub const ErrorSets = linear struct {
         checking_needed_at.deinit()
         block_chain.deinit()
         block_via.deinit()
+        closure_sets_checking.deinit()
+        closure_thunks.deinit()
     }
 }
