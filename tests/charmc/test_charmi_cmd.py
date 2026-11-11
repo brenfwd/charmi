@@ -603,6 +603,12 @@ class ProfileTests(CharmiTest):
                                   {"type": "finished", "status": "ok", "exit": 0, "profile": "bench"}])
         r = self.charmi("check", "--profile", "bench", cwd=pkg)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
+        # the profile comes from the package being built, not the working directory's
+        for args in (("test", "--profile", "bench", pkg), ("test", "--profile", "bench", os.path.join(pkg, "src", "main.charmi")),
+                     ("build", "--profile", "bench", os.path.join(pkg, "src", "main.charmi"), "-o", "x")):
+            with self.subTest(args=args):
+                r = self.charmi(*args, cwd=self.tmp)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_leak_check_order(self) -> None:
         pkg = self.package("\n[profile.dev]\nleak-check = true\n", main=LEAKS)
@@ -642,6 +648,10 @@ class ProfileTests(CharmiTest):
         self.assertIn("`--release` is `--profile release`: give one of them, not `--profile bench` too", r.stderr)
         r = self.charmi("build", "--profile", cwd=pkg)
         self.assertEqual(r.returncode, 2)
+        r = self.charmi("build", "-O4", cwd=pkg)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("error: unknown optimization level `-O4` (the levels are -O0, -O1, -O2, -O3 and -Os; or `--release`)",
+                      r.stderr)
         cases = [
             ('[profile.release]\nopt-level = 5\n',
              "`profile.release.opt-level` in `charmi.toml` must be 0, 1, 2, 3 or `\"s\"`", "opt-level = 3"),
@@ -652,7 +662,8 @@ class ProfileTests(CharmiTest):
             ('[profile.bench]\ninherits = "fast"\n',
              "`profile.bench.inherits` in `charmi.toml` names `fast`, which is not a profile", "inherit `dev`"),
             ('[profile.a]\ninherits = "b"\n[profile.b]\ninherits = "a"\n',
-             "`profile.a.inherits` in `charmi.toml` makes a cycle", "inherit `dev`"),
+             "`profile.a.inherits` in `charmi.toml` makes a cycle: `a` inherits `b` inherits `a`",
+             "make one profile of the cycle inherit a built-in one"),
             ('[profile."a b"]\n',
              "`[profile.a b]`: a profile name is a directory name of `target/`", "letters, digits"),
             ('[profile.dev]\nleak-check = 1\n',
@@ -666,6 +677,7 @@ class ProfileTests(CharmiTest):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("error[D004]: " + message, r.stderr)
                 self.assertIn(help_text, r.stderr)
+                self.assertEqual(r.stderr.count("error[D004]"), 1, r.stderr)  # a cycle is reported once
         with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write('[package]\nname = "hello"\n\n[profile.release]\nopt_level = 3\n')
         r = self.charmi("build", "--release", cwd=pkg)  # an unknown key is a note, as in [build]

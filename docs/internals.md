@@ -2931,6 +2931,16 @@ events.charmi (`diagnostic` from the `Diagnostics` accessors in the human render
 deps.package_cache_dir is its `pkg/`).  scripts/bootstrap_chain.sh links `build/bin/charmi` and `build/bin/charmc`
 to HEAD's binary; driver.default_stdlib finds `std/` above the executable's real path.
 
+Profiles (D-2027): project.read_profiles reads the root manifest's `[profile.NAME]` tables into
+`Manifest.profiles` (`ProfileSpec`: only the settings written; a dependency's are skipped) and checks every
+`inherits`; project.resolve_profile walks the `inherits` chain to a built-in (`builtin_profile`: dev, release, small)
+and applies the tables from there outward.  cli.apply_profile (run_args, before any compile; not with `--variants`)
+picks the name (`--profile` / `--release`, else `-O2` release / `-Os` small, else dev), reads the manifest around
+FILE or the working directory on diagnostics of its own, and writes the profile's settings into the CliArgs flags
+that were not given (`level_given`, `debug_given`, `static_given`, `profile_leak`), so the driver and the build
+cache see only flags; `profile_of` names `target/<profile>/`, the `Finished` line and the `--json` events.
+`tree --json` (D-2026) is pkgcmd.tree's `json` mode: package_event / package_event_rest per node.
+
 ## Driver and CLI
 
 ```
