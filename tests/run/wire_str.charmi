@@ -1,0 +1,123 @@
+// Phase 11q unit 3 (D-1761): length-prefixed strings in std.wire.  `max` counts the stated unit: bytes, Unicode
+// scalars, or UTF-16 code units (a character outside the BMP is two).  Decode checks the prefix against the byte
+// cap (`max`, `4 * max`, `3 * max`) before reading, then validates UTF-8 and checks the unit count exactly; encode
+// checks the same limits and the prefix's range: an over-long string is an error, never truncated.
+// expect-output:
+// bytes "abcd": ok abcd
+// bytes "abcde": `Bytes4.s`: length 5 exceeds max 4 (at byte 0)
+// scalars "éé": ok éé
+// scalars "ééé": `Scalars2.s`: length 3 exceeds max 2 (at byte 0)
+// scalars 9 bytes: `Scalars2.s`: length 9 exceeds max 8 (at byte 0)
+// utf16 "😀": ok 😀
+// utf16 "😀a": `Utf16_2.s`: length 3 exceeds max 2 (at byte 0)
+// utf16 "aé": ok aé
+// utf16 7 bytes: `Utf16_2.s`: length 7 exceeds max 6 (at byte 0)
+// bad continuation: `Bytes4.s`: invalid UTF-8 (at byte 0)
+// surrogate: `Bytes4.s`: invalid UTF-8 (at byte 0)
+// overlong NUL: `Bytes4.s`: invalid UTF-8 (at byte 0)
+// u16 prefix: ok abc
+// u16 prefix past the input: `Short.s`: the input ends at byte 4 (3 more bytes needed)
+// raw bytes not checked: ok 3
+// encode "abcde": `Bytes4.s`: length 5 exceeds max 4 (at byte 0)
+// encode invalid: `Bytes4.s`: invalid UTF-8 (at byte 0)
+// encode "😀a": `Utf16_2.s`: length 3 exceeds max 2 (at byte 0)
+// encode 300 bytes under a u8 prefix: `Tiny.s`: length 300 exceeds max 255 (at byte 0)
+// encode then decode "héllo😀": ok héllo😀
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 1000
+}
+
+pub const Bytes4 = struct {
+    @wire(.Str, max = 4) pub s: []u8,
+}
+
+pub const Scalars2 = struct {
+    @wire(.Str, max = 2, unit = .Scalars) pub s: []u8,
+}
+
+pub const Utf16_2 = struct {
+    @wire(.Str, max = 2, unit = .Utf16) pub s: []u8,
+}
+
+pub const Short = struct {
+    @wire(.Str, max = 100, prefix = .U16) pub s: []u8,
+}
+
+pub const Raw = struct {
+    @wire(.Bytes, max = 3) pub b: []u8,
+}
+
+pub const Tiny = struct {
+    @wire(.Bytes, prefix = .U8) pub s: []u8,
+}
+
+pub const Any = struct {
+    @wire(.Str, max = 16, unit = .Utf16) pub s: []u8,
+}
+
+fn show_str(comptime T: type, what: []u8, data: []u8, w: dyn io.Writer) !void {
+    match decode(P, T, data) {
+        Ok(x) => fmt("{}: ok {}\n", what, x.s).write_to(w)?,
+        Err(e) => fmt("{}: {}\n", what, e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn show_enc(comptime T: type, x: &T, out: &mut Out, what: []u8, w: dyn io.Writer) !void {
+    out.clear()
+    match encode(P, x, out) {
+        Ok(_) => fmt("{}: encoded {} bytes\n", what, out.as_slice().len).write_to(w)?,
+        Err(e) => fmt("{}: {}\n", what, e).write_to(w)?,
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    show_str(Bytes4, "bytes \"abcd\"", "\x04abcd", w)?
+    show_str(Bytes4, "bytes \"abcde\"", "\x05abcde", w)?
+    show_str(Scalars2, "scalars \"éé\"", "\x04éé", w)?
+    show_str(Scalars2, "scalars \"ééé\"", "\x06ééé", w)?
+    show_str(Scalars2, "scalars 9 bytes", "\x09aaaaaaaaa", w)?
+    show_str(Utf16_2, "utf16 \"😀\"", "\x04😀", w)?
+    show_str(Utf16_2, "utf16 \"😀a\"", "\x05😀a", w)?
+    show_str(Utf16_2, "utf16 \"aé\"", "\x03aé", w)?
+    show_str(Utf16_2, "utf16 7 bytes", "\x07aaaaaaa", w)?
+    show_str(Bytes4, "bad continuation", &[0x02u8, 0xc3, 0x28], w)?
+    show_str(Bytes4, "surrogate", &[0x03u8, 0xed, 0xa0, 0x80], w)?
+    show_str(Bytes4, "overlong NUL", &[0x02u8, 0xc0, 0x80], w)?
+    show_str(Short, "u16 prefix", &[0x00u8, 0x03, 0x61, 0x62, 0x63], w)?
+    show_str(Short, "u16 prefix past the input", &[0x00u8, 0x05, 0x61, 0x62], w)?
+    match decode(P, Raw, &[0x03u8, 0xff, 0xfe, 0x00]) {
+        Ok(x) => fmt("raw bytes not checked: ok {}\n", x.b.len).write_to(w)?,
+        Err(e) => fmt("raw bytes not checked: {}\n", e).write_to(w)?,
+    }
+    show_enc(Bytes4, &Bytes4 { s: "abcde" }, out, "encode \"abcde\"", w)?
+    show_enc(Bytes4, &Bytes4 { s: &[0xffu8] }, out, "encode invalid", w)?
+    show_enc(Utf16_2, &Utf16_2 { s: "😀a" }, out, "encode \"😀a\"", w)?
+    let long: [300]u8 = [0x61u8] ** 300
+    show_enc(Tiny, &Tiny { s: &long }, out, "encode 300 bytes under a u8 prefix", w)?
+    out.clear()
+    encode(P, &Any { s: "héllo😀" }, out)?
+    show_str(Any, "encode then decode \"héllo😀\"", out.as_slice(), w)?
+    Ok()
+}

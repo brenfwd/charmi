@@ -1,0 +1,1122 @@
+// std.wire: declarative binary protocols (phase 11q, decisions D-1761, D-1762,
+// D-1766; docs/std.md "Binary protocols (std.wire)").
+//
+// A message is an ordinary struct; its wire form is derived from the field
+// types, the protocol value and `@wire(..)` annotations on the fields:
+//
+//     import std.wire.*
+//
+//     pub const MC = Protocol {
+//         endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767,
+//     }
+//
+//     pub const Handshake = struct {
+//         @wire(.Varint) pub version: i32,
+//         @wire(.Str, max = 255, unit = .Utf16) pub host: []u8,
+//         pub port: u16,
+//         @wire(.Varint) pub next: i32,
+//     }
+//
+//     let h = decode(MC, Handshake, payload)?       // views into `payload`
+//     encode(MC, &h, &mut out)?
+//
+// The protocol states every default (byte order, varint kind, bool policy,
+// length prefix, length limit); a field annotation overrides one for that
+// field.  Decoding never panics and never allocates: strings and byte
+// strings are views of the input, and every length is checked against its
+// limit and the remaining input before anything is sliced.  Errors are
+// values naming the field path (`Handshake.host`) and the byte offset.
+//
+// Supported field types (unit 3 of 11q): integers up to 64 bits (fixed in
+// either byte order, or one of the varint kinds), `f32` / `f64` (IEEE 754
+// bits), `bool`, `[]u8` (`.Str`, `.Bytes`, `.Rest`) and nested structs.
+// Enums, optionals, arrays, lists and custom codecs come with unit 4; a
+// field of another type, and a linear field, is a compile error naming it.
+
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.meta.build.build
+import std.meta.text
+import std.str.fmt
+import std.str.utf8
+import std.testing
+
+// -- the protocol --------------------------------------------------------------
+
+/// Byte order of fixed-width integers and floats.
+pub const Endian = enum { Big, Little }
+
+/// How a varint maps to a number: `Leb` is the value's two's-complement bit
+/// pattern in 7-bit groups, least significant first (LEB128 for unsigned
+/// fields; Minecraft's VarInt / VarLong, where a negative number always takes
+/// the maximum length); `Sleb` is signed LEB128 (sign-extended from the last
+/// group); `Zigzag` is protobuf's `sint32` / `sint64` (zigzag, then `Leb`).
+pub const VarEnc = enum { Leb, Sleb, Zigzag }
+
+/// What decode does with a varint longer than its value needs (`0x80 0x00`
+/// for 0), or with bits beyond the field's width in its last byte: `Accept`
+/// ignores them (vanilla Minecraft), `Reject` is `VarIntTooLong`.  Encode
+/// always writes the shortest form.
+pub const Overlong = enum { Accept, Reject }
+
+/// A varint kind.  A field of `N` bits takes at most `ceil(N / 7)` bytes
+/// (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`.
+pub const VarKind = struct {
+    pub enc: VarEnc,
+    pub overlong: Overlong,
+
+    /// LEB128, canonical encodings only.
+    pub const LEB: VarKind = VarKind { enc: VarEnc.Leb, overlong: Overlong.Reject }
+    /// LEB128 accepting overlong encodings (Minecraft's VarInt and VarLong).
+    pub const LEB_LENIENT: VarKind = VarKind { enc: VarEnc.Leb, overlong: Overlong.Accept }
+}
+
+/// How a `bool` byte decodes: `Strict` takes 0 and 1 only (else `BadBool`),
+/// `Nonzero` reads any nonzero byte as true.  Encode writes 0 or 1.
+pub const Bools = enum { Strict, Nonzero }
+
+/// A length prefix: the protocol's varint kind (read as an `i32`: a negative
+/// length is `Negative`), or an unsigned fixed-width integer in the
+/// protocol's byte order.
+pub const Prefix = enum { Varint, U8, U16, U32 }
+
+/// What a string's `max` counts.  The byte cap checked on the prefix before
+/// anything is read is `max` for `Bytes`, `4 * max` for `Scalars` and
+/// `3 * max` for `Utf16` (a UTF-16 unit is at most three UTF-8 bytes); the
+/// unit count is then checked exactly.
+pub const Unit = enum { Bytes, Scalars, Utf16 }
+
+/// A protocol: every default stated.  `max_len` is the limit of every length
+/// prefix that has no `max` of its own.
+pub const Protocol = struct {
+    pub endian: Endian,
+    pub varint: VarKind,
+    pub bools: Bools,
+    pub prefix: Prefix,
+    pub max_len: usize,
+}
+
+// -- the annotation ------------------------------------------------------------
+
+/// A field's wire form, overriding the protocol's default for its type.
+pub const Kind = enum {
+    /// An integer or float in the protocol's byte order (the default).
+    Fixed,
+    /// Big-endian, whatever the protocol says.
+    Be,
+    /// Little-endian, whatever the protocol says.
+    Le,
+    /// The protocol's varint kind.
+    Varint,
+    /// LEB128 (the field's bit pattern), overlong per the protocol's kind.
+    Leb,
+    /// Signed LEB128 (signed fields).
+    Sleb,
+    /// Zigzag (signed fields).
+    Zigzag,
+    /// A length-prefixed UTF-8 string (`[]u8`): `max`, `unit`, `prefix`.
+    Str,
+    /// A length-prefixed byte string (`[]u8`): `max`, `prefix`.
+    Bytes,
+    /// The rest of the message (`[]u8`, the last field only).
+    Rest,
+}
+
+/// `@wire(kind, max = N, unit = .Utf16, prefix = .U16)`: the kind first,
+/// then the parameters that kind takes (`max`, `prefix`: `.Str` and `.Bytes`;
+/// `unit`: `.Str`, default `.Bytes`).  A parameter the kind does not take is
+/// a compile error naming the field.
+pub const wire = struct {
+    pub kind: Kind,
+    pub max: ?usize,
+    pub unit: ?Unit,
+    pub prefix: ?Prefix,
+}
+
+// -- errors --------------------------------------------------------------------
+
+/// The longest field path a `Fault` keeps; a longer one keeps its last
+/// bytes after "..".
+pub const PATH_MAX: usize = 64
+
+/// Where and what: `field()` is the path (`Login.name`, `Outer.inner.x`),
+/// `offset` the byte where the faulty item starts; `value` and `max` as each
+/// `Error` variant says (0 when unused).
+pub const Fault = struct {
+    // The path is copied into the fault, so an `Error` holds no reference:
+    // it can leave the function that owns the input or the `Out`.
+    path: [PATH_MAX]u8,
+    path_len: usize,
+    pub offset: usize,
+    pub value: i64,
+    pub max: u64,
+
+    /// The field path: `Login.name`.
+    pub fn field(self: &Self) []u8 { self.path.slice(0, self.path_len) ?? "" }
+}
+
+pub const Error = enum {
+    /// The input ends inside the field (`offset`: where it ends; `value`:
+    /// how many more bytes the field needs).
+    Truncated(Fault),
+    /// A length (`value`) over its limit (`max`); for `.Str` with a unit,
+    /// the byte cap or the unit count.
+    TooLong(Fault),
+    /// A length prefix decoded negative (`value`).
+    Negative(Fault),
+    /// A varint longer than its kind allows, or not canonical under
+    /// `Overlong.Reject`, or out of the field's range.
+    VarIntTooLong(Fault),
+    /// A `.Str` that is not valid UTF-8 (decode and encode).
+    BadUtf8(Fault),
+    /// A `bool` byte (`value`) other than 0 or 1 under `Bools.Strict`.
+    BadBool(Fault),
+    /// `value` bytes left after the message (`field`: the message).
+    TrailingBytes(Fault),
+    /// Encode could not grow its buffer.
+    @from(mem.AllocError) OutOfMemory,
+
+    /// The fault, or None for `OutOfMemory`.
+    pub fn fault(self: &Self) ?Fault {
+        match *self {
+            Error.Truncated(f) => Some(f),
+            Error.TooLong(f) => Some(f),
+            Error.Negative(f) => Some(f),
+            Error.VarIntTooLong(f) => Some(f),
+            Error.BadUtf8(f) => Some(f),
+            Error.BadBool(f) => Some(f),
+            Error.TrailingBytes(f) => Some(f),
+            Error.OutOfMemory => None,
+        }
+    }
+
+    /// "`Login.name`: length 70000 exceeds max 1024 (at byte 3)".
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match *self {
+            Error.Truncated(f) => fmt(
+                "`{}`: the input ends at byte {} ({} more bytes needed)",
+                f.field(),
+                f.offset,
+                f.value,
+            ).write_to(w),
+            Error.TooLong(f) => fmt(
+                "`{}`: length {} exceeds max {} (at byte {})",
+                f.field(),
+                f.value,
+                f.max,
+                f.offset,
+            ).write_to(w),
+            Error.Negative(f) => fmt(
+                "`{}`: negative length {} (at byte {})",
+                f.field(),
+                f.value,
+                f.offset,
+            ).write_to(w),
+            Error.VarIntTooLong(f) => fmt(
+                "`{}`: varint too long (at byte {})",
+                f.field(),
+                f.offset,
+            ).write_to(w),
+            Error.BadUtf8(f) => fmt(
+                "`{}`: invalid UTF-8 (at byte {})",
+                f.field(),
+                f.offset,
+            ).write_to(w),
+            Error.BadBool(f) => fmt(
+                "`{}`: bool byte {} is not 0 or 1 (at byte {})",
+                f.field(),
+                f.value,
+                f.offset,
+            ).write_to(w),
+            Error.TrailingBytes(f) => fmt(
+                "`{}`: {} bytes after the message (at byte {})",
+                f.field(),
+                f.value,
+                f.offset,
+            ).write_to(w),
+            Error.OutOfMemory => fmt("out of memory").write_to(w),
+        }
+    }
+}
+
+fn fault(comptime field: []u8, offset: usize, value: i64, max: u64) Fault {
+    Fault {
+        path: comptime path_bytes(field),
+        path_len: comptime path_len(field),
+        offset: offset,
+        value: value,
+        max: max
+    }
+}
+
+// The bytes of `field` that a `Fault` keeps: all of it, or ".." and its tail.
+fn path_bytes(field: []u8) [PATH_MAX]u8 {
+    var a: [PATH_MAX]u8 = [0u8] ** PATH_MAX
+    let n = path_len(field)
+    let skip = field.len -% n
+    for k in 0..PATH_MAX {
+        if k >= n { break }
+        a[k] = if skip > 0 and k < 2 { b'.' } else { *(field.get(skip +% k) ?? break) }
+    }
+    a
+}
+
+fn path_len(field: []u8) usize { if field.len > PATH_MAX { PATH_MAX } else { field.len } }
+
+// The bytes `n` needs beyond the `have` that remain (n > have).
+fn missing(n: usize, have: usize) i64 { (n -% have).bit_cast(i64) }
+
+// -- integer helpers -----------------------------------------------------------
+
+// The unsigned integer type as wide as `T` (at most 64 bits).
+fn bits_type(comptime T: type) type {
+    comptime if T.size == 1 {
+        u8
+    } else if T.size == 2 {
+        u16
+    } else if T.size == 4 {
+        u32
+    } else {
+        u64
+    }
+}
+
+fn is_int(comptime T: type) bool { T.kind_of == TypeKind.Int }
+
+fn is_float(comptime T: type) bool { T.kind_of == TypeKind.Float }
+
+// A float or a signed integer: its bits are not an unsigned value (a
+// separate `comptime if`: `T.signed` does not apply to a float).
+fn bit_cast_needed(comptime T: type) bool {
+    comptime if is_float(T) { true } else { T.signed }
+}
+
+// The bit pattern of `v` (an integer or float of at most 64 bits),
+// zero-extended.
+fn to_bits(comptime T: type, v: T) u64 {
+    comptime if T.size == 8 {
+        comptime if T == u64 { v } else { v.bit_cast(u64) }
+    } else if bit_cast_needed(T) {
+        v.bit_cast(bits_type(T)) as u64
+    } else {
+        v as u64
+    }
+}
+
+// The `T` whose bit pattern is the low bits of `raw`.
+fn from_bits(comptime T: type, raw: u64) T {
+    comptime if T.size == 8 {
+        comptime if T == u64 { raw } else { raw.bit_cast(T) }
+    } else if bit_cast_needed(T) {
+        raw.truncate(bits_type(T)).bit_cast(T)
+    } else {
+        raw.truncate(T)
+    }
+}
+
+// Width in bits of an integer type.
+fn width(comptime T: type) u64 { (T.size * 8) as u64 }
+
+// -- reading -------------------------------------------------------------------
+
+/// A read position in one message.  Every read takes the message `data`
+/// (the reader holds no view of it, so a slice it returns borrows `data`
+/// alone, not the reader), checks the remaining input and returns an `Error`
+/// naming `field` (a compile-time path such as `"Login.name"`).
+pub const In = struct {
+    pub pos: usize,
+
+    /// Bytes of `data` not read yet.
+    pub fn remaining(self: &Self, data: []u8) usize {
+        if self.pos >= data.len { return 0 }
+        data.len - self.pos
+    }
+
+    pub fn byte(self: &mut Self, comptime field: []u8, data: []u8) Error!u8 {
+        let b = *(data.get(self.pos) ?? return Err(Error.Truncated(fault(field, self.pos, 1, 0))))
+        self.pos = self.pos +% 1
+        Ok(b)
+    }
+
+    /// The next `n` bytes as a view; `Truncated` (nothing read) when fewer
+    /// remain.
+    pub fn take(self: &mut Self, comptime field: []u8, data: []u8, n: usize) Error![]u8 {
+        if n > self.remaining(data) {
+            return Err(Error.Truncated(fault(field, data.len, missing(n, self.remaining(data)), 0)))
+        }
+        let end = self.pos +% n
+        let s = data.slice(self.pos, end)
+            ?? return Err(Error.Truncated(fault(field, data.len, 0, 0)))
+        self.pos = end
+        Ok(s)
+    }
+
+    /// Everything not read yet.
+    pub fn rest(self: &mut Self, data: []u8) []u8 {
+        let s = data.slice(self.pos, data.len) ?? ""
+        self.pos = data.len
+        s
+    }
+
+    /// A fixed-width integer or float in byte order `e`.
+    pub fn fixed(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime e: Endian,
+    ) Error!T {
+        let b = self.take(field, data, T.size)?
+        var raw: u64 = 0
+        var shift: u64 = 0
+        for x in b {
+            comptime if e == Endian.Big {
+                raw = (raw << 8) | (x as u64)
+            } else {
+                raw = raw | (x as u64).shl_wrapping(shift)
+                shift = shift +% 8
+            }
+        }
+        Ok(from_bits(T, raw))
+    }
+
+    /// A `bool` byte under policy `b`.
+    pub fn boolean(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime b: Bools,
+    ) Error!bool {
+        let at = self.pos
+        let x = self.byte(field, data)?
+        comptime if b == Bools.Strict {
+            if x > 1 { return Err(Error.BadBool(fault(field, at, x as i64, 1))) }
+        }
+        Ok(x != 0)
+    }
+
+    /// A varint of kind `k` into an integer `T` of at most 64 bits.
+    pub fn varint(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+    ) Error!T {
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
+        let at = self.pos
+        let w = width(T)
+        let max_bytes = (w +% 6) / 7
+        var acc: u64 = 0
+        var i: u64 = 0
+        var last: u8 = 0
+        var prev: u8 = 0
+        loop {
+            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, at, 0, 0))) }
+            prev = last
+            last = self.byte(field, data)?
+            acc = acc | ((last & 0x7f) as u64).shl_wrapping(7 *% i)
+            if last & 0x80 == 0 { break }
+            i = i +% 1
+        }
+        let strict = k.overlong == Overlong.Reject
+        // Bits beyond the field's width in the last group.
+        let used = 7 *% i
+        let excess = used +% 7 > w and ((last & 0x7f) as u64).shr_wrapping(w -% used) != 0
+        comptime if k.enc == VarEnc.Sleb {
+            if strict and
+                i > 0 and
+                ((last == 0 and prev & 0x40 == 0) or (last == 0x7f and prev & 0x40 != 0)) {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            let shift = used +% 7
+            if shift < 64 and last & 0x40 != 0 {
+                acc = acc | (0xffffffffffffffff as u64).shl_wrapping(shift)
+            }
+            if shift > 64 and (last & 0x7f) != 0 and (last & 0x7f) != 0x7f {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            let v = T.try_from(acc.bit_cast(i64))
+                ?? return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            Ok(v)
+        } else {
+            if strict and i > 0 and last == 0 {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            if excess and (strict or k.enc == VarEnc.Zigzag) {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            comptime if k.enc == VarEnc.Zigzag {
+                let mag = acc >> 1
+                Ok(from_bits(T, if acc & 1 == 1 { ~mag } else { mag }))
+            } else {
+                Ok(from_bits(T, acc))
+            }
+        }
+    }
+
+    /// A length in `0..=max` written as prefix `p` of protocol `proto`;
+    /// also at most the remaining input, checked before anything is sliced.
+    pub fn length(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+    ) Error!usize {
+        let at = self.pos
+        let n: i64 = comptime if p == Prefix.Varint {
+            self.varint(field, data, i32, proto.varint)? as i64
+        } else if p == Prefix.U8 {
+            self.fixed(field, data, u8, proto.endian)? as i64
+        } else if p == Prefix.U16 {
+            self.fixed(field, data, u16, proto.endian)? as i64
+        } else {
+            self.fixed(field, data, u32, proto.endian)? as i64
+        }
+        if n < 0 { return Err(Error.Negative(fault(field, at, n, max as u64))) }
+        let u = n.bit_cast(u64) as usize
+        if u > max { return Err(Error.TooLong(fault(field, at, n, max as u64))) }
+        if u > self.remaining(data) {
+            return Err(Error.Truncated(fault(field, data.len, missing(u, self.remaining(data)), 0)))
+        }
+        Ok(u)
+    }
+
+    /// A length-prefixed byte string of at most `max` bytes.
+    pub fn bytes(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+    ) Error![]u8 {
+        let n = self.length(field, data, proto, p, max)?
+        self.take(field, data, n)
+    }
+
+    /// A length-prefixed UTF-8 string of at most `max` `unit`s.
+    pub fn str(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        comptime unit: Unit,
+    ) Error![]u8 {
+        let at = self.pos
+        let n = self.length(field, data, proto, p, byte_cap(max, unit))?
+        let s = self.take(field, data, n)?
+        let units = count_units(s, unit) ?? return Err(Error.BadUtf8(fault(field, at, 0, 0)))
+        if units > max {
+            return Err(Error.TooLong(fault(field, at, units.bit_cast(i64), max as u64)))
+        }
+        Ok(s)
+    }
+}
+
+// What keeps `T` from being a varint of kind `k`, or "".
+fn varint_problem(comptime T: type, comptime k: VarKind) []u8 {
+    comptime if not is_int(T) {
+        return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T)
+    }
+    comptime if T.size > 8 {
+        return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T)
+    }
+    comptime if k.enc != VarEnc.Leb and not T.signed {
+        return text.fmt(
+            "std.wire: `{}` is unsigned: use `.Leb` or `.Varint` (sleb128 and zigzag are for signed fields)",
+            T,
+        )
+    }
+    ""
+}
+
+// The byte cap of a string of `max` `unit`s (saturating).
+fn byte_cap(max: usize, comptime unit: Unit) usize {
+    comptime if unit == Unit.Bytes {
+        max
+    } else if unit == Unit.Scalars {
+        max.checked_mul(4) ?? usize.MAX
+    } else {
+        max.checked_mul(3) ?? usize.MAX
+    }
+}
+
+// The number of `unit`s in `s`, or None when `s` is not valid UTF-8.
+fn count_units(s: []u8, comptime unit: Unit) ?usize {
+    match utf8.validate(s) {
+        Ok(_) => {},
+        Err(_) => return None,
+    }
+    comptime if unit == Unit.Bytes { return Some(s.len) }
+    var n: usize = 0
+    for b in s {
+        if not utf8.is_continuation(b) {
+            n = n +% 1
+            // A four-byte sequence is two UTF-16 units.
+            comptime if unit == Unit.Utf16 {
+                if b >= 0xf0 { n = n +% 1 }
+            }
+        }
+    }
+    Some(n)
+}
+
+// -- writing -------------------------------------------------------------------
+
+/// The output of `encode`: a growable buffer and the field being written
+/// (named by errors).  Linear through its `List`: `deinit` it.
+pub const Out = struct {
+    pub buf: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Out { Out { buf: List(u8).init(alloc) } }
+
+    /// The bytes written so far.
+    pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
+
+    /// Forgets the bytes written (keeps the memory).
+    pub fn clear(self: &mut Self) void { self.buf.clear() }
+
+    pub fn deinit(self: Self) void {
+        let Out { buf } = self
+        buf.deinit()
+    }
+
+    pub fn byte(self: &mut Self, b: u8) Error!void {
+        self.buf.push(b)?
+        Ok()
+    }
+
+    pub fn raw(self: &mut Self, b: []u8) Error!void {
+        self.buf.extend_from_slice(b)?
+        Ok()
+    }
+
+    /// A fixed-width integer or float in byte order `e`.
+    pub fn fixed(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime e: Endian,
+        v: T,
+    ) Error!void {
+        let raw = to_bits(T, v)
+        let n = T.size as u64
+        var i: u64 = 0
+        while i < n {
+            let shift = comptime if e == Endian.Big { (n -% 1 -% i) *% 8 } else { i *% 8 }
+            self.byte(raw.shr_wrapping(shift).truncate(u8))?
+            i = i +% 1
+        }
+        Ok()
+    }
+
+    pub fn boolean(self: &mut Self, comptime field: []u8, v: bool) Error!void {
+        self.byte(if v { 1 } else { 0 })
+    }
+
+    /// A varint of kind `k` (always the shortest form).
+    pub fn varint(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+        v: T,
+    ) Error!void {
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
+        comptime if k.enc == VarEnc.Sleb {
+            var s = v as i64
+            loop {
+                let b = s.bit_cast(u64).truncate(u8) & 0x7f
+                s = s >> 7
+                if (s == 0 and b & 0x40 == 0) or (s == -1 and b & 0x40 != 0) {
+                    self.byte(b)?
+                    return Ok()
+                }
+                self.byte(b | 0x80)?
+            }
+        } else {
+            var u = comptime if k.enc == VarEnc.Zigzag {
+                let s = v as i64
+                let z = s.bit_cast(u64).shl_wrapping(1) ^ (s >> 63).bit_cast(u64)
+                z & (0xffffffffffffffff as u64).shr_wrapping(64 -% width(T))
+            } else {
+                to_bits(T, v)
+            }
+            loop {
+                let b = u.truncate(u8) & 0x7f
+                u = u >> 7
+                if u == 0 {
+                    self.byte(b)?
+                    return Ok()
+                }
+                self.byte(b | 0x80)?
+            }
+        }
+    }
+
+    /// A length `n` as prefix `p`; `TooLong` over `max` or over what the
+    /// prefix can hold.
+    pub fn length(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        n: usize,
+        max: usize,
+    ) Error!void {
+        let cap: usize = comptime if p == Prefix.Varint {
+            i32.MAX as usize
+        } else if p == Prefix.U8 {
+            u8.MAX as usize
+        } else if p == Prefix.U16 {
+            u16.MAX as usize
+        } else {
+            u32.MAX as usize
+        }
+        let limit = if max < cap { max } else { cap }
+        if n > limit {
+            return Err(Error.TooLong(fault(field, self.buf.len(), n.bit_cast(i64), limit as u64)))
+        }
+        comptime if p == Prefix.Varint {
+            self.varint(field, i32, proto.varint, n.truncate(i32))
+        } else if p == Prefix.U8 {
+            self.fixed(field, u8, proto.endian, n.truncate(u8))
+        } else if p == Prefix.U16 {
+            self.fixed(field, u16, proto.endian, n.truncate(u16))
+        } else {
+            self.fixed(field, u32, proto.endian, n.truncate(u32))
+        }
+    }
+
+    pub fn bytes(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        b: []u8,
+    ) Error!void {
+        self.length(field, proto, p, b.len, max)?
+        self.raw(b)
+    }
+
+    /// A string of at most `max` `unit`s: an over-long string is `TooLong`,
+    /// never truncated; invalid UTF-8 is `BadUtf8`.
+    pub fn str(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        comptime unit: Unit,
+        s: []u8,
+    ) Error!void {
+        let units = count_units(s, unit)
+            ?? return Err(Error.BadUtf8(fault(field, self.buf.len(), 0, 0)))
+        if units > max {
+            return Err(Error.TooLong(fault(field, self.buf.len(), units.bit_cast(i64), max as u64)))
+        }
+        self.bytes(field, proto, p, byte_cap(max, unit), s)
+    }
+}
+
+// -- deriving --------------------------------------------------------------------
+
+/// Decodes one `P` from all of `data`: bytes left over are `TrailingBytes`.
+pub fn decode(comptime proto: Protocol, comptime P: type, data: []u8) Error!P {
+    comptime if P.linear { @compile_error(linear_message(P)) }
+    var r = In { pos: 0 }
+    let p = read(proto, P, data, &mut r)?
+    if r.remaining(data) != 0 {
+        return Err(
+            Error.TrailingBytes(
+                fault(comptime short_name(P), r.pos, r.remaining(data).bit_cast(i64), 0),
+            ),
+        )
+    }
+    Ok(p)
+}
+
+/// Decodes one `P` from `data` at `r`, leaving the rest to the caller.
+pub fn read(comptime proto: Protocol, comptime P: type, data: []u8, r: &mut In) Error!P {
+    comptime if P.linear { @compile_error(linear_message(P)) }
+    read_struct(proto, P, data, r, comptime short_name(P))
+}
+
+/// Appends the wire form of `*p` to `out`.
+pub fn encode(comptime proto: Protocol, comptime P: type, p: &P, out: &mut Out) Error!void {
+    write_struct(proto, P, p, out, comptime short_name(P))
+}
+
+fn read_struct(
+    comptime proto: Protocol,
+    comptime P: type,
+    data: []u8,
+    r: &mut In,
+    comptime path: []u8,
+) Error!P {
+    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime check_struct(P, path)
+    Ok(build(P, fn (comptime f) {
+        read_field(
+            proto,
+            f.ty,
+            comptime f.annotation(wire),
+            data,
+            r,
+            comptime field_path(path, f.name),
+        )?
+    }))
+}
+
+fn write_struct(
+    comptime proto: Protocol,
+    comptime P: type,
+    p: &P,
+    out: &mut Out,
+    comptime path: []u8,
+) Error!void {
+    comptime check_struct(P, path)
+    comptime for f in P.fields {
+        write_field(
+            proto,
+            f.ty,
+            comptime f.annotation(wire),
+            &@field(*p, f.name),
+            out,
+            comptime field_path(path, f.name),
+        )?
+    }
+    Ok()
+}
+
+fn read_field(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?wire,
+    data: []u8,
+    r: &mut In,
+    comptime path: []u8,
+) Error!T {
+    comptime if field_problem(T, a, path).len > 0 {
+        @compile_error(field_problem(T, a, path))
+    } else if T.kind_of == TypeKind.Struct {
+        read_struct(proto, T, data, r, path)
+    } else {
+        comptime if T == bool {
+            r.boolean(path, data, proto.bools)
+        } else if kind(a) == Kind.Str {
+            r.str(
+                path,
+                data,
+                proto,
+                comptime prefix(proto, a),
+                comptime limit(proto, a),
+                comptime unit(a),
+            )
+        } else if kind(a) == Kind.Bytes {
+            r.bytes(path, data, proto, comptime prefix(proto, a), comptime limit(proto, a))
+        } else if kind(a) == Kind.Rest {
+            Ok(r.rest(data))
+        } else if kind(a) == Kind.Fixed {
+            r.fixed(path, data, T, proto.endian)
+        } else if kind(a) == Kind.Be {
+            r.fixed(path, data, T, Endian.Big)
+        } else if kind(a) == Kind.Le {
+            r.fixed(path, data, T, Endian.Little)
+        } else {
+            r.varint(path, data, T, comptime var_kind(proto, kind(a)))
+        }
+    }
+}
+
+fn write_field(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?wire,
+    v: &T,
+    out: &mut Out,
+    comptime path: []u8,
+) Error!void {
+    comptime if field_problem(T, a, path).len > 0 {
+        @compile_error(field_problem(T, a, path))
+    } else if T.kind_of == TypeKind.Struct {
+        write_struct(proto, T, v, out, path)
+    } else {
+        comptime if T == bool {
+            out.boolean(path, *v)
+        } else if kind(a) == Kind.Str {
+            out.str(
+                path,
+                proto,
+                comptime prefix(proto, a),
+                comptime limit(proto, a),
+                comptime unit(a),
+                *v,
+            )
+        } else if kind(a) == Kind.Bytes {
+            out.bytes(path, proto, comptime prefix(proto, a), comptime limit(proto, a), *v)
+        } else if kind(a) == Kind.Rest {
+            out.raw(*v)
+        } else if kind(a) == Kind.Fixed {
+            out.fixed(path, T, proto.endian, *v)
+        } else if kind(a) == Kind.Be {
+            out.fixed(path, T, Endian.Big, *v)
+        } else if kind(a) == Kind.Le {
+            out.fixed(path, T, Endian.Little, *v)
+        } else {
+            out.varint(path, T, comptime var_kind(proto, kind(a)), *v)
+        }
+    }
+}
+
+// -- comptime schema -------------------------------------------------------------
+
+fn kind(comptime a: ?wire) Kind {
+    match a { Some(w) => w.kind, None => Kind.Fixed }
+}
+
+fn limit(comptime proto: Protocol, comptime a: ?wire) usize {
+    match a { Some(w) => w.max ?? proto.max_len, None => proto.max_len }
+}
+
+fn unit(comptime a: ?wire) Unit {
+    match a { Some(w) => w.unit ?? Unit.Bytes, None => Unit.Bytes }
+}
+
+fn prefix(comptime proto: Protocol, comptime a: ?wire) Prefix {
+    match a { Some(w) => w.prefix ?? proto.prefix, None => proto.prefix }
+}
+
+fn var_kind(comptime proto: Protocol, comptime k: Kind) VarKind {
+    comptime if k == Kind.Varint {
+        proto.varint
+    } else if k == Kind.Leb {
+        VarKind { enc: VarEnc.Leb, overlong: proto.varint.overlong }
+    } else if k == Kind.Sleb {
+        VarKind { enc: VarEnc.Sleb, overlong: proto.varint.overlong }
+    } else {
+        VarKind { enc: VarEnc.Zigzag, overlong: proto.varint.overlong }
+    }
+}
+
+// `@wire`'s kind takes a length prefix and a max.
+fn has_len(comptime a: ?wire) bool { kind(a) == Kind.Str or kind(a) == Kind.Bytes }
+
+// The annotation gives `max` or `prefix`.
+fn gives_len_params(comptime a: ?wire) bool {
+    match a { Some(w) => w.max.is_some() or w.prefix.is_some(), None => false }
+}
+
+// The annotation gives `unit`.
+fn gives_unit(comptime a: ?wire) bool {
+    match a { Some(w) => w.unit.is_some(), None => false }
+}
+
+fn kind_name(comptime k: Kind) []u8 {
+    match k {
+        Kind.Fixed => "Fixed",
+        Kind.Be => "Be",
+        Kind.Le => "Le",
+        Kind.Varint => "Varint",
+        Kind.Leb => "Leb",
+        Kind.Sleb => "Sleb",
+        Kind.Zigzag => "Zigzag",
+        Kind.Str => "Str",
+        Kind.Bytes => "Bytes",
+        Kind.Rest => "Rest",
+    }
+}
+
+// `T`'s name without its module path: `Login` for `app.proto.Login`.
+fn short_name(comptime T: type) []u8 {
+    let n = text.name(T)
+    var start: usize = 0
+    var i: usize = 0
+    while i < n.len {
+        let c = *(n.get(i) ?? return n)
+        if c == b'(' { break }
+        if c == b'.' { start = i +% 1 }
+        i = i +% 1
+    }
+    n.slice(start, n.len) ?? n
+}
+
+fn field_path(comptime path: []u8, comptime name: []u8) []u8 {
+    text.concat(text.concat(path, "."), name)
+}
+
+fn check_struct(comptime P: type, comptime path: []u8) void {
+    comptime if P.kind_of != TypeKind.Struct {
+        @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
+    }
+    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime for f in P.fields {
+        comptime if f.name != P.fields[P.fields.len - 1].name {
+            comptime if kind(f.annotation(wire)) == Kind.Rest {
+                @compile_error(
+                    text.fmt(
+                        "std.wire: `{}` is `.Rest` but not the last field of `{}`",
+                        (field_path(path, f.name), P),
+                    ),
+                )
+            }
+            comptime if ends_in_rest(f.ty) {
+                @compile_error(
+                    text.fmt(
+                        "std.wire: `{}` ends in a `.Rest` field, so it must be the last field of `{}`",
+                        (field_path(path, f.name), P),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+// `T` is a struct whose last field (or its last field's last field, ..) is
+// `.Rest`: it takes the rest of the message.
+fn ends_in_rest(comptime T: type) bool {
+    comptime if T.kind_of == TypeKind.Struct {
+        comptime for f in T.fields {
+            comptime if f.name == T.fields[T.fields.len - 1].name {
+                comptime if kind(f.annotation(wire)) == Kind.Rest { return true }
+                return ends_in_rest(f.ty)
+            }
+        }
+    }
+    false
+}
+
+// The error for a linear message `P`, naming its first linear field.
+fn linear_message(comptime P: type) []u8 {
+    comptime if P.kind_of == TypeKind.Struct {
+        comptime for f in P.fields {
+            comptime if f.ty.linear {
+                return text.fmt(
+                    "std.wire: `{}.{}` is a `{}`, which is linear; a wire message holds no linear fields (a decode that fails later could not release it)",
+                    (short_name(P), f.name, f.ty),
+                )
+            }
+        }
+    }
+    text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields", P)
+}
+
+// What is wrong with the field `path` of type `T` and annotation `a`, or
+// "" (checked before any reader is instantiated, so a misuse is one error
+// naming the field, not a cascade from inside std.wire).
+fn field_problem(comptime T: type, comptime a: ?wire, comptime path: []u8) []u8 {
+    comptime if T.kind_of == TypeKind.Struct {
+        comptime if a.is_some() {
+            return text.fmt("std.wire: `{}` is a struct; `@wire` goes on its fields", path)
+        }
+    } else if T == []u8 {
+        comptime if a.is_none() {
+            return text.fmt(
+                "std.wire: `{}` is a `[]u8` with no wire form: add `@wire(.Str, max = N)`, `@wire(.Bytes, max = N)` or `@wire(.Rest)`",
+                path,
+            )
+        }
+        comptime if not has_len(a) and kind(a) != Kind.Rest {
+            return text.fmt(
+                "std.wire: `{}` is a `[]u8`; `.{}` is for numbers: use `.Str`, `.Bytes` or `.Rest`",
+                (path, kind_name(kind(a))),
+            )
+        }
+    } else if T == bool {
+        comptime if a.is_some() {
+            return text.fmt(
+                "std.wire: `{}` is a `bool` (one byte, decoded per the protocol's `bools`); it takes no `@wire`",
+                path,
+            )
+        }
+    } else if is_int(T) or is_float(T) {
+        comptime if T.size > 8 {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; integers and floats up to 64 bits have a wire form",
+                (path, T),
+            )
+        }
+        comptime if has_len(a) or kind(a) == Kind.Rest {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; `.{}` is for `[]u8` fields",
+                (path, T, kind_name(kind(a))),
+            )
+        }
+        comptime if is_float(T) and
+            kind(a) != Kind.Fixed and
+            kind(a) != Kind.Be and
+            kind(a) != Kind.Le {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; a float is fixed-width: `.Fixed`, `.Be` or `.Le`",
+                (path, T),
+            )
+        }
+        comptime if is_int(T) and (kind(a) == Kind.Sleb or kind(a) == Kind.Zigzag) {
+            comptime if not T.signed {
+                return text.fmt(
+                    "std.wire: `{}` is a `{}`, which is unsigned: `.{}` is for signed fields; use `.Leb` or `.Varint`",
+                    (path, T, kind_name(kind(a))),
+                )
+            }
+        }
+    } else {
+        return text.fmt(
+            "std.wire: `{}` is a `{}`, which has no wire form yet (11q unit 3: integers, floats, `bool`, `[]u8`, structs)",
+            (path, T),
+        )
+    }
+    comptime if not has_len(a) and gives_len_params(a) {
+        return text.fmt(
+            "std.wire: `{}`: `max` and `prefix` go with `.Str` and `.Bytes`, not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    comptime if kind(a) != Kind.Str and gives_unit(a) {
+        return text.fmt(
+            "std.wire: `{}`: `unit` goes with `.Str`, not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    ""
+}
+
+// -- tests -------------------------------------------------------------------------
+
+const TEST_PROTO: Protocol = Protocol {
+    endian: Endian.Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: Bools.Strict,
+    prefix: Prefix.Varint,
+    max_len: 32767,
+}
+
+const TestHandshake = struct {
+    @wire(.Varint) version: i32,
+    @wire(.Str, max = 255, unit = .Utf16) host: []u8,
+    port: u16,
+    @wire(.Varint) next: i32,
+}
+
+test "a handshake round-trips and a cut one names its field" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    let h = TestHandshake { version: 763, host: "localhost", port: 25565, next: 2 }
+    encode(TEST_PROTO, &h, &mut out)?
+    testing.expect_eq(usize, 15, out.as_slice().len)?
+    let d = decode(TEST_PROTO, TestHandshake, out.as_slice())?
+    testing.expect_eq(i32, 763, d.version)?
+    testing.expect_eq([]u8, "localhost", d.host)?
+    testing.expect_eq(u16, 25565, d.port)?
+    match decode(TEST_PROTO, TestHandshake, out.as_slice().slice(0, 5) ?? "") {
+        Err(Error.Truncated(f)) => testing.expect_eq([]u8, "TestHandshake.host", f.field())?,
+        _ => testing.expect(false)?,
+    }
+}

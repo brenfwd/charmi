@@ -153,104 +153,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).
   (D-1760): `build(P, fn (comptime f) { r.read(f.ty)? })` is the struct
   literal of `P` with the closure's body checked per field (C013 when
   misused); generic decoders and defaults need no `quote` macro.
-* `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
-  `Map`, `Set` (each linear, holding the allocator it was made with).
-
-### Collections: `Arena(T, Id)` for tables that only grow (phase 11l, D-1713)
-
-An arena is a `List(T)` whose positions are typed ids.  Declare one id type
-per arena, with a niche so that "no id" is `None` at no cost:
-
-```charmi
-import std.collections.Arena
-
-const NodeId = distinct(.niche = u32.MAX) u32
-const Node = struct { name: []u8, parent: ?NodeId }   // `?NodeId` is 4 bytes
-
-const Tree = linear struct {
-    nodes: Arena(Node, NodeId),
-
-    fn deinit(self: Self) void {
-        let Tree { nodes } = self   // move the arena out of the owner, then free it
-        nodes.deinit()
-    }
-
-    fn add(self: &mut Self, name: []u8, parent: ?NodeId) AllocError!NodeId {
-        self.nodes.push(Node { name: name, parent: parent })
-    }
-
-    fn parent_name(self: &Self, id: NodeId) ?[]u8 {
-        let p = self.nodes.get(id)?.parent?
-        Some(self.nodes.get(p)?.name)
-    }
-}
-```
-
-`push(x) AllocError!Id` returns the new value's id (`OutOfMemory` also when
-`Id` has no values left: `next_id()` is `None`); `get(id) ?&T` and
-`get_mut(id) ?&mut T` are `None` only for an id the arena never handed out;
-`len`, `is_empty`, `as_slice`, `ids()` (every id in order), `iter()` (`(Id,
-&T)` pairs), `with_capacity`, `deinit`.  An id of another arena is a type
-error.  Nothing is removed: use `Slab(T)`, whose keys carry a generation,
-when values come and go.
-
-### Options and results (phase 11r, D-1771)
-
-Besides `??`, `?`, `is` and `match`, `?T` has `map(f)`, `ok_or(e)`,
-`ok_or_else(f)`, `as_ref()` and `as_mut()`, and `E!T` has `map(f)`, `map_err(f)`, `ok()` and `err()`:
-
-```charmi
-fn hp_of(ps: []Player, id: u32) LookupError!i32 {
-    let p = find(ps, id).ok_or(.NotFound)?   // `.NotFound`: this function's error enum
-    Ok(p.hp)
-}
-let digit = parse_digit(c).ok() ?? 0         // drops the error
-let key = self.key.as_ref() ?? return        // ?&Key: borrows the field, works for a linear Key
-```
-
-`ok_or`'s error is evaluated first and must be free (T001 for a linear one:
-use `match`); `ok_or_else(fn () { .. })` builds it only for `None`; `ok()` /
-`err()` drop the other side, which must be free (L006).  The `.Name` / closure
-hint comes from the enclosing function's declared `E!T`; in a `!T` function
-(or a `let`) name the type: `ok_or(RegError.BadName)`,
-`ok_or_else(fn () RegError { .BadName })`.
-
-### Collections (phase 11r, D-1773)
-
-`List(T)` adds `find(pred) ?&T` and `position(pred) ?usize`, whose predicate
-may capture, and `push_n(n, v)` / `resize(n, v)` for copyable `T`:
-
-```charmi
-let id: u32 = 7                              // `|id|` captures this local
-let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
-buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
-```
-
-Every container over an allocator is made with `X.init(alloc)`, `String`
-too (`String.init(alloc)`; `String.new` is the old name, D-1774).
-
-### Strings and ASCII (phase 11r, D-1773)
-
-`std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
-`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, and reads a digit with
-`to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
-UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
-(`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
-
-```charmi
-import std.ascii
-import std.str.String                        // `String.init(alloc)`; `Str` is `std.str.Str`
-fn valid_name(s: []u8) bool {
-    for c in s { if not (ascii.is_alnum(c) or c == b'_') { return false } }
-    s.len >= 3 and s.len <= 16
-}
-```
-
-Generic std functions whose `comptime T: type` a later parameter names as `T`, `&T`, `&mut T`, `[]T` or `*T` take it
-from that argument (phase 11x, decisions D-1833): `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
-`mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
-(`mem.swap(u32, &mut a, &mut b)`).  A generic struct argument (`&mut List(T)`) is not a source yet, so
-`sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` keeps its types.
+* `std.wire` (phase 11q, D-1761, D-1762, D-1766): binary protocols derived
+  from structs: `Protocol`, `VarKind`, the `@wire(..)` annotation,
+  `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
+  see "Binary protocols" below.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
@@ -700,6 +606,105 @@ doc.deinit()                                                       // after the 
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
+
+## Binary protocols: `std.wire` (phase 11q)
+
+`std.wire` (decisions D-1761, D-1762, D-1766) derives the wire form of a message from its struct: the field types,
+one `Protocol` value that states every default, and `@wire(..)` annotations where a field differs.  Decoding never
+panics and never allocates: strings and byte strings are views of the input, every length is checked against its
+limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
+path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
+appends to an `Out` buffer.
+
+```
+import std.wire.*
+
+pub const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
+
+pub const Handshake = struct {
+    @wire(.Varint) pub version: i32,
+    @wire(.Str, max = 255, unit = .Utf16) pub host: []u8,   // a view into the payload
+    pub port: u16,                                          // big-endian: the protocol says so
+    @wire(.Varint) pub next: i32,
+}
+
+let h = decode(MC, Handshake, payload)?        // Error!Handshake; bytes left over are TrailingBytes
+var out = Out.init(env.allocator())            // any allocator; only encode allocates
+defer out.deinit()
+encode(MC, &h, &mut out)?                      // `encode(MC, Handshake, &h, &mut out)` also works
+let bytes = out.as_slice()                     // the message
+
+match decode(MC, Handshake, bytes.slice(0, 5) ?? "") {
+    Ok(_) => {},
+    Err(e) => fmt("bad handshake: {}\n", e).write_to(w)?,   // `Handshake.host`: the input ends at byte 5 (7 more bytes needed)
+}
+```
+
+Test inputs are byte arrays or strings: `&[0x02u8, 0xc3, 0xa9]` (the `u8` on the first element types the array) or
+`"\x03abc"`; a truncated input is `bytes.slice(0, n) ?? ""` (indexing a range is not bounds-checked away).
+
+`import std.wire.*` brings `wire` (the annotation's type), `Protocol`, `decode` and the rest into scope: an annotation
+is written with one name (`@wire`), and `import std.wire` alone binds that name to the module (D-1766).
+
+**The protocol** (no field has a default; each is stated):
+
+| field | values | meaning |
+| --- | --- | --- |
+| `endian` | `.Big`, `.Little` | byte order of fixed-width integers and floats |
+| `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire(.Varint)` fields and `.Varint` length prefixes use |
+| `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
+| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` fields without their own |
+| `max_len` | a `usize` | the limit of every length without its own `max` |
+
+**Representations** (each has a test in tests/run/wire_*.charmi):
+
+| field type | `@wire` | wire form |
+| --- | --- | --- |
+| integer up to 64 bits | none or `.Fixed` / `.Be` / `.Le` | `T.size` bytes in the protocol's / the given byte order |
+| integer up to 64 bits | `.Varint` / `.Leb` / `.Sleb` / `.Zigzag` | a varint (below) |
+| `f32`, `f64` | none or `.Fixed` / `.Be` / `.Le` | the IEEE 754 bit pattern in that order (NaN payloads kept) |
+| `bool` | none | one byte, decoded per `bools` |
+| `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
+| `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
+| `[]u8` | `.Rest` (last field only) | every remaining byte of the message |
+| a struct | none | its fields in order (paths `Outer.inner.x`) |
+
+A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.
+Enums, optionals, arrays, lists and custom codecs (`wire_encode` / `wire_decode`) follow in unit 4 of 11q; any other
+field type, a parameter a kind does not take (`max` on an integer, `unit` on `.Bytes`), `.Rest` before the last
+field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path (one error, its
+span still inside std.wire until unit 4).
+
+**Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
+7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
+takes the maximum length), `.Sleb` (signed LEB128) or `.Zigzag` (protobuf `sint32` / `sint64`).  A field of `N` bits
+takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`, a cut-off one
+`Truncated`.  `overlong` says what decode does with an encoding longer than its value needs (`0x80 0x00` for 0) or
+with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what vanilla
+Minecraft does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
+`.Sleb` and `.Zigzag` on a field use the protocol's `overlong`; they always reject a value outside the field's range
+(they are not wrap encodings).  Write `.Varint` for "the protocol's varint" (what most fields want); `.Leb`, `.Sleb`
+and `.Zigzag` name an encoding the protocol's default is not (protobuf: `.Varint` for `int32`, `.Zigzag` for
+`sint32`).  `VarIntTooLong`'s offset is the varint's first byte.  A `.Varint` length prefix is read as an `i32`: a
+negative length is `Negative`, never a huge `usize`.
+
+**Strings and limits.**  `max` counts `unit`s: bytes (the default), Unicode scalars or UTF-16 code units (Java's and
+Minecraft's `String.length()`: a character outside the BMP is two).  Decode checks the prefix against a byte cap
+first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaining input, then validates UTF-8
+(`BadUtf8`, never a lossy replace) and checks the unit count exactly.  Encode checks the same limit and the prefix's
+own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
+
+**Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
+`value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit), `Negative`, `VarIntTooLong`, `BadUtf8`,
+`BadBool` (`value` the byte), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `format` prints
+"`Login.name`: length 70000 exceeds max 1024 (at byte 3)".  An `Error` holds no reference (the path is copied, at most
+`PATH_MAX` = 64 bytes), so `?` can carry it out of the function that owns the input or the `Out`.
+
+**Primitives** for hand-written parts and custom codecs: `In { pos: 0 }` is a read position; every read takes the
+message (`r.fixed("Hdr.len", data, u16, .Big)`, `r.varint(field, data, T, kind)`, `r.boolean`, `r.length`,
+`r.bytes`, `r.str`, `r.take`, `r.rest`, `r.remaining(data)`), so a slice it returns borrows `data` alone and the
+reader can go on.  `Out` has the mirror methods (`fixed`, `varint`, `boolean`, `length`, `bytes`, `str`, `raw`,
+`byte`).  `read(proto, P, data, &mut r)` decodes one message and leaves the rest of the input.
 
 ## Portability (phase 6h)
 

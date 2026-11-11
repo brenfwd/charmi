@@ -709,3 +709,19 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
 - T008 for an unknown annotation argument (`@json(nme = ..)`) has no "did you mean `name`" (nor does any struct
   literal's T008).
+
+### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
+- Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
+  fails (the entry above); then lift the check (std/wire.charmi `linear_message`).
+- Schema errors (C011 through `@compile_error`) point into std/wire.charmi, not at the user's field (the text names
+  the field path): C014 or a user span for `@compile_error` (D-1764).
+- Length-delimited sub-messages (MQTT "remaining length", any frame whose length prefix covers a struct): today
+  encode the body into a second `Out`, then the header, then `out.raw(body)`; decode with `read`, `r.take`, and a
+  second `decode`.  Wanted: a `Framed` field or `Out` length back-patching (D-1764's `Framed`).
+- A per-field varint byte cap (`@wire(.Varint, max_bytes = 4)`, MQTT); bit fields (`.bits(n)`, D-1761); conditional
+  fields (`present_if`, D-1765).
+- `import std.wire.*` brings generic names (`Kind`, `Unit`, `Prefix`, `read`, `In`, `Out`): decide with D-1760's
+  annotation-name question (dotted `@wire.field(..)` would let users `import std.wire` instead).
+- A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
+  (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
+  bytes".

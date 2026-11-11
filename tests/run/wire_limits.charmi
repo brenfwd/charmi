@@ -1,0 +1,243 @@
+// Phase 11q unit 3 (D-1761): limits and hostile input in std.wire.  Every prefix kind at its max and max + 1; the
+// protocol's `max_len` when a field has no `max`; a negative VarInt length; an announced length far beyond the
+// input fails before anything is sliced (decode takes no allocator at all); trailing bytes; `.Rest`; nested field
+// paths and a path longer than `PATH_MAX`.  Then a bounded fuzz loop: seeded random inputs (at most 40 bytes; none
+// happens to be a valid message, which the strict bool and UTF-8 checks make rare: the property is "no panic"),
+// mutated valid messages and every truncation of valid messages decode without a panic, every truncation is an
+// error, and every input that decodes re-encodes to exactly itself (the canonical protocol is a bijection).
+// expect-output:
+// varint prefix at max: ok 3
+// varint prefix over max: `ByVarint.b`: length 4 exceeds max 3 (at byte 0)
+// u8 prefix at max: ok 3
+// u8 prefix over max: `ByU8.b`: length 4 exceeds max 3 (at byte 0)
+// u16 prefix at max: ok 3
+// u16 prefix over max: `ByU16.b`: length 4 exceeds max 3 (at byte 0)
+// u32 prefix at max: ok 3
+// u32 prefix over max: `ByU32.b`: length 4 exceeds max 3 (at byte 0)
+// protocol max_len: `Default.b`: length 6 exceeds max 5 (at byte 0)
+// negative length: `ByVarint.b`: negative length -1 (at byte 0)
+// huge length: `Huge.b`: the input ends at byte 6 (4294967293 more bytes needed)
+// trailing: `ByU8`: 2 bytes after the message (at byte 4)
+// rest: 1 then 3 bytes
+// nested: `Outer.inner.x`: the input ends at byte 2 (1 more bytes needed)
+// long path kept: 64 bytes, starts with "..": true
+// fuzz random: 3000 inputs, 0 decoded, no panic, re-encode exact: true
+// fuzz mutated: 3000 inputs, 1775 decoded, no panic, re-encode exact: true
+// fuzz truncated: every proper prefix is an error: true
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 5
+}
+
+pub const ByVarint = struct {
+    @wire(.Bytes, max = 3) pub b: []u8,
+}
+
+pub const ByU8 = struct {
+    @wire(.Bytes, max = 3, prefix = .U8) pub b: []u8,
+}
+
+pub const ByU16 = struct {
+    @wire(.Bytes, max = 3, prefix = .U16) pub b: []u8,
+}
+
+pub const ByU32 = struct {
+    @wire(.Bytes, max = 3, prefix = .U32) pub b: []u8,
+}
+
+pub const Default = struct {
+    @wire(.Bytes) pub b: []u8,
+}
+
+pub const Huge = struct {
+    @wire(.Bytes, max = 4294967295, prefix = .U32) pub b: []u8,
+}
+
+pub const Tail = struct {
+    pub tag: u8,
+    @wire(.Rest) pub rest: []u8,
+}
+
+pub const Inner = struct {
+    pub x: u16,
+}
+
+pub const Outer = struct {
+    pub a: u8,
+    pub inner: Inner,
+}
+
+pub const AVeryLongMessageNameThatGoesOnAndOn = struct {
+    pub an_equally_long_field_name_for_the_path_limit: u32,
+}
+
+pub const Body = struct {
+    @wire(.Zigzag) pub delta: i64,
+    pub ratio: f32,
+}
+
+pub const Msg = struct {
+    pub kind: u8,
+    @wire(.Varint) pub id: i32,
+    pub port: u16,
+    pub flag: bool,
+    @wire(.Str, max = 4, unit = .Utf16) pub name: []u8,
+    @wire(.Bytes, max = 6, prefix = .U16) pub blob: []u8,
+    pub body: Body,
+}
+
+fn show(comptime T: type, what: []u8, data: []u8, w: dyn io.Writer) !void {
+    match decode(P, T, data) {
+        Ok(x) => fmt("{}: ok {}\n", what, x.b.len).write_to(w)?,
+        Err(e) => fmt("{}: {}\n", what, e).write_to(w)?,
+    }
+    Ok()
+}
+
+// xorshift64: a seeded, deterministic stream.
+fn next(s: &mut u64) u64 {
+    var x = *s
+    x = x ^ x.shl_wrapping(13)
+    x = x ^ x.shr_wrapping(7)
+    x = x ^ x.shl_wrapping(17)
+    *s = x
+    x
+}
+
+// `data` decodes without a panic; when it decodes (counted in `oks`), it re-encodes to exactly itself.
+fn exact(data: []u8, out: &mut Out, oks: &mut u32) bool {
+    match decode(P, Msg, data) {
+        Ok(m) => {
+            *oks = *oks +% 1
+            out.clear()
+            match encode(P, &m, out) {
+                Ok(_) => out.as_slice() == data,
+                Err(_) => false,
+            }
+        },
+        Err(_) => true,
+    }
+}
+
+fn random_msg(seed: &mut u64) Msg {
+    let names: [4][]u8 = ["", "ab", "é😀", "wxyz"]
+    let blobs: [3][]u8 = ["", "\x00\x7f", "123456"]
+    Msg {
+        kind: next(seed).truncate(u8),
+        id: next(seed).truncate(u32).bit_cast(i32) >> (next(seed) % 32),
+        port: next(seed).truncate(u16),
+        flag: next(seed) % 2 == 0,
+        name: names[(next(seed) % 4) as usize],
+        blob: blobs[(next(seed) % 3) as usize],
+        body: Body { delta: next(seed).bit_cast(i64) >> (next(seed) % 64), ratio: 0.25 },
+    }
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    show(ByVarint, "varint prefix at max", "\x03abc", w)?
+    show(ByVarint, "varint prefix over max", "\x04abcd", w)?
+    show(ByU8, "u8 prefix at max", "\x03abc", w)?
+    show(ByU8, "u8 prefix over max", "\x04abcd", w)?
+    show(ByU16, "u16 prefix at max", "\x00\x03abc", w)?
+    show(ByU16, "u16 prefix over max", "\x00\x04abcd", w)?
+    show(ByU32, "u32 prefix at max", "\x00\x00\x00\x03abc", w)?
+    show(ByU32, "u32 prefix over max", "\x00\x00\x00\x04abcd", w)?
+    show(Default, "protocol max_len", "\x06abcdef", w)?
+    show(ByVarint, "negative length", &[0xffu8, 0xff, 0xff, 0xff, 0x0f, 0x61], w)?
+    show(Huge, "huge length", &[0xffu8, 0xff, 0xff, 0xff, 0x61, 0x62], w)?
+    show(ByU8, "trailing", "\x03abcde", w)?
+    match decode(P, Tail, "\x01xyz") {
+        Ok(t) => fmt("rest: {} then {} bytes\n", t.tag, t.rest.len).write_to(w)?,
+        Err(e) => fmt("rest: {}\n", e).write_to(w)?,
+    }
+    match decode(P, Outer, "\x01\x02") {
+        Ok(_) => fmt("nested: decoded?\n").write_to(w)?,
+        Err(e) => fmt("nested: {}\n", e).write_to(w)?,
+    }
+    match decode(P, AVeryLongMessageNameThatGoesOnAndOn, "") {
+        Ok(_) => fmt("long path: decoded?\n").write_to(w)?,
+        Err(e) => {
+            let f = e.fault() ?? return Ok()
+            let p = f.field()
+            let head = p.slice(0, 2) ?? ""
+            fmt("long path kept: {} bytes, starts with \"..\": {}\n", p.len, head == "..").write_to(
+                w,
+            )?
+        },
+    }
+    // Fuzz: random bytes.
+    var seed: u64 = 0x2545f4914f6cdd1d
+    var buf: [40]u8 = [0u8] ** 40
+    var all = true
+    var oks: u32 = 0
+    var i: u32 = 0
+    while i < 3000 {
+        i = i +% 1
+        let n = (next(&mut seed) % 41) as usize
+        for k in 0..40usize { buf[k] = next(&mut seed).truncate(u8) }
+        // Bias some inputs toward plausible lengths: small prefixes.
+        if i % 3 == 0 {
+            buf[6] = 0
+            buf[7] = (next(&mut seed) % 4).truncate(u8)
+        }
+        let data = buf.slice(0, n) ?? ""
+        if not exact(data, out, &mut oks) { all = false }
+    }
+    fmt("fuzz random: 3000 inputs, {} decoded, no panic, re-encode exact: {}\n", oks, all).write_to(
+        w,
+    )?
+    // Fuzz: valid messages with one byte changed, and every truncation of them.
+    var mutated = true
+    oks = 0
+    var truncated = true
+    var good: [64]u8 = [0u8] ** 64
+    i = 0
+    while i < 3000 {
+        i = i +% 1
+        let m = random_msg(&mut seed)
+        out.clear()
+        encode(P, &m, out)?
+        let len = out.as_slice().len
+        if len > 64 { return Ok() }
+        for k in 0..len { good[k] = *(out.as_slice().get(k) ?? &0) }
+        let pos = ((next(&mut seed) % (len as u64).max(1))) as usize
+        if i % 10 == 0 {
+            var cut: usize = 0
+            while cut < len {
+                match decode(P, Msg, good.slice(0, cut) ?? "") {
+                    Ok(_) => { truncated = false },
+                    Err(_) => {},
+                }
+                cut = cut +% 1
+            }
+        }
+        if pos < 64 { good[pos] = good[pos] ^ (next(&mut seed).truncate(u8) | 1) }
+        if not exact(good.slice(0, len) ?? "", out, &mut oks) { mutated = false }
+    }
+    fmt(
+        "fuzz mutated: 3000 inputs, {} decoded, no panic, re-encode exact: {}\n",
+        oks,
+        mutated,
+    ).write_to(w)?
+    fmt("fuzz truncated: every proper prefix is an error: {}\n", truncated).write_to(w)?
+    Ok()
+}

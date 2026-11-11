@@ -1,0 +1,285 @@
+// Phase 11q unit 3 (D-1762): std.wire varint kinds.  Per kind: the edge values encode to the expected bytes
+// (shortest form) and decode back; a varint one byte longer than its width allows is `VarIntTooLong`; a cut-off
+// one is `Truncated`; an overlong encoding (`0x80 0x00`) and bits beyond the width follow the kind's `Overlong`
+// policy; seeded random values of every width round-trip under every kind.
+// expect-output:
+// varint: all checks passed
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const LEB = VarKind.LEB
+const MC = VarKind.LEB_LENIENT
+const SLEB = VarKind { enc: .Sleb, overlong: .Reject }
+const ZZ = VarKind { enc: .Zigzag, overlong: .Reject }
+
+pub const Tally = struct {
+    pub failed: u32,
+    pub out: Out,
+}
+
+fn check(t: &mut Tally, w: dyn io.Writer, cond: bool, what: []u8) void {
+    if not cond {
+        t.failed = t.failed +% 1
+        let _ = fmt("FAIL {}\n", what).write_to(w)
+    }
+}
+
+// The value and the bytes read.
+fn dec(comptime T: type, comptime k: VarKind, b: []u8) Error!(T, usize) {
+    var r = In { pos: 0 }
+    let v = r.varint("v", b, T, k)?
+    Ok((v, r.pos))
+}
+
+// `v` encodes to exactly `want` and decodes back from it.
+fn both(
+    comptime T: type,
+    comptime k: VarKind,
+    t: &mut Tally,
+    w: dyn io.Writer,
+    v: T,
+    want: []u8,
+    what: []u8,
+) void {
+    t.out.clear()
+    match t.out.varint("v", T, k, v) {
+        Ok(_) => {
+            let same = t.out.as_slice() == want
+            check(t, w, same, what)
+        },
+        Err(_) => check(t, w, false, what),
+    }
+    match dec(T, k, want) {
+        Ok((x, n)) => check(t, w, x == v and n == want.len, what),
+        Err(_) => check(t, w, false, what),
+    }
+}
+
+fn too_long(comptime T: type, comptime k: VarKind, b: []u8) bool {
+    match dec(T, k, b) { Err(Error.VarIntTooLong(_)) => true, _ => false }
+}
+
+fn truncated(comptime T: type, comptime k: VarKind, b: []u8) bool {
+    match dec(T, k, b) { Err(Error.Truncated(_)) => true, _ => false }
+}
+
+fn reads(comptime T: type, comptime k: VarKind, b: []u8, v: T) bool {
+    match dec(T, k, b) { Ok((x, n)) => x == v and n == b.len, Err(_) => false }
+}
+
+// xorshift64: a seeded, deterministic stream.
+fn next(s: &mut u64) u64 {
+    var x = *s
+    x = x ^ x.shl_wrapping(13)
+    x = x ^ x.shr_wrapping(7)
+    x = x ^ x.shl_wrapping(17)
+    *s = x
+    x
+}
+
+// Seeded random values of `T` (small and full-width ones) encode and decode
+// back under kind `k`, in at most ceil(bits / 7) bytes.
+fn round_trip(
+    comptime T: type,
+    comptime k: VarKind,
+    t: &mut Tally,
+    w: dyn io.Writer,
+    seed: &mut u64,
+    what: []u8,
+) void {
+    let max_bytes = (T.size * 8 + 6) / 7
+    var i: u32 = 0
+    while i < 300 {
+        i = i +% 1
+        let amt = next(seed) % 64
+        let v = comptime if T.signed {
+            T.try_from(next(seed).bit_cast(i64) >> amt) ?? continue
+        } else {
+            T.try_from(next(seed) >> amt) ?? continue
+        }
+        t.out.clear()
+        match t.out.varint("v", T, k, v) {
+            Ok(_) => {},
+            Err(_) => {
+                check(t, w, false, what)
+                continue
+            },
+        }
+        let n = t.out.as_slice().len
+        check(t, w, n <= max_bytes, what)
+        let ok = match dec(T, k, t.out.as_slice()) {
+            Ok((x, m)) => x == v and m == n,
+            Err(_) => false,
+        }
+        check(t, w, ok, what)
+    }
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var t = Tally { failed: 0, out: Out.init(heap.page()) }
+    run(&mut t, w)
+    let failed = t.failed
+    let Tally { failed: _, out } = t
+    out.deinit()
+    let r = if failed == 0 {
+        fmt("varint: all checks passed\n").write_to(w)
+    } else {
+        fmt("varint: {} checks failed\n", failed).write_to(w)
+    }
+    env.finish()
+    r
+}
+
+fn run(t: &mut Tally, w: dyn io.Writer) void {
+    // Minecraft VarInt (i32, two's complement, at most 5 bytes).
+    both(i32, MC, t, w, 0, &[0x00u8], "varint 0")
+    both(i32, MC, t, w, 1, &[0x01u8], "varint 1")
+    both(i32, MC, t, w, 127, &[0x7fu8], "varint 127")
+    both(i32, MC, t, w, 128, &[0x80u8, 0x01], "varint 128")
+    both(i32, MC, t, w, 255, &[0xffu8, 0x01], "varint 255")
+    both(i32, MC, t, w, 2147483647, &[0xffu8, 0xff, 0xff, 0xff, 0x07], "varint i32 MAX")
+    both(i32, MC, t, w, -1, &[0xffu8, 0xff, 0xff, 0xff, 0x0f], "varint -1")
+    both(i32, MC, t, w, i32.MIN, &[0x80u8, 0x80, 0x80, 0x80, 0x08], "varint i32 MIN")
+    // VarLong (i64, at most 10 bytes).
+    both(
+        i64,
+        MC,
+        t,
+        w,
+        -1,
+        &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+        "varlong -1",
+    )
+    both(
+        i64,
+        MC,
+        t,
+        w,
+        i64.MIN,
+        &[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        "varlong MIN",
+    )
+    both(
+        i64,
+        MC,
+        t,
+        w,
+        i64.MAX,
+        &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+        "varlong MAX",
+    )
+    both(
+        u64,
+        LEB,
+        t,
+        w,
+        u64.MAX,
+        &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+        "uleb u64 MAX",
+    )
+    // Too long, truncated.
+    check(t, w, too_long(i32, MC, &[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x01]), "6-byte VarInt")
+    check(
+        t,
+        w,
+        too_long(i64, MC, &[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
+        "11-byte VarLong",
+    )
+    check(t, w, too_long(u8, LEB, &[0x80u8, 0x80, 0x01]), "3-byte u8")
+    check(t, w, truncated(i32, MC, &[0x80u8, 0x80]), "truncated VarInt")
+    check(t, w, truncated(i32, MC, ""), "empty VarInt")
+    // Overlong within the max: per policy.
+    check(t, w, reads(i32, MC, &[0x80u8, 0x00], 0), "overlong 0 accepted (lenient)")
+    check(t, w, too_long(i32, LEB, &[0x80u8, 0x00]), "overlong 0 rejected (canonical)")
+    check(
+        t,
+        w,
+        reads(i32, MC, &[0xffu8, 0xff, 0xff, 0xff, 0x7f], -1),
+        "excess bits dropped (lenient)",
+    )
+    check(
+        t,
+        w,
+        too_long(i32, LEB, &[0xffu8, 0xff, 0xff, 0xff, 0x1f]),
+        "excess bits rejected (canonical)",
+    )
+    check(
+        t,
+        w,
+        too_long(u64, LEB, &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03]),
+        "u64 excess bit",
+    )
+    // Zigzag (protobuf sint32 / sint64).
+    both(i32, ZZ, t, w, 0, &[0x00u8], "zigzag 0")
+    both(i32, ZZ, t, w, -1, &[0x01u8], "zigzag -1")
+    both(i32, ZZ, t, w, 1, &[0x02u8], "zigzag 1")
+    both(i32, ZZ, t, w, -2, &[0x03u8], "zigzag -2")
+    both(i32, ZZ, t, w, i32.MAX, &[0xfeu8, 0xff, 0xff, 0xff, 0x0f], "zigzag i32 MAX")
+    both(i32, ZZ, t, w, i32.MIN, &[0xffu8, 0xff, 0xff, 0xff, 0x0f], "zigzag i32 MIN")
+    both(
+        i64,
+        ZZ,
+        t,
+        w,
+        i64.MIN,
+        &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+        "zigzag i64 MIN",
+    )
+    check(t, w, too_long(i32, ZZ, &[0x80u8, 0x00]), "zigzag overlong")
+    // Signed LEB128.
+    both(i32, SLEB, t, w, -1, &[0x7fu8], "sleb -1")
+    both(i32, SLEB, t, w, 63, &[0x3fu8], "sleb 63")
+    both(i32, SLEB, t, w, 64, &[0xc0u8, 0x00], "sleb 64")
+    both(i32, SLEB, t, w, -64, &[0x40u8], "sleb -64")
+    both(i32, SLEB, t, w, -65, &[0xbfu8, 0x7f], "sleb -65")
+    both(i32, SLEB, t, w, i32.MIN, &[0x80u8, 0x80, 0x80, 0x80, 0x78], "sleb i32 MIN")
+    both(
+        i64,
+        SLEB,
+        t,
+        w,
+        i64.MIN,
+        &[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f],
+        "sleb i64 MIN",
+    )
+    both(
+        i64,
+        SLEB,
+        t,
+        w,
+        i64.MAX,
+        &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00],
+        "sleb i64 MAX",
+    )
+    check(t, w, too_long(i32, SLEB, &[0xffu8, 0x7f]), "sleb overlong -1")
+    check(t, w, too_long(i32, SLEB, &[0x80u8, 0x00]), "sleb overlong 0")
+    check(t, w, too_long(i32, SLEB, &[0x80u8, 0x80, 0x80, 0x80, 0x70]), "sleb below i32 MIN")
+    check(
+        t,
+        w,
+        too_long(i64, SLEB, &[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3f]),
+        "sleb i64 bad sign bits",
+    )
+    // Random round trips.
+    var seed: u64 = 0x9e3779b97f4a7c15
+    round_trip(u8, LEB, t, w, &mut seed, "rt u8 leb")
+    round_trip(u16, LEB, t, w, &mut seed, "rt u16 leb")
+    round_trip(u32, LEB, t, w, &mut seed, "rt u32 leb")
+    round_trip(u64, LEB, t, w, &mut seed, "rt u64 leb")
+    round_trip(i16, MC, t, w, &mut seed, "rt i16 mc")
+    round_trip(i32, MC, t, w, &mut seed, "rt i32 mc")
+    round_trip(i64, MC, t, w, &mut seed, "rt i64 mc")
+    round_trip(i32, LEB, t, w, &mut seed, "rt i32 leb")
+    round_trip(i64, LEB, t, w, &mut seed, "rt i64 leb")
+    round_trip(i8, ZZ, t, w, &mut seed, "rt i8 zigzag")
+    round_trip(i32, ZZ, t, w, &mut seed, "rt i32 zigzag")
+    round_trip(i64, ZZ, t, w, &mut seed, "rt i64 zigzag")
+    round_trip(i16, SLEB, t, w, &mut seed, "rt i16 sleb")
+    round_trip(i32, SLEB, t, w, &mut seed, "rt i32 sleb")
+    round_trip(i64, SLEB, t, w, &mut seed, "rt i64 sleb")
+}
