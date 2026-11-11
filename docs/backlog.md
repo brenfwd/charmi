@@ -306,6 +306,17 @@ S007 for `is` chained with a comparison.  Recorded, not fixed:
 
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
+**`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
+- `NodeId.MAX` / `MIN` on a distinct int: today the base's constant arrives as an untyped `comptime_int` (T004 "does
+  not fit in `i32`" without context).  Decide: `NodeId.MAX` typed `NodeId`, or T058 with help `u32.MAX`.  (11l owns
+  ids and `.niche`, so it settles this.)
+- An index with a distinct `usize` is T001 even for `.all`; `xs[i.raw()]` works.  11l's `Arena(T, Id)` is the
+  intended way to index by id; until then document `list.get(id.raw() as usize)`.
+- `usize` to an id takes two steps (`NodeId.from(u32.try_from(len)?)`).  A `NodeId.try_from(x)` that converts any
+  integer and wraps would be the arena-push spelling; 11l.
+- `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
+  it to the base automatically, so it waits for them.
+
 Motivation: safety-critical use (unit confusion, e.g. the Mars Climate Orbiter's lbf*s vs N*s).  Charmi has no
 general operator overloading, so units are a compiler-known type (like `Range(T, lo, hi)`) whose dimensions are
 computed at compile time; zero run-time cost.  The user's answers to the open questions:

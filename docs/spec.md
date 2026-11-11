@@ -196,7 +196,11 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
   ```
   const NodeId = distinct u32
   const Meters = distinct(.additive) f64
-  fn walk(legs: []Meters, k: f64) Meters { var s: Meters = 0.0; for x in legs { s += x }; s * k }
+  fn walk(legs: []Meters, k: f64) Meters {
+      var s: Meters = 0.0
+      for x in legs { s += x }
+      s * k
+  }
   ```
 
 ### 3.1 Methods

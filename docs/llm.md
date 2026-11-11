@@ -115,8 +115,13 @@ pub fn main() i32 {
 - **Distinct types (D-1700..D-1704).** `const NodeId = distinct u32` is a new nominal type (prints `NodeId`); a literal coerces (`let n: NodeId = 3`, `n == 3`), `NodeId.from(x)` / `n.raw()` convert, `as` into it is T012 (out of it widens), mixing with `u32` or another distinct type is T057. Default operators: comparison and hashing (`Map(NodeId, V)` works); `distinct(.additive) f64`: `+`, `-`, unary `-`, `d * k` / `d / k` by the base; `distinct(.all) i64`: every operator and method. Anything else is T058. Bases: integers and floats.
   ```
   const Meters = distinct(.additive) f64
-  fn total(legs: []Meters) Meters { var s: Meters = 0.0; for x in legs { s += x }; s }
+  fn total(legs: []Meters) Meters {
+      var s: Meters = 0.0
+      for x in legs { s += x }
+      s
+  }
   ```
+  Ids at the boundaries: `names.get(id.raw() as usize)`; a new id from a length is `NodeId.from(u32.try_from(xs.len()) ?? return ..)`.
 - Tuples `(A, B)`, `(A,)`; literals `(a, b)`, `(a,)` (`.{a, b}` is S001); fields `.0`. Arrays `[N]T`, `[0] ** N` (`[0u8; 16]` is S001).
 - Slices: `[]T` is shared and free, from `&[N]T`, `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]`. `[]mut T` is affine, from `&mut arr`. `arr[a..b]` is shared even when `arr` is a `var`.
 - References `&T`/`&mut T` are never null. Raw `*T`, `*mut T`, `?*T` (value `null`) are dereferenced or `.add`ed only in `unsafe`. Function types: `fn(i32) i32`.
