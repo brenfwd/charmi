@@ -94,6 +94,11 @@ class MvsCase(unittest.TestCase):
             f.write("pub fn main() i32 { 0 }\n")
         return d
 
+    @staticmethod
+    def read(path: str) -> str:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
     def lock_tags(self, app: str) -> dict[str, str]:
         """{package: tag} of the app's charmi.lock."""
         with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
@@ -278,6 +283,22 @@ class LockTests(MvsCase):
         self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})  # newest of the same major, never v2
         self.assertIn("Updating http v1.0.0", r.stderr)
         self.assertIn("-> v1.2.0", r.stderr)
+
+    def test_update_dry_run_reports_and_writes_nothing(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        before = self.read(os.path.join(app, "charmi.lock"))
+        repo.commit({"NEWS": "1"}, "1.2", "v1.2.0")
+        repo.push()
+        r = self.charmi("update", "--dry-run", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Updating http v1.0.0", r.stderr)
+        self.assertIn("v1.2.0", r.stderr)
+        self.assertIn("dry run: `charmi.lock` was not written", r.stdout)
+        self.assertEqual(self.read(os.path.join(app, "charmi.lock")), before)
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})
 
     def test_a_moved_tag_warns_and_the_lock_wins(self) -> None:
         repo = self.package("http", {"v1.0.0": {}})
