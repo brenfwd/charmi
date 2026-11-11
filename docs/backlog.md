@@ -850,3 +850,10 @@ path.  Left, with the unit that owns them:
   paragraph, so it can show raw `#` / `-` Markdown.  Unit 2.
 * `charmi doc` stops on a syntax error in the package (D-2082 says a package that does not type-check still gets
   docs, which holds; a syntax error stops it).  Unit 2: document the modules that parse, warn for the others.
+
+## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
+- A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
+- Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
+- `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
+- The server and bot `Layers` differ by one `crypt` line; a stack-composition helper is not worth it for two uses.
+- A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).
