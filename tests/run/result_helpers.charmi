@@ -1,0 +1,96 @@
+// Phase 11r (D-1776): a hand-back `(E, B)!T` (what `try_push` / `try_send` return) to `E!T` in one call.
+// `r.or_dispose()` releases the handed-back `B` with its `deinit()`; `r.or_else_back(f)` gives it to `f`
+// (`f`'s parameter type comes from the receiver).  A free `B` is dropped.  `o.consume(f)` runs `f` on the
+// payload of `Some`, by value, and nothing on `None`.
+// expect-output:
+// kept: 5
+// full: freed 1
+// propagated: freed 2
+// back: ticket 9 by hand
+// free: Closed
+// consume: 2 then 3
+// pushed: 2
+import std.collections.List
+import std.io
+import std.mem
+import std.mem.Allocator
+import std.str.fmt
+import std.sync.Atomic
+
+const QueueError = enum { Full, Closed }
+
+const Ticket = linear struct {
+    id: u32,
+    freed: &Atomic(u32),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let _ = self.freed.fetch_add(1, .AcqRel)
+        let Ticket { id: _, freed: _ } = self
+    }
+}
+
+// A queue of one slot: a second ticket comes back with the error.
+fn offer(slot: &mut ?Ticket, t: Ticket) (QueueError, Ticket)!u32 {
+    if slot.is_some() { return Err((.Full, t)) }
+    let id = t.id
+    let old = mem.replace(?Ticket, slot, Some(t))
+    old.consume(fn (o) { o.deinit() })                 // `None` here: nothing runs
+    Ok(id)
+}
+
+fn offer_or_free(slot: &mut ?Ticket, t: Ticket) QueueError!u32 {
+    let id = offer(slot, t).or_dispose()?
+    Ok(id +% 100)
+}
+
+fn offer_free(n: u32) (QueueError, u32)!u32 {
+    if n > 3 { return Err((.Closed, n)) }
+    Ok(n)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let freed = Atomic(u32).init(0)
+    let r = run(dyn io.Writer(&mut out), env.allocator(), &freed)
+    let _ = freed.into_inner()
+    r?
+    env.finish()
+    Ok()
+}
+
+fn run(w: dyn io.Writer, alloc: Allocator, freed: &Atomic(u32)) !void {
+    // No `?` while `slot` holds a ticket: it is consumed below.
+    var slot: ?Ticket = None
+    let kept = offer(&mut slot, Ticket { id: 5, freed: freed }).or_dispose().ok() ?? 0
+    let full = offer(&mut slot, Ticket { id: 6, freed: freed }).or_dispose() is Err(QueueError.Full)
+    let after_full = freed.load(.Acquire)
+    let propagated = offer_or_free(&mut slot, Ticket { id: 7, freed: freed }).is_err()
+    let after_propagated = freed.load(.Acquire)
+    var by_hand: u32 = 0
+    let r = offer(&mut slot, Ticket { id: 9, freed: freed }).or_else_back(fn |&mut by_hand| (t) {
+        by_hand = t.id
+        let Ticket { id: _, freed: _ } = t
+    })
+    let before = freed.load(.Acquire)
+    slot.consume(fn (t) { t.deinit() })
+    var none: ?Ticket = None
+    none.consume(fn (t) { t.deinit() })
+    fmt("kept: {}\n", kept).write_to(w)?
+    if full { fmt("full: freed {}\n", after_full).write_to(w)? }
+    if propagated { fmt("propagated: freed {}\n", after_propagated).write_to(w)? }
+    if r.is_err() { fmt("back: ticket {} by hand\n", by_hand).write_to(w)? }
+    if offer_free(4).or_dispose() is Err(e) {
+        let name: []u8 = match e { QueueError.Full => "Full", QueueError.Closed => "Closed" }
+        fmt("free: {}\n", name).write_to(w)?
+    }
+    fmt("consume: {} then {}\n", before, freed.load(.Acquire)).write_to(w)?
+    var xs = List(Ticket).init(alloc)
+    defer xs.deinit()
+    xs.try_push(Ticket { id: 1, freed: freed }).or_dispose()?
+    xs.try_push(Ticket { id: 2, freed: freed }).or_else_back(fn (t) { t.deinit() })?
+    fmt("pushed: {}\n", xs.len()).write_to(w)?
+    Ok()
+}

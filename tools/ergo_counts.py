@@ -92,6 +92,7 @@ ROWS: list[tuple[str, str, str]] = [
     ("name-arm", r"\.[A-Z][A-Za-z0-9]* => \"[A-Za-z0-9_]*\",", "`.Variant => \"Variant\",` arms"),
     ("map_err", r"\bmap_err\b", "`map_err`"),
     ("unlock", r"\.unlock\(", "`.unlock()`"),
+    ("hand-back-arm", r"Err\(\(_, [a-z_]+\)\)", "hand-back arms `Err((_, back))`"),
     ("sort-fn", r"\bfn [a-z_0-9]*sort[a-z_0-9]*\(", "hand-written sort functions"),
     ("String.new", r"String\.new\(", "`String.new(`"),
     ("unsafe", r"\bunsafe\b", "`unsafe`"),

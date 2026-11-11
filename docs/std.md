@@ -157,6 +157,130 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).
   from structs: `Protocol`, `VarKind`, the `@wire(..)` annotation,
   `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
   see "Binary protocols" below.
+* `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
+  `Map`, `Set` (each linear, holding the allocator it was made with).
+
+### Collections: `Arena(T, Id)` for tables that only grow (phase 11l, D-1713)
+
+An arena is a `List(T)` whose positions are typed ids.  Declare one id type
+per arena, with a niche so that "no id" is `None` at no cost:
+
+```charmi
+import std.collections.Arena
+
+const NodeId = distinct(.niche = u32.MAX) u32
+const Node = struct { name: []u8, parent: ?NodeId }   // `?NodeId` is 4 bytes
+
+const Tree = linear struct {
+    nodes: Arena(Node, NodeId),
+
+    fn deinit(self: Self) void {
+        let Tree { nodes } = self   // move the arena out of the owner, then free it
+        nodes.deinit()
+    }
+
+    fn add(self: &mut Self, name: []u8, parent: ?NodeId) AllocError!NodeId {
+        self.nodes.push(Node { name: name, parent: parent })
+    }
+
+    fn parent_name(self: &Self, id: NodeId) ?[]u8 {
+        let p = self.nodes.get(id)?.parent?
+        Some(self.nodes.get(p)?.name)
+    }
+}
+```
+
+`push(x) AllocError!Id` returns the new value's id (`OutOfMemory` also when
+`Id` has no values left: `next_id()` is `None`); `get(id) ?&T` and
+`get_mut(id) ?&mut T` are `None` only for an id the arena never handed out;
+`len`, `is_empty`, `as_slice`, `ids()` (every id in order), `iter()` (`(Id,
+&T)` pairs), `with_capacity`, `deinit`.  An id of another arena is a type
+error.  Nothing is removed: use `Slab(T)`, whose keys carry a generation,
+when values come and go.
+
+### Options and results (phase 11r, D-1771)
+
+Besides `??`, `?`, `is` and `match`, `?T` has `map(f)`, `ok_or(e)`,
+`ok_or_else(f)`, `as_ref()` and `as_mut()`, and `E!T` has `map(f)`, `map_err(f)`, `ok()` and `err()`:
+
+```charmi
+fn hp_of(ps: []Player, id: u32) LookupError!i32 {
+    let p = find(ps, id).ok_or(.NotFound)?   // `.NotFound`: this function's error enum
+    Ok(p.hp)
+}
+let digit = parse_digit(c).ok() ?? 0         // drops the error
+let key = self.key.as_ref() ?? return        // ?&Key: borrows the field, works for a linear Key
+```
+
+`ok_or`'s error is evaluated first and must be free (T001 for a linear one:
+use `match`); `ok_or_else(fn () { .. })` builds it only for `None`; `ok()` /
+`err()` drop the other side, which must be free (L006).  The `.Name` / closure
+hint comes from the enclosing function's declared `E!T`; in a `!T` function
+(or a `let`) name the type: `ok_or(RegError.BadName)`,
+`ok_or_else(fn () RegError { .BadName })`.
+
+A `try_` method (`try_push`, `try_send`, `try_insert`) hands its argument back
+with the error, as `(E, T)!R` (spec 4.7).  When the caller only wants the value
+released, `or_dispose()` calls its `deinit()` and keeps the error
+(`E!R`); `or_else_back(fn (back) { .. })` releases it any other way.  `consume(f)`
+on a `?T` passes the payload to `f` by value (D-1776):
+
+```charmi
+if net.try_send(ToNet.Kick(id, why)).or_dispose() is Err(SendError.Full) {
+    let _ = retry.push(id)                    // the message was released
+}
+fresh.try_push(Fresh { slot: 0, data: pa }).or_dispose()?   // AllocError lifts as usual
+let _ = keep.try_push(h).or_else_back(fn (back) { back.join() })
+self.key.consume(fn (k) { k.deinit() })       // `fn (k)`: the type comes from `?Key`
+```
+
+`or_dispose` needs `deinit(self: Self) void` on a linear `T` (N004 otherwise:
+use `or_else_back`); a free `T` is dropped.  The closures of `consume` and
+`or_else_back` return `void`, are called at most once (L009 for a linear one)
+and take the value by value, so their body consumes it (L001 otherwise).
+
+### Collections (phase 11r, D-1773)
+
+`List(T)` adds `find(pred) ?&T` and `position(pred) ?usize`, whose predicate
+may capture, and `push_n(n, v)` / `resize(n, v)` for copyable `T`:
+
+```charmi
+let id: u32 = 7                              // `|id|` captures this local
+let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
+buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
+out.push_be(u32, payload.len.truncate(u32))? // 4 bytes, most significant first (List(u8))
+let _ = math.store_be(u32, out.as_mut_slice(), at, n)  // store_be(T, b: []mut u8, at, x) bool: false if out of range
+```
+
+Byte order is one name family (D-1777): `math.to_be_bytes` / `from_be_bytes`
+for values, `math.load_be` / `store_be` (and `_le`) at an offset in a slice,
+and `List(u8).push_be` / `push_le` to append.
+
+Every container over an allocator is made with `X.init(alloc)`, `String`
+too (`String.init(alloc)`; `String.new` is the old name, D-1774).
+
+### Strings and ASCII (phase 11r, D-1773)
+
+`std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
+`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, and reads a digit with
+`to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
+UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
+(`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
+
+```charmi
+import std.ascii
+import std.str.String                        // `String.init(alloc)`; `Str` is `std.str.Str`
+fn valid_name(s: []u8) bool {
+    for c in s { if not (ascii.is_alnum(c) or c == b'_') { return false } }
+    s.len >= 3 and s.len <= 16
+}
+```
+
+Generic std functions whose `comptime T: type` a later parameter names as `T`, `&T`, `&mut T`, `[]T` or `*T` take it
+from that argument (phase 11x, decisions D-1833): `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
+`mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
+(`mem.swap(u32, &mut a, &mut b)`).  A generic struct argument (`&mut List(T)`) is not a source yet, so
+`sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` keeps its types.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when

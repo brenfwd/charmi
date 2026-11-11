@@ -242,13 +242,8 @@ pub fn run(
 ) NetError!void {
     let alloc = env.allocator()
     defer rx.close()                   // disarmed once the router closure takes `rx`
-    var l = match Listener.from(listener) {
-        Ok(l) => l,
-        Err((_, back)) => {
-            back.close()
-            return Err(NetError.Init)
-        },
-    }
+    var l = Listener.from(listener).or_else_back(fn (back) { back.close() }).ok()
+        ?? return Err(NetError.Init)
     defer l.close()
     let wake = match l.local_addr() {
         Ok(a) => wake_addr(&a),
@@ -498,9 +493,7 @@ fn sweep(hs: List(JoinHandle(void)), alloc: mem.Allocator) List(JoinHandle(void)
         if h.is_finished() {
             h.join()
         } else {
-            if keep.try_push(h) is Err((_, back)) {
-                back.join()
-            }
+            let _ = keep.try_push(h).or_else_back(fn (back) { back.join() })
         }
     }
     empty.free_empty()
@@ -521,9 +514,7 @@ fn accept_loop(l: &mut Listener, ctx: Ctx, tx: InboxSender(ToNet)) NetError!void
                 failures = failures +% 1
                 if failures > 100 {
                     ctx.stop.store(true, .Release)
-                    if tx.try_send(ToNet.Fatal) is Err((_, m)) {
-                        m.deinit()
-                    }
+                    let _ = tx.try_send(ToNet.Fatal).or_dispose()
                     join_all(hs)
                     return Err(e)
                 }
@@ -542,10 +533,7 @@ fn accept_loop(l: &mut Listener, ctx: Ctx, tx: InboxSender(ToNet)) NetError!void
         let id = next
         next = next +% 1
         match fiber.spawn(CONN_STACK, fn |c, ctx, id| () void { serve(c, ctx, id) }) {
-            Ok(h) => match hs.try_push(h) {
-                Ok(_) => {},
-                Err((_, back)) => back.join(),
-            },
+            Ok(h) => { let _ = hs.try_push(h).or_else_back(fn (back) { back.join() }) },
             Err((_, f)) => {
                 // No room for a fiber: the closure comes back unrun.  Run it
                 // here, marked rejected, so it disconnects at once.
@@ -786,13 +774,7 @@ fn login_state(
         None => {
             let uuid = offline.offline_uuid(player)
             let bytes = copy_bytes(ctx.alloc, player)?
-            let pname = match String.from_list(bytes) {
-                Ok(s) => s,
-                Err((_, back)) => {
-                    back.deinit()
-                    return Ok(Reason.BadName)
-                },
-            }
+            let pname = String.from_list(bytes).or_dispose().ok() ?? return Ok(Reason.BadName)
             let profile = Profile { uuid: uuid, name: pname, props: List(Prop).init(ctx.alloc) }
             finish_login(c, ctx, id, seat, w, buf, profile)
         },
@@ -1101,13 +1083,7 @@ fn play_state(
         }
     }
     var g = fiber.lock(Queues, ctx.queues)
-    let made: ?ConnId = match g.get_mut().try_insert(OutQueue.new(ctx.alloc)) {
-        Ok(k) => Some(k),
-        Err((_, back)) => {
-            back.deinit()
-            None
-        },
-    }
+    let made = g.get_mut().try_insert(OutQueue.new(ctx.alloc)).or_dispose().ok()
     g.unlock()
     let key = match made {
         Some(k) => k,
@@ -1121,8 +1097,7 @@ fn play_state(
         let _ = drop_queue(ctx, key)
         return Ok(Reason.Full)
     }
-    if fiber.send(ToTick, &ctx.tick, ToTick.Joined(key, profile, info)) is Err((_, back)) {
-        back.deinit()
+    if fiber.send(ToTick, &ctx.tick, ToTick.Joined(key, profile, info)).or_dispose().is_err() {
         drop_queue(ctx, key)
         return Ok(Reason.Closed)
     }
@@ -1137,9 +1112,7 @@ fn play_state(
     stash.deinit()
     // The queue goes first: a later batch entry for `key` finds `None`.
     let kicked = drop_queue(ctx, key)
-    if fiber.send(ToTick, &ctx.tick, ToTick.Left(key)) is Err((_, back)) {
-        back.deinit()
-    }
+    let _ = fiber.send(ToTick, &ctx.tick, ToTick.Left(key)).or_dispose()
     let res: ConnError!Reason = match r {
         Ok(reason) => Ok(reason),
         Err(ConnError.Kicked) => Ok(kicked ?? Reason.Closed),
@@ -1189,12 +1162,11 @@ fn play_loop(
                 pos: 0,
                 alloc: ctx.alloc
             })? {
-                Some(m) => match fiber.send(ToTick, &ctx.tick, ToTick.Packet(key, m)) {
-                    Ok(_) => {},
-                    Err((_, back)) => {
-                        back.deinit()
+                Some(m) => {
+                    let packet = ToTick.Packet(key, m)
+                    if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
                         return Ok(Reason.Closed)
-                    },
+                    }
                 },
                 None => {},
             },
@@ -1224,15 +1196,9 @@ fn drain(
             if k.is_none() {
                 for p in q.packets.as_slice() {
                     let n = p.get().len()
-                    let len: [4]u8 = [
-                        (n >> 24).truncate(u8),
-                        (n >> 16).truncate(u8),
-                        (n >> 8).truncate(u8),
-                        n.truncate(u8),
-                    ]
                     // a copy of `u8`s keeps no loan on the guard (D-419)
                     if stash.reserve(n +% 4).is_err() { break }
-                    let _ = stash.extend_from_slice(&len)
+                    let _ = stash.push_be(u32, n.truncate(u32))
                     let _ = stash.extend_from_slice(p.get().as_slice())
                     copied = copied +% 1
                 }
@@ -1367,17 +1333,9 @@ test "a full inbox hands the message back (try_send)" (alloc: mem.Allocator) {
     errdefer ib.deinit()
     let tx = ib.sender()
     let first = String.lit(alloc, "list")?
-    if tx.try_send(ToNet.Line(first)) is Err((_, m)) {
-        m.deinit()
-    }
+    let _ = tx.try_send(ToNet.Line(first)).or_dispose()
     let second = String.lit(alloc, "stop")?
-    let handed_back = match tx.try_send(ToNet.Line(second)) {
-        Ok(_) => false,
-        Err((_, m)) => {
-            m.deinit()
-            true
-        },
-    }
+    let handed_back = tx.try_send(ToNet.Line(second)).or_dispose().is_err()
     ib.deinit()
     testing.expect(handed_back)?
 }
@@ -1475,13 +1433,7 @@ fn queue_fiber(
     keys: &Mutex([4]ConnId),
 ) (bool, usize) {
     var g = fiber.lock(Queues, queues)
-    let made: ?ConnId = match g.get_mut().try_insert(OutQueue.new(alloc)) {
-        Ok(k) => Some(k),
-        Err((_, back)) => {
-            back.deinit()
-            None
-        },
-    }
+    let made = g.get_mut().try_insert(OutQueue.new(alloc)).or_dispose().ok()
     g.unlock()
     let key = made ?? return (false, 0)
     var kg = fiber.lock([4]ConnId, keys)
@@ -1517,10 +1469,7 @@ fn batch_of(alloc: mem.Allocator, to: ConnId, k: usize) List(Out) {
     var i: usize = 0
     while i < k {
         if List(u8).from_slice(alloc, &[1u8]) is Ok(one) and Payload.new(alloc, one) is Ok(bytes) {
-            match b.try_push(Out { to: to, bytes: bytes }) {
-                Ok(_) => {},
-                Err((_, back)) => back.deinit(),
-            }
+            let _ = b.try_push(Out { to: to, bytes: bytes }).or_dispose()
         }
         i += 1
     }
