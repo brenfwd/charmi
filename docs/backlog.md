@@ -346,3 +346,19 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - audit 2026-11-10, 9a `@embed_dir` (user 2026-11-07): an embedded read-only file tree for static web assets, planned in docs/checklists/phase9a-embed-dir.md (all 14 items open, queued after 7h) but never started and in no spec box (Phase 9 is "removed"); only its live-reload follow-up is in docs/future.md.  Decide: schedule it after Phase 11 or drop the checklist.
 - audit 2026-11-10, charmc has no build cache (D-625): `charmc build` / `check` / `test` always compile in full, so spec 8.7's design (ast, obj, build, check namespaces; key = compiler identity, LLVM version and flags) is unimplemented for charmc, and ci.sh's `cache_twice` stage compares a compile with itself.  `charmc cache dir|stats|clean` work on an always-empty directory.  Repro: any second `charmc build` takes as long as the first.
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
+
+### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
+
+- **Relocatable entries (slice 12a2, next).**  12a's `build` key holds the working directory, the entry file as
+  given, `PATH`, `HOME` and std's absolute directory, and its input log records absolute paths (realpath answers,
+  std's files).  The user's requirement (2026-11-11): keys and entries machine-independent and shareable (no absolute
+  paths, user names or `$HOME`; paths relative to the package or workspace root and to std's root), so a monorepo's
+  remote cache works later.  Plan: anchors (the workspace root, std's root, the package cache) replaced by fixed
+  tokens in the key, the log and the diagnostics' file paths when stored, expanded when replayed; a new format word,
+  so old entries are ignored.  tests/charmc/test_buildcache.py `RelocationTests` (two marked `expectedFailure`) are
+  the acceptance test.
+- **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
+  link's checks read the CIR).
+- **`ast` and `check` namespaces** and the checked-std cache: slice 12b.
+- **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
+  memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.

@@ -207,3 +207,13 @@ top of the compiler's own parse and type information) should produce a static HT
 Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
 field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
 `zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
+
+## Remote execution and a build daemon (user 2026-11-11: future work)
+
+Phase 12 gives monorepos a remote *cache* (slice 12l: content-addressed entries any machine with the same inputs can
+use, D-2005).  After it: **remote execution** in the style of Bazel's Remote Execution API (REAPI): a compile's
+inputs (its input log, 12a) are already an exact action description, so a worker pool could run compiles near the
+cache; and a **shared build daemon** that keeps the parsed and checked std (12b) and the workspace's module graph in
+memory across commands and editors (the language server is a first user).  Both stay opt-in and invisible to a
+single-package project.
+
