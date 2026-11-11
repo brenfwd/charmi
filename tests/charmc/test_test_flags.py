@@ -131,7 +131,7 @@ class TestFlags(unittest.TestCase):
         self.assertIn("--list prints the selected tests' names", r.stdout)
         self.assertIn("--fail-fast stops at the first failing test", r.stdout)
         self.assertIn("--shuffle runs the tests in a", r.stdout)
-        self.assertIn("--jobs N (-j N) runs a workspace's members N at", r.stdout)
+        self.assertIn("--jobs N (-j N, or auto) runs a workspace's members N at", r.stdout)
 
 
 if __name__ == "__main__":

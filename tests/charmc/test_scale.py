@@ -64,6 +64,15 @@ class ParallelTests(ScaleTest):
         self.assertEqual(kept.stderr.count("error[T001]"), 2, kept.stderr)
         self.assertEqual(kept.stderr, self.charmi("check", "--keep-going").stderr)
 
+    def test_every_child_that_ran_prints_before_the_stop_note(self) -> None:
+        self.make_workspace()
+        self.break_member(0)
+        self.break_member(2)  # same batch as p000 and p003: all three ran, all their output shows
+        r = self.charmi("check", "-j", "4")
+        self.assertEqual(r.stderr.count("error[T001]"), 2, r.stderr)
+        self.assertIn("note: stopped after a failure; 8 packages not checked (p004,", r.stderr)
+        self.assertLess(r.stderr.rindex("error[T001]"), r.stderr.index("note: stopped"))
+
     def test_jobs_from_the_environment_and_auto(self) -> None:
         self.make_workspace()
         self.break_member(3)
