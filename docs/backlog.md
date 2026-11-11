@@ -773,7 +773,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
 
-### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068; owner: 12i unit 2 unless noted)
+### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
 - **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
   /proc; on macOS only the `charmi` child is signalled, so a `charmi watch run` server keeps running after a
@@ -786,11 +786,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (the terminal signals the whole process group).  Fix: signal handlers that set a flag the loop reads, then
   watch.stop; std has no signal API yet (the slice that adds `std.os.signal` owns it).  Linux alternative:
   `PR_SET_PDEATHSIG` needs a spawn hook in std.process.
-- **watch: `.gitignore` and `--ignore GLOB`.**  A `run` whose program writes files under the package (logs, a
-  database) restarts itself on every write; documented ("write it to target/").  Honour .gitignore when a
-  reviewer or user hits it.
+- **watch: `--ignore GLOB` and nested .gitignore files.**  The root's .gitignore is honoured since 12i unit 2
+  (common subset: names, globs, `/anchored`, `dir/`, `**`, `!`); a nested .gitignore and a command-line
+  `--ignore` are not.  Add when someone needs them.
 - **watch: which file changed, a run counter** (ergonomics review): `[Running charmi test] (src/main.charmi
-  changed)` needs the walk to remember per-file hashes; worth it with the `.gitignore` work.
-- **watch: every file triggers a run** (README.md, notes): honour `.gitignore` / watch sources, manifest and
-  embedded files only; see the `.gitignore` item above.
-- **watch: `bench`** joins the watchable commands with 12i unit 2.
+  changed)` needs the walk to keep per-file hashes (a map of up to 20000 paths per walk, a redesign of the
+  fingerprint); not a bug.
+
+### `charmi bench` follow-ups (phase 12i unit 2, 2026-11-11; D-2069..D-2071)
+
+- **`charmi test` on a package whose only blocks are benches** prints `0 passed`; a line naming `charmi bench`
+  would help.  Needs sema to count the benches it skipped into the test list (small); not a bug.
+- **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
+  runner).  Cheap to move into the CLI; harmless.
+- **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.

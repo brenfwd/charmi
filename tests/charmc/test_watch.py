@@ -155,6 +155,18 @@ class WatchTest(unittest.TestCase):
             self.write(rel, "x")
         self.assertEqual(w.quiet_for(1.0), [])
 
+    def test_gitignored_files_start_no_run(self) -> None:
+        # Unit 1's backlog: the root's .gitignore is honoured (a program writing logs under the
+        # package no longer restarts itself).
+        self.write(".gitignore", "*.log\n/data/\n")
+        w = self.watch("fmt", "--check")
+        w.wait_for(WAITING)
+        for rel in ("server.log", "src/x.log", "data/db"):
+            self.write(rel, "x")
+        self.assertEqual(w.quiet_for(1.0), [])
+        self.write("src/data", "not ignored: /data/ is a directory at the root")
+        w.wait_for(WAITING, 10)
+
     def test_rename_save_and_new_directory(self) -> None:
         w = self.watch("fmt", "--check")
         w.wait_for(WAITING)

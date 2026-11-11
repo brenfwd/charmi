@@ -114,7 +114,7 @@ class TestBench(unittest.TestCase):
 
     def test_filter_list_and_debug_warning(self) -> None:
         r = self.run_cmd("bench", "--list")
-        self.assertEqual((r.returncode, r.stdout), (0, 'main: "sum"\nmain: "sum twice"\n\n2 tests\n'))
+        self.assertEqual((r.returncode, r.stdout), (0, 'main: "sum"\nmain: "sum twice"\n\n2 benchmarks\n'))
         r = self.run_cmd("bench", *FAST, "--filter", "twice", "-O0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('bench main: "sum twice" ... ', r.stdout)
@@ -166,13 +166,58 @@ class TestBench(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[S010]: bench `none` has no `measure { .. }` block\n", r.stderr)
         self.assertIn("nothing here is measured", r.stderr)
-        self.assertIn("= help: put the code to time in `measure { .. }`; the setup before it runs once", r.stderr)
+        self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once (decisions D-2069)", r.stderr)
         self.assertIn("error[S010]: a bench has one `measure { .. }` block\n", r.stderr)
         self.assertIn("= help: split it into two `bench` blocks, one per thing to time (decisions D-2069)", r.stderr)
         with open(f, "w", encoding="utf-8") as h:
             h.write('pub fn main() void {\n    bench "x" {}\n}\n')
         r = self.run_cmd("check", "m.charmi", cwd=d)
         self.assertIn("`bench` blocks are only allowed at module level", r.stderr)
+
+    def write_pkg(self, name: str, body: str) -> str:
+        d = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(d, "src"), exist_ok=True)
+        with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "%s"\n' % name)
+        with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("import std.bench\n\npub fn main() void {}\n\n" + body)
+        return d
+
+    def test_review_fixes(self) -> None:
+        # The correctness review: `measure` as a variable / struct name, early exit, a loop around
+        # `measure`, `--json` failure events, `--save` with `--filter` keeping the other records.
+        d = self.write_pkg("rv", 'const measure_t = struct { x: u32 }\n\n'
+                           'bench "var named measure" {\n    let measure = true\n'
+                           '    if measure { }\n    measure { _ = bench.keep(u32, 1) }\n}\n\n'
+                           'bench "left early" {\n    measure { break }\n}\n\n'
+                           'bench "in a loop" {\n    for _ in 0u32..2 {\n        measure { _ = bench.keep(u32, 1) }\n    }\n}\n')
+        r = self.run_cmd("bench", *FAST, cwd=d)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'bench main: "var named measure" \.\.\. [0-9.]+ ns/iter')
+        self.assertIn("it left its `measure { .. }` block early (a `break` or `return` inside it)", r.stdout)
+        self.assertIn("its `measure { .. }` block ran more than once (is it inside a loop?)", r.stdout)
+        self.assertIn("bench result: FAILED. 3 benchmarks run; 2 failed; 0 filtered out", r.stdout)
+        r = self.run_cmd("bench", *FAST, "--json", "--filter", "early", cwd=d)
+        ev = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(ev[0]["result"], "failed")
+        self.assertEqual(ev[0]["name"], 'main: "left early"')
+        r = self.run_cmd("bench", *FAST, "--filter", "zzz", cwd=d)
+        self.assertEqual(r.stdout, "no benchmark matched the filter (3 filtered out; `charmi bench --list` names them)\n")
+        # A filtered save keeps the records it did not time; a failed run writes nothing new.
+        self.assertEqual(self.run_cmd("bench", *FAST, "--filter", "var", "--save", "b", cwd=d).returncode, 0)
+        path = os.path.join(d, "target", "bench", "b.json")
+        before = open(path, encoding="utf-8").read()
+        r = self.run_cmd("bench", *FAST, "--filter", "early", "--save", "b", cwd=d)
+        self.assertIn("nothing saved to `b`: no benchmark was timed", r.stdout)
+        self.assertEqual(open(path, encoding="utf-8").read(), before)
+
+    def test_measure_outside_bench(self) -> None:
+        d = os.path.join(self.tmp, "outside")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "m.charmi"), "w", encoding="utf-8") as h:
+            h.write("pub fn main() void {\n    measure { let x = 1 }\n}\n")
+        r = self.run_cmd("check", "m.charmi", cwd=d)
+        self.assertIn("error[S010]: `measure { .. }` is the measured block of a `bench`\n", r.stderr)
 
     def test_no_benches(self) -> None:
         d = os.path.join(self.tmp, "none")

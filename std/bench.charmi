@@ -49,6 +49,8 @@ const BATCH_NS: u64 = 10000000
 const BUDGET_NS: u64 = 1000000000
 // The fewest samples a benchmark gets, however slow its body.
 const MIN_SAMPLES: u64 = 3
+// The largest batch.
+const MAX_BATCH: u64 = 1 << 40
 
 const PHASE_START: u64 = 0
 const PHASE_WARM: u64 = 1
@@ -105,6 +107,41 @@ fn measure_next() bool {
     next_batch(s)
 }
 
+// The empty loop's cost: `floor_next` is `measure_next`'s fast path on a second counter in the
+// same global, run FLOOR_ITERS times around a body that only `keep`s a byte.  A benchmark not
+// clearly slower than this measured nothing (the runner warns, D-2070).
+const FLOOR_ITERS: u64 = 1000000
+const FLOOR_AT: usize = 512
+
+const Floor = struct { left: u64 }
+
+fn floor_next() bool {
+    // SAFETY: bytes FLOOR_AT.. of the 1 KiB global are this counter's alone (State ends far
+    // below), zero-initialized, 16-aligned; one thread.
+    let f = unsafe { &mut *@bit_cast(*mut Floor, state().add(FLOOR_AT)) }
+    if f.left > 0 {
+        f.left = f.left -% 1
+        return true
+    }
+    false
+}
+
+fn emit_floor() void {
+    // SAFETY: as in `floor_next`.
+    let f = unsafe { &mut *@bit_cast(*mut Floor, state().add(FLOOR_AT)) }
+    f.left = FLOOR_ITERS
+    let c0 = clock_ns(CLOCK_CPU)
+    while floor_next() { _ = keep(u8, 0) }
+    let c1 = clock_ns(CLOCK_CPU)
+    var line: [100]u8 = [0u8] ** 100
+    var n = put(&mut line, 0, "floor ")
+    n = put_u64(&mut line, n, FLOOR_ITERS)
+    n = put(&mut line, n, " ")
+    n = put_u64(&mut line, n, c1 -% c0)
+    n = put(&mut line, n, "\n")
+    testing.emit(line.slice(0, n) ?? "")
+}
+
 // The end of a batch: the next phase's decision.
 fn next_batch(s: &mut State) bool {
     let cpu = clock_ns(CLOCK_CPU)
@@ -114,20 +151,27 @@ fn next_batch(s: &mut State) bool {
     if s.phase == PHASE_START {
         s.phase = PHASE_WARM
         config(s)
+        emit_floor()
         start_batch(s, 1)
         return true
     }
     if s.phase == PHASE_WARM {
         // Doubling until a batch takes about BATCH_NS (also the warm-up of caches and
         // branch predictors); then the timed batch size, at least 1.
-        if took < BATCH_NS / 2 and s.batch < 1 << 40 {
+        if took < BATCH_NS / 2 and s.batch < MAX_BATCH {
             let n = s.batch *% 2
             start_batch(s, n)
             return true
         }
-        let per = took.checked_div(s.batch) ?? took
+        // BATCH_NS worth of iterations at the warm-up's rate, in [1, 2^40] (no rounding of the
+        // rate to whole nanoseconds: a 1.9 ns body gets 10 ms batches, not 20).
         var n: u64 = 1
-        if per > 0 and per < BATCH_NS { n = BATCH_NS / per }
+        if took > 0 {
+            let want = (BATCH_NS as u128) * (s.batch as u128) / (took as u128)
+            n = u64.try_from(want) ?? MAX_BATCH
+        }
+        if n < 1 { n = 1 }
+        if n > MAX_BATCH { n = MAX_BATCH }
         s.phase = PHASE_TIMED
         s.timed_start = wall
         start_batch(s, n)
@@ -148,7 +192,12 @@ fn next_batch(s: &mut State) bool {
             return true
         }
         s.phase = PHASE_DONE
+        // The loop ended as the runner decided (`left early` otherwise: a `break` or `return`).
+        testing.emit("done\n")
+        return false
     }
+    // Called again after the end: the `measure` block runs more than once (inside a loop).
+    testing.emit("again\n")
     false
 }
 

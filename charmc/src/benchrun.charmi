@@ -21,9 +21,21 @@ pub const Stats = struct {
     pub wall_ps: u64,
     /// Allocations per iteration, in thousandths.
     pub allocs_milli: u64,
+    /// The empty `measure` loop's CPU time per iteration (0: not measured; std.bench's `floor`).
+    pub floor_ps: u64,
 }
 
 const SAMPLE: []u8 = "sample "
+const FLOOR: []u8 = "floor "
+
+/// The smallest change `--compare` calls faster or slower: 5% (in basis points).
+pub const MIN_CHANGE_BP: i64 = 500
+
+/// Whether a benchmark took about as long as an empty `measure` loop (at most 1.5 times its floor,
+/// or under 1 ns): the optimizer probably removed the work.
+pub fn looks_empty(st: &Stats) bool {
+    st.median_ps < 1000 or (st.floor_ps > 0 and st.median_ps <= st.floor_ps.saturating_mul(3) / 2)
+}
 
 /// Moves the `sample ...` lines of a benchmark's verdict `record` to `samples`, the other lines
 /// (the verdict: `ok`, `fail ...`) to `verdict`.
@@ -36,10 +48,33 @@ pub fn split_record(record: []u8, verdict: &mut List(u8), samples: &mut List(u8)
         }
         let line = rest.slice(0, end) ?? ""
         rest = rest.slice(end, rest.len) ?? ""
-        let into = if mem.starts_with(u8, line, SAMPLE) { &mut *samples } else { &mut *verdict }
+        let timing = mem.starts_with(u8, line, SAMPLE) or
+            mem.starts_with(u8, line, FLOOR) or
+            line == "done\n" or
+            line == "again\n"
+        let into = if timing { &mut *samples } else { &mut *verdict }
         into.extend_from_slice(line)?
     }
     Ok()
+}
+
+/// What is wrong with a passing benchmark's records, if anything: its `measure` block never
+/// reached, left early (`break` / `return`), or run more than once (inside a loop) (D-2070).
+pub fn timing_problem(samples: []u8) ?[]u8 {
+    if find(samples, "again\n").is_some() {
+        return Some(
+            "its `measure { .. }` block ran more than once (is it inside a loop?); a bench measures one block once",
+        )
+    }
+    if not mem.starts_with(u8, samples, FLOOR) and find(samples, "\nfloor ").is_none() {
+        return Some("it never reached its `measure { .. }` block (no timings)")
+    }
+    if find(samples, "done\n").is_none() {
+        return Some(
+            "it left its `measure { .. }` block early (a `break` or `return` inside it); the runner ends the loop",
+        )
+    }
+    None
 }
 
 // The next space-separated decimal of `line` from `at`: (value, position after it).
@@ -74,6 +109,7 @@ pub fn stats_of(samples: []u8, alloc: mem.Allocator) Abort!?Stats {
     defer wall.deinit()
     var iters: u64 = 0
     var allocs: u64 = 0
+    var floor: u64 = 0
     var rest = samples
     while rest.len > 0 {
         let end = match mem.index_of(u8, rest, 10) {
@@ -82,6 +118,13 @@ pub fn stats_of(samples: []u8, alloc: mem.Allocator) Abort!?Stats {
         }
         let line = rest.slice(0, end) ?? ""
         rest = rest.slice(end, rest.len) ?? ""
+        if mem.starts_with(u8, line, FLOOR) {
+            if next_num(line, FLOOR.len) is Some((fi, fa)) and
+                next_num(line, fa) is Some((fns, _)) {
+                floor = per_iter_ps(fns, fi)
+            }
+            continue
+        }
         if not mem.starts_with(u8, line, SAMPLE) { continue }
         let (n, a) = next_num(line, SAMPLE.len) ?? continue
         let (c, b) = next_num(line, a) ?? continue
@@ -110,6 +153,7 @@ pub fn stats_of(samples: []u8, alloc: mem.Allocator) Abort!?Stats {
         mad_ps: mad,
         wall_ps: median(&mut wall),
         allocs_milli: u64.try_from(am) ?? 0xffffffffffffffff,
+        floor_ps: floor,
     }))
 }
 
@@ -141,8 +185,16 @@ pub fn spread_bp(st: &Stats) u64 {
 }
 
 // `v` (scaled by 10^decimals... as `whole.frac` with `places` decimals of `div`).
-fn put_fixed(out: &mut List(u8), v: u64, div: u64, places: u32) Abort!void {
-    if div == 0 { return diagnostics.add_u64(out, v) }
+fn put_fixed(out: &mut List(u8), v0: u64, div: u64, places: u32) Abort!void {
+    if div == 0 { return diagnostics.add_u64(out, v0) }
+    // Rounded to the last place printed.
+    var step = div
+    var k0: u32 = 0
+    while k0 < places and step >= 10 {
+        step = step / 10
+        k0 += 1
+    }
+    let v = v0.saturating_add(step / 2)
     diagnostics.add_u64(out, v / div)?
     if places == 0 { return Ok() }
     out.push(46)?
@@ -161,7 +213,12 @@ fn put_fixed(out: &mut List(u8), v: u64, div: u64, places: u32) Abort!void {
 
 /// A time per iteration in picoseconds as 3 significant digits and a unit (`1.23 us`).
 pub fn put_time(out: &mut List(u8), ps: u64) Abort!void {
-    const UNITS: [4]([]u8, u64) = [(" ns", 1000), (" us", 1000000), (" ms", 1000000000), (" s", 1000000000000)]
+    const UNITS: [4]([]u8, u64) = [
+        (" ns", 1000),
+        (" us", 1000000),
+        (" ms", 1000000000),
+        (" s", 1000000000000),
+    ]
     var unit = UNITS[0]
     for u in &UNITS {
         if ps >= u.1 { unit = u }
@@ -187,7 +244,9 @@ pub fn change_bp(base: &Stats, now: &Stats) (i64, bool) {
     let bp = i64.try_from((n - b) * 10000 / b) ?? 0
     let diff = if n > b { n - b } else { b - n }
     let noise = (base.mad_ps as i128) + (now.mad_ps as i128)
-    (bp, diff > noise)
+    // Runs on one host drift by a few percent more than one run's spread shows (the ergonomics
+    // review): a change counts when it is also at least MIN_CHANGE_BP.
+    (bp, diff > noise and (bp >= MIN_CHANGE_BP or bp <= 0 - MIN_CHANGE_BP))
 }
 
 /// One benchmark's report line after `bench LABEL ... `: `1.23 us/iter (+- 0.8%, min 1.20 us,
@@ -201,13 +260,15 @@ pub fn report_line(out: &mut List(u8), st: &Stats, base: ?Stats) Abort!void {
     diagnostics.add(out, ", wall ")?
     put_time(out, st.wall_ps)?
     diagnostics.add(out, ", ")?
-    put_fixed(out, st.allocs_milli, 1000, if st.allocs_milli % 1000 == 0 { 0 } else { 2 })?
+    let ap: u32 = if st.allocs_milli % 1000 == 0 { 0 } else if st.allocs_milli < 10 { 3 } else { 2 }
+    put_fixed(out, st.allocs_milli, 1000, ap)?
     diagnostics.add(out, if st.allocs_milli == 1000 { " alloc, " } else { " allocs, " })?
     diagnostics.add_u64(out, st.samples)?
     diagnostics.add(out, if st.samples == 1 { " sample)" } else { " samples)" })?
     if base is Some(b) {
         let (bp, real) = change_bp(&b, st)
-        diagnostics.add(out, if bp < 0 { "  -" } else { "  +" })?
+        let negative = bp <= -5  // -0.04% prints as +0.0%
+        diagnostics.add(out, if negative { "  -" } else { "  +" })?
         put_pct(out, u64.try_from(if bp < 0 { 0 -% bp } else { bp }) ?? 0)?
         if not real {
             diagnostics.add(out, " (within the spread)")?
@@ -263,10 +324,12 @@ fn field_of(line: []u8, key: []u8, scratch: &mut List(u8)) Abort!?u64 {
     diagnostics.add(scratch, key)?
     diagnostics.add(scratch, "\":")?
     let at = find(line, scratch.as_slice()) ?? return Ok(None)
-    Ok(match next_num(line, at +% scratch.len()) {
-        Some((v, _)) => Some(v),
-        None => None,
-    })
+    Ok(
+        match next_num(line, at +% scratch.len()) {
+            Some((v, _)) => Some(v),
+            None => None,
+        },
+    )
 }
 
 // The string after `"key":` in `line`, as written (still JSON-escaped, with its quotes).
@@ -324,10 +387,40 @@ pub fn baseline_of(text: []u8, label: []u8, alloc: mem.Allocator) Abort!?(Stats,
             mad_ps: field_of(line, "mad_ps", &mut scratch)? ?? 0,
             wall_ps: field_of(line, "wall_ps", &mut scratch)? ?? med,
             allocs_milli: field_of(line, "allocs_milli", &mut scratch)? ?? 0,
+            floor_ps: 0,
         }
         return Ok(Some((st, true)))
     }
     Ok(None)
+}
+
+/// Appends to `records` (this run's) the lines of `old` (a saved baseline) whose benchmark is not
+/// among them.
+pub fn merge_records(old: []u8, records: &mut List(u8)) Abort!void {
+    var scratch = List(u8).init(records.alloc)
+    defer scratch.deinit()
+    var kept = List(u8).init(records.alloc)
+    defer kept.deinit()
+    var rest = old
+    while rest.len > 0 {
+        let end = match mem.index_of(u8, rest, 10) {
+            Some(k) => k +% 1,
+            None => rest.len,
+        }
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end, rest.len) ?? ""
+        let name = string_field(line, "name", &mut scratch)? ?? continue
+        var key = List(u8).init(records.alloc)
+        defer key.deinit()
+        diagnostics.add(&mut key, "\"name\":")?
+        diagnostics.add(&mut key, name)?
+        diagnostics.add(&mut key, ",")?
+        if find(records.as_slice(), key.as_slice()).is_some() { continue }
+        kept.extend_from_slice(line)?
+        if not mem.ends_with(u8, line, "\n") { kept.push(10)? }
+    }
+    records.extend_from_slice(kept.as_slice())?
+    Ok()
 }
 
 /// The `host` of the first record of a saved baseline, as written (with its quotes).
@@ -345,7 +438,11 @@ test "stats of three batches: median, min, spread, allocations" {
     defer vd.deinit()
     var sm = List(u8).init(heap.page())
     defer sm.deinit()
-    split_record("sample 100 1000 1100 0\nsample 100 1200 1300 100\nsample 100 900 950 0\nok\n", &mut vd, &mut sm)?
+    split_record(
+        "floor 1000 2000\nsample 100 1000 1100 0\nsample 100 1200 1300 100\nsample 100 900 950 0\nok\n",
+        &mut vd,
+        &mut sm,
+    )?
     testing.expect(vd.as_slice() == "ok\n")?
     let st = testing.expect_some(Stats, stats_of(sm.as_slice(), heap.page())?)?
     testing.expect_eq(u64, st.samples, 3)?
@@ -355,6 +452,49 @@ test "stats of three batches: median, min, spread, allocations" {
     testing.expect_eq(u64, st.wall_ps, 11000)?
     testing.expect_eq(u64, st.allocs_milli, 333)?
     testing.expect_eq(u64, spread_bp(&st), 1000)?
+    testing.expect_eq(u64, st.floor_ps, 2000)?
+    testing.expect(not looks_empty(&st))?
+    var empty = st
+    empty.median_ps = 2900
+    testing.expect(looks_empty(&empty))?
+}
+
+test "a change inside 5% is within the spread" {
+    let base = Stats {
+        samples: 9,
+        iters: 9,
+        median_ps: 100000,
+        min_ps: 1,
+        mad_ps: 100,
+        wall_ps: 1,
+        allocs_milli: 0,
+        floor_ps: 0
+    }
+    var now = base
+    now.median_ps = 103900
+    testing.expect(not change_bp(&base, &now).1)?
+    now.median_ps = 106000
+    testing.expect(change_bp(&base, &now).1)?
+}
+
+test "a benchmark's records: never reached, left early, run twice, fine" {
+    testing.expect(timing_problem("") is Some(_))?
+    testing.expect(timing_problem("floor 10 20\nsample 1 2 3 0\n") is Some(_))?
+    testing.expect(timing_problem("floor 10 20\nsample 1 2 3 0\ndone\nagain\n") is Some(_))?
+    testing.expect(timing_problem("floor 10 20\nsample 1 2 3 0\ndone\n").is_none())?
+}
+
+test "a partial save keeps the other records" {
+    var now = List(u8).init(heap.page())
+    defer now.deinit()
+    diagnostics.add(&mut now, "{\"type\":\"bench\",\"name\":\"m: \\\"a\\\"\",\"median_ps\":5}\n")?
+    merge_records(
+        "{\"type\":\"bench\",\"name\":\"m: \\\"a\\\"\",\"median_ps\":9}\n{\"type\":\"bench\",\"name\":\"m: \\\"b\\\"\",\"median_ps\":7}\n",
+        &mut now,
+    )?
+    testing.expect(find(now.as_slice(), "\"median_ps\":5").is_some())?
+    testing.expect(find(now.as_slice(), "\"median_ps\":9").is_none())?
+    testing.expect(find(now.as_slice(), "\"median_ps\":7").is_some())?
 }
 
 test "no samples: no stats" {
@@ -372,9 +512,12 @@ test "report line, units and a comparison" {
         mad_ps: 10,
         wall_ps: 1250,
         allocs_milli: 0,
+        floor_ps: 0,
     }
     report_line(&mut out, &st, None)?
-    testing.expect(out.as_slice() == "1.23 ns/iter (+- 0.8%, min 1.20 ns, wall 1.25 ns, 0 allocs, 98 samples)")?
+    testing.expect(
+        out.as_slice() == "1.23 ns/iter (+- 0.8%, min 1.20 ns, wall 1.25 ns, 0 allocs, 98 samples)",
+    )?
     out.clear()
     var base = st
     base.median_ps = 2468
@@ -383,6 +526,9 @@ test "report line, units and a comparison" {
     out.clear()
     put_time(&mut out, 123456789)?
     testing.expect(out.as_slice() == "123 us")?
+    out.clear()
+    put_time(&mut out, 1999)?
+    testing.expect(out.as_slice() == "2.00 ns")?
 }
 
 test "a saved record reads back" {
@@ -396,9 +542,13 @@ test "a saved record reads back" {
         mad_ps: 3,
         wall_ps: 80,
         allocs_milli: 2000,
+        floor_ps: 0,
     }
     put_record(&mut out, "m: \"x\"", &st, "c1", "box", "x86_64-linux")?
-    let got = testing.expect_some((Stats, bool), baseline_of(out.as_slice(), "m: \"x\"", heap.page())?)?
+    let got = testing.expect_some(
+        (Stats, bool),
+        baseline_of(out.as_slice(), "m: \"x\"", heap.page())?,
+    )?
     testing.expect_eq(u64, got.0.median_ps, 77)?
     testing.expect_eq(u64, got.0.allocs_milli, 2000)?
     testing.expect(baseline_of(out.as_slice(), "m: \"y\"", heap.page())?.is_none())?

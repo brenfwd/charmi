@@ -79,6 +79,11 @@ class TestFlags(unittest.TestCase):
         r = self.test("--list", "--filter", "pass")
         self.assertEqual((r.returncode, r.stdout), (0, 'main: "a passes"\nmain: "c passes"\n\n2 tests\n'))
 
+    def test_filter_by_listed_label(self) -> None:
+        # D-2072: a line `--list` prints can be pasted into `--filter ... --exact`.
+        r = self.test("--list", "--filter", 'main: "c passes"', "--exact")
+        self.assertEqual((r.returncode, r.stdout), (0, 'main: "c passes"\n\n1 test\n'))
+
     def test_fail_fast(self) -> None:
         r = self.test("--fail-fast")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
