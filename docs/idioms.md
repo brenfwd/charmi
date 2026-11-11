@@ -844,7 +844,8 @@ passed directly (ergonomics std #10).
 sema/coerce.charmi:240-256 is fourteen calls for one message); `push_u64`/`put_int`/`write_num` helpers (29 in
 charmc) that format numbers by hand.
 
-*Write:* `fmt("..", a, b).append_to(&mut s)?` into a `String`, or `.write_to(w)?` into a `dyn io.Writer`.  A type
+*Write:* `io.println(&mut out, "..", a, b)?` to print a line (D-1824), `fmt("..", a, b).append_to(&mut s)?` into a
+`String`, or `.write_to(w)?` into a `dyn io.Writer`.  A type
 that appears in messages gets a small view with a `format` method, returned by a method of the owner:
 
 ```charmi
@@ -905,7 +906,8 @@ charmc/src/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for b
 
 *Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of` on slices, and `==` for equality
 (`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on
-`Str`: `trim`, `split`, `split_once`, `strip_prefix`, `find`, `lines`, `chars`; `str.parse_int` / `parse_uint`;
+`Str` and `String` (one name each, D-1825): `trim`, `split_once("=")`, `starts_with("x")`, `strip_prefix`, `find`,
+`lines`, `chars`, `parse_int(10)`, `as_bytes()`; literals are `Str` arguments; `str.parse_int` / `parse_uint` on bytes;
 `std.str.parse.is_ascii_digit/alpha/whitespace`.
 
 *Why:* fewer lines to review, and the edge cases (empty input, all-whitespace) are tested once, in std.
@@ -922,7 +924,8 @@ if mem.eql(u8, s, "match") { return .Match }             "let" => .Let,
                                                      }
 ```
 
-and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.
+and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.  Both work on a `Str` too
+(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`, D-1822, D-1823); a `String` through `s.as_str()`.
 
 ### S4. Own text as `String`, borrow it as `[]u8` or `Str`
 
@@ -930,7 +933,8 @@ and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.
 function that only reads it.
 
 *Write:* `String` (linear, UTF-8) for text you build, `Str` (free view, UTF-8) or `[]u8` to pass it on, `List(u8)`
-for binary data.  Functions that only read take `[]u8` / `Str`.
+for binary data.  Functions that only read take `[]u8` / `Str`; a `Str` parameter takes a literal directly
+(`lookup("key")`, D-1821), so `Str.lit("key")` is only for a comptime value that is not a literal.
 
 ---
 

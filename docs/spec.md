@@ -274,7 +274,7 @@ Where a closure is checked against an expected `fn(P1, .., Pn) R` (or `?fn(..)`)
 
 ### 3.4 Type equality and coercion
 
-Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`, and likewise a mutable view `dyn I` to `dyn &I` (3.5); `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
+Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`, and likewise a mutable view `dyn I` to `dyn &I` (3.5); `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1); a string the compiler knows (a literal, `@embed_file`) to std's `Str`, its bytes checked as UTF-8 at compile time (T063 otherwise; Phase 11w, D-1821). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
 
 Four conveniences take their type from context (Phase 11b, D-1610).  `Ok()` is `Ok({})` when the payload type is `void` (the expected type decides; so is `.Done()` for a user variant `Done(void)`; with any other payload `Ok()` stays T002).  An empty array `&[]` where a `[]T` is expected (a parameter, a struct field, an annotated `let`, a return, a `Some(..)` or variant payload) is the empty slice of `T`, with no storage; with no expected type, `[]` is T018.  A non-empty `&[a, b]` where a `[]T` is expected checks its elements against `T`, as `[a, b]` does where a `[2]T` is expected (`let ys: []?u32 = &[Some(1), None]`; also the right operand of `==` against a slice, D-1674).  When an `if`/`else` or the arms of a `match` have no expected type and their values are `&[N]T` and `&[M]T` of one element type `T`, the result is `[]T` (so `if n == 1 { "" } else { "s" }` is a `[]u8`); this is the only join, not a general least upper bound.  And a built-in constructor (`Ok(..)`, `Err(..)`, `None`; `Some(x)` already infers `?T` from `x`) that is the first arm of a `match` with no expected type takes its type from the first later arm that has one (an arm's payload is checked on its own, then converted).
 
@@ -1035,15 +1035,18 @@ These are normative: each must compile (or be rejected, where marked) once its f
 ### 9.1 Hello world
 
 ```
+import std.env.Env
 import std.io
 
 pub fn main(env: Env) !void {
-    let out = env.stdout()            // io.Stdout view of env
-    let r = out.print("Hello, Charmi!\n")
-    env.finish()                      // consumes the linear Env
-    r
+    defer env.finish()                                // consumes the linear Env at every exit
+    io.println(&mut env.stdout(), "Hello, {}!", "Charmi")
 }
 ```
+
+`io.println(out, "format", args..)` / `io.print` format like `fmt` (checked at compile time) and write to a writer
+reference (Phase 11w, D-1824).  Strings: a literal is a `Str` where one is expected; `==` and string patterns
+compare a `Str` by its bytes (D-1822, D-1823); `Str` and `String` share one method name per operation (D-1825).
 
 Checkpoint 1 uses a reduced form with no std: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
 

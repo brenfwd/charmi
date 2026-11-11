@@ -513,3 +513,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   commit and version is not reported.
 - `charmi add URL` with the same URL replaces the entry with the table form, dropping other keys of it (a
   re-add of the same path keeps the entry as written).
+
+### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
+
+- **`.len` without parentheses on containers** (11w item 4, D-1826): `xs.len` on `List`, `Map`, `Set`, `Deque`,
+  `String`, `Str`; a read-only `prop` getter or compiler sugar for a zero-argument `len(&Self)`.  Not started.
+- **`String == "lit"` and `String` patterns** (D-1822, D-1823): sema would call `as_bytes()` on the owner (a
+  compiler-made method call; `ensure_declared` + `hfn_of` + a shared borrow of a place).  Today `s.as_str() == ..`.
+- **`out.println("x = {}", x)?` as a method** (D-1824): a macro method, or a `Stdout.println(Formatted)` taking
+  `fmt(..)`.  Also a static `Formatted.write_to(&mut W)` with `W: io.Writer` inferred, and `String` as an
+  `io.Writer` (so `io.print(&mut s, ..)` appends).
+- **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
+  `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
+  calls, tests/run print boilerplate; then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
+  tools/ergo_counts.py rows `Str\.lit\(`, `\.bytes\(\)`, `dyn io\.Writer\(`.
