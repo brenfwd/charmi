@@ -40,16 +40,16 @@ const READ_ZEROS: [16384]u8 = [0u8] ** 16384
 
 /// Why a bot's connection failed.
 pub const BotError = enum {
-    Io(IoError),
+    @from Io(IoError),
     /// The server closed the connection.
     Closed,
-    Proto(ProtoError),
-    Inflate(InflateError),
+    @from Proto(ProtoError),
+    @from Inflate(InflateError),
     /// The server sent a Disconnect.
     Kicked,
     /// Something did not come in time.
     TimedOut,
-    OutOfMemory,
+    @from(AllocError) OutOfMemory,
 
     /// A short name for the counters line.
     pub fn name(self: &Self) []u8 {
@@ -65,15 +65,6 @@ pub const BotError = enum {
     }
 }
 
-fn oom(r: AllocError!void) BotError!void {
-    match r {
-        Ok(_) => Ok(),
-        Err(_) => Err(BotError.OutOfMemory),
-    }
-}
-
-fn proto(e: ProtoError) BotError { BotError.Proto(e) }
-
 /// Appends the frame of `packet` (ID and fields) to `out`: compressed at
 /// level 1 when `threshold` is set and the packet reaches it.
 pub fn frame_packet(
@@ -86,7 +77,7 @@ pub fn frame_packet(
     match threshold {
         None => {
             put_len(out, n)?
-            oom(out.extend_from_slice(packet))
+            Ok(out.extend_from_slice(packet)?)
         },
         Some(t) => {
             if n >= (t as usize) {
@@ -102,19 +93,19 @@ pub fn frame_packet(
                 Ok()
             } else {
                 put_len(out, n +% 1)?
-                oom(out.push(0))?
-                oom(out.extend_from_slice(packet))
+                out.push(0)?
+                Ok(out.extend_from_slice(packet)?)
             }
         },
     }
 }
 
 fn put_len(out: &mut List(u8), n: usize) BotError!void {
-    let v = i32.try_from(n) ?? return Err(BotError.Proto(ProtoError.TooLarge))
+    let v = i32.try_from(n) ?? return Err(ProtoError.TooLarge)
     var buf: [5]u8 = [0u8] ** 5
     let k = writer.varint_into(v, &mut buf)
     let s: []u8 = &buf
-    oom(out.extend_from_slice(s.slice(0, k) ?? s))
+    Ok(out.extend_from_slice(s.slice(0, k) ?? s)?)
 }
 
 /// The frames read and not yet taken (a pure part of `BotConn`, tested
@@ -134,7 +125,7 @@ pub const Inbound = linear struct {
             self.data.clear()
             self.pos = 0
         }
-        oom(self.data.extend_from_slice(b))
+        Ok(self.data.extend_from_slice(b)?)
     }
 
     /// The next complete packet: its ID, and its payload into `out`
@@ -146,17 +137,17 @@ pub const Inbound = linear struct {
         let len = match r.read_varint() {
             Ok(v) => v,
             Err(ProtoError.Truncated) => {
-                if r.position() >= 3 { return Err(BotError.Proto(ProtoError.VarIntTooLong)) }
+                if r.position() >= 3 { return Err(ProtoError.VarIntTooLong) }
                 return Ok(None)
             },
-            Err(e) => return Err(BotError.Proto(e)),
+            Err(e) => return Err(e),
         }
-        if r.position() > 3 or len <= 0 { return Err(BotError.Proto(ProtoError.OutOfRange)) }
+        if r.position() > 3 or len <= 0 { return Err(ProtoError.OutOfRange) }
         let n = (len as i64).bit_cast(u64) as usize
-        if n > FRAME_CAP { return Err(BotError.Proto(ProtoError.TooLarge)) }
+        if n > FRAME_CAP { return Err(ProtoError.TooLarge) }
         if r.remaining() < n { return Ok(None) }
         let start = self.pos +% r.position()
-        let body = all.slice(start, start +% n) ?? return Err(BotError.Proto(ProtoError.Truncated))
+        let body = all.slice(start, start +% n) ?? return Err(ProtoError.Truncated)
         out.clear()
         unpack(body, self.threshold, out)?
         self.pos = start +% n
@@ -167,27 +158,17 @@ pub const Inbound = linear struct {
             let keep = List(u8).from_slice(
                 self.data.alloc,
                 self.data.as_slice().slice(self.pos, self.data.len()) ?? "",
-            )
-            match keep {
-                Ok(k) => {
-                    let old = mem.replace(List(u8), &mut self.data, k)
-                    old.deinit()
-                    self.pos = 0
-                },
-                Err(_) => return Err(BotError.OutOfMemory),
-            }
+            )?
+            let old = mem.replace(List(u8), &mut self.data, keep)
+            old.deinit()
+            self.pos = 0
         }
         var pr = Reader.of(out.as_slice())
-        let id = pr.read_varint().map_err(proto)?
+        let id = pr.read_varint()?
         let skip = pr.position()
-        let payload = List(u8).from_slice(out.alloc, out.as_slice().slice(skip, out.len()) ?? "")
-        match payload {
-            Ok(p) => {
-                let old = mem.replace(List(u8), out, p)
-                old.deinit()
-            },
-            Err(_) => return Err(BotError.OutOfMemory),
-        }
+        let payload = List(u8).from_slice(out.alloc, out.as_slice().slice(skip, out.len()) ?? "")?
+        let old = mem.replace(List(u8), out, payload)
+        old.deinit()
         Ok(Some(id))
     }
 
@@ -200,21 +181,17 @@ pub const Inbound = linear struct {
 // The packet of a frame body into `out`, inflated if compressed.
 fn unpack(body: []u8, threshold: ?u32, out: &mut List(u8)) BotError!void {
     match threshold {
-        None => oom(out.extend_from_slice(body)),
+        None => Ok(out.extend_from_slice(body)?),
         Some(_) => {
             var r = Reader.of(body)
-            let dl = r.read_varint().map_err(proto)?
-            let rest = body.slice(r.position(), body.len)
-                ?? return Err(BotError.Proto(ProtoError.Truncated))
-            if dl == 0 { return oom(out.extend_from_slice(rest)) }
-            if dl < 0 { return Err(BotError.Proto(ProtoError.OutOfRange)) }
+            let dl = r.read_varint()?
+            let rest = body.slice(r.position(), body.len) ?? return Err(ProtoError.Truncated)
+            if dl == 0 { return Ok(out.extend_from_slice(rest)?) }
+            if dl < 0 { return Err(ProtoError.OutOfRange) }
             let declared = (dl as i64).bit_cast(u64) as usize
-            if declared > INFLATED_CAP { return Err(BotError.Proto(ProtoError.TooLarge)) }
-            match zlib.decompress(rest, out, declared) {
-                Ok(_) => {},
-                Err(e) => return Err(BotError.Inflate(e)),
-            }
-            if out.len() != declared { return Err(BotError.Proto(ProtoError.OutOfRange)) }
+            if declared > INFLATED_CAP { return Err(ProtoError.TooLarge) }
+            zlib.decompress(rest, out, declared)?
+            if out.len() != declared { return Err(ProtoError.OutOfRange) }
             Ok()
         },
     }
@@ -237,15 +214,12 @@ pub const BotConn = linear struct {
 
     /// Connects to `addr`; reads wait at most `POLL_MS`.
     pub fn connect(n: &net.Net, addr: net.SocketAddr, alloc: Allocator) BotError!BotConn {
-        var s = match net.TcpStream.connect(n, addr) {
-            Ok(s) => s,
-            Err(e) => return Err(BotError.Io(e)),
-        }
+        var s = net.TcpStream.connect(n, addr)?
         match s.set_timeout(Some(Duration.from_millis(POLL_MS))) {
             Ok(_) => {},
             Err(e) => {
                 s.close()
-                return Err(BotError.Io(e))
+                return Err(e)
             },
         }
         let _ = s.set_nodelay(true)
@@ -277,24 +251,21 @@ pub const BotConn = linear struct {
     pub fn send_packet(self: &mut Self, comptime P: type, p: &P) BotError!void {
         self.packet.clear()
         var s = ListSink.of(&mut self.packet)
-        codec.encode_packet(P, p, ListSink, &mut s).map_err(proto)?
+        codec.encode_packet(P, p, ListSink, &mut s)?
         self.send_built()
     }
 
     /// Sends an encoded packet (ID and fields).
     pub fn send_payload(self: &mut Self, payload: []u8) BotError!void {
         self.packet.clear()
-        oom(self.packet.extend_from_slice(payload))?
+        self.packet.extend_from_slice(payload)?
         self.send_built()
     }
 
     fn send_built(self: &mut Self) BotError!void {
         self.frame.clear()
         frame_packet(self.packet.as_slice(), self.inbound.threshold, self.alloc, &mut self.frame)?
-        match self.stream.write_all(self.frame.as_slice()) {
-            Ok(_) => {},
-            Err(e) => return Err(BotError.Io(e)),
-        }
+        self.stream.write_all(self.frame.as_slice())?
         self.bytes_out = self.bytes_out +% (self.frame.len() as u64)
         Ok()
     }
@@ -312,10 +283,10 @@ pub const BotConn = linear struct {
             Ok(n) => n,
             Err(IoError.WouldBlock) => return Ok(None),
             Err(IoError.Interrupted) => return Ok(None),
-            Err(e) => return Err(BotError.Io(e)),
+            Err(e) => return Err(e),
         }
         self.bytes_in = self.bytes_in +% (n as u64)
-        let got = buf.slice(0, n) ?? return Err(BotError.Io(IoError.Short))
+        let got = buf.slice(0, n) ?? return Err(IoError.Short)
         self.inbound.push(got)?
         self.inbound.next(out)
     }

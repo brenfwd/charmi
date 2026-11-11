@@ -66,14 +66,16 @@ pub const POLL_MS: u64 = 50
 
 /// Why a connection ended.
 pub const ConnError = enum {
-    Io(IoError),
+    @from Io(IoError),
     /// The client closed the connection.
     Closed,
-    Proto(ProtoError),
+    @from Proto(ProtoError),
     /// A compressed packet that does not inflate to its declared length
     /// (`LimitExceeded` past it).
-    Inflate(InflateError),
-    Crypto(CryptoError),
+    @from Inflate(InflateError),
+    @from Crypto(CryptoError),
+    /// An allocation failed.
+    @from(mem.AllocError) OutOfMemory,
     /// The server is stopping.
     Stopped,
     /// The login took longer than `--login-timeout-ms`.
@@ -95,6 +97,7 @@ pub const ConnError = enum {
             ConnError.TimedOut => "Took too long to log in",
             ConnError.Legacy => "legacy ping",
             ConnError.Kicked => "kicked",
+            ConnError.OutOfMemory => "OutOfMemory",
         }
         s
     }
@@ -123,16 +126,6 @@ fn inflate_name(e: InflateError) []u8 {
         _ => "BadZlib",
     }
     s
-}
-
-/// `ProtoError` -> `ConnError`.
-pub fn proto(e: ProtoError) ConnError { ConnError.Proto(e) }
-
-fn oom(r: mem.AllocError!void) ConnError!void {
-    match r {
-        Ok(_) => Ok(),
-        Err(_) => Err(ConnError.Proto(ProtoError.OutOfMemory)),
-    }
 }
 
 /// A playing connection's entry in the kick table (mc.net.msg), which the
@@ -211,10 +204,10 @@ pub const Connection = linear struct {
         conn.set_timeout(Some(Duration.from_millis(POLL_MS)))
         var rbuf = List(u8).init(alloc)
         errdefer rbuf.deinit()
-        oom(fill_zero(&mut rbuf, READ_CHUNK))?
+        fill_zero(&mut rbuf, READ_CHUNK)?
         var inbound = List(u8).init(alloc)
         errdefer inbound.deinit()
-        oom(inbound.reserve(READ_CHUNK))?
+        inbound.reserve(READ_CHUNK)?
         Ok(Connection {
             conn: conn,
             state: ProtoState.Handshake,
@@ -280,12 +273,10 @@ pub const Connection = linear struct {
                 check(w)?
                 return Ok(false)
             },
-            Err(e) => return Err(ConnError.Io(e)),
+            Err(e) => return Err(e),
         }
-        let got = buf.slice_mut(0, n) ?? return Err(ConnError.Io(IoError.Short))
-        if &mut self.dec is Some(d) and d.update_in_place(got) is Err(e) {
-            return Err(ConnError.Crypto(e))
-        }
+        let got = buf.slice_mut(0, n) ?? return Err(IoError.Short)
+        if &mut self.dec is Some(d) { d.update_in_place(got)? }
         if not self.seen {
             self.seen = true
             let first = *(got.get(0) ?? &0)
@@ -298,7 +289,7 @@ pub const Connection = linear struct {
             self.inbound.clear()
             self.in_pos = 0
         }
-        oom(self.inbound.extend_from_slice(got))?
+        self.inbound.extend_from_slice(got)?
         check(w)?
         Ok(true)
     }
@@ -310,16 +301,16 @@ pub const Connection = linear struct {
         let len = match r.read_varint() {
             Ok(v) => v,
             Err(ProtoError.Truncated) => {
-                if r.position() >= 3 { return Err(ConnError.Proto(ProtoError.VarIntTooLong)) }
+                if r.position() >= 3 { return Err(ProtoError.VarIntTooLong) }
                 return Ok(None)
             },
-            Err(e) => return Err(ConnError.Proto(e)),
+            Err(e) => return Err(e),
         }
-        if r.position() > 3 { return Err(ConnError.Proto(ProtoError.VarIntTooLong)) }
-        if len < 0 { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
+        if r.position() > 3 { return Err(ProtoError.VarIntTooLong) }
+        if len < 0 { return Err(ProtoError.OutOfRange) }
         let n = (len as i64).bit_cast(u64) as usize
-        if n > self.frame_cap() { return Err(ConnError.Proto(ProtoError.TooLarge)) }
-        if n == 0 { return Err(ConnError.Proto(ProtoError.Truncated)) }
+        if n > self.frame_cap() { return Err(ProtoError.TooLarge) }
+        if n == 0 { return Err(ProtoError.Truncated) }
         let start = self.in_pos +% r.position()
         if r.remaining() < n { return Ok(None) }
         Ok(Some((start, start +% n)))
@@ -362,7 +353,7 @@ pub const Connection = linear struct {
                     self.compact()?
                 }
                 var r = Reader.of(out.as_slice())
-                let id = r.read_varint().map_err(proto)?
+                let id = r.read_varint()?
                 let skip = r.position()
                 remove_front(out, skip)
                 Ok(Some(id))
@@ -381,24 +372,20 @@ pub const Connection = linear struct {
     // The packet (ID and payload) of the frame body `a..b` into `out`,
     // inflated if it is compressed.
     fn unpack(self: &Self, a: usize, b: usize, out: &mut List(u8)) ConnError!void {
-        let body = self.inbound.as_slice().slice(a, b)
-            ?? return Err(ConnError.Proto(ProtoError.Truncated))
+        let body = self.inbound.as_slice().slice(a, b) ?? return Err(ProtoError.Truncated)
         match self.threshold {
-            None => oom(out.extend_from_slice(body)),
+            None => Ok(out.extend_from_slice(body)?),
             Some(t) => {
                 var r = Reader.of(body)
-                let dl = r.read_varint().map_err(proto)?
-                let rest = body.slice(r.position(), body.len)
-                    ?? return Err(ConnError.Proto(ProtoError.Truncated))
-                if dl == 0 { return oom(out.extend_from_slice(rest)) }
-                if dl < 0 { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
+                let dl = r.read_varint()?
+                let rest = body.slice(r.position(), body.len) ?? return Err(ProtoError.Truncated)
+                if dl == 0 { return Ok(out.extend_from_slice(rest)?) }
+                if dl < 0 { return Err(ProtoError.OutOfRange) }
                 let declared = (dl as i64).bit_cast(u64) as usize
-                if declared < (t as usize) { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
-                if declared > INFLATED_CAP { return Err(ConnError.Proto(ProtoError.TooLarge)) }
-                if zlib.decompress(rest, out, declared) is Err(e) {
-                    return Err(ConnError.Inflate(e))
-                }
-                if out.len() != declared { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
+                if declared < (t as usize) { return Err(ProtoError.OutOfRange) }
+                if declared > INFLATED_CAP { return Err(ProtoError.TooLarge) }
+                zlib.decompress(rest, out, declared)?
+                if out.len() != declared { return Err(ProtoError.OutOfRange) }
                 Ok()
             },
         }
@@ -409,7 +396,7 @@ pub const Connection = linear struct {
     pub fn send_packet(self: &mut Self, comptime P: type, p: &P, w: &Wait) ConnError!void {
         self.packet.clear()
         var s = ListSink.of(&mut self.packet)
-        codec.encode_packet(P, p, ListSink, &mut s).map_err(proto)?
+        codec.encode_packet(P, p, ListSink, &mut s)?
         self.send_built(w)
     }
 
@@ -417,7 +404,7 @@ pub const Connection = linear struct {
     /// makes them): framed, compressed, encrypted like `send_packet`.
     pub fn send_payload(self: &mut Self, payload: []u8, w: &Wait) ConnError!void {
         self.packet.clear()
-        oom(self.packet.extend_from_slice(payload))?
+        self.packet.extend_from_slice(payload)?
         self.send_built(w)
     }
 
@@ -428,30 +415,25 @@ pub const Connection = linear struct {
         match self.threshold {
             None => {
                 put_len(&mut self.outbound, n)?
-                oom(self.outbound.extend_from_slice(self.packet.as_slice()))?
+                self.outbound.extend_from_slice(self.packet.as_slice())?
             },
             Some(t) => {
                 if n >= (t as usize) {
                     self.zbuf.clear()
-                    oom(zlib.compress(self.alloc, self.packet.as_slice(), 1, &mut self.zbuf))?
-                    let dl = writer.varint_len(
-                        i32.try_from(n) ?? return Err(ConnError.Proto(ProtoError.TooLarge)),
-                    )
+                    zlib.compress(self.alloc, self.packet.as_slice(), 1, &mut self.zbuf)?
+                    let dl = writer.varint_len(i32.try_from(n) ?? return Err(ProtoError.TooLarge))
                     put_len(&mut self.outbound, dl +% self.zbuf.len())?
                     put_len(&mut self.outbound, n)?
-                    oom(self.outbound.extend_from_slice(self.zbuf.as_slice()))?
+                    self.outbound.extend_from_slice(self.zbuf.as_slice())?
                 } else {
                     put_len(&mut self.outbound, n +% 1)?
-                    oom(self.outbound.push(0))?
-                    oom(self.outbound.extend_from_slice(self.packet.as_slice()))?
+                    self.outbound.push(0)?
+                    self.outbound.extend_from_slice(self.packet.as_slice())?
                 }
             },
         }
-        if self.outbound.len() > FRAME_CAP +% 3 { return Err(ConnError.Proto(ProtoError.TooLarge)) }
-        if &mut self.enc is Some(e) and
-            e.update_in_place(self.outbound.as_mut_slice()) is Err(err) {
-            return Err(ConnError.Crypto(err))
-        }
+        if self.outbound.len() > FRAME_CAP +% 3 { return Err(ProtoError.TooLarge) }
+        if &mut self.enc is Some(e) { e.update_in_place(self.outbound.as_mut_slice())? }
         self.write_out(w)
     }
 
@@ -468,13 +450,13 @@ pub const Connection = linear struct {
     fn write_from(self: &mut Self, done: &mut usize, w: &Wait) ConnError!void {
         while *done < self.outbound.len() {
             let rest = self.outbound.as_slice().slice(*done, self.outbound.len())
-                ?? return Err(ConnError.Io(IoError.Short))
+                ?? return Err(IoError.Short)
             match self.conn.write(rest) {
-                Ok(0) => return Err(ConnError.Io(IoError.Short)),
+                Ok(0) => return Err(IoError.Short),
                 Ok(k) => { *done = *done +% k },
                 Err(IoError.WouldBlock) => check(w)?,
                 Err(IoError.Interrupted) => check(w)?,
-                Err(e) => return Err(ConnError.Io(e)),
+                Err(e) => return Err(e),
             }
         }
         Ok()
@@ -511,7 +493,7 @@ pub const Connection = linear struct {
                 &LoginDisconnect { reason: BoundedStr(262144).of(lw.bytes()) },
                 w,
             ),
-            Err(_) => Err(ConnError.Proto(ProtoError.OutOfMemory)),
+            Err(_) => Err(ConnError.OutOfMemory),
         }
         lw.deinit()
         r
@@ -534,7 +516,7 @@ pub const Connection = linear struct {
                     w,
                 )
             },
-            Err(e) => Err(ConnError.Proto(e)),
+            Err(e) => Err(e),
         }
         b.deinit()
         r
@@ -593,11 +575,11 @@ pub fn make_ciphers(secret: &[16]u8) CryptoError!(Aes128Cfb8, Aes128Cfb8) {
 }
 
 fn put_len(out: &mut List(u8), n: usize) ConnError!void {
-    let v = i32.try_from(n) ?? return Err(ConnError.Proto(ProtoError.TooLarge))
+    let v = i32.try_from(n) ?? return Err(ProtoError.TooLarge)
     var buf: [5]u8 = [0u8] ** 5
     let k = writer.varint_into(v, &mut buf)
     let s: []u8 = &buf
-    oom(out.extend_from_slice(s.slice(0, k) ?? s))
+    Ok(out.extend_from_slice(s.slice(0, k) ?? s)?)
 }
 
 // `n` zero bytes appended to `l`.
@@ -812,10 +794,7 @@ fn stub_server(
     clock: &Clock,
     alloc: mem.Allocator,
 ) ConnError!void {
-    let c = match l.accept() {
-        Ok(c) => c,
-        Err(e) => return Err(ConnError.Io(e)),
-    }
+    let c = l.accept()?
     mark(t, 97)
     var conn = Connection.init(c, alloc)?
     let stop = Atomic(bool).init(false)

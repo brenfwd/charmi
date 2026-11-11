@@ -44,18 +44,19 @@ Contents: [1 Errors](#1-errors) · [2 Options and `match`](#2-options-and-match)
 way to say "out of memory".
 
 *Write:* a named enum per module (or per public API) whose variants are the failures a caller distinguishes.  A
-lower layer's error is a payload variant (`Io(IoError)`, `Proto(ProtoError)`), not a re-description.  A function
-that allocates returns `AllocError`, a hand-back error, or an enum with an `OutOfMemory` variant (spec 5.4).
+lower layer's error is a payload variant (`Io(IoError)`, `Proto(ProtoError)`), not a re-description, marked `@from`
+so that `?` and `Err(e)` wrap it (spec 5.1).  A function that allocates returns `AllocError`, a hand-back error, or an
+enum with a variant marked `@from(AllocError)` (spec 5.4).
 
 ```charmi
-// examples/minecraft/src/mc/net/conn.charmi:68
+// examples/minecraft/src/mc/net/conn.charmi
 pub const ConnError = enum {
-    Io(IoError),
+    @from Io(IoError),
     /// The client closed the connection.
     Closed,
-    Proto(ProtoError),
-    Inflate(InflateError),
-    Crypto(CryptoError),
+    @from Proto(ProtoError),
+    @from Inflate(InflateError),
+    @from Crypto(CryptoError),
     Stopped,
     TimedOut,
     ...
@@ -63,46 +64,58 @@ pub const ConnError = enum {
 ```
 
 *Why:* the error type is the documentation of what can go wrong, and `match` on it is checked for exhaustiveness.
-charmc's `Abort { TooManyErrors, CompileError, StackExhausted, Internal }` is deliberately coarse (a stage stops
-or not; out of memory is reported as I001, charmc/CONVENTIONS.md) and is fine for a compiler's stages; a library
-should not copy that shape.
+charmc's `Abort { TooManyErrors, CompileError, StackExhausted, @from(mem.AllocError) Internal }` is deliberately
+coarse (a stage stops or not; out of memory is reported as I001, charmc/CONVENTIONS.md) and is fine for a
+compiler's stages; a library should not copy that shape.
 
-### E2. Convert errors with `.map_err(f)?` and one shared adapter, not a `match` per call
+### E2. Let `?` lift errors (`@from`); convert the rest with `.map_err(E.V)?`
 
-*Look for:* `match r { Ok(_) => {}, Err(_) => return Err(X) }` and `Ok(v) => v, Err(_) => return Err(X)` (345
-in charmc: 313 + 32); wrapper functions per element type (`push_stmt`, `push_h`, `push_arm`: 240 functions
-`fn push..(..) Abort!void`); per-module copies of the same adapter (`fn oom` in 31 modules; 43 `fn oom*`
-with `oom2`, `oomb`, ...; and `al(void, ..)`, a generic one that needs a type argument at each of its 254 calls).
+*Look for:* `match r { Ok(_) => {}, Err(_) => return Err(X) }`, `Err(e) => return Err(ConnError.Io(e))`, and
+per-module adapter functions whose only job is to wrap one error into another (`fn oom(r: AllocError!void)
+Abort!void`, `fn proto(e: ProtoError) ConnError { .Proto(e) }`; before phase 11f charmc had 27 `fn oom*` adapters
+and 3,124 `oom(..)` calls).
 
-*Write:* one adapter function per (source error, target error) pair, defined once next to the target error and
-imported, applied with `map_err` (which is generic over `T`, so one adapter serves every `AllocError!T`):
+*Write:* mark the wrapping variant `@from` (rule E1); then `?` and `Err(e)` lift the lower error, and the adapter
+goes.  Where no variant is marked (two variants carry the same type, or the conversion is meant only at some
+sites), pass the variant itself as the function: a payload variant is a `fn(P) E` value.
 
 ```charmi
-// before: charmc/src/sema/stmts.charmi:63 (and push_h, push_arm, ... one per element type)
-fn push_stmt(out: &mut List(HStmtId), st: HStmtId) Abort!void {
-    match out.push(st) {
-        Ok(_) => Ok({}),
+// before: charmc/src/diagnostics.charmi (and 26 module-private copies: oom2, oomb, oom_v, al(T, ..) ...)
+pub fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok(),
         Err(_) => Err(Abort.Internal),
     }
 }
-// charmc/src/llvmir.charmi:2721-2740: oom, oom2 (AllocError!?u32), oomb (AllocError!?bool)
+    oom(ck.reported_once().push(key))?                  // charmc/src/sema/stmts.charmi
+    oom(one.push(st))?
+// after: `Abort` marks the variant once
+pub const Abort = enum { TooManyErrors, CompileError, StackExhausted, @from(mem.AllocError) Internal }
+    ck.reported_once().push(key)?
+    one.push(st)?
 
-// after: once, in diagnostics.charmi
-/// Out of memory inside the compiler is an internal error (I001).
-pub fn oom(_: AllocError) Abort { .Internal }
+// before: std/json.charmi
+    fn put(self: &mut Self, b: []u8) ParseError!void {
+        match self.bytes.extend_from_slice(b) {
+            Ok(_) => Ok(),
+            Err(_) => Err(ParseError.OutOfMemory),
+        }
+    }
+// after (`@from(mem.AllocError) OutOfMemory` in ParseError)
+    fn put(self: &mut Self, b: []u8) ParseError!void {
+        self.bytes.extend_from_slice(b)?
+        Ok()
+    }
 
-// at each call, any payload type
-out.push(st).map_err(oom)?
-let fresh = map.insert(k, v).map_err(oom)?
+// a variant as the conversion function, where no marker applies
+    let v = decode(b).map_err(CE.Proto)?
 ```
 
-*Why:* the conversion is one fact ("OOM is internal") and should be written once; a `match` per call hides the
-call among four lines of plumbing.  The minecraft bot does this (`r.read_i64().map_err(proto)?`,
-bot/src/bot/client.charmi:228).
-
-*Awkward today:* `?` does not lift `AllocError` into a named enum (ergonomics #2), and an enum variant is not a
-function value, so `.map_err(ConnError.Proto)` is T002 "payload missing" and each wrapping variant needs its
-own adapter `fn proto(e: ProtoError) ConnError { .Proto(e) }` (ergonomics #15).
+*Why:* the conversion is one fact about the error type ("an `IoError` is a `ConnError.Io`"), so it is written once,
+on the type, and every call site reads like its success path.  The lift is visible in the signature's enum; hover
+on a `?` names it ("lifts `IoError` into `ConnError.Io`").  A hand-back error `(AllocError, T)!R` never lifts (it
+would drop `T`: L006): handle it with `match` or `if r is Err((e, back))`.  A value that stores the result instead of
+returning it (`let r = oom(xs.push(x))`, cleanup after) keeps the one shared adapter `diagnostics.oom`.
 
 ### E3. Propagate with `?`
 
@@ -1208,7 +1221,7 @@ only for loop indexes and the parameters of tiny closures.
 | Rule | One line | Awkward today (backlog) |
 |---|---|---|
 | E1 | one error enum per API boundary; lower errors as payloads; `OutOfMemory` | |
-| E2 | `.map_err(adapter)?`, one adapter per error pair | #2 lifting; #15 variant as fn value |
+| E2 | `@from` on the variant, then `?`; `.map_err(E.V)?` for the rest | |
 | E3 | `?`, not `Err(e) => return Err(e)` | |
 | E4 | arena accessor returns `E!&T`; callers `?` | #9 `?` on Option |
 | E5 | `defer x.deinit()` after acquiring; `errdefer` only for rollbacks | |
