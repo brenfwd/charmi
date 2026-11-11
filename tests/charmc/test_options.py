@@ -146,6 +146,9 @@ class ValueTests(OptionTest):
         self.assertFalse(compiled())  # the default's entry still serves
         self.assertTrue(compiled("--option", "max_players=50", "--option", "verbose=true"))
         self.assertFalse(compiled("--option", "verbose=true", "--option", "max_players=50"))  # one spelling
+        # `a` and `app/a` name one option: the order decides, so it is part of the key
+        self.assertTrue(compiled("--option", "app/max_players=3", "--option", "max_players=1"))
+        self.assertTrue(compiled("--option", "max_players=1", "--option", "app/max_players=3"))
         # an edit of the default in charmi.toml is a miss too
         self.app(APP_TOML.replace("= 20", "= 21"))
         self.assertTrue(compiled())
