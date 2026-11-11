@@ -101,7 +101,9 @@ borrowed them and used `?`; that still works.
 
 `[]u8` is bytes, `Str` a free view of valid UTF-8, `String` the linear owner.  A string literal (or `@embed_file`)
 is a `Str` where one is expected, checked at compile time (T063); run-time bytes go through `Str.from_utf8(b)?`.
-`==` compares a `Str` or `String` by its bytes; string patterns match a `Str` (a `String`: `match s.as_str()`).
+`==` compares a `Str` or `String` by its bytes, also inside tuples, arrays and options (`pair == ("x", 1)`,
+`maybe == Some("yes")`); string patterns match a `Str` and a `String` (`match owned { "GET" => .. }`; a binding arm
+binds the `Str` view; inside another value, a `String` is compared with `==`).
 
 | Operation | `[]u8` | `Str` | `String` |
 |---|---|---|---|
@@ -116,7 +118,9 @@ is a `Str` where one is expected, checked at compile time (T063); run-time bytes
 | parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
 
 Printing: `io.println(&mut env.stdout(), "{} = {}", k, v)?` and `io.print(..)` format like `fmt` (checked at
-compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).
+compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
+`Stderr`) writes bytes (`"done"`) or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
+`fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
 
 ## Modules
 
