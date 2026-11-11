@@ -411,6 +411,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
 - `&x` creates a shared borrow; `&mut x` an exclusive borrow. Borrowing never consumes.
 - Lexical-plus-liveness rule (simplified NLL): a borrow is live from creation until its last use. While a shared borrow is live, `x` cannot be moved or mutably borrowed. While a mutable borrow is live, `x` cannot be used at all.
 - References cannot be stored in structs that outlive the function, **except** through explicit lifetime parameters, which v1 does not have. Instead, v1 allows references inside structs only as comptime-marked view types: `struct` with a `&T` field is a **view type** that cannot be returned from a function unless every reference field was derived from a parameter (checked conservatively: returning a view requires that all of its borrows originate from the same single reference parameter). This covers iterators and slices-of-buffers.
+- A value never holds a reference into itself: storing a borrow of memory behind `*p` into the value behind the same `*p` (`self.data = self.path[0..2]`) is `B003`, since the value's owner may move it (decisions D-1960).
 - Error codes `B001` (use while mutably borrowed), `B002` (move while borrowed), `B003` (borrow outlives value), `B004` (returned reference not derived from parameter).
 
 ### 4.5 Free type rules
