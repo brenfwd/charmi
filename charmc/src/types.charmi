@@ -212,6 +212,19 @@ pub const LdynTy = struct {
     pub alloc: ?TypeId,
 }
 
+/// A `distinct` type's operator set (D-1701): comparison and hashing only,
+/// `.additive` (`+`, `-` of two values, `*` and `/` by the base), `.all`.
+pub const DistinctOps = enum { Compare, Additive, All }
+
+/// `const NodeId = distinct u32` (D-1700): a nominal type whose `kind` is
+/// its base's, so layout, lowering, codegen and ranges treat it as the base;
+/// only sema and the type printer look it up here.
+pub const DistinctInfo = struct {
+    pub base: TypeId,
+    pub ops: DistinctOps,
+    pub name: Text,
+}
+
 /// What a type is: one variant per class of types.py.  The nominal
 /// variants hold the index of their record (`Types.structs`, ...).
 pub const Ty = enum {
@@ -716,6 +729,8 @@ pub const Types = linear struct {
     /// The target's pointer size in bytes (8; 4 on wasm32, D-1941), set by
     /// sema from the build target before any layout is asked.
     pub ptr_bytes: i128,
+    /// The `distinct` types (D-1700), by type id.
+    distincts: Map(u32, DistinctInfo),
 
     /// An arena without the singletons: a placeholder that holds nothing
     /// (`sema.fnbody.run_comptime` lends the compile's arena out, D-1260).
@@ -742,6 +757,7 @@ pub const Types = linear struct {
             std_nominals: List(TypeId).init(alloc),
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
+            distincts: Map(u32, DistinctInfo).init(alloc),
         }
     }
 
@@ -772,6 +788,7 @@ pub const Types = linear struct {
             std_nominals: List(TypeId).init(alloc),
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
+            distincts: Map(u32, DistinctInfo).init(alloc),
         }
         errdefer ts.deinit()
         ts.add_singletons()?
@@ -801,6 +818,7 @@ pub const Types = linear struct {
             std_nominals,
             lifts,
             ptr_bytes: _,
+            distincts,
         } = self
         names.deinit()
         kinds.deinit()
@@ -821,6 +839,7 @@ pub const Types = linear struct {
         offs.deinit()
         std_nominals.deinit()
         lifts.deinit()
+        distincts.deinit()
     }
 
     fn add_singletons(self: &mut Self) Abort!void {
@@ -864,7 +883,8 @@ pub const Types = linear struct {
     /// The number of types made so far (ids are `0 .. count()`).
     pub fn count(self: &Self) u32 { u32.try_from(self.kinds.len()) ?? 0 }
 
-    /// What type `t` is (`Void` for an id that is not a type).
+    /// What type `t` is (`Void` for an id that is not a type).  A `distinct`
+    /// type's kind is its base's (D-1702): code below sema sees the base.
     pub fn kind(self: &Self, t: TypeId) Ty {
         match self.kinds.get(t as usize) {
             Some(k) => *k,
@@ -1162,6 +1182,29 @@ pub const Types = linear struct {
         })?
         self.push_kind(Ty.Param(idx))
     }
+
+    /// A new `distinct` type named `name` over `base` (D-1700): a fresh id
+    /// with `base`'s kind.
+    pub fn new_distinct(self: &mut Self, name: []u8, base: TypeId, ops: DistinctOps) Abort!TypeId {
+        let n = self.name(name)?
+        let t = self.push_kind(self.kind(base))?
+        match self.distincts.insert(t, DistinctInfo { base: base, ops: ops, name: n }) {
+            Ok(_) => Ok(t),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// The record of `t` when it is a `distinct` type.
+    pub fn distinct_of(self: &Self, t: TypeId) ?DistinctInfo {
+        if self.distincts.len() == 0 { return None }
+        match self.distincts.get(&t) {
+            Some(d) => Some(*d),
+            None => None,
+        }
+    }
+
+    /// True when `t` is a `distinct` type.
+    pub fn is_distinct(self: &Self, t: TypeId) bool { self.distinct_of(t).is_some() }
 
     /// Makes enum `t` the inferred error set of `owner` (named `fn_name`).
     pub fn new_error_set(self: &mut Self, t: TypeId, owner: SymId, fn_name: []u8) Abort!void {
@@ -2042,6 +2085,11 @@ pub fn is_float(ts: &Types, t: TypeId) bool {
     k(ts, t) is Ty.Float(_)
 }
 
+/// True for `f32` and a `distinct` type over it (by kind, D-1702).
+pub fn is_f32(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Float(32)
+}
+
 /// Two extern declarations' types at one position agree (T026, D-375).
 pub fn same_c_abi_type(ts: &Types, a: TypeId, b: TypeId) bool {
     if a == b { return true }
@@ -2562,6 +2610,7 @@ fn write_pieces(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece))
 
 // Writes the head of `t` and pushes its parts (in reverse).
 fn write_one(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+    if ts.distinct_of(t) is Some(d) { return put(out, ts.text(d.name)) }
     match k(ts, t) {
         Ty.Int(i) => put(out, at(INT_NAMES.get(i as usize)))?,
         Ty.Float(b) => put(out, if b == 32 { "f32" } else { "f64" })?,

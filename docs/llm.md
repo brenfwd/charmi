@@ -34,6 +34,7 @@
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |
 | `if let Some(x) = e {}` / `while let` | `if e is Some(x) { }` / `while e is Some(x) { }` (`and` chains: `if a is Some(x) and x > 3 {}`) |
 | `a == b` on enums, `Option<T>`, `&[T]`; `mem::eq` / `std.mem.eql` on slices | `a == b` on enums without payloads, `?T`, slices and arrays: `o == Op.Add`, `x == Some(3)`, `s == "fn"`; enums with payloads and structs: `is` / `match`, fields, or an `eql` method |
+| newtype `struct Id(u32)` + derives; Zig `enum(u32) { _ }` | `const Id = distinct u32` (`==`, `<`, hashing); `distinct(.additive) f64` adds `+`, `-` and scaling; `distinct(.all) i64` everything; `Id.from(x)` / `id.raw()` |
 | `matches!(e, P)` | `e is P` (a bool; borrows `e`, binds nothing) |
 | `let Some(x) = e else { return };` | `let Some(x) = e else { return }` (any pattern; for options `e ?? return` is shorter) |
 | `?` with `From` / thiserror `#[from]` | `@from Io(IoError)` on the variant; `@from(AllocError) OutOfMemory` for a payload-free one; then `io()?` and `Err(io_err)` lift |
@@ -117,6 +118,16 @@ pub fn main() i32 {
 - Primitives: `bool i8..i128 u8..u128 isize usize f32 f64 void never type comptime_int comptime_float`. `Range(T, lo, hi)` holds values in `[lo, hi)` and coerces to `T`.
 - Structs/enums are nominal, bound with `const`. An anonymous `struct{}` in a type position is T015 (a type fn may return `struct {..}`). Fields first, comma-separated, then `const` and `fn`; `Self` is implicit. **Every field is private outside its module unless `pub`** (N008; the spec says this only for linear types). No field defaults, no `..base`.
 - **`==`/`!=` exist for ints (and Ranges), floats, bool, raw pointers, enums without payloads, `?T`, slices, arrays and tuples of those (D-1670).** Structs and enums with payloads have none (T007): use `e is .V(_)` or `match` for enums, hand-written `eql` for structs; `<` `<=` `>` `>=` stay numbers-only (compare enums by `a as u8 < b as u8`).
+- **Distinct types (D-1700..D-1704).** `const NodeId = distinct u32` is a new nominal type (prints `NodeId`); a literal coerces (`let n: NodeId = 3`, `n == 3`), `NodeId.from(x)` / `n.raw()` convert, `as` into it is T012 (out of it widens), mixing with `u32` or another distinct type is T057. Default operators: comparison and hashing (`Map(NodeId, V)` works); `distinct(.additive) f64`: `+`, `-`, unary `-`, `d * k` / `d / k` by the base; `distinct(.all) i64`: every operator and method. Anything else is T058. Bases: integers and floats.
+  ```
+  const Meters = distinct(.additive) f64
+  fn total(legs: []Meters) Meters {
+      var s: Meters = 0.0
+      for x in legs { s += x }
+      s
+  }
+  ```
+  Ids at the boundaries: `names.get(id.raw() as usize)`; a new id from a length is `NodeId.from(u32.try_from(xs.len()) ?? return ..)`.
 - Tuples `(A, B)`, `(A,)`; literals `(a, b)`, `(a,)` (`.{a, b}` is S001); fields `.0`. Arrays `[N]T`, `[0] ** N` (`[0u8; 16]` is S001).
 - Slices: `[]T` is shared and free, from `&[N]T`, `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]`. `[]mut T` is affine, from `&mut arr`. `arr[a..b]` is shared even when `arr` is a `var`.
 - References `&T`/`&mut T` are never null. Raw `*T`, `*mut T`, `?*T` (value `null`) are dereferenced or `.add`ed only in `unsafe`. Function types: `fn(i32) i32`.

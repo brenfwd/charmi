@@ -246,6 +246,17 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 - **Function types:** `fn(i32, i32) i32`. Function values are free. Closures: see 3.3.
 - **Tuples:** `(A, B, C)` anonymous structs with fields `.0 .1 .2`.
 - **Vectors:** `Vector(N, T)`, N lanes of an integer, float or `bool` type for SIMD (3.6). Free.
+- **Distinct types:** `const NodeId = distinct u32` makes a new nominal type with the representation of an integer or float base (Phase 11k, D-1700..D-1704); two `distinct u32` are different types and the type prints by its name.  A literal coerces to it where it is expected (`let n: NodeId = 3`); `NodeId.from(x)` converts a base value in and `n.raw()` takes it out; mixing with the base or another distinct type in an operator is T057, `as` into it is T012 (`n as u64` out of it widens like the base).  Operators come in opt-in sets: the default is comparison and hashing (`==`, `<`, `Map(NodeId, V)` keys); `distinct(.additive) f64` adds `+` and `-` of two values, unary `-` and scaling by the base (`d * 2.0`, `d / k`); `distinct(.all) i64` has every operator and method of the base.  Others are T058.  Integer rules (5.2) apply unchanged, `fmt` prints the base value, and an `extern "c"` signature may use it with the base's ABI.
+
+  ```
+  const NodeId = distinct u32
+  const Meters = distinct(.additive) f64
+  fn walk(legs: []Meters, k: f64) Meters {
+      var s: Meters = 0.0
+      for x in legs { s += x }
+      s * k
+  }
+  ```
 
 ### 3.1 Methods
 
