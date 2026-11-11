@@ -1,0 +1,76 @@
+# 21. Collections
+
+`std.collections` has `List`, `Map`, `Set`, `Deque`, `PriorityQueue`, `Slab` and `Arena`. Each is linear,
+takes its allocator in `init`, and is freed with `deinit`.
+
+```charmi
+import std.collections.Deque
+import std.collections.List
+import std.collections.Map
+import std.collections.Set
+import std.io
+import std.str.Str
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let alloc = env.allocator()
+
+    var xs = List(u32).init(alloc)  // every collection stores the allocator it was given
+    defer xs.deinit()
+    xs.extend_from_slice(&[30u32, 10, 20])?
+    xs.sort()?
+    io.println(
+        &mut out,
+        "list: {} items, first {}, has 20 at {}",
+        xs.len(),
+        *(xs.first() ?? &0),
+        xs.position(fn (x: &u32) bool { *x == 20 }) ?? 99,
+    )?
+    let n = xs.pop() ?? 0
+    io.println(&mut out, "popped {}, now {}", n, xs.len())?
+
+    var counts = Map(Str, u32).init(alloc)
+    defer counts.deinit()
+    let text: Str = "a b a c b a"
+    for w in text.split(' ') {
+        let c = counts.entry(w, 0)?  // insert 0 if missing, then a `&mut` to the value
+        *c = *c +% 1
+    }
+    let key: Str = "a"
+    io.println(&mut out, "map: {} keys, a = {}", counts.len(), *(counts.get(&key) ?? &0))?
+    _ = counts.remove(&key)
+    io.println(&mut out, "after remove: has a = {}", counts.get(&key).is_some())?
+
+    var seen = Set(u32).init(alloc)
+    defer seen.deinit()
+    for x in [3u32, 1, 3, 2, 1] { _ = seen.insert(x)? }
+    io.println(&mut out, "set: {} distinct, has 2 = {}", seen.len(), seen.contains(&2))?
+
+    var q = Deque(u32).init(alloc)
+    defer q.deinit()
+    q.push_back(1)?
+    q.push_front(0)?
+    io.println(&mut out, "deque front {}", q.pop_front() ?? 99)?
+    Ok()
+}
+```
+
+```console
+$ charmi run 21-collections.charmi
+list: 3 items, first 10, has 20 at 1
+popped 30, now 2
+map: 3 keys, a = 3
+after remove: has a = false
+set: 3 distinct, has 2 = true
+deque front 0
+```
+
+- `push`, `insert` and `entry` can fail with `AllocError`, so they take `?`.
+- `get` returns an option; `xs[i]` works on a `List` after a check like `i < xs.len()`.
+- `entry(k, default)` returns a `&mut` to the value, inserting the default first when the key is missing.
+- `Map` and `Set` keys can be integers, `[]u8`, `Str`, payload-free enums, tuples and structs of keys. Floats are
+  not keys.
+- Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
+
+Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)

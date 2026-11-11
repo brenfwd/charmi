@@ -1,0 +1,61 @@
+# 8. Strings
+
+A string literal is UTF-8 bytes. `Str` is a checked UTF-8 view; `String` is an owned, growable string.
+`String` is linear: free it with `deinit()`.
+
+```charmi
+import std.io
+import std.str.Str
+import std.str.String
+
+fn command(word: []u8) []u8 {
+    match word {  // string literals are patterns
+        "help" | "-h" => "show help",
+        "run" => "run the program",
+        _ => "unknown",
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let line: Str = "  name = Charmi  "  // `Str`: a UTF-8 view
+    let (k, v) = line.trim().split_once("=") ?? ("", "")
+    io.println(&mut out, "key '{}' value '{}'", k.trim(), v.trim())?
+    io.println(&mut out, "starts with 'na': {}", k.trim().starts_with("na"))?
+    io.println(&mut out, "{} / {}", command("-h"), command("fly"))?
+
+    var s = String.from(env.allocator(), "abc")?  // `String`: owned and growable
+    defer s.deinit()
+    s.push_str("déf")?
+    s.push_char('!')?
+    io.println(&mut out, "{} has {} bytes", &s, s.len())?
+    var n: u32 = 0
+    for _ in s.chars() { n = n +% 1 }
+    io.println(&mut out, "and {} characters", n)?
+    io.println(&mut out, "equal to \"abcdéf!\": {}", s == "abcdéf!")?
+    let num = Str.from_utf8("42")?.parse_int(10) ?? 0
+    io.println(&mut out, "parsed {}", num)?
+    Ok()
+}
+```
+
+```console
+$ charmi run 08-strings.charmi
+key 'name' value 'Charmi'
+starts with 'na': true
+show help / unknown
+abcdéf! has 8 bytes
+and 7 characters
+equal to "abcdéf!": true
+parsed 42
+```
+
+- A literal becomes a `Str` or a `[]u8` where one is expected.
+- `match` on a string compares bytes, so commands and keywords need no `if` chains.
+- `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,
+  `parse_int`.
+- `String.from` allocates, so it can fail: `?` passes the `AllocError` on. `Str.from_utf8(bytes)?` checks bytes
+  that came from outside.
+
+Previous: [Arrays and slices](07-arrays-and-slices.md) | [Index](README.md) | Next: [Formatting and printing](09-formatting.md)

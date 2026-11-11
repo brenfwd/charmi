@@ -1,0 +1,60 @@
+# 10. Options
+
+`?T` is either `Some(x)` or `None`. There is no null and no `unwrap`: you handle the `None` case where it
+matters.
+
+```charmi
+import std.io
+
+fn find(xs: []u32, want: u32) ?usize {  // `?T`: a value or `None`
+    for (i, x) in xs.enumerate() { if x == want { return Some(i) } }
+    None
+}
+
+fn first_two(xs: []u32) ?u32 {
+    let a = xs.get(0)?  // `?` returns `None` early
+    let b = xs.get(1)?
+    Some(*a +% *b)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let xs = [4u32, 8, 15, 16]
+    let i = find(&xs, 15) ?? 99  // `??` gives a fallback
+    let j = find(&xs, 42) ?? 99
+    io.println(&mut out, "found at {}, missing gives {}", i, j)?
+    if find(&xs, 16) is Some(k) { io.println(&mut out, "16 is at {}", k)? }
+    let doubled = find(&xs, 8).map(fn (k: usize) usize { k *% 2 })
+    io.println(&mut out, "doubled: {}, is_some: {}", doubled ?? 0, doubled.is_some())?
+    io.println(&mut out, "first two: {}", first_two(&xs) ?? 0)?
+    io.println(&mut out, "first two of []: {}", first_two(&[]) ?? 0)?
+    let none: ?u32 = None
+    io.println(
+        &mut out,
+        "chained: {}",
+        none ?? find(&xs, 4).map(fn (k: usize) u32 { u32.try_from(k) ?? 0 }) ?? 7,
+    )?
+    io.println(&mut out, "equal: {}", find(&xs, 4) == Some(0))?
+    Ok()
+}
+```
+
+```console
+$ charmi run 10-options.charmi
+found at 2, missing gives 99
+16 is at 3
+doubled: 2, is_some: true
+first two: 12
+first two of []: 0
+chained: 0
+equal: true
+```
+
+- `opt ?? alt` gives a fallback. `alt` can be another option, `return ..`, or `break`.
+- `?` on an option returns `None` from a function that returns an option.
+- `if o is Some(x) { .. }` runs only when there is a value.
+- `xs.get(i)` returns `?&T`, a reference into the slice; `*a` reads it.
+- Closures given to `map` need their types here, because `map` is generic over the result.
+
+Previous: [Formatting and printing](09-formatting.md) | [Index](README.md) | Next: [Errors](11-errors.md)

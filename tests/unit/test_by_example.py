@@ -2,7 +2,8 @@
 
 Each page ``docs/by-example/NN-topic.md`` shows ``NN-topic.charmi`` in its first ```` ```charmi ```` block and the
 output in a ```` ```console ```` block whose first line is the command, ``$ charmi run NN-topic.charmi`` (optionally
-``-- ARGS``) or ``$ charmi test NN-topic.charmi``.  The test checks that the block equals the file, runs the command
+``-- ARGS``) or ``$ charmi test NN-topic.charmi`` or ``$ charmi bench NN-topic.charmi --list`` (benchmark times vary, so only
+the list is checked).  The test checks that the block equals the file, runs the command
 in a fresh directory holding a copy of the file, and compares stdout with the rest of the console block.
 
 After editing a program, refresh its page with
@@ -25,7 +26,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 import compiler  # noqa: E402
 
 DIR = os.path.join(ROOT, "docs", "by-example")
-CODE = re.compile(r"```charmi\n(.*?)```\n", re.S)
+CODE = re.compile(r"^(```+)charmi\n(.*?)^\1\n", re.S | re.M)  # four backticks when the code holds three
 CONSOLE = re.compile(r"```console\n\$ (charmi [^\n]*)\n(.*?)```\n", re.S)
 TIMEOUT = 300
 
@@ -37,7 +38,9 @@ def programs() -> list[str]:
 def run_page(name: str, command: str) -> subprocess.CompletedProcess:
     """Runs the page's `charmi ...` command on a copy of its program in a fresh directory."""
     words = shlex.split(command)
-    if words[:1] != ["charmi"] or len(words) < 3 or words[1] not in ("run", "test") or words[2] != name + ".charmi":
+    ok = words[:1] == ["charmi"] and len(words) >= 3 and words[2] == name + ".charmi"
+    ok = ok and (words[1] in ("run", "test") or words[1:] == ["bench", name + ".charmi", "--list"])
+    if not ok:
         raise ValueError(f"{name}: unsupported command `{command}`")
     tmp = tempfile.mkdtemp(prefix="by-example-")
     try:
@@ -68,7 +71,7 @@ class ByExample(unittest.TestCase):
                 page = read(os.path.join(DIR, name + ".md"))
                 code = CODE.search(page)
                 self.assertIsNotNone(code, f"{name}.md has no ```charmi block")
-                self.assertEqual(code.group(1), read(os.path.join(DIR, name + ".charmi")),
+                self.assertEqual(code.group(2), read(os.path.join(DIR, name + ".charmi")),
                                  f"{name}.md's code differs from {name}.charmi (run with --update)")
                 out = CONSOLE.search(page)
                 self.assertIsNotNone(out, f"{name}.md has no ```console block")
@@ -82,7 +85,8 @@ def update(names: list[str]) -> None:
         path = os.path.join(DIR, name + ".md")
         page = read(path)
         src = read(os.path.join(DIR, name + ".charmi"))
-        page = CODE.sub(lambda _m: "```charmi\n" + src + "```\n", page, count=1)
+        fence = "````" if "```" in src else "```"
+        page = CODE.sub(lambda _m: fence + "charmi\n" + src + fence + "\n", page, count=1)
         m = CONSOLE.search(page)
         if m is None:
             print(f"{name}: no console block", file=sys.stderr)
