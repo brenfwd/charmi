@@ -666,6 +666,8 @@ a comptime string naming the part in errors):
 | `r.bytes(field, data, proto, prefix, max) Error![]u8` | `out.bytes(field, proto, prefix, max, b)` |
 | `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
 | | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
+| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.clear()`, `out.into_list() List(u8)` |
+| `wire.packet_id(P) i32` (a `@packet` struct's id) | |
 
 (`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
 

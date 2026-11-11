@@ -554,6 +554,22 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
   prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
+- From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
+  * A protocol default string unit (`Protocol.unit`): every Minecraft string repeats `unit = .Utf16` (17 fields).
+  * `dispatch` with the enum's skipped ids (returning `?E`), so `mc.proto.codec.dispatch` and the server's
+    `read_login` need no `SKIP` loop of their own (also the `skip = (..)` item below).
+  * A run-time frame `max` (`next_frame(.., max)` or a `Framing` whose `max` is not comptime): the server keeps
+    two consts and a `match` on the state.
+  * Recursive packet types: a "recursive type `Node` at `Node.kids[]`" C011 instead of C002 at the 128-instantiation
+    limit (tests/minecraft/test_codec_errors.py pins today's text).  The duplicate-id C011 names the packet type
+    twice when one type is in two variants: name the variants.
+  * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
+    `@from Wire(wire.Error)`) and `wire.Error` reports "conflicting variants `Truncated`"; the example's tests use
+    helpers with one error type (world.charmi `sections_ok`, configuration.charmi `biomes_plains`).  Lifting through
+    `@from` should unify them.
+  * The example keeps `ProtoError` beside `wire.Error` (frames, compression and NBT are hand-written); a std
+    `Error.name()` would remove `types.wire_name`.
+  * A non-allocating decode of `[]T` (`wire.Seq(T)`): the server's Known Packs list is `.Rest` + `wire.read` per item.
 - `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
   caller matches `Error.UnknownId(f)` and checks `f.value`.
 - `import std.wire.*` brings generic names (`Kind`, `Unit`, `Prefix`, `read`, `In`, `Out`): decide with D-1760's
