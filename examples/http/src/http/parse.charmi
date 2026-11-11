@@ -42,16 +42,18 @@ pub const Limits = struct {
         Limits { request_line: 8192, headers: 64, header_bytes: 16384, body: 1048576 }
     }
 
-    /// The most bytes a buffer holds before the request in it is complete: head and body, with room for the chunk
-    /// framing of a chunked body (a chunk is at least one byte of body and at most 18 bytes of framing for it, so 20
-    /// times the body bound is a bound; the chunk lines and trailers are limited separately).
+    /// The most bytes a buffer holds before the request in it is complete: head and body, with the framing of a
+    /// chunked body: a chunk carries at least one byte of body and at most `MAX_CHUNK_LINE` + 2 bytes of size line and
+    /// 2 of CRLF after its data, so `body * (MAX_CHUNK_LINE + 5)` covers the body and its framing; then the final chunk
+    /// line, the trailers (limited by `header_bytes`) and the last CRLF.
     pub fn buffered(self: &Self) usize {
         self.request_line +%
             2 +%
             self.header_bytes +%
             2 +%
-            self.body *% 20 +%
-            2 +%
+            self.body *% (MAX_CHUNK_LINE +% 5) +%
+            MAX_CHUNK_LINE +%
+            4 +%
             self.header_bytes
     }
 }
@@ -368,53 +370,118 @@ pub const Chunked = enum {
     Reject(u16),
 }
 
-/// Decode the chunked body at the start of `buf` (just after the head): `sink.chunk(data)` (false when it cannot
-/// keep the data: 500) is called for each chunk's data.  Chunk extensions are ignored, trailer fields are read and
-/// dropped (their total is limited by `Limits.header_bytes`).  The total body is limited by `Limits.body` as each
-/// chunk size is read, before its data arrives.
-pub fn parse_chunked(buf: []u8, lim: &Limits, comptime Sink: type, sink: &mut Sink) Chunked {
-    var at: usize = 0
-    var total: usize = 0
+/// Where `parse_chunked` is in a chunked body: it resumes here when more bytes arrive, so the work over a whole body is
+/// linear in its size (not re-parsed from the start on every read).  Offsets are into the buffer after the head.
+pub const ChunkState = struct {
+    /// Bytes of the buffer consumed so far.
+    pub at: usize,
+    /// Body bytes delivered to the sink so far.
+    pub total: usize,
+    /// A chunk-size line was read and its data (`size` bytes and a CRLF) is awaited.
+    pub in_data: bool,
+    pub size: usize,
+    /// The final zero-size chunk was read: trailers follow, they start at `trailers_at`.
+    pub trailers: bool,
+    pub trailers_at: usize,
+    /// The sink was cleared for this body.
+    pub begun: bool,
+    /// Bytes looked at (a measure of work, for tests: it stays within a small multiple of the body's wire size).
+    pub work: usize,
+
+    pub fn new() ChunkState {
+        ChunkState {
+            at: 0,
+            total: 0,
+            in_data: false,
+            size: 0,
+            trailers: false,
+            trailers_at: 0,
+            begun: false,
+            work: 0
+        }
+    }
+}
+
+// Count the (at most `cap`) bytes of the buffer past `at` that a line search looked at.
+fn looked(buf: []u8, at: usize, cap: usize) usize {
+    let left = buf.len -% at
+    if left < cap { left } else { cap }
+}
+
+/// Decode the chunked body in `buf` (just after the head), resuming at `st`: `sink.chunk(data)` (false when it cannot
+/// keep the data: 500) is called once for each chunk, when the whole chunk has arrived.  Chunk extensions are ignored,
+/// trailer fields are read and dropped (their total is limited by `Limits.header_bytes`).  The total body is limited by
+/// `Limits.body` as each chunk size is read, before its data arrives.
+pub fn parse_chunked(
+    buf: []u8,
+    lim: &Limits,
+    st: &mut ChunkState,
+    comptime Sink: type,
+    sink: &mut Sink,
+) Chunked {
     loop {
-        let end = match find_line(buf, at, MAX_CHUNK_LINE) {
-            Line.Need => return Chunked.Incomplete,
+        if st.trailers {
+            // trailers: field lines up to an empty line
+            let used = st.at -% st.trailers_at
+            if used > lim.header_bytes { return Chunked.Reject(STATUS_HEADERS_TOO_LARGE) }
+            let left = lim.header_bytes -% used
+            let end = match find_line(buf, st.at, left) {
+                Line.Need => {
+                    st.work = st.work +% looked(buf, st.at, left +% 2)
+                    return Chunked.Incomplete
+                },
+                Line.Bad(too_long) => return Chunked.Reject(
+                    if too_long { STATUS_HEADERS_TOO_LARGE } else { STATUS_BAD_REQUEST },
+                ),
+                Line.At(i) => i,
+            }
+            st.work = st.work +% (end -% st.at +% 2)
+            if end == st.at { return Chunked.Done(st.at +% 2) }
+            st.at = end +% 2
+            continue
+        }
+        if st.in_data {
+            let data_end = st.at +% st.size
+            let data = match buf.slice(st.at, data_end) {
+                Some(d) => d,
+                None => return Chunked.Incomplete,
+            }
+            // the CRLF after the data
+            let cr = buf.get(data_end) ?? return Chunked.Incomplete
+            let lf = buf.get(data_end +% 1) ?? return Chunked.Incomplete
+            if *cr != b'\r' or *lf != b'\n' { return Chunked.Reject(STATUS_BAD_REQUEST) }
+            if not sink.chunk(data) { return Chunked.Reject(STATUS_INTERNAL) }
+            st.work = st.work +% st.size +% 2
+            st.total = st.total +% st.size
+            st.at = data_end +% 2
+            st.in_data = false
+            continue
+        }
+        let end = match find_line(buf, st.at, MAX_CHUNK_LINE) {
+            Line.Need => {
+                st.work = st.work +% looked(buf, st.at, MAX_CHUNK_LINE +% 2)
+                return Chunked.Incomplete
+            },
             Line.Bad(_) => return Chunked.Reject(STATUS_BAD_REQUEST),
             Line.At(i) => i,
         }
-        let line = buf.slice(at, end) ?? return Chunked.Reject(STATUS_BAD_REQUEST)
+        let line = buf.slice(st.at, end) ?? return Chunked.Reject(STATUS_BAD_REQUEST)
         let size_text = match index_of(line, b';') {
             Some(i) => line.slice(0, i) ?? "",
             None => line,
         }
         let size = parse_hex(size_text) ?? return Chunked.Reject(STATUS_BAD_REQUEST)
-        at = end +% 2
-        if size == 0 { break }
-        if size > lim.body or total +% size > lim.body {
+        st.work = st.work +% (end -% st.at +% 2)
+        st.at = end +% 2
+        if size == 0 {
+            st.trailers = true
+            st.trailers_at = st.at
+            continue
+        }
+        if size > lim.body or st.total +% size > lim.body {
             return Chunked.Reject(STATUS_BODY_TOO_LARGE)
         }
-        let data_end = at +% size
-        let data = match buf.slice(at, data_end) { Some(d) => d, None => return Chunked.Incomplete }
-        // the CRLF after the data
-        let cr = buf.get(data_end) ?? return Chunked.Incomplete
-        let lf = buf.get(data_end +% 1) ?? return Chunked.Incomplete
-        if *cr != b'\r' or *lf != b'\n' { return Chunked.Reject(STATUS_BAD_REQUEST) }
-        if not sink.chunk(data) { return Chunked.Reject(STATUS_INTERNAL) }
-        total = total +% size
-        at = data_end +% 2
-    }
-    // trailers: field lines up to an empty line
-    let trailers_at = at
-    loop {
-        let used = at -% trailers_at
-        if used > lim.header_bytes { return Chunked.Reject(STATUS_HEADERS_TOO_LARGE) }
-        let end = match find_line(buf, at, lim.header_bytes -% used) {
-            Line.Need => return Chunked.Incomplete,
-            Line.Bad(too_long) => return Chunked.Reject(
-                if too_long { STATUS_HEADERS_TOO_LARGE } else { STATUS_BAD_REQUEST },
-            ),
-            Line.At(i) => i,
-        }
-        if end == at { return Chunked.Done(at +% 2) }
-        at = end +% 2
+        st.in_data = true
+        st.size = size
     }
 }

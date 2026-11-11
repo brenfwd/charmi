@@ -426,6 +426,72 @@ test "after an error nothing more is read" (alloc: mem.Allocator) {
     Ok()
 }
 
+test "work is linear: many tiny chunks in small reads, many pipelined requests" (
+    alloc: mem.Allocator,
+) {
+    // 2000 one-byte chunks, 7 bytes per read: each byte is looked at a bounded number of times, not once per read
+    var req = List(u8).init(alloc)
+    defer req.deinit()
+    put(&mut req, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let head_len = req.len()
+    for _ in 0usize..2000 { put(&mut req, "1\r\nx\r\n") }
+    put(&mut req, "0\r\n\r\n")
+    var s = Session.init(alloc, Limits {
+        request_line: 40,
+        headers: 4,
+        header_bytes: 100,
+        body: 4096
+    })
+    defer s.deinit()
+    var answered: usize = 0
+    let all = req.as_slice()
+    var at: usize = 0
+    while at < all.len {
+        let end = if at +% 7 < all.len { at +% 7 } else { all.len }
+        s.feed(all.slice(at, end) ?? "")?
+        answered = answered +% s.process(app.route)?
+        at = end
+    }
+    testing.expect_eq(usize, 1, answered)?
+    testing.expect_eq(usize, 2000, body_of(s.output()).len)?
+    // the chunk parser looked at no more than 8 times the body's wire bytes (a re-parse per read would be ~170 times)
+    testing.expect(s.chunk_work() <= 8 *% (all.len -% head_len))?
+    // 400 pipelined requests in one feed: the buffer is compacted a bounded number of times
+    var many = List(u8).init(alloc)
+    defer many.deinit()
+    for _ in 0usize..400 { put(&mut many, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n") }
+    var p = Session.init(alloc, SMALL)
+    defer p.deinit()
+    p.feed(many.as_slice())?
+    testing.expect_eq(usize, 400, p.process(app.route)?)?
+    testing.expect(p.copied <= many.len())?
+    Ok()
+}
+
+test "the buffer bound covers a body of maximal chunk lines" (alloc: mem.Allocator) {
+    // 16 one-byte chunks, each with a 64-byte size line (`1;` and 62 extension bytes): about 1100 wire bytes for a
+    // 16-byte body, over 20 times the body but within what the limits allow, so it is accepted
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    put(&mut r, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for _ in 0usize..16 {
+        put(&mut r, "1;")
+        fill(&mut r, b'e', 62)
+        put(&mut r, "\r\nx\r\n")
+    }
+    put(&mut r, "0\r\n\r\n")
+    testing.expect_eq(usize, 200, status(alloc, SMALL, r.as_slice())?)?
+    testing.expect(r.len() > 20 *% 16 +% 200)?
+    // the bound itself: head, body with framing, trailers
+    testing.expect_eq(usize, 40 + 2 + 100 + 2 + 16 * 69 + 64 + 4 + 100, SMALL.buffered())?
+    // 17 chunks are over the body limit, whatever the framing
+    r.clear()
+    put(&mut r, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for _ in 0usize..17 { put(&mut r, "1\r\nx\r\n") }
+    testing.expect_eq(usize, 413, status(alloc, SMALL, r.as_slice())?)?
+    Ok()
+}
+
 // xorshift64: the fuzz inputs are the same on every run.
 fn next_random(state: &mut u64) u64 {
     var x = *state
