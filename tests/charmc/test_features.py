@@ -263,6 +263,101 @@ class DependencyTests(FeatureTest):
         pkg = self.optional_app(main)
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
 
+    def test_off_dependency_use_through_an_item_import(self) -> None:
+        """`import util.word` then `word()` is a use of the off dependency too (D-2047)."""
+        main = APP_MAIN.replace("import std.build\n", "import std.build\nimport util.word\n").replace(
+            'comptime if build.feature("tls") { out.print("tls\\n")? }', "out.print(word())?")
+        self.util()
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true }\n'
+        pkg = self.app(toml, main)
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D015]: `util` is an optional dependency that is off in this build\n", r.stderr)
+        r = self.charmi("check", "--features", "tls", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_off_dependency_type_in_untaken_branch(self) -> None:
+        self.util()
+        main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
+                                'comptime if build.feature("tls") { let w: []u8 = util.word()\n    out.print(w)? }')
+        pkg = self.optional_app(main)
+        self.assertEqual(self.run_ok(pkg), "fast\napp\n")
+
+    def test_package_feature_on_the_command_line(self) -> None:
+        """`--features util/loud` builds the optional dependency `util` with `loud` (Cargo's `dep/feat`)."""
+        main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
+                                'out.print(util.word())?')
+        pkg = self.optional_app(main)
+        self.assertEqual(self.run_ok(pkg, "--features", "util/loud"), "LOUDfast\napp\n")
+        r = self.charmi("check", "--features", "nope/loud", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D015]: `--features nope/loud`: there is no package `nope` in this build\n", r.stderr)
+        self.assertIn("= help: the packages of this build are: app, util\n", r.stderr)
+        r = self.charmi("check", "--features", "util/lowd", cwd=pkg)
+        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+
+    def test_verbose_prints_the_selected_sets(self) -> None:
+        self.util()
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true }\n'
+        pkg = self.app(toml)
+        r = self.charmi("check", "-v", cwd=pkg)
+        self.assertIn("Features app [fast], util (off)\n", r.stderr)
+        r = self.charmi("check", "-v", "--features", "tls", cwd=pkg)
+        self.assertIn("Features app [fast, tls], util []\n", r.stderr)
+        r = self.charmi("check", cwd=pkg)
+        self.assertNotIn("Features", r.stderr)
+
+    def test_flag_typo_hint(self) -> None:
+        pkg = self.app()
+        r = self.charmi("check", "--feature", "tls", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("unknown option `--feature` (did you mean `--features`?)", r.stderr)
+        r = self.charmi("check", "--frobnicate-everything", cwd=pkg)
+        self.assertIn("unknown option `--frobnicate-everything`", r.stderr)
+        self.assertNotIn("did you mean", r.stderr)
+
+
+class TreeAndAddTests(FeatureTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("util/charmi.toml", '[package]\nname = "util"\n\n[features]\nloud = []\n')
+        self.write("util/src/util.charmi", "pub fn word() []u8 { \"w\" }\n")
+
+    def test_tree_marks_the_gating_feature(self) -> None:
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true }\n'
+        pkg = self.app(toml)
+        r = self.charmi("tree", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, 'app v1.2.0\n└── util (path ../util) (feature "tls")\n')
+        r = self.charmi("tree", "--features", cwd=pkg)
+        self.assertEqual(r.stdout, 'app v1.2.0 [fast]\n└── util (path ../util) (feature "tls") (off)\n')
+
+    def test_tree_of_a_dependency_with_features(self) -> None:
+        toml = APP_TOML + '\n[dependencies]\nutil = { path = "../util", features = ["loud"] }\n'
+        pkg = self.app(toml)
+        r = self.charmi("tree", "--features", cwd=pkg)
+        self.assertEqual(r.stdout, "app v1.2.0 [fast]\n└── util (path ../util) [loud]\n")
+
+    def test_add_optional_and_features(self) -> None:
+        pkg = self.app()
+        r = self.charmi("add", "../util", "--optional", "--features", "loud", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('util = { path = "../util", optional = true, features = ["loud"] }', self.read("app", "charmi.toml"))
+        r = self.charmi("add", "../util", "--features", "bad name!", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        r = self.charmi("add", "../util", "--optional", "--dev", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("a dev-dependency cannot be `--optional`", r.stderr)
+
+    def test_add_features_without_optional(self) -> None:
+        pkg = self.app()
+        r = self.charmi("add", "../util", "--features", "loud,fast", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('util = { path = "../util", features = ["loud", "fast"] }', self.read("app", "charmi.toml"))
+
 
 if __name__ == "__main__":
     unittest.main()
