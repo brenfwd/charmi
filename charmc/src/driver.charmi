@@ -11,6 +11,7 @@ import ast.NodeId
 import astprint
 import backend
 import buildcache
+import buildstore
 import borrow_fn
 import callgraph
 import cheaders
@@ -129,6 +130,7 @@ pub fn compile_file_tests(
         }
     }
     let opts = &o
+    if not is_dump { return compile_cached(env, path, opts, ds, dump_out, tests) }
     let file = match read_source(env, path, ds)? {
         Some(f) => f,
         None => return Ok(false),
@@ -161,6 +163,19 @@ pub fn compile_file_tests(
         },
         _ => {},
     }
+    compile_stages_file(env, path, opts, ds, dump_out, tests, file)
+}
+
+// `compile_file_tests` after the source was read (`file`), no dump.
+fn compile_stages_file(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    dump_out: &mut List(u8),
+    tests: &mut List(TestEntry),
+    file: u32,
+) Abort!bool {
     var res = Result.init(ds.alloc())
     errdefer res.deinit()
     res.file = file
@@ -173,6 +188,56 @@ pub fn compile_file_tests(
     res.deinit()
     d?
     got?
+    ok
+}
+
+// A compile with no dump through the build cache's `build` namespace
+// (spec 8.7, D-2000): a hit replays it; a miss compiles with the input log
+// on and stores the entry.
+fn compile_cached(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    dump_out: &mut List(u8),
+    tests: &mut List(TestEntry),
+) Abort!bool {
+    if buildstore.replay(env, ds, path, opts, tests)? is Some(b) { return Ok(b) }
+    var key = List(u8).init(heap.page())
+    errdefer key.deinit()
+    let _ = buildstore.begin(env, ds, path, opts, &mut key)?
+    let start = ds.len()
+    var res = Result.init(ds.alloc())
+    let r = compile_miss(env, path, opts, ds, dump_out, tests, &mut res)
+    let compiled: ?bool = match r {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+    let st = buildstore.store(env, ds, key.as_slice(), start, path, opts, &res, compiled)
+    res.deinit()
+    key.deinit()
+    st?
+    r
+}
+
+fn compile_miss(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    dump_out: &mut List(u8),
+    tests: &mut List(TestEntry),
+    res: &mut Result,
+) Abort!bool {
+    let file = match read_source(env, path, ds)? {
+        Some(f) => f,
+        None => return Ok(false),
+    }
+    res.file = file
+    var ok = compile_file_stages(env, path, opts, res, ds)
+    if ok is Ok(true) and not write_depfile(env, path, res, opts, ds)? { ok = Ok(false) }
+    diagnostics.add(dump_out, res.dump.as_slice())?
+    collect_tests(res, tests)?
     ok
 }
 
@@ -321,7 +386,7 @@ fn dump_modules(
     let sp = match &res.search { Some(s) => s, None => return Err(Abort.Internal) }
     var std_real = List(u8).init(ds.alloc())
     errdefer std_real.deinit()
-    let _ = inputs.realpath(ds, ds.get_text(sp.stdlib), &mut std_real)
+    let _ = inputs.realpath_now(ds.get_text(sp.stdlib), &mut std_real)
     var cwd_real = List(u8).init(ds.alloc())
     errdefer cwd_real.deinit()
     let _ = inputs.realpath(ds, ".", &mut cwd_real)
@@ -2913,7 +2978,7 @@ pub fn c_facts_answer(env: &Env, triple: []u8, libc: []u8, cache_dir: []u8, out:
     put(out, if f.layout_ok { "\x00layout" } else { "\x00-" })?
     for v in &f.layout {
         put(out, " ")?
-        oom(diagnostics.add_u64(out, u64.try_from(*v) ?? 0))?
+        diagnostics.add_u64(out, u64.try_from(v) ?? 0)?
     }
     put(out, if f.free_sized { "\x00free_sized" } else { "\x00-" })?
     b.deinit()
@@ -4253,4 +4318,10 @@ pub fn write_cached_ir(env: &Env, opts: &Options, res: &Result, ds: &mut Diagnos
     let lp = opts.emit_llvm_path ?? return Ok(true)
     ds.set_stage(diag_stage("codegen"))
     write_object(env, res.ir_out.as_slice(), lp, ds)
+}
+
+/// The package cache directory of `opts` (`--package-cache`, else the
+/// default below the cache directory): part of a `build` key.
+pub fn package_cache_of(env: &Env, opts: &Options, out: &mut List(u8)) Abort!void {
+    deps.package_cache_dir(env, opts.package_cache ?? "", out)
 }

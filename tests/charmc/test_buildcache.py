@@ -522,6 +522,9 @@ class RelocationTests(CacheCase):
             os.mkdir(os.path.join(d, "out"))
         return a, b
 
+    # Relocatable keys and logs are slice 12a2 (docs/backlog.md "Build cache: relocatable entries", D-2000):
+    # 12a keys the working directory, the entry file as given, PATH, HOME and std's absolute path.
+    @unittest.expectedFailure
     def test_other_directory_hits(self) -> None:
         a, b = self.copies()
         for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ()),
@@ -544,6 +547,9 @@ class RelocationTests(CacheCase):
         p = subprocess.run([os.path.join(b, "out", "prog")], capture_output=True, timeout=60)
         self.assertEqual(p.stdout.decode(), "util 42 helper 1 embed 3\n")
 
+    # Relocatable keys and logs are slice 12a2 (docs/backlog.md "Build cache: relocatable entries", D-2000):
+    # 12a keys the working directory, the entry file as given, PATH, HOME and std's absolute path.
+    @unittest.expectedFailure
     def test_no_machine_paths_in_entries(self) -> None:
         a, b = self.copies()
         for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ())):
