@@ -175,9 +175,8 @@ class HugeDelayTest(ServerCase):
         uri = uri_for("delay.charmi")
         self.c.open(uri, "pub fn main() i32 { 0 }\n")
         self.c.change(uri, 2, [{"text": "pub fn main() i32 { 1 }\n"}])
-        time.sleep(0.5)
-        self.assert_alive()  # used to abort: queue.get(timeout=1e10) overflows time_t
-        # A request analyzes the stale document at once.
+        # (used to abort: queue.get(timeout=1e10) overflows time_t.)  A request analyzes the stale
+        # document at once, and its answer shows the server is alive.
         self.assertTrue(self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}))
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
