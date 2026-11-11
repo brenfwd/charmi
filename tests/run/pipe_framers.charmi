@@ -16,15 +16,19 @@
 // delimited too long: delimited: frame 2: size 6 exceeds max 4
 // upgrade: [UPGRADE binary] unsent 0 then [abc] [de] | wrote 4f 4b 0d 0a 02 78 79
 // upgrade, split frame: [UPGRADE binary] held false [abc] [de]
+// resumed: 3000 bytes fed 1 at a time, scan work 3000 (<= 2 x length: true), line 3000
+// failed upgrade: out of memory, new holds nothing, old keeps 4 bytes unsent and reads [abc]
 import std.env.Env
 import std.heap
 import std.io
+import std.mem
 import std.pipe
 import std.str.fmt
 import std.wire
 
 const Text = pipe.Stack(struct { pub lines: pipe.Lines(16) })
 const Blank = pipe.Stack(struct { pub b: pipe.Delimited("\n\n", 16) })
+const Long = pipe.Stack(struct { pub lines: pipe.Lines(4096) })
 const Zeros = pipe.Stack(struct { pub z: pipe.Delimited("\0", 4) })
 
 const BIN = wire.Framing { prefix: .U8, max_bytes: None, min: 1, max: 100 }
@@ -181,5 +185,49 @@ fn run(w: dyn io.Writer) !void {
         }
     }
     fmt("\n").write_to(w)?
+
+    // The scan resumes where it stopped: a long line fed a byte at a time is scanned once.
+    var long = Long.init(heap.page())
+    defer long.deinit()
+    for _ in 0..3000 {
+        long.feed("x")?
+        _ = long.next()?
+    }
+    long.feed("\n")?
+    let work = long.scan_work
+    let line = long.next()? ?? ""
+    fmt(
+        "resumed: 3000 bytes fed 1 at a time, scan work {} (<= 2 x length: {}), line {}\n",
+        work,
+        work <= 6000,
+        line.len,
+    ).write_to(w)?
+    var tiny: [8]u8 = [0u8] ** 8
+    var fixed = heap.FixedBuffer.init(&mut tiny)
+    failing_upgrade(fixed.allocator(), w)?
     Ok()
+}
+
+// An upgrade into a stack whose allocator has no room moves nothing: the old stack keeps its bytes.
+fn failing_upgrade(alloc: mem.Allocator, w: dyn io.Writer) !void {
+    var o = Text.init(heap.page())
+    defer o.deinit()
+    o.feed("go\r\n\x03abc")?
+    _ = o.next()?
+    o.write_frame("OK")?
+    var n = Binary.init(alloc)
+    defer n.deinit()
+    match o.upgrade_to(Binary, &mut n) {
+        Err(e) => fmt("failed upgrade: {}", e).write_to(w)?,
+        Ok(_) => fmt("failed upgrade: ok").write_to(w)?,
+    }
+    let held = match n.finish() {
+        Ok(_) => "nothing",
+        Err(_) => "something",
+    }
+    fmt(", new holds {}, old keeps {} bytes unsent", held, o.output().len).write_to(w)?
+    var d2 = Binary.init(heap.page())
+    defer d2.deinit()
+    o.upgrade_to(Binary, &mut d2)?
+    fmt(" and reads [{}]\n", d2.next()? ?? "none").write_to(w)
 }

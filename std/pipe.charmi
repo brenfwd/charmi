@@ -323,7 +323,9 @@ pub fn Codec(comptime proto: wire.Protocol) type {
 // -- scanning framers (phase 11y unit 6, D-2192) -----------------------------------
 //
 // A framer that finds frame boundaries by looking at the bytes instead of reading a
-// length prefix.  It declares `SCAN = true`, the static fns `scan(data, max)` and
+// length prefix.  It declares `SCAN = true`, the static fns `scan(data, max, skip, work)`
+// (`skip`: bytes of `data` an earlier call scanned without finding a frame, so a rescan
+// resumes there; `work` counts the positions it compares) and
 // `check(body, max)`, `TERMINATOR` (the bytes written after a body) and `DGRAM`, and,
 // like `Framed`, `PROTO`, `FRAMING` (only `max` is read) and `PREFIX_MAX` (the longest
 // run of bytes around a body: `TERMINATOR.len`, 4 for datagrams).  Such a framer is the
@@ -355,15 +357,29 @@ fn scan_framing(comptime max: usize) wire.Framing {
 
 // The first place `needle` is in `data`.
 fn find(data: []u8, needle: []u8) ?usize {
+    var work: u64 = 0
+    find_from(data, needle, 0, &mut work)
+}
+
+// `find` starting at `from` (the bytes before it are known not to hold the start of
+// `needle`); `work` counts the positions compared.
+fn find_from(data: []u8, needle: []u8, from: usize, work: &mut u64) ?usize {
     if needle.len == 0 or data.len < needle.len { return None }
     let last = data.len -% needle.len
-    var i: usize = 0
+    var i: usize = from
     while i <= last {
         let w = data.slice(i, i +% needle.len) ?? return None
+        *work = *work +% 1
         if w == needle { return Some(i) }
         i = i +% 1
     }
     None
+}
+
+// Where a rescan of `data` may resume, `skip` bytes of which were scanned without
+// finding `needle` (a match may start up to `needle.len - 1` bytes before the end).
+fn resume_at(skip: usize, needle: []u8) usize {
+    if skip >= needle.len { skip -% (needle.len -% 1) } else { 0 }
 }
 
 // `data[i]`, 0 past the end.
@@ -375,8 +391,8 @@ fn byte_at(data: []u8, i: usize) u8 {
 }
 
 // `scan` for a delimiter: the bytes before the first `delim`, at most `max`.
-fn scan_delim(data: []u8, delim: []u8, max: usize) Reject!?Found {
-    match find(data, delim) {
+fn scan_delim(data: []u8, delim: []u8, max: usize, skip: usize, work: &mut u64) Reject!?Found {
+    match find_from(data, delim, resume_at(skip, delim), work) {
         Some(i) => {
             if i > max { return Err(too_large(i, max)) }
             Ok(Some(Found { head: 0, body: i, tail: delim.len }))
@@ -432,7 +448,9 @@ pub fn Delimited(comptime delim: []u8, comptime max: usize) type {
 
         pub fn init() Self { Self {} }
 
-        pub fn scan(data: []u8, limit: usize) Reject!?Found { scan_delim(data, delim, limit) }
+        pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found {
+            scan_delim(data, delim, limit, skip, work)
+        }
 
         pub fn check(body: []u8, limit: usize) Reject!void { check_delim(body, delim, limit) }
     }
@@ -455,8 +473,8 @@ pub fn Lines(comptime max: usize) type {
 
         pub fn init() Self { Self {} }
 
-        pub fn scan(data: []u8, limit: usize) Reject!?Found {
-            let lf = match find(data, "\n") {
+        pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found {
+            let lf = match find_from(data, "\n", skip, work) {
                 Some(i) => i,
                 None => {
                     // No LF in the first `max + 2` bytes (the line, its CR and its LF): over `max`.
@@ -498,7 +516,7 @@ pub fn Datagrams(comptime max: usize) type {
 
         pub fn init() Self { Self {} }
 
-        pub fn scan(data: []u8, limit: usize) Reject!?Found {
+        pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found {
             if data.len < DGRAM_HEAD { return Ok(None) }
             let n = record_len(data)
             if n > limit { return Err(too_large(n, limit)) }
@@ -1399,6 +1417,11 @@ pub fn Stack(comptime L: type) type {
         // taken (from `dgram_head`), and the bytes of the datagram `next_datagram`
         // handed out last (dropped by the next call).
         dgrams: List(usize),
+        /// Scanning framers: positions the framer compared so far (a frame
+        /// arriving in pieces is scanned once, not once per piece).
+        pub scan_work: u64,
+        // Read-ahead bytes after `pos` already scanned without finding a frame.
+        scanned: usize,
         dgram_head: usize,
         taken: usize,
         frames_in: u64,
@@ -1448,6 +1471,8 @@ pub fn Stack(comptime L: type) type {
                 frame: wire.Out.init(alloc),
                 out: wire.Out.init(alloc),
                 dgrams: List(usize).init(alloc),
+                scan_work: 0,
+                scanned: 0,
                 dgram_head: 0,
                 taken: 0,
                 frames_in: 0,
@@ -1470,6 +1495,8 @@ pub fn Stack(comptime L: type) type {
                 frame,
                 out,
                 dgrams,
+                scan_work: _,
+                scanned: _,
                 dgram_head: _,
                 taken: _,
                 frames_in,
@@ -1709,6 +1736,7 @@ pub fn Stack(comptime L: type) type {
             self.frames_in = index +% 1
             self.pos = to +% f.tail
             self.clear = self.pos
+            self.scanned = 0
             comptime if FRAME_LAYERS == 0 {
                 return Ok(Some(Cut { decoded: false, from: from, to: to }))
             }
@@ -1721,8 +1749,12 @@ pub fn Stack(comptime L: type) type {
         // Where the next frame is in the read-ahead (`Found`, relative to `pos`).
         fn scan_front(self: &mut Self) Error!?Found {
             let data = self.raw.as_slice().slice(self.pos, self.raw.len()) ?? ""
-            match SCAN_FRAMER.scan(data, self.read_max) {
-                Ok(f) => Ok(f),
+            match SCAN_FRAMER.scan(data, self.read_max, self.scanned, &mut self.scan_work) {
+                Ok(Some(f)) => Ok(Some(f)),
+                Ok(None) => {
+                    self.scanned = data.len
+                    Ok(None)
+                },
                 Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, e))),
             }
         }
@@ -2152,6 +2184,7 @@ pub fn Stack(comptime L: type) type {
             )?
             self.pos = self.raw.len()
             self.clear = self.pos
+            self.scanned = 0
             self.consume_all_output()
             Ok()
         }
@@ -2167,8 +2200,17 @@ pub fn Stack(comptime L: type) type {
                     "a datagram stack cannot adopt a byte stream: its read-ahead is datagrams",
                 )
             }
+            // All or nothing: on an error neither the bytes to read nor those to send are kept.
+            let start = self.out.mark()
             self.feed(ahead)?
-            raw_out(&mut self.out, pending)
+            match raw_out(&mut self.out, pending) {
+                Ok(_) => Ok(),
+                Err(e) => {
+                    self.out.truncate(start)
+                    self.raw.truncate(self.raw.len() -% ahead.len)
+                    Err(e)
+                },
+            }
         }
 
         // -- switching -------------------------------------------------------
