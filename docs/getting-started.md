@@ -15,12 +15,13 @@ current one.
 
 You need:
 
-- Linux x86-64 (arm64 macOS works through the chain route below),
+- a git checkout of this repository (it contains the seed; the build needs no download beyond `uv sync`),
+- Linux x86-64, or arm64 macOS (see below),
 - Python 3.12 and [uv](https://docs.astral.sh/uv/),
 - LLVM 22.1 with its static libraries. `tools/llvm_config.py` finds it through `CHARMI_LLVM_CONFIG`,
   `llvm-config-22` on `PATH`, or `~/.local/opt/llvm-22`,
 - a C compiler for linking (`$CC`, else `clang`, else `cc`),
-- about 8 GB of free memory.
+- about 8 GB of free memory (each build step peaks near 3 GB; the first link of the macOS route near 6 GB).
 
 Then, in the checkout:
 
@@ -39,8 +40,8 @@ nothing, because results are cached in `~/.cache/charmi-chain/`. The last comman
 charmi 0.1.0 (edition 2026; charmc 38f065994710)
 ```
 
-On macOS, use `uv run python tests/charmc/build.py` instead (it builds through the bootstrap chain from the
-original Python compiler). [bootstrap.md](bootstrap.md) explains both routes and how to check that the compiler
+On macOS, run `uv run python tests/charmc/build.py` instead of `wasm_build.py`. It has the same prerequisites,
+takes longer the first time, and links the same `build/bin/charmi`. [bootstrap.md](bootstrap.md) explains both routes and how to check that the compiler
 reproduces itself.
 
 `charmi` finds the standard library through its own location (`std/` in the checkout). If you copy the binary
@@ -49,7 +50,7 @@ somewhere else, point it at the library with `CHARMI_STDLIB=/path/to/charmi/std`
 ## 2. Set up your editor
 
 The VS Code extension is in `editors/vscode`. There is no Marketplace release; build a `.vsix` with
-[Bun](https://bun.sh):
+[Bun](https://bun.sh) (and the `code` command on `PATH`):
 
 ```sh
 cd editors/vscode
@@ -60,12 +61,13 @@ code --install-extension charmi-0.1.0.vsix
 
 It gives highlighting, snippets, and the language server `charmi lsp`: errors as you type, hover with types,
 go to definition, references, rename, completion, formatting on save, and quick fixes (for example "Add
-`defer x.deinit()`" when a linear value is not consumed).
+`defer x.deinit()`" when a value that must be freed is not; see
+[Linear types](by-example/18-linear-types-and-defer.md)).
 
 The extension looks for the server in this order: the `charmi.server.command` setting, `charmi` on `PATH` or in
 `~/.local/bin`, a build inside the Charmi checkout you have open, and last the server bundled in the `.vsix`.
-The bundled server is a WebAssembly build of the compiler. It only checks code (diagnostics, hover, navigation);
-it cannot build or run. Install a native `charmi` for everything else. See
+The bundled server is a WebAssembly build of the compiler. It only checks code: diagnostics, hover and
+navigation. It cannot build or run programs. Install a native `charmi` for everything else. See
 [editors/vscode/README.md](../editors/vscode/README.md) for the settings.
 
 Any other editor with LSP support can run `charmi lsp` over stdio ([lsp.md](lsp.md)).
@@ -123,8 +125,15 @@ test "greeting" {
 }
 ```
 
+`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error, and `?` passes an
+error up. `Env` must be finished on every path: here `errdefer` finishes it if `print` fails and the last lines
+finish it on success. The shorter `defer env.finish()`, used below and in
+[Charmi by Example](by-example/01-hello-world.md), does both.
+
 Every file under `src/` is a module named by its path: `src/geo/point.charmi` is imported as
-`import geo.point`. `charmi new NAME --lib` makes a library instead (`src/NAME.charmi`, imported as
+`import geo.point`, and can start with `package geo` (its directory). Items are private to their module unless
+marked `pub`; `pub(package)` makes them visible in the same directory. `import geo.point.Point` imports one item,
+`import geo.util as u` renames. `charmi new NAME --lib` makes a library instead (`src/NAME.charmi`, imported as
 `import NAME`), and `charmi init` makes a package in an existing directory.
 
 A single file needs no package: `charmi run file.charmi` builds and runs it.
@@ -214,7 +223,8 @@ tag and branch dependencies to their current commits; `charmi remove NAME` remov
 ## 6. Benchmarks
 
 A `bench` block sits beside the tests. The code before `measure { .. }` is setup; the `measure` block is what is
-timed. `bench.keep(x)` stops the optimizer from removing work whose result is unused:
+timed. `bench.keep(x)` stops the optimizer from removing work whose result is unused. Add this to the
+`src/main.charmi` above:
 
 ```charmi
 import std.bench
@@ -290,8 +300,10 @@ charmi test
 charmi audit --deny-unsafe --require-safety   # every `unsafe` must be allowed and explained
 ```
 
+[Unsafe code and audit](by-example/37-unsafe.md) shows what `charmi audit` reports.
+
 `--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools. `charmi toolchain pin`
-records which compiler build a workspace expects.
+records which compiler build a workspace expects ([llm.md](llm.md) section 13).
 
 ## 10. Where to go next
 

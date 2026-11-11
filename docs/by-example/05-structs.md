@@ -39,7 +39,10 @@ origin: (0, 0)
 ```
 
 - `self: &Self` reads, `self: &mut Self` changes, `self: Self` consumes. The call `p.shift(2)` borrows `p` for you.
-- Fields are private to the module unless marked `pub`.
+- Fields are private to the module (the file) unless marked `pub`. In a linear struct (see
+  [Linear types](18-linear-types-and-defer.md)) other modules can read `pub` fields but not write them; `pub mut`
+  lets them write.
+- Each file is a module. `import std.io` brings a module in; `import std.str.Str` brings one item in.
 - `Self { x, y }` is shorthand for `Self { x: x, y: y }`.
 - Structs have no `==`. Compare fields, or write an `eql` method.
 

@@ -89,6 +89,8 @@ port: 25565
 decoded: lobby 25565 20 None
 ```
 
+- `main` calls `run(&env)` and then finishes `env` itself, so `run` can use an explicit error enum.
+- `defer lw.into_list().deinit()` runs at the end, after the buffer was used.
 - `@json.field("maxPlayers")` renames a field; `@json.field(skip = true)` leaves it out.
 - `json.decode` builds owned values, so strings are `String`, and the decoded struct is freed with `deinit`.
 - `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.

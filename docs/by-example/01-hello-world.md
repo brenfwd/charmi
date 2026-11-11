@@ -19,6 +19,10 @@ $ charmi run 01-hello-world.charmi
 Hello, world!
 ```
 
+- `!void` means: returns nothing, or an error. The error set is inferred (see [Errors](11-errors.md)).
+- `{}` is a placeholder for the next argument.
+- A trailing `?` after a call passes an error up to the caller; `??` gives a default when an option is `None`.
+  Both appear on every page; [Options](10-options.md) and [Errors](11-errors.md) explain them.
 - `io.println` formats like `fmt` (see [Formatting](09-formatting.md)) and returns an `io.IoError!void`.
   Here it is the last expression, so its result is `main`'s result.
 - `main` may also be `pub fn main() i32` (the exit status) or `pub fn main() void` when it needs no I/O.

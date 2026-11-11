@@ -4,7 +4,7 @@ Short, complete programs, one feature per page. Each page shows a program, the c
 prints, then a few notes. The programs are the `.charmi` files in this directory; `tests/unit/test_by_example.py`
 builds and runs every one and checks that its output still matches the page.
 
-To run one yourself: `charmi run docs/by-example/01-hello-world.charmi`. To install `charmi`, see
+To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To install `charmi`, see
 [Getting started](../getting-started.md).
 
 ## Basics
@@ -72,12 +72,13 @@ To run one yourself: `charmi run docs/by-example/01-hello-world.charmi`. To inst
 
 - [docs/llm.md](../llm.md): the whole language on one page, with Rust and Zig equivalents and every error code.
 - [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
-- [docs/std.md](../std.md): the standard library in detail (compression, crypto, hashing, SIMD, embedding files
-  and more that these pages do not cover).
+- [docs/std.md](../std.md): the standard library in detail, including what these pages leave out: time and
+  clocks, compression, crypto, hashing, SIMD, embedding files (`@embed_file`), `std.event`.
+- Modules and packages (several files, `pub`, imports) are in [Getting started](../getting-started.md).
 - [docs/spec.md](../spec.md): the specification.
 - [examples/](../../examples/README.md): longer programs.
 
-## Adding a page
+## For contributors: adding a page
 
 Write `NN-topic.charmi` and `NN-topic.md` (copy a page: a title, a short introduction, an empty ```` ```charmi ````
 block, a ```` ```console ```` block whose first line is `$ charmi run NN-topic.charmi`, then notes), link it

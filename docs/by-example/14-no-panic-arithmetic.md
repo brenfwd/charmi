@@ -1,7 +1,7 @@
 # 14. No-panic arithmetic
 
-Charmi programs do not panic. The compiler proves that `+`, `-`, `*`, division, shifts and indexes cannot fail,
-or it reports an error with the interval it found and the fix. You write the explicit form where the proof is
+Safe Charmi code has no panics. The compiler proves that `+`, `-`, `*`, division, shifts and indexes cannot fail,
+or it reports an error that shows the range it computed and suggests a fix. You write the explicit form where the proof is
 not possible.
 
 ```charmi

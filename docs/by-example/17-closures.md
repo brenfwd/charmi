@@ -44,7 +44,8 @@ sorted first 9, found 9
 ```
 
 - Where the expected type is known (a `fn(i32) i32` parameter), parameter and result types can be left out.
-- A closure with a `&mut` capture must be a `var`.
+- A closure with a `&mut` capture must be a `var`, because calling it changes it.
+- `sort_by` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
 - A closure without captures is an ordinary `fn` value and can be stored or returned.
 - `sort_by` takes a comparison, `find` and `position` take a predicate.
 

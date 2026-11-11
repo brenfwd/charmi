@@ -60,6 +60,10 @@ $ charmi run 27-threads.charmi
 
 - `scope.spawn(stack_size, closure)` returns a linear handle: `join` it. When a thread cannot start, the
   closure comes back in the error, and you can run it yourself.
+- A `List` of linear handles is emptied with `for h in hs.drain() { .. }`, which returns the empty list's storage;
+  `free_empty()` frees it. `try_push` hands the value back when it cannot allocate, and `or_else_back` handles it.
+- `.Relaxed` is the memory ordering of the atomic add. `STACK` is each thread's stack size; the compiler checks the
+  closure fits.
 - `m.with(fn (x: &mut T) { .. })` runs a closure while holding the lock. `m.lock()` gives a guard you `unlock()`.
 - Data crossing threads must be `Send`/`Sync`; the compiler checks the captures.
 - `thread.spawn(alloc, stack_size, closure)` starts a thread that cannot borrow; it returns its result

@@ -47,7 +47,9 @@ sorted by C: -2 0 5 9
 ```
 
 - Keep `unsafe` inside small wrappers with a `// SAFETY:` comment, so callers stay safe.
-- `"lit".ptr` is a NUL-terminated `*u8`.
+- `*T` and `*mut T` are raw pointers. `"lit".ptr` is a NUL-terminated `*u8`. `@bit_cast(*i32, a)` reinterprets a
+  pointer; `i32.size` is a type's size in bytes.
+- Items at module level can be used before they are declared (`LDiv` here).
 - `charmi bindgen header.h -o bindings.charmi --link z` generates the declarations and `@repr(c)` types from a C
   header (it needs libclang). Commit the output and write safe wrappers by hand; see `examples/bindings`.
 - `@link("z")` on an `extern` block, or `[build] link_args` in charmi.toml, links a library.

@@ -55,6 +55,7 @@ equal: true
 - `?` on an option returns `None` from a function that returns an option.
 - `if o is Some(x) { .. }` runs only when there is a value.
 - `xs.get(i)` returns `?&T`, a reference into the slice; `*a` reads it.
-- Closures given to `map` need their types here, because `map` is generic over the result.
+- `map` is generic over the closure's result, so the closure here spells out its types. Where a `fn(A) R` type is
+  expected, they can be left out (see [Closures](17-closures.md)).
 
 Previous: [Formatting and printing](09-formatting.md) | [Index](README.md) | Next: [Errors](11-errors.md)

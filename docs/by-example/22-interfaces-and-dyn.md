@@ -64,7 +64,9 @@ Rect satisfies Shape: true
 - `@satisfies(Shape)` on a type checks it where it is defined; without it, the check happens at each use.
 - `dyn Shape(&x)` is a `dyn &Shape`: it can call `&Self` methods and is freely copyable. `dyn Shape(&mut x)` is
   a `dyn Shape` and can call `&mut Self` methods too.
-- A default method is called through the interface: `Shape.describe(&sq)`.
+- A default method is called through the interface: `Shape.describe(&sq)`. `sq.describe()` is an error, because
+  `Square` itself has no `describe`.
+- `total(Square, &[..])` passes the type explicitly, then a slice of an array literal.
 - `T.satisfies(I)` asks at compile time.
 
 Previous: [Collections](21-collections.md) | [Index](README.md) | Next: [Reflection and annotations](23-reflection-and-annotations.md)

@@ -51,7 +51,8 @@ equal to "abcdéf!": true
 parsed 42
 ```
 
-- A literal becomes a `Str` or a `[]u8` where one is expected.
+- `[]u8` is raw bytes; `Str` is bytes known to be UTF-8. A literal becomes either where one is expected.
+- `chars()` yields code points, not grapheme clusters.
 - `match` on a string compares bytes, so commands and keywords need no `if` chains.
 - `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,
   `parse_int`.

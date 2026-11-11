@@ -1,6 +1,6 @@
 # 12. Error sets and lifting
 
-Two features keep error handling short. `@from` on a variant makes `?` wrap another error type for you.
+Two features keep error handling short. `@from` marks a variant as the target of a conversion, so `?` converts the other error into it.
 `!T` without a name infers the error set from what the function can return.
 
 ```charmi
@@ -24,7 +24,7 @@ fn decode(b: u8) ProtoError!u8 { if b > 9 { Err(.BadId(b)) } else { Ok(b) } }
 fn step(n: u8, out: &mut List(u8)) ConnError!u8 {
     let b = read(n)?  // IoError -> ConnError.Io
     out.push(b)?  // AllocError -> ConnError.OutOfMemory
-    let first = out.first()?  // None -> ConnError.Missing
+    let first = out.first()?  // a `&u8`; None -> ConnError.Missing
     let v = decode(b).map_err(ConnError.Proto)?  // a payload variant is a function
     Ok(v +% *first)
 }
@@ -34,7 +34,8 @@ fn port(s: []u8) !u16 {  // `!T`: the error set is inferred (`port.Error`)
     var v: u32 = 0
     for c in s {
         if c < b'0' or c > b'9' { return Err(error.NotANumber) }
-        v = (v.checked_mul(10) ?? 100000) +% ((c - b'0') as u32)
+        v = v.checked_mul(10) ?? return Err(error.TooBig)
+        v = v.checked_add((c - b'0') as u32) ?? return Err(error.TooBig)
     }
     let p = u16.try_from(v) ?? return Err(error.TooBig)
     Ok(p)
@@ -79,7 +80,7 @@ http: not a number
 
 - `@from Io(IoError)`: `?` on an `IoError` returns `ConnError.Io(e)`.
 - `@from(AllocError) OutOfMemory`: a payload-free variant; the original error is dropped.
-- `@from(None) Missing`: `?` on an option returns this error. One per enum.
+- `@from(None) Missing`: in a function returning this error type, `?` on a `None` returns `Missing`. One per enum.
 - Unmarked variants are converted by hand. `.map_err(ConnError.Proto)` works because a payload variant is a
   function from its payload to the enum.
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for

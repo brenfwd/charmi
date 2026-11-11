@@ -58,7 +58,7 @@ shared: 2 workers via two handles
 
 - `env.allocator()` is the process allocator. `charmi test` and `--leak-check` swap in a checking allocator that
   reports leaks.
-- `heap.Arena` hands out memory from a backing allocator and frees it all at once.
+- `heap.page()` is an allocator that takes memory straight from the operating system. `heap.Arena` hands out memory from a backing allocator and frees it all at once.
 - `Box(T)` puts one value on the heap; `Shared(T)` shares an immutable value through counted handles (like Rust's
   `Arc`). Neither may hold references.
 - `defer x.deinit()` just after creating a value frees it on every path. When the value is returned (`Ok(xs)`)

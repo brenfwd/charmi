@@ -1,7 +1,7 @@
 # 18. Linear types and defer
 
 A `linear struct` must be consumed exactly once on every path. Forgetting to close a connection, a file or a
-transaction is a compile error, not a leak. `defer` and `errdefer` make that easy.
+transaction is a compile error, not a leak. `defer` and `errdefer` make closing easy.
 
 ```charmi
 import std.io
@@ -57,7 +57,9 @@ conn 1: closed
 second call failed: true
 ```
 
-- A method with `self: Self` consumes the value.
+- A method with `self: Self` consumes the value. Inside it, `let Conn { id } = self` takes the value apart, which
+  consumes it. `_ = e` discards a result on purpose.
+- Defers run in reverse order: `b` is closed before `a`.
 - `defer x.close()` right after creating `x` runs at every exit of the block. When `x` is consumed before an exit
   (here `b.close(out)` on the success path), that `defer` does not run there.
 - `errdefer` runs only when the function returns an error.

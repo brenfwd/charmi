@@ -1,7 +1,7 @@
 # 19. Borrows and views
 
 `&x` borrows `x` shared and `&mut x` borrows it exclusively. There are no lifetime annotations: a returned
-reference must come from a parameter, and the compiler works out the rest. A struct holding a reference or a slice
+reference must come from a parameter, and the compiler infers which one. A struct holding a reference or a slice
 is a view.
 
 ```charmi
@@ -59,7 +59,6 @@ after bump: 3
   parameter.
 - Any type with `fn next(self: &mut Self) ?T` can be used in a `for` loop.
 - Borrows end at their last use, not at the end of the scope.
-- In a struct that is linear, other modules can read `pub` fields but not write them. Declare a field `pub mut`
-  to let them write it directly, instead of writing an accessor method.
+- `*(first ?? &0)` reads through the reference, with `&0` as a fallback for the empty list.
 
 Previous: [Linear types and defer](18-linear-types-and-defer.md) | [Index](README.md) | Next: [Allocators, Box and Shared](20-allocators.md)

@@ -63,7 +63,8 @@ v = 5
 
 - `Err(.Empty)` is short for `Err(ParseError.Empty)` where the type is known.
 - `??` does not work on `E!T` (it would throw the error away); use `match`, `is_ok()`, `ok()`, or `?`.
-- When an error reaches the end of `main`, the program prints `error: Variant` and exits with status 1.
+- When an error leaves `main`, the program prints the variant's name (for example `error: BadDigit`) and exits
+  with status 1.
 - `v.checked_mul(10)` returns `None` on overflow, which `?? return Err(.TooBig)` turns into an error.
 
 Previous: [Options](10-options.md) | [Index](README.md) | Next: [Error sets and lifting](12-error-sets-and-lifting.md)
