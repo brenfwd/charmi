@@ -52,6 +52,7 @@ import sema.state.say_variant_name
 import sema.state.take
 import sema.stmts
 import sema.trycoalesce
+import sema.untaken
 import sema.vecops
 import sema.visibility
 import std.collections.List
@@ -1793,6 +1794,14 @@ pub const ConvertMethod = enum {
     AsRef,
     /// `o.as_mut()`: `?&mut T`, `o` a mutable place.
     AsMut,
+    /// `o.consume(f)`: `f(x)` for `Some(x)`, nothing for `None` (D-1776).
+    Consume,
+    /// `r.or_dispose()` on a hand-back `(E, B)!T`: `B` released with its
+    /// `deinit()`, giving `E!T` (D-1776).
+    OrDispose,
+    /// `r.or_else_back(f)` on a hand-back `(E, B)!T`: `f(back)`, giving
+    /// `E!T` (D-1776).
+    OrElseBack,
 }
 
 /// The conversion method `name` of `st`, if it is one.
@@ -1802,9 +1811,12 @@ pub fn convert_method(ck: &mut Checker, name: []u8, st: TypeId) ?ConvertMethod {
         if mem.eql(u8, name, "ok_or_else") { return Some(ConvertMethod.OkOrElse) }
         if mem.eql(u8, name, "as_ref") { return Some(ConvertMethod.AsRef) }
         if mem.eql(u8, name, "as_mut") { return Some(ConvertMethod.AsMut) }
+        if mem.eql(u8, name, "consume") { return Some(ConvertMethod.Consume) }
     } else if types.is_result(&ck.ts, st) {
         if mem.eql(u8, name, "ok") { return Some(ConvertMethod.Ok) }
         if mem.eql(u8, name, "err") { return Some(ConvertMethod.Err) }
+        if mem.eql(u8, name, "or_dispose") { return Some(ConvertMethod.OrDispose) }
+        if mem.eql(u8, name, "or_else_back") { return Some(ConvertMethod.OrElseBack) }
     }
     None
 }
@@ -1825,6 +1837,8 @@ pub fn check_convert(
     let takes_arg = match method {
         ConvertMethod.OkOr => true,
         ConvertMethod.OkOrElse => true,
+        ConvertMethod.Consume => true,
+        ConvertMethod.OrElseBack => true,
         _ => false,
     }
     let want: u32 = if takes_arg { 1 } else { 0 }
@@ -1836,6 +1850,9 @@ pub fn check_convert(
     match method {
         ConvertMethod.AsRef => return check_as_ref(ck, bc, esp, name, false, cur, st),
         ConvertMethod.AsMut => return check_as_ref(ck, bc, esp, name, true, cur, st),
+        ConvertMethod.Consume => return check_consume(ck, bc, esp, args, cur, st),
+        ConvertMethod.OrDispose => return check_hand_back(ck, bc, esp, args, name, false, cur, st),
+        ConvertMethod.OrElseBack => return check_hand_back(ck, bc, esp, args, name, true, cur, st),
         _ => {},
     }
     let csp = coerce.hspan(ck, cur)
@@ -2020,6 +2037,330 @@ pub fn check_convert(
     }
 }
 
+/// `o.consume(f)` (D-1776): `{ let $conv_value = o; var $conv_fn = f;
+/// match $conv_value { Some(x) => $conv_fn(x), None => {} } }`.  The
+/// closure takes the payload by value, so its own body must consume a linear
+/// one (L001 there, as in any function).
+fn check_consume(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let csp = coerce.hspan(ck, cur)
+    let v = match receiver_value(ck, bc, args, cur, st)? {
+        Some(x) => x,
+        None => return expr.err_expr(ck, esp),
+    }
+    var pre = List(StmtId).init(ck.alloc)
+    defer pre.deinit()
+    let recv_local = new_local(ck, bc, "$conv_value", st, false, csp)?
+    let rpb = mk_pat_bind(ck, csp, st, recv_local)?
+    pre.push(mk_let(ck, csp, rpb, v)?)?
+    let in_t = targ(ck, st, 0)
+    let fh = check_payload_fn(ck, bc, args, "consume", in_t, "the `Some` payload")?
+        ?? return expr.err_expr(ck, esp)
+    let fsp = coerce.hspan(ck, fh)
+    let target = bind_callee(ck, bc, fh, &mut pre)?
+    let in_local = new_local(ck, bc, "$conv_in", in_t, false, esp)?
+    let in_ref = mk_local_ref(ck, in_t, esp, in_local)?
+    let called = call_hir1(ck, bc, target, in_ref, esp, fsp)?
+    let ipb = mk_pat_bind(ck, esp, in_t, in_local)?
+    let some_pat = mk_pat_variant(ck, esp, st, types.SOME_VARIANT, Some(ipb))?
+    let arm1 = mk_arm(ck, some_pat, called, esp)?
+    let none_pat = mk_pat_variant(ck, esp, st, types.NONE_VARIANT, None)?
+    let nothing = stmts.mk_void_lit(ck, esp)?
+    let arm2 = mk_arm(ck, none_pat, nothing, esp)?
+    let arms: [2]ArmId = [arm1, arm2]
+    let scrut = mk_local_ref(ck, st, esp, recv_local)?
+    let m = mk_match(ck, types.VOID, esp, scrut, arms[0..2], esp, "")?
+    mk_block(ck, types.VOID, esp, pre.as_slice(), m)
+}
+
+/// The name `or_dispose`'s desugaring binds the handed-back value to, for
+/// its `deinit()` call; a user cannot write it.
+const HAND_BACK_HIDDEN: []u8 = "handed-back value"
+
+/// `r.or_dispose()` and `r.or_else_back(f)` on a hand-back `(E, B)!T`
+/// (D-1776): `{ let $conv_value = r; match $conv_value { Ok(x) => Ok(x),
+/// Err((e, back)) => { back.deinit(); Err(e) } } }`, with `f(back)` in
+/// place of `back.deinit()` for `or_else_back`.  The call is an ordinary
+/// call in the `Err` arm, so the linearity checker sees `back` consumed
+/// there.  A free `B` is dropped by `or_dispose`.
+fn check_hand_back(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    with_fn: bool,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    let csp = coerce.hspan(ck, cur)
+    let et = targ(ck, st, 1)
+    let parts = match ck.ts.kind(et) {
+        Ty.Tuple(el) => if el.len == 2 {
+            Some((ck.ts.elem(el, 0), ck.ts.elem(el, 1)))
+        } else {
+            None
+        },
+        _ => None,
+    }
+    let (err_t, back_t) = match parts {
+        Some(p) => p,
+        None => {
+            say(ck, "`")?
+            say(ck, name)?
+            say(ck, "` needs a hand-back result `(E, T)!R`, but the error of `")?
+            say_ty(ck, st)?
+            say(ck, "` is `")?
+            say_ty(ck, et)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "nothing is handed back")?
+            let hp = label(
+                ck,
+                "a `try_` method (`try_push`, `try_send`) hands its argument back with the error; for another error use `map_err` or `match` (decisions D-1776)",
+            )?
+            report(ck, "T001", m, csp, l, Some(hp))?
+            infer_unused_args(ck, bc, args)?
+            return expr.err_expr(ck, esp)
+        },
+    }
+    let v = match receiver_value(ck, bc, args, cur, st)? {
+        Some(x) => x,
+        None => return expr.err_expr(ck, esp),
+    }
+    var stmts = List(StmtId).init(ck.alloc)
+    defer stmts.deinit()
+    let recv_local = new_local(ck, bc, "$conv_value", st, false, csp)?
+    let rpb = mk_pat_bind(ck, csp, st, recv_local)?
+    stmts.push(mk_let(ck, csp, rpb, v)?)?
+    let ok_t = targ(ck, st, 0)
+    let new_ty = layout_checks.result_of(ck, ok_t, err_t)?
+    let err_local = new_local(ck, bc, "$conv_err", err_t, false, esp)?
+    let back_local = new_local(ck, bc, "$conv_back", back_t, false, esp)?
+    let back_ref = mk_local_ref(ck, back_t, esp, back_local)?
+    var release: ?ExprId = None
+    if with_fn {
+        let fh = check_payload_fn(ck, bc, args, name, back_t, "the handed-back value")?
+            ?? return expr.err_expr(ck, esp)
+        let fsp = coerce.hspan(ck, fh)
+        let target = bind_callee(ck, bc, fh, &mut stmts)?
+        release = Some(call_hir1(ck, bc, target, back_ref, esp, fsp)?)
+    } else if types.is_linear(&mut ck.ts, back_t)? {
+        release = Some(
+            dispose_call(ck, bc, esp, back_t, back_local)? ?? return expr.err_expr(ck, esp),
+        )
+    }
+    let back_pat = if release.is_some() {
+        mk_pat_bind(ck, esp, back_t, back_local)?
+    } else {
+        mk_pat_wild(ck, esp, back_t)?
+    }
+    let epb = mk_pat_bind(ck, esp, err_t, err_local)?
+    let elems: [2]PatId = [epb, back_pat]
+    let sub = untaken.mk_pat_tuple_run(ck, esp, et, elems[0..2])?
+    let eref = mk_local_ref(ck, err_t, esp, err_local)?
+    let err_v = variant_value(ck, new_ty, types.ERR_VARIANT, Some(eref), esp)?
+    var arm_stmts = List(StmtId).init(ck.alloc)
+    defer arm_stmts.deinit()
+    if release is Some(r) { arm_stmts.push(closures.mk_expr_stmt(ck, esp, r)?)? }
+    let body = mk_block(ck, new_ty, esp, arm_stmts.as_slice(), err_v)?
+    convert_match_with(
+        ck,
+        bc,
+        esp,
+        stmts.as_slice(),
+        recv_local,
+        st,
+        new_ty,
+        types.OK_VARIANT,
+        types.OK_VARIANT,
+        Some(sub),
+        body,
+    )
+}
+
+/// `back.deinit()` for `or_dispose`, checked as the user's call would be
+/// (`back` bound in a scope of its own); None if reported: `B` has no
+/// `deinit`, or it returns a value.
+fn dispose_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    back_t: TypeId,
+    back_local: LocalId,
+) Abort!?ExprId {
+    if control.assoc_fn(ck, back_t, "deinit").is_none() {
+        say(ck, "`or_dispose()` calls `deinit()` on the handed-back `")?
+        say_ty(ck, back_t)?
+        say(ck, "`, which has no `deinit` method")?
+        let m = take(ck)?
+        let l = label(ck, "the handed-back value must be consumed")?
+        let hp = label(
+            ck,
+            "release it another way with `or_else_back(fn (back) { .. })`, e.g. `back.join()` (decisions D-1776)",
+        )?
+        report(ck, "N004", m, esp, l, Some(hp))?
+        return Ok(None)
+    }
+    let saved = bc.v.scope
+    control.push_scope(ck, bc)?
+    control.define_hidden_as(ck, bc, HAND_BACK_HIDDEN, back_local)?
+    let call = control.mk_ast_hidden_call(ck, HAND_BACK_HIDDEN, "deinit", esp)?
+    let h = coerce.check_expr(ck, bc, call.i, None)
+    bc.v.scope = saved
+    let called = h?
+    let rt = coerce.hty(ck, called)
+    if core.is_err(rt) { return Ok(None) }
+    if rt != types.VOID and rt != types.NEVER {
+        say(ck, "`or_dispose()` needs `deinit(self: Self) void`, but `")?
+        say_ty(ck, back_t)?
+        say(ck, ".deinit()` returns `")?
+        say_ty(ck, rt)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "its result would be dropped")?
+        let hp = label(
+            ck,
+            "use `or_else_back(fn (back) { .. })` and handle the result of the release (decisions D-1776)",
+        )?
+        report(ck, "T001", m, esp, l, Some(hp))?
+        return Ok(None)
+    }
+    Ok(Some(called))
+}
+
+/// `f` bound to `var $conv_fn = f` (pushed onto `stmts`) unless it names a
+/// function; the callee to call.  `var`: a closure whose call takes
+/// `&mut self` is borrowed mutably.
+fn bind_callee(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    fh: ExprId,
+    stmts: &mut List(StmtId),
+) Abort!ExprId {
+    if is_fn_ref(ck, fh) { return Ok(fh) }
+    let fsp = coerce.hspan(ck, fh)
+    let fty = coerce.hty(ck, fh)
+    let f_local = new_local(ck, bc, "$conv_fn", fty, true, fsp)?
+    let fpb = mk_pat_bind(ck, fsp, fty, f_local)?
+    let fv = coerce.use_value(ck, bc, fh)?
+    stmts.push(mk_let(ck, fsp, fpb, fv)?)?
+    mk_local_ref(ck, fty, fsp, f_local)
+}
+
+/// The function argument of `consume` / `or_else_back`, checked against
+/// `fn(in_t) void` (so `fn (x) { .. }` needs no parameter type): one
+/// parameter taking `in_t`, not linear (it is called at most once, L009),
+/// returning `void`.  None if reported.
+fn check_payload_fn(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: Args,
+    name: []u8,
+    in_t: TypeId,
+    what: []u8,
+) Abort!?ExprId {
+    let a0 = arg(ck, args, 0)
+    let ps: [1]TypeId = [in_t]
+    let hint = Some(ck.ts.fn_type(ps[0..1], types.VOID, false, false)?)
+    var fh = coerce.check_expr(ck, bc, a0, hint)?
+    if core.is_err(coerce.hty(ck, fh)) { return Ok(None) }
+    fh = coerce.materialize(ck, bc, fh, hint)?
+    let fsp = coerce.hspan(ck, fh)
+    let fty = coerce.hty(ck, fh)
+    let (params, out_t) = match callable_sig(ck, fh)? {
+        Some(sig) => sig,
+        None => {
+            say(ck, "`")?
+            say(ck, name)?
+            say(ck, "` needs a function or closure that takes ")?
+            say(ck, what)?
+            say(ck, ", found `")?
+            say_ty(ck, fty)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "not callable")?
+            say(ck, "write `")?
+            say(ck, name)?
+            say(ck, "(fn (x) { .. })`")?
+            let hp = take(ck)?
+            report(ck, "T001", m, fsp, l, Some(hp))?
+            return Ok(None)
+        },
+    }
+    if core.is_err(out_t) { return Ok(None) }
+    let (nparams, p0) = match ck.ts.kind(params) {
+        Ty.Tuple(el) => (el.len, if el.len > 0 { ck.ts.elem(el, 0) } else { types.VOID }),
+        _ => (0, types.VOID),
+    }
+    if core.is_err(p0) { return Ok(None) }
+    if nparams != 1 {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` must take 1 argument, but it takes ")?
+        put_u32(ck, nparams)?
+        let m = take(ck)?
+        say(ck, "called with ")?
+        say(ck, what)?
+        let l = take(ck)?
+        report(ck, "T002", m, fsp, l, None)?
+        return Ok(None)
+    }
+    let probe_local = raw_local(ck, "$probe", in_t, false, fsp)?
+    let probe = mk_local_ref(ck, in_t, fsp, probe_local)?
+    if not coerce.coerces_to(ck, bc, probe, p0)? {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` takes `")?
+        say_ty(ck, p0)?
+        say(ck, "`, but it is called with ")?
+        say(ck, what)?
+        say(ck, ", a `")?
+        say_ty(ck, in_t)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected a function taking `")?
+        say_ty(ck, in_t)?
+        say(ck, "`")?
+        let l = take(ck)?
+        report(ck, "T001", m, fsp, l, None)?
+        return Ok(None)
+    }
+    if map_receiver_error(ck, fh, name)? { return Ok(None) }
+    if types.is_linear(&mut ck.ts, fty)? {
+        say(ck, "linear closure passed to `")?
+        say(ck, name)?
+        say(ck, "`, which calls it at most once")?
+        let m = take(ck)?
+        let l = label(ck, "a linear closure must be called exactly once")?
+        let hp = label(
+            ck,
+            "`match` on the value and call the closure in every arm instead (decisions D-092, D-1776)",
+        )?
+        report(ck, "L009", m, fsp, l, Some(hp))?
+        return Ok(None)
+    }
+    if out_t != types.VOID and out_t != types.NEVER {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` must return `void`, but it returns `")?
+        say_ty(ck, out_t)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "its result would be dropped")?
+        let hp = label(ck, "discard it in the closure with `let _ = ..` if that is meant")?
+        report(ck, "T001", m, fsp, l, Some(hp))?
+        return Ok(None)
+    }
+    Ok(Some(fh))
+}
+
 /// `o.as_ref()` / `o.as_mut()` (D-1771): `match &o { Some(x) => Some(x),
 /// None => None }` (`&mut o` for `as_mut`), a by-reference match on the
 /// place `o`, so the result borrows `o` as the written `match` would.
@@ -2125,6 +2466,24 @@ fn convert_match(
     keep_into: u32,
     other: ExprId,
 ) Abort!ExprId {
+    convert_match_with(ck, bc, sp, stmts, recv_local, st, new_ty, keep_k, keep_into, None, other)
+}
+
+/// `convert_match` with the other arm's payload pattern given (`other_sub`,
+/// e.g. a hand-back's `(e, back)`), or a fresh binding when None.
+fn convert_match_with(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    stmts: []StmtId,
+    recv_local: LocalId,
+    st: TypeId,
+    new_ty: TypeId,
+    keep_k: u32,
+    keep_into: u32,
+    other_sub: ?PatId,
+    other: ExprId,
+) Abort!ExprId {
     let keep_t = types.variant_payload_mk(&mut ck.ts, st, keep_k)? ?? return Err(Abort.Internal)
     let keep_local = new_local(ck, bc, "$conv_in", keep_t, false, sp)?
     let keep_ref = mk_local_ref(ck, keep_t, sp, keep_local)?
@@ -2133,12 +2492,16 @@ fn convert_match(
     let kv = variant_value(ck, new_ty, keep_into, Some(keep_ref), sp)?
     let arm1 = mk_arm(ck, keep_pat, kv, sp)?
     let other_k = 1 -% keep_k
-    let other_bind = match types.variant_payload_mk(&mut ck.ts, st, other_k)? {
-        Some(other_t) => {
-            let other_local = new_local(ck, bc, "$conv_other", other_t, false, sp)?
-            Some(mk_pat_bind(ck, sp, other_t, other_local)?)
-        },
-        None => None,
+    let other_bind = if other_sub.is_some() {
+        other_sub
+    } else {
+        match types.variant_payload_mk(&mut ck.ts, st, other_k)? {
+            Some(other_t) => {
+                let other_local = new_local(ck, bc, "$conv_other", other_t, false, sp)?
+                Some(mk_pat_bind(ck, sp, other_t, other_local)?)
+            },
+            None => None,
+        }
     }
     let other_pat = mk_pat_variant(ck, sp, st, other_k, other_bind)?
     let arm2 = mk_arm(ck, other_pat, other, sp)?

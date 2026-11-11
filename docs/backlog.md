@@ -472,9 +472,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   the comptime call that made a type (`List(u32)` -> (List, [u32])) readable from sema.
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
-- **`opt.consume(f)`, `r.or_dispose()`, `r.or_else_back(f)`** for linear payloads and hand-backs (43
-  `Err((_, back)) => back.deinit()` arms): want the linearity checker to see the desugared arms as consuming; design
-  with 11c's disposal rules.  `mem.dispose(T, x)` on `?T` belongs with them.
+- **`mem.dispose(T, x)` on `?T`** (11r checklist item 1): not added in unit 2 (D-1776); `o.consume(fn (x) {
+  x.deinit() })` covers the call sites, and std's `mem.disposable` would need an `is option` comptime query.
 - **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
@@ -483,8 +482,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
   completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
   type is not recorded there.
-- **Byte-order writers** (`List.put_be` / `io.Writer.put_be32`): not added (one name family: std.math's
-  `to_be_bytes` with `extend_from_slice`); revisit if examples/minecraft's codec sites stay long after phase B.
 
 ### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
 

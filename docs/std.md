@@ -138,6 +138,26 @@ hint comes from the enclosing function's declared `E!T`; in a `!T` function
 (or a `let`) name the type: `ok_or(RegError.BadName)`,
 `ok_or_else(fn () RegError { .BadName })`.
 
+A `try_` method (`try_push`, `try_send`, `try_insert`) hands its argument back
+with the error, as `(E, T)!R` (spec 4.7).  When the caller only wants the value
+released, `or_dispose()` calls its `deinit()` and keeps the error
+(`E!R`); `or_else_back(fn (back) { .. })` releases it any other way.  `consume(f)`
+on a `?T` passes the payload to `f` by value (D-1776):
+
+```charmi
+if net.try_send(ToNet.Kick(id, why)).or_dispose() is Err(SendError.Full) {
+    let _ = retry.push(id)                    // the message was released
+}
+fresh.try_push(Fresh { slot: 0, data: pa }).or_dispose()?   // AllocError lifts as usual
+let _ = keep.try_push(h).or_else_back(fn (back) { back.join() })
+self.key.consume(fn (k) { k.deinit() })       // `fn (k)`: the type comes from `?Key`
+```
+
+`or_dispose` needs `deinit(self: Self) void` on a linear `T` (N004 otherwise:
+use `or_else_back`); a free `T` is dropped.  The closures of `consume` and
+`or_else_back` return `void`, are called at most once (L009 for a linear one)
+and take the value by value, so their body consumes it (L001 otherwise).
+
 ### Collections (phase 11r, D-1773)
 
 `List(T)` adds `find(pred) ?&T` and `position(pred) ?usize`, whose predicate
@@ -147,7 +167,13 @@ may capture, and `push_n(n, v)` / `resize(n, v)` for copyable `T`:
 let id: u32 = 7                              // `|id|` captures this local
 let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
 buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
+out.push_be(u32, payload.len.truncate(u32))? // 4 bytes, most significant first (List(u8))
+let _ = math.store_be(u32, out.as_mut_slice(), at, n)  // patch in place: false if out of range
 ```
+
+Byte order is one name family (D-1777): `math.to_be_bytes` / `from_be_bytes`
+for values, `math.load_be` / `store_be` (and `_le`) at an offset in a slice,
+and `List(u8).push_be` / `push_le` to append.
 
 Every container over an allocator is made with `X.init(alloc)`, `String`
 too (`String.init(alloc)`; `String.new` is the old name, D-1774).
