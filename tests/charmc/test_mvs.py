@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import random
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -660,6 +661,22 @@ class RedactionTests(MvsCase):
         self.assertNotIn("hunter2", r.stderr + r.stdout)
         self.assertNotIn("hunter2", self.cache_listing())
 
+    def test_the_excerpt_keeps_the_carets_under_the_masked_line(self) -> None:
+        app = self.app({"http": "https://bob:hunter2@127.0.0.1:9/foo/http.git@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        lines = r.stderr.splitlines()
+        i = next(k for k, l in enumerate(lines) if l.startswith("5 | http = "))
+        self.assertIn("bob:*******@", lines[i])  # one `*` per hidden byte: the columns do not move
+        self.assertEqual(len(lines[i + 1].split("^")[0]), len("5 | "))
+        self.assertEqual(lines[i + 1].count("^"), len(lines[i]) - len("5 | "))
+
+    def test_a_source_file_is_not_redacted(self) -> None:
+        app = self.app({})
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write('pub fn main() i32 { let u: i32 = "https://bob:pw@h/x"\n 0 }\n')
+        r = self.charmi("check", cwd=app)
+        self.assertIn("bob:pw@h", r.stderr + r.stdout)
+
     def test_a_token_in_a_url_is_not_printed(self) -> None:
         app = self.app({"http": "https://ghp_SECRETTOKEN@127.0.0.1:9/foo/http.git@v1.0"})
         r = self.charmi("fetch", cwd=app)
@@ -695,6 +712,23 @@ class GitTimeoutTests(MvsCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("did not finish in 1 s and was stopped", r.stderr)
         self.assertIn("CHARMI_GIT_TIMEOUT", r.stderr)
+
+    def test_the_helpers_of_a_stopped_git_die_with_it(self) -> None:
+        # The fake git opens a FIFO for writing, starts a helper that keeps it open and then hangs itself.  The
+        # test's read end sees EOF only once every holder is gone: the group kill must take the helper too.
+        fifo = os.path.join(self.tmp, "alive")
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            d = self.fake_git(f"exec 9>{fifo}\nsleep 3600 &\nexec sleep 3600\n")
+            app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+            r = self.charmi("fetch", cwd=app, path_dir=d, extra_env={"CHARMI_GIT_TIMEOUT": "1"})
+            self.assertIn("did not finish in 1 s", r.stderr)
+            ready, _, _ = select.select([reader], [], [], 60.0)  # a hang-stopper: EOF comes when the helper is gone
+            self.assertTrue(ready, "the helper of the stopped git is still running")
+            self.assertEqual(os.read(reader, 1), b"")
+        finally:
+            os.close(reader)
 
     def test_a_chatty_git_that_fails_still_reports_its_error(self) -> None:
         # both pipes are read together: 200 KB on stderr (more than a pipe holds) before the exit status
