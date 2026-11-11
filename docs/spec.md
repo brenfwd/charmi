@@ -542,7 +542,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
     and an interface member's parameter whose type depends on `Self`), and on a C function pointer type.
   - On an **extern function's** pointer parameter (decisions D-1722): `fn write(fd: i32, @noescape buf: *u8, n: usize)
     isize` is a trusted promise that the C function does not keep the pointer after it returns.  Nothing checks it (the
-    body is C), like `unsafe`; without it a call keeps every pointer argument.  A safe function that reads `buf.ptr`
+    body is C), like `unsafe`; without it a call keeps every pointer argument (do not write it on a function that stores the pointer, like `putenv`).  A safe function that reads `buf.ptr`
     and passes it only to such a parameter, or copies bytes through it (`mem.copy` and `mem.set` of a type with no
     reference), keeps nothing, so `@noescape` on its own parameter holds.
   - On a **`fn` type's** parameter, before its type: `fn(&mut Tally, @noescape []u8) void`.  A call through a value of
