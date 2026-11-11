@@ -493,3 +493,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
+- The Minecraft writer fiber still copies each payload's bytes into its `stash` under the queue lock: taking a
+  `clone()` of each `Payload` instead keeps the guard borrowed (L008 at `unlock`), because `List(u8)` holds an
+  `Allocator` view, so the clone may carry a loan of what the guard reaches (D-419's limit; tried 2026-11-11).  A
+  rule that an `Allocator` copied out of a std owner borrows nothing (it is `Sync` and outlives its blocks by
+  contract) would let the fiber take handles.  Chunk packets are encoded per player (D-415), so sharing does not
+  apply to them; a cache of encoded chunks as `Payload`s would be a separate change.
+
