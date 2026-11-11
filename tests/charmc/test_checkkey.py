@@ -377,7 +377,7 @@ class CacheTests(unittest.TestCase):
         first = lab.check()
         self.assertEqual(first.rc, 0, first.err)
         self.assertEqual(first.hits, 0)
-        self.assertGreaterEqual(first.misses, 3 * len(USER))
+        self.assertGreaterEqual(first.misses, 2 * len(USER))  # linearity and ranges; borrow_fn is not cached (D-1720)
         self.assertEqual(len(lab.packs()), 1)
         second = lab.check()
         self.assertEqual((second.rc, second.err), (0, first.err))

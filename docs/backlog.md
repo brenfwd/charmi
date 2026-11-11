@@ -247,6 +247,17 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
   `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
 
+### Found in the wave-5 integration (integ6, 2026-11-11)
+
+- **`T.child == u8` at run time is C008.**  In a function with `comptime T: type`, `return T.child == u8` is C008
+  ("a type is used as a run-time value") although both sides are compile-time types; `A == B` of two comptime
+  parameters folds.  std/json/derive.charmi's `is_bytes` wraps the comparison in `comptime if` meanwhile.  Repro:
+  tests/backlog/integ6_type_eq_runtime_c008.charmi (should compile).  Needs a fresh agent (sema folding of type
+  equality on type projections).
+- **borrow_fn is not served from the `check` cache.**  Since D-1720 a function's borrow check reads its callees'
+  inferred escape summaries, which come from their bodies, and checkkey keys only callee headers; integ6 keeps
+  linearity and ranges cached and runs borrow_fn always.  To cache it again, key the callee summaries (12b).
+
 ### Found by the 11c reviews (2026-11-10)
 Fixed in the slice: `defer unsafe { .. }` / `defer comptime { .. }` (accepted, then a formatter I001) are S001 again; the T024 help names
 `defer f.close()` (not `?`); the T038 help for a `defer` in a deferred call; the L001 "already moved into an operand" help also at a
