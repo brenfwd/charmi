@@ -12,6 +12,7 @@ import diagnostics.NONE
 import diagnostics.Text
 import driver
 import embed
+import features as pkg_features
 import hir
 import inputs
 import lexer
@@ -2578,6 +2579,7 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     let ix = &an.ix
     var md = List(u8).init(out.alloc)
     defer md.deinit()
+    if feature_hover(an, li, text, off, out)? { return Ok() }
     for r in ix.tools.as_slice() {
         if r.kind == index.TL_MACRO and r.start <= off and off < r.end {
             macro_hover(ix, r, macro_doc(ix, r), &mut md)?
@@ -5437,6 +5439,137 @@ fn embed_path_completion(
     Ok(true)
 }
 
+// `"name"` of `build.feature("name")` around `off` (D-2043): the bytes between
+// the quotes, as (start, end), when the cursor is in or at the ends of them.
+fn feature_arg_at(text: []u8, off: u32) ?(usize, usize) {
+    let o = if (off as usize) > text.len { text.len } else { off as usize }
+    var ls = o
+    while ls > 0 and byte(text, ls - 1) != 10 { ls = ls - 1 }
+    var le = o
+    while le < text.len and byte(text, le) != 10 { le = le +% 1 }
+    var q = ls
+    while q < le {
+        if byte(text, q) != 34 {
+            q = q +% 1
+            continue
+        }
+        let open = q
+        var c = q +% 1
+        while c < le and byte(text, c) != 34 {
+            if byte(text, c) == 92 { c = c +% 1 }
+            c = c +% 1
+        }
+        if c > le { c = le }
+        if open < o and o <= c {
+            if call_of_feature(text, open) { return Some((open +% 1, c)) }
+            return None
+        }
+        q = c +% 1
+    }
+    None
+}
+
+// Whether the string opening at `open` is the argument of `feature(`.
+fn call_of_feature(text: []u8, open: usize) bool {
+    var k = open
+    while k > 0 and (byte(text, k - 1) == 32 or byte(text, k - 1) == 9) { k = k - 1 }
+    if k == 0 or byte(text, k - 1) != 40 { return false }
+    k = k - 1
+    let name = "feature"
+    k >= name.len and (text.slice(k - name.len, k) ?? "") == name
+}
+
+// The package that holds the document: the one whose directory is the longest
+// prefix of its path, else the root package.
+fn document_package(an: &Analysis) ?&project.PackageInfo {
+    let sp = match &an.res.search { Some(s) => s, None => return None }
+    let path = an.ds.file_path(an.file)
+    var best: ?&project.PackageInfo = None
+    var best_len: usize = 0
+    for p in sp.packages.iter() {
+        let d = an.ds.get_text(p.dir)
+        if d.len > best_len and mem.starts_with(u8, path, d) {
+            best = Some(p)
+            best_len = d.len
+        }
+    }
+    if best.is_some() { return best }
+    sp.pkg_info(sp.root_pkg)
+}
+
+// `build.feature("` completes the package's declared features (D-2043).
+fn feature_completion(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let (s, _) = feature_arg_at(text, off) ?? return Ok(false)
+    let p = document_package(an) ?? return Ok(false)
+    let typed = text.slice(s, off as usize) ?? ""
+    add(out, "{\"isIncomplete\":false,\"items\":[")?
+    var at: usize = 0
+    var first = true
+    let names = an.ds.get_text(p.features_declared)
+    while pkg_features.next_item(names, &mut at) is Some(n) {
+        if not mem.starts_with(u8, n, typed) { continue }
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, n)?
+        add(out, ",\"kind\":12,\"textEdit\":{\"range\":")?
+        documents.put_range(li, text, s.truncate(u32), off, out)?
+        add(out, ",\"newText\":")?
+        jsonrpc.put_str(out, n)?
+        add(out, "}}")?
+    }
+    add(out, "]}")?
+    Ok(true)
+}
+
+// Hover of the name in `build.feature("name")`: what it turns on, and whether
+// this analysis builds with it.
+fn feature_hover(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let (s, e) = feature_arg_at(text, off) ?? return Ok(false)
+    let name = text.slice(s, e) ?? return Ok(false)
+    let p = document_package(an) ?? return Ok(false)
+    let sp = match &an.res.search { Some(x) => x, None => return Ok(false) }
+    let mi = p.manifest ?? return Ok(false)
+    let m = sp.manifests.get(mi as usize) ?? return Ok(false)
+    let f = pkg_features.find_feature(&an.ds, m, name) ?? return Ok(false)
+    var code = List(u8).init(out.alloc)
+    defer code.deinit()
+    var notes = List(u8).init(out.alloc)
+    defer notes.deinit()
+    var md = List(u8).init(out.alloc)
+    defer md.deinit()
+    add(&mut code, "feature \"")?
+    add(&mut code, name)?
+    add(&mut code, "\"")?
+    let items = an.ds.get_text(f.items)
+    if items.len > 0 {
+        add(&mut notes, "turns on: ")?
+        add(&mut notes, items)?
+    } else {
+        add(&mut notes, "turns on nothing else")?
+    }
+    note(&mut notes, if pkg_features.has_item(an.ds.get_text(p.features_on), name) {
+        "on in this build"
+    } else {
+        "off in this build"
+    })?
+    hover_markdown(code.as_slice(), notes.as_slice(), None, &mut md)?
+    put_hover(md.as_slice(), li, text, s.truncate(u32), e.truncate(u32), out)?
+    Ok(true)
+}
+
 fn completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
     let ix = &an.ix
     if in_comment_or_string(text, off) { return add(out, "{\"isIncomplete\":false,\"items\":[]}") }
@@ -6278,6 +6411,7 @@ pub fn on_feature(
     if method == "textDocument/semanticTokens/full" { return semantic_tokens(an, li, text, out) }
     if method == "textDocument/completion" {
         if embed_path_completion(an, li, text, off, out)? { return Ok() }
+        if feature_completion(an, li, text, off, out)? { return Ok() }
         if import_completion(env, srv, i, off, out)? { return Ok() }
         let d = srv.docs.get(i) ?? return add(out, "null")
         let an = match &d.analysis { Some(a) => a, None => return add(out, "null") }

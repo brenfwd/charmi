@@ -237,6 +237,32 @@ class DependencyTests(FeatureTest):
         self.assertEqual(self.run_ok(pkg, "--features", "tls"), "LOUDfast\napp\n")
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
 
+    def optional_app(self, main: str) -> str:
+        self.util()
+        toml = APP_TOML.replace('tls = []', 'tls = ["dep:util"]') + \
+            '\n[dependencies]\nutil = { path = "../util", optional = true }\n'
+        return self.app(toml, main.replace("import std.build\n", "import std.build\nimport util\n"))
+
+    def test_off_dependency_use_is_an_error(self) -> None:
+        """An import of an optional dependency that is off resolves; a use outside an untaken `comptime if` is D015."""
+        main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
+                                'out.print(util.word())?')
+        pkg = self.optional_app(main)
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D015]: `util` is an optional dependency that is off in this build\n", r.stderr)
+        self.assertIn("needs feature `tls`", r.stderr)
+        self.assertIn('= help: build with `--features tls`, or keep this use under `comptime if build.feature("tls") { .. }`',
+                      r.stderr)
+        r = self.charmi("check", "--features", "tls", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_off_dependency_use_in_untaken_branch(self) -> None:
+        main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
+                                'comptime if build.feature("tls") { out.print(util.word())? }')
+        pkg = self.optional_app(main)
+        self.assertEqual(self.run_ok(pkg), "fast\napp\n")
+
 
 if __name__ == "__main__":
     unittest.main()
