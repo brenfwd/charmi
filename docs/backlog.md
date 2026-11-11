@@ -387,6 +387,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
   link's checks read the CIR).
 - **`ast` and `check` namespaces** and the checked-std cache: slice 12b.
+- **Incremental sema (proposed slice, D-2010, user's call).**  12b's measurements: a one-function edit of
+  examples/minecraft re-runs resolve, sema, comptime and lowering of the whole program (7-8 s of a 10.4 s `check` on
+  a loaded host); 12b's `check` namespace removes only the checkers' share (27%; 56% for charmc).  The planned "< 300 ms
+  after a one-function edit" needs sema and lowering per declaration, re-run only for what the edit reaches (rustc's
+  query system, Zig's `-fincremental`): sema's whole-program `Checker` made demand-driven.  Size it after 12b part C
+  has measured what is left.
 - **Ergonomics review of 12a (2026-11-11), deferred.**  (1) A hit is silent and nothing says why a compile missed:
   right for scripts (spec 8.7 promises identical output), but a user cannot tell; Cargo's `Fresh` / `Compiling`
   status lines are slice 12c's, and a `--explain-cache` (which input changed) belongs with them.  The counters exist
