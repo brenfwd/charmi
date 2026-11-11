@@ -156,7 +156,8 @@ pub const Fault = struct {
 }
 
 pub const Error = enum {
-    /// The input ends inside the field (`offset`: where it ends).
+    /// The input ends inside the field (`offset`: where it ends; `value`:
+    /// how many more bytes the field needs).
     Truncated(Fault),
     /// A length (`value`) over its limit (`max`); for `.Str` with a unit,
     /// the byte cap or the unit count.
@@ -192,7 +193,8 @@ pub const Error = enum {
     /// "`Login.name`: length 70000 exceeds max 1024 (at byte 3)".
     pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
         match *self {
-            Error.Truncated(f) => fmt("`{}`: the input ends at byte {}", f.field(), f.offset).write_to(w),
+            Error.Truncated(f) => fmt("`{}`: the input ends at byte {} ({} more bytes needed)", f.field(), f.offset, f.value)
+                .write_to(w),
             Error.TooLong(f) => fmt(
                 "`{}`: length {} exceeds max {} (at byte {})",
                 f.field(),
@@ -232,6 +234,9 @@ fn path_bytes(field: []u8) [PATH_MAX]u8 {
 
 fn path_len(field: []u8) usize { if field.len > PATH_MAX { PATH_MAX } else { field.len } }
 
+// The bytes `n` needs beyond the `have` that remain (n > have).
+fn missing(n: usize, have: usize) i64 { (n -% have).bit_cast(i64) }
+
 // -- integer helpers -----------------------------------------------------------
 
 // The unsigned integer type as wide as `T` (at most 64 bits).
@@ -243,12 +248,18 @@ fn is_int(comptime T: type) bool { T.kind_of == TypeKind.Int }
 
 fn is_float(comptime T: type) bool { T.kind_of == TypeKind.Float }
 
+// A float or a signed integer: its bits are not an unsigned value (a
+// separate `comptime if`: `T.signed` does not apply to a float).
+fn bit_cast_needed(comptime T: type) bool {
+    comptime if is_float(T) { true } else { T.signed }
+}
+
 // The bit pattern of `v` (an integer or float of at most 64 bits),
 // zero-extended.
 fn to_bits(comptime T: type, v: T) u64 {
     comptime if T.size == 8 {
         comptime if T == u64 { v } else { v.bit_cast(u64) }
-    } else if is_float(T) or T.signed {
+    } else if bit_cast_needed(T) {
         v.bit_cast(bits_type(T)) as u64
     } else {
         v as u64
@@ -259,7 +270,7 @@ fn to_bits(comptime T: type, v: T) u64 {
 fn from_bits(comptime T: type, raw: u64) T {
     comptime if T.size == 8 {
         comptime if T == u64 { raw } else { raw.bit_cast(T) }
-    } else if is_float(T) or T.signed {
+    } else if bit_cast_needed(T) {
         raw.truncate(bits_type(T)).bit_cast(T)
     } else {
         raw.truncate(T)
@@ -285,7 +296,7 @@ pub const In = struct {
     }
 
     pub fn byte(self: &mut Self, comptime field: []u8, data: []u8) Error!u8 {
-        let b = *(data.get(self.pos) ?? return Err(Error.Truncated(fault(field, self.pos, 0, 0))))
+        let b = *(data.get(self.pos) ?? return Err(Error.Truncated(fault(field, self.pos, 1, 0))))
         self.pos = self.pos +% 1
         Ok(b)
     }
@@ -293,7 +304,7 @@ pub const In = struct {
     /// The next `n` bytes as a view; `Truncated` (nothing read) when fewer
     /// remain.
     pub fn take(self: &mut Self, comptime field: []u8, data: []u8, n: usize) Error![]u8 {
-        if n > self.remaining(data) { return Err(Error.Truncated(fault(field, data.len, 0, 0))) }
+        if n > self.remaining(data) { return Err(Error.Truncated(fault(field, data.len, missing(n, self.remaining(data)), 0))) }
         let end = self.pos +% n
         let s = data.slice(self.pos, end) ?? return Err(Error.Truncated(fault(field, data.len, 0, 0)))
         self.pos = end
@@ -335,10 +346,7 @@ pub const In = struct {
 
     /// A varint of kind `k` into an integer `T` of at most 64 bits.
     pub fn varint(self: &mut Self, comptime field: []u8, data: []u8, comptime T: type, comptime k: VarKind) Error!T {
-        comptime if not is_int(T) or T.size > 8 { @compile_error(text.fmt("std.wire: a varint is read into an integer of at most 64 bits, not `{}`", T)) }
-        comptime if k.enc != VarEnc.Leb and not T.signed {
-            @compile_error(text.fmt("std.wire: `{}` is unsigned: use `.Leb` (sleb128 and zigzag are for signed fields)", T))
-        }
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
         let at = self.pos
         let w = width(T)
         let max_bytes = (w +% 6) / 7
@@ -347,7 +355,7 @@ pub const In = struct {
         var last: u8 = 0
         var prev: u8 = 0
         loop {
-            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, self.pos, 0, 0))) }
+            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, at, 0, 0))) }
             prev = last
             last = self.byte(field, data)?
             acc = acc | ((last & 0x7f) as u64).shl_wrapping(7 *% i)
@@ -397,7 +405,7 @@ pub const In = struct {
         if n < 0 { return Err(Error.Negative(fault(field, at, n, max as u64))) }
         let u = n.bit_cast(u64) as usize
         if u > max { return Err(Error.TooLong(fault(field, at, n, max as u64))) }
-        if u > self.remaining(data) { return Err(Error.Truncated(fault(field, data.len, n, 0))) }
+        if u > self.remaining(data) { return Err(Error.Truncated(fault(field, data.len, missing(u, self.remaining(data)), 0))) }
         Ok(u)
     }
 
@@ -416,6 +424,16 @@ pub const In = struct {
         if units > max { return Err(Error.TooLong(fault(field, at, units.bit_cast(i64), max as u64))) }
         Ok(s)
     }
+}
+
+// What keeps `T` from being a varint of kind `k`, or "".
+fn varint_problem(comptime T: type, comptime k: VarKind) []u8 {
+    comptime if not is_int(T) { return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T) }
+    comptime if T.size > 8 { return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T) }
+    comptime if k.enc != VarEnc.Leb and not T.signed {
+        return text.fmt("std.wire: `{}` is unsigned: use `.Leb` or `.Varint` (sleb128 and zigzag are for signed fields)", T)
+    }
+    ""
 }
 
 // The byte cap of a string of `max` `unit`s (saturating).
@@ -496,7 +514,7 @@ pub const Out = struct {
 
     /// A varint of kind `k` (always the shortest form).
     pub fn varint(self: &mut Self, comptime field: []u8, comptime T: type, comptime k: VarKind, v: T) Error!void {
-        comptime if not is_int(T) or T.size > 8 { @compile_error(text.fmt("std.wire: a varint is written from an integer of at most 64 bits, not `{}`", T)) }
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
         comptime if k.enc == VarEnc.Sleb {
             var s = v as i64
             loop {
@@ -571,7 +589,7 @@ pub const Out = struct {
 
 /// Decodes one `P` from all of `data`: bytes left over are `TrailingBytes`.
 pub fn decode(comptime proto: Protocol, comptime P: type, data: []u8) Error!P {
-    comptime if P.linear { @compile_error(text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields (11q unit 3)", P)) }
+    comptime if P.linear { @compile_error(linear_message(P)) }
     var r = In { pos: 0 }
     let p = read(proto, P, data, &mut r)?
     if r.remaining(data) != 0 {
@@ -582,7 +600,7 @@ pub fn decode(comptime proto: Protocol, comptime P: type, data: []u8) Error!P {
 
 /// Decodes one `P` from `data` at `r`, leaving the rest to the caller.
 pub fn read(comptime proto: Protocol, comptime P: type, data: []u8, r: &mut In) Error!P {
-    comptime if P.linear { @compile_error(text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields (11q unit 3)", P)) }
+    comptime if P.linear { @compile_error(linear_message(P)) }
     read_struct(proto, P, data, r, comptime short_name(P))
 }
 
@@ -592,7 +610,7 @@ pub fn encode(comptime proto: Protocol, comptime P: type, p: &P, out: &mut Out) 
 }
 
 fn read_struct(comptime proto: Protocol, comptime P: type, data: []u8, r: &mut In, comptime path: []u8) Error!P {
-    comptime if P.linear { @compile_error(text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields (11q unit 3)", P)) }
+    comptime if P.linear { @compile_error(linear_message(P)) }
     comptime check_struct(P, path)
     Ok(build(P, fn (comptime f) {
         read_field(proto, f.ty, comptime f.annotation(wire), data, r, comptime field_path(path, f.name))?
@@ -608,8 +626,9 @@ fn write_struct(comptime proto: Protocol, comptime P: type, p: &P, out: &mut Out
 }
 
 fn read_field(comptime proto: Protocol, comptime T: type, comptime a: ?wire, data: []u8, r: &mut In, comptime path: []u8) Error!T {
-    comptime check_field(T, a, path)
-    comptime if T.kind_of == TypeKind.Struct {
+    comptime if field_problem(T, a, path).len > 0 {
+        @compile_error(field_problem(T, a, path))
+    } else if T.kind_of == TypeKind.Struct {
         read_struct(proto, T, data, r, path)
     } else {
         comptime if T == bool {
@@ -633,8 +652,9 @@ fn read_field(comptime proto: Protocol, comptime T: type, comptime a: ?wire, dat
 }
 
 fn write_field(comptime proto: Protocol, comptime T: type, comptime a: ?wire, v: &T, out: &mut Out, comptime path: []u8) Error!void {
-    comptime check_field(T, a, path)
-    comptime if T.kind_of == TypeKind.Struct {
+    comptime if field_problem(T, a, path).len > 0 {
+        @compile_error(field_problem(T, a, path))
+    } else if T.kind_of == TypeKind.Struct {
         write_struct(proto, T, v, out, path)
     } else {
         comptime if T == bool {
@@ -737,49 +757,88 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
     comptime if P.kind_of != TypeKind.Struct {
         @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
     }
-    comptime if P.linear {
-        @compile_error(text.fmt("std.wire: `{}` (at `{}`) is linear; wire messages hold no linear fields yet", (P, path)))
-    }
+    comptime if P.linear { @compile_error(linear_message(P)) }
     comptime for f in P.fields {
-        comptime if kind(f.annotation(wire)) == Kind.Rest and f.name != P.fields[P.fields.len - 1].name {
-            @compile_error(text.fmt("std.wire: `{}` is `.Rest` but not the last field of `{}`", (field_path(path, f.name), P)))
+        comptime if f.name != P.fields[P.fields.len - 1].name {
+            comptime if kind(f.annotation(wire)) == Kind.Rest {
+                @compile_error(text.fmt("std.wire: `{}` is `.Rest` but not the last field of `{}`", (field_path(path, f.name), P)))
+            }
+            comptime if ends_in_rest(f.ty) {
+                @compile_error(text.fmt("std.wire: `{}` ends in a `.Rest` field, so it must be the last field of `{}`", (field_path(path, f.name), P)))
+            }
         }
     }
 }
 
-fn check_field(comptime T: type, comptime a: ?wire, comptime path: []u8) void {
+// `T` is a struct whose last field (or its last field's last field, ..) is
+// `.Rest`: it takes the rest of the message.
+fn ends_in_rest(comptime T: type) bool {
     comptime if T.kind_of == TypeKind.Struct {
-        comptime if a.is_some() {
-            @compile_error(text.fmt("std.wire: `{}` is a struct; `@wire` goes on its fields", path))
+        comptime for f in T.fields {
+            comptime if f.name == T.fields[T.fields.len - 1].name {
+                comptime if kind(f.annotation(wire)) == Kind.Rest { return true }
+                return ends_in_rest(f.ty)
+            }
         }
+    }
+    false
+}
+
+// The error for a linear message `P`, naming its first linear field.
+fn linear_message(comptime P: type) []u8 {
+    comptime if P.kind_of == TypeKind.Struct {
+        comptime for f in P.fields {
+            comptime if f.ty.linear {
+                return text.fmt(
+                    "std.wire: `{}.{}` is a `{}`, which is linear; a wire message holds no linear fields (a decode that fails later could not release it)",
+                    (short_name(P), f.name, f.ty),
+                )
+            }
+        }
+    }
+    text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields", P)
+}
+
+// What is wrong with the field `path` of type `T` and annotation `a`, or
+// "" (checked before any reader is instantiated, so a misuse is one error
+// naming the field, not a cascade from inside std.wire).
+fn field_problem(comptime T: type, comptime a: ?wire, comptime path: []u8) []u8 {
+    comptime if T.kind_of == TypeKind.Struct {
+        comptime if a.is_some() { return text.fmt("std.wire: `{}` is a struct; `@wire` goes on its fields", path) }
     } else if T == []u8 {
         comptime if a.is_none() {
-            @compile_error(text.fmt("std.wire: `{}` is a `[]u8` with no wire form: add `@wire(.Str, max = N)`, `@wire(.Bytes, max = N)` or `@wire(.Rest)`", path))
+            return text.fmt("std.wire: `{}` is a `[]u8` with no wire form: add `@wire(.Str, max = N)`, `@wire(.Bytes, max = N)` or `@wire(.Rest)`", path)
         }
         comptime if not has_len(a) and kind(a) != Kind.Rest {
-            @compile_error(text.fmt("std.wire: `{}` is a `[]u8`; `.{}` is for numbers: use `.Str`, `.Bytes` or `.Rest`", (path, kind_name(kind(a)))))
+            return text.fmt("std.wire: `{}` is a `[]u8`; `.{}` is for numbers: use `.Str`, `.Bytes` or `.Rest`", (path, kind_name(kind(a))))
         }
     } else if T == bool {
         comptime if a.is_some() {
-            @compile_error(text.fmt("std.wire: `{}` is a `bool` (one byte, decoded per the protocol's `bools`); it takes no `@wire`", path))
+            return text.fmt("std.wire: `{}` is a `bool` (one byte, decoded per the protocol's `bools`); it takes no `@wire`", path)
         }
     } else if is_int(T) or is_float(T) {
         comptime if T.size > 8 {
-            @compile_error(text.fmt("std.wire: `{}` is a `{}`; integers and floats up to 64 bits have a wire form", (path, T)))
+            return text.fmt("std.wire: `{}` is a `{}`; integers and floats up to 64 bits have a wire form", (path, T))
         }
         comptime if has_len(a) or kind(a) == Kind.Rest {
-            @compile_error(text.fmt("std.wire: `{}` is a `{}`; `.{}` is for `[]u8` fields", (path, T, kind_name(kind(a)))))
+            return text.fmt("std.wire: `{}` is a `{}`; `.{}` is for `[]u8` fields", (path, T, kind_name(kind(a))))
         }
         comptime if is_float(T) and kind(a) != Kind.Fixed and kind(a) != Kind.Be and kind(a) != Kind.Le {
-            @compile_error(text.fmt("std.wire: `{}` is a `{}`; a float is fixed-width: `.Fixed`, `.Be` or `.Le`", (path, T)))
+            return text.fmt("std.wire: `{}` is a `{}`; a float is fixed-width: `.Fixed`, `.Be` or `.Le`", (path, T))
+        }
+        comptime if is_int(T) and (kind(a) == Kind.Sleb or kind(a) == Kind.Zigzag) {
+            comptime if not T.signed {
+                return text.fmt("std.wire: `{}` is a `{}`, which is unsigned: `.{}` is for signed fields; use `.Leb` or `.Varint`", (path, T, kind_name(kind(a))))
+            }
         }
     } else {
-        @compile_error(text.fmt("std.wire: `{}` is a `{}`, which has no wire form yet (unit 3: integers, floats, `bool`, `[]u8`, structs)", (path, T)))
+        return text.fmt("std.wire: `{}` is a `{}`, which has no wire form yet (11q unit 3: integers, floats, `bool`, `[]u8`, structs)", (path, T))
     }
     comptime if not has_len(a) and gives_len_params(a) {
-        @compile_error(text.fmt("std.wire: `{}`: `max` and `prefix` go with `.Str` and `.Bytes`, not `.{}`", (path, kind_name(kind(a)))))
+        return text.fmt("std.wire: `{}`: `max` and `prefix` go with `.Str` and `.Bytes`, not `.{}`", (path, kind_name(kind(a))))
     }
     comptime if kind(a) != Kind.Str and gives_unit(a) {
-        @compile_error(text.fmt("std.wire: `{}`: `unit` goes with `.Str`, not `.{}`", (path, kind_name(kind(a)))))
+        return text.fmt("std.wire: `{}`: `unit` goes with `.Str`, not `.{}`", (path, kind_name(kind(a))))
     }
+    ""
 }

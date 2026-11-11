@@ -132,6 +132,10 @@ borrowed them and used `?`; that still works.
   (D-1760): `build(P, fn (comptime f) { r.read(f.ty)? })` is the struct
   literal of `P` with the closure's body checked per field (C013 when
   misused); generic decoders and defaults need no `quote` macro.
+* `std.wire` (phase 11q, D-1761, D-1762, D-1766): binary protocols derived
+  from structs: `Protocol`, `VarKind`, the `@wire(..)` annotation,
+  `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
+  see "Binary protocols" below.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
@@ -534,6 +538,92 @@ doc.deinit()                                                       // after the 
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
+
+## Binary protocols: `std.wire` (phase 11q)
+
+`std.wire` (decisions D-1761, D-1762, D-1766) derives the wire form of a message from its struct: the field types,
+one `Protocol` value that states every default, and `@wire(..)` annotations where a field differs.  Decoding never
+panics and never allocates: strings and byte strings are views of the input, every length is checked against its
+limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
+path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
+appends to an `Out` buffer.
+
+```
+import std.wire.*
+
+pub const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
+
+pub const Handshake = struct {
+    @wire(.Varint) pub version: i32,
+    @wire(.Str, max = 255, unit = .Utf16) pub host: []u8,   // a view into the payload
+    pub port: u16,                                          // big-endian: the protocol says so
+    @wire(.Varint) pub next: i32,
+}
+
+let h = decode(MC, Handshake, payload)?        // Error!Handshake; bytes left over are TrailingBytes
+var out = Out.init(alloc)
+defer out.deinit()
+encode(MC, &h, &mut out)?                      // appends; out.as_slice() is the message
+```
+
+`import std.wire.*` brings `wire` (the annotation's type), `Protocol`, `decode` and the rest into scope: an annotation
+is written with one name (`@wire`), and `import std.wire` alone binds that name to the module (D-1766).
+
+**The protocol** (no field has a default; each is stated):
+
+| field | values | meaning |
+| --- | --- | --- |
+| `endian` | `.Big`, `.Little` | byte order of fixed-width integers and floats |
+| `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire(.Varint)` fields and `.Varint` length prefixes use |
+| `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
+| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` fields without their own |
+| `max_len` | a `usize` | the limit of every length without its own `max` |
+
+**Representations** (each has a test in tests/run/wire_*.charmi):
+
+| field type | `@wire` | wire form |
+| --- | --- | --- |
+| integer up to 64 bits | none or `.Fixed` / `.Be` / `.Le` | `T.size` bytes in the protocol's / the given byte order |
+| integer up to 64 bits | `.Varint` / `.Leb` / `.Sleb` / `.Zigzag` | a varint (below) |
+| `f32`, `f64` | none or `.Fixed` / `.Be` / `.Le` | the IEEE 754 bit pattern in that order (NaN payloads kept) |
+| `bool` | none | one byte, decoded per `bools` |
+| `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
+| `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
+| `[]u8` | `.Rest` (last field only) | every remaining byte of the message |
+| a struct | none | its fields in order (paths `Outer.inner.x`) |
+
+A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.
+Enums, optionals, arrays, lists and custom codecs (`wire_encode` / `wire_decode`) follow in unit 4 of 11q; any other
+field type, a parameter a kind does not take (`max` on an integer, `unit` on `.Bytes`), `.Rest` before the last
+field and a linear message are compile errors naming the field.
+
+**Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
+7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
+takes the maximum length), `.Sleb` (signed LEB128) or `.Zigzag` (protobuf `sint32` / `sint64`).  A field of `N` bits
+takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`, a cut-off one
+`Truncated`.  `overlong` says what decode does with an encoding longer than its value needs (`0x80 0x00` for 0) or
+with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what vanilla
+Minecraft does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
+`.Sleb` and `.Zigzag` on a field use the protocol's `overlong`.  A `.Varint` length prefix is read as an `i32`: a
+negative length is `Negative`, never a huge `usize`.
+
+**Strings and limits.**  `max` counts `unit`s: bytes (the default), Unicode scalars or UTF-16 code units (Java's and
+Minecraft's `String.length()`: a character outside the BMP is two).  Decode checks the prefix against a byte cap
+first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaining input, then validates UTF-8
+(`BadUtf8`, never a lossy replace) and checks the unit count exactly.  Encode checks the same limit and the prefix's
+own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
+
+**Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
+`value`, `max`): `Truncated`, `TooLong` (`value` the length, `max` the limit), `Negative`, `VarIntTooLong`, `BadUtf8`,
+`BadBool` (`value` the byte), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `format` prints
+"`Login.name`: length 70000 exceeds max 1024 (at byte 3)".  An `Error` holds no reference (the path is copied, at most
+`PATH_MAX` = 64 bytes), so `?` can carry it out of the function that owns the input or the `Out`.
+
+**Primitives** for hand-written parts and custom codecs: `In { pos: 0 }` is a read position; every read takes the
+message (`r.fixed("Hdr.len", data, u16, .Big)`, `r.varint(field, data, T, kind)`, `r.boolean`, `r.length`,
+`r.bytes`, `r.str`, `r.take`, `r.rest`, `r.remaining(data)`), so a slice it returns borrows `data` alone and the
+reader can go on.  `Out` has the mirror methods (`fixed`, `varint`, `boolean`, `length`, `bytes`, `str`, `raw`,
+`byte`).  `read(proto, P, data, &mut r)` decodes one message and leaves the rest of the input.
 
 ## Portability (phase 6h)
 

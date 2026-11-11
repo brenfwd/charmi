@@ -1,0 +1,126 @@
+// Phase 11q unit 3 (D-1761): fixed-width integers and floats in std.wire, under a big-endian and a
+// little-endian protocol, with `@wire(.Le)` / `@wire(.Be)` overriding the protocol per field; exact bytes,
+// round trips, NaN payloads kept bit for bit, and every truncation of a valid message is `Truncated`.
+// expect-output:
+// big: 50 bytes, round trip ok
+// little: 50 bytes, round trip ok
+// nan bits kept: true true
+// truncations: 50 of 50 Truncated
+// `Nums.h`: the input ends at byte 25 (5 more bytes needed)
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const BE = Protocol { endian: .Big, varint: VarKind.LEB, bools: .Strict, prefix: .Varint, max_len: 64 }
+const LE = Protocol { endian: .Little, varint: VarKind.LEB, bools: .Strict, prefix: .Varint, max_len: 64 }
+
+pub const Nums = struct {
+    pub a: u8,
+    pub b: i8,
+    pub c: u16,
+    pub d: i16,
+    pub e: u32,
+    pub f: i32,
+    pub g: u64,
+    pub h: i64,
+    pub x: f32,
+    pub y: f64,
+    @wire(.Le) pub le: u32,
+    @wire(.Be) pub be: u32,
+}
+
+pub const Floats = struct {
+    pub x: f32,
+    pub y: f64,
+}
+
+const BIG: [50]u8 = [
+    0x01, 0xfe, 0x02, 0x03, 0xff, 0xfd, 0x04, 0x05, 0x06, 0x07, 0xff, 0xff, 0xff, 0xfc,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb,
+    0x3f, 0xc0, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x44, 0x33, 0x22, 0x11, 0x55, 0x66, 0x77, 0x88,
+]
+
+const LITTLE: [50]u8 = [
+    0x01, 0xfe, 0x03, 0x02, 0xfd, 0xff, 0x07, 0x06, 0x05, 0x04, 0xfc, 0xff, 0xff, 0xff,
+    0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08, 0xfb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x00, 0xc0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0,
+    0x44, 0x33, 0x22, 0x11, 0x55, 0x66, 0x77, 0x88,
+]
+
+fn sample() Nums {
+    Nums {
+        a: 0x01,
+        b: -2,
+        c: 0x0203,
+        d: -3,
+        e: 0x04050607,
+        f: -4,
+        g: 0x08090a0b0c0d0e0f,
+        h: -5,
+        x: 1.5,
+        y: -2.0,
+        le: 0x11223344,
+        be: 0x55667788,
+    }
+}
+
+fn same(p: &Nums, q: &Nums) bool {
+    p.a == q.a and p.b == q.b and p.c == q.c and p.d == q.d and p.e == q.e and p.f == q.f and p.g == q.g and
+        p.h == q.h and p.x.bit_cast(u32) == q.x.bit_cast(u32) and p.y.bit_cast(u64) == q.y.bit_cast(u64) and
+        p.le == q.le and p.be == q.be
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    let n = sample()
+    encode(BE, &n, out)?
+    let big_ok = out.as_slice() == &BIG and same(&decode(BE, Nums, &BIG)?, &n)
+    fmt("big: {} bytes, round trip {}\n", out.as_slice().len, if big_ok { "ok" } else { "WRONG" }).write_to(w)?
+    out.clear()
+    encode(LE, &n, out)?
+    let little_ok = out.as_slice() == &LITTLE and same(&decode(LE, Nums, &LITTLE)?, &n)
+    fmt("little: {} bytes, round trip {}\n", out.as_slice().len, if little_ok { "ok" } else { "WRONG" }).write_to(w)?
+    // NaN payloads survive in both orders.
+    let f = Floats { x: (0x7fc00001 as u32).bit_cast(f32), y: (0x7ff8000000000123 as u64).bit_cast(f64) }
+    out.clear()
+    encode(BE, &f, out)?
+    let gb = decode(BE, Floats, out.as_slice())?
+    out.clear()
+    encode(LE, &f, out)?
+    let gl = decode(LE, Floats, out.as_slice())?
+    fmt(
+        "nan bits kept: {} {}\n",
+        gb.x.bit_cast(u32) == 0x7fc00001 and gb.y.bit_cast(u64) == 0x7ff8000000000123,
+        gl.x.bit_cast(u32) == 0x7fc00001 and gl.y.bit_cast(u64) == 0x7ff8000000000123,
+    ).write_to(w)?
+    // Every proper prefix of the message is `Truncated`.
+    var cut: usize = 0
+    var ok: u32 = 0
+    while cut < BIG.len {
+        let part = BIG.slice(0, cut) ?? ""
+        match decode(BE, Nums, part) {
+            Err(Error.Truncated(_)) => { ok = ok +% 1 },
+            _ => {},
+        }
+        cut = cut +% 1
+    }
+    // The empty prefix counts too: 50 prefixes of lengths 0..49.
+    fmt("truncations: {} of {} Truncated\n", ok, BIG.len).write_to(w)?
+    match decode(BE, Nums, BIG.slice(0, 25) ?? "") {
+        Ok(_) => fmt("decoded a cut message?\n").write_to(w)?,
+        Err(e) => fmt("{}\n", e).write_to(w)?,
+    }
+    Ok()
+}
