@@ -1,0 +1,96 @@
+"""./ci.sh --remote (decisions D-1481): a remote run's output split back into the stages' logs and rows, and the
+fallback to running a stage here when the remote did not run it."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+REMOTE_OUT = """ci-remote: abc pushed to mac in 1 s
+ci-remote: ran abc on mac (Darwin arm64, 14 CPUs, load 1.0)
+ci.sh: ONLY the stages minecraft performance
+==== ci.sh: minecraft (55 s, exit 0) ====
+ok minecraft
+==== ci.sh: minecraft load (0 s, exit 0) ====
+SKIP (not affected by the change against HEAD)
+==== ci.sh: performance (serial) (158 s, exit 1) ====
+FAIL     test_phase6d: 1 performance test (2.5s)
+
+ci.sh stage                result  seconds
+  minecraft                PASS    55
+ci-remote: exit 1 (300 s)
+"""
+
+
+def ci_function(name: str) -> str:
+    with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+        text = f.read()
+    start = text.index(f"\n{name}() {{\n") + 1
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+class RemoteStageTests(unittest.TestCase):
+    def run_stage(self, name: str, label: str, out: str | None) -> tuple[int, str, dict[str, str]]:
+        with tempfile.TemporaryDirectory() as logs:
+            os.mkdir(os.path.join(logs, "remote"))
+            if out is not None:
+                with open(os.path.join(logs, "remote", "out"), "w", encoding="utf-8") as f:
+                    f.write(out)
+                with open(os.path.join(logs, "remote", "status"), "w", encoding="utf-8") as f:
+                    f.write("ran\n" if "ci-remote: exit" in out else "failed: cannot reach mac\n")
+            open(os.path.join(logs, "remote", "done"), "w").close()
+            script = (ci_function("remote_stage") + f'logs={logs}; remote_host=mac; CHARMI_CI_REMOTE_TIMEOUT=10\n'
+                      f'remote_stage {name} "{label}" sh -c "echo ran here; exit 7"\n')
+            p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60)
+            files = {}
+            for n in os.listdir(logs):
+                if os.path.isfile(os.path.join(logs, n)):
+                    with open(os.path.join(logs, n), encoding="utf-8") as f:
+                        files[n] = f.read().strip()
+            return p.returncode, p.stdout, files
+
+    def test_a_remote_stage_has_its_own_log_status_and_seconds(self) -> None:
+        rc, log, files = self.run_stage("performance", "performance (serial)", REMOTE_OUT)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL     test_phase6d", log)
+        self.assertNotIn("ci.sh stage", log)  # the remote's table is not part of the stage's log
+        self.assertEqual(files["performance.rsecs"], "158")
+        self.assertEqual(files["performance.where"], "@mac")
+        rc, log, files = self.run_stage("minecraft", "minecraft", REMOTE_OUT)
+        self.assertEqual((rc, files["minecraft.rsecs"]), (0, "55"))
+        self.assertIn("ok minecraft", log)
+        self.assertNotIn("SKIP", log)  # `minecraft load` is another stage
+
+    def test_a_stage_the_remote_did_not_run_runs_here(self) -> None:
+        for out in (None, "ci-remote: REFUSED mac is on battery (40%)\n", REMOTE_OUT):
+            for name, label in (("examples", "examples"), ("minecraft_load", "minecraft load")):
+                rc, log, files = self.run_stage(name, label, out)
+                self.assertEqual(rc, 7, out)
+                self.assertIn("did not run this stage", log)
+                self.assertIn("ran here", log)
+                self.assertNotIn(f"{name}.rsecs", files)
+                self.assertIn("did not run it", files[f"{name}.where"])
+
+
+class RemoteOptionTests(unittest.TestCase):
+    def test_option_and_variable(self) -> None:
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index('quick=""; charmc_only=""')
+        end = text.index("\ndone\n", start) + len("\ndone\n")
+        script = text[start:end] + 'echo "remote=$remote rest=$*"\n'
+        run = lambda env, *args: subprocess.run(  # noqa: E731
+            ["sh", "-c", script, "ci.sh", *args], capture_output=True, text=True, timeout=30, cwd=ROOT,
+            env={**os.environ, **env}).stdout.strip()
+        self.assertEqual(run({}, "--remote=mac:examples,performance", "-k", "x"),
+                         "remote=mac:examples,performance rest=-k x")
+        self.assertEqual(run({"CHARMI_CI_REMOTE": "mac:lsp"}, "-v"), "remote=mac:lsp rest=-v")
+        self.assertEqual(run({"CHARMI_CI_REMOTE": "mac:lsp"}, "--remote=", "-v"), "remote= rest=-v")
+
+
+if __name__ == "__main__":
+    unittest.main()

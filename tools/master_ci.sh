@@ -34,7 +34,7 @@
 # only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
-# Environment: CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
+# Environment: CHARMI_CI_REMOTE (default machost:performance), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
 # CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
@@ -99,6 +99,10 @@ cd "$W" || exit 1
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
+# The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
+# on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
+# full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
+export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
 mkdir -p "$CHARMI_CHAIN_LINKS"
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
 
