@@ -1,0 +1,286 @@
+// Phase 11y unit 1 (D-1840, D-1841, D-1842): a declared stack (a switched byte layer, std.wire's framing as the
+// framer, a user checksum frame layer) in both directions.  The switch argument: frames written after
+// `enable` are ciphered, and the reader holds all four frames in its read-ahead before it enables the cipher,
+// yet every frame decodes, because byte layers run only up to the frame being cut.  Then the same stream fed one
+// byte at a time, a switch inside a frame (`NotAtBoundary`), a reader that returns 3 bytes per read
+// (`read_frame`, the stream cut inside a frame), and the error texts naming the layer and frame.
+// expect-output:
+// wire: 03 68 69 d1 06 6c 6f 67 69 6e 19 0f 7b 6c 69 79 69 79 3f b8 18 62 77 70 66 70 62 25 a0
+// all at once: [hi] [login] [secret1] [secret2] | none
+// one byte at a time: [hi] [login] [secret1] [secret2] | none
+// part: none
+// mid-frame: xor: cannot switch inside frame 0: switch between frames, after `next` returns one
+// at boundary again: [hi]
+// boundary: true
+// reader: [hi] [login] | none
+// cut: framing: the stream ends inside frame 1 (4 bytes of it read)
+// empty: framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)
+// long: framing: frame 0: `frame`: varint too long (at byte 0)
+// good sum: [hi]
+// bad sum: sum: frame 1: invalid value 209
+// write empty: framing: frame 2: `frame`: length 0 is under min 1 (at byte 4)
+// output after the refused frame: 4
+// buffered: framing: 2113539 bytes of read-ahead exceed the bound 2113538 before frame 0
+// bound: 2113538
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+// A byte layer: XOR with a counter (a stand-in for a stream cipher; both directions are the same).
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+}
+
+// A frame layer: a one-byte sum after the body.
+pub const Sum = struct {
+    pub const LEVEL: pipe.Level = .Frames
+    pub const NAME: []u8 = "sum"
+
+    pub fn init() Sum { Sum {} }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let s = sum(frame.as_slice())
+        frame.push(s)?
+        Ok()
+    }
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let got = frame.pop() ?? return Err(pipe.Reject.Invalid(-1))
+        let want = sum(frame.as_slice())
+        if got != want { return Err(pipe.Reject.Invalid(got as i64)) }
+        Ok()
+    }
+}
+
+fn sum(b: []u8) u8 {
+    var s: u8 = 0
+    for x in b { s = s +% x }
+    s
+}
+
+const Io = pipe.Stack(struct {
+    pub cipher: pipe.Switch(Xor),
+    pub framing: pipe.Framed(MC, FRAME),
+    pub sum: Sum,
+})
+
+// The plain stack without a checksum, for the framer's errors.
+const Plain = pipe.Stack(struct {
+    pub framing: pipe.Framed(MC, FRAME),
+})
+
+// A reader handing out its data 3 bytes at a time.
+const Trickle = @satisfies(io.Reader) struct {
+    data: [64]u8,
+    len: usize,
+    pos: usize,
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        var n: usize = 0
+        while n < buf.len and n < 3 and self.pos < self.len and self.pos < 64 {
+            buf[n] = self.data[self.pos]
+            n = n + 1
+            self.pos = self.pos + 1
+        }
+        Ok(n)
+    }
+}
+
+fn trickle(b: []u8) Trickle {
+    var t = Trickle { data: [0u8] ** 64, len: 0, pos: 0 }
+    for x in b {
+        if t.len >= 64 { break }
+        t.data[t.len] = x
+        t.len = t.len + 1
+    }
+    t
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+// Every whole frame the reader has, then what stopped it.
+fn drain(rx: &mut Io, w: dyn io.Writer) !void {
+    loop {
+        match rx.next() {
+            Ok(Some(f)) => {
+                fmt(" [{}]", f).write_to(w)?
+                // The protocol's switch point: after the "login" frame.
+                if f == "login" { rx.enable(Xor, Xor { key: 7 })? }
+            },
+            Ok(None) => return fmt(" | none\n").write_to(w),
+            Err(e) => return fmt(" | {}\n", e).write_to(w),
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    var tx = Io.init(heap.page())
+    defer tx.deinit()
+    tx.write_frame("hi")?
+    tx.write_frame("login")?
+    tx.enable(Xor, Xor { key: 7 })?
+    tx.write_frame("secret1")?
+    tx.write_frame("secret2")?
+    let stream = tx.output()
+    fmt("wire: ").write_to(w)?
+    hex(stream, w)?
+    fmt("\n").write_to(w)?
+
+    // The whole stream in the read-ahead before the switch.
+    var rx = Io.init(heap.page())
+    defer rx.deinit()
+    rx.feed(stream)?
+    fmt("all at once:").write_to(w)?
+    drain(&mut rx, w)?
+
+    var ry = Io.init(heap.page())
+    defer ry.deinit()
+    fmt("one byte at a time:").write_to(w)?
+    for k in 0..stream.len {
+        ry.feed(stream.slice(k, k +% 1) ?? "")?
+        loop {
+            match ry.next()? {
+                Some(f) => {
+                    fmt(" [{}]", f).write_to(w)?
+                    if f == "login" { ry.enable(Xor, Xor { key: 7 })? }
+                },
+                None => break,
+            }
+        }
+    }
+    fmt(" | none\n").write_to(w)?
+
+    // The prefix and one byte of "hi": the frame is partly cut.
+    var rz = Io.init(heap.page())
+    defer rz.deinit()
+    rz.feed(stream.slice(0, 2) ?? "")?
+    show("part", rz.next(), w)?
+    match rz.enable(Xor, Xor { key: 1 }) {
+        Ok(_) => fmt("mid-frame: enabled?\n").write_to(w)?,
+        Err(e) => fmt("mid-frame: {}\n", e).write_to(w)?,
+    }
+    rz.feed(stream.slice(2, 4) ?? "")?
+    show("at boundary again", rz.next(), w)?
+    fmt("boundary: {}\n", rz.at_boundary()).write_to(w)?
+
+    // The first two frames whole (11 bytes), 3 bytes per read.
+    var rr = Io.init(heap.page())
+    defer rr.deinit()
+    var t = trickle(stream.slice(0, 11) ?? "")
+    fmt("reader:").write_to(w)?
+    loop {
+        match rr.read_frame(dyn io.Reader(&mut t))? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    fmt(" | none\n").write_to(w)?
+    // The first frame and 4 bytes of the second: the stream ends inside it.
+    var rc = Io.init(heap.page())
+    defer rc.deinit()
+    var c = trickle(stream.slice(0, 8) ?? "")
+    loop {
+        match rc.read_frame(dyn io.Reader(&mut c)) {
+            Ok(Some(_)) => {},
+            Ok(None) => {
+                fmt("cut: none\n").write_to(w)?
+                break
+            },
+            Err(e) => {
+                fmt("cut: {}\n", e).write_to(w)?
+                break
+            },
+        }
+    }
+    errors(w)
+}
+
+fn show(what: []u8, r: pipe.Error!?[]u8, w: dyn io.Writer) !void {
+    match r {
+        Ok(Some(f)) => fmt("{}: [{}]\n", what, f).write_to(w),
+        Ok(None) => fmt("{}: none\n", what).write_to(w),
+        Err(e) => fmt("{}: {}\n", what, e).write_to(w),
+    }
+}
+
+fn errors(w: dyn io.Writer) !void {
+    var rp = Plain.init(heap.page())
+    defer rp.deinit()
+    rp.feed("\x00")?
+    show("empty", rp.next(), w)?
+    var rl = Plain.init(heap.page())
+    defer rl.deinit()
+    rl.feed(&[0x80u8, 0x80, 0x80, 0x01])?
+    show("long", rl.next(), w)?
+    // A good frame, then one whose sum is wrong ("hj" with the sum of "hi").
+    var rs = Io.init(heap.page())
+    defer rs.deinit()
+    rs.feed(&[0x03u8, 0x68, 0x69, 0xd1, 0x03, 0x68, 0x6a, 0xd1])?
+    show("good sum", rs.next(), w)?
+    show("bad sum", rs.next(), w)?
+    var pw = Plain.init(heap.page())
+    defer pw.deinit()
+    pw.write_frame("a")?
+    pw.write_frame("b")?
+    match pw.write_frame("") {
+        Ok(_) => fmt("write empty: written?\n").write_to(w)?,
+        Err(e) => fmt("write empty: {}\n", e).write_to(w)?,
+    }
+    fmt("output after the refused frame: {}\n", pw.output().len).write_to(w)?
+    // More read-ahead than one maximal frame plus a read.
+    var big = List(u8).init(heap.page())
+    defer big.deinit()
+    big.resize(Plain.BUFFER_MAX, 0x80)?
+    var rb = Plain.init(heap.page())
+    defer rb.deinit()
+    rb.feed(big.as_slice())?
+    match rb.feed("x") {
+        Ok(_) => fmt("buffered: fed?\n").write_to(w)?,
+        Err(e) => fmt("buffered: {}\n", e).write_to(w)?,
+    }
+    fmt("bound: {}\n", Plain.BUFFER_MAX).write_to(w)
+}
