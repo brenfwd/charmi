@@ -1,0 +1,159 @@
+// Phase 11q unit 4 (D-1764, D-1767): `@packet(id)` structs, a dispatch enum decoded by `dispatch` (the id varint
+// picks the variant; an unknown id is `UnknownId`, which a caller that skips packets matches on), `encode_packet`
+// for a packet and for a dispatch enum value, and versions: `@since` / `@until` on `?T` fields (no presence byte,
+// absent outside the range; encode of `None` inside it is `Missing`) and on packets (outside their range the id
+// is unknown).
+// expect-output:
+// hello v2: 00 03 61 6e 6e 01
+//   back: Hello ann level -1 legacy 1
+// hello v4: 00 03 61 6e 6e
+//   back: Hello ann level -1 legacy 255
+// hello v6: 00 03 61 6e 6e 07
+//   back: Hello ann level 7 legacy 255
+// missing: `Hello.level`: no value, but the protocol version has the field
+// cookie encode v3: `Cookie`: unknown packet id 3 (at byte 5)
+// ping: 02 00 00 00 00 00 00 01 02
+// ping back: Ping 258
+// cookie v4: Cookie 2 bytes
+// cookie v3: `ServerIn`: unknown packet id 3 (at byte 0)
+// skip 1: skipped 1
+// skip 4: skipped 4
+// unknown 9: `ServerIn`: unknown packet id 9 (at byte 0)
+// no id: `ServerIn`: the input ends at byte 0 (1 more bytes needed)
+// trailing: `Ping`: 1 bytes after the message (at byte 9)
+// cut: `Ping.stamp`: the input ends at byte 3 (6 more bytes needed)
+// cookie over max: `Cookie.data`: length 9 exceeds max 8 (at byte 1)
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+@packet(0x00)
+pub const Hello = struct {
+    @wire(.Str, max = 16, unit = .Utf16) pub name: []u8,
+    @since(5) @wire(.Varint) pub level: ?i32,
+    @until(3) pub legacy: ?u8,
+}
+
+@packet(0x02)
+pub const Ping = struct {
+    pub stamp: i64,
+}
+
+@packet(0x03)
+@since(4)
+pub const Cookie = struct {
+    @wire(.Bytes, max = 8) pub data: []u8,
+}
+
+pub const ServerIn = enum {
+    Hello(Hello),
+    Ping(Ping),
+    Cookie(Cookie),
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+const SKIP: [2]i64 = [0x01, 0x04]
+
+fn show(what: []u8, data: []u8, v: i64, w: dyn io.Writer) !void {
+    fmt("{}: ", what).write_to(w)?
+    match dispatch(MC, ServerIn, data, Ctx.at(v)) {
+        Ok(ServerIn.Hello(h)) => fmt(
+            "Hello {} level {} legacy {}\n",
+            h.name,
+            h.level ?? -1,
+            (h.legacy ?? 255) as i32,
+        ).write_to(w)?,
+        Ok(ServerIn.Ping(p)) => fmt("Ping {}\n", p.stamp).write_to(w)?,
+        Ok(ServerIn.Cookie(c)) => fmt("Cookie {} bytes\n", c.data.len).write_to(w)?,
+        Err(Error.UnknownId(f)) => {
+            if f.value == SKIP[0] or f.value == SKIP[1] {
+                fmt("skipped {}\n", f.value).write_to(w)?
+            } else {
+                fmt("{}\n", Error.UnknownId(f)).write_to(w)?
+            }
+        },
+        Err(e) => fmt("{}\n", e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    // The same packet at three versions: the versioned fields come and go.
+    let h = Hello { name: "ann", level: Some(7), legacy: Some(1) }
+    for v in [2i64, 4, 6] {
+        out.clear()
+        encode_packet(MC, Hello, &h, out, Ctx.at(v))?
+        fmt("hello v{}: ", v).write_to(w)?
+        hex(out.as_slice(), w)?
+        fmt("\n").write_to(w)?
+        show("  back", out.as_slice(), v, w)?
+    }
+    out.clear()
+    match encode_packet(
+        MC,
+        Hello,
+        &Hello { name: "ann", level: None, legacy: None },
+        out,
+        Ctx.at(6),
+    ) {
+        Ok(_) => fmt("missing: encoded?\n").write_to(w)?,
+        Err(e) => fmt("missing: {}\n", e).write_to(w)?,
+    }
+
+    match encode_packet(MC, Cookie, &Cookie { data: "ab" }, out, Ctx.at(3)) {
+        Ok(_) => fmt("cookie encode v3: encoded?\n").write_to(w)?,
+        Err(e) => fmt("cookie encode v3: {}\n", e).write_to(w)?,
+    }
+
+    // A dispatch enum value: its variant's packet with its id.
+    out.clear()
+    let msg = ServerIn.Ping(Ping { stamp: 258 })
+    encode_packet(MC, ServerIn, &msg, out, Ctx.LATEST)?
+    fmt("ping: ").write_to(w)?
+    hex(out.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    show("ping back", out.as_slice(), 9, w)?
+    show("cookie v4", "\x03\x02ab", 4, w)?
+    show("cookie v3", "\x03\x02ab", 3, w)?
+    show("skip 1", "\x01", 9, w)?
+    show("skip 4", "\x04\x00", 9, w)?
+    show("unknown 9", "\x09", 9, w)?
+    show("no id", "", 9, w)?
+    show("trailing", "\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00", 9, w)?
+    show("cut", "\x02\x00\x00", 9, w)?
+    show("cookie over max", "\x03\x09abcdefghi", 9, w)?
+    Ok()
+}

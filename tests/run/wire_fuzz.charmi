@@ -1,0 +1,238 @@
+// Phase 11q unit 4 (D-1767): bounded fuzz of the unit 4 decoders on hostile input.  A dispatch enum whose packets
+// use every unit 4 form (a custom codec, a plain enum as a varint and as a fixed byte, a presence-bool optional,
+// `[N]T`, a `.Sub` sub-message, a versioned field, a capped varint) gets 4,000 random inputs and 4,000 mutated
+// valid packets (at most 48 bytes each): no panic, and every input that decodes re-encodes to exactly itself (the
+// protocol is canonical: LEB128 `Reject`, strict bools); every truncation of a valid packet is an error.  Then
+// 2,000 random byte streams go through `next_frame`: no panic, each frame is within the limits, and the position
+// only moves forward.  Decode allocates nothing (it takes no allocator).
+// expect-output:
+// random: 4000 inputs, 3 decoded, no panic, re-encode exact: true
+// mutated: 4000 packets, 1818 still decode, no panic, re-encode exact: true
+// every truncation an error: true
+// frames: 2000 streams, 2017 bodies, limits and positions hold: true
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 16
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(2), min: 1, max: 20 }
+
+// Two bytes, the second must be below 100.
+pub const Pair = struct {
+    pub a: u8,
+    pub b: u8,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Pair {
+        let a = r.byte("a", data)?
+        let at = r.pos
+        let b = r.byte("b", data)?
+        if b >= 100 { return Err(invalid(at, b as i64)) }
+        Ok(Pair { a: a, b: b })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.byte(self.a)?
+        out.byte(self.b)
+    }
+}
+
+@wire(.Varint)
+pub const Color = enum { Red, Green, Blue }
+
+pub const Level = enum(u8) { Low = 1, High = 9 }
+
+pub const Inner = struct {
+    @wire(.Zigzag) pub d: i32,
+    @wire(.Str, max = 4, unit = .Utf16) pub s: []u8,
+}
+
+@packet(0x00)
+pub const One = struct {
+    pub p: Pair,
+    pub c: Color,
+    pub l: Level,
+    pub o: ?Pair,
+}
+
+@packet(0x01)
+pub const Two = struct {
+    pub corners: [2]Pair,
+    @wire(.Sub, max = 12) pub inner: Inner,
+    @since(3) @wire(.Varint, max_bytes = 2) pub v: ?i32,
+}
+
+@packet(0x7f)
+pub const Three = struct {
+    @wire(.Bytes, max = 6, prefix = .U8) pub b: []u8,
+    @wire(.Rest) pub rest: []u8,
+}
+
+pub const Any = enum { One(One), Two(Two), Three(Three) }
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+// xorshift64: a seeded, deterministic stream.
+fn next(s: &mut u64) u64 {
+    var x = *s
+    x = x ^ x.shl_wrapping(13)
+    x = x ^ x.shr_wrapping(7)
+    x = x ^ x.shl_wrapping(17)
+    *s = x
+    x
+}
+
+// `data` decodes without a panic; when it decodes (counted in `oks`), it re-encodes to exactly itself.
+fn exact(data: []u8, out: &mut Out, oks: &mut u32) bool {
+    match dispatch(P, Any, data, Ctx.at(3)) {
+        Ok(m) => {
+            *oks = *oks +% 1
+            out.clear()
+            match encode_packet(P, Any, &m, out, Ctx.at(3)) {
+                Ok(_) => out.as_slice() == data,
+                Err(_) => false,
+            }
+        },
+        Err(_) => true,
+    }
+}
+
+fn pair(seed: &mut u64) Pair {
+    Pair { a: next(seed).truncate(u8), b: (next(seed) % 100).truncate(u8) }
+}
+
+fn random_packet(seed: &mut u64) Any {
+    let strs: [4][]u8 = ["", "ab", "é😀", "wxyz"]
+    let k = next(seed) % 3
+    if k == 0 {
+        let colors: [3]Color = [.Red, .Green, .Blue]
+        return Any.One(One {
+            p: pair(seed),
+            c: colors[(next(seed) % 3) as usize],
+            l: if next(seed) % 2 == 0 { .Low } else { .High },
+            o: if next(seed) % 2 == 0 { None } else { Some(pair(seed)) },
+        })
+    }
+    if k == 1 {
+        return Any.Two(Two {
+            corners: [pair(seed), pair(seed)],
+            inner: Inner {
+                d: next(seed).truncate(i32) >> (next(seed) % 32).truncate(u32),
+                s: strs[(next(seed) % 4) as usize],
+            },
+            v: Some((next(seed) % 16384).truncate(i32)),
+        })
+    }
+    Any.Three(Three { b: strs[(next(seed) % 4) as usize], rest: strs[(next(seed) % 4) as usize] })
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    var seed: u64 = 0x9e3779b97f4a7c15
+    var buf: [48]u8 = [0u8] ** 48
+    var all = true
+    var oks: u32 = 0
+    var i: u32 = 0
+    while i < 4000 {
+        i = i +% 1
+        let n = (next(&mut seed) % 49) as usize
+        for k in 0..48usize { buf[k] = next(&mut seed).truncate(u8) }
+        // Half the inputs are short runs of small bytes (plausible ids, enums, bools and lengths).
+        var len = n
+        if i % 2 == 0 {
+            for k in 0..48usize { buf[k] = (next(&mut seed) % 10).truncate(u8) }
+            len = 3 +% (next(&mut seed) % 7) as usize
+        }
+        buf[0] = (next(&mut seed) % 3).truncate(u8)
+        let data = buf.slice(0, len) ?? ""
+        if not exact(data, out, &mut oks) { all = false }
+    }
+    fmt("random: 4000 inputs, {} decoded, no panic, re-encode exact: {}\n", oks, all).write_to(w)?
+
+    var good: [48]u8 = [0u8] ** 48
+    var mutated = true
+    var truncated = true
+    oks = 0
+    i = 0
+    while i < 4000 {
+        i = i +% 1
+        let m = random_packet(&mut seed)
+        out.clear()
+        encode_packet(P, Any, &m, out, Ctx.at(3))?
+        let len = out.as_slice().len
+        if len > 48 {
+            fmt("packet over 48 bytes\n").write_to(w)?
+            return Ok()
+        }
+        for k in 0..len { good[k] = *(out.as_slice().get(k) ?? &0) }
+        // Every truncation of a valid packet is an error (`Three` ends in `.Rest`: any cut after its `b` decodes).
+        if i % 10 == 0 and good[0] != 0x7f {
+            for cut in 0..len {
+                match dispatch(P, Any, good.slice(0, cut) ?? "", Ctx.at(3)) {
+                    Ok(_) => { truncated = false },
+                    Err(_) => {},
+                }
+            }
+        }
+        let pos = (next(&mut seed) % (len as u64).max(1)) as usize
+        if pos < 48 { good[pos] = next(&mut seed).truncate(u8) }
+        if not exact(good.slice(0, len) ?? "", out, &mut oks) { mutated = false }
+    }
+    fmt(
+        "mutated: 4000 packets, {} still decode, no panic, re-encode exact: {}\n",
+        oks,
+        mutated,
+    ).write_to(w)?
+    fmt("every truncation an error: {}\n", truncated).write_to(w)?
+
+    // Frames: random streams.
+    var frames_ok = true
+    var bodies: u32 = 0
+    i = 0
+    while i < 2000 {
+        i = i +% 1
+        let n = (next(&mut seed) % 49) as usize
+        for k in 0..48usize { buf[k] = (next(&mut seed) % 24).truncate(u8) }
+        if i % 4 == 0 { buf[0] = next(&mut seed).truncate(u8) }
+        let data = buf.slice(0, n) ?? ""
+        var r = In { pos: 0 }
+        loop {
+            let before = r.pos
+            match next_frame(P, FRAME, data, &mut r) {
+                Ok(Some(body)) => {
+                    bodies = bodies +% 1
+                    if body.len < 1 or body.len > 20 or r.pos <= before { frames_ok = false }
+                },
+                Ok(None) => {
+                    if r.pos != before { frames_ok = false }
+                    break
+                },
+                Err(_) => {
+                    if r.pos != before { frames_ok = false }
+                    break
+                },
+            }
+        }
+    }
+    fmt(
+        "frames: 2000 streams, {} bodies, limits and positions hold: {}\n",
+        bodies,
+        frames_ok,
+    ).write_to(w)?
+    Ok()
+}
