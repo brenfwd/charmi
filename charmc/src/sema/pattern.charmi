@@ -29,6 +29,7 @@ import sema.coerce
 import sema.constrained
 import sema.consts
 import sema.control.ForMode
+import sema.core
 import sema.core.ERR
 import sema.core.is_err
 import sema.expr
@@ -48,6 +49,7 @@ import std.mem
 import types
 import types.Bound
 import types.Ty
+import types.Types
 
 const PAT_DEPTH: u32 = 512
 
@@ -617,13 +619,87 @@ pub fn check_lit_pat(ck: &mut Checker, l: ast.LitPat, sp: Span, ty: TypeId) Abor
             ps.error(ck, "T016", m, sp, lb, Some(h))?
             ps.wild(ck, sp, ERR)
         },
-        _ => {
-            let m = ck.ds.text("string literal patterns are not supported yet")?
-            let lb = ck.ds.text("not supported yet")?
-            ps.error(ck, "T015", m, sp, lb, None)?
-            ps.wild(ck, sp, ERR)
-        },
+        Kind.StrLit(s) => str_pattern(ck, s, sp, ty),
+        _ => Err(Abort.Internal),
     }
+}
+
+/// `[]u8`, `[]mut u8`, `[N]u8` or `&[N]u8`: what a string pattern matches.
+fn is_byte_sequence(ts: &Types, ty: TypeId) bool {
+    match ts.kind(ty) {
+        Ty.Slice(s) => s.to == types.U8,
+        Ty.Array(a) => a.elem == types.U8,
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(a) => a.elem == types.U8,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `"text"` as a pattern (D-1680): byte equality with a byte-sequence
+/// scrutinee; T016 for any other type.
+fn str_pattern(ck: &mut Checker, s: ast.StrLit, sp: Span, ty: TypeId) Abort!PatId {
+    if is_err(ty) { return ps.wild(ck, sp, ERR) }
+    if not is_byte_sequence(&ck.ts, ty) { return str_pattern_mismatch(ck, sp, ty) }
+    let value = expr.copy_ast_text(ck, s.value)?
+    var bytes = List(u8).init(ck.alloc)
+    defer bytes.deinit()
+    oom(bytes.extend_from_slice(ck.ds.get_text(value)))?
+    let key = ck.ast().intern(bytes.as_slice())?.i
+    let lit_ty = core.str_lit_type(ck.ts(), bytes.len() as u64)?
+    let e = ck.hir().add_expr(lit_ty, sp, hir.HExprKind.StrLit(hir.HStrLit {
+            value: value,
+            origin: diagnostics.EMPTY,
+            shared: hir.NO_TEXTS
+        }))?
+    ps.add_pat(ck, sp, ty, HPatKind.Str(hir.HPatStr { value: e, key: key }))
+}
+
+/// `Str` of `std.str.Str`.
+fn last_segment(path: []u8) []u8 {
+    var start: usize = 0
+    var i: usize = 0
+    while i < path.len {
+        if path.get(i) is Some(b) and *b == b'.' { start = i +% 1 }
+        i = i +% 1
+    }
+    path.slice(start, path.len) ?? path
+}
+
+/// T016: "a string pattern needs a `[]u8`, `[N]u8` or `&[N]u8`, found `T`",
+/// with the conversion for `Str` and `String`.
+fn str_pattern_mismatch(ck: &mut Checker, sp: Span, ty: TypeId) Abort!PatId {
+    state.say(ck, "a string pattern needs a `[]u8`, `[N]u8` or `&[N]u8` to match, found `")?
+    state.say_ty(ck, ty)?
+    state.say(ck, "`")?
+    let m = state.take(ck)?
+    let lb = ck.ds().text("this string pattern")?
+    // `Str`, `String`, or a reference to one
+    let base = match ck.ts.kind(ty) {
+        Ty.Ref(r) => r.to,
+        _ => ty,
+    }
+    let named = if ck.ts.kind(base) is Ty.Struct(_) {
+        last_segment(ck.ts.nominal_name(base))
+    } else {
+        ""
+    }
+    let help = if named == "Str" {
+        Some(ck.ds().text("match on the bytes: `match s.bytes() { \"..\" => .., _ => .. }`")?)
+    } else if named == "String" {
+        Some(ck.ds().text("match on the bytes: `match s.as_bytes() { \"..\" => .., _ => .. }`")?)
+    } else {
+        Some(
+            ck
+                .ds()
+                .text(
+                    "string patterns match byte slices and arrays; compare other values with `==` in an `if`",
+                )?,
+        )
+    }
+    ps.error(ck, "T016", m, sp, lb, help)?
+    ps.wild(ck, sp, ERR)
 }
 
 /// `let (a, b) = t` (D-059): the arity must match (T016).

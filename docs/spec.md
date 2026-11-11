@@ -185,6 +185,31 @@ let Opened.Ok(c) = open(path) else |other| { other.close()  return }
 - The value of a `let .. else` may itself be an `if` with an `else`: `let Some(x) = if c { a } else { b } else {
   return }` (the first `else` belongs to the `if`).
 
+### String patterns
+
+A string literal is a pattern for a scrutinee of type `[]u8`, `[]mut u8`, `[N]u8` or `&[N]u8`, at any depth and with
+`|` alternatives (decisions D-1680, D-1681):
+
+```
+fn command(arg: []u8) Cmd {
+    match arg {
+        "help" | "-h" | "--help" => Cmd.Help,
+        "run" => Cmd.Run,
+        _ => Cmd.Unknown,
+    }
+}
+
+if flag is "-v" | "--verbose" { verbose = true }
+```
+
+- It matches by byte equality: the lengths, then the bytes (no Unicode normalisation or case folding); `""` matches
+  the empty slice.  Arms are tried in order, as for integer literals.
+- Strings cannot all be listed, so a `match` on a byte sequence needs a final `_` arm (T022, "add `_ => ..`"); a
+  literal that an earlier arm already matches is T023.
+- Any other scrutinee type is T016.  `std.str.Str` and `String` are structs and are matched through their bytes:
+  `match s.bytes() { .. }`, `match s.as_bytes() { .. }`.
+- Patterns work in comptime code like any other (`const P: u32 = prec("*")` with `prec` a `match` on its argument).
+
 ## 3. Type system
 
 Every type has a **kind**: `free` (may be copied and discarded implicitly) or `linear` (must be consumed exactly once). Kind is computed, never guessed: a type is linear if it is declared `linear` or contains any linear component.
@@ -1415,7 +1440,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [ ] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
 - [ ] 11g. `?` on an option in an `E!T` function through `@from(None)`.
 - [ ] 11h. `==` on payload-free enums, `?T`, slices and arrays; explicit enum discriminants.
-- [ ] 11i. String-literal patterns.
+- [ ] 11i. String-literal patterns (phase A: the feature, D-1680, D-1681; phase B: migration).
 - [ ] 11j. `pub mut` fields: write access to a linear struct's fields from other modules, granted per field.
 - [ ] 11k. `distinct` numeric types with opt-in operator sets.
 - [ ] 11l. Typed ids: distinct ids with a niche (`?Id` in 4 bytes), `Arena(T, Id)`.
