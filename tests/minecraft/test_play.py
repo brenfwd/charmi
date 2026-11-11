@@ -84,7 +84,8 @@ class JoinTest(unittest.TestCase):
             self.assertEqual(lp["view_distance"], 2)
             self.assertEqual(lp["hashed_seed"], 0)
             # every chunk in view: 24 sections, the flat world, plains
-            p.drain(0.3)
+            p.wait_for(lambda: len(p.chunks) >= 25)
+            p.sync()
             self.assertEqual(len(p.chunks), 25)
             self.assertEqual(set(p.chunks), {(x, z) for x in range(-2, 3) for z in range(-2, 3)})
             for ch in p.chunks.values():
@@ -115,7 +116,8 @@ class JoinTest(unittest.TestCase):
     def test_view_distance_is_the_smaller(self):
         with _build.Server("--view-distance", "2") as s:
             p = join(s.port, "Far", view=32)
-            p.drain(0.4)
+            p.wait_for(lambda: len(p.chunks) >= 25)
+            p.sync()
             self.assertEqual(p.login_play["view_distance"], 2)
             self.assertEqual(len(p.chunks), 25)
             p.close()
@@ -135,7 +137,7 @@ class JoinTest(unittest.TestCase):
             with self.assertRaises(Disconnected) as cm:
                 a.until("never", timeout=3)
             self.assertEqual(cm.exception.reason, "You logged in from another location")
-            b.drain(0.2)
+            b.sync()
             a.close()
             b.close()
             _build.check_clean_exit(self, s.stop())
@@ -164,7 +166,8 @@ class EncryptedJoinTest(unittest.TestCase):
                 p = join(s.port, "Notch", join=lambda h: fake.join("Notch", h))
                 self.assertTrue(p.res.encrypted)
                 self.assertEqual(p.uuid.hex(), "069a79f444e94726a5befca90e38aaf5")
-                p.drain(0.5)
+                p.wait_for(lambda: len(p.chunks) >= 25)
+                p.sync()
                 self.assertEqual(len(p.chunks), 25)
                 p.close()
                 _build.check_clean_exit(self, s.stop())
@@ -178,7 +181,7 @@ class MultiplayerTest(unittest.TestCase):
             a = join(s.port, "Ann")
             b = join(s.port, "Bob")
             # Ann sees Bob: Player Info Update first, then Spawn Entity
-            got = a.drain(0.5)
+            got = a.collect_until("spawn_entity")
             names = [n for n, _ in got]
             self.assertIn("spawn_entity", names, names)
             spawn = [pl for n, pl in got if n == "spawn_entity"][0]
@@ -189,20 +192,18 @@ class MultiplayerTest(unittest.TestCase):
             infos = [i for i, (n, pl) in enumerate(got) if n == "player_info" and b.uuid in pl]
             self.assertTrue(infos)
             self.assertLess(infos[0], names.index("spawn_entity"))
-            got_b = b.drain(0.3)
+            got_b = b.collect_until("spawn_entity") + b.sync()
             ann_spawns = [pl for n, pl in got_b if n == "spawn_entity"]
             self.assertEqual(len(ann_spawns), 1)
             self.assertIn(b.joined.count("player_info") + [n for n, _ in got_b].count("player_info"), (2, 3, 4))
             # Bob moves 1 block: a relative move; 20 blocks: a teleport
             b.move(9.5, -60.0, 8.5)
-            moves = [pl for n, pl in a.drain(0.3) if n in ("rel_entity_move", "entity_move_look")]
-            self.assertTrue(moves)
+            moves = [a.until(("rel_entity_move", "entity_move_look"))[1]]
             self.assertEqual(entity_of(moves[0]), bob_entity)
             dx, = struct.unpack(">h", moves[0][varint_len(moves[0]):][:2])
             self.assertEqual(dx, 4096)
             b.move(29.5, -60.0, 8.5)
-            tps = [pl for n, pl in a.drain(0.3) if n == "entity_teleport"]
-            self.assertTrue(tps)
+            tps = [a.until("entity_teleport")[1]]
             x, = struct.unpack(">d", tps[0][varint_len(tps[0]):][:8])
             self.assertEqual(x, 29.5)
             # chat reaches both as a System Chat Message
@@ -245,8 +246,8 @@ class MultiplayerTest(unittest.TestCase):
         with _build.Server("--view-distance", "2") as s:
             a = join(s.port, "Near")
             b = join(s.port, "Away")
-            a.drain(0.3)
-            b.drain(0.1)
+            a.until("spawn_entity")  # Away, at the join
+            b.sync()
             # Away walks 4 chunks off (in steps under 100 blocks): Near
             # removes it, then sees it again on the way back
             for x in (24.5, 40.5, 56.5, 72.5):
@@ -268,7 +269,7 @@ class BlocksTest(unittest.TestCase):
     def test_acknowledgements_and_the_held_slot(self):
         with _build.Server() as s:
             p = join(s.port, "Builder")
-            p.drain(0.2)
+            p.sync()
             # place dirt (slot 2) on top of the grass at (5, -61, 5): face 1 (+y)
             p.send("held_item_slot", struct.pack(">h", 2))
             place = lambda x, y, z, face, seq: p.send(  # noqa: E731
@@ -291,14 +292,14 @@ class BlocksTest(unittest.TestCase):
             # slot 0 is stone; a place out of reach is acknowledged and not done
             p.send("held_item_slot", struct.pack(">h", 0))
             place(40, -61, 5, 1, 3)
-            got = p.drain(0.3)
+            got = p.sync()
             names = [n for n, _ in got]
             self.assertNotIn("block_change", names)
             acks = [mcclient.read_varint(pl, 0)[0] for n, pl in got if n == "acknowledge_player_digging"]
             self.assertEqual(acks, [3])
             # a place on an occupied block is acknowledged and not done
             place(5, -61, 5, 0, 4)  # below the grass is dirt
-            got = p.drain(0.3)
+            got = p.sync()
             self.assertNotIn("block_change", [n for n, _ in got])
             # digging below the world is acknowledged only
             p.send("block_dig", varint(0) + mcclient.position(5, -65, 5) + b"\x01" + varint(5))
@@ -311,7 +312,7 @@ class BlocksTest(unittest.TestCase):
             # creative slots are ignored (no decode of item components)
             p.send("set_creative_slot", struct.pack(">h", 36) + varint(1) + varint(STONE) + varint(1) + varint(0)
                    + b"\x00\x00")
-            p.drain(0.1)
+            p.sync()
             p.close()
             _build.check_clean_exit(self, s.stop())
 
@@ -328,7 +329,8 @@ class RulesTest(unittest.TestCase):
                 p.until("never", timeout=8)
             self.assertEqual(cm.exception.reason, "Timed out")
             ok = join(s.port, "Awake")
-            ok.drain(1.0)  # answers its keep-alives: still in
+            ok.until("keep_alive")  # answers its keep-alives (handle): still in
+            ok.until("keep_alive")
             ok.chat("still here")
             n, pl = ok.until("system_chat", timeout=2)
             p.close()
@@ -338,12 +340,12 @@ class RulesTest(unittest.TestCase):
     def test_bad_moves(self):
         with _build.Server() as s:
             p = join(s.port, "Mover")
-            p.drain(0.2)
+            p.sync()
             # over 100 blocks: teleported back to where it was
             before = p.teleports
             p.move(500.0, -60.0, 8.5)
             p.until("position", timeout=2)
-            p.drain(0.2)
+            p.sync()
             self.assertEqual(p.pos, (8.5, -60.0, 8.5))
             self.assertEqual(p.teleports, before + 1)
             # NaN kicks
@@ -357,10 +359,12 @@ class RulesTest(unittest.TestCase):
     def test_crossing_a_chunk_border(self):
         with _build.Server() as s:
             p = join(s.port, "Walker")
-            p.drain(0.3)
+            p.wait_for(lambda: len(p.chunks) >= 25)
+            p.sync()
             self.assertEqual(len(p.chunks), 25)
             p.move(24.5, -60.0, 8.5)  # chunk (1, 0)
-            got = p.drain(0.4)
+            want = {(x, z) for x in range(-1, 4) for z in range(-2, 3)}
+            got = p.wait_for(lambda: set(p.chunks) == want) + p.sync()
             names = [n for n, _ in got]
             self.assertIn("update_view_position", names)
             self.assertEqual(names.count("unload_chunk"), 5)
@@ -380,7 +384,7 @@ class BackpressureTest(unittest.TestCase):
             # Slow stops reading and walks back and forth 90 blocks: each
             # step asks for a whole view of new chunks (16 per tick)
             slow.c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-            fast.drain(0.2)
+            fast.sync()
             kicked = False
             x = 8.5
             for _ in range(400):  # steps; each asks for a view of new chunks
@@ -391,10 +395,8 @@ class BackpressureTest(unittest.TestCase):
                 except OSError:
                     kicked = True
                     break
-                # the other player's chat still arrives (until() fails the test if it never does)
-                fast.chat("ping")
-                fast.until("system_chat", timeout=2)
-                if any(n == "player_remove" for n, _ in fast.drain(0.05)):
+                # the other player's chat still arrives (sync() fails the test if it never does)
+                if any(n == "player_remove" for n, _ in fast.sync()):
                     kicked = True
                     break
             self.assertTrue(kicked, "the slow player was never kicked")
