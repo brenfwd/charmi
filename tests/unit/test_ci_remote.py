@@ -76,6 +76,35 @@ class RemoteStageTests(unittest.TestCase):
                 self.assertIn("did not run it", files[f"{name}.where"])
 
 
+class UnreachableRemoteTests(unittest.TestCase):
+    def test_an_unreachable_host_runs_the_stage_here(self) -> None:
+        # tools/ci_remote.sh against a host ssh cannot reach (a lent Mac taken back): the driver ends at once with
+        # `done` and a failed status, and the stage then runs here instead of failing or stopping the run.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.mkdir(bindir)
+            fake_ssh = os.path.join(bindir, "ssh")
+            with open(fake_ssh, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'ssh: connect to host mac port 22: No route to host' >&2\nexit 255\n")
+            os.chmod(fake_ssh, 0o755)
+            logs = os.path.join(tmp, "logs")
+            os.mkdir(logs)
+            env = {**os.environ, "PATH": bindir + os.pathsep + os.environ["PATH"]}
+            driver = subprocess.run(["sh", os.path.join(ROOT, "tools", "ci_remote.sh"), "mac", "performance",
+                                     os.path.join(logs, "remote")], capture_output=True, text=True, timeout=60,
+                                    env=env)
+            self.assertEqual(driver.returncode, 0, driver.stderr)
+            self.assertTrue(os.path.exists(os.path.join(logs, "remote", "done")))
+            with open(os.path.join(logs, "remote", "status"), encoding="utf-8") as f:
+                self.assertIn("failed: cannot reach mac (ssh: connect to host mac", f.read())
+            script = (ci_function("remote_stage") + f'logs={logs}; remote_host=mac; CHARMI_CI_REMOTE_TIMEOUT=10\n'
+                      'remote_stage performance "performance (serial)" sh -c "echo ran here; exit 0"\n')
+            p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0)
+            self.assertIn("did not run this stage (failed: cannot reach mac", p.stdout)
+            self.assertIn("ran here", p.stdout)
+
+
 class RemoteOptionTests(unittest.TestCase):
     def test_option_and_variable(self) -> None:
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
