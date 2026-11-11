@@ -8,7 +8,7 @@
 #
 # and exits 0 only when stage 2 and stage 3 are byte-identical.
 #
-# Usage: scripts/bootstrap.sh [--level O0|O2|Os] [-g] [--keep] [--out DIR] [--stage1 PATH]
+# Usage: scripts/bootstrap.sh [--level O0|O2|Os] [-g] [--keep] [--out DIR] [--stage1 PATH] [--stage2-only]
 #   --level   the level of stages 2 and 3 (default O2, the release build);
 #             stage 1 is 8b's cached build (normally -O0), whose level does
 #             not matter: a deterministic charmc's output cannot depend on it.
@@ -17,6 +17,9 @@
 #             are always kept (they are the evidence).
 #   --out     the output directory (default build/bootstrap).
 #   --stage1  start from this charmc instead of building stage 1.
+#   --stage2-only  build stage 2 and stop (exit 0 when it built): `./ci.sh
+#             --bootstrap --affected` then compares it with the chain's HEAD
+#             charmc, which implies stage 3 (D-1479).
 #
 # Every stage runs as ${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q
 # -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --} timeout T ...
@@ -34,6 +37,7 @@ debug=""
 keep=""
 out=build/bootstrap
 stage1=""
+stage2_only=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --level)
@@ -50,7 +54,8 @@ while [ $# -gt 0 ]; do
     --out=*) out=${1#--out=} ;;
     --stage1) shift; stage1=${1:-}; [ -n "$stage1" ] || { echo "bootstrap: --stage1 needs a path" >&2; exit 2; } ;;
     --stage1=*) stage1=${1#--stage1=} ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --stage2-only) stage2_only=1 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "bootstrap: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -100,7 +105,7 @@ run() {
 # charmc/ or std/ changed), with the caller's environment (uv).
 if [ -z "$stage1" ]; then
     s1log=$out/stage1.log
-    if ! (LC_ALL=C TZ=UTC; export LC_ALL TZ; run stage1 600 uv run python tests/charmc/build.py) > "$s1log" 2>&1; then
+    if ! (LC_ALL=C TZ=UTC; export LC_ALL TZ; run stage1 "$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(600 * s) }')" uv run python tests/charmc/build.py) > "$s1log" 2>&1; then
         cat "$s1log" >&2
         exit 1
     fi
@@ -129,6 +134,8 @@ if [ -z "${CHARMI_BOOTSTRAP_LINK+x}" ]; then
     echo "LLVM: $(uv run python tools/llvm_config.py --version 2>/dev/null)" >> "$report"
 fi
 case $level in O0) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-1800} ;; *) limit=${CHARMI_BOOTSTRAP_TIMEOUT:-3600} ;; esac
+# a hang guard: CHARMI_TIMEOUT_SCALE (D-1478) scales the default
+[ -n "${CHARMI_BOOTSTRAP_TIMEOUT:-}" ] || limit=$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$limit" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }')
 
 # -g: the checkout's path is mapped away, so that a moved checkout gives the
 # same debug info (D-1364; charmc's --debug-prefix-map, longest prefix wins).
@@ -153,6 +160,10 @@ stage() {
 }
 
 stage 2 "$stage1" || exit 1
+if [ -n "$stage2_only" ]; then
+    echo "bootstrap: stage 2 built (--stage2-only: no stage 3)" | tee -a "$report"
+    exit 0
+fi
 stage 3 "$out/stage2/charmc" || exit 1
 
 # No .note.gnu.build-id (charmc/charmi.toml link_args, D-1363).

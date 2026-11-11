@@ -64,7 +64,7 @@ from concurrent.futures import ThreadPoolExecutor
 pass
 import targets
 from tests import compiler, jobserver
-from tests.procs import corpus_slice, corpus_wide, each_result, workers
+from tests.procs import corpus_slice, corpus_wide, each_result, scaled, workers
 from tests.run_tests import parse_expectations
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -789,7 +789,7 @@ class StdTests(unittest.TestCase):
             t = "aarch64-apple-darwin"
             stub = stub_crypto(tmp, t)
             r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
-                        {"CC": zig_cc(t)}, timeout=1200)
+                        {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
 
@@ -801,7 +801,7 @@ class StdTests(unittest.TestCase):
             t = "aarch64-unknown-linux-gnu"
             stub = stub_crypto(tmp, t)
             r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
-                        {"CC": zig_cc(t)}, timeout=1200)
+                        {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
 
@@ -814,7 +814,7 @@ class StdTests(unittest.TestCase):
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
             self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
-        r = charmi0(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=1800)
+        r = charmi0(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertRegex(r.stdout, r"test result: ok\. (\d+) passed")
         self.assertNotIn("skipping the OpenSSL-backed modules", r.stderr)
@@ -946,9 +946,9 @@ def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
     env["CC"] = cc
     try:
         b = subprocess.run(compiler.command() + args, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, timeout=scaled(600))
     except subprocess.TimeoutExpired:
-        return 1, "timed out after 600 s\n"
+        return 1, f"timed out after {scaled(600):.0f} s\n"
     return b.returncode, b.stdout + b.stderr
 
 
@@ -983,7 +983,7 @@ def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, st
         for k, c in enumerate(exp.c_sources):
             obj = os.path.join(tmp, f"c{k}.o")
             p = subprocess.run(cc.split() + ["-c", "-fPIC"] + inc + [os.path.join(os.path.dirname(path), c), "-o", obj],
-                               capture_output=True, text=True, timeout=300)
+                               capture_output=True, text=True, timeout=scaled(300))
             if p.returncode != 0:
                 return ("build", "c-source: " + p.stdout + p.stderr)
             args.append("--link-arg=" + obj)
@@ -999,7 +999,7 @@ def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, st
             env[k2] = v2
         try:
             p = subprocess.run(run_argv(triple, exe) + exp.run_args, input=exp.stdin if exp.stdin is not None else "",
-                               capture_output=True, text=True, timeout=120, env=env, cwd=tmp)
+                               capture_output=True, text=True, timeout=scaled(120), env=env, cwd=tmp)
         except subprocess.TimeoutExpired:
             return ("run", "timed out")
         want_out = exp.output if exp.output is not None else p.stdout
@@ -1034,10 +1034,38 @@ class CorpusTests(unittest.TestCase):
                 items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), True))
             items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False))
         self.assertGreater(len(items), 400)
+        items = oracle_filter(items)
+        record = os.environ.get("CHARMI_IRHASH_RECORD", "")  # a master run's results (tools/irhash.py publish)
         for item, get in cross_results(items):
             with self.subTest(program=os.path.relpath(item[0], REPO), triple=item[1]):
                 status, detail = get()
+                if record != "":
+                    with open(record, "a", encoding="utf-8") as f:
+                        f.write(f"{os.path.relpath(item[0], REPO)}\t{item[1]}\t{status}\n")
                 self.assertEqual(status, "ok", detail)
+
+
+def oracle_filter(items: list[tuple[str, str, str, bool]]) -> list[tuple[str, str, str, bool]]:
+    """``items`` without those the IR-hash oracle (tools/irhash.py, D-1479) skips: with
+    ``CHARMI_IRHASH_MASTER`` (a master run's published keys and results) and ``CHARMI_IRHASH_KEYS`` (this
+    tree's keys, which ./ci.sh --affected computes beside the stages), the items master passed whose program
+    has the same key here."""
+    master, keys = os.environ.get("CHARMI_IRHASH_MASTER", ""), os.environ.get("CHARMI_IRHASH_KEYS", "")
+    if master == "" or keys == "":
+        return items
+    import irhash
+    scale = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
+    mine = irhash.wait_for(keys, 1800 * scale)
+    if mine is None:
+        print("cross: no IR keys (tools/irhash.py keys failed or timed out): every item runs", file=sys.stderr)
+        return items
+    skips = irhash.cross_skips(irhash.read_json(master), mine)
+    kept = [it for it in items if (os.path.relpath(it[0], REPO), it[1]) not in skips]
+    print(f"cross: {len(items) - len(kept)} of {len(items)} items skipped: their IR is unchanged since master "
+          f"passed them ({os.path.basename(master)}; tools/irhash.py)", file=sys.stderr)
+    if len(kept) == 0:
+        print("CI-SKIP: IR unchanged vs master", file=sys.stderr)
+    return kept
 
 
 def cross_results(items: list[tuple[str, str, str, bool]]):
@@ -1048,7 +1076,9 @@ def cross_results(items: list[tuple[str, str, str, bool]]):
     items = corpus_slice(items)
 
     def one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
-        with jobserver.token(low=True):  # ./ci.sh's job server (tests/jobserver.py)
+        # ./ci.sh's job server (tests/jobserver.py), at the same priority as the test shards: the cross
+        # stage was the full tier's tail when it took only the tokens nobody waited for (D-1479)
+        with jobserver.token():
             return cross_one(item)
 
     with jobserver.lend(), ThreadPoolExecutor(max_workers=max(1, workers())) as pool:

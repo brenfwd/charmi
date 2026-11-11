@@ -46,7 +46,7 @@ def run(args: list[str], cwd: str, stdin: str | bytes | None = None, env_extra: 
         env.update(env_extra)
     data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
     p = subprocess.run([charmc(), "fmt"] + args, cwd=cwd, input=data, capture_output=True, env=env,
-                       timeout=timeout)
+                       timeout=timeout * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
     return subprocess.CompletedProcess(p.args, p.returncode, p.stdout.decode("utf-8", "replace"),
                                        p.stderr.decode("utf-8", "replace"))
 

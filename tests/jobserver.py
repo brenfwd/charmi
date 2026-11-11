@@ -146,3 +146,28 @@ def nested() -> None:
     if os.environ.get(HELD_ENV, "") == "1":
         os.environ.pop("CHARMI_JOBSERVER", None)
         os.environ.pop(HELD_ENV, None)
+
+
+def main(argv: list[str]) -> int:
+    """``python tests/jobserver.py N CMD...``: run CMD holding N tokens of ./ci.sh's job server (taken one
+    after another), e.g. one compile that needs the memory of N jobs; without the job server it only runs CMD."""
+    import subprocess
+    import sys
+    if len(argv) < 2 or not argv[0].isdigit():
+        print("usage: tests/jobserver.py N CMD...", file=sys.stderr)
+        return 2
+    n = int(argv[0])
+    held = 0
+    try:
+        for _ in range(n):
+            acquire()
+            held += 1
+        return subprocess.run(argv[1:]).returncode
+    finally:
+        for _ in range(held):
+            release()
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))

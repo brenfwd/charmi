@@ -111,10 +111,11 @@
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
 
-# The tier options (--quick, --charmc-only, --charmc-full, --bootstrap) are
-# taken from any position; every other argument passes through, in order, to
-# tests/run_tests.py (or, under --bootstrap, to scripts/bootstrap.sh).
-quick=""; charmc_only=""; charmc_full=""; bootstrap=""
+# The tier options (--quick, --charmc-only, --charmc-full, --bootstrap,
+# --affected [BASE]) are taken from any position; every other argument passes
+# through, in order, to tests/run_tests.py (or, under --bootstrap, to
+# scripts/bootstrap.sh).
+quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""
 n=$#
 while [ "$n" -gt 0 ]; do
     a=$1
@@ -125,9 +126,60 @@ while [ "$n" -gt 0 ]; do
         --charmc-only) charmc_only=1 ;;
         --charmc-full) charmc_full=1 ;;
         --bootstrap) bootstrap=1 ;;
+        --affected=*) affected=1; affected_base=${a#--affected=} ;;
+        --affected)
+            affected=1
+            # an optional BASE: the next argument when it names a commit
+            if [ "$n" -gt 0 ] && [ "${1#-}" = "$1" ] && git rev-parse -q --verify "$1^{commit}" > /dev/null 2>&1; then
+                affected_base=$1
+                shift
+                n=$((n - 1))
+            fi
+            ;;
         *) set -- "$@" "$a" ;;
     esac
 done
+
+# `--affected [BASE]` (decisions D-1479): the pre-push gate's tier.  The stages
+# a change can affect run; the others print `SKIP (not affected)` in the table.
+# tools/affected.py maps the changed paths (against BASE, default the
+# merge-base with origin/master; committed, uncommitted and untracked) to
+# stages, conservatively: a path it does not know, and any change to ci.sh,
+# tools/, scripts/ or the test harness, runs everything.  The cross and static
+# stages narrow further by the IR-hash oracle (tools/irhash.py): with the keys
+# of a post-push master run of BASE (or an ancestor) in
+# ${CHARMI_IRHASH_DIR:-~/.cache/charmi-ci/irhash}/<sha>.json, a cross item whose
+# program emits the same IR as when master passed it is not built again, and
+# the static stage is skipped when no program's IR changed; without them every
+# item runs.  `--bootstrap --affected` builds stage 2 (it must equal the chain's
+# HEAD charmc) and skips stage 3 and the stage-2 corpus, which that equality
+# and a deterministic charmc imply; it skips everything for a change that
+# cannot reach charmc's build.  The post-push master run
+# (tools/master_ci.sh) runs every tier in full on each new origin/master: what
+# a skipped stage would have caught is found there, after landing.
+affected_stages=""
+if [ -n "$affected" ]; then
+    if [ -n "$quick" ] || [ -n "$charmc_only" ]; then
+        echo "ci.sh: --affected goes with the full tier or --bootstrap, not --quick or --charmc-only" >&2
+        exit 2
+    fi
+    if [ -z "$affected_base" ]; then
+        affected_base=$(git merge-base HEAD origin/master 2>/dev/null) || {
+            echo "ci.sh --affected: no origin/master to diff against" >&2; exit 2; }
+    fi
+    affected_stages=$(python3 -I tools/affected.py --base "$affected_base" --explain 2> "${TMPDIR:-/tmp}/charmi-affected.$$") || \
+        affected_stages=$(python3 -I tools/affected.py corpus/unknown)
+    echo "ci.sh: AFFECTED TIER against $(git rev-parse --short "$affected_base" 2>/dev/null || echo "$affected_base"):" \
+        "${affected_stages:-no stage}"
+    sed -n '1,40p' "${TMPDIR:-/tmp}/charmi-affected.$$"
+    rm -f "${TMPDIR:-/tmp}/charmi-affected.$$"
+fi
+# want NAME: whether stage NAME runs (every stage, unless --affected left it out).
+want() {
+    [ -z "$affected" ] && return 0
+    case " $affected_stages " in *" $1 "*) return 0 ;; esac
+    return 1
+}
 
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
@@ -141,6 +193,15 @@ done
 # folded into `--charmc-full` itself: the two together exceed the 8G cap (D-1362).
 if [ -n "$bootstrap" ]; then
     t0=$(date +%s)
+    if [ -n "$affected" ] && ! want bootstrap && ! want bootstrap_full; then
+        echo "bootstrap: SKIP (not affected: nothing that builds charmc changed)"
+        exit 0
+    fi
+    stage2_only=""
+    if [ -n "$affected" ] && ! want bootstrap_full && [ -z "$charmc_full" ]; then
+        stage2_only=--stage2-only
+    fi
+    mkdir -p build
     # Stage 1 comes from the bootstrap chain (charmi0-seed-1's tree, then each
     # recorded link; D-1374): its HEAD charmc must equal stage 2.
     sh scripts/bootstrap_chain.sh > build/chain.log 2>&1
@@ -148,7 +209,7 @@ if [ -n "$bootstrap" ]; then
     cat build/chain.log
     head_cc=$(sed -n 's/^chain: HEAD charmc //p' build/chain.log)
     if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
-        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" "$@"
+        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
         if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
             echo "bootstrap: FAIL: the chain's HEAD charmc differs from stage 2"
@@ -158,7 +219,14 @@ if [ -n "$bootstrap" ]; then
         brc=1
     fi
     crc=1
-    if [ "$brc" -eq 0 ]; then
+    if [ "$brc" -eq 0 ] && [ -n "$stage2_only" ]; then
+        # stage 2 == the chain's HEAD charmc, so stage 3 (stage 2 building the same
+        # sources) is that build again, and the stage-2 corpus is the full tier's
+        # corpus stage, run with the same binary (D-1479); the master run does both.
+        echo "bootstrap: stage 2 == the chain's HEAD charmc; stage 3 and the stage-2 corpus: SKIP (implied;" \
+            "the post-push master run builds them)"
+        crc=0
+    elif [ "$brc" -eq 0 ]; then
         uv run python tests/charmc/bootstrap_corpus.py build/bootstrap/stage2/charmc
         crc=$?
     fi
@@ -318,6 +386,9 @@ if [ -z "$quick" ] && [ "$jobs" -gt 1 ]; then
     export CHARMI_JOBSERVER
 fi
 
+# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
+scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
+
 # fmt_check: `charmc fmt --check` over the formatted trees (phase 5.2,
 # D-311; charmc's formatter since D-1418, the charmc-only files included).
 FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc"
@@ -326,7 +397,7 @@ fmt_check() {
     # charmc-only tier, the charmc-build stage's once it has finished.
     if [ -z "${CHARMC:-}" ]; then
         waited=0
-        while [ ! -s "$logs/charmc_build.rc" ] && [ "$waited" -lt 3600 ]; do sleep 2; waited=$((waited + 2)); done
+        while [ ! -s "$logs/charmc_build.rc" ] && [ "$waited" -lt "$(scaled 3600)" ]; do sleep 2; waited=$((waited + 2)); done
         if [ "$(cat "$logs/charmc_build.rc" 2>/dev/null)" != "0" ]; then
             echo "fmt: FAIL: no charmc to format with (the charmc-build stage failed)"
             return 1
@@ -357,6 +428,21 @@ start() {
     fi
 }
 
+# maybe_start NAME LABEL COMMAND...: `start`, or, when --affected leaves the
+# stage out, a row `SKIP (not affected)` in the table.
+maybe_start() {
+    if want "$1"; then
+        start "$@"
+        return
+    fi
+    stages="$stages $1"
+    echo "$2" > "$logs/$1.label"
+    echo "not affected" > "$logs/$1.skip"
+    echo "SKIP (not affected by the change against $affected_base)" > "$logs/$1.log"
+    echo 0 > "$logs/$1.rc"
+    echo 0 > "$logs/$1.secs"
+}
+
 # charmc is the compiler (D-1374): HEAD's charmc, built through the bootstrap
 # chain (charmi0-seed-1's tree, then each recorded link; cached), before any
 # stage that compiles Charmi.  tests/run_tests.py and the std stages use it.
@@ -372,18 +458,73 @@ if [ -z "$charmc_only" ]; then
     echo "ci.sh: charmc from the bootstrap chain ($(($(date +%s) - t0_chain)) s): $CHARMC"
 fi
 
-# The charmc stages: started first (t=0) in the charmc-only and quick tiers,
-# where they run beside little else.  In the full tier they run after the
-# parallel stages, one after the other (M3b, D-1362): beside the corpus shards
-# their seed build of charmc (6.2 GB) does not fit the 8G cap.
-charmc_later=""
-if [ -n "$charmc_stages" ]; then
+
+# The IR-hash oracle (tools/irhash.py, D-1479).  Under --affected, with a
+# master run's published keys for BASE or an ancestor, this tree's keys are
+# computed beside the stages (one host -O0 compile per program, with job
+# tokens); the cross stage then builds only the items whose key changed (or
+# that master did not pass) and the static stage runs only when some
+# program's key changed.  CHARMI_IRHASH_PUBLISH=FILE (tools/master_ci.sh's
+# full run) computes the keys too and, at the end, writes them with this
+# run's cross and static results to FILE.
+irhash_master=""
+irhash_keys=""
+if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
+    if [ -n "$affected" ] && { want cross || want static; }; then
+        irhash_master=$(python3 -I tools/irhash.py find "$affected_base" 2>/dev/null)
+        if [ -n "$irhash_master" ]; then
+            echo "ci.sh: IR-hash oracle: master's keys $irhash_master"
+        else
+            echo "ci.sh: IR-hash oracle: no published master keys for $affected_base or its ancestors;" \
+                "the cross and static stages run in full"
+        fi
+    fi
+    if [ -n "$irhash_master" ] || [ -n "${CHARMI_IRHASH_PUBLISH:-}" ]; then
+        irhash_keys=$logs/irkeys.json
+        ( uv run python tools/irhash.py keys --out "$irhash_keys" > "$logs/irkeys.log" 2>&1 \
+            || touch "$irhash_keys.failed" ) &
+    fi
+fi
+
+# static_stage: tools/ci_static.sh, unless the oracle finds no program whose
+# IR changed since master's run passed the stage.
+static_stage() {
+    if [ -n "$irhash_master" ] && python3 -I tools/irhash.py static-verdict --master "$irhash_master" \
+            --keys "$irhash_keys"; then
+        echo "CI-SKIP: IR unchanged vs master (tools/irhash.py)"
+        return 0
+    fi
+    sh tools/ci_static.sh
+}
+
+# The cross stage first (D-1479): its items (every run program built for
+# three targets) take job tokens at the shards' priority, so it is no longer
+# the tail it was when it only took the tokens nobody waited for.
+# Phase 6h (decisions D-386): every run program linked for aarch64 Linux
+# and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
+# qemu-user (each part skipped, saying so, when its tool is missing).
+if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
+    maybe_start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \
+        ${irhash_master:+CHARMI_IRHASH_MASTER=$irhash_master CHARMI_IRHASH_KEYS=$irhash_keys} \
+        ${CHARMI_IRHASH_PUBLISH:+CHARMI_IRHASH_RECORD=$logs/cross.record} \
+        uv run python -m unittest tests.unit.test_cross.CorpusTests
+fi
+# The charmc stages, at t=0 in every tier.  The chain's HEAD charmc is built
+# above, so charmc-build only finds it in the cache; the charmc stage (charmc's
+# test blocks, one compile of about 2.8 GB, then the dump goldens with job
+# tokens) runs beside the other stages: measured 2026-11-11, the full tier
+# with it stays inside one MemoryMax=8G scope at CHARMI_CI_JOBS=8 (D-1479;
+# D-1362 had run it after the parallel stages when charmc-build was a 6.2 GB
+# seed build).
+if [ -n "$charmc_stages" ] && want charmc; then
+    start charmc_build "charmc-build" sh tools/ci_charmc.sh build
     if [ -n "$charmc_only" ] || [ -n "$quick" ]; then
-        start charmc_build "charmc-build" sh tools/ci_charmc.sh build
         start charmc "charmc" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
     else
-        charmc_later=1
+        start charmc "charmc" env CHARMI_CHARMC_FULL_TIER=1 sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
     fi
+elif [ -n "$charmc_stages" ]; then
+    maybe_start charmc "charmc" true
 fi
 if [ -n "$charmc_only" ]; then
     start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_support
@@ -404,41 +545,37 @@ else
     # the -O0 builds of the single-file run programs trap-audit their IR
     # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
     # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
-    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
+    maybe_start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
     # Phase 7c (decisions D-440) judged every case twice, the second build from the build cache (spec 8.7).  charmc
     # has no build cache yet (D-625, backlog), so that stage compared a compile with itself; it returns with the
     # cache (`tests/run_tests.py --cache-twice`).
-    # Phase 6h (decisions D-386): every run program linked for aarch64 Linux
-    # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
-    # qemu-user (each part skipped, saying so, when its tool is missing).
-    start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \
-        uv run python -m unittest tests.unit.test_cross.CorpusTests
+    # (The cross stage started first, above.)
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,
     # saying so, until tools/llvm_libc_build.py has filled the cache.  The unit
     # stage skips the tests that need it (CHARMI_STATIC=skip).
-    start static "static (LLVM-libc)" sh tools/ci_static.sh
-    start std "std -O0" "$CHARMC" test std
-    start std_opt "std -O2 -g" "$CHARMC" test std -O2 -g
-    start examples "examples" uv run python examples/check.py
+    maybe_start static "static (LLVM-libc)" static_stage
+    maybe_start std "std -O0" "$CHARMC" test std
+    maybe_start std_opt "std -O2 -g" "$CHARMC" test std -O2 -g
+    maybe_start examples "examples" uv run python examples/check.py
     # Phase 6.1 (decisions D-409, D-422): examples/minecraft driven by its
     # independent Python client and fuzzer (tests/minecraft); the server is
     # built once (-O2 --leak-check, about 15 s), the tests take about 55 s.
     # The load test (10 bots for 20 s, the bots built the same way) runs
     # beside them as a stage of its own.
-    start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py'
-    start minecraft_load "minecraft load" uv run python -m unittest discover -s tests/minecraft -p test_load.py
+    maybe_start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py'
+    maybe_start minecraft_load "minecraft load" uv run python -m unittest discover -s tests/minecraft -p test_load.py
     # The canonical layout (phase 5.2, decisions D-311, D-316): std, the
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,
     # tests/out/) are never walked.
-    start fmt "fmt --check" fmt_check
+    maybe_start fmt "fmt --check" fmt_check
     # Phase 8a (D-479): std.llvm against the pinned LLVM 22.1 (skipped, and
     # passing, without it; tools/ci_llvm.sh).
-    start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
+    maybe_start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
 fi
 
 if [ -n "$quick" ] || [ -n "$charmc_only" ]; then
@@ -446,9 +583,9 @@ if [ -n "$quick" ] || [ -n "$charmc_only" ]; then
 elif [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
     echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
 else
-    start lsp "lsp" uv run python tests/run_lsp.py
+    maybe_start lsp "lsp" uv run python tests/run_lsp.py
     if command -v bun >/dev/null 2>&1; then
-        start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
+        maybe_start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
             sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; cd editors/vscode && bun install --frozen-lockfile && bun run test'
     else
         echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
@@ -458,7 +595,8 @@ fi
 status=0
 # report NAME: wait for stage NAME, print its header and log, note its status.
 report() {
-    eval "wait \$pid_$1"
+    eval "pid=\${pid_$1:-}"
+    [ -z "$pid" ] || wait "$pid"
     rc=$(cat "$logs/$1.rc" 2>/dev/null || echo 2)
     echo "==== ci.sh: $(cat "$logs/$1.label") ($(cat "$logs/$1.secs" 2>/dev/null || echo ?) s, exit $rc) ===="
     cat "$logs/$1.log"
@@ -470,28 +608,44 @@ for name in $stages; do
     report "$name"
 done
 
-if [ -n "$charmc_later" ]; then
-    start charmc_build "charmc-build" sh tools/ci_charmc.sh build
-    report charmc_build
-    start charmc "charmc" env CHARMI_CHARMC_FULL_TIER=1 sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
-    report charmc
-fi
-
 if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     # Serial, after everything above: nothing else competes for the CPU
     # the performance tests time.
-    start performance "performance (serial)" uv run --group bindgen python tests/run_tests.py --perf
+    maybe_start performance "performance (serial)" uv run --group bindgen python tests/run_tests.py --perf
     report performance
+fi
+
+if [ -n "${CHARMI_IRHASH_PUBLISH:-}" ] && [ -n "$irhash_keys" ]; then
+    # tools/master_ci.sh: this run's keys and results for later --affected runs
+    wait
+    if [ -s "$irhash_keys" ] && [ -s "$logs/cross.rc" ]; then
+        python3 -I tools/irhash.py publish --keys "$irhash_keys" --cross-record "$logs/cross.record" \
+            --static-rc "$(cat "$logs/static.rc" 2>/dev/null || echo 1)" --sha "$(git rev-parse HEAD)" \
+            --out "$CHARMI_IRHASH_PUBLISH" || echo "ci.sh: WARN: the IR keys were not published"
+    else
+        echo "ci.sh: WARN: no IR keys to publish ($(tail -3 "$logs/irkeys.log" 2>/dev/null))"
+    fi
 fi
 
 echo
 echo "ci.sh stage                result  seconds"
 for name in $stages; do
     rc=$(cat "$logs/$name.rc" 2>/dev/null || echo 2)
+    label=$(cat "$logs/$name.label")
+    if [ -s "$logs/$name.skip" ]; then
+        printf '  %-24s SKIP (%s)\n' "$label" "$(cat "$logs/$name.skip")"
+        continue
+    fi
+    why=$(sed -n 's/^CI-SKIP: //p' "$logs/$name.log" 2>/dev/null | head -1)
+    if [ "$rc" -eq 0 ] && [ -n "$why" ]; then
+        printf '  %-24s SKIP (%s) %s\n' "$label" "$why" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
+        continue
+    fi
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
-    printf '  %-24s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
+    printf '  %-24s %-7s %s\n' "$label" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
 done
-if [ -n "$charmc_stages" ] && [ -z "$charmc_later" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ]; then
+if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ] && \
+        [ ! -e "$logs/corpus.skip" ] && [ ! -e "$logs/charmc.skip" ]; then
     # The budget (D-487): the charmc stages may add no more wall time than the
     # corpus stage takes.  They run beside it, so what they add is how far
     # the later of them ends after the corpus stage.

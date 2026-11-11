@@ -1,0 +1,115 @@
+"""tools/affected.py: the path -> stage map of `./ci.sh --affected` (decisions D-1479)."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+import affected  # noqa: E402
+
+
+class MapTests(unittest.TestCase):
+    def stages(self, *paths: str) -> list[str]:
+        return affected.affected(list(paths))
+
+    def test_rules_name_known_stages(self) -> None:
+        for globs, stages, why in affected.RULES:
+            self.assertTrue(globs and why)
+            for s in stages:
+                self.assertIn(s, affected.ALL, f"{globs}: unknown stage {s}")
+
+    def test_stages_are_ci_sh_stages(self) -> None:
+        # every stage ci.sh's full tier starts (`start NAME LABEL ...`) is in the map, and no other
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            text = f.read()
+        started = set(re.findall(r"^\s*(?:start|maybe_start) ([a-z_]+) \"", text, re.MULTILINE))
+        started -= {"charmc_build", "charmc_unit"}  # the charmc stage's build; the charmc-only tier's
+        for q in ("corpus", "std", "llvm"):  # the quick tier's names are the full tier's
+            self.assertIn(q, started)
+        self.assertEqual(started, set(affected.CI_STAGES))
+
+    def test_unknown_paths_run_everything(self) -> None:
+        self.assertEqual(self.stages("somewhere/new.txt"), list(affected.ALL))
+        self.assertEqual(self.stages("tests/data/x.bin"), list(affected.ALL))
+
+    def test_machinery_runs_everything(self) -> None:
+        for p in ("ci.sh", "tools/affected.py", "tools/ci_static.sh", "tests/run_tests.py", "tests/jobserver.py",
+                  "scripts/bootstrap.sh", "bootstrap/chain.txt", "uv.lock", "tests/charmc/build.py"):
+            self.assertEqual(self.stages(p), list(affected.ALL), p)
+
+    def test_compiler_and_std_run_everything(self) -> None:
+        for p in ("charmc/src/sema/expr.charmi", "charmc/src/driver.charmi", "charmc/charmi.toml",
+                  "std/collections.charmi", "std/llvm/ir.charmi"):
+            self.assertEqual(self.stages(p), list(affected.CI_STAGES) + ["bootstrap"], p)
+
+    def test_docs(self) -> None:
+        self.assertEqual(self.stages("docs/decisions.md", "docs/checklists/x.md", "CLAUDE.md"), [])
+        self.assertEqual(self.stages("docs/spec.md"), ["corpus", "vscode", "performance"])
+        self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
+        self.assertIn("minecraft", self.stages("docs/minecraft-protocol.md"))
+
+    def test_tooling(self) -> None:
+        self.assertEqual(self.stages("editors/vscode/src/extension.ts"), ["vscode"])
+        self.assertEqual(self.stages("tests/lsp/test_hover.py"), ["lsp"])
+        got = self.stages("charmc/src/lsp/server.charmi")
+        self.assertEqual(got, ["fmt", "lsp", "vscode", "charmc", "bootstrap"])
+        self.assertNotIn("corpus", got)
+
+    def test_examples(self) -> None:
+        got = self.stages("examples/minecraft/src/main.charmi")
+        for s in ("examples", "minecraft", "minecraft_load", "static", "lsp"):
+            self.assertIn(s, got)
+        self.assertNotIn("cross", got)
+        self.assertNotIn("bootstrap", got)
+        self.assertIn("corpus", self.stages("examples/12_closures.charmi"))
+
+    def test_corpus_files(self) -> None:
+        got = self.stages("tests/run/new_feature.charmi")
+        for s in ("corpus", "cross", "static", "charmc", "lsp", "fmt"):
+            self.assertIn(s, got)
+        self.assertNotIn("bootstrap", got)
+        self.assertNotIn("examples", got)
+
+    def test_bootstrap_full_only_by_its_inputs(self) -> None:
+        self.assertNotIn("bootstrap_full", self.stages("charmc/src/sema/expr.charmi", "std/fs.charmi"))
+        self.assertIn("bootstrap_full", self.stages("tests/known_failures.txt"))
+
+    def test_first_match_wins(self) -> None:
+        # the specific tests/unit rules come before the general ones
+        self.assertIn("cross", self.stages("tests/unit/test_cross.py"))
+        self.assertNotIn("cross", self.stages("tests/unit/test_std.py"))
+        self.assertIn("cross", self.stages("tests/unit/charmc_diag.py"))
+
+    def loop(self, *args: str) -> str:
+        # ci.sh's option loop, cut out and run alone (as tests/unit/test_bootstrap.py's CiOptionLoopTests)
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index('quick=""; charmc_only=""')
+        end = text.index("\ndone\n", start) + len("\ndone\n")
+        script = text[start:end] + 'echo "a=$affected base=$affected_base rest=$*"\n'
+        p = subprocess.run(["sh", "-c", script, "ci.sh", *args], capture_output=True, text=True, timeout=30, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_ci_sh_affected_option(self) -> None:
+        self.assertEqual(self.loop("--affected", "-k", "run/"), "a=1 base= rest=-k run/")
+        self.assertEqual(self.loop("-v", "--affected", "HEAD", "-k", "x"), "a=1 base=HEAD rest=-v -k x")
+        self.assertEqual(self.loop("--affected=abc123", "--bootstrap"), "a=1 base=abc123 rest=")
+        self.assertEqual(self.loop("--affected", "not-a-commit-xyz"), "a=1 base= rest=not-a-commit-xyz")
+        self.assertEqual(self.loop("-k", "x"), "a= base= rest=-k x")
+
+    def test_cli_paths(self) -> None:
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "docs/x.md", "editors/a"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "vscode")
+
+
+if __name__ == "__main__":
+    unittest.main()

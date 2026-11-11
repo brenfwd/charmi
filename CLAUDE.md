@@ -25,12 +25,23 @@ recorded link, then HEAD) takes about 6 minutes and 2.4-2.8 GB per step; wrap it
 2026-11-07). For compile errors while editing charmc, run the chain's charmc: `cd charmc && "$(uv run python
 tests/compiler.py)" check src/main.charmi` (about 2.4 GB, no LLVM link, no slot).
 
-`./ci.sh` runs its stages and test shards in parallel, then the charmc stages and the performance stage one at a
-time; the full tier fits one `MemoryMax=8G` run (D-1362, measured 2026-11-09: 49 min on 16 cores). `./ci.sh
---bootstrap` (stage 2 == stage 3 plus the stage-2 corpus) also fits 8G. Lower `CHARMI_CI_JOBS` rather than raising
-the cap on a smaller machine.
+`./ci.sh` runs its stages and test shards in parallel (the cross and charmc stages first; the charmc test compile
+holds two job tokens), then the performance stage alone; the full tier fits one `MemoryMax=8G` run (D-1479).
+`./ci.sh --bootstrap` (stage 2 == stage 3 plus the stage-2 corpus) also fits 8G. Lower `CHARMI_CI_JOBS` rather than
+raising the cap on a smaller machine.
 
 ## Test tiers
+
+The pre-push gate (D-1479) is `./ci.sh --affected` beside `./ci.sh --bootstrap --affected` (gate.sh runs both).
+`tools/affected.py` maps the changed paths (against the merge-base with origin/master; `--explain` shows why) to
+the stages that can see them and the others print `SKIP (not affected)`; a path it does not know, and any change
+to ci.sh, tools/, scripts/ or the test harness, runs everything.  The cross and static stages are narrowed further
+by the IR-hash oracle (`tools/irhash.py`): a program whose x86-64 IR is unchanged since master's run passed it is
+not cross-built again.  `--bootstrap --affected` builds stage 2 only (it must equal the chain's HEAD charmc).  The
+full tier then runs on every new origin/master (`charmi-master-ci.timer`, `tools/master_ci.sh`;
+`~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <failing stages>`): a regression only a skipped stage
+catches is found there, after landing, and is fixed or reverted at once.  When a change's reach is unusual, run
+the full `./ci.sh` by hand before landing it.
 
 Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
 `./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few
@@ -39,8 +50,8 @@ tools, tests/unit): those commits run the full `./ci.sh`.  master gets a full ru
 
 Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide and
 performance tests, std at -O0; about a minute) or targeted tests
-(`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). Full `./ci.sh`
-before every commit: it adds the -O2/-Os/-g variants, the corpus-wide and performance
+(`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). The full `./ci.sh`
+(what `--affected` narrows) adds the -O2/-Os/-g variants, the corpus-wide and performance
 tests, std at -O2 -g, the cross stage (aarch64 Linux under qemu, macOS IR and link), the
 examples, the Minecraft server tests and the tooling tests (about 14 minutes). The performance tests
 (`@performance`, CPU-time budgets) do not run in the parallel unit stage

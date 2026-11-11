@@ -62,7 +62,8 @@ def resolve_compiler(text: str) -> list[str]:
     return words
 
 SUITES = ["audit", "fmt", "bindgen"]
-TIMEOUT = 600.0
+SCALE = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # hang guards, scaled (D-1478)
+TIMEOUT = 600.0 * SCALE
 
 
 def read_text(path: str, default: str = "") -> str:
@@ -106,7 +107,7 @@ def fmt_suite(cmd: list[str]) -> list[str]:
     env = dict(os.environ)
     env["CHARMC"] = cmd[0]
     p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_fmt_charmc"], cwd=ROOT, env=env,
-                       capture_output=True, text=True, timeout=1800)
+                       capture_output=True, text=True, timeout=1800 * SCALE)
     if p.returncode != 0:
         return ["fmt: tests.charmc.test_fmt_charmc failed\n" + p.stderr[-4000:]]
     return []
@@ -138,7 +139,7 @@ def bindgen_suite(cmd: list[str]) -> list[str]:
     env = dict(os.environ)
     env["CHARMC"] = cmd[0]
     p = subprocess.run([sys.executable, "-m", "unittest", "tests.charmc.test_bindgen_charmc"], cwd=ROOT,
-                       env=env, capture_output=True, text=True, timeout=1800)
+                       env=env, capture_output=True, text=True, timeout=1800 * SCALE)
     if p.returncode != 0:
         fails.append("tests/charmc/test_bindgen_charmc.py:\n" + p.stderr[-4000:])
     return fails

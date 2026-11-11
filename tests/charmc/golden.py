@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import run_tests  # noqa: E402
-from tests import compiler  # noqa: E402
+from tests import compiler, jobserver  # noqa: E402
 
 GOLDENS = os.path.join(HERE, "goldens.txt")
 MODES = {
@@ -35,7 +35,7 @@ MODES = {
     "modules": ["check", "--dump-modules"],
     "cir": ["check", "--dump-cir=lowered"],
 }
-TIMEOUT = 300
+TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)  # a hang guard, scaled (D-1478)
 
 
 class Case:
@@ -71,6 +71,12 @@ def normalize(text: str) -> str:
 
 
 def dump(c: Case, mode: str) -> str:
+    # one job of ./ci.sh's job server (tests/jobserver.py): the charmc stage runs beside the others (D-1479)
+    with jobserver.token():
+        return dump_one(c, mode)
+
+
+def dump_one(c: Case, mode: str) -> str:
     try:
         p = subprocess.run(c.argv(mode), cwd=c.cwd, capture_output=True, text=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL, errors="replace")

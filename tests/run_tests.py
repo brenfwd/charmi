@@ -1276,7 +1276,7 @@ def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[lis
                     cmd.append("-g")
                 try:
                     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                          timeout=60)
+                                          timeout=60 * TIMEOUT_SCALE)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     return out, f"$ {' '.join(cmd)}\n{exc}"
                 if proc.returncode != 0:

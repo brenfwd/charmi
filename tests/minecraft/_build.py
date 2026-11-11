@@ -122,7 +122,7 @@ def _build(pkg, name):
                 if static_build():
                     cmd.append("--static")
                 proc = subprocess.run(cmd + ["-o", exe + ".tmp"], cwd=pkg, env=env, capture_output=True, text=True,
-                                      timeout=600, stdin=subprocess.DEVNULL)
+                                      timeout=600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")), stdin=subprocess.DEVNULL)
             if proc.returncode != 0:
                 raise RuntimeError(f"building {os.path.relpath(pkg, ROOT)} failed:\n" + proc.stdout + proc.stderr)
             os.replace(exe + ".tmp", exe)

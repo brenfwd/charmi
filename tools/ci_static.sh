@@ -27,6 +27,8 @@
 # CHARMI_STATIC_BUILD=1 builds them in a developer run too.  Run in CLAUDE.md's
 # memory-capped scope like all of ci.sh; the builds use `-j $CHARMI_CI_JOBS`.
 cd "$(dirname "$0")/.." || exit 2
+# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
+scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
 # charmc is the compiler (D-1374): ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
 cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import compiler; print(compiler.charmc_binary())')}
 
@@ -59,7 +61,7 @@ want_build() {
 if ! have_libc; then
     if want_build; then
         echo "static: building LLVM-libc into ${CHARMI_LLVM_LIBC_CACHE:-the default cache} (tools/llvm_libc_build.py)"
-        timeout 5400 uv run python tools/llvm_libc_build.py --arch all || {
+        timeout "$(scaled 5400)" uv run python tools/llvm_libc_build.py --arch all || {
             echo "static: the LLVM-libc build failed" >&2
             exit 1
         }
@@ -74,7 +76,7 @@ fi
 if ! have_openssl; then
     if want_build; then
         echo "static: building OpenSSL's libcrypto against LLVM-libc (tools/openssl_build.py)"
-        timeout 3000 uv run python tools/openssl_build.py --arch all || {
+        timeout "$(scaled 3000)" uv run python tools/openssl_build.py --arch all || {
             echo "static: the OpenSSL build failed (it needs perl, the gnumake wheel and, once, the network)" >&2
             exit 1
         }
@@ -87,7 +89,7 @@ if ! have_openssl; then
 fi
 
 status=0
-CHARMI_STATIC= timeout 3000 uv run python -m unittest \
+CHARMI_STATIC= timeout "$(scaled 3000)" uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
     tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_openssl.RealOpensslTests \
@@ -96,10 +98,10 @@ CHARMI_STATIC= timeout 3000 uv run python -m unittest \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1
 echo "static: charmc test std --static (x86-64, native)"
-timeout 3000 "$cc" test std --static || status=1
+timeout "$(scaled 3000)" "$cc" test std --static || status=1
 echo "static: charmc test std --static --c-malloc=charmi (x86-64, native; std.heap.cmalloc serves C)"
-timeout 3000 "$cc" test std --static --c-malloc=charmi || status=1
+timeout "$(scaled 3000)" "$cc" test std --static --c-malloc=charmi || status=1
 echo "static: examples/minecraft --static (server and bots; tests/minecraft)"
-CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py' || status=1
-CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p test_load.py || status=1
+CHARMI_MC_STATIC=1 timeout "$(scaled 3000)" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py' || status=1
+CHARMI_MC_STATIC=1 timeout "$(scaled 3000)" uv run python -m unittest discover -s tests/minecraft -p test_load.py || status=1
 exit $status

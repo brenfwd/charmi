@@ -15,7 +15,7 @@ sys.path.insert(0, ROOT)
 
 from tests import compiler  # noqa: E402
 
-BUILD_TIMEOUT = 3600
+BUILD_TIMEOUT = 3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # scaled (D-1478)
 
 
 def main() -> int:

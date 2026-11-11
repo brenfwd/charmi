@@ -32,6 +32,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 case $level in O0|O2|Os) ;; *) echo "chain: --level takes O0, O2 or Os" >&2; exit 2 ;; esac
+tmo=$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(1800 * s) }')  # a hang guard (D-1478)
 scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --}
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd)
@@ -68,13 +69,13 @@ for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
         t0=$(date +%s)
         if [ -n "$first" ]; then
             # the Python seed: its own charmi0 builds its own charmc (8b's build.py, -O0)
-            (cd "$src" && LC_ALL=C TZ=UTC $scope timeout 1800 uv run --quiet python tests/charmc/build.py) \
+            (cd "$src" && LC_ALL=C TZ=UTC $scope timeout "$tmo" uv run --quiet python tests/charmc/build.py) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: charmi0 failed to build charmc" >&2; exit 1; }
             built=$(grep -o 'build/charmc/[0-9a-f]*/charmc' "$d/build.log" | tail -1)
             cp "$src/$built" "$d/charmc.part" || exit 1
         else
             # shellcheck disable=SC2086
-            (cd "$src/charmc" && $scope timeout 1800 env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+            (cd "$src/charmc" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
                 LC_ALL=C TZ=UTC "$prev" build src/main.charmi -O0 --stdlib "$src/std" -o "$d/charmc.part" $link_words) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: the previous link failed to build it" >&2; exit 1; }
         fi
@@ -97,7 +98,7 @@ else
     mkdir -p "$h" || exit 2
     t0=$(date +%s)
     # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && $scope timeout 1800 env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+    (cd "$ROOT/charmc" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
         LC_ALL=C TZ=UTC "$prev" build src/main.charmi "-$level" --stdlib "$ROOT/std" -o "$h/charmc.part" $link_words) \
         > "$h/build.log" 2>&1 || { cat "$h/build.log" >&2; echo "chain: the last link failed to build HEAD" >&2; exit 1; }
     mv "$h/charmc.part" "$h/charmc"

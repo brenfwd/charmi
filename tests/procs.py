@@ -110,6 +110,16 @@ corpus_wide = full_tier("corpus-wide")
 performance = full_tier("performance")
 
 
+def scaled(seconds: float) -> float:
+    """A wall-clock hang timeout times CHARMI_TIMEOUT_SCALE (at least 1; D-1478): the timeouts catch hangs, not
+    slowness, and two gates beside agents' builds make honest work several times slower."""
+    try:
+        k = float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")
+    except ValueError:
+        k = 1.0
+    return seconds * max(1.0, k)
+
+
 def workers() -> int:
     raw = os.environ.get("CHARMI_TEST_PROCS", "").strip()
     try:

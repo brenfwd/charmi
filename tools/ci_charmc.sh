@@ -12,6 +12,8 @@
 # (examples/check.py) and the tools' goldens (tests/charmc/tooling.py).  Each
 # step prints its seconds; the stage fails if any step fails.
 cd "$(dirname "$0")/.." || exit 2
+# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
+scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
 
 case "${1:-}" in
 build)
@@ -25,7 +27,7 @@ check)
     fi
     waited=0
     while [ ! -s "$rcfile" ]; do
-        if [ "$waited" -ge 3600 ]; then
+        if [ "$waited" -ge "$(scaled 3600)" ]; then
             echo "charmc: FAIL: no charmc-build result after ${waited} s" >&2
             exit 1
         fi
@@ -45,7 +47,12 @@ check)
     }
     charmc=$(uv run python tests/compiler.py)
     # charmc's own test blocks, -O0, with the LLVM link words charmc-build uses (std.llvm, phase 8w)
-    step timeout 900 "$charmc" test --leak-check charmc $(uv run python tools/llvm_config.py --link static)
+    # (with 2 of ./ci.sh's job tokens while it runs: one compile of about 2.8 GB, the memory of two or three jobs,
+    # beside the other stages, D-1479; tests/jobserver.py does nothing without the job server)
+    # (the 900 s hang timeout scaled by CHARMI_TIMEOUT_SCALE, D-1478: beside the other stages on a busy host it
+    # took 883 s, measured 2026-11-11)
+    step python3 -I tests/jobserver.py 2 timeout "$(scaled 900)" "$charmc" test --leak-check charmc \
+        $(uv run python tools/llvm_config.py --link static)
     # The corpus and the examples: in the full tier the parallel `corpus` and `examples` stages already ran them
     # with this charmc (CHARMI_CHARMC_FULL_TIER=1), so only the charmc-only tier runs them here.
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python tests/run_tests.py
