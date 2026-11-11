@@ -1,0 +1,519 @@
+// query: `charmi query` (phase 12m, D-2095): the package graph for scripts
+// and CI.  One name per line on stdout (or one JSON object per line with
+// `--json`), errors as `error:` lines with a `= help:`.  The graph code is
+// affected.charmi, which `--affected` and `tree --why` share.
+
+import affected
+import affected.Dag
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import events
+import std.collections.List
+import std.env.Env
+import std.heap
+import workspace
+import workspace.Workspace
+
+pub const USAGE: []u8 =
+    \\usage: charmi query members
+    \\       charmi query deps [-p NAME] [--transitive] [--dev]
+    \\       charmi query rdeps NAME [--transitive] [--dev]
+    \\       charmi query why NAME [--from START]
+    \\       charmi query affected [REV] [--dev]
+    \\
+    \\  The workspace's package graph, one package name per line (add --json for
+    \\  one JSON object per line).  The graph is the members and their `path`
+    \\  dependencies.
+    \\
+    \\  members            every member
+    \\  deps               the direct dependencies of the package here (or -p NAME);
+    \\                     --transitive: all of them
+    \\  rdeps NAME         the members that depend on NAME directly; --transitive:
+    \\                     everything a change to NAME can reach
+    \\  why NAME           how the package here (or --from START, or the first member
+    \\                     nothing depends on) reaches NAME, the dependency: one edge
+    \\                     per line with the charmi.toml line that declares it
+    \\  affected [REV]     the members a change since REV can reach (the default
+    \\                     branch when REV is left out; a CI checkout that holds only
+    \\                     `origin/main` needs REV = origin/main): what `--affected`
+    \\                     selects.  Nothing affected: no output, exit 0
+    \\
+    \\  --dev              count [dev-dependencies] (the graph `charmi test` uses)
+    \\
+
+fn set_idx(l: &mut List(usize), i: usize, v: usize) void {
+    if l.get_mut(i) is Some(f) { *f = v }
+}
+
+fn set_flag(l: &mut List(bool), i: usize, v: bool) void {
+    if l.get_mut(i) is Some(f) { *f = v }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn fail(env: &Env, msg: []u8, a: []u8, msg2: []u8, help: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all("error: ")
+    let _ = e.write_all(msg)
+    let _ = e.write_all(a)
+    let _ = e.write_all(msg2)
+    let _ = e.write_all("\n  = help: ")
+    let _ = e.write_all(help)
+    let _ = e.write_all("\n")
+    1
+}
+
+fn usage_error(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all("error: ")
+    let _ = e.write_all(a)
+    let _ = e.write_all(b)
+    let _ = e.write_all(c)
+    let _ = e.write_all("\n  = help: `charmi query --help` lists the subcommands and options\n")
+    2
+}
+
+// One result: member `k`, as a name or a JSON object.
+fn member_line(
+    ds: &Diagnostics,
+    ws: &Workspace,
+    k: usize,
+    json: bool,
+    out: &mut List(u8),
+) Abort!void {
+    let m = *(ws.members.get(k) ?? return Err(Abort.Internal))
+    if json {
+        put(out, "{\"name\":")?
+        events.put_string(ds.get_text(m.name), out)?
+        put(out, ",\"dir\":")?
+        events.put_string(ds.get_text(m.rel), out)?
+        put(out, "}\n")?
+    } else {
+        put(out, ds.get_text(m.name))?
+        put(out, "\n")?
+    }
+    Ok()
+}
+
+fn flagged(
+    ds: &Diagnostics,
+    ws: &Workspace,
+    flags: []bool,
+    json: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var k: usize = 0
+    for f in flags {
+        if f { member_line(ds, ws, k, json, out)? }
+        k = k +% 1
+    }
+    Ok()
+}
+
+fn emit(env: &Env, out: &List(u8)) void {
+    var o = env.stdout()
+    let _ = o.write_all(out.as_slice())
+}
+
+/// `charmi query ...`: the exit status.
+pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var json = false
+    var transitive = false
+    var dev = false
+    var from: ?[]u8 = None
+    var pkg: ?[]u8 = None
+    var pos = List([]u8).init(heap.page())
+    defer pos.deinit()
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        i = i +% 1
+        if a == "-h" or a == "--help" {
+            var o = env.stdout()
+            let _ = o.write_all(USAGE)
+            return Ok(0)
+        } else if a == "--json" {
+            json = true
+        } else if a == "--transitive" {
+            transitive = true
+        } else if a == "--direct" {
+            transitive = false
+        } else if a == "--dev" {
+            dev = true
+        } else if a == "--from" or a == "-p" or a == "--package" {
+            let v = match argv.get(i) {
+                Some(v) => *v,
+                None => return Ok(usage_error(env, "`", a, "` needs a package name")),
+            }
+            i = i +% 1
+            if a == "--from" { from = Some(v) } else { pkg = Some(v) }
+        } else if a.len > 1 and *(a.get(0) ?? &0u8) == 45 {
+            return Ok(usage_error(env, "unknown option `", a, "`"))
+        } else {
+            pos.push(a)?
+        }
+    }
+    let sub = match pos.get(0) {
+        Some(s) => *s,
+        None => return Ok(usage_error(env, "`charmi query` needs a subcommand", "", "")),
+    }
+    if from is Some(_) and sub != "why" {
+        return Ok(
+            usage_error(
+                env,
+                "`--from` only applies to `query why`; ",
+                "`query affected` takes the revision as an argument: `charmi query affected REV`",
+                "",
+            ),
+        )
+    }
+    let want_arg = sub == "rdeps" or sub == "why"
+    let max_pos: usize = if want_arg or sub == "affected" { 2 } else { 1 }
+    if pos.len() > max_pos {
+        let extra: []u8 = match pos.get(max_pos) { Some(x) => *x, None => "" }
+        return Ok(usage_error(env, "unexpected argument `", extra, "`"))
+    }
+    if not (sub == "members" or
+        sub == "deps" or
+        sub == "rdeps" or
+        sub == "why" or
+        sub == "affected") {
+        return Ok(usage_error(env, "unknown query `", sub, "`"))
+    }
+    if want_arg and pos.len() < 2 {
+        return Ok(usage_error(env, "`query ", sub, "` needs a package name"))
+    }
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let found = workspace.load(env, &mut pre, ".", &mut ws)?
+    if not found {
+        if pre.has_errors() {
+            var r = List(u8).init(heap.page())
+            defer r.deinit()
+            pre.render(false, &mut r)?
+            var e = env.stderr()
+            let _ = e.write_all(r.as_slice())
+            return Ok(1)
+        }
+        return Ok(
+            fail(
+                env,
+                "`charmi query` works on a package, and there is no charmi.toml here or above",
+                "",
+                "",
+                "make a package with `charmi init`, or cd into one",
+            ),
+        )
+    }
+    if ws.is_workspace and pre.has_errors() {
+        var r = List(u8).init(heap.page())
+        defer r.deinit()
+        pre.render(false, &mut r)?
+        var e = env.stderr()
+        let _ = e.write_all(r.as_slice())
+        return Ok(1)
+    }
+    var g = Dag.init()
+    defer g.deinit()
+    affected.build(env, &mut pre, &ws, &mut g)?
+    var cyc = List(u8).init(heap.page())
+    defer cyc.deinit()
+    if affected.cycle(&pre, &ws, &g, &mut cyc)? {
+        return Ok(
+            fail(
+                env,
+                "workspace members depend on each other in a cycle: ",
+                cyc.as_slice(),
+                "",
+                "break the cycle: move the shared code into a package both depend on",
+            ),
+        )
+    }
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    let n = ws.members.len()
+    var flags = List(bool).init(heap.page())
+    defer flags.deinit()
+    if sub == "members" {
+        var k: usize = 0
+        while k < n {
+            member_line(&pre, &ws, k, json, &mut out)?
+            k = k +% 1
+        }
+        emit(env, &out)
+        return Ok(0)
+    }
+    if sub == "affected" {
+        var reason = List(u8).init(heap.page())
+        defer reason.deinit()
+        var err = List(u8).init(heap.page())
+        defer err.deinit()
+        var no_dirs = List(diagnostics.Text).init(heap.page())
+        defer no_dirs.deinit()
+        let rev: []u8 = match pos.get(1) { Some(r) => *r, None => "" }
+        if not affected.affected(
+            env,
+            &mut pre,
+            &ws,
+            &g,
+            rev,
+            dev,
+            no_dirs.as_slice(),
+            "`charmi query affected`",
+            &mut flags,
+            &mut reason,
+            &mut err,
+        )? {
+            var e = env.stderr()
+            let _ = e.write_all(err.as_slice())
+            return Ok(1)
+        }
+        flagged(&pre, &ws, flags.as_slice(), json, &mut out)?
+        emit(env, &out)
+        return Ok(0)
+    }
+    // The member a name or the working directory picks.
+    let named: ?[]u8 = if sub == "deps" {
+        pkg
+    } else if want_arg {
+        Some(match pos.get(1) { Some(x) => *x, None => "" })
+    } else {
+        None
+    }
+    var target: usize = 0
+    if named is Some(nm) {
+        match workspace.find(&pre, &ws, nm) {
+            Some(k) => { target = k },
+            None => return Ok(unknown(env, &pre, &ws, nm)?),
+        }
+    } else if ws.here is Some(h) {
+        target = h
+    } else if sub == "deps" {
+        return Ok(
+            fail(
+                env,
+                "this directory is not a package",
+                "",
+                "",
+                "name one: `charmi query deps -p NAME` (`charmi query members` lists them)",
+            ),
+        )
+    }
+    if sub == "deps" or sub == "rdeps" {
+        let forward = sub == "deps"
+        if transitive {
+            affected.closure(&g, n, target.truncate(u32), forward, dev, &mut flags)?
+        } else {
+            var i2: usize = 0
+            while i2 < n {
+                flags.push(false)?
+                i2 = i2 +% 1
+            }
+            for e in g.edges.as_slice() {
+                if e.dev and not dev { continue }
+                let (a, b) = if forward { (e.from, e.to) } else { (e.to, e.from) }
+                if a as usize == target { set_flag(&mut flags, b as usize, true) }
+            }
+        }
+        flagged(&pre, &ws, flags.as_slice(), json, &mut out)?
+        emit(env, &out)
+        return Ok(0)
+    }
+    // why: a shortest path, from `--from`, the package here, or the first
+    // member that nothing depends on and that reaches the target.
+    let goal = target
+    var start: ?usize = None
+    if from is Some(f) {
+        match workspace.find(&pre, &ws, f) {
+            Some(k) => { start = Some(k) },
+            None => return Ok(unknown(env, &pre, &ws, f)?),
+        }
+    } else if ws.here is Some(h) {
+        start = Some(h)
+    }
+    var path = List(usize).init(heap.page())
+    defer path.deinit()
+    var found_path = false
+    if start is Some(s) {
+        found_path = shortest(&g, n, s, goal, true, &mut path)?
+    } else {
+        var k: usize = 0
+        while k < n and not found_path {
+            var top = true
+            for e in g.edges.as_slice() { if e.to as usize == k { top = false } }
+            if top and k != goal {
+                path.clear()
+                found_path = shortest(&g, n, k, goal, true, &mut path)?
+            }
+            k = k +% 1
+        }
+    }
+    if not found_path {
+        let who: []u8 = match start {
+            Some(s) => pre.get_text((ws.members.get(s) ?? return Err(Abort.Internal)).name),
+            None => "any package",
+        }
+        let gname = pre.get_text((ws.members.get(goal) ?? return Err(Abort.Internal)).name)
+        // `why NAME` reads "why does the start reach NAME": say so when the
+        // arguments look swapped.
+        var back = List(usize).init(heap.page())
+        defer back.deinit()
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        var h = List(u8).init(heap.page())
+        defer h.deinit()
+        put(&mut m, "error: ")?
+        if start is Some(s) {
+            put(&mut m, "`")?
+            put(&mut m, who)?
+            put(&mut m, "` does not depend on `")?
+            put(&mut m, gname)?
+            put(&mut m, "`\n")?
+            if shortest(&g, n, goal, s, true, &mut back)? {
+                put(&mut h, "`")?
+                put(&mut h, gname)?
+                put(&mut h, "` depends on `")?
+                put(&mut h, who)?
+                put(&mut h, "`, so the arguments look swapped: `charmi query why ")?
+                put(&mut h, who)?
+                put(&mut h, " --from ")?
+                put(&mut h, gname)?
+                put(
+                    &mut h,
+                    "` shows that path (`why NAME` takes the dependency, `--from` the dependent)",
+                )?
+            } else {
+                put(&mut h, "`charmi query rdeps ")?
+                put(&mut h, gname)?
+                put(
+                    &mut h,
+                    " --transitive` lists what depends on it; `--from NAME` picks the start",
+                )?
+            }
+        } else {
+            put(&mut m, "no package that nothing depends on reaches `")?
+            put(&mut m, gname)?
+            put(&mut m, "`\n")?
+            put(&mut h, "`charmi query rdeps ")?
+            put(&mut h, gname)?
+            put(&mut h, " --transitive` lists what depends on it; `--from NAME` picks the start")?
+        }
+        put(&mut m, "  = help: ")?
+        put(&mut m, h.as_slice())?
+        put(&mut m, "\n")?
+        var e = env.stderr()
+        let _ = e.write_all(m.as_slice())
+        return Ok(1)
+    }
+    // `path` holds the edge indices from the start to the goal.
+    for ei in path.as_slice() {
+        let e = *(g.edges.get(ei) ?? return Err(Abort.Internal))
+        let a = (ws.members.get(e.from as usize) ?? return Err(Abort.Internal)).name
+        let b = (ws.members.get(e.to as usize) ?? return Err(Abort.Internal)).name
+        if json {
+            put(&mut out, "{\"from\":")?
+            events.put_string(pre.get_text(a), &mut out)?
+            put(&mut out, ",\"to\":")?
+            events.put_string(pre.get_text(b), &mut out)?
+            put(&mut out, ",\"manifest\":")?
+            events.put_string(pre.get_text(e.file), &mut out)?
+            put(&mut out, ",\"line\":")?
+            events.put_number(e.line as u64, &mut out)?
+            put(&mut out, ",\"dev\":")?
+            put(&mut out, if e.dev { "true" } else { "false" })?
+            put(&mut out, "}\n")?
+        } else {
+            put(&mut out, pre.get_text(a))?
+            put(&mut out, " -> ")?
+            put(&mut out, pre.get_text(b))?
+            put(&mut out, "  (")?
+            put(&mut out, pre.get_text(e.file))?
+            if e.line > 0 {
+                put(&mut out, ":")?
+                events.put_number(e.line as u64, &mut out)?
+            }
+            put(&mut out, if e.dev { ", dev-dependency)\n" } else { ")\n" })?
+        }
+    }
+    emit(env, &out)
+    Ok(0)
+}
+
+// A shortest path from member `s` to `goal` over every edge, as edge
+// indices in order; false when there is none.
+fn shortest(
+    g: &Dag,
+    n: usize,
+    s: usize,
+    goal: usize,
+    forward: bool,
+    path: &mut List(usize),
+) Abort!bool {
+    // The edge that first reached each member (none: not reached).
+    var via = List(usize).init(heap.page())
+    defer via.deinit()
+    var seen = List(bool).init(heap.page())
+    defer seen.deinit()
+    var i: usize = 0
+    while i < n {
+        via.push(0)?
+        seen.push(false)?
+        i = i +% 1
+    }
+    set_flag(&mut seen, s, true)
+    var queue = List(usize).init(heap.page())
+    defer queue.deinit()
+    queue.push(s)?
+    var head: usize = 0
+    while head < queue.len() {
+        let at = *(queue.get(head) ?? return Err(Abort.Internal))
+        head = head +% 1
+        var ei: usize = 0
+        for e in g.edges.as_slice() {
+            let (a, b) = if forward {
+                (e.from as usize, e.to as usize)
+            } else {
+                (e.to as usize, e.from as usize)
+            }
+            if a == at and not *(seen.get(b) ?? return Err(Abort.Internal)) {
+                set_flag(&mut seen, b, true)
+                set_idx(&mut via, b, ei)
+                queue.push(b)?
+            }
+            ei = ei +% 1
+        }
+    }
+    if not *(seen.get(goal) ?? return Err(Abort.Internal)) or goal == s { return Ok(false) }
+    var rev = List(usize).init(heap.page())
+    defer rev.deinit()
+    var cur = goal
+    while cur != s {
+        let ei = *(via.get(cur) ?? return Err(Abort.Internal))
+        rev.push(ei)?
+        cur = (g.edges.get(ei) ?? return Err(Abort.Internal)).from as usize
+    }
+    var k = rev.len()
+    while k > 0 {
+        k = k -% 1
+        path.push(*(rev.get(k) ?? return Err(Abort.Internal)))?
+    }
+    Ok(true)
+}
+
+// `error: package `X` is not a member` with the closest names.
+fn unknown(env: &Env, ds: &Diagnostics, ws: &Workspace, name: []u8) Abort!u8 {
+    var msg = List(u8).init(heap.page())
+    defer msg.deinit()
+    workspace.unknown_package(ds, ws, name, &mut msg)?
+    var e = env.stderr()
+    let _ = e.write_all(msg.as_slice())
+    Ok(1)
+}

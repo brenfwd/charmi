@@ -5,6 +5,7 @@
 // `--cpu`, `-O`/`--main-stack` sizes, the `--variants` sets' words are
 // checked here), and every command past reading its FILE stops at I002.
 
+import affected
 import audit
 import bindgen
 import buildcache
@@ -20,11 +21,13 @@ import driver.Dump
 import events
 import features
 import fmt.cli
+import inputs
 import lsp.actions
 import lsp.server
 import phases
 import pkgcmd
 import project
+import query
 import remotecache
 import scaffold
 import std.collections.List
@@ -167,6 +170,9 @@ pub const CliArgs = linear struct {
     packages: List(Arg),
     all_members: bool,
     excludes: List(Arg),
+    /// `--affected[=REV]`: only the members a change since REV can reach (D-2094).
+    affected: bool,
+    affected_rev: ?Arg,
     /// `--features LIST` (every flag's text, `,`-joined), `--no-default-features`,
     /// `--all-features` (D-2044).
     features: List(u8),
@@ -242,6 +248,8 @@ pub const CliArgs = linear struct {
             packages: List(Arg).init(alloc),
             all_members: false,
             excludes: List(Arg).init(alloc),
+            affected: false,
+            affected_rev: None,
             features: List(u8).init(alloc),
             no_default_features: false,
             all_features: false,
@@ -527,6 +535,11 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             i = i +% 1
         } else if starts(x, "--exclude=") {
             a.excludes.push(tail(argv, i, 10))?
+        } else if x == "--affected" {
+            a.affected = true
+        } else if starts(x, "--affected=") {
+            a.affected = true
+            a.affected_rev = Some(tail(argv, i, 11))
         } else if x == "--features" or starts(x, "--features=") {
             let f = if x == "--features" {
                 let v = take_value(argv, i) ?? return needs_value(ds, x)
@@ -946,10 +959,24 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         if a.emit_deps_path.is_some() { return usage(ds, "`--emit-deps` needs a single FILE") }
         if a.emit_obj.is_some() { return usage(ds, "`--emit-obj` needs a single FILE") }
     }
+    if a.affected and a.affected_rev.is_none() {
+        // `--affected main`: the revision goes after an `=`.
+        for f in a.files.iter() {
+            let f0 = val(argv, *f)
+            if not mem.ends_with(u8, f0, ".charmi") {
+                return usage3(
+                    ds,
+                    "`--affected` takes its revision after an `=`: write `--affected=",
+                    f0,
+                    "` (a bare word is read as a FILE)",
+                )
+            }
+        }
+    }
     if selects(a) and a.files.len() > 0 {
         return usage(
             ds,
-            "`-p`, `--workspace` and `--exclude` select packages: give them without a FILE",
+            "`-p`, `--workspace`, `--exclude` and `--affected` select packages: give them without a FILE",
         )
     }
     if a.profile is Some(p) and empty(p) { return usage(ds, "`--profile` needs a name") }
@@ -1270,6 +1297,10 @@ pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
         let all = argv.as_slice()
         return toolchain.main(env, ds, all.slice(1, all.len) ?? all)
     }
+    if first == "query" {
+        let all = argv.as_slice()
+        return query.main(env, ds, all.slice(1, all.len) ?? all)
+    }
     if pkgcmd.is_command(first) {
         let all = argv.as_slice()
         return pkgcmd.main(env, ds, first, all.slice(1, all.len) ?? all)
@@ -1399,6 +1430,10 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
     }
     if c == "toolchain" {
         diagnostics.add(&mut out.stdout, toolchain.USAGE)?
+        return Ok(0)
+    }
+    if c == "query" {
+        diagnostics.add(&mut out.stdout, query.USAGE)?
         return Ok(0)
     }
     if pkgcmd.is_command(c) {
@@ -1770,7 +1805,7 @@ fn run_package(
 
 // `-p NAME` / `--workspace` / `--exclude NAME` were given (D-2037).
 fn selects(a: &CliArgs) bool {
-    a.packages.len() > 0 or a.all_members or a.excludes.len() > 0
+    a.packages.len() > 0 or a.all_members or a.excludes.len() > 0 or a.affected
 }
 
 // `build` / `run` / `check` / `test` without FILE: the package around the
@@ -1836,6 +1871,13 @@ fn run_members(
                 return Ok(1)
             },
         }
+    }
+    if a.affected {
+        let st = narrow_to_affected(env, argv, a, &mut pre, &ws, &mut chosen, out)?
+        if st == AFFECTED_NONE and is(a, "run") and not a.json {
+            diagnostics.add(&mut out.stderr, "Nothing to run: no affected package\n")?
+        }
+        if st != AFFECTED_SOME { return Ok(if st == AFFECTED_NONE { 0 } else { 1 }) }
     }
     if chosen.len() == 0 {
         diagnostics.add(&mut out.stderr, "error: no package is selected (")?
@@ -1974,6 +2016,123 @@ fn run_members(
         }
     }
     Ok(status)
+}
+
+const AFFECTED_SOME: u8 = 0
+const AFFECTED_NONE: u8 = 1
+const AFFECTED_REFUSED: u8 = 2
+
+// `--affected[=REV]`: `chosen` keeps the members a change since REV can reach
+// (D-2094) and one line says which.  AFFECTED_NONE: nothing is left, which is
+// a success (nothing to do); AFFECTED_REFUSED: the message is on stderr.
+fn narrow_to_affected(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    pre: &mut Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: &mut List(usize),
+    out: &mut Out,
+) Abort!u8 {
+    let rev: []u8 = match a.affected_rev {
+        Some(t) => val(argv, t),
+        None => "",
+    }
+    if chosen.len() == 0 {
+        if not a.json and not a.quiet {
+            diagnostics.add(
+                &mut out.stderr,
+                "Affected: no package selected (`-p` and `--exclude` left none)\n",
+            )?
+        }
+        return Ok(AFFECTED_NONE)
+    }
+    var g = affected.Dag.init()
+    defer g.deinit()
+    affected.build(env, pre, ws, &mut g)?
+    // The `-I` directories every member's compile searches.
+    var search = List(Text).init(heap.page())
+    defer search.deinit()
+    var real = List(u8).init(heap.page())
+    defer real.deinit()
+    for r in a.search_paths.iter() {
+        real.clear()
+        if inputs.realpath_now(val(argv, *r), &mut real) {
+            search.push(pre.text(real.as_slice())?)?
+        }
+    }
+    var flags = List(bool).init(heap.page())
+    defer flags.deinit()
+    var reason = List(u8).init(heap.page())
+    defer reason.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    if not affected.affected(
+        env,
+        pre,
+        ws,
+        &g,
+        rev,
+        runs_tests(a),
+        search.as_slice(),
+        "`--affected`",
+        &mut flags,
+        &mut reason,
+        &mut err,
+    )? {
+        diagnostics.add(&mut out.stderr, err.as_slice())?
+        return Ok(AFFECTED_REFUSED)
+    }
+    var kept = List(usize).init(heap.page())
+    defer kept.deinit()
+    var narrowed = false
+    for c in chosen.as_slice() {
+        if *(flags.get(c) ?? &false) { kept.push(c)? } else { narrowed = true }
+    }
+    // Members reached that `-p` / `--exclude` left out.
+    var unselected: usize = 0
+    var m: usize = 0
+    for f in flags.as_slice() {
+        if f and not contains_index(chosen.as_slice(), m) { unselected = unselected +% 1 }
+        m = m +% 1
+    }
+    // The line names what the command works on: the members chosen, not all.
+    var shown = List(bool).init(heap.page())
+    defer shown.deinit()
+    var k: usize = 0
+    while k < ws.members.len() {
+        shown.push(contains_index(kept.as_slice(), k))?
+        k = k +% 1
+    }
+    var line = List(u8).init(heap.page())
+    defer line.deinit()
+    affected.summary(
+        pre,
+        ws,
+        shown.as_slice(),
+        if narrowed and chosen.len() < ws.members.len() { "" } else { reason.as_slice() },
+        unselected,
+        &mut line,
+    )?
+    if a.json {
+        diagnostics.add(&mut out.stdout, "{\"type\":\"affected\",\"packages\":[")?
+        var first = true
+        for c in kept.as_slice() {
+            if not first { diagnostics.add(&mut out.stdout, ",")? }
+            first = false
+            if ws.members.get(c) is Some(m) {
+                events.put_string(pre.get_text(m.name), &mut out.stdout)?
+            }
+        }
+        diagnostics.add(&mut out.stdout, "]}\n")?
+    } else {
+        // Kept under `-q`: CI reads it to see what was skipped.
+        diagnostics.add(&mut out.stderr, line.as_slice())?
+        diagnostics.add(&mut out.stderr, "\n")?
+    }
+    chosen.clear()
+    chosen.extend_from_slice(kept.as_slice())?
+    Ok(if kept.len() == 0 { AFFECTED_NONE } else { AFFECTED_SOME })
 }
 
 fn contains_index(xs: []usize, k: usize) bool {

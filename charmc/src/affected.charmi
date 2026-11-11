@@ -1,0 +1,817 @@
+// affected: the package graph of a workspace and the members a change can
+// reach (phase 12m, D-2094..D-2097); `charmi query` and `--affected` share
+// it.
+//
+// The graph's nodes are the workspace's members, its edges their `path`
+// dependencies (a path dependency that is not a member is followed through
+// its own manifest, so a member that reaches another through it still has
+// the edge).  Each member also has the directories its compile can read:
+// its own directory, the non-member path dependencies', the manifest's
+// `roots` and `path_entries`.  A change reaches a member when it is in one
+// of them (a package owns its whole directory: `@embed_file` is confined to
+// it, nested members' files included), and then every member that depends on
+// that one; a change to the root manifest, `charmi.lock` or the standard
+// library reaches everyone.  Files no compile reads (`.git`, `target/`,
+// `.github/`) reach no one; a `.md` file may be embedded, so it counts.  The graph is conservative: nothing below the package
+// is guessed (the precise per-file sets from the build cache's input logs are
+// the next step, D-2094).
+
+import deps
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import driver
+import inputs
+import project
+import project.DepSpec
+import project.SearchPath
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.testing
+import workspace
+import workspace.Workspace
+
+/// A dependency of member `from` on member `to`: `file` the manifest that
+/// declares it and `line` its line there (0: unknown).
+pub const Edge = struct {
+    pub from: u32,
+    pub to: u32,
+    pub dev: bool,
+    pub file: Text,
+    pub line: u32,
+}
+
+/// A directory (real path) whose files a member's compile can read besides
+/// its own: member `member`.
+pub const Root = struct {
+    pub member: u32,
+    pub real: Text,
+    /// Reached only through a dev-dependency: it counts for `test` alone.
+    pub dev: bool,
+}
+
+/// The graph: edges in declaration order, member real paths, extra roots.
+pub const Dag = linear struct {
+    pub edges: List(Edge),
+    pub reals: List(Text),
+    pub roots: List(Root),
+
+    pub fn init() Dag {
+        Dag {
+            edges: List(Edge).init(heap.page()),
+            reals: List(Text).init(heap.page()),
+            roots: List(Root).init(heap.page()),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Dag { edges, reals, roots } = self
+        edges.deinit()
+        reals.deinit()
+        roots.deinit()
+    }
+}
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn set_flag(l: &mut List(bool), i: usize, v: bool) void {
+    if l.get_mut(i) is Some(f) { *f = v }
+}
+
+fn set_u8(l: &mut List(u8), i: usize, v: u8) void {
+    if l.get_mut(i) is Some(f) { *f = v }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn put_num(out: &mut List(u8), n: usize) Abort!void {
+    var digits = List(u8).init(heap.page())
+    defer digits.deinit()
+    var v = n
+    loop {
+        digits.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var k = digits.len()
+    while k > 0 {
+        k = k -% 1
+        out.push(*(digits.get(k) ?? return Err(Abort.Internal)))?
+    }
+    Ok()
+}
+
+// The 1-based line of byte `at` in file `file` of the pool (0: no file).
+fn line_of(ds: &Diagnostics, sp: ?diagnostics.Span) u32 {
+    let s = match sp {
+        Some(s) => s,
+        None => return 0,
+    }
+    let text = ds.file_text(s.file)
+    var n: u32 = 1
+    var i: usize = 0
+    let end = s.start as usize
+    while i < end and i < text.len {
+        if *(text.get(i) ?? break) == 10 { n = n +% 1 }
+        i = i +% 1
+    }
+    n
+}
+
+// The member whose real directory is `real`.
+fn member_of_real(ds: &Diagnostics, g: &Dag, real: []u8) ?u32 {
+    var k: u32 = 0
+    for r in g.reals.as_slice() {
+        if ds.get_text(r) == real { return Some(k) }
+        k = k +% 1
+    }
+    None
+}
+
+// `p` is `dir` or below it.
+fn under(p: []u8, dir: []u8) bool {
+    if p == dir { return true }
+    if dir.len == 0 or p.len <= dir.len { return false }
+    if not mem.starts_with(u8, p, dir) { return false }
+    // `dir` may end in `/` (the file system root).
+    *(dir.get(dir.len - 1) ?? return false) == 47 or *(p.get(dir.len) ?? return false) == 47
+}
+
+// The path dependencies reached from member `from`: the member's own
+// manifest (its dev-dependencies count), then through the manifest of each
+// dependency that is not a member.  An edge for each that is a member, a
+// root for each that is not.
+fn walk(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    g: &mut Dag,
+    from: u32,
+    start: Text,
+) Abort!void {
+    var work = List(Text).init(heap.page())
+    defer work.deinit()
+    // Beside each directory of `work`: reached through a dev-dependency.
+    var work_dev = List(bool).init(heap.page())
+    defer work_dev.deinit()
+    work.push(start)?
+    work_dev.push(false)?
+    var top = true
+    var mp = List(u8).init(heap.page())
+    defer mp.deinit()
+    var buf = List(u8).init(heap.page())
+    defer buf.deinit()
+    while work.len() > 0 {
+        let dir = work.pop() ?? break
+        let via_dev = work_dev.pop() ?? false
+        let is_top = top
+        top = false
+        let mt = workspace.manifest_in(ds, dir)?
+        mp.clear()
+        put(&mut mp, ds.get_text(mt))?
+        let mi = match project.read_manifest(env, ds, sp, mp.as_slice(), not is_top)? {
+            Some(i) => i,
+            None => continue,
+        }
+        var specs = List(DepSpec).init(heap.page())
+        defer specs.deinit()
+        var extra = List(Text).init(heap.page())
+        defer extra.deinit()
+        match sp.manifests.get(mi as usize) {
+            Some(m) => {
+                specs.extend_from_slice(m.dependencies.as_slice())?
+                if is_top { specs.extend_from_slice(m.dev_dependencies.as_slice())? }
+                extra.extend_from_slice(m.roots.as_slice())?
+                extra.extend_from_slice(m.path_entries.as_slice())?
+            },
+            None => return Err(Abort.Internal),
+        }
+        for x in extra.as_slice() {
+            if ds.get_text(x).len == 0 { continue }
+            let full = if *(ds.get_text(x).get(0) ?? &0u8) == 47 {
+                x
+            } else {
+                workspace.join_text(ds, dir, x)?
+            }
+            buf.clear()
+            if inputs.realpath_now(ds.get_text(full), &mut buf) {
+                let r = ds.text(buf.as_slice())?
+                if not has_root(ds, g, from, r, via_dev) {
+                    g.roots.push(Root { member: from, real: r, dev: via_dev })?
+                }
+            }
+        }
+        for spec in specs.as_slice() {
+            let p = match spec.path {
+                Some(p) => p,
+                None => continue,
+            }
+            let target = workspace.join_text(ds, dir, p)?
+            buf.clear()
+            if not inputs.realpath_now(ds.get_text(target), &mut buf) { continue }
+            let real = ds.text(buf.as_slice())?
+            match member_of_real(ds, g, ds.get_text(real)) {
+                Some(k) => {
+                    let line = line_of(ds, spec.span)
+                    g.edges.push(Edge {
+                        from: from,
+                        to: k,
+                        dev: spec.dev or via_dev,
+                        file: spec.manifest,
+                        line: line
+                    })?
+                },
+                None => {
+                    let dv = spec.dev or via_dev
+                    if has_root(ds, g, from, real, dv) { continue }
+                    g.roots.push(Root { member: from, real: real, dev: dv })?
+                    work.push(target)?
+                    work_dev.push(dv)?
+                },
+            }
+        }
+    }
+    Ok()
+}
+
+// `member` already has the root `real`, counted at least as widely as `dev`.
+fn has_root(ds: &Diagnostics, g: &Dag, member: u32, real: Text, dev: bool) bool {
+    for r in g.roots.as_slice() {
+        if r.member == member and ds.get_text(r.real) == ds.get_text(real) and (dev or not r.dev) {
+            return true
+        }
+    }
+    false
+}
+
+/// The graph of `ws` into `g` (manifests are read on `ds`, whose notes the
+/// caller drops).
+pub fn build(env: &Env, ds: &mut Diagnostics, ws: &Workspace, g: &mut Dag) Abort!void {
+    var buf = List(u8).init(heap.page())
+    defer buf.deinit()
+    for m in ws.members.as_slice() {
+        buf.clear()
+        let ok = inputs.realpath_now(ds.get_text(m.dir), &mut buf)
+        let real = if ok { ds.text(buf.as_slice())? } else { m.dir }
+        g.reals.push(real)?
+    }
+    var sp = project.search_path_init(ds, ".")?
+    defer sp.deinit()
+    var k: u32 = 0
+    while (k as usize) < ws.members.len() {
+        let m = *(ws.members.get(k as usize) ?? return Err(Abort.Internal))
+        walk(env, ds, &mut sp, g, k, m.dir)?
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// Whether the edge counts: dev-dependencies only when `dev`.
+fn counts(e: &Edge, dev: bool) bool { dev or not e.dev }
+
+/// A dependency cycle between members (dev-dependencies excluded) as
+/// `a -> b -> a` into `out`; false when there is none.
+pub fn cycle(ds: &Diagnostics, ws: &Workspace, g: &Dag, out: &mut List(u8)) Abort!bool {
+    let n = ws.members.len()
+    // 0 unseen, 1 on the stack, 2 done.
+    var state = List(u8).init(heap.page())
+    defer state.deinit()
+    var i: usize = 0
+    while i < n {
+        state.push(0)?
+        i = i +% 1
+    }
+    // The stack of members on the current path and, beside it, the next
+    // edge each will look at.
+    var stack = List(u32).init(heap.page())
+    defer stack.deinit()
+    var cursor = List(usize).init(heap.page())
+    defer cursor.deinit()
+    var s: u32 = 0
+    while (s as usize) < n {
+        if *(state.get(s as usize) ?? return Err(Abort.Internal)) != 0 {
+            s = s +% 1
+            continue
+        }
+        set_u8(&mut state, s as usize, 1)
+        stack.push(s)?
+        cursor.push(0)?
+        while stack.len() > 0 {
+            let top = *(stack.get(stack.len() -% 1) ?? return Err(Abort.Internal))
+            let at = *(cursor.get(cursor.len() -% 1) ?? return Err(Abort.Internal))
+            if at >= g.edges.len() {
+                set_u8(&mut state, top as usize, 2)
+                let _ = stack.pop()
+                let _ = cursor.pop()
+                continue
+            }
+            if cursor.get_mut(cursor.len() -% 1) is Some(c) { *c = at +% 1 }
+            let e = *(g.edges.get(at) ?? return Err(Abort.Internal))
+            if e.from != top or e.dev { continue }
+            let st = *(state.get(e.to as usize) ?? return Err(Abort.Internal))
+            if st == 1 {
+                // The path from `e.to` to here, then `e.to` again.
+                var started = false
+                for v in stack.as_slice() {
+                    if v == e.to { started = true }
+                    if started {
+                        put(
+                            out,
+                            ds.get_text(
+                                (ws.members.get(v as usize) ?? return Err(Abort.Internal)).name,
+                            ),
+                        )?
+                        put(out, " -> ")?
+                    }
+                }
+                put(
+                    out,
+                    ds.get_text((ws.members.get(e.to as usize) ?? return Err(Abort.Internal)).name),
+                )?
+                return Ok(true)
+            }
+            if st == 0 {
+                set_u8(&mut state, e.to as usize, 1)
+                stack.push(e.to)?
+                cursor.push(0)?
+            }
+        }
+        s = s +% 1
+    }
+    Ok(false)
+}
+
+/// The members reached from `start` along the edges (forward: its
+/// dependencies; else its dependents), `start` excluded; flags per member.
+pub fn closure(
+    g: &Dag,
+    n: usize,
+    start: u32,
+    forward: bool,
+    dev: bool,
+    flags: &mut List(bool),
+) Abort!void {
+    flags.clear()
+    var i: usize = 0
+    while i < n {
+        flags.push(false)?
+        i = i +% 1
+    }
+    var work = List(u32).init(heap.page())
+    defer work.deinit()
+    work.push(start)?
+    while work.len() > 0 {
+        let at = work.pop() ?? break
+        for e in g.edges.as_slice() {
+            if not counts(&e, dev) { continue }
+            let (a, b) = if forward { (e.from, e.to) } else { (e.to, e.from) }
+            if a != at or b == start { continue }
+            if *(flags.get(b as usize) ?? return Err(Abort.Internal)) { continue }
+            set_flag(flags, b as usize, true)
+            work.push(b)?
+        }
+    }
+    Ok()
+}
+
+// --- git ---
+
+// NUL-joined words into `out`.
+fn words2(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    put(out, a)?
+    put(out, "\x00")?
+    put(out, b)?
+    Ok()
+}
+
+fn first_line(s: []u8) []u8 {
+    var j: usize = 0
+    while j < s.len and byte(s, j) != 10 { j = j +% 1 }
+    s.slice(0, j) ?? ""
+}
+
+// `git ARGS` in `cwd`: stdout (without the trailing newline) into `out`.
+fn git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
+    var why = List(u8).init(heap.page())
+    defer why.deinit()
+    let g = deps.run_git(env, args, cwd, out, &mut why)?
+    match g {
+        deps.Git.Ok => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn refuse(err: &mut List(u8), msg: []u8, a: []u8, msg2: []u8, help: []u8) Abort!void {
+    put(err, "error: ")?
+    put(err, msg)?
+    put(err, a)?
+    put(err, msg2)?
+    put(err, "\n  = help: ")?
+    put(err, help)?
+    put(err, "\n")
+}
+
+// Whether `rev` names a commit.
+fn is_commit(env: &Env, top: []u8, rev: []u8) Abort!bool {
+    var args = List(u8).init(heap.page())
+    defer args.deinit()
+    put(&mut args, "rev-parse\x00--verify\x00--quiet\x00")?
+    put(&mut args, rev)?
+    put(&mut args, "^{commit}")?
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    git(env, args.as_slice(), top, &mut o)
+}
+
+/// The base commit of `rev` ("": the default branch: `origin/HEAD`, then
+/// `main`, `master`) and HEAD's merge base with it into `base`; false with
+/// the refusal in `err` (an unknown revision, no default branch, a shallow
+/// clone without the base).
+pub fn base_commit(
+    env: &Env,
+    top: []u8,
+    rev: []u8,
+    base: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    var name = List(u8).init(heap.page())
+    defer name.deinit()
+    if rev.len > 0 {
+        if not is_commit(env, top, rev)? {
+            refuse(
+                err,
+                "unknown revision `",
+                rev,
+                "`",
+                "give a branch, tag or commit that exists here (`git branch -a`); a CI checkout may need `git fetch origin BRANCH` first",
+            )?
+            return Ok(false)
+        }
+        put(&mut name, rev)?
+    } else {
+        var o = List(u8).init(heap.page())
+        defer o.deinit()
+        if git(env, "symbolic-ref\x00--short\x00refs/remotes/origin/HEAD", top, &mut o)? and
+            first_line(o.as_slice()).len > 0 and
+            is_commit(env, top, first_line(o.as_slice()))? {
+            put(&mut name, first_line(o.as_slice()))?
+        } else if is_commit(env, top, "main")? {
+            put(&mut name, "main")?
+        } else if is_commit(env, top, "master")? {
+            put(&mut name, "master")?
+        } else {
+            put(
+                err,
+                "error: no default branch found to compare with (no `origin/HEAD`, `main` or `master`)\n",
+            )?
+            put(
+                err,
+                "  = help: name the revision: `--affected=REV`, e.g. `--affected=origin/main`\n",
+            )?
+            return Ok(false)
+        }
+    }
+    var args = List(u8).init(heap.page())
+    defer args.deinit()
+    words2(&mut args, "merge-base\x00HEAD", name.as_slice())?
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    if git(env, args.as_slice(), top, &mut o)? and first_line(o.as_slice()).len > 0 {
+        put(base, first_line(o.as_slice()))?
+        return Ok(true)
+    }
+    var sh = List(u8).init(heap.page())
+    defer sh.deinit()
+    if git(env, "rev-parse\x00--is-shallow-repository", top, &mut sh)? and
+        first_line(sh.as_slice()) == "true" {
+        refuse(
+            err,
+            "this is a shallow clone and does not hold the common ancestor with `",
+            name.as_slice(),
+            "`",
+            "deepen it: `git fetch --deepen=100` (or `git fetch --unshallow`), or pass a revision the clone has",
+        )?
+    } else {
+        refuse(
+            err,
+            "HEAD and `",
+            name.as_slice(),
+            "` have no common ancestor",
+            "pass the revision your branch started from: `--affected=REV`",
+        )?
+    }
+    Ok(false)
+}
+
+/// The files that differ from `base` (committed, staged, unstaged, deleted,
+/// renamed under both names) and the untracked ones, as paths below `top`
+/// joined to its real path, into `out`.  False: `git` failed (in `err`).
+pub fn changed_files(
+    env: &Env,
+    ds: &mut Diagnostics,
+    top: []u8,
+    base: []u8,
+    out: &mut List(Text),
+    err: &mut List(u8),
+) Abort!bool {
+    var args = List(u8).init(heap.page())
+    defer args.deinit()
+    put(&mut args, "diff\x00--name-only\x00-z\x00--no-renames\x00--no-ext-diff\x00")?
+    put(&mut args, base)?
+    var raw = List(u8).init(heap.page())
+    defer raw.deinit()
+    if not git(env, args.as_slice(), top, &mut raw)? {
+        put(err, "error: `git diff` failed\n  = help: run `git status` in the repository\n")?
+        return Ok(false)
+    }
+    var un = List(u8).init(heap.page())
+    defer un.deinit()
+    if not git(env, "ls-files\x00--others\x00--exclude-standard\x00-z", top, &mut un)? {
+        put(err, "error: `git ls-files` failed\n  = help: run `git status` in the repository\n")?
+        return Ok(false)
+    }
+    let top_t = ds.text(top)?
+    var j = List(u8).init(heap.page())
+    defer j.deinit()
+    for blob in [raw.as_slice(), un.as_slice()] {
+        var a: usize = 0
+        while a < blob.len {
+            var b = a
+            while b < blob.len and byte(blob, b) != 0 { b = b +% 1 }
+            if b > a {
+                let rel = ds.text(blob.slice(a, b) ?? "")?
+                out.push(workspace.join_text(ds, top_t, rel)?)?
+            }
+            a = b +% 1
+        }
+    }
+    Ok(true)
+}
+
+// --- the affected set ---
+
+// Files no compile reads: git's own, build outputs, notes.
+fn ignorable(rel: []u8) bool {
+    if mem.starts_with(u8, rel, ".git/") or mem.starts_with(u8, rel, "target/") { return true }
+    mem.starts_with(u8, rel, ".github/") or rel == ".gitignore"
+}
+
+// The file `name` below `root` (`name` has no `/`).
+fn is_root_file(p: []u8, root: []u8, name: []u8) bool {
+    if not under(p, root) or p.len <= root.len { return false }
+    let rest = p.slice(root.len, p.len) ?? ""
+    let rest2 = if mem.starts_with(u8, rest, "/") { rest.slice(1, rest.len) ?? "" } else { rest }
+    rest2 == name
+}
+
+/// The members that a change since `rev` ("": the default branch) can
+/// reach, one flag per member of `ws` in `flags`; `dev`: through
+/// dev-dependencies too (the `test` command).  `reason` is set (non-empty)
+/// when everything is affected, the sentence that says why (`charmi.lock
+/// changed`).  False: refused, `err` has the message.
+pub fn affected(
+    env: &Env,
+    ds: &mut Diagnostics,
+    ws: &Workspace,
+    g: &Dag,
+    rev: []u8,
+    dev: bool,
+    search: []Text,
+    cmd: []u8,
+    flags: &mut List(bool),
+    reason: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    var root_real = List(u8).init(heap.page())
+    defer root_real.deinit()
+    let rd = ds.get_text(ws.root)
+    if not inputs.realpath_now(if rd.len == 0 { "." } else { rd }, &mut root_real) {
+        put(err, "error: cannot read the package directory\n")?
+        return Ok(false)
+    }
+    var top = List(u8).init(heap.page())
+    defer top.deinit()
+    if not git(env, "rev-parse\x00--show-toplevel", root_real.as_slice(), &mut top)? or
+        first_line(top.as_slice()).len == 0 {
+        put(err, "error: ")?
+        put(err, cmd)?
+        put(err, " needs a git repository, and ")?
+        put(err, root_real.as_slice())?
+        put(err, " is not in one\n  = help: ")?
+        put(
+            err,
+            if mem.starts_with(u8, cmd, "`charmi query") {
+                "run it in a clone\n"
+            } else {
+                "run it in a clone, or build everything without `--affected`\n"
+            },
+        )?
+        return Ok(false)
+    }
+    var top_real = List(u8).init(heap.page())
+    defer top_real.deinit()
+    if not inputs.realpath_now(first_line(top.as_slice()), &mut top_real) {
+        put(&mut top_real, first_line(top.as_slice()))?
+    }
+    var base = List(u8).init(heap.page())
+    defer base.deinit()
+    if not base_commit(env, top_real.as_slice(), rev, &mut base, err)? { return Ok(false) }
+    var changed = List(Text).init(heap.page())
+    defer changed.deinit()
+    if not changed_files(env, ds, top_real.as_slice(), base.as_slice(), &mut changed, err)? {
+        return Ok(false)
+    }
+    classify(env, ds, ws, g, root_real.as_slice(), changed.as_slice(), dev, search, flags, reason)?
+    Ok(true)
+}
+
+/// `affected` for a given list of changed files (absolute, normalized).
+pub fn classify(
+    env: &Env,
+    ds: &mut Diagnostics,
+    ws: &Workspace,
+    g: &Dag,
+    root: []u8,
+    changed: []Text,
+    dev: bool,
+    search: []Text,
+    flags: &mut List(bool),
+    reason: &mut List(u8),
+) Abort!void {
+    let n = ws.members.len()
+    flags.clear()
+    var i: usize = 0
+    while i < n {
+        flags.push(false)?
+        i = i +% 1
+    }
+    var std_dir = List(u8).init(heap.page())
+    defer std_dir.deinit()
+    var std_real = List(u8).init(heap.page())
+    defer std_real.deinit()
+    driver.default_stdlib(env, &mut std_dir)?
+    if not inputs.realpath_now(std_dir.as_slice(), &mut std_real) { std_real.clear() }
+    // Each member's directory as the workspace spells it (a symlink is not
+    // resolved), beside `g.reals`.
+    var lexical = List(Text).init(heap.page())
+    defer lexical.deinit()
+    let root_t = ds.text(root)?
+    for m in ws.members.as_slice() { lexical.push(workspace.join_text(ds, root_t, m.rel)?)? }
+    var all = false
+    for ct in changed {
+        let p = ds.get_text(ct)
+        var rel: []u8 = p
+        if under(p, root) and p.len > root.len {
+            rel = p.slice(root.len, p.len) ?? p
+            if mem.starts_with(u8, rel, "/") { rel = rel.slice(1, rel.len) ?? rel }
+        }
+        if is_root_file(p, root, "charmi.lock") and reason.len() == 0 {
+            put(reason, "charmi.lock changed")?
+            all = true
+        } else if is_root_file(p, root, "charmi.toml") and reason.len() == 0 {
+            put(reason, "the root charmi.toml changed")?
+            all = true
+        } else if std_real.len() > 0 and under(p, std_real.as_slice()) and reason.len() == 0 {
+            put(reason, "the standard library changed")?
+            all = true
+        }
+        if ignorable(rel) { continue }
+        // A `-I` directory is searched by every member's compile.
+        for sd in search {
+            if under(p, ds.get_text(sd)) and reason.len() == 0 {
+                put(reason, "a `-I` directory changed")?
+                all = true
+            }
+        }
+        // Every member whose package directory holds the file: a package
+        // owns its whole directory (`@embed_file` may name any file in it,
+        // nested members' too), so a root package is reached by any change
+        // below it.  A member directory that is a symlink is also matched by
+        // its own place (git reports the link, not the files behind it).
+        var k: u32 = 0
+        for r in g.reals.as_slice() {
+            if under(p, ds.get_text(r)) { set_flag(flags, k as usize, true) }
+            k = k +% 1
+        }
+        k = 0
+        for lex in lexical.as_slice() {
+            if under(p, ds.get_text(lex)) { set_flag(flags, k as usize, true) }
+            k = k +% 1
+        }
+        for r in g.roots.as_slice() {
+            if r.dev and not dev { continue }
+            if under(p, ds.get_text(r.real)) { set_flag(flags, r.member as usize, true) }
+        }
+    }
+    if all {
+        i = 0
+        while i < n {
+            set_flag(flags, i, true)
+            i = i +% 1
+        }
+        return Ok()
+    }
+    // The dependents of every member reached.
+    var seeds = List(bool).init(heap.page())
+    defer seeds.deinit()
+    seeds.extend_from_slice(flags.as_slice())?
+    var changed_any = true
+    while changed_any {
+        changed_any = false
+        for e in g.edges.as_slice() {
+            if not counts(&e, dev) { continue }
+            if *(flags.get(e.to as usize) ?? return Err(Abort.Internal)) and
+                not *(flags.get(e.from as usize) ?? return Err(Abort.Internal)) {
+                set_flag(flags, e.from as usize, true)
+                changed_any = true
+            }
+        }
+    }
+    Ok()
+}
+
+/// `Affected: 3 of 41 packages (util, http, app)` (or `all N packages (WHY)`,
+/// or `none of N packages`) into `out`, without the newline; `unselected`:
+/// members reached that `-p` / `--exclude` left out.
+pub fn summary(
+    ds: &Diagnostics,
+    ws: &Workspace,
+    flags: []bool,
+    reason: []u8,
+    unselected: usize,
+    out: &mut List(u8),
+) Abort!void {
+    var count: usize = 0
+    for f in flags { if f { count = count +% 1 } }
+    let n = ws.members.len()
+    put(out, "Affected: ")?
+    if count == 0 and unselected > 0 {
+        put(out, "none of the selected packages (")?
+        put_num(out, unselected)?
+        put(out, " more affected but not selected)")?
+        return Ok()
+    }
+    if count == 0 {
+        put(out, "none of ")?
+        put_num(out, n)?
+        put(out, if n == 1 { " package" } else { " packages" })?
+        put(out, " (no change reaches one)")?
+        return Ok()
+    }
+    if reason.len > 0 {
+        put(out, "all ")?
+        put_num(out, n)?
+        put(out, if n == 1 { " package (" } else { " packages (" })?
+        put(out, reason)?
+        put(out, ")")?
+        return Ok()
+    }
+    put_num(out, count)?
+    put(out, " of ")?
+    put_num(out, n)?
+    put(out, if n == 1 { " package (" } else { " packages (" })?
+    var first = true
+    var k: usize = 0
+    for m in ws.members.as_slice() {
+        if *(flags.get(k) ?? &false) {
+            if not first { put(out, ", ")? }
+            first = false
+            put(out, ds.get_text(m.name))?
+        }
+        k = k +% 1
+    }
+    if unselected > 0 {
+        put(out, "; ")?
+        put_num(out, unselected)?
+        put(out, " more affected but not selected")?
+    }
+    put(out, ")")
+}
+
+test "under is a path prefix on a boundary" {
+    testing.expect(under("/a/b/c", "/a/b"))?
+    testing.expect(under("/a/b", "/a/b"))?
+    testing.expect(not under("/a/bc", "/a/b"))?
+    testing.expect(not under("/a", "/a/b"))?
+    testing.expect(under("/x", "/"))?
+}
+
+test "ignorable files" {
+    testing.expect(not ignorable("README.md"))?
+    testing.expect(ignorable("target/dev/app"))?
+    testing.expect(not ignorable("src/main.charmi"))?
+    testing.expect(not ignorable("data/seed.txt"))?
+}
