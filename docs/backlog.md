@@ -989,3 +989,11 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - A tuple parameter gives C011 (the stray C012 is fixed).
 - Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
 - Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
+
+## std.pipe unit 6 leftovers (lane 11y-u5, D-2192)
+
+- LSP hover on a `pipe.Stack(..)` type (or a const bound to one) should list its layers by level (bytes / framer / frames /
+  messages); needs a type-level hover provider that reads the instance's `L.fields`.
+- `pipe.upgrade` is one-way between two stacks; a protocol that falls back (WebSocket close back to HTTP keep-alive) builds a
+  third stack.  A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none.
+- Switching a framer inside one stack (a runtime-variant stack) was rejected for now (D-2192 item 4).
