@@ -80,6 +80,9 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   HEAD at -O2 against 177 s by HEAD's own charmc): the speed-up reaches the chain build when the next link is cut
   (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
 
+- **11m `@noescape` on interface members (D-1721):** check every `@satisfies(I)` implementation against the member's
+  promise at the type (today only implementations in a function table, i.e. made into a `dyn` view, get B005), and
+  T060 for a member parameter whose type holds no reference (types that depend on `Self`).  Then `fn` types.
 - **11m summary pass (D-1720 item 6): +20% user CPU on charmc's `check`.**  Skip the summary of a function no
   `Callee.Fn` call reaches (entry points, functions only called through `fn` values or vtables), and of a callee whose
   parameters hold no reference (its summary is empty by type); measure how many of charmc's functions that leaves.
