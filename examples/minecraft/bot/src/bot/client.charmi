@@ -14,20 +14,23 @@ import bot.conn.BotConn
 import bot.conn.BotError
 import mc.auth.offline
 import mc.proto.ids
+import mc.proto.codec
 import mc.proto.packets.configuration.ClientInformation
 import mc.proto.packets.configuration.FinishAck
+import mc.proto.packets.configuration.KnownPack
 import mc.proto.packets.handshake.Intention
 import mc.proto.packets.login.LoginAcknowledged
 import mc.proto.packets.login.LoginStart
+import mc.proto.packets.login.SetCompression
 import mc.proto.packets.play
 import mc.proto.packets.status.PingRequest
+import mc.proto.packets.status.PongResponse
 import mc.proto.packets.status.StatusRequest
-import mc.proto.reader.Reader
 import mc.proto.types.Position
 import mc.proto.types.ProtoError
-import mc.proto.writer.ListSink
-import mc.proto.writer.Sink
 import mc.version
+import std.wire.packet
+import std.wire.wire
 import std.collections.List
 import std.crypto.Random
 import std.math.float
@@ -221,8 +224,7 @@ fn status_ping(n: &net.Net, opts: &Options, clock: &Clock, alloc: Allocator) Bot
     expect(&mut c, ids.STATUS_CB_RESPONSE, -1, clock, &mut buf)?
     c.send_packet(PingRequest, &PingRequest { payload: 6161 })?
     expect(&mut c, ids.STATUS_CB_PONG, -1, clock, &mut buf)?
-    var r = Reader.of(buf.as_slice())
-    let echoed = r.read_i64()?
+    let echoed = codec.decode(PongResponse, buf.as_slice())?.payload
     if echoed != 6161 { return Err(BotError.Proto(ProtoError.OutOfRange)) }
     Ok()
 }
@@ -267,8 +269,7 @@ fn login(
         match c.poll(buf)? {
             Some(id) => {
                 if id == ids.LOGIN_CB_SET_COMPRESSION {
-                    var r = Reader.of(buf.as_slice())
-                    let t = r.read_varint()?
+                    let t = codec.decode(SetCompression, buf.as_slice())?.threshold
                     c.set_compression(if t < 0 { None } else { Some(t.bit_cast(u32)) })
                 } else if id == ids.LOGIN_CB_SUCCESS {
                     c.send_packet(LoginAcknowledged, &LoginAcknowledged.new())?
@@ -302,7 +303,7 @@ fn configure(c: &mut BotConn, opts: &Options, clock: &Clock, buf: &mut List(u8))
         match c.poll(buf)? {
             Some(id) => {
                 if id == ids.CONFIG_CB_KNOWN_PACKS {
-                    known_packs(c, buf)?
+                    known_packs(c)?
                 } else if id == ids.CONFIG_CB_FINISH {
                     c.send_packet(FinishAck, &FinishAck.new())?
                     return Ok()
@@ -316,17 +317,19 @@ fn configure(c: &mut BotConn, opts: &Options, clock: &Clock, buf: &mut List(u8))
     }
 }
 
-// Known Packs (serverbound): minecraft:core 1.21.1, built with the sink
-// (`KnownPacksIn` is the server's raw view of it).
-fn known_packs(c: &mut BotConn, buf: &mut List(u8)) BotError!void {
-    buf.clear()
-    var s = ListSink.of(buf)
-    Sink.put_varint(&mut s, ids.CONFIG_SB_KNOWN_PACKS)?
-    Sink.put_varint(&mut s, 1)?
-    Sink.put_string(&mut s, version.PACK_NAMESPACE)?
-    Sink.put_string(&mut s, version.PACK_ID)?
-    Sink.put_string(&mut s, version.PACK_VERSION)?
-    c.send_payload(buf.as_slice())
+// Known Packs (serverbound): minecraft:core 1.21.1.
+fn known_packs(c: &mut BotConn) BotError!void {
+    let core: [1]KnownPack = [
+        KnownPack { namespace: version.PACK_NAMESPACE, id: version.PACK_ID, version: version.PACK_VERSION },
+    ]
+    c.send_packet(KnownPacksReply, &KnownPacksReply { packs: &core })
+}
+
+/// Known Packs (serverbound) as a client writes it; the server reads the
+/// packs undecoded (`KnownPacksIn`: decoding a list would need storage).
+@packet(ids.CONFIG_SB_KNOWN_PACKS)
+const KnownPacksReply = struct {
+    @wire(.List, max = 64) pub packs: []KnownPack,
 }
 
 fn later(t: Instant, ms: u64) Instant { t.checked_add(Duration.from_millis(ms)) ?? t }
@@ -358,20 +361,14 @@ fn play_loop(
             Some(id) => {
                 stats.packets = stats.packets +% 1
                 if id == ids.PLAY_CB_KEEP_ALIVE {
-                    var r = Reader.of(buf.as_slice())
-                    let k = r.read_i64()?
-                    c.send_packet(play.KeepAliveIn, &play.KeepAliveIn { id: k })?
+                    let k = codec.decode(play.KeepAliveOut, buf.as_slice())?
+                    c.send_packet(play.KeepAliveIn, &play.KeepAliveIn { id: k.id })?
                     stats.keep_alives = stats.keep_alives +% 1
                 } else if id == ids.PLAY_CB_SYNC_POSITION {
-                    var r = Reader.of(buf.as_slice())
-                    x = r.read_f64()?
-                    let _ = r.read_f64()?
-                    z = r.read_f64()?
-                    let _ = r.read_f32()?
-                    let _ = r.read_f32()?
-                    let _ = r.read_i8()?
-                    let t = r.read_varint()?
-                    c.send_packet(play.ConfirmTeleport, &play.ConfirmTeleport { id: t })?
+                    let sync = codec.decode(play.SyncPosition, buf.as_slice())?
+                    x = sync.x
+                    z = sync.z
+                    c.send_packet(play.ConfirmTeleport, &play.ConfirmTeleport { id: sync.teleport_id })?
                     stats.teleports = stats.teleports +% 1
                     confirmed = true
                 } else if id == ids.PLAY_CB_DISCONNECT {

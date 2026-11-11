@@ -13,10 +13,8 @@
 package bot
 
 import mc.proto.codec
-import mc.proto.reader.Reader
+import mc.proto.codec.MC
 import mc.proto.types.ProtoError
-import mc.proto.writer
-import mc.proto.writer.ListSink
 import std.collections.List
 import std.compress.InflateError
 import std.compress.zlib
@@ -26,9 +24,16 @@ import std.mem.AllocError
 import std.mem.Allocator
 import std.net
 import std.time.Duration
+import std.wire
+import std.wire.Framing
+import std.wire.In
+import std.wire.Out
+import std.wire.Prefix
 
 /// The largest frame (a 3-byte VarInt).
 pub const FRAME_CAP: usize = 2097151
+/// A frame: a VarInt length of at most 3 bytes, then 1..FRAME_CAP bytes.
+const FRAME: Framing = Framing { prefix: Prefix.Varint, max_bytes: Some(3), min: 1, max: FRAME_CAP }
 /// The largest inflated packet.
 pub const INFLATED_CAP: usize = 8388608
 /// The most one read takes.
@@ -44,6 +49,8 @@ pub const BotError = enum {
     /// The server closed the connection.
     Closed,
     @from Proto(ProtoError),
+    /// A bad frame (std.wire says why).
+    @from Wire(wire.Error),
     @from Inflate(InflateError),
     /// The server sent a Disconnect.
     Kicked,
@@ -57,6 +64,7 @@ pub const BotError = enum {
             BotError.Io(_) => "I/O error",
             BotError.Closed => "closed by the server",
             BotError.Proto(_) => "protocol error",
+            BotError.Wire(_) => "protocol error",
             BotError.Inflate(_) => "bad compressed packet",
             BotError.Kicked => "kicked",
             BotError.TimedOut => "timed out",
@@ -71,41 +79,27 @@ pub fn frame_packet(
     packet: []u8,
     threshold: ?u32,
     alloc: Allocator,
-    out: &mut List(u8),
+    out: &mut Out,
 ) BotError!void {
     let n = packet.len
+    let at = out.mark()
     match threshold {
-        None => {
-            put_len(out, n)?
-            Ok(out.extend_from_slice(packet)?)
-        },
+        None => out.raw(packet)?,
         Some(t) => {
             if n >= (t as usize) {
                 var z = List(u8).init(alloc)
                 defer z.deinit()
                 zlib.compress(alloc, packet, 1, &mut z)?
-                let dl = writer.varint_len(
-                    i32.try_from(n) ?? return Err(BotError.Proto(ProtoError.TooLarge)),
-                )
-                put_len(out, dl +% z.len())?
-                put_len(out, n)?
-                out.extend_from_slice(z.as_slice())?
-                Ok()
+                let dl = i32.try_from(n) ?? return Err(BotError.Proto(ProtoError.TooLarge))
+                out.varint("data length", i32, MC.varint, dl)?
+                out.raw(z.as_slice())?
             } else {
-                put_len(out, n +% 1)?
-                out.push(0)?
-                Ok(out.extend_from_slice(packet)?)
+                out.byte(0)?
+                out.raw(packet)?
             }
         },
     }
-}
-
-fn put_len(out: &mut List(u8), n: usize) BotError!void {
-    let v = i32.try_from(n) ?? return Err(ProtoError.TooLarge)
-    var buf: [5]u8 = [0u8] ** 5
-    let k = writer.varint_into(v, &mut buf)
-    let s: []u8 = &buf
-    Ok(out.extend_from_slice(s.slice(0, k) ?? s)?)
+    Ok(wire.end_frame(MC, FRAME, out, at)?)
 }
 
 /// The frames read and not yet taken (a pure part of `BotConn`, tested
@@ -132,22 +126,10 @@ pub const Inbound = linear struct {
     /// (cleared first); None until one is complete.
     pub fn next(self: &mut Self, out: &mut List(u8)) BotError!?i32 {
         let all = self.data.as_slice()
-        let rest = all.slice(self.pos, all.len) ?? ""
-        var r = Reader.of(rest)
-        let len = match r.read_varint() {
-            Ok(v) => v,
-            Err(ProtoError.Truncated) => {
-                if r.position() >= 3 { return Err(ProtoError.VarIntTooLong) }
-                return Ok(None)
-            },
-            Err(e) => return Err(e),
-        }
-        if r.position() > 3 or len <= 0 { return Err(ProtoError.OutOfRange) }
-        let n = (len as i64).bit_cast(u64) as usize
-        if n > FRAME_CAP { return Err(ProtoError.TooLarge) }
-        if r.remaining() < n { return Ok(None) }
-        let start = self.pos +% r.position()
-        let body = all.slice(start, start +% n) ?? return Err(ProtoError.Truncated)
+        var r = In { pos: self.pos }
+        let Some(body) = wire.next_frame(MC, FRAME, all, &mut r)? else { return Ok(None) }
+        let start = r.pos -% body.len
+        let n = body.len
         out.clear()
         unpack(body, self.threshold, out)?
         self.pos = start +% n
@@ -163,9 +145,9 @@ pub const Inbound = linear struct {
             old.deinit()
             self.pos = 0
         }
-        var pr = Reader.of(out.as_slice())
-        let id = pr.read_varint()?
-        let skip = pr.position()
+        var pr = In { pos: 0 }
+        let id = pr.varint("id", out.as_slice(), i32, MC.varint)?
+        let skip = pr.pos
         let payload = List(u8).from_slice(out.alloc, out.as_slice().slice(skip, out.len()) ?? "")?
         let old = mem.replace(List(u8), out, payload)
         old.deinit()
@@ -183,9 +165,9 @@ fn unpack(body: []u8, threshold: ?u32, out: &mut List(u8)) BotError!void {
     match threshold {
         None => Ok(out.extend_from_slice(body)?),
         Some(_) => {
-            var r = Reader.of(body)
-            let dl = r.read_varint()?
-            let rest = body.slice(r.position(), body.len) ?? return Err(ProtoError.Truncated)
+            var r = In { pos: 0 }
+            let dl = r.varint("data length", body, i32, MC.varint)?
+            let rest = r.rest(body)
             if dl == 0 { return Ok(out.extend_from_slice(rest)?) }
             if dl < 0 { return Err(ProtoError.OutOfRange) }
             let declared = (dl as i64).bit_cast(u64) as usize
@@ -202,8 +184,8 @@ pub const BotConn = linear struct {
     stream: net.TcpStream,
     inbound: Inbound,
     // The packet being built and its frame.
-    packet: List(u8),
-    frame: List(u8),
+    packet: Out,
+    frame: Out,
     // The read buffer, READ_CHUNK bytes from the allocator: inline it would
     // be copied through `connect`'s frames (P007 at -O0, D-421).
     rbuf: List(u8),
@@ -233,8 +215,8 @@ pub const BotConn = linear struct {
         Ok(BotConn {
             stream: s,
             inbound: Inbound.init(alloc),
-            packet: List(u8).init(alloc),
-            frame: List(u8).init(alloc),
+            packet: Out.init(alloc),
+            frame: Out.init(alloc),
             rbuf: rbuf,
             alloc: alloc,
             bytes_in: 0,
@@ -250,15 +232,14 @@ pub const BotConn = linear struct {
     /// Sends the packet `*p` (ID and fields).
     pub fn send_packet(self: &mut Self, comptime P: type, p: &P) BotError!void {
         self.packet.clear()
-        var s = ListSink.of(&mut self.packet)
-        codec.encode_packet(P, p, ListSink, &mut s)?
+        codec.encode_packet(P, p, &mut self.packet)?
         self.send_built()
     }
 
     /// Sends an encoded packet (ID and fields).
     pub fn send_payload(self: &mut Self, payload: []u8) BotError!void {
         self.packet.clear()
-        self.packet.extend_from_slice(payload)?
+        self.packet.raw(payload)?
         self.send_built()
     }
 
@@ -266,7 +247,7 @@ pub const BotConn = linear struct {
         self.frame.clear()
         frame_packet(self.packet.as_slice(), self.inbound.threshold, self.alloc, &mut self.frame)?
         self.stream.write_all(self.frame.as_slice())?
-        self.bytes_out = self.bytes_out +% (self.frame.len() as u64)
+        self.bytes_out = self.bytes_out +% (self.frame.as_slice().len as u64)
         Ok()
     }
 
@@ -320,9 +301,10 @@ import std.testing
 
 // One packet framed with `threshold` and read back.
 fn round_trip(alloc: Allocator, packet: []u8, threshold: ?u32) !bool {
-    var f = List(u8).init(alloc)
-    defer f.deinit()
-    frame_packet(packet, threshold, alloc, &mut f)?
+    var frame = Out.init(alloc)
+    defer frame.deinit()
+    frame_packet(packet, threshold, alloc, &mut frame)?
+    let f = frame.as_slice()
     var inb = Inbound.init(alloc)
     defer inb.deinit()
     inb.threshold = threshold
@@ -332,10 +314,10 @@ fn round_trip(alloc: Allocator, packet: []u8, threshold: ?u32) !bool {
     var i: usize = 0
     var id: ?i32 = None
     var early = false
-    while i < f.len() {
-        inb.push(f.as_slice().slice(i, i +% 1) ?? "")?
+    while i < f.len {
+        inb.push(f.slice(i, i +% 1) ?? "")?
         id = inb.next(&mut out)?
-        if id.is_some() and i +% 1 < f.len() { early = true }
+        if id.is_some() and i +% 1 < f.len { early = true }
         i = i +% 1
     }
     let first = *(packet.get(0) ?? &0)
