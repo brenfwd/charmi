@@ -798,3 +798,25 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
   inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
   instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).
+
+## Phase 12l: remote build cache (unit 1 landed on branch 12l; owner: 12l unit 2)
+
+- **Settings beyond the environment**: `[cache] remote` in the workspace root manifest (a token-looking value D004),
+  `--remote-cache-write` and `--no-remote-cache`.  The cache layer (buildcache.load/store) sees only `env`; unit 2
+  threads one settings value (resolved per command, the variable wins) from cli's Options to every load and store
+  (buildstore, checkcache, driver's obj sites).
+- **`charmi cache verify [--sample N|--all]`** (D-2092): needs a record of remote `build` hits (the command line and
+  directory) to rebuild them with the cache off and compare bytes; `obj` hits are verified through the `build` entry
+  that names them.
+- **Parallel prefetch** of a `build` entry's `obj` (and 12b's `check`) entries once the `build` entry is fetched, and
+  **uploads in the background** awaited at exit with a time cap (today: synchronous, one curl per entry).
+- **`-v` status line** `Downloaded 3 cache entries (1.4 MB)` (12c's status lines).
+- **`--cache-twice` remote leg** in tests/run_tests.py (12a's twice-judging with a `file://` remote).
+- **Measurements on examples/minecraft and charmc** (checklist items 10 and 11): only the small test package and
+  hello were measured in unit 1.
+- **Review notes kept (reasons)**: the token stays in the environment of `charmi run` / `charmi test` children
+  (std's Command can only replace the whole environment; unit 2 passes a filtered one); a reused pid can start a
+  command with the previous command's failure count (at most one request fewer; add the start time to the line in
+  unit 2); the 30 s total limit also bounds a large upload on a slow link (scale it by size in unit 2); a crash leaves
+  a `.tmp-*` file in a `file://` remote (sweep files older than an hour on upload, unit 2); the header file is read
+  without a size cap and may set any header (documented: it is the user's own file).

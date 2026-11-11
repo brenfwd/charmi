@@ -77,7 +77,7 @@ class Store(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._auth()
         if self.server.fail:
-            self.send_response(500)
+            self.send_response(getattr(self.server, "fail_code", 500))
             self.end_headers()
             return
         body = self.server.blobs.get(self.path)
@@ -226,9 +226,11 @@ class FileRemote(RemoteCase):
         err = p.stderr.decode()
         build = [n for n in names if n.startswith("build/")][0]
         self.assertIn(
-            f"warning: remote cache entry {build} does not match its key or content hash; ignored\n"
-            "  = help: the remote's writer is broken or the entry was altered; `charmi cache verify` checks entries\n",
+            f"warning: remote cache {self.url}: entry {build} does not match its key or content hash; ignored\n"
+            "  = help: the entry was altered or its writer is broken: delete it on the server (CI writes it again), "
+            "or set CHARMI_NO_REMOTE_CACHE=1\n",
             err)
+        self.assertEqual(err.count("warning:"), 1, err)
         # Nothing bad was kept locally.
         ns, key = build.split("/")
         with open(os.path.join(self.remote, build), "rb") as f:
@@ -251,7 +253,8 @@ class FileRemote(RemoteCase):
             f.write(got[objs[0]])
         p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
         self.assertEqual(p.returncode, 0, p.stderr.decode())
-        self.assertIn(f"warning: remote cache entry {build} does not match its key or content hash", p.stderr.decode())
+        self.assertIn(f"warning: remote cache {self.url}: entry {build} does not match its key or content hash",
+                      p.stderr.decode())
 
     def test_missing_remote_is_one_warning(self) -> None:
         gone = os.path.join(self.tmp, "no-such-dir")
@@ -272,6 +275,19 @@ class FileRemote(RemoteCase):
             p = self.run_on(self.b, self.xb, env, args)
             self.assertEqual((p.returncode, p.stderr.decode()), (0, ""), (extra, args))
 
+    def test_cache_stats_shows_the_last_command(self) -> None:
+        self.write_remote()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0)
+        st = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, ["cache", "stats"])
+        lines = [l for l in st.stdout.decode().splitlines() if l.startswith("remote: ")]
+        self.assertEqual(len(lines), 1, st.stdout.decode())
+        self.assertRegex(lines[0], r"^remote: file://\S+; last command: [1-9][0-9]* hits, [0-9]+ misses, "
+                                   r"[0-9]+ \S+ down, 0 bytes up, 0 failures$")
+        # Without a remote and no record: no line.
+        st = self.run_on(self.a, os.path.join(self.tmp, "fresh-xdg"), {}, ["cache", "stats"])
+        self.assertNotIn("remote:", st.stdout.decode())
+
     def test_concurrent_writers_leave_whole_entries(self) -> None:
         c = make_package(os.path.join(self.tmp, "c"))
         xc = os.path.join(self.tmp, "xdg-c")
@@ -291,7 +307,9 @@ class FileRemote(RemoteCase):
         for name, data in remote_entries(self.remote).items():
             self.assertTrue(data.startswith(MAGIC), name)
             ns, key = name.split("/")
-            self.assertEqual(local_entry(self.xa, ns, key), data, name)
+            # The last writer's whole entry (a `build` entry's input log
+            # differs between checkouts; either is valid for the key).
+            self.assertIn(data, (local_entry(self.xa, ns, key), local_entry(xc, ns, key)), name)
         for ns in ("obj", "build"):
             self.assertFalse([f for f in os.listdir(os.path.join(self.remote, ns)) if ".tmp-" in f])
 
@@ -307,7 +325,7 @@ class Refusals(RemoteCase):
         self.assertEqual(
             self.refused({"CHARMI_REMOTE_CACHE": "http://cache.example.com/charmi"}),
             "error: CHARMI_REMOTE_CACHE=`http://cache.example.com/charmi` uses plain http to `cache.example.com`, "
-            "which is not this machine or a private network\n"
+            "which is not this machine\n"
             "  = help: use https://cache.example.com/charmi\n")
 
     def test_write_without_a_remote(self) -> None:
@@ -316,6 +334,11 @@ class Refusals(RemoteCase):
             "error: CHARMI_REMOTE_CACHE_WRITE=1 needs a remote cache to write to\n"
             "  = help: set CHARMI_REMOTE_CACHE=URL (an https:// server or a file:// directory), "
             "or drop CHARMI_REMOTE_CACHE_WRITE\n")
+
+    def test_password_after_a_slash_is_not_echoed(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "https://ci:pa/ss@cache.example.com/c"})
+        self.assertNotIn("pa/ss", err)
+        self.assertIn("holds a user name or password", err)
 
     def test_password_in_the_url_is_not_echoed(self) -> None:
         err = self.refused({"CHARMI_REMOTE_CACHE": "https://ci:hunter2@cache.example.com/c"})
@@ -330,8 +353,7 @@ class Refusals(RemoteCase):
         self.assertEqual(
             self.refused({"CHARMI_REMOTE_CACHE": "s3://bucket/c"}),
             "error: CHARMI_REMOTE_CACHE=`s3://bucket/c` is not a remote cache URL\n"
-            "  = help: give https://HOST/PATH, file:///DIRECTORY, or http://HOST/PATH for this machine or a "
-            "private network\n")
+            "  = help: give https://HOST/PATH, file:///DIRECTORY, or http://localhost:PORT/PATH\n")
 
     def test_relative_file_url(self) -> None:
         self.assertEqual(
@@ -343,6 +365,29 @@ class Refusals(RemoteCase):
         err = self.refused({"CHARMI_REMOTE_CACHE": "https://b.example.com/c?X-Sig=secret"})
         self.assertNotIn("secret", err)
         self.assertTrue(err.startswith("error: CHARMI_REMOTE_CACHE=`https://b.example.com/c` has a query"), err)
+
+    def test_write_must_be_1(self) -> None:
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "false"}),
+            "error: CHARMI_REMOTE_CACHE_WRITE=`false` is not `1` or `0`\n"
+            "  = help: set CHARMI_REMOTE_CACHE_WRITE=1 to upload (CI on the protected branch), or leave it unset\n")
+
+    def test_missing_header_file(self) -> None:
+        gone = os.path.join(self.tmp, "no-headers")
+        self.assertEqual(
+            self.refused({"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_HEADERS": gone}),
+            f"error: CHARMI_REMOTE_CACHE_HEADERS=`{gone}` names no readable file\n"
+            "  = help: name a file of `Header: value` lines, one per line, or unset CHARMI_REMOTE_CACHE_HEADERS\n")
+
+    def test_private_looking_names_are_not_private(self) -> None:
+        for host in ("10.1.evil.com", "192.168.evil.com", "127.0.0.1.evil.com", "localhost.evil.com",
+                     "10.0.0.5", "192.168.1.2", "127.0.0.256"):
+            err = self.refused({"CHARMI_REMOTE_CACHE": f"http://{host}/c"})
+            self.assertIn("which is not this machine\n", err)
+
+    def test_long_value_is_not_echoed_whole(self) -> None:
+        err = self.refused({"CHARMI_REMOTE_CACHE": "ghp_" + "x" * 60})
+        self.assertNotIn("x" * 50, err)
 
     def test_no_remote_cache_wins_over_a_bad_setting(self) -> None:
         p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": "s3://x", "CHARMI_NO_REMOTE_CACHE": "1"})
@@ -409,6 +454,17 @@ class HttpRemote(RemoteCase):
             f"warning: remote cache {self.url} unavailable (HTTP 500); continuing locally\n"
             "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
         self.assertLessEqual(len(self.server.httpd.seen), 2)
+
+    def test_rejected_token_names_the_token(self) -> None:
+        self.server.httpd.fail = True
+        self.server.httpd.fail_code = 403
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "t"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (HTTP 403); continuing locally\n"
+            "  = help: the server refused the credential: check CHARMI_REMOTE_CACHE_TOKEN (or the "
+            "CHARMI_REMOTE_CACHE_HEADERS file); a reader needs no write permission\n")
 
     def test_refused_connection_is_one_warning(self) -> None:
         self.server.stop()
