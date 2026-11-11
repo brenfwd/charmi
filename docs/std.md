@@ -217,6 +217,12 @@ fn valid_name(s: []u8) bool {
 }
 ```
 
+Generic std functions whose `comptime T: type` a later parameter names as `T`, `&T`, `&mut T`, `[]T` or `*T` take it
+from that argument (phase 11x, decisions D-1833): `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
+`mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
+(`mem.swap(u32, &mut a, &mut b)`).  A generic struct argument (`&mut List(T)`) is not a source yet, so
+`sort.sort_ctx(u32, Indexes, &mut idx, ix, less)` keeps its types.
+
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
 std is compiled: `io.Stdin` / `BufReader(R, N)` are `io.Reader`s,
