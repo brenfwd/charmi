@@ -113,7 +113,7 @@ class LayoutTests(WorkspaceTest):
         self.assertFalse(self.exists("target", "dev", "app"))
         r = self.charmi("build", "-p", "app", "src/main.charmi")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("`-p`, `--workspace` and `--exclude` select packages: give them without a FILE", r.stderr)
+        self.assertIn("`-p`, `--workspace`, `--exclude` and `--affected` select packages: give them without a FILE", r.stderr)
         # -p from inside a member picks another member
         r = self.charmi("check", "-p", "lint", cwd=os.path.join(self.work, "crates", "app"))
         self.assertEqual(r.returncode, 0, r.stderr)

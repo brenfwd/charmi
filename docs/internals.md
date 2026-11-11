@@ -4348,6 +4348,18 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
 | `intern` | names to dense ids in first-seen order (FxHash, D-604) |
 | `golden` | test helper: reading the goldens |
 
+## The package graph (phase 12m; D-2094..D-2097)
+
+charmc/src/affected.charmi builds one graph per command that needs it: the nodes are `workspace.Workspace.members`,
+the edges (`Edge`, in declaration order) are their `path` dependencies read from each member's manifest
+(`walk`: an iterative worklist; a path dependency that is not a member is followed through its own manifest and
+becomes a `Root`, a directory the member's compile can read).  `closure` (forward or reverse reachability),
+`cycle` (iterative DFS, dev-dependencies excluded) and `classify` (changed files to flags, then dependents to a
+fixpoint) are the whole API; `charmi query` (query.charmi), `--affected` (cli.charmi `narrow_to_affected`) and
+12g's `tree --why` use it, never a copy.  Changed files come from `git` through `deps.run_git`.  Nothing below the
+package directory is guessed: a package owns its whole directory.  12a's input logs would narrow, never widen, the
+sets (D-2094).
+
 ## Seed tag (phase 8za, D-1366..D-1370; charmi0 deleted, D-1477)
 
 * The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`), the first link of the bootstrap chain
