@@ -638,15 +638,7 @@ pub const In = struct {
         max: usize,
     ) Error!usize {
         let at = self.pos
-        let n: i64 = comptime if p == Prefix.Varint {
-            self.varint_capped(field, data, i32, proto.varint, cap)? as i64
-        } else if p == Prefix.U8 {
-            self.fixed(field, data, u8, proto.endian)? as i64
-        } else if p == Prefix.U16 {
-            self.fixed(field, data, u16, proto.endian)? as i64
-        } else {
-            self.fixed(field, data, u32, proto.endian)? as i64
-        }
+        let n = self.prefix_value(field, data, proto, p, cap)?
         if n < 0 { return Err(Error.Negative(fault(field, at, n, max as u64))) }
         let u = n.bit_cast(u64) as usize
         if u > max { return Err(Error.TooLong(fault(field, at, n, max as u64))) }
@@ -654,6 +646,27 @@ pub const In = struct {
             return Err(Error.Truncated(fault(field, data.len, missing(u, self.remaining(data)), 0)))
         }
         Ok(u)
+    }
+
+    /// The value of a length prefix `p` (a varint of at most `cap` bytes,
+    /// 0: five), not checked against any limit.
+    pub fn prefix_value(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+    ) Error!i64 {
+        comptime if p == Prefix.Varint {
+            Ok(self.varint_capped(field, data, i32, proto.varint, cap)? as i64)
+        } else if p == Prefix.U8 {
+            Ok(self.fixed(field, data, u8, proto.endian)? as i64)
+        } else if p == Prefix.U16 {
+            Ok(self.fixed(field, data, u16, proto.endian)? as i64)
+        } else {
+            Ok(self.fixed(field, data, u32, proto.endian)? as i64)
+        }
     }
 
     /// A length-prefixed byte string of at most `max` bytes.
@@ -1057,9 +1070,8 @@ pub fn encode_packet(
         }
         Ok()
     } else {
-        let path = comptime short_name(P)
-        out.varint(path, i32, proto.varint, comptime packet_id(P))?
-        write_struct(proto, P, p, out, cx, path)
+        out.varint(comptime short_name(P), i32, proto.varint, comptime packet_id(P))?
+        write_struct(proto, P, p, out, cx, comptime short_name(P))
     }
 }
 
@@ -1073,28 +1085,29 @@ pub fn encode_packet(
 pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx) Error!E {
     comptime check_dispatch(E)
     var r = In { pos: 0 }
-    let name = comptime short_name(E)
-    let id = r.varint(name, data, i32, proto.varint)?
+    let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
     comptime for v in E.variants {
-        if id == comptime packet_id(v.payload) and
-            comptime versions(v.payload.annotation(since), v.payload.annotation(until)).has(cx.version) {
-            let p = read_struct(proto, v.payload, data, &mut r, cx, comptime short_name(v.payload))?
-            if r.remaining(data) != 0 {
-                return Err(
-                    Error.TrailingBytes(
-                        fault(
-                            comptime short_name(v.payload),
-                            r.pos,
-                            r.remaining(data).bit_cast(i64),
-                            0,
+        // (A variant without a packet is `check_dispatch`'s error.)
+        comptime if v.has_payload and is_packet(v.payload) {
+            if id == (comptime packet_id(v.payload)) and (comptime packet_versions(v.payload)).has(cx.version) {
+                let p = read_struct(proto, v.payload, data, &mut r, cx, comptime short_name(v.payload))?
+                if r.remaining(data) != 0 {
+                    return Err(
+                        Error.TrailingBytes(
+                            fault(
+                                comptime short_name(v.payload),
+                                r.pos,
+                                r.remaining(data).bit_cast(i64),
+                                0,
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
+                return Ok(@field(E, v.name)(p))
             }
-            return Ok(@field(E, v.name)(p))
         }
     }
-    Err(Error.UnknownId(fault(name, 0, id as i64, 0)))
+    Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0)))
 }
 
 /// How a stream is cut into messages: a length prefix (`prefix`; a varint
@@ -1122,7 +1135,7 @@ pub fn next_frame(comptime proto: Protocol, comptime f: Framing, data: []u8, r: 
                 Some(len) => {
                     if len < f.min {
                         r.pos = start
-                        return Err(Error.TooShort(fault("frame", start, len as i64, f.min as u64)))
+                        return Err(Error.TooShort(fault("frame", start, len.bit_cast(i64), f.min as u64)))
                     }
                 },
                 None => {},
@@ -1137,7 +1150,7 @@ pub fn next_frame(comptime proto: Protocol, comptime f: Framing, data: []u8, r: 
     }
     if n < f.min {
         r.pos = start
-        return Err(Error.TooShort(fault("frame", start, n as i64, f.min as u64)))
+        return Err(Error.TooShort(fault("frame", start, n.bit_cast(i64), f.min as u64)))
     }
     Ok(Some(r.take("frame", data, n)?))
 }
@@ -1146,14 +1159,9 @@ pub fn next_frame(comptime proto: Protocol, comptime f: Framing, data: []u8, r: 
 // not), else None.
 fn prefix_complete(comptime proto: Protocol, comptime f: Framing, data: []u8, start: usize) ?usize {
     var q = In { pos: start }
-    let n: i64 = comptime if f.prefix == Prefix.Varint {
-        (q.varint_capped("frame", data, i32, proto.varint, comptime f.max_bytes ?? 0) ?? return None) as i64
-    } else if f.prefix == Prefix.U8 {
-        (q.fixed("frame", data, u8, proto.endian) ?? return None) as i64
-    } else if f.prefix == Prefix.U16 {
-        (q.fixed("frame", data, u16, proto.endian) ?? return None) as i64
-    } else {
-        (q.fixed("frame", data, u32, proto.endian) ?? return None) as i64
+    let n = match q.prefix_value("frame", data, proto, f.prefix, comptime f.max_bytes ?? 0) {
+        Ok(n) => n,
+        Err(_) => return None,
     }
     if n < 0 { return None }
     Some(n.bit_cast(u64) as usize)
@@ -1163,7 +1171,7 @@ fn prefix_complete(comptime proto: Protocol, comptime f: Framing, data: []u8, st
 /// front of it; `TooLong` over `f.max`, `TooShort` under `f.min`.
 pub fn end_frame(comptime proto: Protocol, comptime f: Framing, out: &mut Out, start: usize) Error!void {
     let n = out.mark() -% start
-    if n < f.min { return Err(Error.TooShort(fault("frame", start, n as i64, f.min as u64))) }
+    if n < f.min { return Err(Error.TooShort(fault("frame", start, n.bit_cast(i64), f.min as u64))) }
     out.prefix_from("frame", proto, f.prefix, comptime f.max_bytes ?? 0, start, f.max)
 }
 
@@ -1229,7 +1237,8 @@ fn read_member(
     cx: Ctx,
     comptime path: []u8,
 ) Error!T {
-    comptime if v.given() {
+    // (A versioned field that is not `?T` is `check_struct`'s error.)
+    comptime if v.given() and is_option(T) {
         if not v.has(cx.version) { return Ok(None) }
         Ok(Some(read_field(proto, option_inner(T), a, data, r, cx, path)?))
     } else {
@@ -1247,7 +1256,8 @@ fn write_member(
     cx: Ctx,
     comptime path: []u8,
 ) Error!void {
-    comptime if v.given() {
+    // (A versioned field that is not `?T` is `check_struct`'s error.)
+    comptime if v.given() and is_option(T) {
         if not v.has(cx.version) { return Ok() }
         let inner = @payload_of(x, 0)
             ?? return Err(Error.Missing(fault(path, out.mark(), cx.version, 0)))
@@ -1573,14 +1583,25 @@ fn versions(comptime s: ?since, comptime u: ?until) Versions {
     }
 }
 
+// The version range of packet `P` (`@since` / `@until` on its type).
+fn packet_versions(comptime P: type) Versions {
+    versions(annotation.of_type(P, since), annotation.of_type(P, until))
+}
+
+// `P` is a struct with `@packet`.
+fn is_packet(comptime P: type) bool {
+    comptime if P.kind_of == TypeKind.Struct { return annotation.of_type(P, packet).is_some() }
+    false
+}
+
 // The `@packet` id of `P`.
 fn packet_id(comptime P: type) i32 {
-    match annotation.of_type(P, packet) {
-        Some(p) => p.id,
-        None => @compile_error(
+    comptime if annotation.of_type(P, packet).is_none() {
+        @compile_error(
             text.fmt("std.wire: `{}` has no `@packet(id)`: add one to send or dispatch it", P),
-        ),
+        )
     }
+    (annotation.of_type(P, packet) ?? packet { id: 0 }).id
 }
 
 // A dispatch enum: every variant carries one `@packet` struct, ids distinct.
@@ -1599,8 +1620,7 @@ fn check_dispatch(comptime E: type) void {
                 ),
             )
         }
-        comptime if v.payload.kind_of != TypeKind.Struct or
-            annotation.of_type(v.payload, packet).is_none() {
+        comptime if v.has_payload and not is_packet(v.payload) {
             @compile_error(
                 text.fmt(
                     "std.wire: `{}.{}` carries a `{}`, which has no `@packet(id)`",
@@ -1609,13 +1629,16 @@ fn check_dispatch(comptime E: type) void {
             )
         }
         comptime for w in E.variants {
-            comptime if w.tag > v.tag and packet_id(w.payload) == packet_id(v.payload) {
-                @compile_error(
-                    text.fmt(
-                        "std.wire: `{}` and `{}` in `{}` both have packet id {}",
-                        (v.payload, w.payload, E, packet_id(v.payload)),
-                    ),
-                )
+            // (Nested: `and` would instantiate `packet_id` of a non-packet.)
+            comptime if w.tag > v.tag and is_packet(v.payload) and is_packet(w.payload) {
+                comptime if packet_id(w.payload) == packet_id(v.payload) {
+                    @compile_error(
+                        text.fmt(
+                            "std.wire: `{}` and `{}` in `{}` both have packet id {}",
+                            (v.payload, w.payload, E, packet_id(v.payload)),
+                        ),
+                    )
+                }
             }
         }
     }

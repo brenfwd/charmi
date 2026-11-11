@@ -1,0 +1,133 @@
+// Phase 11q unit 4 (D-1764, D-1767): framing a stream.  `next_frame` returns the next frame's body (a view), or
+// None while the buffer holds only part of a frame (the position is left where it was), and rejects a prefix over
+// its byte cap, negative, over `max` or under `min` before the body arrives.  `end_frame` closes a frame begun at
+// `out.mark()`, putting its length in front.  Minecraft's framing: a varint of at most 3 bytes, 1..=2097151.
+// expect-output:
+// framed: 04 01 02 68 69 07 01 05 74 68 65 72 65
+// whole: [01 02 68 69] [01 05 74 68 65 72 65] | wait at 13
+// cut: | wait at 0
+// cut: | wait at 0
+// cut: | wait at 0
+// cut: | wait at 0
+// cut: | wait at 0
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// cut: [01 02 68 69] | wait at 5
+// empty frame: | `frame`: length 0 is under min 1 (at byte 0)
+// 3-byte max: | wait at 0
+// 4-byte prefix: | `frame`: varint too long (at byte 0)
+// 3 continuation bytes: | `frame`: varint too long (at byte 0)
+// u16 prefix: [61 62] [] | wait at 6
+// u16 over max: | `frame`: length 5 exceeds max 4 (at byte 0)
+// end empty: `frame`: length 0 is under min 1 (at byte 0)
+// end over max: `frame`: length 5 exceeds max 4 (at byte 5)
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+const SMALL = Framing { prefix: .U16, max_bytes: None, min: 0, max: 4 }
+
+@packet(0x01)
+pub const Chat = struct {
+    @wire(.Str, max = 32) pub text: []u8,
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+// Every frame in `data`, then what stopped the loop.
+fn frames(comptime f: Framing, what: []u8, data: []u8, w: dyn io.Writer) !void {
+    fmt("{}:", what).write_to(w)?
+    var r = In { pos: 0 }
+    loop {
+        match next_frame(MC, f, data, &mut r) {
+            Ok(Some(body)) => {
+                fmt(" [").write_to(w)?
+                hex(body, w)?
+                fmt("]").write_to(w)?
+            },
+            Ok(None) => {
+                fmt(" | wait at {}\n", r.pos).write_to(w)?
+                return Ok()
+            },
+            Err(e) => {
+                fmt(" | {}\n", e).write_to(w)?
+                return Ok()
+            },
+        }
+    }
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    // Two packets framed one after the other.
+    let texts: [2][]u8 = ["hi", "there"]
+    for t in texts {
+        let at = out.mark()
+        encode_packet(MC, Chat, &Chat { text: t }, out, Ctx.LATEST)?
+        end_frame(MC, FRAME, out, at)?
+    }
+    fmt("framed: ").write_to(w)?
+    hex(out.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    frames(FRAME, "whole", out.as_slice(), w)?
+    // Every cut of the stream: whole frames, then a wait.
+    let all = out.as_slice()
+    for n in 0..all.len {
+        frames(FRAME, "cut", all.slice(0, n) ?? "", w)?
+    }
+    frames(FRAME, "empty frame", "\x00", w)?
+    frames(FRAME, "3-byte max", &[0xffu8, 0xff, 0x7f], w)?
+    frames(FRAME, "4-byte prefix", &[0x80u8, 0x80, 0x80, 0x01], w)?
+    frames(FRAME, "3 continuation bytes", &[0x80u8, 0x80, 0x80], w)?
+    frames(SMALL, "u16 prefix", "\x00\x02ab\x00\x00\x00\x04abc", w)?
+    frames(SMALL, "u16 over max", "\x00\x05abcde", w)?
+    out.clear()
+    let at = out.mark()
+    match end_frame(MC, FRAME, out, at) {
+        Ok(_) => fmt("end empty: framed?\n").write_to(w)?,
+        Err(e) => fmt("end empty: {}\n", e).write_to(w)?,
+    }
+    out.raw("abcde")?
+    match end_frame(MC, SMALL, out, at) {
+        Ok(_) => fmt("end over max: framed?\n").write_to(w)?,
+        Err(e) => fmt("end over max: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}
