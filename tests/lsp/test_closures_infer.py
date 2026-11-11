@@ -1,0 +1,101 @@
+"""The language server and phase 11x's inference (decisions D-1831, D-1833): hover on a closure parameter written
+without a type shows the type the expected `fn` type gives it; signature help at a call that leaves out a comptime
+type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`."""
+
+from __future__ import annotations
+
+import unittest
+
+from tests.lsp.lsp_client import LspClient, find, uri_for
+
+PROGRAM = """\
+import std.collections.List
+import std.mem
+
+fn apply(f: fn(u32, &i64) bool, x: u32) bool {
+    let y: i64 = 2
+    f(x, &y)
+}
+
+pub fn main(env: Env) void {
+    let ok = apply(fn (n, lim) { (n as i64) < *lim }, 1)
+    var a: u32 = 1
+    var b: u32 = 2
+    mem.swap(&mut a, &mut b)
+    mem.swap(u32, &mut a, &mut b)
+    const U = u32
+    mem.swap(U, &mut a, &mut b)
+    mem.swap()
+    _ = ok
+    env.finish()
+}
+"""
+
+
+def hover_text(result) -> str:
+    if result is None:
+        return ""
+    contents = result["contents"]
+    if isinstance(contents, dict):
+        return contents.get("value", "")
+    return str(contents)
+
+
+class ClosureInferenceLspTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("closures_infer.charmi")
+        cls.diags = cls.c.open(cls.uri, PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(PROGRAM, needle, 0, delta)
+        return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def signature(self, needle: str, delta: int):
+        line, ch = find(PROGRAM, needle, 0, delta)
+        return self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+
+    def active_label(self, sh) -> str:
+        sig = sh["signatures"][sh["activeSignature"]]
+        s, e = sig["parameters"][sh["activeParameter"]]["label"]
+        return sig["label"][s:e]
+
+    def test_only_the_unfinished_call_is_reported(self):
+        # `mem.swap()` is the call being typed (signature help before its first argument)
+        self.assertEqual([d["code"] for d in self.diags], ["T002"])
+
+    def test_hover_on_untyped_closure_parameter(self):
+        self.assertIn("n: u32", self.hover("fn (n, lim)", len("fn (")))
+        self.assertIn("lim: &i64", self.hover("fn (n, lim)", len("fn (n, ")))
+        # a use in the body has the same type
+        self.assertIn("lim: &i64", self.hover("*lim }", 1))
+
+    def test_signature_help_with_the_type_argument_left_out(self):
+        sh = self.signature("mem.swap(&mut a, &mut b)", len("mem.swap("))
+        self.assertIn("comptime T: type", sh["signatures"][0]["label"])
+        self.assertEqual(self.active_label(sh), "a: &mut T")
+        sh = self.signature("mem.swap(&mut a, &mut b)", len("mem.swap(&mut a, "))
+        self.assertEqual(self.active_label(sh), "b: &mut T")
+
+    def test_signature_help_with_the_type_argument_written(self):
+        sh = self.signature("mem.swap(u32, ", len("mem.swap("))
+        self.assertEqual(self.active_label(sh), "comptime T: type")
+        sh = self.signature("mem.swap(u32, ", len("mem.swap(u32, "))
+        self.assertEqual(self.active_label(sh), "a: &mut T")
+        # a local constant may be a type: not taken as a value
+        sh = self.signature("mem.swap(U, ", len("mem.swap("))
+        self.assertEqual(self.active_label(sh), "comptime T: type")
+
+    def test_signature_help_before_the_first_argument(self):
+        sh = self.signature("mem.swap()", len("mem.swap("))
+        self.assertEqual(self.active_label(sh), "a: &mut T")
+
+
+if __name__ == "__main__":
+    unittest.main()
