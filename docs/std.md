@@ -161,6 +161,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   from structs: `Protocol`, `VarKind`, the `@wire(..)` annotation,
   `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
   see "Binary protocols" below.
+* `std.pipe` (phase 11y, D-1840..D-1845): stream pipelines: a declared stack
+  of byte layers, one framer and frame layers, read and written in both
+  directions, with layers switched on mid-stream; see "Stream pipelines"
+  below.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 
@@ -965,12 +969,116 @@ bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 
 `next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
 `buf[r.pos..]` to the front and set `r.pos = 0`) before appending more, so a long connection's buffer stays as small
-as its largest frame.  (A stream adapter that owns the buffer, with compression and ciphers, is slice 11y.)
+as its largest frame.  (`std.pipe` owns the buffer for you: "Stream pipelines" below.)
 
 The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimited part inside a message (MQTT's
 remaining length, protobuf's embedded messages).  A field that is present only when an earlier field says so (MQTT's
 packet id when `qos > 0`) has no declarative form yet: write the message's `wire_decode` / `wire_encode` by hand with
 the primitives (docs/backlog.md "std.wire follow-ups": conditional fields).
+
+## Stream pipelines: `std.pipe` (phase 11y)
+
+A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,
+**one framer** cuts it into frames, **frame layers** (compression, a checksum, an AEAD record) transform whole
+frames.  Declare the stack once, as a struct whose `pub` fields are the layers; reading and writing both come from
+it (decisions D-1840..D-1845):
+
+```
+import std.pipe
+import std.wire.*
+
+const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+const Io = pipe.Stack(struct {
+    pub cipher: pipe.Switch(Xor),           // byte level, off until enabled
+    pub framing: pipe.Framed(MC, FRAME),    // the framer: std.wire's Framing
+})
+
+var link = Io.init(alloc)                     // each layer's `init()`; `Io.with(alloc, ..)` for layers with arguments
+defer link.deinit()
+link.write_frame("hello")?                    // encoded by every layer into `link.output()`
+link.flush_to(dyn io.Writer(&mut conn))?      // or take `link.output()` and `link.consume_output(n)`
+loop {
+    match link.read_frame(dyn io.Reader(&mut conn))? {   // fills from the reader until a frame is whole
+        Some(frame) => handle(frame),
+        None => break,                                   // the end of the stream between frames
+    }
+}
+```
+
+`link.feed(bytes)?` and `link.next()?` are the same without a reader (tests, datagrams, your own event loop): `next`
+returns the next whole frame, decoded by every layer, or None when more input is needed.  A frame is a view that
+lives until the next call on the stack.
+
+**Order is checked.**  `Bytes* Framer Frames*`: a byte layer above the framer, a frame layer below it, two framers,
+no framer, or a field that is not a layer is a compile error naming the layer by its field ("layer `rot` (`Rot`) is
+a byte layer; it must come before the framer `framing`").  The fields must be `pub` (std.pipe reads them).
+
+**Switching mid-stream.**  `pipe.Switch(L)` is off (the identity) until `link.enable(L { .. })?`, and
+`link.disable(L)?` turns it off again.  Enable a cipher right after `next` returns the frame that tells you to
+(Minecraft's EncryptionResponse): the stack keeps its read-ahead raw and runs byte layers only up to the end of the
+frame being cut, so every byte after that frame is deciphered with the new cipher, however much was already read
+from the socket.  Enabling a byte layer while a frame is partly read is `Error.NotAtBoundary` (`io.at_boundary()`
+tells).  On the write side every `write_frame` is encoded completely before it returns, so a switch applies from
+the next frame written.
+
+**Bounds.**  The framer's `max` bounds a frame and is checked as soon as the prefix is complete; the read-ahead
+never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
+`Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
+and one output buffer.
+
+**Errors** name the layer and the frame: "framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)", "sum:
+frame 1: invalid value 209", "framing: the stream ends inside frame 1 (4 bytes of it read)", "xor: cannot switch
+inside frame 0: switch between frames, after `next` returns one".  `e.fault()` gives the `Fault` (`layer()`,
+`frame`, `why`: a `Reject`).
+
+**Writing a layer.**  A layer is a type with `pub const LEVEL: pipe.Level` and `pub const NAME: []u8`, and the
+methods of its level; std's layers are written the same way.  Give it `pub fn init() Self` if `Stack.init` should
+build it.
+
+```
+// A byte layer: a stream transform, in place (both directions).
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+}
+
+// A frame layer: rewrites the frame (a List(u8) the stack reuses); a `pipe.Reject` names what is wrong.
+pub const Sum = struct {
+    pub const LEVEL: pipe.Level = .Frames
+    pub const NAME: []u8 = "sum"
+
+    pub fn init() Sum { Sum {} }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let s = sum(frame.as_slice())
+        frame.push(s)?
+        Ok()
+    }
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
+        let got = frame.pop() ?? return Err(pipe.Reject.Invalid(-1))
+        if got != sum(frame.as_slice()) { return Err(pipe.Reject.Invalid(got as i64)) }
+        Ok()
+    }
+}
+```
+
+`pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  Still to come (D-1845): the
+message level (`link.read(Packet)` with the std.wire codec, taps, translation), `pipe.Zlib` with a required
+`inflate_max`, ciphers over `crypto.Secret(N)`, AEAD records with owned nonces, `@audited`, line / datagram framers
+and protocol upgrades.
 
 ## Portability (phase 6h)
 
