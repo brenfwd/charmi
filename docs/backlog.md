@@ -399,3 +399,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   still write their parameter types.  Closing it needs a bound on `F` (`F: fn(&T) bool`-like), a design of its own.
 - **LSP hover on an untyped closure parameter** shows the name without the inferred type: the index reads types from
   type expressions, and the inferred one is only in the HIR.  Next 11x unit.
+- **11x review friction (2026-11-11), deferred.**  (1) A left-out result with no expected type is `void` and a
+  non-void tail is dropped silently (`let c = fn (x: i32) { x }`): infer `R` from the tail, or a note at the use's
+  T001 (a declared `fn g(x: i32) void { x }` is accepted too, so a wider rule).  (2) In an `if` / `while` head `fn (`
+  is a type: a closure there gives N001 / S001 instead of "wrap it in parentheses".  (3) S001 at `name:` when the `{` of
+  `fn (x: i32) i32` is on the next line or the `)` is missing says nothing about the closure rule.  (4) An arity
+  mismatch is one T064 per untyped parameter; one error naming both arities would read better.  (5) `&i32 > 0` (a
+  reference against an integer constant) has no dereference help yet.  (6) T001 for a body against an inferred
+  result type has no note naming the expected `fn` type it came from.  (7) `if c { fn (x) {..} } else { fn (x) {..} }`
+  with no expected type cascades into a T001 between two closure types.
