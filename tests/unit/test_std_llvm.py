@@ -160,6 +160,10 @@ def need_stage(t: unittest.TestCase) -> None:
         t.skipTest("std.llvm's LLVM tests run with CHARMI_LLVM_STAGE=1 (ci.sh's `llvm` stage)")
 
 
+# The bindings are generated for x86_64-unknown-linux-gnu, against the host's glibc headers: only an x86-64
+# Linux host has them (on macOS `inttypes.h` is not found).
+@unittest.skipUnless(sys.platform.startswith("linux") and os.uname().machine == "x86_64",
+                     "regenerating needs an x86-64 Linux host's headers")
 class RegenTests(unittest.TestCase):
     def setUp(self) -> None:
         need_stage(self)

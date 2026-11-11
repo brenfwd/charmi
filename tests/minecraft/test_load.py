@@ -5,7 +5,7 @@ D-421, D-422).
 Asserts: both exit 0 with no leak line; the server's connection counters
 are equal; at most one "too slow" kick and no other kick before `stop`; no
 fiber or file descriptor left once the bots have left (the console's
-`status` line and /proc/PID/fd); at least 0.6 x the expected ticks ran
+`status` line and /proc/PID/fd, lsof on macOS); at least 0.6 x the expected ticks ran
 (./ci.sh runs many jobs at once, so timing is skewed); the RSS at the end
 below twice the RSS 5 s in.
 """
@@ -32,6 +32,9 @@ def setUpModule():
 
 
 def rss_kb(pid):
+    if not sys.platform.startswith("linux"):  # macOS has no /proc
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return int(out.strip() or 0)
     with open(f"/proc/{pid}/status") as f:
         for line in f:
             if line.startswith("VmRSS:"):
@@ -40,6 +43,9 @@ def rss_kb(pid):
 
 
 def fds(pid):
+    if not sys.platform.startswith("linux"):  # macOS: the descriptors lsof lists (`-F f`: one `f<fd>` line each)
+        out = subprocess.run(["lsof", "-n", "-P", "-p", str(pid), "-F", "f"], capture_output=True, text=True).stdout
+        return sum(1 for ln in out.splitlines() if ln[1:].isdigit() and ln.startswith("f"))
     return len(os.listdir(f"/proc/{pid}/fd"))
 
 
