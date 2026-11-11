@@ -9,7 +9,7 @@
 // its message in a `why` buffer.
 //
 // Divergences (D-1043): `make_tree` reads each blob with `git cat-file blob` instead of
-// one `--batch` process; no timeout on git; the per-process `hashed_dirs`
+// one `--batch` process; git calls end after CHARMI_GIT_TIMEOUT (D-2170); the per-process `hashed_dirs`
 // memo is not kept (every check rehashes).  A compile that runs git taints
 // the build cache's input log (`log_taint`, D-2000): it is never stored.
 
@@ -32,6 +32,9 @@ import project.SearchPath
 import project.SourceRoot
 import std.collections.List
 import std.env.Env
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
 import std.fs
 import std.heap
 import std.io.IoError
@@ -41,8 +44,11 @@ import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
 import std.testing
+import std.time.Duration
+import std.time.Instant
 import support.pyfmt
 import support.sort
+import sys
 import toml
 import vsel
 
@@ -131,6 +137,10 @@ fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
 
 /// What a git operation gave.
 pub const Git = enum { Ok, Fail, Cache, Refused }
+
+/// What `fetch` does with `charmi.lock`: write it, only check that it is up to date (`--locked`, D018 when not), or
+/// leave it alone (`charmi update --dry-run`, D-2174).
+pub const LockMode = enum { Write, Check, Skip }
 
 pub fn is_ok(g: Git) bool { match g { Git.Ok => true, _ => false } }
 
@@ -227,6 +237,239 @@ fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
     }
 }
 
+/// `s` appended to `out` without the password of a URL in it (D-2171).
+pub fn put_url(out: &mut List(u8), s: []u8) Abort!void { Ok(mvs.redact_url(s, out)?) }
+
+/// A URL (or a git message) into the diagnostic being built, without its password.
+pub fn push_url_bytes(ds: &mut Diagnostics, s: []u8) Abort!void {
+    var t = List(u8).init(ds.alloc())
+    defer t.deinit()
+    put_url(&mut t, s)?
+    ds.push(t.as_slice())
+}
+
+pub fn push_url(ds: &mut Diagnostics, url: Text) Abort!void {
+    var t = List(u8).init(ds.alloc())
+    defer t.deinit()
+    put_url(&mut t, ds.get_text(url))?
+    ds.push(t.as_slice())
+}
+
+/// May a dependency's manifest (not the user's own) name the repository `url`?  Public hosts: yes.  A private one
+/// (D-2172: `file:`, localhost, a private address, an intranet name) only when `r.allow_hosts` lists it.
+pub fn host_allowed(ds: &Diagnostics, r: &Resolver, url: Text) Abort!bool {
+    var host = List(u8).init(ds.alloc())
+    defer host.deinit()
+    mvs.host_of(ds.get_text(url), &mut host)?
+    if not mvs.is_private_host(host.as_slice()) { return Ok(true) }
+    Ok(mvs.host_allowed(ds.get_text(r.allow_hosts), host.as_slice()))
+}
+
+/// D022: the repository `url`, required by `by` (a chain) in a manifest that is not the user's, is on this machine
+/// or a private network and the user did not allow that host.
+pub fn refuse_host(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: Text,
+    by: Text,
+    span: ?Span,
+) Abort!void {
+    var host = List(u8).init(ds.alloc())
+    defer host.deinit()
+    mvs.host_of(ds.get_text(url), &mut host)?
+    var h = List(u8).init(ds.alloc())
+    defer h.deinit()
+    put(&mut h, host.as_slice())?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(by)?
+    ds.push("` asks for `")?
+    push_url(ds, url)?
+    ds.push("`, a repository on this machine or a private network (`")?
+    ds.push(h.as_slice())?
+    ds.push("`), and you did not allow that host")?
+    let t = ds.since(m)
+    var help = List(u8).init(ds.alloc())
+    defer help.deinit()
+    put(
+        &mut help,
+        "a dependency's manifest must not send charmi to your own machine or network by itself: if you trust it, run `charmi fetch --allow-host ",
+    )?
+    put(&mut help, h.as_slice())?
+    put(&mut help, "` (or set `CHARMI_ALLOW_HOSTS=")?
+    put(&mut help, h.as_slice())?
+    put(
+        &mut help,
+        "`); `--allow-host` and the variable take several hosts, `file` stands for `file:` URLs (D-2172)",
+    )?
+    fail(r, ds, "D022", t, span, "private host", &[], help.as_slice())
+}
+
+/// A git call that runs longer than this many seconds is killed (a hang-stopper for a dead network or a stuck
+/// credential helper, never a deadline a healthy fetch meets): `CHARMI_GIT_TIMEOUT=SECS`, 0 for none.
+const GIT_TIMEOUT_DEFAULT: u64 = 900
+
+fn git_timeout(env: &Env) u64 {
+    parse_secs(env.vars().get("CHARMI_GIT_TIMEOUT") ?? "") ?? GIT_TIMEOUT_DEFAULT
+}
+
+/// Whole seconds of 1 to 9 decimal digits.
+pub fn parse_secs(t: []u8) ?u64 {
+    let s = strip(t)
+    if s.len == 0 or s.len > 9 { return None }
+    var x: u64 = 0
+    for c in s {
+        if c < 48 or c > 57 { return None }
+        x = x *% 10 +% ((c -% 48) as u64)
+    }
+    Some(x)
+}
+
+fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
+    Ok(pyfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)?)
+}
+
+fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
+
+/// Ends the child (and, when it leads a group, everything it started).
+fn stop(child: &mut process.Child, grouped: bool) void {
+    if grouped {
+        let _ = child.kill_group()
+    } else {
+        let _ = child.kill()
+    }
+}
+
+/// Token of each pipe in `pump`'s poller.
+const TOKEN_OUT: u64 = 1
+const TOKEN_ERR: u64 = 2
+
+/// How `pump` ended.
+const Pumped = struct {
+    too_big: bool,
+    timed_out: bool,
+}
+
+/// Seconds left of `limit` since `start` (None: none, the limit is up).
+fn time_left(env: &Env, start: Instant, limit: u64) ?Duration {
+    let spent = env.clock().now().since(start) ?? return Some(Duration.from_secs(limit))
+    let total = Duration.from_secs(limit)
+    if spent.as_nanos() >= total.as_nanos() { return None }
+    let ms = u64.try_from((total.as_nanos() -% spent.as_nanos()) / 1000000) ?? limit *% 1000
+    Some(Duration.from_millis(ms +% 1))
+}
+
+/// Reads the child's two pipes together until both end (`out` gets standard output, `err` standard error), so
+/// that neither fills while the other is read.  After `limit` s (0: no limit) the child is killed.  The pipes
+/// are closed when it returns.
+fn pump(
+    env: &Env,
+    child: &mut process.Child,
+    grouped: bool,
+    o: process.ChildStdout,
+    e: process.ChildStderr,
+    limit: u64,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Pumped {
+    var so = o
+    var se = e
+    var res = Pumped { too_big: false, timed_out: false }
+    match Poller.init() {
+        Err(_) => {
+            // No poller: read one pipe after the other, without a limit.
+            if not drain_out(&mut so, out) { res.too_big = true }
+            drain_err(&mut se, err)
+        },
+        Ok(pl) => {
+            var poller = pl
+            let regs = poller
+                .register(process.ChildStdout, &so, TOKEN_OUT, Interest.READABLE)
+                .is_ok() and
+                poller.register(process.ChildStderr, &se, TOKEN_ERR, Interest.READABLE).is_ok()
+            if not regs {
+                if not drain_out(&mut so, out) { res.too_big = true }
+                drain_err(&mut se, err)
+            } else {
+                pump_ready(
+                    env,
+                    child,
+                    grouped,
+                    &mut poller,
+                    &mut so,
+                    &mut se,
+                    limit,
+                    out,
+                    err,
+                    &mut res,
+                )
+            }
+            poller.close()
+        },
+    }
+    let _ = so.close()
+    let _ = se.close()
+    res
+}
+
+fn pump_ready(
+    env: &Env,
+    child: &mut process.Child,
+    grouped: bool,
+    poller: &mut Poller,
+    so: &mut process.ChildStdout,
+    se: &mut process.ChildStderr,
+    limit: u64,
+    out: &mut List(u8),
+    err: &mut List(u8),
+    res: &mut Pumped,
+) void {
+    let start = env.clock().now()
+    var open_out = true
+    var open_err = true
+    var buf: [8192]u8 = [0u8] ** 8192
+    var evs = Events(4).new()
+    while open_out or open_err {
+        var wait: ?Duration = None
+        if limit != 0 {
+            wait = time_left(env, start, limit)
+            if wait.is_none() {
+                stop(child, grouped)
+                res.timed_out = true
+                return
+            }
+        }
+        if poller.poll(4, &mut evs, wait).is_err() { return }
+        var it = evs.iter()
+        loop {
+            let ev = it.next() ?? break
+            if ev.token == TOKEN_OUT and open_out {
+                let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
+                let chunk: []u8 = &buf
+                if n == 0 {
+                    open_out = false
+                    let _ = poller.deregister(process.ChildStdout, so)
+                } else if out.len() +% n > GIT_OUT_MAX {
+                    // Nobody reads standard output any more: stop the child rather than wait for it to block.
+                    res.too_big = true
+                    stop(child, grouped)
+                    return
+                } else if out.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
+                    stop(child, grouped)
+                    return
+                }
+            } else if ev.token == TOKEN_ERR and open_err {
+                let n = match se.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
+                let chunk: []u8 = &buf
+                if n == 0 or err.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
+                    open_err = false
+                    let _ = poller.deregister(process.ChildStderr, se)
+                }
+            }
+        }
+    }
+}
+
 /// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
 pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
@@ -284,29 +527,47 @@ fn run_git_with(
     c.stdin = Stdio.Null
     c.stdout = Stdio.Pipe
     c.stderr = Stdio.Pipe
+    // Away from a terminal git leads its own group, so that a stopped call takes the helpers it started (ssh,
+    // git-remote-https) with it.  On a terminal it stays in charmi's group: Ctrl-C then reaches git and its helpers
+    // too (a git in its own group would outlive an interrupted charmi); a timeout there ends git itself (D-2176).
+    c.new_group = not on_terminal()
     var err = List(u8).init(out.alloc)
     defer err.deinit()
     let first = sub(args, 0, mem.index_of(u8, args, 0) ?? args.len)
     var result = Git.Ok
     var too_big = false
+    var timed_out = false
+    let limit = git_timeout(env)
     match env.spawner().spawn(heap.page(), &c) {
         Ok(ch) => {
             var child = ch
-            if child.take_stdout() is Some(o) {
-                var so = o
-                if not drain_out(&mut so, out) { too_big = true }
-                let _ = so.close()
-            }
-            if child.take_stderr() is Some(e) {
-                var se = e
-                drain_err(&mut se, &mut err)
-                let _ = se.close()
+            let po = child.take_stdout()
+            let pe = child.take_stderr()
+            match (po, pe) {
+                (Some(o), Some(e)) => {
+                    let p = pump(env, &mut child, c.new_group, o, e, limit, out, &mut err)
+                    too_big = p.too_big
+                    timed_out = p.timed_out
+                },
+                (Some(o), None) => { let _ = o.close() },
+                (None, Some(e)) => { let _ = e.close() },
+                (None, None) => {},
             }
             let good = match child.wait() {
                 Ok(ExitStatus.Exited(n)) => n == 0,
                 _ => false,
             }
-            if too_big {
+            if timed_out {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` did not finish in ")?
+                put_decimal(why, limit)?
+                put(
+                    why,
+                    " s and was stopped (`CHARMI_GIT_TIMEOUT=SECS` changes the limit, 0 removes it)",
+                )?
+                result = Git.Fail
+            } else if too_big {
                 put(why, "`git ")?
                 put(why, first)?
                 put(why, "` printed more than 64 MiB (refused)")?
@@ -340,7 +601,7 @@ fn run_git_with(
                     if l.len == 0 { continue }
                     if not firstw { put(why, " / ")? }
                     firstw = false
-                    put(why, l)?
+                    put_url(why, l)?
                 }
                 lines.deinit()
                 result = Git.Fail
@@ -496,7 +757,7 @@ pub fn existing_mirror(
     head.deinit()
     if not ok {
         put(why, "`")?
-        put(why, url)?
+        put_url(why, url)?
         put(why, "` has no mirror in the package cache `")?
         put(why, cache)?
         put(why, "`")?
@@ -1994,6 +2255,13 @@ const Request = struct {
 
 // (A struct literal.)
 
+/// `chain` and `name` as one text: `app -> client -> name`.
+fn join_chain(ds: &mut Diagnostics, chain: []Text, name: Text) Abort!Text {
+    let m = ds.mark()
+    chain_text(ds, chain, name)?
+    Ok(ds.since(m))
+}
+
 fn chain_text(ds: &mut Diagnostics, chain: []Text, name: Text) Abort!void {
     for c in chain {
         ds.push_text(c)?
@@ -2043,6 +2311,8 @@ pub const Resolver = linear struct {
     pub fetched: List(Text),
     pub cache_failed: bool,
     pub root_real: Text,
+    /// Hosts a dependency's manifest may name besides public ones (`,`-separated; `--allow-host`, `CHARMI_ALLOW_HOSTS`).
+    pub allow_hosts: Text,
     chains: List(Text),
 
     pub fn deinit(self: Self) Graph {
@@ -2063,6 +2333,7 @@ pub const Resolver = linear struct {
             fetched,
             cache_failed: _,
             root_real: _,
+            allow_hosts: _,
             chains,
         } = self
         update_names.deinit()
@@ -2154,6 +2425,7 @@ pub fn new_resolver(
         fetched: List(Text).init(ds.alloc()),
         cache_failed: false,
         root_real: rr,
+        allow_hosts: diagnostics.EMPTY,
         chains: List(Text).init(ds.alloc()),
     })
 }
@@ -2285,8 +2557,10 @@ pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolve
         }
         var chain = List(Text).init(ds.alloc())
         defer chain.deinit()
+        var from_git = false  // a package fetched from a repository: its manifest is not the user's (D-2172)
         if sp.packages.get(pi as usize) is Some(p) {
             chain.extend_from_slice(p.chain.as_slice())?
+            from_git = p.url.len != 0
         }
         for s in specs.as_slice() {
             if ds.text_eq(s.name, pname) {
@@ -2312,6 +2586,12 @@ pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolve
                     &[n],
                     "remove the entry (decisions D-424, D-429)",
                 )?
+                continue
+            }
+            if r.fetch and from_git and s.git is Some(u) and not host_allowed(ds, r, u)? {
+                let by = join_chain(ds, chain.as_slice(), s.name)?
+                refuse_host(ds, r, u, by, s.span)?
+                r.graph.failed.push(s.name)?
                 continue
             }
             let (c0, c1) = push_chain(r, chain.as_slice(), None)?
@@ -2394,7 +2674,7 @@ fn select_spec(
     if hv.major != wv.major {
         let m = ds.mark()
         ds.push("two major versions of `")?
-        ds.push_text(url)?
+        push_url(ds, url)?
         ds.push("`: `")?
         chain_text(ds, chain_of_req(r, req), req.spec.name)?
         ds.push("` needs ")?
@@ -2514,7 +2794,7 @@ fn resolve_request(
 fn source_text(ds: &mut Diagnostics, p: &PackageInfo) Abort!void {
     if p.url.len != 0 {
         ds.push("git `")?
-        ds.push_text(p.url)?
+        push_url(ds, p.url)?
         ds.push("` at ")?
         let c = ds.pool.sub(p.commit, 0, if p.commit.len < 12 { p.commit.len } else { 12 })
         ds.push_text(c)
@@ -3093,7 +3373,7 @@ fn make_package(
     let source = if url.len != 0 {
         let m = ds.mark()
         ds.push("git+")?
-        ds.push_text(url)?
+        push_url(ds, url)?
         ds.since(m)
     } else {
         var rel = List(u8).init(ds.alloc())
@@ -3636,7 +3916,7 @@ fn git_fetch(
                 ds.push("cannot use the git dependency `")?
                 ds.push_text(spec.name)?
                 ds.push("` from `")?
-                ds.push(url.as_slice())?
+                push_url_bytes(ds, url.as_slice())?
                 ds.push("`: ")?
                 ds.push(why.as_slice())?
                 let t = ds.since(m)
@@ -3656,7 +3936,7 @@ fn git_fetch(
                 ds.push("cannot fetch the git dependency `")?
                 ds.push_text(spec.name)?
                 ds.push("` from `")?
-                ds.push(url.as_slice())?
+                push_url_bytes(ds, url.as_slice())?
                 ds.push("`: ")?
                 ds.push(why.as_slice())?
                 let t = ds.since(m)
@@ -4012,9 +4292,10 @@ pub fn fetch_graph(
     package_cache: []u8,
     offline: bool,
     verify: bool,
-    locked: bool,
+    mode: LockMode,
     update_all: bool,
     update_names: []Text,
+    allow_hosts: []u8,
     out: &mut Graph,
 ) Abort!void {
     var c = List(u8).init(ds.alloc())
@@ -4022,9 +4303,16 @@ pub fn fetch_graph(
     package_cache_dir(env, package_cache, &mut c)?
     let ct = ds.text(c.as_slice())?
     c.deinit()
+    var hosts = List(u8).init(ds.alloc())
+    defer hosts.deinit()
+    put(&mut hosts, allow_hosts)?
+    put(&mut hosts, ",")?
+    put(&mut hosts, env.vars().get("CHARMI_ALLOW_HOSTS") ?? "")?
+    let allowed = ds.text(hosts.as_slice())?
     var r = new_resolver(ds, sp, mi, true, ct)?
     r.offline = offline
     r.update_all = update_all
+    r.allow_hosts = allowed
     let pr = oom(r.update_names.extend_from_slice(update_names))
     let res = if pr.is_ok() { run(env, ds, sp, &mut r) } else { pr }
     let g = r.deinit()
@@ -4032,7 +4320,7 @@ pub fn fetch_graph(
     g.deinit()
     res?
     mv?
-    fetch_rest(env, ds, sp, mi, out, verify, locked, update_names)
+    fetch_rest(env, ds, sp, mi, out, verify, mode, update_names)
 }
 
 fn fetch_rest(
@@ -4042,7 +4330,7 @@ fn fetch_rest(
     mi: u32,
     g: &mut Graph,
     verify: bool,
-    locked: bool,
+    mode: LockMode,
     update_names: []Text,
 ) Abort!void {
     for name in update_names {
@@ -4128,8 +4416,10 @@ fn fetch_rest(
                 keep_other_entries(ds, &old, &mut lock)?
             }
         }
-        if locked {
+        if mode == LockMode.Check {
             if not lock_unchanged(env, ds, path.as_slice(), &lock)? { g.ok = false }
+        } else if mode == LockMode.Skip {
+            // `update --dry-run`: the report is all there is
         } else if lock.packages.len() > 0 or inputs.exists(env, ds, path.as_slice()) {
             var why = List(u8).init(ds.alloc())
             defer why.deinit()
@@ -4321,7 +4611,7 @@ pub fn check_roots(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!void 
 // -- command line: charmc fetch / update -----------------------------------------------
 
 pub const FETCH_USAGE: []u8 =
-    "usage:\n  charmi fetch [--offline] [--locked] [--verify] [--package-cache DIR] [--error-format=human|short]\n  charmi update [NAME...] [--offline] [--package-cache DIR] [--error-format=human|short]\n"
+    "usage:\n  charmi fetch [--offline] [--locked] [--verify] [--allow-host HOST] [--package-cache DIR] [--error-format=human|short]\n  charmi update [NAME...] [--offline] [--dry-run] [--allow-host HOST] [--package-cache DIR] [--error-format=human|short]\n"
 
 fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
     var e = env.stderr()
@@ -4336,12 +4626,14 @@ fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
 /// `charmc fetch` and `charmc update` (D-424); the exit status.
 pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!u8 {
     var offline = false
-    var locked = false
+    var mode = LockMode.Write
     var verify = false
     var cache: []u8 = ""
     var short = false
     var names = List(Text).init(ds.alloc())
     defer names.deinit()
+    var allow = List(u8).init(ds.alloc())
+    defer allow.deinit()
     let is_update = command == "update"
     var i: usize = 0
     while i < argv.len {
@@ -4349,9 +4641,24 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         if a == "--offline" {
             offline = true
         } else if a == "--locked" and command == "fetch" {
-            locked = true
+            mode = LockMode.Check
+        } else if a == "--dry-run" and command == "update" {
+            mode = LockMode.Skip
         } else if a == "--verify" and command == "fetch" {
             verify = true
+        } else if a == "--allow-host" or mem.starts_with(u8, a, "--allow-host=") {
+            var host: []u8 = ""
+            if a == "--allow-host" {
+                if i +% 1 >= argv.len {
+                    return Ok(usage_err(env, "error: `--allow-host` needs a host name", "", ""))
+                }
+                host = match argv.get(i +% 1) { Some(x) => *x, None => "" }
+                i = i +% 1
+            } else {
+                host = sub(a, 13, a.len)
+            }
+            put(&mut allow, host)?
+            put(&mut allow, ",")?
         } else if a == "--package-cache" or mem.starts_with(u8, a, "--package-cache=") {
             if a == "--package-cache" {
                 if i +% 1 >= argv.len {
@@ -4401,8 +4708,8 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         }
         i = i +% 1
     }
-    let q = Quiet { locked_line: true, update_lines: is_update }
-    fetch_here(env, ds, command, cache, offline, locked, verify, short, names.as_slice(), q)
+    let q = Quiet { locked_line: true, update_lines: is_update, allow_hosts: allow.as_slice() }
+    fetch_here(env, ds, command, cache, offline, mode, verify, short, names.as_slice(), q)
 }
 
 /// What `fetch_here` prints besides the diagnostics.
@@ -4411,6 +4718,8 @@ pub const Quiet = struct {
     pub locked_line: bool,
     /// One stderr line per locked package that moved (`charmi update`, D-2021).
     pub update_lines: bool,
+    /// Hosts of `--allow-host`, `,`-separated (D-2172); `CHARMI_ALLOW_HOSTS` adds to them.
+    pub allow_hosts: []u8,
 }
 
 /// `fetch` (`update` when `command` is `update`) in the package around the
@@ -4422,7 +4731,7 @@ pub fn fetch_here(
     command: []u8,
     cache: []u8,
     offline: bool,
-    locked: bool,
+    mode: LockMode,
     verify: bool,
     short: bool,
     names: []Text,
@@ -4471,7 +4780,20 @@ pub fn fetch_here(
     if mut_ok and mi is Ok(Some(m)) and not ds.has_errors() {
         var g = Graph.init()
         defer g.deinit()
-        fetch_graph(env, ds, &mut sp, m, cache, offline, verify, locked, is_update, names, &mut g)?
+        fetch_graph(
+            env,
+            ds,
+            &mut sp,
+            m,
+            cache,
+            offline,
+            verify,
+            mode,
+            is_update,
+            names,
+            q.allow_hosts,
+            &mut g,
+        )?
         ok = g.ok and not ds.has_errors()
         count = g.packages.len()
         if ok and q.update_lines {
@@ -4513,7 +4835,9 @@ pub fn fetch_here(
     } else {
         var line = List(u8).init(ds.alloc())
         defer line.deinit()
-        if locked {
+        if mode == LockMode.Skip {
+            put(&mut line, "dry run: `charmi.lock` was not written\n")?
+        } else if mode == LockMode.Check {
             put(&mut line, "charmi.lock is up to date (")?
             pyfmt.fmt_i64(&mut line, i64.try_from(count) ?? 0, 10, false, 0, false)?
             put(&mut line, if count != 1 { " packages)\n" } else { " package)\n" })?
@@ -4629,4 +4953,13 @@ test "toml strings" {
     defer o.deinit()
     toml_string("a\"b\n\x01", &mut o)?
     testing.expect(o.as_slice() == "\"a\\\"b\\n\\u0001\"")?
+}
+
+test "git timeout seconds" {
+    testing.expect(parse_secs("60") == Some(60))?
+    testing.expect(parse_secs(" 0\n") == Some(0))?
+    testing.expect(parse_secs("").is_none())?
+    testing.expect(parse_secs("1e3").is_none())?
+    testing.expect(parse_secs("-5").is_none())?
+    testing.expect(parse_secs("1234567890").is_none())?
 }
