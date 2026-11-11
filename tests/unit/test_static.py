@@ -291,7 +291,6 @@ class InterfaceTests(unittest.TestCase):
                      os.path.join(self.d, "p")], env_extra=env)
         self.assertIn("has no `lib/libc.a`", r.stderr)
 
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): a relative `[build] llvm-libc` of a manifest is not resolved against the manifest's directory (D012)
     def test_manifest_static_and_llvm_libc(self):
         pkg = os.path.join(self.d, "pkg")
         write(os.path.join(pkg, "charmi.toml"),

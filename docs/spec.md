@@ -735,7 +735,7 @@ extern "c" {
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
 | `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} ({} bytes)", name, n)`, a macro with a variadic parameter (6.4), via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
-| `std.fs` | `File` (linear; `close(self) !void`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
+| `std.fs` | `File` (linear; `close(self) !void`; advisory whole-file locks `lock` / `try_lock` / `unlock`, released by `close`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |

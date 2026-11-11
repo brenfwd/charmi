@@ -251,15 +251,12 @@ std.sync is in llm.md §8.  Friction and design, not bugs (the diagnostics are r
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
 S007 for `is` chained with a comparison.  Recorded, not fixed:
-- Errors inside the `else` branch of a chain with several conjuncts are reported once per conjunct (the parser shares the else node,
-  D-1630 item 2); a dedupe by (code, span) in `Diagnostics.open_error` would fix it but also hides the per-instance duplicates the
-  generic-instance notes rely on, so it needs its own look.  The same for the always-true / `else`-less `T023` ("unreachable match arm"
-  pointing at the `is`).
 - A binding used in the `else` is a plain N001 "cannot find value"; a help "`x` is bound only in the then-branch of the `is` test"
   needs the name's origin in the resolver.
-- `not o is None` gives T001 twice (prefix `not` binds tighter); a hint "write `not (o is None)`" is not there.  A line starting with `is`
-  does not continue the previous line (N001 `is`); the docs say so.
-- A linear temporary in a condition (`if mk() is Some(_)`) gives two L006 (the temporary and the `_`); the help is generic.
+- (The `else`-branch errors repeated per conjunct, `not o is None`'s double T001 without a hint, and the two L006 of
+  `if mk() is Some(_)` were fixed by the bugfix lane, 2026-11-11: tests/reject/n001_is_else_branch_once.charmi,
+  t001_not_is_precedence.charmi, l006_if_is_linear_temporary.charmi.  A line starting with `is` does not continue the
+  previous line (N001 `is`); the docs say so.)
 - Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
   hint `*e` (a general T007 help, not `is`).
 
@@ -341,18 +338,13 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Concurrent `git init` of the package mirror (no flock, D-1043; tests/unit/test_deps.py skips it); entry file in a later
-  source root (resolution and N013 text); aggregate constants emitted as 3 globals; `--c-malloc=charmi` collision help;
-  `[build] llvm-libc` of a manifest: the relative directory is resolved, but `build --emit-obj` (no link) is D012
-  without that directory (charmi0 needed none); no `CHARMI_PHASE_TIMES` counters (the stage times are written since
+- Aggregate constants emitted as 3 globals; no `CHARMI_PHASE_TIMES` counters (the stage times are written since
   D-1870, but nothing calls `phases.count`, so the cache counters of 8zb item 7 cannot be observed); the printed name
   of an instance's error set (`parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`; cosmetic, the display rule of
   D-124 holds).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
-  note.  Not
+  note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
+  the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
   charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
-- (M4 port, 2026-11-09) With a fake LLVM-libc (tests/unit/test_static.make_fake_libc) and no / a fake OpenSSL, charmc's static link
-  reports one D012 per libc symbol the libcrypto archive needs (50 errors) before it checks the OpenSSL directory; charmi0 gave
-  the one "no OpenSSL" error.  tests/unit/test_openssl.py LinkTests (6 tests) are expectedFailure.
 - 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
 - audit 2026-11-10, 9a `@embed_dir` (user 2026-11-07): an embedded read-only file tree for static web assets, planned in docs/checklists/phase9a-embed-dir.md (all 14 items open, queued after 7h) but never started and in no spec box (Phase 9 is "removed"); only its live-reload follow-up is in docs/future.md.  Decide: schedule it after Phase 11 or drop the checklist.
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.

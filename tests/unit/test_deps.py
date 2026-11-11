@@ -133,11 +133,12 @@ class GitCase(TmpCase):
 @have_git
 class GitFetchTests(GitCase):
 
-    @unittest.skip("charmc gap (docs/backlog.md, M4 port): no flock on the mirror (D-1043): a concurrent `git init` fails (flaky)")
     def test_concurrent_fetches_of_one_commit(self):
+        # 12 runs take turns at the mirror's `git init` and fetch (`<mirror>.lock`, D-1962); without the lock
+        # about one round in eight had a `git init` fail ("could not lock config file")
         repo = self.make_repo()
         dirs = []
-        for i in range(4):
+        for i in range(12):
             d = os.path.join(self.root, f"p{i}")
             os.makedirs(os.path.join(d, "src"))
             with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:

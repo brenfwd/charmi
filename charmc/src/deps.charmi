@@ -8,8 +8,7 @@
 // GitError), `Git.Cache` (CacheError) or `Git.Refused` (TreeRefused) with
 // its message in a `why` buffer.
 //
-// Divergences (D-1043): no `flock` on the mirror (TEMP(8x): std has no
-// flock); `make_tree` reads each blob with `git cat-file blob` instead of
+// Divergences (D-1043): `make_tree` reads each blob with `git cat-file blob` instead of
 // one `--batch` process; no timeout on git; the per-process `hashed_dirs`
 // memo is not kept (every check rehashes).  A compile that runs git taints
 // the build cache's input log (`log_taint`, D-2000): it is never stored.
@@ -33,6 +32,7 @@ import std.collections.List
 import std.env.Env
 import std.fs
 import std.heap
+import std.io.IoError
 import std.mem
 import std.process
 import std.process.Command
@@ -340,7 +340,44 @@ pub fn src_path(cache: []u8, name: []u8, commit: []u8, out: &mut List(u8)) Abort
     put(out, sub(commit, 0, if commit.len < 12 { commit.len } else { 12 }))
 }
 
-// TEMP(8x): no flock (D-1043); `update_mirror` only creates the directory.
+// `<mirror>.lock`, opened (created) and locked: concurrent runs take turns
+// at a mirror's `git init` and fetch (charmi0's MirrorLock, D-1043).  The
+// lock goes with the file's `close`.
+fn lock_mirror(env: &Env, mirror: []u8, cache: []u8, why: &mut List(u8)) Abort!?fs.File {
+    var lp = List(u8).init(heap.page())
+    errdefer lp.deinit()
+    put(&mut lp, mirror)?
+    put(&mut lp, ".lock")?
+    var o = fs.OpenOptions.new()
+    o.read = true
+    o.write = true
+    o.create = true
+    o.mode = 420
+    let r: IoError!fs.File = match fs.File.open_with(env.fs(), lp.as_slice(), o) {
+        Ok(f) => match f.lock() {
+            Ok(_) => Ok(f),
+            Err(e) => {
+                let _ = f.close()
+                Err(e)
+            },
+        },
+        Err(e) => Err(e),
+    }
+    lp.deinit()
+    match r {
+        Ok(f) => Ok(Some(f)),
+        Err(e) => {
+            put(why, "cannot lock the package cache `")?
+            put(why, cache)?
+            put(why, "`: ")?
+            match e {
+                IoError.Os(n) => inputs.errno_name(n, why)?,
+                _ => put(why, "I/O error")?,
+            }
+            Ok(None)
+        },
+    }
+}
 
 fn makedirs(env: &Env, p: []u8) bool {
     if p.len == 0 or inputs.isdir_now(env, p) { return true }
@@ -371,6 +408,8 @@ pub fn update_mirror(
         put(why, "`: Permission denied")?
         return Ok(Git.Cache)
     }
+    let lock = lock_mirror(env, mirror.as_slice(), cache, why)? ?? return Ok(Git.Cache)
+    errdefer lock.close()
     var head = List(u8).init(heap.page())
     errdefer head.deinit()
     join(&mut head, mirror.as_slice(), "HEAD")?
@@ -398,6 +437,7 @@ pub fn update_mirror(
     args.deinit()
     out.deinit()
     head.deinit()
+    let _ = lock.close()
     Ok(g)
 }
 
