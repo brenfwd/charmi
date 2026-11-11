@@ -474,6 +474,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - **`mem.dispose(T, x)` on `?T`** (11r checklist item 1): not added in unit 2 (D-1776); `o.consume(fn (x) {
   x.deinit() })` covers the call sites, and std's `mem.disposable` would need an `is option` comptime query.
+- **11r-2 ergonomics review (2026-11-11), deferred.**  (1) A `void` closure accepts a trailing value
+  (`fn (back) { back.deinit(); 7 }` compiles; `return 7` is T001): general tail-value rule for `void` functions,
+  not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.  (2) L001
+  in a `consume` / `or_else_back` closure has the generic help; it could name `x.deinit()` when the type has one.
 - **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import

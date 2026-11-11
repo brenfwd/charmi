@@ -168,7 +168,7 @@ let id: u32 = 7                              // `|id|` captures this local
 let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
 buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
 out.push_be(u32, payload.len.truncate(u32))? // 4 bytes, most significant first (List(u8))
-let _ = math.store_be(u32, out.as_mut_slice(), at, n)  // patch in place: false if out of range
+let _ = math.store_be(u32, out.as_mut_slice(), at, n)  // store_be(T, b: []mut u8, at, x) bool: false if out of range
 ```
 
 Byte order is one name family (D-1777): `math.to_be_bytes` / `from_be_bytes`
