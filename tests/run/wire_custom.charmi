@@ -1,0 +1,410 @@
+// Phase 11q unit 4 (D-1763, D-1767): custom codecs (`wire_decode` / `wire_encode` found by reflection) used as
+// fields, in `?T`, `[N]T` and `.List`; a codec's error names the user's field; a codec sees the protocol version
+// (`Ctx`).  Also plain enums on the wire (varint and fixed, a type-level `@wire`), presence-bool optionals, raw
+// `[N]u8`, `.Sub` length-delimited sub-messages and a per-field varint `max_bytes`.
+// expect-output:
+// position: 18357644 831 -20882616 | 8 bytes
+// identifier: minecraft:stone
+// position -1 -1 -1: ffffffffffffffff
+// identifier bad: `Spawn.dim`: invalid value 66 (at byte 17)
+// identifier cut: `Spawn.dim`: the input ends at byte 21 (1 more bytes needed)
+// slot empty: 0 0 | 1 bytes
+// slot full: 3 812 | 3 bytes
+// bitset: 2 words 0000000000000001 8000000000000000
+// bitset too long: `Chunk.mask`: length 9 exceeds max 8 (at byte 0)
+// chat 764: str hi | chat 765: nbt 2 bytes
+// enum: Survival true Lit
+// enum bad: `Mode.game`: no variant has the value 9 (at byte 0)
+// enum bad fixed: `Mode.light`: no variant has the value 7 (at byte 1)
+// optional: None | Some(5) | Some(0, 0, 0)
+// optional bad bool: `Opt.at`: bool byte 2 is not 0 or 1 (at byte 0)
+// array: abc 1 2 3 4 5 6
+// list encode: 03 01 02 03 | 2 positions 17 bytes
+// list too long: `Many.ids`: length 4 exceeds max 3 (at byte 0)
+// sub: 7 hi 9
+// sub bytes: 01 04 07 02 68 69 09
+// sub short: `Outer.inner`: 1 bytes after the message (at byte 6)
+// sub long: `Outer.inner.name`: the input ends at byte 5 (2 more bytes needed)
+// max_bytes 3: 2097151
+// max_bytes over: `Capped.n`: varint too long (at byte 0)
+// max_bytes encode: `Capped.n`: varint too long (at byte 0)
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+// A block position: x 26 bits, z 26 bits, y 12 bits in one big-endian u64, each signed (Minecraft).
+pub const Position = struct {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Position {
+        let v = r.fixed("", data, u64, .Big)?
+        Ok(Position { x: signed(v >> 38, 26), y: signed(v & 0xfff, 12), z: signed((v >> 12) & 0x3ffffff, 26) })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        let x = self.x.bit_cast(u32) as u64 & 0x3ffffff
+        let z = self.z.bit_cast(u32) as u64 & 0x3ffffff
+        let y = self.y.bit_cast(u32) as u64 & 0xfff
+        out.fixed("", u64, .Big, (x << 38) | (z << 12) | y)
+    }
+}
+
+// The low `bits` bits of `v`, sign-extended.
+fn signed(v: u64, bits: u64) i32 {
+    let shift = 64 -% bits
+    v.shl_wrapping(shift).bit_cast(i64).shr_wrapping(shift).truncate(i32)
+}
+
+// `namespace:path` over [a-z0-9_.-:/], at most 64 bytes: a view of the input.
+pub const Identifier = struct {
+    pub text: []u8,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Identifier {
+        let at = r.pos
+        let s = r.str("", data, proto, .Varint, 64, .Bytes)?
+        for k in 0..s.len {
+            let c = *(s.get(k) ?? break)
+            let ok = (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'.' or
+                c == b'-' or c == b':' or c == b'/'
+            if not ok { return Err(invalid(at, c as i64)) }
+        }
+        Ok(Identifier { text: s })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.str("", proto, .Varint, 64, .Bytes, self.text)
+    }
+}
+
+// An item stack: a varint count, then the item id only when the count is positive.
+pub const Slot = struct {
+    pub count: i32,
+    pub item: i32,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Slot {
+        let count = r.varint("count", data, i32, proto.varint)?
+        if count <= 0 { return Ok(Slot { count: 0, item: 0 }) }
+        Ok(Slot { count: count, item: r.varint("item", data, i32, proto.varint)? })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        if self.count <= 0 { return out.varint("count", i32, proto.varint, 0) }
+        out.varint("count", i32, proto.varint, self.count)?
+        out.varint("item", i32, proto.varint, self.item)
+    }
+}
+
+// A varint count of big-endian i64 words, at most 8: kept as a view of the words.
+pub const BitSet = struct {
+    pub words: []u8,
+
+    pub fn len(self: &Self) usize { self.words.len / 8 }
+
+    pub fn word(self: &Self, i: usize) u64 {
+        var r = In { pos: i *% 8 }
+        match r.fixed("", self.words, u64, .Big) { Ok(x) => x, Err(_) => 0 }
+    }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!BitSet {
+        let n = r.length("", data, proto, .Varint, 8)?
+        Ok(BitSet { words: r.take("", data, n *% 8)? })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.length("", proto, .Varint, self.len(), 8)?
+        out.raw(self.words)
+    }
+}
+
+// A chat component: a string before protocol 765, NBT bytes (a u8 length here) from 765 on.
+pub const Chat = struct {
+    pub nbt: bool,
+    pub body: []u8,
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Chat {
+        if cx.version < 765 { return Ok(Chat { nbt: false, body: r.str("", data, proto, .Varint, 256, .Utf16)? }) }
+        Ok(Chat { nbt: true, body: r.bytes("", data, proto, .U8, 255)? })
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        if cx.version < 765 { return out.str("", proto, .Varint, 256, .Utf16, self.body) }
+        out.bytes("", proto, .U8, 255, self.body)
+    }
+}
+
+pub const Spawn = struct {
+    pub at: Position,
+    @wire(.Varint) pub eid: i32,
+    pub when: i64,
+    pub dim: Identifier,
+}
+
+pub const Inv = struct {
+    pub held: Slot,
+}
+
+pub const Chunk = struct {
+    pub mask: BitSet,
+}
+
+pub const Say = struct {
+    pub msg: Chat,
+}
+
+@wire(.Varint)
+pub const GameMode = enum { Survival, Creative, Adventure, Spectator }
+
+pub const Light = enum(u8) { Dark = 1, Dim = 4, Lit = 6 }
+
+pub const Mode = struct {
+    pub game: GameMode,
+    pub light: Light,
+    @wire(.Leb) pub again: GameMode,
+}
+
+pub const Opt = struct {
+    pub at: ?Position,
+    @wire(.Varint) pub n: ?i32,
+}
+
+pub const Arr = struct {
+    pub tag: [3]u8,
+    pub corners: [2]Position,
+}
+
+pub const Many = struct {
+    @wire(.List, max = 3, item = .Varint) pub ids: []i32,
+    @wire(.List, max = 4) pub at: []Position,
+}
+
+pub const Inner = struct {
+    @wire(.Varint) pub id: i32,
+    @wire(.Str, max = 8) pub name: []u8,
+}
+
+pub const Outer = struct {
+    pub a: u8,
+    @wire(.Sub, max = 16) pub inner: Inner,
+    pub b: u8,
+}
+
+pub const Capped = struct {
+    @wire(.Varint, max_bytes = 3) pub n: i32,
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    // Position, Identifier and a varint between them.
+    let s = Spawn {
+        at: Position { x: 18357644, y: 831, z: -20882616 },
+        eid: 300,
+        when: -1,
+        dim: Identifier { text: "minecraft:stone" },
+    }
+    encode(MC, &s, out)?
+    let d = decode(MC, Spawn, out.as_slice())?
+    fmt("position: {} {} {} | 8 bytes\n", d.at.x, d.at.y, d.at.z).write_to(w)?
+    fmt("identifier: {}\n", d.dim.text).write_to(w)?
+    out.clear()
+    let m1 = Position { x: -1, y: -1, z: -1 }
+    m1.wire_encode(MC, out, Ctx.LATEST)?
+    fmt("position -1 -1 -1: ").write_to(w)?
+    for x in out.as_slice() { fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)? }
+    fmt("\n").write_to(w)?
+    out.clear()
+    encode(MC, &Spawn { at: s.at, eid: 1, when: 0, dim: Identifier { text: "a:Bc" } }, out)?
+    match decode(MC, Spawn, out.as_slice()) {
+        Ok(_) => fmt("identifier bad: decoded?\n").write_to(w)?,
+        Err(e) => fmt("identifier bad: {}\n", e).write_to(w)?,
+    }
+    let cut = out.as_slice().slice(0, out.as_slice().len -% 1) ?? ""
+    match decode(MC, Spawn, cut) {
+        Ok(_) => fmt("identifier cut: decoded?\n").write_to(w)?,
+        Err(e) => fmt("identifier cut: {}\n", e).write_to(w)?,
+    }
+
+    // Slot: the id only when the count is positive.
+    out.clear()
+    encode(MC, &Inv { held: Slot { count: 0, item: 99 } }, out)?
+    let e = decode(MC, Inv, out.as_slice())?
+    fmt("slot empty: {} {} | {} bytes\n", e.held.count, e.held.item, out.as_slice().len).write_to(w)?
+    out.clear()
+    encode(MC, &Inv { held: Slot { count: 3, item: 812 } }, out)?
+    let f = decode(MC, Inv, out.as_slice())?
+    fmt("slot full: {} {} | {} bytes\n", f.held.count, f.held.item, out.as_slice().len).write_to(w)?
+
+    // BitSet: a view of the words.
+    let words = &[0u8, 0, 0, 0, 0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 0]
+    out.clear()
+    encode(MC, &Chunk { mask: BitSet { words: words } }, out)?
+    let c = decode(MC, Chunk, out.as_slice())?
+    fmt("bitset: {} words ", c.mask.len()).write_to(w)?
+    for k in 0usize..2 {
+        let x = c.mask.word(k)
+        for j in 0u64..8 {
+            let b = x.shr_wrapping((7 -% j) *% 8).truncate(u8)
+            fmt("{}{}", digit(b >> 4), digit(b & 15)).write_to(w)?
+        }
+        if k == 0 { fmt(" ").write_to(w)? }
+    }
+    fmt("\n").write_to(w)?
+    match decode(MC, Chunk, "\x09") {
+        Ok(_) => fmt("bitset too long: decoded?\n").write_to(w)?,
+        Err(e) => fmt("bitset too long: {}\n", e).write_to(w)?,
+    }
+
+    // A codec sees the version.
+    out.clear()
+    encode_with(MC, &Say { msg: Chat { nbt: false, body: "hi" } }, out, Ctx.at(764))?
+    let old = decode_with(MC, Say, out.as_slice(), Ctx.at(764))?
+    fmt("chat 764: {} {} | ", if old.msg.nbt { "nbt" } else { "str" }, old.msg.body).write_to(w)?
+    out.clear()
+    encode_with(MC, &Say { msg: Chat { nbt: true, body: "\x0a\x00" } }, out, Ctx.at(765))?
+    let new = decode_with(MC, Say, out.as_slice(), Ctx.at(765))?
+    fmt("chat 765: {} {} bytes\n", if new.msg.nbt { "nbt" } else { "str" }, new.msg.body.len).write_to(w)?
+
+    // Enums: a type-level `@wire(.Varint)`, a fixed `enum(u8)` with values, a field override.
+    out.clear()
+    encode(MC, &Mode { game: .Survival, light: .Lit, again: .Spectator }, out)?
+    let md = decode(MC, Mode, out.as_slice())?
+    fmt("enum: {} {} {}\n", name(md.game), md.again == GameMode.Spectator, light_name(md.light)).write_to(w)?
+    match decode(MC, Mode, "\x09\x06\x00") {
+        Ok(_) => fmt("enum bad: decoded?\n").write_to(w)?,
+        Err(e) => fmt("enum bad: {}\n", e).write_to(w)?,
+    }
+    match decode(MC, Mode, "\x00\x07\x00") {
+        Ok(_) => fmt("enum bad fixed: decoded?\n").write_to(w)?,
+        Err(e) => fmt("enum bad fixed: {}\n", e).write_to(w)?,
+    }
+
+    // Optionals: a presence bool.
+    let o1 = decode(MC, Opt, "\x00\x00")?
+    let o2 = decode(MC, Opt, "\x00\x01\x05")?
+    out.clear()
+    encode(MC, &Opt { at: Some(Position { x: 0, y: 0, z: 0 }), n: None }, out)?
+    let o3 = decode(MC, Opt, out.as_slice())?
+    fmt(
+        "optional: {} | Some({}) | Some({}, {}, {})\n",
+        if o1.at.is_none() and o1.n.is_none() { "None" } else { "?" },
+        o2.n ?? -1,
+        (o3.at ?? m1).x,
+        (o3.at ?? m1).y,
+        (o3.at ?? m1).z,
+    ).write_to(w)?
+    match decode(MC, Opt, "\x02") {
+        Ok(_) => fmt("optional bad bool: decoded?\n").write_to(w)?,
+        Err(e) => fmt("optional bad bool: {}\n", e).write_to(w)?,
+    }
+
+    // Arrays: raw bytes, and elements one by one.
+    out.clear()
+    let arr = Arr {
+        tag: [b'a', b'b', b'c'],
+        corners: [Position { x: 1, y: 2, z: 3 }, Position { x: 4, y: 5, z: 6 }],
+    }
+    encode(MC, &arr, out)?
+    let ad = decode(MC, Arr, out.as_slice())?
+    fmt(
+        "array: {} {} {} {} {} {} {}\n",
+        ad.tag.slice(0, 3) ?? "",
+        ad.corners[0].x,
+        ad.corners[0].y,
+        ad.corners[0].z,
+        ad.corners[1].x,
+        ad.corners[1].y,
+        ad.corners[1].z,
+    ).write_to(w)?
+
+    // Lists (encode): a varint count, then the items.
+    out.clear()
+    let ids = &[1i32, 2, 3]
+    let ps = &[Position { x: 1, y: 1, z: 1 }, Position { x: 2, y: 2, z: 2 }]
+    encode(MC, &Many { ids: ids, at: ps }, out)?
+    fmt("list encode: ").write_to(w)?
+    hex(out.as_slice().slice(0, 4) ?? "", w)?
+    fmt(" | 2 positions {} bytes\n", out.as_slice().len -% 4).write_to(w)?
+    out.clear()
+    match encode(MC, &Many { ids: &[1i32, 2, 3, 4], at: ps }, out) {
+        Ok(_) => fmt("list too long: encoded?\n").write_to(w)?,
+        Err(e) => fmt("list too long: {}\n", e).write_to(w)?,
+    }
+
+    // A length-delimited sub-message.
+    out.clear()
+    encode(MC, &Outer { a: 1, inner: Inner { id: 7, name: "hi" }, b: 9 }, out)?
+    let sd = decode(MC, Outer, out.as_slice())?
+    fmt("sub: {} {} {}\n", sd.inner.id, sd.inner.name, sd.b).write_to(w)?
+    fmt("sub bytes: ").write_to(w)?
+    hex(out.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    match decode(MC, Outer, "\x01\x05\x07\x02hiX\x09") {
+        Ok(_) => fmt("sub short: decoded?\n").write_to(w)?,
+        Err(e) => fmt("sub short: {}\n", e).write_to(w)?,
+    }
+    match decode(MC, Outer, "\x01\x03\x07\x03hi\x09") {
+        Ok(_) => fmt("sub long: decoded?\n").write_to(w)?,
+        Err(e) => fmt("sub long: {}\n", e).write_to(w)?,
+    }
+
+    // A varint capped below its type's five bytes.
+    let cp = decode(MC, Capped, &[0xffu8, 0xff, 0x7f])?
+    fmt("max_bytes 3: {}\n", cp.n).write_to(w)?
+    match decode(MC, Capped, &[0xffu8, 0xff, 0xff, 0x01]) {
+        Ok(_) => fmt("max_bytes over: decoded?\n").write_to(w)?,
+        Err(e) => fmt("max_bytes over: {}\n", e).write_to(w)?,
+    }
+    out.clear()
+    match encode(MC, &Capped { n: 2097152 }, out) {
+        Ok(_) => fmt("max_bytes encode: encoded?\n").write_to(w)?,
+        Err(e) => fmt("max_bytes encode: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn name(g: GameMode) []u8 {
+    match g {
+        GameMode.Survival => "Survival",
+        GameMode.Creative => "Creative",
+        GameMode.Adventure => "Adventure",
+        GameMode.Spectator => "Spectator",
+    }
+}
+
+fn light_name(l: Light) []u8 {
+    match l { Light.Dark => "Dark", Light.Dim => "Dim", Light.Lit => "Lit" }
+}
