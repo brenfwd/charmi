@@ -197,6 +197,97 @@ class FingerprintTests(unittest.TestCase):
         lab.write({"util.charmi": UTIL.replace("x *% 2", "x *% 2 +% 0")})
         self.assert_changed(before, lab.keys(), ("leaf",))
 
+    def test_unrelated_additions_keep_the_keys(self) -> None:
+        # New types and closures in a module compiled before the others renumber `TypeId`s and the
+        # program-wide closure counter (`{closure#N}`); neither is keyed, so no other function moves.
+        cl = UTIL + "\npub fn twice(x: i32) i32 {\n    let f = fn |x| (y: i32) i32 { x +% y }\n    f(x)\n}\n"
+        prog = MAIN.replace("report(x +%", "report(util.twice(x) +%")
+        lab = Lab(self, {"main.charmi": prog, "util.charmi": cl, "res.charmi": RES})
+        before = lab.keys()
+        extra = ("const Extra = struct { a: u64, b: bool }\n\n"
+                 "fn extra(n: u64) u64 {\n    let e = Extra { a: n, b: true }\n"
+                 "    let g = fn |e| (k: u64) u64 { e.a +% k }\n    g(1)\n}\n\n")
+        lab.write({"main.charmi": prog.replace("pub fn report", extra + "pub fn report").replace(
+            "    0\n}\n", "    let _ = extra(1)\n    0\n}\n")})
+        after = lab.keys()
+        # `twice`'s closure is renumbered (`{closure#N}` counts over the program): its symbol may
+        # change, its key must not (the cache finds entries by key, never by symbol).
+        def closure_keys(keys: Keys) -> dict[str, str]:
+            return {chk: key for (chk, sym), key in keys.keys.items() if "twice.{closure#" in sym}
+        self.assertEqual(sorted(closure_keys(before)), sorted(CHECKERS))
+        self.assertEqual(closure_keys(before), closure_keys(after))
+        changed = {s for s in before.changed(after) if "{closure#" not in s}
+        main_syms = {sym for (_, sym) in before.user("main")}
+        self.assertTrue(main_syms <= changed, "main kept its key")
+        self.assertEqual(changed - main_syms, set(), "an unrelated addition changed other keys")
+
+    def test_instance_debug_name_is_not_keyed(self) -> None:
+        # A generic instantiated over a closure type: its `debug_name` (the instance's short text,
+        # `apply({closure@util.charmi:LINE:COL})`) names where the closure is, which no checker reads:
+        # a line added above the closure's function must not change the instance's key.
+        util = UTIL + ("\npub fn apply(comptime F: type, f: F) i32 { f() }\n\n"
+                       "pub fn seven() i32 { apply(fn || () i32 { 7 }) }\n")
+        prog = MAIN.replace("report(x +%", "report(util.seven() +%")
+        lab = Lab(self, {"main.charmi": prog, "util.charmi": util, "res.charmi": RES})
+        before = lab.keys()
+        lab.write({"util.charmi": util.replace("pub fn seven", "// seven, through a closure\npub fn seven")})
+        after = lab.keys()
+
+        def apply_keys(keys: Keys) -> list[tuple[str, str]]:
+            return sorted((chk, key) for (chk, sym), key in keys.keys.items() if ".apply(" in sym)
+        self.assertEqual(len(apply_keys(before)), len(CHECKERS), sorted(before.keys))
+        self.assertEqual(apply_keys(before), apply_keys(after))
+
+    def test_thread_entries_are_keyed(self) -> None:
+        # The stack size of a spawn is a `thread_entries` field of the spawned entry function: changing
+        # it at the call changes that entry's keys (std's `Packet(F).run` instance), not only the caller's.
+        prog = ("import std.heap\nimport std.thread\n\n"
+                "fn work() u64 {\n    match thread.spawn(heap.page(), 65536, fn || () u64 { 7 }) {\n"
+                "        Ok(h) => h.join(),\n        Err((_, f)) => f(),\n    }\n}\n\n"
+                "pub fn main() i32 {\n    if work() == 7 { 0 } else { 1 }\n}\n")
+        lab = Lab(self, {"main.charmi": prog})
+        before = lab.keys()
+        lab.write({"main.charmi": prog.replace("65536", "131072")})
+        changed = before.changed(lab.keys())
+        others = {s for s in changed if not re.search(r"(^|[^A-Za-z0-9_])work($|[^A-Za-z0-9_])", s)}
+        self.assertTrue(others, f"only `work` changed: {sorted(changed)}")
+
+    def test_not_send_changes_its_users(self) -> None:
+        lab = Lab(self)
+        before = lab.keys()
+        lab.write({"res.charmi": RES.replace("pub const R = struct", "pub const R = @not_send struct")})
+        self.assert_changed(before, lab.keys(), ("make", "value", "main"))
+
+    def test_macro_edit_changes_its_callers(self) -> None:
+        # The expansion's tokens are spans in the macro's module (keyed absolutely), its link by content.
+        mac = ("pub fn ensure(comptime cond: Ast(.Expr), comptime err: Ast(.Expr)) Tokens {\n"
+               "    return quote { if not ($cond) { return Err($err) } }\n}\n")
+        util = UTIL + "\n" + mac + "\npub fn checked(x: u32) !u32 {\n    ensure({ x > 0 }, { error.Zero })\n    Ok(x)\n}\n"
+        prog = MAIN.replace("    0\n}\n", "    let _ = match util.checked(3) { Ok(v) => v, Err(_) => 0u32 }\n    0\n}\n")
+        lab = Lab(self, {"main.charmi": prog, "util.charmi": util, "res.charmi": RES})
+        before = lab.keys()
+        checked = {sym for (_, sym) in before.user("checked")}
+        self.assertTrue(checked, sorted(before.keys)[:40])
+        lab.write({"util.charmi": util.replace("    return quote {", "    // the guard\n    return quote {")})
+        changed = before.changed(lab.keys())
+        self.assertTrue(checked <= changed, "the macro's caller kept its key")
+        for name in ("leaf", "main", "report", "make", "value"):
+            self.assertFalse({sym for (_, sym) in before.user(name)} & changed, name)
+
+    def test_moved_std_keeps_every_key(self) -> None:
+        # Spans of std are keyed by value path (`<std>/...`), not by where std lies: a std copied
+        # elsewhere gives the same keys, and borrow_fn's `in_std_file` still sees std.
+        std = os.environ.get("CHARMI_STDLIB") or os.path.join(ROOT, "std")
+        copy = tempfile.mkdtemp(prefix="checkkey-std-")
+        self.addCleanup(shutil.rmtree, copy, True)
+        shutil.copytree(std, os.path.join(copy, "std"))
+        prog = MAIN.replace("import res\n", "import res\nimport std.mem\n").replace(
+            "    0\n}\n", "    if mem.eql(u8, \"a\", \"b\") { return 1 }\n    0\n}\n")
+        lab = Lab(self, dict(FILES, **{"main.charmi": prog}))
+        before = lab.keys()
+        lab.std = os.path.join(copy, "std")
+        self.assertEqual(before.keys, lab.keys().keys)
+
     def test_std_edit_changes_the_std_function(self) -> None:
         std = os.environ.get("CHARMI_STDLIB") or os.path.join(ROOT, "std")
         copy = tempfile.mkdtemp(prefix="checkkey-std-")
@@ -251,6 +342,49 @@ class FieldListTests(unittest.TestCase):
                 keyed = re.search(r"\." + field + r"\b", body.group(0))
                 named = f"{record}.{field}" in header
                 self.assertTrue(keyed or named, f"{record}.{field} is neither keyed in `{fn}` nor named as not read")
+
+    def test_destructurings_name_every_field(self) -> None:
+        # Every `let S { ... } = ...` in checkkey.charmi names exactly the fields of S (none missing, no
+        # `..`), and every CIR struct a checker reads of an instruction, operand or function is
+        # destructured that way, so a new field is a compile error in the walk (or a failure here).
+        src = os.path.join(ROOT, "charmc", "src")
+        structs: dict[str, list[str]] = {}
+        for mod in ("cir", "types"):
+            with open(os.path.join(src, mod + ".charmi")) as f:
+                text = f.read()
+            lines = text.split("\n")
+            for i, line in enumerate(lines):
+                m = re.match(r"pub const (\w+) = (?:linear )?struct \{(.*)$", line)
+                if not m:
+                    continue
+                if m.group(2).endswith("}"):  # `pub const Use = struct { pub operand: Operand }`
+                    body = [m.group(2)]
+                else:
+                    body = lines[i + 1:lines.index("}", i)]
+                structs[f"{mod}.{m.group(1)}"] = [f for b in body for f in re.findall(r"^\s*pub (\w+):", b)]
+        with open(os.path.join(src, "checkkey.charmi")) as f:
+            key_src = re.sub(r"//[^\n]*", "", f.read())
+        seen = set()
+        for m in re.finditer(r"\blet (?:(cir|types)\.)?([A-Z]\w*) \{(.*?)\} = ", key_src, re.S):
+            mod = m.group(1) or ("cir" if f"cir.{m.group(2)}" in structs else "local")
+            name = f"{mod}.{m.group(2)}"
+            if name not in structs:
+                continue
+            self.assertNotIn("..", m.group(3), name)
+            named = re.findall(r"(\w+)\s*(?::\s*\w+)?\s*(?:,|$)", m.group(3).strip())
+            self.assertEqual(sorted(named), sorted(structs[name]), f"{name}: destructured fields")
+            seen.add(name)
+        required = {"cir.Const", "cir.ExternFn", "cir.OpSite", "cir.BoundsSite", "cir.ViewSlot", "cir.Ref",
+                    "cir.RawAddr", "cir.BinOp", "cir.UnOp", "cir.Cast", "cir.BitCast", "cir.MakeStruct",
+                    "cir.MakeAggregate", "cir.RepeatArray", "cir.MakeSlice", "cir.MakeEnum", "cir.IndexRef",
+                    "cir.OverflowOp", "cir.TakeElem", "cir.MakeView", "cir.ViewConst", "cir.Upcast",
+                    "cir.Intrinsic", "cir.VectorOp", "cir.Assign", "cir.Call", "cir.StorageLive",
+                    "cir.StorageDead", "cir.Discard", "cir.Destructure", "cir.WildSpan", "cir.IterEnd",
+                    "cir.Forget", "cir.ErrDeferBegin", "cir.ErrDeferEnd", "cir.Goto", "cir.Branch",
+                    "cir.Return", "cir.Unreachable", "cir.BasicBlock", "cir.Local", "cir.Function",
+                    "cir.ThreadEntry", "types.ClosureInfo", "types.StructField", "types.ErrorSource",
+                    "types.EnumVariant", "types.InterfaceMember", "types.ParamInfo"}
+        self.assertEqual(required - seen, set(), "not destructured in checkkey.charmi")
 
 
 if __name__ == "__main__":
