@@ -9,6 +9,7 @@ network), a private package cache, every call under a timeout.
 from __future__ import annotations
 
 import os
+import pty
 import random
 import re
 import select
@@ -729,6 +730,40 @@ class GitTimeoutTests(MvsCase):
             self.assertEqual(os.read(reader, 1), b"")
         finally:
             os.close(reader)
+
+    def test_ctrl_c_on_a_terminal_takes_git_and_its_helper_with_it(self) -> None:
+        # On a terminal git stays in charmi's process group, so the terminal's SIGINT reaches it and its helper: the
+        # test types ^C into a pty once the fake git said it is up, and waits for the helper's FIFO to reach EOF.
+        alive = os.path.join(self.tmp, "alive")
+        up = os.path.join(self.tmp, "up")
+        os.mkfifo(alive)
+        os.mkfifo(up)
+        alive_r = os.open(alive, os.O_RDONLY | os.O_NONBLOCK)
+        up_r = os.open(up, os.O_RDONLY | os.O_NONBLOCK)
+        d = self.fake_git(f"exec 9>{alive}\nsleep 3600 &\necho up > {up}\nexec sleep 3600\n")
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+        env = dict(os.environ, HOME=self.home, XDG_CACHE_HOME=os.path.join(self.home, ".cache"),
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", CHARMI_ALLOW_HOSTS="file")
+        env["PATH"] = d + os.pathsep + env.get("PATH", "")
+        pid, master = pty.fork()
+        if pid == 0:  # the child: a terminal is its stdin, stdout and stderr
+            os.chdir(app)
+            os.execve(_compiler.command()[0], [_compiler.command()[0], "fetch"], env)
+        try:
+            ready, _, _ = select.select([up_r], [], [], 120.0)  # a hang-stopper
+            self.assertTrue(ready, "the fake git never started")
+            os.write(master, b"\x03")
+            ready, _, _ = select.select([alive_r], [], [], 60.0)  # EOF: every holder of the FIFO is gone
+            self.assertTrue(ready, "git or its helper survived the interrupt")
+            self.assertEqual(os.read(alive_r, 1), b"")
+        finally:
+            os.close(alive_r)
+            os.close(up_r)
+            os.close(master)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
 
     def test_a_chatty_git_that_fails_still_reports_its_error(self) -> None:
         # both pipes are read together: 200 KB on stderr (more than a pipe holds) before the exit status

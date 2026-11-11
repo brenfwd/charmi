@@ -48,6 +48,7 @@ import std.time.Duration
 import std.time.Instant
 import support.pyfmt
 import support.sort
+import sys
 import toml
 import vsel
 
@@ -328,6 +329,17 @@ fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
     Ok(pyfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)?)
 }
 
+fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
+
+/// Ends the child (and, when it leads a group, everything it started).
+fn stop(child: &mut process.Child, grouped: bool) void {
+    if grouped {
+        let _ = child.kill_group()
+    } else {
+        let _ = child.kill()
+    }
+}
+
 /// Token of each pipe in `pump`'s poller.
 const TOKEN_OUT: u64 = 1
 const TOKEN_ERR: u64 = 2
@@ -353,6 +365,7 @@ fn time_left(env: &Env, start: Instant, limit: u64) ?Duration {
 fn pump(
     env: &Env,
     child: &mut process.Child,
+    grouped: bool,
     o: process.ChildStdout,
     e: process.ChildStderr,
     limit: u64,
@@ -378,7 +391,18 @@ fn pump(
                 if not drain_out(&mut so, out) { res.too_big = true }
                 drain_err(&mut se, err)
             } else {
-                pump_ready(env, child, &mut poller, &mut so, &mut se, limit, out, err, &mut res)
+                pump_ready(
+                    env,
+                    child,
+                    grouped,
+                    &mut poller,
+                    &mut so,
+                    &mut se,
+                    limit,
+                    out,
+                    err,
+                    &mut res,
+                )
             }
             poller.close()
         },
@@ -391,6 +415,7 @@ fn pump(
 fn pump_ready(
     env: &Env,
     child: &mut process.Child,
+    grouped: bool,
     poller: &mut Poller,
     so: &mut process.ChildStdout,
     se: &mut process.ChildStderr,
@@ -409,7 +434,7 @@ fn pump_ready(
         if limit != 0 {
             wait = time_left(env, start, limit)
             if wait.is_none() {
-                let _ = child.kill_group()
+                stop(child, grouped)
                 res.timed_out = true
                 return
             }
@@ -427,10 +452,10 @@ fn pump_ready(
                 } else if out.len() +% n > GIT_OUT_MAX {
                     // Nobody reads standard output any more: stop the child rather than wait for it to block.
                     res.too_big = true
-                    let _ = child.kill_group()
+                    stop(child, grouped)
                     return
                 } else if out.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
-                    let _ = child.kill_group()
+                    stop(child, grouped)
                     return
                 }
             } else if ev.token == TOKEN_ERR and open_err {
@@ -502,7 +527,10 @@ fn run_git_with(
     c.stdin = Stdio.Null
     c.stdout = Stdio.Pipe
     c.stderr = Stdio.Pipe
-    c.new_group = true  // a stopped call takes the helpers it started (ssh, git-remote-https) with it
+    // Away from a terminal git leads its own group, so that a stopped call takes the helpers it started (ssh,
+    // git-remote-https) with it.  On a terminal it stays in charmi's group: Ctrl-C then reaches git and its helpers
+    // too (a git in its own group would outlive an interrupted charmi); a timeout there ends git itself (D-2176).
+    c.new_group = not on_terminal()
     var err = List(u8).init(out.alloc)
     defer err.deinit()
     let first = sub(args, 0, mem.index_of(u8, args, 0) ?? args.len)
@@ -517,7 +545,7 @@ fn run_git_with(
             let pe = child.take_stderr()
             match (po, pe) {
                 (Some(o), Some(e)) => {
-                    let p = pump(env, &mut child, o, e, limit, out, &mut err)
+                    let p = pump(env, &mut child, c.new_group, o, e, limit, out, &mut err)
                     too_big = p.too_big
                     timed_out = p.timed_out
                 },
