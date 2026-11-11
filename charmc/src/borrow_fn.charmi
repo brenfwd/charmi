@@ -16,6 +16,8 @@
 import borrow
 import borrow.Loan
 import borrow.TypeMemos
+import checkcache
+import checkkey
 import cir
 import cir.BasicBlock
 import cir.Callee
@@ -4038,15 +4040,6 @@ pub fn check_function(
     r
 }
 
-/// `span` is in a file of the standard library.
-pub fn in_std_file(ds: &Diagnostics, span: ?Span) bool {
-    let s = span ?? return false
-    match ds.file(s.file) {
-        Some(f) => mem.starts_with(u8, ds.get_text(f.value_path), "<std>"),
-        None => false,
-    }
-}
-
 /// `in_std_file(ty.span)` of a struct or enum (sema records them).
 fn ty_in_std(ts: &Types, t: TypeId) bool {
     mem.index_of(TypeId, ts.std_nominals.as_slice(), t).is_some()
@@ -4175,7 +4168,7 @@ pub fn note_stored_reference(
     f: &Function,
     first: u32,
 ) Abort!void {
-    if not in_std_file(ds, f.span) or f.instance_notes.len == 0 { return Ok() }
+    if not diagnostics.in_std_file(ds, f.span) or f.instance_notes.len == 0 { return Ok() }
     var note: ?Text = None
     var looked = false
     var i = first
@@ -4221,15 +4214,40 @@ pub fn note_stored_reference(
     Ok()
 }
 
-/// charmc has no build cache (charmi0's `checkcache`): always checked.
+/// Function `fid` checked, unless its `check` record says it passed
+/// (checkcache: borrow rewrites nothing, so the record is empty).
 pub fn check_cached(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     fid: u32,
     memos: &mut TypeMemos,
+    cache: &mut checkcache.Session,
 ) Abort!void {
-    check_function(c, ts, ds, fid, memos)
+    var key = List(u8).init(ds.alloc())
+    var entry = List(u8).init(ds.alloc())
+    let r = check_or_replay(c, ts, ds, fid, memos, cache, &mut key, &mut entry)
+    key.deinit()
+    entry.deinit()
+    r
+}
+
+fn check_or_replay(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    memos: &mut TypeMemos,
+    cache: &mut checkcache.Session,
+    key: &mut List(u8),
+    entry: &mut List(u8),
+) Abort!void {
+    let p = checkcache.probe(cache, c, ts, ds, fid, checkkey.Checker.Borrow, key, entry)?
+    if checkcache.replay(cache, &p) and entry.len() == 0 {
+        return checkcache.keep_hit(cache, key.as_slice(), entry.as_slice())
+    }
+    check_function(c, ts, ds, fid, memos)?
+    checkcache.keep(cache, c, ds, fid, checkkey.Checker.Borrow, &p, key.as_slice(), entry.as_slice(), "")
 }
 
 // The pre-check's linearity errors as C003 (D-148), the instance notes (D-150).
@@ -4243,9 +4261,15 @@ fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function)
 
 /// The pre-check functions first (D-148), then every function; one
 /// `TypeMemos` for the program (D-288).
-pub fn check_program(c: &Cir, ts: &mut Types, ds: &mut Diagnostics, prog: &cir.Program) Abort!void {
+pub fn check_program(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
-    let r = check_program_in(c, ts, ds, prog, &mut memos)
+    let r = check_program_in(c, ts, ds, prog, &mut memos, cache)
     memos.deinit()
     r
 }
@@ -4256,6 +4280,7 @@ fn check_program_in(
     ds: &mut Diagnostics,
     prog: &cir.Program,
     memos: &mut TypeMemos,
+    cache: &mut checkcache.Session,
 ) Abort!void {
     var i: u32 = 0
     while i < prog.prechecks.len {
@@ -4263,7 +4288,7 @@ fn check_program_in(
         let first = ds.len()
         ds.suspend_limit()
         ds.precheck_step(true)
-        let r = check_cached(c, ts, ds, fid, memos)
+        let r = check_cached(c, ts, ds, fid, memos, cache)
         ds.precheck_step(false)
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
         precheck_errors(c, ds, first, &f)?
@@ -4276,7 +4301,7 @@ fn check_program_in(
     while i < prog.functions.len {
         let fid = *(c.fn_list(prog.functions).get(i as usize) ?? return Err(Abort.Internal))
         let first = ds.len()
-        check_cached(c, ts, ds, fid, memos)?
+        check_cached(c, ts, ds, fid, memos, cache)?
         let f = *(c.func(fid) ?? return Err(Abort.Internal))
         note_stored_reference(c, ts, ds, &f, first)?
         if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }

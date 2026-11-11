@@ -24,7 +24,7 @@
 //   first meets it (a `TypeId` is an index of this compile's `Types`);
 //   whether a struct or enum is in `ts.std_nominals`; `ts.ptr_bytes`;
 // * the function's `thread_entries` (the spawns that start it), whether its
-//   file is std's (borrow_fn's `in_std_file`), the checker and whether the
+//   file is std's (`diagnostics.in_std_file`), the checker and whether the
 //   function is a generic pre-check (`ds.precheck_step`).
 //
 // Not keyed, because no checker reads them (each checked by grep over
@@ -36,6 +36,9 @@
 //   Function.debug_name: the instance's short text for debug info; it names
 //     a closure argument by its position (`apply({closure@f.charmi:7:30})`),
 //     so keying it would make an instance miss when lines move above it.
+//   StructInfo.name of a closure type (`{closure@f.charmi:7:30}`): its
+//     position again; the checkers print it only in a report, and a check
+//     that reported anything is not stored (checkcache, part C2).
 //   ConstValue.Static's object id: an index of comptime's object table; the
 //     checkers never look into a frozen object (the constant's type is keyed).
 //   Callee function bodies, locals other than parameters, spans.
@@ -55,7 +58,6 @@
 // records (StructInfo, EnumInfo, InterfaceInfo, ErrorSetInfo, ViewLayout)
 // is read here or named above.
 
-import borrow_fn
 import cir
 import cir.BasicBlock
 import cir.Callee
@@ -202,6 +204,62 @@ const Keyer = linear struct {
             None => self.byte(ABSENT),
         }
     }
+}
+
+/// Each type's structural digest, computed once per checker stage: the
+/// sha256 of the type's own walk (its parts numbered from 0 in the order
+/// met), 64 hex digits at `hex[at..at + 64]`, or `UNKEYABLE_TYPE`.  A
+/// function's key lists its types by number and then each one's digest,
+/// so a type graph is walked once per stage, not once per function.
+pub const TypeDigests = linear struct {
+    at: Map(TypeId, u32),
+    hex: List(u8),
+
+    pub fn init(alloc: Allocator) TypeDigests {
+        TypeDigests { at: Map(TypeId, u32).init(alloc), hex: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let TypeDigests { at, hex } = self
+        at.deinit()
+        hex.deinit()
+    }
+}
+
+/// A type the walk cannot key (`TypeDigests.at`).
+const UNKEYABLE_TYPE: u32 = 4294967295
+
+/// The digest of type `t` (from `memo`, or computed and remembered)
+/// written to `k`; an unkeyable type makes `k` unkeyable.
+fn type_digest(k: &mut Keyer, ts: &Types, memo: &mut TypeDigests, t: TypeId) Abort!void {
+    let at = match memo.at.get(&t) {
+        Some(a) => *a,
+        None => {
+            var own = Keyer.init(k.out.alloc, Home { file: diagnostics.NONE, start: 0, end: 0 })
+            let r = own_walk(&mut own, ts, t)
+            let ok = r.is_ok() and not own.unkeyable
+            let start = u32.try_from(memo.hex.len()) ?? UNKEYABLE_TYPE
+            let hashed = if ok { pyfmt.sha256_hex(&mut memo.hex, own.out.as_slice(), 64).is_ok() } else { true }
+            own.deinit()
+            r?
+            if not hashed { return Err(Abort.Internal) }
+            let a = if ok { start } else { UNKEYABLE_TYPE }
+            let _ = memo.at.insert(t, a)?
+            a
+        },
+    }
+    if at == UNKEYABLE_TYPE {
+        k.unkeyable = true
+        return Ok()
+    }
+    let s = memo.hex.as_slice().slice(at as usize, (at as usize) + 64) ?? return Err(Abort.Internal)
+    Ok(k.out.extend_from_slice(s)?)
+}
+
+/// The walk of type `t` alone: `t` is number 0, its parts follow.
+fn own_walk(k: &mut Keyer, ts: &Types, t: TypeId) Abort!void {
+    k.ty(t)?
+    drain_types(k, ts)
 }
 
 // -- texts and spans -------------------------------------------------------------
@@ -1041,7 +1099,9 @@ fn closure_info(k: &mut Keyer, ts: &Types, i: u32) Abort!void {
 
 fn struct_info(k: &mut Keyer, ts: &Types, t: TypeId, i: u32) Abort!void {
     let s = ts.structs.get(i as usize) ?? return Err(Abort.Internal)
-    ts_text(k, ts, s.name)?
+    // A closure type's name is its position (module comment); its
+    // signature and captures are keyed below.
+    if s.closure.is_none() { ts_text(k, ts, s.name)? }
     k.flag(s.declared_linear)?
     k.num(s.fields.len() as u64)?
     for fd in s.fields.as_slice() {
@@ -1369,11 +1429,12 @@ pub fn function_key(
     fid: cir.FnId,
     checker: Checker,
     precheck: bool,
+    memo: &mut TypeDigests,
     out: &mut List(u8),
 ) Abort!bool {
     let f = *(c.func(fid) ?? return Err(Abort.Internal))
     var k = Keyer.init(ds.alloc(), home_of(&f))
-    let r = key_into(&mut k, c, ts, ds, &f, checker, precheck)
+    let r = key_into(&mut k, c, ts, ds, &f, checker, precheck, memo)
     let ok = r.is_ok() and not k.unkeyable
     let hashed = if ok { pyfmt.sha256_hex(out, k.out.as_slice(), 64).is_ok() } else { true }
     k.deinit()
@@ -1390,14 +1451,22 @@ fn key_into(
     f: &Function,
     checker: Checker,
     precheck: bool,
+    memo: &mut TypeDigests,
 ) Abort!void {
-    k.bytes("charmc check key 1")?
+    k.bytes("charmc check key 2")?
     k.bytes(checker_name(checker))?
     k.flag(precheck)?
-    k.flag(borrow_fn.in_std_file(ds, f.span))?
+    k.flag(diagnostics.in_std_file(ds, f.span))?
     k.signed(ts.ptr_bytes)?
     function(k, c, ts, ds, f)?
-    drain_types(k, ts)
+    // The function's types by number, each by its digest (`TypeDigests`).
+    var i: usize = 0
+    while i < k.pending.len() {
+        let t = *(k.pending.get(i) ?? return Err(Abort.Internal))
+        type_digest(k, ts, memo, t)?
+        i = i + 1
+    }
+    Ok()
 }
 
 /// `CHARMI_CHECK_KEYS=FILE` (a test switch, D-2010): one line
@@ -1411,8 +1480,23 @@ pub fn dump(
     checker: Checker,
     out: &mut List(u8),
 ) Abort!void {
-    dump_list(c, ts, ds, c.fn_list(prog.prechecks), checker, true, out)?
-    dump_list(c, ts, ds, c.fn_list(prog.functions), checker, false, out)
+    var memo = TypeDigests.init(ds.alloc())
+    let r = dump_with(c, ts, ds, prog, checker, &mut memo, out)
+    memo.deinit()
+    r
+}
+
+fn dump_with(
+    c: &Cir,
+    ts: &Types,
+    ds: &Diagnostics,
+    prog: &cir.Program,
+    checker: Checker,
+    memo: &mut TypeDigests,
+    out: &mut List(u8),
+) Abort!void {
+    dump_list(c, ts, ds, c.fn_list(prog.prechecks), checker, true, memo, out)?
+    dump_list(c, ts, ds, c.fn_list(prog.functions), checker, false, memo, out)
 }
 
 fn dump_list(
@@ -1422,6 +1506,7 @@ fn dump_list(
     fids: []cir.FnId,
     checker: Checker,
     precheck: bool,
+    memo: &mut TypeDigests,
     out: &mut List(u8),
 ) Abort!void {
     for fid in fids {
@@ -1430,7 +1515,7 @@ fn dump_list(
         out.push(32)?
         out.extend_from_slice(c.bytes(f.symbol))?
         out.push(32)?
-        if not function_key(c, ts, ds, fid, checker, precheck, out)? { out.push(45)? }
+        if not function_key(c, ts, ds, fid, checker, precheck, memo, out)? { out.push(45)? }
         if precheck { out.extend_from_slice(" precheck")? }
         out.push(10)?
     }
