@@ -194,14 +194,15 @@ want() {
 }
 
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
-# bootstrap at -O0 (scripts/bootstrap.sh: stage 1 from 8b's cache, stages 2
-# and 3 built by charmc, which must be byte-identical), then the corpus
+# bootstrap at -O2, the level of the chain's HEAD charmc that the tests use
+# (D-1872; scripts/bootstrap.sh: stage 1 from the chain, stages 2 and 3 built
+# by charmc, which must be byte-identical, binaries and IR), then the corpus
 # (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
 # failures must be exactly tests/known_failures.txt (D-1374).  A tier of
 # its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
 # and has a timeout; the corpus run uses the job server like the full tier.
-# `--bootstrap --charmc-full` (the nightly's second half, D-1365) adds the -O2
-# pair and the -O0 -g pair (build/bootstrap-O2, build/bootstrap-g).  It is not
+# `--bootstrap --charmc-full` (the nightly's second half, D-1365) adds the -O0
+# pair and the -O0 -g pair (build/bootstrap-O0, build/bootstrap-g).  It is not
 # folded into `--charmc-full` itself: the two together exceed the 8G cap (D-1362).
 if [ -n "$bootstrap" ]; then
     t0=$(date +%s)
@@ -221,7 +222,7 @@ if [ -n "$bootstrap" ]; then
     cat build/chain.log
     head_cc=$(sed -n 's/^chain: HEAD charmc //p' build/chain.log)
     if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
-        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" $stage2_only "$@"
+        sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
         if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
             echo "bootstrap: FAIL: the chain's HEAD charmc differs from stage 2"
@@ -245,9 +246,9 @@ if [ -n "$bootstrap" ]; then
     echo
     cat build/bootstrap/report.txt 2>/dev/null
     if [ -n "$charmc_full" ] && [ "$brc" -eq 0 ]; then
-        sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" --out build/bootstrap-O2 "$@" || brc=$?
+        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" --out build/bootstrap-O0 "$@" || brc=$?
         sh scripts/bootstrap.sh --level O0 -g --stage1 "$head_cc" --out build/bootstrap-g "$@" || brc=$?
-        cat build/bootstrap-O2/report.txt build/bootstrap-g/report.txt 2>/dev/null
+        cat build/bootstrap-O0/report.txt build/bootstrap-g/report.txt 2>/dev/null
     fi
     if [ "$brc" -eq 0 ] && [ "$crc" -eq 0 ]; then
         echo "bootstrap: PASS ($(($(date +%s) - t0)) s)"

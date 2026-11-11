@@ -16,7 +16,7 @@ def charmc_binary() -> str:
         return b
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import chain_hash  # noqa: E402
-    return os.path.join(ROOT, "build", "chain", "head", chain_hash.chain_hash("O0"), "charmc")
+    return os.path.join(ROOT, "build", "chain", "head", chain_hash.chain_hash(chain_hash.HEAD_LEVEL), "charmc")
 
 
 def command() -> list[str]:

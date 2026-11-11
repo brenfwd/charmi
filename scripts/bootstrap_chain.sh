@@ -9,24 +9,30 @@
 #
 # Usage: scripts/bootstrap_chain.sh [--out DIR] [--level O0|O2]
 #   --out    the output directory (default build/chain)
-#   --level  the level of HEAD's charmc (default O0; the links are always -O0)
+#   --level  the level of HEAD's charmc (default O2, scripts/chain_hash.py's HEAD_LEVEL: the charmc the tests
+#            and the tools run, D-1872)
+#
+# The charmc links are built at -O2 (D-1872: an -O2 link builds HEAD in about half the time); the Python seed's
+# charmc at its own build.py's -O0.  A deterministic charmc's output does not depend on its own level.
 #
 # Prints `chain: HEAD charmc OUT/head/<hash>/charmc` last.  Links are cached in
-# OUT/links/<commit>/charmc (a tag never changes), HEAD's charmc in
+# LINKS/<commit>/charmc (the seed) and LINKS/<commit>-O2/charmc (a tag never changes), LINKS being
+# $CHARMI_CHAIN_LINKS or ~/.cache/charmi-chain/links (shared by every checkout on the host), HEAD's charmc in
 # OUT/head/<hash of charmc/ and std/, uncommitted changes included>/charmc.
 # Every build runs in a memory-capped scope with a timeout (CLAUDE.md):
 # ${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G ...}.
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
 out=build/chain
-level=O0
+level=O2
+link_level=O2
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) shift; out=${1:-}; [ -n "$out" ] || { echo "chain: --out needs a directory" >&2; exit 2; } ;;
     --out=*) out=${1#--out=} ;;
     --level) shift; level=${1:-} ;;
     --level=*) level=${1#--level=} ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "chain: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -47,9 +53,10 @@ extract() {
     git -C "$ROOT" archive "$1" | tar -x -C "$2"
 }
 
-# Links are cached in CHARMI_CHAIN_LINKS (default OUT/links); several worktrees may share one directory: a
-# link is built under a per-link lock and appears only when complete.
-links=${CHARMI_CHAIN_LINKS:-$out/links}
+# Links are cached in CHARMI_CHAIN_LINKS (default ~/.cache/charmi-chain/links, D-1872: every checkout on the
+# host shares them; they assume the host's one LLVM); a link is built under a per-link lock and appears only
+# when complete.
+links=${CHARMI_CHAIN_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/links}
 mkdir -p "$links" || exit 2
 prev=""
 first=1
@@ -57,8 +64,9 @@ for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
     sha=$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}") || {
         echo "chain: unknown ref $ref (a shallow or --no-tags clone? run git fetch --tags)" >&2; exit 1; }
     d=$links/$sha
+    [ -n "$first" ] || d=$d-$link_level
     if [ ! -x "$d/charmc" ]; then
-        exec 8>"$links/$sha.lock"
+        exec 8>"$d.lock"
         flock 8
     fi
     if [ -x "$d/charmc" ]; then
@@ -76,7 +84,7 @@ for ref in $(grep -v '^[[:space:]]*#' "$chain" | awk 'NF { print $1 }'); do
         else
             # shellcheck disable=SC2086
             (cd "$src/charmc" && $scope timeout "$tmo" env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
-                LC_ALL=C TZ=UTC "$prev" build src/main.charmi -O0 --stdlib "$src/std" -o "$d/charmc.part" $link_words) \
+                LC_ALL=C TZ=UTC "$prev" build src/main.charmi "-$link_level" --stdlib "$src/std" -o "$d/charmc.part" $link_words) \
                 > "$d/build.log" 2>&1 || { cat "$d/build.log" >&2; echo "chain: $ref: the previous link failed to build it" >&2; exit 1; }
         fi
         mv "$d/charmc.part" "$d/charmc" || exit 1

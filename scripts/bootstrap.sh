@@ -6,7 +6,7 @@
 #   stage 2: charmc1 builds charmc            -> OUT/stage2/charmc (+ charmc.ll)
 #   stage 3: charmc2 builds charmc            -> OUT/stage3/charmc (+ charmc.ll)
 #
-# and exits 0 only when stage 2 and stage 3 are byte-identical.
+# and exits 0 only when stage 2 and stage 3 are byte-identical (the binaries and their unoptimized IR).
 #
 # Usage: scripts/bootstrap.sh [--level O0|O2|Os] [-g] [--keep] [--out DIR] [--stage1 PATH] [--stage2-only]
 #   --level   the level of stages 2 and 3 (default O2, the release build);
@@ -173,7 +173,10 @@ stage 3 "$out/stage2/charmc" || exit 1
 if command -v readelf > /dev/null 2>&1 && readelf -n "$out/stage3/charmc" 2>/dev/null | grep -q "GNU_BUILD_ID"; then
     echo "bootstrap: WARN: stage 3 carries a .note.gnu.build-id" | tee -a "$report"
 fi
-if cmp "$out/stage2/charmc" "$out/stage3/charmc" > "$out/cmp.txt" 2>&1; then
+# The binaries and the unoptimized IR (--emit-llvm): at -O2 LLVM could hide a difference in what charmc generated
+# behind identical optimized code (D-1872).
+if cmp "$out/stage2/charmc" "$out/stage3/charmc" > "$out/cmp.txt" 2>&1 &&
+        cmp "$out/stage2/charmc.ll" "$out/stage3/charmc.ll" >> "$out/cmp.txt" 2>&1; then
     echo "bootstrap: PASS (stage 2 == stage 3, -$level${debug:+ -g})" | tee -a "$report"
     exit 0
 fi

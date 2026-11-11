@@ -20,10 +20,11 @@ the rss-guard and ended the session. With the shared slice, overcommit kills a b
 unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
 Building HEAD's charmc through the bootstrap chain (`tests/charmc/build.py`: the seed tree's charmc, then each
-recorded link, then HEAD) takes about 6 minutes and 2.4-2.8 GB per step; wrap it in `charmc-slot`
+recorded link, then HEAD, all -O2 since D-1872; the links are cached host-wide in ~/.cache/charmi-chain/links, so a
+warm chain builds only HEAD) takes 3-7 minutes and 2.7-2.9 GB per step; wrap it in `charmc-slot`
 (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones thrashed the slice on
 2026-11-07). For compile errors while editing charmc, run the chain's charmc: `cd charmc && "$(uv run python
-tests/compiler.py)" check src/main.charmi` (about 2.4 GB, no LLVM link, no slot).
+tests/compiler.py)" check src/main.charmi` (about 10 s and 1.4 GB, no LLVM link, no slot).
 
 `./ci.sh` runs its stages and test shards in parallel (the cross and charmc stages first; the charmc test compile
 holds two job tokens), then the performance stage alone; the full tier fits one `MemoryMax=8G` run (D-1479).

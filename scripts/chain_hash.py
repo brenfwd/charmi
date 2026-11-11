@@ -3,8 +3,8 @@
     python3 -I scripts/chain_hash.py [LEVEL]
 
 Prints 16 hex digits: sha256 over every source file of charmc/ and std/
-(path and contents, uncommitted changes included), the level (default O0)
-and bootstrap/chain.txt.  scripts/bootstrap_chain.sh stores HEAD's charmc in
+(path and contents, uncommitted changes included), the level (default
+HEAD_LEVEL) and bootstrap/chain.txt.  scripts/bootstrap_chain.sh stores HEAD's charmc in
 build/chain/head/<this>/charmc; tests/charmc/harness.py finds it the same
 way.  Standard library only.
 """
@@ -17,9 +17,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTS = (".charmi", ".toml", ".txt", ".json")
+# The level of the HEAD charmc the chain builds by default, which the tests, the tools and the bootstrap's
+# comparison use (D-1872: -O2 runs the corpus, the language server and the self-check several times faster).
+HEAD_LEVEL = "O2"
 
 
-def chain_hash(level: str = "O0", root: str = ROOT) -> str:
+def chain_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
     h = hashlib.sha256()
     paths: list[str] = []
     for top in ("charmc", "std"):
@@ -39,4 +42,4 @@ def chain_hash(level: str = "O0", root: str = ROOT) -> str:
 
 
 if __name__ == "__main__":
-    print(chain_hash(sys.argv[1] if len(sys.argv) > 1 else "O0"))
+    print(chain_hash(sys.argv[1] if len(sys.argv) > 1 else HEAD_LEVEL))
