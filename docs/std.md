@@ -165,6 +165,9 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   of byte layers, one framer and frame layers, read and written in both
   directions, with layers switched on mid-stream; see "Stream pipelines"
   below.
+* `std.cli` (phase 11u, D-1800): command-line options derived from an
+  annotated struct (`@arg(..)`), subcommands, library option groups, help
+  and errors; see "Command lines" below.
 * `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 
@@ -1096,6 +1099,116 @@ framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes 
 translation at the message level, `pipe.Zlib` with a required
 `inflate_max`, ciphers over `crypto.Secret(N)`, AEAD records with owned nonces, `@audited`, line / datagram framers
 and protocol upgrades.
+
+## Command lines: `std.cli` (phase 11u, D-1800..D-1806)
+
+A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
+errors in the user's terms.  `@arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
+and type cannot say:
+
+```charmi
+import std.cli
+import std.cli.arg
+
+pub const Level = enum { Debug, Info, Warn }
+
+@arg("A small web server.")
+const Config = struct {
+    @arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
+    @arg("Directory to serve", positional = true) pub root: []u8,
+    @arg("Log level", default = "info") pub level: Level,
+    @arg("Print every request", short = 'v') pub verbose: bool,
+    @arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let cfg = cli.parse(Config, &env)   // `--help` prints the help and exits 0; an error exits 2
+    ..
+}
+```
+
+* **Options.**  Each field is `--field-name` (`_` in the field is `-` on the command line; both are accepted).
+  `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8`,
+  `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us, ns, summed) and
+  payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
+  case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
+* **Help text**: a field's `///` doc comment, or `@arg("..")`'s text, which wins over it.
+* **`@arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
+  `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it), `value_name = "N"` (the help's
+  `<N>`), `positional = true` (positional, in field order), `flatten = true` with an optional `prefix = "log"` (a
+  library's option group, below), `subcommand = true` (below).  `@arg("..")` on the struct type is the program's (or
+  subcommand's) description in `--help`.
+* **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
+  a `bool`; a field with none of these is required (`error: `<root>` is required`).
+* **Subcommands** are an enum whose variants carry each command's struct; the caller matches it exhaustively.  For
+  global options beside them, a struct with `@arg(subcommand = true) pub cmd: Command`:
+
+  ```charmi
+  @arg("Serve a directory") const Serve = struct { @arg("Port", short = 'p', default = "8080") pub port: u16 }
+  @arg("Convert a file") const Convert = struct { @arg("Input", positional = true) pub input: []u8 }
+  const Command = enum { Serve(Serve), Convert(Convert), Status }
+
+  match cli.parse(Command, &env) {
+      .Serve(s) => serve(s.port),
+      .Convert(c) => convert(c.input),
+      .Status => status(),
+  }
+  ```
+  `tool serve --help` prints `Serve`'s help; an error prints the usage line of the command it is in.  Global
+  options go before the command word (`tool -v serve`); after it they are an error that says so.
+* **Library option groups, without globals.**  A library exports a struct of its options (`pub const LogFlags =
+  struct { .. }`); a program composes it with `@arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
+  `cfg.log` to the library.  Its options are `--log-level`, .. (without `prefix`, `--level`), listed under the group's
+  own heading in `--help` (the group type's `@arg("..")` text, else its name).  Groups nest.
+* **Qualified names** (D-1808): every option also answers to `--<struct>.<option>`, the declaring struct's name as
+  reflection gives it (`--LogFlags.level`, `--mylib.log.Flags.level` for a library's) plus its long name, whatever
+  `prefix` its group has, `_` or `-` alike (`--LogFlags.log_file`); a switch's negation is `--LogFlags.no-verbose`.
+  `--help` heads each group's options with it, except for a struct flattened twice under two prefixes, whose qualified
+  names are one spelling for two options: its headings name the prefix (`Log (as `--a-<option>`)`), and an
+  ambiguous `--Log.verbose` suggests `--a-verbose` or `--b-verbose`.  A `long` name or `prefix` holds only letters,
+  digits, `-` and `_` (C011 otherwise: `.` belongs to qualified names, and `:` or spaces break completion scripts).
+* **Names are never picked silently**: when two option groups declare one name, the bare name is ambiguous: a W003
+  warning at the `cli.parse` call names both qualified spellings, and on the command line `--verbose` is "error:
+  `--verbose` is ambiguous: did you mean `--Config.verbose` or `--LogFlags.verbose`?" while each qualified spelling
+  works.  Two options no spelling tells apart (two fields of one struct with one name, a switch `x` and a field
+  `no_x`, whose `--no-x` is the switch's, one group flattened twice without a `prefix`) and one short form twice are
+  C011 at compile time, naming the option.  `--help` and `-h` are
+  the built-in help: a field named `help` or with `short = 'h'` is C011 too.  A field type `cli.parse` cannot read
+  (a struct that is not flattened, a slice of numbers, ..) is C011 naming `Struct.field: Type` and the supported types.
+* **Errors** are values: `cli.try_parse(T, &argv)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
+  name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!T`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
+  `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`), `e.write_to(w)` prints one line in the
+  user's terms, `e.exit_code()` is 0 for `Help`, else 2:
+
+  ```charmi
+  import std.cli.Argv
+
+  let argv = Argv { words: &["srv", "--port", "70000", "site"], env: &[] }
+  match cli.try_parse(Config, &argv) {
+      Ok(cfg) => run(cfg),
+      Err(e) => e.write_to(dyn io.Writer(&mut out))?,   // `Kind.Help`: call `cli.write_help` instead
+  }
+  ```
+  ```
+  error: unknown option `--prot` (did you mean `--port`?)
+  error: `--port 70000`: must be 1..65535
+  error: `--level loud`: must be one of: debug, info, warn
+  error: unknown command `serv` (did you mean `serve`?); commands: serve, convert, status
+  ```
+* `cli.write_help(T, prog, w)` and `cli.write_usage(T, prog, w)` write the help and the usage line;
+  `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
+  help, short forms and enum values, subcommands and their options.  A program offers it as it likes, e.g. a
+  `Completions(CompletionsArgs)` command whose struct has `@arg(positional = true) pub shell: cli.Shell`.
+  `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
+* Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
+  starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);
+  `bool` values are `true`/`false`/`1`/`0`/`yes`/`no`; an empty value is an error except for text.
+* Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
+  `Argv` given to `try_parse`.  Nothing is allocated.
+* Not yet (D-1806): `List(T)` for repeated
+  options, `ByteSize` values, a config file and `--print-config`,
+  bundled short switches (`-abc`).
 
 ## Portability (phase 6h)
 

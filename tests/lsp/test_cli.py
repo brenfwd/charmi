@@ -1,0 +1,73 @@
+"""The language server and std.cli (phase 11u, D-1807): hover on a field shows its `///` doc text and, for a field
+with `@arg(..)`, its command-line spelling (`-p`, `--port`, the env name; `<root>` for a positional); a field without
+`@arg` shows no spelling.  Completion inside `@arg(` offers `arg`'s fields (11q-2's annotation completion)."""
+
+from __future__ import annotations
+
+import unittest
+
+from tests.lsp.lsp_client import LspClient, find, uri_for
+from tests.lsp.test_features import hover_text
+
+PROGRAM = """\
+import std.cli
+import std.cli.Argv
+import std.cli.arg
+
+const Config = struct {
+    /// Port to listen on.
+    @arg(short = 'p', default = "80", env = "PORT") pub port: u16,
+    @arg("Directory", positional = true) pub web_root: []u8,
+    @arg(long = "dry-run") pub dry: bool,
+    pub plain_field: bool,
+}
+
+pub fn main() i32 {
+    let argv = Argv { words: &["x", "r"], env: &[] }
+    if cli.try_parse(Config, &argv).is_ok() { 0 } else { 1 }
+}
+"""
+
+
+class CliTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("cli.charmi")
+        cls.diags = cls.c.open(cls.uri, PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        assert cls.c.shutdown_and_exit() == 0
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(PROGRAM, needle, 0, delta)
+        return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def test_clean(self):
+        self.assertEqual(self.diags, [])
+
+    def test_option_spelling_and_doc(self):
+        h = self.hover("port: u16")
+        self.assertIn("Port to listen on.", h)
+        self.assertIn("command line (`std.cli`): `-p`, `--port`, env `PORT`", h)
+
+    def test_positional_and_long(self):
+        self.assertIn("command line (`std.cli`): `<web-root>`", self.hover("web_root: []u8"))
+        self.assertIn("command line (`std.cli`): `--dry-run`", self.hover("dry: bool"))
+
+    def test_no_annotation(self):
+        self.assertNotIn("command line", self.hover("plain_field: bool"))
+
+    def test_completion_of_arg_fields(self):
+        line, ch = find(PROGRAM, "@arg(long", 0, 5)
+        r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+        items = r["items"] if isinstance(r, dict) else r
+        labels = [i["label"] for i in items]
+        for f in ("short", "env", "default", "positional", "flatten", "subcommand"):
+            self.assertIn(f, labels)
+
+
+if __name__ == "__main__":
+    unittest.main()

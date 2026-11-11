@@ -8,6 +8,7 @@ import ast
 import ast.Kind
 import ast.Op
 import ct.value as ct_value
+import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Span
@@ -31,6 +32,7 @@ import sema.expr
 import sema.helpers
 import sema.state
 import sema.state.Checker
+import sema.type_eval
 import std.collections.List
 import std.mem
 import types
@@ -374,31 +376,35 @@ pub fn check_variant_builtin(
     mk_match_mode(ck, opt, sp, place, arms.as_slice(), sp, "ref")
 }
 
-const KNOWN_BUILTINS: [14][]u8 = [
-    "bit_cast",
-    "This",
-    "compile_error",
-    "compile_error_at",
-    "embed_file",
-    "set_eval_quota",
-    "comptime_alloc",
-    "comptime_free",
-    "comptime_slice",
-    "type_of",
-    "field",
-    "tag_of",
-    "payload_of",
-    "embed_dir",
-]
+// The indices of `type_eval.KNOWN_BUILTINS` (the one table of builtin names,
+// shared with the type evaluator and the untaken-branch checker).
+const BUILTIN_BIT_CAST: u32 = 0
+const BUILTIN_THIS: u32 = 1
+const BUILTIN_COMPILE_ERROR: u32 = 2
+const BUILTIN_COMPILE_ERROR_AT: u32 = 3
+const BUILTIN_EMBED_FILE: u32 = 4
+/// `@set_eval_quota` .. `@comptime_slice`: the comptime builtins (5..8).
+const BUILTIN_FIRST_COMPTIME: u32 = 5
+const BUILTIN_LAST_COMPTIME: u32 = 8
+const BUILTIN_TYPE_OF: u32 = 9
+const BUILTIN_FIELD: u32 = 10
+const BUILTIN_TAG_OF: u32 = 11
+const BUILTIN_PAYLOAD_OF: u32 = 12
+const BUILTIN_EMBED_DIR: u32 = 13
+/// phase 11u, D-1807
+const BUILTIN_COMPILE_WARNING: u32 = 14
+/// Not a builtin.
+const NOT_A_BUILTIN: u32 = 15
 
-/// Which builtin `name` is: an index of KNOWN_BUILTINS, or 14.
+/// Which builtin `name` is: an index of `type_eval.KNOWN_BUILTINS`, or
+/// NOT_A_BUILTIN.
 fn builtin_index(ck: &mut Checker, name: ast.Sym) u32 {
     var i: u32 = 0
-    for x in KNOWN_BUILTINS {
+    for x in type_eval.KNOWN_BUILTINS {
         if ck.ast.name(name) == x { return i }
         i = i +% 1
     }
-    14
+    NOT_A_BUILTIN
 }
 
 /// `@name(...)` (D-157).
@@ -410,25 +416,28 @@ pub fn check_builtin_call(
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
     let i = builtin_index(ck, b.name)
-    if i == 0 { return casts.check_bit_cast(ck, bc, e, b) }
-    if i == 9 { return check_type_of(ck, bc, e, b) }
-    if i == 10 { return check_field_builtin(ck, bc, e, b) }  // phase 5e (D-250)
-    if i == 11 or i == 12 { return check_variant_builtin(ck, bc, e, b) }  // phase 5e (D-250)
-    if i >= 5 and i <= 8 {
+    if i == BUILTIN_BIT_CAST { return casts.check_bit_cast(ck, bc, e, b) }
+    if i == BUILTIN_TYPE_OF { return check_type_of(ck, bc, e, b) }
+    if i == BUILTIN_FIELD { return check_field_builtin(ck, bc, e, b) }  // phase 5e (D-250)
+    if i == BUILTIN_TAG_OF or i == BUILTIN_PAYLOAD_OF {
+        return check_variant_builtin(ck, bc, e, b)  // phase 5e (D-250)
+    }
+    if i >= BUILTIN_FIRST_COMPTIME and i <= BUILTIN_LAST_COMPTIME {
         return ct_for.check_comptime_builtin(ck, bc, e)
     }
-    if i == 1 { return check_this(ck, bc, e, b) }
-    if i == 2 { return check_compile_error(ck, bc, e, b) }
-    if i == 3 { return compile_error_at(ck, bc, e, b) }  // phase 4f (D-188)
-    if i == 4 { return embed_check.check_embed_file(ck, e) }  // phase 4d (D-162)
-    if i == 13 { return embed_dir_check.check_embed_dir(ck, bc, e) }  // phase 9a (D-1900)
+    if i == BUILTIN_THIS { return check_this(ck, bc, e, b) }
+    if i == BUILTIN_COMPILE_ERROR { return check_compile_error(ck, bc, e, b) }
+    if i == BUILTIN_COMPILE_ERROR_AT { return compile_error_at(ck, bc, e, b) }  // phase 4f (D-188)
+    if i == BUILTIN_EMBED_FILE { return embed_check.check_embed_file(ck, e) }  // phase 4d (D-162)
+    if i == BUILTIN_EMBED_DIR { return embed_dir_check.check_embed_dir(ck, bc, e) }  // phase 9a (D-1900)
+    if i == BUILTIN_COMPILE_WARNING { return check_compile_warning(ck, bc, e, b) }
     state.say(ck, "cannot find the builtin `@")?
     state.say_sym(ck, b.name)?
     state.say(ck, "`")?
     let m = take(ck)
     state.say(ck, "the builtins are ")?
     var j: u32 = 0
-    for x in KNOWN_BUILTINS {
+    for x in type_eval.KNOWN_BUILTINS {
         if j > 0 { state.say(ck, ", ")? }
         state.say(ck, "`@")?
         state.say(ck, x)?
@@ -521,9 +530,92 @@ pub fn check_compile_error(
     r?
     let msg = take(ck)
     ck.ctr.compile_errors.push(state.SpanText { span: sp, text: msg })?
-    casts.err(ck, "C011", msg, sp, "`@compile_error` evaluated here", EMPTY)?
+    let label = casts.txt(ck, "`@compile_error` evaluated here")?
+    // from library code: the user's call that reached it, as a label (D-1807)
+    if user_span(ck, sp) is Some(at) {
+        let l2 = casts.txt(ck, "the library was used here")?
+        let used = [diagnostics.Label { span: at, message: l2 }]
+        expr.error(ck, "C011", msg, Some(sp), label, &used, &expr.NO_NOTES, None)?
+    } else {
+        expr.error(ck, "C011", msg, Some(sp), label, &expr.NO_LABELS, &expr.NO_NOTES, None)?
+    }
     bc.v.ct_stopped = true
     mk_ct_builtin(ck, sp, "compile_error", &none)
+}
+
+/// `@compile_warning(msg)` (phase 11u, D-1807): W003 with the message,
+/// reported at the user's code: the innermost call that instantiated this
+/// code from outside the standard library (the `@compile_warning` itself
+/// when the code is the user's), with a secondary label where it was
+/// evaluated.  Its type is `void`; it changes nothing in the program.
+pub fn check_compile_warning(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = expr.node_span(ck, e)
+    let none: [0]u32 = []
+    if b.args.len != 1 or b.kwargs.len != 0 {
+        let m = casts.txt(ck, "`@compile_warning` takes one argument: the message")?
+        let l = builtin_args_label(ck, b)?
+        control.error(ck, "T002", m, sp, l, EMPTY)?
+        return expr.err_expr(ck, sp)
+    }
+    if bc.v.precheck or (bc.v.late_ct and bc.v.ct_floor == NO_SCOPE) {
+        // reported when the instance (or the comptime code) is checked for
+        // real; the comptime interpreter ignores it
+        return mk_void_builtin(ck, sp, "compile_warning", &none)
+    }
+    let a0 = vecops.arg(ck, b.args, 0)
+    var data = List(u8).init(ck.alloc)
+    defer data.deinit()
+    if not comptime_bytes(ck, bc, a0.i, "evaluating this message", &mut data)? {
+        return expr.err_expr(ck, sp)
+    }
+    let r = ck.buf.extend_from_slice(data.as_slice())
+    data.deinit()
+    r?
+    let msg = take(ck)
+    if user_span(ck, sp) is Some(at) {
+        let l = ck.ds.text("reported here, where the library was used")?
+        let id = ck.ds.open_warning("W003", msg, Some(at), l)?
+        let l2 = ck.ds.text("`@compile_warning` evaluated here")?
+        ck.ds.add_secondary(id, sp, l2)?
+        ck.ds.close(id)?
+    } else {
+        let l = ck.ds.text("`@compile_warning` evaluated here")?
+        ck.ds.warning("W003", msg, Some(sp), l)?
+    }
+    mk_void_builtin(ck, sp, "compile_warning", &none)
+}
+
+/// When `sp` is in the standard library: the innermost call site outside
+/// it in the chain of instances being checked (the user's call of the
+/// library function that reached `sp`); else None.
+fn user_span(ck: &mut Checker, sp: Span) ?Span {
+    if not diagnostics.in_std_file(&ck.ds, Some(sp)) { return None }
+    var i = ck.insts.instantiating.len()
+    while i > 0 {
+        i = i -% 1
+        let st = *(ck.insts.instantiating.get(i) ?? break)
+        if st.span.file != ids.NONE and not diagnostics.in_std_file(&ck.ds, Some(st.span)) {
+            return Some(st.span)
+        }
+    }
+    None
+}
+
+/// A comptime builtin of type `void` (lowered to nothing).
+fn mk_void_builtin(ck: &mut Checker, sp: Span, name: []u8, args: []u32) Abort!HId {
+    let n = ck.ds.text(name)?
+    let r = ck.hir.run(args)?
+    ck.hir.add_expr(types.VOID, sp, HExprKind.ComptimeBuiltin(hir.HComptimeBuiltin {
+        name: n,
+        args: r,
+        type_arg: None,
+        at: None
+    }))
 }
 
 // ---- from sema.temp8kb (8zb) ----

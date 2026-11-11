@@ -1,0 +1,2328 @@
+// std.cli: command lines derived from a plain struct (phase 11u, decisions
+// D-1800..D-1809; docs/std.md "Command lines (std.cli)").
+//
+//     import std.cli
+//     import std.cli.arg
+//
+//     @arg("A small web server.")
+//     const Config = struct {
+//         @arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
+//         @arg("Directory to serve", positional) pub root: []u8,
+//         @arg("Log level", default = "info") pub level: Level,      // enum Level { Debug, Info, Warn }
+//         @arg("Print every request") pub verbose: bool,              // --verbose / --no-verbose
+//         pub name: ?[]u8,                                            // optional: None unless given
+//     }
+//
+//     pub fn main(env: Env) !void {
+//         let cfg = cli.parse(Config, &env)    // --help, errors and exit codes handled
+//         ..
+//     }
+//
+// The model (D-1800):
+// * Each field is an option `--field-name` (`_` and `-` are the same in a
+//   name).  `bool` is a switch (`--x`, `--no-x`, `--x=false`); integers,
+//   `Range`s, floats, `[]u8` and payload-free enums take a value
+//   (`--port 80` or `--port=80`; an enum by its variant name in kebab case,
+//   any case: `--level warn`).  `?T` is `None` unless given.
+// * `@arg(..)` (the `arg` struct below) adds the help text (its first,
+//   positional argument), `short = 'p'`, `long = "name"`, `env = "VAR"`,
+//   `default = "text"` (parsed like a command-line value),
+//   `value_name = "N"`, `positional`, `flatten` (a library's option group,
+//   with an optional `prefix`) and `subcommand`.  On the struct type itself
+//   `@arg("..")` is the program's (or the subcommand's) description.
+// * Layering: the command line, then `env`, then `default`, then `None` /
+//   `false`; a field with none of them is required.
+// * Subcommands are an enum whose variants carry the subcommand's struct:
+//   `cli.parse(Command, &env)` for a program that is only subcommands, or
+//   a field `@arg(subcommand) pub cmd: Command` beside global options.
+// * Errors are values (`Error`, with `kind`, the option and the nearest
+//   known name); `parse` prints them with the usage line and exits 2, and
+//   `--help` / `-h` prints the help and exits 0.  `try_parse` returns them.
+//
+// Values borrow the argument words (`[]u8` fields are views of argv or of
+// the `Argv` given to `try_parse`); nothing is allocated.
+
+import std.env.Env
+import std.io
+import std.io.IoError
+import std.meta
+import std.meta.annotation
+import std.meta.build.build
+import std.meta.text
+import std.process
+import std.str.fmt
+import std.str.parse as text_parse
+import std.time.Duration
+
+/// The annotation on a command-line field (or on the struct: its
+/// description).  Every field may be left out (D-1801).
+pub const arg = struct {
+    /// The help text (the first, positional argument: `@arg("Port")`).
+    pub help: ?[]u8,
+    /// A one-letter form: `short = 'p'` takes `-p 80`, `-p80`.
+    pub short: ?u32,
+    /// The long name, when it is not the field's name.
+    pub long: ?[]u8,
+    /// An environment variable read when the option is not given.
+    pub env: ?[]u8,
+    /// The value when neither the command line nor `env` gives one,
+    /// written as on the command line (`default = "8080"`).
+    pub default: ?[]u8,
+    /// The value's name in the help (`<N>`); the field's name otherwise.
+    pub value_name: ?[]u8,
+    /// A positional argument, in field order, instead of an option.
+    pub positional: bool,
+    /// A struct of options (a library's group) whose fields are options
+    /// of this command; `prefix = "log"` names them `--log-..`.
+    pub flatten: bool,
+    pub prefix: ?[]u8,
+    /// An enum of subcommands: the first positional word picks one.
+    pub subcommand: bool,
+}
+
+const NO_ARG = arg {
+    help: None,
+    short: None,
+    long: None,
+    env: None,
+    default: None,
+    value_name: None,
+    positional: false,
+    flatten: false,
+    prefix: None,
+    subcommand: false,
+}
+
+/// What went wrong (`Help` is a request, not a failure: exit status 0).
+pub const Kind = enum {
+    /// `--help` or `-h`.
+    Help,
+    /// An option no field declares.
+    Unknown,
+    /// An option that takes a value was last, or `--flag=` was empty.
+    MissingValue,
+    /// A required option or positional argument was not given.
+    Required,
+    /// A value that does not parse as the field's type.
+    BadValue,
+    /// A word that names no subcommand.
+    UnknownCommand,
+    /// A subcommand is required and none was given.
+    MissingCommand,
+    /// A positional word with no positional field left to take it.
+    Unexpected,
+    /// A name two options share (from two groups): `hint` and `text` are
+    /// their qualified names (D-1808).
+    Ambiguous,
+}
+
+/// A command-line error, in the user's terms.  `name` is the option as
+/// declared (`--port`) or the word as written; `text` the value given;
+/// `why` what was expected; `hint` the nearest known name.
+pub const Error = struct {
+    pub kind: Kind,
+    pub name: []u8,
+    pub text: []u8,
+    pub why: []u8,
+    pub hint: ?[]u8,
+
+    /// 0 for `Help`, 2 (a usage error) otherwise.
+    pub fn exit_code(self: &Self) u8 {
+        if self.kind == Kind.Help { 0 } else { 2 }
+    }
+
+    /// One line: `error: --port: `70000` must be 1..65535`.
+    pub fn write_to(self: &Self, w: dyn io.Writer) IoError!void {
+        match self.kind {
+            .Help => fmt("help requested (`write_help` prints it)").write_to(w)?,
+            .Unknown => {
+                if self.why == "misplaced" {
+                    return fmt(
+                        "error: `{}` is an option of the program: write it before `{}`\n",
+                        self.name,
+                        self.text,
+                    ).write_to(w)
+                }
+                fmt("error: unknown option `{}`", self.name).write_to(w)?
+                if self.hint is Some(h) { fmt(" (did you mean `{}`?)", h).write_to(w)? }
+            },
+            .MissingValue => fmt("error: `{}` needs a value ({})", self.name, self.why).write_to(
+                w,
+            )?,
+            .Required => fmt("error: `{}` is required", self.name).write_to(w)?,
+            .BadValue => fmt("error: `{} {}`: {}", self.name, self.text, self.why).write_to(w)?,
+            .UnknownCommand => {
+                fmt("error: unknown command `{}`", self.name).write_to(w)?
+                if self.hint is Some(h) { fmt(" (did you mean `{}`?)", h).write_to(w)? }
+                fmt("; commands: {}", self.why).write_to(w)?
+            },
+            .MissingCommand => fmt("error: a command is required: {}", self.why).write_to(w)?,
+            .Unexpected => fmt("error: unexpected argument `{}`", self.name).write_to(w)?,
+            .Ambiguous => fmt(
+                "error: `{}` is ambiguous: did you mean `{}` or `{}`?",
+                self.name,
+                self.hint ?? "",
+                self.text,
+            ).write_to(w)?,
+        }
+        fmt("\n").write_to(w)
+    }
+}
+
+/// Words to parse: `words[0]` is the program's name, as in `env.args()`;
+/// `env` holds `NAME=value` entries for options with `env = ..`.
+pub const Argv = struct {
+    pub words: [][]u8,
+    pub env: [][]u8,
+
+    fn count(self: &Self) usize { self.words.len }
+
+    fn at(self: &Self, i: usize) []u8 {
+        match self.words.get(i) {
+            Some(w) => *w,
+            None => "",
+        }
+    }
+
+    fn var_of(self: &Self, name: []u8) ?[]u8 {
+        for e in self.env {
+            if head(e, name.len) == name and byte(e, name.len) == b'=' {
+                return Some(tail(e, name.len +% 1))
+            }
+        }
+        None
+    }
+}
+
+// The process's own arguments and environment.
+const OsArgv = struct {
+    args: process.Args,
+    vars: process.Vars,
+
+    fn count(self: &Self) usize { self.args.len() }
+
+    fn at(self: &Self, i: usize) []u8 { self.args.get(i) ?? "" }
+
+    fn var_of(self: &Self, name: []u8) ?[]u8 { self.vars.get(name) }
+}
+
+/// `T` from the process's command line: a struct of options or an enum of
+/// subcommands.  `--help` prints the help and exits 0; an error prints
+/// itself and the usage line on stderr and exits 2.
+pub fn parse(comptime T: type, env: &Env) T {
+    let src = OsArgv { args: env.args(), vars: env.vars() }
+    match run(T, OsArgv, &src) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.kind == Kind.Help {
+                var out = env.stdout()
+                let _ = help_of(T, OsArgv, &src, 1, "", true, dyn io.Writer(&mut out))
+                process.exit(0)
+            }
+            var err = env.stderr()
+            let w = dyn io.Writer(&mut err)
+            let _ = e.write_to(w)
+            let _ = help_of(T, OsArgv, &src, 1, "", false, w)
+            let _ = fmt("For more information, try `--help`.\n").write_to(w)
+            process.exit(2)
+        },
+    }
+}
+
+// The help (`full`) or the usage line of the command the words from `at`
+// name: `T`, or the subcommand they pick (`sub`: its word).
+fn help_of(
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    at: usize,
+    sub: []u8,
+    full: bool,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime if T.kind_of == .Enum {
+        let word = src.at(at)
+        comptime for v in T.variants {
+            comptime if v.has_payload {
+                if at < src.count() and variant_eq(word, v.name) {
+                    return help_of(v.payload, S, src, at +% 1, word, full, w)
+                }
+            }
+        }
+    } else {
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                if command_word(T, S, src, at) is Some(i) {
+                    let word = src.at(i)
+                    comptime for v in f.ty.variants {
+                        comptime if v.has_payload {
+                            if variant_eq(word, v.name) {
+                                return help_of(v.payload, S, src, i +% 1, word, full, w)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let prog = base_name(src.at(0))
+    if full { write_help_of(T, prog, sub, w) } else { usage_of(T, prog, sub, w) }
+}
+
+// `/usr/bin/tool` as `tool`.
+fn base_name(path: []u8) []u8 {
+    var start: usize = 0
+    for i in 0..path.len {
+        if byte(path, i) == b'/' { start = i +% 1 }
+    }
+    tail(path, start)
+}
+
+// Where the subcommand's word of the command `T` is among the words from
+// `at`: the first positional word past `T`'s own positional fields.
+// Unlike `check_words` it reads past errors (an unknown option, `--help`):
+// options are skipped, with the next word when they take a value.
+fn command_word(comptime T: type, comptime S: type, src: &S, at: usize) ?usize {
+    var i = at
+    var n: usize = 0
+    while i < src.count() {
+        let w = src.at(i)
+        i = i +% 1
+        if w == "--" { return None }
+        if w.len > 1 and byte(w, 0) == b'-' {
+            let hit = if byte(w, 1) == b'-' {
+                find_long(T, "", 0, 1, head(tail(w, 2), eq_at(tail(w, 2))))
+            } else {
+                find_short(T, 0, 1, byte(w, 1))
+            }
+            // a value in the next word
+            if hit is Some(h) and
+                h.takes_value and
+                eq_at(w) == w.len and
+                (byte(w, 1) == b'-' or w.len == 2) {
+                i = i +% 1
+            }
+            continue
+        }
+        if n == positional_count(T) { return Some(i -% 1) }
+        n = n +% 1
+    }
+    None
+}
+
+// Where `=` is in `w` (its length without one).
+fn eq_at(w: []u8) usize {
+    for k in 0..w.len {
+        if byte(w, k) == b'=' { return k }
+    }
+    w.len
+}
+
+/// `T` from `argv` (`argv.words[0]` is the program's name), or the error;
+/// `Kind.Help` for `--help`.
+pub fn try_parse(comptime T: type, argv: &Argv) Error!T {
+    run(T, Argv, argv)
+}
+
+fn run(comptime T: type, comptime S: type, src: &S) Error!T {
+    comptime if T.kind_of == .Enum {
+        commands(T, S, src, 1)
+    } else if T.kind_of == .Struct {
+        command(T, S, src, 1)
+    } else {
+        @compile_error(
+            text.fmt(
+                "`cli.parse` reads a struct of options or an enum of subcommands, not `{}`",
+                T,
+            ),
+        )
+    }
+}
+
+// -- names -------------------------------------------------------------------------------
+
+/// The `@arg` on the field `name` of `T`, or every part left out; its
+/// help is the field's `///` doc text when `@arg` gives none (D-1807).
+fn spec(comptime T: type, comptime name: []u8) arg {
+    comptime {
+        var a = annotation.of_field(T, name, arg) ?? NO_ARG
+        if a.help.is_none() {
+            for f in T.fields {
+                if f.name == name and f.doc.len > 0 { a.help = Some(trim_end(f.doc)) }
+            }
+        }
+        a
+    }
+}
+
+/// The `@arg` on the type `T`, or every part left out.
+fn type_spec(comptime T: type) arg {
+    comptime { annotation.of_type(T, arg) ?? NO_ARG }
+}
+
+// The option's name as declared, with the group's prefix (`_` inside;
+// shown with `-`).
+fn canon(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.concat(prefix, spec(T, name).long ?? name) }
+}
+
+// The option as the user writes it: `--log-level`.
+fn shown(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.concat("--", kebab(canon(prefix, T, name))) }
+}
+
+// `a_b` as `a-b`, at compile time.
+fn kebab(comptime name: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        var start: usize = 0
+        var i: usize = 0
+        while i < name.len {
+            if name[i] == b'_' {
+                s = text.concat(text.concat(s, name[start..i]), "-")
+                start = i +% 1
+            }
+            i += 1
+        }
+        text.concat(s, name[start..])
+    }
+}
+
+// The prefix of a flattened group's options.
+fn group_prefix(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
+    comptime {
+        match spec(T, name).prefix {
+            Some(p) => text.concat(text.concat(prefix, p), "_"),
+            None => prefix,
+        }
+    }
+}
+
+// Byte `i` of `s`, 0 past the end.
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+// `s` from byte `i` on ("" past the end).
+fn tail(s: []u8, i: usize) []u8 { s.slice(i, s.len) ?? "" }
+
+// The first `n` bytes of `s` (all of it if shorter).
+fn head(s: []u8, n: usize) []u8 { s.slice(0, n) ?? s }
+
+fn mid(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+fn lower(c: u8) u8 {
+    if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+}
+
+fn dash(c: u8) u8 {
+    if c == b'-' { b'_' } else { c }
+}
+
+/// `word` names `name` (`-` and `_` are the same).
+fn name_eq(word: []u8, name: []u8) bool {
+    if word.len != name.len { return false }
+    for i in 0..word.len {
+        if dash(byte(word, i)) != dash(byte(name, i)) { return false }
+    }
+    true
+}
+
+/// `word` names the variant `name`: `dry-run`, `dry_run`, `DryRun`,
+/// `dryrun` and any case all name `DryRun`.
+fn variant_eq(word: []u8, name: []u8) bool {
+    var i: usize = 0
+    var j: usize = 0
+    while j < name.len {
+        if i >= word.len { return false }
+        let c = byte(word, i)
+        let n = byte(name, j)
+        if (c == b'-' or c == b'_') and j > 0 and n >= b'A' and n <= b'Z' {
+            i = i +% 1
+            continue
+        }
+        if lower(c) != lower(n) { return false }
+        i = i +% 1
+        j = j +% 1
+    }
+    i == word.len
+}
+
+fn put(w: dyn io.Writer, s: []u8) IoError!void { fmt("{}", s).write_to(w) }
+
+// An option's name as `--word-word`.
+fn put_name(w: dyn io.Writer, name: []u8) IoError!void {
+    put(w, "--")?
+    put_kebab(w, name)
+}
+
+fn put_kebab(w: dyn io.Writer, name: []u8) IoError!void {
+    var start: usize = 0
+    for i in 0..name.len {
+        if byte(name, i) == b'_' {
+            put(w, mid(name, start, i))?
+            put(w, "-")?
+            start = i +% 1
+        }
+    }
+    put(w, tail(name, start))
+}
+
+// A variant's name in kebab case: `DryRun` as `dry-run`.
+fn put_variant(w: dyn io.Writer, name: []u8) IoError!void {
+    for i in 0..name.len {
+        let c = byte(name, i)
+        if c >= b'A' and c <= b'Z' {
+            if i > 0 { put(w, "-")? }
+            let one = [c +% 32]
+            put(w, &one)?
+        } else {
+            let one = [c]
+            put(w, &one)?
+        }
+    }
+    Ok()
+}
+
+fn put_upper(w: dyn io.Writer, name: []u8) IoError!void {
+    for c in name {
+        let one = if c >= b'a' and c <= b'z' { [c -% 32] } else if c == b'_' { [b'-'] } else { [c] }
+        put(w, &one)?
+    }
+    Ok()
+}
+
+// The edit distance between `a` and `b` (Levenshtein), or usize.MAX for
+// names longer than 63 bytes.
+fn distance(a: []u8, b: []u8) usize {
+    if a.len > 63 or b.len > 63 { return usize.MAX }
+    var prev: [64]usize = [0] ** 64
+    var cur: [64]usize = [0] ** 64
+    for j in 0..b.len +% 1 { prev[j] = j }
+    for i in 1..a.len +% 1 {
+        cur[0] = i
+        for j in 1..b.len +% 1 {
+            let cost: usize = if dash(lower(byte(a, i -% 1))) == dash(lower(byte(b, j -% 1))) {
+                0
+            } else {
+                1
+            }
+            var d = prev[j] +% 1
+            if cur[j -% 1] +% 1 < d { d = cur[j -% 1] +% 1 }
+            if prev[j -% 1] +% cost < d { d = prev[j -% 1] +% cost }
+            cur[j] = d
+        }
+        prev = cur
+    }
+    prev[b.len]
+}
+
+// The nearest name seen so far (`dist` is its distance).
+const Near = struct {
+    name: ?[]u8,
+    dist: usize,
+
+    fn offer(self: &mut Self, word: []u8, name: []u8) void {
+        let d = distance(word, name)
+        // close enough to be a typo: a third of the name without its
+        // dashes, at least 1 (2 from 6 letters on)
+        var limit = name.len / 3
+        if limit < 1 { limit = 1 }
+        if d <= limit and d < self.dist {
+            self.name = Some(name)
+            self.dist = d
+        }
+    }
+}
+
+// -- the fields ----------------------------------------------------------------------------
+
+fn is_option_type(comptime F: type) bool {
+    comptime if F.kind_of == .Enum {
+        comptime { F.variants.len == 2 and F.variants[0].name == "Some" }
+    } else {
+        false
+    }
+}
+
+// The type a value is parsed as: `T` for `?T`.
+fn value_type(comptime F: type) type {
+    comptime if is_option_type(F) { F.variants[0].payload } else { F }
+}
+
+fn is_switch(comptime F: type) bool {
+    comptime { value_type(F) == bool }
+}
+
+// What a value of `V` must look like, for errors and help.
+fn expected(comptime V: type) []u8 {
+    comptime if V == Duration {
+        "must be a duration such as 90s, 5m, 1h30m or 250ms (units d, h, m, s, ms, us, ns)"
+    } else if V.kind_of == .Range {
+        // typed bounds: an untyped integer in a tuple is an `i32` (D-003)
+        comptime {
+            let lo: V.child = V.MIN
+            let hi: V.child = V.MAX
+            text.fmt("must be {}..{}", (lo, hi))
+        }
+    } else if V.kind_of == .Int {
+        comptime {
+            let lo: V = V.MIN
+            let hi: V = V.MAX
+            text.fmt("must be an integer in {}..{}", (lo, hi))
+        }
+    } else if V.kind_of == .Float {
+        "must be a number"
+    } else if V == bool {
+        "must be true or false"
+    } else if V.kind_of == .Enum {
+        comptime { text.concat("must be one of: ", variant_list(V, ", ")) }
+    } else {
+        "text"
+    }
+}
+
+// The variant names of `E` in kebab case, joined by `sep`.
+fn variant_list(comptime E: type, comptime sep: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        var first = true
+        for v in E.variants {
+            if not first { s = text.concat(s, sep) }
+            first = false
+            var start: usize = 0
+            var i: usize = 0
+            while i < v.name.len {
+                let c = v.name[i]
+                if c >= b'A' and c <= b'Z' {
+                    s = text.concat(s, v.name[start..i])
+                    if i > 0 { s = text.concat(s, "-") }
+                    s = text.concat(s, LOWER[(c -% b'A') as usize..(c -% b'A') as usize +% 1])
+                    start = i +% 1
+                }
+                i += 1
+            }
+            s = text.concat(s, v.name[start..])
+        }
+        s
+    }
+}
+
+// `DryRun` as `dry-run`, at compile time.
+fn kebab_variant(comptime name: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        var start: usize = 0
+        var i: usize = 0
+        while i < name.len {
+            let c = name[i]
+            if c >= b'A' and c <= b'Z' {
+                s = text.concat(s, name[start..i])
+                if i > 0 { s = text.concat(s, "-") }
+                s = text.concat(s, LOWER[(c -% b'A') as usize..(c -% b'A') as usize +% 1])
+                start = i +% 1
+            }
+            i += 1
+        }
+        text.concat(s, name[start..])
+    }
+}
+
+const LOWER = "abcdefghijklmnopqrstuvwxyz"
+
+fn supported(comptime V: type) bool {
+    comptime if V.kind_of == .Enum {
+        all_unit(V)
+    } else {
+        comptime {
+            V.kind_of == .Int or
+                V.kind_of == .Range or
+                V.kind_of == .Float or
+                V == bool or
+                V == []u8 or
+                V == Duration
+        }
+    }
+}
+
+fn all_unit(comptime E: type) bool {
+    var ok = true
+    comptime for v in E.variants {
+        comptime if v.has_payload { ok = false }
+    }
+    ok
+}
+
+// `t` as a `V`, or None.
+fn convert(comptime V: type, t: []u8) ?V {
+    comptime if V == bool {
+        if t == "true" or t == "1" or t == "yes" { return Some(true) }
+        if t == "false" or t == "0" or t == "no" { return Some(false) }
+        None
+    } else if V == []u8 {
+        Some(t)
+    } else if V.kind_of == .Int or V.kind_of == .Range {
+        text_parse.parse(V, t, 10)
+    } else if V == f64 {
+        text_parse.parse_f64(t)
+    } else if V == f32 {
+        let x = text_parse.parse_f64(t)?
+        Some(x as f32)
+    } else if V == Duration {
+        duration(t)
+    } else {
+        unit_variant(V, t)
+    }
+}
+
+// `1h30m`, `90s`, `250ms`: numbers each with a unit (d, h, m, s, ms, us,
+// ns), summed; None for a bare number, an unknown unit or an overflow.
+fn duration(t: []u8) ?Duration {
+    if t.len == 0 { return None }
+    var total: u128 = 0
+    var i: usize = 0
+    while i < t.len {
+        let start = i
+        while i < t.len and byte(t, i) >= b'0' and byte(t, i) <= b'9' { i = i +% 1 }
+        if i == start { return None }
+        let n = text_parse.parse(u64, mid(t, start, i), 10)?
+        let ustart = i
+        while i < t.len and (byte(t, i) < b'0' or byte(t, i) > b'9') { i = i +% 1 }
+        let nanos_per: u128 = match mid(t, ustart, i) {
+            "d" => 86_400_000_000_000,
+            "h" => 3_600_000_000_000,
+            "m" => 60_000_000_000,
+            "s" => 1_000_000_000,
+            "ms" => 1_000_000,
+            "us" => 1_000,
+            "ns" => 1,
+            _ => return None,
+        }
+        total = total.checked_add((n as u128).checked_mul(nanos_per)?)?
+    }
+    let secs = u64.try_from(total / 1_000_000_000)?
+    let rest = u64.try_from(total % 1_000_000_000)?
+    Duration.from_secs(secs).checked_add(Duration.from_nanos(rest))
+}
+
+fn unit_variant(comptime E: type, t: []u8) ?E { gen_unit_variant(E) }
+
+// `if variant_eq(t, "A") { return Some(E.A) } ..  None`
+fn gen_unit_variant(comptime E: type) Tokens {
+    let EE = meta.ident("E")
+    let TT = meta.ident("t")
+    var arms = quote {}
+    comptime for v in E.variants {
+        let name = meta.lit(v.name)
+        let vname = meta.ident(v.name)
+        arms = arms.concat(quote {
+            if variant_eq($TT, $name) { return Some(($EE).$vname) }
+        })
+    }
+    quote {
+        {
+            $arms
+            None
+        }
+    }
+}
+
+// -- one command --------------------------------------------------------------------------
+
+// An option `T` declares (with its flattened groups), by its id: a
+// field's id is `base + step * (its index + 1)`; a flattened group's fields
+// use `base` = the group field's id and `step` * GROUP_STEP (`option_id`).
+const Hit = struct {
+    id: u64,
+    takes_value: bool,
+    /// `--no-x` of a switch.
+    negated: bool,
+    /// The value is text: it may be empty.
+    text: bool,
+}
+
+// What finding the option `f: F` gives.
+fn hit_of(comptime F: type, id: u64, negated: bool) Hit {
+    Hit {
+        id: id,
+        takes_value: not is_switch(F),
+        negated: negated,
+        text: comptime { value_type(F) == []u8 }
+    }
+}
+
+/// The id step between nesting levels: at most 63 fields per struct.
+const GROUP_STEP: u64 = 64
+
+// The id of the field number `k` of a struct whose ids start at `base`.
+fn option_id(comptime base: u64, comptime step: u64, comptime k: usize) u64 {
+    comptime { base +% step *% ((k as u64) +% 1) }
+}
+
+// The options of `T` that `--word` names: how many, the first, and the
+// spellings of the first two that tell them apart (D-1808).
+const Found = struct {
+    count: u32,
+    hit: ?Hit,
+    first: []u8,
+    second: []u8,
+    /// The first two as shown in the help (`--a-verbose`): what tells
+    /// them apart when one group is flattened twice, under two prefixes,
+    /// and their qualified names are the same.
+    first_shown: []u8,
+    second_shown: []u8,
+
+    fn add(self: &mut Self, h: Hit, qualified: []u8, shown: []u8) void {
+        if self.count == 0 {
+            self.hit = Some(h)
+            self.first = qualified
+            self.first_shown = shown
+        } else if self.count == 1 {
+            self.second = qualified
+            self.second_shown = shown
+        }
+        self.count = self.count +% 1
+    }
+
+    // The two spellings to suggest for an ambiguous name.
+    fn choices(self: &Self) ([]u8, []u8) {
+        if self.first == self.second {
+            (self.first_shown, self.second_shown)
+        } else {
+            (self.first, self.second)
+        }
+    }
+}
+
+const NOTHING_FOUND = Found {
+    count: 0,
+    hit: None,
+    first: "",
+    second: "",
+    first_shown: "",
+    second_shown: "",
+}
+
+// The option `--word` of `T` when exactly one option has that name (its
+// name, `--no-name` of a switch, or its qualified name).
+fn find_long(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime base: u64,
+    comptime step: u64,
+    word: []u8,
+) ?Hit {
+    var found = NOTHING_FOUND
+    find_all(T, prefix, base, step, word, &mut found)
+    if found.count == 1 { found.hit } else { None }
+}
+
+// Adds every option of `T` (and its groups) that `--word` names to `found`.
+fn find_all(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime base: u64,
+    comptime step: u64,
+    word: []u8,
+    found: &mut Found,
+) void {
+    comptime for (k, f) in T.fields.enumerate() {
+        comptime if spec(T, f.name).flatten {
+            find_all(
+                f.ty,
+                group_prefix(prefix, T, f.name),
+                option_id(base, step, k),
+                step *% GROUP_STEP,
+                word,
+                found,
+            )
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            let id = option_id(base, step, k)
+            let q = qualified(T, f.name)
+            if name_eq(word, canon(prefix, T, f.name)) or name_eq(word, tail(q, 2)) {
+                found.add(hit_of(f.ty, id, false), q, shown(prefix, T, f.name))
+            }
+            comptime if is_switch(f.ty) {
+                let q_no = qualified_no(T, f.name)
+                if (name_eq(head(word, 3), "no_") and
+                    name_eq(tail(word, 3), canon(prefix, T, f.name))) or
+                    name_eq(word, tail(q_no, 2)) {
+                    found.add(hit_of(f.ty, id, true), q_no, shown_no(prefix, T, f.name))
+                }
+            }
+        }
+    }
+}
+
+// The option's qualified name: `--` + the declaring struct's name as
+// reflection gives it (`mylib.log.Flags`) + `.` + its long name, whatever
+// group prefix it has (D-1808).
+fn qualified(comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.fmt("--{}.{}", (text.name(T), kebab(spec(T, name).long ?? name))) }
+}
+
+// The qualified name of a switch's `--no-x` form: `--LogFlags.no-verbose`.
+fn qualified_no(comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.fmt("--{}.no-{}", (text.name(T), kebab(spec(T, name).long ?? name))) }
+}
+
+// A switch's `--no-x` form as the user writes it: `--no-log-verbose`.
+fn shown_no(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
+    comptime { text.concat("--no-", kebab(canon(prefix, T, name))) }
+}
+
+// The option `-c` of `T`.
+fn find_short(comptime T: type, comptime base: u64, comptime step: u64, c: u8) ?Hit {
+    comptime for (k, f) in T.fields.enumerate() {
+        comptime if spec(T, f.name).flatten {
+            let h = find_short(f.ty, option_id(base, step, k), step *% GROUP_STEP, c)
+            if h.is_some() { return h }
+        } else if spec(T, f.name).short is Some(_) {
+            if (c as u32) == (comptime { spec(T, f.name).short ?? 0 }) {
+                return Some(hit_of(f.ty, option_id(base, step, k), false))
+            }
+        }
+    }
+    None
+}
+
+// The index of the field `name` of `T`.
+fn field_index(comptime T: type, comptime name: []u8) usize {
+    var at: usize = 0
+    comptime for (k, f) in T.fields.enumerate() {
+        comptime if f.name == name { at = k }
+    }
+    at
+}
+
+// Offers every option name of `T` to `near`.
+fn offer_all(comptime T: type, comptime prefix: []u8, word: []u8, near: &mut Near) void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            offer_all(f.ty, group_prefix(prefix, T, f.name), word, near)
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            near.offer(word, shown(prefix, T, f.name))
+        }
+    }
+}
+
+fn positional_count(comptime T: type) usize {
+    var n: usize = 0
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).positional { n += 1 }
+    }
+    n
+}
+
+// The index of the positional field `name` among `T`'s positional fields.
+fn positional_index(comptime T: type, comptime name: []u8) u64 {
+    var n: u64 = 0
+    var at: u64 = 0
+    comptime for f in T.fields {
+        comptime if f.name == name { at = n }
+        comptime if spec(T, f.name).positional { n += 1 }
+    }
+    at
+}
+
+fn has_subcommand(comptime T: type) bool {
+    var found = false
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).subcommand { found = true }
+    }
+    found
+}
+
+// One word (or option and its value) of a command line.
+const Item = struct {
+    /// None for a positional word.
+    option: ?u64,
+    /// The positional word, or the option's value (`true` / `false` for a
+    /// switch).
+    text: []u8,
+    /// Where the word is.
+    at: usize,
+}
+
+// Walks the words `i..end` as the command `T` reads them.
+const Cursor = struct {
+    i: usize,
+    end: usize,
+    /// After `--`: every word is positional.
+    rest: bool,
+
+    fn next(self: &mut Self, comptime T: type, comptime S: type, src: &S) Error!?Item {
+        loop {
+            if self.i >= self.end { return Ok(None) }
+            let at = self.i
+            let w = src.at(at)
+            self.i = self.i +% 1
+            if self.rest or w.len < 2 or byte(w, 0) != b'-' {
+                return Ok(Some(Item { option: None, text: w, at: at }))
+            }
+            if w == "--" {
+                self.rest = true
+                continue
+            }
+            if byte(w, 1) == b'-' {
+                return Ok(Some(self.long(T, S, src, at)?))
+            }
+            return Ok(Some(self.short(T, S, src, at)?))
+        }
+    }
+
+    // `--name`, `--name=value`, `--name value`, `--no-name`.
+    fn long(self: &mut Self, comptime T: type, comptime S: type, src: &S, at: usize) Error!Item {
+        let w = src.at(at)
+        let body = tail(w, 2)
+        var name = body
+        var eq: ?usize = None
+        for k in 0..body.len {
+            if byte(body, k) == b'=' {
+                name = head(body, k)
+                eq = Some(k +% 3)
+                break
+            }
+        }
+        if name == "help" { return Err(stop(Kind.Help, "")) }
+        var found = NOTHING_FOUND
+        find_all(T, "", 0, 1, name, &mut found)
+        if found.count > 1 {
+            let (first, second) = found.choices()
+            return Err(Error {
+                kind: Kind.Ambiguous,
+                name: head(w, 2 +% name.len),
+                text: second,
+                why: "",
+                hint: Some(first)
+            })
+        }
+        let hit = found.hit ?? {
+            var near = Near { name: None, dist: usize.MAX }
+            offer_all(T, "", head(w, 2 +% name.len), &mut near)
+            return Err(Error {
+                kind: Kind.Unknown,
+                name: head(w, 2 +% name.len),
+                text: "",
+                why: "",
+                hint: near.name
+            })
+        }
+        self.value(S, src, hit, eq, at)
+    }
+
+    // `-c`, `-c value`, `-cvalue`.
+    fn short(self: &mut Self, comptime T: type, comptime S: type, src: &S, at: usize) Error!Item {
+        let w = src.at(at)
+        let c = byte(w, 1)
+        let hit = find_short(T, 0, 1, c) ?? {
+            if c == b'h' { return Err(stop(Kind.Help, "")) }
+            return Err(Error {
+                kind: Kind.Unknown,
+                name: head(w, 2),
+                text: "",
+                why: "",
+                hint: None
+            })
+        }
+        if w.len > 2 {
+            if not hit.takes_value {
+                return Err(Error { kind: Kind.Unknown, name: w, text: "", why: "", hint: None })
+            }
+            let from: usize = if byte(w, 2) == b'=' { 3 } else { 2 }
+            return self.value(S, src, hit, Some(from), at)
+        }
+        self.value(S, src, hit, None, at)
+    }
+
+    // The option's value: in its own word from byte `eq` on, the next
+    // word, or a switch's own.
+    fn value(
+        self: &mut Self,
+        comptime S: type,
+        src: &S,
+        hit: Hit,
+        eq: ?usize,
+        at: usize,
+    ) Error!Item {
+        let w = src.at(at)
+        // the option as written, without its value
+        let shown = if byte(w, 1) != b'-' {
+            head(w, 2)
+        } else {
+            match eq {
+                Some(k) => head(w, k -% 1),
+                None => w,
+            }
+        }
+        if not hit.takes_value {
+            if eq is Some(k) and k >= w.len {
+                return Err(Error {
+                    kind: Kind.MissingValue,
+                    name: shown,
+                    text: "",
+                    why: "`=` is followed by nothing",
+                    hint: None
+                })
+            }
+            let t = match eq {
+                Some(k) => tail(src.at(at), k),
+                None => if hit.negated { "false" } else { "true" },
+            }
+            if hit.negated and eq.is_some() {
+                return Err(Error {
+                    kind: Kind.Unknown,
+                    name: src.at(at),
+                    text: "",
+                    why: "",
+                    hint: None
+                })
+            }
+            return Ok(Item { option: Some(hit.id), text: t, at: at })
+        }
+        let v = match eq {
+            Some(k) => tail(src.at(at), k),
+            None => {
+                if self.i >= self.end {
+                    return Err(Error {
+                        kind: Kind.MissingValue,
+                        name: shown,
+                        text: "",
+                        why: "it is the last word",
+                        hint: None
+                    })
+                }
+                let v = src.at(self.i)
+                self.i = self.i +% 1
+                v
+            },
+        }
+        if v.len == 0 and not hit.text {
+            return Err(Error {
+                kind: Kind.MissingValue,
+                name: shown,
+                text: "",
+                why: "the value is empty",
+                hint: None
+            })
+        }
+        Ok(Item { option: Some(hit.id), text: v, at: at })
+    }
+}
+
+fn stop(kind: Kind, name: []u8) Error {
+    Error { kind: kind, name: name, text: "", why: "", hint: None }
+}
+
+// Checks the words from `first` as the command `T` and returns where
+// `T`'s words end: the subcommand's word, or the end.
+fn check_words(comptime T: type, comptime S: type, src: &S, first: usize) Error!usize {
+    var cur = Cursor { i: first, end: src.count(), rest: false }
+    var n: usize = 0
+    loop {
+        let item = cur.next(T, S, src)? ?? break
+        if item.option.is_some() { continue }
+        if n == positional_count(T) {
+            comptime if has_subcommand(T) {
+                return Ok(item.at)
+            } else {
+                return Err(Error {
+                    kind: Kind.Unexpected,
+                    name: item.text,
+                    text: "",
+                    why: "",
+                    hint: None
+                })
+            }
+        }
+        n = n +% 1
+    }
+    Ok(src.count())
+}
+
+// The last value of the option `name` in the words `first..end` of `T`.
+fn last_value(
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+    id: u64,
+) Error!?[]u8 {
+    var cur = Cursor { i: first, end: end, rest: false }
+    var found: ?[]u8 = None
+    loop {
+        let item = cur.next(T, S, src)? ?? break
+        if item.option == Some(id) { found = Some(item.text) }
+    }
+    Ok(found)
+}
+
+// The positional word number `k` in the words `first..end` of `T`.
+fn positional_word(
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+    k: u64,
+) Error!?[]u8 {
+    var cur = Cursor { i: first, end: end, rest: false }
+    var n: u64 = 0
+    loop {
+        let item = cur.next(T, S, src)? ?? break
+        if item.option.is_some() { continue }
+        if n == k { return Ok(Some(item.text)) }
+        n = n +% 1
+    }
+    Ok(None)
+}
+
+// Every option of `T` and its groups as `--name|-c|..|` (short forms as
+// `-c`), at compile time, from field number `k` on.
+fn option_names(comptime T: type, comptime prefix: []u8, comptime k: usize) []u8 {
+    comptime if k >= T.fields.len {
+        ""
+    } else {
+        comptime {
+            text.concat(
+                names_of(T, prefix, T.fields[k].name, T.fields[k].ty),
+                option_names(T, prefix, k +% 1),
+            )
+        }
+    }
+}
+
+// The names of the field `name: F` of `T`: `--name=--T.name|` (its long
+// name and qualified name), `--no-name=--T.no-name|` for a switch,
+// `-c=-c|` for a short form.
+fn names_of(comptime T: type, comptime prefix: []u8, comptime name: []u8, comptime F: type) []u8 {
+    comptime if spec(T, name).flatten {
+        option_names(F, group_prefix(prefix, T, name), 0)
+    } else if spec(T, name).positional or spec(T, name).subcommand {
+        ""
+    } else {
+        comptime { text.concat(long_names(prefix, T, name, F), short_names(T, name)) }
+    }
+}
+
+fn long_names(comptime prefix: []u8, comptime T: type, comptime name: []u8, comptime F: type) []u8 {
+    comptime if is_switch(F) {
+        comptime {
+            text.fmt(
+                "{}={}|{}={}|",
+                (
+                    shown(prefix, T, name),
+                    qualified(T, name),
+                    shown_no(prefix, T, name),
+                    qualified_no(T, name),
+                ),
+            )
+        }
+    } else {
+        comptime { text.fmt("{}={}|", (shown(prefix, T, name), qualified(T, name))) }
+    }
+}
+
+fn short_names(comptime T: type, comptime name: []u8) []u8 {
+    comptime if spec(T, name).short is Some(_) {
+        comptime {
+            text.fmt(
+                "{}={}|",
+                (short_text(spec(T, name).short ?? 0), short_text(spec(T, name).short ?? 0)),
+            )
+        }
+    } else {
+        ""
+    }
+}
+
+// `-c` (a short form outside ASCII is C011 in `check_fields`).
+fn short_text(comptime c: u32) []u8 {
+    comptime if c < 32 or c > 126 {
+        "-?"
+    } else {
+        comptime {
+            let i = (c -% 32).truncate(usize)
+            text.concat("-", PRINTABLE[i..i +% 1])
+        }
+    }
+}
+
+const PRINTABLE =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+// The first name `a=qa|b=qb|..|` holds twice, or "".
+fn repeated(comptime names: []u8) []u8 {
+    comptime {
+        var found: []u8 = ""
+        var i: usize = 0
+        while i < names.len and found.len == 0 {
+            var j = i
+            while names[j] != b'=' { j += 1 }
+            let name = names[i..j]
+            while names[j] != b'|' { j += 1 }
+            // the same name further on
+            var k = j +% 1
+            while k < names.len and found.len == 0 {
+                var m = k
+                while names[m] != b'=' { m += 1 }
+                if names[k..m] == name { found = name }
+                while names[m] != b'|' { m += 1 }
+                k = m +% 1
+            }
+            i = j +% 1
+        }
+        found
+    }
+}
+
+// The qualified names of the entries named `name` in `a=qa|..|`, as
+// "`q1` or `q2`"; "" when two of them are the same (no spelling tells them
+// apart).
+fn qualified_list(comptime names: []u8, comptime name: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var seen: []u8 = "|"
+        var same = false
+        var i: usize = 0
+        while i < names.len {
+            var j = i
+            while names[j] != b'=' { j += 1 }
+            var e = j
+            while names[e] != b'|' { e += 1 }
+            if names[i..j] == name {
+                let q = names[j +% 1..e]
+                let probe = text.fmt("|{}|", q)
+                var p: usize = 0
+                while p +% probe.len <= seen.len {
+                    if seen[p..p +% probe.len] == probe { same = true }
+                    p += 1
+                }
+                seen = text.fmt("{}{}|", (seen, q))
+                out = if out.len == 0 {
+                    text.fmt("`{}`", q)
+                } else {
+                    text.fmt("{} or `{}`", (out, q))
+                }
+            }
+            i = e +% 1
+        }
+        if same { "" } else { out }
+    }
+}
+
+// How to resolve a repeated name, by its kind.
+fn collision_help(comptime name: []u8) []u8 {
+    comptime {
+        if name == "--help" or name == "-h" {
+            " (`--help` and `-h` print the help); give the field another `long = ..` or `short = ..`"
+        } else if name.len > 2 and name[1] == b'-' {
+            " (two fields of one struct use the name, a switch `x` and a field `no_x`, or a group flattened twice); give one a `long = ..` of its own, or each flattened group a `prefix = ..`"
+        } else {
+            " (two fields use the short form); give one of them another `short = ..`"
+        }
+    }
+}
+
+// Every name of `T`'s options with the built-in help's, `a=qa|..|`.
+fn all_names(comptime T: type) []u8 {
+    comptime { text.concat("--help=--help|-h=-h|", option_names(T, "", 0)) }
+}
+
+// The command line from word `first` on, read as the struct `T`.
+fn command(comptime T: type, comptime S: type, src: &S, first: usize) Error!T {
+    check_fields(T, "")
+    comptime if repeated(all_names(T)).len > 0 {
+        comptime if repeated(all_names(T)) == "--help" or
+            repeated(all_names(T)) == "-h" or
+            qualified_list(all_names(T), repeated(all_names(T))).len == 0 {
+            @compile_error(
+                text.fmt(
+                    "`{}` declares the option `{}` twice{}",
+                    (T, repeated(all_names(T)), collision_help(repeated(all_names(T)))),
+                ),
+            )
+        } else {
+            @compile_warning(
+                text.fmt(
+                    "`{}`: two option groups declare `{}`; on the command line it is ambiguous, write {}; give a group a `prefix = ..` or the field a `long = ..` to remove this warning",
+                    (
+                        T,
+                        repeated(all_names(T)),
+                        qualified_list(all_names(T), repeated(all_names(T))),
+                    ),
+                ),
+            )
+        }
+    }
+    let end = check_words(T, S, src, first)?
+    group(T, T, "", 0, 1, S, src, first, end)
+}
+
+// The fields of `G` (`T` itself, or a group flattened into it) from the
+// words `first..end` of the command `T`.
+fn group(
+    comptime G: type,
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime base: u64,
+    comptime step: u64,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+) Error!G {
+    check_fields(G, prefix)
+    Ok(build(G, fn (comptime f) {
+        comptime if spec(G, f.name).flatten {
+            group(
+                f.ty,
+                T,
+                group_prefix(prefix, G, f.name),
+                option_id(base, step, field_index(G, f.name)),
+                step *% GROUP_STEP,
+                S,
+                src,
+                first,
+                end,
+            )?
+        } else if spec(G, f.name).subcommand {
+            match commands(f.ty, S, src, end) {
+                Ok(c) => c,
+                Err(e) => {
+                    if misplaced(T, &e) {
+                        return Err(Error {
+                            kind: Kind.Unknown,
+                            name: e.name,
+                            text: src.at(end),
+                            why: "misplaced",
+                            hint: None
+                        })
+                    }
+                    return Err(e)
+                },
+            }
+        } else if not supported(value_type(f.ty)) {
+            @compile_error(
+                text.fmt(
+                    "`cli.parse` cannot read `{}.{}: {}`; supported: bool, integers, Range, f32, f64, []u8, time.Duration, enums without payloads, and ?T of those",
+                    (G, f.name, f.ty),
+                ),
+            )
+        } else if spec(G, f.name).positional {
+            field_value(
+                f.ty,
+                comptime { text.concat(text.concat("<", kebab(f.name)), ">") },
+                spec(G, f.name),
+                positional_index(G, f.name),
+                T,
+                S,
+                src,
+                first,
+                end,
+            )?
+        } else {
+            field_value(
+                f.ty,
+                shown(prefix, G, f.name),
+                spec(G, f.name),
+                option_id(base, step, field_index(G, f.name)),
+                T,
+                S,
+                src,
+                first,
+                end,
+            )?
+        }
+    }))
+}
+
+// Compile-time checks of `T`'s fields: supported types, subcommands only
+// at the top, no positional in a group; W003 for a `default` on a `?T`.
+fn check_fields(comptime T: type, comptime prefix: []u8) void {
+    comptime for f in T.fields {
+        comptime if not plain_name(spec(T, f.name).long ?? "x") {
+            @compile_error(name_error(T, f.name, "long", spec(T, f.name).long ?? ""))
+        }
+        comptime if not plain_name(spec(T, f.name).prefix ?? "x") {
+            @compile_error(name_error(T, f.name, "prefix", spec(T, f.name).prefix ?? ""))
+        }
+        comptime if is_option_type(f.ty) and spec(T, f.name).default.is_some() {
+            @compile_warning(
+                text.fmt(
+                    "`{}.{}: {}` has a `default`, so it is never `None`: make it `{}`, or drop the `default`",
+                    (T, f.name, f.ty, value_type(f.ty)),
+                ),
+            )
+        }
+        comptime if spec(T, f.name).flatten {
+            comptime if f.ty.kind_of != .Struct {
+                @compile_error(
+                    text.fmt(
+                        "`@arg(flatten)` needs a struct of options: `{}.{}` is `{}`",
+                        (T, f.name, f.ty),
+                    ),
+                )
+            }
+        } else if spec(T, f.name).subcommand {
+            comptime if f.ty.kind_of != .Enum or prefix.len > 0 {
+                @compile_error(
+                    text.fmt(
+                        "`@arg(subcommand)` needs an enum of commands, in the command's own struct: `{}.{}`",
+                        (T, f.name),
+                    ),
+                )
+            }
+        } else if (spec(T, f.name).short ?? 65) < 33 or
+            (spec(T, f.name).short ?? 65) > 126 or
+            spec(T, f.name).short == Some('-') or
+            spec(T, f.name).short == Some('=') {
+            @compile_error(
+                text.fmt(
+                    "`{}.{}`: a `short` form is one ASCII letter, digit or sign other than `-` and `=`",
+                    (T, f.name),
+                ),
+            )
+        } else if spec(T, f.name).positional and prefix.len > 0 {
+            @compile_error(
+                text.fmt(
+                    "`{}.{}`: a flattened group cannot have positional arguments",
+                    (T, f.name),
+                ),
+            )
+        }
+    }
+}
+
+// The C011 text for a `long` or `prefix` that `plain_name` refuses.
+fn name_error(
+    comptime T: type,
+    comptime field: []u8,
+    comptime part: []u8,
+    comptime value: []u8,
+) []u8 {
+    comptime {
+        text.fmt(
+            "`{}.{}`: `{} = \"{}\"` cannot be written on a command line or in a completion script; use letters, digits, `-` and `_` (`.` belongs to qualified names such as `--{}.{}`)",
+            (T, field, part, value, text.name(T), kebab(field)),
+        )
+    }
+}
+
+// Checks the fields of `T` (a command struct, or an enum of commands) and
+// of all its groups and subcommands, as `cli.parse` does: for the help,
+// completion and man page writers.
+fn check_all(comptime T: type, comptime prefix: []u8) void {
+    comptime if T.kind_of == .Enum {
+        comptime for v in T.variants {
+            comptime if v.has_payload { check_all(v.payload, "") }
+        }
+    } else {
+        check_fields(T, prefix)
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).flatten {
+                check_all(f.ty, group_prefix(prefix, T, f.name))
+            } else if spec(T, f.name).subcommand {
+                check_all(f.ty, "")
+            }
+        }
+    }
+}
+
+// `name` can be written on a command line and in a completion script: ASCII
+// letters, digits, `-` and `_`, not empty and not starting with `-`.
+fn plain_name(comptime name: []u8) bool {
+    comptime {
+        var ok = name.len > 0 and name[0] != b'-'
+        var i: usize = 0
+        while i < name.len {
+            let c = name[i]
+            if not ((c >= b'a' and c <= b'z') or
+                (c >= b'A' and c <= b'Z') or
+                (c >= b'0' and c <= b'9') or
+                c == b'-' or
+                c == b'_') {
+                ok = false
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+// The value of a field from the words `first..end` (`id`: the option's id,
+// or the positional field's index; `name`: as shown in errors), else `env`, `default`,
+// None or false; else the field is required.
+fn field_value(
+    comptime F: type,
+    comptime name: []u8,
+    comptime a: arg,
+    comptime id: u64,
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+) Error!F {
+    var t = comptime if a.positional {
+        positional_word(T, S, src, first, end, id)?
+    } else {
+        last_value(T, S, src, first, end, id)?
+    }
+    // what is wrong with a bad value, saying where it came from
+    var why = expected(value_type(F))
+    comptime if a.env is Some(_) {
+        if t.is_none() {
+            t = src.var_of(comptime { a.env ?? "" })
+            why = comptime {
+                text.fmt(
+                    "{} (from the environment variable `{}`)",
+                    (expected(value_type(F)), a.env ?? ""),
+                )
+            }
+        }
+    }
+    comptime if a.default is Some(_) {
+        if t.is_none() {
+            t = Some(comptime { a.default ?? "" })
+            why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
+        }
+    }
+    match t {
+        Some(s) => {
+            let v = convert(value_type(F), s) ?? return Err(Error {
+                    kind: Kind.BadValue,
+                    name: name,
+                    text: s,
+                    why: why,
+                    hint: None,
+                })
+            Ok(v)
+        },
+        None => {
+            comptime if is_option_type(F) {
+                Ok(None)
+            } else if F == bool {
+                Ok(false)
+            } else {
+                Err(Error {
+                    kind: Kind.Required,
+                    name: name,
+                    text: "",
+                    why: expected(F),
+                    hint: None
+                })
+            }
+        },
+    }
+}
+
+// `e` is an option of the command `T` written after its subcommand's
+// word: said so, instead of "unknown".
+fn misplaced(comptime T: type, e: &Error) bool {
+    if e.kind != Kind.Unknown or byte(e.name, 1) != b'-' { return false }
+    var name = tail(e.name, 2)
+    for k in 0..name.len {
+        if byte(name, k) == b'=' {
+            name = head(name, k)
+            break
+        }
+    }
+    find_long(T, "", 0, 1, name).is_some()
+}
+
+// -- subcommands ---------------------------------------------------------------------------
+
+// The command line from word `at` on, read as one of `E`'s commands.
+fn commands(comptime E: type, comptime S: type, src: &S, at: usize) Error!E {
+    comptime if E.kind_of != .Enum {
+        @compile_error(text.fmt("subcommands are an enum of structs, not `{}`", E))
+    }
+    if at >= src.count() {
+        return Err(Error {
+            kind: Kind.MissingCommand,
+            name: "",
+            text: "",
+            why: variant_list(E, ", "),
+            hint: None
+        })
+    }
+    let word = src.at(at)
+    if word == "--help" or word == "-h" or word == "help" { return Err(stop(Kind.Help, "")) }
+    gen_commands(E)
+    var near = Near { name: None, dist: usize.MAX }
+    comptime for v in E.variants {
+        near.offer(word, kebab_variant(v.name))
+    }
+    Err(Error {
+        kind: Kind.UnknownCommand,
+        name: word,
+        text: "",
+        why: variant_list(E, ", "),
+        hint: near.name
+    })
+}
+
+// `if variant_eq(word, "Serve") { return Ok(E.Serve(command(P, S, src, at + 1)?)) } ..`
+fn gen_commands(comptime E: type) Tokens {
+    let EE = meta.ident("E")
+    let SS = meta.ident("S")
+    let SRC = meta.ident("src")
+    let AT = meta.ident("at")
+    let WORD = meta.ident("word")
+    var arms = quote {}
+    var k: usize = 0
+    comptime for v in E.variants {
+        let name = meta.lit(v.name)
+        let vname = meta.ident(v.name)
+        let ki = meta.lit(k)
+        k += 1
+        comptime if v.has_payload {
+            arms = arms.concat(quote {
+                if variant_eq($WORD, $name) {
+                    return Ok(($EE).$vname(command(($EE).variants[$ki].payload, $SS, $SRC, $AT +% 1)?))
+                }
+            })
+        } else {
+            arms = arms.concat(quote {
+                if variant_eq($WORD, $name) {
+                    no_more($SS, $SRC, $AT +% 1)?
+                    return Ok(($EE).$vname)
+                }
+            })
+        }
+    }
+    quote { $arms }
+}
+
+// Nothing after a command without options but `--help`.
+fn no_more(comptime S: type, src: &S, at: usize) Error!void {
+    var i = at
+    if i < src.count() and src.at(i) == "--" { i = i +% 1 }
+    if i >= src.count() { return Ok() }
+    let w = src.at(i)
+    if w == "--help" or w == "-h" { return Err(stop(Kind.Help, "")) }
+    Err(Error { kind: Kind.Unexpected, name: w, text: "", why: "", hint: None })
+}
+
+// -- help ----------------------------------------------------------------------------------
+
+/// The column the help texts start at.
+const HELP_COLUMN: usize = 30
+
+/// The help of `T` (`prog` is the program's name, `path` the subcommand
+/// words that lead to `T`).
+pub fn write_help(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    write_help_of(T, prog, "", w)
+}
+
+// The help of `T`, the subcommand `sub` of `prog` ("" for the program).
+fn write_help_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+    if type_spec(T).help is Some(about) { fmt("{}\n\n", about).write_to(w)? }
+    usage_of(T, prog, sub, w)?
+    comptime if T.kind_of == .Enum {
+        put(w, "\nCommands:\n")?
+        write_commands(T, w)?
+        put(w, "\nOptions:\n")?
+        put(w, HELP_ROW)?
+        fmt("\nRun `{} <COMMAND> --help` for a command's options.\n", prog).write_to(w)
+    } else {
+        comptime if positional_count(T) > 0 {
+            put(w, "\nArguments:\n")?
+            comptime for f in T.fields {
+                comptime if spec(T, f.name).positional {
+                    put(w, "  <")?
+                    put_kebab(w, f.name)?
+                    put(w, ">")?
+                    write_doc(f.ty, spec(T, f.name), 4 +% (comptime { f.name.len }), w)?
+                }
+            }
+        }
+        put(w, "\nOptions:\n")?
+        write_options(T, "", w)?
+        put(w, HELP_ROW)?
+        write_groups(T, T, "", w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, "\nCommands:\n")?
+                write_commands(f.ty, w)?
+                fmt("\nRun `{} <COMMAND> --help` for a command's options.\n", prog).write_to(w)?
+            }
+        }
+        Ok()
+    }
+}
+
+/// The usage line of `T`: `usage: prog [OPTIONS] <file> <COMMAND>`.
+pub fn write_usage(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    usage_of(T, prog, "", w)
+}
+
+fn usage_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+    fmt("usage: {}", prog).write_to(w)?
+    if sub.len > 0 { fmt(" {}", sub).write_to(w)? }
+    comptime if T.kind_of == .Enum {
+        put(w, " <COMMAND>")?
+    } else {
+        put(w, " [OPTIONS]")?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).positional {
+                let optional = comptime {
+                    is_option_type(f.ty) or spec(T, f.name).default.is_some()
+                }
+                put(w, if optional { " [" } else { " <" })?
+                put_kebab(w, f.name)?
+                put(w, if optional { "]" } else { ">" })?
+            } else if spec(T, f.name).subcommand {
+                put(w, " <COMMAND>")?
+            } else if not spec(T, f.name).flatten and required(f.ty, spec(T, f.name)) {
+                fmt(
+                    " {} <{}>",
+                    shown("", T, f.name),
+                    value_name(f.ty, f.name, spec(T, f.name)),
+                ).write_to(w)?
+            }
+        }
+    }
+    put(w, "\n")
+}
+
+// A field with no value unless the command line gives one.
+fn required(comptime F: type, comptime a: arg) bool {
+    comptime if is_option_type(F) or F == bool {
+        false
+    } else {
+        comptime { a.default.is_none() and a.env.is_none() }
+    }
+}
+
+// The name of an option's value in the help: `value_name`, else `N` for
+// a number, else the field's name in capitals.
+fn value_name(comptime F: type, comptime field: []u8, comptime a: arg) []u8 {
+    comptime if a.value_name is Some(_) {
+        comptime { a.value_name ?? "" }
+    } else if value_type(F).kind_of == .Int or value_type(F).kind_of == .Range {
+        "N"
+    } else if value_type(F).kind_of == .Float {
+        "X"
+    } else if value_type(F) == Duration {
+        "DURATION"
+    } else {
+        upper(field)
+    }
+}
+
+const HELP_ROW = "  -h, --help                  Print help\n"
+
+// Spaces from column `width` to the help column (a new line past it).
+fn pad(w: dyn io.Writer, width: usize) IoError!void {
+    var n = width
+    if n +% 1 >= HELP_COLUMN {
+        put(w, "\n")?
+        n = 0
+    }
+    while n < HELP_COLUMN {
+        put(w, " ")?
+        n = n +% 1
+    }
+    Ok()
+}
+
+// The help text of a field and its notes, padded to the help column from
+// `width`, ending the row.
+fn write_doc(comptime F: type, comptime a: arg, width: usize, w: dyn io.Writer) IoError!void {
+    let doc = doc_text(F, a)
+    if doc.len > 0 {
+        pad(w, width)?
+        // a help of several lines continues at the help column
+        var start: usize = 0
+        for i in 0..doc.len {
+            if byte(doc, i) == b'\n' {
+                put(w, trim_end(mid(doc, start, i)))?
+                put(w, "\n")?
+                pad(w, 0)?
+                start = i +% 1
+            }
+        }
+        put(w, trim_end(tail(doc, start)))?
+    }
+    put(w, "\n")
+}
+
+// `s` without the spaces at its end.
+fn trim_end(s: []u8) []u8 {
+    var n = s.len
+    while n > 0 and byte(s, n -% 1) == b' ' { n = n -% 1 }
+    head(s, n)
+}
+
+// A field's help text and notes: `Port [default: 80] [env: PORT]`.
+fn doc_text(comptime F: type, comptime a: arg) []u8 {
+    comptime {
+        join(
+            join(
+                join(join(a.help ?? "", values_note(value_type(F))), note("default", a.default)),
+                note("env", a.env),
+            ),
+            if required(F, a) and not a.positional { "[required]" } else { "" },
+        )
+    }
+}
+
+// `a b`, or the one that is not empty.
+fn join(comptime a: []u8, comptime b: []u8) []u8 {
+    comptime {
+        if a.len == 0 { b } else if b.len == 0 { a } else { text.concat(text.concat(a, " "), b) }
+    }
+}
+
+// `[what: value]`, or "" for None.
+fn note(comptime what: []u8, comptime value: ?[]u8) []u8 {
+    comptime {
+        match value {
+            Some(v) => text.fmt("[{}: {}]", (what, v)),
+            None => "",
+        }
+    }
+}
+
+// An enum's values: `[possible values: debug, info]`.
+fn values_note(comptime V: type) []u8 {
+    comptime if V.kind_of == .Enum and V != bool {
+        comptime { text.fmt("[possible values: {}]", variant_list(V, ", ")) }
+    } else {
+        ""
+    }
+}
+
+// The rows of `T`'s own options (not its flattened groups').
+fn write_options(comptime T: type, comptime prefix: []u8, w: dyn io.Writer) IoError!void {
+    comptime for f in T.fields {
+        comptime if not (spec(T, f.name).flatten or
+            spec(T, f.name).positional or
+            spec(T, f.name).subcommand) {
+            write_option(f.ty, f.name, shown(prefix, T, f.name), spec(T, f.name), w)?
+        }
+    }
+    Ok()
+}
+
+// One option's row: `  -p, --port <PORT>    Port to listen on [default: 80]`.
+fn write_option(
+    comptime F: type,
+    comptime field: []u8,
+    comptime name: []u8,
+    comptime a: arg,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime if a.short is Some(_) {
+        let one = [(comptime { a.short ?? 0 }).truncate(u8)]
+        put(w, "  -")?
+        put(w, &one)?
+        put(w, ", ")?
+    } else {
+        put(w, "      ")?
+    }
+    put(w, name)?
+    var width: usize = 6 +% name.len
+    comptime if not is_switch(F) {
+        let value = value_name(F, field, a)
+        fmt(" <{}>", value).write_to(w)?
+        width = width +% 3 +% value.len
+    }
+    write_doc(F, a, width, w)
+}
+
+// `idle_timeout` as `IDLE-TIMEOUT`, at compile time.
+fn upper(comptime name: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        var i: usize = 0
+        while i < name.len {
+            let c = name[i]
+            if c >= b'a' and c <= b'z' {
+                s = text.concat(s, UPPER[(c -% b'a') as usize..(c -% b'a') as usize +% 1])
+            } else if c == b'_' {
+                s = text.concat(s, "-")
+            } else {
+                s = text.concat(s, name[i..i +% 1])
+            }
+            i += 1
+        }
+        s
+    }
+}
+
+const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// Each flattened group of `T` (in the command `R`) under its own heading
+// (its type's `@arg` text, else its name), recursively.  The heading names
+// the group's qualified spelling unless `R` flattens the group's struct more
+// than once: then only the prefixed names tell its options apart.
+fn write_groups(
+    comptime R: type,
+    comptime T: type,
+    comptime prefix: []u8,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            put(w, "\n")?
+            put(w, comptime { type_spec(f.ty).help ?? text.name(f.ty) })?
+            comptime if flatten_count(R, f.ty) == 1 {
+                fmt(" (also `--{}.<option>`)", comptime { text.name(f.ty) }).write_to(w)?
+            } else if spec(T, f.name).prefix is Some(_) {
+                fmt(" (as `--{}<option>`)", comptime {
+                    kebab(group_prefix(prefix, T, f.name))
+                }).write_to(w)?
+            }
+            put(w, ":\n")?
+            write_options(f.ty, group_prefix(prefix, T, f.name), w)?
+            write_groups(R, f.ty, group_prefix(prefix, T, f.name), w)?
+        }
+    }
+    Ok()
+}
+
+// How many times `T` flattens the struct `G`, in its groups too.
+fn flatten_count(comptime T: type, comptime G: type) usize {
+    var n: usize = 0
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            comptime if f.ty == G { n = n +% 1 }
+            n = n +% flatten_count(f.ty, G)
+        }
+    }
+    n
+}
+
+// The rows of the commands of `E`: the name and its struct's `@arg` text.
+fn write_commands(comptime E: type, w: dyn io.Writer) IoError!void {
+    comptime for v in E.variants {
+        put(w, "  ")?
+        put(w, kebab_variant(v.name))?
+        comptime if v.has_payload {
+            comptime if type_spec(v.payload).help is Some(_) {
+                pad(w, 2 +% (comptime { kebab_variant(v.name).len }))?
+                put(w, comptime { type_spec(v.payload).help ?? "" })?
+            }
+        }
+        put(w, "\n")?
+    }
+    Ok()
+}
+
+// -- shell completions ------------------------------------------------------------------------
+
+/// The shells `write_completions` writes for.
+pub const Shell = enum { Bash, Zsh, Fish }
+
+/// A completion script for `prog` (D-1810): options (with their help
+/// texts, short forms and enum values where the shell shows them) and
+/// subcommands.  Install it the shell's way, e.g.
+/// `prog completions fish > ~/.config/fish/completions/prog.fish`.
+pub fn write_completions(
+    comptime T: type,
+    prog: []u8,
+    shell: Shell,
+    w: dyn io.Writer,
+) IoError!void {
+    check_all(T, "")
+    match shell {
+        .Bash => {
+            fmt(
+                "_{}() {{\n    local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n    COMPREPLY=($(compgen -W \"",
+                prog,
+            ).write_to(w)?
+            put(w, "--help")?
+            words_of(T, w)?
+            fmt("\" -- \"$cur\"))\n}}\ncomplete -F _{} {}\n", prog, prog).write_to(w)
+        },
+        .Zsh => {
+            fmt(
+                "#compdef {}\n_arguments \\\n  '(-h --help)'{{-h,--help}}'[Print help]'",
+                prog,
+            ).write_to(w)?
+            zsh_command(T, w)?
+            put(w, "\n")
+        },
+        .Fish => {
+            fmt("complete -c {} -s h -l help -d 'Print help'\n", prog).write_to(w)?
+            fish_command(T, prog, "", w)
+        },
+    }
+}
+
+// The options and command words of `T` for bash, each after a space.
+fn words_of(comptime T: type, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        put(w, comptime { text.concat(" ", variant_list(T, " ")) })
+    } else {
+        put(w, comptime { option_words(T, "", 0) })?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, comptime { text.concat(" ", variant_list(f.ty, " ")) })?
+            }
+        }
+        Ok()
+    }
+}
+
+// ` --a --b ..` for the options of `T` and its groups, from field `k`.
+fn option_words(comptime T: type, comptime prefix: []u8, comptime k: usize) []u8 {
+    comptime if k >= T.fields.len {
+        ""
+    } else {
+        comptime {
+            text.concat(
+                option_word(T, prefix, T.fields[k].name, T.fields[k].ty),
+                option_words(T, prefix, k +% 1),
+            )
+        }
+    }
+}
+
+fn option_word(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime name: []u8,
+    comptime F: type,
+) []u8 {
+    comptime if spec(T, name).flatten {
+        option_words(F, group_prefix(prefix, T, name), 0)
+    } else if spec(T, name).positional or spec(T, name).subcommand {
+        ""
+    } else {
+        comptime { text.concat(" ", shown(prefix, T, name)) }
+    }
+}
+
+// zsh `_arguments` specs of `T`: its options, then its commands.
+fn zsh_command(comptime T: type, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        put(w, comptime { text.fmt(" \\\n  '1:command:({})'", variant_list(T, " ")) })
+    } else {
+        zsh_options(T, "", w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, comptime { text.fmt(" \\\n  '1:command:({})'", variant_list(f.ty, " ")) })?
+            }
+        }
+        Ok()
+    }
+}
+
+// ` \` + `'--port[Port]:N:'` per option of `T` and its groups.
+fn zsh_options(comptime T: type, comptime prefix: []u8, w: dyn io.Writer) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            zsh_options(f.ty, group_prefix(prefix, T, f.name), w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            fmt(" \\\n  '{}[", shown(prefix, T, f.name)).write_to(w)?
+            put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b']')?
+            put(w, "]")?
+            comptime if not is_switch(f.ty) {
+                fmt(":{}:", value_name(f.ty, f.name, spec(T, f.name))).write_to(w)?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime { text.fmt("({})", variant_list(value_type(f.ty), " ")) })?
+                }
+            }
+            put(w, "'")?
+        }
+    }
+    Ok()
+}
+
+// fish `complete` lines of `T`, its options under the subcommand `sub`
+// ("" at the top), then its commands.
+fn fish_command(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        fish_commands(T, prog, w)
+    } else {
+        fish_options(T, "", prog, sub, w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand { fish_commands(f.ty, prog, w)? }
+        }
+        Ok()
+    }
+}
+
+// The commands of `E` and, under each, its options.
+fn fish_commands(comptime E: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    comptime for v in E.variants {
+        fmt(
+            "complete -c {} -n __fish_use_subcommand -f -a {}",
+            prog,
+            kebab_variant(v.name),
+        ).write_to(w)?
+        comptime if v.has_payload {
+            comptime if type_spec(v.payload).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { type_spec(v.payload).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+        }
+        put(w, "\n")?
+        comptime if v.has_payload {
+            fish_options(v.payload, "", prog, kebab_variant(v.name), w)?
+        }
+    }
+    Ok()
+}
+
+fn fish_options(
+    comptime T: type,
+    comptime prefix: []u8,
+    prog: []u8,
+    sub: []u8,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            fish_options(f.ty, group_prefix(prefix, T, f.name), prog, sub, w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            fmt("complete -c {}", prog).write_to(w)?
+            if sub.len > 0 { fmt(" -n '__fish_seen_subcommand_from {}'", sub).write_to(w)? }
+            put(w, comptime { text.concat(" -l ", kebab(canon(prefix, T, f.name))) })?
+            comptime if spec(T, f.name).short is Some(_) {
+                put(w, comptime {
+                    text.concat(" -s ", tail_of(short_text(spec(T, f.name).short ?? 0)))
+                })?
+            }
+            comptime if not is_switch(f.ty) {
+                put(w, " -r")?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime {
+                        text.fmt(" -f -a '{}'", variant_list(value_type(f.ty), " "))
+                    })?
+                }
+            }
+            comptime if spec(T, f.name).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+            put(w, "\n")?
+        }
+    }
+    Ok()
+}
+
+// `-p` as `p`.
+fn tail_of(comptime s: []u8) []u8 { comptime { s[1..] } }
+
+// `s` inside a quoted word: `q` and `\` escaped with `\`, a newline as a
+// space; inside a zsh spec (`q` is `]`) a `'` ends and reopens the quotes.
+fn put_quoted(w: dyn io.Writer, s: []u8, q: u8) IoError!void {
+    for c in s {
+        if c == b'\'' and q != b'\'' {
+            put(w, "'\\''")?
+        } else if c == q or c == b'\\' {
+            put(w, "\\")?
+            let one = [c]
+            put(w, &one)?
+        } else if c == b'\n' {
+            put(w, " ")?
+        } else {
+            let one = [c]
+            put(w, &one)?
+        }
+    }
+    Ok()
+}
+
+// -- man page ------------------------------------------------------------------------------------
+
+/// A man page (troff, section 1) for `prog` from `T` (D-1810): NAME,
+/// SYNOPSIS, OPTIONS (each group under its heading) and COMMANDS.
+/// `prog --help-man | man -l -` shows it.
+pub fn write_man(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    check_all(T, "")
+    fmt(".TH {} 1\n.SH NAME\n{}", prog, prog).write_to(w)?
+    if type_spec(T).help is Some(about) {
+        put(w, " \\- ")?
+        put_troff(w, about)?
+    }
+    fmt("\n.SH SYNOPSIS\n.B {}\n", prog).write_to(w)?
+    comptime if T.kind_of == .Enum {
+        put(w, "<COMMAND>\n.SH COMMANDS\n")?
+        man_commands(T, w)
+    } else {
+        put(w, "[OPTIONS]\n.SH OPTIONS\n")?
+        man_options(T, "", w)?
+        put(w, ".TP\n\\fB\\-h\\fR, \\fB\\-\\-help\\fR\nPrint help\n")?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, ".SH COMMANDS\n")?
+                man_commands(f.ty, w)?
+            }
+        }
+        Ok()
+    }
+}
+
+fn man_options(comptime T: type, comptime prefix: []u8, w: dyn io.Writer) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            fmt(".SS {}\n", comptime { type_spec(f.ty).help ?? text.name(f.ty) }).write_to(w)?
+            man_options(f.ty, group_prefix(prefix, T, f.name), w)?
+        } else if spec(T, f.name).subcommand {} else {
+            put(w, ".TP\n")?
+            comptime if spec(T, f.name).positional {
+                put(w, comptime { text.fmt("\\fI<{}>\\fR", kebab(f.name)) })?
+            } else {
+                comptime if spec(T, f.name).short is Some(_) {
+                    put(w, comptime {
+                        text.fmt("\\fB\\-{}\\fR, ", tail_of(short_text(spec(T, f.name).short ?? 0)))
+                    })?
+                }
+                put(w, "\\fB")?
+                put_troff(w, shown(prefix, T, f.name))?
+                put(w, "\\fR")?
+                comptime if not is_switch(f.ty) {
+                    put(w, comptime {
+                        text.fmt(" \\fI{}\\fR", value_name(f.ty, f.name, spec(T, f.name)))
+                    })?
+                }
+            }
+            put(w, "\n")?
+            put_troff(w, doc_text(f.ty, spec(T, f.name)))?
+            put(w, "\n")?
+        }
+    }
+    Ok()
+}
+
+fn man_commands(comptime E: type, w: dyn io.Writer) IoError!void {
+    comptime for v in E.variants {
+        put(w, comptime { text.fmt(".TP\n\\fB{}\\fR\n", kebab_variant(v.name)) })?
+        comptime if v.has_payload {
+            put_troff(w, comptime { type_spec(v.payload).help ?? "" })?
+        }
+        put(w, "\n")?
+    }
+    Ok()
+}
+
+// `s` in troff text: `-` as `\-`, `\` as `\e`, a `.` or `'` that starts a
+// line protected with `\&`.
+fn put_troff(w: dyn io.Writer, s: []u8) IoError!void {
+    var start = true
+    for c in s {
+        if start and (c == b'.' or c == b'\'') { put(w, "\\&")? }
+        start = c == b'\n'
+        if c == b'-' {
+            put(w, "\\-")?
+        } else if c == b'\\' {
+            put(w, "\\e")?
+        } else {
+            let one = [c]
+            put(w, &one)?
+        }
+    }
+    Ok()
+}
