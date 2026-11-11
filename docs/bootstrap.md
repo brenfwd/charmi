@@ -152,7 +152,7 @@ interpreted stage 0 plus stage 1 plus one build; warm, one build of HEAD, or not
 the same tree (measured times: docs/checklists/wasm.md item 9).
 
 The seed is `charmc/src/main_wasm.charmi` (the pipeline on the module's own stack: WASI has no threads) built for
-`wasm32-wasi` at -O2: 8,992,713 bytes, 2,986,804 gzipped.  `bootstrap/charmc.wasm.txt` records the commit it was built from, the sha256 and
+`wasm32-wasi` at -O2: 9,311,471 bytes, 3,094,621 gzipped (the seed of 9f2a3aa6, charmc-seed-41; D-1951).  `bootstrap/charmc.wasm.txt` records the commit it was built from, the sha256 and
 size of the `.wasm`, the size of the `.gz`, and the flags.  `uv run python tools/wasm_seed.py` writes both files
 from the current tree with HEAD's charmc (tests/compiler.py's) and the pinned WASI SDK (`tools/wasi_sdk.py`); it is
 deterministic (`--twice` builds twice and compares), and `git checkout COMMIT && uv run python tools/wasm_seed.py
