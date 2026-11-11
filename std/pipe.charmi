@@ -1,20 +1,22 @@
 // std.pipe: typed stream pipelines (phase 11y, decisions D-1840..D-1845;
 // docs/std.md "Stream pipelines (std.pipe)").
 //
-// A pipeline is a declared stack of layers, lowest first, as a tuple type:
+// A pipeline is a declared stack of layers, lowest first, as the `pub`
+// fields of a struct type:
 //
 //     import std.pipe
 //
-//     const Io = pipe.Stack((
-//         pipe.Switch(Xor),              // byte level: off until `enable`
-//         pipe.Framed(MC, FRAME),        // the framer: byte stream -> frames
-//         pipe.Pass(.Frames),            // frame level (compression, checksums: later units)
-//     ))
-//     var io = Io.init(alloc, (pipe.Switch(Xor).off(), pipe.Framed(MC, FRAME) {}, pipe.Pass(.Frames) {}))
-//     io.feed(bytes)?                    // or `io.fill(reader)?`
-//     while io.next()? is Some(frame) { .. }
-//     io.write_frame(body)?              // encoded by every layer, in reverse
-//     io.enable(Xor { key: 7 })?         // at a frame boundary only (NotAtBoundary otherwise)
+//     const Io = pipe.Stack(struct {
+//         pub cipher: pipe.Switch(Xor),         // byte level: off until `enable`
+//         pub framing: pipe.Framed(MC, FRAME),  // the framer: byte stream -> frames
+//         pub sum: Sum,                         // frame level (compression, checksums)
+//     })
+//     var link = Io.init(alloc)                 // every layer's `init()`
+//     defer link.deinit()
+//     link.feed(bytes)?                         // or `link.fill(reader)?`
+//     while link.next()? is Some(frame) { .. }
+//     link.write_frame(body)?                   // encoded by every layer, in reverse
+//     link.enable(Xor { key: 7 })?              // at a frame boundary only (NotAtBoundary otherwise)
 //
 // Levels only go up: byte layers, then exactly one framer, then frame
 // layers; another order is a compile error naming the layer.  The stack is
@@ -295,6 +297,13 @@ fn check_layer(comptime T: type) void {
                 T,
             ),
         )
+    } else if is_level(T, Level.Framer) and not T.has("FRAMING") {
+        @compile_error(
+            text.fmt(
+                "`{}` declares itself a framer, but a framer is `pipe.Framed(proto, framing)` for now: other framers (lines, delimiters, datagrams, a user framer) are a later unit (D-1844)",
+                T,
+            ),
+        )
     }
 }
 
@@ -384,7 +393,8 @@ fn name_of(comptime F: type) []u8 { F.NAME }
 
 // -- the stack ------------------------------------------------------------------
 
-/// A stack of layers `L` (a tuple type, lowest layer first).  Linear: it owns
+/// A stack of layers `L` (a struct type whose `pub` fields are the layers,
+/// lowest first).  Linear: it owns
 /// its buffers; `deinit` it.
 pub fn Stack(comptime L: type) type {
     let FRAMER = comptime check_stack(L)
@@ -393,10 +403,15 @@ pub fn Stack(comptime L: type) type {
     let FRAMER_NAME = comptime name_of(L.fields[check_stack(L)].ty)
     let FRAME_LAYERS = comptime L.fields.len - FRAMER - 1
     // The read-ahead bound: one whole frame with its prefix, plus one read.
-    let BUFFER_MAX = comptime FRAMING.max + prefix_max_of(L.fields[check_stack(L)].ty) + READ_CHUNK
+    let PREFIX_MAX = comptime prefix_max_of(L.fields[check_stack(L)].ty)
+    let BUFFER_MAX = comptime FRAMING.max + PREFIX_MAX + READ_CHUNK
     struct {
-        /// The layers, lowest first (their state: keys, levels, counters).
-        pub layers: L,
+        /// The layers decoding what is read, lowest first (their state: keys,
+        /// counters).  A duplex connection runs each layer twice, one state
+        /// per direction (a stream cipher's decryptor and encryptor).
+        pub reading: L,
+        /// The layers encoding what is written.
+        pub writing: L,
         // Raw transport bytes: [0, pos) consumed, [pos, clear) decoded by
         // the byte layers, [clear, len) still as they came.
         raw: List(u8),
@@ -418,10 +433,17 @@ pub fn Stack(comptime L: type) type {
             Self.with(alloc, build(L, fn (comptime f) { f.ty.init() }))
         }
 
-        /// The stack with these layers (for layers that take arguments).
-        pub fn with(alloc: mem.Allocator, layers: L) Self {
+        /// The stack with these layers (for layers that take arguments), one
+        /// copy per direction.
+        pub fn with(alloc: mem.Allocator, layers: L) Self { Self.with_each(alloc, layers, layers) }
+
+        /// The stack with its reading and writing layers given apart (layers
+        /// whose directions differ, such as a cipher's decryptor and
+        /// encryptor).
+        pub fn with_each(alloc: mem.Allocator, reading: L, writing: L) Self {
             Self {
-                layers: layers,
+                reading: reading,
+                writing: writing,
                 raw: List(u8).init(alloc),
                 pos: 0,
                 clear: 0,
@@ -433,7 +455,7 @@ pub fn Stack(comptime L: type) type {
         }
 
         pub fn deinit(self: Self) void {
-            let Self { layers, raw, pos, clear, frame, out, frames_in, frames_out } = self
+            let Self { reading, writing, raw, pos, clear, frame, out, frames_in, frames_out } = self
             raw.deinit()
             frame.deinit()
             out.deinit()
@@ -497,32 +519,26 @@ pub fn Stack(comptime L: type) type {
         /// The view lives until the next call on the stack.
         pub fn next(self: &mut Self) Error!?[]u8 {
             self.compact()
-            loop {
-                self.clear_to(self.wanted())
-                let data = self.raw.as_slice().slice(0, self.clear) ?? ""
-                var r = wire.In { pos: self.pos }
-                match wire.next_frame(PROTO, FRAMING, data, &mut r) {
-                    Ok(Some(body)) => {
-                        let index = self.frames_in
-                        self.frames_in = index +% 1
-                        self.pos = r.pos
-                        comptime if FRAME_LAYERS == 0 { return Ok(Some(body)) }
-                        self.frame.clear()
-                        self.frame.extend_from_slice(body)?
-                        self.decode_frame(index)?
-                        return Ok(Some(self.frame.as_slice()))
-                    },
-                    Ok(None) => {
-                        // Whole frames are cut as soon as their bytes are
-                        // clear: stop once nothing more can be cleared.
-                        if self.clear >= self.raw.len() or self.wanted() <= self.clear {
-                            return Ok(None)
-                        }
-                    },
-                    Err(e) => return Err(
-                        Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e))),
-                    ),
-                }
+            let end = match self.frame_end()? {
+                Some(e) => e,
+                None => return Ok(None),
+            }
+            self.clear_to(end)
+            let data = self.raw.as_slice().slice(0, self.clear) ?? ""
+            var r = wire.In { pos: self.pos }
+            match wire.next_frame(PROTO, FRAMING, data, &mut r) {
+                Ok(Some(body)) => {
+                    let index = self.frames_in
+                    self.frames_in = index +% 1
+                    self.pos = r.pos
+                    comptime if FRAME_LAYERS == 0 { return Ok(Some(body)) }
+                    self.frame.clear()
+                    self.frame.extend_from_slice(body)?
+                    self.decode_frame(index)?
+                    Ok(Some(self.frame.as_slice()))
+                },
+                Ok(None) => Ok(None),
+                Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e)))),
             }
         }
 
@@ -541,45 +557,60 @@ pub fn Stack(comptime L: type) type {
             }
         }
 
-        // True when `next` would return a frame (clears what it needs).
+        // True when `next` would return a frame.
         fn has_frame(self: &mut Self) Error!bool {
             self.compact()
-            loop {
-                self.clear_to(self.wanted())
-                let data = self.raw.as_slice().slice(0, self.clear) ?? ""
-                var r = wire.In { pos: self.pos }
-                match wire.next_frame(PROTO, FRAMING, data, &mut r) {
-                    Ok(Some(_)) => return Ok(true),
-                    Ok(None) => {
-                        if self.clear >= self.raw.len() or self.wanted() <= self.clear {
-                            return Ok(false)
-                        }
-                    },
-                    Err(e) => return Err(
-                        Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e))),
-                    ),
-                }
+            match self.frame_end()? {
+                Some(_) => Ok(true),
+                None => Ok(false),
             }
         }
 
-        // How far the byte layers must run for the framer to go on: to the
-        // end of the current frame once its prefix is clear, else one more
-        // prefix byte.  Never past the current frame (D-1841).
-        fn wanted(self: &Self) usize {
-            comptime if FRAMER == 0 { return self.raw.len() }
-            let data = self.raw.as_slice().slice(0, self.clear) ?? ""
-            var q = wire.In { pos: self.pos }
-            match q.prefix_value("frame", data, PROTO, FRAMING.prefix, comptime FRAMING.max_bytes
-                ?? 0) {
-                Ok(n) => {
-                    if n < 0 { return self.clear }
-                    let body = n.bit_cast(u64) as usize
-                    // A length over `max` is the framer's error, not a
-                    // reason to decode its body.
-                    if body > FRAMING.max { return self.clear }
-                    q.pos +% body
+        // Where the next frame ends in the read-ahead when all of it has
+        // arrived, else None.  The prefix is read through a copy of the
+        // reading byte layers, so nothing is committed until the whole frame
+        // is there: when `next` returns None every byte after the last frame
+        // is still raw, and a switch then applies to it (D-1841).  A bad
+        // prefix is the framer's error as soon as it is complete.
+        fn frame_end(self: &Self) Error!?usize {
+            let held = self.raw.len() -% self.pos
+            let k = if held < PREFIX_MAX { held } else { PREFIX_MAX }
+            var peek: [PREFIX_PEEK]u8 = [0u8] ** PREFIX_PEEK
+            let src = self.raw.as_slice().slice(self.pos, self.pos +% k) ?? ""
+            for i in 0..src.len {
+                if i < PREFIX_PEEK { peek[i] = src[i] }
+            }
+            let n = if k < PREFIX_PEEK { k } else { PREFIX_PEEK }
+            comptime if FRAMER > 0 {
+                var shadow = self.reading
+                let all: []mut u8 = &mut peek
+                let buf = all.slice_mut(0, n) ?? return Ok(None)
+                decode_bytes(L, &mut shadow, buf)
+            }
+            let whole: []u8 = &peek
+            let head = whole.slice(0, n) ?? return Ok(None)
+            var r = wire.In { pos: 0 }
+            match wire.next_frame(PROTO, FRAMING, head, &mut r) {
+                Ok(Some(_)) => Ok(Some(self.pos +% r.pos)),
+                Ok(None) => {
+                    var q = wire.In { pos: 0 }
+                    match q.prefix_value(
+                        "frame",
+                        head,
+                        PROTO,
+                        FRAMING.prefix,
+                        comptime FRAMING.max_bytes ?? 0,
+                    ) {
+                        Ok(len) => {
+                            // `next_frame` has checked `len` against
+                            // `min` / `max` and its sign.
+                            let end = self.pos +% q.pos +% (len.bit_cast(u64) as usize)
+                            if end <= self.raw.len() { Ok(Some(end)) } else { Ok(None) }
+                        },
+                        Err(_) => Ok(None),
+                    }
                 },
-                Err(_) => self.clear +% 1,
+                Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, Reject.Wire(e)))),
             }
         }
 
@@ -590,11 +621,7 @@ pub fn Stack(comptime L: type) type {
             if stop <= self.clear { return }
             comptime if FRAMER > 0 {
                 let buf = self.raw.as_mut_slice().slice_mut(self.clear, stop) ?? return
-                comptime for f in L.fields {
-                    comptime if f.ty.LEVEL == Level.Bytes {
-                        (&mut @field(self.layers, f.name)).decode_in_place(buf)
-                    }
-                }
+                decode_bytes(L, &mut self.reading, buf)
             }
             self.clear = stop
         }
@@ -603,7 +630,7 @@ pub fn Stack(comptime L: type) type {
         fn decode_frame(self: &mut Self, index: u64) Error!void {
             comptime for f in L.fields {
                 comptime if f.ty.LEVEL == Level.Frames {
-                    match (&mut @field(self.layers, f.name)).decode(&mut self.frame) {
+                    match (&mut @field(self.reading, f.name)).decode(&mut self.frame) {
                         Ok(_) => {},
                         Err(e) => return Err(Error.Layer(fault(f.ty.NAME, index, e))),
                     }
@@ -612,9 +639,11 @@ pub fn Stack(comptime L: type) type {
             Ok()
         }
 
-        // Drops the consumed bytes.
+        // Drops the consumed bytes once they are at least half the buffer
+        // (so many small frames in one read cost linear time, and the
+        // buffer stays under twice `BUFFER_MAX`).
         fn compact(self: &mut Self) void {
-            if self.pos == 0 { return }
+            if self.pos == 0 or self.pos < self.raw.len() / 2 { return }
             let len = self.raw.len()
             shift_down(self.raw.as_mut_slice(), self.pos)
             self.raw.truncate(len -% self.pos)
@@ -646,14 +675,14 @@ pub fn Stack(comptime L: type) type {
                 },
             }
             comptime if FRAMER > 0 {
-                encode_bytes(L, FRAMER, &mut self.layers, self.out.written_mut(start))
+                encode_bytes(L, FRAMER, &mut self.writing, self.out.written_mut(start))
             }
             self.frames_out = index +% 1
             Ok()
         }
 
         fn encode_frame(self: &mut Self, index: u64) Error!void {
-            encode_frames(L, L.fields.len, FRAMER, &mut self.layers, &mut self.frame, index)
+            encode_frames(L, L.fields.len, FRAMER, &mut self.writing, &mut self.frame, index)
         }
 
         /// The encoded bytes not yet taken by the transport.
@@ -668,9 +697,14 @@ pub fn Stack(comptime L: type) type {
         }
 
         /// Writes all the output to `w` and flushes it.
+        /// On an error the bytes `w` took are gone from the output and the
+        /// rest stays, so a retry sends exactly the unsent tail.
         pub fn flush_to(self: &mut Self, w: dyn io.Writer) Error!void {
-            w.write_all(self.out.as_slice())?
-            self.out.clear()
+            while self.out.mark() > 0 {
+                let n = w.write(self.out.as_slice())?
+                if n == 0 { return Err(Error.Io(io.IoError.Short)) }
+                self.consume_output(n)
+            }
             w.flush()?
             Ok()
         }
@@ -678,11 +712,19 @@ pub fn Stack(comptime L: type) type {
         // -- switching -------------------------------------------------------
 
         /// Turns on the `pipe.Switch(T)` layer with `layer`, from the next
-        /// frame in both directions.  A byte layer only between frames
-        /// (`NotAtBoundary` while a frame is partly cut).
+        /// frame in both directions (each direction gets its own copy, so a
+        /// stream cipher keeps one state per direction).  A byte layer only
+        /// between frames (`NotAtBoundary` while a frame is partly cut).
         pub fn enable(self: &mut Self, comptime T: type, layer: T) Error!void {
+            self.enable_each(T, layer, layer)
+        }
+
+        /// `enable` with the reading and writing layers given apart (a
+        /// cipher's decryptor and encryptor).
+        pub fn enable_each(self: &mut Self, comptime T: type, reading: T, writing: T) Error!void {
             self.check_boundary(T)?
-            @field(self.layers, comptime L.fields[switch_slot(L, T)].name).on = Some(layer)
+            @field(self.reading, comptime L.fields[switch_slot(L, T)].name).on = Some(reading)
+            @field(self.writing, comptime L.fields[switch_slot(L, T)].name).on = Some(writing)
             Ok()
         }
 
@@ -690,7 +732,8 @@ pub fn Stack(comptime L: type) type {
         /// frame.
         pub fn disable(self: &mut Self, comptime T: type) Error!void {
             self.check_boundary(T)?
-            @field(self.layers, comptime L.fields[switch_slot(L, T)].name).on = None
+            @field(self.reading, comptime L.fields[switch_slot(L, T)].name).on = None
+            @field(self.writing, comptime L.fields[switch_slot(L, T)].name).on = None
             Ok()
         }
 
@@ -708,6 +751,18 @@ pub fn Stack(comptime L: type) type {
                 }
             }
             Ok()
+        }
+    }
+}
+
+// The longest prefix any framing has (a 5-byte varint).
+const PREFIX_PEEK: usize = 5
+
+// The reading byte layers, lowest first, over `buf` (decoding).
+fn decode_bytes(comptime L: type, layers: &mut L, buf: []mut u8) void {
+    comptime for f in L.fields {
+        comptime if is_level(f.ty, Level.Bytes) {
+            (&mut @field(*layers, f.name)).decode_in_place(buf)
         }
     }
 }

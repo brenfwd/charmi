@@ -2,18 +2,19 @@
 // framer, a user checksum frame layer) in both directions.  The switch argument: frames written after
 // `enable` are ciphered, and the reader holds all four frames in its read-ahead before it enables the cipher,
 // yet every frame decodes, because byte layers run only up to the frame being cut.  Then the same stream fed one
-// byte at a time, a switch inside a frame (`NotAtBoundary`), a reader that returns 3 bytes per read
-// (`read_frame`, the stream cut inside a frame), and the error texts naming the layer and frame.
+// byte at a time, ciphered bytes that arrive before the switch (a drain to None commits nothing), a transport
+// that fails mid-flush (the unsent tail stays), a reader that returns 3 bytes per read (`read_frame`, the stream
+// cut inside a frame), a duplex exchange (one cipher state per direction), and the error texts naming the layer
+// and frame.
 // expect-output:
 // wire: 03 68 69 d1 06 6c 6f 67 69 6e 19 0f 7b 6c 69 79 69 79 3f b8 18 62 77 70 66 70 62 25 a0
 // all at once: [hi] [login] [secret1] [secret2] | none
 // one byte at a time: [hi] [login] [secret1] [secret2] | none
-// part: none
-// mid-frame: xor: cannot switch inside frame 0: switch between frames, after `next` returns one
-// at boundary again: [hi]
-// boundary: true
+// early bytes: [hi] [login] | boundary true [secret1] [secret2]
+// flush: transport: std.io.IoError.BrokenPipe; 9 of 11 bytes left
 // reader: [hi] [login] | none
 // cut: framing: the stream ends inside frame 1 (4 bytes of it read)
+// duplex: b got [one] a got [one] b got [two] a got [two] b got [three] a got [three]
 // empty: framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)
 // long: framing: frame 0: `frame`: varint too long (at byte 0)
 // good sum: [hi]
@@ -97,6 +98,20 @@ const Plain = pipe.Stack(
         pub framing: pipe.Framed(MC, FRAME),
     },
 )
+
+// A writer that takes `room` bytes, then fails.
+const Stub = @satisfies(io.Writer) struct {
+    room: usize,
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        if self.room == 0 { return Err(io.IoError.BrokenPipe) }
+        let n = if buf.len < self.room { buf.len } else { self.room }
+        self.room = self.room - n
+        Ok(n)
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+}
 
 // A reader handing out its data 3 bytes at a time.
 const Trickle = @satisfies(io.Reader) struct {
@@ -198,18 +213,41 @@ fn run(w: dyn io.Writer) !void {
     }
     fmt(" | none\n").write_to(w)?
 
-    // The prefix and one byte of "hi": the frame is partly cut.
+    // The client's first ciphered bytes arrive before the server has enabled its cipher: two whole frames
+    // and two bytes of "secret1".  Draining stops at None without committing those two bytes, so enabling
+    // after the drain still deciphers all of "secret1".
     var rz = Io.init(heap.page())
     defer rz.deinit()
-    rz.feed(stream.slice(0, 2) ?? "")?
-    show("part", rz.next(), w)?
-    match rz.enable(Xor { key: 1 }) {
-        Ok(_) => fmt("mid-frame: enabled?\n").write_to(w)?,
-        Err(e) => fmt("mid-frame: {}\n", e).write_to(w)?,
+    rz.feed(stream.slice(0, 13) ?? "")?
+    fmt("early bytes:").write_to(w)?
+    loop {
+        match rz.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
     }
-    rz.feed(stream.slice(2, 4) ?? "")?
-    show("at boundary again", rz.next(), w)?
-    fmt("boundary: {}\n", rz.at_boundary()).write_to(w)?
+    fmt(" | boundary {}", rz.at_boundary()).write_to(w)?
+    rz.enable(Xor { key: 7 })?
+    rz.feed(stream.slice(13, stream.len) ?? "")?
+    loop {
+        match rz.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    fmt("\n").write_to(w)?
+
+    // A transport that takes 2 bytes, then fails: the output keeps exactly the unsent tail.
+    var tw = Io.init(heap.page())
+    defer tw.deinit()
+    tw.write_frame("hi")?
+    tw.write_frame("login")?
+    var stub = Stub { room: 2 }
+    let before = tw.output().len
+    match tw.flush_to(dyn io.Writer(&mut stub)) {
+        Ok(_) => fmt("flush: done?\n").write_to(w)?,
+        Err(e) => fmt("flush: {}; {} of {} bytes left\n", e, tw.output().len, before).write_to(w)?,
+    }
 
     // The first two frames whole (11 bytes), 3 bytes per read.
     var rr = Io.init(heap.page())
@@ -240,7 +278,41 @@ fn run(w: dyn io.Writer) !void {
             },
         }
     }
+    duplex(w)?
     errors(w)
+}
+
+// Each direction keeps its own cipher state: frames cross both ways, interleaved.
+fn duplex(w: dyn io.Writer) !void {
+    var a = Io.init(heap.page())
+    defer a.deinit()
+    var b = Io.init(heap.page())
+    defer b.deinit()
+    a.enable(Xor { key: 9 })?
+    b.enable(Xor { key: 9 })?
+    let words: [3][]u8 = ["one", "two", "three"]
+    fmt("duplex:").write_to(w)?
+    for x in words {
+        a.write_frame(x)?
+        let n = a.output().len
+        b.feed(a.output())?
+        a.consume_output(n)
+        show_frame(" b got", b.next(), w)?
+        b.write_frame(x)?
+        let m = b.output().len
+        a.feed(b.output())?
+        b.consume_output(m)
+        show_frame(" a got", a.next(), w)?
+    }
+    fmt("\n").write_to(w)
+}
+
+fn show_frame(what: []u8, r: pipe.Error!?[]u8, w: dyn io.Writer) !void {
+    match r {
+        Ok(Some(f)) => fmt("{} [{}]", what, f).write_to(w),
+        Ok(None) => fmt("{} none", what).write_to(w),
+        Err(e) => fmt("{} {}", what, e).write_to(w),
+    }
 }
 
 fn show(what: []u8, r: pipe.Error!?[]u8, w: dyn io.Writer) !void {

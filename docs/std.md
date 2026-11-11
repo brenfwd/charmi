@@ -984,6 +984,8 @@ frames.  Declare the stack once, as a struct whose `pub` fields are the layers; 
 it (decisions D-1840..D-1845):
 
 ```
+import std.collections.List
+import std.io
 import std.pipe
 import std.wire.*
 
@@ -1028,7 +1030,8 @@ never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
 and one output buffer.
 
-**Errors** name the layer and the frame: "framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)", "sum:
+**Errors** end the stream: after a framer error `next` returns the same error again; close the connection.
+They name the layer and the frame: "framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)", "sum:
 frame 1: invalid value 209", "framing: the stream ends inside frame 1 (4 bytes of it read)", "xor: cannot switch
 inside frame 0: switch between frames, after `next` returns one".  `e.fault()` gives the `Fault` (`layer()`,
 `frame`, `why`: a `Reject`).
@@ -1075,7 +1078,10 @@ pub const Sum = struct {
 }
 ```
 
-`pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  Still to come (D-1845): the
+`pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is always
+`pipe.Framed(proto, framing)` for now (a length prefix): a type of your own declaring `.Framer` is a compile error,
+and line- or delimiter-framed protocols (RESP, HTTP heads) and prefixes after a type byte (MQTT) wait for unit 6's
+framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.  Still to come (D-1845): the
 message level (`link.read(Packet)` with the std.wire codec, taps, translation), `pipe.Zlib` with a required
 `inflate_max`, ciphers over `crypto.Secret(N)`, AEAD records with owned nonces, `@audited`, line / datagram framers
 and protocol upgrades.
