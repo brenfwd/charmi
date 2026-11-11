@@ -100,6 +100,10 @@ same, so that the directives -- ``// expect-error: CODE at line N``,
 ``// <- CODE``, ``// expect-output:`` -- hold on a hit exactly as on a miss; one
 run case (the first, by name) is also built with ``-g`` each time.  Under
 ./ci.sh's shared ``XDG_CACHE_HOME`` it checks first build = second build.
+With ``--cache-twice`` every ``--cache-twice-remote N``-th case (default 16, by a
+stable hash of its name; 1 is all, 0 none) is also built by a writer and then by a
+reader of a ``file://`` remote in a temporary directory, each with an empty
+local cache, and the results must be the same (phase 12l, spec 8.7).
 ``--variants`` builds every run test once per semicolon-separated set of
 extra ``build`` flags (``"-O0;-O2;-Os;-O0 -g;-O2 -g"``); each build must
 print exactly the expected output, i.e. what the default ``-O0`` build
@@ -121,6 +125,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -1053,6 +1058,11 @@ class Options:
         # Variables added to each compiler run's environment (``--cache-twice``'s
         # third build: ``CHARMI_CACHE_ONLY=ast,check,obj``).
         self.compiler_env: dict[str, str] = {}
+        # ``--cache-twice``'s remote leg (phase 12l, D-2090): every Nth case
+        # (by a stable hash of its name; 0: none, 1: all) is also built by a
+        # writer and then by a reader of a ``file://`` remote, each with an
+        # empty local cache of its own; the results must be the same.
+        self.remote_every = REMOTE_EVERY
 
 
 class Result:
@@ -1095,6 +1105,10 @@ def compiler_env() -> dict[str, str]:
 
 
 COMPILER_ENV = compiler_env()
+
+# The default of ``--cache-twice-remote``: one case in 16 (the leg is two
+# cold builds, so every case would double the stage's time).
+REMOTE_EVERY = 16
 
 
 def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str,
@@ -1278,9 +1292,12 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     third_opts.compiler_env = dict(opts.compiler_env)
     third_opts.compiler_env["CHARMI_CACHE_ONLY"] = "ast,check,obj"
     third, third_more = run_case_once(case, third_opts)
-    for a, b, what in ((first, second, "second build"), (first_more, second_more, "second build (variants)"),
-                       (first, third, "third build (front end again, object from `obj`)"),
-                       (first_more, third_more, "third build (variants, object from `obj`)")):
+    legs = [(first, second, "second build"), (first_more, second_more, "second build (variants)"),
+            (first, third, "third build (front end again, object from `obj`)"),
+            (first_more, third_more, "third build (variants, object from `obj`)")]
+    if remote_leg_selected(case, opts):
+        legs += remote_leg(case, opts, first, first_more)
+    for a, b, what in legs:
         if a is None or b is None:
             continue
         if a.status != b.status or same_tmp(a.detail) != same_tmp(b.detail):
@@ -1288,6 +1305,32 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
                       f"first: {a.status}\n{a.detail}\nlater: {b.status}\n{b.detail}")
             return Result(case, FAIL, detail), first_more
     return first, first_more
+
+
+def remote_leg_selected(case: TestCase, opts: Options) -> bool:
+    """Whether ``case`` also takes the remote leg: every ``opts.remote_every``-th case by a stable hash."""
+    return opts.remote_every > 0 and zlib.crc32(case.name.encode("utf-8")) % opts.remote_every == 0
+
+
+def remote_leg(case: TestCase, opts: Options, first: Result, first_more: Result | None) -> list:
+    """The remote leg of ``--cache-twice`` (phase 12l): a writer, then a reader, of a ``file://`` remote in a
+    temporary directory, each with its own empty local cache; their results join the comparison with the first
+    build's (a remote hit is byte for byte a local compile: spec 8.7, D-440)."""
+    out = []
+    with tempfile.TemporaryDirectory(prefix="charmi-remote-leg-") as d:
+        remote = os.path.join(d, "remote")
+        os.mkdir(remote)
+        for who, write in (("writer", True), ("reader", False)):
+            leg = copy.copy(opts)
+            leg.compiler_env = dict(opts.compiler_env)
+            leg.compiler_env["XDG_CACHE_HOME"] = os.path.join(d, "xdg-" + who)
+            leg.compiler_env["CHARMI_REMOTE_CACHE"] = "file://" + remote
+            leg.compiler_env["CHARMI_REMOTE_CACHE_WRITE"] = "1" if write else "0"
+            leg.compiler_env.pop("CHARMI_CACHE_ONLY", None)
+            got, got_more = run_case_once(case, leg)
+            out.append((first, got, f"remote {who} build (file:// remote, empty local cache)"))
+            out.append((first_more, got_more, f"remote {who} build (variants)"))
+    return out
 
 
 def same_tmp(text: str) -> str:
@@ -2361,6 +2404,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="judge every case three times (the second build from the build cache, the third with the "
                          "checkers' results from its `check` namespace, phase 7c) and fail if the results differ; "
                          "at -O0, plus one run case also built with -g")
+    ap.add_argument("--cache-twice-remote", type=int, default=REMOTE_EVERY, metavar="N",
+                    help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
+                         "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "
+                         f"(default {REMOTE_EVERY})")
     ap.add_argument("--no-fork", action="store_true",
                     help="start a compiler process per compile instead of forking it from a compile server "
                          "(also CHARMI_NO_FORKSERVER=1)")
@@ -2426,6 +2473,7 @@ def main(argv: list[str]) -> int:
     cases = select(discover(TESTS_DIR), args.filters)
     if args.cache_twice:
         opts.cache_twice = True
+        opts.remote_every = max(args.cache_twice_remote, 0)
         for c in cases:
             if c.kind == "run" and not c.multi:
                 opts.cache_twice_debug = c.name

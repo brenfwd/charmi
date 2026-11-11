@@ -27,6 +27,7 @@
 import std.collections.List
 import std.env.Env
 import std.fs.File
+import std.fs.OpenOptions
 import std.heap
 import std.mem
 import std.process
@@ -93,13 +94,17 @@ pub const Settings = struct {
     pub write: bool,
     /// `--no-remote-cache`, or not a command's compile.
     pub off: bool,
+    /// Made once when the command starts (the clock's nanoseconds): with
+    /// the pid it names the command in `remote-state`, so a later command
+    /// that reuses the pid does not inherit the first's failure count.
+    pub nonce: u64,
 }
 
 /// No remote.
-pub fn none() Settings { Settings { manifest_url: "", write: false, off: true } }
+pub fn none() Settings { Settings { manifest_url: "", write: false, off: true, nonce: 0 } }
 
 /// The environment's settings alone (no flags, no manifest).
-pub fn from_env() Settings { Settings { manifest_url: "", write: false, off: false } }
+pub fn from_env() Settings { Settings { manifest_url: "", write: false, off: false, nonce: 0 } }
 
 /// The remote's URL (empty: none, `--no-remote-cache` or
 /// `CHARMI_NO_REMOTE_CACHE=1`): `CHARMI_REMOTE_CACHE`, else `[cache] remote`.
@@ -373,13 +378,20 @@ fn state_path(root: []u8, out: &mut List(u8)) bool { put(out, root) and put(out,
 /// The counts of the command `remote-state` was last written by, and its
 /// pid (0: none).
 pub fn last_counts(env: &Env, root: []u8) (i64, [5]u64) {
+    let (pid, _, c) = read_state(env, root)
+    (pid, c)
+}
+
+// `remote-state`: the pid, the command's nonce and its counts (zeros and
+// pid 0 when there is no file).  The line is `PID COUNTS... NONCE`.
+fn read_state(env: &Env, root: []u8) (i64, u64, [5]u64) {
     var counts: [5]u64 = [0u64] ** 5
     var p = List(u8).init(env.allocator())
     defer p.deinit()
     var text = List(u8).init(env.allocator())
     defer text.deinit()
     if not state_path(root, &mut p) or env.fs().read_into(p.as_slice(), &mut text).is_err() {
-        return (0, counts)
+        return (0, 0, counts)
     }
     let t = text.as_slice()
     let (pid, lp) = number_max(t, 19)
@@ -391,21 +403,29 @@ pub fn last_counts(env: &Env, root: []u8) (i64, [5]u64) {
         at = at +% 1 +% len
         k = k +% 1
     }
-    (i64.try_from(pid) ?? 0, counts)
+    var nonce: u64 = 0
+    if byte(t, at) == 32 {
+        let (n, _) = number_max(t.slice(at +% 1, t.len) ?? "", 19)
+        nonce = n
+    }
+    (i64.try_from(pid) ?? 0, nonce, counts)
 }
 
-// This command's counts (zeros when the file is another command's).
-fn counts(env: &Env, root: []u8) [5]u64 {
-    let (pid, c) = last_counts(env, root)
-    if pid != sys.pid() as i64 { return [0u64] ** 5 }
+// This command's counts (zeros when the file is another command's: another
+// pid, or the same pid of an earlier command, which has another nonce).
+fn counts(env: &Env, s: &Settings, root: []u8) [5]u64 {
+    let (pid, nonce, c) = read_state(env, root)
+    if pid != sys.pid() as i64 or nonce != s.nonce { return [0u64] ** 5 }
     c
 }
 
-fn failures(env: &Env, root: []u8) u64 { counts(env, root)[Count.Failures as usize] }
+fn failures(env: &Env, s: &Settings, root: []u8) u64 {
+    counts(env, s, root)[Count.Failures as usize]
+}
 
 // Adds `by` to count `which` of this command; the new value.
-fn bump(env: &Env, root: []u8, which: Count, by: u64) u64 {
-    var c = counts(env, root)
+fn bump(env: &Env, s: &Settings, root: []u8, which: Count, by: u64) u64 {
+    var c = counts(env, s, root)
     let i = which as usize
     c[i] = c[i] +% by
     var p = List(u8).init(env.allocator())
@@ -417,6 +437,8 @@ fn bump(env: &Env, root: []u8, which: Count, by: u64) u64 {
         let _ = put(&mut text, " ")
         let _ = pyfmt.fmt_i64(&mut text, i64.try_from(n) ?? 0, 10, false, 0, false)
     }
+    let _ = put(&mut text, " ")
+    let _ = pyfmt.fmt_i64(&mut text, i64.try_from(s.nonce) ?? 0, 10, false, 0, false)
     let _ = put(&mut text, "\n")
     if state_path(root, &mut p) {
         match File.create(env.fs(), p.as_slice()) {
@@ -432,14 +454,16 @@ fn bump(env: &Env, root: []u8, which: Count, by: u64) u64 {
 }
 
 // Counts one more failure of this command; the count.
-fn count_failure(env: &Env, root: []u8) u64 { bump(env, root, Count.Failures, 1) }
+fn count_failure(env: &Env, s: &Settings, root: []u8) u64 {
+    bump(env, s, root, Count.Failures, 1)
+}
 
 // A failure: the first of the command prints the one warning.  A remote
 // that cannot be reached at all (`down`: no connection, a timeout, a failed
 // TLS handshake, a missing directory) is off at once, so an unreachable
 // remote costs one connect timeout per command, not two.
-fn note_failure(env: &Env, root: []u8, u: []u8, reason: []u8, down: bool) void {
-    let n = bump(env, root, Count.Failures, if down { FAILURES_OFF } else { 1 })
+fn note_failure(env: &Env, s: &Settings, root: []u8, u: []u8, reason: []u8, down: bool) void {
+    let n = bump(env, s, root, Count.Failures, if down { FAILURES_OFF } else { 1 })
     if n != (if down { FAILURES_OFF } else { 1 }) { return }
     let help = if mem.starts_with(u8, reason, "HTTP 401") or
         mem.starts_with(u8, reason, "HTTP 403") {
@@ -465,7 +489,7 @@ fn note_failure(env: &Env, root: []u8, u: []u8, reason: []u8, down: bool) void {
 // turned off for this command.
 fn live(env: &Env, s: &Settings, root: []u8) []u8 {
     let u = url(env, s)
-    if u.len == 0 or failures(env, root) >= FAILURES_OFF { return "" }
+    if u.len == 0 or failures(env, s, root) >= FAILURES_OFF { return "" }
     var why = List(u8).init(env.allocator())
     defer why.deinit()
     if not validate(env, s, &mut why) { return "" }
@@ -480,6 +504,85 @@ fn entry_url(u: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
         base = base.slice(0, base.len -% 1) ?? base
     }
     line(out, &[base, "/", ns, "/", key])
+}
+
+/// This command's counts (Failures, Hits, Misses, BytesDown, BytesUp).
+pub fn command_counts(env: &Env, s: &Settings, root: []u8) [5]u64 { counts(env, s, root) }
+
+// ---------------------------------------------------------------------------
+// `<cache root>/remote-hits`: what `charmi cache verify` rebuilds.  Text,
+// one line each: `cmd TAB CWD TAB ARG TAB ARG...` starts a command (its
+// directory and its arguments, which verify runs again; empty for a command
+// that is not a `build` or `check`, or whose words hold a tab or newline),
+// `hit TAB NS TAB KEY` is an entry it fetched.  The file is thrown away
+// when it passes `HITS_MAX` bytes at the start of a command: it is a sample
+// of the recent hits, not a history.
+
+/// The name of the log below the cache root.
+pub const HITS_FILE: []u8 = "/remote-hits"
+const HITS_MAX: u64 = 262144
+
+/// Whether `words` (a command's arguments) are rebuilt by verify.
+fn verifiable(env: &Env) bool {
+    let a = env.args()
+    let c = a.get(1) ?? return false
+    if c != "build" and c != "check" { return false }
+    var k: usize = 1
+    while k < a.len() {
+        let w = a.get(k) ?? return false
+        if mem.index_of(u8, w, 9).is_some() or mem.index_of(u8, w, 10).is_some() { return false }
+        k = k +% 1
+    }
+    true
+}
+
+fn append_to(env: &Env, root: []u8, text: []u8, fresh: bool) void {
+    var p = List(u8).init(env.allocator())
+    defer p.deinit()
+    if not (put(&mut p, root) and put(&mut p, HITS_FILE)) { return }
+    if fresh {
+        match env.fs().stat(p.as_slice()) {
+            Ok(m) => { if m.size() > HITS_MAX { let _ = env.fs().remove_file(p.as_slice()) } },
+            Err(_) => {},
+        }
+    }
+    var o = OpenOptions.new()
+    o.append = true
+    o.create = true
+    o.mode = 384
+    match File.open_with(env.fs(), p.as_slice(), o) {
+        Ok(f) => {
+            var g = f
+            let _ = g.write_all(text)
+            let _ = g.close()
+        },
+        Err(_) => {},
+    }
+}
+
+fn record_hit(env: &Env, root: []u8, ns: []u8, key: []u8, first: bool) void {
+    var text = List(u8).init(env.allocator())
+    defer text.deinit()
+    if first {
+        let _ = put(&mut text, "cmd\t")
+        if verifiable(env) {
+            var cwd = List(u8).init(env.allocator())
+            defer cwd.deinit()
+            if sys.cwd_into(&mut cwd) {
+                let _ = put(&mut text, cwd.as_slice())
+                let a = env.args()
+                var k: usize = 1
+                while k < a.len() {
+                    let _ = put(&mut text, "\t")
+                    let _ = put(&mut text, a.get(k) ?? "")
+                    k = k +% 1
+                }
+            }
+        }
+        let _ = put(&mut text, "\n")
+    }
+    let _ = line(&mut text, &["hit\t", ns, "\t", key, "\n"])
+    append_to(env, root, text.as_slice(), first)
 }
 
 /// What the remote said for an entry (`Down`: it could not be reached).
@@ -509,12 +612,13 @@ pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut
         fetch_http(env, where.as_slice(), out, &mut why)
     }
     match got {
-        Got.Fail => note_failure(env, root, u, why.as_slice(), false),
-        Got.Down => note_failure(env, root, u, why.as_slice(), true),
-        Got.Miss => { let _ = bump(env, root, Count.Misses, 1) },
+        Got.Fail => note_failure(env, s, root, u, why.as_slice(), false),
+        Got.Down => note_failure(env, s, root, u, why.as_slice(), true),
+        Got.Miss => { let _ = bump(env, s, root, Count.Misses, 1) },
         Got.Hit => {
-            let _ = bump(env, root, Count.Hits, 1)
-            let _ = bump(env, root, Count.BytesDown, out.len() as u64)
+            let n = bump(env, s, root, Count.Hits, 1)
+            record_hit(env, root, ns, key, n == 1)
+            let _ = bump(env, s, root, Count.BytesDown, out.len() as u64)
         },
     }
     if got != Got.Hit { out.clear() }
@@ -731,8 +835,8 @@ pub fn upload(
         put_http(env, where.as_slice(), local, &mut why)
     }
     match got {
-        Got.Hit => { let _ = bump(env, root, Count.BytesUp, (a.len +% b.len) as u64) },
-        _ => note_failure(env, root, u, why.as_slice(), got == Got.Down),
+        Got.Hit => { let _ = bump(env, s, root, Count.BytesUp, (a.len +% b.len) as u64) },
+        _ => note_failure(env, s, root, u, why.as_slice(), got == Got.Down),
     }
 }
 
@@ -800,7 +904,7 @@ fn put_http(env: &Env, where: []u8, local: []u8, why: &mut List(u8)) Got {
 /// A remote entry that is not what its name says (wrong header, key or
 /// content hash): a failure, and the command's one warning naming it.
 pub fn bad_entry(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8) void {
-    if count_failure(env, root) != 1 { return }
+    if count_failure(env, s, root) != 1 { return }
     var msg = List(u8).init(env.allocator())
     defer msg.deinit()
     let _ = put(&mut msg, "warning: remote cache ")
