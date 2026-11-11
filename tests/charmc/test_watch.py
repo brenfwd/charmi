@@ -78,17 +78,34 @@ class Watcher:
             if line == "<eof>":
                 raise AssertionError(f"watch exited before {text!r}; saw {self.seen}")
 
-    def quiet_for(self, seconds: float) -> list[str]:
-        """The lines that arrive within `seconds`."""
-        got: list[str] = []
-        end = time.monotonic() + seconds
-        while (left := end - time.monotonic()) > 0:
+    def wait_until(self, cond) -> None:
+        """Until `cond()` holds (a file appearing: nothing on stderr marks it).  Fails if the watch
+        finishes a run or exits meanwhile (the program did not build or died); a hang is stopped
+        by TIMEOUT."""
+        end = time.monotonic() + TIMEOUT
+        while not cond():
+            if time.monotonic() > end:
+                raise AssertionError(f"hung waiting for a file; saw {self.seen}")
             try:
-                got.append(self.lines.get(timeout=left))
+                line = self.lines.get(timeout=0.05)
             except queue.Empty:
-                break
-        self.seen.extend(got)
-        return got
+                continue
+            self.seen.append(line)
+            if line in (WAITING, "<eof>"):
+                raise AssertionError(f"watch ended its run before the program started; saw {self.seen}")
+
+    def runs(self) -> int:
+        """How many runs have started (the `[Running ...]` lines seen so far)."""
+        return sum(1 for line in self.seen if line.startswith("[Running "))
+
+    def sentinel_run(self, test: "WatchTest") -> None:
+        """Saves a watched file and waits for its run to end.  Used after writes that must start no run
+        of their own: exactly one more run is reported, so the earlier writes started none, and no
+        quiet window is waited for."""
+        before = self.runs()
+        test.write("src/sentinel.charmi", f"pub fn sentinel{before}() u32 {{ 1 }}\n")
+        self.wait_for(WAITING, 10)
+        test.assertEqual(self.runs(), before + 1, self.seen)
 
     def stop(self) -> None:
         if self.proc.poll() is None:
@@ -153,7 +170,7 @@ class WatchTest(unittest.TestCase):
         for rel in ("src/main.charmi~", "src/.#main.charmi", "src/.main.charmi.swp", "src/main.charmi.swp",
                     "target/dev/app", ".git/index", "src/4913"):
             self.write(rel, "x")
-        self.assertEqual(w.quiet_for(1.0), [])
+        w.sentinel_run(self)
 
     def test_gitignored_files_start_no_run(self) -> None:
         # Unit 1's backlog: the root's .gitignore is honoured (a program writing logs under the
@@ -163,9 +180,10 @@ class WatchTest(unittest.TestCase):
         w.wait_for(WAITING)
         for rel in ("server.log", "src/x.log", "data/db"):
             self.write(rel, "x")
-        self.assertEqual(w.quiet_for(1.0), [])
+        w.sentinel_run(self)
         self.write("src/data", "not ignored: /data/ is a directory at the root")
         w.wait_for(WAITING, 10)
+        self.assertEqual(w.runs(), 3, w.seen)
 
     def test_rename_save_and_new_directory(self) -> None:
         w = self.watch("fmt", "--check")
@@ -185,9 +203,11 @@ class WatchTest(unittest.TestCase):
         for i in range(100):
             self.write("src/main.charmi", MAIN + f"// save {i}\n")
         w.wait_for(WAITING, 10)
-        w.quiet_for(1.5)
+        # No fixed quiet window: the sentinel save must start exactly one more run, so the burst made
+        # one (a straggler run of the burst would show as a third).
+        w.sentinel_run(self)
         runs = [line for line in w.seen[start:] if line.startswith("[Running ")]
-        self.assertEqual(runs, ["[Running charmi fmt --check]"], w.seen)
+        self.assertEqual(runs, ["[Running charmi fmt --check]"] * 2, w.seen)
 
     def test_removed_package_ends_the_watch(self) -> None:
         w = self.watch("fmt", "--check")
@@ -207,28 +227,21 @@ class WatchTest(unittest.TestCase):
                 "    loop { env.clock().sleep(Duration.from_millis(50)) }\n}\n")
         self.write("src/main.charmi", prog)
         w = self.watch("run")
-        end = time.monotonic() + TIMEOUT
-        while not os.path.exists(pidfile) and time.monotonic() < end:
-            # A finished run here means the program did not build.
-            self.assertNotIn(WAITING, w.quiet_for(0.05))
-        self.assertTrue(os.path.exists(pidfile), w.seen)
+        w.wait_until(lambda: os.path.exists(pidfile))
         progs = self.programs()
         self.assertEqual(len(progs), 1, progs)
         os.remove(pidfile)
         self.write("src/main.charmi", prog + "// edited\n")
         w.wait_for("Files changed: restarting", 10)
         # The old program is stopped and a new one started.
-        end = time.monotonic() + TIMEOUT
-        while not os.path.exists(pidfile) and time.monotonic() < end:
-            self.assertNotIn(WAITING, w.quiet_for(0.05))
-        self.assertTrue(os.path.exists(pidfile), w.seen)
+        w.wait_until(lambda: os.path.exists(pidfile))
         now = self.programs()
         self.assertNotIn(progs[0], now)
         self.assertEqual(len(now), 1, now)
         # Ctrl-C (SIGINT to the group) ends the watch and the program.
         w.stop()
-        time.sleep(0.5)
-        self.assertEqual(self.programs(), [])
+        while self.programs():  # ends when the program is gone (a hang is stopped by the stage's timeout)
+            time.sleep(0.02)
 
     def programs(self) -> list[int]:
         """The pids of the running executables of this test's watch (`charmi run` starts a copy in a temporary
