@@ -102,6 +102,9 @@ pub const Reject = enum {
     /// The layer's nonce sequence is used up (2^64 - 1 frames under one key):
     /// the stream needs a new key; a nonce never wraps.
     NonceExhausted,
+    /// A frame body that contains the framer's own terminator (at byte
+    /// `at`): written as it is, the reader would cut it in two.
+    Delimiter(u64),
     @from(mem.AllocError) OutOfMemory,
 }
 
@@ -217,6 +220,10 @@ fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
         Reject.NonceExhausted => fmt(
             "the nonce sequence is used up: no more frames under this key (switch to a new key)",
         ).write_to(w),
+        Reject.Delimiter(at) => fmt(
+            "the frame body contains the terminator at byte {}: it would be cut in two",
+            at,
+        ).write_to(w),
         Reject.OutOfMemory => fmt("out of memory").write_to(w),
     }
 }
@@ -311,6 +318,197 @@ pub fn Codec(comptime proto: wire.Protocol) type {
 
         pub fn init() Self { Self {} }
     }
+}
+
+// -- scanning framers (phase 11y unit 6, D-2192) -----------------------------------
+//
+// A framer that finds frame boundaries by looking at the bytes instead of reading a
+// length prefix.  It declares `SCAN = true`, the static fns `scan(data, max)` and
+// `check(body, max)`, `TERMINATOR` (the bytes written after a body) and `DGRAM`, and,
+// like `Framed`, `PROTO`, `FRAMING` (only `max` is read) and `PREFIX_MAX` (the longest
+// run of bytes around a body: `TERMINATOR.len`, 4 for datagrams).  Such a framer is the
+// stack's first layer: finding a boundary needs the bytes as the transport sent them.
+
+/// Where the next frame is at the front of the read-ahead: `head` bytes of
+/// framing, `body` bytes of frame, `tail` bytes of framing.
+pub const Found = struct {
+    pub head: usize,
+    pub body: usize,
+    pub tail: usize,
+}
+
+/// How many bytes the internal record of a datagram starts with (its length,
+/// little endian).
+pub const DGRAM_HEAD: usize = 4
+
+const SCAN_PROTO = wire.Protocol {
+    endian: .Big,
+    varint: wire.VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 65535,
+}
+
+fn scan_framing(comptime max: usize) wire.Framing {
+    wire.Framing { prefix: .Varint, max_bytes: Some(5), min: 0, max: max }
+}
+
+// The first place `needle` is in `data`.
+fn find(data: []u8, needle: []u8) ?usize {
+    if needle.len == 0 or data.len < needle.len { return None }
+    let last = data.len -% needle.len
+    var i: usize = 0
+    while i <= last {
+        let w = data.slice(i, i +% needle.len) ?? return None
+        if w == needle { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+// `data[i]`, 0 past the end.
+fn byte_at(data: []u8, i: usize) u8 {
+    match data.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+// `scan` for a delimiter: the bytes before the first `delim`, at most `max`.
+fn scan_delim(data: []u8, delim: []u8, max: usize) Reject!?Found {
+    match find(data, delim) {
+        Some(i) => {
+            if i > max { return Err(too_large(i, max)) }
+            Ok(Some(Found { head: 0, body: i, tail: delim.len }))
+        },
+        None => {
+            // No terminator in the first `max + delim.len` bytes: the body is over `max`.
+            if data.len >= max +% delim.len { return Err(too_large(data.len, max)) }
+            Ok(None)
+        },
+    }
+}
+
+// `check` for a delimiter: a body within `max` that does not hold `delim`.
+fn check_delim(body: []u8, delim: []u8, max: usize) Reject!void {
+    if body.len > max { return Err(too_large(body.len, max)) }
+    match find(body, delim) {
+        Some(i) => Err(Reject.Delimiter(i as u64)),
+        None => Ok(),
+    }
+}
+
+/// Frames end with the bytes `delim` (a zero-byte-terminated record
+/// `Delimited("\0", 4096)`, a blank-line-terminated block): the frame is what
+/// comes before it, at most `max` bytes (`Error.Layer` with `TooLarge` when the
+/// delimiter does not come within `max`), and writing a body that holds the
+/// delimiter is `Reject.Delimiter`.  No byte layer may sit below it.
+pub fn Delimited(comptime delim: []u8, comptime max: usize) type {
+    comptime if delim.len == 0 {
+        @compile_error("`pipe.Delimited` needs a delimiter of at least one byte")
+    }
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "delimited"
+        pub const SCAN: bool = true
+        pub const DGRAM: bool = false
+        pub const TERMINATOR: []u8 = delim
+        pub const PROTO: wire.Protocol = SCAN_PROTO
+        pub const FRAMING: wire.Framing = scan_framing(max)
+        pub const PREFIX_MAX: usize = delim.len
+
+        pub fn init() Self { Self {} }
+
+        pub fn scan(data: []u8, limit: usize) Reject!?Found { scan_delim(data, delim, limit) }
+
+        pub fn check(body: []u8, limit: usize) Reject!void { check_delim(body, delim, limit) }
+    }
+}
+
+/// Text lines: a frame ends at `\n`; a `\r` just before it is not part of
+/// the frame (so `\n` and `\r\n` both end a line); a frame is written with
+/// `\r\n`.  At most `max` bytes per line.  Writing a body with a `\n` in it, or
+/// ending in `\r`, is `Reject.Delimiter`.  No byte layer may sit below it.
+pub fn Lines(comptime max: usize) type {
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "lines"
+        pub const SCAN: bool = true
+        pub const DGRAM: bool = false
+        pub const TERMINATOR: []u8 = "\r\n"
+        pub const PROTO: wire.Protocol = SCAN_PROTO
+        pub const FRAMING: wire.Framing = scan_framing(max)
+        pub const PREFIX_MAX: usize = 2
+
+        pub fn init() Self { Self {} }
+
+        pub fn scan(data: []u8, limit: usize) Reject!?Found {
+            let lf = match find(data, "\n") {
+                Some(i) => i,
+                None => {
+                    // No LF in the first `max + 2` bytes (the line, its CR and its LF): over `max`.
+                    if data.len >= limit +% 2 { return Err(too_large(data.len, limit)) }
+                    return Ok(None)
+                },
+            }
+            let cr = lf > 0 and byte_at(data, lf -% 1) == 13
+            let body = if cr { lf -% 1 } else { lf }
+            if body > limit { return Err(too_large(body, limit)) }
+            Ok(Some(Found { head: 0, body: body, tail: lf +% 1 -% body }))
+        }
+
+        pub fn check(body: []u8, limit: usize) Reject!void {
+            check_delim(body, "\n", limit)?
+            if body.len > 0 and byte_at(body, body.len -% 1) == 13 {
+                return Err(Reject.Delimiter((body.len -% 1) as u64))
+            }
+            Ok()
+        }
+    }
+}
+
+/// Each datagram of the transport is one frame (UDP, a message queue): the stack
+/// takes them with `feed_datagram` and hands the encoded ones out with
+/// `next_datagram`, at most `max` bytes each; the rest of the layers are the
+/// same as over a stream.  No byte layer may sit below it.  (Inside the
+/// read-ahead a datagram is kept with a 4-byte length, `DGRAM_HEAD`.)
+pub fn Datagrams(comptime max: usize) type {
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "datagrams"
+        pub const SCAN: bool = true
+        pub const DGRAM: bool = true
+        pub const TERMINATOR: []u8 = ""
+        pub const PROTO: wire.Protocol = SCAN_PROTO
+        pub const FRAMING: wire.Framing = scan_framing(max)
+        pub const PREFIX_MAX: usize = DGRAM_HEAD
+
+        pub fn init() Self { Self {} }
+
+        pub fn scan(data: []u8, limit: usize) Reject!?Found {
+            if data.len < DGRAM_HEAD { return Ok(None) }
+            let n = record_len(data)
+            if n > limit { return Err(too_large(n, limit)) }
+            if data.len < DGRAM_HEAD +% n { return Ok(None) }
+            Ok(Some(Found { head: DGRAM_HEAD, body: n, tail: 0 }))
+        }
+
+        pub fn check(body: []u8, limit: usize) Reject!void {
+            if body.len > limit { return Err(too_large(body.len, limit)) }
+            Ok()
+        }
+    }
+}
+
+// The length a datagram record starts with.
+fn record_len(data: []u8) usize {
+    var n: usize = 0
+    var k: usize = DGRAM_HEAD
+    while k > 0 {
+        k = k -% 1
+        n = (n << 8) | ((*(data.get(k) ?? break)) as usize)
+    }
+    n
 }
 
 fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Framing) usize {
@@ -863,7 +1061,7 @@ fn check_layer(comptime T: type) void {
     } else if is_level(T, Level.Framer) and not T.has("FRAMING") {
         @compile_error(
             text.fmt(
-                "`{}` declares itself a framer, but a framer is `pipe.Framed(proto, framing)` for now: other framers (lines, delimiters, datagrams, a user framer) are a later unit (D-1844)",
+                "`{}` declares itself a framer, but a framer is `pipe.Framed(proto, framing)`, `pipe.Lines(max)`, `pipe.Delimited(delim, max)` or `pipe.Datagrams(max)`: a framer of your own declares `FRAMING` (and `SCAN` with `scan` / `check` / `TERMINATOR` / `DGRAM`, see std/pipe.charmi \"scanning framers\")",
                 T,
             ),
         )
@@ -884,6 +1082,15 @@ fn level_name(comptime l: Level) []u8 {
 // `check_layer` reports).
 fn is_level(comptime T: type, comptime l: Level) bool {
     comptime if T.has("LEVEL") { comptime T.LEVEL == l } else { false }
+}
+
+// True when `T` is a scanning framer (`Lines`, `Delimited`, `Datagrams`).
+fn is_scan(comptime T: type) bool {
+    comptime if T.has("SCAN") { comptime T.SCAN } else { false }
+}
+
+fn is_dgram(comptime T: type) bool {
+    comptime if T.has("DGRAM") { comptime T.DGRAM } else { false }
 }
 
 // True when `T` is a codec (a message layer that turns frames into messages).
@@ -948,6 +1155,18 @@ fn check_stack(comptime L: type) usize {
     comptime if framer_from(L, 0) >= L.fields.len {
         @compile_error(
             "the stack has no framer: add `pipe.Framed(proto, framing)` after the byte layers",
+        )
+    }
+    comptime if is_scan(L.fields[framer_from(L, 0)].ty) and framer_from(L, 0) > 0 {
+        @compile_error(
+            text.fmt(
+                "the framer `{}` (`{}`) finds frame boundaries in the bytes the transport sent, so no byte layer (`{}`) may sit below it: frame by length (`pipe.Framed`) to put a byte layer below, or protect each frame with a frame layer (AEAD records)",
+                (
+                    L.fields[framer_from(L, 0)].name,
+                    L.fields[framer_from(L, 0)].ty,
+                    L.fields[0].name,
+                ),
+            ),
         )
     }
     comptime check_levels(L, 0, framer_from(L, 0))
@@ -1142,6 +1361,10 @@ pub fn Stack(comptime L: type) type {
     // The read-ahead bound: one whole frame with its prefix, plus one read.
     let PREFIX_MAX = comptime prefix_max_of(L.fields[check_stack(L)].ty)
     let BUFFER_MAX = comptime FRAMING.max + PREFIX_MAX + READ_CHUNK
+    // `Lines` / `Delimited` / `Datagrams`: boundaries found by scanning the bytes.
+    let SCANNING = comptime is_scan(L.fields[check_stack(L)].ty)
+    let DGRAM = comptime is_dgram(L.fields[check_stack(L)].ty)
+    let SCAN_FRAMER = comptime L.fields[check_stack(L)].ty
     struct {
         /// The layers decoding what is read, lowest first (their state: keys,
         /// counters).  A duplex connection runs each layer twice, one state
@@ -1159,6 +1382,12 @@ pub fn Stack(comptime L: type) type {
         frame: wire.Out,
         // Encoded bytes for the transport.
         out: wire.Out,
+        // Datagram stacks: the length of each encoded datagram in `out` not yet
+        // taken (from `dgram_head`), and the bytes of the datagram `next_datagram`
+        // handed out last (dropped by the next call).
+        dgrams: List(usize),
+        dgram_head: usize,
+        taken: usize,
         frames_in: u64,
         frames_out: u64,
         // Stream bytes dropped from the front of the read-ahead and of the
@@ -1205,6 +1434,9 @@ pub fn Stack(comptime L: type) type {
                 clear: 0,
                 frame: wire.Out.init(alloc),
                 out: wire.Out.init(alloc),
+                dgrams: List(usize).init(alloc),
+                dgram_head: 0,
+                taken: 0,
                 frames_in: 0,
                 frames_out: 0,
                 dropped_in: 0,
@@ -1224,6 +1456,9 @@ pub fn Stack(comptime L: type) type {
                 clear,
                 frame,
                 out,
+                dgrams,
+                dgram_head: _,
+                taken: _,
                 frames_in,
                 frames_out,
                 dropped_in,
@@ -1235,6 +1470,7 @@ pub fn Stack(comptime L: type) type {
             raw.deinit()
             frame.deinit()
             out.deinit()
+            dgrams.deinit()
             var r = reading
             var w = writing
             clear_switches(L, &mut r, alloc)
@@ -1247,27 +1483,91 @@ pub fn Stack(comptime L: type) type {
         /// run lazily in `next`).  `Buffered` past `BUFFER_MAX` (nothing
         /// appended).
         pub fn feed(self: &mut Self, bytes: []u8) Error!void {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack is fed one datagram at a time: use `feed_datagram` (a stream `feed` would lose the boundaries)",
+                )
+            }
+            self.make_room(bytes.len)?
+            self.raw.extend_from_slice(bytes)?
+            Ok()
+        }
+
+        // `Buffered` unless `extra` more bytes fit the read-ahead bound.
+        fn make_room(self: &mut Self, extra: usize) Error!void {
             self.compact()
             let held = self.raw.len() -% self.pos
-            if held +% bytes.len > BUFFER_MAX {
+            if held +% extra > BUFFER_MAX {
                 return Err(
                     Error.Buffered(
-                        fault(
-                            FRAMER_NAME,
-                            self.frames_in,
-                            too_large(held +% bytes.len, BUFFER_MAX),
-                        ),
+                        fault(FRAMER_NAME, self.frames_in, too_large(held +% extra, BUFFER_MAX)),
                     ),
                 )
             }
+            Ok()
+        }
+
+        /// Takes one datagram from the transport (a `pipe.Datagrams` stack):
+        /// it is one frame for `next` / `read`.  A datagram over the framer's
+        /// `max` is `Error.Layer` (`TooLarge`) and nothing is kept; `Buffered`
+        /// when the datagrams already held leave no room.
+        pub fn feed_datagram(self: &mut Self, bytes: []u8) Error!void {
+            comptime if not DGRAM {
+                @compile_error(
+                    "`feed_datagram` takes a datagram: the stack's framer must be `pipe.Datagrams(max)` (a stream stack is fed with `feed`)",
+                )
+            }
+            if bytes.len > FRAMING.max {
+                return Err(
+                    Error.Layer(
+                        fault(FRAMER_NAME, self.frames_in, too_large(bytes.len, FRAMING.max)),
+                    ),
+                )
+            }
+            self.make_room(DGRAM_HEAD +% bytes.len)?
+            var k: usize = 0
+            while k < DGRAM_HEAD {
+                let shift = (k * 8).truncate(u32)
+                self.raw.push(((bytes.len >> shift) & 255).truncate(u8))?
+                k = k +% 1
+            }
             self.raw.extend_from_slice(bytes)?
             Ok()
+        }
+
+        /// The next encoded datagram (a `pipe.Datagrams` stack), or None when
+        /// every frame written has been taken: send it with the transport's
+        /// datagram call.  The view lives until the next call on the stack.
+        pub fn next_datagram(self: &mut Self) ?[]u8 {
+            comptime if not DGRAM {
+                @compile_error(
+                    "`next_datagram` hands out datagrams: the stack's framer must be `pipe.Datagrams(max)` (a stream stack has `output`)",
+                )
+            }
+            if self.taken > 0 {
+                let n = self.taken
+                self.taken = 0
+                self.consume_output(n)
+            }
+            let n = *(self.dgrams.get(self.dgram_head) ?? return None)
+            self.dgram_head = self.dgram_head +% 1
+            if self.dgram_head >= self.dgrams.len() {
+                self.dgrams.clear()
+                self.dgram_head = 0
+            }
+            self.taken = n
+            self.out.as_slice().slice(0, n)
         }
 
         /// Reads once from `r` into the read-ahead (at most `READ_CHUNK`
         /// bytes, and never past `BUFFER_MAX`); returns how many (0: the end
         /// of the stream).
         pub fn fill(self: &mut Self, r: dyn io.Reader) Error!usize {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack is fed one datagram at a time with `feed_datagram`: `fill` reads a byte stream",
+                )
+            }
             self.compact()
             let len = self.raw.len()
             let room = BUFFER_MAX -% (len -% self.pos)
@@ -1329,6 +1629,9 @@ pub fn Stack(comptime L: type) type {
         // layers (another field).
         fn cut(self: &mut Self) Error!?Cut {
             self.compact()
+            comptime if SCANNING {
+                return self.cut_scanned()
+            }
             let end = match self.frame_end()? {
                 Some(e) => e,
                 None => return Ok(None),
@@ -1359,6 +1662,36 @@ pub fn Stack(comptime L: type) type {
                         ),
                     ),
                 ),
+            }
+        }
+
+        // `cut` for a scanning framer: the bytes stay raw (no byte layer is below it).
+        fn cut_scanned(self: &mut Self) Error!?Cut {
+            let f = match self.scan_front()? {
+                Some(f) => f,
+                None => return Ok(None),
+            }
+            let from = self.pos +% f.head
+            let to = from +% f.body
+            let index = self.frames_in
+            self.frames_in = index +% 1
+            self.pos = to +% f.tail
+            self.clear = self.pos
+            comptime if FRAME_LAYERS == 0 {
+                return Ok(Some(Cut { decoded: false, from: from, to: to }))
+            }
+            self.frame.clear()
+            raw_out(&mut self.frame, self.raw.as_slice().slice(from, to) ?? "")?
+            self.decode_frame(index)?
+            Ok(Some(Cut { decoded: true, from: 0, to: 0 }))
+        }
+
+        // Where the next frame is in the read-ahead (`Found`, relative to `pos`).
+        fn scan_front(self: &mut Self) Error!?Found {
+            let data = self.raw.as_slice().slice(self.pos, self.raw.len()) ?? ""
+            match SCAN_FRAMER.scan(data, self.read_max) {
+                Ok(f) => Ok(f),
+                Err(e) => Err(Error.Layer(fault(FRAMER_NAME, self.frames_in, e))),
             }
         }
 
@@ -1393,6 +1726,12 @@ pub fn Stack(comptime L: type) type {
         // is still raw, and a switch then applies to it (D-1841).  A bad
         // prefix is the framer's error as soon as it is complete.
         fn frame_end(self: &mut Self) Error!?usize {
+            comptime if SCANNING {
+                return match self.scan_front()? {
+                    Some(f) => Ok(Some(self.pos +% f.head +% f.body +% f.tail)),
+                    None => Ok(None),
+                }
+            }
             let held = self.raw.len() -% self.pos
             let k = if held < PREFIX_MAX { held } else { PREFIX_MAX }
             var peek: [PREFIX_PEEK]u8 = [0u8] ** PREFIX_PEEK
@@ -1517,6 +1856,20 @@ pub fn Stack(comptime L: type) type {
         // the byte layers; counts the frame.  On an error nothing is kept.
         fn close_frame(self: &mut Self, start: usize) Error!void {
             let index = self.frames_out
+            comptime if SCANNING {
+                let n = self.out.mark() -% start
+                match SCAN_FRAMER.check(self.out.written_mut(start), FRAMING.max) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        self.out.truncate(start)
+                        return Err(Error.Layer(fault(FRAMER_NAME, index, e)))
+                    },
+                }
+                raw_out(&mut self.out, SCAN_FRAMER.TERMINATOR)?
+                comptime if DGRAM { self.dgrams.push(n)? }
+                self.frames_out = index +% 1
+                return Ok()
+            }
             match wire.end_frame(PROTO, FRAMING, &mut self.out, start) {
                 Ok(_) => {},
                 Err(e) => {
@@ -1568,10 +1921,24 @@ pub fn Stack(comptime L: type) type {
         /// Moves the output into `peer`'s read-ahead (two stacks in one
         /// process: tests, an in-memory pair).  On an error nothing is moved.
         pub fn drain_to(self: &mut Self, peer: &mut Self) Error!void {
+            comptime if DGRAM { self.drain_datagrams(peer) } else { self.drain_stream(peer) }
+        }
+
+        fn drain_stream(self: &mut Self, peer: &mut Self) Error!void {
             let n = self.out.mark()
             peer.feed(self.out.as_slice())?
             self.consume_output(n)
             Ok()
+        }
+
+        // One datagram at a time: the boundaries are the messages.
+        fn drain_datagrams(self: &mut Self, peer: &mut Self) Error!void {
+            loop {
+                match self.next_datagram() {
+                    Some(d) => peer.feed_datagram(d)?,
+                    None => return Ok(),
+                }
+            }
         }
 
         /// The end of the input on the feed path: `Truncated` when the
@@ -1682,6 +2049,56 @@ pub fn Stack(comptime L: type) type {
                     Err(e) => Err(Error.Layer(fault("codec", index, Reject.Wire(e)))),
                 }
             }
+        }
+
+        // -- upgrading -------------------------------------------------------
+
+        /// The protocol upgrade (D-2192): this stack's job is done and the
+        /// stream goes on under the stack `to` (HTTP to WebSocket: a new
+        /// framer, a new codec).  Everything the transport sent that this stack
+        /// has not cut (the read-ahead, still as it came: the first frames of
+        /// the new protocol often arrive with the request that asked for it)
+        /// and every encoded byte it has not yet handed out (the `101`
+        /// response) move to `to`, in order, so the new stack reads and
+        /// writes on from exactly where this one stopped; this stack is then
+        /// empty.  Call it between frames, after the last frame of the old
+        /// protocol was read: `NotAtBoundary` while a byte layer has
+        /// already decoded part of the next frame.  `to` is made fresh
+        /// (`Stack.init`) for the upgrade; its counters start at 0.  A
+        /// datagram stack has no stream to hand on (compile error).
+        pub fn upgrade_to(self: &mut Self, comptime N: type, to: &mut N) Error!void {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack cannot be upgraded: its read-ahead is datagrams, not a byte stream",
+                )
+            }
+            if not self.at_boundary() {
+                return Err(
+                    Error.NotAtBoundary(
+                        fault(FRAMER_NAME, self.frames_in, too_large(self.clear -% self.pos, 0)),
+                    ),
+                )
+            }
+            to.adopt(
+                self.raw.as_slice().slice(self.pos, self.raw.len()) ?? "",
+                self.out.as_slice(),
+            )?
+            self.pos = self.raw.len()
+            self.clear = self.pos
+            self.consume_all_output()
+            Ok()
+        }
+
+        /// Takes the stream's raw bytes `ahead` (to read) and `pending` (already
+        /// encoded, to send) from the stack it replaces (`upgrade_to`).
+        pub fn adopt(self: &mut Self, ahead: []u8, pending: []u8) Error!void {
+            comptime if DGRAM {
+                @compile_error(
+                    "a datagram stack cannot adopt a byte stream: its read-ahead is datagrams",
+                )
+            }
+            self.feed(ahead)?
+            raw_out(&mut self.out, pending)
         }
 
         // -- switching -------------------------------------------------------

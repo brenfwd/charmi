@@ -1,0 +1,177 @@
+// Phase 11y unit 6 (D-2192): the scanning framers `pipe.Lines` and `pipe.Delimited`, and the protocol upgrade.
+// Lines end with LF or CRLF and are written with CRLF; a line over `max` is refused before it is buffered whole; a
+// body that holds the terminator is refused when written.  A line-framed handshake is then upgraded to
+// length-prefixed binary frames, with the first binary frame already in the read-ahead (one byte of it, and then
+// a whole one) and the response written by the old stack still unsent: the new stack reads and writes on from there.
+// expect-output:
+// lines: [GET /] [Host: x] [] [bare lf] [last] | none
+// out: 47 45 54 0d 0a 6f 6b 0d 0a
+// too long: lines: frame 1: size 20 exceeds max 16
+// cr: lines: frame 2: the frame body contains the terminator at byte 2: it would be cut in two
+// inner lf: lines: frame 2: the frame body contains the terminator at byte 1: it would be cut in two
+// finish: lines: the stream ends inside frame 1 (3 bytes of it read)
+// delimited: [ab] [c] [] | none out: 61 62 00 00
+// delimiter in body: delimited: frame 2: the frame body contains the terminator at byte 1: it would be cut in two
+// delimited too long: delimited: frame 2: size 6 exceeds max 4
+// upgrade: [UPGRADE binary] unsent 0 then [abc] [de] | wrote 4f 4b 0d 0a 02 78 79
+// upgrade, split frame: [UPGRADE binary] held false [abc] [de]
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire
+
+const Text = pipe.Stack(struct { pub lines: pipe.Lines(16) })
+const Zeros = pipe.Stack(struct { pub z: pipe.Delimited("\0", 4) })
+
+const BIN = wire.Framing { prefix: .U8, max_bytes: None, min: 1, max: 100 }
+const BIN_PROTO = wire.Protocol {
+    endian: .Big,
+    varint: wire.VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 100,
+}
+const Binary = pipe.Stack(struct { pub framing: pipe.Framed(BIN_PROTO, BIN) })
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn hex(b: []u8, w: dyn io.Writer) !void {
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 {
+    let d = "0123456789abcdef"
+    d.slice(x as usize, (x as usize) +% 1) ?? "?"
+}
+
+fn frames_of(rx: &mut Text, w: dyn io.Writer) !void {
+    loop {
+        match rx.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => return fmt(" | none\n").write_to(w),
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    var rx = Text.init(heap.page())
+    defer rx.deinit()
+    fmt("lines:").write_to(w)?
+    rx.feed("GET /\r\nHost: x\r\n\r\nbare")?
+    rx.feed(" lf\nlast\r")?
+    rx.feed("\n")?
+    frames_of(&mut rx, w)?
+
+    var tx = Text.init(heap.page())
+    defer tx.deinit()
+    tx.write_frame("GET")?
+    tx.write_frame("ok")?
+    // "GET" "ok": 47 45 54 0d 0a 6f 6b 0d 0a
+    fmt("out: ").write_to(w)?
+    hex(tx.output(), w)?
+    fmt("\n").write_to(w)?
+
+    var big = Text.init(heap.page())
+    defer big.deinit()
+    big.feed("ok\n")?
+    _ = big.next()?
+    big.feed("0123456789abcdefghij")?
+    match big.next() {
+        Err(e) => fmt("too long: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("too long: accepted\n").write_to(w)?,
+    }
+    match tx.write_frame("ab\r") {
+        Err(e) => fmt("cr: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("cr: accepted\n").write_to(w)?,
+    }
+    match tx.write_frame("a\nb") {
+        Err(e) => fmt("inner lf: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("inner lf: accepted\n").write_to(w)?,
+    }
+    var cut = Text.init(heap.page())
+    defer cut.deinit()
+    cut.feed("ok\r\nabc")?
+    _ = cut.next()?
+    match cut.finish() {
+        Err(e) => fmt("finish: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("finish: ok\n").write_to(w)?,
+    }
+
+    var z = Zeros.init(heap.page())
+    defer z.deinit()
+    z.feed("ab\0c\0\0")?
+    fmt("delimited:").write_to(w)?
+    loop {
+        match z.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    var zo = Zeros.init(heap.page())
+    defer zo.deinit()
+    zo.write_frame("ab")?
+    zo.write_frame("")?
+    fmt(" | none out: ").write_to(w)?
+    hex(zo.output(), w)?
+    fmt("\n").write_to(w)?
+    match zo.write_frame("a\0b") {
+        Err(e) => fmt("delimiter in body: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("delimiter in body: accepted\n").write_to(w)?,
+    }
+    match zo.write_frame("abcdef") {
+        Err(e) => fmt("delimited too long: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("delimited too long: accepted\n").write_to(w)?,
+    }
+
+    // The upgrade: "UPGRADE binary\r\n", then binary frames [3]abc [2]de, all in one read.
+    var a = Text.init(heap.page())
+    defer a.deinit()
+    a.feed("UPGRADE binary\r\n\x03abc\x02de")?
+    fmt("upgrade: [{}]", a.next()? ?? "none").write_to(w)?
+    a.write_frame("OK")?
+    var b = Binary.init(heap.page())
+    defer b.deinit()
+    a.upgrade_to(Binary, &mut b)?
+    fmt(" unsent {} then", a.output().len).write_to(w)?
+    loop {
+        match b.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    b.write_frame("xy")?
+    fmt(" | wrote ").write_to(w)?
+    hex(b.output(), w)?
+    fmt("\n").write_to(w)?
+
+    // The first binary frame is cut in the read-ahead: the rest arrives after the upgrade.
+    var c = Text.init(heap.page())
+    defer c.deinit()
+    c.feed("UPGRADE binary\r\n\x03a")?
+    fmt("upgrade, split frame: [{}]", c.next()? ?? "none").write_to(w)?
+    var d = Binary.init(heap.page())
+    defer d.deinit()
+    c.upgrade_to(Binary, &mut d)?
+    fmt(" held {}", d.next()? is Some(_)).write_to(w)?
+    d.feed("bc\x02de")?
+    loop {
+        match d.next()? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    fmt("\n").write_to(w)?
+    Ok()
+}
