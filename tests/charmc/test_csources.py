@@ -141,8 +141,11 @@ class BuildTests(CSourcesTest):
         self.write("app/include/add.h", "#define EXTRA 1\n")
         self.assertEqual(self.run_ok(pkg), "bad\n")
         self.assertEqual(self.compiles(), 1)
-        # Its content back: the first entry is a hit again.
+        # Its content back: an entry holds one header state (the key is the file and
+        # flags), so this is a miss again, and then a hit.
         self.write("app/include/add.h", ADD_H)
+        self.assertEqual(self.run_ok(pkg), "42\n")
+        self.assertEqual(self.compiles(), 1)
         self.assertEqual(self.run_ok(pkg), "42\n")
         self.assertEqual(self.compiles(), 0)
         # The C file itself.
