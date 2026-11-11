@@ -30,6 +30,7 @@ import driver
 import driver.Options
 import inputs
 import project
+import targets
 import std.collections.List
 import std.env.Env
 import std.mem
@@ -123,11 +124,12 @@ pub fn resolve(
             start = i
             continue
         }
-        let next_dir = match ws.get(i) {
-            Some(n) => mem.starts_with(u8, *n, W_DIR),
+        // A group ends before a word that is not a marker or starts another.
+        let ends = match ws.get(i) {
+            Some(n) => n.len == 0 or n[0] != 1 or mem.starts_with(u8, *n, W_DIR),
             None => true,
         }
-        if next_dir {
+        if ends {
             let group = ws.slice(start, i) ?? &[]
             ok = build_group(env, opts, ds, group, tmp, out, made)?
             start = i
@@ -175,9 +177,13 @@ fn build_group(
     }
     var cflags = List(u8).init(ds.alloc())
     defer cflags.deinit()
+    // The libraries' words follow the objects on the link line.
+    var libwords = List(u8).init(ds.alloc())
+    defer libwords.deinit()
     for w in group {
         if value_of(w, W_LIB) is Some(lib) {
-            if not pkg_config(env, ds, lib, &mut cflags, out)? { return Ok(false) }
+            if not syslibs_ok(opts, ds)? { return Ok(false) }
+            if not pkg_config(env, ds, lib, &mut cflags, &mut libwords)? { return Ok(false) }
         }
     }
     var files = List(u8).init(ds.alloc())
@@ -187,7 +193,10 @@ fn build_group(
             if not expand(env, ds, dir, pat, &mut files)? { return Ok(false) }
         }
     }
-    if files.len() == 0 { return Ok(true) }
+    if files.len() == 0 {
+        put(out, libwords.as_slice())?
+        return Ok(true)
+    }
     for w in group {
         if value_of(w, W_INC) is Some(inc) {
             var d = List(u8).init(ds.alloc())
@@ -195,6 +204,7 @@ fn build_group(
             if not inside(ds, dir, inc, "c_include")? { return Ok(false) }
             put(&mut d, "-I")?
             join(&mut d, dir, inc)?
+            if not real_inside(ds, dir, d.as_slice().slice(2, d.len()) ?? "")? { return Ok(false) }
             word(&mut cflags, d.as_slice())?
         }
     }
@@ -204,12 +214,50 @@ fn build_group(
     var n: usize = 0
     while n < cheaders.word_count(files.as_slice()) {
         let src = cheaders.word_at(files.as_slice(), n)
+        if not real_inside(ds, dir, src)? { return Ok(false) }
         if not compile_one(env, opts, ds, dir, pkg, src, cflags.as_slice(), tmp, out, made)? {
             return Ok(false)
         }
         n += 1
     }
+    put(out, libwords.as_slice())?
     Ok(true)
+}
+
+// `system_libs` asks the host's pkg-config, whose paths are the host's: not
+// for a cross target (D-2060).
+fn syslibs_ok(opts: &Options, ds: &mut Diagnostics) Abort!bool {
+    let tg = opts.target ?? ""
+    if tg.len == 0 or mem.eql(u8, tg, targets.host_triple_guess()) { return Ok(true) }
+    let msg = ds.text("`[build] system_libs` is not supported with `--target` yet: pkg-config would answer for the host")?
+    let _ = report(ds, msg, "name the target's libraries in `link_args` (decisions D-2060)")?
+    Ok(false)
+}
+
+// Whether `path` (an existing file or directory) really lies below `dir`
+// once symbolic links are resolved; D016 when it does not (a link may not
+// lead out of the package, D-2062).
+fn real_inside(ds: &mut Diagnostics, dir: []u8, path: []u8) Abort!bool {
+    var rd = List(u8).init(ds.alloc())
+    defer rd.deinit()
+    var rp = List(u8).init(ds.alloc())
+    defer rp.deinit()
+    if not inputs.realpath_now(dir, &mut rd) or not inputs.realpath_now(path, &mut rp) { return Ok(true) }
+    var prefix = List(u8).init(ds.alloc())
+    defer prefix.deinit()
+    join(&mut prefix, rd.as_slice(), "")?
+    if mem.starts_with(u8, rp.as_slice(), prefix.as_slice()) or mem.eql(u8, rp.as_slice(), rd.as_slice()) {
+        return Ok(true)
+    }
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(path)?
+    ds.push("` leads out of the package `")?
+    ds.push(dir)?
+    ds.push("` through a symbolic link")?
+    let msg = ds.since(m)
+    let _ = report(ds, msg, "C sources and include directories must lie inside the package")?
+    Ok(false)
 }
 
 // `dir/rel` into `out` (rel not absolute: `inside` checked it).
@@ -261,6 +309,13 @@ fn inside(ds: &mut Diagnostics, dir: []u8, rel: []u8, key: []u8) Abort!bool {
 
 // -- globs ---------------------------------------------------------------------------------------
 
+// The NUL-ended name of `buf` that starts at byte `off`.
+fn name_at(buf: []u8, off: usize) []u8 {
+    var e = off
+    while e < buf.len and buf[e] != 0 { e += 1 }
+    buf.slice(off, e) ?? ""
+}
+
 // The names of directory `path`, sorted, as NUL words into `out`; false when
 // it cannot be read.
 fn sorted_names(env: &Env, path: []u8, out: &mut List(u8)) Abort!bool {
@@ -282,13 +337,13 @@ fn sorted_names(env: &Env, path: []u8, out: &mut List(u8)) Abort!bool {
         while j > 0 {
             let x = *(starts.get(j - 1) ?? break)
             let y = *(starts.get(j) ?? break)
-            if diagnostics.compare_bytes(cheaders.word_at(r, y), cheaders.word_at(r, x)) >= 0 { break }
+            if diagnostics.compare_bytes(name_at(r, y), name_at(r, x)) >= 0 { break }
             let _ = starts.swap(j - 1, j)
             j -= 1
         }
         i += 1
     }
-    for st in starts.iter() { word(out, cheaders.word_at(r, *st))? }
+    for st in starts.iter() { word(out, name_at(r, *st))? }
     Ok(true)
 }
 
@@ -357,7 +412,7 @@ fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut Lis
                 defer p.deinit()
                 join(&mut p, base, seg)?
                 let want = if last { driver.is_file(env, p.as_slice()) } else { driver.is_dir(env, p.as_slice()) }
-                if want and last { word(files, p.as_slice())? }
+                if want and last and not cheaders.word_in(files.as_slice(), p.as_slice()) { word(files, p.as_slice())? }
                 if want and not last { word(&mut next, p.as_slice())? }
                 continue
             }
@@ -374,7 +429,9 @@ fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut Lis
                 defer p.deinit()
                 join(&mut p, base, n)?
                 if last {
-                    if driver.is_file(env, p.as_slice()) { word(files, p.as_slice())? }
+                    if driver.is_file(env, p.as_slice()) and not cheaders.word_in(files.as_slice(), p.as_slice()) {
+                        word(files, p.as_slice())?
+                    }
                 } else if driver.is_dir(env, p.as_slice()) {
                     word(&mut next, p.as_slice())?
                 }
@@ -592,6 +649,7 @@ fn compile_one(
         buildcache.push_word(&mut parts, hash.as_slice())?
         buildcache.push_word(&mut parts, argv.as_slice())?
         buildstore.tool_words(env, "", &mut parts)?
+        buildstore.env_words(env, &mut parts)?
         buildcache.key_of("obj", "csrc", parts.as_slice(), &mut key)?
         if from_cache(env, ds, key.as_slice(), obj.as_slice())? {
             word(out, obj.as_slice())?
@@ -602,7 +660,7 @@ fn compile_one(
     word(&mut argv, src)?
     word(&mut argv, "-o")?
     word(&mut argv, obj.as_slice())?
-    word(&mut argv, "-MMD")?
+    word(&mut argv, "-MD")?
     word(&mut argv, "-MF")?
     word(&mut argv, dep.as_slice())?
     var text = List(u8).init(ds.alloc())

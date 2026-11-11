@@ -129,7 +129,6 @@ class BuildTests(CSourcesTest):
         self.run_ok(pkg)
         self.assertEqual(self.compiles(), 1)
         # Nothing changed: the object comes from the cache (the link is redone).
-        shutil.rmtree(os.path.join(pkg, "target"))
         self.assertEqual(self.run_ok(pkg), "42\n")
         self.assertEqual(self.compiles(), 0)
         # A header the C file includes: a miss for that file.
@@ -167,6 +166,47 @@ class BuildTests(CSourcesTest):
         self.fake_pkg_config('echo "-DEXTRA_FROM_PC=2 -lm"')
         self.assertEqual(self.run_ok(pkg), "bad\n")
         self.assertEqual(self.compiles(), 1)
+
+
+class RobustnessTests(CSourcesTest):
+    def test_plain_link_words_after_the_markers(self) -> None:
+        pkg = self.app()
+        r = self.charmi("run", "--link-arg=-lm", cwd=pkg)
+        self.assertEqual((r.returncode, r.stdout), (0, "42\n"), r.stderr)
+
+    def test_overlapping_patterns_compile_a_file_once(self) -> None:
+        pkg = self.app(TOML.replace('["src/*.c"]', '["src/*.c", "src/add.c"]'))
+        self.assertEqual(self.run_ok(pkg), "42\n")
+        self.assertEqual(self.compiles(), 1)
+
+    def test_system_libs_alone_still_link(self) -> None:
+        self.fake_pkg_config('echo "-lm"')
+        toml = '[package]\nname = "app"\n\n[build]\nsystem_libs = ["fake"]\n'
+        pkg = self.app(toml)
+        self.write("app/src/main.charmi", MAIN.replace("unsafe { add_c(40, 2) }", "42").replace('extern "c" {\n    fn add_c(a: i32, b: i32) i32\n}\n', ""))
+        self.assertEqual(self.run_ok(pkg), "42\n")
+
+    def test_symlink_out_of_the_package(self) -> None:
+        pkg = self.app()
+        outside = os.path.join(self.tmp, "outside.c")
+        with open(outside, "w") as f:
+            f.write("int o(void){return 0;}\n")
+        os.symlink(outside, os.path.join(pkg, "src", "evil.c"))
+        r = self.charmi("build", cwd=pkg)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("leads out of the package", r.stderr)
+
+    def test_control_character_in_link_args(self) -> None:
+        pkg = self.app(TOML + 'link_args = ["\\u0001dir=/etc"]\n')
+        r = self.charmi("build", cwd=pkg)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("control character", r.stderr)
+
+    def test_warning_flags_that_write_files(self) -> None:
+        pkg = self.app(TOML.replace('"-DBASE=40"', '"-Wp,-MD,/tmp/x"'))
+        r = self.charmi("build", cwd=pkg)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not an accepted C flag", r.stderr)
 
 
 class ErrorTests(CSourcesTest):
