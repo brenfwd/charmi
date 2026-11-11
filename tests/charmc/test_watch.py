@@ -246,7 +246,7 @@ class WatchTest(unittest.TestCase):
     def test_refusals_and_help(self) -> None:
         r = self.charmi("watch", "fetch")
         self.assertEqual((r.returncode, r.stderr), (2, "error: `charmi watch` cannot repeat `fetch`\n"
-                                                        " = help: watch repeats check, build, run, test and fmt\n"))
+                                                        " = help: watch repeats check, build, run, test, bench and fmt\n"))
         r = self.charmi("watch", "--poll", "test")
         self.assertEqual(r.returncode, 2)
         self.assertTrue(r.stderr.startswith("error: unknown option `--poll` of `charmi watch`"), r.stderr)

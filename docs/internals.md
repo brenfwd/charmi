@@ -2975,6 +2975,15 @@ does the same) makes the process neither read nor write the cache
 compile (`compile_with`, `build_front`, `cmd_build_variants`, `cmd_run`), so
 `charmc fmt` starts without them (D-309).
 
+`bench` (phase 12i, D-2069..D-2071) is `test` with `Options.bench`: the parser makes a `bench "x" { .. }` a
+`TestDecl` with `is_bench` and `measure { .. }` an `ast.Measure` (S010 for none or two); `sema.tests.collect_mods`
+keeps only the benches in bench mode and skips them in test mode; `control.check_measure` checks the block as
+`while std.bench.measure_next() { .. }` (`tests.measure_next_call`; the driver loads std.bench implicitly).
+`testrun.run_benches` runs each with `CHARMI_BENCH="BUDGET_NS SAMPLES"` (`run_one_in`), splits the `sample` records
+off the verdict (`benchrun.split_record`) and reports, saves and compares with `benchrun` (statistics on the
+records, no clock).  The intrinsics `bench.state` (a 1 KiB zeroed global) and `bench.keep_addr` (an empty `asm`
+with a memory clobber) are std.bench's.
+
 `test` (`charmi0/testrun.py`; `__main__.cmd_test`, `check_test_args`):
 `select_targets` turns the arguments into executables (`testrun.Target`:
 a FILE; the package around the working directory, or a DIR with

@@ -31,6 +31,7 @@ import {
   buildServerLaunch,
   buildAuditCommand,
   buildTestCommand,
+  DEFAULT_BENCH_COMMAND,
   describeLaunch,
   launchProblem,
   pickWorkspaceFolder,
@@ -330,8 +331,9 @@ async function stopClient(): Promise<void> {
 // decisions D-218): reused while it is open.
 let testTerminal: vscode.Terminal | undefined;
 
-/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmc test` in a terminal. */
-function runTests(file: unknown, name?: unknown): void {
+/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmc test` in a terminal;
+ * `charmi.runBench` (file, name): `charmc bench` (D-2069). */
+function runTests(file: unknown, name?: unknown, bench = false): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {
     const doc = vscode.window.activeTextEditor?.document;
@@ -341,7 +343,8 @@ function runTests(file: unknown, name?: unknown): void {
     }
     path = doc.uri.fsPath;
   }
-  const setting = vscode.workspace.getConfiguration("charmi").get<string>("test.command");
+  const setting = bench ? DEFAULT_BENCH_COMMAND
+    : vscode.workspace.getConfiguration("charmi").get<string>("test.command");
   const cmd = buildTestCommand(setting, path, typeof name === "string" ? name : undefined,
     { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() });
   if (testTerminal === undefined || testTerminal.exitStatus !== undefined) {
@@ -405,6 +408,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("charmi.showServerOutput", () => output?.show(true)),
     vscode.commands.registerCommand("charmi.runTest", (file: unknown, name: unknown) => runTests(file, name)),
     vscode.commands.registerCommand("charmi.runTests", (file: unknown) => runTests(file)),
+    vscode.commands.registerCommand("charmi.runBench", (file: unknown, name: unknown) => runTests(file, name, true)),
     vscode.commands.registerCommand("charmi.audit", (file: unknown) => runAudit(file)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("charmi.server")) {

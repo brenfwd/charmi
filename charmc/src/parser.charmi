@@ -287,6 +287,10 @@ pub const Parser = linear struct {
     head_kw: Head,
     /// Set while the pattern after `is` is parsed in a head: `Name {` is not a struct pattern there (D-1630).
     pat_no_struct: bool,
+    /// Set while a `bench` block's body is parsed: `measure { .. }` is its measured unit (D-2069).
+    in_bench: bool,
+    /// The `measure` blocks of the bench being parsed.
+    measures: u32,
     /// >0 while a silent parse runs: diagnostics go to the sinks.
     silent: u32,
     sink_lex: List(Kept),
@@ -336,6 +340,8 @@ pub const Parser = linear struct {
             quote_base: _,
             head_kw: _,
             pat_no_struct: _,
+            in_bench: _,
+            measures: _,
             silent: _,
             sink_lex,
             sink_diag,
@@ -460,6 +466,8 @@ pub fn init(
         quote_base: 0,
         head_kw: Head.None,
         pat_no_struct: false,
+        in_bench: false,
+        measures: 0,
         silent: 0,
         sink_lex: List(Kept).init(alloc),
         sink_diag: List(Kept).init(alloc),
@@ -743,6 +751,9 @@ fn tok_is(p: &Parser, t: &Token, s: []u8) bool {
 
 /// `t` is the identifier `s`.
 fn ident_is(p: &Parser, t: &Token, s: []u8) bool { is_ident(t) and text(p, t) == s }
+
+/// `test` or `bench` (D-2069): contextual words, a block only before a string literal.
+fn is_test_kw(p: &Parser, t: &Token) bool { ident_is(p, t, "test") or ident_is(p, t, "bench") }
 
 fn cur(p: &Parser) Token { tok_at(p, p.pos) }
 
@@ -1837,7 +1848,7 @@ fn at_item_start(p: &Parser) bool {
         TokKind.Kw => return one_of(text(p, &t), &ITEM_KEYWORDS),
         _ => {},
     }
-    if ident_is(p, &t, "test") {
+    if is_test_kw(p, &t) {
         let n = peek(p, 1)
         return is_kind(&n, TokKind.Str)
     }
@@ -2262,7 +2273,7 @@ fn parse_item(p: &mut Parser) PErr!?NodeId {
         return Ok(Some(item))
     }
     let n1 = peek(p, 1)
-    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+    if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
         return Ok(Some(parse_test_decl(p, start, &pub_tok, is_pub, pub_package, attrs, doc)?))
     }
     if at(p, "comptime") and tok_is(p, &n1, "{") {
@@ -2309,7 +2320,8 @@ fn parse_item(p: &mut Parser) PErr!?NodeId {
 
 /// `test "name" { ... }` (phase 5a, spec 7.5; D-037, D-210): no visibility,
 /// no attributes, a single-line non-empty name without control characters;
-/// each violation is S008 and the test is still parsed.
+/// each violation is S008 and the test is still parsed.  `bench "name" { ... }`
+/// (D-2069) has the same rules and needs exactly one `measure { .. }` (S010).
 fn parse_test_decl(
     p: &mut Parser,
     start: u32,
@@ -2319,9 +2331,13 @@ fn parse_test_decl(
     attrs: Range,
     doc: ?Text,
 ) PErr!NodeId {
+    let is_bench = ident_is(p, &cur(p), "bench")
+    let kw: []u8 = if is_bench { "bench" } else { "test" }
     if is_pub or pub_package {
         clear(p)
-        m(p, "a `test` block cannot be `")?
+        m(p, "a `")?
+        m(p, kw)?
+        m(p, "` block cannot be `")?
         m(p, if pub_package { "pub(package)" } else { "pub" })?
         m(p, "`")?
         lab(p, "tests are never visible outside their module")?
@@ -2340,13 +2356,15 @@ fn parse_test_decl(
             None => continue,
         }
         clear(p)
-        m(p, "a `test` block takes no attributes (`@")?
+        m(p, "a `")?
+        m(p, kw)?
+        m(p, "` block takes no attributes (`@")?
         add_bytes(&mut p.mb, p.ast.names.get(name))?
         m(p, "`)")?
         lab(p, "not allowed on a test")?
         report(p, "S008", sp)?
     }
-    _ = advance(p)?  // `test`
+    _ = advance(p)?  // `test` / `bench`
     let name_tok = advance(p)?
     let data_len = p.ds.get_text(tok_bytes(&name_tok)).len
     if name_tok.is_raw {
@@ -2379,7 +2397,23 @@ fn parse_test_decl(
         let (ps, _) = parse_params(p, ParamsOf.Function)?
         params = ps
     }
-    let body = parse_block(p, false, false, None)?
+    let saved = (p.in_bench, p.measures)
+    p.in_bench = is_bench
+    p.measures = 0
+    let parsed = parse_block(p, false, false, None)
+    let measures = p.measures
+    p.in_bench = saved.0
+    p.measures = saved.1
+    let body = parsed?
+    if is_bench and measures == 0 {
+        clear(p)
+        m(p, "bench `")?
+        add_bytes(&mut p.mb, p.ds.get_text(tok_bytes(&name_tok)))?
+        m(p, "` has no `measure { .. }` block")?
+        lab(p, "nothing here is measured")?
+        hlp(p, "put the code to time in `measure { .. }`; the setup before it runs once (`bench \"sum\" { let xs = data(); measure { bench.keep(sum(xs)) } }`, decisions D-2069)")?
+        report(p, "S010", name_tok.span)?
+    }
     let h = head(false, ast.NONE, doc)
     node_from(p, start, Kind.TestDecl(ast.TestDecl {
         head: h,
@@ -2387,6 +2421,7 @@ fn parse_test_decl(
         body: body,
         name_span: Some(name_tok.span),
         params: params,
+        is_bench: is_bench,
     }))
 }
 
@@ -2955,9 +2990,11 @@ fn parse_stmt(p: &mut Parser) PErr!?NodeId {
         m(p, "nested function declarations are not supported")?
         return Err(fail(p, "S008", None))
     }
-    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+    if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
+        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
         clear(p)
-        m(p, "`test` blocks are only allowed at module level")?
+        m(p, kw)?
+        m(p, " blocks are only allowed at module level")?
         return Err(fail(p, "S008", None))
     }
     let expr = parse_expr(p, 0, false)?
@@ -3698,6 +3735,7 @@ fn is_block_like(p: &Parser, e: ExprId) bool {
         Kind.While(_) => true,
         Kind.For(_) => true,
         Kind.Loop(_) => true,
+        Kind.Measure(_) => true,
         _ => false,
     }
 }
@@ -3977,6 +4015,21 @@ fn parse_primary(p: &mut Parser, no_struct: bool) PErr!ExprId {
             if ident_is(p, &t, "inline") and tok_is(p, &n1, "for") {
                 _ = advance(p)?
                 return parse_for(p, start, true)
+            }
+            if p.in_bench and ident_is(p, &t, "measure") and tok_is(p, &n1, "{") {
+                // `measure { .. }` in a `bench` block (D-2069).
+                _ = advance(p)?
+                p.measures = p.measures +% 1
+                let first = p.measures == 1
+                let body = parse_block(p, false, false, None)?
+                if not first {
+                    clear(p)
+                    m(p, "a bench has one `measure { .. }` block")?
+                    lab(p, "a second measured block")?
+                    hlp(p, "split it into two `bench` blocks, one per thing to time (decisions D-2069)")?
+                    report(p, "S010", t.span)?
+                }
+                return node_from(p, start, Kind.Measure(ast.Measure { body: body }))
             }
             _ = advance(p)?
             return name_node(p, &t)
@@ -5230,9 +5283,11 @@ fn parse_interface_member(
     }
     let t = cur(p)
     let n1 = peek(p, 1)
-    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+    if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
+        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
         clear(p)
-        m(p, "`test` blocks are only allowed at module level")?
+        m(p, kw)?
+        m(p, " blocks are only allowed at module level")?
         return Err(fail(p, "S008", None))  // D-210
     }
     if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
@@ -5428,9 +5483,11 @@ fn parse_member(
             "remove `mut`: functions, constants and variants are never assigned (decisions D-1690)",
         )?
     }
-    if ident_is(p, &t, "test") and is_kind(&n1, TokKind.Str) {
+    if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
+        let kw: []u8 = if ident_is(p, &t, "bench") { "`bench`" } else { "`test`" }
         clear(p)
-        m(p, "`test` blocks are only allowed at module level")?
+        m(p, kw)?
+        m(p, " blocks are only allowed at module level")?
         return Err(fail(p, "S008", None))  // D-210
     }
     let is_enum = member_is_enum(kind)

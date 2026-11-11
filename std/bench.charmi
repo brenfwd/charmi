@@ -1,0 +1,243 @@
+// std.bench: what `bench "name" { ... measure { ... } }` blocks use (spec 7.5; phase 12i, decisions
+// D-2069..D-2071).
+//
+// `keep(x)` hands `x` back after hiding it from the optimizer, so a computed result that is
+// otherwise unused is not deleted (Rust's `black_box`).  `measure { body }` is checked as
+// `while measure_next() { body }`: the runner state below decides how often the body runs.  It
+// warms up, doubling the batch until one batch takes `BATCH_NS`, then times batches of that size
+// until `CHARMI_BENCH`'s budget is spent, writing one `sample ITERS CPU_NS WALL_NS ALLOCS`
+// record per batch to file descriptor 3 (the verdict pipe of std.testing's runner).  `charmi
+// bench` computes the median, minimum and spread from the records: the statistics live in
+// the compiler, where they are tested without a clock.
+
+import std.sys
+import std.target
+import std.testing
+
+// The address of one zeroed private global of 1 KiB, aligned to 16 (the state below).
+@intrinsic("bench.state")
+fn state() *mut u8
+
+// An empty `asm` that reads `p` and clobbers memory.
+@intrinsic("bench.keep_addr")
+fn keep_addr(p: *mut u8) void
+
+extern "c" {
+    fn getenv(name: *u8) ?*u8
+}
+
+/// `x`, unchanged, after the optimizer has had to assume anything could have read it and
+/// changed it: a result passed through `keep` is computed in every iteration of `measure`.
+/// ```
+/// bench "sum" {
+///     let xs = [1u64, 2, 3]
+///     measure { bench.keep(xs[0] + xs[1] + xs[2]) }
+/// }
+/// ```
+pub fn keep(comptime T: type, x: T) T {
+    var slot = x
+    // SAFETY: the pointer is only passed to an empty `asm`, which neither reads nor writes
+    // through it; `slot` stays a valid `T`.
+    keep_addr(unsafe { @bit_cast(*mut u8, &mut slot as *mut T) })
+    slot
+}
+
+// The target time of one timed batch: long against the clock's resolution and the cost of
+// reading it, short against the budget (about 100 samples in the default second).
+const BATCH_NS: u64 = 10000000
+// The default budget of the timed batches (`charmi bench --time S`).
+const BUDGET_NS: u64 = 1000000000
+// The fewest samples a benchmark gets, however slow its body.
+const MIN_SAMPLES: u64 = 3
+
+const PHASE_START: u64 = 0
+const PHASE_WARM: u64 = 1
+const PHASE_TIMED: u64 = 2
+const PHASE_DONE: u64 = 3
+
+// The CPU time of the process: `CLOCK_PROCESS_CPUTIME_ID`.
+const CLOCK_CPU: i32 = match target.os {
+    .Macos => 12,
+    _ => 2,
+}
+
+const State = struct {
+    phase: u64,
+    // Iterations left in the current batch (the fast path of `measure_next`).
+    left: u64,
+    batch: u64,
+    cpu0: u64,
+    wall0: u64,
+    allocs0: u64,
+    timed_start: u64,
+    samples: u64,
+    budget: u64,
+    max_samples: u64,
+}
+
+fn clock_ns(clock: i32) u64 {
+    let (s, n) = sys.clock_now(clock)
+    let su = u64.try_from(s) ?? 0
+    let nu = u64.try_from(n) ?? 0
+    su.saturating_mul(1000000000).saturating_add(nu)
+}
+
+fn allocs_now() u64 { u64.try_from(heap.process_stats().total_allocations) ?? 0 }
+
+// Starts a batch of `n` iterations; the first runs now.
+fn start_batch(s: &mut State, n: u64) void {
+    s.batch = n
+    s.left = n -% 1
+    s.allocs0 = allocs_now()
+    s.wall0 = clock_ns(sys.CLOCK_MONOTONIC)
+    s.cpu0 = clock_ns(CLOCK_CPU)
+}
+
+/// Whether the measured body runs once more (`measure { .. }`'s loop condition).
+fn measure_next() bool {
+    // SAFETY: `state()` is a zeroed global large and aligned enough for a `State`, and all
+    // zero is `PHASE_START`; only this function and `next_batch` use it, in one thread.
+    let s = unsafe { &mut *@bit_cast(*mut State, state()) }
+    if s.left > 0 {
+        s.left = s.left -% 1
+        return true
+    }
+    next_batch(s)
+}
+
+// The end of a batch: the next phase's decision.
+fn next_batch(s: &mut State) bool {
+    let cpu = clock_ns(CLOCK_CPU)
+    let wall = clock_ns(sys.CLOCK_MONOTONIC)
+    let allocs = allocs_now()
+    let took = wall -% s.wall0
+    if s.phase == PHASE_START {
+        s.phase = PHASE_WARM
+        config(s)
+        start_batch(s, 1)
+        return true
+    }
+    if s.phase == PHASE_WARM {
+        // Doubling until a batch takes about BATCH_NS (also the warm-up of caches and
+        // branch predictors); then the timed batch size, at least 1.
+        if took < BATCH_NS / 2 and s.batch < 1 << 40 {
+            let n = s.batch *% 2
+            start_batch(s, n)
+            return true
+        }
+        let per = took.checked_div(s.batch) ?? took
+        var n: u64 = 1
+        if per > 0 and per < BATCH_NS { n = BATCH_NS / per }
+        s.phase = PHASE_TIMED
+        s.timed_start = wall
+        start_batch(s, n)
+        return true
+    }
+    if s.phase == PHASE_TIMED {
+        emit_sample(s.batch, cpu -% s.cpu0, took, allocs -% s.allocs0)
+        s.samples = s.samples +% 1
+        let spent = wall -% s.timed_start
+        let enough = if s.max_samples > 0 {
+            s.samples >= s.max_samples
+        } else {
+            spent >= s.budget and s.samples >= MIN_SAMPLES
+        }
+        if not enough {
+            let n = s.batch
+            start_batch(s, n)
+            return true
+        }
+        s.phase = PHASE_DONE
+    }
+    false
+}
+
+// `CHARMI_BENCH="BUDGET_NS SAMPLES"` from `charmi bench` (`--time`, `--samples`); the
+// defaults without it.
+fn config(s: &mut State) void {
+    s.budget = BUDGET_NS
+    s.max_samples = 0
+    var buf: [64]u8 = [0u8] ** 64
+    let text = env_text("CHARMI_BENCH\x00", &mut buf)
+    var field: usize = 0
+    var v: u64 = 0
+    var digits = false
+    for c in text {
+        if c >= 48 and c <= 57 {
+            v = v.saturating_mul(10).saturating_add((c - 48) as u64)
+            digits = true
+            continue
+        }
+        if digits { set_field(s, field, v) }
+        field = field +% 1
+        v = 0
+        digits = false
+    }
+    if digits { set_field(s, field, v) }
+}
+
+fn set_field(s: &mut State, field: usize, v: u64) void {
+    if field == 0 and v > 0 { s.budget = v }
+    if field == 1 { s.max_samples = v }
+}
+
+// The value of the environment variable `name` (NUL-terminated), cut at `buf`'s size.
+fn env_text(name: []u8, buf: &mut [64]u8) []u8 {
+    // SAFETY: `name` ends in a NUL byte; `getenv` returns a NUL-terminated string or null,
+    // read here byte by byte up to the NUL or 64 bytes.
+    let p = unsafe { getenv(name.ptr) } ?? return ""
+    var n: usize = 0
+    while n < 64 {
+        let c = unsafe { p.add(n).read() }
+        if c == 0 { break }
+        buf[n] = c
+        n += 1
+    }
+    buf.slice(0, n) ?? ""
+}
+
+fn emit_sample(iters: u64, cpu: u64, wall: u64, allocs: u64) void {
+    var line: [100]u8 = [0u8] ** 100
+    var n: usize = 0
+    n = put(&mut line, n, "sample ")
+    n = put_u64(&mut line, n, iters)
+    n = put(&mut line, n, " ")
+    n = put_u64(&mut line, n, cpu)
+    n = put(&mut line, n, " ")
+    n = put_u64(&mut line, n, wall)
+    n = put(&mut line, n, " ")
+    n = put_u64(&mut line, n, allocs)
+    n = put(&mut line, n, "\n")
+    testing.emit(line.slice(0, n) ?? "")
+}
+
+fn put(line: &mut [100]u8, at: usize, s: []u8) usize {
+    var n = at
+    for c in s {
+        if n >= 100 { return n }
+        line[n] = c
+        n += 1
+    }
+    n
+}
+
+fn put_u64(line: &mut [100]u8, at: usize, v: u64) usize {
+    var a: [20]u8 = [0u8] ** 20
+    put(line, at, num.fmt_u64(&mut a, v))
+}
+
+import std.heap
+import std.str.num
+
+test "keep returns its argument" {
+    testing.expect(keep(41u64 + 1) == 42)?
+    let s = keep("abc")
+    testing.expect(s.len == 3)?
+}
+
+test "put and put_u64 write a sample line" {
+    var line: [100]u8 = [0u8] ** 100
+    var n = put(&mut line, 0, "sample ")
+    n = put_u64(&mut line, n, 1234)
+    testing.expect((line.slice(0, n) ?? "") == "sample 1234")?
+}

@@ -193,6 +193,9 @@ errors is not formatted (its diagnostics already show why), and a file with
   name) and **Charmi: Run All Tests in File** (`charmi.runTests`, the file;
   without arguments the active file) — what the code lenses on `test`
   blocks run, through `charmi.test.command` (phase 5a).
+* **Charmi: Run Benchmark** (`charmi.runBench`, arguments: the file and the
+  benchmark's name) — what the "Run bench" code lens on a `bench` block runs:
+  `charmc bench FILE --filter NAME --exact` (phase 12i, D-2069).
 * **Charmi: Audit unsafe and FFI in File** (`charmi.audit`, the file; without
   an argument the active file) — what the unsafe code lens runs, through
   `charmi.audit.command` (phase 7b).

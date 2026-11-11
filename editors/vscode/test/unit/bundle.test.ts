@@ -86,6 +86,7 @@ describe("bundled client with a fake server", () => {
     expect([...state.commands.keys()].sort()).toEqual([
       "charmi.audit",
       "charmi.restartServer",
+      "charmi.runBench",
       "charmi.runTest",
       "charmi.runTests",
       "charmi.showServerOutput",

@@ -41,7 +41,7 @@ import watch
 
 /// Every command charmc knows (the first five after `build` are
 /// dispatched before the build flags are parsed).
-const COMMANDS: [11][]u8 = [
+const COMMANDS: [12][]u8 = [
     "build",
     "run",
     "check",
@@ -53,6 +53,7 @@ const COMMANDS: [11][]u8 = [
     "audit",
     "cache",
     "fix",
+    "bench",
 ]
 
 /// `test`'s default per-test time limit in seconds.
@@ -118,6 +119,12 @@ pub const CliArgs = linear struct {
     list: bool,
     fail_fast: bool,
     timeout: u32,
+    /// `bench --time S` (in ms; 0: std.bench's 1 s), `--samples N`, `--save NAME`, `--compare
+    /// NAME` (phase 12i, D-2070, D-2071).
+    bench_time_ms: u64,
+    bench_samples: u32,
+    bench_save: ?Arg,
+    bench_compare: ?Arg,
     variants: bool,
     link_args: u32,
     link_arg_list: List(Arg),
@@ -185,6 +192,10 @@ pub const CliArgs = linear struct {
             list: false,
             fail_fast: false,
             timeout: DEFAULT_TEST_TIMEOUT,
+            bench_time_ms: 0,
+            bench_samples: 0,
+            bench_save: None,
+            bench_compare: None,
             variants: false,
             link_args: 0,
             link_arg_list: List(Arg).init(alloc),
@@ -309,6 +320,41 @@ fn is_command(c: []u8) bool {
         if k == c { return true }
     }
     false
+}
+
+/// `--time S`: seconds with up to three decimals, as milliseconds above 0 (None: invalid).
+fn seconds_ms(text: []u8) ?u64 {
+    if text.len == 0 or text.len > 12 { return None }
+    var ms: u64 = 0
+    var frac: i32 = -1
+    for c in text {
+        if c == 46 {
+            if frac >= 0 { return None }
+            frac = 0
+            continue
+        }
+        if c < 48 or c > 57 { return None }
+        if frac >= 3 { continue }
+        ms = ms *% 10 +% ((c - 48) as u64)
+        if frac >= 0 { frac += 1 }
+    }
+    var k = if frac < 0 { 0 } else { frac }
+    while k < 3 {
+        ms = ms *% 10
+        k += 1
+    }
+    if ms == 0 { None } else { Some(ms) }
+}
+
+/// A `--save` / `--compare` baseline name: a file name under target/bench/.
+fn baseline_name_ok(text: []u8) bool {
+    if text.len == 0 or text.len > 64 or text[0] == 46 { return false }
+    for c in text {
+        let ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+            c == 45 or c == 95 or c == 46
+        if not ok { return false }
+    }
+    true
 }
 
 fn timeout_ok(text: []u8) ?u32 {
@@ -462,7 +508,7 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             i = i +% 1
         } else if starts(x, "--error-format=") {
             a.error_format = Some(tail(argv, i, 15))
-        } else if (is(a, "build") or is(a, "test")) and
+        } else if (is(a, "build") or runs_tests(a)) and
             (x == "--variants" or starts(x, "--variants=")) {
             var r = tail(argv, i, 11)
             if x == "--variants" {
@@ -621,25 +667,65 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             push_arg(&mut a.search_paths, tail(argv, i, 2))?
         } else if starts(x, "--path=") {
             push_arg(&mut a.search_paths, tail(argv, i, 7))?
-        } else if is(a, "test") and x == "--filter" {
+        } else if runs_tests(a) and x == "--filter" {
             let fr = take_value(argv, i) ?? return needs_value(ds, x)
             match a.filter_list.push(fr) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
             a.filters = a.filters +% 1
             i = i +% 1
-        } else if is(a, "test") and starts(x, "--filter=") {
+        } else if runs_tests(a) and starts(x, "--filter=") {
             if a.filter_list.push(tail(argv, i, 9)) is Err(_) {
                 return Err(Abort.Internal)
             }
             a.filters = a.filters +% 1
-        } else if is(a, "test") and x == "--exact" {
+        } else if runs_tests(a) and x == "--exact" {
             a.exact = true
-        } else if is(a, "test") and x == "--no-run" {
+        } else if runs_tests(a) and x == "--no-run" {
             a.no_run = true
-        } else if is(a, "test") and x == "--list" {
+        } else if is(a, "bench") and (x == "--time" or starts(x, "--time=")) {
+            var r = tail(argv, i, 7)
+            if x == "--time" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.bench_time_ms = seconds_ms(text)
+                ?? return usage3(ds, "invalid --time `", text, "` (expected seconds, like 1 or 0.5)")
+        } else if is(a, "bench") and (x == "--samples" or starts(x, "--samples=")) {
+            var r = tail(argv, i, 10)
+            if x == "--samples" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.bench_samples = timeout_ok(text) ?? 0
+            if a.bench_samples == 0 {
+                return usage3(ds, "invalid --samples `", text, "` (expected a whole number above 0)")
+            }
+        } else if is(a, "bench") and (x == "--save" or starts(x, "--save=")) {
+            var r = tail(argv, i, 7)
+            if x == "--save" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            if not baseline_name_ok(val(argv, r)) {
+                return usage3(ds, "invalid --save name `", val(argv, r), "` (letters, digits, `-`, `_`, `.`)")
+            }
+            a.bench_save = Some(r)
+        } else if is(a, "bench") and (x == "--compare" or starts(x, "--compare=")) {
+            var r = tail(argv, i, 10)
+            if x == "--compare" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            if not baseline_name_ok(val(argv, r)) {
+                return usage3(ds, "invalid --compare name `", val(argv, r), "` (letters, digits, `-`, `_`, `.`)")
+            }
+            a.bench_compare = Some(r)
+        } else if runs_tests(a) and x == "--list" {
             a.list = true
-        } else if is(a, "test") and x == "--fail-fast" {
+        } else if runs_tests(a) and x == "--fail-fast" {
             a.fail_fast = true
-        } else if is(a, "test") and (x == "--timeout" or starts(x, "--timeout=")) {
+        } else if runs_tests(a) and (x == "--timeout" or starts(x, "--timeout=")) {
             var r = tail(argv, i, 10)
             if x == "--timeout" {
                 r = take_value(argv, i) ?? return needs_value(ds, x)
@@ -722,7 +808,7 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
         }
     }
-    if is(a, "test") {
+    if runs_tests(a) {
         match check_test_args(argv, a, ds)? {
             Parsed.Fine => {},
             Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
@@ -855,6 +941,9 @@ pub fn command(a: &CliArgs) []u8 {
 // The command is `c`.
 fn is(a: &CliArgs, c: []u8) bool { command(a) == c }
 
+/// `test` or `bench` (D-2069): the same flags, target selection and runner.
+fn runs_tests(a: &CliArgs) bool { is(a, "test") or is(a, "bench") }
+
 fn push_arg(l: &mut List(Arg), x: Arg) Abort!void {
     match l.push(x) {
         Ok(_) => Ok(),
@@ -880,7 +969,7 @@ fn dump_flag(d: Dump) []u8 {
 
 fn check_dump_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
     let flag = dump_flag(a.dump)
-    if is(a, "test") and same_dump(a.dump, Dump.Modules) {
+    if runs_tests(a) and same_dump(a.dump, Dump.Modules) {
         if a.variants { return usage(ds, "`--variants` cannot be combined with `--dump-modules`") }
         return Ok(Parsed.Fine)
     }
@@ -1133,7 +1222,7 @@ fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
 // `charmi help CMD`: the command's own usage text.
 fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let c = arg(argv, 1)
-    if c == "build" or c == "run" or c == "check" or c == "test" {
+    if c == "build" or c == "run" or c == "check" or c == "test" or c == "bench" {
         diagnostics.add(&mut out.stdout, usage_of(c))?
         return Ok(0)
     }
@@ -1231,7 +1320,7 @@ fn run_args(
     }
     if not a.variants and apply_profile(env, argv, a, out)? is Some(st) { return Ok(st) }
     let short = error_format(argv, a) == "short"
-    if is(a, "test") {
+    if runs_tests(a) {
         return cmd_test(env, argv, a, short, ds, out)
     }
     if a.files.len() == 0 {
@@ -1282,6 +1371,11 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
         "release"
     } else if a.level_given and a.opt_level == project.OPT_SIZE {
         "small"
+    } else if a.level_given and a.opt_level == 0 {
+        "dev"
+    } else if is(a, "bench") {
+        // Benchmarks time optimized code unless asked otherwise (D-2070).
+        "release"
     } else {
         "dev"
     }
@@ -1295,7 +1389,7 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
         dir.extend_from_slice(val(argv, *r))?
         // `test DIR` names the package's directory itself; find_manifest
         // walks up from a FILE's path as from its directory.
-        if not is(a, "test") { driver.dirname(&mut dir) }
+        if not runs_tests(a) { driver.dirname(&mut dir) }
     }
     var sp = project.search_path_init(&mut pre, ".")?
     defer sp.deinit()
@@ -2035,6 +2129,7 @@ fn cmd_test(
     opts.check_only = false
     opts.debug = a.debug
     opts.test_runner = true
+    opts.bench = is(a, "bench")
     flags_to_options(argv, a, &mut opts)
     match a.target { Some(x) => { opts.target = Some(val(argv, x)) }, None => {} }
     match a.stdlib { Some(x) => { opts.stdlib = Some(val(argv, x)) }, None => {} }
@@ -2061,10 +2156,15 @@ fn cmd_test(
         variant_links: vlinks.as_slice(),
         live: true,
         json: a.json,
+        bench: is(a, "bench"),
+        bench_time_ms: a.bench_time_ms,
+        bench_samples: a.bench_samples,
+        bench_save: match a.bench_save { Some(x) => Some(val(argv, x)), None => None },
+        bench_compare: match a.bench_compare { Some(x) => Some(val(argv, x)), None => None },
     }
     var hint = List(u8).init(ds.alloc())
     defer hint.deinit()
-    let _ = usage_hint("test", &mut hint)?
+    let _ = usage_hint(command(a), &mut hint)?
     let r = testrun.run_tests(
         env,
         &ta,

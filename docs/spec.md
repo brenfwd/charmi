@@ -919,6 +919,7 @@ extern "c" {
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
 | `std.testing` | `test "name" { ... }` blocks (top-level item), `test "t" (env: Env)` / `test "t" (alloc: Allocator)`, `expect_eq` returning errors (tests are `!void`), an automatic per-test leak check |
+| `std.bench` | `bench "name" { setup; measure { body } }` blocks (top-level item, the parameters of a `test`; exactly one `measure`, S010; `bench` and `measure` are contextual words): `charmi bench` runs them, `charmi test` skips them; `keep(x)` returns `x` hidden from the optimizer (an empty `asm` with a memory clobber); the runner sizes batches (about 10 ms) and reports per iteration the median CPU time, its median absolute deviation, the minimum, the wall clock and the allocations (D-2069..D-2071) |
 | `std.llvm` | the LLVM-C API for the self-hosted compiler (phase 8): `init` (once per process); `std.llvm.ir` (linear `Context`, `MemoryBuffer`, `Module`, `Builder`; `parse_ir`), `std.llvm.target` (linear `TargetMachine`, `emit` with frame sizes, host CPU), `std.llvm.passes` (charmi0's pipelines); no `@link`: linked with `tools/llvm_config.py`'s words (decisions D-470..D-479) |
 
 ### 7.6 Packages, directories and imports
