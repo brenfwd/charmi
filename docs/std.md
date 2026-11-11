@@ -932,13 +932,14 @@ pub fn main(env: Env) !void {
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
   help, short forms and enum values, subcommands and their options.  A program offers it as it likes, e.g. a
   `Completions(CompletionsArgs)` command whose struct has `@arg(positional = true) pub shell: cli.Shell`.
+  `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
   starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);
   `bool` values are `true`/`false`/`1`/`0`/`yes`/`no`; an empty value is an error except for text.
 * Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
   `Argv` given to `try_parse`.  Nothing is allocated.
 * Not yet (D-1806): `List(T)` for repeated
-  options, `ByteSize` values, a config file and `--print-config`, man pages,
+  options, `ByteSize` values, a config file and `--print-config`,
   bundled short switches (`-abc`).
 
 ## Portability (phase 6h)
