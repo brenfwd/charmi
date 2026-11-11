@@ -1,0 +1,100 @@
+# 32. JSON
+
+`std.json` parses into a `Document` you read by reference, writes with a streaming `Writer`, and derives
+`encode` and `decode` for your types by reflection.
+
+```charmi
+import std.io
+import std.json
+import std.json.write.ListWriter
+import std.mem.AllocError
+import std.str.String
+
+pub const Server = struct {
+    pub name: String,
+    pub port: u16,
+    @json.field("maxPlayers") pub max_players: u32,  // a different key in the JSON
+    @json.field(skip = true) pub cached: ?u64,  // not written, `None` when read
+
+    pub fn deinit(self: Self) void {  // `String` is linear, so `Server` is too
+        let Server { name, port: _, max_players: _, cached: _ } = self
+        name.deinit()
+    }
+}
+
+// Writing and parsing both have a `TooDeep` error, with different payloads, so one inferred
+// `!T` set cannot hold both: name the errors in an enum and let `?` lift each one.
+const AppError = enum {
+    @from Write(json.WriteError),
+    @from Parse(json.ParseError),
+    @from Io(io.IoError),
+    @from(AllocError) OutOfMemory,
+    @from(None) Missing,
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}
+
+fn run(env: &Env) AppError!void {
+    var out = env.stdout()
+    let alloc = env.allocator()
+
+    // Encode a struct (its public fields) into a growable buffer.
+    let s = Server {
+        name: String.from(alloc, "lobby")?,
+        port: 25565,
+        max_players: 20,
+        cached: Some(1)
+    }
+    defer s.deinit()
+    var lw = ListWriter.init(alloc)
+    defer lw.into_list().deinit()
+    var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+    json.encode(Server, &s, &mut w)?
+    w.finish()?
+    io.println(&mut out, "{}", lw.bytes())?
+
+    // Parse a document and read it by reference.
+    let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+    defer doc.deinit()
+    let port = doc.root().get("port")?  // `None` becomes `AppError.Missing`
+    io.println(&mut out, "port: {}", port.as_u64() ?? 0)?
+
+    // Decode it back into a struct.
+    match json.decode(Server, alloc, doc.root()) {
+        Ok(back) => {
+            defer back.deinit()
+            io.println(
+                &mut out,
+                "decoded: {} {} {} {:?}",
+                &back.name,
+                back.port,
+                back.max_players,
+                back.cached,
+            )?
+        },
+        Err(e) => io.println(&mut out, "decode failed: {:?}", e)?,
+    }
+    Ok()
+}
+```
+
+```console
+$ charmi run 32-json.charmi
+{"name":"lobby","port":25565,"maxPlayers":20}
+port: 25565
+decoded: lobby 25565 20 None
+```
+
+- `main` calls `run(&env)` and then finishes `env` itself, so `run` can use an explicit error enum.
+- `defer lw.into_list().deinit()` runs at the end, after the buffer was used.
+- `@json.field("maxPlayers")` renames a field; `@json.field(skip = true)` leaves it out.
+- `json.decode` builds owned values, so strings are `String`, and the decoded struct is freed with `deinit`.
+- `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.
+  A `JsonRef` borrows the document.
+- Every failure is a value with the byte offset; parsing is strict RFC 8259.
+
+Previous: [Command-line arguments](31-command-line.md) | [Index](README.md) | Next: [Binary protocols](33-binary-protocols.md)

@@ -1,0 +1,83 @@
+# 23. Reflection and annotations
+
+At compile time a type describes itself: its fields, variants, size and name. `comptime for` unrolls a loop
+over them. Annotations attach your own data to fields and types.
+
+```charmi
+import std.io
+import std.meta
+import std.str.fmt
+
+pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation is a plain struct
+
+const User = struct {
+    @label(name = "user id") pub id: u32,
+    pub name: []u8,
+    @label(hidden = true) pub password: []u8,
+    pub admin: bool,
+}
+
+const Color = enum { Red, Green, Blue }
+
+// Works for any struct: the loop is unrolled at compile time, one step per field.
+fn show(comptime T: type, x: &T, out: &mut io.Stdout) io.IoError!void {
+    io.println(out, "{} ({} fields, {} bytes):", T.name, T.fields.len, T.size)?
+    comptime for f in T.fields {
+        const hidden = comptime { match f.annotation(label) { Some(l) => l.hidden, None => false } }
+        const key = comptime {
+            match f.annotation(label) { Some(l) => l.name ?? f.name, None => f.name }
+        }
+        comptime if hidden {
+            io.println(out, "  {}: ***", key)?
+        } else {
+            io.println(out, "  {}: {}", key, @field(x, f.name))?
+        }
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let u = User { id: 7, name: "ada", password: "hunter2", admin: true }
+    show(User, &u, &mut out)?
+    io.print(&mut out, "Color:")?
+    comptime for v in Color.variants { io.print(&mut out, " {}", v.name)? }
+    io.println(&mut out, "")?
+    let c = Color.Green
+    io.println(&mut out, "{} is variant {}", meta.tag_name(Color, &c), c as u8)?
+    io.println(
+        &mut out,
+        "u16: {} bits, max {}; User has `admin`: {}",
+        u16.BITS,
+        u16.MAX,
+        User.has("admin"),
+    )?
+    fmt("{}\n", comptime { if User.linear { "linear" } else { "free" } }).write_to(&mut out)?
+    Ok()
+}
+```
+
+```console
+$ charmi run 23-reflection-and-annotations.charmi
+User (4 fields, 40 bytes):
+  user id: 7
+  name: ada
+  password: ***
+  admin: true
+Color: Red Green Blue
+Green is variant 1
+u16: 16 bits, max 65535; User has `admin`: true
+free
+```
+
+- An annotation is a plain struct. `@label(name = "user id")` is checked like the literal
+  `label { name: "user id" }`; a left-out `?T` field is `None` and a `bool` is `false`.
+- Read one with `f.annotation(label)` on a field row, or `annotation.of_field(T, "name", label)` from
+  `std.meta.annotation`.
+- A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
+  `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
+- `@field(x, "name")` reads a field by a comptime name.
+- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
+
+Previous: [Interfaces and dyn](22-interfaces-and-dyn.md) | [Index](README.md) | Next: [Macros](24-macros.md)

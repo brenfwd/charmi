@@ -1,0 +1,52 @@
+# 17. Closures
+
+A closure is written `fn |captures| (params) Result { body }`. Captures are listed explicitly: by value
+(`x`), by reference (`&x`) or by mutable reference (`&mut x`). Without captures, leave out the `||`.
+
+```charmi
+import std.collections.List
+import std.io
+
+fn twice(f: fn(i32) i32, x: i32) i32 { f(f(x)) }
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let inc = fn (x: i32) i32 { x +% 1 }  // no captures: an ordinary `fn` value
+    io.println(&mut out, "twice inc: {}", twice(inc, 5))?
+    io.println(&mut out, "inline: {}", twice(fn (x) { x *% 3 }, 2))?  // types from the expected `fn(i32) i32`
+
+    let step: i32 = 10
+    let add_step = fn |step| (x: i32) i32 { x +% step }  // captures are listed: by value ...
+    var calls: u32 = 0
+    var count = fn |&mut calls| () void { calls = calls +% 1 }  // ... or by `&mut` (then the closure is a `var`)
+    count()
+    count()
+    io.println(&mut out, "add_step: {}, calls: {}", add_step(1), calls)?
+
+    var xs = List(u32).init(env.allocator())
+    defer xs.deinit()
+    for x in [5u32, 3, 9, 1] { xs.push(x)? }
+    xs.sort_by(fn (a, b) { *a > *b })?  // descending (a stable sort may allocate)
+    let limit: u32 = 4
+    let big = xs.find(fn |limit| (x: &u32) bool { *x > limit })  // the first element over 4
+    io.println(&mut out, "sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
+    Ok()
+}
+```
+
+```console
+$ charmi run 17-closures.charmi
+twice inc: 7
+inline: 18
+add_step: 11, calls: 2
+sorted first 9, found 9
+```
+
+- Where the expected type is known (a `fn(i32) i32` parameter), parameter and result types can be left out.
+- A closure with a `&mut` capture must be a `var`, because calling it changes it.
+- `sort_by` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
+- A closure without captures is an ordinary `fn` value and can be stored or returned.
+- `sort_by` takes a comparison, `find` and `position` take a predicate.
+
+Previous: [Generics and comptime](16-generics-and-comptime.md) | [Index](README.md) | Next: [Linear types and defer](18-linear-types-and-defer.md)
