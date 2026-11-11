@@ -370,14 +370,20 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
-- **Relocatable entries (slice 12a2, next).**  12a's `build` key holds the working directory, the entry file as
-  given, `PATH`, `HOME` and std's absolute directory, and its input log records absolute paths (realpath answers,
-  std's files).  The user's requirement (2026-11-11): keys and entries machine-independent and shareable (no absolute
-  paths, user names or `$HOME`; paths relative to the package or workspace root and to std's root), so a monorepo's
-  remote cache works later.  Plan: anchors (the workspace root, std's root, the package cache) replaced by fixed
-  tokens in the key, the log and the diagnostics' file paths when stored, expanded when replayed; a new format word,
-  so old entries are ignored.  tests/charmc/test_buildcache.py `RelocationTests` (two marked `expectedFailure`) are
-  the acceptance test.
+- **Relocatable entries**: done in 12a2 (D-2006).  Left (its reviews, 2026-11-11): (1) an absolute entry path,
+  `-I` or `[source] path` root makes `span.file` absolute, which pins the entry (a value path relative to the package
+  root would make it shareable, but changes what `span.file` says: a language decision); (2) a `-g` build is pinned
+  unless `--debug-prefix-map` maps every anchor away (12l, the remote cache, is where it pays); (3) a checkout and a
+  symlinked one may miss each other (an anchor as found vs. its real path: sound, not shared); (4) a directory
+  listing is logged whole, so a stray file in a source root (`.x.swp`, `charmc build` with no FILE from `src/`
+  writing `./x` there) is a miss: log only the names an import can use (`*.charmi` and directories); (5) a cache
+  directory owned by another user, or a symlink to a group-writable one, is ignored silently: `cache stats` / `cache
+  dir` should say "not used: <reason>" (coordinate with 12c's `cache` commands); (6) `charmc build` with no FILE is
+  keyed by the working directory, so `build` from `src/` and from the root are two entries: 12c's `charmi` command
+  should resolve the package first and key from its root, as Cargo does; (7) the pin digest covers every anchor, so a
+  pinned entry misses under another `$HOME` even when its output names only the package root; (8) the IR text is
+  searched for anchors as written, not in LLVM's escaped form (`\C3\A9`): the value-path and file-content pins cover
+  the ways known to put a path into a constant.
 - **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
   link's checks read the CIR).
 - **`ast` and `check` namespaces** and the checked-std cache: slice 12b.

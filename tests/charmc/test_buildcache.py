@@ -76,6 +76,36 @@ pub fn main() i32 {
 }
 """
 EXPECTED = "util 41 helper 1 embed 3\n"
+FLEN = """import std.meta
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+fn flen(comptime t: Tokens) Tokens {
+    let n: u32 = t.span().file.len.truncate(u32)
+    let l = meta.lit(n)
+    quote { $l }
+}
+
+pub fn main() i32 {
+    let n: u32 = flen({ x })
+    unsafe { printf("len %u\\n".ptr, n) }
+    0
+}
+"""
+USESTD = """import std.mem
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+pub fn main() i32 {
+    let n: i32 = if mem.eql(u8, "ab", "ab") { 1 } else { 0 }
+    unsafe { printf("std %d\\n".ptr, n) }
+    0
+}
+"""
 
 
 def charmc() -> str:
@@ -567,7 +597,9 @@ class RelocationTests(CacheCase):
     REL_OUTS = ("out/prog", "out/prog.ll", "out/prog.o", "out/prog.d")
 
     def copies(self) -> tuple[str, str]:
-        # Different absolute paths, of different lengths.
+        # Different absolute paths, of different lengths; src/usestd.charmi
+        # reads std's modules (their paths hang from std's root).
+        write(os.path.join(self.pkg, "src", "usestd.charmi"), USESTD)
         a = os.path.join(self.tmp, "a", "pkg")
         b = os.path.join(self.tmp, "bb", "deeper", "pkg")
         for d in (a, b):
@@ -575,15 +607,12 @@ class RelocationTests(CacheCase):
             os.mkdir(os.path.join(d, "out"))
         return a, b
 
-    # Relocatable keys and logs are slice 12a2 (docs/backlog.md "Build cache: relocatable entries", D-2000):
-    # 12a keys the working directory, the entry file as given, PATH, HOME and std's absolute path.
-    @unittest.expectedFailure
     def test_other_directory_hits(self) -> None:
         a, b = self.copies()
         for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ()),
-                           (["check", "src/main.charmi"], ())):
-            ra, oa = self.compile(args, outs, cwd=a)
-            self.assertOutcome(oa, "miss", f"`{' '.join(args)}` in {a}", ra)
+                           (["check", "src/main.charmi"], ()), (["run", "src/usestd.charmi"], ())):
+            # (`run` may hit the entry `build` stored: both make an executable.)
+            ra, _oa = self.compile(args, outs, cwd=a)
             rb, ob = self.compile(args, outs, cwd=b)
             self.assertOutcome(ob, "hit", f"`{' '.join(args)}` in {b} after {a}", rb)
             self.assertSameResult(ra, rb, f"`{' '.join(args)}` in two directories")
@@ -600,12 +629,10 @@ class RelocationTests(CacheCase):
         p = subprocess.run([os.path.join(b, "out", "prog")], capture_output=True, timeout=60)
         self.assertEqual(p.stdout.decode(), "util 42 helper 1 embed 3\n")
 
-    # Relocatable keys and logs are slice 12a2 (docs/backlog.md "Build cache: relocatable entries", D-2000):
-    # 12a keys the working directory, the entry file as given, PATH, HOME and std's absolute path.
-    @unittest.expectedFailure
     def test_no_machine_paths_in_entries(self) -> None:
         a, b = self.copies()
-        for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ())):
+        for args, outs in ((self.REL_ARGS, self.REL_OUTS), (["run", "src/main.charmi"], ()),
+                           (["run", "src/usestd.charmi"], ())):
             self.run_charmc(args, outs, cwd=a)
         needles: dict[str, bytes] = {}
         for what, text in (("the temporary root", self.tmp), ("its real path", os.path.realpath(self.tmp)),
@@ -633,6 +660,98 @@ class RelocationTests(CacheCase):
         if found:
             self.fail("entries hold machine-specific paths (a cache shared across machines needs none):\n"
                       + "\n".join(found))
+
+    def test_absolute_entry_path_is_pinned(self) -> None:
+        # An absolute entry path makes the program's value paths (`span.file`) absolute: comptime code may compute
+        # with them, so the entry is pinned to its directory (D-2006): another checkout misses, the same one hits.
+        a, b = self.copies()
+        args_a = ["check", os.path.join(a, "src", "main.charmi")]
+        self.compile(args_a, cwd=a)
+        args_b = ["check", os.path.join(b, "src", "main.charmi")]
+        rb, ob = self.compile(args_b, cwd=b)
+        self.assertOutcome(ob, "miss", "the second directory", rb)
+        self.assertSameResult(rb, self.run_charmc(args_b + ["--no-cache"], cwd=b), "the second directory and --no-cache")
+        ra, oa = self.compile(args_a, cwd=a)
+        self.assertOutcome(oa, "hit", "the first directory again", ra)
+
+    def test_debug_info_is_pinned(self) -> None:
+        # -g writes the source directories into the object: an entry from another directory must not
+        # serve it (it is pinned to its anchors); the same directory still hits (its local copy).
+        a, b = self.copies()
+        args, outs = self.REL_ARGS + ["-g"], self.REL_OUTS
+        self.compile(args, outs, cwd=a)
+        rb, ob = self.compile(args, outs, cwd=b)
+        self.assertOutcome(ob, "miss", "-g in another directory", rb)
+        self.assertSameResult(rb, self.run_charmc(args + ["--no-cache"], outs, cwd=b), "-g and --no-cache")
+        ra2, oa2 = self.compile(args, outs, cwd=a)
+        self.assertOutcome(oa2, "hit", "-g again in the first directory", ra2)
+
+    def test_path_and_home_are_not_keys(self) -> None:
+        # Another PATH (finding the same C compiler) or HOME is the same compile.
+        bindir = os.path.join(self.tmp, "bin")
+        os.mkdir(bindir)
+        home = os.path.join(self.tmp, "home")
+        os.mkdir(home)
+        args, outs = self.build_args()
+        r1, o1 = self.compile(args, outs)
+        self.assertOutcome(o1, "miss", "first compile", r1)
+        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "HOME": home}
+        r2, o2 = self.compile(args, outs, env)
+        self.assertOutcome(o2, "hit", "another PATH and HOME", r2)
+        self.assertSameResult(r1, r2, "another PATH and HOME")
+
+    def test_c_compiler_found_elsewhere_on_path_misses(self) -> None:
+        # The C compiler is keyed by what PATH finds: a wrapper named clang first on PATH is another one.
+        real = shutil.which("clang") or shutil.which("cc")
+        if real is None:
+            self.skipTest("no C compiler")
+        bindir = os.path.join(self.tmp, "bin")
+        log = os.path.join(self.tmp, "cc.log")
+        write(os.path.join(bindir, "clang"), f'#!/bin/sh\necho "$@" >> {log}\nexec {real} "$@"\n')
+        os.chmod(os.path.join(bindir, "clang"), 0o755)
+        self.miss_after(lambda: None, env2={"PATH": bindir + os.pathsep + os.environ.get("PATH", "")})
+        self.assertTrue(os.path.exists(log), "the build did not run the clang found first on PATH")
+
+    def test_checkouts_keep_their_own_entries(self) -> None:
+        # Two checkouts whose files differ each keep their last compile (the local copy of an entry): a, then
+        # an edited copy, then a again hits.
+        a, b = self.copies()
+        write(os.path.join(b, "src", "util.charmi"), "pub fn value() i32 { 42 }\n")
+        args = ["check", "src/main.charmi"]
+        self.compile(args, cwd=a)
+        rb, ob = self.compile(args, cwd=b)
+        self.assertOutcome(ob, "miss", "the edited copy", rb)
+        ra, oa = self.compile(args, cwd=a)
+        self.assertOutcome(oa, "hit", "the first checkout again", ra)
+
+    def test_absolute_root_in_manifest_is_pinned(self) -> None:
+        # Correctness review (12a2): a `[source] path` that names the first checkout's directory must not be
+        # relocated to the second's on a hit (the second compile reads the first checkout's files).
+        a = os.path.join(self.tmp, "a", "pkg")
+        shutil.copytree(self.pkg, a)
+        write(os.path.join(a, "charmi.toml"), TOML.replace('path = ["extra"]', f'path = ["{a}/extra"]'))
+        b = os.path.join(self.tmp, "bb", "pkg")
+        shutil.copytree(a, b)
+        args = ["run", "src/main.charmi"]
+        ra, _ = self.compile(args, cwd=a)
+        self.assertEqual(ra.stdout.decode(), EXPECTED, ra.show())
+        write(os.path.join(a, "extra", "helper.charmi"), "pub fn value() i32 { 2 }\n")
+        rb, ob = self.compile(args, cwd=b)
+        self.assertSameResult(rb, self.run_charmc(args + ["--no-cache"], cwd=b), "the second checkout and --no-cache")
+        self.assertEqual(rb.stdout.decode(), "util 41 helper 2 embed 3\n", rb.show())
+
+    def test_file_path_seen_by_comptime_is_pinned(self) -> None:
+        # Correctness review (12a2): with an absolute entry path, `span.file` is absolute; a macro that returns
+        # its length must not be replayed in a directory of another length.
+        a, b = self.copies()
+        for d in (a, b):
+            write(os.path.join(d, "src", "flen.charmi"), FLEN)
+        outs = []
+        for d in (a, b):
+            r, _ = self.compile(["run", os.path.join(d, "src", "flen.charmi")], cwd=d)
+            outs.append(r.stdout.decode())
+            self.assertEqual(r.stdout.decode(), f"len {len(os.path.join(d, 'src', 'flen.charmi'))}\n", r.show())
+        self.assertNotEqual(outs[0], outs[1])
 
 
 class CacheCommandTests(CacheCase):

@@ -20,6 +20,7 @@
 
 import buildcache
 import buildcache.Rd
+import cheaders
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -48,11 +49,11 @@ fn flag(parts: &mut List(u8), b: bool) Abort!void {
     buildcache.push_word(parts, if b { "1" } else { "0" })
 }
 
-fn opt_word(parts: &mut List(u8), v: ?[]u8) Abort!void {
+fn opt_word(anchors: []u8, parts: &mut List(u8), v: ?[]u8) Abort!void {
     match v {
         Some(x) => {
             buildcache.push_word(parts, "1")?
-            buildcache.push_word(parts, x)
+            word(anchors, parts, x)
         },
         None => buildcache.push_word(parts, "0"),
     }
@@ -60,6 +61,8 @@ fn opt_word(parts: &mut List(u8), v: ?[]u8) Abort!void {
 
 /// The key of the `build` entry of compiling `path` with `opts` (settled),
 /// into `out`; false when this compile is not served by the namespace.
+/// Every path in it is relative to an anchor (`anchors_of`, D-2006), so the
+/// same package in another directory or on another machine has the same key.
 pub fn build_key(
     env: &Env,
     ds: &mut Diagnostics,
@@ -82,44 +85,51 @@ pub fn build_key(
         comp.deinit()
         return Ok(false)
     }
+    var an = List(u8).init(heap.page())
+    errdefer an.deinit()
+    anchors_of(env, path, opts, &mut an)?
+    let a = an.as_slice()
     var p = List(u8).init(heap.page())
     errdefer p.deinit()
     let w = &mut p
     // The entry file as given, and where the compile ran.
     buildcache.push_word(w, "path")?
-    buildcache.push_word(w, path)?
+    word(a, w, path)?
     var cwd = List(u8).init(heap.page())
     errdefer cwd.deinit()
     if not sys.cwd_into(&mut cwd) {
         cwd.deinit()
+        an.deinit()
         comp.deinit()
         p.deinit()
         return Ok(false)
     }
-    buildcache.push_word(w, cwd.as_slice())?
+    word(a, w, cwd.as_slice())?
     cwd.deinit()
+    // How the anchors lie in each other.
+    order_words(a, w)?
     // The front end's flags.
     buildcache.push_word(w, "front")?
-    opt_word(w, opts.target)?
-    opt_word(w, opts.cpu)?
+    opt_word(a, w, opts.target)?
+    opt_word(a, w, opts.cpu)?
     // `--cpu native` is the host's CPU: its name and features (a cache on a
     // shared home directory serves several hosts).
     if opts.cpu is Some(c) and mem.eql(u8, c, "native") { targets.host_cpu_words(w)? }
-    opt_word(w, opts.target_features)?
-    opt_word(w, opts.stdlib)?
+    opt_word(a, w, opts.target_features)?
+    opt_word(a, w, opts.stdlib)?
     var std_dir = List(u8).init(heap.page())
     errdefer std_dir.deinit()
     driver.default_stdlib(env, &mut std_dir)?
-    buildcache.push_word(w, std_dir.as_slice())?
+    word(a, w, std_dir.as_slice())?
     std_dir.deinit()
     buildcache.push_word(w, "roots")?
     buildcache.word_u64(w, opts.search_paths.len as u64)?
-    for d in opts.search_paths { buildcache.push_word(w, d)? }
-    opt_word(w, opts.package_cache)?
+    for d in opts.search_paths { word(a, w, d)? }
+    opt_word(a, w, opts.package_cache)?
     var pkg = List(u8).init(heap.page())
     errdefer pkg.deinit()
     driver.package_cache_of(env, opts, &mut pkg)?
-    buildcache.push_word(w, pkg.as_slice())?
+    word(a, w, pkg.as_slice())?
     pkg.deinit()
     buildcache.word_u64(w, match opts.main_stack { Some(n) => n +% 1, None => 0 })?
     buildcache.word_u64(w, (opts.leak_check as usize) as u64)?
@@ -133,32 +143,37 @@ pub fn build_key(
     flag(w, opts.entry_main)?
     buildcache.push_word(w, "test_files")?
     buildcache.word_u64(w, opts.test_files.len as u64)?
-    for f in opts.test_files { buildcache.push_word(w, f)? }
+    for f in opts.test_files { word(a, w, f)? }
     // The back end's.
     buildcache.push_word(w, "back")?
     buildcache.word_u64(w, opts.opt_level as u64)?
     flag(w, opts.debug)?
     flag(w, opts.output.is_some())?
     buildcache.word_u64(w, opts.debug_prefix_maps.len as u64)?
-    for m in opts.debug_prefix_maps { buildcache.push_word(w, m)? }
+    for m in opts.debug_prefix_maps { word(a, w, m)? }
     // The environment: the C compiler (the C facts, N002's symbol tables,
-    // the link) and how it is found, the parser's nesting limit, std's
-    // location.
+    // the link) by what it is, not by how PATH finds it; the parser's
+    // nesting limit; std's location; the C header search variables.
     buildcache.push_word(w, "env")?
-    for name in &ENV_NAMES { opt_word(w, env.vars().get(name))? }
+    tool_words(env, a, w)?
+    for name in &ENV_NAMES { opt_word(a, w, env.vars().get(name))? }
     let _ = ds
     buildcache.key_of("build", comp.as_slice(), p.as_slice(), out)?
     p.deinit()
+    an.deinit()
     comp.deinit()
     Ok(true)
 }
 
-const ENV_NAMES: [12][]u8 = [
-    "CC",
-    "PATH",
+// `x` with its anchors as tokens, as a key word.
+fn word(anchors: []u8, parts: &mut List(u8), x: []u8) Abort!void {
+    buildcache.tokenize(anchors, x, parts)?
+    buildcache.push_word(parts, "")
+}
+
+const ENV_NAMES: [10][]u8 = [
     "CHARMI_MAX_NESTING",
     "CHARMI_STDLIB",
-    "HOME",
     // Where the C compiler finds headers (cheaders.SEARCH_ENV).
     "CPATH",
     "C_INCLUDE_PATH",
@@ -167,7 +182,166 @@ const ENV_NAMES: [12][]u8 = [
     "CCC_OVERRIDE_OPTIONS",
     "COMPILER_PATH",
     "SDKROOT",
+    // Whether a pkg-config is found (OpenSSL's link) is the link's, which
+    // a hit redoes; nothing else of PATH reaches a compile.
+    "PKG_CONFIG_PATH",
 ]
+
+// The C compiler (`$CC`, else clang or cc on PATH: driver.linker_command)
+// as key words: the program PATH resolves it to, by its real path relative
+// to an anchor (or $HOME) and its size, then the rest of its words.  What
+// the compile learned from it (the C facts, an `@link` library's symbols)
+// is in the input log, which a hit asks again; the link is redone on every
+// hit.
+fn tool_words(env: &Env, anchors: []u8, parts: &mut List(u8)) Abort!void {
+    var cc = List([]u8).init(heap.page())
+    errdefer cc.deinit()
+    driver.linker_command(env, &mut cc)?
+    buildcache.push_word(parts, "cc")?
+    buildcache.word_u64(parts, cc.len() as u64)?
+    var found = List(u8).init(heap.page())
+    errdefer found.deinit()
+    var real = List(u8).init(heap.page())
+    errdefer real.deinit()
+    var k: usize = 0
+    for x in cc.as_slice() {
+        if k == 0 {
+            let got = match cheaders.which_path(env, x, &mut found) {
+                Ok(b) => b,
+                Err(_) => return Err(Abort.Internal),
+            }
+            if got and inputs.realpath_now(found.as_slice(), &mut real) {
+                word(anchors, parts, real.as_slice())?
+                let size = match env.fs().stat(real.as_slice()) {
+                    Ok(m) => m.size(),
+                    Err(_) => 0,
+                }
+                buildcache.word_u64(parts, size)?
+            } else {
+                buildcache.push_word(parts, "?")?
+                word(anchors, parts, x)?
+            }
+        } else {
+            word(anchors, parts, x)?
+        }
+        k = k +% 1
+    }
+    real.deinit()
+    found.deinit()
+    cc.deinit()
+    Ok()
+}
+
+// For each two anchors (but `$HOME`, which the compile never asks about),
+// whether one holds the other: whether a path is below std's directory, say,
+// is decided on the directories themselves.  (Their sort order is not
+// keyed: what charmc sorts by path, the `--emit-deps` list, it sorts when
+// it writes, after the replay expanded the paths.)
+fn order_words(anchors: []u8, parts: &mut List(u8)) Abort!void {
+    buildcache.push_word(parts, "anchors")?
+    var i: usize = 0
+    while i < anchors.len {
+        let ie = nul_at(anchors, i +% 1)
+        let di = anchors.slice(i +% 1, ie) ?? ""
+        var j: usize = 0
+        while j < anchors.len {
+            let je = nul_at(anchors, j +% 1)
+            let dj = anchors.slice(j +% 1, je) ?? ""
+            let li = *(anchors.get(i) ?? &0u8)
+            let lj = *(anchors.get(j) ?? &0u8)
+            if i != j and
+                buildcache.real_letter(li) != buildcache.real_letter(buildcache.ANCHOR_HOME) and
+                buildcache.real_letter(lj) != buildcache.real_letter(buildcache.ANCHOR_HOME) and
+                mem.starts_with(u8, dj, di) and
+                *(dj.get(di.len) ?? &0u8) == 47 {
+                var rel = List(u8).init(heap.page())
+                errdefer rel.deinit()
+                oom(rel.push(li))?
+                oom(rel.push(lj))?
+                buildcache.push_word(parts, rel.as_slice())?
+                rel.deinit()
+            }
+            j = je +% 1
+        }
+        i = ie +% 1
+    }
+    Ok()
+}
+
+fn nul_at(a: []u8, i: usize) usize {
+    var j = i
+    while j < a.len and *(a.get(j) ?? &0u8) != 0 { j = j +% 1 }
+    j
+}
+
+/// The anchors of compiling `path` with `opts` (buildcache.add_anchor,
+/// D-2006) into `out`: the package root `P` (the directory of the nearest
+/// charmi.toml at or above the entry file's, else the entry file's
+/// directory), the repository `W` around it (the nearest directory at or
+/// above it with a `.git`), std `S`, the package cache `C` and `$HOME` `H`;
+/// each also as its real path (the lower-case letter) when that differs.
+pub fn anchors_of(env: &Env, path: []u8, opts: &Options, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    var m = List(u8).init(heap.page())
+    errdefer m.deinit()
+    if driver.abspath(if path.len == 0 { "." } else { path }, &mut d) {
+        if path.len > 0 { driver.dirname(&mut d) }
+        oom(m.extend_from_slice(d.as_slice()))?
+        if driver.find_manifest(env, &mut m) {
+            d.clear()
+            oom(d.extend_from_slice(m.as_slice()))?
+        }
+        anchor_pair(out, buildcache.ANCHOR_PACKAGE, d.as_slice())?
+        // The repository: path dependencies beside the package.
+        loop {
+            m.clear()
+            oom(m.extend_from_slice(d.as_slice()))?
+            put(&mut m, "/.git")?
+            if inputs.exists_now(env, m.as_slice()) {
+                anchor_pair(out, buildcache.ANCHOR_REPO, d.as_slice())?
+                break
+            }
+            let before = d.len()
+            driver.dirname(&mut d)
+            if d.len() == before or d.len() <= 1 { break }
+        }
+    }
+    m.clear()
+    match opts.stdlib {
+        Some(x) => put(&mut m, x)?,
+        None => driver.default_stdlib(env, &mut m)?,
+    }
+    if driver.abspath(m.as_slice(), &mut d) {
+        anchor_pair(out, buildcache.ANCHOR_STD, d.as_slice())?
+    }
+    m.clear()
+    driver.package_cache_of(env, opts, &mut m)?
+    if driver.abspath(m.as_slice(), &mut d) {
+        anchor_pair(out, buildcache.ANCHOR_PKG_CACHE, d.as_slice())?
+    }
+    if env.vars().get("HOME") is Some(h) and
+        driver.normpath(h, &mut d) and
+        mem.starts_with(u8, h, "/") {
+        anchor_pair(out, buildcache.ANCHOR_HOME, d.as_slice())?
+    }
+    m.deinit()
+    d.deinit()
+    Ok()
+}
+
+// Anchor `letter` at `dir`, and its lower case at `dir`'s real path.
+fn anchor_pair(out: &mut List(u8), letter: u8, dir: []u8) Abort!void {
+    buildcache.add_anchor(out, letter, dir)?
+    var r = List(u8).init(heap.page())
+    errdefer r.deinit()
+    if inputs.realpath_now(dir, &mut r) {
+        buildcache.add_anchor(out, buildcache.real_letter(letter), r.as_slice())?
+    }
+    r.deinit()
+    Ok()
+}
 
 /// Starts the input log of a compile of `path` with `opts` that may store
 /// a `build` entry: its key into `key`; false (no log, `key` empty) when
@@ -183,7 +357,11 @@ pub fn begin(
         key.clear()
         return Ok(false)
     }
-    ds.log_start()
+    var an = List(u8).init(heap.page())
+    errdefer an.deinit()
+    anchors_of(env, path, opts, &mut an)?
+    ds.log_start_at(an.as_slice())
+    an.deinit()
     Ok(true)
 }
 
@@ -277,6 +455,45 @@ fn rec_less(log: []u8, recs: &List(Record), x: u32, y: u32) bool {
     diagnostics.compare_bytes(inputs.part(log, a.a0, a.a1), inputs.part(log, b.a0, b.a1)) < 0
 }
 
+// Whether a source file's value path (what comptime code sees as
+// `span.file`, D-179: a path as found for the program's own files, `<std>/`
+// for std's) names an anchor directory: code may have computed with it
+// (its length, a hash in an instance key) in ways `mentions` cannot see in
+// the output.
+fn files_mention(ds: &Diagnostics, anchors: []u8) bool {
+    var i: u32 = 0
+    loop {
+        let f = ds.file(i) ?? return false
+        if buildcache.mentions(anchors, ds.get_text(f.value_path)) { return true }
+        i = i +% 1
+    }
+}
+
+// The records of `log` (deduplicated) with their arguments and answers
+// relocated (`buildcache.tokenize`), into `out`; false when it is malformed.
+fn relocate_log(anchors: []u8, log: []u8, out: &mut List(u8)) Abort!bool {
+    var recs = List(Record).init(heap.page())
+    errdefer recs.deinit()
+    if not inputs.records(log, &mut recs) {
+        recs.deinit()
+        return Ok(false)
+    }
+    var t = List(u8).init(heap.page())
+    errdefer t.deinit()
+    for r in recs.iter() {
+        buildcache.w_u8(out, r.op)?
+        t.clear()
+        buildcache.tokenize(anchors, inputs.part(log, r.a0, r.a1), &mut t)?
+        buildcache.w_bytes(out, t.as_slice())?
+        t.clear()
+        buildcache.tokenize(anchors, inputs.part(log, r.b0, r.b1), &mut t)?
+        buildcache.w_bytes(out, t.as_slice())?
+    }
+    t.deinit()
+    recs.deinit()
+    Ok(true)
+}
+
 /// Stores the `build` entry `key` of the compile that just ended
 /// (`compiled`: what it returned, None when it was aborted; `start`: how
 /// many diagnostics there were before it), if it ended where the cache can
@@ -348,11 +565,49 @@ fn store_in(
         deps.deinit()
         return Ok()
     }
-    buildcache.w_bytes(&mut payload, log.as_slice())?
+    // Relocated (D-2006): the log's paths and the `--emit-deps` list hang
+    // from the anchors as tokens.
+    var an = List(u8).init(heap.page())
+    errdefer an.deinit()
+    anchors_of(env, path, opts, &mut an)?
+    let a = an.as_slice()
+    var rel = List(u8).init(heap.page())
+    errdefer rel.deinit()
+    if not relocate_log(a, log.as_slice(), &mut rel)? {
+        rel.deinit()
+        an.deinit()
+        log.deinit()
+        payload.deinit()
+        deps.deinit()
+        return Ok()
+    }
+    buildcache.w_bytes(&mut payload, rel.as_slice())?
+    rel.deinit()
     log.deinit()
     var dx = List(u8).init(heap.page())
     errdefer dx.deinit()
     ds.export_from(start, &mut dx)?
+    var la = List(u8).init(heap.page())
+    errdefer la.deinit()
+    if ok { driver.package_link_args_of(res, ds, &mut la)? }
+    // What the compile wrote that names an anchor (a diagnostic with an
+    // absolute path, `-g`'s directories, a path in a constant) is the same
+    // only with the same anchors: such an entry is pinned to them (by their
+    // digest, so the entry still holds no path).
+    var pin = List(u8).init(heap.page())
+    errdefer pin.deinit()
+    if ds.log.pinned or
+        files_mention(ds, a) or
+        buildcache.mentions(a, dx.as_slice()) or
+        buildcache.mentions(a, la.as_slice()) or
+        buildcache.mentions(a, res.libs.as_slice()) or
+        buildcache.mentions(a, res.ir.as_slice()) or
+        buildcache.mentions(a, res.ir_out.as_slice()) or
+        buildcache.mentions(a, res.object.as_slice()) {
+        oom(buildcache.digest(a, &mut pin))?
+    }
+    buildcache.w_bytes(&mut payload, pin.as_slice())?
+    pin.deinit()
     buildcache.w_bytes(&mut payload, dx.as_slice())?
     dx.deinit()
     buildcache.w_bool(&mut payload, ok)?
@@ -362,13 +617,17 @@ fn store_in(
     )?
     buildcache.w_bytes(&mut payload, res.libs.as_slice())?
     buildcache.w_bool(&mut payload, res.needs_libm)?
-    var la = List(u8).init(heap.page())
-    errdefer la.deinit()
-    if ok { driver.package_link_args_of(res, ds, &mut la)? }
     buildcache.w_bytes(&mut payload, la.as_slice())?
     la.deinit()
     buildcache.w_u32(&mut payload, u32.try_from(deps.len()) ?? 0)?
-    for t in deps.iter() { buildcache.w_bytes(&mut payload, ds.get_text(*t))? }
+    var t1 = List(u8).init(heap.page())
+    errdefer t1.deinit()
+    for t in deps.iter() {
+        t1.clear()
+        buildcache.tokenize(a, ds.get_text(*t), &mut t1)?
+        buildcache.w_bytes(&mut payload, t1.as_slice())?
+    }
+    t1.deinit()
     deps.deinit()
     var tests = List(TestEntry).init(heap.page())
     errdefer tests.deinit()
@@ -379,7 +638,15 @@ fn store_in(
         buildcache.w_bytes(&mut payload, ds.get_text(t.name))?
     }
     tests.deinit()
-    if buildcache.store(env, "build", key, payload.as_slice()) { buildcache.maybe_evict(env) }
+    var local = List(u8).init(heap.page())
+    errdefer local.deinit()
+    local_key(a, key, &mut local)?
+    let stored = buildcache.store(env, "build", local.as_slice(), payload.as_slice())
+    local.deinit()
+    an.deinit()
+    if buildcache.store(env, "build", key, payload.as_slice()) or stored {
+        buildcache.maybe_evict(env)
+    }
     payload.deinit()
     Ok()
 }
@@ -402,14 +669,54 @@ pub fn replay(
         key.deinit()
         return Ok(None)
     }
+    // This checkout's own entry first, then the shared one (another
+    // checkout's, or this one's before an edit elsewhere replaced it).
+    var an = List(u8).init(heap.page())
+    errdefer an.deinit()
+    anchors_of(env, path, opts, &mut an)?
+    var local = List(u8).init(heap.page())
+    errdefer local.deinit()
+    local_key(an.as_slice(), key.as_slice(), &mut local)?
+    an.deinit()
+    var got = replay_key(env, ds, path, opts, local.as_slice(), tests)?
+    if got.is_none() { got = replay_key(env, ds, path, opts, key.as_slice(), tests)? }
+    local.deinit()
+    key.deinit()
+    Ok(got)
+}
+
+fn replay_key(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    key: []u8,
+    tests: &mut List(TestEntry),
+) Abort!?bool {
     var data = List(u8).init(heap.page())
     errdefer data.deinit()
-    let found = buildcache.load(env, "build", key.as_slice(), &mut data)
-    key.deinit()
     var got: ?bool = None
-    if found { got = replay_in(env, ds, path, opts, data.as_slice(), tests)? }
+    if buildcache.load(env, "build", key, &mut data) {
+        got = replay_in(env, ds, path, opts, data.as_slice(), tests)?
+    }
     data.deinit()
     Ok(got)
+}
+
+// The key of this checkout's own copy of entry `key` (`anchors`: its
+// anchors).  Each entry is stored twice, under the key every checkout shares
+// and under this one, so that checkouts whose files differ (two branches,
+// a CI cache several branches use) each keep their last compile, as 12a's
+// per-directory keys did, and still share an entry while their files agree.
+fn local_key(anchors: []u8, key: []u8, out: &mut List(u8)) Abort!void {
+    var parts = List(u8).init(heap.page())
+    errdefer parts.deinit()
+    buildcache.push_word(&mut parts, "local")?
+    buildcache.push_word(&mut parts, key)?
+    put(&mut parts, anchors)?
+    oom(buildcache.digest(parts.as_slice(), out))?
+    parts.deinit()
+    Ok()
 }
 
 fn replay_in(
@@ -422,6 +729,7 @@ fn replay_in(
 ) Abort!?bool {
     var rd = Rd.init()
     let log = buildcache.at(d, rd.bytes(d))
+    let pin = buildcache.at(d, rd.bytes(d))
     let dx = buildcache.at(d, rd.bytes(d))
     let ok = rd.r_bool(d)
     let obj_key = buildcache.at(d, rd.bytes(d))
@@ -445,7 +753,84 @@ fn replay_in(
     }
     if not rd.done(d) { return Ok(None) }
     if ds.logging() { return Ok(None) }
-    if not inputs.replay(env, ds, log)? { return Ok(None) }
+    var an = List(u8).init(heap.page())
+    errdefer an.deinit()
+    anchors_of(env, path, opts, &mut an)?
+    // Every `--emit-deps` path must name only this compile's anchors.
+    var hit = true
+    var dr = Rd { at: deps_at, bad: false }
+    var x = List(u8).init(heap.page())
+    errdefer x.deinit()
+    k = 0
+    while k < ndeps and hit {
+        x.clear()
+        hit = buildcache.expand(an.as_slice(), buildcache.at(d, dr.bytes(d)), &mut x)?
+        k = k +% 1
+    }
+    x.deinit()
+    if hit { hit = replay_check(env, ds, an.as_slice(), log, pin)? }
+    if not hit {
+        an.deinit()
+        return Ok(None)
+    }
+    let got = replay_hit(
+        env,
+        ds,
+        path,
+        opts,
+        d,
+        tests,
+        an.as_slice(),
+        dx,
+        ok,
+        obj_key,
+        libs,
+        needs_libm,
+        link_args,
+        ndeps,
+        deps_at,
+        ntests,
+        tests_at,
+    )
+    an.deinit()
+    got
+}
+
+// Whether entry with relocated `log` and `pin` holds for this compile
+// (`anchors`): pinned to the same anchors if pinned, and every question
+// of the log, its paths expanded, still has its answer.
+fn replay_check(env: &Env, ds: &mut Diagnostics, anchors: []u8, log: []u8, pin: []u8) Abort!bool {
+    if pin.len > 0 {
+        var now = List(u8).init(heap.page())
+        errdefer now.deinit()
+        oom(buildcache.digest(anchors, &mut now))?
+        let same = mem.eql(u8, now.as_slice(), pin)
+        now.deinit()
+        if not same { return Ok(false) }
+    }
+    inputs.replay(env, ds, log, anchors)
+}
+
+fn replay_hit(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    d: []u8,
+    tests: &mut List(TestEntry),
+    anchors: []u8,
+    dx: []u8,
+    ok: bool,
+    obj_key: []u8,
+    libs: []u8,
+    needs_libm: bool,
+    link_args: []u8,
+    ndeps: u32,
+    deps_at: usize,
+    ntests: u32,
+    tests_at: usize,
+) Abort!?bool {
+    var k: u32 = 0
     let alloc = ds.alloc()
     var res = Result.init(alloc)
     errdefer res.deinit()
@@ -490,11 +875,17 @@ fn replay_in(
         var deps = List(Text).init(heap.page())
         errdefer deps.deinit()
         var dr = Rd { at: deps_at, bad: false }
+        var x = List(u8).init(heap.page())
+        errdefer x.deinit()
         k = 0
         while k < ndeps {
-            oom(deps.push(ds.text(buildcache.at(d, dr.bytes(d)))?))?
+            x.clear()
+            // (replay_in checked that each expands.)
+            if not buildcache.expand(anchors, buildcache.at(d, dr.bytes(d)), &mut x)? { break }
+            oom(deps.push(ds.text(x.as_slice())?))?
             k = k +% 1
         }
+        x.deinit()
         fine = driver.write_depfile_of(env, path, deps.as_slice(), opts, ds)?
         deps.deinit()
     }
