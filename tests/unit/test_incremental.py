@@ -674,13 +674,13 @@ class InteractionTests(unittest.TestCase):
             self.assertEqual(p.stdout, EXPECT)
         # Changing one variant's flags misses only that one: -O0 and -g hit.
         mixed = lab.charmi(["build", "--variants", "-O0;-Os;-g", "-o", out2, "--error-format=short"])
-        self.assertEqual(hits(mixed), (2, 1))
+        self.assertEqual((mixed.count("obj_hits"), mixed.count("obj_misses")), (2, 1))
         # Per-variant `diags` keep replayed reports: a warning shows in each set's stderr.
         lab.write({"pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\n[source]\nroots = ["src", "src2"]\n',
                    "pkg/src2/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n"})
         w1 = lab.charmi(["build", "--variants", "-O0;-O2", "-o", out1, "--error-format=short"])
         w2 = lab.charmi(["build", "--variants", "-O0;-O2", "-o", out2, "--error-format=short"])
-        self.assertEqual(hits(w2), (2, 0))
+        self.assertEqual((w2.count("obj_hits"), w2.count("obj_misses")), (2, 0))
         for k in range(2):
             self.assertIn("N013", slurp(os.path.join(out2, f"{k}.stderr")))
             self.assertEqual(slurp(os.path.join(out1, f"{k}.stderr")), slurp(os.path.join(out2, f"{k}.stderr")))
@@ -838,7 +838,8 @@ class StoreTests(unittest.TestCase):
         for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmc")):
             left += [n for n in names if n.startswith(".tmp-")]
         self.assertEqual(left, [])
-        self.assertEqual(hits(lab.build()), (1, 0))
+        # The same command hits (lab.build() adds --emit-llvm: an entry stored without it has no module text).
+        self.assertEqual(hits(lab.charmi(["build", "-o", lab.path("out0"), "--error-format=short"])), (1, 0))
 
     def test_cache_command(self) -> None:
         lab = Lab(self)
