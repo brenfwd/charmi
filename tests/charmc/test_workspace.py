@@ -11,6 +11,7 @@ byte for byte; here: no lock or ``target/`` moves and no new output).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import unittest
 
@@ -132,6 +133,29 @@ class LayoutTests(WorkspaceTest):
         self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
         self.assertIn("Testing util", r.stdout)
 
+    def test_test_jobs(self) -> None:
+        # D-2073: `--jobs N` runs the members' tests in parallel children; the output is the sequential
+        # run's, in member order, whichever finished first.
+        self.make_workspace()
+        seq = self.charmi("test")
+        self.assertEqual(seq.returncode, 0, seq.stderr)
+        par = self.charmi("test", "--jobs", "2")
+        self.assertEqual(par.returncode, 0, par.stderr)
+        self.assertEqual(par.stdout, seq.stdout)
+        self.assertTrue(par.stderr.endswith("test summary (2 packages):\n"
+                                            "  ok      app (crates/app)\n"
+                                            "  ok      util (crates/util)\n"), par.stderr)
+        self.write("crates/util/src/util.charmi", self.read("crates", "util", "src", "util.charmi")
+                   .replace("testing.expect_eq(u32, 5,", "testing.expect_eq(u32, 6,"))
+        r = self.charmi("test", "-j", "2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
+        self.assertIn("  ok      app (crates/app)\n", r.stderr)
+        self.assertLess(r.stdout.index("Testing app"), r.stdout.index("Testing util"))
+        r = self.charmi("test", "--jobs", "0")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid --jobs `0` (expected a whole number above 0)", r.stderr)
+
     def test_tree_and_clean(self) -> None:
         self.make_workspace()
         self.charmi("new", "tools/lint", "--vcs", "none")
@@ -173,6 +197,29 @@ class LayoutTests(WorkspaceTest):
         r = self.charmi("clean", "-p", "util")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "       Clean util (nothing built)\n")
+
+
+class OutsidePathDependencyTests(WorkspaceTest):
+    def test_a_path_dependency_outside_the_workspace_is_allowed_with_a_note(self) -> None:
+        # D-2038: it builds as part of its requester; the note says it is not a member.
+        self.make_workspace()
+        outside = os.path.join(os.path.dirname(self.work), os.path.basename(self.work) + "-outside")
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        os.makedirs(os.path.join(outside, "src"))
+        with open(os.path.join(outside, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "extra"\n')
+        with open(os.path.join(outside, "src", "extra.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn one() i32 { 1 }\n")
+        toml = self.read("crates", "app", "charmi.toml")
+        self.write("crates/app/charmi.toml", toml + 'extra = { path = "%s" }\n' % outside)
+        r = self.charmi("check", "-p", "app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        root = os.path.realpath(self.work)
+        self.assertIn("note: the path dependency `extra` of `app` is outside the workspace at " + root + "\n", r.stderr)
+        self.assertIn("= help: it is not a member: `-p` and `charmi test` at the root do not reach it; move it under "
+                      "the root and list it in `[workspace] members` to work on it with the others\n", r.stderr)
+        # A member dependency inside the workspace says nothing.
+        self.assertEqual(r.stderr.count("is outside the workspace"), 1, r.stderr)
 
 
 class MemberDirectoryTests(WorkspaceTest):

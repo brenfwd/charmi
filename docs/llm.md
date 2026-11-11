@@ -874,7 +874,7 @@ opt-level = 3           # 0, 1, 2, 3 or "s"; also debug, static, leak-check (tru
 ```
 A flag wins over the profile (`charmi build --release -O3 -g`), the profile over `[build]`; without `--profile`, `-O2` means `release` and `-Os` `small`. The build cache is keyed by the settings, not the name: two profiles with the same settings share their compiles. A dependency's profiles are ignored.
 
-**Test selection** (D-2072): `charmi test --filter parse` (repeatable; `--exact` for the whole label), `charmi test --list` (the labels, nothing runs), `charmi test --fail-fast` (stop at the first failure), `--timeout SECS` (default 60).
+**Test selection** (D-2072): `charmi test --filter parse` (repeatable; `--exact` for the whole label), `charmi test --list` (the labels, nothing runs), `charmi test --fail-fast` (stop at the first failure), `--timeout SECS` (default 60). `charmi test --shuffle` runs in a random order and prints `shuffle seed: N`; `--seed N` repeats it. In a workspace `charmi test --jobs 4` runs four members at a time (output stays in member order).
 
 **Benchmarks** (D-2069..D-2071): a `bench` block sits beside the `test` blocks; the code before `measure { .. }` is setup (run once), the block is what is timed, and the runner decides how many times it runs. Pass a result the optimizer could delete to `bench.keep`:
 ```charmi

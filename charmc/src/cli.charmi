@@ -38,6 +38,7 @@ import std.str
 import std.testing
 import sys
 import targets
+import testjobs
 import testrun
 import toolchain
 import usage.OVERVIEW
@@ -130,6 +131,11 @@ pub const CliArgs = linear struct {
     /// `test --list`, `test --fail-fast` (phase 12i, D-2072).
     list: bool,
     fail_fast: bool,
+    /// `test --shuffle`, `--seed N` (the seed; implies shuffling), `--jobs N` (members at once)
+    /// (phase 12i unit 3, D-2073).
+    shuffle: bool,
+    seed: ?u32,
+    jobs: u32,
     timeout: u32,
     /// `bench --time S` (in ms; 0: std.bench's 1 s), `--samples N`, `--save NAME`, `--compare
     /// NAME` (phase 12i, D-2070, D-2071).
@@ -224,6 +230,9 @@ pub const CliArgs = linear struct {
             no_run: false,
             list: false,
             fail_fast: false,
+            shuffle: false,
+            seed: None,
+            jobs: 1,
             timeout: DEFAULT_TEST_TIMEOUT,
             bench_time_ms: 0,
             bench_samples: 0,
@@ -873,6 +882,36 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             a.list = true
         } else if runs_tests(a) and x == "--fail-fast" {
             a.fail_fast = true
+        } else if is(a, "test") and x == "--shuffle" {
+            a.shuffle = true
+        } else if is(a, "test") and (x == "--seed" or starts(x, "--seed=")) {
+            var r = tail(argv, i, 7)
+            if x == "--seed" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.seed = Some(
+                timeout_ok(text)
+                    ?? return usage3(
+                        ds,
+                        "invalid --seed `",
+                        text,
+                        "` (expected a whole number below 1000000000)",
+                    ),
+            )
+            a.shuffle = true
+        } else if is(a, "test") and (x == "--jobs" or x == "-j" or starts(x, "--jobs=")) {
+            var r = tail(argv, i, 7)
+            if x == "--jobs" or x == "-j" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.jobs = timeout_ok(text) ?? 0
+            if a.jobs == 0 {
+                return usage3(ds, "invalid --jobs `", text, "` (expected a whole number above 0)")
+            }
         } else if runs_tests(a) and (x == "--timeout" or starts(x, "--timeout=")) {
             var r = tail(argv, i, 10)
             if x == "--timeout" {
@@ -2011,6 +2050,15 @@ fn run_members(
     var status: u8 = 0
     var results = List(u8).init(heap.page())
     defer results.deinit()
+    // `test --jobs N` (D-2073): the members' tests run in children, N at once, and are printed below in
+    // member order.
+    var jobs_tmp = List(u8).init(heap.page())
+    defer jobs_tmp.deinit()
+    var in_jobs = false
+    if is(a, "test") and a.jobs > 1 and chosen.len() > 1 and not a.json {
+        in_jobs = run_member_jobs(env, argv, a, &pre, &ws, chosen.as_slice(), &mut jobs_tmp)?
+    }
+    defer remove_member_jobs(env, &jobs_tmp, chosen.len())
     for c in chosen.as_slice() {
         let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
         let here = match ws.here { Some(h) => h == c, None => false }
@@ -2027,6 +2075,12 @@ fn run_members(
         if runs_tests(a) and chosen.len() > 1 and not a.json {
             // Which package the test lines below belong to.
             status_line(&mut out.stdout, "Testing", pre.get_text(m.name), "")?
+        }
+        if in_jobs {
+            let st = print_member_job(env, jobs_tmp.as_slice(), results.len(), out)?
+            results.push(st)?
+            if status == 0 { status = st }
+            continue
         }
         if a.packages.len() > 0 and
             not runs_tests(a) and
@@ -2200,6 +2254,77 @@ fn narrow_to_affected(
     chosen.clear()
     chosen.extend_from_slice(kept.as_slice())?
     Ok(if kept.len() == 0 { AFFECTED_NONE } else { AFFECTED_SOME })
+}
+
+// Starts every chosen member's `charmi test` in its own process, `--jobs` at a time (testjobs); false when
+// that cannot be done, and the members then run one after the other.
+fn run_member_jobs(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    pre: &Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: []usize,
+    tmp: &mut List(u8),
+) Abort!bool {
+    if not driver.make_temp_dir(env, "charmc-jobs-", tmp) { return Ok(false) }
+    var dirs = List([]u8).init(heap.page())
+    defer dirs.deinit()
+    for c in chosen {
+        let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+        let here = match ws.here { Some(h) => h == c, None => false }
+        dirs.push(if here { "." } else { pre.get_text(m.dir) })?
+    }
+    var words = List(u8).init(heap.page())
+    defer words.deinit()
+    testjobs.child_flags(argv, &mut words)?
+    if a.shuffle {
+        // One seed for every member, so the printed one repeats the whole run.
+        let seed = shuffle_seed(env, a) ?? 1
+        diagnostics.add(&mut words, "--seed")?
+        words.push(0)?
+        put_count(&mut words, seed as usize)?
+        words.push(0)?
+    }
+    if testjobs.run(env, words.as_slice(), dirs.as_slice(), a.jobs, tmp.as_slice())? {
+        return Ok(true)
+    }
+    remove_member_jobs(env, tmp, chosen.len)
+    tmp.clear()
+    Ok(false)
+}
+
+// Prints member `i`'s captured output and returns its exit status.
+fn print_member_job(env: &Env, tmp: []u8, i: usize, out: &mut Out) Abort!u8 {
+    var p = List(u8).init(heap.page())
+    defer p.deinit()
+    testjobs.member_file(tmp, i, ".out", &mut p)?
+    _ = env.fs().read_into(p.as_slice(), &mut out.stdout)
+    testjobs.member_file(tmp, i, ".err", &mut p)?
+    _ = env.fs().read_into(p.as_slice(), &mut out.stderr)
+    Ok(testjobs.status_of(env, tmp, i))
+}
+
+// Removes the captures in `tmp` and the directory (nothing when no directory was made).
+fn remove_member_jobs(env: &Env, tmp: &List(u8), members: usize) void {
+    if tmp.len() == 0 { return }
+    var p = List(u8).init(heap.page())
+    defer p.deinit()
+    var i: usize = 0
+    while i < members {
+        let exts: [3][]u8 = [".out", ".err", ".st"]
+        for ext in &exts {
+            if testjobs.member_file(tmp.as_slice(), i, ext, &mut p).is_ok() {
+                _ = env.fs().remove_file(p.as_slice())
+            }
+        }
+        i += 1
+    }
+    p.clear()
+    if p.extend_from_slice(tmp.as_slice()).is_ok() and p.extend_from_slice("/dirs").is_ok() {
+        _ = env.fs().remove_file(p.as_slice())
+    }
+    _ = env.fs().remove_dir(tmp.as_slice())
 }
 
 fn contains_index(xs: []usize, k: usize) bool {
@@ -2810,6 +2935,15 @@ fn file_stem(path: []u8) []u8 {
 
 // `test [FILE...|DIR] [--filter TEXT]... [--exact] [build flags]` (phase 5a, D-216):
 // see `testrun.run_tests`.
+// `--shuffle` / `--seed N` (D-2073): the seed given, else one drawn from the clock (9 digits at most, so
+// it is easy to type back).
+fn shuffle_seed(env: &Env, a: &CliArgs) ?u32 {
+    if not a.shuffle { return None }
+    if a.seed is Some(s) { return Some(s) }
+    let t = env.clock().wall().since_epoch() ?? return Some(1)
+    Some((t.as_nanos() % 1000000000).truncate(u32))
+}
+
 fn cmd_test(
     env: &Env,
     argv: &List([]u8),
@@ -2857,6 +2991,7 @@ fn cmd_test(
         no_run: a.no_run,
         list: a.list,
         fail_fast: a.fail_fast,
+        shuffle: shuffle_seed(env, a),
         timeout: bench_timeout(a),
         short: short,
         emit_llvm: a.emit_llvm,
