@@ -15,8 +15,10 @@
 //
 // Grammar: text, `{{` / `}}`, and `{` [`:` [[fill] align] [`+`] [`0`]
 // [width] [`.` precision] [type]] `}` with align `<` `>` `^`, width at most
-// 255, precision at most 64 and type one of `x X b o e c ?`; no positional
-// or named arguments.  Widths count code points.
+// 255 or `name$` (a run-time `usize` named in the caller's scope, which the
+// `fmt` macro appends to the arguments; D-1785), precision at most 64 and
+// type one of `x X b o e c ?`; no positional or named arguments.  Widths
+// count code points.
 //
 // The parser and the checks are plain Charmi run by the comptime
 // interpreter; the only `unsafe` here writes the cells of comptime-only
@@ -24,6 +26,7 @@
 // exist at run time.
 
 import std.ascii
+import std.collections.List
 import std.io
 import std.mem
 import std.meta.text
@@ -49,6 +52,9 @@ pub const Spec = struct {
     pub plus: bool,
     pub zero: bool,
     pub width: usize,
+    /// 0 for a literal `width`; else `k + 1` for the run-time width
+    /// `name$`, `k` its name's number in `width_names` (D-1785).
+    pub width_arg: usize,
     pub prec: usize,
     pub has_prec: bool,
     /// 0 for `{}`, else the type character.
@@ -77,10 +83,26 @@ pub const MAX_PREC: usize = 64
 pub const MAX_DEPTH: usize = 4
 
 fn blank() Spec {
-    Spec { fill: 32, align: 0, plus: false, zero: false, width: 0, prec: 0, has_prec: false, ty: 0 }
+    Spec {
+        fill: 32,
+        align: 0,
+        plus: false,
+        zero: false,
+        width: 0,
+        width_arg: 0,
+        prec: 0,
+        has_prec: false,
+        ty: 0
+    }
 }
 
 fn at(f: []u8, i: usize) u8 { *(f.get(i) ?? return 0) }
+
+fn is_ident_start(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+}
+
+fn is_ident_char(c: u8) bool { is_ident_start(c) or ascii.is_digit(c) }
 
 fn align_code(c: u8) u8 {
     if c == b'<' { return 1 }
@@ -94,32 +116,48 @@ fn is_type_char(c: u8) bool {
 }
 
 /// The parsed format string `f` (fmt's machinery): its layout, its text
-/// pieces, the 1-based byte column of each placeholder, and its first
-/// error as (code, column) -- code 0 when it parses, else no layout.
+/// pieces, the 1-based byte column of each placeholder, its first error as
+/// (code, column) -- code 0 when it parses, else no layout -- and the names
+/// of its run-time widths (`{:>w$}`), each once, in order of appearance.
 /// Comptime-only and memoized per string (its result holds a `type`,
 /// D-137, D-146), and no template: one checked function serves every
 /// format string (D-253).
-pub fn parsed(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, type) {
-    let (sl, ts, cs, e, col, _) = parse_into(f)
-    (sl, ts, cs, e, col, void)
+pub fn parsed(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, [][]u8, type) {
+    let (sl, ts, cs, e, col, ns, _) = parse_into(f)
+    (sl, ts, cs, e, col, ns, void)
 }
 
+/// The names of the run-time widths of `F` (`{:>w$}` names `w`): the
+/// arguments `fmt` appends after the written ones (fmt's machinery).
+pub fn width_names(comptime F: []u8) [][]u8 { comptime { parsed(F).5 } }
+
 // The failed parse of `f`: the error `code` at `col`.
-fn parse_error(code: u8, col: usize) ([]Slot, [][]u8, []usize, u8, usize, comptime_int) {
+fn parse_error(code: u8, col: usize) ([]Slot, [][]u8, []usize, u8, usize, [][]u8, comptime_int) {
     let a = @comptime_alloc(Slot, 1)
     let b = @comptime_alloc([]u8, 1)
     let c = @comptime_alloc(usize, 1)
-    (@comptime_slice(a, 0), @comptime_slice(b, 0), @comptime_slice(c, 0), code, col, 0)
+    let d = @comptime_alloc([]u8, 1)
+    (
+        @comptime_slice(a, 0),
+        @comptime_slice(b, 0),
+        @comptime_slice(c, 0),
+        code,
+        col,
+        @comptime_slice(d, 0),
+        0,
+    )
 }
 
 // One pass over `f` (comptime-only: the `comptime_int` in its result).
 // Written for the interpreter: one loop, few calls.
-fn parse_into(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, comptime_int) {
+fn parse_into(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, [][]u8, comptime_int) {
     // A string of `n` bytes has at most `n` pieces.
     let n = f.len
     let slots = @comptime_alloc(Slot, n +% 1)
     let texts = @comptime_alloc([]u8, n +% 1)
     let cols = @comptime_alloc(usize, n +% 1)
+    let names = @comptime_alloc([]u8, n +% 1)
+    var nn: usize = 0
     let none = blank()
     var i: usize = 0
     var k: usize = 0
@@ -190,7 +228,24 @@ fn parse_into(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, comptime_int) {
                 j = j +% 1
             }
             var big = false
-            while j < n and ascii.is_digit(f[j]) {
+            // A run-time width `name$` (a name not followed by `$` is a
+            // type character, as in `{:x}`): its number among the names.
+            var end = j
+            if j < n and is_ident_start(f[j]) {
+                while end < n and is_ident_char(f[end]) { end = end +% 1 }
+            }
+            if end > j and end < n and f[end] == b'$' {
+                let name = f.slice(j, end) ?? ""
+                j = end +% 1
+                var k2: usize = 0
+                while k2 < nn and not (unsafe { *names.add(k2) } == name) { k2 = k2 +% 1 }  // SAFETY: `k2 < nn`, cells written below
+                if k2 == nn {
+                    unsafe { *names.add(nn) = name }  // SAFETY: `nn <= i < n`, the block's cells (one name per placeholder at most)
+                    nn = nn +% 1
+                }
+                s.width_arg = k2 +% 1
+            }
+            while s.width_arg == 0 and j < n and ascii.is_digit(f[j]) {
                 s.width = s.width *% 10 +% ((f[j] -% b'0') as usize)
                 if s.width > MAX_WIDTH {
                     big = true
@@ -226,7 +281,15 @@ fn parse_into(f: []u8) ([]Slot, [][]u8, []usize, u8, usize, comptime_int) {
         na = na +% 1
         i = j +% 1
     }
-    (@comptime_slice(slots, k), @comptime_slice(texts, nt), @comptime_slice(cols, na), 0, 0, 0)
+    (
+        @comptime_slice(slots, k),
+        @comptime_slice(texts, nt),
+        @comptime_slice(cols, na),
+        0,
+        0,
+        @comptime_slice(names, nn),
+        0,
+    )
 }
 
 /// The number of placeholders of `F`: fmt's machinery.
@@ -280,6 +343,8 @@ fn kind(comptime T: type) u8 {
 }
 
 const E_COUNT: u8 = 6
+// A run-time width argument that is not a `usize` (D-1785).
+const E_WIDTH_TYPE: u8 = 20
 
 // What a placeholder may do with an argument type, as one number:
 // the `K_*` kind, plus `LINEAR` (by value), `RAW_PTR` or `TYPE_VALUE`.
@@ -330,16 +395,28 @@ fn codes_of(comptime A: type) ([]u32, type) {
 // non-integer, 18 `?` with a number flag, 19 a `Tokens` / code value.  Comptime-only, one instance
 // per argument types, memoized per string.
 fn verdict(f: []u8, comptime A: type) (u8, usize, usize, type) {
-    let (sl, _, cs, pe, pcol, _) = parsed(f)
+    let (sl, _, cs, pe, pcol, ns, _) = parsed(f)
     if pe != 0 { return (pe, 0, pcol, void) }
-    let (code, idx, col, _) = check_codes(sl, cs, codes_of(A).0)
-    (code, idx, col, void)
+    let (code, idx, col, _) = check_codes(sl, cs, ns.len, codes_of(A).0)
+    if code != 0 { return (code, idx, col, void) }
+    // The run-time widths: each a `usize` (the arguments after `cs.len`).
+    comptime if A.kind_of == .Tuple {
+        comptime for (k, fl) in A.fields.enumerate() {
+            if k >= cs.len and fl.ty != usize { return (E_WIDTH_TYPE, k +% 1, 0, void) }
+        }
+    }
+    (0, 0, 0, void)
 }
 
 // The checks of `verdict` over the layout, the columns and the argument
 // codes (comptime-only: checked once, for every call).
-fn check_codes(sl: []Slot, cols: []usize, codes: []u32) (u8, usize, usize, comptime_int) {
-    if cols.len != codes.len { return (E_COUNT, cols.len, codes.len, 0) }
+fn check_codes(sl: []Slot, cols: []usize, widths: usize, codes: []u32) (
+    u8,
+    usize,
+    usize,
+    comptime_int,
+) {
+    if cols.len +% widths != codes.len { return (E_COUNT, cols.len, codes.len -% widths, 0) }
     for p in sl {
         if p.is_arg {
             let s = p.spec
@@ -419,6 +496,18 @@ fn why_text(comptime F: []u8, comptime A: type) ([]u8, comptime_int) {
         var c = cat("fmt: column ", decimal(col).0)
         c = cat(c.0, " of the format string: ")
         return cat(c.0, what)
+    }
+    if code == E_WIDTH_TYPE {
+        let names = parsed(F).5
+        let k = idx -% 1 -% parsed(F).2.len
+        var c = cat("fmt: the width `", names[k])
+        c = cat(c.0, "$` must be a `usize`, but `")
+        c = cat(c.0, names[k])
+        c = cat(c.0, "` has type `")
+        c = cat(c.0, arg_name(A, idx).0)
+        c = cat(c.0, "` (help: pass `")
+        c = cat(c.0, names[k])
+        return cat(c.0, " as usize`, or declare it `: usize`)")
     }
     var what: []u8 =
         "this argument has no `{}` form (help: use `{:?}`, or give the type a `format(self: &Self, w: dyn io.Writer) io.IoError!void` method)"
@@ -689,6 +778,24 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
             shaped_append(A, Self.SHAPE, &self.args, Self.TEXTS, s)
         }
 
+        /// Appends the text's bytes to `out`, growing it through its own
+        /// allocator (measured first, at most one growth); on `Err` `out`
+        /// is unchanged.  `fmt("{}:{}", host, port).append_to_bytes(&mut
+        /// buf)?` is Rust's `write!(buf, ..)` (D-1784).  (A `format` method
+        /// of an argument writes UTF-8 text, as under `append_to`.)
+        pub fn append_to_bytes(self: &Self, out: &mut List(u8)) mem.AllocError!void {
+            out.reserve(self.len())?
+            let mark = out.len()
+            var sink = BytesSink { out: out }
+            match write_shaped(A, Self.SHAPE, &self.args, Self.TEXTS, BytesSink, &mut sink) {
+                Ok(_) => Ok(),
+                Err(_) => {
+                    sink.out.truncate(mark)
+                    Err(mem.AllocError.OutOfMemory)
+                },
+            }
+        }
+
         /// The text, at compile time (comptime-only: its result is in
         /// comptime memory; for messages of macros and comptime code).
         /// (Comptime-only, D-253: a comptime-only function's result must
@@ -697,6 +804,34 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
         /// `<T>`: that method needs a run-time `dyn io.Writer`.)
         pub fn text(self: &Self) ([]u8, comptime_int) {
             shaped_text(A, Self.SHAPE, &self.args, Self.TEXTS)
+        }
+    }
+}
+
+// The sink of `append_to_bytes`: bytes to the end of a `List(u8)`
+// (`Short` when growing fails).  Like `StringSink` it is a sink (`W`),
+// not a `dyn io.Writer`, and a `format` method reaches it through a
+// `FmtSink` over `dyn Appender`, so no reference a writer is handed can be
+// taken to land in the list (D-254, D-1784).
+const BytesSink = @satisfies(Appender) struct {
+    out: &mut List(u8),
+
+    /// The sink protocol: all of `buf`.
+    pub fn write_all(self: &mut Self, buf: []u8) io.IoError!void {
+        match self.out.extend_from_slice(buf) {
+            Ok(_) => Ok(),
+            Err(_) => Err(io.IoError.Short),
+        }
+    }
+
+    /// `Appender`: the scalar `c` at the end, as UTF-8; false when growing
+    /// fails.
+    pub fn push_scalar(self: &mut Self, c: u32) bool {
+        var tmp: [4]u8 = [0u8] ** 4
+        let e = utf8.encode(c, &mut tmp) ?? return false
+        match self.out.extend_from_slice(e) {
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 }
@@ -715,11 +850,24 @@ fn write_shaped(
     w: &mut W,
 ) io.IoError!void {
     comptime for sl in S {
-        comptime if sl.is_arg {
+        comptime if sl.is_arg and sl.spec.width_arg != 0 {
+            // The run-time width: argument `width_arg - 1` after the
+            // placeholders' (D-1785).
+            let width = @field(*args, A.fields[arg_count(S) +% sl.spec.width_arg -% 1].name)
             write_arg(
                 A.fields[sl.index].ty,
                 &@field(*args, A.fields[sl.index].name),
                 sl.spec,
+                width,
+                W,
+                w,
+            )?
+        } else if sl.is_arg {
+            write_arg(
+                A.fields[sl.index].ty,
+                &@field(*args, A.fields[sl.index].name),
+                sl.spec,
+                sl.spec.width,
                 W,
                 w,
             )?
@@ -728,6 +876,17 @@ fn write_shaped(
         }
     }
     Ok()
+}
+
+// The number of placeholders of the layout `S`.
+fn arg_count(comptime S: []Slot) usize {
+    comptime {
+        var n: usize = 0
+        for sl in S {
+            if sl.is_arg { n = n +% 1 }
+        }
+        n
+    }
 }
 
 // The length in bytes of what `write_shaped` writes.
@@ -782,21 +941,24 @@ fn write_into(comptime A: type, comptime S: []Slot, args: &A, texts: [][]u8, s: 
 //
 // Every `comptime if` here that returns has an `else`: code after a taken
 // branch would still be checked for this `T`.
+//
+// `width` is `s.width`, or the run-time width of `s.width_arg`.
 fn write_arg(
     comptime T: type,
     x: &T,
     comptime s: Spec,
+    width: usize,
     comptime W: type,
     w: &mut W,
 ) io.IoError!void {
     comptime if T.kind_of == .Ref {
-        write_arg(T.child, *x, s, W, w)
+        write_arg(T.child, *x, s, width, W, w)
     } else if s.ty != b'c' and s.ty != b'?' and (kind(T) == K_INT or kind(T) == K_FLOAT) {
-        write_number(T, x, s, W, w)
-    } else if s.width == 0 {
+        write_number(T, x, s, width, W, w)
+    } else if s.width == 0 and s.width_arg == 0 {
         write_plain(T, x, s, W, w)
     } else {
-        write_padded(T, x, s, W, w)
+        write_padded(T, x, s, width, W, w)
     }
 }
 
@@ -804,6 +966,7 @@ fn write_padded(
     comptime T: type,
     x: &T,
     comptime s: Spec,
+    width: usize,
     comptime W: type,
     w: &mut W,
 ) io.IoError!void {
@@ -820,7 +983,7 @@ fn write_padded(
         }
     }
     var pad: usize = 0
-    if c.chars < s.width { pad = s.width -% c.chars }  // checked above
+    if c.chars < width { pad = width -% c.chars }  // checked above
     var before: usize = 0
     if s.align == 2 { before = pad }
     if s.align == 3 { before = pad / 2 }
@@ -867,13 +1030,13 @@ fn write_plain(
         for e in x.to_array() {
             if not first { w.write_all(", ")? }
             first = false
-            write_arg(T.child, &e, blank(), W, w)?
+            write_arg(T.child, &e, blank(), 0, W, w)?
         }
         w.write_all("]")
     } else if kind(T) == K_FORMAT {
         comptime if W == Out {
             x.format(w.w)
-        } else if W == StringSink {
+        } else if W == StringSink or W == BytesSink {
             // Through a `FmtSink` over the same `String`; a sequence the
             // method leaves incomplete is an error (D-254).
             var f = FmtSink { a: dyn Appender(w), pend: [0u8] ** 4, np: 0 }
@@ -940,6 +1103,7 @@ fn write_number(
     comptime T: type,
     x: &T,
     comptime s: Spec,
+    width: usize,
     comptime W: type,
     w: &mut W,
 ) io.IoError!void {
@@ -957,7 +1121,7 @@ fn write_number(
     }
     let len = sign.len +% digits.len
     var pad: usize = 0
-    if len < s.width { pad = s.width -% len }  // checked above
+    if len < width { pad = width -% len }  // checked above
     comptime if s.zero {
         w.write_all(sign)?
         fill(W, w, 48, pad)?
@@ -1047,7 +1211,7 @@ fn write_debug(
     } else if kind(T) == K_BOOL {
         write_plain(T, x, blank(), W, w)
     } else if kind(T) == K_INT or kind(T) == K_FLOAT {
-        write_number(T, x, blank(), W, w)
+        write_number(T, x, blank(), 0, W, w)
     } else if kind(T) == K_BYTES {
         write_quoted(bytes_of(T, x), W, w)
     } else if is_text(T) {
@@ -1243,6 +1407,10 @@ test "parse" {
     testing.expect(comptime { parsed("{:.}").4 } == 4)?
     testing.expect(comptime { parsed("ab {:>5} {}").2[1] } == 10)?
     testing.expect(placeholders("{} {{}} {:x}") == 2)?
+    testing.expect(comptime { parsed("{:>w$} {:x} {:<w$} {:0n$.2}").3 } == 0)?
+    testing.expect(comptime { parsed("{:>w$} {:x} {:<w$} {:0n$.2}").5.len } == 2)?
+    testing.expect(comptime { parsed("{:w$5}").3 } == E_CHAR)?
+    testing.expect(comptime { parsed("{:w}").3 } == E_CHAR)?
 }
 
 test "text at compile time" {

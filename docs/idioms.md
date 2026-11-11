@@ -853,37 +853,63 @@ linearly as a set or map.
 depend on hashing (`Map` iteration order is unspecified): sort, or use an insertion-ordered container (charmc's
 `support.omap`).
 
-### I5. Sorting by a computed key: an element type with `less`
+### I5. Sorting: by a key, or by a comparison with its context
 
-*Look for:* a hand-written sort with a context parameter (`sort_ctx`, three copies of `sort_texts`, a `less_bytes`).
+*Look for:* a hand-written sort with a context parameter (`sort_ctx`, three copies of `sort_texts`, a `less_bytes`),
+or a record type made only so that `sort()` finds a `less`.
 
-*Write:* sort a list of small records that carry their key and satisfy `Ordered`:
+*Write:* `sort_by_key` when the order is a key's order (integers, `bool`, `[]u8` bytewise, tuples part by part, or an
+`Ordered` type), `sort_by_ctx` when the comparison reads other state (a table the elements index into), and
+`sort_by` for a plain comparison.  The closures' parameter types are inferred:
 
 ```charmi
-/// A name to sort by and the id it belongs to.
-const ByName = struct {
-    name: []u8,
-    id: u32,
-    pub fn less(self: &Self, other: &Self) bool {
-        match mem.compare(u8, self.name, other.name) { .Less => true, _ => false }
-    }
-}
-
-var xs = List(ByName).init(alloc)
-for i in 0u32..3 { xs.push(ByName { name: pool_text(&pool, i), id: i })? }
-xs.sort()?
+recs.sort_by_key(u32, fn (r) { r.id })?                      // stable
+names.sort_by_key((usize, []u8), fn (n) { (n.len, *n) })?   // by length, then bytes
+ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
+ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
 
-*Awkward today:* `sort_by` takes a non-capturing `fn(&T, &T) bool`, so a comparison that needs context cannot be
-passed directly (ergonomics std #10).
+Before (charmc project.charmi `sort_texts`, an insertion sort written out because the comparison needs `ds`):
 
-### I6. Composite keys: one named packing helper
+```charmi
+var i: usize = 1
+while i < xs.len() {
+    var j = i
+    while j > 0 {
+        let a = *(xs.get(j -% 1) ?? break)
+        let b = *(xs.get(j) ?? break)
+        if not less_bytes(ds.get_text(b), ds.get_text(a)) { break }
+        let _ = xs.swap(j -% 1, j)
+        j = j -% 1
+    }
+    i = i +% 1
+}
+```
 
-*Look for:* `(a << 32) | b` written at each `Map(u64, ..)` use (87 in charmc).
+After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-*Write:* `fn key2(a: u32, b: u32) u64 { ((a as u64) << 32) | (b as u64) }` once, used everywhere.
+A closure that captures state cannot be passed to `sort_by` or `sort_by_key` (their parameters are plain `fn`s,
+T027 names the capture); pass the state as the context instead, through a context type with an infallible accessor
+(`scores.of(i)`), so the closure stays one comparison.
 
-*Awkward today:* tuples and structs are not `Map` keys without a `Hashable` implementation (ergonomics std #9).
+### I6. Composite keys: a tuple, a small struct or an enum
+
+*Look for:* `(a << 32) | b` written at each `Map(u64, ..)` use (87 in charmc), or a `hash` / `eql` pair written for
+a struct of integers.
+
+*Write:* key by the parts themselves: `Map((u32, u32), V)`, `Set((Dir, u8))`, or a struct whose fields are all `pub`
+keys (`const Pos = struct { pub x: i32, pub y: i32 }`; `Map(Pos, V)`), or a payload-free enum.  They hash part by
+part, with no code of yours:
+
+```charmi
+var memo = Map((u32, u32), Elems).init(alloc)       // was Map(u64, ..) with `(a << 32) | b`
+memo.insert((ty, field), e)?
+let hit = memo.get(&(ty, field))
+```
+
+A struct key needs its fields `pub` and no padding between them (std sees only `pub` fields and checks they fill the
+struct; C011 says so otherwise): order the fields widest first, or use a tuple.  Floats are not keys (key by
+`to_bits()`); enums with payloads implement `Hashable`.
 
 ---
 
@@ -895,8 +921,9 @@ passed directly (ergonomics std #10).
 sema/coerce.charmi:240-256 is fourteen calls for one message); `push_u64`/`put_int`/`write_num` helpers (29 in
 charmc) that format numbers by hand.
 
-*Write:* `io.println(&mut out, "..", a, b)?` to print a line (D-1824), `fmt("..", a, b).append_to(&mut s)?` into a
-`String`, or `.write_to(w)?` into a `dyn io.Writer`.  A type
+*Write:* `io.println(&mut out, "..", a, b)?` to print a line (D-1824), `fmt("..", a, b).append_to(&mut s)?` into a `String`, `.append_to_bytes(&mut out)?` into a `List(u8)`, or
+`.write_to(w)?` into a `dyn io.Writer`.  A width known only at run time is `{:>w$}` with a `usize` named `w` in
+scope (`fmt("{:<col$}|{}", key, val)`), so columns need no padding loop.  A type
 that appears in messages gets a small view with a `format` method, returned by a method of the owner:
 
 ```charmi
@@ -924,9 +951,8 @@ fn mismatch(msg: &mut String, ts: &Types, want: u32, got: u32) AllocError!void {
 *Why:* the message reads as the message; `fmt` checks the placeholders against the arguments at compile time; and
 `{:x}`, `{:>8}`, `{:.3}` replace the digit loops.  `[]u8` arguments print as text.
 
-*Awkward today:* `append_to` takes a `String`, not a `List(u8)` (convert with `String.into_list()` when bytes are
-needed), and widths and precisions are compile-time only, so a run-time width is still padded by hand
-(llvmir.charmi:2750 `push_hex_width`; ergonomics std #12).
+Before (charmc llvmir.charmi `push_hex_width`, a digit loop and a padding loop into a `List(u8)`); after:
+`fmt("{:0width$x}", v).append_to_bytes(s)?` (`{:0width$X}` for upper case).
 
 ### S2. Byte and character literals, never numeric codes
 
@@ -1038,20 +1064,24 @@ const IDENT: [256]bool = build_class()
 
 ### G5. Use reflection instead of hand-written per-variant tables
 
-*Look for:* `.Variant => "Variant",` arms (260 in charmc; examples/minecraft/src/mc/net/conn.charmi:104
+*Look for:* `.Variant => "Variant",` arms (260 in charmc; examples/minecraft/src/mc/net/conn.charmi:106
 `proto_name`).
 
-```charmi
-/// The name of `e`'s variant, from the type's reflection.
-fn tag_name(comptime E: type, e: &E) []u8 {
-    comptime for v in E.variants {
-        if @tag_of(e) == v.tag { return v.name }
-    }
-    ""
-}
-```
+*Write:* `meta.tag_name(E, &e)`, the variant's declared name (a variant with a payload included):
 
-*Awkward today:* this helper is not in std yet (ergonomics std #11); define it once per program, not per enum.
+```charmi
+// before: one arm per variant, kept in step with the enum by hand
+fn proto_name(e: ProtoError) []u8 {
+    match e {
+        ProtoError.Truncated => "Truncated",
+        ProtoError.VarIntTooLong => "VarIntTooLong",
+        ..
+        ProtoError.UnknownPacket(_) => "UnknownPacket",
+    }
+}
+// after
+fn proto_name(e: ProtoError) []u8 { meta.tag_name(ProtoError, &e) }
+```
 
 ---
 
@@ -1359,9 +1389,9 @@ only for loop indexes and the parameters of tiny closures.
 | I2 | `for i in a..b` | |
 | I3 | `loop { let x = w.pop() ?? break }` | |
 | I4 | std bulk operations; deterministic order | |
-| I5 | sort records that implement `less` | std #10 `sort_by` closure |
-| I6 | one packing helper for composite keys | std #9 composite keys |
-| S1 | `fmt` + `format` views, not append chains | std #12 fmt into `List(u8)`, run-time width |
+| I5 | `sort_by_key`, `sort_by_ctx` | |
+| I6 | tuple / struct / enum keys | |
+| S1 | `fmt` + `format` views, not append chains | |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
 | S3 | std text functions | |
 | S4 | `String` owns, `[]u8`/`Str` borrow | |
@@ -1369,7 +1399,7 @@ only for loop indexes and the parameters of tiny closures.
 | G2 | generic only with two users | |
 | G3 | `@satisfies` at the type | |
 | G4 | comptime tables | |
-| G5 | reflection for per-variant tables | std #11 `tag_name` |
+| G5 | `meta.tag_name`, reflection for tables | |
 | M1 | function first; macro only for code input | |
 | M2 | expand to a call | |
 | M3 | errors at the user's span | |
