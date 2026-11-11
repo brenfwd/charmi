@@ -1,0 +1,863 @@
+// borrow_fn.summaries: kept-loan notes, the call graph, program summaries and promises (split out of borrow_fn.charmi; pure move).
+
+import borrow.TypeMemos
+import borrow_fn.Fc
+import borrow_fn.SINK
+import borrow_fn.SUMMARY_PARAMS
+import borrow_fn.Summary
+import borrow_fn.UNKNOWN_SUMMARY
+import borrow_fn.block_of
+import borrow_fn.escape.holds_in
+import borrow_fn.escape.summarize
+import borrow_fn.escape.summarize_in
+import borrow_fn.holds.transfer_holds
+import borrow_fn.holds_loan
+import borrow_fn.is_ext
+import borrow_fn.liveness.pname
+import borrow_fn.liveness.push_type
+import borrow_fn.otype
+import borrow_fn.param_bit
+import callgraph
+import cir
+import cir.Callee
+import cir.Cir
+import cir.Inst
+import cir.Range
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import ids.TypeId
+import linearity
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import types
+import types.Ty
+import types.Types
+
+/// A loan a call kept because the callee's summary says its parameter may be
+/// stored beyond the call (for the note of a later conflict, D-1720).
+/// `slot`: the call went through a `dyn` view (`callee` None): no body to
+/// name, so the note suggests the member's `@noescape` promise (D-1721).
+pub const Kept = struct {
+    pub mut lid: u32,
+    pub mut callee: ?cir.FnId,
+    pub mut param: u32,
+    pub mut slot: ?cir.ViewSlot,
+}
+
+pub fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []u32) Abort!void {
+    let (callee, slot): (?cir.FnId, ?cir.ViewSlot) = match call.callee {
+        Callee.Fn(f) => (Some(f), None),
+        Callee.Slot(vs) => (None, Some(vs)),
+        _ => return Ok(),
+    }
+    let pi = u32.try_from(param) ?? return Ok()
+    for lid in loans {
+        if is_ext(k, lid) { continue }
+        var seen = false
+        for x in k.kept.as_slice() {
+            if x.lid == lid { seen = true }
+        }
+        if not seen { oom(k.kept.push(Kept { lid: lid, callee: callee, param: pi, slot: slot }))? }
+    }
+    Ok()
+}
+
+/// The note for a loan a call through a `dyn` view kept: "the call to
+/// `Sink.put` goes through a `dyn` view, so ... assumes it keeps its `[]u8`
+/// argument ...; if no implementation keeps it, write `@noescape` ..." (D-1721).
+fn slot_kept_note(
+    c: &Cir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    vs: cir.ViewSlot,
+    param: u32,
+) Abort!Text {
+    let m = ds.mark()
+    ds.push("the call to `")?
+    push_type(ds, ts, vs.iface)?
+    ds.push(".")?
+    ds.push(c.bytes(vs.name))?
+    ds.push(
+        "` goes through a `dyn` view, so the compiler cannot see the body and assumes it keeps its ",
+    )?
+    // `vs.params` are the member's parameters after the receiver.
+    if c.ty_list(vs.params).get((param as usize) -% 1) is Some(pt) {
+        ds.push("`")?
+        push_type(ds, ts, *pt)?
+        ds.push("` ")?
+    }
+    ds.push(
+        "argument beyond the call; if no implementation keeps it, write `@noescape` before that parameter in the interface (spec 4.4, decisions D-1721)",
+    )?
+    Ok(ds.since(m))
+}
+
+/// The note "`f` may keep its argument `p` beyond the call" for a conflict
+/// with loan `lid`, when a summarised call kept it, naming the line of `f`
+/// that stores it or passes it on (D-1720).
+pub fn kept_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    lid: u32,
+    at: ?Span,
+) Abort!?Text {
+    var found: ?Kept = None
+    for x in k.kept.as_slice() {
+        if x.lid == lid {
+            found = Some(x)
+            break
+        }
+    }
+    let x = found ?? return Ok(None)
+    if x.slot is Some(vs) { return Ok(Some(slot_kept_note(c, ts, ds, vs, x.param)?)) }
+    let callee = x.callee ?? return Ok(None)
+    let g = c.func(callee) ?? return Ok(None)
+    let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
+    let pname = match c.local(g, pid) {
+        Some(loc) => loc.name,
+        None => None,
+    }
+    let site = store_site(k, c, ts, ds, callee, x.param)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` may keep its argument")?
+    if pname is Some(n) {
+        ds.push(" `")?
+        ds.push(c.bytes(n))?
+        ds.push("`")?
+    }
+    ds.push(" beyond the call (")?
+    match site {
+        Some(st) => {
+            push_line_of(ds, st.span, at)?
+            match st.passed_to {
+                Some(h) => {
+                    ds.push(" passes it to `")?
+                    ds.push(c.bytes(h))?
+                    ds.push("`, which may keep it")?
+                },
+                None => ds.push(" stores it")?,
+            }
+        },
+        None => ds.push("its body stores it, or passes it on to a call that may")?,
+    }
+    ds.push("), so the borrow lasts as long as what it was stored in (decisions D-1720)")?
+    Ok(Some(ds.since(m)))
+}
+
+/// "line N" of `span`, or "path:N" when it is in another file than `at`.
+fn push_line_of(ds: &mut Diagnostics, span: Span, at: ?Span) Abort!void {
+    let (line, _) = ds.line_col(span.file, span.start)
+    let same_file = match at {
+        Some(a) => a.file == span.file,
+        None => false,
+    }
+    if same_file {
+        ds.push("line ")?
+    } else {
+        let path = match ds.file(span.file) {
+            Some(f) => f.value_path,
+            None => diagnostics.EMPTY,
+        }
+        // `./modb.charmi` as `modb.charmi`, as the error's own location prints it
+        let dotted = mem.starts_with(u8, ds.get_text(path), "./")
+        ds.push_text(
+            if dotted { Text { start: path.start +% 2, len: path.len -% 2 } } else { path },
+        )?
+        ds.push(":")?
+    }
+    ds.push_u64(line as u64)
+}
+
+/// Where a function keeps a parameter: the instruction's span, and the callee
+/// it passes the parameter to when that instruction is a call.
+const StoreSite = struct {
+    pub mut span: Span,
+    pub mut passed_to: ?Text,
+}
+
+/// The first instruction of `fid`'s body after which memory outside it (SINK)
+/// may hold parameter `param`'s pseudo-loan: a replay of its summary dataflow
+/// with the program's summaries (D-1720).  None when the summary keeps the
+/// parameter for another reason (it turns into an integer, or reaches a raw
+/// pointer the checker cannot follow).
+fn store_site(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    param: u32,
+) Abort!?StoreSite {
+    store_site_with(c, ts, ds, &mut k.memos, &mut k.sums, fid, param)
+}
+
+/// `store_site` with the program's memos and summaries.
+fn store_site_with(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+    fid: cir.FnId,
+    param: u32,
+) Abort!?StoreSite {
+    let g = *(c.func(fid) ?? return Ok(None))
+    let alloc = memos.alloc
+    let taken = mem.replace(memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
+    var sub = Fc.init(alloc, fid, g, taken, taken_sums)
+    let r = store_site_in(&mut sub, c, ts, ds, param)
+    let (back, back_sums) = sub.finish()
+    let empty = mem.replace(memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(sums, back_sums)
+    empty_sums.deinit()
+    r
+}
+
+fn store_site_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    param: u32,
+) Abort!?StoreSite {
+    let _ = summarize_in(k, c, ts, ds)?
+    let pid = *(c.params(&k.f).get(param as usize) ?? return Ok(None))
+    let lid = *(k.ext_loan.get(&pid) ?? return Ok(None))
+    var h = List(u64).init(k.alloc)
+    defer h.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let before = holds_loan(h.as_slice(), SINK, lid)
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+            if before or not holds_loan(h.as_slice(), SINK, lid) { continue }
+            let span = linearity.inst_span(&inst) ?? continue
+            let passed_to = match inst {
+                Inst.Call(call) => match call.callee {
+                    Callee.Fn(callee) => match c.func(callee) {
+                        Some(cf) => Some(cf.name),
+                        None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+            return Ok(Some(StoreSite { span: span, passed_to: passed_to }))
+        }
+    }
+    Ok(None)
+}
+
+/// The direct callees (`Callee.Fn`) of `fid`, appended to `pool`.
+fn direct_callees(c: &Cir, fid: cir.FnId, pool: &mut List(cir.FnId)) Abort!Range {
+    let start = u32.try_from(pool.len())?
+    let f = *c.func(fid)?
+    for b in cir.block_ids(&f) {
+        let bb = *c.block(&f, b)?
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) {
+                if call.callee is Callee.Fn(g) { oom(pool.push(g))? }
+            }
+        }
+    }
+    let n = u32.try_from(pool.len())? -% start
+    Ok(Range { start: start, len: n })
+}
+
+/// The direct call graph of the program's functions (`wanted`) as successor
+/// runs for `callgraph.sccs`: `succ[f]` is `s_list[s_start[f] .. s_start[f + 1]]`;
+/// a function outside the program has none.
+fn direct_call_graph(
+    c: &Cir,
+    alloc: Allocator,
+    wanted: []bool,
+    s_start: &mut List(u32),
+    s_list: &mut List(u32),
+) Abort!void {
+    var pool = List(cir.FnId).init(alloc)
+    errdefer pool.deinit()
+    var fid: u32 = 0
+    for w in wanted {
+        oom(s_start.push(u32.try_from(s_list.len())?))?
+        if w {
+            pool.clear()
+            let _ = direct_callees(c, cir.FnId.try_from(fid)?, &mut pool)?
+            for g in pool.as_slice() {
+                if *(wanted.get(g as usize) ?? continue) { oom(s_list.push(g.raw()))? }
+            }
+        }
+        fid = fid +% 1
+    }
+    oom(s_start.push(u32.try_from(s_list.len())?))?
+    pool.deinit()
+    Ok()
+}
+
+/// The least upper bound of two summaries: every bit of either; an unknown
+/// summary absorbs the other.
+fn join_summaries(a: Summary, b: Summary) Summary {
+    if not a.known or not b.known { return UNKNOWN_SUMMARY }
+    Summary {
+        known: true,
+        result: a.result | b.result,
+        stored: a.stored | b.stored,
+        fabricates: a.fabricates or b.fabricates,
+        laundered: a.laundered | b.laundered,
+    }
+}
+
+fn same_summary(a: Summary, b: Summary) bool {
+    a.known == b.known and
+        a.result == b.result and
+        a.stored == b.stored and
+        a.fabricates == b.fabricates and
+        a.laundered == b.laundered
+}
+
+/// The summary of a member of a recursive cycle before its first round:
+/// nothing escapes (the fixpoint only adds what the bodies show).
+pub const NOTHING_ESCAPES: Summary = Summary {
+    known: true,
+    result: 0,
+    stored: 0,
+    fabricates: false,
+    laundered: 0
+}
+
+/// Summarises the functions `members` of one strongly connected component of
+/// the call graph (their callees outside it already summarised; `s_start` /
+/// `s_list`: the direct call graph, `direct_call_graph`).  A component that calls back into itself (recursion,
+/// direct or mutual) starts from `NOTHING_ESCAPES` and is summarised round by
+/// round, each summary joined with the last, until a round changes none: every
+/// summary then covers what its body does with the others' final summaries
+/// (D-1720).  A round re-summarises only the members that call a member whose
+/// summary changed since their last run (the others would come out the same).
+/// Joining makes the rounds grow only, so they end (at most 2 x 64 + 2 changes
+/// per member).
+fn summarize_component(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    members: []u32,
+    recursive: bool,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    k: &mut Fc,
+) Abort!void {
+    if not recursive {
+        for v in members { summarize(c, ts, ds, k, cir.FnId.try_from(v)?)? }
+        return Ok()
+    }
+    for fid in members {
+        if k.sums.get_mut(fid as usize) is Some(x) {
+            *x = NOTHING_ESCAPES
+        }
+    }
+    // `stale[i]`: member i has not been summarised since a callee in the
+    // component changed.
+    var stale = List(bool).init(k.alloc)
+    errdefer stale.deinit()
+    for _ in members { oom(stale.push(true))? }
+    var changed = true
+    while changed {
+        changed = false
+        var i: usize = 0
+        while i < members.len {
+            let fid = cir.FnId.try_from(members[i])?
+            let s = stale.get_mut(i)?
+            i = i +% 1
+            if not *s { continue }
+            *s = false
+            let before = *k.sums.get(fid as usize)?
+            summarize(c, ts, ds, k, fid)?
+            let x = k.sums.get_mut(fid as usize)?
+            let now = join_summaries(before, *x)
+            *x = now
+            if same_summary(now, before) { continue }
+            changed = true
+            mark_callers_stale(s_start, s_list, members, fid as u32, &mut stale)
+        }
+    }
+    stale.deinit()
+    Ok()
+}
+
+/// Marks stale every member of `members` that calls `fid` directly.
+fn mark_callers_stale(
+    s_start: &List(u32),
+    s_list: &List(u32),
+    members: []u32,
+    fid: u32,
+    stale: &mut List(bool),
+) void {
+    var j: usize = 0
+    for g in members {
+        if calls(s_start, s_list, g, fid) and stale.get_mut(j) is Some(y) {
+            *y = true
+        }
+        j = j +% 1
+    }
+}
+
+/// The summary pass (D-1720): the program's functions callees first, one
+/// strongly connected component of the direct call graph at a time.  Only
+/// the summaries something reads are computed (`used_summaries`), unless
+/// `all` (the language server's hover shows every function's).
+pub fn summarize_program(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    all: bool,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    let alloc = memos.alloc
+    var wanted = List(bool).init(alloc)
+    errdefer wanted.deinit()
+    for _ in c.functions.as_slice() {
+        oom(sums.push(UNKNOWN_SUMMARY))?
+        oom(wanted.push(false))?
+    }
+    for fid in c.fn_list(prog.functions) {
+        if wanted.get_mut(fid as usize) is Some(w) {
+            *w = true
+        }
+    }
+    var s_start = List(u32).init(alloc)
+    errdefer s_start.deinit()
+    var s_list = List(u32).init(alloc)
+    errdefer s_list.deinit()
+    direct_call_graph(c, alloc, wanted.as_slice(), &mut s_start, &mut s_list)?
+    var c_start = List(u32).init(alloc)
+    errdefer c_start.deinit()
+    var c_list = List(u32).init(alloc)
+    errdefer c_list.deinit()
+    let n = u32.try_from(wanted.len())?
+    callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
+    var used = List(bool).init(alloc)
+    errdefer used.deinit()
+    if not all { used_summaries(c, ts, prog, wanted.as_slice(), &s_start, &s_list, &mut used)? }
+    // One checker for the whole pass (`Fc.restart`): it owns the memos and
+    // the summaries meanwhile.
+    // `restart` sets the checker's function before each use.
+    let no_fn = cir.FnId.try_from(0 as u32)?
+    let taken = mem.replace(memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
+    let none = cir.new_function(diagnostics.EMPTY, diagnostics.EMPTY, types.VOID, None)
+    var k = Fc.init(alloc, no_fn, none, taken, taken_sums)
+    let r = summarize_components(
+        c,
+        ts,
+        ds,
+        &mut k,
+        if all { None } else { Some(used.as_slice()) },
+        wanted.as_slice(),
+        &c_start,
+        &c_list,
+        &s_start,
+        &s_list,
+    )
+    let (back, back_sums) = k.finish()
+    let empty = mem.replace(memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(sums, back_sums)
+    empty_sums.deinit()
+    r?
+    used.deinit()
+    c_list.deinit()
+    c_start.deinit()
+    s_list.deinit()
+    s_start.deinit()
+    wanted.deinit()
+    Ok()
+}
+
+/// Summarises the components `c_start` / `c_list` (callees first, reverse
+/// topological order) of the program's functions (`wanted`) with checker `k`;
+/// `used`: the functions whose summary something reads (None: every one).
+fn summarize_components(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    k: &mut Fc,
+    used: ?[]bool,
+    wanted: []bool,
+    c_start: &List(u32),
+    c_list: &List(u32),
+    s_start: &List(u32),
+    s_list: &List(u32),
+) Abort!void {
+    var ci: usize = 0
+    while ci +% 1 < c_start.len() {
+        let a = *(c_start.get(ci) ?? break) as usize
+        let e = *(c_start.get(ci +% 1) ?? break) as usize
+        ci = ci +% 1
+        let members = c_list.as_slice().slice(a, e)?
+        let first = *(members.get(0) ?? continue)
+        if not *(wanted.get(first as usize) ?? continue) { continue }
+        // A function no summarised call reaches and no promise names: its
+        // summary would never be read (it keeps UNKNOWN_SUMMARY).
+        if used is Some(u) {
+            if members.len == 1 and not *(u.get(first as usize) ?? continue) { continue }
+        }
+        let recursive = members.len > 1 or calls_itself(s_start, s_list, first)
+        summarize_component(c, ts, ds, members, recursive, s_start, s_list, k)?
+    }
+    Ok()
+}
+
+/// The functions whose summary something reads (`used[f]`): the callee of a
+/// direct call (`Callee.Fn`) from another function of the program or a
+/// pre-check, and every
+/// function checked against a `@noescape` promise (its own, an interface
+/// member's in a function table, a promised `fn` type's).  Entry points,
+/// tests and functions only called through `dyn` views or `fn` values have
+/// no reader (measured on charmc's own check: D-1720 item 6).
+fn used_summaries(
+    c: &Cir,
+    ts: &Types,
+    prog: &cir.Program,
+    wanted: []bool,
+    s_start: &List(u32),
+    s_list: &List(u32),
+    used: &mut List(bool),
+) Abort!void {
+    for _ in wanted { oom(used.push(false))? }
+    var f: usize = 0
+    while f < wanted.len {
+        let a = *(s_start.get(f) ?? break) as usize
+        let e = *(s_start.get(f +% 1) ?? break) as usize
+        for g in s_list.as_slice().slice(a, e) ?? return Err(Abort.Internal) {
+            if (g as usize) != f and used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+        f = f +% 1
+    }
+    var pool = List(cir.FnId).init(used.alloc)
+    defer pool.deinit()
+    for pc in c.fn_list(prog.prechecks) {
+        pool.clear()
+        let _ = direct_callees(c, pc, &mut pool)?
+        for g in pool.as_slice() {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
+    var fid: u32 = 0
+    for g in c.functions.as_slice() {
+        if g.noescape != 0 and used.get_mut(fid as usize) is Some(x) {
+            *x = true
+        }
+        fid = fid +% 1
+    }
+    for vt in c.vtables.as_slice() {
+        let fns = c.fn_list(vt.methods)
+        let names = c.name_list(vt.method_names)
+        var i: usize = 0
+        while i < fns.len and i < names.len {
+            if member_promise(ts, vt.iface, c.bytes(names[i])) != 0 and
+                used.get_mut(fns[i] as usize) is Some(x) {
+                *x = true
+            }
+            i = i +% 1
+        }
+    }
+    for k in c.consts.as_slice() {
+        if k.value is cir.ConstValue.Fn(g) and fn_type_promise(ts, k.ty) != 0 {
+            if used.get_mut(g as usize) is Some(x) {
+                *x = true
+            }
+        }
+    }
+    Ok()
+}
+
+/// `fid` calls itself directly (an edge of the successor runs).
+fn calls_itself(s_start: &List(u32), s_list: &List(u32), fid: u32) bool {
+    calls(s_start, s_list, fid, fid)
+}
+
+/// `f` calls `g` directly (an edge of the successor runs).
+fn calls(s_start: &List(u32), s_list: &List(u32), f: u32, g: u32) bool {
+    let a = *(s_start.get(f as usize) ?? return false) as usize
+    let e = *(s_start.get((f as usize) +% 1) ?? return false) as usize
+    contains_u32(s_list.as_slice().slice(a, e) ?? return false, g)
+}
+
+/// `x` is in the unsorted `xs`.
+fn contains_u32(xs: []u32, x: u32) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+// --- boundary promises: `@noescape` / `@escapes` (D-1721) -------------------------
+
+/// The `@noescape` mask of member `name` of interface `iface` (0: none).
+fn member_promise(ts: &Types, iface: TypeId, name: []u8) u64 {
+    let m = ts.member(iface, name) ?? return 0
+    match ts.members.get(m as usize) {
+        Some(mb) => mb.noescape,
+        None => 0,
+    }
+}
+
+/// The `@noescape` mask of a `fn` type (0: none, or not a `fn` type).
+fn fn_type_promise(ts: &Types, t: TypeId) u64 {
+    match ts.kind(t) {
+        Ty.Fn(f) => if f.c_abi { 0 } else { f.noescape },
+        _ => 0,
+    }
+}
+
+/// The `@noescape` mask of an extern function's declaration (0: none, or not
+/// a call to an extern function): a trusted promise (D-1722).
+pub fn extern_promise(c: &Cir, call: &cir.Call) u64 {
+    match call.callee {
+        Callee.Extern(e) => match c.extern_fn(e) {
+            Some(x) => x.noescape,
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// At a call through a `dyn` view (`Callee.Slot`), a `fn` value
+/// (`Callee.Indirect`) or to an extern function: the member's, the `fn`
+/// type's or the extern's `@noescape` promise
+/// as a summary that keeps every other argument (the type-based rule) and
+/// none of the promised ones; None without a promise (D-1721).
+pub fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!?Summary {
+    let promised = match call.callee {
+        Callee.Slot(vs) => member_promise(ts, vs.iface, c.bytes(vs.name)),
+        Callee.Indirect(op) => {
+            let t = otype(k, c, ts, op)?
+            fn_type_promise(ts, t)
+        },
+        Callee.Extern(_) => extern_promise(c, call),
+        _ => 0,
+    }
+    if promised == 0 { return Ok(None) }
+    Ok(Some(Summary {
+        known: true,
+        result: ~promised,
+        stored: ~promised,
+        fabricates: false,
+        laundered: 0,
+    }))
+}
+
+/// Where a promise comes from: the function's own parameter attribute, the
+/// interface member it implements, or a `fn` type it is used as.
+const Promiser = struct {
+    pub mut fid: cir.FnId,
+    pub mut mask: u64,
+    pub mut iface: ?TypeId,
+    pub mut member: Text,
+    pub mut fn_type: ?TypeId,
+}
+
+/// B005: every `@noescape` promise holds.  A function's own promise is
+/// checked against its summary; an interface member's against the summary of
+/// every implementation in a function table (D-1721).
+pub fn check_promises(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+) Abort!void {
+    var todo = List(Promiser).init(memos.alloc)
+    defer todo.deinit()
+    // The functions the summary pass covered (the program's).
+    var checked = List(bool).init(memos.alloc)
+    defer checked.deinit()
+    for _ in c.functions.as_slice() { oom(checked.push(false))? }
+    for fid in c.fn_list(prog.functions) {
+        if checked.get_mut(fid as usize) is Some(x) {
+            *x = true
+        }
+    }
+    for fid in c.fn_list(prog.functions) {
+        let g = c.func(fid) ?? continue
+        if g.noescape != 0 {
+            oom(todo.push(Promiser {
+                fid: fid,
+                mask: g.noescape,
+                iface: None,
+                member: diagnostics.EMPTY,
+                fn_type: None,
+            }))?
+        }
+    }
+    for vt in c.vtables.as_slice() {
+        let fns = c.fn_list(vt.methods)
+        let names = c.name_list(vt.method_names)
+        var i: usize = 0
+        while i < fns.len and i < names.len {
+            let fid = fns[i]
+            let name = names[i]
+            i = i +% 1
+            let mask = member_promise(ts, vt.iface, c.bytes(name))
+            if mask == 0 { continue }
+            oom(todo.push(Promiser {
+                fid: fid,
+                mask: mask,
+                iface: Some(vt.iface),
+                member: name,
+                fn_type: None,
+            }))?
+        }
+    }
+    // A function used as a promised `fn` type (`fn(@noescape []u8) void`).
+    for k in c.consts.as_slice() {
+        let fid = match k.value {
+            cir.ConstValue.Fn(f) => f,
+            _ => continue,
+        }
+        let mask = fn_type_promise(ts, k.ty)
+        if mask == 0 { continue }
+        oom(todo.push(Promiser {
+            fid: fid,
+            mask: mask,
+            iface: None,
+            member: diagnostics.EMPTY,
+            fn_type: Some(k.ty),
+        }))?
+    }
+    // One report per (function, parameter): a default method is both.
+    var seen = List(u64).init(memos.alloc)
+    defer seen.deinit()
+    for pr in todo.as_slice() {
+        if not *(checked.get(pr.fid as usize) ?? continue) { continue }
+        let sm = *(sums.get(pr.fid as usize) ?? continue)
+        // No summary (more than 64 parameters, a component that stayed
+        // unknown): the promise cannot be shown, so it counts as broken.
+        let reach = if sm.known { sm.stored | sm.result } else { pr.mask }
+        let broken = pr.mask & reach
+        var pi: u32 = 0
+        while (pi as usize) < SUMMARY_PARAMS {
+            let bit = param_bit(pi as usize)
+            let key = ((pr.fid as u64) << 32) | (pi as u64)
+            pi = pi +% 1
+            if broken & bit == 0 or contains_u64(seen.as_slice(), key) { continue }
+            oom(seen.push(key))?
+            let kept = not sm.known or sm.stored & bit != 0
+            report_broken_promise(c, ts, ds, memos, sums, pr, pi -% 1, kept)?
+        }
+    }
+    Ok()
+}
+
+fn contains_u64(xs: []u64, x: u64) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// B005 "`Buf.write` promises `@noescape buf`, but stores it here".
+fn report_broken_promise(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    memos: &mut TypeMemos,
+    sums: &mut List(Summary),
+    pr: Promiser,
+    param: u32,
+    kept: bool,
+) Abort!void {
+    let g = *(c.func(pr.fid) ?? return Err(Abort.Internal))
+    let pid = *(c.params(&g).get(param as usize) ?? return Ok())
+    let pname = match c.local(&g, pid) {
+        Some(loc) => loc.name,
+        None => None,
+    }
+    let site = if kept { store_site_with(c, ts, ds, memos, sums, pr.fid, param)? } else { None }
+    let span = match site {
+        Some(st) => Some(st.span),
+        None => if g.name_span.is_some() { g.name_span } else { g.span },
+    }
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` ")?
+    if pr.iface is Some(it) {
+        ds.push("implements `")?
+        push_type(ds, ts, it)?
+        ds.push(".")?
+        ds.push(c.bytes(pr.member))?
+        ds.push("`, which promises")?
+    } else if pr.fn_type is Some(ft) {
+        ds.push("is used as `")?
+        push_type(ds, ts, ft)?
+        ds.push("`, which promises")?
+    } else {
+        ds.push("promises")?
+    }
+    ds.push(" `@noescape")?
+    if pname is Some(n) {
+        ds.push(" ")?
+        ds.push(c.bytes(n))?
+    }
+    ds.push("`, but ")?
+    ds.push(if kept { "keeps it beyond the call" } else { "may return it" })?
+    let msg = ds.since(m)
+    let lm = ds.mark()
+    match site {
+        Some(st) => match st.passed_to {
+            Some(h) => {
+                ds.push("passes it to `")?
+                ds.push(c.bytes(h))?
+                ds.push("`, which may keep it")?
+            },
+            None => ds.push("stores it here")?,
+        },
+        None => ds.push(
+            if kept { "keeps the argument" } else { "the result may borrow the argument" },
+        )?,
+    }
+    let label = ds.since(lm)
+    let hm = ds.mark()
+    ds.push(
+        if kept {
+            "copy what it keeps (e.g. `List(u8).from_slice`) instead of keeping the borrow"
+        } else {
+            "return an owned copy instead of a borrow of the argument"
+        },
+    )?
+    ds.push(
+        if pr.iface.is_some() {
+            "; calls through a `dyn` view rely on the promise (spec 4.4, decisions D-1721)"
+        } else if pr.fn_type.is_some() {
+            ", or pass it as a `fn` type without `@noescape`; calls through the `fn` value rely on the promise (spec 4.4, decisions D-1721)"
+        } else {
+            ", or remove `@noescape`: callers then treat the argument as kept, and the result as borrowing from it (spec 4.4, decisions D-1721)"
+        },
+    )?
+    let help = ds.since(hm)
+    let _ = ds.error_full("B005", msg, span, label, &[], &[], Some(help))?
+    Ok()
+}
