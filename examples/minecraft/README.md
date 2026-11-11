@@ -158,14 +158,15 @@ sends no Update Tags yet, decisions D-412).
 | `mc.proto.codec` | the protocol `MC` for `std.wire` (big-endian, lenient VarInts, strict bools), `encode_packet`, and `dispatch` of a state's packets (ids in `SKIP` are ignored) |
 | `mc.proto.ids` | every packet ID |
 | `mc.proto.packets.{handshake,status,login,configuration,play}` | the packet structs (`@packet(id)`, fields with `@wire(..)`): std.wire derives their encoders and decoders |
-| `mc.net.conn` | `Connection`: framing, compression, encryption, `disconnect` |
+| `mc.net.conn` | `Connection`: a `pipe.Stack` (AES-128-CFB8, frames, zlib, codec) between the socket and the packets, `disconnect` |
+| `mc.net.frames` | the wire format the server and the bots share: frame caps, `FRAME`, `compression(threshold)` |
 | `mc.net.msg` | the messages between the threads (`ToTick`, `ToNet`) and the per-connection output queues |
 | `mc.net.server` | the fiber scheduler: acceptor, router, one fiber per connection; status, login, configuration and play |
 | `mc.world` | the flat world: chunks of 24 sections (`SectionStore`), Chunk Data and Update Light, dirty chunks, load on first use and save |
 | `mc.world.anvil` | the Anvil region files: the 8 KiB header, zlib chunks of file-form NBT (palettes of `{Name, Properties}`), rebuilding a region into `.tmp` and renaming it |
 | `mc.game.tick` | the tick thread: the players, keep-alives, chunk streaming, entities, chat, blocks |
 | `mc.auth.{offline,online,session}` | names and offline UUIDs; RSA and the server hash; the `curl` session check |
-| `bot.main`, `bot.client`, `bot.conn` (in `bot/`) | the bots' options and threads; one bot's life; its linear `BotConn` (framing and compression) |
+| `bot.main`, `bot.client`, `bot.conn` (in `bot/`) | the bots' options and threads; one bot's life; its linear `BotConn` (a `pipe.Stack` of framing and compression) |
 
 The protocol as implemented: [docs/minecraft-protocol.md](../../docs/minecraft-protocol.md).
 Decisions: docs/decisions.md D-401 .. D-410 (6.1a), D-411 .. D-419 (6.1b),

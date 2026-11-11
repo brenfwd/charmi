@@ -1059,7 +1059,10 @@ the next frame written.
 **Bounds.**  The framer's `max` bounds a frame and is checked as soon as the prefix is complete; the read-ahead
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
-and one output buffer.
+and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
+`io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
+is refused from its prefix with the framer's usual error, as examples/minecraft does for its handshake, status and
+login states.
 
 **Errors** end the stream: after a framer error `next` returns the same error again; close the connection.
 They name the layer and the frame: "framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)", "sum:

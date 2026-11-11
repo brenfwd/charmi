@@ -1,27 +1,24 @@
-// mc.net.conn: one client connection -- framing, compression, encryption
-// (decisions D-404).
+// mc.net.conn: one client connection (decisions D-404, D-1894).
 //
 // A `Connection` is linear and owned by its fiber across every park
 // (blocking-style code: `c.read_packet(..)?`, `c.send(..)?`).  Its only
 // consumer is `disconnect`, which sends the state's Disconnect (best
 // effort), frees, closes and counts, so every connection ends explicitly.
 //
-// * Frames (std.wire `Framing`, `EARLY_FRAME` / `FRAME`): a VarInt length
-//   of at most 3 bytes, then the packet.  The length is capped at 2 KiB in
-//   the handshake, status and login states (no legitimate packet there is
-//   larger) and at 2,097,151 (the 3-byte VarInt limit, vanilla's) later.
-// * Compression (after Set Compression): the frame holds a VarInt data
-//   length, 0 for an uncompressed packet, else the inflated length, which
-//   must be at least the threshold and at most 8,388,608; it is the zlib
-//   `limit` and must match exactly.  Outbound packets of at least the
-//   threshold are compressed at level 1.
-// * Encryption (AES-128-CFB8, key = IV = the shared secret): every byte
-//   read is decrypted before framing and every frame encrypted after.
+// The wire format is one declared `pipe.Stack` (`Link`), lowest layer
+// first: AES-128-CFB8 (key = IV = the shared secret, off until the Encryption
+// Response), the frames (mc.net.frames), zlib compression (off until Set
+// Compression) and the std.wire packet codec.  The connection only moves
+// bytes between the socket and the stack and keeps the protocol state:
+//
+// * The frame cap is 2 KiB in the handshake, status and login states and
+//   2,097,151 bytes later (`limit_reads`, set by `set_state`).
 // * Reads take at most 16 KiB; each waits at most 50 ms (`set_timeout`),
 //   then the fiber checks the stop flag and the login deadline (`Wait`).
 package mc.net
 
 import mc.nbt
+import mc.net.frames
 import mc.net.msg.ConnId
 import mc.net.msg.KickTable
 import mc.proto.codec
@@ -35,46 +32,37 @@ import mc.proto.types.ProtoError
 import mc.proto.types.ProtoState
 import std.collections.List
 import std.compress.InflateError
-import std.compress.zlib
-import std.crypto.CryptoError
-import std.crypto.aes.Aes128Cfb8
+import std.crypto.Secret
 import std.fiber
 import std.io
 import std.io.IoError
 import std.json
 import std.json.write.ListWriter
 import std.mem
-import std.meta
+import std.pipe
+import std.pipe.cipher
 import std.sync.Atomic
 import std.sync.Mutex
 import std.time.Clock
 import std.time.Duration
 import std.time.Instant
 import std.wire
-import std.wire.Framing
-import std.wire.In
-import std.wire.Out
-import std.wire.Prefix
 
-/// The largest frame before the configuration state.
-pub const EARLY_FRAME_CAP: usize = 2048
-/// The largest frame later (a 3-byte VarInt).
-pub const FRAME_CAP: usize = 2097151
-/// The frames before the configuration state (a 3-byte VarInt length, not
-/// empty) and after it.
-const EARLY_FRAME: Framing = Framing {
-    prefix: Prefix.Varint,
-    max_bytes: Some(3),
-    min: 1,
-    max: EARLY_FRAME_CAP
-}
-const FRAME: Framing = Framing { prefix: Prefix.Varint, max_bytes: Some(3), min: 1, max: FRAME_CAP }
-/// The largest inflated packet.
-pub const INFLATED_CAP: usize = 8388608
 /// The most one read takes.
 pub const READ_CHUNK: usize = 16384
 /// How long one read waits before the fiber looks at the stop flag.
 pub const POLL_MS: u64 = 50
+
+/// The connection's wire format, lowest layer first.
+pub const Layers = struct {
+    pub crypt: pipe.Switch(cipher.Aes128Cfb8),
+    pub framing: frames.Framer,
+    pub zlib: pipe.Switch(pipe.Zlib),
+    pub codec: pipe.Codec(MC),
+}
+
+/// The stack of `Layers`.
+pub const Link = pipe.Stack(Layers)
 
 /// Why a connection ended.
 pub const ConnError = enum {
@@ -82,12 +70,12 @@ pub const ConnError = enum {
     /// The client closed the connection.
     Closed,
     @from Proto(ProtoError),
-    /// A frame std.wire refuses (a bad length prefix).
+    /// A packet's own bytes std.wire refuses (the server decoding fields).
     @from Wire(wire.Error),
-    /// A compressed packet that does not inflate to its declared length
-    /// (`LimitExceeded` past it).
-    @from Inflate(InflateError),
-    @from Crypto(CryptoError),
+    /// The stack refused a frame (a bad length prefix, a compressed packet
+    /// that does not inflate to its declared length, an encoding error) or
+    /// could not switch a layer on.
+    @from Link(pipe.Error),
     /// An allocation failed.
     @from(mem.AllocError) OutOfMemory,
     /// The server is stopping.
@@ -106,8 +94,7 @@ pub const ConnError = enum {
             ConnError.Closed => "closed by the client",
             ConnError.Proto(e) => types.error_name(e),
             ConnError.Wire(e) => types.error_name(ProtoError.Wire(e)),
-            ConnError.Inflate(e) => inflate_name(e),
-            ConnError.Crypto(_) => "encryption error",
+            ConnError.Link(e) => link_name(&e),
             ConnError.Stopped => "Server closed",
             ConnError.TimedOut => "Took too long to log in",
             ConnError.Legacy => "legacy ping",
@@ -116,6 +103,27 @@ pub const ConnError = enum {
         }
         s
     }
+}
+
+// The short name of a stack error: the protocol's own word where one fits.
+fn link_name(e: &pipe.Error) []u8 {
+    let Some(f) = e.fault() else {
+        return match *e {
+            pipe.Error.Io(_) => "I/O error",
+            _ => "OutOfMemory",
+        }
+    }
+    let s: []u8 = match f.why {
+        pipe.Reject.Wire(w) => types.error_name(ProtoError.Wire(w)),
+        pipe.Reject.TooLarge(_) => "TooLarge",
+        pipe.Reject.TooSmall(_) => "OutOfRange",
+        pipe.Reject.Mismatch(_) => "OutOfRange",
+        pipe.Reject.Invalid(_) => "OutOfRange",
+        pipe.Reject.Inflate(i) => inflate_name(i),
+        pipe.Reject.OutOfMemory => "OutOfMemory",
+        _ => "encryption error",
+    }
+    s
 }
 
 fn inflate_name(e: InflateError) []u8 {
@@ -175,18 +183,8 @@ pub const Counters = struct {
 pub const Connection = linear struct {
     conn: fiber.Conn,
     pub state: ProtoState,
-    enc: ?Aes128Cfb8,
-    dec: ?Aes128Cfb8,
-    /// Packets of at least this many bytes are compressed (None: off).
-    pub threshold: ?u32,
-    // Bytes read (and decrypted) and not yet framed, from `in_pos`.
-    inbound: List(u8),
-    in_pos: usize,
-    // The frame being sent.
-    outbound: Out,
-    // The packet being built (ID and fields), and the compressed body.
-    packet: Out,
-    zbuf: List(u8),
+    // Framing, compression, encryption and the codec.
+    link: Link,
     // One read's buffer.
     rbuf: List(u8),
     pub alloc: mem.Allocator,
@@ -205,20 +203,12 @@ pub const Connection = linear struct {
         var rbuf = List(u8).init(alloc)
         errdefer rbuf.deinit()
         fill_zero(&mut rbuf, READ_CHUNK)?
-        var inbound = List(u8).init(alloc)
-        errdefer inbound.deinit()
-        inbound.reserve(READ_CHUNK)?
+        var link = Link.init(alloc)
+        link.limit_reads(frames.EARLY_FRAME_CAP)
         Ok(Connection {
             conn: conn,
             state: ProtoState.Handshake,
-            enc: None,
-            dec: None,
-            threshold: None,
-            inbound: inbound,
-            in_pos: 0,
-            outbound: Out.init(alloc),
-            packet: Out.init(alloc),
-            zbuf: List(u8).init(alloc),
+            link: link,
             rbuf: rbuf,
             alloc: alloc,
             seen: false,
@@ -227,31 +217,31 @@ pub const Connection = linear struct {
     }
 
     /// Moves to the next protocol state (the fields of a linear type are
-    /// read-only outside its module).
-    pub fn set_state(self: &mut Self, s: ProtoState) void { self.state = s }
+    /// read-only outside its module).  Frames may be long from the
+    /// configuration state on.
+    pub fn set_state(self: &mut Self, s: ProtoState) void {
+        self.state = s
+        let early = match s {
+            ProtoState.Handshake | ProtoState.Status | ProtoState.Login => true,
+            _ => false,
+        }
+        self.link.limit_reads(if early { frames.EARLY_FRAME_CAP } else { frames.FRAME_CAP })
+    }
 
     /// Enables compression (sent Set Compression first).
-    pub fn set_compression(self: &mut Self, threshold: u32) void {
-        self.threshold = Some(threshold)
+    pub fn set_compression(self: &mut Self, threshold: u32) ConnError!void {
+        Ok(self.link.enable(pipe.Zlib, frames.compression(threshold))?)
     }
 
-    /// Enables encryption with key = IV = `secret`.
-    pub fn enable_encryption(self: &mut Self, secret: &[16]u8) CryptoError!void {
-        let (e, d) = make_ciphers(secret)?
-        if mem.replace(?Aes128Cfb8, &mut self.enc, Some(e)) is Some(old) {
-            old.deinit()
-        }
-        if mem.replace(?Aes128Cfb8, &mut self.dec, Some(d)) is Some(old) {
-            old.deinit()
-        }
-        Ok()
+    /// Enables encryption with key = IV = `secret` (the stack keeps a copy
+    /// and wipes it when the connection ends).
+    pub fn enable_encryption(self: &mut Self, secret: &Secret(16)) ConnError!void {
+        Ok(self.link.enable_key(cipher.Aes128Cfb8, secret.duplicate())?)
     }
 
-    /// True once encryption is on.
-    pub fn encrypted(self: &Self) bool { self.enc.is_some() }
-
-    // Reads once (at most `READ_CHUNK` bytes, waiting at most `POLL_MS`),
-    // decrypting what arrived into `inbound`; false when nothing came.
+    // Reads once (at most `READ_CHUNK` bytes, waiting at most `POLL_MS`)
+    // into the stack's read-ahead (which decrypts what the frame being cut
+    // needs); false when nothing came.
     fn fill(self: &mut Self, w: &Wait) ConnError!bool {
         let buf = self.rbuf.as_mut_slice()
         let n = match self.conn.read(buf) {
@@ -267,8 +257,7 @@ pub const Connection = linear struct {
             },
             Err(e) => return Err(e),
         }
-        let got = buf.slice_mut(0, n) ?? return Err(IoError.Short)
-        if &mut self.dec is Some(d) { d.update_in_place(got)? }
+        let got = buf.slice(0, n) ?? return Err(IoError.Short)
         if not self.seen {
             self.seen = true
             let first = *(got.get(0) ?? &0)
@@ -276,30 +265,9 @@ pub const Connection = linear struct {
                 return Err(ConnError.Legacy)
             }
         }
-        // drop what was already framed before growing
-        if self.in_pos > 0 and self.in_pos == self.inbound.len() {
-            self.inbound.clear()
-            self.in_pos = 0
-        }
-        self.inbound.extend_from_slice(got)?
+        self.link.feed(got)?
         check(w)?
         Ok(true)
-    }
-
-    // The next complete frame in `inbound`: its body's range, or None.
-    fn frame(self: &Self) ConnError!?(usize, usize) {
-        let data = self.inbound.as_slice()
-        var r = In { pos: self.in_pos }
-        let body = match self.state {
-            ProtoState.Handshake | ProtoState.Status | ProtoState.Login => {
-                wire.next_frame(MC, EARLY_FRAME, data, &mut r)?
-            },
-            _ => wire.next_frame(MC, FRAME, data, &mut r)?,
-        }
-        match body {
-            Some(b) => Ok(Some((r.pos -% b.len, r.pos))),
-            None => Ok(None),
-        }
     }
 
     /// Reads the next packet into `out` (cleared first; the ID, then the
@@ -324,99 +292,33 @@ pub const Connection = linear struct {
         self.next_framed(out)
     }
 
-    // The next complete packet already in `inbound`: its ID; the packet
+    // The next complete packet already in the stack: its ID; the packet
     // into `out`.
     fn next_framed(self: &mut Self, out: &mut List(u8)) ConnError!?i32 {
-        match self.frame()? {
-            Some((a, b)) => {
-                out.clear()
-                self.unpack(a, b, out)?
-                self.in_pos = b
-                if self.in_pos == self.inbound.len() {
-                    self.inbound.clear()
-                    self.in_pos = 0
-                } else if self.in_pos > READ_CHUNK {
-                    self.compact()?
-                }
-                Ok(Some(codec.read_id(out.as_slice())?))
-            },
-            None => Ok(None),
-        }
-    }
-
-    // Moves the unread bytes of `inbound` to its front.
-    fn compact(self: &mut Self) ConnError!void {
-        remove_front(&mut self.inbound, self.in_pos)
-        self.in_pos = 0
-        Ok()
-    }
-
-    // The packet (ID and payload) of the frame body `a..b` into `out`,
-    // inflated if it is compressed.
-    fn unpack(self: &Self, a: usize, b: usize, out: &mut List(u8)) ConnError!void {
-        let body = self.inbound.as_slice().slice(a, b) ?? return Err(ProtoError.Truncated)
-        match self.threshold {
-            None => Ok(out.extend_from_slice(body)?),
-            Some(t) => {
-                var r = In { pos: 0 }
-                let dl = r.varint("data length", body, i32, MC.varint)?
-                let rest = r.rest(body)
-                if dl == 0 { return Ok(out.extend_from_slice(rest)?) }
-                if dl < 0 { return Err(ProtoError.OutOfRange) }
-                let declared = (dl as i64).bit_cast(u64) as usize
-                if declared < (t as usize) { return Err(ProtoError.OutOfRange) }
-                if declared > INFLATED_CAP { return Err(ProtoError.TooLarge) }
-                zlib.decompress(rest, out, declared)?
-                if out.len() != declared { return Err(ProtoError.OutOfRange) }
-                Ok()
-            },
-        }
+        let Some(packet) = self.link.next()? else { return Ok(None) }
+        out.clear()
+        out.extend_from_slice(packet)?
+        Ok(Some(codec.read_id(out.as_slice())?))
     }
 
     /// Sends the packet `*p` (ID and fields), framed, compressed when
     /// enabled and large enough, encrypted when enabled.
     pub fn send_packet(self: &mut Self, comptime P: type, p: &P, w: &Wait) ConnError!void {
-        self.packet.clear()
-        codec.encode_packet(P, p, &mut self.packet)?
-        self.send_built(w)
+        self.link.consume_all_output()
+        self.link.write(P, p)?
+        self.write_out(w)
     }
 
     /// Sends an encoded payload (packet ID and fields, as the tick thread
     /// makes them): framed, compressed, encrypted like `send_packet`.
     pub fn send_payload(self: &mut Self, payload: []u8, w: &Wait) ConnError!void {
-        self.packet.clear()
-        self.packet.raw(payload)?
-        self.send_built(w)
-    }
-
-    // Frames, compresses, encrypts and writes `self.packet`.
-    fn send_built(self: &mut Self, w: &Wait) ConnError!void {
-        self.outbound.clear()
-        let packet = self.packet.as_slice()
-        let n = packet.len
-        let at = self.outbound.mark()
-        match self.threshold {
-            None => self.outbound.raw(packet)?,
-            Some(t) => {
-                if n >= (t as usize) {
-                    self.zbuf.clear()
-                    zlib.compress(self.alloc, packet, 1, &mut self.zbuf)?
-                    let dl = i32.try_from(n) ?? return Err(ProtoError.TooLarge)
-                    self.outbound.varint("data length", i32, MC.varint, dl)?
-                    self.outbound.raw(self.zbuf.as_slice())?
-                } else {
-                    self.outbound.byte(0)?
-                    self.outbound.raw(packet)?
-                }
-            },
-        }
-        wire.end_frame(MC, FRAME, &mut self.outbound, at)?
-        if &mut self.enc is Some(e) { e.update_in_place(self.outbound.as_mut_slice())? }
+        self.link.consume_all_output()
+        self.link.write_frame(payload)?
         self.write_out(w)
     }
 
-    // Writes `outbound`, waiting `POLL_MS` at a time and checking `w`.
-    // A frame cut short leaves the stream unframed: `broken` stops
+    // Writes the stack's output, waiting `POLL_MS` at a time and checking
+    // `w`.  A frame cut short leaves the stream unframed: `broken` stops
     // `disconnect` from sending anything after it.
     fn write_out(self: &mut Self, w: &Wait) ConnError!void {
         var done: usize = 0
@@ -426,9 +328,9 @@ pub const Connection = linear struct {
     }
 
     fn write_from(self: &mut Self, done: &mut usize, w: &Wait) ConnError!void {
-        while *done < self.outbound.len() {
-            let rest = self.outbound.as_slice().slice(*done, self.outbound.len())
-                ?? return Err(IoError.Short)
+        let out = self.link.output()
+        while *done < out.len {
+            let rest = out.slice(*done, out.len) ?? return Err(IoError.Short)
             match self.conn.write(rest) {
                 Ok(0) => return Err(IoError.Short),
                 Ok(k) => { *done = *done +% k },
@@ -498,32 +400,8 @@ pub const Connection = linear struct {
 
     // Frees everything and closes the socket.
     fn free(self: Self) void {
-        let Connection {
-            conn,
-            state: _,
-            enc,
-            dec,
-            threshold: _,
-            inbound,
-            in_pos: _,
-            outbound,
-            packet,
-            zbuf,
-            rbuf,
-            alloc: _,
-            seen: _,
-            broken: _,
-        } = self
-        if enc is Some(e) {
-            e.deinit()
-        }
-        if dec is Some(d) {
-            d.deinit()
-        }
-        inbound.deinit()
-        outbound.deinit()
-        packet.deinit()
-        zbuf.deinit()
+        let Connection { conn, state: _, link, rbuf, alloc: _, seen: _, broken: _ } = self
+        link.deinit()
         rbuf.deinit()
         conn.close()
     }
@@ -537,15 +415,6 @@ pub fn text_json(reason: []u8, lw: &mut ListWriter) json.WriteError!void {
     w.string(reason)?
     w.end_object()?
     w.finish()
-}
-
-/// The encryptor and the decryptor for `secret`; a failure of the second
-/// frees the first (`errdefer`).
-pub fn make_ciphers(secret: &[16]u8) CryptoError!(Aes128Cfb8, Aes128Cfb8) {
-    let e = Aes128Cfb8.encryptor(secret, secret)?
-    errdefer e.deinit()
-    let d = Aes128Cfb8.decryptor(secret, secret)?
-    Ok((e, d))
 }
 
 // `n` zero bytes appended to `l`.
@@ -562,27 +431,6 @@ fn fill_zero(l: &mut List(u8), n: usize) mem.AllocError!void {
     Ok()
 }
 
-// Drops the first `k` bytes of `l`.
-fn remove_front(l: &mut List(u8), k: usize) void {
-    if k == 0 { return }
-    let n = l.len()
-    if k >= n {
-        l.clear()
-        return
-    }
-    let s = l.as_mut_slice()
-    var i: usize = 0
-    while i +% k < n {
-        let v = *(s.get(i +% k) ?? return)
-        match s.get_mut(i) {
-            Some(p) => { *p = v },
-            None => return,
-        }
-        i = i +% 1
-    }
-    l.truncate(n -% k)
-}
-
 // -- tests ---------------------------------------------------------------------
 
 import mc.proto.packets.status.PongResponse
@@ -596,10 +444,10 @@ import std.testing
 
 test "what may cross threads (T.send, T.sync)" {
     // A Connection never leaves its fiber, but it would be Send: a
-    // fiber.Conn, the ciphers (`@send(true)`) and lists.
+    // fiber.Conn, the stack (its ciphers are `@send(true)`) and lists.
     testing.expect(Connection.send and not Connection.sync)?
     testing.expect(fiber.Conn.send and not fiber.Conn.sync)?
-    testing.expect(Aes128Cfb8.send and not Aes128Cfb8.sync)?
+    testing.expect(Link.send and not Link.sync)?
     testing.expect(RsaPrivateKey.send and not RsaPrivateKey.sync)?
     testing.expect(net.TcpStream.send and not net.TcpStream.sync)?
     // `io.Stdin` holds a `&` of a linear token: neither, so the console
@@ -667,11 +515,11 @@ fn init_oom(env: &Env, size: usize) !bool {
 
 test "a failing constructor closes its connection (errdefer)" (env: Env) {
     errdefer env.finish()
-    // no room for the read buffer; room for it but not for the inbound list
+    // no room for the read buffer (the stack allocates nothing until a
+    // frame arrives)
     let a = init_oom(&env, 1024)?
-    let b = init_oom(&env, 20000)?
     env.finish()
-    testing.expect(a and b)?
+    testing.expect(a)?
 }
 
 // A failed spawn (a scheduler whose allocator is full) hands the closure
