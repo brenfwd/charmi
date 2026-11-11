@@ -2,8 +2,9 @@
 //
 // The server speaks LSP over stdio. It is launched from the `charmi.server.*`
 // settings (see src/config.ts); by default `charmc lsp` (charmc on PATH, else
-// ~/.local/bin, else the newest build in the charmi checkout, D-1458). `charmi.trace.server` is read by vscode-languageclient itself
-// (the client id is "charmi").
+// ~/.local/bin, else the newest build in the charmi checkout, D-1458), else the
+// bundled charmc.wasm under VS Code's own Node (dist/server, D-2110, D-2111).
+// `charmi.trace.server` is read by vscode-languageclient itself (the client id is "charmi").
 //
 // Lifecycle: start/stop/restart jobs run one after another (`enqueue`), but a
 // start job only spawns the server and begins the handshake; it does not wait
@@ -28,12 +29,17 @@ import {
   State,
 } from "vscode-languageclient/node";
 import {
-  buildServerLaunch,
+  type BundledMode,
+  type BundledServer,
+  bundledNote,
   buildAuditCommand,
   buildTestCommand,
+  DEFAULT_BUNDLED_MODE,
   describeLaunch,
+  findBundledServer,
   launchProblem,
   pickWorkspaceFolder,
+  resolveServer,
   type ServerLaunch,
   type ServerSettings,
 } from "./config";
@@ -78,6 +84,11 @@ let watcher: vscode.FileSystemWatcher | undefined;
 // Start/stop/restart requests run one after another on this chain.
 let queue: Promise<void> = Promise.resolve();
 let restartQueued = false;
+// The extension's directory (for dist/server) and its global state (the
+// one-time "bundled server" notice).
+let extensionDir: string | undefined;
+let globalState: vscode.Memento | undefined;
+const BUNDLED_NOTICE_KEY = "charmi.bundledNoticeShown";
 
 function enqueue(job: () => Promise<void>): Promise<void> {
   queue = queue.then(job, job).catch((err) => log(`internal error: ${errorText(err)}`));
@@ -100,10 +111,11 @@ function setStatus(text: string, severity: vscode.LanguageStatusSeverity, detail
   status.busy = text.includes("starting");
 }
 
-function readSettings(): ServerSettings & { enable: boolean } {
+function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMode } {
   const cfg = vscode.workspace.getConfiguration("charmi");
   return {
     enable: cfg.get<boolean>("server.enable", true),
+    bundled: cfg.get<BundledMode>("server.bundled", DEFAULT_BUNDLED_MODE),
     command: cfg.get<string>("server.command"),
     args: cfg.get<string[]>("server.args"),
     cwd: cfg.get<string>("server.cwd"),
@@ -237,8 +249,12 @@ async function startClient(): Promise<void> {
     setStatus("Charmi: server disabled", vscode.LanguageStatusSeverity.Information, "charmi.server.enable is false");
     return;
   }
-  const launch = buildServerLaunch(settings, { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() });
-  log(`starting: ${describeLaunch(launch)}`);
+  const bundled = extensionDir !== undefined ? findBundledServer(extensionDir) : undefined;
+  const ctx = { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() };
+  const { launch, source } = resolveServer(settings, ctx, bundled, settings.bundled);
+  log(`starting: ${describeLaunch(launch)} [${source}]`);
+  const runningBundled = source === "bundled" && bundled !== undefined ? bundled : undefined;
+  if (runningBundled !== undefined) log(bundledNote(runningBundled));
   const problem = launchProblem(launch);
   if (problem !== undefined) {
     void reportStartFailure(problem);
@@ -269,7 +285,10 @@ async function startClient(): Promise<void> {
   const c = new CharmiLanguageClient(CLIENT_ID, CLIENT_NAME, serverOptions, clientOptions);
   s.client = c;
   c.onDidChangeState((e) => {
-    if (e.newState === State.Running) {
+    if (e.newState === State.Running && runningBundled !== undefined) {
+      setStatus("$(check) Charmi (bundled, check only)", vscode.LanguageStatusSeverity.Information, bundledNote(runningBundled));
+      void showBundledNotice(runningBundled, settings.bundled);
+    } else if (e.newState === State.Running) {
       setStatus("$(check) Charmi", vscode.LanguageStatusSeverity.Information, "language server running");
     } else if (e.newState === State.Starting) {
       setStatus("$(sync~spin) Charmi: starting", vscode.LanguageStatusSeverity.Information, describeLaunch(launch));
@@ -299,6 +318,21 @@ async function startClient(): Promise<void> {
       log(message);
       setStatus("$(error) Charmi: not running", vscode.LanguageStatusSeverity.Error, message);
     });
+}
+
+/** Once per installation: say that the bundled server is in use and why a native charmi is better (D-2110). */
+async function showBundledNotice(bundled: BundledServer, mode: BundledMode): Promise<void> {
+  if (globalState === undefined || globalState.get<boolean>(BUNDLED_NOTICE_KEY, false)) return;
+  await globalState.update(BUNDLED_NOTICE_KEY, true);
+  const why = mode === "always"
+    ? "charmi.server.bundled is \"always\", so"
+    : "no charmi was found (on PATH, in ~/.local/bin or built in the charmi checkout), so";
+  const choice = await vscode.window.showInformationMessage(
+    `Charmi: ${why} the language server is the bundled WebAssembly charmi ${bundled.version} (check only). ` +
+      "Install charmi (or set charmi.server.command) for full speed, diagnostics matching your compiler, and the Run test and audit lenses.",
+    "Open Settings",
+  );
+  if (choice === "Open Settings") await vscode.commands.executeCommand("workbench.action.openSettings", "charmi.server");
 }
 
 async function stopClient(): Promise<void> {
@@ -388,6 +422,8 @@ export function restartServer(): Promise<void> {
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  extensionDir = context.extensionPath;
+  globalState = context.globalState;
   output = vscode.window.createOutputChannel(CLIENT_NAME);
   traceOutput = vscode.window.createOutputChannel(`${CLIENT_NAME} Trace`);
   status = vscode.languages.createLanguageStatusItem("charmi.server", { language: "charmi" });

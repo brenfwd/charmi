@@ -202,6 +202,122 @@ export function buildServerLaunch(settings: ServerSettings, ctx: VariableContext
   return { command, args, cwd: sub(rawCwd), env };
 }
 
+// -- the bundled wasm server (decisions D-2110, D-2111) ------------------------
+
+/**
+ * `charmi.server.bundled`: when the bundled charmc.wasm serves instead of a
+ * native charmi. "fallback" (default): only when the default command finds no
+ * native charmi; "always": even if it does; "never": not at all.
+ */
+export type BundledMode = "fallback" | "always" | "never";
+export const DEFAULT_BUNDLED_MODE: BundledMode = "fallback";
+
+/** Where a launch came from (shown in the output channel and the status item). */
+export type ServerSource = "setting" | "path" | "checkout" | "bundled";
+
+/** The extension's bundled server: dist/server/ (editors/vscode/scripts/bundle_server.py). */
+export interface BundledServer {
+  /** dist/server/charmc.wasm */
+  wasm: string;
+  /** dist/server/std */
+  stdlib: string;
+  /** dist/wasm-host.js (src/wasmHost.ts) */
+  host: string;
+  /** The Node that runs the host: VS Code's own (process.execPath with ELECTRON_RUN_AS_NODE=1). */
+  node: string;
+  /** Flags for that Node before the host script (findBundledServer). */
+  nodeArgs: string[];
+  /** The commit it was built from, abbreviated (version.json). */
+  version: string;
+}
+
+/**
+ * Node flags the host needs: Node 18 (VS Code before 1.90) loads `node:wasi`
+ * only with --experimental-wasi-unstable-preview1; --no-warnings drops the
+ * "WASI is experimental" line from the server's stderr.
+ */
+export function wasiNodeArgs(nodeVersion: string = process.versions.node): string[] {
+  const major = Number.parseInt(nodeVersion.split(".")[0] ?? "0", 10);
+  return major < 20 ? ["--no-warnings", "--experimental-wasi-unstable-preview1"] : ["--no-warnings"];
+}
+
+export interface ResolvedServer {
+  launch: ServerLaunch;
+  source: ServerSource;
+}
+
+/** The bundled server inside the extension directory `extDir`, if the .vsix has one. */
+export function findBundledServer(extDir: string, node: string = process.execPath): BundledServer | undefined {
+  const dir = path.join(extDir, "dist", "server");
+  const wasm = path.join(dir, "charmc.wasm");
+  const stdlib = path.join(dir, "std");
+  const host = path.join(extDir, "dist", "wasm-host.js");
+  try {
+    if (!fs.statSync(wasm).isFile() || !fs.statSync(stdlib).isDirectory() || !fs.statSync(host).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  let version = "unknown";
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(dir, "version.json"), "utf8")) as { commit?: string; dirty?: boolean };
+    if (typeof info.commit === "string") version = info.commit.slice(0, 8) + (info.dirty ? "+dirty" : "");
+  } catch {
+    // no version.json: still usable
+  }
+  return { wasm, stdlib, host, node, nodeArgs: wasiNodeArgs(), version };
+}
+
+/** The bundled server as a launch: `node wasm-host.js charmc.wasm std ARGS` (D-2111). */
+export function bundledLaunch(bundled: BundledServer, settings: ServerSettings, ctx: VariableContext): ServerLaunch {
+  const native = buildServerLaunch({ ...settings, command: bundled.node }, ctx);
+  // With no workspace folder (a lone file) `${workspaceFolder}` stays unresolved;
+  // the bundled server needs no checkout, so it runs in the home directory.
+  const cwd = unresolvedVariable(native.cwd) === undefined ? native.cwd : ctx.home;
+  return {
+    command: bundled.node,
+    args: [...bundled.nodeArgs, bundled.host, bundled.wasm, bundled.stdlib, ...native.args],
+    cwd,
+    env: { ...native.env, ELECTRON_RUN_AS_NODE: "1" },
+  };
+}
+
+/** True if `settings.command` names a program other than the default `charmi`. */
+export function isExplicitCommand(settings: ServerSettings): boolean {
+  const c = settings.command?.trim();
+  return c !== undefined && c !== "" && c !== DEFAULT_COMMAND;
+}
+
+/**
+ * The language server to start (D-2110): an explicit `charmi.server.command`
+ * as written (never replaced: a broken explicit setting is reported); else the
+ * default `charmi` from PATH / ~/.local/bin, else the newest build of the
+ * charmi checkout around the workspace; else, with `charmi.server.bundled`
+ * "fallback" and the default args, the bundled charmc.wasm. "always" uses the
+ * bundled server unless the command is explicit; "never" never does.
+ */
+export function resolveServer(
+  settings: ServerSettings,
+  ctx: VariableContext,
+  bundled: BundledServer | undefined,
+  mode: BundledMode = DEFAULT_BUNDLED_MODE,
+): ResolvedServer {
+  if (isExplicitCommand(settings)) return { launch: buildServerLaunch(settings, ctx), source: "setting" };
+  const canBundle = bundled !== undefined && mode !== "never" && isDefaultArgs(settings.args);
+  if (canBundle && mode === "always") return { launch: bundledLaunch(bundled, settings, ctx), source: "bundled" };
+  const launch = buildServerLaunch(settings, ctx);
+  if (path.isAbsolute(launch.command)) {
+    const inCheckout = ctx.workspaceFolder !== undefined && launch.command.startsWith(path.join(ctx.workspaceFolder, "build") + path.sep);
+    return { launch, source: inCheckout ? "checkout" : "path" };
+  }
+  if (canBundle) return { launch: bundledLaunch(bundled, settings, ctx), source: "bundled" };
+  return { launch, source: "path" };
+}
+
+/** The status item's note for a bundled server (D-2110). */
+export function bundledNote(bundled: BundledServer): string {
+  return `using bundled charmi ${bundled.version} (WebAssembly, check only: the Run test and audit lenses need a native charmi); install charmi for full speed and matching diagnostics`;
+}
+
 /** A problem that makes launching pointless, phrased for the user; undefined if none. */
 export function launchProblem(launch: ServerLaunch): string | undefined {
   for (const v of [launch.command, launch.cwd, ...launch.args]) {

@@ -55,7 +55,14 @@ const methods = () => (fs.existsSync(serverLog) ? fs.readFileSync(serverLog, "ut
 const count = (m: string) => methods().filter((x) => x === m).length;
 
 let ext: { activate(ctx: unknown): Promise<void>; deactivate(): Promise<void> };
-const context = { subscriptions: [] as { dispose(): unknown }[] };
+// The extension's directory: dist/server is filled in by the bundled-server test (D-2110).
+const extDir = path.join(tmp, "ext");
+const globalState = new Map<string, unknown>();
+const context = {
+  subscriptions: [] as { dispose(): unknown }[],
+  extensionPath: extDir,
+  globalState: { get: (k: string, d?: unknown) => globalState.get(k) ?? d, update: async (k: string, v: unknown) => void globalState.set(k, v) },
+};
 
 beforeAll(() => {
   if (!fs.existsSync(BUNDLE)) throw new Error(`${BUNDLE} is missing: run \`bun run build\` first`);
@@ -205,6 +212,46 @@ describe("bundled client with a fake server", () => {
       process.env.HOME = saved.HOME;
     }
   });
+
+  test("default settings, no native charmi, a bundled server: it runs and the status says so (D-2110)", async () => {
+    // A stand-in bundle: the "host" is the fake server (run by bun, as VS Code's Node would run the real host).
+    fs.mkdirSync(path.join(extDir, "dist", "server", "std"), { recursive: true });
+    fs.writeFileSync(path.join(extDir, "dist", "server", "charmc.wasm"), "\0asm");
+    fs.writeFileSync(path.join(extDir, "dist", "server", "version.json"), JSON.stringify({ commit: "abcdef0123456789" }));
+    fs.writeFileSync(path.join(extDir, "dist", "wasm-host.js"), `require(${JSON.stringify(path.join(import.meta.dir, "fake-server.ts"))});\n`);
+    const proj = path.join(tmp, "no-charmi-project");
+    fs.mkdirSync(proj, { recursive: true });
+    const folders = state.folders;
+    const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+    state.folders = [proj];
+    process.env.PATH = "";
+    process.env.HOME = proj;
+    const exits = exitedLines();
+    try {
+      fs.rmSync(serverLog, { force: true });
+      resetState({ "charmi.server.env": { FAKE_LSP_LOG: serverLog } }, [fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n")]);
+      await state.commands.get("charmi.restartServer")!();
+      await waitFor("the bundled server running", () => (state.status?.text ?? "").includes("bundled"));
+      expect(state.errors).toEqual([]);
+      expect(state.output.some((l) => l.includes("starting: ") && l.includes("wasm-host.js") && l.includes("[bundled]"))).toBe(true);
+      expect(state.status!.text).toBe("$(check) Charmi (bundled, check only)");
+      expect(state.status!.detail).toContain("using bundled charmi abcdef01");
+      expect(state.status!.detail).toContain("install charmi for full speed and matching diagnostics");
+      await waitFor("the one-time notice", () => (state.infos ?? []).length > 0);
+      expect(state.infos!.length).toBe(1);
+      // the notice is shown once per installation
+      await state.commands.get("charmi.restartServer")!();
+      await waitFor("the restarted bundled server", () => count("initialize") >= 2);
+      expect(state.infos!.length).toBe(1);
+      await ext.deactivate();
+      await waitFor("the bundled servers' exits", () => exitedLines() >= exits + 2, 10000);
+    } finally {
+      state.folders = folders;
+      process.env.PATH = saved.PATH;
+      process.env.HOME = saved.HOME;
+      fs.rmSync(path.join(extDir, "dist"), { recursive: true, force: true });
+    }
+  }, 30000);
 
   test("charmi.server.enable = false starts nothing", async () => {
     const before = count("initialize");
