@@ -24,7 +24,9 @@ import diagnostics.Abort
 import diagnostics.oom
 import std.collections.List
 import std.collections.Map
+import std.fs.File
 import std.heap
+import std.io.IoError
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
@@ -37,6 +39,37 @@ import support.intern.Name
 
 /// No id.
 pub const NONE: u32 = 0xffff_ffff
+
+/// How much text `Module.write_spilling` gathers before writing it out.
+const SPILL_AT: usize = 1 << 20
+
+/// Where `Module.write_spilling` writes the module's text: `file`, a megabyte at a time; `err` is the
+/// first write error, which stops the writing (D-1964).
+pub const Spill = linear struct {
+    file: File,
+    err: ?IoError,
+
+    pub fn init(file: File) Spill { Spill { file: file, err: None } }
+
+    /// Closes the file; the first write error, else the close's.
+    pub fn finish(self: Self) IoError!void {
+        let Spill { file, err } = self
+        let closed = file.close()
+        if err is Some(e) { return Err(e) }
+        closed
+    }
+
+    /// Writes `s` to the file and empties it; false once a write failed.
+    fn spill(self: &mut Self, s: &mut List(u8)) bool {
+        if self.err.is_some() { return false }
+        if self.file.write_all(s.as_slice()) is Err(e) {
+            self.err = Some(e)
+            return false
+        }
+        s.clear()
+        true
+    }
+}
 
 /// A type (an index of `Module.tys`).
 pub const Ty = u32
@@ -2637,6 +2670,31 @@ pub const Module = linear struct {
 
     /// `str(module)`.
     pub fn write(self: &Self, s: &mut List(u8)) Abort!void {
+        self.write_head(s)?
+        for g in self.globals.as_slice() {
+            s.push(10)?
+            self.write_global(s, g)?
+        }
+        self.write_tail(s)
+    }
+
+    /// `write`, with the text going to `sp.file` whenever `s` holds `SPILL_AT` bytes, and at the end:
+    /// the module's text is never whole in memory (`--emit-llvm-raw` with `--stop-after=irbuild`,
+    /// D-1964).  `s` is left empty; a write error stops the spilling and is `sp.err`.
+    pub fn write_spilling(self: &Self, s: &mut List(u8), sp: &mut Spill) Abort!void {
+        self.write_head(s)?
+        for g in self.globals.as_slice() {
+            s.push(10)?
+            self.write_global(s, g)?
+            if s.len() >= SPILL_AT and not sp.spill(s) { return Ok() }
+        }
+        self.write_tail(s)?
+        let _ = sp.spill(s)
+        Ok()
+    }
+
+    // The header and the identified structs' bodies.
+    fn write_head(self: &Self, s: &mut List(u8)) Abort!void {
         s.extend_from_slice("; ModuleID = \"")?
         s.extend_from_slice(self.text(self.module_name))?
         s.extend_from_slice("\"\ntarget triple = \"")?
@@ -2658,10 +2716,11 @@ pub const Module = linear struct {
                 self.struct_repr(s, elems, r.packed)?
             }
         }
-        for g in self.globals.as_slice() {
-            s.push(10)?
-            self.write_global(s, g)?
-        }
+        Ok()
+    }
+
+    // The named and the numbered metadata.
+    fn write_tail(self: &Self, s: &mut List(u8)) Abort!void {
         for nm in self.named_md.as_slice() {
             s.extend_from_slice("\n!")?
             s.extend_from_slice(self.text(nm.a))?

@@ -3317,6 +3317,14 @@ D-288) have no `phases.count` call in charmc.  A self-check of charmc (D-1870, 2
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
 ```
 
+**Memory** (D-1964).  `CHARMI_MEM_STATS=1` prints `charmc mem: STAGE live N MiB, peak N MiB` on stderr after each
+stage (the process allocator's counters; the wasm seed prints them too).  A compile that goes past the checkers frees
+the front end once `lower` has made the CIR (`driver.release_front_end`: the syntax trees, the tokens and the HIR's
+bodies; not for check-only compiles, which the language server reads afterwards), then gives the CIR's instruction
+list exact room for the checkers' additions (`Cir.make_check_room`); `--emit-llvm-raw` with `--stop-after=irbuild`
+writes the IR as it is made (`llvmir.Module.write_spilling`).  Compiling charmc itself peaks at the end of `lower`
+(about 1.75 GiB allocated).
+
 The equivalence oracle of a performance change: every corpus file's `check` output and every buildable one's
 `--emit-llvm` sha256, before and after (D-1870 lists the files), plus the bootstrap's stage 2 == stage 3.
 
