@@ -5386,6 +5386,9 @@ fn meta_dispatch(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Valu
     if op == "meta.ast.field" { return meta_ast_field(cx, x, m, vals) }
     if op == "meta.ident" { return meta_ident(cx, x, vals) }
     if op == "meta.gensym" { return meta_gensym(cx, x, vals) }
+    if op == "meta.concat" { return meta_concat(cx, x, vals) }
+    if op == "meta.fmt" { return meta_fmt(cx, x, m, vals) }
+    if op == "meta.name" { return meta_name(cx, x, vals) }
     let msg_t = msg3(cx, "`", op, "` cannot be evaluated at compile time")?
     fail1(cx, "C008", msg_t, Some(x.span), "unknown operation", None)
 }
@@ -5690,6 +5693,212 @@ fn arg_bytes(cx: &mut Cx, v: Value, out: &mut List(u8)) Abort!bool {
         _ => return Ok(false),
     }
     canon.slice_bytes(&mut cx.ev.vals, s, out)
+}
+
+// -- comptime strings (std.meta.concat / fmt / name, D-1751) ------------------
+
+/// `text` as a new comptime `[]u8`, charged to the evaluation's memory.
+fn ct_string(cx: &mut Cx, x: &HExpr, text: []u8) Abort!Value {
+    if not charge(cx, i64.try_from(text.len) ?? 0, Some(x.span))? { return Ok(Value.Void) }
+    bytes_val(cx, text)
+}
+
+/// `std.meta.concat(a, b)`: `a` then `b`.
+fn meta_concat(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    var out = List(u8).init(cx.ds.alloc())
+    defer out.deinit()
+    _ = arg_bytes(cx, val_at(vals, 0), &mut out)?
+    _ = arg_bytes(cx, val_at(vals, 1), &mut out)?
+    ct_string(cx, x, out.as_slice())
+}
+
+/// `std.meta.name(T)`: `T.name`, which a member of `T` named `name`
+/// cannot hide (D-1752).
+fn meta_name(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let Value.Type(ty) = val_at(vals, 0) else { return Err(Abort.Internal) }
+    var out = List(u8).init(cx.ds.alloc())
+    defer out.deinit()
+    if not type_name(cx, x, ty, &mut out)? { return Ok(abort(cx)) }
+    ct_string(cx, x, out.as_slice())
+}
+
+/// Appends the reflected name of `ty` (`T.name`) to `out`; false when
+/// reflection reported an error.
+fn type_name(cx: &mut Cx, x: &HExpr, ty: TypeId, out: &mut List(u8)) Abort!bool {
+    let member = cx.ds.text("name")?
+    let v = cx.host.reflect_dynamic(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        member,
+        ty,
+        None,
+        hir.NO_OPAQUE,
+        x.span,
+    )? ?? return Ok(false)
+    arg_bytes(cx, v, out)
+}
+
+/// `std.meta.fmt(f, args)`: `f` with each `{}` replaced by the next value of
+/// `args` (a tuple, or one value), `{{` / `}}` by a brace.  A value shows as
+/// its bytes (`[]u8`), in decimal (integers), `true` / `false`, or its name
+/// (a `type`); anything else, a count mismatch or another `{..}` is C012.
+fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    var f = List(u8).init(cx.ds.alloc())
+    defer f.deinit()
+    _ = arg_bytes(cx, val_at(vals, 0), &mut f)?
+    let args_ty = expr(cx, run_id(cx, m.args, 1))?.ty
+    let args = val_at(vals, 1)
+    let n_args: u32 = match cx.ts.kind(args_ty) {
+        Ty.Tuple(e) => e.len,
+        Ty.Void => 0,
+        _ => 1,
+    }
+    var out = List(u8).init(cx.ds.alloc())
+    defer out.deinit()
+    var next: u32 = 0
+    var i: usize = 0
+    while i < f.len() {
+        let c = *(f.get(i) ?? break)
+        let d = match f.get(i +% 1) {
+            Some(b) => *b,
+            None => 0,
+        }
+        if (c == b'{' and d == b'{') or (c == b'}' and d == b'}') {
+            out.push(c)?
+            i = i +% 2
+        } else if c == b'{' and d == b'}' {
+            if next >= n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
+            let (ety, v) = fmt_arg(cx, args_ty, args, next)
+            if not show_value(cx, x, ety, v, &mut out)? {
+                if flowing(cx) { return Ok(Value.Void) }
+                return fmt_value_error(cx, x, ety, next)
+            }
+            next = next +% 1
+            i = i +% 2
+        } else if c == b'{' or c == b'}' {
+            let brace: []u8 = if c == b'{' { "{" } else { "}" }
+            let mt = msg3(cx, "`std.meta.fmt`: a lone `", brace, "` in the format")?
+            let h = cx.ds.text(
+                "`std.meta.fmt` knows only `{}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
+            )?
+            return fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+        } else {
+            out.push(c)?
+            i = i +% 1
+        }
+    }
+    if next != n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
+    ct_string(cx, x, out.as_slice())
+}
+
+/// The type and value of argument `k` of `meta.fmt`'s `args`.
+fn fmt_arg(cx: &mut Cx, args_ty: TypeId, args: Value, k: u32) (TypeId, Value) {
+    match cx.ts.kind(args_ty) {
+        Ty.Tuple(e) => {
+            let v = match args {
+                Value.Agg(a) => cx.ev.vals.elem(a, k as i64),
+                _ => Value.Uninit,
+            }
+            (cx.ts.elem(e, k), v)
+        },
+        _ => (args_ty, args),
+    }
+}
+
+/// Appends `v` (of type `ty`) as `meta.fmt` shows it; false for a value it
+/// cannot show (or a failed reflection).
+fn show_value(cx: &mut Cx, x: &HExpr, ty: TypeId, v: Value, out: &mut List(u8)) Abort!bool {
+    match v {
+        Value.Bool(b) => {
+            out.extend_from_slice(if b { "true" } else { "false" })?
+            Ok(true)
+        },
+        Value.Int(iv) => {
+            let z = &mut cx.ev.vals.ints
+            if z.cmp(iv, Int.of(0)) < 0 {
+                out.push(b'-')?
+                let mag = z.neg(iv)?
+                z.write_dec(out, mag)?
+            } else {
+                z.write_dec(out, iv)?
+            }
+            Ok(true)
+        },
+        Value.Type(t) => type_name(cx, x, t, out),
+        _ => {
+            if not core_is_byte_string(cx, ty) { return Ok(false) }
+            arg_bytes(cx, v, out)
+        },
+    }
+}
+
+fn core_is_byte_string(cx: &Cx, ty: TypeId) bool {
+    match cx.ts.kind(ty) {
+        Ty.Slice(p) => p.to == types.U8,
+        Ty.Ref(p) => match cx.ts.kind(p.to) {
+            Ty.Array(a) => a.elem == types.U8,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn fmt_count_error(cx: &mut Cx, x: &HExpr, f: []u8, n_args: u32) Abort!Value {
+    let holes = count_holes(f)
+    let mk = cx.ds.mark()
+    cx.ds.push("`std.meta.fmt`: the format has ")?
+    push_count(cx, holes, "placeholder `{}`", "placeholders `{}`")?
+    cx.ds.push(" but ")?
+    push_count(cx, n_args, "value was", "values were")?
+    cx.ds.push(" given")?
+    let mt = cx.ds.since(mk)
+    let h = cx.ds.text(
+        "pass one value per `{}`, several as a tuple: `meta.fmt(\"{}.{}\", (a, b))` (decisions D-1751)",
+    )?
+    fail1(cx, "C012", mt, Some(x.span), "in this call", Some(h))
+}
+
+/// The `{}` placeholders of a `meta.fmt` format (`{{` / `}}` are braces).
+fn count_holes(f: []u8) u32 {
+    var n: u32 = 0
+    var i: usize = 0
+    while i +% 1 < f.len {
+        let c = *(f.get(i) ?? break)
+        let d = *(f.get(i +% 1) ?? break)
+        if c == b'{' and d == b'}' { n = n +% 1 }
+        let pair = (c == b'{' and (d == b'{' or d == b'}')) or (c == b'}' and d == b'}')
+        i = i +% (if pair { 2 } else { 1 })
+    }
+    n
+}
+
+fn push_count(cx: &mut Cx, n: u32, one: []u8, many: []u8) Abort!void {
+    var digits = List(u8).init(cx.ds.alloc())
+    defer digits.deinit()
+    cx.ev.vals.ints.write_dec(&mut digits, Int.of(n as i64))?
+    cx.ds.push(digits.as_slice())?
+    cx.ds.push(" ")?
+    cx.ds.push(if n == 1 { one } else { many })?
+    Ok()
+}
+
+fn fmt_value_error(cx: &mut Cx, x: &HExpr, ty: TypeId, k: u32) Abort!Value {
+    var t = List(u8).init(cx.ds.alloc())
+    defer t.deinit()
+    types.write_type(cx.ts, ty, &mut t)?
+    let mt = msg3(cx, "`std.meta.fmt` cannot show a value of type `", t.as_slice(), "`")?
+    let h = cx.ds.text(
+        "`std.meta.fmt` shows a `[]u8`, an integer, a `bool` or a `type` (its name); show other values with `std.str.fmt` at run time (decisions D-1751)",
+    )?
+    let _ = k
+    fail1(cx, "C012", mt, Some(x.span), "this value has no comptime text", Some(h))
 }
 
 fn meta_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
