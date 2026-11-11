@@ -1226,9 +1226,9 @@ pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!
     if not error_sets.ensure_error_set(ck, fit.set, Some(sp), false)? { return Ok(None) }
     var missing = List(types.EnumVariant).init(ck.alloc)
     errdefer missing.deinit()
-    missing_variants(ck, fit.set, fit.expected, &mut missing)?
+    missing_variants(ck, fit.set, fit.expected, sp, &mut missing)?
     if missing.len() > 0 {
-        report_set_not_fitting(ck, missing.as_slice(), fit.expected, sp)?
+        report_set_not_fitting(ck, missing.as_slice(), fit.set, fit.expected, sp)?
         missing.deinit()
         return Ok(None)
     }
@@ -1239,11 +1239,13 @@ pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!
     Ok(Some(f))
 }
 
-/// The variants of set `s` that `e` lacks (by name and payload).
+/// The variants of set `s` that `e` lacks: neither `e`'s variant of that name and payload nor, through one `@from` of
+/// `e`, a variant of its source (D-1832 point 7; a lift into a variant this module may not name is N007 at `sp`).
 fn missing_variants(
     ck: &mut Checker,
     s: TypeId,
     e: TypeId,
+    sp: Span,
     out: &mut List(types.EnumVariant),
 ) Abort!void {
     var mine = List(types.EnumVariant).init(ck.alloc)
@@ -1264,7 +1266,13 @@ fn missing_variants(
                 found = true
             }
         }
-        if not found { oom(out.push(v))? }
+        if not found {
+            let fit = ck.ts.set_lift(e, ck.ts.text(v.name), v.payload)
+            match fit.unique() {
+                Some(l) => variants.check_lift_visible(ck, e, l.variant, sp)?,
+                None => oom(out.push(v))?,
+            }
+        }
     }
     mine.deinit()
     Ok()
@@ -1357,10 +1365,32 @@ fn same_payload(a: ?TypeId, b: ?TypeId) bool {
     }
 }
 
+/// A note when two `@from` sources of `e` have variant `v`: the closure's error does not say which one it came from.
+fn note_two_lifts(ck: &mut Checker, e: TypeId, v: types.EnumVariant, notes: &mut List(Text)) Abort!void {
+    if ck.ts.set_lift(e, ck.ts.text(v.name), v.payload).count < 2 { return Ok() }
+    var srcs = List(TypeId).init(ck.alloc)
+    errdefer srcs.deinit()
+    for l in ck.ts.lifts.as_slice() {
+        if l.owner == e and ck.ts.variant_index(l.src, ck.ts.text(v.name)).is_some() { oom(srcs.push(l.src))? }
+    }
+    say(ck, "`")?
+    state.say_ts_text(ck, v.name)?
+    say(ck, "` is in `")?
+    say_ty(ck, *(srcs.get(0) ?? return Err(Abort.Internal)))?
+    say(ck, "` and in `")?
+    say_ty(ck, *(srcs.get(1) ?? return Err(Abort.Internal)))?
+    say(ck, "`, which `")?
+    say_ty(ck, e)?
+    say(ck, "` both lift with `@from`: the closure's error does not say which one it came from")?
+    srcs.deinit()
+    oom(notes.push(take(ck)?))
+}
+
 /// T001: the errors a closure's `!T` infers that the expected error type `e` lacks (D-1832).
 fn report_set_not_fitting(
     ck: &mut Checker,
     missing: []types.EnumVariant,
+    set: TypeId,
     e: TypeId,
     rsp: Span,
 ) Abort!void {
@@ -1402,9 +1432,17 @@ fn report_set_not_fitting(
             oom(notes.push(take(ck)?))?
         }
     }
+    for v in missing { note_two_lifts(ck, e, v, &mut notes)? }
     say(ck, "the expected `fn` type takes only the errors of `")?
     say_ty(ck, e)?
-    if types.is_error_set(&ck.ts, e) {
+    let src = match missing.get(0) {
+        Some(v) => error_sets.source_enum_with(ck, set, ck.ts.text(v.name)),
+        None => None,
+    }
+    if src is Some(q) and trycoalesce.markable_enum(ck, e) and ck.ts.set_lift(e, ck.ts.text(missing[0].name), missing[0].payload).count == 0 {
+        say(ck, "`: ")?
+        trycoalesce.say_from_help(ck, e, q)?  // `@from(ParseError)` lifts it (D-1832 point 7)
+    } else if types.is_error_set(&ck.ts, e) {
         say(
             ck,
             "`, which is inferred from its function's body: convert the errors in the closure (`map_err`, or a `match`), or give that function an error enum (decisions D-1832)",
