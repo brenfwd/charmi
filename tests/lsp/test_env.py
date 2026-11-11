@@ -143,10 +143,11 @@ class StdModuleHoverTest(unittest.TestCase):
             self.assertEqual(c.open(uri, text), [])
             line, ch = find(text, "io.stdout_of(&self.stdout_tok)", 0, 3)
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
-            self.assertIn("fn stdout_of(t: &io.StdioToken) io.Stdout", h)
+            # std/env.charmi is module std.env, its imports std.* (D-1961)
+            self.assertIn("fn stdout_of(t: &std.io.StdioToken) std.io.Stdout", h)
             line, ch = find(text, "pub fn finish", 0, 7)
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
-            self.assertIn("pub fn finish(self: Env) void", h)
+            self.assertIn("pub fn finish(self: std.env.Env) void", h)  # D-1961, as above
         finally:
             c.shutdown_and_exit()
 
