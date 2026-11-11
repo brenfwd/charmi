@@ -1,6 +1,7 @@
 """The language server and phase 11f's `@from` (decisions D-1650): a program whose error enum lifts two error types
 reports no error; hover on a `?` whose error is lifted names the source and the variant ("lifts `IoError` into
-`ConnError.Io`"); hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
+`ConnError.Io`"); hover on a `?` over an option whose `None` lifts (11g, D-1660) says "`None` becomes
+`ConnError.Closed`"; hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
 completion after `@` in an enum body offers `from`."""
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ const AllocError = enum { OutOfMemory }
 const ConnError = enum {
     @from Io(IoError),
     @from(AllocError) OutOfMemory,
-    Closed,
+    @from(None) Closed,
 }
 
 fn read(n: u32) IoError!u32 {
@@ -27,6 +28,8 @@ fn read(n: u32) IoError!u32 {
 fn grow(n: u32) AllocError!u32 { Ok(n) }
 
 fn same(n: u32) ConnError!u32 { Ok(n) }
+
+fn narrow(n: u64) ConnError!u32 { Ok(u32.try_from(n)?) }
 
 fn step(n: u32) ConnError!u32 {
     let a = read(n)?
@@ -75,16 +78,21 @@ class FromFeatureTest(unittest.TestCase):
         h = self.hover("grow(a)?", len("grow(a)"))
         self.assertIn("lifts `AllocError` into `ConnError.OutOfMemory`", h)
 
+    def test_hover_on_an_option_try(self):
+        h = self.hover("try_from(n)?", len("try_from(n)"))
+        self.assertIn("`None` becomes `ConnError.Closed` (`@from(None)`)", h)
+
     def test_hover_on_a_plain_try(self):
         h = self.hover("same(b)?", len("same(b)"))
         self.assertIn("returns early", h)
         self.assertNotIn("lifts", h)
+        self.assertNotIn("becomes", h)
 
     def test_hover_on_the_attribute(self):
         self.assertIn("lift an `E` error into this variant", self.hover("@from Io", 2))
 
     def test_attribute_completion(self):
-        text = PROGRAM.replace("    Closed,\n}", "    @\n    Closed,\n}")
+        text = PROGRAM.replace("    @from(None) Closed,\n}", "    @\n    @from(None) Closed,\n}")
         self.c.change(self.uri, 2, [{"text": text}])
         try:
             line, ch = find(text, "    @\n", 0, len("    @"))
