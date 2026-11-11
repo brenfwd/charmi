@@ -1,0 +1,216 @@
+"""The generated `deinit` of phase 11aa unit 2 (decisions D-1861), end to end over JSON-RPC:
+the generator recurses into the linear types of the document that have no release
+method (one action, one edit per type), releases an array element by element, drains a
+`List` of non-disposable values with `drain_each(T.release).free_empty()`, and writes an
+enum's `deinit` as a `match` with one arm per variant (no `_` arm, which would discard a
+linear payload).  Each "after" text is opened again and must compile."""
+
+from __future__ import annotations
+
+import unittest
+
+from tests.lsp.lsp_client import LspClient, offset_to_pos, uri_for
+from tests.lsp.test_code_actions import apply_edits
+
+PROGRAM = """\
+import std.collections.List
+
+const Buf = linear struct {
+    n: u32,
+    pub fn deinit(self: Self) void { let Buf { n: _ } = self }
+}
+
+const Msg = linear struct {
+    id: u32,
+}
+
+const Shape = linear enum {
+    Empty,
+    One(Buf),
+    Num(u32),
+}
+
+const Session = linear struct {
+    id: u32,
+    inbox: List(Msg),
+    shape: Shape,
+    pair: [2]Buf,
+    last: ?Msg,
+}
+
+pub fn main() void {}
+"""
+
+SESSION_DEINIT = """\
+    last: ?Msg,
+
+    pub fn deinit(self: Self) void {
+        let Session { id: _, inbox, shape, pair, last } = self
+        if last is Some(v) { v.deinit() }
+        for x in pair { x.deinit() }
+        shape.deinit()
+        inbox.drain_each(Msg.deinit).free_empty()
+    }
+}
+"""
+
+MSG_DEINIT = """\
+    id: u32,
+
+    pub fn deinit(self: Self) void {
+        let Msg { id: _ } = self
+    }
+}
+"""
+
+SHAPE_DEINIT = """\
+    Num(u32),
+
+    pub fn deinit(self: Self) void {
+        match self {
+            .Empty => {},
+            .One(x) => x.deinit(),
+            .Num(_) => {},
+        }
+    }
+}
+"""
+
+
+class GeneratedDeinitTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("code_actions_deinit.charmi")
+        cls.diags = cls.c.open(cls.uri, PROGRAM)
+        cls.n = 0
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def actions_at(self, needle: str, delta: int = 0) -> list:
+        pos = offset_to_pos(PROGRAM, PROGRAM.index(needle) + delta)
+        return self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": self.uri},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []},
+        })
+
+    def after(self, action: dict) -> tuple[str, list]:
+        text = apply_edits(PROGRAM, action["edit"]["changes"][self.uri])
+        GeneratedDeinitTest.n += 1
+        diags = self.c.open(uri_for(f"code_actions_deinit_after_{self.n}.charmi"), text)
+        return text, [d.get("code") for d in diags if d.get("severity") == 1]
+
+    def test_before_compiles(self):
+        self.assertEqual(self.diags, [])
+
+    def test_recursive_generation_is_one_action(self):
+        acts = self.actions_at("const Session", 6)
+        self.assertEqual([a["title"] for a in acts],
+                         ["Generate `deinit` for `Session`, `Msg` and `Shape`"])
+        text, errors = self.after(acts[0])
+        self.assertEqual(errors, [])
+        self.assertIn(SESSION_DEINIT, text)
+        self.assertIn(MSG_DEINIT, text)
+        self.assertIn(SHAPE_DEINIT, text)
+
+    def test_enum_alone(self):
+        acts = self.actions_at("const Shape", 6)
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Shape`"])
+        text, errors = self.after(acts[0])
+        self.assertEqual(errors, [])
+        self.assertIn(SHAPE_DEINIT, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+REVIEW_PROGRAM = """\
+const E = enum { Bad }
+
+const F = linear struct {
+    fd: i32,
+    pub fn close(self: Self) E!void {
+        let F { fd: _ } = self
+        Ok()
+    }
+}
+
+const Slot = linear struct {
+    n: u32,
+}
+
+fn fill(full: bool) u32 {
+    let slot = Slot { n: 1 }
+    if full { return 0 }
+    1
+}
+
+fn keep() u32 {
+    let f = F { fd: 3 }
+    0
+}
+
+const T = linear struct {
+    n: u32,
+    pub fn deinit(self: Self) void { let T { n: _ } = self }
+    pub fn send(self: Self) void { let T { n: _ } = self }
+}
+
+fn commented() void {
+    let t = T { n: 1 } // the ticket
+}
+
+fn one_line() void { let u = T { n: 2 } }
+
+pub fn main() void {}
+"""
+
+
+class ReviewFindingsTest(unittest.TestCase):
+    """The ergonomics review of unit 1: a fallible release is never bypassed by a
+    generated `deinit`, and a value with two exits gets one action, not two."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("code_actions_review.charmi")
+        cls.diags = cls.c.open(cls.uri, REVIEW_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def titles_at(self, needle: str, delta: int = 0) -> list:
+        pos = offset_to_pos(REVIEW_PROGRAM, REVIEW_PROGRAM.index(needle) + delta)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": self.uri},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []},
+        })
+        return [a["title"] for a in acts]
+
+    def test_no_generated_deinit_beside_a_fallible_release(self):
+        self.assertEqual(self.titles_at("const F", 6), [])
+        self.assertEqual(self.titles_at("let f = F"), [])
+
+    def test_deinit_only_and_after_the_comment(self):
+        pos = offset_to_pos(REVIEW_PROGRAM, REVIEW_PROGRAM.index("let t = T"))
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": self.uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Add `defer t.deinit()`"])
+        text = apply_edits(REVIEW_PROGRAM, acts[0]["edit"]["changes"][self.uri])
+        self.assertIn("    let t = T { n: 1 } // the ticket\n    defer t.deinit()\n}", text)
+
+    def test_no_defer_inside_a_one_line_block(self):
+        self.assertEqual(self.titles_at("let u = T"), [])
+
+    def test_one_action_for_a_value_with_two_exits(self):
+        self.assertEqual(self.titles_at("let slot"),
+                         ["Generate `deinit` for `Slot` and add `defer slot.deinit()`"])

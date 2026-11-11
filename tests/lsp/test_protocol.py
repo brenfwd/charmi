@@ -52,7 +52,9 @@ class ProtocolTest(unittest.TestCase):
         # Nothing that is not implemented is advertised.
         # Signature help (phase 6a), triggered by `(` and `,`.
         self.assertEqual(caps["signatureHelpProvider"]["triggerCharacters"], ["(", ","])
-        for key in ("codeActionProvider", "documentOnTypeFormattingProvider",
+        # Code actions (phase 11aa, decisions D-1860): quick fixes and generators.
+        self.assertEqual(caps["codeActionProvider"]["codeActionKinds"], ["quickfix", "refactor.rewrite"])
+        for key in ("documentOnTypeFormattingProvider",
                     "workspaceSymbolProvider", "inlayHintProvider"):
             self.assertNotIn(key, caps)
         self.assertEqual(self.c.shutdown_and_exit(), 0)
