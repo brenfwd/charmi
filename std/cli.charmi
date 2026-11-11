@@ -1875,3 +1875,221 @@ fn write_commands(comptime E: type, w: dyn io.Writer) IoError!void {
     }
     Ok()
 }
+
+// -- shell completions ------------------------------------------------------------------------
+
+/// The shells `write_completions` writes for.
+pub const Shell = enum { Bash, Zsh, Fish }
+
+/// A completion script for `prog` (D-1810): options (with their help
+/// texts, short forms and enum values where the shell shows them) and
+/// subcommands.  Install it the shell's way, e.g.
+/// `prog completions fish > ~/.config/fish/completions/prog.fish`.
+pub fn write_completions(
+    comptime T: type,
+    prog: []u8,
+    shell: Shell,
+    w: dyn io.Writer,
+) IoError!void {
+    match shell {
+        .Bash => {
+            fmt(
+                "_{}() {{\n    local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n    COMPREPLY=($(compgen -W \"",
+                prog,
+            ).write_to(w)?
+            put(w, "--help")?
+            words_of(T, w)?
+            fmt("\" -- \"$cur\"))\n}}\ncomplete -F _{} {}\n", prog, prog).write_to(w)
+        },
+        .Zsh => {
+            fmt(
+                "#compdef {}\n_arguments \\\n  '(-h --help)'{{-h,--help}}'[Print help]'",
+                prog,
+            ).write_to(w)?
+            zsh_command(T, w)?
+            put(w, "\n")
+        },
+        .Fish => {
+            fmt("complete -c {} -s h -l help -d 'Print help'\n", prog).write_to(w)?
+            fish_command(T, prog, "", w)
+        },
+    }
+}
+
+// The options and command words of `T` for bash, each after a space.
+fn words_of(comptime T: type, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        put(w, comptime { text.concat(" ", variant_list(T, " ")) })
+    } else {
+        put(w, comptime { option_words(T, "", 0) })?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, comptime { text.concat(" ", variant_list(f.ty, " ")) })?
+            }
+        }
+        Ok()
+    }
+}
+
+// ` --a --b ..` for the options of `T` and its groups, from field `k`.
+fn option_words(comptime T: type, comptime prefix: []u8, comptime k: usize) []u8 {
+    comptime if k >= T.fields.len {
+        ""
+    } else {
+        comptime {
+            text.concat(
+                option_word(T, prefix, T.fields[k].name, T.fields[k].ty),
+                option_words(T, prefix, k +% 1),
+            )
+        }
+    }
+}
+
+fn option_word(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime name: []u8,
+    comptime F: type,
+) []u8 {
+    comptime if spec(T, name).flatten {
+        option_words(F, group_prefix(prefix, T, name), 0)
+    } else if spec(T, name).positional or spec(T, name).subcommand {
+        ""
+    } else {
+        comptime { text.concat(" ", shown(prefix, T, name)) }
+    }
+}
+
+// zsh `_arguments` specs of `T`: its options, then its commands.
+fn zsh_command(comptime T: type, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        put(w, comptime { text.fmt(" \\\n  '1:command:({})'", variant_list(T, " ")) })
+    } else {
+        zsh_options(T, "", w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, comptime { text.fmt(" \\\n  '1:command:({})'", variant_list(f.ty, " ")) })?
+            }
+        }
+        Ok()
+    }
+}
+
+// ` \` + `'--port[Port]:N:'` per option of `T` and its groups.
+fn zsh_options(comptime T: type, comptime prefix: []u8, w: dyn io.Writer) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            zsh_options(f.ty, group_prefix(prefix, T, f.name), w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            fmt(" \\\n  '{}[", shown(prefix, T, f.name)).write_to(w)?
+            put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b']')?
+            put(w, "]")?
+            comptime if not is_switch(f.ty) {
+                fmt(":{}:", value_name(f.ty, f.name, spec(T, f.name))).write_to(w)?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime { text.fmt("({})", variant_list(value_type(f.ty), " ")) })?
+                }
+            }
+            put(w, "'")?
+        }
+    }
+    Ok()
+}
+
+// fish `complete` lines of `T`, its options under the subcommand `sub`
+// ("" at the top), then its commands.
+fn fish_command(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        fish_commands(T, prog, w)
+    } else {
+        fish_options(T, "", prog, sub, w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand { fish_commands(f.ty, prog, w)? }
+        }
+        Ok()
+    }
+}
+
+// The commands of `E` and, under each, its options.
+fn fish_commands(comptime E: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    comptime for v in E.variants {
+        fmt(
+            "complete -c {} -n __fish_use_subcommand -f -a {}",
+            prog,
+            kebab_variant(v.name),
+        ).write_to(w)?
+        comptime if v.has_payload {
+            comptime if type_spec(v.payload).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { type_spec(v.payload).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+        }
+        put(w, "\n")?
+        comptime if v.has_payload {
+            fish_options(v.payload, "", prog, kebab_variant(v.name), w)?
+        }
+    }
+    Ok()
+}
+
+fn fish_options(
+    comptime T: type,
+    comptime prefix: []u8,
+    prog: []u8,
+    sub: []u8,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            fish_options(f.ty, group_prefix(prefix, T, f.name), prog, sub, w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            fmt("complete -c {}", prog).write_to(w)?
+            if sub.len > 0 { fmt(" -n '__fish_seen_subcommand_from {}'", sub).write_to(w)? }
+            put(w, comptime { text.concat(" -l ", kebab(canon(prefix, T, f.name))) })?
+            comptime if spec(T, f.name).short is Some(_) {
+                put(w, comptime {
+                    text.concat(" -s ", tail_of(short_text(spec(T, f.name).short ?? 0)))
+                })?
+            }
+            comptime if not is_switch(f.ty) {
+                put(w, " -r")?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime {
+                        text.fmt(" -f -a '{}'", variant_list(value_type(f.ty), " "))
+                    })?
+                }
+            }
+            comptime if spec(T, f.name).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+            put(w, "\n")?
+        }
+    }
+    Ok()
+}
+
+// `-p` as `p`.
+fn tail_of(comptime s: []u8) []u8 { comptime { s[1..] } }
+
+// `s` inside a quoted word: `q` and `\` escaped with `\`, a newline as a
+// space; inside a zsh spec (`q` is `]`) a `'` ends and reopens the quotes.
+fn put_quoted(w: dyn io.Writer, s: []u8, q: u8) IoError!void {
+    for c in s {
+        if c == b'\'' and q != b'\'' {
+            put(w, "'\\''")?
+        } else if c == q or c == b'\\' {
+            put(w, "\\")?
+            let one = [c]
+            put(w, &one)?
+        } else if c == b'\n' {
+            put(w, " ")?
+        } else {
+            let one = [c]
+            put(w, &one)?
+        }
+    }
+    Ok()
+}
