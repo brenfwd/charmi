@@ -112,7 +112,12 @@ source.  Seed 2 is cut (D-1374); the next free number is `charmc-seed-3`.
 The exact sequence for one seed (11a item 5; the commit `C` is the last one the current last link can build, and
 the one that starts using the new construct is its child):
 
+Seeds are cut only from green commits (D-1480): `C` must be origin's `green` tag (the newest master whose full
+tier passed in the post-push master run) or a first-parent ancestor of it; `scripts/seed_check.sh C` checks it, and
+gate.sh refuses a change that appends a link whose commit is not green.
+
 ```
+scripts/seed_check.sh C                             # C is green (exit 0), else wait for the master run
 git tag -a charmc-seed-N C -m "charmc-seed-N: the last commit before <construct>"
 git push origin charmc-seed-N                       # the tag first: other clones fetch it with `git fetch --tags`
 echo charmc-seed-N >> bootstrap/chain.txt           # in the same commit that starts using the construct

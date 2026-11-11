@@ -29,7 +29,7 @@ class MapTests(unittest.TestCase):
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             text = f.read()
         started = set(re.findall(r"^\s*(?:start|maybe_start) ([a-z_]+) \"", text, re.MULTILINE))
-        started -= {"charmc_build", "charmc_unit"}  # the charmc stage's build; the charmc-only tier's
+        started -= {"charmc_build", "charmc_unit", "lane_tests"}  # charmc's build; the charmc-only tier's; GATE_TESTS
         for q in ("corpus", "std", "llvm"):  # the quick tier's names are the full tier's
             self.assertIn(q, started)
         self.assertEqual(started, set(affected.CI_STAGES))
@@ -86,6 +86,17 @@ class MapTests(unittest.TestCase):
         self.assertNotIn("cross", self.stages("tests/unit/test_std.py"))
         self.assertIn("cross", self.stages("tests/unit/charmc_diag.py"))
 
+    def test_gate_choice(self) -> None:
+        self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
+                                              "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
+        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/chain.txt", "tests/run_tests.py",
+                  "charmc/src/driver.charmi", "charmc/src/backend.charmi", "charmc/src/ct/eval.charmi"):
+            self.assertEqual(affected.needs_full([p]), [p])
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--gate", "std/a.charmi",
+                            "charmc/src/staticlink.charmi"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.strip(), "full")
+        self.assertIn("charmc/src/staticlink.charmi", r.stderr)
+
     def loop(self, *args: str) -> str:
         # ci.sh's option loop, cut out and run alone (as tests/unit/test_bootstrap.py's CiOptionLoopTests)
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
@@ -103,6 +114,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.loop("--affected=abc123", "--bootstrap"), "a=1 base=abc123 rest=")
         self.assertEqual(self.loop("--affected", "not-a-commit-xyz"), "a=1 base= rest=not-a-commit-xyz")
         self.assertEqual(self.loop("-k", "x"), "a= base= rest=-k x")
+        self.assertEqual(self.loop("--smoke", "--affected"), "a=1 base= rest=")
 
     def test_cli_paths(self) -> None:
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "docs/x.md", "editors/a"],

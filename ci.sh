@@ -115,7 +115,7 @@ cd "$(dirname "$0")" || exit 2
 # --affected [BASE]) are taken from any position; every other argument passes
 # through, in order, to tests/run_tests.py (or, under --bootstrap, to
 # scripts/bootstrap.sh).
-quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""
+quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
 n=$#
 while [ "$n" -gt 0 ]; do
     a=$1
@@ -127,6 +127,8 @@ while [ "$n" -gt 0 ]; do
         --charmc-full) charmc_full=1 ;;
         --bootstrap) bootstrap=1 ;;
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
+        --smoke) smoke=1; quick=1 ;;
+        --only=*) only=$(echo "${a#--only=}" | tr ',' ' ') ;;
         --affected)
             affected=1
             # an optional BASE: the next argument when it names a commit
@@ -157,10 +159,20 @@ done
 # cannot reach charmc's build.  The post-push master run
 # (tools/master_ci.sh) runs every tier in full on each new origin/master: what
 # a skipped stage would have caught is found there, after landing.
+# `--smoke` (D-1480): the quick tier plus fmt --check, charmc's dump and tools
+# goldens, the VS Code tests and the lane's own tests (GATE_TESTS="tests.unit.test_x
+# NAME ...": unittest names, and corpus names for run_tests.py -k); with
+# --affected, each only when the change can affect it.  It is gate.sh smoke's
+# tier.  `--only=STAGE,...` (master-ci's bisect) runs just those stages.
 affected_stages=""
-if [ -n "$affected" ]; then
-    if [ -n "$quick" ] || [ -n "$charmc_only" ]; then
-        echo "ci.sh: --affected goes with the full tier or --bootstrap, not --quick or --charmc-only" >&2
+if [ -n "$only" ]; then
+    affected=1
+    affected_base=HEAD
+    affected_stages=$only
+    echo "ci.sh: ONLY the stages $only"
+elif [ -n "$affected" ]; then
+    if [ -n "$charmc_only" ]; then
+        echo "ci.sh: --affected goes with the full, quick or smoke tier or --bootstrap, not --charmc-only" >&2
         exit 2
     fi
     if [ -z "$affected_base" ]; then
@@ -279,12 +291,19 @@ fi
 charmc_stages=""
 if [ -n "$charmc_only" ]; then
     charmc_stages=1
+elif [ -n "$smoke" ]; then
+    :  # its own `charmc goldens` stage
 elif [ -n "$quick" ]; then
     [ "${CHARMI_CI_CHARMC:-}" = "1" ] && charmc_stages=1
 else
     [ "${CHARMI_CI_CHARMC:-}" = "0" ] || charmc_stages=1
 fi
-if [ -n "$quick" ]; then
+if [ -n "$smoke" ]; then
+    echo "ci.sh: SMOKE TIER (--smoke): the quick tier, fmt --check, charmc's goldens, vscode and GATE_TESTS" \
+        "(D-1480); the full tier runs on master after the push"
+    CHARMI_QUICK=1
+    export CHARMI_QUICK
+elif [ -n "$quick" ]; then
     echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
         "std at -O0; run the full ./ci.sh before every commit"
     CHARMI_QUICK=1
@@ -408,6 +427,21 @@ fmt_check() {
     "$CHARMC" fmt --check $FMT_TREES
 }
 
+# lane_tests: GATE_TESTS's unittest names (tests.*) with unittest, the others
+# as corpus names (tests/run_tests.py -k NAME, every flag set of the quick tier).
+lane_tests() {
+    units=""; ks=""
+    for t in $GATE_TESTS; do
+        case $t in tests.*) units="$units $t" ;; *) ks="$ks -k $t" ;; esac
+    done
+    rc=0
+    # shellcheck disable=SC2086
+    [ -z "$units" ] || uv run --group bindgen python -m unittest $units || rc=1
+    # shellcheck disable=SC2086
+    [ -z "$ks" ] || uv run --group bindgen python tests/run_tests.py $ks || rc=1
+    return $rc
+}
+
 stages=""
 # start NAME LABEL COMMAND...: run COMMAND in the background into NAME's log
 # (one stage at a time when CHARMI_CI_JOBS=1).
@@ -470,7 +504,7 @@ fi
 irhash_master=""
 irhash_keys=""
 if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
-    if [ -n "$affected" ] && { want cross || want static; }; then
+    if [ -n "$affected" ] && [ -z "$only" ] && { want cross || want static; }; then
         irhash_master=$(python3 -I tools/irhash.py find "$affected_base" 2>/dev/null)
         if [ -n "$irhash_master" ]; then
             echo "ci.sh: IR-hash oracle: master's keys $irhash_master"
@@ -530,10 +564,22 @@ if [ -n "$charmc_only" ]; then
     start charmc_unit "charmc unit tests" uv run python -m unittest tests.unit.test_charmc_support
     start fmt "fmt --check" fmt_check
 elif [ -n "$quick" ]; then
-    start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
-    start std "std -O0" "$CHARMC" test std
+    maybe_start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
+    maybe_start std "std -O0" "$CHARMC" test std
     # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
-    start llvm "llvm --check" sh tools/ci_llvm.sh --quick
+    maybe_start llvm "llvm --check" sh tools/ci_llvm.sh --quick
+    if [ -n "$smoke" ]; then
+        # The checks gates failed on most: stale generated files (D-1480).
+        maybe_start fmt "fmt --check" fmt_check
+        maybe_start charmc "charmc goldens" sh -c 'uv run python tests/charmc/golden.py && uv run python tests/charmc/tooling.py'
+        if command -v bun >/dev/null 2>&1; then
+            maybe_start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
+                sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; cd editors/vscode && bun install --frozen-lockfile && bun run test'
+        fi
+        if [ -n "${GATE_TESTS:-}" ]; then
+            start lane_tests "the lane's tests (GATE_TESTS)" lane_tests
+        fi
+    fi
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
@@ -654,7 +700,7 @@ if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.s
         echo "ci.sh: WARN: the charmc stages ended ${over} s after the corpus stage (budget D-487)"
     fi
 fi
-if [ -n "$quick" ]; then
+if [ -n "$quick" ] && [ -z "$smoke" ]; then
     echo "ci.sh: that was the QUICK tier; the full ./ci.sh (variants, corpus-wide and performance tests, examples," \
         "tooling) runs before every commit"
 fi

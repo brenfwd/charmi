@@ -1,13 +1,19 @@
 #!/bin/sh
-# tools/master_ci.sh -- the full tier on each new origin/master (decisions D-1479).
+# tools/master_ci.sh -- the full tier on each new origin/master (decisions D-1479, D-1480).
 #
-# The pre-push gate runs `./ci.sh --affected` and `./ci.sh --bootstrap --affected`: the stages a change can
-# affect, the cross and static stages narrowed by the IR-hash oracle (tools/irhash.py).  This script is the other
-# half: on each new origin/master (several pushes since the last run coalesce into one run of the newest) it runs
-# every stage of `./ci.sh` and `./ci.sh --bootstrap` in a worktree of its own, like the gate does (two capped
+# Lanes land on a smoke gate (`gate.sh smoke`) or, for the test machinery and charmc's target, link and backend
+# files, a full one (`gate.sh full`: `./ci.sh --affected` beside `./ci.sh --bootstrap --affected`).  This script is
+# the other half: on each new origin/master (several pushes since the last run coalesce into one run of the newest)
+# it runs every stage of `./ci.sh` and `./ci.sh --bootstrap` in a worktree of its own, like a full gate (two capped
 # scopes side by side, CHARMI_CI_JOBS=12), and publishes the IR keys of that commit with its cross and static
-# results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.  A regression only
-# a stage the gate skipped can catch is found here, after landing; it is then fixed or reverted.
+# results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.
+#
+# GREEN: the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
+# seeds (docs/bootstrap.md, scripts/seed_check.sh) are cut only from green commits.
+# RED: the run bisects between `green` and the red commit, newest first along the first parents, running only the
+# failing stages (`./ci.sh --only=...`, `./ci.sh --bootstrap`), at most CHARMI_BISECT_STEPS (8) commits; the first
+# commit after the newest passing one is the culprit, written to ~/.cache/charmi-tmp/master-ci/culprit as
+# `<sha> <lane-or-author> <stage> <first failing test>`.  It is then fixed or reverted at once.
 #
 # Run by the user timer charmi-master-ci.timer (every 10 minutes; the service runs the installed copy
 # ~/.local/bin/charmi-master-ci, so a checkout never rewrites the running script):
@@ -16,22 +22,26 @@
 #     systemctl --user start charmi-master-ci.timer        # (enable it to survive a reboot)
 #
 # Output, in ~/.cache/charmi-tmp/master-ci:
-#     <sha>.out       the summary: both tiers' tables and results, the last line `<sha> GREEN|RED <failing stages>`
-#     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the chain build
-#     latest          `<sha> GREEN|RED <failing stages>` of the newest finished run
+#     <sha>.out       the summary: both tiers' tables and results, the bisect, the last line as in `latest`
+#     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the chain build;
+#                     <sha>.bisect-<sha2>.log each bisect step
+#     latest          `<sha> GREEN|RED <failing stages> [culprit <sha>]` of the newest finished run
+#     culprit         `<sha> <lane-or-author> <stage> <first failing test>` of the newest red run's bisect
 #     running         `<sha> <start time>` while a run is in progress
 #
-# The gate slot (pre-push gates share one: ~/.cache/charmi-tmp/gate.lock): this run yields to the lanes -- it takes
-# the slot only when no gate.sh is running or waiting -- and pushes that land meanwhile coalesce into its run.
+# The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
+# a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting -- and a bisect yields
+# only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
 # Environment: CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
-# CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR.
+# CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
 IR=${CHARMI_IRHASH_DIR:-$HOME/.cache/charmi-ci/irhash}
+STEPS=${CHARMI_BISECT_STEPS:-8}
 mkdir -p "$O" "$IR" || exit 2
 exec 8>"$O/run.lock"
 flock -n 8 || { echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev/null))"; exit 0; }
@@ -45,40 +55,81 @@ if [ -e "$O/$sha.out" ]; then
     exit 0  # this master has had its run
 fi
 
-# The gate slot, yielding to the lanes: taken only when no lane gate (gate.sh) is running or waiting for it.
+# blocking MODE: the lane gates this run waits for -- every gate.sh (MODE run), or all but smoke ones (MODE bisect).
+blocking() {
+    for p in $(pgrep -f '/gate\.sh '); do
+        args=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+        case "$1:$args" in
+            bisect:*"gate.sh smoke"*) ;;
+            *) echo "$p" ;;
+        esac
+    done
+}
+# take_slots MODE: both gate slots, yielding as above.
+take_slots() {
+    exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
+    while :; do
+        if [ -z "$(blocking "$1")" ] && flock -n 9; then
+            if flock -n 6; then
+                # a lane that started waiting just now goes first
+                [ -z "$(blocking "$1")" ] && return 0
+                flock -u 6
+            fi
+            flock -u 9
+        fi
+        sleep 30
+    done
+}
+release_slots() { flock -u 6; flock -u 9; }
+
 trap 'rm -f "$O/running"' EXIT
 t_wait=$(date +%s)
-exec 9>"$T/gate.lock"
-while :; do
-    if ! pgrep -f '/gate\.sh ' > /dev/null && flock -n 9; then
-        # a lane that started waiting just now goes first
-        pgrep -f '/gate\.sh ' > /dev/null || break
-        flock -u 9
-    fi
-    sleep 30
-done
+take_slots run
 # Pushes that landed while this run waited coalesce into it.
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
 [ -e "$O/$sha.out" ] && exit 0
 echo "$sha $(date -u +%FT%TZ)" > "$O/running"
-echo "master-ci: $sha (slot after $(( $(date +%s) - t_wait )) s)"
+echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
     git -C "$R" worktree add -q --detach "$W" "$sha" || exit 1
 fi
 cd "$W" || exit 1
-git reset -q --hard "$sha" && git clean -q -fd || exit 1
-uv sync -q > /dev/null 2>&1 || { echo "$sha RED uv-sync" > "$O/$sha.out"; cp "$O/$sha.out" "$O/latest"; exit 1; }
 
 export CHARMI_CHAIN_LINKS=$HOME/.cache/charmi-chain/links
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 mkdir -p "$CHARMI_CHAIN_LINKS"
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
+
+# checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the chain); non-zero when that fails.
+checkout() {
+    git reset -q --hard "$1" && git clean -q -fd || return 1
+    uv sync -q > /dev/null 2>&1 || return 1
+    # shellcheck disable=SC2086
+    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/build.py > "$O/$1.build.log" 2>&1
+}
+
+# failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
+failing() {
+    sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //; s/ *FAIL .*//' | while read -r label; do
+        case $label in
+            "corpus"*) echo corpus ;; "cross"*) echo cross ;; "static"*) echo static ;; "std -O0") echo std ;;
+            "std -O2"*) echo std_opt ;; "minecraft load") echo minecraft_load ;; "fmt"*) echo fmt ;;
+            "llvm"*) echo llvm ;; "performance"*) echo performance ;; "charmc"*) echo charmc ;;
+            *) echo "$label" | tr ' ' '_' ;;
+        esac
+    done | sort -u | tr '\n' ' '
+}
+
+# first_test LOG: the first failing test or case a log names.
+first_test() {
+    grep -m1 -E '^(FAIL|ERROR)(:| )' "$1" 2>/dev/null | sed -E 's/^(FAIL|ERROR):? +//' | awk '{print $1}'
+}
+
 t0=$(date +%s)
 fail=""
-# shellcheck disable=SC2086
-if ! "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/build.py > "$O/$sha.build.log" 2>&1; then
+if ! checkout "$sha"; then
     fail="charmc-build"
 else
     # shellcheck disable=SC2086
@@ -94,31 +145,84 @@ else
     if [ "$a" -ne 0 ] && [ -n "$table" ] && [ "$(echo "$table" | grep ' FAIL ' | grep -vc 'performance (serial)')" -eq 0 ] \
             && echo "$table" | grep -q 'performance (serial) *FAIL'; then
         for try in 1 2; do
+            # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
+            # drop below 6, as gate.sh does
+            w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
+            echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.main.log"
             # shellcheck disable=SC2086
             ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$T/perf.lock" \
                 > "$O/$sha.perf$try.log" 2>&1 && { a=0; echo "PERF RETRY $try PASS" >> "$O/$sha.main.log"; break; }
         done
     fi
     if [ "$a" -ne 0 ]; then
-        # the failing rows' labels, as ci.sh's stage names
-        stages=$(echo "$table" | grep ' FAIL ' | sed 's/^  //; s/ *FAIL .*//' | while read -r label; do
-            case $label in
-                "corpus"*) echo corpus ;; "cross"*) echo cross ;; "static"*) echo static ;; "std -O0") echo std ;;
-                "std -O2"*) echo std_opt ;; "minecraft load") echo minecraft_load ;; "fmt"*) echo fmt ;;
-                "llvm"*) echo llvm ;; "performance"*) echo performance ;; *) echo "$label" | tr ' ' '_' ;;
-            esac
-        done | tr '\n' ' ')
+        stages=$(failing "$O/$sha.main.log")
         fail="${stages:-ci.sh(exit-$a,no-table)}"
     fi
     [ "$b" -eq 0 ] || fail="$fail bootstrap"
 fi
+release_slots
 fail=$(echo $fail)
-if [ -z "$fail" ]; then line="$sha GREEN"; else line="$sha RED $fail"; fi
+
+bisect_note=""
+culprit=""
+if [ -z "$fail" ]; then
+    line="$sha GREEN"
+    git -C "$R" tag -f green "$sha" > /dev/null && git -C "$R" push -q -f origin refs/tags/green \
+        || bisect_note="WARN: the green tag was not pushed"
+else
+    # The bisect: the commits after `green` on master's first-parent line, newest first.
+    git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
+    good=$(git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
+    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g' | xargs)
+    case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
+    if [ -z "$good" ]; then
+        bisect_note="no green tag: no bisect"
+    elif [ -z "$ci_stages" ] && [ -z "$bs" ]; then
+        bisect_note="the chain build failed: no bisect"
+    else
+        take_slots bisect
+        echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
+        culprit=$sha
+        steps=0
+        for c in $(git -C "$R" rev-list --first-parent "$good..$sha" | tail -n +2); do
+            [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; break; }
+            steps=$((steps + 1))
+            log=$O/$sha.bisect-$c.log
+            ok=1
+            if ! checkout "$c"; then
+                ok=0; echo "chain build failed" > "$log"
+            else
+                if [ -n "$ci_stages" ]; then
+                    # shellcheck disable=SC2086
+                    $SCOPE timeout 7200 ./ci.sh "--only=$(echo $ci_stages | tr ' ' ',')" > "$log" 2>&1 || ok=0
+                fi
+                if [ -n "$bs" ]; then
+                    # shellcheck disable=SC2086
+                    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --bootstrap >> "$log" 2>&1 || ok=0
+                fi
+            fi
+            echo "bisect: $c $([ $ok = 1 ] && echo passes || echo fails)"
+            [ "$ok" = 1 ] && break
+            culprit=$c
+        done
+        release_slots
+        cl=$O/$sha.main.log
+        [ "$culprit" = "$sha" ] || cl=$O/$sha.bisect-$culprit.log
+        subject=$(git -C "$R" log -1 --format=%s "$culprit")
+        who=$(echo "$subject" | sed -n 's/^\([A-Za-z0-9 ._-]\{1,24\}\):.*/\1/p' | tr ' ' '-')
+        [ -n "$who" ] || who=$(git -C "$R" log -1 --format=%an "$culprit" | tr ' ' '-')
+        stage=$(echo "$fail" | awk '{print $1}')
+        echo "$culprit $who $stage $(first_test "$cl")" > "$O/culprit"
+    fi
+    line="$sha RED $fail${culprit:+ culprit $culprit}"
+fi
 {
     echo "master-ci $sha, $(( $(date +%s) - t0 )) s, finished $(date -u +%FT%TZ)"
     sed -n '/^ci.sh stage/,$p' "$O/$sha.main.log" 2>/dev/null
     grep -E '^(bootstrap|stage[23]|bootstrap_corpus)' "$O/$sha.bs.log" 2>/dev/null | tail -8
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
+    [ -z "$culprit" ] || echo "culprit: $(cat "$O/culprit")"
+    [ -z "$bisect_note" ] || echo "note: $bisect_note"
     echo "$line"
 } > "$O/$sha.out"
 echo "$line" > "$O/latest"

@@ -32,16 +32,19 @@ raising the cap on a smaller machine.
 
 ## Test tiers
 
-The pre-push gate (D-1479) is `./ci.sh --affected` beside `./ci.sh --bootstrap --affected` (gate.sh runs both).
-`tools/affected.py` maps the changed paths (against the merge-base with origin/master; `--explain` shows why) to
-the stages that can see them and the others print `SKIP (not affected)`; a path it does not know, and any change
-to ci.sh, tools/, scripts/ or the test harness, runs everything.  The cross and static stages are narrowed further
-by the IR-hash oracle (`tools/irhash.py`): a program whose x86-64 IR is unchanged since master's run passed it is
-not cross-built again.  `--bootstrap --affected` builds stage 2 only (it must equal the chain's HEAD charmc).  The
-full tier then runs on every new origin/master (`charmi-master-ci.timer`, `tools/master_ci.sh`;
-`~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <failing stages>`): a regression only a skipped stage
-catches is found there, after landing, and is fixed or reverted at once.  When a change's reach is unusual, run
-the full `./ci.sh` by hand before landing it.
+The pre-push gate (D-1479, D-1480): `gatepush.sh` picks it from the paths (`tools/affected.py --gate`).
+`gate.sh smoke` (about five minutes) is the default: the chain's build of HEAD's charmc, `./ci.sh --bootstrap
+--affected` (stage 2 must equal the chain's HEAD charmc: self-hosting is never skipped) and `./ci.sh --smoke
+--affected` (the quick tier, `fmt --check`, charmc's goldens, the VS Code snapshots, and the lane's own tests named
+in `GATE_TESTS="tests.unit.test_x NAME ..."`).  `gate.sh full` (`./ci.sh --affected` beside `./ci.sh --bootstrap
+--affected`) is required for ci.sh, tools/, scripts/, bootstrap/ (seed links), the test harness and charmc's target,
+link and backend files.  `tools/affected.py` maps the changed paths to the stages that can see them (`--explain`
+says why; a path it does not know runs everything) and the others print `SKIP (not affected)`; the cross and static
+stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier runs on every new origin/master
+(`charmi-master-ci.timer`, `tools/master_ci.sh`): `~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED
+<stages> [culprit <sha>]`, a green run moves the tag `green`, a red one bisects to `master-ci/culprit`, which is
+fixed or reverted at once.  Seeds and checkpoint tags only from green commits (`scripts/seed_check.sh`).  When a
+change's reach is unusual, run the full `./ci.sh` by hand before landing it.
 
 Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
 `./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few

@@ -92,6 +92,22 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
 ]
 
 
+# D-1480: a change touching these needs the full gate (`gate.sh full`); any other may land on a smoke gate
+# (`gate.sh smoke`), the full tier then running on master after the push.  The test machinery and the seed links,
+# and charmc's target, link and backend files (tools/irhash.py's TARGET_SENSITIVE: what the x86-64 IR of the smoke
+# gate's corpus cannot show).  Globs as in tools/irhash.py: `**` crosses `/`, `*` does not.
+FULL_ONLY = ("ci.sh", "tools/**", "scripts/**", "bootstrap/**", "pyproject.toml", "uv.lock", "tests/run_tests.py",
+             "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/charmc/build.py")
+
+
+def needs_full(paths: list[str]) -> list[str]:
+    """The paths that need the full gate (FULL_ONLY, irhash.TARGET_SENSITIVE)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import irhash
+    globs = FULL_ONLY + tuple(irhash.TARGET_SENSITIVE)
+    return [p for p in paths if irhash.matches(p, globs)]
+
+
 def match(path: str) -> tuple[tuple[str, ...], str]:
     """The stages ``path`` (repo-relative, `/`-separated) can affect, and why."""
     for globs, stages, why in RULES:
@@ -128,6 +144,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="", help="the revision to diff against (default: merge-base with origin/master)")
     ap.add_argument("--explain", action="store_true", help="print each path's rule and stages")
+    ap.add_argument("--gate", action="store_true",
+                    help="print `full` (with the paths that need it on stderr) or `smoke`: the gate the change needs")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args(argv)
     if a.paths:
@@ -138,8 +156,14 @@ def main(argv: list[str]) -> int:
             paths = changed_paths(base)
         except subprocess.CalledProcessError as e:
             print(f"affected.py: git failed ({e.stderr.strip()}): every stage", file=sys.stderr)
-            print(" ".join(ALL))
+            print("full" if a.gate else " ".join(ALL))
             return 0
+    if a.gate:
+        full = needs_full(paths)
+        for p in full:
+            print(f"  {p}: needs the full gate", file=sys.stderr)
+        print("full" if full else "smoke")
+        return 0
     if a.explain:
         for p in paths:
             stages, why = match(p)
