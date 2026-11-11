@@ -133,34 +133,16 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   (it can match identical lines such as `}` or a sorted import that are
   different tokens).
 
-* **Build cache (phase 7c, decisions D-286, D-440; spec 8.7).** The analyses
-  resolve imports through the compiler's `resolve.load_module`, so every
-  module they import -- the program's own, dependencies' and std's -- is
-  parsed through the `ast` namespace of the build cache
-  (`charmc/src/buildcache.charmi`, `$XDG_CACHE_HOME/charmc/ast/`, off with
-  `CHARMI_NO_CACHE=1`): each analysis unpickles a fresh copy, never one
-  another analysis has seen, and the key is the file's path and *text*, so an
-  edited buffer never reads a stale entry.  The server reads entries for any
-  text, but writes one only for text that is the file on disk: a module that
-  is an open buffer differing from its file (`SourceFile.volatile`, set by
-  `resolve.read_module_source` for the overlay) is parsed and never stored,
-  so keystrokes do not fill the cache.  The CIR checkers use the `check`
-  namespace (D-446): `analysis.open_check_cache` makes a
-  `checkcache.lsp_session` (one pack per document and target) for the
-  linearity, borrow and range stages, and `close_check_cache` writes it.
-  An entry is used for any text (its fingerprint holds the text of every
-  span it reached), and stored only when the function's fingerprint reached
-  no unsaved buffer (`SourceFile.volatile`; the document itself is volatile
-  when its text is not the file's, `resolve.overlay_differs`), so the
-  functions of the buffer being typed in are checked and never stored, and
-  the rest of the program -- std, the other modules -- comes from the cache.
-  A write keeps the pack's unused entries for a few more writes
-  (`checkcache.KEEP_WRITES`), so undoing an edit finds the saved text's
-  entries again.
-  The server never reads or writes `obj` or `build` entries (it calls the
-  stages itself, `analysis.py` mirrors `driver.compile_file_stages`, and
-  `index.py` is unchanged), and its entry module is parsed by the server
-  (`parser.parse`), as before.
+* **Build cache.** charmc's server uses none today (12b's measurements,
+  D-2010): every analysis (charmc/src/lsp/analysis.charmi, after the
+  debounce, and before a request on a stale document) runs the whole front
+  end -- parse, resolve, sema, lowering, the three CIR checkers and the call
+  graph, with the test blocks -- on the program, std included; it reads and
+  writes no `obj` or `build` entry.  The text this section had (an `ast`
+  namespace, `checkcache.lsp_session`, unpickled entries) described charmi0's
+  Python server.  12b's `check` namespace (part C) and `ast` (part B) are to
+  be read and written by the server too; an unsaved buffer's functions are
+  checked and never stored.
 * **Threads.** A reader thread decodes frames from stdin into a queue (and
   records `$/cancelRequest` ids at once); the main thread handles messages in
   order and runs analyses. Only the main thread runs the compiler. Protocol
