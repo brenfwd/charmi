@@ -11,7 +11,7 @@
 #            (cached by the seed's sha256, the host and LLVM: CACHE/<key>/charmc)
 #   links:   stage 1 builds each link of bootstrap/chain.txt after the seed's
 #            commit, each the next (cached by commit; normally none: the seed
-#            is refreshed instead, D-2029)                 -> LINKS/<commit>-O2/charmc
+#            is refreshed instead, D-1953)                 -> LINKS/<commit>-O2/charmc
 #   head:    the last of them builds this tree's charmc   -> OUT/head/charmc
 #   stage 2: head builds charmc                            -> OUT/stage2/charmc
 #   stage 3: stage 2 builds charmc                         -> OUT/stage3/charmc
@@ -244,8 +244,8 @@ if [ "$stop" = 1 ]; then
     exit 0
 fi
 
-# -- links: the chain's links after the seed's commit (D-1951, D-2029) ------------
-# Since D-2029 (the seed fits wasm32's 4 GiB again after D-1964) a new construct in charmc/ or std/ refreshes the
+# -- links: the chain's links after the seed's commit (D-1951, D-1953) ------------
+# Since D-1953 (the seed fits wasm32's 4 GiB again after D-1964) a new construct in charmc/ or std/ refreshes the
 # seed instead of cutting a link, so no link comes after the seed's commit and this step builds nothing.  It stays
 # for a seed older than the chain's last link (a checkout of an older tree, or a link cut for the audit): stage 1
 # builds, in order, each link of bootstrap/chain.txt whose commit comes after the seed's (the same tags as the chain,

@@ -98,7 +98,7 @@ def git_ok(*args: str) -> bool:
 def outgoing_needs_link(old: str) -> str:
     """The chain's last tag when the outgoing seed's commit `old` comes after it, else "".
 
-    The audit chain (scripts/bootstrap_chain.sh) ends with the current seed's commit (D-2029); once the seed moves on,
+    The audit chain (scripts/bootstrap_chain.sh) ends with the current seed's commit (D-1953); once the seed moves on,
     the outgoing commit must stay in the chain as a tag, or the last tag may not build the new seed's commit."""
     with open(os.path.join(ROOT, "bootstrap", "chain.txt"), encoding="utf-8") as f:
         refs = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")]

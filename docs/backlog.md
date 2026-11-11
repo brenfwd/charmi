@@ -728,7 +728,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ## wasmswitch: the wasm seed no longer fits in wasm32's 4 GiB (2026-11-11, D-1951)
 
-- **Resolved (D-1964, D-2029).**  memcut cut stage 0 to under 3 GiB; the seed was refreshed to 16989ce1 and the
+- **Resolved (D-1964, D-1953).**  memcut cut stage 0 to under 3 GiB; the seed was refreshed to 16989ce1 and the
   route builds no links after it.  The history below is kept for the measurements.
 - **The seed cannot be refreshed past 1c6d0a11.**  A seed built by tools/wasm_seed.py at 9f2a3aa6 (charmc-seed-41;
   9,311,471 B, `--check` reproduced it) fails stage 0 with `error[I001]: internal compiler error in the command-line

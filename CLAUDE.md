@@ -102,7 +102,7 @@ charmc (charmc/src, written in Charmi) is self-hosting: stage 2 == stage 3 at -O
 The Python compiler charmi0 is gone from HEAD; it lives at the tag `charmi0-seed-1`, the first link of the bootstrap
 chain (bootstrap/chain.txt).  There are no freeze rules any more: language work, new error codes and new language
 decisions go to charmc.  `charmc/` and `std/` stay in the language the wasm seed's commit (bootstrap/charmc.wasm.txt)
-accepts until the seed is refreshed (D-2029; docs/bootstrap.md "Refreshing the seed"): refresh the seed with
+accepts until the seed is refreshed (D-1953; docs/bootstrap.md "Refreshing the seed"): refresh the seed with
 `tools/wasm_seed.py`, do not cut a `charmc-seed-N` link.  A feature that charmc or std will use lands in two phases:
 phase A adds it to charmc without using it; the seed is refreshed on A's master commit (a seed commit on top of it,
 merged `--no-ff`, never squashed: the manifest's commit must stay in master's history); phase B uses it.  Links are

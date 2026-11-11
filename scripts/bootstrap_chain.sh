@@ -6,7 +6,7 @@
 #   charmi0 seed: the charmi0 in that ref's tree builds that tree's charmc.
 #   Each later ref's charmc is built by the previous link's charmc.  The last
 #   link builds HEAD's charmc (the working tree's charmc/ and std/).  The wasm
-#   seed's commit is the last link when it comes after chain.txt's (D-2029).
+#   seed's commit is the last link when it comes after chain.txt's (D-1953).
 #
 # Usage: scripts/bootstrap_chain.sh [--out DIR] [--level O0|O2]
 #   --out    the output directory (default build/chain)
@@ -95,8 +95,8 @@ darwin_patch() {
 links=${CHARMI_CHAIN_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/links}
 [ "$links" = local ] && links=$out/links
 mkdir -p "$links" || exit 2
-# The links: bootstrap/chain.txt's, then the wasm seed's commit (bootstrap/charmc.wasm.txt, D-2029) when it comes
-# after the last of them.  Since D-2029 the seed is refreshed instead of a link being cut, so the seed's commit is the
+# The links: bootstrap/chain.txt's, then the wasm seed's commit (bootstrap/charmc.wasm.txt, D-1953) when it comes
+# after the last of them.  Since D-1953 the seed is refreshed instead of a link being cut, so the seed's commit is the
 # chain's real last link: HEAD's charmc/ and std/ use only what that commit's charmc accepts, and the last tagged
 # link can build that commit (its charmc/ and std/ used only what the seed before it accepted; a refresh tags the
 # outgoing seed's commit when it comes after the last link, docs/bootstrap.md "Refreshing the seed").

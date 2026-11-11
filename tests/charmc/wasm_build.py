@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The `charmc-build` stage: HEAD's charmc from the wasm route (decisions D-2020, D-1951).
+"""The `charmc-build` stage: HEAD's charmc from the wasm route (decisions D-1952, D-1951).
 
     uv run python tests/charmc/wasm_build.py      # prints `wasm: HEAD charmc PATH` last
 

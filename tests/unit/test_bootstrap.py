@@ -264,7 +264,7 @@ class BootstrapChainTests(unittest.TestCase):
             self.assertRegex(r, r"^charmc-seed-[0-9]+$")
 
     def test_the_wasm_seed_is_the_last_link(self) -> None:
-        # D-2029: a new construct refreshes the wasm seed instead of cutting a link, so the seed's commit comes at or
+        # D-1953: a new construct refreshes the wasm seed instead of cutting a link, so the seed's commit comes at or
         # after the chain's last tag; scripts/bootstrap_chain.sh then builds it as the last link and the wasm route
         # builds no link after it.
         with open(os.path.join(ROOT, "bootstrap", "chain.txt")) as f:

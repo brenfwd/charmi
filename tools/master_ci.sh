@@ -34,7 +34,7 @@
 # The chain audit (D-1951), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
 # from the wasm route (tests/charmc/wasm_build.py); this run also builds it through the Python-rooted chain
 # (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt, then the wasm seed's commit when it
-# comes after them, D-2029) and fails as `chain-audit` unless the two are byte-identical.  It is not bisected: a
+# comes after them, D-1953) and fails as `chain-audit` unless the two are byte-identical.  It is not bisected: a
 # failure means the Python seed no longer reaches the wasm seed's commit through the links (a refresh that should
 # have tagged the outgoing seed's commit, docs/bootstrap.md "Refreshing the seed"), or the two routes' builds of
 # the seed's commit compile HEAD differently (docs/bootstrap.md "The chain").

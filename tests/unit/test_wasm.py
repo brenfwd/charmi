@@ -18,7 +18,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
 * SeedTests: bootstrap/charmc.wasm.gz matches its manifest; the seed builds a
-  program for the host and checks its own commit's charmc (D-2020);
+  program for the host and checks its own commit's charmc (D-1952);
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
   seed's commit's.
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
@@ -522,7 +522,7 @@ class SeedTests(unittest.TestCase):
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_seed_checks_its_own_charmc(self):
         # Stage 0 of the bootstrap in small: the seed (under wasmtime) runs the front end and the checkers over its
-        # own commit's charmc (D-2020: stage 1 is that commit; it, not the seed, must build HEAD).  About 20 s and
+        # own commit's charmc (D-1952: stage 1 is that commit; it, not the seed, must build HEAD).  About 20 s and
         # 2 GiB; bootstrap/wasm_bootstrap.sh is the full test.
         if shutil.which("wasmtime") is None:
             self.skipTest("no wasmtime (bootstrap/wasm.c would take minutes)")
