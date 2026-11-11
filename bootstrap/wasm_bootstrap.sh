@@ -9,7 +9,9 @@
 #            LLVM IR for the host                         -> OUT/stage0/charmc.ll
 #   stage 1: clang compiles and links that IR with LLVM   -> OUT/stage1/charmc
 #            (cached by the seed's sha256, the host and LLVM: CACHE/<key>/charmc)
-#   head:    stage 1 builds this tree's charmc            -> OUT/head/charmc
+#   links:   stage 1 builds each link of bootstrap/chain.txt after the seed's
+#            commit, each the next (cached by commit)      -> LINKS/<commit>-O2/charmc
+#   head:    the last of them builds this tree's charmc   -> OUT/head/charmc
 #   stage 2: head builds charmc                            -> OUT/stage2/charmc
 #   stage 3: stage 2 builds charmc                         -> OUT/stage3/charmc
 #
@@ -20,7 +22,7 @@
 # Outside a git checkout (or with --from-tree) stage 0 compiles this tree
 # instead, and stage 1 is not cached.
 #
-# Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime interp|wasmtime] [--level O0|O2] [--stop-after 0|1]
+# Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime interp|wasmtime] [--level O0|O2] [--stop-after 0|1|head]
 #                                       [--from-tree] [--no-cache]
 #   --out        the output directory (default build/wasm-bootstrap)
 #   --runtime    what runs the seed: `interp` (default: bootstrap/wasm.c, the
@@ -28,8 +30,10 @@
 #                third-party binary)
 #   --level      the level of head and stages 2 and 3 (default O2, the
 #                chain's HEAD level, so stage 2 equals the chain's HEAD charmc)
-#   --stop-after stop after stage 0 (the IR) or stage 1 (neither reads nor
-#                fills the stage-1 cache)
+#   --stop-after stop after stage 0 (the IR; no cache), stage 1 or head (both
+#                read and fill the stage-1 cache; `head` always builds
+#                OUT/head/charmc, even when the tree is the seed's commit:
+#                tests/charmc/wasm_build.py, the tests' charmc, D-1951)
 #   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
 #                (checks that the seed still compiles HEAD; never cached)
 #   --no-cache   rebuild stage 1 even when the cache has it
@@ -52,7 +56,7 @@ while [ $# -gt 0 ]; do
     --out) shift; out=${1:?--out needs a directory} ;;
     --runtime) shift; runtime=${1:?--runtime needs interp or wasmtime} ;;
     --level) shift; level=${1:?--level needs O0 or O2} ;;
-    --stop-after) shift; stop=${1:?--stop-after needs 0 or 1} ;;
+    --stop-after) shift; stop=${1:?--stop-after needs 0, 1 or head} ;;
     --from-tree) from_tree=1 ;;
     --no-cache) use_cache="" ;;
     -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
@@ -60,7 +64,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case "$stop" in ""|0|1) ;; *) echo "wasm_bootstrap: --stop-after takes 0 or 1" >&2; exit 2 ;; esac
+case "$stop" in ""|0|1|head) ;; *) echo "wasm_bootstrap: --stop-after takes 0, 1 or head" >&2; exit 2 ;; esac
 case "$runtime" in interp|wasmtime) ;; *) echo "wasm_bootstrap: --runtime takes interp or wasmtime" >&2; exit 2 ;; esac
 case "$level" in O0|O2) ;; *) echo "wasm_bootstrap: --level takes O0 or O2" >&2; exit 2 ;; esac
 mkdir -p "$out/stage0" "$out/stage1" "$out/head" "$out/stage2" "$out/stage3" || exit 2
@@ -177,7 +181,7 @@ link_os=""
 KEYVER=1
 sha() { (sha256sum 2> /dev/null || shasum -a 256) | cut -d' ' -f1; }
 cache=""
-if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ -z "$stop" ]; then
+if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
     key=$(printf '%s\n' "$KEYVER" "$want" "$triple" "$facts" "$($LLVM_CONFIG --version)" "$($LLVM_CONFIG --prefix)" \
         "$CLANG" "$($CLANG --version | head -1)" "$llvm_link" "$link_os" | sha | cut -c1-16)
     cache=${CHARMI_WASM_STAGE1_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-stage1}/$key
@@ -228,31 +232,74 @@ $CLANG -c -O1 -Wno-override-module -Wno-frame-larger-than -o "$out/stage1/charmc
 $CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" -pthread $link_os $llvm_link -lm \
     || die "the link of stage 1 failed"
 say "stage 1 (clang): $(( $(now) - t0 )) s"
-[ "$stop" = 1 ] && exit 0
 if [ -n "$cache" ]; then
-    mkdir -p "$cache" && cp "$out/stage1/charmc" "$cache/charmc.tmp" && mv "$cache/charmc.tmp" "$cache/charmc" \
+    # charmc.tmp.$$: two checkouts filling the cache at once each move a whole file into place.
+    mkdir -p "$cache" && cp "$out/stage1/charmc" "$cache/charmc.tmp.$$" && mv "$cache/charmc.tmp.$$" "$cache/charmc" \
         || say "cannot cache stage 1 in $cache (going on)"
 fi
 fi
+if [ "$stop" = 1 ]; then
+    say "stage 1: $out/stage1/charmc"
+    exit 0
+fi
 
-# -- head, stages 2 and 3: stage 1 builds HEAD, which builds itself twice --------
+# -- links: the chain's links after the seed's commit (D-1951) -------------------
+# The seed cannot always be refreshed to the newest compiler: run as wasm32 it has 4 GiB of memory, and charmc-seed-41's
+# charmc needs more to compile itself (memory.grow refused at 3,931 MiB, 2026-11-11).  So stage 1 builds, in order,
+# each link of bootstrap/chain.txt whose commit comes after the seed's (the same tags as the chain, cached by commit
+# in LINKS/<commit>-O2/charmc: $CHARMI_WASM_LINKS or ~/.cache/charmi-chain/wasm-links), and the last builds HEAD.
 link_args=""
 for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
 prev=$out/stage1/charmc
+if [ -z "$from_tree" ]; then
+    links=${CHARMI_WASM_LINKS:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-links}
+    for ref in $(sed 's/#.*//' bootstrap/chain.txt | awk 'NF { print $1 }'); do
+        lsha=$(git rev-parse -q --verify "$ref^{commit}") || die "no commit for the chain's $ref (git fetch --tags)"
+        [ "$lsha" != "$commit" ] && git merge-base --is-ancestor "$commit" "$lsha" || continue
+        d=$links/$lsha-O2
+        if [ ! -x "$d/charmc" ]; then
+            t0=$(now)
+            lsrc=$out/link-src
+            rm -rf "$lsrc" && mkdir -p "$lsrc" "$d" || die "cannot make $lsrc"
+            git archive "$lsha" charmc std | tar -x -C "$lsrc" || die "cannot extract charmc/ and std/ of $ref"
+            # shellcheck disable=SC2086
+            (cd "$lsrc/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC \
+                "$prev" build src/main.charmi -O2 --stdlib "$lsrc/std" -o "$d/charmc.part.$$" $link_args) \
+                || die "link $ref: the previous compiler cannot build it"
+            mv "$d/charmc.part.$$" "$d/charmc" || die "cannot move $d/charmc into place"
+            rm -rf "$lsrc"
+            say "link $ref ($lsha): $(( $(now) - t0 )) s"
+        else
+            say "link $ref: cached ($d/charmc)"
+        fi
+        prev=$d/charmc
+        same_as_seed=""
+    done
+fi
+
+# -- head, stages 2 and 3: the last link builds HEAD, which builds itself twice ---
+nocache=CHARMI_NO_CACHE=1
+[ "$stop" = head ] && nocache=""
 stages="head 2 3"
-[ -n "$same_as_seed" ] && stages="2 3" && say "head: this tree's charmc/ and std/ are the seed's commit's: stage 1 is HEAD's charmc"
+[ "$stop" = head ] && stages=head
+[ -n "$same_as_seed" ] && [ "$stop" != head ] && stages="2 3" && say "head: this tree's charmc/ and std/ are the seed's commit's: stage 1 is HEAD's charmc"
 for n in $stages; do
     dir=$out/stage$n
     [ "$n" = head ] && dir=$out/head
     t0=$(now)
     # shellcheck disable=SC2086
-    # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC CHARMI_NO_CACHE=1 \
+    # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
+    # head` (the tests' charmc) uses it, as scripts/bootstrap_chain.sh's HEAD build does.
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac
     prev=$dir/charmc
 done
+if [ "$stop" = head ]; then
+    say "head: $out/head/charmc"
+    exit 0
+fi
 if cmp "$out/stage2/charmc" "$out/stage3/charmc"; then
     say "stage 2 == stage 3: $out/stage2/charmc"
     exit 0

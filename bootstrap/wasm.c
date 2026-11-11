@@ -173,7 +173,12 @@ static NORETURN void trap(const char *msg, const Ins *pc) { trap_in(msg, func_of
 /* Grows memory by `delta` pages; returns the old size in pages or -1. */
 static u32 mem_grow(u32 delta) {
   u64 old = g_msize, nsz = old + (u64)delta * PAGE;
-  if (nsz > g_mmax) return 0xFFFFFFFFu;
+  if (nsz > g_mmax) {
+    /* The program sees an allocation failure (charmc: "internal compiler error ... Internal"): say why. */
+    fprintf(stderr, "wasm: memory.grow by %u pages refused: %llu MiB in use, the limit is %llu MiB\n", delta,
+            (unsigned long long)(old >> 20), (unsigned long long)(g_mmax >> 20));
+    return 0xFFFFFFFFu;
+  }
   if (nsz > g_mcap) {
     u64 cap = g_mcap * 2;
     if (cap < nsz) cap = nsz;

@@ -56,7 +56,8 @@ class MapTests(unittest.TestCase):
 
     def test_machinery_runs_everything(self) -> None:
         for p in ("ci.sh", "tools/affected.py", "tools/ci_static.sh", "tests/run_tests.py", "tests/jobserver.py",
-                  "scripts/bootstrap.sh", "bootstrap/chain.txt", "uv.lock", "tests/charmc/build.py"):
+                  "scripts/bootstrap.sh", "bootstrap/chain.txt", "uv.lock", "tests/charmc/build.py",
+                  "tests/charmc/wasm_build.py", "bootstrap/charmc.wasm.txt"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
 
     def test_compiler_and_std_run_everything(self) -> None:

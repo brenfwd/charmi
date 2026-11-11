@@ -2373,13 +2373,13 @@ def main(argv: list[str]) -> int:
     if args.perf:
         return run_perf_tests(args.verbose)
     if args.compiler in ("", "charmc") and not args.lint:
-        # charmc, the compiler (D-1374): HEAD's charmc as the bootstrap chain
-        # builds it, against the expectations; its known failures are listed.
+        # charmc, the compiler (D-1374): HEAD's charmc as the wasm route builds
+        # it (D-1951), against the expectations; its known failures are listed.
         import compiler as charmc_compiler
         binary = charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):
-            print(f"run_tests: no charmc at {os.path.relpath(binary, ROOT)}; build it with "
-                  "`uv run python tests/charmc/build.py` (the bootstrap chain)", file=sys.stderr)
+            print(f"run_tests: no charmc at {binary}; build it with `{charmc_compiler.build_command()}`",
+                  file=sys.stderr)
             return 2
         args.compiler = shlex.quote(binary)
     opts = Options()

@@ -516,7 +516,7 @@ def _available() -> bool:
 
 
 if not _available():
-    raise unittest.SkipTest("no charmc built (uv run python tests/charmc/build.py)")
+    raise unittest.SkipTest("no charmc built (uv run python tests/charmc/wasm_build.py)")
 
 if __name__ == "__main__":
     unittest.main()

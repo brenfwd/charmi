@@ -165,8 +165,8 @@ done
 # ${CHARMI_IRHASH_DIR:-~/.cache/charmi-ci/irhash}/<sha>.json, a cross item whose
 # program emits the same IR as when master passed it is not built again, and
 # the static stage is skipped when no program's IR changed; without them every
-# item runs.  `--bootstrap --affected` builds stage 2 (it must equal the chain's
-# HEAD charmc) and skips stage 3 and the stage-2 corpus, which that equality
+# item runs.  `--bootstrap --affected` builds stage 2 (it must equal the wasm
+# route's HEAD charmc) and skips stage 3 and the stage-2 corpus, which that equality
 # and a deterministic charmc imply; it skips everything for a change that
 # cannot reach charmc's build.  The post-push master run
 # (tools/master_ci.sh) runs every tier in full on each new origin/master: what
@@ -206,8 +206,9 @@ want() {
 }
 
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
-# bootstrap at -O2, the level of the chain's HEAD charmc that the tests use
-# (D-1872; scripts/bootstrap.sh: stage 1 from the chain, stages 2 and 3 built
+# bootstrap at -O2, the level of the HEAD charmc that the tests use
+# (D-1872; scripts/bootstrap.sh: stage 1 is the wasm route's HEAD charmc,
+# D-1951, built from the checked-in wasm seed's cached stage 1; stages 2 and 3 built
 # by charmc, which must be byte-identical, binaries and IR), then the corpus
 # (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
 # failures must be exactly tests/known_failures.txt (D-1374).  A tier of
@@ -227,17 +228,20 @@ if [ -n "$bootstrap" ]; then
         stage2_only=--stage2-only
     fi
     mkdir -p build
-    # Stage 1 comes from the bootstrap chain (charmi0-seed-1's tree, then each
-    # recorded link; D-1374): its HEAD charmc must equal stage 2.
-    sh scripts/bootstrap_chain.sh > build/chain.log 2>&1
+    # Stage 1 is HEAD's charmc from the wasm route (D-1951: the checked-in seed's
+    # stage 1, cached host-wide, builds this tree; tests/charmc/wasm_build.py, the
+    # charmc the tests use): stage 2, HEAD built by HEAD, must equal it.  The
+    # Python-rooted chain (scripts/bootstrap_chain.sh) is the nightly audit
+    # (tools/master_ci.sh).
+    uv run python tests/charmc/wasm_build.py > build/wasm-head.log 2>&1
     brc=$?
-    cat build/chain.log
-    head_cc=$(sed -n 's/^chain: HEAD charmc //p' build/chain.log)
+    cat build/wasm-head.log
+    head_cc=$(sed -n 's/^\(wasm\|chain\): HEAD charmc //p' build/wasm-head.log | tail -1)
     if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
         sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
         if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
-            echo "bootstrap: FAIL: the chain's HEAD charmc differs from stage 2"
+            echo "bootstrap: FAIL: HEAD's charmc from the wasm route differs from stage 2"
             brc=1
         fi
     else
@@ -245,10 +249,10 @@ if [ -n "$bootstrap" ]; then
     fi
     crc=1
     if [ "$brc" -eq 0 ] && [ -n "$stage2_only" ]; then
-        # stage 2 == the chain's HEAD charmc, so stage 3 (stage 2 building the same
+        # stage 2 == the wasm route's HEAD charmc, so stage 3 (stage 2 building the same
         # sources) is that build again, and the stage-2 corpus is the full tier's
         # corpus stage, run with the same binary (D-1479); the master run does both.
-        echo "bootstrap: stage 2 == the chain's HEAD charmc; stage 3 and the stage-2 corpus: SKIP (implied;" \
+        echo "bootstrap: stage 2 == the wasm route's HEAD charmc; stage 3 and the stage-2 corpus: SKIP (implied;" \
             "the post-push master run builds them)"
         crc=0
     elif [ "$brc" -eq 0 ]; then
@@ -397,12 +401,25 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
     export ZIG_GLOBAL_CACHE_DIR
 fi
 
-# The bootstrap chain's links (scripts/bootstrap_chain.sh): the host's shared
-# directory, which (like zig's cache) would otherwise be below this run's
-# private XDG_CACHE_HOME and so rebuilt from charmi0 by every run (D-1480).
+# The bootstrap chain's links (scripts/bootstrap_chain.sh) and the wasm route's
+# stage 1, links and HEAD builds (D-1951): the host's shared directories, which (like
+# zig's cache) would otherwise be below this run's private XDG_CACHE_HOME and so
+# rebuilt by every run (D-1480).
 if [ -z "${CHARMI_CHAIN_LINKS:-}" ]; then
     CHARMI_CHAIN_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/links
     export CHARMI_CHAIN_LINKS
+fi
+if [ -z "${CHARMI_WASM_STAGE1_CACHE:-}" ]; then
+    CHARMI_WASM_STAGE1_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-stage1
+    export CHARMI_WASM_STAGE1_CACHE
+fi
+if [ -z "${CHARMI_WASM_LINKS:-}" ]; then
+    CHARMI_WASM_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-links
+    export CHARMI_WASM_LINKS
+fi
+if [ -z "${CHARMI_WASM_HEAD:-}" ]; then
+    CHARMI_WASM_HEAD=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-head
+    export CHARMI_WASM_HEAD
 fi
 
 # The LLVM-libc cache (phase 7d): the compiler and the tests look in
@@ -435,7 +452,7 @@ scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 
 # D-311; charmc's formatter since D-1418, the charmc-only files included).
 FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc"
 fmt_check() {
-    # charmc's formatter (D-1418): HEAD's charmc, the chain's ($CHARMC) or, in the
+    # charmc's formatter (D-1418): HEAD's charmc, the wasm route's ($CHARMC) or, in the
     # charmc-only tier, the charmc-build stage's once it has finished.
     if [ -z "${CHARMC:-}" ]; then
         waited=0
@@ -556,19 +573,20 @@ remote_stage() {
     "$@"
 }
 
-# charmc is the compiler (D-1374): HEAD's charmc, built through the bootstrap
-# chain (charmi0-seed-1's tree, then each recorded link; cached), before any
-# stage that compiles Charmi.  tests/run_tests.py and the std stages use it.
+# charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-1951:
+# the checked-in wasm seed's stage 1, cached host-wide, builds this tree; the
+# result is cached host-wide by the tree's hash), before any stage that
+# compiles Charmi.  tests/run_tests.py and the std stages use it.
 if [ -z "$charmc_only" ]; then
     t0_chain=$(date +%s)
-    if ! uv run python tests/charmc/build.py > "$logs/chain.log" 2>&1; then
+    if ! uv run python tests/charmc/wasm_build.py > "$logs/chain.log" 2>&1; then
         cat "$logs/chain.log"
-        echo "ci.sh: FAIL: the bootstrap chain did not build charmc"
+        echo "ci.sh: FAIL: the wasm route did not build charmc"
         exit 1
     fi
     CHARMC=$(uv run python tests/compiler.py)
     export CHARMC
-    echo "ci.sh: charmc from the bootstrap chain ($(($(date +%s) - t0_chain)) s): $CHARMC"
+    echo "ci.sh: charmc from the wasm route ($(($(date +%s) - t0_chain)) s): $CHARMC"
 fi
 
 
@@ -624,7 +642,7 @@ if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
         ${CHARMI_IRHASH_PUBLISH:+CHARMI_IRHASH_RECORD=$logs/cross.record} \
         uv run python -m unittest tests.unit.test_cross.CorpusTests tests.unit.test_wasm.WasmCorpusTests
 fi
-# The charmc stages, at t=0 in every tier.  The chain's HEAD charmc is built
+# The charmc stages, at t=0 in every tier.  HEAD's charmc is built
 # above, so charmc-build only finds it in the cache; the charmc stage (charmc's
 # test blocks, one compile of about 2.8 GB, then the dump goldens with job
 # tokens) runs beside the other stages: measured 2026-11-11, the full tier

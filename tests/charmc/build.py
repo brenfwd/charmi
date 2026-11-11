@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The `charmc-build` stage: HEAD's charmc from the bootstrap chain (scripts/bootstrap_chain.sh, D-1374), cached in
-build/chain/head/<hash>/charmc.  `uv run python tests/charmc/build.py` prints its path.  tests/compiler.py finds the
-same binary, `$CHARMC` overrides it."""
+"""HEAD's charmc from the Python-rooted bootstrap chain (scripts/bootstrap_chain.sh, D-1374), cached in
+build/chain/head/<hash>/charmc.  `uv run python tests/charmc/build.py` prints its path.  Since D-1951 this is the audit
+path (tools/master_ci.sh runs it nightly and compares it with the wasm route's HEAD charmc); the tests' charmc comes
+from tests/charmc/wasm_build.py (tests/compiler.py; on macOS, or with CHARMI_HEAD_ROUTE=chain, from here)."""
 
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ def main() -> int:
                        capture_output=True, text=True, timeout=BUILD_TIMEOUT)
     sys.stdout.write(p.stdout)
     sys.stderr.write(p.stderr)
-    out = compiler.charmc_binary()
+    out = compiler.chain_binary()
     if p.returncode != 0 or not os.path.isfile(out):
         print(f"charmc-build: FAIL: the bootstrap chain exited with {p.returncode}", file=sys.stderr)
         return 1

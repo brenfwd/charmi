@@ -2,7 +2,7 @@
 # scripts/bootstrap.sh -- the self-hosting bootstrap (spec 8.6 steps 3-5;
 # phase 8z, docs/checklists/phase8z-bootstrap.md):
 #
-#   stage 1: the chain's HEAD charmc          -> charmc1 (tests/charmc/build.py)
+#   stage 1: HEAD's charmc (the wasm route)   -> charmc1 (tests/charmc/wasm_build.py, D-1951)
 #   stage 2: charmc1 builds charmc            -> OUT/stage2/charmc (+ charmc.ll)
 #   stage 3: charmc2 builds charmc            -> OUT/stage3/charmc (+ charmc.ll)
 #
@@ -18,8 +18,8 @@
 #   --out     the output directory (default build/bootstrap).
 #   --stage1  start from this charmc instead of building stage 1.
 #   --stage2-only  build stage 2 and stop (exit 0 when it built): `./ci.sh
-#             --bootstrap --affected` then compares it with the chain's HEAD
-#             charmc, which implies stage 3 (D-1479).
+#             --bootstrap --affected` then compares it with stage 1, the
+#             wasm route's HEAD charmc, which implies stage 3 (D-1479).
 #
 # Every stage runs as ${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q
 # -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --} timeout T ...
@@ -120,18 +120,17 @@ run() {
     return 0
 }
 
-# Stage 1: 8b's cached charmc-build (rebuilt only when the hash of
-# charmc/ or std/ changed), with the caller's environment (uv).
+# Stage 1: the cached charmc-build (tests/charmc/wasm_build.py: rebuilt only when
+# the hash of charmc/, std/ or the wasm seed changed), with the caller's environment (uv).
 if [ -z "$stage1" ]; then
     s1log=$out/stage1.log
-    if ! (LC_ALL=C TZ=UTC; export LC_ALL TZ; run stage1 "$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(600 * s) }')" uv run python tests/charmc/build.py) > "$s1log" 2>&1; then
+    if ! (LC_ALL=C TZ=UTC; export LC_ALL TZ; run stage1 "$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(600 * s) }')" uv run python tests/charmc/wasm_build.py) > "$s1log" 2>&1; then
         cat "$s1log" >&2
         exit 1
     fi
     cat "$s1log"
-    stage1=$(grep -oE 'build/(charmc|chain/head)/[0-9a-f]*/charmc' "$s1log" | tail -1)
+    stage1=$(sed -n 's/^\(wasm\|chain\): HEAD charmc //p' "$s1log" | tail -1)
     [ -n "$stage1" ] || { echo "bootstrap: stage 1 printed no charmc path" >&2; exit 1; }
-    stage1=$ROOT/$stage1
 fi
 [ -x "$stage1" ] || { echo "bootstrap: stage 1 compiler $stage1 is not executable" >&2; exit 2; }
 echo "stage1: $stage1" >> "$report"

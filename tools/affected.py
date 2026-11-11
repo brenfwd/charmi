@@ -43,7 +43,8 @@ UNKNOWN = ALL
 RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # The test machinery: everything.
     (("ci.sh", "tools/*", "scripts/*", "bootstrap/*", "pyproject.toml", "uv.lock", "tests/run_tests.py",
-      "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/charmc/build.py", "tests/gitrepo.py"),
+      "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/charmc/build.py", "tests/charmc/wasm_build.py",
+      "tests/gitrepo.py"),
      ALL, "the test machinery or the toolchain"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
     (("docs/bootstrap.md",), ("corpus",), "tests/unit/test_bootstrap.py reads its fenced commands"),
@@ -99,7 +100,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
 # and charmc's target, link and backend files (tools/irhash.py's TARGET_SENSITIVE: what the x86-64 IR of the smoke
 # gate's corpus cannot show).  Globs as in tools/irhash.py: `**` crosses `/`, `*` does not.
 FULL_ONLY = ("ci.sh", "tools/**", "scripts/**", "bootstrap/**", "pyproject.toml", "uv.lock", "tests/run_tests.py",
-             "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/charmc/build.py")
+             "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/charmc/build.py",
+             "tests/charmc/wasm_build.py")
 
 
 def needs_full(paths: list[str]) -> list[str]:
