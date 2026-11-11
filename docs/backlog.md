@@ -910,7 +910,8 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 ## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
 
-- **`[options]` and `std.build.option(T, "name")`** (checklist items 2, 6): typed per-build values with a default in
+- **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The flag hint's list (`LONG_FLAGS` in cli.charmi) is a hand-written copy of the parser's flags (the parser is an if-chain, not a table): [open] make the parser table-driven.  The off dependency's files are still loaded and checked (cost, not correctness): [open]; examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open] needs it as a package.
+- **[open] `[options]` and `std.build.option(T, "name")`** (checklist items 2, 6): typed per-build values with a default in
   the manifest, `--option NAME=VALUE` (spelling to decide), `error: option `max_players` is not declared in
   charmi.toml` + `= help: add it under [options]`; the build cache keys the values.  The intrinsic needs a type
   argument (`comptime T: type`), unlike `build.feature`.
