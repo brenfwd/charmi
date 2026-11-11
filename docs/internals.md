@@ -1920,7 +1920,11 @@ resolve can reject them with a helpful N009.
   `@recursive` prologue is emitted.  With `frozen_result` (a top-level
   evaluation) the function's `frozen_result` is set and the locals of its
   outermost block are recorded in `frozen_locals` (their `StorageDead`s are
-  still emitted, for L001).
+  still emitted, for L001).  It builds the `match` of only the body's own
+  `HErrWiden`s (`widen_body`: those under the body, then those the built
+  matches contain), not the program's (`widen_all`, which `lower_program`
+  keeps): one comptime body per `comptime` expression and comptime-only
+  function made that quadratic (examples/minecraft on std.wire: 3.7 GB).
 * Phase 4b (D-145, D-147, D-148): `hir.HTypeValue` / `HTypeExpr` lower to
   an opaque `Const` of type `type` (comptime code, `check_only`, only);
   `hir.HOpaque` (pre-check functions only) to a `Call` of a fresh stub whose
