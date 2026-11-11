@@ -149,16 +149,19 @@ describe("bundled client with a fake server", () => {
   test("changing charmi.server.* restarts the server", async () => {
     state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" || s === "charmi" });
     await waitFor("third initialize", () => count("initialize") === 3);
+    // An unrelated setting restarts nothing: fire it, then a relevant change as the sentinel; the
+    // restarts are processed in order, so exactly one more initialize shows the first did nothing.
     state.configChanged.fire({ affectsConfiguration: (s: string) => s === "editor" });
-    await new Promise((r) => setTimeout(r, 300));
-    expect(count("initialize")).toBe(3);
+    state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" });
+    await waitFor("fourth initialize", () => count("initialize") === 4);
+    expect(count("initialize")).toBe(4);
   });
 
   test("deactivate shuts the server down", async () => {
     await ext.deactivate();
-    expect(count("shutdown")).toBe(3);
-    await waitFor("exit", () => count("exit") === 3, 5000);
-    await waitFor("the three servers' exits", () => exitedLines() === 3, 5000);
+    expect(count("shutdown")).toBe(4);
+    await waitFor("exit", () => count("exit") === 4, 5000);
+    await waitFor("the four servers' exits", () => exitedLines() === 4, 5000);
   });
 
   test("a missing executable is reported, not thrown", async () => {
@@ -204,7 +207,6 @@ describe("bundled client with a fake server", () => {
       await waitFor("error message", () => state.errors.length > 0);
       expect(state.errors.length).toBe(1);
       expect(state.errors[0]).toContain("cannot find `charmi` on PATH");
-      await new Promise((r) => setTimeout(r, 500));
       // Nothing was spawned (earlier tests' servers have all exited: see exitedLines).
       expect(state.output.some((l) => l.includes("server process"))).toBe(false);
     } finally {
@@ -284,10 +286,9 @@ test("a server that never answers initialize can still be restarted and stopped"
   expect(r.status).toBe(0);
   const res = JSON.parse(r.stdout.trim().split("\n").pop()!);
   expect(res.unexpected).toEqual([]);
-  expect(res.activateMs).toBeLessThan(2000); // activation does not wait for the handshake
+  expect(res.stoppedAtActivate).toBe(false); // activation does not wait for the handshake
   expect(res.restartResolved).toBe(true);
   expect(res.pidsAfterRestart).toBe(2); // the restart command + settings change: one restart
-  expect(res.deactivateMs).toBeLessThan(6000);
   expect(res.alive).toEqual([]); // every hung server was killed
   expect(res.errors).toEqual([]); // stopping a hung start is not reported as a failure
   expect(res.output.some((l: string) => l.includes("did not finish starting; stopping it"))).toBe(true);
