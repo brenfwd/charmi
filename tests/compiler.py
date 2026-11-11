@@ -53,11 +53,19 @@ def build_command() -> str:
     return "uv run python tests/charmc/" + ("wasm_build.py" if route() == "wasm" else "build.py")
 
 
+def wasm_local_binary() -> str:
+    """This checkout's link to wasm_binary() (tests/charmc/wasm_build.py places it): charmc finds the std above its
+    own executable (driver.default_stdlib), so the binary the tests run lives in the checkout, whose std it then
+    uses; the shared one in wasm_head_dir() has no std beside it."""
+    ch = _chain_hash()
+    return os.path.join(ROOT, "build", "wasm-bin", ch.wasm_head_hash(ch.HEAD_LEVEL), "charmc")
+
+
 def charmc_binary() -> str:
     b = os.environ.get("CHARMC", "")
     if b:
         return b
-    return wasm_binary() if route() == "wasm" else chain_binary()
+    return wasm_local_binary() if route() == "wasm" else chain_binary()
 
 
 def command() -> list[str]:

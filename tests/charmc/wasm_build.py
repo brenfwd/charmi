@@ -7,7 +7,7 @@ bootstrap/wasm_bootstrap.sh --stop-after head: the checked-in seed's stage 1 (ca
 host's C facts and LLVM: about 10 minutes cold under bootstrap/wasm.c, nothing warm), which builds this tree's charmc
 at -O2.  The result is kept in tests/compiler.wasm_head_dir()/<scripts/chain_hash.py wasm_head_hash>/charmc, shared
 by every checkout on the host (`$CHARMI_WASM_HEAD` moves it), so a tree another checkout already built costs nothing.
-tests/compiler.py finds the same binary; `$CHARMC` overrides it.  On the chain route (macOS, or
+tests/compiler.py runs a hard link of it inside the checkout (build/wasm-bin), so that charmc finds the checkout's std; `$CHARMC` overrides it.  On the chain route (macOS, or
 CHARMI_HEAD_ROUTE=chain) this runs tests/charmc/build.py instead, the Python-rooted audit path.
 """
 
@@ -49,6 +49,25 @@ def link_bin(charmc: str) -> None:
         tmp = os.path.join(d, f".{name}.{os.getpid()}")
         os.symlink(charmc, tmp)
         os.replace(tmp, os.path.join(d, name))
+
+
+def place_local(charmc: str) -> str:
+    """compiler.wasm_local_binary(): a hard link (else a copy) of the shared binary inside this checkout, so that
+    the std charmc finds above its executable is this checkout's; older keys' links are removed."""
+    local = compiler.wasm_local_binary()
+    d = os.path.dirname(local)
+    top = os.path.dirname(d)
+    os.makedirs(d, exist_ok=True)
+    for old in os.listdir(top):
+        if os.path.join(top, old) != d:
+            shutil.rmtree(os.path.join(top, old), ignore_errors=True)
+    tmp = os.path.join(d, f".charmc.{os.getpid()}")
+    try:
+        os.link(charmc, tmp)
+    except OSError:
+        shutil.copy2(charmc, tmp)
+    os.replace(tmp, local)
+    return local
 
 
 def prune(top: str, keep: str) -> None:
@@ -102,6 +121,7 @@ def main() -> int:
                 return rc
             print(f"wasm: HEAD built in {time.monotonic() - t0:.0f} s")
             prune(top, out)
+    charmc = place_local(charmc)
     link_bin(charmc)
     print(f"wasm: HEAD charmc {charmc}")
     print(f"charmc-build: wasm: {charmc} ({time.monotonic() - t0:.1f} s)")
