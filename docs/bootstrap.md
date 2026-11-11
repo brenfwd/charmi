@@ -131,7 +131,10 @@ sh bootstrap/wasm_bootstrap.sh --runtime wasmtime   # the same with wasmtime, wh
 
 It needs a C compiler (`$CC`, default `cc`), `sh`, `gzip`, `git`, clang (`$CLANG`, default the one beside
 llvm-config) and LLVM 22's static libraries (`$LLVM_CONFIG`).  Run it in a memory-capped scope (CLAUDE.md): stage 0
-takes about 3 GB.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
+takes about 3 GB.  The seed's linear memory must stay inside wasm32's 4 GiB: a seed of charmc after D-1964 compiles
+itself in 2,831 MiB of it (576 MiB of stack), one of 1c6d0a11..ab1036a1 in up to 3,627 MiB (before D-1964 the
+seed could not be refreshed past 1c6d0a11).  `CHARMI_MEM_STATS=1` (`--env` for the interpreter) shows the
+allocator's peak per stage.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
 
 1. `gzip -dc bootstrap/charmc.wasm.gz` and check its sha256 against `bootstrap/charmc.wasm.txt`.
 2. Measure the host's C facts the seed cannot ask a preprocessor for (`errno`, the `addchdir` file action,

@@ -89,8 +89,10 @@ def llvm_printed_attrs_ok(ir_text: str) -> bool:
 # Tests: CLI
 
 
-def run_cli(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
+def run_cli(args: list[str], cwd: str | None = None,
+            extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
+    env.update(extra_env or {})
     env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(compiler.command() + args, cwd=cwd or ROOT,
                           capture_output=True, text=True, timeout=120, env=env)
@@ -194,6 +196,50 @@ class SmokeTests(CodegenTestCase):
             self.assertIn("error[D002]", proc.stderr)
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "aarch64-unknown-linux-gnu"', f.read())
+
+
+class MemoryTests(CodegenTestCase):
+    """D-1964: the front end's data is freed once the CIR is made, and `--emit-llvm-raw` with
+    `--stop-after=irbuild` writes the IR as it is made; neither changes what charmc produces."""
+
+    def test_spilled_ir_is_the_whole_ir(self):
+        whole = os.path.join(self.tmp, "whole.ll")
+        spilled = os.path.join(self.tmp, "spilled.ll")
+        proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "hello"),
+                        "--emit-llvm-raw=" + whole])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "unused"),
+                        "--emit-llvm-raw=" + spilled, "--stop-after=irbuild"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(whole, "rb") as a, open(spilled, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_spilled_ir_unwritable_path_is_d001(self):
+        bad = os.path.join(self.tmp, "no-such-dir", "x.ll")
+        proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "unused"),
+                        "--emit-llvm-raw=" + bad, "--stop-after=irbuild", "--error-format=short"])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("error[D001]: cannot write `" + bad + "`", proc.stderr)
+
+    def test_tests_and_no_main_after_the_front_end_is_freed(self):
+        # `collect_tests` reads the HIR's tests and T013 the syntax trees after lowering.
+        src = os.path.join(self.tmp, "t.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write('test "one" {\n}\n\ntest "two" {\n}\n')
+        proc = run_cli(["test", src])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 passed", proc.stdout + proc.stderr)
+        proc = run_cli(["build", src, "-o", os.path.join(self.tmp, "t"), "--error-format=short"])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("error[T013]", proc.stderr)
+
+    def test_mem_stats_lines(self):
+        # No build cache: a hit replays the compile and runs no stage.
+        proc = run_cli(["check", "tests/run/hello.charmi"],
+                       extra_env={"CHARMI_MEM_STATS": "1", "CHARMI_NO_CACHE": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertRegex(proc.stderr, r"charmc mem: sema live \d+ MiB, peak \d+ MiB\n")
+
 
 if __name__ == "__main__":
     unittest.main()

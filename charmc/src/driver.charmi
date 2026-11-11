@@ -36,6 +36,7 @@ import inputs
 import lexer
 import lexer.TokenArena
 import linearity
+import llvmir
 import lower
 import parser
 import phases
@@ -59,6 +60,7 @@ import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
 import std.str.String
+import std.str.fmt_u64
 import std.str.utf8
 import std.testing
 import sys
@@ -1209,6 +1211,10 @@ pub fn compile_file_stages(
         }
     }
     if not run_stage(env, "lower", path, opts, res, ds)? { return Ok(false) }
+    // The CIR checkers and the back end read the CIR: free the front end's data before them,
+    // unless a check-only compile (the language server) keeps it, or T013 will read the syntax
+    // trees (D-1964).
+    if not opts.check_only and not lacks_main(opts, res) { release_front_end(res, ds) }
     check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
@@ -1378,10 +1384,11 @@ pub fn finish_backend(
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    if opts.output.is_some() and res.cprog.is_some() and program_entry(res).is_none() {
+    if lacks_main(opts, res) {
         if not report_no_main(res, ds)? { return Err(Abort.TooManyErrors) }
         return Ok(false)
     }
+    release_front_end(res, ds)
     if not run_stage(env, "codegen", path, opts, res, ds)? { return Ok(false) }
     if opts.stop_after == 1 {
         res.ok = ds.error_count() == 0
@@ -1398,6 +1405,30 @@ pub fn finish_backend(
     }
     res.ok = true
     Ok(true)
+}
+
+/// An executable is asked for and the program has no entry point (T013, `report_no_main`).
+fn lacks_main(opts: &Options, res: &Result) bool {
+    opts.output.is_some() and res.cprog.is_some() and program_entry(res).is_none()
+}
+
+/// Frees what only the front end reads -- the syntax trees, the tokens and the HIR's bodies --
+/// once the CIR is made: the CIR checkers and code generation read the CIR, the types and the
+/// comptime values, so the front end's data, the checkers' scratch and the LLVM module are never
+/// alive together (D-1964).  What a later step reads stays: the HIR's tests (`collect_tests`) and
+/// embedded files (`build_inputs`), the module graph.  `report_no_main`, the last reader of the
+/// syntax trees, runs before this.  Done after `lower` (`compile_file_stages`), else before
+/// `codegen` (`finish_backend`: `--variants`, whose front end is check-only); freeing twice is a
+/// no-op.  Then `Cir.make_check_room`.
+fn release_front_end(res: &mut Result, ds: &Diagnostics) void {
+    let alloc = ds.alloc()
+    mem.replace(Ast, &mut res.ast, Ast.init(alloc)).deinit()
+    mem.replace(TokenArena, &mut res.tk, TokenArena.init(alloc)).deinit()
+    match &mut res.sema {
+        Some(sp) => sp.release_hir_bodies(),
+        None => {},
+    }
+    res.cir.make_check_room(alloc)
 }
 
 /// The program's entry point: the test runner `charmi:test_main` of a
@@ -1428,6 +1459,7 @@ pub fn run_stage(
     if res.phases.is_some() { phase_begin(env, res, name)? }
     // `CompileError`: the stage reported its errors and stopped.
     let r = do_stage(env, name, path, opts, res, ds)
+    mem_stats_line(env, name)
     // The files this stage parsed count as `stage_parse` (D-2010: the modules
     // an import reaches are parsed during `resolve`).
     match &mut res.phases {
@@ -1542,6 +1574,31 @@ fn phase_begin(env: &Env, res: &mut Result, name: []u8) Abort!void {
         None => {},
     }
     Ok()
+}
+
+/// `CHARMI_MEM_STATS` (any value): after each stage, a line on stderr with the process
+/// allocator's live and peak bytes, `charmc mem: STAGE live N MiB, peak N MiB` (D-1964).
+fn mem_stats_line(env: &Env, stage: []u8) void {
+    if env.vars().get("CHARMI_MEM_STATS").is_none() { return }
+    let st = env.alloc_stats()
+    var line = List(u8).init(heap.page())
+    let ok = line.extend_from_slice("charmc mem: ").is_ok() and
+        line.extend_from_slice(stage).is_ok() and
+        push_mib(&mut line, " live ", st.live_bytes) and
+        push_mib(&mut line, " MiB, peak ", st.peak_bytes) and
+        line.extend_from_slice(" MiB\n").is_ok()
+    if ok {
+        var e = env.stderr()
+        let _ = e.write_all(line.as_slice())
+    }
+    line.deinit()
+}
+
+// `label` and `bytes` in MiB onto `line`; false when out of memory.
+fn push_mib(line: &mut List(u8), label: []u8, bytes: usize) bool {
+    var buf: [20]u8 = [0u8] ** 20
+    let n = fmt_u64(&mut buf, (bytes >> 20) as u64)
+    line.extend_from_slice(label).is_ok() and line.extend_from_slice(n).is_ok()
 }
 
 /// I001 for a failure of charmc inside stage `stage`.
@@ -3341,23 +3398,35 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     var missing = List(u8).init(alloc)
     defer missing.deinit()
     res.ir.clear()
-    let r = match &mut res.sema {
-        Some(sp) => {
-            let (tsm, vsm) = sp.types_vals()
-            codegen.generate(
-                &mut res.cir,
-                tsm,
-                vsm,
-                p,
-                cg,
-                triple.as_slice(),
-                layout.as_slice(),
-                ds,
-                &mut res.ir,
-                &mut missing,
-            )
-        },
-        None => Err(Abort.Internal),
+    // `--emit-llvm-raw` with `--stop-after=irbuild` (the wasm seed's stage 0) writes the text as it
+    // is made (D-1964).
+    let raw_only: ?[]u8 = if opts.stop_after == 1 and not deferred {
+        opts.emit_llvm_raw_path
+    } else {
+        None
+    }
+    let r = match raw_only {
+        Some(rp) => generate_spilled(
+            env,
+            res,
+            p,
+            cg,
+            triple.as_slice(),
+            layout.as_slice(),
+            ds,
+            &mut missing,
+            rp,
+        ),
+        None => generate_ir(
+            res,
+            p,
+            cg,
+            triple.as_slice(),
+            layout.as_slice(),
+            ds,
+            &mut missing,
+            None,
+        ),
     }
     triple.deinit()
     layout.deinit()
@@ -3383,15 +3452,10 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     errdefer libs.deinit()
     for t in res.cir.name_list(p.link_libs) { word(&mut libs, res.cir.bytes(t))? }
     mem.replace(&mut res.libs, libs).deinit()
-    if opts.emit_llvm_raw_path is Some(rp) and
+    if raw_only.is_none() and
+        opts.emit_llvm_raw_path is Some(rp) and
         env.fs().write_file(rp, res.ir.as_slice()) is Err(e) {
-        let m = ds.mark()
-        ds.push("cannot write `")?
-        ds.push(rp)?
-        ds.push("`: ")?
-        push_io_error(ds, e)?
-        let msg = ds.since(m)
-        let _ = ds.error("D001", msg, None, diagnostics.EMPTY)?
+        cannot_write(ds, rp, e)?
         return Ok(false)
     }
     if opts.stop_after == 1 { return Ok(true) }
@@ -3443,6 +3507,78 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         return write_object(env, res.ir_out.as_slice(), lp, ds)
     }
     Ok(true)
+}
+
+// `codegen.generate` of the checked program into `res.ir` (or through it into `spill`'s file).
+fn generate_ir(
+    res: &mut Result,
+    p: cir.Program,
+    cg: codegen.Options,
+    triple: []u8,
+    layout: []u8,
+    ds: &Diagnostics,
+    missing: &mut List(u8),
+    spill: ?&mut llvmir.Spill,
+) Abort!void {
+    match &mut res.sema {
+        Some(sp) => {
+            let (tsm, vsm) = sp.types_vals()
+            codegen.generate(
+                &mut res.cir,
+                tsm,
+                vsm,
+                p,
+                cg,
+                triple,
+                layout,
+                ds,
+                &mut res.ir,
+                spill,
+                missing,
+            )
+        },
+        None => Err(Abort.Internal),
+    }
+}
+
+// `generate_ir` with the text written to `path` a megabyte at a time: the module's text is never
+// whole in memory, about a quarter of the peak of the wasm seed's stage 0 (D-1964).  D001 when
+// `path` cannot be written.
+fn generate_spilled(
+    env: &Env,
+    res: &mut Result,
+    p: cir.Program,
+    cg: codegen.Options,
+    triple: []u8,
+    layout: []u8,
+    ds: &mut Diagnostics,
+    missing: &mut List(u8),
+    path: []u8,
+) Abort!void {
+    let f = match File.create(env.fs(), path) {
+        Ok(f) => f,
+        Err(e) => return cannot_write(ds, path, e),
+    }
+    var spill = llvmir.Spill.init(f)
+    let r = generate_ir(res, p, cg, triple, layout, ds, missing, Some(&mut spill))
+    let done = spill.finish()
+    r?
+    match done {
+        Ok(_) => Ok(),
+        Err(e) => cannot_write(ds, path, e),
+    }
+}
+
+// D001 `cannot write `PATH`: ...`; `CompileError`.
+fn cannot_write(ds: &mut Diagnostics, path: []u8, e: IoError) Abort!void {
+    let m = ds.mark()
+    ds.push("cannot write `")?
+    ds.push(path)?
+    ds.push("`: ")?
+    push_io_error(ds, e)?
+    let msg = ds.since(m)
+    let _ = ds.error("D001", msg, None, diagnostics.EMPTY)?
+    Err(Abort.CompileError)
 }
 
 fn add(l: &mut List(u8), a: []u8, b: []u8) Abort!bool {
