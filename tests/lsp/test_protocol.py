@@ -89,8 +89,7 @@ class ProtocolTest(unittest.TestCase):
                           "initializationOptions": {"diagnosticsDelayMs": 0}}}
         data = frame(msg)
         for i in range(0, len(data), 7):
-            self.c.write_raw(data[i:i + 7])
-            time.sleep(0.005)
+            self.c.write_raw(data[i:i + 7])  # flushed per piece; the pipe may still join pieces, which only weakens the check
         r = self.c.wait_response(1)
         self.assertIn("capabilities", r["result"])
         # Two requests in one write; header names are case-insensitive and

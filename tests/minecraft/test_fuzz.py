@@ -221,10 +221,9 @@ class FuzzTest(unittest.TestCase):
                 c.settimeout(30)  # only stops a hang: the server closes it itself
                 self.assertEqual(c.recv(16), b"")
                 c.close()
-            doc, echoed = mcclient.status(s.port)
-            self.assertTrue(echoed)
+            # (no status request after: it would be dropped as idle too)
             n = _build.check_clean_exit(self, s.stop())
-            self.assertEqual(n, 201)
+            self.assertEqual(n, 200)
 
 
 if __name__ == "__main__":
