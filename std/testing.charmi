@@ -586,6 +586,38 @@ fn render(comptime T: type, x: &T, out: &mut Text) void {
             return
         }
     }
+    comptime if T.kind_of == .Enum {
+        comptime if fuzz_is_option(T) {
+            match *x {
+                Some(v) => {
+                    out.push_all("Some(")
+                    render(T.variants[0].payload, &v, out)
+                    out.push(41)
+                },
+                None => out.push_all("None"),
+            }
+            return
+        }
+    }
+    comptime if T.kind_of == .Struct {
+        comptime if not T.linear {
+            out.push_all(T.name)
+            out.push_all(" { ")
+            var first = true
+            comptime for f in T.fields {
+                if not first {
+                    out.push_all(", ")
+                }
+                first = false
+                out.push_all(f.name)
+                out.push_all(": ")
+                let fv = @field(*x, f.name)
+                render(f.ty, &fv, out)
+            }
+            out.push_all(" }")
+            return
+        }
+    }
     out.push(60)
     out.push_all(T.name)
     out.push(62)
@@ -1106,6 +1138,12 @@ const FuzzState = struct {
 
     // The next random choice: replayed from the stream (0 past its end) or drawn and recorded.
     fn draw(self: &mut FuzzState) u64 {
+        self.draw_biased(0, 0, false)
+    }
+
+    // `draw` for an integer: a fresh draw is 0, 1, -1, `mx` or `mn` (the bits of the type's largest
+    // and smallest value) one time in 8 each, else random.  A replayed draw is what the stream says.
+    fn draw_biased(self: &mut FuzzState, mx: u64, mn: u64, biased: bool) u64 {
         let i = self.pos
         self.pos = i +% 1
         if self.replay {
@@ -1114,7 +1152,15 @@ const FuzzState = struct {
             }
             return 0
         }
-        let v = self.rng.next()
+        var v = self.rng.next()
+        if biased {
+            let k = v % 8
+            if k == 0 { v = 0 }
+            if k == 1 { v = 1 }
+            if k == 2 { v = 18446744073709551615 }
+            if k == 3 { v = mx }
+            if k == 4 { v = mn }
+        }
         if i < 2048 {
             self.draws[i] = v
             self.len = i +% 1
@@ -1241,20 +1287,16 @@ fn fuzz_gen(comptime T: type, st: *mut FuzzState) T {
 }
 
 fn fuzz_int(comptime T: type, st: *mut FuzzState) T {
-    // One draw: its low 4 bits pick a boundary value (0 first, so a draw of 0 is 0), else the
-    // other bits are the value.
-    let d = fz(st).draw()
-    let k = d % 16
-    if k == 0 { return 0 }
-    if k == 1 { return 1 }
-    if k == 2 { return T.MAX }
-    if k == 3 { return T.MIN }
-    if k == 4 { return (0 as T) -% 1 }
-    comptime if T.BITS > 60 {
+    comptime if T.BITS > 64 {
+        let hi = fz(st).draw()
         let lo = fz(st).draw()
-        return (((d as u128) << 64) | (lo as u128)).truncate(T)
+        return (((hi as u128) << 64) | (lo as u128)).truncate(T)
+    } else {
+        // One draw, the value's low bits: shrinking the draw shrinks the value.
+        let mx = (T.MAX as i128).truncate(u64)
+        let mn = (T.MIN as i128).truncate(u64)
+        return fz(st).draw_biased(mx, mn, true).truncate(T)
     }
-    (d >> 4).truncate(T)
 }
 
 fn fuzz_float(comptime T: type, st: *mut FuzzState) T {
@@ -1266,27 +1308,36 @@ fn fuzz_float(comptime T: type, st: *mut FuzzState) T {
     if k == 4 { return T.INF }
     if k == 5 { return -T.INF }
     if k == 6 { return T.MAX }
-    let unit = ((fz(st).draw() >> 11) as f64) / 9007199254740992.0
-    let scale = if k < 12 { 1000.0 } else { 1000000000000.0 }
+    let d = fz(st).draw()
     let neg = fz(st).draw() % 2 == 1
-    let v = unit * scale
-    (if neg { -v } else { v }) as T
+    comptime if T.size == 4 {
+        let u = ((d >> 48).truncate(u16) as f32) / 65536.0
+        let v = if k < 12 { u * 1000.0 } else { u * 1000000000.0 }
+        return if neg { -v } else { v }
+    } else {
+        let unit = ((d.truncate(u32) as f64) + ((d >> 43).truncate(u32) as f64) * 4294967296.0) / 9007199254740992.0
+        let v = if k < 12 { unit * 1000.0 } else { unit * 1000000000000.0 }
+        return if neg { -v } else { v }
+    }
 }
 
 fn fuzz_plain(comptime T: type, st: *mut FuzzState) T {
     let n = T.variants.len as u64
     let i = fz(st).draw() % n
     comptime if T.size == 1 {
+        var tag: u8 = i.truncate(u8)
         // SAFETY: a payload-free enum is its tag alone, the variant's index in 1 byte (see
-        // `tag_of`); `i < n` names a variant.
-        return unsafe { @bit_cast(T, i.truncate(u8)) }
+        // `tag_of`); `i < n` names a variant, and `tag` is a live byte of the size and alignment of `T`.
+        return unsafe { *@bit_cast(*T, &mut tag as *mut u8) }
     }
     comptime if T.size == 2 {
+        var tag: u16 = i.truncate(u16)
         // SAFETY: as above, in 2 bytes.
-        return unsafe { @bit_cast(T, i.truncate(u16)) }
+        return unsafe { *@bit_cast(*T, &mut tag as *mut u16) }
     }
+    var tag: u32 = i.truncate(u32)
     // SAFETY: as above, in 4 bytes.
-    unsafe { @bit_cast(T, i.truncate(u32)) }
+    unsafe { *@bit_cast(*T, &mut tag as *mut u32) }
 }
 
 fn fuzz_option(comptime T: type, st: *mut FuzzState) T {
