@@ -335,6 +335,7 @@ class RulesTest(unittest.TestCase):
         with _build.Server("--keepalive-ms", "2000") as s:
             p = join(s.port, "Sleepy")
             p.keep_alive = False
+            p.c.sock.settimeout(60)  # the kick comes after 6 s; the client's 5 s read bound would end first
             with self.assertRaises(Disconnected) as cm:
                 p.until("never", timeout=60)
             self.assertEqual(cm.exception.reason, "Timed out")
