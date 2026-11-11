@@ -151,7 +151,8 @@ Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fie
   medium cost.  charmc: CONVENTIONS.md bans slices and references in any struct a `&mut` method receives, so all text is
   `Text` pool ids (1,873 uses) and argv is `Arg { i, from, to }`; probe: a `Lexer { src: []u8 }` with `bump(self: &mut
   Self, name: []u8)` keeps the argument's owner borrowed (B002 / L008).  Combined rank 9 (up).
-- ergonomics #7 (§3.7, medium), **disjoint-field method receivers / partial `self` borrows**
+- ergonomics #7 (§3.7), **CLOSED, no-go (D-1740, the user, 2026-11-11): use the sub-struct pattern (docs/idioms.md L4;
+  tick.charmi `Outbox`).**  Original entry: **disjoint-field method receivers / partial `self` borrows**
   (`self: &mut Self.{out, stats}`), so a method can hold `&mut self.players[i]` while calling one that touches only
   `self.out`.  Evidence: tick.charmi re-looks players up 26 times, 5 copy-a-tuple-to-end-the-borrow blocks,
   `to_viewers` allocates a temporary list per broadcast.  Borrow checker + signature syntax; high cost (splitting
