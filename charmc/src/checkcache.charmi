@@ -25,7 +25,9 @@
 // little-endian) and the payload.  The key holds the whole input of the
 // checker, so a record is valid for any program the same compiler checks;
 // the pack's key only says which pack to read.  A corrupt pack is a miss
-// (its sha256); a record that does not parse ends the pack.
+// (its sha256); a record that does not parse ends the pack.  Records the
+// compile did not use are carried over while the pack stays under twice
+// the size of the used ones (`close`).
 //
 // `CHARMI_CHECK_VERIFY=1` runs the checker on a hit too and reports an
 // I001 naming the function if what it did differs from the record.
@@ -58,6 +60,9 @@ const KEY_LEN: usize = 64
 
 /// A record's payload length: 4 bytes, little-endian.
 const LEN_BYTES: usize = 4
+
+/// A pack keeps unused records up to this many times the size of the used ones.
+const CARRY_FACTOR: usize = 2
 
 /// The hex digits of a key that index `Session.old` / `Session.kept`.
 const INDEX_DIGITS: usize = 16
@@ -144,10 +149,32 @@ pub const Session = linear struct {
         mem.replace(TypeDigests, &mut self.digests, TypeDigests.init(alloc)).deinit()
     }
 
-    /// Writes the pack (when on) and frees the session.
+    /// Writes the pack (when on) and frees the session.  The records of the
+    /// pack read that this compile did not use are kept too while the pack
+    /// stays within CARRY_FACTOR times what it used, so an edit that is
+    /// undone finds its functions again.
     pub fn close(self: Self, env: &Env) void {
-        if self.on { let _ = buildcache.store(env, NS, self.pack_key.as_slice(), self.out.as_slice()) }
-        self.deinit()
+        var s = self
+        if s.on {
+            let _ = s.carry_over()
+            let _ = buildcache.store(env, NS, s.pack_key.as_slice(), s.out.as_slice())
+        }
+        s.deinit()
+    }
+
+    fn carry_over(self: &mut Self) Abort!void {
+        let limit = self.out.len() *% CARRY_FACTOR
+        let b = self.blob.as_slice()
+        if not mem.starts_with(u8, b, RECORD_MAGIC) { return Ok() }
+        var at = RECORD_MAGIC.len
+        while at < b.len and self.out.len() < limit {
+            let len = record_payload_len(b, at) ?? return Ok()
+            let key = b.slice(at, at +% KEY_LEN) ?? return Ok()
+            let start = at +% KEY_LEN +% LEN_BYTES
+            put_record(&mut self.out, &mut self.kept, key, b.slice(start, start +% len) ?? return Ok())?
+            at = start +% len
+        }
+        Ok()
     }
 
     pub fn deinit(self: Self) void {
@@ -278,15 +305,18 @@ pub fn keep(
     Ok()
 }
 
-fn add_record(s: &mut Session, key: []u8, payload: []u8) Abort!void {
+fn add_record(s: &mut Session, key: []u8, payload: []u8) Abort!void { put_record(&mut s.out, &mut s.kept, key, payload) }
+
+/// Appends a record to pack `out` (indexed by `kept`) unless its key is there.
+fn put_record(out: &mut List(u8), kept: &mut Map(u64, u32), key: []u8, payload: []u8) Abort!void {
     let ix = key_index(key) ?? return Ok()
-    if s.kept.get(&ix).is_some() { return Ok() }
-    let at = u32.try_from(s.out.len()) ?? return Err(Abort.Internal)
+    if kept.get(&ix).is_some() { return Ok() }
+    let at = u32.try_from(out.len()) ?? return Err(Abort.Internal)
     let n = u32.try_from(payload.len) ?? return Ok()
-    s.out.extend_from_slice(key)?
-    put_u32s(&mut s.out, &[n])?
-    s.out.extend_from_slice(payload)?
-    let _ = s.kept.insert(ix, at)?
+    out.extend_from_slice(key)?
+    put_u32s(out, &[n])?
+    out.extend_from_slice(payload)?
+    let _ = kept.insert(ix, at)?
     Ok()
 }
 

@@ -16,6 +16,17 @@ when the function's checker input changes:
 * every field of the type records the key walks (types.charmi's linear structs) is keyed or named as
   not read in checkkey.charmi's module comment.
 
+The `check` cache (part C2, checkcache.charmi) stores what each checker did to a function under its
+key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and read the counters
+`check_hits` / `check_misses` of `CHARMI_PHASE_TIMES`:
+
+* a second compile of the same program replays every function; an edit misses exactly the functions
+  whose keys changed;
+* what a hit replays (linearity's errdefer rewrite, ranges' proven flags) gives the same IR as a check
+  (`--emit-llvm` with `CHARMI_CACHE_ONLY=check` against `CHARMI_NO_CACHE=1`);
+* `CHARMI_CHECK_VERIFY=1` checks every hit again and agrees; a corrupt pack is a miss;
+* a function whose check reported anything is not stored: its report comes back on every compile.
+
     CHARMC=build/dev/charmc uv run python -m unittest tests.charmc.test_checkkey
 """
 
@@ -26,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import json
 import tempfile
 import unittest
 
@@ -313,6 +325,132 @@ class FingerprintTests(unittest.TestCase):
         self.assertTrue(eql <= changed, "std.mem.eql kept its key")
         for name in USER:
             self.assertFalse({sym for (_, sym) in before.user(name)} & changed, name)
+
+
+class Cached:
+    """One compile with the cache on: exit status, stderr and the `check_*` counters."""
+
+    def __init__(self, rc: int, err: str, counters: dict[str, int]) -> None:
+        self.rc = rc
+        self.err = err
+        self.hits = counters.get("check_hits", 0)
+        self.misses = counters.get("check_misses", 0)
+
+
+class CacheLab(Lab):
+    def __init__(self, test: unittest.TestCase, files: dict[str, str] | None = None) -> None:
+        super().__init__(test, files)
+        self.xdg = os.path.join(self.dir, "xdg")
+        self.runs = 0
+
+    def run(self, args: list[str], cache: bool = True, extra: dict[str, str] | None = None) -> Cached:
+        self.runs += 1
+        times = os.path.join(self.dir, f"times-{self.runs}.jsonl")
+        env = dict(os.environ, XDG_CACHE_HOME=self.xdg, CHARMI_STDLIB=self.std, CHARMI_PHASE_TIMES=times,
+                   CHARMI_CACHE_ONLY="check")
+        for var in ("CHARMI_NO_CACHE", "CHARMI_CHECK_VERIFY", "CHARMI_CHECK_KEYS"):
+            env.pop(var, None)
+        if not cache:
+            env["CHARMI_NO_CACHE"] = "1"
+        env.update(extra or {})
+        r = subprocess.run(_compiler.command() + args, cwd=self.dir, env=env, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        counters: dict[str, int] = {}
+        if os.path.exists(times):
+            with open(times) as f:
+                counters = json.loads(f.read().strip().split("\n")[-1]).get("counters", {})
+        return Cached(r.returncode, r.stderr, counters)
+
+    def check(self, **kw) -> Cached:
+        return self.run(["check", "main.charmi", "--error-format=short"], **kw)
+
+    def packs(self) -> list[str]:
+        top = os.path.join(self.xdg, "charmc", "check")
+        return [os.path.join(d, n) for d, _, names in os.walk(top) for n in names if n.endswith(".entry")]
+
+
+class CacheTests(unittest.TestCase):
+    def test_second_compile_replays_every_function(self) -> None:
+        lab = CacheLab(self)
+        first = lab.check()
+        self.assertEqual(first.rc, 0, first.err)
+        self.assertEqual(first.hits, 0)
+        self.assertGreater(first.misses, 3 * len(USER))
+        self.assertEqual(len(lab.packs()), 1)
+        second = lab.check()
+        self.assertEqual((second.rc, second.err), (0, first.err))
+        self.assertEqual((second.hits, second.misses), (first.misses, 0))
+
+    def test_an_edit_misses_exactly_the_changed_keys(self) -> None:
+        lab = CacheLab(self)
+        lab.check()
+        before = lab.keys()
+        lab.write({"util.charmi": UTIL.replace("x *% 2", "x *% 5")})
+        changed = len([1 for (chk, sym), key in lab.keys().keys.items() if before.keys.get((chk, sym)) != key])
+        self.assertEqual(changed, 3)
+        warm = lab.check()
+        self.assertEqual(warm.rc, 0, warm.err)
+        self.assertEqual(warm.misses, changed)
+        self.assertGreater(warm.hits, 0)
+        # Undone: the edit's records were kept beside the new ones, the original ones carried over.
+        lab.write({"util.charmi": UTIL})
+        self.assertEqual(lab.check().misses, 0)
+
+    def test_replayed_rewrites_give_the_same_ir(self) -> None:
+        # errdefer markers (linearity's rewrite) and proven index / arithmetic operations (ranges' flags).
+        for rel in ("tests/run/errdefer_exits.charmi", "tests/run/for_ranges.charmi", "examples/12_closures.charmi"):
+            lab = CacheLab(self, {})
+            shutil.copy(os.path.join(ROOT, rel), os.path.join(lab.dir, "main.charmi"))
+
+            def ir(name: str, **kw) -> tuple[Cached, str]:
+                out = os.path.join(lab.dir, name)
+                r = lab.run(["build", "main.charmi", "-o", out, "--emit-llvm=" + out + ".ll"], **kw)
+                with open(out + ".ll") as f:
+                    return r, f.read()
+            cold, cold_ir = ir("cold")
+            warm, warm_ir = ir("warm")
+            off, off_ir = ir("off", cache=False)
+            self.assertEqual(cold.rc, 0, rel + cold.err)
+            self.assertGreater(warm.hits, 0, rel)
+            self.assertEqual(warm.misses, 0, rel)
+            self.assertEqual(warm_ir, off_ir, rel)
+            self.assertEqual(cold_ir, off_ir, rel)
+
+    def test_verify_agrees_with_every_hit(self) -> None:
+        lab = CacheLab(self)
+        lab.check()
+        v = lab.check(extra={"CHARMI_CHECK_VERIFY": "1"})
+        self.assertEqual(v.rc, 0, v.err)
+        self.assertNotIn("I001", v.err)
+        self.assertEqual(v.hits, 0)
+
+    def test_a_corrupt_pack_is_a_miss(self) -> None:
+        lab = CacheLab(self)
+        first = lab.check()
+        [pack] = lab.packs()
+        with open(pack, "r+b") as f:
+            f.seek(-10, os.SEEK_END)
+            f.write(b"\xff" * 4)
+        again = lab.check()
+        self.assertEqual((again.rc, again.hits, again.misses), (0, 0, first.misses))
+
+    def test_a_reported_check_is_not_stored(self) -> None:
+        # `value` leaks a linear value: L001 on every compile, the other functions replayed.
+        res = RES.replace("pub const R = struct", "pub const R = linear struct").replace(
+            "pub fn value(r: &R) i32 { r.v }",
+            "pub fn value(r: &R) i32 { r.v }\n\npub fn drop(r: R) void { let R { v: _ } = r }\n\n"
+            "pub fn leak() i32 {\n    let r = make()\n    1\n}\n")
+        prog = MAIN.replace("    report(", "    res.drop(r)\n    let _ = res.leak()\n    report(").replace(
+            "res.value(&r))", "0)")
+        prog = prog.replace("    let r = res.make()\n", "    let r = res.make()\n    let _ = res.value(&r)\n")
+        lab = CacheLab(self, {"main.charmi": prog, "util.charmi": UTIL, "res.charmi": res})
+        first = lab.check()
+        self.assertEqual(first.rc, 1)
+        self.assertIn("L001", first.err)
+        second = lab.check()
+        self.assertEqual((second.rc, second.err), (first.rc, first.err))
+        self.assertGreater(second.hits, 0)
+        self.assertGreaterEqual(second.misses, 1)
 
 
 # Struct name -> the checkkey function that keys it.
