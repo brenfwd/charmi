@@ -1,0 +1,1499 @@
+// docgen: `charmi doc`, the package's and std's documentation as a static
+// HTML site in target/doc (phase 12k, D-2082).
+//
+// Syntax level, like Go's doc: each module is parsed (no type checking, so a
+// package that does not compile yet still gets its docs), and every public
+// item is shown with its signature as written, its `///` comment rendered as
+// Markdown (docmd) and a link to its source line.  A module's doc is the
+// file's leading `//` comment block (Go's package comment).  Members of a
+// type -- public fields, variants, public methods and constants -- are listed
+// under it, also for a type a `fn ... type` returns (std's `List(T)`).
+//
+// The site: `index.html` (the modules), `m/<module>.html` per module,
+// `src/<module>.html` per source file (line anchors `#L12`), `style.css`,
+// `search.js` and `search-index.js` (a script, so search works from
+// `file://` with no server).  The output is a pure function of the sources:
+// sorted, no timestamps, no network.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import docmd
+import doctest
+import driver
+import lexer.TokenArena
+import manifest_edit
+import project
+import std.collections.List
+import std.heap
+import std.mem
+import std.process.Command
+import std.testing
+import testrun
+
+pub const DOC_USAGE: []u8 =
+    \\usage: charmi doc [std|DIR] [--open] [-o DIR] [--stdlib DIR]
+    \\
+    \\  Writes the documentation of the package around the current directory
+    \\  (or of the package in DIR) and of the standard library as HTML into the
+    \\  package's target/doc/; `charmi doc std` documents the standard library
+    \\  alone (into ./target/doc).  Every public item is shown with its
+    \\  signature as written and its `///` comment as Markdown; a module's doc
+    \\  is the file's leading `//` comment.  No configuration, no network.
+    \\
+    \\  --open         open target/doc/index.html in the browser afterwards
+    \\                 ($BROWSER, else xdg-open or open)
+    \\  -o DIR         write the site into DIR instead
+    \\  --stdlib DIR   the standard library to document (default: charmi's own)
+    \\
+    \\  Doc examples -- ```charmi (or bare ```) blocks in `///` comments -- are
+    \\  compiled and run by `charmi test`, each as a test named
+    \\  `doc: NAME (line N)`; write ```text for a block that is shown only.
+    \\
+
+// --- the site's model ---
+
+// A range of `Site.pool`.
+const R = struct {
+    a: u32,
+    b: u32,
+}
+
+const NO_PARENT: u32 = 4294967295
+
+// Item kinds (KIND_WORDS names them).
+const K_FN: u8 = 0
+const K_CONST: u8 = 1
+const K_TYPE: u8 = 2
+const K_MACRO: u8 = 3
+const K_IMPORT: u8 = 4
+const K_FIELD: u8 = 5
+const K_VARIANT: u8 = 6
+const KIND_WORDS: [7][]u8 = ["fn", "const", "type", "macro", "import", "field", "variant"]
+
+fn kind_word(k: u8) []u8 {
+    match KIND_WORDS.get(k as usize) {
+        Some(w) => *w,
+        None => "item",
+    }
+}
+
+const Module = struct {
+    /// `geo.point`, `std.mem`.
+    name: R,
+    /// The file's path as given (for messages).
+    path: R,
+    file: u32,
+    is_std: bool,
+    /// The leading `//` comment's text.
+    doc: R,
+    first: u32,
+    end: u32,
+}
+
+const Item = struct {
+    module: u32,
+    parent: u32,
+    kind: u8,
+    name: R,
+    /// The id on the module page: `name`, or `Type.member`.
+    anchor: R,
+    sig: R,
+    doc: R,
+    line: u32,
+}
+
+/// Everything `charmi doc` read, in one byte pool; the pool is complete
+/// before any page is rendered, so views of it stay valid.
+const Site = linear struct {
+    pool: List(u8),
+    mods: List(Module),
+    items: List(Item),
+    warnings: u32,
+
+    fn deinit(self: Self) void {
+        let Site { pool, mods, items, warnings: _ } = self
+        pool.deinit()
+        mods.deinit()
+        items.deinit()
+    }
+
+    fn get(self: &Self, r: R) []u8 { self.pool.as_slice().slice(r.a as usize, r.b as usize) ?? "" }
+
+    fn mark(self: &Self) u32 { self.pool.len().truncate(u32) }
+
+    fn since(self: &Self, a: u32) R { R { a: a, b: self.mark() } }
+
+    fn put(self: &mut Self, s: []u8) Abort!R {
+        let a = self.mark()
+        self.pool.extend_from_slice(s)?
+        Ok(self.since(a))
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn sub(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+fn is_ident(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+fn rstrip(s: []u8) []u8 {
+    var hi = s.len
+    while hi > 0 and (byte(s, hi -% 1) == 32 or byte(s, hi -% 1) == 10 or byte(s, hi -% 1) == 9 or
+        byte(s, hi -% 1) == 13) {
+        hi = hi -% 1
+    }
+    sub(s, 0, hi)
+}
+
+// --- reading the modules ---
+
+// The 1-based line of byte `off` (`starts`: each line's first byte).
+fn line_of(starts: []u32, off: u32) u32 {
+    var lo: usize = 0
+    var hi = starts.len
+    while hi -% lo > 1 {
+        let mid = lo +% (hi -% lo) / 2
+        if *(starts.get(mid) ?? break) <= off { lo = mid } else { hi = mid }
+    }
+    (lo +% 1).truncate(u32)
+}
+
+fn line_starts(text: []u8, out: &mut List(u32)) Abort!void {
+    out.clear()
+    out.push(0)?
+    var i: usize = 0
+    while i < text.len {
+        if byte(text, i) == 10 { out.push((i +% 1).truncate(u32))? }
+        i = i +% 1
+    }
+    Ok()
+}
+
+// The column (bytes from the line's start) of byte `off`.
+fn indent_at(text: []u8, off: usize) usize {
+    var k = off
+    while k > 0 and byte(text, k -% 1) != 10 { k = k -% 1 }
+    off -% k
+}
+
+// `s` into the pool with up to `indent` leading blanks removed from each line
+// after the first (a member's signature, dedented to its own column).
+fn put_dedented(site: &mut Site, s: []u8, indent: usize) Abort!R {
+    let a = site.mark()
+    var i: usize = 0
+    var at_line_start = false
+    var skipped: usize = 0
+    while i < s.len {
+        let c = byte(s, i)
+        if at_line_start and skipped < indent and (c == 32 or c == 9) {
+            skipped = skipped +% 1
+        } else {
+            at_line_start = false
+            site.pool.push(c)?
+            if c == 10 {
+                at_line_start = true
+                skipped = 0
+            }
+        }
+        i = i +% 1
+    }
+    Ok(site.since(a))
+}
+
+// The `///` lines above byte `start` (a field or variant: the AST keeps no
+// doc for them, as the language server's hover), into the pool.
+fn scrape_doc(site: &mut Site, text: []u8, start: usize) Abort!R {
+    var found = List(usize).init(site.pool.alloc)
+    defer found.deinit()
+    var ls = start
+    while ls > 0 and byte(text, ls -% 1) != 10 { ls = ls -% 1 }
+    while ls > 0 {
+        let e = ls -% 1
+        var s = e
+        while s > 0 and byte(text, s -% 1) != 10 { s = s -% 1 }
+        let line = sub(text, s, e)
+        match doctest.doc_text_at(line) {
+            Some(off) => {
+                found.push(s +% off)?
+                found.push(e)?
+            },
+            None => {
+                let t = doctest.trim(line)
+                if not (t.len > 0 and byte(t, 0) == b'@') { break }
+            },
+        }
+        ls = s
+    }
+    let a = site.mark()
+    var k = found.len()
+    while k >= 2 {
+        k = k -% 2
+        let s = *(found.get(k) ?? break)
+        let e = *(found.get(k +% 1) ?? break)
+        if site.mark() != a { site.pool.push(10)? }
+        site.pool.extend_from_slice(sub(text, s, e))?
+    }
+    Ok(site.since(a))
+}
+
+// The leading `//` comment block of a file (not `///`), its text after `//`.
+fn module_doc(site: &mut Site, text: []u8) Abort!R {
+    let a = site.mark()
+    var i: usize = 0
+    while i < text.len {
+        var e = i
+        while e < text.len and byte(text, e) != 10 { e = e +% 1 }
+        let line = sub(text, i, e)
+        let t = doctest.trim(line)
+        if not mem.starts_with(u8, t, "//") or mem.starts_with(u8, t, "///") { break }
+        if site.mark() != a { site.pool.push(10)? }
+        site.pool.extend_from_slice(sub(t, 2, t.len))?
+        i = e +% 1
+    }
+    Ok(site.since(a))
+}
+
+fn node_kind(a: &Ast, id: NodeId) ?&Kind {
+    match a.get(id) {
+        Some(n) => Some(&n.kind),
+        None => None,
+    }
+}
+
+fn is_type_node(a: &Ast, id: NodeId) bool {
+    match node_kind(a, id) {
+        Some(k) => match k {
+            Kind.StructType(_) => true,
+            Kind.EnumType(_) => true,
+            Kind.UnionType(_) => true,
+            Kind.InterfaceType(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// The type a `fn ... type` returns: the struct, enum, union or interface
+// written as its body's tail or last `return`.
+fn returned_type(a: &Ast, body: ?NodeId) ?NodeId {
+    let b = body ?? return None
+    let blk = match node_kind(a, b) {
+        Some(k) => match k {
+            Kind.Block(x) => *x,
+            _ => return None,
+        },
+        None => return None,
+    }
+    var cand: ?NodeId = blk.tail
+    if cand is None {
+        let stmts = a.list(blk.stmts)
+        if stmts.len > 0 {
+            let last = *(stmts.get(stmts.len -% 1) ?? return None)
+            match node_kind(a, last) {
+                Some(k) => match k {
+                    Kind.Return(r) => { cand = r.value },
+                    Kind.ExprStmt(x) => match node_kind(a, x.expr) {
+                        Some(k2) => match k2 {
+                            Kind.Return(r) => { cand = r.value },
+                            _ => { cand = Some(x.expr) },
+                        },
+                        None => {},
+                    },
+                    _ => {},
+                },
+                None => {},
+            }
+        }
+    }
+    let c = cand ?? return None
+    if is_type_node(a, c) { Some(c) } else { None }
+}
+
+// What one module's walk needs.
+const Walk = struct {
+    module: u32,
+    text: []u8,
+    starts: []u32,
+}
+
+fn push_item(
+    site: &mut Site,
+    w: &Walk,
+    parent: u32,
+    kind: u8,
+    name: []u8,
+    sig_from: usize,
+    sig_to: usize,
+    doc: []u8,
+    scraped: bool,
+) Abort!u32 {
+    let nm = site.put(name)?
+    let anchor = if parent == NO_PARENT {
+        nm
+    } else {
+        let pa = match site.items.get(parent as usize) { Some(p) => p.name, None => return Err(Abort.Internal) }
+        let a0 = site.mark()
+        let pn = site.get(pa)
+        var tmp = List(u8).init(site.pool.alloc)
+        defer tmp.deinit()
+        tmp.extend_from_slice(pn)?
+        site.pool.extend_from_slice(tmp.as_slice())?
+        site.pool.push(b'.')?
+        site.pool.extend_from_slice(name)?
+        site.since(a0)
+    }
+    let sig = put_dedented(site, rstrip(sub(w.text, sig_from, sig_to)), indent_at(w.text, sig_from))?
+    let d = if scraped { scrape_doc(site, w.text, sig_from)? } else { site.put(doc)? }
+    let idx = site.items.len().truncate(u32)
+    site.items.push(Item {
+        module: w.module,
+        parent: parent,
+        kind: kind,
+        name: nm,
+        anchor: anchor,
+        sig: sig,
+        doc: d,
+        line: line_of(w.starts, sig_from.truncate(u32)),
+    })?
+    Ok(idx)
+}
+
+fn doc_of(a: &Ast, h: ast.ItemHead) []u8 {
+    match h.doc {
+        Some(t) => a.bytes(t),
+        None => "",
+    }
+}
+
+fn span_of(a: &Ast, id: NodeId) ?diagnostics.Span { a.span(id) }
+
+// A const's shown text: all of it when it is one short line, else up to its
+// value (`pub const N: u32 = ...`).
+fn const_sig_end(text: []u8, start: usize, end: usize, value_start: usize) usize {
+    let whole = sub(text, start, end)
+    if whole.len <= 100 and not contains(whole, "\n") { return end }
+    value_start
+}
+
+// The text up to the type's `{` (`pub const Point = linear struct`).
+fn header_end(text: []u8, from: usize, end: usize) usize {
+    var i = from
+    while i < end and byte(text, i) != b'{' { i = i +% 1 }
+    i
+}
+
+// The members of type node `t` (fields, variants, methods, constants) under
+// item `parent`.
+fn add_members(site: &mut Site, a: &Ast, w: &Walk, parent: u32, t: NodeId, is_iface: bool) Abort!void {
+    let (fields, decls) = match node_kind(a, t) {
+        Some(k) => match k {
+            Kind.StructType(x) => (x.fields, x.decls),
+            Kind.EnumType(x) => (x.variants, x.decls),
+            Kind.UnionType(x) => (x.fields, x.decls),
+            Kind.InterfaceType(x) => (ast.NONE, x.decls),
+            _ => return Ok(),
+        },
+        None => return Ok(),
+    }
+    for f in a.list(fields) {
+        let sp = span_of(a, f) ?? continue
+        match node_kind(a, f) {
+            Some(k) => match k {
+                Kind.FieldDecl(fd) => {
+                    if not fd.is_pub { continue }
+                    let nm = a.name(fd.name)
+                    let end = if byte(w.text, (sp.end -% 1) as usize) == b',' { sp.end -% 1 } else { sp.end }
+                    _ = push_item(site, w, parent, K_FIELD, nm, sp.start as usize, end as usize, "", true)?
+                },
+                Kind.VariantDecl(vd) => {
+                    let nm = a.name(vd.name)
+                    _ = push_item(site, w, parent, K_VARIANT, nm, sp.start as usize, sp.end as usize, "", true)?
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    for d in a.list(decls) {
+        let sp = span_of(a, d) ?? continue
+        match node_kind(a, d) {
+            Some(k) => match k {
+                Kind.FnDecl(fd) => {
+                    if not fd.head.is_pub and not is_iface { continue }
+                    let end = match fd.body {
+                        Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
+                        None => sp.end,
+                    }
+                    let nm = a.name(fd.name)
+                    _ = push_item(site, w, parent, K_FN, nm, sp.start as usize, end as usize, doc_of(a, fd.head), false)?
+                },
+                Kind.ConstDecl(cd) => {
+                    if not cd.head.is_pub { continue }
+                    let vs = match cd.value {
+                        Some(v) => match span_of(a, v) { Some(s) => s.start, None => sp.end },
+                        None => sp.end,
+                    }
+                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
+                    let nm = a.name(cd.name)
+                    _ = push_item(site, w, parent, K_CONST, nm, sp.start as usize, end, doc_of(a, cd.head), false)?
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    Ok()
+}
+
+// The public items of module node `m`.
+fn add_items(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!void {
+    let items = match node_kind(a, m) {
+        Some(k) => match k {
+            Kind.Module(x) => x.items,
+            _ => return Ok(),
+        },
+        None => return Ok(),
+    }
+    for id in a.list(items) {
+        let sp = span_of(a, id) ?? continue
+        let k = node_kind(a, id) ?? continue
+        match k {
+            Kind.FnDecl(fd) => {
+                if not fd.head.is_pub { continue }
+                let end = match fd.body {
+                    Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
+                    None => sp.end,
+                }
+                let nm = a.name(fd.name)
+                let idx = push_item(site, w, NO_PARENT, K_FN, nm, sp.start as usize, end as usize, doc_of(a, fd.head), false)?
+                if returned_type(a, fd.body) is Some(t) { add_members(site, a, w, idx, t, false)? }
+            },
+            Kind.ConstDecl(cd) => {
+                if not cd.head.is_pub { continue }
+                let nm = a.name(cd.name)
+                let v = cd.value
+                if v is Some(t) and is_type_node(a, t) {
+                    let ts = span_of(a, t) ?? continue
+                    let iface = match node_kind(a, t) {
+                        Some(tk) => tk is Kind.InterfaceType(_),
+                        None => false,
+                    }
+                    let end = header_end(w.text, ts.start as usize, ts.end as usize)
+                    let idx = push_item(site, w, NO_PARENT, K_TYPE, nm, sp.start as usize, end, doc_of(a, cd.head), false)?
+                    add_members(site, a, w, idx, t, iface)?
+                } else {
+                    let vs = match v {
+                        Some(x) => match span_of(a, x) { Some(s) => s.start, None => sp.end },
+                        None => sp.end,
+                    }
+                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
+                    _ = push_item(site, w, NO_PARENT, K_CONST, nm, sp.start as usize, end, doc_of(a, cd.head), false)?
+                }
+            },
+            Kind.MacroItem(mi) => {
+                if not mi.head.is_pub { continue }
+                let first = sub(w.text, sp.start as usize, header_end(w.text, sp.start as usize, sp.end as usize))
+                let nm = doctest.item_name(first)
+                let end = sp.start as usize +% first.len
+                _ = push_item(site, w, NO_PARENT, K_MACRO, nm, sp.start as usize, end, doc_of(a, mi.head), false)?
+            },
+            Kind.ImportDecl(im) => {
+                if not im.head.is_pub { continue }
+                let segs = a.sym_list(im.path)
+                let last = match segs.get(segs.len -% 1) { Some(s) => a.name(*s), None => "" }
+                let nm = match im.alias { Some(al) => a.name(al), None => last }
+                _ = push_item(site, w, NO_PARENT, K_IMPORT, nm, sp.start as usize, sp.end as usize, doc_of(a, im.head), false)?
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+// `root/geo/point.charmi` under `root` as `geo.point` (`prefix` before it).
+fn module_name(path: []u8, root: []u8, prefix: []u8, out: &mut List(u8)) Abort!void {
+    var rel = path
+    if mem.starts_with(u8, path, root) {
+        rel = sub(path, root.len, path.len)
+        if byte(rel, 0) == b'/' { rel = sub(rel, 1, rel.len) }
+    }
+    if mem.ends_with(u8, rel, ".charmi") { rel = sub(rel, 0, rel.len -% 7) }
+    add(out, prefix)?
+    for c in rel { out.push(if c == b'/' { b'.' } else { c })? }
+    Ok()
+}
+
+// Reads and parses module file `path`; its items go to the site.
+fn read_module(
+    env: &Env,
+    ds: &mut Diagnostics,
+    site: &mut Site,
+    path: []u8,
+    name: []u8,
+    is_std: bool,
+) Abort!void {
+    let file = match driver.read_source(env, path, ds)? {
+        Some(f) => f,
+        None => return Ok(),
+    }
+    var a = Ast.init(ds.alloc())
+    defer a.deinit()
+    var tk = TokenArena.init(ds.alloc())
+    defer tk.deinit()
+    let m = driver.parse_into(env, ds, &mut a, &mut tk, file)?
+    let text = ds.file_text(file)
+    var starts = List(u32).init(ds.alloc())
+    defer starts.deinit()
+    line_starts(text, &mut starts)?
+    let nm = site.put(name)?
+    let pt = site.put(path)?
+    let doc = module_doc(site, text)?
+    let mi = site.mods.len().truncate(u32)
+    let first = site.items.len().truncate(u32)
+    site.mods.push(Module {
+        name: nm,
+        path: pt,
+        file: file,
+        is_std: is_std,
+        doc: doc,
+        first: first,
+        end: first,
+    })?
+    if m is Some(root) {
+        let w = Walk { module: mi, text: text, starts: starts.as_slice() }
+        add_items(site, &a, &w, root)?
+    }
+    let end = site.items.len().truncate(u32)
+    if site.mods.get_mut(mi as usize) is Some(md) { md.end = end }
+    Ok()
+}
+
+// Every module file below `dir` as modules named under `prefix`.
+fn read_tree(
+    env: &Env,
+    ds: &mut Diagnostics,
+    site: &mut Site,
+    dir: []u8,
+    prefix: []u8,
+    is_std: bool,
+) Abort!void {
+    var files = List(Text).init(ds.alloc())
+    defer files.deinit()
+    testrun.module_files_under(env, ds, dir, &mut files)?
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    var name = List(u8).init(ds.alloc())
+    defer name.deinit()
+    for f in files.as_slice() {
+        path.clear()
+        add(&mut path, ds.get_text(f))?
+        name.clear()
+        module_name(path.as_slice(), dir, prefix, &mut name)?
+        // std's own tests and test data are not modules users import
+        if is_std and contains(name.as_slice(), "testdata") { continue }
+        read_module(env, ds, site, path.as_slice(), name.as_slice(), is_std)?
+    }
+    Ok()
+}
+
+// --- links ---
+
+/// The names a page can link: views of the site's pool and of `hrefs`.
+const LinkSet = linear struct {
+    names: List([]u8),
+    hrefs: List([]u8),
+
+    fn deinit(self: Self) void {
+        let LinkSet { names, hrefs } = self
+        names.deinit()
+        hrefs.deinit()
+    }
+}
+
+// Every item's href (`m/<module>.html#anchor`, relative to the site root).
+fn href_pool(site: &Site, out: &mut List(u8), ends: &mut List(usize)) Abort!void {
+    for it in site.items.as_slice() {
+        let md = site.mods.get(it.module as usize) ?? return Err(Abort.Internal)
+        add(out, site.get(md.name))?
+        add(out, ".html#")?
+        add(out, site.get(it.anchor))?
+        ends.push(out.len())?
+    }
+    Ok()
+}
+
+fn href_at(hp: []u8, ends: []usize, i: usize) []u8 {
+    let from: usize = if i == 0 { 0 } else { *(ends.get(i -% 1) ?? return "") }
+    let to = *(ends.get(i) ?? return "")
+    sub(hp, from, to)
+}
+
+// The full path of item `i` (`std.mem.copy`, `geo.Point.new`) into `out`.
+fn full_name(site: &Site, i: usize, out: &mut List(u8)) Abort!void {
+    let it = site.items.get(i) ?? return Ok()
+    let md = site.mods.get(it.module as usize) ?? return Ok()
+    add(out, site.get(md.name))?
+    add(out, ".")?
+    add(out, site.get(it.anchor))?
+    Ok()
+}
+
+// The links of module `m`'s page: its own items by short name (`copy`,
+// `List.push`), then every item by full path; full paths in `fulls`.
+fn links_for(
+    site: &Site,
+    m: u32,
+    hp: []u8,
+    ends: []usize,
+    fulls: []u8,
+    full_ends: []usize,
+    ls: &mut LinkSet,
+) Abort!void {
+    var i: usize = 0
+    for it in site.items.as_slice() {
+        if it.module == m {
+            ls.names.push(site.get(it.anchor))?
+            ls.hrefs.push(href_at(hp, ends, i))?
+        }
+        i = i +% 1
+    }
+    i = 0
+    while i < site.items.len() {
+        ls.names.push(href_at(fulls, full_ends, i))?
+        ls.hrefs.push(href_at(hp, ends, i))?
+        i = i +% 1
+    }
+    // a type of another module by its short name, when only one has it
+    i = 0
+    for it in site.items.as_slice() {
+        if it.module != m and it.parent == NO_PARENT and it.kind == K_TYPE {
+            let nm = site.get(it.name)
+            var count: usize = 0
+            for o in site.items.as_slice() {
+                if o.parent == NO_PARENT and o.kind == K_TYPE and site.get(o.name) == nm { count = count +% 1 }
+            }
+            if count == 1 {
+                ls.names.push(nm)?
+                ls.hrefs.push(href_at(hp, ends, i))?
+            }
+        }
+        i = i +% 1
+    }
+    Ok()
+}
+
+fn lookup_link(ls: &LinkSet, name: []u8) ?[]u8 {
+    let links = docmd.Links { names: ls.names.as_slice(), hrefs: ls.hrefs.as_slice() }
+    docmd.lookup(&links, name)
+}
+
+// A signature with its type names linked: a word (or dotted path) whose
+// last segment starts with a capital letter, found in `ls` as written or
+// under `std.`; `own` (the item's name) is not linked.
+fn render_sig(out: &mut List(u8), sig: []u8, own: []u8, ls: &LinkSet) Abort!void {
+    var i: usize = 0
+    var scratch = List(u8).init(out.alloc)
+    defer scratch.deinit()
+    while i < sig.len {
+        let c = byte(sig, i)
+        if c == b'"' {
+            // a string literal: escaped as it is
+            var e = i +% 1
+            while e < sig.len and byte(sig, e) != b'"' {
+                if byte(sig, e) == b'\\' { e = e +% 1 }
+                e = e +% 1
+            }
+            e = if e < sig.len { e +% 1 } else { sig.len }
+            docmd.escape(out, sub(sig, i, e))?
+            i = e
+        } else if is_ident(c) and not (c >= b'0' and c <= b'9') {
+            var e = i
+            while e < sig.len and (is_ident(byte(sig, e)) or (byte(sig, e) == b'.' and is_ident(byte(sig, e +% 1)))) {
+                e = e +% 1
+            }
+            let w = sub(sig, i, e)
+            var last = w
+            var d = w.len
+            while d > 0 and byte(w, d -% 1) != b'.' { d = d -% 1 }
+            if d > 0 { last = sub(w, d, w.len) }
+            let cap = byte(last, 0) >= b'A' and byte(last, 0) <= b'Z'
+            var href: ?[]u8 = None
+            if cap and w != own {
+                href = lookup_link(ls, w)
+                if href is None {
+                    scratch.clear()
+                    add(&mut scratch, "std.")?
+                    add(&mut scratch, w)?
+                    href = lookup_link(ls, scratch.as_slice())
+                }
+            }
+            match href {
+                Some(h) => {
+                    add(out, "<a href=\"")?
+                    docmd.escape(out, h)?
+                    add(out, "\">")?
+                    docmd.escape(out, w)?
+                    add(out, "</a>")?
+                },
+                None => docmd.escape(out, w)?,
+            }
+            i = e
+        } else {
+            docmd.escape(out, sub(sig, i, i +% 1))?
+            i = i +% 1
+        }
+    }
+    Ok()
+}
+
+// --- pages ---
+
+const STYLE: []u8 =
+    \\:root{--fg:#1d1f21;--bg:#fff;--muted:#6a737d;--code:#f4f5f7;--link:#2a5db0;--line:#e3e5e8}
+    \\@media (prefers-color-scheme:dark){:root{--fg:#d8dadd;--bg:#16181b;--muted:#8b949e;--code:#22262b;--link:#7aa7f0;--line:#2c3036}}
+    \\*{box-sizing:border-box}body{margin:0;display:flex;font:15px/1.55 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+    \\nav{width:260px;flex:none;height:100vh;position:sticky;top:0;overflow:auto;padding:16px;border-right:1px solid var(--line)}
+    \\nav ul{list-style:none;padding:0;margin:4px 0 12px}nav li{margin:2px 0;overflow-wrap:anywhere}
+    \\main{flex:1;min-width:0;max-width:960px;padding:16px 32px}
+    \\a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+    \\code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:4px}
+    \\code{padding:1px 4px}pre{padding:10px 12px;overflow:auto}pre code{padding:0;background:none}
+    \\pre.sig{margin:6px 0}pre.example{border-left:3px solid var(--link)}
+    \\h1{font-size:24px}h2{font-size:17px;margin:28px 0 4px;border-top:1px solid var(--line);padding-top:12px}
+    \\h3.member{font-size:15px;margin:16px 0 2px}.kind{color:var(--muted);font-weight:normal}
+    \\.src{float:right;font-size:12px;font-weight:normal}.members{margin-left:20px}
+    \\#search{width:100%;padding:6px 8px;font:inherit;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--fg)}
+    \\#results li{font-size:13px}.summary td{padding:2px 12px 2px 0;vertical-align:top}
+    \\pre.lines{line-height:1.45}pre.lines span{display:block}pre.lines span:target{background:#ffe9a8;color:#000}
+    \\@media (max-width:720px){body{display:block}nav{width:auto;height:auto;position:static;border-right:0}main{padding:12px 16px}}
+    \\
+
+const SEARCH_JS: []u8 =
+    \\// charmi doc's search: the index is search-index.js (a script, so it works from file://).
+    \\(function () {
+    \\  var q = document.getElementById("search"), r = document.getElementById("results");
+    \\  if (!q || !window.searchIndex) return;
+    \\  var base = document.body.getAttribute("data-root") || "";
+    \\  function last(s) { var i = s.lastIndexOf("."); return i < 0 ? s : s.slice(i + 1); }
+    \\  function run() {
+    \\    var t = q.value.trim().toLowerCase(), hits = [], rest = [];
+    \\    r.textContent = "";
+    \\    if (!t) return;
+    \\    for (var i = 0; i < searchIndex.length; i++) {
+    \\      var e = searchIndex[i], n = e[0].toLowerCase();
+    \\      if (last(n).indexOf(t) === 0) hits.push(e); else if (n.indexOf(t) >= 0) rest.push(e);
+    \\    }
+    \\    hits = hits.concat(rest).slice(0, 60);
+    \\    for (var j = 0; j < hits.length; j++) {
+    \\      var li = document.createElement("li"), k = document.createElement("span"), a = document.createElement("a");
+    \\      k.className = "kind"; k.textContent = hits[j][1] + " ";
+    \\      a.href = base + hits[j][2]; a.textContent = hits[j][0];
+    \\      li.appendChild(k); li.appendChild(a); r.appendChild(li);
+    \\    }
+    \\  }
+    \\  q.addEventListener("input", run);
+    \\  q.addEventListener("keydown", function (ev) {
+    \\    if (ev.key === "Enter") { var a = r.querySelector("a"); if (a) location.href = a.href; }
+    \\  });
+    \\  document.addEventListener("keydown", function (ev) {
+    \\    if (ev.key === "/" && document.activeElement !== q) { ev.preventDefault(); q.focus(); }
+    \\  });
+    \\  run();
+    \\})();
+    \\
+
+// The page head and the side bar; `root` is the way back to the site root
+// (`` or `../`).
+fn page_head(out: &mut List(u8), site: &Site, title: []u8, root: []u8, pkg: []u8) Abort!void {
+    add(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")?
+    add(out, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")?
+    docmd.escape(out, title)?
+    add(out, "</title>\n<link rel=\"stylesheet\" href=\"")?
+    add(out, root)?
+    add(out, "style.css\">\n</head>\n<body data-root=\"")?
+    add(out, root)?
+    add(out, "\">\n<nav>\n<p><a href=\"")?
+    add(out, root)?
+    add(out, "index.html\"><strong>")?
+    docmd.escape(out, pkg)?
+    add(out, "</strong></a></p>\n<input id=\"search\" type=\"search\" placeholder=\"Search (press /)\" autocomplete=\"off\">\n<ul id=\"results\"></ul>\n")?
+    var std_open = false
+    add(out, "<ul>\n")?
+    for md in site.mods.as_slice() {
+        if md.is_std and not std_open {
+            add(out, "</ul>\n<p class=\"kind\">std</p>\n<ul>\n")?
+            std_open = true
+        }
+        add(out, "<li><a href=\"")?
+        add(out, root)?
+        add(out, "m/")?
+        docmd.escape(out, site.get(md.name))?
+        add(out, ".html\">")?
+        docmd.escape(out, site.get(md.name))?
+        add(out, "</a></li>\n")?
+    }
+    add(out, "</ul>\n</nav>\n<main>\n")?
+    Ok()
+}
+
+fn page_tail(out: &mut List(u8), root: []u8) Abort!void {
+    add(out, "</main>\n<script src=\"")?
+    add(out, root)?
+    add(out, "search-index.js\"></script>\n<script src=\"")?
+    add(out, root)?
+    add(out, "search.js\"></script>\n</body>\n</html>\n")?
+    Ok()
+}
+
+// Doc text `doc` rendered; unresolved links are warned about at `where`.
+fn render_doc(
+    env: &Env,
+    site: &Site,
+    warn: &mut u32,
+    out: &mut List(u8),
+    doc: []u8,
+    ls: &LinkSet,
+    path: []u8,
+    line: u32,
+) Abort!void {
+    if doc.len == 0 { return Ok() }
+    var un = List(u8).init(out.alloc)
+    defer un.deinit()
+    let links = docmd.Links { names: ls.names.as_slice(), hrefs: ls.hrefs.as_slice() }
+    add(out, "<div class=\"doc\">\n")?
+    docmd.render(out, doc, &links, &mut un)?
+    add(out, "</div>\n")?
+    if un.len() > 0 {
+        var e = env.stderr()
+        var msg = List(u8).init(out.alloc)
+        defer msg.deinit()
+        let all = un.as_slice()
+        var from: usize = 0
+        while from < all.len {
+            var to = from
+            while to < all.len and byte(all, to) != 10 { to = to +% 1 }
+            let nm = sub(all, from, to)
+            from = to +% 1
+            if nm.len == 0 { continue }
+            add(&mut msg, "warning: unresolved link to `")?
+            add(&mut msg, nm)?
+            add(&mut msg, "`\n  --> ")?
+            add(&mut msg, path)?
+            add(&mut msg, ":")?
+            doctest.add_dec(&mut msg, line as u64)?
+            add(&mut msg, "\n  = help: name an item as `[`name`]`, `[`Type.member`]` or `[`module.name`]`; write it without brackets if it is not a link\n")?
+            *warn = *warn +% 1
+        }
+        let _ = e.write_all(msg.as_slice())
+    }
+    Ok()
+}
+
+fn item_html(
+    env: &Env,
+    site: &Site,
+    warn: &mut u32,
+    out: &mut List(u8),
+    i: usize,
+    ls: &LinkSet,
+    src_page: []u8,
+    path: []u8,
+) Abort!void {
+    let it = *(site.items.get(i) ?? return Ok())
+    let member = it.parent != NO_PARENT
+    var anchor = List(u8).init(out.alloc)
+    defer anchor.deinit()
+    add(&mut anchor, site.get(it.anchor))?
+    var name = List(u8).init(out.alloc)
+    defer name.deinit()
+    add(&mut name, site.get(it.name))?
+    var sig = List(u8).init(out.alloc)
+    defer sig.deinit()
+    add(&mut sig, site.get(it.sig))?
+    var doc = List(u8).init(out.alloc)
+    defer doc.deinit()
+    add(&mut doc, site.get(it.doc))?
+    add(out, if member { "<h3 class=\"member\" id=\"" } else { "<h2 id=\"" })?
+    docmd.escape(out, anchor.as_slice())?
+    add(out, "\"><span class=\"kind\">")?
+    add(out, kind_word(it.kind))?
+    add(out, "</span> <a href=\"#")?
+    docmd.escape(out, anchor.as_slice())?
+    add(out, "\">")?
+    docmd.escape(out, name.as_slice())?
+    add(out, "</a><a class=\"src\" href=\"../src/")?
+    docmd.escape(out, src_page)?
+    add(out, ".html#L")?
+    doctest.add_dec(out, it.line as u64)?
+    add(out, "\">source</a>")?
+    add(out, if member { "</h3>\n" } else { "</h2>\n" })?
+    add(out, "<pre class=\"sig\"><code>")?
+    render_sig(out, sig.as_slice(), name.as_slice(), ls)?
+    add(out, "</code></pre>\n")?
+    render_doc(env, site, warn, out, doc.as_slice(), ls, path, it.line)?
+    Ok()
+}
+
+// The first sentence of a doc (the summary table's text).
+fn summary_of(doc: []u8) []u8 {
+    var i: usize = 0
+    while i < doc.len {
+        let c = byte(doc, i)
+        if c == b'.' and (i +% 1 >= doc.len or byte(doc, i +% 1) == 32 or byte(doc, i +% 1) == 10) {
+            return sub(doc, 0, i +% 1)
+        }
+        if c == 10 and byte(doc, i +% 1) == 10 { return sub(doc, 0, i) }
+        i = i +% 1
+    }
+    doc
+}
+
+fn module_page(
+    env: &Env,
+    site: &Site,
+    warn: &mut u32,
+    m: u32,
+    ls: &LinkSet,
+    pkg: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let md = *(site.mods.get(m as usize) ?? return Ok())
+    var name = List(u8).init(out.alloc)
+    defer name.deinit()
+    add(&mut name, site.get(md.name))?
+    var path = List(u8).init(out.alloc)
+    defer path.deinit()
+    add(&mut path, site.get(md.path))?
+    var mdoc = List(u8).init(out.alloc)
+    defer mdoc.deinit()
+    add(&mut mdoc, site.get(md.doc))?
+    var title = List(u8).init(out.alloc)
+    defer title.deinit()
+    add(&mut title, name.as_slice())?
+    add(&mut title, " - ")?
+    add(&mut title, pkg)?
+    page_head(out, site, title.as_slice(), "../", pkg)?
+    add(out, "<h1>Module <code>")?
+    docmd.escape(out, name.as_slice())?
+    add(out, "</code><a class=\"src\" href=\"../src/")?
+    docmd.escape(out, name.as_slice())?
+    add(out, ".html\">source</a></h1>\n")?
+    render_doc(env, site, warn, out, mdoc.as_slice(), ls, path.as_slice(), 1)?
+    // the summary: each top-level item and its first sentence
+    var any = false
+    var i = md.first as usize
+    var plain = List(u8).init(out.alloc)
+    defer plain.deinit()
+    var un = List(u8).init(out.alloc)
+    defer un.deinit()
+    let none = docmd.Links { names: &[], hrefs: &[] }
+    while i < md.end as usize {
+        let it = *(site.items.get(i) ?? break)
+        if it.parent == NO_PARENT {
+            if not any { add(out, "<table class=\"summary\">\n")? }
+            any = true
+            add(out, "<tr><td><span class=\"kind\">")?
+            add(out, kind_word(it.kind))?
+            add(out, "</span> <a href=\"#")?
+            docmd.escape(out, site.get(it.anchor))?
+            add(out, "\">")?
+            docmd.escape(out, site.get(it.name))?
+            add(out, "</a></td><td>")?
+            plain.clear()
+            add(&mut plain, summary_of(doctest.trim(site.get(it.doc))))?
+            un.clear()
+            docmd.inline(out, plain.as_slice(), &none, &mut un)?
+            add(out, "</td></tr>\n")?
+        }
+        i = i +% 1
+    }
+    if any { add(out, "</table>\n")? }
+    i = md.first as usize
+    while i < md.end as usize {
+        let it = *(site.items.get(i) ?? break)
+        if it.parent == NO_PARENT {
+            add(out, "<section>\n")?
+            item_html(env, site, warn, out, i, ls, name.as_slice(), path.as_slice())?
+            var j = i +% 1
+            var open = false
+            while j < md.end as usize {
+                let mb = *(site.items.get(j) ?? break)
+                if mb.parent != i.truncate(u32) { break }
+                if not open {
+                    add(out, "<div class=\"members\">\n")?
+                    open = true
+                }
+                item_html(env, site, warn, out, j, ls, name.as_slice(), path.as_slice())?
+                j = j +% 1
+            }
+            if open { add(out, "</div>\n")? }
+            add(out, "</section>\n")?
+        }
+        i = i +% 1
+    }
+    page_tail(out, "../")?
+    Ok()
+}
+
+fn source_page(site: &Site, ds: &Diagnostics, m: u32, pkg: []u8, out: &mut List(u8)) Abort!void {
+    let md = site.mods.get(m as usize) ?? return Ok()
+    let name = site.get(md.name)
+    var title = List(u8).init(out.alloc)
+    defer title.deinit()
+    add(&mut title, name)?
+    add(&mut title, " source - ")?
+    add(&mut title, pkg)?
+    page_head(out, site, title.as_slice(), "../", pkg)?
+    add(out, "<h1>Source of <a href=\"../m/")?
+    docmd.escape(out, name)?
+    add(out, ".html\"><code>")?
+    docmd.escape(out, name)?
+    add(out, "</code></a></h1>\n<pre class=\"lines\"><code>")?
+    // the source as it is on disk, not as doc tests rewrote it
+    let text = ds.file_text(md.file)
+    var n: u64 = 1
+    var i: usize = 0
+    while i <= text.len {
+        var e = i
+        while e < text.len and byte(text, e) != 10 { e = e +% 1 }
+        if e == text.len and i == text.len and i > 0 { break }
+        add(out, "<span id=\"L")?
+        doctest.add_dec(out, n)?
+        add(out, "\">")?
+        docmd.escape(out, sub(text, i, e))?
+        add(out, "</span>")?
+        n = n +% 1
+        if e >= text.len { break }
+        i = e +% 1
+    }
+    add(out, "</code></pre>\n")?
+    page_tail(out, "../")?
+    Ok()
+}
+
+fn index_page(site: &Site, pkg: []u8, is_std_only: bool, out: &mut List(u8)) Abort!void {
+    page_head(out, site, pkg, "", pkg)?
+    add(out, "<h1>")?
+    if is_std_only {
+        add(out, "The Charmi standard library")?
+    } else {
+        add(out, "Package <code>")?
+        docmd.escape(out, pkg)?
+        add(out, "</code>")?
+    }
+    add(out, "</h1>\n<table class=\"summary\">\n")?
+    var un = List(u8).init(out.alloc)
+    defer un.deinit()
+    let none = docmd.Links { names: &[], hrefs: &[] }
+    var std_head = false
+    for md in site.mods.as_slice() {
+        if md.is_std and not std_head and not is_std_only {
+            add(out, "</table>\n<h2>Standard library</h2>\n<table class=\"summary\">\n")?
+            std_head = true
+        }
+        add(out, "<tr><td><a href=\"m/")?
+        docmd.escape(out, site.get(md.name))?
+        add(out, ".html\">")?
+        docmd.escape(out, site.get(md.name))?
+        add(out, "</a></td><td>")?
+        // the module comment's first sentence, without a leading `name:`
+        var s = doctest.trim(site.get(md.doc))
+        let nm = site.get(md.name)
+        if mem.starts_with(u8, s, nm) and byte(s, nm.len) == b':' { s = doctest.trim(sub(s, nm.len +% 1, s.len)) }
+        un.clear()
+        docmd.inline(out, summary_of(s), &none, &mut un)?
+        add(out, "</td></tr>\n")?
+    }
+    add(out, "</table>\n")?
+    page_tail(out, "")?
+    Ok()
+}
+
+// `search-index.js`: `[full name, kind, href]` per item and module.
+fn search_index(site: &Site, fulls: []u8, full_ends: []usize, hp: []u8, ends: []usize, out: &mut List(u8)) Abort!void {
+    add(out, "window.searchIndex = [\n")?
+    for md in site.mods.as_slice() {
+        add(out, "[\"")?
+        js_text(out, site.get(md.name))?
+        add(out, "\",\"module\",\"m/")?
+        js_text(out, site.get(md.name))?
+        add(out, ".html\"],\n")?
+    }
+    var i: usize = 0
+    for it in site.items.as_slice() {
+        add(out, "[\"")?
+        js_text(out, href_at(fulls, full_ends, i))?
+        add(out, "\",\"")?
+        add(out, kind_word(it.kind))?
+        add(out, "\",\"m/")?
+        js_text(out, href_at(hp, ends, i))?
+        add(out, "\"],\n")?
+        i = i +% 1
+    }
+    add(out, "];\n")?
+    Ok()
+}
+
+// `s` inside a JS string literal: `"`, `\`, `<` and control bytes escaped.
+fn js_text(out: &mut List(u8), s: []u8) Abort!void {
+    for c in s {
+        if c == b'"' or c == b'\\' {
+            out.push(b'\\')?
+            out.push(c)?
+        } else if c == b'<' {
+            add(out, "\\u003c")?
+        } else if c < 32 {
+            add(out, " ")?
+        } else {
+            out.push(c)?
+        }
+    }
+    Ok()
+}
+
+// --- writing ---
+
+fn make_dirs(env: &Env, path: []u8) bool {
+    var k: usize = 1
+    while k <= path.len {
+        if k == path.len or byte(path, k) == 47 {
+            let pre = sub(path, 0, k)
+            if not driver.is_dir(env, pre) and env.fs().create_dir(pre) is Err(_) { return false }
+        }
+        k = k +% 1
+    }
+    true
+}
+
+fn write(env: &Env, dir: []u8, name: []u8, data: []u8) Abort!bool {
+    var p = List(u8).init(heap.page())
+    defer p.deinit()
+    add(&mut p, dir)?
+    add(&mut p, "/")?
+    add(&mut p, name)?
+    Ok(env.fs().write_file(p.as_slice(), data).is_ok())
+}
+
+fn refuse(env: &Env, msg: []u8, help: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all("error: ")
+    let _ = e.write_all(msg)
+    if help.len > 0 {
+        let _ = e.write_all("\n = help: ")
+        let _ = e.write_all(help)
+    }
+    let _ = e.write_all("\n")
+    1
+}
+
+// Writes the site into `dir`; false when a file cannot be written.
+fn write_site(
+    env: &Env,
+    ds: &Diagnostics,
+    site: &Site,
+    dir: []u8,
+    pkg: []u8,
+    std_only: bool,
+    warn: &mut u32,
+) Abort!bool {
+    var mdir = List(u8).init(heap.page())
+    defer mdir.deinit()
+    add(&mut mdir, dir)?
+    add(&mut mdir, "/m")?
+    var sdir = List(u8).init(heap.page())
+    defer sdir.deinit()
+    add(&mut sdir, dir)?
+    add(&mut sdir, "/src")?
+    if not make_dirs(env, mdir.as_slice()) or not make_dirs(env, sdir.as_slice()) { return Ok(false) }
+    var hp = List(u8).init(heap.page())
+    defer hp.deinit()
+    var ends = List(usize).init(heap.page())
+    defer ends.deinit()
+    href_pool(site, &mut hp, &mut ends)?
+    var fulls = List(u8).init(heap.page())
+    defer fulls.deinit()
+    var full_ends = List(usize).init(heap.page())
+    defer full_ends.deinit()
+    var i: usize = 0
+    while i < site.items.len() {
+        full_name(site, i, &mut fulls)?
+        full_ends.push(fulls.len())?
+        i = i +% 1
+    }
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var file = List(u8).init(heap.page())
+    defer file.deinit()
+    var ok = true
+    var m: u32 = 0
+    while (m as usize) < site.mods.len() {
+        var ls = LinkSet { names: List([]u8).init(heap.page()), hrefs: List([]u8).init(heap.page()) }
+        let lr = links_for(site, m, hp.as_slice(), ends.as_slice(), fulls.as_slice(), full_ends.as_slice(), &mut ls)
+        out.clear()
+        let r = if lr.is_ok() { module_page(env, site, warn, m, &ls, pkg, &mut out) } else { lr }
+        ls.deinit()
+        r?
+        let nm = match site.mods.get(m as usize) { Some(x) => x.name, None => break }
+        file.clear()
+        add(&mut file, site.get(nm))?
+        add(&mut file, ".html")?
+        ok = ok and write(env, mdir.as_slice(), file.as_slice(), out.as_slice())?
+        out.clear()
+        source_page(site, ds, m, pkg, &mut out)?
+        ok = ok and write(env, sdir.as_slice(), file.as_slice(), out.as_slice())?
+        m = m +% 1
+    }
+    out.clear()
+    index_page(site, pkg, std_only, &mut out)?
+    ok = ok and write(env, dir, "index.html", out.as_slice())?
+    out.clear()
+    search_index(site, fulls.as_slice(), full_ends.as_slice(), hp.as_slice(), ends.as_slice(), &mut out)?
+    ok = ok and write(env, dir, "search-index.js", out.as_slice())?
+    ok = ok and write(env, dir, "search.js", SEARCH_JS)?
+    ok = ok and write(env, dir, "style.css", STYLE)?
+    Ok(ok)
+}
+
+// `--open`: $BROWSER, else xdg-open, else open (macOS); a note when none runs.
+fn open_in_browser(env: &Env, page: []u8) void {
+    var tried = List(u8).init(heap.page())
+    defer tried.deinit()
+    let browser = env.vars().get("BROWSER") ?? ""
+    let openers: [3][]u8 = [browser, "xdg-open", "open"]
+    for o in &openers {
+        if o.len == 0 { continue }
+        let argv: [2][]u8 = [o, page]
+        let c = Command.new(&argv)
+        match env.spawner().spawn(heap.page(), &c) {
+            Ok(child) => {
+                let ok = match child.wait() {
+                    Ok(st) => st.success(),
+                    Err(_) => false,
+                }
+                if ok { return }
+            },
+            Err(_) => {},
+        }
+    }
+    var e = env.stderr()
+    let _ = e.write_all("note: could not open a browser; open ")
+    let _ = e.write_all(page)
+    let _ = e.write_all(" yourself (or set $BROWSER)\n")
+}
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn contains(hay: []u8, needle: []u8) bool {
+    if needle.len > hay.len { return false }
+    var i: usize = 0
+    while i +% needle.len <= hay.len {
+        if sub(hay, i, i +% needle.len) == needle { return true }
+        i = i +% 1
+    }
+    false
+}
+
+/// `charmi doc` (argv after `doc`): the exit status.
+pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var open = false
+    var out_dir: ?[]u8 = None
+    var stdlib: ?[]u8 = None
+    var what: ?[]u8 = None
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        if eq(a, "-h") or eq(a, "--help") {
+            var o = env.stdout()
+            let _ = o.write_all(DOC_USAGE)
+            return Ok(0)
+        } else if eq(a, "--open") {
+            open = true
+        } else if eq(a, "-o") or eq(a, "--stdlib") {
+            i = i +% 1
+            let v = *(argv.get(i) ?? return Ok(usage(env, "`", a, "` needs a DIR")))
+            if eq(a, "-o") { out_dir = Some(v) } else { stdlib = Some(v) }
+        } else if mem.starts_with(u8, a, "-") {
+            return Ok(usage(env, "unknown option `", a, "`"))
+        } else if what is Some(_) {
+            return Ok(usage(env, "unexpected argument `", a, "`"))
+        } else {
+            what = Some(a)
+        }
+        i = i +% 1
+    }
+    var std_dir = List(u8).init(heap.page())
+    defer std_dir.deinit()
+    testrun.stdlib_dir(env, stdlib, &mut std_dir)?
+    var site = Site {
+        pool: List(u8).init(heap.page()),
+        mods: List(Module).init(heap.page()),
+        items: List(Item).init(heap.page()),
+        warnings: 0,
+    }
+    let r = run(env, ds, &mut site, what, out_dir, std_dir.as_slice(), open)
+    site.deinit()
+    r
+}
+
+fn usage(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
+    var e = env.stderr()
+    let _ = e.write_all("error: ")
+    let _ = e.write_all(a)
+    let _ = e.write_all(b)
+    let _ = e.write_all(c)
+    let _ = e.write_all("\n\n")
+    let _ = e.write_all(DOC_USAGE)
+    2
+}
+
+fn run(
+    env: &Env,
+    ds: &mut Diagnostics,
+    site: &mut Site,
+    what: ?[]u8,
+    out_dir: ?[]u8,
+    std_dir: []u8,
+    open: bool,
+) Abort!u8 {
+    let std_only = match what { Some(w) => eq(w, "std"), None => false }
+    var pkg = List(u8).init(heap.page())
+    defer pkg.deinit()
+    var target = List(u8).init(heap.page())
+    defer target.deinit()
+    if std_only {
+        add(&mut pkg, "std")?
+        add(&mut target, "target/doc")?
+    } else {
+        let start: []u8 = what ?? "."
+        if not driver.is_dir(env, start) {
+            return Ok(refuse(env, "no such directory", "`charmi doc` takes a package directory or `std`"))
+        }
+        let found = match project.find_manifest(env, ds, start)? {
+            Some(f) => f,
+            None => {
+                return Ok(refuse(
+                    env,
+                    "`charmi doc` works on a package, and there is no charmi.toml here or above",
+                    "make a package with `charmi init`, cd into one, or run `charmi doc std` for the standard library",
+                ))
+            },
+        }
+        var manifest = List(u8).init(heap.page())
+        defer manifest.deinit()
+        add(&mut manifest, ds.get_text(found))?
+        let mp = manifest.as_slice()
+        var k = mp.len
+        while k > 0 and byte(mp, k -% 1) != 47 { k = k -% 1 }
+        let pdir = if k == 0 { "." } else { sub(mp, 0, k -% 1) }
+        let text = match env.fs().read_file(mp, heap.page()) {
+            Ok(b) => b,
+            Err(_) => return Ok(refuse(env, "cannot read charmi.toml", "check the file's permissions")),
+        }
+        let key: [2][]u8 = ["package", "name"]
+        let got = manifest_edit.lookup_str(text.as_slice(), &key, &mut pkg)
+        text.deinit()
+        _ = got?
+        if pkg.len() == 0 { add(&mut pkg, "package")? }
+        if not eq(pdir, ".") {
+            add(&mut target, pdir)?
+            add(&mut target, "/")?
+        }
+        add(&mut target, "target/doc")?
+        // the package's own modules: src/ when there is one, else its directory
+        var src = List(u8).init(heap.page())
+        defer src.deinit()
+        add(&mut src, pdir)?
+        add(&mut src, "/src")?
+        if not driver.is_dir(env, src.as_slice()) {
+            src.clear()
+            add(&mut src, pdir)?
+        }
+        read_tree(env, ds, site, src.as_slice(), "", false)?
+    }
+    read_tree(env, ds, site, std_dir, "std.", true)?
+    if ds.error_count() > 0 {
+        var o = List(u8).init(heap.page())
+        defer o.deinit()
+        ds.render(false, &mut o)?
+        var e = env.stderr()
+        let _ = e.write_all(o.as_slice())
+        let _ = e.write_all("error: `charmi doc` stopped: the modules above do not parse\n")
+        return Ok(1)
+    }
+    let dir: []u8 = out_dir ?? target.as_slice()
+    var warn: u32 = 0
+    let wrote = write_site(env, ds, site, dir, pkg.as_slice(), std_only, &mut warn)?
+    site.warnings = warn
+    if not wrote {
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        add(&mut m, "cannot write the documentation into `")?
+        add(&mut m, dir)?
+        add(&mut m, "`")?
+        return Ok(refuse(env, m.as_slice(), "check that the directory is writable, or pass `-o DIR`"))
+    }
+    var line = List(u8).init(heap.page())
+    defer line.deinit()
+    add(&mut line, "  Documented ")?
+    doctest.add_dec(&mut line, site.mods.len() as u64)?
+    add(&mut line, " modules (")?
+    doctest.add_dec(&mut line, site.items.len() as u64)?
+    add(&mut line, " items) in ")?
+    add(&mut line, dir)?
+    if site.warnings > 0 {
+        add(&mut line, "; ")?
+        doctest.add_dec(&mut line, site.warnings as u64)?
+        add(&mut line, if site.warnings == 1 { " warning" } else { " warnings" })?
+    }
+    add(&mut line, "\n")?
+    var page = List(u8).init(heap.page())
+    defer page.deinit()
+    add(&mut page, dir)?
+    add(&mut page, "/index.html")?
+    var e = env.stderr()
+    let _ = e.write_all(line.as_slice())
+    let _ = e.write_all("   Generated ")
+    let _ = e.write_all(page.as_slice())
+    let _ = e.write_all("\n")
+    if open { open_in_browser(env, page.as_slice()) }
+    Ok(0)
+}
+
+test "module_name" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    module_name("/p/src/geo/point.charmi", "/p/src", "", &mut out)?
+    testing.expect_eq([]u8, "geo.point", out.as_slice())?
+    out.clear()
+    module_name("std/mem.charmi", "std", "std.", &mut out)?
+    testing.expect_eq([]u8, "std.mem", out.as_slice())?
+}
+
+test "line_of" {
+    let starts: [3]u32 = [0, 10, 25]
+    testing.expect_eq(u32, 1, line_of(&starts, 0))?
+    testing.expect_eq(u32, 2, line_of(&starts, 10))?
+    testing.expect_eq(u32, 3, line_of(&starts, 99))?
+}
+
+test "js_text escapes what could end the script" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    js_text(&mut out, "a\"b\\c</script>")?
+    testing.expect_eq([]u8, "a\\\"b\\\\c\\u003c/script>", out.as_slice())?
+}
