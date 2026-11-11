@@ -255,6 +255,18 @@ std.sync is in llm.md §8.  Friction and design, not bugs (the diagnostics are r
 - `defer { r }.drop()` parses as `defer { r }` and a statement `.drop()`: L010 and a T018; a help for a `.` right after a `defer` block
   could name `defer r.drop()`.
 
+### Found by the 11e reviews (2026-11-10)
+Fixed in the slice: no N001 cascade after a `let .. else` pattern of the wrong type, an N001 help for a pattern name used in the
+`else` block, L014 (not the generic L006) for a tuple or struct of linear enums, T023 wording "unreachable alternative" for a dead
+`|` alternative of an `is` / `let .. else` pattern, the always-true `is` test no longer T023 (D-1630 item 8 promised it), docs on
+what `else |other|` binds.  Recorded, not fixed:
+- `else |other|` binds the whole value, and a `match other` must still name the variant that matched (no narrowing), so a linear
+  `Result` / enum without a consuming method needs a never-taken arm.  Fix: flow facts (11n) narrowing a value to the variants a
+  failed test leaves, or binding the payload when exactly one other variant carries one; both need a design decision.
+- `let x = opt else { .. }` (a bare name: T023 with a help naming `let Some(x) = ..`) is followed by the T001s of the later uses of
+  `x` (which has type `?T`).
+- With `else |_| { .. }` on a linear scrutinee, L014's help still says `else |other|`; it could say that `|_|` drops the value.
+
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
 S007 for `is` chained with a comparison.  Recorded, not fixed:
