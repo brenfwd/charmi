@@ -18,6 +18,7 @@
 
 import std.crypto.ct
 import std.crypto.openssl
+import std.crypto.secret.Secret
 import std.testing
 
 /// What a std.crypto operation can fail with.
@@ -132,6 +133,16 @@ pub const Aes128Cfb8 = @send(true) linear struct {
     /// A decrypting cipher for `key` and the initial vector `iv`.
     pub fn decryptor(key: &[16]u8, iv: &[16]u8) CryptoError!Aes128Cfb8 { make_cfb8(key, iv, 0) }
 
+    /// An encrypting cipher for the secret `key` and `iv`.
+    pub fn encryptor_for(key: &Secret(16), iv: &[16]u8) CryptoError!Aes128Cfb8 {
+        make_cfb8(key.expose(), iv, 1)
+    }
+
+    /// A decrypting cipher for the secret `key` and `iv`.
+    pub fn decryptor_for(key: &Secret(16), iv: &[16]u8) CryptoError!Aes128Cfb8 {
+        make_cfb8(key.expose(), iv, 0)
+    }
+
     /// Transforms `input` into `out`, which must have the same length
     /// (`Err(InvalidLength)` otherwise, with nothing written).  An empty
     /// input does nothing.
@@ -151,6 +162,32 @@ pub const Aes128Cfb8 = @send(true) linear struct {
         // allows the input and output to be the same) and `ctx_at(self.h)` is
         // live.
         unsafe { stream(ctx_at(self.h), a, a, buf.len) }
+    }
+
+    // The shift register: the IV the next byte is transformed under (the last
+    // 16 ciphertext bytes, or the IV at the start).  For std.pipe.cipher's
+    // look at a prefix without advancing the cipher.
+    pub(package) fn current_iv(self: &Self) CryptoError![16]u8 {
+        var iv: [16]u8 = [0u8] ** 16
+        // SAFETY: `iv` is 16 writable bytes, AES's IV length; the context is
+        // live.
+        let r = unsafe {
+            openssl.EVP_CIPHER_CTX_get_updated_iv(
+                ctx_at(self.h),
+                @bit_cast(*mut u8, &mut iv as *mut [16]u8),
+                16,
+            )
+        }
+        if r != 1 { return Err(backend()) }
+        Ok(iv)
+    }
+
+    // Restarts the cipher at `iv` (same key and direction).  Only for a
+    // peek's scratch decryptor: restarting an encryptor reuses an IV.
+    pub(package) fn restart(self: &mut Self, iv: &[16]u8) CryptoError!void {
+        let ivs: []u8 = iv
+        // SAFETY: the context is live and keyed; `iv` is 16 bytes.
+        unsafe { cipher_init(ctx_at(self.h), None, None, Some(ivs.ptr), -1) }
     }
 
     /// Frees the OpenSSL context (which wipes its key schedule).
@@ -174,189 +211,281 @@ fn make_cfb8(key: &[16]u8, iv: &[16]u8, enc: i32) CryptoError!Aes128Cfb8 {
     Ok(c)
 }
 
+/// The AEADs std.crypto has: 32-byte keys, 12-byte nonces, 16-byte tags.
+pub const AeadAlgo = enum {
+    /// AES-256-GCM (NIST SP 800-38D).
+    Aes256Gcm,
+    /// ChaCha20-Poly1305 (RFC 8439): fast without AES instructions.
+    ChaCha20Poly1305,
+}
+
 /// AES-256 in GCM mode (NIST SP 800-38D): an AEAD with 96-bit nonces and
 /// 128-bit tags.  `seal` encrypts and authenticates a message and its
 /// additional data in one call; `open` checks and decrypts, releasing
 /// nothing unless the tag matches.
 ///
 /// A nonce must never repeat under one key: that is the caller's duty
-/// (a counter, or 12 bytes from `Random.fill` for each message).  There
-/// is no streaming AEAD in v1.
-pub const Aes256Gcm = @send(true) linear struct {
-    key: [32]u8,
-    h: usize,
+/// (a counter, or 12 bytes from `Random.fill` for each message); std.pipe's
+/// `Aes256Gcm` layer owns its nonces.  There is no streaming AEAD in v1.
+pub const Aes256Gcm = Aead(AeadAlgo.Aes256Gcm)
 
-    /// A cipher for `key` (kept in the value and wiped by `deinit`).
-    pub fn init(key: &[32]u8) CryptoError!Aes256Gcm {
-        let c = Aes256Gcm { key: *key, h: new_ctx()? }
-        errdefer c.deinit()
-        // SAFETY: a constant query.
-        let cipher = unsafe { openssl.EVP_aes_256_gcm() } ?? return Err(backend())
-        // SAFETY: `ctx_at(c.h)` is live; no key or IV yet.
-        unsafe { cipher_init(ctx_at(c.h), Some(cipher), None, None, 1)? }
-        Ok(c)
-    }
+/// ChaCha20-Poly1305 (RFC 8439), the same interface as `Aes256Gcm`.
+pub const ChaCha20Poly1305 = Aead(AeadAlgo.ChaCha20Poly1305)
 
-    // Re-initializes the context for one message: the cipher, a 12-byte
-    // IV, then the key and `nonce`, in direction `enc`.
-    fn begin(self: &mut Self, nonce: &[12]u8, enc: i32) CryptoError!void {
-        // SAFETY: a constant query.
-        let cipher = unsafe { openssl.EVP_aes_256_gcm() } ?? return Err(backend())
-        let ks: []u8 = &self.key
-        let ns: []u8 = nonce
-        // SAFETY: the context is live; the key is 32 bytes and the nonce 12,
-        // the IV length set just before it.
-        unsafe {
-            cipher_init(ctx_at(self.h), Some(cipher), None, None, enc)?
-            let r = openssl.EVP_CIPHER_CTX_ctrl(
-                ctx_at(self.h),
-                openssl.EVP_CTRL_GCM_SET_IVLEN,
-                12,
-                None,
-            )
-            if r != 1 { return Err(backend()) }
-            cipher_init(ctx_at(self.h), None, Some(ks.ptr), Some(ns.ptr), enc)?
+/// An AEAD of `algo` (`Aes256Gcm`, `ChaCha20Poly1305`): one OpenSSL context
+/// and the key, which `deinit` wipes.
+pub fn Aead(comptime algo: AeadAlgo) type {
+    @send(true) linear struct {
+        key: Secret(32),
+        h: usize,
+
+        /// A cipher for `key` (copied into the value and wiped by
+        /// `deinit`).  `with_secret` takes a `crypto.Secret(32)`.
+        pub fn init(key: &[32]u8) CryptoError!Self {
+            let s = Secret(32).from(key)
+            let r = Self.with_secret(&s)
+            s.deinit()
+            r
         }
-        Ok()
-    }
 
-    // Feeds the additional data (no output).
-    fn aad(self: &mut Self, aad: []u8) CryptoError!void {
-        var rest = aad
-        while rest.len > 0 {
-            var take = rest.len
-            if take > MAX_CALL { take = MAX_CALL }
-            let part = rest.slice(0, take) ?? return Err(CryptoError.InvalidLength)
-            let inl = i32.try_from(take) ?? return Err(CryptoError.InvalidLength)
-            var outl: i32 = 0
-            // SAFETY: `part` is `inl` readable bytes; a NULL output makes
-            // it additional data; the context is live.
-            let r = unsafe {
-                openssl.EVP_CipherUpdate(ctx_at(self.h), None, &mut outl as *mut i32, part.ptr, inl)
-            }
-            if r != 1 { return Err(backend()) }
-            rest = rest.slice(take, rest.len) ?? return Err(CryptoError.InvalidLength)
+        /// A cipher for the secret `key` (a copy, wiped by `deinit`).
+        pub fn with_secret(key: &Secret(32)) CryptoError!Self {
+            let h = new_ctx()?
+            let c = Self { key: key.duplicate(), h: h }
+            errdefer c.deinit()
+            // SAFETY: `ctx_at(c.h)` is live; no key or IV yet.
+            unsafe { cipher_init(ctx_at(c.h), Some(evp_aead(algo)?), None, None, 1)? }
+            Ok(c)
         }
-        Ok()
-    }
 
-    // `EVP_CipherFinal_ex`: GCM emits no bytes here; 0 is a tag mismatch
-    // when decrypting.
-    fn final(self: &mut Self) bool {
-        var tail: [16]u8 = [0u8] ** 16
-        var outl: i32 = 0
-        // SAFETY: `tail` has room for a block (GCM writes none);
-        // the context is live.
-        let r = unsafe {
-            openssl.EVP_CipherFinal_ex(
-                ctx_at(self.h),
-                @bit_cast(*mut u8, &mut tail as *mut [16]u8),
-                &mut outl as *mut i32,
+        /// Encrypts `plaintext` into `out` (the same length) and writes the
+        /// tag that authenticates it and `aad`.  `out.len != plaintext.len` is
+        /// `Err(InvalidLength)` with nothing written.
+        pub fn seal(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            plaintext: []u8,
+            out: []mut u8,
+            tag: &mut [16]u8,
+        ) CryptoError!void {
+            if out.len != plaintext.len { return Err(CryptoError.InvalidLength) }
+            aead_seal(
+                self.h,
+                algo,
+                self.key.expose(),
+                nonce,
+                aad,
+                addr(plaintext),
+                addr_mut(out),
+                out.len,
+                tag,
             )
         }
-        r == 1 and outl == 0
-    }
 
-    /// Encrypts `plaintext` into `out` (the same length) and writes the
-    /// tag that authenticates it and `aad`.  `out.len != plaintext.len` is
-    /// `Err(InvalidLength)` with nothing written.
-    pub fn seal(
-        self: &mut Self,
-        nonce: &[12]u8,
-        aad: []u8,
-        plaintext: []u8,
-        out: []mut u8,
-        tag: &mut [16]u8,
-    ) CryptoError!void {
-        if out.len != plaintext.len { return Err(CryptoError.InvalidLength) }
-        self.begin(nonce, 1)?
-        self.aad(aad)?
-        if plaintext.len > 0 {
-            // SAFETY: `plaintext` / `out` are `plaintext.len` readable /
-            // writable bytes; the context is live.
-            unsafe { stream(ctx_at(self.h), addr(plaintext), addr_mut(out), plaintext.len)? }
+        /// `seal` with the plaintext in `buf`, encrypted in place.
+        pub fn seal_in_place(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            buf: []mut u8,
+            tag: &mut [16]u8,
+        ) CryptoError!void {
+            let a = addr_mut(buf)
+            aead_seal(self.h, algo, self.key.expose(), nonce, aad, a, a, buf.len, tag)
         }
-        if not self.final() { return Err(backend()) }
-        // SAFETY: `tag` is 16 writable bytes, the tag length asked for.
-        let r = unsafe {
-            openssl.EVP_CIPHER_CTX_ctrl(
-                ctx_at(self.h),
-                openssl.EVP_CTRL_GCM_GET_TAG,
-                16,
-                Some(@bit_cast(*mut u8, tag as *mut [16]u8)),
-            )
-        }
-        if r != 1 { return Err(backend()) }
-        Ok()
-    }
 
-    /// Checks `tag` against `ciphertext` and `aad` and decrypts into `out`
-    /// (the same length; `Err(InvalidLength)` otherwise).  A mismatch is
-    /// `Err(AuthFailed)`; on every `Err` `out` is wiped with `ct.zero`, so
-    /// unauthenticated plaintext is never released.
-    pub fn open(
-        self: &mut Self,
-        nonce: &[12]u8,
-        aad: []u8,
-        ciphertext: []u8,
-        tag: &[16]u8,
-        out: []mut u8,
-    ) CryptoError!void {
-        if out.len != ciphertext.len {
-            ct.zero(out)
-            return Err(CryptoError.InvalidLength)
-        }
-        match self.open_raw(nonce, aad, ciphertext, tag, out) {
-            Ok(_) => Ok(),
-            Err(e) => {
+        /// Checks `tag` against `ciphertext` and `aad` and decrypts into `out`
+        /// (the same length; `Err(InvalidLength)` otherwise).  A mismatch is
+        /// `Err(AuthFailed)`; on every `Err` `out` is wiped with `ct.zero`, so
+        /// unauthenticated plaintext is never released.
+        pub fn open(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            ciphertext: []u8,
+            tag: &[16]u8,
+            out: []mut u8,
+        ) CryptoError!void {
+            if out.len != ciphertext.len {
                 ct.zero(out)
-                Err(e)
-            },
+                return Err(CryptoError.InvalidLength)
+            }
+            let r = aead_open(
+                self.h,
+                algo,
+                self.key.expose(),
+                nonce,
+                aad,
+                addr(ciphertext),
+                addr_mut(out),
+                out.len,
+                tag,
+            )
+            if r is Err(_) { ct.zero(out) }
+            r
+        }
+
+        /// `open` with the ciphertext in `buf`, decrypted in place (wiped on
+        /// every `Err`).
+        pub fn open_in_place(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            buf: []mut u8,
+            tag: &[16]u8,
+        ) CryptoError!void {
+            let a = addr_mut(buf)
+            let r = aead_open(self.h, algo, self.key.expose(), nonce, aad, a, a, buf.len, tag)
+            if r is Err(_) { ct.zero(buf) }
+            r
+        }
+
+        /// Wipes the key (`ct.zero`, a store the optimizer keeps) and frees
+        /// the OpenSSL context (which wipes its own copy).
+        pub fn deinit(self: Self) void {
+            let Self { key, h } = self
+            key.deinit()
+            // SAFETY: `h` came from `new_ctx` and this is its only release.
+            unsafe { free_ctx(ctx_at(h)) }
         }
     }
+}
 
-    fn open_raw(
-        self: &mut Self,
-        nonce: &[12]u8,
-        aad: []u8,
-        ciphertext: []u8,
-        tag: &[16]u8,
-        out: []mut u8,
-    ) CryptoError!void {
-        self.begin(nonce, 0)?
-        self.aad(aad)?
-        if ciphertext.len > 0 {
-            // SAFETY: `ciphertext` / `out` are `ciphertext.len` readable /
-            // writable bytes; the context is live.
-            unsafe { stream(ctx_at(self.h), addr(ciphertext), addr_mut(out), ciphertext.len)? }
+// OpenSSL's cipher for `algo`.
+fn evp_aead(algo: AeadAlgo) CryptoError!*openssl.EVP_CIPHER {
+    // SAFETY: constant queries.
+    let c = unsafe {
+        match algo {
+            AeadAlgo.Aes256Gcm => openssl.EVP_aes_256_gcm(),
+            AeadAlgo.ChaCha20Poly1305 => openssl.EVP_chacha20_poly1305(),
         }
-        var expected: [16]u8 = *tag
-        // SAFETY: `expected` is the 16-byte tag; OpenSSL copies it.
+    }
+    match c {
+        Some(p) => Ok(p),
+        None => Err(backend()),
+    }
+}
+
+// Re-initializes context `h` for one message: the cipher, a 12-byte IV, then
+// the key and `nonce`, in direction `enc`; then the additional data.
+fn aead_begin(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    enc: i32,
+) CryptoError!void {
+    let cipher = evp_aead(algo)?
+    let ks: []u8 = key
+    let ns: []u8 = nonce
+    // SAFETY: the context is live; the key is 32 bytes and the nonce 12,
+    // the IV length set just before it.
+    unsafe {
+        cipher_init(ctx_at(h), Some(cipher), None, None, enc)?
+        let r = openssl.EVP_CIPHER_CTX_ctrl(ctx_at(h), openssl.EVP_CTRL_AEAD_SET_IVLEN, 12, None)
+        if r != 1 { return Err(backend()) }
+        cipher_init(ctx_at(h), None, Some(ks.ptr), Some(ns.ptr), enc)?
+    }
+    var rest = aad
+    while rest.len > 0 {
+        var take = rest.len
+        if take > MAX_CALL { take = MAX_CALL }
+        let part = rest.slice(0, take) ?? return Err(CryptoError.InvalidLength)
+        let inl = i32.try_from(take) ?? return Err(CryptoError.InvalidLength)
+        var outl: i32 = 0
+        // SAFETY: `part` is `inl` readable bytes; a NULL output makes it
+        // additional data; the context is live.
         let r = unsafe {
-            openssl.EVP_CIPHER_CTX_ctrl(
-                ctx_at(self.h),
-                openssl.EVP_CTRL_GCM_SET_TAG,
-                16,
-                Some(@bit_cast(*mut u8, &mut expected as *mut [16]u8)),
-            )
+            openssl.EVP_CipherUpdate(ctx_at(h), None, &mut outl as *mut i32, part.ptr, inl)
         }
         if r != 1 { return Err(backend()) }
-        if not self.final() {
-            let _ = openssl.take_error()
-            return Err(CryptoError.AuthFailed)
-        }
-        Ok()
+        rest = rest.slice(take, rest.len) ?? return Err(CryptoError.InvalidLength)
     }
+    Ok()
+}
 
-    /// Wipes the key (`ct.zero`, a store the optimizer keeps) and frees
-    /// the OpenSSL context (which wipes its own copy).
-    pub fn deinit(self: Self) void {
-        var me = self
-        ct.zero(&mut me.key)
-        let Aes256Gcm { key: _, h } = me
-        // SAFETY: `h` came from `new_ctx` and this is its only release.
-        unsafe { free_ctx(ctx_at(h)) }
+// `EVP_CipherFinal_ex`: an AEAD emits no bytes here; 0 is a tag mismatch
+// when decrypting.
+fn aead_final(h: usize) bool {
+    var tail: [16]u8 = [0u8] ** 16
+    var outl: i32 = 0
+    // SAFETY: `tail` has room for a block (the AEADs write none); the context
+    // is live.
+    let r = unsafe {
+        openssl.EVP_CipherFinal_ex(
+            ctx_at(h),
+            @bit_cast(*mut u8, &mut tail as *mut [16]u8),
+            &mut outl as *mut i32,
+        )
     }
+    r == 1 and outl == 0
+}
+
+// Seals the `n` bytes at `src` into `dst` (the same address for in place)
+// and writes the tag.  The callers pass slices of `n` bytes.
+fn aead_seal(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    src: usize,
+    dst: usize,
+    n: usize,
+    tag: &mut [16]u8,
+) CryptoError!void {
+    aead_begin(h, algo, key, nonce, aad, 1)?
+    // SAFETY: `src` / `dst` are `n` readable / writable bytes (the callers'
+    // slices); the context is live.
+    if n > 0 { unsafe { stream(ctx_at(h), src, dst, n)? } }
+    if not aead_final(h) { return Err(backend()) }
+    // SAFETY: `tag` is 16 writable bytes, the tag length asked for.
+    let r = unsafe {
+        openssl.EVP_CIPHER_CTX_ctrl(
+            ctx_at(h),
+            openssl.EVP_CTRL_AEAD_GET_TAG,
+            16,
+            Some(@bit_cast(*mut u8, tag as *mut [16]u8)),
+        )
+    }
+    if r != 1 { return Err(backend()) }
+    Ok()
+}
+
+// Decrypts the `n` bytes at `src` into `dst` and checks `tag`
+// (`AuthFailed`); the callers wipe `dst` on `Err`.
+fn aead_open(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    src: usize,
+    dst: usize,
+    n: usize,
+    tag: &[16]u8,
+) CryptoError!void {
+    aead_begin(h, algo, key, nonce, aad, 0)?
+    // SAFETY: as in `aead_seal`.
+    if n > 0 { unsafe { stream(ctx_at(h), src, dst, n)? } }
+    var expected: [16]u8 = *tag
+    // SAFETY: `expected` is the 16-byte tag; OpenSSL copies it.
+    let r = unsafe {
+        openssl.EVP_CIPHER_CTX_ctrl(
+            ctx_at(h),
+            openssl.EVP_CTRL_AEAD_SET_TAG,
+            16,
+            Some(@bit_cast(*mut u8, &mut expected as *mut [16]u8)),
+        )
+    }
+    if r != 1 { return Err(backend()) }
+    if not aead_final(h) {
+        let _ = openssl.take_error()
+        return Err(CryptoError.AuthFailed)
+    }
+    Ok()
 }
 
 // -- tests ----------------------------------------------------------------------
@@ -444,4 +573,54 @@ test "GCM: seal, open and a flipped tag byte" {
         auth = true
     }
     testing.expect(ok1 and ok2 and auth and ct.eq(&junk, &pt))?
+}
+
+test "ChaCha20-Poly1305: RFC 8439 2.8.2, then in place, then a flipped byte" {
+    var key: [32]u8 = [0u8] ** 32
+    for i in 0usize..32 { key[i] = 0x80u8 +% i.truncate(u8) }
+    var nonce: [12]u8 = [0u8] ** 12
+    unhex("070000004041424344454647", &mut nonce)
+    var aad: [12]u8 = [0u8] ** 12
+    unhex("50515253c0c1c2c3c4c5c6c7", &mut aad)
+    let pt =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let secret = Secret(32).take(&mut key)
+    defer secret.deinit()
+    var g = ChaCha20Poly1305.with_secret(&secret)?
+    defer g.deinit()
+    var buf: [114]u8 = [0u8] ** 114
+    for i in 0usize..114 { buf[i] = *(pt.get(i) ?? return Err(testing.fail("short vector"))) }
+    var tag: [16]u8 = [0u8] ** 16
+    g.seal_in_place(&nonce, &aad, &mut buf, &mut tag)?
+    testing.expect(
+        hex_eq(
+            &buf,
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+        ),
+    )?
+    testing.expect(hex_eq(&tag, "1ae10b594f09e26a7e902ecbd0600691"))?
+    g.open_in_place(&nonce, &aad, &mut buf, &tag)?
+    testing.expect(ct.eq(&buf, pt))?
+    g.seal_in_place(&nonce, &aad, &mut buf, &mut tag)?
+    buf[3] = buf[3] ^ 0x40
+    testing.expect(g.open_in_place(&nonce, &aad, &mut buf, &tag) is Err(CryptoError.AuthFailed))?
+    var wiped = true
+    for b in buf {
+        if b != 0 { wiped = false }
+    }
+    testing.expect(wiped)?
+}
+
+test "CFB8: the Secret constructors match the byte ones" {
+    var raw: [16]u8 = [0u8] ** 16
+    unhex("2b7e151628aed2a6abf7158809cf4f3c", &mut raw)
+    let iv: [16]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let key = Secret(16).take(&mut raw)
+    defer key.deinit()
+    var e = Aes128Cfb8.encryptor_for(&key, &iv)?
+    defer e.deinit()
+    var pt: [18]u8 = [0u8] ** 18
+    unhex("6bc1bee22e409f96e93d7e117393172aae2d", &mut pt)
+    e.update_in_place(&mut pt)?
+    testing.expect(hex_eq(&pt, "3b79424c9c0dd436bace9e0ed4586a4f32b9"))?
 }

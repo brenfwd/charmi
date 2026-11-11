@@ -971,3 +971,10 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
   runner).  Cheap to move into the CLI; harmless.
 - **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.
+
+## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
+- A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
+- Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
+- `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
+- The server and bot `Layers` differ by one `crypt` line; a stack-composition helper is not worth it for two uses.
+- A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).

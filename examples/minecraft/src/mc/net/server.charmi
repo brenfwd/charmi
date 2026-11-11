@@ -110,12 +110,15 @@ import std.wire.In
 /// deepest path (the online login spawning `curl`: `posix_spawnp` has the
 /// default 64 KiB extern stack hint) is 84 KiB at -O0 and 78 KiB at -O2
 /// (2026-11-02), over the 48 KiB a 64 KiB stack leaves below std.fiber's
-/// 16 KiB reserve: so 128 KiB (decisions D-401).
-pub const CONN_STACK: usize = 131072
+/// 16 KiB reserve: so 128 KiB (decisions D-401).  With the connection's
+/// std.pipe stack (D-1894) the deepest path also runs through its layers
+/// down to OpenSSL's `ERR_get_error` (the same 64 KiB default hint): 123 KiB
+/// at -O0, so 256 KiB.  Only the pages a fiber touches are resident.
+pub const CONN_STACK: usize = 262144
 /// The acceptor's stack: it may run a connection's closure itself (a
 /// failed spawn), so it needs a connection's and a little more (86 KiB at
-/// -O0).
-pub const ACCEPT_STACK: usize = 131072
+/// -O0; 126 KiB with the stack's layers).
+pub const ACCEPT_STACK: usize = 262144
 /// The router's stack.
 pub const ROUTER_STACK: usize = 65536
 /// The most players a status sample lists (vanilla's 12).
@@ -823,10 +826,13 @@ fn online_login(
         Err(AuthError.Crypto(_)) => return Ok(Reason.CryptoFailed),
         Err(AuthError.OutOfMemory) => return Err(ConnError.OutOfMemory),
     }
-    c.enable_encryption(&secret)?
-    if not token_ok { return Ok(Reason.BadToken) }
+    // The stack keeps its own copy of the secret; this one is only for the hash.
+    let enabled = c.enable_encryption(&secret)
     var hash: [41]u8 = [0u8] ** 41
-    let hl = online.server_hash("", &secret, key.der.as_slice(), &mut hash)
+    let hl = online.server_hash("", secret.expose(), key.der.as_slice(), &mut hash)
+    secret.deinit()
+    enabled?
+    if not token_ok { return Ok(Reason.BadToken) }
     let profile = match session.has_joined(
         ctx.spawner,
         ctx.alloc,
@@ -915,7 +921,7 @@ fn login_success(
     if u32.try_from(ctx.cfg.compression_threshold) is Some(t) {
         let v = i32.try_from(t) ?? i32.MAX
         c.send_packet(login.SetCompression, &login.SetCompression { threshold: v }, w)?
-        c.set_compression(t)
+        c.set_compression(t)?
     }
     let player = profile.name.as_bytes()
     let ok = login.LoginSuccess {

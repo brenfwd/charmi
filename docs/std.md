@@ -656,8 +656,10 @@ See examples/39_compress.charmi.
 ## Cryptography (phase 6f)
 
 `std.crypto` (decisions D-368..D-374) has secure random numbers,
-constant-time helpers, AES-256-GCM for new protocols, and AES-128-CFB8
-and RSA PKCS#1 v1.5 for old protocols that require them.  AES and RSA call
+constant-time helpers, `Secret(N)` key material, AES-256-GCM and
+ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
+for old protocols that require them (std.pipe's layers over them:
+"Encryption" in the std.pipe section).  AES and RSA call
 OpenSSL 3 (libcrypto), so a program importing `std.crypto.aes` or
 `std.crypto.rsa` links `-lcrypto`; `std.crypto.random` and `std.crypto.ct`
 link nothing.
@@ -702,6 +704,21 @@ g.deinit()
   padding decrypts to a random-looking message rather than an error, so a
   wrong key is noticed by the protocol later.  No OAEP, signatures or PEM
   in v1.
+* **`Secret(N)`** (`std.crypto.secret`, D-1890) holds key material:
+  linear (no implicit copy; `duplicate()` is the explicit one), wiped by
+  `deinit` (`ct.zero`), compared only in constant time (`eq`, `eq_bytes`),
+  and never printed: `fmt("{}", &key)` or `{:?}` is a compile error
+  ("`Secret(16)` cannot be formatted: key material is never printed"), and
+  inside another value's debug text it shows as `Secret(16) { .. }`.  Make
+  one with `Secret(16).take(&mut buf)` (copies, then wipes `buf`),
+  `from(&bytes)` (a copy; the caller keeps the original), `take_slice(s)`
+  or `random(&rng)`; read it with `expose()` (a name a review can grep).
+  `Aes256Gcm.with_secret(&key)`, `ChaCha20Poly1305.with_secret(&key)` and
+  `Aes128Cfb8.encryptor_for(&key, &iv)` / `decryptor_for` take one.  A
+  move is a bitwise copy, so the storage a `Secret` moved out of keeps its
+  bytes until reused.
+* **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (OpenSSL's, RFC
+  8439); both also have `seal_in_place` / `open_in_place`.
 * Every cipher and key is linear: release it with `deinit()`; an
   `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values:
   `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
@@ -1070,7 +1087,10 @@ the next frame written.
 **Bounds.**  The framer's `max` bounds a frame and is checked as soon as the prefix is complete; the read-ahead
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
-and one output buffer.
+and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
+`io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
+is refused from its prefix with the framer's usual error, as examples/minecraft does for its handshake, status and
+login states.
 
 **Errors** end the stream: after a framer error `next` returns the same error again; close the connection.
 They name the layer and the frame: "framing: frame 0: `frame`: length 0 is under min 1 (at byte 0)", "sum:
@@ -1089,14 +1109,15 @@ pub const Xor = struct {
     pub const NAME: []u8 = "xor"
     pub key: u8,
 
-    pub fn decode_in_place(self: &mut Self, buf: []mut u8) void {
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
         for k in 0..buf.len {
             buf[k] = buf[k] ^ self.key
             self.key = self.key +% 1
         }
+        Ok()
     }
 
-    pub fn encode_in_place(self: &mut Self, buf: []mut u8) void { self.decode_in_place(buf) }
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void { self.decode_in_place(buf) }
 }
 
 // A frame layer: rewrites the frame (a List(u8) the stack reuses); a `pipe.Reject` names what is wrong.
@@ -1154,8 +1175,48 @@ use `Translate(In)` and `match` inside.  `decode` is generic, so test the type w
 message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
 `Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
-framer errors count stream bytes, not the buffer's.  Still to come (D-1845): ciphers over `crypto.Secret(N)`, AEAD
-records with owned nonces, `@audited`, line / datagram framers and protocol upgrades.
+framer errors count stream bytes, not the buffer's.  Still to come (D-1845): `@audited`, line / datagram framers and
+protocol upgrades.
+
+**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
+builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a
+`pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
+wipes it once both directions are made, so one key is not enabled twice by accident).
+
+```
+const Io = pipe.Stack(struct {
+    pub crypt: pipe.Switch(cipher.Aes128Cfb8),                     // Minecraft: key = IV = the shared secret
+    pub framing: pipe.Framed(MC, FRAME),
+    pub zip: pipe.Switch(pipe.Zlib),
+})
+link.enable_key(cipher.Aes128Cfb8, crypto.Secret(16).take(&mut shared))?   // right after the frame that says so
+
+const Server = pipe.Stack(struct {
+    pub framing: pipe.Framed(P, F),
+    pub seal: pipe.Switch(cipher.ChaCha20Poly1305(.Server)),       // AEAD records; the peer declares `.Client`
+    pub zip: pipe.Switch(pipe.Zlib),                               // above the seal: compress, then encrypt
+})
+link.enable_key(cipher.ChaCha20Poly1305(.Server), key)?            // key: crypto.Secret(32)
+```
+
+`cipher.Aes128Cfb8` is a byte layer (unauthenticated: for protocols that mandate it).  `cipher.ChaCha20Poly1305(role)`
+and `cipher.Aes256Gcm(role)` are frame layers: each frame is `[ciphertext][16-byte tag]` (`cipher.TAG_LEN`), sealed
+under the next nonce of its direction, a 4-byte direction prefix (client to server, server to client: the `role`) and a
+64-bit counter.  Nonces are owned by the layer: never passed in, never reused, never wrapped (frame 2^64 - 1 is
+`Reject.NonceExhausted`).  A frame that was altered, replayed, reordered, dropped, or sealed by a side with the wrong
+role or key is `Reject.AuthFailed` ("chacha20-poly1305: frame 3: authentication failed: the frame was altered,
+replayed or reordered, or not sealed with this key (or both ends declare the same role)"), its bytes wiped; unlike other frame layers, every later frame is
+refused too, so a frame cannot be deleted by corrupting it.  A frame under 16 bytes is `TooSmall`.  `link.enable(T, x)`
+with a linear `T` is a compile error pointing at `enable_key`; a linear layer outside a `Switch` is one too.
+`enable_key` of a layer that is already on is `Error.AlreadyOn` (a new key would restart the nonces): `disable` it
+first, on purpose.  The end of the stream is not authenticated (a peer or attacker can cut it at a frame boundary):
+a protocol that needs it sends its own close message.  Key sizes: `cipher.Aes128Cfb8.KEY` is `Secret(16)`, the AEADs' `Secret(32)`; from network input,
+`crypto.Secret(16).take_slice(bytes) ?? return Err(..)`.  A key both sides of one process use is `defer key.deinit()`
+plus `key.duplicate()` per use.
+
+A byte layer's `decode_in_place` / `encode_in_place` return `pipe.Reject!void` (a cipher backend can fail); a linear
+byte layer also gives `peek_in_place(buf)` (decode without advancing: the framer reads a prefix through it), and every
+keyed layer gives `KEY` (its key type), `reading(&key)` / `writing(&key)` and `deinit`.
 
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1806)
 

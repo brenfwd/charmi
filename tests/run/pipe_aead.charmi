@@ -1,0 +1,521 @@
+// Phase 11y unit 4 (D-1890, D-1891): std.pipe.cipher's layers in a stack.  Minecraft's byte cipher
+// (`cipher.Aes128Cfb8`, key = IV = the shared secret) switched on after "login" while the reader already holds
+// every later frame in its read-ahead (whole, and one byte at a time), checked against std.crypto's CFB8 run
+// over the same bytes; the AEAD record layers (`ChaCha20Poly1305(role)`, `Aes256Gcm(role)`) with Zlib above
+// them, both directions over one key; a flipped tag byte, a flipped ciphertext byte, a replayed frame, a
+// swapped pair of frames, a short frame and two sides that both claim to be the client all refused with the
+// layer's error; a keyed layer switched on twice refused (`AlreadyOn`), off and on again;
+// and a fuzz run: random frames, random switch points and feed sizes round-trip exactly, and a flipped bit in
+// a sealed stream is always a `Layer` error, never a wrong frame; after a refused frame every later one is refused.
+// expect-output:
+// cfb8 all at once: [hi] [login] [secret1] [secret2] | none
+// cfb8 one byte at a time: [hi] [login] [secret1] [secret2] | none
+// cfb8 matches std.crypto: true
+// chacha20-poly1305: server got [one] [two] [three] | none; client got [ack one] [ack two] [ack three] | none
+// aes-256-gcm: server got [one] [two] [three] | none; client got [ack one] [ack two] [ack three] | none
+// sealed frame: 3 + 16 tag bytes, plaintext not on the wire: true
+// tag: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// body: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// replay: [one] | chacha20-poly1305: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// after a bad frame: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role) | chacha20-poly1305: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// swap: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// short: chacha20-poly1305: frame 0: size 5 is below the minimum 16
+// two clients: chacha20-poly1305: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// twice: aes-128-cfb8: already on before frame 0: switching it on again with a key restarts its nonces; `disable` it first
+// replaced: [again] | none
+// off again: [plain] | none
+// fuzz: 400 round trips exact, 400 flipped bits refused
+import std.collections.List
+import std.crypto
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.pipe.cipher
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+// Minecraft's stack: the cipher below the framer.
+const Mc = pipe.Stack(
+    struct {
+        pub crypt: pipe.Switch(cipher.Aes128Cfb8),
+        pub framing: pipe.Framed(MC, FRAME),
+    },
+)
+
+// An AEAD record stack for one side: frames sealed by `A`, compressed above it.
+fn Sealed(comptime A: type) type {
+    pipe.Stack(
+        struct {
+            pub framing: pipe.Framed(MC, FRAME),
+            pub seal: pipe.Switch(A),
+            pub zip: pipe.Switch(pipe.Zlib),
+        },
+    )
+}
+
+const ChaClient = Sealed(cipher.ChaCha20Poly1305(.Client))
+const ChaServer = Sealed(cipher.ChaCha20Poly1305(.Server))
+const GcmClient = Sealed(cipher.Aes256Gcm(.Client))
+const GcmServer = Sealed(cipher.Aes256Gcm(.Server))
+
+const ZIP = pipe.Zlib { threshold: 4, inflate_max: 65536 }
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn key16() crypto.Secret(16) {
+    var k: [16]u8 = [0u8] ** 16
+    for i in 0usize..16 { k[i] = (i *% 7 +% 1).truncate(u8) }
+    crypto.Secret(16).take(&mut k)
+}
+
+fn key32_16(seed: u8) crypto.Secret(16) {
+    var k: [16]u8 = [seed] ** 16
+    crypto.Secret(16).take(&mut k)
+}
+
+fn key32(seed: u8) crypto.Secret(32) {
+    var k: [32]u8 = [0u8] ** 32
+    for i in 0usize..32 { k[i] = seed ^ i.truncate(u8) }
+    crypto.Secret(32).take(&mut k)
+}
+
+// Every whole frame the Minecraft reader has; the cipher goes on after "login".
+fn drain_mc(rx: &mut Mc, key: &crypto.Secret(16), w: dyn io.Writer) !void {
+    loop {
+        match rx.next() {
+            Ok(Some(f)) => {
+                fmt(" [{}]", f).write_to(w)?
+                if f == "login" { rx.enable_key(cipher.Aes128Cfb8, key.duplicate())? }
+            },
+            Ok(None) => return fmt(" | none\n").write_to(w),
+            Err(e) => return fmt(" | {}\n", e).write_to(w),
+        }
+    }
+}
+
+// Every whole frame `rx` has, then what stopped it.
+fn drain(comptime S: type, rx: &mut S, w: dyn io.Writer) !void {
+    loop {
+        match rx.next() {
+            Ok(Some(f)) => fmt(" [{}]", f).write_to(w)?,
+            Ok(None) => return fmt(" | none").write_to(w),
+            Err(e) => return fmt(" | {}", e).write_to(w),
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    let key = key16()
+    defer key.deinit()
+    var tx = Mc.init(heap.page())
+    defer tx.deinit()
+    tx.write_frame("hi")?
+    tx.write_frame("login")?
+    let plain_end = tx.output().len
+    tx.enable_key(cipher.Aes128Cfb8, key.duplicate())?
+    tx.write_frame("secret1")?
+    tx.write_frame("secret2")?
+    let stream = tx.output()
+
+    var rx = Mc.init(heap.page())
+    defer rx.deinit()
+    rx.feed(stream)?
+    fmt("cfb8 all at once:").write_to(w)?
+    drain_mc(&mut rx, &key, w)?
+
+    var ry = Mc.init(heap.page())
+    defer ry.deinit()
+    fmt("cfb8 one byte at a time:").write_to(w)?
+    for k in 0..stream.len {
+        ry.feed(stream.slice(k, k +% 1) ?? "")?
+        loop {
+            match ry.next()? {
+                Some(f) => {
+                    fmt(" [{}]", f).write_to(w)?
+                    if f == "login" { ry.enable_key(cipher.Aes128Cfb8, key.duplicate())? }
+                },
+                None => break,
+            }
+        }
+    }
+    fmt(" | none\n").write_to(w)?
+
+    // The ciphered tail is std.crypto's CFB8 (key = IV) over the plain framed bytes.
+    var plain = Mc.init(heap.page())
+    defer plain.deinit()
+    plain.write_frame("hi")?
+    plain.write_frame("login")?
+    plain.write_frame("secret1")?
+    plain.write_frame("secret2")?
+    var tail = List(u8).init(heap.page())
+    defer tail.deinit()
+    tail.extend_from_slice(plain.output().slice(plain_end, plain.output().len) ?? "")?
+    var e = crypto.Aes128Cfb8.encryptor_for(&key, key.expose())?
+    defer e.deinit()
+    e.update_in_place(tail.as_mut_slice())?
+    fmt(
+        "cfb8 matches std.crypto: {}\n",
+        tail.as_slice() == (stream.slice(plain_end, stream.len) ?? ""),
+    ).write_to(w)?
+
+    exchange(
+        ChaClient,
+        ChaServer,
+        cipher.ChaCha20Poly1305(.Client),
+        cipher.ChaCha20Poly1305(.Server),
+        "chacha20-poly1305",
+        w,
+    )?
+    exchange(
+        GcmClient,
+        GcmServer,
+        cipher.Aes256Gcm(.Client),
+        cipher.Aes256Gcm(.Server),
+        "aes-256-gcm",
+        w,
+    )?
+    attacks(w)?
+    switching(w)?
+    fuzz(w)
+}
+
+// Both directions over one key, Zlib above the seal.
+fn exchange(
+    comptime C: type,
+    comptime S: type,
+    comptime CA: type,
+    comptime SA: type,
+    name: []u8,
+    w: dyn io.Writer,
+) !void {
+    var client = C.init(heap.page())
+    defer client.deinit()
+    var server = S.init(heap.page())
+    defer server.deinit()
+    let k = key32(0x5a)
+    defer k.deinit()
+    client.enable_key(CA, k.duplicate())?
+    server.enable_key(SA, k)?
+    client.enable(pipe.Zlib, ZIP)?
+    server.enable(pipe.Zlib, ZIP)?
+    client.write_frame("one")?
+    client.write_frame("two")?
+    client.write_frame("three")?
+    server.feed(client.output())?
+    client.consume_all_output()
+    fmt("{}: server got", name).write_to(w)?
+    var acks = List([]u8).init(heap.page())
+    defer acks.deinit()
+    loop {
+        match server.next()? {
+            Some(f) => {
+                fmt(" [{}]", f).write_to(w)?
+                if f == "one" { acks.push("ack one")? }
+                if f == "two" { acks.push("ack two")? }
+                if f == "three" { acks.push("ack three")? }
+            },
+            None => break,
+        }
+    }
+    fmt(" | none; client got").write_to(w)?
+    for a in acks.as_slice() { server.write_frame(a)? }
+    client.feed(server.output())?
+    server.consume_all_output()
+    drain(C, &mut client, w)?
+    fmt("\n").write_to(w)
+}
+
+// A client's sealed stream of `frames`, its output in `out`.
+fn sealed(frames: [][]u8, out: &mut List(u8)) !void {
+    var c = ChaClient.init(heap.page())
+    defer c.deinit()
+    c.enable_key(cipher.ChaCha20Poly1305(.Client), key32(1))?
+    for f in frames { c.write_frame(f)? }
+    out.extend_from_slice(c.output())?
+    Ok()
+}
+
+// A server reading `bytes`; prints what it got, after `label`.
+fn read_as_server(label: []u8, bytes: []u8, w: dyn io.Writer) !void {
+    var s = ChaServer.init(heap.page())
+    defer s.deinit()
+    s.enable_key(cipher.ChaCha20Poly1305(.Server), key32(1))?
+    s.feed(bytes)?
+    fmt("{}:", label).write_to(w)?
+    var first = true
+    loop {
+        match s.next() {
+            Ok(Some(f)) => {
+                fmt(" [{}]", f).write_to(w)?
+                first = false
+            },
+            Ok(None) => return fmt(" | none\n").write_to(w),
+            Err(e) => {
+                if first { return fmt(" {}\n", e).write_to(w) }
+                return fmt(" | {}\n", e).write_to(w)
+            },
+        }
+    }
+}
+
+// XORs byte `i` of `b` with `bits` (nothing past the end).
+fn flip(b: &mut List(u8), i: usize, bits: u8) void {
+    let s = b.as_mut_slice()
+    if i < s.len { s[i] = s[i] ^ bits }
+}
+
+fn attacks(w: dyn io.Writer) !void {
+    var one = List(u8).init(heap.page())
+    defer one.deinit()
+    sealed(&["one"], &mut one)?
+    // [prefix 19][3 ciphertext bytes][16 tag bytes]
+    let sent = one.as_slice()
+    fmt(
+        "sealed frame: {} + {} tag bytes, plaintext not on the wire: {}\n",
+        sent.len -% 1 -% cipher.TAG_LEN,
+        cipher.TAG_LEN,
+        (sent.slice(1, 4) ?? "") != "one",
+    ).write_to(w)?
+
+    var bad = List(u8).init(heap.page())
+    defer bad.deinit()
+    bad.extend_from_slice(sent)?
+    let last = bad.len() -% 1
+    flip(&mut bad, last, 1)
+    read_as_server("tag", bad.as_slice(), w)?
+
+    bad.clear()
+    bad.extend_from_slice(sent)?
+    flip(&mut bad, 1, 0x80)
+    read_as_server("body", bad.as_slice(), w)?
+
+    // The same frame twice: the second is under the next nonce.
+    bad.clear()
+    bad.extend_from_slice(sent)?
+    bad.extend_from_slice(sent)?
+    read_as_server("replay", bad.as_slice(), w)?
+
+    // A corrupted first frame, then a good second one: the stream stays refused (no frame can be deleted).
+    var pair = List(u8).init(heap.page())
+    defer pair.deinit()
+    sealed(&["aaa", "bbb"], &mut pair)?
+    flip(&mut pair, 2, 4)
+    var s2 = ChaServer.init(heap.page())
+    defer s2.deinit()
+    s2.enable_key(cipher.ChaCha20Poly1305(.Server), key32(1))?
+    s2.feed(pair.as_slice())?
+    fmt("after a bad frame:").write_to(w)?
+    for k in 0..2 {
+        match s2.next() {
+            Ok(Some(f)) => fmt(" [{}]", f).write_to(w)?,
+            Ok(None) => fmt(" none").write_to(w)?,
+            Err(e) => fmt("{}{}", if k == 0 { " " } else { " | " }, e).write_to(w)?,
+        }
+    }
+    fmt("\n").write_to(w)?
+
+    // Two frames swapped.
+    var two = List(u8).init(heap.page())
+    defer two.deinit()
+    sealed(&["aaa", "bbb"], &mut two)?
+    let half = two.len() / 2
+    bad.clear()
+    bad.extend_from_slice(two.as_slice().slice(half, two.len()) ?? "")?
+    bad.extend_from_slice(two.as_slice().slice(0, half) ?? "")?
+    read_as_server("swap", bad.as_slice(), w)?
+
+    // A frame shorter than a tag.
+    read_as_server("short", &[5u8, 1, 2, 3, 4, 5], w)?
+
+    // Both sides think they are the client: the client's reading nonces are the server's.
+    var c2 = ChaClient.init(heap.page())
+    defer c2.deinit()
+    c2.enable_key(cipher.ChaCha20Poly1305(.Client), key32(1))?
+    c2.feed(sent)?
+    fmt("two clients:").write_to(w)?
+    match c2.next() {
+        Ok(_) => fmt(" opened\n").write_to(w)?,
+        Err(e) => fmt(" {}\n", e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn switching(w: dyn io.Writer) !void {
+    // Switched on twice: refused (a new key would restart the nonces); off, then on with the peer's key.
+    var ta = Mc.init(heap.page())
+    defer ta.deinit()
+    ta.enable_key(cipher.Aes128Cfb8, key32_16(9))?
+    match ta.enable_key(cipher.Aes128Cfb8, key16()) {
+        Ok(_) => fmt("twice: on\n").write_to(w)?,
+        Err(e) => fmt("twice: {}\n", e).write_to(w)?,
+    }
+    ta.disable(cipher.Aes128Cfb8)?
+    ta.enable_key(cipher.Aes128Cfb8, key16())?
+    ta.write_frame("again")?
+    var rb = Mc.init(heap.page())
+    defer rb.deinit()
+    rb.enable_key(cipher.Aes128Cfb8, key16())?
+    rb.feed(ta.output())?
+    fmt("replaced:").write_to(w)?
+    drain(Mc, &mut rb, w)?
+    fmt("\n").write_to(w)?
+    // On, then off again: the layer is released and frames pass plain.
+    var tx = Mc.init(heap.page())
+    defer tx.deinit()
+    tx.enable_key(cipher.Aes128Cfb8, key16())?
+    tx.disable(cipher.Aes128Cfb8)?
+    tx.write_frame("plain")?
+    var ry = Mc.init(heap.page())
+    defer ry.deinit()
+    ry.feed(tx.output())?
+    fmt("off again:").write_to(w)?
+    drain(Mc, &mut ry, w)?
+    fmt("\n").write_to(w)
+}
+
+// xorshift64: the fuzz run's numbers (fixed seed).
+const Rng = struct {
+    s: u64,
+
+    fn next(self: &mut Self) u64 {
+        var x = self.s
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.s = x
+        x
+    }
+
+    fn below(self: &mut Self, n: u64) u64 { if n == 0 { 0 } else { self.next() % n } }
+}
+
+// Frame `k` of the frames written (`ends[k]` is where it ends in `all`).
+fn frame_at(all: &List(u8), ends: &List(usize), k: u64) ?[]u8 {
+    let i = k as usize
+    let end = *(ends.as_slice().get(i) ?? return None)
+    let start: usize = if i == 0 { 0 } else { *(ends.as_slice().get(i -% 1) ?? return None) }
+    all.as_slice().slice(start, end)
+}
+
+// Reads `bytes` in pieces of 1..9 bytes, switching the seal and the zip on before frame `at`; true when exactly
+// the frames written come back.
+fn read_back(
+    bytes: []u8,
+    at: u64,
+    seed: u8,
+    all: &List(u8),
+    ends: &List(usize),
+    rng: &mut Rng,
+) !bool {
+    var server = ChaServer.init(heap.page())
+    defer server.deinit()
+    var got: u64 = 0
+    var same = true
+    var pos: usize = 0
+    while pos < bytes.len {
+        let take = (rng.below(9) +% 1) as usize
+        let end = if pos +% take > bytes.len { bytes.len } else { pos +% take }
+        server.feed(bytes.slice(pos, end) ?? "")?
+        pos = end
+        loop {
+            if got == at and not server.reading.seal.is_on() {
+                server.enable_key(cipher.ChaCha20Poly1305(.Server), key32(seed))?
+                server.enable(pipe.Zlib, ZIP)?
+            }
+            match server.next()? {
+                Some(f) => {
+                    let want = frame_at(all, ends, got) ?? ""
+                    if f != want { same = false }
+                    got = got +% 1
+                },
+                None => break,
+            }
+        }
+    }
+    Ok(same and got == ends.len() as u64)
+}
+
+// Reads `bytes` (one bit flipped in the sealed part) at once: false when a frame comes back wrong; a frame the
+// layers refuse (or a prefix made longer, so the stream ends inside a frame) is fine.
+fn no_wrong_frame(bytes: []u8, at: u64, seed: u8, all: &List(u8), ends: &List(usize)) !bool {
+    var victim = ChaServer.init(heap.page())
+    defer victim.deinit()
+    victim.feed(bytes)?
+    var k: u64 = 0
+    loop {
+        if k == at and not victim.reading.seal.is_on() {
+            victim.enable_key(cipher.ChaCha20Poly1305(.Server), key32(seed))?
+            victim.enable(pipe.Zlib, ZIP)?
+        }
+        match victim.next() {
+            Ok(Some(f)) => {
+                let want = frame_at(all, ends, k) ?? return Ok(false)
+                if f != want { return Ok(false) }
+                k = k +% 1
+            },
+            Ok(None) => return Ok(true),
+            Err(pipe.Error.Layer(_)) => return Ok(true),
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
+fn fuzz(w: dyn io.Writer) !void {
+    var rng = Rng { s: 0x9e3779b97f4a7c15 }
+    var exact: u32 = 0
+    var refused: u32 = 0
+    var all = List(u8).init(heap.page())
+    defer all.deinit()
+    var ends = List(usize).init(heap.page())
+    defer ends.deinit()
+    var stream = List(u8).init(heap.page())
+    defer stream.deinit()
+    for round in 0u32..400 {
+        // A client writes 1..6 frames; the seal and the zip go on before frame `at`.
+        let seed = round.truncate(u8)
+        let n = rng.below(6) +% 1
+        let at = rng.below(n)
+        all.clear()
+        ends.clear()
+        var client = ChaClient.init(heap.page())
+        defer client.deinit()
+        var sealed_from: usize = 0
+        for k in 0u64..n {
+            if k == at {
+                client.enable_key(cipher.ChaCha20Poly1305(.Client), key32(seed))?
+                client.enable(pipe.Zlib, ZIP)?
+                sealed_from = client.output().len
+            }
+            let start = all.len()
+            let len = rng.below(40) +% 1
+            for _ in 0u64..len { all.push(b'a' +% rng.below(4).truncate(u8))? }
+            client.write_frame(all.as_slice().slice(start, all.len()) ?? "")?
+            ends.push(all.len())?
+        }
+        stream.clear()
+        stream.extend_from_slice(client.output())?
+        if read_back(stream.as_slice(), at, seed, &all, &ends, &mut rng)? { exact = exact +% 1 }
+
+        let i = sealed_from +% (rng.below((stream.len() -% sealed_from) as u64) as usize)
+        let bit = 1u8.shl_wrapping(rng.below(8).truncate(u8))
+        flip(&mut stream, i, bit)
+        if no_wrong_frame(stream.as_slice(), at, seed, &all, &ends)? { refused = refused +% 1 }
+    }
+    fmt("fuzz: {} round trips exact, {} flipped bits refused\n", exact, refused).write_to(w)
+}
