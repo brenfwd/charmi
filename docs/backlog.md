@@ -973,3 +973,13 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
   runner).  Cheap to move into the CLI; harmless.
 - **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.
+
+## 12j fuzz blocks: review findings left open (2026-11-11)
+
+- A `?` on an error other than `TestError` in a fuzz body is T001 (a plain `test` accepts it): `fuzz_run` needs a generic error type or a wrapper.
+- A struct with a non-`pub` field reaches `build` and gets N008 inside std/testing.charmi instead of C011 (field rows have no visibility to test in `fuzz_kind`).
+- A tuple parameter gives C011 plus a stray C012 (`text.fmt` of a tuple type).
+- Duplicate fuzz parameter names are accepted; bad `CHARMI_FUZZ_CASES` / `CHARMI_FUZZ_SEED` values are ignored silently.
+- A missing `import std.testing` gives N001 plus T064 with no help line.
+- Integers rarely draw small non-boundary values (e.g. 7); consider -16..16 one time in 8.
+- A param named `Ok` collides with the synthesized `Ok()` (needs hygiene on generated names).
