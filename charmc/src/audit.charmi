@@ -46,7 +46,7 @@ import targets
 import testrun
 
 pub const AUDIT_USAGE: []u8 =
-    "usage: charmi audit [FILE|DIR|std] [options]\n\n  audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety]\n        [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...\n        [--package-cache DIR] [--error-format=human|short]\n      list every `unsafe` block and `unsafe fn` (macro-made ones at the macro call, attributed to the\n      macro's definition) and the FFI surface (extern fns, @link, @export, linker arguments, std\n      @send/@sync overrides) of FILE's program, of the package in DIR (default: the package around\n      the current directory: its source roots and tests/), or of the standard library (`std`),\n      grouped by package.  Only the front end runs; the `test` blocks are checked unless --no-tests.\n      --format=json writes one JSON document to stdout ({\"version\":1,\"ok\":..,\"groups\":..,\"sites\":..,\n      \"ffi\":..,\"violations\":..}); on compile errors the diagnostics go to stderr and the document has\n      \"ok\": false and empty lists.  --include-std also lists the standard library's own sites (the\n      default: counts only; always listed for `audit std`).\n      --deny-unsafe: an `unsafe` outside `[audit] allow_unsafe` of charmi.toml (default [\"std\"]) is D010.\n      --require-safety: an `unsafe` without a `// SAFETY:` comment is D011 (the default for `std`).\n\nexit status: 0 clean, 1 compile errors or violations, 2 usage or internal errors\n"
+    "usage: charmi audit [FILE|DIR|std] [options]\n\n  audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--deny-audited] [--require-safety]\n        [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...\n        [--package-cache DIR] [--error-format=human|short]\n      list every `unsafe` block and `unsafe fn` (macro-made ones at the macro call, attributed to the\n      macro's definition) and the FFI surface (extern fns, @link, @export, @audited fns, linker arguments, std\n      @send/@sync overrides) of FILE's program, of the package in DIR (default: the package around\n      the current directory: its source roots and tests/), or of the standard library (`std`),\n      grouped by package.  Only the front end runs; the `test` blocks are checked unless --no-tests.\n      --format=json writes one JSON document to stdout ({\"version\":1,\"ok\":..,\"groups\":..,\"sites\":..,\n      \"ffi\":..,\"violations\":..}); on compile errors the diagnostics go to stderr and the document has\n      \"ok\": false and empty lists.  --include-std also lists the standard library's own sites (the\n      default: counts only; always listed for `audit std`).\n      --deny-unsafe: an `unsafe` outside `[audit] allow_unsafe` of charmi.toml (default [\"std\"]) is D010.\n      --deny-audited: an `@audited` fn outside `[audit] allow_unsafe` is D021.\n      --require-safety: an `unsafe` without a `// SAFETY:` comment is D011 (the default for `std`).\n\nexit status: 0 clean, 1 compile errors or violations, 2 usage or internal errors\n"
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
@@ -117,6 +117,7 @@ pub const AuditArgs = linear struct {
     pub fmt: Arg,
     pub target: ?Arg,
     pub deny_unsafe: bool,
+    pub deny_audited: bool,
     pub require_safety: bool,
     pub no_tests: bool,
     pub include_std: bool,
@@ -135,6 +136,7 @@ pub const AuditArgs = linear struct {
             fmt: Arg { i: 0, from: 0, to: 0 },
             target: None,
             deny_unsafe: false,
+            deny_audited: false,
             require_safety: false,
             no_tests: false,
             include_std: false,
@@ -208,6 +210,8 @@ pub fn parse_args(env: &Env, argv: [][]u8, args: &mut AuditArgs, ds: &mut Diagno
             i = i +% n
         } else if a == "--deny-unsafe" {
             args.deny_unsafe = true
+        } else if a == "--deny-audited" {
+            args.deny_audited = true
         } else if a == "--require-safety" {
             args.require_safety = true
         } else if a == "--no-tests" {
@@ -333,6 +337,7 @@ pub const Group = struct {
     pub externs: i64,
     pub links: i64,
     pub exports: i64,
+    pub audited: i64,
     pub overrides: i64,
     pub link_args: i64,
     pub missing_safety: i64,
@@ -355,6 +360,7 @@ pub fn new_group(key: Text, kind: GroupKind, package_: Text) Group {
         externs: 0,
         links: 0,
         exports: 0,
+        audited: 0,
         overrides: 0,
         link_args: 0,
         missing_safety: 0,
@@ -488,7 +494,7 @@ pub fn site_json(ds: &Diagnostics, s: &Site, ind: u32, out: &mut List(u8)) Abort
 }
 
 /// One item of the FFI surface: `kind` "extern" / "link" / "export" /
-/// "link_arg" / "send_override" / "sync_override"; `file` None (line and
+/// "audited" (`attribute` the reason, D-2190) / "link_arg" / "send_override" / "sync_override"; `file` None (line and
 /// col 0) for a `--link-arg`.
 pub const FfiEntry = struct {
     pub kind: Text,
@@ -597,20 +603,59 @@ pub fn ffi_json(ds: &Diagnostics, e: &FfiEntry, ind: u32, out: &mut List(u8)) Ab
     jclose(out, ind, "}")
 }
 
-/// A D010 / D011 of site `site` (an index of `Report.sites`).
+/// A D010 / D011 of site `site` (an index of `Report.sites`), or a D021
+/// of the `@audited` entry `site` (an index of `Report.ffi`).
 pub const Violation = struct {
-    /// D011 (else D010).
+    /// D011 (else D010 or D021).
     pub d011: bool,
+    /// D021 (`site` indexes `Report.ffi`).
+    pub audited: bool,
     pub site: u32,
     pub message: Text,
 }
 
-fn violation_code(v: &Violation) []u8 { if v.d011 { "D011" } else { "D010" } }
+fn violation_code(v: &Violation) []u8 {
+    if v.audited { "D021" } else if v.d011 { "D011" } else { "D010" }
+}
+
+/// Where a violation is: its file, line, column, group, module and function.
+pub const Place = struct {
+    pub file: Text,
+    pub line: u32,
+    pub col: u32,
+    pub group: Text,
+    pub module: Text,
+    pub function: Text,
+}
+
+pub fn violation_place(rep: &Report, v: &Violation) Abort!Place {
+    if v.audited {
+        let e = *rep.ffi.get(v.site as usize)?
+        let file = e.file ?? diagnostics.EMPTY
+        return Ok(Place {
+            file: file,
+            line: e.line,
+            col: e.col,
+            group: e.group,
+            module: e.module,
+            function: e.name
+        })
+    }
+    let s = *rep.sites.get(v.site as usize)?
+    Ok(Place {
+        file: s.file,
+        line: s.line,
+        col: s.col,
+        group: s.group,
+        module: s.module,
+        function: s.function
+    })
+}
 
 pub fn violation_json(
     ds: &Diagnostics,
     v: &Violation,
-    s: &Site,
+    s: &Place,
     ind: u32,
     out: &mut List(u8),
 ) Abort!void {
@@ -1925,6 +1970,14 @@ pub fn collect_ffi(
         let e = ffi_at(col, res, ds, k_export, st.span, st.text)?
         col.report.ffi.push(e)?
     }
+    let k_audited = ds.text("audited")?
+    for x in h.ids_of(hp.audited) {
+        // (name span, name, reason as `extra`)
+        let st = *h.span_texts.get(x as usize)?
+        var e = ffi_at(col, res, ds, k_audited, st.span, st.text)?
+        e.attribute = Some(st.extra)
+        col.report.ffi.push(e)?
+    }
     for x in h.ids_of(hp.send_overrides) {
         // (span, which, cond): `text` is which ("send" / "sync"), `extra` the condition
         let st = *h.span_texts.get(x as usize)?
@@ -2042,6 +2095,9 @@ pub fn finish_groups(col: &mut Collector, ds: &Diagnostics) Abort!void {
             "export" => {
                 g.exports = g.exports +% 1
             },
+            "audited" => {
+                g.audited = g.audited +% 1
+            },
             "link_arg" => {
                 g.link_args = g.link_args +% 1
             },
@@ -2087,6 +2143,7 @@ pub fn apply_policy(
     entries: []Text,
     deny: bool,
     require_safety: bool,
+    deny_audited: bool,
 ) Abort!void {
     var j: usize = 0
     while j < rep.sites.len() {
@@ -2124,7 +2181,7 @@ pub fn apply_policy(
                 ds.push_text(mr.name)?
                 ds.push("`)")?
             }
-            rep.violations.push(Violation { d011: false, site: si, message: ds.since(m) })?
+            rep.violations.push(Violation { d011: false, audited: false, site: si, message: ds.since(m) })?
         }
         if require_safety and not s.safety {
             let m = ds.mark()
@@ -2135,17 +2192,49 @@ pub fn apply_policy(
                 ds.push_text(s.function)?
                 ds.push("`)")?
             }
-            rep.violations.push(Violation { d011: true, site: si, message: ds.since(m) })?
+            rep.violations.push(Violation { d011: true, audited: false, site: si, message: ds.since(m) })?
         }
     }
+    if deny_audited { audited_violations(rep, ds, entries)? }
     // sorted by (site.sort_key(), code); the sites are sorted already, so
     // the site index orders them
     let z: u8 = 0
     Ok(sort.sort_ctx(Violation, u8, &mut rep.violations, &z, violation_less)?)
 }
 
+/// D021 (D-2190): an `@audited` function in a module outside
+/// `[audit] allow_unsafe`; `Violation.site` indexes `Report.ffi`.
+fn audited_violations(rep: &mut Report, ds: &mut Diagnostics, entries: []Text) Abort!void {
+    var j: usize = 0
+    while j < rep.ffi.len() {
+        let e = rep.ffi[j]
+        let ei = len32(j)?
+        j = j +% 1
+        if ds.get_text(e.kind) != "audited" { continue }
+        var package_ = diagnostics.EMPTY
+        for x in rep.groups.as_slice() {
+            if ds.get_text(x.key) == ds.get_text(e.group) { package_ = x.package_ }
+        }
+        if allowed(ds, entries, ds.get_text(package_), ds.get_text(e.module)) { continue }
+        let m = ds.mark()
+        ds.push("`@audited` fn `")?
+        ds.push_text(e.name)?
+        ds.push("` in module `")?
+        ds.push_text(e.module)?
+        ds.push("` is outside `[audit] allow_unsafe`")?
+        if e.attribute is Some(why) {
+            ds.push(" (reason: ")?
+            ds.push_text(why)?
+            ds.push(")")?
+        }
+        rep.violations.push(Violation { d011: false, audited: true, site: ei, message: ds.since(m) })?
+    }
+    Ok()
+}
+
 fn violation_less(z: &u8, a: &Violation, b: &Violation) bool {
     let _ = z
+    if a.audited != b.audited { return b.audited }
     if a.site != b.site { return a.site < b.site }
     not a.d011 and b.d011
 }
@@ -2177,6 +2266,7 @@ pub fn group_json(ds: &Diagnostics, g: &Group, ind: u32, out: &mut List(u8)) Abo
     jcount(out, ind, &mut first, "externs", g.externs)?
     jcount(out, ind, &mut first, "links", g.links)?
     jcount(out, ind, &mut first, "exports", g.exports)?
+    jcount(out, ind, &mut first, "audited", g.audited)?
     jcount(out, ind, &mut first, "overrides", g.overrides)?
     jcount(out, ind, &mut first, "link_args", g.link_args)?
     jcount(out, ind, &mut first, "missing_safety", g.missing_safety)?
@@ -2251,7 +2341,7 @@ pub fn report_json(rep: &Report, ds: &Diagnostics, out: &mut List(u8)) Abort!voi
         add(out, "[")?
         var f2 = true
         for v in rep.violations.as_slice() {
-            let s = *rep.sites.get(v.site as usize)?
+            let s = violation_place(rep, &v)?
             jkey(out, 2, &mut f2, "")?
             violation_json(ds, &v, &s, 4, out)?
         }
@@ -2365,6 +2455,17 @@ pub fn ffi_line(ds: &Diagnostics, e: &FfiEntry, out: &mut List(u8)) Abort!void {
             add(out, name)?
             add(out, "\")")?
         },
+        "audited" => {
+            add(out, "@audited fn ")?
+            add(out, name)?
+            match e.attribute {
+                Some(a) => {
+                    add(out, ": ")?
+                    add(out, ds.get_text(a))?
+                },
+                None => {},
+            }
+        },
         "link_arg" => {
             add(out, "link arg ")?
             add(out, name)?
@@ -2394,7 +2495,7 @@ pub fn ffi_line(ds: &Diagnostics, e: &FfiEntry, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-pub const COLUMNS: [11][]u8 = [
+pub const COLUMNS: [12][]u8 = [
     "group",
     "blocks",
     "fns",
@@ -2403,6 +2504,7 @@ pub const COLUMNS: [11][]u8 = [
     "externs",
     "links",
     "exports",
+    "audited",
     "overrides",
     "link_args",
     "no-SAFETY",
@@ -2425,8 +2527,10 @@ fn group_cell(ds: &Diagnostics, g: &Group, c: usize, out: &mut List(u8)) Abort!v
     } else if c == 7 {
         g.exports
     } else if c == 8 {
-        g.overrides
+        g.audited
     } else if c == 9 {
+        g.overrides
+    } else if c == 10 {
         g.link_args
     } else {
         g.missing_safety
@@ -2440,9 +2544,9 @@ fn width_of(s: []u8) u32 { diagnostics.code_points(s, 0, u32.try_from(s.len) ?? 
 pub fn table_text(rep: &Report, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
     var cell = List(u8).init(ds.alloc())
     defer cell.deinit()
-    var widths: [11]u32 = [0u32] ** 11
+    var widths: [12]u32 = [0u32] ** 12
     var c: usize = 0
-    while c < 11 {
+    while c < COLUMNS.len {
         var w = width_of(COLUMNS[c])
         for g in rep.groups.as_slice() {
             cell.clear()
@@ -2459,7 +2563,7 @@ pub fn table_text(rep: &Report, ds: &Diagnostics, out: &mut List(u8)) Abort!void
     while r <= rep.groups.len() {
         row.clear()
         c = 0
-        while c < 11 {
+        while c < COLUMNS.len {
             cell.clear()
             if r == 0 {
                 add(&mut cell, COLUMNS[c])?
@@ -2508,7 +2612,7 @@ pub fn report_human(rep: &Report, ds: &Diagnostics, out: &mut List(u8)) Abort!vo
     if rep.violations.len() > 0 {
         add(out, "\n")?
         for v in rep.violations.as_slice() {
-            let s = *rep.sites.get(v.site as usize)?
+            let s = violation_place(rep, &v)?
             where_at(ds, s.file, s.line, s.col, out)?
             add(out, ": error[")?
             add(out, violation_code(&v))?
@@ -2726,7 +2830,7 @@ fn audit_in(
     }
     col.report.listed_std = args.include_std or is_std
     let require = args.require_safety or is_std
-    apply_policy(&mut col.report, ds, entries.as_slice(), args.deny_unsafe, require)?
+    apply_policy(&mut col.report, ds, entries.as_slice(), args.deny_unsafe, require, args.deny_audited)?
     entries.deinit()
     col.report.ok = col.report.violations.len() == 0
     let Collector { ix, comments, report, .. } = col
