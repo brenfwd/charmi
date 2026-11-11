@@ -165,6 +165,7 @@ first_test() {
 
 t0=$(date +%s)
 fail=""
+ci_note=""
 if ! checkout "$sha"; then
     fail="charmc-build"
 else
@@ -192,7 +193,19 @@ else
     fi
     if [ "$a" -ne 0 ]; then
         stages=$(failing "$O/$sha.main.log")
-        fail="${stages:-ci.sh(exit-$a,no-table)}"
+        if [ -z "$stages" ]; then
+            # ci.sh died before its table: killed (exit 137 or 143, e.g. its scope's MemoryMax: systemd stops a scope
+            # after an oom-kill in it, which ends ci.sh with SIGTERM) or failed before any stage ran.  No stage to
+            # bisect with --only, so no bisect (an --only of no real stage passes on every commit).
+            fail="ci.sh(exit-$a,no-table)"
+            case $a in
+                137|143) ci_note="ci.sh was killed (exit $a) before its table (an oom-kill in charmi.slice in"
+                    ci_note="$ci_note journalctl --user, or ~/.local/state/charmi-rss-guard.log?)" ;;
+                *) ci_note="ci.sh exited $a before its table (see $sha.main.log)" ;;
+            esac
+        else
+            fail=$stages
+        fi
     fi
     [ "$b" -eq 0 ] || fail="$fail bootstrap"
     chain_audit "$sha" || fail="$fail chain-audit"
@@ -210,13 +223,15 @@ else
     # The bisect: the commits after `green` on master's first-parent line, newest first.
     git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
     good=$(git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
-    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ chain-audit / /g' | xargs)
+    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ chain-audit / /g; s/ ci\.sh([^ ]*) / /g' \
+        | xargs)
     case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
     if [ -z "$good" ]; then
         bisect_note="no green tag: no bisect"
     elif [ -z "$ci_stages" ] && [ -z "$bs" ]; then
-        bisect_note="only the HEAD build or the chain audit failed: no bisect"
+        bisect_note="${ci_note:-only the HEAD build or the chain audit failed}: no bisect"
     else
+        [ -z "$ci_note" ] || bisect_note="$ci_note; the bisect covers the other failures only"
         take_slots bisect
         echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
         culprit=$sha
