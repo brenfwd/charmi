@@ -14,6 +14,7 @@
 // `MemObject` / `Memory` moved from 8m to 8p (D-800); a struct literal is
 // their `__init__`.
 
+import std.collections.Arena
 import std.collections.List
 import std.mem
 import std.mem.Allocator
@@ -22,6 +23,7 @@ import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Text
 import diagnostics.oom
+import hir.ExternId
 import hir.FnId
 import hir.Opaque
 import ids.NONE
@@ -30,13 +32,13 @@ import support.bigint.Int
 import support.bigint.Ints
 
 /// An aggregate of the arena (`VAgg`).
-pub const AggId = u32
+pub const AggId = distinct(.niche = u32.MAX) u32
 /// An enum value of the arena (`VEnum`).
-pub const EnumId = u32
+pub const EnumId = distinct(.niche = u32.MAX) u32
 /// A vector value of the arena (`VVector`).
-pub const VecId = u32
+pub const VecId = distinct(.niche = u32.MAX) u32
 /// A memory object (`MemObject`) of the evaluation.
-pub const ObjId = u32
+pub const ObjId = distinct(.niche = u32.MAX) u32
 
 /// The path step into an enum's payload.
 pub const PAYLOAD: i64 = -1
@@ -59,16 +61,16 @@ pub const VRef = struct {
 
 /// `[]T`: elements `start .. start + length` of the array at `path` in `obj`.
 pub const VSlice = struct {
-    pub obj: ObjId,
+    pub obj: ?ObjId,
     pub path: Path,
     pub start: i64,
     pub length: i64,
 }
 
 /// A raw pointer: element `index` of the array at `path` in `obj`
-/// (`single`: the place itself); `obj` NONE is `null`.
+/// (`single`: the place itself); `obj` None is `null`.
 pub const VPtr = struct {
-    pub obj: ObjId,
+    pub obj: ?ObjId,
     pub path: Path,
     pub index: i64,
     pub single: bool,
@@ -89,7 +91,7 @@ pub const Value = enum {
     /// `VFn`: the `hir.HFunction`.
     Fn(FnId),
     /// `VFn` of an `hir.HExtern` (a C function's address, D-333).
-    Extern(u32),
+    Extern(ExternId),
     /// `VType`.
     Type(TypeId),
     Ref(VRef),
@@ -101,7 +103,7 @@ pub const Value = enum {
 }
 
 /// `NULL_PTR`.
-pub const NULL_PTR: Value = Value.Ptr(VPtr { obj: NONE, path: ROOT, index: 0, single: true })
+pub const NULL_PTR: Value = Value.Ptr(VPtr { obj: None, path: ROOT, index: 0, single: true })
 
 /// A struct, tuple or array value: elements `start .. start + len` of
 /// `Values.cells`.
@@ -147,8 +149,6 @@ pub const MemObject = struct {
     pub cells: i64,
 }
 
-/// No aggregate (`Values.last_copy`, `Values.obj_owned`).
-pub const NO_AGG: u32 = 4294967295
 /// Aggregates shorter than this are not reused (not worth the search).
 pub const MIN_REUSE: u32 = 64
 
@@ -156,19 +156,19 @@ pub const MIN_REUSE: u32 = 64
 pub const Values = linear struct {
     pub mut ints: Ints,
     pub cells: List(Value),
-    pub aggs: List(VAgg),
-    pub enums: List(VEnum),
-    pub vectors: List(VVector),
+    pub aggs: Arena(VAgg, AggId),
+    pub enums: Arena(VEnum, EnumId),
+    pub vectors: Arena(VVector, VecId),
     pub steps: List(i64),
-    pub objects: List(MemObject),
+    pub objects: Arena(MemObject, ObjId),
     pub bytes: List(u8),
-    /// The aggregate the last `copy_value` made (`NO_AGG`: none), which the
+    /// The aggregate the last `copy_value` made (`None`: none yet), which the
     /// `bind` that follows may own (charmc only: frame objects' copies are
     /// reused once the object dies, so a loop of `let b = a` stays bounded;
     /// charmi0's garbage collector does this).
-    pub last_copy: u32,
-    /// Per object: the aggregate it owns (`NO_AGG`: none).
-    pub obj_owned: List(u32),
+    pub last_copy: ?AggId,
+    /// Per object: the aggregate it owns (`None`: none).
+    pub obj_owned: List(?AggId),
     /// Dead owned aggregates' cells, for reuse by one of the same length.
     pub free_blocks: List(VAgg),
 
@@ -176,14 +176,14 @@ pub const Values = linear struct {
         Values {
             ints: Ints.init(alloc),
             cells: List(Value).init(alloc),
-            aggs: List(VAgg).init(alloc),
-            enums: List(VEnum).init(alloc),
-            vectors: List(VVector).init(alloc),
+            aggs: Arena(VAgg, AggId).init(alloc),
+            enums: Arena(VEnum, EnumId).init(alloc),
+            vectors: Arena(VVector, VecId).init(alloc),
             steps: List(i64).init(alloc),
-            objects: List(MemObject).init(alloc),
+            objects: Arena(MemObject, ObjId).init(alloc),
             bytes: List(u8).init(alloc),
-            last_copy: NO_AGG,
-            obj_owned: List(u32).init(alloc),
+            last_copy: None,
+            obj_owned: List(?AggId).init(alloc),
             free_blocks: List(VAgg).init(alloc),
         }
     }
@@ -191,38 +191,32 @@ pub const Values = linear struct {
     /// `v` is a fresh copy (`copy_value`'s result).
     pub fn note_copy(self: &mut Self, v: Value) void {
         if v is Value.Agg(a) {
-            self.last_copy = a
+            self.last_copy = Some(a)
         }
     }
 
     /// Object `o` was just bound to `v`: it owns `v` when `v` is the last
     /// fresh copy.
-    pub fn own(self: &mut Self, o: u32, v: Value) void {
+    pub fn own(self: &mut Self, o: ObjId, v: Value) void {
         let Value.Agg(a) = v else { return }
-        if a != self.last_copy or a == NO_AGG { return }
-        self.last_copy = NO_AGG
+        if self.last_copy != Some(a) { return }
+        self.last_copy = None
         if self.agg_of(a).len < MIN_REUSE { return }
         while self.obj_owned.len() <= (o as usize) {
-            if self.obj_owned.push(NO_AGG) is Err(_) {
+            if self.obj_owned.push(None) is Err(_) {
                 return
             }
         }
         if self.obj_owned.get_mut(o as usize) is Some(x) {
-            *x = a
+            *x = Some(a)
         }
     }
 
     /// Object `o` died: the cells of the aggregate it owns may be reused.
-    pub fn free_owned(self: &mut Self, o: u32) void {
-        let a = match self.obj_owned.get_mut(o as usize) {
-            Some(x) => {
-                let a = *x
-                *x = NO_AGG
-                a
-            },
-            None => return,
-        }
-        if a == NO_AGG { return }
+    pub fn free_owned(self: &mut Self, o: ObjId) void {
+        let x = self.obj_owned.get_mut(o as usize) ?? return
+        let a = *x ?? return
+        *x = None
         if self.free_blocks.len() >= 64 { return }
         let g = self.agg_of(a)
         let _ = self.free_blocks.push(g)
@@ -279,8 +273,7 @@ pub const Values = linear struct {
         let start = u32.try_from(self.cells.len())?
         for v in elems { self.cells.push(v)? }
         let n = u32.try_from(elems.len)?
-        let id = u32.try_from(self.aggs.len())?
-        self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
         Ok(Value.Agg(id))
     }
 
@@ -295,8 +288,7 @@ pub const Values = linear struct {
                 }
                 k = k +% 1
             }
-            let id = u32.try_from(self.aggs.len())?
-            self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+            let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
             return Ok(Value.Agg(id))
         }
         let start = u32.try_from(self.cells.len())?
@@ -305,14 +297,12 @@ pub const Values = linear struct {
             self.cells.push(fill)?
             i = i +% 1
         }
-        let id = u32.try_from(self.aggs.len())?
-        self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
         Ok(Value.Agg(id))
     }
 
     pub fn enum_(self: &mut Self, ty: TypeId, variant: i64, payload: Value) Abort!Value {
-        let id = u32.try_from(self.enums.len())?
-        self.enums.push(VEnum { ty: ty, variant: variant, payload: payload })?
+        let id = self.enums.push(VEnum { ty: ty, variant: variant, payload: payload })?
         Ok(Value.Enum(id))
     }
 
@@ -320,14 +310,13 @@ pub const Values = linear struct {
         let start = u32.try_from(self.cells.len())?
         for v in lanes { self.cells.push(v)? }
         let n = u32.try_from(lanes.len)?
-        let id = u32.try_from(self.vectors.len())?
-        self.vectors.push(VVector { ty: ty, start: start, len: n })?
+        let id = self.vectors.push(VVector { ty: ty, start: start, len: n })?
         Ok(Value.Vector(id))
     }
 
     /// The record of aggregate `a`.
     pub fn agg_of(self: &Self, a: AggId) VAgg {
-        *(self.aggs.get(a as usize) ?? return VAgg { ty: 0, start: 0, len: 0 })
+        *(self.aggs.get(a) ?? return VAgg { ty: 0, start: 0, len: 0 })
     }
 
     /// Element `i` of aggregate `a` (`Uninit` out of range).
@@ -350,11 +339,11 @@ pub const Values = linear struct {
 
     /// The record of enum value `e`.
     pub fn enum_of(self: &Self, e: EnumId) VEnum {
-        *(self.enums.get(e as usize) ?? return VEnum { ty: 0, variant: 0, payload: Value.Uninit })
+        *(self.enums.get(e) ?? return VEnum { ty: 0, variant: 0, payload: Value.Uninit })
     }
 
     pub fn set_payload(self: &mut Self, e: EnumId, v: Value) void {
-        if self.enums.get_mut(e as usize) is Some(r) {
+        if self.enums.get_mut(e) is Some(r) {
             r.payload = v
         }
     }
@@ -402,16 +391,24 @@ pub const Values = linear struct {
 
     /// Adds a memory object.
     pub fn add_object(self: &mut Self, o: MemObject) Abort!ObjId {
-        let id = u32.try_from(self.objects.len())?
-        self.objects.push(o)?
+        let id = self.objects.push(o)?
         Ok(id)
     }
 
     pub fn obj(self: &Self, o: ObjId) MemObject {
-        *(self.objects.get(o as usize) ?? return dead_object())
+        *(self.objects.get(o) ?? return dead_object())
     }
 
-    pub fn obj_mut(self: &mut Self, o: ObjId) ?&mut MemObject { self.objects.get_mut(o as usize) }
+    /// The object of a slice or raw pointer (`None`, null or an empty slice of
+    /// nothing: a dead object).
+    pub fn obj_at(self: &Self, o: ?ObjId) MemObject {
+        match o {
+            Some(x) => self.obj(x),
+            None => dead_object(),
+        }
+    }
+
+    pub fn obj_mut(self: &mut Self, o: ObjId) ?&mut MemObject { self.objects.get_mut(o) }
 
     /// Byte `i` of `o`'s `data`.
     pub fn data_byte(self: &Self, o: &MemObject, i: i64) ?u8 {
@@ -483,7 +480,7 @@ pub fn repr(vs: &Values, v: Value, out: &mut List(u8)) std.mem.AllocError!void {
         },
         Value.Vector(x) => {
             for c in "<vector " { out.push(c)? }
-            let vt = match vs.vectors.get(x as usize) {
+            let vt = match vs.vectors.get(x) {
                 Some(r) => r.ty,
                 None => 0,
             }
