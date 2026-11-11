@@ -480,3 +480,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   better: refuse only when a refused module's function is reached in the call graph.  (F4) a file-I/O example run with
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
+
+### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
+- P005 after a kill does not say what killed the fact: `if i < xs.len() { xs.push(1); xs[i] }` gets the same note
+  as an unguarded index.  Wanted: a note "`xs` may have changed at `xs.push(1)`" with a secondary span (ranges would
+  record the instruction that killed a place's relational facts).  Ergonomics review of 11n; not done in phase A
+  (time box): needs kill provenance in the fact states.
+- Not in 11n phase A (docs/checklists/phase11n-flow-facts.md items 1c-1f): `x as usize` after `x >= 0` (sema T012 ->
+  a ranges obligation), `try_from` / `truncate` results keeping their input's facts, `xs.indices()`, and
+  `mem.index_of`'s result `< s.len`.
+- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
