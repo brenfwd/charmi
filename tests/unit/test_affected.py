@@ -29,10 +29,26 @@ class MapTests(unittest.TestCase):
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             text = f.read()
         started = set(re.findall(r"^\s*(?:start|maybe_start) ([a-z_]+) \"", text, re.MULTILINE))
-        started -= {"charmc_build", "charmc_unit", "lane_tests"}  # charmc's build; the charmc-only tier's; GATE_TESTS
+        started -= set(affected.EXTRA_STAGES)  # charmc's build; the charmc-only tier's unit tests; GATE_TESTS
         for q in ("corpus", "std", "llvm"):  # the quick tier's names are the full tier's
             self.assertIn(q, started)
         self.assertEqual(started, set(affected.CI_STAGES))
+
+    def test_every_label_maps_to_one_stage(self) -> None:
+        # tools/master_ci.sh maps each failing row of ci.sh's table back to its stage (--stage-of) for the bisect's
+        # `./ci.sh --only=`: every label names exactly one known stage
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            text = f.read()
+        pairs = affected.STAGE_LINE.findall(text)
+        self.assertGreater(len(pairs), 15)
+        seen: dict[str, str] = {}
+        for name, label in pairs:
+            self.assertIn(name, affected.CI_STAGES + affected.EXTRA_STAGES, label)
+            self.assertEqual(seen.setdefault(label, name), name, f"the label {label!r} names two stages")
+        self.assertEqual(affected.stage_labels(text)["build cache (--cache-twice)"], "cache_twice")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--stage-of",
+                            "minecraft load"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.strip(), "minecraft_load")
 
     def test_unknown_paths_run_everything(self) -> None:
         self.assertEqual(self.stages("somewhere/new.txt"), list(affected.ALL))

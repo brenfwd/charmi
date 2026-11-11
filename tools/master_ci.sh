@@ -96,7 +96,7 @@ if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
 fi
 cd "$W" || exit 1
 
-export CHARMI_CHAIN_LINKS=$HOME/.cache/charmi-chain/links
+export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 mkdir -p "$CHARMI_CHAIN_LINKS"
@@ -112,14 +112,10 @@ checkout() {
 
 # failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
 failing() {
+    # (the labels' stage names come from ci.sh itself: tools/affected.py --stage-of)
     sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //; s/ *FAIL .*//' | while read -r label; do
-        case $label in
-            "corpus"*) echo corpus ;; "cross"*) echo cross ;; "static"*) echo static ;; "std -O0") echo std ;;
-            "std -O2"*) echo std_opt ;; "minecraft load") echo minecraft_load ;; "fmt"*) echo fmt ;;
-            "llvm"*) echo llvm ;; "performance"*) echo performance ;; "charmc"*) echo charmc ;;
-            *) echo "$label" | tr ' ' '_' ;;
-        esac
-    done | sort -u | tr '\n' ' '
+        python3 -I tools/affected.py --stage-of "$label"
+    done | sed 's/^charmc_build$/charmc/' | sort -u | tr '\n' ' '
 }
 
 # first_test LOG: the first failing test or case a log names.

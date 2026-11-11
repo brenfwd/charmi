@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import os
+import re
 import subprocess
 import sys
 
@@ -108,6 +109,17 @@ def needs_full(paths: list[str]) -> list[str]:
     return [p for p in paths if irhash.matches(p, globs)]
 
 
+# Stages ci.sh starts beside CI_STAGES: the charmc stage's build, the charmc-only tier's unit tests, GATE_TESTS.
+EXTRA_STAGES = ("charmc_build", "charmc_unit", "lane_tests")
+STAGE_LINE = re.compile(r'^\s*(?:start|maybe_start) ([a-z_]+) "([^"]+)"', re.MULTILINE)
+
+
+def stage_labels(ci_text: str) -> dict[str, str]:
+    """ci.sh's stage labels (its table's rows) and their stage names, from its `start` / `maybe_start` lines: what
+    tools/master_ci.sh maps a failing row back to (`--stage-of`), so the map cannot drift from ci.sh."""
+    return {label: name for name, label in STAGE_LINE.findall(ci_text)}
+
+
 def match(path: str) -> tuple[tuple[str, ...], str]:
     """The stages ``path`` (repo-relative, `/`-separated) can affect, and why."""
     for globs, stages, why in RULES:
@@ -146,8 +158,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--explain", action="store_true", help="print each path's rule and stages")
     ap.add_argument("--gate", action="store_true",
                     help="print `full` (with the paths that need it on stderr) or `smoke`: the gate the change needs")
+    ap.add_argument("--stage-of", metavar="LABEL", help="print the stage name of a ci.sh table label")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args(argv)
+    if a.stage_of is not None:
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            labels = stage_labels(f.read())
+        print(labels.get(a.stage_of.strip(), a.stage_of.strip().replace(" ", "_")))
+        return 0
     if a.paths:
         paths = a.paths
     else:
