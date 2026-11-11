@@ -157,7 +157,7 @@ sends no Update Tags yet, decisions D-412).
 | `mc.proto.types` | the types std.wire has no built-in form for (`Position`, `Identifier`, `Slot`, `NbtBytes`: custom codecs), `Uuid` and `ProtoError` |
 | `mc.proto.codec` | the protocol `MC` for `std.wire` (big-endian, lenient VarInts, strict bools), `encode_packet`, and `dispatch` of a state's packets (ids in `SKIP` are ignored) |
 | `mc.proto.ids` | every packet ID |
-| `mc.proto.packets.{handshake,status,login,configuration,play}` | the packet structs (`@packet(id)`, fields with `@wire(..)`): std.wire derives their encoders and decoders |
+| `mc.proto.packets.{handshake,status,login,configuration,play}` | the packet structs (`@wire.packet(id)`, fields with `@wire.field(..)`): std.wire derives their encoders and decoders |
 | `mc.net.conn` | `Connection`: framing, compression, encryption, `disconnect` |
 | `mc.net.msg` | the messages between the threads (`ToTick`, `ToNet`) and the per-connection output queues |
 | `mc.net.server` | the fiber scheduler: acceptor, router, one fiber per connection; status, login, configuration and play |

@@ -454,13 +454,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Annotations (phase 11q, 2026-11-11)
 
-- **std.wire and std.cli spelled through their modules (11q unit 6 follow-up; D-1760 "Dotted annotation names").**
-  Dotted names landed with std.json's `@json.field`; std.wire's field annotation is still the struct `wire`
-  (`import std.wire.wire`, `@wire(.Str, ..)`; through the module it would read `@wire.wire(..)`).  Rename it
-  `std.wire.field` (`@wire.field(.Str, max = 16)`; `@wire.packet` / `@wire.since` / `@wire.until` already read
-  well) and move examples/minecraft, the bot and tests/run/wire_* to `import std.wire` + dotted names (a codemod,
-  about 220 sites, one file at a time); std.cli's `@arg` becomes `@cli.arg` in the docs and examples (no rename).
-  Not done in unit 6: a migration of other lanes' files, kept out of the dotted-names change to bound its merge.
+- **std.wire and std.cli spelled through their modules (11q unit 6 follow-up; D-1760 "Dotted annotation names"): done (branch wire-dotted, 2026-11-11).**
+  The field annotation is `std.wire.field` (was `wire`): `import std.wire` and `@wire.field(.Str, max = 16)`,
+  `@wire.packet(..)`, `@wire.since(..)`, `@wire.until(..)`; examples/minecraft, the bot, tests/run/wire_* and pipe_*,
+  tests/reject and the docs use them (about 230 wire sites), and `@arg(..)` is `@cli.arg(..)` after `import std.cli`
+  (no rename; the `import std.cli.arg` lines are gone).
 
 - `@json.field(skip = true)` on a field decoding cannot fill (not `?T` / `bool`) is C011 whose primary span is
   std.json's `@compile_error`, with the user's `decode` call as the secondary and the field only named in the text

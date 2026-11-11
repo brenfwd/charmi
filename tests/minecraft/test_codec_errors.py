@@ -19,9 +19,8 @@ SRC = os.path.join(ROOT, "examples", "minecraft", "src")
 PRELUDE = """\
 import mc.proto.codec
 import mc.proto.types.ProtoError
+import std.wire
 import std.wire.Out
-import std.wire.packet
-import std.wire.wire
 import std.heap
 """
 
@@ -44,9 +43,9 @@ def check(body):
 class CodecErrorTest(unittest.TestCase):
     def test_a_field_with_no_wire_form(self):
         rc, errors, text = check("""
-@packet(0x01)
+@wire.packet(0x01)
 const Bad = struct {
-    @wire(.Varint) pub ok: i32,
+    @wire.field(.Varint) pub ok: i32,
     pub p: *u8,
 }
 
@@ -66,9 +65,9 @@ pub fn main() i32 {
 
     def test_a_recursive_packet_type(self):
         rc, errors, text = check("""
-@packet(0x01)
+@wire.packet(0x01)
 const Node = struct {
-    @wire(.List, max = 4) pub kids: []Node,
+    @wire.field(.List, max = 4) pub kids: []Node,
 }
 
 pub fn main() i32 {
@@ -106,7 +105,7 @@ pub fn main() i32 {
 """)
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
-        self.assertIn("`Wrong.Thing` carries a `NotAPacket`, which has no `@packet(id)`", text)
+        self.assertIn("`Wrong.Thing` carries a `NotAPacket`, which has no `@wire.packet(id)`", text)
 
     def test_two_packets_with_one_id(self):
         rc, errors, text = check("""
