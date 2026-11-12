@@ -1771,6 +1771,144 @@ fn match_to_let_else(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Act
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: `match r { Ok(v) => v, Err(e) => return Err(.V(e)) }` becomes `r?` (11f, item 5, D-2278)
+
+/// `t` without surrounding blanks and one pair of braces (`{ return x }` -> `return x`).
+fn unbraced(t: []u8) []u8 {
+    var r = t
+    loop {
+        while r.len > 0 and is_blank(byte(r, 0)) { r = r.slice(1, r.len) ?? "" }
+        while r.len > 0 and is_blank(byte(r, r.len -% 1)) { r = r.slice(0, r.len -% 1) ?? "" }
+        if r.len >= 2 and byte(r, 0) == LBRACE and byte(r, r.len -% 1) == RBRACE {
+            r = r.slice(1, r.len -% 1) ?? ""
+        } else {
+            return r
+        }
+    }
+}
+
+/// The name `x` of the pattern `<ctor>(x)` ("" if `p` is not that shape).
+fn ctor_binding(p: []u8, ctor: []u8) []u8 {
+    if not mem.starts_with(u8, p, ctor) { return "" }
+    let rest = p.slice(ctor.len, p.len) ?? ""
+    if rest.len < 3 or byte(rest, 0) != LPAREN or byte(rest, rest.len -% 1) != RPAREN { return "" }
+    let name = rest.slice(1, rest.len -% 1) ?? ""
+    for c in name { if not is_word_byte(c) { return "" } }
+    name
+}
+
+/// Whether the enum def `t` has a variant named `v` marked `@from`.
+fn has_from_variant(an: &Analysis, ix: &Index, t: u32, v: []u8) Abort!bool {
+    var vs = List(u32).init(ix.pool.alloc)
+    errdefer vs.deinit()
+    members_by_kind(ix, t, index.K_VARIANT, &mut vs)?
+    var found = false
+    let a = &an.res.ast
+    for m in vs.as_slice() {
+        if not eq(ix.name(m), v) { continue }
+        let x = *(ix.def(m) ?? continue)
+        let n = a.get(node(x.node)) ?? continue
+        let vd = match &n.kind { Kind.VariantDecl(vd) => vd, _ => continue }
+        for at in a.list(vd.attrs) {
+            let an_ = a.get(at) ?? continue
+            if &an_.kind is Kind.Attribute(attr) and eq(a.name(attr.name), "from") { found = true }
+        }
+    }
+    vs.deinit()
+    Ok(found)
+}
+
+/// The variant `V` of `Err(.V(e))` / `Err(E.V(e))` when exactly one error enum of the document has a
+/// `@from` variant of that name (`E` given: that one); false otherwise.
+fn lifts_variant(an: &Analysis, ix: &Index, ctor: []u8) Abort!bool {
+    var dot = ctor.len
+    while dot > 0 and byte(ctor, dot -% 1) != DOT { dot = dot -% 1 }
+    if dot == 0 { return Ok(false) }
+    let v = ctor.slice(dot, ctor.len) ?? ""
+    let ty = ctor.slice(0, dot -% 1) ?? ""
+    if ty.len > 0 {
+        let t = type_def_named(ix, ty)
+        return if t == NONE { Ok(false) } else { has_from_variant(an, ix, t, v) }
+    }
+    var count: u32 = 0
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if x.kind == index.K_ENUM and x.file == ix.file and has_from_variant(an, ix, d, v)? {
+            count = count +% 1
+        }
+        d = d +% 1
+    }
+    Ok(count == 1)
+}
+
+/// A two-arm `match` over a `Result` whose `Err` arm returns the error wrapped in a `@from` variant is
+/// `r?`: the same lifting, written once.  Offered only where the wrapping is by a `@from` variant; the
+/// check then confirms the edited function compiles.
+fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let m = match &n.kind { Kind.Match(m) => m, _ => continue }
+        let sp = n.span
+        if sp.file != an.file or sp.start > hi or sp.end < lo or m.origin != 0 { continue }
+        let arms = a.list(m.arms)
+        if arms.len != 2 { continue }
+        var ok_arm: usize = 2
+        var err_arm: usize = 2
+        var v: []u8 = ""
+        var e: []u8 = ""
+        var k: usize = 0
+        while k < 2 {
+            let (p, _) = arm_of(a, arms[k]) ?? break
+            let pt = span_text(an, text, node(p)) ?? break
+            if ctor_binding(pt, "Ok").len > 0 {
+                ok_arm = k
+                v = ctor_binding(pt, "Ok")
+            }
+            if ctor_binding(pt, "Err").len > 0 {
+                err_arm = k
+                e = ctor_binding(pt, "Err")
+            }
+            k = k +% 1
+        }
+        if ok_arm == 2 or err_arm == 2 { continue }
+        let (_, ob) = arm_of(a, arms[ok_arm]) ?? continue
+        let (_, eb) = arm_of(a, arms[err_arm]) ?? continue
+        let ok_body = unbraced(span_text(an, text, node(ob)) ?? continue)
+        let err_body = unbraced(span_text(an, text, node(eb)) ?? continue)
+        if not eq(ok_body, v) or not mem.starts_with(u8, err_body, "return Err(") { continue }
+        // `return Err(<ctor>(e))`
+        let inner = err_body.slice(11, err_body.len) ?? continue
+        if not mem.ends_with(u8, inner, "))") { continue }
+        let call = inner.slice(0, inner.len -% 2) ?? continue
+        if not mem.ends_with(u8, call, e) { continue }
+        let ctor_end = call.len -% e.len
+        if ctor_end < 2 or byte(call, ctor_end -% 1) != LPAREN { continue }
+        let ctor = call.slice(0, ctor_end -% 1) ?? continue
+        if not lifts_variant(an, &an.ix, ctor)? { continue }
+        let sp_scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
+        let scrut_kind_ok = match &(a.get(node(m.scrutinee.i)) ?? continue).kind {
+            Kind.Call(_) => true,
+            Kind.Field(_) => true,
+            Kind.Index(_) => true,
+            _ => plain_operand(sp_scrut),
+        }
+        if not scrut_kind_ok or has_comment(text, sp.start, sp.end) { continue }
+        var r = List(u8).init(acts.buf.alloc)
+        errdefer r.deinit()
+        add(&mut r, sp_scrut)?
+        add(&mut r, "?")?
+        acts.begin(ActionKind.Generate, "Replace `match` with `?` (the `@from` variant lifts the error)", NONE)?
+        acts.edit(sp.start, sp.end, r.as_slice())?
+        r.deinit()
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -2177,6 +2315,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     match_to_is(an, text, lo, hi, acts)?
     eql_to_eq(an, text, lo, hi, acts)?
     match_to_let_else(an, text, lo, hi, acts)?
+    match_to_try(an, text, lo, hi, acts)?
     errdefer_to_defer(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     let e0 = acts.edits.len()
