@@ -54,4 +54,4 @@ back: 3.1415927
 - In CI, `charmi audit --deny-unsafe --require-safety` fails on `unsafe` outside allowed packages or without a
   `// SAFETY:` comment.
 
-Previous: [Calling C](36-c-interop.md) | [Index](README.md)
+Previous: [Calling C](36-c-interop.md) | [Index](README.md) | Next: [Time and clocks](38-time-and-clocks.md)
