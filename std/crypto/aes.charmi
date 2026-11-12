@@ -69,41 +69,33 @@ unsafe fn free_ctx(p: *mut Ctx) void {
     openssl.EVP_CIPHER_CTX_free(p)
 }
 
-// `EVP_CipherUpdate` of `n` bytes from `src` to `dst` (a stream mode: the
-// count must come back equal), split into calls of at most `MAX_CALL`
-// bytes.  `src == dst` (in place) is allowed by OpenSSL.
-// SAFETY: `src` is `n` readable bytes, `dst` `n` writable bytes, `ctx` a
-// live context initialized for a stream cipher.
-unsafe fn stream(ctx: *mut Ctx, src: usize, dst: usize, n: usize) CryptoError!void {
+// `EVP_CipherUpdate` of `dst.len` bytes from `src` (None: `dst` itself, in
+// place, which OpenSSL allows) to `dst` (a stream mode: the count must come
+// back equal), split into calls of at most `MAX_CALL` bytes.  The byte
+// pointers only reach OpenSSL's `@noescape` parameters, so the borrow checker
+// sees that nothing of `src` or `dst` is kept (D-1722, D-2231).
+// SAFETY: `ctx` is a live context initialized for a stream cipher.
+unsafe fn stream(ctx: *mut Ctx, dst: []mut u8, src: ?[]u8) CryptoError!void {
+    if src is Some(s) and s.len != dst.len { return Err(CryptoError.InvalidLength) }
     var done: usize = 0
-    while done < n {
-        var take = n - done
+    while done < dst.len {
+        var take = dst.len -% done  // `done < dst.len`
         if take > MAX_CALL { take = MAX_CALL }
+        let end = done + take
         let inl = i32.try_from(take) ?? return Err(CryptoError.InvalidLength)
+        let to = dst.slice_mut(done, end) ?? return Err(CryptoError.InvalidLength)
+        let out = to.ptr
+        let from: *u8 = match src {
+            Some(s) => (s.slice(done, end) ?? return Err(CryptoError.InvalidLength)).ptr,
+            None => out as *u8,
+        }
         var outl: i32 = 0
-        let r = openssl.EVP_CipherUpdate(
-            ctx,
-            Some(@bit_cast(*mut u8, dst +% done)),
-            &mut outl as *mut i32,
-            @bit_cast(*u8, src +% done),
-            inl,
-        )
+        let r = openssl.EVP_CipherUpdate(ctx, Some(out), &mut outl as *mut i32, from, inl)
         if r != 1 { return Err(backend()) }
         if outl != inl { return Err(CryptoError.Backend(0)) }
-        done = done +% take
+        done = end
     }
     Ok()
-}
-
-// The address of a slice's first byte, as an integer (for `stream`).
-fn addr(s: []u8) usize {
-    // SAFETY: reading a pointer's bits; nothing is dereferenced.
-    unsafe { @bit_cast(usize, s.ptr) }
-}
-
-fn addr_mut(s: []mut u8) usize {
-    // SAFETY: as in `addr`.
-    unsafe { @bit_cast(usize, s.ptr) }
 }
 
 // `EVP_CipherInit_ex` with any of its arguments; 1 is success.
@@ -148,20 +140,14 @@ pub const Aes128Cfb8 = @send(true) linear struct {
     /// input does nothing.
     pub fn update(self: &mut Self, input: []u8, out: []mut u8) CryptoError!void {
         if out.len != input.len { return Err(CryptoError.InvalidLength) }
-        if input.len == 0 { return Ok() }
-        // SAFETY: `input` and `out` are `input.len` readable / writable
-        // bytes and the context is live (owned by `self`).
-        unsafe { stream(ctx_at(self.h), addr(input), addr_mut(out), input.len) }
+        // SAFETY: the context is live (owned by `self`).
+        unsafe { stream(ctx_at(self.h), out, Some(input)) }
     }
 
     /// Transforms `buf` in place.
     pub fn update_in_place(self: &mut Self, buf: []mut u8) CryptoError!void {
-        if buf.len == 0 { return Ok() }
-        let a = addr_mut(buf)
-        // SAFETY: `buf` is `buf.len` readable and writable bytes (OpenSSL
-        // allows the input and output to be the same) and `ctx_at(self.h)` is
-        // live.
-        unsafe { stream(ctx_at(self.h), a, a, buf.len) }
+        // SAFETY: `ctx_at(self.h)` is live.
+        unsafe { stream(ctx_at(self.h), buf, None) }
     }
 
     // The shift register: the IV the next byte is transformed under (the last
@@ -270,17 +256,7 @@ pub fn Aead(comptime algo: AeadAlgo) type {
             tag: &mut [16]u8,
         ) CryptoError!void {
             if out.len != plaintext.len { return Err(CryptoError.InvalidLength) }
-            aead_seal(
-                self.h,
-                algo,
-                self.key.expose(),
-                nonce,
-                aad,
-                addr(plaintext),
-                addr_mut(out),
-                out.len,
-                tag,
-            )
+            aead_seal(self.h, algo, self.key.expose(), nonce, aad, out, Some(plaintext), tag)
         }
 
         /// `seal` with the plaintext in `buf`, encrypted in place.
@@ -291,8 +267,7 @@ pub fn Aead(comptime algo: AeadAlgo) type {
             buf: []mut u8,
             tag: &mut [16]u8,
         ) CryptoError!void {
-            let a = addr_mut(buf)
-            aead_seal(self.h, algo, self.key.expose(), nonce, aad, a, a, buf.len, tag)
+            aead_seal(self.h, algo, self.key.expose(), nonce, aad, buf, None, tag)
         }
 
         /// Checks `tag` against `ciphertext` and `aad` and decrypts into `out`
@@ -317,9 +292,8 @@ pub fn Aead(comptime algo: AeadAlgo) type {
                 self.key.expose(),
                 nonce,
                 aad,
-                addr(ciphertext),
-                addr_mut(out),
-                out.len,
+                out,
+                Some(ciphertext),
                 tag,
             )
             if r is Err(_) { ct.zero(out) }
@@ -335,8 +309,7 @@ pub fn Aead(comptime algo: AeadAlgo) type {
             buf: []mut u8,
             tag: &[16]u8,
         ) CryptoError!void {
-            let a = addr_mut(buf)
-            let r = aead_open(self.h, algo, self.key.expose(), nonce, aad, a, a, buf.len, tag)
+            let r = aead_open(self.h, algo, self.key.expose(), nonce, aad, buf, None, tag)
             if r is Err(_) { ct.zero(buf) }
             r
         }
@@ -423,23 +396,21 @@ fn aead_final(h: usize) bool {
     r == 1 and outl == 0
 }
 
-// Seals the `n` bytes at `src` into `dst` (the same address for in place)
-// and writes the tag.  The callers pass slices of `n` bytes.
+// Seals `src` into `dst` (None: `dst` in place; the same length, as
+// `stream` checks) and writes the tag.
 fn aead_seal(
     h: usize,
     algo: AeadAlgo,
     key: &[32]u8,
     nonce: &[12]u8,
     aad: []u8,
-    src: usize,
-    dst: usize,
-    n: usize,
+    dst: []mut u8,
+    src: ?[]u8,
     tag: &mut [16]u8,
 ) CryptoError!void {
     aead_begin(h, algo, key, nonce, aad, 1)?
-    // SAFETY: `src` / `dst` are `n` readable / writable bytes (the callers'
-    // slices); the context is live.
-    if n > 0 { unsafe { stream(ctx_at(h), src, dst, n)? } }
+    // SAFETY: the context is live.
+    unsafe { stream(ctx_at(h), dst, src)? }
     if not aead_final(h) { return Err(backend()) }
     // SAFETY: `tag` is 16 writable bytes, the tag length asked for.
     let r = unsafe {
@@ -462,14 +433,13 @@ fn aead_open(
     key: &[32]u8,
     nonce: &[12]u8,
     aad: []u8,
-    src: usize,
-    dst: usize,
-    n: usize,
+    dst: []mut u8,
+    src: ?[]u8,
     tag: &[16]u8,
 ) CryptoError!void {
     aead_begin(h, algo, key, nonce, aad, 0)?
     // SAFETY: as in `aead_seal`.
-    if n > 0 { unsafe { stream(ctx_at(h), src, dst, n)? } }
+    unsafe { stream(ctx_at(h), dst, src)? }
     var expected: [16]u8 = *tag
     // SAFETY: `expected` is the 16-byte tag; OpenSSL copies it.
     let r = unsafe {
