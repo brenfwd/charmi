@@ -1,0 +1,45 @@
+"""charmc's own wasm32-wasi build (`src/main_wasm.charmi`, the wasm seed and the VS Code server, D-1949) must pass
+`charmc check`: a std module WASI cannot back (std.event, std.thread, ...) imported anywhere in its import graph is
+D005 (wave 13's deps.charmi imported std.event; D-2285).  `check` runs the whole front end, where D005 is reported,
+so it catches what `build --target wasm32-wasi` would, without the code generation.
+
+    uv run python -m unittest tests.charmc.test_wasm_target   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
+
+TIMEOUT = 600.0
+
+
+def _available() -> bool:
+    try:
+        _compiler.command()
+        return True
+    except RuntimeError:
+        return False
+
+
+if not _available():
+    raise unittest.SkipTest("no charmc built (uv run python tests/charmc/wasm_build.py)")
+
+
+class WasmTarget(unittest.TestCase):
+    def test_main_wasm_checks_for_wasm32_wasi(self) -> None:
+        r = subprocess.run([*_compiler.command(), "check", "src/main_wasm.charmi", "--target", "wasm32-wasi"],
+                           cwd=os.path.join(ROOT, "charmc"), stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=TIMEOUT)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

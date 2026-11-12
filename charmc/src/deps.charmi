@@ -32,9 +32,6 @@ import project.SearchPath
 import project.SourceRoot
 import std.collections.List
 import std.env.Env
-import std.event.Events
-import std.event.Interest
-import std.event.Poller
 import std.fs
 import std.heap
 import std.io.IoError
@@ -43,6 +40,7 @@ import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.process.pump
 import std.testing
 import std.time.Duration
 import std.time.Instant
@@ -215,28 +213,6 @@ fn words(buf: []u8, out: &mut List([]u8)) Abort!void {
     Ok()
 }
 
-/// Reads the child's output into `out`; false when it printed more than GIT_OUT_MAX (the rest is dropped).
-fn drain_out(r: &mut process.ChildStdout, out: &mut List(u8)) bool {
-    var buf: [8192]u8 = [0u8] ** 8192
-    loop {
-        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return true }
-        if n == 0 { return true }
-        let s: []u8 = &buf
-        if out.len() +% n > GIT_OUT_MAX { return false }
-        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return true }
-    }
-}
-
-fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
-    var buf: [8192]u8 = [0u8] ** 8192
-    loop {
-        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
-        if n == 0 { return }
-        let s: []u8 = &buf
-        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
-    }
-}
-
 /// `s` appended to `out` without the password of a URL in it (D-2171).
 pub fn put_url(out: &mut List(u8), s: []u8) Abort!void { Ok(mvs.redact_url(s, out)?) }
 
@@ -331,145 +307,6 @@ fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
 
 fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
 
-/// Ends the child (and, when it leads a group, everything it started).
-fn stop(child: &mut process.Child, grouped: bool) void {
-    if grouped {
-        let _ = child.kill_group()
-    } else {
-        let _ = child.kill()
-    }
-}
-
-/// Token of each pipe in `pump`'s poller.
-const TOKEN_OUT: u64 = 1
-const TOKEN_ERR: u64 = 2
-
-/// How `pump` ended.
-const Pumped = struct {
-    too_big: bool,
-    timed_out: bool,
-}
-
-/// Seconds left of `limit` since `start` (None: none, the limit is up).
-fn time_left(env: &Env, start: Instant, limit: u64) ?Duration {
-    let spent = env.clock().now().since(start) ?? return Some(Duration.from_secs(limit))
-    let total = Duration.from_secs(limit)
-    if spent.as_nanos() >= total.as_nanos() { return None }
-    let ms = u64.try_from((total.as_nanos() -% spent.as_nanos()) / 1000000) ?? limit *% 1000
-    Some(Duration.from_millis(ms +% 1))
-}
-
-/// Reads the child's two pipes together until both end (`out` gets standard output, `err` standard error), so
-/// that neither fills while the other is read.  After `limit` s (0: no limit) the child is killed.  The pipes
-/// are closed when it returns.
-fn pump(
-    env: &Env,
-    child: &mut process.Child,
-    grouped: bool,
-    o: process.ChildStdout,
-    e: process.ChildStderr,
-    limit: u64,
-    out: &mut List(u8),
-    err: &mut List(u8),
-) Pumped {
-    var so = o
-    var se = e
-    var res = Pumped { too_big: false, timed_out: false }
-    match Poller.init() {
-        Err(_) => {
-            // No poller: read one pipe after the other, without a limit.
-            if not drain_out(&mut so, out) { res.too_big = true }
-            drain_err(&mut se, err)
-        },
-        Ok(pl) => {
-            var poller = pl
-            let regs = poller
-                .register(process.ChildStdout, &so, TOKEN_OUT, Interest.READABLE)
-                .is_ok() and
-                poller.register(process.ChildStderr, &se, TOKEN_ERR, Interest.READABLE).is_ok()
-            if not regs {
-                if not drain_out(&mut so, out) { res.too_big = true }
-                drain_err(&mut se, err)
-            } else {
-                pump_ready(
-                    env,
-                    child,
-                    grouped,
-                    &mut poller,
-                    &mut so,
-                    &mut se,
-                    limit,
-                    out,
-                    err,
-                    &mut res,
-                )
-            }
-            poller.close()
-        },
-    }
-    let _ = so.close()
-    let _ = se.close()
-    res
-}
-
-fn pump_ready(
-    env: &Env,
-    child: &mut process.Child,
-    grouped: bool,
-    poller: &mut Poller,
-    so: &mut process.ChildStdout,
-    se: &mut process.ChildStderr,
-    limit: u64,
-    out: &mut List(u8),
-    err: &mut List(u8),
-    res: &mut Pumped,
-) void {
-    let start = env.clock().now()
-    var open_out = true
-    var open_err = true
-    var buf: [8192]u8 = [0u8] ** 8192
-    var evs = Events(4).new()
-    while open_out or open_err {
-        var wait: ?Duration = None
-        if limit != 0 {
-            wait = time_left(env, start, limit)
-            if wait.is_none() {
-                stop(child, grouped)
-                res.timed_out = true
-                return
-            }
-        }
-        if poller.poll(4, &mut evs, wait).is_err() { return }
-        var it = evs.iter()
-        loop {
-            let ev = it.next() ?? break
-            if ev.token == TOKEN_OUT and open_out {
-                let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
-                let chunk: []u8 = &buf
-                if n == 0 {
-                    open_out = false
-                    let _ = poller.deregister(process.ChildStdout, so)
-                } else if out.len() +% n > GIT_OUT_MAX {
-                    // Nobody reads standard output any more: stop the child rather than wait for it to block.
-                    res.too_big = true
-                    stop(child, grouped)
-                    return
-                } else if out.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
-                    stop(child, grouped)
-                    return
-                }
-            } else if ev.token == TOKEN_ERR and open_err {
-                let n = match se.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
-                let chunk: []u8 = &buf
-                if n == 0 or err.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
-                    open_err = false
-                    let _ = poller.deregister(process.ChildStderr, se)
-                }
-            }
-        }
-    }
-}
-
 /// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
 pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
@@ -545,7 +382,17 @@ fn run_git_with(
             let pe = child.take_stderr()
             match (po, pe) {
                 (Some(o), Some(e)) => {
-                    let p = pump(env, &mut child, c.new_group, o, e, limit, out, &mut err)
+                    let p = pump.pump(
+                        env,
+                        &mut child,
+                        c.new_group,
+                        o,
+                        e,
+                        limit,
+                        GIT_OUT_MAX,
+                        out,
+                        &mut err,
+                    )
                     too_big = p.too_big
                     timed_out = p.timed_out
                 },
