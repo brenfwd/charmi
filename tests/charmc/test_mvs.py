@@ -13,6 +13,7 @@ import pty
 import random
 import re
 import select
+import signal
 import shutil
 import stat
 import subprocess
@@ -748,6 +749,9 @@ class GitTimeoutTests(MvsCase):
         pid, master = pty.fork()
         if pid == 0:  # the child: a terminal is its stdin, stdout and stderr
             os.chdir(app)
+            # a harness started in the background (`cmd &` in a script, nohup) hands down SIGINT ignored, and an
+            # ignored SIGINT survives exec: the terminal's ^C would then reach nobody
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.execve(_compiler.command()[0], [_compiler.command()[0], "fetch"], env)
         try:
             ready, _, _ = select.select([up_r], [], [], 120.0)  # a hang-stopper
