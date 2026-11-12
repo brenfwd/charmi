@@ -1074,11 +1074,45 @@ loop {
 }
 ```
 
+Every `pipe` example below elides the `main`; in a program it is this once (an `Env`, a `dyn io.Writer` over its stdout,
+and `env.finish()` after the work so the output is flushed), and text is written with `fmt(..).write_to(w)?`:
+
+```
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))      // run(w) holds the stacks; `?` inside it, the error comes back here
+    env.finish()
+    r
+}
+fn run(w: dyn io.Writer) !void {
+    var link = Io.init(heap.page())
+    defer link.deinit()
+    link.write_frame("hi")?
+    fmt("{} bytes out\n", link.output().len).write_to(w)?
+    Ok()
+}
+```
+
 `link.feed(bytes)?` and `link.next()?` are the same without a reader (tests, datagrams, your own event loop): `next`
 returns the next whole frame, decoded by every layer, or None when more input is needed.  At the end of such input,
 `link.finish()?` reports a frame cut short ("framing: the stream ends inside frame 1"); `a.drain_to(&mut b)?`
-moves `a`'s output into `b`'s read-ahead (two stacks in one process).  A frame is a view that
-lives until the next call on the stack.
+moves `a`'s output into `b`'s read-ahead (two stacks in one process; `b` may be a different stack type: a Client and a
+Server with different layers link up).  A frame is a view that lives until the next call on the stack, so an echo or relay
+copies it before writing (`write_frame(f)` straight from `next` is B001: the frame borrows the stack that `write_frame`
+needs mutably):
+
+```
+var copy = List(u8).init(heap.page())
+defer copy.deinit()
+while true {
+    let f = link.next()? ?? break
+    copy.clear()
+    copy.extend_from_slice(f)?       // the copy is the caller's, the frame is the stack's
+    link.write_frame(copy.as_slice())?
+}
+```
+
+(tests/run/pipe_link_roles).
 
 **Messages.**  Put `pub codec: pipe.Codec(MC)` last and read and write std.wire packets instead of frames:
 `link.write(Login, &Login { name: "steve" })?` encodes one packet (or a dispatch enum value) as one frame, and
@@ -1115,9 +1149,56 @@ contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `
 keeps message boundaries (UDP, a queue): `link.feed_datagram(bytes)?` takes one datagram as one frame,
 `link.next_datagram()` hands the next encoded one out (a view until the next call); `drain_to` moves them one by one.
 The layers above (frame layers, `Codec`) are the same over every framer, so one message layer serves a datagram
-transport and a 2-byte length prefix (tests/run/pipe_datagram).  A framer of your own declares `SCAN = true`, `scan(data,
-max) Reject!?Found`, `check(body, max)`, `TERMINATOR`, `DGRAM`, `PROTO`, `FRAMING` and `PREFIX_MAX` (std/pipe.charmi
-"scanning framers").
+transport and a 2-byte length prefix (tests/run/pipe_datagram).  A framer of your own declares `SCAN = true` (std/pipe.charmi "scanning framers"):
+
+```
+pub const Mqtt = struct {                              // MQTT: a type byte, a varint length, then that many bytes
+    pub const LEVEL: pipe.Level = .Framer
+    pub const NAME: []u8 = "mqtt"                      // names the stack's errors ("mqtt: frame 0: ..")
+    pub const SCAN: bool = true
+    pub const DGRAM: bool = false                      // true: one frame per datagram (see Datagrams)
+    pub const TERMINATOR: []u8 = ""                    // bytes written after a body (Lines: "\r\n")
+    pub const PROTO: Protocol = P                      // read only for the codec; `Framed` also uses it for the prefix
+    pub const FRAMING: Framing = Framing { prefix: .Varint, max_bytes: Some(5), min: 0, max: 4096 }  // only `max` is read
+    pub const PREFIX_MAX: usize = 5                    // the most bytes of framing around a body (the read-ahead's headroom)
+    pub fn init() Self { Self {} }
+
+    // `data` is everything not yet cut; `limit` the frame size cap (FRAMING.max, or what limit_reads lowered it to);
+    // `skip` how many bytes of `data` an earlier call already scanned without finding a frame (resume there: a slow
+    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at).
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+        if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
+        var len: usize = 0
+        // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...
+        let total = used +% len                            // header bytes + body
+        if total > limit {                                 // refuse from the header, before the bytes arrive
+            return Err(pipe.Reject.TooLarge(pipe.Limit { value: total as u64, max: limit as u64 }))
+        }
+        if data.len < total { return Ok(None) }
+        Ok(Some(pipe.Found { head: 0, body: total, tail: 0 }))
+    }
+    // Checks a body about to be written (a frame you cannot frame: it holds the terminator, it is over `limit`).
+    pub fn check(body: []u8, limit: usize) pipe.Reject!void { Ok() }
+}
+```
+
+`Found { head, body, tail }` says where the frame is in `data`: `head` bytes of framing to skip, then `body` bytes of
+frame (what `next` returns after the frame layers), then `tail` bytes of framing to skip.  For `Lines` that is `head: 0`,
+`body: the line`, `tail: 1` or `2`.  MQTT's packet is the whole frame, type byte included (`head: 0`, `body: total`,
+`tail: 0`), so the application reads the type from `f[0]` and the length is already checked; a protocol whose type
+byte should not be in the body would use `head: 1`.  `Err(pipe.Reject.TooLarge(pipe.Limit { value, max }))` is the
+usual refusal (printed "mqtt: frame 0: size 5003 exceeds max 4096") and ends the stream (only a framer error is final);
+`Reject.Invalid(n)` is for a malformed header.  On the write side the stack calls `check(body, limit)`, writes the body,
+then `TERMINATOR`: a framer whose frames carry their own header (MQTT) writes the whole packet as the body, as the
+example does.  Full program: tests/run/pipe_scan_mqtt (byte-by-byte delivery, an oversize packet).
+
+**Text protocols and messages.**  `pipe.Codec` decodes std.wire packets, which are binary, so a text protocol has no
+codec: a `Lines` or `Delimited` stack gives the application each line's bytes from `link.next()` and it parses them by hand
+(split on spaces, `std.str.parse`; RESP's `*2`, `$3`, `GET` are lines), and writes with `link.write_frame(text)` (the
+terminator is added; a body that holds it is `Reject.Delimiter`).  Message layers (`Translate`, `Tap`, your own) need a codec
+and are a compile error without one ("the stack has no `pipe.Codec`").  `Lines + Codec` is the other case: a line is one frame
+whose bytes the codec decodes as a packet, for a protocol whose packets are text-safe (a hex or base64 body, say); it does not
+parse "GET key" into a struct.  A binary protocol in a stack with `Framed` or a scanning framer plus `Codec` gets messages.
 
 **Upgrading (D-2192).**  A protocol that changes framing mid-stream (HTTP to WebSocket, a text handshake to binary
 frames) ends one stack and starts another: after the last frame of the old protocol, `old.upgrade_to(New, &mut new)?`
@@ -1188,10 +1269,8 @@ pub const Sum = struct {
 }
 ```
 
-`pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is always
-`pipe.Framed(proto, framing)` for now (a length prefix): a type of your own declaring `.Framer` is a compile error,
-and line- or delimiter-framed protocols (RESP, HTTP heads) and prefixes after a type byte (MQTT) wait for unit 6's
-framers.  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
+`pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is `pipe.Framed(proto, framing)` (a length prefix), or one of the framers that look at the bytes (below); a type of
+your own declaring `.Framer` is a compile error unless it is a scanning framer (`SCAN = true`, below).  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
 
 **Compression.**  `pipe.Zlib { threshold, inflate_max }` is Minecraft's per-frame format as a frame layer: a frame
 of at least `threshold` bytes is written as `[data length: VarInt][zlib stream]`, a smaller one as `[0][bytes]`.
@@ -1222,8 +1301,7 @@ use `Translate(In)` and `match` inside.  `decode` is generic, so test the type w
 message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
 `Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
-framer errors count stream bytes, not the buffer's.  Still to come (D-1845): `@audited`, line / datagram framers and
-protocol upgrades.
+framer errors count stream bytes, not the buffer's.  (`@audited` is not built.)
 
 **Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
 builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a

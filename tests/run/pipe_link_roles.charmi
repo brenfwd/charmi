@@ -1,0 +1,82 @@
+// std.pipe (11y-c review, D-2283): `drain_to` links two stacks of different types (a client and a server with
+// different layers, as in an AEAD handshake where each role has its own state), and a datagram pair.
+// expect-output:
+// client got [hello] [again] [welcome]
+// datagrams: [a] [bc]
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 64
+}
+const F = Framing { prefix: .U8, max_bytes: None, min: 1, max: 64 }
+
+// Same framing, different layers: a Client and a Server are different types.
+const Client = pipe.Stack(struct { pub framing: pipe.Framed(P, F), pub keep: pipe.Pass(.Frames) })
+const Server = pipe.Stack(struct { pub framing: pipe.Framed(P, F) })
+const DgA = pipe.Stack(struct { pub dg: pipe.Datagrams(64) })
+const DgB = pipe.Stack(struct { pub dg: pipe.Datagrams(64), pub keep: pipe.Pass(.Frames) })
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+// A frame from `next` is a view of the stack's read-ahead, and `write_frame` needs the stack mutably: copy the
+// frame first (`write_frame(f)` straight from `next` is B001).
+fn echo(link: &mut Server) !void {
+    var copy = List(u8).init(heap.page())
+    defer copy.deinit()
+    while true {
+        let f = link.next()? ?? break
+        copy.clear()
+        copy.extend_from_slice(f)?
+        link.write_frame(copy.as_slice())?
+    }
+    Ok()
+}
+
+fn run(w: dyn io.Writer) !void {
+    var c = Client.init(heap.page())
+    defer c.deinit()
+    var s = Server.init(heap.page())
+    defer s.deinit()
+    c.write_frame("hello")?
+    c.write_frame("again")?
+    c.drain_to(&mut s)?
+    echo(&mut s)?
+    s.write_frame("welcome")?
+    s.drain_to(&mut c)?
+    fmt("client got").write_to(w)?
+    while true {
+        let f = c.next()? ?? break
+        fmt(" [{}]", f).write_to(w)?
+    }
+    fmt("\n").write_to(w)?
+
+    var a = DgA.init(heap.page())
+    defer a.deinit()
+    var b = DgB.init(heap.page())
+    defer b.deinit()
+    a.write_frame("a")?
+    a.write_frame("bc")?
+    a.drain_to(&mut b)?
+    fmt("datagrams:").write_to(w)?
+    while true {
+        let f = b.next()? ?? break
+        fmt(" [{}]", f).write_to(w)?
+    }
+    fmt("\n").write_to(w)?
+    Ok()
+}
