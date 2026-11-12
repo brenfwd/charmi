@@ -1,0 +1,121 @@
+// std.pipe (11y-c review): a custom scanning framer (D-2192, D-2282): MQTT's fixed header (a type/flags byte, then a
+// remaining length of 1..4 bytes at 7 bits each), so the frame is the whole packet.  `scan` returns `Found { head: 0,
+// body: total, tail: 0 }` (no framing bytes around the frame), `Ok(None)` while the packet is incomplete, and
+// `Reject.TooLarge(Limit { .. })` as soon as the declared length is over the limit (before the bytes arrive).  The
+// packets are fed one byte at a time.
+// expect-output:
+// packet type 3 len 12
+// packet type 12 len 2
+// packet type 3 len 13
+// too large: mqtt: frame 0: size 5003 exceeds max 4096
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 65535
+}
+
+// MQTT fixed header: type/flags byte + remaining length (1..4 bytes, 7 bits each).  The frame is the whole packet.
+pub const Mqtt = struct {
+    pub const LEVEL: pipe.Level = .Framer
+    pub const NAME: []u8 = "mqtt"
+    pub const SCAN: bool = true
+    pub const DGRAM: bool = false
+    pub const TERMINATOR: []u8 = ""
+    pub const PROTO: Protocol = P
+    pub const FRAMING: Framing = Framing { prefix: .Varint, max_bytes: Some(5), min: 0, max: 4096 }
+    pub const PREFIX_MAX: usize = 5
+
+    pub fn init() Self { Self {} }
+
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+        var len: u32 = 0
+        var mul: u32 = 1
+        var i: usize = 1
+        while i < 5 {
+            if i >= data.len { return Ok(None) }
+            let b = data[i] as u32
+            len = len +% ((b & 127) *% mul)
+            mul = mul *% 128
+            i += 1
+            if b & 128 == 0 {
+                let total = i +% (len as usize)
+                if total > limit {
+                    return Err(pipe.Reject.TooLarge(pipe.Limit {
+                        value: total as u64,
+                        max: limit as u64
+                    }))
+                }
+                if data.len < total { return Ok(None) }
+                return Ok(Some(pipe.Found { head: 0, body: total, tail: 0 }))
+            }
+        }
+        Err(pipe.Reject.Invalid(-2))
+    }
+
+    pub fn check(body: []u8, limit: usize) pipe.Reject!void {
+        if body.len > limit { return Err(pipe.Reject.Invalid(body.len.truncate(i64))) }
+        Ok()
+    }
+}
+
+const Link = pipe.Stack(struct { pub framing: Mqtt })
+
+fn publish(l: &mut Link, topic: []u8, payload: []u8) !void {
+    var p = List(u8).init(heap.page())
+    defer p.deinit()
+    let rem = 2 +% topic.len +% payload.len
+    p.push(0x30)?
+    p.push(rem.truncate(u8))?
+    p.push((topic.len >> 8).truncate(u8))?
+    p.push(topic.len.truncate(u8))?
+    p.extend_from_slice(topic)?
+    p.extend_from_slice(payload)?
+    l.write_frame(p.as_slice())?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer) !void {
+    var a = Link.init(heap.page())
+    defer a.deinit()
+    var b = Link.init(heap.page())
+    defer b.deinit()
+    publish(&mut a, "t/x", "hello")?
+    a.write_frame(&[0xC0u8, 0u8])?   // PINGREQ
+    publish(&mut a, "t/y", "world!")?
+    // deliver byte by byte
+    let out = a.output()
+    for k in 0..out.len {
+        b.feed(out.slice(k, k + 1) ?? break)?
+        while true {
+            let f = b.next()? ?? break
+            let ty = (*(f.get(0) ?? break)) >> 4
+            fmt("packet type {} len {}\n", ty, f.len).write_to(w)?
+        }
+    }
+    // A packet declaring 5000 bytes is refused from its header, before the bytes arrive.
+    var c = Link.init(heap.page())
+    defer c.deinit()
+    c.feed(&[0x30u8, 0x88u8, 0x27u8])?
+    match c.next() {
+        Ok(_) => fmt("accepted\n").write_to(w)?,
+        Err(e) => fmt("too large: {}\n", e).write_to(w)?,
+    }
+    Ok()
+}

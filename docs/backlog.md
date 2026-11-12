@@ -989,10 +989,10 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - Fixed (12j-c, D-2270): shrinking moves value between list elements, so a sum property ends at 4 elements.
 - Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
 
-## std.pipe unit 6 leftovers (lane 11y-u5, D-2192)
+## std.pipe unit 6 leftovers (lane 11y-u5, D-2192; D-2280, D-2281)
 
-- LSP hover on a `pipe.Stack(..)` type (or a const bound to one) should list its layers by level (bytes / framer / frames /
-  messages); needs a type-level hover provider that reads the instance's `L.fields`.
-- `pipe.upgrade` is one-way between two stacks; a protocol that falls back (WebSocket close back to HTTP keep-alive) builds a
-  third stack.  A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none.
+- Done in 11y-c (D-2280): hover lists a stack's layers (a const bound to `pipe.Stack(..)`); `upgrade_to` is symmetric (a
+  fall-back is a second `upgrade_to`, tested).  Left: a user layer's level in the hover (needs `LEVEL` evaluated in the index).
+- A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none; the WebSocket demo
+  keeps its own `Conn` (D-2281).
 - Switching a framer inside one stack (a runtime-variant stack) was rejected for now (D-2192 item 4).
