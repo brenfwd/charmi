@@ -452,24 +452,63 @@ fn drained_element(w: []u8) []u8 {
     ""
 }
 
-/// The value type written in `w` if it is a `Map(K, V)` (`Map(u32, Buf)`:
-/// `Buf`), else "": the text after the comma that is outside brackets.
-fn map_value(w: []u8) []u8 {
-    if not (mem.starts_with(u8, w, "Map(") and mem.ends_with(u8, w, ")")) { return "" }
+/// The comma that splits `Map(K, V)` in `w` into key and value (0: `w` is not a `Map`).
+fn map_comma(w: []u8) usize {
+    if not (mem.starts_with(u8, w, "Map(") and mem.ends_with(u8, w, ")")) { return 0 }
     var depth: usize = 0
     var i: usize = 4
     while i +% 1 < w.len {
         let c = byte(w, i)
         if c == LPAREN or c == LBRACKET { depth = depth +% 1 }
         if c == RPAREN or c == RBRACKET { depth = depth -% 1 }
-        if c == COMMA and depth == 0 {
-            var v = w.slice(i +% 1, w.len -% 1) ?? ""
-            while v.len > 0 and byte(v, 0) == SPACE { v = v.slice(1, v.len) ?? "" }
-            return v
+        if c == COMMA and depth == 0 { return i }
+        i = i +% 1
+    }
+    0
+}
+
+/// `s` without leading blanks.
+fn trim_front(s: []u8) []u8 {
+    var v = s
+    while v.len > 0 and byte(v, 0) == SPACE { v = v.slice(1, v.len) ?? "" }
+    v
+}
+
+/// The value type written in `w` if it is a `Map(K, V)` (`Map(u32, Buf)`:
+/// `Buf`), else "".
+fn map_value(w: []u8) []u8 {
+    let c = map_comma(w)
+    if c == 0 { return "" }
+    trim_front(w.slice(c +% 1, w.len -% 1) ?? "")
+}
+
+/// The key type written in `w` if it is a `Map(K, V)`, else "".
+fn map_key(w: []u8) []u8 { trim_front(w.slice(4, map_comma(w)) ?? "") }
+
+/// Whether `name` occurs as a whole word inside a parenthesised part of `w` (`List(Tok)`, `Map(u32, Tok)`).
+fn in_container(w: []u8, name: []u8) bool {
+    var open: usize = 0
+    while open < w.len and byte(w, open) != LPAREN { open = open +% 1 }
+    var i = open
+    while i +% name.len <= w.len {
+        if eq(w.slice(i, i +% name.len) ?? "", name) and
+            (i == 0 or not is_word_byte(byte(w, i -% 1))) and
+            (i +% name.len == w.len or not is_word_byte(byte(w, i +% name.len))) {
+            return true
         }
         i = i +% 1
     }
-    ""
+    false
+}
+
+/// Whether some declaration of the document writes `name` inside a container type: a generated `deinit`
+/// then also declares `DISPOSABLE`, so `push`, `insert` and `deinit` of the container accept the type.
+fn used_in_container(an: &Analysis, ix: &Index, name: []u8) bool {
+    for x in ix.defs.as_slice() {
+        if x.file != ix.file or x.type_node == NONE { continue }
+        if in_container(node_src(an, x.type_node), name) { return true }
+    }
+    false
 }
 
 /// Whether type def `t` declares `DISPOSABLE` (containers then release
@@ -578,8 +617,11 @@ fn struct_deinit_body(
     while k > 0 {
         k = k - 1
         let f = at(fs.as_slice(), k)
-        if not is_linear_member(ix, f) { continue }
         let w = match ix.def(f) { Some(x) => node_src(an, x.type_node), None => "" }
+        // A map keyed by a linear type is already an error (C011): nothing to generate.
+        let key_def = if map_key(w).len > 0 { type_def_named(ix, map_key(w)) } else { NONE }
+        if key_def != NONE and own_linear_type(an, ix, key_def) { ok = false }
+        if not is_linear_member(ix, f) { continue }
         if not put_value_release(an, ix, ix.name(f), w, inner, pending, body)? { ok = false }
     }
     fs.deinit()
@@ -677,6 +719,10 @@ fn gen_deinit(
         add(&mut inner, "        ")?
         add(&mut bodies, "\n")?
         add(&mut bodies, ind)?
+        if used_in_container(an, ix, ix.name(u)) and not disposable(ix, u)? {
+            add(&mut bodies, "    pub const DISPOSABLE = true\n\n")?
+            add(&mut bodies, ind)?
+        }
         add(&mut bodies, "    pub fn deinit(self: Self) void {\n")?
         ok = if x.kind == index.K_ENUM {
             enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
@@ -1320,7 +1366,9 @@ fn c005_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
     let x = *(ix.def(st) ?? return Ok())
     let sp = an.res.ast.span(ast.NodeId { i: type_node(an, ix, st) }) ?? return Ok()
     let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
-    if sp.file != an.file or byte(text, close as usize) != RBRACE or not first_on_line(text, close) {
+    if sp.file != an.file or
+        byte(text, close as usize) != RBRACE or
+        not first_on_line(text, close) {
         return Ok()
     }
     var notes = List(Text).init(acts.buf.alloc)
@@ -1901,7 +1949,11 @@ fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions)
         errdefer r.deinit()
         add(&mut r, sp_scrut)?
         add(&mut r, "?")?
-        acts.begin(ActionKind.Generate, "Replace `match` with `?` (the `@from` variant lifts the error)", NONE)?
+        acts.begin(
+            ActionKind.Generate,
+            "Replace `match` with `?` (the `@from` variant lifts the error)",
+            NONE,
+        )?
         acts.edit(sp.start, sp.end, r.as_slice())?
         r.deinit()
     }

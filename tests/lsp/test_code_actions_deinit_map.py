@@ -39,6 +39,16 @@ const Holder = linear struct {
     n: u32,
 }
 
+const Key = linear struct {
+    n: u32,
+    pub fn close(self: Self) void { let Key { n: _ } = self }
+}
+
+const Bad = linear struct {
+    name: u32,
+    m: Map(Key, Msg),
+}
+
 pub fn main() void {}
 """
 
@@ -71,8 +81,17 @@ class MapDrainTest(unittest.TestCase):
             "textDocument": {"uri": self.uri}, "range": {"start": pos, "end": pos},
             "context": {"diagnostics": []}})
 
-    def test_before_compiles(self):
-        self.assertEqual(self.diags, [])
+    def test_before_compiles_but_for_the_linear_key(self):
+        self.assertEqual([d.get("code") for d in self.diags if d.get("severity") == 1], ["C011"])
+
+    def test_map_keyed_by_a_linear_type_gets_no_deinit(self):
+        self.assertEqual(self.actions_at("const Bad", 6), [])
+
+    def test_element_of_a_container_is_declared_disposable(self):
+        # `Msg` is a map value: `insert` / `push` need `DISPOSABLE` (else C011 after the fix).
+        acts = self.actions_at("const Hub", 6)
+        text = apply_edits(PROGRAM, acts[0]["edit"]["changes"][self.uri])
+        self.assertIn("    id: u32,\n\n    pub const DISPOSABLE = true\n\n    pub fn deinit", text)
 
     def test_map_of_linear_values_is_drained(self):
         acts = self.actions_at("const Hub", 6)
@@ -80,7 +99,7 @@ class MapDrainTest(unittest.TestCase):
         text = apply_edits(PROGRAM, acts[0]["edit"]["changes"][self.uri])
         self.assertIn(HUB_DEINIT, text)
         diags = self.c.open(uri_for("code_actions_deinit_map_after.charmi"), text)
-        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["C011"])  # `Bad`'s key stays
 
     def test_fallible_release_gets_no_generated_deinit(self):
         self.assertEqual(self.actions_at("const Holder", 6), [])
