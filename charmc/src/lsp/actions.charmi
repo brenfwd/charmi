@@ -15,6 +15,7 @@ import diagnostics.Label
 import diagnostics.NONE
 import diagnostics.Severity
 import diagnostics.Span
+import diagnostics.Text
 import fmt.cli
 import fmt.diff
 import lsp.analysis
@@ -66,6 +67,7 @@ const LOWER_Z: u8 = 122
 const UPPER_A: u8 = 65
 const UPPER_Z: u8 = 90
 const UNDERSCORE: u8 = 95
+const COLON: u8 = 58
 const LPAREN: u8 = 40
 const RPAREN: u8 = 41
 const AMPERSAND: u8 = 38
@@ -450,6 +452,26 @@ fn drained_element(w: []u8) []u8 {
     ""
 }
 
+/// The value type written in `w` if it is a `Map(K, V)` (`Map(u32, Buf)`:
+/// `Buf`), else "": the text after the comma that is outside brackets.
+fn map_value(w: []u8) []u8 {
+    if not (mem.starts_with(u8, w, "Map(") and mem.ends_with(u8, w, ")")) { return "" }
+    var depth: usize = 0
+    var i: usize = 4
+    while i +% 1 < w.len {
+        let c = byte(w, i)
+        if c == LPAREN or c == LBRACKET { depth = depth +% 1 }
+        if c == RPAREN or c == RBRACKET { depth = depth -% 1 }
+        if c == COMMA and depth == 0 {
+            var v = w.slice(i +% 1, w.len -% 1) ?? ""
+            while v.len > 0 and byte(v, 0) == SPACE { v = v.slice(1, v.len) ?? "" }
+            return v
+        }
+        i = i +% 1
+    }
+    ""
+}
+
 /// Whether type def `t` declares `DISPOSABLE` (containers then release
 /// its values with `deinit`, spec 4.8).
 fn disposable(ix: &Index, t: u32) Abort!bool {
@@ -480,6 +502,8 @@ fn put_value_release(
     var ok = true
     let elem = drained_element(w)
     let elem_def = if elem.len > 0 { type_def_named(ix, elem) } else { NONE }
+    let val = map_value(w)
+    let val_def = if val.len > 0 { type_def_named(ix, val) } else { NONE }
     if w.len > 0 and byte(w, 0) == QUESTION {
         add(&mut call, "if ")?
         add(&mut call, name)?
@@ -494,6 +518,13 @@ fn put_value_release(
         add(&mut call, " { x.")?
         ok = put_release(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
         add(&mut call, "() }")?
+    } else if val_def != NONE and not disposable(ix, val_def)? {
+        // A `Map` of linear values: drain it, release each value, free the marker.
+        add(&mut call, "for (_, v) in ")?
+        add(&mut call, name)?
+        add(&mut call, ".drain() { v.")?
+        ok = put_release(an, ix, val, pending, &mut call)?
+        add(&mut call, "() } |> _.free_empty()")?
     } else if elem_def != NONE and not disposable(ix, elem_def)? {
         add(&mut call, name)?
         add(&mut call, ".drain_each(")?
@@ -1069,7 +1100,7 @@ fn struct_named(ix: &Index, name: []u8) u32 {
     var found = NONE
     var d: u32 = 0
     for x in ix.defs.as_slice() {
-        if x.kind == index.K_STRUCT and eq(ix.name(d), short) {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and eq(ix.name(d), short) {
             if x.file == ix.file { return d }
             if found == NONE { found = d }
         }
@@ -1215,6 +1246,119 @@ fn list_fixes(an: &Analysis, text: []u8, id: u32, lo: u32, hi: u32, acts: &mut A
     let msg = an.ds.get_text(d.message)
     if eq(code, "T008") { return t008_fix(an, text, id, msg, close, acts) }
     t022_fix(text, id, msg, close, acts)
+}
+
+// ---------------------------------------------------------------------------
+// C005 interface stubs (D-2275)
+
+/// The return type of the signature `fn name(..) R` ("" for none).
+fn return_type(sig: []u8) []u8 {
+    var i: usize = 0
+    while i < sig.len and byte(sig, i) != LPAREN { i = i +% 1 }
+    var depth: usize = 0
+    while i < sig.len {
+        let c = byte(sig, i)
+        i = i +% 1
+        if c == LPAREN { depth = depth +% 1 }
+        if c == RPAREN {
+            depth = depth -% 1
+            if depth == 0 { break }
+        }
+    }
+    var r = sig.slice(i, sig.len) ?? ""
+    while r.len > 0 and byte(r, 0) == SPACE { r = r.slice(1, r.len) ?? "" }
+    r
+}
+
+/// The stub of a missing member given as the C005 note's `text`: `const N: T`
+/// becomes `const N: T = <zero>`, `fn f(..) R` gets a body returning the zero
+/// of `R` (`loop {}` where `R` has none), appended to `out`; false: the
+/// member has no stub (a constant of a type without a zero value).
+fn put_stub(text: []u8, out: &mut List(u8)) Abort!bool {
+    if not mem.starts_with(u8, text, "fn ") {
+        let ty = quoted_const_type(text)
+        let z = zero_value(ty)
+        if z.len == 0 { return Ok(false) }
+        add(out, text)?
+        add(out, " = ")?
+        add(out, z)?
+        return Ok(true)
+    }
+    let r = return_type(text)
+    add(out, text)?
+    if r.len == 0 or eq(r, "void") {
+        add(out, " {}")?
+    } else if zero_value(r).len > 0 {
+        add(out, " { ")?
+        add(out, zero_value(r))?
+        add(out, " }")?
+    } else {
+        add(out, " { loop {} }")?
+    }
+    Ok(true)
+}
+
+/// The type of the constant member `const N: T`.
+fn quoted_const_type(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len and byte(text, i) != COLON { i = i +% 1 }
+    var t = text.slice(i +% 1, text.len) ?? ""
+    while t.len > 0 and byte(t, 0) == SPACE { t = t.slice(1, t.len) ?? "" }
+    t
+}
+
+/// C005 "`T` does not satisfy the interface `I`": "Add the missing members of
+/// `I`" writes each missing member (the notes "missing method `fn ..`" /
+/// "missing constant `const ..`") into `T`'s body with a placeholder body, the
+/// signature as the interface declares it.
+fn c005_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
+    let msg = an.ds.get_text((*(an.ds.get(id) ?? return Ok())).message)
+    if quoted_count(msg) < 2 { return Ok() }
+    let ix = &an.ix
+    let st = struct_named(ix, quoted(msg, 0))
+    if st == NONE { return Ok() }
+    let x = *(ix.def(st) ?? return Ok())
+    let sp = an.res.ast.span(ast.NodeId { i: type_node(an, ix, st) }) ?? return Ok()
+    let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
+    if sp.file != an.file or byte(text, close as usize) != RBRACE or not first_on_line(text, close) {
+        return Ok()
+    }
+    var notes = List(Text).init(acts.buf.alloc)
+    errdefer notes.deinit()
+    an.ds.notes_of(id, &mut notes)?
+    let ind = indent_at(text, x.start)
+    var body = List(u8).init(acts.buf.alloc)
+    errdefer body.deinit()
+    var n: usize = 0
+    for t in notes.as_slice() {
+        let note = an.ds.get_text(t)
+        if not mem.starts_with(u8, note, "missing ") { continue }
+        let sig = quoted(note, 0)
+        var one = List(u8).init(acts.buf.alloc)
+        errdefer one.deinit()
+        if put_stub(sig, &mut one)? {
+            add(&mut body, ind)?
+            add(&mut body, "    ")?
+            add(&mut body, one.as_slice())?
+            add(&mut body, "\n")?
+            n = n +% 1
+        }
+        one.deinit()
+    }
+    if n > 0 {
+        var title = List(u8).init(acts.buf.alloc)
+        errdefer title.deinit()
+        add(&mut title, "Add the missing members of `")?
+        add(&mut title, quoted(msg, 1))?
+        add(&mut title, "` (placeholder bodies)")?
+        acts.begin_with(ActionKind.QuickFix, title.as_slice(), id, true)?
+        let at_ = line_start(text, close)
+        acts.edit(at_, at_, body.as_slice())?
+        title.deinit()
+    }
+    body.deinit()
+    notes.deinit()
+    Ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,6 +2148,10 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
             if d.span.start <= hi and d.span.end >= lo {
                 n001_fix(an, text, id, an.ds.get_text(d.message), acts)?
             }
+            continue
+        }
+        if eq(code, "C005") {
+            if d.span.start <= hi and d.span.end >= lo { c005_fix(an, text, id, acts)? }
             continue
         }
         if eq(code, "T008") or eq(code, "T022") {
