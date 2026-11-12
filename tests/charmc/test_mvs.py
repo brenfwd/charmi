@@ -302,6 +302,100 @@ class LockTests(MvsCase):
         self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
         self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})
 
+    def test_update_with_names_moves_only_those(self) -> None:
+        a = self.package("a", {"v1.0.0": {}})
+        b = self.package("b", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0"), "b": self.req("b", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        for repo in (a, b):
+            repo.commit({"NEWS": "1"}, "1.1", "v1.1.0")
+            repo.push()
+        r = self.charmi("update", "a", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.1.0", "b": "v1.0.0"})
+
+    def explicit_repo(self) -> gitrepo.Repo:
+        repo = self.package("http", {"v1.0.0": {}, "v1.2.0": {}, "v2.0.0": {}, "v2.1.0": {}})
+        return repo
+
+    def test_update_name_at_tag_moves_across_a_major_to_exactly_that_tag(self) -> None:
+        self.explicit_repo()
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("update", "http@v2.0.0", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v2.0.0"})  # that tag, not the newest v2
+        self.assertIn(f'http = "{self.remotes["http"].url}@v2.0.0"', self.read(os.path.join(app, "charmi.toml")))
+        self.assertIn("Updating http v1.0.0", r.stderr)
+
+    def test_update_name_at_tag_can_go_back(self) -> None:
+        self.explicit_repo()
+        app = self.app({"http": self.req("http", "v1.2.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})
+        r = self.charmi("update", "http@v1.0.0", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.0.0"})
+
+    def test_update_name_at_tag_fails_when_another_requirer_needs_the_old_major(self) -> None:
+        self.explicit_repo()
+        self.package("a", {"v1.0.0": {"http": self.req("http", "v1.0.0")}})
+        app = self.app({"a": self.req("a", "v1.0.0"), "http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        manifest = self.read(os.path.join(app, "charmi.toml"))
+        lock = self.read(os.path.join(app, "charmi.lock"))
+        r = self.charmi("update", "http@v2.0.0", cwd=app)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("two major versions", r.stderr)
+        self.assertIn("charmi.toml is as it was", r.stderr)
+        self.assertEqual(self.read(os.path.join(app, "charmi.toml")), manifest)
+        self.assertEqual(self.read(os.path.join(app, "charmi.lock")), lock)
+
+    def test_update_name_at_tag_dry_run_changes_nothing(self) -> None:
+        self.explicit_repo()
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        manifest = self.read(os.path.join(app, "charmi.toml"))
+        lock = self.read(os.path.join(app, "charmi.lock"))
+        r = self.charmi("update", "--dry-run", "http@v2.0.0", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-> v2.0.0", r.stderr)
+        self.assertEqual(self.read(os.path.join(app, "charmi.toml")), manifest)
+        self.assertEqual(self.read(os.path.join(app, "charmi.lock")), lock)
+
+    def test_update_name_at_something_that_is_not_a_tag_is_a_usage_error(self) -> None:
+        self.explicit_repo()
+        app = self.app({"http": self.req("http", "v1.0")})
+        r = self.charmi("update", "http@main", cwd=app)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("is not NAME@TAG", r.stderr)
+
+    def test_update_name_at_a_tag_that_does_not_exist_names_the_tags(self) -> None:
+        self.explicit_repo()
+        app = self.app({"http": self.req("http", "v1.0")})
+        manifest = self.read(os.path.join(app, "charmi.toml"))
+        r = self.charmi("update", "http@v9.0.0", cwd=app)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("v9.0.0", r.stderr)
+        self.assertEqual(self.read(os.path.join(app, "charmi.toml")), manifest)
+
+    def test_tree_outdated_lists_newer_tags_without_the_network(self) -> None:
+        repo = self.explicit_repo()
+        self.package("lib", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.2.0"), "lib": self.req("lib", "v1.0.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("tree", "--outdated", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("http: v1.2.0 -> v2.1.0 (newest; `charmi update http@v2.1.0` moves there)", r.stdout)
+        self.assertNotIn("lib:", r.stdout)
+        repo.commit({"NEWS": "x"}, "1.3", "v1.3.0")
+        repo.push()  # the tag list is the cached one: a newer tag is seen after the next fetch
+        r = self.charmi("tree", "--outdated", cwd=app)
+        self.assertNotIn("v1.3.0", r.stdout)
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        r = self.charmi("tree", "--outdated", cwd=app)
+        self.assertIn("http: v1.3.0 -> v2.1.0", r.stdout)
+
     def test_a_moved_tag_warns_and_the_lock_wins(self) -> None:
         repo = self.package("http", {"v1.0.0": {}})
         app = self.app({"http": self.req("http", "v1.0")})
