@@ -693,6 +693,37 @@ class RedactionTests(MvsCase):
 
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class FetchSizeTests(MvsCase):
+    """D-2260: a fetch has a size limit (`CHARMI_FETCH_MAX`, MiB, default 500).  The test repository holds about 2 MiB of
+    incompressible text; the limit of 1 MiB refuses it, the default and a raised limit take it."""
+
+    def big_package(self) -> str:
+        repo = self.package("big", {"v1.0.0": {}})
+        repo.commit({"data.txt": os.urandom(2 * 1024 * 1024).hex()}, "data", "v1.0.1")
+        repo.push()
+        return self.app({"big": self.req("big", "v1.0.1")})
+
+    def test_a_repository_over_the_limit_is_refused_and_not_kept(self) -> None:
+        app = self.big_package()
+        r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("larger than 1 MiB", r.stderr)
+        self.assertIn("CHARMI_FETCH_MAX", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+        # the refused mirror is gone: the next fetch with room works from scratch
+        r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "50"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"big": "v1.0.1"})
+
+    def test_the_default_limit_takes_it_and_zero_removes_the_limit(self) -> None:
+        app = self.big_package()
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        gitrepo.rmtree_force(os.path.join(self.home, ".cache"))
+        r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class GitTimeoutTests(MvsCase):
     """D-2170: a git call that never ends is killed after `CHARMI_GIT_TIMEOUT` seconds (a hang-stopper: the test's
     fake git never returns on its own, so the only way the call ends is the limit)."""

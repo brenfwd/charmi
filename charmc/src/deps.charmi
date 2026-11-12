@@ -348,6 +348,72 @@ const TOKEN_ERR: u64 = 2
 const Pumped = struct {
     too_big: bool,
     timed_out: bool,
+    too_large: bool,
+}
+
+/// What a fetch may add to the package cache (D-2260): the mirror `dir`'s objects may not pass `cap` bytes (0: no limit).
+/// `pump` looks at the pack directory every `SAMPLE_MS` ms while git runs (a sample rate, never a deadline).
+const Watch = struct {
+    dir: []u8,
+    cap: u64,
+}
+
+const NO_WATCH: Watch = Watch { dir: "", cap: 0 }
+const SAMPLE_MS: u64 = 250
+/// The default size limit of one repository's mirror, in MiB (`CHARMI_FETCH_MAX=MIB`, 0 for none).
+const FETCH_MAX_DEFAULT_MIB: u64 = 500
+
+/// `CHARMI_FETCH_MAX` in bytes (D-2260).
+fn fetch_max(env: &Env) u64 {
+    let mib = parse_secs(env.vars().get("CHARMI_FETCH_MAX") ?? "") ?? FETCH_MAX_DEFAULT_MIB
+    mib *% 1048576
+}
+
+/// The bytes of the regular files directly in `dir`.
+fn files_bytes(env: &Env, dir: []u8) u64 {
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    var total: u64 = 0
+    if not inputs.names_now(env, dir, &mut names) { return 0 }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        if join(&mut p, dir, each_word(names.as_slice(), k)).is_ok() {
+            if env.fs().stat(p.as_slice()) is Ok(m) { total = total +% m.size() }
+        }
+        k = k +% 1
+    }
+    total
+}
+
+/// The bytes of the objects in the bare repository `mirror`: the packs (a fetch in progress is a `tmp_pack_*` there)
+/// and, unless `packs_only`, the loose objects (`objects/ab/...`).
+fn objects_bytes(env: &Env, mirror: []u8, packs_only: bool) u64 {
+    var objects = List(u8).init(env.allocator())
+    defer objects.deinit()
+    if join(&mut objects, mirror, "objects").is_err() { return 0 }
+    var pack = List(u8).init(env.allocator())
+    defer pack.deinit()
+    if join(&mut pack, objects.as_slice(), "pack").is_err() { return 0 }
+    var total = files_bytes(env, pack.as_slice())
+    if packs_only { return total }
+    total = total +% files_bytes(env, objects.as_slice())
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    if not inputs.names_now(env, objects.as_slice(), &mut names) { return total }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        let n = each_word(names.as_slice(), k)
+        k = k +% 1
+        if n.len != 2 { continue }
+        var sub_dir = List(u8).init(env.allocator())
+        defer sub_dir.deinit()
+        if join(&mut sub_dir, objects.as_slice(), n).is_ok() {
+            total = total +% files_bytes(env, sub_dir.as_slice())
+        }
+    }
+    total
 }
 
 /// Seconds left of `limit` since `start` (None: none, the limit is up).
@@ -369,12 +435,13 @@ fn pump(
     o: process.ChildStdout,
     e: process.ChildStderr,
     limit: u64,
+    watch: Watch,
     out: &mut List(u8),
     err: &mut List(u8),
 ) Pumped {
     var so = o
     var se = e
-    var res = Pumped { too_big: false, timed_out: false }
+    var res = Pumped { too_big: false, timed_out: false, too_large: false }
     match Poller.init() {
         Err(_) => {
             // No poller: read one pipe after the other, without a limit.
@@ -399,6 +466,7 @@ fn pump(
                     &mut so,
                     &mut se,
                     limit,
+                    watch,
                     out,
                     err,
                     &mut res,
@@ -420,6 +488,7 @@ fn pump_ready(
     so: &mut process.ChildStdout,
     se: &mut process.ChildStderr,
     limit: u64,
+    watch: Watch,
     out: &mut List(u8),
     err: &mut List(u8),
     res: &mut Pumped,
@@ -439,7 +508,20 @@ fn pump_ready(
                 return
             }
         }
+        if watch.cap != 0 {
+            // Wake at least every SAMPLE_MS to look at the size of what git wrote (it prints nothing with --quiet).
+            let tick = Duration.from_millis(SAMPLE_MS)
+            wait = match wait {
+                Some(w) => if w.as_nanos() < tick.as_nanos() { Some(w) } else { Some(tick) },
+                None => Some(tick),
+            }
+        }
         if poller.poll(4, &mut evs, wait).is_err() { return }
+        if watch.cap != 0 and objects_bytes(env, watch.dir, true) > watch.cap {
+            stop(child, grouped)
+            res.too_large = true
+            return
+        }
         var it = evs.iter()
         loop {
             let ev = it.next() ?? break
@@ -473,7 +555,7 @@ fn pump_ready(
 /// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
 pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
-    run_git_with(env, "", args, cwd, out, why)
+    run_git_with(env, "", args, cwd, NO_WATCH, out, why)
 }
 
 /// Runs `git ARGS` on the bare repository `mirror` of the package cache: `--git-dir` names it, so a mirror that is
@@ -490,7 +572,57 @@ pub fn run_git_in_mirror(
     put(&mut pre, "--git-dir\x00")?
     put(&mut pre, mirror)?
     put(&mut pre, "\x00")?
-    run_git_with(env, pre.as_slice(), args, "", out, why)
+    run_git_with(env, pre.as_slice(), args, "", NO_WATCH, out, why)
+}
+
+/// `run_git_in_mirror` for a fetch: the call is stopped, and fails, when the mirror's objects pass the size limit
+/// (D-2260).  The limit is checked while git runs (the pack directory) and once more when it has finished (the
+/// loose objects a small fetch unpacks into).
+pub fn fetch_in_mirror(
+    env: &Env,
+    args: []u8,
+    mirror: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var pre = List(u8).init(out.alloc)
+    defer pre.deinit()
+    put(&mut pre, "--git-dir\x00")?
+    put(&mut pre, mirror)?
+    put(&mut pre, "\x00")?
+    let cap = fetch_max(env)
+    var g = run_git_with(env, pre.as_slice(), args, "", Watch { dir: mirror, cap: cap }, out, why)?
+    if is_ok(g) and cap != 0 and objects_bytes(env, mirror, false) > cap {
+        put_too_large(why, cap)?
+        g = Git.Fail
+    }
+    if not is_ok(g) { drop_incoming(env, mirror) }
+    Ok(g)
+}
+
+fn put_too_large(why: &mut List(u8), cap: u64) Abort!void {
+    put(why, "the repository is larger than ")?
+    put_decimal(why, cap / 1048576)?
+    put(why, " MiB and was not fetched (`CHARMI_FETCH_MAX=MIB` changes the limit, 0 removes it)")
+}
+
+/// Removes the unfinished packs (`tmp_pack_*`) a stopped fetch left in `mirror`.
+fn drop_incoming(env: &Env, mirror: []u8) void {
+    var pack = List(u8).init(env.allocator())
+    defer pack.deinit()
+    if join(&mut pack, mirror, "objects/pack").is_err() { return }
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    if not inputs.names_now(env, pack.as_slice(), &mut names) { return }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        let n = each_word(names.as_slice(), k)
+        k = k +% 1
+        if not mem.starts_with(u8, n, "tmp_pack_") { continue }
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        if join(&mut p, pack.as_slice(), n).is_ok() { let _ = env.fs().remove_file(p.as_slice()) }
+    }
 }
 
 fn run_git_with(
@@ -498,6 +630,7 @@ fn run_git_with(
     pre: []u8,
     args: []u8,
     cwd: []u8,
+    watch: Watch,
     out: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
@@ -537,6 +670,7 @@ fn run_git_with(
     var result = Git.Ok
     var too_big = false
     var timed_out = false
+    var too_large = false
     let limit = git_timeout(env)
     match env.spawner().spawn(heap.page(), &c) {
         Ok(ch) => {
@@ -545,9 +679,10 @@ fn run_git_with(
             let pe = child.take_stderr()
             match (po, pe) {
                 (Some(o), Some(e)) => {
-                    let p = pump(env, &mut child, c.new_group, o, e, limit, out, &mut err)
+                    let p = pump(env, &mut child, c.new_group, o, e, limit, watch, out, &mut err)
                     too_big = p.too_big
                     timed_out = p.timed_out
+                    too_large = p.too_large
                 },
                 (Some(o), None) => { let _ = o.close() },
                 (None, Some(e)) => { let _ = e.close() },
@@ -566,6 +701,9 @@ fn run_git_with(
                     why,
                     " s and was stopped (`CHARMI_GIT_TIMEOUT=SECS` changes the limit, 0 removes it)",
                 )?
+                result = Git.Fail
+            } else if too_large {
+                put_too_large(why, watch.cap)?
                 result = Git.Fail
             } else if too_big {
                 put(why, "`git ")?
@@ -731,7 +869,7 @@ pub fn update_mirror(
         put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
         put(&mut args, url)?
         put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
-        g = run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
+        g = fetch_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
         if not is_ok(g) and created { remove_tree(env, mirror.as_slice())? }
     }
     args.deinit()
