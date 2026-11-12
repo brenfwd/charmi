@@ -8,8 +8,11 @@ import std.env.Env
 import std.event.Events
 import std.event.Interest
 import std.event.Poller
+import std.heap
+import std.io.IoError
 import std.process
 import std.target
+import std.testing
 import std.time.Duration
 import std.time.Instant
 
@@ -183,4 +186,80 @@ fn pump_ready(
             }
         }
     }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+/// Runs `script` under `sh -c` with both pipes and pumps it; the exit status is waited for.
+fn run_script(
+    env: &Env,
+    script: []u8,
+    limit: u64,
+    out_max: usize,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) !Pumped {
+    var argv = List([]u8).init(heap.page())
+    defer argv.deinit()
+    argv.push("sh")?
+    argv.push("-c")?
+    argv.push(script)?
+    var c = process.Command.new(argv.as_slice())
+    c.stdin = process.Stdio.Null
+    c.stdout = process.Stdio.Pipe
+    c.stderr = process.Stdio.Pipe
+    c.new_group = true
+    var child = env.spawner().spawn(heap.page(), &c)?
+    var res = Pumped { too_big: false, timed_out: false }
+    match (child.take_stdout(), child.take_stderr()) {
+        (Some(o), Some(e)) => { res = pump(env, &mut child, true, o, e, limit, out_max, out, err) },
+        (Some(o), None) => { let _ = o.close() },
+        (None, Some(e)) => { let _ = e.close() },
+        (None, None) => {},
+    }
+    let _ = child.wait()
+    Ok(res)
+}
+
+test "both pipes are read, each more than a pipe holds" (env: Env) {
+    defer env.finish()
+    // 200 KB on stderr first (the child blocks unless stderr is drained while stdout waits), then on stdout.
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(
+        &env,
+        "head -c 200000 /dev/zero | tr '\\0' 'e' >&2; head -c 100000 /dev/zero | tr '\\0' 'o'",
+        0,
+        1000000,
+        &mut out,
+        &mut err,
+    )?
+    testing.expect(not p.too_big and not p.timed_out)?
+    testing.expect_eq(usize, 100000, out.len())?
+    testing.expect_eq(usize, 200000, err.len())?
+}
+
+test "output beyond the cap stops the child" (env: Env) {
+    defer env.finish()
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(&env, "exec yes", 0, 1000, &mut out, &mut err)?
+    testing.expect(p.too_big)?
+    testing.expect(not p.timed_out)?
+    testing.expect(out.len() <= 1000)?
+}
+
+test "the time limit stops a child that does not finish" (env: Env) {
+    defer env.finish()
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(&env, "echo hi; exec sleep 3600", 1, 1000, &mut out, &mut err)?
+    testing.expect(p.timed_out)?
+    testing.expect(not p.too_big)?
 }
