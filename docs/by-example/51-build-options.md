@@ -5,6 +5,8 @@ what its greeting says, whether it logs. `[options]` in `charmi.toml` declares e
 `--option NAME=VALUE` changes it for one build. The type is the default's: a boolean, a whole number or a one-line
 string.
 
+Note: the program below does not read an option yet, so its output is the same with or without `--option`; the command shows that the manifest and the flags are accepted and checked.
+
 `charmi.toml`
 ```toml
 [package]

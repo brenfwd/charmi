@@ -33,7 +33,7 @@ pub fn main(env: Env) !void {
     var text = Handshake.init(alloc)
     defer text.deinit()
     text.feed("UPGRADE binary\r\n\x03abc\x02de")?
-    let request = text.next()? ?? ""
+    let request = text.next()? ?? ""  // `??` gives "" when no whole line has arrived yet
     io.println(&mut out, "request: {}", request)?
 
     // The reply is written by the old stack, and may still be unsent when we switch.
@@ -61,8 +61,9 @@ binary frame: de
 to send: 7 bytes
 ```
 
+- The binary frames have a one-byte length prefix, which the stack strips: `abc` and `de` are the bodies. The 7 bytes to send are `OK\r\n` (4) and the frame `\x02xy` (3).
 - Call `old.upgrade_to(New, &mut new)?` right after the last frame of the old protocol is read. The new stack is
-  made with `New.init(alloc)` first, and its counters start at 0.
+  made with `New.init(alloc)` first. `FRAME` and `PROTO` describe the binary framing as on [page 34](34-stream-pipelines.md).
 - The reply (`OK\r\n` here) was written by the old stack and is still in its output; it goes out first, then the new
   protocol's frames, in order.
 - A first binary frame that is only partly buffered is fine: feed the rest to the new stack when it arrives.

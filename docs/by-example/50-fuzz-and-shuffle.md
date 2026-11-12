@@ -34,7 +34,7 @@ test "an ordinary test" {
     testing.expect_eq(u32, 100, percent(5000))?
 }
 
-pub fn main() void {}
+pub fn main() void {}  // only tests here
 ```
 
 ```console
@@ -54,7 +54,7 @@ test result: ok. 5 passed; 0 failed; 0 filtered out
   name, so a run never differs from the last one. `CHARMI_FUZZ_CASES=N` changes the count and
   `CHARMI_FUZZ_SEED=0x..` the seed.
 - A failure is shrunk to a small input and printed with the seed that reproduces it. If `percent` returned `0` for
-  `1`, the page's second fuzz block would print:
+  `1`, the page's second fuzz block would print something like this (the exact input and seed are illustrative):
 
 ```text
 ---- 50-fuzz-and-shuffle: "percent keeps what is in range" ----
@@ -64,8 +64,7 @@ fuzz "percent keeps what is in range" failed with n = 1 (reproduce: CHARMI_FUZZ_
 - A `fuzz` block needs at least one parameter and `import std.testing`. It cannot take an `Allocator`: use
   `heap.page()` inside when it needs one.
 - `--shuffle` prints `shuffle seed: N`; `--seed N` repeats that order. Without `--seed` the order is new on every
-  run, so a failure in CI is repeated by copying the seed from its log. The seed above is fixed so the page's
-  output is too.
+  run, so a failure in CI is repeated by copying the seed from its log. The page passes `--seed 7` so its output is fixed too. The five tests are the four `fuzz` blocks and one `test`.
 - Both combine with `--filter`, `--list` and `--fail-fast`.
 
 Previous: [Audited functions](49-audited.md) | [Index](README.md) | Next: [Build options](51-build-options.md)

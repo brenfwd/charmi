@@ -99,6 +99,7 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
   that depends on another names it with a path: `geometry = { path = "../geometry" }`.
 - `charmi run -p app` picks one member. `charmi build` builds every program member; `charmi test` tests every
   member and ends with a summary naming any that failed.
+- Members are listed in alphabetical order; `app` has no tests, which is fine. `charmi new crates/NAME` creates a member. `+%` and `*%` are wrapping arithmetic, which Charmi asks for where overflow is not ruled out.
 - `-j N` (or `--jobs N`) works on `build`, `check` and `test`: `N` members at a time, each in its own process. The
   output stays in member order, so it does not depend on which finished first, and `-j auto` picks the CPU count
   as far as memory holds. A compile takes 1.5 to 3 GB, so `-j` is also how you spend memory on speed.
