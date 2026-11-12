@@ -570,11 +570,11 @@ the other way, an id-and-pool indirection for a value used for three lines.
 reference or slice) are for short-lived helpers: a formatter (`TyName`, S1), an iterator, a parser over a buffer
 (`Reader.of(buf.as_slice())`), `Str`.
 
-*Why:* a view cannot be returned unless it borrows from one parameter (B004), and a slice in a struct that a
-`&mut` method receives makes every argument of that method count as stored (the B001 cascade).
-
-*Awkward today:* the second reason is ergonomics #6a (`@noescape` parameters); until it lands, the ids rule is
-also a workaround.
+*Why:* ids survive pushes to their arena and cost four bytes; a view cannot be returned unless it borrows from
+one parameter (B004).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body
+(D-1720), so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
+`@noescape` promises do the same (`io.Writer.write`, `io.Reader.read`, D-1721, D-1722).  Use a view when the data
+lives no longer than the struct; ids when it outlives the call that made it.
 
 ### L6. Allocate with the allocator you were given; never `heap.page()` for scratch
 
@@ -1377,7 +1377,7 @@ only for loop indexes and the parameters of tiny closures.
 | L2 | borrow by default | |
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
 | L4 | borrow fields, find-then-mutate, sub-struct | #7 closed (D-1740) |
-| L5 | long-lived data holds ids; views are short-lived | #6a `@noescape` |
+| L5 | long-lived data holds ids; views are short-lived | #6a closed (D-1720, D-1722) |
 | L6 | the allocator you were given (`xs.new_like()`); no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
 | D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |

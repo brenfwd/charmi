@@ -307,6 +307,12 @@ allocators `mem.RawAllocator`s; `str.Str` / `String` a `Format`,
 `Format` and an `io.Writer`.  Formatting is the variadic macro
 `fmt("{} ({} bytes)", name, n)` (D-293).
 
+The byte buffers these interfaces lend are borrowed for the call only: `io.Writer.write` / `write_all`,
+`io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4, D-1721,
+D-1722), so `w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
+implementation that keeps the buffer is B005 (copy what you need to keep, e.g. `List(u8).from_slice`).  The
+`std.sys` byte pointers handed to `read` / `write` / `pread` / `pwrite` / `send` / `recv` carry the same promise.
+
 ## Tests
 
 A `test` may take the process's capabilities:
