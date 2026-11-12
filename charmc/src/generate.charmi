@@ -1,0 +1,615 @@
+// generate: build-time generators, `[[build.generate]]` (phase 12h unit 2, D-2266..D-2269).
+//
+// A generator is a Charmi function of the package, named in charmi.toml:
+//
+//     [[build.generate]]
+//     name = "tables"
+//     module = "tools.tables"       # `pub fn generate(input: &GenInput, out: &mut GenOutput) GenError!void`
+//     inputs = ["data/*.csv"]       # the only files it can read
+//
+// `run_all` (called by the driver before the front end of every compile of the package) runs each generator in
+// manifest order and makes its output directory, `target/gen/NAME/`, a source root of the package, so the
+// output is an ordinary module (`import tables`).  Nothing runs when the build cache has the outputs.
+//
+// Running one is a child `charmc check` of a small runner module that calls `generate` inside a `comptime`
+// block: the compiler's comptime evaluator is the sandbox (no clock, no environment, no network, no process,
+// a step quota; the files it can read are `@embed_file`s that the runner names, and `Diagnostics.gen_inputs`
+// refuses any other).  The child is started with an empty environment.  Its one way out is
+// `std.build.gen.write`, an intrinsic that records (name, data) pairs, which the child writes to
+// `CHARMI_GEN_OUT` after its compile (`child_flush`) and the parent reads back.
+//
+// The cache entry (namespace `gen`) is keyed by the generator's name, module, quota, the hash of every
+// `.charmi` file of the package outside `target/` (so the module and what it imports), the hash of each input
+// file and the compiler's identity; the payload is the outputs.  Every file the key covers is also noted in the
+// compile's input log, so a `build` cache hit that skips this stage is invalidated when one of them changes.
+
+import buildcache
+import buildcache.Rd
+import csources
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import driver
+import driver.Options
+import embed
+import inputs
+import project
+import project.SearchPath
+import cheaders
+import std.collections.List
+import std.env.Env
+import std.mem
+import sys
+
+pub const CODE: []u8 = "D024"
+
+/// The directory a child writes its outputs to; its presence marks a generator's own compile.
+pub const ENV_OUT: []u8 = "CHARMI_GEN_OUT"
+/// The generator the child runs (outputs of the ones before it are visible as modules).
+pub const ENV_NAME: []u8 = "CHARMI_GEN_NAME"
+/// The files the child may read, absolute real paths, `\n`-separated.
+pub const ENV_INPUTS: []u8 = "CHARMI_GEN_INPUTS"
+/// `=1`: run each generator twice and compare the outputs (a determinism check, D-2267).
+pub const ENV_TWICE: []u8 = "CHARMI_GEN_TWICE"
+
+/// Where a package's generated modules live, below its directory.
+const GEN_DIR: []u8 = "target/gen"
+/// The only variables a generator's compile gets: where to find the standard library and the caches.
+const PASSED_VARS: [5][]u8 = ["HOME", "PATH", "XDG_CACHE_HOME", "TMPDIR", "CHARMI_STDLIB"]
+const RUNNER: []u8 = "_run.charmi"
+/// The child's scratch directories below its generator's directory.
+const OUT_A: []u8 = ".out1"
+const OUT_B: []u8 = ".out2"
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+fn word(out: &mut List(u8), w: []u8) Abort!void {
+    put(out, w)?
+    match out.push(0) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+fn word2(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    put(out, a)?
+    word(out, b)
+}
+
+fn join(out: &mut List(u8), dir: []u8, rel: []u8) Abort!void {
+    put(out, dir)?
+    if not mem.ends_with(u8, dir, "/") { put(out, "/")? }
+    put(out, rel)
+}
+
+fn push_dec(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    if v == 0 {
+        k = k -% 1
+        buf[k] = b'0'
+    }
+    while v > 0 and k > 0 {
+        k = k -% 1
+        buf[k] = b'0' +% (v % 10).truncate(u8)
+        v = v / 10
+    }
+    put(out, buf.slice(k, 20) ?? "")
+}
+
+fn make_dirs(env: &Env, path: []u8) bool {
+    var k: usize = 1
+    while k <= path.len {
+        if k == path.len or *(path.get(k) ?? &0) == 47 {
+            let pre = path.slice(0, k) ?? path
+            if not driver.is_dir(env, pre) and env.fs().create_dir(pre) is Err(_) { return false }
+        }
+        k += 1
+    }
+    true
+}
+
+/// D024 with `msg`, a help, and `note` (when not empty) as a note; the diagnostic's id.
+fn report(ds: &mut Diagnostics, msg: Text, help: []u8, note: []u8) Abort!u32 {
+    let id = ds.error(CODE, msg, None, diagnostics.EMPTY)?
+    if help.len > 0 {
+        let h = ds.text(help)?
+        ds.set_help(id, h)
+    }
+    if note.len > 0 {
+        let n = ds.text(note)?
+        ds.add_note(id, n)?
+    }
+    Ok(id)
+}
+
+fn failed(ds: &mut Diagnostics, name: []u8, what: []u8, help: []u8, note: []u8) Abort!bool {
+    let m = ds.mark()
+    ds.push("generator `")?
+    ds.push(name)?
+    ds.push("` ")?
+    ds.push(what)?
+    let msg = ds.since(m)
+    let _ = report(ds, msg, help, note)?
+    Ok(false)
+}
+
+// -- the generators of a manifest -----------------------------------------------------------------
+
+/// A generator with its strings copied out of the manifest (the search path is changed while they run).
+const Gen = struct {
+    name: Text,
+    module: Text,
+    first: usize,
+    n: usize,
+    steps: u64,
+}
+
+/// What `run_one` needs about the package.
+const Pkg = struct {
+    dir: Text,
+    name: Text,
+}
+
+/// Runs the generators of the root package's manifest (if any) and adds each output directory as a source
+/// root.  False after a diagnostic.  In a generator's own compile (`ENV_NAME`) nothing runs: the roots of the
+/// generators listed before it are added, so its module can import their outputs.
+pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchPath) Abort!bool {
+    let m = match sp.the_manifest() {
+        Some(m) => m,
+        None => return Ok(true),
+    }
+    if m.generators.len() == 0 { return Ok(true) }
+    var gens = List(Gen).init(ds.alloc())
+    defer gens.deinit()
+    var globs = List(Text).init(ds.alloc())
+    defer globs.deinit()
+    for g in m.generators.as_slice() {
+        gens.push(Gen { name: g.name, module: g.module, first: g.first_input, n: g.n_inputs, steps: g.limit_steps })?
+    }
+    for t in m.generator_inputs.as_slice() { globs.push(t)? }
+    let pkg = Pkg { dir: m.dir, name: m.name ?? diagnostics.EMPTY }
+    var abs = List(u8).init(ds.alloc())
+    defer abs.deinit()
+    let dir0 = ds.get_text(pkg.dir)
+    if not driver.abspath(dir0, &mut abs) { put(&mut abs, dir0)? }
+    var mine: []u8 = ""
+    var own = List(u8).init(ds.alloc())
+    defer own.deinit()
+    match env.vars().get(ENV_NAME) {
+        Some(v) => {
+            put(&mut own, v)?
+            mine = own.as_slice()
+        },
+        None => {},
+    }
+    for g in gens.as_slice() {
+        let name = ds.get_text(g.name)
+        if mine.len > 0 and mem.eql(u8, name, mine) { break }
+        var gdir = List(u8).init(ds.alloc())
+        defer gdir.deinit()
+        join(&mut gdir, abs.as_slice(), GEN_DIR)?
+        gdir.push(47)?
+        put(&mut gdir, name)?
+        if mine.len == 0 {
+            if not run_one(env, opts, ds, pkg, abs.as_slice(), g, globs.as_slice(), gdir.as_slice())? {
+                return Ok(false)
+            }
+        }
+        let _ = project.add_generated_root(env, ds, sp, gdir.as_slice())?
+    }
+    Ok(true)
+}
+
+// -- one generator ---------------------------------------------------------------------------------
+
+/// The relative name of `path` below `dir`.
+fn rel_of(dir: []u8, path: []u8) []u8 {
+    if mem.starts_with(u8, path, dir) {
+        let at = if mem.ends_with(u8, dir, "/") { dir.len } else { dir.len + 1 }
+        return path.slice(at, path.len) ?? path
+    }
+    path
+}
+
+/// A text that goes into a string literal of the runner: printable ASCII without `"` and `\`.
+fn literal_ok(s: []u8) bool {
+    for b in s { if b < 32 or b > 126 or b == 34 or b == 92 { return false } }
+    true
+}
+
+fn run_one(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    pkg: Pkg,
+    dir: []u8,
+    g: Gen,
+    globs: []Text,
+    gdir: []u8,
+) Abort!bool {
+    var name = List(u8).init(ds.alloc())
+    defer name.deinit()
+    put(&mut name, ds.get_text(g.name))?
+    var module = List(u8).init(ds.alloc())
+    defer module.deinit()
+    put(&mut module, ds.get_text(g.module))?
+    // The inputs, by pattern then name; the package's own sources, for the key.
+    var files = List(u8).init(ds.alloc())
+    defer files.deinit()
+    var k: usize = 0
+    while k < g.n {
+        let pat = ds.get_text(*(globs.get(g.first +% k) ?? return Err(Abort.Internal)))
+        var p = List(u8).init(ds.alloc())
+        defer p.deinit()
+        put(&mut p, pat)?
+        if not csources.expand(env, ds, dir, p.as_slice(), "[[build.generate]] inputs", CODE, &mut files)? {
+            return Ok(false)
+        }
+        k += 1
+    }
+    var srcs = List(u8).init(ds.alloc())
+    defer srcs.deinit()
+    if not csources.expand(env, ds, dir, "**/*.charmi", "the package", CODE, &mut srcs)? { return Ok(false) }
+    var tdir = List(u8).init(ds.alloc())
+    defer tdir.deinit()
+    join(&mut tdir, dir, "target/")?
+    // The key and the input log.
+    var parts = List(u8).init(ds.alloc())
+    defer parts.deinit()
+    buildcache.push_word(&mut parts, "gen")?
+    buildcache.push_word(&mut parts, name.as_slice())?
+    buildcache.push_word(&mut parts, module.as_slice())?
+    buildcache.word_u64(&mut parts, g.steps)?
+    var hash = List(u8).init(ds.alloc())
+    defer hash.deinit()
+    var hashable = true
+    var tags = List(u8).init(ds.alloc())
+    defer tags.deinit()
+    var phase: usize = 0
+    while phase < 2 {
+        let set: []u8 = if phase == 0 { srcs.as_slice() } else { files.as_slice() }
+        var n: usize = 0
+        while n < cheaders.word_count(set) {
+            let path = cheaders.word_at(set, n)
+            n += 1
+            if phase == 0 and mem.starts_with(u8, path, tdir.as_slice()) { continue }
+            hash.clear()
+            if not buildcache.hash_file(env, path, &mut hash) { hashable = false }
+            buildcache.push_word(&mut parts, if phase == 0 { "src" } else { "input" })?
+            buildcache.push_word(&mut parts, rel_of(dir, path))?
+            buildcache.push_word(&mut parts, hash.as_slice())?
+            note_read(env, ds, path)?
+        }
+        phase += 1
+    }
+    var comp = List(u8).init(ds.alloc())
+    defer comp.deinit()
+    let cacheable = hashable and
+        opts.use_cache and
+        buildcache.active(env, "gen") and
+        buildcache.compiler_id(env, &mut comp)
+    var key = List(u8).init(ds.alloc())
+    defer key.deinit()
+    if cacheable {
+        buildcache.key_of("gen", comp.as_slice(), parts.as_slice(), &mut key)?
+        var data = List(u8).init(ds.alloc())
+        defer data.deinit()
+        if buildcache.load_here(env, "gen", key.as_slice(), &mut data) {
+            if restore(env, ds, gdir, data.as_slice())? {
+                ds.count(diagnostics.GEN_HITS)
+                return Ok(true)
+            }
+        }
+    }
+    // A run.
+    ds.count(diagnostics.GEN_RUNS)
+    var outputs = List(u8).init(ds.alloc())
+    defer outputs.deinit()
+    if not run_child(env, opts, ds, dir, name.as_slice(), module.as_slice(), g.steps, files.as_slice(), gdir, OUT_A, &mut outputs)? {
+        return Ok(false)
+    }
+    if (env.vars().get(ENV_TWICE) ?? "") == "1" {
+        var again = List(u8).init(ds.alloc())
+        defer again.deinit()
+        if not run_child(env, opts, ds, dir, name.as_slice(), module.as_slice(), g.steps, files.as_slice(), gdir, OUT_B, &mut again)? {
+            return Ok(false)
+        }
+        if not mem.eql(u8, outputs.as_slice(), again.as_slice()) {
+            return failed(
+                ds,
+                name.as_slice(),
+                "gave different outputs on two runs",
+                "a generator must be a function of its inputs; the compiler's comptime evaluator has no clock, environment or randomness, so this is a compiler bug: report it with the generator",
+                "",
+            )
+        }
+    }
+    let _ = pkg
+    if not restore(env, ds, gdir, outputs.as_slice())? { return Ok(false) }
+    if cacheable { let _ = buildcache.store_here(env, "gen", key.as_slice(), outputs.as_slice()) }
+    Ok(true)
+}
+
+/// Notes in the compile's input log that file `path` was read (its content), so that a replayed `build`
+/// entry notices an edit of a generator's source or input.
+fn note_read(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!void {
+    if not ds.logging() { return Ok() }
+    let m = ds.mark()
+    let _ = embed.read_file(env, ds, path, embed.EMBED_LIMIT)?
+    ds.reset(m)
+    Ok()
+}
+
+// -- the payload: (name, data) pairs --------------------------------------------------------------------
+
+/// Writes the pairs of `payload` into `gdir` (made if needed; the files of an earlier run removed first).
+/// False if `payload` is not well formed or a file cannot be written (a cache entry then misses).
+fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!bool {
+    if not make_dirs(env, gdir) { return failed(ds, gdir, "cannot make its output directory", "check that `target/` is writable", "") }
+    var old = List(u8).init(ds.alloc())
+    defer old.deinit()
+    if inputs.names_now(env, gdir, &mut old) {
+        var k: usize = 0
+        while k < cheaders.word_count(old.as_slice()) {
+            let n = cheaders.word_at(old.as_slice(), k)
+            k += 1
+            if mem.starts_with(u8, n, ".") { continue }
+            var p = List(u8).init(ds.alloc())
+            defer p.deinit()
+            join(&mut p, gdir, n)?
+            let _ = env.fs().remove_file(p.as_slice())
+        }
+    }
+    var rd = Rd.init()
+    let count = rd.r_u32(payload)
+    var i: u32 = 0
+    while i < count and not rd.bad {
+        let nm = buildcache.at(payload, rd.bytes(payload))
+        let data = buildcache.at(payload, rd.bytes(payload))
+        i += 1
+        if rd.bad or nm.len == 0 { break }
+        var p = List(u8).init(ds.alloc())
+        defer p.deinit()
+        join(&mut p, gdir, nm)?
+        if env.fs().write_file(p.as_slice(), data).is_err() { return Ok(false) }
+    }
+    Ok(rd.done(payload))
+}
+
+// -- the child --------------------------------------------------------------------------------------------
+
+/// The runner module of generator `name` (see the file comment): the declared inputs as `@embed_file`s
+/// relative to `target/gen/NAME/`, then `generate` called in a `comptime` block.  False when an input's name
+/// cannot be written in a string literal (D024).
+fn runner_text(
+    ds: &mut Diagnostics,
+    dir: []u8,
+    name: []u8,
+    module: []u8,
+    steps: u64,
+    files: []u8,
+    out: &mut List(u8),
+) Abort!bool {
+    put(out, "// The runner of generator `")?
+    put(out, name)?
+    put(out, "`, made by the compiler for one run (decisions D-2266); not part of the package.\n")?
+    put(out, "import std.build.gen\nimport std.meta.text\nimport ")?
+    put(out, module)?
+    put(out, " as user\n\nconst INPUTS: [")?
+    push_dec(out, cheaders.word_count(files) as u64)?
+    put(out, "]gen.GenFile = [\n")?
+    var n: usize = 0
+    while n < cheaders.word_count(files) {
+        let rel = rel_of(dir, cheaders.word_at(files, n))
+        n += 1
+        if not literal_ok(rel) {
+            return failed(ds, name, "has an input whose name it cannot spell", "rename the file: input names are printable ASCII without `\"` and `\\`", "")
+        }
+        put(out, "    gen.GenFile { name: \"")?
+        put(out, rel)?
+        put(out, "\", data: @embed_file(\"../../../")?
+        put(out, rel)?
+        put(out, "\") },\n")?
+    }
+    put(out, "]\n\nfn run() void {\n    comptime {\n        @set_eval_quota(")?
+    push_dec(out, steps)?
+    put(out, ")\n        var input = gen.GenInput { files: &INPUTS }\n        var out = gen.GenOutput {}\n        match user.generate(&input, &mut out) {\n            Ok(_) => {},\n            Err(e) => @compile_error(text.concat(\"generator `")?
+    put(out, name)?
+    put(out, "` failed: \", e.message)),\n        }\n    }\n}\n")?
+    Ok(true)
+}
+
+/// Runs generator `name` once: its outputs (the pairs of the payload format) into `payload`.
+fn run_child(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    name: []u8,
+    module: []u8,
+    steps: u64,
+    files: []u8,
+    gdir: []u8,
+    scratch: []u8,
+    payload: &mut List(u8),
+) Abort!bool {
+    if not make_dirs(env, gdir) { return failed(ds, name, "cannot make its output directory", "check that `target/` is writable", "") }
+    var outdir = List(u8).init(ds.alloc())
+    defer outdir.deinit()
+    join(&mut outdir, gdir, scratch)?
+    clear_dir(env, ds, outdir.as_slice())?
+    if not make_dirs(env, outdir.as_slice()) { return failed(ds, name, "cannot make its output directory", "check that `target/` is writable", "") }
+    var runner = List(u8).init(ds.alloc())
+    defer runner.deinit()
+    join(&mut runner, gdir, RUNNER)?
+    var text = List(u8).init(ds.alloc())
+    defer text.deinit()
+    if not runner_text(ds, dir, name, module, steps, files, &mut text)? { return Ok(false) }
+    if env.fs().write_file(runner.as_slice(), text.as_slice()).is_err() {
+        return failed(ds, name, "cannot write its runner", "check that `target/` is writable", "")
+    }
+    // The command: an empty environment but what finding the standard library and the caches needs.
+    var argv = List(u8).init(ds.alloc())
+    defer argv.deinit()
+    word(&mut argv, "/usr/bin/env")?
+    word(&mut argv, "-i")?
+    for v in &PASSED_VARS {
+        match env.vars().get(v) {
+            Some(x) => {
+                put(&mut argv, v)?
+                put(&mut argv, "=")?
+                word(&mut argv, x)?
+            },
+            None => {},
+        }
+    }
+    word2(&mut argv, "CHARMI_GEN_OUT=", outdir.as_slice())?
+    word2(&mut argv, "CHARMI_GEN_NAME=", name)?
+    put(&mut argv, "CHARMI_GEN_INPUTS=")?
+    var n: usize = 0
+    while n < cheaders.word_count(files) {
+        var real = List(u8).init(ds.alloc())
+        defer real.deinit()
+        let p = cheaders.word_at(files, n)
+        if not inputs.realpath_now(p, &mut real) { put(&mut real, p)? }
+        if n > 0 { put(&mut argv, "\n")? }
+        put(&mut argv, real.as_slice())?
+        n += 1
+    }
+    argv.push(0)?
+    var exe = List(u8).init(ds.alloc())
+    defer exe.deinit()
+    if not sys.exe_path_into(&mut exe) {
+        return failed(ds, name, "cannot find the compiler's own path to run itself", "", "")
+    }
+    if mem.ends_with(u8, exe.as_slice(), " (deleted)") { exe.truncate(exe.len() -% 10) }
+    word(&mut argv, exe.as_slice())?
+    word(&mut argv, "check")?
+    word(&mut argv, "--no-cache")?
+    word(&mut argv, "--quiet")?
+    if opts.stdlib is Some(s) { word2(&mut argv, "--stdlib=", s)? }
+    if opts.package_cache is Some(s) { word2(&mut argv, "--package-cache=", s)? }
+    word(&mut argv, runner.as_slice())?
+    var text_out = List(u8).init(ds.alloc())
+    defer text_out.deinit()
+    let st = driver.run_tool(env, argv.as_slice(), "the compiler", &mut text_out, ds)? ?? {
+        let _ = env.fs().remove_file(runner.as_slice())
+        return Ok(false)
+    }
+    let _ = env.fs().remove_file(runner.as_slice())
+    if st != 0 {
+        var what = List(u8).init(ds.alloc())
+        defer what.deinit()
+        put(&mut what, "failed (exit status ")?
+        push_dec(&mut what, (if st < 0 { 0 -% st } else { st }).truncate(u64))?
+        put(&mut what, ")")?
+        return failed(
+            ds,
+            name,
+            what.as_slice(),
+            "fix the error shown below, or check `module` and `inputs` of its `[[build.generate]]` in charmi.toml",
+            text_out.as_slice(),
+        )
+    }
+    // The outputs the child wrote.
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    if not inputs.names_now(env, outdir.as_slice(), &mut names) or cheaders.word_count(names.as_slice()) == 0 {
+        return failed(
+            ds,
+            name,
+            "wrote no output",
+            "call `out.write(\"tables.charmi\", text)` on its `GenOutput` (std.build.gen)",
+            "",
+        )
+    }
+    let count = cheaders.word_count(names.as_slice())
+    buildcache.w_u32(payload, count.truncate(u32))?
+    var k: usize = 0
+    while k < count {
+        let nm = cheaders.word_at(names.as_slice(), k)
+        k += 1
+        var p = List(u8).init(ds.alloc())
+        defer p.deinit()
+        join(&mut p, outdir.as_slice(), nm)?
+        var data = List(u8).init(ds.alloc())
+        defer data.deinit()
+        if env.fs().read_into(p.as_slice(), &mut data).is_err() {
+            return failed(ds, name, "wrote an output that cannot be read back", "", "")
+        }
+        buildcache.w_bytes(payload, nm)?
+        buildcache.w_bytes(payload, data.as_slice())?
+    }
+    clear_dir(env, ds, outdir.as_slice())?
+    Ok(true)
+}
+
+/// Removes `d`'s files and `d` (it holds a child's outputs).
+fn clear_dir(env: &Env, ds: &mut Diagnostics, d: []u8) Abort!void {
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    if inputs.names_now(env, d, &mut names) {
+        var k: usize = 0
+        while k < cheaders.word_count(names.as_slice()) {
+            var p = List(u8).init(ds.alloc())
+            defer p.deinit()
+            join(&mut p, d, cheaders.word_at(names.as_slice(), k))?
+            let _ = env.fs().remove_file(p.as_slice())
+            k += 1
+        }
+    }
+    let _ = env.fs().remove_dir(d)
+    Ok()
+}
+
+// -- inside the child -----------------------------------------------------------------------------------
+
+/// A generator's own compile, before the front end: the files it may read.
+pub fn child_setup(env: &Env, ds: &mut Diagnostics) Abort!void {
+    let list = match env.vars().get(ENV_INPUTS) {
+        Some(v) => v,
+        None => return Ok(),
+    }
+    if env.vars().get(ENV_OUT).is_none() { return Ok() }
+    var i: usize = 0
+    var any = false
+    while i <= list.len {
+        var j = i
+        while j < list.len and list[j] != 10 { j += 1 }
+        let one = list.slice(i, j) ?? ""
+        if one.len > 0 {
+            let t = ds.text(one)?
+            ds.add_gen_input(t)?
+            any = true
+        }
+        i = j + 1
+    }
+    // A generator with no inputs may read nothing: an unmatched marker keeps the check on.
+    if not any {
+        let t = ds.text("\x00none")?
+        ds.add_gen_input(t)?
+    }
+    Ok()
+}
+
+/// A generator's own compile, after the front end: writes what `std.build.gen.write` recorded to `CHARMI_GEN_OUT`.
+pub fn child_flush(env: &Env, ds: &mut Diagnostics) Abort!void {
+    let out = match env.vars().get(ENV_OUT) {
+        Some(v) => v,
+        None => return Ok(),
+    }
+    let all = ds.gen_outputs.as_slice()
+    var i: usize = 0
+    while i +% 1 < all.len {
+        let nm = *(all.get(i) ?? return Err(Abort.Internal))
+        let data = *(all.get(i +% 1) ?? return Err(Abort.Internal))
+        var p = List(u8).init(ds.alloc())
+        defer p.deinit()
+        join(&mut p, out, ds.get_text(nm))?
+        if env.fs().write_file(p.as_slice(), ds.get_text(data)).is_err() { return Err(Abort.Internal) }
+        i += 2
+    }
+    Ok()
+}
