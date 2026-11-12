@@ -18,6 +18,7 @@
 
 import ast
 import ast.Ast
+import ast.Sym
 import ct.canon
 import ct.eval.Lent
 import ct.eval.LocalValue
@@ -48,6 +49,7 @@ import hir.Hir
 import ids
 import ids.ModId
 import ids.NodeId
+import ids.SpanId
 import ids.SymId
 import ids.TypeId
 import lexer
@@ -79,6 +81,7 @@ import sema.sym_state.Symbols
 import sema.templates
 import sema.tests.Tests
 import sema.untaken.Untaken
+import std.collections.Arena
 import std.collections.List
 import std.collections.Set
 import std.mem
@@ -395,8 +398,8 @@ pub const AssocEntry = struct {
 
 /// `link_owners` / `type_owners` flattened: (name, key), in creation order.
 pub const OwnerEntry = struct {
-    pub name: NameId,
-    pub key: NameId,
+    pub name: Sym,
+    pub key: Sym,
 }
 
 /// No span (charmi0's None).
@@ -850,7 +853,7 @@ pub const Checker = linear struct {
     pub ints: Ints,
     /// TEMP(8h): the span table `ids.SpanId`s of types.charmi index (8d
     /// has none yet); `span_id` adds, `span_of` reads.
-    pub mut span_table: List(Span),
+    pub mut span_table: Arena(Span, SpanId),
     // Per-symbol records, declaration orders, nominal types, link and export bookkeeping (D-1376)
     pub mut syms: Symbols,
     /// The message being built (`say*`, then `take`).
@@ -967,7 +970,7 @@ pub const Checker = linear struct {
             res: res,
             hir: Hir.init(alloc),
             ints: Ints.init(alloc),
-            span_table: List(Span).init(alloc),
+            span_table: Arena(Span, SpanId).init(alloc),
             syms: Symbols.init(alloc),
             buf: List(u8).init(alloc),
             reported_once: List(OnceKey).init(alloc),
@@ -1432,7 +1435,7 @@ pub const Checker = linear struct {
         r
     }
     /// The span of a type's or field's `SpanId` (D-1897).
-    pub fn decl_span(self: &Self, id: ?u32) ?Span { span_of(self, id) }
+    pub fn decl_span(self: &Self, id: ?SpanId) ?Span { span_of(self, id) }
     /// The annotation of type `ann` on `owner` (`field` empty) or on its
     /// field `field` (D-1760).  Reads only `ctr`, which the evaluation does
     /// not borrow (it does borrow the AST: field names are kept in `ctr`).
@@ -1726,16 +1729,12 @@ pub fn say_u64(ck: &mut Checker, n: u64) Abort!void {
 }
 
 /// TEMP(8h): the `SpanId` of `sp` in the span table.
-pub fn span_id(ck: &mut Checker, sp: Span) Abort!u32 {
-    let id = u32.try_from(ck.span_table.len())?
-    ck.span_table.push(sp)?
-    Ok(id)
-}
+pub fn span_id(ck: &mut Checker, sp: Span) Abort!SpanId { Ok(ck.span_table.push(sp)?) }
 
 /// TEMP(8h): the span of a `SpanId` (None: unknown).
-pub fn span_of(ck: &Checker, id: ?u32) ?Span {
+pub fn span_of(ck: &Checker, id: ?SpanId) ?Span {
     let i = id ?? return None
-    match ck.span_table.get(i as usize) {
+    match ck.span_table.get(i) {
         Some(s) => Some(*s),
         None => None,
     }
@@ -1950,7 +1949,7 @@ pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label:
 /// previous one for `leave`.
 pub fn enter(ck: &mut Checker, ms: ModId) ModId {
     let prev = ck.v.scope
-    if ms != ids.NONE {
+    if ms != ids.NO_MODULE {
         ck.v.scope = ms
         ck.v.module = ms
     }
@@ -2058,7 +2057,7 @@ fn reflect_dynamic_in(
         Some(Value.Type(t)) => { arg_type = Some(t) },
         _ => {},
     }
-    let ms: ?ModId = if module.kind == 0 { None } else { Some(module.i) }
+    let ms: ?ModId = if module.kind == 0 { None } else { Some(ModId.from(module.i)) }
     let out = sema.templates.reflect_dynamic(
         ck,
         mb.as_slice(),
@@ -2215,37 +2214,50 @@ pub fn assoc_next(ck: &Checker, i: u32) u32 {
 /// The `scope_locals` name id of a hygienic name: `HKEY_BIT | index`.
 pub const HKEY_BIT: u32 = 2147483648
 
+/// The `scope_locals` name id of `sym` in hygiene context 0 (its interned index).
+pub fn plain_key(sym: Sym) NameId { NameId.from(sym.i) }
+
+/// The `scope_locals` key of name id `name` in scope `sc`.
+pub fn scope_key(sc: ScopeId, name: NameId) u64 { ((sc as u64) << 32) | (name.raw() as u64) }
+
+/// The local that scope `sc` binds `name` to (`None` when `name` names no
+/// hygienic local at all: `hkey_find`'s answer).
+pub fn scope_local(ck: &Checker, sc: ScopeId, name: ?NameId) ?hir.LocalId {
+    ck.scopes.scope_locals.get(&scope_key(sc, name?))
+}
+
 /// `resolve.hkey(name, hyg)` as a `scope_locals` name id (made on first use).
-pub fn hkey(ck: &mut Checker, sym: u32, hyg: u32) Abort!u32 {
-    if hyg == 0 { return Ok(sym) }
-    let k = ((sym as u64) << 32) | (hyg as u64)
+pub fn hkey(ck: &mut Checker, sym: Sym, hyg: u32) Abort!NameId {
+    if hyg == 0 { return Ok(plain_key(sym)) }
+    let k = ((sym.i as u64) << 32) | (hyg as u64)
     if ck.scopes.hkey_index.get(&k) is Some(i) {
-        return Ok(HKEY_BIT | i)
+        return Ok(NameId.from(HKEY_BIT | i))
     }
     let i = u32.try_from(ck.scopes.hkey_syms.len())?
     ck.scopes.hkey_syms.push(k)?
     match ck.scopes.hkey_index.insert(k, i) {
-        Ok(_) => Ok(HKEY_BIT | i),
+        Ok(_) => Ok(NameId.from(HKEY_BIT | i)),
         Err(_) => Err(Abort.Internal),
     }
 }
 
 /// `hkey` for a lookup: None when no local of that hygienic name exists.
-pub fn hkey_find(ck: &Checker, sym: u32, hyg: u32) ?u32 {
-    if hyg == 0 { return Some(sym) }
-    let k = ((sym as u64) << 32) | (hyg as u64)
+pub fn hkey_find(ck: &Checker, sym: Sym, hyg: u32) ?NameId {
+    if hyg == 0 { return Some(plain_key(sym)) }
+    let k = ((sym.i as u64) << 32) | (hyg as u64)
     match ck.scopes.hkey_index.get(&k) {
-        Some(i) => Some(HKEY_BIT | i),
+        Some(i) => Some(NameId.from(HKEY_BIT | i)),
         None => None,
     }
 }
 
-/// The name (sym id) of a `scope_locals` name id.
-pub fn hkey_sym(ck: &Checker, h: u32) u32 {
-    if h & HKEY_BIT == 0 { return h }
-    match ck.scopes.hkey_syms.get((h & (HKEY_BIT -% 1)) as usize) {
-        Some(k) => (*k >> 32).truncate(u32),
-        None => h,
+/// The name (`Sym`) of a `scope_locals` name id.
+pub fn hkey_sym(ck: &Checker, h: NameId) Sym {
+    let raw = h.raw()
+    if raw & HKEY_BIT == 0 { return Sym { i: raw } }
+    match ck.scopes.hkey_syms.get((raw & (HKEY_BIT -% 1)) as usize) {
+        Some(k) => Sym { i: (*k >> 32).truncate(u32) },
+        None => Sym { i: raw },
     }
 }
 
@@ -2293,7 +2305,7 @@ pub const UncapRec = struct {
 /// (scope, AST name id, hygiene) -> its record.
 pub const ScopeSpecial = struct {
     pub scope: ScopeId,
-    pub name: u32,
+    pub name: Sym,
     pub hygiene: u32,
     pub capture: bool,
     pub idx: u32,
@@ -2303,7 +2315,7 @@ pub const ScopeSpecial = struct {
 pub fn define_special(
     ck: &mut Checker,
     scope: ScopeId,
-    name: u32,
+    name: Sym,
     hygiene: u32,
     capture: bool,
     idx: u32,
@@ -2318,12 +2330,12 @@ pub fn define_special(
 }
 
 /// The capture / uncaptured entry `name` of `scope` itself, if any.
-pub fn scope_special(ck: &Checker, scope: ScopeId, name: u32, hygiene: u32) ?ScopeSpecial {
+pub fn scope_special(ck: &Checker, scope: ScopeId, name: Sym, hygiene: u32) ?ScopeSpecial {
     var i = ck.scopes.scope_specials.len()
     while i > 0 {
         i = i -% 1
         let s = *(ck.scopes.scope_specials.get(i) ?? break)
-        if s.scope == scope and s.name == name and s.hygiene == hygiene { return Some(s) }
+        if s.scope == scope and s.name.eq(name) and s.hygiene == hygiene { return Some(s) }
     }
     None
 }
