@@ -23,7 +23,7 @@ pub fn main(env: Env) !void {
     var poller = event.Poller.init()?  // a linear handle: close it
     defer poller.close()
     var events = event.Events(8).new()  // room for 8 events per `poll`
-    let now = Some(Duration.ZERO)  // a timeout of zero: look, do not wait
+    let no_wait = Some(Duration.ZERO)  // a timeout of zero: look, do not wait
 
     var listener = TcpListener.bind(net, "127.0.0.1:0")?
     defer listener.close()
@@ -32,7 +32,7 @@ pub fn main(env: Env) !void {
     var waker = event.Waker.init(&mut poller, WAKER)?
     defer waker.close()
 
-    let n = poller.poll(8, &mut events, now)?
+    let n = poller.poll(8, &mut events, no_wait)?
     io.println(&mut out, "nothing happened yet: {} events", n)?
 
     // A connection arriving makes the listener readable.
@@ -79,8 +79,8 @@ token 2: woken
 - Readiness is level-triggered: a socket stays ready until you read it down to `WouldBlock`. `Events(N)` is a
   fixed-size buffer, so polling allocates nothing.
 - `poll(N, &mut events, timeout)`: `None` waits forever, `Some(Duration.ZERO)` only looks.
-- A `Waker` makes a blocked `poll` return from another thread (`wake` takes `&self`, so a shared view may be used
-  by [a thread](27-threads.md)).
+- A `Waker` makes a blocked `poll` return from another thread (`wake` takes `&self`, so a thread that
+  shares it may call it; see [Threads](27-threads.md)).
 - The poller holds no loan of a registered socket, so `&mut stream` stays usable. Closing a socket removes it.
 - On Linux this is epoll, on macOS kqueue; the code is the same.
 

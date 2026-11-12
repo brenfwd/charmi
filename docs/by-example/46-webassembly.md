@@ -2,7 +2,9 @@
 
 `--target wasm32-wasi` builds a WASI preview 1 module that any WASI runtime runs. `charmi run --target
 wasm32-wasi` builds it and runs it under `wasmtime` (or the command in `$CHARMI_WASM_RUNNER`). The link needs the
-WASI SDK once: `uv run python tools/wasi_sdk.py` in a Charmi checkout installs it.
+WASI SDK once (`uv run python tools/wasi_sdk.py` in a Charmi checkout installs it; without it the link fails and the
+error names that command), and running needs `wasmtime` installed. `main` gets its arguments as on any target:
+argument 0 is the program, so `one two` gives 3.
 
 ```charmi
 import std.io
@@ -24,7 +26,7 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     io.println(&mut out, "hello from {}", platform())?
     let args = env.args()
-    io.println(&mut out, "arguments: {}", args.len())?
+    io.println(&mut out, "arguments: {}", args.len())?  // argument 0 is the program, as on any target
     Ok()
 }
 ```
@@ -41,10 +43,12 @@ To keep the module, `charmi build 46-webassembly.charmi --target wasm32-wasi -o 
 - `comptime if target.is_wasi() { .. }` selects code while compiling, so the other branch is never built. The
   same program runs natively and as wasm; the output above says which it was.
 - Pointers are 4 bytes, but `usize` stays 64 bits.
-- A file path works only under a directory the runtime preopens (`wasmtime run --dir . hello.wasm`); without
-  one every open fails. Test `e.kind().is(ErrorKind.NotFound)`, not an error number: WASI's differ from Linux's.
+- A file path works only under a directory you grant the runtime (`wasmtime run --dir . hello.wasm`, called
+  preopening); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
+  from Linux's.
 - Threads, sockets, `std.event`, [fibers](28-fibers.md) and `std.crypto` are not available: importing one is
-  error D005. Spawning a process fails at run time.
+  compile error D005 (error codes are listed in [llm.md](../llm.md)). Spawning a process fails at run time.
 - WASI preview 1 only: no components and no browser target.
+- Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec.md) for the target list.
 
 Previous: [Embedding files](45-embedding.md) | [Index](README.md)

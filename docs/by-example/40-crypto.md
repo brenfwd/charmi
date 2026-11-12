@@ -3,7 +3,7 @@
 `std.crypto` has secure random numbers (a capability: `env.random()`), `Secret(N)` for key material, constant-time
 comparison, and authenticated encryption with AES-256-GCM (and ChaCha20-Poly1305, with the same interface). AES
 calls OpenSSL 3, so the program links `libcrypto`. The output below is the part that does not depend on the
-random key.
+random key. It does not run on WebAssembly ([46](46-webassembly.md)).
 
 ```charmi
 import std.crypto.aes
@@ -63,6 +63,8 @@ opened: attack at dawn
 tampering detected
 ```
 
+- A nonce is a number used once per message; the tag is the check value `seal` produces and `open` verifies; the
+  header is data that is authenticated but sent in the clear.
 - A `Secret` is linear, wiped when released, and cannot be printed: `io.println` of one is a compile error.
   `expose()` reads the bytes, so a review can grep for every use.
 - Never reuse a nonce with one key. Fill a fresh one from `env.random()` for each message.
