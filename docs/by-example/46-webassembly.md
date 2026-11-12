@@ -51,4 +51,4 @@ To keep the module, `charmi build 46-webassembly.charmi --target wasm32-wasi -o 
 - WASI preview 1 only: no components and no browser target.
 - Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec.md) for the target list.
 
-Previous: [Embedding files](45-embedding.md) | [Index](README.md)
+Previous: [Embedding files](45-embedding.md) | [Index](README.md) | Next: [Line and datagram framing](47-line-framing.md)
