@@ -51,6 +51,7 @@ back: 3.1415927
 37-unsafe.charmi:24:16: unsafe block in main [no SAFETY comment]
 ```
 
+- [Audited functions](49-audited.md) shows `@audited("reason")`, which records a promise that is not about memory.
 - In CI, `charmi audit --deny-unsafe --require-safety` fails on `unsafe` outside allowed packages or without a
   `// SAFETY:` comment.
 

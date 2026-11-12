@@ -77,11 +77,23 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 42. [Vectors and SIMD](42-simd.md)
 43. [Event loop](43-event-loop.md)
 
+## Protocols
+
+47. [Line and datagram framing](47-line-framing.md) (`pipe.Lines`, `pipe.Delimited`, `pipe.Datagrams`)
+48. [Switching protocols](48-protocol-upgrade.md) (`upgrade_to`)
+
+## Auditing and testing tools
+
+49. [Audited functions](49-audited.md) (`@audited`, `charmi audit`)
+50. [Property tests and test order](50-fuzz-and-shuffle.md) (`fuzz`, `--shuffle`, `--seed`)
+
 ## Packages and targets
 
 44. [Packages and modules](44-packages.md) (a directory with `charmi.toml` and several files)
 45. [Embedding files](45-embedding.md) (`@embed_file` and `@embed_dir`)
 46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
+51. [Build options](51-build-options.md) (`[options]` and `--option`)
+52. [Workspaces](52-workspaces.md) (`-j N`, `--keep-going`)
 
 ## More
 

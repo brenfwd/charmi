@@ -288,6 +288,9 @@ test summary (2 packages):
   ok      util (crates/util)
 ```
 
+`-j N` runs `N` members at a time; [Workspaces](by-example/52-workspaces.md) is a complete example, and
+[Build options](by-example/51-build-options.md) shows `[options]` and `--option`.
+
 Inside `crates/app`, plain `charmi run` works on `app` alone and still uses the root's lock, `target/` and
 profiles. Put `/target/` in the root's `.gitignore`.
 
@@ -300,7 +303,8 @@ charmi test
 charmi audit --deny-unsafe --require-safety   # every `unsafe` must be allowed and explained
 ```
 
-[Unsafe code and audit](by-example/37-unsafe.md) shows what `charmi audit` reports.
+[Unsafe code and audit](by-example/37-unsafe.md) shows what `charmi audit` reports, and
+[Audited functions](by-example/49-audited.md) adds `@audited("reason")`.
 
 `--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools. `charmi toolchain pin`
 records which compiler build a workspace expects ([llm.md](llm.md) section 13).
@@ -308,7 +312,8 @@ records which compiler build a workspace expects ([llm.md](llm.md) section 13).
 ## 10. Where to go next
 
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
-  networking, and on to time, hashing, crypto, compression, SIMD, packages, embedded files and WebAssembly.
+  networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
+  `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
 - [docs/llm.md](llm.md): a dense reference of the whole language, its rules and its error codes, with
   Rust and Zig equivalents.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
