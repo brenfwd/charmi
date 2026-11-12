@@ -39,6 +39,7 @@ import borrow_fn.preds_of
 import borrow_fn.ptype
 import borrow_fn.rpo_of
 import borrow_fn.sadd
+import borrow_fn.sdel
 import borrow_fn.shas
 import borrow_fn.summaries.NOTHING_ESCAPES
 import borrow_fn.summaries.extern_promise
@@ -328,20 +329,44 @@ pub fn untrack_call_args(
 }
 
 /// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
-/// found harmless: no loan is lost by reading it (D-1722).
+/// found harmless (read from memory, or passed on from another such local):
+/// no loan is lost by reading it (D-1722, D-2231).
 pub fn reads_into_byte_ptr(k: &Fc, a: &cir.Assign) bool {
-    a.dest.proj.len == 0 and a.value is Rvalue.Use(_) and shas(k.byte_ptrs.as_slice(), a.dest.local)
+    if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local) { return false }
+    // A root reads a projected place (`buf.ptr`); a flow passes on a whole local.
+    a.value is Rvalue.Use(_) or byte_ptr_source(&a.value).is_some()
+}
+
+/// The local whose raw pointer `rv` passes on unchanged in kind: a copy
+/// (`q = p`), a pointer cast (`p as *u8`) or an optional (`Some(p)`);
+/// None for anything else.
+fn byte_ptr_source(rv: &Rvalue) ?u32 {
+    let op = match *rv {
+        Rvalue.Use(u) => u.operand,
+        Rvalue.Cast(x) => x.operand,
+        Rvalue.BitCast(x) => x.operand,
+        Rvalue.MakeEnum(m) => m.payload ?? return None,
+        _ => return None,
+    }
+    let p = op_place(op) ?? return None
+    if p.proj.len == 0 { Some(p.local) } else { None }
 }
 
 /// A raw-pointer temporary read from memory (`p = buf.ptr`) whose every use
 /// copies bytes through it (`mem.copy`, `mem.set` of a type holding no
 /// reference) or passes it to an `@noescape` extern parameter cannot carry
 /// `buf`'s loan anywhere: reading it is not an untracked flow (D-1722).
-/// Fills `k.byte_ptrs`.  Every other use (a store, a call, a cast, a
-/// return) keeps the conservative rule.
+/// A use that passes it on to another local (`Some(p)`, `p as *u8`, a copy
+/// into a `match` result) counts as harmless when that local is harmless in
+/// turn (the greatest set, found by removing the locals with another use;
+/// D-2231).  Fills `k.byte_ptrs`.  Every other use (a store, a call, an
+/// integer cast, a return) keeps the conservative rule.
 fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     var cands = List(u32).init(k.alloc)
     defer cands.deinit()
+    // (from, into): `into = Some(from)` and the like (`byte_ptr_source`).
+    var flows = List((u32, u32)).init(k.alloc)
+    defer flows.deinit()
     var total = List(u32).init(k.alloc)
     defer total.deinit()
     var safe = List(u32).init(k.alloc)
@@ -362,6 +387,11 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
                         op_place(u.operand) is Some(src) and
                         src.proj.len > 0 and
                         is_plain_raw_ptr(k, c, ts, a.dest)? {
+                        sadd(&mut cands, a.dest.local)?
+                    } else if a.dest.proj.len == 0 and
+                        byte_ptr_source(&a.value) is Some(from) and
+                        holds_byte_ptr(k, c, ts, a.dest)? {
+                        flows.push((from, a.dest.local))?
                         sadd(&mut cands, a.dest.local)?
                     }
                     if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
@@ -384,12 +414,54 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     }
     total.sort_unstable()
     safe.sort_unstable()
-    for d in cands.as_slice() {
-        if count_of(total.as_slice(), d) == count_of(safe.as_slice(), d) {
-            sadd(&mut k.byte_ptrs, d)?
+    harmless_ptrs(
+        cands.as_slice(),
+        total.as_slice(),
+        safe.as_slice(),
+        flows.as_slice(),
+        &mut k.byte_ptrs,
+    )
+}
+
+/// The greatest subset of `cands` in which every use of a local (`total`, sorted)
+/// is safe (`safe`, sorted) or passes it on to a local of the subset (`flows`):
+/// start from all and drop a local with any other use until nothing changes
+/// (a few locals per function: the sorted-list scans are cheap).  Into `out`.
+fn harmless_ptrs(
+    cands: []u32,
+    total: []u32,
+    safe: []u32,
+    flows: [](u32, u32),
+    out: &mut List(u32),
+) Abort!void {
+    out.clear()
+    out.extend_from_slice(cands)?
+    var changed = true
+    while changed {
+        changed = false
+        var i: usize = 0
+        while out.get(i) is Some(dp) {
+            let d = *dp
+            var kept_uses = count_of(safe, d)
+            for (from, into) in flows {
+                if from == d and shas(out.as_slice(), into) { kept_uses = kept_uses +% 1 }
+            }
+            if count_of(total, d) == kept_uses {
+                i = i +% 1
+            } else {
+                sdel(out, d)
+                changed = true
+            }
         }
     }
     Ok()
+}
+
+/// `dest` holds raw pointers to memory holding no reference (`*mut u8`,
+/// `?*mut u8`) and no loan.
+fn holds_byte_ptr(k: &mut Fc, c: &Cir, ts: &mut Types, dest: Place) Abort!bool {
+    let ty = ptype(k, c, ts, dest)?
+    Ok(reaches_raw(k, ts, ty)? and not carries_loans(k, ts, ty)?)
 }
 
 /// The locals of the operands that are whole locals (no projection).

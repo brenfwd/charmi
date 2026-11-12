@@ -25,10 +25,11 @@ charmi0, since deleted).
 - Data that outlives a statement lives in arenas addressed by `u32` ids,
   never by references: `NodeId(u32)`, `TypeId(u32)`, `Text { start, len }`
   of the text `Pool` (diag.charmi). One `List(T)` per arena (`nodes:
-  List(Node)`). A struct that a `&mut` method receives holds no slice or
-  reference (the borrow checker would tie every argument to it): the
-  command line is `Arg { i, from, to }` ids into argv, a diagnostic's code is
-  `[4]u8`, its stage an index.
+  List(Node)`). Short-lived helpers may hold slices (a struct that a `&mut`
+  method receives no longer ties every argument to it: calls are summarised,
+  D-1720); the long-lived records keep ids: the command line is
+  `Arg { i, from, to }` ids into argv, a diagnostic's code is `[4]u8`, its
+  stage an index.
 - No reference into a `List` is held across a push to it (the borrow
   checker rejects it; reread by id after the push).
 - `.get(i)` returns `?&T`; there is no unproven index. Index only under a
