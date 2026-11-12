@@ -415,8 +415,10 @@ class IrTests(unittest.TestCase):
                     self.assertNotIn("addinherit_np", text, t)
                     self.assertNotIn(b"addinherit_np", data, t)
                     if name == "process_inherit_stdio":
-                        # the spawn's flags are POSIX_SPAWN_SETSIGDEF (4) alone
-                        self.assertRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?4\)")
+                        # the spawn's flags are POSIX_SPAWN_SETSIGDEF (4), plus POSIX_SPAWN_SETPGROUP (2) only
+                        # for a `Command.new_group` child (D-2176): a constant 4, or 4 or 6 chosen at run time
+                        self.assertRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?(4|%[\w.]+)\)")
+                        self.assertNotRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?(?!4\b|6\b)\d+\)")
                         m = re.search(r'^define [^\n]*std\.sys\.spawnp_locked"\(.*?^}', text, re.M | re.S)
                         assert m is not None
                         self.assertIn("std.sys.fd_lock_take", m.group(0))  # taken on macOS only
